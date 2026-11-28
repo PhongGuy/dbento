@@ -133,6 +133,34 @@ impl SshLink {
         env: &SshEnv,
         secrets: &SshSecrets,
     ) -> Result<SshLink, ConnectError> {
+        let (mut link, via) = SshLink::open_hops(conn, resolved, env, secrets).await?;
+        let end = Endpoint::target(resolved, &via);
+        let login = auth::Login {
+            user: &resolved.user,
+            host_name: &resolved.host_name,
+            port: resolved.port,
+            alias: &resolved.alias,
+            identity_files: &resolved.identity_files,
+            auth: resolved.auth,
+            password: secrets.password_for(resolved),
+            withheld: secrets.withheld_from(resolved),
+            passphrase: secrets.key_passphrase.as_ref(),
+            hop: None,
+        };
+        let prev = link.hops.last().zip(via.last().map(String::as_str));
+        let handle = within_budget(&end, handshake(prev, &end, &login, env, conn)).await?;
+        link.target = Some(handle);
+        Ok(link)
+    }
+
+    /// Signs in to every jump host of `resolved` in turn, leaving the target undialled, and
+    /// returns the link with the logins of those hops, outermost first.
+    async fn open_hops(
+        conn: &ConnectionConfig,
+        resolved: &ResolvedSsh,
+        env: &SshEnv,
+        secrets: &SshSecrets,
+    ) -> Result<(SshLink, Vec<String>), ConnectError> {
         // Built up in place, so a failure further in still disconnects the hops already open.
         let mut link = SshLink {
             hops: Vec::new(),
@@ -169,23 +197,7 @@ impl SshLink {
             link.hops.push(handle);
             via.push(hop.login());
         }
-        let end = Endpoint::target(resolved, &via);
-        let login = auth::Login {
-            user: &resolved.user,
-            host_name: &resolved.host_name,
-            port: resolved.port,
-            alias: &resolved.alias,
-            identity_files: &resolved.identity_files,
-            auth: resolved.auth,
-            password: secrets.password_for(resolved),
-            withheld: secrets.withheld_from(resolved),
-            passphrase: secrets.key_passphrase.as_ref(),
-            hop: None,
-        };
-        let prev = link.hops.last().zip(via.last().map(String::as_str));
-        let handle = within_budget(&end, handshake(prev, &end, &login, env, conn)).await?;
-        link.target = Some(handle);
-        Ok(link)
+        Ok((link, via))
     }
 
     /// The runtime the SSH connection lives on, where its channels must be served.
@@ -302,22 +314,28 @@ pub async fn ssh_channel_check(
     link.channel(host, port).await.map(drop)
 }
 
-/// Connects and finishes the key exchange without authenticating, then judges the key by
-/// the same rules as `connect`. Never writes any file.
+/// Walks the route outermost first and judges each server's key by the same rules as
+/// `connect`, returning the first one not trusted. Jump hosts are signed in to (by agent or
+/// key, never a password) to reach the next; the final SSH server is not. Never writes any file.
 pub async fn probe_host_key(
     ws: &Workspace,
     conn: &ConnectionConfig,
     env: &SshEnv,
+    secrets: &SshSecrets,
 ) -> Result<HostKeyStatus, ConnectError> {
     let resolved = resolved(ws, conn, env)?;
     // A key the gate refused comes back as its refusal error, which the probe reports as a
     // status; only a failure unrelated to the key stays an error.
-    let end = Endpoint::target(&resolved, &[]);
-    match within_budget(&end, key_exchange(None, &end, env)).await {
-        Ok((handle, _permit)) => {
-            let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
-            Ok(HostKeyStatus::Trusted)
-        }
+    let probed = async {
+        let (link, via) = SshLink::open_hops(conn, &resolved, env, secrets).await?;
+        let end = Endpoint::target(&resolved, &via);
+        let prev = link.hops.last().zip(via.last().map(String::as_str));
+        let (handle, _permit) = within_budget(&end, key_exchange(prev, &end, env)).await?;
+        let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
+        Ok::<_, ConnectError>(())
+    };
+    match probed.await {
+        Ok(()) => Ok(HostKeyStatus::Trusted),
         Err(ConnectError::SshHostKeyUnknown { key, .. }) => Ok(HostKeyStatus::Unknown(key)),
         Err(ConnectError::SshHostKeyChanged {
             host,

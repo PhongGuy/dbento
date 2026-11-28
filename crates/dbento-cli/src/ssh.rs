@@ -3,9 +3,9 @@
 
 use anyhow::Context;
 use dbento_core::{
-    ConnectError, ConnectionConfig, HostKeyProblem, HostKeyStatus, ResolvedSsh, SshEnv, StatePaths,
-    Workspace, forget_host_key, probe_host_key, resolve_ssh, trust_host_key,
-    user_known_hosts_lists,
+    ConnectError, ConnectionConfig, HostKeyProblem, HostKeyStatus, MAX_JUMPS, ResolvedSsh, SshEnv,
+    StatePaths, Workspace, forget_host_key, probe_host_key, resolve_ssh, ssh_secrets_for,
+    trust_host_key, user_known_hosts_lists,
 };
 
 use crate::Exit;
@@ -57,8 +57,9 @@ fn known_hosts_name(host: &str, port: u16) -> String {
     }
 }
 
-/// Probes the SSH server's key and stores it in Dbento's known_hosts once it is checked: by a
-/// matching `--fingerprint`, or by a yes at the terminal. A refused key is never stored.
+/// Probes the route's keys outermost first and stores each unknown one once it is checked:
+/// by a matching `--fingerprint`, which decides one key per run, or by a yes at the terminal.
+/// A refused key is never stored.
 pub(crate) async fn trust(
     ws: &Workspace,
     name: &str,
@@ -67,79 +68,119 @@ pub(crate) async fn trust(
     let env = require_env()?;
     let (conn, ssh) = resolved(ws, name, &env)?;
     let paths = state_paths()?;
+    // Jump hosts are signed in to on the way, so their key passphrase is needed here.
+    let store = crate::secret::store();
+    let secrets = ssh_secrets_for(ws, &conn, &env, &store, &|v| std::env::var(v).ok())?;
     let interrupt =
         Interrupt::install().map_err(|e| anyhow::Error::new(e).context("cannot handle Ctrl-C"))?;
-    let status = tokio::select! {
-        s = probe_host_key(ws, &conn, &env) => s?,
-        () = interrupt.wait() => {
-            eprintln!("interrupted");
-            return Ok(Exit::Failed);
-        }
-    };
-    let key = match status {
-        HostKeyStatus::Trusted => {
-            eprintln!("{}:{} already trusted", ssh.host_name, ssh.port);
-            return Ok(Exit::Ok);
-        }
-        HostKeyStatus::Unknown(key) => key,
-        HostKeyStatus::Changed {
-            host,
-            port,
-            fingerprint,
-            file,
-            line,
-            problem,
-        } => {
-            let e = ConnectError::SshHostKeyChanged {
+    let mut given = fingerprint;
+    let mut stored: Vec<(String, u16)> = Vec::new();
+    // Each pass trusts at most one server of the route, so it holds at most this many.
+    for _ in 0..=MAX_JUMPS {
+        let status = tokio::select! {
+            s = probe_host_key(ws, &conn, &env, &secrets) => s?,
+            () = interrupt.wait() => {
+                eprintln!("interrupted");
+                return Ok(Exit::Failed);
+            }
+        };
+        let key = match status {
+            HostKeyStatus::Trusted => {
+                if stored.is_empty() {
+                    eprintln!("{}:{} already trusted", ssh.host_name, ssh.port);
+                }
+                return Ok(Exit::Ok);
+            }
+            HostKeyStatus::Unknown(key) => key,
+            HostKeyStatus::Changed {
                 host,
                 port,
                 fingerprint,
                 file,
                 line,
                 problem,
-            };
-            let hint = refusal_hint(name, &paths, &e);
-            return Err(crate::secret::with_hint(e, hint));
-        }
-        _ => anyhow::bail!(
-            "the SSH host key of {}:{} cannot be judged",
-            ssh.host_name,
-            ssh.port
-        ),
-    };
-    let presented = key.fingerprint();
-    eprintln!(
-        "{}:{} {} {presented}",
-        key.host(),
-        key.port(),
-        key.algorithm()
-    );
-    // A given fingerprint decides alone; without one only a person at a terminal can.
-    match fingerprint {
-        Some(given) if given != presented => {
-            anyhow::bail!("the fingerprint {given} does not match the server's {presented}")
-        }
-        Some(_) => {}
-        None if stdin_is_terminal() => {
-            if !confirm(&format!("trust this key for '{name}'?"), false, &interrupt).await {
-                return Ok(Exit::Refused);
+            } => {
+                let e = ConnectError::SshHostKeyChanged {
+                    host,
+                    port,
+                    fingerprint,
+                    file,
+                    line,
+                    problem,
+                };
+                let hint = refusal_hint(name, &paths, &e, (&ssh.host_name, ssh.port));
+                return Err(crate::secret::with_hint(e, hint));
             }
+            _ => anyhow::bail!(
+                "the SSH host key of {}:{} cannot be judged",
+                ssh.host_name,
+                ssh.port
+            ),
+        };
+        let place = (key.host().to_owned(), key.port());
+        if stored.contains(&place) {
+            anyhow::bail!(
+                "{}:{} still presents an untrusted key after it was stored",
+                place.0,
+                place.1
+            );
         }
-        None => anyhow::bail!(
-            "no terminal to confirm the key; check {presented} with the server's admin, then pass --fingerprint {presented}"
-        ),
+        let presented = key.fingerprint();
+        let shown = format!("{}:{}{}", key.host(), key.port(), route(key.via()));
+        eprintln!(
+            "{}:{} {} {presented}{}",
+            key.host(),
+            key.port(),
+            key.algorithm(),
+            route(key.via())
+        );
+        // A given fingerprint decides the first key alone; without one only a person at a
+        // terminal can, and a later key never borrows the given one.
+        match given.take() {
+            Some(given) if given != presented => anyhow::bail!(
+                "the fingerprint {given} does not match the key of {shown}, which is {presented}"
+            ),
+            Some(_) => {}
+            None if fingerprint.is_none() && stdin_is_terminal() => {
+                if !confirm(&format!("trust this key for '{name}'?"), false, &interrupt).await {
+                    return Ok(Exit::Refused);
+                }
+            }
+            None => anyhow::bail!(
+                "no terminal to confirm the key of {shown}; check {presented} with the server's admin, then pass --fingerprint {presented}"
+            ),
+        }
+        trust_host_key(&paths, &key)?;
+        eprintln!(
+            "trusted {presented} for {}",
+            known_hosts_name(key.host(), key.port())
+        );
+        stored.push(place);
     }
-    trust_host_key(&paths, &key)?;
-    eprintln!(
-        "trusted {presented} for {}",
-        known_hosts_name(key.host(), key.port())
-    );
-    Ok(Exit::Ok)
+    anyhow::bail!(
+        "the route of {name:?} presented more untrusted keys than it has hosts ({})",
+        MAX_JUMPS + 1
+    )
+}
+
+/// ` (reached through a, b)` for a key met behind jump hosts; empty for a direct one.
+fn route(via: &[String]) -> String {
+    if via.is_empty() {
+        String::new()
+    } else {
+        format!(" (reached through {})", via.join(", "))
+    }
 }
 
 /// The next step for a refused key, by the rule and the file that refused it. A revoked key
-/// gets no forget advice, since forgetting must never be the way past a revocation.
-fn refusal_hint(name: &str, paths: &StatePaths, refusal: &ConnectError) -> Option<String> {
+/// gets no forget advice, since forgetting must never be the way past a revocation. `forget`
+/// clears only `target`, the final SSH server, so a jump host's line is named instead.
+fn refusal_hint(
+    name: &str,
+    paths: &StatePaths,
+    refusal: &ConnectError,
+    target: (&str, u16),
+) -> Option<String> {
     let ConnectError::SshHostKeyChanged {
         host,
         port,
@@ -153,8 +194,16 @@ fn refusal_hint(name: &str, paths: &StatePaths, refusal: &ConnectError) -> Optio
     };
     let retrust = format!("`dbento ssh trust {name}`");
     let rotated = format!("if the key was rotated, check {fingerprint} with the server's admin");
+    let ours = *file == paths.ssh_known_hosts;
+    let fix_line = format!(
+        "fix or delete line {line} of {}, then run {retrust}",
+        file.display()
+    );
     match problem {
-        HostKeyProblem::Changed if *file == paths.ssh_known_hosts => Some(format!(
+        HostKeyProblem::Changed if ours && (host.as_str(), *port) != target => {
+            Some(format!("{rotated}, then {fix_line}"))
+        }
+        HostKeyProblem::Changed if ours => Some(format!(
             "{rotated}, run `dbento ssh forget {name}`, then {retrust}"
         )),
         HostKeyProblem::Changed => Some(format!(
@@ -164,10 +213,7 @@ fn refusal_hint(name: &str, paths: &StatePaths, refusal: &ConnectError) -> Optio
         HostKeyProblem::Revoked => Some(
             "a revoked key is never trusted; ask the server's admin why it was revoked".to_owned(),
         ),
-        HostKeyProblem::Unreadable => Some(format!(
-            "fix or delete line {line} of {}, then run {retrust}",
-            file.display()
-        )),
+        HostKeyProblem::Unreadable => Some(fix_line),
         _ => None,
     }
 }

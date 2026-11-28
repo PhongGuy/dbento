@@ -2,8 +2,9 @@
 //! as the final SSH server, which only the jump host can reach.
 use crate::ssh_support::{passphrase, password, scalar};
 use dbento_core::{
-    ConnectError, ConnectionConfig, ResolvedSsh, Secret, SessionOptions, SshChainCheck, SshEnv,
-    SshHome, SshHop, SshSecrets, StatePaths, Workspace, connect, resolve_ssh,
+    ConnectError, ConnectionConfig, HostKeyStatus, ResolvedSsh, Secret, SessionOptions,
+    SshChainCheck, SshEnv, SshHome, SshHop, SshSecrets, StatePaths, Workspace, connect,
+    probe_host_key, resolve_ssh, trust_host_key,
 };
 use dbento_testkit::{
     InnerSshd, SSH_KEY_PASSPHRASE, SSH_KEY_USER, SSH_PASSWORD, SSH_USER, SshNet, ssh_net, sshd_on,
@@ -555,5 +556,61 @@ async fn a_session_runs_through_two_hops_from_a_config_alias_via_ssh_g() {
         scalar(&mut s, "SELECT 41 + 1").await,
         "42",
         "a query through both hops, resolved by ssh -G"
+    );
+}
+
+#[tokio::test]
+async fn the_probe_walks_the_chain_to_the_first_untrusted_hop() {
+    let c = chain("host = \"inner\"\nauth = \"password\"\n", CHAIN_CONFIG).await;
+    let secrets = SshSecrets::default();
+    let first = match probe_host_key(&c.ws, c.conn(), &c.env(), &secrets)
+        .await
+        .unwrap()
+    {
+        HostKeyStatus::Unknown(key) => key,
+        other @ (HostKeyStatus::Trusted | HostKeyStatus::Changed { .. } | _) => {
+            panic!("expected the jump host's key: {other:?}")
+        }
+    };
+    assert_eq!(
+        (first.host(), first.port(), first.fingerprint()),
+        (
+            "127.0.0.1",
+            c.net.ssh_port(),
+            c.net.fingerprint().to_owned()
+        ),
+        "the jump host first"
+    );
+    assert!(
+        !c.paths().ssh_known_hosts.exists(),
+        "a probe trusts nothing"
+    );
+    trust_host_key(&c.paths(), &first).unwrap();
+    let second = match probe_host_key(&c.ws, c.conn(), &c.env(), &secrets)
+        .await
+        .unwrap()
+    {
+        HostKeyStatus::Unknown(key) => key,
+        other @ (HostKeyStatus::Trusted | HostKeyStatus::Changed { .. } | _) => {
+            panic!("expected the final host's key: {other:?}")
+        }
+    };
+    assert_eq!(
+        (second.host(), second.fingerprint()),
+        (c.inner.alias(), c.inner.fingerprint().to_owned()),
+        "then the final host"
+    );
+    assert_eq!(second.via(), [c.hop_login(SSH_KEY_USER)], "with its route");
+    trust_host_key(&c.paths(), &second).unwrap();
+    let status = probe_host_key(&c.ws, c.conn(), &c.env(), &secrets)
+        .await
+        .unwrap();
+    assert_eq!(status, HostKeyStatus::Trusted, "every hop trusted");
+    assert_eq!(
+        std::fs::read_dir(c.home.path().join(".ssh"))
+            .unwrap()
+            .count(),
+        1,
+        "~/.ssh holds only the config"
     );
 }

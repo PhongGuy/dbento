@@ -1,8 +1,8 @@
 //! `ssh -G` through the system OpenSSH client on a temporary `-F` config: Match exec, `%`
 //! tokens, a refused key, and how its failures read once connecting.
 use dbento_core::{
-    ConnectError, ConnectionConfig, SshEnv, SshHome, SshResolveError, StatePaths, Workspace,
-    probe_host_key, resolve_ssh,
+    ConnectError, ConnectionConfig, SshEnv, SshHome, SshResolveError, SshSecrets, StatePaths,
+    Workspace, probe_host_key, resolve_ssh,
 };
 use std::path::{Path, PathBuf};
 
@@ -125,7 +125,7 @@ async fn ssh_g_failures_read_as_ssh_connect_errors() {
         ("ops@b", "a bad alias"),
     ] {
         let w = ws(&format!("host = \"{alias}\"\n"));
-        match probe_host_key(&w, w.declared("c").unwrap(), &env).await {
+        match probe_host_key(&w, w.declared("c").unwrap(), &env, &SshSecrets::default()).await {
             Err(ConnectError::SshConnect { address, message }) => {
                 assert_eq!(address, alias, "{why}: the ssh host is the address");
                 assert!(message.contains(alias), "{why}: {message}");
