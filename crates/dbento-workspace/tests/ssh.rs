@@ -298,6 +298,8 @@ fn bad_jump_entries_are_refused() {
         "h/p",
         "h;x",
         "a,b",
+        "a,b@h",
+        "ssh://a,b@h",
     ] {
         assert!(JumpSpec::parse(text).is_err(), "`{text}` must be refused");
     }

@@ -15,6 +15,10 @@ impl JumpSpec {
     /// Reads one comma-free entry: `[user@]host[:port]`, `ssh://[user@]host[:port]` or
     /// `[user@][v6]:port`. The error says why the entry is refused.
     pub fn parse(entry: &str) -> Result<JumpSpec, String> {
+        // Entries are comma-separated wherever ProxyJump is written, so a comma never belongs to one.
+        if entry.contains(',') {
+            return Err("must not hold `,`".to_owned());
+        }
         // The URI form may not percent-encode, so nothing escapes the checks below.
         let rest = match entry.strip_prefix("ssh://") {
             Some(rest) if rest.contains('%') => return Err("must not hold `%`".to_owned()),

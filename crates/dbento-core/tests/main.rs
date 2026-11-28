@@ -167,6 +167,7 @@ mod ssh_auth;
 mod ssh_hop_types;
 mod ssh_host_keys;
 mod ssh_jump;
+mod ssh_jump_resolve;
 mod ssh_known_hosts;
 mod ssh_link;
 mod ssh_mongo;

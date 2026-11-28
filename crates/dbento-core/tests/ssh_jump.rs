@@ -1,9 +1,9 @@
 //! Chains of SSH sessions: the sshd fixture as the jump host and a second, unpublished sshd
 //! as the final SSH server, which only the jump host can reach.
-use crate::ssh_support::{passphrase, password};
+use crate::ssh_support::{passphrase, password, scalar};
 use dbento_core::{
-    ConnectError, ConnectionConfig, ResolvedSsh, Secret, SshChainCheck, SshEnv, SshHome, SshHop,
-    SshSecrets, StatePaths, Workspace, resolve_ssh,
+    ConnectError, ConnectionConfig, ResolvedSsh, Secret, SessionOptions, SshChainCheck, SshEnv,
+    SshHome, SshHop, SshSecrets, StatePaths, Workspace, connect, resolve_ssh,
 };
 use dbento_testkit::{
     InnerSshd, SSH_KEY_PASSPHRASE, SSH_KEY_USER, SSH_PASSWORD, SSH_USER, SshNet, ssh_net, sshd_on,
@@ -493,4 +493,39 @@ async fn a_stalled_jump_host_is_noticed_by_keepalive() {
     }
     eprintln!("stalled jump host surfaced after {:?}", start.elapsed());
     c.net.unpause_sshd().await;
+}
+
+const CHAIN_CONFIG: &str = "Host inner\n  HostName {INNER}\n  User tunnel\n  ProxyJump bastion\nHost bastion\n  HostName 127.0.0.1\n  Port {PORT}\n  User keyed\n  IdentityFile {KEY}\n";
+
+#[tokio::test]
+async fn a_session_runs_through_two_hops_from_the_parsers_config() {
+    let c = chain("host = \"inner\"\nauth = \"password\"\n", CHAIN_CONFIG).await;
+    c.trust(&[c.bastion_line(), c.inner_line()]);
+    let r = resolve_ssh(c.conn(), c.ws.dir(), c.env().home()).unwrap();
+    assert_eq!(
+        r.jumps.iter().map(SshHop::login).collect::<Vec<_>>(),
+        [c.hop_login(SSH_KEY_USER)],
+        "one hop"
+    );
+    let mut opts = SessionOptions::default();
+    opts.ssh_env = Some(c.env());
+    opts.ssh_secrets = password(SSH_PASSWORD);
+    let mut s = connect(
+        &c.ws,
+        c.conn(),
+        Some(Secret::new(c.net.pg().password())),
+        opts,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        scalar(&mut s, "SELECT 41 + 1").await,
+        "42",
+        "a query through both hops"
+    );
+    drop(s);
+    settles("the chain closes with the session", async || {
+        c.inner.ssh_sessions().await == 0
+    })
+    .await;
 }

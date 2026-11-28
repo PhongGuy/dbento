@@ -123,8 +123,8 @@ Refused with `invalid` when the file is read:
 - `identity_file` together with `auth = "agent"` or `auth = "password"`;
 - a `jump` that is not a list of strings, or an entry with an empty or `-`-led user, a user
   with spaces, a host other than letters, digits, `.`, `-` and `_` (or an IPv6 address in
-  `[]`), a host starting with `-`, more than one `:` outside `[]`, a port outside 1-65535, or
-  `%` in the `ssh://` form;
+  `[]`), a host starting with `-`, more than one `:` outside `[]`, a port outside 1-65535, a
+  `,` anywhere, or `%` in the `ssh://` form;
 - any other key in the table, and a `password` key, which is refused as a secret.
 
 Refused when the connection is opened, since `~/.ssh/config` is read then, never at load.
@@ -143,9 +143,18 @@ Dbento then refuses:
 Without `ssh` on the PATH, Dbento reads `~/.ssh/config` itself and refuses:
 
 - a `Match` block anywhere in `~/.ssh/config` or a file it `Include`s;
-- `ProxyJump` or `ProxyCommand` (other than `none`) for the host;
+- `ProxyCommand` (other than `none`) for the host;
 - a `%` token in a value Dbento would use: `HostName`, and `User` or `IdentityFile` when
   `dbento.toml` does not set them.
+
+It follows the host's `ProxyJump` (unless `jump` is written) the way `ssh -J` does: each jump
+host is resolved from its own `Host` block, and only the first entry's own `ProxyJump` is
+followed. It refuses, before any traffic:
+
+- a jump host whose `ProxyCommand` is set, or a `%` token in its `HostName`, `User` or
+  `IdentityFile`;
+- a `ProxyJump` entry it cannot read, by the same rules as a `jump` entry;
+- a loop, more than 8 jump hosts, or the same host and port twice in the route.
 
 In each of these cases, write `host`, `port`, `user` and `identity_file` in `dbento.toml` instead.
 

@@ -399,11 +399,11 @@ pub(crate) fn resolved(
     env: &SshEnv,
 ) -> Result<ResolvedSsh, ConnectError> {
     resolve_ssh(conn, ws.dir(), env.home()).map_err(|e| match e {
-        SshResolveError::Unsupported { .. } | SshResolveError::NoSsh => {
-            ConnectError::SshUnsupported {
-                message: e.to_string(),
-            }
-        }
+        SshResolveError::Unsupported { .. }
+        | SshResolveError::Jump { .. }
+        | SshResolveError::NoSsh => ConnectError::SshUnsupported {
+            message: e.to_string(),
+        },
         SshResolveError::Config { .. }
         | SshResolveError::OpenSsh { .. }
         | SshResolveError::BadHost { .. } => ConnectError::SshConnect {

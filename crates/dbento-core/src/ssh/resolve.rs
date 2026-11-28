@@ -4,8 +4,9 @@
 //! resolves the alias; without one a parser does, refusing `Match` and `%` tokens. Constructs
 //! dbento cannot honour (the proxies, host-key overrides) refuse rather than half-apply.
 
+use super::jump::{build_chain, parse_entries};
 use super::{openssh, ssh_g};
-use crate::workspace::{ConnectionConfig, SshAuth, SshConfig, Workspace};
+use crate::workspace::{ConnectionConfig, JumpSpec, SshAuth, SshConfig, Workspace};
 use ssh2_config::{ParseRule, SshConfig as OpenSshConfig};
 use std::ffi::OsString;
 use std::fs::File;
@@ -19,6 +20,8 @@ const OPENSSH_LIMIT: Duration = Duration::from_secs(10);
 pub(super) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// The keys OpenSSH tries when nothing names one, in its order.
 pub(super) const DEFAULT_KEYS: [&str; 3] = ["id_ed25519", "id_ecdsa", "id_rsa"];
+/// The most jump hosts a route may pass through.
+pub const MAX_JUMPS: usize = 8;
 
 /// The home whose `.ssh/config` and default keys are read, the OS user name, and the
 /// OpenSSH client that resolves aliases, if any.
@@ -166,7 +169,7 @@ pub enum SshResolveError {
     Unsupported {
         /// `ssh.host` as written.
         alias: String,
-        /// "Match", "ProxyJump", "ProxyCommand", "a % token", or with `ssh -G` a host-key
+        /// "Match", "ProxyCommand", "a % token", or with `ssh -G` "ProxyJump" or a host-key
         /// override such as "HostKeyAlias".
         construct: &'static str,
         /// The main config file; the construct may be in a file it includes.
@@ -194,6 +197,15 @@ pub enum SshResolveError {
         /// The `ssh` program run.
         program: PathBuf,
         /// What went wrong, with ssh's stderr tail when it exited non-zero.
+        message: String,
+    },
+    /// The jump route cannot be built: a loop, more than [`MAX_JUMPS`] hosts, an endpoint
+    /// that appears twice, or a ProxyJump entry that cannot be read.
+    #[error("ssh host `{alias}`: {message}")]
+    Jump {
+        /// The host whose route is refused.
+        alias: String,
+        /// What is wrong with the route.
         message: String,
     },
     /// `ssh.host` holds characters ssh would read as an option, a user or a port.
@@ -240,13 +252,6 @@ pub fn resolve_ssh(
     }
     let params = config.query(alias);
     if params
-        .proxy_jump
-        .as_deref()
-        .is_some_and(|hops| !is_none(hops))
-    {
-        return Err(unsupported("ProxyJump"));
-    }
-    if params
         .unsupported_fields
         .get("proxycommand")
         .is_some_and(|args| !is_none(args))
@@ -260,28 +265,25 @@ pub fn resolve_ssh(
         .identity_file
         .filter(|_| ssh.identity_file().is_none())
         .unwrap_or_default();
-    let tokened = params
-        .host_name
-        .iter()
-        .chain(&config_user)
-        .any(|v| v.contains('%'))
-        || config_keys
-            .iter()
-            .any(|key| key.to_string_lossy().contains('%'));
-    if tokened {
+    if tokened(
+        params.host_name.as_ref(),
+        config_user.as_ref(),
+        &config_keys,
+    ) {
         return Err(unsupported("a % token"));
     }
 
     let identity_files = match ssh.identity_file() {
         Some(written) => vec![expand_key(written, home, ws_dir)],
         None if !config_keys.is_empty() => config_keys,
-        None => DEFAULT_KEYS
-            .iter()
-            .map(|name| home.dir.join(".ssh").join(name))
-            .filter(|path| path.is_file())
-            .collect(),
+        None => default_keys(home),
     };
-    Ok(ResolvedSsh {
+    // A written `jump` list replaces the host's own ProxyJump, which is then never read.
+    let entries = match ssh.jump() {
+        Some(written) => written.to_vec(),
+        None => own_entries(alias, params.proxy_jump.as_deref())?,
+    };
+    let mut resolved = ResolvedSsh {
         alias: alias.to_owned(),
         host_name: params.host_name.unwrap_or_else(|| alias.to_owned()),
         port: ssh.port().or(params.port).unwrap_or(DEFAULT_PORT),
@@ -295,7 +297,101 @@ pub fn resolve_ssh(
         keepalive: ssh.keepalive(),
         connect_timeout: params.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT),
         jumps: Vec::new(),
+    };
+    let keepalive = ssh.keepalive();
+    let mut hop = |entry: &JumpSpec, honour_own: bool| {
+        parser_hop(&config, &file, home, keepalive, entry, honour_own)
+    };
+    resolved.jumps = build_chain(
+        alias,
+        (&resolved.host_name, resolved.port),
+        &entries,
+        &mut hop,
+    )?;
+    Ok(resolved)
+}
+
+/// One jump entry resolved by the parser from its own Host block alone: the entry's user and
+/// port win over the block's, and its ProxyCommand or a `%` token in a taken value refuses.
+fn parser_hop(
+    config: &OpenSshConfig,
+    file: &Path,
+    home: &SshHome,
+    keepalive: bool,
+    entry: &JumpSpec,
+    honour_own: bool,
+) -> Result<(SshHop, Vec<JumpSpec>), SshResolveError> {
+    let alias = entry.host();
+    let unsupported = |construct| SshResolveError::Unsupported {
+        alias: alias.to_owned(),
+        construct,
+        file: file.to_owned(),
+        by_ssh: false,
+    };
+    let params = config.query(alias);
+    if params
+        .unsupported_fields
+        .get("proxycommand")
+        .is_some_and(|args| !is_none(args))
+    {
+        return Err(unsupported("ProxyCommand"));
+    }
+    let config_user = params.user.filter(|_| entry.user().is_none());
+    let config_keys = params.identity_file.unwrap_or_default();
+    if tokened(
+        params.host_name.as_ref(),
+        config_user.as_ref(),
+        &config_keys,
+    ) {
+        return Err(unsupported("a % token"));
+    }
+    let own = if honour_own {
+        own_entries(alias, params.proxy_jump.as_deref())?
+    } else {
+        Vec::new()
+    };
+    let hop = SshHop {
+        alias: alias.to_owned(),
+        host_name: params.host_name.unwrap_or_else(|| alias.to_owned()),
+        port: entry.port().or(params.port).unwrap_or(DEFAULT_PORT),
+        user: entry
+            .user()
+            .map(str::to_owned)
+            .or(config_user)
+            .unwrap_or_else(|| home.user.clone()),
+        identity_files: if config_keys.is_empty() {
+            default_keys(home)
+        } else {
+            config_keys
+        },
+        connect_timeout: params.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT),
+        keepalive,
+    };
+    Ok((hop, own))
+}
+
+/// `alias`'s own ProxyJump as entries; an unreadable entry refuses the route.
+fn own_entries(alias: &str, raw: Option<&[String]>) -> Result<Vec<JumpSpec>, SshResolveError> {
+    let words: Vec<&str> = raw.unwrap_or_default().iter().map(String::as_str).collect();
+    parse_entries(&words).map_err(|message| SshResolveError::Jump {
+        alias: alias.to_owned(),
+        message,
     })
+}
+
+/// Whether a `%` token sits in a value the parser would take; it cannot expand them.
+fn tokened(host_name: Option<&String>, user: Option<&String>, keys: &[PathBuf]) -> bool {
+    host_name.into_iter().chain(user).any(|v| v.contains('%'))
+        || keys.iter().any(|key| key.to_string_lossy().contains('%'))
+}
+
+/// OpenSSH's default keys that exist in the home, in its order.
+fn default_keys(home: &SshHome) -> Vec<PathBuf> {
+    DEFAULT_KEYS
+        .iter()
+        .map(|name| home.dir.join(".ssh").join(name))
+        .filter(|path| path.is_file())
+        .collect()
 }
 
 /// `conn` (whose ssh table is `ssh`) resolved by `program -G` against a `-F none` baseline,
