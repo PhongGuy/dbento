@@ -14,10 +14,10 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use dbento_testkit::pg_container;
+use testcontainers_modules::testcontainers::bollard::Docker;
 use testcontainers_modules::testcontainers::bollard::query_parameters::{
     ListContainersOptions, RemoveContainerOptions,
 };
-use testcontainers_modules::testcontainers::bollard::{API_DEFAULT_VERSION, Docker};
 
 /// Set in the child's environment; the same test then plays the child instead of the parent.
 const CHILD: &str = "DBENTO_TESTKIT_INTERRUPT_CHILD";
@@ -29,9 +29,9 @@ const ARM_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long the child may take to die once signalled.
 const DEATH_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// `DOCKER_HOST` when set (rootless podman locally), else Docker's own socket (CI).
 fn engine() -> Docker {
-    let host = std::env::var("DOCKER_HOST").expect("the interrupt test needs DOCKER_HOST");
-    Docker::connect_with_unix(&host, 120, API_DEFAULT_VERSION).expect("container engine")
+    Docker::connect_with_defaults().expect("container engine")
 }
 
 /// Ids of every container, running or not, labelled with `pid`.
