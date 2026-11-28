@@ -16,8 +16,8 @@ use testcontainers_modules::testcontainers::{
 use tokio::io::AsyncBufReadExt as _;
 
 use super::{
-    ATTEMPT_LABEL, NEXT_ATTEMPT, PgDb, engine, remove_labelled, retry_start, server_tls, start,
-    start_hint, tls_script, wait_ready,
+    ATTEMPT_LABEL, NEXT_ATTEMPT, PgDb, engine, network_alias, remove_labelled, retry_start,
+    server_tls, start, start_hint, tls_script, wait_ready,
 };
 
 /// Password login, forwarding allowed.
@@ -391,4 +391,183 @@ fn fnv1a(parts: &[&str]) -> u64 {
         .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
         })
+}
+
+/// Regenerates the host key before sshd starts, so each inner sshd differs from the image's
+/// baked key and from its siblings; `exec` keeps sshd as PID 1.
+const INNER_CMD: [&str; 3] = [
+    "sh",
+    "-c",
+    "rm -f /etc/ssh/ssh_host_* && ssh-keygen -q -t ed25519 -N '' -C '' -f /etc/ssh/ssh_host_ed25519_key && exec /usr/sbin/sshd -D -e",
+];
+
+/// An sshd from the same image on an existing network, reachable only through the bastion,
+/// with a host key generated at start. Drop inside a tokio runtime.
+pub struct InnerSshd {
+    container: ContainerAsync<GenericImage>,
+    alias: String,
+    host_key: String,
+    fingerprint: String,
+}
+
+impl InnerSshd {
+    /// Its DNS name on the network; it listens on 22.
+    pub fn alias(&self) -> &str {
+        &self.alias
+    }
+    /// The container id, for [`published_ips`].
+    pub fn id(&self) -> &str {
+        self.container.id()
+    }
+    /// The host key as `ssh-ed25519 AAAA...`, without a comment.
+    pub fn host_key(&self) -> &str {
+        &self.host_key
+    }
+    /// The host key's `SHA256:...` fingerprint.
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+    /// How many TCP sessions on port 22 this sshd holds established.
+    pub async fn ssh_sessions(&self) -> usize {
+        let out = exec_stdout(
+            &self.container,
+            [
+                "sh",
+                "-c",
+                "netstat -tn | awk '$4 ~ /:22$/ && $6 == \"ESTABLISHED\"' | wc -l",
+            ],
+            &[0],
+        )
+        .await;
+        out.trim()
+            .parse()
+            .unwrap_or_else(|e| panic!("netstat count {out:?}: {e}"))
+    }
+}
+
+/// Starts an unpublished sshd on `network` under a fresh alias. The image's users, passwords
+/// and client keys ([`SshNet::client_key`]) work on it as on the bastion.
+pub async fn sshd_on(network: &str) -> InnerSshd {
+    let alias = network_alias("sshd");
+    let container = start_inner_sshd(network, &alias).await;
+    // Readiness first: the host key is only final once the start command's ssh-keygen ran.
+    wait_ready(&container, "inner sshd", || async {
+        let out = exec_stdout(
+            &container,
+            [
+                "sh",
+                "-c",
+                "netstat -tln | grep -q ':22 ' && echo up || true",
+            ],
+            &[0],
+        )
+        .await;
+        if out.trim() == "up" {
+            Ok(())
+        } else {
+            Err("sshd is not listening on 22 yet".to_owned())
+        }
+    })
+    .await;
+    let host_pub = exec_stdout(
+        &container,
+        ["cat", "/etc/ssh/ssh_host_ed25519_key.pub"],
+        &[0],
+    )
+    .await;
+    let host_key = host_pub
+        .split_whitespace()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let listed = exec_stdout(
+        &container,
+        ["ssh-keygen", "-lf", "/etc/ssh/ssh_host_ed25519_key.pub"],
+        &[0],
+    )
+    .await;
+    let fingerprint = listed
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or_else(|| panic!("ssh-keygen -l printed {listed:?}"))
+        .to_owned();
+    InnerSshd {
+        container,
+        alias,
+        host_key,
+        fingerprint,
+    }
+}
+
+impl SshNet {
+    /// Kills every sshd process but PID 1 (the listener), closing each SSH connection.
+    pub async fn kill_ssh_sessions(&self) {
+        // Walks /proc rather than trusting pgrep, whose match on Alpine's busybox varies.
+        exec_stdout(
+            &self.sshd,
+            [
+                "sh",
+                "-c",
+                "for d in /proc/[0-9]*; do p=${d#/proc/}; [ \"$p\" = 1 ] && continue; \
+                 case \"$(cat $d/comm 2>/dev/null)\" in sshd*) kill -9 \"$p\";; esac; done; true",
+            ],
+            &[0],
+        )
+        .await;
+    }
+    /// Freezes the bastion container (measurement only).
+    pub async fn pause_sshd(&self) {
+        self.sshd
+            .pause()
+            .await
+            .unwrap_or_else(|e| panic!("pausing the sshd container: {e}"));
+    }
+    /// Thaws a bastion [`SshNet::pause_sshd`] froze.
+    pub async fn unpause_sshd(&self) {
+        self.sshd
+            .unpause()
+            .await
+            .unwrap_or_else(|e| panic!("unpausing the sshd container: {e}"));
+    }
+}
+
+/// As `start_sshd`, but named `alias`, publishing no port, and with a fresh host key.
+async fn start_inner_sshd(network: &str, alias: &str) -> ContainerAsync<GenericImage> {
+    let tag = format!("{:016x}", fnv1a(&[DOCKERFILE, SSHD_CONFIG]));
+    let image = GenericBuildableImage::new(IMAGE, &tag)
+        .with_dockerfile_string(DOCKERFILE)
+        .with_data(SSHD_CONFIG, "./sshd_config")
+        .build_image_with(BuildImageOptions::new().with_skip_if_exists(true))
+        .await
+        .unwrap_or_else(|e| panic!("cannot build the sshd test image: {e}"));
+    retry_start(|_| {
+        let attempt = format!(
+            "{}-{}",
+            std::process::id(),
+            NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed)
+        );
+        let request = image
+            .clone()
+            .with_cmd(INNER_CMD)
+            .with_network(network)
+            .with_container_name(alias)
+            .with_label("dbento.role", "test")
+            .with_label("dbento.pid", std::process::id().to_string())
+            .with_label(ATTEMPT_LABEL, attempt.clone())
+            .with_host_config_modifier(|h| {
+                h.publish_all_ports = Some(false);
+                own_oom_score(h);
+            });
+        async move {
+            match request.start().await {
+                Ok(container) => Ok(container),
+                Err(e) => {
+                    remove_labelled(&format!("{ATTEMPT_LABEL}={attempt}")).await;
+                    Err(e.to_string())
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|e| panic!("{}", start_hint(&e)))
 }
