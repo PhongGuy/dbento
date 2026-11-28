@@ -97,24 +97,74 @@ fn expand(
             return Err(Stop::Shape(format!("loop through `{}`", entry.host())));
         }
     }
-    // The target sits at the bottom of the stack, so it may hold MAX_JUMPS hops at most.
-    if stack.len() > MAX_JUMPS {
-        return Err(too_long());
-    }
+    // Every hop on the stack above the target is resolved but not yet in the chain, so the
+    // limit counts both (the stack's extra slot is the target) and refuses before resolving
+    // one hop too many.
+    let room = |stack: &[String], chain: &[SshHop]| {
+        if chain.len() + stack.len() > MAX_JUMPS {
+            Err(too_long())
+        } else {
+            Ok(())
+        }
+    };
+    room(stack, chain)?;
     let (hop, own) = resolve_hop(first, true).map_err(Stop::Hop)?;
     stack.push(first.host().to_owned());
     expand(stack, &own, resolve_hop, chain)?;
     stack.pop();
     chain.push(hop);
     for entry in rest {
-        if chain.len() >= MAX_JUMPS {
-            return Err(too_long());
-        }
+        room(stack, chain)?;
         let (hop, _) = resolve_hop(entry, false).map_err(Stop::Hop)?;
         chain.push(hop);
     }
-    if chain.len() > MAX_JUMPS {
-        return Err(too_long());
-    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_JUMPS, SshResolveError, build_chain};
+    use crate::ssh::resolve::SshHop;
+    use crate::workspace::JumpSpec;
+    use std::time::Duration;
+
+    fn specs(list: &str) -> Vec<JumpSpec> {
+        list.split(',')
+            .filter(|e| !e.is_empty())
+            .map(|e| JumpSpec::parse(e).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_deep_and_wide_route_refuses_before_resolving_more_than_max_jumps_hops() {
+        // a1 -> a2 -> ... -> a7 -> b1..b8: fifteen hops, each resolution counted.
+        let own = |alias: &str| match alias {
+            "a7" => specs("b1,b2,b3,b4,b5,b6,b7,b8"),
+            a if a.starts_with('a') => {
+                let n: u32 = a[1..].parse().unwrap();
+                specs(&format!("a{}", n + 1))
+            }
+            _ => Vec::new(),
+        };
+        let mut calls = 0;
+        let mut resolve = |e: &JumpSpec, honour: bool| {
+            calls += 1;
+            let hop = SshHop::new(
+                e.host(),
+                e.host(),
+                22,
+                "u",
+                Vec::new(),
+                Duration::from_secs(1),
+                true,
+            );
+            Ok::<_, SshResolveError>((hop, if honour { own(e.host()) } else { Vec::new() }))
+        };
+        let r = build_chain("db", ("db", 22), &specs("a1"), &mut resolve);
+        assert!(
+            matches!(&r, Err(SshResolveError::Jump { message, .. }) if message.contains("more than 8")),
+            "{r:?}"
+        );
+        assert!(calls <= MAX_JUMPS, "resolved {calls} hops before refusing");
+    }
 }

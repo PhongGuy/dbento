@@ -185,6 +185,43 @@ fn more_than_max_jumps_refuses_and_exactly_max_is_accepted() {
 }
 
 #[test]
+fn the_limit_counts_hops_across_nested_and_wide_routes() {
+    // db -> a1,w1..wN; a1 -> a2,x1; a2 -> y1,y2: the route is y1,y2,a2,x1,a1,w1..wN.
+    let config = |wide: usize| {
+        let w = (1..=wide).map(|i| format!(",w{i}")).collect::<String>();
+        format!(
+            "Host db\n  ProxyJump a1{w}\nHost a1\n  ProxyJump a2,x1\nHost a2\n  ProxyJump y1,y2\n"
+        )
+    };
+    let (_d, r) = resolve("host = \"db\"\n", &config(3), &[]);
+    let names: Vec<String> = r.unwrap().jumps.iter().map(|h| h.alias.clone()).collect();
+    assert_eq!(
+        names,
+        ["y1", "y2", "a2", "x1", "a1", "w1", "w2", "w3"],
+        "eight hops through nested and wide routes are fine"
+    );
+    let (_d, r) = resolve("host = \"db\"\n", &config(4), &[]);
+    jump_error(r, "more than 8 jump hosts");
+}
+
+#[test]
+fn a_deep_route_with_a_wide_innermost_list_refuses() {
+    // Seven nested hops, the innermost jumping through eight more: fifteen in all.
+    let deep: String = (1..=7)
+        .map(|i| match i {
+            7 => "Host a7\n  ProxyJump b1,b2,b3,b4,b5,b6,b7,b8\n".to_owned(),
+            _ => format!("Host a{i}\n  ProxyJump a{}\n", i + 1),
+        })
+        .collect();
+    let (_d, r) = resolve(
+        "host = \"db\"\n",
+        &format!("Host db\n  ProxyJump a1\n{deep}"),
+        &[],
+    );
+    jump_error(r, "more than 8 jump hosts");
+}
+
+#[test]
 fn a_duplicate_endpoint_refuses() {
     let (_d, r) = resolve(
         "host = \"db\"\n",
