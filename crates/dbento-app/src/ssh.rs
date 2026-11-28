@@ -62,6 +62,9 @@ pub const CONNECT_HINT: &str =
 /// The fix for an SSH login that every method failed.
 pub const AUTH_HINT: &str = "Store the SSH password or key passphrase from Edit connection, or check that your SSH agent holds the key.";
 
+/// The fix for a jump host's failed sign-in, which never uses the connection's stored secrets.
+pub const JUMP_AUTH_HINT: &str = "A jump host signs in with your SSH agent or its own IdentityFile in ~/.ssh/config. Add its key to the agent; jump host passwords are not supported yet.";
+
 /// The fix for a tunnel the SSH server would not open to the database.
 pub const TUNNEL_HINT: &str = "The SSH server could not reach the database. Check the database host as the SSH server sees it (localhost means the SSH server itself) and that the server allows TCP forwarding.";
 
@@ -97,6 +100,7 @@ pub fn unknown_key(conn: &str, e: &ConnectError) -> Option<HostKeyPrompt<HostKey
         port: *port,
         fingerprint: key.fingerprint(),
         key: key.clone(),
+        via: key.via().to_vec(),
     })
 }
 
@@ -106,8 +110,14 @@ pub fn unknown_key(conn: &str, e: &ConnectError) -> Option<HostKeyPrompt<HostKey
 pub fn ssh_hint(conn: &str, e: &ConnectError, ctx: &SshContext) -> Option<String> {
     if let ConnectError::SshConnect { .. } = e {
         Some(CONNECT_HINT.to_owned())
-    } else if let ConnectError::SshAuth { .. } = e {
-        Some(AUTH_HINT.to_owned())
+    } else if let ConnectError::SshAuth { message } = e {
+        // Core marks a hop's sign-in failure with "(jump host N of M)".
+        let hint = if message.contains("(jump host ") {
+            JUMP_AUTH_HINT
+        } else {
+            AUTH_HINT
+        };
+        Some(hint.to_owned())
     } else if let ConnectError::SshTunnel { .. } = e {
         Some(TUNNEL_HINT.to_owned())
     } else if let ConnectError::SshHostKeyUnknown { .. } = e {

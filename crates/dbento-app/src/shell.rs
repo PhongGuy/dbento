@@ -294,7 +294,7 @@ fn serve_host_keys(ssh: &SshContext, window: &mut Window, cx: &mut Context<Shell
             let Some(state) = state.clone() else {
                 return Some(HostKeyAnswer::Declined);
             };
-            let spec = host_key_ask(&p.connection, &p.host, p.port, &p.fingerprint);
+            let spec = host_key_ask(&p.connection, &p.host, p.port, &p.fingerprint, &p.via);
             let reply = this
                 .update_in(cx, |_, window, cx| ask(spec, window, cx))
                 .ok()?;
