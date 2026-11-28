@@ -281,7 +281,7 @@ pub fn explain_warning(err: &ExplainError, engine: Engine, title: &str) -> Strin
         ExplainError::AlreadyExplain => {
             "This is already an EXPLAIN. Run it to see its plan.".to_owned()
         }
-        ExplainError::NotExplainable => {
+        ExplainError::NotExplainable { .. } => {
             let statements = match engine {
                 Engine::Sqlite => "SELECT, WITH, VALUES, INSERT, UPDATE, DELETE or REPLACE",
                 Engine::Mysql => "SELECT, WITH, VALUES, TABLE, INSERT, UPDATE, DELETE or REPLACE",
