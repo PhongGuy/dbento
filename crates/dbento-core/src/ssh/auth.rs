@@ -21,7 +21,6 @@ pub(crate) struct Login<'a> {
     pub user: &'a str,
     pub host_name: &'a str,
     pub port: u16,
-    #[expect(dead_code, reason = "the jump-host sign-in hint reads it")]
     pub alias: &'a str,
     pub identity_files: &'a [PathBuf],
     pub auth: Option<SshAuth>,
@@ -30,7 +29,6 @@ pub(crate) struct Login<'a> {
     pub withheld: Option<&'a str>,
     pub passphrase: Option<&'a Secret>,
     /// `(N, M)` for "jump host N of M"; `None` for the target.
-    #[expect(dead_code, reason = "the jump-host sign-in failure reads it")]
     pub hop: Option<(usize, usize)>,
 }
 
@@ -50,9 +48,11 @@ pub(crate) async fn authenticate<H: Handler>(
     env: &SshEnv,
     conn: &ConnectionConfig,
 ) -> Result<(), ConnectError> {
-    let order = match login.auth {
-        Some(only) => vec![only],
-        None => vec![SshAuth::Agent, SshAuth::Key, SshAuth::Password],
+    let order = match (login.hop, login.auth) {
+        // A jump host never reaches the password step: the one stored password is the target's.
+        (Some(_), _) => vec![SshAuth::Agent, SshAuth::Key],
+        (None, Some(only)) => vec![only],
+        (None, None) => vec![SshAuth::Agent, SshAuth::Key, SshAuth::Password],
     };
     let mut tries = Tries::new(handle);
     for method in order {
@@ -198,6 +198,10 @@ impl<'h, H: Handler> Tries<'h, H> {
     /// Sends the stored password, or records that none is stored or that it belongs to
     /// another login. Only the logins are named in the step; neither is secret.
     async fn password(&mut self, login: &Login<'_>) -> bool {
+        // Never sent to a jump host, even if a caller built its view with a password.
+        if login.hop.is_some() {
+            return false;
+        }
         let Some(password) = login.password else {
             self.want_password = true;
             let step = match login.withheld {
@@ -260,20 +264,33 @@ impl<'h, H: Handler> Tries<'h, H> {
         self.rsa_hash.flatten()
     }
 
-    /// The failure text: the login, every step, the secret hint and the server's methods.
+    /// The failure text: the login and its place on the route, every step, the hint and the
+    /// server's methods. A jump host's hint points at its agent and keys, never at the
+    /// target's secrets.
     fn failure(&self, login: &Login<'_>, conn: &ConnectionConfig) -> String {
+        let place = login
+            .hop
+            .map(|(n, m)| format!(" (jump host {n} of {m})"))
+            .unwrap_or_default();
         let mut text = format!(
-            "could not sign in as {}; tried {}",
+            "could not sign in as {}{place}; tried {}",
             login.login(),
             self.steps.join("; ")
         );
-        let owner = conn.secret_owner();
-        for (wanted, flag) in [
-            (self.want_password, "--ssh-password"),
-            (self.want_passphrase, "--ssh-key-passphrase"),
-        ] {
-            if wanted {
-                text.push_str(&format!(". Set it with `dbento secret set {owner} {flag}`"));
+        if login.hop.is_some() {
+            text.push_str(&format!(
+                ". Jump hosts sign in with ssh-agent or their own IdentityFile; add the key to ssh-agent or set IdentityFile for `{}` in ~/.ssh/config",
+                login.alias
+            ));
+        } else {
+            let owner = conn.secret_owner();
+            for (wanted, flag) in [
+                (self.want_password, "--ssh-password"),
+                (self.want_passphrase, "--ssh-key-passphrase"),
+            ] {
+                if wanted {
+                    text.push_str(&format!(". Set it with `dbento secret set {owner} {flag}`"));
+                }
             }
         }
         if let Some(set) = &self.remaining {

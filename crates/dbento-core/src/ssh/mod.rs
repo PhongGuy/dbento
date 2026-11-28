@@ -17,7 +17,7 @@ pub use known_hosts::{
     trust_host_key, user_known_hosts_lists,
 };
 pub(crate) use link::{Dialer, SshLink, SshStream, resolved, tunnel_target};
-pub use link::{SshEnv, probe_host_key, ssh_channel_check};
+pub use link::{SshChainCheck, SshEnv, probe_host_key, ssh_channel_check};
 pub use resolve::{ResolvedSsh, SshHome, SshHop, SshResolveError, resolve_ssh, ssh_warnings};
 
 /// Whether a connection on `engine` can reach its server through SSH in this build:
