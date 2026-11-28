@@ -176,6 +176,8 @@ mod ssh_mssql;
 mod ssh_mysql;
 #[cfg(unix)]
 mod ssh_openssh;
+#[cfg(unix)]
+mod ssh_openssh_jump;
 mod ssh_openssh_real;
 mod ssh_postgres;
 mod ssh_redis;

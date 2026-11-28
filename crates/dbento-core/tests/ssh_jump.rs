@@ -529,3 +529,31 @@ async fn a_session_runs_through_two_hops_from_the_parsers_config() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_session_runs_through_two_hops_from_a_config_alias_via_ssh_g() {
+    let Some(ssh) = crate::ssh_openssh_real::system_ssh() else {
+        return;
+    };
+    let c = chain("host = \"inner\"\nauth = \"password\"\n", CHAIN_CONFIG).await;
+    c.trust(&[c.bastion_line(), c.inner_line()]);
+    let home = SshHome::new(c.home.path(), "tester")
+        .with_openssh(ssh, Some(c.home.path().join(".ssh/config")));
+    let env = SshEnv::new(home, c.paths().ssh_known_hosts);
+    let mut opts = SessionOptions::default();
+    opts.ssh_env = Some(env);
+    opts.ssh_secrets = password(SSH_PASSWORD);
+    let mut s = connect(
+        &c.ws,
+        c.conn(),
+        Some(Secret::new(c.net.pg().password())),
+        opts,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        scalar(&mut s, "SELECT 41 + 1").await,
+        "42",
+        "a query through both hops, resolved by ssh -G"
+    );
+}
