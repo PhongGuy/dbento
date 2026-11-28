@@ -1,6 +1,7 @@
 //! The explain request: one checked statement and the exact text each engine is sent.
 use dbento_core::{
     Engine, ExplainError, ExplainMode, Unguarded, Writes, explain_request, explain_text,
+    explainable_statements,
 };
 
 #[test]
@@ -62,8 +63,14 @@ fn refusals_come_in_check_order() {
             e("-- c\n/* x */ explain analyze delete from t"),
             ExplainError::AlreadyExplain
         );
-        assert_eq!(e("CREATE TABLE x(a int)"), ExplainError::NotExplainable);
-        assert_eq!(e("/* lead */ SELECT 1"), ExplainError::NotExplainable);
+        assert_eq!(
+            e("CREATE TABLE x(a int)"),
+            ExplainError::NotExplainable { engine }
+        );
+        assert_eq!(
+            e("/* lead */ SELECT 1"),
+            ExplainError::NotExplainable { engine }
+        );
     }
     assert_eq!(
         ExplainError::AlreadyExplain.to_string(),
@@ -145,5 +152,95 @@ fn mysql_plans_as_json_and_analyzes_only_confirmed_reads() {
     assert_eq!(
         explain_text(Engine::Mysql, " SELECT 1 ").unwrap(),
         "EXPLAIN SELECT 1"
+    );
+}
+
+const MERGE: &str = "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE";
+
+#[test]
+fn mysql_refuses_merge_before_any_round_trip() {
+    let refused = ExplainError::NotExplainable {
+        engine: Engine::Mysql,
+    };
+    assert_eq!(
+        explain_request(Engine::Mysql, MERGE, ExplainMode::Plan),
+        Err(refused.clone())
+    );
+    assert_eq!(explain_text(Engine::Mysql, MERGE), Err(refused));
+}
+
+#[test]
+fn each_engine_refuses_the_statements_its_server_cannot_explain() {
+    for (engine, sql) in [
+        (Engine::Postgres, "REPLACE INTO t VALUES (1)"),
+        (Engine::Sqlite, "TABLE t"),
+        (Engine::Sqlite, MERGE),
+    ] {
+        assert_eq!(
+            explain_request(engine, sql, ExplainMode::Plan),
+            Err(ExplainError::NotExplainable { engine }),
+            "{engine:?} {sql}"
+        );
+    }
+}
+
+#[test]
+fn every_listed_keyword_is_accepted_on_its_engine() {
+    let example = |keyword: &str| match keyword {
+        "SELECT" => "SELECT 1",
+        "WITH" => "WITH x AS (SELECT 1) SELECT * FROM x",
+        "VALUES" => "VALUES (1)",
+        "TABLE" => "TABLE t",
+        "INSERT" => "INSERT INTO t VALUES (1)",
+        "UPDATE" => "UPDATE t SET a = 1",
+        "DELETE" => "DELETE FROM t",
+        "MERGE" => MERGE,
+        "REPLACE" => "REPLACE INTO t VALUES (1)",
+        other => panic!("no example for {other}"),
+    };
+    let expected: [(Engine, &[&str]); 3] = [
+        (
+            Engine::Postgres,
+            &[
+                "SELECT", "WITH", "VALUES", "TABLE", "INSERT", "UPDATE", "DELETE", "MERGE",
+            ],
+        ),
+        (
+            Engine::Sqlite,
+            &[
+                "SELECT", "WITH", "VALUES", "INSERT", "UPDATE", "DELETE", "REPLACE",
+            ],
+        ),
+        (
+            Engine::Mysql,
+            &[
+                "SELECT", "WITH", "VALUES", "TABLE", "INSERT", "UPDATE", "DELETE", "REPLACE",
+            ],
+        ),
+    ];
+    for (engine, list) in expected {
+        assert_eq!(explainable_statements(engine), list, "{engine:?}");
+        for keyword in list {
+            let sql = example(keyword);
+            assert!(
+                explain_request(engine, sql, ExplainMode::Plan).is_ok(),
+                "{engine:?} {sql}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_refusal_names_the_engine_list() {
+    let text = |engine| ExplainError::NotExplainable { engine }.to_string();
+    let mysql = text(Engine::Mysql);
+    assert!(
+        mysql.contains("REPLACE") && !mysql.contains("MERGE"),
+        "{mysql}"
+    );
+    let postgres = text(Engine::Postgres);
+    assert!(
+        postgres.contains("MERGE") && !postgres.contains("REPLACE"),
+        "{postgres}"
     );
 }

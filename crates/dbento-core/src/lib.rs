@@ -116,7 +116,7 @@ pub use classify::leading_keyword;
 mod explain;
 pub use explain::{
     Actual, ExplainError, ExplainMode, ExplainOutput, ExplainRequest, Plan, PlanNode,
-    PlanParseError, explain_request, explain_text,
+    PlanParseError, explain_request, explain_text, explainable_list, explainable_statements,
 };
 mod fkeys;
 pub use fkeys::{FkDirection, ForeignKey};
