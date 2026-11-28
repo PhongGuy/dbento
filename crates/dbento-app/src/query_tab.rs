@@ -12,7 +12,7 @@ use std::sync::Arc;
 use dbento_core::{
     ConnectionConfig, Engine, ExplainError, ExplainMode, ObjectKey, QueryLanguage,
     ReadOnlyEnforcement, RelationRef, Unguarded, Workspace, display_key, explain_request,
-    read_only_residual,
+    explainable_list, read_only_residual,
 };
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -272,30 +272,19 @@ fn flush_command(sql: &str) -> &'static str {
     }
 }
 
-/// What the explain shortcut says when `err` refuses the statement on `engine`, which prose
-/// calls `title`: a sentence listing only the statements that engine has.
-pub fn explain_warning(err: &ExplainError, engine: Engine, title: &str) -> String {
+/// What the explain shortcut says when `err` refuses the statement on the engine prose calls
+/// `title`: a sentence listing only the statements that engine has, taken from the error.
+pub fn explain_warning(err: &ExplainError, _engine: Engine, title: &str) -> String {
     match err {
         ExplainError::UnsupportedEngine => format!("EXPLAIN is not available for {title} yet."),
         ExplainError::NotOneStatement => "Select one statement to explain.".to_owned(),
         ExplainError::AlreadyExplain => {
             "This is already an EXPLAIN. Run it to see its plan.".to_owned()
         }
-        ExplainError::NotExplainable => {
-            let statements = match engine {
-                Engine::Sqlite => "SELECT, WITH, VALUES, INSERT, UPDATE, DELETE or REPLACE",
-                Engine::Mysql => "SELECT, WITH, VALUES, TABLE, INSERT, UPDATE, DELETE or REPLACE",
-                Engine::Postgres
-                | Engine::Mssql
-                | Engine::Duckdb
-                | Engine::Mongodb
-                | Engine::Surrealdb
-                | Engine::Redis
-                | Engine::Dynamodb
-                | Engine::S3 => "SELECT, WITH, VALUES, TABLE, INSERT, UPDATE, DELETE or MERGE",
-            };
-            format!("Only {statements} can be explained on {title}, and not after a block comment.")
-        }
+        ExplainError::NotExplainable { engine: refused } => format!(
+            "Only {} can be explained on {title}, and not after a block comment.",
+            explainable_list(*refused)
+        ),
         other => format!("{other}."),
     }
 }

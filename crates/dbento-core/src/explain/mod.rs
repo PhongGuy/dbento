@@ -11,11 +11,39 @@ use crate::classify::{leading_keyword, mysql_classification, pg_classification};
 use crate::ranges::statement_ranges;
 use crate::session::{Classification, Writes};
 
-/// The statements whose plan can be shown. Anything else, `ANALYZE`, an option list in
-/// parentheses or a nested `EXPLAIN` included, is refused before connecting.
-const EXPLAINABLE: &[&str] = &[
-    "SELECT", "WITH", "VALUES", "TABLE", "INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE",
-];
+/// The leading keywords whose plan `engine` can show, in the order prose lists them; empty
+/// for an engine without EXPLAIN. Anything else, `ANALYZE`, an option list in parentheses or a
+/// nested `EXPLAIN` included, is refused before connecting.
+pub fn explainable_statements(engine: Engine) -> &'static [&'static str] {
+    match engine {
+        Engine::Postgres => &[
+            "SELECT", "WITH", "VALUES", "TABLE", "INSERT", "UPDATE", "DELETE", "MERGE",
+        ],
+        Engine::Sqlite => &[
+            "SELECT", "WITH", "VALUES", "INSERT", "UPDATE", "DELETE", "REPLACE",
+        ],
+        // MariaDB shares this list: its flavour is only known once connected.
+        Engine::Mysql => &[
+            "SELECT", "WITH", "VALUES", "TABLE", "INSERT", "UPDATE", "DELETE", "REPLACE",
+        ],
+        Engine::Mssql
+        | Engine::Duckdb
+        | Engine::Mongodb
+        | Engine::Surrealdb
+        | Engine::Redis
+        | Engine::Dynamodb
+        | Engine::S3 => &[],
+    }
+}
+
+/// `engine`'s explainable statements as prose: "A, B, ... or Z".
+pub fn explainable_list(engine: Engine) -> String {
+    match explainable_statements(engine) {
+        [] => String::new(),
+        [only] => (*only).to_owned(),
+        [init @ .., last] => format!("{} or {last}", init.join(", ")),
+    }
+}
 
 /// How much the database does for a plan.
 #[non_exhaustive]
@@ -65,9 +93,13 @@ pub enum ExplainError {
     AlreadyExplain,
     /// The statement's leading keyword is outside the allowlist, or a block comment hides it.
     #[error(
-        "only SELECT, WITH, VALUES, TABLE, INSERT, UPDATE, DELETE, MERGE or REPLACE can be explained, without a leading block comment"
+        "only {} can be explained on this engine, without a leading block comment",
+        explainable_list(*engine)
     )]
-    NotExplainable,
+    NotExplainable {
+        /// The engine whose list refused it.
+        engine: Engine,
+    },
 }
 
 /// Checks `statement` and builds its JSON EXPLAIN on Postgres, its JSON or ANALYZE tree
@@ -175,8 +207,8 @@ fn check(engine: Engine, statement: &str) -> Result<&str, ExplainError> {
     if leading_keyword(statement).eq_ignore_ascii_case("EXPLAIN") {
         return Err(ExplainError::AlreadyExplain);
     }
-    if !explainable(statement) {
-        return Err(ExplainError::NotExplainable);
+    if !explainable(statement, explainable_statements(engine)) {
+        return Err(ExplainError::NotExplainable { engine });
     }
     Ok(statement.trim())
 }
@@ -190,11 +222,11 @@ fn prefixed(engine: Engine, prefix: &str, inner: &str) -> Result<String, Explain
     Ok(sql)
 }
 
-/// Whether `sql` opens with an EXPLAINABLE keyword as a whole word, after only ASCII
+/// Whether `sql` opens with one of `keywords` as a whole word, after only ASCII
 /// whitespace and line comments, each ended at the first CR or LF as Postgres ends them.
 /// Block comments are refused there: Postgres nests them, so skipping one without its lexer
 /// could hide an `ANALYZE` that would land right after `EXPLAIN`.
-fn explainable(sql: &str) -> bool {
+fn explainable(sql: &str, keywords: &[&str]) -> bool {
     let blank = |s: &str| {
         s.trim_start_matches(|c: char| c.is_ascii_whitespace())
             .to_owned()
@@ -206,7 +238,5 @@ fn explainable(sql: &str) -> bool {
     let end = rest
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
         .unwrap_or(rest.len());
-    EXPLAINABLE
-        .iter()
-        .any(|k| rest[..end].eq_ignore_ascii_case(k))
+    keywords.iter().any(|k| rest[..end].eq_ignore_ascii_case(k))
 }

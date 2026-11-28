@@ -101,6 +101,12 @@ async fn the_explain_tool_is_listed_read_only_and_says_it_never_runs_the_stateme
     assert_eq!(hints.read_only_hint, Some(true));
     let description = tool.description.expect("description");
     assert!(description.contains("ANALYZE"), "{description}");
+    // No one list of statements for every engine: the connection's engine decides.
+    let sql = tool.input_schema["properties"]["sql"]["description"].to_string();
+    for text in [&*description, &sql] {
+        assert!(!text.contains("MERGE or REPLACE"), "{text}");
+        assert!(text.contains("connection's engine"), "{text}");
+    }
 }
 
 #[tokio::test]
@@ -201,4 +207,28 @@ async fn postgres_explain_cannot_write_through_a_volatile_function() {
         db.scalar("SELECT count(*) FROM t").await.as_deref(),
         Some("1")
     );
+}
+
+/// A MySQL connection on a closed loopback port: `explain` refuses before it dials.
+const MY_UNDIALLED: &str = "dbento = 1\n[connections.my]\nengine = \"mysql\"\nhost = \"127.0.0.1\"\nport = 1\nuser = \"u\"\nsecret = \"none\"\n";
+
+#[tokio::test]
+async fn the_refusal_names_only_the_statements_the_engine_can_explain() {
+    let merge = "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE";
+    let lite_server = TestServer::sqlite(T, "").await;
+    let my_server = TestServer::start(MY_UNDIALLED).await;
+    for (engine, e) in [
+        ("sqlite", lite_server.err("explain", lite(merge)).await),
+        (
+            "mysql",
+            my_server
+                .err("explain", json!({"connection": "my", "sql": merge}))
+                .await,
+        ),
+    ] {
+        assert_eq!(e["code"], "not_explainable", "{engine}: {e}");
+        let message = e["message"].as_str().unwrap_or_default();
+        assert!(message.contains("REPLACE"), "{engine}: {e}");
+        assert!(!message.contains("MERGE"), "{engine}: {e}");
+    }
 }
