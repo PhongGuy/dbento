@@ -1,5 +1,5 @@
 //! The optional `[connections.<name>.ssh]` table: parsing, load-time refusals and binding.
-use dbento_workspace::{ConnectionConfig, OpenError, SshAuth, Workspace};
+use dbento_workspace::{ConnectionConfig, JumpSpec, OpenError, SshAuth, Workspace};
 use std::path::{Path, PathBuf};
 
 fn open(text: &str) -> Result<Workspace, OpenError> {
@@ -246,4 +246,161 @@ fn adding_or_removing_the_tunnel_is_another_login() {
     assert!(!tunnelled.same_login(&plain));
     assert_eq!(plain.differing_keys(&tunnelled), vec!["ssh"]);
     assert!(tunnelled.same_session(&conn(&format!("{PG}{SSH}"))));
+}
+
+#[test]
+fn jump_entries_follow_the_openssh_grammar() {
+    for (text, user, host, port) in [
+        ("bastion", None, "bastion", None),
+        ("ops@bastion:2200", Some("ops"), "bastion", Some(2200)),
+        (
+            "first.last@corp@bastion:2200",
+            Some("first.last@corp"),
+            "bastion",
+            Some(2200),
+        ),
+        ("ssh://u@b2:23", Some("u"), "b2", Some(23)),
+        ("ssh://b2", None, "b2", None),
+        ("u@[fe80::1]:22", Some("u"), "fe80::1", Some(22)),
+        ("[::1]", None, "::1", None),
+        ("10.0.0.5:65535", None, "10.0.0.5", Some(65535)),
+        ("b_1-x.example", None, "b_1-x.example", None),
+    ] {
+        let j = JumpSpec::parse(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+        assert_eq!((j.user(), j.host(), j.port()), (user, host, port), "{text}");
+    }
+}
+
+#[test]
+fn bad_jump_entries_are_refused() {
+    for text in [
+        "",
+        "::1",
+        "fe80::1",
+        "a:b:c",
+        "ssh://u%40x@h",
+        "ssh://h%2d",
+        "-oProxyCommand=x",
+        "@h",
+        "u@",
+        "-u@h",
+        "u x@h",
+        "u@-h",
+        "h:0",
+        "h:65536",
+        "h:x",
+        "h:",
+        "[::1",
+        "[::1]x",
+        "[]",
+        "[g::1]",
+        "[fe80::1%eth0]",
+        "h/p",
+        "h;x",
+        "a,b",
+    ] {
+        assert!(JumpSpec::parse(text).is_err(), "`{text}` must be refused");
+    }
+}
+
+#[test]
+fn a_jump_entry_prints_in_one_canonical_form() {
+    for (text, shown) in [
+        ("ssh://u@b2:23", "u@b2:23"),
+        ("bastion", "bastion"),
+        ("u@[fe80::1]:22", "u@[fe80::1]:22"),
+        ("[::1]", "[::1]"),
+        ("first.last@corp@b", "first.last@corp@b"),
+    ] {
+        assert_eq!(JumpSpec::parse(text).unwrap().to_string(), shown, "{text}");
+    }
+}
+
+#[test]
+fn the_jump_list_is_read_in_order() {
+    let c = conn(&format!(
+        "{PG}{SSH}jump = [\"bastion\", \"ops@inner:2222\"]\n"
+    ));
+    let jumps = c.ssh().unwrap().jump().expect("a jump list");
+    let shown: Vec<_> = jumps
+        .iter()
+        .map(|j| (j.user(), j.host(), j.port()))
+        .collect();
+    assert_eq!(
+        shown,
+        vec![(None, "bastion", None), (Some("ops"), "inner", Some(2222))],
+        "outermost first"
+    );
+}
+
+#[test]
+fn an_absent_jump_defers_to_the_ssh_config_and_an_empty_one_is_direct() {
+    assert!(
+        conn(&format!("{PG}{SSH}")).ssh().unwrap().jump().is_none(),
+        "absent"
+    );
+    let direct = conn(&format!("{PG}{SSH}jump = []\n"));
+    assert_eq!(
+        direct.ssh().unwrap().jump().map(<[JumpSpec]>::len),
+        Some(0),
+        "written and empty"
+    );
+}
+
+#[test]
+fn a_bad_jump_entry_is_refused_at_load_naming_it() {
+    for entry in ["::1", "-oProxyCommand=x", "h:0"] {
+        let e = refusal(&format!("{PG}{SSH}jump = [\"{entry}\"]\n"));
+        assert!(e.contains("connection `c`"), "names the connection: {e}");
+        assert!(
+            e.contains(&format!("`ssh.jump` entry `{entry}`")),
+            "names the entry: {e}"
+        );
+    }
+    assert!(
+        open(&format!("{PG}{SSH}jump = \"bastion\"\n")).is_err(),
+        "a string is not a list"
+    );
+}
+
+#[test]
+fn the_jump_list_joins_the_binding_only_when_written() {
+    let base = conn(&format!("{PG}{FULL}")).session_binding();
+    let head = base
+        .strip_suffix("}}")
+        .expect("the ssh table closes the binding");
+    for (jump, wire) in [
+        ("[]", "[]"),
+        ("[\"ssh://ops@b:2200\", \"b2\"]", "[\"ops@b:2200\",\"b2\"]"),
+    ] {
+        let with = conn(&format!("{PG}{FULL}jump = {jump}\n")).session_binding();
+        assert_eq!(with, format!("{head},\"jump\":{wire}}}}}"), "{jump}");
+    }
+}
+
+#[test]
+fn a_changed_route_is_another_session_but_the_same_login() {
+    let variants = [
+        "",
+        "jump = []\n",
+        "jump = [\"b\"]\n",
+        "jump = [\"b2\"]\n",
+        "jump = [\"b\", \"b2\"]\n",
+    ];
+    let conns: Vec<_> = variants
+        .iter()
+        .map(|v| conn(&format!("{PG}{FULL}{v}")))
+        .collect();
+    for (i, a) in conns.iter().enumerate() {
+        for (j, b) in conns.iter().enumerate().filter(|(j, _)| *j != i) {
+            let pair = format!("{:?} vs {:?}", variants[i], variants[j]);
+            assert!(!a.same_session(b), "{pair}");
+            assert_ne!(a.session_binding(), b.session_binding(), "{pair}");
+            assert_eq!(a.differing_keys(b), vec!["ssh"], "{pair}");
+            assert!(
+                a.same_login(b),
+                "the route never carries the target's secret: {pair}"
+            );
+        }
+    }
 }

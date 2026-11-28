@@ -116,3 +116,29 @@ fn an_inline_ssh_table_is_refused_only_when_the_edit_changes_it() {
         })
     );
 }
+
+const WITH_JUMP: &str = "dbento = 1\n[connections.a]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.a.ssh]\nhost = \"bastion\"\nport = 22\njump = [\"ops@inner:2222\", \"b2\"] # route\n\n[connections.b]\nengine = \"sqlite\"\npath = \"b.db\"\n";
+
+#[test]
+fn a_form_save_keeps_a_hand_written_jump_byte_for_byte() {
+    let (_d, w) = ws(WITH_JUMP);
+    let mut s = w.connection_spec("a").unwrap();
+    s.ssh.as_mut().expect("the ssh table").port = Some(2200);
+    assert_eq!(
+        put(&w, Some("a"), "a", s).unwrap(),
+        WITH_JUMP.replace("port = 22\n", "port = 2200\n"),
+        "only the edited key changes; the jump line and its comment stay"
+    );
+}
+
+#[test]
+fn clearing_ssh_removes_its_jump_too() {
+    let (_d, w) = ws(WITH_JUMP);
+    let mut s = w.connection_spec("a").unwrap();
+    s.ssh = None;
+    let text = put(&w, Some("a"), "a", s).unwrap();
+    assert!(
+        !text.contains("jump") && !text.contains("[connections.a.ssh]"),
+        "{text}"
+    );
+}

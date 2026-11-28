@@ -106,6 +106,7 @@ host = "bastion"
 | `auth` | `"agent"`, `"key"` or `"password"`: only that way is tried | the agent, then key files, then a stored password |
 | `identity_file` | the private key; `~/` is the home folder, a relative path the workspace folder | `IdentityFile` from `~/.ssh/config`, else `~/.ssh/id_ed25519`, `id_ecdsa` and `id_rsa` |
 | `keepalive` | whether the tunnel sends keepalives (bool) | `true` |
+| `jump` | jump hosts, outermost first, each `[user@]host[:port]`, `ssh://[user@]host[:port]` or `[user@][v6]:port` | `ProxyJump` from `~/.ssh/config`; `[]` connects directly |
 
 The connection's own `host` and `port` are then resolved on the SSH host's side. Values written
 in `dbento.toml` win over `~/.ssh/config`. A derived child connection uses its parent's tunnel.
@@ -120,6 +121,10 @@ Refused with `invalid` when the file is read:
 - `ssh` on a MongoDB connection whose `uri` names a unix socket host (ending in `.sock`);
 - an empty or blank `host`, a `port` of 0, or an `auth` word other than the three above;
 - `identity_file` together with `auth = "agent"` or `auth = "password"`;
+- a `jump` that is not a list of strings, or an entry with an empty or `-`-led user, a user
+  with spaces, a host other than letters, digits, `.`, `-` and `_` (or an IPv6 address in
+  `[]`), a host starting with `-`, more than one `:` outside `[]`, a port outside 1-65535, or
+  `%` in the `ssh://` form;
 - any other key in the table, and a `password` key, which is refused as a secret.
 
 Refused when the connection is opened, since `~/.ssh/config` is read then, never at load.

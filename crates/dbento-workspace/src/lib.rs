@@ -12,6 +12,7 @@
 
 mod duration;
 mod folder;
+mod jump;
 mod kinds;
 mod mongo_uri;
 mod secret_key;
@@ -23,6 +24,7 @@ pub use duration::{DurationError, FormattedDuration, format_duration, parse_dura
 pub use folder::{FolderPath, FolderPathError, WorkspaceItem};
 #[doc(hidden)]
 pub use folder::{is_invisible, visible};
+pub use jump::JumpSpec;
 pub use kinds::{Capabilities, ConstraintKind, DefinitionKind, QueryLanguage, ReadOnlyEnforcement};
 #[doc(hidden)]
 pub use mongo_uri::BAD_PORT as MONGO_BAD_PORT;

@@ -4,6 +4,7 @@
 
 use crate::duration::parse_duration;
 use crate::folder::{FolderPath, parse_written};
+use crate::jump::JumpSpec;
 use crate::kinds::{
     Capabilities, ConstraintKind, DefinitionKind, QueryLanguage, ReadOnlyEnforcement,
 };
@@ -293,6 +294,7 @@ pub struct SshConfig {
     auth: Option<SshAuth>,
     identity_file: Option<String>,
     keepalive: bool,
+    jump: Option<Vec<JumpSpec>>,
 }
 
 impl SshConfig {
@@ -324,6 +326,12 @@ impl SshConfig {
     /// Whether the tunnel sends keepalives; true when absent.
     pub fn keepalive(&self) -> bool {
         self.keepalive
+    }
+
+    /// The jump hosts, outermost first: `None` leaves the route to `~/.ssh/config`'s
+    /// `ProxyJump`, `Some(&[])` connects directly.
+    pub fn jump(&self) -> Option<&[JumpSpec]> {
+        self.jump.as_deref()
     }
 }
 
@@ -722,6 +730,7 @@ struct RawSsh {
     auth: Option<String>,
     identity_file: Option<String>,
     keepalive: Option<bool>,
+    jump: Option<Vec<String>>,
 }
 
 // The ssh table's own rules; which engines may carry one is the caller's check.
@@ -742,6 +751,18 @@ fn ssh_config(raw: RawSsh) -> Result<SshConfig, String> {
     if raw.identity_file.is_some() && matches!(auth, Some(SshAuth::Agent | SshAuth::Password)) {
         return Err("`identity_file` needs auth = \"key\" or no auth".to_owned());
     }
+    let jump = raw
+        .jump
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|entry| {
+                    JumpSpec::parse(entry)
+                        .map_err(|why| format!("`ssh.jump` entry `{entry}` {why}"))
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?;
     Ok(SshConfig {
         host: raw.host,
         port: raw.port,
@@ -749,6 +770,7 @@ fn ssh_config(raw: RawSsh) -> Result<SshConfig, String> {
         auth,
         identity_file: raw.identity_file,
         keepalive: raw.keepalive.unwrap_or(true),
+        jump,
     })
 }
 
@@ -2585,6 +2607,9 @@ struct SshWire<'a> {
     auth: Option<&'static str>,
     identity_file: Option<&'a str>,
     keepalive: bool,
+    // Absent when unwritten, so a binding without a route stays as it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    jump: Option<Vec<String>>,
 }
 
 // Where the secret comes from, by kind and variable name only; never the secret.
@@ -2698,6 +2723,10 @@ impl ConnectionConfig {
                 auth: s.auth.map(SshAuth::name),
                 identity_file: s.identity_file.as_deref(),
                 keepalive: s.keepalive,
+                jump: s
+                    .jump
+                    .as_ref()
+                    .map(|j| j.iter().map(JumpSpec::to_string).collect()),
             }),
             virtual_hosted: *virtual_hosted,
         }
