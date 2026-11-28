@@ -31,10 +31,11 @@ aws-sdk-dynamodb = { workspace = true, optional = true }
 aws-sdk-s3 = { workspace = true, optional = true }
 aws-smithy-http-client = { workspace = true, optional = true }
 
-# The watchdog removes containers on Ctrl-C through Unix signal handling, which does not build on
-# Windows.
+# The testkit removes its containers on SIGTERM, SIGINT or SIGQUIT itself, through Unix signal
+# handling that does not build on Windows. testcontainers' own watchdog is left off: it panics on
+# a container already gone and then swallows the signal.
 [target.'cfg(unix)'.dependencies]
-testcontainers-modules = { workspace = true, features = ["watchdog"] }
+signal-hook = "0.4.5"
 
 # No build script uses these. They give the host crates under the libduckdb-sys build script the
 # features a workspace build gives them, so the testkit pass of `make test` reuses its output
@@ -66,3 +67,7 @@ path = "tests/parallel_start.rs"
 [[test]]
 name = "volumes"
 path = "tests/volumes.rs"
+
+[[test]]
+name = "interrupt"
+path = "tests/interrupt.rs"
