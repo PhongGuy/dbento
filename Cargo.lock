@@ -2145,21 +2145,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "510ca239cf13b7f8d16a2b48f263de7b4f8c566f0af58d901031473c76afb1e3"
 
 [[package]]
-name = "conquer-once"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d008a441c0f269f36ca13712528069a86a3e60dffee1d98b976eb3b0b2160b4"
-dependencies = [
- "conquer-util",
-]
-
-[[package]]
-name = "conquer-util"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e763eef8846b13b380f37dfecda401770b0ca4e56e95170237bd7c25c7db3582"
-
-[[package]]
 name = "console"
 version = "0.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2856,6 +2841,7 @@ dependencies = [
  "rustix 1.1.6",
  "serde_core",
  "serde_json",
+ "signal-hook",
  "tempfile",
  "testcontainers-modules",
  "tiberius",
@@ -11132,7 +11118,6 @@ dependencies = [
  "async-trait",
  "bollard",
  "bytes",
- "conquer-once",
  "docker_credential",
  "either",
  "etcetera",
@@ -11147,7 +11132,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
- "signal-hook",
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",

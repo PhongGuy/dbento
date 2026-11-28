@@ -40,6 +40,8 @@ pub mod potluck;
 mod redis;
 #[cfg(feature = "s3")]
 mod s3;
+#[cfg(unix)]
+mod signals;
 mod sshd;
 mod surreal;
 #[cfg(feature = "redis")]
@@ -593,8 +595,11 @@ fn orphans(
 
 /// Once per process, removes the test containers of runs that died before their drop ran,
 /// such as a killed suite. Only Linux can tell, from `/proc`; elsewhere nothing is swept.
+/// Every start path passes through here first, so it also arms the signal cleanup.
 async fn sweep_orphans() {
     static SWEPT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    #[cfg(unix)]
+    signals::arm();
     if !cfg!(target_os = "linux") {
         return;
     }
@@ -604,22 +609,30 @@ async fn sweep_orphans() {
             for id in orphans(labelled("dbento.role=test").await, alive) {
                 remove(&id).await;
             }
-            // Networks carry no labels, so the sshd fixture's names carry the pid instead.
             // Their containers went above, which frees the networks to be removed.
-            let Ok(docker) = engine() else { return };
-            let names = docker
-                .list_networks(None::<ListNetworksOptions>)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|n| n.name);
-            for name in orphan_networks(names, alive) {
-                if let Err(e) = docker.remove_network(&name).await {
-                    eprintln!("dbento-testkit: cannot remove network {name}: {e}");
-                }
-            }
+            remove_networks(alive).await;
         })
         .await;
+}
+
+/// Removes, concurrently, the sshd fixture networks whose pid `alive` calls dead. Networks carry
+/// no labels, so the fixture's names carry the pid instead. Failures are reported, never raised.
+async fn remove_networks(alive: impl Fn(u32) -> bool) {
+    let Ok(docker) = engine() else { return };
+    let names = docker
+        .list_networks(None::<ListNetworksOptions>)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|n| n.name);
+    let doomed = orphan_networks(names, alive);
+    let docker = &docker;
+    futures_util::future::join_all(doomed.iter().map(|name| async move {
+        if let Err(e) = docker.remove_network(name).await {
+            eprintln!("dbento-testkit: cannot remove network {name}: {e}");
+        }
+    }))
+    .await;
 }
 
 /// Names of sshd fixture networks (`dbento-ssh-<pid>-<n>`) whose pid `alive` calls dead.
