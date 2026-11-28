@@ -1,6 +1,6 @@
 //! The `explain` tool: the plan of one statement, never its execution.
 
-use dbento_core::{ExplainError, explain_text};
+use dbento_core::{Engine, ExplainError, explain_text, explainable_list};
 use rmcp::RoleServer;
 use rmcp::service::RequestContext;
 use schemars::JsonSchema;
@@ -45,14 +45,22 @@ pub(crate) async fn run(
                 found.conn.engine().name()
             ),
         ),
-        _ => ToolError::new(
-            "not_explainable",
-            "`explain` plans one SELECT, WITH, VALUES, TABLE, INSERT, UPDATE, DELETE, MERGE or \
-             REPLACE statement, given without EXPLAIN, its options or a leading block comment; \
-             ANALYZE is never run"
-                .to_owned(),
-        ),
+        ExplainError::NotExplainable { engine } => not_explainable(engine),
+        // A nested EXPLAIN, or any later refusal, lists what this connection can plan.
+        _ => not_explainable(found.conn.engine()),
     })?;
     let plan = run_read(server, &found, &sql, None, context).await?;
     Ok(ExplainResult { sql, plan })
+}
+
+/// The refusal for a statement `engine` cannot plan, listing only the statements it can.
+fn not_explainable(engine: Engine) -> ToolError {
+    ToolError::new(
+        "not_explainable",
+        format!(
+            "`explain` plans one {} statement, given without EXPLAIN, its options or a leading \
+             block comment; ANALYZE is never run",
+            explainable_list(engine)
+        ),
+    )
 }
