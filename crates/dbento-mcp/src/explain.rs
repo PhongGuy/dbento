@@ -15,8 +15,8 @@ use crate::server::DbentoServer;
 pub(crate) struct ExplainArgs {
     /// The connection's name, as `list_connections` gives it.
     connection: String,
-    /// Exactly one SELECT, WITH, VALUES, TABLE, INSERT, UPDATE, DELETE, MERGE or REPLACE
-    /// statement, without any EXPLAIN prefix or leading block comment; it is planned, never run.
+    /// Exactly one statement of a kind the connection's engine can explain, without any
+    /// EXPLAIN prefix or leading block comment; it is planned, never run.
     sql: String,
 }
 

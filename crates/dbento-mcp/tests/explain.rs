@@ -101,6 +101,12 @@ async fn the_explain_tool_is_listed_read_only_and_says_it_never_runs_the_stateme
     assert_eq!(hints.read_only_hint, Some(true));
     let description = tool.description.expect("description");
     assert!(description.contains("ANALYZE"), "{description}");
+    // No one list of statements for every engine: the connection's engine decides.
+    let sql = tool.input_schema["properties"]["sql"]["description"].to_string();
+    for text in [&*description, &sql] {
+        assert!(!text.contains("MERGE or REPLACE"), "{text}");
+        assert!(text.contains("connection's engine"), "{text}");
+    }
 }
 
 #[tokio::test]

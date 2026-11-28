@@ -627,8 +627,9 @@ impl DbentoServer {
     }
 
     #[tool(
-        description = "Show the plan of exactly one SELECT, WITH, VALUES, TABLE, INSERT, \
-                       UPDATE, DELETE, MERGE or REPLACE statement without running it: \
+        description = "Show the plan of exactly one statement without running it; the \
+                       connection's engine decides which statements it can plan, and a refusal \
+                       lists them: \
                        plain EXPLAIN on Postgres, MySQL and MariaDB, EXPLAIN QUERY PLAN on SQLite; \
                        not available on SQL Server, DuckDB, MongoDB, SurrealDB, Redis, DynamoDB or S3 \
                        yet. It runs in the same read-only session as `query`, so a planned UPDATE \
