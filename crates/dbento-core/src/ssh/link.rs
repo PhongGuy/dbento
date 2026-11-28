@@ -300,7 +300,19 @@ async fn handshake(
     secrets: &SshSecrets,
 ) -> Result<Handle<Checker>, ConnectError> {
     let (mut handle, _permit) = key_exchange(resolved, env).await?;
-    auth::authenticate(&mut handle, conn, resolved, env, secrets).await?;
+    let login = auth::Login {
+        user: &resolved.user,
+        host_name: &resolved.host_name,
+        port: resolved.port,
+        alias: &resolved.alias,
+        identity_files: &resolved.identity_files,
+        auth: resolved.auth,
+        password: secrets.password_for(resolved),
+        withheld: secrets.withheld_from(resolved),
+        passphrase: secrets.key_passphrase.as_ref(),
+        hop: None,
+    };
+    auth::authenticate(&mut handle, &login, env, conn).await?;
     Ok(handle)
 }
 

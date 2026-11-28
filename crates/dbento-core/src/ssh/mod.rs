@@ -18,7 +18,7 @@ pub use known_hosts::{
 };
 pub(crate) use link::{Dialer, SshLink, SshStream, resolved, tunnel_target};
 pub use link::{SshEnv, probe_host_key, ssh_channel_check};
-pub use resolve::{ResolvedSsh, SshHome, SshResolveError, resolve_ssh, ssh_warnings};
+pub use resolve::{ResolvedSsh, SshHome, SshHop, SshResolveError, resolve_ssh, ssh_warnings};
 
 /// Whether a connection on `engine` can reach its server through SSH in this build:
 /// Postgres, MySQL/MariaDB and SQL Server always; Redis, SurrealDB and MongoDB with their

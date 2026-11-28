@@ -92,6 +92,58 @@ pub struct ResolvedSsh {
     pub keepalive: bool,
     /// `ConnectTimeout`, else 15 seconds.
     pub connect_timeout: Duration,
+    /// The jump hosts the tunnel passes through, outermost first; empty when direct.
+    pub jumps: Vec<SshHop>,
+}
+
+/// One jump host on the way to the SSH server, resolved from its own config alone: it
+/// signs in by agent or key, never by password.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshHop {
+    /// The jump entry's host as written.
+    pub alias: String,
+    /// `HostName`, else the alias.
+    pub host_name: String,
+    /// The entry's port, else `Port`, else 22.
+    pub port: u16,
+    /// The entry's user, else `User`, else the home's OS user.
+    pub user: String,
+    /// The private keys to try, in order.
+    pub identity_files: Vec<PathBuf>,
+    /// `ConnectTimeout`, else 15 seconds.
+    pub connect_timeout: Duration,
+    /// Whether this hop sends keepalives, inherited from the connection.
+    pub keepalive: bool,
+}
+
+impl SshHop {
+    /// `user@host_name:port`, how the hop is named in errors and routes.
+    pub fn login(&self) -> String {
+        format!("{}@{}:{}", self.user, self.host_name, self.port)
+    }
+
+    /// A hop from its resolved parts.
+    #[doc(hidden)]
+    pub fn new(
+        alias: &str,
+        host_name: &str,
+        port: u16,
+        user: &str,
+        identity_files: Vec<PathBuf>,
+        connect_timeout: Duration,
+        keepalive: bool,
+    ) -> SshHop {
+        SshHop {
+            alias: alias.to_owned(),
+            host_name: host_name.to_owned(),
+            port,
+            user: user.to_owned(),
+            identity_files,
+            connect_timeout,
+            keepalive,
+        }
+    }
 }
 
 impl ResolvedSsh {
@@ -242,6 +294,7 @@ pub fn resolve_ssh(
         auth: ssh.auth(),
         keepalive: ssh.keepalive(),
         connect_timeout: params.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT),
+        jumps: Vec::new(),
     })
 }
 

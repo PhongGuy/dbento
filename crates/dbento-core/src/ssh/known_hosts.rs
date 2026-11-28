@@ -24,6 +24,8 @@ pub struct HostKey {
     port: u16,
     // Boxed: an RSA key is large and this rides inside every `ConnectError`.
     key: Box<PublicKey>,
+    /// The logins of the jump hosts it was reached through, outermost first.
+    via: Vec<String>,
 }
 
 impl HostKey {
@@ -33,6 +35,7 @@ impl HostKey {
             host: host.to_owned(),
             port,
             key: Box::new(key),
+            via: Vec::new(),
         }
     }
 
@@ -63,7 +66,21 @@ impl HostKey {
             host: host.to_owned(),
             port,
             key: Box::new(PublicKey::from_openssh(key).ok()?),
+            via: Vec::new(),
         })
+    }
+
+    /// The logins of the jump hosts this key was reached through, outermost first; empty
+    /// when the server was dialled directly.
+    pub fn via(&self) -> &[String] {
+        &self.via
+    }
+
+    /// This key as reached through the jump hosts `via`, outermost first.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_via(self, via: Vec<String>) -> HostKey {
+        HostKey { via, ..self }
     }
 }
 

@@ -99,6 +99,7 @@ pub(super) fn from_ssh_g(
         auth: ssh.auth(),
         keepalive: ssh.keepalive(),
         connect_timeout,
+        jumps: Vec::new(),
     })
 }
 
