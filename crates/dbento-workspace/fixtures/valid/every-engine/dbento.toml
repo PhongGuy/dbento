@@ -42,3 +42,8 @@ secret = "none"
 engine = "dynamodb"
 region = "eu-north-1"
 endpoint = "http://127.0.0.1:8000"
+
+[connections.profiled]
+engine = "s3"
+region = "eu-west-1"
+profile = "dev"

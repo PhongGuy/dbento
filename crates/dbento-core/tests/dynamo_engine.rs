@@ -379,3 +379,96 @@ fn a_dynamodb_entry_round_trips_through_a_save() {
     assert!(text.contains("consistent_read = true"), "{text}");
     assert_eq!(open(&text).1.connection_spec("orders"), Some(spec));
 }
+
+#[test]
+fn a_profile_names_the_identity_and_shows_in_the_target() {
+    let (_d, ws) = open(&format!(
+        "{HEAD}region = \"eu-west-1\"\nprofile = \"dev\"\n"
+    ));
+    let c = ws.declared("orders").unwrap();
+    assert_eq!((c.profile(), c.access_key_id()), (Some("dev"), None));
+    assert_eq!(c.secret_source(), &SecretSource::None);
+    assert_eq!(c.display_target(), "eu-west-1 via profile dev");
+    let (_d, ws) = open(&format!(
+        "{HEAD}endpoint = \"http://127.0.0.1:5000\"\nprofile = \"dev\"\n"
+    ));
+    assert_eq!(
+        ws.declared("orders").unwrap().display_target(),
+        "(region from profile or environment) at http://127.0.0.1:5000 via profile dev"
+    );
+    let (_d, ws) = open(DY);
+    assert_eq!(ws.declared("orders").unwrap().profile(), None);
+}
+
+#[test]
+fn a_profile_is_refused_beside_an_access_key_blank_or_with_control_characters() {
+    let m = invalid(&format!(
+        "{HEAD}profile = \"dev\"\naccess_key_id = \"AKIDTEST\"\n"
+    ));
+    assert!(
+        m.contains(
+            "`profile` and `access_key_id` are exclusive: the profile supplies its own keys"
+        ),
+        "{m}"
+    );
+    let m = invalid(&format!(
+        "{HEAD}profile = \"dev\"\naccess_key_id = \"AKIDTEST\"\nsecret = \"keychain\"\n"
+    ));
+    assert!(m.contains("are exclusive"), "{m}");
+    let m = invalid(&format!("{HEAD}profile = \"dev\"\nsecret = \"keychain\"\n"));
+    assert!(m.contains("`secret` needs `access_key_id`"), "{m}");
+    for blank in ["", "  "] {
+        let m = invalid(&format!("{HEAD}profile = \"{blank}\"\n"));
+        assert!(m.contains("`profile` must not be empty"), "{m}");
+    }
+    for control in ["dev\\nprod", "dev\\tprod"] {
+        let m = invalid(&format!("{HEAD}profile = \"{control}\"\n"));
+        assert!(
+            m.contains("`profile` must not contain control characters"),
+            "{m}"
+        );
+    }
+}
+
+#[test]
+fn a_profile_is_refused_on_every_other_engine() {
+    for base in [
+        "engine = \"sqlite\"\npath = \"a.db\"\n",
+        "engine = \"redis\"\n",
+        "engine = \"postgres\"\nhost = \"h\"\ndatabase = \"d\"\nuser = \"u\"\n",
+    ] {
+        let m = invalid(&format!(
+            "dbento = 1\n[connections.c]\n{base}profile = \"dev\"\n"
+        ));
+        assert!(
+            m.contains("`profile` is a dynamodb and s3 key, not valid for"),
+            "{base}: {m}"
+        );
+    }
+}
+
+#[test]
+fn a_changed_profile_is_a_different_session_and_a_differing_key() {
+    let with = |p: &str| format!("{HEAD}region = \"eu-west-1\"\nprofile = \"{p}\"\n");
+    let (_a, a) = open(&with("dev"));
+    let (_b, b) = open(&with("prod"));
+    let (a, b) = (a.declared("orders").unwrap(), b.declared("orders").unwrap());
+    assert!(!a.same_session(b), "a profile switch is a new identity");
+    assert_eq!(a.differing_keys(b), ["profile"]);
+}
+
+#[test]
+fn a_profile_entry_round_trips_through_a_save() {
+    let (_dir, ws) = open("dbento = 1\n");
+    let mut spec = ConnectionSpec::new(Engine::Dynamodb);
+    spec.region = Some("eu-west-1".into());
+    spec.profile = Some("dev".into());
+    let edit = Edit::PutConnection {
+        previous: None,
+        name: "orders".into(),
+        spec: spec.clone(),
+    };
+    let text = plan_edit(&ws, &edit).unwrap().new_text().to_owned();
+    assert!(text.contains("profile = \"dev\""), "{text}");
+    assert_eq!(open(&text).1.connection_spec("orders"), Some(spec));
+}

@@ -382,3 +382,17 @@ fn every_s3_key_round_trips_through_a_save_and_an_unticked_box_drops_the_key() {
         "{cleared}"
     );
 }
+
+#[test]
+fn an_s3_entry_takes_a_profile_but_not_beside_an_access_key() {
+    let (_d, ws) = open(&format!("{HEAD}region = \"auto\"\nprofile = \"r2\"\n"));
+    let c = ws.declared("assets").unwrap();
+    assert_eq!(
+        (c.profile(), c.display_target().as_str()),
+        (Some("r2"), "auto via profile r2")
+    );
+    let m = invalid(&format!(
+        "{HEAD}profile = \"r2\"\naccess_key_id = \"AKIDTEST\"\n"
+    ));
+    assert!(m.contains("are exclusive"), "{m}");
+}

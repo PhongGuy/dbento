@@ -806,7 +806,7 @@ fn ssh_values(ssh: &SshSpec) -> [(&'static str, Option<Value>); 6] {
 }
 
 /// Every key in the order a new entry writes them, with its TOML value when present.
-fn values(spec: &ConnectionSpec) -> [(&'static str, Option<Value>); 26] {
+fn values(spec: &ConnectionSpec) -> [(&'static str, Option<Value>); 27] {
     let engine = spec.engine.name();
     let tls = |t: &TlsMode| match t {
         TlsMode::Verify => "verify",
@@ -841,6 +841,7 @@ fn values(spec: &ConnectionSpec) -> [(&'static str, Option<Value>); 26] {
         ("endpoint", text(&spec.endpoint)),
         ("virtual_hosted", spec.virtual_hosted.map(Value::from)),
         ("access_key_id", text(&spec.access_key_id)),
+        ("profile", text(&spec.profile)),
         ("secret", spec.secret.as_ref().map(secret)),
         ("tls", spec.tls.as_ref().map(|t| Value::from(tls(t)))),
         ("tls_ca", text(&spec.tls_ca)),
