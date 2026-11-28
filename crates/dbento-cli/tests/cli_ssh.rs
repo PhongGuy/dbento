@@ -371,3 +371,34 @@ async fn a_jump_hosts_failed_sign_in_names_no_secret_flag_and_a_changed_hop_key_
         err(&out)
     );
 }
+
+#[tokio::test]
+async fn a_given_fingerprint_decides_one_key_even_at_a_terminal() {
+    let net = ssh_net().await;
+    let inner = sshd_on(net.network()).await;
+    let c = jump_cli(&net, &inner, "ed25519");
+    let args = ["ssh", "trust", "pg", "--fingerprint", net.fingerprint()];
+    let out = dbento_ssh(&c, &net, &args, "y\n", true);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "the next key needs its own run: {}",
+        err(&out)
+    );
+    assert!(
+        err(&out).contains("one key per run") && !err(&out).contains("no terminal"),
+        "says why, not that no terminal is attached: {}",
+        err(&out)
+    );
+    assert!(
+        err(&out).contains(inner.fingerprint()),
+        "names the next key: {}",
+        err(&out)
+    );
+    assert_eq!(
+        known(&c).lines().count(),
+        1,
+        "the jump host only: {}",
+        known(&c)
+    );
+}
