@@ -4,8 +4,8 @@
 use anyhow::Context;
 use dbento_core::{
     ConnectError, ConnectionConfig, HostKey, HostKeyProblem, HostKeyStatus, MAX_JUMPS, ResolvedSsh,
-    SshEnv, StatePaths, Workspace, forget_host_key, probe_host_key, resolve_ssh, ssh_secrets_for,
-    trust_host_key, user_known_hosts_lists,
+    SshEnv, SshSecrets, StatePaths, Workspace, forget_host_key, probe_host_key, resolve_ssh,
+    resolve_ssh_secrets, trust_host_key, user_known_hosts_lists,
 };
 
 use crate::Exit;
@@ -68,9 +68,14 @@ pub(crate) async fn trust(
     let env = require_env()?;
     let (conn, ssh) = resolved(ws, name, &env)?;
     let paths = state_paths()?;
-    // Jump hosts are signed in to on the way, so their key passphrase is needed here.
-    let store = crate::secret::store();
-    let secrets = ssh_secrets_for(ws, &conn, &env, &store, &|v| std::env::var(v).ok())?;
+    // Jump hosts are signed in to on the way, so a chained route needs the key passphrase;
+    // a direct one signs in nowhere and leaves the keychain alone.
+    let secrets = if ssh.jumps.is_empty() {
+        SshSecrets::default()
+    } else {
+        let store = crate::secret::store();
+        resolve_ssh_secrets(ws, &conn, &ssh, &store, &|v| std::env::var(v).ok())?
+    };
     let interrupt =
         Interrupt::install().map_err(|e| anyhow::Error::new(e).context("cannot handle Ctrl-C"))?;
     let mut given = fingerprint;

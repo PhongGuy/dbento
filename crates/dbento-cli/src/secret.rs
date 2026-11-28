@@ -18,8 +18,13 @@ pub(crate) struct LazyKeychain {
 
 impl LazyKeychain {
     fn store(&self) -> Result<&KeychainStore, SecretError> {
-        // Debug-only seam so a subprocess test can see an unavailable keychain without the
-        // platform store being called.
+        // Debug-only seams so a subprocess test can see an unavailable or failing keychain
+        // without the platform store being called.
+        if cfg!(debug_assertions) && std::env::var_os("DBENTO_TEST_KEYCHAIN_FAILS").is_some() {
+            return Err(SecretError::Failed {
+                message: "failed by DBENTO_TEST_KEYCHAIN_FAILS".into(),
+            });
+        }
         if cfg!(debug_assertions) && std::env::var_os("DBENTO_TEST_NO_KEYCHAIN").is_some() {
             return Err(SecretError::Unavailable {
                 message: "disabled by DBENTO_TEST_NO_KEYCHAIN".into(),

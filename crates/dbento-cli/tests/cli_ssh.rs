@@ -34,7 +34,20 @@ fn cli(net: &SshNet) -> Cli {
 }
 
 fn dbento_ssh(c: &Cli, net: &SshNet, args: &[&str], stdin: &str, tty: bool) -> Output {
+    dbento_ssh_with(c, net, args, stdin, tty, &[])
+}
+
+/// [`dbento_ssh`] with `extra` environment variables set on top.
+fn dbento_ssh_with(
+    c: &Cli,
+    net: &SshNet,
+    args: &[&str],
+    stdin: &str,
+    tty: bool,
+    extra: &[(&str, &str)],
+) -> Output {
     let mut cmd = dbento();
+    cmd.envs(extra.iter().copied());
     cmd.current_dir(c.ws.path())
         .env("DBENTO_TEST_SSH_HOME", c.home.path())
         .env("HOME", c.home.path())
@@ -399,6 +412,34 @@ async fn a_given_fingerprint_decides_one_key_even_at_a_terminal() {
         known(&c).lines().count(),
         1,
         "the jump host only: {}",
+        known(&c)
+    );
+}
+
+#[tokio::test]
+async fn a_direct_trust_never_reads_the_keychain() {
+    let net = ssh_net().await;
+    let c = cli(&net);
+    let args = ["ssh", "trust", "pg", "--fingerprint", net.fingerprint()];
+    let out = dbento_ssh_with(
+        &c,
+        &net,
+        &args,
+        "",
+        false,
+        &[("DBENTO_TEST_KEYCHAIN_FAILS", "1")],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "no jump host needs a secret: {}",
+        err(&out)
+    );
+    assert!(!err(&out).contains("keychain"), "{}", err(&out));
+    assert_eq!(
+        known(&c).lines().count(),
+        1,
+        "the key is stored: {}",
         known(&c)
     );
 }

@@ -431,7 +431,10 @@ async fn the_loop_skips_a_closed_question_and_stops_when_the_window_goes() {
 }
 
 /// The prompt an `unknown-<n>` error stands for: host `h<n>`, fingerprint `SHA256:<n>`.
-#[allow(clippy::ptr_arg)] // with_trust hands each error by reference as `&E`
+#[expect(
+    clippy::ptr_arg,
+    reason = "with_trust hands each error by reference as `&E`"
+)]
 fn hop_prompt(e: &String) -> Option<HostKeyPrompt<String>> {
     let n = e.strip_prefix("unknown-")?;
     Some(prompt(&format!("h{n}"), &format!("SHA256:{n}")))
