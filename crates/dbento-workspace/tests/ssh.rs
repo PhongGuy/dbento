@@ -88,12 +88,8 @@ fn the_tunnelled_engines_take_an_ssh_table() {
 }
 
 #[test]
-fn dynamodb_s3_and_file_engines_refuse_an_ssh_table() {
+fn s3_and_file_engines_refuse_an_ssh_table() {
     for (engine, body) in [
-        (
-            "dynamodb",
-            "[connections.c]\nengine = \"dynamodb\"\nregion = \"eu-west-1\"\n",
-        ),
         (
             "s3",
             "[connections.c]\nengine = \"s3\"\nregion = \"eu-west-1\"\n",
@@ -405,4 +401,27 @@ fn a_changed_route_is_another_session_but_the_same_login() {
             );
         }
     }
+}
+
+#[test]
+fn dynamodb_takes_an_ssh_table_and_keeps_the_http_rule() {
+    let base = "[connections.c]\nengine = \"dynamodb\"\nregion = \"eu-west-1\"\n";
+    for endpoint in [
+        "",
+        "endpoint = \"https://vpce-1-abc.dynamodb.eu-west-1.vpce.amazonaws.com\"\n",
+        "endpoint = \"http://127.0.0.1:8000\"\n",
+        "endpoint = \"http://localhost:8000\"\n",
+    ] {
+        assert!(
+            conn(&format!("{base}{endpoint}{SSH}")).ssh().is_some(),
+            "{endpoint}"
+        );
+    }
+    let e = refusal(&format!(
+        "{base}endpoint = \"http://dynamodb.internal:8000\"\n{SSH}"
+    ));
+    assert!(
+        e.contains("`endpoint` uses http on a host that is not this machine"),
+        "{e}"
+    );
 }
