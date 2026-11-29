@@ -663,6 +663,7 @@ pub struct ConnectionConfig {
     region: Option<String>,
     endpoint: Option<String>,
     access_key_id: Option<String>,
+    profile: Option<String>,
     consistent_read: bool,
     ssh: Option<SshConfig>,
     virtual_hosted: bool,
@@ -715,6 +716,7 @@ struct RawConnection {
     region: Option<String>,
     endpoint: Option<String>,
     access_key_id: Option<String>,
+    profile: Option<String>,
     consistent_read: Option<bool>,
     ssh: Option<RawSsh>,
     virtual_hosted: Option<bool>,
@@ -1429,6 +1431,7 @@ impl Workspace {
         spec.region = raw.region;
         spec.endpoint = raw.endpoint;
         spec.access_key_id = raw.access_key_id;
+        spec.profile = raw.profile;
         spec.consistent_read = raw.consistent_read;
         // The source text already loaded, so `auth` is one of the known words.
         spec.ssh = raw.ssh.map(|s| SshSpec {
@@ -1695,6 +1698,7 @@ impl ConnectionConfig {
             region: None,
             endpoint: None,
             access_key_id: None,
+            profile: None,
             consistent_read: false,
             ssh: None,
             virtual_hosted: false,
@@ -1732,6 +1736,7 @@ impl ConnectionConfig {
                 ("region", raw.region.is_some()),
                 ("endpoint", raw.endpoint.is_some()),
                 ("access_key_id", raw.access_key_id.is_some()),
+                ("profile", raw.profile.is_some()),
             ] {
                 if present {
                     return Err(invalid(format!(
@@ -2072,8 +2077,17 @@ impl ConnectionConfig {
                         return Err(invalid(format!("`{key}` is not valid for {ename}{hint}")));
                     }
                 }
-                // Without an access key every credential comes from the AWS_* variables, so a
-                // secret would have nothing to pair with; with one, an unsigned request is useless.
+                // A profile names a whole identity, keys included, so a written key would
+                // silently compete with it.
+                if raw.profile.is_some() && raw.access_key_id.is_some() {
+                    return Err(invalid(
+                        "`profile` and `access_key_id` are exclusive: the profile supplies its own keys"
+                            .to_owned(),
+                    ));
+                }
+                // Without an access key the credentials come from the profile or the default
+                // chain, so a secret would have nothing to pair with; with one, an unsigned
+                // request is useless.
                 config.secret_source = match (&raw.access_key_id, raw.secret) {
                     (Some(_), Some(RawSecret::Word(w))) if w == "none" => {
                         return Err(invalid(format!(
@@ -2084,7 +2098,7 @@ impl ConnectionConfig {
                     (None, None) => SecretSource::None,
                     (None, Some(_)) => {
                         return Err(invalid(
-                            "`secret` needs `access_key_id`; without it every credential comes from the AWS_* variables"
+                            "`secret` needs `access_key_id`; without it the credentials come from the profile or the AWS default chain"
                                 .to_owned(),
                         ));
                     }
@@ -2092,10 +2106,21 @@ impl ConnectionConfig {
                 for (key, value) in [
                     ("region", &raw.region),
                     ("access_key_id", &raw.access_key_id),
+                    ("profile", &raw.profile),
                 ] {
                     if value.as_deref().is_some_and(|v| v.trim().is_empty()) {
                         return Err(invalid(format!("`{key}` must not be empty")));
                     }
+                }
+                // The name reaches error messages and the SDK's profile lookup verbatim.
+                if raw
+                    .profile
+                    .as_deref()
+                    .is_some_and(|p| p.chars().any(char::is_control))
+                {
+                    return Err(invalid(
+                        "`profile` must not contain control characters".to_owned(),
+                    ));
                 }
                 if let Some(endpoint) = &raw.endpoint {
                     endpoint_rule(endpoint).map_err(|fault| match fault {
@@ -2106,6 +2131,7 @@ impl ConnectionConfig {
                 config.region = raw.region;
                 config.endpoint = raw.endpoint;
                 config.access_key_id = raw.access_key_id;
+                config.profile = raw.profile;
                 // Always false on s3: the guard above refuses the key there.
                 config.consistent_read = raw.consistent_read.unwrap_or(false);
                 // The s3-only keys; the guard above keeps them off dynamodb.
@@ -2284,6 +2310,7 @@ impl ConnectionConfig {
             region,
             endpoint,
             access_key_id,
+            profile,
             consistent_read,
             ssh,
             virtual_hosted,
@@ -2318,6 +2345,7 @@ impl ConnectionConfig {
             ("region", *region != other.region),
             ("endpoint", *endpoint != other.endpoint),
             ("access_key_id", *access_key_id != other.access_key_id),
+            ("profile", *profile != other.profile),
             ("consistent_read", *consistent_read != other.consistent_read),
             ("ssh", *ssh != other.ssh),
             ("virtual_hosted", *virtual_hosted != other.virtual_hosted),
@@ -2340,7 +2368,8 @@ impl ConnectionConfig {
     /// MySQL and SQL Server, the path as written for SQLite and DuckDB, the URI for MongoDB,
     /// `host:port/namespace/database` after any `user@` for SurrealDB, and
     /// `host:port/<db index>` after any `user@` for Redis, and `<region> at <endpoint>` for
-    /// DynamoDB and S3, with `(region from environment)` for a missing region.
+    /// DynamoDB and S3, with `(region from environment)` for a missing region (`(region from
+    /// profile or environment)` with a profile) and ` via profile <name>` after a profile.
     pub fn display_target(&self) -> String {
         match self.engine {
             Engine::Sqlite | Engine::Duckdb => self.path.clone().unwrap_or_default(),
@@ -2392,14 +2421,20 @@ impl ConnectionConfig {
                 self.database.as_deref().unwrap_or("0"),
             ),
             Engine::Dynamodb | Engine::S3 => {
-                let region = self
-                    .region
-                    .as_deref()
-                    .unwrap_or("(region from environment)");
-                match &self.endpoint {
+                let region = self.region.as_deref().unwrap_or(if self.profile.is_some() {
+                    "(region from profile or environment)"
+                } else {
+                    "(region from environment)"
+                });
+                let mut target = match &self.endpoint {
                     Some(endpoint) => format!("{region} at {endpoint}"),
                     None => region.to_owned(),
+                };
+                if let Some(profile) = &self.profile {
+                    target.push_str(" via profile ");
+                    target.push_str(profile);
                 }
+                target
             }
         }
     }
@@ -2534,9 +2569,14 @@ impl ConnectionConfig {
         self.endpoint.as_deref()
     }
 
-    /// The DynamoDB or S3 access key id; `None` when credentials come from the environment.
+    /// The DynamoDB or S3 access key id; `None` when credentials come from a profile or the chain.
     pub fn access_key_id(&self) -> Option<&str> {
         self.access_key_id.as_deref()
+    }
+
+    /// The DynamoDB or S3 AWS profile; `None` when the default credential chain applies.
+    pub fn profile(&self) -> Option<&str> {
+        self.profile.as_deref()
     }
 
     /// Whether DynamoDB reads are strongly consistent; `false` when absent.
@@ -2593,6 +2633,9 @@ struct SessionKey<'a> {
     // Skipped when false so every binding written before the key existed stays byte-identical.
     #[serde(skip_serializing_if = "is_false")]
     virtual_hosted: bool,
+    // Absent without a profile, so every binding written before the key existed is unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<&'a str>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -2680,6 +2723,7 @@ impl ConnectionConfig {
             region,
             endpoint,
             access_key_id,
+            profile,
             consistent_read,
             ssh,
             virtual_hosted,
@@ -2729,6 +2773,7 @@ impl ConnectionConfig {
                     .map(|j| j.iter().map(JumpSpec::to_string).collect()),
             }),
             virtual_hosted: *virtual_hosted,
+            profile: profile.as_deref(),
         }
     }
 }

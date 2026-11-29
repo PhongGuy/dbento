@@ -87,6 +87,7 @@ async fn a_handle_is_seeded_in_its_own_region() {
     assert!(
         toml.contains("engine = \"dynamodb\"")
             && toml.contains(a.endpoint())
+            && toml.contains("access_key_id")
             && toml.ends_with("read_only = true\n"),
         "{toml}"
     );

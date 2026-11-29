@@ -2,6 +2,7 @@
 //! describes them, classified into the failures the session reports.
 
 use crate::ExecuteError;
+use crate::aws::identity::{STATIC_SOURCE, auth_hint};
 use crate::aws::replay::{RawReplay as Replay, RawReply as Reply};
 use crate::s3::errors::{S3Failure, classify, execute_error};
 use crate::s3::replay::{client, s3_error};
@@ -99,26 +100,84 @@ async fn codes_map_to_their_failures() {
 
 #[test]
 fn execute_errors_carry_the_code_and_the_region_hint() {
-    match execute_error(S3Failure::WrongRegion {
-        region: Some("eu-central-1".into()),
-    }) {
+    match execute_error(
+        S3Failure::WrongRegion {
+            region: Some("eu-central-1".into()),
+        },
+        &auth_hint(STATIC_SOURCE),
+    ) {
         ExecuteError::Database { code, hint, .. } => {
             assert_eq!(code, "PermanentRedirect");
             assert!(hint.unwrap().contains("region = \"eu-central-1\""));
         }
         other => panic!("{other:?}"),
     }
-    match execute_error(S3Failure::NotFound {
-        code: "NoSuchKey".into(),
-        message: "gone".into(),
-    }) {
+    match execute_error(
+        S3Failure::NotFound {
+            code: "NoSuchKey".into(),
+            message: "gone".into(),
+        },
+        &auth_hint(STATIC_SOURCE),
+    ) {
         ExecuteError::Database { code, message, .. } => {
             assert_eq!((code.as_str(), message.as_str()), ("NoSuchKey", "gone"))
         }
         other => panic!("{other:?}"),
     }
     assert!(matches!(
-        execute_error(S3Failure::Timeout),
+        execute_error(S3Failure::Timeout, &auth_hint(STATIC_SOURCE)),
         ExecuteError::Timeout
     ));
+}
+
+#[test]
+fn an_auth_failure_hints_at_the_credential_source() {
+    let auth = S3Failure::Auth {
+        code: "InvalidAccessKeyId".into(),
+        message: "no such key".into(),
+    };
+    for (source, want) in [
+        (
+            crate::aws::identity::STATIC_SOURCE,
+            "check `access_key_id` and its secret",
+        ),
+        ("environment", "check the credentials from environment"),
+    ] {
+        match execute_error(auth.clone(), &crate::aws::identity::auth_hint(source)) {
+            ExecuteError::Database { hint, .. } => assert_eq!(hint.as_deref(), Some(want)),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_refresh_is_a_credentials_failure_naming_the_provider() {
+    use aws_sdk_s3::config::{Credentials, SharedCredentialsProvider};
+    use std::time::{Duration, SystemTime};
+    let (fake, _) =
+        crate::aws::fake::Fake::new(crate::aws::fake::Outcome::Fail("process exited 1"));
+    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+    let seeded = crate::aws::seeded::Seeded::new(
+        Credentials::new("AKIDOLD", "x", None, Some(old), "test"),
+        SharedCredentialsProvider::new(fake),
+        "profile `proc`".into(),
+        Some("proc".into()),
+    );
+    let raw = crate::aws::replay::RawReplay::new(vec![]);
+    let mut settings = crate::s3::replay::settings(Some("http://replay.test"), "us-east-1", false);
+    settings.credentials = SharedCredentialsProvider::new(seeded);
+    let err = crate::s3::client::S3Client::new(settings, raw.http())
+        .list_buckets()
+        .await
+        .unwrap_err();
+    match classify(err) {
+        S3Failure::Credentials { message, hint } => {
+            assert!(
+                message.contains("profile `proc`") && message.contains("exited 1"),
+                "{message}"
+            );
+            assert_eq!(hint, None, "no SSO, no login hint");
+        }
+        other => panic!("{other:?}"),
+    }
 }

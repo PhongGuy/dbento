@@ -66,8 +66,8 @@ A connection name matches `[A-Za-z0-9_-]+`.
 | `mongodb` | `uri` (`mongodb://` or `mongodb+srv://`) | `secret`, only with a user in `uri` (`"none"` is always accepted) |
 | `surrealdb` | `host`, `namespace`, `database` | `port` (8000), `user`, `auth_level` (`root`, `namespace` or `database`, required with `user`), `secret` (only with `user`; `"none"` is always accepted), `tls`, `tls_ca`, `ssh` |
 | `redis` | none | `host` (`127.0.0.1`), `port` (6379), `database` (a DB index, `0`), `user`, `secret`, `tls`, `tls_ca`, `tls_cert`, `tls_key`, `ssh` |
-| `dynamodb` | none | `region`, `endpoint`, `access_key_id`, `secret` (only with `access_key_id`, and never `"none"` there), `consistent_read` (bool) |
-| `s3` | none | `region`, `endpoint`, `access_key_id`, `secret` (only with `access_key_id`, and never `"none"` there), `virtual_hosted` (bool, only with `endpoint`), `buckets` (a non-empty list of distinct bucket names, each without whitespace, a comma or `/`) |
+| `dynamodb` | none | `region`, `endpoint`, `access_key_id`, `profile`, `secret` (only with `access_key_id`, and never `"none"` there), `consistent_read` (bool) |
+| `s3` | none | `region`, `endpoint`, `access_key_id`, `profile`, `secret` (only with `access_key_id`, and never `"none"` there), `virtual_hosted` (bool, only with `endpoint`), `buckets` (a non-empty list of distinct bucket names, each without whitespace, a comma or `/`) |
 
 Further rules:
 
@@ -84,8 +84,12 @@ Further rules:
 - `read_only_user` (SQL Server only) is the non-blank (not empty or only whitespace) reader user
   that read-only work impersonates.
 - `endpoint` (DynamoDB and S3) is an `http` or `https` URL with no user, path, query or fragment. Plain
-  `http` is allowed only to `localhost` or a loopback address. `region` and `access_key_id` must
-  be non-blank (not empty or only whitespace).
+  `http` is allowed only to `localhost` or a loopback address. `region`, `access_key_id` and
+  `profile` must be non-blank (not empty or only whitespace), and `profile` must not contain
+  control characters.
+- `profile` (DynamoDB and S3) names a profile in the AWS config and credentials files. It
+  supplies its own keys, so it is exclusive with `access_key_id`. Without either, the credentials
+  come from the AWS default chain.
 - `ssh` is a sub-table; see [SSH tunnels](#ssh-tunnels).
 
 ## SSH tunnels

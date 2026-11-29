@@ -53,6 +53,8 @@ pub struct ConnectionSpec {
     pub endpoint: Option<String>,
     /// `access_key_id` (DynamoDB, S3).
     pub access_key_id: Option<String>,
+    /// `profile` (DynamoDB, S3).
+    pub profile: Option<String>,
     /// `consistent_read` (DynamoDB).
     pub consistent_read: Option<bool>,
     /// The `[connections.<name>.ssh]` sub-table.
@@ -122,6 +124,7 @@ impl ConnectionSpec {
             region: None,
             endpoint: None,
             access_key_id: None,
+            profile: None,
             consistent_read: None,
             ssh: None,
             virtual_hosted: None,

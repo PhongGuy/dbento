@@ -1,0 +1,7 @@
+dbento = 1
+
+[connections.items]
+engine = "dynamodb"
+region = "eu-west-1"
+profile = "dev"
+access_key_id = "AKIDTEST"

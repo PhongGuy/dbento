@@ -4,6 +4,7 @@ use aws_sdk_s3::error::{DisplayErrorContext, ProvideErrorMetadata, SdkError};
 
 use super::browse::ObjectBrowseError;
 use super::client::Sdk;
+use crate::aws::seeded::refresh_failure;
 use crate::session::ExecuteError;
 
 /// The hint when ListBuckets is refused and the connection names no buckets.
@@ -38,6 +39,11 @@ pub(crate) enum S3Failure {
         code: String,
         message: String,
     },
+    /// The credentials provider failed to refresh, so nothing was sent.
+    Credentials {
+        message: String,
+        hint: Option<String>,
+    },
     InvalidRange,
     /// Any other error code, or `HTTP <status>` for a reply without one.
     Service {
@@ -50,8 +56,9 @@ pub(crate) enum S3Failure {
     },
 }
 
-/// Sorts a call failure by its error code first, since a code can ride on a synthetic reply
-/// whose status means nothing; then a codeless reply by its status; then the transport.
+/// Sorts a call failure: a failed credentials refresh first, since nothing was sent; then by
+/// its error code, since a code can ride on a synthetic reply whose status means nothing; then
+/// a codeless reply by its status; then the transport.
 #[allow(
     clippy::boxed_local,
     reason = "every client call fails with the boxed error, so callers pass it straight through"
@@ -61,6 +68,12 @@ where
     E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
 {
     let error = *error;
+    if let Some(failed) = refresh_failure(&error) {
+        return S3Failure::Credentials {
+            message: failed.to_string(),
+            hint: failed.hint(),
+        };
+    }
     let status = error.raw_response().map(|r| r.status().as_u16());
     let region = || {
         error
@@ -128,7 +141,8 @@ pub(crate) fn wrong_region_hint(region: Option<&str>) -> String {
 }
 
 /// A statement's error for `failure`: the S3 code and message, with a hint where one helps.
-pub(crate) fn execute_error(failure: S3Failure) -> ExecuteError {
+/// A refused key gets `auth_hint`, which names where the credentials came from.
+pub(crate) fn execute_error(failure: S3Failure, auth_hint: &str) -> ExecuteError {
     let (code, message, hint) = match failure {
         S3Failure::Timeout => return ExecuteError::Timeout,
         S3Failure::NotFound { code, message } | S3Failure::Service { code, message } => {
@@ -140,11 +154,8 @@ pub(crate) fn execute_error(failure: S3Failure) -> ExecuteError {
             "the bucket must be addressed in another region".to_owned(),
             Some(wrong_region_hint(region.as_deref())),
         ),
-        S3Failure::Auth { code, message } => (
-            code,
-            message,
-            Some("check `access_key_id` and its secret".to_owned()),
-        ),
+        S3Failure::Auth { code, message } => (code, message, Some(auth_hint.to_owned())),
+        S3Failure::Credentials { message, hint } => ("credentials".to_owned(), message, hint),
         S3Failure::InvalidRange => (
             "InvalidRange".to_owned(),
             "the requested range is not satisfiable".to_owned(),
@@ -159,8 +170,9 @@ pub(crate) fn execute_error(failure: S3Failure) -> ExecuteError {
     error
 }
 
-/// The object browser's error for `failure` on `key`, given as `s3://bucket/key`.
-pub(crate) fn browse_error(failure: S3Failure, key: &str) -> ObjectBrowseError {
+/// The object browser's error for `failure` on `key`, given as `s3://bucket/key`; a refused key
+/// gets `auth_hint`.
+pub(crate) fn browse_error(failure: S3Failure, key: &str, auth_hint: &str) -> ObjectBrowseError {
     let database =
         |code: String, message: String, hint: Option<String>| ObjectBrowseError::Database {
             code,
@@ -175,11 +187,10 @@ pub(crate) fn browse_error(failure: S3Failure, key: &str) -> ObjectBrowseError {
         S3Failure::WrongRegion { region } => ObjectBrowseError::WrongRegion {
             hint: wrong_region_hint(region.as_deref()),
         },
-        S3Failure::Auth { code, message } => database(
-            code,
-            message,
-            Some("check `access_key_id` and its secret".to_owned()),
-        ),
+        S3Failure::Auth { code, message } => database(code, message, Some(auth_hint.to_owned())),
+        S3Failure::Credentials { message, hint } => {
+            database("credentials".to_owned(), message, hint)
+        }
         S3Failure::InvalidRange => database(
             "InvalidRange".to_owned(),
             "the requested range is not satisfiable".to_owned(),

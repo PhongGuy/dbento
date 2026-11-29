@@ -99,6 +99,8 @@ async fn the_connection_toml_scopes_to_the_bucket_and_reads_the_secret_from_env(
     let s3 = s3_moto().await;
     let toml = s3.connection_toml("assets", "read_only = true");
     assert!(toml.contains("engine = \"s3\""), "{toml}");
+    // A static key keeps every Moto test off the default chain and the real ~/.aws.
+    assert!(toml.contains("access_key_id = \""), "{toml}");
     assert!(
         toml.contains(&format!("buckets = [\"{}\"]", s3.bucket())),
         "{toml}"

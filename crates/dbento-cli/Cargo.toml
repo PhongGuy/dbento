@@ -46,6 +46,7 @@ unicode-width.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true
+aws-smithy-types.workspace = true
 insta.workspace = true
 rmcp = { workspace = true, features = ["client", "transport-child-process"] }
 rusqlite.workspace = true

@@ -2,12 +2,12 @@ use std::time::Duration as Wait;
 
 use serde_json::json;
 
+use aws_sdk_dynamodb::config::{Credentials, SharedCredentialsProvider};
+
 use super::*;
-use crate::Secret;
 use crate::dynamo::ops::DynamoOp;
 use crate::dynamo::replay::{Replay, Reply, aws_error, page, scanned, tables};
 use crate::dynamo::statement::Kind;
-use crate::session::ConnectError;
 
 fn req(kind: Kind, text: &str) -> StatementRequest<'_> {
     StatementRequest {
@@ -162,21 +162,29 @@ async fn a_read_only_client_still_sends_catalog_calls_scans_and_selects() {
     assert_eq!(seen[2].body, json!({ "TableName": "t", "Limit": 100 }));
 }
 
+fn identity(key: &str) -> crate::aws::identity::AwsIdentity {
+    crate::aws::identity::AwsIdentity {
+        region: "eu-west-1".into(),
+        credentials: SharedCredentialsProvider::new(Credentials::new(key, "s", None, None, "test")),
+        source: crate::aws::identity::STATIC_SOURCE.into(),
+    }
+}
+
 #[test]
-fn settings_resolve_the_region_credentials_and_endpoint_origin() {
+fn settings_take_the_identity_and_the_endpoint_origin() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("dbento.toml"), "dbento = 1\n\
-        [connections.a]\nengine = \"dynamodb\"\nregion = \"eu-west-1\"\nendpoint = \"http://LOCALHOST:5000/\"\n\
-        access_key_id = \"AKIDA\"\nsecret = \"keychain\"\n\
-        [connections.b]\nengine = \"dynamodb\"\n").unwrap();
+    std::fs::write(
+        dir.path().join("dbento.toml"),
+        "dbento = 1\n[connections.a]\nengine = \"dynamodb\"\n\
+        region = \"eu-west-1\"\nendpoint = \"http://LOCALHOST:5000/\"\nprofile = \"dev\"\n",
+    )
+    .unwrap();
     let ws = crate::workspace::Workspace::open(dir.path()).unwrap();
-    let no_env = |_: &str| None;
-    let a = ClientSettings::from_connection(
+    let a = ClientSettings::from_identity(
         ws.declared("a").unwrap(),
-        Some(&Secret::new("s")),
+        identity("AKIDA"),
         Some(Wait::from_secs(5)),
         true,
-        no_env,
     )
     .unwrap();
     assert_eq!(
@@ -184,32 +192,35 @@ fn settings_resolve_the_region_credentials_and_endpoint_origin() {
         ("eu-west-1", Some("http://localhost:5000"))
     );
     assert_eq!(
-        (
-            a.credentials.access_key_id.as_str(),
-            a.operation_timeout,
-            a.read_only
-        ),
-        ("AKIDA", Some(Wait::from_secs(5)), true)
+        (a.operation_timeout, a.read_only, a.connect_timeout),
+        (Some(Wait::from_secs(5)), true, CONNECT_TIMEOUT)
     );
-    assert_eq!(a.connect_timeout, CONNECT_TIMEOUT);
-    match ClientSettings::from_connection(ws.declared("b").unwrap(), None, None, false, no_env) {
-        Err(ConnectError::Open { message }) => assert!(message.contains("AWS_REGION"), "{message}"),
-        other => panic!("{:?}", other.err()),
-    }
-    let env = |k: &str| match k {
-        "AWS_REGION" => Some("us-east-1".to_owned()),
-        "AWS_ACCESS_KEY_ID" => Some("AKIDENV".to_owned()),
-        "AWS_SECRET_ACCESS_KEY" => Some("envsecret".to_owned()),
-        _ => None,
-    };
-    let b =
-        ClientSettings::from_connection(ws.declared("b").unwrap(), None, None, false, env).unwrap();
+    assert_eq!(a.credential_source, crate::aws::identity::STATIC_SOURCE);
+}
+
+#[tokio::test]
+async fn the_client_asks_its_provider_once_across_calls() {
+    let (fake, calls) = crate::aws::fake::Fake::new(crate::aws::fake::Outcome::Ok("AKIDNEXT"));
+    let seeded = crate::aws::seeded::Seeded::new(
+        Credentials::new("AKIDSEED", "s", None, None, "test"),
+        SharedCredentialsProvider::new(fake),
+        "profile `dev`".into(),
+        Some("dev".into()),
+    );
+    let replay = Replay::new(vec![
+        Reply::ok(tables(&["a"], None)),
+        Reply::ok(tables(&["a"], None)),
+    ]);
+    let client = replay.client_with(ClientSettings {
+        credentials: SharedCredentialsProvider::new(seeded),
+        ..crate::dynamo::replay::test_settings(false, None)
+    });
+    client.list_tables(None, Some(1)).await.unwrap();
+    client.list_tables(None, Some(1)).await.unwrap();
     assert_eq!(
-        (
-            b.region.as_str(),
-            b.credentials.access_key_id.as_str(),
-            b.endpoint
-        ),
-        ("us-east-1", "AKIDENV", None)
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the seed served the first call, the cache the second"
     );
+    assert_eq!(replay.seen().len(), 2);
 }
