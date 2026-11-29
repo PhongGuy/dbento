@@ -142,7 +142,7 @@ enum SecretAction {
         /// Store the passphrase of the SSH tunnel's `identity_file` instead.
         #[arg(long)]
         ssh_key_passphrase: bool,
-        /// Store (or remove) a jump host's secret instead: its number (1 = outermost), alias or user@host:port.
+        /// Store a jump host's secret instead: its number (1 = outermost), alias or user@host:port.
         #[arg(long, value_name = "N|ALIAS|USER@HOST:PORT")]
         jump: Option<String>,
         /// The connection name from dbento.toml.
@@ -162,7 +162,7 @@ enum SecretAction {
         /// Remove the stored SSH `identity_file` passphrase instead.
         #[arg(long)]
         ssh_key_passphrase: bool,
-        /// Store (or remove) a jump host's secret instead: its number (1 = outermost), alias or user@host:port.
+        /// Remove a jump host's secret instead: its number (1 = outermost), alias or user@host:port.
         #[arg(long, value_name = "N|ALIAS|USER@HOST:PORT")]
         jump: Option<String>,
         /// The connection name from dbento.toml.
