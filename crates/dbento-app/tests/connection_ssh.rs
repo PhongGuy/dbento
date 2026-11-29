@@ -260,3 +260,31 @@ fn a_mongodb_form_shows_where_its_hosts_resolve(cx: &mut TestAppContext) {
         "TLS lives in the uri"
     );
 }
+
+/// `tun` with two jump hosts written in the ssh table.
+const TUNJ: &str = "\n[connections.tun]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.tun.ssh]\nhost = \"jump\"\nuser = \"ops\"\njump = [\"ops@bastion\", \"dev@inner:2222\"]\n";
+
+#[gpui_kit::test]
+fn renaming_in_the_form_carries_the_hop_entries(cx: &mut TestAppContext) {
+    let o = opened(cx, "", TUNJ, 0);
+    let (st, dir) = store_and_dir(cx, &o);
+    let bastion = |n: &str| SecretKey::ssh_jump_password(&dir, n, "ops@bastion:22");
+    let inner = |n: &str| SecretKey::ssh_jump_key_passphrase(&dir, n, "dev@inner:2222");
+    st.set(&bastion("tun"), &Secret::new("x")).unwrap();
+    st.set(&inner("tun"), &Secret::new("x")).unwrap();
+    support::gear(cx, o.win, "tun");
+    form(cx, &o);
+    fill(cx, &o, Field::Name, "tun2");
+    click_id(cx, o.win, "conn-save");
+    wait_real(cx, "the moved hop entries", |_| {
+        st.get(&bastion("tun2")).unwrap().is_some() && st.get(&inner("tun2")).unwrap().is_some()
+    });
+    assert!(
+        st.get(&bastion("tun")).unwrap().is_none(),
+        "old hop password entry gone"
+    );
+    assert!(
+        st.get(&inner("tun")).unwrap().is_none(),
+        "old hop passphrase entry gone"
+    );
+}
