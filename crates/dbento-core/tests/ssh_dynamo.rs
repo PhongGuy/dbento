@@ -130,6 +130,11 @@ async fn a_write_and_a_read_go_through_the_tunnel_which_closes_with_the_session(
         before + 1,
         "Moto's own port sees the write"
     );
+    assert_eq!(
+        d.net.ssh_sessions().await,
+        1,
+        "the session holds one SSH session"
+    );
     drop(s);
     settles("the link closes with the session", async || {
         d.net.ssh_sessions().await == 0
@@ -142,8 +147,13 @@ async fn two_hops_carry_the_session_and_close_with_it() {
     let d = dy(SSH_USER, true).await;
     let mut s = d.session().await.unwrap();
     assert_eq!(read(&mut s, SELECT).await.rows.len(), ORDERS / 5);
-    drop(s);
     let inner = d.inner.as_ref().unwrap();
+    assert_eq!(
+        inner.ssh_sessions().await,
+        1,
+        "the inner sshd holds one SSH session"
+    );
+    drop(s);
     settles("the chain closes with the session", async || {
         inner.ssh_sessions().await == 0
     })
