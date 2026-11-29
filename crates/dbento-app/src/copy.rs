@@ -478,7 +478,7 @@ pub(crate) fn sql_literal(
         CellRef::Bytes(_) => {
             let hex = cell_copy(cell);
             match engine {
-                Engine::Sqlite | Engine::Mysql => format!("X'{}'", &hex[2..]),
+                Engine::Sqlite | Engine::Mysql | Engine::Libsql => format!("X'{}'", &hex[2..]),
                 Engine::Postgres => format!("{}::bytea", quote_literal(engine, &hex)),
                 Engine::Mssql => format!("0x{}", &hex[2..]),
                 Engine::Duckdb

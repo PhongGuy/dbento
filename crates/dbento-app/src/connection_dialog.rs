@@ -1488,7 +1488,8 @@ impl ConnectionForm {
             | Engine::Surrealdb
             | Engine::Redis
             | Engine::Dynamodb
-            | Engine::S3 => f.help,
+            | Engine::S3
+            | Engine::Libsql => f.help,
         }
     }
 
@@ -1810,7 +1811,8 @@ impl ConnectionForm {
                         | Engine::Surrealdb
                         | Engine::Redis
                         | Engine::Dynamodb
-                        | Engine::S3 => "Choose SQLite file",
+                        | Engine::S3
+                        | Engine::Libsql => "Choose SQLite file",
                     };
                     rows.push(self.file_row(f.label, id, field, prompt, cx));
                 }
@@ -2484,6 +2486,7 @@ pub fn engine_hint(engine: Engine) -> &'static str {
         Engine::Redis => ":6379",
         Engine::Dynamodb => "region",
         Engine::S3 => "endpoint",
+        Engine::Libsql => "url",
     }
 }
 
@@ -2667,10 +2670,10 @@ fn ssh_field(field: SshField) -> Field {
 }
 
 // Whether the engine takes a client certificate and key: SQL Server and SurrealDB refuse both,
-// and DynamoDB and S3 have no TLS key at all.
+// DynamoDB and S3 have no TLS key at all, and libSQL takes no client certificate.
 fn client_cert(engine: Engine) -> bool {
     match engine {
-        Engine::Mssql | Engine::Surrealdb | Engine::Dynamodb | Engine::S3 => false,
+        Engine::Mssql | Engine::Surrealdb | Engine::Dynamodb | Engine::S3 | Engine::Libsql => false,
         Engine::Postgres
         | Engine::Sqlite
         | Engine::Mysql

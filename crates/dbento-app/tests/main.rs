@@ -133,6 +133,7 @@ mod keymap_table;
 mod launch_args;
 mod layout;
 mod legacy_secrets;
+mod libsql_labels;
 mod link_state;
 mod local_sort;
 mod lone_schema;

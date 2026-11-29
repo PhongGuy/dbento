@@ -192,9 +192,12 @@ pub fn read_only_tooltip(engine: Engine) -> &'static str {
         Engine::Mysql => READ_ONLY_MYSQL_TOOLTIP,
         Engine::Duckdb => READ_ONLY_DUCKDB_TOOLTIP,
         Engine::Dynamodb => READ_ONLY_DYNAMODB_TOOLTIP,
-        Engine::Mssql | Engine::Mongodb | Engine::Surrealdb | Engine::Redis | Engine::S3 => {
-            "Read-only connection."
-        }
+        Engine::Mssql
+        | Engine::Mongodb
+        | Engine::Surrealdb
+        | Engine::Redis
+        | Engine::S3
+        | Engine::Libsql => "Read-only connection.",
     }
 }
 
@@ -233,7 +236,12 @@ pub fn read_only_badge_text(c: &ConnectionConfig, level: Option<ReadOnlyEnforcem
                 .to_owned();
         }
         Engine::Surrealdb | Engine::Redis => {}
-        Engine::Postgres | Engine::Sqlite | Engine::Mysql | Engine::Mssql | Engine::Duckdb => {
+        Engine::Postgres
+        | Engine::Sqlite
+        | Engine::Mysql
+        | Engine::Mssql
+        | Engine::Duckdb
+        | Engine::Libsql => {
             return read_only_tooltip_of(c).to_owned();
         }
     }
@@ -411,7 +419,8 @@ pub fn connection_chip_text(c: &ConnectionConfig) -> String {
         | Engine::Mongodb
         | Engine::Redis
         | Engine::Dynamodb
-        | Engine::S3 => c.display_target(),
+        | Engine::S3
+        | Engine::Libsql => c.display_target(),
     };
     format!("{} \u{b7} {} \u{b7} {target}", c.name(), c.engine_label())
 }
