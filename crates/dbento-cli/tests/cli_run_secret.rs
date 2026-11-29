@@ -497,3 +497,19 @@ fn an_unmatched_jump_selector_lists_the_hops_and_is_not_echoed() {
         );
     }
 }
+
+#[test]
+fn a_glued_jump_before_the_name_reaches_the_keychain() {
+    for args in [
+        &["secret", "set", "--ssh-password", "--jump=1", "tun"][..],
+        &["secret", "delete", "--ssh-password", "--jump=1", "tun"],
+    ] {
+        let out = run_in(JUMPED, args);
+        assert_eq!(out.status.code(), Some(3), "{args:?}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("disabled by DBENTO_TEST_NO_KEYCHAIN"),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+    }
+}

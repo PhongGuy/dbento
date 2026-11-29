@@ -292,6 +292,38 @@ impl SecretSlot {
     }
 }
 
+/// Whether `secret set`'s argv holds a glued `--jump=<text>` after the connection name. clap
+/// folds that token into `jump` instead of the trailing catch-all, so it is refused here like
+/// any other trailing text; before the name it is ordinary flag syntax.
+fn glued_jump_after_name(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
+    let args: Vec<String> = args
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let Some(set) = args
+        .windows(2)
+        .position(|w| w[0] == "secret" && w[1] == "set")
+    else {
+        return false;
+    };
+    // Skip the leading flags (and `--jump`'s value) to find the name; everything after it trails.
+    let mut rest = args.iter().skip(set + 2);
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--jump" => {
+                rest.next();
+            }
+            "--" => {
+                rest.next();
+                break;
+            }
+            flag if flag.starts_with('-') => {}
+            _ => break,
+        }
+    }
+    rest.any(|arg| arg.starts_with("--jump="))
+}
+
 /// `dbento secret set --jump`: the hop is picked before any input is read, so a bad selector
 /// never prompts, and the secret is stored under that hop's login.
 fn set_jump_secret(
@@ -503,9 +535,7 @@ async fn run(cli: Cli) -> anyhow::Result<Exit> {
                     conn,
                     extra,
                 } => {
-                    // clap folds a glued `--jump=<text>` into `jump` even after the name, so it
-                    // is refused from argv: the selector is taken only as its own word.
-                    if std::env::args_os().any(|a| a.to_string_lossy().starts_with("--jump=")) {
+                    if glued_jump_after_name(std::env::args_os()) {
                         anyhow::bail!(
                             "the secret is read from a prompt or stdin, never from the command line"
                         );
