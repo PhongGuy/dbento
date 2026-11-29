@@ -18,6 +18,10 @@ pub enum Slot {
     SshPassword,
     /// The passphrase of the SSH `identity_file`.
     SshKeyPassphrase,
+    /// A jump host's SSH password, pinned to that hop's `user@host:port`.
+    SshJumpPassword,
+    /// A jump host's key passphrase, pinned to that hop's `user@host:port`.
+    SshJumpKeyPassphrase,
 }
 
 /// Identifies one connection's secret: the canonical workspace directory, the connection name,
@@ -28,8 +32,8 @@ pub struct SecretKey {
     workspace_dir: PathBuf,
     connection: String,
     slot: Slot,
-    /// The pin text of a database password, or the `user@host:port` of an SSH password, so a
-    /// repointed target names another entry.
+    /// The pin text of a database password, or the `user@host:port` of an SSH password or a
+    /// jump host's secret, so a repointed target or hop names another entry.
     pin: Option<String>,
 }
 
@@ -58,6 +62,18 @@ impl Workspace {
     pub fn ssh_key_passphrase_target(&self, name: &str) -> Option<SecretKey> {
         self.declared(name)
             .map(|c| SecretKey::ssh_key_passphrase_for(self, c))
+    }
+
+    /// As `secret_target`, for the password of the jump host that logs in as `login`.
+    pub fn ssh_jump_password_target(&self, name: &str, login: &str) -> Option<SecretKey> {
+        self.declared(name)
+            .map(|c| SecretKey::ssh_jump_password_for(self, c, login))
+    }
+
+    /// As `secret_target`, for the key passphrase of the jump host that logs in as `login`.
+    pub fn ssh_jump_key_passphrase_target(&self, name: &str, login: &str) -> Option<SecretKey> {
+        self.declared(name)
+            .map(|c| SecretKey::ssh_jump_key_passphrase_for(self, c, login))
     }
 }
 
@@ -140,6 +156,44 @@ impl SecretKey {
         SecretKey::ssh_key_passphrase(ws.dir(), conn.secret_owner())
     }
 
+    /// The password key of the jump host `connection` reaches as `login` (`user@host:port`).
+    pub fn ssh_jump_password(
+        workspace_dir: impl Into<PathBuf>,
+        connection: impl Into<String>,
+        login: impl Into<String>,
+    ) -> Self {
+        SecretKey {
+            pin: Some(login.into()),
+            ..SecretKey::base(workspace_dir, connection, Slot::SshJumpPassword)
+        }
+    }
+
+    /// The jump host password key for a connection of an opened workspace.
+    pub fn ssh_jump_password_for(ws: &Workspace, conn: &ConnectionConfig, login: &str) -> Self {
+        SecretKey::ssh_jump_password(ws.dir(), conn.secret_owner(), login)
+    }
+
+    /// The key passphrase key of the jump host `connection` reaches as `login`.
+    pub fn ssh_jump_key_passphrase(
+        workspace_dir: impl Into<PathBuf>,
+        connection: impl Into<String>,
+        login: impl Into<String>,
+    ) -> Self {
+        SecretKey {
+            pin: Some(login.into()),
+            ..SecretKey::base(workspace_dir, connection, Slot::SshJumpKeyPassphrase)
+        }
+    }
+
+    /// The jump host key passphrase key for a connection of an opened workspace.
+    pub fn ssh_jump_key_passphrase_for(
+        ws: &Workspace,
+        conn: &ConnectionConfig,
+        login: &str,
+    ) -> Self {
+        SecretKey::ssh_jump_key_passphrase(ws.dir(), conn.secret_owner(), login)
+    }
+
     /// The same secret for the connection renamed to `connection`.
     pub fn renamed(&self, connection: impl Into<String>) -> Self {
         SecretKey {
@@ -154,11 +208,14 @@ impl SecretKey {
         self.slot
     }
 
-    /// The `user@host:port` an SSH password key is pinned to; only the keychain store reads it.
+    /// The `user@host:port` an SSH password or jump host secret is pinned to; only the keychain
+    /// store reads it.
     #[doc(hidden)]
     pub fn ssh_login(&self) -> Option<&str> {
         match self.slot {
-            Slot::SshPassword => self.pin.as_deref(),
+            Slot::SshPassword | Slot::SshJumpPassword | Slot::SshJumpKeyPassphrase => {
+                self.pin.as_deref()
+            }
             Slot::Password
             | Slot::LegacyPassword
             | Slot::KeyPassphrase
@@ -166,7 +223,8 @@ impl SecretKey {
         }
     }
 
-    /// The pin text of a password key, or an SSH password's login; only the keychain reads it.
+    /// The pin text of a password key, or an SSH password's or jump secret's login; only the
+    /// keychain reads it.
     #[doc(hidden)]
     pub fn pin(&self) -> Option<&str> {
         self.pin.as_deref()

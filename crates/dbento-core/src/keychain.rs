@@ -102,6 +102,20 @@ fn account(key: &SecretKey) -> String {
         Slot::SshKeyPassphrase => {
             serde_json::json!([path, key.connection(), "ssh_key"]).to_string()
         }
+        Slot::SshJumpPassword => serde_json::json!([
+            path,
+            key.connection(),
+            "ssh_jump_password",
+            key.ssh_login().unwrap_or_default()
+        ])
+        .to_string(),
+        Slot::SshJumpKeyPassphrase => serde_json::json!([
+            path,
+            key.connection(),
+            "ssh_jump_key",
+            key.ssh_login().unwrap_or_default()
+        ])
+        .to_string(),
     }
 }
 
@@ -279,5 +293,38 @@ mod tests {
             "ada",
         );
         assert_eq!(token_account(&a), r#"["team","https://t.example/p","ada"]"#);
+    }
+
+    #[test]
+    fn the_jump_slots_have_their_own_accounts() {
+        assert_eq!(
+            account(&SecretKey::ssh_jump_password(
+                "/home/u/w",
+                "a-b",
+                "ops@jump:2222"
+            )),
+            r#"["/home/u/w","a-b","ssh_jump_password","ops@jump:2222"]"#
+        );
+        assert_eq!(
+            account(&SecretKey::ssh_jump_key_passphrase(
+                "/home/u/w",
+                "a-b",
+                "ops@jump:2222"
+            )),
+            r#"["/home/u/w","a-b","ssh_jump_key","ops@jump:2222"]"#
+        );
+        // One login in the target's slot and a jump slot never shares an account.
+        assert_ne!(
+            account(&SecretKey::ssh_password(
+                "/home/u/w",
+                "a-b",
+                "ops@jump:2222"
+            )),
+            account(&SecretKey::ssh_jump_password(
+                "/home/u/w",
+                "a-b",
+                "ops@jump:2222"
+            ))
+        );
     }
 }

@@ -142,6 +142,9 @@ enum SecretAction {
         /// Store the passphrase of the SSH tunnel's `identity_file` instead.
         #[arg(long)]
         ssh_key_passphrase: bool,
+        /// Store a jump host's secret instead: its number (1 = outermost), alias or user@host:port.
+        #[arg(long, value_name = "N|ALIAS|USER@HOST:PORT")]
+        jump: Option<String>,
         /// The connection name from dbento.toml.
         conn: String,
         /// Caught only to refuse it: a secret is never taken from the command line.
@@ -159,6 +162,9 @@ enum SecretAction {
         /// Remove the stored SSH `identity_file` passphrase instead.
         #[arg(long)]
         ssh_key_passphrase: bool,
+        /// Remove a jump host's secret instead: its number (1 = outermost), alias or user@host:port.
+        #[arg(long, value_name = "N|ALIAS|USER@HOST:PORT")]
+        jump: Option<String>,
         /// The connection name from dbento.toml.
         conn: String,
     },
@@ -221,14 +227,16 @@ enum SecretSlot {
 }
 
 impl SecretSlot {
-    /// The slot the flags name, whether they lead or trail the connection name. At most one
-    /// flag is allowed, and any other trailing text is refused, since it may be a pasted secret.
+    /// The slot the flags name and the `--jump` selector, whether they lead or trail the
+    /// connection name. At most one slot flag and one `--jump` are allowed, and any other
+    /// trailing text is refused, since it may be a pasted secret; no refusal quotes it.
     fn from_flags(
         tls_key: bool,
         ssh_password: bool,
         ssh_key_passphrase: bool,
+        mut jump: Option<String>,
         extra: &[String],
-    ) -> anyhow::Result<SecretSlot> {
+    ) -> anyhow::Result<(SecretSlot, Option<String>)> {
         let mut named = Vec::new();
         for (set, slot) in [
             (tls_key, SecretSlot::TlsKey),
@@ -239,24 +247,124 @@ impl SecretSlot {
                 named.push(slot);
             }
         }
-        for arg in extra {
+        let mut rest = extra.iter();
+        while let Some(arg) = rest.next() {
             named.push(match arg.as_str() {
                 "--tls-key" => SecretSlot::TlsKey,
                 "--ssh-password" => SecretSlot::SshPassword,
                 "--ssh-key-passphrase" => SecretSlot::SshKeyPassphrase,
+                "--jump" => {
+                    let Some(selector) = rest.next() else {
+                        anyhow::bail!(
+                            "--jump needs a jump host: its number, alias or user@host:port"
+                        );
+                    };
+                    if jump.replace(selector.clone()).is_some() {
+                        anyhow::bail!("use --jump at most once");
+                    }
+                    continue;
+                }
                 _ => anyhow::bail!(
                     "the secret is read from a prompt or stdin, never from the command line"
                 ),
             });
         }
-        match named.as_slice() {
-            [] => Ok(SecretSlot::Password),
-            [slot] => Ok(*slot),
+        let slot = match named.as_slice() {
+            [] => SecretSlot::Password,
+            [slot] => *slot,
             _ => anyhow::bail!(
                 "use at most one of --tls-key, --ssh-password and --ssh-key-passphrase"
             ),
+        };
+        if jump.is_some() && slot.jump().is_none() {
+            anyhow::bail!("--jump goes with --ssh-password or --ssh-key-passphrase");
+        }
+        Ok((slot, jump))
+    }
+
+    /// The jump host secret this slot names, for the two SSH slots only.
+    fn jump(self) -> Option<secret::JumpSecret> {
+        match self {
+            SecretSlot::SshPassword => Some(secret::JumpSecret::Password),
+            SecretSlot::SshKeyPassphrase => Some(secret::JumpSecret::KeyPassphrase),
+            SecretSlot::Password | SecretSlot::TlsKey => None,
         }
     }
+}
+
+/// Whether `secret set`'s argv holds a glued `--jump=<text>` after the connection name. clap
+/// folds that token into `jump` instead of the trailing catch-all, so it is refused here like
+/// any other trailing text; before the name it is ordinary flag syntax.
+fn glued_jump_after_name(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
+    let args: Vec<String> = args
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let Some(set) = args
+        .windows(2)
+        .position(|w| w[0] == "secret" && w[1] == "set")
+    else {
+        return false;
+    };
+    // Skip the leading flags (and `--jump`'s value) to find the name; everything after it trails.
+    let mut rest = args.iter().skip(set + 2);
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--jump" => {
+                rest.next();
+            }
+            "--" => {
+                rest.next();
+                break;
+            }
+            flag if flag.starts_with('-') => {}
+            _ => break,
+        }
+    }
+    rest.any(|arg| arg.starts_with("--jump="))
+}
+
+/// `dbento secret set --jump`: the hop is picked before any input is read, so a bad selector
+/// never prompts, and the secret is stored under that hop's login.
+fn set_jump_secret(
+    ws: &Workspace,
+    conn: &str,
+    which: secret::JumpSecret,
+    selector: &str,
+) -> anyhow::Result<()> {
+    secret::ssh_connection(ws, conn)?;
+    let hop = secret::pick_hop(ws, conn, &require_ssh_home()?, selector)?;
+    let secret = if std::io::stdin().is_terminal() {
+        let typed = rpassword::prompt_password(secret::jump_prompt(which, conn, &hop))?;
+        secret::read_secret(&mut typed.as_bytes())?
+    } else {
+        secret::read_secret(&mut std::io::stdin().lock())?
+    };
+    secret::set_jump_secret(ws, conn, &secret::store(), which, &hop, &secret)?;
+    eprintln!(
+        "stored the SSH {} for jump host {} of '{conn}' ({})",
+        which.noun(),
+        hop.n,
+        hop.login
+    );
+    Ok(())
+}
+
+/// `dbento secret delete --jump`, which succeeds whether or not a secret was stored.
+fn delete_jump_secret(
+    ws: &Workspace,
+    conn: &str,
+    which: secret::JumpSecret,
+    selector: &str,
+) -> anyhow::Result<()> {
+    secret::ssh_connection(ws, conn)?;
+    let home = require_ssh_home()?;
+    let deleted = secret::delete_jump_secret(ws, conn, &home, &secret::store(), which, selector)?;
+    eprintln!(
+        "{}",
+        secret::jump_deleted_report(ws, conn, &home, which, &deleted)
+    );
+    Ok(())
 }
 
 /// The SSH home, or an error when neither it nor the user name can be found.
@@ -423,11 +531,26 @@ async fn run(cli: Cli) -> anyhow::Result<Exit> {
                     tls_key,
                     ssh_password,
                     ssh_key_passphrase,
+                    jump,
                     conn,
                     extra,
                 } => {
-                    let slot =
-                        SecretSlot::from_flags(tls_key, ssh_password, ssh_key_passphrase, &extra)?;
+                    if glued_jump_after_name(std::env::args_os()) {
+                        anyhow::bail!(
+                            "the secret is read from a prompt or stdin, never from the command line"
+                        );
+                    }
+                    let (slot, jump) = SecretSlot::from_flags(
+                        tls_key,
+                        ssh_password,
+                        ssh_key_passphrase,
+                        jump,
+                        &extra,
+                    )?;
+                    if let (Some(selector), Some(which)) = (jump, slot.jump()) {
+                        set_jump_secret(&ws, &conn, which, &selector)?;
+                        return Ok(Exit::Ok);
+                    }
                     // Refuse before prompting, so a bad connection never asks for a secret.
                     let (what, prompt) = match slot {
                         SecretSlot::Password => {
@@ -480,10 +603,20 @@ async fn run(cli: Cli) -> anyhow::Result<Exit> {
                     tls_key,
                     ssh_password,
                     ssh_key_passphrase,
+                    jump,
                     conn,
                 } => {
-                    let slot =
-                        SecretSlot::from_flags(tls_key, ssh_password, ssh_key_passphrase, &[])?;
+                    let (slot, jump) = SecretSlot::from_flags(
+                        tls_key,
+                        ssh_password,
+                        ssh_key_passphrase,
+                        jump,
+                        &[],
+                    )?;
+                    if let (Some(selector), Some(which)) = (jump, slot.jump()) {
+                        delete_jump_secret(&ws, &conn, which, &selector)?;
+                        return Ok(Exit::Ok);
+                    }
                     let store = secret::store();
                     let what = match slot {
                         SecretSlot::Password => {

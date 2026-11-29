@@ -1157,3 +1157,128 @@ fn a_failed_move_names_the_ssh_secrets_it_carried() {
     );
     assert!(not_moved_text(&locked(), "pg2", None).ends_with("Enter the password again for pg2."));
 }
+
+fn tunj(name: &str, jumps: &[&str]) -> String {
+    let list: Vec<String> = jumps.iter().map(|j| format!("\"{j}\"")).collect();
+    format!("{}jump = [{}]\n", tun(name, "ops"), list.join(", "))
+}
+fn hop_keys(a: &[&str], b: &[&str], home: Option<&SshHome>) -> (SecretRename, RenameKeys) {
+    let (old, new) = (at_w(&tunj("a", a)), at_w(&tunj("b", b)));
+    let r = secret_renames(&old, &new).remove(0);
+    let keys = rename_keys(&old, &new, &r, home);
+    (r, keys)
+}
+fn hpw(name: &str, login: &str) -> SecretKey {
+    SecretKey::ssh_jump_password("/w", name, login)
+}
+fn hpp(name: &str, login: &str) -> SecretKey {
+    SecretKey::ssh_jump_key_passphrase("/w", name, login)
+}
+const HB: &str = "ops@bastion:22";
+const HI: &str = "ops@inner:22";
+
+#[test]
+fn rename_keys_pair_each_hop_still_on_the_route() {
+    let (_d, home) = temp_home();
+    let (_, keys) = hop_keys(&["ops@bastion", "ops@inner"], &["ops@bastion"], Some(&home));
+    assert_eq!(
+        keys.ssh_jump,
+        vec![(hpw("a", HB), hpw("b", HB)), (hpp("a", HB), hpp("b", HB))],
+        "only the hop on both routes pairs"
+    );
+    let (_, none) = hop_keys(&["ops@bastion"], &["ops@bastion"], None);
+    assert!(none.ssh_jump.is_empty(), "no home, no hop pairs");
+}
+
+#[test]
+fn probe_and_adopt_carry_the_hop_entries() {
+    let (_d, home) = temp_home();
+    let (_, keys) = hop_keys(
+        &["ops@bastion", "ops@inner"],
+        &["ops@bastion", "ops@inner"],
+        Some(&home),
+    );
+    let store = MemoryStore::new();
+    store.set(&hpw("a", HB), &Secret::new(SECRET)).unwrap();
+    store.set(&hpp("a", HI), &Secret::new(SECRET)).unwrap();
+    let held = probe(&store, &keys).unwrap();
+    assert!(
+        held.ssh_jump && !held.ssh_jump_taken && held.movable(),
+        "{held:?}"
+    );
+    adopt_held(&store, &keys, held).unwrap();
+    assert!(
+        store.get(&hpw("b", HB)).unwrap().is_some() && store.get(&hpp("b", HI)).unwrap().is_some(),
+        "both moved"
+    );
+    assert!(
+        store.get(&hpw("a", HB)).unwrap().is_none() && store.get(&hpp("a", HI)).unwrap().is_none(),
+        "old entries gone"
+    );
+}
+
+#[test]
+fn a_hop_entry_already_under_the_new_name_is_kept_and_the_free_one_moves() {
+    let (_d, home) = temp_home();
+    let (_, keys) = hop_keys(
+        &["ops@bastion", "ops@inner"],
+        &["ops@bastion", "ops@inner"],
+        Some(&home),
+    );
+    let store = MemoryStore::new();
+    store.set(&hpw("a", HB), &Secret::new(SECRET)).unwrap();
+    store.set(&hpw("b", HB), &Secret::new("newer")).unwrap();
+    let all_taken = probe(&store, &keys).unwrap();
+    assert!(
+        all_taken.ssh_jump && all_taken.ssh_jump_taken && !all_taken.movable(),
+        "every held entry is taken: {all_taken:?}"
+    );
+    store.set(&hpw("a", HI), &Secret::new(SECRET)).unwrap();
+    let mixed = probe(&store, &keys).unwrap();
+    assert!(
+        !mixed.ssh_jump_taken && mixed.movable(),
+        "one is free: {mixed:?}"
+    );
+    adopt_held(&store, &keys, mixed).unwrap();
+    assert_eq!(
+        store.get(&hpw("b", HB)).unwrap().unwrap().expose(),
+        "newer",
+        "a taken entry is never overwritten"
+    );
+    assert!(
+        store.get(&hpw("b", HI)).unwrap().is_some(),
+        "the free one moved"
+    );
+}
+
+#[test]
+fn the_question_names_the_jump_host_secrets() {
+    let (old, new) = (at_w(&pg("a", "x", "x", KEY)), at_w(&pg("b", "x", "y", KEY)));
+    let r = secret_renames(&old, &new).remove(0);
+    let detail = move_ask(
+        &r,
+        Held {
+            ssh_jump: true,
+            ..Held::default()
+        },
+    )
+    .detail
+    .unwrap()
+    .to_string();
+    assert!(detail.contains("Saved jump host secrets for:"), "{detail}");
+}
+
+#[gpui_kit::test]
+fn an_exact_outside_rename_moves_the_hop_entries_too(cx: &mut TestAppContext) {
+    let a = app(cx, &tunj("nopg", &["ops@bastion"]), memory(), no_env());
+    let dir = a.dir.clone();
+    let hop = |n: &str| SecretKey::ssh_jump_password(&dir, n, HB);
+    a.save(&hop("nopg"));
+    a.outside(cx, &tunj("pg2", &["ops@bastion"]));
+    wait_real(cx, "the moved hop entry", |_| a.holds(&hop("pg2")));
+    assert!(!a.holds(&hop("nopg")), "the old entry is gone");
+    assert!(
+        !present(cx, a.win, "confirm-dialog"),
+        "an exact rename asks nothing"
+    );
+}

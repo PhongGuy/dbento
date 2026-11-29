@@ -54,7 +54,7 @@ use crate::browse::BrowseEvent;
 use crate::catalog::CatalogClosing;
 use crate::confirm::{self, Ask, Choice, TextAsk, ask, ask_text};
 use crate::connection_dialog::{
-    ConnectionForm, ConnectionFormEvent, ErrorAt, FORM_WIDTH, Field, TestState,
+    ConnectionForm, ConnectionFormEvent, ErrorAt, FORM_WIDTH, Field, JumpHosts, TestState,
 };
 use crate::definition_panel::{DefinitionPanel, DefinitionPanelEvent};
 use crate::downloads::{
@@ -94,7 +94,7 @@ use crate::schema_tree::{NodeKey, select_text};
 use crate::settings_dialog::{SettingsView, SettingsViewEvent};
 use crate::settings_store::{self, SettingsEvent, SettingsStore};
 use crate::sidebar::{Sidebar, SidebarEvent, color_name, tag_color};
-use crate::ssh::{SshContext, apply_follow, ssh_follow};
+use crate::ssh::{SshContext, TypedHop, apply_follow, jump_logins, ssh_follow};
 use crate::staged::discard_title;
 use crate::status_bar::{STATUS_HEIGHT, status_bar};
 use crate::tab_model::{Closing, SWITCH_WHILE_RUNNING, SwitchBlocked, TabModel};
@@ -137,12 +137,13 @@ async fn listed_within<E>(
 type TabRead = (WeakEntity<QueryTab>, TabDisk, DiskRead);
 
 /// The secrets a connection form typed: the database password, the client key's passphrase,
-/// the SSH password and the SSH key passphrase.
+/// the SSH password, the SSH key passphrase and each jump host's secrets under its shown login.
 type TypedSecrets = (
     Option<Secret>,
     Option<Secret>,
     Option<Secret>,
     Option<Secret>,
+    Vec<TypedHop>,
 );
 
 // What `tab` knows of its saved query now; None for a tab with no file.
@@ -4164,7 +4165,7 @@ impl Shell {
                     return;
                 };
                 if let Written::Done(plan) = shell.write_edit(&edit, window, cx) {
-                    let typed = (None, None, None, None);
+                    let typed = (None, None, None, None, Vec::new());
                     shell.finish_connection_write(base, &old, &name, *plan, typed, window, cx);
                 }
             });
@@ -4301,6 +4302,14 @@ impl Shell {
             FormStart::Edit(name, _) => (self.services.env)(&secret_env_var(name)).is_some(),
             FormStart::New | FormStart::Copy(..) => false,
         };
+        // Only an edited connection has a saved route whose hops the form can show.
+        let tunnelled = match &start {
+            FormStart::Edit(name, _) => ws
+                .declared(name)
+                .is_some_and(|c| c.ssh().is_some())
+                .then(|| name.clone()),
+            FormStart::New | FormStart::Copy(..) => None,
+        };
         let form = cx.new(|cx| {
             let form = match start {
                 FormStart::New => ConnectionForm::new(None, folders, secrets_in_memory, window, cx),
@@ -4334,6 +4343,9 @@ impl Shell {
         });
         self.connection_form = Some((form.clone(), events));
         self.form_base = Some(Arc::clone(&ws));
+        if let Some(name) = tunnelled {
+            self.load_jump_hosts(&form, ws, name, window, cx);
+        }
         let shell = cx.weak_entity();
         window.defer(cx, move |window, cx| {
             let first = form.focus_handle(cx);
@@ -4378,6 +4390,40 @@ impl Shell {
             // Escape and Enter on the dialog and lets Ctrl+S reach SaveConnection.
             first.focus(window, cx);
         });
+    }
+
+    // Resolves the saved route's hop logins off the UI thread, since that may run `ssh -G`
+    // per hop, and shows them only if the same form is still open.
+    fn load_jump_hosts(
+        &mut self,
+        form: &Entity<ConnectionForm>,
+        ws: Arc<Workspace>,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        form.update(cx, |f, cx| f.set_jump_hosts(JumpHosts::Loading, window, cx));
+        let home = self.services.ssh.home().cloned();
+        let done = cx.background_spawn(async move { jump_logins(&ws, &name, home.as_ref()) });
+        let id = form.entity_id();
+        cx.spawn_in(window, async move |this, cx| {
+            let hosts = match done.await {
+                Ok(hops) => JumpHosts::Hops(hops),
+                Err(why) => JumpHosts::Failed(why),
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some((form, _)) = this
+                    .connection_form
+                    .as_ref()
+                    .filter(|(f, _)| f.entity_id() == id)
+                else {
+                    return;
+                };
+                form.clone()
+                    .update(cx, |f, cx| f.set_jump_hosts(hosts, window, cx));
+            });
+        })
+        .detach();
     }
 
     /// Opens the Settings dialog; does nothing while it or any other dialog is open.
@@ -4655,6 +4701,7 @@ impl Shell {
         let typed_passphrase = f.key_passphrase(cx);
         let (typed_ssh_password, typed_ssh_passphrase) =
             (f.ssh_password(cx), f.ssh_key_passphrase(cx));
+        let typed_hops = f.typed_jump_secrets(cx);
         let previous = f.previous().map(str::to_owned);
         let planned = f.test_edit(cx).and_then(|(name, mut spec)| {
             // A Test needs no name: an unnamed edit keeps its old name, so stored secrets
@@ -4775,6 +4822,13 @@ impl Shell {
             if typed_ssh_passphrase.is_some() {
                 ssh_secrets.key_passphrase = typed_ssh_passphrase;
             }
+            // Typed hop secrets go under the login shown when the dialog opened; a route
+            // edited since then no longer has that login, so the overlay misses.
+            for (login, password, passphrase) in typed_hops {
+                if password.is_some() || passphrase.is_some() {
+                    ssh_secrets = ssh_secrets.with_hop(&login, password, passphrase);
+                }
+            }
             let ws = plan.workspace();
             let conn = ws.connection(&name).ok_or_else(|| missing(&name))?;
             let mut options = SessionOptions::default();
@@ -4887,8 +4941,9 @@ impl Shell {
                 let key_passphrase = form.read(cx).key_passphrase(cx);
                 let ssh_password = form.read(cx).ssh_password(cx);
                 let ssh_passphrase = form.read(cx).ssh_key_passphrase(cx);
+                let hops = form.read(cx).typed_jump_secrets(cx);
                 let old_name = previous.clone().unwrap_or_else(|| name.clone());
-                let typed = (password, key_passphrase, ssh_password, ssh_passphrase);
+                let typed = (password, key_passphrase, ssh_password, ssh_passphrase, hops);
                 self.finish_connection_write(ws, &old_name, &name, plan, typed, window, cx);
             }
         }
@@ -4896,7 +4951,8 @@ impl Shell {
 
     // After a connection edit from `base` is written: a rename moves `queries/<old>/` before
     // install (a failed move keeps the rename and says so), the form closes, and the keychain
-    // follows off the UI thread. `typed` holds the DB and SSH passwords and key passphrases.
+    // follows off the UI thread. `typed` holds the DB and SSH passwords and key passphrases, and
+    // the secrets typed for each jump host.
     #[allow(clippy::too_many_arguments)]
     fn finish_connection_write(
         &mut self,
@@ -4908,7 +4964,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (password, key_passphrase, ssh_password, ssh_passphrase) = typed;
+        let (password, key_passphrase, ssh_password, ssh_passphrase, hops) = typed;
         let reads_key =
             |ws: &Workspace, name: &str| ws.declared(name).is_some_and(|c| c.tls_key().is_some());
         let key_before = reads_key(&base, old_name);
@@ -4955,7 +5011,7 @@ impl Shell {
             base,
             old_name,
             name,
-            (ssh_password, ssh_passphrase),
+            (ssh_password, ssh_passphrase, hops),
             window,
             cx,
         );
@@ -4966,13 +5022,13 @@ impl Shell {
 
     // The SSH entries follow the saved connection off the UI thread, since resolving its login
     // reads ~/.ssh/config. A login that cannot be resolved is only worth saying when an SSH
-    // password was typed for it.
+    // password was typed for it; each typed jump host secret that was refused says why.
     fn follow_ssh_secrets(
         &mut self,
         base: Arc<Workspace>,
         old_name: &str,
         name: &str,
-        (password, passphrase): (Option<Secret>, Option<Secret>),
+        (password, passphrase, hops): (Option<Secret>, Option<Secret>, Vec<TypedHop>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4988,13 +5044,25 @@ impl Shell {
         let (old_name, name) = (old_name.to_owned(), name.to_owned());
         let done = cx.background_spawn(async move {
             let follow = ssh_follow(&base, &old_name, &now, &name, home.as_ref());
-            apply_follow(&*store, &follow, password.as_ref(), passphrase.as_ref())?;
-            Ok::<_, SecretError>(follow.problem.filter(|_| password.is_some()))
+            let refused = apply_follow(
+                &*store,
+                &follow,
+                password.as_ref(),
+                passphrase.as_ref(),
+                hops,
+            )?;
+            let lines: Vec<String> = follow
+                .problem
+                .filter(|_| password.is_some())
+                .into_iter()
+                .chain(refused)
+                .collect();
+            Ok::<_, SecretError>(lines.join("\n"))
         });
         cx.spawn_in(window, async move |_, cx| {
             let detail = match done.await {
-                Ok(None) => return,
-                Ok(Some(problem)) => problem,
+                Ok(lines) if lines.is_empty() => return,
+                Ok(lines) => lines,
                 Err(e) => e.to_string(),
             };
             let _ = cx.update(|window, cx| show_error("SSH secret not saved", detail, window, cx));

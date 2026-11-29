@@ -3,7 +3,9 @@
 //! in, from which `direct-tcpip` channels to the database are opened.
 
 use super::known_hosts::{self, Identity, KnownFile, Verdict};
-use super::{HostKey, HostKeyStatus, ResolvedSsh, SshHome, SshResolveError, auth, resolve_ssh};
+use super::{
+    HostKey, HostKeyStatus, ResolvedSsh, SshHome, SshHop, SshResolveError, auth, resolve_ssh,
+};
 use crate::paths::StatePaths;
 use crate::secrets::SshSecrets;
 use crate::session::ConnectError;
@@ -149,6 +151,7 @@ impl SshLink {
             password: secrets.password_for(resolved),
             withheld: secrets.withheld_from(resolved),
             passphrase: secrets.key_passphrase.as_ref(),
+            hop_passphrase: None,
             hop: None,
         };
         let prev = link.hops.last().zip(via.last().map(String::as_str));
@@ -185,20 +188,7 @@ impl SshLink {
                 via: &via,
                 hop: Some((n + 1, total)),
             };
-            // A jump host signs in by agent or its own keys: the one stored password is the
-            // target's and is never offered here.
-            let login = auth::Login {
-                user: &hop.user,
-                host_name: &hop.host_name,
-                port: hop.port,
-                alias: &hop.alias,
-                identity_files: &hop.identity_files,
-                auth: None,
-                password: None,
-                withheld: None,
-                passphrase: secrets.key_passphrase.as_ref(),
-                hop: end.hop,
-            };
+            let login = hop_view(hop, secrets, (n + 1, total));
             let prev = link.hops.last().zip(via.last().map(String::as_str));
             let handle = within_budget(&end, handshake(prev, &end, &login, env, conn)).await?;
             link.hops.push(handle);
@@ -243,6 +233,30 @@ impl SshLink {
                 Err(refused(format!("no answer within {secs} s; {suspect}")))
             }
         }
+    }
+}
+
+/// A jump host's sign-in view: its password and own passphrase from the hop map by
+/// `hop.login()`, the shared passphrase second, no auth pin and never the target's password.
+fn hop_view<'a>(
+    hop: &'a SshHop,
+    secrets: &'a SshSecrets,
+    place: (usize, usize),
+) -> auth::Login<'a> {
+    // Looked up by the login this hop dials, so a secret stored for one login reaches no other.
+    let (password, hop_passphrase) = secrets.hop_secrets(&hop.login());
+    auth::Login {
+        user: &hop.user,
+        host_name: &hop.host_name,
+        port: hop.port,
+        alias: &hop.alias,
+        identity_files: &hop.identity_files,
+        auth: None,
+        password,
+        withheld: None,
+        passphrase: secrets.key_passphrase.as_ref(),
+        hop_passphrase,
+        hop: Some(place),
     }
 }
 
@@ -655,6 +669,7 @@ impl client::Handler for Checker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::secrets::Secret;
     use russh::Preferred;
     use russh::keys::{Algorithm, EcdsaCurve, HashAlg};
     use std::time::Duration;
@@ -686,5 +701,49 @@ mod tests {
         let off = client_config(false, &[]);
         assert_eq!(off.keepalive_interval, None);
         assert_eq!(off.preferred.key, Preferred::DEFAULT.key);
+    }
+
+    #[test]
+    fn a_hop_view_takes_only_its_own_logins_secrets() {
+        let hop = SshHop::new(
+            "bastion",
+            "10.0.0.1",
+            22,
+            "ops",
+            Vec::new(),
+            Duration::from_secs(15),
+            true,
+        );
+        // The target's password, even pinned to this very login, is never the hop's.
+        let target_only = SshSecrets {
+            password: Some(Secret::new("target-pw")),
+            key_passphrase: Some(Secret::new("shared-pp")),
+            pinned_login: Some(hop.login()),
+            ..SshSecrets::default()
+        };
+        let view = hop_view(&hop, &target_only, (1, 2));
+        assert!(view.password.is_none());
+        assert!(view.withheld.is_none());
+        assert!(view.auth.is_none());
+        assert!(view.hop_passphrase.is_none());
+        assert_eq!(view.passphrase.map(Secret::expose), Some("shared-pp"));
+        assert_eq!(view.hop, Some((1, 2)));
+        assert_eq!(
+            (view.user, view.host_name, view.port),
+            ("ops", "10.0.0.1", 22)
+        );
+        let mine = target_only.clone().with_hop(
+            &hop.login(),
+            Some(Secret::new("hop-pw")),
+            Some(Secret::new("hop-pp")),
+        );
+        let view = hop_view(&hop, &mine, (1, 2));
+        assert_eq!(view.password.map(Secret::expose), Some("hop-pw"));
+        assert_eq!(view.hop_passphrase.map(Secret::expose), Some("hop-pp"));
+        let other = target_only.with_hop("ops@10.0.0.2:22", Some(Secret::new("other-pw")), None);
+        assert!(
+            hop_view(&hop, &other, (1, 2)).password.is_none(),
+            "another login's password stays put"
+        );
     }
 }

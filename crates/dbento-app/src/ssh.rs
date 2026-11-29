@@ -4,9 +4,9 @@
 use std::sync::Arc;
 
 use dbento_core::{
-    ConnectError, ConnectionConfig, HostKey, HostKeyProblem, Secret, SecretError, SecretKey,
-    SecretStore, SessionOptions, SshEnv, SshHome, SshSecrets, StatePaths, Workspace, move_secret,
-    resolve_ssh, ssh_secrets_for,
+    ConnectError, ConnectionConfig, HostKey, HostKeyProblem, ResolvedSsh, Secret, SecretError,
+    SecretKey, SecretStore, SessionOptions, SshEnv, SshHome, SshHop, SshSecrets, StatePaths,
+    Workspace, move_secret, resolve_ssh, ssh_secrets_for,
 };
 
 use crate::host_keys::{HostKeyAnswer, HostKeyGate, HostKeyPrompt};
@@ -62,8 +62,9 @@ pub const CONNECT_HINT: &str =
 /// The fix for an SSH login that every method failed.
 pub const AUTH_HINT: &str = "Store the SSH password or key passphrase from Edit connection, or check that your SSH agent holds the key.";
 
-/// The fix for a jump host's failed sign-in, which never uses the connection's stored secrets.
-pub const JUMP_AUTH_HINT: &str = "A jump host signs in with your SSH agent or its own IdentityFile in ~/.ssh/config. Add its key to the agent; jump host passwords are not supported yet.";
+/// The fix for a jump host's failed sign-in; `{conn}` is the connection. It never names a bare
+/// target flag, which would overwrite the target's own secret.
+pub const JUMP_AUTH_HINT: &str = "A jump host signs in with your SSH agent, its own IdentityFile in ~/.ssh/config, or a password stored in Edit connection, Jump hosts (or `dbento secret set --ssh-password --jump N {conn}`).";
 
 /// The fix for a tunnel the SSH server would not open to the database.
 pub const TUNNEL_HINT: &str = "The SSH server could not reach the database. Check the database host as the SSH server sees it (localhost means the SSH server itself) and that the server allows TCP forwarding.";
@@ -112,12 +113,11 @@ pub fn ssh_hint(conn: &str, e: &ConnectError, ctx: &SshContext) -> Option<String
         Some(CONNECT_HINT.to_owned())
     } else if let ConnectError::SshAuth { message } = e {
         // Core marks a hop's sign-in failure with "(jump host N of M)".
-        let hint = if message.contains("(jump host ") {
-            JUMP_AUTH_HINT
+        Some(if message.contains("(jump host ") {
+            JUMP_AUTH_HINT.replace("{conn}", conn)
         } else {
-            AUTH_HINT
-        };
-        Some(hint.to_owned())
+            AUTH_HINT.to_owned()
+        })
     } else if let ConnectError::SshTunnel { .. } = e {
         Some(TUNNEL_HINT.to_owned())
     } else if let ConnectError::SshHostKeyUnknown { .. } = e {
@@ -258,6 +258,44 @@ pub struct SshFollow {
     pub passphrase_to: Option<SecretKey>,
     /// Why the saved connection has no password entry.
     pub problem: Option<String>,
+    /// The saved route's hop logins, outermost first; empty when direct, gone or unresolved.
+    pub hop_logins: Vec<String>,
+    /// Parallel to `hop_logins`: each hop's (password entry, passphrase entry) under the saved
+    /// name.
+    pub hop_keys: Vec<(SecretKey, SecretKey)>,
+}
+
+/// `conn` merged with `~/.ssh/config`, or why it cannot be.
+fn resolve(
+    ws: &Workspace,
+    conn: &ConnectionConfig,
+    home: Option<&SshHome>,
+) -> Result<ResolvedSsh, String> {
+    let home = home.ok_or_else(|| NO_HOME.to_owned())?;
+    resolve_ssh(conn, ws.dir(), home).map_err(|e| {
+        format!(
+            "the SSH settings of {} cannot be resolved: {e}",
+            conn.name()
+        )
+    })
+}
+
+fn hop_logins(r: &ResolvedSsh) -> Vec<String> {
+    r.jumps.iter().map(SshHop::login).collect()
+}
+
+/// The hop logins of `name` in `ws`, outermost first: empty without an ssh table or jumps;
+/// Err(NO_HOME) without a home, or why resolution failed. Reads `~/.ssh/config` and may run
+/// `ssh -G`: off the UI thread.
+pub fn jump_logins(
+    ws: &Workspace,
+    name: &str,
+    home: Option<&SshHome>,
+) -> Result<Vec<String>, String> {
+    match ws.declared(name).filter(|c| c.ssh().is_some()) {
+        Some(conn) => resolve(ws, conn, home).map(|r| hop_logins(&r)),
+        None => Ok(Vec::new()),
+    }
 }
 
 /// `old_name` in `base` became `name` in `now` (equal for an edit, absent in `base` for a new
@@ -273,19 +311,17 @@ pub fn ssh_follow(
     let mut follow = SshFollow::default();
     let was = base.declared(old_name).filter(|c| c.ssh().is_some());
     let is = now.declared(name).filter(|c| c.ssh().is_some());
-    let login = |ws: &Workspace, conn: &ConnectionConfig| -> Result<String, String> {
-        let home = home.ok_or_else(|| NO_HOME.to_owned())?;
-        resolve_ssh(conn, ws.dir(), home)
-            .map(|r| r.login())
-            .map_err(|e| {
-                format!(
-                    "the SSH settings of {} cannot be resolved: {e}",
-                    conn.name()
-                )
-            })
+    // The old password and hop entries are only reachable through the logins they were
+    // pinned to; an unresolvable old side moves and drops none of them.
+    let old = was.and_then(|c| resolve(base, c, home).ok());
+    let old_login = old.as_ref().map(ResolvedSsh::login);
+    let old_hops = old.as_ref().map(hop_logins).unwrap_or_default();
+    let old_hop_keys = |login: &str| {
+        [
+            base.ssh_jump_password_target(old_name, login),
+            base.ssh_jump_key_passphrase_target(old_name, login),
+        ]
     };
-    // The old password entry is only reachable through the login it was pinned to.
-    let old_login = was.and_then(|c| login(base, c).ok());
     let old_password = old_login
         .as_deref()
         .and_then(|l| base.ssh_password_target(old_name, l));
@@ -293,15 +329,21 @@ pub fn ssh_follow(
     let Some(is) = is else {
         follow.drops.extend(old_password);
         follow.drops.extend(old_passphrase);
+        for login in &old_hops {
+            follow
+                .drops
+                .extend(old_hop_keys(login).into_iter().flatten());
+        }
         return follow;
     };
-    let new_login = match login(now, is) {
-        Ok(l) => Some(l),
+    let new = match resolve(now, is, home) {
+        Ok(r) => Some(r),
         Err(problem) => {
             follow.problem = Some(problem);
             None
         }
     };
+    let new_login = new.as_ref().map(ResolvedSsh::login);
     follow.password_to = new_login
         .as_deref()
         .and_then(|l| now.ssh_password_target(name, l));
@@ -320,17 +362,55 @@ pub fn ssh_follow(
     {
         follow.moves.push((from, to));
     }
+    // A hop still on the route keeps its entries (moved on a rename); a hop gone from it drops
+    // them. Without a new route to check against, every hop entry stays where it is.
+    let Some(new) = new else {
+        return follow;
+    };
+    follow.hop_logins = hop_logins(&new);
+    follow.hop_keys = follow
+        .hop_logins
+        .iter()
+        .filter_map(|l| {
+            now.ssh_jump_password_target(name, l)
+                .zip(now.ssh_jump_key_passphrase_target(name, l))
+        })
+        .collect();
+    for login in &old_hops {
+        let [password, passphrase] = old_hop_keys(login);
+        if !follow.hop_logins.contains(login) {
+            follow.drops.extend(password.into_iter().chain(passphrase));
+            continue;
+        }
+        let to = [
+            now.ssh_jump_password_target(name, login),
+            now.ssh_jump_key_passphrase_target(name, login),
+        ];
+        for (from, to) in [password, passphrase].into_iter().zip(to) {
+            if let (Some(from), Some(to)) = (from, to)
+                && from != to
+            {
+                follow.moves.push((from, to));
+            }
+        }
+    }
     follow
 }
 
+/// A hop's shown login and what was typed for it: (login, password, key passphrase).
+pub type TypedHop = (String, Option<Secret>, Option<Secret>);
+
 /// Carries out `follow` on `store`: moves, drops, then stores the typed `password` and
-/// `passphrase` at their entries (a typed secret without an entry is not stored).
+/// `passphrase` at their entries (a typed secret without an entry is not stored). Each typed
+/// hop lands only when the saved route still has its shown login at that place; otherwise
+/// one line per refused hop says why, naming logins only.
 pub fn apply_follow(
     store: &dyn SecretStore,
     follow: &SshFollow,
     password: Option<&Secret>,
     passphrase: Option<&Secret>,
-) -> Result<(), SecretError> {
+    typed_hops: Vec<TypedHop>,
+) -> Result<Vec<String>, SecretError> {
     for (from, to) in &follow.moves {
         move_secret(store, from, to)?;
     }
@@ -345,5 +425,31 @@ pub fn apply_follow(
             store.set(key, secret)?;
         }
     }
-    Ok(())
+    // A secret typed against one login must never land under another: an unresolved route
+    // or a hop that changed under the dialog refuses it rather than guess.
+    let mut problems = Vec::new();
+    for (n, (shown, password, passphrase)) in (1..).zip(typed_hops) {
+        if password.is_none() && passphrase.is_none() {
+            continue;
+        }
+        let at = n - 1;
+        if follow.problem.is_some() {
+            problems.push(format!(
+                "jump host {n} cannot be checked: the route does not resolve"
+            ));
+            continue;
+        }
+        match (follow.hop_logins.get(at), follow.hop_keys.get(at)) {
+            (Some(login), Some((password_to, passphrase_to))) if *login == shown => {
+                for (key, secret) in [(password_to, password), (passphrase_to, passphrase)] {
+                    if let Some(secret) = secret {
+                        store.set(key, &secret)?;
+                    }
+                }
+            }
+            (Some(login), _) => problems.push(format!("jump host {n} is now {login}")),
+            (None, _) => problems.push(format!("jump host {n} is no longer on the route")),
+        }
+    }
+    Ok(problems)
 }
