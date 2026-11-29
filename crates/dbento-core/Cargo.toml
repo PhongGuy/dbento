@@ -61,6 +61,9 @@ aws-sdk-dynamodb = { workspace = true, optional = true }
 aws-sdk-s3 = { workspace = true, optional = true }
 aws-smithy-http-client = { workspace = true, optional = true }
 aws-smithy-runtime-api = { workspace = true, optional = true }
+aws-config = { workspace = true, optional = true }
+aws-credential-types = { workspace = true, optional = true }
+aws-runtime = { workspace = true, optional = true }
 cbor4ii = { workspace = true, optional = true }
 half = { workspace = true, optional = true }
 keyring-core = { workspace = true, optional = true }
@@ -94,18 +97,24 @@ mongodb = ["dep:mongodb", "dep:bson", "dep:subtle", "dep:getrandom", "dbento-tes
 surrealdb = ["dep:tokio-tungstenite", "dep:cbor4ii", "dep:half", "tokio/macros"]
 # The Redis and Valkey engine: redis-rs over tokio and rustls.
 redis = ["dep:redis", "dep:tokio-rustls", "dep:rustls-native-certs", "dbento-testkit/redis"]
-# The DynamoDB engine: the AWS SDK over ring rustls, without aws-config.
+# The DynamoDB engine: the AWS SDK over ring rustls, with aws-config for profiles and the default chain.
 dynamodb = [
     "dep:aws-sdk-dynamodb",
     "dep:aws-smithy-http-client",
     "dep:aws-smithy-runtime-api",
+    "dep:aws-config",
+    "dep:aws-credential-types",
+    "dep:aws-runtime",
     "dbento-testkit/dynamodb",
 ]
-# The S3 object browser: the AWS SDK over ring rustls, without aws-config.
+# The S3 object browser: the AWS SDK over ring rustls, with aws-config for profiles and the default chain.
 s3 = [
     "dep:aws-sdk-s3",
     "dep:aws-smithy-http-client",
     "dep:aws-smithy-runtime-api",
+    "dep:aws-config",
+    "dep:aws-credential-types",
+    "dep:aws-runtime",
     "dbento-testkit/s3",
 ]
 # The platform keychain as a SecretStore.

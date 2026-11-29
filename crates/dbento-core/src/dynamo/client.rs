@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use aws_sdk_dynamodb::config::retry::RetryConfig;
 use aws_sdk_dynamodb::config::timeout::TimeoutConfig;
-use aws_sdk_dynamodb::config::{BehaviorVersion, Credentials, Region, SharedHttpClient};
+use aws_sdk_dynamodb::config::{
+    BehaviorVersion, IdentityCache, Region, SharedCredentialsProvider, SharedHttpClient,
+};
 use aws_sdk_dynamodb::error::SdkError;
 use aws_sdk_dynamodb::operation::describe_table::{DescribeTableError, DescribeTableOutput};
 use aws_sdk_dynamodb::operation::execute_statement::{
@@ -16,10 +18,9 @@ use aws_sdk_dynamodb::types::ReturnConsumedCapacity;
 
 use super::ops::{DynamoOp, allowed};
 use super::statement::Kind;
-use crate::aws::{
-    AwsCredentials, endpoint_origin, own_retry_quota, resolve_credentials, resolve_region,
-};
-use crate::secrets::Secret;
+use crate::aws::chain::CREDENTIAL_BOUND;
+use crate::aws::identity::AwsIdentity;
+use crate::aws::{endpoint_origin, own_retry_quota};
 use crate::session::ConnectError;
 use crate::workspace::ConnectionConfig;
 
@@ -30,24 +31,23 @@ pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) struct ClientSettings {
     pub(crate) region: String,
     pub(crate) endpoint: Option<String>,
-    pub(crate) credentials: AwsCredentials,
+    pub(crate) credentials: SharedCredentialsProvider,
+    pub(crate) credential_source: String,
     pub(crate) connect_timeout: Duration,
     pub(crate) operation_timeout: Option<Duration>,
     pub(crate) read_only: bool,
 }
 
 impl ClientSettings {
-    /// Region, credentials and endpoint origin of `conn`; `env` stands in for the process environment.
-    pub(crate) fn from_connection(
+    /// The client settings for `conn` on its already resolved `identity`, with the endpoint
+    /// reduced to its origin.
+    pub(crate) fn from_identity(
         conn: &ConnectionConfig,
-        secret: Option<&Secret>,
+        identity: AwsIdentity,
         timeout: Option<Duration>,
         read_only: bool,
-        env: impl Fn(&str) -> Option<String>,
     ) -> Result<ClientSettings, ConnectError> {
         let open = |message: String| ConnectError::Open { message };
-        let region = resolve_region(conn, &env).map_err(open)?;
-        let credentials = resolve_credentials(conn, secret, &env).map_err(open)?;
         let endpoint = match conn.endpoint() {
             Some(text) => Some(
                 endpoint_origin(text)
@@ -56,9 +56,10 @@ impl ClientSettings {
             None => None,
         };
         Ok(ClientSettings {
-            region,
+            region: identity.region,
             endpoint,
-            credentials,
+            credentials: identity.credentials,
+            credential_source: identity.source,
             connect_timeout: CONNECT_TIMEOUT,
             operation_timeout: timeout,
             read_only,
@@ -101,6 +102,7 @@ impl DynamoClient {
             region,
             endpoint,
             credentials,
+            credential_source: _,
             connect_timeout,
             operation_timeout,
             read_only,
@@ -109,19 +111,14 @@ impl DynamoClient {
         if let Some(limit) = operation_timeout {
             timeouts = timeouts.operation_timeout(limit);
         }
-        let credentials = Credentials::new(
-            credentials.access_key_id,
-            credentials.secret_access_key.expose(),
-            credentials.session_token.map(|t| t.expose().to_owned()),
-            None,
-            "dbento",
-        );
         let mut config = aws_sdk_dynamodb::Config::builder()
             .behavior_version(BehaviorVersion::v2026_11_10())
             .retry_partition(own_retry_quota("dynamodb", &region))
             .region(Region::new(region))
             .timeout_config(timeouts.build())
             .credentials_provider(credentials)
+            // Lazy, so SSO and role credentials refresh as they expire; bounded like the first load.
+            .identity_cache(IdentityCache::lazy().load_timeout(CREDENTIAL_BOUND).build())
             .http_client(http);
         if let Some(endpoint) = endpoint {
             config = config.endpoint_url(endpoint);

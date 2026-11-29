@@ -7,8 +7,8 @@ use std::time::Duration;
 use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::timeout::TimeoutConfig;
 use aws_sdk_s3::config::{
-    BehaviorVersion, Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation,
-    SharedHttpClient,
+    BehaviorVersion, IdentityCache, Region, RequestChecksumCalculation, ResponseChecksumValidation,
+    SharedCredentialsProvider, SharedHttpClient,
 };
 use aws_sdk_s3::error::{ErrorMetadata, SdkError};
 use aws_sdk_s3::operation::get_object::GetObjectError;
@@ -23,10 +23,9 @@ use aws_smithy_runtime_api::http::StatusCode;
 use percent_encoding::percent_decode_str;
 
 use super::browse::ObjectMeta;
-use crate::aws::{
-    AwsCredentials, endpoint_origin, own_retry_quota, resolve_credentials, resolve_region,
-};
-use crate::secrets::Secret;
+use crate::aws::chain::CREDENTIAL_BOUND;
+use crate::aws::identity::{AwsIdentity, auth_hint};
+use crate::aws::{endpoint_origin, own_retry_quota};
 use crate::session::ConnectError;
 use crate::workspace::ConnectionConfig;
 
@@ -41,21 +40,19 @@ pub(crate) struct ClientSettings {
     pub(crate) region: String,
     pub(crate) endpoint: Option<String>,
     pub(crate) virtual_hosted: bool,
-    pub(crate) credentials: AwsCredentials,
+    pub(crate) credentials: SharedCredentialsProvider,
+    pub(crate) credential_source: String,
     pub(crate) max_attempts: u32,
 }
 
 impl ClientSettings {
-    /// Region, credentials, endpoint origin and addressing of `conn`; `env` stands in for the
-    /// process environment.
-    pub(crate) fn from_connection(
+    /// The client settings for `conn` on its already resolved `identity`, with the endpoint
+    /// reduced to its origin and the addressing `conn` asks for.
+    pub(crate) fn from_identity(
         conn: &ConnectionConfig,
-        secret: Option<&Secret>,
-        env: impl Fn(&str) -> Option<String>,
+        identity: AwsIdentity,
     ) -> Result<Self, ConnectError> {
         let open = |message: String| ConnectError::Open { message };
-        let region = resolve_region(conn, &env).map_err(open)?;
-        let credentials = resolve_credentials(conn, secret, &env).map_err(open)?;
         let endpoint = match conn.endpoint() {
             Some(text) => Some(
                 endpoint_origin(text)
@@ -64,10 +61,11 @@ impl ClientSettings {
             None => None,
         };
         Ok(ClientSettings {
-            region,
+            region: identity.region,
             endpoint,
             virtual_hosted: conn.virtual_hosted(),
-            credentials,
+            credentials: identity.credentials,
+            credential_source: identity.source,
             max_attempts: 3,
         })
     }
@@ -117,6 +115,7 @@ pub(crate) struct Body {
 #[derive(Clone)]
 pub(crate) struct S3Client {
     inner: aws_sdk_s3::Client,
+    auth_hint: String,
 }
 
 impl S3Client {
@@ -129,15 +128,9 @@ impl S3Client {
             endpoint,
             virtual_hosted,
             credentials,
+            credential_source,
             max_attempts,
         } = settings;
-        let credentials = Credentials::new(
-            credentials.access_key_id,
-            credentials.secret_access_key.expose(),
-            credentials.session_token.map(|t| t.expose().to_owned()),
-            None,
-            "dbento",
-        );
         let timeouts = TimeoutConfig::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .build();
@@ -146,6 +139,8 @@ impl S3Client {
             .retry_partition(own_retry_quota("s3", &region))
             .region(Region::new(region))
             .credentials_provider(credentials)
+            // Lazy, so SSO and role credentials refresh as they expire; bounded like the first load.
+            .identity_cache(IdentityCache::lazy().load_timeout(CREDENTIAL_BOUND).build())
             .retry_config(RetryConfig::standard().with_max_attempts(max_attempts))
             .timeout_config(timeouts)
             .disable_s3_express_session_auth(true)
@@ -162,7 +157,13 @@ impl S3Client {
         };
         S3Client {
             inner: aws_sdk_s3::Client::from_conf(config.build()),
+            auth_hint: auth_hint(&credential_source),
         }
+    }
+
+    /// What to check when the service refuses this client's credentials.
+    pub(crate) fn auth_hint(&self) -> &str {
+        &self.auth_hint
     }
 
     /// `S3Op::ListBuckets`.

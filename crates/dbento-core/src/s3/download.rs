@@ -58,8 +58,10 @@ pub(crate) async fn download(
         _ => Path::new("."),
     };
     let place = |e: io::Error| DownloadError::Destination(e.kind());
-    let remote =
-        |e| DownloadError::Remote(browse_error(e, &format!("s3://{}/{}", key.bucket, key.key)));
+    let remote = |e| {
+        let at = format!("s3://{}/{}", key.bucket, key.key);
+        DownloadError::Remote(browse_error(e, &at, client.auth_hint()))
+    };
     let run = async {
         let meta = idle(opts.idle_timeout, client.head_object(&key.bucket, &key.key))
             .await?

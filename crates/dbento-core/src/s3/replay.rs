@@ -1,10 +1,11 @@
 //! S3 on the scripted HTTP client: replay settings, a client, and canned XML bodies.
 
+use aws_sdk_s3::config::{Credentials, SharedCredentialsProvider};
+
 use super::client::{ClientSettings, S3Client};
 use super::driver::S3Session;
-use crate::aws::AwsCredentials;
+use crate::aws::identity::STATIC_SOURCE;
 use crate::aws::replay::RawReplay;
-use crate::secrets::Secret;
 use crate::session::ConnectError;
 
 /// Settings for a replay client; one attempt, so a scripted failure is never retried.
@@ -17,11 +18,14 @@ pub(crate) fn settings(
         region: region.to_owned(),
         endpoint: endpoint.map(str::to_owned),
         virtual_hosted,
-        credentials: AwsCredentials {
-            access_key_id: "AKIDREPLAY".to_owned(),
-            secret_access_key: Secret::new("x"),
-            session_token: None,
-        },
+        credentials: SharedCredentialsProvider::new(Credentials::new(
+            "AKIDREPLAY",
+            "x",
+            None,
+            None,
+            "dbento",
+        )),
+        credential_source: STATIC_SOURCE.into(),
         max_attempts: 1,
     }
 }

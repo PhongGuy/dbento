@@ -168,10 +168,9 @@ async fn a_dynamodb_connection_made_in_the_dialog_connects_and_saves() {
     fill(&pilot, "conn-region", db.region()).await;
     fill(&pilot, "conn-endpoint", db.endpoint()).await;
     fill(&pilot, "conn-access-key-id", DY_ACCESS_KEY).await;
-    option(&pilot, "Environment variable").await;
-    fill(&pilot, "conn-env", DY_SECRET_VAR).await;
-    // The engine grid pushes the box under the body's fold, where a click at its centre is
-    // clipped; wheel the body down and tick it only once it lies wholly in view.
+    // The engine grid pushes the secret choice, the variable's field and the box under the
+    // body's fold, where a click at their centre is clipped; wheel the body down first and
+    // tick the box only once it lies wholly in view.
     let tree = pilot.ok("tree", json!({})).await;
     let body = bounds(&tree, "conn-body");
     pilot
@@ -180,7 +179,11 @@ async fn a_dynamodb_connection_made_in_the_dialog_connects_and_saves() {
             json!({ "target": { "x": body.x + body.w / 2.0, "y": body.y + body.h / 2.0 }, "notches": 20, "settle_ms": 300 }),
         )
         .await;
-    let tree = pilot.ok("tree", json!({})).await;
+    option(&pilot, "Environment variable").await;
+    let tree = until(&pilot, "the variable's field", |t| {
+        find_node(t, "conn-env").is_some()
+    })
+    .await;
     let (body, boxed) = (
         bounds(&tree, "conn-body"),
         bounds(&tree, "conn-consistent-read"),
@@ -189,6 +192,7 @@ async fn a_dynamodb_connection_made_in_the_dialog_connects_and_saves() {
         boxed.y >= body.y - 0.5 && boxed.y + boxed.h <= body.y + body.h + 0.5,
         "consistent read {boxed:?} is not wholly inside the body {body:?}"
     );
+    fill(&pilot, "conn-env", DY_SECRET_VAR).await;
     click(&pilot, "conn-consistent-read", json!({})).await;
     click(&pilot, "conn-test", json!({})).await;
     let tree = until(&pilot, "the test", |t| {
@@ -425,4 +429,42 @@ async fn an_item_shows_as_a_document_and_copies_as_json_without_sql() {
         "the app exits cleanly"
     );
     pilot.assert_bus_untouched();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_profile_field_shows_for_aws_engines_and_refuses_an_access_key_beside_it() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join("dbento.toml"), "dbento = 1\n").unwrap();
+    let pilot = launch(ws.path()).await;
+    click(&pilot, "connection-new", json!({})).await;
+    until(&pilot, "the dialog", |t| {
+        find_node(t, "conn-name").is_some()
+    })
+    .await;
+    option(&pilot, "S3").await;
+    until(&pilot, "the S3 profile field", |t| {
+        find_node(t, "conn-profile").is_some()
+    })
+    .await;
+    option(&pilot, "DynamoDB").await;
+    until(&pilot, "the DynamoDB profile field", |t| {
+        find_node(t, "conn-profile").is_some()
+    })
+    .await;
+    fill(&pilot, "conn-name", "dy").await;
+    fill(&pilot, "conn-region", "eu-west-1").await;
+    fill(&pilot, "conn-profile", "dev").await;
+    fill(&pilot, "conn-access-key-id", "AKIDEXAMPLE").await;
+    click(&pilot, "conn-save", json!({})).await;
+    let tree = until(&pilot, "the exclusivity error", |t| {
+        name(t, "conn-error").is_some_and(|e| e.contains("exclusive"))
+    })
+    .await;
+    assert!(
+        find_node(&tree, "conn-dialog").is_some(),
+        "the dialog stays open"
+    );
+    let toml = std::fs::read_to_string(ws.path().join("dbento.toml")).unwrap();
+    assert_eq!(toml, "dbento = 1\n", "nothing was written");
+    assert_eq!(pilot.ok("close", json!({})).await["exit_code"], json!(0));
 }

@@ -275,3 +275,43 @@ fn dynamodb_has_its_own_glyph() {
     assert_eq!(engine_icon(Engine::Dynamodb), Icons::Shapes);
     assert_ne!(engine_icon(Engine::Dynamodb), engine_icon(Engine::Mysql));
 }
+
+#[gpui_kit::test]
+fn a_profile_is_saved_alone_and_refused_beside_an_access_key(cx: &mut TestAppContext) {
+    let (win, f) = open(cx, None);
+    radio(cx, win, "conn-engine", 8);
+    assert!(
+        present(cx, win, "conn-profile"),
+        "the DynamoDB form shows the profile"
+    );
+    set(cx, win, &f, Field::Name, "orders");
+    set(cx, win, &f, Field::Region, "eu-west-1");
+    set(cx, win, &f, Field::Profile, "dev");
+    let (name, spec) = edit(cx, &f).unwrap();
+    assert_eq!(
+        (
+            spec.profile.as_deref(),
+            spec.access_key_id.as_deref(),
+            spec.secret.as_ref()
+        ),
+        (Some("dev"), None, None)
+    );
+    let dir = tempfile::tempdir().unwrap();
+    Workspace::init(dir.path()).unwrap();
+    let ws = Workspace::open(dir.path()).unwrap();
+    let put = |name: String, spec| Edit::PutConnection {
+        previous: None,
+        name,
+        spec,
+    };
+    assert!(plan_edit(&ws, &put(name.clone(), spec)).is_ok());
+    set(cx, win, &f, Field::AccessKeyId, "AKIDEXAMPLE");
+    let (name, spec) = edit(cx, &f).unwrap();
+    let refused = plan_edit(&ws, &put(name, spec))
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(refused.contains("exclusive"), "{refused}");
+    radio(cx, win, "conn-engine", 7);
+    assert!(!present(cx, win, "conn-profile"), "Redis has no profile");
+}

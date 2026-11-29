@@ -284,3 +284,18 @@ fn paths_differing_only_in_an_invalid_byte_bind_apart() {
     );
     assert!(!a.same_session(&b), "invalid byte lost");
 }
+
+#[test]
+fn a_profile_is_bound_only_when_present() {
+    assert!(
+        !conn(DY).session_binding().contains("profile"),
+        "{}",
+        conn(DY).session_binding()
+    );
+    let bare = "engine = \"dynamodb\"\nregion = \"eu-west-1\"\n";
+    let dev = format!("{bare}profile = \"dev\"\n");
+    let v: serde_json::Value = serde_json::from_str(&conn(&dev).session_binding()).unwrap();
+    assert_eq!(v["profile"], "dev");
+    pair_differs("profile", &dev, &format!("{bare}profile = \"prod\"\n"));
+    pair_differs("profile against the chain", bare, &dev);
+}

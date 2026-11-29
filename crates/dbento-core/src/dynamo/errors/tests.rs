@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use super::*;
+use crate::aws::identity::{STATIC_SOURCE, auth_hint};
 use crate::dynamo::client::{CallError, DynamoClient, StatementRequest};
 use crate::dynamo::ops::DynamoOp;
 use crate::dynamo::replay::{Replay, Reply, SECRET, TARGET, aws_error, page, test_settings};
@@ -124,7 +125,7 @@ async fn ping(replies: Vec<Reply>) -> Option<ConnectError> {
         .list_tables(None, Some(1))
         .await
         .expect_err("an error");
-    connect_error(e, TARGET)
+    connect_error(e, TARGET, &auth_hint(STATIC_SOURCE))
 }
 
 #[tokio::test]
@@ -184,7 +185,7 @@ async fn an_html_reply_or_no_reply_names_the_endpoint() {
 fn a_failure_before_sending_is_other_and_not_unreachable() {
     let e: CallError<aws_sdk_dynamodb::operation::list_tables::ListTablesError> =
         SdkError::construction_failure("the request could not be built").into();
-    match connect_error(e, TARGET) {
+    match connect_error(e, TARGET, &auth_hint(STATIC_SOURCE)) {
         Some(ConnectError::Open { message }) => {
             assert!(
                 message.starts_with(TARGET) && message.contains("could not be built"),
@@ -204,9 +205,85 @@ async fn a_ping_that_times_out_in_dispatch_reports_the_timeout() {
         .list_tables(None, Some(1))
         .await
         .expect_err("an error");
-    match connect_error(e, TARGET) {
+    match connect_error(e, TARGET, &auth_hint(STATIC_SOURCE)) {
         Some(ConnectError::Open { message }) => assert!(
             message.contains(TARGET) && message.contains("timeout"),
+            "{message}"
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_failed_refresh_is_pinned_and_reads_as_a_credentials_error() {
+    use aws_sdk_dynamodb::config::{Credentials, SharedCredentialsProvider};
+    use std::time::{Duration, SystemTime};
+    let (fake, _) = crate::aws::fake::Fake::new(crate::aws::fake::Outcome::Fail(
+        "the SSO token has expired and cannot be refreshed",
+    ));
+    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+    let seeded = crate::aws::seeded::Seeded::new(
+        Credentials::new("AKIDOLD", SECRET, None, Some(old), "test"),
+        SharedCredentialsProvider::new(fake),
+        "profile `dev`".into(),
+        Some("dev".into()),
+    );
+    let replay = Replay::new(vec![]);
+    let client = replay.client_with(crate::dynamo::client::ClientSettings {
+        credentials: SharedCredentialsProvider::new(seeded),
+        credential_source: "profile `dev`".into(),
+        ..test_settings(false, None)
+    });
+    let err = client.list_tables(None, Some(1)).await.unwrap_err();
+    // Q5: the SdkError variant an identity failure arrives as. Measured by this test; if it
+    // fails here, pin the observed variant and say so in the commit body.
+    match &err {
+        crate::dynamo::client::CallError::Sdk(e) => {
+            assert!(
+                matches!(**e, aws_sdk_dynamodb::error::SdkError::DispatchFailure(_)),
+                "{e:?}"
+            )
+        }
+        crate::dynamo::client::CallError::Refused(op) => panic!("{op:?}"),
+    }
+    assert!(replay.seen().is_empty(), "nothing goes out unsigned");
+    match execute_error(err) {
+        ExecuteError::Database {
+            code,
+            message,
+            hint,
+            ..
+        } => {
+            assert_eq!(code, "credentials");
+            assert!(
+                message.contains("profile `dev`") && message.contains("SSO token has expired"),
+                "{message}"
+            );
+            assert_eq!(hint.as_deref(), Some("run `aws sso login --profile dev`"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_auth_refusal_at_connect_names_the_credential_source() {
+    let replay = Replay::new(vec![Reply::error(
+        400,
+        aws_error("UnrecognizedClientException", "bad token"),
+    )]);
+    let err = replay
+        .client(false)
+        .list_tables(None, Some(1))
+        .await
+        .unwrap_err();
+    match connect_error(
+        err,
+        TARGET,
+        &crate::aws::identity::auth_hint("profile `dev`"),
+    ) {
+        Some(ConnectError::Open { message }) => assert!(
+            message.contains("check the credentials from profile `dev`")
+                && !message.contains("access_key_id"),
             "{message}"
         ),
         other => panic!("{other:?}"),

@@ -6,6 +6,7 @@
 // #[test] functions, not the helpers they call.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod cli_aws_profiles;
 mod cli_chinook;
 mod cli_derived;
 mod cli_duckdb;

@@ -337,7 +337,8 @@ const DYNAMODB_READ_ONLY_HELP: &str = "DynamoDB has no read-only session: Dbento
 fn dynamodb_form() -> ConnectionForm {
     let mut sections = aws_sections(help(
         field("region", "Region", FieldKind::Text, "e.g. eu-west-1", false),
-        "Leave empty to take it from AWS_REGION or AWS_DEFAULT_REGION.",
+        "Leave empty to use the profile's region, else AWS_REGION or AWS_DEFAULT_REGION, else the \
+         region of the AWS_PROFILE (or default) profile.",
     ));
     sections.push(section(
         "Options",
@@ -373,7 +374,8 @@ fn s3_form() -> ConnectionForm {
             "e.g. auto or eu-west-1",
             false,
         ),
-        "Leave empty to take it from AWS_REGION or AWS_DEFAULT_REGION. Cloudflare R2 uses auto.",
+        "Leave empty to use the profile's region, else AWS_REGION or AWS_DEFAULT_REGION, else the \
+         region of the AWS_PROFILE (or default) profile. Cloudflare R2 uses auto.",
     ));
     if let Some(connection) = sections.first_mut() {
         connection.fields.push(help(
@@ -411,7 +413,8 @@ fn help(mut f: FormField, text: &'static str) -> FormField {
     f
 }
 
-/// The region and signing key DynamoDB and S3 share: each falls back to the AWS_* variables.
+/// The region and credentials DynamoDB and S3 share: a profile or a key, else the AWS default
+/// chain.
 /// The region field differs per engine in its placeholder and help.
 fn aws_sections(region: FormField) -> Vec<FormSection> {
     vec![
@@ -429,6 +432,11 @@ fn aws_sections(region: FormField) -> Vec<FormSection> {
             "Authentication",
             vec![
                 help(
+                    field("profile", "AWS profile", FieldKind::Text, "optional", false),
+                    "A profile from ~/.aws/config, used instead of an access key. Leave both \
+                     empty for the AWS default chain.",
+                ),
+                help(
                     field(
                         "access_key_id",
                         "Access key ID",
@@ -436,8 +444,8 @@ fn aws_sections(region: FormField) -> Vec<FormSection> {
                         "optional",
                         false,
                     ),
-                    "Leave empty to take AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and \
-                         AWS_SESSION_TOKEN from the environment.",
+                    "Leave empty to use the profile, or AWS_ACCESS_KEY_ID and the rest of the \
+                     AWS default chain.",
                 ),
                 field("secret", "Secret access key", FieldKind::Secret, "", false),
             ],

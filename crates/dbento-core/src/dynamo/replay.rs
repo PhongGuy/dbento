@@ -4,13 +4,13 @@
 use std::fmt;
 use std::time::Duration;
 
+use aws_sdk_dynamodb::config::{Credentials, SharedCredentialsProvider};
 use aws_smithy_runtime_api::client::http::SharedHttpClient;
 use serde_json::{Value, json};
 
 use super::client::{CONNECT_TIMEOUT, ClientSettings, DynamoClient};
-use crate::aws::AwsCredentials;
+use crate::aws::identity::STATIC_SOURCE;
 use crate::aws::replay::{RawReplay, RawReply};
-use crate::secrets::Secret;
 
 /// The connection a replayed session reports as its target.
 pub(crate) const TARGET: &str = "eu-west-1 at http://replay.test";
@@ -104,11 +104,14 @@ pub(crate) fn test_settings(read_only: bool, timeout: Option<Duration>) -> Clien
     ClientSettings {
         region: "eu-west-1".to_owned(),
         endpoint: Some("http://replay.test".to_owned()),
-        credentials: AwsCredentials {
-            access_key_id: "AKIDREPLAY".to_owned(),
-            secret_access_key: Secret::new(SECRET),
-            session_token: None,
-        },
+        credentials: SharedCredentialsProvider::new(Credentials::new(
+            "AKIDREPLAY",
+            SECRET,
+            None,
+            None,
+            "dbento",
+        )),
+        credential_source: STATIC_SOURCE.into(),
         connect_timeout: CONNECT_TIMEOUT,
         operation_timeout: timeout,
         read_only,

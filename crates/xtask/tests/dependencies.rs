@@ -172,25 +172,27 @@ fn the_redis_crate_resolves_once_at_its_pin() {
 }
 
 #[test]
-fn the_aws_crates_resolve_once_at_their_pins_without_aws_config() {
+fn the_aws_crates_resolve_once_at_their_pins() {
     let packages = packages();
-    assert_eq!(
-        named(&packages, "aws-sdk-dynamodb"),
-        ["aws-sdk-dynamodb v1.138.0"]
-    );
-    assert_eq!(named(&packages, "aws-sdk-s3"), ["aws-sdk-s3 v1.158.0"]);
-    assert_eq!(
-        named(&packages, "aws-smithy-http-client"),
-        ["aws-smithy-http-client v1.5.2"]
-    );
-    assert_eq!(
-        named(&packages, "aws-smithy-runtime-api"),
-        ["aws-smithy-runtime-api v1.21.0"]
-    );
+    for (name, want) in [
+        ("aws-sdk-dynamodb", "aws-sdk-dynamodb v1.138.0"),
+        ("aws-sdk-s3", "aws-sdk-s3 v1.158.0"),
+        ("aws-smithy-http-client", "aws-smithy-http-client v1.5.2"),
+        ("aws-smithy-runtime-api", "aws-smithy-runtime-api v1.21.0"),
+        ("aws-config", "aws-config v1.13.2"),
+        ("aws-credential-types", "aws-credential-types v1.3.1"),
+        ("aws-runtime", "aws-runtime v1.10.4"),
+        ("aws-sdk-sts", "aws-sdk-sts v1.126.0"),
+        ("aws-sdk-sso", "aws-sdk-sso v1.121.0"),
+        ("aws-sdk-ssooidc", "aws-sdk-ssooidc v1.123.0"),
+    ] {
+        assert_eq!(named(&packages, name), [want], "{name}");
+    }
+    // credentials-login stays off: it would pull aws-sdk-signin, p256 and rand.
     assert!(
-        named(&packages, "aws-config").is_empty(),
+        named(&packages, "aws-sdk-signin").is_empty(),
         "{:?}",
-        named(&packages, "aws-config")
+        named(&packages, "aws-sdk-signin")
     );
 }
 
