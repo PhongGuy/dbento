@@ -4,6 +4,7 @@ use aws_sdk_dynamodb::error::{DisplayErrorContext, ProvideErrorMetadata, SdkErro
 
 use super::client::CallError;
 use super::ops::DynamoOp;
+use crate::aws::seeded::refresh_failure;
 use crate::session::{ConnectError, ExecuteError};
 
 /// The hint on every throttling error.
@@ -26,15 +27,24 @@ const AUTH: [&str; 4] = [
 /// What went wrong, independent of whether a statement or the ping asked.
 enum Failure {
     Refused(DynamoOp),
+    /// The credentials provider failed to refresh, so nothing was sent.
+    Credentials {
+        message: String,
+        hint: Option<String>,
+    },
     Timeout(String),
     Unreachable(String),
-    Service { code: String, message: String },
+    Service {
+        code: String,
+        message: String,
+    },
     Http(u16),
     Other(String),
 }
 
-/// Sorts a call failure: a coded reply first, then a codeless reply by its status, then the
-/// transport. A dispatch that timed out counts as a timeout, any other as unreachable.
+/// Sorts a call failure: a failed credentials refresh first, since nothing was sent; then a
+/// coded reply, a codeless reply by its status, and the transport. A dispatch that timed out
+/// counts as a timeout, any other as unreachable.
 fn classify<E>(error: CallError<E>) -> Failure
 where
     E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
@@ -43,6 +53,12 @@ where
         CallError::Refused(op) => return Failure::Refused(op),
         CallError::Sdk(error) => *error,
     };
+    if let Some(failed) = refresh_failure(&error) {
+        return Failure::Credentials {
+            message: failed.to_string(),
+            hint: failed.hint(),
+        };
+    }
     if let Some(code) = error.code() {
         return Failure::Service {
             code: code.to_owned(),
@@ -75,6 +91,13 @@ where
             message: format!("{} is not allowed on a read-only connection", op.name()),
         },
         Failure::Timeout(_) => ExecuteError::Timeout,
+        Failure::Credentials { message, hint } => {
+            let error = ExecuteError::database("credentials", message);
+            match hint {
+                Some(hint) => with_hint(error, &hint),
+                None => error,
+            }
+        }
         Failure::Service { code, message } => {
             let throttled = THROTTLING.contains(&code.as_str());
             let error = ExecuteError::database(code, message);
@@ -111,16 +134,25 @@ fn with_hint(mut error: ExecuteError, text: &str) -> ExecuteError {
     error
 }
 
-/// The ping's failure; None for AccessDeniedException, since the keys are valid.
-pub(crate) fn connect_error<E>(error: CallError<E>, target: &str) -> Option<ConnectError>
+/// The ping's failure; None for AccessDeniedException, since the keys are valid. A refused
+/// key ends with `auth_hint`, which names where the credentials came from.
+pub(crate) fn connect_error<E>(
+    error: CallError<E>,
+    target: &str,
+    auth_hint: &str,
+) -> Option<ConnectError>
 where
     E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
 {
     let message = match classify(error) {
         Failure::Service { code, .. } if code == "AccessDeniedException" => return None,
         Failure::Service { code, message } if AUTH.contains(&code.as_str()) => {
-            format!("{target}: {code}: {message}; check `access_key_id` and its secret")
+            format!("{target}: {code}: {message}; {auth_hint}")
         }
+        Failure::Credentials { message, hint } => match hint {
+            Some(hint) => format!("{target}: {message}; {hint}"),
+            None => format!("{target}: {message}"),
+        },
         Failure::Service { code, message } => format!("{target}: {code}: {message}"),
         Failure::Timeout(cause) | Failure::Unreachable(cause) => {
             format!("{target}: cannot reach the endpoint: {cause}")

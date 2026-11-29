@@ -32,13 +32,6 @@ pub(crate) struct ClientSettings {
     pub(crate) region: String,
     pub(crate) endpoint: Option<String>,
     pub(crate) credentials: SharedCredentialsProvider,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "read by the credential error hints, not yet wired"
-        )
-    )]
     pub(crate) credential_source: String,
     pub(crate) connect_timeout: Duration,
     pub(crate) operation_timeout: Option<Duration>,

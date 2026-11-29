@@ -80,7 +80,7 @@ impl S3Session {
                         PING_BOUND.as_secs()
                     ),
                 })?;
-        if let Some(refusal) = failure.and_then(connect_refusal) {
+        if let Some(refusal) = failure.and_then(|f| connect_refusal(f, client.auth_hint())) {
             return Err(refusal);
         }
         Ok(S3Session {
@@ -91,13 +91,18 @@ impl S3Session {
     }
 }
 
-/// Why a ping failure refuses the connect; `None` for the failures that still connect.
-fn connect_refusal(failure: S3Failure) -> Option<ConnectError> {
+/// Why a ping failure refuses the connect; `None` for the failures that still connect. A
+/// refused key ends with `auth_hint`.
+fn connect_refusal(failure: S3Failure, auth_hint: &str) -> Option<ConnectError> {
     let message = match failure {
         S3Failure::AccessDenied { .. } | S3Failure::NotFound { .. } => return None,
         S3Failure::Auth { code, message } => {
-            format!("{code}: {message}; check access_key_id and the secret")
+            format!("{code}: {message}; {auth_hint}")
         }
+        S3Failure::Credentials { message, hint } => match hint {
+            Some(hint) => format!("{message}; {hint}"),
+            None => message,
+        },
         S3Failure::WrongRegion { region } => wrong_region_hint(region.as_deref()),
         S3Failure::Timeout => "the endpoint did not answer in time".to_owned(),
         S3Failure::Transport { message } => format!("cannot reach the endpoint: {message}"),
@@ -126,7 +131,7 @@ async fn list_buckets(
         client.list_buckets().await.map_err(|e| {
             let failure = classify(e);
             let denied = matches!(failure, S3Failure::AccessDenied { .. });
-            let mut error = execute_error(failure);
+            let mut error = execute_error(failure, client.auth_hint());
             if denied && let ExecuteError::Database { hint, .. } = &mut error {
                 *hint = Some(BUCKETS_HINT.to_owned());
             }
@@ -339,7 +344,7 @@ async fn stat(script: &S3Script, url: ObjectKey) -> Result<(Vec<ColumnInfo>, Row
             .client
             .head_object(&url.bucket, &url.key)
             .await
-            .map_err(|e| execute_error(missing_key(classify(e))))
+            .map_err(|e| execute_error(missing_key(classify(e)), script.client.auth_hint()))
     };
     let meta = script.shared.bounded(call).await?;
     let text = |value: Option<String>| value.map_or(S3Cell::Null, S3Cell::Text);
@@ -389,9 +394,12 @@ async fn cat(
                 | S3Failure::AccessDenied { .. }
                 | S3Failure::WrongRegion { .. }
                 | S3Failure::Auth { .. }
+                | S3Failure::Credentials { .. }
                 | S3Failure::Service { .. }
                 | S3Failure::Timeout
-                | S3Failure::Transport { .. }) => Err(execute_error(failure)),
+                | S3Failure::Transport { .. }) => {
+                    Err(execute_error(failure, script.client.auth_hint()))
+                }
             },
         }
     };
@@ -425,6 +433,7 @@ fn missing_key(failure: S3Failure) -> S3Failure {
         | S3Failure::AccessDenied { .. }
         | S3Failure::WrongRegion { .. }
         | S3Failure::Auth { .. }
+        | S3Failure::Credentials { .. }
         | S3Failure::InvalidRange
         | S3Failure::Service { .. }
         | S3Failure::Timeout

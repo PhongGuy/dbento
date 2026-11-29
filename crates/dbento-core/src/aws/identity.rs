@@ -51,6 +51,15 @@ pub(crate) fn auth_plan(
 /// The source name an identity from written keys reports.
 pub(crate) const STATIC_SOURCE: &str = "`access_key_id`";
 
+/// What to check when the service refuses the credentials from `source`.
+pub(crate) fn auth_hint(source: &str) -> String {
+    if source == STATIC_SOURCE {
+        "check `access_key_id` and its secret".to_owned()
+    } else {
+        format!("check the credentials from {source}")
+    }
+}
+
 /// The region a connection signs for, its credentials provider and which source supplied it.
 pub(crate) struct AwsIdentity {
     pub(crate) region: String,
@@ -211,11 +220,15 @@ pub(crate) enum CredentialError {
 
 /// An expired or missing SSO session is fixed by logging in again, so its message says how.
 fn sso_hint(profile: &str, reason: &str) -> String {
-    if reason.contains("SSO") {
-        format!("; run `aws sso login --profile {profile}`")
-    } else {
-        String::new()
-    }
+    sso_login(profile, reason).map_or_else(String::new, |hint| format!("; {hint}"))
+}
+
+/// The login command for a profile whose failure `reason` names SSO; the SDK's SSO messages
+/// say "SSO", while profile names are usually lowercase.
+pub(crate) fn sso_login(profile: &str, reason: &str) -> Option<String> {
+    reason
+        .contains("SSO")
+        .then(|| format!("run `aws sso login --profile {profile}`"))
 }
 
 fn tried_steps(tried: &[(String, String)]) -> String {

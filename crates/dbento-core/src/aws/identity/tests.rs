@@ -282,3 +282,15 @@ async fn an_identity_carries_the_region_the_winning_provider_and_its_name() {
         "a file key never takes the environment's token"
     );
 }
+
+#[test]
+fn the_auth_hint_names_the_key_or_the_source() {
+    assert_eq!(
+        auth_hint(STATIC_SOURCE),
+        "check `access_key_id` and its secret"
+    );
+    assert_eq!(
+        auth_hint("profile `dev`"),
+        "check the credentials from profile `dev`"
+    );
+}

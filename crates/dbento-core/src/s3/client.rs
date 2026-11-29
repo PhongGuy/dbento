@@ -24,7 +24,7 @@ use percent_encoding::percent_decode_str;
 
 use super::browse::ObjectMeta;
 use crate::aws::chain::CREDENTIAL_BOUND;
-use crate::aws::identity::AwsIdentity;
+use crate::aws::identity::{AwsIdentity, auth_hint};
 use crate::aws::{endpoint_origin, own_retry_quota};
 use crate::session::ConnectError;
 use crate::workspace::ConnectionConfig;
@@ -41,13 +41,6 @@ pub(crate) struct ClientSettings {
     pub(crate) endpoint: Option<String>,
     pub(crate) virtual_hosted: bool,
     pub(crate) credentials: SharedCredentialsProvider,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "read by the credential error hints, not yet wired"
-        )
-    )]
     pub(crate) credential_source: String,
     pub(crate) max_attempts: u32,
 }
@@ -122,6 +115,7 @@ pub(crate) struct Body {
 #[derive(Clone)]
 pub(crate) struct S3Client {
     inner: aws_sdk_s3::Client,
+    auth_hint: String,
 }
 
 impl S3Client {
@@ -134,7 +128,7 @@ impl S3Client {
             endpoint,
             virtual_hosted,
             credentials,
-            credential_source: _,
+            credential_source,
             max_attempts,
         } = settings;
         let timeouts = TimeoutConfig::builder()
@@ -163,7 +157,13 @@ impl S3Client {
         };
         S3Client {
             inner: aws_sdk_s3::Client::from_conf(config.build()),
+            auth_hint: auth_hint(&credential_source),
         }
+    }
+
+    /// What to check when the service refuses this client's credentials.
+    pub(crate) fn auth_hint(&self) -> &str {
+        &self.auth_hint
     }
 
     /// `S3Op::ListBuckets`.

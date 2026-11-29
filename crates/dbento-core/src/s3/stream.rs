@@ -178,7 +178,7 @@ impl S3Stream {
         lister.call.token = self.next_token.take();
         let call = async {
             lister.client.list_objects(&lister.call).await.map_err(|e| {
-                let mut error = execute_error(classify(e));
+                let mut error = execute_error(classify(e), lister.client.auth_hint());
                 if let ExecuteError::Database { code, hint, .. } = &mut error
                     && continued
                     && code == "InvalidArgument"

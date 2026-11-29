@@ -7,7 +7,7 @@ use aws_credential_types::Credentials;
 use aws_credential_types::provider::error::CredentialsError;
 use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider, future};
 
-use super::identity::reason_of;
+use super::identity::{reason_of, sso_login};
 
 /// Hands out the walk's credentials once, then asks the provider that supplied them, so
 /// expiring SSO and role credentials refresh through the SDK's identity cache.
@@ -75,10 +75,7 @@ pub(crate) struct RefreshFailed {
 impl RefreshFailed {
     /// An expired SSO session on a profile is fixed by logging in again.
     pub(crate) fn hint(&self) -> Option<String> {
-        let profile = self.profile.as_deref()?;
-        self.reason
-            .contains("SSO")
-            .then(|| format!("run `aws sso login --profile {profile}`"))
+        sso_login(self.profile.as_deref()?, &self.reason)
     }
 }
 

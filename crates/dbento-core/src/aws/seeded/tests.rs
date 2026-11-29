@@ -77,3 +77,22 @@ async fn a_failed_refresh_names_the_provider_and_hints_sso_login() {
         Some("run `aws sso login --profile dev`")
     );
 }
+
+#[test]
+fn a_refresh_failure_hints_only_for_sso_on_a_profile() {
+    let failed = |profile: Option<&str>, reason: &str| RefreshFailed {
+        provider: "p".into(),
+        profile: profile.map(str::to_owned),
+        reason: reason.into(),
+    };
+    assert_eq!(
+        failed(None, "the SSO token has expired").hint(),
+        None,
+        "no profile"
+    );
+    assert_eq!(
+        failed(Some("dev"), "process exited 1").hint(),
+        None,
+        "no SSO"
+    );
+}

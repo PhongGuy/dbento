@@ -477,7 +477,10 @@ mod calls {
                     .map_err(|_| ObjectBrowseError::Timeout)?,
                 None => call.await,
             };
-            out.map_err(|f| browse_error(f, &format!("s3://{}/{}", at.bucket, at.key)))
+            out.map_err(|f| {
+                let key = format!("s3://{}/{}", at.bucket, at.key);
+                browse_error(f, &key, self.client.auth_hint())
+            })
         }
     }
 }

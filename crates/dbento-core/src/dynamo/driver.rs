@@ -17,7 +17,7 @@ use super::statement::{Kind, PartiqlStatement, parse_script};
 use super::stream::{DynamoStream, Request, Shape, Shared};
 use crate::aws::chain::CREDENTIAL_BOUND;
 use crate::aws::https_client;
-use crate::aws::identity::{AwsFiles, identify};
+use crate::aws::identity::{AwsFiles, auth_hint, identify};
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::objects::RelationObjects;
 use crate::session::{
@@ -90,6 +90,7 @@ impl DynamoSession {
         let region = settings.region.clone();
         let read_only = settings.read_only;
         let timeout = settings.operation_timeout;
+        let refused_hint = auth_hint(&settings.credential_source);
         let client = DynamoClient::new(settings, http);
         match tokio::time::timeout(PING_BOUND, client.list_tables(None, Some(1))).await {
             Err(_) => {
@@ -101,7 +102,7 @@ impl DynamoSession {
                 });
             }
             Ok(Err(e)) => {
-                if let Some(failure) = connect_error(e, &target) {
+                if let Some(failure) = connect_error(e, &target, &refused_hint) {
                     return Err(failure);
                 }
             }
