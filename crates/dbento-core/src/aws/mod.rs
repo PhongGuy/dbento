@@ -3,6 +3,11 @@
 mod cancel;
 mod creds;
 mod http;
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "wired into the clients in Part 2")
+)]
+pub(crate) mod identity;
 mod retry;
 
 pub(crate) use cancel::AwsCancel;

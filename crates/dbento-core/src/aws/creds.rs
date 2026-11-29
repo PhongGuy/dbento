@@ -60,7 +60,7 @@ pub(crate) fn resolve_credentials(
 }
 
 /// A variable's value, with an empty one read as unset.
-fn var(env: &impl Fn(&str) -> Option<String>, name: &str) -> Option<String> {
+pub(super) fn var(env: &impl Fn(&str) -> Option<String>, name: &str) -> Option<String> {
     env(name).filter(|value| !value.is_empty())
 }
 
