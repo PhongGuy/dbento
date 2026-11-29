@@ -101,6 +101,14 @@ impl AsyncWrite for DbStream {
     }
 }
 
+// The channel or socket carries plain bytes to one origin: no proxy, and ALPN is decided above it.
+#[cfg(feature = "dynamodb")]
+impl hyper_util::client::legacy::connect::Connection for DbStream {
+    fn connected(&self) -> hyper_util::client::legacy::connect::Connected {
+        hyper_util::client::legacy::connect::Connected::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,6 +138,18 @@ mod tests {
         s.read_exact(&mut got).await.unwrap();
         assert_eq!(&got, b"ping");
         echo.await.unwrap();
+    }
+
+    #[cfg(feature = "dynamodb")]
+    #[tokio::test]
+    async fn a_db_stream_is_a_plain_hyper_connection() {
+        use hyper_util::client::legacy::connect::Connection as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let Ok(s) = dial(&Dialer::Direct, "127.0.0.1", port).await else {
+            panic!("no dial")
+        };
+        assert!(!s.connected().is_proxied());
     }
 
     #[tokio::test]

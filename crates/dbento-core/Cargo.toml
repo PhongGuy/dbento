@@ -64,6 +64,11 @@ aws-smithy-runtime-api = { workspace = true, optional = true }
 aws-config = { workspace = true, optional = true }
 aws-credential-types = { workspace = true, optional = true }
 aws-runtime = { workspace = true, optional = true }
+aws-smithy-types = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, optional = true, features = ["client-legacy", "http1", "tokio"] }
+hyper-rustls = { workspace = true, optional = true, features = ["http1", "ring", "tls12"] }
+tower-service = { workspace = true, optional = true }
 cbor4ii = { workspace = true, optional = true }
 half = { workspace = true, optional = true }
 keyring-core = { workspace = true, optional = true }
@@ -106,6 +111,14 @@ dynamodb = [
     "dep:aws-credential-types",
     "dep:aws-runtime",
     "dbento-testkit/dynamodb",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:hyper-rustls",
+    "dep:tower-service",
+    "dep:rustls-native-certs",
+    "dep:aws-smithy-types",
+    "aws-smithy-runtime-api/http-1x",
+    "aws-smithy-types/http-body-1-x",
 ]
 # The S3 object browser: the AWS SDK over ring rustls, with aws-config for profiles and the default chain.
 s3 = [
@@ -158,6 +171,8 @@ syn = { version = "2.0.119", features = ["extra-traits", "fold", "full", "visit"
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "test-util", "time"] }
 aws-smithy-types.workspace = true
+aws-smithy-runtime-api = { workspace = true, features = ["test-util"] }
+tokio-rustls.workspace = true
 dbento-testkit = { path = "../dbento-testkit" }
 wiremock.workspace = true
 minisign.workspace = true
