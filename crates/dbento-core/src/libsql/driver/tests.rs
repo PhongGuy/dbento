@@ -607,3 +607,30 @@ async fn a_body_left_open_after_its_last_entry_does_not_hold_the_statement() {
         started.elapsed()
     );
 }
+
+use super::keyword_refusal;
+
+fn refused(sql: &str) -> String {
+    match keyword_refusal(sql) {
+        Some(ExecuteError::ReadOnlyViolation { message }) => message,
+        other => panic!("{sql}: {other:?}"),
+    }
+}
+
+#[test]
+fn attach_detach_and_pragma_are_refused_by_their_leading_keyword() {
+    assert!(refused("PRAGMA user_version = 5").contains("SELECT * FROM pragma_user_version()"));
+    assert!(refused("pragma main.Table_Info(t)").contains("pragma_table_info"));
+    assert!(refused("/* note */ PRAGMA").contains("pragma_<name>"));
+    assert!(refused("-- c\nATTACH 'x' AS y").contains("ATTACH"));
+    assert!(refused("detach y").contains("DETACH"));
+    assert!(
+        keyword_refusal("SELECT * FROM pragma_table_info('t')").is_none(),
+        "a pragma function reads"
+    );
+    assert!(keyword_refusal("SELECT 'PRAGMA'").is_none());
+    assert!(
+        keyword_refusal("SELEC 1").is_none(),
+        "unparsable text is left to describe"
+    );
+}

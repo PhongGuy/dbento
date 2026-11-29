@@ -172,11 +172,7 @@ pub(crate) struct Pipeline {
 #[derive(Debug)]
 pub(crate) enum StreamResult {
     Ok(Value),
-    #[cfg_attr(not(test), expect(dead_code, reason = "introspection quotes them"))]
-    Error {
-        code: String,
-        message: String,
-    },
+    Error { code: String, message: String },
 }
 
 /// A live HTTP/1.1 connection; dropping it aborts the task that drives its socket, which closes it.
@@ -358,8 +354,8 @@ impl Client {
                             .to_owned()
                     };
                     Ok(StreamResult::Error {
-                        code: text("code"),
-                        message: text("message"),
+                        code: quote(&text("code"), self.token()),
+                        message: quote(&text("message"), self.token()),
                     })
                 }
                 Some(_) | None => Err(not_hrana("a result is neither `ok` nor `error`".to_owned())),

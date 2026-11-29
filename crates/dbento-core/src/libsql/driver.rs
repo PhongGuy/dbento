@@ -14,7 +14,7 @@ use super::client::{Client, HttpError, StreamResult};
 use super::cursor::{Cursor, Cut, Entry};
 use super::probe::{Scope, probe};
 use super::value::{Cell, HValue, ValueError, cell};
-use crate::classify::{counts_rows, sqlite_classification};
+use crate::classify::{counts_rows, leading_keyword, sqlite_classification};
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
@@ -43,6 +43,50 @@ const TAIL_BOUND: Duration = Duration::from_secs(2);
 /// The drop exception: a statement that described as a read and started with no baton held.
 pub(crate) fn abandons_at_once(writes: Writes, baton_held: bool) -> bool {
     matches!(writes, Writes::No) && !baton_held
+}
+
+/// In a read-only session, before anything is sent: a leading ATTACH, DETACH or PRAGMA is a
+/// `ReadOnlyViolation`. PRAGMA's message points at the `pragma_<name>()` table function, named
+/// from the identifier after PRAGMA (and an optional `schema.`) when one follows.
+pub(crate) fn keyword_refusal(sql: &str) -> Option<ExecuteError> {
+    let keyword = leading_keyword(sql);
+    let message = if keyword.eq_ignore_ascii_case("ATTACH")
+        || keyword.eq_ignore_ascii_case("DETACH")
+    {
+        format!(
+            "{} changes the attached databases, which a read-only session refuses",
+            keyword.to_ascii_uppercase()
+        )
+    } else if keyword.eq_ignore_ascii_case("PRAGMA") {
+        // The keyword is a slice of `sql`, so the identifier is a plain scan of what follows it.
+        let after = keyword.as_ptr().addr() - sql.as_ptr().addr() + keyword.len();
+        let name = pragma_name(sql.get(after..).unwrap_or_default());
+        let call = name.map_or_else(
+            || "pragma_<name>(…)".to_owned(),
+            |n| format!("pragma_{n}()"),
+        );
+        format!(
+            "PRAGMA may write, so a read-only session refuses it; read it with SELECT * FROM {call}"
+        )
+    } else {
+        return None;
+    };
+    Some(ExecuteError::ReadOnlyViolation { message })
+}
+
+/// The lowercased pragma name opening `rest`, past an optional `schema.` qualifier.
+fn pragma_name(rest: &str) -> Option<String> {
+    let ident = |s: &str| -> usize {
+        s.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(s.len())
+    };
+    let rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let first = ident(rest);
+    let name = match rest[first..].strip_prefix('.') {
+        Some(qualified) => &qualified[..ident(qualified)],
+        None => &rest[..first],
+    };
+    (!name.is_empty()).then(|| name.to_ascii_lowercase())
 }
 
 /// How a session ended: later calls answer `SessionClosed`, or `SessionEnded { reason }`.
@@ -107,7 +151,6 @@ pub(crate) struct Shared {
     pub(crate) client: Client,
     pub(crate) scope: Scope,
     /// Requested (config or caller) or forced by a ReadOnly token scope.
-    #[expect(dead_code, reason = "the read-only layers read it")]
     pub(crate) read_only: bool,
     /// The statement timeout: a budget of server waits per statement.
     pub(crate) timeout: Option<Duration>,
@@ -873,7 +916,9 @@ impl Driver for LibsqlDriver {
 
     /// Describes the next statement on the held baton, or on a throwaway stream with none held,
     /// to learn whether it writes. A describe that fails leaves the class unknown, except that on
-    /// a held baton it ends the session.
+    /// a held baton it ends the session. A read-only session refuses, before sending the
+    /// statement, a leading ATTACH, DETACH or PRAGMA, anything the server does not describe as a
+    /// read, and a statement whose describe failed (with the describe's own error).
     async fn prepare_next(script: &mut LibsqlScript) -> Option<Result<Prepared, ExecuteError>> {
         script.current = None;
         let range = script.ranges.get(script.next)?.clone();
@@ -885,6 +930,11 @@ impl Driver for LibsqlDriver {
         };
         // Cancels issued before this statement are spent; a later one stops it before it is sent.
         script.shared.cancel.spend();
+        let read_only = script.shared.read_only;
+        if read_only && let Some(refusal) = keyword_refusal(&sql) {
+            taken.restore();
+            return Some(Err(refusal));
+        }
         let held = taken.held();
         let describe = json!({"type": "describe", "sql": sql});
         let requests = if held {
@@ -904,24 +954,46 @@ impl Driver for LibsqlDriver {
                 return Some(Err(script.shared.end_with(End::Ended(STATE_UNREAD))));
             }
             Ok(pipeline) => {
-                let readonly = match pipeline.results.first() {
+                let described = match pipeline.results.first() {
                     Some(StreamResult::Ok(r)) => {
-                        r.pointer("/result/is_readonly").and_then(Value::as_bool)
+                        Ok(r.pointer("/result/is_readonly").and_then(Value::as_bool))
                     }
-                    Some(StreamResult::Error { .. }) | None => None,
+                    Some(StreamResult::Error { code, message }) => {
+                        Err(ExecuteError::database(code.clone(), message.clone()))
+                    }
+                    None => Ok(None),
                 };
                 taken.put(if held { pipeline.baton } else { None });
-                readonly
+                match described {
+                    Ok(readonly) => readonly,
+                    Err(e) if read_only => return Some(Err(e)),
+                    Err(_) => None,
+                }
             }
             Err(e) if held => {
                 taken.release();
                 return Some(Err(script.shared.end_with(End::Ended(lost(&e)))));
+            }
+            Err(e) if read_only => {
+                taken.release();
+                return Some(Err(script.shared.failed_request(e, false, Writes::No)));
             }
             Err(_) => {
                 taken.put(None);
                 None
             }
         };
+        // Only a statement the server describes as a read runs in a read-only session.
+        if read_only && readonly != Some(true) {
+            let why = if readonly == Some(false) {
+                "the server describes this statement as a write"
+            } else {
+                "the server did not say whether this statement writes"
+            };
+            return Some(Err(ExecuteError::ReadOnlyViolation {
+                message: why.to_owned(),
+            }));
+        }
         let mut classification = sqlite_classification(&sql, readonly.unwrap_or(false));
         classification.writes = match readonly {
             Some(true) => Writes::No,
