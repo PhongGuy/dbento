@@ -4951,7 +4951,8 @@ impl Shell {
 
     // After a connection edit from `base` is written: a rename moves `queries/<old>/` before
     // install (a failed move keeps the rename and says so), the form closes, and the keychain
-    // follows off the UI thread. `typed` holds the DB and SSH passwords and key passphrases.
+    // follows off the UI thread. `typed` holds the DB and SSH passwords and key passphrases, and
+    // the secrets typed for each jump host.
     #[allow(clippy::too_many_arguments)]
     fn finish_connection_write(
         &mut self,
@@ -5043,7 +5044,7 @@ impl Shell {
         let (old_name, name) = (old_name.to_owned(), name.to_owned());
         let done = cx.background_spawn(async move {
             let follow = ssh_follow(&base, &old_name, &now, &name, home.as_ref());
-            let hops = apply_follow(
+            let refused = apply_follow(
                 &*store,
                 &follow,
                 password.as_ref(),
@@ -5054,7 +5055,7 @@ impl Shell {
                 .problem
                 .filter(|_| password.is_some())
                 .into_iter()
-                .chain(hops)
+                .chain(refused)
                 .collect();
             Ok::<_, SecretError>(lines.join("\n"))
         });

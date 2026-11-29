@@ -60,7 +60,7 @@ fn a_rename_keeps_the_pin() {
 }
 
 #[test]
-fn only_the_password_and_the_ssh_password_carry_a_pin() {
+fn only_the_password_and_the_ssh_and_jump_slots_carry_a_pin() {
     let ssh = SecretKey::ssh_password("/w", "pg", "ops@jump:22");
     assert_eq!(ssh.ssh_login(), Some("ops@jump:22"));
     assert_eq!(ssh.pin(), Some("ops@jump:22"));
