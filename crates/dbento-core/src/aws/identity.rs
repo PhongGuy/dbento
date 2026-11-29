@@ -2,15 +2,22 @@
 
 #[cfg(test)]
 use std::path::PathBuf;
+use std::time::Duration;
 
 use aws_config::meta::region::ProvideRegion;
 use aws_config::profile::ProfileFileRegionProvider;
+use aws_credential_types::Credentials;
+use aws_credential_types::provider::SharedCredentialsProvider;
 #[cfg(test)]
 use aws_runtime::env_config::file::EnvConfigFileKind;
 use aws_runtime::env_config::file::EnvConfigFiles;
+use aws_smithy_runtime_api::client::http::SharedHttpClient;
 
+use super::chain::{StepKind, default_steps, profile_step, provider_config, walk};
 use super::creds::{AwsCredentials, var};
+use super::seeded::Seeded;
 use crate::secrets::Secret;
+use crate::session::ConnectError;
 use crate::workspace::ConnectionConfig;
 
 /// Where a connection's credentials come from, decided from dbento.toml alone.
@@ -39,6 +46,87 @@ pub(crate) fn auth_plan(
         Some(profile) => AwsAuth::Profile(profile.to_owned()),
         None => AwsAuth::DefaultChain,
     })
+}
+
+/// The source name an identity from written keys reports.
+pub(crate) const STATIC_SOURCE: &str = "`access_key_id`";
+
+/// The region a connection signs for, its credentials provider and which source supplied it.
+pub(crate) struct AwsIdentity {
+    pub(crate) region: String,
+    pub(crate) credentials: SharedCredentialsProvider,
+    pub(crate) source: String,
+}
+
+/// Resolve the region, then the credentials: written keys as they are, or the named profile or
+/// default chain walked under `bound`, its winner seeded with the credentials it loaded.
+pub(crate) async fn resolve_identity(
+    plan: AwsAuth,
+    conn: &ConnectionConfig,
+    env: &impl Fn(&str) -> Option<String>,
+    http: SharedHttpClient,
+    files: &AwsFiles,
+    bound: Duration,
+) -> Result<AwsIdentity, CredentialError> {
+    let region = region_for(conn, &plan, env, files).await?;
+    let steps = match plan {
+        AwsAuth::Static(keys) => {
+            let credentials = Credentials::new(
+                keys.access_key_id,
+                keys.secret_access_key.expose(),
+                keys.session_token.map(|token| token.expose().to_owned()),
+                None,
+                "dbento",
+            );
+            return Ok(AwsIdentity {
+                region,
+                credentials: SharedCredentialsProvider::new(credentials),
+                source: STATIC_SOURCE.to_owned(),
+            });
+        }
+        AwsAuth::Profile(profile) => {
+            let pc = provider_config(&region, http);
+            vec![profile_step(&profile, true, &pc, files)]
+        }
+        AwsAuth::DefaultChain => default_steps(env, &provider_config(&region, http), files),
+    };
+    let won = walk(steps, bound).await?;
+    let profile = match won.step.kind {
+        StepKind::ImplicitProfile(name) | StepKind::NamedProfile(name) => Some(name),
+        StepKind::Plain => None,
+    };
+    let source = won.step.label.clone();
+    let seeded = Seeded::new(won.credentials, won.step.provider, won.step.label, profile);
+    Ok(AwsIdentity {
+        region,
+        credentials: SharedCredentialsProvider::new(seeded),
+        source,
+    })
+}
+
+/// Plan a connection's auth and resolve its identity, as a connect failure when either fails.
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "called by the drivers, not by the resolver's tests"
+    )
+)]
+pub(crate) async fn identify(
+    conn: &ConnectionConfig,
+    secret: Option<&Secret>,
+    env: &impl Fn(&str) -> Option<String>,
+    http: SharedHttpClient,
+    files: &AwsFiles,
+    bound: Duration,
+) -> Result<AwsIdentity, ConnectError> {
+    let open = |e: CredentialError| ConnectError::Open {
+        message: e.to_string(),
+    };
+    let plan = auth_plan(conn, secret).map_err(open)?;
+    resolve_identity(plan, conn, env, http, files, bound)
+        .await
+        .map_err(open)
 }
 
 /// The shared AWS config files a profile is read from: the SDK's usual ones, or in tests a

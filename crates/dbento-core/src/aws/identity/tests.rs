@@ -3,7 +3,10 @@ use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use aws_credential_types::provider::ProvideCredentials;
+
 use super::*;
+use crate::aws::https_client;
 use crate::secrets::Secret;
 use crate::workspace::Workspace;
 
@@ -206,4 +209,76 @@ fn a_provider_message_names_the_provider() {
         reason: "no key".into(),
     };
     assert_eq!(e.to_string(), "environment: no key");
+}
+
+#[tokio::test]
+async fn an_identity_carries_the_region_the_winning_provider_and_its_name() {
+    let wait = std::time::Duration::from_secs(5);
+    let (_d, files) = config(
+        "[profile dev]\nregion = eu-central-1\naws_access_key_id = AKIDDEV\naws_secret_access_key = devsecret\n",
+    );
+    let named = ws("profile = \"dev\"\n");
+    let c = named.declared("d").unwrap();
+    let id = resolve_identity(
+        auth_plan(c, None).unwrap(),
+        c,
+        &env(&[]),
+        https_client(),
+        &files,
+        wait,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (id.region.as_str(), id.source.as_str()),
+        ("eu-central-1", "profile `dev`")
+    );
+    assert_eq!(
+        id.credentials
+            .provide_credentials()
+            .await
+            .unwrap()
+            .access_key_id(),
+        "AKIDDEV"
+    );
+    let vars = env(&[
+        ("AWS_REGION", "us-east-1"),
+        ("AWS_ACCESS_KEY_ID", "AKIDENV"),
+        ("AWS_SECRET_ACCESS_KEY", "envsecret"),
+        ("AWS_SESSION_TOKEN", "tok"),
+    ]);
+    let bare = ws("");
+    let c = bare.declared("d").unwrap();
+    let id = resolve_identity(
+        AwsAuth::DefaultChain,
+        c,
+        &vars,
+        https_client(),
+        &files,
+        wait,
+    )
+    .await
+    .unwrap();
+    assert_eq!(id.source, "environment");
+    let creds = id.credentials.provide_credentials().await.unwrap();
+    assert_eq!(
+        (creds.access_key_id(), creds.session_token()),
+        ("AKIDENV", Some("tok"))
+    );
+    let keyed = ws("region = \"eu-west-1\"\naccess_key_id = \"AKIDFILE\"\n");
+    let c = keyed.declared("d").unwrap();
+    let plan = auth_plan(c, Some(&Secret::new("s"))).unwrap();
+    let id = resolve_identity(plan, c, &vars, https_client(), &files, wait)
+        .await
+        .unwrap();
+    assert_eq!(
+        (id.region.as_str(), id.source.as_str()),
+        ("eu-west-1", STATIC_SOURCE)
+    );
+    let creds = id.credentials.provide_credentials().await.unwrap();
+    assert_eq!(
+        (creds.access_key_id(), creds.session_token()),
+        ("AKIDFILE", None),
+        "a file key never takes the environment's token"
+    );
 }

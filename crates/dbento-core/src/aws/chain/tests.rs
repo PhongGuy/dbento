@@ -204,3 +204,30 @@ async fn the_default_chain_runs_in_the_documented_order() {
         ("profile `ci`", &StepKind::NamedProfile("ci".into()))
     );
 }
+
+#[tokio::test]
+async fn an_explicit_profile_loads_from_the_given_file_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config");
+    std::fs::write(
+        &path,
+        "[profile dev]\naws_access_key_id = AKIDDEV\naws_secret_access_key = devsecret\n",
+    )
+    .unwrap();
+    let files = AwsFiles::Only(path);
+    let pc = provider_config("us-east-1", https_client());
+    let won = walk(vec![profile_step("dev", true, &pc, &files)], BOUND)
+        .await
+        .unwrap();
+    assert_eq!(
+        (won.step.label.as_str(), won.credentials.access_key_id()),
+        ("profile `dev`", "AKIDDEV")
+    );
+    match walk(vec![profile_step("nope", true, &pc, &files)], BOUND).await {
+        Err(CredentialError::Profile { profile, reason }) => {
+            assert_eq!(profile, "nope");
+            assert!(reason.contains("supplied no credentials"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+}

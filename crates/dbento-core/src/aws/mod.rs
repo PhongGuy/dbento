@@ -16,6 +16,14 @@ mod http;
 )]
 pub(crate) mod identity;
 mod retry;
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "read by the clients and their error mapping in Part 2"
+    )
+)]
+pub(crate) mod seeded;
 
 pub(crate) use cancel::AwsCancel;
 pub(crate) use creds::{AwsCredentials, resolve_credentials, resolve_region};
