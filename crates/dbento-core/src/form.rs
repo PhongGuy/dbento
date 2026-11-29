@@ -337,7 +337,8 @@ const DYNAMODB_READ_ONLY_HELP: &str = "DynamoDB has no read-only session: Dbento
 fn dynamodb_form() -> ConnectionForm {
     let mut sections = aws_sections(help(
         field("region", "Region", FieldKind::Text, "e.g. eu-west-1", false),
-        "Leave empty to take it from AWS_REGION or AWS_DEFAULT_REGION.",
+        "Leave empty to use the profile's region, else AWS_REGION or AWS_DEFAULT_REGION, else the \
+         region of the AWS_PROFILE (or default) profile.",
     ));
     sections.push(section(
         "Options",
@@ -373,7 +374,8 @@ fn s3_form() -> ConnectionForm {
             "e.g. auto or eu-west-1",
             false,
         ),
-        "Leave empty to take it from AWS_REGION or AWS_DEFAULT_REGION. Cloudflare R2 uses auto.",
+        "Leave empty to use the profile's region, else AWS_REGION or AWS_DEFAULT_REGION, else the \
+         region of the AWS_PROFILE (or default) profile. Cloudflare R2 uses auto.",
     ));
     if let Some(connection) = sections.first_mut() {
         connection.fields.push(help(
