@@ -214,7 +214,6 @@ pub(crate) fn delete_ssh_key_passphrase(
 }
 
 /// Which of a jump host's own secrets a command acts on.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum JumpSecret {
     Password,
@@ -223,7 +222,6 @@ pub(crate) enum JumpSecret {
 
 impl JumpSecret {
     /// "password" or "key passphrase", as prompts and messages name it.
-    #[allow(dead_code)]
     pub(crate) fn noun(self) -> &'static str {
         match self {
             JumpSecret::Password => "password",
@@ -234,7 +232,6 @@ impl JumpSecret {
 
 /// A jump host picked from a connection's route: its 1-based place, the route's length and
 /// the login its secrets are pinned to.
-#[allow(dead_code)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct PickedHop {
     pub(crate) n: usize,
@@ -243,7 +240,6 @@ pub(crate) struct PickedHop {
 }
 
 /// What a jump secret delete found, carrying the login acted on.
-#[allow(dead_code)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum JumpDeleted {
     Deleted(String),
@@ -273,7 +269,6 @@ fn names_hop(selector: &str, hop: &dbento_core::SshHop) -> bool {
 /// The hop of `name`'s current route that `selector` names, by 1-based place, `user@host:port`
 /// or alias. A refusal lists the hops but never quotes the selector, which may be a secret
 /// typed in the wrong place.
-#[allow(dead_code)]
 pub(crate) fn pick_hop(
     ws: &Workspace,
     name: &str,
@@ -302,12 +297,7 @@ pub(crate) fn pick_hop(
                 .filter(|&i| jumps[i].alias == selector)
                 .collect()
         };
-    let listed = jumps
-        .iter()
-        .enumerate()
-        .map(|(i, hop)| format!("{} {}", i + 1, hop.login()))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let listed = listed(&jumps);
     match matches.as_slice() {
         [i] => Ok(PickedHop {
             n: i + 1,
@@ -323,8 +313,17 @@ pub(crate) fn pick_hop(
     }
 }
 
+/// The hops of a route as "1 user@host:port, 2 ...", the way refusals list them.
+fn listed(jumps: &[dbento_core::SshHop]) -> String {
+    jumps
+        .iter()
+        .enumerate()
+        .map(|(i, hop)| format!("{} {}", i + 1, hop.login()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The prompt for a jump host's secret, naming the hop by place and login.
-#[allow(dead_code)]
 pub(crate) fn jump_prompt(which: JumpSecret, conn: &str, hop: &PickedHop) -> String {
     format!(
         "SSH {} for jump host {} of {} of '{conn}' ({}): ",
@@ -351,7 +350,6 @@ fn jump_target(
 }
 
 /// Stores `secret` under the picked hop's login in the jump slot `which`.
-#[allow(dead_code)]
 pub(crate) fn set_jump_secret(
     ws: &Workspace,
     name: &str,
@@ -368,7 +366,6 @@ pub(crate) fn set_jump_secret(
 /// and a hop matches, that hop's stored-form login is used, else the text as given. A place or
 /// alias resolves like `pick_hop`. The key is read first, since the keychain's delete cannot
 /// tell a missing entry.
-#[allow(dead_code)]
 pub(crate) fn delete_jump_secret(
     ws: &Workspace,
     name: &str,
@@ -392,6 +389,39 @@ pub(crate) fn delete_jump_secret(
     }
     store.delete(&key)?;
     Ok(JumpDeleted::Deleted(login))
+}
+
+/// What `dbento secret delete --jump` reports. An absent login that names no current hop may be
+/// a secret typed in the wrong place, so it is never printed; the current hops are listed instead.
+pub(crate) fn jump_deleted_report(
+    ws: &Workspace,
+    name: &str,
+    home: &SshHome,
+    which: JumpSecret,
+    deleted: &JumpDeleted,
+) -> String {
+    let noun = which.noun();
+    let login = match deleted {
+        JumpDeleted::Deleted(login) => {
+            return format!("deleted the SSH {noun} for jump host {login} of '{name}'");
+        }
+        JumpDeleted::Absent(login) => login,
+    };
+    let jumps = ssh_connection(ws, name)
+        .ok()
+        .and_then(|conn| resolve_ssh(conn, ws.dir(), home).ok())
+        .map(|resolved| resolved.jumps)
+        .unwrap_or_default();
+    if jumps.iter().any(|hop| hop.login() == *login) {
+        return format!("no SSH {noun} stored for jump host {login} of '{name}'; nothing deleted");
+    }
+    let mut report =
+        format!("no SSH {noun} stored for that jump host login of '{name}'; nothing deleted");
+    if !jumps.is_empty() {
+        report.push_str("; its jump hosts are ");
+        report.push_str(&listed(&jumps));
+    }
+    report
 }
 
 /// The SSH password key of connection `name` logging in as `login`.
@@ -1121,6 +1151,44 @@ mod tests {
             JumpDeleted::Deleted("admin@inner:2222".to_owned())
         );
         assert!(store.get(&pp).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_delete_report_echoes_only_a_login_that_names_a_current_hop() {
+        let (_d, ws, _h, home) = jumped();
+        let which = JumpSecret::Password;
+        let absent = |login: &str| JumpDeleted::Absent(login.to_owned());
+        assert_eq!(
+            jump_deleted_report(&ws, "hops", &home, which, &absent("ops@bastion:22")),
+            "no SSH password stored for jump host ops@bastion:22 of 'hops'; nothing deleted"
+        );
+        assert_eq!(
+            jump_deleted_report(
+                &ws,
+                "hops",
+                &home,
+                JumpSecret::KeyPassphrase,
+                &JumpDeleted::Deleted("admin@inner:2222".to_owned())
+            ),
+            "deleted the SSH key passphrase for jump host admin@inner:2222 of 'hops'"
+        );
+        // A pasted secret shaped like a login matches no hop, so it is never printed.
+        let report = jump_deleted_report(&ws, "hops", &home, which, &absent("x@hunter2:123"));
+        assert!(!report.contains("hunter2"), "{report}");
+        assert!(report.contains("nothing deleted"), "{report}");
+        for line in [
+            "1 ops@bastion:22",
+            "2 admin@inner:2222",
+            "3 ops@bastion:2200",
+        ] {
+            assert!(report.contains(line), "{report}");
+        }
+        // Without a resolvable route nothing is listed, and still nothing is echoed.
+        let (_d, ws, _h, home) =
+            unresolvable("host = \"bastion\"\nuser = \"app\"\njump = [\"ops@hop1\"]\n");
+        let report = jump_deleted_report(&ws, "tun", &home, which, &absent("x@hunter2:123"));
+        assert!(!report.contains("hunter2"), "{report}");
+        assert!(report.contains("nothing deleted"), "{report}");
     }
 
     #[test]

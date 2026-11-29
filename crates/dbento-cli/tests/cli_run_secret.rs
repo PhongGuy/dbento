@@ -376,3 +376,124 @@ fn a_refused_env_name_is_never_sent_or_printed() {
     assert_eq!(set.status.code(), Some(3), "{err}");
     assert!(!err.contains("PGPASSWORD"), "{err}");
 }
+
+const JUMPED: &str = "dbento = 1\n[connections.tun]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.tun.ssh]\nhost = \"target\"\njump = [\"ops@bastion\", \"admin@inner:2222\", \"ops@bastion:2200\"]\n";
+
+fn stderr(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn every_jump_selector_form_reaches_the_keychain_before_or_after_the_name() {
+    for args in [
+        &["secret", "set", "--ssh-password", "--jump", "1", "tun"][..],
+        &["secret", "set", "tun", "--ssh-password", "--jump", "2"],
+        &[
+            "secret",
+            "set",
+            "tun",
+            "--jump",
+            "inner",
+            "--ssh-key-passphrase",
+        ],
+        &[
+            "secret",
+            "set",
+            "--ssh-key-passphrase",
+            "--jump",
+            "admin@INNER:2222",
+            "tun",
+        ],
+        &["secret", "delete", "--ssh-password", "--jump", "1", "tun"],
+        &[
+            "secret",
+            "delete",
+            "tun",
+            "--ssh-key-passphrase",
+            "--jump",
+            "ops@bastion:22",
+        ],
+    ] {
+        let out = run_in(JUMPED, args);
+        assert_eq!(out.status.code(), Some(3), "{args:?}");
+        assert!(
+            stderr(&out).contains("disabled by DBENTO_TEST_NO_KEYCHAIN"),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+    }
+}
+
+#[test]
+fn jump_without_an_ssh_secret_flag_or_a_value_is_refused_before_the_keychain() {
+    for args in [
+        &["secret", "set", "--jump", "1", "tun"][..],
+        &["secret", "set", "tun", "--jump", "1"],
+        &["secret", "set", "--tls-key", "--jump", "1", "tun"],
+        &["secret", "delete", "--jump", "1", "tun"],
+        &["secret", "set", "tun", "--ssh-password", "--jump"],
+        &[
+            "secret",
+            "set",
+            "tun",
+            "--ssh-password",
+            "--jump",
+            "1",
+            "--jump",
+            "2",
+        ],
+    ] {
+        let out = run_in(JUMPED, args);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(
+            !stderr(&out).contains("disabled by DBENTO_TEST_NO_KEYCHAIN"),
+            "{args:?} reached the keychain"
+        );
+    }
+}
+
+#[test]
+fn any_other_trailing_token_is_still_refused_as_a_pasted_secret() {
+    for args in [
+        &[
+            "secret",
+            "set",
+            "tun",
+            "--ssh-password",
+            "--jump",
+            "1",
+            "hunter2",
+        ][..],
+        &["secret", "set", "tun", "--ssh-password", "--jump=1"],
+    ] {
+        let out = run_in(JUMPED, args);
+        assert!(!out.status.success(), "{args:?}");
+        let err = stderr(&out);
+        assert!(
+            err.contains("never from the command line"),
+            "{args:?}: {err}"
+        );
+        assert!(!err.contains("hunter2"), "{err}");
+    }
+}
+
+#[test]
+fn an_unmatched_jump_selector_lists_the_hops_and_is_not_echoed() {
+    for selector in ["hunter2", "bastion", "4", "ops@bastion"] {
+        let out = run_in(
+            JUMPED,
+            &["secret", "set", "--ssh-password", "--jump", selector, "tun"],
+        );
+        assert!(!out.status.success(), "{selector}");
+        let err = stderr(&out);
+        assert!(
+            err.contains("1 ops@bastion:22") && err.contains("3 ops@bastion:2200"),
+            "{selector}: {err}"
+        );
+        assert!(!err.contains("hunter2"), "{err}");
+        assert!(
+            !err.contains("disabled by DBENTO_TEST_NO_KEYCHAIN"),
+            "{selector} reached the keychain"
+        );
+    }
+}
