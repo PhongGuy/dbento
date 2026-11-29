@@ -9,7 +9,8 @@ use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use serde::Deserialize;
 
-use crate::libsql::client::{Conn, Origin, park};
+use crate::Secret;
+use crate::libsql::client::{Conn, Origin, park, quote};
 use crate::libsql::value::HValue;
 
 /// One result column as `step_begin` names it.
@@ -168,6 +169,8 @@ pub(crate) struct Cursor {
     conn: Option<Conn>,
     idle: Arc<Mutex<Option<Conn>>>,
     origin: Origin,
+    /// Redacted from the server's error text.
+    token: Option<Secret>,
     lines: Lines,
     queue: VecDeque<Vec<u8>>,
     header: bool,
@@ -184,12 +187,14 @@ impl Cursor {
         idle: Arc<Mutex<Option<Conn>>>,
         origin: Origin,
         max_line: usize,
+        token: Option<Secret>,
     ) -> Cursor {
         Cursor {
             body,
             conn: Some(conn),
             idle,
             origin,
+            token,
             lines: Lines::new(max_line),
             queue: VecDeque::new(),
             header: false,
@@ -232,7 +237,15 @@ impl Cursor {
                     Entry::End { .. } | Entry::Failed { .. } => self.ended = true,
                     Entry::Row(_) => {}
                 }
-                return Ok(Some(entry));
+                // The server's error text is quoted to the user, so it is redacted and cut short.
+                let token = self.token.as_ref().map(Secret::expose);
+                return Ok(Some(match entry {
+                    Entry::Failed { code, message } => Entry::Failed {
+                        code: quote(&code, token),
+                        message: quote(&message, token),
+                    },
+                    other @ (Entry::Begin(_) | Entry::Row(_) | Entry::End { .. }) => other,
+                }));
             }
             match self.body.frame().await {
                 Some(Ok(frame)) => {

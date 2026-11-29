@@ -152,11 +152,22 @@ impl Shared {
     /// A request that failed at the HTTP level: inside a transaction the session ends (an expired
     /// or refused baton is the idle expiry, anything else a broken connection); outside one it
     /// is the statement's error and the session goes on.
-    fn failed_request(&self, e: HttpError, held: bool) -> ExecuteError {
+    fn failed_request(&self, e: HttpError, held: bool, writes: Writes) -> ExecuteError {
         if held {
             return self.end_with(End::Ended(lost(&e)));
         }
         self.put_idle(None);
+        // Past the dial the request may have reached the server, so a write may have committed.
+        let unsure = !matches!(writes, Writes::No)
+            && matches!(
+                e,
+                HttpError::Io { refused: false, .. } | HttpError::Protocol(_)
+            );
+        let note = if unsure {
+            "; the statement may write, and it may or may not have committed"
+        } else {
+            ""
+        };
         match e {
             HttpError::Status {
                 status,
@@ -166,15 +177,25 @@ impl Shared {
             } => ExecuteError::database(format!("HTTP {status}"), error.unwrap_or(excerpt)),
             HttpError::Io { message, .. }
             | HttpError::Tls(message)
-            | HttpError::Protocol(message) => ExecuteError::database("", message),
+            | HttpError::Protocol(message) => {
+                ExecuteError::database("", format!("{message}{note}"))
+            }
         }
     }
 
     /// After a statement's terminal entry, asks its stream whether a transaction is open: none
     /// leaves no baton held (closing the answer's in the background), one keeps the answer's.
-    /// A stream the server already closed holds nothing; an unreadable answer ends the session.
-    async fn check(self: &Arc<Self>, baton: Option<String>) -> Result<(), ExecuteError> {
+    /// A stream the server closed holds nothing, unless it was sent on a held baton (`held`): then
+    /// its transaction is lost. An unreadable answer ends the session.
+    async fn check(
+        self: &Arc<Self>,
+        baton: Option<String>,
+        held: bool,
+    ) -> Result<(), ExecuteError> {
         let Some(baton) = baton else {
+            if held {
+                return Err(self.end_with(End::Ended(STATE_UNREAD)));
+            }
             self.put_idle(None);
             return Ok(());
         };
@@ -291,7 +312,6 @@ pub(crate) struct LibsqlStream {
     cursor: Option<Cursor>,
     sql: String,
     /// A baton was held when the cursor was sent.
-    #[expect(dead_code, reason = "settling a parked cursor reads it")]
     held: bool,
     /// `abandons_at_once(writes, held)`.
     abandon: bool,
@@ -350,7 +370,7 @@ impl LibsqlStream {
         let _ = cursor.next().await;
         let baton = cursor.baton().map(str::to_owned);
         drop(cursor);
-        self.shared.check(baton).await
+        self.shared.check(baton, self.held).await
     }
 
     /// The statement stopped before its terminal entry. A read with no baton held is abandoned
@@ -571,6 +591,11 @@ impl Driver for LibsqlDriver {
             .pipeline(taken.baton(), &requests)
             .await;
         let readonly = match answer {
+            // A held stream that comes back closed has lost its transaction; never autocommit.
+            Ok(pipeline) if held && pipeline.baton.is_none() => {
+                taken.release();
+                return Some(Err(script.shared.end_with(End::Ended(STATE_UNREAD))));
+            }
             Ok(pipeline) => {
                 let readonly = match pipeline.results.first() {
                     Some(StreamResult::Ok(r)) => {
@@ -621,7 +646,7 @@ impl Driver for LibsqlDriver {
         let held = taken.held();
         let sent = shared.client.cursor(taken.baton(), &sql).await;
         taken.release();
-        let cursor = sent.map_err(|e| shared.failed_request(e, held))?;
+        let cursor = sent.map_err(|e| shared.failed_request(e, held, writes))?;
         let mut stream = LibsqlStream {
             shared,
             cursor: Some(cursor),

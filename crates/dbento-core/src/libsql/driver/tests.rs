@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{BROKE, DROPPED, INTERRUPTED, abandons_at_once};
+use super::{BROKE, DROPPED, INTERRUPTED, STATE_UNREAD, abandons_at_once};
 use crate::libsql::fake::{Parts, Routed, at_once, chunked, reply, routed, workspace};
 use crate::session::Writes;
 use crate::{
@@ -381,4 +381,73 @@ async fn a_call_dropped_while_a_transaction_is_held_ends_the_session() {
     }
     let (_, end) = read(&mut s, "SELECT 1").await;
     assert!(ended_with(&end, INTERRUPTED), "{end:?}");
+}
+
+#[tokio::test]
+async fn a_describe_answer_without_a_baton_inside_a_transaction_ends_the_session() {
+    let begin = chunked(&[head("c1").as_str(), BEGIN_NONE, END], true);
+    let inner = hrana(vec![begin], vec![false]);
+    // The held stream comes back closed, so its transaction is gone.
+    let server = routed(move |path: &str, body: &Value| {
+        if body["requests"][0]["type"] == "describe" && body["baton"] == "p0" {
+            let ok = json!({"baton": null, "base_url": null, "results": [{"type": "ok",
+                "response": {"type": "describe", "result": {"params": [], "cols": [],
+                "is_explain": false, "is_readonly": true}}}]});
+            return at_once(reply(
+                "200 OK",
+                "content-type: application/json\r\n",
+                &ok.to_string(),
+            ));
+        }
+        inner(path, body)
+    })
+    .await;
+    let mut s = session(&server).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    let (_, end) = read(&mut s, "SELECT 1").await;
+    assert!(ended_with(&end, STATE_UNREAD), "{end:?}");
+    assert!(
+        sent(&server, "cursor").len() == 1,
+        "the statement is not sent"
+    );
+}
+
+#[tokio::test]
+async fn a_cursor_header_without_a_baton_inside_a_transaction_ends_the_session() {
+    let begin = chunked(&[head("c1").as_str(), BEGIN_NONE, END], true);
+    let closed = r#"{"baton":null,"base_url":null}"#;
+    let read_on_closed = chunked(&[closed, BEGIN, ROW, END], true);
+    let server = routed(hrana(vec![begin, read_on_closed], vec![false])).await;
+    let mut s = session(&server).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    let (rows, end) = read(&mut s, "SELECT x FROM t").await;
+    assert_eq!(rows, 1, "the row is still delivered");
+    assert!(ended_with(&end, STATE_UNREAD), "{end:?}");
+    let (_, next) = read(&mut s, "SELECT 1").await;
+    assert!(ended_with(&next, STATE_UNREAD), "{next:?}");
+}
+
+#[tokio::test]
+async fn a_socket_failure_on_an_autocommit_write_says_it_may_have_committed() {
+    let inner = hrana(Vec::new(), Vec::new());
+    let server = routed(move |path: &str, body: &Value| {
+        if path.ends_with("/v3/cursor") {
+            return Vec::new();
+        }
+        inner(path, body)
+    })
+    .await;
+    let mut s = session(&server).await;
+    let (_, write) = read(&mut s, "INSERT INTO t VALUES (1)").await;
+    assert!(
+        matches!(&write, Err(ExecuteError::Database { code, message, .. })
+            if code.is_empty() && message.contains("may or may not have committed")),
+        "{write:?}"
+    );
+    let (_, read_only) = read(&mut s, "SELECT 1").await;
+    assert!(
+        matches!(&read_only, Err(ExecuteError::Database { message, .. })
+            if !message.contains("committed")),
+        "a read claims nothing: {read_only:?}"
+    );
 }

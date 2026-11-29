@@ -230,3 +230,21 @@ async fn sqld_cuts_a_cursor_at_invalid_utf8_text_after_the_rows_before_it() {
     assert!(rows.len() <= 1, "row 2 never arrives: {rows:?}");
     assert!(c.began(), "after step_begin");
 }
+
+#[tokio::test]
+async fn a_step_error_quoting_the_token_is_redacted_and_cut_short() {
+    let long = format!("tok {}", "x".repeat(300));
+    let failed = json!({"type": "step_error", "step": 0,
+        "error": {"message": long, "code": "SQLITE_tok"}})
+    .to_string();
+    let fake = serve(vec![chunked(&[HEAD, BEGIN, failed.as_str()], true)]).await;
+    let client = Client::new(&conn(&fake.url), Some(&Secret::new("tok"))).unwrap();
+    let mut c = client.cursor(None, "SELECT x FROM t").await.unwrap();
+    assert!(matches!(c.next().await, Ok(Some(Entry::Begin(_)))));
+    let Ok(Some(Entry::Failed { code, message })) = c.next().await else {
+        panic!("a failure entry")
+    };
+    assert_eq!(code, "SQLITE_<token>");
+    assert!(message.starts_with("<token> x"), "{message}");
+    assert_eq!(message.chars().count(), 200, "cut to 200 characters");
+}

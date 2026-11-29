@@ -154,7 +154,7 @@ impl HttpError {
 }
 
 /// Server text fit to quote: the token redacted first, so no cut can leave part of it.
-fn quote(text: &str, token: Option<&str>) -> String {
+pub(crate) fn quote(text: &str, token: Option<&str>) -> String {
     let text = match token {
         Some(t) if !t.is_empty() => text.replace(t, "<token>"),
         Some(_) | None => text.to_owned(),
@@ -278,6 +278,7 @@ impl Client {
             Arc::clone(&self.idle),
             self.origin.clone(),
             self.max_line,
+            self.token.clone(),
         ))
     }
 
