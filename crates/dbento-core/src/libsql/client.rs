@@ -84,6 +84,7 @@ impl Origin {
     }
 
     /// `scheme://host:port[prefix]`, the form the workspace's canonical origin takes.
+    #[cfg_attr(not(test), expect(dead_code, reason = "only tests read it"))]
     pub(crate) fn canonical(&self) -> String {
         let scheme = if self.tls { "https" } else { "http" };
         format!("{scheme}://{}{}", self.address(), self.prefix)
@@ -171,7 +172,11 @@ pub(crate) struct Pipeline {
 #[derive(Debug)]
 pub(crate) enum StreamResult {
     Ok(Value),
-    Error { code: String, message: String },
+    #[cfg_attr(not(test), expect(dead_code, reason = "introspection quotes them"))]
+    Error {
+        code: String,
+        message: String,
+    },
 }
 
 /// A live HTTP/1.1 connection; dropping it aborts the task that drives its socket, which closes it.

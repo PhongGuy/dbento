@@ -1,6 +1,9 @@
 //! Loopback HTTP/1.1 servers for the libsql tests: each accepted connection reads one request,
-//! records it, writes a canned reply raw, and closes.
+//! records it, writes a canned reply raw, and closes. `serve` answers in a fixed order, `routed`
+//! by a function of the request.
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -26,6 +29,59 @@ pub(crate) async fn serve(replies: Vec<Vec<u8>>) -> Fake {
         seen
     });
     Fake { url, seen }
+}
+
+/// One reply written in parts, each after its delay.
+pub(crate) type Parts = Vec<(Duration, Vec<u8>)>;
+
+pub(crate) fn at_once(bytes: Vec<u8>) -> Parts {
+    vec![(Duration::ZERO, bytes)]
+}
+
+/// Every request a routed server saw, as its path and JSON body.
+pub(crate) type Seen = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
+
+pub(crate) struct Routed {
+    pub(crate) url: String,
+    pub(crate) seen: Seen,
+}
+
+/// A loopback server that answers any number of connections, one request each, with
+/// `answer(path, body)`; unlike `serve`, the order of requests need not be known.
+pub(crate) async fn routed<F>(answer: F) -> Routed
+where
+    F: Fn(&str, &serde_json::Value) -> Parts + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen: Seen = Arc::default();
+    let answer = Arc::new(answer);
+    let log = Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                return;
+            };
+            let (answer, log) = (Arc::clone(&answer), Arc::clone(&log));
+            tokio::spawn(async move {
+                let request = read_request(&mut s).await;
+                let path = request.split(' ').nth(1).unwrap_or("").to_owned();
+                let body = request
+                    .find("\r\n\r\n")
+                    .and_then(|i| serde_json::from_str(&request[i + 4..]).ok())
+                    .unwrap_or(serde_json::Value::Null);
+                log.lock().unwrap().push((path.clone(), body.clone()));
+                for (delay, bytes) in answer(&path, &body) {
+                    tokio::time::sleep(delay).await;
+                    if s.write_all(&bytes).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+    Routed { url, seen }
 }
 
 /// One request's head and its content-length body, as text.

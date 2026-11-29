@@ -569,7 +569,8 @@ pub fn forced() -> SessionOptions {
     feature = "mongodb",
     feature = "redis",
     feature = "dynamodb",
-    feature = "s3"
+    feature = "s3",
+    feature = "libsql"
 ))]
 pub async fn one(s: &mut Session, text: &str, limits: Limits) -> Ran {
     run(s, text, limits).await.remove(0).unwrap()
@@ -580,7 +581,8 @@ pub async fn one(s: &mut Session, text: &str, limits: Limits) -> Ran {
     feature = "mongodb",
     feature = "redis",
     feature = "dynamodb",
-    feature = "s3"
+    feature = "s3",
+    feature = "libsql"
 ))]
 pub async fn read(s: &mut Session, text: &str) -> Ran {
     one(s, text, Limits::default()).await
@@ -591,7 +593,8 @@ pub async fn read(s: &mut Session, text: &str) -> Ran {
     feature = "mongodb",
     feature = "redis",
     feature = "dynamodb",
-    feature = "s3"
+    feature = "s3",
+    feature = "libsql"
 ))]
 pub async fn failure(s: &mut Session, text: &str) -> ExecuteError {
     match run(s, text, Limits::default()).await.remove(0) {
@@ -605,7 +608,8 @@ pub async fn failure(s: &mut Session, text: &str) -> ExecuteError {
     feature = "mongodb",
     feature = "redis",
     feature = "dynamodb",
-    feature = "s3"
+    feature = "s3",
+    feature = "libsql"
 ))]
 pub fn code_of(e: ExecuteError) -> String {
     match e {
