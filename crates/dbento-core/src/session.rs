@@ -72,7 +72,7 @@ pub struct SessionOptions {
     /// A test seam: the one nameserver a MongoDB `mongodb+srv` uri is resolved against.
     #[doc(hidden)]
     pub mongo_dns: Option<std::net::SocketAddr>,
-    /// A test seam: shorter bounds for a SurrealDB session.
+    /// A test seam: shorter bounds for a SurrealDB or libSQL session.
     #[doc(hidden)]
     pub bounds: TestBounds,
 }
@@ -592,6 +592,10 @@ impl ExecuteError {
                 "{self}; the connection was closed, since the server may still be running the \
                  command, and the session ended"
             ),
+            (
+                ExecuteError::Cancelled | ExecuteError::Timeout | ExecuteError::StoppedAtDrainCap,
+                Engine::Libsql,
+            ) => format!("{self}; {LIBSQL_DROP_TAIL}"),
             // Attention ends the batch; what it already ran stays unless a transaction undoes it.
             (ExecuteError::Cancelled | ExecuteError::Timeout, Engine::Mssql) => format!(
                 "{self}; statements of the batch that already finished may have kept what \
@@ -626,6 +630,12 @@ impl ExecuteError {
     }
 }
 
+/// What a stopped libSQL statement did to the session: true of both the drop exception and the rest.
+const LIBSQL_DROP_TAIL: &str = "the request was dropped, which stops the statement on the server; \
+     a read outside a transaction keeps the session, anything else ended it: an open transaction \
+     is rolled back, while statements that already finished outside a transaction keep their \
+     changes";
+
 /// How long settling may spend on a truncated, dropped or abandoned result.
 pub(crate) const DRAIN_CAP: Duration = Duration::from_secs(10);
 
@@ -655,8 +665,8 @@ pub(crate) struct ConnectParams<'a> {
     /// See [`SessionOptions::trusted_sql`]. Only DuckDB reads it.
     #[cfg(feature = "duckdb")]
     pub(crate) trusted_sql: bool,
-    /// See [`SessionOptions::bounds`]. Only SurrealDB reads it.
-    #[cfg(feature = "surrealdb")]
+    /// See [`SessionOptions::bounds`]. Only SurrealDB and libSQL read it.
+    #[cfg(any(feature = "surrealdb", feature = "libsql"))]
     pub(crate) bounds: TestBounds,
     /// The workspace folder, which relative certificate paths in a MongoDB `uri` resolve from.
     #[cfg_attr(not(feature = "mongodb"), allow(dead_code))] // only MongoDB reads it
@@ -783,7 +793,7 @@ pub async fn connect(
         timeout,
         #[cfg(feature = "duckdb")]
         trusted_sql: opts.trusted_sql,
-        #[cfg(feature = "surrealdb")]
+        #[cfg(any(feature = "surrealdb", feature = "libsql"))]
         bounds: opts.bounds,
         ws_dir: ws.dir(),
         #[cfg(feature = "mongodb")]
@@ -2520,6 +2530,24 @@ mod tests {
     fn dynamodb_says_a_timed_out_write_may_have_been_applied() {
         let text = ExecuteError::Timeout.message_for(Engine::Dynamodb);
         assert!(text.contains("may have been applied"), "{text}");
+    }
+
+    #[test]
+    fn libsql_says_a_dropped_request_stops_the_statement_and_when_the_session_ends() {
+        for e in [
+            ExecuteError::Cancelled,
+            ExecuteError::Timeout,
+            ExecuteError::StoppedAtDrainCap,
+        ] {
+            let m = e.message_for(Engine::Libsql);
+            assert!(m.starts_with(&e.to_string()), "{m}");
+            assert!(m.contains("stops the statement on the server"), "{m}");
+            assert!(
+                m.contains("a read outside a transaction keeps the session"),
+                "{m}"
+            );
+            assert!(m.contains("an open transaction is rolled back"), "{m}");
+        }
     }
 
     #[test]

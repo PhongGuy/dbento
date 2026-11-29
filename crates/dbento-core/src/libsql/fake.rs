@@ -145,3 +145,20 @@ pub(crate) fn workspace(url: &str) -> Workspace {
 pub(crate) fn conn(url: &str) -> ConnectionConfig {
     workspace(url).declared("t").unwrap().clone()
 }
+
+/// A chunked NDJSON reply whose head and first line arrive at once and each later line `gap`
+/// after the one before, then the terminating chunk.
+pub(crate) fn paced(lines: &[&str], gap: Duration) -> Parts {
+    let mut parts = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let one = chunked(&[*line], false);
+        let bytes = if i == 0 {
+            one
+        } else {
+            one[one.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4..].to_vec()
+        };
+        parts.push((if i == 0 { Duration::ZERO } else { gap }, bytes));
+    }
+    parts.push((Duration::ZERO, b"0\r\n\r\n".to_vec()));
+    parts
+}

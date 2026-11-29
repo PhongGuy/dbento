@@ -57,6 +57,7 @@ mod libsql_connect;
 mod libsql_crate;
 mod libsql_engine;
 mod libsql_exec;
+mod libsql_limits;
 mod mongo_catalog;
 mod mongo_connect;
 mod mongo_crate;

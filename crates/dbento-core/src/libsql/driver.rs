@@ -5,20 +5,20 @@ use std::future::Future;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::client::{Client, HttpError, StreamResult};
-use super::cursor::{Cursor, Entry};
+use super::cursor::{Cursor, Cut, Entry};
 use super::probe::{Scope, probe};
 use super::value::{Cell, HValue, ValueError, cell};
 use crate::classify::{counts_rows, sqlite_classification};
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::session::{
-    CancelHandle, ConnectError, ConnectParams, Driver, ExecuteError, ExtendError, Limits, Outcome,
-    Prepared, ReadOnlyEnforcement, StreamItem, Writes,
+    CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
+    Limits, OnTruncate, Outcome, Prepared, ReadOnlyEnforcement, StreamItem, TruncatedBy, Writes,
 };
 use crate::value::{BatchBuilder, CellRef, ColumnInfo, ResultBatch};
 use crate::{Engine, statement_ranges};
@@ -37,6 +37,8 @@ pub(crate) const INTERRUPTED: &str = "a call was dropped while the server held a
 
 /// How long a best-effort `close` of a held stream may take.
 const CLOSE_BOUND: Duration = Duration::from_secs(2);
+/// How long the body may stay open after its terminal entry; past it the connection is dropped.
+const TAIL_BOUND: Duration = Duration::from_secs(2);
 
 /// The drop exception: a statement that described as a read and started with no baton held.
 pub(crate) fn abandons_at_once(writes: Writes, baton_held: bool) -> bool {
@@ -62,7 +64,6 @@ impl End {
 }
 
 /// The session's server-side state. A baton is held only while the server has a transaction open.
-#[derive(Debug)]
 pub(crate) enum State {
     /// No statement running; `baton` is `Some` only inside a server transaction.
     Idle {
@@ -70,7 +71,36 @@ pub(crate) enum State {
     },
     /// A call or a `LibsqlStream` owns the baton it was sent on.
     Streaming,
+    /// A stream dropped (or dropped while parked) before its terminal entry, not `abandon`:
+    /// its cursor waits here for the next call to drain it.
+    Owed {
+        cursor: Box<Cursor>,
+        held: bool,
+    },
     Ended(End),
+}
+
+/// What a call found when it took the session: the idle baton, or a cursor it must drain first.
+pub(crate) enum Took {
+    Baton(Option<String>),
+    Owed { cursor: Box<Cursor>, held: bool },
+}
+
+/// How draining a cursor to its end went.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a return value matched at once, never stored"
+)]
+enum Drained {
+    /// It reached its terminal entry and was checked; `failed` is the statement's own error.
+    Ended {
+        failed: Option<ExecuteError>,
+        checked: Result<(), ExecuteError>,
+    },
+    /// The body broke before its terminal entry; the session ended.
+    Cut,
+    /// It ran past the drain bound and was stopped; the session is closed.
+    Capped,
 }
 
 pub(crate) struct Shared {
@@ -79,8 +109,10 @@ pub(crate) struct Shared {
     /// Requested (config or caller) or forced by a ReadOnly token scope.
     #[expect(dead_code, reason = "the read-only layers read it")]
     pub(crate) read_only: bool,
-    #[expect(dead_code, reason = "the statement timeout reads it")]
+    /// The statement timeout: a budget of server waits per statement.
     pub(crate) timeout: Option<Duration>,
+    /// How long a cut-short or owed statement may take to drain.
+    pub(crate) drain: Duration,
     pub(crate) cancel: Arc<LibsqlCancel>,
     /// A `std::sync::Mutex`, never held across an `.await`: take, work, put back.
     pub(crate) state: Mutex<State>,
@@ -100,7 +132,8 @@ impl Shared {
             let mut state = self.state();
             match *state {
                 State::Ended(first) => first,
-                State::Idle { .. } | State::Streaming => {
+                // An owed cursor is dropped with the state, which closes its socket.
+                State::Idle { .. } | State::Streaming | State::Owed { .. } => {
                     *state = State::Ended(end);
                     end
                 }
@@ -115,11 +148,13 @@ impl Shared {
         });
     }
 
-    /// Takes the idle baton, leaving `Streaming`; an ended session gives its `End::error`.
-    pub(crate) fn take_idle(&self) -> Result<Option<String>, ExecuteError> {
+    /// Takes the idle baton or the owed cursor, leaving `Streaming`; an ended session gives its
+    /// `End::error`.
+    pub(crate) fn take_idle(&self) -> Result<Took, ExecuteError> {
         let mut state = self.state();
         match std::mem::replace(&mut *state, State::Streaming) {
-            State::Idle { baton } => Ok(baton),
+            State::Idle { baton } => Ok(Took::Baton(baton)),
+            State::Owed { cursor, held } => Ok(Took::Owed { cursor, held }),
             State::Ended(end) => {
                 *state = State::Ended(end);
                 Err(end.error())
@@ -138,8 +173,31 @@ impl Shared {
     pub(crate) fn put_idle(&self, baton: Option<String>) {
         let mut state = self.state();
         match *state {
-            State::Idle { .. } | State::Streaming => *state = State::Idle { baton },
+            State::Idle { .. } | State::Streaming | State::Owed { .. } => {
+                *state = State::Idle { baton };
+            }
             State::Ended(_) => {}
+        }
+    }
+
+    /// Leaves `Streaming` for `Owed`; once ended the cursor is dropped, closing its socket.
+    fn owe(&self, cursor: Box<Cursor>, held: bool) {
+        let mut state = self.state();
+        match *state {
+            State::Streaming => *state = State::Owed { cursor, held },
+            State::Idle { .. } | State::Owed { .. } | State::Ended(_) => {}
+        }
+    }
+
+    /// Takes an owed cursor, leaving `Streaming`; any other state stays as it is.
+    fn take_owed(&self) -> Option<(Box<Cursor>, bool)> {
+        let mut state = self.state();
+        match std::mem::replace(&mut *state, State::Streaming) {
+            State::Owed { cursor, held } => Some((cursor, held)),
+            other @ (State::Idle { .. } | State::Streaming | State::Ended(_)) => {
+                *state = other;
+                None
+            }
         }
     }
 
@@ -224,6 +282,83 @@ impl Shared {
         }
     }
 
+    /// After a terminal entry: reads the body's end, bounded so a server that holds it open does
+    /// not hold the call, then runs the check on the cursor header's baton.
+    async fn conclude(
+        self: &Arc<Self>,
+        mut cursor: Cursor,
+        held: bool,
+    ) -> Result<(), ExecuteError> {
+        let settling = Settling::arm(self, cursor.baton());
+        let _ = tokio::time::timeout(TAIL_BOUND, cursor.next()).await;
+        let baton = cursor.baton().map(str::to_owned);
+        drop(cursor);
+        let checked = self.check(baton, held).await;
+        settling.disarm();
+        checked
+    }
+
+    /// Reads `cursor` to its terminal entry within the drain bound, discarding rows, then checks
+    /// it. A body that breaks first ends the session; one past the bound is stopped by dropping
+    /// it, with a best-effort `close`, and the session is closed.
+    async fn drain(self: &Arc<Self>, mut cursor: Cursor, held: bool) -> Drained {
+        let settling = Settling::arm(self, cursor.baton());
+        // `Some` holds the statement's own failure, if it ended in one; `None` is a cut.
+        let to_end = async {
+            loop {
+                match cursor.next().await {
+                    Ok(Some(Entry::Row(_) | Entry::Begin(_))) => {}
+                    Ok(Some(Entry::End { .. })) => return Some(None),
+                    Ok(Some(Entry::Failed { code, message })) => {
+                        return Some(Some(ExecuteError::database(code, message)));
+                    }
+                    Ok(None) | Err(_) => return None,
+                }
+            }
+        };
+        let read = tokio::time::timeout(self.drain, to_end).await;
+        settling.disarm();
+        match read {
+            Ok(Some(failed)) => Drained::Ended {
+                failed,
+                checked: self.conclude(cursor, held).await,
+            },
+            Ok(None) => {
+                self.stop_cursor(cursor, End::Ended(DROPPED));
+                Drained::Cut
+            }
+            Err(_) => {
+                self.stop_cursor(cursor, End::Closed);
+                Drained::Capped
+            }
+        }
+    }
+
+    /// Drains an owed cursor so the call that met it can go on. Its statement's own failure has
+    /// no caller left; only what the drain did to the session is returned.
+    async fn settle_owed(
+        self: &Arc<Self>,
+        cursor: Box<Cursor>,
+        held: bool,
+    ) -> Result<(), ExecuteError> {
+        match self.drain(*cursor, held).await {
+            Drained::Ended { checked, .. } => checked,
+            Drained::Cut => Err(End::Ended(DROPPED).error()),
+            Drained::Capped => Err(ExecuteError::StoppedAtDrainCap),
+        }
+    }
+
+    /// Stops `cursor`'s statement by dropping it, closes its stream in the background and ends
+    /// the session with `end`.
+    fn stop_cursor(self: &Arc<Self>, cursor: Cursor, end: End) {
+        let baton = cursor.baton().map(str::to_owned);
+        drop(cursor);
+        if let Some(baton) = baton {
+            self.close_later(baton);
+        }
+        self.end(end);
+    }
+
     /// A best-effort `close` of `baton` in the background, bounded by `CLOSE_BOUND`; with no
     /// runtime it is skipped, and the server expires the stream instead.
     fn close_later(self: &Arc<Self>, baton: String) {
@@ -250,17 +385,24 @@ fn lost(e: &HttpError) -> &'static str {
 /// The baton a call took out of `Idle`. Until the call puts it back, ends the session or hands
 /// it to a stream, dropping the guard means the call itself was dropped mid-request.
 struct Taken<'a> {
-    shared: &'a Shared,
+    shared: &'a Arc<Shared>,
     baton: Option<Option<String>>,
 }
 
 impl<'a> Taken<'a> {
-    fn take(shared: &'a Shared) -> Result<Taken<'a>, ExecuteError> {
-        let baton = shared.take_idle()?;
-        Ok(Taken {
-            shared,
-            baton: Some(baton),
-        })
+    /// Takes the idle baton, first draining a cursor an earlier stream left owed.
+    async fn take(shared: &'a Arc<Shared>) -> Result<Taken<'a>, ExecuteError> {
+        loop {
+            match shared.take_idle()? {
+                Took::Baton(baton) => {
+                    return Ok(Taken {
+                        shared,
+                        baton: Some(baton),
+                    });
+                }
+                Took::Owed { cursor, held } => shared.settle_owed(cursor, held).await?,
+            }
+        }
     }
 
     fn baton(&self) -> Option<&str> {
@@ -280,6 +422,13 @@ impl<'a> Taken<'a> {
         self.shared.put_idle(baton);
         self.release();
     }
+
+    /// Nothing was sent: the baton goes back as it was.
+    fn restore(mut self) {
+        if let Some(baton) = self.baton.take() {
+            self.shared.put_idle(baton);
+        }
+    }
 }
 
 impl Drop for Taken<'_> {
@@ -290,6 +439,64 @@ impl Drop for Taken<'_> {
             Some(None) => self.shared.put_idle(None),
             None => {}
         }
+    }
+}
+
+/// A cursor being read to its end and checked, out of its stream's reach. Dropped before it
+/// settles, the call was dropped mid-way and the transaction state is unknown: the session ends.
+struct Settling<'a> {
+    shared: &'a Arc<Shared>,
+    baton: Option<String>,
+    armed: bool,
+}
+
+impl<'a> Settling<'a> {
+    fn arm(shared: &'a Arc<Shared>, baton: Option<&str>) -> Settling<'a> {
+        Settling {
+            shared,
+            baton: baton.map(str::to_owned),
+            armed: true,
+        }
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for Settling<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(baton) = self.baton.take() {
+            self.shared.close_later(baton);
+        }
+        self.shared.end(End::Ended(STATE_UNREAD));
+    }
+}
+
+/// `f` under the cancel and what is left of the statement timeout.
+async fn guarded<F: Future>(
+    cancel: &LibsqlCancel,
+    budget: Option<Duration>,
+    f: F,
+) -> Result<F::Output, ExecuteError> {
+    let bounded = async move {
+        match budget {
+            Some(left) => tokio::time::timeout(left, f)
+                .await
+                .map_err(|_| ExecuteError::Timeout),
+            None => Ok(f.await),
+        }
+    };
+    cancel.guard(bounded).await?
+}
+
+/// Takes the time waited since `since` from the budget.
+fn draw(budget: &mut Option<Duration>, since: Instant) {
+    if let Some(left) = budget {
+        *left = left.saturating_sub(since.elapsed());
     }
 }
 
@@ -317,8 +524,14 @@ pub(crate) struct LibsqlStream {
     abandon: bool,
     columns: Vec<ColumnInfo>,
     builder: BatchBuilder,
-    /// Rows handed over in batches so far.
+    /// Rows pushed into batches so far; every one is flushed before an outcome or error counts it.
     rows: u64,
+    limits: Limits,
+    /// The row that met a `Park` cut, kept for `extend`.
+    held_row: Option<Vec<HValue>>,
+    parked: bool,
+    /// What is left of the statement timeout: only waits on the server draw from it.
+    budget: Option<Duration>,
     /// Returned by the call after the flushed batch.
     failed: Option<ExecuteError>,
     /// `Done`'s outcome, returned by the call after the flushed batch.
@@ -329,9 +542,12 @@ impl LibsqlStream {
     /// Reads up to the statement's columns. A failure before them still runs the check; a cut
     /// before them is an incomplete result that never began.
     async fn begin(&mut self) -> Result<Vec<ColumnInfo>, ExecuteError> {
-        let next = match self.cursor.as_mut() {
-            Some(cursor) => cursor.next().await,
-            None => return Err(ExecuteError::SessionClosed),
+        let next = match self.next_entry().await {
+            Ok(next) => next,
+            Err(stop) => {
+                self.stop();
+                return Err(stop);
+            }
         };
         match next {
             Ok(Some(Entry::Begin(cols))) => {
@@ -361,16 +577,24 @@ impl LibsqlStream {
         }
     }
 
+    /// The cursor's next entry, under the cancel and the statement timeout's budget.
+    async fn next_entry(&mut self) -> Result<Result<Option<Entry>, Cut>, ExecuteError> {
+        let Some(cursor) = self.cursor.as_mut() else {
+            return Err(ExecuteError::SessionClosed);
+        };
+        let since = Instant::now();
+        let next = guarded(&self.shared.cancel, self.budget, cursor.next()).await;
+        draw(&mut self.budget, since);
+        next
+    }
+
     /// After a terminal entry: reads the body's end, so the connection can be reused, then runs
     /// the check on the cursor header's baton.
     async fn terminal(&mut self) -> Result<(), ExecuteError> {
-        let Some(mut cursor) = self.cursor.take() else {
+        let Some(cursor) = self.cursor.take() else {
             return Ok(());
         };
-        let _ = cursor.next().await;
-        let baton = cursor.baton().map(str::to_owned);
-        drop(cursor);
-        self.shared.check(baton, self.held).await
+        self.shared.conclude(cursor, self.held).await
     }
 
     /// The statement stopped before its terminal entry. A read with no baton held is abandoned
@@ -412,11 +636,8 @@ impl LibsqlStream {
             .collect();
         let numbers = |i: usize| matches!(cells.get(i), Some(Cell::Number(_)));
         let closed = self.builder.push_typed_row(&refs, numbers);
-        let batch = closed.or_else(|| self.builder.is_full().then(|| self.builder.finish()));
-        if let Some(b) = &batch {
-            self.rows += b.len() as u64;
-        }
-        Ok(batch)
+        self.rows += 1;
+        Ok(closed.or_else(|| self.builder.is_full().then(|| self.builder.finish())))
     }
 
     /// Closes the rows still held into a batch.
@@ -424,9 +645,7 @@ impl LibsqlStream {
         if self.builder.is_empty() {
             return None;
         }
-        let batch = self.builder.finish();
-        self.rows += batch.len() as u64;
-        Some(batch)
+        Some(self.builder.finish())
     }
 
     /// Hands over `batch` first when there is one, keeping `end` for the next call.
@@ -454,6 +673,85 @@ impl LibsqlStream {
         self.deliver(batch, Err(error))
     }
 
+    /// One row from the server: pushed, or met by a cut first. `Some` is what the call returns.
+    async fn row(&mut self, values: Vec<HValue>) -> Option<Result<StreamItem, ExecuteError>> {
+        // A row beyond a reached bound exists, so the result is truncated.
+        if let Some(by) = self.limits.cut(self.rows, self.builder.total_bytes()) {
+            return Some(self.truncate(by, values).await);
+        }
+        match self.push(&values) {
+            Ok(Some(batch)) => Some(Ok(StreamItem::Batch(batch))),
+            Ok(None) => None,
+            Err(e) => Some(self.cut(|_| e.into())),
+        }
+    }
+
+    /// A row or byte bound was reached at `values`. A row cut under `Park` holds the row and the
+    /// cursor for `extend`; `Close` closes the session; anything else drains, unless the drop
+    /// exception lets the statement be abandoned at once.
+    async fn truncate(
+        &mut self,
+        by: TruncatedBy,
+        values: Vec<HValue>,
+    ) -> Result<StreamItem, ExecuteError> {
+        let end = match (self.limits.on_truncate, by) {
+            (OnTruncate::Park, TruncatedBy::Rows) => {
+                self.held_row = Some(values);
+                self.parked = true;
+                Ok(self.truncated(by))
+            }
+            (OnTruncate::Close, TruncatedBy::Rows | TruncatedBy::Bytes) => {
+                if let Some(cursor) = self.cursor.take() {
+                    self.shared.stop_cursor(cursor, End::Closed);
+                }
+                Ok(self.truncated(by))
+            }
+            (OnTruncate::Drain, TruncatedBy::Rows | TruncatedBy::Bytes)
+            | (OnTruncate::Park, TruncatedBy::Bytes) => self.drain(by).await,
+        };
+        let batch = self.flush();
+        self.deliver(batch, end)
+    }
+
+    /// Ends a cut-short statement: abandoned at once under the drop exception, else read to its
+    /// end and checked within the drain bound.
+    async fn drain(&mut self, by: TruncatedBy) -> Result<Outcome, ExecuteError> {
+        if self.abandon {
+            self.stop();
+            return Ok(self.truncated(by));
+        }
+        let Some(cursor) = self.cursor.take() else {
+            return Err(ExecuteError::SessionClosed);
+        };
+        match self.shared.drain(cursor, self.held).await {
+            Drained::Ended {
+                failed: Some(e), ..
+            } => Err(e),
+            Drained::Ended {
+                failed: None,
+                checked,
+            } => checked.map(|()| self.truncated(by)),
+            Drained::Cut => Err(ExecuteError::IncompleteResult {
+                rows_delivered: self.rows,
+                began: true,
+            }),
+            Drained::Capped => Err(ExecuteError::StoppedAtDrainCap),
+        }
+    }
+
+    /// The outcome of a result cut short by `by`.
+    fn truncated(&self, by: TruncatedBy) -> Outcome {
+        Outcome {
+            rows: self.rows,
+            truncated: true,
+            rows_affected: None,
+            truncated_by: Some(by),
+            extra_results: 0,
+            rolled_back: false,
+            consumed_capacity: None,
+        }
+    }
+
     /// The statement reached `step_end`: the check, then its outcome.
     async fn ended(&mut self, affected: u64) -> Result<StreamItem, ExecuteError> {
         let checked = self.terminal().await;
@@ -474,8 +772,17 @@ impl LibsqlStream {
 
 impl Drop for LibsqlStream {
     fn drop(&mut self) {
-        // A stream dropped before its terminal entry stops its statement.
-        self.stop();
+        // A read under the drop exception is abandoned; any other statement dropped before its
+        // terminal entry is owed to the next call, which drains it.
+        let Some(cursor) = self.cursor.take() else {
+            return;
+        };
+        if self.abandon {
+            drop(cursor);
+            self.shared.put_idle(None);
+        } else {
+            self.shared.owe(Box::new(cursor), self.held);
+        }
     }
 }
 
@@ -483,7 +790,6 @@ impl Drop for LibsqlStream {
 #[derive(Debug)]
 pub(crate) struct LibsqlCancel {
     generation: watch::Sender<u64>,
-    #[expect(dead_code, reason = "cancel and settle read it")]
     spent: AtomicU64,
 }
 
@@ -500,7 +806,6 @@ impl LibsqlCancel {
         self.generation.send_modify(|g| *g += 1);
     }
 
-    #[expect(dead_code, reason = "settle spends a cancel")]
     pub(crate) fn spend(&self) {
         let generation = *self.generation.borrow();
         self.spent.store(generation, Ordering::Relaxed);
@@ -508,7 +813,6 @@ impl LibsqlCancel {
 
     /// `Err(Cancelled)` at once for an unspent cancel, or when one arrives while `f` runs, which
     /// drops `f`.
-    #[expect(dead_code, reason = "cancel and timeout guard requests")]
     pub(crate) async fn guard<F: Future>(&self, f: F) -> Result<F::Output, ExecuteError> {
         let mut generation = self.generation.subscribe();
         // Discards `wait_for`'s reply here: it holds the channel's lock, which `spend` needs.
@@ -549,6 +853,7 @@ impl Driver for LibsqlDriver {
                 scope,
                 read_only: params.read_only || scope == Scope::ReadOnly,
                 timeout: params.timeout,
+                drain: params.bounds.drain.unwrap_or(DRAIN_CAP),
                 cancel: Arc::new(LibsqlCancel::new()),
                 state: Mutex::new(State::Idle { baton: None }),
                 ended: watch::Sender::new(None),
@@ -574,10 +879,12 @@ impl Driver for LibsqlDriver {
         let range = script.ranges.get(script.next)?.clone();
         script.next += 1;
         let sql = script.text.get(range).unwrap_or_default().trim().to_owned();
-        let taken = match Taken::take(&script.shared) {
+        let taken = match Taken::take(&script.shared).await {
             Ok(taken) => taken,
             Err(e) => return Some(Err(e)),
         };
+        // Cancels issued before this statement are spent; a later one stops it before it is sent.
+        script.shared.cancel.spend();
         let held = taken.held();
         let describe = json!({"type": "describe", "sql": sql});
         let requests = if held {
@@ -636,26 +943,55 @@ impl Driver for LibsqlDriver {
     /// columns. From here the stream owns the request.
     async fn execute(
         script: &mut LibsqlScript,
-        _limits: Limits,
+        limits: Limits,
     ) -> Result<(Vec<ColumnInfo>, LibsqlStream), ExecuteError> {
         let Some((sql, writes)) = script.current.take() else {
             return Err(ExecuteError::SessionClosed);
         };
         let shared = Arc::clone(&script.shared);
-        let taken = Taken::take(&shared)?;
+        let taken = Taken::take(&shared).await?;
+        // An unspent cancel stops the statement before anything is sent.
+        if let Err(e) = shared.cancel.guard(std::future::ready(())).await {
+            taken.restore();
+            return Err(e);
+        }
         let held = taken.held();
-        let sent = shared.client.cursor(taken.baton(), &sql).await;
+        let abandon = abandons_at_once(writes, held);
+        let mut budget = shared.timeout;
+        let since = Instant::now();
+        let sent = guarded(
+            &shared.cancel,
+            budget,
+            shared.client.cursor(taken.baton(), &sql),
+        )
+        .await;
+        draw(&mut budget, since);
         taken.release();
-        let cursor = sent.map_err(|e| shared.failed_request(e, held, writes))?;
+        let cursor = match sent {
+            Ok(sent) => sent.map_err(|e| shared.failed_request(e, held, writes))?,
+            // The request was dropped before its answer, which stops the statement on the server.
+            Err(stop) => {
+                if abandon {
+                    shared.put_idle(None);
+                } else {
+                    shared.end(End::Ended(DROPPED));
+                }
+                return Err(stop);
+            }
+        };
         let mut stream = LibsqlStream {
             shared,
             cursor: Some(cursor),
             sql,
             held,
-            abandon: abandons_at_once(writes, held),
+            abandon,
             columns: Vec::new(),
             builder: BatchBuilder::new(0),
             rows: 0,
+            limits,
+            held_row: None,
+            parked: false,
+            budget,
             failed: None,
             outcome: None,
         };
@@ -670,16 +1006,26 @@ impl Driver for LibsqlDriver {
         if let Some(outcome) = stream.outcome.take() {
             return Ok(StreamItem::Done(outcome));
         }
+        if stream.parked {
+            return Ok(StreamItem::Done(stream.truncated(TruncatedBy::Rows)));
+        }
+        // An extended stream resumes at the row its cut held, which faces the new bounds.
+        if let Some(values) = stream.held_row.take()
+            && let Some(item) = stream.row(values).await
+        {
+            return item;
+        }
         loop {
-            let Some(cursor) = stream.cursor.as_mut() else {
-                return Err(ExecuteError::SessionClosed);
+            let next = match stream.next_entry().await {
+                Ok(next) => next,
+                Err(stop) => return stream.cut(|_| stop),
             };
-            match cursor.next().await {
-                Ok(Some(Entry::Row(values))) => match stream.push(&values) {
-                    Ok(Some(batch)) => return Ok(StreamItem::Batch(batch)),
-                    Ok(None) => {}
-                    Err(e) => return stream.cut(|_| e.into()),
-                },
+            match next {
+                Ok(Some(Entry::Row(values))) => {
+                    if let Some(item) = stream.row(values).await {
+                        return item;
+                    }
+                }
                 Ok(Some(Entry::End { affected })) => return stream.ended(affected).await,
                 Ok(Some(Entry::Failed { code, message })) => {
                     // The statement's own error stands whatever the check finds.
@@ -689,7 +1035,7 @@ impl Driver for LibsqlDriver {
                 }
                 // A second `step_begin`, or an end with no terminal entry, is a cut.
                 Ok(Some(Entry::Begin(_)) | None) | Err(_) => {
-                    let began = cursor.began();
+                    let began = stream.cursor.as_ref().is_some_and(Cursor::began);
                     return stream.cut(|rows_delivered| ExecuteError::IncompleteResult {
                         rows_delivered,
                         began,
@@ -699,23 +1045,36 @@ impl Driver for LibsqlDriver {
         }
     }
 
-    fn extend(_stream: &mut LibsqlStream, _more: Option<u64>) -> Result<(), ExtendError> {
-        Err(ExtendError::NotParked)
+    fn extend(stream: &mut LibsqlStream, more: Option<u64>) -> Result<(), ExtendError> {
+        if !std::mem::take(&mut stream.parked) {
+            return Err(ExtendError::NotParked);
+        }
+        let limits = &mut stream.limits;
+        limits.max_rows = more.and_then(|m| limits.max_rows.map(|r| r.saturating_add(m)));
+        Ok(())
     }
 
     fn cancel_handle(&self) -> CancelHandle {
         CancelHandle::libsql(Arc::clone(&self.shared.cancel))
     }
 
+    /// Drains a cursor a dropped stream left owed, then spends any cancel issued meanwhile.
     async fn settle(&mut self) -> Result<(), ExecuteError> {
-        Ok(())
+        let settled = match self.shared.take_owed() {
+            Some((cursor, held)) => self.shared.settle_owed(cursor, held).await,
+            None => Ok(()),
+        };
+        self.shared.cancel.spend();
+        settled
     }
 
-    async fn close(self) -> Result<(), ExecuteError> {
+    /// Settles first, then closes; a failed settle is returned once the session is closed.
+    async fn close(mut self) -> Result<(), ExecuteError> {
+        let settled = self.settle().await;
         // A held baton names an open transaction: closing its stream rolls it back at once.
         let baton = match &mut *self.shared.state() {
             State::Idle { baton } => baton.take(),
-            State::Streaming | State::Ended(_) => None,
+            State::Streaming | State::Owed { .. } | State::Ended(_) => None,
         };
         if let Some(baton) = baton {
             let close = [json!({"type": "close"})];
@@ -723,7 +1082,7 @@ impl Driver for LibsqlDriver {
             let _ = tokio::time::timeout(CLOSE_BOUND, call).await;
         }
         self.shared.end(End::Closed);
-        Ok(())
+        settled
     }
 
     async fn schemas(&mut self) -> Result<Vec<SchemaInfo>, IntrospectError> {

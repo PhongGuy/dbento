@@ -45,6 +45,9 @@ fn hrana(
             .map(|r| match r["type"].as_str() {
                 Some("execute") => json!({"type": "error", "error":
                     {"message": "table sqlite_master may not be modified", "code": "SQLITE_UNKNOWN"}}),
+                Some("describe") if r["sql"].as_str().unwrap_or("").contains("/*unknown*/") => {
+                    json!({"type": "error", "error": {"message": "cannot describe", "code": "SQLITE_UNKNOWN"}})
+                }
                 Some("describe") => {
                     let write = r["sql"].as_str().unwrap_or("").starts_with("INSERT");
                     json!({"type": "ok", "response": {"type": "describe", "result":
@@ -449,5 +452,158 @@ async fn a_socket_failure_on_an_autocommit_write_says_it_may_have_committed() {
         matches!(&read_only, Err(ExecuteError::Database { message, .. })
             if !message.contains("committed")),
         "a read claims nothing: {read_only:?}"
+    );
+}
+
+use crate::OnTruncate;
+use crate::libsql::fake::paced;
+
+/// `hrana`, except that the first cursor reply is `first`, written in parts.
+fn hrana_paced(first: Parts) -> impl Fn(&str, &Value) -> Parts + Send + Sync + 'static {
+    let first = Mutex::new(Some(first));
+    let rest = hrana(Vec::new(), Vec::new());
+    move |path, body| {
+        if path.ends_with("/v3/cursor")
+            && let Some(parts) = first.lock().unwrap().take()
+        {
+            return parts;
+        }
+        rest(path, body)
+    }
+}
+
+async fn timed_session(server: &Routed, timeout: Duration) -> Session {
+    let ws = workspace(&server.url);
+    let o = SessionOptions {
+        statement_timeout: Some(timeout),
+        ..SessionOptions::default()
+    };
+    connect(&ws, ws.declared("t").unwrap(), Some(Secret::new("tok")), o)
+        .await
+        .unwrap()
+}
+
+fn limited(rows: u64, on: OnTruncate) -> Limits {
+    Limits {
+        max_rows: Some(rows),
+        on_truncate: on,
+        ..Limits::default()
+    }
+}
+
+#[tokio::test]
+async fn the_timeout_counts_server_waits_across_reads() {
+    let head = head("c1");
+    let mut lines = vec![head.as_str(), BEGIN];
+    lines.extend([ROW; 8]);
+    lines.push(END);
+    let server = routed(hrana_paced(paced(&lines, Duration::from_millis(300)))).await;
+    let mut s = timed_session(&server, Duration::from_secs(1)).await;
+    let started = Instant::now();
+    let (rows, end) = read(&mut s, "SELECT x FROM t").await;
+    // Each wait is under a second, so only a budget across the reads can fire.
+    assert!(matches!(end, Err(ExecuteError::Timeout)), "{end:?}");
+    assert!(
+        rows <= 4 && started.elapsed() < Duration::from_secs(2),
+        "{rows} rows, {:?}",
+        started.elapsed()
+    );
+    let (rows, end) = read(&mut s, "SELECT x FROM t").await;
+    assert_eq!(
+        (rows, end.is_ok()),
+        (1, true),
+        "a read outside a transaction keeps the session"
+    );
+}
+
+#[tokio::test]
+async fn time_parked_or_held_by_the_caller_does_not_count() {
+    let three = chunked(&[head("c1").as_str(), BEGIN, ROW, ROW, ROW, END], true);
+    let server = routed(hrana(vec![three], Vec::new())).await;
+    let mut s = timed_session(&server, Duration::from_secs(1)).await;
+    let mut script = s.script("SELECT x FROM t");
+    let p = script.next().await.unwrap().unwrap();
+    let mut stream = p.execute(limited(1, OnTruncate::Park)).await.unwrap();
+    let mut rows = 0;
+    while let Some(b) = stream.next_batch().await.unwrap() {
+        rows += b.len();
+    }
+    assert_eq!(rows, 1);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    stream.extend(None).await.unwrap();
+    while let Some(b) = stream.next_batch().await.unwrap() {
+        rows += b.len();
+    }
+    assert_eq!(
+        rows, 3,
+        "the parked second and a half was not the statement's time"
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_class_drains_to_its_end_under_drain() {
+    let three = chunked(&[head("c1").as_str(), BEGIN, ROW, ROW, ROW, END], true);
+    let server = routed(hrana(vec![three], Vec::new())).await;
+    let mut s = session(&server).await;
+    let mut script = s.script("/*unknown*/ SELECT x FROM t");
+    let p = script.next().await.unwrap().unwrap();
+    assert_eq!(p.classification().writes, Writes::Unknown);
+    let mut stream = p.execute(limited(1, OnTruncate::Drain)).await.unwrap();
+    let mut rows = 0;
+    while let Some(b) = stream.next_batch().await.unwrap() {
+        rows += b.len();
+    }
+    assert_eq!(rows, 1);
+    assert!(stream.outcome().unwrap().truncated);
+    let checks = sent(&server, "get_autocommit");
+    assert!(
+        checks.iter().any(|b| b["baton"] == "c1"),
+        "drained to its end and checked: {checks:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_call_dropped_during_the_check_ends_the_session_and_closed_resolves() {
+    let inner = hrana(Vec::new(), Vec::new());
+    // The check answers too late for its caller.
+    let server = routed(move |path: &str, body: &Value| {
+        let mut parts = inner(path, body);
+        if body["requests"][0]["type"] == "get_autocommit" {
+            parts.insert(0, (Duration::from_secs(5), Vec::new()));
+        }
+        parts
+    })
+    .await;
+    let mut s = session(&server).await;
+    {
+        let mut script = s.script("SELECT x FROM t");
+        let p = script.next().await.unwrap().unwrap();
+        let mut stream = p.execute(Limits::default()).await.unwrap();
+        let drained = tokio::time::timeout(Duration::from_millis(300), async {
+            while stream.next_batch().await.unwrap().is_some() {}
+        })
+        .await;
+        assert!(drained.is_err(), "the check is still waiting");
+    }
+    tokio::time::timeout(Duration::from_secs(1), s.closed())
+        .await
+        .expect("closed() resolves");
+    let (_, next) = read(&mut s, "SELECT 1").await;
+    assert!(ended_with(&next, STATE_UNREAD), "{next:?}");
+}
+
+#[tokio::test]
+async fn a_body_left_open_after_its_last_entry_does_not_hold_the_statement() {
+    let mut open = at_once(chunked(&[head("c1").as_str(), BEGIN, ROW, END], false));
+    open.push((Duration::from_secs(60), b"0\r\n\r\n".to_vec()));
+    let server = routed(hrana_paced(open)).await;
+    let mut s = session(&server).await;
+    let started = Instant::now();
+    let (rows, end) = read(&mut s, "SELECT x FROM t").await;
+    assert_eq!((rows, end.is_ok()), (1, true), "{end:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
     );
 }
