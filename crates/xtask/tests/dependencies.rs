@@ -196,6 +196,44 @@ fn the_aws_crates_resolve_once_at_their_pins() {
     );
 }
 
+#[test]
+fn the_libsql_client_crates_resolve_once_at_their_pins_and_no_libsql_crate_does() {
+    let packages = packages();
+    for (name, want) in [
+        ("hyper", "hyper v1.12.0"),
+        ("hyper-util", "hyper-util v0.1.21"),
+        ("http-body-util", "http-body-util v0.1.5"),
+        ("tokio-rustls", "tokio-rustls v0.26.6"),
+        ("ring", "ring v0.17.14"),
+    ] {
+        assert_eq!(named(&packages, name), [want], "{name}");
+    }
+    // The official clients would pull a second rustls and hide describe; reqwest is banned.
+    // Names match exactly or by a dash prefix, so rusqlite's libsqlite3-sys stays allowed.
+    let banned_name = |name: &str| {
+        name == "libsql"
+            || name.starts_with("libsql-")
+            || name.starts_with("libsql_")
+            || name == "turso"
+            || name.starts_with("turso-")
+            || name.starts_with("turso_")
+            || name == "reqwest"
+    };
+    let banned: Vec<&String> = packages
+        .iter()
+        .filter(|p| banned_name(p.split(' ').next().unwrap_or_default()))
+        .collect();
+    assert!(banned.is_empty(), "{banned:?}");
+    assert!(
+        !banned_name("libsqlite3-sys"),
+        "the bundled SQLite of rusqlite is not a libsql crate"
+    );
+    assert!(
+        !named(&packages, "libsqlite3-sys").is_empty(),
+        "the exclusion is exercised against a crate the lock really holds"
+    );
+}
+
 // The pilot is a separate workspace that the root patch does not reach, so it must
 // repeat every vendored crate's patch or it silently builds the unpatched release.
 #[test]

@@ -15,7 +15,7 @@ name = "dbento-app"
 path = "src/main.rs"
 
 [features]
-default = ["duckdb", "mongodb", "surrealdb", "redis", "dynamodb", "s3"]
+default = ["duckdb", "mongodb", "surrealdb", "redis", "dynamodb", "s3", "libsql"]
 # Forwarded so a default edge to core cannot switch DuckDB on through feature unification.
 duckdb = ["dbento-core/duckdb"]
 # Forwarded so a default edge to core cannot switch MongoDB on through feature unification.
@@ -28,6 +28,8 @@ redis = ["dbento-core/redis"]
 dynamodb = ["dbento-core/dynamodb"]
 # Forwarded so a default edge to core cannot switch S3 on through feature unification.
 s3 = ["dbento-core/s3"]
+# Forwarded so a default edge to core cannot switch libSQL on through feature unification.
+libsql = ["dbento-core/libsql"]
 # A self-driving bench window run by `cargo xtask app-bench`; off in a normal build.
 bench = ["dep:dbento-bench"]
 

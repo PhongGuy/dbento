@@ -17,7 +17,7 @@ name = "dbento"
 path = "src/main.rs"
 
 [features]
-default = ["duckdb", "mongodb", "surrealdb", "redis", "dynamodb", "s3", "team"]
+default = ["duckdb", "mongodb", "surrealdb", "redis", "dynamodb", "s3", "libsql", "team"]
 # Forwarded so a default edge to core cannot switch DuckDB on through feature unification.
 duckdb = ["dbento-core/duckdb", "dbento-mcp/duckdb"]
 # Forwarded so a default edge to core cannot switch MongoDB on through feature unification.
@@ -30,6 +30,8 @@ redis = ["dbento-core/redis", "dbento-mcp/redis"]
 dynamodb = ["dbento-core/dynamodb", "dbento-mcp/dynamodb"]
 # Forwarded so a default edge to core cannot switch S3 on through feature unification.
 s3 = ["dbento-core/s3", "dbento-mcp/s3"]
+# Forwarded so a default edge to core cannot switch libSQL on through feature unification.
+libsql = ["dbento-core/libsql", "dbento-mcp/libsql"]
 # `dbento team`: sync a workspace folder with a Potluck team server.
 team = ["dbento-core/team", "dbento-core/watch"]
 
