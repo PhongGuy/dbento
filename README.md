@@ -135,7 +135,7 @@ engine = "sqlite"
 path = "data/app.db"
 ```
 
-The NoSQL stores and S3 take their own keys:
+The NoSQL stores, libSQL and S3 take their own keys:
 
 ```toml
 [connections.docs]
