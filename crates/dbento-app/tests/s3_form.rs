@@ -203,6 +203,7 @@ fn every_descriptor_flag_is_one_the_form_saves() {
         Engine::Redis,
         Engine::Dynamodb,
         Engine::S3,
+        Engine::Libsql,
     ];
     for engine in engines {
         let form = dbento_core::connection_form(engine);

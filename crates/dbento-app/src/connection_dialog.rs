@@ -57,6 +57,8 @@ pub enum Field {
     Port,
     /// The MongoDB connection string.
     Uri,
+    /// The libsql server's URL.
+    Url,
     /// The SurrealDB namespace.
     Namespace,
     /// The Postgres database.
@@ -124,6 +126,7 @@ pub fn placeholder(field: Field) -> Option<&'static str> {
         Field::KeyPassphrase => Some("only for an encrypted key"),
         Field::ReadOnlyUser => Some("e.g. dbento_reader"),
         Field::Uri => Some("e.g. mongodb://user@host:27017/database"),
+        Field::Url => Some("e.g. libsql://<database>-<org>.turso.io"),
         Field::Namespace => Some("e.g. app"),
         Field::AuthLevel => Some("root, namespace or database"),
         Field::Region => Some("e.g. eu-west-1"),
@@ -252,6 +255,7 @@ pub struct ConnectionForm {
     host: Entity<InputState>,
     port: Entity<InputState>,
     uri: Entity<InputState>,
+    url: Entity<InputState>,
     namespace: Entity<InputState>,
     database: Entity<InputState>,
     user: Entity<InputState>,
@@ -352,6 +356,7 @@ impl ConnectionForm {
         let host = text(Field::Host, &shown.host);
         let port = text(Field::Port, &shown.port);
         let uri = text(Field::Uri, &shown.uri);
+        let url = text(Field::Url, &shown.url);
         let namespace = text(Field::Namespace, &shown.namespace);
         let database = text(Field::Database, &shown.database);
         let user = text(Field::User, &shown.user);
@@ -393,6 +398,7 @@ impl ConnectionForm {
             &host,
             &port,
             &uri,
+            &url,
             &namespace,
             &user,
             &password,
@@ -447,6 +453,7 @@ impl ConnectionForm {
             host,
             port,
             uri,
+            url,
             namespace,
             database,
             user,
@@ -578,6 +585,7 @@ impl ConnectionForm {
             (Field::Host, was.host, now.host),
             (Field::Port, was.port, now.port),
             (Field::Uri, was.uri, now.uri),
+            (Field::Url, was.url, now.url),
             (Field::Namespace, was.namespace, now.namespace),
             (Field::Database, was.database, now.database),
             (Field::User, was.user, now.user),
@@ -718,6 +726,7 @@ impl ConnectionForm {
             Field::Host => &self.host,
             Field::Port => &self.port,
             Field::Uri => &self.uri,
+            Field::Url => &self.url,
             Field::Namespace => &self.namespace,
             Field::Database => &self.database,
             Field::User => &self.user,
@@ -1140,6 +1149,8 @@ impl ConnectionForm {
                         Field::Path => (&shown.path, &mut spec.path),
                         Field::Host => (&shown.host, &mut spec.host),
                         Field::Uri => (&shown.uri, &mut spec.uri),
+                        Field::Url => (&shown.url, &mut spec.url),
+                        Field::TlsCa => (&shown.tls_ca, &mut spec.tls_ca),
                         Field::Namespace => (&shown.namespace, &mut spec.namespace),
                         Field::Database => (&shown.database, &mut spec.database),
                         Field::User => (&shown.user, &mut spec.user),
@@ -1153,7 +1164,6 @@ impl ConnectionForm {
                         | Field::Port
                         | Field::Password
                         | Field::EnvVar
-                        | Field::TlsCa
                         | Field::TlsCert
                         | Field::TlsKey
                         | Field::KeyPassphrase
@@ -1803,6 +1813,7 @@ impl ConnectionForm {
                 (FieldKind::Path, Some((field, id))) => {
                     let prompt = match self.engine {
                         Engine::Duckdb => "Choose DuckDB file",
+                        Engine::Libsql => "Choose CA certificate",
                         Engine::Postgres
                         | Engine::Sqlite
                         | Engine::Mysql
@@ -1811,8 +1822,7 @@ impl ConnectionForm {
                         | Engine::Surrealdb
                         | Engine::Redis
                         | Engine::Dynamodb
-                        | Engine::S3
-                        | Engine::Libsql => "Choose SQLite file",
+                        | Engine::S3 => "Choose SQLite file",
                     };
                     rows.push(self.file_row(f.label, id, field, prompt, cx));
                 }
@@ -2148,6 +2158,7 @@ impl Render for ConnectionForm {
             "Redis",
             "DynamoDB",
             "S3",
+            "libSQL",
         ];
         let cards = ENGINES.iter().zip(labels).map(|(&engine, label)| ui::Card {
             icon: engine_icon(engine),
@@ -2350,6 +2361,7 @@ struct Shown {
     host: String,
     port: String,
     uri: String,
+    url: String,
     namespace: String,
     database: String,
     user: String,
@@ -2383,6 +2395,7 @@ impl Shown {
             Field::Host => &self.host,
             Field::Port => &self.port,
             Field::Uri => &self.uri,
+            Field::Url => &self.url,
             Field::Namespace => &self.namespace,
             Field::Database => &self.database,
             Field::User => &self.user,
@@ -2429,6 +2442,7 @@ impl Shown {
             host: text(&spec.host),
             port: spec.port.map(|p| p.to_string()).unwrap_or_default(),
             uri: text(&spec.uri),
+            url: text(&spec.url),
             namespace: text(&spec.namespace),
             database: text(&spec.database),
             user: text(&spec.user),
@@ -2503,7 +2517,7 @@ fn engine_columns(window: &Window, cx: &App) -> usize {
 }
 
 /// The engines of `conn-engine`, in option order.
-const ENGINES: [Engine; 10] = [
+const ENGINES: [Engine; 11] = [
     Engine::Postgres,
     Engine::Sqlite,
     Engine::Mysql,
@@ -2514,6 +2528,7 @@ const ENGINES: [Engine; 10] = [
     Engine::Redis,
     Engine::Dynamodb,
     Engine::S3,
+    Engine::Libsql,
 ];
 
 /// Checkbox state per flag key.
@@ -2569,6 +2584,8 @@ fn field_of(key: &str) -> Option<(Field, &'static str)> {
         "host" => (Field::Host, "conn-host"),
         "port" => (Field::Port, "conn-port"),
         "uri" => (Field::Uri, "conn-uri"),
+        "url" => (Field::Url, "conn-url"),
+        "tls_ca" => (Field::TlsCa, "conn-tls-ca"),
         "namespace" => (Field::Namespace, "conn-namespace"),
         "database" => (Field::Database, "conn-database"),
         "user" => (Field::User, "conn-user"),
@@ -2615,6 +2632,7 @@ fn clear_other_engine(spec: &mut ConnectionSpec) {
         ("path", &mut spec.path),
         ("host", &mut spec.host),
         ("uri", &mut spec.uri),
+        ("url", &mut spec.url),
         ("namespace", &mut spec.namespace),
         ("database", &mut spec.database),
         ("user", &mut spec.user),
@@ -2648,9 +2666,13 @@ fn clear_other_engine(spec: &mut ConnectionSpec) {
     if !has("secret") {
         spec.secret = None;
     }
+    // libSQL lists its CA as a plain path key, so it outlives the TLS kind's clearing.
     if !has("tls") {
         spec.tls = None;
-        (spec.tls_ca, spec.tls_cert, spec.tls_key) = (None, None, None);
+        (spec.tls_cert, spec.tls_key) = (None, None);
+        if !has("tls_ca") {
+            spec.tls_ca = None;
+        }
     }
     if !client_cert(spec.engine) {
         (spec.tls_cert, spec.tls_key) = (None, None);
