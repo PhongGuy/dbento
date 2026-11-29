@@ -168,9 +168,9 @@ async fn a_dynamodb_connection_made_in_the_dialog_connects_and_saves() {
     fill(&pilot, "conn-region", db.region()).await;
     fill(&pilot, "conn-endpoint", db.endpoint()).await;
     fill(&pilot, "conn-access-key-id", DY_ACCESS_KEY).await;
-    option(&pilot, "Environment variable").await;
-    // The engine grid pushes the variable's field and the box under the body's fold, where a
-    // click at its centre is clipped; wheel the body down and use them only once in view.
+    // The engine grid pushes the secret choice, the variable's field and the box under the
+    // body's fold, where a click at their centre is clipped; wheel the body down first and
+    // tick the box only once it lies wholly in view.
     let tree = pilot.ok("tree", json!({})).await;
     let body = bounds(&tree, "conn-body");
     pilot
@@ -179,7 +179,11 @@ async fn a_dynamodb_connection_made_in_the_dialog_connects_and_saves() {
             json!({ "target": { "x": body.x + body.w / 2.0, "y": body.y + body.h / 2.0 }, "notches": 20, "settle_ms": 300 }),
         )
         .await;
-    let tree = pilot.ok("tree", json!({})).await;
+    option(&pilot, "Environment variable").await;
+    let tree = until(&pilot, "the variable's field", |t| {
+        find_node(t, "conn-env").is_some()
+    })
+    .await;
     let (body, boxed) = (
         bounds(&tree, "conn-body"),
         bounds(&tree, "conn-consistent-read"),
