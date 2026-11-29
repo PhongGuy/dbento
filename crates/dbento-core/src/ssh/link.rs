@@ -149,6 +149,7 @@ impl SshLink {
             password: secrets.password_for(resolved),
             withheld: secrets.withheld_from(resolved),
             passphrase: secrets.key_passphrase.as_ref(),
+            hop_passphrase: None,
             hop: None,
         };
         let prev = link.hops.last().zip(via.last().map(String::as_str));
@@ -197,6 +198,7 @@ impl SshLink {
                 password: None,
                 withheld: None,
                 passphrase: secrets.key_passphrase.as_ref(),
+                hop_passphrase: None,
                 hop: end.hop,
             };
             let prev = link.hops.last().zip(via.last().map(String::as_str));

@@ -133,6 +133,11 @@ async fn settles(what: &str, mut done: impl AsyncFnMut() -> bool) {
     }
 }
 
+/// Every `flag` in `message` is the jump-host form `flag --jump 1`.
+fn only_jump_forms(message: &str, flag: &str) -> bool {
+    message.matches(flag).count() == message.matches(&format!("{flag} --jump 1")).count()
+}
+
 #[tokio::test]
 async fn two_trusted_hops_carry_bytes_to_the_database() {
     let c = chain(TARGET, "").await;
@@ -292,16 +297,23 @@ async fn the_final_password_is_never_offered_to_a_jump_host() {
                 c.hop_login(SSH_USER)
             );
             assert!(message.contains(&who), "names the hop: {message}");
+            let missing = format!("password: not stored for {}", c.hop_login(SSH_USER));
             assert!(
-                !message.contains("password:"),
-                "no password step on a hop: {message}"
+                message.contains(&missing),
+                "the hop's own slot is empty: {message}"
             );
-            for flag in ["--ssh-password", "--ssh-key-passphrase"] {
-                assert!(
-                    !message.contains(flag),
-                    "never points at the target's secrets: {message}"
-                );
-            }
+            assert!(
+                message.contains("`dbento secret set --ssh-password --jump 1 pg`"),
+                "points at the hop's slot: {message}"
+            );
+            assert!(
+                only_jump_forms(&message, "--ssh-password"),
+                "never the target's flag: {message}"
+            );
+            assert!(
+                !message.contains("--ssh-key-passphrase"),
+                "no key, no passphrase hint: {message}"
+            );
             assert!(
                 message.contains("ssh-agent"),
                 "points at the agent: {message}"
@@ -317,7 +329,7 @@ async fn the_final_password_is_never_offered_to_a_jump_host() {
 }
 
 #[tokio::test]
-async fn the_stored_passphrase_opens_a_hop_key_and_a_wrong_one_names_no_secret_flag() {
+async fn the_shared_passphrase_opens_a_hop_key_and_a_wrong_one_points_at_the_hops_slot() {
     let c = chain(TARGET, "").await;
     c.trust(&[c.bastion_line(), c.inner_line()]);
     let r = c.resolved(vec![
@@ -333,10 +345,14 @@ async fn the_stored_passphrase_opens_a_hop_key_and_a_wrong_one_names_no_secret_f
                 message.contains("(jump host 1 of 1)"),
                 "names the hop: {message}"
             );
+            assert!(
+                message.contains("`dbento secret set --ssh-key-passphrase --jump 1 pg`"),
+                "points at the hop's passphrase slot: {message}"
+            );
             for flag in ["--ssh-password", "--ssh-key-passphrase"] {
                 assert!(
-                    !message.contains(flag),
-                    "never points at the target's secrets: {message}"
+                    only_jump_forms(&message, flag),
+                    "never the target's {flag}: {message}"
                 );
             }
         }
