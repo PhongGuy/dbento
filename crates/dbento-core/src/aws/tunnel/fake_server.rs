@@ -11,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 
-use super::DialFn;
+use super::{AliveFn, DialFn};
 use crate::ConnectError;
 use crate::ssh::stream::{DbStream, DialError};
 
@@ -180,6 +180,17 @@ pub(crate) fn ca_roots(tls: &NamedTls) -> Vec<CertificateDer<'static>> {
     CertificateDer::pem_slice_iter(tls.ca_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .unwrap()
+}
+
+/// A link that never closes.
+pub(crate) fn up() -> AliveFn {
+    Arc::new(|| true)
+}
+
+/// A link that is open while `flag` is set.
+pub(crate) fn alive(flag: &Arc<AtomicBool>) -> AliveFn {
+    let flag = Arc::clone(flag);
+    Arc::new(move || flag.load(Ordering::SeqCst))
 }
 
 /// The refusal an SSH server gives for `host:port`, worded as `SshLink::channel` words it.

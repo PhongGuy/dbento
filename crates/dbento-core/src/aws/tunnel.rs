@@ -28,6 +28,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::pki_types::CertificateDer;
 
+use crate::ConnectError;
 use crate::ssh::stream::{DbStream, DialError};
 
 type BoxError = Box<dyn StdError + Send + Sync>;
@@ -35,6 +36,32 @@ type BoxError = Box<dyn StdError + Send + Sync>;
 /// Opens a stream to `(host, port)`, the name resolved wherever the dialler sends it.
 pub(crate) type DialFn =
     Arc<dyn Fn(String, u16) -> BoxFuture<'static, Result<DbStream, DialError>> + Send + Sync>;
+
+/// Whether the SSH link is still open.
+pub(crate) type AliveFn = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// The link is closed. Its text names the route.
+#[derive(Debug, thiserror::Error)]
+#[error("the SSH tunnel closed ({})", ended_by(.route))]
+pub(crate) struct TunnelDown {
+    pub(crate) route: Vec<String>,
+}
+
+fn ended_by(route: &[String]) -> String {
+    if route.is_empty() {
+        "the SSH server ended the connection".to_owned()
+    } else {
+        format!(
+            "the SSH server or a jump host on the route via {} ended the connection",
+            route.join(", ")
+        )
+    }
+}
+
+/// The SSH server refused one channel while the link stayed up.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct TunnelRefused(pub(crate) ConnectError);
 
 type Hyper = Client<Bounded<HttpsConnector<Channels>>, SdkBody>;
 
@@ -48,18 +75,27 @@ const POOL_IDLE: Duration = Duration::from_secs(30);
 static NATIVE_ROOTS: LazyLock<Vec<CertificateDer<'static>>> =
     LazyLock::new(|| rustls_native_certs::load_native_certs().certs);
 
-/// The client for tests: `dial` stands in for the link, `extra_roots` adds a test CA.
+/// The client for tests: `dial` and `alive` stand in for the link, `extra_roots` adds a test CA.
 #[cfg(test)]
 pub(crate) fn tunnelled_client_with(
     dial: DialFn,
+    alive: AliveFn,
     extra_roots: Vec<CertificateDer<'static>>,
 ) -> SharedHttpClient {
-    build(dial, extra_roots)
+    build(
+        dial,
+        Link {
+            alive,
+            route: Vec::new(),
+        },
+        extra_roots,
+    )
 }
 
-fn build(dial: DialFn, extra_roots: Vec<CertificateDer<'static>>) -> SharedHttpClient {
+fn build(dial: DialFn, link: Link, extra_roots: Vec<CertificateDer<'static>>) -> SharedHttpClient {
     SharedHttpClient::new(TunnelClient {
         dial,
+        link,
         tls: Arc::new(tls_config(extra_roots)),
         connectors: Mutex::new(HashMap::new()),
     })
@@ -105,6 +141,7 @@ fn tls_config(extra_roots: Vec<CertificateDer<'static>>) -> rustls::ClientConfig
 /// share one pool of channels.
 struct TunnelClient {
     dial: DialFn,
+    link: Link,
     tls: Arc<rustls::ClientConfig>,
     connectors: Mutex<HashMap<Timeouts, SharedHttpConnector>>,
 }
@@ -135,6 +172,7 @@ impl HttpClient for TunnelClient {
                     .enable_http1()
                     .wrap_connector(Channels {
                         dial: Arc::clone(&self.dial),
+                        link: self.link.clone(),
                     });
                 let client = Client::builder(TokioExecutor::new())
                     .pool_idle_timeout(POOL_IDLE)
@@ -145,6 +183,7 @@ impl HttpClient for TunnelClient {
                     });
                 SharedHttpConnector::new(TunnelConnector {
                     client,
+                    link: self.link.clone(),
                     read_timeout: key.1,
                 })
             })
@@ -154,6 +193,7 @@ impl HttpClient for TunnelClient {
 
 struct TunnelConnector {
     client: Hyper,
+    link: Link,
     read_timeout: Option<Duration>,
 }
 
@@ -165,42 +205,85 @@ impl fmt::Debug for TunnelConnector {
 
 impl HttpConnector for TunnelConnector {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        // A closed link fails at once, before a pooled channel or a dial is tried.
+        if let Some(down) = self.link.down() {
+            return HttpConnectorFuture::ready(Err(down));
+        }
         let request = match request.try_into_http1x() {
             Ok(request) => request,
             Err(e) => return HttpConnectorFuture::ready(Err(ConnectorError::user(e.into()))),
         };
         let sent = self.client.request(request);
+        let link = self.link.clone();
         let read_timeout = self.read_timeout;
         HttpConnectorFuture::new(async move {
             // The read timeout bounds the whole exchange, as smithy's own client does.
             let response = match read_timeout {
                 Some(limit) => match tokio::time::timeout(limit, sent).await {
                     Ok(result) => result,
-                    Err(elapsed) => return Err(ConnectorError::timeout(elapsed.into())),
+                    Err(elapsed) => {
+                        return Err(link
+                            .down()
+                            .unwrap_or_else(|| ConnectorError::timeout(elapsed.into())));
+                    }
                 },
                 None => sent.await,
             };
             match response {
                 Ok(response) => HttpResponse::try_from(response.map(SdkBody::from_body_1_x))
                     .map_err(|e| ConnectorError::other(e.into(), None)),
-                Err(e) if in_chain::<ConnectTimedOut>(&e) => {
-                    Err(ConnectorError::timeout(Box::new(e)))
-                }
-                Err(e) => Err(ConnectorError::io(Box::new(e))),
+                Err(e) => Err(link.classify(e)),
             }
         })
     }
 }
 
-/// Whether `error` or anything in its source chain is a `T`.
-fn in_chain<T: StdError + 'static>(error: &(dyn StdError + 'static)) -> bool {
-    std::iter::successors(Some(error), |&e| e.source()).any(|e| e.is::<T>())
+/// What the connector knows of the SSH link: whether it is open, and the route to name if not.
+#[derive(Clone)]
+struct Link {
+    alive: AliveFn,
+    route: Vec<String>,
 }
 
-/// The connector's own streams: each is whatever `dial` opens to the URI's host and port.
+impl Link {
+    /// The error for a closed link, which the SDK never retries; `None` while the link is open.
+    fn down(&self) -> Option<ConnectorError> {
+        (!(self.alive)()).then(|| ConnectorError::other(Box::new(self.tunnel_down()), None))
+    }
+
+    fn tunnel_down(&self) -> TunnelDown {
+        TunnelDown {
+            route: self.route.clone(),
+        }
+    }
+
+    /// Link state decides first, so a refusal or a dropped channel from a link that just died
+    /// reads as the tunnel closing. With the link up, hyper's error stays the source, keeping a
+    /// `TunnelRefused` in the chain while the SDK retries it as an io error.
+    fn classify(&self, e: hyper_util::client::legacy::Error) -> ConnectorError {
+        if let Some(down) = self.down() {
+            down
+        } else if in_chain::<ConnectTimedOut>(&e).is_some() {
+            ConnectorError::timeout(Box::new(e))
+        } else {
+            ConnectorError::io(Box::new(e))
+        }
+    }
+}
+
+/// The first `T` along `error`'s source chain, `error` itself included.
+pub(crate) fn in_chain<'a, T: StdError + 'static>(
+    error: &'a (dyn StdError + 'static),
+) -> Option<&'a T> {
+    std::iter::successors(Some(error), |&e| e.source()).find_map(|e| e.downcast_ref::<T>())
+}
+
+/// The connector's own streams: each is whatever `dial` opens to the URI's host and port, or
+/// nothing at all once the link has closed.
 #[derive(Clone)]
 struct Channels {
     dial: DialFn,
+    link: Link,
 }
 
 impl tower_service::Service<Uri> for Channels {
@@ -220,7 +303,11 @@ impl tower_service::Service<Uri> for Channels {
         let https = uri.scheme_str() == Some("https");
         let port = uri.port_u16().unwrap_or(if https { 443 } else { 80 });
         let dial = Arc::clone(&self.dial);
+        let link = self.link.clone();
         Box::pin(async move {
+            if !(link.alive)() {
+                return Err(BoxError::from(link.tunnel_down()));
+            }
             let Some(host) = host else {
                 return Err(
                     io::Error::new(io::ErrorKind::InvalidInput, "the URI has no host").into(),
@@ -229,7 +316,7 @@ impl tower_service::Service<Uri> for Channels {
             match dial(host, port).await {
                 Ok(stream) => Ok(TokioIo::new(stream)),
                 Err(DialError::Io(e)) => Err(e.into()),
-                Err(DialError::Ssh(e)) => Err(io::Error::other(e.to_string()).into()),
+                Err(DialError::Ssh(e)) => Err(BoxError::from(TunnelRefused(e))),
             }
         })
     }

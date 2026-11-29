@@ -8,16 +8,17 @@ use aws_smithy_types::body::SdkBody;
 use aws_smithy_types::byte_stream::ByteStream;
 use dbento_testkit::named_tls;
 use rustls::pki_types::CertificateDer;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::net::TcpListener;
 
-use super::fake_server::{Dials, FakeServer, ca_roots};
+use super::fake_server::{Dials, FakeServer, alive, ca_roots, up};
 use super::*;
 
 const NAME: &str = "dynamodb.test.invalid";
 
 /// The client under test; every test builds it here so the seam's arguments live in one place.
 fn client(dials: &Dials, port: u16, roots: Vec<CertificateDer<'static>>) -> SharedHttpClient {
-    tunnelled_client_with(dials.to(port), roots)
+    tunnelled_client_with(dials.to(port), up(), roots)
 }
 
 async fn send_with(
@@ -139,7 +140,7 @@ async fn connectors_with_the_same_settings_share_one_pool() {
 #[tokio::test]
 async fn a_dial_that_never_finishes_is_a_connect_timeout() {
     let pending: DialFn = Arc::new(|_, _| Box::pin(std::future::pending()));
-    let http = tunnelled_client_with(pending, Vec::new());
+    let http = tunnelled_client_with(pending, up(), Vec::new());
     let settings = HttpConnectorSettings::builder()
         .connect_timeout(Duration::from_millis(300))
         .build();
@@ -167,4 +168,79 @@ async fn a_server_that_never_answers_is_a_read_timeout() {
         .unwrap_err();
     assert!(e.is_timeout(), "{e:?}");
     held.abort();
+}
+
+#[tokio::test]
+async fn a_refused_channel_with_the_link_up_is_a_retryable_refusal() {
+    let dials = Dials::default();
+    dials.refuse.store(true, Ordering::SeqCst);
+    let http = client(&dials, 1, Vec::new());
+    let e = send(&http, &format!("https://{NAME}/")).await.unwrap_err();
+    assert!(e.is_io(), "an io error is retried by the SDK: {e:?}");
+    let refused = in_chain::<TunnelRefused>(&e).expect("the refusal rides the chain");
+    assert!(
+        refused
+            .to_string()
+            .contains(&format!("would not open a channel to {NAME}:443")),
+        "{refused}"
+    );
+    assert!(in_chain::<TunnelDown>(&e).is_none());
+}
+
+#[tokio::test]
+async fn with_the_link_down_nothing_is_dialled_and_nothing_retries() {
+    let dials = Dials::default();
+    let flag = Arc::new(AtomicBool::new(false));
+    let http = tunnelled_client_with(dials.to(1), alive(&flag), Vec::new());
+    let e = send(&http, "http://127.0.0.1:8000/").await.unwrap_err();
+    assert!(!e.is_io() && !e.is_timeout() && e.is_other(), "{e:?}");
+    let down = in_chain::<TunnelDown>(&e).expect("TunnelDown");
+    assert_eq!(
+        down.to_string(),
+        "the SSH tunnel closed (the SSH server ended the connection)"
+    );
+    assert!(dials.dialled().is_empty());
+}
+
+#[tokio::test]
+async fn a_refusal_from_a_link_that_just_died_is_tunnel_down() {
+    let flag = Arc::new(AtomicBool::new(true));
+    let dying = Arc::clone(&flag);
+    let dial: DialFn = Arc::new(move |host: String, port: u16| {
+        dying.store(false, Ordering::SeqCst);
+        Box::pin(async move { Err(DialError::Ssh(fake_server::refusal(&host, port))) })
+    });
+    let http = tunnelled_client_with(dial, alive(&flag), Vec::new());
+    let e = send(&http, "http://127.0.0.1:8000/").await.unwrap_err();
+    assert!(e.is_other(), "{e:?}");
+    assert!(in_chain::<TunnelDown>(&e).is_some(), "{e:?}");
+}
+
+#[tokio::test]
+async fn a_link_that_dies_mid_request_is_tunnel_down_and_later_calls_fail_at_once() {
+    let flag = Arc::new(AtomicBool::new(true));
+    let server = FakeServer::start(None, true, Some((1, Arc::clone(&flag)))).await;
+    let dials = Dials::default();
+    let http = tunnelled_client_with(dials.to(server.port), alive(&flag), Vec::new());
+    body(send(&http, "http://127.0.0.1:8000/").await.unwrap()).await;
+    let e = send(&http, "http://127.0.0.1:8000/").await.unwrap_err();
+    assert!(
+        e.is_other() && in_chain::<TunnelDown>(&e).is_some(),
+        "{e:?}"
+    );
+    let again = send(&http, "http://127.0.0.1:8000/").await.unwrap_err();
+    assert!(in_chain::<TunnelDown>(&again).is_some(), "{again:?}");
+    assert_eq!(dials.dialled().len(), 1, "only the first request dialled");
+    assert_eq!(server.seen().len(), 2, "the third never reached the server");
+}
+
+#[test]
+fn tunnel_down_names_the_route() {
+    let down = TunnelDown {
+        route: vec!["ops@bastion:22".to_owned(), "admin@inner:2222".to_owned()],
+    };
+    assert_eq!(
+        down.to_string(),
+        "the SSH tunnel closed (the SSH server or a jump host on the route via ops@bastion:22, admin@inner:2222 ended the connection)"
+    );
 }
