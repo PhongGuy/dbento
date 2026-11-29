@@ -201,6 +201,11 @@ database secret, or read from `DBENTO_SSH_PASSWORD_<NAME>` and `DBENTO_SSH_KEY_P
 when the keychain has none (`<NAME>` is the connection name upper-cased, `-` written `_`). The stored SSH password is tied to the resolved `user@host:port`, so a
 changed SSH host, port or user does not reuse it.
 
+Each jump host has its own keychain entries for a password and a key passphrase, tied to the jump
+host's resolved `user@host:port` and sent only to that login, so a changed jump host login does not
+reuse the entry. A jump host's password has no environment variable. Its key passphrase falls back
+to `DBENTO_SSH_KEY_PASSPHRASE_<NAME>` when it has no entry of its own.
+
 The full MongoDB driver syntax check is not part of the format: Dbento runs it when it connects
 and when it saves a connection, so a malformed but secret-free uri fails that one connection only.
 
