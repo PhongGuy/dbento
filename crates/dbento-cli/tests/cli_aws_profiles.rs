@@ -91,7 +91,7 @@ async fn portal(bearer: &str) -> MockServer {
         .and(header("x-amz-sso_bearer_token", bearer))
         .respond_with(
             ResponseTemplate::new(200).set_body_json(json!({ "roleCredentials": {
-            "accessKeyId": "ASIASSO", "secretAccessKey": "ssosecret",
+            "accessKeyId": "ASIASSO", "secretAccessKey": "x",
             "sessionToken": "ssotoken", "expiration": millis } })),
         )
         .expect(1)
@@ -104,7 +104,7 @@ async fn portal(bearer: &str) -> MockServer {
 async fn a_profile_with_static_keys_supplies_the_keys_and_the_region() {
     let db = dynamo_db().await;
     let home = home(&format!(
-        "[profile base]\nregion = {}\naws_access_key_id = AKIDBASE\naws_secret_access_key = basesecret\n",
+        "[profile base]\nregion = {}\naws_access_key_id = AKIDBASE\naws_secret_access_key = x\n",
         db.region()
     ));
     let (code, out, err) = query(
@@ -120,7 +120,7 @@ async fn a_profile_with_static_keys_supplies_the_keys_and_the_region() {
 async fn a_role_profile_assumes_its_role_through_sts() {
     let db = dynamo_db().await;
     let home = home(&format!(
-        "[profile base]\naws_access_key_id = AKIDBASE\naws_secret_access_key = basesecret\n\
+        "[profile base]\naws_access_key_id = AKIDBASE\naws_secret_access_key = x\n\
          [profile role]\nregion = {r}\nrole_arn = arn:aws:iam::123456789012:role/dbento\n\
          source_profile = base\nrole_session_name = dbento-test\n",
         r = db.region()
@@ -152,7 +152,7 @@ async fn a_credential_process_runs_once_and_beats_the_environment_keys() {
     ));
     let env_keys = [
         ("AWS_ACCESS_KEY_ID".to_owned(), "AKIDENV".to_owned()),
-        ("AWS_SECRET_ACCESS_KEY".to_owned(), "envsecret".to_owned()),
+        ("AWS_SECRET_ACCESS_KEY".to_owned(), "x".to_owned()),
     ];
     let (code, out, err) = query(
         workspace(&db, "profile = \"proc\"").path(),
@@ -185,7 +185,7 @@ fn a_named_profile_never_falls_back_to_the_environment_keys() {
     )]);
     let env_keys = [
         ("AWS_ACCESS_KEY_ID".to_owned(), "AKIDENV".to_owned()),
-        ("AWS_SECRET_ACCESS_KEY".to_owned(), "envsecret".to_owned()),
+        ("AWS_SECRET_ACCESS_KEY".to_owned(), "x".to_owned()),
     ];
     let (code, _, err) = query(ws.path(), home.path(), &env_keys);
     assert_ne!(code, 0, "{err}");
@@ -283,7 +283,7 @@ fn with_nothing_configured_the_walk_names_every_step_it_tried() {
 async fn an_s3_connection_takes_a_profile_too() {
     let s3 = dbento_testkit::s3_moto().await;
     let home = home(&format!(
-        "[profile base]\nregion = {}\naws_access_key_id = AKIDBASE\naws_secret_access_key = basesecret\n",
+        "[profile base]\nregion = {}\naws_access_key_id = AKIDBASE\naws_secret_access_key = x\n",
         dbento_testkit::S3_REGION
     ));
     let toml = format!(

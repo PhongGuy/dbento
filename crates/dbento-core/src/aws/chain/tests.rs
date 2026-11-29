@@ -150,7 +150,7 @@ async fn a_hanging_step_times_out_under_the_one_bound_and_is_named() {
 async fn the_environment_step_takes_both_keys_or_stops_on_a_lone_key_id() {
     let both = env(&[
         ("AWS_ACCESS_KEY_ID", "AKIDENV"),
-        ("AWS_SECRET_ACCESS_KEY", "envsecret"),
+        ("AWS_SECRET_ACCESS_KEY", "x"),
         ("AWS_SESSION_TOKEN", "tok"),
     ]);
     let won = walk(vec![env_step(&both)], BOUND).await.unwrap();
@@ -211,7 +211,7 @@ async fn an_explicit_profile_loads_from_the_given_file_only() {
     let path = dir.path().join("config");
     std::fs::write(
         &path,
-        "[profile dev]\naws_access_key_id = AKIDDEV\naws_secret_access_key = devsecret\n",
+        "[profile dev]\naws_access_key_id = AKIDDEV\naws_secret_access_key = x\n",
     )
     .unwrap();
     let files = AwsFiles::Only(path);

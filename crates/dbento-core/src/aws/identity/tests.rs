@@ -34,14 +34,14 @@ fn config(text: &str) -> (tempfile::TempDir, AwsFiles) {
 #[test]
 fn a_key_plans_static_keys_a_profile_plans_it_and_neither_plans_the_chain() {
     let keyed = ws("access_key_id = \"AKIDFILE\"\n");
-    match auth_plan(keyed.declared("d").unwrap(), Some(&Secret::new("s3cret"))) {
+    match auth_plan(keyed.declared("d").unwrap(), Some(&Secret::new("x"))) {
         Ok(AwsAuth::Static(c)) => assert_eq!(
             (
                 c.access_key_id.as_str(),
                 c.secret_access_key.expose(),
                 c.session_token.is_none()
             ),
-            ("AKIDFILE", "s3cret", true)
+            ("AKIDFILE", "x", true)
         ),
         other => panic!("{other:?}"),
     }
@@ -215,7 +215,7 @@ fn a_provider_message_names_the_provider() {
 async fn an_identity_carries_the_region_the_winning_provider_and_its_name() {
     let wait = std::time::Duration::from_secs(5);
     let (_d, files) = config(
-        "[profile dev]\nregion = eu-central-1\naws_access_key_id = AKIDDEV\naws_secret_access_key = devsecret\n",
+        "[profile dev]\nregion = eu-central-1\naws_access_key_id = AKIDDEV\naws_secret_access_key = x\n",
     );
     let named = ws("profile = \"dev\"\n");
     let c = named.declared("d").unwrap();
@@ -244,7 +244,7 @@ async fn an_identity_carries_the_region_the_winning_provider_and_its_name() {
     let vars = env(&[
         ("AWS_REGION", "us-east-1"),
         ("AWS_ACCESS_KEY_ID", "AKIDENV"),
-        ("AWS_SECRET_ACCESS_KEY", "envsecret"),
+        ("AWS_SECRET_ACCESS_KEY", "x"),
         ("AWS_SESSION_TOKEN", "tok"),
     ]);
     let bare = ws("");
@@ -291,7 +291,7 @@ async fn a_named_profile_that_supplies_nothing_ignores_the_environment_keys() {
     let c = named.declared("d").unwrap();
     let vars = env(&[
         ("AWS_ACCESS_KEY_ID", "AKIDENV"),
-        ("AWS_SECRET_ACCESS_KEY", "envsecret"),
+        ("AWS_SECRET_ACCESS_KEY", "x"),
     ]);
     let wait = std::time::Duration::from_secs(5);
     let result = resolve_identity(
