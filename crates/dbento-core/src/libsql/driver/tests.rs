@@ -634,3 +634,86 @@ fn attach_detach_and_pragma_are_refused_by_their_leading_keyword() {
         "unparsable text is left to describe"
     );
 }
+
+/// Executes the write `sql` and drops its stream after the columns, leaving its cursor owed.
+async fn owe_write(s: &mut Session, sql: &str) {
+    let mut script = s.script(sql);
+    let p = script.next().await.unwrap().unwrap();
+    drop(p.execute(Limits::default()).await.unwrap());
+}
+
+fn constraint(e: &Result<(), ExecuteError>) -> bool {
+    matches!(e, Err(ExecuteError::Database { code, .. }) if code == "SQLITE_CONSTRAINT")
+}
+
+#[tokio::test]
+async fn settle_reports_an_owed_write_that_failed_at_its_end() {
+    let failing = chunked(&[head("c1").as_str(), BEGIN, ROW, FAILED], true);
+    let server = routed(hrana(vec![failing], Vec::new())).await;
+    let mut s = session(&server).await;
+    owe_write(&mut s, "INSERT INTO t VALUES (1) RETURNING x").await;
+    let settled = s.settle().await;
+    assert!(constraint(&settled), "{settled:?}");
+    s.settle().await.expect("reported once");
+}
+
+#[tokio::test]
+async fn a_quiet_drain_keeps_an_owed_failure_for_the_next_settle() {
+    let failing = chunked(&[head("c1").as_str(), BEGIN, ROW, FAILED], true);
+    let server = routed(hrana(vec![failing], Vec::new())).await;
+    let mut s = session(&server).await;
+    owe_write(&mut s, "INSERT INTO t VALUES (1) RETURNING x").await;
+    let (rows, end) = read(&mut s, "SELECT 1").await;
+    assert_eq!(
+        (rows, end.is_ok()),
+        (1, true),
+        "the next statement runs: {end:?}"
+    );
+    let settled = s.settle().await;
+    assert!(constraint(&settled), "{settled:?}");
+}
+
+#[tokio::test]
+async fn close_reports_an_owed_write_that_failed_at_its_end() {
+    let failing = chunked(&[head("c1").as_str(), BEGIN, ROW, FAILED], true);
+    let server = routed(hrana(vec![failing], Vec::new())).await;
+    let mut s = session(&server).await;
+    owe_write(&mut s, "INSERT INTO t VALUES (1) RETURNING x").await;
+    let closed = s.close().await;
+    assert!(constraint(&closed), "{closed:?}");
+}
+
+#[tokio::test]
+async fn a_cancel_before_execute_sends_nothing_and_keeps_the_held_baton() {
+    let begin = chunked(&[head("c1").as_str(), BEGIN_NONE, END], true);
+    let server = routed(hrana(vec![begin], vec![false])).await;
+    let mut s = session(&server).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    let cancel = s.cancel_handle();
+    {
+        let mut script = s.script("SELECT 1");
+        let p = script.next().await.unwrap().unwrap();
+        cancel.cancel();
+        let refused = p.execute(Limits::default()).await.err();
+        assert!(
+            matches!(refused, Some(ExecuteError::Cancelled)),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(
+        sent(&server, "cursor").len(),
+        1,
+        "the statement is not sent"
+    );
+    let (rows, end) = read(&mut s, "SELECT 1").await;
+    assert_eq!(
+        (rows, end.is_ok()),
+        (1, true),
+        "the session goes on: {end:?}"
+    );
+    assert_eq!(
+        sent(&server, "describe")[2]["baton"],
+        "p1",
+        "the describe's baton was put back"
+    );
+}

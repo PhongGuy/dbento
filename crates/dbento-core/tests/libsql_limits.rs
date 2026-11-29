@@ -263,7 +263,18 @@ async fn a_cancel_inside_a_transaction_ends_the_session_and_rolls_it_back() {
         .await
         .expect("closed() resolves");
     assert!(failure(&mut s, "SELECT 1").await.closes_session());
-    assert_eq!(fx.text("SELECT count(*) FROM lq_cancel_txn").await, "0");
+    // A transaction still open would hold the write lock, so a prompt autocommit write proves
+    // it was rolled back rather than merely uncommitted.
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        fx.exec("INSERT INTO lq_cancel_txn VALUES (2)"),
+    )
+    .await
+    .expect("the write lock is free");
+    assert_eq!(
+        fx.text("SELECT group_concat(x) FROM lq_cancel_txn").await,
+        "2"
+    );
 }
 
 #[tokio::test]

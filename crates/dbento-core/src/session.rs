@@ -632,7 +632,8 @@ impl ExecuteError {
 
 /// What a stopped libSQL statement did to the session: true of both the drop exception and the rest.
 const LIBSQL_DROP_TAIL: &str = "the request was dropped, which stops the statement on the server; \
-     a read outside a transaction keeps the session, anything else ended it: an open transaction \
+     a read outside a transaction, or a statement stopped before it was sent, keeps the session; \
+     anything else ended it: an open transaction \
      is rolled back, while statements that already finished outside a transaction keep their \
      changes";
 

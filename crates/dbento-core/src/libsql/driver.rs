@@ -161,6 +161,8 @@ pub(crate) struct Shared {
     pub(crate) state: Mutex<State>,
     /// Mirrors `State::Ended` for `closed()`; written only by `end`.
     pub(crate) ended: watch::Sender<Option<End>>,
+    /// An owed statement's own failure that no caller has reported; `settle` or `close` does.
+    pub(crate) unreported: Mutex<Option<ExecuteError>>,
 }
 
 impl Shared {
@@ -377,15 +379,23 @@ impl Shared {
         }
     }
 
-    /// Drains an owed cursor so the call that met it can go on. Its statement's own failure has
-    /// no caller left; only what the drain did to the session is returned.
+    /// Drains an owed cursor so the call that met it can go on. Its statement's own failure is
+    /// kept unreported for `settle` or `close`; only what the drain did to the session is returned.
     async fn settle_owed(
         self: &Arc<Self>,
         cursor: Box<Cursor>,
         held: bool,
     ) -> Result<(), ExecuteError> {
         match self.drain(*cursor, held).await {
-            Drained::Ended { checked, .. } => checked,
+            Drained::Ended { failed, checked } => {
+                if let Some(e) = failed {
+                    self.unreported
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_or_insert(e);
+                }
+                checked
+            }
             Drained::Cut => Err(End::Ended(DROPPED).error()),
             Drained::Capped => Err(ExecuteError::StoppedAtDrainCap),
         }
@@ -900,6 +910,7 @@ impl Driver for LibsqlDriver {
                 cancel: Arc::new(LibsqlCancel::new()),
                 state: Mutex::new(State::Idle { baton: None }),
                 ended: watch::Sender::new(None),
+                unreported: Mutex::new(None),
             }),
         })
     }
@@ -1130,14 +1141,22 @@ impl Driver for LibsqlDriver {
         CancelHandle::libsql(Arc::clone(&self.shared.cancel))
     }
 
-    /// Drains a cursor a dropped stream left owed, then spends any cancel issued meanwhile.
+    /// Drains a cursor a dropped stream left owed, then spends any cancel issued meanwhile. A
+    /// session the drain ended wins; otherwise an owed statement's unreported failure is returned once.
     async fn settle(&mut self) -> Result<(), ExecuteError> {
         let settled = match self.shared.take_owed() {
             Some((cursor, held)) => self.shared.settle_owed(cursor, held).await,
             None => Ok(()),
         };
         self.shared.cancel.spend();
-        settled
+        settled?;
+        let unreported = self
+            .shared
+            .unreported
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        unreported.map_or(Ok(()), Err)
     }
 
     /// Settles first, then closes; a failed settle is returned once the session is closed.
