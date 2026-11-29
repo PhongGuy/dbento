@@ -1,6 +1,3 @@
-// Only the test seam builds the client until the DynamoDB driver dials through a link.
-#![cfg_attr(not(test), allow(dead_code))]
-
 //! An AWS HTTP client whose connections are channels opened through an SSH link: the endpoint's
 //! name goes to the dialler unresolved, TLS is checked against that name, and nothing listens
 //! locally.
@@ -29,7 +26,8 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::pki_types::CertificateDer;
 
 use crate::ConnectError;
-use crate::ssh::stream::{DbStream, DialError};
+use crate::ssh::stream::{self, DbStream, DialError};
+use crate::ssh::{Dialer, SshLink};
 
 type BoxError = Box<dyn StdError + Send + Sync>;
 
@@ -74,6 +72,21 @@ const POOL_IDLE: Duration = Duration::from_secs(30);
 /// The system's trusted roots, loaded once: loading them can take hundreds of milliseconds.
 static NATIVE_ROOTS: LazyLock<Vec<CertificateDer<'static>>> =
     LazyLock::new(|| rustls_native_certs::load_native_certs().certs);
+
+/// API traffic through `link`: each connection is a channel it opens, and once it closes every
+/// request fails as the tunnel going down, naming its route.
+pub(crate) fn tunnelled_client(link: Arc<SshLink>) -> SharedHttpClient {
+    let alive = {
+        let link = Arc::clone(&link);
+        Arc::new(move || !link.is_closed())
+    };
+    let route = link.route().to_vec();
+    let dial: DialFn = Arc::new(move |host, port| {
+        let dialer = Dialer::Ssh(Arc::clone(&link));
+        Box::pin(async move { stream::dial(&dialer, &host, port).await })
+    });
+    build(dial, Link { alive, route }, Vec::new())
+}
 
 /// The client for tests: `dial` and `alive` stand in for the link, `extra_roots` adds a test CA.
 #[cfg(test)]

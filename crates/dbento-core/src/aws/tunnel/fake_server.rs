@@ -25,9 +25,7 @@ pub(crate) struct Seen {
     pub(crate) alpn: Option<Vec<u8>>,
     pub(crate) request_line: String,
     // Read by the DynamoDB tests, which check what the SDK signed and asked for.
-    #[allow(dead_code)]
     pub(crate) target: Option<String>,
-    #[allow(dead_code)]
     pub(crate) authorization: Option<String>,
 }
 

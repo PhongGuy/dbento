@@ -234,6 +234,19 @@ impl SshLink {
             }
         }
     }
+
+    /// True once the target or any jump host session has ended, or the target never opened.
+    #[cfg_attr(not(feature = "dynamodb"), allow(dead_code))] // only the AWS tunnel asks
+    pub(crate) fn is_closed(&self) -> bool {
+        self.target.as_ref().is_none_or(Handle::is_closed)
+            || self.hops.iter().any(Handle::is_closed)
+    }
+
+    /// The jump host logins, outermost first.
+    #[cfg_attr(not(feature = "dynamodb"), allow(dead_code))] // only the AWS tunnel asks
+    pub(crate) fn route(&self) -> &[String] {
+        &self.route
+    }
 }
 
 /// A jump host's sign-in view: its password and own passphrase from the hop map by
@@ -745,5 +758,18 @@ mod tests {
             hop_view(&hop, &other, (1, 2)).password.is_none(),
             "another login's password stays put"
         );
+    }
+
+    #[tokio::test]
+    async fn a_link_without_a_target_is_closed_and_names_no_route() {
+        let link = SshLink {
+            hops: Vec::new(),
+            target: None,
+            runtime: tokio::runtime::Handle::current(),
+            channel_timeout: Duration::from_secs(1),
+            route: Vec::new(),
+        };
+        assert!(link.is_closed());
+        assert!(link.route().is_empty());
     }
 }

@@ -18,12 +18,14 @@ use super::stream::{DynamoStream, Request, Shape, Shared};
 use crate::aws::chain::CREDENTIAL_BOUND;
 use crate::aws::https_client;
 use crate::aws::identity::{AwsFiles, auth_hint, identify};
+use crate::aws::tunnel::tunnelled_client;
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::objects::RelationObjects;
 use crate::session::{
     CancelHandle, Classification, ConnectError, ConnectParams, Driver, ExecuteError, ExtendError,
     Flavor, Limits, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem, Writes,
 };
+use crate::ssh::Dialer;
 use crate::value::ColumnInfo;
 
 /// How long the connect ping may take before the connect fails.
@@ -162,28 +164,46 @@ impl DynamoSession {
     }
 }
 
-impl Driver for DynamoSession {
-    type Script = DynamoScript;
-    type Stream = DynamoStream;
-
-    async fn connect(params: ConnectParams<'_>) -> Result<Self, ConnectError> {
+impl DynamoSession {
+    /// Identity on `creds_http`, then `open` on `api_http`.
+    async fn connect_with(
+        params: ConnectParams<'_>,
+        env: &impl Fn(&str) -> Option<String>,
+        files: &AwsFiles,
+        creds_http: SharedHttpClient,
+        api_http: SharedHttpClient,
+    ) -> Result<Self, ConnectError> {
         let conn = params.conn;
-        // Credentials resolve before the ping, on the same HTTP client, so a slow credential
-        // source reports as a credential timeout rather than an endpoint that did not answer.
-        let http = https_client();
+        // Credentials resolve on the direct client before the ping, so a slow credential source
+        // reports as a credential timeout; only API calls may ride an SSH tunnel.
         let identity = identify(
             conn,
             params.secret,
-            &|k: &str| std::env::var(k).ok(),
-            http.clone(),
-            &AwsFiles::Default,
+            env,
+            creds_http,
+            files,
             CREDENTIAL_BOUND,
         )
         .await?;
         let settings =
             ClientSettings::from_identity(conn, identity, params.timeout, params.read_only)?;
         let target = conn.display_target();
-        DynamoSession::open(settings, target, conn.consistent_read(), http).await
+        DynamoSession::open(settings, target, conn.consistent_read(), api_http).await
+    }
+}
+
+impl Driver for DynamoSession {
+    type Script = DynamoScript;
+    type Stream = DynamoStream;
+
+    async fn connect(params: ConnectParams<'_>) -> Result<Self, ConnectError> {
+        let creds = https_client();
+        let api = match &params.dialer {
+            Dialer::Ssh(link) => tunnelled_client(Arc::clone(link)),
+            Dialer::Direct => creds.clone(),
+        };
+        let env = |k: &str| std::env::var(k).ok();
+        DynamoSession::connect_with(params, &env, &AwsFiles::Default, creds, api).await
     }
 
     fn start_script(&mut self, sql: &str) -> DynamoScript {
