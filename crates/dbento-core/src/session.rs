@@ -918,6 +918,9 @@ pub async fn connect(
         Engine::S3 => Err(ConnectError::Unsupported {
             reason: "S3 is not available in this build".to_owned(),
         }),
+        Engine::Libsql => Err(ConnectError::Unsupported {
+            reason: "libSQL is not available in this build yet".to_owned(),
+        }),
     }?;
     session.ssh = ssh;
     Ok(session)
@@ -955,7 +958,8 @@ pub fn read_only_residual(engine: Engine) -> Option<&'static str> {
         | Engine::Mysql
         | Engine::Mssql
         | Engine::Duckdb
-        | Engine::Mongodb => None,
+        | Engine::Mongodb
+        | Engine::Libsql => None,
     }
 }
 

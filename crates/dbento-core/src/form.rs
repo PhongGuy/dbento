@@ -141,6 +141,7 @@ pub fn connection_form(engine: Engine) -> ConnectionForm {
         Engine::Redis => redis_form(),
         Engine::Dynamodb => dynamodb_form(),
         Engine::S3 => s3_form(),
+        Engine::Libsql => libsql_form(),
     }
 }
 
@@ -230,6 +231,28 @@ fn mongodb_form() -> ConnectionForm {
             ),
         ],
         read_only_help: Some(MONGODB_READ_ONLY_HELP),
+    }
+}
+
+/// libSQL takes one `url`; its auth token is the connection's secret, kept out of the URL.
+fn libsql_form() -> ConnectionForm {
+    let mut url = field(
+        "url",
+        "URL",
+        FieldKind::Uri,
+        "libsql://<database>-<org>.turso.io",
+        true,
+    );
+    url.help = Some("No token here; it goes in the keychain.");
+    ConnectionForm {
+        sections: vec![
+            section("Connection", vec![url]),
+            section(
+                "Secret",
+                vec![field("secret", "Auth token", FieldKind::Secret, "", false)],
+            ),
+        ],
+        read_only_help: None,
     }
 }
 

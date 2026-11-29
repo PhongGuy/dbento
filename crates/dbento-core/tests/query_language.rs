@@ -389,6 +389,7 @@ fn every_engine_skips_a_line_its_marker_comments_out() {
         Engine::Redis,
         Engine::Dynamodb,
         Engine::S3,
+        Engine::Libsql,
     ] {
         let marker = e.capabilities().language.line_comment().unwrap();
         let text = format!("{marker} DELETE x\n  {marker} DELETE y\n");
@@ -408,6 +409,7 @@ fn only_s3_has_the_object_browser() {
         Engine::Surrealdb,
         Engine::Redis,
         Engine::Dynamodb,
+        Engine::Libsql,
     ] {
         assert!(!e.capabilities().object_browser, "{e:?}");
     }

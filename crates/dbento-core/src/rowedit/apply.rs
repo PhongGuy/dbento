@@ -158,7 +158,8 @@ pub async fn apply_with(
             | Engine::Surrealdb
             | Engine::Redis
             | Engine::Dynamodb
-            | Engine::S3 => "BEGIN",
+            | Engine::S3
+            | Engine::Libsql => "BEGIN",
         };
         started = session.run_bound(begin, &[]).await.map(drop);
     }
