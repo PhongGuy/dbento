@@ -15,17 +15,17 @@ pub use folder::{FolderPath, FolderPathError, WorkspaceItem};
 mod workspace;
 pub use workspace::{
     AuthLevel, Color, ConnectionConfig, Databases, DurationError, Engine, Folder,
-    FormattedDuration, InitError, MAX_QUERY_FILE_BYTES, OpenError, QueryFileError, ResolveError,
-    SavedQuery, SecretPin, SecretSource, SshAuth, SshConfig, TlsMode, Workspace, format_duration,
-    is_env_secret_name, parse_duration, valid_database_name,
+    FormattedDuration, InitError, JumpSpec, MAX_QUERY_FILE_BYTES, OpenError, QueryFileError,
+    ResolveError, SavedQuery, SecretPin, SecretSource, SshAuth, SshConfig, TlsMode, Workspace,
+    format_duration, is_env_secret_name, parse_duration, valid_database_name,
 };
 
 mod ssh;
 pub use ssh::{
-    ForgetHostKeyError, HostKey, HostKeyProblem, HostKeyStatus, ResolvedSsh, SshEnv, SshHome,
-    SshResolveError, TrustHostKeyError, forget_host_key, probe_host_key, resolve_ssh,
-    ssh_channel_check, ssh_secrets_for, ssh_tunnels, ssh_warnings, trust_host_key,
-    user_known_hosts_lists,
+    ForgetHostKeyError, HostKey, HostKeyProblem, HostKeyStatus, MAX_JUMPS, ResolvedSsh,
+    SshChainCheck, SshEnv, SshHome, SshHop, SshResolveError, TrustHostKeyError, forget_host_key,
+    probe_host_key, resolve_ssh, ssh_channel_check, ssh_secrets_for, ssh_tunnels, ssh_warnings,
+    trust_host_key, user_known_hosts_lists,
 };
 
 mod form;

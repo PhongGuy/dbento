@@ -17,3 +17,4 @@ mod potluck_stub;
 mod redis_harness;
 mod s3_harness;
 mod ssh_harness;
+mod ssh_inner_harness;

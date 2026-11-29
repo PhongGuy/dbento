@@ -1,7 +1,7 @@
 //! Signing in to the SSH server once its host key is trusted.
 
-use super::{ResolvedSsh, SshEnv};
-use crate::secrets::SshSecrets;
+use super::SshEnv;
+use crate::secrets::Secret;
 use crate::session::ConnectError;
 use crate::workspace::{ConnectionConfig, SshAuth};
 use russh::MethodSet;
@@ -15,26 +15,51 @@ use std::sync::Arc;
 /// An agent connection over whichever transport the platform offers.
 type Agent = AgentClient<Box<dyn AgentStream + Send + Unpin + 'static>>;
 
-/// Signs in as `resolved.user`: by the configured method alone, else the agent, then each
+/// Who signs in to one SSH server on the route and with what: the target's own login and
+/// secrets, or a jump host's login with no password.
+pub(crate) struct Login<'a> {
+    pub user: &'a str,
+    pub host_name: &'a str,
+    pub port: u16,
+    pub alias: &'a str,
+    pub identity_files: &'a [PathBuf],
+    pub auth: Option<SshAuth>,
+    pub password: Option<&'a Secret>,
+    /// The login a stored password is pinned to when it is withheld from this one.
+    pub withheld: Option<&'a str>,
+    pub passphrase: Option<&'a Secret>,
+    /// `(N, M)` for "jump host N of M"; `None` for the target.
+    pub hop: Option<(usize, usize)>,
+}
+
+impl Login<'_> {
+    /// `user@host_name:port`.
+    fn login(&self) -> String {
+        format!("{}@{}:{}", self.user, self.host_name, self.port)
+    }
+}
+
+/// Signs in as `login.user`: by the configured method alone, else the agent, then each
 /// identity file, then the password. A failure lists every step with its outcome, the
 /// secret to set when one would help, and the methods the server still accepts.
 pub(crate) async fn authenticate<H: Handler>(
     handle: &mut Handle<H>,
-    conn: &ConnectionConfig,
-    resolved: &ResolvedSsh,
+    login: &Login<'_>,
     env: &SshEnv,
-    secrets: &SshSecrets,
+    conn: &ConnectionConfig,
 ) -> Result<(), ConnectError> {
-    let order = match resolved.auth {
-        Some(only) => vec![only],
-        None => vec![SshAuth::Agent, SshAuth::Key, SshAuth::Password],
+    let order = match (login.hop, login.auth) {
+        // A jump host never reaches the password step: the one stored password is the target's.
+        (Some(_), _) => vec![SshAuth::Agent, SshAuth::Key],
+        (None, Some(only)) => vec![only],
+        (None, None) => vec![SshAuth::Agent, SshAuth::Key, SshAuth::Password],
     };
     let mut tries = Tries::new(handle);
     for method in order {
         let signed_in = match method {
-            SshAuth::Agent => tries.agent(resolved, env).await,
-            SshAuth::Key => tries.keys(resolved, secrets).await,
-            SshAuth::Password => tries.password(resolved, secrets).await,
+            SshAuth::Agent => tries.agent(login, env).await,
+            SshAuth::Key => tries.keys(login).await,
+            SshAuth::Password => tries.password(login).await,
             _ => false,
         };
         if signed_in {
@@ -42,7 +67,7 @@ pub(crate) async fn authenticate<H: Handler>(
         }
     }
     Err(ConnectError::SshAuth {
-        message: tries.failure(resolved, conn),
+        message: tries.failure(login, conn),
     })
 }
 
@@ -71,7 +96,7 @@ impl<'h, H: Handler> Tries<'h, H> {
 
     /// Offers the agent's keys, the one matching the first identity file first, so a
     /// crowded agent does not spend the server's tries on strangers.
-    async fn agent(&mut self, resolved: &ResolvedSsh, env: &SshEnv) -> bool {
+    async fn agent(&mut self, login: &Login<'_>, env: &SshEnv) -> bool {
         let Some(mut agent) = connect_agent(env).await else {
             self.steps.push("agent: none reachable".to_owned());
             return false;
@@ -89,7 +114,7 @@ impl<'h, H: Handler> Tries<'h, H> {
                 return false;
             }
         };
-        if let Some(wanted) = resolved.identity_files.first().and_then(|p| public_half(p)) {
+        if let Some(wanted) = login.identity_files.first().and_then(|p| public_half(p)) {
             keys.sort_by_key(|k| k.key_data() != wanted.key_data());
         }
         if keys.is_empty() {
@@ -99,7 +124,7 @@ impl<'h, H: Handler> Tries<'h, H> {
         let offered = keys.len();
         for key in keys {
             let hash = self.hash_for(&key).await;
-            let user = resolved.user.clone();
+            let user = login.user.to_owned();
             match self
                 .handle
                 .authenticate_publickey_with(user, key, hash, &mut agent)
@@ -121,12 +146,12 @@ impl<'h, H: Handler> Tries<'h, H> {
     }
 
     /// Tries each identity file in order with the stored passphrase, if any.
-    async fn keys(&mut self, resolved: &ResolvedSsh, secrets: &SshSecrets) -> bool {
-        if resolved.identity_files.is_empty() {
+    async fn keys(&mut self, login: &Login<'_>) -> bool {
+        if login.identity_files.is_empty() {
             self.steps.push("key: no identity file".to_owned());
         }
-        let phrase = secrets.key_passphrase.as_ref().map(|s| s.expose());
-        for path in &resolved.identity_files {
+        let phrase = login.passphrase.map(Secret::expose);
+        for path in login.identity_files {
             let shown = path.display();
             if !path.is_file() {
                 let note = if unexpanded(path) {
@@ -159,11 +184,7 @@ impl<'h, H: Handler> Tries<'h, H> {
             };
             let hash = self.hash_for(key.public_key()).await;
             let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
-            match self
-                .handle
-                .authenticate_publickey(&resolved.user, key)
-                .await
-            {
+            match self.handle.authenticate_publickey(login.user, key).await {
                 Ok(result) => match self.outcome(result) {
                     None => return true,
                     Some(outcome) => self.steps.push(format!("key {shown}: {outcome}")),
@@ -176,13 +197,17 @@ impl<'h, H: Handler> Tries<'h, H> {
 
     /// Sends the stored password, or records that none is stored or that it belongs to
     /// another login. Only the logins are named in the step; neither is secret.
-    async fn password(&mut self, resolved: &ResolvedSsh, secrets: &SshSecrets) -> bool {
-        let Some(password) = secrets.password_for(resolved) else {
+    async fn password(&mut self, login: &Login<'_>) -> bool {
+        // Never sent to a jump host, even if a caller built its view with a password.
+        if login.hop.is_some() {
+            return false;
+        }
+        let Some(password) = login.password else {
             self.want_password = true;
-            let step = match secrets.withheld_from(resolved) {
+            let step = match login.withheld {
                 Some(pinned) => format!(
                     "password: stored for {pinned}, not sent to {}",
-                    resolved.login()
+                    login.login()
                 ),
                 None => "password: not stored".to_owned(),
             };
@@ -191,7 +216,7 @@ impl<'h, H: Handler> Tries<'h, H> {
         };
         match self
             .handle
-            .authenticate_password(&resolved.user, password.expose())
+            .authenticate_password(login.user, password.expose())
             .await
         {
             Ok(result) => match self.outcome(result) {
@@ -239,20 +264,33 @@ impl<'h, H: Handler> Tries<'h, H> {
         self.rsa_hash.flatten()
     }
 
-    /// The failure text: the login, every step, the secret hint and the server's methods.
-    fn failure(&self, resolved: &ResolvedSsh, conn: &ConnectionConfig) -> String {
+    /// The failure text: the login and its place on the route, every step, the hint and the
+    /// server's methods. A jump host's hint points at its agent and keys, never at the
+    /// target's secrets.
+    fn failure(&self, login: &Login<'_>, conn: &ConnectionConfig) -> String {
+        let place = login
+            .hop
+            .map(|(n, m)| format!(" (jump host {n} of {m})"))
+            .unwrap_or_default();
         let mut text = format!(
-            "could not sign in as {}; tried {}",
-            resolved.login(),
+            "could not sign in as {}{place}; tried {}",
+            login.login(),
             self.steps.join("; ")
         );
-        let owner = conn.secret_owner();
-        for (wanted, flag) in [
-            (self.want_password, "--ssh-password"),
-            (self.want_passphrase, "--ssh-key-passphrase"),
-        ] {
-            if wanted {
-                text.push_str(&format!(". Set it with `dbento secret set {owner} {flag}`"));
+        if login.hop.is_some() {
+            text.push_str(&format!(
+                ". Jump hosts sign in with ssh-agent or their own IdentityFile; add the key to ssh-agent or set IdentityFile for `{}` in ~/.ssh/config",
+                login.alias
+            ));
+        } else {
+            let owner = conn.secret_owner();
+            for (wanted, flag) in [
+                (self.want_password, "--ssh-password"),
+                (self.want_passphrase, "--ssh-key-passphrase"),
+            ] {
+                if wanted {
+                    text.push_str(&format!(". Set it with `dbento secret set {owner} {flag}`"));
+                }
             }
         }
         if let Some(set) = &self.remaining {

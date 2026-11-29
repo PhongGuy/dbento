@@ -164,17 +164,11 @@ fn openssh_default_keys_are_used_in_order_when_present() {
 }
 
 #[test]
-fn proxy_jump_and_proxy_command_are_refused() {
-    for (config, construct) in [
-        ("Host jump\n  ProxyJump hop\n", "ProxyJump"),
-        (
-            "Host jump\n  ProxyCommand ssh -W %h:%p hop\n",
-            "ProxyCommand",
-        ),
-        ("Host *\n  ProxyJump hop\n", "ProxyJump"),
-    ] {
-        refused_for(resolve(JUMP, config, &[]).1, construct);
-    }
+fn proxy_command_is_refused() {
+    refused_for(
+        resolve(JUMP, "Host jump\n  ProxyCommand ssh -W %h:%p hop\n", &[]).1,
+        "ProxyCommand",
+    );
 }
 
 #[test]

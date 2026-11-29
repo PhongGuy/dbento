@@ -4,8 +4,9 @@
 //! resolves the alias; without one a parser does, refusing `Match` and `%` tokens. Constructs
 //! dbento cannot honour (the proxies, host-key overrides) refuse rather than half-apply.
 
+use super::jump::{build_chain, parse_entries};
 use super::{openssh, ssh_g};
-use crate::workspace::{ConnectionConfig, SshAuth, SshConfig, Workspace};
+use crate::workspace::{ConnectionConfig, JumpSpec, SshAuth, SshConfig, Workspace};
 use ssh2_config::{ParseRule, SshConfig as OpenSshConfig};
 use std::ffi::OsString;
 use std::fs::File;
@@ -19,6 +20,8 @@ const OPENSSH_LIMIT: Duration = Duration::from_secs(10);
 pub(super) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// The keys OpenSSH tries when nothing names one, in its order.
 pub(super) const DEFAULT_KEYS: [&str; 3] = ["id_ed25519", "id_ecdsa", "id_rsa"];
+/// The most jump hosts a route may pass through.
+pub const MAX_JUMPS: usize = 8;
 
 /// The home whose `.ssh/config` and default keys are read, the OS user name, and the
 /// OpenSSH client that resolves aliases, if any.
@@ -92,6 +95,58 @@ pub struct ResolvedSsh {
     pub keepalive: bool,
     /// `ConnectTimeout`, else 15 seconds.
     pub connect_timeout: Duration,
+    /// The jump hosts the tunnel passes through, outermost first; empty when direct.
+    pub jumps: Vec<SshHop>,
+}
+
+/// One jump host on the way to the SSH server, resolved from its own config alone: it
+/// signs in by agent or key, never by password.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshHop {
+    /// The jump entry's host as written.
+    pub alias: String,
+    /// `HostName`, else the alias.
+    pub host_name: String,
+    /// The entry's port, else `Port`, else 22.
+    pub port: u16,
+    /// The entry's user, else `User`, else the home's OS user.
+    pub user: String,
+    /// The private keys to try, in order.
+    pub identity_files: Vec<PathBuf>,
+    /// `ConnectTimeout`, else 15 seconds.
+    pub connect_timeout: Duration,
+    /// Whether this hop sends keepalives, inherited from the connection.
+    pub keepalive: bool,
+}
+
+impl SshHop {
+    /// `user@host_name:port`, how the hop is named in errors and routes.
+    pub fn login(&self) -> String {
+        format!("{}@{}:{}", self.user, self.host_name, self.port)
+    }
+
+    /// A hop from its resolved parts.
+    #[doc(hidden)]
+    pub fn new(
+        alias: &str,
+        host_name: &str,
+        port: u16,
+        user: &str,
+        identity_files: Vec<PathBuf>,
+        connect_timeout: Duration,
+        keepalive: bool,
+    ) -> SshHop {
+        SshHop {
+            alias: alias.to_owned(),
+            host_name: host_name.to_owned(),
+            port,
+            user: user.to_owned(),
+            identity_files,
+            connect_timeout,
+            keepalive,
+        }
+    }
 }
 
 impl ResolvedSsh {
@@ -112,10 +167,10 @@ pub enum SshResolveError {
         if *by_ssh { ", or the system ssh_config" } else { "" }
     )]
     Unsupported {
-        /// `ssh.host` as written.
+        /// `ssh.host` as written, or the jump entry's host when a jump host holds it.
         alias: String,
-        /// "Match", "ProxyJump", "ProxyCommand", "a % token", or with `ssh -G` a host-key
-        /// override such as "HostKeyAlias".
+        /// "Match", "ProxyCommand", "a % token", or with `ssh -G` a host-key override such as
+        /// "HostKeyAlias".
         construct: &'static str,
         /// The main config file; the construct may be in a file it includes.
         file: PathBuf,
@@ -142,6 +197,15 @@ pub enum SshResolveError {
         /// The `ssh` program run.
         program: PathBuf,
         /// What went wrong, with ssh's stderr tail when it exited non-zero.
+        message: String,
+    },
+    /// The jump route cannot be built: a loop, more than [`MAX_JUMPS`] hosts, an endpoint
+    /// that appears twice, or a ProxyJump entry that cannot be read.
+    #[error("ssh host `{alias}`: {message}")]
+    Jump {
+        /// The host whose route is refused.
+        alias: String,
+        /// What is wrong with the route.
         message: String,
     },
     /// `ssh.host` holds characters ssh would read as an option, a user or a port.
@@ -188,13 +252,6 @@ pub fn resolve_ssh(
     }
     let params = config.query(alias);
     if params
-        .proxy_jump
-        .as_deref()
-        .is_some_and(|hops| !is_none(hops))
-    {
-        return Err(unsupported("ProxyJump"));
-    }
-    if params
         .unsupported_fields
         .get("proxycommand")
         .is_some_and(|args| !is_none(args))
@@ -208,28 +265,25 @@ pub fn resolve_ssh(
         .identity_file
         .filter(|_| ssh.identity_file().is_none())
         .unwrap_or_default();
-    let tokened = params
-        .host_name
-        .iter()
-        .chain(&config_user)
-        .any(|v| v.contains('%'))
-        || config_keys
-            .iter()
-            .any(|key| key.to_string_lossy().contains('%'));
-    if tokened {
+    if tokened(
+        params.host_name.as_ref(),
+        config_user.as_ref(),
+        &config_keys,
+    ) {
         return Err(unsupported("a % token"));
     }
 
     let identity_files = match ssh.identity_file() {
         Some(written) => vec![expand_key(written, home, ws_dir)],
         None if !config_keys.is_empty() => config_keys,
-        None => DEFAULT_KEYS
-            .iter()
-            .map(|name| home.dir.join(".ssh").join(name))
-            .filter(|path| path.is_file())
-            .collect(),
+        None => default_keys(home),
     };
-    Ok(ResolvedSsh {
+    // A written `jump` list replaces the host's own ProxyJump, which is then never read.
+    let entries = match ssh.jump() {
+        Some(written) => written.to_vec(),
+        None => own_entries(alias, params.proxy_jump.as_deref())?,
+    };
+    let mut resolved = ResolvedSsh {
         alias: alias.to_owned(),
         host_name: params.host_name.unwrap_or_else(|| alias.to_owned()),
         port: ssh.port().or(params.port).unwrap_or(DEFAULT_PORT),
@@ -242,7 +296,102 @@ pub fn resolve_ssh(
         auth: ssh.auth(),
         keepalive: ssh.keepalive(),
         connect_timeout: params.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT),
+        jumps: Vec::new(),
+    };
+    let keepalive = ssh.keepalive();
+    let mut hop = |entry: &JumpSpec, honour_own: bool| {
+        parser_hop(&config, &file, home, keepalive, entry, honour_own)
+    };
+    resolved.jumps = build_chain(
+        alias,
+        (&resolved.host_name, resolved.port),
+        &entries,
+        &mut hop,
+    )?;
+    Ok(resolved)
+}
+
+/// One jump entry resolved by the parser from its own Host block alone: the entry's user and
+/// port win over the block's, and its ProxyCommand or a `%` token in a taken value refuses.
+fn parser_hop(
+    config: &OpenSshConfig,
+    file: &Path,
+    home: &SshHome,
+    keepalive: bool,
+    entry: &JumpSpec,
+    honour_own: bool,
+) -> Result<(SshHop, Vec<JumpSpec>), SshResolveError> {
+    let alias = entry.host();
+    let unsupported = |construct| SshResolveError::Unsupported {
+        alias: alias.to_owned(),
+        construct,
+        file: file.to_owned(),
+        by_ssh: false,
+    };
+    let params = config.query(alias);
+    if params
+        .unsupported_fields
+        .get("proxycommand")
+        .is_some_and(|args| !is_none(args))
+    {
+        return Err(unsupported("ProxyCommand"));
+    }
+    let config_user = params.user.filter(|_| entry.user().is_none());
+    let config_keys = params.identity_file.unwrap_or_default();
+    if tokened(
+        params.host_name.as_ref(),
+        config_user.as_ref(),
+        &config_keys,
+    ) {
+        return Err(unsupported("a % token"));
+    }
+    let own = if honour_own {
+        own_entries(alias, params.proxy_jump.as_deref())?
+    } else {
+        Vec::new()
+    };
+    let hop = SshHop {
+        alias: alias.to_owned(),
+        host_name: params.host_name.unwrap_or_else(|| alias.to_owned()),
+        port: entry.port().or(params.port).unwrap_or(DEFAULT_PORT),
+        user: entry
+            .user()
+            .map(str::to_owned)
+            .or(config_user)
+            .unwrap_or_else(|| home.user.clone()),
+        identity_files: if config_keys.is_empty() {
+            default_keys(home)
+        } else {
+            config_keys
+        },
+        connect_timeout: params.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT),
+        keepalive,
+    };
+    Ok((hop, own))
+}
+
+/// `alias`'s own ProxyJump as entries; an unreadable entry refuses the route.
+fn own_entries(alias: &str, raw: Option<&[String]>) -> Result<Vec<JumpSpec>, SshResolveError> {
+    let words: Vec<&str> = raw.unwrap_or_default().iter().map(String::as_str).collect();
+    parse_entries(&words).map_err(|message| SshResolveError::Jump {
+        alias: alias.to_owned(),
+        message,
     })
+}
+
+/// Whether a `%` token sits in a value the parser would take; it cannot expand them.
+fn tokened(host_name: Option<&String>, user: Option<&String>, keys: &[PathBuf]) -> bool {
+    host_name.into_iter().chain(user).any(|v| v.contains('%'))
+        || keys.iter().any(|key| key.to_string_lossy().contains('%'))
+}
+
+/// OpenSSH's default keys that exist in the home, in its order.
+fn default_keys(home: &SshHome) -> Vec<PathBuf> {
+    DEFAULT_KEYS
+        .iter()
+        .map(|name| home.dir.join(".ssh").join(name))
+        .filter(|path| path.is_file())
+        .collect()
 }
 
 /// `conn` (whose ssh table is `ssh`) resolved by `program -G` against a `-F none` baseline,
@@ -262,42 +411,95 @@ fn resolve_with_openssh(
             alias: alias.to_owned(),
         });
     }
-    let failed = |message: String| SshResolveError::OpenSsh {
+    let failed = |alias: &str, message: String| SshResolveError::OpenSsh {
         alias: alias.to_owned(),
         program: program.to_path_buf(),
         message,
     };
-
-    // dbento.toml's user and port go in as flags, so `Match user` and `%r`/`%p` see them.
-    let mut overlay: Vec<OsString> = Vec::new();
-    if let Some(user) = ssh.user() {
-        overlay.extend(["-l".into(), user.into()]);
-    }
-    if let Some(port) = ssh.port() {
-        overlay.extend(["-p".into(), port.to_string().into()]);
-    }
-    let call = |file: Option<&std::ffi::OsStr>| {
-        let mut args: Vec<OsString> = vec!["-G".into()];
-        if let Some(file) = file {
-            args.extend(["-F".into(), file.to_owned()]);
-        }
-        args.extend(overlay.iter().cloned());
-        args.extend(["--".into(), alias.into()]);
-        let out = openssh::run(program, &args, &home.dir, OPENSSH_LIMIT).map_err(failed)?;
-        String::from_utf8(out).map_err(|_| failed("printed output that is not UTF-8".to_owned()))
-    };
-    let out = call(config.map(Path::as_os_str))?;
-    let baseline = call(Some("none".as_ref()))?;
-
-    ssh_g::from_ssh_g(&out, &baseline, conn, ws_dir, home).map_err(|refusal| match refusal {
+    let refused = |alias: &str, refusal: ssh_g::Refusal| match refusal {
         ssh_g::Refusal::Unsupported(construct) => SshResolveError::Unsupported {
             alias: alias.to_owned(),
             construct,
             file: config.map_or_else(|| home.dir.join(".ssh").join("config"), Path::to_path_buf),
             by_ssh: true,
         },
-        ssh_g::Refusal::Malformed(message) => failed(message),
-    })
+        ssh_g::Refusal::Malformed(message) => failed(alias, message),
+        ssh_g::Refusal::Jump(message) => SshResolveError::Jump {
+            alias: alias.to_owned(),
+            message,
+        },
+    };
+    // The real and the `-F none` baseline output for `alias`, with `overlay` before `--`.
+    let outputs = |alias: &str, overlay: &[OsString]| {
+        let call = |file: Option<&std::ffi::OsStr>| {
+            let mut args: Vec<OsString> = vec!["-G".into()];
+            if let Some(file) = file {
+                args.extend(["-F".into(), file.to_owned()]);
+            }
+            args.extend(overlay.iter().cloned());
+            args.extend(["--".into(), alias.into()]);
+            let out = openssh::run(program, &args, &home.dir, OPENSSH_LIMIT)
+                .map_err(|message| failed(alias, message))?;
+            String::from_utf8(out)
+                .map_err(|_| failed(alias, "printed output that is not UTF-8".to_owned()))
+        };
+        Ok::<_, SshResolveError>((
+            call(config.map(Path::as_os_str))?,
+            call(Some("none".as_ref()))?,
+        ))
+    };
+    // A user and port go in as flags, so `Match user` and `%r`/`%p` see them; a host reached
+    // as a later jump entry, or routed by dbento.toml, has its own ProxyJump switched off.
+    let overlay = |no_jump: bool, user: Option<&str>, port: Option<u16>| {
+        let mut flags: Vec<OsString> = Vec::new();
+        if no_jump {
+            flags.extend(["-o".into(), "ProxyJump=none".into()]);
+        }
+        if let Some(user) = user {
+            flags.extend(["-l".into(), user.into()]);
+        }
+        if let Some(port) = port {
+            flags.extend(["-p".into(), port.to_string().into()]);
+        }
+        flags
+    };
+
+    let (out, baseline) = outputs(
+        alias,
+        &overlay(ssh.jump().is_some(), ssh.user(), ssh.port()),
+    )?;
+    let mut resolved = ssh_g::from_ssh_g(&out, &baseline, conn, ws_dir, home)
+        .map_err(|refusal| refused(alias, refusal))?;
+    let entries = match ssh.jump() {
+        Some(written) => written.to_vec(),
+        None => ssh_g::jump_entries(&out, &baseline).map_err(|r| refused(alias, r))?,
+    };
+    let keepalive = ssh.keepalive();
+    let mut hop = |entry: &JumpSpec, honour_own: bool| {
+        let hop_alias = entry.host();
+        if !openssh::valid_alias(hop_alias) {
+            return Err(SshResolveError::BadHost {
+                alias: hop_alias.to_owned(),
+            });
+        }
+        let (out, baseline) =
+            outputs(hop_alias, &overlay(!honour_own, entry.user(), entry.port()))?;
+        let hop = ssh_g::hop_from_ssh_g(&out, &baseline, hop_alias, keepalive, home)
+            .map_err(|r| refused(hop_alias, r))?;
+        let own = if honour_own {
+            ssh_g::jump_entries(&out, &baseline).map_err(|r| refused(hop_alias, r))?
+        } else {
+            Vec::new()
+        };
+        Ok((hop, own))
+    };
+    resolved.jumps = build_chain(
+        alias,
+        (&resolved.host_name, resolved.port),
+        &entries,
+        &mut hop,
+    )?;
+    Ok(resolved)
 }
 
 /// One line per declared connection whose ssh identity_file is absolute and outside the home.

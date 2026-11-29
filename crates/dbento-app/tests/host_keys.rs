@@ -3,6 +3,7 @@ use dbento_app::host_keys::{
     Gated, HostKeyAnswer, HostKeyGate, HostKeyPrompt, serve_prompts, with_trust,
 };
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -13,6 +14,7 @@ fn prompt(host: &str, fingerprint: &str) -> HostKeyPrompt<String> {
         port: 22,
         fingerprint: fingerprint.into(),
         key: fingerprint.into(),
+        via: Vec::new(),
     }
 }
 
@@ -426,4 +428,112 @@ async fn the_loop_skips_a_closed_question_and_stops_when_the_window_goes() {
         2,
         "and the loop stopped there"
     );
+}
+
+/// The prompt an `unknown-<n>` error stands for: host `h<n>`, fingerprint `SHA256:<n>`.
+#[expect(
+    clippy::ptr_arg,
+    reason = "with_trust hands each error by reference as `&E`"
+)]
+fn hop_prompt(e: &String) -> Option<HostKeyPrompt<String>> {
+    let n = e.strip_prefix("unknown-")?;
+    Some(prompt(&format!("h{n}"), &format!("SHA256:{n}")))
+}
+
+#[tokio::test]
+async fn two_unknown_hops_are_asked_in_turn_then_the_connect_runs() {
+    let gate = HostKeyGate::new();
+    let prompts = gate.prompts();
+    let g = Arc::clone(&gate);
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&asked);
+    let answerer = tokio::spawn(async move {
+        for _ in 0..2 {
+            let p = prompts.recv().await.unwrap();
+            seen.lock().unwrap().push(p.host.clone());
+            g.answer(&p.host, p.port, &p.fingerprint, HostKeyAnswer::Trusted);
+        }
+    });
+    let tries = AtomicUsize::new(0);
+    let got = with_trust(&gate, hop_prompt, || {
+        let n = tries.fetch_add(1, Ordering::SeqCst);
+        async move {
+            if n < 2 {
+                Err(format!("unknown-{n}"))
+            } else {
+                Ok(7)
+            }
+        }
+    })
+    .await;
+    answerer.await.unwrap();
+    assert!(matches!(got, Ok(7)), "{got:?}");
+    assert_eq!(tries.load(Ordering::SeqCst), 3, "one retry per trusted hop");
+    assert_eq!(*asked.lock().unwrap(), ["h0", "h1"], "outer hop first");
+}
+
+#[tokio::test]
+async fn a_declined_second_hop_stops_without_another_try() {
+    let gate = HostKeyGate::new();
+    let prompts = gate.prompts();
+    let g = Arc::clone(&gate);
+    let answerer = tokio::spawn(async move {
+        let p = prompts.recv().await.unwrap();
+        g.answer(&p.host, p.port, &p.fingerprint, HostKeyAnswer::Trusted);
+        let p = prompts.recv().await.unwrap();
+        g.answer(&p.host, p.port, &p.fingerprint, HostKeyAnswer::Declined);
+    });
+    let tries = AtomicUsize::new(0);
+    let got = with_trust(&gate, hop_prompt, || {
+        let n = tries.fetch_add(1, Ordering::SeqCst);
+        async move { Err::<i32, _>(format!("unknown-{n}")) }
+    })
+    .await;
+    answerer.await.unwrap();
+    assert!(
+        matches!(&got, Err(Gated::NotTrusted { host, answer: HostKeyAnswer::Declined, .. }) if host == "h1"),
+        "{got:?}"
+    );
+    assert_eq!(tries.load(Ordering::SeqCst), 2, "no retry after a decline");
+}
+
+#[tokio::test]
+async fn the_questions_are_bounded_by_the_jump_limit() {
+    let gate = HostKeyGate::new();
+    let prompts = gate.prompts();
+    let g = Arc::clone(&gate);
+    let answerer = tokio::spawn(async move {
+        let mut n = 0;
+        while let Ok(p) = prompts.recv().await {
+            g.answer(&p.host, p.port, &p.fingerprint, HostKeyAnswer::Trusted);
+            n += 1;
+            if n == dbento_core::MAX_JUMPS + 1 {
+                return (n, prompts);
+            }
+        }
+        (n, prompts)
+    });
+    let tries = AtomicUsize::new(0);
+    let got = tokio::time::timeout(
+        Duration::from_secs(10),
+        with_trust(&gate, hop_prompt, || {
+            let n = tries.fetch_add(1, Ordering::SeqCst);
+            async move { Err::<i32, _>(format!("unknown-{n}")) }
+        }),
+    )
+    .await
+    .expect("a tenth question would wait forever");
+    let (asked, prompts) = answerer.await.unwrap();
+    assert!(matches!(got, Err(Gated::Failed(_))), "{got:?}");
+    assert_eq!(
+        asked,
+        dbento_core::MAX_JUMPS + 1,
+        "one question per possible hop and the target"
+    );
+    assert_eq!(
+        tries.load(Ordering::SeqCst),
+        dbento_core::MAX_JUMPS + 2,
+        "then one last try"
+    );
+    assert!(prompts.try_recv().is_err(), "no further question");
 }

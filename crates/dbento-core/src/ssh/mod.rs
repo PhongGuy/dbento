@@ -4,6 +4,7 @@
 use crate::{ConnectionConfig, Engine, SecretError, SecretStore, SshSecrets, Workspace};
 
 mod auth;
+mod jump;
 mod known_hosts;
 mod link;
 mod openssh;
@@ -17,8 +18,10 @@ pub use known_hosts::{
     trust_host_key, user_known_hosts_lists,
 };
 pub(crate) use link::{Dialer, SshLink, SshStream, resolved, tunnel_target};
-pub use link::{SshEnv, probe_host_key, ssh_channel_check};
-pub use resolve::{ResolvedSsh, SshHome, SshResolveError, resolve_ssh, ssh_warnings};
+pub use link::{SshChainCheck, SshEnv, probe_host_key, ssh_channel_check};
+pub use resolve::{
+    MAX_JUMPS, ResolvedSsh, SshHome, SshHop, SshResolveError, resolve_ssh, ssh_warnings,
+};
 
 /// Whether a connection on `engine` can reach its server through SSH in this build:
 /// Postgres, MySQL/MariaDB and SQL Server always; Redis, SurrealDB and MongoDB with their

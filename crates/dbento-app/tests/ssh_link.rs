@@ -3,8 +3,8 @@
 use dbento_app::host_keys::{HostKeyAnswer, HostKeyPrompt};
 use dbento_app::runner::{Command, Event, RunnerSpec, spawn_on};
 use dbento_app::ssh::{
-    AUTH_HINT, CONNECT_HINT, NO_HOME, SshContext, TUNNEL_HINT, UNKNOWN_KEY_HINT, connect_message,
-    not_trusted, ssh_hint, ssh_secrets, unknown_key,
+    AUTH_HINT, CONNECT_HINT, JUMP_AUTH_HINT, NO_HOME, SshContext, TUNNEL_HINT, UNKNOWN_KEY_HINT,
+    connect_message, not_trusted, ssh_hint, ssh_secrets, unknown_key,
 };
 use dbento_app::ssh::{SshFollow, apply_follow, ssh_follow};
 use dbento_app::ssh::{failure_text, is_ssh_failure, not_trusted_text};
@@ -75,6 +75,7 @@ async fn a_context_without_ssh_has_no_home_and_asks_nobody() {
         port: 22,
         fingerprint: key.fingerprint(),
         key,
+        via: Vec::new(),
     };
     assert_eq!(
         c.gate.wait(prompt).await,
@@ -676,5 +677,42 @@ fn the_ssh_keygen_path_is_quoted_for_the_shell() {
     assert!(
         hint.contains(r"`ssh-keygen -R jump -f '/home/u/it'\''s here/known_hosts'`"),
         "{hint}"
+    );
+}
+
+#[test]
+fn a_hop_prompt_carries_its_route_and_a_hop_sign_in_hint_names_no_secret() {
+    let key = HostKey::from_openssh("inner", 22, KEY)
+        .unwrap()
+        .with_via(vec!["ops@bastion:22".into()]);
+    let e = ConnectError::SshHostKeyUnknown {
+        host: "inner".into(),
+        port: 22,
+        key,
+    };
+    assert_eq!(
+        unknown_key("tun", &e).unwrap().via,
+        ["ops@bastion:22"],
+        "the prompt keeps the route"
+    );
+    let ctx = SshContext::none();
+    let hop = ConnectError::SshAuth {
+        message:
+            "could not sign in as ops@bastion:22 (jump host 1 of 1); tried agent: none reachable"
+                .into(),
+    };
+    let hint = ssh_hint("tun", &hop, &ctx).unwrap();
+    assert_eq!(hint, JUMP_AUTH_HINT, "the jump host hint");
+    assert!(
+        !hint.contains("Edit connection"),
+        "never sends the user to the target's secrets: {hint}"
+    );
+    let direct = ConnectError::SshAuth {
+        message: "could not sign in as ops@db:22; tried password: rejected".into(),
+    };
+    assert_eq!(
+        ssh_hint("tun", &direct, &ctx).as_deref(),
+        Some(AUTH_HINT),
+        "the target keeps its hint"
     );
 }

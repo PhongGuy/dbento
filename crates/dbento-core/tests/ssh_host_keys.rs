@@ -14,7 +14,10 @@ async fn an_unknown_key_is_probed_trusted_and_forgotten() {
     let net = ssh_net().await;
     let t = tunnel(&net, &password_login(), "tls = \"off\"");
     let conn = t.ws.declared("pg").unwrap();
-    let key = match probe_host_key(&t.ws, conn, &t.env()).await.unwrap() {
+    let key = match probe_host_key(&t.ws, conn, &t.env(), &password(SSH_PASSWORD))
+        .await
+        .unwrap()
+    {
         HostKeyStatus::Unknown(key) => key,
         other @ (HostKeyStatus::Trusted | HostKeyStatus::Changed { .. } | _) => panic!("{other:?}"),
     };
@@ -25,7 +28,9 @@ async fn an_unknown_key_is_probed_trusted_and_forgotten() {
         "a probe trusts nothing"
     );
     trust_host_key(&t.paths(), &key).unwrap();
-    let status = probe_host_key(&t.ws, conn, &t.env()).await.unwrap();
+    let status = probe_host_key(&t.ws, conn, &t.env(), &password(SSH_PASSWORD))
+        .await
+        .unwrap();
     assert_eq!(status, HostKeyStatus::Trusted);
     let mut s = t
         .connect(&net, t.env(), password(SSH_PASSWORD))
@@ -37,7 +42,9 @@ async fn an_unknown_key_is_probed_trusted_and_forgotten() {
         forget_host_key(&t.paths(), "127.0.0.1", net.ssh_port()).unwrap(),
         1
     );
-    let status = probe_host_key(&t.ws, conn, &t.env()).await.unwrap();
+    let status = probe_host_key(&t.ws, conn, &t.env(), &password(SSH_PASSWORD))
+        .await
+        .unwrap();
     assert!(matches!(status, HostKeyStatus::Unknown(_)), "{status:?}");
     let ssh_dir = std::fs::read_dir(t.home.path().join(".ssh")).unwrap();
     assert_eq!(ssh_dir.count(), 0, "~/.ssh is never written");
@@ -85,7 +92,10 @@ async fn changed_revoked_and_unreadable_keys_refuse_from_either_file() {
     for (user, mine, problem, file, line) in cases {
         std::fs::write(&user_file, &user).unwrap();
         std::fs::write(&own, &mine).unwrap();
-        match probe_host_key(&t.ws, conn, &t.env()).await.unwrap() {
+        match probe_host_key(&t.ws, conn, &t.env(), &password(SSH_PASSWORD))
+            .await
+            .unwrap()
+        {
             HostKeyStatus::Changed {
                 problem: p,
                 file: f,

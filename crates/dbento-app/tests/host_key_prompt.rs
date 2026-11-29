@@ -25,7 +25,7 @@ const OTHER_KEY: &str =
 
 #[test]
 fn the_question_shows_the_fingerprint_and_declines_by_default() {
-    let ask = host_key_ask("tun", "127.0.0.1", 2222, "SHA256:abc");
+    let ask = host_key_ask("tun", "127.0.0.1", 2222, "SHA256:abc", &[]);
     assert_eq!(
         ask.title.to_string(),
         "Trust the SSH host key of 127.0.0.1:2222?"
@@ -346,5 +346,21 @@ fn test_connection_asks_about_the_host_key_and_uses_the_typed_ssh_password(
     assert_eq!(
         label_of(cx, r.win, "conn-test-result").as_deref(),
         Some("Connected")
+    );
+}
+
+#[test]
+fn a_host_behind_a_jump_host_names_its_route() {
+    let via = vec!["ops@bastion:22".to_owned()];
+    let ask = host_key_ask("tun", "inner", 22, "SHA256:abc", &via);
+    assert_eq!(
+        ask.title.to_string(),
+        "Trust the SSH host key of inner:22 (reached through ops@bastion:22)?",
+        "the route in the title"
+    );
+    let detail = ask.detail.unwrap().to_string();
+    assert!(
+        detail.contains("reached through ops@bastion:22") && detail.contains("SHA256:abc"),
+        "{detail}"
     );
 }
