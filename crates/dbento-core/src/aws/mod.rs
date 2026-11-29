@@ -1,7 +1,14 @@
 //! Region, credential and HTTP helpers shared by the AWS engines.
 
 mod cancel;
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "wired into the clients in Part 2")
+)]
+pub(crate) mod chain;
 mod creds;
+#[cfg(test)]
+pub(crate) mod fake;
 mod http;
 #[cfg_attr(
     not(test),
