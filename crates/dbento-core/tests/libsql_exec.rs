@@ -302,27 +302,37 @@ async fn invalid_utf8_text_is_an_incomplete_result_after_the_rows_before_it() {
             "WITH v(x) AS (VALUES (1), (2), (3)) \
              SELECT CASE WHEN x = 2 THEN CAST(x'ff' AS TEXT) ELSE 'ok' END FROM v",
         );
+        // The columns arrived, so the statement began. sqld aborts at row 2 and may not have
+        // flushed row 1 yet, so 0 or 1 leading rows arrive, and the error counts exactly those.
         let p = script.next().await.unwrap().unwrap();
         let mut stream = p.execute(Limits::default()).await.unwrap();
-        let mut rows = 0;
+        let mut rows = Vec::new();
         let failed = loop {
             match stream.next_batch().await {
-                Ok(Some(b)) => rows += b.len(),
+                Ok(Some(b)) => (0..b.len()).for_each(|r| rows.push(format!("{:?}", b.cell(r, 0)))),
                 Ok(None) => panic!("it ended cleanly"),
                 Err(e) => break e,
             }
         };
-        assert_eq!(rows, 1);
+        assert!(rows.len() <= 1, "row 2 never arrives: {rows:?}");
         assert!(
-            matches!(
-                failed,
-                ExecuteError::IncompleteResult {
-                    rows_delivered: 1,
-                    began: true
-                }
-            ),
-            "{failed:?}"
+            rows.iter()
+                .all(|r| *r == format!("{:?}", CellRef::Text("ok"))),
+            "only the leading row precedes the cut, never a NULL: {rows:?}"
         );
+        let ExecuteError::IncompleteResult {
+            rows_delivered,
+            began,
+        } = failed
+        else {
+            panic!("{failed:?}")
+        };
+        assert_eq!(
+            usize::try_from(rows_delivered).ok(),
+            Some(rows.len()),
+            "rows_delivered counts the rows the caller received"
+        );
+        assert!(began, "the columns arrived, so the statement began");
     }
     assert_eq!(
         one(&mut s, "SELECT 2", Limits::default()).await.rows,
