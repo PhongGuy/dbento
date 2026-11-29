@@ -6,7 +6,7 @@ use dbento_app::ssh::{
     AUTH_HINT, CONNECT_HINT, JUMP_AUTH_HINT, NO_HOME, SshContext, TUNNEL_HINT, UNKNOWN_KEY_HINT,
     connect_message, not_trusted, ssh_hint, ssh_secrets, unknown_key,
 };
-use dbento_app::ssh::{SshFollow, apply_follow, jump_logins, ssh_follow};
+use dbento_app::ssh::{SshFollow, TypedHop, apply_follow, jump_logins, ssh_follow};
 use dbento_app::ssh::{failure_text, is_ssh_failure, not_trusted_text};
 use dbento_core::{
     ConnectError, HostKey, HostKeyProblem, MemoryStore, Secret, SecretError, SecretKey,
@@ -651,7 +651,7 @@ fn apply_follow_moves_then_stores_the_typed_password() {
         "b",
         Some(&home),
     );
-    apply_follow(&store, &f, Some(&Secret::new("x")), None).unwrap();
+    apply_follow(&store, &f, Some(&Secret::new("x")), None, Vec::new()).unwrap();
     let held = |k: &SecretKey| store.get(k).unwrap().is_some();
     assert!(
         held(&pw("b", "ops@jump:22")),
@@ -894,4 +894,117 @@ fn dropping_the_ssh_table_drops_the_hop_entries_too() {
         "target entries, then the hop's"
     );
     assert!(f.hop_keys.is_empty(), "no route left");
+}
+
+#[test]
+fn a_typed_hop_secret_lands_only_under_its_shown_login() {
+    let (_d, home) = home();
+    let ws = at(&tunj("a", &["ops@bastion", "ops@inner"]));
+    let f = ssh_follow(&ws, "a", &ws, "a", Some(&home));
+    let store = MemoryStore::new();
+    let typed: Vec<TypedHop> = vec![
+        (B.to_owned(), Some(Secret::new("hp1")), None),
+        (I.to_owned(), None, Some(Secret::new("hk2"))),
+    ];
+    let problems = apply_follow(&store, &f, None, None, typed).unwrap();
+    assert!(problems.is_empty(), "both hops match: {problems:?}");
+    let got = |k: &SecretKey| store.get(k).unwrap().map(|s| s.expose().to_owned());
+    assert_eq!(
+        got(&hpw("a", B)).as_deref(),
+        Some("hp1"),
+        "hop 1's password"
+    );
+    assert_eq!(
+        got(&hpp("a", I)).as_deref(),
+        Some("hk2"),
+        "hop 2's passphrase"
+    );
+    assert_eq!(got(&hpp("a", B)), None, "nothing typed, nothing stored");
+    assert_eq!(
+        got(&pw("a", "ops@jump:22")),
+        None,
+        "the target's slot is never a hop's"
+    );
+}
+
+#[test]
+fn a_typed_hop_lands_under_the_renamed_connection() {
+    let (_d, home) = home();
+    let f = ssh_follow(
+        &at(&tunj("a", &["ops@bastion"])),
+        "a",
+        &at(&tunj("b", &["ops@bastion"])),
+        "b",
+        Some(&home),
+    );
+    let store = MemoryStore::new();
+    let typed: Vec<TypedHop> = vec![(B.to_owned(), Some(Secret::new("hp1")), None)];
+    assert!(
+        apply_follow(&store, &f, None, None, typed)
+            .unwrap()
+            .is_empty(),
+        "matches"
+    );
+    assert!(
+        store.get(&hpw("b", B)).unwrap().is_some(),
+        "stored under the new name"
+    );
+    assert!(
+        store.get(&hpw("a", B)).unwrap().is_none(),
+        "never under the old one"
+    );
+}
+
+#[test]
+fn a_typed_hop_whose_login_moved_is_not_stored_and_says_the_new_login() {
+    let (_d, home) = home();
+    let f = ssh_follow(
+        &at(&tunj("a", &["ops@bastion", "ops@inner"])),
+        "a",
+        &at(&tunj("a", &["dev@bastion"])),
+        "a",
+        Some(&home),
+    );
+    let store = MemoryStore::new();
+    let typed: Vec<TypedHop> = vec![
+        (B.to_owned(), Some(Secret::new("hp1")), None),
+        (I.to_owned(), Some(Secret::new("hp2")), None),
+        ("ops@far:22".to_owned(), None, None),
+    ];
+    let problems = apply_follow(&store, &f, None, None, typed).unwrap();
+    assert_eq!(
+        problems,
+        vec![
+            "jump host 1 is now dev@bastion:22".to_owned(),
+            "jump host 2 is no longer on the route".to_owned(),
+        ],
+        "each refused hop says why; one with nothing typed says nothing"
+    );
+    for login in [B, "dev@bastion:22", I] {
+        assert!(
+            store.get(&hpw("a", login)).unwrap().is_none(),
+            "nothing stored under {login}"
+        );
+    }
+}
+
+#[test]
+fn an_unresolvable_route_stores_no_typed_hop_secret() {
+    let (_d, home) = home();
+    let f = ssh_follow(
+        &at(&tunj("a", &["ops@bastion"])),
+        "a",
+        &at(&tunj("a", &["ops@bastion", "ops@jump"])),
+        "a",
+        Some(&home),
+    );
+    let store = MemoryStore::new();
+    let typed: Vec<TypedHop> = vec![(B.to_owned(), Some(Secret::new("hp1")), None)];
+    let problems = apply_follow(&store, &f, None, None, typed).unwrap();
+    assert_eq!(
+        problems,
+        vec!["jump host 1 cannot be checked: the route does not resolve".to_owned()],
+        "fails closed"
+    );
+    assert!(store.get(&hpw("a", B)).unwrap().is_none(), "nothing stored");
 }

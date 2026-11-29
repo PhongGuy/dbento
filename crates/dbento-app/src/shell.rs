@@ -4966,7 +4966,7 @@ impl Shell {
 
     // The SSH entries follow the saved connection off the UI thread, since resolving its login
     // reads ~/.ssh/config. A login that cannot be resolved is only worth saying when an SSH
-    // password was typed for it.
+    // password was typed for it; each typed jump host secret that was refused says why.
     fn follow_ssh_secrets(
         &mut self,
         base: Arc<Workspace>,
@@ -4988,13 +4988,25 @@ impl Shell {
         let (old_name, name) = (old_name.to_owned(), name.to_owned());
         let done = cx.background_spawn(async move {
             let follow = ssh_follow(&base, &old_name, &now, &name, home.as_ref());
-            apply_follow(&*store, &follow, password.as_ref(), passphrase.as_ref())?;
-            Ok::<_, SecretError>(follow.problem.filter(|_| password.is_some()))
+            let hops = apply_follow(
+                &*store,
+                &follow,
+                password.as_ref(),
+                passphrase.as_ref(),
+                Vec::new(),
+            )?;
+            let lines: Vec<String> = follow
+                .problem
+                .filter(|_| password.is_some())
+                .into_iter()
+                .chain(hops)
+                .collect();
+            Ok::<_, SecretError>(lines.join("\n"))
         });
         cx.spawn_in(window, async move |_, cx| {
             let detail = match done.await {
-                Ok(None) => return,
-                Ok(Some(problem)) => problem,
+                Ok(lines) if lines.is_empty() => return,
+                Ok(lines) => lines,
                 Err(e) => e.to_string(),
             };
             let _ = cx.update(|window, cx| show_error("SSH secret not saved", detail, window, cx));

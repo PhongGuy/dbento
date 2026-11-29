@@ -397,14 +397,20 @@ pub fn ssh_follow(
     follow
 }
 
+/// A hop's shown login and what was typed for it: (login, password, key passphrase).
+pub type TypedHop = (String, Option<Secret>, Option<Secret>);
+
 /// Carries out `follow` on `store`: moves, drops, then stores the typed `password` and
-/// `passphrase` at their entries (a typed secret without an entry is not stored).
+/// `passphrase` at their entries (a typed secret without an entry is not stored). Each typed
+/// hop lands only when the saved route still has its shown login at that place; otherwise
+/// one line per refused hop says why, naming logins only.
 pub fn apply_follow(
     store: &dyn SecretStore,
     follow: &SshFollow,
     password: Option<&Secret>,
     passphrase: Option<&Secret>,
-) -> Result<(), SecretError> {
+    typed_hops: Vec<TypedHop>,
+) -> Result<Vec<String>, SecretError> {
     for (from, to) in &follow.moves {
         move_secret(store, from, to)?;
     }
@@ -419,5 +425,31 @@ pub fn apply_follow(
             store.set(key, secret)?;
         }
     }
-    Ok(())
+    // A secret typed against one login must never land under another: an unresolved route
+    // or a hop that changed under the dialog refuses it rather than guess.
+    let mut problems = Vec::new();
+    for (n, (shown, password, passphrase)) in (1..).zip(typed_hops) {
+        if password.is_none() && passphrase.is_none() {
+            continue;
+        }
+        let at = n - 1;
+        if follow.problem.is_some() {
+            problems.push(format!(
+                "jump host {n} cannot be checked: the route does not resolve"
+            ));
+            continue;
+        }
+        match (follow.hop_logins.get(at), follow.hop_keys.get(at)) {
+            (Some(login), Some((password_to, passphrase_to))) if *login == shown => {
+                for (key, secret) in [(password_to, password), (passphrase_to, passphrase)] {
+                    if let Some(secret) = secret {
+                        store.set(key, &secret)?;
+                    }
+                }
+            }
+            (Some(login), _) => problems.push(format!("jump host {n} is now {login}")),
+            (None, _) => problems.push(format!("jump host {n} is no longer on the route")),
+        }
+    }
+    Ok(problems)
 }
