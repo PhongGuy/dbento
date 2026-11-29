@@ -66,7 +66,7 @@ A connection name matches `[A-Za-z0-9_-]+`.
 | `mongodb` | `uri` (`mongodb://` or `mongodb+srv://`) | `secret`, only with a user in `uri` (`"none"` is always accepted) |
 | `surrealdb` | `host`, `namespace`, `database` | `port` (8000), `user`, `auth_level` (`root`, `namespace` or `database`, required with `user`), `secret` (only with `user`; `"none"` is always accepted), `tls`, `tls_ca`, `ssh` |
 | `redis` | none | `host` (`127.0.0.1`), `port` (6379), `database` (a DB index, `0`), `user`, `secret`, `tls`, `tls_ca`, `tls_cert`, `tls_key`, `ssh` |
-| `dynamodb` | none | `region`, `endpoint`, `access_key_id`, `profile`, `secret` (only with `access_key_id`, and never `"none"` there), `consistent_read` (bool) |
+| `dynamodb` | none | `region`, `endpoint`, `access_key_id`, `profile`, `secret` (only with `access_key_id`, and never `"none"` there), `consistent_read` (bool), `ssh` |
 | `s3` | none | `region`, `endpoint`, `access_key_id`, `profile`, `secret` (only with `access_key_id`, and never `"none"` there), `virtual_hosted` (bool, only with `endpoint`), `buckets` (a non-empty list of distinct bucket names, each without whitespace, a comma or `/`) |
 
 Further rules:
@@ -94,7 +94,7 @@ Further rules:
 
 ## SSH tunnels
 
-A server connection (`postgres`, `mysql`, `mssql`, `surrealdb`, `redis` or `mongodb`) may be
+A server connection (`postgres`, `mysql`, `mssql`, `surrealdb`, `redis`, `mongodb` or `dynamodb`) may be
 reached through an SSH tunnel, written as a sub-table directly under its entry:
 
 ```toml
@@ -118,9 +118,14 @@ in `dbento.toml` win over `~/.ssh/config`. A derived child connection uses its p
 For MongoDB, the hosts in `uri` and the members a replica set reports are resolved on the SSH
 host's side, while the SRV and TXT records of a `mongodb+srv` uri are resolved on this machine.
 
+For DynamoDB, the `endpoint` host is resolved on the SSH host's side and its certificate is
+checked against that name; a plain `http` endpoint must then be the SSH host's own loopback.
+Credentials are still resolved on this machine, and `HTTPS_PROXY` is not applied to a tunnelled
+connection.
+
 Refused with `invalid` when the file is read:
 
-- `ssh` on `dynamodb`, `s3`, `sqlite` or `duckdb`;
+- `ssh` on `s3`, `sqlite` or `duckdb`;
 - `ssh` on a Postgres connection whose `host` is a unix socket directory (starts with `/`);
 - `ssh` on a MongoDB connection whose `uri` names a unix socket host (ending in `.sock`);
 - an empty or blank `host`, a `port` of 0, or an `auth` word other than the three above;

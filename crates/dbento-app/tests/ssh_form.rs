@@ -1,7 +1,8 @@
 //! The SSH section's values as dbento.toml gets them: untouched keys keep their spelling.
 use dbento_app::ssh_form::{
-    SSH_HOST_NOTE, SSH_MONGO_HOST_NOTE, SshAuthChoice, SshField, SshTyped, identity_warning,
-    shows_passphrase, shows_password, ssh_host_note, ssh_shown, ssh_spec, takes_ssh,
+    SSH_DYNAMO_HOST_NOTE, SSH_HOST_NOTE, SSH_MONGO_HOST_NOTE, SshAuthChoice, SshField, SshTyped,
+    identity_warning, shows_passphrase, shows_password, ssh_host_note, ssh_shown, ssh_spec,
+    takes_ssh,
 };
 use dbento_core::{Engine, SshAuth, SshSpec, ssh_tunnels};
 use std::path::Path;
@@ -171,8 +172,9 @@ fn only_an_absolute_identity_outside_home_warns() {
 }
 
 #[test]
-fn mongodb_gets_its_own_host_note() {
+fn mongodb_and_dynamodb_get_their_own_host_notes() {
     assert_eq!(ssh_host_note(Engine::Mongodb), SSH_MONGO_HOST_NOTE);
+    assert_eq!(ssh_host_note(Engine::Dynamodb), SSH_DYNAMO_HOST_NOTE);
     for e in [
         Engine::Postgres,
         Engine::Mysql,

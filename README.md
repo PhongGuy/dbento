@@ -183,7 +183,7 @@ Dbento stores no AWS credential and copies nothing from `~/.aws` into its own fi
 
 ### SSH tunnels
 
-A Postgres, MySQL or MariaDB, SQL Server, SurrealDB, MongoDB or Redis connection can go through an SSH server, written as an `ssh` sub-table under the connection. `host` can be a `Host` alias from `~/.ssh/config`, which also supplies the port, user and key unless `dbento.toml` sets them. The connection's own `host` is then resolved on the SSH server's side, and TLS still checks the database's name, not the tunnel's. For MongoDB the hosts in `uri` and the members a replica set reports are resolved on the SSH server, while a `mongodb+srv` uri's SRV and TXT records are looked up on this machine.
+A Postgres, MySQL or MariaDB, SQL Server, SurrealDB, MongoDB, Redis or DynamoDB connection can go through an SSH server, written as an `ssh` sub-table under the connection. `host` can be a `Host` alias from `~/.ssh/config`, which also supplies the port, user and key unless `dbento.toml` sets them. The connection's own `host` is then resolved on the SSH server's side, and TLS still checks the database's name, not the tunnel's. For MongoDB the hosts in `uri` and the members a replica set reports are resolved on the SSH server, while a `mongodb+srv` uri's SRV and TXT records are looked up on this machine. For DynamoDB the API requests go through the tunnel, while profiles, SSO and instance-metadata credentials are still resolved on this machine. A plain `http` endpoint then means the SSH server's own loopback. S3 connections cannot use an SSH tunnel.
 
 ```toml
 [connections.app-prod.ssh]
