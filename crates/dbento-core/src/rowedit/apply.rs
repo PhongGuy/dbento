@@ -101,7 +101,8 @@ impl Applied {
             | ExecuteError::StoppedAtDrainCap
             | ExecuteError::Syntax { .. }
             | ExecuteError::ResultExpired
-            | ExecuteError::SessionEnded { .. }) => ApplyError::CommitUnknown(other),
+            | ExecuteError::SessionEnded { .. }
+            | ExecuteError::IncompleteResult { .. }) => ApplyError::CommitUnknown(other),
         })
     }
 
@@ -422,6 +423,7 @@ fn failure_message(e: ExecuteError) -> String {
         | ExecuteError::StoppedAtDrainCap
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired
-        | ExecuteError::SessionEnded { .. }) => other.to_string(),
+        | ExecuteError::SessionEnded { .. }
+        | ExecuteError::IncompleteResult { .. }) => other.to_string(),
     }
 }

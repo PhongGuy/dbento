@@ -509,7 +509,8 @@ impl Owed {
             | ExecuteError::StoppedAtDrainCap
             | ExecuteError::Syntax { .. }
             | ExecuteError::ResultExpired
-            | ExecuteError::SessionEnded { .. }) => drop(self.statement.get_or_insert(e)),
+            | ExecuteError::SessionEnded { .. }
+            | ExecuteError::IncompleteResult { .. }) => drop(self.statement.get_or_insert(e)),
         }
     }
 

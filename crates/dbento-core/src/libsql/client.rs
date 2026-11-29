@@ -14,6 +14,7 @@ use rustls::pki_types::ServerName;
 use serde_json::Value;
 use tokio_rustls::TlsConnector;
 
+use crate::libsql::cursor::Cursor;
 use crate::postgres::rustls_config;
 use crate::session::refused;
 use crate::ssh::Dialer;
@@ -192,7 +193,9 @@ pub(crate) struct Client {
     origin: Origin,
     token: Option<Secret>,
     tls: Option<Arc<rustls::ClientConfig>>,
-    idle: Mutex<Option<Conn>>,
+    /// Shared with each cursor, which parks its connection here once its body is read.
+    idle: Arc<Mutex<Option<Conn>>>,
+    max_line: usize,
 }
 
 impl Client {
@@ -227,12 +230,50 @@ impl Client {
             origin,
             token: token.filter(|t| !t.expose().is_empty()).cloned(),
             tls,
-            idle: Mutex::new(None),
+            idle: Arc::new(Mutex::new(None)),
+            max_line: MAX_LINE,
         })
     }
 
     pub(crate) fn origin(&self) -> &Origin {
         &self.origin
+    }
+
+    /// The same client with a smaller line cap, so tests can reach it.
+    #[cfg(test)]
+    pub(crate) fn with_max_line(mut self, max: usize) -> Client {
+        self.max_line = max;
+        self
+    }
+
+    /// POST `{"baton", "batch": {"steps": [{"stmt": {"sql", "want_rows": true}}]}}` to
+    /// `<prefix>/v3/cursor`; a non-200 head is `HttpError::Status`. Unbounded: callers bound it.
+    pub(crate) async fn cursor(&self, baton: Option<&str>, sql: &str) -> Result<Cursor, HttpError> {
+        let body = serde_json::json!({
+            "baton": baton,
+            "batch": {"steps": [{"stmt": {"sql": sql, "want_rows": true}}]},
+        });
+        let (conn, response) = self
+            .post("v3/cursor", body.to_string().into_bytes())
+            .await?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            let location = response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let bytes = read_all(response.into_body()).await?;
+            self.keep(conn);
+            return Err(HttpError::status(status, &bytes, location, self.token()));
+        }
+        Ok(Cursor::new(
+            response.into_body(),
+            conn,
+            Arc::clone(&self.idle),
+            self.origin.clone(),
+            self.max_line,
+        ))
     }
 
     /// POST `{baton, requests}` to `<prefix>/v3/pipeline`, within CALL_BOUND.
@@ -391,9 +432,7 @@ impl Client {
 
     /// Puts a connection whose body was read to its end back into the idle slot.
     pub(crate) fn keep(&self, conn: Conn) {
-        if !conn.sender.is_closed() {
-            *self.idle.lock().unwrap_or_else(PoisonError::into_inner) = Some(conn);
-        }
+        park(&self.idle, conn);
     }
 
     /// A new connection: TCP, then TLS for `https` (no ALPN, so the server stays on HTTP/1.1).
@@ -426,6 +465,13 @@ impl Client {
                 )
             })?;
         handshake(TokioIo::new(stream)).await
+    }
+}
+
+/// Puts a connection whose body was read to its end into `slot`, unless the server closed it.
+pub(crate) fn park(slot: &Mutex<Option<Conn>>, conn: Conn) {
+    if !conn.sender.is_closed() {
+        *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(conn);
     }
 }
 

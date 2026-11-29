@@ -453,7 +453,8 @@ pub enum ExecuteError {
     #[non_exhaustive]
     Database {
         /// SQLSTATE on Postgres, the extended result code in decimal on SQLite, the error
-        /// number in decimal on MySQL and SQL Server.
+        /// number in decimal on MySQL and SQL Server, Hrana's code name, such as
+        /// `SQLITE_CONSTRAINT`, on libsql.
         code: String,
         /// The server's SQLSTATE on MySQL; `None` on Postgres, SQLite and SQL Server.
         sqlstate: Option<String>,
@@ -524,6 +525,26 @@ pub enum ExecuteError {
         /// Why it ended.
         reason: String,
     },
+    /// The server's answer ended before the statement did; never a success or a truncation.
+    #[error("{}", incomplete_text(*began))]
+    IncompleteResult {
+        /// Rows handed over before the cut.
+        rows_delivered: u64,
+        /// Whether the statement had started: its columns arrived.
+        began: bool,
+    },
+}
+
+/// The text of `IncompleteResult`: a cut before the columns points at the path to the server, one
+/// after them at the server itself.
+fn incomplete_text(began: bool) -> &'static str {
+    if began {
+        "the server ended the result part way; one known cause is TEXT that is not valid UTF-8 \
+         (CAST(col AS BLOB) shows it)"
+    } else {
+        "the server ended the statement before it started (a proxy, the network or a server \
+         refusal)"
+    }
 }
 
 impl ExecuteError {

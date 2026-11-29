@@ -62,6 +62,21 @@ pub(crate) fn reply(status: &str, headers: &str, body: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+/// A chunked NDJSON reply, one chunk per line; without `end` the terminating chunk is missing.
+pub(crate) fn chunked(lines: &[&str], end: bool) -> Vec<u8> {
+    let mut out = b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n\
+        transfer-encoding: chunked\r\nconnection: close\r\n\r\n"
+        .to_vec();
+    for line in lines {
+        let l = format!("{line}\n");
+        out.extend_from_slice(format!("{:x}\r\n{l}\r\n", l.len()).as_bytes());
+    }
+    if end {
+        out.extend_from_slice(b"0\r\n\r\n");
+    }
+    out
+}
+
 /// A workspace holding one libsql connection `t` on `url` with no secret.
 pub(crate) fn workspace(url: &str) -> Workspace {
     let text = format!(
