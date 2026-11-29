@@ -14,7 +14,9 @@ use super::command::{self, S3Command};
 use super::errors::{BUCKETS_HINT, S3Failure, classify, execute_error, wrong_region_hint};
 use super::lex::{S3Statement, SyntaxError, parse_script};
 use super::stream::{PAGE_KEYS, Row, S3Cell, S3Stream, Shared, list_columns};
+use crate::aws::chain::CREDENTIAL_BOUND;
 use crate::aws::https_client;
+use crate::aws::identity::{AwsFiles, identify};
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::session::{
     CancelHandle, Classification, ConnectError, ConnectParams, Driver, ExecuteError, ExtendError,
@@ -150,10 +152,21 @@ impl Driver for S3Session {
 
     async fn connect(params: ConnectParams<'_>) -> Result<Self, ConnectError> {
         let conn = params.conn;
-        let settings =
-            ClientSettings::from_connection(conn, params.secret, |k| std::env::var(k).ok())?;
+        // Credentials resolve before the ping, on the same HTTP client, so a slow credential
+        // source reports as a credential timeout rather than an endpoint that did not answer.
+        let http = https_client();
+        let identity = identify(
+            conn,
+            params.secret,
+            &|k: &str| std::env::var(k).ok(),
+            http.clone(),
+            &AwsFiles::Default,
+            CREDENTIAL_BOUND,
+        )
+        .await?;
+        let settings = ClientSettings::from_identity(conn, identity)?;
         let buckets = conn.buckets().map(<[String]>::to_vec);
-        S3Session::open(settings, buckets, params.timeout, https_client()).await
+        S3Session::open(settings, buckets, params.timeout, http).await
     }
 
     fn start_script(&mut self, sql: &str) -> S3Script {

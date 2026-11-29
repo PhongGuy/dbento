@@ -299,3 +299,32 @@ fn checksums_are_only_when_required_on_a_custom_endpoint() {
         Some(&ResponseChecksumValidation::WhenSupported)
     );
 }
+
+#[test]
+fn settings_take_the_identity_the_endpoint_and_the_addressing() {
+    use aws_sdk_s3::config::{Credentials, SharedCredentialsProvider};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("dbento.toml"),
+        "dbento = 1\n[connections.a]\nengine = \"s3\"\n\
+        endpoint = \"http://LOCALHOST:5000/\"\nvirtual_hosted = true\nprofile = \"dev\"\n",
+    )
+    .unwrap();
+    let ws = crate::workspace::Workspace::open(dir.path()).unwrap();
+    let identity = crate::aws::identity::AwsIdentity {
+        region: "auto".into(),
+        credentials: SharedCredentialsProvider::new(Credentials::new(
+            "AKIDA", "s", None, None, "test",
+        )),
+        source: "profile `dev`".into(),
+    };
+    let s = ClientSettings::from_identity(ws.declared("a").unwrap(), identity).unwrap();
+    assert_eq!(
+        (s.region.as_str(), s.endpoint.as_deref(), s.virtual_hosted),
+        ("auto", Some("http://localhost:5000"), true)
+    );
+    assert_eq!(
+        (s.credential_source.as_str(), s.max_attempts),
+        ("profile `dev`", 3)
+    );
+}
