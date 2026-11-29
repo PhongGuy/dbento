@@ -154,7 +154,7 @@ consistent_read = true
 [connections.assets]
 engine = "s3"
 region = "eu-north-1"
-access_key_id = "AKIAEXAMPLEKEYID"
+profile = "assets-reader"
 buckets = ["app-assets", "app-exports"]
 
 [connections.graph]
@@ -168,12 +168,18 @@ auth_level = "database"
 
 - **MongoDB** takes everything in `uri`, options such as `authSource` and `tls=true` included. A password in `uri` is refused; the secret is stored like any other.
 - **Redis and Valkey** take `host` (default `127.0.0.1`), `port` (6379), `user`, and `database` as a DB index (0 when left out).
-- **DynamoDB** takes `region`, else `AWS_REGION` or `AWS_DEFAULT_REGION`, and an `endpoint` for a local server; plain `http` is allowed only on this machine. With `access_key_id` the secret access key is the connection's secret; without it the credentials come from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`. `consistent_read = true` makes reads strongly consistent.
+- **DynamoDB** takes `region`, else the profile's region, `AWS_REGION` or `AWS_DEFAULT_REGION`, and an `endpoint` for a local server; plain `http` is allowed only on this machine. Its credentials come from one of three places (see [AWS credentials](#aws-credentials) below): with `access_key_id` the secret access key is the connection's secret; with `profile` they come from that profile in `~/.aws/config`; with neither, from the AWS default chain. `profile` and `access_key_id` are exclusive. `consistent_read = true` makes reads strongly consistent.
 - **S3** takes `region` and its credentials the same way as DynamoDB, and an `endpoint` for an S3-compatible store such as MinIO, with the same rule for plain `http`. With an `endpoint` requests use path-style URLs, unless `virtual_hosted = true` puts the bucket in the host name; without one they go to AWS. `secret` is allowed only with `access_key_id`, and never as `"none"`. `buckets` lists the buckets to show, for keys that may not call `ListBuckets`; without it the explorer and `ls` list every bucket the keys can see.
 - **SurrealDB** takes `host`, `port` (8000), `namespace`, `database`, and with a `user` an `auth_level` of `root`, `namespace` or `database`. Without a user the session is anonymous.
 - **SQL Server** can take a `read_only_user`, a user that can only read, for its read-only work (see [Safety the database enforces](#safety-the-database-enforces)).
 
 A Postgres or SQL Server connection can also reach the other databases on its server. Set `databases` to a list of names, such as `databases = ["billing", "audit"]`, or to `"all"`, and each database becomes a child connection named `<parent>/<database>`, for example `app-dev/billing`. A child uses its parent's credentials and safety settings, and works anywhere a connection name does: the app's explorer, `dbento query`, `dbento run`, `dbento connections`, and the MCP server, where `list_databases` lists a parent's databases. In the app, the connection dialog's Databases field sets the same list.
+
+### AWS credentials
+
+A DynamoDB or S3 connection with `profile` uses that profile from `~/.aws/config` and `~/.aws/credentials`: static keys, `source_profile` with `role_arn`, `credential_process`, or IAM Identity Center (SSO). An explicit profile never uses the `AWS_*` key variables. With neither `profile` nor `access_key_id`, Dbento walks the AWS default chain in this order: the environment (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`), the profile named by `AWS_PROFILE` or else `default`, web identity, the container's credentials, and the instance metadata service. When nothing works, the error names every step it tried and why each failed; an expired SSO login also suggests running `aws sso login --profile <name>`. Expiring role and SSO credentials refresh during a session.
+
+Dbento stores no AWS credential and copies nothing from `~/.aws` into its own files, keychain or caches. The one write is the AWS SDK's own: refreshing an SSO token rewrites the token file in `~/.aws/sso/cache`, exactly as the AWS CLI does. A `credential_process` command runs as written in your config; if it outlives Dbento's time limit for loading credentials, the connection fails but the command is not killed. A global `AWS_ENDPOINT_URL` also redirects the STS and SSO calls, as it does for the AWS CLI; set `endpoint` on the connection to point only DynamoDB or S3 elsewhere. For the MCP server, use a profile that assumes a read-only role: IAM is what stops an AI client from writing to DynamoDB or S3.
 
 ### SSH tunnels
 

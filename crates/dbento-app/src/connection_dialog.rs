@@ -83,6 +83,8 @@ pub enum Field {
     Region,
     /// The DynamoDB endpoint override.
     Endpoint,
+    /// The AWS profile from `~/.aws/config`, exclusive with the access key ID.
+    Profile,
     /// The DynamoDB access key ID.
     AccessKeyId,
     /// The S3 buckets to list, comma or space separated.
@@ -126,7 +128,7 @@ pub fn placeholder(field: Field) -> Option<&'static str> {
         Field::AuthLevel => Some("root, namespace or database"),
         Field::Region => Some("e.g. eu-west-1"),
         Field::Endpoint => Some("optional"),
-        Field::AccessKeyId => Some("optional"),
+        Field::Profile | Field::AccessKeyId => Some("optional"),
         Field::Buckets => Some("e.g. logs, media"),
         Field::Timeout => Some("e.g. 30s"),
         Field::Folder => Some("e.g. Production"),
@@ -263,6 +265,7 @@ pub struct ConnectionForm {
     auth_level: Entity<InputState>,
     region: Entity<InputState>,
     endpoint: Entity<InputState>,
+    profile: Entity<InputState>,
     access_key_id: Entity<InputState>,
     buckets: Entity<InputState>,
     timeout: Entity<InputState>,
@@ -360,6 +363,7 @@ impl ConnectionForm {
         let auth_level = text(Field::AuthLevel, &shown.auth_level);
         let region = text(Field::Region, &shown.region);
         let endpoint = text(Field::Endpoint, &shown.endpoint);
+        let profile = text(Field::Profile, &shown.profile);
         let access_key_id = text(Field::AccessKeyId, &shown.access_key_id);
         let buckets = text(Field::Buckets, &shown.buckets);
         let timeout = text(Field::Timeout, &shown.timeout);
@@ -399,6 +403,7 @@ impl ConnectionForm {
             &key_passphrase,
             &region,
             &endpoint,
+            &profile,
             &access_key_id,
             &ssh_host,
             &ssh_port,
@@ -455,6 +460,7 @@ impl ConnectionForm {
             auth_level,
             region,
             endpoint,
+            profile,
             access_key_id,
             buckets,
             timeout,
@@ -583,6 +589,7 @@ impl ConnectionForm {
             (Field::AuthLevel, was.auth_level, now.auth_level),
             (Field::Region, was.region, now.region),
             (Field::Endpoint, was.endpoint, now.endpoint),
+            (Field::Profile, was.profile, now.profile),
             (Field::AccessKeyId, was.access_key_id, now.access_key_id),
             (Field::Buckets, was.buckets, now.buckets),
             (Field::Timeout, was.timeout, now.timeout),
@@ -724,6 +731,7 @@ impl ConnectionForm {
             Field::AuthLevel => &self.auth_level,
             Field::Region => &self.region,
             Field::Endpoint => &self.endpoint,
+            Field::Profile => &self.profile,
             Field::AccessKeyId => &self.access_key_id,
             Field::Buckets => &self.buckets,
             Field::Timeout => &self.timeout,
@@ -1138,6 +1146,7 @@ impl ConnectionForm {
                         Field::ReadOnlyUser => (&shown.read_only_user, &mut spec.read_only_user),
                         Field::Region => (&shown.region, &mut spec.region),
                         Field::Endpoint => (&shown.endpoint, &mut spec.endpoint),
+                        Field::Profile => (&shown.profile, &mut spec.profile),
                         Field::AccessKeyId => (&shown.access_key_id, &mut spec.access_key_id),
                         Field::Name
                         | Field::Buckets
@@ -1548,7 +1557,7 @@ impl ConnectionForm {
         if self.secret_waits(cx) {
             return vec![Self::help_line(
                 "conn-secret-from-env".into(),
-                "No secret needed: credentials come from the AWS_* environment variables.",
+                "No secret needed: credentials come from the profile or the AWS default chain.",
                 cx,
             )];
         }
@@ -2350,6 +2359,7 @@ struct Shown {
     auth_level: String,
     region: String,
     endpoint: String,
+    profile: String,
     access_key_id: String,
     buckets: String,
     timeout: String,
@@ -2382,6 +2392,7 @@ impl Shown {
             Field::AuthLevel => &self.auth_level,
             Field::Region => &self.region,
             Field::Endpoint => &self.endpoint,
+            Field::Profile => &self.profile,
             Field::AccessKeyId => &self.access_key_id,
             Field::Buckets => &self.buckets,
             Field::Timeout => &self.timeout,
@@ -2430,6 +2441,7 @@ impl Shown {
                 .unwrap_or_default(),
             region: text(&spec.region),
             endpoint: text(&spec.endpoint),
+            profile: text(&spec.profile),
             access_key_id: text(&spec.access_key_id),
             buckets: spec
                 .buckets
@@ -2561,6 +2573,7 @@ fn field_of(key: &str) -> Option<(Field, &'static str)> {
         "auth_level" => (Field::AuthLevel, "conn-auth-level"),
         "region" => (Field::Region, "conn-region"),
         "endpoint" => (Field::Endpoint, "conn-endpoint"),
+        "profile" => (Field::Profile, "conn-profile"),
         "access_key_id" => (Field::AccessKeyId, "conn-access-key-id"),
         "buckets" => (Field::Buckets, "conn-buckets"),
         _ => return None,
@@ -2605,6 +2618,7 @@ fn clear_other_engine(spec: &mut ConnectionSpec) {
         ("read_only_user", &mut spec.read_only_user),
         ("region", &mut spec.region),
         ("endpoint", &mut spec.endpoint),
+        ("profile", &mut spec.profile),
         ("access_key_id", &mut spec.access_key_id),
     ] {
         if !has(key) {

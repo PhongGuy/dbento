@@ -411,7 +411,8 @@ fn help(mut f: FormField, text: &'static str) -> FormField {
     f
 }
 
-/// The region and signing key DynamoDB and S3 share: each falls back to the AWS_* variables.
+/// The region and credentials DynamoDB and S3 share: a profile or a key, else the AWS default
+/// chain.
 /// The region field differs per engine in its placeholder and help.
 fn aws_sections(region: FormField) -> Vec<FormSection> {
     vec![
@@ -429,6 +430,11 @@ fn aws_sections(region: FormField) -> Vec<FormSection> {
             "Authentication",
             vec![
                 help(
+                    field("profile", "AWS profile", FieldKind::Text, "optional", false),
+                    "A profile from ~/.aws/config, used instead of an access key. Leave both \
+                     empty for the AWS default chain.",
+                ),
+                help(
                     field(
                         "access_key_id",
                         "Access key ID",
@@ -436,8 +442,8 @@ fn aws_sections(region: FormField) -> Vec<FormSection> {
                         "optional",
                         false,
                     ),
-                    "Leave empty to take AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and \
-                         AWS_SESSION_TOKEN from the environment.",
+                    "Leave empty to use the profile, or AWS_ACCESS_KEY_ID and the rest of the \
+                     AWS default chain.",
                 ),
                 field("secret", "Secret access key", FieldKind::Secret, "", false),
             ],

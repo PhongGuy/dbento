@@ -15,7 +15,7 @@ const ENGINES: [Engine; 10] = [
 ];
 /// Engine-specific keys the parser knows; the TLS kind's file keys and `settings` are not
 /// form fields of their own.
-const SERVER_KEYS: [&str; 18] = [
+const SERVER_KEYS: [&str; 19] = [
     "path",
     "host",
     "port",
@@ -29,6 +29,7 @@ const SERVER_KEYS: [&str; 18] = [
     "auth_level",
     "region",
     "endpoint",
+    "profile",
     "access_key_id",
     "consistent_read",
     "databases",
@@ -85,7 +86,11 @@ fn parses(engine: Engine, lines: &[String]) -> Result<Workspace, String> {
 #[test]
 fn every_descriptor_key_parses_and_every_required_key_is_required() {
     for engine in ENGINES {
-        let fields = fields(engine);
+        // `profile` is exclusive with `access_key_id`, so the all-keys connection leaves it out.
+        let fields: Vec<FormField> = fields(engine)
+            .into_iter()
+            .filter(|f| f.key != "profile")
+            .collect();
         let all = lines(&fields, false);
         assert!(
             parses(engine, &all).is_ok(),
@@ -106,6 +111,26 @@ fn every_descriptor_key_parses_and_every_required_key_is_required() {
                 f.key
             );
         }
+    }
+}
+
+#[test]
+fn a_profile_parses_alone_and_is_refused_beside_an_access_key() {
+    for engine in [Engine::Dynamodb, Engine::S3] {
+        let ws = parses(engine, &["profile = \"dev\"".to_owned()]).unwrap();
+        assert_eq!(
+            ws.declared("c").unwrap().profile(),
+            Some("dev"),
+            "{engine:?}"
+        );
+        let both = [
+            "profile = \"dev\"".to_owned(),
+            "access_key_id = \"A\"".to_owned(),
+        ];
+        assert!(
+            parses(engine, &both).unwrap_err().contains("exclusive"),
+            "{engine:?}"
+        );
     }
 }
 
@@ -352,6 +377,7 @@ fn the_dynamodb_descriptor_pins_its_fields_sections_and_help() {
         [
             ("region", "Region", false, FieldKind::Text),
             ("endpoint", "Endpoint", false, FieldKind::Text),
+            ("profile", "AWS profile", false, FieldKind::Text),
             ("access_key_id", "Access key ID", false, FieldKind::Text),
             ("secret", "Secret access key", false, FieldKind::Secret),
             (
@@ -394,6 +420,7 @@ fn the_s3_descriptor_pins_its_fields_sections_and_help() {
                 false,
                 FieldKind::Flag
             ),
+            ("profile", "AWS profile", false, FieldKind::Text),
             ("access_key_id", "Access key ID", false, FieldKind::Text),
             ("secret", "Secret access key", false, FieldKind::Secret),
             ("buckets", "Buckets", false, FieldKind::Names),
