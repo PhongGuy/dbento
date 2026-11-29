@@ -27,6 +27,8 @@ use tokio_postgres::{Client, Config, NoTls, config::Host};
 mod duck;
 #[cfg(feature = "dynamodb")]
 mod dynamo;
+#[cfg(feature = "libsql")]
+mod libsql;
 #[cfg(feature = "mongodb")]
 mod mongo;
 #[cfg(feature = "mongodb")]
@@ -50,6 +52,8 @@ pub use self::redis::*;
 pub use duck::duckdb_file;
 #[cfg(feature = "dynamodb")]
 pub use dynamo::*;
+#[cfg(feature = "libsql")]
+pub use libsql::*;
 #[cfg(feature = "mongodb")]
 pub use mongo::*;
 #[cfg(feature = "mongodb")]
