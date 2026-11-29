@@ -420,3 +420,83 @@ fn an_unresolvable_route_shows_one_dim_line_and_no_fields(cx: &mut TestAppContex
     assert!(!present(cx, o.win, "conn-jump-1-password"), "no fields");
     assert!(!present(cx, o.win, "conn-jump-hosts"), "no section");
 }
+
+/// `tun` through `bastion`, whose user comes from the test home's ssh config.
+const TUN_BASTION: &str = "\n[connections.tun]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.tun.ssh]\nhost = \"jump\"\nuser = \"ops\"\njump = [\"bastion\"]\n";
+
+#[gpui_kit::test]
+fn saving_stores_each_typed_hop_secret_under_its_login(cx: &mut TestAppContext) {
+    let o = opened(cx, "", TUNJ, 0);
+    let (st, dir) = store_and_dir(cx, &o);
+    support::gear(cx, o.win, "tun");
+    form(cx, &o);
+    wait_real(cx, "the jump hosts", |cx| {
+        present(cx, o.win, "conn-jump-hosts")
+    });
+    type_hop(cx, &o, 1, JumpSecret::Password, "hp1");
+    type_hop(cx, &o, 2, JumpSecret::KeyPassphrase, "hk2");
+    click_id(cx, o.win, "conn-save");
+    let p1 = SecretKey::ssh_jump_password(&dir, "tun", "ops@bastion:22");
+    let k2 = SecretKey::ssh_jump_key_passphrase(&dir, "tun", "dev@inner:2222");
+    wait_real(cx, "the stored hop secrets", |_| {
+        st.get(&p1).unwrap().is_some() && st.get(&k2).unwrap().is_some()
+    });
+    assert_eq!(
+        st.get(&p1).unwrap().unwrap().expose(),
+        "hp1",
+        "hop 1's password"
+    );
+    assert_eq!(
+        st.get(&k2).unwrap().unwrap().expose(),
+        "hk2",
+        "hop 2's passphrase"
+    );
+    assert!(
+        st.get(&SecretKey::ssh_password(&dir, "tun", "ops@jump:22"))
+            .unwrap()
+            .is_none(),
+        "the target's password slot is untouched"
+    );
+    let text = toml(&o);
+    assert!(
+        !text.contains("hp1") && !text.contains("hk2"),
+        "never in the file: {text}"
+    );
+}
+
+#[gpui_kit::test]
+fn a_hop_login_that_changed_under_the_dialog_stores_nothing_and_says_so(cx: &mut TestAppContext) {
+    let o = opened(cx, "", TUN_BASTION, 0);
+    let (st, dir) = store_and_dir(cx, &o);
+    support::gear(cx, o.win, "tun");
+    form(cx, &o);
+    wait_real(cx, "the jump hosts", |cx| {
+        present(cx, o.win, "conn-jump-hosts")
+    });
+    assert_eq!(
+        label_of(cx, o.win, "conn-jump-1-login").as_deref(),
+        Some("tester@bastion:22"),
+        "the home's user, before the config names one"
+    );
+    // The app's SSH home is `<files>/ssh-home`; a config edit now resolves the hop as `dev`.
+    let ssh_dir = o.files.path().join("ssh-home/.ssh");
+    std::fs::create_dir_all(&ssh_dir).unwrap();
+    std::fs::write(ssh_dir.join("config"), "Host bastion\n  User dev\n").unwrap();
+    type_hop(cx, &o, 1, JumpSecret::Password, "hp1");
+    click_id(cx, o.win, "conn-save");
+    wait_real(cx, "the notice", |cx| present(cx, o.win, "save-error-ok"));
+    let detail = label_of(cx, o.win, "confirm-detail").unwrap();
+    assert!(
+        detail.contains("jump host 1 is now dev@bastion:22"),
+        "{detail}"
+    );
+    assert!(!detail.contains("hp1"), "never the secret: {detail}");
+    for login in ["tester@bastion:22", "dev@bastion:22"] {
+        assert!(
+            st.get(&SecretKey::ssh_jump_password(&dir, "tun", login))
+                .unwrap()
+                .is_none(),
+            "nothing stored under {login}"
+        );
+    }
+}

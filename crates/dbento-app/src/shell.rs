@@ -94,7 +94,7 @@ use crate::schema_tree::{NodeKey, select_text};
 use crate::settings_dialog::{SettingsView, SettingsViewEvent};
 use crate::settings_store::{self, SettingsEvent, SettingsStore};
 use crate::sidebar::{Sidebar, SidebarEvent, color_name, tag_color};
-use crate::ssh::{SshContext, apply_follow, jump_logins, ssh_follow};
+use crate::ssh::{SshContext, TypedHop, apply_follow, jump_logins, ssh_follow};
 use crate::staged::discard_title;
 use crate::status_bar::{STATUS_HEIGHT, status_bar};
 use crate::tab_model::{Closing, SWITCH_WHILE_RUNNING, SwitchBlocked, TabModel};
@@ -137,12 +137,13 @@ async fn listed_within<E>(
 type TabRead = (WeakEntity<QueryTab>, TabDisk, DiskRead);
 
 /// The secrets a connection form typed: the database password, the client key's passphrase,
-/// the SSH password and the SSH key passphrase.
+/// the SSH password, the SSH key passphrase and each jump host's secrets under its shown login.
 type TypedSecrets = (
     Option<Secret>,
     Option<Secret>,
     Option<Secret>,
     Option<Secret>,
+    Vec<TypedHop>,
 );
 
 // What `tab` knows of its saved query now; None for a tab with no file.
@@ -4164,7 +4165,7 @@ impl Shell {
                     return;
                 };
                 if let Written::Done(plan) = shell.write_edit(&edit, window, cx) {
-                    let typed = (None, None, None, None);
+                    let typed = (None, None, None, None, Vec::new());
                     shell.finish_connection_write(base, &old, &name, *plan, typed, window, cx);
                 }
             });
@@ -4932,8 +4933,9 @@ impl Shell {
                 let key_passphrase = form.read(cx).key_passphrase(cx);
                 let ssh_password = form.read(cx).ssh_password(cx);
                 let ssh_passphrase = form.read(cx).ssh_key_passphrase(cx);
+                let hops = form.read(cx).typed_jump_secrets(cx);
                 let old_name = previous.clone().unwrap_or_else(|| name.clone());
-                let typed = (password, key_passphrase, ssh_password, ssh_passphrase);
+                let typed = (password, key_passphrase, ssh_password, ssh_passphrase, hops);
                 self.finish_connection_write(ws, &old_name, &name, plan, typed, window, cx);
             }
         }
@@ -4953,7 +4955,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (password, key_passphrase, ssh_password, ssh_passphrase) = typed;
+        let (password, key_passphrase, ssh_password, ssh_passphrase, hops) = typed;
         let reads_key =
             |ws: &Workspace, name: &str| ws.declared(name).is_some_and(|c| c.tls_key().is_some());
         let key_before = reads_key(&base, old_name);
@@ -5000,7 +5002,7 @@ impl Shell {
             base,
             old_name,
             name,
-            (ssh_password, ssh_passphrase),
+            (ssh_password, ssh_passphrase, hops),
             window,
             cx,
         );
@@ -5017,7 +5019,7 @@ impl Shell {
         base: Arc<Workspace>,
         old_name: &str,
         name: &str,
-        (password, passphrase): (Option<Secret>, Option<Secret>),
+        (password, passphrase, hops): (Option<Secret>, Option<Secret>, Vec<TypedHop>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -5038,7 +5040,7 @@ impl Shell {
                 &follow,
                 password.as_ref(),
                 passphrase.as_ref(),
-                Vec::new(),
+                hops,
             )?;
             let lines: Vec<String> = follow
                 .problem
