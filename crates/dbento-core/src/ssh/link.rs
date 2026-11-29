@@ -121,6 +121,10 @@ pub(crate) struct SshLink {
     hops: Vec<Handle<Checker>>,
     target: Option<Handle<Checker>>,
     runtime: tokio::runtime::Handle,
+    /// How long one channel open may wait for the SSH server's answer.
+    channel_timeout: Duration,
+    /// The jump host logins, outermost first, named when a channel open stalls.
+    route: Vec<String>,
 }
 
 impl SshLink {
@@ -150,6 +154,7 @@ impl SshLink {
         let prev = link.hops.last().zip(via.last().map(String::as_str));
         let handle = within_budget(&end, handshake(prev, &end, &login, env, conn)).await?;
         link.target = Some(handle);
+        link.route = via;
         Ok(link)
     }
 
@@ -166,6 +171,8 @@ impl SshLink {
             hops: Vec::new(),
             target: None,
             runtime: tokio::runtime::Handle::current(),
+            channel_timeout: resolved.connect_timeout,
+            route: Vec::new(),
         };
         let mut via: Vec<String> = Vec::new();
         let total = resolved.jumps.len();
@@ -216,11 +223,26 @@ impl SshLink {
         let Some(handle) = &self.target else {
             return Err(refused("the SSH link is closed".to_owned()));
         };
-        handle
-            .channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0)
-            .await
-            .map(russh::Channel::into_stream)
-            .map_err(|e| refused(channel_refusal(e)))
+        // A stalled hop would otherwise surface only when keepalive gives up, minutes later,
+        // so each open is bounded by the target's connect timeout; the link itself stays up.
+        let open = handle.channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0);
+        match tokio::time::timeout(self.channel_timeout, open).await {
+            Ok(opened) => opened
+                .map(russh::Channel::into_stream)
+                .map_err(|e| refused(channel_refusal(e))),
+            Err(_) => {
+                let secs = self.channel_timeout.as_secs();
+                let suspect = if self.route.is_empty() {
+                    "the SSH server may be stalled".to_owned()
+                } else {
+                    format!(
+                        "the SSH server or a jump host on the route (via {}) may be stalled",
+                        self.route.join(", ")
+                    )
+                };
+                Err(refused(format!("no answer within {secs} s; {suspect}")))
+            }
+        }
     }
 }
 

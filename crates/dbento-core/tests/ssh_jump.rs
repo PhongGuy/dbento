@@ -474,7 +474,7 @@ async fn a_closed_first_hop_is_named_as_jump_host_1_of_1() {
 /// Measures how long a stalled (paused, not closed) jump host takes to surface; run once with
 /// `--ignored` and record the time.
 #[tokio::test]
-#[ignore = "measurement: about 90 s or more"]
+#[ignore = "measurement: time for a stalled jump host to surface"]
 async fn a_stalled_jump_host_is_noticed_by_keepalive() {
     let c = chain(TARGET, "").await;
     c.trust(&[c.bastion_line(), c.inner_line()]);
@@ -613,4 +613,75 @@ async fn the_probe_walks_the_chain_to_the_first_untrusted_hop() {
         1,
         "~/.ssh holds only the config"
     );
+}
+
+/// Opens a channel on `link` with the bastion frozen, thawing it before the caller asserts.
+/// Returns the outcome and how long it took; a hang past 30 s is reported as `None`.
+async fn exchange_while_paused(
+    c: &Chain,
+    link: &SshChainCheck,
+) -> (Option<Result<Vec<u8>, ConnectError>>, Duration) {
+    c.net.pause_sshd().await;
+    let start = Instant::now();
+    let out = tokio::time::timeout(
+        Duration::from_secs(30),
+        link.exchange(c.net.db_host(), c.net.db_port(), &SSL_REQUEST),
+    )
+    .await
+    .ok();
+    let took = start.elapsed();
+    c.net.unpause_sshd().await;
+    (out, took)
+}
+
+#[tokio::test]
+async fn a_stalled_jump_host_fails_a_channel_open_within_the_connect_timeout() {
+    let c = chain(TARGET, "").await;
+    c.trust(&[c.bastion_line(), c.inner_line()]);
+    let mut r = c.resolved(vec![c.keyed_hop()]);
+    r.connect_timeout = Duration::from_secs(4);
+    let link = c.open(&r, &password(SSH_PASSWORD)).await.unwrap();
+    link.exchange(c.net.db_host(), c.net.db_port(), &SSL_REQUEST)
+        .await
+        .unwrap();
+    let (out, took) = exchange_while_paused(&c, &link).await;
+    match out {
+        Some(Err(ConnectError::SshTunnel { message })) => {
+            assert!(message.contains("no answer within 4 s"), "{message}");
+            let hop = c.hop_login(SSH_KEY_USER);
+            assert!(
+                message.contains(&format!("via {hop}")),
+                "names the route: {message}"
+            );
+        }
+        other => panic!("expected the channel open to time out, after {took:?}: {other:?}"),
+    }
+    assert!(took < Duration::from_secs(12), "gave up near 4 s: {took:?}");
+}
+
+#[tokio::test]
+async fn a_stalled_direct_ssh_server_fails_a_channel_open_within_the_connect_timeout() {
+    let c = chain(TARGET, "").await;
+    c.trust(&[c.bastion_line()]);
+    // The bastion itself as the only SSH server, signing in as the password user.
+    let mut r = c.resolved(Vec::new());
+    r.host_name = "127.0.0.1".to_owned();
+    r.port = c.net.ssh_port();
+    r.connect_timeout = Duration::from_secs(4);
+    let link = c.open(&r, &password(SSH_PASSWORD)).await.unwrap();
+    link.exchange(c.net.db_host(), c.net.db_port(), &SSL_REQUEST)
+        .await
+        .unwrap();
+    let (out, took) = exchange_while_paused(&c, &link).await;
+    match out {
+        Some(Err(ConnectError::SshTunnel { message })) => {
+            assert!(message.contains("no answer within 4 s"), "{message}");
+            assert!(
+                !message.contains("via "),
+                "no jump hosts to name: {message}"
+            );
+        }
+        other => panic!("expected the channel open to time out, after {took:?}: {other:?}"),
+    }
+    assert!(took < Duration::from_secs(12), "gave up near 4 s: {took:?}");
 }
