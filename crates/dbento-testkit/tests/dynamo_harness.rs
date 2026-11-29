@@ -110,3 +110,28 @@ async fn a_lease_on_one_endpoint_neither_blocks_nor_frees_a_region_on_another() 
     assert_eq!(RegionLease::take(&one).await.region(), REGIONS[1]);
     drop(first);
 }
+
+#[tokio::test]
+async fn moto_on_a_network_is_seeded_and_a_forward_on_each_sshd_listens() {
+    let net = dbento_testkit::ssh_net().await;
+    let (db, on) = dbento_testkit::moto_on(net.network()).await;
+    assert!(on.alias.starts_with("dbento-moto-"), "{}", on.alias);
+    let ips = dbento_testkit::published_ips(&on.id).await;
+    assert!(
+        !ips.is_empty() && ips.iter().all(|ip| ip == "127.0.0.1"),
+        "{ips:?}"
+    );
+    assert!(
+        db.endpoint().starts_with("http://127.0.0.1:"),
+        "{}",
+        db.endpoint()
+    );
+    assert_eq!(db.count("orders").await, ORDERS);
+    // `forward` returns only once a separate exec sees socat listening, so its process
+    // outlived the exec that started it.
+    let a = net.forward(&on.alias, 5000).await;
+    let b = net.forward(&on.alias, 5000).await;
+    assert_ne!(a, b, "each forward has its own port");
+    let inner = dbento_testkit::sshd_on(net.network()).await;
+    assert_ne!(inner.forward(&on.alias, 5000).await, b);
+}
