@@ -106,6 +106,7 @@ host = "bastion"
 | `auth` | `"agent"`, `"key"` or `"password"`: only that way is tried | the agent, then key files, then a stored password |
 | `identity_file` | the private key; `~/` is the home folder, a relative path the workspace folder | `IdentityFile` from `~/.ssh/config`, else `~/.ssh/id_ed25519`, `id_ecdsa` and `id_rsa` |
 | `keepalive` | whether the tunnel sends keepalives (bool) | `true` |
+| `jump` | jump hosts, outermost first, each `[user@]host[:port]`, `ssh://[user@]host[:port]` or `[user@][v6]:port` | `ProxyJump` from `~/.ssh/config`; `[]` connects directly |
 
 The connection's own `host` and `port` are then resolved on the SSH host's side. Values written
 in `dbento.toml` win over `~/.ssh/config`. A derived child connection uses its parent's tunnel.
@@ -120,6 +121,10 @@ Refused with `invalid` when the file is read:
 - `ssh` on a MongoDB connection whose `uri` names a unix socket host (ending in `.sock`);
 - an empty or blank `host`, a `port` of 0, or an `auth` word other than the three above;
 - `identity_file` together with `auth = "agent"` or `auth = "password"`;
+- a `jump` that is not a list of strings, or an entry with an empty or `-`-led user, a user
+  with spaces, a host other than letters, digits, `.`, `-` and `_` (or an IPv6 address in
+  `[]`), a host starting with `-`, more than one `:` outside `[]`, a port outside 1-65535, a
+  `,` anywhere, or `%` in the `ssh://` form;
 - any other key in the table, and a `password` key, which is refused as a secret.
 
 Refused when the connection is opened, since `~/.ssh/config` is read then, never at load.
@@ -127,20 +132,36 @@ Refused when the connection is opened, since `~/.ssh/config` is read then, never
 With `ssh` on the PATH, `host` is resolved by `ssh -G`, so `Match` blocks and `%` tokens work.
 Dbento then refuses:
 
-- a resolved `ProxyJump`, `ProxyCommand`, `HostKeyAlias`, `KnownHostsCommand`,
-  `UserKnownHostsFile`, `GlobalKnownHostsFile`, `RevokedHostKeys` or `CanonicalizeHostname`
-  that differs from OpenSSH's default;
+- a resolved `ProxyCommand`, `HostKeyAlias`, `KnownHostsCommand`, `UserKnownHostsFile`,
+  `GlobalKnownHostsFile`, `RevokedHostKeys` or `CanonicalizeHostname` that differs from
+  OpenSSH's default, for the host or any jump host;
 - an `IdentityFile` `%` token other than `%d`, `%u`, `%h`, `%r`, `%p` and `%%`, when
   `dbento.toml` does not set `identity_file`;
 - a `host` holding anything but letters, digits, `.`, `-`, `_` and `:`, or starting with `-`;
 - any failure or timeout of `ssh`; the host is then never read another way.
 
+It follows the resolved `ProxyJump` (unless `jump` is written) the way `ssh -J` does: each jump
+host gets its own `ssh -G` call with the entry's user and port as `-l` and `-p`, and every
+entry but the first, and a host routed by `jump`, is resolved with `-o ProxyJump=none`. Unlike
+`ssh -J`, a later jump host's own `ProxyCommand` is refused rather than ignored. A `ProxyJump`
+entry is read by the same rules as a `jump` entry, before `ssh` runs for it, and a loop, more
+than 8 jump hosts or the same host and port twice is refused.
+
 Without `ssh` on the PATH, Dbento reads `~/.ssh/config` itself and refuses:
 
 - a `Match` block anywhere in `~/.ssh/config` or a file it `Include`s;
-- `ProxyJump` or `ProxyCommand` (other than `none`) for the host;
+- `ProxyCommand` (other than `none`) for the host;
 - a `%` token in a value Dbento would use: `HostName`, and `User` or `IdentityFile` when
   `dbento.toml` does not set them.
+
+It follows the host's `ProxyJump` (unless `jump` is written) the way `ssh -J` does: each jump
+host is resolved from its own `Host` block, and only the first entry's own `ProxyJump` is
+followed. It refuses, before any traffic:
+
+- a jump host whose `ProxyCommand` is set, or a `%` token in its `HostName`, `User` or
+  `IdentityFile`;
+- a `ProxyJump` entry it cannot read, by the same rules as a `jump` entry;
+- a loop, more than 8 jump hosts, or the same host and port twice in the route.
 
 In each of these cases, write `host`, `port`, `user` and `identity_file` in `dbento.toml` instead.
 

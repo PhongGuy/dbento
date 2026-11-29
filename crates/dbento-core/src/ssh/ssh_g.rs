@@ -2,27 +2,32 @@
 //! baseline: a key whose values match it was left at OpenSSH's default, so only keys that
 //! differ count as set by the user's config.
 
-use super::resolve::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_KEYS, ResolvedSsh, SshHome, expand_key};
+use super::jump::parse_entries;
+use super::resolve::{
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_KEYS, ResolvedSsh, SshHome, SshHop, expand_key,
+};
 use crate::ConnectionConfig;
+use crate::workspace::JumpSpec;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Why `ssh -G` output cannot become a [`ResolvedSsh`].
+/// Why `ssh -G` output cannot become a [`ResolvedSsh`] or an [`SshHop`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Refusal {
-    /// A construct dbento cannot honour: "ProxyJump", "ProxyCommand", "HostKeyAlias",
-    /// "KnownHostsCommand", "UserKnownHostsFile", "GlobalKnownHostsFile", "RevokedHostKeys",
+    /// A construct dbento cannot honour: "ProxyCommand", "HostKeyAlias", "KnownHostsCommand",
+    /// "UserKnownHostsFile", "GlobalKnownHostsFile", "RevokedHostKeys",
     /// "CanonicalizeHostname" or "a % token".
     Unsupported(&'static str),
     /// The output lacks or garbles a needed key; the message names the key.
     Malformed(String),
+    /// A `proxyjump` entry `JumpSpec::parse` refuses; the message names the entry.
+    Jump(String),
 }
 
 /// Keys that change routing or host-key trust, which dbento would silently ignore; any
-/// difference from the baseline refuses, in this order.
-const REFUSED: [(&str, &str); 8] = [
-    ("proxyjump", "ProxyJump"),
+/// difference from the baseline refuses, in this order. ProxyJump is followed instead.
+const REFUSED: [(&str, &str); 7] = [
     ("proxycommand", "ProxyCommand"),
     ("hostkeyalias", "HostKeyAlias"),
     ("knownhostscommand", "KnownHostsCommand"),
@@ -31,6 +36,8 @@ const REFUSED: [(&str, &str); 8] = [
     ("revokedhostkeys", "RevokedHostKeys"),
     ("canonicalizehostname", "CanonicalizeHostname"),
 ];
+
+type Options<'a> = HashMap<&'a str, Vec<&'a str>>;
 
 /// `out` is `ssh -G` for the alias, `baseline` the same call with `-F none`.
 pub(super) fn from_ssh_g(
@@ -43,69 +50,134 @@ pub(super) fn from_ssh_g(
     let ssh = conn
         .ssh()
         .ok_or_else(|| Refusal::Malformed("no ssh table".to_owned()))?;
-    let options = parse(out);
-    let base = parse(baseline);
+    let (options, base) = (parse(out), parse(baseline));
+    let end = Endpoint::read(&options, &base)?;
 
-    // A broken ssh (empty or truncated output) must read as broken, not as a refused
-    // construct, so the needed keys are checked before the baseline diff.
-    let host_name = single(&options, "hostname")?;
-    if host_name.chars().any(char::is_whitespace) {
-        return Err(garbled("hostname", host_name));
-    }
-    let user = single(&options, "user")?;
-    let port_text = single(&options, "port")?;
-    let port: u16 = port_text.parse().map_err(|_| garbled("port", port_text))?;
-    let timeout = single(&options, "connecttimeout")?;
-    let connect_timeout = match timeout {
-        "none" => DEFAULT_CONNECT_TIMEOUT,
-        secs => Duration::from_secs(secs.parse().map_err(|_| garbled("connecttimeout", secs))?),
-    };
-
-    if let Some((_, construct)) = REFUSED
-        .iter()
-        .find(|(key, _)| options.get(key) != base.get(key))
-    {
-        return Err(Refusal::Unsupported(construct));
-    }
-
-    // dbento.toml's key replaces the whole list; an unchanged list means OpenSSH's defaults,
-    // which dbento narrows to the keys that exist.
-    let tokens = Tokens {
-        home,
-        host_name,
-        user,
-        port,
-    };
+    // dbento.toml's key replaces the whole list, so ssh's own is then never read.
     let identity_files = match ssh.identity_file() {
         Some(written) => vec![expand_key(written, home, ws_dir)],
-        None if options.get("identityfile") == base.get("identityfile") => DEFAULT_KEYS
+        None => end.identity_files(&options, &base, home)?,
+    };
+    Ok(ResolvedSsh {
+        alias: ssh.host().to_owned(),
+        host_name: end.host_name.to_owned(),
+        port: end.port,
+        user: end.user.to_owned(),
+        identity_files,
+        auth: ssh.auth(),
+        keepalive: ssh.keepalive(),
+        connect_timeout: end.connect_timeout,
+        jumps: Vec::new(),
+    })
+}
+
+/// One jump host from its own `-G` output, checked like the target; its keys come from that
+/// output alone and `keepalive` from the connection.
+pub(super) fn hop_from_ssh_g(
+    out: &str,
+    baseline: &str,
+    alias: &str,
+    keepalive: bool,
+    home: &SshHome,
+) -> Result<SshHop, Refusal> {
+    let (options, base) = (parse(out), parse(baseline));
+    let end = Endpoint::read(&options, &base)?;
+    Ok(SshHop {
+        alias: alias.to_owned(),
+        host_name: end.host_name.to_owned(),
+        port: end.port,
+        user: end.user.to_owned(),
+        identity_files: end.identity_files(&options, &base, home)?,
+        connect_timeout: end.connect_timeout,
+        keepalive,
+    })
+}
+
+/// The `proxyjump` entries `out` printed; empty when the key is absent or equals the baseline.
+pub(super) fn jump_entries(out: &str, baseline: &str) -> Result<Vec<JumpSpec>, Refusal> {
+    let (options, base) = (parse(out), parse(baseline));
+    let Some(line) = options
+        .get("proxyjump")
+        .filter(|_| options.get("proxyjump") != base.get("proxyjump"))
+        .and_then(|values| values.first())
+    else {
+        return Ok(Vec::new());
+    };
+    let words: Vec<&str> = line.split(',').collect();
+    parse_entries(&words).map_err(Refusal::Jump)
+}
+
+/// The fields every resolved host needs, read before the refuse-list diff so a broken ssh
+/// (empty or truncated output) reads as broken, not as a refused construct.
+struct Endpoint<'a> {
+    host_name: &'a str,
+    user: &'a str,
+    port: u16,
+    connect_timeout: Duration,
+}
+
+impl<'a> Endpoint<'a> {
+    fn read(options: &Options<'a>, base: &Options<'_>) -> Result<Endpoint<'a>, Refusal> {
+        let host_name = single(options, "hostname")?;
+        if host_name.chars().any(char::is_whitespace) {
+            return Err(garbled("hostname", host_name));
+        }
+        let user = single(options, "user")?;
+        let port_text = single(options, "port")?;
+        let port: u16 = port_text.parse().map_err(|_| garbled("port", port_text))?;
+        let timeout = single(options, "connecttimeout")?;
+        let connect_timeout = match timeout {
+            "none" => DEFAULT_CONNECT_TIMEOUT,
+            secs => Duration::from_secs(secs.parse().map_err(|_| garbled("connecttimeout", secs))?),
+        };
+        if let Some((_, construct)) = REFUSED
             .iter()
-            .map(|name| home.dir.join(".ssh").join(name))
-            .filter(|path| path.is_file())
-            .collect(),
-        None => options
+            .find(|(key, _)| options.get(key) != base.get(key))
+        {
+            return Err(Refusal::Unsupported(construct));
+        }
+        Ok(Endpoint {
+            host_name,
+            user,
+            port,
+            connect_timeout,
+        })
+    }
+
+    /// ssh's identityfile list with its tokens expanded; an unchanged list means OpenSSH's
+    /// defaults, which dbento narrows to the keys that exist.
+    fn identity_files(
+        &self,
+        options: &Options<'_>,
+        base: &Options<'_>,
+        home: &SshHome,
+    ) -> Result<Vec<PathBuf>, Refusal> {
+        if options.get("identityfile") == base.get("identityfile") {
+            return Ok(DEFAULT_KEYS
+                .iter()
+                .map(|name| home.dir.join(".ssh").join(name))
+                .filter(|path| path.is_file())
+                .collect());
+        }
+        let tokens = Tokens {
+            home,
+            host_name: self.host_name,
+            user: self.user,
+            port: self.port,
+        };
+        options
             .get("identityfile")
             .into_iter()
             .flatten()
             .map(|written| tokens.key_path(written))
-            .collect::<Result<_, _>>()?,
-    };
-    Ok(ResolvedSsh {
-        alias: ssh.host().to_owned(),
-        host_name: host_name.to_owned(),
-        port,
-        user: user.to_owned(),
-        identity_files,
-        auth: ssh.auth(),
-        keepalive: ssh.keepalive(),
-        connect_timeout,
-    })
+            .collect()
+    }
 }
 
 /// Each line's first space-separated word as the key, the rest of the line unsplit as one
 /// value; a repeated key keeps every value in order.
-fn parse(text: &str) -> HashMap<&str, Vec<&str>> {
-    let mut options: HashMap<&str, Vec<&str>> = HashMap::new();
+fn parse(text: &str) -> Options<'_> {
+    let mut options = Options::new();
     for line in text.lines().filter(|line| !line.is_empty()) {
         let (key, value) = line.split_once(' ').unwrap_or((line, ""));
         options.entry(key).or_default().push(value);
@@ -114,7 +186,7 @@ fn parse(text: &str) -> HashMap<&str, Vec<&str>> {
 }
 
 /// The first value of `key`, refusing when it is absent or empty.
-fn single<'a>(options: &HashMap<&str, Vec<&'a str>>, key: &str) -> Result<&'a str, Refusal> {
+fn single<'a>(options: &Options<'a>, key: &str) -> Result<&'a str, Refusal> {
     options
         .get(key)
         .and_then(|values| values.first().copied())
@@ -178,7 +250,7 @@ impl Tokens<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Refusal, from_ssh_g};
+    use super::{Refusal, from_ssh_g, jump_entries};
     use crate::{ConnectionConfig, SshAuth, SshHome, Workspace};
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -286,7 +358,6 @@ mod tests {
     fn a_trust_or_routing_key_that_differs_from_the_baseline_refuses() {
         let (_d, home) = home(&[]);
         for (key, value, construct) in [
-            ("proxyjump", "hop", "ProxyJump"),
             ("proxycommand", "ssh -W %h:%p hop", "ProxyCommand"),
             ("hostkeyalias", "other", "HostKeyAlias"),
             ("knownhostscommand", "/usr/bin/kh %H", "KnownHostsCommand"),
@@ -299,6 +370,27 @@ mod tests {
             let got = from_ssh_g(&out, BASE, &conn(""), Path::new("/w"), &home).map(|r| r.login());
             assert_eq!(got, Err(Refusal::Unsupported(construct)), "{key}");
         }
+    }
+
+    #[test]
+    fn a_proxyjump_line_is_read_as_jump_entries() {
+        let out = format!("{BASE}proxyjump ops@inner:2222,ssh://u@b2:23,[fe80::1]:24\n");
+        let got = jump_entries(&out, BASE).unwrap();
+        let shown: Vec<String> = got.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            shown,
+            ["ops@inner:2222", "u@b2:23", "[fe80::1]:24"],
+            "in order, canonical"
+        );
+        assert!(
+            jump_entries(BASE, BASE).unwrap().is_empty(),
+            "absent means direct"
+        );
+        let bad = jump_entries(&format!("{BASE}proxyjump ::1\n"), BASE);
+        assert!(
+            matches!(bad, Err(Refusal::Jump(_))),
+            "bare IPv6 refuses as a jump entry: {bad:?}"
+        );
     }
 
     #[test]

@@ -23,6 +23,8 @@ pub struct HostKeyPrompt<K> {
     pub fingerprint: String,
     /// The key itself.
     pub key: K,
+    /// The jump hosts the server is reached through, outermost first; empty when direct.
+    pub via: Vec<String>,
 }
 
 /// What became of a host-key question.
@@ -250,9 +252,10 @@ pub enum Gated<E> {
     },
 }
 
-/// Runs `attempt`; when `unknown` reads a prompt from its error, waits for the answer and,
-/// once trusted, runs `attempt` exactly once more. A retry that still meets an unknown key
-/// makes the gate forget that trust, so the next connect asks again. Unasked returns the
+/// Runs `attempt`; each time `unknown` reads a prompt from its error, waits for the answer and,
+/// once trusted, runs `attempt` again, so a chain of jump hosts is asked about hop by hop. At
+/// most `MAX_JUMPS + 1` questions are asked. A server met again after it was trusted in this
+/// call makes the gate forget that trust, so the next connect asks again. Unasked returns the
 /// attempt's own error as `Gated::Failed`, so the unknown-key refusal shows with its hint.
 pub async fn with_trust<T, E, K, F, Fut>(
     gate: &HostKeyGate<K>,
@@ -263,42 +266,64 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, E>>,
 {
-    let first = match attempt().await {
-        Ok(done) => return Ok(done),
-        Err(e) => e,
-    };
-    let Some(prompt) = unknown(&first) else {
-        return Err(Gated::Failed(first));
-    };
-    let (host, port) = (prompt.host.clone(), prompt.port);
-    match gate.wait(prompt).await {
-        HostKeyAnswer::Trusted => {}
-        HostKeyAnswer::Unasked => return Err(Gated::Failed(first)),
-        answer @ (HostKeyAnswer::Declined | HostKeyAnswer::Conflicting) => {
-            return Err(Gated::NotTrusted { host, port, answer });
+    let mut trusted: Vec<(String, u16)> = Vec::new();
+    loop {
+        let e = match attempt().await {
+            Ok(done) => return Ok(done),
+            Err(e) => e,
+        };
+        let Some(prompt) = unknown(&e) else {
+            return Err(Gated::Failed(e));
+        };
+        let id = (prompt.host.clone(), prompt.port);
+        // A trust that did not satisfy the server is forgotten, not looped on; one question
+        // per possible hop and the target bounds the rest.
+        if trusted.contains(&id) {
+            gate.untrust(&id.0, id.1);
+            return Err(Gated::Failed(e));
+        }
+        if trusted.len() > dbento_core::MAX_JUMPS {
+            return Err(Gated::Failed(e));
+        }
+        match gate.wait(prompt).await {
+            HostKeyAnswer::Trusted => trusted.push(id),
+            HostKeyAnswer::Unasked => return Err(Gated::Failed(e)),
+            answer @ (HostKeyAnswer::Declined | HostKeyAnswer::Conflicting) => {
+                let (host, port) = id;
+                return Err(Gated::NotTrusted { host, port, answer });
+            }
         }
     }
-    // One retry only: a trust that did not satisfy the server is forgotten, not looped on.
-    attempt().await.map_err(|e| {
-        if unknown(&e).is_some() {
-            gate.untrust(&host, port);
-        }
-        Gated::Failed(e)
-    })
 }
 
 /// The question for an unknown key: Don't trust (0, Enter and Escape) or Trust and connect (1).
-pub fn host_key_ask(connection: &str, host: &str, port: u16, fingerprint: &str) -> Ask {
+/// `via` names the jump hosts the server is reached through, outermost first.
+pub fn host_key_ask(
+    connection: &str,
+    host: &str,
+    port: u16,
+    fingerprint: &str,
+    via: &[String],
+) -> Ask {
+    let (route, reached) = if via.is_empty() {
+        (String::new(), String::new())
+    } else {
+        let via = via.join(", ");
+        (
+            format!(" (reached through {via})"),
+            format!(" It is reached through {via}."),
+        )
+    };
     let choice = |id, label: &'static str| Choice {
         id,
         label: label.into(),
         danger: false,
     };
     Ask {
-        title: format!("Trust the SSH host key of {host}:{port}?").into(),
+        title: format!("Trust the SSH host key of {host}:{port}{route}?").into(),
         detail: Some(
             format!(
-                "Dbento has not seen this SSH server before ({connection} connects through it). \
+                "Dbento has not seen this SSH server before ({connection} connects through it).{reached} \
                  Check the fingerprint with the server's administrator before you trust it.\n\
                  {fingerprint}"
             )

@@ -369,7 +369,7 @@ fn both_ssh_slots_follow_a_rename() {
 #[test]
 fn an_unresolvable_target_keeps_the_ssh_password_and_says_to_set_it() {
     let (old, new, r) = tunnel_rename("ops", "ops");
-    let (_d, home) = ssh_home("Host jump\n  ProxyJump hop\n");
+    let (_d, home) = ssh_home("Host jump\n  ProxyCommand ssh -W %h:%p hop\n");
     let store = MemoryStore::new();
     let old_key = SecretKey::ssh_password("/w", "a", "ops@jump:22");
     store.set(&old_key, &Secret::new("pw")).unwrap();

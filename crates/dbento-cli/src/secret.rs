@@ -18,8 +18,13 @@ pub(crate) struct LazyKeychain {
 
 impl LazyKeychain {
     fn store(&self) -> Result<&KeychainStore, SecretError> {
-        // Debug-only seam so a subprocess test can see an unavailable keychain without the
-        // platform store being called.
+        // Debug-only seams so a subprocess test can see an unavailable or failing keychain
+        // without the platform store being called.
+        if cfg!(debug_assertions) && std::env::var_os("DBENTO_TEST_KEYCHAIN_FAILS").is_some() {
+            return Err(SecretError::Failed {
+                message: "failed by DBENTO_TEST_KEYCHAIN_FAILS".into(),
+            });
+        }
         if cfg!(debug_assertions) && std::env::var_os("DBENTO_TEST_NO_KEYCHAIN").is_some() {
             return Err(SecretError::Unavailable {
                 message: "disabled by DBENTO_TEST_NO_KEYCHAIN".into(),
@@ -562,7 +567,7 @@ mod tests {
     }
 
     /// A workspace holding `TOML` plus `tun_ssh` as tun's ssh table, and a home whose
-    /// `.ssh/config` sends `bastion` through a ProxyJump, so resolution always fails.
+    /// `.ssh/config` sends `bastion` through a ProxyCommand, so resolution always fails.
     fn unresolvable(
         tun_ssh: &str,
     ) -> (
@@ -581,7 +586,7 @@ mod tests {
         std::fs::create_dir_all(home_dir.path().join(".ssh")).unwrap();
         std::fs::write(
             home_dir.path().join(".ssh/config"),
-            "Host bastion\n  ProxyJump hop\n",
+            "Host bastion\n  ProxyCommand ssh -W %h:%p hop\n",
         )
         .unwrap();
         let home = dbento_core::SshHome::new(home_dir.path(), "tester");
@@ -605,7 +610,7 @@ mod tests {
         let e = delete_ssh_password(&ws, "tun", &home, &Locked)
             .unwrap_err()
             .to_string();
-        assert!(e.contains("ProxyJump"), "{e}");
+        assert!(e.contains("ProxyCommand"), "{e}");
         assert!(
             e.contains("\"ssh_password\""),
             "the account shape is named: {e}"
@@ -621,13 +626,13 @@ mod tests {
         std::fs::create_dir_all(home_dir.path().join(".ssh")).unwrap();
         std::fs::write(
             home_dir.path().join(".ssh/config"),
-            "Host bastion\n  ProxyJump hop\n",
+            "Host bastion\n  ProxyCommand ssh -W %h:%p hop\n",
         )
         .unwrap();
         let home = dbento_core::SshHome::new(home_dir.path(), "tester");
         let pw = read_secret(&mut "sshpw\n".as_bytes()).unwrap();
         let e = set_ssh_password(&ws, "tun", &home, &Locked, &pw).unwrap_err();
-        assert!(e.to_string().contains("ProxyJump"), "{e}");
+        assert!(e.to_string().contains("ProxyCommand"), "{e}");
     }
 
     fn legacy(ws: &Workspace, name: &str) -> SecretKey {

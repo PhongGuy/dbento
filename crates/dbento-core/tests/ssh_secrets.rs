@@ -273,7 +273,7 @@ fn ssh_secrets_for_reads_the_env_and_asks_nothing_when_the_table_does_not_resolv
     assert_eq!(found.password.unwrap().expose(), "pw");
     std::fs::write(
         home.path().join(".ssh/config"),
-        "Host jump\n  ProxyJump hop\n",
+        "Host jump\n  ProxyCommand ssh -W %h:%p hop\n",
     )
     .unwrap();
     let none = dbento_core::ssh_secrets_for(

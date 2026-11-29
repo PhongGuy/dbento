@@ -10,7 +10,7 @@ use dbento_app::ssh_form::SSH_HOST_NOTE;
 use dbento_core::paths::STATE_DIR_VAR;
 use dbento_core::{StatePaths, ssh_password_env_var};
 use dbento_pilot::SSH_HOME_VAR;
-use dbento_testkit::{SSH_PASSWORD, SSH_USER, SshNet};
+use dbento_testkit::{SSH_KEY_USER, SSH_PASSWORD, SSH_USER, SshNet};
 use serde_json::{Map, Value, json};
 
 const PW_VAR: &str = "DBENTO_SECRET_TEST_TUN_PW";
@@ -164,4 +164,57 @@ async fn a_changed_host_key_is_refused_with_the_forget_command() {
         "no question for a changed key"
     );
     shot(&pilot, "ssh-host-key-changed.png").await;
+}
+
+/// `tun` routed by the stand-in home's `.ssh/config` through the fixture to a second sshd.
+fn jump_toml(f: &SshNet) -> String {
+    format!(
+        "dbento = 1\n\n[connections.tun]\nengine = \"postgres\"\nhost = \"{}\"\nport = {}\ndatabase = \"{}\"\nuser = \"{}\"\ntls = \"off\"\nsecret = {{ env = \"{PW_VAR}\" }}\n[connections.tun.ssh]\nhost = \"inner\"\nauth = \"password\"\n",
+        f.db_host(),
+        f.db_port(),
+        f.pg().database(),
+        f.pg().user(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_unknown_hop_keys_are_asked_in_turn_then_the_query_runs() {
+    let f = dbento_testkit::ssh_net().await;
+    let inner = dbento_testkit::sshd_on(f.network()).await;
+    let (ws, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::create_dir_all(state.path().join(".ssh")).unwrap();
+    let config = format!(
+        "Host inner\n  HostName {}\n  User {SSH_USER}\n  ProxyJump bastion\nHost bastion\n  HostName 127.0.0.1\n  Port {}\n  User {SSH_KEY_USER}\n  IdentityFile {}\n",
+        inner.alias(),
+        f.ssh_port(),
+        f.client_key("ed25519").display()
+    );
+    std::fs::write(state.path().join(".ssh/config"), config).unwrap();
+    std::fs::write(ws.path().join("dbento.toml"), jump_toml(&f)).unwrap();
+    let pilot = launch(&f, ws.path(), state.path()).await;
+    common::open_connection(&pilot, "connection-tun").await;
+    until(&pilot, "the jump host's question", |t| {
+        name(t, "confirm-detail").is_some_and(|d| d.contains(f.fingerprint()))
+    })
+    .await;
+    click(&pilot, "host-key-trust").await;
+    let route = format!("reached through {SSH_KEY_USER}@127.0.0.1:{}", f.ssh_port());
+    until(&pilot, "the final host's question", |t| {
+        name(t, "confirm-detail")
+            .is_some_and(|d| d.contains(inner.fingerprint()) && d.contains(&route))
+    })
+    .await;
+    shot(&pilot, "ssh-jump-host-key.png").await;
+    click(&pilot, "host-key-trust").await;
+    pilot
+        .ok("tree", json!({ "wait_for": { "id": ["editor"] } }))
+        .await;
+    fill(&pilot, "editor", "SELECT 41 + 1").await;
+    click(&pilot, "run-all").await;
+    until(&pilot, "the answer", |t| name(t, "cell-0-0") == Some("42")).await;
+    let known = std::fs::read_to_string(StatePaths::in_dir(state.path()).ssh_known_hosts).unwrap();
+    assert!(
+        known.contains(&format!("[127.0.0.1]:{}", f.ssh_port())) && known.contains(inner.alias()),
+        "both keys stored: {known}"
+    );
 }

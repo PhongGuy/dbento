@@ -365,7 +365,8 @@ pub enum ConnectError {
     },
     /// No known_hosts file knows the SSH server; its key can be trusted once checked.
     #[error(
-        "the SSH host key of {host}:{port} is not trusted yet ({})",
+        "the SSH host key of {host}:{port}{} is not trusted yet ({})",
+        route(key.via()),
         key.fingerprint()
     )]
     SshHostKeyUnknown {
@@ -398,6 +399,15 @@ pub enum ConnectError {
         /// The target as the SSH server resolves it, and why it refused.
         message: String,
     },
+}
+
+/// The jump hosts a host key was reached through, as ` (reached through a, b)`; empty when
+/// the server was dialled directly.
+fn route(via: &[String]) -> String {
+    if via.is_empty() {
+        return String::new();
+    }
+    format!(" (reached through {})", via.join(", "))
 }
 
 /// How a refused SSH host key reads, by the rule that refused it.

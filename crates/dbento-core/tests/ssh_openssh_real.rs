@@ -1,13 +1,13 @@
 //! `ssh -G` through the system OpenSSH client on a temporary `-F` config: Match exec, `%`
 //! tokens, a refused key, and how its failures read once connecting.
 use dbento_core::{
-    ConnectError, ConnectionConfig, SshEnv, SshHome, SshResolveError, StatePaths, Workspace,
-    probe_host_key, resolve_ssh,
+    ConnectError, ConnectionConfig, SshEnv, SshHome, SshResolveError, SshSecrets, StatePaths,
+    Workspace, probe_host_key, resolve_ssh,
 };
 use std::path::{Path, PathBuf};
 
 /// The system `ssh` from absolute PATH entries; when absent, CI fails and elsewhere a notice prints.
-fn system_ssh() -> Option<PathBuf> {
+pub(crate) fn system_ssh() -> Option<PathBuf> {
     let name = if cfg!(windows) { "ssh.exe" } else { "ssh" };
     let found = std::env::var_os("PATH").and_then(|path| {
         std::env::split_paths(&path)
@@ -125,7 +125,7 @@ async fn ssh_g_failures_read_as_ssh_connect_errors() {
         ("ops@b", "a bad alias"),
     ] {
         let w = ws(&format!("host = \"{alias}\"\n"));
-        match probe_host_key(&w, w.declared("c").unwrap(), &env).await {
+        match probe_host_key(&w, w.declared("c").unwrap(), &env, &SshSecrets::default()).await {
             Err(ConnectError::SshConnect { address, message }) => {
                 assert_eq!(address, alias, "{why}: the ssh host is the address");
                 assert!(message.contains(alias), "{why}: {message}");
@@ -133,4 +133,43 @@ async fn ssh_g_failures_read_as_ssh_connect_errors() {
             other => panic!("{why}: {other:?}"),
         }
     }
+}
+
+#[test]
+fn proxyjump_resolves_through_the_real_ssh() {
+    let config = "Host db\n  HostName 10.9.9.9\n  User app\n  ProxyJump ops@inner:2222\nHost inner\n  HostName 10.9.9.8\n  ProxyJump bastion\nHost bastion\n  HostName 10.9.9.7\n  Port 2200\n";
+    let Some((_dir, home, _)) = fixture(config) else {
+        return;
+    };
+    let r = resolve_ssh(&conn("host = \"db\"\n"), Path::new("/w"), &home).unwrap();
+    // ssh prints the OS user for a hop without User, so only the entry's user is asserted.
+    let ends: Vec<(&str, u16)> = r
+        .jumps
+        .iter()
+        .map(|h| (h.host_name.as_str(), h.port))
+        .collect();
+    assert_eq!(
+        ends,
+        [("10.9.9.7", 2200), ("10.9.9.8", 2222)],
+        "bastion then inner"
+    );
+    assert_eq!(r.jumps[1].user, "ops", "the entry's user");
+}
+
+#[test]
+fn proxyjump_none_overrides_a_match_block_on_a_later_hop() {
+    let exec = if cfg!(windows) { "" } else { " exec true" };
+    let config = format!(
+        "Match host second{exec}\n  ProxyJump nested\nHost db\n  ProxyJump first,second\nHost second\n  HostName 10.9.9.2\n"
+    );
+    let Some((_dir, home, _)) = fixture(&config) else {
+        return;
+    };
+    let r = resolve_ssh(&conn("host = \"db\"\n"), Path::new("/w"), &home).unwrap();
+    let names: Vec<&str> = r.jumps.iter().map(|h| h.host_name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["first", "10.9.9.2"],
+        "second's Match-set ProxyJump is ignored, as under ssh -J"
+    );
 }
