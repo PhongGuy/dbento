@@ -127,24 +127,28 @@ fn a_libsql_entry_round_trips_through_a_save() {
     assert_eq!(open(&text).1.connection_spec("prod"), Some(spec));
 }
 
+#[cfg(feature = "libsql")]
 #[tokio::test]
-async fn connect_says_libsql_is_not_available_yet() {
-    let (_d, ws) = open(TURSO);
+async fn nothing_listening_is_refused() {
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let (_d, ws) = open(&format!(
+        "dbento = 1\n[connections.c]\nengine = \"libsql\"\nurl = \"http://127.0.0.1:{port}\"\nsecret = \"none\"\n"
+    ));
     match connect(
         &ws,
-        ws.declared("prod").unwrap(),
-        Some(dbento_core::Secret::new("x")),
+        ws.declared("c").unwrap(),
+        None,
         SessionOptions::default(),
     )
     .await
     {
-        Err(ConnectError::Unsupported { reason }) => {
-            assert!(
-                reason.contains("libSQL") && reason.contains("not available"),
-                "{reason}"
-            );
+        Err(ConnectError::Refused { address, .. }) => {
+            assert_eq!(address, format!("127.0.0.1:{port}"))
         }
         Err(other) => panic!("{other}"),
-        Ok(_) => panic!("a libsql session opened"),
+        Ok(_) => panic!("a session opened"),
     }
 }

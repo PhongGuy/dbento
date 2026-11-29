@@ -53,6 +53,7 @@ mod future_sizes;
 mod history;
 mod key_browse_other_engines;
 mod legacy_secret;
+mod libsql_connect;
 mod libsql_crate;
 mod libsql_engine;
 mod mongo_catalog;

@@ -1006,3 +1006,73 @@ pub fn assert_covers(name: &str, raw: &str, plan: &dbento_core::Plan) {
         assert!(kept, "{name}: select_id {id} lost");
     }
 }
+
+#[cfg(feature = "libsql")]
+pub struct LqFixture {
+    pub server: dbento_testkit::LibsqlServer,
+    pub dir: tempfile::TempDir,
+    pub ws: Workspace,
+}
+
+/// Two connections on this process's sqld, `rw` and `ro` (`read_only = true`); `extra_toml`
+/// joins both. Every fixture shares one database, so tests name their tables uniquely.
+#[cfg(feature = "libsql")]
+pub async fn lq(extra_toml: &str) -> LqFixture {
+    let server = dbento_testkit::libsql_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let toml = format!(
+        "dbento = 1\n{}{}",
+        server.connection_toml("rw", extra_toml),
+        server.connection_toml("ro", &format!("read_only = true\n{extra_toml}")),
+    );
+    std::fs::write(dir.path().join("dbento.toml"), toml).unwrap();
+    let ws = Workspace::open(dir.path()).unwrap();
+    LqFixture { server, dir, ws }
+}
+
+#[cfg(feature = "libsql")]
+impl LqFixture {
+    /// A session on connection `name` with a token carrying `claims`.
+    pub async fn try_session(
+        &self,
+        name: &str,
+        claims: serde_json::Value,
+        opts: SessionOptions,
+    ) -> Result<Session, ConnectError> {
+        let token = Secret::new(self.server.mint(&claims));
+        connect(&self.ws, self.ws.declared(name).unwrap(), Some(token), opts).await
+    }
+
+    pub async fn session(
+        &self,
+        name: &str,
+        claims: serde_json::Value,
+        opts: SessionOptions,
+    ) -> Session {
+        self.try_session(name, claims, opts).await.unwrap()
+    }
+
+    /// Runs every statement of `sql` to its end on a fresh read-write session.
+    pub async fn exec(&self, sql: &str) {
+        let mut s = self
+            .session("rw", serde_json::json!({}), SessionOptions::default())
+            .await;
+        for r in run(&mut s, sql, Limits::default()).await {
+            r.unwrap();
+        }
+        s.close().await.unwrap();
+    }
+
+    /// The first cell of `sql`, read on a fresh read-write session.
+    pub async fn text(&self, sql: &str) -> String {
+        let mut s = self
+            .session("rw", serde_json::json!({}), SessionOptions::default())
+            .await;
+        let ran = run(&mut s, sql, Limits::default()).await.remove(0).unwrap();
+        s.close().await.unwrap();
+        match &ran.rows[0][0] {
+            Cell::Text(t) => t.clone(),
+            other @ (Cell::Null | Cell::Bytes(_)) => panic!("{other:?}"),
+        }
+    }
+}
