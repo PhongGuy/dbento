@@ -135,6 +135,13 @@ pub const READ_ONLY_MONGO_BEST_EFFORT_TOOLTIP: &str = "Read-only is best effort:
 /// The MongoDB badge before the session has reported its level.
 pub const READ_ONLY_MONGO_UNCONNECTED_TOOLTIP: &str =
     "Read-only: the level follows the privileges of the user in the URI and shows once connected.";
+/// The libSQL badge when the token's scope is read-only, so the server refuses writes.
+pub const READ_ONLY_LIBSQL_SERVER_TOOLTIP: &str =
+    "Read-only, enforced by the server: this connection's token may only read.";
+/// The libSQL badge when the token may write and only Dbento's own refusal holds.
+pub const READ_ONLY_LIBSQL_BEST_EFFORT_TOOLTIP: &str = "Read-only is best effort: libSQL's token may write, so Dbento refuses ATTACH, DETACH, PRAGMA and statements the server describes as writes. For production, use a read-only token (turso db tokens create --read-only).";
+/// The libSQL badge before the session has read the token's scope.
+pub const READ_ONLY_LIBSQL_UNCONNECTED_TOOLTIP: &str = "Read-only follows the token: with a read-only token the server refuses writes; with any other, Dbento refuses them itself.";
 /// The Redis badge's head when the user's ACL refused every probed write.
 pub const READ_ONLY_REDIS_ACL_TOOLTIP: &str = "Read-only: this user's ACL refused every write Dbento probed at connect, so Redis refuses writes.";
 /// The Redis badge's head when the ACL allows writes and only Dbento's own refusal holds.
@@ -226,6 +233,15 @@ pub fn read_only_badge_text(c: &ConnectionConfig, level: Option<ReadOnlyEnforcem
             }
             .to_owned();
         }
+        // libSQL's level follows the token's scope, which only the session reads at connect.
+        Engine::Libsql => {
+            return match level {
+                Some(ReadOnlyEnforcement::Database) => READ_ONLY_LIBSQL_SERVER_TOOLTIP,
+                Some(ReadOnlyEnforcement::BestEffort) => READ_ONLY_LIBSQL_BEST_EFFORT_TOOLTIP,
+                _ => READ_ONLY_LIBSQL_UNCONNECTED_TOOLTIP,
+            }
+            .to_owned();
+        }
         Engine::Dynamodb => {
             let residual = read_only_residual(Engine::Dynamodb).unwrap_or_default();
             return format!("{READ_ONLY_DYNAMODB_TOOLTIP} {residual}");
@@ -236,12 +252,7 @@ pub fn read_only_badge_text(c: &ConnectionConfig, level: Option<ReadOnlyEnforcem
                 .to_owned();
         }
         Engine::Surrealdb | Engine::Redis => {}
-        Engine::Postgres
-        | Engine::Sqlite
-        | Engine::Mysql
-        | Engine::Mssql
-        | Engine::Duckdb
-        | Engine::Libsql => {
+        Engine::Postgres | Engine::Sqlite | Engine::Mysql | Engine::Mssql | Engine::Duckdb => {
             return read_only_tooltip_of(c).to_owned();
         }
     }

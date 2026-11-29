@@ -2431,7 +2431,7 @@ pub fn engine_icon(engine: Engine) -> IconName {
         Engine::Redis => Icons::Zap,
         Engine::Dynamodb => Icons::Shapes,
         Engine::S3 => Icons::Archive,
-        Engine::Libsql => Icons::Server,
+        Engine::Libsql => Icons::Cloud,
     }
 }
 
