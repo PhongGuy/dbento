@@ -100,7 +100,8 @@ fn the_default_schema_is_main_and_the_form_asks_for_url_and_token() {
         fields,
         [
             ("url", FieldKind::Uri, true),
-            ("secret", FieldKind::Secret, false)
+            ("secret", FieldKind::Secret, false),
+            ("tls_ca", FieldKind::Path, false)
         ]
     );
 }
