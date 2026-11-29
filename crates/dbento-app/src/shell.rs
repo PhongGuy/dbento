@@ -54,7 +54,7 @@ use crate::browse::BrowseEvent;
 use crate::catalog::CatalogClosing;
 use crate::confirm::{self, Ask, Choice, TextAsk, ask, ask_text};
 use crate::connection_dialog::{
-    ConnectionForm, ConnectionFormEvent, ErrorAt, FORM_WIDTH, Field, TestState,
+    ConnectionForm, ConnectionFormEvent, ErrorAt, FORM_WIDTH, Field, JumpHosts, TestState,
 };
 use crate::definition_panel::{DefinitionPanel, DefinitionPanelEvent};
 use crate::downloads::{
@@ -94,7 +94,7 @@ use crate::schema_tree::{NodeKey, select_text};
 use crate::settings_dialog::{SettingsView, SettingsViewEvent};
 use crate::settings_store::{self, SettingsEvent, SettingsStore};
 use crate::sidebar::{Sidebar, SidebarEvent, color_name, tag_color};
-use crate::ssh::{SshContext, apply_follow, ssh_follow};
+use crate::ssh::{SshContext, apply_follow, jump_logins, ssh_follow};
 use crate::staged::discard_title;
 use crate::status_bar::{STATUS_HEIGHT, status_bar};
 use crate::tab_model::{Closing, SWITCH_WHILE_RUNNING, SwitchBlocked, TabModel};
@@ -4301,6 +4301,14 @@ impl Shell {
             FormStart::Edit(name, _) => (self.services.env)(&secret_env_var(name)).is_some(),
             FormStart::New | FormStart::Copy(..) => false,
         };
+        // Only an edited connection has a saved route whose hops the form can show.
+        let tunnelled = match &start {
+            FormStart::Edit(name, _) => ws
+                .declared(name)
+                .is_some_and(|c| c.ssh().is_some())
+                .then(|| name.clone()),
+            FormStart::New | FormStart::Copy(..) => None,
+        };
         let form = cx.new(|cx| {
             let form = match start {
                 FormStart::New => ConnectionForm::new(None, folders, secrets_in_memory, window, cx),
@@ -4334,6 +4342,9 @@ impl Shell {
         });
         self.connection_form = Some((form.clone(), events));
         self.form_base = Some(Arc::clone(&ws));
+        if let Some(name) = tunnelled {
+            self.load_jump_hosts(&form, ws, name, window, cx);
+        }
         let shell = cx.weak_entity();
         window.defer(cx, move |window, cx| {
             let first = form.focus_handle(cx);
@@ -4378,6 +4389,40 @@ impl Shell {
             // Escape and Enter on the dialog and lets Ctrl+S reach SaveConnection.
             first.focus(window, cx);
         });
+    }
+
+    // Resolves the saved route's hop logins off the UI thread, since that may run `ssh -G`
+    // per hop, and shows them only if the same form is still open.
+    fn load_jump_hosts(
+        &mut self,
+        form: &Entity<ConnectionForm>,
+        ws: Arc<Workspace>,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        form.update(cx, |f, cx| f.set_jump_hosts(JumpHosts::Loading, window, cx));
+        let home = self.services.ssh.home().cloned();
+        let done = cx.background_spawn(async move { jump_logins(&ws, &name, home.as_ref()) });
+        let id = form.entity_id();
+        cx.spawn_in(window, async move |this, cx| {
+            let hosts = match done.await {
+                Ok(hops) => JumpHosts::Hops(hops),
+                Err(why) => JumpHosts::Failed(why),
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some((form, _)) = this
+                    .connection_form
+                    .as_ref()
+                    .filter(|(f, _)| f.entity_id() == id)
+                else {
+                    return;
+                };
+                form.clone()
+                    .update(cx, |f, cx| f.set_jump_hosts(hosts, window, cx));
+            });
+        })
+        .detach();
     }
 
     /// Opens the Settings dialog; does nothing while it or any other dialog is open.

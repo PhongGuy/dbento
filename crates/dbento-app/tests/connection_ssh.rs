@@ -1,7 +1,7 @@
 //! The connection form's SSH section: shown for tunnelled engines once ticked, with its
 //! notes, and written to dbento.toml as an `ssh` table under the entry.
 use crate::support::{self, click_id, fill, form, label_of, opened, present, wait_real};
-use dbento_app::connection_dialog::Field;
+use dbento_app::connection_dialog::{Field, JumpHosts, JumpSecret};
 use dbento_app::ssh_form::{
     SSH_HOST_NOTE, SSH_IDENTITY_WARNING, SSH_MONGO_HOST_NOTE, SSH_PLAINTEXT_NOTE,
 };
@@ -287,4 +287,136 @@ fn renaming_in_the_form_carries_the_hop_entries(cx: &mut TestAppContext) {
         st.get(&inner("tun")).unwrap().is_none(),
         "old hop passphrase entry gone"
     );
+}
+
+/// `tun` whose only jump host shares the SSH server's endpoint, which resolution refuses.
+const TUN_BAD_JUMP: &str = "\n[connections.tun]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.tun.ssh]\nhost = \"jump\"\nuser = \"ops\"\njump = [\"ops@jump\"]\n";
+
+fn jump_value(cx: &mut TestAppContext, o: &support::Opened, n: usize, which: JumpSecret) -> String {
+    let input = form(cx, o).read_with(cx, |f, _| f.jump_input(n, which).unwrap());
+    input.read_with(cx, |s, _| s.value().to_string())
+}
+
+fn type_hop(cx: &mut TestAppContext, o: &support::Opened, n: usize, which: JumpSecret, text: &str) {
+    let input = form(cx, o).read_with(cx, |f, _| f.jump_input(n, which).unwrap());
+    cx.update_window(o.win, |_, w, cx| {
+        input.update(cx, |s, cx| s.set_value(text.to_owned(), w, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn edit_connection_lists_each_jump_host_with_empty_fields(cx: &mut TestAppContext) {
+    let o = opened(cx, "", TUNJ, 0);
+    let (st, dir) = store_and_dir(cx, &o);
+    st.set(
+        &SecretKey::ssh_jump_password(&dir, "tun", "ops@bastion:22"),
+        &Secret::new("x"),
+    )
+    .unwrap();
+    support::gear(cx, o.win, "tun");
+    form(cx, &o);
+    wait_real(cx, "the jump hosts", |cx| {
+        present(cx, o.win, "conn-jump-hosts")
+    });
+    assert_eq!(
+        label_of(cx, o.win, "conn-jump-1-login").as_deref(),
+        Some("ops@bastion:22"),
+        "hop 1 by login"
+    );
+    assert_eq!(
+        label_of(cx, o.win, "conn-jump-2-login").as_deref(),
+        Some("dev@inner:2222"),
+        "hop 2 by login"
+    );
+    for id in [
+        "conn-jump-1-password",
+        "conn-jump-1-key-passphrase",
+        "conn-jump-2-password",
+        "conn-jump-2-key-passphrase",
+    ] {
+        assert!(present(cx, o.win, id), "{id}");
+    }
+    assert_eq!(
+        jump_value(cx, &o, 1, JumpSecret::Password),
+        "",
+        "never prefilled, even with an entry stored"
+    );
+    assert!(!present(cx, o.win, "conn-jump-3-login"), "two hops only");
+}
+
+#[gpui_kit::test]
+fn typed_hop_values_pair_with_the_shown_login_and_vanish_with_ssh_off(cx: &mut TestAppContext) {
+    let o = opened(cx, "", TUNJ, 0);
+    support::gear(cx, o.win, "tun");
+    form(cx, &o);
+    wait_real(cx, "the jump hosts", |cx| {
+        present(cx, o.win, "conn-jump-hosts")
+    });
+    type_hop(cx, &o, 2, JumpSecret::KeyPassphrase, "hk2");
+    let typed = form(cx, &o).read_with(cx, |f, cx| f.typed_jump_secrets(cx));
+    let shown: Vec<(String, bool, Option<String>)> = typed
+        .iter()
+        .map(|(l, p, k)| {
+            (
+                l.clone(),
+                p.is_some(),
+                k.as_ref().map(|s| s.expose().to_owned()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        vec![
+            ("ops@bastion:22".to_owned(), false, None),
+            ("dev@inner:2222".to_owned(), false, Some("hk2".to_owned())),
+        ],
+        "each hop with its shown login, empty as None"
+    );
+    click_id(cx, o.win, "conn-ssh");
+    assert!(
+        !present(cx, o.win, "conn-jump-hosts"),
+        "the section follows the tick"
+    );
+    let off = form(cx, &o).read_with(cx, |f, cx| f.typed_jump_secrets(cx));
+    assert!(off.is_empty(), "nothing typed counts with SSH off");
+}
+
+#[gpui_kit::test]
+fn a_direct_tunnel_or_a_new_connection_has_no_jump_section(cx: &mut TestAppContext) {
+    let o = opened(cx, "", TUN, 0);
+    support::gear(cx, o.win, "tun");
+    let f = form(cx, &o);
+    wait_real(cx, "the resolution", |cx| {
+        f.read_with(cx, |f, _| *f.jump_hosts() != JumpHosts::Loading)
+    });
+    assert!(
+        !present(cx, o.win, "conn-jump-hosts"),
+        "no hops, no section"
+    );
+    click_id(cx, o.win, "conn-cancel");
+    wait_real(cx, "the dialog closes", |cx| {
+        !present(cx, o.win, "conn-dialog")
+    });
+    new_pg(cx, &o);
+    click_id(cx, o.win, "conn-ssh");
+    assert!(
+        !present(cx, o.win, "conn-jump-hosts"),
+        "a new connection has no saved route"
+    );
+}
+
+#[gpui_kit::test]
+fn an_unresolvable_route_shows_one_dim_line_and_no_fields(cx: &mut TestAppContext) {
+    let o = opened(cx, "", TUN_BAD_JUMP, 0);
+    support::gear(cx, o.win, "tun");
+    form(cx, &o);
+    wait_real(cx, "the error line", |cx| {
+        present(cx, o.win, "conn-jump-error")
+    });
+    let line = label_of(cx, o.win, "conn-jump-error").unwrap();
+    assert!(line.starts_with("Jump hosts cannot be shown: "), "{line}");
+    assert!(!present(cx, o.win, "conn-jump-1-password"), "no fields");
+    assert!(!present(cx, o.win, "conn-jump-hosts"), "no section");
 }
