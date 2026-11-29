@@ -2556,7 +2556,9 @@ mod tests {
             assert!(m.starts_with(&e.to_string()), "{m}");
             assert!(m.contains("stops the statement on the server"), "{m}");
             assert!(
-                m.contains("a read outside a transaction keeps the session"),
+                m.contains(
+                    "a read outside a transaction, or a statement stopped before it was sent, keeps the session"
+                ),
                 "{m}"
             );
             assert!(m.contains("an open transaction is rolled back"), "{m}");
