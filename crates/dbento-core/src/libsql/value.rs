@@ -29,18 +29,22 @@ pub(crate) enum Cell {
 /// Why a wire value has no cell: never mapped to NULL, always refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ValueError {
-    /// A float the server sent as JSON `null`, because JSON cannot carry an infinity.
+    /// A float the server sent as JSON `null` (JSON cannot carry an infinity) or as a token too
+    /// large for f64.
     Infinite,
     /// A value whose shape does not match its kind; the text names what was wrong.
     Malformed(String),
 }
 
+/// How many characters of an unknown type name an error quotes.
+const KIND_CAP: usize = 200;
+
 pub(crate) const INFINITE: &str =
     "the server sent an infinite float it cannot encode; CAST(col AS TEXT) shows it";
 
 /// The spec's value table: integer is a JSON string checked as i64 and rendered `{n}`; float is
-/// the raw JSON number parsed as f64 and rendered `{:?}` (null is `Infinite`); blob is standard
-/// base64 decoded with padding optional; anything else is `Malformed`.
+/// the raw JSON number parsed as f64 and rendered `{:?}` (null or non-finite is `Infinite`); blob
+/// is standard base64 decoded with padding optional; anything else is `Malformed`.
 pub(crate) fn cell(v: &HValue) -> Result<Cell, ValueError> {
     let malformed = |what: &str| ValueError::Malformed(format!("{} {what}", v.kind));
     // `value: null` deserializes to `None`, so a missing value and a null one read alike.
@@ -57,9 +61,12 @@ pub(crate) fn cell(v: &HValue) -> Result<Cell, ValueError> {
             let Some(r) = raw else {
                 return Err(ValueError::Infinite);
             };
-            r.parse::<f64>()
-                .map(|f| Cell::Number(format!("{f:?}")))
-                .map_err(|_| malformed("is not a number"))
+            // A token too large for f64 parses to infinity; refuse it as sqld's own null is.
+            match r.parse::<f64>() {
+                Ok(f) if f.is_finite() => Ok(Cell::Number(format!("{f:?}"))),
+                Ok(_) => Err(ValueError::Infinite),
+                Err(_) => Err(malformed("is not a number")),
+            }
         }
         "text" => raw
             .and_then(|r| serde_json::from_str::<String>(r).ok())
@@ -71,9 +78,10 @@ pub(crate) fn cell(v: &HValue) -> Result<Cell, ValueError> {
             .and_then(|b| STANDARD_NO_PAD_INDIFFERENT.decode(b).ok())
             .map(Cell::Bytes)
             .ok_or_else(|| malformed("has no valid base64")),
+        // The type name comes from the server, so a hostile one is cut short before it is quoted.
         _ => Err(ValueError::Malformed(format!(
             "a value of type {:?}",
-            v.kind
+            v.kind.chars().take(KIND_CAP).collect::<String>()
         ))),
     }
 }

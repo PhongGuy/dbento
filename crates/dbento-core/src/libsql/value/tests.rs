@@ -121,3 +121,24 @@ async fn sqld_values_round_trip_and_an_infinite_float_is_refused() {
         ]
     );
 }
+
+#[test]
+fn a_float_token_that_overflows_to_infinity_is_refused() {
+    for raw in ["1e999", "-1e999"] {
+        assert_eq!(
+            cell(&v(&format!(r#"{{"type":"float","value":{raw}}}"#))),
+            Err(ValueError::Infinite),
+            "{raw}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_type_name_is_cut_to_200_chars_in_the_reason() {
+    let long = "é".repeat(300);
+    let Err(ValueError::Malformed(what)) = cell(&v(&format!(r#"{{"type":"{long}"}}"#))) else {
+        panic!("an unknown type is malformed")
+    };
+    let kept = what.chars().filter(|&c| c == 'é').count();
+    assert_eq!(kept, 200, "{what}");
+}

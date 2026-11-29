@@ -7,6 +7,7 @@ use super::{Cut, Entry, Lines, entry};
 use crate::Secret;
 use crate::libsql::client::{Client, HttpError};
 use crate::libsql::fake::{chunked, conn, read_request, reply, serve};
+use crate::libsql::value::{Cell, cell};
 use crate::session::ExecuteError;
 
 const HEAD: &str = r#"{"baton":"b1","base_url":null}"#;
@@ -208,14 +209,24 @@ async fn sqld_cuts_a_cursor_at_invalid_utf8_text_after_the_rows_before_it() {
                SELECT CASE WHEN x = 2 THEN CAST(x'ff' AS TEXT) ELSE 'ok' END FROM v";
     let mut c = client.cursor(None, sql).await.unwrap();
     assert!(matches!(c.next().await, Ok(Some(Entry::Begin(_)))));
-    assert!(
-        matches!(c.next().await, Ok(Some(Entry::Row(_)))),
-        "row 1 arrives"
-    );
-    assert_eq!(
-        c.next().await.err(),
-        Some(Cut::Broken),
-        "row 2 cuts the body (P8e)"
-    );
+    // sqld aborts the body at row 2; whether row 1 was flushed first is server timing, so it may
+    // or may not arrive, but the body must always end in a cut, never a clean end.
+    let mut rows = Vec::new();
+    let end = loop {
+        match c.next().await {
+            Ok(Some(Entry::Row(row))) if rows.len() < 2 => rows.push(row),
+            other => break other,
+        }
+    };
+    assert_eq!(end.err(), Some(Cut::Broken), "row 2 cuts the body (P8e)");
+    for row in &rows {
+        let cells: Vec<_> = row.iter().map(cell).collect();
+        assert_eq!(
+            cells,
+            [Ok(Cell::Text("ok".into()))],
+            "only row 1 precedes the cut"
+        );
+    }
+    assert!(rows.len() <= 1, "row 2 never arrives: {rows:?}");
     assert!(c.began(), "after step_begin");
 }
