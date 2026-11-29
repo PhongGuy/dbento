@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
+use super::catalog;
 use super::client::{Client, HttpError, StreamResult};
 use super::cursor::{Cursor, Cut, Entry};
 use super::probe::{Scope, probe};
@@ -891,6 +892,79 @@ impl LibsqlDriver {
         let mut ended = self.shared.ended.subscribe();
         let _ = ended.wait_for(Option::is_some).await;
     }
+
+    /// Introspection rides its own streams, so it only refuses on an ended session; an owed or
+    /// parked cursor stays as it is.
+    fn live(&self) -> Result<(), IntrospectError> {
+        let ended = *self.shared.ended.borrow();
+        ended.map_or(Ok(()), |end| Err(end.error().into()))
+    }
+
+    /// Settles any owed cursor and refuses on an ended session, then spends earlier cancels.
+    pub(crate) async fn prepare_explain(&mut self) -> Result<(), ExecuteError> {
+        Taken::take(&self.shared).await?.restore();
+        self.shared.cancel.spend();
+        Ok(())
+    }
+
+    /// EXPLAIN QUERY PLAN rows as (id, parent, notused, detail): on the held baton when one is
+    /// held (its failure ends the session as a describe's does), else `[execute, close]`. A
+    /// cancel issued since `prepare_explain` stops it before it is sent.
+    pub(crate) async fn explain(
+        &mut self,
+        sql: &str,
+    ) -> Result<Vec<(i64, i64, i64, String)>, ExecuteError> {
+        let shared = &self.shared;
+        let taken = Taken::take(shared).await?;
+        if let Err(e) = shared.cancel.guard(std::future::ready(())).await {
+            taken.restore();
+            return Err(e);
+        }
+        let held = taken.held();
+        let execute = catalog::execute(sql, &[]);
+        let requests = if held {
+            vec![execute]
+        } else {
+            vec![execute, json!({"type": "close"})]
+        };
+        // A cancel mid-request drops `taken`: a held baton is spent, so the session ends.
+        let answer = shared
+            .cancel
+            .guard(shared.client.pipeline(taken.baton(), &requests))
+            .await?;
+        let results = match answer {
+            Ok(pipeline) if held && pipeline.baton.is_none() => {
+                taken.release();
+                return Err(shared.end_with(End::Ended(STATE_UNREAD)));
+            }
+            Ok(pipeline) => {
+                taken.put(if held { pipeline.baton } else { None });
+                pipeline.results
+            }
+            Err(e) => {
+                taken.release();
+                return Err(shared.failed_request(e, held, Writes::No));
+            }
+        };
+        let plan = |row: Vec<Cell>| -> Result<(i64, i64, i64, String), IntrospectError> {
+            let at = |i: usize| catalog::integer(row.get(i));
+            Ok((at(0)?, at(1)?, at(2)?, catalog::text(row.get(3))?))
+        };
+        catalog::rows(results.first())
+            .and_then(|rows| rows.into_iter().map(plan).collect())
+            .map_err(|e| match e {
+                IntrospectError::Execute(e) => e,
+                IntrospectError::Unexpected { message } => ExecuteError::Unsupported {
+                    reason: format!("unexpected plan answer: {message}"),
+                },
+                IntrospectError::Missing { relation } => ExecuteError::Unsupported {
+                    reason: format!("no table or view {relation}"),
+                },
+                IntrospectError::Unsupported { what } => ExecuteError::Unsupported {
+                    reason: format!("{what} is not available on this engine yet"),
+                },
+            })
+    }
 }
 
 impl Driver for LibsqlDriver {
@@ -1177,21 +1251,18 @@ impl Driver for LibsqlDriver {
     }
 
     async fn schemas(&mut self) -> Result<Vec<SchemaInfo>, IntrospectError> {
-        Err(IntrospectError::Unsupported {
-            what: "libSQL schemas",
-        })
+        self.live()?;
+        catalog::schemas(&self.shared.client).await
     }
 
-    async fn relations(&mut self, _schema: &str) -> Result<RelationList, IntrospectError> {
-        Err(IntrospectError::Unsupported {
-            what: "libSQL tables",
-        })
+    async fn relations(&mut self, schema: &str) -> Result<RelationList, IntrospectError> {
+        self.live()?;
+        catalog::relations(&self.shared.client, schema).await
     }
 
-    async fn columns(&mut self, _rel: &RelationRef) -> Result<Vec<ColumnMeta>, IntrospectError> {
-        Err(IntrospectError::Unsupported {
-            what: "libSQL columns",
-        })
+    async fn columns(&mut self, rel: &RelationRef) -> Result<Vec<ColumnMeta>, IntrospectError> {
+        self.live()?;
+        catalog::columns(&self.shared.client, rel).await
     }
 
     fn read_only_level(&self, requested: bool) -> Option<ReadOnlyEnforcement> {

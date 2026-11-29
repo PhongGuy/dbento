@@ -1774,11 +1774,16 @@ impl Session {
         request: &ExplainRequest,
     ) -> Result<PendingExplain<'_>, ExecuteError> {
         let (sql, form) = self.explain_form(request)?;
-        // SQLite only plans, and its worker settles before each request it runs.
+        // SQLite only plans, and its worker settles before each request it runs; libSQL
+        // settles an owed cursor here, since its explain may ride the held baton.
         if let SessionInner::Postgres(d) = &self.inner {
             d.prepare_explain().await?;
         } else if let SessionInner::Mysql(d) = &mut self.inner {
             d.prepare_explain().await?;
+        }
+        #[cfg(feature = "libsql")]
+        if let SessionInner::Libsql(d) = &mut self.inner {
+            Box::pin(d.prepare_explain()).await?;
         }
         Ok(PendingExplain {
             session: self,
@@ -1812,6 +1817,8 @@ impl Session {
         let (sql, form) = match (&self.inner, request.engine) {
             (SessionInner::Postgres(_), Engine::Postgres)
             | (SessionInner::Sqlite(_), Engine::Sqlite) => (request.sql.clone(), request.mode),
+            #[cfg(feature = "libsql")]
+            (SessionInner::Libsql(_), Engine::Libsql) => (request.sql.clone(), request.mode),
             (SessionInner::Mysql(d), Engine::Mysql) => {
                 let t = request.statement.trim();
                 if request.sql == format!("EXPLAIN FORMAT=JSON {t}") {
@@ -2252,6 +2259,11 @@ impl PendingExplain<'_> {
             }
             (SessionInner::Sqlite(d), _) => {
                 let rows = d.explain(&sql).await?;
+                Ok(ExplainOutput::from_sqlite(&rows))
+            }
+            #[cfg(feature = "libsql")]
+            (SessionInner::Libsql(d), _) => {
+                let rows = Box::pin(d.explain(&sql)).await?;
                 Ok(ExplainOutput::from_sqlite(&rows))
             }
             (SessionInner::Mysql(d), form) => {
