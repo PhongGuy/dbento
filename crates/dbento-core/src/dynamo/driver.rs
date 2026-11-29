@@ -15,7 +15,9 @@ use super::errors::connect_error;
 use super::lex::SyntaxError;
 use super::statement::{Kind, PartiqlStatement, parse_script};
 use super::stream::{DynamoStream, Request, Shape, Shared};
+use crate::aws::chain::CREDENTIAL_BOUND;
 use crate::aws::https_client;
+use crate::aws::identity::{AwsFiles, identify};
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::objects::RelationObjects;
 use crate::session::{
@@ -165,15 +167,22 @@ impl Driver for DynamoSession {
 
     async fn connect(params: ConnectParams<'_>) -> Result<Self, ConnectError> {
         let conn = params.conn;
-        let settings = ClientSettings::from_connection(
+        // Credentials resolve before the ping, on the same HTTP client, so a slow credential
+        // source reports as a credential timeout rather than an endpoint that did not answer.
+        let http = https_client();
+        let identity = identify(
             conn,
             params.secret,
-            params.timeout,
-            params.read_only,
-            |k| std::env::var(k).ok(),
-        )?;
+            &|k: &str| std::env::var(k).ok(),
+            http.clone(),
+            &AwsFiles::Default,
+            CREDENTIAL_BOUND,
+        )
+        .await?;
+        let settings =
+            ClientSettings::from_identity(conn, identity, params.timeout, params.read_only)?;
         let target = conn.display_target();
-        DynamoSession::open(settings, target, conn.consistent_read(), https_client()).await
+        DynamoSession::open(settings, target, conn.consistent_read(), http).await
     }
 
     fn start_script(&mut self, sql: &str) -> DynamoScript {

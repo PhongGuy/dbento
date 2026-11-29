@@ -105,13 +105,6 @@ pub(crate) async fn resolve_identity(
 }
 
 /// Plan a connection's auth and resolve its identity, as a connect failure when either fails.
-#[cfg_attr(
-    test,
-    expect(
-        dead_code,
-        reason = "called by the drivers, not by the resolver's tests"
-    )
-)]
 pub(crate) async fn identify(
     conn: &ConnectionConfig,
     secret: Option<&Secret>,

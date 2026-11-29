@@ -18,13 +18,6 @@ use super::creds::var;
 use super::identity::{AwsFiles, CredentialError, reason_of};
 
 /// How long the whole walk may take before the step it is on is reported as timed out.
-#[cfg_attr(
-    test,
-    expect(
-        dead_code,
-        reason = "read by the identity resolver, not by the walk's tests"
-    )
-)]
 pub(crate) const CREDENTIAL_BOUND: Duration = Duration::from_secs(15);
 
 /// What a step's "not loaded" means: a plain source or an implicit profile is skipped, while
