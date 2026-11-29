@@ -4,7 +4,9 @@ use dbento_core::{
     SessionOptions, SshHome, SshSecrets, Workspace, resolve_ssh, resolve_ssh_secrets,
     ssh_key_passphrase_env_var, ssh_password_env_var,
 };
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 fn ws_with(jump: &str) -> Workspace {
     let pg = |name: &str| {
@@ -324,5 +326,160 @@ fn the_password_goes_only_to_the_login_it_was_read_for() {
         unpinned.password_for(&moved).map(Secret::expose),
         Some("pw"),
         "secrets built without resolution carry no pin"
+    );
+}
+
+const JUMPED: &str = "dbento = 1\n[connections.hops]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.hops.ssh]\nhost = \"target\"\nuser = \"app\"\njump = [\"ops@bastion\", \"admin@inner:2222\"]\n";
+
+fn jumped() -> Workspace {
+    Workspace::from_text(PathBuf::from("/w"), Path::new("/w/dbento.toml"), JUMPED).unwrap()
+}
+
+/// A memory store that records every key it was asked for.
+struct Recording {
+    inner: MemoryStore,
+    asked: Mutex<Vec<SecretKey>>,
+}
+impl SecretStore for Recording {
+    fn get(&self, key: &SecretKey) -> Result<Option<Secret>, SecretError> {
+        self.asked.lock().unwrap().push(key.clone());
+        self.inner.get(key)
+    }
+    fn set(&self, key: &SecretKey, secret: &Secret) -> Result<(), SecretError> {
+        self.inner.set(key, secret)
+    }
+    fn delete(&self, _: &SecretKey) -> Result<(), SecretError> {
+        unreachable!()
+    }
+}
+
+fn shown<'a>(pair: (Option<&'a Secret>, Option<&'a Secret>)) -> (Option<&'a str>, Option<&'a str>) {
+    (pair.0.map(Secret::expose), pair.1.map(Secret::expose))
+}
+
+#[test]
+fn each_jump_hosts_secrets_are_read_by_its_own_login() {
+    let ws = jumped();
+    let conn = ws.declared("hops").unwrap();
+    let r = resolved(conn);
+    let logins: Vec<String> = r.jumps.iter().map(|h| h.login()).collect();
+    assert_eq!(logins, ["ops@bastion:22", "admin@inner:2222"]);
+    let store = Recording {
+        inner: MemoryStore::new(),
+        asked: Mutex::new(Vec::new()),
+    };
+    store
+        .set(
+            &SecretKey::ssh_jump_password_for(&ws, conn, "ops@bastion:22"),
+            &Secret::new("b-pw"),
+        )
+        .unwrap();
+    store
+        .set(
+            &SecretKey::ssh_jump_key_passphrase_for(&ws, conn, "admin@inner:2222"),
+            &Secret::new("i-pp"),
+        )
+        .unwrap();
+    // A target-slot entry under a hop's login is never a hop secret.
+    store
+        .set(
+            &SecretKey::ssh_password_for(&ws, conn, "admin@inner:2222"),
+            &Secret::new("t-pw"),
+        )
+        .unwrap();
+    let found = resolve_ssh_secrets(&ws, conn, &r, &store, &no_env).unwrap();
+    assert_eq!(
+        shown(found.hop_secrets("ops@bastion:22")),
+        (Some("b-pw"), None)
+    );
+    assert_eq!(
+        shown(found.hop_secrets("admin@inner:2222")),
+        (None, Some("i-pp"))
+    );
+    assert_eq!(shown(found.hop_secrets("app@target:22")), (None, None));
+    let asked: HashSet<SecretKey> = store.asked.lock().unwrap().iter().cloned().collect();
+    let mut wanted = HashSet::from([
+        SecretKey::ssh_password_for(&ws, conn, &r.login()),
+        SecretKey::ssh_key_passphrase_for(&ws, conn),
+    ]);
+    for login in &logins {
+        wanted.insert(SecretKey::ssh_jump_password_for(&ws, conn, login));
+        wanted.insert(SecretKey::ssh_jump_key_passphrase_for(&ws, conn, login));
+    }
+    assert_eq!(asked, wanted);
+    assert_eq!(
+        store.asked.lock().unwrap().len(),
+        6,
+        "each entry is read once"
+    );
+}
+
+#[test]
+fn a_connection_without_jumps_reads_no_jump_entry() {
+    let ws = ws();
+    let conn = ws.declared("tun").unwrap();
+    let store = Recording {
+        inner: MemoryStore::new(),
+        asked: Mutex::new(Vec::new()),
+    };
+    resolve_ssh_secrets(&ws, conn, &resolved(conn), &store, &no_env).unwrap();
+    assert_eq!(
+        store.asked.lock().unwrap().len(),
+        2,
+        "the target's two slots only"
+    );
+}
+
+#[test]
+fn hop_passwords_never_come_from_the_environment_and_a_failing_keychain_is_an_error() {
+    let ws = jumped();
+    let conn = ws.declared("hops").unwrap();
+    let r = resolved(conn);
+    let env = env_of(&[
+        ("DBENTO_SSH_PASSWORD_HOPS", "env-pw"),
+        ("DBENTO_SSH_KEY_PASSPHRASE_HOPS", "env-pp"),
+    ]);
+    let unavailable = Answering(SecretError::Unavailable {
+        message: "locked".into(),
+    });
+    let found = resolve_ssh_secrets(&ws, conn, &r, &unavailable, &env).unwrap();
+    assert_eq!(found.password.as_ref().map(Secret::expose), Some("env-pw"));
+    assert_eq!(
+        found.key_passphrase.as_ref().map(Secret::expose),
+        Some("env-pp")
+    );
+    for hop in &r.jumps {
+        assert_eq!(
+            shown(found.hop_secrets(&hop.login())),
+            (None, None),
+            "{}",
+            hop.login()
+        );
+    }
+    let failing = Answering(SecretError::Failed {
+        message: "broken".into(),
+    });
+    assert!(resolve_ssh_secrets(&ws, conn, &r, &failing, &env).is_err());
+}
+
+#[test]
+fn with_hop_replaces_only_the_values_it_is_given() {
+    let s = SshSecrets::default()
+        .with_hop("ops@bastion:22", Some(Secret::new("pw")), None)
+        .with_hop("ops@bastion:22", None, Some(Secret::new("pp")))
+        .with_hop("ops@inner:22", None, None);
+    assert_eq!(
+        shown(s.hop_secrets("ops@bastion:22")),
+        (Some("pw"), Some("pp"))
+    );
+    assert_eq!(shown(s.hop_secrets("ops@inner:22")), (None, None));
+    let s = s.with_hop("ops@bastion:22", Some(Secret::new("pw2")), None);
+    assert_eq!(
+        shown(s.hop_secrets("ops@bastion:22")),
+        (Some("pw2"), Some("pp"))
+    );
+    assert!(
+        s.password.is_none() && s.key_passphrase.is_none(),
+        "the target's slots stay empty"
     );
 }
