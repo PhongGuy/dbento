@@ -73,3 +73,62 @@ fn only_the_password_and_the_ssh_password_carry_a_pin() {
         "no SSH login on a db password"
     );
 }
+
+const TUNNELLED: &str = "[connections.tun]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\ndatabases = [\"app\"]\n[connections.tun.ssh]\nhost = \"target\"\njump = [\"ops@bastion\"]\n";
+
+#[test]
+fn a_jump_hosts_secrets_are_pinned_to_its_login_and_apart_from_the_targets() {
+    let login = "ops@bastion:22";
+    let jp = SecretKey::ssh_jump_password("/w", "tun", login);
+    let jk = SecretKey::ssh_jump_key_passphrase("/w", "tun", login);
+    assert_eq!(jp.slot(), Slot::SshJumpPassword);
+    assert_eq!(jk.slot(), Slot::SshJumpKeyPassphrase);
+    for key in [&jp, &jk] {
+        assert_eq!(key.ssh_login(), Some(login));
+        assert_eq!(key.pin(), Some(login));
+    }
+    // The same login in the target's slots names other entries.
+    let keys = [
+        jp.clone(),
+        jk.clone(),
+        SecretKey::ssh_password("/w", "tun", login),
+        SecretKey::ssh_key_passphrase("/w", "tun"),
+        SecretKey::ssh_jump_password("/w", "tun", "ops@inner:22"),
+        SecretKey::ssh_jump_key_passphrase("/w", "tun", "ops@inner:22"),
+    ];
+    for (i, a) in keys.iter().enumerate() {
+        for b in &keys[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
+    assert_eq!(
+        jp.renamed("t2"),
+        SecretKey::ssh_jump_password("/w", "t2", login)
+    );
+}
+
+#[test]
+fn jump_targets_exist_only_for_declared_connections() {
+    let w = open(TUNNELLED);
+    let conn = w.declared("tun").unwrap();
+    let login = "ops@bastion:22";
+    assert_eq!(
+        w.ssh_jump_password_target("tun", login),
+        Some(SecretKey::ssh_jump_password_for(&w, conn, login))
+    );
+    assert_eq!(
+        w.ssh_jump_key_passphrase_target("tun", login),
+        Some(SecretKey::ssh_jump_key_passphrase_for(&w, conn, login))
+    );
+    assert_eq!(
+        SecretKey::ssh_jump_password_for(&w, conn, login),
+        SecretKey::ssh_jump_password("/w", "tun", login)
+    );
+    for name in ["tun/app", "missing"] {
+        assert!(w.ssh_jump_password_target(name, login).is_none(), "{name}");
+        assert!(
+            w.ssh_jump_key_passphrase_target(name, login).is_none(),
+            "{name}"
+        );
+    }
+}
