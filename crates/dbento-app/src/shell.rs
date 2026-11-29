@@ -4701,6 +4701,7 @@ impl Shell {
         let typed_passphrase = f.key_passphrase(cx);
         let (typed_ssh_password, typed_ssh_passphrase) =
             (f.ssh_password(cx), f.ssh_key_passphrase(cx));
+        let typed_hops = f.typed_jump_secrets(cx);
         let previous = f.previous().map(str::to_owned);
         let planned = f.test_edit(cx).and_then(|(name, mut spec)| {
             // A Test needs no name: an unnamed edit keeps its old name, so stored secrets
@@ -4820,6 +4821,13 @@ impl Shell {
             }
             if typed_ssh_passphrase.is_some() {
                 ssh_secrets.key_passphrase = typed_ssh_passphrase;
+            }
+            // Typed hop secrets go under the login shown when the dialog opened; a route
+            // edited since then no longer has that login, so the overlay misses.
+            for (login, password, passphrase) in typed_hops {
+                if password.is_some() || passphrase.is_some() {
+                    ssh_secrets = ssh_secrets.with_hop(&login, password, passphrase);
+                }
             }
             let ws = plan.workspace();
             let conn = ws.connection(&name).ok_or_else(|| missing(&name))?;
