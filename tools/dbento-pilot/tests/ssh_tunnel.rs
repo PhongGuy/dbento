@@ -5,7 +5,7 @@ mod common;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use common::{Pilot, bounds, find_node, launch_args};
+use common::{Pilot, bounds, find_node, launch_args, rows_loaded};
 use dbento_app::ssh_form::SSH_HOST_NOTE;
 use dbento_core::paths::STATE_DIR_VAR;
 use dbento_core::{StatePaths, ssh_password_env_var};
@@ -357,4 +357,103 @@ async fn a_jump_host_password_typed_in_edit_connection_tests_saves_and_connects(
     fill(&pilot, "editor", "SELECT 41 + 1").await;
     click(&pilot, "run-all").await;
     until(&pilot, "the answer", |t| name(t, "cell-0-0") == Some("42")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dynamodb_connection_offers_ssh_with_the_endpoint_note() {
+    use dbento_app::ssh_form::SSH_DYNAMO_HOST_NOTE;
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join("dbento.toml"), "dbento = 1\n").unwrap();
+    let pilot = Pilot::start().await;
+    pilot.ok("launch", launch_args("headless", ws.path())).await;
+    pilot
+        .ok("tree", json!({ "wait_for": { "id": ["connection-new"] } }))
+        .await;
+    click(&pilot, "connection-new").await;
+    until(&pilot, "the dialog", |t| {
+        find_node(t, "conn-name").is_some()
+    })
+    .await;
+    pilot
+        .ok(
+            "click",
+            json!({ "target": { "role": "Tab", "name": "DynamoDB" } }),
+        )
+        .await;
+    let tree = until(&pilot, "the DynamoDB form with its SSH tick", |t| {
+        find_node(t, "conn-region").is_some() && find_node(t, "conn-ssh").is_some()
+    })
+    .await;
+    // The engine grid pushes the SSH tick under the body's fold; wheel it into view first.
+    let body = bounds(&tree, "conn-body");
+    pilot
+        .ok(
+            "scroll",
+            json!({ "target": { "x": body.x + body.w / 2.0, "y": body.y + body.h / 2.0 }, "notches": 20, "settle_ms": 300 }),
+        )
+        .await;
+    click(&pilot, "conn-ssh").await;
+    let tree = until(&pilot, "the SSH rows", |t| {
+        find_node(t, "conn-ssh-host").is_some()
+    })
+    .await;
+    assert_eq!(name(&tree, "conn-ssh-note"), Some(SSH_DYNAMO_HOST_NOTE));
+    assert!(
+        find_node(&tree, "conn-ssh-plaintext").is_none(),
+        "DynamoDB has no tls key to be off"
+    );
+    shot(&pilot, "ssh-form-dynamodb.png").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dynamodb_query_runs_through_the_tunnel() {
+    use dbento_testkit::{DY_ACCESS_KEY, DY_SECRET, DY_SECRET_VAR, ORDERS};
+    let f = dbento_testkit::ssh_net().await;
+    let (db, on) = dbento_testkit::moto_on(f.network()).await;
+    let port = f.forward(&on.alias, 5000).await;
+    let (ws, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let toml = format!(
+        "dbento = 1\n\n[connections.dy]\nengine = \"dynamodb\"\nregion = \"{}\"\nendpoint = \"http://127.0.0.1:{port}\"\naccess_key_id = \"{DY_ACCESS_KEY}\"\nsecret = {{ env = \"{DY_SECRET_VAR}\" }}\n[connections.dy.ssh]\nhost = \"127.0.0.1\"\nport = {}\nuser = \"{SSH_USER}\"\nauth = \"password\"\n",
+        db.region(),
+        f.ssh_port()
+    );
+    std::fs::write(ws.path().join("dbento.toml"), toml).unwrap();
+    let known = StatePaths::in_dir(state.path()).ssh_known_hosts;
+    std::fs::create_dir_all(known.parent().unwrap()).unwrap();
+    std::fs::write(
+        &known,
+        format!("[127.0.0.1]:{} {}\n", f.ssh_port(), f.host_key()),
+    )
+    .unwrap();
+    let pilot = Pilot::start().await;
+    let mut env = Map::new();
+    env.insert(DY_SECRET_VAR.into(), DY_SECRET.into());
+    env.insert(ssh_password_env_var("dy"), SSH_PASSWORD.into());
+    env.insert(
+        STATE_DIR_VAR.into(),
+        state.path().display().to_string().into(),
+    );
+    env.insert(
+        SSH_HOME_VAR.into(),
+        state.path().display().to_string().into(),
+    );
+    env.insert("USER".into(), "tester".into());
+    let mut args = launch_args("headless", ws.path());
+    args["env"] = Value::Object(env);
+    pilot.ok("launch", args).await;
+    common::open_connection(&pilot, "connection-dy").await;
+    pilot
+        .ok("tree", json!({ "wait_for": { "id": ["editor"] } }))
+        .await;
+    fill(
+        &pilot,
+        "editor",
+        "SELECT pk FROM \"orders\" WHERE pk = 'cust1'",
+    )
+    .await;
+    click(&pilot, "run-all").await;
+    until(&pilot, "the rows through the tunnel", |t| {
+        find_node(t, "footer-rows").is_some() && rows_loaded(t) == (ORDERS / 5) as u64
+    })
+    .await;
 }

@@ -625,7 +625,7 @@ pub(crate) struct ConnectParams<'a> {
     pub(crate) secret: Option<&'a Secret>,
     pub(crate) key_passphrase: Option<&'a Secret>,
     pub(crate) ssh_secrets: SshSecrets,
-    /// How the driver reaches the database; only Postgres reads it.
+    /// How the driver reaches the database; every tunnelled engine reads it.
     pub(crate) dialer: Dialer,
     pub(crate) read_only: bool,
     pub(crate) timeout: Option<Duration>,
@@ -641,6 +641,33 @@ pub(crate) struct ConnectParams<'a> {
     /// See [`SessionOptions::mongo_dns`].
     #[cfg(feature = "mongodb")]
     pub(crate) mongo_dns: Option<std::net::SocketAddr>,
+}
+
+#[cfg(all(test, feature = "dynamodb"))]
+impl<'a> ConnectParams<'a> {
+    /// Direct, writable, no timeout, no SSH secrets, default test bounds.
+    pub(crate) fn for_tests(
+        conn: &'a ConnectionConfig,
+        secret: Option<&'a Secret>,
+        ws_dir: &'a Path,
+    ) -> Self {
+        ConnectParams {
+            conn,
+            secret,
+            key_passphrase: None,
+            ssh_secrets: SshSecrets::default(),
+            dialer: Dialer::Direct,
+            read_only: false,
+            timeout: None,
+            #[cfg(feature = "duckdb")]
+            trusted_sql: false,
+            #[cfg(feature = "surrealdb")]
+            bounds: TestBounds::default(),
+            ws_dir,
+            #[cfg(feature = "mongodb")]
+            mongo_dns: None,
+        }
+    }
 }
 
 /// The engine-specific half of a session. Each future it returns is `Send` because the
@@ -776,8 +803,8 @@ pub async fn connect(
         }
         Some(_) => {
             // MongoDB names its members in `uri` and reaches them through the SOCKS endpoint,
-            // so it has no single `host` to check.
-            if conn.engine() != Engine::Mongodb {
+            // and DynamoDB dials whatever host its endpoint names, so neither has a `host`.
+            if !matches!(conn.engine(), Engine::Mongodb | Engine::Dynamodb) {
                 tunnel_target(conn)?;
             }
             let env = match opts.ssh_env {

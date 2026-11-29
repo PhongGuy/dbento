@@ -9,6 +9,8 @@ mod http;
 pub(crate) mod identity;
 mod retry;
 pub(crate) mod seeded;
+#[cfg(feature = "dynamodb")]
+pub(crate) mod tunnel;
 
 pub(crate) use cancel::AwsCancel;
 pub(crate) use http::{endpoint_origin, https_client};

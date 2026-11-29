@@ -3,7 +3,7 @@
 //! time and read out of the container, so no private key is ever committed.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::bollard::models::{HostConfig, PortBinding};
@@ -34,7 +34,7 @@ pub const SSH_KEY_PASSPHRASE: &str = "fixture-phrase";
 const IMAGE: &str = "dbento-sshd";
 
 const DOCKERFILE: &str = r#"FROM docker.io/library/alpine:3.24
-RUN apk add --no-cache openssh-server openssh-keygen \
+RUN apk add --no-cache openssh-server openssh-keygen socat \
  && ssh-keygen -q -t ed25519 -N '' -C '' -f /etc/ssh/ssh_host_ed25519_key \
  && mkdir /fixture \
  && ssh-keygen -q -t ed25519 -N '' -C '' -f /fixture/ed25519 \
@@ -79,6 +79,8 @@ const CLIENT_KEYS: [&str; 6] = [
 ];
 
 static NEXT_NET: AtomicU64 = AtomicU64::new(0);
+/// The next bastion port a socat relay listens on, unique across this process's fixtures.
+static NEXT_FORWARD: AtomicU16 = AtomicU16::new(15000);
 
 /// An sshd container and a Postgres container on one user-defined network. Ports are
 /// published on 127.0.0.1 only. Drop inside a tokio runtime.
@@ -570,4 +572,42 @@ async fn start_inner_sshd(network: &str, alias: &str) -> ContainerAsync<GenericI
     })
     .await
     .unwrap_or_else(|e| panic!("{}", start_hint(&e)))
+}
+
+impl SshNet {
+    /// Starts socat on the bastion, listening on its own 127.0.0.1 at a fresh port and relaying
+    /// each connection to `host:port`; returns that port once a later exec sees it listening.
+    pub async fn forward(&self, host: &str, port: u16) -> u16 {
+        forward_in(&self.sshd, host, port).await
+    }
+}
+
+impl InnerSshd {
+    /// As [`SshNet::forward`], on this sshd.
+    pub async fn forward(&self, host: &str, port: u16) -> u16 {
+        forward_in(&self.container, host, port).await
+    }
+}
+
+/// Backgrounds a socat relay in `container` and waits until a separate exec sees it listening,
+/// which also proves it outlived the exec that started it. The redirect lets that exec's stdout
+/// close, so it returns.
+async fn forward_in(container: &ContainerAsync<GenericImage>, host: &str, port: u16) -> u16 {
+    let listen = NEXT_FORWARD.fetch_add(1, Ordering::Relaxed);
+    let relay = format!(
+        "nohup socat TCP-LISTEN:{listen},bind=127.0.0.1,fork,reuseaddr TCP:{host}:{port} \
+         >/dev/null 2>&1 &"
+    );
+    exec_stdout(container, ["sh", "-c", relay.as_str()], &[0]).await;
+    let check = format!("netstat -tln | grep -q '127.0.0.1:{listen} ' && echo up || true");
+    wait_ready(container, "socat relay", || async {
+        let out = exec_stdout(container, ["sh", "-c", check.as_str()], &[0]).await;
+        if out.trim() == "up" {
+            Ok(())
+        } else {
+            Err(format!("socat is not listening on {listen} yet"))
+        }
+    })
+    .await;
+    listen
 }

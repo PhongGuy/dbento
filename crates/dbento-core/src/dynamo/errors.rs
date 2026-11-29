@@ -5,6 +5,7 @@ use aws_sdk_dynamodb::error::{DisplayErrorContext, ProvideErrorMetadata, SdkErro
 use super::client::CallError;
 use super::ops::DynamoOp;
 use crate::aws::seeded::refresh_failure;
+use crate::aws::tunnel::{TunnelDown, TunnelRefused, in_chain};
 use crate::session::{ConnectError, ExecuteError};
 
 /// The hint on every throttling error.
@@ -27,6 +28,10 @@ const AUTH: [&str; 4] = [
 /// What went wrong, independent of whether a statement or the ping asked.
 enum Failure {
     Refused(DynamoOp),
+    /// The SSH link carrying the requests is gone; the text names the route.
+    TunnelDown(String),
+    /// The SSH server would not open a channel to the endpoint.
+    TunnelRefused(String),
     /// The credentials provider failed to refresh, so nothing was sent.
     Credentials {
         message: String,
@@ -42,9 +47,9 @@ enum Failure {
     Other(String),
 }
 
-/// Sorts a call failure: a failed credentials refresh first, since nothing was sent; then a
-/// coded reply, a codeless reply by its status, and the transport. A dispatch that timed out
-/// counts as a timeout, any other as unreachable.
+/// Sorts a call failure: the SSH tunnel's own failures first, then a failed credentials
+/// refresh, since nothing was sent; then a coded reply, a codeless reply by its status, and
+/// the transport. A dispatch that timed out counts as a timeout, any other as unreachable.
 fn classify<E>(error: CallError<E>) -> Failure
 where
     E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
@@ -53,6 +58,12 @@ where
         CallError::Refused(op) => return Failure::Refused(op),
         CallError::Sdk(error) => *error,
     };
+    if let Some(down) = in_chain::<TunnelDown>(&error) {
+        return Failure::TunnelDown(down.to_string());
+    }
+    if let Some(refused) = in_chain::<TunnelRefused>(&error) {
+        return Failure::TunnelRefused(refused.to_string());
+    }
     if let Some(failed) = refresh_failure(&error) {
         return Failure::Credentials {
             message: failed.to_string(),
@@ -90,6 +101,10 @@ where
         Failure::Refused(op) => ExecuteError::ReadOnlyViolation {
             message: format!("{} is not allowed on a read-only connection", op.name()),
         },
+        Failure::TunnelDown(_) => ExecuteError::SessionEnded {
+            reason: "the SSH tunnel closed; reconnect".to_owned(),
+        },
+        Failure::TunnelRefused(message) => ExecuteError::database("ssh", message),
         Failure::Timeout(_) => ExecuteError::Timeout,
         Failure::Credentials { message, hint } => {
             let error = ExecuteError::database("credentials", message);
@@ -145,6 +160,9 @@ where
     E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
 {
     let message = match classify(error) {
+        Failure::TunnelDown(message) | Failure::TunnelRefused(message) => {
+            return Some(ConnectError::SshTunnel { message });
+        }
         Failure::Service { code, .. } if code == "AccessDeniedException" => return None,
         Failure::Service { code, message } if AUTH.contains(&code.as_str()) => {
             format!("{target}: {code}: {message}; {auth_hint}")
