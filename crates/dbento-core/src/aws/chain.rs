@@ -112,12 +112,22 @@ pub(crate) fn env_step(env: &impl Fn(&str) -> Option<String>) -> Step {
 }
 
 /// The variables as read when the step was built; a key id without its secret is an error,
-/// not a reason to look further.
-#[derive(Debug)]
+/// not a reason to look further. `Debug` shows the key id and redacts the secret and token.
 struct EnvKeys {
     key_id: Option<String>,
     secret: Option<String>,
     token: Option<String>,
+}
+
+impl std::fmt::Debug for EnvKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redact = |v: &Option<String>| v.as_ref().map(|_| "** redacted **");
+        f.debug_struct("EnvKeys")
+            .field("key_id", &self.key_id)
+            .field("secret", &redact(&self.secret))
+            .field("token", &redact(&self.token))
+            .finish()
+    }
 }
 
 impl ProvideCredentials for EnvKeys {

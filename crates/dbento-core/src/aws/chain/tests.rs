@@ -231,3 +231,25 @@ async fn an_explicit_profile_loads_from_the_given_file_only() {
         other => panic!("{other:?}"),
     }
 }
+
+#[tokio::test]
+async fn the_environment_step_never_prints_its_secret_or_token() {
+    let keys = env(&[
+        ("AWS_ACCESS_KEY_ID", "AKIDENV"),
+        ("AWS_SECRET_ACCESS_KEY", "redactme-secret"),
+        ("AWS_SESSION_TOKEN", "redactme-token"),
+    ]);
+    let won = walk(vec![env_step(&keys)], BOUND).await.unwrap();
+    let seeded = crate::aws::seeded::Seeded::new(
+        won.credentials.clone(),
+        won.step.provider.clone(),
+        won.step.label.clone(),
+        None,
+    );
+    for shown in [format!("{won:?}"), format!("{seeded:?}")] {
+        assert!(
+            shown.contains("AKIDENV") && !shown.contains("redactme"),
+            "{shown}"
+        );
+    }
+}
