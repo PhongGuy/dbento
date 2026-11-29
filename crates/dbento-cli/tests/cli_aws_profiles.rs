@@ -175,6 +175,26 @@ async fn a_credential_process_runs_once_and_beats_the_environment_keys() {
     assert!(err.contains("profile `fails`"), "{err}");
 }
 
+#[test]
+fn a_named_profile_never_falls_back_to_the_environment_keys() {
+    let home = home("[profile x]\nregion = eu-west-1\n");
+    let ws = write_tree(&[(
+        "dbento.toml",
+        "dbento = 1\n[connections.p]\nengine = \"dynamodb\"\n\
+        endpoint = \"http://127.0.0.1:9\"\nprofile = \"x\"\n",
+    )]);
+    let env_keys = [
+        ("AWS_ACCESS_KEY_ID".to_owned(), "AKIDENV".to_owned()),
+        ("AWS_SECRET_ACCESS_KEY".to_owned(), "envsecret".to_owned()),
+    ];
+    let (code, _, err) = query(ws.path(), home.path(), &env_keys);
+    assert_ne!(code, 0, "{err}");
+    assert!(
+        err.contains("profile `x`") && err.contains("supplied no credentials"),
+        "{err}"
+    );
+}
+
 #[tokio::test]
 async fn a_token_near_expiry_is_refreshed_into_the_temporary_home() {
     let db = dynamo_db().await;

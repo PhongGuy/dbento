@@ -283,6 +283,39 @@ async fn an_identity_carries_the_region_the_winning_provider_and_its_name() {
     );
 }
 
+/// An explicit profile is the only source: environment keys never stand in when it loads nothing.
+#[tokio::test]
+async fn a_named_profile_that_supplies_nothing_ignores_the_environment_keys() {
+    let (_d, files) = config("[profile x]\nregion = eu-west-1\n");
+    let named = ws("profile = \"x\"\n");
+    let c = named.declared("d").unwrap();
+    let vars = env(&[
+        ("AWS_ACCESS_KEY_ID", "AKIDENV"),
+        ("AWS_SECRET_ACCESS_KEY", "envsecret"),
+    ]);
+    let wait = std::time::Duration::from_secs(5);
+    let result = resolve_identity(
+        auth_plan(c, None).unwrap(),
+        c,
+        &vars,
+        https_client(),
+        &files,
+        wait,
+    )
+    .await;
+    let Err(e @ CredentialError::Profile { .. }) = result else {
+        panic!(
+            "expected a profile failure, got {:?}",
+            result.map(|id| id.source)
+        );
+    };
+    let message = e.to_string();
+    assert!(
+        message.contains("profile `x`") && message.contains("supplied no credentials"),
+        "{message}"
+    );
+}
+
 #[test]
 fn the_auth_hint_names_the_key_or_the_source() {
     assert_eq!(
