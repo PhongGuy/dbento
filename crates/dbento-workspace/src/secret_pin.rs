@@ -60,6 +60,12 @@ impl ConnectionConfig {
                 });
                 fields.push(("endpoint", opt(endpoint)));
             }
+            Engine::Libsql => {
+                fields.push((
+                    "url",
+                    opt(self.url().and_then(crate::libsql_url::canonical)),
+                ));
+            }
             Engine::Sqlite | Engine::Duckdb => {
                 let file = self.file_path().map(|p| p.to_string_lossy().into_owned());
                 fields.push(("file_path", opt(file)));

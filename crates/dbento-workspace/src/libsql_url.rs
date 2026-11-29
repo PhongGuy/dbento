@@ -1,6 +1,5 @@
 //! The `url` of a libsql connection: the forms a file may hold, and the canonical origin a saved
 //! token is pinned to. No message quotes the value, which may hold a token.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use url::{Host, Url};
 

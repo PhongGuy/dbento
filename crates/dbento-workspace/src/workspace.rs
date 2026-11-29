@@ -40,11 +40,13 @@ pub enum Engine {
     Dynamodb,
     /// Amazon S3 or an S3-compatible object store.
     S3,
+    /// Remote libSQL: Turso Cloud or a self-hosted sqld.
+    Libsql,
 }
 
 impl Engine {
     /// The engine as `dbento.toml` names it: `postgres`, `sqlite`, `mysql`, `mssql`, `duckdb`,
-    /// `mongodb`, `surrealdb`, `redis`, `dynamodb` or `s3`.
+    /// `mongodb`, `surrealdb`, `redis`, `dynamodb`, `s3` or `libsql`.
     pub fn name(self) -> &'static str {
         match self {
             Engine::Postgres => "postgres",
@@ -57,6 +59,7 @@ impl Engine {
             Engine::Redis => "redis",
             Engine::Dynamodb => "dynamodb",
             Engine::S3 => "s3",
+            Engine::Libsql => "libsql",
         }
     }
 
@@ -151,6 +154,13 @@ impl Engine {
                 object_browser: true,
                 ..none
             },
+            Engine::Libsql => Capabilities {
+                password: true,
+                tls: true,
+                explain: true,
+                server_cancel: true,
+                ..none
+            },
         }
     }
 
@@ -171,13 +181,15 @@ impl Engine {
                 K::View | K::Trigger | K::Routine | K::Constraint(ConstraintKind::Check)
             ),
             Engine::Duckdb | Engine::Surrealdb => kind == K::View,
-            Engine::Mongodb | Engine::Redis | Engine::Dynamodb | Engine::S3 => false,
+            Engine::Mongodb | Engine::Redis | Engine::Dynamodb | Engine::S3 | Engine::Libsql => {
+                false
+            }
         }
     }
 
     /// The engine a `dbento.toml` `engine` value names; `mariadb` is an alias of `mysql`,
     /// `sqlserver` one of `mssql`, `mongo` one of `mongodb`, `surreal` one of `surrealdb`,
-    /// `valkey` one of `redis` and `dynamo` one of `dynamodb`.
+    /// `valkey` one of `redis`, `dynamo` one of `dynamodb` and `turso` one of `libsql`.
     fn parse(name: &str) -> Option<Engine> {
         match name {
             "postgres" => Some(Engine::Postgres),
@@ -190,6 +202,7 @@ impl Engine {
             "redis" | "valkey" => Some(Engine::Redis),
             "dynamodb" | "dynamo" => Some(Engine::Dynamodb),
             "s3" => Some(Engine::S3),
+            "libsql" | "turso" => Some(Engine::Libsql),
             _ => None,
         }
     }
@@ -658,6 +671,7 @@ pub struct ConnectionConfig {
     databases: Option<Databases>,
     parent: Option<String>,
     uri: Option<String>,
+    url: Option<String>,
     namespace: Option<String>,
     auth_level: Option<AuthLevel>,
     region: Option<String>,
@@ -711,6 +725,7 @@ struct RawConnection {
     folder: Option<String>,
     statement_timeout: Option<String>,
     uri: Option<String>,
+    url: Option<String>,
     namespace: Option<String>,
     auth_level: Option<String>,
     region: Option<String>,
@@ -1426,6 +1441,7 @@ impl Workspace {
         spec.folder = raw.folder.and_then(|f| parse_written(&f).ok());
         spec.statement_timeout = raw.statement_timeout;
         spec.uri = raw.uri;
+        spec.url = raw.url;
         spec.namespace = raw.namespace;
         spec.auth_level = raw.auth_level.as_deref().and_then(AuthLevel::parse);
         spec.region = raw.region;
@@ -1641,7 +1657,7 @@ impl ConnectionConfig {
 
         let engine = Engine::parse(&raw.engine).ok_or_else(|| {
             invalid(format!(
-                "unknown engine `{}`; use postgres, mysql, mssql, sqlite, duckdb, mongodb, surrealdb, redis, dynamodb or s3",
+                "unknown engine `{}`; use postgres, mysql, mssql, sqlite, duckdb, mongodb, surrealdb, redis, dynamodb, s3 or libsql",
                 raw.engine
             ))
         })?;
@@ -1693,6 +1709,7 @@ impl ConnectionConfig {
             databases: None,
             parent: None,
             uri: None,
+            url: None,
             namespace: None,
             auth_level: None,
             region: None,
@@ -1715,6 +1732,12 @@ impl ConnectionConfig {
         if engine != Engine::Mongodb && raw.uri.is_some() {
             return Err(invalid(format!(
                 "`uri` is a mongodb key, not valid for {}",
+                engine.name()
+            )));
+        }
+        if engine != Engine::Libsql && raw.url.is_some() {
+            return Err(invalid(format!(
+                "`url` is a libsql key, not valid for {}",
                 engine.name()
             )));
         }
@@ -1784,7 +1807,8 @@ impl ConnectionConfig {
                 | Engine::Surrealdb
                 | Engine::Redis
                 | Engine::Dynamodb
-                | Engine::S3 => {
+                | Engine::S3
+                | Engine::Libsql => {
                     return Err(invalid(format!(
                         "`databases` is a postgres and mssql key, not valid for {}",
                         engine.name()
@@ -1878,7 +1902,8 @@ impl ConnectionConfig {
                     | Engine::Surrealdb
                     | Engine::Redis
                     | Engine::Dynamodb
-                    | Engine::S3 => 5432,
+                    | Engine::S3
+                    | Engine::Libsql => 5432,
                 }));
                 config.secret_source = secret_source(raw.secret).map_err(invalid)?;
                 // SQL Server verifies on every host: its `off` is not plaintext, so the
@@ -2147,11 +2172,44 @@ impl ConnectionConfig {
                 }
                 config.buckets = raw.buckets;
             }
+            // The server, its port and its TLS all come from `url`; only the token and a
+            // private CA sit beside it.
+            Engine::Libsql => {
+                for (key, present, hint) in [
+                    ("host", raw.host.is_some(), "; put it in `url`"),
+                    ("port", raw.port.is_some(), "; put it in `url`"),
+                    ("database", raw.database.is_some(), ""),
+                    ("user", raw.user.is_some(), ""),
+                    ("path", raw.path.is_some(), ""),
+                    ("settings", raw.settings.is_some(), ""),
+                    ("tls", raw.tls.is_some(), "; the `url` scheme decides"),
+                    ("tls_cert", raw.tls_cert.is_some(), ""),
+                    ("tls_key", raw.tls_key.is_some(), ""),
+                ] {
+                    if present {
+                        return Err(invalid(format!("`{key}` is not valid for libsql{hint}")));
+                    }
+                }
+                let url = raw
+                    .url
+                    .ok_or_else(|| invalid("libsql needs `url`".to_owned()))?;
+                crate::libsql_url::check(&url).map_err(|fault| match fault {
+                    crate::libsql_url::UrlFault::Secret(m) => secret("url", m.to_owned()),
+                    crate::libsql_url::UrlFault::Invalid(m) => invalid(m.to_owned()),
+                })?;
+                config.secret_source = secret_source(raw.secret).map_err(invalid)?;
+                config.tls_ca = raw.tls_ca.map(|p| dir.join(p));
+                config.url = Some(url);
+            }
         }
         // After the engine rules, so their messages win; a tunnel needs a TCP server host.
         if let Some(ssh) = raw.ssh {
             match engine {
-                Engine::Dynamodb | Engine::S3 | Engine::Sqlite | Engine::Duckdb => {
+                Engine::Dynamodb
+                | Engine::S3
+                | Engine::Sqlite
+                | Engine::Duckdb
+                | Engine::Libsql => {
                     return Err(invalid(format!("`ssh` is not valid for {}", engine.name())));
                 }
                 Engine::Postgres if config.host.as_deref().is_some_and(|h| h.starts_with('/')) => {
@@ -2305,6 +2363,7 @@ impl ConnectionConfig {
             databases,
             read_only_user,
             uri,
+            url,
             namespace,
             auth_level,
             region,
@@ -2340,6 +2399,7 @@ impl ConnectionConfig {
             ("databases", *databases != other.databases),
             ("read_only_user", *read_only_user != other.read_only_user),
             ("uri", *uri != other.uri),
+            ("url", *url != other.url),
             ("namespace", *namespace != other.namespace),
             ("auth_level", *auth_level != other.auth_level),
             ("region", *region != other.region),
@@ -2369,7 +2429,8 @@ impl ConnectionConfig {
     /// `host:port/namespace/database` after any `user@` for SurrealDB, and
     /// `host:port/<db index>` after any `user@` for Redis, and `<region> at <endpoint>` for
     /// DynamoDB and S3, with `(region from environment)` for a missing region (`(region from
-    /// profile or environment)` with a profile) and ` via profile <name>` after a profile.
+    /// profile or environment)` with a profile) and ` via profile <name>` after a profile, and
+    /// `host[:port][/path]` for libsql, the port only when not the scheme's default.
     pub fn display_target(&self) -> String {
         match self.engine {
             Engine::Sqlite | Engine::Duckdb => self.path.clone().unwrap_or_default(),
@@ -2436,6 +2497,11 @@ impl ConnectionConfig {
                 }
                 target
             }
+            Engine::Libsql => self
+                .url
+                .as_deref()
+                .and_then(crate::libsql_url::display)
+                .unwrap_or_default(),
         }
     }
 
@@ -2539,8 +2605,8 @@ impl ConnectionConfig {
     /// How a read-only session on this connection is enforced, known without connecting.
     pub fn read_only_enforcement(&self) -> ReadOnlyEnforcement {
         // DynamoDB and S3 have no read-only session; only IAM, which Dbento cannot see,
-        // enforces it.
-        if matches!(self.engine, Engine::Dynamodb | Engine::S3)
+        // enforces it. A libsql token's scope is likewise unknown until the server refuses.
+        if matches!(self.engine, Engine::Dynamodb | Engine::S3 | Engine::Libsql)
             || (self.engine == Engine::Mssql && self.read_only_user.is_none())
         {
             ReadOnlyEnforcement::BestEffort
@@ -2557,6 +2623,11 @@ impl ConnectionConfig {
     /// The MongoDB connection string as written (never holds a password).
     pub fn uri(&self) -> Option<&str> {
         self.uri.as_deref()
+    }
+
+    /// The libsql server's URL as written; `None` on other engines.
+    pub fn url(&self) -> Option<&str> {
+        self.url.as_deref()
     }
 
     /// The DynamoDB or S3 region; `None` when it comes from the environment.
@@ -2636,6 +2707,9 @@ struct SessionKey<'a> {
     // Absent without a profile, so every binding written before the key existed is unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     profile: Option<&'a str>,
+    // Absent on other engines, so their bindings stay byte-identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<&'a str>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -2718,6 +2792,7 @@ impl ConnectionConfig {
             settings,
             read_only_user,
             uri,
+            url,
             namespace,
             auth_level,
             region,
@@ -2774,6 +2849,7 @@ impl ConnectionConfig {
             }),
             virtual_hosted: *virtual_hosted,
             profile: profile.as_deref(),
+            url: url.as_deref(),
         }
     }
 }
