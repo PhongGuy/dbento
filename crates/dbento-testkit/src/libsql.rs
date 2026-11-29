@@ -96,6 +96,45 @@ impl LibsqlServer {
              secret = {{ env = \"{LIBSQL_SECRET_VAR}\" }}\n{extra}\n"
         )
     }
+
+    /// Runs `statements` in one pipeline on a fresh read-write token; panics on a non-200
+    /// answer or an error result, quoting the body.
+    pub async fn run(&self, statements: &[&str]) {
+        // Seeding goes over a plain HTTP/1.1 request with `connection: close`, so the reply
+        // ends at EOF and no HTTP client is needed; an error result is a `"type":"error"` entry.
+        let mut requests: Vec<serde_json::Value> = statements
+            .iter()
+            .map(|sql| serde_json::json!({"type": "execute", "stmt": {"sql": sql, "want_rows": false}}))
+            .collect();
+        requests.push(serde_json::json!({"type": "close"}));
+        let body = serde_json::json!({"baton": null, "requests": requests}).to_string();
+        let token = self.mint(&serde_json::json!({}));
+        let addr = self.url().trim_start_matches("http://");
+        let request = format!(
+            "POST /v3/pipeline HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {token}\r\n\
+             content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .unwrap_or_else(|e| panic!("cannot reach sqld at {addr}: {e}"));
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .unwrap_or_else(|e| panic!("cannot send to sqld: {e}"));
+        let mut out = Vec::new();
+        stream
+            .read_to_end(&mut out)
+            .await
+            .unwrap_or_else(|e| panic!("cannot read sqld's answer: {e}"));
+        let text = String::from_utf8_lossy(&out);
+        let (head, answer) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let ok = head.split(' ').nth(1) == Some("200");
+        assert!(
+            ok && !answer.contains("\"type\":\"error\""),
+            "sqld refused {statements:?}: {head}\n{answer}"
+        );
+    }
 }
 
 /// A handle on the container this process's live handles share, started when there is none.

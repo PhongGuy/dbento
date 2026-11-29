@@ -106,3 +106,33 @@ async fn the_toml_names_the_server_and_the_secret_variable() {
         )
     );
 }
+
+#[tokio::test]
+async fn run_writes_what_a_later_read_sees() {
+    let server = libsql_server().await;
+    server
+        .run(&[
+            "CREATE TABLE run_probe(x)",
+            "INSERT INTO run_probe VALUES (7)",
+        ])
+        .await;
+    let token = server.mint(&json!({"a": "ro"}));
+    let (status, text) = post(
+        server.url(),
+        "/v3/pipeline",
+        &token,
+        &pipeline(&["SELECT x FROM run_probe"]),
+    )
+    .await;
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains("\"value\":\"7\""), "{text}");
+}
+
+#[tokio::test]
+#[should_panic(expected = "no such table")]
+async fn run_panics_on_an_error_result() {
+    libsql_server()
+        .await
+        .run(&["INSERT INTO run_missing VALUES (1)"])
+        .await;
+}
