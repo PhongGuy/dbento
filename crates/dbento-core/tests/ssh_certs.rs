@@ -664,3 +664,29 @@ async fn a_jump_host_signs_in_with_the_certificate_beside_its_own_key() {
         .unwrap();
     assert_eq!(reply.first(), Some(&b'S'), "{reply:?}");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_refused_agent_certificate_is_not_reported_again_beside_its_file() {
+    let net = ssh_net().await;
+    let (k, c) = (
+        net.client_key("cert_expired"),
+        net.client_cert("cert_expired"),
+    );
+    let agent = test_agent(&[AgentItem::Cert { key: &k, cert: &c }]).await;
+    let login = format!(
+        "user = \"{SSH_CERT_USER}\"\nidentity_file = \"{}\"\n",
+        k.display()
+    );
+    let t = tunnel(&net, &login, "tls = \"off\"");
+    t.trust(&net);
+    let message = auth_failure(&t, &net, t.env().with_agent(agent.socket())).await;
+    assert!(
+        message.contains("certificate agent user-expired: expired"),
+        "{message}"
+    );
+    assert!(
+        !message.contains(&format!("certificate {}:", c.display())),
+        "{message}"
+    );
+}

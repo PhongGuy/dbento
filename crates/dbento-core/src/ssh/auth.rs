@@ -87,7 +87,7 @@ struct Tries<'h, H: Handler> {
     want_password: bool,
     want_passphrase: bool,
     rsa_hash: Option<Option<HashAlg>>,
-    /// The encoded certificates offered so far, so one in the agent and beside a file goes once.
+    /// The encoded certificates handled so far, so one in the agent and beside a file goes once.
     offered: HashSet<Vec<u8>>,
 }
 
@@ -129,7 +129,7 @@ impl<'h, H: Handler> Tries<'h, H> {
             let user = login.user.to_owned();
             let result = match id {
                 AgentIdentity::Certificate { certificate, .. } => {
-                    if self.offered.contains(&cert_bytes(&certificate)) {
+                    if !self.first_sight(&certificate) {
                         continue;
                     }
                     let src = format!("agent {}", key_id_text(certificate.key_id()));
@@ -138,7 +138,6 @@ impl<'h, H: Handler> Tries<'h, H> {
                         self.steps.push(format!("certificate {src}: {why}"));
                         continue;
                     }
-                    self.offered.insert(cert_bytes(&certificate));
                     let hash = self.hash_for(&PublicKey::new(own.clone(), "")).await;
                     let result = self
                         .handle
@@ -260,7 +259,7 @@ impl<'h, H: Handler> Tries<'h, H> {
                 return false;
             }
         };
-        if self.offered.contains(&cert_bytes(&cert)) {
+        if !self.first_sight(&cert) {
             return false;
         }
         let label = path.display().to_string();
@@ -269,7 +268,6 @@ impl<'h, H: Handler> Tries<'h, H> {
             self.steps.push(format!("certificate {shown}: {why}"));
             return false;
         }
-        self.offered.insert(cert_bytes(&cert));
         let result = self
             .handle
             .authenticate_openssh_cert(login.user, Arc::clone(key), cert)
@@ -287,6 +285,12 @@ impl<'h, H: Handler> Tries<'h, H> {
                 false
             }
         }
+    }
+
+    /// Records `cert` as handled in this connect; false when it already was, so its one step
+    /// stands. A certificate that will not encode is never deduplicated.
+    fn first_sight(&mut self, cert: &Certificate) -> bool {
+        cert_bytes(cert).is_none_or(|bytes| self.offered.insert(bytes))
     }
 
     /// Sends the stored password, or records that none is stored or that it belongs to
@@ -475,14 +479,44 @@ fn agent_order(mut ids: Vec<AgentIdentity>, wanted: Option<&KeyData>) -> Vec<Age
     ids
 }
 
-/// A certificate's wire encoding, the identity the offered set compares; empty if it will not encode.
-fn cert_bytes(cert: &Certificate) -> Vec<u8> {
-    cert.to_bytes().unwrap_or_default()
+/// A certificate's wire encoding, the identity the offered set compares.
+fn cert_bytes(cert: &Certificate) -> Option<Vec<u8>> {
+    cert.to_bytes().ok()
 }
 
-/// A key id fit for a step: its non-control characters, at most 256 of them.
+/// A key id fit for a step: no control or Unicode format (Cf) characters, at most 256 left.
 fn key_id_text(id: &str) -> String {
-    id.chars().filter(|c| !c.is_control()).take(256).collect()
+    id.chars()
+        .filter(|&c| !c.is_control() && !is_format_char(c))
+        .take(256)
+        .collect()
+}
+
+/// Unicode general category Cf (bidi overrides, zero-width marks, tags), as of Unicode 15.
+fn is_format_char(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0xAD | 0x600..=0x605
+            | 0x61C
+            | 0x6DD
+            | 0x70F
+            | 0x890..=0x891
+            | 0x8E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
 }
 
 /// Whether the server may still take `kind`; unknown methods (no attempt answered) count as yes.
@@ -752,5 +786,22 @@ mod tests {
                 "key wanted"
             ]
         );
+    }
+
+    #[test]
+    fn a_key_id_in_a_step_drops_control_and_format_characters() {
+        assert_eq!(
+            key_id_text("ok\u{1b}[31m\u{202e}id\u{200b}\u{2066}\u{feff}"),
+            "ok[31mid"
+        );
+        assert_eq!(key_id_text("caf\u{e9} \u{1f600}"), "caf\u{e9} \u{1f600}");
+        assert_eq!(key_id_text(&"x".repeat(300)).len(), 256);
+    }
+
+    #[test]
+    fn a_certificate_encodes_to_its_wire_bytes() {
+        let c = user_cert(&seeded(1), &seeded(9), CertType::User, "u");
+        assert_eq!(cert_bytes(&c), c.to_bytes().ok());
+        assert!(cert_bytes(&c).is_some_and(|b| !b.is_empty()));
     }
 }
