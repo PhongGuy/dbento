@@ -421,11 +421,34 @@ fn host_key_refusal(
 ) -> String {
     let file = file.display();
     let head = format!("the SSH host key of {host}:{port} ({fingerprint})");
+    let ca = format!("{head} has a certificate from the CA at line {line} of {file}");
     match problem {
         HostKeyProblem::Changed => format!("{head} differs from line {line} of {file}; refusing"),
         HostKeyProblem::Revoked => format!("{head} is revoked at line {line} of {file}; refusing"),
         HostKeyProblem::Unreadable => {
             format!("{head} cannot be checked: line {line} of {file} cannot be read; refusing")
+        }
+        HostKeyProblem::RevokedCa => {
+            format!("{head} is signed by a CA revoked at line {line} of {file}; refusing")
+        }
+        HostKeyProblem::CertUntrustedCa => format!(
+            "{head} has a certificate that the CA at line {line} of {file} did not sign; refusing"
+        ),
+        HostKeyProblem::CertExpired => format!("{ca}, but it has expired; refusing"),
+        HostKeyProblem::CertNotYetValid => {
+            format!("{ca}, but it is not valid yet (check this computer's clock); refusing")
+        }
+        HostKeyProblem::CertWrongPrincipal => {
+            format!("{ca}, but it is not issued for {host}; refusing")
+        }
+        HostKeyProblem::CertNotHost => {
+            format!("{ca}, but it is a user certificate, not a host certificate; refusing")
+        }
+        HostKeyProblem::CertUnknownOption => {
+            format!("{ca} with a critical option Dbento does not know; refusing")
+        }
+        HostKeyProblem::CertSha1Signature => {
+            format!("{ca} signed with ssh-rsa (SHA-1), which OpenSSH no longer accepts; refusing")
         }
     }
 }
@@ -2433,6 +2456,61 @@ mod tests {
             let text = e.message_for(Engine::Redis);
             assert!(text.contains("connection was closed"), "{text}");
             assert_ne!(text, e.message_for(Engine::Postgres));
+        }
+    }
+
+    #[test]
+    fn a_certificate_refusal_names_its_ca_line_and_ends_refusing() {
+        let said = |problem| {
+            ConnectError::SshHostKeyChanged {
+                host: "bastion".into(),
+                port: 2222,
+                fingerprint: "SHA256:abc".into(),
+                file: PathBuf::from("/k"),
+                line: 7,
+                problem,
+            }
+            .to_string()
+        };
+        let head = "the SSH host key of bastion:2222 (SHA256:abc)";
+        let ca = "has a certificate from the CA at line 7 of /k";
+        for (problem, tail) in [
+            (
+                HostKeyProblem::RevokedCa,
+                "is signed by a CA revoked at line 7 of /k; refusing".to_owned(),
+            ),
+            (
+                HostKeyProblem::CertExpired,
+                format!("{ca}, but it has expired; refusing"),
+            ),
+            (
+                HostKeyProblem::CertNotYetValid,
+                format!("{ca}, but it is not valid yet (check this computer's clock); refusing"),
+            ),
+            (
+                HostKeyProblem::CertWrongPrincipal,
+                format!("{ca}, but it is not issued for bastion; refusing"),
+            ),
+            (
+                HostKeyProblem::CertNotHost,
+                format!("{ca}, but it is a user certificate, not a host certificate; refusing"),
+            ),
+            (
+                HostKeyProblem::CertUnknownOption,
+                format!("{ca} with a critical option Dbento does not know; refusing"),
+            ),
+            (
+                HostKeyProblem::CertUntrustedCa,
+                "has a certificate that the CA at line 7 of /k did not sign; refusing".to_owned(),
+            ),
+            (
+                HostKeyProblem::CertSha1Signature,
+                format!(
+                    "{ca} signed with ssh-rsa (SHA-1), which OpenSSH no longer accepts; refusing"
+                ),
+            ),
+        ] {
+            assert_eq!(said(problem), format!("{head} {tail}"), "{problem:?}");
         }
     }
 }

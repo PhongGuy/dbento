@@ -9,7 +9,7 @@ use crate::paths::StatePaths;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use hmac::{Hmac, KeyInit, Mac};
-use russh::keys::{Algorithm, HashAlg, PublicKey};
+use russh::keys::{Algorithm, Certificate, HashAlg, PublicKey};
 use sha1::Sha1;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
@@ -94,6 +94,22 @@ pub enum HostKeyProblem {
     Revoked,
     /// A line for the host, or a `@revoked` line, holds a key that cannot be read.
     Unreadable,
+    /// The host certificate's signing CA is listed under `@revoked`.
+    RevokedCa,
+    /// The host certificate's validity period has ended.
+    CertExpired,
+    /// The host certificate's validity period has not started yet.
+    CertNotYetValid,
+    /// The host certificate does not list the host among its principals.
+    CertWrongPrincipal,
+    /// The certificate presented by the host is a user certificate.
+    CertNotHost,
+    /// The host certificate carries a critical option Dbento does not know.
+    CertUnknownOption,
+    /// No `@cert-authority` line for the host holds the CA that signed the certificate.
+    CertUntrustedCa,
+    /// The host certificate is signed with `ssh-rsa` (SHA-1).
+    CertSha1Signature,
 }
 
 /// What known_hosts says about a server's host key.
@@ -237,11 +253,7 @@ pub(crate) enum Verdict {
 /// Judges `presented` for `id`. A revoked key refuses first, then an unreadable line that
 /// could concern this host, then an equal key trusts, then any other known key means changed.
 pub(crate) fn check(files: &[KnownFile], id: &Identity<'_>, presented: &PublicKey) -> Verdict {
-    let all = || {
-        files
-            .iter()
-            .flat_map(|f| lines(&f.text).map(move |line| (f.path.as_path(), line)))
-    };
+    let all = || all_lines(files);
     let refused = |file: &Path, line: &Line<'_>, problem| Verdict::Refused {
         file: file.to_path_buf(),
         line: line.number,
@@ -268,6 +280,175 @@ pub(crate) fn check(files: &[KnownFile], id: &Identity<'_>, presented: &PublicKe
         }
     }
     changed.unwrap_or(Verdict::Unknown)
+}
+
+/// Whether any `@cert-authority` line in `files` names `id`.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the SSH handshake does not call it yet")
+)]
+pub(crate) fn cert_authority_matches(files: &[KnownFile], id: &Identity<'_>) -> bool {
+    let name = id.name();
+    all_lines(files).any(|(_, l)| l.is_ca_for(&name))
+}
+
+/// The verdict on a presented host certificate at Unix time `now`; `None` when no
+/// `@cert-authority` line names `id`. Never `Verdict::Unknown`.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the SSH handshake does not call it yet")
+)]
+pub(crate) fn check_certificate(
+    files: &[KnownFile],
+    id: &Identity<'_>,
+    cert: &Certificate,
+    now: u64,
+) -> Option<Verdict> {
+    let verdict = certificate_verdict(files, id, cert, now)?;
+    if verdict == Verdict::Trusted {
+        return Some(verdict);
+    }
+    // A certificate that fails is judged again as its plain key, as OpenSSH does: a plain
+    // line may still trust or refuse it, but a key nobody knows keeps the certificate's
+    // refusal and so never reaches trust-on-first-use.
+    let plain = PublicKey::new(cert.public_key().clone(), "");
+    Some(match check(files, id, &plain) {
+        Verdict::Unknown => verdict,
+        decided @ (Verdict::Trusted | Verdict::Refused { .. }) => decided,
+    })
+}
+
+/// The certificate's own verdict by the CA lines alone, first failure winning; `None` when
+/// no `@cert-authority` line names `id`.
+fn certificate_verdict(
+    files: &[KnownFile],
+    id: &Identity<'_>,
+    cert: &Certificate,
+    now: u64,
+) -> Option<Verdict> {
+    let name = id.name();
+    let first_ca = all_lines(files).find(|(_, l)| l.is_ca_for(&name))?;
+    let at = |(file, line): &(&Path, Line<'_>), problem| Verdict::Refused {
+        file: file.to_path_buf(),
+        line: line.number,
+        problem,
+    };
+    let (subject, signer) = (cert.public_key(), cert.signature_key());
+    let revoked = |l: &Line<'_>| l.marker == Some(Marker::Revoked);
+    for found in all_lines(files).filter(|(_, l)| revoked(l)) {
+        match found.1.key() {
+            Some(k) if k.key_data() == subject => return Some(at(&found, HostKeyProblem::Revoked)),
+            Some(k) if k.key_data() == signer => {
+                return Some(at(&found, HostKeyProblem::RevokedCa));
+            }
+            Some(_) | None => {}
+        }
+    }
+    if let Some(found) =
+        all_lines(files).find(|(_, l)| (revoked(l) || l.is_ca_for(&name)) && l.key().is_none())
+    {
+        return Some(at(&found, HostKeyProblem::Unreadable));
+    }
+    let fingerprint = signer.fingerprint(HashAlg::Sha256);
+    let signed_by = |l: &Line<'_>| {
+        l.is_ca_for(&name)
+            && l.key()
+                .is_some_and(|k| k.fingerprint(HashAlg::Sha256) == fingerprint)
+    };
+    let Some(ca) = all_lines(files)
+        .find(|(_, l)| signed_by(l))
+        .filter(|_| cert.verify_signature().is_ok())
+    else {
+        return Some(at(&first_ca, HostKeyProblem::CertUntrustedCa));
+    };
+    let problem = if sha1_signed(&cert.signature().algorithm()) {
+        Some(HostKeyProblem::CertSha1Signature)
+    } else if now < cert.valid_after() {
+        Some(HostKeyProblem::CertNotYetValid)
+    } else if now >= cert.valid_before() {
+        Some(HostKeyProblem::CertExpired)
+    } else if cert.validate_at(now, [&fingerprint]).is_err() {
+        Some(HostKeyProblem::CertUntrustedCa)
+    } else if !cert.cert_type().is_host() {
+        Some(HostKeyProblem::CertNotHost)
+    } else if !cert
+        .valid_principals()
+        .iter()
+        .any(|p| *p == id.host.to_ascii_lowercase())
+    {
+        Some(HostKeyProblem::CertWrongPrincipal)
+    } else if !cert.critical_options().is_empty() {
+        Some(HostKeyProblem::CertUnknownOption)
+    } else {
+        None
+    };
+    Some(problem.map_or(Verdict::Trusted, |p| at(&ca, p)))
+}
+
+/// Whether a CA signature algorithm is `ssh-rsa` (SHA-1).
+fn sha1_signed(alg: &Algorithm) -> bool {
+    *alg == Algorithm::Rsa { hash: None }
+}
+
+/// Whether a `@cert-authority` host field names `name` (the `Identity::name()` form): comma
+/// patterns, `*`/`?` globs, ASCII case-insensitive; `|1|` hashed names exact; a matching `!`
+/// pattern rules the line out; an unreadable hashed name skips the line.
+fn ca_names(hosts: &str, name: &str) -> bool {
+    let mut hit = false;
+    for pattern in hosts.split(',') {
+        let (negated, pattern) = match pattern.strip_prefix('!') {
+            Some(rest) => (true, rest),
+            None => (false, pattern),
+        };
+        let matched = match pattern.strip_prefix("|1|") {
+            Some(hashed) => match hashed_names(hashed, name) {
+                Some(matched) => matched,
+                None => return false,
+            },
+            None => glob(pattern, name),
+        };
+        if matched && negated {
+            return false;
+        }
+        hit |= matched;
+    }
+    hit
+}
+
+/// OpenSSH's host pattern match: `*` takes any run, `?` one character, ASCII case ignored.
+/// Backtracks to the last `*` on a mismatch, so it runs in linear-times-pattern steps.
+fn glob(pattern: &str, name: &str) -> bool {
+    let (p, n): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
+    let (mut pi, mut ni) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ni < n.len() {
+        match p.get(pi) {
+            Some('*') => {
+                star = Some((pi, ni));
+                pi += 1;
+            }
+            Some(c) if *c == '?' || c.eq_ignore_ascii_case(&n[ni]) => {
+                pi += 1;
+                ni += 1;
+            }
+            Some(_) | None => match star {
+                Some((sp, sn)) => {
+                    star = Some((sp, sn + 1));
+                    pi = sp + 1;
+                    ni = sn + 1;
+                }
+                None => return false,
+            },
+        }
+    }
+    p[pi..].iter().all(|c| *c == '*')
+}
+
+/// Every entry line of every file, in lookup order, with the file it came from.
+fn all_lines(files: &[KnownFile]) -> impl Iterator<Item = (&Path, Line<'_>)> {
+    files
+        .iter()
+        .flat_map(|f| lines(&f.text).map(move |line| (f.path.as_path(), line)))
 }
 
 /// The algorithms of the keys known for `id`, in file order without repeats.
@@ -365,6 +546,11 @@ impl Line<'_> {
             }
         }
         hit
+    }
+
+    /// A `@cert-authority` line whose host patterns name `name`.
+    fn is_ca_for(&self, name: &str) -> bool {
+        self.marker == Some(Marker::CertAuthority) && ca_names(self.hosts, name)
     }
 
     fn key(&self) -> Option<PublicKey> {
@@ -625,5 +811,238 @@ mod tests {
         let (left, removed) = without_identity(&format!("{text}{HASHED_A}\n"), &ID);
         assert_eq!(removed, 2);
         assert_eq!(left, "# kept\nother.example ssh-ed25519 x\n");
+    }
+
+    use russh::keys::ssh_key::certificate::{Builder, CertType};
+    use russh::keys::ssh_key::private::Ed25519Keypair;
+    use russh::keys::{Certificate, HashAlg, PrivateKey};
+
+    const T0: u64 = 946_684_800; // 2000-01-01 00:00:00 UTC
+    const T1: u64 = 946_771_200; // 2000-01-02 00:00:00 UTC
+    const NOW: u64 = 946_700_000;
+
+    /// A deterministic Ed25519 key from one seed byte.
+    fn seeded(n: u8) -> PrivateKey {
+        PrivateKey::from(Ed25519Keypair::from_seed(&[n; 32]))
+    }
+
+    fn openssh(k: &PrivateKey) -> String {
+        k.public_key().to_openssh().unwrap()
+    }
+
+    fn ca_line(hosts: &str, ca: &PrivateKey) -> String {
+        format!("@cert-authority {hosts} {}\n", openssh(ca))
+    }
+
+    /// A certificate for `subject`, valid T0..T1, signed by `ca`; no principals means none listed.
+    fn cert(
+        subject: &PrivateKey,
+        ca: &PrivateKey,
+        kind: CertType,
+        principals: &[&str],
+        critical: Option<(&str, &str)>,
+    ) -> Certificate {
+        let key = subject.public_key().key_data().clone();
+        let mut b = Builder::new(vec![7; 32], key, T0, T1).unwrap();
+        b.cert_type(kind).unwrap();
+        b.key_id("t").unwrap();
+        if principals.is_empty() {
+            b.all_principals_valid().unwrap();
+        }
+        for p in principals {
+            b.valid_principal(*p).unwrap();
+        }
+        if let Some((name, data)) = critical {
+            b.critical_option(name, data).unwrap();
+        }
+        b.sign(ca).unwrap()
+    }
+
+    fn cert_verdict(user: &str, c: &Certificate, now: u64) -> Option<Verdict> {
+        check_certificate(&files(user, ""), &ID, c, now)
+    }
+
+    #[test]
+    fn ca_patterns_glob_negate_and_hash_like_openssh() {
+        let hashed = "|1|q/klWJPn3OzreVZ88X+6H2po3N0=|IApEin9ZoTzCTXC0cefjE7W3PxI=";
+        for (hosts, name, hit) in [
+            ("*", "db.example", true),
+            ("*.example", "db.example", true),
+            ("*.EXAMPLE", "db.example", true),
+            ("*.example", "[db.example]:2222", false),
+            ("[db.example]:*", "[db.example]:2222", true),
+            ("db.examp?e", "db.example", true),
+            ("other,db.ex?mple", "db.example", true),
+            ("other", "db.example", false),
+            ("*,!db.example", "db.example", false),
+            ("!other,*.example", "db.example", true),
+            (hashed, "[db.example]:2222", true),
+            (hashed, "db.example", false),
+            ("|1|notbase64|x,*", "db.example", false),
+        ] {
+            assert_eq!(ca_names(hosts, name), hit, "{hosts} vs {name}");
+        }
+    }
+
+    #[test]
+    fn a_valid_certificate_from_a_matching_ca_line_is_trusted() {
+        let (host, ca) = (seeded(1), seeded(9));
+        let c = cert(&host, &ca, CertType::Host, &["db.example"], None);
+        let lines = format!("# fleet\n{}", ca_line("*.other,[db.example]:*", &ca));
+        assert_eq!(cert_verdict(&lines, &c, NOW), Some(Verdict::Trusted));
+        assert!(cert_authority_matches(&files(&lines, ""), &ID));
+        let elsewhere = ca_line("*.other", &ca);
+        assert_eq!(cert_verdict(&elsewhere, &c, NOW), None);
+        assert!(!cert_authority_matches(&files(&elsewhere, ""), &ID));
+        let plain = format!("[db.example]:2222 {}\n", openssh(&ca));
+        assert!(
+            !cert_authority_matches(&files(&plain, ""), &ID),
+            "a plain line is no CA line"
+        );
+    }
+
+    #[test]
+    fn each_broken_certificate_names_its_problem_and_its_ca_line() {
+        let (host, ca, rogue) = (seeded(1), seeded(9), seeded(8));
+        // Line 1 is another fleet's CA for the same host; line 2 signed the certificates.
+        let lines = format!(
+            "{}{}",
+            ca_line("*", &rogue),
+            ca_line("[db.example]:2222", &ca)
+        );
+        let good = cert(&host, &ca, CertType::Host, &["db.example"], None);
+        let at = |line, problem| Some(refused(USER, line, problem));
+        let cases = [
+            (
+                "expired",
+                good.clone(),
+                T1,
+                at(2, HostKeyProblem::CertExpired),
+            ),
+            (
+                "early",
+                good.clone(),
+                T0 - 1,
+                at(2, HostKeyProblem::CertNotYetValid),
+            ),
+            (
+                "principal",
+                cert(&host, &ca, CertType::Host, &["other.example"], None),
+                NOW,
+                at(2, HostKeyProblem::CertWrongPrincipal),
+            ),
+            (
+                "wildcard principal",
+                cert(&host, &ca, CertType::Host, &["*.example"], None),
+                NOW,
+                at(2, HostKeyProblem::CertWrongPrincipal),
+            ),
+            (
+                "no principals",
+                cert(&host, &ca, CertType::Host, &[], None),
+                NOW,
+                at(2, HostKeyProblem::CertWrongPrincipal),
+            ),
+            (
+                "user type",
+                cert(&host, &ca, CertType::User, &["db.example"], None),
+                NOW,
+                at(2, HostKeyProblem::CertNotHost),
+            ),
+            (
+                "critical option",
+                cert(
+                    &host,
+                    &ca,
+                    CertType::Host,
+                    &["db.example"],
+                    Some(("force-command", "x")),
+                ),
+                NOW,
+                at(2, HostKeyProblem::CertUnknownOption),
+            ),
+            (
+                "unlisted CA",
+                cert(&host, &seeded(7), CertType::Host, &["db.example"], None),
+                NOW,
+                at(1, HostKeyProblem::CertUntrustedCa),
+            ),
+        ];
+        for (what, c, now, want) in cases {
+            assert_eq!(cert_verdict(&lines, &c, now), want, "{what}");
+        }
+    }
+
+    #[test]
+    fn revoking_the_certified_key_or_its_ca_refuses_first() {
+        let (host, ca) = (seeded(1), seeded(9));
+        let c = cert(&host, &ca, CertType::Host, &["db.example"], None);
+        let ok = ca_line("*", &ca);
+        let key_revoked = format!("{ok}@revoked * {}\n", openssh(&host));
+        assert_eq!(
+            cert_verdict(&key_revoked, &c, NOW),
+            Some(refused(USER, 2, HostKeyProblem::Revoked))
+        );
+        let ca_revoked = format!("{ok}@revoked * {}\n", openssh(&ca));
+        assert_eq!(
+            cert_verdict(&ca_revoked, &c, NOW),
+            Some(refused(USER, 2, HostKeyProblem::RevokedCa))
+        );
+    }
+
+    #[test]
+    fn a_failed_certificate_falls_back_to_plain_lines_and_never_to_unknown() {
+        let (host, ca) = (seeded(1), seeded(9));
+        let c = cert(&host, &ca, CertType::Host, &["db.example"], None);
+        let ok = ca_line("*", &ca);
+        let plain = format!("[db.example]:2222 {}\n", openssh(&host));
+        let other = format!("[db.example]:2222 {}\n", openssh(&seeded(2)));
+        assert_eq!(
+            check_certificate(&files(&ok, &plain), &ID, &c, T1),
+            Some(Verdict::Trusted)
+        );
+        assert_eq!(
+            check_certificate(&files(&ok, &other), &ID, &c, T1),
+            Some(refused(OWN, 1, HostKeyProblem::Changed))
+        );
+        assert_eq!(
+            check_certificate(&files(&ok, ""), &ID, &c, T1),
+            Some(refused(USER, 1, HostKeyProblem::CertExpired))
+        );
+    }
+
+    #[test]
+    fn an_unreadable_matching_ca_line_refuses_a_certificate_only() {
+        let (host, ca) = (seeded(1), seeded(9));
+        let c = cert(&host, &ca, CertType::Host, &["db.example"], None);
+        let lines = format!(
+            "{}@cert-authority [db.example]:2222 ssh-ed25519 !!!\n",
+            ca_line("*", &ca)
+        );
+        assert_eq!(
+            cert_verdict(&lines, &c, NOW),
+            Some(refused(USER, 2, HostKeyProblem::Unreadable))
+        );
+        assert_eq!(
+            check(&files(&lines, ""), &ID, host.public_key()),
+            Verdict::Unknown
+        );
+        let elsewhere = format!(
+            "{}@cert-authority other.example ssh-ed25519 !!!\n",
+            ca_line("*", &ca)
+        );
+        assert_eq!(cert_verdict(&elsewhere, &c, NOW), Some(Verdict::Trusted));
+    }
+
+    #[test]
+    fn only_a_plain_ssh_rsa_signature_counts_as_sha1() {
+        assert!(sha1_signed(&Algorithm::Rsa { hash: None }));
+        assert!(!sha1_signed(&Algorithm::Rsa {
+            hash: Some(HashAlg::Sha256)
+        }));
+        assert!(!sha1_signed(&Algorithm::Rsa {
+            hash: Some(HashAlg::Sha512)
+        }));
+        assert!(!sha1_signed(&Algorithm::Ed25519));
     }
 }
