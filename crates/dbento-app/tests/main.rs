@@ -101,6 +101,7 @@ mod fetch_next;
 mod fetch_next_model;
 mod fetch_next_view;
 mod fetch_on_scroll;
+mod file_state;
 mod fk_header;
 mod folder_edits;
 mod follow_reference;
