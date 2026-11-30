@@ -22,7 +22,7 @@ use dbento_core::{
     trust_host_key,
 };
 use futures_util::FutureExt as _;
-use futures_util::future::{Either, Shared, join, join_all, select};
+use futures_util::future::{BoxFuture, Either, Shared, join, join_all, select};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::base::{ObservedElement, ResizeHandleRenderer, ResizeHandleState};
@@ -476,6 +476,8 @@ pub struct Shell {
     workspace: Option<Arc<Workspace>>,
     // Set while the workspace is a database file's own, which has no folder behind it.
     file: Option<OpenFile>,
+    // An unlock is waiting on the file's sessions to close and its write probe.
+    unlocking: bool,
     // The installed workspace's connection list as the session keeps it, computed once per install.
     seen: Option<String>,
     // The pre-upgrade connection list frozen at open, until a migration pass clears it.
@@ -737,6 +739,7 @@ impl Shell {
             appearance,
             closing: false,
             closings: Vec::new(),
+            unlocking: false,
             team: None,
             asking: None,
             questions: 0,
@@ -3146,9 +3149,7 @@ impl Shell {
             && match probe_writable(&canonical, kind) {
                 Ok(()) => true,
                 Err(e) => {
-                    let name = canonical
-                        .file_name()
-                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                    let name = display_name(&canonical);
                     downgraded = Some(reopened_read_only(&name, &e.to_string()));
                     false
                 }
@@ -4433,6 +4434,25 @@ impl Shell {
     /// then disconnects those tabs and catalogs; children share the parent's credentials. Close drops the staged edits and cancels the statements; the tabs
     /// stay open and reconnect on their next run.
     pub fn disconnect(&mut self, conn: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let ask = format!("Disconnect {conn}?");
+        let Some((title, detail)) = self.retire_question(conn, ask, "Disconnecting", cx) else {
+            return self.disconnect_now(conn, cx);
+        };
+        let conn = conn.to_owned();
+        self.ask_once(title, detail, "Keep", window, cx, move |shell, _, cx| {
+            shell.disconnect_now(&conn, cx)
+        });
+    }
+
+    // The question before `verb` retires `conn`'s sessions, as title and detail, when a tab on
+    // it holds staged edits or runs a statement; `plain` is the title without staged edits.
+    fn retire_question(
+        &self,
+        conn: &str,
+        plain: String,
+        verb: &str,
+        cx: &App,
+    ) -> Option<(String, String)> {
         let on_conn: Vec<&Entity<QueryTab>> = self
             .tabs
             .iter()
@@ -4441,57 +4461,171 @@ impl Shell {
         let staged: usize = on_conn.iter().map(|t| staged_count(t, cx)).sum();
         let running = running_titles(on_conn.into_iter(), cx);
         if staged == 0 && running.is_empty() {
-            return self.disconnect_now(conn, cx);
+            return None;
         }
         let (title, mut parts) = match staged {
-            0 => (format!("Disconnect {conn}?"), Vec::new()),
-            n => (
-                discard_title(n),
-                vec!["Disconnecting drops them.".to_owned()],
-            ),
+            0 => (plain, Vec::new()),
+            n => (discard_title(n), vec![format!("{verb} drops them.")]),
         };
-        parts.extend(running_detail("Disconnecting", &running));
-        let conn = conn.to_owned();
-        self.ask_once(
-            title,
-            parts.join(" "),
-            "Keep",
-            window,
-            cx,
-            move |shell, _, cx| shell.disconnect_now(&conn, cx),
-        );
+        parts.extend(running_detail(verb, &running));
+        Some((title, parts.join(" ")))
     }
 
     // Retires every runner on `conn` or its children and their catalog sessions, draining each
-    // closing like a closed tab's, then reverts staged edits: disconnecting ends a save in
-    // flight, so the revert takes.
+    // closing like a closed tab's.
     fn disconnect_now(&mut self, conn: &str, cx: &mut Context<Self>) {
+        for closing in self.retire_connection(conn, cx) {
+            self.keep_closing(closing, cx);
+        }
+    }
+
+    // Ends every runner on `conn` or its children and their catalog sessions, returning their
+    // closings for the caller to drain, then reverts staged edits: disconnecting ends a save
+    // in flight, so the revert takes.
+    fn retire_connection(
+        &mut self,
+        conn: &str,
+        cx: &mut Context<Self>,
+    ) -> Vec<BoxFuture<'static, ()>> {
         let models: Vec<_> = self
             .tabs
             .iter()
             .map(|t| t.read(cx).model().clone())
             .filter(|m| runs_on(&m.read(cx).spec().connection, conn))
             .collect();
+        let mut closings = Vec::new();
         for model in models {
             let closing = model.update(cx, |m, cx| {
                 let closing = m.disconnect(cx);
                 m.revert_edits(cx);
                 closing
             });
-            self.keep_closing(closing.wait(), cx);
+            closings.push(closing.wait().boxed());
         }
         if let Some(sidebar) = self.sidebar.clone() {
-            let closings = sidebar.update(cx, |s, cx| {
+            let catalogs = sidebar.update(cx, |s, cx| {
                 let closings = s.disconnect(conn);
                 cx.notify();
                 closings
             });
-            for closing in closings {
-                self.keep_closing(closing.wait(), cx);
-            }
+            closings.extend(catalogs.into_iter().map(|c| c.wait().boxed()));
         }
         self.sync_links(cx);
         cx.notify();
+        closings
+    }
+
+    // `retire_connection`, keeping each closing for a window close to wait on as well.
+    fn retire_awaited(
+        &mut self,
+        conn: &str,
+        cx: &mut Context<Self>,
+    ) -> Vec<Shared<BoxFuture<'static, ()>>> {
+        self.retire_connection(conn, cx)
+            .into_iter()
+            .map(|closing| {
+                let shared = closing.shared();
+                self.keep_closing(shared.clone(), cx);
+                shared
+            })
+            .collect()
+    }
+
+    /// Reopens a read-only file session read-write: asks first when a tab on it holds staged
+    /// edits or runs a statement, closes every session on the file, probes it for writing and
+    /// on success reconnects every tab writable and remembers the unlock. A refused probe
+    /// reconnects the tabs read-only and says why. Nothing while an unlock is already running.
+    pub fn unlock_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = self.file.as_ref().filter(|f| !f.writable) else {
+            return;
+        };
+        let Some(conn) = (self.workspace.as_ref())
+            .and_then(|ws| ws.connections().first())
+            .map(|c| c.name().to_owned())
+        else {
+            return;
+        };
+        if self.unlocking || self.closing {
+            return;
+        }
+        let ask = format!("Unlock {}?", display_name(&file.path));
+        let Some((title, detail)) = self.retire_question(&conn, ask, "Unlocking", cx) else {
+            return self.unlock_now(&conn, window, cx);
+        };
+        self.ask_once(
+            title,
+            detail,
+            "Keep",
+            window,
+            cx,
+            move |shell, window, cx| shell.unlock_now(&conn, window, cx),
+        );
+    }
+
+    // Retires the file's sessions and probes the file once every one has closed, so no lease
+    // of the read-only open is still held when the read-write open is tried.
+    fn unlock_now(&mut self, conn: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = self.file.clone().filter(|f| !f.writable) else {
+            return;
+        };
+        if self.unlocking || self.closing {
+            return;
+        }
+        self.unlocking = true;
+        let waits = self.retire_awaited(conn, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            join_all(waits).await;
+            let (path, kind) = (file.path.clone(), file.kind);
+            let probe = (cx.background_spawn(async move { probe_writable(&path, kind) })).await;
+            let _ = this.update_in(cx, |s, w, cx| s.finish_unlock(&file.path, probe, w, cx));
+        })
+        .detach();
+    }
+
+    // Installs the writable workspace once the probe passed, else keeps the read-only one;
+    // either way every tab reconnects, since a disconnected tab keeps its old workspace until
+    // it does. Nothing once the window is closing or another file has opened meanwhile.
+    fn finish_unlock(
+        &mut self,
+        path: &Path,
+        probe: Result<(), FileOpenError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.unlocking = false;
+        let Some(file) = self.file.clone() else {
+            return;
+        };
+        let Some(dir) = self.workspace.as_ref().map(|ws| ws.dir().to_path_buf()) else {
+            return;
+        };
+        if self.closing || file.path != path {
+            return;
+        }
+        match probe.and_then(|()| file_workspace(path, file.kind, false, dir)) {
+            Ok(ws) => {
+                self.install_workspace(ws, window, cx);
+                if let Some(f) = &mut self.file {
+                    f.writable = true;
+                }
+                self.reconnect_all_tabs(cx);
+                let path = path.to_owned();
+                self.update_saved(move |s| s.set_file_writable(&path, true), cx);
+            }
+            Err(e) => {
+                self.reconnect_all_tabs(cx);
+                let text = format!("Cannot unlock {}: {e}", display_name(path));
+                let kind = ui::NoticeKind::Warning;
+                ui::notice(window, cx, ui::Notice { text, kind });
+            }
+        }
+        cx.notify();
+    }
+
+    fn reconnect_all_tabs(&mut self, cx: &mut Context<Self>) {
+        for tab in self.tabs.clone() {
+            self.reconnect_tab(&tab, cx);
+        }
     }
 
     // One dialog at a time, and none while the window closes. The form lives as the dialog's
@@ -6026,6 +6160,11 @@ impl Shell {
 
     // The status bar over the open tab's connection and model, when there is a tab.
     fn foot(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // A file session never has a team, so its badge takes the team chip's place.
+        let team = match self.team() {
+            Some(t) => Some(team_view::chip(&cx.entity(), t, cx)),
+            None => self.file_badge(cx),
+        };
         let tab = self.tab().map(|t| t.read(cx));
         // Without a tab the bar names the explorer's selected connection and its link.
         let idle = match (&tab, self.sidebar.as_ref().map(|s| s.read(cx))) {
@@ -6036,7 +6175,6 @@ impl Shell {
             _ => None,
         };
         let idle = idle.as_ref().map(|(n, l)| (n.as_str(), l));
-        let team = self.team().map(|t| team_view::chip(&cx.entity(), t, cx));
         status_bar(
             tab.map(|t| (t, t.model().read(cx))),
             idle,
@@ -6044,6 +6182,26 @@ impl Shell {
             team,
             cx,
         )
+    }
+
+    // A file session's mode for the status bar, with Unlock beside it while read-only.
+    fn file_badge(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let writable = self.file.as_ref()?.writable;
+        let text = if writable { "Writable" } else { "Read-only" };
+        let unlock = (!writable).then(|| {
+            ui::accessibility_id(Button::new("unlock-file"), "unlock-file")
+                .ghost()
+                .xsmall()
+                .label("Unlock")
+                .on_click(cx.listener(|s, _, w, cx| s.unlock_file(w, cx)))
+        });
+        let badge = div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(ui::chip("file-mode", text, cx))
+            .children(unlock);
+        Some(badge.into_any_element())
     }
 
     // The no-tab column: four start actions, each calling the same method as its key binding.
@@ -7258,13 +7416,17 @@ fn tab_menu(menu: PopupMenu, weak: &WeakEntity<Shell>, cx: &mut App) -> PopupMen
         )
 }
 
+// A file's name as notices show it.
+fn display_name(path: &Path) -> String {
+    path.file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+}
+
 // How many edits `tab` has staged, its apply prompt's held ones included.
 fn staged_count(tab: &Entity<QueryTab>, cx: &App) -> usize {
     tab.read(cx).model().read(cx).edits().len()
 }
 
-// The titles of the tabs whose statement would be cancelled: one executing (fetching past
-// its cap included) or a write draining. A result parked on its rows has them on screen.
 // Each recent file with whether it is missing now, as when its drive is unmounted.
 fn recent_file_status(files: &[RecentFile]) -> Vec<(RecentFile, bool)> {
     files
@@ -7273,6 +7435,8 @@ fn recent_file_status(files: &[RecentFile]) -> Vec<(RecentFile, bool)> {
         .collect()
 }
 
+// The titles of the tabs whose statement would be cancelled: one executing (fetching past
+// its cap included) or a write draining. A result parked on its rows has them on screen.
 fn running_titles<'a>(tabs: impl Iterator<Item = &'a Entity<QueryTab>>, cx: &App) -> Vec<String> {
     tabs.filter(|t| {
         let m = t.read(cx).model().read(cx);

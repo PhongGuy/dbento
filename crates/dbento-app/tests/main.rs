@@ -104,6 +104,7 @@ mod fetch_on_scroll;
 mod file_launch;
 mod file_mode;
 mod file_state;
+mod file_unlock;
 mod fk_header;
 mod folder_edits;
 mod follow_reference;
