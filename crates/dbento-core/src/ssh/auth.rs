@@ -1,12 +1,14 @@
 //! Signing in to the SSH server once its host key is trusted.
 
 use super::SshEnv;
-use super::link::unix_now;
+use super::kbd::{KbdMode, Round, Unanswered, answer_round, kbd_mode};
+use super::link::{Budget, unix_now};
+use super::prompt::{SshPromptRequest, SshPrompter, fills_password};
 use crate::numtext::civil;
 use crate::secrets::Secret;
 use crate::session::ConnectError;
 use crate::workspace::{ConnectionConfig, SshAuth};
-use russh::client::{AuthResult, Handle, Handler};
+use russh::client::{AuthResult, Handle, Handler, KeyboardInteractiveAuthResponse};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::{AgentClient, AgentStream};
 use russh::keys::ssh_key::certificate::CertType;
@@ -37,6 +39,10 @@ pub(crate) struct Login<'a> {
     pub hop_passphrase: Option<&'a Secret>,
     /// `(N, M)` for "jump host N of M"; `None` for the target.
     pub hop: Option<(usize, usize)>,
+    /// Who answers keyboard-interactive questions a stored password cannot.
+    pub prompter: Option<&'a SshPrompter>,
+    /// The connect budget a person's answering pauses.
+    pub budget: Option<&'a Budget>,
 }
 
 impl Login<'_> {
@@ -47,8 +53,10 @@ impl Login<'_> {
 }
 
 /// Signs in as `login.user`: by the configured method alone, else the agent, then each
-/// identity file, then the password. A failure lists every step with its outcome, the
-/// secret to set when one would help, and the methods the server still accepts.
+/// identity file, then the password, then keyboard-interactive where `kbd_mode` allows it.
+/// After a partial success a method the server no longer lists is skipped. A failure lists
+/// every step with its outcome, the secret to set when one would help, and the methods the
+/// server still accepts; an unanswered question ends the sign-in with its own error.
 pub(crate) async fn authenticate<H: Handler>(
     handle: &mut Handle<H>,
     login: &Login<'_>,
@@ -63,6 +71,13 @@ pub(crate) async fn authenticate<H: Handler>(
     };
     let mut tries = Tries::new(handle);
     for method in order {
+        let kind = match method {
+            SshAuth::Password => MethodKind::Password,
+            SshAuth::Agent | SshAuth::Key | _ => MethodKind::PublicKey,
+        };
+        if tries.partial && !accepts(tries.remaining.as_ref(), kind) {
+            continue;
+        }
         let signed_in = match method {
             SshAuth::Agent => tries.agent(login, env).await,
             SshAuth::Key => tries.keys(login).await,
@@ -72,6 +87,18 @@ pub(crate) async fn authenticate<H: Handler>(
         if signed_in {
             return Ok(());
         }
+    }
+    let pinned = login.hop.is_none().then_some(login.auth).flatten();
+    let mode = kbd_mode(
+        login.hop.is_some(),
+        pinned,
+        tries.partial,
+        tries.remaining.as_ref(),
+    );
+    if let Some(mode) = mode
+        && tries.kbd(login, conn, mode).await?
+    {
+        return Ok(());
     }
     Err(ConnectError::SshAuth {
         message: tries.failure(login, conn),
@@ -86,6 +113,10 @@ struct Tries<'h, H: Handler> {
     remaining: Option<MethodSet>,
     want_password: bool,
     want_passphrase: bool,
+    /// The server listed `password`, then failed the stored one; it is not auto-filled again.
+    password_refused: bool,
+    /// Some method was accepted with the server wanting another.
+    partial: bool,
     rsa_hash: Option<Option<HashAlg>>,
     /// The encoded certificates handled so far, so one in the agent and beside a file goes once.
     offered: HashSet<Vec<u8>>,
@@ -99,6 +130,8 @@ impl<'h, H: Handler> Tries<'h, H> {
             remaining: None,
             want_password: false,
             want_passphrase: false,
+            password_refused: false,
+            partial: false,
             rsa_hash: None,
             offered: HashSet::new(),
         }
@@ -317,23 +350,173 @@ impl<'h, H: Handler> Tries<'h, H> {
             self.steps.push(step);
             return false;
         };
+        let listed = self
+            .remaining
+            .as_ref()
+            .is_some_and(|set| set.contains(&MethodKind::Password));
         match self
             .handle
             .authenticate_password(login.user, password.expose())
             .await
         {
-            Ok(result) => match self.outcome(result) {
-                None => true,
-                Some(outcome) => {
-                    self.want_password = true;
-                    self.steps.push(format!("password: {outcome}"));
-                    false
+            Ok(result) => {
+                // Only a refusal by a server that offered `password` counts against it.
+                let refused = listed
+                    && matches!(
+                        result,
+                        AuthResult::Failure {
+                            partial_success: false,
+                            ..
+                        }
+                    );
+                match self.outcome(result) {
+                    None => true,
+                    Some(outcome) => {
+                        self.want_password = true;
+                        self.password_refused |= refused;
+                        self.steps.push(format!("password: {outcome}"));
+                        false
+                    }
                 }
-            },
+            }
             Err(e) => {
                 self.steps.push(format!("password: {e}"));
                 false
             }
+        }
+    }
+
+    /// One keyboard-interactive attempt. Ok(true) signed in, Ok(false) a Failure (step recorded,
+    /// `remaining` updated); every unanswered round is an Err, so no further method runs.
+    async fn kbd(
+        &mut self,
+        login: &Login<'_>,
+        conn: &ConnectionConfig,
+        mode: KbdMode,
+    ) -> Result<bool, ConnectError> {
+        let who = login.login();
+        let own_budget = Budget::default();
+        let round = Round {
+            connection: conn.name(),
+            login: &who,
+            hop: login.hop,
+            mode,
+            stored: login.password,
+            fill_allowed: login.hop.is_some()
+                || matches!(login.auth, None | Some(SshAuth::Password)),
+            password_refused: self.password_refused,
+            prompter: login.prompter,
+            budget: login.budget.unwrap_or(&own_budget),
+        };
+        let start = self
+            .handle
+            .authenticate_keyboard_interactive_start(login.user, None::<String>)
+            .await;
+        let mut reply = match start {
+            Ok(reply) => reply,
+            Err(e) => {
+                self.steps.push(format!("keyboard-interactive: {e}"));
+                return Ok(false);
+            }
+        };
+        // Only rounds with questions are numbered, so an empty round never moves the password
+        // question off round 1.
+        let mut n = 0;
+        loop {
+            let (name, instructions, prompts) = match reply {
+                KeyboardInteractiveAuthResponse::Success => return Ok(true),
+                KeyboardInteractiveAuthResponse::Failure {
+                    remaining_methods,
+                    partial_success,
+                } => {
+                    let result = AuthResult::Failure {
+                        remaining_methods,
+                        partial_success,
+                    };
+                    if let Some(outcome) = self.outcome(result) {
+                        self.steps.push(format!("keyboard-interactive: {outcome}"));
+                    }
+                    return Ok(false);
+                }
+                KeyboardInteractiveAuthResponse::InfoRequest {
+                    name,
+                    instructions,
+                    prompts,
+                } => (name, instructions, prompts),
+            };
+            let asked: Vec<(&str, bool)> = prompts
+                .iter()
+                .map(|p| (p.prompt.as_str(), p.echo))
+                .collect();
+            if !asked.is_empty() {
+                n += 1;
+            }
+            let answers = match answer_round(n, &round, &name, &instructions, &asked).await {
+                Ok(answers) => answers,
+                Err(why) => return Err(self.unanswered(why, login, conn)),
+            };
+            let by_person = !asked.is_empty() && !filled(n, &round, &name, &instructions, &asked);
+            // Answers go straight to russh and are never kept or logged here.
+            let answers = answers.iter().map(|a| a.expose().to_owned()).collect();
+            reply = match self
+                .handle
+                .authenticate_keyboard_interactive_respond(answers)
+                .await
+            {
+                Ok(reply) => reply,
+                // The server stopped waiting while the person answered.
+                Err(_) if by_person => {
+                    return Err(ConnectError::SshPromptTimedOut {
+                        login: who,
+                        hop: login.hop,
+                    });
+                }
+                Err(e) => {
+                    self.steps.push(format!("keyboard-interactive: {e}"));
+                    return Ok(false);
+                }
+            };
+        }
+    }
+
+    /// The error for a round nobody answered.
+    fn unanswered(
+        &mut self,
+        why: Unanswered,
+        login: &Login<'_>,
+        conn: &ConnectionConfig,
+    ) -> ConnectError {
+        let (login_text, hop) = (login.login(), login.hop);
+        let step = match why {
+            Unanswered::TooManyQuestions => {
+                "keyboard-interactive: the server asked too many questions"
+            }
+            Unanswered::FillOnly => {
+                "keyboard-interactive: the server asks more than the stored password, and auth = \"password\" sends only that"
+            }
+            Unanswered::NoPrompter => {
+                return ConnectError::SshPromptUnavailable {
+                    login: login_text,
+                    hop,
+                    tried: self.steps.join("; "),
+                };
+            }
+            Unanswered::Cancelled => {
+                return ConnectError::SshPromptCancelled {
+                    login: login_text,
+                    hop,
+                };
+            }
+            Unanswered::TimedOut => {
+                return ConnectError::SshPromptTimedOut {
+                    login: login_text,
+                    hop,
+                };
+            }
+        };
+        self.steps.push(step.to_owned());
+        ConnectError::SshAuth {
+            message: self.failure(login, conn),
         }
     }
 
@@ -346,6 +529,7 @@ impl<'h, H: Handler> Tries<'h, H> {
                 partial_success,
             } => {
                 self.remaining = Some(remaining_methods);
+                self.partial |= partial_success;
                 Some(if partial_success {
                     "accepted, but the server wants a second method"
                 } else {
@@ -408,6 +592,15 @@ impl<'h, H: Handler> Tries<'h, H> {
         }
         text
     }
+}
+
+/// Whether `answer_round` answers this round with the stored password rather than a person.
+fn filled(n: usize, r: &Round<'_>, name: &str, instructions: &str, asked: &[(&str, bool)]) -> bool {
+    r.stored.is_some()
+        && SshPromptRequest::new(r.connection, r.login, r.hop, name, instructions, asked)
+            .is_some_and(|req| {
+                fills_password(n, &req.prompts, true, r.fill_allowed, r.password_refused)
+            })
 }
 
 /// Why a certificate is not offered, as the tail of a `certificate <src>: ...` step; `None`

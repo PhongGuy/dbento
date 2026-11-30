@@ -1,5 +1,4 @@
 //! Keyboard-interactive sign-in decisions: when to ask, and how one round is answered.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use super::link::Budget;
 use super::prompt::{SshPromptRequest, SshPrompter, fills_password};
@@ -10,8 +9,6 @@ use std::time::Duration;
 
 /// The most rounds one sign-in may ask before it is given up.
 pub(crate) const MAX_ROUNDS: usize = 8;
-/// The most questions one round may ask; the prompt contract's own limit.
-pub(crate) const MAX_PROMPTS: usize = super::prompt::MAX_PROMPTS;
 /// How long a person may take over one round.
 pub(crate) const ASK_LIMIT: Duration = Duration::from_secs(300);
 
@@ -112,7 +109,7 @@ pub(crate) async fn answer_round(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ssh::prompt::{SshPrompt, SshPromptCancelled, SshPromptRequest};
+    use crate::ssh::prompt::{MAX_PROMPTS, SshPrompt, SshPromptCancelled, SshPromptRequest};
     use russh::MethodKind;
     use std::future::Future;
     use std::pin::Pin;

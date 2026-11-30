@@ -3,6 +3,7 @@
 //! in, from which `direct-tcpip` channels to the database are opened.
 
 use super::known_hosts::{self, Identity, KnownFile, Verdict};
+use super::prompt::SshPrompter;
 use super::{
     HostKey, HostKeyStatus, ResolvedSsh, SshHome, SshHop, SshResolveError, auth, resolve_ssh,
 };
@@ -132,15 +133,17 @@ pub(crate) struct SshLink {
 impl SshLink {
     /// Reaches the resolved SSH server through each jump host in turn. Every session passes
     /// the host-key gate and signs in within its own connect timeout before the next is
-    /// dialled through it.
+    /// dialled through it; `prompter` answers keyboard-interactive questions, its time paused.
     pub(crate) async fn open(
         conn: &ConnectionConfig,
         resolved: &ResolvedSsh,
         env: &SshEnv,
         secrets: &SshSecrets,
+        prompter: Option<&SshPrompter>,
     ) -> Result<SshLink, ConnectError> {
-        let (mut link, via) = SshLink::open_hops(conn, resolved, env, secrets).await?;
+        let (mut link, via) = SshLink::open_hops(conn, resolved, env, secrets, prompter).await?;
         let end = Endpoint::target(resolved, &via);
+        let budget = Budget::default();
         let login = auth::Login {
             user: &resolved.user,
             host_name: &resolved.host_name,
@@ -153,9 +156,10 @@ impl SshLink {
             passphrase: secrets.key_passphrase.as_ref(),
             hop_passphrase: None,
             hop: None,
+            prompter,
+            budget: Some(&budget),
         };
         let prev = link.hops.last().zip(via.last().map(String::as_str));
-        let budget = Budget::default();
         let handle = within_budget(&end, &budget, handshake(prev, &end, &login, env, conn)).await?;
         link.target = Some(handle);
         link.route = via;
@@ -169,6 +173,7 @@ impl SshLink {
         resolved: &ResolvedSsh,
         env: &SshEnv,
         secrets: &SshSecrets,
+        prompter: Option<&SshPrompter>,
     ) -> Result<(SshLink, Vec<String>), ConnectError> {
         // Built up in place, so a failure further in still disconnects the hops already open.
         let mut link = SshLink {
@@ -189,9 +194,11 @@ impl SshLink {
                 via: &via,
                 hop: Some((n + 1, total)),
             };
-            let login = hop_view(hop, secrets, (n + 1, total));
-            let prev = link.hops.last().zip(via.last().map(String::as_str));
             let budget = Budget::default();
+            let mut login = hop_view(hop, secrets, (n + 1, total));
+            login.prompter = prompter;
+            login.budget = Some(&budget);
+            let prev = link.hops.last().zip(via.last().map(String::as_str));
             let handle =
                 within_budget(&end, &budget, handshake(prev, &end, &login, env, conn)).await?;
             link.hops.push(handle);
@@ -273,6 +280,8 @@ fn hop_view<'a>(
         passphrase: secrets.key_passphrase.as_ref(),
         hop_passphrase,
         hop: Some(place),
+        prompter: None,
+        budget: None,
     }
 }
 
@@ -319,7 +328,21 @@ impl SshChainCheck {
         env: &SshEnv,
         secrets: &SshSecrets,
     ) -> Result<SshChainCheck, ConnectError> {
-        SshLink::open(conn, resolved, env, secrets)
+        SshLink::open(conn, resolved, env, secrets, None)
+            .await
+            .map(SshChainCheck)
+    }
+
+    /// [`SshChainCheck::open`] with `prompter` answering keyboard-interactive questions.
+    #[doc(hidden)]
+    pub async fn open_prompting(
+        conn: &ConnectionConfig,
+        resolved: &ResolvedSsh,
+        env: &SshEnv,
+        secrets: &SshSecrets,
+        prompter: SshPrompter,
+    ) -> Result<SshChainCheck, ConnectError> {
+        SshLink::open(conn, resolved, env, secrets, Some(&prompter))
             .await
             .map(SshChainCheck)
     }
@@ -362,7 +385,7 @@ pub async fn ssh_channel_check(
     port: u16,
 ) -> Result<(), ConnectError> {
     let resolved = resolved(ws, conn, env)?;
-    let link = SshLink::open(conn, &resolved, env, secrets).await?;
+    let link = SshLink::open(conn, &resolved, env, secrets, None).await?;
     link.channel(host, port).await.map(drop)
 }
 
@@ -379,7 +402,7 @@ pub async fn probe_host_key(
     // A key the gate refused comes back as its refusal error, which the probe reports as a
     // status; only a failure unrelated to the key stays an error.
     let probed = async {
-        let (link, via) = SshLink::open_hops(conn, &resolved, env, secrets).await?;
+        let (link, via) = SshLink::open_hops(conn, &resolved, env, secrets, None).await?;
         let end = Endpoint::target(&resolved, &via);
         let prev = link.hops.last().zip(via.last().map(String::as_str));
         let (handle, _permit) = within_budget(

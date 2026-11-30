@@ -878,7 +878,8 @@ pub async fn connect(
                     })?,
             };
             let resolved = resolved(ws, conn, &env)?;
-            let link = SshLink::open(conn, &resolved, &env, &params.ssh_secrets).await?;
+            let prompter = opts.ssh_prompter.as_ref();
+            let link = SshLink::open(conn, &resolved, &env, &params.ssh_secrets, prompter).await?;
             Some(Arc::new(link))
         }
     };
