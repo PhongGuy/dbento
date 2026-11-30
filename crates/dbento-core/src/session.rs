@@ -47,7 +47,7 @@ use crate::ssh::{Dialer, HostKey, HostKeyProblem, SshEnv, SshLink, resolved, tun
 use crate::surreal::{cancel::SurrealCancel, driver::SurrealDriver};
 use crate::value::{ColumnInfo, ResultBatch};
 use crate::workspace::{ConnectionConfig, Engine, Workspace};
-use crate::{Secret, SshSecrets};
+use crate::{Secret, SshPrompter, SshSecrets};
 
 /// Per-session overrides of the connection's configuration.
 #[non_exhaustive]
@@ -64,6 +64,9 @@ pub struct SessionOptions {
     /// Where SSH settings, known hosts and the agent are read from; `None` is the running
     /// user's, see [`SshEnv::from_env`].
     pub ssh_env: Option<SshEnv>,
+    /// Asks a person when an SSH server's keyboard-interactive login needs typed answers;
+    /// `None` refuses such a login with [`ConnectError::SshPromptUnavailable`].
+    pub ssh_prompter: Option<SshPrompter>,
     /// The session runs only SQL that Dbento generated, so a database may enforce read-only
     /// by transaction alone. Other engines ignore it.
     pub trusted_sql: bool,
@@ -399,6 +402,42 @@ pub enum ConnectError {
         /// The target as the SSH server resolves it, and why it refused.
         message: String,
     },
+    /// The SSH server asked keyboard-interactive questions that only a person can answer,
+    /// and this session has no way to ask one.
+    #[error(
+        "SSH login to {login}{} needs typed answers (keyboard-interactive) and nothing here can ask for them",
+        place(*hop)
+    )]
+    SshPromptUnavailable {
+        /// The SSH login, as `user@host:port`.
+        login: String,
+        /// The jump host's place on the route as (n, of m); `None` for the SSH server.
+        hop: Option<(usize, usize)>,
+        /// The sign-in steps tried before the questions, joined with `; `.
+        tried: String,
+    },
+    /// The person cancelled the SSH server's keyboard-interactive questions.
+    #[error("SSH login to {login}{} was cancelled at the server's prompt", place(*hop))]
+    SshPromptCancelled {
+        /// The SSH login, as `user@host:port`.
+        login: String,
+        /// The jump host's place on the route as (n, of m); `None` for the SSH server.
+        hop: Option<(usize, usize)>,
+    },
+    /// Nobody answered the SSH server's keyboard-interactive questions in time.
+    #[error("SSH login to {login}{} timed out at the server's prompt", place(*hop))]
+    SshPromptTimedOut {
+        /// The SSH login, as `user@host:port`.
+        login: String,
+        /// The jump host's place on the route as (n, of m); `None` for the SSH server.
+        hop: Option<(usize, usize)>,
+    },
+}
+
+/// A jump host's place on the route as ` (jump host n of m)`; empty for the SSH server.
+fn place(hop: Option<(usize, usize)>) -> String {
+    hop.map(|(n, m)| format!(" (jump host {n} of {m})"))
+        .unwrap_or_default()
 }
 
 /// The jump hosts a host key was reached through, as ` (reached through a, b)`; empty when
@@ -2512,5 +2551,34 @@ mod tests {
         ] {
             assert_eq!(said(problem), format!("{head} {tail}"), "{problem:?}");
         }
+    }
+
+    #[test]
+    fn prompt_failures_name_the_login_and_its_place() {
+        let unavailable = ConnectError::SshPromptUnavailable {
+            login: "ops@bastion:22".into(),
+            hop: Some((1, 2)),
+            tried: "key /k: rejected".into(),
+        };
+        assert_eq!(
+            unavailable.to_string(),
+            "SSH login to ops@bastion:22 (jump host 1 of 2) needs typed answers (keyboard-interactive) and nothing here can ask for them"
+        );
+        let cancelled = ConnectError::SshPromptCancelled {
+            login: "app@db:22".into(),
+            hop: None,
+        };
+        assert_eq!(
+            cancelled.to_string(),
+            "SSH login to app@db:22 was cancelled at the server's prompt"
+        );
+        let timed = ConnectError::SshPromptTimedOut {
+            login: "app@db:22".into(),
+            hop: None,
+        };
+        assert_eq!(
+            timed.to_string(),
+            "SSH login to app@db:22 timed out at the server's prompt"
+        );
     }
 }

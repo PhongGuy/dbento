@@ -501,7 +501,10 @@ impl Driver for RedisSession {
                     | ConnectError::SshUnsupported { .. }
                     | ConnectError::SshHostKeyUnknown { .. }
                     | ConnectError::SshHostKeyChanged { .. }
-                    | ConnectError::SshTunnel { .. }) => other,
+                    | ConnectError::SshTunnel { .. }
+                    | ConnectError::SshPromptUnavailable { .. }
+                    | ConnectError::SshPromptCancelled { .. }
+                    | ConnectError::SshPromptTimedOut { .. }) => other,
                 })?;
             (Some(found.level), found.unprobeable)
         } else {

@@ -493,7 +493,7 @@ fn key_id_text(id: &str) -> String {
 }
 
 /// Unicode general category Cf (bidi overrides, zero-width marks, tags), as of Unicode 15.
-fn is_format_char(c: char) -> bool {
+pub(super) fn is_format_char(c: char) -> bool {
     matches!(
         u32::from(c),
         0xAD | 0x600..=0x605

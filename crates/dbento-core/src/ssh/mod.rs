@@ -8,6 +8,8 @@ mod jump;
 mod known_hosts;
 mod link;
 mod openssh;
+mod prompt;
+pub use prompt::{SshPrompt, SshPromptCancelled, SshPromptField, SshPromptRequest, SshPrompter};
 mod resolve;
 #[cfg(feature = "mongodb")]
 pub(crate) mod socks;
