@@ -1050,9 +1050,6 @@ impl Shell {
             .update(cx, |s, cx| s.change(cx, |v| v.appearance = next));
     }
 
-    // Each change touches only its own fields and is replayed onto the file as it is then,
-    // so another instance's appearance, recents and sessions survive. One writer runs at a
-    // time, off the UI thread, taking every change queued so far: a burst costs one write.
     // Rereads the welcome view's recent lists, with whether each entry is missing now.
     fn refresh_recents(&mut self) {
         self.recent = recent_status(&self.saved.recent_workspaces);
@@ -1070,6 +1067,9 @@ impl Shell {
         true
     }
 
+    // Each change touches only its own fields and is replayed onto the file as it is then,
+    // so another instance's appearance, recents and sessions survive. One writer runs at a
+    // time, off the UI thread, taking every change queued so far: a burst costs one write.
     fn update_saved(
         &mut self,
         change: impl Fn(&mut SavedState) + Send + 'static,

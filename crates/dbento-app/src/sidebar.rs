@@ -2688,16 +2688,19 @@ fn explorer_menu(menu: PopupMenu, weak: &WeakEntity<Sidebar>, cx: &mut App) -> P
         };
         return catalog_menu(menu, *t, &conn, weak, cx);
     }
-    // A file session keeps only a connection's session items: nothing there edits the file.
+    // A file session keeps only its connection's session items, nothing that edits the file;
+    // anywhere else in the list they stand for that one connection, so no menu opens empty.
     if file_mode {
-        return match target {
-            Some(ExplorerTarget::Workspace(WorkspaceItem::Connection(name))) => {
-                session_items(menu.min_w(px(180.)), &name, weak, label)
-            }
+        let named = match target {
+            Some(ExplorerTarget::Workspace(WorkspaceItem::Connection(name))) => Some(name),
             Some(
                 ExplorerTarget::Workspace(WorkspaceItem::Folder(_)) | ExplorerTarget::Catalog(_),
             )
-            | None => menu,
+            | None => ws.connections().first().map(|c| c.name().to_owned()),
+        };
+        return match named {
+            Some(name) => session_items(menu.min_w(px(180.)), &name, weak, label),
+            None => menu,
         };
     }
     let new_connection = ui::menu_item(

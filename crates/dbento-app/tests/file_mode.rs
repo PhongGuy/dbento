@@ -202,3 +202,14 @@ fn removing_a_recent_file_forgets_its_unlock_and_drafts(cx: &mut TestAppContext)
             .is_empty()
     });
 }
+
+#[gpui_kit::test]
+fn the_empty_space_menu_offers_the_files_session_items(cx: &mut TestAppContext) {
+    let d = tempfile::tempdir().unwrap();
+    let o = file_opened(cx, &sqlite(d.path()));
+    right_click_empty_in(cx, o.win);
+    // An empty menu is never drawn, so it could not be dismissed.
+    for id in ["menu-new-query", "menu-refresh-schema", "menu-disconnect"] {
+        assert!(present(cx, o.win, id), "{id} is offered");
+    }
+}
