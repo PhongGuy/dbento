@@ -2,6 +2,7 @@
 use crate::support;
 use crate::support::{Opened, label_of, launched, present, wait_real};
 use dbento_app::app::{AppPaths, SavedState, start};
+use dbento_app::launch::Target;
 use dbento_app::persist::{load_json, save_json};
 use dbento_app::schema_tree::NodeKey;
 use dbento_app::shell::Shell;
@@ -20,7 +21,7 @@ fn restart(cx: &mut TestAppContext, o: &Opened) -> (AnyWindowHandle, Entity<Shel
         .update(|cx| {
             start(
                 support::services(o.files.path()),
-                Some(o.fx.dir.path().into()),
+                Some(Target::Workspace(o.fx.dir.path().into())),
                 cx,
             )
         })

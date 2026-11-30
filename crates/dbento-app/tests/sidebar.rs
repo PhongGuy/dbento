@@ -1,6 +1,7 @@
 use crate::support;
 use dbento_app::app::start;
 use dbento_app::explorer::{connection_id, folder_id, part_id};
+use dbento_app::launch::Target;
 use dbento_app::sidebar::{SidebarEvent, color_name, tag_color};
 use dbento_core::Color;
 use gpui_kit::test::TestWindowExt as _;
@@ -20,7 +21,7 @@ fn every_connection_is_a_row_in_name_order_and_a_double_click_opens_it(cx: &mut 
         .update(|cx| {
             start(
                 support::services(files.path()),
-                Some(fx.dir.path().into()),
+                Some(Target::Workspace(fx.dir.path().into())),
                 cx,
             )
         })
@@ -101,7 +102,7 @@ fn folders_nest_their_connections_and_a_chevron_click_collapses_one(cx: &mut Tes
         .update(|cx| {
             start(
                 support::services(files.path()),
-                Some(fx.dir.path().into()),
+                Some(Target::Workspace(fx.dir.path().into())),
                 cx,
             )
         })

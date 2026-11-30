@@ -1,8 +1,9 @@
-//! The app's command line: flags, the optional workspace folder, and the display check.
+//! The app's command line: flags, the optional workspace folder or database file, and the
+//! display check.
 
 use std::ffi::OsString;
 
-use dbento_app::launch::{Launch, LaunchError, has_display, parse};
+use dbento_app::launch::{Launch, LaunchError, Target, has_display, parse};
 
 fn args(list: &[&str]) -> Vec<OsString> {
     list.iter().map(OsString::from).collect()
@@ -37,7 +38,10 @@ fn an_unknown_flag_is_refused() {
 fn an_existing_folder_opens_as_an_absolute_workspace() {
     let d = tempfile::tempdir().unwrap();
     let got = parse(vec![d.path().as_os_str().to_owned()]).unwrap();
-    assert_eq!(got, Launch::Open(Some(d.path().to_path_buf())));
+    assert_eq!(
+        got,
+        Launch::Open(Some(Target::Workspace(d.path().to_path_buf())))
+    );
 }
 
 #[test]
@@ -53,10 +57,30 @@ fn a_missing_folder_is_refused_by_name() {
 }
 
 #[test]
-fn a_file_is_refused_as_a_workspace() {
+fn a_file_opens_as_an_absolute_file_target() {
     let f = tempfile::NamedTempFile::new().unwrap();
-    let err = parse(vec![f.path().as_os_str().to_owned()]).unwrap_err();
-    assert_eq!(err, LaunchError::NotADirectory(f.path().to_path_buf()));
+    let got = parse(vec![f.path().as_os_str().to_owned()]).unwrap();
+    assert_eq!(
+        got,
+        Launch::Open(Some(Target::File(f.path().to_path_buf())))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_device_is_neither_file_nor_folder() {
+    let err = parse(args(&["/dev/null"])).unwrap_err();
+    assert_eq!(err, LaunchError::NotAFileOrFolder("/dev/null".into()));
+    assert!(err.to_string().contains("is not a file or folder"), "{err}");
+}
+
+#[test]
+fn the_usage_names_both_targets() {
+    assert!(
+        dbento_app::launch::USAGE.contains("dbento-app [WORKSPACE | FILE]"),
+        "{}",
+        dbento_app::launch::USAGE
+    );
 }
 
 #[test]

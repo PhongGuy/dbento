@@ -40,7 +40,10 @@ fn help_prints_usage_without_a_display() {
         let out = run_headless(&[flag.as_ref()]);
         assert_eq!(out.status.code(), Some(0), "{flag}");
         let text = String::from_utf8(out.stdout).unwrap();
-        assert!(text.contains("Usage: dbento-app [WORKSPACE]"), "{text}");
+        assert!(
+            text.contains("Usage: dbento-app [WORKSPACE | FILE]"),
+            "{text}"
+        );
     }
 }
 

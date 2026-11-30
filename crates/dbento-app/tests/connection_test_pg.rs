@@ -2,6 +2,7 @@ use crate::support;
 
 use dbento_app::app::{AppPaths, Services, start};
 use dbento_app::connection_dialog::{DatabasesChoice, Field};
+use dbento_app::launch::Target;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
 use std::sync::Arc;
@@ -25,7 +26,7 @@ fn test_connection_against_postgres_with_the_typed_password(cx: &mut TestAppCont
         ssh: dbento_app::ssh::SshContext::none(),
     };
     let (win, shell) = cx
-        .update(|cx| start(services, Some(dir.path().into()), cx))
+        .update(|cx| start(services, Some(Target::Workspace(dir.path().into())), cx))
         .unwrap();
     support::click_id(cx, win, "connection-new");
     support::wait_real(cx, "the dialog", |cx| {
@@ -87,7 +88,7 @@ fn a_passed_test_offers_the_servers_databases_under_database(cx: &mut TestAppCon
         ssh: dbento_app::ssh::SshContext::none(),
     };
     let (win, shell) = cx
-        .update(|cx| start(services, Some(dir.path().into()), cx))
+        .update(|cx| start(services, Some(Target::Workspace(dir.path().into())), cx))
         .unwrap();
     support::click_id(cx, win, "connection-new");
     support::wait_real(cx, "the dialog", |cx| {
@@ -178,7 +179,7 @@ fn test_a_renamed_connection_with_the_secret_stored_under_its_old_name(cx: &mut 
         ssh: dbento_app::ssh::SshContext::none(),
     };
     let (win, shell) = cx
-        .update(|cx| start(services, Some(dir.path().into()), cx))
+        .update(|cx| start(services, Some(Target::Workspace(dir.path().into())), cx))
         .unwrap();
     support::present(cx, win, "connection-list");
     support::gear(cx, win, "old");
@@ -221,7 +222,7 @@ fn a_test_then_all_on_the_server_saves_a_parent(cx: &mut TestAppContext) {
         ssh: dbento_app::ssh::SshContext::none(),
     };
     let (win, shell) = cx
-        .update(|cx| start(services, Some(dir.path().into()), cx))
+        .update(|cx| start(services, Some(Target::Workspace(dir.path().into())), cx))
         .unwrap();
     support::click_id(cx, win, "connection-new");
     support::wait_real(cx, "the dialog", |cx| {
@@ -285,7 +286,7 @@ fn choose_with_nothing_ticked_still_tests_and_lists(cx: &mut TestAppContext) {
         ssh: dbento_app::ssh::SshContext::none(),
     };
     let (win, shell) = cx
-        .update(|cx| start(services, Some(dir.path().into()), cx))
+        .update(|cx| start(services, Some(Target::Workspace(dir.path().into())), cx))
         .unwrap();
     support::click_id(cx, win, "connection-new");
     support::wait_real(cx, "the dialog", |cx| {

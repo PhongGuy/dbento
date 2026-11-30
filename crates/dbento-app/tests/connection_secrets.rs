@@ -2,6 +2,7 @@ use crate::support;
 
 use crate::support::{click_id, fill, form, opened, present, wait_real};
 use dbento_app::connection_dialog::Field;
+use dbento_app::launch::Target;
 use dbento_core::{SecretKey, SecretStore};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
@@ -97,7 +98,9 @@ fn the_keychain_note_names_the_environment_fallback(cx: &mut TestAppContext) {
     let mut services = support::services(files.path());
     services.secrets_in_memory = true;
     let (win, shell) = cx
-        .update(|cx| dbento_app::app::start(services, Some(fx.dir.path().into()), cx))
+        .update(|cx| {
+            dbento_app::app::start(services, Some(Target::Workspace(fx.dir.path().into())), cx)
+        })
         .unwrap();
     present(cx, win, "connection-list");
     click_id(cx, win, "connection-new");

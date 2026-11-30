@@ -4,6 +4,10 @@ A Dbento workspace is a folder holding a `dbento.toml` file and, optionally, a `
 This document describes format version 1 as the `dbento-workspace` crate reads it. The file
 holds connection settings and folder colours, never a password, so it can be committed to git.
 
+A single SQLite or DuckDB file opened directly in the desktop app is not a workspace and has no
+`dbento.toml`. Nothing is written next to it: whether it is unlocked and which tabs it has open
+live in the app's own state folder, not in any workspace file. The MCP server never sees it.
+
 ## Stability
 
 - The format version is the root key `dbento`. This crate reads version 1 only.

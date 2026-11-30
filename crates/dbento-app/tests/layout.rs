@@ -1,6 +1,7 @@
 use crate::support;
 use crate::support::{label_of, opened, present, wait_real};
 use dbento_app::app::{AppPaths, MAX_RECENT, SavedState, WindowState, start, window_options_for};
+use dbento_app::launch::Target;
 use dbento_app::persist::{load_json, save_json};
 use dbento_core::{RelationKind, RelationRef};
 use gpui_kit::test::TestWindowExt as _;
@@ -98,7 +99,7 @@ fn the_sidebar_width_and_editor_height_are_saved_and_restored(cx: &mut TestAppCo
         .update(|cx| {
             start(
                 support::services(o.files.path()),
-                Some(o.fx.dir.path().into()),
+                Some(Target::Workspace(o.fx.dir.path().into())),
                 cx,
             )
         })
@@ -171,7 +172,7 @@ fn an_open_history_panel_comes_back_open(cx: &mut TestAppContext) {
         .update(|cx| {
             start(
                 support::services(files.path()),
-                Some(fx.dir.path().into()),
+                Some(Target::Workspace(fx.dir.path().into())),
                 cx,
             )
         })
@@ -199,7 +200,7 @@ fn a_narrow_window_keeps_the_side_panels_inside_it(cx: &mut TestAppContext) {
         .update(|cx| {
             start(
                 support::services(files.path()),
-                Some(fx.dir.path().into()),
+                Some(Target::Workspace(fx.dir.path().into())),
                 cx,
             )
         })
@@ -242,7 +243,13 @@ fn a_workspace_opened_through_a_symlink_is_remembered_once_by_its_real_path(
     std::os::unix::fs::symlink(fx.dir.path(), &link).unwrap();
     let real = std::fs::canonicalize(fx.dir.path()).unwrap();
     let (win, shell) = cx
-        .update(|cx| start(support::services(files.path()), Some(link), cx))
+        .update(|cx| {
+            start(
+                support::services(files.path()),
+                Some(Target::Workspace(link)),
+                cx,
+            )
+        })
         .unwrap();
     assert!(present(cx, win, "connection-list"));
     cx.update_window(win, |_, w, cx| {
@@ -273,7 +280,7 @@ fn a_saved_editor_height_taller_than_the_window_leaves_room_for_results(cx: &mut
         .update(|cx| {
             start(
                 support::services(files.path()),
-                Some(fx.dir.path().into()),
+                Some(Target::Workspace(fx.dir.path().into())),
                 cx,
             )
         })
@@ -363,7 +370,7 @@ fn at_the_minimum_size_the_search_pill_leaves_the_window_controls_clear(cx: &mut
         .update(|cx| {
             start(
                 support::services(files.path()),
-                Some(fx.dir.path().into()),
+                Some(Target::Workspace(fx.dir.path().into())),
                 cx,
             )
         })

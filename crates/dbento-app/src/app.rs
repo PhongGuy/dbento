@@ -14,6 +14,7 @@ use gpui_kit::{
 use serde::{Deserialize, Serialize};
 
 use crate::identity::{self, APP_ID};
+use crate::launch::Target;
 use crate::persist::load_json;
 use crate::settings_store;
 use crate::shell::Shell;
@@ -32,6 +33,8 @@ pub struct AppPaths {
     pub history: PathBuf,
     /// The folder of unsaved query drafts.
     pub drafts: PathBuf,
+    /// The folder of the virtual workspaces of database files opened on their own.
+    pub files: PathBuf,
     /// The folder of pending MCP approvals.
     pub approvals: PathBuf,
     /// The user's settings, as JSON.
@@ -64,6 +67,7 @@ impl From<StatePaths> for AppPaths {
     fn from(p: StatePaths) -> AppPaths {
         AppPaths {
             update_state: p.state.with_file_name("update-state.json"),
+            files: p.drafts.with_file_name("files"),
             state: p.state,
             history: p.history,
             drafts: p.drafts,
@@ -104,6 +108,12 @@ pub struct SavedState {
     pub sessions: Vec<WorkspaceSession>,
     /// Workspace folders opened lately, newest first, at most [`MAX_RECENT`].
     pub recent_workspaces: Vec<PathBuf>,
+    /// Database files opened lately, newest first, at most [`MAX_RECENT_FILES`].
+    pub recent_files: Vec<RecentFile>,
+    /// The open tabs of the recent files, keyed by their [`dbento_core::file_session_dir`],
+    /// newest first, at most [`MAX_RECENT_FILES`]; kept apart so files never push out
+    /// workspace sessions.
+    pub file_sessions: Vec<WorkspaceSession>,
     /// The main window's bounds when it last closed; an unreadable entry loads as None.
     #[serde(deserialize_with = "none_if_unreadable")]
     pub window: Option<WindowState>,
@@ -130,6 +140,33 @@ where
 
 /// How many recent workspaces the welcome view lists.
 pub const MAX_RECENT: usize = 10;
+
+/// How many recent database files the welcome view lists, and how many file sessions are kept.
+pub const MAX_RECENT_FILES: usize = 10;
+
+/// A database file opened lately, and whether the user unlocked it for writes.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecentFile {
+    /// The file's canonical path.
+    pub path: PathBuf,
+    /// What the file holds.
+    pub kind: dbento_core::FileKind,
+    /// Whether the file opens read-write.
+    pub writable: bool,
+}
+
+impl RecentFile {
+    /// A recent file at the canonical `path`.
+    pub fn new(path: PathBuf, kind: dbento_core::FileKind, writable: bool) -> RecentFile {
+        RecentFile {
+            path,
+            kind,
+            writable,
+        }
+    }
+}
+
 /// The smallest window size: the window manager stops a resize here, and a saved state is
 /// clamped to it.
 pub const MIN_WINDOW: (f32, f32) = (480., 320.);
@@ -249,9 +286,12 @@ pub struct SortSaved {
 }
 
 impl SavedState {
-    /// The saved session of `workspace`, if any.
+    /// The saved session of `workspace`, a folder or a file's session dir, if any.
     pub fn session(&self, workspace: &Path) -> Option<&WorkspaceSession> {
-        self.sessions.iter().find(|s| s.workspace == workspace)
+        self.sessions
+            .iter()
+            .chain(&self.file_sessions)
+            .find(|s| s.workspace == workspace)
     }
 
     /// Replaces that workspace's session and moves it first; keeps [`MAX_SESSIONS`].
@@ -271,6 +311,55 @@ impl SavedState {
     /// Drops `dir` from the recent workspaces.
     pub fn forget_workspace(&mut self, dir: &Path) {
         self.recent_workspaces.retain(|p| p != dir);
+    }
+
+    /// Puts `file` first among the recent files, once, keeping at most [`MAX_RECENT_FILES`];
+    /// a file pushed out loses its tab session too. `files` is [`AppPaths::files`].
+    pub fn remember_file(&mut self, file: RecentFile, files: &Path) {
+        for evicted in self.evicted_by(&file.path) {
+            self.forget_file(&evicted, files);
+        }
+        self.recent_files.retain(|f| f.path != file.path);
+        self.recent_files.insert(0, file);
+    }
+
+    /// Drops `path` from the recent files, with its tab session.
+    pub fn forget_file(&mut self, path: &Path, files: &Path) {
+        self.recent_files.retain(|f| f.path != path);
+        let dir = dbento_core::file_session_dir(files, path);
+        self.file_sessions.retain(|s| s.workspace != dir);
+    }
+
+    /// Records whether the recent file at `path` opens read-write; other files are untouched.
+    pub fn set_file_writable(&mut self, path: &Path, writable: bool) {
+        for f in self.recent_files.iter_mut().filter(|f| f.path == path) {
+            f.writable = writable;
+        }
+    }
+
+    /// The recent file at `path`, if listed.
+    pub fn recent_file(&self, path: &Path) -> Option<&RecentFile> {
+        self.recent_files.iter().find(|f| f.path == path)
+    }
+
+    /// The recent files that remembering `path` would push past [`MAX_RECENT_FILES`].
+    pub fn evicted_by(&self, path: &Path) -> Vec<PathBuf> {
+        // The others keep their order behind the newcomer, so whatever sits past the cap's
+        // last slot falls off.
+        self.recent_files
+            .iter()
+            .filter(|f| f.path != path)
+            .skip(MAX_RECENT_FILES.saturating_sub(1))
+            .map(|f| f.path.clone())
+            .collect()
+    }
+
+    /// Replaces that file's session and moves it first; keeps [`MAX_RECENT_FILES`].
+    pub fn put_file_session(&mut self, session: WorkspaceSession) {
+        self.file_sessions
+            .retain(|s| s.workspace != session.workspace);
+        self.file_sessions.insert(0, session);
+        self.file_sessions.truncate(MAX_RECENT_FILES);
     }
 }
 
@@ -325,19 +414,23 @@ pub fn window_options_for(saved: Option<&WindowState>) -> WindowOptions {
     }
 }
 
-/// Opens the main window over `services`, on the workspace folder `dir` when given or
-/// else the last one opened, and on the welcome view without either. The caller has run
-/// `gpui_kit::init` and `theme::install`.
+/// Opens the main window over `services`, on `target` (a workspace folder or a database
+/// file) when given, else on the last workspace opened, and on the welcome view without
+/// either. The caller has run `gpui_kit::init` and `theme::install`.
 pub fn start(
     services: Services,
-    dir: Option<PathBuf>,
+    target: Option<Target>,
     cx: &mut App,
 ) -> gpui_kit::Result<(AnyWindowHandle, Entity<Shell>)> {
     let saved = load_json::<SavedState>(&services.paths.state);
     if let Some(message) = &saved.recovered {
         eprintln!("dbento: {message}");
     }
-    let dir = initial_workspace(dir, &saved.value);
+    // Only an empty command line falls back to the last workspace; a file never does.
+    let target = match target {
+        None => initial_workspace(None, &saved.value).map(Target::Workspace),
+        given @ Some(_) => given,
+    };
     // settings.json owns the appearance; an older state file's choice moves there at once,
     // since state.json no longer writes it back.
     let seeding = saved.value.appearance != Appearance::default()
@@ -377,7 +470,7 @@ pub fn start(
             Shell::new(
                 services,
                 saved.value,
-                dir,
+                target,
                 appearance,
                 history_open,
                 window,

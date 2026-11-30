@@ -2,6 +2,7 @@
 use crate::support;
 use crate::support::{Opened, click_id, label_of, launched, opened, present};
 use dbento_app::app::{AppPaths, SavedState, start};
+use dbento_app::launch::Target;
 use dbento_app::persist::{load_json, save_json};
 use dbento_app::results_pane::ResultsPane;
 use dbento_core::RelationKind;
@@ -67,7 +68,7 @@ fn an_open_inspector_comes_back_open(cx: &mut TestAppContext) {
         .update(|cx| {
             start(
                 support::services(files.path()),
-                Some(fx.dir.path().into()),
+                Some(Target::Workspace(fx.dir.path().into())),
                 cx,
             )
         })

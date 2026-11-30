@@ -1,5 +1,6 @@
 use crate::support;
 use dbento_app::explorer::connection_id;
+use dbento_app::launch::Target;
 
 use crate::support::{click_id, label_of, present, wait_real};
 use dbento_app::app::start;
@@ -29,7 +30,7 @@ fn idle_app(
     let mut services = support::services(files.path());
     services.store = store;
     let (win, shell) = cx
-        .update(|cx| start(services, Some(fx.dir.path().into()), cx))
+        .update(|cx| start(services, Some(Target::Workspace(fx.dir.path().into())), cx))
         .unwrap();
     present(cx, win, "connection-list");
     (fx, files, win, shell)
@@ -267,7 +268,7 @@ fn the_env_note_names_both_variables(cx: &mut TestAppContext) {
     let mut services = support::services(files.path());
     services.env = Arc::new(|v| (v == "DBENTO_SECRET_NOPG").then(|| "pw".to_owned()));
     let (win, shell) = cx
-        .update(|cx| start(services, Some(fx.dir.path().into()), cx))
+        .update(|cx| start(services, Some(Target::Workspace(fx.dir.path().into())), cx))
         .unwrap();
     present(cx, win, "connection-list");
     let f = edit_form(cx, win, &shell, "nopg");
@@ -414,7 +415,7 @@ fn an_env_source_rename_makes_no_keychain_calls(cx: &mut TestAppContext) {
     let mut services = support::services(files.path());
     services.store = Arc::<Counting>::clone(&counting);
     let (win, shell) = cx
-        .update(|cx| start(services, Some(fx.dir.path().into()), cx))
+        .update(|cx| start(services, Some(Target::Workspace(fx.dir.path().into())), cx))
         .unwrap();
     present(cx, win, "connection-list");
     let before = counting.calls();

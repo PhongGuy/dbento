@@ -6,6 +6,7 @@ use dbento_app::browse::BrowseEvent;
 use dbento_app::connection_dialog::Field;
 use dbento_app::host_keys::HostKeyAnswer;
 use dbento_app::host_keys::host_key_ask;
+use dbento_app::launch::Target;
 use dbento_app::link::{ConnectFailure, LinkState};
 use dbento_app::runner::RunnerSpec;
 use dbento_app::ssh::{AUTH_HINT, TUNNEL_HINT};
@@ -96,7 +97,7 @@ fn run(cx: &mut TestAppContext, f: &SshNet, body: &str, seed: &str) -> Run {
     let mut services = support::services(files.path());
     services.env = Arc::new(move |v| vars.iter().find(|(k, _)| k == v).map(|(_, s)| s.clone()));
     let (win, shell) = cx
-        .update(|cx| start(services, Some(dir.path().into()), cx))
+        .update(|cx| start(services, Some(Target::Workspace(dir.path().into())), cx))
         .unwrap();
     present(cx, win, "connection-list");
     Run {

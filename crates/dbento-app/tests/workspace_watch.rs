@@ -1,6 +1,7 @@
 //! The app with its real watcher: an outside edit reaches the explorer and an open saved
 //! query, and the reload's own reads do not feed back into more reloads.
 use crate::support::{fixture, init_then, init_tokio, palette_pick, present, services, wait_real};
+use dbento_app::launch::Target;
 use dbento_app::workspace_reload::enable_watching;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
@@ -15,7 +16,13 @@ fn outside_edits_arrive_through_the_watcher(cx: &mut TestAppContext) {
     fs::create_dir_all(file.parent().unwrap()).unwrap();
     fs::write(&file, "SELECT 1").unwrap();
     let (win, shell) = cx
-        .update(|cx| dbento_app::app::start(services(files.path()), Some(fx.dir.path().into()), cx))
+        .update(|cx| {
+            dbento_app::app::start(
+                services(files.path()),
+                Some(Target::Workspace(fx.dir.path().into())),
+                cx,
+            )
+        })
         .unwrap();
     present(cx, win, "connection-list");
     crate::support::open_connection_row(cx, win, "lite");

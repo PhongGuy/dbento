@@ -45,6 +45,7 @@ mod explain_my_json;
 mod explain_my_tree;
 mod explain_plan;
 mod explain_request;
+mod file_open;
 mod fkeys_my;
 mod fkeys_pg;
 mod fkeys_sqlite;

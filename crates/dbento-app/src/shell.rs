@@ -12,15 +12,17 @@ use std::time::Duration;
 
 use dbento_core::{
     ApprovalError, ApprovalRequest, ApprovalStore, Browse, Color, ConnectionSpec, Decision, Edit,
-    EditError, EditPlan, Engine, FolderPath, GrantState, HostKey, LogoutError, ObjectKey,
-    ObjectRef, OpenError, RelationKind, RelationRef, RenameMatch, SavedQuery, Secret, SecretError,
-    SecretKey, ServerUrl, SessionOptions, Sort, SyncState, WatchEvent, Workspace, WorkspaceItem,
-    WorkspaceWatcher, WriteError, connect, display_key, migrate_legacy_passwords, move_secret,
-    plan_edit, resolve_key_passphrase, resolve_secret, secret_env_var, secret_renames, seen_text,
-    seen_workspace, suggested_file_name, team_logout, tls_key_is_encrypted, trust_host_key,
+    EditError, EditPlan, Engine, FileKind, FileOpenError, FolderPath, GrantState, HostKey,
+    LogoutError, ObjectKey, ObjectRef, OpenError, RelationKind, RelationRef, RenameMatch,
+    SavedQuery, Secret, SecretError, SecretKey, ServerUrl, SessionOptions, Sort, SyncState,
+    WatchEvent, Workspace, WorkspaceItem, WorkspaceWatcher, WriteError, connect, display_key,
+    file_session_dir, file_workspace, migrate_legacy_passwords, move_secret, plan_edit,
+    probe_writable, resolve_key_passphrase, resolve_secret, secret_env_var, secret_renames,
+    seen_text, seen_workspace, sniff, suggested_file_name, team_logout, tls_key_is_encrypted,
+    trust_host_key,
 };
 use futures_util::FutureExt as _;
-use futures_util::future::{Either, Shared, join, join_all, select};
+use futures_util::future::{BoxFuture, Either, Shared, join, join_all, select};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::base::{ObservedElement, ResizeHandleRenderer, ResizeHandleState};
@@ -42,8 +44,8 @@ use gpui_kit::{
 };
 
 use crate::app::{
-    BrowseSaved, PIN_EPOCH, SavedState, Services, SortSaved, TabState, TableState, WindowState,
-    WorkspaceSession, recent_status,
+    BrowseSaved, PIN_EPOCH, RecentFile, SavedState, Services, SortSaved, TabState, TableState,
+    WindowState, WorkspaceSession, recent_status,
 };
 use crate::approvals::{
     APPROVAL_POLL, Answer, answered_elsewhere_notice, approved_notice, ask_approval, denied_notice,
@@ -72,6 +74,7 @@ use crate::keymap::{
     RecentTabBack, RecentTabForward, ReloadWorkspace, SaveQuery, ToggleHistory, ToggleRowInspector,
     chip_keys, keys_for,
 };
+use crate::launch::Target;
 use crate::link::LinkState;
 use crate::nav::{Hop, NavHistory};
 use crate::palette::{self, Mode, PaletteCommand, PaletteEvent, PaletteInit, TableRef};
@@ -391,6 +394,15 @@ struct SessionDecision {
     tentative: bool,
 }
 
+/// The notice a file session shows in place of a connection or folder edit.
+pub const FILE_EDIT_REFUSED: &str =
+    "This file is not in a workspace, so its connection cannot be changed.";
+/// The notice a file session shows in place of a reload.
+pub const FILE_RELOAD_REFUSED: &str =
+    "This file is not in a workspace, so there is no dbento.toml to reload.";
+/// The notice a file session shows in place of saving a query.
+pub const FILE_SAVE_REFUSED: &str = "Saving queries needs a workspace: use Add to workspace";
+
 /// How long a window close waits for its sessions to close before closing anyway.
 pub const QUIT_CAP: Duration = Duration::from_secs(12);
 
@@ -405,6 +417,28 @@ pub async fn wait_capped(
     let sessions = std::pin::pin!(sessions);
     let cap = std::pin::pin!(cap);
     matches!(select(sessions, cap).await, Either::Right(_))
+}
+
+// Where an opened workspace came from, which decides how it is remembered.
+enum Source {
+    Folder(PathBuf),
+    File(OpenFile),
+}
+
+/// A database file open on its own, in place of a workspace folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenFile {
+    /// The file's canonical path.
+    pub path: PathBuf,
+    /// What the file holds.
+    pub kind: FileKind,
+    /// Whether its connection opens read-write.
+    pub writable: bool,
+}
+
+/// The notice when a file remembered writable opens read-only this time, and `why`.
+pub fn reopened_read_only(file_name: &str, why: &str) -> String {
+    format!("{file_name} opened read-only: {why}")
 }
 
 /// The root view of the main window.
@@ -429,6 +463,8 @@ pub struct Shell {
     editor_height: Option<f32>,
     // The welcome view's recent workspaces, newest first, each with whether it was missing.
     recent: Vec<(PathBuf, bool)>,
+    // The welcome view's recent database files, newest first, each with whether it was missing.
+    recent_files: Vec<(RecentFile, bool)>,
     // The state file as read at start plus this shell's changes since, which also wait in
     // `state_file` for a write; `saving` says a writer is running.
     saved: SavedState,
@@ -438,6 +474,10 @@ pub struct Shell {
     recent_tables: Vec<TableRef>,
     requested: Option<PathBuf>,
     workspace: Option<Arc<Workspace>>,
+    // Set while the workspace is a database file's own, which has no folder behind it.
+    file: Option<OpenFile>,
+    // An unlock is waiting on the file's sessions to close and its write probe.
+    unlocking: bool,
     // The installed workspace's connection list as the session keeps it, computed once per install.
     seen: Option<String>,
     // The pre-upgrade connection list frozen at open, until a migration pass clears it.
@@ -549,13 +589,13 @@ pub struct Shell {
 
 impl Shell {
     /// A shell over `services` and the app state `saved` as read from its file, in the
-    /// `appearance` choice, opening the workspace folder `dir` when given, with the history
-    /// panel showing when `history_open`. Under System the theme follows later OS appearance
-    /// changes.
+    /// `appearance` choice, opening `target` (a workspace folder or a database file) when
+    /// given, with the history panel showing when `history_open`. Under System the theme
+    /// follows later OS appearance changes.
     pub fn new(
         services: Services,
         saved: SavedState,
-        dir: Option<PathBuf>,
+        target: Option<Target>,
         appearance: Appearance,
         history_open: bool,
         window: &mut Window,
@@ -675,12 +715,17 @@ impl Shell {
             sidebar_width: saved.sidebar_width,
             editor_height: saved.editor_height,
             recent: recent_status(&saved.recent_workspaces),
+            recent_files: recent_file_status(&saved.recent_files),
             state_file,
             saved,
             saving: false,
             recent_tables: Vec::new(),
-            requested: dir.clone(),
+            requested: match &target {
+                Some(Target::Workspace(dir)) => Some(dir.clone()),
+                Some(Target::File(_)) | None => None,
+            },
             workspace: None,
+            file: None,
             seen: None,
             legacy_baseline: None,
             migration: None,
@@ -694,6 +739,7 @@ impl Shell {
             appearance,
             closing: false,
             closings: Vec::new(),
+            unlocking: false,
             team: None,
             asking: None,
             questions: 0,
@@ -745,8 +791,10 @@ impl Shell {
             this.update(cx, |shell, cx| shell.request_close(window, cx))
                 .unwrap_or(true)
         });
-        if let Some(dir) = dir {
-            shell.open_workspace(dir, window, cx);
+        match target {
+            Some(Target::Workspace(dir)) => shell.open_workspace(dir, window, cx),
+            Some(Target::File(path)) => shell.open_file(path, window, cx),
+            None => {}
         }
         shell
     }
@@ -985,7 +1033,7 @@ impl Shell {
     }
 
     /// The workspace folder resolved at startup (the argument, else the saved one), whether
-    /// or not it opened.
+    /// or not it opened; `None` when the window started on a database file.
     pub fn requested(&self) -> Option<&Path> {
         self.requested.as_deref()
     }
@@ -1000,6 +1048,23 @@ impl Shell {
         let next = self.appearance.next();
         self.settings
             .update(cx, |s, cx| s.change(cx, |v| v.appearance = next));
+    }
+
+    // Rereads the welcome view's recent lists, with whether each entry is missing now.
+    fn refresh_recents(&mut self) {
+        self.recent = recent_status(&self.saved.recent_workspaces);
+        self.recent_files = recent_file_status(&self.saved.recent_files);
+    }
+
+    // True in a file session, after telling the user why `text`'s action cannot run; the
+    // caller then stops before any dialog or write.
+    fn refused_in_file(&self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.file.is_none() {
+            return false;
+        }
+        let (text, kind) = (text.to_owned(), ui::NoticeKind::Info);
+        ui::notice(window, cx, ui::Notice { text, kind });
+        true
     }
 
     // Each change touches only its own fields and is replayed onto the file as it is then,
@@ -1128,7 +1193,11 @@ impl Shell {
             pin_epoch: PIN_EPOCH,
             legacy_baseline: self.legacy_baseline.clone(),
         };
-        self.update_saved(move |s| s.put_session(session.clone()), cx);
+        if self.file.is_some() {
+            self.update_saved(move |s| s.put_file_session(session.clone()), cx);
+        } else {
+            self.update_saved(move |s| s.put_session(session.clone()), cx);
+        }
     }
 
     // Writes every tab's draft now, before the tabs go away; answers how many edited tabs
@@ -1143,6 +1212,11 @@ impl Shell {
     /// The open workspace, if any.
     pub fn workspace(&self) -> Option<&Arc<Workspace>> {
         self.workspace.as_ref()
+    }
+
+    /// The database file open on its own, if the workspace is one's.
+    pub fn file(&self) -> Option<&OpenFile> {
+        self.file.as_ref()
     }
 
     /// The open team dialog, if any.
@@ -2354,6 +2428,9 @@ impl Shell {
     /// Saves the active tab: to its file when it has one, else under a name asked for,
     /// relative to `queries/<connection>/`; the name dialog settles bad paths and overwrites.
     pub fn save_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refused_in_file(FILE_SAVE_REFUSED, window, cx) {
+            return;
+        }
         let Some(tab) = self.tab().cloned() else {
             return;
         };
@@ -2921,7 +2998,7 @@ impl Shell {
                 return;
             }
             if let Err(e) = Workspace::open(dir) {
-                self.recent = recent_status(&self.saved.recent_workspaces);
+                self.refresh_recents();
                 cx.notify();
                 return show_error("Cannot open workspace", e.to_string(), window, cx);
             }
@@ -2981,6 +3058,7 @@ impl Shell {
 
     fn clear_workspace(&mut self) {
         self.workspace = None;
+        self.file = None;
         self.seen = None;
         self.legacy_baseline = None;
         self.migration = None;
@@ -2997,7 +3075,7 @@ impl Shell {
         self.clear_workspace();
         self.error = None;
         self.update_saved(|s| s.last_workspace = None, cx);
-        self.recent = recent_status(&self.saved.recent_workspaces);
+        self.refresh_recents();
         self.show_approvals(cx);
         cx.notify();
     }
@@ -3007,178 +3085,292 @@ impl Shell {
     pub fn open_workspace(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.shut_workspace(window, cx);
         match Workspace::open(&dir) {
-            Ok(ws) => {
-                // Read the last installed list before any save of this folder replaces it.
-                let session = self.saved.session(ws.dir());
-                let previous = session.and_then(|s| s.seen.clone());
-                // A session an older app wrote holds the evidence its passwords sit unpinned;
-                // a newer one carries the evidence it froze, until a pass clears it.
-                let frozen = session.and_then(|s| match s.pin_epoch {
-                    0 => s.seen.clone(),
-                    _ => s.legacy_baseline.clone(),
-                });
-                let ws = Arc::new(ws);
-                let opened = Arc::clone(&ws);
-                let services = self.services.clone();
-                let sidebar = cx.new(|cx| Sidebar::new(Arc::clone(&ws), services, window, cx));
-                self._sidebar_events = Some(cx.subscribe_in(
-                    &sidebar,
-                    window,
-                    |this, _, event, window, cx| match event {
-                        SidebarEvent::Open(ix) => this.click_connection(*ix, window, cx),
-                        SidebarEvent::OpenRelation {
-                            connection,
-                            rel,
-                            kind,
-                        } => this.open_relation_named(connection, rel, *kind, window, cx),
-                        SidebarEvent::Reload => this.reload_workspace(window, cx),
-                        SidebarEvent::NewConnection => this.new_connection(window, cx),
-                        SidebarEvent::Edit(name) => this.edit_connection(name, window, cx),
-                        SidebarEvent::CollapseChanged => this.save_session(cx),
-                        SidebarEvent::Move { item, to } => {
-                            let edit = Edit::Move {
-                                item: item.clone(),
-                                to: to.clone(),
-                            };
-                            this.apply_edit(edit, window, cx);
-                        }
-                        SidebarEvent::NewFolder { parent } => {
-                            this.new_folder(parent.clone(), window, cx)
-                        }
-                        SidebarEvent::Rename(item) => this.rename_item(item, window, cx),
-                        SidebarEvent::Recolor { item, color } => {
-                            this.recolor_item(item, *color, window, cx)
-                        }
-                        SidebarEvent::Delete(item) => this.delete_item(item, window, cx),
-                        SidebarEvent::NewQuery { connection, sql } => {
-                            this.open_sql(connection, sql, window, cx)
-                        }
-                        SidebarEvent::OpenIndex { connection, sql } => {
-                            let before = this.tabs.len();
-                            this.open_sql(connection, sql, window, cx);
-                            if let Some(tab) = this.tabs.get(before).cloned() {
-                                tab.update(cx, |t, cx| t.run_all(cx));
-                            }
-                        }
-                        SidebarEvent::Notice(notice) => ui::notice(window, cx, notice.clone()),
-                        SidebarEvent::Disconnect(name) => this.disconnect(name, window, cx),
-                        SidebarEvent::Duplicate(name) => {
-                            this.duplicate_connection(name, window, cx)
-                        }
-                        SidebarEvent::ViewDefinition { connection, object } => {
-                            this.view_definition(connection, object.clone(), window, cx)
-                        }
-                        SidebarEvent::OpenKey {
-                            connection,
-                            db,
-                            key,
-                        } => this.open_key(*connection, *db, key.clone(), window, cx),
-                        SidebarEvent::OpenObject {
-                            connection,
-                            bucket,
-                            key,
-                        } => this.open_object(*connection, bucket.clone(), key.clone(), window, cx),
-                        SidebarEvent::DownloadObject { connection, key } => {
-                            this.download_object(connection, key.clone(), window, cx)
-                        }
-                        SidebarEvent::Definition {
-                            connection,
-                            object,
-                            result,
-                        } => {
-                            let result = result.clone();
-                            this.definition_panel.update(cx, |p, cx| {
-                                p.show(connection, object, result, window, cx);
-                            });
-                        }
-                    },
-                ));
-                // Restored before `restore_tabs`, whose session save would otherwise drop it.
-                let collapsed: Vec<FolderPath> = self
-                    .saved
-                    .session(ws.dir())
-                    .map(|x| x.collapsed.iter().filter_map(|p| p.parse().ok()).collect())
-                    .unwrap_or_default();
-                sidebar.update(cx, |s, cx| s.set_collapsed(collapsed, cx));
-                self._sidebar_notify = Some(cx.observe(&sidebar, |_, _, cx| cx.notify()));
-                let explorer = sidebar.downgrade();
-                self.sidebar = Some(sidebar);
-                let log = self.history_log.clone();
-                let open = self.history_open;
-                let panel = cx.new(|cx| {
-                    let mut panel =
-                        HistoryPanel::new(log, Arc::clone(&ws), Some(explorer), window, cx);
-                    panel.set_visible(open, cx);
-                    panel
-                });
-                self._history_events = Some(cx.subscribe_in(
-                    &panel,
-                    window,
-                    |this, _, event, window, cx| match event {
-                        HistoryPanelEvent::Open { connection, sql } => {
-                            this.open_history(connection, sql, window, cx)
-                        }
-                        // Same path as the rail toggle, so the closed dock is saved alike.
-                        HistoryPanelEvent::Close => {
-                            if this.history_open {
-                                this.toggle_history(cx);
-                            }
-                        }
-                    },
-                ));
-                self.history_panel = Some(panel);
-                // Recent entries name the real folder, so a link or `..` path adds no duplicate.
-                let real = ws.dir().to_path_buf();
-                self.seen = seen_text(&ws);
-                self.legacy_baseline = frozen.clone();
-                self.workspace = Some(ws);
-                self.watch_generation = self.watch_generation.wrapping_add(1);
-                self.start_watch(&real, window, cx);
-                self.team = team::session_for(&real, cx).map(|session| {
-                    let redraw = cx.observe(&session, |_, _, cx| cx.notify());
-                    // Settling a conflict writes the winning side; the sync made that change, so
-                    // only the tabs reread it.
-                    let settled =
-                        cx.subscribe_in(&session, window, |this, _, _: &TeamEvent, window, cx| {
-                            this.reread_workspace_files(window, cx);
-                        });
-                    (session, [redraw, settled])
-                });
-                self.error = None;
-                // Forgetting the folder next time is a small loss, so it never blocks opening.
-                self.update_saved(
-                    move |s| {
-                        s.remember_workspace(&real);
-                        s.last_workspace = Some(dir.clone());
-                        // Freezing here, on a write no restore skips, keeps the snapshot on
-                        // disk even when the restore that follows saves nothing.
-                        if let Some(kept) = s.sessions.iter_mut().find(|k| k.workspace == real) {
-                            kept.pin_epoch = PIN_EPOCH;
-                            kept.legacy_baseline = frozen.clone();
-                        }
-                    },
-                    cx,
-                );
-                self.migration = self.start_legacy_pass(&opened, cx);
-                self.restore_tabs(window, cx);
-                // A rename made while this folder was not open moves its secrets now, unless
-                // the window is closing or the list is the one last installed.
-                if !self.closing
-                    && let Some(p) = previous.filter(|p| Some(p) != self.seen.as_ref())
-                    && let Some(old) = seen_workspace(&p, &opened)
-                {
-                    self.carry_renamed_secrets(Arc::new(old), window, cx);
-                }
-            }
+            Ok(ws) => self.adopt(ws, Source::Folder(dir), window, cx),
             Err(e) => {
                 self.clear_workspace();
                 self.error = Some(crate::labels::sentence(&e.to_string()));
                 self.forget_if_saved(&dir, cx);
             }
         }
-        self.recent = recent_status(&self.saved.recent_workspaces);
+        self.refresh_recents();
         self.show_approvals(cx);
         cx.notify();
+    }
+
+    /// Opens the database file at `path` as a one-connection session of its own, read-only
+    /// unless an earlier unlock is remembered and still holds, and lists it as a recent file.
+    /// On failure the welcome view shows the error and any open workspace is closed.
+    pub fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.shut_workspace(window, cx);
+        if let Err(e) = self.try_open_file(&path, window, cx) {
+            self.clear_workspace();
+            eprintln!("dbento: {e}");
+            self.error = Some(crate::labels::sentence(&e));
+        }
+        self.refresh_recents();
+        self.show_approvals(cx);
+        cx.notify();
+    }
+
+    fn try_open_file(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let canonical = std::fs::canonicalize(path).map_err(|e| {
+            let error = if e.kind() == std::io::ErrorKind::NotFound {
+                FileOpenError::NotFound {
+                    path: path.to_owned(),
+                }
+            } else {
+                FileOpenError::Io {
+                    path: path.to_owned(),
+                    message: e.to_string(),
+                }
+            };
+            error.to_string()
+        })?;
+        let kind = sniff(&canonical).map_err(|e| e.to_string())?;
+        if kind == FileKind::Script {
+            return Err(format!(
+                "{}: opening .sql scripts is not available yet",
+                path.display()
+            ));
+        }
+        // A remembered unlock is probed again, since the file may have been write-protected
+        // since; a failed probe opens read-only this time but keeps the unlock remembered.
+        let remembered = self
+            .saved
+            .recent_file(&canonical)
+            .is_some_and(|f| f.writable);
+        let mut downgraded = None;
+        let writable = remembered
+            && match probe_writable(&canonical, kind) {
+                Ok(()) => true,
+                Err(e) => {
+                    let name = display_name(&canonical);
+                    downgraded = Some(reopened_read_only(&name, &e.to_string()));
+                    false
+                }
+            };
+        let files = self.services.paths.files.clone();
+        let dir = file_session_dir(&files, &canonical);
+        let ws = file_workspace(&canonical, kind, !writable, dir).map_err(|e| e.to_string())?;
+        let evicted = self.saved.evicted_by(&canonical);
+        let file = OpenFile {
+            path: canonical.clone(),
+            kind,
+            writable,
+        };
+        self.adopt(ws, Source::File(file), window, cx);
+        let recent = RecentFile::new(canonical, kind, remembered);
+        let root = files.clone();
+        self.update_saved(move |s| s.remember_file(recent.clone(), &root), cx);
+        // A file pushed off the list takes its unsaved tab texts with it, off the UI thread.
+        if !evicted.is_empty() {
+            let drafts = Drafts::new(self.services.paths.drafts.clone());
+            cx.background_spawn(async move {
+                for gone in evicted {
+                    for draft in drafts.load(&file_session_dir(&files, &gone)) {
+                        let _ = drafts.remove(&draft.id);
+                    }
+                }
+            })
+            .detach();
+        }
+        if let Some(text) = downgraded {
+            let kind = ui::NoticeKind::Warning;
+            ui::notice(window, cx, ui::Notice { text, kind });
+        }
+        Ok(())
+    }
+
+    /// Installs an opened workspace as the window's: its sidebar and history dock, then its
+    /// tabs. A folder also gets its watcher and team session and is remembered for the next start.
+    fn adopt(
+        &mut self,
+        ws: Workspace,
+        source: Source,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A file's workspace is built in memory over no folder, so none of a folder's
+        // watching, team sync, legacy passwords or remembering applies to it.
+        let dir = match source {
+            Source::Folder(dir) => {
+                self.file = None;
+                Some(dir)
+            }
+            Source::File(file) => {
+                self.file = Some(file);
+                None
+            }
+        };
+        // Read the last installed list before any save of this folder replaces it.
+        let session = dir.as_ref().and(self.saved.session(ws.dir()));
+        let previous = session.and_then(|s| s.seen.clone());
+        // A session an older app wrote holds the evidence its passwords sit unpinned;
+        // a newer one carries the evidence it froze, until a pass clears it.
+        let frozen = session.and_then(|s| match s.pin_epoch {
+            0 => s.seen.clone(),
+            _ => s.legacy_baseline.clone(),
+        });
+        let ws = Arc::new(ws);
+        let opened = Arc::clone(&ws);
+        let services = self.services.clone();
+        let sidebar = cx.new(|cx| Sidebar::new(Arc::clone(&ws), services, window, cx));
+        self._sidebar_events = Some(cx.subscribe_in(
+            &sidebar,
+            window,
+            |this, _, event, window, cx| match event {
+                SidebarEvent::Open(ix) => this.click_connection(*ix, window, cx),
+                SidebarEvent::OpenRelation {
+                    connection,
+                    rel,
+                    kind,
+                } => this.open_relation_named(connection, rel, *kind, window, cx),
+                SidebarEvent::Reload => this.reload_workspace(window, cx),
+                SidebarEvent::NewConnection => this.new_connection(window, cx),
+                SidebarEvent::Edit(name) => this.edit_connection(name, window, cx),
+                SidebarEvent::CollapseChanged => this.save_session(cx),
+                SidebarEvent::Move { item, to } => {
+                    let edit = Edit::Move {
+                        item: item.clone(),
+                        to: to.clone(),
+                    };
+                    this.apply_edit(edit, window, cx);
+                }
+                SidebarEvent::NewFolder { parent } => this.new_folder(parent.clone(), window, cx),
+                SidebarEvent::Rename(item) => this.rename_item(item, window, cx),
+                SidebarEvent::Recolor { item, color } => {
+                    this.recolor_item(item, *color, window, cx)
+                }
+                SidebarEvent::Delete(item) => this.delete_item(item, window, cx),
+                SidebarEvent::NewQuery { connection, sql } => {
+                    this.open_sql(connection, sql, window, cx)
+                }
+                SidebarEvent::OpenIndex { connection, sql } => {
+                    let before = this.tabs.len();
+                    this.open_sql(connection, sql, window, cx);
+                    if let Some(tab) = this.tabs.get(before).cloned() {
+                        tab.update(cx, |t, cx| t.run_all(cx));
+                    }
+                }
+                SidebarEvent::Notice(notice) => ui::notice(window, cx, notice.clone()),
+                SidebarEvent::Disconnect(name) => this.disconnect(name, window, cx),
+                SidebarEvent::Duplicate(name) => this.duplicate_connection(name, window, cx),
+                SidebarEvent::ViewDefinition { connection, object } => {
+                    this.view_definition(connection, object.clone(), window, cx)
+                }
+                SidebarEvent::OpenKey {
+                    connection,
+                    db,
+                    key,
+                } => this.open_key(*connection, *db, key.clone(), window, cx),
+                SidebarEvent::OpenObject {
+                    connection,
+                    bucket,
+                    key,
+                } => this.open_object(*connection, bucket.clone(), key.clone(), window, cx),
+                SidebarEvent::DownloadObject { connection, key } => {
+                    this.download_object(connection, key.clone(), window, cx)
+                }
+                SidebarEvent::Definition {
+                    connection,
+                    object,
+                    result,
+                } => {
+                    let result = result.clone();
+                    this.definition_panel.update(cx, |p, cx| {
+                        p.show(connection, object, result, window, cx);
+                    });
+                }
+            },
+        ));
+        // Restored before `restore_tabs`, whose session save would otherwise drop it.
+        let collapsed: Vec<FolderPath> = self
+            .saved
+            .session(ws.dir())
+            .map(|x| x.collapsed.iter().filter_map(|p| p.parse().ok()).collect())
+            .unwrap_or_default();
+        let file_mode = self.file.is_some();
+        sidebar.update(cx, |s, cx| {
+            s.set_collapsed(collapsed, cx);
+            s.set_file_mode(file_mode, cx);
+        });
+        self._sidebar_notify = Some(cx.observe(&sidebar, |_, _, cx| cx.notify()));
+        let explorer = sidebar.downgrade();
+        self.sidebar = Some(sidebar);
+        let log = self.history_log.clone();
+        let open = self.history_open;
+        let panel = cx.new(|cx| {
+            let mut panel = HistoryPanel::new(log, Arc::clone(&ws), Some(explorer), window, cx);
+            panel.set_visible(open, cx);
+            panel
+        });
+        self._history_events =
+            Some(
+                cx.subscribe_in(&panel, window, |this, _, event, window, cx| match event {
+                    HistoryPanelEvent::Open { connection, sql } => {
+                        this.open_history(connection, sql, window, cx)
+                    }
+                    // Same path as the rail toggle, so the closed dock is saved alike.
+                    HistoryPanelEvent::Close => {
+                        if this.history_open {
+                            this.toggle_history(cx);
+                        }
+                    }
+                }),
+            );
+        self.history_panel = Some(panel);
+        // Recent entries name the real folder, so a link or `..` path adds no duplicate.
+        let real = ws.dir().to_path_buf();
+        self.seen = seen_text(&ws);
+        self.legacy_baseline = frozen.clone();
+        self.workspace = Some(ws);
+        self.watch_generation = self.watch_generation.wrapping_add(1);
+        self.error = None;
+        let Some(dir) = dir else {
+            self.migration = None;
+            self.restore_tabs(window, cx);
+            return;
+        };
+        self.start_watch(&real, window, cx);
+        self.team = team::session_for(&real, cx).map(|session| {
+            let redraw = cx.observe(&session, |_, _, cx| cx.notify());
+            // Settling a conflict writes the winning side; the sync made that change, so
+            // only the tabs reread it.
+            let settled =
+                cx.subscribe_in(&session, window, |this, _, _: &TeamEvent, window, cx| {
+                    this.reread_workspace_files(window, cx);
+                });
+            (session, [redraw, settled])
+        });
+        // Forgetting the folder next time is a small loss, so it never blocks opening.
+        self.update_saved(
+            move |s| {
+                s.remember_workspace(&real);
+                s.last_workspace = Some(dir.clone());
+                // Freezing here, on a write no restore skips, keeps the snapshot on
+                // disk even when the restore that follows saves nothing.
+                if let Some(kept) = s.sessions.iter_mut().find(|k| k.workspace == real) {
+                    kept.pin_epoch = PIN_EPOCH;
+                    kept.legacy_baseline = frozen.clone();
+                }
+            },
+            cx,
+        );
+        self.migration = self.start_legacy_pass(&opened, cx);
+        self.restore_tabs(window, cx);
+        // A rename made while this folder was not open moves its secrets now, unless
+        // the window is closing or the list is the one last installed.
+        if !self.closing
+            && let Some(p) = previous.filter(|p| Some(p) != self.seen.as_ref())
+            && let Some(old) = seen_workspace(&p, &opened)
+        {
+            self.carry_renamed_secrets(Arc::new(old), window, cx);
+        }
     }
 
     // Asks before reconnecting `tab` on the current workspace, since its session's open
@@ -3796,6 +3988,9 @@ impl Shell {
     /// Re-reads dbento.toml through the reload path; a file that cannot be used is reported in
     /// the workspace banner while the current workspace stays.
     pub fn reload_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refused_in_file(FILE_RELOAD_REFUSED, window, cx) {
+            return;
+        }
         self.workspace_files_changed(window, cx);
     }
 
@@ -3832,6 +4027,9 @@ impl Shell {
     /// Plans `edit` on the installed workspace, writes it and installs the result, carrying collapse
     /// through `folder_after`. Returns true when written or when there was nothing to write.
     pub fn apply_edit(&mut self, edit: Edit, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.refused_in_file(FILE_EDIT_REFUSED, window, cx) {
+            return false;
+        }
         let plan = match self.write_edit(&edit, window, cx) {
             Written::Failed => return false,
             Written::Unchanged => return true,
@@ -3917,6 +4115,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.refused_in_file(FILE_EDIT_REFUSED, window, cx) {
+            return;
+        }
         let Some(ws) = self.workspace.clone() else {
             return;
         };
@@ -3965,6 +4166,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.refused_in_file(FILE_EDIT_REFUSED, window, cx) {
+            return;
+        }
         if let WorkspaceItem::Connection(name) = item {
             return self.rename_connection(name, window, cx);
         }
@@ -4014,6 +4218,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.refused_in_file(FILE_EDIT_REFUSED, window, cx) {
+            return;
+        }
         let edit = match item {
             WorkspaceItem::Folder(path) => Edit::PutFolder {
                 path: path.clone(),
@@ -4043,6 +4250,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.refused_in_file(FILE_EDIT_REFUSED, window, cx) {
+            return;
+        }
         if let WorkspaceItem::Connection(name) = item {
             return self.ask_delete_connection(name.clone(), None, window, cx);
         }
@@ -4175,11 +4385,17 @@ impl Shell {
 
     /// Opens the connection dialog on a new Postgres connection.
     pub fn new_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refused_in_file(FILE_EDIT_REFUSED, window, cx) {
+            return;
+        }
         self.open_connection_form(FormStart::New, window, cx);
     }
 
     /// Opens the connection dialog on `name`'s keys as written; an unknown name does nothing.
     pub fn edit_connection(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refused_in_file(FILE_EDIT_REFUSED, window, cx) {
+            return;
+        }
         let spec = self
             .workspace
             .as_ref()
@@ -4197,6 +4413,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.refused_in_file(FILE_EDIT_REFUSED, window, cx) {
+            return;
+        }
         let Some(ws) = self.workspace.clone() else {
             return;
         };
@@ -4215,6 +4434,25 @@ impl Shell {
     /// then disconnects those tabs and catalogs; children share the parent's credentials. Close drops the staged edits and cancels the statements; the tabs
     /// stay open and reconnect on their next run.
     pub fn disconnect(&mut self, conn: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let ask = format!("Disconnect {conn}?");
+        let Some((title, detail)) = self.retire_question(conn, ask, "Disconnecting", cx) else {
+            return self.disconnect_now(conn, cx);
+        };
+        let conn = conn.to_owned();
+        self.ask_once(title, detail, "Keep", window, cx, move |shell, _, cx| {
+            shell.disconnect_now(&conn, cx)
+        });
+    }
+
+    // The question before `verb` retires `conn`'s sessions, as title and detail, when a tab on
+    // it holds staged edits or runs a statement; `plain` is the title without staged edits.
+    fn retire_question(
+        &self,
+        conn: &str,
+        plain: String,
+        verb: &str,
+        cx: &App,
+    ) -> Option<(String, String)> {
         let on_conn: Vec<&Entity<QueryTab>> = self
             .tabs
             .iter()
@@ -4223,57 +4461,171 @@ impl Shell {
         let staged: usize = on_conn.iter().map(|t| staged_count(t, cx)).sum();
         let running = running_titles(on_conn.into_iter(), cx);
         if staged == 0 && running.is_empty() {
-            return self.disconnect_now(conn, cx);
+            return None;
         }
         let (title, mut parts) = match staged {
-            0 => (format!("Disconnect {conn}?"), Vec::new()),
-            n => (
-                discard_title(n),
-                vec!["Disconnecting drops them.".to_owned()],
-            ),
+            0 => (plain, Vec::new()),
+            n => (discard_title(n), vec![format!("{verb} drops them.")]),
         };
-        parts.extend(running_detail("Disconnecting", &running));
-        let conn = conn.to_owned();
-        self.ask_once(
-            title,
-            parts.join(" "),
-            "Keep",
-            window,
-            cx,
-            move |shell, _, cx| shell.disconnect_now(&conn, cx),
-        );
+        parts.extend(running_detail(verb, &running));
+        Some((title, parts.join(" ")))
     }
 
     // Retires every runner on `conn` or its children and their catalog sessions, draining each
-    // closing like a closed tab's, then reverts staged edits: disconnecting ends a save in
-    // flight, so the revert takes.
+    // closing like a closed tab's.
     fn disconnect_now(&mut self, conn: &str, cx: &mut Context<Self>) {
+        for closing in self.retire_connection(conn, cx) {
+            self.keep_closing(closing, cx);
+        }
+    }
+
+    // Ends every runner on `conn` or its children and their catalog sessions, returning their
+    // closings for the caller to drain, then reverts staged edits: disconnecting ends a save
+    // in flight, so the revert takes.
+    fn retire_connection(
+        &mut self,
+        conn: &str,
+        cx: &mut Context<Self>,
+    ) -> Vec<BoxFuture<'static, ()>> {
         let models: Vec<_> = self
             .tabs
             .iter()
             .map(|t| t.read(cx).model().clone())
             .filter(|m| runs_on(&m.read(cx).spec().connection, conn))
             .collect();
+        let mut closings = Vec::new();
         for model in models {
             let closing = model.update(cx, |m, cx| {
                 let closing = m.disconnect(cx);
                 m.revert_edits(cx);
                 closing
             });
-            self.keep_closing(closing.wait(), cx);
+            closings.push(closing.wait().boxed());
         }
         if let Some(sidebar) = self.sidebar.clone() {
-            let closings = sidebar.update(cx, |s, cx| {
+            let catalogs = sidebar.update(cx, |s, cx| {
                 let closings = s.disconnect(conn);
                 cx.notify();
                 closings
             });
-            for closing in closings {
-                self.keep_closing(closing.wait(), cx);
-            }
+            closings.extend(catalogs.into_iter().map(|c| c.wait().boxed()));
         }
         self.sync_links(cx);
         cx.notify();
+        closings
+    }
+
+    // `retire_connection`, keeping each closing for a window close to wait on as well.
+    fn retire_awaited(
+        &mut self,
+        conn: &str,
+        cx: &mut Context<Self>,
+    ) -> Vec<Shared<BoxFuture<'static, ()>>> {
+        self.retire_connection(conn, cx)
+            .into_iter()
+            .map(|closing| {
+                let shared = closing.shared();
+                self.keep_closing(shared.clone(), cx);
+                shared
+            })
+            .collect()
+    }
+
+    /// Reopens a read-only file session read-write: asks first when a tab on it holds staged
+    /// edits or runs a statement, closes every session on the file, probes it for writing and
+    /// on success reconnects every tab writable and remembers the unlock. A refused probe
+    /// reconnects the tabs read-only and says why. Nothing while an unlock is already running.
+    pub fn unlock_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = self.file.as_ref().filter(|f| !f.writable) else {
+            return;
+        };
+        let Some(conn) = (self.workspace.as_ref())
+            .and_then(|ws| ws.connections().first())
+            .map(|c| c.name().to_owned())
+        else {
+            return;
+        };
+        if self.unlocking || self.closing {
+            return;
+        }
+        let ask = format!("Unlock {}?", display_name(&file.path));
+        let Some((title, detail)) = self.retire_question(&conn, ask, "Unlocking", cx) else {
+            return self.unlock_now(&conn, window, cx);
+        };
+        self.ask_once(
+            title,
+            detail,
+            "Keep",
+            window,
+            cx,
+            move |shell, window, cx| shell.unlock_now(&conn, window, cx),
+        );
+    }
+
+    // Retires the file's sessions and probes the file once every one has closed, so no lease
+    // of the read-only open is still held when the read-write open is tried.
+    fn unlock_now(&mut self, conn: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = self.file.clone().filter(|f| !f.writable) else {
+            return;
+        };
+        if self.unlocking || self.closing {
+            return;
+        }
+        self.unlocking = true;
+        let waits = self.retire_awaited(conn, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            join_all(waits).await;
+            let (path, kind) = (file.path.clone(), file.kind);
+            let probe = (cx.background_spawn(async move { probe_writable(&path, kind) })).await;
+            let _ = this.update_in(cx, |s, w, cx| s.finish_unlock(&file.path, probe, w, cx));
+        })
+        .detach();
+    }
+
+    // Installs the writable workspace once the probe passed, else keeps the read-only one;
+    // either way every tab reconnects, since a disconnected tab keeps its old workspace until
+    // it does. Nothing once the window is closing or another file has opened meanwhile.
+    fn finish_unlock(
+        &mut self,
+        path: &Path,
+        probe: Result<(), FileOpenError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.unlocking = false;
+        let Some(file) = self.file.clone() else {
+            return;
+        };
+        let Some(dir) = self.workspace.as_ref().map(|ws| ws.dir().to_path_buf()) else {
+            return;
+        };
+        if self.closing || file.path != path {
+            return;
+        }
+        match probe.and_then(|()| file_workspace(path, file.kind, false, dir)) {
+            Ok(ws) => {
+                self.install_workspace(ws, window, cx);
+                if let Some(f) = &mut self.file {
+                    f.writable = true;
+                }
+                self.reconnect_all_tabs(cx);
+                let path = path.to_owned();
+                self.update_saved(move |s| s.set_file_writable(&path, true), cx);
+            }
+            Err(e) => {
+                self.reconnect_all_tabs(cx);
+                let text = format!("Cannot unlock {}: {e}", display_name(path));
+                let kind = ui::NoticeKind::Warning;
+                ui::notice(window, cx, ui::Notice { text, kind });
+            }
+        }
+        cx.notify();
+    }
+
+    fn reconnect_all_tabs(&mut self, cx: &mut Context<Self>) {
+        for tab in self.tabs.clone() {
+            self.reconnect_tab(&tab, cx);
+        }
     }
 
     // One dialog at a time, and none while the window closes. The form lives as the dialog's
@@ -5405,6 +5757,43 @@ impl Shell {
         .detach();
     }
 
+    // Asks for one database file and opens it; cancelling the prompt changes nothing.
+    fn prompt_open_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let reply = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open file".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = reply.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update_in(cx, |shell, window, cx| shell.open_file(path, window, cx));
+        })
+        .detach();
+    }
+
+    // Drops a recent file from the welcome list with its remembered unlock and tab session,
+    // and its unsaved tab texts off the UI thread.
+    fn remove_recent_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let files = self.services.paths.files.clone();
+        let dir = file_session_dir(&files, &path);
+        self.update_saved(move |s| s.forget_file(&path, &files), cx);
+        self.refresh_recents();
+        let drafts = Drafts::new(self.services.paths.drafts.clone());
+        cx.background_spawn(async move {
+            for draft in drafts.load(&dir) {
+                let _ = drafts.remove(&draft.id);
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
     // The strip, Zed-style: the active tab sits on the editor surface and joins it, inactive
     // tabs sit on the chrome behind the hairline. Each tagged tab wears its connection's dot
     // and top line, and its close button shows on hover, always on the active tab.
@@ -5771,6 +6160,11 @@ impl Shell {
 
     // The status bar over the open tab's connection and model, when there is a tab.
     fn foot(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // A file session never has a team, so its badge takes the team chip's place.
+        let team = match self.team() {
+            Some(t) => Some(team_view::chip(&cx.entity(), t, cx)),
+            None => self.file_badge(cx),
+        };
         let tab = self.tab().map(|t| t.read(cx));
         // Without a tab the bar names the explorer's selected connection and its link.
         let idle = match (&tab, self.sidebar.as_ref().map(|s| s.read(cx))) {
@@ -5781,7 +6175,6 @@ impl Shell {
             _ => None,
         };
         let idle = idle.as_ref().map(|(n, l)| (n.as_str(), l));
-        let team = self.team().map(|t| team_view::chip(&cx.entity(), t, cx));
         status_bar(
             tab.map(|t| (t, t.model().read(cx))),
             idle,
@@ -5789,6 +6182,26 @@ impl Shell {
             team,
             cx,
         )
+    }
+
+    // A file session's mode for the status bar, with Unlock beside it while read-only.
+    fn file_badge(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let writable = self.file.as_ref()?.writable;
+        let text = if writable { "Writable" } else { "Read-only" };
+        let unlock = (!writable).then(|| {
+            ui::accessibility_id(Button::new("unlock-file"), "unlock-file")
+                .ghost()
+                .xsmall()
+                .label("Unlock")
+                .on_click(cx.listener(|s, _, w, cx| s.unlock_file(w, cx)))
+        });
+        let badge = div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(ui::chip("file-mode", text, cx))
+            .children(unlock);
+        Some(badge.into_any_element())
     }
 
     // The no-tab column: four start actions, each calling the same method as its key binding.
@@ -5889,6 +6302,86 @@ impl Shell {
             })
     }
 
+    // The welcome view's recent database files: a click opens one, a missing one stays
+    // listed and marked, and its remove button forgets it without opening it.
+    fn recent_files_section(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if self.recent_files.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let (muted, fg, hover, radius) = (
+            theme.muted_foreground,
+            theme.foreground,
+            theme.list_hover,
+            theme.radius,
+        );
+        let rows = self
+            .recent_files
+            .iter()
+            .enumerate()
+            .map(|(ix, (file, missing))| {
+                let label = SharedString::from(file.path.display().to_string());
+                let (open, gone) = (file.path.clone(), file.path.clone());
+                let mark = missing.then(|| {
+                    div()
+                        .id(("recent-file-missing", ix))
+                        .test_support()
+                        .flex_none()
+                        .pl(px(8.))
+                        .text_xs()
+                        .child("not found")
+                });
+                let remove = Button::new(("recent-file-remove", ix))
+                    .accessibility_label("Remove from recent files")
+                    .ghost()
+                    .xsmall()
+                    .icon(Icons::X)
+                    .tooltip("Remove from recent files")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.remove_recent_file(gone.clone(), cx);
+                    }));
+                div()
+                    .id(("recent-file", ix))
+                    .aria_label(label.clone())
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .w_full()
+                    .h(px(28.))
+                    .px(px(8.))
+                    .rounded(radius)
+                    .text_sm()
+                    .text_color(muted)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover).text_color(fg))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis_start()
+                            .child(label),
+                    )
+                    .children(mark)
+                    .child(remove)
+                    .when(*missing, |row| row.opacity(0.6))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_file(open.clone(), window, cx)
+                    }))
+            });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .mt(px(4.))
+                .child(ui::section_label("Recent files", cx).mb(px(4.)))
+                .children(rows),
+        )
+    }
+
     // The welcome column: the open button, the recent workspaces and an error slot.
     fn welcome(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -5966,7 +6459,14 @@ impl Shell {
                     .label("Open workspace")
                     .on_click(cx.listener(|this, _, window, cx| this.prompt_open(window, cx))),
             )
-            .children(recents);
+            .child(
+                Button::new("welcome-open-file")
+                    .w_full()
+                    .label("Open file…")
+                    .on_click(cx.listener(|this, _, window, cx| this.prompt_open_file(window, cx))),
+            )
+            .children(recents)
+            .children(self.recent_files_section(cx));
         // The error slot sits below the column and keeps its height when empty, so the column
         // stays tight and does not jump when an error appears.
         let slot = div()
@@ -6338,8 +6838,10 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let ws = self.workspace.as_ref()?;
-        let name = ws.dir().file_name().map_or_else(
-            || ws.dir().display().to_string(),
+        // In file mode the session dir is a hash, so the file names the session instead.
+        let shown = self.file.as_ref().map_or(ws.dir(), |f| f.path.as_path());
+        let name = shown.file_name().map_or_else(
+            || shown.display().to_string(),
             |n| n.to_string_lossy().into_owned(),
         );
         let others: Vec<(PathBuf, bool)> = (self.recent.iter())
@@ -6914,9 +7416,23 @@ fn tab_menu(menu: PopupMenu, weak: &WeakEntity<Shell>, cx: &mut App) -> PopupMen
         )
 }
 
+// A file's name as notices show it.
+fn display_name(path: &Path) -> String {
+    path.file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+}
+
 // How many edits `tab` has staged, its apply prompt's held ones included.
 fn staged_count(tab: &Entity<QueryTab>, cx: &App) -> usize {
     tab.read(cx).model().read(cx).edits().len()
+}
+
+// Each recent file with whether it is missing now, as when its drive is unmounted.
+fn recent_file_status(files: &[RecentFile]) -> Vec<(RecentFile, bool)> {
+    files
+        .iter()
+        .map(|f| (f.clone(), !f.path.is_file()))
+        .collect()
 }
 
 // The titles of the tabs whose statement would be cancelled: one executing (fetching past

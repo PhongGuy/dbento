@@ -3,6 +3,7 @@
 pub mod team;
 use dbento_app::app::{AppPaths, Services};
 use dbento_app::explorer::connection_id;
+use dbento_app::launch::Target;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, TestAppContext};
 use std::path::Path;
@@ -246,7 +247,13 @@ pub fn opened(cx: &mut TestAppContext, setup: &str, extra: &str, ix: usize) -> O
     init_tokio(cx);
     let (fx, files) = (fixture(setup, extra), tempfile::tempdir().unwrap());
     let (win, shell) = cx
-        .update(|cx| dbento_app::app::start(services(files.path()), Some(fx.dir.path().into()), cx))
+        .update(|cx| {
+            dbento_app::app::start(
+                services(files.path()),
+                Some(Target::Workspace(fx.dir.path().into())),
+                cx,
+            )
+        })
         .unwrap();
     present(cx, win, "connection-list");
     quiet_downloads(cx, &shell, files.path());
@@ -289,7 +296,13 @@ pub fn launched(cx: &mut TestAppContext, setup: &str, extra: &str) -> Opened {
     init_tokio(cx);
     let (fx, files) = (fixture(setup, extra), tempfile::tempdir().unwrap());
     let (win, shell) = cx
-        .update(|cx| dbento_app::app::start(services(files.path()), Some(fx.dir.path().into()), cx))
+        .update(|cx| {
+            dbento_app::app::start(
+                services(files.path()),
+                Some(Target::Workspace(fx.dir.path().into())),
+                cx,
+            )
+        })
         .unwrap();
     present(cx, win, "connection-list");
     quiet_downloads(cx, &shell, files.path());
@@ -373,7 +386,9 @@ pub fn started_custom(
     let mut services = services(files.path());
     adjust(&mut services);
     let (win, shell) = cx
-        .update(|cx| dbento_app::app::start(services, Some(dir.path().into()), cx))
+        .update(|cx| {
+            dbento_app::app::start(services, Some(Target::Workspace(dir.path().into())), cx)
+        })
         .unwrap();
     present(cx, win, "connection-list");
     quiet_downloads(cx, &shell, files.path());
@@ -936,4 +951,77 @@ pub fn pin_of(dir: &std::path::Path, name: &str) -> dbento_core::SecretPin {
     ws.declared(name)
         .unwrap_or_else(|| panic!("{name} is not declared in {}", dir.display()))
         .secret_pin()
+}
+
+/// The app opened on the welcome view, then on database file `path` as a file session.
+pub struct FileOpened {
+    pub files: tempfile::TempDir,
+    pub win: AnyWindowHandle,
+    pub shell: gpui_kit::Entity<dbento_app::shell::Shell>,
+}
+pub fn file_opened(cx: &mut TestAppContext, path: &Path) -> FileOpened {
+    file_opened_in(cx, tempfile::tempdir().unwrap(), path)
+}
+/// [`file_opened`] over the state folder `files`, which the test may have seeded.
+pub fn file_opened_in(
+    cx: &mut TestAppContext,
+    files: tempfile::TempDir,
+    path: &Path,
+) -> FileOpened {
+    init(cx);
+    init_tokio(cx);
+    let (win, shell) = cx
+        .update(|cx| dbento_app::app::start(services(files.path()), None, cx))
+        .unwrap();
+    let o = FileOpened { files, win, shell };
+    o.open(cx, path);
+    o
+}
+impl FileOpened {
+    pub fn open(&self, cx: &mut TestAppContext, path: &Path) {
+        let (shell, path) = (self.shell.clone(), path.to_path_buf());
+        cx.update_window(self.win, |_, w, cx| {
+            shell.update(cx, |s, cx| s.open_file(path, w, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+    pub fn paths(&self) -> AppPaths {
+        AppPaths::in_dir(self.files.path())
+    }
+    /// The state file as written so far.
+    pub fn saved(&self) -> dbento_app::app::SavedState {
+        dbento_app::persist::load_json(&self.paths().state).value
+    }
+    /// Opens a tab on connection `name` from its explorer row.
+    pub fn tab_on(&self, cx: &mut TestAppContext, name: &str) {
+        present(cx, self.win, "connection-list");
+        open_connection_row(cx, self.win, name);
+    }
+    pub fn run(&self, cx: &mut TestAppContext, sql: &str) {
+        let tab = self.shell.read_with(cx, |s, _| s.tab().unwrap().clone());
+        cx.update_window(self.win, |_, window, cx| {
+            tab.update(cx, |t, cx| t.set_sql(sql, window, cx))
+        })
+        .unwrap();
+        cx.update_window(self.win, |_, w, cx| w.click("run-all", cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+    pub fn idle(&self, cx: &mut TestAppContext) {
+        let m = self
+            .shell
+            .read_with(cx, |s, cx| s.tab().unwrap().read(cx).model().clone());
+        wait_real(cx, "the run", |cx| m.read_with(cx, |m, _| !m.running()));
+    }
+    pub fn close_workspace(&self, cx: &mut TestAppContext) {
+        let shell = self.shell.clone();
+        cx.update_window(self.win, |_, w, cx| {
+            shell.update(cx, |s, cx| s.close_workspace(w, cx))
+        })
+        .unwrap();
+        wait_real(cx, "the sessions to close", |cx| {
+            self.shell.read_with(cx, |s, _| s.pending_closings() == 0)
+        });
+    }
 }

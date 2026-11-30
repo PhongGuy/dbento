@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, bail};
 use dbento_app::app::{AppPaths, Services, start};
+use dbento_app::launch::Target;
 use dbento_app::persist::save_json;
 use dbento_app::settings::Settings;
 use dbento_app::ssh::SshContext;
@@ -34,7 +35,8 @@ pub const TEAM_TOKEN_VAR: &str = "DBENTO_TEST_TEAM_TOKEN";
 pub const SSH_HOME_VAR: &str = "DBENTO_TEST_SSH_HOME";
 
 /// Dbento's own startup, run inside the host against the launch's fresh data directory.
-/// The one optional launch argument is the workspace folder (see [`workspace_arg`]).
+/// The one optional launch argument is a database file (see [`file_arg`]) or the workspace
+/// folder (see [`workspace_arg`]).
 pub struct Dbento;
 
 impl PilotApp for Dbento {
@@ -65,7 +67,11 @@ impl PilotApp for Dbento {
             ssh: SshContext::new(ssh_env(&state, std::env::var_os(SSH_HOME_VAR)), Some(state)),
         };
         seed_appearance(&dir, std::env::var(THEME_VAR).ok().as_deref())?;
-        let workspace = workspace_arg(&launch.args)?;
+        // A file argument opens that file on its own; anything else is a workspace folder.
+        let target = match file_arg(&launch.args)? {
+            Some(file) => Some(Target::File(file)),
+            None => workspace_arg(&launch.args)?.map(Target::Workspace),
+        };
         // The updater keeps its state beside the app's; with no feed in the launch env a
         // debug build stays Disabled, so a scenario reaches the network only when it asks.
         updates::install(
@@ -77,7 +83,7 @@ impl PilotApp for Dbento {
             team_hooks(&dir, std::env::var(TEAM_TOKEN_VAR).ok().as_deref()),
             cx,
         );
-        start(services, workspace, cx)?;
+        start(services, target, cx)?;
         Ok(())
     }
 }
@@ -138,6 +144,20 @@ pub fn workspace_arg(args: &[String]) -> anyhow::Result<Option<PathBuf>> {
         bail!("workspace path `{arg}` is not a directory");
     }
     Ok(Some(path.to_path_buf()))
+}
+
+/// The database file named by the launch `args`: the one argument when it is an absolute
+/// regular file, else `None` (no argument, several, or a directory, left to [`workspace_arg`]).
+/// Errors: "path `<a>` must be absolute".
+pub fn file_arg(args: &[String]) -> anyhow::Result<Option<PathBuf>> {
+    let [arg] = args else {
+        return Ok(None);
+    };
+    let path = Path::new(arg);
+    if !path.is_absolute() {
+        bail!("path `{arg}` must be absolute");
+    }
+    Ok(path.is_file().then(|| path.to_path_buf()))
 }
 
 /// Writes a settings file holding the appearance `value` (`dark`, `light` or `system`) into

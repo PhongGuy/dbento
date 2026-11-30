@@ -3,6 +3,7 @@ use crate::support;
 
 use dbento_app::app::{AppPaths, Services, start};
 use dbento_app::connection_dialog::Field;
+use dbento_app::launch::Target;
 use dbento_core::{SecretKey, SecretStore};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
@@ -49,7 +50,7 @@ fn a_new_mysql_connection_tests_saves_and_keeps_its_password_in_the_keychain(
         ssh: dbento_app::ssh::SshContext::none(),
     };
     let (win, shell) = cx
-        .update(|cx| start(services, Some(dir.path().into()), cx))
+        .update(|cx| start(services, Some(Target::Workspace(dir.path().into())), cx))
         .unwrap();
     support::click_id(cx, win, "connection-new");
     support::wait_real(cx, "the dialog", |cx| {
