@@ -15,6 +15,8 @@ pub struct RestoredTab {
     pub draft: String,
     /// The saved query the tab edited, relative to the workspace.
     pub file: Option<PathBuf>,
+    /// The script outside the workspace the tab was bound to; None whenever `file` is Some.
+    pub outside_file: Option<PathBuf>,
     /// The draft's text, when the tab had one.
     pub sql: Option<String>,
     /// The tab's user-given name, from its draft.
@@ -29,7 +31,8 @@ pub struct RestoredTab {
 /// order, each with its draft's text; then every draft no session tab names, oldest first.
 /// A tab or draft whose connection is not in `connections` is left out. The session's
 /// active tab is activated when kept, else the first when any tab is restored, else None.
-/// An orphan keeps its draft's `file`, which the shell binds when it still reads.
+/// An orphan keeps its draft's `file`, which the shell binds when it still reads. An outside
+/// binding is kept only when no saved query is named, so the saved query wins.
 pub fn plan_restore(
     session: Option<&WorkspaceSession>,
     mut drafts: Vec<Draft>,
@@ -52,6 +55,7 @@ pub fn plan_restore(
             connection: tab.connection.clone(),
             draft: tab.draft.clone(),
             file: tab.file.clone(),
+            outside_file: tab.outside_file.clone().filter(|_| tab.file.is_none()),
             sql: draft.map(|d| d.sql.clone()),
             label: draft.and_then(|d| d.label.clone()),
             table: tab.table.clone(),
@@ -68,6 +72,7 @@ pub fn plan_restore(
             .map(|d| RestoredTab {
                 connection: d.connection,
                 draft: d.id,
+                outside_file: d.outside_file.filter(|_| d.file.is_none()),
                 file: d.file,
                 sql: Some(d.sql),
                 label: d.label,

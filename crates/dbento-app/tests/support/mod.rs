@@ -1025,3 +1025,50 @@ impl FileOpened {
         });
     }
 }
+
+/// The app on `fixture("", "")` whose state holds one `lite` tab bound to the outside script
+/// `script`: as session tab `d0` when `in_session`, and as draft `d0` holding `draft` when given.
+pub fn restored_outside(
+    cx: &mut TestAppContext,
+    script: &Path,
+    draft: Option<&str>,
+    in_session: bool,
+) -> Opened {
+    init(cx);
+    init_tokio(cx);
+    let (fx, files) = (fixture("", ""), tempfile::tempdir().unwrap());
+    let paths = AppPaths::in_dir(files.path());
+    let mut state = dbento_app::app::SavedState::default();
+    if in_session {
+        state.put_session(dbento_app::app::WorkspaceSession {
+            workspace: fx.ws.dir().to_path_buf(),
+            tabs: vec![dbento_app::app::TabState {
+                connection: "lite".into(),
+                draft: "d0".into(),
+                outside_file: Some(script.to_path_buf()),
+                ..Default::default()
+            }],
+            active: Some(0),
+            ..Default::default()
+        });
+    }
+    dbento_app::persist::save_json(&paths.state, &state).unwrap();
+    if let Some(sql) = draft {
+        let d = dbento_app::drafts::Draft::new("d0", fx.ws.dir(), "lite", None, sql)
+            .with_outside_file(Some(script));
+        dbento_app::drafts::Drafts::new(paths.drafts.clone())
+            .write(&d)
+            .unwrap();
+    }
+    let target = Some(Target::Workspace(fx.dir.path().into()));
+    let (win, shell) = cx
+        .update(|cx| dbento_app::app::start(services(files.path()), target, cx))
+        .unwrap();
+    present(cx, win, "connection-list");
+    Opened {
+        fx,
+        files,
+        win,
+        shell,
+    }
+}

@@ -164,6 +164,7 @@ mod objects;
 mod open;
 mod open_file;
 mod original_value;
+mod outside_files;
 mod overlays;
 mod palette;
 mod palette_catalog;

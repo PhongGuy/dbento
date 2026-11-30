@@ -1175,6 +1175,7 @@ impl Shell {
                     connection: model.spec().connection.clone(),
                     draft: tab.draft_id().unwrap_or_default().to_owned(),
                     file: tab.file().map(Path::to_path_buf),
+                    outside_file: tab.outside_file().map(Path::to_path_buf),
                     table: tab.origin().map(|rel| table_state(rel, model)),
                     number: tab.number(),
                 }
@@ -1718,7 +1719,8 @@ impl Shell {
     // Gives `tab` the next "Query N" when nothing else names it: no file, origin or number.
     fn number_untitled(&mut self, tab: &Entity<QueryTab>, cx: &mut Context<Self>) {
         let t = tab.read(cx);
-        if t.file().is_some() || t.origin().is_some() || t.number().is_some() {
+        let bound = t.file().is_some() || t.outside_file().is_some();
+        if bound || t.origin().is_some() || t.number().is_some() {
             return;
         }
         let n = self.next_query;
@@ -5674,6 +5676,12 @@ impl Shell {
                 let q = queries.iter().find(|q| q.path() == rel)?;
                 Some((ws.read_query(q).ok()?, rel))
             });
+            // An outside script stays bound whatever its read finds, so a missing or unreadable
+            // file shows its banner instead of the tab silently forgetting where it saves.
+            let outside = restored.outside_file.map(|path| {
+                let read = dbento_core::read_text_file(&path);
+                (path, read)
+            });
             tab.update(cx, |t, cx| {
                 if restored.label.is_some() {
                     t.set_label(restored.label, cx);
@@ -5685,6 +5693,24 @@ impl Shell {
                 if let Some((text, rel)) = file {
                     t.set_sql(&text, window, cx);
                     t.set_file(rel, text, cx);
+                }
+                let bound = bound || outside.is_some();
+                if let Some((path, read)) = outside {
+                    match read {
+                        Ok(Some(text)) => {
+                            t.set_sql(&text, window, cx);
+                            t.set_outside_file(path, Some(text), cx);
+                        }
+                        Ok(None) => {
+                            t.set_outside_file(path, None, cx);
+                            t.set_disk_banner(Some(DiskBanner::Deleted), cx);
+                        }
+                        Err(e) => {
+                            t.set_outside_file(path, None, cx);
+                            let reason = e.to_string();
+                            t.set_disk_banner(Some(DiskBanner::Unreadable { reason }), cx);
+                        }
+                    }
                 }
                 if let Some(table) = &restored.table {
                     restore_table(t, table, !bound && restored.sql.is_none(), window, cx);

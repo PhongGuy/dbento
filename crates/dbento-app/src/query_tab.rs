@@ -571,6 +571,15 @@ pub enum QueryTabEvent {
     DownloadObject(ObjectKey),
 }
 
+/// The file a query tab edits and saves to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileBinding {
+    /// A saved query, relative to the workspace.
+    Saved(PathBuf),
+    /// A script outside the workspace, canonical.
+    Outside(PathBuf),
+}
+
 /// One query tab over a connection.
 pub struct QueryTab {
     model: Entity<TabModel>,
@@ -594,8 +603,8 @@ pub struct QueryTab {
     discarding: Option<u64>,
     // The text this tab last matched on disk or was generated with; empty for a fresh tab.
     baseline: String,
-    // The saved query this tab edits, relative to the workspace; None until first saved.
-    file: Option<PathBuf>,
+    // The file this tab edits; None until first saved.
+    file: Option<FileBinding>,
     // The file's text when this tab last read or wrote it, so a save can see an outside change.
     disk: Option<String>,
     // What an outside change to the file asks of the user, and the banner they last kept, which
@@ -868,14 +877,41 @@ impl QueryTab {
 
     /// The saved query this tab edits, relative to the workspace.
     pub fn file(&self) -> Option<&Path> {
-        self.file.as_deref()
+        match &self.file {
+            Some(FileBinding::Saved(rel)) => Some(rel),
+            Some(FileBinding::Outside(_)) | None => None,
+        }
+    }
+
+    /// The script outside the workspace this tab edits, canonical.
+    pub fn outside_file(&self) -> Option<&Path> {
+        match &self.file {
+            Some(FileBinding::Outside(path)) => Some(path),
+            Some(FileBinding::Saved(_)) | None => None,
+        }
     }
 
     /// Ties the tab to the saved query `rel`, whose file now holds `disk`, and takes the
     /// current text as saved; any disk banner and its dismissal are cleared.
     pub fn set_file(&mut self, rel: PathBuf, disk: String, cx: &mut Context<Self>) {
-        self.file = Some(rel);
-        self.disk = Some(disk);
+        self.bind(FileBinding::Saved(rel), Some(disk), cx);
+    }
+
+    /// Binds the tab to the outside script `path`, whose disk text is `disk` (None: missing),
+    /// takes the current text as saved and clears any banner.
+    pub fn set_outside_file(
+        &mut self,
+        path: PathBuf,
+        disk: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.bind(FileBinding::Outside(path), disk, cx);
+    }
+
+    // Either binding replaces the other and starts from the file's text with no banner.
+    fn bind(&mut self, binding: FileBinding, disk: Option<String>, cx: &mut Context<Self>) {
+        self.file = Some(binding);
+        self.disk = disk;
         self.clear_disk_banner();
         self.mark_saved(cx);
         cx.notify();
@@ -929,17 +965,17 @@ impl QueryTab {
     /// Moves the tab's file from under folder `from` to under `to`; false, and nothing
     /// changes, when the file is not under `from`.
     pub fn rebase_file(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) -> bool {
-        let Some(rest) = self.file.as_deref().and_then(|f| f.strip_prefix(from).ok()) else {
+        let Some(rest) = self.file().and_then(|f| f.strip_prefix(from).ok()) else {
             return false;
         };
-        self.file = Some(to.join(rest));
+        self.file = Some(FileBinding::Saved(to.join(rest)));
         self.schedule_draft(cx);
         cx.notify();
         true
     }
 
-    /// Unties the tab from its saved query, which another tab now owns: it keeps its text as
-    /// an edited tab with an empty baseline, and its draft follows.
+    /// Unties the tab from its saved query or outside script, which another tab now owns: it
+    /// keeps its text as an edited tab with an empty baseline, and its draft follows.
     pub fn unbind_file(&mut self, cx: &mut Context<Self>) {
         self.file = None;
         self.disk = None;
@@ -1015,17 +1051,19 @@ impl QueryTab {
             slot.id(),
             spec.workspace.dir(),
             &spec.connection,
-            self.file.as_deref(),
+            self.file(),
             &self.sql(cx),
         )
-        .with_label(self.label.as_deref());
+        .with_label(self.label.as_deref())
+        .with_outside_file(self.outside_file());
         Some(Box::new(slot.write_later(draft)))
     }
 
     /// The tab strip's name for this tab: the file name when file-backed, else its label,
     /// else "schema.name" for a table tab, else "Query N".
     pub fn title(&self) -> String {
-        if let Some(f) = self.file.as_deref().and_then(Path::file_name) {
+        let path = self.file().or_else(|| self.outside_file());
+        if let Some(f) = path.and_then(Path::file_name) {
             return f.to_string_lossy().into_owned();
         }
         if let Some(label) = &self.label {
