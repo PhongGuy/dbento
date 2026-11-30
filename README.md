@@ -317,6 +317,14 @@ dbento-app ~/my-databases
 
 The workspace name in the title bar opens a menu of recent workspaces, Open workspace and Close workspace (Ctrl+K Ctrl+O and Ctrl+K F), so you can switch without restarting the app.
 
+You can also open a single SQLite or DuckDB file without a workspace:
+
+```sh
+dbento-app ~/Downloads/chinook.sqlite
+```
+
+Dbento reads the file's header, so the extension does not matter. The file opens read-only, enforced by the database engine, and the status bar says **Read-only**. Click **Unlock** there to write to it. The unlock is remembered in the app's recent files list, which the welcome view shows next to **Open file…**. Remove a file from that list to forget its unlock. Dbento writes nothing of its own next to the file; tabs and drafts live in the app's state folder. A file opened this way has no `dbento.toml`, so the AI client (`dbento mcp`) never sees it, and its connection cannot be edited or its queries saved.
+
 ### Connect an AI client
 
 Register `dbento mcp` as a stdio MCP server in your AI client. Most clients take a JSON entry like this one:
