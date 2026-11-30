@@ -35,6 +35,7 @@ pub fn statement_ranges(engine: Engine, sql: &str) -> Vec<Range<usize>> {
         Engine::Redis => crate::redis::lex::statement_ranges(sql),
         Engine::Dynamodb => crate::dynamo::lex::statement_ranges(sql),
         Engine::S3 => crate::s3::lex::statement_ranges(sql),
+        Engine::Libsql => statement_ranges(Engine::Sqlite, sql),
     }
 }
 
@@ -51,7 +52,8 @@ pub fn statement_count(engine: Engine, sql: &str) -> usize {
         | Engine::Mongodb
         | Engine::Redis
         | Engine::Dynamodb
-        | Engine::S3 => statement_ranges(engine, sql).len(),
+        | Engine::S3
+        | Engine::Libsql => statement_ranges(engine, sql).len(),
     }
 }
 
@@ -68,7 +70,8 @@ pub fn result_ranges(engine: Engine, sql: &str) -> Vec<Range<usize>> {
         | Engine::Mongodb
         | Engine::Redis
         | Engine::Dynamodb
-        | Engine::S3 => statement_ranges(engine, sql),
+        | Engine::S3
+        | Engine::Libsql => statement_ranges(engine, sql),
     }
 }
 

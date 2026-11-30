@@ -58,10 +58,10 @@ fn tab_from_the_name_lands_on_the_engine_row_and_the_arrows_pick(cx: &mut TestAp
         Some(true),
         "Tab skips the engine row"
     );
-    assert_eq!(chosen(cx, o.win, "conn-engine", 10), 0);
+    assert_eq!(chosen(cx, o.win, "conn-engine", 11), 0);
     press(cx, o.win, "right");
     assert_eq!(
-        chosen(cx, o.win, "conn-engine", 10),
+        chosen(cx, o.win, "conn-engine", 11),
         1,
         "Right picks SQLite"
     );
@@ -70,10 +70,10 @@ fn tab_from_the_name_lands_on_the_engine_row_and_the_arrows_pick(cx: &mut TestAp
         "the SQLite form shows"
     );
     press(cx, o.win, "right");
-    assert_eq!(chosen(cx, o.win, "conn-engine", 10), 2, "Right picks MySQL");
+    assert_eq!(chosen(cx, o.win, "conn-engine", 11), 2, "Right picks MySQL");
     press(cx, o.win, "right");
     assert_eq!(
-        chosen(cx, o.win, "conn-engine", 10),
+        chosen(cx, o.win, "conn-engine", 11),
         3,
         "Right picks DuckDB"
     );
@@ -83,7 +83,7 @@ fn tab_from_the_name_lands_on_the_engine_row_and_the_arrows_pick(cx: &mut TestAp
     );
     press(cx, o.win, "right");
     assert_eq!(
-        chosen(cx, o.win, "conn-engine", 10),
+        chosen(cx, o.win, "conn-engine", 11),
         4,
         "Right picks SQL Server"
     );
@@ -93,7 +93,7 @@ fn tab_from_the_name_lands_on_the_engine_row_and_the_arrows_pick(cx: &mut TestAp
     );
     press(cx, o.win, "right");
     assert_eq!(
-        chosen(cx, o.win, "conn-engine", 10),
+        chosen(cx, o.win, "conn-engine", 11),
         5,
         "Right picks SurrealDB"
     );
@@ -103,7 +103,7 @@ fn tab_from_the_name_lands_on_the_engine_row_and_the_arrows_pick(cx: &mut TestAp
     );
     press(cx, o.win, "right");
     assert_eq!(
-        chosen(cx, o.win, "conn-engine", 10),
+        chosen(cx, o.win, "conn-engine", 11),
         6,
         "Right picks MongoDB"
     );
@@ -112,14 +112,14 @@ fn tab_from_the_name_lands_on_the_engine_row_and_the_arrows_pick(cx: &mut TestAp
         "the MongoDB form shows"
     );
     press(cx, o.win, "right");
-    assert_eq!(chosen(cx, o.win, "conn-engine", 10), 7, "Right picks Redis");
+    assert_eq!(chosen(cx, o.win, "conn-engine", 11), 7, "Right picks Redis");
     assert!(
         support::present(cx, o.win, "conn-database") && !support::present(cx, o.win, "conn-uri"),
         "the Redis form shows"
     );
     press(cx, o.win, "right");
     assert_eq!(
-        chosen(cx, o.win, "conn-engine", 10),
+        chosen(cx, o.win, "conn-engine", 11),
         8,
         "Right picks DynamoDB"
     );
@@ -128,28 +128,38 @@ fn tab_from_the_name_lands_on_the_engine_row_and_the_arrows_pick(cx: &mut TestAp
         "the DynamoDB form shows"
     );
     press(cx, o.win, "right");
-    assert_eq!(chosen(cx, o.win, "conn-engine", 10), 9, "Right picks S3");
+    assert_eq!(chosen(cx, o.win, "conn-engine", 11), 9, "Right picks S3");
     assert!(
         support::present(cx, o.win, "conn-buckets"),
         "the S3 form shows"
     );
     press(cx, o.win, "right");
     assert_eq!(
-        chosen(cx, o.win, "conn-engine", 10),
-        9,
+        chosen(cx, o.win, "conn-engine", 11),
+        10,
+        "Right picks libSQL"
+    );
+    assert!(
+        support::present(cx, o.win, "conn-url"),
+        "the libSQL form shows"
+    );
+    press(cx, o.win, "right");
+    assert_eq!(
+        chosen(cx, o.win, "conn-engine", 11),
+        10,
         "Right stops at the end"
     );
-    for want in [8, 7, 6, 5, 4, 3, 2, 1, 0] {
+    for want in [9, 8, 7, 6, 5, 4, 3, 2, 1, 0] {
         press(cx, o.win, "left");
         assert_eq!(
-            chosen(cx, o.win, "conn-engine", 10),
+            chosen(cx, o.win, "conn-engine", 11),
             want,
             "Left steps back"
         );
     }
     press(cx, o.win, "left");
     assert_eq!(
-        chosen(cx, o.win, "conn-engine", 10),
+        chosen(cx, o.win, "conn-engine", 11),
         0,
         "Left stops at the start"
     );
@@ -192,38 +202,50 @@ fn up_and_down_move_the_engine_cards_by_a_row(cx: &mut TestAppContext) {
         Some(true),
         "a click focuses the grid"
     );
-    assert_eq!(chosen(cx, o.win, "conn-engine", 10), 1);
+    assert_eq!(chosen(cx, o.win, "conn-engine", 11), 1);
     press(cx, o.win, "down");
     assert_eq!(
-        chosen(cx, o.win, "conn-engine", 10),
+        chosen(cx, o.win, "conn-engine", 11),
         4,
         "Down picks SQL Server"
     );
     press(cx, o.win, "down");
-    assert_eq!(chosen(cx, o.win, "conn-engine", 10), 7, "Down picks Redis");
+    assert_eq!(chosen(cx, o.win, "conn-engine", 11), 7, "Down picks Redis");
     press(cx, o.win, "down");
     assert_eq!(
-        chosen(cx, o.win, "conn-engine", 10),
-        7,
+        chosen(cx, o.win, "conn-engine", 11),
+        10,
+        "Down picks libSQL"
+    );
+    press(cx, o.win, "down");
+    assert_eq!(
+        chosen(cx, o.win, "conn-engine", 11),
+        10,
         "Down stays on the last row"
     );
     press(cx, o.win, "up");
     assert_eq!(
-        chosen(cx, o.win, "conn-engine", 10),
-        4,
+        chosen(cx, o.win, "conn-engine", 11),
+        7,
         "Up moves a row back"
     );
     press(cx, o.win, "right");
     assert_eq!(
-        chosen(cx, o.win, "conn-engine", 10),
-        5,
+        chosen(cx, o.win, "conn-engine", 11),
+        8,
         "Right steps one card"
     );
     press(cx, o.win, "up");
-    assert_eq!(chosen(cx, o.win, "conn-engine", 10), 2, "Up picks MySQL");
+    assert_eq!(
+        chosen(cx, o.win, "conn-engine", 11),
+        5,
+        "Up picks SurrealDB"
+    );
+    press(cx, o.win, "up");
+    assert_eq!(chosen(cx, o.win, "conn-engine", 11), 2, "Up picks MySQL");
     press(cx, o.win, "up");
     assert_eq!(
-        chosen(cx, o.win, "conn-engine", 10),
+        chosen(cx, o.win, "conn-engine", 11),
         2,
         "Up stays on the first row"
     );

@@ -18,6 +18,8 @@ use crate::dynamo::{driver::DynamoSession, stream::DynamoCancel};
 use crate::explain::{ExplainMode, ExplainOutput, ExplainRequest};
 use crate::fkeys::{FkDirection, ForeignKey, pg_foreign_keys, sort_keys, sqlite_foreign_keys};
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
+#[cfg(feature = "libsql")]
+use crate::libsql::driver::{LibsqlCancel, LibsqlDriver};
 use crate::message::{GroupInfo, MessageError, MessagePage, MessageRead, Position, SourceRef};
 #[cfg(feature = "mongodb")]
 use crate::mongo::driver::{MongoCancel, MongoDriver};
@@ -70,7 +72,7 @@ pub struct SessionOptions {
     /// A test seam: the one nameserver a MongoDB `mongodb+srv` uri is resolved against.
     #[doc(hidden)]
     pub mongo_dns: Option<std::net::SocketAddr>,
-    /// A test seam: shorter bounds for a SurrealDB session.
+    /// A test seam: shorter bounds for a SurrealDB or libSQL session.
     #[doc(hidden)]
     pub bounds: TestBounds,
 }
@@ -453,7 +455,8 @@ pub enum ExecuteError {
     #[non_exhaustive]
     Database {
         /// SQLSTATE on Postgres, the extended result code in decimal on SQLite, the error
-        /// number in decimal on MySQL and SQL Server.
+        /// number in decimal on MySQL and SQL Server, Hrana's code name, such as
+        /// `SQLITE_CONSTRAINT`, on libsql.
         code: String,
         /// The server's SQLSTATE on MySQL; `None` on Postgres, SQLite and SQL Server.
         sqlstate: Option<String>,
@@ -524,6 +527,26 @@ pub enum ExecuteError {
         /// Why it ended.
         reason: String,
     },
+    /// The server's answer ended before the statement did; never a success or a truncation.
+    #[error("{}", incomplete_text(*began))]
+    IncompleteResult {
+        /// Rows handed over before the cut.
+        rows_delivered: u64,
+        /// Whether the statement had started: its columns arrived.
+        began: bool,
+    },
+}
+
+/// The text of `IncompleteResult`: a cut before the columns points at the path to the server, one
+/// after them at the server itself.
+fn incomplete_text(began: bool) -> &'static str {
+    if began {
+        "the server ended the result part way; one known cause is TEXT that is not valid UTF-8 \
+         (CAST(col AS BLOB) shows it)"
+    } else {
+        "the server ended the statement before it started (a proxy, the network or a server \
+         refusal)"
+    }
 }
 
 impl ExecuteError {
@@ -569,6 +592,10 @@ impl ExecuteError {
                 "{self}; the connection was closed, since the server may still be running the \
                  command, and the session ended"
             ),
+            (
+                ExecuteError::Cancelled | ExecuteError::Timeout | ExecuteError::StoppedAtDrainCap,
+                Engine::Libsql,
+            ) => format!("{self}; {LIBSQL_DROP_TAIL}"),
             // Attention ends the batch; what it already ran stays unless a transaction undoes it.
             (ExecuteError::Cancelled | ExecuteError::Timeout, Engine::Mssql) => format!(
                 "{self}; statements of the batch that already finished may have kept what \
@@ -603,6 +630,13 @@ impl ExecuteError {
     }
 }
 
+/// What a stopped libSQL statement did to the session: true of both the drop exception and the rest.
+const LIBSQL_DROP_TAIL: &str = "the request was dropped, which stops the statement on the server; \
+     a read outside a transaction, or a statement stopped before it was sent, keeps the session; \
+     anything else ended it: an open transaction \
+     is rolled back, while statements that already finished outside a transaction keep their \
+     changes";
+
 /// How long settling may spend on a truncated, dropped or abandoned result.
 pub(crate) const DRAIN_CAP: Duration = Duration::from_secs(10);
 
@@ -632,8 +666,8 @@ pub(crate) struct ConnectParams<'a> {
     /// See [`SessionOptions::trusted_sql`]. Only DuckDB reads it.
     #[cfg(feature = "duckdb")]
     pub(crate) trusted_sql: bool,
-    /// See [`SessionOptions::bounds`]. Only SurrealDB reads it.
-    #[cfg(feature = "surrealdb")]
+    /// See [`SessionOptions::bounds`]. Only SurrealDB and libSQL read it.
+    #[cfg(any(feature = "surrealdb", feature = "libsql"))]
     pub(crate) bounds: TestBounds,
     /// The workspace folder, which relative certificate paths in a MongoDB `uri` resolve from.
     #[cfg_attr(not(feature = "mongodb"), allow(dead_code))] // only MongoDB reads it
@@ -716,6 +750,8 @@ enum SessionInner {
     Dynamodb(DynamoSession),
     #[cfg(feature = "s3")]
     S3(S3Session),
+    #[cfg(feature = "libsql")]
+    Libsql(LibsqlDriver),
 }
 
 enum ScriptInner {
@@ -736,6 +772,8 @@ enum ScriptInner {
     Dynamodb(Box<<DynamoSession as Driver>::Script>),
     #[cfg(feature = "s3")]
     S3(Box<<S3Session as Driver>::Script>),
+    #[cfg(feature = "libsql")]
+    Libsql(Box<<LibsqlDriver as Driver>::Script>),
 }
 
 enum StreamInner {
@@ -756,6 +794,8 @@ enum StreamInner {
     Dynamodb(Box<<DynamoSession as Driver>::Stream>),
     #[cfg(feature = "s3")]
     S3(Box<<S3Session as Driver>::Stream>),
+    #[cfg(feature = "libsql")]
+    Libsql(Box<<LibsqlDriver as Driver>::Stream>),
 }
 
 /// Opens a session on `conn`. `secret` is the resolved password, if the engine needs one.
@@ -781,7 +821,7 @@ pub async fn connect(
         timeout,
         #[cfg(feature = "duckdb")]
         trusted_sql: opts.trusted_sql,
-        #[cfg(feature = "surrealdb")]
+        #[cfg(any(feature = "surrealdb", feature = "libsql"))]
         bounds: opts.bounds,
         ws_dir: ws.dir(),
         #[cfg(feature = "mongodb")]
@@ -945,6 +985,20 @@ pub async fn connect(
         Engine::S3 => Err(ConnectError::Unsupported {
             reason: "S3 is not available in this build".to_owned(),
         }),
+        #[cfg(feature = "libsql")]
+        Engine::Libsql => {
+            let d = Box::pin(LibsqlDriver::connect(params)).await?;
+            let level = d.read_only_level(read_only);
+            Ok(Session {
+                inner: SessionInner::Libsql(d),
+                read_only: level,
+                ssh: None,
+            })
+        }
+        #[cfg(not(feature = "libsql"))]
+        Engine::Libsql => Err(ConnectError::Unsupported {
+            reason: "libSQL is not available in this build".to_owned(),
+        }),
     }?;
     session.ssh = ssh;
     Ok(session)
@@ -982,7 +1036,8 @@ pub fn read_only_residual(engine: Engine) -> Option<&'static str> {
         | Engine::Mysql
         | Engine::Mssql
         | Engine::Duckdb
-        | Engine::Mongodb => None,
+        | Engine::Mongodb
+        | Engine::Libsql => None,
     }
 }
 
@@ -1015,6 +1070,8 @@ impl Session {
             SessionInner::Dynamodb(_) => Engine::Dynamodb,
             #[cfg(feature = "s3")]
             SessionInner::S3(_) => Engine::S3,
+            #[cfg(feature = "libsql")]
+            SessionInner::Libsql(_) => Engine::Libsql,
         }
     }
 
@@ -1029,7 +1086,7 @@ impl Session {
     }
 
     /// The server this session talks to (MySQL, MariaDB, SQL Server, MongoDB, SurrealDB and Redis);
-    /// `None` on SQLite and DuckDB and, for now, on Postgres.
+    /// `None` on SQLite, DuckDB, S3 and libSQL and, for now, on Postgres.
     pub fn server(&self) -> Option<ServerInfo> {
         match &self.inner {
             SessionInner::Mysql(d) => Some(d.server()),
@@ -1047,6 +1104,8 @@ impl Session {
             SessionInner::Dynamodb(d) => Some(d.server()),
             #[cfg(feature = "s3")]
             SessionInner::S3(_) => None,
+            #[cfg(feature = "libsql")]
+            SessionInner::Libsql(_) => None,
         }
     }
 
@@ -1091,6 +1150,8 @@ impl Session {
             SessionInner::Dynamodb(_) => false,
             #[cfg(feature = "s3")]
             SessionInner::S3(_) => false,
+            #[cfg(feature = "libsql")]
+            SessionInner::Libsql(_) => false,
         }
     }
 
@@ -1119,6 +1180,8 @@ impl Session {
             SessionInner::Dynamodb(_) => None,
             #[cfg(feature = "s3")]
             SessionInner::S3(_) => None,
+            #[cfg(feature = "libsql")]
+            SessionInner::Libsql(_) => None,
         }
     }
 
@@ -1146,6 +1209,8 @@ impl Session {
             SessionInner::Dynamodb(d) => ScriptInner::Dynamodb(Box::new(d.start_script(sql))),
             #[cfg(feature = "s3")]
             SessionInner::S3(d) => ScriptInner::S3(Box::new(d.start_script(sql))),
+            #[cfg(feature = "libsql")]
+            SessionInner::Libsql(d) => ScriptInner::Libsql(Box::new(d.start_script(sql))),
         };
         Script {
             inner,
@@ -1172,6 +1237,8 @@ impl Session {
             SessionInner::Dynamodb(d) => d.cancel_handle(),
             #[cfg(feature = "s3")]
             SessionInner::S3(d) => d.cancel_handle(),
+            #[cfg(feature = "libsql")]
+            SessionInner::Libsql(d) => d.cancel_handle(),
         }
     }
 
@@ -1200,13 +1267,17 @@ impl Session {
             SessionInner::Dynamodb(d) => d.settle().await,
             #[cfg(feature = "s3")]
             SessionInner::S3(d) => d.settle().await,
+            // Pinned on the heap: draining an owed cursor is several times any other engine's
+            // settle, and inline it would set the size of every engine's.
+            #[cfg(feature = "libsql")]
+            SessionInner::Libsql(d) => Box::pin(d.settle()).await,
         }
     }
 
     /// Resolves once the session's connection has ended (the server closed it or the network
     /// dropped); never resolves on SQLite or DuckDB, whose sessions cannot end on their own,
     /// nor on MySQL, SQL Server or MongoDB, whose dropped connection surfaces at the next call.
-    /// Redis resolves once a call has ended the session. Cancel-safe.
+    /// Redis and libSQL resolve once a call has ended the session. Cancel-safe.
     pub async fn closed(&self) {
         match &self.inner {
             SessionInner::Sqlite(_) | SessionInner::Mysql(_) | SessionInner::Mssql(_) => {
@@ -1225,6 +1296,8 @@ impl Session {
             SessionInner::Dynamodb(_) => std::future::pending().await,
             #[cfg(feature = "s3")]
             SessionInner::S3(_) => std::future::pending().await,
+            #[cfg(feature = "libsql")]
+            SessionInner::Libsql(d) => d.closed().await,
         }
     }
 
@@ -1247,6 +1320,8 @@ impl Session {
             SessionInner::Dynamodb(d) => d.schemas().await,
             #[cfg(feature = "s3")]
             SessionInner::S3(d) => Box::pin(d.schemas()).await,
+            #[cfg(feature = "libsql")]
+            SessionInner::Libsql(d) => Box::pin(d.schemas()).await,
         }
     }
 
@@ -1273,6 +1348,8 @@ impl Session {
             SessionInner::Dynamodb(_) => Err(unsupported()),
             #[cfg(feature = "s3")]
             SessionInner::S3(_) => Err(unsupported()),
+            #[cfg(feature = "libsql")]
+            SessionInner::Libsql(_) => Err(unsupported()),
         }
     }
 
@@ -1295,6 +1372,8 @@ impl Session {
             SessionInner::Dynamodb(d) => Box::pin(d.relations(schema)).await,
             #[cfg(feature = "s3")]
             SessionInner::S3(d) => Box::pin(d.relations(schema)).await,
+            #[cfg(feature = "libsql")]
+            SessionInner::Libsql(d) => Box::pin(d.relations(schema)).await,
         }
     }
 
@@ -1317,6 +1396,8 @@ impl Session {
             SessionInner::Dynamodb(d) => Box::pin(d.columns(rel)).await,
             #[cfg(feature = "s3")]
             SessionInner::S3(d) => Box::pin(d.columns(rel)).await,
+            #[cfg(feature = "libsql")]
+            SessionInner::Libsql(d) => Box::pin(d.columns(rel)).await,
         }
     }
 
@@ -1348,6 +1429,8 @@ impl Session {
             SessionInner::Dynamodb(d) => Box::pin(d.key_columns(rel)).await,
             #[cfg(feature = "s3")]
             SessionInner::S3(_) => unsupported,
+            #[cfg(feature = "libsql")]
+            SessionInner::Libsql(_) => unsupported,
         }
     }
 
@@ -1383,6 +1466,10 @@ impl Session {
             }),
             #[cfg(feature = "s3")]
             SessionInner::S3(_) => Err(IntrospectError::Unsupported {
+                what: "edit targets",
+            }),
+            #[cfg(feature = "libsql")]
+            SessionInner::Libsql(_) => Err(IntrospectError::Unsupported {
                 what: "edit targets",
             }),
         }
@@ -1432,6 +1519,12 @@ impl Session {
                     what: "foreign keys",
                 });
             }
+            #[cfg(feature = "libsql")]
+            SessionInner::Libsql(_) => {
+                return Err(IntrospectError::Unsupported {
+                    what: "foreign keys",
+                });
+            }
         };
         sort_keys(&mut keys);
         Ok(keys)
@@ -1460,6 +1553,8 @@ impl Session {
             SessionInner::Dynamodb(d) => Box::pin(d.relation_objects(rel)).await,
             #[cfg(feature = "s3")]
             SessionInner::S3(_) => Err(IntrospectError::Unsupported { what: S3_NO_TABLES }),
+            #[cfg(feature = "libsql")]
+            SessionInner::Libsql(_) => Ok(RelationObjects::new(Vec::new(), Vec::new(), Vec::new())),
         }
     }
 
@@ -1485,6 +1580,8 @@ impl Session {
             SessionInner::Dynamodb(_) => Ok(SchemaObjects::new(Vec::new(), Vec::new(), false)),
             #[cfg(feature = "s3")]
             SessionInner::S3(_) => Ok(SchemaObjects::new(Vec::new(), Vec::new(), false)),
+            #[cfg(feature = "libsql")]
+            SessionInner::Libsql(_) => Ok(SchemaObjects::new(Vec::new(), Vec::new(), false)),
         }
     }
 
@@ -1515,6 +1612,10 @@ impl Session {
             }),
             #[cfg(feature = "s3")]
             SessionInner::S3(_) => Err(DefinitionError::Unsupported {
+                what: object.label(),
+            }),
+            #[cfg(feature = "libsql")]
+            SessionInner::Libsql(_) => Err(DefinitionError::Unsupported {
                 what: object.label(),
             }),
         }
@@ -1681,6 +1782,8 @@ impl Session {
             SessionInner::Dynamodb(_) => Ok(vec![None; columns.len()]),
             #[cfg(feature = "s3")]
             SessionInner::S3(_) => Ok(vec![None; columns.len()]),
+            #[cfg(feature = "libsql")]
+            SessionInner::Libsql(_) => Ok(vec![None; columns.len()]),
         }
     }
 
@@ -1700,11 +1803,16 @@ impl Session {
         request: &ExplainRequest,
     ) -> Result<PendingExplain<'_>, ExecuteError> {
         let (sql, form) = self.explain_form(request)?;
-        // SQLite only plans, and its worker settles before each request it runs.
+        // SQLite only plans, and its worker settles before each request it runs; libSQL
+        // settles an owed cursor here, since its explain may ride the held baton.
         if let SessionInner::Postgres(d) = &self.inner {
             d.prepare_explain().await?;
         } else if let SessionInner::Mysql(d) = &mut self.inner {
             d.prepare_explain().await?;
+        }
+        #[cfg(feature = "libsql")]
+        if let SessionInner::Libsql(d) = &mut self.inner {
+            Box::pin(d.prepare_explain()).await?;
         }
         Ok(PendingExplain {
             session: self,
@@ -1738,6 +1846,8 @@ impl Session {
         let (sql, form) = match (&self.inner, request.engine) {
             (SessionInner::Postgres(_), Engine::Postgres)
             | (SessionInner::Sqlite(_), Engine::Sqlite) => (request.sql.clone(), request.mode),
+            #[cfg(feature = "libsql")]
+            (SessionInner::Libsql(_), Engine::Libsql) => (request.sql.clone(), request.mode),
             (SessionInner::Mysql(d), Engine::Mysql) => {
                 let t = request.statement.trim();
                 if request.sql == format!("EXPLAIN FORMAT=JSON {t}") {
@@ -1791,6 +1901,8 @@ impl Session {
             SessionInner::Dynamodb(_) => Err(bound_unsupported()),
             #[cfg(feature = "s3")]
             SessionInner::S3(_) => Err(bound_unsupported()),
+            #[cfg(feature = "libsql")]
+            SessionInner::Libsql(_) => Err(bound_unsupported()),
         }
     }
 
@@ -1827,6 +1939,8 @@ impl Session {
             SessionInner::Dynamodb(_) => Err(bound_unsupported()),
             #[cfg(feature = "s3")]
             SessionInner::S3(_) => Err(bound_unsupported()),
+            #[cfg(feature = "libsql")]
+            SessionInner::Libsql(_) => Err(bound_unsupported()),
         }
     }
 
@@ -1850,6 +1964,8 @@ impl Session {
             SessionInner::Dynamodb(_) => Ok(Vec::new()),
             #[cfg(feature = "s3")]
             SessionInner::S3(_) => Ok(Vec::new()),
+            #[cfg(feature = "libsql")]
+            SessionInner::Libsql(_) => Ok(Vec::new()),
         }
     }
 
@@ -1877,6 +1993,8 @@ impl Session {
             SessionInner::Dynamodb(d) => d.close().await,
             #[cfg(feature = "s3")]
             SessionInner::S3(d) => d.close().await,
+            #[cfg(feature = "libsql")]
+            SessionInner::Libsql(d) => Box::pin(d.close()).await,
         }
     }
 }
@@ -1908,6 +2026,10 @@ impl Script<'_> {
             ScriptInner::Dynamodb(s) => DynamoSession::prepare_next(s).await?,
             #[cfg(feature = "s3")]
             ScriptInner::S3(s) => S3Session::prepare_next(s).await?,
+            // Pinned on the heap, like its execute: the describe request would otherwise set the
+            // size of every engine's `next`.
+            #[cfg(feature = "libsql")]
+            ScriptInner::Libsql(s) => Box::pin(LibsqlDriver::prepare_next(s)).await?,
         };
         Some(prepared.map(|prepared| Pending {
             script: &mut self.inner,
@@ -1953,6 +2075,8 @@ impl<'a> Pending<'a> {
             ScriptInner::Dynamodb(s) => DynamoSession::is_last(s).await,
             #[cfg(feature = "s3")]
             ScriptInner::S3(s) => S3Session::is_last(s).await,
+            #[cfg(feature = "libsql")]
+            ScriptInner::Libsql(s) => LibsqlDriver::is_last(s).await,
         }
     }
 
@@ -2008,6 +2132,11 @@ impl<'a> Pending<'a> {
                 let (columns, stream) = Box::pin(S3Session::execute(s, limits)).await?;
                 (columns, StreamInner::S3(Box::new(stream)))
             }
+            #[cfg(feature = "libsql")]
+            ScriptInner::Libsql(s) => {
+                let (columns, stream) = Box::pin(LibsqlDriver::execute(s, limits)).await?;
+                (columns, StreamInner::Libsql(Box::new(stream)))
+            }
         };
         Ok(ResultStream {
             _script: self.script,
@@ -2062,6 +2191,8 @@ impl ResultStream<'_> {
             StreamInner::Dynamodb(s) => Box::pin(DynamoSession::next_event(s)).await,
             #[cfg(feature = "s3")]
             StreamInner::S3(s) => Box::pin(S3Session::next_event(s)).await,
+            #[cfg(feature = "libsql")]
+            StreamInner::Libsql(s) => Box::pin(LibsqlDriver::next_event(s)).await,
         };
         let item = match item {
             Ok(i) => i,
@@ -2113,6 +2244,8 @@ impl ResultStream<'_> {
             StreamInner::Dynamodb(s) => DynamoSession::extend(s, more)?,
             #[cfg(feature = "s3")]
             StreamInner::S3(s) => S3Session::extend(s, more)?,
+            #[cfg(feature = "libsql")]
+            StreamInner::Libsql(s) => LibsqlDriver::extend(s, more)?,
         }
         self.outcome = None;
         Ok(())
@@ -2157,6 +2290,11 @@ impl PendingExplain<'_> {
             }
             (SessionInner::Sqlite(d), _) => {
                 let rows = d.explain(&sql).await?;
+                Ok(ExplainOutput::from_sqlite(&rows))
+            }
+            #[cfg(feature = "libsql")]
+            (SessionInner::Libsql(d), _) => {
+                let rows = Box::pin(d.explain(&sql)).await?;
                 Ok(ExplainOutput::from_sqlite(&rows))
             }
             (SessionInner::Mysql(d), form) => {
@@ -2204,6 +2342,8 @@ enum CancelInner {
     Dynamodb(Arc<DynamoCancel>),
     #[cfg(feature = "s3")]
     S3(Arc<AwsCancel>),
+    #[cfg(feature = "libsql")]
+    Libsql(Arc<LibsqlCancel>),
 }
 
 impl CancelHandle {
@@ -2273,6 +2413,13 @@ impl CancelHandle {
         }
     }
 
+    #[cfg(feature = "libsql")]
+    pub(crate) fn libsql(cancel: Arc<LibsqlCancel>) -> Self {
+        CancelHandle {
+            inner: CancelInner::Libsql(cancel),
+        }
+    }
+
     /// Best effort; never blocks. A Postgres cancel runs on the runtime that opened the
     /// session, so once that runtime has shut down this does nothing.
     pub fn cancel(&self) {
@@ -2293,6 +2440,8 @@ impl CancelHandle {
             CancelInner::Dynamodb(c) => c.cancel(),
             #[cfg(feature = "s3")]
             CancelInner::S3(c) => c.cancel(),
+            #[cfg(feature = "libsql")]
+            CancelInner::Libsql(c) => c.cancel(),
         }
     }
 }
@@ -2425,6 +2574,26 @@ mod tests {
     fn dynamodb_says_a_timed_out_write_may_have_been_applied() {
         let text = ExecuteError::Timeout.message_for(Engine::Dynamodb);
         assert!(text.contains("may have been applied"), "{text}");
+    }
+
+    #[test]
+    fn libsql_says_a_dropped_request_stops_the_statement_and_when_the_session_ends() {
+        for e in [
+            ExecuteError::Cancelled,
+            ExecuteError::Timeout,
+            ExecuteError::StoppedAtDrainCap,
+        ] {
+            let m = e.message_for(Engine::Libsql);
+            assert!(m.starts_with(&e.to_string()), "{m}");
+            assert!(m.contains("stops the statement on the server"), "{m}");
+            assert!(
+                m.contains(
+                    "a read outside a transaction, or a statement stopped before it was sent, keeps the session"
+                ),
+                "{m}"
+            );
+            assert!(m.contains("an open transaction is rolled back"), "{m}");
+        }
     }
 
     #[test]

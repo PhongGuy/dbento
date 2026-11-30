@@ -2441,6 +2441,7 @@ pub fn engine_icon(engine: Engine) -> IconName {
         Engine::Redis => Icons::Zap,
         Engine::Dynamodb => Icons::Shapes,
         Engine::S3 => Icons::Archive,
+        Engine::Libsql => Icons::Cloud,
     }
 }
 
@@ -2478,6 +2479,7 @@ pub fn engine_title(c: &ConnectionConfig) -> &'static str {
         (_, Engine::Redis) => "Redis",
         (_, Engine::Dynamodb) => "DynamoDB",
         (_, Engine::S3) => "S3",
+        (_, Engine::Libsql) => "libSQL",
     }
 }
 

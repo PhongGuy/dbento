@@ -14,6 +14,7 @@ mod duration;
 mod folder;
 mod jump;
 mod kinds;
+mod libsql_url;
 mod mongo_uri;
 mod secret_key;
 mod secret_pin;

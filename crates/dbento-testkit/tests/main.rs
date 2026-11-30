@@ -9,6 +9,7 @@
 
 mod dynamo_harness;
 mod harness;
+mod libsql_harness;
 mod mongo_harness;
 mod mssql_harness;
 mod mysql_sweep;

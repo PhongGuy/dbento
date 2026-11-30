@@ -19,7 +19,7 @@ pub fn explainable_statements(engine: Engine) -> &'static [&'static str] {
         Engine::Postgres => &[
             "SELECT", "WITH", "VALUES", "TABLE", "INSERT", "UPDATE", "DELETE", "MERGE",
         ],
-        Engine::Sqlite => &[
+        Engine::Sqlite | Engine::Libsql => &[
             "SELECT", "WITH", "VALUES", "INSERT", "UPDATE", "DELETE", "REPLACE",
         ],
         // MariaDB shares this list: its flavour is only known once connected.
@@ -117,7 +117,7 @@ pub fn explain_request(
     // confirms reads keeps it. SQLite has no ANALYZE form. Both fall back to the plan and say so.
     let mysql_class = (engine == Engine::Mysql && asked).then(|| mysql_classification(inner));
     let (mode, analyze_unavailable) = match engine {
-        Engine::Sqlite => (ExplainMode::Plan, asked),
+        Engine::Sqlite | Engine::Libsql => (ExplainMode::Plan, asked),
         Engine::Postgres => (mode, false),
         Engine::Mysql => match &mysql_class {
             Some(c) if c.writes == Writes::No => (ExplainMode::Analyze, false),
@@ -133,7 +133,7 @@ pub fn explain_request(
         Engine::S3 => return Err(ExplainError::UnsupportedEngine),
     };
     let prefix = match engine {
-        Engine::Sqlite => "EXPLAIN QUERY PLAN",
+        Engine::Sqlite | Engine::Libsql => "EXPLAIN QUERY PLAN",
         Engine::Postgres => match mode {
             ExplainMode::Plan => "EXPLAIN (FORMAT JSON)",
             ExplainMode::Analyze => "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)",
@@ -160,6 +160,7 @@ pub fn explain_request(
         }
         Engine::Mysql => mysql_class,
         Engine::Sqlite
+        | Engine::Libsql
         | Engine::Mssql
         | Engine::Duckdb
         | Engine::Mongodb
@@ -183,7 +184,7 @@ pub fn explain_request(
 pub fn explain_text(engine: Engine, statement: &str) -> Result<String, ExplainError> {
     let inner = check(engine, statement)?;
     let prefix = match engine {
-        Engine::Sqlite => "EXPLAIN QUERY PLAN",
+        Engine::Sqlite | Engine::Libsql => "EXPLAIN QUERY PLAN",
         Engine::Postgres | Engine::Mysql => "EXPLAIN",
         Engine::Mssql => return Err(ExplainError::UnsupportedEngine),
         Engine::Duckdb => return Err(ExplainError::UnsupportedEngine),

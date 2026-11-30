@@ -235,7 +235,7 @@ fn a_changed_uri_is_a_different_session() {
 fn a_file_that_does_not_parse_never_prints_its_own_text() {
     let uri = "mongodb://app:hunter2@h/shop";
     for (line, at) in [
-        (format!("url = \"{uri}\"\n"), "line 4"),
+        (format!("connection_string = \"{uri}\"\n"), "line 4"),
         (format!("uri = \"{uri}\n"), "line 4"),
         (format!("{uri}\n"), "line 4"),
         (format!("port = \"{uri}\"\n"), "line 4"),
@@ -249,6 +249,26 @@ fn a_file_that_does_not_parse_never_prints_its_own_text() {
             }
             other => panic!("{line}: {:?}", other.err()),
         }
+    }
+}
+
+// `url` belongs to libsql, so a mongodb connection naming it is refused by name, not by parse.
+#[test]
+fn a_libsql_url_on_mongodb_is_refused_without_its_secret() {
+    let line = "url = \"mongodb://app:hunter2@h/shop\"\n";
+    match ws_with(&format!("{HEAD}{line}")).1 {
+        Err(e @ OpenError::Invalid { .. }) => {
+            let (shown, debug) = (e.to_string(), format!("{e:?}"));
+            assert!(
+                shown.contains("is a libsql key, not valid for mongodb"),
+                "{shown}"
+            );
+            assert!(
+                !shown.contains("hunter2") && !debug.contains("hunter2"),
+                "{debug}"
+            );
+        }
+        other => panic!("{:?}", other.err()),
     }
 }
 

@@ -63,6 +63,8 @@ pub struct ConnectionSpec {
     pub virtual_hosted: Option<bool>,
     /// `buckets` (S3).
     pub buckets: Option<Vec<String>>,
+    /// `url` (libsql).
+    pub url: Option<String>,
 }
 
 /// A connection's `[connections.<name>.ssh]` keys as written; `None` means the key is absent.
@@ -129,6 +131,7 @@ impl ConnectionSpec {
             ssh: None,
             virtual_hosted: None,
             buckets: None,
+            url: None,
         }
     }
 }

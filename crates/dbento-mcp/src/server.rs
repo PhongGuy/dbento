@@ -97,7 +97,8 @@ struct ConnectionList {
 struct ConnectionInfo {
     name: String,
     /// `"sqlite"`, `"postgres"`, `"mysql"` (MySQL and MariaDB), `"mssql"`, `"duckdb"`,
-    /// `"mongodb"`, `"surrealdb"`, `"redis"` (Redis and Valkey), `"dynamodb"` or `"s3"`.
+    /// `"mongodb"`, `"surrealdb"`, `"redis"` (Redis and Valkey), `"dynamodb"`, `"s3"` or
+    /// `"libsql"` (libSQL and Turso).
     engine: &'static str,
     /// The query language: `"SQL"`, `"MongoDB shell"`, `"SurrealQL"`, `"Redis commands"`,
     /// `"PartiQL"` or `"S3 commands"`.
@@ -393,8 +394,8 @@ impl DbentoServer {
 impl DbentoServer {
     #[tool(
         description = "List the workspace's connections: name, engine (sqlite, postgres, \
-                       mysql, mssql, duckdb, mongodb, surrealdb, redis, dynamodb or s3; mysql also covers \
-                       MariaDB, redis also Valkey), its query `language`, whether it is \
+                       mysql, mssql, duckdb, mongodb, surrealdb, redis, dynamodb, s3 or libsql; mysql \
+                       also covers MariaDB, redis also Valkey, libsql also Turso), its query `language`, whether it is \
                        read-only, how far its read-only \
                        session goes (`read_only_enforcement`, `session`), whether it is tagged \
                        production, its folder, its `parent` on a child connection \

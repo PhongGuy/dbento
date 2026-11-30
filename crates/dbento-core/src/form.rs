@@ -141,6 +141,7 @@ pub fn connection_form(engine: Engine) -> ConnectionForm {
         Engine::Redis => redis_form(),
         Engine::Dynamodb => dynamodb_form(),
         Engine::S3 => s3_form(),
+        Engine::Libsql => libsql_form(),
     }
 }
 
@@ -230,6 +231,48 @@ fn mongodb_form() -> ConnectionForm {
             ),
         ],
         read_only_help: Some(MONGODB_READ_ONLY_HELP),
+    }
+}
+
+const LIBSQL_READ_ONLY_HELP: &str = "Read-only follows the token. With a read-only token \
+     (turso db tokens create --read-only) the server refuses writes; with any other token \
+     read-only is best effort: Dbento refuses ATTACH, DETACH, PRAGMA and every statement the \
+     server describes as a write.";
+
+/// libSQL takes one `url`; its auth token is the connection's secret, kept out of the URL.
+/// The CA is a plain path, since libSQL has no `tls` mode key.
+fn libsql_form() -> ConnectionForm {
+    let mut url = field(
+        "url",
+        "URL",
+        FieldKind::Uri,
+        "libsql://<database>-<org>.turso.io",
+        true,
+    );
+    url.help = Some("No token here; it goes in the keychain.");
+    ConnectionForm {
+        sections: vec![
+            section("Connection", vec![url]),
+            section(
+                "Secret",
+                vec![field("secret", "Auth token", FieldKind::Secret, "", false)],
+            ),
+            section(
+                "TLS",
+                vec![help(
+                    field(
+                        "tls_ca",
+                        "CA cert",
+                        FieldKind::Path,
+                        "e.g. certs/ca.pem",
+                        false,
+                    ),
+                    "An extra root certificate, for a self-hosted sqld behind a private CA. \
+                     Turso Cloud needs none.",
+                )],
+            ),
+        ],
+        read_only_help: Some(LIBSQL_READ_ONLY_HELP),
     }
 }
 

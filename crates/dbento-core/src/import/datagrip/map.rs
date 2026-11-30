@@ -96,6 +96,7 @@ pub(crate) fn map_source(
         Engine::Redis => Err(SkipReason::UnsupportedDriver("redis".to_owned())),
         Engine::Dynamodb => Err(SkipReason::UnsupportedDriver("dynamodb".to_owned())),
         Engine::S3 => Err(SkipReason::UnsupportedDriver("s3".to_owned())),
+        Engine::Libsql => Err(SkipReason::UnsupportedDriver("libsql".to_owned())),
     }
 }
 

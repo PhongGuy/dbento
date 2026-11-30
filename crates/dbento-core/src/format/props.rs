@@ -231,6 +231,7 @@ fn engines(engine: Engine, sql: &str) -> Vec<String> {
                 .collect()
         }
         Sqlite
+        | Engine::Libsql
         | Engine::Mssql
         | Engine::Duckdb
         | Engine::Mongodb

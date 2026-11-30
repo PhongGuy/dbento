@@ -169,6 +169,8 @@ mod aws;
 #[cfg(feature = "duckdb")]
 mod duckdb;
 mod dynamo;
+#[cfg(feature = "libsql")]
+mod libsql;
 mod s3;
 pub use s3::names::{display_key, is_hidden_char, suggested_file_name};
 pub use s3::{

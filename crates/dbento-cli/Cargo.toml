@@ -17,7 +17,7 @@ name = "dbento"
 path = "src/main.rs"
 
 [features]
-default = ["duckdb", "mongodb", "surrealdb", "redis", "dynamodb", "s3", "team"]
+default = ["duckdb", "mongodb", "surrealdb", "redis", "dynamodb", "s3", "libsql", "team"]
 # Forwarded so a default edge to core cannot switch DuckDB on through feature unification.
 duckdb = ["dbento-core/duckdb", "dbento-mcp/duckdb"]
 # Forwarded so a default edge to core cannot switch MongoDB on through feature unification.
@@ -30,6 +30,8 @@ redis = ["dbento-core/redis", "dbento-mcp/redis"]
 dynamodb = ["dbento-core/dynamodb", "dbento-mcp/dynamodb"]
 # Forwarded so a default edge to core cannot switch S3 on through feature unification.
 s3 = ["dbento-core/s3", "dbento-mcp/s3"]
+# Forwarded so a default edge to core cannot switch libSQL on through feature unification.
+libsql = ["dbento-core/libsql", "dbento-mcp/libsql"]
 # `dbento team`: sync a workspace folder with a Potluck team server.
 team = ["dbento-core/team", "dbento-core/watch"]
 
@@ -57,7 +59,7 @@ minisign.workspace = true
 base64.workspace = true
 sha2.workspace = true
 # Not forwarded from [features]: `cargo install` drops dev-dependencies, so a feature naming one fails.
-dbento-testkit = { path = "../dbento-testkit", features = ["duckdb", "mongodb", "redis", "dynamodb", "s3"] }
+dbento-testkit = { path = "../dbento-testkit", features = ["duckdb", "mongodb", "redis", "dynamodb", "s3", "libsql"] }
 
 [[test]]
 name = "integration"
