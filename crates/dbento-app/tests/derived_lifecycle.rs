@@ -6,6 +6,7 @@ use crate::support::{
 };
 use dbento_app::app::{AppPaths, SavedState, TabState, WorkspaceSession, start};
 use dbento_app::explorer::connection_id;
+use dbento_app::launch::Target;
 use dbento_app::persist::save_json;
 use dbento_app::query_tab::ConnState;
 use dbento_app::shell::runs_on;
@@ -59,7 +60,13 @@ fn a_child_tab_comes_back_after_a_restart(cx: &mut TestAppContext) {
     });
     save_json(&AppPaths::in_dir(files.path()).state, &state).unwrap();
     let (_win, shell) = cx
-        .update(|cx| start(services(files.path()), Some(dir.path().into()), cx))
+        .update(|cx| {
+            start(
+                services(files.path()),
+                Some(Target::Workspace(dir.path().into())),
+                cx,
+            )
+        })
         .unwrap();
     wait_real(cx, "the restored tab", |cx| {
         shell.read_with(cx, |sh, _| !sh.tabs().is_empty())

@@ -3,6 +3,7 @@
 pub mod team;
 use dbento_app::app::{AppPaths, Services};
 use dbento_app::explorer::connection_id;
+use dbento_app::launch::Target;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, TestAppContext};
 use std::path::Path;
@@ -246,7 +247,13 @@ pub fn opened(cx: &mut TestAppContext, setup: &str, extra: &str, ix: usize) -> O
     init_tokio(cx);
     let (fx, files) = (fixture(setup, extra), tempfile::tempdir().unwrap());
     let (win, shell) = cx
-        .update(|cx| dbento_app::app::start(services(files.path()), Some(fx.dir.path().into()), cx))
+        .update(|cx| {
+            dbento_app::app::start(
+                services(files.path()),
+                Some(Target::Workspace(fx.dir.path().into())),
+                cx,
+            )
+        })
         .unwrap();
     present(cx, win, "connection-list");
     quiet_downloads(cx, &shell, files.path());
@@ -289,7 +296,13 @@ pub fn launched(cx: &mut TestAppContext, setup: &str, extra: &str) -> Opened {
     init_tokio(cx);
     let (fx, files) = (fixture(setup, extra), tempfile::tempdir().unwrap());
     let (win, shell) = cx
-        .update(|cx| dbento_app::app::start(services(files.path()), Some(fx.dir.path().into()), cx))
+        .update(|cx| {
+            dbento_app::app::start(
+                services(files.path()),
+                Some(Target::Workspace(fx.dir.path().into())),
+                cx,
+            )
+        })
         .unwrap();
     present(cx, win, "connection-list");
     quiet_downloads(cx, &shell, files.path());
@@ -373,7 +386,9 @@ pub fn started_custom(
     let mut services = services(files.path());
     adjust(&mut services);
     let (win, shell) = cx
-        .update(|cx| dbento_app::app::start(services, Some(dir.path().into()), cx))
+        .update(|cx| {
+            dbento_app::app::start(services, Some(Target::Workspace(dir.path().into())), cx)
+        })
         .unwrap();
     present(cx, win, "connection-list");
     quiet_downloads(cx, &shell, files.path());

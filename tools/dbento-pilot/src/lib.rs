@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, bail};
 use dbento_app::app::{AppPaths, Services, start};
+use dbento_app::launch::Target;
 use dbento_app::persist::save_json;
 use dbento_app::settings::Settings;
 use dbento_app::ssh::SshContext;
@@ -77,7 +78,7 @@ impl PilotApp for Dbento {
             team_hooks(&dir, std::env::var(TEAM_TOKEN_VAR).ok().as_deref()),
             cx,
         );
-        start(services, workspace, cx)?;
+        start(services, workspace.map(Target::Workspace), cx)?;
         Ok(())
     }
 }

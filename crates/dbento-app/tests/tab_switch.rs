@@ -3,6 +3,7 @@ use crate::support;
 use crate::support::{Opened, opened, present};
 use dbento_app::app::start;
 use dbento_app::drafts::DRAFT_DEBOUNCE;
+use dbento_app::launch::Target;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AppContext as _, ElementId, EntityId, Focusable as _, InputEvent as _, Modifiers,
@@ -193,7 +194,7 @@ fn the_new_order_survives_a_restart(cx: &mut TestAppContext) {
         .update(|cx| {
             start(
                 support::services(o.files.path()),
-                Some(o.fx.dir.path().into()),
+                Some(Target::Workspace(o.fx.dir.path().into())),
                 cx,
             )
         })

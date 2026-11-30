@@ -3,6 +3,7 @@
 use crate::support::{
     click_id, init, init_tokio, label_of, open_connection_row, present, services, wait_real,
 };
+use dbento_app::launch::Target;
 use dbento_app::link::{ConnectCause, fix_hint};
 use dbento_core::{ConnectError, SecretError};
 use gpui_kit::TestAppContext;
@@ -77,7 +78,7 @@ fn opened_env(
         (v == "DBENTO_SECRET_TEST_RETRY_PW" && flag.load(Ordering::SeqCst)).then(|| "pw".to_owned())
     });
     let (win, _shell) = cx
-        .update(|cx| dbento_app::app::start(svc, Some(dir.path().into()), cx))
+        .update(|cx| dbento_app::app::start(svc, Some(Target::Workspace(dir.path().into())), cx))
         .unwrap();
     present(cx, win, "connection-list");
     open_connection_row(cx, win, "envpg");

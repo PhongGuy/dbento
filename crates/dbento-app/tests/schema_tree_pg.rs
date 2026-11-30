@@ -3,6 +3,7 @@ use crate::support;
 use crate::support::{label_of, wait_real};
 use dbento_app::app::{AppPaths, Services, start};
 use dbento_app::explorer::part_id;
+use dbento_app::launch::Target;
 use dbento_app::schema_tree::RowKind;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, TestAppContext};
@@ -38,7 +39,7 @@ fn chinook_expands_and_opens_album(cx: &mut TestAppContext) {
         ssh: dbento_app::ssh::SshContext::none(),
     };
     let (win, shell) = cx
-        .update(|cx| start(services, Some(dir.path().into()), cx))
+        .update(|cx| start(services, Some(Target::Workspace(dir.path().into())), cx))
         .unwrap();
     assert!(support::present(cx, win, "schema-tree"));
     cx.update_window(win, |_, w, cx| {
@@ -105,7 +106,7 @@ fn a_postgres_schema_shows_types_routines_and_table_objects(cx: &mut TestAppCont
         ssh: dbento_app::ssh::SshContext::none(),
     };
     let (win, shell) = cx
-        .update(|cx| start(services, Some(dir.path().into()), cx))
+        .update(|cx| start(services, Some(Target::Workspace(dir.path().into())), cx))
         .unwrap();
     let click = |cx: &mut TestAppContext, id: gpui_kit::ElementId| {
         cx.update_window(win, |_, w, cx| w.click(id, cx)).unwrap();

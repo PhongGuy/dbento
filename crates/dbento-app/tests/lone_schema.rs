@@ -1,6 +1,7 @@
 //! A connection with a single schema opens straight to its tables, once.
 use crate::support::{click_id, label_of, launched, reload, rewrite, wait_real};
 use dbento_app::explorer::{connection_id, part_id};
+use dbento_app::launch::Target;
 use dbento_app::schema_tree::lone_schema;
 use dbento_core::SchemaInfo;
 use gpui_kit::test::TestWindowExt as _;
@@ -114,7 +115,9 @@ fn a_mysql_connection_opens_and_marks_its_configured_database(cx: &mut TestAppCo
         ssh: dbento_app::ssh::SshContext::none(),
     };
     let (win, _shell) = cx
-        .update(|cx| dbento_app::app::start(services, Some(dir.path().into()), cx))
+        .update(|cx| {
+            dbento_app::app::start(services, Some(Target::Workspace(dir.path().into())), cx)
+        })
         .unwrap();
     click_id(cx, win, part_id("connection-toggle", "my"));
     let schema = format!("my.{}", db.database());

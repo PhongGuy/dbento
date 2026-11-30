@@ -3,6 +3,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::support::{label_of, present, wait_real};
 use dbento_app::app::{AppPaths, start};
+use dbento_app::launch::Target;
 use dbento_core::{History, HistoryEntry, HistoryOutcome, HistorySource};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
@@ -36,7 +37,7 @@ fn mcp_rows_carry_an_mcp_tag_and_app_rows_do_not(cx: &mut TestAppContext) {
         .update(|cx| {
             start(
                 support::services(files.path()),
-                Some(fx.dir.path().into()),
+                Some(Target::Workspace(fx.dir.path().into())),
                 cx,
             )
         })

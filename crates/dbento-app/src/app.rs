@@ -14,6 +14,7 @@ use gpui_kit::{
 use serde::{Deserialize, Serialize};
 
 use crate::identity::{self, APP_ID};
+use crate::launch::Target;
 use crate::persist::load_json;
 use crate::settings_store;
 use crate::shell::Shell;
@@ -413,19 +414,23 @@ pub fn window_options_for(saved: Option<&WindowState>) -> WindowOptions {
     }
 }
 
-/// Opens the main window over `services`, on the workspace folder `dir` when given or
-/// else the last one opened, and on the welcome view without either. The caller has run
-/// `gpui_kit::init` and `theme::install`.
+/// Opens the main window over `services`, on `target` (a workspace folder or a database
+/// file) when given, else on the last workspace opened, and on the welcome view without
+/// either. The caller has run `gpui_kit::init` and `theme::install`.
 pub fn start(
     services: Services,
-    dir: Option<PathBuf>,
+    target: Option<Target>,
     cx: &mut App,
 ) -> gpui_kit::Result<(AnyWindowHandle, Entity<Shell>)> {
     let saved = load_json::<SavedState>(&services.paths.state);
     if let Some(message) = &saved.recovered {
         eprintln!("dbento: {message}");
     }
-    let dir = initial_workspace(dir, &saved.value);
+    // Only an empty command line falls back to the last workspace; a file never does.
+    let target = match target {
+        None => initial_workspace(None, &saved.value).map(Target::Workspace),
+        given @ Some(_) => given,
+    };
     // settings.json owns the appearance; an older state file's choice moves there at once,
     // since state.json no longer writes it back.
     let seeding = saved.value.appearance != Appearance::default()
@@ -465,7 +470,7 @@ pub fn start(
             Shell::new(
                 services,
                 saved.value,
-                dir,
+                target,
                 appearance,
                 history_open,
                 window,

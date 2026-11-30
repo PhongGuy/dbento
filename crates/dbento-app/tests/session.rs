@@ -3,6 +3,7 @@ use crate::support;
 use crate::support::{Opened, label_of, opened, present, wait_real};
 use dbento_app::app::{AppPaths, SavedState, start};
 use dbento_app::drafts::{DRAFT_DEBOUNCE, Draft, Drafts};
+use dbento_app::launch::Target;
 use dbento_app::persist::load_json;
 use dbento_app::shell::Shell;
 use gpui_kit::test::TestWindowExt as _;
@@ -34,7 +35,7 @@ fn restart(cx: &mut TestAppContext, o: &Opened) -> (AnyWindowHandle, Entity<Shel
         .update(|cx| {
             start(
                 support::services(o.files.path()),
-                Some(o.fx.dir.path().into()),
+                Some(Target::Workspace(o.fx.dir.path().into())),
                 cx,
             )
         })
@@ -199,7 +200,7 @@ fn a_draft_no_session_names_is_restored_as_an_extra_tab(cx: &mut TestAppContext)
         .update(|cx| {
             start(
                 support::services(files.path()),
-                Some(fx.dir.path().into()),
+                Some(Target::Workspace(fx.dir.path().into())),
                 cx,
             )
         })

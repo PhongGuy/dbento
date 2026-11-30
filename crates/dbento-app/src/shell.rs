@@ -74,6 +74,7 @@ use crate::keymap::{
     RecentTabBack, RecentTabForward, ReloadWorkspace, SaveQuery, ToggleHistory, ToggleRowInspector,
     chip_keys, keys_for,
 };
+use crate::launch::Target;
 use crate::link::LinkState;
 use crate::nav::{Hop, NavHistory};
 use crate::palette::{self, Mode, PaletteCommand, PaletteEvent, PaletteInit, TableRef};
@@ -575,13 +576,13 @@ pub struct Shell {
 
 impl Shell {
     /// A shell over `services` and the app state `saved` as read from its file, in the
-    /// `appearance` choice, opening the workspace folder `dir` when given, with the history
-    /// panel showing when `history_open`. Under System the theme follows later OS appearance
-    /// changes.
+    /// `appearance` choice, opening `target` (a workspace folder or a database file) when
+    /// given, with the history panel showing when `history_open`. Under System the theme
+    /// follows later OS appearance changes.
     pub fn new(
         services: Services,
         saved: SavedState,
-        dir: Option<PathBuf>,
+        target: Option<Target>,
         appearance: Appearance,
         history_open: bool,
         window: &mut Window,
@@ -705,7 +706,10 @@ impl Shell {
             saved,
             saving: false,
             recent_tables: Vec::new(),
-            requested: dir.clone(),
+            requested: match &target {
+                Some(Target::Workspace(dir)) => Some(dir.clone()),
+                Some(Target::File(_)) | None => None,
+            },
             workspace: None,
             file: None,
             seen: None,
@@ -772,8 +776,10 @@ impl Shell {
             this.update(cx, |shell, cx| shell.request_close(window, cx))
                 .unwrap_or(true)
         });
-        if let Some(dir) = dir {
-            shell.open_workspace(dir, window, cx);
+        match target {
+            Some(Target::Workspace(dir)) => shell.open_workspace(dir, window, cx),
+            Some(Target::File(path)) => shell.open_file(path, window, cx),
+            None => {}
         }
         shell
     }
@@ -1012,7 +1018,7 @@ impl Shell {
     }
 
     /// The workspace folder resolved at startup (the argument, else the saved one), whether
-    /// or not it opened.
+    /// or not it opened; `None` when the window started on a database file.
     pub fn requested(&self) -> Option<&Path> {
         self.requested.as_deref()
     }

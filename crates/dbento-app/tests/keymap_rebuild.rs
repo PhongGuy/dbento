@@ -3,6 +3,7 @@ use crate::support;
 use crate::support::{click_id, present};
 use dbento_app::app::start;
 use dbento_app::keymap::{self, OpenSettings};
+use dbento_app::launch::Target;
 use dbento_app::user_keymap::KeymapProblem;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, TestAppContext};
@@ -60,7 +61,7 @@ fn unbinding_the_settings_key_leaves_the_rail(cx: &mut TestAppContext) {
         .update(|cx| {
             start(
                 support::services(files.path()),
-                Some(fx.dir.path().into()),
+                Some(Target::Workspace(fx.dir.path().into())),
                 cx,
             )
         })

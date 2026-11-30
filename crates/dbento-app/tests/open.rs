@@ -1,5 +1,6 @@
 use crate::support;
 use dbento_app::app::{AppPaths, SavedState, initial_workspace, start};
+use dbento_app::launch::Target;
 use dbento_app::persist::{load_json, save_json};
 use gpui_kit::TestAppContext;
 use std::path::PathBuf;
@@ -12,7 +13,7 @@ fn an_argument_opens_that_workspace_and_is_remembered(cx: &mut TestAppContext) {
         .update(|cx| {
             start(
                 support::services(files.path()),
-                Some(fx.dir.path().into()),
+                Some(Target::Workspace(fx.dir.path().into())),
                 cx,
             )
         })
@@ -54,7 +55,7 @@ fn a_folder_without_dbento_toml_shows_the_error(cx: &mut TestAppContext) {
         .update(|cx| {
             start(
                 support::services(files.path()),
-                Some(empty.path().into()),
+                Some(Target::Workspace(empty.path().into())),
                 cx,
             )
         })
@@ -116,7 +117,7 @@ fn a_bad_argument_keeps_the_saved_workspace(cx: &mut TestAppContext) {
         .update(|cx| {
             start(
                 support::services(files.path()),
-                Some(empty.path().into()),
+                Some(Target::Workspace(empty.path().into())),
                 cx,
             )
         })
