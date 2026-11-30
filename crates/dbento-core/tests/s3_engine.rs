@@ -125,7 +125,7 @@ fn keys_of_other_engines_are_refused_with_a_reason() {
     let m = invalid("dbento = 1\n[connections.x]\nengine = \"oracle\"\n");
     assert_eq!(
         m,
-        "unknown engine `oracle`; use postgres, mysql, mssql, sqlite, duckdb, mongodb, surrealdb, redis, dynamodb or s3"
+        "unknown engine `oracle`; use postgres, mysql, mssql, sqlite, duckdb, mongodb, surrealdb, redis, dynamodb, s3 or libsql"
     );
 }
 

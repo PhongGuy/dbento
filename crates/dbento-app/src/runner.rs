@@ -705,7 +705,8 @@ pub fn database_label(engine: Engine, name: &str) -> String {
         | Engine::Mongodb
         | Engine::Redis
         | Engine::Dynamodb
-        | Engine::S3 => "db",
+        | Engine::S3
+        | Engine::Libsql => "db",
     };
     format!("{kind}: {name}")
 }

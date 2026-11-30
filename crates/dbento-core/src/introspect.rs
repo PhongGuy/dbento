@@ -237,11 +237,11 @@ pub enum IntrospectError {
 
 /// The schema an unqualified name resolves to: `public`, `main`, `dbo`, a MySQL, MongoDB or
 /// SurrealDB connection's `database` (None when it names none), `db<index>` on Redis, or the
-/// DynamoDB region (None when it comes from the environment). S3 has none.
+/// DynamoDB region (None when it comes from the environment). S3 has none; libSQL is `main`.
 pub fn default_schema(engine: Engine, conn: &ConnectionConfig) -> Option<String> {
     match engine {
         Engine::Postgres => Some("public".to_owned()),
-        Engine::Sqlite => Some("main".to_owned()),
+        Engine::Sqlite | Engine::Libsql => Some("main".to_owned()),
         Engine::Mysql => conn.database().map(str::to_owned),
         // Assumed, not the login's own default schema: resolve that before row edits turn on.
         Engine::Mssql => Some("dbo".to_owned()),
@@ -271,7 +271,7 @@ pub(crate) fn capped(mut items: Vec<Relation>) -> RelationList {
 pub fn quote_ident(engine: Engine, ident: &str) -> String {
     let bare = match engine {
         Engine::Postgres => pg_bare(ident),
-        Engine::Sqlite => sqlite_bare(ident),
+        Engine::Sqlite | Engine::Libsql => sqlite_bare(ident),
         Engine::Mysql => return format!("`{}`", ident.replace('`', "``")),
         Engine::Mssql => return format!("[{}]", ident.replace(']', "]]")),
         Engine::Duckdb => pg_bare(ident) && DUCKDB_EXTRA_KEYWORDS.binary_search(&ident).is_err(),

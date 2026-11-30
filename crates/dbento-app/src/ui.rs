@@ -94,6 +94,7 @@ impl Icons {
     pub const Shapes: IconName = IconName::Shapes;
     pub const SquareFunction: IconName = IconName::SquareFunction;
     pub const Archive: IconName = IconName::Archive;
+    pub const Cloud: IconName = IconName::Cloud;
 
     /// Every const above; the registry test loads each one through [`AppAssets`].
     pub const ALL: &'static [IconName] = &[
@@ -160,6 +161,7 @@ impl Icons {
         Self::Shapes,
         Self::SquareFunction,
         Self::Archive,
+        Self::Cloud,
     ];
 }
 
@@ -171,6 +173,7 @@ mod extra {
         FileCode, FastForward, Save, Rows3, CircleStop, SunMoon, FolderPlus, FolderSync,
         Pencil, Trash, WandSparkles, Funnel, Link, CopyPlus, RotateCcw, Download, Key, Hash,
         ShieldCheck, Zap, Shapes, SquareFunction, ListTree, Archive,
+        Cloud,
     ]);
 }
 /// The names in [`Icons`] that the kit's default bundle lacks; only these are embedded.

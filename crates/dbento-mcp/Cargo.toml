@@ -13,7 +13,7 @@ workspace = true
 # #[non_exhaustive] enum, so named variants would still end in a wildcard.
 
 [features]
-default = ["duckdb", "mongodb", "surrealdb", "redis", "dynamodb", "s3"]
+default = ["duckdb", "mongodb", "surrealdb", "redis", "dynamodb", "s3", "libsql"]
 # Forwarded so a default edge to core cannot switch DuckDB on through feature unification.
 duckdb = ["dbento-core/duckdb", "dbento-testkit/duckdb"]
 # Forwarded so a default edge to core cannot switch MongoDB on through feature unification.
@@ -26,6 +26,8 @@ redis = ["dbento-core/redis", "dbento-testkit/redis"]
 dynamodb = ["dbento-core/dynamodb", "dbento-testkit/dynamodb"]
 # Forwarded so a default edge to core cannot switch S3 on through feature unification.
 s3 = ["dbento-core/s3", "dbento-testkit/s3"]
+# Forwarded so a default edge to core cannot switch libSQL on through feature unification.
+libsql = ["dbento-core/libsql", "dbento-testkit/libsql"]
 
 [dependencies]
 dbento-core = { path = "../dbento-core", default-features = false, features = ["keychain"] }

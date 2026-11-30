@@ -331,12 +331,7 @@ impl Driver for SqliteDriver {
             if !known_schema(c, &schema)? {
                 return Ok(RelationList::new(Vec::new(), false));
             }
-            let sql = format!(
-                "SELECT name, type FROM {}.sqlite_schema \
-                 WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
-                 ORDER BY name LIMIT ?1",
-                quote_ident(Engine::Sqlite, &schema)
-            );
+            let sql = relations_sql(&schema);
             let limit = i64::try_from(RELATION_CAP + 1).unwrap_or(i64::MAX);
             let items = c
                 .prepare(&sql)?
@@ -380,17 +375,30 @@ impl Driver for SqliteDriver {
 
 /// Whether `schema` is `main` or an attached database; `temp` never counts.
 pub(crate) fn known_schema(c: &Connection, schema: &str) -> rusqlite::Result<bool> {
-    c.query_row(
-        "SELECT EXISTS (SELECT 1 FROM pragma_database_list WHERE name = ?1 AND name <> 'temp')",
-        [schema],
-        |r| r.get(0),
+    c.query_row(KNOWN_SCHEMA_SQL, [schema], |r| r.get(0))
+}
+
+/// Whether `?1` names `main` or an attached database.
+pub(crate) const KNOWN_SCHEMA_SQL: &str =
+    "SELECT EXISTS (SELECT 1 FROM pragma_database_list WHERE name = ?1 AND name <> 'temp')";
+
+pub(crate) const SCHEMAS_SQL: &str =
+    "SELECT name FROM pragma_database_list WHERE name <> 'temp' ORDER BY seq";
+
+/// The tables and views of `schema`, by name, at most `?1` of them. A schema cannot be bound,
+/// so it is quoted in: callers first check it with `KNOWN_SCHEMA_SQL`.
+pub(crate) fn relations_sql(schema: &str) -> String {
+    format!(
+        "SELECT name, type FROM {}.sqlite_schema \
+         WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
+         ORDER BY name LIMIT ?1",
+        quote_ident(Engine::Sqlite, schema)
     )
 }
 
-const SCHEMAS_SQL: &str = "SELECT name FROM pragma_database_list WHERE name <> 'temp' ORDER BY seq";
-
-/// Hidden virtual-table columns (`hidden = 1`) stay out; generated ones (2, 3) stay in.
-const COLUMNS_SQL: &str = "SELECT name, type, \"notnull\", dflt_value, pk \
+/// The columns of table `?1` in schema `?2`. Hidden virtual-table columns (`hidden = 1`) stay
+/// out; generated ones (2, 3) stay in.
+pub(crate) const COLUMNS_SQL: &str = "SELECT name, type, \"notnull\", dflt_value, pk \
      FROM pragma_table_xinfo(?1, ?2) WHERE hidden <> 1 ORDER BY cid";
 
 impl SqliteDriver {

@@ -44,6 +44,7 @@ pub fn single_source(
         Engine::Redis => None,
         Engine::Dynamodb => None,
         Engine::S3 => None,
+        Engine::Libsql => None,
     }
 }
 

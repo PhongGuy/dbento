@@ -101,7 +101,8 @@ impl Applied {
             | ExecuteError::StoppedAtDrainCap
             | ExecuteError::Syntax { .. }
             | ExecuteError::ResultExpired
-            | ExecuteError::SessionEnded { .. }) => ApplyError::CommitUnknown(other),
+            | ExecuteError::SessionEnded { .. }
+            | ExecuteError::IncompleteResult { .. }) => ApplyError::CommitUnknown(other),
         })
     }
 
@@ -158,7 +159,8 @@ pub async fn apply_with(
             | Engine::Surrealdb
             | Engine::Redis
             | Engine::Dynamodb
-            | Engine::S3 => "BEGIN",
+            | Engine::S3
+            | Engine::Libsql => "BEGIN",
         };
         started = session.run_bound(begin, &[]).await.map(drop);
     }
@@ -421,6 +423,7 @@ fn failure_message(e: ExecuteError) -> String {
         | ExecuteError::StoppedAtDrainCap
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired
-        | ExecuteError::SessionEnded { .. }) => other.to_string(),
+        | ExecuteError::SessionEnded { .. }
+        | ExecuteError::IncompleteResult { .. }) => other.to_string(),
     }
 }

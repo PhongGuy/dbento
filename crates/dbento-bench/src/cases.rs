@@ -185,7 +185,8 @@ impl Targets {
             | Engine::Surrealdb
             | Engine::Redis
             | Engine::Dynamodb
-            | Engine::S3 => {
+            | Engine::S3
+            | Engine::Libsql => {
                 self.sqlite
                     .as_ref()
                     .context("no SQLite target: pass --sqlite")?;

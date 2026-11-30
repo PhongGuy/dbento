@@ -76,6 +76,13 @@ const MONGODB: &str = "The level of a read-only session on this connection follo
     where Dbento refuses every statement it reads as a write or cannot classify before sending \
     it but the user itself can write. Each `query` result carries the level.";
 
+// As MongoDB's, the level follows the credential: here the claims of the connection's token.
+const LIBSQL: &str = "The level of a read-only session on this connection follows its token and \
+    is known only after connecting: `database` for a read-only token (`turso db tokens create \
+    --read-only`), whose writes the server refuses, and `best_effort` for any other, where \
+    Dbento refuses ATTACH, DETACH, PRAGMA and every statement the server describes as a write \
+    before sending it. Each `query` result carries the level.";
+
 // As SurrealDB's, the level follows the login: here the ACL of the connection's user.
 static REDIS: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -129,7 +136,8 @@ fn session_description(engine: Engine, level: ReadOnlyEnforcement) -> &'static s
 }
 
 /// The level name and text `list_connections` shows for a connection configured at `level`.
-/// SurrealDB's, MongoDB's and Redis's levels follow the login, which only a connection reveals.
+/// SurrealDB's, MongoDB's, Redis's and libSQL's levels follow the login or token, which only a
+/// connection reveals.
 pub(crate) fn listed_level(
     engine: Engine,
     level: ReadOnlyEnforcement,
@@ -142,6 +150,9 @@ pub(crate) fn listed_level(
     }
     if engine == Engine::Redis {
         return ("unknown", REDIS.as_str());
+    }
+    if engine == Engine::Libsql {
+        return ("unknown", LIBSQL);
     }
     (enforcement_name(level), session_description(engine, level))
 }
@@ -200,6 +211,22 @@ pub(crate) async fn record(path: &Path, entry: HistoryEntry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_libsql_listing_says_the_level_follows_the_token() {
+        let (name, text) = listed_level(Engine::Libsql, ReadOnlyEnforcement::BestEffort);
+        assert_eq!(name, "unknown");
+        for word in [
+            "token",
+            "turso db tokens create --read-only",
+            "`database`",
+            "`best_effort`",
+            "PRAGMA",
+        ] {
+            assert!(text.contains(word), "{word}: {text}");
+        }
+        assert!(!text.contains("read_only_user"), "{text}");
+    }
 
     #[test]
     fn the_shorter_timeout_wins() {

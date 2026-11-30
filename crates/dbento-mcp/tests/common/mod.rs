@@ -9,6 +9,8 @@ use dbento_core::MemoryStore;
 use dbento_mcp::{DbentoServer, McpOptions};
 #[cfg(feature = "dynamodb")]
 use dbento_testkit::{DY_SECRET, DY_SECRET_VAR, DynamoDb};
+#[cfg(feature = "libsql")]
+use dbento_testkit::{LIBSQL_SECRET_VAR, LibsqlServer};
 #[cfg(feature = "mongodb")]
 use dbento_testkit::{MG_SECRET_VAR, MgDb, MgUser};
 use dbento_testkit::{MS_SECRET_VAR, MY_SECRET_VAR, MsDb, MyDb, PgDb, SECRET_VAR, SrDb};
@@ -139,6 +141,22 @@ impl TestServer {
         let password = db.password().to_owned();
         TestServer::start_with(&toml, move |o| {
             o.env_lookup(move |v| (v == SR_SECRET_VAR).then(|| password.clone()))
+        })
+        .await
+    }
+
+    #[cfg(feature = "libsql")]
+    /// Serve a workspace whose connection `lq` is `server` with `extra_toml`, its token minted
+    /// for `claims` and answered for `LIBSQL_SECRET_VAR` by the env lookup.
+    pub async fn libsql(
+        server: &LibsqlServer,
+        claims: serde_json::Value,
+        extra_toml: &str,
+    ) -> TestServer {
+        let toml = format!("dbento = 1\n{}", server.connection_toml("lq", extra_toml));
+        let token = server.mint(&claims);
+        TestServer::start_with(&toml, move |o| {
+            o.env_lookup(move |v| (v == LIBSQL_SECRET_VAR).then(|| token.clone()))
         })
         .await
     }

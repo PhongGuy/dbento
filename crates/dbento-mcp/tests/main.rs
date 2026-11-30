@@ -18,6 +18,7 @@ mod execute_target;
 mod explain;
 mod history;
 mod introspect;
+mod libsql;
 mod list_connections;
 mod mongo;
 mod mssql;

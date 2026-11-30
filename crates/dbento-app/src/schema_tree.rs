@@ -2749,7 +2749,8 @@ pub fn select_text(conn: &ConnectionConfig, rel: &RelationRef) -> String {
         | Engine::Duckdb
         | Engine::Redis
         | Engine::Dynamodb
-        | Engine::S3 => select,
+        | Engine::S3
+        | Engine::Libsql => select,
     }
 }
 
