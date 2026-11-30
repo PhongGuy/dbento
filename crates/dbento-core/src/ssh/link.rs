@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -379,7 +379,7 @@ pub async fn probe_host_key(
         let (link, via) = SshLink::open_hops(conn, &resolved, env, secrets).await?;
         let end = Endpoint::target(&resolved, &via);
         let prev = link.hops.last().zip(via.last().map(String::as_str));
-        let (handle, _permit) = within_budget(&end, key_exchange(prev, &end, env)).await?;
+        let (handle, _permit) = within_budget(&end, key_exchange(prev, &end, env, false)).await?;
         let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
         Ok::<_, ConnectError>(())
     };
@@ -481,8 +481,14 @@ pub(crate) fn resolved(
 }
 
 /// The russh client settings: keepalives when asked, and the host-key algorithms already
-/// known for the server first, so it presents a key known_hosts can vouch for.
-pub(crate) fn client_config(keepalive: bool, known: &[Algorithm]) -> client::Config {
+/// known for the server first, so it presents a key known_hosts can vouch for. With
+/// `certificates`, the certificate form of each algorithm is offered too, in the same order and
+/// ahead of the plain ones.
+pub(crate) fn client_config(
+    keepalive: bool,
+    known: &[Algorithm],
+    certificates: bool,
+) -> client::Config {
     let default = Preferred::DEFAULT;
     let known_family = |a: &Algorithm| known.iter().any(|k| same_family(a, k));
     let key: Vec<Algorithm> = default
@@ -496,8 +502,12 @@ pub(crate) fn client_config(keepalive: bool, known: &[Algorithm]) -> client::Con
         keepalive_interval: keepalive.then_some(KEEPALIVE_INTERVAL),
         keepalive_max: KEEPALIVE_MAX,
         preferred: Preferred {
+            host_key_certificates: if certificates {
+                Cow::Owned(key.clone())
+            } else {
+                Cow::Borrowed(&[])
+            },
             key: Cow::Owned(key),
-            host_key_certificates: Cow::Borrowed(&[]),
             ..default
         },
         ..client::Config::default()
@@ -520,7 +530,7 @@ async fn handshake(
     env: &SshEnv,
     conn: &ConnectionConfig,
 ) -> Result<Handle<Checker>, ConnectError> {
-    let (mut handle, _permit) = key_exchange(prev, end, env).await?;
+    let (mut handle, _permit) = key_exchange(prev, end, env, true).await?;
     auth::authenticate(&mut handle, login, env, conn).await?;
     Ok(handle)
 }
@@ -528,10 +538,13 @@ async fn handshake(
 /// The connect and the SSH key exchange under the host-key gate, returning the handshake
 /// slot for sign-in to keep; a refused key fails as its host-key error. The first server is
 /// dialled over TCP, each later one through a channel `prev`, the jump host before it, opens.
+/// With `advertise`, host certificates are asked for when an `@cert-authority` line names the
+/// server; the probe passes false, so it only ever sees plain keys.
 async fn key_exchange(
     prev: Option<(&Handle<Checker>, &str)>,
     end: &Endpoint<'_>,
     env: &SshEnv,
+    advertise: bool,
 ) -> Result<(Handle<Checker>, Option<OwnedSemaphorePermit>), ConnectError> {
     let address = end.address();
     let files = known_files(env).map_err(|e| end.unreachable(e))?;
@@ -539,9 +552,11 @@ async fn key_exchange(
         host: end.host_name,
         port: end.port,
     };
+    let certificates = advertise && known_hosts::cert_authority_matches(&files, &id);
     let config = Arc::new(client_config(
         end.keepalive,
         &known_hosts::known_algorithms(&files, &id),
+        certificates,
     ));
     // Held from the connect to the end of sign-in, inside the caller's timeout budget.
     let permit = handshake_permit(&address).await;
@@ -550,6 +565,7 @@ async fn key_exchange(
         host: end.host_name.to_owned(),
         port: end.port,
         files,
+        certificates,
         seen: Arc::clone(&seen),
     };
     let connected = match prev {
@@ -654,6 +670,8 @@ struct Checker {
     host: String,
     port: u16,
     files: Vec<KnownFile>,
+    /// Whether certificates were asked for; one sent unasked is refused.
+    certificates: bool,
     seen: Arc<Mutex<Option<(PublicKey, Verdict)>>>,
 }
 
@@ -664,19 +682,38 @@ impl client::Handler for Checker {
         &mut self,
         key: &PublicKeyOrCertificate,
     ) -> Result<bool, russh::Error> {
-        // Certificates are never advertised (empty host_key_certificates), so none arrive.
-        let PublicKeyOrCertificate::PublicKey { key, .. } = key else {
-            return Ok(false);
-        };
         let id = Identity {
             host: &self.host,
             port: self.port,
         };
-        let verdict = known_hosts::check(&self.files, &id, key);
+        let (key, verdict) = match key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => {
+                (key.clone(), known_hosts::check(&self.files, &id, key))
+            }
+            // A certificate is judged by the CA lines and its verdict names the certificate's
+            // own key. One sent unasked, or that no CA line covers, refuses with no verdict.
+            PublicKeyOrCertificate::Certificate(cert) => {
+                let verdict = self
+                    .certificates
+                    .then(|| known_hosts::check_certificate(&self.files, &id, cert, unix_now()))
+                    .flatten();
+                let Some(verdict) = verdict else {
+                    return Ok(false);
+                };
+                (PublicKey::new(cert.public_key().clone(), ""), verdict)
+            }
+        };
         let trusted = verdict == Verdict::Trusted;
-        *self.seen.lock().unwrap_or_else(PoisonError::into_inner) = Some((key.clone(), verdict));
+        *self.seen.lock().unwrap_or_else(PoisonError::into_inner) = Some((key, verdict));
         Ok(trusted)
     }
+}
+
+/// Dbento's clock in Unix seconds, for certificate validity; a clock before 1970 reads as 0.
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 #[cfg(test)]
@@ -692,14 +729,14 @@ mod tests {
         let p256 = Algorithm::Ecdsa {
             curve: EcdsaCurve::NistP256,
         };
-        let c = client_config(true, std::slice::from_ref(&p256));
+        let c = client_config(true, std::slice::from_ref(&p256), false);
         assert_eq!(c.keepalive_interval, Some(Duration::from_secs(30)));
         assert_eq!(c.keepalive_max, 3);
         assert_eq!(c.preferred.key[0], p256);
         assert_eq!(c.preferred.key.len(), Preferred::DEFAULT.key.len());
         assert!(c.preferred.host_key_certificates.is_empty());
         // A known RSA key moves every RSA signature variant ahead of the rest.
-        let c = client_config(true, &[Algorithm::Rsa { hash: None }]);
+        let c = client_config(true, &[Algorithm::Rsa { hash: None }], false);
         assert!(
             c.preferred.key[..3]
                 .iter()
@@ -711,9 +748,21 @@ mod tests {
                 hash: Some(HashAlg::Sha512)
             }
         );
-        let off = client_config(false, &[]);
+        let off = client_config(false, &[], false);
         assert_eq!(off.keepalive_interval, None);
         assert_eq!(off.preferred.key, Preferred::DEFAULT.key);
+    }
+
+    #[test]
+    fn certificate_algorithms_follow_the_key_order_only_when_asked() {
+        let p256 = Algorithm::Ecdsa {
+            curve: EcdsaCurve::NistP256,
+        };
+        let on = client_config(true, std::slice::from_ref(&p256), true);
+        assert_eq!(on.preferred.host_key_certificates[..], on.preferred.key[..]);
+        assert_eq!(on.preferred.host_key_certificates[0], p256);
+        let off = client_config(true, std::slice::from_ref(&p256), false);
+        assert!(off.preferred.host_key_certificates.is_empty());
     }
 
     #[test]

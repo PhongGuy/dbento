@@ -2,11 +2,18 @@
 //! an inner sshd, and the `certified` user who signs in only with a user certificate.
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::ssh_support::{Tunnel, password, password_login, scalar, tunnel};
+use dbento_core::{
+    ConnectError, HostKeyProblem, HostKeyStatus, SshChainCheck, SshHop, SshSecrets, Workspace,
+    probe_host_key, resolve_ssh,
+};
 #[cfg(unix)]
 use dbento_testkit::{AgentItem, SSH_CERT_USER, test_agent};
 use dbento_testkit::{HostCert, SSH_KEY_USER, ssh_net, ssh_net_with_host_cert, sshd_on};
+use dbento_testkit::{InnerSshd, SSH_PASSWORD, SSH_USER, SshNet};
 use russh::Preferred;
 use russh::client::{self, AuthResult, Handle};
 use russh::keys::ssh_key::certificate::CertType;
@@ -243,4 +250,235 @@ async fn agent_held_user_certificates_sign_in_ed25519_and_rsa() {
         .await
         .unwrap();
     assert!(matches!(plain, AuthResult::Failure { .. }), "{plain:?}");
+}
+
+/// Postgres's SSLRequest; the fixture runs ssl = on, so it answers the single byte `S`.
+const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
+
+fn known(t: &Tunnel, text: &str) {
+    std::fs::write(t.paths().ssh_known_hosts, text).unwrap();
+}
+
+/// `pg` whose SSH server is `inner`, reached by the hand-built route the tests set.
+fn behind(net: &SshNet, inner: &InnerSshd) -> Tunnel {
+    let dir = tempfile::tempdir().unwrap();
+    let toml = format!(
+        "dbento = 1\n[connections.pg]\nengine = \"postgres\"\nhost = \"{}\"\nport = {}\ndatabase = \"{}\"\nuser = \"{}\"\ntls = \"off\"\n[connections.pg.ssh]\nhost = \"{}\"\nport = 22\nuser = \"{SSH_USER}\"\nauth = \"password\"\n",
+        net.db_host(),
+        net.db_port(),
+        net.pg().database(),
+        net.pg().user(),
+        inner.alias()
+    );
+    std::fs::write(dir.path().join("dbento.toml"), toml).unwrap();
+    let ws = Workspace::open(dir.path()).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".ssh")).unwrap();
+    Tunnel {
+        dir,
+        home,
+        state: tempfile::tempdir().unwrap(),
+        ws,
+    }
+}
+
+/// Opens `t`'s route with the bastion as the one jump host, signed in as `user` with `key`.
+async fn through_bastion(
+    t: &Tunnel,
+    net: &SshNet,
+    user: &str,
+    key: &str,
+) -> Result<SshChainCheck, ConnectError> {
+    let conn = t.ws.declared("pg").unwrap();
+    let env = t.env();
+    let mut r = resolve_ssh(conn, t.ws.dir(), env.home()).unwrap();
+    r.jumps = vec![SshHop::new(
+        "bastion",
+        "127.0.0.1",
+        net.ssh_port(),
+        user,
+        vec![net.client_key(key)],
+        Duration::from_secs(15),
+        true,
+    )];
+    SshChainCheck::open(conn, &r, &env, &password(SSH_PASSWORD)).await
+}
+
+#[tokio::test]
+async fn a_host_certificate_from_a_listed_ca_connects_without_a_question() {
+    let net = ssh_net_with_host_cert(HostCert::Valid).await;
+    let t = tunnel(&net, &password_login(), "tls = \"off\"");
+    let line = format!("@cert-authority [127.0.0.1]:* {}\n", net.host_ca());
+    known(&t, &line);
+    let mut s = t
+        .connect(&net, t.env(), password(SSH_PASSWORD))
+        .await
+        .unwrap();
+    assert_eq!(scalar(&mut s, "SELECT 1").await, "1");
+    assert_eq!(
+        std::fs::read_to_string(t.paths().ssh_known_hosts).unwrap(),
+        line,
+        "nothing written"
+    );
+}
+
+#[tokio::test]
+async fn without_a_ca_line_the_plain_key_is_asked_about_as_before() {
+    let net = ssh_net_with_host_cert(HostCert::Valid).await;
+    let t = tunnel(&net, &password_login(), "tls = \"off\"");
+    match t.connect(&net, t.env(), password(SSH_PASSWORD)).await {
+        Err(ConnectError::SshHostKeyUnknown { key, .. }) => {
+            assert_eq!(key.fingerprint(), net.fingerprint());
+        }
+        other => panic!("{:?}", other.err()),
+    }
+}
+
+#[tokio::test]
+async fn each_broken_host_certificate_is_refused_with_its_problem_never_asked() {
+    for (variant, rsa_ca, problem) in [
+        (
+            HostCert::WrongPrincipal,
+            false,
+            HostKeyProblem::CertWrongPrincipal,
+        ),
+        (HostCert::Expired, false, HostKeyProblem::CertExpired),
+        (
+            HostCert::NotYetValid,
+            false,
+            HostKeyProblem::CertNotYetValid,
+        ),
+        (HostCert::UserType, false, HostKeyProblem::CertNotHost),
+        (HostCert::Sha1, true, HostKeyProblem::CertSha1Signature),
+        (HostCert::Valid, true, HostKeyProblem::CertUntrustedCa),
+    ] {
+        let net = ssh_net_with_host_cert(variant).await;
+        let t = tunnel(&net, &password_login(), "tls = \"off\"");
+        let ca = if rsa_ca {
+            net.host_ca_rsa()
+        } else {
+            net.host_ca()
+        };
+        known(
+            &t,
+            &format!("# fleet CA\n@cert-authority [127.0.0.1]:* {ca}\n"),
+        );
+        match t.connect(&net, t.env(), password(SSH_PASSWORD)).await {
+            Err(ConnectError::SshHostKeyChanged {
+                problem: got,
+                file,
+                line,
+                fingerprint,
+                ..
+            }) => {
+                assert_eq!(got, problem, "{variant:?}");
+                assert_eq!((file, line), (t.paths().ssh_known_hosts, 2), "{variant:?}");
+                assert_eq!(fingerprint, net.fingerprint(), "{variant:?}");
+            }
+            other => panic!("{variant:?}: {:?}", other.err()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_broken_certificate_for_a_plainly_trusted_key_still_connects() {
+    let net = ssh_net_with_host_cert(HostCert::Expired).await;
+    let t = tunnel(&net, &password_login(), "tls = \"off\"");
+    known(
+        &t,
+        &format!(
+            "@cert-authority [127.0.0.1]:* {}\n[127.0.0.1]:{} {}\n",
+            net.host_ca(),
+            net.ssh_port(),
+            net.host_key()
+        ),
+    );
+    let mut s = t
+        .connect(&net, t.env(), password(SSH_PASSWORD))
+        .await
+        .unwrap();
+    assert_eq!(scalar(&mut s, "SELECT 1").await, "1");
+}
+
+#[tokio::test]
+async fn a_revoked_ca_refuses_a_valid_certificate() {
+    let net = ssh_net_with_host_cert(HostCert::Valid).await;
+    let t = tunnel(&net, &password_login(), "tls = \"off\"");
+    let ca = net.host_ca();
+    known(
+        &t,
+        &format!("@cert-authority [127.0.0.1]:* {ca}\n@revoked * {ca}\n"),
+    );
+    match t.connect(&net, t.env(), password(SSH_PASSWORD)).await {
+        Err(ConnectError::SshHostKeyChanged { problem, line, .. }) => {
+            assert_eq!((problem, line), (HostKeyProblem::RevokedCa, 2));
+        }
+        other => panic!("{:?}", other.err()),
+    }
+}
+
+#[tokio::test]
+async fn the_probe_never_asks_for_a_certificate() {
+    let net = ssh_net_with_host_cert(HostCert::Valid).await;
+    let t = tunnel(&net, &password_login(), "tls = \"off\"");
+    known(
+        &t,
+        &format!("@cert-authority [127.0.0.1]:* {}\n", net.host_ca()),
+    );
+    let conn = t.ws.declared("pg").unwrap();
+    match probe_host_key(&t.ws, conn, &t.env(), &SshSecrets::default())
+        .await
+        .unwrap()
+    {
+        HostKeyStatus::Unknown(key) => assert_eq!(key.fingerprint(), net.fingerprint()),
+        other @ (HostKeyStatus::Trusted | HostKeyStatus::Changed { .. } | _) => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_matching_ca_line_and_a_plain_host_key_is_asked_about_as_today() {
+    // The default bastion presents no certificate even when asked, so a wildcard CA line
+    // changes nothing: today's check runs and the plain key is unknown, the trust path.
+    let net = ssh_net().await;
+    let t = tunnel(&net, &password_login(), "tls = \"off\"");
+    known(&t, &format!("@cert-authority * {}\n", net.host_ca()));
+    match t.connect(&net, t.env(), password(SSH_PASSWORD)).await {
+        Err(ConnectError::SshHostKeyUnknown { key, .. }) => {
+            assert_eq!(key.fingerprint(), net.fingerprint());
+        }
+        other => panic!("{:?}", other.err()),
+    }
+}
+
+#[tokio::test]
+async fn a_jump_host_and_the_host_behind_it_are_checked_by_their_own_names() {
+    let net = ssh_net_with_host_cert(HostCert::Valid).await;
+    let inner = sshd_on(net.network()).await;
+    let t = behind(&net, &inner);
+    // One CA line vouches for both: the bastion by its loopback name, the inner sshd by its alias.
+    known(
+        &t,
+        &format!(
+            "@cert-authority [127.0.0.1]:*,{} {}\n",
+            inner.alias(),
+            net.host_ca()
+        ),
+    );
+    let link = through_bastion(&t, &net, SSH_KEY_USER, "ed25519")
+        .await
+        .unwrap();
+    let reply = link
+        .exchange(net.db_host(), net.db_port(), &SSL_REQUEST)
+        .await
+        .unwrap();
+    assert_eq!(reply.first(), Some(&b'S'), "{reply:?}");
+    // Listed for the bastion only, the inner sshd's plain key is unknown, by its own name.
+    known(
+        &t,
+        &format!("@cert-authority [127.0.0.1]:* {}\n", net.host_ca()),
+    );
+    match through_bastion(&t, &net, SSH_KEY_USER, "ed25519").await {
+        Err(ConnectError::SshHostKeyUnknown { host, .. }) => assert_eq!(host, inner.alias()),
+        other => panic!("{:?}", other.err()),
+    }
 }

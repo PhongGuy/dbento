@@ -283,10 +283,6 @@ pub(crate) fn check(files: &[KnownFile], id: &Identity<'_>, presented: &PublicKe
 }
 
 /// Whether any `@cert-authority` line in `files` names `id`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the SSH handshake does not call it yet")
-)]
 pub(crate) fn cert_authority_matches(files: &[KnownFile], id: &Identity<'_>) -> bool {
     let name = id.name();
     all_lines(files).any(|(_, l)| l.is_ca_for(&name))
@@ -294,10 +290,6 @@ pub(crate) fn cert_authority_matches(files: &[KnownFile], id: &Identity<'_>) -> 
 
 /// The verdict on a presented host certificate at Unix time `now`; `None` when no
 /// `@cert-authority` line names `id`. Never `Verdict::Unknown`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the SSH handshake does not call it yet")
-)]
 pub(crate) fn check_certificate(
     files: &[KnownFile],
     id: &Identity<'_>,
