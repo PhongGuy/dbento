@@ -11,8 +11,10 @@ use dbento_core::{
     probe_host_key, resolve_ssh,
 };
 #[cfg(unix)]
-use dbento_testkit::{AgentItem, SSH_CERT_USER, test_agent};
-use dbento_testkit::{HostCert, SSH_KEY_USER, ssh_net, ssh_net_with_host_cert, sshd_on};
+use dbento_testkit::{AgentItem, test_agent};
+use dbento_testkit::{
+    HostCert, SSH_CERT_USER, SSH_KEY_USER, ssh_net, ssh_net_with_host_cert, sshd_on,
+};
 use dbento_testkit::{InnerSshd, SSH_PASSWORD, SSH_USER, SshNet};
 use russh::Preferred;
 use russh::client::{self, AuthResult, Handle};
@@ -481,4 +483,184 @@ async fn a_jump_host_and_the_host_behind_it_are_checked_by_their_own_names() {
         Err(ConnectError::SshHostKeyUnknown { host, .. }) => assert_eq!(host, inner.alias()),
         other => panic!("{:?}", other.err()),
     }
+}
+
+/// `ssh` for the certified user with key `name` (its -cert.pub beside it) as the identity file.
+fn cert_login(net: &SshNet, name: &str) -> String {
+    format!(
+        "user = \"{SSH_CERT_USER}\"\nauth = \"key\"\nidentity_file = \"{}\"\n",
+        net.client_key(name).display()
+    )
+}
+
+async fn auth_failure(t: &Tunnel, net: &SshNet, env: dbento_core::SshEnv) -> String {
+    match t.connect(net, env, SshSecrets::default()).await {
+        Err(ConnectError::SshAuth { message }) => message,
+        other => panic!("{:?}", other.err()),
+    }
+}
+
+#[tokio::test]
+async fn a_certificate_beside_its_key_signs_in() {
+    let net = ssh_net().await;
+    let t = tunnel(&net, &cert_login(&net, "cert_ok"), "tls = \"off\"");
+    t.trust(&net);
+    let mut s = t
+        .connect(&net, t.env(), SshSecrets::default())
+        .await
+        .unwrap();
+    assert_eq!(scalar(&mut s, "SELECT 1").await, "1");
+}
+
+#[tokio::test]
+async fn unusable_certificate_files_are_skipped_or_rejected_with_their_reason() {
+    let net = ssh_net().await;
+    for (name, tail) in [
+        (
+            "cert_expired",
+            "expired 2000-01-02 00:00:00 UTC; not offered",
+        ),
+        (
+            "cert_future",
+            "not valid until 2100-01-01 00:00:00 UTC (check this computer's clock); not offered",
+        ),
+        ("cert_host", "is a host certificate; not offered"),
+        (
+            "cert_rsa",
+            "RSA certificates are not offered (this client signs them in a form OpenSSH 8.8 and later refuses)",
+        ),
+        ("cert_wrong", "rejected"),
+    ] {
+        let t = tunnel(&net, &cert_login(&net, name), "tls = \"off\"");
+        t.trust(&net);
+        let message = auth_failure(&t, &net, t.env()).await;
+        let want = format!("certificate {}: {tail}", net.client_cert(name).display());
+        assert!(message.contains(&want), "{name}: {message}");
+    }
+}
+
+#[tokio::test]
+async fn a_certificate_beside_another_key_is_never_offered() {
+    let net = ssh_net().await;
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("id");
+    std::fs::copy(net.client_key("ed25519"), &key).unwrap();
+    std::fs::copy(net.client_cert("cert_ok"), dir.path().join("id-cert.pub")).unwrap();
+    let login = format!(
+        "user = \"{SSH_CERT_USER}\"\nauth = \"key\"\nidentity_file = \"{}\"\n",
+        key.display()
+    );
+    let t = tunnel(&net, &login, "tls = \"off\"");
+    t.trust(&net);
+    let message = auth_failure(&t, &net, t.env()).await;
+    let want = format!(
+        "certificate {}: belongs to another key than {}",
+        dir.path().join("id-cert.pub").display(),
+        key.display()
+    );
+    assert!(message.contains(&want), "{message}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agent_certificates_sign_in_ahead_of_a_crowd_of_keys() {
+    let net = ssh_net().await;
+    for name in ["cert_ok", "cert_rsa"] {
+        let (k, c) = (net.client_key(name), net.client_cert(name));
+        let (s1, s2, s3) = (
+            net.client_key("stranger1"),
+            net.client_key("stranger2"),
+            net.client_key("stranger3"),
+        );
+        // Offered first, three strangers would spend all of the fixture's MaxAuthTries 3.
+        let agent = test_agent(&[
+            AgentItem::Key(&s1),
+            AgentItem::Key(&s2),
+            AgentItem::Key(&s3),
+            AgentItem::Cert { key: &k, cert: &c },
+        ])
+        .await;
+        let t = tunnel(
+            &net,
+            &format!("user = \"{SSH_CERT_USER}\"\nauth = \"agent\"\n"),
+            "tls = \"off\"",
+        );
+        t.trust(&net);
+        let mut s = t
+            .connect(
+                &net,
+                t.env().with_agent(agent.socket()),
+                SshSecrets::default(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(scalar(&mut s, "SELECT 1").await, "1");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_agent_certificate_is_named_by_its_key_id_and_never_offered_twice() {
+    let net = ssh_net().await;
+    let (k, c) = (
+        net.client_key("cert_expired"),
+        net.client_cert("cert_expired"),
+    );
+    let agent = test_agent(&[AgentItem::Cert { key: &k, cert: &c }]).await;
+    let t = tunnel(
+        &net,
+        &format!("user = \"{SSH_CERT_USER}\"\nauth = \"agent\"\n"),
+        "tls = \"off\"",
+    );
+    t.trust(&net);
+    let message = auth_failure(&t, &net, t.env().with_agent(agent.socket())).await;
+    assert!(
+        message.contains(
+            "certificate agent user-expired: expired 2000-01-02 00:00:00 UTC; not offered"
+        ),
+        "{message}"
+    );
+    // The same certificate in the agent and beside the identity file is offered once.
+    let (k, c) = (net.client_key("cert_wrong"), net.client_cert("cert_wrong"));
+    let agent = test_agent(&[AgentItem::Cert { key: &k, cert: &c }]).await;
+    let login = format!(
+        "user = \"{SSH_CERT_USER}\"\nidentity_file = \"{}\"\n",
+        k.display()
+    );
+    let t = tunnel(&net, &login, "tls = \"off\"");
+    t.trust(&net);
+    let message = auth_failure(&t, &net, t.env().with_agent(agent.socket())).await;
+    assert!(
+        message.contains("certificate agent user-wrong: rejected"),
+        "{message}"
+    );
+    assert!(
+        !message.contains(&format!("certificate {}:", c.display())),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn a_jump_host_signs_in_with_the_certificate_beside_its_own_key() {
+    let net = ssh_net().await;
+    let inner = sshd_on(net.network()).await;
+    let t = behind(&net, &inner);
+    known(
+        &t,
+        &format!(
+            "[127.0.0.1]:{} {}\n{} {}\n",
+            net.ssh_port(),
+            net.host_key(),
+            inner.alias(),
+            inner.host_key()
+        ),
+    );
+    let link = through_bastion(&t, &net, SSH_CERT_USER, "cert_ok")
+        .await
+        .unwrap();
+    let reply = link
+        .exchange(net.db_host(), net.db_port(), &SSL_REQUEST)
+        .await
+        .unwrap();
+    assert_eq!(reply.first(), Some(&b'S'), "{reply:?}");
 }

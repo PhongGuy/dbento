@@ -1,14 +1,19 @@
 //! Signing in to the SSH server once its host key is trusted.
 
 use super::SshEnv;
+use super::link::unix_now;
+use crate::numtext::civil;
 use crate::secrets::Secret;
 use crate::session::ConnectError;
 use crate::workspace::{ConnectionConfig, SshAuth};
 use russh::client::{AuthResult, Handle, Handler};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::{AgentClient, AgentStream};
-use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey};
+use russh::keys::ssh_key::certificate::CertType;
+use russh::keys::ssh_key::public::KeyData;
+use russh::keys::{Certificate, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey};
 use russh::{MethodKind, MethodSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -82,6 +87,8 @@ struct Tries<'h, H: Handler> {
     want_password: bool,
     want_passphrase: bool,
     rsa_hash: Option<Option<HashAlg>>,
+    /// The encoded certificates offered so far, so one in the agent and beside a file goes once.
+    offered: HashSet<Vec<u8>>,
 }
 
 impl<'h, H: Handler> Tries<'h, H> {
@@ -93,45 +100,70 @@ impl<'h, H: Handler> Tries<'h, H> {
             want_password: false,
             want_passphrase: false,
             rsa_hash: None,
+            offered: HashSet::new(),
         }
     }
 
-    /// Offers the agent's keys, the one matching the first identity file first, so a
-    /// crowded agent does not spend the server's tries on strangers.
+    /// Offers the agent's certificates and keys in `agent_order`, so a crowded agent does not
+    /// spend the server's tries on strangers. Each certificate gets its own step; plain keys
+    /// share one count.
     async fn agent(&mut self, login: &Login<'_>, env: &SshEnv) -> bool {
         let Some(mut agent) = connect_agent(env).await else {
             self.steps.push("agent: none reachable".to_owned());
             return false;
         };
-        let mut keys: Vec<PublicKey> = match agent.request_identities().await {
-            Ok(ids) => ids
-                .into_iter()
-                .filter_map(|id| match id {
-                    AgentIdentity::PublicKey { key, .. } => Some(key),
-                    AgentIdentity::Certificate { .. } => None,
-                })
-                .collect(),
+        let ids = match agent.request_identities().await {
+            Ok(ids) => ids,
             Err(e) => {
                 self.steps.push(format!("agent: {e}"));
                 return false;
             }
         };
-        if let Some(wanted) = login.identity_files.first().and_then(|p| public_half(p)) {
-            keys.sort_by_key(|k| k.key_data() != wanted.key_data());
-        }
-        if keys.is_empty() {
+        if ids.is_empty() {
             self.steps.push("agent: holds no keys".to_owned());
             return false;
         }
-        let offered = keys.len();
-        for key in keys {
-            let hash = self.hash_for(&key).await;
+        let wanted = login.identity_files.first().and_then(|p| public_half(p));
+        let mut plain = 0;
+        for id in agent_order(ids, wanted.as_ref().map(PublicKey::key_data)) {
             let user = login.user.to_owned();
-            match self
-                .handle
-                .authenticate_publickey_with(user, key, hash, &mut agent)
-                .await
-            {
+            let result = match id {
+                AgentIdentity::Certificate { certificate, .. } => {
+                    if self.offered.contains(&cert_bytes(&certificate)) {
+                        continue;
+                    }
+                    let src = format!("agent {}", key_id_text(certificate.key_id()));
+                    let own = certificate.public_key();
+                    if let Some(why) = cert_unusable(&certificate, own, &src, unix_now(), false) {
+                        self.steps.push(format!("certificate {src}: {why}"));
+                        continue;
+                    }
+                    self.offered.insert(cert_bytes(&certificate));
+                    let hash = self.hash_for(&PublicKey::new(own.clone(), "")).await;
+                    let result = self
+                        .handle
+                        .authenticate_certificate_with(user, certificate, hash, &mut agent)
+                        .await;
+                    match result {
+                        Ok(result) => match self.outcome(result) {
+                            None => return true,
+                            Some(outcome) => {
+                                self.steps.push(format!("certificate {src}: {outcome}"));
+                                continue;
+                            }
+                        },
+                        Err(e) => Err(e),
+                    }
+                }
+                AgentIdentity::PublicKey { key, .. } => {
+                    plain += 1;
+                    let hash = self.hash_for(&key).await;
+                    self.handle
+                        .authenticate_publickey_with(user, key, hash, &mut agent)
+                        .await
+                }
+            };
+            match result {
                 Ok(result) => {
                     if self.outcome(result).is_none() {
                         return true;
@@ -143,7 +175,9 @@ impl<'h, H: Handler> Tries<'h, H> {
                 }
             }
         }
-        self.steps.push(format!("agent: {offered} key(s) rejected"));
+        if plain > 0 {
+            self.steps.push(format!("agent: {plain} key(s) rejected"));
+        }
         false
     }
 
@@ -191,8 +225,12 @@ impl<'h, H: Handler> Tries<'h, H> {
                     continue;
                 }
             };
+            let key = Arc::new(key);
+            if self.cert_beside(login, path, &key).await {
+                return true;
+            }
             let hash = self.hash_for(key.public_key()).await;
-            let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
+            let key = PrivateKeyWithHashAlg::new(key, hash);
             match self.handle.authenticate_publickey(login.user, key).await {
                 Ok(result) => match self.outcome(result) {
                     None => return true,
@@ -202,6 +240,53 @@ impl<'h, H: Handler> Tries<'h, H> {
             }
         }
         false
+    }
+
+    /// Offers `<path>-cert.pub` with the opened `key`, when that file exists and is usable. A
+    /// missing file is silent; any other outcome is a `certificate <file>: ...` step.
+    async fn cert_beside(&mut self, login: &Login<'_>, path: &Path, key: &Arc<PrivateKey>) -> bool {
+        let mut file = path.as_os_str().to_owned();
+        file.push("-cert.pub");
+        let file = PathBuf::from(file);
+        if !file.exists() {
+            return false;
+        }
+        let shown = file.display();
+        let cert = match russh::keys::load_openssh_certificate(&file) {
+            Ok(cert) => cert,
+            Err(e) => {
+                self.steps
+                    .push(format!("certificate {shown}: unreadable ({e})"));
+                return false;
+            }
+        };
+        if self.offered.contains(&cert_bytes(&cert)) {
+            return false;
+        }
+        let label = path.display().to_string();
+        let mine = key.public_key().key_data();
+        if let Some(why) = cert_unusable(&cert, mine, &label, unix_now(), true) {
+            self.steps.push(format!("certificate {shown}: {why}"));
+            return false;
+        }
+        self.offered.insert(cert_bytes(&cert));
+        let result = self
+            .handle
+            .authenticate_openssh_cert(login.user, Arc::clone(key), cert)
+            .await;
+        match result {
+            Ok(result) => match self.outcome(result) {
+                None => true,
+                Some(outcome) => {
+                    self.steps.push(format!("certificate {shown}: {outcome}"));
+                    false
+                }
+            },
+            Err(e) => {
+                self.steps.push(format!("certificate {shown}: {e}"));
+                false
+            }
+        }
     }
 
     /// Sends the stored password, or records that none is stored or that it belongs to
@@ -319,6 +404,85 @@ impl<'h, H: Handler> Tries<'h, H> {
         }
         text
     }
+}
+
+/// Why a certificate is not offered, as the tail of a `certificate <src>: ...` step; `None`
+/// offers it. RSA certificate files are refused because russh signs them as plain ssh-rsa.
+fn cert_unusable(
+    cert: &Certificate,
+    key: &KeyData,
+    key_label: &str,
+    now: u64,
+    from_file: bool,
+) -> Option<String> {
+    if cert.public_key() != key {
+        return Some(format!("belongs to another key than {key_label}"));
+    }
+    if cert.cert_type() == CertType::Host {
+        return Some("is a host certificate; not offered".to_owned());
+    }
+    if now >= cert.valid_before() {
+        return Some(format!(
+            "expired {}; not offered",
+            utc_text(cert.valid_before())
+        ));
+    }
+    if now < cert.valid_after() {
+        let when = utc_text(cert.valid_after());
+        return Some(format!(
+            "not valid until {when} (check this computer's clock); not offered"
+        ));
+    }
+    if from_file && cert.public_key().algorithm().is_rsa() {
+        return Some(
+            "RSA certificates are not offered (this client signs them in a form OpenSSH 8.8 and later refuses)"
+                .to_owned(),
+        );
+    }
+    None
+}
+
+/// `YYYY-MM-DD HH:MM:SS UTC` from Unix seconds; `u64::MAX`, OpenSSH's "no end", is "forever".
+fn utc_text(secs: u64) -> String {
+    if secs == u64::MAX {
+        return "forever".to_owned();
+    }
+    let (year, month, day) = civil((secs / 86_400) as i64);
+    let time = secs % 86_400;
+    let (h, m, s) = (time / 3600, time % 3600 / 60, time % 60);
+    format!("{year:04}-{month:02}-{day:02} {h:02}:{m:02}:{s:02} UTC")
+}
+
+/// Offering order: certificates for `wanted`, `wanted` itself, other certificates, other keys;
+/// the agent's order is kept within each group.
+fn agent_order(mut ids: Vec<AgentIdentity>, wanted: Option<&KeyData>) -> Vec<AgentIdentity> {
+    ids.sort_by_key(|id| match id {
+        AgentIdentity::Certificate { certificate, .. } => {
+            if wanted == Some(certificate.public_key()) {
+                0
+            } else {
+                2
+            }
+        }
+        AgentIdentity::PublicKey { key, .. } => {
+            if wanted == Some(key.key_data()) {
+                1
+            } else {
+                3
+            }
+        }
+    });
+    ids
+}
+
+/// A certificate's wire encoding, the identity the offered set compares; empty if it will not encode.
+fn cert_bytes(cert: &Certificate) -> Vec<u8> {
+    cert.to_bytes().unwrap_or_default()
+}
+
+/// A key id fit for a step: its non-control characters, at most 256 of them.
+fn key_id_text(id: &str) -> String {
+    id.chars().filter(|c| !c.is_control()).take(256).collect()
 }
 
 /// Whether the server may still take `kind`; unknown methods (no attempt answered) count as yes.
@@ -487,5 +651,106 @@ mod tests {
         assert_eq!(passphrases(None, Some(&shared)), [Some("shared")]);
         assert_eq!(passphrases(Some(&own), None), [Some("own")]);
         assert_eq!(passphrases(None, None), [None::<&str>]);
+    }
+
+    use russh::keys::agent::AgentIdentity;
+    use russh::keys::ssh_key::certificate::{Builder, CertType};
+    use russh::keys::ssh_key::private::Ed25519Keypair;
+    use russh::keys::{Certificate, PrivateKey};
+
+    const T0: u64 = 946_684_800; // 2000-01-01 00:00:00 UTC
+    const T1: u64 = 946_771_200; // 2000-01-02 00:00:00 UTC
+
+    fn seeded(n: u8) -> PrivateKey {
+        PrivateKey::from(Ed25519Keypair::from_seed(&[n; 32]))
+    }
+
+    fn user_cert(subject: &PrivateKey, ca: &PrivateKey, kind: CertType, id: &str) -> Certificate {
+        let key = subject.public_key().key_data().clone();
+        let mut b = Builder::new(vec![3; 32], key, T0, T1).unwrap();
+        b.cert_type(kind).unwrap();
+        b.key_id(id).unwrap();
+        b.valid_principal("certified").unwrap();
+        b.sign(ca).unwrap()
+    }
+
+    #[test]
+    fn utc_text_reads_like_a_clock_and_the_end_of_time_is_forever() {
+        assert_eq!(utc_text(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(utc_text(T1), "2000-01-02 00:00:00 UTC");
+        assert_eq!(utc_text(4_102_444_800 + 3_661), "2100-01-01 01:01:01 UTC");
+        assert_eq!(utc_text(u64::MAX), "forever");
+    }
+
+    #[test]
+    fn a_certificate_is_offered_only_for_its_own_key_while_valid() {
+        let (key, other, ca) = (seeded(1), seeded(2), seeded(9));
+        let mine = key.public_key().key_data();
+        let c = user_cert(&key, &ca, CertType::User, "u");
+        assert_eq!(cert_unusable(&c, mine, "/k/id", T0 + 10, true), None);
+        assert_eq!(
+            cert_unusable(&c, other.public_key().key_data(), "/k/other", T0 + 10, true).as_deref(),
+            Some("belongs to another key than /k/other")
+        );
+        let host = user_cert(&key, &ca, CertType::Host, "h");
+        assert_eq!(
+            cert_unusable(&host, mine, "/k/id", T0 + 10, false).as_deref(),
+            Some("is a host certificate; not offered")
+        );
+        assert_eq!(
+            cert_unusable(&c, mine, "/k/id", T1, false).as_deref(),
+            Some("expired 2000-01-02 00:00:00 UTC; not offered")
+        );
+        assert_eq!(
+            cert_unusable(&c, mine, "/k/id", T0 - 1, false).as_deref(),
+            Some(
+                "not valid until 2000-01-01 00:00:00 UTC (check this computer's clock); not offered"
+            )
+        );
+    }
+
+    #[test]
+    fn agent_certificates_for_the_wanted_key_come_first_then_its_key() {
+        let (wanted, other, ca) = (seeded(1), seeded(2), seeded(9));
+        let ids = vec![
+            AgentIdentity::from(other.public_key().clone()),
+            AgentIdentity::from(user_cert(&other, &ca, CertType::User, "other-cert")),
+            AgentIdentity::from(wanted.public_key().clone()),
+            AgentIdentity::from(user_cert(&wanted, &ca, CertType::User, "wanted-cert")),
+        ];
+        let label = |id: &AgentIdentity| match id {
+            AgentIdentity::Certificate { certificate, .. } => {
+                format!("cert {}", certificate.key_id())
+            }
+            AgentIdentity::PublicKey { key, .. }
+                if key.key_data() == wanted.public_key().key_data() =>
+            {
+                "key wanted".to_owned()
+            }
+            AgentIdentity::PublicKey { .. } => "key other".to_owned(),
+        };
+        let order: Vec<String> = agent_order(ids.clone(), Some(wanted.public_key().key_data()))
+            .iter()
+            .map(label)
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "cert wanted-cert",
+                "key wanted",
+                "cert other-cert",
+                "key other"
+            ]
+        );
+        let order: Vec<String> = agent_order(ids, None).iter().map(label).collect();
+        assert_eq!(
+            order,
+            [
+                "cert other-cert",
+                "cert wanted-cert",
+                "key other",
+                "key wanted"
+            ]
+        );
     }
 }
