@@ -322,6 +322,31 @@ fn serve_host_keys(ssh: &SshContext, window: &mut Window, cx: &mut Context<Shell
     })
 }
 
+// Shows each SSH server question, one modal at a time in the order asked. A connect that
+// gave up drops the modal's future, and its guard redraws the window so the modal sees its
+// asker gone and closes. A gone window ends the loop, which unregisters the handler.
+fn serve_ssh_prompts(ssh: &SshContext, window: &mut Window, cx: &mut Context<Shell>) -> Task<()> {
+    struct Redraw(gpui_kit::AsyncWindowContext);
+    impl Drop for Redraw {
+        fn drop(&mut self) {
+            let _ = self.0.update(|window, _| window.refresh());
+        }
+    }
+    let jobs = ssh.prompts.jobs();
+    cx.spawn_in(window, async move |this, cx| {
+        crate::ssh_prompt::serve_ssh_prompts(jobs, async |r: &dbento_core::SshPromptRequest| {
+            let _redraw = Redraw(cx.clone());
+            let reply = this
+                .update_in(cx, |_, window, cx| {
+                    crate::ssh_prompt::ask_ssh_prompt(r, window, cx)
+                })
+                .ok()?;
+            reply.recv().await.ok().flatten()
+        })
+        .await
+    })
+}
+
 // Records this window's answer. A recorded answer joins the list and only Approve asks for a
 // retry; one that lost to another window shows the winner; any other failure goes to stderr.
 async fn record_answer(
@@ -533,6 +558,8 @@ pub struct Shell {
     _approval_asks: Task<()>,
     // The host-key prompt loop; it owns the gate's handler, so it unregisters with the shell.
     _host_keys: Task<()>,
+    // The SSH question loop; it owns the prompt queue's handler, so it unregisters with the shell.
+    _ssh_prompts: Task<()>,
     // The open workspace's watcher and the task that hands its events to the shell; each
     // workspace opened bumps the generation, so a previous watcher's late events are dropped.
     watch: Option<(WorkspaceWatcher, Task<()>)>,
@@ -609,6 +636,7 @@ impl Shell {
         let approvals = poll_approvals(services.paths.approvals.clone(), window, cx);
         let approval_asks = ask_approvals(services.paths.approvals.clone(), window, cx);
         let host_keys = serve_host_keys(&services.ssh, window, cx);
+        let ssh_prompts = serve_ssh_prompts(&services.ssh, window, cx);
         let inspector = cx.new(|cx| Inspector::new(window, cx));
         let inspector_events =
             cx.subscribe_in(
@@ -731,6 +759,7 @@ impl Shell {
             _approvals: approvals,
             _approval_asks: approval_asks,
             _host_keys: host_keys,
+            _ssh_prompts: ssh_prompts,
             watch: None,
             watch_generation: 0,
             watch_problem: None,

@@ -11,6 +11,7 @@ use dbento_core::{
 
 use crate::host_keys::{HostKeyAnswer, HostKeyGate, HostKeyPrompt};
 use crate::link::ConnectFailure;
+use crate::ssh_prompt::SshPromptGate;
 
 /// What a connect needs to reach a database through SSH. Without an env or state folder, SSH
 /// connections are refused rather than handed to core, which would read the real home.
@@ -22,6 +23,8 @@ pub struct SshContext {
     pub state: Option<StatePaths>,
     /// The app's one gate for unknown host keys.
     pub gate: Arc<HostKeyGate<HostKey>>,
+    /// The app's one queue of questions an SSH server asks at sign-in.
+    pub prompts: Arc<SshPromptGate>,
 }
 
 impl SshContext {
@@ -31,6 +34,7 @@ impl SshContext {
             env,
             state,
             gate: HostKeyGate::new(),
+            prompts: SshPromptGate::new(),
         }
     }
 
@@ -45,10 +49,11 @@ impl SshContext {
         self.env.as_ref().map(SshEnv::home)
     }
 
-    /// Moves `secrets` and a clone of the env into `options`.
+    /// Moves `secrets`, a clone of the env and the prompt queue's prompter into `options`.
     pub fn apply(&self, options: &mut SessionOptions, secrets: SshSecrets) {
         options.ssh_secrets = secrets;
         options.ssh_env.clone_from(&self.env);
+        options.ssh_prompter = Some(self.prompts.prompter());
     }
 }
 
@@ -71,6 +76,13 @@ pub const TUNNEL_HINT: &str = "The SSH server could not reach the database. Chec
 
 /// The fix for an unknown host key nobody could be asked about; `{conn}` is the connection.
 pub const UNKNOWN_KEY_HINT: &str = "Dbento has not seen this SSH server's host key. Run `dbento ssh trust {conn}` to check its fingerprint and trust it, then connect again.";
+
+/// The fix for a server that asks questions where nobody can answer them.
+pub const PROMPT_HINT: &str =
+    "This SSH server asks questions at sign-in; open the connection in a query tab to answer them.";
+
+/// The fix for answers the server stopped waiting for.
+pub const PROMPT_TIMEOUT_HINT: &str = "The SSH server stopped waiting for the answers. Connect again and answer within its time limit.";
 
 /// `conn`'s SSH secrets through core's `ssh_secrets_for`: a connection without an ssh table
 /// never touches `store`; a tunnelled one is refused with NO_HOME when `ctx.env` is None.
@@ -120,6 +132,10 @@ pub fn ssh_hint(conn: &str, e: &ConnectError, ctx: &SshContext) -> Option<String
         })
     } else if let ConnectError::SshTunnel { .. } = e {
         Some(TUNNEL_HINT.to_owned())
+    } else if let ConnectError::SshPromptUnavailable { .. } = e {
+        Some(PROMPT_HINT.to_owned())
+    } else if let ConnectError::SshPromptTimedOut { .. } = e {
+        Some(PROMPT_TIMEOUT_HINT.to_owned())
     } else if let ConnectError::SshHostKeyUnknown { .. } = e {
         Some(UNKNOWN_KEY_HINT.replace("{conn}", conn))
     } else if let ConnectError::SshHostKeyChanged {
@@ -234,6 +250,9 @@ pub fn is_ssh_failure(e: &ConnectError) -> bool {
             | ConnectError::SshHostKeyUnknown { .. }
             | ConnectError::SshHostKeyChanged { .. }
             | ConnectError::SshTunnel { .. }
+            | ConnectError::SshPromptUnavailable { .. }
+            | ConnectError::SshPromptCancelled { .. }
+            | ConnectError::SshPromptTimedOut { .. }
     )
 }
 
