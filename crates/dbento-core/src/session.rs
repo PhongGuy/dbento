@@ -1267,8 +1267,10 @@ impl Session {
             SessionInner::Dynamodb(d) => d.settle().await,
             #[cfg(feature = "s3")]
             SessionInner::S3(d) => d.settle().await,
+            // Pinned on the heap: draining an owed cursor is several times any other engine's
+            // settle, and inline it would set the size of every engine's.
             #[cfg(feature = "libsql")]
-            SessionInner::Libsql(d) => d.settle().await,
+            SessionInner::Libsql(d) => Box::pin(d.settle()).await,
         }
     }
 
@@ -1992,7 +1994,7 @@ impl Session {
             #[cfg(feature = "s3")]
             SessionInner::S3(d) => d.close().await,
             #[cfg(feature = "libsql")]
-            SessionInner::Libsql(d) => d.close().await,
+            SessionInner::Libsql(d) => Box::pin(d.close()).await,
         }
     }
 }
@@ -2024,8 +2026,10 @@ impl Script<'_> {
             ScriptInner::Dynamodb(s) => DynamoSession::prepare_next(s).await?,
             #[cfg(feature = "s3")]
             ScriptInner::S3(s) => S3Session::prepare_next(s).await?,
+            // Pinned on the heap, like its execute: the describe request would otherwise set the
+            // size of every engine's `next`.
             #[cfg(feature = "libsql")]
-            ScriptInner::Libsql(s) => LibsqlDriver::prepare_next(s).await?,
+            ScriptInner::Libsql(s) => Box::pin(LibsqlDriver::prepare_next(s)).await?,
         };
         Some(prepared.map(|prepared| Pending {
             script: &mut self.inner,
