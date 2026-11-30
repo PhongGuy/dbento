@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const KEEPALIVE_MAX: usize = 3;
@@ -155,7 +155,8 @@ impl SshLink {
             hop: None,
         };
         let prev = link.hops.last().zip(via.last().map(String::as_str));
-        let handle = within_budget(&end, handshake(prev, &end, &login, env, conn)).await?;
+        let budget = Budget::default();
+        let handle = within_budget(&end, &budget, handshake(prev, &end, &login, env, conn)).await?;
         link.target = Some(handle);
         link.route = via;
         Ok(link)
@@ -190,7 +191,9 @@ impl SshLink {
             };
             let login = hop_view(hop, secrets, (n + 1, total));
             let prev = link.hops.last().zip(via.last().map(String::as_str));
-            let handle = within_budget(&end, handshake(prev, &end, &login, env, conn)).await?;
+            let budget = Budget::default();
+            let handle =
+                within_budget(&end, &budget, handshake(prev, &end, &login, env, conn)).await?;
             link.hops.push(handle);
             via.push(hop.login());
         }
@@ -379,7 +382,12 @@ pub async fn probe_host_key(
         let (link, via) = SshLink::open_hops(conn, &resolved, env, secrets).await?;
         let end = Endpoint::target(&resolved, &via);
         let prev = link.hops.last().zip(via.last().map(String::as_str));
-        let (handle, _permit) = within_budget(&end, key_exchange(prev, &end, env, false)).await?;
+        let (handle, _permit) = within_budget(
+            &end,
+            &Budget::default(),
+            key_exchange(prev, &end, env, false),
+        )
+        .await?;
         let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
         Ok::<_, ConnectError>(())
     };
@@ -448,15 +456,54 @@ impl<'a> Endpoint<'a> {
     }
 }
 
+/// A connect budget that stops counting while any `Pause` lives.
+#[derive(Clone, Default)]
+pub(crate) struct Budget(Arc<watch::Sender<usize>>);
+
+impl Budget {
+    /// Stops the budget's clock until the returned guard drops.
+    pub(crate) fn pause(&self) -> Pause {
+        self.0.send_modify(|open| *open += 1);
+        Pause(Arc::clone(&self.0))
+    }
+}
+
+/// Holds a [`Budget`] paused; dropping it resumes the count once no other pause is open.
+pub(crate) struct Pause(Arc<watch::Sender<usize>>);
+
+impl Drop for Pause {
+    fn drop(&mut self) {
+        self.0.send_modify(|open| *open -= 1);
+    }
+}
+
 /// `work` cut off at the server's connect timeout, which then reads as an unanswered connect.
+/// Time spent while `budget` is paused (a person answering a prompt) is not counted.
 async fn within_budget<T>(
     end: &Endpoint<'_>,
+    budget: &Budget,
     work: impl Future<Output = Result<T, ConnectError>>,
 ) -> Result<T, ConnectError> {
-    let budget = end.connect_timeout;
-    tokio::time::timeout(budget, work)
-        .await
-        .map_err(|_| end.unreachable(format!("no answer within {} s", budget.as_secs())))?
+    let mut left = end.connect_timeout;
+    let mut paused = budget.0.subscribe();
+    tokio::pin!(work);
+    loop {
+        // Counting: the work races the time left until a prompt opens.
+        let started = tokio::time::Instant::now();
+        tokio::select! {
+            done = &mut work => return done,
+            () = tokio::time::sleep(left) => {
+                let secs = end.connect_timeout.as_secs();
+                return Err(end.unreachable(format!("no answer within {secs} s")));
+            }
+            _ = paused.wait_for(|open| *open > 0) => left = left.saturating_sub(started.elapsed()),
+        }
+        // Paused: only the work runs, until every prompt has closed.
+        tokio::select! {
+            done = &mut work => return done,
+            _ = paused.wait_for(|open| *open == 0) => {}
+        }
+    }
 }
 
 /// `conn`'s ssh table merged with `~/.ssh/config`, its failures worded as connect errors.
@@ -820,5 +867,83 @@ mod tests {
         };
         assert!(link.is_closed());
         assert!(link.route().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_connect_budget_stops_counting_while_a_prompt_is_open() {
+        let budget = Budget::default();
+        let end = Endpoint {
+            host_name: "h",
+            port: 22,
+            keepalive: false,
+            connect_timeout: Duration::from_secs(2),
+            via: &[],
+            hop: None,
+        };
+        let paused = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let pause = budget.pause();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            drop(pause);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            Ok::<_, ConnectError>(7)
+        };
+        assert_eq!(within_budget(&end, &budget, paused).await.unwrap(), 7);
+        let slow = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Ok::<_, ConnectError>(7)
+        };
+        match within_budget(&end, &budget, slow).await {
+            Err(ConnectError::SshConnect { message, .. }) => {
+                assert!(message.contains("no answer within 2 s"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_person_answering_never_runs_down_the_connect_budget() {
+        use super::super::kbd::{KbdMode, Round, Unanswered, answer_round};
+        struct Never;
+        impl crate::SshPrompt for Never {
+            fn ask(
+                &self,
+                _: crate::SshPromptRequest,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn Future<Output = Result<Vec<crate::Secret>, crate::SshPromptCancelled>>
+                        + Send,
+                >,
+            > {
+                Box::pin(std::future::pending())
+            }
+        }
+        let budget = Budget::default();
+        let prompter = crate::SshPrompter::new(Never);
+        let round = Round {
+            connection: "pg",
+            login: "ops@db:22",
+            hop: None,
+            mode: KbdMode::AskPerson,
+            stored: None,
+            fill_allowed: true,
+            password_refused: false,
+            prompter: Some(&prompter),
+            budget: &budget,
+        };
+        let end = Endpoint {
+            host_name: "h",
+            port: 22,
+            keepalive: false,
+            connect_timeout: Duration::from_secs(2),
+            via: &[],
+            hop: None,
+        };
+        // A 2 s budget around a question nobody answers: the ask's own cap ends it, not the budget.
+        let asked = async {
+            Ok::<_, ConnectError>(answer_round(1, &round, "", "", &[("Code: ", true)]).await)
+        };
+        let got = within_budget(&end, &budget, asked).await.unwrap();
+        assert_eq!(got.err(), Some(Unanswered::TimedOut));
     }
 }

@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 /// The most questions one round may ask; a round asking more is refused unanswered.
-const MAX_PROMPTS: usize = 16;
+pub(crate) const MAX_PROMPTS: usize = 16;
 /// The longest server text kept, in bytes.
 const MAX_TEXT: usize = 1024;
 
@@ -111,6 +111,27 @@ impl SshPromptRequest {
                 .collect(),
         })
     }
+}
+
+/// Whether round `round` (from 1) takes the stored password unasked: round 1, exactly one
+/// echo-off prompt containing "password" in any case, a password stored for this exact login,
+/// the password method allowed in this connect, and not `refused` by a server that listed it.
+pub(crate) fn fills_password(
+    round: usize,
+    prompts: &[SshPromptField],
+    stored: bool,
+    allowed: bool,
+    refused: bool,
+) -> bool {
+    let [only] = prompts else {
+        return false;
+    };
+    round == 1
+        && stored
+        && allowed
+        && !refused
+        && !only.echo
+        && only.text.to_lowercase().contains("password")
 }
 
 /// Server text made safe to show: newlines and tabs become spaces, terminal escape
@@ -226,5 +247,61 @@ mod tests {
             }
         }
         assert_eq!(format!("{:?}", SshPrompter::new(Never)), "SshPrompter");
+    }
+
+    #[test]
+    fn the_stored_password_fills_only_a_lone_hidden_password_question_in_round_one() {
+        let hidden = |t: &str| {
+            vec![SshPromptField {
+                text: t.to_owned(),
+                echo: false,
+            }]
+        };
+        let ok = hidden("Password: ");
+        assert!(fills_password(1, &ok, true, true, false));
+        assert!(fills_password(
+            1,
+            &hidden("ops's PASSWORD for db:"),
+            true,
+            true,
+            false
+        ));
+        assert!(!fills_password(2, &ok, true, true, false), "round two");
+        assert!(
+            !fills_password(1, &ok, false, true, false),
+            "nothing stored"
+        );
+        assert!(
+            !fills_password(1, &ok, true, false, false),
+            "password method not allowed"
+        );
+        assert!(
+            !fills_password(1, &ok, true, true, true),
+            "refused by a server that listed password"
+        );
+        assert!(!fills_password(
+            1,
+            &hidden("Verification code: "),
+            true,
+            true,
+            false
+        ));
+        assert!(
+            !fills_password(1, &hidden("Passwort: "), true, true, false),
+            "localized goes to a person"
+        );
+        let shown = vec![SshPromptField {
+            text: "Password: ".into(),
+            echo: true,
+        }];
+        assert!(!fills_password(1, &shown, true, true, false), "echo on");
+        let two = vec![
+            ok[0].clone(),
+            SshPromptField {
+                text: "Code: ".into(),
+                echo: true,
+            },
+        ];
+        assert!(!fills_password(1, &two, true, true, false), "two questions");
     }
 }

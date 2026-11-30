@@ -5,6 +5,7 @@ use crate::{ConnectionConfig, Engine, SecretError, SecretStore, SshSecrets, Work
 
 mod auth;
 mod jump;
+mod kbd;
 mod known_hosts;
 mod link;
 mod openssh;
