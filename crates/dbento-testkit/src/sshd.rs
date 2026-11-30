@@ -430,7 +430,7 @@ async fn start_sshd(network: &str, cmd: Option<[String; 5]>) -> ContainerAsync<G
 
 /// Ready once sshd itself sends its banner: rootlessport accepts a connection before sshd
 /// listens, then closes it.
-async fn ssh_banner(port: u16) -> Result<(), String> {
+pub(crate) async fn ssh_banner(port: u16) -> Result<(), String> {
     let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .map_err(|e| e.to_string())?;
@@ -484,7 +484,7 @@ pub(crate) fn own_oom_score(host: &mut HostConfig) {
 }
 
 /// Writes a key file readable by its owner only, as ssh clients demand of a private key.
-fn write_private(path: &std::path::Path, text: &str) {
+pub(crate) fn write_private(path: &std::path::Path, text: &str) {
     std::fs::write(path, text).unwrap_or_else(|e| panic!("writing {}: {e}", path.display()));
     #[cfg(unix)]
     {
@@ -495,7 +495,7 @@ fn write_private(path: &std::path::Path, text: &str) {
 }
 
 /// 64-bit FNV-1a over `parts` in order, a stable content tag across runs and toolchains.
-fn fnv1a(parts: &[&str]) -> u64 {
+pub(crate) fn fnv1a(parts: &[&str]) -> u64 {
     parts
         .iter()
         .flat_map(|p| p.bytes())
