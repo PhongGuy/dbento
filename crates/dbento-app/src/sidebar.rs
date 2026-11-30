@@ -367,6 +367,9 @@ pub struct Sidebar {
     quiet_tip: Option<(NodeKey, bool)>,
     // Connections whose lone schema has opened itself; a later collapse then sticks.
     auto_opened: HashSet<String>,
+    // Set over a database file's session, which has no dbento.toml to edit: the explorer
+    // then offers no way to add, change or remove a connection or folder.
+    file_mode: bool,
     _filter_changes: Subscription,
 }
 
@@ -422,6 +425,7 @@ impl Sidebar {
             selection_serial: 0,
             quiet_tip: None,
             auto_opened: HashSet::new(),
+            file_mode: false,
             _filter_changes: filter_changes,
         }
     }
@@ -827,6 +831,12 @@ impl Sidebar {
             .collect();
         paths.sort();
         paths
+    }
+
+    /// Hides every affordance that edits the workspace (`on`), or shows them again.
+    pub fn set_file_mode(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.file_mode = on;
+        cx.notify();
     }
 
     /// Collapses exactly `paths`, leaving out any that are not folders of the workspace.
@@ -1736,7 +1746,7 @@ impl Sidebar {
                 let name = c.name().to_owned();
                 let hovered = self.hovered.as_deref() == Some(c.name());
                 let gear = theme::affordance(cx);
-                let edit = (selected || hovered).then(|| {
+                let edit = (!self.file_mode && (selected || hovered)).then(|| {
                     Button::new(part_id("edit-connection", c.name()))
                         .accessibility_id(part_a11y_id("edit-connection", c.name()))
                         .accessibility_label("Edit connection")
@@ -2478,16 +2488,18 @@ impl Render for Sidebar {
         let theme = cx.theme();
         let (fg, chrome) = (theme.sidebar_foreground, theme.sidebar);
         let header = ui::panel_header("Explorer", cx)
-            .child(
-                Button::new("connection-new")
-                    .accessibility_id("connection-new")
-                    .accessibility_label("New connection")
-                    .ghost()
-                    .with_size(px(24.))
-                    .icon(Icons::Plus)
-                    .tooltip_with_action("New connection", &NewConnection, None)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::NewConnection))),
-            )
+            .when(!self.file_mode, |header| {
+                header.child(
+                    Button::new("connection-new")
+                        .accessibility_id("connection-new")
+                        .accessibility_label("New connection")
+                        .ghost()
+                        .with_size(px(24.))
+                        .icon(Icons::Plus)
+                        .tooltip_with_action("New connection", &NewConnection, None)
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::NewConnection))),
+                )
+            })
             .child(
                 Button::new("schema-refresh")
                     .accessibility_id("schema-refresh")
@@ -2642,9 +2654,9 @@ fn explorer_menu(menu: PopupMenu, weak: &WeakEntity<Sidebar>, cx: &mut App) -> P
     let Some(sidebar) = weak.upgrade() else {
         return menu;
     };
-    let (target, ws) = {
+    let (target, ws, file_mode) = {
         let s = sidebar.read(cx);
-        (s.menu_target.clone(), Arc::clone(&s.workspace))
+        (s.menu_target.clone(), Arc::clone(&s.workspace), s.file_mode)
     };
     let emit = |event: SidebarEvent| {
         let weak = weak.clone();
@@ -2675,6 +2687,18 @@ fn explorer_menu(menu: PopupMenu, weak: &WeakEntity<Sidebar>, cx: &mut App) -> P
             menu
         };
         return catalog_menu(menu, *t, &conn, weak, cx);
+    }
+    // A file session keeps only a connection's session items: nothing there edits the file.
+    if file_mode {
+        return match target {
+            Some(ExplorerTarget::Workspace(WorkspaceItem::Connection(name))) => {
+                session_items(menu.min_w(px(180.)), &name, weak, label)
+            }
+            Some(
+                ExplorerTarget::Workspace(WorkspaceItem::Folder(_)) | ExplorerTarget::Catalog(_),
+            )
+            | None => menu,
+        };
     }
     let new_connection = ui::menu_item(
         "menu-new-connection",

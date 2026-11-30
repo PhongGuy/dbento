@@ -394,6 +394,15 @@ struct SessionDecision {
     tentative: bool,
 }
 
+/// The notice a file session shows in place of a connection or folder edit.
+pub const FILE_EDIT_REFUSED: &str =
+    "This file is not in a workspace, so its connection cannot be changed.";
+/// The notice a file session shows in place of a reload.
+pub const FILE_RELOAD_REFUSED: &str =
+    "This file is not in a workspace, so there is no dbento.toml to reload.";
+/// The notice a file session shows in place of saving a query.
+pub const FILE_SAVE_REFUSED: &str = "Saving queries needs a workspace: use Add to workspace";
+
 /// How long a window close waits for its sessions to close before closing anyway.
 pub const QUIT_CAP: Duration = Duration::from_secs(12);
 
@@ -454,6 +463,8 @@ pub struct Shell {
     editor_height: Option<f32>,
     // The welcome view's recent workspaces, newest first, each with whether it was missing.
     recent: Vec<(PathBuf, bool)>,
+    // The welcome view's recent database files, newest first, each with whether it was missing.
+    recent_files: Vec<(RecentFile, bool)>,
     // The state file as read at start plus this shell's changes since, which also wait in
     // `state_file` for a write; `saving` says a writer is running.
     saved: SavedState,
@@ -702,6 +713,7 @@ impl Shell {
             sidebar_width: saved.sidebar_width,
             editor_height: saved.editor_height,
             recent: recent_status(&saved.recent_workspaces),
+            recent_files: recent_file_status(&saved.recent_files),
             state_file,
             saved,
             saving: false,
@@ -1038,6 +1050,23 @@ impl Shell {
     // Each change touches only its own fields and is replayed onto the file as it is then,
     // so another instance's appearance, recents and sessions survive. One writer runs at a
     // time, off the UI thread, taking every change queued so far: a burst costs one write.
+    // Rereads the welcome view's recent lists, with whether each entry is missing now.
+    fn refresh_recents(&mut self) {
+        self.recent = recent_status(&self.saved.recent_workspaces);
+        self.recent_files = recent_file_status(&self.saved.recent_files);
+    }
+
+    // True in a file session, after telling the user why `text`'s action cannot run; the
+    // caller then stops before any dialog or write.
+    fn refused_in_file(&self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.file.is_none() {
+            return false;
+        }
+        let (text, kind) = (text.to_owned(), ui::NoticeKind::Info);
+        ui::notice(window, cx, ui::Notice { text, kind });
+        true
+    }
+
     fn update_saved(
         &mut self,
         change: impl Fn(&mut SavedState) + Send + 'static,
@@ -2396,6 +2425,9 @@ impl Shell {
     /// Saves the active tab: to its file when it has one, else under a name asked for,
     /// relative to `queries/<connection>/`; the name dialog settles bad paths and overwrites.
     pub fn save_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refused_in_file(FILE_SAVE_REFUSED, window, cx) {
+            return;
+        }
         let Some(tab) = self.tab().cloned() else {
             return;
         };
@@ -2963,7 +2995,7 @@ impl Shell {
                 return;
             }
             if let Err(e) = Workspace::open(dir) {
-                self.recent = recent_status(&self.saved.recent_workspaces);
+                self.refresh_recents();
                 cx.notify();
                 return show_error("Cannot open workspace", e.to_string(), window, cx);
             }
@@ -3040,7 +3072,7 @@ impl Shell {
         self.clear_workspace();
         self.error = None;
         self.update_saved(|s| s.last_workspace = None, cx);
-        self.recent = recent_status(&self.saved.recent_workspaces);
+        self.refresh_recents();
         self.show_approvals(cx);
         cx.notify();
     }
@@ -3057,7 +3089,7 @@ impl Shell {
                 self.forget_if_saved(&dir, cx);
             }
         }
-        self.recent = recent_status(&self.saved.recent_workspaces);
+        self.refresh_recents();
         self.show_approvals(cx);
         cx.notify();
     }
@@ -3072,7 +3104,7 @@ impl Shell {
             eprintln!("dbento: {e}");
             self.error = Some(crate::labels::sentence(&e));
         }
-        self.recent = recent_status(&self.saved.recent_workspaces);
+        self.refresh_recents();
         self.show_approvals(cx);
         cx.notify();
     }
@@ -3153,8 +3185,8 @@ impl Shell {
         Ok(())
     }
 
-    /// Installs an opened workspace as the window's: its sidebar, history dock, watcher and
-    /// team session, then restores its tabs and remembers it for the next start.
+    /// Installs an opened workspace as the window's: its sidebar and history dock, then its
+    /// tabs. A folder also gets its watcher and team session and is remembered for the next start.
     fn adopt(
         &mut self,
         ws: Workspace,
@@ -3261,7 +3293,11 @@ impl Shell {
             .session(ws.dir())
             .map(|x| x.collapsed.iter().filter_map(|p| p.parse().ok()).collect())
             .unwrap_or_default();
-        sidebar.update(cx, |s, cx| s.set_collapsed(collapsed, cx));
+        let file_mode = self.file.is_some();
+        sidebar.update(cx, |s, cx| {
+            s.set_collapsed(collapsed, cx);
+            s.set_file_mode(file_mode, cx);
+        });
         self._sidebar_notify = Some(cx.observe(&sidebar, |_, _, cx| cx.notify()));
         let explorer = sidebar.downgrade();
         self.sidebar = Some(sidebar);
@@ -3951,6 +3987,9 @@ impl Shell {
     /// Re-reads dbento.toml through the reload path; a file that cannot be used is reported in
     /// the workspace banner while the current workspace stays.
     pub fn reload_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refused_in_file(FILE_RELOAD_REFUSED, window, cx) {
+            return;
+        }
         self.workspace_files_changed(window, cx);
     }
 
@@ -3987,6 +4026,9 @@ impl Shell {
     /// Plans `edit` on the installed workspace, writes it and installs the result, carrying collapse
     /// through `folder_after`. Returns true when written or when there was nothing to write.
     pub fn apply_edit(&mut self, edit: Edit, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.refused_in_file(FILE_EDIT_REFUSED, window, cx) {
+            return false;
+        }
         let plan = match self.write_edit(&edit, window, cx) {
             Written::Failed => return false,
             Written::Unchanged => return true,
@@ -4072,6 +4114,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.refused_in_file(FILE_EDIT_REFUSED, window, cx) {
+            return;
+        }
         let Some(ws) = self.workspace.clone() else {
             return;
         };
@@ -4120,6 +4165,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.refused_in_file(FILE_EDIT_REFUSED, window, cx) {
+            return;
+        }
         if let WorkspaceItem::Connection(name) = item {
             return self.rename_connection(name, window, cx);
         }
@@ -4169,6 +4217,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.refused_in_file(FILE_EDIT_REFUSED, window, cx) {
+            return;
+        }
         let edit = match item {
             WorkspaceItem::Folder(path) => Edit::PutFolder {
                 path: path.clone(),
@@ -4198,6 +4249,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.refused_in_file(FILE_EDIT_REFUSED, window, cx) {
+            return;
+        }
         if let WorkspaceItem::Connection(name) = item {
             return self.ask_delete_connection(name.clone(), None, window, cx);
         }
@@ -4330,11 +4384,17 @@ impl Shell {
 
     /// Opens the connection dialog on a new Postgres connection.
     pub fn new_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refused_in_file(FILE_EDIT_REFUSED, window, cx) {
+            return;
+        }
         self.open_connection_form(FormStart::New, window, cx);
     }
 
     /// Opens the connection dialog on `name`'s keys as written; an unknown name does nothing.
     pub fn edit_connection(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refused_in_file(FILE_EDIT_REFUSED, window, cx) {
+            return;
+        }
         let spec = self
             .workspace
             .as_ref()
@@ -4352,6 +4412,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.refused_in_file(FILE_EDIT_REFUSED, window, cx) {
+            return;
+        }
         let Some(ws) = self.workspace.clone() else {
             return;
         };
@@ -5560,6 +5623,43 @@ impl Shell {
         .detach();
     }
 
+    // Asks for one database file and opens it; cancelling the prompt changes nothing.
+    fn prompt_open_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let reply = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open file".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = reply.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update_in(cx, |shell, window, cx| shell.open_file(path, window, cx));
+        })
+        .detach();
+    }
+
+    // Drops a recent file from the welcome list with its remembered unlock and tab session,
+    // and its unsaved tab texts off the UI thread.
+    fn remove_recent_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let files = self.services.paths.files.clone();
+        let dir = file_session_dir(&files, &path);
+        self.update_saved(move |s| s.forget_file(&path, &files), cx);
+        self.refresh_recents();
+        let drafts = Drafts::new(self.services.paths.drafts.clone());
+        cx.background_spawn(async move {
+            for draft in drafts.load(&dir) {
+                let _ = drafts.remove(&draft.id);
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
     // The strip, Zed-style: the active tab sits on the editor surface and joins it, inactive
     // tabs sit on the chrome behind the hairline. Each tagged tab wears its connection's dot
     // and top line, and its close button shows on hover, always on the active tab.
@@ -6044,6 +6144,86 @@ impl Shell {
             })
     }
 
+    // The welcome view's recent database files: a click opens one, a missing one stays
+    // listed and marked, and its remove button forgets it without opening it.
+    fn recent_files_section(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if self.recent_files.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let (muted, fg, hover, radius) = (
+            theme.muted_foreground,
+            theme.foreground,
+            theme.list_hover,
+            theme.radius,
+        );
+        let rows = self
+            .recent_files
+            .iter()
+            .enumerate()
+            .map(|(ix, (file, missing))| {
+                let label = SharedString::from(file.path.display().to_string());
+                let (open, gone) = (file.path.clone(), file.path.clone());
+                let mark = missing.then(|| {
+                    div()
+                        .id(("recent-file-missing", ix))
+                        .test_support()
+                        .flex_none()
+                        .pl(px(8.))
+                        .text_xs()
+                        .child("not found")
+                });
+                let remove = Button::new(("recent-file-remove", ix))
+                    .accessibility_label("Remove from recent files")
+                    .ghost()
+                    .xsmall()
+                    .icon(Icons::X)
+                    .tooltip("Remove from recent files")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.remove_recent_file(gone.clone(), cx);
+                    }));
+                div()
+                    .id(("recent-file", ix))
+                    .aria_label(label.clone())
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .w_full()
+                    .h(px(28.))
+                    .px(px(8.))
+                    .rounded(radius)
+                    .text_sm()
+                    .text_color(muted)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover).text_color(fg))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis_start()
+                            .child(label),
+                    )
+                    .children(mark)
+                    .child(remove)
+                    .when(*missing, |row| row.opacity(0.6))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_file(open.clone(), window, cx)
+                    }))
+            });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .mt(px(4.))
+                .child(ui::section_label("Recent files", cx).mb(px(4.)))
+                .children(rows),
+        )
+    }
+
     // The welcome column: the open button, the recent workspaces and an error slot.
     fn welcome(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -6121,7 +6301,14 @@ impl Shell {
                     .label("Open workspace")
                     .on_click(cx.listener(|this, _, window, cx| this.prompt_open(window, cx))),
             )
-            .children(recents);
+            .child(
+                Button::new("welcome-open-file")
+                    .w_full()
+                    .label("Open file…")
+                    .on_click(cx.listener(|this, _, window, cx| this.prompt_open_file(window, cx))),
+            )
+            .children(recents)
+            .children(self.recent_files_section(cx));
         // The error slot sits below the column and keeps its height when empty, so the column
         // stays tight and does not jump when an error appears.
         let slot = div()
@@ -7078,6 +7265,14 @@ fn staged_count(tab: &Entity<QueryTab>, cx: &App) -> usize {
 
 // The titles of the tabs whose statement would be cancelled: one executing (fetching past
 // its cap included) or a write draining. A result parked on its rows has them on screen.
+// Each recent file with whether it is missing now, as when its drive is unmounted.
+fn recent_file_status(files: &[RecentFile]) -> Vec<(RecentFile, bool)> {
+    files
+        .iter()
+        .map(|f| (f.clone(), !f.path.is_file()))
+        .collect()
+}
+
 fn running_titles<'a>(tabs: impl Iterator<Item = &'a Entity<QueryTab>>, cx: &App) -> Vec<String> {
     tabs.filter(|t| {
         let m = t.read(cx).model().read(cx);
