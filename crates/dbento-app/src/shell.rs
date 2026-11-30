@@ -12,12 +12,14 @@ use std::time::Duration;
 
 use dbento_core::{
     ApprovalError, ApprovalRequest, ApprovalStore, Browse, Color, ConnectionSpec, Decision, Edit,
-    EditError, EditPlan, Engine, FolderPath, GrantState, HostKey, LogoutError, ObjectKey,
-    ObjectRef, OpenError, RelationKind, RelationRef, RenameMatch, SavedQuery, Secret, SecretError,
-    SecretKey, ServerUrl, SessionOptions, Sort, SyncState, WatchEvent, Workspace, WorkspaceItem,
-    WorkspaceWatcher, WriteError, connect, display_key, migrate_legacy_passwords, move_secret,
-    plan_edit, resolve_key_passphrase, resolve_secret, secret_env_var, secret_renames, seen_text,
-    seen_workspace, suggested_file_name, team_logout, tls_key_is_encrypted, trust_host_key,
+    EditError, EditPlan, Engine, FileKind, FileOpenError, FolderPath, GrantState, HostKey,
+    LogoutError, ObjectKey, ObjectRef, OpenError, RelationKind, RelationRef, RenameMatch,
+    SavedQuery, Secret, SecretError, SecretKey, ServerUrl, SessionOptions, Sort, SyncState,
+    WatchEvent, Workspace, WorkspaceItem, WorkspaceWatcher, WriteError, connect, display_key,
+    file_session_dir, file_workspace, migrate_legacy_passwords, move_secret, plan_edit,
+    probe_writable, resolve_key_passphrase, resolve_secret, secret_env_var, secret_renames,
+    seen_text, seen_workspace, sniff, suggested_file_name, team_logout, tls_key_is_encrypted,
+    trust_host_key,
 };
 use futures_util::FutureExt as _;
 use futures_util::future::{Either, Shared, join, join_all, select};
@@ -42,8 +44,8 @@ use gpui_kit::{
 };
 
 use crate::app::{
-    BrowseSaved, PIN_EPOCH, SavedState, Services, SortSaved, TabState, TableState, WindowState,
-    WorkspaceSession, recent_status,
+    BrowseSaved, PIN_EPOCH, RecentFile, SavedState, Services, SortSaved, TabState, TableState,
+    WindowState, WorkspaceSession, recent_status,
 };
 use crate::approvals::{
     APPROVAL_POLL, Answer, answered_elsewhere_notice, approved_notice, ask_approval, denied_notice,
@@ -410,6 +412,23 @@ pub async fn wait_capped(
 // Where an opened workspace came from, which decides how it is remembered.
 enum Source {
     Folder(PathBuf),
+    File(OpenFile),
+}
+
+/// A database file open on its own, in place of a workspace folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenFile {
+    /// The file's canonical path.
+    pub path: PathBuf,
+    /// What the file holds.
+    pub kind: FileKind,
+    /// Whether its connection opens read-write.
+    pub writable: bool,
+}
+
+/// The notice when a file remembered writable opens read-only this time, and `why`.
+pub fn reopened_read_only(file_name: &str, why: &str) -> String {
+    format!("{file_name} opened read-only: {why}")
 }
 
 /// The root view of the main window.
@@ -443,6 +462,8 @@ pub struct Shell {
     recent_tables: Vec<TableRef>,
     requested: Option<PathBuf>,
     workspace: Option<Arc<Workspace>>,
+    // Set while the workspace is a database file's own, which has no folder behind it.
+    file: Option<OpenFile>,
     // The installed workspace's connection list as the session keeps it, computed once per install.
     seen: Option<String>,
     // The pre-upgrade connection list frozen at open, until a migration pass clears it.
@@ -686,6 +707,7 @@ impl Shell {
             recent_tables: Vec::new(),
             requested: dir.clone(),
             workspace: None,
+            file: None,
             seen: None,
             legacy_baseline: None,
             migration: None,
@@ -1133,7 +1155,11 @@ impl Shell {
             pin_epoch: PIN_EPOCH,
             legacy_baseline: self.legacy_baseline.clone(),
         };
-        self.update_saved(move |s| s.put_session(session.clone()), cx);
+        if self.file.is_some() {
+            self.update_saved(move |s| s.put_file_session(session.clone()), cx);
+        } else {
+            self.update_saved(move |s| s.put_session(session.clone()), cx);
+        }
     }
 
     // Writes every tab's draft now, before the tabs go away; answers how many edited tabs
@@ -1148,6 +1174,11 @@ impl Shell {
     /// The open workspace, if any.
     pub fn workspace(&self) -> Option<&Arc<Workspace>> {
         self.workspace.as_ref()
+    }
+
+    /// The database file open on its own, if the workspace is one's.
+    pub fn file(&self) -> Option<&OpenFile> {
+        self.file.as_ref()
     }
 
     /// The open team dialog, if any.
@@ -2986,6 +3017,7 @@ impl Shell {
 
     fn clear_workspace(&mut self) {
         self.workspace = None;
+        self.file = None;
         self.seen = None;
         self.legacy_baseline = None;
         self.migration = None;
@@ -3024,6 +3056,97 @@ impl Shell {
         cx.notify();
     }
 
+    /// Opens the database file at `path` as a one-connection session of its own, read-only
+    /// unless an earlier unlock is remembered and still holds, and lists it as a recent file.
+    /// On failure the welcome view shows the error and any open workspace is closed.
+    pub fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.shut_workspace(window, cx);
+        if let Err(e) = self.try_open_file(&path, window, cx) {
+            self.clear_workspace();
+            eprintln!("dbento: {e}");
+            self.error = Some(crate::labels::sentence(&e));
+        }
+        self.recent = recent_status(&self.saved.recent_workspaces);
+        self.show_approvals(cx);
+        cx.notify();
+    }
+
+    fn try_open_file(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let canonical = std::fs::canonicalize(path).map_err(|e| {
+            let error = if e.kind() == std::io::ErrorKind::NotFound {
+                FileOpenError::NotFound {
+                    path: path.to_owned(),
+                }
+            } else {
+                FileOpenError::Io {
+                    path: path.to_owned(),
+                    message: e.to_string(),
+                }
+            };
+            error.to_string()
+        })?;
+        let kind = sniff(&canonical).map_err(|e| e.to_string())?;
+        if kind == FileKind::Script {
+            return Err(format!(
+                "{}: opening .sql scripts is not available yet",
+                path.display()
+            ));
+        }
+        // A remembered unlock is probed again, since the file may have been write-protected
+        // since; a failed probe opens read-only this time but keeps the unlock remembered.
+        let remembered = self
+            .saved
+            .recent_file(&canonical)
+            .is_some_and(|f| f.writable);
+        let mut downgraded = None;
+        let writable = remembered
+            && match probe_writable(&canonical, kind) {
+                Ok(()) => true,
+                Err(e) => {
+                    let name = canonical
+                        .file_name()
+                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                    downgraded = Some(reopened_read_only(&name, &e.to_string()));
+                    false
+                }
+            };
+        let files = self.services.paths.files.clone();
+        let dir = file_session_dir(&files, &canonical);
+        let ws = file_workspace(&canonical, kind, !writable, dir).map_err(|e| e.to_string())?;
+        let evicted = self.saved.evicted_by(&canonical);
+        let file = OpenFile {
+            path: canonical.clone(),
+            kind,
+            writable,
+        };
+        self.adopt(ws, Source::File(file), window, cx);
+        let recent = RecentFile::new(canonical, kind, remembered);
+        let root = files.clone();
+        self.update_saved(move |s| s.remember_file(recent.clone(), &root), cx);
+        // A file pushed off the list takes its unsaved tab texts with it, off the UI thread.
+        if !evicted.is_empty() {
+            let drafts = Drafts::new(self.services.paths.drafts.clone());
+            cx.background_spawn(async move {
+                for gone in evicted {
+                    for draft in drafts.load(&file_session_dir(&files, &gone)) {
+                        let _ = drafts.remove(&draft.id);
+                    }
+                }
+            })
+            .detach();
+        }
+        if let Some(text) = downgraded {
+            let kind = ui::NoticeKind::Warning;
+            ui::notice(window, cx, ui::Notice { text, kind });
+        }
+        Ok(())
+    }
+
     /// Installs an opened workspace as the window's: its sidebar, history dock, watcher and
     /// team session, then restores its tabs and remembers it for the next start.
     fn adopt(
@@ -3033,9 +3156,20 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Source::Folder(dir) = source;
+        // A file's workspace is built in memory over no folder, so none of a folder's
+        // watching, team sync, legacy passwords or remembering applies to it.
+        let dir = match source {
+            Source::Folder(dir) => {
+                self.file = None;
+                Some(dir)
+            }
+            Source::File(file) => {
+                self.file = Some(file);
+                None
+            }
+        };
         // Read the last installed list before any save of this folder replaces it.
-        let session = self.saved.session(ws.dir());
+        let session = dir.as_ref().and(self.saved.session(ws.dir()));
         let previous = session.and_then(|s| s.seen.clone());
         // A session an older app wrote holds the evidence its passwords sit unpinned;
         // a newer one carries the evidence it froze, until a pass clears it.
@@ -3153,6 +3287,12 @@ impl Shell {
         self.legacy_baseline = frozen.clone();
         self.workspace = Some(ws);
         self.watch_generation = self.watch_generation.wrapping_add(1);
+        self.error = None;
+        let Some(dir) = dir else {
+            self.migration = None;
+            self.restore_tabs(window, cx);
+            return;
+        };
         self.start_watch(&real, window, cx);
         self.team = team::session_for(&real, cx).map(|session| {
             let redraw = cx.observe(&session, |_, _, cx| cx.notify());
@@ -3164,7 +3304,6 @@ impl Shell {
                 });
             (session, [redraw, settled])
         });
-        self.error = None;
         // Forgetting the folder next time is a small loss, so it never blocks opening.
         self.update_saved(
             move |s| {
@@ -6348,8 +6487,10 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let ws = self.workspace.as_ref()?;
-        let name = ws.dir().file_name().map_or_else(
-            || ws.dir().display().to_string(),
+        // In file mode the session dir is a hash, so the file names the session instead.
+        let shown = self.file.as_ref().map_or(ws.dir(), |f| f.path.as_path());
+        let name = shown.file_name().map_or_else(
+            || shown.display().to_string(),
             |n| n.to_string_lossy().into_owned(),
         );
         let others: Vec<(PathBuf, bool)> = (self.recent.iter())
