@@ -405,6 +405,15 @@ pub struct SshSecrets {
     pub key_passphrase: Option<Secret>,
     /// The login the password was read for; `None` means no pin.
     pub(crate) pinned_login: Option<String>,
+    /// Each jump host's stored secrets, keyed by the login it is dialled as.
+    pub(crate) hops: HashMap<String, HopSecrets>,
+}
+
+/// One jump host's stored secrets.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HopSecrets {
+    pub(crate) password: Option<Secret>,
+    pub(crate) passphrase: Option<Secret>,
 }
 
 impl SshSecrets {
@@ -423,12 +432,38 @@ impl SshSecrets {
             (Some(_) | None, Some(_)) | (None, None) => None,
         }
     }
+
+    /// Sets `login`'s entry, replacing only the values given as `Some`.
+    pub fn with_hop(
+        mut self,
+        login: &str,
+        password: Option<Secret>,
+        passphrase: Option<Secret>,
+    ) -> SshSecrets {
+        let entry = self.hops.entry(login.to_owned()).or_default();
+        if password.is_some() {
+            entry.password = password;
+        }
+        if passphrase.is_some() {
+            entry.passphrase = passphrase;
+        }
+        self
+    }
+
+    /// The password and key passphrase stored for jump host `login`.
+    #[doc(hidden)]
+    pub fn hop_secrets(&self, login: &str) -> (Option<&Secret>, Option<&Secret>) {
+        self.hops.get(login).map_or((None, None), |hop| {
+            (hop.password.as_ref(), hop.passphrase.as_ref())
+        })
+    }
 }
 
 /// The SSH password and key passphrase for a connection with an `ssh` table: each from the
 /// keychain first, then `DBENTO_SSH_PASSWORD_<OWNER>` or `DBENTO_SSH_KEY_PASSPHRASE_<OWNER>`.
 ///
-/// The password's entry is pinned to `resolved.login()`, so a repointed host misses it. A
+/// The password's entry is pinned to `resolved.login()`, so a repointed host misses it. Each
+/// jump host's password and passphrase come from the keychain only, under its own login. A
 /// connection without `ssh` resolves to nothing without touching the store. Only an absent or
 /// `Unavailable` keychain falls through to the environment; a failing one is an error.
 pub fn resolve_ssh_secrets(
@@ -448,7 +483,7 @@ pub fn resolve_ssh_secrets(
         Err(e) => Err(e),
     };
     let login = resolved.login();
-    Ok(SshSecrets {
+    let mut secrets = SshSecrets {
         password: slot(
             SecretKey::ssh_password_for(ws, conn, &login),
             ssh_password_env_var(owner),
@@ -458,7 +493,22 @@ pub fn resolve_ssh_secrets(
             ssh_key_passphrase_env_var(owner),
         )?,
         pinned_login: Some(login),
-    })
+        hops: HashMap::new(),
+    };
+    // A jump host's secrets live only in the keychain, pinned to the login it is dialled as;
+    // the target's environment variables never reach a hop.
+    let hop_slot = |key: SecretKey| match store.get(&key) {
+        Ok(found) => Ok(found),
+        Err(SecretError::Unavailable { .. }) => Ok(None),
+        Err(e) => Err(e),
+    };
+    for hop in &resolved.jumps {
+        let hop_login = hop.login();
+        let password = hop_slot(SecretKey::ssh_jump_password_for(ws, conn, &hop_login))?;
+        let passphrase = hop_slot(SecretKey::ssh_jump_key_passphrase_for(ws, conn, &hop_login))?;
+        secrets = secrets.with_hop(&hop_login, password, passphrase);
+    }
+    Ok(secrets)
 }
 
 /// Whether the connection's `tls_key` file reads as an encrypted PKCS#8 PEM, so it needs a

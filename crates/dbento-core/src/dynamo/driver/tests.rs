@@ -346,3 +346,85 @@ async fn keys_and_columns_of_another_region_or_a_missing_table_are_empty() {
         "another region asks nothing; a missing table is not cached"
     );
 }
+
+const IMDS_CREDENTIALS: &str = r#"{"Code":"Success","LastUpdated":"2026-11-29T00:00:00Z","Type":"AWS-HMAC","AccessKeyId":"ASIAIMDS","SecretAccessKey":"imds-secret","Token":"imds-session","Expiration":"2099-01-01T00:00:00Z"}"#;
+const ASSUME_ROLE: &str = "<AssumeRoleResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><AssumeRoleResult><AssumedRoleUser><AssumedRoleId>AROADBENTO:dbento</AssumedRoleId><Arn>arn:aws:sts::123456789012:assumed-role/dbento/dbento</Arn></AssumedRoleUser><Credentials><AccessKeyId>ASIAROLE</AccessKeyId><SecretAccessKey>role-secret</SecretAccessKey><SessionToken>role-session</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleResult><ResponseMetadata><RequestId>dbento</RequestId></ResponseMetadata></AssumeRoleResponse>";
+
+#[tokio::test]
+async fn credentials_resolve_on_the_direct_client_and_only_the_api_rides_the_tunnel() {
+    use crate::Workspace;
+    use crate::aws::replay::{RawReplay, RawReply};
+    use crate::aws::tunnel::fake_server::{Dials, FakeServer, ca_roots, up};
+    use crate::aws::tunnel::tunnelled_client_with;
+    use crate::session::ConnectParams;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("aws-config");
+    std::fs::write(
+        &config,
+        "[profile ec2]\nrole_arn = arn:aws:iam::123456789012:role/dbento\ncredential_source = Ec2InstanceMetadata\n",
+    )
+    .unwrap();
+    let ws = Workspace::from_text(
+        dir.path().to_path_buf(),
+        &dir.path().join("dbento.toml"),
+        "dbento = 1\n[connections.dy]\nengine = \"dynamodb\"\nregion = \"eu-west-1\"\nendpoint = \"https://dynamodb.test.invalid\"\nprofile = \"ec2\"\n",
+    )
+    .unwrap();
+    let conn = ws.declared("dy").unwrap();
+    let creds = RawReplay::new(vec![
+        RawReply::status(200)
+            .header("x-aws-ec2-metadata-token-ttl-seconds", "21600")
+            .body("imds-token"),
+        RawReply::status(200).body("dbento-role"),
+        RawReply::status(200).body(IMDS_CREDENTIALS),
+        RawReply::status(200).xml(ASSUME_ROLE),
+    ]);
+    let tls = dbento_testkit::named_tls(&["dynamodb.test.invalid"]);
+    let server = FakeServer::start(Some(&tls), true, None).await;
+    let dials = Dials::default();
+    let api = tunnelled_client_with(dials.to(server.port), up(), ca_roots(&tls));
+    let no_aws_env = |_: &str| -> Option<String> { None };
+    let session = DynamoSession::connect_with(
+        ConnectParams::for_tests(conn, None, dir.path()),
+        &no_aws_env,
+        &AwsFiles::Only(config),
+        creds.http(),
+        api,
+    )
+    .await
+    .unwrap();
+    assert_eq!(session.region, "eu-west-1");
+    let uris: Vec<String> = creds.seen().into_iter().map(|s| s.uri).collect();
+    assert_eq!(uris.len(), 4, "{uris:?}");
+    assert!(
+        uris[..3]
+            .iter()
+            .all(|u| u.starts_with("http://169.254.169.254/")),
+        "instance metadata went to the direct client: {uris:?}"
+    );
+    assert!(
+        uris[3].contains("sts."),
+        "STS went to the direct client: {uris:?}"
+    );
+    let dialled = dials.dialled();
+    assert!(!dialled.is_empty());
+    assert!(
+        dialled
+            .iter()
+            .all(|d| d == &("dynamodb.test.invalid".to_owned(), 443)),
+        "only the DynamoDB endpoint went through the tunnel: {dialled:?}"
+    );
+    let api_seen = server.seen();
+    assert_eq!(
+        api_seen[0].target.as_deref(),
+        Some("DynamoDB_20120810.ListTables")
+    );
+    assert!(
+        api_seen[0]
+            .authorization
+            .as_deref()
+            .is_some_and(|a| a.contains("Credential=ASIAROLE/")),
+        "the ping was signed with the role's keys: {api_seen:?}"
+    );
+}

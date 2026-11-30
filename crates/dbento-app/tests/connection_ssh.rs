@@ -1,7 +1,7 @@
 //! The connection form's SSH section: shown for tunnelled engines once ticked, with its
 //! notes, and written to dbento.toml as an `ssh` table under the entry.
 use crate::support::{self, click_id, fill, form, label_of, opened, present, wait_real};
-use dbento_app::connection_dialog::Field;
+use dbento_app::connection_dialog::{Field, JumpHosts, JumpSecret};
 use dbento_app::ssh_form::{
     SSH_HOST_NOTE, SSH_IDENTITY_WARNING, SSH_MONGO_HOST_NOTE, SSH_PLAINTEXT_NOTE,
 };
@@ -259,4 +259,244 @@ fn a_mongodb_form_shows_where_its_hosts_resolve(cx: &mut TestAppContext) {
         !present(cx, o.win, "conn-ssh-plaintext"),
         "TLS lives in the uri"
     );
+}
+
+/// `tun` with two jump hosts written in the ssh table.
+const TUNJ: &str = "\n[connections.tun]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.tun.ssh]\nhost = \"jump\"\nuser = \"ops\"\njump = [\"ops@bastion\", \"dev@inner:2222\"]\n";
+
+#[gpui_kit::test]
+fn renaming_in_the_form_carries_the_hop_entries(cx: &mut TestAppContext) {
+    let o = opened(cx, "", TUNJ, 0);
+    let (st, dir) = store_and_dir(cx, &o);
+    let bastion = |n: &str| SecretKey::ssh_jump_password(&dir, n, "ops@bastion:22");
+    let inner = |n: &str| SecretKey::ssh_jump_key_passphrase(&dir, n, "dev@inner:2222");
+    st.set(&bastion("tun"), &Secret::new("x")).unwrap();
+    st.set(&inner("tun"), &Secret::new("x")).unwrap();
+    support::gear(cx, o.win, "tun");
+    form(cx, &o);
+    fill(cx, &o, Field::Name, "tun2");
+    click_id(cx, o.win, "conn-save");
+    wait_real(cx, "the moved hop entries", |_| {
+        st.get(&bastion("tun2")).unwrap().is_some() && st.get(&inner("tun2")).unwrap().is_some()
+    });
+    assert!(
+        st.get(&bastion("tun")).unwrap().is_none(),
+        "old hop password entry gone"
+    );
+    assert!(
+        st.get(&inner("tun")).unwrap().is_none(),
+        "old hop passphrase entry gone"
+    );
+}
+
+/// `tun` whose only jump host shares the SSH server's endpoint, which resolution refuses.
+const TUN_BAD_JUMP: &str = "\n[connections.tun]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.tun.ssh]\nhost = \"jump\"\nuser = \"ops\"\njump = [\"ops@jump\"]\n";
+
+fn jump_value(cx: &mut TestAppContext, o: &support::Opened, n: usize, which: JumpSecret) -> String {
+    let input = form(cx, o).read_with(cx, |f, _| f.jump_input(n, which).unwrap());
+    input.read_with(cx, |s, _| s.value().to_string())
+}
+
+fn type_hop(cx: &mut TestAppContext, o: &support::Opened, n: usize, which: JumpSecret, text: &str) {
+    let input = form(cx, o).read_with(cx, |f, _| f.jump_input(n, which).unwrap());
+    cx.update_window(o.win, |_, w, cx| {
+        input.update(cx, |s, cx| s.set_value(text.to_owned(), w, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn edit_connection_lists_each_jump_host_with_empty_fields(cx: &mut TestAppContext) {
+    let o = opened(cx, "", TUNJ, 0);
+    let (st, dir) = store_and_dir(cx, &o);
+    st.set(
+        &SecretKey::ssh_jump_password(&dir, "tun", "ops@bastion:22"),
+        &Secret::new("x"),
+    )
+    .unwrap();
+    support::gear(cx, o.win, "tun");
+    form(cx, &o);
+    wait_real(cx, "the jump hosts", |cx| {
+        present(cx, o.win, "conn-jump-hosts")
+    });
+    assert_eq!(
+        label_of(cx, o.win, "conn-jump-1-login").as_deref(),
+        Some("ops@bastion:22"),
+        "hop 1 by login"
+    );
+    assert_eq!(
+        label_of(cx, o.win, "conn-jump-2-login").as_deref(),
+        Some("dev@inner:2222"),
+        "hop 2 by login"
+    );
+    for id in [
+        "conn-jump-1-password",
+        "conn-jump-1-key-passphrase",
+        "conn-jump-2-password",
+        "conn-jump-2-key-passphrase",
+    ] {
+        assert!(present(cx, o.win, id), "{id}");
+    }
+    assert_eq!(
+        jump_value(cx, &o, 1, JumpSecret::Password),
+        "",
+        "never prefilled, even with an entry stored"
+    );
+    assert!(!present(cx, o.win, "conn-jump-3-login"), "two hops only");
+}
+
+#[gpui_kit::test]
+fn typed_hop_values_pair_with_the_shown_login_and_vanish_with_ssh_off(cx: &mut TestAppContext) {
+    let o = opened(cx, "", TUNJ, 0);
+    support::gear(cx, o.win, "tun");
+    form(cx, &o);
+    wait_real(cx, "the jump hosts", |cx| {
+        present(cx, o.win, "conn-jump-hosts")
+    });
+    type_hop(cx, &o, 2, JumpSecret::KeyPassphrase, "hk2");
+    let typed = form(cx, &o).read_with(cx, |f, cx| f.typed_jump_secrets(cx));
+    let shown: Vec<(String, bool, Option<String>)> = typed
+        .iter()
+        .map(|(l, p, k)| {
+            (
+                l.clone(),
+                p.is_some(),
+                k.as_ref().map(|s| s.expose().to_owned()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        vec![
+            ("ops@bastion:22".to_owned(), false, None),
+            ("dev@inner:2222".to_owned(), false, Some("hk2".to_owned())),
+        ],
+        "each hop with its shown login, empty as None"
+    );
+    click_id(cx, o.win, "conn-ssh");
+    assert!(
+        !present(cx, o.win, "conn-jump-hosts"),
+        "the section follows the tick"
+    );
+    let off = form(cx, &o).read_with(cx, |f, cx| f.typed_jump_secrets(cx));
+    assert!(off.is_empty(), "nothing typed counts with SSH off");
+}
+
+#[gpui_kit::test]
+fn a_direct_tunnel_or_a_new_connection_has_no_jump_section(cx: &mut TestAppContext) {
+    let o = opened(cx, "", TUN, 0);
+    support::gear(cx, o.win, "tun");
+    let f = form(cx, &o);
+    wait_real(cx, "the resolution", |cx| {
+        f.read_with(cx, |f, _| *f.jump_hosts() != JumpHosts::Loading)
+    });
+    assert!(
+        !present(cx, o.win, "conn-jump-hosts"),
+        "no hops, no section"
+    );
+    click_id(cx, o.win, "conn-cancel");
+    wait_real(cx, "the dialog closes", |cx| {
+        !present(cx, o.win, "conn-dialog")
+    });
+    new_pg(cx, &o);
+    click_id(cx, o.win, "conn-ssh");
+    assert!(
+        !present(cx, o.win, "conn-jump-hosts"),
+        "a new connection has no saved route"
+    );
+}
+
+#[gpui_kit::test]
+fn an_unresolvable_route_shows_one_dim_line_and_no_fields(cx: &mut TestAppContext) {
+    let o = opened(cx, "", TUN_BAD_JUMP, 0);
+    support::gear(cx, o.win, "tun");
+    form(cx, &o);
+    wait_real(cx, "the error line", |cx| {
+        present(cx, o.win, "conn-jump-error")
+    });
+    let line = label_of(cx, o.win, "conn-jump-error").unwrap();
+    assert!(line.starts_with("Jump hosts cannot be shown: "), "{line}");
+    assert!(!present(cx, o.win, "conn-jump-1-password"), "no fields");
+    assert!(!present(cx, o.win, "conn-jump-hosts"), "no section");
+}
+
+/// `tun` through `bastion`, whose user comes from the test home's ssh config.
+const TUN_BASTION: &str = "\n[connections.tun]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.tun.ssh]\nhost = \"jump\"\nuser = \"ops\"\njump = [\"bastion\"]\n";
+
+#[gpui_kit::test]
+fn saving_stores_each_typed_hop_secret_under_its_login(cx: &mut TestAppContext) {
+    let o = opened(cx, "", TUNJ, 0);
+    let (st, dir) = store_and_dir(cx, &o);
+    support::gear(cx, o.win, "tun");
+    form(cx, &o);
+    wait_real(cx, "the jump hosts", |cx| {
+        present(cx, o.win, "conn-jump-hosts")
+    });
+    type_hop(cx, &o, 1, JumpSecret::Password, "hp1");
+    type_hop(cx, &o, 2, JumpSecret::KeyPassphrase, "hk2");
+    click_id(cx, o.win, "conn-save");
+    let p1 = SecretKey::ssh_jump_password(&dir, "tun", "ops@bastion:22");
+    let k2 = SecretKey::ssh_jump_key_passphrase(&dir, "tun", "dev@inner:2222");
+    wait_real(cx, "the stored hop secrets", |_| {
+        st.get(&p1).unwrap().is_some() && st.get(&k2).unwrap().is_some()
+    });
+    assert_eq!(
+        st.get(&p1).unwrap().unwrap().expose(),
+        "hp1",
+        "hop 1's password"
+    );
+    assert_eq!(
+        st.get(&k2).unwrap().unwrap().expose(),
+        "hk2",
+        "hop 2's passphrase"
+    );
+    assert!(
+        st.get(&SecretKey::ssh_password(&dir, "tun", "ops@jump:22"))
+            .unwrap()
+            .is_none(),
+        "the target's password slot is untouched"
+    );
+    let text = toml(&o);
+    assert!(
+        !text.contains("hp1") && !text.contains("hk2"),
+        "never in the file: {text}"
+    );
+}
+
+#[gpui_kit::test]
+fn a_hop_login_that_changed_under_the_dialog_stores_nothing_and_says_so(cx: &mut TestAppContext) {
+    let o = opened(cx, "", TUN_BASTION, 0);
+    let (st, dir) = store_and_dir(cx, &o);
+    support::gear(cx, o.win, "tun");
+    form(cx, &o);
+    wait_real(cx, "the jump hosts", |cx| {
+        present(cx, o.win, "conn-jump-hosts")
+    });
+    assert_eq!(
+        label_of(cx, o.win, "conn-jump-1-login").as_deref(),
+        Some("tester@bastion:22"),
+        "the home's user, before the config names one"
+    );
+    // The app's SSH home is `<files>/ssh-home`; a config edit now resolves the hop as `dev`.
+    let ssh_dir = o.files.path().join("ssh-home/.ssh");
+    std::fs::create_dir_all(&ssh_dir).unwrap();
+    std::fs::write(ssh_dir.join("config"), "Host bastion\n  User dev\n").unwrap();
+    type_hop(cx, &o, 1, JumpSecret::Password, "hp1");
+    click_id(cx, o.win, "conn-save");
+    wait_real(cx, "the notice", |cx| present(cx, o.win, "save-error-ok"));
+    let detail = label_of(cx, o.win, "confirm-detail").unwrap();
+    assert!(
+        detail.contains("jump host 1 is now dev@bastion:22"),
+        "{detail}"
+    );
+    assert!(!detail.contains("hp1"), "never the secret: {detail}");
+    for login in ["tester@bastion:22", "dev@bastion:22"] {
+        assert!(
+            st.get(&SecretKey::ssh_jump_password(&dir, "tun", login))
+                .unwrap()
+                .is_none(),
+            "nothing stored under {login}"
+        );
+    }
 }

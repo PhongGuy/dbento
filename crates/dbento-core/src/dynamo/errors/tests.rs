@@ -1,7 +1,11 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use super::*;
 use crate::aws::identity::{STATIC_SOURCE, auth_hint};
+use crate::aws::tunnel::fake_server::{Dials, FakeServer, alive, up};
+use crate::aws::tunnel::{AliveFn, tunnelled_client_with};
 use crate::dynamo::client::{CallError, DynamoClient, StatementRequest};
 use crate::dynamo::ops::DynamoOp;
 use crate::dynamo::replay::{Replay, Reply, SECRET, TARGET, aws_error, page, test_settings};
@@ -288,4 +292,117 @@ async fn an_auth_refusal_at_connect_names_the_credential_source() {
         ),
         other => panic!("{other:?}"),
     }
+}
+
+/// A client whose endpoint is reachable only through `dials`; `alive` says whether the link is up.
+fn tunnelled(dials: &Dials, port: u16, alive: AliveFn) -> DynamoClient {
+    let mut settings = test_settings(false, None);
+    settings.endpoint = Some("http://dynamodb.test.invalid:8000".to_owned());
+    DynamoClient::new(
+        settings,
+        tunnelled_client_with(dials.to(port), alive, Vec::new()),
+    )
+}
+
+fn select() -> StatementRequest<'static> {
+    StatementRequest {
+        kind: Kind::Select,
+        text: "SELECT pk FROM \"t\"",
+        next_token: None,
+        consistent_read: false,
+    }
+}
+
+#[tokio::test]
+async fn a_refused_channel_is_ssh_at_connect_and_on_statements_and_only_reads_retry() {
+    let server = FakeServer::start(None, false, None).await;
+    let dials = Dials::default();
+    dials.refuse.store(true, Ordering::SeqCst);
+    let client = tunnelled(&dials, server.port, up());
+    let e = client.list_tables(None, Some(1)).await.unwrap_err();
+    match connect_error(e, TARGET, "hint") {
+        Some(ConnectError::SshTunnel { message }) => assert!(
+            message.contains("would not open a channel to dynamodb.test.invalid:8000"),
+            "{message}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert!(dials.dialled().len() >= 2, "the ping is a read and retried");
+    let before = dials.dialled().len();
+    match execute_error(client.execute_statement(select()).await.unwrap_err()) {
+        ExecuteError::Database { code, message, .. } => {
+            assert_eq!(code, "ssh");
+            assert!(message.contains("would not open a channel"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(dials.dialled().len() >= before + 2, "a select is retried");
+    let before = dials.dialled().len();
+    let e = execute_error(client.execute_statement(insert()).await.unwrap_err());
+    assert!(
+        matches!(&e, ExecuteError::Database { code, .. } if code == "ssh"),
+        "{e:?}"
+    );
+    assert_eq!(
+        dials.dialled().len(),
+        before + 1,
+        "a write gets one attempt"
+    );
+    assert!(server.seen().is_empty());
+}
+
+#[tokio::test]
+async fn with_the_link_down_connect_names_the_tunnel_and_a_statement_ends_the_session() {
+    let dials = Dials::default();
+    let flag = Arc::new(AtomicBool::new(false));
+    let client = tunnelled(&dials, 1, alive(&flag));
+    let e = client.list_tables(None, Some(1)).await.unwrap_err();
+    match connect_error(e, TARGET, "hint") {
+        Some(ConnectError::SshTunnel { message }) => assert_eq!(
+            message,
+            "the SSH tunnel closed (the SSH server ended the connection)"
+        ),
+        other => panic!("{other:?}"),
+    }
+    let e = execute_error(client.execute_statement(select()).await.unwrap_err());
+    assert!(
+        matches!(&e, ExecuteError::SessionEnded { reason } if reason == "the SSH tunnel closed; reconnect"),
+        "{e:?}"
+    );
+    assert!(
+        dials.dialled().is_empty(),
+        "nothing dialled, nothing retried"
+    );
+}
+
+#[tokio::test]
+async fn a_link_that_dies_mid_statement_ends_the_session_without_a_retry() {
+    let flag = Arc::new(AtomicBool::new(true));
+    let server = FakeServer::start(None, true, Some((1, Arc::clone(&flag)))).await;
+    let dials = Dials::default();
+    let client = tunnelled(&dials, server.port, alive(&flag));
+    client.list_tables(None, Some(1)).await.unwrap();
+    let e = execute_error(client.execute_statement(select()).await.unwrap_err());
+    assert!(matches!(&e, ExecuteError::SessionEnded { .. }), "{e:?}");
+    assert_eq!(
+        dials.dialled().len(),
+        1,
+        "the statement rode the pooled channel"
+    );
+    assert_eq!(server.seen().len(), 2, "and was not retried");
+}
+
+#[tokio::test]
+async fn a_dead_pooled_channel_with_the_link_up_stays_transport() {
+    // The server drops every request after the first unanswered; the link stays up.
+    let unrelated = Arc::new(AtomicBool::new(true));
+    let server = FakeServer::start(None, true, Some((1, unrelated))).await;
+    let dials = Dials::default();
+    let client = tunnelled(&dials, server.port, up());
+    client.list_tables(None, Some(1)).await.unwrap();
+    let e = execute_error(client.execute_statement(insert()).await.unwrap_err());
+    assert!(
+        matches!(&e, ExecuteError::Database { code, .. } if code == "transport"),
+        "{e:?}"
+    );
 }

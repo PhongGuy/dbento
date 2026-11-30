@@ -18,7 +18,8 @@ use aws_sdk_dynamodb::types::{
 };
 use aws_smithy_http_client::tls::{self, rustls_provider::CryptoMode};
 
-use crate::moto::{Moto, dy_source, moto};
+use crate::OnNetwork;
+use crate::moto::{Moto, dy_source, moto, moto_on_network};
 
 /// The environment variable the generated connection reads its secret key from.
 pub const DY_SECRET_VAR: &str = "DBENTO_SECRET_TEST_DY";
@@ -423,4 +424,25 @@ pub async fn dynamo_db() -> DynamoDb {
     };
     db.seed().await;
     db
+}
+
+/// A seeded region on a fresh Moto container joined to `network` under a fresh alias, port 5000
+/// published on 127.0.0.1 only. Always a container: `DBENTO_DYNAMO_URL` is ignored.
+pub async fn moto_on(network: &str) -> (DynamoDb, OnNetwork) {
+    let alias = crate::network_alias("moto");
+    let server = moto_on_network(network, &alias).await;
+    let id = server.container_id().unwrap_or_default().to_owned();
+    let lease = RegionLease::take(server.endpoint()).await;
+    let db = DynamoDb {
+        client: client(server.endpoint(), lease.region()),
+        server,
+        lease,
+    };
+    db.seed().await;
+    let on = OnNetwork {
+        alias,
+        id,
+        ca_pem: None,
+    };
+    (db, on)
 }

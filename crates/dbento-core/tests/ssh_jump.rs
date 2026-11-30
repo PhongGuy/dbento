@@ -2,12 +2,13 @@
 //! as the final SSH server, which only the jump host can reach.
 use crate::ssh_support::{passphrase, password, scalar};
 use dbento_core::{
-    ConnectError, ConnectionConfig, HostKeyStatus, ResolvedSsh, Secret, SessionOptions,
-    SshChainCheck, SshEnv, SshHome, SshHop, SshSecrets, StatePaths, Workspace, connect,
-    probe_host_key, resolve_ssh, trust_host_key,
+    ConnectError, ConnectionConfig, HostKeyStatus, MemoryStore, ResolvedSsh, Secret, SecretKey,
+    SecretStore, SessionOptions, SshChainCheck, SshEnv, SshHome, SshHop, SshSecrets, StatePaths,
+    Workspace, connect, probe_host_key, resolve_ssh, resolve_ssh_secrets, trust_host_key,
 };
 use dbento_testkit::{
-    InnerSshd, SSH_KEY_PASSPHRASE, SSH_KEY_USER, SSH_PASSWORD, SSH_USER, SshNet, ssh_net, sshd_on,
+    InnerSshd, SSH_KEY_PASSPHRASE, SSH_KEY_USER, SSH_NOFWD_USER, SSH_PASSWORD, SSH_USER, SshNet,
+    ssh_net, sshd_on,
 };
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -131,6 +132,20 @@ async fn settles(what: &str, mut done: impl AsyncFnMut() -> bool) {
         assert!(Instant::now() < deadline, "{what} never happened");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// Runs one SSLRequest through `link` and asserts Postgres answered `S`.
+async fn answers(c: &Chain, link: &SshChainCheck, what: &str) {
+    let reply = link
+        .exchange(c.net.db_host(), c.net.db_port(), &SSL_REQUEST)
+        .await
+        .unwrap();
+    assert_eq!(reply.first(), Some(&b'S'), "{what}: {reply:?}");
+}
+
+/// Every `flag` in `message` is the jump-host form `flag --jump 1`.
+fn only_jump_forms(message: &str, flag: &str) -> bool {
+    message.matches(flag).count() == message.matches(&format!("{flag} --jump 1")).count()
 }
 
 #[tokio::test]
@@ -292,16 +307,23 @@ async fn the_final_password_is_never_offered_to_a_jump_host() {
                 c.hop_login(SSH_USER)
             );
             assert!(message.contains(&who), "names the hop: {message}");
+            let missing = format!("password: not stored for {}", c.hop_login(SSH_USER));
             assert!(
-                !message.contains("password:"),
-                "no password step on a hop: {message}"
+                message.contains(&missing),
+                "the hop's own slot is empty: {message}"
             );
-            for flag in ["--ssh-password", "--ssh-key-passphrase"] {
-                assert!(
-                    !message.contains(flag),
-                    "never points at the target's secrets: {message}"
-                );
-            }
+            assert!(
+                message.contains("`dbento secret set --ssh-password --jump 1 pg`"),
+                "points at the hop's slot: {message}"
+            );
+            assert!(
+                only_jump_forms(&message, "--ssh-password"),
+                "never the target's flag: {message}"
+            );
+            assert!(
+                !message.contains("--ssh-key-passphrase"),
+                "no key, no passphrase hint: {message}"
+            );
             assert!(
                 message.contains("ssh-agent"),
                 "points at the agent: {message}"
@@ -317,7 +339,7 @@ async fn the_final_password_is_never_offered_to_a_jump_host() {
 }
 
 #[tokio::test]
-async fn the_stored_passphrase_opens_a_hop_key_and_a_wrong_one_names_no_secret_flag() {
+async fn the_shared_passphrase_opens_a_hop_key_and_a_wrong_one_points_at_the_hops_slot() {
     let c = chain(TARGET, "").await;
     c.trust(&[c.bastion_line(), c.inner_line()]);
     let r = c.resolved(vec![
@@ -333,10 +355,14 @@ async fn the_stored_passphrase_opens_a_hop_key_and_a_wrong_one_names_no_secret_f
                 message.contains("(jump host 1 of 1)"),
                 "names the hop: {message}"
             );
+            assert!(
+                message.contains("`dbento secret set --ssh-key-passphrase --jump 1 pg`"),
+                "points at the hop's passphrase slot: {message}"
+            );
             for flag in ["--ssh-password", "--ssh-key-passphrase"] {
                 assert!(
-                    !message.contains(flag),
-                    "never points at the target's secrets: {message}"
+                    only_jump_forms(&message, flag),
+                    "never the target's {flag}: {message}"
                 );
             }
         }
@@ -684,4 +710,113 @@ async fn a_stalled_direct_ssh_server_fails_a_channel_open_within_the_connect_tim
         other => panic!("expected the channel open to time out, after {took:?}: {other:?}"),
     }
     assert!(took < Duration::from_secs(12), "gave up near 4 s: {took:?}");
+}
+
+#[tokio::test]
+async fn a_hop_signs_in_with_the_password_stored_for_its_login() {
+    let c = chain(TARGET, "").await;
+    c.trust(&[c.bastion_line(), c.inner_line()]);
+    let r = c.resolved(vec![c.hop(SSH_USER, Vec::new())]);
+    let store = MemoryStore::new();
+    let hop_key = SecretKey::ssh_jump_password_for(&c.ws, c.conn(), &c.hop_login(SSH_USER));
+    store.set(&hop_key, &Secret::new(SSH_PASSWORD)).unwrap();
+    let target_key = SecretKey::ssh_password_for(&c.ws, c.conn(), &r.login());
+    store.set(&target_key, &Secret::new(SSH_PASSWORD)).unwrap();
+    let s = resolve_ssh_secrets(&c.ws, c.conn(), &r, &store, &|_: &str| None).unwrap();
+    let link = c.open(&r, &s).await.unwrap();
+    answers(&c, &link, "the hop signed in by password").await;
+}
+
+#[tokio::test]
+async fn a_password_in_the_targets_slot_or_for_another_login_never_reaches_the_hop() {
+    let c = chain(TARGET, "").await;
+    c.trust(&[c.bastion_line(), c.inner_line()]);
+    let r = c.resolved(vec![c.hop(SSH_USER, Vec::new())]);
+    let hop = c.hop_login(SSH_USER);
+    let target_slot = MemoryStore::new();
+    target_slot
+        .set(
+            &SecretKey::ssh_password_for(&c.ws, c.conn(), &hop),
+            &Secret::new(SSH_PASSWORD),
+        )
+        .unwrap();
+    let other_login = MemoryStore::new();
+    let nofwd = c.hop_login(SSH_NOFWD_USER);
+    other_login
+        .set(
+            &SecretKey::ssh_jump_password_for(&c.ws, c.conn(), &nofwd),
+            &Secret::new(SSH_PASSWORD),
+        )
+        .unwrap();
+    for (what, store) in [
+        ("the target's slot", target_slot),
+        ("another login", other_login),
+    ] {
+        let s = resolve_ssh_secrets(&c.ws, c.conn(), &r, &store, &|_: &str| None).unwrap();
+        match c.open(&r, &s).await {
+            Err(ConnectError::SshAuth { message }) => assert!(
+                message.contains(&format!("password: not stored for {hop}")),
+                "{what}: {message}"
+            ),
+            other => panic!("{what}: expected the hop's sign-in to fail: {other:?}"),
+        }
+    }
+    assert_eq!(
+        c.inner.ssh_sessions().await,
+        0,
+        "the inner sshd is never contacted"
+    );
+}
+
+#[tokio::test]
+async fn a_hops_own_passphrase_is_tried_before_the_shared_one() {
+    let c = chain(TARGET, "").await;
+    c.trust(&[c.bastion_line(), c.inner_line()]);
+    let r = c.resolved(vec![
+        c.hop(SSH_KEY_USER, vec![c.net.client_key("ed25519_enc")]),
+    ]);
+    let login = c.hop_login(SSH_KEY_USER);
+    let own = password(SSH_PASSWORD).with_hop(&login, None, Some(Secret::new(SSH_KEY_PASSPHRASE)));
+    let mut wrong_shared = password(SSH_PASSWORD);
+    wrong_shared.key_passphrase = Some(Secret::new("wrong"));
+    let wrong_shared = wrong_shared.with_hop(&login, None, Some(Secret::new(SSH_KEY_PASSPHRASE)));
+    let mut wrong_own =
+        passphrase(SSH_KEY_PASSPHRASE).with_hop(&login, None, Some(Secret::new("wrong")));
+    wrong_own.password = Some(Secret::new(SSH_PASSWORD));
+    for (what, s) in [
+        ("its own alone", own),
+        ("a wrong shared one, the right own one", wrong_shared),
+        ("a wrong own one, the right shared one", wrong_own),
+    ] {
+        let link = c
+            .open(&r, &s)
+            .await
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        answers(&c, &link, what).await;
+    }
+}
+
+#[tokio::test]
+async fn a_hop_known_to_refuse_passwords_gets_no_password_hint() {
+    let c = chain(TARGET, "").await;
+    c.trust(&[c.bastion_line(), c.inner_line()]);
+    let r = c.resolved(vec![
+        c.hop(SSH_KEY_USER, vec![c.net.client_key("stranger1")]),
+    ]);
+    match c.open(&r, &password(SSH_PASSWORD)).await {
+        Err(ConnectError::SshAuth { message }) => {
+            assert!(message.contains("(jump host 1 of 1)"), "{message}");
+            assert!(
+                message.contains("The server accepts publickey"),
+                "methods known: {message}"
+            );
+            assert!(!message.contains("password: not stored"), "{message}");
+            assert!(!message.contains("--ssh-password"), "{message}");
+            assert!(
+                !message.contains("--ssh-key-passphrase"),
+                "an unencrypted key: {message}"
+            );
+        }
+        other => panic!("expected the stranger key to be refused: {other:?}"),
+    }
 }

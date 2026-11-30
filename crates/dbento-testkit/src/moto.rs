@@ -13,6 +13,7 @@ use testcontainers_modules::testcontainers::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use super::sshd::loopback_only;
 use super::{ATTEMPT_LABEL, NEXT_ATTEMPT, engine, remove_labelled, retry_start, sweep_orphans};
 
 /// The gate image's tag.
@@ -62,14 +63,30 @@ pub(crate) async fn moto(source: DySource) -> Moto {
             container: None,
             _permit: None,
         },
-        DySource::Container => {
-            let (endpoint, c, permit) = container().await;
-            Moto {
-                endpoint,
-                container: Some(c),
-                _permit: Some(permit),
-            }
-        }
+        DySource::Container => container_moto(None).await,
+    }
+}
+
+/// A fresh container joined to `network` as `alias`, its port published on 127.0.0.1 only.
+#[cfg(feature = "dynamodb")]
+pub(crate) async fn moto_on_network(network: &str, alias: &str) -> Moto {
+    container_moto(Some((network, alias))).await
+}
+
+async fn container_moto(on: Option<(&str, &str)>) -> Moto {
+    let (endpoint, c, permit) = container(on).await;
+    Moto {
+        endpoint,
+        container: Some(c),
+        _permit: Some(permit),
+    }
+}
+
+#[cfg(feature = "dynamodb")]
+impl Moto {
+    /// The container's id, when this server is one.
+    pub(crate) fn container_id(&self) -> Option<&str> {
+        self.container.as_ref().map(|c| c.id())
     }
 }
 
@@ -108,8 +125,10 @@ fn slots() -> Arc<Semaphore> {
 }
 
 /// Starts the gate image labelled and memory-capped, retried when its host port turns out to be
-/// taken, and waits until it answers.
-async fn container() -> (String, ContainerAsync<GenericImage>, OwnedSemaphorePermit) {
+/// taken, and waits until it answers. With `on`, it joins that network under that name.
+async fn container(
+    on: Option<(&str, &str)>,
+) -> (String, ContainerAsync<GenericImage>, OwnedSemaphorePermit) {
     let permit = slots()
         .acquire_owned()
         .await
@@ -121,12 +140,23 @@ async fn container() -> (String, ContainerAsync<GenericImage>, OwnedSemaphorePer
             std::process::id(),
             NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed)
         );
-        let request = GenericImage::new("motoserver/moto", MOTO_TAG)
+        let image = GenericImage::new("motoserver/moto", MOTO_TAG)
             .with_exposed_port(ContainerPort::Tcp(MOTO_PORT))
-            .with_host_config_modifier(|h| h.memory = Some(512 << 20))
             .with_label("dbento.role", "test")
             .with_label("dbento.pid", std::process::id().to_string())
             .with_label(ATTEMPT_LABEL, attempt.clone());
+        // One modifier only, since a second replaces the first: the networked start also
+        // narrows publishing to loopback, which a networked request otherwise widens.
+        let request = match on {
+            None => image.with_host_config_modifier(|h| h.memory = Some(512 << 20)),
+            Some((network, alias)) => image
+                .with_network(network.to_owned())
+                .with_container_name(alias.to_owned())
+                .with_host_config_modifier(|h| {
+                    h.memory = Some(512 << 20);
+                    loopback_only(h, &["5000/tcp"]);
+                }),
+        };
         async move {
             match request.start().await {
                 Ok(container) => Ok(container),

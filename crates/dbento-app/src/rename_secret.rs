@@ -13,6 +13,7 @@ use dbento_core::{
 
 use crate::app::EnvLookup;
 use crate::confirm::{Ask, Choice};
+use crate::ssh::jump_logins;
 
 /// The keychain entries one rename moves, each as (key under the old name, key under the new).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +29,9 @@ pub struct RenameKeys {
     /// The old pinned SSH password entry and why it stays: another login, or the new side does
     /// not resolve.
     pub ssh_password_stays: Option<(SecretKey, String)>,
+    /// Each jump host entry pair (password, then passphrase, per hop in the new route's order)
+    /// whose login is on both routes; empty without a home or when either side does not resolve.
+    pub ssh_jump: Vec<(SecretKey, SecretKey)>,
 }
 
 /// Per slot: whether the old name holds a secret, and whether the new name already does.
@@ -51,6 +55,10 @@ pub struct Held {
     pub ssh_passphrase_taken: bool,
     /// The SSH password entry that stays under its old login holds a secret.
     pub ssh_password_left: bool,
+    /// Some jump host entry is held under the old name.
+    pub ssh_jump: bool,
+    /// Every held jump host entry already has a value under the new name.
+    pub ssh_jump_taken: bool,
 }
 
 impl Held {
@@ -60,7 +68,7 @@ impl Held {
     }
 
     /// Per slot in display order: whether the move would carry it, and its name.
-    fn moves(&self) -> [(bool, &'static str); 4] {
+    fn moves(&self) -> [(bool, &'static str); 5] {
         [
             (self.password && !self.password_taken, "password"),
             (self.passphrase && !self.passphrase_taken, "key passphrase"),
@@ -72,6 +80,7 @@ impl Held {
                 self.ssh_passphrase && !self.ssh_passphrase_taken,
                 "SSH key passphrase",
             ),
+            (self.ssh_jump && !self.ssh_jump_taken, "jump host secrets"),
         ]
     }
 }
@@ -85,9 +94,12 @@ pub fn rename_keys(
     home: Option<&SshHome>,
 ) -> RenameKeys {
     let both = |a: Option<SecretKey>, b: Option<SecretKey>| a.zip(b);
-    let (ssh_password, ssh_password_stays) = match (r.ssh, home) {
-        (true, Some(home)) => ssh_password_keys(old, new, r, home),
-        (true, None) | (false, _) => (None, None),
+    let (ssh_password, ssh_password_stays, ssh_jump) = match (r.ssh, home) {
+        (true, Some(home)) => {
+            let (pair, stays) = ssh_password_keys(old, new, r, home);
+            (pair, stays, ssh_jump_keys(old, new, r, home))
+        }
+        (true, None) | (false, _) => (None, None, Vec::new()),
     };
     RenameKeys {
         password: r
@@ -114,7 +126,35 @@ pub fn rename_keys(
             })
             .flatten(),
         ssh_password_stays,
+        ssh_jump,
     }
+}
+
+/// Hop entries are pinned to their login, so a hop pairs only when its login is on both
+/// resolved routes; either side failing to resolve pairs none.
+fn ssh_jump_keys(
+    old: &Workspace,
+    new: &Workspace,
+    r: &SecretRename,
+    home: &SshHome,
+) -> Vec<(SecretKey, SecretKey)> {
+    let (Ok(was), Ok(is)) = (
+        jump_logins(old, &r.from, Some(home)),
+        jump_logins(new, &r.to, Some(home)),
+    ) else {
+        return Vec::new();
+    };
+    let mut pairs = Vec::new();
+    for login in is.iter().filter(|l| was.contains(l)) {
+        let password = old
+            .ssh_jump_password_target(&r.from, login)
+            .zip(new.ssh_jump_password_target(&r.to, login));
+        let passphrase = old
+            .ssh_jump_key_passphrase_target(&r.from, login)
+            .zip(new.ssh_jump_key_passphrase_target(&r.to, login));
+        pairs.extend(password.into_iter().chain(passphrase));
+    }
+    pairs
 }
 
 /// The SSH password pair and the staying old entry, as `RenameKeys` holds them.
@@ -184,6 +224,15 @@ pub fn probe(store: &dyn SecretStore, keys: &RenameKeys) -> Result<Held, SecretE
     if let Some((left, _)) = &keys.ssh_password_stays {
         held.ssh_password_left = has(left)?;
     }
+    // The hop entries act as one slot: it moves when some held entry has a free target.
+    let mut free = false;
+    for (from, to) in &keys.ssh_jump {
+        if has(from)? {
+            held.ssh_jump = true;
+            free |= !has(to)?;
+        }
+    }
+    held.ssh_jump_taken = held.ssh_jump && !free;
     Ok(held)
 }
 
@@ -209,6 +258,11 @@ pub fn adopt_held(
     for (pair, wanted) in slots {
         if let (Some((from, to)), true) = (pair, wanted) {
             // TargetTaken and NothingStored both leave the store as it was, which is fine here.
+            adopt_secret(store, from, to)?;
+        }
+    }
+    if held.ssh_jump && !held.ssh_jump_taken {
+        for (from, to) in &keys.ssh_jump {
             adopt_secret(store, from, to)?;
         }
     }

@@ -51,6 +51,10 @@ aws-smithy-types = "=1.9.4"
 aws-config = { version = "=1.13.2", default-features = false, features = ["rt-tokio", "sso", "credentials-process"] }
 aws-credential-types = "=1.3.1"
 aws-runtime = "=1.10.4"
+hyper = { version = "=1.12.0", default-features = false }
+hyper-util = { version = "=0.1.21", default-features = false }
+hyper-rustls = { version = "=0.27.10", default-features = false }
+tower-service = "=0.3.3"
 url = "2.5.8"
 ureq = { version = "=3.5.0", default-features = false, features = ["rustls", "platform-verifier"] }
 minisign-verify = "=0.3.0"
@@ -66,8 +70,6 @@ tokio-postgres-rustls = "0.14.0"
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-platform-verifier = "0.7.1"
 tokio-rustls = { version = "0.26.6", default-features = false }
-hyper = { version = "1.12.0", default-features = false, features = ["client", "http1"] }
-hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
 http-body-util = "0.1.5"
 ring = { version = "0.17.14", default-features = false, features = ["alloc"] }
 rustls-native-certs = "0.8.5"

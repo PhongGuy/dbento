@@ -102,12 +102,21 @@ impl ToolError {
             ConnectError::SshConnect { address, .. } => {
                 ToolError::new("ssh", format!("cannot reach the SSH server {address}"))
             }
-            ConnectError::SshAuth { .. } => ToolError::new(
-                "ssh",
-                "SSH login to this connection's server failed; run `dbento query` on it or open \
-                 it in the app to see which methods were tried"
-                    .to_owned(),
-            ),
+            ConnectError::SshAuth { message } => {
+                let advice = "SSH login to this connection's server failed; run `dbento query` \
+                              on it or open it in the app to see which methods were tried";
+                // A jump host's failure keeps the core message's head, which names only the
+                // hop's login; the tried steps after it can hold local key paths.
+                let hop = message
+                    .split_once("; tried")
+                    .map(|(head, _)| head)
+                    .filter(|head| head.contains("(jump host "));
+                let text = match hop {
+                    Some(head) => format!("{head}: {advice}"),
+                    None => advice.to_owned(),
+                };
+                ToolError::new("ssh", text)
+            }
             ConnectError::SshUnsupported { .. } => ToolError::new(
                 "ssh",
                 "this connection's SSH settings use something Dbento cannot do yet; run \
@@ -484,7 +493,29 @@ mod tests {
             "{}",
             connect.message()
         );
-        for t in [&changed, &auth, &unsupported, &connect] {
+        // A jump host's failure keeps its login head but drops the key paths in its tried steps.
+        let hop = ToolError::from_connect(&ConnectError::SshAuth {
+            message: "could not sign in as u@h:22 (jump host 1 of 2); tried key /home/x/.ssh/id: \
+                      rejected"
+                .into(),
+        });
+        assert!(
+            hop.message()
+                .starts_with("could not sign in as u@h:22 (jump host 1 of 2)"),
+            "{}",
+            hop.message()
+        );
+        let target = ToolError::from_connect(&ConnectError::SshAuth {
+            message: "could not sign in as u@h:22; tried key /home/x/.ssh/id: rejected".into(),
+        });
+        assert!(
+            target
+                .message()
+                .starts_with("SSH login to this connection's server failed"),
+            "{}",
+            target.message()
+        );
+        for t in [&changed, &auth, &unsupported, &connect, &hop, &target] {
             assert!(!t.message().contains("/home"), "{}", t.message());
         }
     }

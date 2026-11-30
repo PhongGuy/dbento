@@ -232,6 +232,32 @@ pub(crate) struct Refusal {
     pub(crate) says: String,
 }
 
+/// The saved route's jump hosts as Edit connection shows them, resolved off the UI thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JumpHosts {
+    /// Resolution is running; nothing shows yet.
+    Loading,
+    /// Each hop's login, outermost first; empty shows no section.
+    Hops(Vec<String>),
+    /// Why the route did not resolve, shown as one dim line.
+    Failed(String),
+}
+
+/// Which of a jump host's two secret fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JumpSecret {
+    /// The hop's SSH password.
+    Password,
+    /// The passphrase of the hop's encrypted key.
+    KeyPassphrase,
+}
+
+/// One shown hop's two masked inputs, created empty.
+struct JumpInputs {
+    password: Entity<InputState>,
+    passphrase: Entity<InputState>,
+}
+
 /// Where Test connection stands, shown in `conn-test-result`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TestState {
@@ -286,6 +312,10 @@ pub struct ConnectionForm {
     ssh_keepalive: bool,
     // The home folder an absolute identity file is checked against.
     ssh_home: Option<PathBuf>,
+    // The saved route's hops and, parallel to them, their typed secrets.
+    jump_hosts: JumpHosts,
+    jump_inputs: Vec<JumpInputs>,
+    _jump_changes: Vec<Subscription>,
     secret: SecretChoice,
     tls: TlsChoice,
     read_only: bool,
@@ -482,6 +512,9 @@ impl ConnectionForm {
             ssh_auth: shown.ssh.auth,
             ssh_keepalive: shown.ssh.keepalive,
             ssh_home: None,
+            jump_hosts: JumpHosts::Hops(Vec::new()),
+            jump_inputs: Vec::new(),
+            _jump_changes: Vec::new(),
             secret: shown.secret,
             tls: shown.tls,
             read_only: shown.read_only,
@@ -792,6 +825,77 @@ impl ConnectionForm {
         }
         let typed = input.read(cx).value();
         (!typed.is_empty()).then(|| Secret::new(typed.to_string()))
+    }
+
+    /// Replaces the shown hops; each hop gets two fresh masked, empty inputs.
+    pub fn set_jump_hosts(
+        &mut self,
+        hosts: JumpHosts,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let count = match &hosts {
+            JumpHosts::Hops(v) => v.len(),
+            JumpHosts::Loading | JumpHosts::Failed(_) => 0,
+        };
+        let mut masked = |hint: &'static str| {
+            cx.new(|cx| InputState::new(window, cx).masked(true).placeholder(hint))
+        };
+        self.jump_inputs = (0..count)
+            .map(|_| JumpInputs {
+                password: masked(""),
+                passphrase: masked("only for an encrypted key"),
+            })
+            .collect();
+        // A typed hop secret changes the login Test tries, as the SSH password does.
+        self._jump_changes = self
+            .jump_inputs
+            .iter()
+            .flat_map(|h| [&h.password, &h.passphrase])
+            .map(|input| {
+                cx.subscribe_in(input, window, |this, _, e: &InputEvent, _, cx| {
+                    if matches!(e, InputEvent::Change) {
+                        this.touched(cx);
+                    }
+                })
+            })
+            .collect();
+        self.jump_hosts = hosts;
+        cx.notify();
+    }
+
+    /// The jump hosts shown, or why none are.
+    pub fn jump_hosts(&self) -> &JumpHosts {
+        &self.jump_hosts
+    }
+
+    /// Hop `n`'s input (1-based), None past the list.
+    pub fn jump_input(&self, n: usize, which: JumpSecret) -> Option<Entity<InputState>> {
+        let hop = self.jump_inputs.get(n.checked_sub(1)?)?;
+        Some(match which {
+            JumpSecret::Password => hop.password.clone(),
+            JumpSecret::KeyPassphrase => hop.passphrase.clone(),
+        })
+    }
+
+    /// Each shown hop's login with what was typed (empty is None), in route order;
+    /// empty when the SSH tick is off or no hops are shown.
+    pub fn typed_jump_secrets(&self, cx: &App) -> Vec<crate::ssh::TypedHop> {
+        let JumpHosts::Hops(logins) = &self.jump_hosts else {
+            return Vec::new();
+        };
+        if !self.ssh_open() {
+            return Vec::new();
+        }
+        let typed = |input: &Entity<InputState>| {
+            let value = input.read(cx).value();
+            (!value.is_empty()).then(|| Secret::new(value.to_string()))
+        };
+        logins
+            .iter()
+            .zip(&self.jump_inputs)
+            .map(|(login, h)| (login.clone(), typed(&h.password), typed(&h.passphrase)))
+            .collect()
     }
 
     // Whether the SSH rows show: ticked, on an engine this build tunnels.
@@ -1469,6 +1573,66 @@ impl ConnectionForm {
         Self::row(label, line, cx)
     }
 
+    // A masked secret row over an input the form holds outside `Field`, as hop secrets are.
+    fn secret_row(
+        label: &'static str,
+        id: SharedString,
+        input: &Entity<InputState>,
+        cx: &App,
+    ) -> AnyElement {
+        let input = Self::styled(Input::new(input), true, cx).mask_toggle();
+        Self::row(label, div().id(id).test_support().child(input), cx)
+    }
+
+    // The saved route's hops, each by login with its two secret rows, or one dim line saying
+    // why the route did not resolve. Nothing while loading or without hops.
+    fn jump_rows(&self, cx: &App) -> Option<AnyElement> {
+        match &self.jump_hosts {
+            JumpHosts::Loading => None,
+            JumpHosts::Hops(v) if v.is_empty() => None,
+            JumpHosts::Failed(why) => {
+                let says = SharedString::from(format!("Jump hosts cannot be shown: {why}"));
+                let line = div()
+                    .id("conn-jump-error")
+                    .aria_label(says.clone())
+                    .test_support()
+                    .pl(px(LABEL_WIDTH + 12.))
+                    .text_xs()
+                    .text_color(theme::dim(cx))
+                    .child(says);
+                Some(line.into_any_element())
+            }
+            JumpHosts::Hops(logins) => {
+                let heading = div()
+                    .text_sm()
+                    .text_color(theme::dim(cx))
+                    .child("Jump hosts");
+                let mut section = v_flex()
+                    .id("conn-jump-hosts")
+                    .aria_label("Jump hosts")
+                    .test_support()
+                    .gap_2()
+                    .child(heading);
+                for (n, (login, h)) in (1..).zip(logins.iter().zip(&self.jump_inputs)) {
+                    let login = SharedString::from(login.clone());
+                    let name = div()
+                        .id(SharedString::from(format!("conn-jump-{n}-login")))
+                        .aria_label(login.clone())
+                        .test_support()
+                        .text_sm()
+                        .child(login);
+                    let pw = SharedString::from(format!("conn-jump-{n}-password"));
+                    let pp = SharedString::from(format!("conn-jump-{n}-key-passphrase"));
+                    section = section
+                        .child(Self::row("Jump host", name, cx))
+                        .child(Self::secret_row("Password", pw, &h.password, cx))
+                        .child(Self::secret_row("Key passphrase", pp, &h.passphrase, cx));
+                }
+                Some(section.into_any_element())
+            }
+        }
+    }
+
     // A dim line under a row, aligned with the controls, as the notes are.
     fn help_line(id: SharedString, says: &'static str, cx: &App) -> AnyElement {
         div()
@@ -2060,6 +2224,7 @@ impl ConnectionForm {
                 this.untested(cx);
             }));
         rows.push(Self::row("", keepalive, cx));
+        rows.extend(self.jump_rows(cx));
         let note = ssh_host_note(self.engine);
         rows.push(Self::help_line("conn-ssh-note".into(), note, cx));
         // MongoDB's TLS lives in its uri, so the form's TLS choice says nothing about it.
