@@ -133,7 +133,15 @@ impl ToolError {
                  `dbento query` on it to see what"
                     .to_owned(),
             ),
-            ConnectError::SshTunnel { .. } => ToolError::new("ssh", e.to_string()),
+            ConnectError::SshTunnel { .. }
+            | ConnectError::SshPromptCancelled { .. }
+            | ConnectError::SshPromptTimedOut { .. } => ToolError::new("ssh", e.to_string()),
+            ConnectError::SshPromptUnavailable { .. } => ToolError::new(
+                "ssh",
+                "this connection's SSH server asks for typed answers, such as a one-time code, \
+                 which an AI client can never give; open it in the Dbento app"
+                    .to_owned(),
+            ),
             _ => ToolError::new("connect", e.to_string()),
         }
     }
@@ -649,5 +657,19 @@ mod tests {
         for t in [revoked, expired] {
             assert!(!t.message().contains("/home/u"), "{}", t.message());
         }
+    }
+
+    #[test]
+    fn a_server_asking_for_typed_answers_is_refused_for_ai_clients() {
+        let t = ToolError::from_connect(&ConnectError::SshPromptUnavailable {
+            login: "ops@bastion:22".into(),
+            hop: None,
+            tried: "key /home/u/.ssh/id: rejected".into(),
+        });
+        assert_eq!(t.code(), "ssh");
+        assert_eq!(
+            t.message(),
+            "this connection's SSH server asks for typed answers, such as a one-time code, which an AI client can never give; open it in the Dbento app"
+        );
     }
 }

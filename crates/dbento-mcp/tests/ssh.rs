@@ -2,7 +2,9 @@
 //! code and never trusted; once the user trusts it, the same call runs.
 use crate::common::TestServer;
 use dbento_core::{SshEnv, SshHome, StatePaths, ssh_password_env_var};
-use dbento_testkit::{SECRET_VAR, SSH_KEY_USER, SSH_PASSWORD, SSH_USER, ssh_net, sshd_on};
+use dbento_testkit::{
+    KBD_OTP_USER, SECRET_VAR, SSH_KEY_USER, SSH_PASSWORD, SSH_USER, kbd_sshd_on, ssh_net, sshd_on,
+};
 use serde_json::json;
 
 #[tokio::test]
@@ -214,5 +216,44 @@ async fn a_jump_host_without_a_stored_password_is_named_and_nothing_prompts() {
         inner.ssh_sessions().await,
         0,
         "the inner sshd is never contacted"
+    );
+}
+
+#[tokio::test]
+async fn a_server_asking_questions_is_refused_and_never_prompted() {
+    let net = ssh_net().await;
+    let kbd = kbd_sshd_on(net.network()).await;
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".ssh")).unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let known = StatePaths::in_dir(state.path()).ssh_known_hosts;
+    std::fs::create_dir_all(known.parent().unwrap()).unwrap();
+    std::fs::write(
+        &known,
+        format!("[127.0.0.1]:{} {}\n", kbd.ssh_port(), kbd.host_key()),
+    )
+    .unwrap();
+    let env = SshEnv::new(SshHome::new(home.path(), "tester"), known);
+    let toml = format!(
+        "dbento = 1\n[connections.pg]\nengine = \"postgres\"\nhost = \"{}\"\nport = {}\ndatabase = \"{}\"\nuser = \"{}\"\nsecret = {{ env = \"{SECRET_VAR}\" }}\ntls = \"off\"\n[connections.pg.ssh]\nhost = \"127.0.0.1\"\nport = {}\nuser = \"{KBD_OTP_USER}\"\n",
+        net.db_host(),
+        net.db_port(),
+        net.pg().database(),
+        net.pg().user(),
+        kbd.ssh_port()
+    );
+    let pg_pw = net.pg().password().to_owned();
+    let server = TestServer::start_with(&toml, move |o| {
+        o.env_lookup(move |v| (v == SECRET_VAR).then(|| pg_pw.clone()))
+            .ssh_env(env)
+    })
+    .await;
+    let e = server
+        .err("query", json!({"connection": "pg", "sql": "SELECT 1"}))
+        .await;
+    assert_eq!(e["code"], "ssh", "{e}");
+    assert_eq!(
+        e["message"],
+        "this connection's SSH server asks for typed answers, such as a one-time code, which an AI client can never give; open it in the Dbento app"
     );
 }

@@ -14,6 +14,7 @@ mod run;
 mod secret;
 mod self_update;
 mod ssh;
+mod ssh_prompt;
 mod table;
 #[cfg(feature = "team")]
 mod team;
