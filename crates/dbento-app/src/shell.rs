@@ -407,6 +407,11 @@ pub async fn wait_capped(
     matches!(select(sessions, cap).await, Either::Right(_))
 }
 
+// Where an opened workspace came from, which decides how it is remembered.
+enum Source {
+    Folder(PathBuf),
+}
+
 /// The root view of the main window.
 pub struct Shell {
     services: Services,
@@ -3007,169 +3012,7 @@ impl Shell {
     pub fn open_workspace(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.shut_workspace(window, cx);
         match Workspace::open(&dir) {
-            Ok(ws) => {
-                // Read the last installed list before any save of this folder replaces it.
-                let session = self.saved.session(ws.dir());
-                let previous = session.and_then(|s| s.seen.clone());
-                // A session an older app wrote holds the evidence its passwords sit unpinned;
-                // a newer one carries the evidence it froze, until a pass clears it.
-                let frozen = session.and_then(|s| match s.pin_epoch {
-                    0 => s.seen.clone(),
-                    _ => s.legacy_baseline.clone(),
-                });
-                let ws = Arc::new(ws);
-                let opened = Arc::clone(&ws);
-                let services = self.services.clone();
-                let sidebar = cx.new(|cx| Sidebar::new(Arc::clone(&ws), services, window, cx));
-                self._sidebar_events = Some(cx.subscribe_in(
-                    &sidebar,
-                    window,
-                    |this, _, event, window, cx| match event {
-                        SidebarEvent::Open(ix) => this.click_connection(*ix, window, cx),
-                        SidebarEvent::OpenRelation {
-                            connection,
-                            rel,
-                            kind,
-                        } => this.open_relation_named(connection, rel, *kind, window, cx),
-                        SidebarEvent::Reload => this.reload_workspace(window, cx),
-                        SidebarEvent::NewConnection => this.new_connection(window, cx),
-                        SidebarEvent::Edit(name) => this.edit_connection(name, window, cx),
-                        SidebarEvent::CollapseChanged => this.save_session(cx),
-                        SidebarEvent::Move { item, to } => {
-                            let edit = Edit::Move {
-                                item: item.clone(),
-                                to: to.clone(),
-                            };
-                            this.apply_edit(edit, window, cx);
-                        }
-                        SidebarEvent::NewFolder { parent } => {
-                            this.new_folder(parent.clone(), window, cx)
-                        }
-                        SidebarEvent::Rename(item) => this.rename_item(item, window, cx),
-                        SidebarEvent::Recolor { item, color } => {
-                            this.recolor_item(item, *color, window, cx)
-                        }
-                        SidebarEvent::Delete(item) => this.delete_item(item, window, cx),
-                        SidebarEvent::NewQuery { connection, sql } => {
-                            this.open_sql(connection, sql, window, cx)
-                        }
-                        SidebarEvent::OpenIndex { connection, sql } => {
-                            let before = this.tabs.len();
-                            this.open_sql(connection, sql, window, cx);
-                            if let Some(tab) = this.tabs.get(before).cloned() {
-                                tab.update(cx, |t, cx| t.run_all(cx));
-                            }
-                        }
-                        SidebarEvent::Notice(notice) => ui::notice(window, cx, notice.clone()),
-                        SidebarEvent::Disconnect(name) => this.disconnect(name, window, cx),
-                        SidebarEvent::Duplicate(name) => {
-                            this.duplicate_connection(name, window, cx)
-                        }
-                        SidebarEvent::ViewDefinition { connection, object } => {
-                            this.view_definition(connection, object.clone(), window, cx)
-                        }
-                        SidebarEvent::OpenKey {
-                            connection,
-                            db,
-                            key,
-                        } => this.open_key(*connection, *db, key.clone(), window, cx),
-                        SidebarEvent::OpenObject {
-                            connection,
-                            bucket,
-                            key,
-                        } => this.open_object(*connection, bucket.clone(), key.clone(), window, cx),
-                        SidebarEvent::DownloadObject { connection, key } => {
-                            this.download_object(connection, key.clone(), window, cx)
-                        }
-                        SidebarEvent::Definition {
-                            connection,
-                            object,
-                            result,
-                        } => {
-                            let result = result.clone();
-                            this.definition_panel.update(cx, |p, cx| {
-                                p.show(connection, object, result, window, cx);
-                            });
-                        }
-                    },
-                ));
-                // Restored before `restore_tabs`, whose session save would otherwise drop it.
-                let collapsed: Vec<FolderPath> = self
-                    .saved
-                    .session(ws.dir())
-                    .map(|x| x.collapsed.iter().filter_map(|p| p.parse().ok()).collect())
-                    .unwrap_or_default();
-                sidebar.update(cx, |s, cx| s.set_collapsed(collapsed, cx));
-                self._sidebar_notify = Some(cx.observe(&sidebar, |_, _, cx| cx.notify()));
-                let explorer = sidebar.downgrade();
-                self.sidebar = Some(sidebar);
-                let log = self.history_log.clone();
-                let open = self.history_open;
-                let panel = cx.new(|cx| {
-                    let mut panel =
-                        HistoryPanel::new(log, Arc::clone(&ws), Some(explorer), window, cx);
-                    panel.set_visible(open, cx);
-                    panel
-                });
-                self._history_events = Some(cx.subscribe_in(
-                    &panel,
-                    window,
-                    |this, _, event, window, cx| match event {
-                        HistoryPanelEvent::Open { connection, sql } => {
-                            this.open_history(connection, sql, window, cx)
-                        }
-                        // Same path as the rail toggle, so the closed dock is saved alike.
-                        HistoryPanelEvent::Close => {
-                            if this.history_open {
-                                this.toggle_history(cx);
-                            }
-                        }
-                    },
-                ));
-                self.history_panel = Some(panel);
-                // Recent entries name the real folder, so a link or `..` path adds no duplicate.
-                let real = ws.dir().to_path_buf();
-                self.seen = seen_text(&ws);
-                self.legacy_baseline = frozen.clone();
-                self.workspace = Some(ws);
-                self.watch_generation = self.watch_generation.wrapping_add(1);
-                self.start_watch(&real, window, cx);
-                self.team = team::session_for(&real, cx).map(|session| {
-                    let redraw = cx.observe(&session, |_, _, cx| cx.notify());
-                    // Settling a conflict writes the winning side; the sync made that change, so
-                    // only the tabs reread it.
-                    let settled =
-                        cx.subscribe_in(&session, window, |this, _, _: &TeamEvent, window, cx| {
-                            this.reread_workspace_files(window, cx);
-                        });
-                    (session, [redraw, settled])
-                });
-                self.error = None;
-                // Forgetting the folder next time is a small loss, so it never blocks opening.
-                self.update_saved(
-                    move |s| {
-                        s.remember_workspace(&real);
-                        s.last_workspace = Some(dir.clone());
-                        // Freezing here, on a write no restore skips, keeps the snapshot on
-                        // disk even when the restore that follows saves nothing.
-                        if let Some(kept) = s.sessions.iter_mut().find(|k| k.workspace == real) {
-                            kept.pin_epoch = PIN_EPOCH;
-                            kept.legacy_baseline = frozen.clone();
-                        }
-                    },
-                    cx,
-                );
-                self.migration = self.start_legacy_pass(&opened, cx);
-                self.restore_tabs(window, cx);
-                // A rename made while this folder was not open moves its secrets now, unless
-                // the window is closing or the list is the one last installed.
-                if !self.closing
-                    && let Some(p) = previous.filter(|p| Some(p) != self.seen.as_ref())
-                    && let Some(old) = seen_workspace(&p, &opened)
-                {
-                    self.carry_renamed_secrets(Arc::new(old), window, cx);
-                }
-            }
+            Ok(ws) => self.adopt(ws, Source::Folder(dir), window, cx),
             Err(e) => {
                 self.clear_workspace();
                 self.error = Some(crate::labels::sentence(&e.to_string()));
@@ -3179,6 +3022,173 @@ impl Shell {
         self.recent = recent_status(&self.saved.recent_workspaces);
         self.show_approvals(cx);
         cx.notify();
+    }
+
+    /// Installs an opened workspace as the window's: its sidebar, history dock, watcher and
+    /// team session, then restores its tabs and remembers it for the next start.
+    fn adopt(
+        &mut self,
+        ws: Workspace,
+        source: Source,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Source::Folder(dir) = source;
+        // Read the last installed list before any save of this folder replaces it.
+        let session = self.saved.session(ws.dir());
+        let previous = session.and_then(|s| s.seen.clone());
+        // A session an older app wrote holds the evidence its passwords sit unpinned;
+        // a newer one carries the evidence it froze, until a pass clears it.
+        let frozen = session.and_then(|s| match s.pin_epoch {
+            0 => s.seen.clone(),
+            _ => s.legacy_baseline.clone(),
+        });
+        let ws = Arc::new(ws);
+        let opened = Arc::clone(&ws);
+        let services = self.services.clone();
+        let sidebar = cx.new(|cx| Sidebar::new(Arc::clone(&ws), services, window, cx));
+        self._sidebar_events = Some(cx.subscribe_in(
+            &sidebar,
+            window,
+            |this, _, event, window, cx| match event {
+                SidebarEvent::Open(ix) => this.click_connection(*ix, window, cx),
+                SidebarEvent::OpenRelation {
+                    connection,
+                    rel,
+                    kind,
+                } => this.open_relation_named(connection, rel, *kind, window, cx),
+                SidebarEvent::Reload => this.reload_workspace(window, cx),
+                SidebarEvent::NewConnection => this.new_connection(window, cx),
+                SidebarEvent::Edit(name) => this.edit_connection(name, window, cx),
+                SidebarEvent::CollapseChanged => this.save_session(cx),
+                SidebarEvent::Move { item, to } => {
+                    let edit = Edit::Move {
+                        item: item.clone(),
+                        to: to.clone(),
+                    };
+                    this.apply_edit(edit, window, cx);
+                }
+                SidebarEvent::NewFolder { parent } => this.new_folder(parent.clone(), window, cx),
+                SidebarEvent::Rename(item) => this.rename_item(item, window, cx),
+                SidebarEvent::Recolor { item, color } => {
+                    this.recolor_item(item, *color, window, cx)
+                }
+                SidebarEvent::Delete(item) => this.delete_item(item, window, cx),
+                SidebarEvent::NewQuery { connection, sql } => {
+                    this.open_sql(connection, sql, window, cx)
+                }
+                SidebarEvent::OpenIndex { connection, sql } => {
+                    let before = this.tabs.len();
+                    this.open_sql(connection, sql, window, cx);
+                    if let Some(tab) = this.tabs.get(before).cloned() {
+                        tab.update(cx, |t, cx| t.run_all(cx));
+                    }
+                }
+                SidebarEvent::Notice(notice) => ui::notice(window, cx, notice.clone()),
+                SidebarEvent::Disconnect(name) => this.disconnect(name, window, cx),
+                SidebarEvent::Duplicate(name) => this.duplicate_connection(name, window, cx),
+                SidebarEvent::ViewDefinition { connection, object } => {
+                    this.view_definition(connection, object.clone(), window, cx)
+                }
+                SidebarEvent::OpenKey {
+                    connection,
+                    db,
+                    key,
+                } => this.open_key(*connection, *db, key.clone(), window, cx),
+                SidebarEvent::OpenObject {
+                    connection,
+                    bucket,
+                    key,
+                } => this.open_object(*connection, bucket.clone(), key.clone(), window, cx),
+                SidebarEvent::DownloadObject { connection, key } => {
+                    this.download_object(connection, key.clone(), window, cx)
+                }
+                SidebarEvent::Definition {
+                    connection,
+                    object,
+                    result,
+                } => {
+                    let result = result.clone();
+                    this.definition_panel.update(cx, |p, cx| {
+                        p.show(connection, object, result, window, cx);
+                    });
+                }
+            },
+        ));
+        // Restored before `restore_tabs`, whose session save would otherwise drop it.
+        let collapsed: Vec<FolderPath> = self
+            .saved
+            .session(ws.dir())
+            .map(|x| x.collapsed.iter().filter_map(|p| p.parse().ok()).collect())
+            .unwrap_or_default();
+        sidebar.update(cx, |s, cx| s.set_collapsed(collapsed, cx));
+        self._sidebar_notify = Some(cx.observe(&sidebar, |_, _, cx| cx.notify()));
+        let explorer = sidebar.downgrade();
+        self.sidebar = Some(sidebar);
+        let log = self.history_log.clone();
+        let open = self.history_open;
+        let panel = cx.new(|cx| {
+            let mut panel = HistoryPanel::new(log, Arc::clone(&ws), Some(explorer), window, cx);
+            panel.set_visible(open, cx);
+            panel
+        });
+        self._history_events =
+            Some(
+                cx.subscribe_in(&panel, window, |this, _, event, window, cx| match event {
+                    HistoryPanelEvent::Open { connection, sql } => {
+                        this.open_history(connection, sql, window, cx)
+                    }
+                    // Same path as the rail toggle, so the closed dock is saved alike.
+                    HistoryPanelEvent::Close => {
+                        if this.history_open {
+                            this.toggle_history(cx);
+                        }
+                    }
+                }),
+            );
+        self.history_panel = Some(panel);
+        // Recent entries name the real folder, so a link or `..` path adds no duplicate.
+        let real = ws.dir().to_path_buf();
+        self.seen = seen_text(&ws);
+        self.legacy_baseline = frozen.clone();
+        self.workspace = Some(ws);
+        self.watch_generation = self.watch_generation.wrapping_add(1);
+        self.start_watch(&real, window, cx);
+        self.team = team::session_for(&real, cx).map(|session| {
+            let redraw = cx.observe(&session, |_, _, cx| cx.notify());
+            // Settling a conflict writes the winning side; the sync made that change, so
+            // only the tabs reread it.
+            let settled =
+                cx.subscribe_in(&session, window, |this, _, _: &TeamEvent, window, cx| {
+                    this.reread_workspace_files(window, cx);
+                });
+            (session, [redraw, settled])
+        });
+        self.error = None;
+        // Forgetting the folder next time is a small loss, so it never blocks opening.
+        self.update_saved(
+            move |s| {
+                s.remember_workspace(&real);
+                s.last_workspace = Some(dir.clone());
+                // Freezing here, on a write no restore skips, keeps the snapshot on
+                // disk even when the restore that follows saves nothing.
+                if let Some(kept) = s.sessions.iter_mut().find(|k| k.workspace == real) {
+                    kept.pin_epoch = PIN_EPOCH;
+                    kept.legacy_baseline = frozen.clone();
+                }
+            },
+            cx,
+        );
+        self.migration = self.start_legacy_pass(&opened, cx);
+        self.restore_tabs(window, cx);
+        // A rename made while this folder was not open moves its secrets now, unless
+        // the window is closing or the list is the one last installed.
+        if !self.closing
+            && let Some(p) = previous.filter(|p| Some(p) != self.seen.as_ref())
+            && let Some(old) = seen_workspace(&p, &opened)
+        {
+            self.carry_renamed_secrets(Arc::new(old), window, cx);
+        }
     }
 
     // Asks before reconnecting `tab` on the current workspace, since its session's open
