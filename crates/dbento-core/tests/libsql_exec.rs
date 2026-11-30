@@ -226,6 +226,32 @@ async fn a_describe_on_an_expired_transaction_ends_the_session() {
 }
 
 #[tokio::test]
+async fn a_statement_the_server_cannot_prepare_keeps_the_open_transaction() {
+    let fx = lq("").await;
+    fx.exec("CREATE TABLE lq_prep(x)").await;
+    let mut s = fx.session("rw", rw(), SessionOptions::default()).await;
+    one(&mut s, "BEGIN", Limits::default()).await;
+    one(&mut s, "INSERT INTO lq_prep VALUES (1)", Limits::default()).await;
+    for (sql, why) in [
+        ("SELEC 1", "syntax error"),
+        ("SELECT * FROM lq_prep_nope", "no such table"),
+        ("SELECT nope FROM lq_prep", "no such column"),
+    ] {
+        let e = failure(&mut s, sql).await;
+        let ExecuteError::Database { code, message, .. } = &e else {
+            panic!("{sql}: {e:?}")
+        };
+        assert!(
+            !code.starts_with("HTTP"),
+            "{sql}: the server's own code: {code}"
+        );
+        assert!(message.contains(why), "{sql}: {message}");
+    }
+    one(&mut s, "COMMIT", Limits::default()).await;
+    assert_eq!(fx.text("SELECT count(*) FROM lq_prep").await, "1");
+}
+
+#[tokio::test]
 async fn a_failed_commit_keeps_its_transaction_so_rollback_still_reaches_it() {
     let fx = lq("").await;
     fx.exec(

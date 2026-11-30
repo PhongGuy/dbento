@@ -95,6 +95,8 @@ fn pragma_name(rest: &str) -> Option<String> {
 pub(crate) enum End {
     Closed,
     Ended(&'static str),
+    /// The server answered a request on a held baton with this HTTP status and no baton.
+    Refused(u16),
 }
 
 impl End {
@@ -103,6 +105,12 @@ impl End {
             End::Closed => ExecuteError::SessionClosed,
             End::Ended(reason) => ExecuteError::SessionEnded {
                 reason: reason.to_owned(),
+            },
+            End::Refused(status) => ExecuteError::SessionEnded {
+                reason: format!(
+                    "the server refused the request inside an open transaction (HTTP {status}); \
+                     the transaction was rolled back"
+                ),
             },
         }
     }
@@ -258,7 +266,7 @@ impl Shared {
     /// is the statement's error and the session goes on.
     fn failed_request(&self, e: HttpError, held: bool, writes: Writes) -> ExecuteError {
         if held {
-            return self.end_with(End::Ended(lost(&e)));
+            return self.end_with(lost(&e));
         }
         self.put_idle(None);
         // Past the dial the request may have reached the server, so a write may have committed.
@@ -428,12 +436,23 @@ impl Shared {
     }
 }
 
-/// Whether a failed request on a held baton met the server's idle expiry or a broken connection.
-fn lost(e: &HttpError) -> &'static str {
-    let expired = matches!(e, HttpError::Status { status: 400, code, excerpt, .. }
-        if code.as_deref() == Some("STREAM_EXPIRED")
-            || excerpt.to_ascii_lowercase().contains("baton"));
-    if expired { EXPIRED } else { BROKE }
+/// Whether a failed request on a held baton met the server's idle expiry, another refusal by
+/// status, or a broken connection.
+fn lost(e: &HttpError) -> End {
+    match e {
+        HttpError::Status {
+            status: 400,
+            code,
+            excerpt,
+            ..
+        } if code.as_deref() == Some("STREAM_EXPIRED")
+            || excerpt.to_ascii_lowercase().contains("baton") =>
+        {
+            End::Ended(EXPIRED)
+        }
+        HttpError::Status { status, .. } => End::Refused(*status),
+        HttpError::Io { .. } | HttpError::Tls(_) | HttpError::Protocol(_) => End::Ended(BROKE),
+    }
 }
 
 /// The baton a call took out of `Idle`. Until the call puts it back, ends the session or hands
@@ -1000,10 +1019,12 @@ impl Driver for LibsqlDriver {
     }
 
     /// Describes the next statement on the held baton, or on a throwaway stream with none held,
-    /// to learn whether it writes. A describe that fails leaves the class unknown, except that on
-    /// a held baton it ends the session. A read-only session refuses, before sending the
-    /// statement, a leading ATTACH, DETACH or PRAGMA, anything the server does not describe as a
-    /// read, and a statement whose describe failed (with the describe's own error).
+    /// to learn whether it writes. A describe the server answers with an error leaves the class
+    /// unknown, except on a held baton, where the statement cannot prepare on that stream either:
+    /// its error returns unsent and the transaction goes on. A describe request that fails ends
+    /// a held baton's session. A read-only session refuses, before sending the statement, a
+    /// leading ATTACH, DETACH or PRAGMA, anything the server does not describe as a read, and a
+    /// statement whose describe failed (with the describe's own error).
     async fn prepare_next(script: &mut LibsqlScript) -> Option<Result<Prepared, ExecuteError>> {
         script.current = None;
         let range = script.ranges.get(script.next)?.clone();
@@ -1051,13 +1072,13 @@ impl Driver for LibsqlDriver {
                 taken.put(if held { pipeline.baton } else { None });
                 match described {
                     Ok(readonly) => readonly,
-                    Err(e) if read_only => return Some(Err(e)),
+                    Err(e) if read_only || held => return Some(Err(e)),
                     Err(_) => None,
                 }
             }
             Err(e) if held => {
                 taken.release();
-                return Some(Err(script.shared.end_with(End::Ended(lost(&e)))));
+                return Some(Err(script.shared.end_with(lost(&e))));
             }
             Err(e) if read_only => {
                 taken.release();

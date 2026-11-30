@@ -717,3 +717,63 @@ async fn a_cancel_before_execute_sends_nothing_and_keeps_the_held_baton() {
         "the describe's baton was put back"
     );
 }
+
+#[tokio::test]
+async fn a_describe_error_inside_a_transaction_is_the_statement_error_and_keeps_the_baton() {
+    let begin = chunked(&[head("c1").as_str(), BEGIN_NONE, END], true);
+    let server = routed(hrana(vec![begin], vec![false])).await;
+    let mut s = session(&server).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    let (_, failed) = read(&mut s, "/*unknown*/ SELEC 1").await;
+    assert!(
+        matches!(&failed, Err(ExecuteError::Database { code, message, .. })
+            if code == "SQLITE_UNKNOWN" && message == "cannot describe"),
+        "{failed:?}"
+    );
+    assert_eq!(
+        sent(&server, "cursor").len(),
+        1,
+        "the statement is not sent"
+    );
+    let (rows, end) = read(&mut s, "SELECT 1").await;
+    assert_eq!(
+        (rows, end.is_ok()),
+        (1, true),
+        "the session goes on: {end:?}"
+    );
+    assert_eq!(
+        sent(&server, "describe")[2]["baton"],
+        "p1",
+        "the describe's baton was put back"
+    );
+}
+
+#[tokio::test]
+async fn an_http_status_inside_a_transaction_is_a_refusal_not_a_broken_connection() {
+    let begin = chunked(&[head("c1").as_str(), BEGIN_NONE, END], true);
+    let inner = hrana(vec![begin], vec![false]);
+    // sqld answers a statement its own parser refuses with a 500 and no baton.
+    let server = routed(move |path: &str, body: &Value| {
+        if path.ends_with("/v3/cursor") && body["baton"] == "p1" {
+            let refusal = r#"{"error":"Internal Error: unsupported statement"}"#;
+            return at_once(reply(
+                "500 Internal Server Error",
+                "content-type: application/json\r\n",
+                refusal,
+            ));
+        }
+        inner(path, body)
+    })
+    .await;
+    let mut s = session(&server).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    let (_, end) = read(&mut s, "VACUUM").await;
+    assert!(
+        ended_with(
+            &end,
+            "the server refused the request inside an open transaction (HTTP 500); \
+             the transaction was rolled back"
+        ),
+        "{end:?}"
+    );
+}
