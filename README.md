@@ -323,7 +323,7 @@ You can also open a single SQLite or DuckDB file without a workspace:
 dbento-app ~/Downloads/chinook.sqlite
 ```
 
-Dbento reads the file's header, so the extension does not matter. The file opens read-only, enforced by the database engine, and the status bar says **Read-only**. Click **Unlock** there to write to it. The unlock is remembered in the app's recent files list, which the welcome view shows next to **Open file…**. Remove a file from that list to forget its unlock. Dbento writes nothing of its own next to the file; tabs and drafts live in the app's state folder. A file opened this way has no `dbento.toml`, so the AI client (`dbento mcp`) never sees it, and its connection cannot be edited or its queries saved.
+Dbento tells SQLite from DuckDB by the file's header, not its extension. An empty file opens as a new SQLite database only when its name ends in `.sqlite`, `.sqlite3` or `.db`. The file opens read-only, enforced by the database engine, and the status bar says **Read-only**. Click **Unlock** there to write to it. The unlock is remembered in the app's recent files list, which the welcome view shows next to **Open file…**. Remove a file from that list to forget its unlock. Dbento writes nothing of its own next to the file; tabs and drafts live in the app's state folder. A file opened this way has no `dbento.toml`, so the AI client (`dbento mcp`) never sees it, and its connection cannot be edited or its queries saved. Opening `.sql` scripts and double-click file associations are not available yet.
 
 ### Connect an AI client
 
