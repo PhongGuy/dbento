@@ -305,12 +305,19 @@ pub(crate) fn check_certificate(
     now: u64,
 ) -> Option<Verdict> {
     let verdict = certificate_verdict(files, id, cert, now)?;
-    if verdict == Verdict::Trusted {
+    let revoked_ca = matches!(
+        verdict,
+        Verdict::Refused {
+            problem: HostKeyProblem::RevokedCa,
+            ..
+        }
+    );
+    if verdict == Verdict::Trusted || revoked_ca {
         return Some(verdict);
     }
-    // A certificate that fails is judged again as its plain key, as OpenSSH does: a plain
-    // line may still trust or refuse it, but a key nobody knows keeps the certificate's
-    // refusal and so never reaches trust-on-first-use.
+    // Any other failure is judged again as its plain key, as OpenSSH does: a plain line may
+    // still trust or refuse it, but a key nobody knows keeps the certificate's refusal and so
+    // never reaches trust-on-first-use. A revoked CA refuses outright.
     let plain = PublicKey::new(cert.public_key().clone(), "");
     Some(match check(files, id, &plain) {
         Verdict::Unknown => verdict,
@@ -1044,5 +1051,46 @@ mod tests {
             hash: Some(HashAlg::Sha512)
         }));
         assert!(!sha1_signed(&Algorithm::Ed25519));
+    }
+
+    #[test]
+    fn a_revoked_ca_refuses_even_when_a_plain_line_trusts_the_key() {
+        let (host, ca) = (seeded(1), seeded(9));
+        let c = cert(&host, &ca, CertType::Host, &["db.example"], None);
+        let lines = format!("{}@revoked * {}\n", ca_line("*", &ca), openssh(&ca));
+        let plain = format!("[db.example]:2222 {}\n", openssh(&host));
+        assert_eq!(
+            check_certificate(&files(&lines, &plain), &ID, &c, NOW),
+            Some(refused(USER, 2, HostKeyProblem::RevokedCa))
+        );
+    }
+
+    #[test]
+    fn a_ca_listed_only_for_another_host_is_untrusted() {
+        let (host, ca, rogue) = (seeded(1), seeded(9), seeded(8));
+        let c = cert(&host, &ca, CertType::Host, &["db.example"], None);
+        let lines = format!(
+            "{}{}",
+            ca_line("[db.example]:2222", &rogue),
+            ca_line("other.example", &ca)
+        );
+        assert_eq!(
+            cert_verdict(&lines, &c, NOW),
+            Some(refused(USER, 1, HostKeyProblem::CertUntrustedCa))
+        );
+    }
+
+    /// Made with `ssh-keygen -s ca -t ssh-rsa -h -n db.example -V 20000101000000Z:20000102000000Z`.
+    const SHA1_CA: &str = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDEfjpma+8PXAYx0UIZzSExOjgoBsG90DNhxSj/Xi1a2ZJUOM0JgDVpqo5+QK4gcp4WiQA2C11VeB8MgfU3SCTuHowHlkAOH11ZzPubl+IOfXMs3b6wa2nRPDbAIzufjGsVJpxDQqerJxWAZwIyWMZoDnB6av9+SvNk11JW4pko0SQ6DZeUe4XCDyj4Tipv4D1U9RCEfnawOGXQr7I1TdqKcfVLpeftTAfmPZSRebfroz25RhRAUxOrDAtKKa3ANVNGeuj1hXIfBUIlobsTleh4QY0VTQNczN/KdxnWzfHP2ngZk7zKgyBU/F1itYq5LBFycQA69VuBSdQ3oEP1ck6R";
+    const SHA1_CERT: &str = "ssh-ed25519-cert-v01@openssh.com AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIG2psiypacoAiYa3fe0OrPxxlBIWTjSIXdQOimsqMzdoAAAAIGlUGVSzI51JsQGYYZW+wyIrmCEkxjwnzZYMblJl1QvEAAAAAAAAAAAAAAACAAAABHNoYTEAAAAOAAAACmRiLmV4YW1wbGUAAAAAOG1DgAAAAAA4bpUAAAAAAAAAAAAAAAAAAAABFwAAAAdzc2gtcnNhAAAAAwEAAQAAAQEAxH46ZmvvD1wGMdFCGc0hMTo4KAbBvdAzYcUo/14tWtmSVDjNCYA1aaqOfkCuIHKeFokANgtdVXgfDIH1N0gk7h6MB5ZADh9dWcz7m5fiDn1zLN2+sGtp0Tw2wCM7n4xrFSacQ0KnqycVgGcCMljGaA5wemr/fkrzZNdSVuKZKNEkOg2XlHuFwg8o+E4qb+A9VPUQhH52sDhl0K+yNU3ainH1S6Xn7UwH5j2UkXm366M9uUYUQFMTqwwLSimtwDVTRnro9YVyHwVCJaG7E5XoeEGNFU0DXMzfyncZ1s3xz9p4GZO8yoMgVPxdYrWKuSwRcnEAOvVbgUnUN6BD9XJOkQAAAQ8AAAAHc3NoLXJzYQAAAQBB8co5LwzgGrJGI/HEWsvpkm4UzXi7doY46P7Z067pf07Ik8ehQFxvFdH+oAhtuo9UG8AoG1yib4If4kLqsWGeY0uuYu6UPI8OJ1UrWefa+ysTDpSYHi+ygOj2P00faErPnK4tcUSyzod2wpl5/vP/iR2vb6szwFMP/GY6euwpBBh6yF/YUtXeuOcAFf6qDvSR69N/x7mkLq+z2E+r4zDORFfgmTiRUSxr2twhfOWEAyCh2rBa8zRDhFHuRvfbkkLMqV6TYrAa9TJFmuKcMXm+O+9LJwKDQzV5cTPGhUq5mLmbd08GmyrhBgJORz9MN0mRabHygfuWGW40UP/Ku0J/ host.pub";
+
+    #[test]
+    fn an_ssh_rsa_signed_certificate_is_refused_as_sha1() {
+        let c = Certificate::from_openssh(SHA1_CERT).unwrap();
+        let lines = format!("@cert-authority [db.example]:2222 {SHA1_CA}\n");
+        assert_eq!(
+            cert_verdict(&lines, &c, NOW),
+            Some(refused(USER, 1, HostKeyProblem::CertSha1Signature))
+        );
     }
 }
