@@ -4,6 +4,8 @@ use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
+use dbento_testkit::{AgentItem, SSH_CERT_USER, test_agent};
 use dbento_testkit::{HostCert, SSH_KEY_USER, ssh_net, ssh_net_with_host_cert, sshd_on};
 use russh::Preferred;
 use russh::client::{self, AuthResult, Handle};
@@ -167,4 +169,78 @@ async fn an_inner_sshd_presents_a_certificate_for_its_alias() {
     assert_eq!(cert.public_key(), inner_key.key_data());
     cert.validate_at(now(), [&fingerprint(net.host_ca())])
         .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_test_agent_lists_certificates_and_keys_in_order() {
+    use russh::keys::agent::AgentIdentity;
+    let net = ssh_net().await;
+    let (key, cert) = (net.client_key("cert_ok"), net.client_cert("cert_ok"));
+    let plain = net.client_key("ed25519");
+    let agent = test_agent(&[
+        AgentItem::Cert {
+            key: &key,
+            cert: &cert,
+        },
+        AgentItem::Key(&plain),
+    ])
+    .await;
+    let mut client = russh::keys::agent::client::AgentClient::connect_uds(agent.socket())
+        .await
+        .unwrap();
+    let ids = client.request_identities().await.unwrap();
+    assert_eq!(ids.len(), 2);
+    assert!(
+        matches!(&ids[0], AgentIdentity::Certificate { certificate, .. } if certificate.key_id() == "user-ok"),
+        "{ids:?}"
+    );
+    assert!(
+        matches!(&ids[1], AgentIdentity::PublicKey { .. }),
+        "{ids:?}"
+    );
+}
+
+/// The measurement spec D9 rests on: an agent-held RSA user certificate, signed as
+/// rsa-sha2-*-cert-v01, is accepted by the fixture's OpenSSH.
+#[cfg(unix)]
+#[tokio::test]
+async fn agent_held_user_certificates_sign_in_ed25519_and_rsa() {
+    let net = ssh_net().await;
+    for name in ["cert_ok", "cert_rsa"] {
+        let (key, cert_path) = (net.client_key(name), net.client_cert(name));
+        let agent = test_agent(&[AgentItem::Cert {
+            key: &key,
+            cert: &cert_path,
+        }])
+        .await;
+        let mut client = russh::keys::agent::client::AgentClient::connect_uds(agent.socket())
+            .await
+            .unwrap();
+        let (mut handle, _) = raw_connect(net.ssh_port(), false).await;
+        let cert = russh::keys::load_openssh_certificate(&cert_path).unwrap();
+        let hash = if name == "cert_rsa" {
+            handle.best_supported_rsa_hash().await.unwrap().flatten()
+        } else {
+            None
+        };
+        let result = handle
+            .authenticate_certificate_with(SSH_CERT_USER, cert, hash, &mut client)
+            .await;
+        assert!(
+            matches!(result, Ok(AuthResult::Success)),
+            "{name}: {result:?}"
+        );
+    }
+    // The certificate is what signs in: the same key alone is refused.
+    let key = russh::keys::load_secret_key(net.client_key("cert_ok"), None).unwrap();
+    let (mut handle, _) = raw_connect(net.ssh_port(), false).await;
+    let plain = handle
+        .authenticate_publickey(
+            SSH_CERT_USER,
+            PrivateKeyWithHashAlg::new(Arc::new(key), None),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(plain, AuthResult::Failure { .. }), "{plain:?}");
 }

@@ -42,6 +42,8 @@ mod redis;
 mod s3;
 #[cfg(unix)]
 mod signals;
+#[cfg(unix)]
+mod ssh_agent;
 mod sshd;
 mod surreal;
 #[cfg(feature = "redis")]
@@ -60,6 +62,8 @@ pub use mssql::*;
 pub use mysql::*;
 #[cfg(feature = "s3")]
 pub use s3::*;
+#[cfg(unix)]
+pub use ssh_agent::{AgentItem, TestAgent, test_agent};
 pub use sshd::*;
 pub use surreal::*;
 
