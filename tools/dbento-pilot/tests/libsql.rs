@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 /// The variable the read-only token connection reads.
 const RO_VAR: &str = "DBENTO_SECRET_TEST_LIBSQL_RO";
 
-// Helpers copied from tests/dynamo.rs; `launch` passes both tokens through the launch env.
+// Tree polling and lookup helpers; `launch` passes both tokens through the launch env.
 async fn until(pilot: &Pilot, what: &str, done: impl Fn(&Value) -> bool) -> Value {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
