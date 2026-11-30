@@ -1,10 +1,11 @@
 //! The libsql engine in core before its driver: SQLite's dialect, its form, a save, connect.
+#[cfg(feature = "libsql")]
+use dbento_core::{ConnectError, SessionOptions, connect};
 use dbento_core::{
-    ConnectError, ConnectionSpec, Edit, Engine, ExplainMode, FieldKind, FormatOptions,
-    SecretSource, SessionOptions, Workspace, connect, connection_form, default_schema,
-    explain_request, explain_text, explainable_list, format_sql, line_comment_starts, plan_edit,
-    quote_ident, quote_literal, read_only_residual, result_ranges, single_source, statement_count,
-    statement_ranges,
+    ConnectionSpec, Edit, Engine, ExplainMode, FieldKind, FormatOptions, SecretSource, Workspace,
+    connection_form, default_schema, explain_request, explain_text, explainable_list, format_sql,
+    line_comment_starts, plan_edit, quote_ident, quote_literal, read_only_residual, result_ranges,
+    single_source, statement_count, statement_ranges,
 };
 
 const TURSO: &str =
