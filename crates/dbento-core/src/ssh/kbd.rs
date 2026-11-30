@@ -66,6 +66,12 @@ pub(crate) enum Unanswered {
     TimedOut,
 }
 
+/// A round's answers, and whether a person gave them rather than the stored password.
+pub(crate) struct Answers {
+    pub secrets: Vec<Secret>,
+    pub by_person: bool,
+}
+
 /// Answers round `n` (from 1). Zero prompts get an empty answer; round `n > MAX_ROUNDS` or more
 /// than `MAX_PROMPTS` prompts are `TooManyQuestions`; `fills_password` gives the stored password;
 /// a person is needed: `FillOnly` mode is `FillOnly`, no prompter is `NoPrompter`, otherwise the
@@ -77,10 +83,13 @@ pub(crate) async fn answer_round(
     name: &str,
     instructions: &str,
     prompts: &[(&str, bool)],
-) -> Result<Vec<Secret>, Unanswered> {
+) -> Result<Answers, Unanswered> {
     // Servers end a sign-in with an empty round; it needs no one and counts against no limit.
     if prompts.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Answers {
+            secrets: Vec::new(),
+            by_person: false,
+        });
     }
     if n > MAX_ROUNDS {
         return Err(Unanswered::TooManyQuestions);
@@ -90,7 +99,10 @@ pub(crate) async fn answer_round(
     if let Some(pw) = r.stored
         && fills_password(n, &req.prompts, true, r.fill_allowed, r.password_refused)
     {
-        return Ok(vec![pw.clone()]);
+        return Ok(Answers {
+            secrets: vec![pw.clone()],
+            by_person: false,
+        });
     }
     if r.mode == KbdMode::FillOnly {
         return Err(Unanswered::FillOnly);
@@ -101,7 +113,10 @@ pub(crate) async fn answer_round(
     let _pause = r.budget.pause();
     match tokio::time::timeout(ASK_LIMIT, prompter.ask(req)).await {
         Err(_) => Err(Unanswered::TimedOut),
-        Ok(Ok(answers)) if answers.len() == asked => Ok(answers),
+        Ok(Ok(secrets)) if secrets.len() == asked => Ok(Answers {
+            secrets,
+            by_person: true,
+        }),
         Ok(Ok(_) | Err(_)) => Err(Unanswered::Cancelled),
     }
 }
@@ -203,8 +218,12 @@ mod tests {
     const PASSWORD: &[(&str, bool)] = &[("Password: ", false)];
     const CODE: &[(&str, bool)] = &[("Verification code: ", true)];
 
-    fn exposed(got: Result<Vec<Secret>, Unanswered>) -> Result<Vec<String>, Unanswered> {
-        got.map(|a| a.iter().map(|s| s.expose().to_owned()).collect())
+    /// The answers in clear, with whether a person gave them.
+    fn exposed(got: Result<Answers, Unanswered>) -> Result<(Vec<String>, bool), Unanswered> {
+        got.map(|a| {
+            let texts = a.secrets.iter().map(|s| s.expose().to_owned()).collect();
+            (texts, a.by_person)
+        })
     }
 
     #[tokio::test]
@@ -219,7 +238,7 @@ mod tests {
             &[],
         )
         .await;
-        assert_eq!(exposed(got), Ok(Vec::new()));
+        assert_eq!(exposed(got), Ok((Vec::new(), false)));
         assert!(f.asked().is_empty());
     }
 
@@ -253,7 +272,7 @@ mod tests {
         let fill_only = round(Some(&p), Some(&pw), KbdMode::FillOnly, &budget);
         assert_eq!(
             exposed(answer_round(1, &fill_only, "", "", PASSWORD).await),
-            Ok(vec!["kbd-pw".to_owned()])
+            Ok((vec!["kbd-pw".to_owned()], false))
         );
         assert_eq!(
             exposed(answer_round(2, &fill_only, "", "", CODE).await),
@@ -264,7 +283,7 @@ mod tests {
         refused.password_refused = true;
         assert_eq!(
             exposed(answer_round(1, &refused, "", "", PASSWORD).await),
-            Ok(vec!["typed".to_owned()])
+            Ok((vec!["typed".to_owned()], true))
         );
         assert_eq!(f.asked().len(), 1, "a refused password goes to the person");
     }
@@ -315,7 +334,7 @@ mod tests {
         r.hop = Some((1, 2));
         let long = format!("\x1b[2J{}", "a".repeat(2000));
         let got = answer_round(1, &r, "Duo\x07", "line\none", &[(long.as_str(), true)]).await;
-        assert_eq!(exposed(got), Ok(vec!["1".to_owned()]));
+        assert_eq!(exposed(got), Ok((vec!["1".to_owned()], true)));
         let seen = f.asked();
         assert_eq!(
             (

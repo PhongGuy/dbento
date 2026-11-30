@@ -3,7 +3,7 @@
 use super::SshEnv;
 use super::kbd::{KbdMode, Round, Unanswered, answer_round, kbd_mode};
 use super::link::{Budget, unix_now};
-use super::prompt::{SshPromptRequest, SshPrompter, fills_password};
+use super::prompt::SshPrompter;
 use crate::numtext::civil;
 use crate::secrets::Secret;
 use crate::session::ConnectError;
@@ -455,9 +455,13 @@ impl<'h, H: Handler> Tries<'h, H> {
                 Ok(answers) => answers,
                 Err(why) => return Err(self.unanswered(why, login, conn)),
             };
-            let by_person = !asked.is_empty() && !filled(n, &round, &name, &instructions, &asked);
+            let by_person = answers.by_person;
             // Answers go straight to russh and are never kept or logged here.
-            let answers = answers.iter().map(|a| a.expose().to_owned()).collect();
+            let answers = answers
+                .secrets
+                .iter()
+                .map(|a| a.expose().to_owned())
+                .collect();
             reply = match self
                 .handle
                 .authenticate_keyboard_interactive_respond(answers)
@@ -592,15 +596,6 @@ impl<'h, H: Handler> Tries<'h, H> {
         }
         text
     }
-}
-
-/// Whether `answer_round` answers this round with the stored password rather than a person.
-fn filled(n: usize, r: &Round<'_>, name: &str, instructions: &str, asked: &[(&str, bool)]) -> bool {
-    r.stored.is_some()
-        && SshPromptRequest::new(r.connection, r.login, r.hop, name, instructions, asked)
-            .is_some_and(|req| {
-                fills_password(n, &req.prompts, true, r.fill_allowed, r.password_refused)
-            })
 }
 
 /// Why a certificate is not offered, as the tail of a `certificate <src>: ...` step; `None`
