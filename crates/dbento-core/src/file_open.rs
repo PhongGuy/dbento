@@ -1,0 +1,246 @@
+//! One SQLite or DuckDB file opened without a workspace: a header sniff, a one-connection
+//! workspace kept in memory over a virtual directory, and a probe for whether the file
+//! would take a writable session.
+
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest as _, Sha256};
+
+use crate::workspace::{Engine, Workspace};
+
+/// What a file on the command line or in the open dialog holds.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileKind {
+    /// A SQLite database.
+    Sqlite,
+    /// A DuckDB database.
+    Duckdb,
+    /// A `.sql` script.
+    Script,
+}
+
+/// Why a file could not be opened as a database.
+#[non_exhaustive]
+#[derive(Debug, thiserror::Error)]
+pub enum FileOpenError {
+    /// The file is missing.
+    #[error("{} does not exist", path.display())]
+    NotFound {
+        /// The missing file.
+        path: PathBuf,
+    },
+    /// The file holds neither a SQLite nor a DuckDB header.
+    #[error("{} is not a SQLite or DuckDB database", path.display())]
+    NotADatabase {
+        /// The file.
+        path: PathBuf,
+    },
+    /// The path cannot be written into a connection's `path`.
+    #[error("{} is not valid UTF-8, which a connection path needs", path.display())]
+    NonUtf8Path {
+        /// The file.
+        path: PathBuf,
+    },
+    /// The file could not be read.
+    #[error("cannot read {}: {message}", path.display())]
+    Io {
+        /// The file.
+        path: PathBuf,
+        /// The operating system's error.
+        message: String,
+    },
+    /// The file is read-only to this user, so no writable session can open it.
+    #[error("{} is write-protected", path.display())]
+    WriteProtected {
+        /// The file.
+        path: PathBuf,
+    },
+    /// The engine refused the open.
+    #[error("cannot open the database: {message}")]
+    Open {
+        /// The engine's message.
+        message: String,
+    },
+}
+
+const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+const DUCKDB_MAGIC: &[u8; 4] = b"DUCK";
+/// Extensions under which a zero-byte file is taken as a new, empty SQLite database.
+const EMPTY_SQLITE_EXTENSIONS: [&str; 3] = ["sqlite", "sqlite3", "db"];
+
+/// Tells what `path` holds: `.sql` by name alone, a database by its first 16 bytes.
+pub fn sniff(path: &Path) -> Result<FileKind, FileOpenError> {
+    if has_extension(path, &["sql"]) {
+        return Ok(FileKind::Script);
+    }
+    let mut head = Vec::with_capacity(16);
+    std::fs::File::open(path)
+        .and_then(|f| f.take(16).read_to_end(&mut head))
+        .map_err(|e| io_error(path, &e))?;
+    // SQLite's magic fills the first 16 bytes; DuckDB's sits after an 8-byte checksum.
+    if head.as_slice() == SQLITE_MAGIC {
+        Ok(FileKind::Sqlite)
+    } else if head.get(8..12) == Some(DUCKDB_MAGIC.as_slice()) {
+        Ok(FileKind::Duckdb)
+    } else if head.is_empty() && has_extension(path, &EMPTY_SQLITE_EXTENSIONS) {
+        Ok(FileKind::Sqlite)
+    } else {
+        Err(FileOpenError::NotADatabase {
+            path: path.to_owned(),
+        })
+    }
+}
+
+/// A workspace holding one connection to `canonical`, rooted at `virtual_dir`.
+///
+/// Built from text in memory, so nothing is written or created on disk. The connection is
+/// named after the file stem. A script is `NotADatabase`; a non-UTF-8 path is `NonUtf8Path`.
+pub fn file_workspace(
+    canonical: &Path,
+    kind: FileKind,
+    read_only: bool,
+    virtual_dir: PathBuf,
+) -> Result<Workspace, FileOpenError> {
+    let engine = match kind {
+        FileKind::Sqlite => Engine::Sqlite,
+        FileKind::Duckdb => Engine::Duckdb,
+        FileKind::Script => {
+            return Err(FileOpenError::NotADatabase {
+                path: canonical.to_owned(),
+            });
+        }
+    };
+    let Some(path) = canonical.to_str() else {
+        return Err(FileOpenError::NonUtf8Path {
+            path: canonical.to_owned(),
+        });
+    };
+    // Serializing a table, never formatting strings, keeps quotes and backslashes in the
+    // path literal; an absolute path is taken as is, never as a URI.
+    let mut connection = toml::Table::new();
+    connection.insert("engine".into(), engine.name().into());
+    connection.insert("path".into(), path.into());
+    connection.insert("read_only".into(), read_only.into());
+    let mut connections = toml::Table::new();
+    connections.insert(connection_name(canonical), connection.into());
+    let mut root = toml::Table::new();
+    root.insert("dbento".into(), 1.into());
+    root.insert("connections".into(), connections.into());
+    let text = toml::to_string(&root).map_err(|e| FileOpenError::Open {
+        message: e.to_string(),
+    })?;
+    Workspace::from_text(virtual_dir.clone(), &virtual_dir.join("dbento.toml"), &text).map_err(
+        |e| FileOpenError::Open {
+            message: e.to_string(),
+        },
+    )
+}
+
+/// The app-owned state directory for one file: `files_root` joined with the lowercase hex
+/// SHA-256 of the path's bytes.
+pub fn file_session_dir(files_root: &Path, canonical: &Path) -> PathBuf {
+    let digest = Sha256::digest(canonical.as_os_str().as_encoded_bytes());
+    files_root.join(hex::encode(&digest[..]))
+}
+
+/// Whether a writable session could open `canonical` now.
+///
+/// `WriteProtected` when the file is read-only to this user; `Open` when the engine refuses
+/// a read-write open, such as a DuckDB file still open read-only in this process.
+pub fn probe_writable(canonical: &Path, kind: FileKind) -> Result<(), FileOpenError> {
+    let meta = std::fs::metadata(canonical).map_err(|e| io_error(canonical, &e))?;
+    match kind {
+        FileKind::Sqlite => probe_sqlite(canonical),
+        FileKind::Duckdb => {
+            if meta.permissions().readonly() {
+                return Err(FileOpenError::WriteProtected {
+                    path: canonical.to_owned(),
+                });
+            }
+            probe_duckdb(canonical)
+        }
+        FileKind::Script => Err(FileOpenError::NotADatabase {
+            path: canonical.to_owned(),
+        }),
+    }
+}
+
+// SQLite opens a file it cannot write read-only instead of failing, so the open must be
+// asked afterwards. No CREATE (the file exists) and no URI (the path is never a URI).
+fn probe_sqlite(path: &Path) -> Result<(), FileOpenError> {
+    let open_error = |e: rusqlite::Error| FileOpenError::Open {
+        message: e.to_string(),
+    };
+    let conn =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(open_error)?;
+    if conn.is_readonly(rusqlite::MAIN_DB).map_err(open_error)? {
+        return Err(FileOpenError::WriteProtected {
+            path: path.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(feature = "duckdb")]
+fn probe_duckdb(path: &Path) -> Result<(), FileOpenError> {
+    use crate::session::ConnectError;
+    // The registry's own message is kept bare; any other failure reads as it displays.
+    crate::duckdb::probe_read_write(path).map_err(|e| {
+        if let ConnectError::Open { message } = e {
+            FileOpenError::Open { message }
+        } else if let ConnectError::NotFound { path } = e {
+            FileOpenError::NotFound { path }
+        } else {
+            FileOpenError::Open {
+                message: e.to_string(),
+            }
+        }
+    })
+}
+
+#[cfg(not(feature = "duckdb"))]
+fn probe_duckdb(_path: &Path) -> Result<(), FileOpenError> {
+    Err(FileOpenError::Open {
+        message: "this build has no DuckDB support".to_owned(),
+    })
+}
+
+/// The file stem with every character outside `[A-Za-z0-9_-]` as `-`, or `file` without one.
+fn connection_name(path: &Path) -> String {
+    let Some(stem) = path.file_stem() else {
+        return "file".to_owned();
+    };
+    stem.to_string_lossy()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn has_extension(path: &Path, wanted: &[&str]) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| wanted.iter().any(|w| e.eq_ignore_ascii_case(w)))
+}
+
+fn io_error(path: &Path, e: &std::io::Error) -> FileOpenError {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        FileOpenError::NotFound {
+            path: path.to_owned(),
+        }
+    } else {
+        FileOpenError::Io {
+            path: path.to_owned(),
+            message: e.to_string(),
+        }
+    }
+}

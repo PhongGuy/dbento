@@ -9,6 +9,11 @@
 mod value;
 pub use value::{CellRef, ColumnInfo, ColumnSource, DocumentRef, ResultBatch};
 
+mod file_open;
+pub use file_open::{
+    FileKind, FileOpenError, file_session_dir, file_workspace, probe_writable, sniff,
+};
+
 mod folder;
 pub use folder::{FolderPath, FolderPathError, WorkspaceItem};
 
