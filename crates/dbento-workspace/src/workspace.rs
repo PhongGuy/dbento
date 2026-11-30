@@ -505,7 +505,7 @@ pub enum ResolveError {
     },
 }
 
-/// The largest saved query `Workspace::read_query` loads, in bytes.
+/// The largest file `Workspace::read_query` and `read_text_file` load, in bytes.
 pub const MAX_QUERY_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Why a saved query could not be read or written.
@@ -532,6 +532,94 @@ pub enum QueryFileError {
         /// The path as given.
         path: PathBuf,
     },
+}
+
+/// The UTF-8 text of the regular file at `path`, None when nothing is there. Over
+/// `MAX_QUERY_FILE_BYTES` is the `Io` error "larger than … bytes"; a non-file is `Io`
+/// "not a regular file"; invalid UTF-8 is `NotUtf8`. Errors carry `path` as given.
+pub fn read_text_file(path: &Path) -> Result<Option<String>, QueryFileError> {
+    let bytes = match read_capped(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(QueryFileError::Io {
+                path: path.to_path_buf(),
+                message: e.to_string(),
+            });
+        }
+    };
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| QueryFileError::NotUtf8 {
+            path: path.to_path_buf(),
+        })
+}
+
+/// Replaces `path` with `text` through a synced temporary file in its folder, renamed over it,
+/// then syncs the folder. Never creates folders; an existing file keeps its mode.
+pub fn write_text_atomic(path: &Path, text: &str) -> Result<(), QueryFileError> {
+    use std::io::Write as _;
+    let io = |at: &Path, e: std::io::Error| QueryFileError::Io {
+        path: at.to_path_buf(),
+        message: e.to_string(),
+    };
+    // A bare file name lives in the current folder.
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+
+    // A temporary file in the target's folder, synced and renamed over it, so a reader
+    // sees the old text or the new one and never a torn file. A new file is created
+    // 0666 through the umask, like any editor's file; a rewrite keeps the file's mode.
+    // Only the unix mode below mutates the builder.
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut tmp = builder.tempfile_in(parent).map_err(|e| io(parent, e))?;
+    // The temporary file's random name means nothing to the user; errors name the target.
+    tmp.write_all(text.as_bytes()).map_err(|e| io(path, e))?;
+    #[cfg(unix)]
+    if let Ok(meta) = std::fs::metadata(path) {
+        tmp.as_file()
+            .set_permissions(meta.permissions())
+            .map_err(|e| io(path, e))?;
+    }
+    tmp.as_file().sync_all().map_err(|e| io(path, e))?;
+    tmp.persist(path).map_err(|e| io(path, e.error))?;
+    #[cfg(unix)]
+    std::fs::File::open(parent)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| io(parent, e))?;
+    Ok(())
+}
+
+/// The bytes of the regular file at `path`, at most `MAX_QUERY_FILE_BYTES` of them.
+///
+/// The kind and size are checked before opening, so a FIFO cannot block the open and a
+/// device such as /dev/zero is never read; the capped read covers a growing file.
+fn read_capped(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let too_big = || std::io::Error::other(format!("larger than {MAX_QUERY_FILE_BYTES} bytes"));
+    if meta.len() > MAX_QUERY_FILE_BYTES {
+        return Err(too_big());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_QUERY_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_QUERY_FILE_BYTES {
+        return Err(too_big());
+    }
+    Ok(bytes)
 }
 
 /// A saved query file under `queries/`, bound to a connection by its folder.
@@ -1106,30 +1194,12 @@ impl Workspace {
 
     /// The text of `q`.
     pub fn read_query(&self, q: &SavedQuery) -> Result<String, QueryFileError> {
-        use std::io::Read as _;
         let rel = q.path();
         let file = self.confine(rel, false)?;
-        let io = |message: String| QueryFileError::Io {
+        let bytes = read_capped(&file).map_err(|e| QueryFileError::Io {
             path: self.shown(&file),
-            message,
-        };
-        // Check the kind and size before opening, so a FIFO cannot block the open and
-        // a device such as /dev/zero is never read; the capped read covers a growing file.
-        let meta = std::fs::metadata(&file).map_err(|e| io(e.to_string()))?;
-        if !meta.is_file() {
-            return Err(io("not a regular file".into()));
-        }
-        let too_big = || io(format!("larger than {MAX_QUERY_FILE_BYTES} bytes"));
-        if meta.len() > MAX_QUERY_FILE_BYTES {
-            return Err(too_big());
-        }
-        let mut bytes = Vec::new();
-        std::fs::File::open(&file)
-            .and_then(|f| f.take(MAX_QUERY_FILE_BYTES + 1).read_to_end(&mut bytes))
-            .map_err(|e| io(e.to_string()))?;
-        if bytes.len() as u64 > MAX_QUERY_FILE_BYTES {
-            return Err(too_big());
-        }
+            message: e.to_string(),
+        })?;
         String::from_utf8(bytes).map_err(|_| QueryFileError::NotUtf8 {
             path: rel.to_path_buf(),
         })
@@ -1173,7 +1243,6 @@ impl Workspace {
     /// creating folders, by renaming a temporary file over it; returns it bound the way
     /// `saved_queries` binds it.
     pub fn write_query(&self, rel: &Path, text: &str) -> Result<SavedQuery, QueryFileError> {
-        use std::io::Write as _;
         let file = self.confine(rel, true)?;
         #[allow(clippy::expect_used)] // confine joins `rel` below the workspace directory
         let parent = file.parent().expect("a confined path has a parent");
@@ -1184,33 +1253,15 @@ impl Workspace {
         std::fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
         // Re-check after creating: a folder swapped for a symlink meanwhile is refused.
         self.confine(rel, false)?;
-
-        // A temporary file in the target's folder, synced and renamed over it, so a reader
-        // sees the old text or the new one and never a torn file. A new query is created
-        // 0666 through the umask, like any editor's file; a rewrite keeps the file's mode.
-        // Only the unix mode below mutates the builder.
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut builder = tempfile::Builder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            builder.permissions(std::fs::Permissions::from_mode(0o666));
-        }
-        let mut tmp = builder.tempfile_in(parent).map_err(|e| io(parent, e))?;
-        // The temporary file's random name means nothing to the user; errors name the target.
-        tmp.write_all(text.as_bytes()).map_err(|e| io(&file, e))?;
-        #[cfg(unix)]
-        if let Ok(meta) = std::fs::metadata(&file) {
-            tmp.as_file()
-                .set_permissions(meta.permissions())
-                .map_err(|e| io(&file, e))?;
-        }
-        tmp.as_file().sync_all().map_err(|e| io(&file, e))?;
-        tmp.persist(&file).map_err(|e| io(&file, e.error))?;
-        #[cfg(unix)]
-        std::fs::File::open(parent)
-            .and_then(|d| d.sync_all())
-            .map_err(|e| io(parent, e))?;
+        write_text_atomic(&file, text).map_err(|e| match e {
+            QueryFileError::Io { path, message } => QueryFileError::Io {
+                path: self.shown(&path),
+                message,
+            },
+            other @ (QueryFileError::OutsideQueries { .. } | QueryFileError::NotUtf8 { .. }) => {
+                other
+            }
+        })?;
         Ok(self.bind(rel.components().collect()))
     }
 

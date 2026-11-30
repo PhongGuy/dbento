@@ -11,7 +11,8 @@ pub use value::{CellRef, ColumnInfo, ColumnSource, DocumentRef, ResultBatch};
 
 mod file_open;
 pub use file_open::{
-    FileKind, FileOpenError, file_session_dir, file_workspace, probe_writable, sniff,
+    FileKind, FileOpenError, file_session_dir, file_workspace, holds_database, probe_writable,
+    sniff,
 };
 
 mod folder;
@@ -22,7 +23,8 @@ pub use workspace::{
     AuthLevel, Color, ConnectionConfig, Databases, DurationError, Engine, Folder,
     FormattedDuration, InitError, JumpSpec, MAX_QUERY_FILE_BYTES, OpenError, QueryFileError,
     ResolveError, SavedQuery, SecretPin, SecretSource, SshAuth, SshConfig, TlsMode, Workspace,
-    format_duration, is_env_secret_name, parse_duration, valid_database_name,
+    format_duration, is_env_secret_name, parse_duration, read_text_file, valid_database_name,
+    write_text_atomic,
 };
 
 mod ssh;

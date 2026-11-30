@@ -37,7 +37,7 @@ pub use spec::{ConnectionSpec, SshSpec};
 pub use workspace::{
     AuthLevel, Color, ConnectionConfig, Databases, Engine, Folder, InitError, MAX_QUERY_FILE_BYTES,
     OpenError, QueryFileError, ResolveError, SavedQuery, SecretSource, SshAuth, SshConfig,
-    TEMPLATE, TlsMode, Workspace, valid_database_name,
+    TEMPLATE, TlsMode, Workspace, read_text_file, valid_database_name, write_text_atomic,
 };
 #[doc(hidden)]
 pub use workspace::{
