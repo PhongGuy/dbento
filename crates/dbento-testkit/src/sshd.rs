@@ -11,7 +11,7 @@ use testcontainers_modules::testcontainers::bollard::query_parameters::InspectCo
 use testcontainers_modules::testcontainers::core::{BuildImageOptions, ContainerPort, ExecCommand};
 use testcontainers_modules::testcontainers::runners::{AsyncBuilder, AsyncRunner};
 use testcontainers_modules::testcontainers::{
-    ContainerAsync, GenericBuildableImage, GenericImage, Image, ImageExt,
+    ContainerAsync, ContainerRequest, GenericBuildableImage, GenericImage, Image, ImageExt,
 };
 use tokio::io::AsyncBufReadExt as _;
 
@@ -30,6 +30,34 @@ pub const SSH_PASSWORD: &str = "tunnel-pw";
 pub const SSH_KEY_USER: &str = "keyed";
 /// The passphrase of the `ed25519_enc` client key.
 pub const SSH_KEY_PASSPHRASE: &str = "fixture-phrase";
+/// Public-key login with a user certificate only (no authorized_keys).
+pub const SSH_CERT_USER: &str = "certified";
+
+/// The host certificate the bastion presents to a client that asks for one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostCert {
+    Valid,
+    WrongPrincipal,
+    Expired,
+    NotYetValid,
+    UserType,
+    Sha1,
+}
+
+impl HostCert {
+    /// "host-valid", "host-wrong-principal", "host-expired", "host-future", "host-user", "host-sha1":
+    /// the certificate's key id and its file `/etc/ssh/<key_id>.pub` in the image.
+    pub fn key_id(self) -> &'static str {
+        match self {
+            Self::Valid => "host-valid",
+            Self::WrongPrincipal => "host-wrong-principal",
+            Self::Expired => "host-expired",
+            Self::NotYetValid => "host-future",
+            Self::UserType => "host-user",
+            Self::Sha1 => "host-sha1",
+        }
+    }
+}
 
 const IMAGE: &str = "dbento-sshd";
 
@@ -48,6 +76,27 @@ RUN apk add --no-cache openssh-server openssh-keygen socat \
  && cat /fixture/ed25519.pub /fixture/ed25519_enc.pub /fixture/rsa.pub > /home/keyed/.ssh/authorized_keys \
  && chmod 600 /home/keyed/.ssh/authorized_keys \
  && chown -R keyed:keyed /home/keyed/.ssh
+RUN adduser -D certified && sed -i 's/^certified:!:/certified:*:/' /etc/shadow \
+ && cd /fixture \
+ && ssh-keygen -q -t ed25519 -N '' -C '' -f host_ca \
+ && ssh-keygen -q -t rsa -b 3072 -N '' -C '' -f host_ca_rsa \
+ && ssh-keygen -q -t ed25519 -N '' -C '' -f user_ca \
+ && cp user_ca.pub /etc/ssh/user_ca.pub \
+ && for n in cert_ok cert_expired cert_future cert_wrong cert_host; do ssh-keygen -q -t ed25519 -N '' -C '' -f $n; done \
+ && ssh-keygen -q -t rsa -b 3072 -N '' -C '' -f cert_rsa \
+ && ssh-keygen -q -s user_ca -I user-ok -n certified -V always:forever cert_ok.pub \
+ && ssh-keygen -q -s user_ca -I user-expired -n certified -V 20000101000000Z:20000102000000Z cert_expired.pub \
+ && ssh-keygen -q -s user_ca -I user-future -n certified -V 21000101000000Z:21000102000000Z cert_future.pub \
+ && ssh-keygen -q -s user_ca -I user-wrong -n someone-else -V always:forever cert_wrong.pub \
+ && ssh-keygen -q -s user_ca -I user-host -h -n certified -V always:forever cert_host.pub \
+ && ssh-keygen -q -s user_ca -I user-rsa -n certified -V always:forever cert_rsa.pub \
+ && cd /etc/ssh && K=ssh_host_ed25519_key \
+ && ssh-keygen -q -s /fixture/host_ca -I host-valid -h -n 127.0.0.1 -V always:forever $K.pub && mv $K-cert.pub host-valid.pub \
+ && ssh-keygen -q -s /fixture/host_ca -I host-wrong-principal -h -n elsewhere.example -V always:forever $K.pub && mv $K-cert.pub host-wrong-principal.pub \
+ && ssh-keygen -q -s /fixture/host_ca -I host-expired -h -n 127.0.0.1 -V 20000101000000Z:20000102000000Z $K.pub && mv $K-cert.pub host-expired.pub \
+ && ssh-keygen -q -s /fixture/host_ca -I host-future -h -n 127.0.0.1 -V 21000101000000Z:21000102000000Z $K.pub && mv $K-cert.pub host-future.pub \
+ && ssh-keygen -q -s /fixture/host_ca -I host-user -n 127.0.0.1 -V always:forever $K.pub && mv $K-cert.pub host-user.pub \
+ && ssh-keygen -q -s /fixture/host_ca_rsa -t ssh-rsa -I host-sha1 -h -n 127.0.0.1 -V always:forever $K.pub && mv $K-cert.pub host-sha1.pub
 COPY sshd_config /etc/ssh/sshd_config
 CMD ["/usr/sbin/sshd", "-D", "-e"]
 "#;
@@ -63,10 +112,13 @@ AllowTcpForwarding yes
 AllowAgentForwarding no
 X11Forwarding no
 MaxAuthTries 3
+TrustedUserCAKeys /etc/ssh/user_ca.pub
 Match User keyed
     PasswordAuthentication no
 Match User nofwd
     AllowTcpForwarding no
+Match User certified
+    PasswordAuthentication no
 ";
 
 const CLIENT_KEYS: [&str; 6] = [
@@ -76,6 +128,16 @@ const CLIENT_KEYS: [&str; 6] = [
     "stranger1",
     "stranger2",
     "stranger3",
+];
+
+/// Client keys signed by the user CA; each also has `<name>-cert.pub`.
+const CERT_KEYS: [&str; 6] = [
+    "cert_ok",
+    "cert_expired",
+    "cert_future",
+    "cert_wrong",
+    "cert_host",
+    "cert_rsa",
 ];
 
 static NEXT_NET: AtomicU64 = AtomicU64::new(0);
@@ -95,6 +157,8 @@ pub struct SshNet {
     db_host: String,
     ca_pem: String,
     network: String,
+    host_ca: String,
+    host_ca_rsa: String,
 }
 
 impl SshNet {
@@ -131,9 +195,24 @@ impl SshNet {
         &self.ca_pem
     }
     /// "ed25519", "ed25519_enc" ([`SSH_KEY_PASSPHRASE`]), "rsa" (authorized for
-    /// [`SSH_KEY_USER`]), "stranger1".."stranger3" (not authorized); `<name>.pub` sits beside each.
+    /// [`SSH_KEY_USER`]), "stranger1".."stranger3" (not authorized), and the user-CA signed
+    /// "cert_ok", "cert_expired", "cert_future", "cert_wrong", "cert_host", "cert_rsa" for
+    /// [`SSH_CERT_USER`]; `<name>.pub` sits beside each.
     pub fn client_key(&self, name: &str) -> PathBuf {
         self.keys.path().join(name)
+    }
+    /// The user certificate `<client_key(name)>-cert.pub` of a `cert_*` key.
+    pub fn client_cert(&self, name: &str) -> PathBuf {
+        self.keys.path().join(format!("{name}-cert.pub"))
+    }
+    /// The Ed25519 host CA as `ssh-ed25519 AAAA...`; it signs every [`HostCert`] but
+    /// [`HostCert::Sha1`], and every inner sshd's certificate.
+    pub fn host_ca(&self) -> &str {
+        &self.host_ca
+    }
+    /// The RSA host CA as `ssh-rsa AAAA...`, which signs [`HostCert::Sha1`] with ssh-rsa.
+    pub fn host_ca_rsa(&self) -> &str {
+        &self.host_ca_rsa
     }
 
     /// The `HostIp` of every port either container publishes.
@@ -167,15 +246,20 @@ impl SshNet {
 
 /// Postgres has ssl = on with a certificate naming `db_host()`.
 pub async fn ssh_net() -> SshNet {
-    net(None).await
+    net(None, None).await
 }
 
 /// As [`ssh_net`], the certificate naming `name` instead.
 pub async fn ssh_net_with_cert_name(name: &str) -> SshNet {
-    net(Some(name)).await
+    net(Some(name), None).await
 }
 
-async fn net(cert_name: Option<&str>) -> SshNet {
+/// As [`ssh_net`], the bastion started with `-o HostCertificate=/etc/ssh/<cert.key_id()>.pub`.
+pub async fn ssh_net_with_host_cert(cert: HostCert) -> SshNet {
+    net(None, Some(cert)).await
+}
+
+async fn net(cert_name: Option<&str>, host_cert: Option<HostCert>) -> SshNet {
     let pid = std::process::id();
     let n = NEXT_NET.fetch_add(1, Ordering::Relaxed);
     let network = format!("dbento-ssh-{pid}-{n}");
@@ -197,7 +281,11 @@ async fn net(cert_name: Option<&str>) -> SshNet {
         "127.0.0.1",
     )
     .await;
-    let sshd = start_sshd(&network).await;
+    let cmd = host_cert.map(|cert| {
+        let file = format!("HostCertificate=/etc/ssh/{}.pub", cert.key_id());
+        ["/usr/sbin/sshd", "-D", "-e", "-o", file.as_str()].map(str::to_owned)
+    });
+    let sshd = start_sshd(&network, cmd).await;
     let ssh_port = sshd
         .get_host_port_ipv4(22)
         .await
@@ -205,18 +293,23 @@ async fn net(cert_name: Option<&str>) -> SshNet {
     wait_ready(&sshd, "sshd", || async move { ssh_banner(ssh_port).await }).await;
 
     let keys = tempfile::tempdir().expect("client key directory");
-    for name in CLIENT_KEYS {
-        for file in [name.to_owned(), format!("{name}.pub")] {
-            let text = exec_stdout(&sshd, ["cat", &format!("/fixture/{file}")], &[0]).await;
-            write_private(&keys.path().join(&file), &text);
-        }
+    let plain = CLIENT_KEYS
+        .into_iter()
+        .flat_map(|name| [name.to_owned(), format!("{name}.pub")]);
+    let certified = CERT_KEYS.into_iter().flat_map(|name| {
+        [
+            name.to_owned(),
+            format!("{name}.pub"),
+            format!("{name}-cert.pub"),
+        ]
+    });
+    for file in plain.chain(certified) {
+        let text = exec_stdout(&sshd, ["cat", &format!("/fixture/{file}")], &[0]).await;
+        write_private(&keys.path().join(&file), &text);
     }
-    let host_pub = exec_stdout(&sshd, ["cat", "/etc/ssh/ssh_host_ed25519_key.pub"], &[0]).await;
-    let host_key = host_pub
-        .split_whitespace()
-        .take(2)
-        .collect::<Vec<_>>()
-        .join(" ");
+    let host_ca = public_line(&sshd, "/fixture/host_ca.pub").await;
+    let host_ca_rsa = public_line(&sshd, "/fixture/host_ca_rsa.pub").await;
+    let host_key = public_line(&sshd, "/etc/ssh/ssh_host_ed25519_key.pub").await;
     let listed = exec_stdout(
         &sshd,
         ["ssh-keygen", "-lf", "/etc/ssh/ssh_host_ed25519_key.pub"],
@@ -238,7 +331,19 @@ async fn net(cert_name: Option<&str>) -> SshNet {
         db_host: alias,
         ca_pem: tls.ca_pem,
         network,
+        host_ca,
+        host_ca_rsa,
     }
+}
+
+/// A public key file in `container` as `<algorithm> AAAA...`, without its comment.
+async fn public_line(container: &ContainerAsync<GenericImage>, path: &str) -> String {
+    exec_stdout(container, ["cat", path], &[0])
+        .await
+        .split_whitespace()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Publishes only `ports` ("6379/tcp") and only on 127.0.0.1, each on a host port the engine
@@ -280,7 +385,8 @@ pub async fn published_ips(id: &str) -> Vec<String> {
 
 /// Builds the image once per content (its tag hashes the build inputs) and starts it on
 /// `network`, labelled like the Postgres containers so a failed or orphaned start is removed.
-async fn start_sshd(network: &str) -> ContainerAsync<GenericImage> {
+/// `cmd` replaces the image's CMD when given.
+async fn start_sshd(network: &str, cmd: Option<[String; 5]>) -> ContainerAsync<GenericImage> {
     let tag = format!("{:016x}", fnv1a(&[DOCKERFILE, SSHD_CONFIG]));
     let image = GenericBuildableImage::new(IMAGE, &tag)
         .with_dockerfile_string(DOCKERFILE)
@@ -294,9 +400,12 @@ async fn start_sshd(network: &str) -> ContainerAsync<GenericImage> {
             std::process::id(),
             NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed)
         );
-        let request = image
-            .clone()
-            .with_exposed_port(ContainerPort::Tcp(22))
+        let exposed = image.clone().with_exposed_port(ContainerPort::Tcp(22));
+        let request = match &cmd {
+            Some(cmd) => exposed.with_cmd(cmd.clone()),
+            None => ContainerRequest::from(exposed),
+        };
+        let request = request
             .with_network(network)
             .with_label("dbento.role", "test")
             .with_label("dbento.pid", std::process::id().to_string())
@@ -396,15 +505,19 @@ fn fnv1a(parts: &[&str]) -> u64 {
 }
 
 /// Regenerates the host key before sshd starts, so each inner sshd differs from the image's
-/// baked key and from its siblings; `exec` keeps sshd as PID 1.
+/// baked key and from its siblings, and has the host CA certify it for its alias; `exec`
+/// keeps sshd as PID 1.
 const INNER_CMD: [&str; 3] = [
     "sh",
     "-c",
-    "rm -f /etc/ssh/ssh_host_* && ssh-keygen -q -t ed25519 -N '' -C '' -f /etc/ssh/ssh_host_ed25519_key && exec /usr/sbin/sshd -D -e",
+    "rm -f /etc/ssh/ssh_host_* && ssh-keygen -q -t ed25519 -N '' -C '' -f /etc/ssh/ssh_host_ed25519_key \
+     && ssh-keygen -q -s /fixture/host_ca -I inner -h -n \"$DBENTO_ALIAS,127.0.0.1\" -V always:forever /etc/ssh/ssh_host_ed25519_key.pub \
+     && exec /usr/sbin/sshd -D -e -o HostCertificate=/etc/ssh/ssh_host_ed25519_key-cert.pub",
 ];
 
 /// An sshd from the same image on an existing network, reachable only through the bastion,
-/// with a host key generated at start. Drop inside a tokio runtime.
+/// with a host key generated at start and certified by [`SshNet::host_ca`] for its alias and
+/// 127.0.0.1. Drop inside a tokio runtime.
 pub struct InnerSshd {
     container: ContainerAsync<GenericImage>,
     alias: String,
@@ -551,6 +664,7 @@ async fn start_inner_sshd(network: &str, alias: &str) -> ContainerAsync<GenericI
         let request = image
             .clone()
             .with_cmd(INNER_CMD)
+            .with_env_var("DBENTO_ALIAS", alias)
             .with_network(network)
             .with_container_name(alias)
             .with_label("dbento.role", "test")

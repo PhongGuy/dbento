@@ -164,6 +164,7 @@ mod sqlite_safety;
 mod sqlite_stream;
 mod ssh2_config_probe;
 mod ssh_auth;
+mod ssh_certs;
 mod ssh_dynamo;
 mod ssh_hop_types;
 mod ssh_host_keys;
