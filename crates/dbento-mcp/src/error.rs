@@ -89,6 +89,16 @@ impl ToolError {
                     HostKeyProblem::Changed => "differs from",
                     HostKeyProblem::Revoked => "is revoked at",
                     HostKeyProblem::Unreadable => "cannot be read at",
+                    HostKeyProblem::RevokedCa => "is signed by a CA marked @revoked at",
+                    HostKeyProblem::CertExpired
+                    | HostKeyProblem::CertNotYetValid
+                    | HostKeyProblem::CertWrongPrincipal
+                    | HostKeyProblem::CertNotHost
+                    | HostKeyProblem::CertUnknownOption
+                    | HostKeyProblem::CertUntrustedCa
+                    | HostKeyProblem::CertSha1Signature => {
+                        "has a host certificate that fails the checks for the CA at"
+                    }
                     _ => "is refused at",
                 };
                 ToolError::new(
@@ -605,5 +615,39 @@ mod tests {
     fn an_unsupported_introspection_is_unsupported_on_every_engine() {
         let e = ToolError::from_introspect(&IntrospectError::Unsupported { what: "tables" });
         assert_eq!(e.code(), "unsupported", "{}", e.message());
+    }
+
+    #[test]
+    fn a_refused_host_certificate_keeps_its_line_and_no_path() {
+        let said = |problem| {
+            ToolError::from_connect(&ConnectError::SshHostKeyChanged {
+                host: "bastion".into(),
+                port: 2222,
+                fingerprint: "SHA256:abc".into(),
+                file: "/home/u/.ssh/known_hosts".into(),
+                line: 7,
+                problem,
+            })
+        };
+        let revoked = said(dbento_core::HostKeyProblem::RevokedCa);
+        assert_eq!(revoked.code(), "ssh_host_key");
+        assert!(
+            revoked
+                .message()
+                .contains("is signed by a CA marked @revoked at line 7"),
+            "{}",
+            revoked.message()
+        );
+        let expired = said(dbento_core::HostKeyProblem::CertExpired);
+        assert!(
+            expired
+                .message()
+                .contains("has a host certificate that fails the checks for the CA at line 7"),
+            "{}",
+            expired.message()
+        );
+        for t in [revoked, expired] {
+            assert!(!t.message().contains("/home/u"), "{}", t.message());
+        }
     }
 }

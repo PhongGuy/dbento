@@ -1008,3 +1008,34 @@ fn an_unresolvable_route_stores_no_typed_hop_secret() {
     );
     assert!(store.get(&hpw("a", B)).unwrap().is_none(), "nothing stored");
 }
+
+#[test]
+fn a_refused_host_certificate_names_the_administrator_never_forget() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = PathBuf::from("/s/ssh_known_hosts");
+    let c = ctx(dir.path());
+    assert_eq!(
+        ssh_hint(
+            "tun",
+            &changed(file.clone(), 22, HostKeyProblem::RevokedCa),
+            &c
+        )
+        .as_deref(),
+        Some(
+            "The SSH server's host certificate is signed by a CA revoked in /s/ssh_known_hosts. Do not connect until the server's administrator replaces it."
+        )
+    );
+    for problem in [
+        HostKeyProblem::CertExpired,
+        HostKeyProblem::CertWrongPrincipal,
+        HostKeyProblem::CertUntrustedCa,
+    ] {
+        assert_eq!(
+            ssh_hint("tun", &changed(file.clone(), 22, problem), &c).as_deref(),
+            Some(
+                "The SSH server's host certificate was refused. Ask the server's administrator to fix it; Dbento never offers to trust a server whose certificate fails."
+            ),
+            "{problem:?}"
+        );
+    }
+}

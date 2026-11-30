@@ -175,6 +175,22 @@ fn changed_hint(
         Some(format!(
             "Line {line} of {path} cannot be read. Fix or remove that line, then connect again."
         ))
+    } else if problem == HostKeyProblem::RevokedCa {
+        Some(format!(
+            "The SSH server's host certificate is signed by a CA revoked in {path}. Do not connect until the server's administrator replaces it."
+        ))
+    } else if [
+        HostKeyProblem::CertExpired,
+        HostKeyProblem::CertNotYetValid,
+        HostKeyProblem::CertWrongPrincipal,
+        HostKeyProblem::CertNotHost,
+        HostKeyProblem::CertUnknownOption,
+        HostKeyProblem::CertUntrustedCa,
+        HostKeyProblem::CertSha1Signature,
+    ]
+    .contains(&problem)
+    {
+        Some("The SSH server's host certificate was refused. Ask the server's administrator to fix it; Dbento never offers to trust a server whose certificate fails.".to_owned())
     } else {
         None
     }

@@ -178,6 +178,47 @@ An `identity_file` written as an absolute path outside the home folder loads wit
 since a teammate sharing the workspace will rarely have the key at that path; prefer `~/` or a
 `~/.ssh/config` alias.
 
+### Certificates
+
+A line `@cert-authority <patterns> <CA public key>` in Dbento's `ssh_known_hosts` or the user's
+`known_hosts` makes Dbento ask a host it names for a host certificate. The patterns match like
+OpenSSH's:
+
+- a comma-separated list, with `*` and `?` globs, letter case ignored;
+- a pattern starting with `!` that matches rules the line out for that host;
+- a hashed `|1|` name matches only the exact name it was made from;
+- the name matched is the host on port 22 and `[host]:port` on any other port, so
+  `*.example.com` does not match `[db.example.com]:2222`; write `[*.example.com]:2222` for that.
+
+`@cert-authority *` trusts that CA for every host Dbento connects to, jump hosts included. Name
+only the hosts the CA really signs for.
+
+A presented host certificate is trusted only when all of these hold, and is otherwise refused with
+the first that fails and the line that refused it:
+
+| Check | Refused as |
+| --- | --- |
+| no `@revoked` line holds the certificate's key or its CA | revoked key, or revoked CA |
+| every `@revoked` line, and every `@cert-authority` line for the host, can be read | unreadable line |
+| a matching `@cert-authority` line holds the CA that signed it, and the signature is valid | untrusted CA |
+| the CA did not sign it with `ssh-rsa` (SHA-1) | SHA-1 signature |
+| the current time is within its validity period | not yet valid, or expired |
+| it is a host certificate, not a user certificate | not a host certificate |
+| one principal equals the host name exactly; wildcard principals are not supported | wrong principal |
+| it carries no critical options | unknown option |
+
+A certificate from a revoked CA is refused outright. After any other failure the server's plain key
+is checked against the plain lines: a plain line can still trust or refuse it, and a key no plain line
+lists keeps the certificate's refusal. A failed certificate is never offered for trust.
+`dbento ssh trust` stores plain keys only and is not needed for a host a `@cert-authority` line
+covers; pinning that host's plain key would let a broken certificate (other than from a revoked
+CA) connect through the plain-key check.
+
+For signing in, Dbento offers user certificates held by the SSH agent, and `<identity_file>-cert.pub`
+next to a key file it opens. A certificate is not offered when it belongs to another key, is a host
+certificate, or is outside its validity period, and a failed sign-in says why. RSA certificate files
+are skipped (load them into the agent with `ssh-add`). `CertificateFile` is ignored, not refused.
+
 ## Secrets
 
 No secret is ever written in `dbento.toml`.
