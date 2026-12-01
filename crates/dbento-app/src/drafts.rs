@@ -37,6 +37,9 @@ pub struct Draft {
     /// The name the user gave the tab; absent from the file when None.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// The script outside the workspace the tab is bound to, canonical; absent when None.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside_file: Option<PathBuf>,
 }
 
 impl Draft {
@@ -57,6 +60,7 @@ impl Draft {
             sql: sql.to_owned(),
             saved_at_ms: since_epoch().as_millis().try_into().unwrap_or(u64::MAX),
             label: None,
+            outside_file: None,
         }
     }
 
@@ -64,6 +68,14 @@ impl Draft {
     pub fn with_label(self, label: Option<&str>) -> Draft {
         Draft {
             label: label.map(str::to_owned),
+            ..self
+        }
+    }
+
+    /// This draft carrying the outside script the tab is bound to.
+    pub fn with_outside_file(self, path: Option<&Path>) -> Draft {
+        Draft {
+            outside_file: path.map(Path::to_path_buf),
             ..self
         }
     }

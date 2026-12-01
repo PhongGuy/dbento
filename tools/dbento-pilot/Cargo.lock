@@ -2668,6 +2668,7 @@ dependencies = [
  "async-channel",
  "dbento-core",
  "dirs 7.0.0",
+ "dunce",
  "futures-util",
  "gpui-kit",
  "image",

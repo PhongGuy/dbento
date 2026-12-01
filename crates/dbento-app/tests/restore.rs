@@ -9,6 +9,7 @@ fn tab(conn: &str, draft: &str, file: Option<&str>) -> TabState {
         connection: conn.into(),
         draft: draft.into(),
         file: file.map(PathBuf::from),
+        outside_file: None,
         table: None,
         number: None,
     }
@@ -24,6 +25,7 @@ fn restored(conn: &str, id: &str, file: Option<&str>, sql: Option<&str>) -> Rest
         draft: id.into(),
         file: file.map(PathBuf::from),
         sql: sql.map(str::to_owned),
+        outside_file: None,
         label: None,
         table: None,
         number: None,
@@ -110,4 +112,37 @@ fn an_m3e_state_file_loads_with_no_sessions() {
         serde_json::from_str(r#"{"last_workspace":"/a","appearance":"dark"}"#).unwrap();
     assert!(s.sessions.is_empty());
     assert_eq!(s.last_workspace.as_deref(), Some(Path::new("/a")));
+}
+
+#[test]
+fn an_outside_binding_comes_back_and_a_saved_query_wins_over_it() {
+    let p = |s: &str| Some(PathBuf::from(s));
+    let session = WorkspaceSession {
+        workspace: "/ws".into(),
+        tabs: vec![
+            TabState {
+                outside_file: p("/s/a.sql"),
+                ..tab("lite", "d0", None)
+            },
+            TabState {
+                outside_file: p("/s/b.sql"),
+                ..tab("lite", "d1", Some("queries/lite/b.sql"))
+            },
+        ],
+        ..Default::default()
+    };
+    let orphan = draft("d2", "lite", "x", 1).with_outside_file(Some(Path::new("/s/c.sql")));
+    let (tabs, _) = plan_restore(Some(&session), vec![orphan], &["lite"]);
+    let got: Vec<_> = tabs
+        .iter()
+        .map(|t| (t.file.clone(), t.outside_file.clone()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (None, p("/s/a.sql")),
+            (p("queries/lite/b.sql"), None),
+            (None, p("/s/c.sql"))
+        ]
+    );
 }

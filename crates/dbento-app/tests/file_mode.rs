@@ -8,7 +8,7 @@ use dbento_app::app::{AppPaths, RecentFile, SavedState, start};
 use dbento_app::drafts::{Draft, Drafts};
 use dbento_app::explorer::{connection_id, part_id};
 use dbento_app::persist::{load_json, save_json};
-use dbento_app::shell::{FILE_EDIT_REFUSED, FILE_RELOAD_REFUSED, FILE_SAVE_REFUSED, Shell};
+use dbento_app::shell::{FILE_EDIT_REFUSED, FILE_RELOAD_REFUSED, Shell};
 use dbento_core::{FileKind, WorkspaceItem, file_session_dir};
 use gpui_kit::{AppContext as _, Context, TestAppContext, Window};
 
@@ -71,25 +71,6 @@ fn reload_is_refused_with_a_notice(cx: &mut TestAppContext) {
     assert_eq!(
         label_of(cx, o.win, "notice").as_deref(),
         Some(FILE_RELOAD_REFUSED)
-    );
-}
-
-#[gpui_kit::test]
-fn saving_a_query_is_refused(cx: &mut TestAppContext) {
-    let d = tempfile::tempdir().unwrap();
-    let p = sqlite(d.path());
-    let o = file_opened(cx, &p);
-    o.tab_on(cx, "app");
-    act(cx, &o, |s, w, cx| s.save_active(w, cx));
-    assert_eq!(
-        label_of(cx, o.win, "notice").as_deref(),
-        Some(FILE_SAVE_REFUSED)
-    );
-    assert!(!present(cx, o.win, "save-name"), "no name is asked");
-    assert!(
-        !file_session_dir(&o.paths().files, &p)
-            .join("queries")
-            .exists()
     );
 }
 

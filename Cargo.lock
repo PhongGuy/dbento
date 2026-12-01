@@ -2771,6 +2771,7 @@ dependencies = [
  "dbento-core",
  "dbento-testkit",
  "dirs 7.0.0",
+ "dunce",
  "futures-util",
  "gpui-kit",
  "image",

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use dbento_core::Workspace;
+use dbento_core::{Workspace, holds_database};
 use gpui_kit::{App, SharedString, Window};
 
 use crate::confirm::{TextAsk, TextConfirm, ask_text_confirming};
@@ -96,4 +96,57 @@ pub fn ask_name(
         check: Rc::new(check),
     };
     ask_text_confirming(spec, Rc::new(confirm), window, cx)
+}
+
+/// Where Save as file writes when the user picked `picked` in a session on `database`
+/// (canonical): `picked` canonicalized (an existing link to its target, else the canonical
+/// parent joined with the name). Err is the notice text for the database itself, a sidecar
+/// name (`-wal`, `-shm`, `-journal`, `.wal`), anything but a regular file, an existing SQLite
+/// or DuckDB file, or a parent that cannot be resolved.
+pub fn save_target(picked: &Path, database: &Path) -> Result<PathBuf, String> {
+    let target = match std::fs::canonicalize(picked) {
+        Ok(target) => target,
+        Err(_) => {
+            let name = picked
+                .file_name()
+                .ok_or_else(|| format!("{} is not a file name", picked.display()))?;
+            let parent = picked.parent().filter(|p| !p.as_os_str().is_empty());
+            let parent = parent.unwrap_or_else(|| Path::new("."));
+            let parent = std::fs::canonicalize(parent)
+                .map_err(|e| format!("Cannot use {}: {e}", parent.display()))?;
+            parent.join(name)
+        }
+    };
+    let name = target
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    if target == database {
+        return Err(format!("{name} is the open database"));
+    }
+    // Case-insensitive file systems would match an upper-case sidecar to the live one.
+    let lower = name.to_ascii_lowercase();
+    if ["-wal", "-shm", "-journal", ".wal"]
+        .iter()
+        .any(|end| lower.ends_with(end))
+    {
+        return Err(format!("{name} belongs to a database"));
+    }
+    match not_a_script(&target) {
+        Some(says) => Err(says),
+        None => Ok(target),
+    }
+}
+
+/// Why the existing `path` must not be written as a script: it is not a regular file, or its
+/// header is a SQLite or DuckDB database. None when it may be, or does not exist.
+pub fn not_a_script(path: &Path) -> Option<String> {
+    let name = path
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    // A header is read only from a regular file: a FIFO would block the read.
+    match std::fs::metadata(path) {
+        Ok(meta) if !meta.is_file() => Some(format!("{name} is not a file")),
+        Ok(_) if holds_database(path) => Some(format!("{name} is a database file")),
+        Ok(_) | Err(_) => None,
+    }
 }

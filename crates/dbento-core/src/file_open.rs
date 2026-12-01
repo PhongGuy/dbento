@@ -76,21 +76,40 @@ pub fn sniff(path: &Path) -> Result<FileKind, FileOpenError> {
     if has_extension(path, &["sql"]) {
         return Ok(FileKind::Script);
     }
-    let mut head = Vec::with_capacity(16);
-    std::fs::File::open(path)
-        .and_then(|f| f.take(16).read_to_end(&mut head))
-        .map_err(|e| io_error(path, &e))?;
-    // SQLite's magic fills the first 16 bytes; DuckDB's sits after an 8-byte checksum.
-    if head.as_slice() == SQLITE_MAGIC {
-        Ok(FileKind::Sqlite)
-    } else if head.get(8..12) == Some(DUCKDB_MAGIC.as_slice()) {
-        Ok(FileKind::Duckdb)
-    } else if head.is_empty() && has_extension(path, &EMPTY_SQLITE_EXTENSIONS) {
-        Ok(FileKind::Sqlite)
-    } else {
-        Err(FileOpenError::NotADatabase {
+    let head = read_head(path).map_err(|e| io_error(path, &e))?;
+    match header_kind(&head) {
+        Some(kind) => Ok(kind),
+        None if head.is_empty() && has_extension(path, &EMPTY_SQLITE_EXTENSIONS) => {
+            Ok(FileKind::Sqlite)
+        }
+        None => Err(FileOpenError::NotADatabase {
             path: path.to_owned(),
-        })
+        }),
+    }
+}
+
+/// Whether the first bytes of `path` are a SQLite or DuckDB header, whatever its name;
+/// false when it cannot be read.
+pub fn holds_database(path: &Path) -> bool {
+    read_head(path).is_ok_and(|head| header_kind(&head).is_some())
+}
+
+/// The first 16 bytes of `path`, fewer for a shorter file.
+fn read_head(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut head = Vec::with_capacity(16);
+    std::fs::File::open(path)?.take(16).read_to_end(&mut head)?;
+    Ok(head)
+}
+
+/// The database a file header names. SQLite's magic fills the first 16 bytes; DuckDB's sits
+/// after an 8-byte checksum.
+fn header_kind(head: &[u8]) -> Option<FileKind> {
+    if head == SQLITE_MAGIC {
+        Some(FileKind::Sqlite)
+    } else if head.get(8..12) == Some(DUCKDB_MAGIC.as_slice()) {
+        Some(FileKind::Duckdb)
+    } else {
+        None
     }
 }
 

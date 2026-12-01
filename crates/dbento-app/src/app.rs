@@ -245,6 +245,9 @@ pub struct TabState {
     pub draft: String,
     /// The saved query the tab edits, relative to the workspace.
     pub file: Option<PathBuf>,
+    /// The script outside the workspace the tab is bound to, canonical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outside_file: Option<PathBuf>,
     /// The relation a table tab was opened on; absent from sessions saved before it was kept.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub table: Option<TableState>,

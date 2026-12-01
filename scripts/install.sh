@@ -87,6 +87,7 @@ Icon=dbento-app
 StartupWMClass=dbento-app
 Terminal=false
 Categories=Development;Database;
+MimeType=application/vnd.sqlite3;application/x-sqlite3;application/sql;
 EOF
     command rm -f "${old_files[@]}"
     refresh_caches

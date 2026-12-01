@@ -13,13 +13,13 @@ use std::time::Duration;
 use dbento_core::{
     ApprovalError, ApprovalRequest, ApprovalStore, Browse, Color, ConnectionSpec, Decision, Edit,
     EditError, EditPlan, Engine, FileKind, FileOpenError, FolderPath, GrantState, HostKey,
-    LogoutError, ObjectKey, ObjectRef, OpenError, RelationKind, RelationRef, RenameMatch,
-    SavedQuery, Secret, SecretError, SecretKey, ServerUrl, SessionOptions, Sort, SyncState,
-    WatchEvent, Workspace, WorkspaceItem, WorkspaceWatcher, WriteError, connect, display_key,
-    file_session_dir, file_workspace, migrate_legacy_passwords, move_secret, plan_edit,
-    probe_writable, resolve_key_passphrase, resolve_secret, secret_env_var, secret_renames,
-    seen_text, seen_workspace, sniff, suggested_file_name, team_logout, tls_key_is_encrypted,
-    trust_host_key,
+    LogoutError, ObjectKey, ObjectRef, OpenError, QueryLanguage, RelationKind, RelationRef,
+    RenameMatch, SavedQuery, Secret, SecretError, SecretKey, ServerUrl, SessionOptions, Sort,
+    SyncState, WatchEvent, Workspace, WorkspaceItem, WorkspaceWatcher, WriteError, connect,
+    display_key, file_session_dir, file_workspace, migrate_legacy_passwords, move_secret,
+    plan_edit, probe_writable, read_text_file, resolve_key_passphrase, resolve_secret,
+    secret_env_var, secret_renames, seen_text, seen_workspace, sniff, suggested_file_name,
+    team_logout, tls_key_is_encrypted, trust_host_key, write_text_atomic,
 };
 use futures_util::FutureExt as _;
 use futures_util::future::{BoxFuture, Either, Shared, join, join_all, select};
@@ -83,8 +83,8 @@ use crate::password_follow::{
 };
 use crate::persist::ChangeQueue;
 use crate::pick_row::ConnectionPick;
-use crate::query_files::{ask_name, name_problem, query_rel};
-use crate::query_tab::{QueryTab, QueryTabEvent, TOOLBAR_HEIGHT, toolbar_level};
+use crate::query_files::{ask_name, name_problem, not_a_script, query_rel, save_target};
+use crate::query_tab::{FileBinding, QueryTab, QueryTabEvent, TOOLBAR_HEIGHT, toolbar_level};
 use crate::recent_tabs::Recent;
 use crate::rename_secret::{
     adopt_held, env_lines, env_notice, move_ask, not_moved_text, probe, rename_keys, stays_line,
@@ -101,6 +101,7 @@ use crate::ssh::{SshContext, TypedHop, apply_follow, jump_logins, ssh_follow};
 use crate::staged::discard_title;
 use crate::status_bar::{STATUS_HEIGHT, status_bar};
 use crate::tab_model::{Closing, SWITCH_WHILE_RUNNING, SwitchBlocked, TabModel};
+use crate::target_pick::{PickGroup, Picked, TargetAsk, pick_target};
 use crate::team::{self, TeamEvent, TeamSession, TeamView};
 use crate::team_dialog::{TeamDialog, TeamDialogEvent, TeamDialogMode, TeamField};
 use crate::team_view;
@@ -425,8 +426,6 @@ pub const FILE_EDIT_REFUSED: &str =
 /// The notice a file session shows in place of a reload.
 pub const FILE_RELOAD_REFUSED: &str =
     "This file is not in a workspace, so there is no dbento.toml to reload.";
-/// The notice a file session shows in place of saving a query.
-pub const FILE_SAVE_REFUSED: &str = "Saving queries needs a workspace: use Add to workspace";
 
 /// How long a window close waits for its sessions to close before closing anyway.
 pub const QUIT_CAP: Duration = Duration::from_secs(12);
@@ -464,6 +463,76 @@ pub struct OpenFile {
 /// The notice when a file remembered writable opens read-only this time, and `why`.
 pub fn reopened_read_only(file_name: &str, why: &str) -> String {
     format!("{file_name} opened read-only: {why}")
+}
+
+/// How many of a script's first lines the target picker previews.
+const SCRIPT_PREVIEW_LINES: usize = 6;
+
+/// The notice when the connection picked for a script left its workspace before the pick.
+pub fn script_target_gone(conn: &str) -> String {
+    format!("{conn} is no longer in the workspace, so the script was not opened")
+}
+
+/// The notice when a connection of `workspace` already opens the file being added, as `name`.
+pub fn already_in(workspace: &Path, name: &str) -> String {
+    let shown = dunce::simplified(workspace).display();
+    format!("Already in {shown} as {name}")
+}
+
+// `file` as dbento.toml records it for workspace folder `dir`: under `dir`, relative with `/`
+// between components so the shared file reads the same on every platform; else absolute with
+// native separators and without the Windows verbatim prefix canonical paths carry.
+fn toml_path(dir: &Path, file: &Path) -> String {
+    match file.strip_prefix(dir) {
+        Ok(rel) => (rel.components())
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+        Err(_) => dunce::simplified(file).to_string_lossy().into_owned(),
+    }
+}
+
+// `base`, or the first of `base-2`, `base-3`… that `ws` does not declare.
+fn free_name(ws: &Workspace, base: &str) -> String {
+    let numbered = (2..).map(|n| format!("{base}-{n}"));
+    (std::iter::once(base.to_owned()).chain(numbered))
+        .find(|n| ws.declared(n).is_none())
+        .unwrap_or_else(|| base.to_owned())
+}
+
+// Where a picked script opens: a database file, or a connection of a workspace folder.
+#[derive(Clone)]
+enum ScriptTarget {
+    File(PathBuf),
+    Connection { workspace: PathBuf, conn: String },
+}
+
+// Each of `folders` that opens as a workspace, with its SQL connections' names; a folder
+// that fails to open or has none is left out. Reads the disk, so it runs off the UI thread.
+fn sql_connections_of(folders: Vec<PathBuf>) -> Vec<(PathBuf, Vec<String>)> {
+    (folders.into_iter())
+        .filter_map(|dir| {
+            let ws = Workspace::open(&dir).ok()?;
+            let conns: Vec<String> = (ws.connections().iter())
+                .filter(|c| c.engine().capabilities().language == QueryLanguage::Sql)
+                .map(|c| c.name().to_owned())
+                .collect();
+            (!conns.is_empty()).then_some((dir, conns))
+        })
+        .collect()
+}
+
+// `script`'s path relative to workspace folder `dir` when it lies under its `queries/`,
+// both compared canonical; None otherwise.
+fn saved_query_rel(dir: &Path, script: &Path) -> Option<PathBuf> {
+    let dir = std::fs::canonicalize(dir).ok()?;
+    let rel = script.strip_prefix(dir).ok()?;
+    rel.starts_with("queries").then(|| rel.to_path_buf())
+}
+
+/// The welcome error when the target picker for script `name` is cancelled.
+pub fn not_opened(name: &str) -> String {
+    format!("{name} was not opened: no target picked")
 }
 
 /// The root view of the main window.
@@ -1204,6 +1273,7 @@ impl Shell {
                     connection: model.spec().connection.clone(),
                     draft: tab.draft_id().unwrap_or_default().to_owned(),
                     file: tab.file().map(Path::to_path_buf),
+                    outside_file: tab.outside_file().map(Path::to_path_buf),
                     table: tab.origin().map(|rel| table_state(rel, model)),
                     number: tab.number(),
                 }
@@ -1747,7 +1817,8 @@ impl Shell {
     // Gives `tab` the next "Query N" when nothing else names it: no file, origin or number.
     fn number_untitled(&mut self, tab: &Entity<QueryTab>, cx: &mut Context<Self>) {
         let t = tab.read(cx);
-        if t.file().is_some() || t.origin().is_some() || t.number().is_some() {
+        let bound = t.file().is_some() || t.outside_file().is_some();
+        if bound || t.origin().is_some() || t.number().is_some() {
             return;
         }
         let n = self.next_query;
@@ -2454,17 +2525,18 @@ impl Shell {
         self.save_session(cx);
     }
 
-    /// Saves the active tab: to its file when it has one, else under a name asked for,
-    /// relative to `queries/<connection>/`; the name dialog settles bad paths and overwrites.
+    /// Saves the active tab: to its saved query or outside script when bound; else in a file
+    /// session to a script picked in the save dialog, and in a workspace under a name asked
+    /// for, relative to `queries/<connection>/`; the name dialog settles bad paths and overwrites.
     pub fn save_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.refused_in_file(FILE_SAVE_REFUSED, window, cx) {
-            return;
-        }
         let Some(tab) = self.tab().cloned() else {
             return;
         };
-        if let Some(rel) = tab.read(cx).file().map(Path::to_path_buf) {
-            return self.save_bound(&tab, &rel, window, cx);
+        if let Some(binding) = binding_of(&tab, cx) {
+            return self.save_bound(&tab, &binding, window, cx);
+        }
+        if let Some(database) = self.file.as_ref().map(|f| f.path.clone()) {
+            return self.save_as_file(&tab, database, window, cx);
         }
         let conn = tab.read(cx).model().read(cx).spec().connection.clone();
         // The file takes the extension of the connection's query language (`.js` on MongoDB).
@@ -2493,31 +2565,36 @@ impl Shell {
         .detach();
     }
 
-    // Saves `tab` to its own file `rel`, unless the file changed since the tab last read or
-    // wrote it: then asks Reload, Overwrite or Cancel. A deleted file is simply recreated, and
-    // one that cannot be read shows "Cannot save" and writes nothing.
+    // Saves `tab` to its own file, unless the file changed since the tab last read or wrote
+    // it: then asks Reload, Overwrite or Cancel. A deleted file is simply recreated, one that
+    // cannot be read shows "Cannot save" and writes nothing, and a read-only script is refused.
     fn save_bound(
         &mut self,
         tab: &Entity<QueryTab>,
-        rel: &Path,
+        binding: &FileBinding,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(ws) = self.workspace.clone() else {
+        if let FileBinding::Outside(path) = binding
+            && self.refused_read_only(path, window, cx)
+        {
             return;
-        };
-        match ws.read_query_at(rel) {
-            Ok(Some(text)) if tab.read(cx).disk() != Some(text.as_str()) => {}
-            Ok(_) => return self.write_tab(tab, rel, window, cx),
-            Err(e) => return show_error("Cannot save", e.to_string(), window, cx),
         }
+        match self.read_bound(binding) {
+            Some(Ok(Some(text))) if tab.read(cx).disk() != Some(text.as_str()) => {}
+            Some(Ok(_)) => return self.write_tab(tab, binding, window, cx),
+            Some(Err(e)) => return show_error("Cannot save", e, window, cx),
+            None => return,
+        }
+        let shown = match binding {
+            FileBinding::Saved(path) | FileBinding::Outside(path) => path.display().to_string(),
+        };
         let reply = ask(
             Ask {
                 title: "The file changed on disk".into(),
                 detail: Some(
                     format!(
-                        "{} was changed outside this tab since the tab last loaded or saved it.",
-                        rel.display()
+                        "{shown} was changed outside this tab since the tab last loaded or saved it."
                     )
                     .into(),
                 ),
@@ -2546,7 +2623,7 @@ impl Shell {
             window,
             cx,
         );
-        let (tab, rel) = (tab.downgrade(), rel.to_path_buf());
+        let (tab, binding) = (tab.downgrade(), binding.clone());
         cx.spawn_in(window, async move |this, cx| {
             let Ok(choice @ 1..=2) = reply.recv().await else {
                 return;
@@ -2556,9 +2633,9 @@ impl Shell {
                     return;
                 };
                 if choice == 2 {
-                    return shell.write_tab(&tab, &rel, window, cx);
+                    return shell.write_tab(&tab, &binding, window, cx);
                 }
-                shell.reload_tab(&tab, &rel, window, cx);
+                shell.reload_tab(&tab, &binding, window, cx);
             });
         })
         .detach();
@@ -2569,24 +2646,28 @@ impl Shell {
     fn reload_tab(
         &mut self,
         tab: &Entity<QueryTab>,
-        rel: &Path,
+        binding: &FileBinding,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(ws) = self.workspace.clone() else {
-            return;
-        };
-        let text = match ws.read_query_at(rel) {
-            Ok(Some(text)) => text,
-            Ok(None) => {
-                let gone = format!("{} no longer exists.", rel.display());
+        let text = match self.read_bound(binding) {
+            Some(Ok(Some(text))) => text,
+            Some(Ok(None)) => {
+                let (FileBinding::Saved(path) | FileBinding::Outside(path)) = binding;
+                let gone = format!("{} no longer exists.", path.display());
                 return show_error("Cannot reload", gone, window, cx);
             }
-            Err(e) => return show_error("Cannot reload", e.to_string(), window, cx),
+            Some(Err(e)) => return show_error("Cannot reload", e, window, cx),
+            None => return,
         };
         tab.update(cx, |t, cx| {
             t.set_sql(&text, window, cx);
-            t.set_file(rel.to_path_buf(), text.clone(), cx);
+            match binding {
+                FileBinding::Saved(rel) => t.set_file(rel.clone(), text.clone(), cx),
+                FileBinding::Outside(path) => {
+                    t.set_outside_file(path.clone(), Some(text.clone()), cx);
+                }
+            }
         });
         self.save_session(cx);
         cx.notify();
@@ -2607,38 +2688,134 @@ impl Shell {
         if name_problem(name, ext).is_some() {
             return;
         }
-        self.write_tab(tab, &query_rel(conn, name, ext), window, cx);
+        let binding = FileBinding::Saved(query_rel(conn, name, ext));
+        self.write_tab(tab, &binding, window, cx);
     }
 
-    // Writes `tab`'s text to `rel` through core, ties the tab to it and says where it went; a
-    // refusal or I/O error shows "Cannot save" and leaves the tab as it was.
-    fn write_tab(
+    // Asks where to save `tab` as a script, in the folder of the file session's `database`,
+    // and saves there once the pick passes `save_target` and is writable.
+    fn save_as_file(
         &mut self,
         tab: &Entity<QueryTab>,
-        rel: &Path,
+        database: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(ws) = self.workspace.clone() else {
-            return;
+        let dir = database
+            .parent()
+            .map_or_else(PathBuf::new, Path::to_path_buf);
+        let reply = cx.prompt_for_new_path(&dir, Some("query.sql"));
+        let tab = tab.downgrade();
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = match reply.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Err(e)) => {
+                    let _ = this.update_in(cx, |_, window, cx| {
+                        show_error("Cannot save", e.to_string(), window, cx);
+                    });
+                    return;
+                }
+            };
+            let _ = this.update_in(cx, |shell, window, cx| {
+                let Some(tab) = tab.upgrade().filter(|_| !shell.closing) else {
+                    return;
+                };
+                let target = match save_target(&picked, &database) {
+                    Ok(target) => target,
+                    Err(text) => {
+                        let kind = ui::NoticeKind::Warning;
+                        return ui::notice(window, cx, ui::Notice { text, kind });
+                    }
+                };
+                if !shell.refused_read_only(&target, window, cx) {
+                    shell.write_tab(&tab, &FileBinding::Outside(target), window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    // True after telling the user why the script at `path` cannot be written: it is read-only,
+    // or its permissions cannot be read. A missing file counts as writable, so the write makes
+    // it or reports its own error; the atomic rename would otherwise replace a read-only file.
+    fn refused_read_only(&self, path: &Path, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.permissions().readonly() => {
+                let text = format!("{} is read-only", file_name_of(path));
+                let kind = ui::NoticeKind::Warning;
+                ui::notice(window, cx, ui::Notice { text, kind });
+                true
+            }
+            Ok(_) => false,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                show_error("Cannot save", e.to_string(), window, cx);
+                true
+            }
+        }
+    }
+
+    // What the file `binding` names holds now (None inside: missing); None when a saved
+    // query has no workspace to read it from.
+    fn read_bound(&self, binding: &FileBinding) -> Option<Result<Option<String>, String>> {
+        let read = match binding {
+            FileBinding::Saved(rel) => self.workspace.as_ref()?.read_query_at(rel),
+            FileBinding::Outside(path) => read_text_file(path),
         };
+        Some(read.map_err(|e| e.to_string()))
+    }
+
+    // Writes `tab`'s text to the file `binding` names (a saved query through core, a script
+    // atomically), ties the tab to it and says where it went; a refusal or I/O error shows
+    // "Cannot save" and leaves the tab as it was.
+    fn write_tab(
+        &mut self,
+        tab: &Entity<QueryTab>,
+        binding: &FileBinding,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let sql = tab.read(cx).sql(cx);
-        match ws.write_query(rel, &sql) {
-            Ok(q) => {
+        let written = match binding {
+            FileBinding::Saved(rel) => {
+                let Some(ws) = self.workspace.clone() else {
+                    return;
+                };
+                ws.write_query(rel, &sql)
+                    .map(|q| FileBinding::Saved(q.path().to_path_buf()))
+            }
+            FileBinding::Outside(path) => {
+                // The script may have been replaced by a database since it was bound.
+                if let Some(text) = not_a_script(path) {
+                    let kind = ui::NoticeKind::Warning;
+                    return ui::notice(window, cx, ui::Notice { text, kind });
+                }
+                write_text_atomic(path, &sql).map(|()| FileBinding::Outside(path.clone()))
+            }
+        };
+        match written {
+            Ok(bound) => {
                 // Only one tab is ever bound to a file: another tab on it keeps its text, unbound.
-                let path = q.path();
                 let unbound: Vec<_> = self
                     .tabs
                     .iter()
-                    .filter(|t| *t != tab && t.read(cx).file() == Some(path))
+                    .filter(|t| *t != tab && binding_of(t, cx).as_ref() == Some(&bound))
                     .cloned()
                     .collect();
                 for other in unbound {
                     other.update(cx, |t, cx| t.unbind_file(cx));
                     self.number_untitled(&other, cx);
                 }
-                tab.update(cx, |t, cx| t.set_file(path.to_path_buf(), sql, cx));
-                let text = format!("Saved {}", path.display());
+                let shown = match &bound {
+                    FileBinding::Saved(rel) => rel.display().to_string(),
+                    FileBinding::Outside(path) => file_name_of(path),
+                };
+                tab.update(cx, |t, cx| match bound {
+                    FileBinding::Saved(rel) => t.set_file(rel, sql, cx),
+                    FileBinding::Outside(path) => t.set_outside_file(path, Some(sql), cx),
+                });
+                let text = format!("Saved {shown}");
                 let kind = ui::NoticeKind::Success;
                 ui::notice(window, cx, ui::Notice { text, kind });
             }
@@ -2656,7 +2833,7 @@ impl Shell {
             return;
         };
         let edited = tab.read(cx).edited(cx);
-        let file = tab.read(cx).file().map(Path::to_path_buf);
+        let binding = binding_of(tab, cx);
         // Closing a tab answers its open apply prompt with a roll back, so it asks nothing more.
         let staged = if tab.read(cx).apply_dialog_open() {
             0
@@ -2664,7 +2841,7 @@ impl Shell {
             staged_count(tab, cx)
         };
         let running = running_detail("Closing", &running_titles(std::iter::once(tab), cx));
-        let unsaved = edited.then(|| unsaved_detail(file.as_deref()));
+        let unsaved = edited.then(|| unsaved_detail(binding.as_ref()));
         if staged == 0 && running.is_none() && unsaved.is_none() {
             return self.remove_tab(ix, window, cx);
         }
@@ -2678,7 +2855,7 @@ impl Shell {
             .flatten()
             .collect::<Vec<_>>()
             .join(" ");
-        let save = edited && file.is_some();
+        let save = edited && binding.is_some();
         let id = tab.entity_id();
         self.ask_or_save(
             title,
@@ -2694,10 +2871,10 @@ impl Shell {
                 };
                 if save {
                     let tab = shell.tabs[ix].clone();
-                    let Some(rel) = tab.read(cx).file().map(Path::to_path_buf) else {
+                    let Some(binding) = binding_of(&tab, cx) else {
                         return;
                     };
-                    shell.save_bound(&tab, &rel, window, cx);
+                    shell.save_bound(&tab, &binding, window, cx);
                     // A failed write or a conflict question leaves the SQL edited and the tab open.
                     if tab.read(cx).edited(cx) {
                         return;
@@ -2783,12 +2960,12 @@ impl Shell {
     }
 
     /// Asks for a label (`confirm::ask_text`, initial: the current title, empty refused);
-    /// nothing on a file tab, whose title stays its file name.
+    /// nothing on a tab bound to a saved query or script, whose title stays its file name.
     pub fn rename_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(ix) else {
             return;
         };
-        if tab.read(cx).file().is_some() {
+        if binding_of(tab, cx).is_some() {
             return;
         }
         let spec = TextAsk {
@@ -3129,16 +3306,44 @@ impl Shell {
     /// Opens the database file at `path` as a one-connection session of its own, read-only
     /// unless an earlier unlock is remembered and still holds, and lists it as a recent file.
     /// On failure the welcome view shows the error and any open workspace is closed.
+    /// A `.sql` script instead asks for its target first, and a cancelled pick says so.
     pub fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_file_as(path, true, window, cx);
+    }
+
+    // `open_file`, where `announce_cancel` says whether a script's cancelled pick shows
+    // the welcome error; anything else goes the database way, which reports its errors.
+    fn open_file_as(
+        &mut self,
+        path: PathBuf,
+        announce_cancel: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match resolve_file(&path) {
+            Ok((canonical, FileKind::Script)) => {
+                self.open_script(canonical, announce_cancel, window, cx);
+            }
+            _ => self.open_database(path, window, cx),
+        }
+    }
+
+    // Opens the database file at `path` in place of whatever is open; a script is refused.
+    fn open_database(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.shut_workspace(window, cx);
         if let Err(e) = self.try_open_file(&path, window, cx) {
-            self.clear_workspace();
-            eprintln!("dbento: {e}");
-            self.error = Some(crate::labels::sentence(&e));
+            self.fail_open(&e);
         }
         self.refresh_recents();
         self.show_approvals(cx);
         cx.notify();
+    }
+
+    // Leaves the window on the welcome view showing why a file did not open.
+    fn fail_open(&mut self, e: &str) {
+        self.clear_workspace();
+        eprintln!("dbento: {e}");
+        self.error = Some(crate::labels::sentence(e));
     }
 
     fn try_open_file(
@@ -3147,25 +3352,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let canonical = std::fs::canonicalize(path).map_err(|e| {
-            let error = if e.kind() == std::io::ErrorKind::NotFound {
-                FileOpenError::NotFound {
-                    path: path.to_owned(),
-                }
-            } else {
-                FileOpenError::Io {
-                    path: path.to_owned(),
-                    message: e.to_string(),
-                }
-            };
-            error.to_string()
-        })?;
-        let kind = sniff(&canonical).map_err(|e| e.to_string())?;
+        let (canonical, kind) = resolve_file(path)?;
         if kind == FileKind::Script {
-            return Err(format!(
-                "{}: opening .sql scripts is not available yet",
-                path.display()
-            ));
+            return Err(format!("{}: not a database file", path.display()));
         }
         // A remembered unlock is probed again, since the file may have been write-protected
         // since; a failed probe opens read-only this time but keeps the unlock remembered.
@@ -3213,6 +3402,191 @@ impl Shell {
             ui::notice(window, cx, ui::Notice { text, kind });
         }
         Ok(())
+    }
+
+    // Reads the script at `script`, then asks where it opens: a recent workspace's connection,
+    // a recent database file, or one chosen in a files-only dialog. A read error is the welcome
+    // error; a cancelled pick, the dialog's included, says so only when `announce_cancel`.
+    fn open_script(
+        &mut self,
+        script: PathBuf,
+        announce_cancel: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = match read_text_file(&script) {
+            Ok(Some(text)) => text,
+            Ok(None) => {
+                let gone = FileOpenError::NotFound { path: script };
+                return self.open_database_failed(&gone.to_string(), window, cx);
+            }
+            Err(e) => return self.open_database_failed(&e.to_string(), window, cx),
+        };
+        let name = display_name(&script);
+        let folders = self.saved.recent_workspaces.clone();
+        let files: Vec<PathBuf> = (self.saved.recent_files.iter())
+            .map(|f| f.path.clone())
+            .filter(|p| p.is_file())
+            .collect();
+        cx.spawn_in(window, async move |this, cx| {
+            // Each workspace is read off the UI thread; one that fails to open or offers no
+            // SQL connection is left out.
+            let workspaces = cx
+                .background_spawn(async move { sql_connections_of(folders) })
+                .await;
+            let mut groups = Vec::new();
+            let mut targets = Vec::new();
+            for (dir, conns) in workspaces {
+                groups.push(PickGroup {
+                    heading: dir.display().to_string().into(),
+                    rows: conns.iter().map(|c| c.clone().into()).collect(),
+                });
+                let rows = conns.into_iter().map(|conn| ScriptTarget::Connection {
+                    workspace: dir.clone(),
+                    conn,
+                });
+                targets.extend(rows);
+            }
+            // An empty group would be a heading over nothing, so it is left out.
+            if !files.is_empty() {
+                groups.push(PickGroup {
+                    heading: "Recent files".into(),
+                    rows: (files.iter())
+                        .map(|p| p.display().to_string().into())
+                        .collect(),
+                });
+                targets.extend(files.into_iter().map(ScriptTarget::File));
+            }
+            let preview = text.lines().take(SCRIPT_PREVIEW_LINES).collect::<Vec<_>>();
+            let spec = TargetAsk {
+                title: format!("Open {name} on").into(),
+                preview: Some(preview.join("\n").into()),
+                groups,
+                choose: "Choose database file…".into(),
+            };
+            let Ok(picked) = this.update_in(cx, |_, window, cx| pick_target(spec, window, cx))
+            else {
+                return;
+            };
+            let target = match picked.recv().await {
+                Ok(Picked::Row(ix)) => targets.get(ix).cloned(),
+                Ok(Picked::Choose) => {
+                    let Ok(reply) = this.update(cx, |_, cx| {
+                        cx.prompt_for_paths(PathPromptOptions {
+                            files: true,
+                            directories: false,
+                            multiple: false,
+                            prompt: Some("Choose database file".into()),
+                        })
+                    }) else {
+                        return;
+                    };
+                    match reply.await {
+                        Ok(Ok(Some(paths))) => paths.into_iter().next().map(ScriptTarget::File),
+                        Ok(Ok(None) | Err(_)) | Err(_) => None,
+                    }
+                }
+                Err(_) => None,
+            };
+            let _ = this.update_in(cx, |shell, window, cx| match target {
+                Some(ScriptTarget::File(db)) => shell.open_script_on(db, script, text, window, cx),
+                Some(ScriptTarget::Connection { workspace, conn }) => {
+                    shell.open_script_in(workspace, &conn, script, text, window, cx);
+                }
+                None if announce_cancel => {
+                    shell.error = Some(crate::labels::sentence(&not_opened(&name)));
+                    cx.notify();
+                }
+                None => {}
+            });
+        })
+        .detach();
+    }
+
+    // Opens workspace `dir` and the script in a tab on its connection `conn`; a connection
+    // gone from the workspace since the picker showed it is a warning and opens no tab.
+    fn open_script_in(
+        &mut self,
+        dir: PathBuf,
+        conn: &str,
+        script: PathBuf,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_workspace(dir, window, cx);
+        let Some(ws) = self.workspace.as_ref() else {
+            return;
+        };
+        if !ws.connections().iter().any(|c| c.name() == conn) {
+            let text = script_target_gone(conn);
+            let kind = ui::NoticeKind::Warning;
+            return ui::notice(window, cx, ui::Notice { text, kind });
+        }
+        self.bind_script(conn, script, text, window, cx);
+    }
+
+    // The welcome view with error `e`, as a database file that fails to open leaves it.
+    fn open_database_failed(&mut self, e: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.shut_workspace(window, cx);
+        self.fail_open(e);
+        self.refresh_recents();
+        self.show_approvals(cx);
+        cx.notify();
+    }
+
+    // Opens database file `db` and, once its session stands, the script in a tab on it.
+    fn open_script_on(
+        &mut self,
+        db: PathBuf,
+        script: PathBuf,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_database(db, window, cx);
+        let ws = self.file.as_ref().and(self.workspace.as_ref());
+        let Some(conn) = ws.and_then(|ws| ws.connections().first().map(|c| c.name().to_owned()))
+        else {
+            return;
+        };
+        self.bind_script(&conn, script, text, window, cx);
+    }
+
+    // Shows the outside script `script` on `conn`: a tab already bound to it is activated,
+    // else a new tab gets `text`, read from it, and is not run. A script under a workspace
+    // folder's `queries/` binds as that saved query. Nothing opens while the window closes.
+    fn bind_script(
+        &mut self,
+        conn: &str,
+        script: PathBuf,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rel = (self.file.is_none())
+            .then(|| self.workspace.as_ref().map(|ws| ws.dir().to_path_buf()))
+            .flatten()
+            .and_then(|dir| saved_query_rel(&dir, &script));
+        let open = self.tabs.iter().position(|t| {
+            let t = t.read(cx);
+            t.outside_file() == Some(script.as_path())
+                || (rel.is_some() && t.file() == rel.as_deref())
+        });
+        if let Some(ix) = open {
+            return self.activate(ix, window, cx);
+        }
+        let Some(tab) = self.open_unnumbered(conn, window, cx) else {
+            return;
+        };
+        tab.update(cx, |t, cx| {
+            t.set_sql(&text, window, cx);
+            match rel {
+                Some(rel) => t.set_file(rel, text.clone(), cx),
+                None => t.set_outside_file(script, Some(text.clone()), cx),
+            }
+        });
+        self.save_session(cx);
     }
 
     /// Installs an opened workspace as the window's: its sidebar and history dock, then its
@@ -4560,6 +4934,135 @@ impl Shell {
             .collect()
     }
 
+    /// Writes the file session's connection into a workspace the user picks, a recent one or
+    /// a folder chosen in a dialog, then offers to switch to it. Only that workspace's
+    /// dbento.toml is written. Nothing outside a file session or once the pick is cancelled.
+    pub fn add_to_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = self.file.as_ref() else {
+            return;
+        };
+        let folders = self.saved.recent_workspaces.clone();
+        // An empty group would be a heading over nothing, so it is left out.
+        let groups = (!folders.is_empty())
+            .then(|| PickGroup {
+                heading: "Recent workspaces".into(),
+                rows: (folders.iter())
+                    .map(|p| p.display().to_string().into())
+                    .collect(),
+            })
+            .into_iter()
+            .collect();
+        let spec = TargetAsk {
+            title: format!("Add {} to", display_name(&file.path)).into(),
+            preview: None,
+            groups,
+            choose: "Choose folder…".into(),
+        };
+        let picked = pick_target(spec, window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let dir = match picked.recv().await {
+                Ok(Picked::Row(ix)) => folders.get(ix).cloned(),
+                Ok(Picked::Choose) => {
+                    let Ok(reply) = this.update(cx, |_, cx| {
+                        cx.prompt_for_paths(PathPromptOptions {
+                            files: false,
+                            directories: true,
+                            multiple: false,
+                            prompt: Some("Add to workspace".into()),
+                        })
+                    }) else {
+                        return;
+                    };
+                    match reply.await {
+                        Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                        Ok(Ok(None) | Err(_)) | Err(_) => None,
+                    }
+                }
+                Err(_) => None,
+            };
+            let Some(dir) = dir else {
+                return;
+            };
+            let _ = this.update_in(cx, |shell, window, cx| shell.add_file_to(&dir, window, cx));
+        })
+        .detach();
+    }
+
+    // Adds the file session's connection to workspace folder `dir` unless one of its
+    // connections already opens the same file: by a path relative to the folder when the file
+    // lies under it, read-only unless unlocked, under the session's name numbered until free.
+    fn add_file_to(&mut self, dir: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(file), Some(session)) = (self.file.clone(), self.workspace.clone()) else {
+            return;
+        };
+        let Some(conn) = session.connections().first() else {
+            return;
+        };
+        if self.closing {
+            return;
+        }
+        let w = match Workspace::open(dir) {
+            Ok(w) => w,
+            Err(e) => return show_error("Cannot open workspace", e.to_string(), window, cx),
+        };
+        let held = w.connections().iter().find(|c| {
+            (c.file_path()).is_some_and(|p| std::fs::canonicalize(p).is_ok_and(|p| p == file.path))
+        });
+        if let Some(held) = held {
+            let text = already_in(w.dir(), held.name());
+            let kind = ui::NoticeKind::Info;
+            return ui::notice(window, cx, ui::Notice { text, kind });
+        }
+        let mut spec = ConnectionSpec::new(conn.engine());
+        spec.path = Some(toml_path(w.dir(), &file.path));
+        spec.read_only = Some(!file.writable);
+        let name = free_name(&w, conn.name());
+        let edit = Edit::PutConnection {
+            previous: None,
+            name: name.clone(),
+            spec,
+        };
+        let written = (plan_edit(&w, &edit).map_err(|e| e.to_string()))
+            .and_then(|plan| plan.apply().map_err(|e| e.to_string()));
+        if let Err(e) = written {
+            return show_error("Cannot add to workspace", e, window, cx);
+        }
+        let target = w.dir().to_path_buf();
+        let reply = ask(
+            Ask {
+                title: format!("Added {name} to {}", dunce::simplified(&target).display()).into(),
+                detail: None,
+                sql: None,
+                language: "sql",
+                choices: vec![
+                    Choice {
+                        id: "added-stay",
+                        label: "Stay".into(),
+                        danger: false,
+                    },
+                    Choice {
+                        id: "added-open",
+                        label: "Open workspace".into(),
+                        danger: false,
+                    },
+                ],
+                default: 0,
+                cancel: 0,
+            },
+            window,
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if reply.recv().await != Ok(1) {
+                return;
+            }
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.switch_to(Some(target), window, cx)
+            });
+        })
+        .detach();
+    }
+
     /// Reopens a read-only file session read-write: asks first when a tab on it holds staged
     /// edits or runs a statement, closes every session on the file, probes it for writing and
     /// on success reconnects every tab writable and remembers the unlock. A refused probe
@@ -5703,6 +6206,12 @@ impl Shell {
                 let q = queries.iter().find(|q| q.path() == rel)?;
                 Some((ws.read_query(q).ok()?, rel))
             });
+            // An outside script stays bound whatever its read finds, so a missing or unreadable
+            // file shows its banner instead of the tab silently forgetting where it saves.
+            let outside = restored.outside_file.map(|path| {
+                let read = dbento_core::read_text_file(&path);
+                (path, read)
+            });
             tab.update(cx, |t, cx| {
                 if restored.label.is_some() {
                     t.set_label(restored.label, cx);
@@ -5714,6 +6223,24 @@ impl Shell {
                 if let Some((text, rel)) = file {
                     t.set_sql(&text, window, cx);
                     t.set_file(rel, text, cx);
+                }
+                let bound = bound || outside.is_some();
+                if let Some((path, read)) = outside {
+                    match read {
+                        Ok(Some(text)) => {
+                            t.set_sql(&text, window, cx);
+                            t.set_outside_file(path, Some(text), cx);
+                        }
+                        Ok(None) => {
+                            t.set_outside_file(path, None, cx);
+                            t.set_disk_banner(Some(DiskBanner::Deleted), cx);
+                        }
+                        Err(e) => {
+                            t.set_outside_file(path, None, cx);
+                            let reason = e.to_string();
+                            t.set_disk_banner(Some(DiskBanner::Unreadable { reason }), cx);
+                        }
+                    }
                 }
                 if let Some(table) = &restored.table {
                     restore_table(t, table, !bound && restored.sql.is_none(), window, cx);
@@ -5786,7 +6313,7 @@ impl Shell {
         .detach();
     }
 
-    // Asks for one database file and opens it; cancelling the prompt changes nothing.
+    // Asks for one database file or script and opens it; cancelling either prompt changes nothing.
     fn prompt_open_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let reply = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -5801,7 +6328,9 @@ impl Shell {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            let _ = this.update_in(cx, |shell, window, cx| shell.open_file(path, window, cx));
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.open_file_as(path, false, window, cx)
+            });
         })
         .detach();
     }
@@ -6213,7 +6742,8 @@ impl Shell {
         )
     }
 
-    // A file session's mode for the status bar, with Unlock beside it while read-only.
+    // A file session's mode for the status bar, with Unlock beside it while read-only and
+    // Add to workspace always.
     fn file_badge(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let writable = self.file.as_ref()?.writable;
         let text = if writable { "Writable" } else { "Read-only" };
@@ -6224,12 +6754,18 @@ impl Shell {
                 .label("Unlock")
                 .on_click(cx.listener(|s, _, w, cx| s.unlock_file(w, cx)))
         });
+        let add = ui::accessibility_id(Button::new("add-to-workspace"), "add-to-workspace")
+            .ghost()
+            .xsmall()
+            .label("Add to workspace")
+            .on_click(cx.listener(|s, _, w, cx| s.add_to_workspace(w, cx)));
         let badge = div()
             .flex()
             .items_center()
             .gap_1p5()
             .child(ui::chip("file-mode", text, cx))
-            .children(unlock);
+            .children(unlock)
+            .child(add);
         Some(badge.into_any_element())
     }
 
@@ -7382,7 +7918,7 @@ fn tab_menu(menu: PopupMenu, weak: &WeakEntity<Shell>, cx: &mut App) -> PopupMen
         let Some(tab) = s.tab_menu_target.and_then(|ix| s.tabs.get(ix)) else {
             return menu;
         };
-        (tab.entity_id(), tab.read(cx).file().is_some())
+        (tab.entity_id(), binding_of(tab, cx).is_some())
     };
     let act = |f: fn(&mut Shell, usize, &mut Window, &mut Context<Shell>)| {
         let weak = weak.clone();
@@ -7445,6 +7981,25 @@ fn tab_menu(menu: PopupMenu, weak: &WeakEntity<Shell>, cx: &mut App) -> PopupMen
         )
 }
 
+// The real path of `path` and what it holds, or why it cannot be opened.
+fn resolve_file(path: &Path) -> Result<(PathBuf, FileKind), String> {
+    let canonical = std::fs::canonicalize(path).map_err(|e| {
+        let error = if e.kind() == std::io::ErrorKind::NotFound {
+            FileOpenError::NotFound {
+                path: path.to_owned(),
+            }
+        } else {
+            FileOpenError::Io {
+                path: path.to_owned(),
+                message: e.to_string(),
+            }
+        };
+        error.to_string()
+    })?;
+    let kind = sniff(&canonical).map_err(|e| e.to_string())?;
+    Ok((canonical, kind))
+}
+
 // A file's name as notices show it.
 fn display_name(path: &Path) -> String {
     path.file_name()
@@ -7502,8 +8057,27 @@ fn download_detail(action: &str, files: &[String]) -> Option<String> {
     Some(format!("{action} cancels {text}."))
 }
 
-// The close-tab question's sentence for edited SQL: a saved query names its file.
-fn unsaved_detail(file: Option<&Path>) -> String {
+// The file `tab` edits and saves to, of either kind.
+fn binding_of(tab: &Entity<QueryTab>, cx: &App) -> Option<FileBinding> {
+    let t = tab.read(cx);
+    let saved = t.file().map(|rel| FileBinding::Saved(rel.to_path_buf()));
+    saved.or_else(|| {
+        t.outside_file()
+            .map(|p| FileBinding::Outside(p.to_path_buf()))
+    })
+}
+
+// The last component of `path` as text, or the whole path when it has none.
+fn file_name_of(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+// The close-tab question's sentence for edited SQL: a bound tab names its file.
+fn unsaved_detail(binding: Option<&FileBinding>) -> String {
+    let file = binding.map(|(FileBinding::Saved(p) | FileBinding::Outside(p))| p.as_path());
     match file.and_then(Path::file_name) {
         Some(name) => format!("Changes to {} are not saved.", name.to_string_lossy()),
         None => "Its SQL is not saved anywhere.".to_owned(),

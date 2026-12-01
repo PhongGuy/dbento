@@ -8,6 +8,7 @@
 #![warn(clippy::wildcard_enum_match_arm)]
 
 mod a11y_ids;
+mod add_to_workspace;
 mod animator;
 mod appearance;
 mod approvals;
@@ -164,6 +165,7 @@ mod objects;
 mod open;
 mod open_file;
 mod original_value;
+mod outside_files;
 mod overlays;
 mod palette;
 mod palette_catalog;
@@ -219,6 +221,9 @@ mod saved_queries;
 mod schema_tree;
 mod schema_tree_pg;
 mod schema_tree_view;
+mod script_open;
+mod script_save;
+mod script_targets;
 mod segmented_keys;
 mod session;
 mod session_count;

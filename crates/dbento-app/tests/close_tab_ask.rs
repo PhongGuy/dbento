@@ -209,3 +209,20 @@ fn closing_a_running_edited_tab_names_both_in_one_question(cx: &mut TestAppConte
     );
     assert_eq!(tabs(cx, &o), 0);
 }
+
+#[gpui_kit::test]
+fn closing_an_edited_script_tab_offers_save_and_save_writes_the_script(cx: &mut TestAppContext) {
+    let d = tempfile::tempdir().unwrap();
+    let q = fs::canonicalize(d.path()).unwrap().join("q.sql");
+    fs::write(&q, "SELECT 1").unwrap();
+    let o = crate::support::restored_outside(cx, &q, None, true);
+    set_sql(cx, &o, "SELECT 2");
+    let ix = active(cx, &o);
+    assert_eq!(
+        close(cx, &o, ix).as_deref(),
+        Some("Changes to q.sql are not saved.")
+    );
+    click_id(cx, o.win, "discard-save");
+    assert_eq!(fs::read_to_string(&q).unwrap(), "SELECT 2");
+    assert_eq!(tabs(cx, &o), 0, "Save writes the script, then closes");
+}
