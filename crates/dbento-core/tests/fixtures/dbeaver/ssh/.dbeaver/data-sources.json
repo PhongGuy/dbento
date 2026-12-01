@@ -1,0 +1,34 @@
+{
+  "connections": {
+    "ssh-1-pw": {"provider": "postgresql", "driver": "postgres-jdbc", "name": "Password tunnel", "save-password": true,
+      "configuration": {"host": "10.0.0.5", "database": "app", "type": "dev",
+        "handlers": {"ssh_tunnel": {"type": "TUNNEL", "enabled": true, "save-password": true,
+          "properties": {"host": "gate.example", "port": 22, "authType": "PASSWORD"}}}}},
+    "ssh-2-key": {"provider": "postgresql", "driver": "postgres-jdbc", "name": "Key tunnel", "save-password": true,
+      "configuration": {"host": "10.0.0.5", "database": "app", "type": "dev",
+        "handlers": {"ssh_tunnel": {"type": "TUNNEL", "enabled": true, "save-password": true,
+          "properties": {"host": "gate.example", "port": 22, "authType": "PUBLIC_KEY", "keyPath": "/nonexistent/dbento-fixture/id_ed25519"}}}}},
+    "ssh-3-agent": {"provider": "postgresql", "driver": "postgres-jdbc", "name": "Agent tunnel", "save-password": true,
+      "configuration": {"host": "10.0.0.5", "database": "app", "type": "dev",
+        "handlers": {"ssh_tunnel": {"type": "TUNNEL", "enabled": true,
+          "properties": {"host": "gate.example", "port": 22, "authType": "AGENT", "bypassHostVerification": true}}}}},
+    "ssh-4-jumps": {"provider": "postgresql", "driver": "postgres-jdbc", "name": "Jumped", "save-password": true,
+      "configuration": {"host": "10.0.0.5", "database": "app", "type": "dev",
+        "handlers": {"ssh_tunnel": {"type": "TUNNEL", "enabled": true, "save-password": true,
+          "properties": {"host": "gate.example", "port": 22, "authType": "PASSWORD", "jumpServer.count": 2,
+            "jumpServer0.enabled": true, "jumpServer0.host": "outer.example", "jumpServer0.port": 2200, "jumpServer0.name": "edge", "jumpServer0.authType": "PASSWORD",
+            "jumpServer1.enabled": true, "jumpServer1.host": "inner.example", "jumpServer1.authType": "AGENT",
+            "jumpServer2.enabled": true, "jumpServer2.host": "stale.example"}}}}},
+    "ssh-5-proxy": {"provider": "postgresql", "driver": "postgres-jdbc", "name": "Proxied tunnel", "save-password": true,
+      "configuration": {"host": "10.0.0.5", "database": "app", "type": "dev",
+        "handlers": {
+          "ssh_tunnel": {"type": "TUNNEL", "enabled": true, "properties": {"host": "gate.example", "port": 22}},
+          "socks_proxy": {"type": "PROXY", "enabled": true, "properties": {"socks-host": "proxy.example", "socks-port": 1080}}}}},
+    "ssh-6-profile": {"provider": "postgresql", "driver": "postgres-jdbc", "name": "Profiled", "save-password": true,
+      "configuration": {"host": "10.0.0.5", "database": "app", "type": "dev", "config-profile": "corp",
+        "handlers": {"ssh_tunnel": {"type": "TUNNEL", "enabled": true}}}}
+  },
+  "network-profiles": {
+    "other": {"handlers": {"ssh_tunnel": {"type": "TUNNEL", "enabled": true, "properties": {"host": "other.example", "port": 22}}}}
+  }
+}

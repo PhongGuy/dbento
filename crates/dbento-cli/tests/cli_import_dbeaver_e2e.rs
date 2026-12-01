@@ -109,6 +109,11 @@ fn the_modern_report_then_a_rerun_that_changes_nothing() {
         },
         {
           "action": "add",
+          "from": "Tunnelled",
+          "name": "tunnelled"
+        },
+        {
+          "action": "add",
           "from": "app.db",
           "name": "app-db"
         },
@@ -128,6 +133,7 @@ fn the_modern_report_then_a_rerun_that_changes_nothing() {
       "next_steps": [
         "dbento secret set orders-db",
         "dbento secret set reporting-ro",
+        "dbento secret set tunnelled",
         "dbento secret set orders-db-2"
       ],
       "queries": [
@@ -144,25 +150,20 @@ fn the_modern_report_then_a_rerun_that_changes_nothing() {
         {
           "action": "create",
           "from": "<tmp>/project/Scripts/tunnel.sql",
-          "path": "queries/tunnel.sql"
+          "path": "queries/tunnelled/tunnel.sql"
         }
       ],
       "secrets": {
         "failed": [
           "orders-db",
           "reporting-ro",
+          "tunnelled",
           "orders-db-2"
         ],
         "present": [],
         "stored": []
       },
       "skipped": [
-        {
-          "detail": "config_missing",
-          "from": "Tunnelled",
-          "kind": "data_source",
-          "reason": "ssh_tunnel"
-        },
         {
           "from": "Proxied",
           "kind": "data_source",
@@ -203,6 +204,11 @@ fn the_modern_report_then_a_rerun_that_changes_nothing() {
         {
           "from": "Reporting (RO)",
           "reason": "ca_cert_missing"
+        },
+        {
+          "detail": "prefer",
+          "from": "Tunnelled",
+          "reason": "tls_stricter"
         },
         {
           "detail": "journal_mode",
