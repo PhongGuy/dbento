@@ -29,34 +29,34 @@ missing_assert_message = "warn"
 log = "0.4.34"
 roxmltree = "0.21.1"
 percent-encoding = "2.3.2"
-rusqlite = { version = "0.41.1", features = ["bundled", "column_decltype", "limits", "hooks", "column_metadata"] }
+rusqlite = { version = "0.43.0", features = ["bundled", "column_decltype", "limits", "hooks", "column_metadata"] }
 sqlite3-parser = "0.17.0"
 tokio = { version = "1.53.2", features = ["sync"] }
 tokio-util = { version = "0.7.20", features = ["compat"] }
 tokio-postgres = "0.7.18"
 pg_query = "18.1.0"
 tiberius = { version = "=0.13.0", default-features = false, features = ["rustls", "tds80", "exact-money"] }
-duckdb = { version = "=1.20000.1", default-features = false, features = ["bundled"] }
+duckdb = { version = "=1.20001.0", default-features = false, features = ["bundled"] }
 mongodb = { version = "=3.9.1", default-features = false, features = ["rustls-tls", "bson-3", "compat-3-3-0", "dns-resolver", "socks5-proxy"] }
 bson = { version = "=3.1.0", features = ["serde", "serde_json-1"] }
 tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["__rustls-tls"] }
-cbor4ii = { version = "=1.2.4", features = ["use_alloc", "half-f16"] }
+cbor4ii = { version = "=1.2.5", features = ["use_alloc", "half-f16"] }
 half = "=2.7.1"
-redis = { version = "=1.8.1", default-features = false, features = ["tokio-rustls-comp", "tls-rustls"] }
-aws-sdk-dynamodb = { version = "=1.138.0", default-features = false, features = ["rt-tokio"] }
-aws-sdk-s3 = { version = "=1.158.0", default-features = false, features = ["rt-tokio"] }
-aws-smithy-http-client = { version = "=1.5.2", default-features = false, features = ["rustls-ring"] }
-aws-smithy-runtime-api = { version = "=1.21.0", default-features = false, features = ["client"] }
-aws-smithy-types = "=1.9.4"
+redis = { version = "=1.8.3", default-features = false, features = ["tokio-rustls-comp", "tls-rustls"] }
+aws-sdk-dynamodb = { version = "=1.139.0", default-features = false, features = ["rt-tokio"] }
+aws-sdk-s3 = { version = "=1.159.0", default-features = false, features = ["rt-tokio"] }
+aws-smithy-http-client = { version = "=1.5.3", default-features = false, features = ["rustls-ring"] }
+aws-smithy-runtime-api = { version = "=1.22.0", default-features = false, features = ["client"] }
+aws-smithy-types = "=1.9.5"
 aws-config = { version = "=1.13.2", default-features = false, features = ["rt-tokio", "sso", "credentials-process"] }
 aws-credential-types = "=1.3.1"
 aws-runtime = "=1.10.4"
-hyper = { version = "=1.12.0", default-features = false }
+hyper = { version = "=1.13.0", default-features = false }
 hyper-util = { version = "=0.1.21", default-features = false }
 hyper-rustls = { version = "=0.27.10", default-features = false }
 tower-service = "=0.3.3"
 url = "2.5.8"
-ureq = { version = "=3.5.0", default-features = false, features = ["rustls", "platform-verifier"] }
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls", "platform-verifier"] }
 minisign-verify = "=0.3.0"
 semver = "1.0.28"
 tar = { version = "=0.4.46", default-features = false }
@@ -64,8 +64,8 @@ flate2 = "1.1.11"
 self-replace = "=1.5.1"
 wiremock = "0.6.5"
 minisign = "=0.10.0"
-notify-debouncer-full = "=0.7.0"
-sqlparser = { version = "=0.63.0", default-features = false, features = ["std"] }
+notify-debouncer-full = "=0.8.0"
+sqlparser = { version = "=0.64.0", default-features = false, features = ["std"] }
 tokio-postgres-rustls = "0.14.0"
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-platform-verifier = "0.7.1"
@@ -81,7 +81,7 @@ thiserror = "2.0.21"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.152"
 toml = "1.1.8"
-toml_edit = "=0.25.19"
+toml_edit = "=0.25.21"
 russh = { version = "0.65.4", default-features = false, features = ["ring", "rsa"] }
 ssh2-config = "0.9.0"
 tempfile = "3.27.0"
@@ -98,17 +98,17 @@ lsp-types = { version = "=0.97.0", features = ["proposed"] }
 rpassword = "7.5.4"
 assert_cmd = "2.2.2"
 insta = { version = "1.49.0", features = ["json"] }
-similar = "2.7.0"
+similar = "3.2.1"
 sha2 = "0.11.0"
 gpui-kit = { version = "=0.11.0", features = ["tree-sitter", "tree-sitter-bash", "tree-sitter-javascript", "tree-sitter-sql"] }
 async-channel = "2.5.0"
-rust-embed = { version = "=8.13.0", features = ["debug-embed"] }
+rust-embed = { version = "=8.14.0", features = ["debug-embed"] }
 dirs = "7.0.0"
-rmcp = { version = "=3.9.0", default-features = false, features = ["server", "macros", "transport-io"] }
+rmcp = { version = "=3.12.0", default-features = false, features = ["server", "macros", "transport-io"] }
 schemars = "1.2.2"
 getrandom = "0.4.3"
 subtle = "2.6.1"
-fast-socks5 = "0.10.0"
+fast-socks5 = "1.0.0"
 hickory-proto = "0.26.3"
 zeroize = "1.9.1"
 aes = "0.9.3"
