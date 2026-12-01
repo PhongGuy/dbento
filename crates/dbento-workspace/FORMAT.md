@@ -7,6 +7,9 @@ holds connection settings and folder colours, never a password, so it can be com
 A single SQLite or DuckDB file opened directly in the desktop app is not a workspace and has no
 `dbento.toml`. Nothing is written next to it: whether it is unlocked and which tabs it has open
 live in the app's own state folder, not in any workspace file. The MCP server never sees it.
+**Add to workspace** in the app writes it into a workspace as an ordinary `[connections.<name>]`
+entry: `path` is relative to the workspace folder when the file lies inside it and absolute
+otherwise, and `read_only` is set from whether the file was unlocked.
 
 ## Stability
 
