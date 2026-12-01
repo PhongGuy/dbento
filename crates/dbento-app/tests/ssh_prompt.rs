@@ -1,6 +1,9 @@
 //! The app's SSH question queue: one modal at a time, in the order the connects asked.
-use dbento_app::ssh_prompt::{SshPromptGate, prompt_view, serve_ssh_prompts};
+use crate::support::{click_id, opened, present, wait_real};
+use dbento_app::confirm::{self, Ask, Choice};
+use dbento_app::ssh_prompt::{SshPromptGate, ask_ssh_prompt, prompt_view, serve_ssh_prompts};
 use dbento_core::{Secret, SshPromptRequest};
+use gpui_kit::AppContext as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -165,4 +168,80 @@ fn line_and_paragraph_separators_never_break_the_modal_text() {
         ),
         ("One name", "Two lines", "Code now: ")
     );
+}
+
+/// Another dialog the SSH question can sit under, answered by `other-yes`.
+fn other_ask() -> Ask {
+    Ask {
+        title: "Other".into(),
+        detail: None,
+        sql: None,
+        language: "sql",
+        choices: vec![Choice {
+            id: "other-yes",
+            label: "Yes".into(),
+            danger: false,
+        }],
+        default: 0,
+        cancel: 0,
+    }
+}
+
+#[gpui_kit::test]
+fn a_question_whose_asker_left_closes_when_it_is_on_top(cx: &mut gpui_kit::TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    let r = req("a@h:22");
+    let reply = cx
+        .update_window(o.win, |_, w, cx| ask_ssh_prompt(&r, w, cx))
+        .unwrap();
+    wait_real(cx, "the SSH question", |cx| {
+        present(cx, o.win, "ssh-prompt-field-0")
+    });
+    drop(reply);
+    wait_real(cx, "the question to close", |cx| {
+        !present(cx, o.win, "ssh-prompt-login")
+    });
+}
+
+#[gpui_kit::test]
+fn a_withdrawn_question_under_another_dialog_never_closes_it(cx: &mut gpui_kit::TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    let r = req("a@h:22");
+    let reply = cx
+        .update_window(o.win, |_, w, cx| ask_ssh_prompt(&r, w, cx))
+        .unwrap();
+    wait_real(cx, "the SSH question", |cx| {
+        present(cx, o.win, "ssh-prompt-field-0")
+    });
+    let other = cx
+        .update_window(o.win, |_, w, cx| confirm::ask(other_ask(), w, cx))
+        .unwrap();
+    wait_real(cx, "the dialog above it", |cx| {
+        present(cx, o.win, "other-yes")
+    });
+    drop(reply);
+    wait_real(cx, "the withdrawn line", |cx| {
+        present(cx, o.win, "ssh-prompt-withdrawn")
+    });
+    assert!(
+        present(cx, o.win, "other-yes"),
+        "the dialog above stays open"
+    );
+    assert!(
+        !present(cx, o.win, "ssh-prompt-field-0"),
+        "nothing is left to type into"
+    );
+    click_id(cx, o.win, "other-yes");
+    assert_eq!(
+        other.try_recv(),
+        Ok(0),
+        "the dialog above got its own answer"
+    );
+    wait_real(cx, "the Close button", |cx| {
+        present(cx, o.win, "ssh-prompt-close")
+    });
+    click_id(cx, o.win, "ssh-prompt-close");
+    wait_real(cx, "the withdrawn question to close", |cx| {
+        !present(cx, o.win, "ssh-prompt-withdrawn")
+    });
 }

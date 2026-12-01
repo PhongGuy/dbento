@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use dbento_core::{Secret, SshPrompt, SshPromptCancelled, SshPromptRequest, SshPrompter};
 use futures_util::future::{Either, select};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::Dialog;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{WindowExt, v_flex};
 use gpui_kit::{
@@ -148,7 +149,7 @@ pub fn prompt_view(req: &SshPromptRequest) -> PromptView {
         .map(|(n, m)| format!(" (jump host {n} of {m})"))
         .unwrap_or_default();
     PromptView {
-        title: "The SSH server asks",
+        title: TITLE,
         login: one_line(&format!("{}{place}", req.login)),
         name: one_line(&req.name),
         instructions: one_line(&req.instructions),
@@ -166,6 +167,9 @@ pub fn prompt_view(req: &SshPromptRequest) -> PromptView {
     }
 }
 
+/// The modal's title.
+const TITLE: &str = "The SSH server asks";
+
 // Core's sanitizing keeps the Unicode line and paragraph separators, which text layout breaks on.
 fn one_line(text: &str) -> String {
     text.replace(['\u{2028}', '\u{2029}'], " ")
@@ -176,7 +180,8 @@ type Finish = dyn Fn(Option<Vec<Secret>>, &mut Window, &mut App);
 
 /// The modal (ids ssh-prompt-login, ssh-prompt-label-<i>, ssh-prompt-field-<i>, ssh-prompt-ok,
 /// ssh-prompt-cancel); yields the answers once, or None on Cancel or Escape. OK closes it at
-/// once; its inputs are cleared on close; it closes when the receiver is dropped.
+/// once; its inputs are cleared on close. When the receiver is dropped it closes if it is the
+/// top dialog, else it shows `ssh-prompt-withdrawn` with only `ssh-prompt-close`.
 pub fn ask_ssh_prompt(
     req: &SshPromptRequest,
     window: &mut Window,
@@ -194,6 +199,10 @@ pub fn ask_ssh_prompt(
     // Every way out empties the inputs first, so no answer stays in them after the dialog.
     // `done` keeps a dialog already on its way out from closing whatever opens above it.
     let done = Rc::new(Cell::new(false));
+    let withdrawn = Rc::new(Cell::new(false));
+    // Focus inside the modal's own content is the sign it is the top dialog: the kit gives
+    // every newer dialog the focus and does not say which dialog is on top.
+    let mine = cx.focus_handle();
     let finish: Rc<Finish> = {
         let (tx, inputs, done) = (tx.clone(), Rc::clone(&inputs), Rc::clone(&done));
         Rc::new(move |answers, window, cx| {
@@ -207,15 +216,28 @@ pub fn ask_ssh_prompt(
     let focused = Rc::new(Cell::new(false));
     window.defer(cx, move |window, cx| {
         window.open_dialog(cx, move |dialog, window, cx| {
-            // The asker left: empty the inputs and close without answering.
-            if tx.is_closed() && !done.get() {
-                finish(None, window, cx);
-                window.defer(cx, |window, cx| window.close_dialog(cx));
-            }
             if !focused.replace(true)
                 && let Some(first) = inputs.first()
             {
                 first.update(cx, |i, cx| i.focus(window, cx));
+            }
+            // The asker left: empty the inputs, then close only when this is the top dialog,
+            // since closing closes the newest one. Under another it stays, withdrawn.
+            if tx.is_closed() && !done.get() {
+                finish(None, window, cx);
+                if mine.contains_focused(window, cx) {
+                    let mine = mine.clone();
+                    window.defer(cx, move |window, cx| {
+                        if mine.contains_focused(window, cx) {
+                            window.close_dialog(cx);
+                        }
+                    });
+                } else {
+                    withdrawn.set(true);
+                }
+            }
+            if withdrawn.get() {
+                return withdrawn_frame(dialog, window, cx);
             }
             let answer = {
                 let (finish, inputs) = (Rc::clone(&finish), Rc::clone(&inputs));
@@ -299,6 +321,7 @@ pub fn ask_ssh_prompt(
                 .on_cancel(move |_, window, cx| refuse(window, cx))
                 .child(
                     v_flex()
+                        .track_focus(&mine)
                         .child(title_row(None, view.title, cx))
                         .child(body)
                         .child(
@@ -321,4 +344,40 @@ pub fn ask_ssh_prompt(
         });
     });
     rx
+}
+
+// A question whose asker left while another dialog sat above it: no field to type into, and
+// only a Close button, so it never closes the dialog above it.
+fn withdrawn_frame(dialog: Dialog, window: &mut Window, cx: &mut App) -> Dialog {
+    let says = SharedString::from("The SSH server no longer waits for this answer.");
+    let close = Button::new("ssh-prompt-close")
+        .primary()
+        .label("Close")
+        .h(px(32.))
+        .on_click(|_, window, cx| window.close_dialog(cx));
+    text_frame(dialog, cx)
+        .margin_top(dialog_top(window))
+        .overlay_closable(false)
+        .on_ok(|_, _, _| true)
+        .child(
+            v_flex()
+                .child(title_row(None, TITLE, cx))
+                .child(
+                    div()
+                        .id("ssh-prompt-withdrawn")
+                        .aria_label(says.clone())
+                        .test_support()
+                        .px_4()
+                        .pt_2()
+                        .pb_4()
+                        .text_sm()
+                        .child(says),
+                )
+                .child(footer(cx).child(div().flex_1()).child(with_keys(
+                    close,
+                    Some("\u{23CE}"),
+                    ChoiceStyle::Primary,
+                    cx,
+                ))),
+        )
 }
