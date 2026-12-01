@@ -108,6 +108,7 @@ fn save_as_refuses_the_database_its_sidecars_and_other_databases(cx: &mut TestAp
         ("app.sqlite", "app.sqlite is the open database"),
         ("app.sqlite-wal", "app.sqlite-wal belongs to a database"),
         ("app.wal", "app.wal belongs to a database"),
+        ("APP.SQLITE-WAL", "APP.SQLITE-WAL belongs to a database"),
         ("other.sql", "other.sql is a database file"),
     ] {
         save_as(cx, &o, &dir, dir.join(name));
@@ -116,6 +117,36 @@ fn save_as_refuses_the_database_its_sidecars_and_other_databases(cx: &mut TestAp
     }
     assert_eq!(std::fs::read(dir.join("app.sqlite")).unwrap(), before);
     assert!(!dir.join("app.sqlite-wal").exists() && !dir.join("app.wal").exists());
+    assert!(
+        !dir.join("APP.SQLITE-WAL").exists(),
+        "an upper-case sidecar is not written"
+    );
+}
+
+// A script replaced on disk by a database is not overwritten, even when the user answers
+// Overwrite to the changed-on-disk question.
+#[gpui_kit::test]
+fn overwrite_refuses_a_script_replaced_by_a_database(cx: &mut TestAppContext) {
+    let (_d, dir) = canonical_tmp();
+    let o = session(cx, &dir, "mine");
+    let out = dir.join("out.sql");
+    save_as(cx, &o, &dir, out.clone());
+    wait_real(cx, "the script", |_| out.exists());
+    // A SQLite header followed by text, so the file still reads as text and reaches the question.
+    let db = b"SQLite format 3\0 the rest of a database".to_vec();
+    std::fs::write(&out, &db).unwrap();
+    type_sql(cx, o.win, &o.shell, "mine 2");
+    save(cx, o.win, &o.shell);
+    click_id(cx, o.win, "save-conflict-overwrite");
+    assert_eq!(
+        label_of(cx, o.win, "notice").as_deref(),
+        Some("out.sql is a database file")
+    );
+    assert_eq!(
+        std::fs::read(&out).unwrap(),
+        db,
+        "the database is untouched"
+    );
 }
 
 #[cfg(unix)]

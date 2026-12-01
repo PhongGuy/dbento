@@ -123,16 +123,30 @@ pub fn save_target(picked: &Path, database: &Path) -> Result<PathBuf, String> {
     if target == database {
         return Err(format!("{name} is the open database"));
     }
+    // Case-insensitive file systems would match an upper-case sidecar to the live one.
+    let lower = name.to_ascii_lowercase();
     if ["-wal", "-shm", "-journal", ".wal"]
         .iter()
-        .any(|end| name.ends_with(end))
+        .any(|end| lower.ends_with(end))
     {
         return Err(format!("{name} belongs to a database"));
     }
+    match not_a_script(&target) {
+        Some(says) => Err(says),
+        None => Ok(target),
+    }
+}
+
+/// Why the existing `path` must not be written as a script: it is not a regular file, or its
+/// header is a SQLite or DuckDB database. None when it may be, or does not exist.
+pub fn not_a_script(path: &Path) -> Option<String> {
+    let name = path
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     // A header is read only from a regular file: a FIFO would block the read.
-    match std::fs::metadata(&target) {
-        Ok(meta) if !meta.is_file() => Err(format!("{name} is not a file")),
-        Ok(_) if holds_database(&target) => Err(format!("{name} is a database file")),
-        Ok(_) | Err(_) => Ok(target),
+    match std::fs::metadata(path) {
+        Ok(meta) if !meta.is_file() => Some(format!("{name} is not a file")),
+        Ok(_) if holds_database(path) => Some(format!("{name} is a database file")),
+        Ok(_) | Err(_) => None,
     }
 }

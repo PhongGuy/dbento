@@ -83,7 +83,7 @@ use crate::password_follow::{
 };
 use crate::persist::ChangeQueue;
 use crate::pick_row::ConnectionPick;
-use crate::query_files::{ask_name, name_problem, query_rel, save_target};
+use crate::query_files::{ask_name, name_problem, not_a_script, query_rel, save_target};
 use crate::query_tab::{FileBinding, QueryTab, QueryTabEvent, TOOLBAR_HEIGHT, toolbar_level};
 use crate::recent_tabs::Recent;
 use crate::rename_secret::{
@@ -2756,6 +2756,11 @@ impl Shell {
                     .map(|q| FileBinding::Saved(q.path().to_path_buf()))
             }
             FileBinding::Outside(path) => {
+                // The script may have been replaced by a database since it was bound.
+                if let Some(text) = not_a_script(path) {
+                    let kind = ui::NoticeKind::Warning;
+                    return ui::notice(window, cx, ui::Notice { text, kind });
+                }
                 write_text_atomic(path, &sql).map(|()| FileBinding::Outside(path.clone()))
             }
         };
