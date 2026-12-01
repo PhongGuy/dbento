@@ -119,13 +119,24 @@ host = "bastion"
 | `host` (required) | the SSH host or a `Host` alias of `~/.ssh/config` | refused |
 | `port` | the SSH port, 1-65535 | `Port` from `~/.ssh/config`, else 22 |
 | `user` | the SSH user | `User` from `~/.ssh/config`, else the local user |
-| `auth` | `"agent"`, `"key"` or `"password"`: only that way is tried | the agent, then key files, then a stored password |
+| `auth` | `"agent"`, `"key"` or `"password"`: only that way is tried | the agent, then key files, then a stored password, then keyboard-interactive |
 | `identity_file` | the private key; `~/` is the home folder, a relative path the workspace folder | `IdentityFile` from `~/.ssh/config`, else `~/.ssh/id_ed25519`, `id_ecdsa` and `id_rsa` |
 | `keepalive` | whether the tunnel sends keepalives (bool) | `true` |
 | `jump` | jump hosts, outermost first, each `[user@]host[:port]`, `ssh://[user@]host[:port]` or `[user@][v6]:port` | `ProxyJump` from `~/.ssh/config`; `[]` connects directly |
 
 The connection's own `host` and `port` are then resolved on the SSH host's side. Values written
 in `dbento.toml` win over `~/.ssh/config`. A derived child connection uses its parent's tunnel.
+
+Keyboard-interactive is also tried after a partial success, and on jump hosts. Its first round takes
+the stored SSH password unasked only when it is one hidden question containing "password", and
+not after a server that listed `password` refused that password in the same connect (if the
+server refused it before saying which methods it takes, the password still fills the question once).
+Every other question goes to a person: the app's prompt, or the terminal for `dbento` when stdin
+and stderr are both terminals. `auth = "password"` fills the password question but never asks a
+person. The MCP server never asks and refuses such a server. Each connect makes one attempt, each
+app session asks again (so a one-time-code server asks once per session; a time-based code may be
+reused within its window if the server allows it), and while someone types, a session to the same
+SSH address can time out when all four of its handshake slots are held. Answers are never stored or logged.
 
 For MongoDB, the hosts in `uri` and the members a replica set reports are resolved on the SSH
 host's side, while the SRV and TXT records of a `mongodb+srv` uri are resolved on this machine.
@@ -190,6 +201,47 @@ In each of these cases, write `host`, `port`, `user` and `identity_file` in `dbe
 An `identity_file` written as an absolute path outside the home folder loads with a warning,
 since a teammate sharing the workspace will rarely have the key at that path; prefer `~/` or a
 `~/.ssh/config` alias.
+
+### Certificates
+
+A line `@cert-authority <patterns> <CA public key>` in Dbento's `ssh_known_hosts` or the user's
+`known_hosts` makes Dbento ask a host it names for a host certificate. The patterns match like
+OpenSSH's:
+
+- a comma-separated list, with `*` and `?` globs, letter case ignored;
+- a pattern starting with `!` that matches rules the line out for that host;
+- a hashed `|1|` name matches only the exact name it was made from;
+- the name matched is the host on port 22 and `[host]:port` on any other port, so
+  `*.example.com` does not match `[db.example.com]:2222`; write `[*.example.com]:2222` for that.
+
+`@cert-authority *` trusts that CA for every host Dbento connects to, jump hosts included. Name
+only the hosts the CA really signs for.
+
+A presented host certificate is trusted only when all of these hold, and is otherwise refused with
+the first that fails and the line that refused it:
+
+| Check | Refused as |
+| --- | --- |
+| no `@revoked` line holds the certificate's key or its CA | revoked key, or revoked CA |
+| every `@revoked` line, and every `@cert-authority` line for the host, can be read | unreadable line |
+| a matching `@cert-authority` line holds the CA that signed it, and the signature is valid | untrusted CA |
+| the CA did not sign it with `ssh-rsa` (SHA-1) | SHA-1 signature |
+| the current time is within its validity period | not yet valid, or expired |
+| it is a host certificate, not a user certificate | not a host certificate |
+| one principal equals the host name exactly; wildcard principals are not supported | wrong principal |
+| it carries no critical options | unknown option |
+
+A certificate from a revoked CA is refused outright. After any other failure the server's plain key
+is checked against the plain lines: a plain line can still trust or refuse it, and a key no plain line
+lists keeps the certificate's refusal. A failed certificate is never offered for trust.
+`dbento ssh trust` stores plain keys only and is not needed for a host a `@cert-authority` line
+covers; pinning that host's plain key would let a broken certificate (other than from a revoked
+CA) connect through the plain-key check.
+
+For signing in, Dbento offers user certificates held by the SSH agent, and `<identity_file>-cert.pub`
+next to a key file it opens. A certificate is not offered when it belongs to another key, is a host
+certificate, or is outside its validity period, and a failed sign-in says why. RSA certificate files
+are skipped (load them into the agent with `ssh-add`). `CertificateFile` is ignored, not refused.
 
 ## Secrets
 

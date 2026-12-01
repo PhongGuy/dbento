@@ -89,6 +89,16 @@ impl ToolError {
                     HostKeyProblem::Changed => "differs from",
                     HostKeyProblem::Revoked => "is revoked at",
                     HostKeyProblem::Unreadable => "cannot be read at",
+                    HostKeyProblem::RevokedCa => "is signed by a CA marked @revoked at",
+                    HostKeyProblem::CertExpired
+                    | HostKeyProblem::CertNotYetValid
+                    | HostKeyProblem::CertWrongPrincipal
+                    | HostKeyProblem::CertNotHost
+                    | HostKeyProblem::CertUnknownOption
+                    | HostKeyProblem::CertUntrustedCa
+                    | HostKeyProblem::CertSha1Signature => {
+                        "has a host certificate that fails the checks for the CA at"
+                    }
                     _ => "is refused at",
                 };
                 ToolError::new(
@@ -123,7 +133,15 @@ impl ToolError {
                  `dbento query` on it to see what"
                     .to_owned(),
             ),
-            ConnectError::SshTunnel { .. } => ToolError::new("ssh", e.to_string()),
+            ConnectError::SshTunnel { .. }
+            | ConnectError::SshPromptCancelled { .. }
+            | ConnectError::SshPromptTimedOut { .. } => ToolError::new("ssh", e.to_string()),
+            ConnectError::SshPromptUnavailable { .. } => ToolError::new(
+                "ssh",
+                "this connection's SSH server asks for typed answers, such as a one-time code, \
+                 which an AI client can never give; open it in the Dbento app"
+                    .to_owned(),
+            ),
             _ => ToolError::new("connect", e.to_string()),
         }
     }
@@ -605,5 +623,53 @@ mod tests {
     fn an_unsupported_introspection_is_unsupported_on_every_engine() {
         let e = ToolError::from_introspect(&IntrospectError::Unsupported { what: "tables" });
         assert_eq!(e.code(), "unsupported", "{}", e.message());
+    }
+
+    #[test]
+    fn a_refused_host_certificate_keeps_its_line_and_no_path() {
+        let said = |problem| {
+            ToolError::from_connect(&ConnectError::SshHostKeyChanged {
+                host: "bastion".into(),
+                port: 2222,
+                fingerprint: "SHA256:abc".into(),
+                file: "/home/u/.ssh/known_hosts".into(),
+                line: 7,
+                problem,
+            })
+        };
+        let revoked = said(dbento_core::HostKeyProblem::RevokedCa);
+        assert_eq!(revoked.code(), "ssh_host_key");
+        assert!(
+            revoked
+                .message()
+                .contains("is signed by a CA marked @revoked at line 7"),
+            "{}",
+            revoked.message()
+        );
+        let expired = said(dbento_core::HostKeyProblem::CertExpired);
+        assert!(
+            expired
+                .message()
+                .contains("has a host certificate that fails the checks for the CA at line 7"),
+            "{}",
+            expired.message()
+        );
+        for t in [revoked, expired] {
+            assert!(!t.message().contains("/home/u"), "{}", t.message());
+        }
+    }
+
+    #[test]
+    fn a_server_asking_for_typed_answers_is_refused_for_ai_clients() {
+        let t = ToolError::from_connect(&ConnectError::SshPromptUnavailable {
+            login: "ops@bastion:22".into(),
+            hop: None,
+            tried: "key /home/u/.ssh/id: rejected".into(),
+        });
+        assert_eq!(t.code(), "ssh");
+        assert_eq!(
+            t.message(),
+            "this connection's SSH server asks for typed answers, such as a one-time code, which an AI client can never give; open it in the Dbento app"
+        );
     }
 }

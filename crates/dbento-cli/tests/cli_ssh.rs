@@ -2,7 +2,8 @@
 //! home (also `HOME`) and state folder, the keychain off and no agent.
 use crate::common::{dbento, write_tree};
 use dbento_testkit::{
-    InnerSshd, SECRET_VAR, SSH_KEY_USER, SSH_PASSWORD, SSH_USER, SshNet, ssh_net, sshd_on,
+    InnerSshd, KBD_OTP_USER, SECRET_VAR, SSH_KEY_USER, SSH_PASSWORD, SSH_USER, SshNet, kbd_sshd_on,
+    ssh_net, sshd_on,
 };
 use std::process::Output;
 use tempfile::TempDir;
@@ -441,5 +442,43 @@ async fn a_direct_trust_never_reads_the_keychain() {
         1,
         "the key is stored: {}",
         known(&c)
+    );
+}
+
+#[tokio::test]
+async fn without_terminals_a_server_asking_questions_is_refused_with_where_to_go() {
+    let net = ssh_net().await;
+    let kbd = kbd_sshd_on(net.network()).await;
+    let toml = format!(
+        "dbento = 1\n[connections.pg]\nengine = \"postgres\"\nhost = \"{}\"\nport = {}\ndatabase = \"{}\"\nuser = \"{}\"\nsecret = {{ env = \"{SECRET_VAR}\" }}\ntls = \"off\"\n[connections.pg.ssh]\nhost = \"127.0.0.1\"\nport = {}\nuser = \"{KBD_OTP_USER}\"\n",
+        net.db_host(),
+        net.db_port(),
+        net.pg().database(),
+        net.pg().user(),
+        kbd.ssh_port()
+    );
+    let home = TempDir::new().unwrap();
+    std::fs::create_dir_all(home.path().join(".ssh")).unwrap();
+    let c = Cli {
+        ws: write_tree(&[("dbento.toml", toml.as_str())]),
+        home,
+        state: TempDir::new().unwrap(),
+    };
+    std::fs::write(
+        c.state.path().join("ssh_known_hosts"),
+        format!("[127.0.0.1]:{} {}\n", kbd.ssh_port(), kbd.host_key()),
+    )
+    .unwrap();
+    // `dbento_ssh` stores an SSH password (the main fixture's), so round one is answered from it
+    // and round two, the code, needs a person. The test terminal seam is set and must not
+    // count: stdin and stderr are pipes.
+    let out = dbento_ssh(&c, &net, &["query", "pg", "SELECT 1"], "", true);
+    assert_ne!(out.status.code(), Some(0), "{}", err(&out));
+    assert!(
+        err(&out).contains(
+            "needs typed answers (keyboard-interactive) and nothing here can ask for them; run it in a terminal or open the connection in the Dbento app"
+        ),
+        "{}",
+        err(&out)
     );
 }

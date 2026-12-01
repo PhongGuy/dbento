@@ -3,6 +3,7 @@
 //! in, from which `direct-tcpip` channels to the database are opened.
 
 use super::known_hosts::{self, Identity, KnownFile, Verdict};
+use super::prompt::SshPrompter;
 use super::{
     HostKey, HostKeyStatus, ResolvedSsh, SshHome, SshHop, SshResolveError, auth, resolve_ssh,
 };
@@ -18,9 +19,9 @@ use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const KEEPALIVE_MAX: usize = 3;
@@ -132,15 +133,17 @@ pub(crate) struct SshLink {
 impl SshLink {
     /// Reaches the resolved SSH server through each jump host in turn. Every session passes
     /// the host-key gate and signs in within its own connect timeout before the next is
-    /// dialled through it.
+    /// dialled through it; `prompter` answers keyboard-interactive questions, its time paused.
     pub(crate) async fn open(
         conn: &ConnectionConfig,
         resolved: &ResolvedSsh,
         env: &SshEnv,
         secrets: &SshSecrets,
+        prompter: Option<&SshPrompter>,
     ) -> Result<SshLink, ConnectError> {
-        let (mut link, via) = SshLink::open_hops(conn, resolved, env, secrets).await?;
+        let (mut link, via) = SshLink::open_hops(conn, resolved, env, secrets, prompter).await?;
         let end = Endpoint::target(resolved, &via);
+        let budget = Budget::default();
         let login = auth::Login {
             user: &resolved.user,
             host_name: &resolved.host_name,
@@ -153,9 +156,11 @@ impl SshLink {
             passphrase: secrets.key_passphrase.as_ref(),
             hop_passphrase: None,
             hop: None,
+            prompter,
+            budget: Some(&budget),
         };
         let prev = link.hops.last().zip(via.last().map(String::as_str));
-        let handle = within_budget(&end, handshake(prev, &end, &login, env, conn)).await?;
+        let handle = within_budget(&end, &budget, handshake(prev, &end, &login, env, conn)).await?;
         link.target = Some(handle);
         link.route = via;
         Ok(link)
@@ -168,6 +173,7 @@ impl SshLink {
         resolved: &ResolvedSsh,
         env: &SshEnv,
         secrets: &SshSecrets,
+        prompter: Option<&SshPrompter>,
     ) -> Result<(SshLink, Vec<String>), ConnectError> {
         // Built up in place, so a failure further in still disconnects the hops already open.
         let mut link = SshLink {
@@ -188,9 +194,13 @@ impl SshLink {
                 via: &via,
                 hop: Some((n + 1, total)),
             };
-            let login = hop_view(hop, secrets, (n + 1, total));
+            let budget = Budget::default();
+            let mut login = hop_view(hop, secrets, (n + 1, total));
+            login.prompter = prompter;
+            login.budget = Some(&budget);
             let prev = link.hops.last().zip(via.last().map(String::as_str));
-            let handle = within_budget(&end, handshake(prev, &end, &login, env, conn)).await?;
+            let handle =
+                within_budget(&end, &budget, handshake(prev, &end, &login, env, conn)).await?;
             link.hops.push(handle);
             via.push(hop.login());
         }
@@ -270,6 +280,8 @@ fn hop_view<'a>(
         passphrase: secrets.key_passphrase.as_ref(),
         hop_passphrase,
         hop: Some(place),
+        prompter: None,
+        budget: None,
     }
 }
 
@@ -316,7 +328,21 @@ impl SshChainCheck {
         env: &SshEnv,
         secrets: &SshSecrets,
     ) -> Result<SshChainCheck, ConnectError> {
-        SshLink::open(conn, resolved, env, secrets)
+        SshLink::open(conn, resolved, env, secrets, None)
+            .await
+            .map(SshChainCheck)
+    }
+
+    /// [`SshChainCheck::open`] with `prompter` answering keyboard-interactive questions.
+    #[doc(hidden)]
+    pub async fn open_prompting(
+        conn: &ConnectionConfig,
+        resolved: &ResolvedSsh,
+        env: &SshEnv,
+        secrets: &SshSecrets,
+        prompter: SshPrompter,
+    ) -> Result<SshChainCheck, ConnectError> {
+        SshLink::open(conn, resolved, env, secrets, Some(&prompter))
             .await
             .map(SshChainCheck)
     }
@@ -359,7 +385,7 @@ pub async fn ssh_channel_check(
     port: u16,
 ) -> Result<(), ConnectError> {
     let resolved = resolved(ws, conn, env)?;
-    let link = SshLink::open(conn, &resolved, env, secrets).await?;
+    let link = SshLink::open(conn, &resolved, env, secrets, None).await?;
     link.channel(host, port).await.map(drop)
 }
 
@@ -376,10 +402,15 @@ pub async fn probe_host_key(
     // A key the gate refused comes back as its refusal error, which the probe reports as a
     // status; only a failure unrelated to the key stays an error.
     let probed = async {
-        let (link, via) = SshLink::open_hops(conn, &resolved, env, secrets).await?;
+        let (link, via) = SshLink::open_hops(conn, &resolved, env, secrets, None).await?;
         let end = Endpoint::target(&resolved, &via);
         let prev = link.hops.last().zip(via.last().map(String::as_str));
-        let (handle, _permit) = within_budget(&end, key_exchange(prev, &end, env)).await?;
+        let (handle, _permit) = within_budget(
+            &end,
+            &Budget::default(),
+            key_exchange(prev, &end, env, false),
+        )
+        .await?;
         let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
         Ok::<_, ConnectError>(())
     };
@@ -448,15 +479,54 @@ impl<'a> Endpoint<'a> {
     }
 }
 
+/// A connect budget that stops counting while any `Pause` lives.
+#[derive(Clone, Default)]
+pub(crate) struct Budget(Arc<watch::Sender<usize>>);
+
+impl Budget {
+    /// Stops the budget's clock until the returned guard drops.
+    pub(crate) fn pause(&self) -> Pause {
+        self.0.send_modify(|open| *open += 1);
+        Pause(Arc::clone(&self.0))
+    }
+}
+
+/// Holds a [`Budget`] paused; dropping it resumes the count once no other pause is open.
+pub(crate) struct Pause(Arc<watch::Sender<usize>>);
+
+impl Drop for Pause {
+    fn drop(&mut self) {
+        self.0.send_modify(|open| *open -= 1);
+    }
+}
+
 /// `work` cut off at the server's connect timeout, which then reads as an unanswered connect.
+/// Time spent while `budget` is paused (a person answering a prompt) is not counted.
 async fn within_budget<T>(
     end: &Endpoint<'_>,
+    budget: &Budget,
     work: impl Future<Output = Result<T, ConnectError>>,
 ) -> Result<T, ConnectError> {
-    let budget = end.connect_timeout;
-    tokio::time::timeout(budget, work)
-        .await
-        .map_err(|_| end.unreachable(format!("no answer within {} s", budget.as_secs())))?
+    let mut left = end.connect_timeout;
+    let mut paused = budget.0.subscribe();
+    tokio::pin!(work);
+    loop {
+        // Counting: the work races the time left until a prompt opens.
+        let started = tokio::time::Instant::now();
+        tokio::select! {
+            done = &mut work => return done,
+            () = tokio::time::sleep(left) => {
+                let secs = end.connect_timeout.as_secs();
+                return Err(end.unreachable(format!("no answer within {secs} s")));
+            }
+            _ = paused.wait_for(|open| *open > 0) => left = left.saturating_sub(started.elapsed()),
+        }
+        // Paused: only the work runs, until every prompt has closed.
+        tokio::select! {
+            done = &mut work => return done,
+            _ = paused.wait_for(|open| *open == 0) => {}
+        }
+    }
 }
 
 /// `conn`'s ssh table merged with `~/.ssh/config`, its failures worded as connect errors.
@@ -481,8 +551,14 @@ pub(crate) fn resolved(
 }
 
 /// The russh client settings: keepalives when asked, and the host-key algorithms already
-/// known for the server first, so it presents a key known_hosts can vouch for.
-pub(crate) fn client_config(keepalive: bool, known: &[Algorithm]) -> client::Config {
+/// known for the server first, so it presents a key known_hosts can vouch for. With
+/// `certificates`, the certificate form of each algorithm is offered too, in the same order and
+/// ahead of the plain ones.
+pub(crate) fn client_config(
+    keepalive: bool,
+    known: &[Algorithm],
+    certificates: bool,
+) -> client::Config {
     let default = Preferred::DEFAULT;
     let known_family = |a: &Algorithm| known.iter().any(|k| same_family(a, k));
     let key: Vec<Algorithm> = default
@@ -496,8 +572,12 @@ pub(crate) fn client_config(keepalive: bool, known: &[Algorithm]) -> client::Con
         keepalive_interval: keepalive.then_some(KEEPALIVE_INTERVAL),
         keepalive_max: KEEPALIVE_MAX,
         preferred: Preferred {
+            host_key_certificates: if certificates {
+                Cow::Owned(key.clone())
+            } else {
+                Cow::Borrowed(&[])
+            },
             key: Cow::Owned(key),
-            host_key_certificates: Cow::Borrowed(&[]),
             ..default
         },
         ..client::Config::default()
@@ -520,7 +600,7 @@ async fn handshake(
     env: &SshEnv,
     conn: &ConnectionConfig,
 ) -> Result<Handle<Checker>, ConnectError> {
-    let (mut handle, _permit) = key_exchange(prev, end, env).await?;
+    let (mut handle, _permit) = key_exchange(prev, end, env, true).await?;
     auth::authenticate(&mut handle, login, env, conn).await?;
     Ok(handle)
 }
@@ -528,10 +608,13 @@ async fn handshake(
 /// The connect and the SSH key exchange under the host-key gate, returning the handshake
 /// slot for sign-in to keep; a refused key fails as its host-key error. The first server is
 /// dialled over TCP, each later one through a channel `prev`, the jump host before it, opens.
+/// With `advertise`, host certificates are asked for when an `@cert-authority` line names the
+/// server; the probe passes false, so it only ever sees plain keys.
 async fn key_exchange(
     prev: Option<(&Handle<Checker>, &str)>,
     end: &Endpoint<'_>,
     env: &SshEnv,
+    advertise: bool,
 ) -> Result<(Handle<Checker>, Option<OwnedSemaphorePermit>), ConnectError> {
     let address = end.address();
     let files = known_files(env).map_err(|e| end.unreachable(e))?;
@@ -539,9 +622,11 @@ async fn key_exchange(
         host: end.host_name,
         port: end.port,
     };
+    let certificates = advertise && known_hosts::cert_authority_matches(&files, &id);
     let config = Arc::new(client_config(
         end.keepalive,
         &known_hosts::known_algorithms(&files, &id),
+        certificates,
     ));
     // Held from the connect to the end of sign-in, inside the caller's timeout budget.
     let permit = handshake_permit(&address).await;
@@ -550,6 +635,7 @@ async fn key_exchange(
         host: end.host_name.to_owned(),
         port: end.port,
         files,
+        certificates,
         seen: Arc::clone(&seen),
     };
     let connected = match prev {
@@ -654,6 +740,8 @@ struct Checker {
     host: String,
     port: u16,
     files: Vec<KnownFile>,
+    /// Whether certificates were asked for; one sent unasked is refused.
+    certificates: bool,
     seen: Arc<Mutex<Option<(PublicKey, Verdict)>>>,
 }
 
@@ -664,19 +752,38 @@ impl client::Handler for Checker {
         &mut self,
         key: &PublicKeyOrCertificate,
     ) -> Result<bool, russh::Error> {
-        // Certificates are never advertised (empty host_key_certificates), so none arrive.
-        let PublicKeyOrCertificate::PublicKey { key, .. } = key else {
-            return Ok(false);
-        };
         let id = Identity {
             host: &self.host,
             port: self.port,
         };
-        let verdict = known_hosts::check(&self.files, &id, key);
+        let (key, verdict) = match key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => {
+                (key.clone(), known_hosts::check(&self.files, &id, key))
+            }
+            // A certificate is judged by the CA lines and its verdict names the certificate's
+            // own key. One sent unasked, or that no CA line covers, refuses with no verdict.
+            PublicKeyOrCertificate::Certificate(cert) => {
+                let verdict = self
+                    .certificates
+                    .then(|| known_hosts::check_certificate(&self.files, &id, cert, unix_now()))
+                    .flatten();
+                let Some(verdict) = verdict else {
+                    return Ok(false);
+                };
+                (PublicKey::new(cert.public_key().clone(), ""), verdict)
+            }
+        };
         let trusted = verdict == Verdict::Trusted;
-        *self.seen.lock().unwrap_or_else(PoisonError::into_inner) = Some((key.clone(), verdict));
+        *self.seen.lock().unwrap_or_else(PoisonError::into_inner) = Some((key, verdict));
         Ok(trusted)
     }
+}
+
+/// Dbento's clock in Unix seconds, for certificate validity; a clock before 1970 reads as 0.
+pub(super) fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 #[cfg(test)]
@@ -692,14 +799,14 @@ mod tests {
         let p256 = Algorithm::Ecdsa {
             curve: EcdsaCurve::NistP256,
         };
-        let c = client_config(true, std::slice::from_ref(&p256));
+        let c = client_config(true, std::slice::from_ref(&p256), false);
         assert_eq!(c.keepalive_interval, Some(Duration::from_secs(30)));
         assert_eq!(c.keepalive_max, 3);
         assert_eq!(c.preferred.key[0], p256);
         assert_eq!(c.preferred.key.len(), Preferred::DEFAULT.key.len());
         assert!(c.preferred.host_key_certificates.is_empty());
         // A known RSA key moves every RSA signature variant ahead of the rest.
-        let c = client_config(true, &[Algorithm::Rsa { hash: None }]);
+        let c = client_config(true, &[Algorithm::Rsa { hash: None }], false);
         assert!(
             c.preferred.key[..3]
                 .iter()
@@ -711,9 +818,21 @@ mod tests {
                 hash: Some(HashAlg::Sha512)
             }
         );
-        let off = client_config(false, &[]);
+        let off = client_config(false, &[], false);
         assert_eq!(off.keepalive_interval, None);
         assert_eq!(off.preferred.key, Preferred::DEFAULT.key);
+    }
+
+    #[test]
+    fn certificate_algorithms_follow_the_key_order_only_when_asked() {
+        let p256 = Algorithm::Ecdsa {
+            curve: EcdsaCurve::NistP256,
+        };
+        let on = client_config(true, std::slice::from_ref(&p256), true);
+        assert_eq!(on.preferred.host_key_certificates[..], on.preferred.key[..]);
+        assert_eq!(on.preferred.host_key_certificates[0], p256);
+        let off = client_config(true, std::slice::from_ref(&p256), false);
+        assert!(off.preferred.host_key_certificates.is_empty());
     }
 
     #[test]
@@ -771,5 +890,83 @@ mod tests {
         };
         assert!(link.is_closed());
         assert!(link.route().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_connect_budget_stops_counting_while_a_prompt_is_open() {
+        let budget = Budget::default();
+        let end = Endpoint {
+            host_name: "h",
+            port: 22,
+            keepalive: false,
+            connect_timeout: Duration::from_secs(2),
+            via: &[],
+            hop: None,
+        };
+        let paused = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let pause = budget.pause();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            drop(pause);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            Ok::<_, ConnectError>(7)
+        };
+        assert_eq!(within_budget(&end, &budget, paused).await.unwrap(), 7);
+        let slow = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Ok::<_, ConnectError>(7)
+        };
+        match within_budget(&end, &budget, slow).await {
+            Err(ConnectError::SshConnect { message, .. }) => {
+                assert!(message.contains("no answer within 2 s"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_person_answering_never_runs_down_the_connect_budget() {
+        use super::super::kbd::{KbdMode, Round, Unanswered, answer_round};
+        struct Never;
+        impl crate::SshPrompt for Never {
+            fn ask(
+                &self,
+                _: crate::SshPromptRequest,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn Future<Output = Result<Vec<crate::Secret>, crate::SshPromptCancelled>>
+                        + Send,
+                >,
+            > {
+                Box::pin(std::future::pending())
+            }
+        }
+        let budget = Budget::default();
+        let prompter = crate::SshPrompter::new(Never);
+        let round = Round {
+            connection: "pg",
+            login: "ops@db:22",
+            hop: None,
+            mode: KbdMode::AskPerson,
+            stored: None,
+            fill_allowed: true,
+            password_refused: false,
+            prompter: Some(&prompter),
+            budget: &budget,
+        };
+        let end = Endpoint {
+            host_name: "h",
+            port: 22,
+            keepalive: false,
+            connect_timeout: Duration::from_secs(2),
+            via: &[],
+            hop: None,
+        };
+        // A 2 s budget around a question nobody answers: the ask's own cap ends it, not the budget.
+        let asked = async {
+            Ok::<_, ConnectError>(answer_round(1, &round, "", "", &[("Code: ", true)]).await)
+        };
+        let got = within_budget(&end, &budget, asked).await.unwrap();
+        assert_eq!(got.err(), Some(Unanswered::TimedOut));
     }
 }

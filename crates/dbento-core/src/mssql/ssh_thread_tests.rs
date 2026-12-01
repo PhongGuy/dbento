@@ -34,7 +34,7 @@ async fn link(net: &SshNet) -> (tempfile::TempDir, Arc<SshLink>) {
         password: Some(Secret::new(SSH_PASSWORD)),
         ..SshSecrets::default()
     };
-    let link = SshLink::open(conn, &resolved, &env, &secrets)
+    let link = SshLink::open(conn, &resolved, &env, &secrets, None)
         .await
         .unwrap();
     (dir, Arc::new(link))

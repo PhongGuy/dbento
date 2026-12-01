@@ -155,6 +155,7 @@ pub(crate) async fn open(
     let secret = resolve_secret(ws, conn, &store, &|v| std::env::var(v).ok())?;
     options.key_passphrase = resolve_key_passphrase(ws, conn, &store, &|v| std::env::var(v).ok())?;
     options.ssh_env = crate::ssh::ssh_env();
+    options.ssh_prompter = crate::ssh_prompt::terminal_prompter();
     if conn.ssh().is_some()
         && let Some(env) = &options.ssh_env
     {
@@ -177,6 +178,11 @@ pub(crate) async fn open(
                 conn.name()
             );
             return crate::secret::with_hint(e, Some(hint));
+        }
+        if let ConnectError::SshPromptUnavailable { .. } = &e {
+            return anyhow::anyhow!(
+                "{e}; run it in a terminal or open the connection in the Dbento app"
+            );
         }
         // Only a missing secret gets the hint; a wrong one is the server's to report.
         let hint = if supplied {
