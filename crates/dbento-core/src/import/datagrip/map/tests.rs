@@ -1,7 +1,7 @@
 //! Data source to draft: engine, URL, user, parameters, TLS, SQLite paths and names.
 use super::*;
 use crate::import::datagrip::xml::{RawLocal, RawSource, RawSsl};
-use crate::import::model::{SecretSetting, SkipReason, SourceTls, WarningKind};
+use crate::import::model::{SecretSetting, SkipReason, SourceTls, SshGap, WarningKind};
 use crate::{Engine, TlsMode};
 use std::path::Path;
 
@@ -204,7 +204,7 @@ fn unusable_postgres_sources_are_skipped_with_a_reason() {
     };
     assert_eq!(
         skip(&pg("jdbc:postgresql://h/d"), Some(&ssh)),
-        SkipReason::SshTunnel
+        SkipReason::SshTunnel(SshGap::ConfigMissing)
     );
 }
 
@@ -975,7 +975,7 @@ fn unusable_mysql_sources_are_skipped_with_a_reason() {
     };
     assert_eq!(
         skip(&src("mysql.8", "jdbc:mysql://h/d"), Some(&tunnelled)),
-        SkipReason::SshTunnel
+        SkipReason::SshTunnel(SshGap::ConfigMissing)
     );
 }
 

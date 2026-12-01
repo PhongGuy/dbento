@@ -158,6 +158,7 @@ fn the_modern_report_then_a_rerun_that_changes_nothing() {
       },
       "skipped": [
         {
+          "detail": "config_missing",
           "from": "Tunnelled",
           "kind": "data_source",
           "reason": "ssh_tunnel"

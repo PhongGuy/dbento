@@ -460,6 +460,38 @@ impl ItemKind {
     }
 }
 
+/// What part of a source's SSH tunnel Dbento cannot express.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshGap {
+    /// The tunnel forwards a remote port rather than a local one.
+    RemoteForward,
+    /// The tunnel lives in a network profile that could not be read.
+    NetworkProfile,
+    /// The tunnel's settings are missing or unreadable.
+    ConfigMissing,
+    /// The tunnel passes through more jump hosts than Dbento allows.
+    TooManyJumps,
+    /// The SSH host or user is not one Dbento can write.
+    BadHost,
+    /// The engine cannot run through a tunnel.
+    Engine,
+}
+
+impl SshGap {
+    /// The snake_case code used in reports.
+    pub fn code(self) -> &'static str {
+        match self {
+            SshGap::RemoteForward => "remote_forward",
+            SshGap::NetworkProfile => "network_profile",
+            SshGap::ConfigMissing => "config_missing",
+            SshGap::TooManyJumps => "too_many_jumps",
+            SshGap::BadHost => "bad_host",
+            SshGap::Engine => "engine",
+        }
+    }
+}
+
 /// Why an item was skipped.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -470,8 +502,8 @@ pub enum SkipReason {
     MissingUrl,
     /// The URL could not be parsed.
     InvalidUrl,
-    /// The connection goes through an SSH tunnel.
-    SshTunnel,
+    /// The connection goes through an SSH tunnel Dbento cannot express; holds the gap.
+    SshTunnel(SshGap),
     /// The Postgres or MySQL connection names no user.
     NoUser,
     /// The URL lists more than one host.
@@ -507,7 +539,7 @@ impl SkipReason {
             SkipReason::UnsupportedDriver(_) => "unsupported_driver",
             SkipReason::MissingUrl => "missing_url",
             SkipReason::InvalidUrl => "invalid_url",
-            SkipReason::SshTunnel => "ssh_tunnel",
+            SkipReason::SshTunnel(_) => "ssh_tunnel",
             SkipReason::NoUser => "no_user",
             SkipReason::MultiHost => "multi_host",
             SkipReason::ServiceFile => "service_file",
@@ -528,9 +560,9 @@ impl SkipReason {
     pub fn detail(&self) -> Option<&str> {
         match self {
             SkipReason::UnsupportedDriver(s) | SkipReason::UnknownMacro(s) => Some(s),
+            SkipReason::SshTunnel(gap) => Some(gap.code()),
             SkipReason::MissingUrl
             | SkipReason::InvalidUrl
-            | SkipReason::SshTunnel
             | SkipReason::NoUser
             | SkipReason::MultiHost
             | SkipReason::ServiceFile
@@ -587,6 +619,8 @@ pub enum WarningKind {
     SecretUnreadable,
     /// The connection's colour maps to no tag; holds the raw source value.
     ColorUnknown(String),
+    /// The source skipped SSH host key checks; Dbento verifies the host key.
+    SshHostKeyVerified,
 }
 
 impl WarningKind {
@@ -608,6 +642,7 @@ impl WarningKind {
             WarningKind::KeyMissing => "key_missing",
             WarningKind::SecretUnreadable => "secret_unreadable",
             WarningKind::ColorUnknown(_) => "color_unknown",
+            WarningKind::SshHostKeyVerified => "ssh_host_key_verified",
         }
     }
 
@@ -630,7 +665,8 @@ impl WarningKind {
             | WarningKind::ColorsNotImported
             | WarningKind::BoundByFolder
             | WarningKind::KeyMissing
-            | WarningKind::SecretUnreadable => None,
+            | WarningKind::SecretUnreadable
+            | WarningKind::SshHostKeyVerified => None,
         }
     }
 }

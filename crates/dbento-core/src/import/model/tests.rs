@@ -69,3 +69,24 @@ fn a_unix_socket_skip_has_its_code_and_no_detail() {
     let r = SkipReason::UnixSocket;
     assert_eq!((r.code(), r.detail()), ("unix_socket", None));
 }
+
+#[test]
+fn an_ssh_tunnel_skip_keeps_its_code_and_names_the_gap() {
+    for (gap, detail) in [
+        (SshGap::RemoteForward, "remote_forward"),
+        (SshGap::NetworkProfile, "network_profile"),
+        (SshGap::ConfigMissing, "config_missing"),
+        (SshGap::TooManyJumps, "too_many_jumps"),
+        (SshGap::BadHost, "bad_host"),
+        (SshGap::Engine, "engine"),
+    ] {
+        let r = SkipReason::SshTunnel(gap);
+        assert_eq!((r.code(), r.detail()), ("ssh_tunnel", Some(detail)));
+    }
+}
+
+#[test]
+fn a_bypassed_host_key_check_warns_without_detail() {
+    let k = WarningKind::SshHostKeyVerified;
+    assert_eq!((k.code(), k.detail()), ("ssh_host_key_verified", None));
+}

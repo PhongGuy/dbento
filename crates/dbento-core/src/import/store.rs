@@ -1,7 +1,7 @@
 //! Storing the secrets of imported connections in the keychain after `apply`.
 
 use super::plan::Imported;
-use crate::{Secret, SecretSource, SecretStore, Workspace, secret_env_var};
+use crate::{JumpSpec, Secret, SecretSource, SecretStore, SshAuth, Workspace, secret_env_var};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
@@ -11,11 +11,30 @@ use std::path::Path;
 #[derive(Clone, Default)]
 pub struct ImportSecrets {
     by_id: BTreeMap<String, Secret>,
+    ssh_by_id: BTreeMap<String, ImportSshSecrets>,
 }
 
 impl ImportSecrets {
     pub(crate) fn insert(&mut self, source_id: String, secret: Secret) {
         self.by_id.insert(source_id, secret);
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the importers' tunnel readers call it")
+    )]
+    pub(crate) fn insert_ssh(&mut self, source_id: String, secrets: ImportSshSecrets) {
+        self.ssh_by_id.insert(source_id, secrets);
+    }
+
+    /// The SSH secrets saved for the source connection `source_id`, if any.
+    pub fn ssh(&self, source_id: &str) -> Option<&ImportSshSecrets> {
+        self.ssh_by_id.get(source_id)
+    }
+
+    /// The source ids that hold SSH secrets, in id order.
+    pub fn ssh_ids(&self) -> impl Iterator<Item = &str> {
+        self.ssh_by_id.keys().map(String::as_str)
     }
 
     /// The secret saved for the source connection `source_id`, if any.
@@ -43,8 +62,122 @@ impl fmt::Debug for ImportSecrets {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ImportSecrets")
             .field("ids", &self.ids().collect::<Vec<_>>())
+            .field("ssh_ids", &self.ssh_ids().collect::<Vec<_>>())
             .finish()
     }
+}
+
+/// The SSH secrets a source saved for one tunnel: its own login and each jump host's.
+#[non_exhaustive]
+#[derive(Clone, Default)]
+pub struct ImportSshSecrets {
+    pub(crate) password: Option<Secret>,
+    pub(crate) key_passphrase: Option<Secret>,
+    /// Each hop as written, in the order the tunnel passes through them.
+    pub(crate) jumps: Vec<(JumpSpec, JumpSecrets)>,
+}
+
+impl ImportSshSecrets {
+    /// The tunnel's saved login password, if any.
+    pub fn password(&self) -> Option<&Secret> {
+        self.password.as_ref()
+    }
+
+    /// The tunnel's saved key passphrase, if any.
+    pub fn key_passphrase(&self) -> Option<&Secret> {
+        self.key_passphrase.as_ref()
+    }
+
+    /// Each jump host as written with its secrets, in hop order.
+    pub fn jumps(&self) -> &[(JumpSpec, JumpSecrets)] {
+        &self.jumps
+    }
+}
+
+impl fmt::Debug for ImportSshSecrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImportSshSecrets")
+            .field("password", &self.password.is_some())
+            .field("key_passphrase", &self.key_passphrase.is_some())
+            .field("jumps", &self.jumps)
+            .finish()
+    }
+}
+
+/// The secrets a source saved for one jump host, and whether that hop signs in by password.
+#[non_exhaustive]
+#[derive(Clone, Default)]
+pub struct JumpSecrets {
+    pub(crate) password: Option<Secret>,
+    pub(crate) key_passphrase: Option<Secret>,
+    pub(crate) uses_password: bool,
+}
+
+impl JumpSecrets {
+    /// The hop's saved password, if any.
+    pub fn password(&self) -> Option<&Secret> {
+        self.password.as_ref()
+    }
+
+    /// The hop's saved key passphrase, if any.
+    pub fn key_passphrase(&self) -> Option<&Secret> {
+        self.key_passphrase.as_ref()
+    }
+
+    /// True when the source signs in to this hop by password.
+    pub fn uses_password(&self) -> bool {
+        self.uses_password
+    }
+}
+
+impl fmt::Debug for JumpSecrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JumpSecrets")
+            .field("password", &self.password.is_some())
+            .field("key_passphrase", &self.key_passphrase.is_some())
+            .field("uses_password", &self.uses_password)
+            .finish()
+    }
+}
+
+/// One SSH secret an imported tunnel needs.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SshSecretSlot {
+    /// The tunnel's login password.
+    Password,
+    /// The tunnel's key passphrase.
+    KeyPassphrase,
+    /// A jump host's password; holds the hop as written.
+    JumpPassword(JumpSpec),
+    /// A jump host's key passphrase; holds the hop as written.
+    JumpKeyPassphrase(JumpSpec),
+}
+
+/// The SSH secrets a tunnel needs, tunnel first then each hop in order.
+///
+/// A password is needed when the auth is `password` or one was saved; a passphrase only when
+/// one was saved, since an unencrypted key needs none. Hops follow the same rule.
+pub fn ssh_secret_slots(
+    auth: Option<SshAuth>,
+    secrets: Option<&ImportSshSecrets>,
+) -> Vec<SshSecretSlot> {
+    let mut slots = Vec::new();
+    if auth == Some(SshAuth::Password) || secrets.is_some_and(|s| s.password.is_some()) {
+        slots.push(SshSecretSlot::Password);
+    }
+    if secrets.is_some_and(|s| s.key_passphrase.is_some()) {
+        slots.push(SshSecretSlot::KeyPassphrase);
+    }
+    for (hop, js) in secrets.map_or(&[][..], |s| s.jumps.as_slice()) {
+        if js.uses_password || js.password.is_some() {
+            slots.push(SshSecretSlot::JumpPassword(hop.clone()));
+        }
+        if js.key_passphrase.is_some() {
+            slots.push(SshSecretSlot::JumpKeyPassphrase(hop.clone()));
+        }
+    }
+    slots
 }
 
 /// What happened to one imported connection's secret.
@@ -171,5 +304,7 @@ pub fn store_secrets(
     StoredSecrets { outcomes }
 }
 
+#[cfg(test)]
+mod ssh_tests;
 #[cfg(test)]
 mod tests;

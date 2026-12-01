@@ -5,7 +5,9 @@
 use super::project::{RawConnection, RawHandler};
 use crate::import::color::{ColorMatch, from_rgb};
 use crate::import::datagrip::clean_folder;
-use crate::import::model::{ConnectionDraft, SecretSetting, SkipReason, SourceTls, WarningKind};
+use crate::import::model::{
+    ConnectionDraft, SecretSetting, SkipReason, SourceTls, SshGap, WarningKind,
+};
 use crate::import::mysql::{self, Driver};
 use crate::import::pg;
 use crate::import::sqlite::map_path;
@@ -59,7 +61,7 @@ pub(crate) fn detect_engine(provider: &str, driver: &str) -> Result<Engine, Skip
 pub(crate) fn map_connection(raw: &RawConnection, ctx: &MapContext) -> Result<Mapped, SkipReason> {
     let engine = detect_engine(&raw.provider, &raw.driver)?;
     if handler(raw, "ssh_tunnel").is_some() {
-        return Err(SkipReason::SshTunnel);
+        return Err(SkipReason::SshTunnel(SshGap::ConfigMissing));
     }
     if handler(raw, "socks_proxy").is_some() {
         return Err(SkipReason::Proxy);

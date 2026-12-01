@@ -1,6 +1,6 @@
 //! `read_beekeeper` on the committed SQL fixtures, built into app.db in a tempdir.
 use dbento_core::import::beekeeper::{BeekeeperOptions, read_beekeeper};
-use dbento_core::import::{ItemKind, OnConflict, SkipReason, plan, store_secrets};
+use dbento_core::import::{ItemKind, OnConflict, SkipReason, SshGap, plan, store_secrets};
 use dbento_core::{Color, Engine, MemoryStore, SecretKey, SecretStore, TlsMode, Workspace};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -125,7 +125,11 @@ fn the_modern_fixture_reads_into_named_drafts_skips_warnings_and_secrets() {
                 "Cockroach".to_owned(),
                 SkipReason::UnsupportedDriver("cockroachdb".into())
             ),
-            (ds, "Tunnelled".to_owned(), SkipReason::SshTunnel),
+            (
+                ds,
+                "Tunnelled".to_owned(),
+                SkipReason::SshTunnel(SshGap::ConfigMissing)
+            ),
             (ds, "Cloud".to_owned(), SkipReason::CloudWorkspace),
             (ds, "No user".to_owned(), SkipReason::NoUser),
             (

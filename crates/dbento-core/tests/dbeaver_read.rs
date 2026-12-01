@@ -1,6 +1,8 @@
 //! `read_dbeaver` on the committed DBeaver fixtures, then planned into a workspace.
 use dbento_core::import::dbeaver::{DBeaverError, DBeaverOptions, read_dbeaver};
-use dbento_core::import::{ItemKind, OnConflict, SkipReason, StoredSecrets, plan, store_secrets};
+use dbento_core::import::{
+    ItemKind, OnConflict, SkipReason, SshGap, StoredSecrets, plan, store_secrets,
+};
 use dbento_core::{Color, Engine, MemoryStore, Secret, SecretKey, SecretStore, TlsMode, Workspace};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
@@ -93,7 +95,11 @@ fn the_modern_project_reads_into_named_drafts_skips_and_secrets() {
     assert_eq!(
         skipped,
         [
-            (ItemKind::DataSource, "Tunnelled", &SkipReason::SshTunnel),
+            (
+                ItemKind::DataSource,
+                "Tunnelled",
+                &SkipReason::SshTunnel(SshGap::ConfigMissing)
+            ),
             (ItemKind::DataSource, "Proxied", &SkipReason::Proxy),
             (ItemKind::DataSource, "Timeseries", &fork)
         ]
@@ -297,7 +303,11 @@ fn the_mysql_project_imports_both_flavours_and_stores_each_secret_once() {
         skipped,
         [
             (ItemKind::DataSource, "Stars", &stars),
-            (ItemKind::DataSource, "Tunnelled", &SkipReason::SshTunnel)
+            (
+                ItemKind::DataSource,
+                "Tunnelled",
+                &SkipReason::SshTunnel(SshGap::ConfigMissing)
+            )
         ]
     );
     let warnings: Vec<(&str, &str)> = set

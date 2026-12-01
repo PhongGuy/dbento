@@ -3,7 +3,9 @@
 //! `defaultDatabase`.
 
 use super::db::RawConnection;
-use crate::import::model::{ConnectionDraft, SecretSetting, SkipReason, SourceTls, WarningKind};
+use crate::import::model::{
+    ConnectionDraft, SecretSetting, SkipReason, SourceTls, SshGap, WarningKind,
+};
 use crate::import::mysql::{self, Driver};
 use crate::import::pg;
 use crate::import::sqlite::map_path;
@@ -50,7 +52,7 @@ pub(crate) fn map_connection(raw: &RawConnection, ctx: &MapContext) -> Result<Ma
     }
     let engine = engine(raw.connection_type.as_deref())?;
     if raw.ssh_enabled {
-        return Err(SkipReason::SshTunnel);
+        return Err(SkipReason::SshTunnel(SshGap::ConfigMissing));
     }
     let mut mapped = match engine {
         Engine::Postgres => map_postgres(raw, ctx)?,

@@ -3,7 +3,7 @@
 
 use super::xml::{RawLocal, RawSource};
 use crate::import::color::{ColorMatch, from_rgb};
-use crate::import::model::{ConnectionDraft, SecretSetting, SkipReason, WarningKind};
+use crate::import::model::{ConnectionDraft, SecretSetting, SkipReason, SshGap, WarningKind};
 use crate::import::mysql::{self, Driver};
 use crate::import::pg;
 use crate::import::plan::is_windows_path;
@@ -79,7 +79,7 @@ pub(crate) fn map_source(
     ctx: &MapContext,
 ) -> Result<Mapped, SkipReason> {
     if local.is_some_and(|l| l.ssh_enabled) {
-        return Err(SkipReason::SshTunnel);
+        return Err(SkipReason::SshTunnel(SshGap::ConfigMissing));
     }
     let url = match src.url.as_deref().map(str::trim) {
         Some(u) if !u.is_empty() => u,

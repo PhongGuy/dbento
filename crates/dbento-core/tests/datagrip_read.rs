@@ -1,6 +1,6 @@
 //! `read_datagrip` connections, skips and warnings on the synthetic fixtures.
 use dbento_core::import::datagrip::{DataGripOptions, read_datagrip};
-use dbento_core::import::{ItemKind, OnConflict, SkipReason, WarningKind, plan};
+use dbento_core::import::{ItemKind, OnConflict, SkipReason, SshGap, WarningKind, plan};
 use dbento_core::{Color, Engine, TlsMode, Workspace};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
@@ -32,7 +32,7 @@ fn modern_connections_skips_and_warnings() {
         skipped,
         [
             ("Cache", &SkipReason::UnsupportedDriver("redis".into())),
-            ("Tunnelled", &SkipReason::SshTunnel)
+            ("Tunnelled", &SkipReason::SshTunnel(SshGap::ConfigMissing))
         ]
     );
     assert_eq!(set.warnings()[0].subject(), "Orders DB");
@@ -243,7 +243,7 @@ fn mysql_and_mariadb_sources_import_as_mysql_and_forks_are_skipped() {
             ),
             ("TiDB", &SkipReason::UnsupportedDriver("tidb".into())),
             ("Cluster", &SkipReason::MultiHost),
-            ("Tunnelled", &SkipReason::SshTunnel),
+            ("Tunnelled", &SkipReason::SshTunnel(SshGap::ConfigMissing)),
         ]
     );
     let warnings: Vec<(&str, &str)> = set
