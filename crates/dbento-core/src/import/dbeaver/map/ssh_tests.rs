@@ -328,3 +328,47 @@ fn a_mysql_tunnel_imports_and_a_sqlite_one_skips_as_engine() {
     lite.config.database = Some("data/app.db".into());
     assert_eq!(gap(&lite), SkipReason::SshTunnel(SshGap::Engine));
 }
+
+#[test]
+fn an_unknown_auth_type_is_password_as_dbeaver_reads_it_for_the_host_and_each_hop() {
+    let mut c = tunnelled(&[
+        ("host", "jump.example"),
+        ("authType", "KERBEROS"),
+        ("jumpServer0.enabled", "true"),
+        ("jumpServer0.host", "outer.example"),
+        ("jumpServer0.authType", "KERBEROS"),
+    ]);
+    c.ssh_password = Some(Secret::new("fake-ssh-pw"));
+    c.jump_passwords.insert(0, Secret::new("fake-ssh-hop-pw"));
+    let m = mapped(&c);
+    assert_eq!(m.draft.ssh().unwrap().auth(), Some(SshAuth::Password));
+    let s = m.ssh_secrets.as_ref().unwrap();
+    assert_eq!(s.password().map(Secret::expose), Some("fake-ssh-pw"));
+    let (_, hop) = &s.jumps()[0];
+    assert_eq!(
+        (hop.password().map(Secret::expose), hop.uses_password()),
+        (Some("fake-ssh-hop-pw"), true)
+    );
+}
+
+#[test]
+fn a_disabled_profile_tunnel_skips_as_network_profile() {
+    let mut profiled = tunnelled(&[]);
+    profiled.config.config_profile = Some("corp".into());
+    let mut off = ssh_handler(&[("host", "corp-gate.example")]);
+    off.enabled = false;
+    profiled.config.profile_ssh = Some(off);
+    assert_eq!(
+        gap(&profiled),
+        SkipReason::SshTunnel(SshGap::NetworkProfile)
+    );
+}
+
+#[test]
+fn an_enabled_profile_tunnel_applies_without_a_handler_of_the_connections_own() {
+    let mut c = tunnelled(&[]);
+    c.config.handlers.clear();
+    c.config.config_profile = Some("corp".into());
+    c.config.profile_ssh = Some(ssh_handler(&[("host", "corp-gate.example")]));
+    assert_eq!(mapped(&c).draft.ssh().unwrap().host(), "corp-gate.example");
+}

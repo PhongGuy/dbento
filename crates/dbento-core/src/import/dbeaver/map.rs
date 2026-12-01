@@ -68,9 +68,7 @@ pub(crate) fn map_connection(raw: &RawConnection, ctx: &MapContext) -> Result<Ma
     if handler(raw, "socks_proxy").is_some() {
         return Err(SkipReason::Proxy);
     }
-    let tunnel = handler(raw, "ssh_tunnel")
-        .map(|h| tunnel(raw, h))
-        .transpose()?;
+    let tunnel = ssh_handler(raw)?.map(|h| tunnel(raw, h)).transpose()?;
     let folder = raw
         .folder
         .as_deref()
@@ -331,20 +329,26 @@ struct Tunnel {
 /// DBeaver's `MAX_JUMP_SERVERS`, the hop count read when `jumpServer.count` is absent.
 const DEFAULT_JUMP_COUNT: usize = 5;
 
-/// Reads the enabled `ssh_tunnel` handler as DBeaver's SSHUtils loads it. A host-less handler
-/// that names a network profile takes that profile's handler; the credentials node's login
-/// wins over the handler's own. Whatever Dbento cannot express is a named `SshTunnel` gap.
-fn tunnel(raw: &RawConnection, own: &RawHandler) -> Result<Tunnel, SkipReason> {
-    let mut h = own;
-    if non_blank(prop(own, "host")).is_none()
-        && non_blank(raw.config.config_profile.as_deref()).is_some()
-    {
-        h = raw
-            .config
-            .profile_ssh
-            .as_ref()
-            .ok_or(SkipReason::SshTunnel(SshGap::NetworkProfile))?;
+/// The `ssh_tunnel` handler DBeaver connects through: an enabled one from the connection's
+/// network profile replaces the connection's own, and a host-less own handler that names a
+/// profile without one is `NetworkProfile`.
+fn ssh_handler(raw: &RawConnection) -> Result<Option<&RawHandler>, SkipReason> {
+    let profiled = non_blank(raw.config.config_profile.as_deref()).is_some();
+    let from_profile = raw.config.profile_ssh.as_ref().filter(|h| h.enabled);
+    if let Some(h) = from_profile.filter(|_| profiled) {
+        return Ok(Some(h));
     }
+    match handler(raw, "ssh_tunnel") {
+        Some(own) if profiled && non_blank(prop(own, "host")).is_none() => {
+            Err(SkipReason::SshTunnel(SshGap::NetworkProfile))
+        }
+        own => Ok(own),
+    }
+}
+
+/// Reads an `ssh_tunnel` handler as DBeaver's SSHUtils loads it; the credentials node's login
+/// wins over the handler's own. Whatever Dbento cannot express is a named `SshTunnel` gap.
+fn tunnel(raw: &RawConnection, h: &RawHandler) -> Result<Tunnel, SkipReason> {
     if non_blank(prop(h, "remoteHost")).is_some() || non_blank(prop(h, "remotePort")).is_some() {
         return Err(SkipReason::SshTunnel(SshGap::RemoteForward));
     }
@@ -359,7 +363,7 @@ fn tunnel(raw: &RawConnection, own: &RawHandler) -> Result<Tunnel, SkipReason> {
 
     let kind = auth_type(prop(h, "authType"));
     let key_path = non_blank(prop(h, "keyPath")).map(|p| p.trim().to_owned());
-    dropped("keyValue", kind == Some(SshAuth::Key) && key_path.is_none());
+    dropped("keyValue", kind == SshAuth::Key && key_path.is_none());
     dropped(
         "agentAuthSockPath",
         non_blank(prop(h, "agentAuthSockPath")).is_some(),
@@ -372,9 +376,9 @@ fn tunnel(raw: &RawConnection, own: &RawHandler) -> Result<Tunnel, SkipReason> {
     // The saved password is the login password for PASSWORD and the key passphrase for keys.
     let password = raw.ssh_password.clone().or_else(|| h.password.clone());
     let mut secrets = ImportSshSecrets::default();
-    if kind == Some(SshAuth::Password) {
+    if kind == SshAuth::Password {
         secrets.password = password;
-    } else if kind == Some(SshAuth::Key) {
+    } else if kind == SshAuth::Key {
         secrets.key_passphrase = password;
     }
 
@@ -392,10 +396,10 @@ fn tunnel(raw: &RawConnection, own: &RawHandler) -> Result<Tunnel, SkipReason> {
         let saved = raw.jump_passwords.get(&i).cloned();
         // A hop's saved password follows its own auth; an agent hop keeps none.
         let hop_auth = auth_type(key("authType"));
-        let uses_password = hop_auth == Some(SshAuth::Password);
+        let uses_password = hop_auth == SshAuth::Password;
         let js = JumpSecrets {
             password: saved.clone().filter(|_| uses_password),
-            key_passphrase: saved.filter(|_| hop_auth == Some(SshAuth::Key)),
+            key_passphrase: saved.filter(|_| hop_auth == SshAuth::Key),
             uses_password,
         };
         hops.push(hop.clone());
@@ -412,7 +416,7 @@ fn tunnel(raw: &RawConnection, own: &RawHandler) -> Result<Tunnel, SkipReason> {
         host,
         port,
         user,
-        auth: kind,
+        auth: Some(kind),
         identity_file: key_path,
         // No hops writes no `jump` key, so the route stays with `~/.ssh/config`.
         jump: (!hops.is_empty()).then_some(hops),
@@ -428,13 +432,12 @@ fn prop<'a>(h: &'a RawHandler, name: &str) -> Option<&'a str> {
     h.properties.get(name).map(String::as_str)
 }
 
-/// DBeaver's `authType`; missing is PASSWORD, an unknown value is no auth.
-fn auth_type(value: Option<&str>) -> Option<SshAuth> {
+/// DBeaver's `authType`; missing or unknown is PASSWORD, as DBeaver's own lookup falls back.
+fn auth_type(value: Option<&str>) -> SshAuth {
     match non_blank(value).map(str::trim) {
-        None | Some("PASSWORD") => Some(SshAuth::Password),
-        Some("PUBLIC_KEY") => Some(SshAuth::Key),
-        Some("AGENT") => Some(SshAuth::Agent),
-        Some(_) => None,
+        Some("PUBLIC_KEY") => SshAuth::Key,
+        Some("AGENT") => SshAuth::Agent,
+        _ => SshAuth::Password,
     }
 }
 
