@@ -428,3 +428,148 @@ fn a_jump_secret_follows_its_resolved_hop_even_when_ssh_config_prepends_one() {
         None
     );
 }
+
+#[test]
+fn a_saved_key_passphrase_is_stored_under_the_passphrase_entry() {
+    let ws = TempDir::new().unwrap();
+    let (_h, home) = home("");
+    let store = MemoryStore::new();
+    let secrets = saved(ImportSshSecrets {
+        key_passphrase: Some(Secret::new("fake-ssh-pass")),
+        ..Default::default()
+    });
+    let out = import(
+        &ws,
+        tunnelled(SshAuth::Key, None),
+        &secrets,
+        Some(&home),
+        &store,
+        &|_| None,
+    );
+    assert_eq!(out.stored(), [("app", &SshSecretSlot::KeyPassphrase)]);
+    let opened = Workspace::open(ws.path()).unwrap();
+    assert_eq!(
+        get(&store, opened.ssh_key_passphrase_target("app")).as_deref(),
+        Some("fake-ssh-pass")
+    );
+    assert_eq!(
+        get(&store, opened.ssh_password_target("app", "ops@gate:22")),
+        None
+    );
+}
+
+/// The first write fails, later ones land in `inner`.
+struct FirstSetFails {
+    failed: std::sync::atomic::AtomicBool,
+    inner: MemoryStore,
+}
+impl SecretStore for FirstSetFails {
+    fn get(&self, key: &SecretKey) -> Result<Option<Secret>, SecretError> {
+        self.inner.get(key)
+    }
+    fn set(&self, key: &SecretKey, secret: &Secret) -> Result<(), SecretError> {
+        if self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.inner.set(key, secret)
+        } else {
+            Err(SecretError::Failed {
+                message: "keychain write failed in this test".into(),
+            })
+        }
+    }
+    fn delete(&self, key: &SecretKey) -> Result<(), SecretError> {
+        self.inner.delete(key)
+    }
+}
+
+#[test]
+fn a_failing_keychain_write_fails_only_its_own_slot() {
+    let ws = TempDir::new().unwrap();
+    let (_h, home) = home("");
+    let store = FirstSetFails {
+        failed: std::sync::atomic::AtomicBool::new(false),
+        inner: MemoryStore::new(),
+    };
+    let secrets = saved(ImportSshSecrets {
+        password: Some(Secret::new("fake-ssh-pw")),
+        key_passphrase: Some(Secret::new("fake-ssh-pass")),
+        ..Default::default()
+    });
+    let out = import(
+        &ws,
+        tunnelled(SshAuth::Password, None),
+        &secrets,
+        Some(&home),
+        &store,
+        &|_| None,
+    );
+    assert_eq!(
+        out.failed(),
+        [(
+            "app",
+            &SshSecretSlot::Password,
+            "the keychain failed: keychain write failed in this test"
+        )]
+    );
+    assert_eq!(out.stored(), [("app", &SshSecretSlot::KeyPassphrase)]);
+    let opened = Workspace::open(ws.path()).unwrap();
+    assert_eq!(
+        get(
+            &store.inner,
+            opened.ssh_password_target("app", "ops@gate:22")
+        ),
+        None
+    );
+    assert_eq!(
+        get(&store.inner, opened.ssh_key_passphrase_target("app")).as_deref(),
+        Some("fake-ssh-pass")
+    );
+}
+
+#[test]
+fn a_hop_matching_two_resolved_hops_fails_and_stores_nothing() {
+    let ws = TempDir::new().unwrap();
+    let (_h, home) = home("");
+    let store = MemoryStore::new();
+    let secrets = saved(ImportSshSecrets {
+        jumps: vec![(
+            hop("bastion"),
+            JumpSecrets {
+                password: Some(Secret::new("fake-ssh-hop-pw")),
+                uses_password: true,
+                ..Default::default()
+            },
+        )],
+        ..Default::default()
+    });
+    let route = vec![hop("a@bastion:2201"), hop("b@bastion:2202")];
+    let out = import(
+        &ws,
+        tunnelled(SshAuth::Agent, Some(route)),
+        &secrets,
+        Some(&home),
+        &store,
+        &|_| None,
+    );
+    assert!(
+        matches!(
+            out.outcomes(),
+            [(_, SshSecretSlot::JumpPassword(_), SecretOutcome::Failed(_))]
+        ),
+        "{out:?}"
+    );
+    let opened = Workspace::open(ws.path()).unwrap();
+    assert_eq!(
+        get(
+            &store,
+            opened.ssh_jump_password_target("app", "a@bastion:2201")
+        ),
+        None
+    );
+    assert_eq!(
+        get(
+            &store,
+            opened.ssh_jump_password_target("app", "b@bastion:2202")
+        ),
+        None
+    );
+}
