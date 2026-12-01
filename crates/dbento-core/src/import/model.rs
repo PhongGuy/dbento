@@ -184,7 +184,6 @@ impl<'a> SshView<'a> {
 }
 
 // Restates the workspace's ssh-host rule: nothing ssh could read as an option, user or port.
-#[cfg_attr(not(test), expect(dead_code))] // used once a reader attaches a tunnel
 fn valid_ssh_host(host: &str) -> bool {
     !host.is_empty()
         && !host.starts_with('-')
@@ -194,7 +193,6 @@ fn valid_ssh_host(host: &str) -> bool {
 }
 
 // Restates the jump grammar's user rule, so a user never reaches ssh as an option.
-#[cfg_attr(not(test), expect(dead_code))] // used once a reader attaches a tunnel
 fn valid_ssh_user(user: &str) -> bool {
     !user.is_empty()
         && !user.starts_with('-')
@@ -266,7 +264,6 @@ impl ConnectionDraft {
 
     /// Attaches an SSH tunnel: the one place a source tunnel is checked against what Dbento can
     /// write. An identity file under agent or password auth is dropped with a warning.
-    #[cfg_attr(not(test), expect(dead_code))] // used once a reader attaches a tunnel
     pub(crate) fn with_ssh(
         mut self,
         mut ssh: SshDraft,

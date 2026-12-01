@@ -23,10 +23,6 @@ impl ImportSecrets {
         self.by_id.insert(source_id, secret);
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the importers' tunnel readers call it")
-    )]
     pub(crate) fn insert_ssh(&mut self, source_id: String, secrets: ImportSshSecrets) {
         self.ssh_by_id.insert(source_id, secrets);
     }

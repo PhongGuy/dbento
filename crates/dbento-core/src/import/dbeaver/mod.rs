@@ -106,6 +106,9 @@ pub fn read_dbeaver(folder: &Path, opts: &DBeaverOptions) -> Result<DBeaverRead,
                 {
                     secrets.insert(raw.id.clone(), password);
                 }
+                if let Some(ssh) = mapped.ssh_secrets {
+                    secrets.insert_ssh(raw.id.clone(), ssh);
+                }
                 imported.insert(raw.id);
             }
             Err(reason) => set.skip(ItemKind::DataSource, raw.name, reason),
