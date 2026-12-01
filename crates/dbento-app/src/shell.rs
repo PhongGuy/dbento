@@ -448,6 +448,19 @@ pub fn script_target_gone(conn: &str) -> String {
     format!("{conn} is no longer in the workspace, so the script was not opened")
 }
 
+/// The notice when a connection of `workspace` already opens the file being added, as `name`.
+pub fn already_in(workspace: &Path, name: &str) -> String {
+    format!("Already in {} as {name}", workspace.display())
+}
+
+// `base`, or the first of `base-2`, `base-3`… that `ws` does not declare.
+fn free_name(ws: &Workspace, base: &str) -> String {
+    let numbered = (2..).map(|n| format!("{base}-{n}"));
+    (std::iter::once(base.to_owned()).chain(numbered))
+        .find(|n| ws.declared(n).is_none())
+        .unwrap_or_else(|| base.to_owned())
+}
+
 // Where a picked script opens: a database file, or a connection of a workspace folder.
 #[derive(Clone)]
 enum ScriptTarget {
@@ -4873,6 +4886,136 @@ impl Shell {
             .collect()
     }
 
+    /// Writes the file session's connection into a workspace the user picks, a recent one or
+    /// a folder chosen in a dialog, then offers to switch to it. Only that workspace's
+    /// dbento.toml is written. Nothing outside a file session or once the pick is cancelled.
+    pub fn add_to_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = self.file.as_ref() else {
+            return;
+        };
+        let folders = self.saved.recent_workspaces.clone();
+        // An empty group would be a heading over nothing, so it is left out.
+        let groups = (!folders.is_empty())
+            .then(|| PickGroup {
+                heading: "Recent workspaces".into(),
+                rows: (folders.iter())
+                    .map(|p| p.display().to_string().into())
+                    .collect(),
+            })
+            .into_iter()
+            .collect();
+        let spec = TargetAsk {
+            title: format!("Add {} to", display_name(&file.path)).into(),
+            preview: None,
+            groups,
+            choose: "Choose folder…".into(),
+        };
+        let picked = pick_target(spec, window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let dir = match picked.recv().await {
+                Ok(Picked::Row(ix)) => folders.get(ix).cloned(),
+                Ok(Picked::Choose) => {
+                    let Ok(reply) = this.update(cx, |_, cx| {
+                        cx.prompt_for_paths(PathPromptOptions {
+                            files: false,
+                            directories: true,
+                            multiple: false,
+                            prompt: Some("Add to workspace".into()),
+                        })
+                    }) else {
+                        return;
+                    };
+                    match reply.await {
+                        Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                        Ok(Ok(None) | Err(_)) | Err(_) => None,
+                    }
+                }
+                Err(_) => None,
+            };
+            let Some(dir) = dir else {
+                return;
+            };
+            let _ = this.update_in(cx, |shell, window, cx| shell.add_file_to(&dir, window, cx));
+        })
+        .detach();
+    }
+
+    // Adds the file session's connection to workspace folder `dir` unless one of its
+    // connections already opens the same file: by a path relative to the folder when the file
+    // lies under it, read-only unless unlocked, under the session's name numbered until free.
+    fn add_file_to(&mut self, dir: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(file), Some(session)) = (self.file.clone(), self.workspace.clone()) else {
+            return;
+        };
+        let Some(conn) = session.connections().first() else {
+            return;
+        };
+        if self.closing {
+            return;
+        }
+        let w = match Workspace::open(dir) {
+            Ok(w) => w,
+            Err(e) => return show_error("Cannot open workspace", e.to_string(), window, cx),
+        };
+        let held = w.connections().iter().find(|c| {
+            (c.file_path()).is_some_and(|p| std::fs::canonicalize(p).is_ok_and(|p| p == file.path))
+        });
+        if let Some(held) = held {
+            let text = already_in(w.dir(), held.name());
+            let kind = ui::NoticeKind::Info;
+            return ui::notice(window, cx, ui::Notice { text, kind });
+        }
+        let mut spec = ConnectionSpec::new(conn.engine());
+        let path = file.path.strip_prefix(w.dir()).unwrap_or(&file.path);
+        spec.path = Some(path.to_string_lossy().into_owned());
+        spec.read_only = Some(!file.writable);
+        let name = free_name(&w, conn.name());
+        let edit = Edit::PutConnection {
+            previous: None,
+            name: name.clone(),
+            spec,
+        };
+        let written = (plan_edit(&w, &edit).map_err(|e| e.to_string()))
+            .and_then(|plan| plan.apply().map_err(|e| e.to_string()));
+        if let Err(e) = written {
+            return show_error("Cannot add to workspace", e, window, cx);
+        }
+        let target = w.dir().to_path_buf();
+        let reply = ask(
+            Ask {
+                title: format!("Added {name} to {}", target.display()).into(),
+                detail: None,
+                sql: None,
+                language: "sql",
+                choices: vec![
+                    Choice {
+                        id: "added-stay",
+                        label: "Stay".into(),
+                        danger: false,
+                    },
+                    Choice {
+                        id: "added-open",
+                        label: "Open workspace".into(),
+                        danger: false,
+                    },
+                ],
+                default: 0,
+                cancel: 0,
+            },
+            window,
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if reply.recv().await != Ok(1) {
+                return;
+            }
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.switch_to(Some(target), window, cx)
+            });
+        })
+        .detach();
+    }
+
     /// Reopens a read-only file session read-write: asks first when a tab on it holds staged
     /// edits or runs a statement, closes every session on the file, probes it for writing and
     /// on success reconnects every tab writable and remembers the unlock. A refused probe
@@ -6552,7 +6695,8 @@ impl Shell {
         )
     }
 
-    // A file session's mode for the status bar, with Unlock beside it while read-only.
+    // A file session's mode for the status bar, with Unlock beside it while read-only and
+    // Add to workspace always.
     fn file_badge(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let writable = self.file.as_ref()?.writable;
         let text = if writable { "Writable" } else { "Read-only" };
@@ -6563,12 +6707,18 @@ impl Shell {
                 .label("Unlock")
                 .on_click(cx.listener(|s, _, w, cx| s.unlock_file(w, cx)))
         });
+        let add = ui::accessibility_id(Button::new("add-to-workspace"), "add-to-workspace")
+            .ghost()
+            .xsmall()
+            .label("Add to workspace")
+            .on_click(cx.listener(|s, _, w, cx| s.add_to_workspace(w, cx)));
         let badge = div()
             .flex()
             .items_center()
             .gap_1p5()
             .child(ui::chip("file-mode", text, cx))
-            .children(unlock);
+            .children(unlock)
+            .child(add);
         Some(badge.into_any_element())
     }
 
