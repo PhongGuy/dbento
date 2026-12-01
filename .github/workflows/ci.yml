@@ -202,7 +202,11 @@ jobs:
         run: >-
           cargo test --locked -p dbento-cli --no-default-features --features dbento-core/keychain
           --test integration -- cli_self_update::
-      - name: App update tests
+      - name: App update, add-to-workspace and script-save tests
         run: >-
           cargo test --locked -p dbento-app --no-default-features --features dbento-core/keychain
           --test integration -- update_arm:: update_banner:: update_quit:: updates::
+          add_to_workspace:: script_save::
+      - name: Workspace text file tests
+        run: >-
+          cargo test --locked -p dbento-workspace --test integration -- text_files::
