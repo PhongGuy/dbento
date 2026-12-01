@@ -3,8 +3,9 @@
 use dbento_app::host_keys::{HostKeyAnswer, HostKeyPrompt};
 use dbento_app::runner::{Command, Event, RunnerSpec, spawn_on};
 use dbento_app::ssh::{
-    AUTH_HINT, CONNECT_HINT, JUMP_AUTH_HINT, NO_HOME, SshContext, TUNNEL_HINT, UNKNOWN_KEY_HINT,
-    connect_message, not_trusted, ssh_hint, ssh_secrets, unknown_key,
+    AUTH_HINT, CONNECT_HINT, JUMP_AUTH_HINT, NO_HOME, PROMPT_HINT, PROMPT_TIMEOUT_HINT, SshContext,
+    TUNNEL_HINT, UNKNOWN_KEY_HINT, connect_message, not_trusted, ssh_hint, ssh_secrets,
+    unknown_key,
 };
 use dbento_app::ssh::{SshFollow, TypedHop, apply_follow, jump_logins, ssh_follow};
 use dbento_app::ssh::{failure_text, is_ssh_failure, not_trusted_text};
@@ -1007,4 +1008,74 @@ fn an_unresolvable_route_stores_no_typed_hop_secret() {
         "fails closed"
     );
     assert!(store.get(&hpw("a", B)).unwrap().is_none(), "nothing stored");
+}
+
+#[test]
+fn a_refused_host_certificate_names_the_administrator_never_forget() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = PathBuf::from("/s/ssh_known_hosts");
+    let c = ctx(dir.path());
+    assert_eq!(
+        ssh_hint(
+            "tun",
+            &changed(file.clone(), 22, HostKeyProblem::RevokedCa),
+            &c
+        )
+        .as_deref(),
+        Some(
+            "The SSH server's host certificate is signed by a CA revoked in /s/ssh_known_hosts. Do not connect until the server's administrator replaces it."
+        )
+    );
+    for problem in [
+        HostKeyProblem::CertExpired,
+        HostKeyProblem::CertWrongPrincipal,
+        HostKeyProblem::CertUntrustedCa,
+    ] {
+        assert_eq!(
+            ssh_hint("tun", &changed(file.clone(), 22, problem), &c).as_deref(),
+            Some(
+                "The SSH server's host certificate was refused. Ask the server's administrator to fix it; Dbento never offers to trust a server whose certificate fails."
+            ),
+            "{problem:?}"
+        );
+    }
+}
+
+#[test]
+fn prompt_failures_get_their_fixes_and_a_cancel_gets_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = ctx(dir.path());
+    let unavailable = ConnectError::SshPromptUnavailable {
+        login: "a@h:22".into(),
+        hop: None,
+        tried: String::new(),
+    };
+    let timed = ConnectError::SshPromptTimedOut {
+        login: "a@h:22".into(),
+        hop: None,
+    };
+    let cancelled = ConnectError::SshPromptCancelled {
+        login: "a@h:22".into(),
+        hop: None,
+    };
+    assert_eq!(
+        ssh_hint("tun", &unavailable, &c).as_deref(),
+        Some(PROMPT_HINT)
+    );
+    assert_eq!(
+        ssh_hint("tun", &timed, &c).as_deref(),
+        Some(PROMPT_TIMEOUT_HINT)
+    );
+    assert_eq!(ssh_hint("tun", &cancelled, &c), None);
+    for e in [&unavailable, &timed, &cancelled] {
+        assert!(is_ssh_failure(e), "{e}");
+    }
+}
+
+#[test]
+fn every_connect_through_the_context_carries_the_prompter() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = SessionOptions::default();
+    ctx(dir.path()).apply(&mut options, SshSecrets::default());
+    assert!(options.ssh_prompter.is_some());
 }

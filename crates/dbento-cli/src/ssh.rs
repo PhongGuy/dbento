@@ -265,6 +265,22 @@ fn refusal_hint(
             "a revoked key is never trusted; ask the server's admin why it was revoked".to_owned(),
         ),
         HostKeyProblem::Unreadable => Some(fix_line),
+        HostKeyProblem::RevokedCa => Some(
+            "a certificate from a revoked CA is never trusted; ask the server's admin for a host certificate from another CA"
+                .to_owned(),
+        ),
+        // A failed certificate is never offered for trust, so the fix lies with the admin or
+        // the `@cert-authority` line, never with forget or trust.
+        HostKeyProblem::CertExpired
+        | HostKeyProblem::CertNotYetValid
+        | HostKeyProblem::CertWrongPrincipal
+        | HostKeyProblem::CertNotHost
+        | HostKeyProblem::CertUnknownOption
+        | HostKeyProblem::CertUntrustedCa
+        | HostKeyProblem::CertSha1Signature => Some(format!(
+            "ask the server's admin to fix the host certificate, or correct line {line} of {} if that CA line is wrong",
+            file.display()
+        )),
         _ => None,
     }
 }
@@ -334,5 +350,40 @@ mod tests {
         let walked = trust_each(probe, |_: &usize| ("h".to_owned(), 22), async |_| Ok(None)).await;
         let message = walked.map(|_| ()).unwrap_err().to_string();
         assert!(message.contains("h:22 still presents"), "{message}");
+    }
+
+    #[test]
+    fn a_refused_host_certificate_points_at_the_admin_never_at_forget() {
+        let paths = StatePaths::in_dir(std::path::Path::new("/s"));
+        let refused = |problem| ConnectError::SshHostKeyChanged {
+            host: "db".into(),
+            port: 22,
+            fingerprint: "SHA256:k".into(),
+            file: "/h/.ssh/known_hosts".into(),
+            line: 4,
+            problem,
+        };
+        let hint = |problem| refusal_hint("pg", &paths, &refused(problem), ("db", 22)).unwrap();
+        assert_eq!(
+            hint(HostKeyProblem::RevokedCa),
+            "a certificate from a revoked CA is never trusted; ask the server's admin for a host certificate from another CA"
+        );
+        for problem in [
+            HostKeyProblem::CertExpired,
+            HostKeyProblem::CertNotYetValid,
+            HostKeyProblem::CertWrongPrincipal,
+            HostKeyProblem::CertNotHost,
+            HostKeyProblem::CertUnknownOption,
+            HostKeyProblem::CertUntrustedCa,
+            HostKeyProblem::CertSha1Signature,
+        ] {
+            let h = hint(problem);
+            assert_eq!(
+                h,
+                "ask the server's admin to fix the host certificate, or correct line 4 of /h/.ssh/known_hosts if that CA line is wrong",
+                "{problem:?}"
+            );
+            assert!(!h.contains("forget") && !h.contains("trust"), "{h}");
+        }
     }
 }

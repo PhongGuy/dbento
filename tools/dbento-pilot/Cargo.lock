@@ -2811,6 +2811,7 @@ dependencies = [
  "rcgen",
  "redis",
  "ring",
+ "russh",
  "rustix 1.1.6",
  "serde_core",
  "serde_json",

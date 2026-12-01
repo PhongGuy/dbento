@@ -235,6 +235,7 @@ mod smooth_scroll;
 mod sort_after_edit;
 mod ssh_form;
 mod ssh_link;
+mod ssh_prompt;
 mod staged;
 mod staged_rows;
 mod start;

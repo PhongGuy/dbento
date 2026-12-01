@@ -5,9 +5,12 @@ use crate::{ConnectionConfig, Engine, SecretError, SecretStore, SshSecrets, Work
 
 mod auth;
 mod jump;
+mod kbd;
 mod known_hosts;
 mod link;
 mod openssh;
+mod prompt;
+pub use prompt::{SshPrompt, SshPromptCancelled, SshPromptField, SshPromptRequest, SshPrompter};
 mod resolve;
 #[cfg(feature = "mongodb")]
 pub(crate) mod socks;

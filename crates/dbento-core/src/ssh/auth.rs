@@ -1,14 +1,21 @@
 //! Signing in to the SSH server once its host key is trusted.
 
 use super::SshEnv;
+use super::kbd::{KbdMode, Round, Unanswered, answer_round, kbd_mode};
+use super::link::{Budget, unix_now};
+use super::prompt::SshPrompter;
+use crate::numtext::civil;
 use crate::secrets::Secret;
 use crate::session::ConnectError;
 use crate::workspace::{ConnectionConfig, SshAuth};
-use russh::client::{AuthResult, Handle, Handler};
+use russh::client::{AuthResult, Handle, Handler, KeyboardInteractiveAuthResponse};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::{AgentClient, AgentStream};
-use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey};
+use russh::keys::ssh_key::certificate::CertType;
+use russh::keys::ssh_key::public::KeyData;
+use russh::keys::{Certificate, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey};
 use russh::{MethodKind, MethodSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -32,6 +39,10 @@ pub(crate) struct Login<'a> {
     pub hop_passphrase: Option<&'a Secret>,
     /// `(N, M)` for "jump host N of M"; `None` for the target.
     pub hop: Option<(usize, usize)>,
+    /// Who answers keyboard-interactive questions a stored password cannot.
+    pub prompter: Option<&'a SshPrompter>,
+    /// The connect budget a person's answering pauses.
+    pub budget: Option<&'a Budget>,
 }
 
 impl Login<'_> {
@@ -42,8 +53,10 @@ impl Login<'_> {
 }
 
 /// Signs in as `login.user`: by the configured method alone, else the agent, then each
-/// identity file, then the password. A failure lists every step with its outcome, the
-/// secret to set when one would help, and the methods the server still accepts.
+/// identity file, then the password, then keyboard-interactive where `kbd_mode` allows it.
+/// After a partial success a method the server no longer lists is skipped. A failure lists
+/// every step with its outcome, the secret to set when one would help, and the methods the
+/// server still accepts; an unanswered question ends the sign-in with its own error.
 pub(crate) async fn authenticate<H: Handler>(
     handle: &mut Handle<H>,
     login: &Login<'_>,
@@ -58,6 +71,13 @@ pub(crate) async fn authenticate<H: Handler>(
     };
     let mut tries = Tries::new(handle);
     for method in order {
+        let kind = match method {
+            SshAuth::Password => MethodKind::Password,
+            SshAuth::Agent | SshAuth::Key | _ => MethodKind::PublicKey,
+        };
+        if tries.partial && !accepts(tries.remaining.as_ref(), kind) {
+            continue;
+        }
         let signed_in = match method {
             SshAuth::Agent => tries.agent(login, env).await,
             SshAuth::Key => tries.keys(login).await,
@@ -67,6 +87,18 @@ pub(crate) async fn authenticate<H: Handler>(
         if signed_in {
             return Ok(());
         }
+    }
+    let pinned = login.hop.is_none().then_some(login.auth).flatten();
+    let mode = kbd_mode(
+        login.hop.is_some(),
+        pinned,
+        tries.partial,
+        tries.remaining.as_ref(),
+    );
+    if let Some(mode) = mode
+        && tries.kbd(login, conn, mode).await?
+    {
+        return Ok(());
     }
     Err(ConnectError::SshAuth {
         message: tries.failure(login, conn),
@@ -81,7 +113,13 @@ struct Tries<'h, H: Handler> {
     remaining: Option<MethodSet>,
     want_password: bool,
     want_passphrase: bool,
+    /// The server listed `password`, then failed the stored one; it is not auto-filled again.
+    password_refused: bool,
+    /// Some method was accepted with the server wanting another.
+    partial: bool,
     rsa_hash: Option<Option<HashAlg>>,
+    /// The encoded certificates handled so far, so one in the agent and beside a file goes once.
+    offered: HashSet<Vec<u8>>,
 }
 
 impl<'h, H: Handler> Tries<'h, H> {
@@ -92,58 +130,88 @@ impl<'h, H: Handler> Tries<'h, H> {
             remaining: None,
             want_password: false,
             want_passphrase: false,
+            password_refused: false,
+            partial: false,
             rsa_hash: None,
+            offered: HashSet::new(),
         }
     }
 
-    /// Offers the agent's keys, the one matching the first identity file first, so a
-    /// crowded agent does not spend the server's tries on strangers.
+    /// Offers the agent's certificates and keys in `agent_order`, so a crowded agent does not
+    /// spend the server's tries on strangers. Each certificate gets its own step; plain keys
+    /// share one count.
     async fn agent(&mut self, login: &Login<'_>, env: &SshEnv) -> bool {
         let Some(mut agent) = connect_agent(env).await else {
             self.steps.push("agent: none reachable".to_owned());
             return false;
         };
-        let mut keys: Vec<PublicKey> = match agent.request_identities().await {
-            Ok(ids) => ids
-                .into_iter()
-                .filter_map(|id| match id {
-                    AgentIdentity::PublicKey { key, .. } => Some(key),
-                    AgentIdentity::Certificate { .. } => None,
-                })
-                .collect(),
+        let ids = match agent.request_identities().await {
+            Ok(ids) => ids,
             Err(e) => {
                 self.steps.push(format!("agent: {e}"));
                 return false;
             }
         };
-        if let Some(wanted) = login.identity_files.first().and_then(|p| public_half(p)) {
-            keys.sort_by_key(|k| k.key_data() != wanted.key_data());
-        }
-        if keys.is_empty() {
+        if ids.is_empty() {
             self.steps.push("agent: holds no keys".to_owned());
             return false;
         }
-        let offered = keys.len();
-        for key in keys {
-            let hash = self.hash_for(&key).await;
+        let wanted = login.identity_files.first().and_then(|p| public_half(p));
+        let mut plain = 0;
+        for id in agent_order(ids, wanted.as_ref().map(PublicKey::key_data)) {
+            if self.moved_on() {
+                break;
+            }
             let user = login.user.to_owned();
-            match self
-                .handle
-                .authenticate_publickey_with(user, key, hash, &mut agent)
-                .await
-            {
-                Ok(result) => {
-                    if self.outcome(result).is_none() {
-                        return true;
+            let result = match id {
+                AgentIdentity::Certificate { certificate, .. } => {
+                    if !self.first_sight(&certificate) {
+                        continue;
+                    }
+                    let src = format!("agent {}", key_id_text(certificate.key_id()));
+                    let own = certificate.public_key();
+                    if let Some(why) = cert_unusable(&certificate, own, &src, unix_now(), false) {
+                        self.steps.push(format!("certificate {src}: {why}"));
+                        continue;
+                    }
+                    let hash = self.hash_for(&PublicKey::new(own.clone(), "")).await;
+                    let result = self
+                        .handle
+                        .authenticate_certificate_with(user, certificate, hash, &mut agent)
+                        .await;
+                    match result {
+                        Ok(result) => match self.outcome(result) {
+                            None => return true,
+                            Some(outcome) => {
+                                self.steps.push(format!("certificate {src}: {outcome}"));
+                                continue;
+                            }
+                        },
+                        Err(e) => Err(e),
                     }
                 }
+                AgentIdentity::PublicKey { key, .. } => {
+                    let hash = self.hash_for(&key).await;
+                    self.handle
+                        .authenticate_publickey_with(user, key, hash, &mut agent)
+                        .await
+                }
+            };
+            match result {
+                Ok(result) => match self.outcome(result) {
+                    None => return true,
+                    Some("rejected") => plain += 1,
+                    Some(outcome) => self.steps.push(format!("agent key: {outcome}")),
+                },
                 Err(e) => {
                     self.steps.push(format!("agent: {e}"));
                     return false;
                 }
             }
         }
-        self.steps.push(format!("agent: {offered} key(s) rejected"));
+        if plain > 0 {
+            self.steps.push(format!("agent: {plain} key(s) rejected"));
+        }
         false
     }
 
@@ -156,6 +224,9 @@ impl<'h, H: Handler> Tries<'h, H> {
         let phrases = passphrases(login.hop_passphrase, login.passphrase);
         let stored = phrases.iter().flatten().count();
         for path in login.identity_files {
+            if self.moved_on() {
+                break;
+            }
             let shown = path.display();
             if !path.is_file() {
                 let note = if unexpanded(path) {
@@ -191,8 +262,15 @@ impl<'h, H: Handler> Tries<'h, H> {
                     continue;
                 }
             };
+            let key = Arc::new(key);
+            if self.cert_beside(login, path, &key).await {
+                return true;
+            }
+            if self.moved_on() {
+                break;
+            }
             let hash = self.hash_for(key.public_key()).await;
-            let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
+            let key = PrivateKeyWithHashAlg::new(key, hash);
             match self.handle.authenticate_publickey(login.user, key).await {
                 Ok(result) => match self.outcome(result) {
                     None => return true,
@@ -202,6 +280,58 @@ impl<'h, H: Handler> Tries<'h, H> {
             }
         }
         false
+    }
+
+    /// Offers `<path>-cert.pub` with the opened `key`, when that file exists and is usable. A
+    /// missing file is silent; any other outcome is a `certificate <file>: ...` step.
+    async fn cert_beside(&mut self, login: &Login<'_>, path: &Path, key: &Arc<PrivateKey>) -> bool {
+        let mut file = path.as_os_str().to_owned();
+        file.push("-cert.pub");
+        let file = PathBuf::from(file);
+        if !file.exists() {
+            return false;
+        }
+        let shown = file.display();
+        let cert = match russh::keys::load_openssh_certificate(&file) {
+            Ok(cert) => cert,
+            Err(e) => {
+                self.steps
+                    .push(format!("certificate {shown}: unreadable ({e})"));
+                return false;
+            }
+        };
+        if !self.first_sight(&cert) {
+            return false;
+        }
+        let label = path.display().to_string();
+        let mine = key.public_key().key_data();
+        if let Some(why) = cert_unusable(&cert, mine, &label, unix_now(), true) {
+            self.steps.push(format!("certificate {shown}: {why}"));
+            return false;
+        }
+        let result = self
+            .handle
+            .authenticate_openssh_cert(login.user, Arc::clone(key), cert)
+            .await;
+        match result {
+            Ok(result) => match self.outcome(result) {
+                None => true,
+                Some(outcome) => {
+                    self.steps.push(format!("certificate {shown}: {outcome}"));
+                    false
+                }
+            },
+            Err(e) => {
+                self.steps.push(format!("certificate {shown}: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Records `cert` as handled in this connect; false when it already was, so its one step
+    /// stands. A certificate that will not encode is never deduplicated.
+    fn first_sight(&mut self, cert: &Certificate) -> bool {
+        cert_bytes(cert).is_none_or(|bytes| self.offered.insert(bytes))
     }
 
     /// Sends the stored password, or records that none is stored or that it belongs to
@@ -228,24 +358,184 @@ impl<'h, H: Handler> Tries<'h, H> {
             self.steps.push(step);
             return false;
         };
+        let listed = self
+            .remaining
+            .as_ref()
+            .is_some_and(|set| set.contains(&MethodKind::Password));
         match self
             .handle
             .authenticate_password(login.user, password.expose())
             .await
         {
-            Ok(result) => match self.outcome(result) {
-                None => true,
-                Some(outcome) => {
-                    self.want_password = true;
-                    self.steps.push(format!("password: {outcome}"));
-                    false
+            Ok(result) => {
+                // Only a refusal by a server that offered `password` counts against it.
+                let refused = listed
+                    && matches!(
+                        result,
+                        AuthResult::Failure {
+                            partial_success: false,
+                            ..
+                        }
+                    );
+                match self.outcome(result) {
+                    None => true,
+                    Some(outcome) => {
+                        self.want_password = true;
+                        self.password_refused |= refused;
+                        self.steps.push(format!("password: {outcome}"));
+                        false
+                    }
                 }
-            },
+            }
             Err(e) => {
                 self.steps.push(format!("password: {e}"));
                 false
             }
         }
+    }
+
+    /// One keyboard-interactive attempt. Ok(true) signed in, Ok(false) a Failure (step recorded,
+    /// `remaining` updated); every unanswered round is an Err, so no further method runs.
+    async fn kbd(
+        &mut self,
+        login: &Login<'_>,
+        conn: &ConnectionConfig,
+        mode: KbdMode,
+    ) -> Result<bool, ConnectError> {
+        let who = login.login();
+        let own_budget = Budget::default();
+        let round = Round {
+            connection: conn.name(),
+            login: &who,
+            hop: login.hop,
+            mode,
+            stored: login.password,
+            fill_allowed: login.hop.is_some()
+                || matches!(login.auth, None | Some(SshAuth::Password)),
+            password_refused: self.password_refused,
+            prompter: login.prompter,
+            budget: login.budget.unwrap_or(&own_budget),
+        };
+        let start = self
+            .handle
+            .authenticate_keyboard_interactive_start(login.user, None::<String>)
+            .await;
+        let mut reply = match start {
+            Ok(reply) => reply,
+            Err(e) => {
+                self.steps.push(format!("keyboard-interactive: {e}"));
+                return Ok(false);
+            }
+        };
+        // Only rounds with questions are numbered, so an empty round never moves the password
+        // question off round 1.
+        let mut n = 0;
+        loop {
+            let (name, instructions, prompts) = match reply {
+                KeyboardInteractiveAuthResponse::Success => return Ok(true),
+                KeyboardInteractiveAuthResponse::Failure {
+                    remaining_methods,
+                    partial_success,
+                } => {
+                    let result = AuthResult::Failure {
+                        remaining_methods,
+                        partial_success,
+                    };
+                    if let Some(outcome) = self.outcome(result) {
+                        self.steps.push(format!("keyboard-interactive: {outcome}"));
+                    }
+                    return Ok(false);
+                }
+                KeyboardInteractiveAuthResponse::InfoRequest {
+                    name,
+                    instructions,
+                    prompts,
+                } => (name, instructions, prompts),
+            };
+            let asked: Vec<(&str, bool)> = prompts
+                .iter()
+                .map(|p| (p.prompt.as_str(), p.echo))
+                .collect();
+            if !asked.is_empty() {
+                n += 1;
+            }
+            let answers = match answer_round(n, &round, &name, &instructions, &asked).await {
+                Ok(answers) => answers,
+                Err(why) => return Err(self.unanswered(why, login, conn)),
+            };
+            let by_person = answers.by_person;
+            // Answers go straight to russh and are never kept or logged here.
+            let answers = answers
+                .secrets
+                .iter()
+                .map(|a| a.expose().to_owned())
+                .collect();
+            reply = match self
+                .handle
+                .authenticate_keyboard_interactive_respond(answers)
+                .await
+            {
+                Ok(reply) => reply,
+                // The server stopped waiting while the person answered.
+                Err(_) if by_person => {
+                    return Err(ConnectError::SshPromptTimedOut {
+                        login: who,
+                        hop: login.hop,
+                    });
+                }
+                Err(e) => {
+                    self.steps.push(format!("keyboard-interactive: {e}"));
+                    return Ok(false);
+                }
+            };
+        }
+    }
+
+    /// The error for a round nobody answered.
+    fn unanswered(
+        &mut self,
+        why: Unanswered,
+        login: &Login<'_>,
+        conn: &ConnectionConfig,
+    ) -> ConnectError {
+        let (login_text, hop) = (login.login(), login.hop);
+        let step = match why {
+            Unanswered::TooManyQuestions => {
+                "keyboard-interactive: the server asked too many questions"
+            }
+            Unanswered::FillOnly => {
+                "keyboard-interactive: the server asks more than the stored password, and auth = \"password\" sends only that"
+            }
+            Unanswered::NoPrompter => {
+                return ConnectError::SshPromptUnavailable {
+                    login: login_text,
+                    hop,
+                    tried: self.steps.join("; "),
+                };
+            }
+            Unanswered::Cancelled => {
+                return ConnectError::SshPromptCancelled {
+                    login: login_text,
+                    hop,
+                };
+            }
+            Unanswered::TimedOut => {
+                return ConnectError::SshPromptTimedOut {
+                    login: login_text,
+                    hop,
+                };
+            }
+        };
+        self.steps.push(step.to_owned());
+        ConnectError::SshAuth {
+            message: self.failure(login, conn),
+        }
+    }
+
+    /// Whether a partial success has left a server that no longer takes keys, so offering
+    /// another would only spend one of its tries.
+    fn moved_on(&self) -> bool {
+        self.partial && !accepts(self.remaining.as_ref(), MethodKind::PublicKey)
     }
 
     /// `None` on success; otherwise the outcome in words, keeping the remaining methods.
@@ -257,6 +547,7 @@ impl<'h, H: Handler> Tries<'h, H> {
                 partial_success,
             } => {
                 self.remaining = Some(remaining_methods);
+                self.partial |= partial_success;
                 Some(if partial_success {
                     "accepted, but the server wants a second method"
                 } else {
@@ -319,6 +610,115 @@ impl<'h, H: Handler> Tries<'h, H> {
         }
         text
     }
+}
+
+/// Why a certificate is not offered, as the tail of a `certificate <src>: ...` step; `None`
+/// offers it. RSA certificate files are refused because russh signs them as plain ssh-rsa.
+fn cert_unusable(
+    cert: &Certificate,
+    key: &KeyData,
+    key_label: &str,
+    now: u64,
+    from_file: bool,
+) -> Option<String> {
+    if cert.public_key() != key {
+        return Some(format!("belongs to another key than {key_label}"));
+    }
+    if cert.cert_type() == CertType::Host {
+        return Some("is a host certificate; not offered".to_owned());
+    }
+    if now >= cert.valid_before() {
+        return Some(format!(
+            "expired {}; not offered",
+            utc_text(cert.valid_before())
+        ));
+    }
+    if now < cert.valid_after() {
+        let when = utc_text(cert.valid_after());
+        return Some(format!(
+            "not valid until {when} (check this computer's clock); not offered"
+        ));
+    }
+    if from_file && cert.public_key().algorithm().is_rsa() {
+        return Some(
+            "RSA certificates are not offered (this client signs them in a form OpenSSH 8.8 and later refuses)"
+                .to_owned(),
+        );
+    }
+    None
+}
+
+/// `YYYY-MM-DD HH:MM:SS UTC` from Unix seconds; `u64::MAX`, OpenSSH's "no end", is "forever".
+fn utc_text(secs: u64) -> String {
+    if secs == u64::MAX {
+        return "forever".to_owned();
+    }
+    let (year, month, day) = civil((secs / 86_400) as i64);
+    let time = secs % 86_400;
+    let (h, m, s) = (time / 3600, time % 3600 / 60, time % 60);
+    format!("{year:04}-{month:02}-{day:02} {h:02}:{m:02}:{s:02} UTC")
+}
+
+/// Offering order: certificates for `wanted`, `wanted` itself, other certificates, other keys;
+/// the agent's order is kept within each group.
+fn agent_order(mut ids: Vec<AgentIdentity>, wanted: Option<&KeyData>) -> Vec<AgentIdentity> {
+    ids.sort_by_key(|id| match id {
+        AgentIdentity::Certificate { certificate, .. } => {
+            if wanted == Some(certificate.public_key()) {
+                0
+            } else {
+                2
+            }
+        }
+        AgentIdentity::PublicKey { key, .. } => {
+            if wanted == Some(key.key_data()) {
+                1
+            } else {
+                3
+            }
+        }
+    });
+    ids
+}
+
+/// A certificate's wire encoding, the identity the offered set compares.
+fn cert_bytes(cert: &Certificate) -> Option<Vec<u8>> {
+    cert.to_bytes().ok()
+}
+
+/// A key id fit for a step: no control or Unicode format (Cf) characters, at most 256 left.
+fn key_id_text(id: &str) -> String {
+    id.chars()
+        .filter(|&c| !c.is_control() && !is_format_char(c))
+        .take(256)
+        .collect()
+}
+
+/// Unicode general category Cf (bidi overrides, zero-width marks, tags), as of Unicode 15.
+pub(super) fn is_format_char(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0xAD | 0x600..=0x605
+            | 0x61C
+            | 0x6DD
+            | 0x70F
+            | 0x890..=0x891
+            | 0x8E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
 }
 
 /// Whether the server may still take `kind`; unknown methods (no attempt answered) count as yes.
@@ -487,5 +887,123 @@ mod tests {
         assert_eq!(passphrases(None, Some(&shared)), [Some("shared")]);
         assert_eq!(passphrases(Some(&own), None), [Some("own")]);
         assert_eq!(passphrases(None, None), [None::<&str>]);
+    }
+
+    use russh::keys::agent::AgentIdentity;
+    use russh::keys::ssh_key::certificate::{Builder, CertType};
+    use russh::keys::ssh_key::private::Ed25519Keypair;
+    use russh::keys::{Certificate, PrivateKey};
+
+    const T0: u64 = 946_684_800; // 2000-01-01 00:00:00 UTC
+    const T1: u64 = 946_771_200; // 2000-01-02 00:00:00 UTC
+
+    fn seeded(n: u8) -> PrivateKey {
+        PrivateKey::from(Ed25519Keypair::from_seed(&[n; 32]))
+    }
+
+    fn user_cert(subject: &PrivateKey, ca: &PrivateKey, kind: CertType, id: &str) -> Certificate {
+        let key = subject.public_key().key_data().clone();
+        let mut b = Builder::new(vec![3; 32], key, T0, T1).unwrap();
+        b.cert_type(kind).unwrap();
+        b.key_id(id).unwrap();
+        b.valid_principal("certified").unwrap();
+        b.sign(ca).unwrap()
+    }
+
+    #[test]
+    fn utc_text_reads_like_a_clock_and_the_end_of_time_is_forever() {
+        assert_eq!(utc_text(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(utc_text(T1), "2000-01-02 00:00:00 UTC");
+        assert_eq!(utc_text(4_102_444_800 + 3_661), "2100-01-01 01:01:01 UTC");
+        assert_eq!(utc_text(u64::MAX), "forever");
+    }
+
+    #[test]
+    fn a_certificate_is_offered_only_for_its_own_key_while_valid() {
+        let (key, other, ca) = (seeded(1), seeded(2), seeded(9));
+        let mine = key.public_key().key_data();
+        let c = user_cert(&key, &ca, CertType::User, "u");
+        assert_eq!(cert_unusable(&c, mine, "/k/id", T0 + 10, true), None);
+        assert_eq!(
+            cert_unusable(&c, other.public_key().key_data(), "/k/other", T0 + 10, true).as_deref(),
+            Some("belongs to another key than /k/other")
+        );
+        let host = user_cert(&key, &ca, CertType::Host, "h");
+        assert_eq!(
+            cert_unusable(&host, mine, "/k/id", T0 + 10, false).as_deref(),
+            Some("is a host certificate; not offered")
+        );
+        assert_eq!(
+            cert_unusable(&c, mine, "/k/id", T1, false).as_deref(),
+            Some("expired 2000-01-02 00:00:00 UTC; not offered")
+        );
+        assert_eq!(
+            cert_unusable(&c, mine, "/k/id", T0 - 1, false).as_deref(),
+            Some(
+                "not valid until 2000-01-01 00:00:00 UTC (check this computer's clock); not offered"
+            )
+        );
+    }
+
+    #[test]
+    fn agent_certificates_for_the_wanted_key_come_first_then_its_key() {
+        let (wanted, other, ca) = (seeded(1), seeded(2), seeded(9));
+        let ids = vec![
+            AgentIdentity::from(other.public_key().clone()),
+            AgentIdentity::from(user_cert(&other, &ca, CertType::User, "other-cert")),
+            AgentIdentity::from(wanted.public_key().clone()),
+            AgentIdentity::from(user_cert(&wanted, &ca, CertType::User, "wanted-cert")),
+        ];
+        let label = |id: &AgentIdentity| match id {
+            AgentIdentity::Certificate { certificate, .. } => {
+                format!("cert {}", certificate.key_id())
+            }
+            AgentIdentity::PublicKey { key, .. }
+                if key.key_data() == wanted.public_key().key_data() =>
+            {
+                "key wanted".to_owned()
+            }
+            AgentIdentity::PublicKey { .. } => "key other".to_owned(),
+        };
+        let order: Vec<String> = agent_order(ids.clone(), Some(wanted.public_key().key_data()))
+            .iter()
+            .map(label)
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "cert wanted-cert",
+                "key wanted",
+                "cert other-cert",
+                "key other"
+            ]
+        );
+        let order: Vec<String> = agent_order(ids, None).iter().map(label).collect();
+        assert_eq!(
+            order,
+            [
+                "cert other-cert",
+                "cert wanted-cert",
+                "key other",
+                "key wanted"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_key_id_in_a_step_drops_control_and_format_characters() {
+        assert_eq!(
+            key_id_text("ok\u{1b}[31m\u{202e}id\u{200b}\u{2066}\u{feff}"),
+            "ok[31mid"
+        );
+        assert_eq!(key_id_text("caf\u{e9} \u{1f600}"), "caf\u{e9} \u{1f600}");
+        assert_eq!(key_id_text(&"x".repeat(300)).len(), 256);
+    }
+
+    #[test]
+    fn a_certificate_encodes_to_its_wire_bytes() {
+        let c = user_cert(&seeded(1), &seeded(9), CertType::User, "u");
+        assert_eq!(cert_bytes(&c), c.to_bytes().ok());
+        assert!(cert_bytes(&c).is_some_and(|b| !b.is_empty()));
     }
 }

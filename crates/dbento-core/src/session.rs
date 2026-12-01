@@ -49,7 +49,7 @@ use crate::ssh::{Dialer, HostKey, HostKeyProblem, SshEnv, SshLink, resolved, tun
 use crate::surreal::{cancel::SurrealCancel, driver::SurrealDriver};
 use crate::value::{ColumnInfo, ResultBatch};
 use crate::workspace::{ConnectionConfig, Engine, Workspace};
-use crate::{Secret, SshSecrets};
+use crate::{Secret, SshPrompter, SshSecrets};
 
 /// Per-session overrides of the connection's configuration.
 #[non_exhaustive]
@@ -66,6 +66,9 @@ pub struct SessionOptions {
     /// Where SSH settings, known hosts and the agent are read from; `None` is the running
     /// user's, see [`SshEnv::from_env`].
     pub ssh_env: Option<SshEnv>,
+    /// Asks a person when an SSH server's keyboard-interactive login needs typed answers;
+    /// `None` refuses such a login with [`ConnectError::SshPromptUnavailable`].
+    pub ssh_prompter: Option<SshPrompter>,
     /// The session runs only SQL that Dbento generated, so a database may enforce read-only
     /// by transaction alone. Other engines ignore it.
     pub trusted_sql: bool,
@@ -401,6 +404,42 @@ pub enum ConnectError {
         /// The target as the SSH server resolves it, and why it refused.
         message: String,
     },
+    /// The SSH server asked keyboard-interactive questions that only a person can answer,
+    /// and this session has no way to ask one.
+    #[error(
+        "SSH login to {login}{} needs typed answers (keyboard-interactive) and nothing here can ask for them",
+        place(*hop)
+    )]
+    SshPromptUnavailable {
+        /// The SSH login, as `user@host:port`.
+        login: String,
+        /// The jump host's place on the route as (n, of m); `None` for the SSH server.
+        hop: Option<(usize, usize)>,
+        /// The sign-in steps tried before the questions, joined with `; `.
+        tried: String,
+    },
+    /// The person cancelled the SSH server's keyboard-interactive questions.
+    #[error("SSH login to {login}{} was cancelled at the server's prompt", place(*hop))]
+    SshPromptCancelled {
+        /// The SSH login, as `user@host:port`.
+        login: String,
+        /// The jump host's place on the route as (n, of m); `None` for the SSH server.
+        hop: Option<(usize, usize)>,
+    },
+    /// Nobody answered the SSH server's keyboard-interactive questions in time.
+    #[error("SSH login to {login}{} timed out at the server's prompt", place(*hop))]
+    SshPromptTimedOut {
+        /// The SSH login, as `user@host:port`.
+        login: String,
+        /// The jump host's place on the route as (n, of m); `None` for the SSH server.
+        hop: Option<(usize, usize)>,
+    },
+}
+
+/// A jump host's place on the route as ` (jump host n of m)`; empty for the SSH server.
+fn place(hop: Option<(usize, usize)>) -> String {
+    hop.map(|(n, m)| format!(" (jump host {n} of {m})"))
+        .unwrap_or_default()
 }
 
 /// The jump hosts a host key was reached through, as ` (reached through a, b)`; empty when
@@ -423,11 +462,34 @@ fn host_key_refusal(
 ) -> String {
     let file = file.display();
     let head = format!("the SSH host key of {host}:{port} ({fingerprint})");
+    let ca = format!("{head} has a certificate from the CA at line {line} of {file}");
     match problem {
         HostKeyProblem::Changed => format!("{head} differs from line {line} of {file}; refusing"),
         HostKeyProblem::Revoked => format!("{head} is revoked at line {line} of {file}; refusing"),
         HostKeyProblem::Unreadable => {
             format!("{head} cannot be checked: line {line} of {file} cannot be read; refusing")
+        }
+        HostKeyProblem::RevokedCa => {
+            format!("{head} is signed by a CA revoked at line {line} of {file}; refusing")
+        }
+        HostKeyProblem::CertUntrustedCa => format!(
+            "{head} has a certificate that the CA at line {line} of {file} did not sign; refusing"
+        ),
+        HostKeyProblem::CertExpired => format!("{ca}, but it has expired; refusing"),
+        HostKeyProblem::CertNotYetValid => {
+            format!("{ca}, but it is not valid yet (check this computer's clock); refusing")
+        }
+        HostKeyProblem::CertWrongPrincipal => {
+            format!("{ca}, but it is not issued for {host}; refusing")
+        }
+        HostKeyProblem::CertNotHost => {
+            format!("{ca}, but it is a user certificate, not a host certificate; refusing")
+        }
+        HostKeyProblem::CertUnknownOption => {
+            format!("{ca} with a critical option Dbento does not know; refusing")
+        }
+        HostKeyProblem::CertSha1Signature => {
+            format!("{ca} signed with ssh-rsa (SHA-1), which OpenSSH no longer accepts; refusing")
         }
     }
 }
@@ -856,7 +918,8 @@ pub async fn connect(
                     })?,
             };
             let resolved = resolved(ws, conn, &env)?;
-            let link = SshLink::open(conn, &resolved, &env, &params.ssh_secrets).await?;
+            let prompter = opts.ssh_prompter.as_ref();
+            let link = SshLink::open(conn, &resolved, &env, &params.ssh_secrets, prompter).await?;
             Some(Arc::new(link))
         }
     };
@@ -2603,5 +2666,89 @@ mod tests {
             assert!(text.contains("connection was closed"), "{text}");
             assert_ne!(text, e.message_for(Engine::Postgres));
         }
+    }
+
+    #[test]
+    fn a_certificate_refusal_names_its_ca_line_and_ends_refusing() {
+        let said = |problem| {
+            ConnectError::SshHostKeyChanged {
+                host: "bastion".into(),
+                port: 2222,
+                fingerprint: "SHA256:abc".into(),
+                file: PathBuf::from("/k"),
+                line: 7,
+                problem,
+            }
+            .to_string()
+        };
+        let head = "the SSH host key of bastion:2222 (SHA256:abc)";
+        let ca = "has a certificate from the CA at line 7 of /k";
+        for (problem, tail) in [
+            (
+                HostKeyProblem::RevokedCa,
+                "is signed by a CA revoked at line 7 of /k; refusing".to_owned(),
+            ),
+            (
+                HostKeyProblem::CertExpired,
+                format!("{ca}, but it has expired; refusing"),
+            ),
+            (
+                HostKeyProblem::CertNotYetValid,
+                format!("{ca}, but it is not valid yet (check this computer's clock); refusing"),
+            ),
+            (
+                HostKeyProblem::CertWrongPrincipal,
+                format!("{ca}, but it is not issued for bastion; refusing"),
+            ),
+            (
+                HostKeyProblem::CertNotHost,
+                format!("{ca}, but it is a user certificate, not a host certificate; refusing"),
+            ),
+            (
+                HostKeyProblem::CertUnknownOption,
+                format!("{ca} with a critical option Dbento does not know; refusing"),
+            ),
+            (
+                HostKeyProblem::CertUntrustedCa,
+                "has a certificate that the CA at line 7 of /k did not sign; refusing".to_owned(),
+            ),
+            (
+                HostKeyProblem::CertSha1Signature,
+                format!(
+                    "{ca} signed with ssh-rsa (SHA-1), which OpenSSH no longer accepts; refusing"
+                ),
+            ),
+        ] {
+            assert_eq!(said(problem), format!("{head} {tail}"), "{problem:?}");
+        }
+    }
+
+    #[test]
+    fn prompt_failures_name_the_login_and_its_place() {
+        let unavailable = ConnectError::SshPromptUnavailable {
+            login: "ops@bastion:22".into(),
+            hop: Some((1, 2)),
+            tried: "key /k: rejected".into(),
+        };
+        assert_eq!(
+            unavailable.to_string(),
+            "SSH login to ops@bastion:22 (jump host 1 of 2) needs typed answers (keyboard-interactive) and nothing here can ask for them"
+        );
+        let cancelled = ConnectError::SshPromptCancelled {
+            login: "app@db:22".into(),
+            hop: None,
+        };
+        assert_eq!(
+            cancelled.to_string(),
+            "SSH login to app@db:22 was cancelled at the server's prompt"
+        );
+        let timed = ConnectError::SshPromptTimedOut {
+            login: "app@db:22".into(),
+            hop: None,
+        };
+        assert_eq!(
+            timed.to_string(),
+            "SSH login to app@db:22 timed out at the server's prompt"
+        );
     }
 }
