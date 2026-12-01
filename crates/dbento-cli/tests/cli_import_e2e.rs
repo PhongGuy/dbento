@@ -291,13 +291,15 @@ async fn the_imported_postgres_connection_runs_select_1() {
         (".idea/dataSources.xml", sources.as_str()),
         (".idea/dataSources.local.xml", local.as_str()),
     ]);
-    let ws = TempDir::new().unwrap();
+    let (ws, jetbrains) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let out = dbento()
         .arg("--workspace")
         .arg(ws.path())
         .args(["import", "datagrip"])
         .arg(project.path())
         .arg("--no-consoles")
+        .arg("--jetbrains-config")
+        .arg(jetbrains.path())
         .output()
         .unwrap();
     assert_eq!(
@@ -322,4 +324,67 @@ async fn the_imported_postgres_connection_runs_select_1() {
     );
     let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(doc["statements"][0]["rows"], serde_json::json!([["1"]]));
+}
+
+fn datagrip_ssh(jetbrains: &Path, extra: &[&str]) -> (TempDir, serde_json::Value) {
+    let tmp = TempDir::new().unwrap();
+    let out = dbento()
+        .arg("--workspace")
+        .arg(tmp.path().join("ws"))
+        .args(["import", "datagrip"])
+        .arg(Path::new(FIXTURES).join("ssh"))
+        .args(["--format", "json", "--jetbrains-config"])
+        .arg(jetbrains)
+        .args(extra)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (tmp, serde_json::from_slice(&out.stdout).unwrap())
+}
+
+#[test]
+fn a_datagrip_password_tunnel_asks_for_its_ssh_password() {
+    let empty = TempDir::new().unwrap();
+    let (_tmp, doc) = datagrip_ssh(empty.path(), &[]);
+    let steps: Vec<&str> = doc["next_steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap())
+        .collect();
+    assert!(
+        steps.contains(&"dbento secret set project-tunnel --ssh-password"),
+        "{steps:?}"
+    );
+    assert!(
+        !steps.iter().any(|s| s.contains("options-tunnel")),
+        "{steps:?}"
+    );
+}
+
+#[test]
+fn an_options_only_ssh_config_resolves_with_or_without_consoles() {
+    // The root holds `DataGrip2025.1/options/sshConfigs.xml` and no consoles.
+    let root = Path::new(FIXTURES).join("ssh-options");
+    for extra in [&[][..], &["--no-consoles"][..]] {
+        let (tmp, doc) = datagrip_ssh(&root, extra);
+        let added: Vec<&str> = doc["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        assert!(added.contains(&"options-tunnel"), "{extra:?}: {added:?}");
+        let toml = std::fs::read_to_string(tmp.path().join("ws/dbento.toml")).unwrap();
+        assert!(
+            toml.contains("[connections.options-tunnel.ssh]")
+                && toml.contains("office-gate.example"),
+            "{toml}"
+        );
+    }
 }

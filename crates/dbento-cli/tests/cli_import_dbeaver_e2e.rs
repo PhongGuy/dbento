@@ -62,8 +62,11 @@ fn setup() -> Setup {
 }
 
 fn import(s: &Setup, extra: &[&str]) -> Output {
+    let home = s.tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
     dbento()
         .env("DBENTO_TEST_NO_KEYCHAIN", "1")
+        .env("DBENTO_TEST_SSH_HOME", &home)
         .arg("--workspace")
         .arg(&s.ws)
         .args(["import", "dbeaver"])
@@ -134,7 +137,8 @@ fn the_modern_report_then_a_rerun_that_changes_nothing() {
         "dbento secret set orders-db",
         "dbento secret set reporting-ro",
         "dbento secret set tunnelled",
-        "dbento secret set orders-db-2"
+        "dbento secret set orders-db-2",
+        "dbento secret set tunnelled --ssh-password"
       ],
       "queries": [
         {
@@ -158,7 +162,8 @@ fn the_modern_report_then_a_rerun_that_changes_nothing() {
           "orders-db",
           "reporting-ro",
           "tunnelled",
-          "orders-db-2"
+          "orders-db-2",
+          "tunnelled --ssh-password"
         ],
         "present": [],
         "stored": []
@@ -277,6 +282,11 @@ fn the_modern_report_then_a_rerun_that_changes_nothing() {
             "{text}"
         );
     }
+    let doc: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert!(
+        strings(&doc["secrets"]["failed"]).contains(&"tunnelled --ssh-password".to_owned()),
+        "{doc}"
+    );
 }
 
 #[test]
@@ -346,4 +356,114 @@ async fn the_imported_postgres_connection_runs_select_1() {
     );
     let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(doc["statements"][0]["rows"], serde_json::json!([["1"]]));
+}
+
+const SSH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../dbento-core/tests/fixtures/dbeaver/ssh"
+);
+
+/// Imports the ssh fixture with the keychain off and `config` as the test home's ssh config.
+fn import_ssh(config: &str, extra: &[&str]) -> (TempDir, Output) {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(home.join(".ssh/config"), config).unwrap();
+    let project = tmp.path().join("project");
+    copy_tree(Path::new(SSH), &project);
+    let out = dbento()
+        .env("DBENTO_TEST_NO_KEYCHAIN", "1")
+        .env("DBENTO_TEST_SSH_HOME", &home)
+        .arg("--workspace")
+        .arg(tmp.path().join("ws"))
+        .args(["import", "dbeaver"])
+        .arg(&project)
+        .args(["--format", "json"])
+        .args(extra)
+        .output()
+        .unwrap();
+    (tmp, out)
+}
+
+fn strings(v: &serde_json::Value) -> Vec<String> {
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn ssh_secrets_that_cannot_be_stored_become_next_steps_and_never_reach_a_file() {
+    let (tmp, out) = import_ssh("", &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let steps = strings(&doc["next_steps"]);
+    for want in [
+        "dbento secret set password-tunnel --ssh-password",
+        "dbento secret set key-tunnel --ssh-key-passphrase",
+        "dbento secret set jumped --ssh-password",
+        "dbento secret set jumped --ssh-password --jump outer.example",
+    ] {
+        assert!(steps.iter().any(|s| s == want), "{want} in {steps:?}");
+    }
+    assert!(
+        !steps
+            .iter()
+            .any(|s| s.starts_with("dbento secret set agent-tunnel --")),
+        "{steps:?}"
+    );
+    let failed = strings(&doc["secrets"]["failed"]);
+    for read in [
+        "password-tunnel --ssh-password",
+        "key-tunnel --ssh-key-passphrase",
+        "jumped --ssh-password --jump outer.example",
+    ] {
+        assert!(failed.iter().any(|f| f == read), "{read} in {failed:?}");
+    }
+    let mut texts: Vec<String> = files(&tmp.path().join("ws"))
+        .into_values()
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .collect();
+    texts.push(String::from_utf8_lossy(&out.stdout).into_owned());
+    texts.push(String::from_utf8_lossy(&out.stderr).into_owned());
+    for t in texts {
+        assert!(!t.contains("fake-ssh") && !t.contains("fake-pw"), "{t}");
+    }
+}
+
+#[test]
+fn no_secrets_and_dry_run_name_every_needed_ssh_secret_without_resolving() {
+    // A Match block makes any resolve fail, so an empty `failed` proves none ran.
+    for flag in ["--no-secrets", "--dry-run"] {
+        let (_tmp, out) = import_ssh("Match all\n  User other\n", &[flag]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{flag}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let steps = strings(&doc["next_steps"]);
+        for want in [
+            "dbento secret set password-tunnel --ssh-password",
+            "dbento secret set jumped --ssh-password",
+            "dbento secret set jumped --ssh-password --jump outer.example",
+        ] {
+            assert!(
+                steps.iter().any(|s| s == want),
+                "{flag}: {want} in {steps:?}"
+            );
+        }
+        assert_eq!(
+            doc["secrets"],
+            serde_json::json!({"stored": [], "present": [], "failed": []}),
+            "{flag}"
+        );
+    }
 }

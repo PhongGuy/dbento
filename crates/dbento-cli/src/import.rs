@@ -5,11 +5,13 @@ use std::path::{Path, PathBuf};
 
 use clap::ValueEnum;
 use dbento_core::import::beekeeper::{BeekeeperOptions, read_beekeeper};
-use dbento_core::import::datagrip::{DataGripOptions, jetbrains_config_dirs, read_datagrip};
+use dbento_core::import::datagrip::{
+    DataGripOptions, jetbrains_config_dirs, jetbrains_ssh_config_dirs, read_datagrip,
+};
 use dbento_core::import::dbeaver::{DBeaverOptions, read_dbeaver};
 use dbento_core::import::{
-    Action, ApplyError, ImportSecrets, ImportSet, OnConflict, SecretSetting, Warning, plan,
-    store_secrets,
+    Action, ApplyError, ImportSecrets, ImportSet, OnConflict, SecretSetting, SshSecretSlot,
+    Warning, plan, ssh_secret_slots, store_secrets, store_ssh_secrets,
 };
 use serde::Serialize;
 
@@ -160,7 +162,8 @@ struct Report {
     secrets: Option<SecretsEntry>,
 }
 
-/// The connection names whose secret was stored, already there, or could not be stored.
+/// The secrets stored, kept because a keychain entry or variable already supplies them, or not
+/// stored: a connection name for its password, `<name> <flags>` for an SSH secret.
 #[derive(Serialize, Default)]
 struct SecretsEntry {
     stored: Vec<String>,
@@ -181,17 +184,20 @@ fn workspace_dir(flag: Option<&Path>) -> anyhow::Result<PathBuf> {
     Ok(nearest.unwrap_or(&cwd).to_path_buf())
 }
 
-/// The JetBrains product folders to read consoles from. Only an explicit root, or the
-/// platform default when none is given, is ever scanned.
-fn console_dirs(args: &DataGripArgs, home: Option<&Path>) -> Vec<PathBuf> {
-    if args.no_consoles {
-        return Vec::new();
-    }
-    let roots: Vec<PathBuf> = if args.jetbrains_config.is_empty() {
+/// The JetBrains config roots to scan: the explicit ones, else the platform default.
+fn jetbrains_roots(args: &DataGripArgs, home: Option<&Path>) -> Vec<PathBuf> {
+    if args.jetbrains_config.is_empty() {
         platform_root(home).into_iter().collect()
     } else {
         args.jetbrains_config.clone()
-    };
+    }
+}
+
+/// The JetBrains product folders to read consoles from, none with `--no-consoles`.
+fn console_dirs(args: &DataGripArgs, roots: &[PathBuf]) -> Vec<PathBuf> {
+    if args.no_consoles {
+        return Vec::new();
+    }
     roots
         .iter()
         .flat_map(|r| jetbrains_config_dirs(r))
@@ -211,8 +217,16 @@ fn platform_root(home: Option<&Path>) -> Option<PathBuf> {
 pub(crate) fn datagrip(workspace: Option<&Path>, args: &DataGripArgs) -> anyhow::Result<Exit> {
     let ws_dir = workspace_dir(workspace)?;
     let home = std::env::home_dir();
+    let roots = jetbrains_roots(args, home.as_deref());
+    // SSH configs are looked up even without consoles: a tunnel needs them either way.
     let opts = DataGripOptions::new()
-        .config_dirs(console_dirs(args, home.as_deref()))
+        .config_dirs(console_dirs(args, &roots))
+        .ssh_config_dirs(
+            roots
+                .iter()
+                .flat_map(|r| jetbrains_ssh_config_dirs(r))
+                .collect(),
+        )
         .home(home)
         .default_user(args.default_user.clone());
     let set = read_datagrip(&args.folder, &opts)?;
@@ -222,6 +236,7 @@ pub(crate) fn datagrip(workspace: Option<&Path>, args: &DataGripArgs) -> anyhow:
         args.dry_run,
         &ws_dir,
         &set,
+        &ImportSecrets::default(),
         import.actions(),
         import.warnings(),
     );
@@ -279,6 +294,7 @@ fn apply_with_secrets(
         flags.dry_run,
         ws_dir,
         set,
+        secrets,
         import.actions(),
         import.warnings(),
     );
@@ -294,20 +310,36 @@ fn apply_with_secrets(
     // Secrets go to the keychain only once dbento.toml holds the connections they belong to.
     if !flags.no_secrets {
         let env = |v: &str| std::env::var(v).ok();
-        let outcome = store_secrets(ws_dir, &imported, secrets, &secret::store(), &env);
+        let store = secret::store();
+        let outcome = store_secrets(ws_dir, &imported, secrets, &store, &env);
         for (name, error) in outcome.failed() {
             eprintln!("warning: the secret for '{name}' was not stored: {error}");
         }
-        let names = |v: Vec<&str>| v.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        // SSH secrets are pinned to the login the tunnel resolves to, so they need the home.
+        let home = secret::ssh_home();
+        let ssh = store_ssh_secrets(ws_dir, &imported, secrets, home.as_ref(), &store, &env);
+        for (name, slot, error) in ssh.failed() {
+            let entry = ssh_entry(name, slot);
+            eprintln!("warning: the ssh secret '{entry}' was not stored: {error}");
+        }
+        // Database passwords are listed by connection name, SSH secrets as `<name> <flags>`.
+        let list = |db: Vec<&str>, ssh: Vec<(&str, &SshSecretSlot)>| -> Vec<String> {
+            let ssh = ssh.into_iter().map(|(n, s)| ssh_entry(n, s));
+            db.into_iter().map(str::to_owned).chain(ssh).collect()
+        };
         report.next_steps = outcome
             .needs_secret()
             .into_iter()
             .map(|n| format!("dbento secret set {n}"))
+            .chain(ssh.needs_secret().into_iter().map(|(n, s)| ssh_step(n, s)))
             .collect();
         report.secrets = Some(SecretsEntry {
-            stored: names(outcome.stored()),
-            present: names(outcome.present()),
-            failed: names(outcome.failed().into_iter().map(|(n, _)| n).collect()),
+            stored: list(outcome.stored(), ssh.stored()),
+            present: list(outcome.present(), ssh.present()),
+            failed: list(
+                outcome.failed().into_iter().map(|(n, _)| n).collect(),
+                ssh.failed().into_iter().map(|(n, s, _)| (n, s)).collect(),
+            ),
         });
     }
     print_report(&report, flags.format)?;
@@ -341,11 +373,33 @@ pub(crate) fn exit_for(e: &ApplyError) -> Exit {
     }
 }
 
+/// The `dbento secret set` command that supplies one SSH secret of connection `name`.
+fn ssh_step(name: &str, slot: &SshSecretSlot) -> String {
+    format!("dbento secret set {}", ssh_entry(name, slot))
+}
+
+/// `<name> <flags>`: an SSH secret as the report names it, with the flags `secret set` takes.
+fn ssh_entry(name: &str, slot: &SshSecretSlot) -> String {
+    match slot {
+        SshSecretSlot::Password => format!("{name} --ssh-password"),
+        SshSecretSlot::KeyPassphrase => format!("{name} --ssh-key-passphrase"),
+        SshSecretSlot::JumpPassword(hop) => format!("{name} --ssh-password --jump {}", hop.host()),
+        SshSecretSlot::JumpKeyPassphrase(hop) => {
+            format!("{name} --ssh-key-passphrase --jump {}", hop.host())
+        }
+        // A slot kind this CLI does not know yet still points at the right connection.
+        _ => name.to_owned(),
+    }
+}
+
+/// The report before anything is stored. Each added connection asks for its password and,
+/// after all of those, for every SSH secret its tunnel needs given what `secrets` saved.
 fn build_report(
     source: &Path,
     dry_run: bool,
     ws_dir: &Path,
     set: &ImportSet,
+    secrets: &ImportSecrets,
     actions: &[Action],
     plan_warnings: &[Warning],
 ) -> Report {
@@ -353,6 +407,7 @@ fn build_report(
     let (conn_actions, query_actions) = actions.split_at(set.connections().len());
     let mut connections = Vec::new();
     let mut next_steps = Vec::new();
+    let mut ssh_steps = Vec::new();
     for (c, a) in set.connections().iter().zip(conn_actions) {
         let (Action::AddConnection { name, source_name }
         | Action::ConnectionUnchanged { name, source_name }
@@ -365,6 +420,14 @@ fn build_report(
             && c.draft().secret() == Some(SecretSetting::Keychain)
         {
             next_steps.push(format!("dbento secret set {name}"));
+        }
+        if matches!(a, Action::AddConnection { .. })
+            && let Some(ssh) = c.draft().ssh()
+        {
+            let saved = secrets.ssh(c.source_id());
+            for slot in ssh_secret_slots(ssh.auth(), saved) {
+                ssh_steps.push(ssh_step(name, &slot));
+            }
         }
         connections.push(ConnectionEntry {
             name: name.clone(),
@@ -412,6 +475,7 @@ fn build_report(
             detail: w.kind().detail().map(str::to_owned),
         })
         .collect();
+    next_steps.extend(ssh_steps);
     Report {
         dbento: 1,
         source: source.display().to_string(),
@@ -536,6 +600,28 @@ mod tests {
     use super::*;
     use dbento_core::import::ApplyError;
     use std::path::PathBuf;
+
+    #[test]
+    fn ssh_slots_name_the_secret_set_flags() {
+        use dbento_core::import::SshSecretSlot;
+        let hop = dbento_core::JumpSpec::parse("edge@outer.example:2200").unwrap();
+        assert_eq!(
+            ssh_step("db", &SshSecretSlot::Password),
+            "dbento secret set db --ssh-password"
+        );
+        assert_eq!(
+            ssh_step("db", &SshSecretSlot::KeyPassphrase),
+            "dbento secret set db --ssh-key-passphrase"
+        );
+        assert_eq!(
+            ssh_step("db", &SshSecretSlot::JumpPassword(hop.clone())),
+            "dbento secret set db --ssh-password --jump outer.example"
+        );
+        assert_eq!(
+            ssh_step("db", &SshSecretSlot::JumpKeyPassphrase(hop)),
+            "dbento secret set db --ssh-key-passphrase --jump outer.example"
+        );
+    }
 
     #[test]
     fn apply_failures_exit_1_only_after_a_write() {

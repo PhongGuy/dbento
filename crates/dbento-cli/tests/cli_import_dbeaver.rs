@@ -213,12 +213,14 @@ fn the_datagrip_report_has_no_secrets_key() {
         write_tree(&[(".idea/dataSources.xml", xml)]),
         TempDir::new().unwrap(),
     );
+    let jetbrains = TempDir::new().unwrap();
     let out = dbento()
         .arg("--workspace")
         .arg(ws.path())
         .args(["import", "datagrip"])
         .arg(p.path())
-        .args(["--no-consoles", "--format", "json"])
+        .args(["--no-consoles", "--format", "json", "--jetbrains-config"])
+        .arg(jetbrains.path())
         .output()
         .unwrap();
     assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));
