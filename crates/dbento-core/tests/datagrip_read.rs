@@ -308,7 +308,9 @@ fn ssh_configs_come_from_the_project_then_the_ssh_config_folders() {
         skipped,
         [
             ("Dangling", &SkipReason::SshTunnel(SshGap::ConfigMissing)),
-            ("Proxied", &SkipReason::Proxy)
+            ("Proxied", &SkipReason::Proxy),
+            // The legacy inline form names a host but no configuration id.
+            ("Inline", &SkipReason::SshTunnel(SshGap::ConfigMissing))
         ]
     );
     // Console folders are not SSH config folders.

@@ -21,5 +21,10 @@
       <jdbc-driver>org.postgresql.Driver</jdbc-driver>
       <jdbc-url>jdbc:postgresql://10.0.0.5/app</jdbc-url>
     </data-source>
+    <data-source source="LOCAL" name="Inline" uuid="e5e5e5e5-5555-4555-8555-555555555555">
+      <driver-ref>postgresql</driver-ref>
+      <jdbc-driver>org.postgresql.Driver</jdbc-driver>
+      <jdbc-url>jdbc:postgresql://10.0.0.5/app</jdbc-url>
+    </data-source>
   </component>
 </project>

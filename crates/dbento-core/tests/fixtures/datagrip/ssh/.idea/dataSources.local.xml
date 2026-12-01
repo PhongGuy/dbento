@@ -29,5 +29,14 @@
         <ssh-config-id>proxied</ssh-config-id>
       </ssh-properties>
     </data-source>
+    <data-source name="Inline" uuid="e5e5e5e5-5555-4555-8555-555555555555">
+      <user-name>app</user-name>
+      <ssh-properties>
+        <enabled>true</enabled>
+        <proxy-host>gate.example</proxy-host>
+        <proxy-port>22</proxy-port>
+        <user>ops</user>
+      </ssh-properties>
+    </data-source>
   </component>
 </project>

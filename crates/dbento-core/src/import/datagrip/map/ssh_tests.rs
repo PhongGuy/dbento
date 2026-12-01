@@ -81,13 +81,6 @@ fn a_missing_dangling_or_inline_config_a_bad_host_and_sqlite_skip() {
     let pg = |l| run("jdbc:postgresql://10.0.0.5/app", "postgresql", l).map(|_| ());
     assert_eq!(pg(tunnel(None)), gap(SshGap::ConfigMissing));
     assert_eq!(pg(tunnel(Some("gone"))), gap(SshGap::ConfigMissing));
-    assert_eq!(
-        pg(RawLocal {
-            ssh_proxy_host: Some("localhost".into()),
-            ..tunnel(None)
-        }),
-        gap(SshGap::ConfigMissing)
-    );
     assert_eq!(pg(tunnel(Some("bad"))), gap(SshGap::BadHost));
     assert_eq!(
         run(
