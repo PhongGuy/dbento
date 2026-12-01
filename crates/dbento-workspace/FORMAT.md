@@ -117,14 +117,14 @@ in `dbento.toml` win over `~/.ssh/config`. A derived child connection uses its p
 
 Keyboard-interactive is also tried after a partial success, and on jump hosts. Its first round takes
 the stored SSH password unasked only when it is one hidden question containing "password", and
-not after a server that listed `password` refused that password in the same connect (an attempt
-sent while the methods were unknown does not count, so the password is filled in at most once).
+not after a server that listed `password` refused that password in the same connect (if the
+server refused it before saying which methods it takes, the password still fills the question once).
 Every other question goes to a person: the app's prompt, or the terminal for `dbento` when stdin
 and stderr are both terminals. `auth = "password"` fills the password question but never asks a
 person. The MCP server never asks and refuses such a server. Each connect makes one attempt, each
 app session asks again (so a one-time-code server asks once per session; a time-based code may be
-reused within its window if the server allows it), and a session waiting for a handshake slot to
-the same SSH address while someone types can time out. Answers are never stored or logged.
+reused within its window if the server allows it), and while someone types, a session to the same
+SSH address can time out when all four of its handshake slots are held. Answers are never stored or logged.
 
 For MongoDB, the hosts in `uri` and the members a replica set reports are resolved on the SSH
 host's side, while the SRV and TXT records of a `mongodb+srv` uri are resolved on this machine.
