@@ -38,6 +38,9 @@ fn add_to_first(cx: &mut TestAppContext, o: &FileOpened) {
     wait_real(cx, "the picker", |cx| present(cx, o.win, "target-dialog"));
     click_id(cx, o.win, ("target-row", 0usize));
 }
+// The prefix Windows canonical paths carry, which a user should never see or have stored.
+const VERBATIM: &str = r"\\?\";
+
 fn toml(ws: &Path) -> String {
     std::fs::read_to_string(ws.join("dbento.toml")).unwrap()
 }
@@ -87,17 +90,13 @@ fn a_file_outside_is_added_by_its_absolute_path_and_keeps_its_unlock(cx: &mut Te
     add_to_first(cx, &o);
     wait_real(cx, "the question", |cx| present(cx, o.win, "added-stay"));
     let text = toml(&ws);
-    assert!(
-        text.contains(&format!("path = \"{}\"", file.display())),
-        "{text}"
-    );
-    assert!(
-        !Workspace::open(&ws)
-            .unwrap()
-            .declared("app")
-            .unwrap()
-            .read_only()
-    );
+    assert!(!text.contains(VERBATIM), "{text}");
+    let w = Workspace::open(&ws).unwrap();
+    let c = w.declared("app").expect("app is declared");
+    let stored = c.file_path().expect("app has a file");
+    assert_eq!(stored, dunce::simplified(&file));
+    assert_eq!(std::fs::canonicalize(stored).unwrap(), file);
+    assert!(!c.read_only());
 }
 
 #[gpui_kit::test]
@@ -119,15 +118,19 @@ fn a_taken_name_gets_a_number(cx: &mut TestAppContext) {
 fn a_file_already_in_the_workspace_is_not_added_again(cx: &mut TestAppContext) {
     let d = tempfile::tempdir().unwrap();
     let file = sqlite(&d.path().join("app.sqlite"));
+    // A literal string, so a Windows path needs no escapes; the plain form of the canonical
+    // file, so a verbatim and a plain spelling must count as the same file.
     let extra = format!(
-        "[connections.mine]\nengine = \"sqlite\"\npath = \"{}\"\n",
-        file.display()
+        "[connections.mine]\nengine = \"sqlite\"\npath = '{}'\n",
+        dunce::simplified(&file).display()
     );
     let (_w, ws) = workspace(&extra);
     let before = toml(&ws);
     let o = opened(cx, &ws, &file, false);
     add_to_first(cx, &o);
-    assert_eq!(label_of(cx, o.win, "notice"), Some(already_in(&ws, "mine")));
+    let notice = label_of(cx, o.win, "notice");
+    assert_eq!(notice, Some(already_in(&ws, "mine")));
+    assert!(!notice.unwrap().contains(VERBATIM));
     assert_eq!(toml(&ws), before);
     assert!(!present(cx, o.win, "added-stay"));
 }
@@ -164,5 +167,14 @@ fn a_folder_without_a_workspace_shows_the_open_error(cx: &mut TestAppContext) {
     assert!(
         !bare.path().join("dbento.toml").exists(),
         "no workspace is created"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn the_already_in_notice_names_the_folder_without_its_verbatim_prefix() {
+    assert_eq!(
+        already_in(Path::new(r"\\?\C:\Users\me\ws"), "mine"),
+        r"Already in C:\Users\me\ws as mine"
     );
 }

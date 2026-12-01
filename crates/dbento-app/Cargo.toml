@@ -54,6 +54,8 @@ tempfile.workspace = true
 similar.workspace = true
 # The save dialog for downloads opens in the user's downloads folder.
 dirs = { workspace = true }
+# Strips the Windows verbatim prefix from canonical paths a user sees or a workspace stores.
+dunce = "=1.0.5"
 # Unused directly: turns on `debug-embed` for the kit's icon set, so debug builds carry
 # their SVGs instead of reading them from the cargo registry at runtime.
 rust-embed.workspace = true

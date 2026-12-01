@@ -475,19 +475,20 @@ pub fn script_target_gone(conn: &str) -> String {
 
 /// The notice when a connection of `workspace` already opens the file being added, as `name`.
 pub fn already_in(workspace: &Path, name: &str) -> String {
-    format!("Already in {} as {name}", workspace.display())
+    let shown = dunce::simplified(workspace).display();
+    format!("Already in {shown} as {name}")
 }
 
 // `file` as dbento.toml records it for workspace folder `dir`: under `dir`, relative with `/`
-// between components so the shared file reads the same on every platform; else absolute, as
-// is, since a Windows verbatim path does not accept `/`.
+// between components so the shared file reads the same on every platform; else absolute with
+// native separators and without the Windows verbatim prefix canonical paths carry.
 fn toml_path(dir: &Path, file: &Path) -> String {
     match file.strip_prefix(dir) {
         Ok(rel) => (rel.components())
             .map(|c| c.as_os_str().to_string_lossy())
             .collect::<Vec<_>>()
             .join("/"),
-        Err(_) => file.to_string_lossy().into_owned(),
+        Err(_) => dunce::simplified(file).to_string_lossy().into_owned(),
     }
 }
 
@@ -5029,7 +5030,7 @@ impl Shell {
         let target = w.dir().to_path_buf();
         let reply = ask(
             Ask {
-                title: format!("Added {name} to {}", target.display()).into(),
+                title: format!("Added {name} to {}", dunce::simplified(&target).display()).into(),
                 detail: None,
                 sql: None,
                 language: "sql",
