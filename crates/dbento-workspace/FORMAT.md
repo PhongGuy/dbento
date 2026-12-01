@@ -70,7 +70,7 @@ A connection name matches `[A-Za-z0-9_-]+`.
 | `postgres` | `host`, `database`, `user` | `port` (5432), `secret`, `tls`, `tls_ca`, `tls_cert`, `tls_key`, `settings`, `databases`, `ssh` |
 | `mysql` | `host`, `user` | `database`, `port` (3306), `secret`, `tls`, `tls_ca`, `tls_cert`, `tls_key`, `ssh` |
 | `mssql` | `host`, `user` | `database`, `port` (1433), `secret`, `tls`, `tls_ca`, `databases`, `read_only_user`, `ssh` |
-| `mongodb` | `uri` (`mongodb://` or `mongodb+srv://`) | `secret`, only with a user in `uri` (`"none"` is always accepted) |
+| `mongodb` | `uri` (`mongodb://` or `mongodb+srv://`) | `secret`, only with a user in `uri` (`"none"` is always accepted), `ssh` |
 | `surrealdb` | `host`, `namespace`, `database` | `port` (8000), `user`, `auth_level` (`root`, `namespace` or `database`, required with `user`), `secret` (only with `user`; `"none"` is always accepted), `tls`, `tls_ca`, `ssh` |
 | `redis` | none | `host` (`127.0.0.1`), `port` (6379), `database` (a DB index, `0`), `user`, `secret`, `tls`, `tls_ca`, `tls_cert`, `tls_key`, `ssh` |
 | `dynamodb` | none | `region`, `endpoint`, `access_key_id`, `profile`, `secret` (only with `access_key_id`, and never `"none"` there), `consistent_read` (bool), `ssh` |
