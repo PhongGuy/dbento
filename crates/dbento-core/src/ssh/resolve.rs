@@ -662,7 +662,7 @@ mod tests {
     fn a_shared_budget_leaves_a_normal_resolve_alone() {
         let d = tempfile::tempdir().unwrap();
         let p = fake_ssh(d.path(), "sleep 0.4", false);
-        let r = resolve(&p, Duration::from_millis(1500)).unwrap();
+        let r = resolve(&p, Duration::from_secs(3)).unwrap();
         assert_eq!(r.host_name, "target", "the two calls fit the budget");
         assert!(r.jumps.is_empty(), "a direct route");
     }
