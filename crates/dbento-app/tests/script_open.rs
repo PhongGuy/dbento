@@ -41,10 +41,11 @@ fn a_recent_database_file_is_a_target(cx: &mut TestAppContext) {
         "SELECT 1;\n-- two\n".to_owned(),
     );
     assert_eq!(active_binding(cx, &l.shell), Some(want));
-    let ran = l.shell.read_with(cx, |s, cx| {
-        s.tab().unwrap().read(cx).model().read(cx).results().len()
+    let running = l.shell.read_with(cx, |s, cx| {
+        let model = s.tab().unwrap().read(cx).model().read(cx);
+        (model.running(), model.results().len())
     });
-    assert_eq!(ran, 0, "a script never runs on open");
+    assert_eq!(running, (false, 0), "a script never runs on open");
 }
 
 #[gpui_kit::test]

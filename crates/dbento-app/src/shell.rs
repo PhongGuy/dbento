@@ -13,13 +13,13 @@ use std::time::Duration;
 use dbento_core::{
     ApprovalError, ApprovalRequest, ApprovalStore, Browse, Color, ConnectionSpec, Decision, Edit,
     EditError, EditPlan, Engine, FileKind, FileOpenError, FolderPath, GrantState, HostKey,
-    LogoutError, ObjectKey, ObjectRef, OpenError, RelationKind, RelationRef, RenameMatch,
-    SavedQuery, Secret, SecretError, SecretKey, ServerUrl, SessionOptions, Sort, SyncState,
-    WatchEvent, Workspace, WorkspaceItem, WorkspaceWatcher, WriteError, connect, display_key,
-    file_session_dir, file_workspace, migrate_legacy_passwords, move_secret, plan_edit,
-    probe_writable, read_text_file, resolve_key_passphrase, resolve_secret, secret_env_var,
-    secret_renames, seen_text, seen_workspace, sniff, suggested_file_name, team_logout,
-    tls_key_is_encrypted, trust_host_key, write_text_atomic,
+    LogoutError, ObjectKey, ObjectRef, OpenError, QueryLanguage, RelationKind, RelationRef,
+    RenameMatch, SavedQuery, Secret, SecretError, SecretKey, ServerUrl, SessionOptions, Sort,
+    SyncState, WatchEvent, Workspace, WorkspaceItem, WorkspaceWatcher, WriteError, connect,
+    display_key, file_session_dir, file_workspace, migrate_legacy_passwords, move_secret,
+    plan_edit, probe_writable, read_text_file, resolve_key_passphrase, resolve_secret,
+    secret_env_var, secret_renames, seen_text, seen_workspace, sniff, suggested_file_name,
+    team_logout, tls_key_is_encrypted, trust_host_key, write_text_atomic,
 };
 use futures_util::FutureExt as _;
 use futures_util::future::{BoxFuture, Either, Shared, join, join_all, select};
@@ -442,6 +442,41 @@ pub fn reopened_read_only(file_name: &str, why: &str) -> String {
 
 /// How many of a script's first lines the target picker previews.
 const SCRIPT_PREVIEW_LINES: usize = 6;
+
+/// The notice when the connection picked for a script left its workspace before the pick.
+pub fn script_target_gone(conn: &str) -> String {
+    format!("{conn} is no longer in the workspace, so the script was not opened")
+}
+
+// Where a picked script opens: a database file, or a connection of a workspace folder.
+#[derive(Clone)]
+enum ScriptTarget {
+    File(PathBuf),
+    Connection { workspace: PathBuf, conn: String },
+}
+
+// Each of `folders` that opens as a workspace, with its SQL connections' names; a folder
+// that fails to open or has none is left out. Reads the disk, so it runs off the UI thread.
+fn sql_connections_of(folders: Vec<PathBuf>) -> Vec<(PathBuf, Vec<String>)> {
+    (folders.into_iter())
+        .filter_map(|dir| {
+            let ws = Workspace::open(&dir).ok()?;
+            let conns: Vec<String> = (ws.connections().iter())
+                .filter(|c| c.engine().capabilities().language == QueryLanguage::Sql)
+                .map(|c| c.name().to_owned())
+                .collect();
+            (!conns.is_empty()).then_some((dir, conns))
+        })
+        .collect()
+}
+
+// `script`'s path relative to workspace folder `dir` when it lies under its `queries/`,
+// both compared canonical; None otherwise.
+fn saved_query_rel(dir: &Path, script: &Path) -> Option<PathBuf> {
+    let dir = std::fs::canonicalize(dir).ok()?;
+    let rel = script.strip_prefix(dir).ok()?;
+    rel.starts_with("queries").then(|| rel.to_path_buf())
+}
 
 /// The welcome error when the target picker for script `name` is cancelled.
 pub fn not_opened(name: &str) -> String {
@@ -3308,9 +3343,9 @@ impl Shell {
         Ok(())
     }
 
-    // Reads the script at `script`, then asks which database file it opens on: a recent one,
-    // or one chosen in a files-only dialog. A read error is the welcome error; a cancelled
-    // pick, the dialog's included, says so only when `announce_cancel`.
+    // Reads the script at `script`, then asks where it opens: a recent workspace's connection,
+    // a recent database file, or one chosen in a files-only dialog. A read error is the welcome
+    // error; a cancelled pick, the dialog's included, says so only when `announce_cancel`.
     fn open_script(
         &mut self,
         script: PathBuf,
@@ -3327,32 +3362,53 @@ impl Shell {
             Err(e) => return self.open_database_failed(&e.to_string(), window, cx),
         };
         let name = display_name(&script);
+        let folders = self.saved.recent_workspaces.clone();
         let files: Vec<PathBuf> = (self.saved.recent_files.iter())
             .map(|f| f.path.clone())
             .filter(|p| p.is_file())
             .collect();
-        // An empty group would be a heading over nothing, so it is left out.
-        let groups = (!files.is_empty())
-            .then(|| PickGroup {
-                heading: "Recent files".into(),
-                rows: files
-                    .iter()
-                    .map(|p| p.display().to_string().into())
-                    .collect(),
-            })
-            .into_iter()
-            .collect();
-        let preview = text.lines().take(SCRIPT_PREVIEW_LINES).collect::<Vec<_>>();
-        let spec = TargetAsk {
-            title: format!("Open {name} on").into(),
-            preview: Some(preview.join("\n").into()),
-            groups,
-            choose: "Choose database file…".into(),
-        };
-        let picked = pick_target(spec, window, cx);
         cx.spawn_in(window, async move |this, cx| {
-            let db = match picked.recv().await {
-                Ok(Picked::Row(ix)) => files.get(ix).cloned(),
+            // Each workspace is read off the UI thread; one that fails to open or offers no
+            // SQL connection is left out.
+            let workspaces = cx
+                .background_spawn(async move { sql_connections_of(folders) })
+                .await;
+            let mut groups = Vec::new();
+            let mut targets = Vec::new();
+            for (dir, conns) in workspaces {
+                groups.push(PickGroup {
+                    heading: dir.display().to_string().into(),
+                    rows: conns.iter().map(|c| c.clone().into()).collect(),
+                });
+                let rows = conns.into_iter().map(|conn| ScriptTarget::Connection {
+                    workspace: dir.clone(),
+                    conn,
+                });
+                targets.extend(rows);
+            }
+            // An empty group would be a heading over nothing, so it is left out.
+            if !files.is_empty() {
+                groups.push(PickGroup {
+                    heading: "Recent files".into(),
+                    rows: (files.iter())
+                        .map(|p| p.display().to_string().into())
+                        .collect(),
+                });
+                targets.extend(files.into_iter().map(ScriptTarget::File));
+            }
+            let preview = text.lines().take(SCRIPT_PREVIEW_LINES).collect::<Vec<_>>();
+            let spec = TargetAsk {
+                title: format!("Open {name} on").into(),
+                preview: Some(preview.join("\n").into()),
+                groups,
+                choose: "Choose database file…".into(),
+            };
+            let Ok(picked) = this.update_in(cx, |_, window, cx| pick_target(spec, window, cx))
+            else {
+                return;
+            };
+            let target = match picked.recv().await {
+                Ok(Picked::Row(ix)) => targets.get(ix).cloned(),
                 Ok(Picked::Choose) => {
                     let Ok(reply) = this.update(cx, |_, cx| {
                         cx.prompt_for_paths(PathPromptOptions {
@@ -3365,14 +3421,17 @@ impl Shell {
                         return;
                     };
                     match reply.await {
-                        Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                        Ok(Ok(Some(paths))) => paths.into_iter().next().map(ScriptTarget::File),
                         Ok(Ok(None) | Err(_)) | Err(_) => None,
                     }
                 }
                 Err(_) => None,
             };
-            let _ = this.update_in(cx, |shell, window, cx| match db {
-                Some(db) => shell.open_script_on(db, script, text, window, cx),
+            let _ = this.update_in(cx, |shell, window, cx| match target {
+                Some(ScriptTarget::File(db)) => shell.open_script_on(db, script, text, window, cx),
+                Some(ScriptTarget::Connection { workspace, conn }) => {
+                    shell.open_script_in(workspace, &conn, script, text, window, cx);
+                }
                 None if announce_cancel => {
                     shell.error = Some(crate::labels::sentence(&not_opened(&name)));
                     cx.notify();
@@ -3381,6 +3440,29 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    // Opens workspace `dir` and the script in a tab on its connection `conn`; a connection
+    // gone from the workspace since the picker showed it is a warning and opens no tab.
+    fn open_script_in(
+        &mut self,
+        dir: PathBuf,
+        conn: &str,
+        script: PathBuf,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_workspace(dir, window, cx);
+        let Some(ws) = self.workspace.as_ref() else {
+            return;
+        };
+        if !ws.connections().iter().any(|c| c.name() == conn) {
+            let text = script_target_gone(conn);
+            let kind = ui::NoticeKind::Warning;
+            return ui::notice(window, cx, ui::Notice { text, kind });
+        }
+        self.bind_script(conn, script, text, window, cx);
     }
 
     // The welcome view with error `e`, as a database file that fails to open leaves it.
@@ -3410,8 +3492,9 @@ impl Shell {
         self.bind_script(&conn, script, text, window, cx);
     }
 
-    // Opens `text`, read from the outside script `script`, in a new tab on `conn`, bound to
-    // the script and not run. Nothing opens while the window closes.
+    // Shows the outside script `script` on `conn`: a tab already bound to it is activated,
+    // else a new tab gets `text`, read from it, and is not run. A script under a workspace
+    // folder's `queries/` binds as that saved query. Nothing opens while the window closes.
     fn bind_script(
         &mut self,
         conn: &str,
@@ -3420,12 +3503,27 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let rel = (self.file.is_none())
+            .then(|| self.workspace.as_ref().map(|ws| ws.dir().to_path_buf()))
+            .flatten()
+            .and_then(|dir| saved_query_rel(&dir, &script));
+        let open = self.tabs.iter().position(|t| {
+            let t = t.read(cx);
+            t.outside_file() == Some(script.as_path())
+                || (rel.is_some() && t.file() == rel.as_deref())
+        });
+        if let Some(ix) = open {
+            return self.activate(ix, window, cx);
+        }
         let Some(tab) = self.open_unnumbered(conn, window, cx) else {
             return;
         };
         tab.update(cx, |t, cx| {
             t.set_sql(&text, window, cx);
-            t.set_outside_file(script, Some(text.clone()), cx);
+            match rel {
+                Some(rel) => t.set_file(rel, text.clone(), cx),
+                None => t.set_outside_file(script, Some(text.clone()), cx),
+            }
         });
         self.save_session(cx);
     }
