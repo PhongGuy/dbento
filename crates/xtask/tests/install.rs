@@ -70,6 +70,7 @@ fn install_writes_the_desktop_entry_and_icons_and_uninstall_removes_them() {
         "StartupWMClass=dbento-app",
         "Type=Application",
         "Categories=Development;Database;",
+        "MimeType=application/vnd.sqlite3;application/x-sqlite3;application/sql;",
         "Terminal=false",
     ] {
         assert!(entry.lines().any(|l| l == line), "{line} missing:\n{entry}");

@@ -112,7 +112,8 @@ fn the_desktop_template_names_the_window_class() {
     let lines: Vec<&str> = text.lines().collect();
     for want in [
         "[Desktop Entry]",
-        "Exec={{exec}} {{exec_arg}}",
+        "Exec={{exec}} %f",
+        "MimeType=application/vnd.sqlite3;application/x-sqlite3;application/sql;",
         "Icon={{icon}}",
         "Name={{name}}",
         "StartupWMClass=dbento-app",
@@ -123,6 +124,9 @@ fn the_desktop_template_names_the_window_class() {
             "{want} missing from {}",
             path.display()
         );
+    }
+    for slot in ["exec_arg", "mime_type"] {
+        assert!(!text.contains(slot), "{slot} is no longer a template slot");
     }
 }
 
