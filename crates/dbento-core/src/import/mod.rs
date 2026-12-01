@@ -13,7 +13,7 @@ mod tls;
 
 pub use model::{
     ConnectionDraft, ImportSet, ImportedConnection, ImportedQuery, ItemKind, SecretSetting,
-    SkipReason, Skipped, SourceTls, SshGap, Warning, WarningKind,
+    SkipReason, Skipped, SourceTls, SshGap, SshView, Warning, WarningKind,
 };
 pub use plan::{Action, Applied, ApplyError, ImportPlan, Imported, OnConflict, PlanError, plan};
 pub use store::{

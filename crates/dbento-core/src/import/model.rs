@@ -1,6 +1,6 @@
 //! The importer-neutral model: what a reader found, before it is planned against a workspace.
 
-use crate::{Color, Engine, FolderPath, TlsMode};
+use crate::{Color, Engine, FolderPath, JumpSpec, SshAuth, TlsMode};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -114,6 +114,7 @@ pub(crate) struct PgDraft {
     pub(crate) tls_cert: Option<String>,
     pub(crate) tls_key: Option<String>,
     pub(crate) settings: BTreeMap<String, String>,
+    pub(crate) ssh: Option<SshDraft>,
 }
 
 /// The MySQL fields of a draft; MySQL has no session settings and may name no database.
@@ -128,6 +129,76 @@ pub(crate) struct MysqlDraft {
     pub(crate) tls_ca: Option<String>,
     pub(crate) tls_cert: Option<String>,
     pub(crate) tls_key: Option<String>,
+    pub(crate) ssh: Option<SshDraft>,
+}
+
+/// The SSH tunnel of a Postgres or MySQL draft, as the source gave it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SshDraft {
+    pub(crate) host: String,
+    pub(crate) port: Option<u16>,
+    pub(crate) user: Option<String>,
+    pub(crate) auth: Option<SshAuth>,
+    pub(crate) identity_file: Option<String>,
+    /// Outermost first; None writes no `jump` key and leaves the route to `~/.ssh/config`.
+    pub(crate) jump: Option<Vec<JumpSpec>>,
+}
+
+/// A borrowed, read-only view of a draft's SSH tunnel.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy)]
+pub struct SshView<'a> {
+    ssh: &'a SshDraft,
+}
+
+impl<'a> SshView<'a> {
+    /// The SSH host or `~/.ssh/config` alias.
+    pub fn host(&self) -> &'a str {
+        &self.ssh.host
+    }
+
+    /// The SSH port, if the source gave one.
+    pub fn port(&self) -> Option<u16> {
+        self.ssh.port
+    }
+
+    /// The SSH user, if the source gave one.
+    pub fn user(&self) -> Option<&'a str> {
+        self.ssh.user.as_deref()
+    }
+
+    /// How the tunnel signs in, if known.
+    pub fn auth(&self) -> Option<SshAuth> {
+        self.ssh.auth
+    }
+
+    /// The private key path as the source wrote it.
+    pub fn identity_file(&self) -> Option<&'a str> {
+        self.ssh.identity_file.as_deref()
+    }
+
+    /// The jump hosts, outermost first; None leaves the route to `~/.ssh/config`.
+    pub fn jump(&self) -> Option<&'a [JumpSpec]> {
+        self.ssh.jump.as_deref()
+    }
+}
+
+// Restates the workspace's ssh-host rule: nothing ssh could read as an option, user or port.
+#[cfg_attr(not(test), expect(dead_code))] // used once a reader attaches a tunnel
+fn valid_ssh_host(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('-')
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+}
+
+// Restates the jump grammar's user rule, so a user never reaches ssh as an option.
+#[cfg_attr(not(test), expect(dead_code))] // used once a reader attaches a tunnel
+fn valid_ssh_user(user: &str) -> bool {
+    !user.is_empty()
+        && !user.starts_with('-')
+        && !user.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +262,57 @@ impl ConnectionDraft {
     pub(crate) fn with_folder(mut self, folder: Option<FolderPath>) -> Self {
         self.folder = folder;
         self
+    }
+
+    /// Attaches an SSH tunnel: the one place a source tunnel is checked against what Dbento can
+    /// write. An identity file under agent or password auth is dropped with a warning.
+    #[cfg_attr(not(test), expect(dead_code))] // used once a reader attaches a tunnel
+    pub(crate) fn with_ssh(
+        mut self,
+        mut ssh: SshDraft,
+    ) -> Result<(ConnectionDraft, Vec<WarningKind>), SkipReason> {
+        let slot = match &mut self.kind {
+            DraftKind::Sqlite { .. } => return Err(SkipReason::SshTunnel(SshGap::Engine)),
+            DraftKind::Postgres(pg) if pg.host.starts_with('/') => {
+                return Err(SkipReason::UnixSocket);
+            }
+            DraftKind::Postgres(pg) => &mut pg.ssh,
+            DraftKind::Mysql(my) => &mut my.ssh,
+        };
+        let user_ok = ssh.user.as_deref().is_none_or(valid_ssh_user);
+        if !valid_ssh_host(&ssh.host) || !user_ok {
+            return Err(SkipReason::SshTunnel(SshGap::BadHost));
+        }
+        if ssh
+            .jump
+            .as_ref()
+            .is_some_and(|hops| hops.len() > crate::MAX_JUMPS)
+        {
+            return Err(SkipReason::SshTunnel(SshGap::TooManyJumps));
+        }
+        // The workspace refuses port 0, so a source's "unset" 0 becomes no port.
+        if ssh.port == Some(0) {
+            ssh.port = None;
+        }
+        let mut warnings = Vec::new();
+        if ssh.identity_file.is_some()
+            && matches!(ssh.auth, Some(SshAuth::Agent | SshAuth::Password))
+        {
+            ssh.identity_file = None;
+            warnings.push(WarningKind::DroppedParameter("ssh.identity_file".into()));
+        }
+        *slot = Some(ssh);
+        Ok((self, warnings))
+    }
+
+    /// The SSH tunnel the connection goes through, if any.
+    pub fn ssh(&self) -> Option<SshView<'_>> {
+        let ssh = match &self.kind {
+            DraftKind::Postgres(pg) => pg.ssh.as_ref(),
+            DraftKind::Mysql(my) => my.ssh.as_ref(),
+            DraftKind::Sqlite { .. } => None,
+        };
+        ssh.map(|ssh| SshView { ssh })
     }
 
     fn pg(&self) -> Option<&PgDraft> {

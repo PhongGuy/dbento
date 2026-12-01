@@ -238,6 +238,7 @@ fn my_fields(port: Option<u16>, database: Option<&str>) -> MysqlDraft {
         tls_ca: None,
         tls_cert: None,
         tls_key: None,
+        ssh: None,
     }
 }
 

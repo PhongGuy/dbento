@@ -180,6 +180,7 @@ pub(crate) fn build(input: PgInput) -> Result<(PgDraft, Vec<WarningKind>), SkipR
         tls_cert: tls.cert,
         tls_key: tls.key,
         settings,
+        ssh: None,
     };
     Ok((pg, warnings))
 }

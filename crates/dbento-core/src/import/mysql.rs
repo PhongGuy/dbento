@@ -230,6 +230,7 @@ pub(crate) fn build(input: MysqlInput) -> Result<(MysqlDraft, Vec<WarningKind>),
         tls_ca: tls.ca,
         tls_cert: tls.cert,
         tls_key: tls.key,
+        ssh: None,
     };
     Ok((my, warnings))
 }
