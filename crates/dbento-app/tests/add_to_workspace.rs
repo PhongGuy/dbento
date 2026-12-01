@@ -63,6 +63,22 @@ fn a_file_inside_the_workspace_is_added_by_a_relative_path(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+fn a_nested_file_is_written_with_forward_slashes(cx: &mut TestAppContext) {
+    let (_w, ws) = workspace("");
+    let file = sqlite(&ws.join("sub").join("dir").join("x.sqlite"));
+    let o = opened(cx, &ws, &file, false);
+    add_to_first(cx, &o);
+    wait_real(cx, "the question", |cx| present(cx, o.win, "added-stay"));
+    let text = toml(&ws);
+    assert!(text.contains("path = \"sub/dir/x.sqlite\""), "{text}");
+    let w = Workspace::open(&ws).unwrap();
+    assert_eq!(
+        w.declared("x").and_then(|c| c.file_path()),
+        Some(file.as_path())
+    );
+}
+
+#[gpui_kit::test]
 fn a_file_outside_is_added_by_its_absolute_path_and_keeps_its_unlock(cx: &mut TestAppContext) {
     let (_w, ws) = workspace("");
     let d = tempfile::tempdir().unwrap();

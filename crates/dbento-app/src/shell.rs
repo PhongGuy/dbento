@@ -453,6 +453,19 @@ pub fn already_in(workspace: &Path, name: &str) -> String {
     format!("Already in {} as {name}", workspace.display())
 }
 
+// `file` as dbento.toml records it for workspace folder `dir`: under `dir`, relative with `/`
+// between components so the shared file reads the same on every platform; else absolute, as
+// is, since a Windows verbatim path does not accept `/`.
+fn toml_path(dir: &Path, file: &Path) -> String {
+    match file.strip_prefix(dir) {
+        Ok(rel) => (rel.components())
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+        Err(_) => file.to_string_lossy().into_owned(),
+    }
+}
+
 // `base`, or the first of `base-2`, `base-3`… that `ws` does not declare.
 fn free_name(ws: &Workspace, base: &str) -> String {
     let numbered = (2..).map(|n| format!("{base}-{n}"));
@@ -4966,8 +4979,7 @@ impl Shell {
             return ui::notice(window, cx, ui::Notice { text, kind });
         }
         let mut spec = ConnectionSpec::new(conn.engine());
-        let path = file.path.strip_prefix(w.dir()).unwrap_or(&file.path);
-        spec.path = Some(path.to_string_lossy().into_owned());
+        spec.path = Some(toml_path(w.dir(), &file.path));
         spec.read_only = Some(!file.writable);
         let name = free_name(&w, conn.name());
         let edit = Edit::PutConnection {
