@@ -101,6 +101,7 @@ use crate::ssh::{SshContext, TypedHop, apply_follow, jump_logins, ssh_follow};
 use crate::staged::discard_title;
 use crate::status_bar::{STATUS_HEIGHT, status_bar};
 use crate::tab_model::{Closing, SWITCH_WHILE_RUNNING, SwitchBlocked, TabModel};
+use crate::target_pick::{PickGroup, Picked, TargetAsk, pick_target};
 use crate::team::{self, TeamEvent, TeamSession, TeamView};
 use crate::team_dialog::{TeamDialog, TeamDialogEvent, TeamDialogMode, TeamField};
 use crate::team_view;
@@ -437,6 +438,14 @@ pub struct OpenFile {
 /// The notice when a file remembered writable opens read-only this time, and `why`.
 pub fn reopened_read_only(file_name: &str, why: &str) -> String {
     format!("{file_name} opened read-only: {why}")
+}
+
+/// How many of a script's first lines the target picker previews.
+const SCRIPT_PREVIEW_LINES: usize = 6;
+
+/// The welcome error when the target picker for script `name` is cancelled.
+pub fn not_opened(name: &str) -> String {
+    format!("{name} was not opened: no target picked")
 }
 
 /// The root view of the main window.
@@ -3201,16 +3210,44 @@ impl Shell {
     /// Opens the database file at `path` as a one-connection session of its own, read-only
     /// unless an earlier unlock is remembered and still holds, and lists it as a recent file.
     /// On failure the welcome view shows the error and any open workspace is closed.
+    /// A `.sql` script instead asks for its target first, and a cancelled pick says so.
     pub fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_file_as(path, true, window, cx);
+    }
+
+    // `open_file`, where `announce_cancel` says whether a script's cancelled pick shows
+    // the welcome error; anything else goes the database way, which reports its errors.
+    fn open_file_as(
+        &mut self,
+        path: PathBuf,
+        announce_cancel: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match resolve_file(&path) {
+            Ok((canonical, FileKind::Script)) => {
+                self.open_script(canonical, announce_cancel, window, cx);
+            }
+            _ => self.open_database(path, window, cx),
+        }
+    }
+
+    // Opens the database file at `path` in place of whatever is open; a script is refused.
+    fn open_database(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.shut_workspace(window, cx);
         if let Err(e) = self.try_open_file(&path, window, cx) {
-            self.clear_workspace();
-            eprintln!("dbento: {e}");
-            self.error = Some(crate::labels::sentence(&e));
+            self.fail_open(&e);
         }
         self.refresh_recents();
         self.show_approvals(cx);
         cx.notify();
+    }
+
+    // Leaves the window on the welcome view showing why a file did not open.
+    fn fail_open(&mut self, e: &str) {
+        self.clear_workspace();
+        eprintln!("dbento: {e}");
+        self.error = Some(crate::labels::sentence(e));
     }
 
     fn try_open_file(
@@ -3219,25 +3256,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let canonical = std::fs::canonicalize(path).map_err(|e| {
-            let error = if e.kind() == std::io::ErrorKind::NotFound {
-                FileOpenError::NotFound {
-                    path: path.to_owned(),
-                }
-            } else {
-                FileOpenError::Io {
-                    path: path.to_owned(),
-                    message: e.to_string(),
-                }
-            };
-            error.to_string()
-        })?;
-        let kind = sniff(&canonical).map_err(|e| e.to_string())?;
+        let (canonical, kind) = resolve_file(path)?;
         if kind == FileKind::Script {
-            return Err(format!(
-                "{}: opening .sql scripts is not available yet",
-                path.display()
-            ));
+            return Err(format!("{}: not a database file", path.display()));
         }
         // A remembered unlock is probed again, since the file may have been write-protected
         // since; a failed probe opens read-only this time but keeps the unlock remembered.
@@ -3285,6 +3306,128 @@ impl Shell {
             ui::notice(window, cx, ui::Notice { text, kind });
         }
         Ok(())
+    }
+
+    // Reads the script at `script`, then asks which database file it opens on: a recent one,
+    // or one chosen in a files-only dialog. A read error is the welcome error; a cancelled
+    // pick, the dialog's included, says so only when `announce_cancel`.
+    fn open_script(
+        &mut self,
+        script: PathBuf,
+        announce_cancel: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = match read_text_file(&script) {
+            Ok(Some(text)) => text,
+            Ok(None) => {
+                let gone = FileOpenError::NotFound { path: script };
+                return self.open_database_failed(&gone.to_string(), window, cx);
+            }
+            Err(e) => return self.open_database_failed(&e.to_string(), window, cx),
+        };
+        let name = display_name(&script);
+        let files: Vec<PathBuf> = (self.saved.recent_files.iter())
+            .map(|f| f.path.clone())
+            .filter(|p| p.is_file())
+            .collect();
+        // An empty group would be a heading over nothing, so it is left out.
+        let groups = (!files.is_empty())
+            .then(|| PickGroup {
+                heading: "Recent files".into(),
+                rows: files
+                    .iter()
+                    .map(|p| p.display().to_string().into())
+                    .collect(),
+            })
+            .into_iter()
+            .collect();
+        let preview = text.lines().take(SCRIPT_PREVIEW_LINES).collect::<Vec<_>>();
+        let spec = TargetAsk {
+            title: format!("Open {name} on").into(),
+            preview: Some(preview.join("\n").into()),
+            groups,
+            choose: "Choose database file…".into(),
+        };
+        let picked = pick_target(spec, window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let db = match picked.recv().await {
+                Ok(Picked::Row(ix)) => files.get(ix).cloned(),
+                Ok(Picked::Choose) => {
+                    let Ok(reply) = this.update(cx, |_, cx| {
+                        cx.prompt_for_paths(PathPromptOptions {
+                            files: true,
+                            directories: false,
+                            multiple: false,
+                            prompt: Some("Choose database file".into()),
+                        })
+                    }) else {
+                        return;
+                    };
+                    match reply.await {
+                        Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                        Ok(Ok(None) | Err(_)) | Err(_) => None,
+                    }
+                }
+                Err(_) => None,
+            };
+            let _ = this.update_in(cx, |shell, window, cx| match db {
+                Some(db) => shell.open_script_on(db, script, text, window, cx),
+                None if announce_cancel => {
+                    shell.error = Some(crate::labels::sentence(&not_opened(&name)));
+                    cx.notify();
+                }
+                None => {}
+            });
+        })
+        .detach();
+    }
+
+    // The welcome view with error `e`, as a database file that fails to open leaves it.
+    fn open_database_failed(&mut self, e: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.shut_workspace(window, cx);
+        self.fail_open(e);
+        self.refresh_recents();
+        self.show_approvals(cx);
+        cx.notify();
+    }
+
+    // Opens database file `db` and, once its session stands, the script in a tab on it.
+    fn open_script_on(
+        &mut self,
+        db: PathBuf,
+        script: PathBuf,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_database(db, window, cx);
+        let ws = self.file.as_ref().and(self.workspace.as_ref());
+        let Some(conn) = ws.and_then(|ws| ws.connections().first().map(|c| c.name().to_owned()))
+        else {
+            return;
+        };
+        self.bind_script(&conn, script, text, window, cx);
+    }
+
+    // Opens `text`, read from the outside script `script`, in a new tab on `conn`, bound to
+    // the script and not run. Nothing opens while the window closes.
+    fn bind_script(
+        &mut self,
+        conn: &str,
+        script: PathBuf,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.open_unnumbered(conn, window, cx) else {
+            return;
+        };
+        tab.update(cx, |t, cx| {
+            t.set_sql(&text, window, cx);
+            t.set_outside_file(script, Some(text.clone()), cx);
+        });
+        self.save_session(cx);
     }
 
     /// Installs an opened workspace as the window's: its sidebar and history dock, then its
@@ -5882,7 +6025,7 @@ impl Shell {
         .detach();
     }
 
-    // Asks for one database file and opens it; cancelling the prompt changes nothing.
+    // Asks for one database file or script and opens it; cancelling either prompt changes nothing.
     fn prompt_open_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let reply = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -5897,7 +6040,9 @@ impl Shell {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            let _ = this.update_in(cx, |shell, window, cx| shell.open_file(path, window, cx));
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.open_file_as(path, false, window, cx)
+            });
         })
         .detach();
     }
@@ -7539,6 +7684,25 @@ fn tab_menu(menu: PopupMenu, weak: &WeakEntity<Shell>, cx: &mut App) -> PopupMen
             )
             .on_click(act(Shell::save_tab)),
         )
+}
+
+// The real path of `path` and what it holds, or why it cannot be opened.
+fn resolve_file(path: &Path) -> Result<(PathBuf, FileKind), String> {
+    let canonical = std::fs::canonicalize(path).map_err(|e| {
+        let error = if e.kind() == std::io::ErrorKind::NotFound {
+            FileOpenError::NotFound {
+                path: path.to_owned(),
+            }
+        } else {
+            FileOpenError::Io {
+                path: path.to_owned(),
+                message: e.to_string(),
+            }
+        };
+        error.to_string()
+    })?;
+    let kind = sniff(&canonical).map_err(|e| e.to_string())?;
+    Ok((canonical, kind))
 }
 
 // A file's name as notices show it.

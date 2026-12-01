@@ -125,19 +125,6 @@ fn a_file_that_is_no_database_is_refused_in_the_welcome_view(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
-fn a_sql_script_waits_for_a_later_version(cx: &mut TestAppContext) {
-    let d = tempfile::tempdir().unwrap();
-    let p = d.path().join("q.sql");
-    std::fs::write(&p, "SELECT 1").unwrap();
-    let o = file_opened(cx, &p);
-    let error = label_of(cx, o.win, "welcome-error").expect("the error shows");
-    assert!(
-        error.contains("opening .sql scripts is not available yet"),
-        "{error}"
-    );
-}
-
-#[gpui_kit::test]
 fn a_file_remembered_writable_reopens_writable(cx: &mut TestAppContext) {
     let d = tempfile::tempdir().unwrap();
     let p = sqlite(d.path(), "app.sqlite");

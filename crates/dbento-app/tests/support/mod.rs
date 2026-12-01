@@ -1072,3 +1072,83 @@ pub fn restored_outside(
         shell,
     }
 }
+
+/// Writes a state file into `dir` with these recent workspaces and files (newest first) and sessions.
+pub fn seed_state(
+    dir: &Path,
+    workspaces: &[&Path],
+    files: &[dbento_app::app::RecentFile],
+    sessions: &[dbento_app::app::WorkspaceSession],
+) {
+    let paths = AppPaths::in_dir(dir);
+    let mut s = dbento_app::app::SavedState::default();
+    for w in workspaces.iter().rev() {
+        s.remember_workspace(w);
+    }
+    for f in files.iter().rev() {
+        s.remember_file(f.clone(), &paths.files);
+    }
+    for x in sessions {
+        s.put_session(x.clone());
+    }
+    dbento_app::persist::save_json(&paths.state, &s).unwrap();
+}
+/// The app started on `target` over a state folder seeded by [`seed_state`].
+pub struct ScriptLaunch {
+    pub files: tempfile::TempDir,
+    pub win: AnyWindowHandle,
+    pub shell: gpui_kit::Entity<dbento_app::shell::Shell>,
+}
+pub fn script_launch(
+    cx: &mut TestAppContext,
+    target: Option<Target>,
+    workspaces: &[&Path],
+    recent: &[dbento_app::app::RecentFile],
+    sessions: &[dbento_app::app::WorkspaceSession],
+) -> ScriptLaunch {
+    init(cx);
+    init_tokio(cx);
+    let files = tempfile::tempdir().unwrap();
+    seed_state(files.path(), workspaces, recent, sessions);
+    let (win, shell) = cx
+        .update(|cx| dbento_app::app::start(services(files.path()), target, cx))
+        .unwrap();
+    ScriptLaunch { files, win, shell }
+}
+/// Writes `text` to `dir/name`, creating `dir`, and returns the file's canonical path.
+pub fn script_file(dir: &Path, name: &str, text: &[u8]) -> std::path::PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join(name), text).unwrap();
+    std::fs::canonicalize(dir.join(name)).unwrap()
+}
+/// A SQLite database `app.sqlite` in `dir` holding table `t`, by its canonical path.
+pub fn app_sqlite(dir: &Path) -> std::path::PathBuf {
+    let p = dir.join("app.sqlite");
+    rusqlite::Connection::open(&p)
+        .unwrap()
+        .execute_batch("CREATE TABLE t(a)")
+        .unwrap();
+    std::fs::canonicalize(&p).unwrap()
+}
+pub fn wait_picker(cx: &mut TestAppContext, win: AnyWindowHandle) {
+    wait_real(cx, "the target picker", |cx| {
+        present(cx, win, "target-dialog")
+    });
+}
+/// The active tab's outside binding, saved-query binding, title and text.
+pub type Binding = (
+    Option<std::path::PathBuf>,
+    Option<std::path::PathBuf>,
+    String,
+    String,
+);
+pub fn active_binding(
+    cx: &mut TestAppContext,
+    shell: &gpui_kit::Entity<dbento_app::shell::Shell>,
+) -> Option<Binding> {
+    shell.read_with(cx, |s, cx| {
+        let t = s.tab()?.read(cx);
+        let path = |p: Option<&Path>| p.map(Path::to_path_buf);
+        Some((path(t.outside_file()), path(t.file()), t.title(), t.sql(cx)))
+    })
+}
