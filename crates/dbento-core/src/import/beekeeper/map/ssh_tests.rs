@@ -69,6 +69,7 @@ fn each_ssh_mode_maps_to_its_auth_and_a_keyfile_becomes_the_identity_file() {
         ..tunnelled("userpass")
     });
     assert_eq!(stale.draft.ssh().unwrap().identity_file(), None);
+    assert!(ssh_warnings(&stale).is_empty(), "{:?}", stale.warnings);
     let odd = mapped(&tunnelled("telepathy"));
     assert_eq!(
         (odd.draft.ssh().unwrap().auth(), ssh_warnings(&odd)),

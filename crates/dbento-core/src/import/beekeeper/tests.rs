@@ -220,6 +220,49 @@ fn an_undecryptable_password_leaves_only_that_connection_without_a_secret() {
 }
 
 #[test]
+fn an_undecryptable_ssh_password_warns_once_and_reaches_no_secret() {
+    let dir = folder(true);
+    for col in [
+        "sshHost varchar",
+        "sshUsername varchar",
+        "sshMode varchar",
+        "sshPassword varchar",
+        "sshBastionHost varchar",
+        "sshBastionMode varchar",
+        "sshBastionPassword varchar",
+    ] {
+        exec(
+            &dir,
+            &format!("ALTER TABLE saved_connection ADD COLUMN {col}"),
+            [],
+        );
+    }
+    exec(
+        &dir,
+        "INSERT INTO saved_connection (id, name, connectionType, host, username, sshEnabled,
+           sshHost, sshUsername, sshMode, sshPassword, sshBastionHost, sshBastionMode, sshBastionPassword)
+         VALUES (1, 'Tunnel', 'postgresql', 'db.example', 'clerk', 1,
+           'gate.example', 'ops', 'userpass', ?1, 'bastion.example', 'userpass', ?2)",
+        params![
+            encrypt("wrong key", br#""fake-ssh-pw""#, [1; 16]),
+            encrypt("wrong key", br#""fake-ssh-bastion""#, [2; 16])
+        ],
+    );
+    let r = read(&dir, &BeekeeperOptions::new());
+    assert_eq!(r.set().connections().len(), 1);
+    assert_eq!(
+        warnings(&r),
+        [("Tunnel".to_owned(), WarningKind::SecretUnreadable)]
+    );
+    let ssh = r.secrets().ssh("1").expect("the tunnel's secrets entry");
+    let (_, bastion) = &ssh.jumps()[0];
+    assert!(
+        ssh.password().is_none() && bastion.password().is_none() && bastion.uses_password(),
+        "{ssh:?}"
+    );
+}
+
+#[test]
 fn an_iam_connection_keeps_no_secret_and_an_empty_password_is_no_secret() {
     let dir = folder(true);
     exec(
