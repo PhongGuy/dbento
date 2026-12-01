@@ -107,13 +107,24 @@ host = "bastion"
 | `host` (required) | the SSH host or a `Host` alias of `~/.ssh/config` | refused |
 | `port` | the SSH port, 1-65535 | `Port` from `~/.ssh/config`, else 22 |
 | `user` | the SSH user | `User` from `~/.ssh/config`, else the local user |
-| `auth` | `"agent"`, `"key"` or `"password"`: only that way is tried | the agent, then key files, then a stored password |
+| `auth` | `"agent"`, `"key"` or `"password"`: only that way is tried | the agent, then key files, then a stored password, then keyboard-interactive |
 | `identity_file` | the private key; `~/` is the home folder, a relative path the workspace folder | `IdentityFile` from `~/.ssh/config`, else `~/.ssh/id_ed25519`, `id_ecdsa` and `id_rsa` |
 | `keepalive` | whether the tunnel sends keepalives (bool) | `true` |
 | `jump` | jump hosts, outermost first, each `[user@]host[:port]`, `ssh://[user@]host[:port]` or `[user@][v6]:port` | `ProxyJump` from `~/.ssh/config`; `[]` connects directly |
 
 The connection's own `host` and `port` are then resolved on the SSH host's side. Values written
 in `dbento.toml` win over `~/.ssh/config`. A derived child connection uses its parent's tunnel.
+
+Keyboard-interactive is also tried after a partial success, and on jump hosts. Its first round takes
+the stored SSH password unasked only when it is one hidden question containing "password", and
+not after a server that listed `password` refused that password in the same connect (an attempt
+sent while the methods were unknown does not count, so the password is filled in at most once).
+Every other question goes to a person: the app's prompt, or the terminal for `dbento` when stdin
+and stderr are both terminals. `auth = "password"` fills the password question but never asks a
+person. The MCP server never asks and refuses such a server. Each connect makes one attempt, each
+app session asks again (so a one-time-code server asks once per session; a time-based code may be
+reused within its window if the server allows it), and a session waiting for a handshake slot to
+the same SSH address while someone types can time out. Answers are never stored or logged.
 
 For MongoDB, the hosts in `uri` and the members a replica set reports are resolved on the SSH
 host's side, while the SRV and TXT records of a `mongodb+srv` uri are resolved on this machine.
