@@ -1,7 +1,11 @@
 //! Storing the secrets of imported connections in the keychain after `apply`.
 
 use super::plan::Imported;
-use crate::{JumpSpec, Secret, SecretSource, SecretStore, SshAuth, Workspace, secret_env_var};
+use crate::{
+    ConnectionConfig, JumpSpec, ResolvedSsh, Secret, SecretKey, SecretSource, SecretStore, SshAuth,
+    SshHome, Workspace, resolve_ssh, secret_env_var, ssh_key_passphrase_env_var,
+    ssh_password_env_var,
+};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
@@ -302,6 +306,188 @@ pub fn store_secrets(
         outcomes.push((i.name().to_owned(), outcome));
     }
     StoredSecrets { outcomes }
+}
+
+/// The outcome of every SSH secret slot of every imported tunnel, in import then slot order.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StoredSshSecrets {
+    outcomes: Vec<(String, SshSecretSlot, SecretOutcome)>,
+}
+
+impl StoredSshSecrets {
+    /// Each connection's final name with one slot and its outcome.
+    pub fn outcomes(&self) -> &[(String, SshSecretSlot, SecretOutcome)] {
+        &self.outcomes
+    }
+
+    /// Slots whose saved secret was stored.
+    pub fn stored(&self) -> Vec<(&str, &SshSecretSlot)> {
+        self.slots(|o| *o == SecretOutcome::Stored)
+    }
+
+    /// Slots a keychain entry or variable already supplies.
+    pub fn present(&self) -> Vec<(&str, &SshSecretSlot)> {
+        self.slots(|o| *o == SecretOutcome::Present)
+    }
+
+    /// Slots that still need a secret from the user: failed and missing, in order.
+    pub fn needs_secret(&self) -> Vec<(&str, &SshSecretSlot)> {
+        self.slots(|o| matches!(o, SecretOutcome::Failed(_) | SecretOutcome::Missing))
+    }
+
+    /// Slots that failed, with the error text.
+    pub fn failed(&self) -> Vec<(&str, &SshSecretSlot, &str)> {
+        self.outcomes
+            .iter()
+            .filter_map(|(n, slot, o)| match o {
+                SecretOutcome::Failed(e) => Some((n.as_str(), slot, e.as_str())),
+                SecretOutcome::Stored | SecretOutcome::Present | SecretOutcome::Missing => None,
+            })
+            .collect()
+    }
+
+    fn slots(&self, keep: impl Fn(&SecretOutcome) -> bool) -> Vec<(&str, &SshSecretSlot)> {
+        self.outcomes
+            .iter()
+            .filter(|(_, _, o)| keep(o))
+            .map(|(n, slot, _)| (n.as_str(), slot))
+            .collect()
+    }
+}
+
+/// Stores each imported tunnel's SSH secrets after `apply`, under the login `resolve_ssh`
+/// gives with `home`; never errors and never replaces a secret already supplied.
+///
+/// Without a home, or when the tunnel cannot be resolved, every slot fails: the login as
+/// written may not be the one dialled, so nothing is stored under it.
+pub fn store_ssh_secrets(
+    ws_dir: &Path,
+    imported: &[Imported],
+    secrets: &ImportSecrets,
+    home: Option<&SshHome>,
+    store: &dyn SecretStore,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> StoredSshSecrets {
+    let opened = Workspace::open(ws_dir);
+    let mut outcomes = Vec::new();
+    for i in imported {
+        let saved = secrets.ssh(i.source_id());
+        let name = i.name().to_owned();
+        let ws = match &opened {
+            Ok(ws) => ws,
+            Err(e) => {
+                // Without the workspace the auth is unknown, so only saved secrets are reported.
+                for slot in ssh_secret_slots(None, saved) {
+                    outcomes.push((name.clone(), slot, SecretOutcome::Failed(e.to_string())));
+                }
+                continue;
+            }
+        };
+        let Some(conn) = ws.declared(i.name()) else {
+            continue;
+        };
+        let Some(ssh) = conn.ssh() else {
+            continue;
+        };
+        let slots = ssh_secret_slots(ssh.auth(), saved);
+        if slots.is_empty() {
+            continue;
+        }
+        let resolved = match home {
+            Some(home) => resolve_ssh(conn, ws_dir, home).map_err(|e| e.to_string()),
+            None => Err("no home directory to resolve the ssh login from".to_owned()),
+        };
+        for slot in slots {
+            let outcome = match &resolved {
+                Ok(r) => store_ssh_slot(ws, conn, r, &slot, saved, store, env),
+                Err(e) => SecretOutcome::Failed(e.clone()),
+            };
+            outcomes.push((name.clone(), slot, outcome));
+        }
+    }
+    StoredSshSecrets { outcomes }
+}
+
+/// One slot: an entry or (tunnel slots only) a variable already there wins; else the saved
+/// value is stored. A failed read never leads to a write.
+fn store_ssh_slot(
+    ws: &Workspace,
+    conn: &ConnectionConfig,
+    resolved: &ResolvedSsh,
+    slot: &SshSecretSlot,
+    saved: Option<&ImportSshSecrets>,
+    store: &dyn SecretStore,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> SecretOutcome {
+    let name = conn.name();
+    let owner = conn.secret_owner();
+    let (key, variable, value): (Option<SecretKey>, Option<String>, Option<&Secret>) = match slot {
+        SshSecretSlot::Password => (
+            ws.ssh_password_target(name, &resolved.login()),
+            Some(ssh_password_env_var(owner)),
+            saved.and_then(|s| s.password.as_ref()),
+        ),
+        SshSecretSlot::KeyPassphrase => (
+            ws.ssh_key_passphrase_target(name),
+            Some(ssh_key_passphrase_env_var(owner)),
+            saved.and_then(|s| s.key_passphrase.as_ref()),
+        ),
+        SshSecretSlot::JumpPassword(hop) | SshSecretSlot::JumpKeyPassphrase(hop) => {
+            let Some(login) = resolved_hop_login(resolved, hop) else {
+                return SecretOutcome::Failed(format!(
+                    "jump host `{}` does not match exactly one resolved hop",
+                    hop.host()
+                ));
+            };
+            let js = saved
+                .and_then(|s| s.jumps.iter().find(|(h, _)| h == hop))
+                .map(|(_, js)| js);
+            if matches!(slot, SshSecretSlot::JumpPassword(_)) {
+                (
+                    ws.ssh_jump_password_target(name, &login),
+                    None,
+                    js.and_then(|j| j.password.as_ref()),
+                )
+            } else {
+                (
+                    ws.ssh_jump_key_passphrase_target(name, &login),
+                    None,
+                    js.and_then(|j| j.key_passphrase.as_ref()),
+                )
+            }
+        }
+    };
+    let Some(key) = key else {
+        return SecretOutcome::Failed(format!("`{name}` is not declared in dbento.toml"));
+    };
+    if variable.is_some_and(|v| env(&v).is_some()) {
+        return SecretOutcome::Present;
+    }
+    match store.get(&key) {
+        Ok(Some(_)) => SecretOutcome::Present,
+        Ok(None) => value.map_or(SecretOutcome::Missing, |s| match store.set(&key, s) {
+            Ok(()) => SecretOutcome::Stored,
+            Err(e) => SecretOutcome::Failed(e.to_string()),
+        }),
+        Err(e) => value.map_or(SecretOutcome::Missing, |_| {
+            SecretOutcome::Failed(e.to_string())
+        }),
+    }
+}
+
+/// The login of the one resolved hop whose alias is the written host and whose user and port
+/// equal the written ones where written; a `ProxyJump` hop ssh config prepends never matches.
+fn resolved_hop_login(resolved: &ResolvedSsh, hop: &JumpSpec) -> Option<String> {
+    let mut found = resolved.jumps.iter().filter(|h| {
+        h.alias == hop.host()
+            && hop.user().is_none_or(|u| u == h.user)
+            && hop.port().is_none_or(|p| p == h.port)
+    });
+    match (found.next(), found.next()) {
+        (Some(h), None) => Some(h.login()),
+        (Some(_), Some(_)) | (None, _) => None,
+    }
 }
 
 #[cfg(test)]

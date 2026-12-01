@@ -18,7 +18,7 @@ pub use model::{
 pub use plan::{Action, Applied, ApplyError, ImportPlan, Imported, OnConflict, PlanError, plan};
 pub use store::{
     ImportSecrets, ImportSshSecrets, JumpSecrets, SecretOutcome, SshSecretSlot, StoredSecrets,
-    ssh_secret_slots, store_secrets,
+    StoredSshSecrets, ssh_secret_slots, store_secrets, store_ssh_secrets,
 };
 
 pub mod beekeeper;
