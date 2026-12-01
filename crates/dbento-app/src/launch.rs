@@ -3,6 +3,15 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+/// What the window opens on, as an absolute path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// A workspace folder.
+    Workspace(PathBuf),
+    /// One database file, opened as a session of its own.
+    File(PathBuf),
+}
+
 /// What the command line asks the app to do.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Launch {
@@ -10,8 +19,8 @@ pub enum Launch {
     Help,
     /// Print the version and exit.
     Version,
-    /// Open the window, on an absolute workspace folder when one was given.
-    Open(Option<PathBuf>),
+    /// Open the window, on a workspace folder or a database file when one was given.
+    Open(Option<Target>),
 }
 
 /// A command line the app refuses.
@@ -19,13 +28,13 @@ pub enum Launch {
 pub enum LaunchError {
     /// A flag the app does not know.
     UnknownFlag(String),
-    /// More than one workspace folder.
+    /// More than one path.
     ExtraArgument(PathBuf),
-    /// The workspace folder does not exist.
+    /// The path does not exist.
     NotFound(PathBuf),
-    /// The workspace path is not a folder.
-    NotADirectory(PathBuf),
-    /// The workspace path cannot be made absolute.
+    /// The path is neither a regular file nor a folder, such as a device.
+    NotAFileOrFolder(PathBuf),
+    /// The path cannot be made absolute.
     Unresolvable(PathBuf, String),
 }
 
@@ -34,8 +43,8 @@ impl std::fmt::Display for LaunchError {
         match self {
             Self::UnknownFlag(flag) => write!(f, "unknown option {flag}"),
             Self::ExtraArgument(p) => write!(f, "unexpected argument {}", p.display()),
-            Self::NotFound(p) => write!(f, "workspace {} does not exist", p.display()),
-            Self::NotADirectory(p) => write!(f, "workspace {} is not a directory", p.display()),
+            Self::NotFound(p) => write!(f, "{} does not exist", p.display()),
+            Self::NotAFileOrFolder(p) => write!(f, "{} is not a file or folder", p.display()),
             Self::Unresolvable(p, e) => write!(f, "cannot resolve {}: {e}", p.display()),
         }
     }
@@ -45,18 +54,19 @@ impl std::error::Error for LaunchError {}
 
 /// The text `--help` prints, and an unusable command line repeats.
 pub const USAGE: &str = "\
-Usage: dbento-app [WORKSPACE]
+Usage: dbento-app [WORKSPACE | FILE]
 
-Opens the Dbento database client, on the workspace folder WORKSPACE when one is given.
+Opens the Dbento database client, on the workspace folder WORKSPACE or on the SQLite or
+DuckDB file FILE when one is given. A file opens read-only until it is unlocked.
 
 Options:
   -h, --help     Print this help
   -V, --version  Print the version";
 
 /// Reads the arguments after the program name. Help and version win over everything else;
-/// an unknown flag, a second folder, or a folder that is not there is refused.
+/// an unknown flag, a second path, or a path that is not there is refused.
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Launch, LaunchError> {
-    let mut folder = None;
+    let mut path = None;
     for arg in args {
         match arg.to_str() {
             Some("--help" | "-h") => return Ok(Launch::Help),
@@ -64,22 +74,23 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Launch, LaunchE
             _ if arg.as_encoded_bytes().starts_with(b"-") => {
                 return Err(LaunchError::UnknownFlag(arg.to_string_lossy().into_owned()));
             }
-            _ if folder.is_some() => return Err(LaunchError::ExtraArgument(arg.into())),
-            _ => folder = Some(PathBuf::from(arg)),
+            _ if path.is_some() => return Err(LaunchError::ExtraArgument(arg.into())),
+            _ => path = Some(PathBuf::from(arg)),
         }
     }
-    folder.map(workspace).transpose().map(Launch::Open)
+    path.map(target).transpose().map(Launch::Open)
 }
 
-/// Checks the folder exists and makes it absolute now, before anything can change the
-/// working directory.
-fn workspace(dir: PathBuf) -> Result<PathBuf, LaunchError> {
-    let abs = std::path::absolute(&dir)
-        .map_err(|e| LaunchError::Unresolvable(dir.clone(), e.to_string()))?;
+/// Tells a folder from a file and makes the path absolute now, before anything can change
+/// the working directory. It is not canonicalized, so a symlink keeps the name it was given.
+fn target(path: PathBuf) -> Result<Target, LaunchError> {
+    let abs = std::path::absolute(&path)
+        .map_err(|e| LaunchError::Unresolvable(path.clone(), e.to_string()))?;
     match std::fs::metadata(&abs) {
-        Ok(m) if m.is_dir() => Ok(abs),
-        Ok(_) => Err(LaunchError::NotADirectory(dir)),
-        Err(_) => Err(LaunchError::NotFound(dir)),
+        Ok(m) if m.is_dir() => Ok(Target::Workspace(abs)),
+        Ok(m) if m.is_file() => Ok(Target::File(abs)),
+        Ok(_) => Err(LaunchError::NotAFileOrFolder(path)),
+        Err(_) => Err(LaunchError::NotFound(path)),
     }
 }
 

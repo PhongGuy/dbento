@@ -42,6 +42,8 @@ pub(crate) fn lex_to(engine: Engine, sql: &str, upto: usize) -> Option<Vec<Tok>>
             return None;
         }
         Engine::Mssql => return mssql_toks(sql, upto),
+        // libSQL speaks SQLite's dialect, `[ident]` included, so it lexes as SQLite.
+        Engine::Libsql => return lex_to(Engine::Sqlite, sql, upto),
         Engine::Postgres | Engine::Sqlite | Engine::Mysql | Engine::Duckdb => {}
     }
     let mut toks = Vec::new();
@@ -264,7 +266,8 @@ fn word_or_prefixed(b: &[u8], i: usize, engine: Engine) -> Option<(Kind, usize)>
         | Engine::Surrealdb
         | Engine::Redis
         | Engine::Dynamodb
-        | Engine::S3 => &[&b"x"[..]][..],
+        | Engine::S3
+        | Engine::Libsql => &[&b"x"[..]][..],
     };
     if next == Some(b'\'') && prefix.contains(&&word[..]) {
         if engine == Engine::Mysql {
@@ -293,7 +296,8 @@ fn is_op_byte(c: u8, engine: Engine) -> bool {
         | Engine::Surrealdb
         | Engine::Redis
         | Engine::Dynamodb
-        | Engine::S3 => b"'\"(),;._$`[",
+        | Engine::S3
+        | Engine::Libsql => b"'\"(),;._$`[",
     };
     c.is_ascii_punctuation() && !claimed.contains(&c)
 }
@@ -317,7 +321,8 @@ fn op_run(b: &[u8], i: usize, engine: Engine) -> usize {
             | Engine::Surrealdb
             | Engine::Redis
             | Engine::Dynamodb
-            | Engine::S3 => c == b'?' || (matches!(c, b':' | b'@') && is_word_char(next)),
+            | Engine::S3
+            | Engine::Libsql => c == b'?' || (matches!(c, b':' | b'@') && is_word_char(next)),
         };
         if !is_op_byte(c, engine) || comment || param {
             break;

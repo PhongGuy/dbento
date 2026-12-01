@@ -4,6 +4,10 @@ A Dbento workspace is a folder holding a `dbento.toml` file and, optionally, a `
 This document describes format version 1 as the `dbento-workspace` crate reads it. The file
 holds connection settings and folder colours, never a password, so it can be committed to git.
 
+A single SQLite or DuckDB file opened directly in the desktop app is not a workspace and has no
+`dbento.toml`. Nothing is written next to it: whether it is unlocked and which tabs it has open
+live in the app's own state folder, not in any workspace file. The MCP server never sees it.
+
 ## Stability
 
 - The format version is the root key `dbento`. This crate reads version 1 only.
@@ -55,7 +59,7 @@ A connection name matches `[A-Za-z0-9_-]+`.
 
 `engine` takes `postgres`, `mysql` (alias `mariadb`), `mssql` (alias `sqlserver`), `sqlite`,
 `duckdb`, `mongodb` (alias `mongo`), `surrealdb` (alias `surreal`), `redis` (alias `valkey`),
-`dynamodb` (alias `dynamo`) or `s3`. A key that belongs to another engine is refused with `invalid`.
+`dynamodb` (alias `dynamo`), `s3` or `libsql` (alias `turso`). A key that belongs to another engine is refused with `invalid`.
 
 | Engine | Required | Optional |
 | --- | --- | --- |
@@ -68,6 +72,7 @@ A connection name matches `[A-Za-z0-9_-]+`.
 | `redis` | none | `host` (`127.0.0.1`), `port` (6379), `database` (a DB index, `0`), `user`, `secret`, `tls`, `tls_ca`, `tls_cert`, `tls_key`, `ssh` |
 | `dynamodb` | none | `region`, `endpoint`, `access_key_id`, `profile`, `secret` (only with `access_key_id`, and never `"none"` there), `consistent_read` (bool), `ssh` |
 | `s3` | none | `region`, `endpoint`, `access_key_id`, `profile`, `secret` (only with `access_key_id`, and never `"none"` there), `virtual_hosted` (bool, only with `endpoint`), `buckets` (a non-empty list of distinct bucket names, each without whitespace, a comma or `/`) |
+| `libsql` | `url` | `secret` (`"keychain"` by default, `"none"` for a server without auth), `tls_ca` |
 
 Further rules:
 
@@ -90,6 +95,10 @@ Further rules:
 - `profile` (DynamoDB and S3) names a profile in the AWS config and credentials files. It
   supplies its own keys, so it is exclusive with `access_key_id`. Without either, the credentials
   come from the AWS default chain.
+- `url` (libsql) is `libsql://` (read as `https://`), `https://`, or `http://` only to
+  `localhost` or a loopback address, with a host. A path is allowed as a proxy prefix. It holds
+  no user, query or fragment; a `tls` parameter is refused with a pointer to
+  `http://127.0.0.1:<port>` for a local server without TLS.
 - `ssh` is a sub-table; see [SSH tunnels](#ssh-tunnels).
 
 ## SSH tunnels
@@ -137,6 +146,7 @@ connection.
 Refused with `invalid` when the file is read:
 
 - `ssh` on `s3`, `sqlite` or `duckdb`;
+- `ssh` on `libsql`;
 - `ssh` on a Postgres connection whose `host` is a unix socket directory (starts with `/`);
 - `ssh` on a MongoDB connection whose `uri` names a unix socket host (ending in `.sock`);
 - an empty or blank `host`, a `port` of 0, or an `auth` word other than the three above;
@@ -251,11 +261,15 @@ No secret is ever written in `dbento.toml`.
 - A MongoDB `uri` holding `proxyHost`, `proxyPort` or `proxyUsername` is refused with `invalid`
   on every MongoDB connection, since Dbento sets the proxy itself.
 - A DynamoDB or S3 `endpoint` holding a user or password is refused with `secret` (key `endpoint`).
+- A libsql `url` holding a user, a password or an `authToken` parameter (any letter case) is
+  refused with `secret` (key `url`); the token goes in the keychain or a `DBENTO_SECRET_*`
+  variable.
 - A MongoDB `uri` port, when written for a host, must be ASCII digits in 1-65535, bracketed IPv6
   hosts and `mongodb+srv://` included; otherwise `invalid`. The message never quotes the uri, so a
   uri such as `mongodb://u:secret/` can never be shown as the connection's target.
 
 No error message quotes the value of `uri`, `endpoint` or `secret`.
+No error message quotes the value of a libsql `url` either.
 
 An SSH tunnel's password and key passphrase are secrets too, kept in the OS keychain beside the
 database secret, or read from `DBENTO_SSH_PASSWORD_<NAME>` and `DBENTO_SSH_KEY_PASSPHRASE_<NAME>`
@@ -316,7 +330,7 @@ Saved queries are files below `queries/` with the extension of their language, i
 | `invalid-name` | A connection name outside `[A-Za-z0-9_-]+`. | `name` |
 | `invalid` | A connection's keys are wrong for its engine. | `connection` |
 | `invalid-folder` | A `[folders]` path or colour is wrong. | `folder` |
-| `secret` | A secret in a MongoDB `uri` or a DynamoDB or S3 `endpoint`. | `connection`, `key` |
+| `secret` | A secret in a MongoDB `uri`, a DynamoDB or S3 `endpoint`, or a libsql `url`. | `connection`, `key` |
 
 ### Precedence
 

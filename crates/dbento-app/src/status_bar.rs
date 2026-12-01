@@ -160,7 +160,7 @@ pub fn run_elapsed(results: &[StatementResult]) -> Option<Duration> {
 /// Without a tab it reads `idle`, the explorer's selected connection, as "name · state" (else
 /// "No connection") and "Ready". The tab's display config gives the colour and its session
 /// config the name and target. `closing` says the window is waiting for the sessions to close.
-/// `team`, the team sync's chip in a bound folder, leads the right side.
+/// `team`, the team chip in a bound folder or a file session's badge, leads the right side.
 pub fn status_bar(
     tab: Option<(&QueryTab, &TabModel)>,
     idle: Option<(&str, &LinkState)>,

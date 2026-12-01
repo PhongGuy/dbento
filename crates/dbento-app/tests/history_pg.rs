@@ -3,6 +3,7 @@ use crate::support;
 use crate::support::{present, wait_real};
 use dbento_app::app::{AppPaths, Services, start};
 use dbento_app::drafts::DRAFT_DEBOUNCE;
+use dbento_app::launch::Target;
 use dbento_core::{History, HistoryFilter};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext};
@@ -53,7 +54,7 @@ fn no_secret_reaches_the_app_files(cx: &mut TestAppContext) {
         ssh: dbento_app::ssh::SshContext::none(),
     };
     let (win, shell) = cx
-        .update(|cx| start(services, Some(ws.path().into()), cx))
+        .update(|cx| start(services, Some(Target::Workspace(ws.path().into())), cx))
         .unwrap();
     assert!(present(cx, win, "connection-list"));
     support::open_connection_row(cx, win, "pg");

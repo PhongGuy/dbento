@@ -23,10 +23,10 @@ use gpui_kit::AppContext;
 fn main() {
     // The command line is settled before GPUI starts, so help, version and a bad path all
     // answer without a display.
-    let dir = match launch::parse(std::env::args_os().skip(1)) {
+    let target = match launch::parse(std::env::args_os().skip(1)) {
         Ok(Launch::Help) => return println!("{}", launch::USAGE),
         Ok(Launch::Version) => return println!("dbento-app {}", env!("CARGO_PKG_VERSION")),
-        Ok(Launch::Open(dir)) => dir,
+        Ok(Launch::Open(target)) => target,
         Err(e @ LaunchError::UnknownFlag(_)) => {
             eprintln!("dbento-app: {e}\n\n{}", launch::USAGE);
             std::process::exit(2);
@@ -107,7 +107,7 @@ fn main() {
                         cx,
                     );
                     team::install(TeamHooks::new(tokens, state_paths), cx);
-                    match start(services, dir, cx) {
+                    match start(services, target, cx) {
                         Ok(_) => cx.activate(true),
                         Err(e) => {
                             eprintln!("dbento: {e}");

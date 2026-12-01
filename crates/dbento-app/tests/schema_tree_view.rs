@@ -8,6 +8,7 @@ use crate::support::{Fx, fixture, init, init_tokio, label_of, present, services,
 use dbento_app::app::start;
 use dbento_app::catalog::{CatalogQuery, CatalogReply};
 use dbento_app::explorer::{connection_id, part_id};
+use dbento_app::launch::Target;
 use dbento_app::schema_tree::{NodeKey, ObjectGroup, RowKind};
 use dbento_app::shell::Shell;
 use dbento_app::sidebar::SidebarEvent;
@@ -36,7 +37,13 @@ fn started(
     init_tokio(cx);
     let (fx, files) = (fixture(setup, ""), tempfile::tempdir().unwrap());
     let (win, shell) = cx
-        .update(|cx| start(services(files.path()), Some(fx.dir.path().into()), cx))
+        .update(|cx| {
+            start(
+                services(files.path()),
+                Some(Target::Workspace(fx.dir.path().into())),
+                cx,
+            )
+        })
         .unwrap();
     assert!(present(cx, win, "schema-tree"), "the schema tree shows");
     assert!(
@@ -607,7 +614,13 @@ fn a_reveal_expands_the_folders_the_user_collapsed(cx: &mut TestAppContext) {
         tempfile::tempdir().unwrap(),
     );
     let (win, shell) = cx
-        .update(|cx| start(services(files.path()), Some(fx.dir.path().into()), cx))
+        .update(|cx| {
+            start(
+                services(files.path()),
+                Some(Target::Workspace(fx.dir.path().into())),
+                cx,
+            )
+        })
         .unwrap();
     cx.update_window(win, |_, w, cx| {
         shell.update(cx, |s, cx| {

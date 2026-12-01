@@ -422,6 +422,10 @@ fn best_effort_note(engine: Engine, connection: &str) -> String {
             "Dbento sends S3 only reads, but IAM decides what the credentials may do; for \
              production grant only s3:ListAllMyBuckets, s3:ListBucket and s3:GetObject"
         }
+        Engine::Libsql => {
+            "libSQL refuses writes in the database only for a read-only token; create one with \
+             `turso db tokens create --read-only` for production"
+        }
         _ => {
             "SQL Server refuses writes in the database only with read_only_user; set \
              read_only_user or use a reader login for production"
@@ -548,5 +552,23 @@ mod tests {
             read_only_notes(Engine::S3, "assets", ReadOnlyEnforcement::BestEffort).len(),
             2
         );
+    }
+
+    #[test]
+    fn the_libsql_best_effort_note_names_the_read_only_token() {
+        let note = best_effort_note(Engine::Libsql, "edge");
+        assert!(
+            note.contains("'edge'") && note.contains("best effort"),
+            "{note}"
+        );
+        assert!(
+            note.contains("turso db tokens create --read-only"),
+            "{note}"
+        );
+        assert!(
+            !note.contains("read_only_user") && !note.contains("SQL Server"),
+            "{note}"
+        );
+        assert!(read_only_notes(Engine::Libsql, "edge", ReadOnlyEnforcement::Database).is_empty());
     }
 }

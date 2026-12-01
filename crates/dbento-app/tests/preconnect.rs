@@ -5,6 +5,7 @@ use crate::support::{
     run_cmd, services, spec, until_event, wait_real,
 };
 use dbento_app::app::{AppPaths, SavedState, TabState, WorkspaceSession, start};
+use dbento_app::launch::Target;
 use dbento_app::persist::save_json;
 use dbento_app::runner::{Command, Event, StatementEnd, StopReason, spawn_on};
 use dbento_app::shell::PRECONNECT_CAP;
@@ -311,7 +312,13 @@ fn restored_with(cx: &mut TestAppContext, n: usize, active: usize) -> Opened {
     });
     save_json(&AppPaths::in_dir(files.path()).state, &state).unwrap();
     let (win, shell) = cx
-        .update(|cx| start(services(files.path()), Some(fx.dir.path().into()), cx))
+        .update(|cx| {
+            start(
+                services(files.path()),
+                Some(Target::Workspace(fx.dir.path().into())),
+                cx,
+            )
+        })
         .unwrap();
     present(cx, win, "connection-list");
     Opened {

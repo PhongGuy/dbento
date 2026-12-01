@@ -10,6 +10,7 @@ mod registry;
 mod render;
 mod worker;
 
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::Duration;
@@ -28,6 +29,12 @@ use crate::session::{
     Limits, OnTruncate, Prepared, StreamItem,
 };
 use crate::value::ColumnInfo;
+
+/// Opens `path` read-write through the registry and lets go at once: whether a writable
+/// session could open it now, with the registry's conflict and lock messages when not.
+pub(crate) fn probe_read_write(path: &Path) -> Result<(), ConnectError> {
+    registry::open(path, Mode::ReadWrite).map(drop)
+}
 
 /// The async handle to the worker thread that owns one session's lease.
 pub(crate) struct DuckDriver {

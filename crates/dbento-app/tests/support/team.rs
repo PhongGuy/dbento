@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use dbento_app::launch::Target;
 use dbento_app::shell::Shell;
 use dbento_app::team::{TeamHooks, TeamView};
 use dbento_core::paths::StatePaths;
@@ -135,7 +136,13 @@ pub fn start_on(cx: &mut TestAppContext, dir: &Path, hooks: Option<TeamHooks>) -
     }
     let files = tempfile::tempdir().unwrap();
     let (win, shell) = cx
-        .update(|cx| dbento_app::app::start(super::services(files.path()), Some(dir.into()), cx))
+        .update(|cx| {
+            dbento_app::app::start(
+                super::services(files.path()),
+                Some(Target::Workspace(dir.into())),
+                cx,
+            )
+        })
         .unwrap();
     super::present(cx, win, "connection-list");
     super::quiet_downloads(cx, &shell, files.path());

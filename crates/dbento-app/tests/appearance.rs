@@ -1,5 +1,6 @@
 use crate::support;
 use dbento_app::app::{AppPaths, SavedState, start};
+use dbento_app::launch::Target;
 use dbento_app::persist::load_json;
 use dbento_app::settings_store::SAVE_DELAY;
 use dbento_app::theme::{self, Appearance, mode_for};
@@ -16,7 +17,13 @@ fn saved(files: &Path) -> SavedState {
 }
 fn started(cx: &mut TestAppContext, files: &Path, dir: Option<&Path>) -> AnyWindowHandle {
     let (win, _) = cx
-        .update(|cx| start(support::services(files), dir.map(Path::to_path_buf), cx))
+        .update(|cx| {
+            start(
+                support::services(files),
+                dir.map(|d| Target::Workspace(d.to_path_buf())),
+                cx,
+            )
+        })
         .unwrap();
     cx.run_until_parked();
     win

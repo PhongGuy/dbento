@@ -4,6 +4,7 @@ use dbento_app::app::{AppPaths, start};
 use dbento_app::history_panel::{
     TIME_REFRESH, one_line, outcome_label, outcome_mark, relative_time,
 };
+use dbento_app::launch::Target;
 use dbento_app::ui::Icons;
 use dbento_core::{Engine, History, HistoryEntry, HistoryOutcome};
 use gpui_kit::test::TestWindowExt as _;
@@ -70,7 +71,7 @@ fn started_on(cx: &mut TestAppContext, extra: &str) -> Started {
         .update(|cx| {
             start(
                 support::services(files.path()),
-                Some(fx.dir.path().into()),
+                Some(Target::Workspace(fx.dir.path().into())),
                 cx,
             )
         })

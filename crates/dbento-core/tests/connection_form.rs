@@ -1,7 +1,7 @@
 //! The connection form descriptor agrees with the dbento.toml parser for every engine.
 use dbento_core::{Engine, FieldKind, FormField, Workspace, connection_form};
 
-const ENGINES: [Engine; 10] = [
+const ENGINES: [Engine; 11] = [
     Engine::Postgres,
     Engine::Sqlite,
     Engine::Mysql,
@@ -12,10 +12,11 @@ const ENGINES: [Engine; 10] = [
     Engine::Redis,
     Engine::Dynamodb,
     Engine::S3,
+    Engine::Libsql,
 ];
 /// Engine-specific keys the parser knows; the TLS kind's file keys and `settings` are not
 /// form fields of their own.
-const SERVER_KEYS: [&str; 19] = [
+const SERVER_KEYS: [&str; 20] = [
     "path",
     "host",
     "port",
@@ -35,6 +36,7 @@ const SERVER_KEYS: [&str; 19] = [
     "databases",
     "virtual_hosted",
     "buckets",
+    "url",
 ];
 
 fn fields(engine: Engine) -> Vec<FormField> {
@@ -59,6 +61,7 @@ fn line(key: &str, kind: Option<FieldKind>) -> String {
         ("auth_level", _) => "\"root\"".to_owned(),
         ("database", _) => "\"0\"".to_owned(),
         ("databases", _) => "\"all\"".to_owned(),
+        ("url", _) => "\"libsql://x.turso.io\"".to_owned(),
         _ => "\"x.db\"".to_owned(),
     };
     format!("{key} = {value}")
@@ -306,6 +309,36 @@ fn the_mongodb_descriptor_is_one_uri_and_a_secret() {
             .is_some_and(|h| h.contains("privileges"))
     );
     assert!(mg[0].help.is_some_and(|h| h.contains("keychain")));
+}
+
+#[test]
+fn the_libsql_descriptor_is_a_url_a_token_and_a_ca() {
+    let lq = fields(Engine::Libsql);
+    let keys: Vec<(&str, bool, FieldKind)> =
+        lq.iter().map(|f| (f.key, f.required, f.kind)).collect();
+    assert_eq!(
+        keys,
+        [
+            ("url", true, FieldKind::Uri),
+            ("secret", false, FieldKind::Secret),
+            ("tls_ca", false, FieldKind::Path)
+        ]
+    );
+    let form = connection_form(Engine::Libsql);
+    let titles: Vec<&str> = form.sections.iter().map(|s| s.title).collect();
+    assert_eq!(titles, ["Connection", "Secret", "TLS"]);
+    assert_eq!(lq[1].label, "Auth token");
+    assert!(lq[0].help.is_some_and(|h| h.contains("keychain")));
+    assert!(lq[2].help.is_some_and(|h| h.contains("sqld")));
+    let help = form.read_only_help.unwrap();
+    for word in [
+        "token",
+        "turso db tokens create --read-only",
+        "best effort",
+        "PRAGMA",
+    ] {
+        assert!(help.contains(word), "{word}: {help}");
+    }
 }
 
 #[test]

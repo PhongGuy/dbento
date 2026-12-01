@@ -9,6 +9,7 @@ use crate::support::{
     Fx, Opened, click_id, label_of, open_connection_row, present, services, wait_real,
 };
 use dbento_app::explorer::{connection_id, part_id};
+use dbento_app::launch::Target;
 use dbento_app::query_tab::{READ_ONLY_DUCKDB_TOOLTIP, read_only_tooltip};
 use dbento_app::result_body::{ErrorView, code_label};
 use dbento_app::sidebar::{SidebarEvent, connection_tooltip};
@@ -40,7 +41,13 @@ fn duck(cx: &mut TestAppContext, setup: &str, extra: &str, more: &str) -> Opened
     .unwrap();
     let ws = Arc::new(Workspace::open(dir.path()).unwrap());
     let (win, shell) = cx
-        .update(|cx| dbento_app::app::start(services(files.path()), Some(dir.path().into()), cx))
+        .update(|cx| {
+            dbento_app::app::start(
+                services(files.path()),
+                Some(Target::Workspace(dir.path().into())),
+                cx,
+            )
+        })
         .unwrap();
     present(cx, win, "connection-list");
     Opened {

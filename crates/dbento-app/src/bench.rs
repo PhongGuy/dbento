@@ -119,7 +119,7 @@ fn open(
             Shell::new(
                 services,
                 saved,
-                Some(dir),
+                Some(crate::launch::Target::Workspace(dir)),
                 Appearance::Dark,
                 false,
                 window,

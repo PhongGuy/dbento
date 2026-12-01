@@ -539,7 +539,8 @@ fn keywords(engine: Engine, prefix: &str) -> Vec<Candidate> {
         | Engine::Mssql
         | Engine::Duckdb
         | Engine::Mongodb
-        | Engine::Redis => KEYWORDS,
+        | Engine::Redis
+        | Engine::Libsql => KEYWORDS,
     };
     let mut out: Vec<Candidate> = list
         .iter()

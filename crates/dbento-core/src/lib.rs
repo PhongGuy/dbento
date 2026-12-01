@@ -9,6 +9,11 @@
 mod value;
 pub use value::{CellRef, ColumnInfo, ColumnSource, DocumentRef, ResultBatch};
 
+mod file_open;
+pub use file_open::{
+    FileKind, FileOpenError, file_session_dir, file_workspace, probe_writable, sniff,
+};
+
 mod folder;
 pub use folder::{FolderPath, FolderPathError, WorkspaceItem};
 
@@ -165,6 +170,8 @@ mod aws;
 #[cfg(feature = "duckdb")]
 mod duckdb;
 mod dynamo;
+#[cfg(feature = "libsql")]
+mod libsql;
 mod s3;
 pub use s3::names::{display_key, is_hidden_char, suggested_file_name};
 pub use s3::{
