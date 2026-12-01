@@ -1,6 +1,7 @@
 //! Maps one raw DataGrip data source to a connection draft. A password, wherever the source
 //! keeps it, is dropped with a warning, and every change in TLS strictness carries one.
 
+use super::ssh::{self, RawSshConfig};
 use super::xml::{RawLocal, RawSource};
 use crate::import::color::{ColorMatch, from_rgb};
 use crate::import::model::{ConnectionDraft, SecretSetting, SkipReason, SshGap, WarningKind};
@@ -10,18 +11,22 @@ use crate::import::plan::is_windows_path;
 use crate::import::sqlite::map_path;
 use crate::{Color, Engine};
 use percent_encoding::percent_decode_str;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+#[cfg(test)]
+mod ssh_tests;
 #[cfg(test)]
 mod tests;
 
 /// What mapping needs from outside the source: the project root for `$PROJECT_DIR$`, the
-/// home folder for `$USER_HOME$`, and the user to fall back on when the source names none.
+/// home folder for `$USER_HOME$`, the user to fall back on when the source names none, and
+/// the `sshConfigs.xml` entries by id.
 pub(crate) struct MapContext<'a> {
     pub(crate) root: &'a Path,
     pub(crate) home: Option<&'a Path>,
     pub(crate) default_user: Option<&'a str>,
+    pub(crate) ssh_configs: &'a HashMap<String, RawSshConfig>,
 }
 
 /// A draft and what changed or was dropped on the way, in report order.
@@ -72,19 +77,47 @@ pub(crate) fn detect_engine(src: &RawSource) -> Result<Engine, SkipReason> {
     }
 }
 
-/// Maps a source and its local settings to a draft, or says why it cannot be imported.
+/// Maps a source and its local settings to a draft, or says why it cannot be imported. An
+/// enabled tunnel must name a known `sshConfigs.xml` entry; the legacy inline form cannot.
 pub(crate) fn map_source(
     src: &RawSource,
     local: Option<&RawLocal>,
     ctx: &MapContext,
 ) -> Result<Mapped, SkipReason> {
-    if local.is_some_and(|l| l.ssh_enabled) {
-        return Err(SkipReason::SshTunnel(SshGap::ConfigMissing));
-    }
+    // The tunnel is settled before the URL, so a source reached only through it never
+    // imports as a direct connection; it attaches once the engine draft exists.
+    let tunnel = match local.filter(|l| l.ssh_enabled) {
+        Some(l) => {
+            let cfg = l
+                .ssh_config_id
+                .as_deref()
+                .and_then(|id| ctx.ssh_configs.get(id))
+                .ok_or(SkipReason::SshTunnel(SshGap::ConfigMissing))?;
+            Some(ssh::tunnel(cfg)?)
+        }
+        None => None,
+    };
     let url = match src.url.as_deref().map(str::trim) {
         Some(u) if !u.is_empty() => u,
         _ => return Err(SkipReason::MissingUrl),
     };
+    let mapped = map_engine(src, url, local, ctx)?;
+    let Some((ssh, ssh_warnings)) = tunnel else {
+        return Ok(mapped);
+    };
+    let (draft, attach_warnings) = mapped.draft.with_ssh(ssh)?;
+    let mut warnings = mapped.warnings;
+    warnings.extend(ssh_warnings);
+    warnings.extend(attach_warnings);
+    Ok(Mapped { draft, warnings })
+}
+
+fn map_engine(
+    src: &RawSource,
+    url: &str,
+    local: Option<&RawLocal>,
+    ctx: &MapContext,
+) -> Result<Mapped, SkipReason> {
     match detect_engine(src)? {
         Engine::Postgres => map_postgres(src, url, local, ctx),
         Engine::Sqlite => map_sqlite(src, url, ctx),

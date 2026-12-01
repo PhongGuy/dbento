@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="dataSourceStorageLocal">
+    <data-source name="Project tunnel" uuid="a1a1a1a1-1111-4111-8111-111111111111">
+      <user-name>app</user-name>
+      <ssh-properties>
+        <enabled>true</enabled>
+        <ssh-config-id>proj-1</ssh-config-id>
+      </ssh-properties>
+    </data-source>
+    <data-source name="Options tunnel" uuid="b2b2b2b2-2222-4222-8222-222222222222">
+      <user-name>app</user-name>
+      <ssh-properties>
+        <enabled>true</enabled>
+        <ssh-config-id>opt-1</ssh-config-id>
+      </ssh-properties>
+    </data-source>
+    <data-source name="Dangling" uuid="c3c3c3c3-3333-4333-8333-333333333333">
+      <user-name>app</user-name>
+      <ssh-properties>
+        <enabled>true</enabled>
+        <ssh-config-id>missing</ssh-config-id>
+      </ssh-properties>
+    </data-source>
+    <data-source name="Proxied" uuid="d4d4d4d4-4444-4444-8444-444444444444">
+      <user-name>app</user-name>
+      <ssh-properties>
+        <enabled>true</enabled>
+        <ssh-config-id>proxied</ssh-config-id>
+      </ssh-properties>
+    </data-source>
+  </component>
+</project>

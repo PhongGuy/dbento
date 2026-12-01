@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="DataSourceManagerImpl" format="xml" multifile-model="true">
+    <data-source source="LOCAL" name="Project tunnel" uuid="a1a1a1a1-1111-4111-8111-111111111111">
+      <driver-ref>postgresql</driver-ref>
+      <jdbc-driver>org.postgresql.Driver</jdbc-driver>
+      <jdbc-url>jdbc:postgresql://10.0.0.5/app</jdbc-url>
+    </data-source>
+    <data-source source="LOCAL" name="Options tunnel" uuid="b2b2b2b2-2222-4222-8222-222222222222">
+      <driver-ref>postgresql</driver-ref>
+      <jdbc-driver>org.postgresql.Driver</jdbc-driver>
+      <jdbc-url>jdbc:postgresql://10.0.0.5/app</jdbc-url>
+    </data-source>
+    <data-source source="LOCAL" name="Dangling" uuid="c3c3c3c3-3333-4333-8333-333333333333">
+      <driver-ref>postgresql</driver-ref>
+      <jdbc-driver>org.postgresql.Driver</jdbc-driver>
+      <jdbc-url>jdbc:postgresql://10.0.0.5/app</jdbc-url>
+    </data-source>
+    <data-source source="LOCAL" name="Proxied" uuid="d4d4d4d4-4444-4444-8444-444444444444">
+      <driver-ref>postgresql</driver-ref>
+      <jdbc-driver>org.postgresql.Driver</jdbc-driver>
+      <jdbc-url>jdbc:postgresql://10.0.0.5/app</jdbc-url>
+    </data-source>
+  </component>
+</project>

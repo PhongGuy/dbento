@@ -14,11 +14,12 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// What `read_datagrip` needs from the machine it runs on. Nothing is read from a real
-/// JetBrains folder unless `config_dirs` names it.
+/// JetBrains folder unless `config_dirs` or `ssh_config_dirs` names it.
 #[non_exhaustive]
 #[derive(Debug, Clone, Default)]
 pub struct DataGripOptions {
     config_dirs: Vec<PathBuf>,
+    ssh_config_dirs: Vec<PathBuf>,
     home: Option<PathBuf>,
     default_user: Option<String>,
 }
@@ -32,6 +33,13 @@ impl DataGripOptions {
     /// JetBrains product folders to read consoles from, in scan order.
     pub fn config_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
         self.config_dirs = dirs;
+        self
+    }
+
+    /// JetBrains product folders to read `options/sshConfigs.xml` from, after the project's
+    /// own, in lookup order.
+    pub fn ssh_config_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.ssh_config_dirs = dirs;
         self
     }
 
@@ -56,10 +64,12 @@ pub fn read_datagrip(folder: &Path, opts: &DataGripOptions) -> Result<ImportSet,
     // stays as given and is refused as not a project.
     let folder = std::path::absolute(folder).unwrap_or_else(|_| folder.to_path_buf());
     let project = xml::read_project(&folder)?;
+    let ssh_configs = ssh::read_ssh_configs(&project.idea, &opts.ssh_config_dirs)?;
     let ctx = map::MapContext {
         root: &project.root,
         home: opts.home.as_deref(),
         default_user: opts.default_user.as_deref(),
+        ssh_configs: &ssh_configs,
     };
     // A blank or repeated uuid cannot say which source a local setting, mapping or console
     // belongs to, so such a source stays unbound instead of borrowing another's. A uuid
@@ -133,6 +143,17 @@ pub fn read_datagrip(folder: &Path, opts: &DataGripOptions) -> Result<ImportSet,
 /// consoles, newest first. Versions compare numerically, ties by name; an unreadable root
 /// gives an empty list.
 pub fn jetbrains_config_dirs(config_root: &Path) -> Vec<PathBuf> {
+    product_dirs(config_root, "consoles/db", Path::is_dir)
+}
+
+/// Product folders under a JetBrains root holding `options/sshConfigs.xml`, consoles or not,
+/// newest first.
+pub fn jetbrains_ssh_config_dirs(config_root: &Path) -> Vec<PathBuf> {
+    product_dirs(config_root, "options/sshConfigs.xml", Path::is_file)
+}
+
+/// The versioned product folders whose `inner` path passes `keep`, newest first.
+fn product_dirs(config_root: &Path, inner: &str, keep: fn(&Path) -> bool) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(config_root) else {
         return Vec::new();
     };
@@ -142,9 +163,7 @@ pub fn jetbrains_config_dirs(config_root: &Path) -> Vec<PathBuf> {
             let name = e.file_name().into_string().ok()?;
             let version = product_version(&name)?;
             let path = e.path();
-            path.join("consoles/db")
-                .is_dir()
-                .then_some((version, name, path))
+            keep(&path.join(inner)).then_some((version, name, path))
         })
         .collect();
     found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));

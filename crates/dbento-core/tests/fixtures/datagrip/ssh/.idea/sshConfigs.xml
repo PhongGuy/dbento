@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Assumed shape of a project-level sshConfigs.xml, synthetic values only. -->
+<project version="4">
+  <component name="SshConfigs">
+    <configs>
+      <sshConfig authType="PASSWORD" host="gate.example" id="proj-1" port="22" username="ops" />
+      <sshConfig host="gate.example" id="proxied" connectionConfig="{&quot;proxyParams&quot;:{&quot;proxyHost&quot;:&quot;proxy.example&quot;,&quot;proxyPort&quot;:3128}}" />
+    </configs>
+  </component>
+</project>

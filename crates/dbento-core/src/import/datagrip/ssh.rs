@@ -22,7 +22,6 @@ pub(crate) struct RawSshConfig {
 
 /// By id: `<idea>/sshConfigs.xml`, then each `<dir>/options/sshConfigs.xml` in order; first id
 /// wins; a missing file is empty; malformed XML is `DataGripError::Xml`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn read_ssh_configs(
     idea: &Path,
     ssh_config_dirs: &[PathBuf],
@@ -59,7 +58,6 @@ pub(crate) fn read_ssh_configs(
 /// The tunnel `cfg` describes, unvalidated, with a warning per setting it drops. A proxy, or a
 /// `connectionConfig` that cannot be read, is `Proxy`; a port of 0 is unset and any other
 /// bad port is `SshTunnel(BadHost)`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn tunnel(cfg: &RawSshConfig) -> Result<(SshDraft, Vec<WarningKind>), SkipReason> {
     let mut warnings = Vec::new();
     let dropped = |key: &str| WarningKind::DroppedParameter(format!("ssh.{key}"));

@@ -62,6 +62,15 @@ pub(crate) struct RawLocal {
     pub(crate) user_name: Option<String>,
     pub(crate) auth_provider: Option<String>,
     pub(crate) ssh_enabled: bool,
+    /// The `sshConfigs.xml` entry the tunnel uses.
+    pub(crate) ssh_config_id: Option<String>,
+    /// The legacy inline tunnel's host. Mapping needs no branch for it, since a tunnel
+    /// without an id is `ConfigMissing` either way; tests pin that.
+    #[expect(
+        dead_code,
+        reason = "parsed so the inline form is on record, never branched on"
+    )]
+    pub(crate) ssh_proxy_host: Option<String>,
     pub(crate) ssl: Option<RawSsl>,
 }
 
@@ -303,7 +312,8 @@ fn raw_source(ds: Node<'_, '_>) -> RawSource {
 }
 
 fn raw_local(ds: Node<'_, '_>) -> RawLocal {
-    let ssh_enabled = child(ds, "ssh-properties")
+    let ssh = child(ds, "ssh-properties");
+    let ssh_enabled = ssh
         .and_then(|ssh| text(ssh, "enabled"))
         .is_some_and(|v| v == "true");
     let ssl = child(ds, "ssl-config").map(|ssl| RawSsl {
@@ -317,6 +327,8 @@ fn raw_local(ds: Node<'_, '_>) -> RawLocal {
         user_name: text(ds, "user-name"),
         auth_provider: text(ds, "auth-provider"),
         ssh_enabled,
+        ssh_config_id: ssh.and_then(|ssh| text(ssh, "ssh-config-id")),
+        ssh_proxy_host: ssh.and_then(|ssh| text(ssh, "proxy-host")),
         ssl,
     }
 }
