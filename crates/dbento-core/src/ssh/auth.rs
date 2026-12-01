@@ -159,6 +159,9 @@ impl<'h, H: Handler> Tries<'h, H> {
         let wanted = login.identity_files.first().and_then(|p| public_half(p));
         let mut plain = 0;
         for id in agent_order(ids, wanted.as_ref().map(PublicKey::key_data)) {
+            if self.moved_on() {
+                break;
+            }
             let user = login.user.to_owned();
             let result = match id {
                 AgentIdentity::Certificate { certificate, .. } => {
@@ -188,7 +191,6 @@ impl<'h, H: Handler> Tries<'h, H> {
                     }
                 }
                 AgentIdentity::PublicKey { key, .. } => {
-                    plain += 1;
                     let hash = self.hash_for(&key).await;
                     self.handle
                         .authenticate_publickey_with(user, key, hash, &mut agent)
@@ -196,11 +198,11 @@ impl<'h, H: Handler> Tries<'h, H> {
                 }
             };
             match result {
-                Ok(result) => {
-                    if self.outcome(result).is_none() {
-                        return true;
-                    }
-                }
+                Ok(result) => match self.outcome(result) {
+                    None => return true,
+                    Some("rejected") => plain += 1,
+                    Some(outcome) => self.steps.push(format!("agent key: {outcome}")),
+                },
                 Err(e) => {
                     self.steps.push(format!("agent: {e}"));
                     return false;
@@ -222,6 +224,9 @@ impl<'h, H: Handler> Tries<'h, H> {
         let phrases = passphrases(login.hop_passphrase, login.passphrase);
         let stored = phrases.iter().flatten().count();
         for path in login.identity_files {
+            if self.moved_on() {
+                break;
+            }
             let shown = path.display();
             if !path.is_file() {
                 let note = if unexpanded(path) {
@@ -260,6 +265,9 @@ impl<'h, H: Handler> Tries<'h, H> {
             let key = Arc::new(key);
             if self.cert_beside(login, path, &key).await {
                 return true;
+            }
+            if self.moved_on() {
+                break;
             }
             let hash = self.hash_for(key.public_key()).await;
             let key = PrivateKeyWithHashAlg::new(key, hash);
@@ -522,6 +530,12 @@ impl<'h, H: Handler> Tries<'h, H> {
         ConnectError::SshAuth {
             message: self.failure(login, conn),
         }
+    }
+
+    /// Whether a partial success has left a server that no longer takes keys, so offering
+    /// another would only spend one of its tries.
+    fn moved_on(&self) -> bool {
+        self.partial && !accepts(self.remaining.as_ref(), MethodKind::PublicKey)
     }
 
     /// `None` on success; otherwise the outcome in words, keeping the remaining methods.

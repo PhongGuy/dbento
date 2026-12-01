@@ -498,3 +498,44 @@ async fn prompt_time_is_off_the_connect_budget_but_the_server_still_gives_up() {
         other => panic!("{:?}", other.err()),
     }
 }
+
+/// The accepted key first, then more strangers than the fixture's MaxAuthTries 6 allows: once
+/// the key's partial success leaves only keyboard-interactive, no stranger may be offered.
+#[cfg(unix)]
+#[tokio::test]
+async fn after_a_partial_success_no_more_keys_spend_the_servers_tries() {
+    use dbento_testkit::{AgentItem, test_agent};
+    use russh::keys::PrivateKey;
+    use russh::keys::ssh_key::LineEnding;
+    use russh::keys::ssh_key::private::Ed25519Keypair;
+    let net = ssh_net().await;
+    let kbd = kbd_sshd_on(net.network()).await;
+    let t = kbd_tunnel(&net, &kbd, KBD_KEY_USER, "");
+    let keys = tempfile::tempdir().unwrap();
+    let strangers: Vec<_> = (1..=6u8)
+        .map(|n| {
+            let path = keys.path().join(format!("stranger{n}"));
+            PrivateKey::from(Ed25519Keypair::from_seed(&[n; 32]))
+                .write_openssh_file(&path, LineEnding::LF)
+                .unwrap();
+            path
+        })
+        .collect();
+    let accepted = kbd.client_key("ed25519");
+    let mut items = vec![AgentItem::Key(&accepted)];
+    items.extend(strangers.iter().map(|p| AgentItem::Key(p)));
+    let agent = test_agent(&items).await;
+    let script = Script::new(vec![
+        Reply::Now(vec![KBD_PASSWORD]),
+        Reply::Now(vec![KBD_CODE]),
+    ]);
+    let mut opts = SessionOptions::default();
+    opts.ssh_env = Some(t.env().with_agent(agent.socket()));
+    opts.ssh_prompter = Some(script.prompter());
+    let conn = t.ws.declared("pg").unwrap();
+    let mut s = connect(&t.ws, conn, Some(Secret::new(net.pg().password())), opts)
+        .await
+        .unwrap();
+    assert_eq!(scalar(&mut s, "SELECT 1").await, "1");
+    assert_eq!(script.seen().len(), 2, "both rounds asked after the key");
+}
