@@ -110,7 +110,7 @@ fn a_taken_name_gets_a_number(cx: &mut TestAppContext) {
     let w = Workspace::open(&ws).unwrap();
     assert_eq!(
         w.declared("app-2").and_then(|c| c.file_path()),
-        Some(file.as_path())
+        Some(dunce::simplified(&file))
     );
 }
 
