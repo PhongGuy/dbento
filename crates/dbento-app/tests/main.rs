@@ -220,6 +220,7 @@ mod saved_queries;
 mod schema_tree;
 mod schema_tree_pg;
 mod schema_tree_view;
+mod script_save;
 mod segmented_keys;
 mod session;
 mod session_count;
