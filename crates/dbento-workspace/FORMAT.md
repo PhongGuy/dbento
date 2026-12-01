@@ -263,10 +263,18 @@ no jump hosts, so a `ProxyJump` in `~/.ssh/config` still applies. What each read
 
 Host keys are always verified against `known_hosts`, so a source setting that skips that check
 is not carried over; DBeaver's gives an `ssh_host_key_verified` warning. A tunnel Dbento cannot
-express skips its connection with an `ssh_tunnel` reason whose detail names the gap: an SSH
-configuration id DataGrip names but no file holds (`config_missing`), a remote forward, an
-unreadable network profile, more than 8 jump hosts, a host or user it cannot write, or a SQLite
-connection. A tunnelled Postgres unix socket is skipped as `unix_socket`. SSH passwords and key
+express skips its connection with an `ssh_tunnel` reason whose detail names the gap:
+
+- `config_missing`: DataGrip names no SSH configuration id, one no file holds, or the legacy
+  inline form.
+- `remote_forward`: a DBeaver tunnel forwards a remote port.
+- `network_profile`: a DBeaver network profile holding the tunnel cannot be found.
+- `too_many_jumps`: more than 8 jump hosts.
+- `bad_host`: an SSH host, user or port it cannot write.
+- `engine`: a SQLite connection.
+
+A tunnel through a proxy skips with the `proxy` reason, and a tunnelled Postgres unix socket
+with `unix_socket`. SSH passwords and key
 passphrases saved by DBeaver or Beekeeper Studio go to the keychain under the login the tunnel
 resolves to; one already there is kept. Every SSH secret still missing is listed as a
 `dbento secret set` step.
