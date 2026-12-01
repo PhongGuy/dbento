@@ -58,16 +58,23 @@ pub(super) fn valid_alias(alias: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
 }
 
-/// One `program args..` call in `cwd`, stdin null, stopped at `limit`; stdout on exit 0.
+/// Why one call gave no output: it ran past its deadline, or it failed for the given reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RunError {
+    TimedOut,
+    Failed(String),
+}
+
+/// One `program args..` call in `cwd`, stdin null, stopped at `deadline`; stdout on exit 0.
 ///
-/// Errors are text: "cannot start: ..", "exited with ..: <last 20 stderr lines>",
-/// "did not answer within ..", "printed more than 256 KiB". Only ssh itself is killed.
+/// A failure is text: "cannot start: ..", "exited with ..: <last 20 stderr lines>",
+/// "printed more than 256 KiB". The caller words a timeout. Only ssh itself is killed.
 pub(super) fn run(
     program: &Path,
     args: &[OsString],
     cwd: &Path,
-    limit: Duration,
-) -> Result<Vec<u8>, String> {
+    deadline: Instant,
+) -> Result<Vec<u8>, RunError> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(cwd)
@@ -78,8 +85,9 @@ pub(super) fn run(
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
 
-    let deadline = Instant::now() + limit;
-    let mut child = cmd.spawn().map_err(|e| format!("cannot start: {e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| RunError::Failed(format!("cannot start: {e}")))?;
     // Each pipe drains on its own thread, never joined: a `Match exec` grandchild may hold a
     // pipe open long after ssh is gone.
     let stdout = drain(child.stdout.take(), STDOUT_CAP + 1);
@@ -99,12 +107,12 @@ pub(super) fn run(
             Ok(None) => {}
             Err(e) => {
                 stop(&mut child);
-                return Err(format!("cannot wait for it: {e}"));
+                return Err(RunError::Failed(format!("cannot wait for it: {e}")));
             }
         }
         if Instant::now() >= deadline {
             stop(&mut child);
-            return Err(format!("did not answer within {limit:?}"));
+            return Err(RunError::TimedOut);
         }
         thread::sleep(Duration::from_millis(5));
     };
@@ -113,11 +121,14 @@ pub(super) fn run(
     let collect = |rx: mpsc::Receiver<std::io::Result<Vec<u8>>>| {
         let remaining = deadline.saturating_duration_since(Instant::now());
         rx.recv_timeout(remaining.max(PIPE_GRACE))
-            .map_err(|_| format!("did not answer within {limit:?}"))
+            .map_err(|_| RunError::TimedOut)
     };
     if !status.success() {
         let bytes = collect(stderr)?.unwrap_or_default();
-        return Err(format!("exited with {status}: {}", tail(&bytes)));
+        return Err(RunError::Failed(format!(
+            "exited with {status}: {}",
+            tail(&bytes)
+        )));
     }
     match early {
         Some(out) => Ok(out),
@@ -126,16 +137,16 @@ pub(super) fn run(
 }
 
 /// A finished stdout read, refused (and ssh stopped) when it failed or passed the cap.
-fn within_cap(child: &mut Child, read: std::io::Result<Vec<u8>>) -> Result<Vec<u8>, String> {
+fn within_cap(child: &mut Child, read: std::io::Result<Vec<u8>>) -> Result<Vec<u8>, RunError> {
     match read {
         Ok(bytes) if bytes.len() <= STDOUT_CAP => Ok(bytes),
         Ok(_) => {
             stop(child);
-            Err("printed more than 256 KiB".to_owned())
+            Err(RunError::Failed("printed more than 256 KiB".to_owned()))
         }
         Err(e) => {
             stop(child);
-            Err(format!("cannot read its output: {e}"))
+            Err(RunError::Failed(format!("cannot read its output: {e}")))
         }
     }
 }
@@ -179,7 +190,7 @@ fn tail(bytes: &[u8]) -> String {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{discover, run, valid_alias};
+    use super::{RunError, discover, run, valid_alias};
     use std::ffi::OsString;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
@@ -196,14 +207,16 @@ mod tests {
         p
     }
 
-    /// `run`, once more when a sibling test's fork still held the fresh script open.
-    fn run_fresh(p: &Path, cwd: &Path, limit: Duration) -> Result<Vec<u8>, String> {
+    /// `run` with a deadline `limit` from now, once more when a sibling test's fork still held
+    /// the fresh script open.
+    fn run_fresh(p: &Path, cwd: &Path, limit: Duration) -> Result<Vec<u8>, RunError> {
         let args: [OsString; 0] = [];
-        let first = run(p, &args, cwd, limit);
-        if let Err(e) = &first
+        let deadline = Instant::now() + limit;
+        let first = run(p, &args, cwd, deadline);
+        if let Err(RunError::Failed(e)) = &first
             && e.contains("Text file busy")
         {
-            return run(p, &args, cwd, limit);
+            return run(p, &args, cwd, deadline);
         }
         first
     }
@@ -227,7 +240,7 @@ mod tests {
         let p = script(d.path(), "sleep 5", 0o755);
         let start = Instant::now();
         let e = run_fresh(&p, d.path(), Duration::from_millis(300)).unwrap_err();
-        assert!(e.contains("did not answer"), "{e}");
+        assert_eq!(e, RunError::TimedOut);
         assert!(
             start.elapsed() < Duration::from_secs(3),
             "stopped at the limit: {:?}",
@@ -241,7 +254,11 @@ mod tests {
         let p = script(d.path(), "sleep 5 &\necho hostname x", 0o755);
         let start = Instant::now();
         let r = run_fresh(&p, d.path(), Duration::from_millis(500));
-        assert!(r.is_err(), "a pipe held past the limit is a timeout: {r:?}");
+        assert_eq!(
+            r,
+            Err(RunError::TimedOut),
+            "a pipe held past the limit is a timeout"
+        );
         assert!(
             start.elapsed() < Duration::from_secs(3),
             "the drain is never joined: {:?}",
@@ -254,7 +271,9 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = script(d.path(), "head -c 400000 /dev/zero\nsleep 5", 0o755);
         let start = Instant::now();
-        let e = run_fresh(&p, d.path(), Duration::from_secs(10)).unwrap_err();
+        let Err(RunError::Failed(e)) = run_fresh(&p, d.path(), Duration::from_secs(10)) else {
+            panic!("an oversized output is a failure");
+        };
         assert!(e.contains("printed more than 256 KiB"), "{e}");
         assert!(
             start.elapsed() < Duration::from_secs(3),
@@ -271,7 +290,9 @@ mod tests {
             "for i in $(seq 1 30); do echo line$i >&2; done\nexit 255",
             0o755,
         );
-        let e = run_fresh(&p, d.path(), Duration::from_secs(10)).unwrap_err();
+        let Err(RunError::Failed(e)) = run_fresh(&p, d.path(), Duration::from_secs(10)) else {
+            panic!("a non-zero exit is a failure");
+        };
         assert!(e.starts_with("exited with"), "{e}");
         assert!(
             e.contains("line30") && e.contains("line11"),

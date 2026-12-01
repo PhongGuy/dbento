@@ -12,11 +12,12 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DEFAULT_PORT: u16 = 22;
-/// How long one `ssh -G` call may take.
-const OPENSSH_LIMIT: Duration = Duration::from_secs(10);
+/// The total time for every `ssh -G` call one resolve makes: the target alias and all of its
+/// jump hosts share it, so a slow machine gets room and a hang stops once.
+const OPENSSH_BUDGET: Duration = Duration::from_secs(30);
 pub(super) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// The keys OpenSSH tries when nothing names one, in its order.
 pub(super) const DEFAULT_KEYS: [&str; 3] = ["id_ed25519", "id_ecdsa", "id_rsa"];
@@ -227,7 +228,15 @@ pub fn resolve_ssh(
 ) -> Result<ResolvedSsh, SshResolveError> {
     let ssh = conn.ssh().ok_or(SshResolveError::NoSsh)?;
     if let Some((program, config)) = &home.openssh {
-        return resolve_with_openssh(conn, ssh, ws_dir, home, program, config.as_deref());
+        return resolve_with_openssh(
+            conn,
+            ssh,
+            ws_dir,
+            home,
+            program,
+            config.as_deref(),
+            OPENSSH_BUDGET,
+        );
     }
     let alias = ssh.host();
     let file = home.dir.join(".ssh").join("config");
@@ -395,8 +404,8 @@ fn default_keys(home: &SshHome) -> Vec<PathBuf> {
 }
 
 /// `conn` (whose ssh table is `ssh`) resolved by `program -G` against a `-F none` baseline,
-/// run in the SSH home so a relative key path means the same to ssh and to dbento. Every
-/// failure refuses.
+/// run in the SSH home so a relative key path means the same to ssh and to dbento. All calls
+/// share `budget`; every failure refuses.
 fn resolve_with_openssh(
     conn: &ConnectionConfig,
     ssh: &SshConfig,
@@ -404,7 +413,11 @@ fn resolve_with_openssh(
     home: &SshHome,
     program: &Path,
     config: Option<&Path>,
+    budget: Duration,
 ) -> Result<ResolvedSsh, SshResolveError> {
+    // One deadline for the whole resolve: each later call gets only the time the earlier
+    // ones left.
+    let deadline = Instant::now() + budget;
     let alias = ssh.host();
     if !openssh::valid_alias(alias) {
         return Err(SshResolveError::BadHost {
@@ -438,8 +451,15 @@ fn resolve_with_openssh(
             }
             args.extend(overlay.iter().cloned());
             args.extend(["--".into(), alias.into()]);
-            let out = openssh::run(program, &args, &home.dir, OPENSSH_LIMIT)
-                .map_err(|message| failed(alias, message))?;
+            let out = openssh::run(program, &args, &home.dir, deadline).map_err(|e| match e {
+                openssh::RunError::TimedOut => failed(
+                    alias,
+                    format!(
+                        "did not finish within {budget:?} (all ssh -G calls for this host and its jump hosts share that time); a slow Match exec command or a busy machine can cause this"
+                    ),
+                ),
+                openssh::RunError::Failed(message) => failed(alias, message),
+            })?;
             String::from_utf8(out)
                 .map_err(|_| failed(alias, "printed output that is not UTF-8".to_owned()))
         };
@@ -552,5 +572,118 @@ pub(super) fn expand_key(written: &str, home: &SshHome, ws_dir: &Path) -> PathBu
     match written.strip_prefix("~/") {
         Some(rest) => home.dir.join(rest),
         None => ws_dir.join(written),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{SshHome, SshResolveError, resolve_with_openssh};
+    use crate::{ConnectionConfig, Workspace};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    #[expect(
+        clippy::unwrap_used,
+        reason = "a fixture that cannot be built fails the test"
+    )]
+    /// A connection tunnelled through the ssh alias `target`.
+    fn conn() -> ConnectionConfig {
+        let text = "dbento = 1\n[connections.c]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.c.ssh]\nhost = \"target\"\n";
+        Workspace::from_text(PathBuf::from("/w"), Path::new("/w/dbento.toml"), text)
+            .unwrap()
+            .declared("c")
+            .unwrap()
+            .clone()
+    }
+
+    #[expect(
+        clippy::unwrap_used,
+        reason = "a fixture that cannot be built fails the test"
+    )]
+    /// A fake ssh that runs `pause` and then prints `ssh -G` output naming the alias as its
+    /// host; when `jump` is set, the real (not `-F none`) output for `target` routes via `inner`.
+    fn fake_ssh(dir: &Path, pause: &str, jump: bool) -> PathBuf {
+        let route = if jump {
+            "[ \"$last\" = target ] && [ $none = 0 ] && echo 'proxyjump inner'"
+        } else {
+            ":"
+        };
+        let body = format!(
+            "#!/bin/sh\n{pause}\nnone=0; prev=\nfor a; do [ \"$prev\" = -F ] && [ \"$a\" = none ] && none=1; prev=$a; last=$a; done\nprintf 'user tester\\nhostname %s\\nport 22\\ncanonicalizehostname false\\nidentityfile ~/.ssh/id_rsa\\nglobalknownhostsfile /etc/ssh/ssh_known_hosts\\nuserknownhostsfile /home/t/.ssh/known_hosts\\nrevokedhostkeys none\\nconnecttimeout none\\n' \"$last\"\n{route}\nexit 0\n"
+        );
+        let p = dir.join("ssh");
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    #[expect(
+        clippy::unwrap_used,
+        reason = "a fixture that cannot be built fails the test"
+    )]
+    /// `resolve_with_openssh` with `budget`, once more when a sibling test's fork still held
+    /// the fresh script open.
+    fn resolve(program: &Path, budget: Duration) -> Result<super::ResolvedSsh, SshResolveError> {
+        let home_dir = tempfile::tempdir().unwrap();
+        let mut home = SshHome::new(home_dir.path(), "tester");
+        home.openssh = Some((program.to_path_buf(), None));
+        let conn = conn();
+        let ssh = conn.ssh().unwrap();
+        let once =
+            || resolve_with_openssh(&conn, ssh, Path::new("/w"), &home, program, None, budget);
+        let first = once();
+        if let Err(SshResolveError::OpenSsh { message, .. }) = &first
+            && message.contains("Text file busy")
+        {
+            return once();
+        }
+        first
+    }
+
+    #[test]
+    fn the_budget_covers_every_call_of_a_jump_chain() {
+        let d = tempfile::tempdir().unwrap();
+        let p = fake_ssh(d.path(), "sleep 0.4", true);
+        let start = Instant::now();
+        let r = resolve(&p, Duration::from_secs(1));
+        assert!(
+            matches!(&r, Err(SshResolveError::OpenSsh { message, .. }) if message.contains("did not finish within 1s")),
+            "four 0.4s calls overrun a 1s budget: {r:?}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "stopped near the budget: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_shared_budget_leaves_a_normal_resolve_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let p = fake_ssh(d.path(), "sleep 0.4", false);
+        let r = resolve(&p, Duration::from_millis(1500)).unwrap();
+        assert_eq!(r.host_name, "target", "the two calls fit the budget");
+        assert!(r.jumps.is_empty(), "a direct route");
+    }
+
+    #[test]
+    fn a_hung_match_exec_is_stopped_at_the_budget_with_a_plain_reason() {
+        let d = tempfile::tempdir().unwrap();
+        let p = fake_ssh(d.path(), "sleep 30", false);
+        let start = Instant::now();
+        let r = resolve(&p, Duration::from_millis(300));
+        let Err(SshResolveError::OpenSsh { message, .. }) = &r else {
+            panic!("a hung ssh is an OpenSsh error: {r:?}");
+        };
+        assert!(
+            message.contains("Match exec") && message.contains("share"),
+            "{message}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "stopped at the budget: {:?}",
+            start.elapsed()
+        );
     }
 }
