@@ -55,6 +55,7 @@ fn handler(enabled: bool, props: &[(&str, &str)]) -> RawHandler {
     RawHandler {
         enabled,
         properties,
+        ..Default::default()
     }
 }
 

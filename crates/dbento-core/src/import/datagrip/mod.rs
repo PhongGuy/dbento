@@ -3,6 +3,7 @@
 mod forest;
 mod map;
 mod queries;
+mod ssh;
 mod xml;
 
 pub(crate) use forest::clean_folder;

@@ -56,7 +56,13 @@ fn users_and_passwords_are_read_per_connection_id() {
         ),
         (Some("viewer"), true)
     );
-    assert!(!creds.contains_key("pg-3"));
+    assert_eq!(
+        (
+            creds["pg-3"].user.as_deref(),
+            creds["pg-3"].ssh_user.as_deref()
+        ),
+        (None, Some("jump"))
+    );
     let text = format!("{creds:?}");
     assert!(!text.contains("fake-") && text.contains("clerk"), "{text}");
 }
@@ -145,4 +151,41 @@ fn the_committed_fixture_files_decrypt_to_their_fake_plaintext() {
         assert_eq!(&decrypt(&bytes).unwrap()[..], plain.as_bytes(), "{file}");
         assert_eq!(encrypt(plain.as_bytes(), iv), bytes, "{file}");
     }
+}
+
+#[test]
+fn the_tunnel_node_gives_the_tunnel_login_and_jump_passwords_but_never_the_inline_key() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let plain = br##"{"pg-1":{"#connection":{"user":"clerk"},"network/ssh_tunnel":{"user":"jump","password":"fake-ssh-pw","keyValue":"fake-ssh-key","jumpServer0.password":"fake-ssh-hop-0","jumpServer1.password":"fake-ssh-hop-1","jumpServerX.password":"fake-ssh-odd","save-password":true}},"pg-2":{"network/ssh_tunnel/profile/corp":{"user":"p","password":"fake-ssh-profile"}}}"##;
+    let creds = read_credentials(&write(&dir, &encrypt(plain, IV)), true).unwrap();
+    let pg1 = &creds["pg-1"];
+    assert_eq!(
+        (
+            pg1.ssh_user.as_deref(),
+            pg1.ssh_password.as_ref().map(Secret::expose)
+        ),
+        (Some("jump"), Some("fake-ssh-pw"))
+    );
+    let hops: Vec<(usize, &str)> = pg1
+        .jump_passwords
+        .iter()
+        .map(|(i, s)| (*i, s.expose()))
+        .collect();
+    assert_eq!(hops, [(0, "fake-ssh-hop-0"), (1, "fake-ssh-hop-1")]);
+    assert!(
+        creds
+            .get("pg-2")
+            .is_none_or(|c| c.ssh_user.is_none() && c.ssh_password.is_none())
+    );
+    assert!(!format!("{creds:?}").contains("fake-ssh"));
+    let without = read_credentials(&write(&dir, &encrypt(plain, IV)), false).unwrap();
+    let pg1 = &without["pg-1"];
+    assert_eq!(
+        (
+            pg1.ssh_user.as_deref(),
+            pg1.ssh_password.is_none(),
+            pg1.jump_passwords.is_empty()
+        ),
+        (Some("jump"), true, true)
+    );
 }
