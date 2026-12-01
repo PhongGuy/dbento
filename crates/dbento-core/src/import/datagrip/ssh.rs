@@ -5,6 +5,7 @@ use super::xml::{parse, read_text};
 use crate::SshAuth;
 use crate::import::model::{SkipReason, SshDraft, SshGap, WarningKind};
 use crate::import::pg::parse_port;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -56,13 +57,17 @@ pub(crate) fn read_ssh_configs(
 }
 
 /// The tunnel `cfg` describes, unvalidated, with a warning per setting it drops. A proxy, or a
-/// `connectionConfig` that cannot be read, is `Proxy`; a bad port is `SshTunnel(BadHost)`.
+/// `connectionConfig` that cannot be read, is `Proxy`; a port of 0 is unset and any other
+/// bad port is `SshTunnel(BadHost)`.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn tunnel(cfg: &RawSshConfig) -> Result<(SshDraft, Vec<WarningKind>), SkipReason> {
     let mut warnings = Vec::new();
     let dropped = |key: &str| WarningKind::DroppedParameter(format!("ssh.{key}"));
-    let port = parse_port(cfg.port.as_deref().unwrap_or(""))
-        .map_err(|_| SkipReason::SshTunnel(SshGap::BadHost))?;
+    // A port of 0 is DataGrip's "unset", as a missing one is.
+    let port = match cfg.port.as_deref() {
+        None | Some("0") => None,
+        Some(p) => parse_port(p).map_err(|_| SkipReason::SshTunnel(SshGap::BadHost))?,
+    };
 
     // OPEN_SSH leaves sign-in to `~/.ssh/config`; no type with a key path means a key.
     let auth = match cfg.auth_type.as_deref() {
@@ -75,25 +80,32 @@ pub(crate) fn tunnel(cfg: &RawSshConfig) -> Result<(SshDraft, Vec<WarningKind>),
             None
         }
     };
-    // A path through an IDE macro such as `$USER_HOME$` cannot be written as given.
+    // A key path counts only under key auth, and one through an IDE macro such as
+    // `$USER_HOME$` cannot be written as given; either way it is dropped with a warning.
     let identity_file = match &cfg.key_path {
-        Some(path) if auth == Some(SshAuth::Key) && path.contains('$') => {
+        Some(path) if auth == Some(SshAuth::Key) && !path.contains('$') => Some(path.clone()),
+        Some(_) => {
             warnings.push(dropped("keyPath"));
             None
         }
-        Some(path) if auth == Some(SshAuth::Key) => Some(path.clone()),
-        Some(_) | None => None,
+        None => None,
     };
 
     if let Some(text) = &cfg.connection_config {
-        let Ok(serde_json::Value::Object(config)) = serde_json::from_str(text) else {
+        let Ok(Value::Object(config)) = serde_json::from_str(text) else {
             return Err(SkipReason::Proxy);
         };
-        let proxy_host = config
-            .get("proxyParams")
-            .and_then(|p| p.get("proxyHost"))
-            .and_then(serde_json::Value::as_str);
-        if proxy_host.is_some_and(|h| !h.is_empty()) {
+        // Fail safe: anything but an absent, null or empty proxy host may be a proxy.
+        let no_proxy = match config.get("proxyParams") {
+            None | Some(Value::Null) => true,
+            Some(Value::Object(params)) => match params.get("proxyHost") {
+                None | Some(Value::Null) => true,
+                Some(Value::String(h)) => h.is_empty(),
+                Some(_) => false,
+            },
+            Some(_) => false,
+        };
+        if !no_proxy {
             return Err(SkipReason::Proxy);
         }
         let mut keys: Vec<&String> = config.keys().filter(|k| *k != "proxyParams").collect();

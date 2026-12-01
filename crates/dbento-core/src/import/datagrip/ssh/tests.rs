@@ -1,7 +1,7 @@
 //! `sshConfigs.xml` read from the project, then the config folders, and mapped to a tunnel.
 use super::*;
 use crate::SshAuth;
-use crate::import::model::{SkipReason, WarningKind};
+use crate::import::model::{SkipReason, SshGap, WarningKind};
 
 const CONFIGS: &str = r#"<application><component name="SshConfigs"><configs>
   <sshConfig authType="PASSWORD" host="gate.example" id="pw" port="2222" username="ops" useOpenSSHConfig="true" />
@@ -13,6 +13,14 @@ const CONFIGS: &str = r#"<application><component name="SshConfigs"><configs>
   <sshConfig host="gate.example" id="proxied" connectionConfig="{&quot;proxyParams&quot;:{&quot;proxyHost&quot;:&quot;proxy.example&quot;,&quot;proxyPort&quot;:3128}}" />
   <sshConfig host="gate.example" id="alive" connectionConfig="{&quot;serverAliveInterval&quot;:30,&quot;proxyParams&quot;:{&quot;proxyHost&quot;:&quot;&quot;}}" />
   <sshConfig host="gate.example" id="garbled" connectionConfig="{not json" />
+  <sshConfig host="gate.example" id="zero" port="0" />
+  <sshConfig host="gate.example" id="badport" port="70000" />
+  <sshConfig authType="PASSWORD" host="gate.example" id="pw-key" keyPath="/k" />
+  <sshConfig authType="OPEN_SSH" host="gate.example" id="openssh-key" keyPath="/k" />
+  <sshConfig authType="SOMETHING_NEW" host="gate.example" id="odd-key" keyPath="/k" />
+  <sshConfig host="gate.example" id="proxy-list" connectionConfig="{&quot;proxyParams&quot;:[&quot;proxy.example&quot;]}" />
+  <sshConfig host="gate.example" id="proxy-number" connectionConfig="{&quot;proxyParams&quot;:{&quot;proxyHost&quot;:3128}}" />
+  <sshConfig host="gate.example" id="proxy-null" connectionConfig="{&quot;proxyParams&quot;:{&quot;proxyHost&quot;:null},&quot;x&quot;:null}" />
 </configs></component></application>"#;
 
 fn ssh_of(id: &str) -> Result<(SshDraft, Vec<WarningKind>), SkipReason> {
@@ -133,5 +141,37 @@ fn the_project_file_wins_then_folders_in_order_and_missing_files_are_fine() {
         read_ssh_configs(empty.path(), &[empty.path().join("nope")])
             .unwrap()
             .is_empty()
+    );
+}
+
+#[test]
+fn a_zero_port_is_unset_and_an_out_of_range_one_is_a_bad_host() {
+    assert_eq!(ssh_of("zero").unwrap().0.port, None);
+    assert_eq!(
+        ssh_of("badport").err(),
+        Some(SkipReason::SshTunnel(SshGap::BadHost))
+    );
+}
+
+#[test]
+fn a_key_path_outside_key_auth_is_dropped_with_a_warning() {
+    for id in ["pw-key", "openssh-key", "odd-key"] {
+        let (d, w) = ssh_of(id).unwrap();
+        assert!(d.identity_file.is_none(), "{id}");
+        assert!(
+            w.contains(&WarningKind::DroppedParameter("ssh.keyPath".into())),
+            "{id}: {w:?}"
+        );
+    }
+}
+
+#[test]
+fn proxy_params_that_cannot_rule_out_a_proxy_skip() {
+    for id in ["proxy-list", "proxy-number"] {
+        assert_eq!(ssh_of(id).err(), Some(SkipReason::Proxy), "{id}");
+    }
+    assert_eq!(
+        ssh_of("proxy-null").unwrap().1,
+        [WarningKind::DroppedParameter("ssh.x".into())]
     );
 }
