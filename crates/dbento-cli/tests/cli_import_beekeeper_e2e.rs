@@ -140,6 +140,11 @@ fn the_modern_report_then_a_rerun_that_changes_nothing() {
         },
         {
           "action": "add",
+          "from": "Tunnelled",
+          "name": "tunnelled"
+        },
+        {
+          "action": "add",
           "from": "Broken secret",
           "name": "broken-secret"
         },
@@ -157,6 +162,7 @@ fn the_modern_report_then_a_rerun_that_changes_nothing() {
         "dbento secret set local-socket",
         "dbento secret set client-certs",
         "dbento secret set iam",
+        "dbento secret set tunnelled",
         "dbento secret set broken-secret",
         "dbento secret set orders-db-2"
       ],
@@ -197,6 +203,7 @@ fn the_modern_report_then_a_rerun_that_changes_nothing() {
           "orders-db",
           "reporting-ro",
           "client-certs",
+          "tunnelled",
           "orders-db-2"
         ],
         "present": [],
@@ -208,12 +215,6 @@ fn the_modern_report_then_a_rerun_that_changes_nothing() {
           "from": "Cockroach",
           "kind": "data_source",
           "reason": "unsupported_driver"
-        },
-        {
-          "detail": "config_missing",
-          "from": "Tunnelled",
-          "kind": "data_source",
-          "reason": "ssh_tunnel"
         },
         {
           "from": "Cloud",

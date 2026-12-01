@@ -91,7 +91,7 @@ fn skips_are_checked_cloud_then_driver_then_ssh() {
         connection_type: Some("postgresql".into()),
         ..local
     };
-    assert_eq!(skip(&ssh), SkipReason::SshTunnel(SshGap::ConfigMissing));
+    assert_eq!(skip(&ssh), SkipReason::SshTunnel(SshGap::BadHost));
 }
 
 #[test]
@@ -439,7 +439,7 @@ fn mysql_sockets_iam_azure_tunnels_ports_and_missing_users() {
             socket_path_enabled: true,
             ..base()
         }),
-        SkipReason::SshTunnel(SshGap::ConfigMissing)
+        SkipReason::SshTunnel(SshGap::BadHost)
     );
     assert_eq!(
         skip(&RawConnection {
