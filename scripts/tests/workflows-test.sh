@@ -138,7 +138,8 @@ test_ci_checks_each_feature_alone() {
 }
 
 # The Windows run is opt-in from a dispatch, builds what the release ships with the release's
-# Windows features, and runs only updater tests, since the runner has no podman.
+# Windows features, and runs only tests that need no database server, since the runner has no
+# podman: the updater, add to workspace, script save and workspace text files.
 test_ci_windows_run_is_opt_in() {
   local dispatch job features
   dispatch=$(awk '/^  workflow_dispatch:$/ { on = 1; next } on && /^([a-z]|  [a-z])/ { on = 0 } on' "$CI")
@@ -163,8 +164,12 @@ test_ci_windows_run_is_opt_in() {
   done
   grep -qxF "        run: cargo test --locked -p dbento-cli $features --test integration -- cli_self_update::" <<<"$job" \
     || fail "the windows job does not run the CLI self-update tests"
-  grep -qxF "        run: cargo test --locked -p dbento-app $features --test integration -- update_arm:: update_banner:: update_quit:: updates::" <<<"$job" \
-    || fail "the windows job does not run the app update tests"
+  for m in update_arm:: update_banner:: update_quit:: updates:: add_to_workspace:: script_save::; do
+    grep -qE "^        run: cargo test --locked -p dbento-app $features --test integration -- (.* )?$m( |$)" <<<"$job" \
+      || fail "the windows job does not run the app $m tests"
+  done
+  grep -qE "^        run: cargo test --locked -p dbento-workspace --test integration -- (.* )?text_files::( |$)" <<<"$job" \
+    || fail "the windows job does not run the workspace text_files:: tests"
   if grep -qE 'DOCKER_HOST|ACCEPT_EULA' <<<"$job"; then fail "the windows job reaches for containers"; fi
 }
 
