@@ -214,32 +214,6 @@ OpenSSH's:
 - the name matched is the host on port 22 and `[host]:port` on any other port, so
   `*.example.com` does not match `[db.example.com]:2222`; write `[*.example.com]:2222` for that.
 
-### Imported tunnels
-
-`dbento import` writes a source's tunnel as this table, using only `host`, `port`, `user`,
-`auth`, `identity_file` and `jump`. It never writes `keepalive` or a secret. A port the source
-leaves unset (or sets to 0, DataGrip's unset) is left out, and so is `jump` when the source has
-no jump hosts, so a `ProxyJump` in `~/.ssh/config` still applies. What each reader carries:
-
-- DataGrip: the SSH configuration a data source names by id, looked up in the project's `.idea`
-  and then in each JetBrains product folder's `options/sshConfigs.xml`, newest first; the first
-  match wins. A key path under any auth but key, or one holding an IDE macro such as
-  `$USER_HOME$`, is dropped with a warning. A configuration with a proxy, or a proxy setting
-  that cannot be read, skips the data source. DataGrip has no jump hosts.
-- DBeaver: the tunnel and its jump hosts. A tunnel kept in a network profile is used only when
-  the profile's tunnel is enabled. A key pasted as text is never kept; with no key path beside
-  it, that gets a warning.
-- Beekeeper Studio: the tunnel, and its bastion host as the one `jump` entry. The bastion's key
-  file has no place in the table and is dropped with a warning.
-
-Host keys are always verified against `known_hosts`, so a source setting that skips that check
-is not carried over; DBeaver's gives an `ssh_host_key_verified` warning. A tunnel Dbento cannot
-express (a remote forward, an unreadable network profile, more than 8 jump hosts, a host or
-user it cannot write, or a SQLite connection) skips its connection with an `ssh_tunnel` reason
-whose detail names the gap; a tunnelled Postgres unix socket is skipped as `unix_socket`. SSH passwords and key passphrases saved by DBeaver or
-Beekeeper Studio go to the keychain under the login the tunnel resolves to; one already there
-is kept. Every SSH secret still missing is listed as a `dbento secret set` step.
-
 `@cert-authority *` trusts that CA for every host Dbento connects to, jump hosts included. Name
 only the hosts the CA really signs for.
 
@@ -268,6 +242,34 @@ For signing in, Dbento offers user certificates held by the SSH agent, and `<ide
 next to a key file it opens. A certificate is not offered when it belongs to another key, is a host
 certificate, or is outside its validity period, and a failed sign-in says why. RSA certificate files
 are skipped (load them into the agent with `ssh-add`). `CertificateFile` is ignored, not refused.
+
+### Imported tunnels
+
+`dbento import` writes a source's tunnel as this table, using only `host`, `port`, `user`,
+`auth`, `identity_file` and `jump`. It never writes `keepalive` or a secret. A port the source
+leaves unset (or sets to 0, DataGrip's unset) is left out, and so is `jump` when the source has
+no jump hosts, so a `ProxyJump` in `~/.ssh/config` still applies. What each reader carries:
+
+- DataGrip: the SSH configuration a data source names by id, looked up in the project's `.idea`
+  and then in each JetBrains product folder's `options/sshConfigs.xml`, newest first; the first
+  match wins. A key path under any auth but key, or one holding an IDE macro such as
+  `$USER_HOME$`, is dropped with a warning. A configuration with a proxy, or a proxy setting
+  that cannot be read, skips the data source. DataGrip has no jump hosts.
+- DBeaver: the tunnel and its jump hosts. A tunnel kept in a network profile is used only when
+  the profile's tunnel is enabled. A key pasted as text is never kept; with no key path beside
+  it, that gets a warning.
+- Beekeeper Studio: the tunnel, and its bastion host as the one `jump` entry. The bastion's key
+  file has no place in the table and is dropped with a warning.
+
+Host keys are always verified against `known_hosts`, so a source setting that skips that check
+is not carried over; DBeaver's gives an `ssh_host_key_verified` warning. A tunnel Dbento cannot
+express skips its connection with an `ssh_tunnel` reason whose detail names the gap: an SSH
+configuration id DataGrip names but no file holds (`config_missing`), a remote forward, an
+unreadable network profile, more than 8 jump hosts, a host or user it cannot write, or a SQLite
+connection. A tunnelled Postgres unix socket is skipped as `unix_socket`. SSH passwords and key
+passphrases saved by DBeaver or Beekeeper Studio go to the keychain under the login the tunnel
+resolves to; one already there is kept. Every SSH secret still missing is listed as a
+`dbento secret set` step.
 
 ## Secrets
 
