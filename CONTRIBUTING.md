@@ -15,7 +15,7 @@ If something is missing, I'll say what and help get the pull request over the li
 
 ## Requirements
 
-- Rust 1.99 or newer (the workspace's `rust-version` in `Cargo.toml`), from [rustup](https://rustup.rs).
+- Rust 1.100 or newer (the workspace's `rust-version` in `Cargo.toml`), from [rustup](https://rustup.rs).
 - A C and C++ compiler and libclang, for the bundled `pg_query` parser and DuckDB.
 - On Linux, the system libraries GPUI draws with. On Debian or Ubuntu, the same list CI installs:
 
@@ -135,10 +135,10 @@ Open an issue with one of the templates: bug report, feature request, looks wron
 
 ## Pilot QA
 
-The pilot crate (`tools/dbento-pilot`) runs the app under [gpui-pilot](https://github.com/PhongGuy/gpui-pilot) v0.10.0. `make pilot-check` and `make screenshots` need the `gpui-pilot` server on your `PATH`, or `GPUI_PILOT_BIN` naming it. Install it with:
+The pilot crate (`tools/dbento-pilot`) runs the app under [gpui-pilot](https://github.com/PhongGuy/gpui-pilot) v0.11.0. `make pilot-check` and `make screenshots` need the `gpui-pilot` server on your `PATH`, or `GPUI_PILOT_BIN` naming it. Install it with:
 
 ```sh
-cargo install --locked --git https://github.com/PhongGuy/gpui-pilot --tag v0.10.0 gpui-pilot
+cargo install --locked --git https://github.com/PhongGuy/gpui-pilot --tag v0.11.0 gpui-pilot
 ```
 
 `gpui-pilot.toml` tells the pilot how to build and launch Dbento. Headless mode runs `tools/dbento-pilot` against a fresh data directory, with an optional workspace folder as the launch argument; `DBENTO_PILOT_THEME` (`dark`, `light` or `system`, through the launch's `env`) seeds the theme, and `light` is the only way to a light shot, since the headless host reports a dark system. Session mode runs the optimised `dbento-app` from the `timing` profile in a private KDE KWin session.

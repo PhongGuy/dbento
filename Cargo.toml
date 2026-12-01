@@ -7,7 +7,7 @@ exclude = ["vendor/tiberius", "vendor/mongodb"]
 [workspace.package]
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 
 # The Rust rules as lints, so CI enforces them; every crate opts in with `[lints] workspace = true`.
@@ -100,7 +100,7 @@ assert_cmd = "2.2.2"
 insta = { version = "1.49.0", features = ["json"] }
 similar = "2.7.0"
 sha2 = "0.11.0"
-gpui-kit = { version = "=0.11.0", features = ["tree-sitter", "tree-sitter-bash", "tree-sitter-javascript", "tree-sitter-sql"] }
+gpui-kit = { version = "=0.12.0", features = ["tree-sitter", "tree-sitter-bash", "tree-sitter-javascript", "tree-sitter-sql"] }
 async-channel = "2.5.0"
 rust-embed = { version = "=8.13.0", features = ["debug-embed"] }
 dirs = "7.0.0"
