@@ -190,3 +190,29 @@ fn rename_trims_the_name_and_refuses_a_blank_one(cx: &mut TestAppContext) {
         Some("orders")
     );
 }
+
+// A tab bound to an outside script is named by its file, as a saved query is, so Rename
+// neither shows from the menu nor opens when asked directly.
+#[gpui_kit::test]
+fn a_script_tab_is_not_renamed(cx: &mut TestAppContext) {
+    let d = tempfile::tempdir().unwrap();
+    let q = std::fs::canonicalize(d.path()).unwrap().join("q.sql");
+    std::fs::write(&q, "SELECT 1").unwrap();
+    let o = crate::support::restored_outside(cx, &q, None, true);
+    tab_menu(cx, &o, 0);
+    click_id(cx, o.win, "tab-menu-rename");
+    assert!(
+        !present(cx, o.win, "save-name"),
+        "the menu offers no rename"
+    );
+    let shell = o.shell.clone();
+    cx.update_window(o.win, |_, w, cx| {
+        shell.update(cx, |s, cx| s.rename_tab(0, w, cx));
+    })
+    .unwrap();
+    assert!(!present(cx, o.win, "save-name"), "no name is asked");
+    assert_eq!(
+        label_of(cx, o.win, ("tab", 0usize)).as_deref(),
+        Some("q.sql")
+    );
+}

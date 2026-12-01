@@ -2864,12 +2864,12 @@ impl Shell {
     }
 
     /// Asks for a label (`confirm::ask_text`, initial: the current title, empty refused);
-    /// nothing on a file tab, whose title stays its file name.
+    /// nothing on a tab bound to a saved query or script, whose title stays its file name.
     pub fn rename_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(ix) else {
             return;
         };
-        if tab.read(cx).file().is_some() {
+        if binding_of(tab, cx).is_some() {
             return;
         }
         let spec = TextAsk {
@@ -7623,7 +7623,7 @@ fn tab_menu(menu: PopupMenu, weak: &WeakEntity<Shell>, cx: &mut App) -> PopupMen
         let Some(tab) = s.tab_menu_target.and_then(|ix| s.tabs.get(ix)) else {
             return menu;
         };
-        (tab.entity_id(), tab.read(cx).file().is_some())
+        (tab.entity_id(), binding_of(tab, cx).is_some())
     };
     let act = |f: fn(&mut Shell, usize, &mut Window, &mut Context<Shell>)| {
         let weak = weak.clone();
