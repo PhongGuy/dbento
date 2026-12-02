@@ -180,6 +180,12 @@ impl ProxyReport {
         self.status.get().copied()
     }
 
+    /// Whether the command ended by itself in failure: a non-zero exit, or a signal Dbento
+    /// did not send. Then its report alone explains a failed connect.
+    pub(crate) fn failed_by_itself(&self) -> bool {
+        !self.signalled.load(Ordering::SeqCst) && self.status().is_some_and(|s| !s.success())
+    }
+
     /// The last 20 stderr lines (`openssh::tail` of the rolling buffer).
     pub(crate) fn tail(&self) -> String {
         tail(&locked(&self.stderr))

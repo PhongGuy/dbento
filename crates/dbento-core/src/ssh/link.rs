@@ -27,6 +27,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const KEEPALIVE_MAX: usize = 3;
 
 /// What a ProxyCommand left behind; no command runs off Unix, so there is never one there.
 #[cfg(unix)]
@@ -56,8 +57,11 @@ impl Report {
     fn tail(&self) -> String {
         match *self {}
     }
+
+    fn failed_by_itself(&self) -> bool {
+        match *self {}
+    }
 }
-const KEEPALIVE_MAX: usize = 3;
 
 /// Where SSH reads from: the home holding `~/.ssh`, Dbento's own known_hosts file and the
 /// ssh-agent socket, if any.
@@ -757,9 +761,17 @@ async fn key_exchange(
             if let Some(refused) = refusal(end, verdict) {
                 return Err(refused);
             }
-            // After a proxy failure russh only saw the pipe close; the command's exit says why.
             let why = match end.proxy.get() {
-                Some(report) => report.explain().await,
+                Some(report) => {
+                    // A command that failed by itself is the cause; while it was healthy, the
+                    // SSH error is, and the report only adds context.
+                    let explained = report.explain().await;
+                    if report.failed_by_itself() {
+                        explained
+                    } else {
+                        format!("{e}; {explained}")
+                    }
+                }
                 None => e.to_string(),
             };
             // Fired only now, so a stop it causes cannot hide the command's own exit.
@@ -1161,6 +1173,26 @@ mod tests {
             }
             Err(other) => panic!("{other:?}"),
             Ok(_) => panic!("a proxy that exits cannot carry a handshake"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_live_proxy_keeps_the_ssh_error_beside_its_report() {
+        let _serial = crate::ssh::proxy::SERIAL.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        // A 300-byte line with no newline is no SSH banner; the command itself stays healthy.
+        let end = proxied(
+            "sh -c 'printf %0300d 0; exec sleep 60'",
+            Duration::from_secs(5),
+        );
+        match key_exchange(None, &end, &quiet_env(dir.path()), true).await {
+            Err(ConnectError::SshConnect { message, .. }) => {
+                assert!(message.contains("invalid SSH version string"), "{message}");
+                assert!(message.contains("ProxyCommand `sh -c"), "{message}");
+            }
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("no SSH server answered"),
         }
     }
 
