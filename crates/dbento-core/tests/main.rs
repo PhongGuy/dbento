@@ -191,6 +191,8 @@ mod ssh_openssh;
 mod ssh_openssh_jump;
 mod ssh_openssh_real;
 mod ssh_postgres;
+#[cfg(unix)]
+mod ssh_proxy;
 mod ssh_redis;
 mod ssh_resolve;
 mod ssh_secrets;

@@ -191,6 +191,12 @@ flate2.workspace = true
 fast-socks5.workspace = true
 hickory-proto.workspace = true
 
+[[bin]]
+name = "dbento-test-bridge"
+path = "src/bin/dbento-test-bridge.rs"
+test = false
+doc = false
+
 [[test]]
 name = "integration"
 path = "tests/main.rs"
