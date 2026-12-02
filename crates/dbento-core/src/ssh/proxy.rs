@@ -329,7 +329,10 @@ pub(crate) fn stop_all() {
         .map(|(pgid, report)| (*pgid, Arc::clone(report)))
         .collect();
     for (pgid, report) in &snapshot {
-        report.signalled.store(true, Ordering::SeqCst);
+        // A leader that already exited keeps its own status; only its leftovers are stopped.
+        if report.status().is_none() {
+            report.signalled.store(true, Ordering::SeqCst);
+        }
         signal_group(*pgid, "-TERM");
     }
     let deadline = Instant::now() + STOP_ALL_GRACE;
@@ -657,6 +660,29 @@ mod tests {
         );
         assert!(rb.explain().await.ends_with("closed the connection"));
         drop((a, b));
+    }
+
+    #[tokio::test]
+    async fn stop_proxies_keeps_the_own_exit_of_a_proxy_only_clearing_its_children() {
+        let _serial = SERIAL.lock().await;
+        let home = tempfile::tempdir().unwrap();
+        // The leader exits 3 by itself; its child ignores SIGTERM, so the reaper holds the
+        // group registered through its grace while it clears it.
+        let cmd = "sh -c 'trap \"\" TERM; sleep 60 & exit 3'";
+        let (stream, report) = spawn(Path::new(SH), cmd, home.path()).unwrap();
+        let pgid = stream.pgid();
+        settles("the leader's own exit", Duration::from_secs(5), || {
+            report.status().is_some()
+        })
+        .await;
+        assert!(
+            live_groups().contains(&pgid),
+            "still registered while its child is cleared"
+        );
+        stop_all();
+        let text = report.explain().await;
+        assert!(text.contains("exited with exit status: 3"), "{text}");
+        drop(stream);
     }
 
     #[tokio::test]
