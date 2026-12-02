@@ -8,12 +8,14 @@ use super::{
     HostKey, HostKeyStatus, ResolvedSsh, SshHome, SshHop, SshResolveError, auth, resolve_ssh,
 };
 use crate::paths::StatePaths;
+use crate::pool::Reusable;
 use crate::secrets::SshSecrets;
 use crate::session::ConnectError;
 use crate::workspace::{ConnectionConfig, Workspace};
 use russh::client::{self, Handle, Msg};
 use russh::keys::{Algorithm, HashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::{ChannelOpenFailure, Disconnect, Preferred};
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::ErrorKind;
@@ -29,7 +31,7 @@ const KEEPALIVE_MAX: usize = 3;
 /// Where SSH reads from: the home holding `~/.ssh`, Dbento's own known_hosts file and the
 /// ssh-agent socket, if any.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SshEnv {
     home: SshHome,
     known_hosts: PathBuf,
@@ -246,7 +248,6 @@ impl SshLink {
     }
 
     /// True once the target or any jump host session has ended, or the target never opened.
-    #[cfg_attr(not(feature = "dynamodb"), allow(dead_code))] // only the AWS tunnel asks
     pub(crate) fn is_closed(&self) -> bool {
         self.target.as_ref().is_none_or(Handle::is_closed)
             || self.hops.iter().any(Handle::is_closed)
@@ -256,6 +257,12 @@ impl SshLink {
     #[cfg_attr(not(feature = "dynamodb"), allow(dead_code))] // only the AWS tunnel asks
     pub(crate) fn route(&self) -> &[String] {
         &self.route
+    }
+}
+
+impl Reusable for SshLink {
+    fn reusable(&self) -> bool {
+        !self.is_closed()
     }
 }
 
@@ -711,6 +718,17 @@ fn known_files(env: &SshEnv) -> Result<Vec<KnownFile>, String> {
             Err(e) => Err(format!("cannot read {}: {e}", path.display())),
         })
         .collect()
+}
+
+/// SHA-256 over `known_files(env)` in order, each file framed by its byte length so a line
+/// moved from one file to the other changes it; fails as `known_files` does.
+pub(crate) fn known_hosts_digest(env: &SshEnv) -> Result<[u8; 32], String> {
+    let mut hasher = Sha256::new();
+    for file in known_files(env)? {
+        hasher.update((file.text.len() as u64).to_le_bytes());
+        hasher.update(file.text.as_bytes());
+    }
+    Ok(hasher.finalize().into())
 }
 
 /// Why opening a channel failed, in words.
