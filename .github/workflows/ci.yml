@@ -2,8 +2,8 @@
 # `make check` runs locally, with a locked Cargo.lock, and also cross-checks Windows and checks
 # icons, notices and the release scripts. macOS runs clippy only, since tests need containers.
 # A third job checks each engine feature of the core and its shells on its own, and a fourth
-# drives the app through the headless gpui-pilot scenarios. A dispatch with `windows` set also
-# builds on Windows and runs the updater tests there, the only place its Windows code runs.
+# drives the app through the headless gpui-pilot scenarios. A fifth builds on Windows and runs
+# the updater tests there, the only place its Windows code runs.
 name: CI
 
 on:
@@ -11,11 +11,6 @@ on:
     branches: [master]
   pull_request:
   workflow_dispatch:
-    inputs:
-      windows:
-        description: Also build on windows-latest and run the updater tests there (bills 2x)
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -167,13 +162,12 @@ jobs:
       - name: Pilot scenarios
         run: make LOCKED=--locked PILOT_SKIP="$PILOT_SKIP" pilot-check
 
-  # Opt-in, run before a release: the release's Windows build, then the updater tests that
-  # need no database, since the runner has no podman.
+  # The release's Windows build, then the updater tests that need no database, since the
+  # runner has no podman. Runs on every push and pull request so it can be a required check.
   windows:
-    if: inputs.windows
     runs-on: windows-latest
-    # The first cold run sets this; ASSUMED until measured.
-    timeout-minutes: 90
+    # Twice the slowest of five dispatched runs (41 minutes).
+    timeout-minutes: 80
     defaults:
       run:
         shell: bash

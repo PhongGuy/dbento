@@ -1,8 +1,23 @@
-# Daily RustSec scan of both lockfiles: a new advisory against a crate we already lock is
-# published without any change on our side, so the push and PR gate alone would miss it.
+# RustSec scan of both lockfiles. A new advisory against a crate we already lock is published
+# without any change on our side, so it runs daily; it also runs when a manifest, a lockfile or
+# deny.toml changes, so a bump that brings in a flagged crate fails its own pull request. Not a
+# required check, since a path-filtered required check would leave other pull requests waiting.
 name: Advisories
 
 on:
+  push:
+    branches: [master]
+    paths:
+      - "**/Cargo.toml"
+      - "**/Cargo.lock"
+      - deny.toml
+      - .github/workflows/advisories.yml
+  pull_request:
+    paths:
+      - "**/Cargo.toml"
+      - "**/Cargo.lock"
+      - deny.toml
+      - .github/workflows/advisories.yml
   schedule:
     - cron: "41 5 * * *"
   workflow_dispatch:
