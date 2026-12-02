@@ -194,6 +194,7 @@ mod ssh_postgres;
 mod ssh_redis;
 mod ssh_resolve;
 mod ssh_secrets;
+mod ssh_share;
 mod ssh_support;
 mod ssh_surreal;
 mod ssh_topology;

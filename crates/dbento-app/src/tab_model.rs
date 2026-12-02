@@ -2805,7 +2805,7 @@ impl TabModel {
             let found = runner::resolve(&spec).await?;
             let mut options = catalog_options(found.conn.statement_timeout());
             options.key_passphrase = found.key_passphrase;
-            spec.ssh.apply(&mut options, found.ssh_secrets);
+            spec.ssh.apply_shared(&mut options, found.ssh_secrets);
             // The first connect may meet an unknown host key; the second, in `reread`, then
             // finds it trusted.
             let attempt = || {
@@ -3041,7 +3041,7 @@ impl TabModel {
             let found = runner::resolve(&spec).await.map_err(Err)?;
             let mut options = dbento_core::SessionOptions::default();
             options.key_passphrase = found.key_passphrase;
-            spec.ssh.apply(&mut options, found.ssh_secrets);
+            spec.ssh.apply_shared(&mut options, found.ssh_secrets);
             // A connect failure means nothing was sent, so meeting an unknown host key may ask
             // and retry once; it becomes a message so an SSH one carries its fix.
             let attempt = || {

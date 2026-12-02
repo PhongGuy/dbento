@@ -5717,6 +5717,7 @@ impl Shell {
             let conn = ws.connection(&name).ok_or_else(|| missing(&name))?;
             let mut options = SessionOptions::default();
             options.key_passphrase = key_passphrase;
+            // Signs in on its own SSH connection, so the typed login is what gets checked.
             ssh.apply(&mut options, ssh_secrets);
             // An unknown host key asks the user, as a tab's connect does, then tries once more.
             let attempt = || connect(ws, &conn, secret.clone(), options.clone());

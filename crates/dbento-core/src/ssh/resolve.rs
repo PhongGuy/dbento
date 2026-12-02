@@ -27,7 +27,7 @@ pub const MAX_JUMPS: usize = 8;
 /// The home whose `.ssh/config` and default keys are read, the OS user name, and the
 /// OpenSSH client that resolves aliases, if any.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SshHome {
     pub(super) dir: PathBuf,
     pub(super) user: String,
@@ -78,7 +78,7 @@ impl SshHome {
 
 /// A connection's SSH endpoint once `dbento.toml` and `~/.ssh/config` are merged.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ResolvedSsh {
     /// `ssh.host` as written.
     pub alias: String,
@@ -103,7 +103,7 @@ pub struct ResolvedSsh {
 /// One jump host on the way to the SSH server, resolved from its own config alone: it
 /// signs in by agent or key, never by password.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SshHop {
     /// The jump entry's host as written.
     pub alias: String,

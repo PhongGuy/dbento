@@ -12,6 +12,8 @@ mod openssh;
 mod prompt;
 pub use prompt::{SshPrompt, SshPromptCancelled, SshPromptField, SshPromptRequest, SshPrompter};
 mod resolve;
+mod share;
+pub use share::SshLinks;
 #[cfg(feature = "mongodb")]
 pub(crate) mod socks;
 mod ssh_g;
