@@ -20,6 +20,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -130,6 +131,8 @@ pub(crate) struct SshLink {
     channel_timeout: Duration,
     /// The jump host logins, outermost first, named when a channel open stalls.
     route: Vec<String>,
+    /// Set once a channel open stalls: the sessions on it keep it, but none join it.
+    retired: AtomicBool,
 }
 
 impl SshLink {
@@ -184,6 +187,7 @@ impl SshLink {
             runtime: tokio::runtime::Handle::current(),
             channel_timeout: resolved.connect_timeout,
             route: Vec::new(),
+            retired: AtomicBool::new(false),
         };
         let mut via: Vec<String> = Vec::new();
         let total = resolved.jumps.len();
@@ -233,6 +237,8 @@ impl SshLink {
                 .map(russh::Channel::into_stream)
                 .map_err(|e| refused(channel_refusal(e))),
             Err(_) => {
+                // A refusal leaves the link usable; only a stall suggests the route is unwell.
+                self.retired.store(true, Ordering::Relaxed);
                 let secs = self.channel_timeout.as_secs();
                 let suspect = if self.route.is_empty() {
                     "the SSH server may be stalled".to_owned()
@@ -262,7 +268,7 @@ impl SshLink {
 
 impl Reusable for SshLink {
     fn reusable(&self) -> bool {
-        !self.is_closed()
+        !self.is_closed() && !self.retired.load(Ordering::Relaxed)
     }
 }
 
@@ -905,6 +911,7 @@ mod tests {
             runtime: tokio::runtime::Handle::current(),
             channel_timeout: Duration::from_secs(1),
             route: Vec::new(),
+            retired: AtomicBool::new(false),
         };
         assert!(link.is_closed());
         assert!(link.route().is_empty());
