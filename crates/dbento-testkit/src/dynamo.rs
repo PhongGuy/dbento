@@ -397,7 +397,7 @@ fn client(endpoint: &str, region: &str) -> Client {
         .tls_provider(tls::Provider::Rustls(CryptoMode::Ring))
         .build_https();
     let conf = aws_sdk_dynamodb::Config::builder()
-        .behavior_version(BehaviorVersion::v2026_11_10())
+        .behavior_version(BehaviorVersion::v2026_11_17())
         .region(Region::new(region.to_owned()))
         .endpoint_url(endpoint)
         .credentials_provider(Credentials::new(

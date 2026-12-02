@@ -112,7 +112,7 @@ impl DynamoClient {
             timeouts = timeouts.operation_timeout(limit);
         }
         let mut config = aws_sdk_dynamodb::Config::builder()
-            .behavior_version(BehaviorVersion::v2026_11_10())
+            .behavior_version(BehaviorVersion::v2026_11_17())
             .retry_partition(own_retry_quota("dynamodb", &region))
             .region(Region::new(region))
             .timeout_config(timeouts.build())

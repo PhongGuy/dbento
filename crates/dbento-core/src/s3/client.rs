@@ -135,7 +135,7 @@ impl S3Client {
             .connect_timeout(CONNECT_TIMEOUT)
             .build();
         let mut config = aws_sdk_s3::Config::builder()
-            .behavior_version(BehaviorVersion::v2026_11_10())
+            .behavior_version(BehaviorVersion::v2026_11_17())
             .retry_partition(own_retry_quota("s3", &region))
             .region(Region::new(region))
             .credentials_provider(credentials)
