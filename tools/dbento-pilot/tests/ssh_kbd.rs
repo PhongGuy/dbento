@@ -77,9 +77,8 @@ async fn launch(f: &SshNet, kbd: &KbdSshd, ws: &Path, state: &Path) -> Pilot {
     pilot
 }
 
-/// Answers every prompt until `done` holds and no question has shown for `QUIET` (each session
-/// of the connection asks for itself, and a later one may start after the editor shows): the
-/// password into a masked field, the code into a plain one. Returns how many it answered.
+/// Answers every prompt until `done` holds and no question has shown for `QUIET`: the password
+/// into a masked field, the code into a plain one. Returns how many it answered.
 async fn answer_until(pilot: &Pilot, what: &str, done: impl Fn(&Value) -> bool) -> usize {
     const QUIET: Duration = Duration::from_secs(2);
     let deadline = Instant::now() + Duration::from_secs(90);
@@ -148,13 +147,14 @@ async fn a_one_time_code_server_is_answered_in_the_masked_prompt_then_the_query_
             json!({ "target": { "id": ["editor"] }, "text": "SELECT 41 + 1" }),
         )
         .await;
-    // Typing can start one more session (the editor's completion), which asks in turn.
+    // Typing can start one more session (the editor's completion); any question it asked
+    // would be answered and counted.
     answered += answer_until(&pilot, "no question over the editor", |_| true).await;
     click(&pilot, "run-all").await;
     answered += answer_until(&pilot, "the answer", |t| name(t, "cell-0-0") == Some("42")).await;
-    assert!(
-        answered >= 2,
-        "the password and the code were asked: {answered}"
+    assert_eq!(
+        answered, 2,
+        "one sign-in (the password, then the code) serves the tab, the completion and the run"
     );
 }
 

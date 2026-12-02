@@ -133,10 +133,11 @@ not after a server that listed `password` refused that password in the same conn
 server refused it before saying which methods it takes, the password still fills the question once).
 Every other question goes to a person: the app's prompt, or the terminal for `dbento` when stdin
 and stderr are both terminals. `auth = "password"` fills the password question but never asks a
-person. The MCP server never asks and refuses such a server. Each connect makes one attempt, each
-app session asks again (so a one-time-code server asks once per session; a time-based code may be
-reused within its window if the server allows it), and while someone types, a session to the same
-SSH address can time out when all four of its handshake slots are held. Answers are never stored or logged.
+person. The MCP server never asks and refuses such a server. Each connect makes one attempt, the
+app's sessions of one connection and its derived children share one SSH connection, so a
+one-time-code server asks once until it closes (Test connection always signs in on its own), and
+while someone types, a session to the same SSH address can time out when all four of its handshake
+slots are held. Answers are never stored or logged.
 
 For MongoDB, the hosts in `uri` and the members a replica set reports are resolved on the SSH
 host's side, while the SRV and TXT records of a `mongodb+srv` uri are resolved on this machine.

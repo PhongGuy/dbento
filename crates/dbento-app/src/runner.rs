@@ -791,7 +791,7 @@ async fn open_or_fix(
     } = resolve_or_fix(spec).await?;
     let mut options = options(&conn);
     options.key_passphrase = key_passphrase;
-    spec.ssh.apply(&mut options, ssh_secrets);
+    spec.ssh.apply_shared(&mut options, ssh_secrets);
     // An unknown host key waits on the app's one question for that server, then retries once.
     let attempt = || connect(&spec.workspace, &conn, secret.clone(), options.clone());
     let unknown = |e: &ConnectError| unknown_key(&spec.connection, e);

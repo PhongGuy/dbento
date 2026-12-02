@@ -49,7 +49,7 @@ use crate::ssh::{Dialer, HostKey, HostKeyProblem, SshEnv, SshLink, resolved, tun
 use crate::surreal::{cancel::SurrealCancel, driver::SurrealDriver};
 use crate::value::{ColumnInfo, ResultBatch};
 use crate::workspace::{ConnectionConfig, Engine, Workspace};
-use crate::{Secret, SshPrompter, SshSecrets};
+use crate::{Secret, SshLinks, SshPrompter, SshSecrets};
 
 /// Per-session overrides of the connection's configuration.
 #[non_exhaustive]
@@ -69,6 +69,9 @@ pub struct SessionOptions {
     /// Asks a person when an SSH server's keyboard-interactive login needs typed answers;
     /// `None` refuses such a login with [`ConnectError::SshPromptUnavailable`].
     pub ssh_prompter: Option<SshPrompter>,
+    /// Shares one signed-in SSH link among sessions with the same tunnel and secret owner;
+    /// `None` opens a link of the session's own.
+    pub ssh_links: Option<SshLinks>,
     /// The session runs only SQL that Dbento generated, so a database may enforce read-only
     /// by transaction alone. Other engines ignore it.
     pub trusted_sql: bool,
@@ -302,7 +305,7 @@ pub struct ServerInfo {
 
 /// Why [`connect`] failed.
 #[non_exhaustive]
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum ConnectError {
     /// The SQLite or DuckDB database file is missing; it is never created.
     #[error("database file {} does not exist", path.display())]
@@ -919,8 +922,15 @@ pub async fn connect(
             };
             let resolved = resolved(ws, conn, &env)?;
             let prompter = opts.ssh_prompter.as_ref();
-            let link = SshLink::open(conn, &resolved, &env, &params.ssh_secrets, prompter).await?;
-            Some(Arc::new(link))
+            let secrets = &params.ssh_secrets;
+            Some(match &opts.ssh_links {
+                Some(links) => {
+                    links
+                        .link(ws.dir(), conn, &resolved, &env, secrets, prompter)
+                        .await?
+                }
+                None => Arc::new(SshLink::open(conn, &resolved, &env, secrets, prompter).await?),
+            })
         }
     };
     if let Some(link) = &ssh {

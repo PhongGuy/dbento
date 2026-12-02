@@ -46,7 +46,7 @@ fn the_question_shows_the_fingerprint_and_declines_by_default() {
 }
 
 /// Postgres `name` through the fixture's SSH server, reading `db_host` as the bastion sees it.
-fn tunnelled(f: &SshNet, name: &str, db_host: &str) -> String {
+pub(crate) fn tunnelled(f: &SshNet, name: &str, db_host: &str) -> String {
     format!(
         "[connections.{name}]\nengine = \"postgres\"\nhost = \"{db_host}\"\nport = {}\ndatabase = \"{}\"\nuser = \"{}\"\ntls = \"off\"\nsecret = {{ env = \"{PW_VAR}\" }}\n[connections.{name}.ssh]\nhost = \"127.0.0.1\"\nport = {}\nuser = \"{SSH_USER}\"\nauth = \"password\"\n",
         f.db_port(),
@@ -56,9 +56,9 @@ fn tunnelled(f: &SshNet, name: &str, db_host: &str) -> String {
     )
 }
 
-struct Run {
-    win: AnyWindowHandle,
-    shell: Entity<dbento_app::shell::Shell>,
+pub(crate) struct Run {
+    pub(crate) win: AnyWindowHandle,
+    pub(crate) shell: Entity<dbento_app::shell::Shell>,
     known_hosts: PathBuf,
     _dir: tempfile::TempDir,
     _files: tempfile::TempDir,
@@ -66,7 +66,7 @@ struct Run {
 
 /// The app's tokio runtime. Each test enters it before starting the fixture, so the fixture
 /// (declared after the guard) drops while the runtime is still entered.
-fn runtime(cx: &mut TestAppContext) -> tokio::runtime::Handle {
+pub(crate) fn runtime(cx: &mut TestAppContext) -> tokio::runtime::Handle {
     support::init(cx);
     support::init_tokio(cx);
     cx.update(|cx| dbento_app::tokio_bridge::handle(cx))
@@ -75,7 +75,7 @@ fn runtime(cx: &mut TestAppContext) -> tokio::runtime::Handle {
 /// The app on `body` with the database password and each connection's SSH password (`x`, which
 /// the server refuses, for `bad`) in the environment; a non-empty `seed` is written as Dbento's
 /// known_hosts first.
-fn run(cx: &mut TestAppContext, f: &SshNet, body: &str, seed: &str) -> Run {
+pub(crate) fn run(cx: &mut TestAppContext, f: &SshNet, body: &str, seed: &str) -> Run {
     let (dir, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     std::fs::write(
         dir.path().join("dbento.toml"),
@@ -110,7 +110,7 @@ fn run(cx: &mut TestAppContext, f: &SshNet, body: &str, seed: &str) -> Run {
 }
 
 impl Run {
-    fn open(&self, cx: &mut TestAppContext, name: &str) {
+    pub(crate) fn open(&self, cx: &mut TestAppContext, name: &str) {
         let shell = self.shell.clone();
         cx.update_window(self.win, |_, w, cx| {
             shell.update(cx, |s, cx| s.open_connection_named(name, w, cx))
@@ -119,7 +119,10 @@ impl Run {
         cx.run_until_parked();
     }
     /// Each tab's connection, link and failure, in tab order.
-    fn tabs(&self, cx: &mut TestAppContext) -> Vec<(String, LinkState, Option<ConnectFailure>)> {
+    pub(crate) fn tabs(
+        &self,
+        cx: &mut TestAppContext,
+    ) -> Vec<(String, LinkState, Option<ConnectFailure>)> {
         self.shell.read_with(cx, |s, cx| {
             s.tabs()
                 .iter()
@@ -235,7 +238,7 @@ fn a_changed_key_is_refused_without_a_question(cx: &mut TestAppContext) {
 
 /// `tun` as a runner spec on `support::services(files)`, Dbento's known_hosts seeded with the
 /// fixture's key so the browse connects without a question.
-fn tunnelled_spec(f: &SshNet, dir: &Path, files: &Path) -> RunnerSpec {
+pub(crate) fn tunnelled_spec(f: &SshNet, dir: &Path, files: &Path) -> RunnerSpec {
     let toml = format!("dbento = 1\n{}", tunnelled(f, "tun", f.db_host()));
     std::fs::write(dir.join("dbento.toml"), toml).unwrap();
     let known_hosts = StatePaths::in_dir(files).ssh_known_hosts;
