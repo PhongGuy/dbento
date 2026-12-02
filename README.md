@@ -221,7 +221,7 @@ Some SSH servers sign in by asking questions (keyboard-interactive): a PAM passw
 
 Each connect makes one keyboard-interactive attempt, so a wrong answer means connecting again. A question left unanswered for five minutes ends the attempt. Two limits are worth knowing:
 
-- Each session the app opens signs in on its own, so a one-time-code server asks again: when the connection opens, and again when the editor's completion opens its own session. This lasts until sessions share one SSH connection. A time-based code may be reused within its window if the server allows it; a server that refuses a reused code needs the next one.
+- In the app, the sessions of one connection share one SSH connection: its tabs, the editor's completion, row rereads, saves and downloads, and those of its derived child connections. A one-time-code server asks once, when the connection opens. Test connection in the connection dialog always signs in on its own, so it checks what the form holds. The SSH connection closes with the last session on it, and the next session signs in again (a one-time-code server asks again). The command line and the MCP server sign in once per session. A time-based code may be reused within its window if the server allows it; a server that refuses a reused code needs the next one.
 - While someone is typing, the sign-in keeps its handshake slot. Each SSH address has four, so another session to it can time out when every slot is held.
 
 In the app, the connection dialog's "Connect over SSH" section edits the same settings.
