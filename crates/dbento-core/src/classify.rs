@@ -278,6 +278,7 @@ fn mysql_unguarded(statement: &Statement) -> Option<Unguarded> {
         | Statement::DropOperatorFamily { .. }
         | Statement::DropPolicy { .. }
         | Statement::DropProcedure { .. }
+        | Statement::DropRule(_)
         | Statement::DropSecret { .. }
         | Statement::DropTrigger { .. } => Some(Unguarded::Drop),
         Statement::Truncate(_) => Some(Unguarded::Truncate),
@@ -1313,6 +1314,7 @@ mod mysql_tests {
             "DROP VIEW v",
             "DROP PROCEDURE p",
             "DROP FUNCTION f",
+            "DROP RULE r ON t1",
         ] {
             assert_eq!(unguarded(sql), [Unguarded::Drop], "{sql}");
         }
