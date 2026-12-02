@@ -15,9 +15,10 @@ use std::time::Duration;
 /// Why `ssh -G` output cannot become a [`ResolvedSsh`] or an [`SshHop`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Refusal {
-    /// A construct dbento cannot honour: "ProxyCommand", "HostKeyAlias", "KnownHostsCommand",
+    /// A construct dbento cannot honour: "ProxyUseFdpass", "HostKeyAlias", "KnownHostsCommand",
     /// "UserKnownHostsFile", "GlobalKnownHostsFile", "RevokedHostKeys",
-    /// "CanonicalizeHostname" or "a % token".
+    /// "CanonicalizeHostname", "ProxyCommand -", "a % token" or "an unsafe value in a
+    /// ProxyCommand token".
     Unsupported(&'static str),
     /// The output lacks or garbles a needed key; the message names the key.
     Malformed(String),
@@ -26,9 +27,10 @@ pub(super) enum Refusal {
 }
 
 /// Keys that change routing or host-key trust, which dbento would silently ignore; any
-/// difference from the baseline refuses, in this order. ProxyJump is followed instead.
+/// difference from the baseline refuses, in this order. ProxyJump and ProxyCommand are
+/// followed instead.
 const REFUSED: [(&str, &str); 7] = [
-    ("proxycommand", "ProxyCommand"),
+    ("proxyusefdpass", "ProxyUseFdpass"),
     ("hostkeyalias", "HostKeyAlias"),
     ("knownhostscommand", "KnownHostsCommand"),
     ("userknownhostsfile", "UserKnownHostsFile"),
@@ -68,6 +70,7 @@ pub(super) fn from_ssh_g(
         keepalive: ssh.keepalive(),
         connect_timeout: end.connect_timeout,
         jumps: Vec::new(),
+        proxy_command: end.proxy_command(ssh.host())?,
     })
 }
 
@@ -90,6 +93,7 @@ pub(super) fn hop_from_ssh_g(
         identity_files: end.identity_files(&options, &base, home)?,
         connect_timeout: end.connect_timeout,
         keepalive,
+        proxy_command: end.proxy_command(alias)?,
     })
 }
 
@@ -114,6 +118,8 @@ struct Endpoint<'a> {
     user: &'a str,
     port: u16,
     connect_timeout: Duration,
+    /// The `proxycommand` line as ssh printed it, unexpanded; `None` when unset or `none`.
+    proxy_command: Option<&'a str>,
 }
 
 impl<'a> Endpoint<'a> {
@@ -136,12 +142,49 @@ impl<'a> Endpoint<'a> {
         {
             return Err(Refusal::Unsupported(construct));
         }
+        let proxy_command = options
+            .get("proxycommand")
+            .filter(|_| options.get("proxycommand") != base.get("proxycommand"))
+            .and_then(|values| values.first().copied())
+            .filter(|line| !line.is_empty() && !line.eq_ignore_ascii_case("none"));
+        // `-` hands ssh's own stdio to the connection, which only an ssh child process has.
+        if proxy_command == Some("-") {
+            return Err(Refusal::Unsupported("ProxyCommand -"));
+        }
         Ok(Endpoint {
             host_name,
             user,
             port,
             connect_timeout,
+            proxy_command,
         })
+    }
+
+    /// The ProxyCommand with `%h`, `%n` (`alias`), `%p`, `%r` and `%%` substituted. The
+    /// command goes to a shell, so a substituted host or user must be a plain word; any other
+    /// token refuses. ssh printed the line unexpanded, so it is only substituted, never reparsed.
+    fn proxy_command(&self, alias: &str) -> Result<Option<String>, Refusal> {
+        let Some(line) = self.proxy_command else {
+            return Ok(None);
+        };
+        let port = self.port.to_string();
+        let mut out = String::with_capacity(line.len());
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            if c != '%' {
+                out.push(c);
+                continue;
+            }
+            match chars.next() {
+                Some('%') => out.push('%'),
+                Some('h') => out.push_str(shell_word(self.host_name)?),
+                Some('r') => out.push_str(shell_word(self.user)?),
+                Some('n') => out.push_str(alias),
+                Some('p') => out.push_str(&port),
+                Some(_) | None => return Err(Refusal::Unsupported("a % token")),
+            }
+        }
+        Ok(Some(out))
     }
 
     /// ssh's identityfile list with its tokens expanded; an unchanged list means OpenSSH's
@@ -192,6 +235,17 @@ fn single<'a>(options: &Options<'a>, key: &str) -> Result<&'a str, Refusal> {
         .and_then(|values| values.first().copied())
         .filter(|value| !value.is_empty())
         .ok_or_else(|| Refusal::Malformed(format!("ssh -G printed no {key}")))
+}
+
+/// `value` when every POSIX shell reads it as one inert word that is not an option.
+fn shell_word(value: &str) -> Result<&str, Refusal> {
+    let inert = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '@');
+    if value.is_empty() || value.starts_with('-') || !value.chars().all(inert) {
+        return Err(Refusal::Unsupported(
+            "an unsafe value in a ProxyCommand token",
+        ));
+    }
+    Ok(value)
 }
 
 fn garbled(key: &str, value: &str) -> Refusal {
@@ -250,7 +304,7 @@ impl Tokens<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Refusal, from_ssh_g, jump_entries};
+    use super::{Refusal, from_ssh_g, hop_from_ssh_g, jump_entries};
     use crate::{ConnectionConfig, SshAuth, SshHome, Workspace};
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -358,7 +412,7 @@ mod tests {
     fn a_trust_or_routing_key_that_differs_from_the_baseline_refuses() {
         let (_d, home) = home(&[]);
         for (key, value, construct) in [
-            ("proxycommand", "ssh -W %h:%p hop", "ProxyCommand"),
+            ("proxyusefdpass", "yes", "ProxyUseFdpass"),
             ("hostkeyalias", "other", "HostKeyAlias"),
             ("knownhostscommand", "/usr/bin/kh %H", "KnownHostsCommand"),
             ("userknownhostsfile", "/dev/null", "UserKnownHostsFile"),
@@ -370,6 +424,100 @@ mod tests {
             let got = from_ssh_g(&out, BASE, &conn(""), Path::new("/w"), &home).map(|r| r.login());
             assert_eq!(got, Err(Refusal::Unsupported(construct)), "{key}");
         }
+    }
+
+    #[test]
+    fn a_proxycommand_is_taken_with_its_tokens_expanded() {
+        let (_d, home) = home(&[]);
+        let out = format!(
+            "{}proxycommand aws ssm start-session --target %h --port %p --user %r --alias %n 100%%\n",
+            moved()
+        );
+        let r = from_ssh_g(&out, BASE, &conn(""), Path::new("/w"), &home).unwrap();
+        assert_eq!(
+            r.proxy_command.as_deref(),
+            Some(
+                "aws ssm start-session --target 10.0.0.5 --port 2200 --user ops --alias jump 100%"
+            )
+        );
+    }
+
+    #[test]
+    fn no_proxycommand_line_or_none_means_no_command() {
+        let (_d, home) = home(&[]);
+        let r = from_ssh_g(BASE, BASE, &conn(""), Path::new("/w"), &home).unwrap();
+        assert_eq!(r.proxy_command, None, "absent");
+        let out = format!("{BASE}proxycommand none\n");
+        let r = from_ssh_g(&out, BASE, &conn(""), Path::new("/w"), &home).unwrap();
+        assert_eq!(r.proxy_command, None, "none switches it off");
+    }
+
+    #[test]
+    fn proxycommand_dash_which_hands_over_ssh_own_stdio_refuses() {
+        let (_d, home) = home(&[]);
+        let out = format!("{BASE}proxycommand -\n");
+        let got = from_ssh_g(&out, BASE, &conn(""), Path::new("/w"), &home).map(|r| r.login());
+        assert_eq!(got, Err(Refusal::Unsupported("ProxyCommand -")), "target");
+        let got = hop_from_ssh_g(&out, BASE, "bastion", true, &home).map(|h| h.login());
+        assert_eq!(got, Err(Refusal::Unsupported("ProxyCommand -")), "hop");
+    }
+
+    #[test]
+    fn a_hop_takes_its_own_proxycommand_with_its_alias_as_percent_n() {
+        let (_d, home) = home(&[]);
+        let out = format!("{}proxycommand nc %h %p %n\n", moved());
+        let hop = hop_from_ssh_g(&out, BASE, "bastion", true, &home).unwrap();
+        assert_eq!(
+            hop.proxy_command.as_deref(),
+            Some("nc 10.0.0.5 2200 bastion")
+        );
+        let plain = hop_from_ssh_g(&moved(), BASE, "bastion", true, &home).unwrap();
+        assert_eq!(plain.proxy_command, None);
+    }
+
+    #[test]
+    fn a_percent_token_outside_the_proxycommand_set_refuses() {
+        let (_d, home) = home(&[]);
+        for token in ["%C", "%u", "%d", "%L", "%i", "%k", "%"] {
+            let out = format!("{BASE}proxycommand nc {token}\n");
+            let got = from_ssh_g(&out, BASE, &conn(""), Path::new("/w"), &home).map(|r| r.login());
+            assert_eq!(got, Err(Refusal::Unsupported("a % token")), "{token}");
+        }
+    }
+
+    #[test]
+    fn an_unsafe_substituted_value_refuses_before_anything_runs() {
+        let (_d, home) = home(&[]);
+        let unsafe_value = Err(Refusal::Unsupported(
+            "an unsafe value in a ProxyCommand token",
+        ));
+        for user in ["a;b", "a'b", "a\"b", "$x", "-oops", "a`id`", "a|b", "a&b"] {
+            let out = format!("{}proxycommand nc -l %r %h\n", set(BASE, "user", &[user]));
+            let got = from_ssh_g(&out, BASE, &conn(""), Path::new("/w"), &home).map(|r| r.login());
+            assert_eq!(got, unsafe_value, "user {user}");
+        }
+        for host in ["a;b", "$(id)", "-x", "a'b"] {
+            let out = format!("{}proxycommand nc %h\n", set(BASE, "hostname", &[host]));
+            let got = from_ssh_g(&out, BASE, &conn(""), Path::new("/w"), &home).map(|r| r.login());
+            assert_eq!(got, unsafe_value, "host {host}");
+        }
+        // A value whose token is not in the command is never substituted, so never checked.
+        let out = format!("{}proxycommand nc %h %p\n", set(BASE, "user", &["a;b"]));
+        assert!(from_ssh_g(&out, BASE, &conn(""), Path::new("/w"), &home).is_ok());
+        // IPv6, underscores and an at sign are inert in every POSIX shell.
+        let out = format!(
+            "{}proxycommand nc %h %r\n",
+            set(
+                &set(BASE, "hostname", &["fe80::1"]),
+                "user",
+                &["ops_1.x-2@corp"]
+            )
+        );
+        let r = from_ssh_g(&out, BASE, &conn(""), Path::new("/w"), &home).unwrap();
+        assert_eq!(
+            r.proxy_command.as_deref(),
+            Some("nc fe80::1 ops_1.x-2@corp")
+        );
     }
 
     #[test]

@@ -26,6 +26,8 @@ pub struct HostKey {
     key: Box<PublicKey>,
     /// The logins of the jump hosts it was reached through, outermost first.
     via: Vec<String>,
+    /// The ProxyCommand that dials the first server of the route it was met on.
+    proxy_command: Option<String>,
 }
 
 impl HostKey {
@@ -36,6 +38,7 @@ impl HostKey {
             port,
             key: Box::new(key),
             via: Vec::new(),
+            proxy_command: None,
         }
     }
 
@@ -67,6 +70,7 @@ impl HostKey {
             port,
             key: Box::new(PublicKey::from_openssh(key).ok()?),
             via: Vec::new(),
+            proxy_command: None,
         })
     }
 
@@ -81,6 +85,21 @@ impl HostKey {
     #[must_use]
     pub fn with_via(self, via: Vec<String>) -> HostKey {
         HostKey { via, ..self }
+    }
+
+    /// The ProxyCommand that dials the first server of the route this key was met on.
+    pub fn proxy_command(&self) -> Option<&str> {
+        self.proxy_command.as_deref()
+    }
+
+    /// This key as met on a route whose first server is dialled through `command`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_proxy_command(self, command: Option<String>) -> HostKey {
+        HostKey {
+            proxy_command: command,
+            ..self
+        }
     }
 }
 
@@ -1084,5 +1103,19 @@ mod tests {
             cert_verdict(&lines, &c, NOW),
             Some(refused(USER, 1, HostKeyProblem::CertSha1Signature))
         );
+    }
+
+    #[test]
+    fn a_host_key_carries_the_proxy_command_of_its_route() {
+        let key = HostKey::from_openssh(
+            "10.0.0.5",
+            22,
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILY84+Y52dK/APwNyrey10YmkTK3XSb2Yat+Dg2fiIr5",
+        )
+        .unwrap();
+        assert_eq!(key.proxy_command(), None);
+        let key = key.with_proxy_command(Some("nc 10.0.0.5 22".to_owned()));
+        assert_eq!(key.proxy_command(), Some("nc 10.0.0.5 22"));
+        assert!(key.via().is_empty(), "the command is not a jump host");
     }
 }

@@ -13,13 +13,13 @@ use std::time::{Duration, Instant};
 const STDOUT_CAP: usize = 256 * 1024;
 
 /// How much stderr a reader keeps; the rest is drained so ssh never blocks on it.
-const STDERR_CAP: usize = 64 * 1024;
+pub(super) const STDERR_CAP: usize = 64 * 1024;
 
 /// The stderr lines an error message keeps.
 const STDERR_LINES: usize = 20;
 
 /// The least time the pipe readers get after ssh exits.
-const PIPE_GRACE: Duration = Duration::from_millis(250);
+pub(super) const PIPE_GRACE: Duration = Duration::from_millis(250);
 
 /// The client's file name in a PATH entry.
 #[cfg(windows)]
@@ -182,7 +182,7 @@ fn drain<R: Read + Send + 'static>(
 }
 
 /// The last [`STDERR_LINES`] lines of ssh's stderr, lossy and trimmed.
-fn tail(bytes: &[u8]) -> String {
+pub(super) fn tail(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let lines: Vec<&str> = text.trim().lines().collect();
     lines[lines.len().saturating_sub(STDERR_LINES)..].join("\n")

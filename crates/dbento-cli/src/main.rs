@@ -726,6 +726,8 @@ fn main() -> ExitCode {
         }
     };
     let result = runtime.block_on(run(cli));
+    // Stopping proxies blocks briefly, so it runs here, off the runtime, before it goes.
+    dbento_core::stop_proxies();
     // Dropping the runtime would wait for a prompt read that never returns after a Ctrl-C.
     runtime.shutdown_background();
     match result {

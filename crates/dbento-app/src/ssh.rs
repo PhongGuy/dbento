@@ -126,6 +126,7 @@ pub fn unknown_key(conn: &str, e: &ConnectError) -> Option<HostKeyPrompt<HostKey
         fingerprint: key.fingerprint(),
         key: key.clone(),
         via: key.via().to_vec(),
+        proxy_command: key.proxy_command().map(str::to_owned),
     })
 }
 
@@ -331,18 +332,40 @@ fn hop_logins(r: &ResolvedSsh) -> Vec<String> {
     r.jumps.iter().map(SshHop::login).collect()
 }
 
-/// The hop logins of `name` in `ws`, outermost first: empty without an ssh table or jumps;
-/// Err(NO_HOME) without a home, or why resolution failed. Reads `~/.ssh/config` and may run
-/// `ssh -G`: off the UI thread.
+/// What Edit connection shows of a saved route.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SshRoute {
+    /// Each jump host's login, outermost first.
+    pub hops: Vec<String>,
+    /// The ProxyCommand that dials the first server, expanded.
+    pub proxy_command: Option<String>,
+}
+
+/// The resolved route of `name`: empty without an ssh table; Err(NO_HOME) or why it did not
+/// resolve. Reads `~/.ssh/config` and may run `ssh -G`: off the UI thread.
+pub fn ssh_route(ws: &Workspace, name: &str, home: Option<&SshHome>) -> Result<SshRoute, String> {
+    let Some(conn) = ws.declared(name).filter(|c| c.ssh().is_some()) else {
+        return Ok(SshRoute::default());
+    };
+    let r = resolve(ws, conn, home)?;
+    // Only the first server dialled carries a command: the outermost hop, else the target.
+    let proxy_command = match r.jumps.first() {
+        Some(hop) => hop.proxy_command.clone(),
+        None => r.proxy_command.clone(),
+    };
+    Ok(SshRoute {
+        hops: hop_logins(&r),
+        proxy_command,
+    })
+}
+
+/// The hop logins of `name` in `ws`, outermost first, as `ssh_route` resolves them.
 pub fn jump_logins(
     ws: &Workspace,
     name: &str,
     home: Option<&SshHome>,
 ) -> Result<Vec<String>, String> {
-    match ws.declared(name).filter(|c| c.ssh().is_some()) {
-        Some(conn) => resolve(ws, conn, home).map(|r| hop_logins(&r)),
-        None => Ok(Vec::new()),
-    }
+    ssh_route(ws, name, home).map(|r| r.hops)
 }
 
 /// `old_name` in `base` became `name` in `now` (equal for an edit, absent in `base` for a new

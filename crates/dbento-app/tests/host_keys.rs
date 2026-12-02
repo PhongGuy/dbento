@@ -15,6 +15,7 @@ fn prompt(host: &str, fingerprint: &str) -> HostKeyPrompt<String> {
         fingerprint: fingerprint.into(),
         key: fingerprint.into(),
         via: Vec::new(),
+        proxy_command: None,
     }
 }
 

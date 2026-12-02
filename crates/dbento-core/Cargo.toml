@@ -14,7 +14,7 @@ workspace = true
 mysql_async.workspace = true
 rusqlite.workspace = true
 sqlite3-parser.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tokio-postgres.workspace = true
 pg_query.workspace = true
 sqlparser.workspace = true
@@ -190,6 +190,12 @@ tar.workspace = true
 flate2.workspace = true
 fast-socks5.workspace = true
 hickory-proto.workspace = true
+
+[[bin]]
+name = "dbento-test-bridge"
+path = "src/bin/dbento-test-bridge.rs"
+test = false
+doc = false
 
 [[test]]
 name = "integration"

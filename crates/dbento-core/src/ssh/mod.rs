@@ -10,6 +10,8 @@ mod known_hosts;
 mod link;
 mod openssh;
 mod prompt;
+#[cfg(unix)]
+mod proxy;
 pub use prompt::{SshPrompt, SshPromptCancelled, SshPromptField, SshPromptRequest, SshPrompter};
 mod resolve;
 mod share;
@@ -27,6 +29,12 @@ pub use link::{SshChainCheck, SshEnv, probe_host_key, ssh_channel_check};
 pub use resolve::{
     MAX_JUMPS, ResolvedSsh, SshHome, SshHop, SshResolveError, resolve_ssh, ssh_warnings,
 };
+
+/// Stops every running ProxyCommand and its children within about 500 ms; a no-op off Unix.
+pub fn stop_proxies() {
+    #[cfg(unix)]
+    proxy::stop_all();
+}
 
 /// Whether a connection on `engine` can reach its server through SSH in this build:
 /// Postgres, MySQL/MariaDB and SQL Server always; Redis, SurrealDB, MongoDB and DynamoDB with

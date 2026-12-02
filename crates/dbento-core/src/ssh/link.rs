@@ -29,6 +29,40 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const KEEPALIVE_MAX: usize = 3;
 
+/// What a ProxyCommand left behind; no command runs off Unix, so there is never one there.
+#[cfg(unix)]
+type Report = super::proxy::ProxyReport;
+#[cfg(not(unix))]
+enum Report {}
+
+/// Stops a proxy whose dial was abandoned; never built off Unix.
+#[cfg(unix)]
+type Guard = super::proxy::DialGuard;
+#[cfg(not(unix))]
+enum Guard {}
+
+#[cfg(not(unix))]
+impl Guard {
+    fn disarm(self) {
+        match self {}
+    }
+}
+
+#[cfg(not(unix))]
+impl Report {
+    async fn explain(&self) -> String {
+        match *self {}
+    }
+
+    fn tail(&self) -> String {
+        match *self {}
+    }
+
+    fn failed_by_itself(&self) -> bool {
+        match *self {}
+    }
+}
+
 /// Where SSH reads from: the home holding `~/.ssh`, Dbento's own known_hosts file and the
 /// ssh-agent socket, if any.
 #[non_exhaustive]
@@ -199,6 +233,9 @@ impl SshLink {
                 connect_timeout: hop.connect_timeout,
                 via: &via,
                 hop: Some((n + 1, total)),
+                proxy_command: hop.proxy_command.as_deref().filter(|_| n == 0),
+                route_proxy: route_proxy(resolved),
+                proxy: OnceLock::new(),
             };
             let budget = Budget::default();
             let mut login = hop_view(hop, secrets, (n + 1, total));
@@ -459,6 +496,22 @@ struct Endpoint<'a> {
     via: &'a [String],
     /// `(N, M)` for "jump host N of M"; `None` for the target.
     hop: Option<(usize, usize)>,
+    /// The command to dial this server through, honoured only when it is dialled first.
+    proxy_command: Option<&'a str>,
+    /// The command that dials the route's first server, named on every host key met on it.
+    route_proxy: Option<&'a str>,
+    /// The running command's report, once the dial has started it.
+    proxy: OnceLock<Arc<Report>>,
+}
+
+/// The ProxyCommand of the first server `resolved` dials: its first jump host, else itself.
+fn route_proxy(resolved: &ResolvedSsh) -> Option<&str> {
+    resolved
+        .jumps
+        .first()
+        .map_or(resolved.proxy_command.as_deref(), |h| {
+            h.proxy_command.as_deref()
+        })
 }
 
 impl<'a> Endpoint<'a> {
@@ -471,6 +524,12 @@ impl<'a> Endpoint<'a> {
             connect_timeout: resolved.connect_timeout,
             via,
             hop: None,
+            proxy_command: resolved
+                .proxy_command
+                .as_deref()
+                .filter(|_| resolved.jumps.is_empty()),
+            route_proxy: route_proxy(resolved),
+            proxy: OnceLock::new(),
         }
     }
 
@@ -530,7 +589,14 @@ async fn within_budget<T>(
             done = &mut work => return done,
             () = tokio::time::sleep(left) => {
                 let secs = end.connect_timeout.as_secs();
-                return Err(end.unreachable(format!("no answer within {secs} s")));
+                // A proxy that started but never answered usually said why on its stderr.
+                let tail = end.proxy.get().map(|report| report.tail()).unwrap_or_default();
+                let why = if tail.is_empty() {
+                    format!("no answer within {secs} s")
+                } else {
+                    format!("no answer within {secs} s; ProxyCommand stderr: {tail}")
+                };
+                return Err(end.unreachable(why));
             }
             _ = paused.wait_for(|open| *open > 0) => left = left.saturating_sub(started.elapsed()),
         }
@@ -620,7 +686,8 @@ async fn handshake(
 
 /// The connect and the SSH key exchange under the host-key gate, returning the handshake
 /// slot for sign-in to keep; a refused key fails as its host-key error. The first server is
-/// dialled over TCP, each later one through a channel `prev`, the jump host before it, opens.
+/// dialled over TCP, or through its ProxyCommand when it has one, each later one through a
+/// channel `prev`, the jump host before it, opens.
 /// With `advertise`, host certificates are asked for when an `@cert-authority` line names the
 /// server; the probe passes false, so it only ever sees plain keys.
 async fn key_exchange(
@@ -651,8 +718,16 @@ async fn key_exchange(
         certificates,
         seen: Arc::clone(&seen),
     };
-    let connected = match prev {
-        None => {
+    // A proxied dial holds an armed guard until the exchange settles, since russh's session
+    // task keeps the stream while a key exchange is pending even after this future is dropped.
+    let mut guard = None;
+    let connected = match (prev, end.proxy_command) {
+        (None, Some(command)) => {
+            let (connected, armed) = proxy_exchange(end, command, env, config, checker).await?;
+            guard = Some(armed);
+            connected
+        }
+        (None, None) => {
             let stream = tokio::net::TcpStream::connect((end.host_name, end.port))
                 .await
                 .map_err(|e| end.unreachable(e.to_string()))?;
@@ -660,7 +735,7 @@ async fn key_exchange(
             let _ = stream.set_nodelay(true);
             client::connect_stream(config, stream, checker).await
         }
-        Some((jump, jump_login)) => {
+        (Some((jump, jump_login)), _) => {
             let channel = jump
                 .channel_open_direct_tcpip(end.host_name, u32::from(end.port), "127.0.0.1", 0)
                 .await
@@ -675,12 +750,65 @@ async fn key_exchange(
         }
     };
     match connected {
-        Ok(handle) => Ok((handle, permit)),
+        Ok(handle) => {
+            if let Some(guard) = guard {
+                guard.disarm();
+            }
+            Ok((handle, permit))
+        }
         Err(e) => {
             let verdict = seen.lock().unwrap_or_else(PoisonError::into_inner).take();
-            Err(refusal(end, verdict).unwrap_or_else(|| end.unreachable(e.to_string())))
+            if let Some(refused) = refusal(end, verdict) {
+                return Err(refused);
+            }
+            let why = match end.proxy.get() {
+                Some(report) => {
+                    // A command that failed by itself is the cause; while it was healthy, the
+                    // SSH error is, and the report only adds context.
+                    let explained = report.explain().await;
+                    if report.failed_by_itself() {
+                        explained
+                    } else {
+                        format!("{e}; {explained}")
+                    }
+                }
+                None => e.to_string(),
+            };
+            // Fired only now, so a stop it causes cannot hide the command's own exit.
+            drop(guard);
+            Err(end.unreachable(why))
         }
     }
+}
+
+/// The key exchange over a ProxyCommand started for `end`, whose report `end` keeps, with
+/// the armed guard that stops the command unless the caller disarms it.
+#[cfg(unix)]
+async fn proxy_exchange(
+    end: &Endpoint<'_>,
+    command: &str,
+    env: &SshEnv,
+    config: Arc<client::Config>,
+    checker: Checker,
+) -> Result<(Result<Handle<Checker>, russh::Error>, Guard), ConnectError> {
+    use super::proxy;
+    let (stream, report) = proxy::spawn(&proxy::user_shell(), command, env.home().dir())
+        .map_err(|e| end.unreachable(e))?;
+    let _ = end.proxy.set(report);
+    let guard = stream.guard();
+    Ok((client::connect_stream(config, stream, checker).await, guard))
+}
+
+/// No ProxyCommand runs off Unix.
+#[cfg(not(unix))]
+async fn proxy_exchange(
+    end: &Endpoint<'_>,
+    _command: &str,
+    _env: &SshEnv,
+    _config: Arc<client::Config>,
+    _checker: Checker,
+) -> Result<(Result<Handle<Checker>, russh::Error>, Guard), ConnectError> {
+    Err(end.unreachable("ProxyCommand is not supported on this platform".to_owned()))
 }
 
 /// The host-key error a failed handshake stands for, when the key was what failed it.
@@ -690,7 +818,9 @@ fn refusal(end: &Endpoint<'_>, seen: Option<(PublicKey, Verdict)>) -> Option<Con
     match verdict {
         Verdict::Trusted => None,
         Verdict::Unknown => Some(ConnectError::SshHostKeyUnknown {
-            key: HostKey::new(&host, port, key).with_via(end.via.to_vec()),
+            key: HostKey::new(&host, port, key)
+                .with_via(end.via.to_vec())
+                .with_proxy_command(end.route_proxy.map(str::to_owned)),
             host,
             port,
         }),
@@ -814,6 +944,8 @@ pub(super) fn unix_now() -> u64 {
 mod tests {
     use super::*;
     use crate::secrets::Secret;
+    #[cfg(unix)]
+    use crate::ssh::proxy::alive;
     use russh::Preferred;
     use russh::keys::{Algorithm, EcdsaCurve, HashAlg};
     use std::time::Duration;
@@ -927,6 +1059,9 @@ mod tests {
             connect_timeout: Duration::from_secs(2),
             via: &[],
             hop: None,
+            proxy_command: None,
+            route_proxy: None,
+            proxy: OnceLock::new(),
         };
         let paused = async {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -986,6 +1121,9 @@ mod tests {
             connect_timeout: Duration::from_secs(2),
             via: &[],
             hop: None,
+            proxy_command: None,
+            route_proxy: None,
+            proxy: OnceLock::new(),
         };
         // A 2 s budget around a question nobody answers: the ask's own cap ends it, not the budget.
         let asked = async {
@@ -993,5 +1131,136 @@ mod tests {
         };
         let got = within_budget(&end, &budget, asked).await.unwrap();
         assert_eq!(got.err(), Some(Unanswered::TimedOut));
+    }
+
+    /// The first server of a route, at 10.0.0.5:22, dialled through `cmd`.
+    #[cfg(unix)]
+    fn proxied(cmd: &str, timeout: Duration) -> Endpoint<'_> {
+        Endpoint {
+            host_name: "10.0.0.5",
+            port: 22,
+            keepalive: false,
+            connect_timeout: timeout,
+            via: &[],
+            hop: None,
+            proxy_command: Some(cmd),
+            route_proxy: Some(cmd),
+            proxy: OnceLock::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn quiet_env(dir: &Path) -> SshEnv {
+        SshEnv::new(SshHome::new(dir, "tester"), dir.join("dbento_known_hosts"))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_proxy_that_exits_reports_its_status_and_stderr_as_the_connect_error() {
+        let _serial = crate::ssh::proxy::SERIAL.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = "sh -c 'echo no route to instance >&2; exit 3'";
+        let end = proxied(cmd, Duration::from_secs(5));
+        match key_exchange(None, &end, &quiet_env(dir.path()), true).await {
+            Err(ConnectError::SshConnect { address, message }) => {
+                assert_eq!(address, "10.0.0.5:22");
+                assert!(
+                    message.contains(&format!("ProxyCommand `{cmd}`")),
+                    "{message}"
+                );
+                assert!(message.contains("exit status: 3"), "{message}");
+                assert!(message.contains("no route to instance"), "{message}");
+            }
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("a proxy that exits cannot carry a handshake"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_live_proxy_keeps_the_ssh_error_beside_its_report() {
+        let _serial = crate::ssh::proxy::SERIAL.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        // A 300-byte line with no newline is no SSH banner; the command itself stays healthy.
+        let end = proxied(
+            "sh -c 'printf %0300d 0; exec sleep 60'",
+            Duration::from_secs(5),
+        );
+        match key_exchange(None, &end, &quiet_env(dir.path()), true).await {
+            Err(ConnectError::SshConnect { message, .. }) => {
+                assert!(message.contains("invalid SSH version string"), "{message}");
+                assert!(message.contains("ProxyCommand `sh -c"), "{message}");
+            }
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("no SSH server answered"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_silent_proxy_times_out_with_its_stderr_tail() {
+        let _serial = crate::ssh::proxy::SERIAL.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let end = proxied(
+            "sh -c 'echo waiting for the instance >&2; exec sleep 60'",
+            Duration::from_secs(1),
+        );
+        let env = quiet_env(dir.path());
+        let got = within_budget(
+            &end,
+            &Budget::default(),
+            key_exchange(None, &end, &env, true),
+        )
+        .await;
+        match got {
+            Err(ConnectError::SshConnect { message, .. }) => {
+                assert!(message.contains("no answer within 1 s"), "{message}");
+                assert!(message.contains("waiting for the instance"), "{message}");
+            }
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("nothing answered"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_abandoned_key_exchange_stops_the_proxy_and_its_children() {
+        let _serial = crate::ssh::proxy::SERIAL.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("child.pid");
+        // A valid server banner and then silence: russh reads the banner, moves the stream
+        // into its spawned session task and waits there for the server's KEXINIT.
+        let cmd = format!(
+            "sh -c 'sleep 60 & echo $! > {}; printf \"SSH-2.0-stall\\r\\n\"; exec sleep 60'",
+            file.display()
+        );
+        let end = proxied(&cmd, Duration::from_secs(30));
+        let env = quiet_env(dir.path());
+        let abandoned =
+            tokio::time::timeout(Duration::from_secs(1), key_exchange(None, &end, &env, true))
+                .await;
+        assert!(abandoned.is_err(), "the exchange stalls past the banner");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let child: u32 = loop {
+            if let Ok(text) = std::fs::read_to_string(&file)
+                && let Ok(pid) = text.trim().parse()
+            {
+                break pid;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no pid in {}",
+                file.display()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while alive(child) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the proxy's child outlived the connect"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }

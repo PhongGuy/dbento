@@ -13,6 +13,7 @@ use dbento_core::{
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -237,8 +238,8 @@ pub(crate) struct Refusal {
 pub enum JumpHosts {
     /// Resolution is running; nothing shows yet.
     Loading,
-    /// Each hop's login, outermost first; empty shows no section.
-    Hops(Vec<String>),
+    /// The route's hop logins and ProxyCommand; a direct route shows nothing.
+    Hops(crate::ssh::SshRoute),
     /// Why the route did not resolve, shown as one dim line.
     Failed(String),
 }
@@ -512,7 +513,7 @@ impl ConnectionForm {
             ssh_auth: shown.ssh.auth,
             ssh_keepalive: shown.ssh.keepalive,
             ssh_home: None,
-            jump_hosts: JumpHosts::Hops(Vec::new()),
+            jump_hosts: JumpHosts::Hops(crate::ssh::SshRoute::default()),
             jump_inputs: Vec::new(),
             _jump_changes: Vec::new(),
             secret: shown.secret,
@@ -835,7 +836,7 @@ impl ConnectionForm {
         cx: &mut Context<Self>,
     ) {
         let count = match &hosts {
-            JumpHosts::Hops(v) => v.len(),
+            JumpHosts::Hops(r) => r.hops.len(),
             JumpHosts::Loading | JumpHosts::Failed(_) => 0,
         };
         let mut masked = |hint: &'static str| {
@@ -881,7 +882,7 @@ impl ConnectionForm {
     /// Each shown hop's login with what was typed (empty is None), in route order;
     /// empty when the SSH tick is off or no hops are shown.
     pub fn typed_jump_secrets(&self, cx: &App) -> Vec<crate::ssh::TypedHop> {
-        let JumpHosts::Hops(logins) = &self.jump_hosts else {
+        let JumpHosts::Hops(route) = &self.jump_hosts else {
             return Vec::new();
         };
         if !self.ssh_open() {
@@ -891,7 +892,8 @@ impl ConnectionForm {
             let value = input.read(cx).value();
             (!value.is_empty()).then(|| Secret::new(value.to_string()))
         };
-        logins
+        route
+            .hops
             .iter()
             .zip(&self.jump_inputs)
             .map(|(login, h)| (login.clone(), typed(&h.password), typed(&h.passphrase)))
@@ -1584,14 +1586,14 @@ impl ConnectionForm {
         Self::row(label, div().id(id).test_support().child(input), cx)
     }
 
-    // The saved route's hops, each by login with its two secret rows, or one dim line saying
-    // why the route did not resolve. Nothing while loading or without hops.
-    fn jump_rows(&self, cx: &App) -> Option<AnyElement> {
-        match &self.jump_hosts {
-            JumpHosts::Loading => None,
-            JumpHosts::Hops(v) if v.is_empty() => None,
+    // The saved route's ProxyCommand as one read-only line, then its hops, each by login with
+    // its two secret rows; or one dim line saying why the route did not resolve. Nothing while
+    // loading or for a direct route.
+    fn jump_rows(&self, cx: &App) -> Vec<AnyElement> {
+        let route = match &self.jump_hosts {
+            JumpHosts::Loading => return Vec::new(),
             JumpHosts::Failed(why) => {
-                let says = SharedString::from(format!("Jump hosts cannot be shown: {why}"));
+                let says = SharedString::from(format!("The SSH route cannot be shown: {why}"));
                 let line = div()
                     .id("conn-jump-error")
                     .aria_label(says.clone())
@@ -1600,37 +1602,70 @@ impl ConnectionForm {
                     .text_xs()
                     .text_color(theme::dim(cx))
                     .child(says);
-                Some(line.into_any_element())
+                return vec![line.into_any_element()];
             }
-            JumpHosts::Hops(logins) => {
-                let heading = div()
-                    .text_sm()
-                    .text_color(theme::dim(cx))
-                    .child("Jump hosts");
-                let mut section = v_flex()
-                    .id("conn-jump-hosts")
-                    .aria_label("Jump hosts")
-                    .test_support()
-                    .gap_2()
-                    .child(heading);
-                for (n, (login, h)) in (1..).zip(logins.iter().zip(&self.jump_inputs)) {
-                    let login = SharedString::from(login.clone());
-                    let name = div()
-                        .id(SharedString::from(format!("conn-jump-{n}-login")))
-                        .aria_label(login.clone())
-                        .test_support()
-                        .text_sm()
-                        .child(login);
-                    let pw = SharedString::from(format!("conn-jump-{n}-password"));
-                    let pp = SharedString::from(format!("conn-jump-{n}-key-passphrase"));
-                    section = section
-                        .child(Self::row("Jump host", name, cx))
-                        .child(Self::secret_row("Password", pw, &h.password, cx))
-                        .child(Self::secret_row("Key passphrase", pp, &h.passphrase, cx));
-                }
-                Some(section.into_any_element())
-            }
+            JumpHosts::Hops(route) => route,
+        };
+        let mut rows = Vec::new();
+        if let Some(command) = &route.proxy_command {
+            // One truncated line keeps the row's height; hovering shows the whole command. The
+            // app's own tooltips hide under a dialog, so this one is the kit's.
+            let command = SharedString::from(command.clone());
+            let tip = command.clone();
+            let line = div()
+                .id("conn-proxy-command")
+                .aria_label(command.clone())
+                .test_support()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .text_color(theme::dim(cx))
+                .child(command)
+                .tooltip(move |window, cx| {
+                    let tip = tip.clone();
+                    Tooltip::element(move |_, _| {
+                        div()
+                            .id("conn-proxy-command-tip")
+                            .aria_label(tip.clone())
+                            .test_support()
+                            .max_w(px(344.))
+                            .child(tip.clone())
+                    })
+                    .max_w(px(360.))
+                    .build(window, cx)
+                });
+            rows.push(Self::row("Proxy command", line, cx));
         }
+        if route.hops.is_empty() {
+            return rows;
+        }
+        let heading = div()
+            .text_sm()
+            .text_color(theme::dim(cx))
+            .child("Jump hosts");
+        let mut section = v_flex()
+            .id("conn-jump-hosts")
+            .aria_label("Jump hosts")
+            .test_support()
+            .gap_2()
+            .child(heading);
+        for (n, (login, h)) in (1..).zip(route.hops.iter().zip(&self.jump_inputs)) {
+            let login = SharedString::from(login.clone());
+            let name = div()
+                .id(SharedString::from(format!("conn-jump-{n}-login")))
+                .aria_label(login.clone())
+                .test_support()
+                .text_sm()
+                .child(login);
+            let pw = SharedString::from(format!("conn-jump-{n}-password"));
+            let pp = SharedString::from(format!("conn-jump-{n}-key-passphrase"));
+            section = section
+                .child(Self::row("Jump host", name, cx))
+                .child(Self::secret_row("Password", pw, &h.password, cx))
+                .child(Self::secret_row("Key passphrase", pp, &h.passphrase, cx));
+        }
+        rows.push(section.into_any_element());
+        rows
     }
 
     // A dim line under a row, aligned with the controls, as the notes are.

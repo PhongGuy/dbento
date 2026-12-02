@@ -25,6 +25,8 @@ pub struct HostKeyPrompt<K> {
     pub key: K,
     /// The jump hosts the server is reached through, outermost first; empty when direct.
     pub via: Vec<String>,
+    /// The ProxyCommand that dials the route's first server, shown before the jump hosts.
+    pub proxy_command: Option<String>,
 }
 
 /// What became of a host-key question.
@@ -304,11 +306,18 @@ pub fn host_key_ask(
     port: u16,
     fingerprint: &str,
     via: &[String],
+    proxy: Option<&str>,
 ) -> Ask {
-    let (route, reached) = if via.is_empty() {
+    // The command dials the outermost hop, so it leads the route the way the CLI names it.
+    let route: Vec<String> = proxy
+        .map(|command| format!("ProxyCommand `{command}`"))
+        .into_iter()
+        .chain(via.iter().cloned())
+        .collect();
+    let (route, reached) = if route.is_empty() {
         (String::new(), String::new())
     } else {
-        let via = via.join(", ");
+        let via = route.join(", ");
         (
             format!(" (reached through {via})"),
             format!(" It is reached through {via}."),

@@ -2,12 +2,16 @@
 //! notes, and written to dbento.toml as an `ssh` table under the entry.
 use crate::support::{self, click_id, fill, form, label_of, opened, present, wait_real};
 use dbento_app::connection_dialog::{Field, JumpHosts, JumpSecret};
+use dbento_app::launch::Target;
+use dbento_app::ssh::{SshContext, ssh_route};
 use dbento_app::ssh_form::{
     SSH_HOST_NOTE, SSH_IDENTITY_WARNING, SSH_MONGO_HOST_NOTE, SSH_PLAINTEXT_NOTE,
 };
 use dbento_core::{Secret, SecretKey, SecretStore};
+use dbento_core::{SshEnv, SshHome, StatePaths, Workspace};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, ScrollDelta, TestAppContext, point, px};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const TUN: &str = "\n[connections.tun]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.tun.ssh]\nhost = \"jump\"\nuser = \"ops\"\n";
@@ -416,7 +420,10 @@ fn an_unresolvable_route_shows_one_dim_line_and_no_fields(cx: &mut TestAppContex
         present(cx, o.win, "conn-jump-error")
     });
     let line = label_of(cx, o.win, "conn-jump-error").unwrap();
-    assert!(line.starts_with("Jump hosts cannot be shown: "), "{line}");
+    assert!(
+        line.starts_with("The SSH route cannot be shown: "),
+        "{line}"
+    );
     assert!(!present(cx, o.win, "conn-jump-1-password"), "no fields");
     assert!(!present(cx, o.win, "conn-jump-hosts"), "no section");
 }
@@ -499,4 +506,101 @@ fn a_hop_login_that_changed_under_the_dialog_stores_nothing_and_says_so(cx: &mut
             "nothing stored under {login}"
         );
     }
+}
+
+const TUNP: &str = "\n[connections.tun]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.tun.ssh]\nhost = \"pxy\"\n";
+const PROXY_CONFIG: &str = "Host pxy\n  HostName 10.0.0.5\n  User ops\n  ProxyCommand aws ssm start-session --target %h --port %p\n";
+
+/// The system `ssh`; CI must have one, elsewhere its absence skips the test.
+fn system_ssh() -> Option<PathBuf> {
+    let found = std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .filter(|d| d.is_absolute())
+            .map(|d| d.join("ssh"))
+            .find(|p| p.is_file())
+    });
+    assert!(
+        found.is_some() || std::env::var_os("CI").is_none(),
+        "CI must have ssh"
+    );
+    found
+}
+
+/// A home under `dir` resolved by the system ssh reading only `dir/cfg`.
+fn proxy_home(ssh: PathBuf, dir: &Path) -> SshHome {
+    std::fs::create_dir_all(dir.join("ssh-home/.ssh")).unwrap();
+    std::fs::write(dir.join("cfg"), PROXY_CONFIG).unwrap();
+    SshHome::new(dir.join("ssh-home"), "tester").with_openssh(ssh, Some(dir.join("cfg")))
+}
+
+#[test]
+fn the_route_carries_the_proxy_command_resolved_by_ssh() {
+    let Some(ssh) = system_ssh() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let home = proxy_home(ssh, dir.path());
+    let text = format!("dbento = 1\n{TUNP}");
+    let ws = Workspace::from_text(
+        dir.path().to_path_buf(),
+        &dir.path().join("dbento.toml"),
+        &text,
+    )
+    .unwrap();
+    let r = ssh_route(&ws, "tun", Some(&home)).unwrap();
+    assert!(r.hops.is_empty(), "{r:?}");
+    assert_eq!(
+        r.proxy_command.as_deref(),
+        Some("aws ssm start-session --target 10.0.0.5 --port 22")
+    );
+}
+
+#[gpui_kit::test]
+fn edit_connection_shows_the_proxy_command_read_only(cx: &mut TestAppContext) {
+    let Some(ssh) = system_ssh() else { return };
+    support::init(cx);
+    support::init_tokio(cx);
+    let (fx, files) = (support::fixture("", TUNP), tempfile::tempdir().unwrap());
+    let home = proxy_home(ssh, files.path());
+    let state = StatePaths::in_dir(files.path());
+    let mut svc = support::services(files.path());
+    svc.ssh = SshContext::new(
+        Some(SshEnv::new(home, state.ssh_known_hosts.clone())),
+        Some(state),
+    );
+    let (win, _shell) = cx
+        .update(|cx| dbento_app::app::start(svc, Some(Target::Workspace(fx.dir.path().into())), cx))
+        .unwrap();
+    present(cx, win, "connection-list");
+    support::gear(cx, win, "tun");
+    wait_real(cx, "the proxy row", |cx| {
+        present(cx, win, "conn-proxy-command")
+    });
+    assert_eq!(
+        label_of(cx, win, "conn-proxy-command").as_deref(),
+        Some("aws ssm start-session --target 10.0.0.5 --port 22")
+    );
+    // The row is one truncated line, so hovering it shows the whole command. It sits below
+    // the fold, so scroll to it as a user would.
+    assert!(!present(cx, win, "conn-proxy-command-tip"), "no tip yet");
+    cx.update_window(win, |_, w, cx| {
+        w.scroll(
+            "conn-body",
+            ScrollDelta::Pixels(point(px(0.), px(-400.))),
+            cx,
+        )
+    })
+    .unwrap();
+    cx.run_until_parked();
+    support::hover(cx, win, "conn-proxy-command");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(
+        label_of(cx, win, "conn-proxy-command-tip").as_deref(),
+        Some("aws ssm start-session --target 10.0.0.5 --port 22"),
+        "the tip holds the full command"
+    );
+    assert!(
+        !present(cx, win, "conn-jump-hosts"),
+        "no jump section without hops"
+    );
 }

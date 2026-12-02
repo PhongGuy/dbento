@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 use super::{GitError, GitOptions, redact_token};
+#[cfg(unix)]
+use crate::group::{TERM_GRACE, signal_group};
 
 /// Flags that keep every call from taking optional locks, reading pathspecs as globs, starting
 /// an fsmonitor daemon, running an `ext::` helper or writing symlinks, whatever the config says.
@@ -52,10 +54,6 @@ const STDERR_LINES: usize = 50;
 
 /// The least time the pipe readers get after git exits.
 const PIPE_GRACE: Duration = Duration::from_millis(250);
-
-/// How long a stopped git and the processes it started get to exit after SIGTERM.
-#[cfg(unix)]
-const TERM_GRACE: Duration = Duration::from_secs(2);
 
 /// Which limit a call runs under.
 pub(crate) enum Reach {
@@ -236,17 +234,17 @@ fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<std::io::R
 /// locks, then SIGKILL to whatever outlives `TERM_GRACE`. Reaps the child.
 #[cfg(unix)]
 fn stop_group(child: &mut Child) {
-    if signal_group(child, "-TERM") {
+    if signal_group(child.id(), "-TERM") {
         let deadline = Instant::now() + TERM_GRACE;
         while Instant::now() < deadline {
             match child.try_wait() {
                 // Helpers share the grace: wait for the group to empty, then KILL any member
                 // that ignored TERM (an emptied group's ESRCH is harmless).
                 Ok(Some(_)) => {
-                    while Instant::now() < deadline && signal_group(child, "-0") {
+                    while Instant::now() < deadline && signal_group(child.id(), "-0") {
                         thread::sleep(Duration::from_millis(20));
                     }
-                    signal_group(child, "-KILL");
+                    signal_group(child.id(), "-KILL");
                     return;
                 }
                 Ok(None) => thread::sleep(Duration::from_millis(5)),
@@ -254,7 +252,7 @@ fn stop_group(child: &mut Child) {
             }
         }
         // Git is still unreaped here, so its pid still names the group it leads.
-        if !signal_group(child, "-KILL") {
+        if !signal_group(child.id(), "-KILL") {
             let _ = child.kill();
         }
         let _ = child.wait();
@@ -270,17 +268,4 @@ fn stop_group(child: &mut Child) {
 fn stop_group(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
-}
-
-/// Send `signal` to the process group `child` leads, through the `kill` helper (the crate
-/// forbids the unsafe a direct `killpg` would need).
-#[cfg(unix)]
-fn signal_group(child: &Child, signal: &str) -> bool {
-    Command::new("kill")
-        .args([signal, "--", &format!("-{}", child.id())])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
 }

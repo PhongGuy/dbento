@@ -672,4 +672,32 @@ mod tests {
             "this connection's SSH server asks for typed answers, such as a one-time code, which an AI client can never give; open it in the Dbento app"
         );
     }
+
+    #[test]
+    fn a_proxycommand_never_reaches_the_ai_client() {
+        let command = "aws ssm start-session --target i-0abc --profile prod";
+        let failed = ConnectError::SshConnect {
+            address: "10.0.0.5:22".into(),
+            message: format!("ProxyCommand `{command}` exited with exit status: 255: SSO expired"),
+        };
+        let key = dbento_core::HostKey::from_openssh(
+            "10.0.0.5",
+            22,
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILY84+Y52dK/APwNyrey10YmkTK3XSb2Yat+Dg2fiIr5",
+        )
+        .unwrap()
+        .with_proxy_command(Some(command.to_owned()));
+        let unknown = ConnectError::SshHostKeyUnknown {
+            host: "10.0.0.5".into(),
+            port: 22,
+            key,
+        };
+        for e in [failed, unknown] {
+            let text = ToolError::from_connect(&e).to_value().to_string();
+            assert!(
+                !text.contains("i-0abc") && !text.contains("aws ssm"),
+                "{text}"
+            );
+        }
+    }
 }

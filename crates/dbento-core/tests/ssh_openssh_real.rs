@@ -173,3 +173,42 @@ fn proxyjump_none_overrides_a_match_block_on_a_later_hop() {
         "second's Match-set ProxyJump is ignored, as under ssh -J"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_proxycommand_resolves_through_the_real_ssh_expanded() {
+    let config =
+        "Host pxy\n  HostName 10.9.9.9\n  User app\n  Port 2222\n  ProxyCommand nc %h %p %r %n\n";
+    let Some((_dir, home, _)) = fixture(config) else {
+        return;
+    };
+    let r = resolve_ssh(&conn("host = \"pxy\"\n"), Path::new("/w"), &home).unwrap();
+    assert_eq!(r.proxy_command.as_deref(), Some("nc 10.9.9.9 2222 app pxy"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_proxycommand_on_a_later_hop_refuses_through_the_real_ssh() {
+    let config = "Host db\n  HostName 10.9.9.9\n  ProxyJump b1,b2\nHost b1\n  HostName 10.9.9.7\nHost b2\n  HostName 10.9.9.8\n  ProxyCommand nc %h %p\n";
+    let Some((_dir, home, _)) = fixture(config) else {
+        return;
+    };
+    let e = resolve_ssh(&conn("host = \"db\"\n"), Path::new("/w"), &home).unwrap_err();
+    assert!(
+        matches!(&e, SshResolveError::Unsupported { alias, construct, .. } if alias == "b2" && *construct == "ProxyCommand behind a jump host"),
+        "{e:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_proxycommand_is_refused_on_windows() {
+    let Some((_dir, home, _)) = fixture("Host pxy\n  ProxyCommand nc %h %p\n") else {
+        return;
+    };
+    let e = resolve_ssh(&conn("host = \"pxy\"\n"), Path::new("/w"), &home).unwrap_err();
+    assert!(
+        matches!(&e, SshResolveError::Unsupported { construct, .. } if *construct == "ProxyCommand"),
+        "{e:?}"
+    );
+}
