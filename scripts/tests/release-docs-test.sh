@@ -127,14 +127,16 @@ test_releasing_doc_covers_update_signing() {
   if grep -nF 'No release job holds a signing secret' "$DOC"; then fail "RELEASING.md still says no job holds a signing secret"; fi
 }
 
-# The Windows-only updater code runs only on a dispatched CI run, so a release waits for one.
-test_releasing_doc_runs_windows_ci_before_tagging() {
+# The Windows job runs on every push, so a release waits for master's latest CI run and no
+# longer dispatches a Windows run by hand.
+test_releasing_doc_waits_for_ci_before_tagging() {
   [[ -f $DOC ]] || return 0
-  local dispatch tag
-  dispatch=$(grep -nF 'gh workflow run ci.yml --ref master -f windows=true' "$DOC" | head -n 1 | cut -d: -f1) || true
+  local wait tag
+  if grep -qF -- '-f windows=true' "$DOC"; then fail "RELEASING.md still dispatches CI with windows=true"; fi
+  wait=$(grep -nF 'gh run list --workflow ci.yml --branch master --limit 1' "$DOC" | head -n 1 | cut -d: -f1) || true
   tag=$(grep -nE '^[0-9]+\. `git tag v<version>`$' "$DOC" | head -n 1 | cut -d: -f1) || true
-  [[ -n $dispatch ]] || { fail "RELEASING.md does not dispatch the Windows CI run"; return 0; }
-  [[ -n $tag && $dispatch -lt $tag ]] || fail "RELEASING.md dispatches the Windows CI run (line $dispatch) after tagging (line $tag)"
+  [[ -n $wait ]] || { fail "RELEASING.md does not check master's latest CI run"; return 0; }
+  [[ -n $tag && $wait -lt $tag ]] || fail "RELEASING.md checks CI (line $wait) after tagging (line $tag)"
 }
 
 test_releasing_doc_covers_the_keys() {

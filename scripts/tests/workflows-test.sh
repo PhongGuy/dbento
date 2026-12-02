@@ -96,7 +96,7 @@ test_ci_installs_the_cross_and_notices_tools() {
 }
 
 test_ci_gate_timeout_and_pins() {
-  [[ $(job_timeouts "$CI") == "each-feature=60 gate=120 macos-clippy=60 pilot=120 windows=90 " ]] || fail "ci timeouts: $(job_timeouts "$CI")"
+  [[ $(job_timeouts "$CI") == "each-feature=60 gate=120 macos-clippy=60 pilot=120 windows=80 " ]] || fail "ci timeouts: $(job_timeouts "$CI")"
   pinned_uses_only "$CI"
 }
 
@@ -137,18 +137,18 @@ test_ci_checks_each_feature_alone() {
   if grep -qE -- '--feature-powerset' "$ROOT/Makefile"; then fail "Makefile checks the feature powerset"; fi
 }
 
-# The Windows run is opt-in from a dispatch, builds what the release ships with the release's
-# Windows features, and runs only tests that need no database server, since the runner has no
-# podman: the updater, add to workspace, script save and workspace text files.
-test_ci_windows_run_is_opt_in() {
+# The Windows run has no condition and no dispatch input, so it can be a required check. It
+# builds what the release ships with the release's Windows features, and runs only tests that
+# need no database server, since the runner has no podman: the updater, add to workspace,
+# script save and workspace text files.
+test_ci_windows_runs_on_every_push_and_pr() {
   local dispatch job features
   dispatch=$(awk '/^  workflow_dispatch:$/ { on = 1; next } on && /^([a-z]|  [a-z])/ { on = 0 } on' "$CI")
-  grep -qxF '      windows:' <<<"$dispatch" || fail "ci workflow_dispatch has no windows input"
-  grep -qxF '        type: boolean' <<<"$dispatch" || fail "the windows input is not a boolean"
-  grep -qxF '        default: false' <<<"$dispatch" || fail "the windows input does not default to false"
+  if grep -q 'windows' <<<"$dispatch"; then fail "ci workflow_dispatch still has a windows input"; fi
+  if grep -qxE '[[:space:]]+inputs:' <<<"$dispatch"; then fail "ci workflow_dispatch has inputs"; fi
   job=$(job_runs "$CI" windows)
   [[ -n $job ]] || { fail "ci has no windows job"; return 0; }
-  grep -qxF '    if: inputs.windows' <<<"$job" || fail "the windows job is not gated on inputs.windows"
+  if grep -qE '^    if:' <<<"$job"; then fail "the windows job has an if: condition"; fi
   grep -qxF '    runs-on: windows-latest' <<<"$job" || fail "the windows job does not run on windows-latest"
   grep -qxF '          persist-credentials: false' <<<"$job" || fail "the windows checkout persists credentials"
   grep -qxF '        shell: bash' <<<"$job" || fail "the windows job does not run its steps in bash"
@@ -196,6 +196,14 @@ test_advisories_scans_daily_with_the_gate_pin() {
   grep -qxE '    - cron: "[0-9]+ [0-9]+ \* \* \*"' "$ADVISORIES" || fail "advisories is not a daily cron"
   if grep -qE '    - cron: "0 ' "$ADVISORIES"; then fail "advisories cron runs on the hour"; fi
   grep -qxE '  workflow_dispatch:' "$ADVISORIES" || fail "advisories lost workflow_dispatch"
+  local ev paths want_paths
+  want_paths=$'  - "**/Cargo.toml"\n  - "**/Cargo.lock"\n  - deny.toml\n  - .github/workflows/advisories.yml'
+  for ev in push pull_request; do
+    grep -qxE "  $ev:" "$ADVISORIES" || fail "advisories does not run on $ev"
+    paths=$(awk -v ev="  $ev:" '$0 == ev { on = 1; next } on && /^  [a-z_]+:/ { on = 0 } on && /^      - / { sub(/^    /, ""); print }' "$ADVISORIES")
+    [[ $paths == "$want_paths" ]] || fail "advisories $ev paths: $paths"
+  done
+  grep -qxF '    branches: [master]' "$ADVISORIES" || fail "advisories push is not limited to master"
   grep -qxF '  contents: read' "$ADVISORIES" || fail "advisories is not contents: read"
   if grep -qE ': write' "$ADVISORIES"; then fail "advisories asks for a write permission"; fi
   grep -qxF '          persist-credentials: false' "$ADVISORIES" || fail "advisories keeps checkout credentials"
