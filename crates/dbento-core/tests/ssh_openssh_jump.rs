@@ -1,5 +1,5 @@
 //! The jump chain through fake `ssh -G` programs: per-hop argv, the ProxyJump=none overlay,
-//! ProxyCommand on a later hop, and hop names checked before ssh sees them.
+//! where a ProxyCommand may sit, and hop names checked before ssh sees them.
 use dbento_core::{
     ConnectionConfig, ResolvedSsh, SshHome, SshResolveError, Workspace, resolve_ssh,
 };
@@ -177,7 +177,7 @@ fn proxycommand_on_a_later_hop_refuses_naming_it() {
     ]);
     let r = fake.resolve(&conn("host = \"db\"\n"));
     assert!(
-        matches!(&r, Err(SshResolveError::Unsupported { alias, construct, by_ssh: true, .. }) if alias == "b2" && *construct == "ProxyCommand"),
+        matches!(&r, Err(SshResolveError::Unsupported { alias, construct, by_ssh: true, .. }) if alias == "b2" && *construct == "ProxyCommand behind a jump host"),
         "refused although ssh -J would override it: {r:?}"
     );
 }
@@ -195,5 +195,51 @@ fn a_hop_name_ssh_would_read_as_an_option_refuses_before_ssh_runs_for_it() {
         2,
         "only the target's two calls ran: {:?}",
         fake.calls()
+    );
+}
+
+#[test]
+fn a_proxycommand_on_the_outermost_hop_is_kept_there_alone() {
+    let fake = Fake::new(&[
+        ("db", g("10.0.0.9", "app", 22, "proxyjump b1,b2\n")),
+        (
+            "b1",
+            g("10.0.0.1", "tester", 22, "proxycommand nc %h %p %n\n"),
+        ),
+        ("b2", g("10.0.0.2", "tester", 22, "")),
+    ]);
+    let r = fake.resolve(&conn("host = \"db\"\n")).unwrap();
+    let commands: Vec<Option<&str>> = r.jumps.iter().map(|h| h.proxy_command.as_deref()).collect();
+    assert_eq!(
+        commands,
+        [Some("nc 10.0.0.1 22 b1"), None],
+        "only the first dialled"
+    );
+    assert_eq!(
+        r.proxy_command, None,
+        "the target is reached through the hops"
+    );
+}
+
+#[test]
+fn a_target_with_a_proxycommand_is_dialled_through_it_when_direct() {
+    for ssh in ["host = \"db\"\n", "host = \"db\"\njump = []\n"] {
+        let fake = Fake::new(&[("db", g("10.0.0.9", "app", 22, "proxycommand nc %h %p\n"))]);
+        let r = fake.resolve(&conn(ssh)).unwrap();
+        assert!(r.jumps.is_empty(), "{ssh}");
+        assert_eq!(r.proxy_command.as_deref(), Some("nc 10.0.0.9 22"), "{ssh}");
+    }
+}
+
+#[test]
+fn a_target_routed_by_a_written_jump_list_refuses_its_proxycommand() {
+    let fake = Fake::new(&[
+        ("db", g("10.0.0.9", "app", 22, "proxycommand nc %h %p\n")),
+        ("b1", g("10.0.0.1", "tester", 22, "")),
+    ]);
+    let r = fake.resolve(&conn("host = \"db\"\njump = [\"b1\"]\n"));
+    assert!(
+        matches!(&r, Err(SshResolveError::Unsupported { alias, construct, by_ssh: true, .. }) if alias == "db" && *construct == "ProxyCommand behind a jump host"),
+        "{r:?}"
     );
 }

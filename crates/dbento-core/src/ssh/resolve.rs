@@ -98,6 +98,8 @@ pub struct ResolvedSsh {
     pub connect_timeout: Duration,
     /// The jump hosts the tunnel passes through, outermost first; empty when direct.
     pub jumps: Vec<SshHop>,
+    /// The expanded ProxyCommand that dials this endpoint; set only on the first server dialled.
+    pub proxy_command: Option<String>,
 }
 
 /// One jump host on the way to the SSH server, resolved from its own config alone: it
@@ -119,6 +121,8 @@ pub struct SshHop {
     pub connect_timeout: Duration,
     /// Whether this hop sends keepalives, inherited from the connection.
     pub keepalive: bool,
+    /// The expanded ProxyCommand that dials this endpoint; set only on the first server dialled.
+    pub proxy_command: Option<String>,
 }
 
 impl SshHop {
@@ -146,6 +150,7 @@ impl SshHop {
             identity_files,
             connect_timeout,
             keepalive,
+            proxy_command: None,
         }
     }
 }
@@ -170,8 +175,9 @@ pub enum SshResolveError {
     Unsupported {
         /// `ssh.host` as written, or the jump entry's host when a jump host holds it.
         alias: String,
-        /// "Match", "ProxyCommand", "a % token", or with `ssh -G` a host-key override such as
-        /// "HostKeyAlias".
+        /// "Match", "ProxyCommand", "a % token", or with `ssh -G` "ProxyCommand behind a jump
+        /// host", "ProxyUseFdpass", "an unsafe value in a ProxyCommand token" or a host-key
+        /// override such as "HostKeyAlias".
         construct: &'static str,
         /// The main config file; the construct may be in a file it includes.
         file: PathBuf,
@@ -306,6 +312,7 @@ pub fn resolve_ssh(
         keepalive: ssh.keepalive(),
         connect_timeout: params.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT),
         jumps: Vec::new(),
+        proxy_command: None,
     };
     let keepalive = ssh.keepalive();
     let mut hop = |entry: &JumpSpec, honour_own: bool| {
@@ -375,6 +382,7 @@ fn parser_hop(
         },
         connect_timeout: params.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT),
         keepalive,
+        proxy_command: None,
     };
     Ok((hop, own))
 }
@@ -519,6 +527,26 @@ fn resolve_with_openssh(
         &entries,
         &mut hop,
     )?;
+
+    // Only the first server dialled can be reached through a ProxyCommand: one further along
+    // the route, or on a target behind hops, would be silently skipped, so it refuses. Windows
+    // runs none at all.
+    let construct = if cfg!(unix) {
+        "ProxyCommand behind a jump host"
+    } else {
+        "ProxyCommand"
+    };
+    let dialled = resolved
+        .jumps
+        .iter()
+        .map(|hop| (&hop.alias, &hop.proxy_command))
+        .chain([(&resolved.alias, &resolved.proxy_command)]);
+    if let Some((_, (misplaced, _))) = dialled
+        .enumerate()
+        .find(|(at, (_, command))| command.is_some() && (*at > 0 || !cfg!(unix)))
+    {
+        return Err(refused(misplaced, ssh_g::Refusal::Unsupported(construct)));
+    }
     Ok(resolved)
 }
 

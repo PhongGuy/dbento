@@ -166,20 +166,27 @@ Refused when the connection is opened, since `~/.ssh/config` is read then, never
 With `ssh` on the PATH, `host` is resolved by `ssh -G`, so `Match` blocks and `%` tokens work.
 Dbento then refuses:
 
-- a resolved `ProxyCommand`, `HostKeyAlias`, `KnownHostsCommand`, `UserKnownHostsFile`,
+- a resolved `ProxyUseFdpass`, `HostKeyAlias`, `KnownHostsCommand`, `UserKnownHostsFile`,
   `GlobalKnownHostsFile`, `RevokedHostKeys` or `CanonicalizeHostname` that differs from
   OpenSSH's default, for the host or any jump host;
+- a `ProxyCommand` on any jump host but the first dialled, or on a host routed by `jump`; a `%`
+  token in it other than `%h`, `%n`, `%p`, `%r` and `%%`, or a `%h` or `%r` value holding
+  anything but letters, digits, `.`, `_`, `-`, `:` and `@` (or starting with `-`);
 - an `IdentityFile` `%` token other than `%d`, `%u`, `%h`, `%r`, `%p` and `%%`, when
   `dbento.toml` does not set `identity_file`;
 - a `host` holding anything but letters, digits, `.`, `-`, `_` and `:`, or starting with `-`;
 - any failure or timeout of `ssh`; the host is then never read another way.
 
+A `ProxyCommand` on the first server dialled runs on Unix through your shell, in your home
+directory, and is not supported on Windows.
+
 It follows the resolved `ProxyJump` (unless `jump` is written) the way `ssh -J` does: each jump
 host gets its own `ssh -G` call with the entry's user and port as `-l` and `-p`, and every
 entry but the first, and a host routed by `jump`, is resolved with `-o ProxyJump=none`. Unlike
-`ssh -J`, a later jump host's own `ProxyCommand` is refused rather than ignored. A `ProxyJump`
-entry is read by the same rules as a `jump` entry, before `ssh` runs for it, and a loop, more
-than 8 jump hosts or the same host and port twice is refused.
+`ssh -J`, a `ProxyCommand` on any jump host but the first dialled, or on a host routed by
+`jump`, is refused rather than ignored. A `ProxyJump` entry is read by the same rules as a
+`jump` entry, before `ssh` runs for it, and a loop, more than 8 jump hosts or the same host and
+port twice is refused.
 
 Without `ssh` on the PATH, Dbento reads `~/.ssh/config` itself and refuses:
 
