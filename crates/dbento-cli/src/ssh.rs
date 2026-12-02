@@ -118,13 +118,13 @@ pub(crate) async fn trust(
     };
     let store = async |key: HostKey| -> anyhow::Result<Option<Exit>> {
         let presented = key.fingerprint();
-        let shown = format!("{}:{}{}", key.host(), key.port(), route(key.via()));
+        let shown = format!("{}:{}{}", key.host(), key.port(), route(&key));
         eprintln!(
             "{}:{} {} {presented}{}",
             key.host(),
             key.port(),
             key.algorithm(),
-            route(key.via())
+            route(&key)
         );
         // A given fingerprint decides the first key alone, and a later key never borrows it;
         // without one only a person at a terminal can decide.
@@ -214,12 +214,19 @@ async fn trust_each<K>(
     )
 }
 
-/// ` (reached through a, b)` for a key met behind jump hosts; empty for a direct one.
-fn route(via: &[String]) -> String {
-    if via.is_empty() {
+/// ` (reached through ProxyCommand `<cmd>`, a, b)` for a key met behind a ProxyCommand or
+/// jump hosts, the command first since it dials the outermost hop; empty for a direct key.
+fn route(key: &HostKey) -> String {
+    let hops: Vec<String> = key
+        .proxy_command()
+        .map(|command| format!("ProxyCommand `{command}`"))
+        .into_iter()
+        .chain(key.via().iter().cloned())
+        .collect();
+    if hops.is_empty() {
         String::new()
     } else {
-        format!(" (reached through {})", via.join(", "))
+        format!(" (reached through {})", hops.join(", "))
     }
 }
 
@@ -385,5 +392,27 @@ mod tests {
             );
             assert!(!h.contains("forget") && !h.contains("trust"), "{h}");
         }
+    }
+
+    const KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILY84+Y52dK/APwNyrey10YmkTK3XSb2Yat+Dg2fiIr5";
+
+    #[test]
+    fn the_trust_line_names_the_proxy_command_before_the_jump_hosts() {
+        let key = HostKey::from_openssh("db", 22, KEY).unwrap();
+        assert_eq!(route(&key), "", "direct");
+        let via = key.clone().with_via(vec!["ops@bastion:22".to_owned()]);
+        assert_eq!(route(&via), " (reached through ops@bastion:22)");
+        let proxied =
+            via.with_proxy_command(Some("aws ssm start-session --target i-0abc".to_owned()));
+        assert_eq!(
+            route(&proxied),
+            " (reached through ProxyCommand `aws ssm start-session --target i-0abc`, ops@bastion:22)"
+        );
+        let only = key.with_proxy_command(Some("nc 10.0.0.5 22".to_owned()));
+        assert_eq!(
+            route(&only),
+            " (reached through ProxyCommand `nc 10.0.0.5 22`)"
+        );
     }
 }

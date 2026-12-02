@@ -72,7 +72,10 @@ impl Interrupt {
                                 }
                                 eprintln!("stopping; press Ctrl-C again to exit now");
                             }
-                            Press::Exit => std::process::exit(1),
+                            Press::Exit => {
+                                dbento_core::stop_proxies();
+                                std::process::exit(1)
+                            }
                         }
                         before = before.saturating_add(1);
                     }
