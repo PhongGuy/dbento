@@ -44,7 +44,9 @@ async fn dns_responder(srv: &str, targets: Vec<String>, txt: &str) -> SocketAddr
                     && asked.eq_ignore_ascii_case(&srv)
                     && !txt.is_empty()
                 {
-                    let rdata = RData::TXT(TXT::new(vec![txt.clone()]));
+                    let rdata = RData::TXT(
+                        TXT::try_new(std::iter::once(txt.clone().into_bytes())).unwrap(),
+                    );
                     reply.add_answer(Record::from_rdata(q.name().clone(), 60, rdata));
                 }
             }

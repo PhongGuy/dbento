@@ -12,7 +12,7 @@ fn client(endpoint: Option<&str>) -> aws_sdk_s3::Client {
         .tls_provider(tls::Provider::Rustls(CryptoMode::Ring))
         .build_https();
     let mut conf = aws_sdk_s3::Config::builder()
-        .behavior_version(BehaviorVersion::v2026_11_10())
+        .behavior_version(BehaviorVersion::v2026_11_17())
         .region(Region::new("auto"))
         .credentials_provider(Credentials::new("AKIDTEST", "secret", None, None, "dbento"))
         .disable_s3_express_session_auth(true)
