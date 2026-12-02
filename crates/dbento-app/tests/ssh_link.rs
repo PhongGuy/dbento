@@ -77,6 +77,7 @@ async fn a_context_without_ssh_has_no_home_and_asks_nobody() {
         fingerprint: key.fingerprint(),
         key,
         via: Vec::new(),
+        proxy_command: None,
     };
     assert_eq!(
         c.gate.wait(prompt).await,

@@ -183,6 +183,8 @@ pub fn install(path: Option<PathBuf>, seed: Appearance, cx: &mut App) -> Entity<
     let quitting = store.clone();
     let quit = cx.on_app_quit(move |cx| {
         quitting.update(cx, |s, cx| s.flush(cx));
+        // The app is exiting, so blocking briefly here to stop live ProxyCommands is fine.
+        dbento_core::stop_proxies();
         async {}
     });
     cx.set_global(Installed {

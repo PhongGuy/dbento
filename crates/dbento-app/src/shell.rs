@@ -97,7 +97,7 @@ use crate::schema_tree::{NodeKey, select_text};
 use crate::settings_dialog::{SettingsView, SettingsViewEvent};
 use crate::settings_store::{self, SettingsEvent, SettingsStore};
 use crate::sidebar::{Sidebar, SidebarEvent, color_name, tag_color};
-use crate::ssh::{SshContext, TypedHop, apply_follow, jump_logins, ssh_follow};
+use crate::ssh::{SshContext, TypedHop, apply_follow, ssh_follow, ssh_route};
 use crate::staged::discard_title;
 use crate::status_bar::{STATUS_HEIGHT, status_bar};
 use crate::tab_model::{Closing, SWITCH_WHILE_RUNNING, SwitchBlocked, TabModel};
@@ -299,7 +299,14 @@ fn serve_host_keys(ssh: &SshContext, window: &mut Window, cx: &mut Context<Shell
             let Some(state) = state.clone() else {
                 return Some(HostKeyAnswer::Declined);
             };
-            let spec = host_key_ask(&p.connection, &p.host, p.port, &p.fingerprint, &p.via);
+            let spec = host_key_ask(
+                &p.connection,
+                &p.host,
+                p.port,
+                &p.fingerprint,
+                &p.via,
+                p.proxy_command.as_deref(),
+            );
             let reply = this
                 .update_in(cx, |_, window, cx| ask(spec, window, cx))
                 .ok()?;
@@ -5276,8 +5283,8 @@ impl Shell {
         });
     }
 
-    // Resolves the saved route's hop logins off the UI thread, since that may run `ssh -G`
-    // per hop, and shows them only if the same form is still open.
+    // Resolves the saved route's hop logins and ProxyCommand off the UI thread, since that may
+    // run `ssh -G` per hop, and shows them only if the same form is still open.
     fn load_jump_hosts(
         &mut self,
         form: &Entity<ConnectionForm>,
@@ -5288,11 +5295,11 @@ impl Shell {
     ) {
         form.update(cx, |f, cx| f.set_jump_hosts(JumpHosts::Loading, window, cx));
         let home = self.services.ssh.home().cloned();
-        let done = cx.background_spawn(async move { jump_logins(&ws, &name, home.as_ref()) });
+        let done = cx.background_spawn(async move { ssh_route(&ws, &name, home.as_ref()) });
         let id = form.entity_id();
         cx.spawn_in(window, async move |this, cx| {
             let hosts = match done.await {
-                Ok(hops) => JumpHosts::Hops(hops),
+                Ok(route) => JumpHosts::Hops(route),
                 Err(why) => JumpHosts::Failed(why),
             };
             let _ = this.update_in(cx, |this, window, cx| {

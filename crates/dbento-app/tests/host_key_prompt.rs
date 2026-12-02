@@ -26,7 +26,7 @@ const OTHER_KEY: &str =
 
 #[test]
 fn the_question_shows_the_fingerprint_and_declines_by_default() {
-    let ask = host_key_ask("tun", "127.0.0.1", 2222, "SHA256:abc", &[]);
+    let ask = host_key_ask("tun", "127.0.0.1", 2222, "SHA256:abc", &[], None);
     assert_eq!(
         ask.title.to_string(),
         "Trust the SSH host key of 127.0.0.1:2222?"
@@ -356,7 +356,7 @@ fn test_connection_asks_about_the_host_key_and_uses_the_typed_ssh_password(
 #[test]
 fn a_host_behind_a_jump_host_names_its_route() {
     let via = vec!["ops@bastion:22".to_owned()];
-    let ask = host_key_ask("tun", "inner", 22, "SHA256:abc", &via);
+    let ask = host_key_ask("tun", "inner", 22, "SHA256:abc", &via, None);
     assert_eq!(
         ask.title.to_string(),
         "Trust the SSH host key of inner:22 (reached through ops@bastion:22)?",
@@ -367,4 +367,50 @@ fn a_host_behind_a_jump_host_names_its_route() {
         detail.contains("reached through ops@bastion:22") && detail.contains("SHA256:abc"),
         "{detail}"
     );
+}
+
+#[test]
+fn a_host_reached_through_a_proxycommand_names_it_before_the_jump_hosts() {
+    let via = vec!["ops@bastion:22".to_owned()];
+    let cmd = "aws ssm start-session --target i-0abc";
+    let ask = host_key_ask("tun", "inner", 22, "SHA256:abc", &via, Some(cmd));
+    assert_eq!(
+        ask.title.to_string(),
+        "Trust the SSH host key of inner:22 (reached through ProxyCommand `aws ssm start-session --target i-0abc`, ops@bastion:22)?"
+    );
+    let detail = ask.detail.unwrap().to_string();
+    assert!(
+        detail.contains("It is reached through ProxyCommand `aws ssm start-session --target i-0abc`, ops@bastion:22."),
+        "{detail}"
+    );
+    let direct = host_key_ask(
+        "tun",
+        "10.0.0.5",
+        22,
+        "SHA256:abc",
+        &[],
+        Some("nc 10.0.0.5 22"),
+    );
+    assert_eq!(
+        direct.title.to_string(),
+        "Trust the SSH host key of 10.0.0.5:22 (reached through ProxyCommand `nc 10.0.0.5 22`)?"
+    );
+}
+
+#[test]
+fn an_unknown_key_carries_its_proxy_command_into_the_prompt() {
+    let key = dbento_core::HostKey::from_openssh(
+        "10.0.0.5",
+        22,
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILY84+Y52dK/APwNyrey10YmkTK3XSb2Yat+Dg2fiIr5",
+    )
+    .unwrap()
+    .with_proxy_command(Some("nc 10.0.0.5 22".to_owned()));
+    let e = dbento_core::ConnectError::SshHostKeyUnknown {
+        host: "10.0.0.5".into(),
+        port: 22,
+        key,
+    };
+    let p = dbento_app::ssh::unknown_key("tun", &e).unwrap();
+    assert_eq!(p.proxy_command.as_deref(), Some("nc 10.0.0.5 22"));
 }
