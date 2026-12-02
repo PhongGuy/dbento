@@ -1,7 +1,7 @@
 //! One raw DBeaver connection to a draft: engines, fields, URLs, users, TLS, skips and SQLite.
 use super::*;
 use crate::import::dbeaver::project::{RawConfig, RawConnection, RawHandler};
-use crate::import::model::{SecretSetting, SkipReason, SourceTls, WarningKind};
+use crate::import::model::{SecretSetting, SkipReason, SourceTls, SshGap, WarningKind};
 use crate::{Engine, TlsMode};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -55,6 +55,7 @@ fn handler(enabled: bool, props: &[(&str, &str)]) -> RawHandler {
     RawHandler {
         enabled,
         properties,
+        ..Default::default()
     }
 }
 
@@ -213,7 +214,7 @@ fn the_user_is_the_saved_one_then_the_url_one_then_the_default() {
 }
 
 #[test]
-fn ssh_then_proxy_then_placeholders_skip_the_connection() {
+fn proxy_then_placeholders_skip_the_connection() {
     let mut c = manual("db.example", "", "shop");
     c.config.handlers.insert(
         "ssh_tunnel".into(),
@@ -222,7 +223,7 @@ fn ssh_then_proxy_then_placeholders_skip_the_connection() {
     c.config
         .handlers
         .insert("socks_proxy".into(), handler(true, &[]));
-    assert_eq!(skip(&c), SkipReason::SshTunnel);
+    assert_eq!(skip(&c), SkipReason::Proxy);
     c.config
         .handlers
         .insert("ssh_tunnel".into(), handler(false, &[]));
@@ -463,6 +464,7 @@ fn tls_from(m: &Mapped) -> (Option<TlsMode>, Option<SourceTls>) {
         | WarningKind::AuthModel(_)
         | WarningKind::KeyMissing
         | WarningKind::SecretUnreadable
+        | WarningKind::SshHostKeyVerified
         | WarningKind::ColorUnknown(_) => None,
     });
     (m.draft.tls(), from)
@@ -621,7 +623,7 @@ fn mysql_skips_tunnels_and_users_and_a_non_native_auth_model_keeps_no_secret() {
     t.config
         .handlers
         .insert("ssh_tunnel".into(), handler(true, &[]));
-    assert_eq!(skip(&t), SkipReason::SshTunnel);
+    assert_eq!(skip(&t), SkipReason::SshTunnel(SshGap::BadHost));
     let mut a = my_manual("mysql8", "db.example", "", "shop");
     a.config.auth_model = Some("mysql_iam".into());
     let m = ok(&a);

@@ -19,6 +19,7 @@ pub(super) fn pg_fields(host: &str) -> PgDraft {
         tls_cert: None,
         tls_key: None,
         settings: BTreeMap::new(),
+        ssh: None,
     }
 }
 

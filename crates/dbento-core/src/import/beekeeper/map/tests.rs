@@ -1,7 +1,7 @@
 //! One raw Beekeeper connection to a draft: engines, skips, fields, TLS, sockets, auth, SQLite.
 use super::*;
 use crate::import::beekeeper::db::RawConnection;
-use crate::import::model::{SecretSetting, SkipReason, SourceTls, WarningKind};
+use crate::import::model::{SecretSetting, SkipReason, SourceTls, SshGap, WarningKind};
 use crate::{Engine, TlsMode};
 use std::path::Path;
 use tempfile::TempDir;
@@ -91,7 +91,7 @@ fn skips_are_checked_cloud_then_driver_then_ssh() {
         connection_type: Some("postgresql".into()),
         ..local
     };
-    assert_eq!(skip(&ssh), SkipReason::SshTunnel);
+    assert_eq!(skip(&ssh), SkipReason::SshTunnel(SshGap::BadHost));
 }
 
 #[test]
@@ -375,6 +375,7 @@ fn mysql_tls_follows_ssl_and_reject_unauthorized_without_a_host_name_check() {
             | WarningKind::AuthModel(_)
             | WarningKind::KeyMissing
             | WarningKind::SecretUnreadable
+            | WarningKind::SshHostKeyVerified
             | WarningKind::ColorUnknown(_) => None,
         });
         (m.draft.tls(), from)
@@ -438,7 +439,7 @@ fn mysql_sockets_iam_azure_tunnels_ports_and_missing_users() {
             socket_path_enabled: true,
             ..base()
         }),
-        SkipReason::SshTunnel
+        SkipReason::SshTunnel(SshGap::BadHost)
     );
     assert_eq!(
         skip(&RawConnection {

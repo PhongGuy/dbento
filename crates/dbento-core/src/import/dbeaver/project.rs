@@ -43,6 +43,12 @@ pub(crate) struct RawConnection {
     pub(crate) user: Option<String>,
     /// None when secrets were not requested.
     pub(crate) password: Option<Secret>,
+    /// The tunnel login from the credentials file's `network/ssh_tunnel` node.
+    pub(crate) ssh_user: Option<String>,
+    /// None when secrets were not requested.
+    pub(crate) ssh_password: Option<Secret>,
+    /// `jumpServer<i>.password` by hop index; empty when secrets were not requested.
+    pub(crate) jump_passwords: BTreeMap<usize, Secret>,
 }
 
 /// A connection's `configuration` object, every value as text.
@@ -61,6 +67,10 @@ pub(crate) struct RawConfig {
     pub(crate) color: Option<String>,
     pub(crate) properties: BTreeMap<String, String>,
     pub(crate) handlers: BTreeMap<String, RawHandler>,
+    /// `config-profile`, the network profile the connection uses.
+    pub(crate) config_profile: Option<String>,
+    /// That profile's `ssh_tunnel` handler, when the same storage file defines it.
+    pub(crate) profile_ssh: Option<RawHandler>,
 }
 
 /// One network handler (`postgre_ssl`, `ssh_tunnel`, ...) of a connection.
@@ -68,6 +78,10 @@ pub(crate) struct RawConfig {
 pub(crate) struct RawHandler {
     pub(crate) enabled: bool,
     pub(crate) properties: BTreeMap<String, String>,
+    /// The handler's own `user`, as older files keep it.
+    pub(crate) user: Option<String>,
+    /// The handler's own `password`; None when secrets were not requested.
+    pub(crate) password: Option<Secret>,
 }
 
 // The URL and property values can hold passwords, so Debug shows property names only.
@@ -84,6 +98,8 @@ impl fmt::Debug for RawConfig {
             .field("color", &self.color)
             .field("properties", &self.properties.keys().collect::<Vec<_>>())
             .field("handlers", &self.handlers)
+            .field("config_profile", &self.config_profile)
+            .field("profile_ssh", &self.profile_ssh)
             .finish()
     }
 }
@@ -93,6 +109,8 @@ impl fmt::Debug for RawHandler {
         f.debug_struct("RawHandler")
             .field("enabled", &self.enabled)
             .field("properties", &self.properties.keys().collect::<Vec<_>>())
+            .field("user", &self.user)
+            .field("password", &self.password)
             .finish()
     }
 }
@@ -139,6 +157,7 @@ pub(crate) fn read_project(folder: &Path, secrets: bool) -> Result<RawProject, D
         )?;
         let empty = Map::new();
         let folders = object(storage.get("folders")).unwrap_or(&empty);
+        let profiles = object(storage.get("network-profiles")).unwrap_or(&empty);
         for (id, t) in object(storage.get("connection-types"))
             .into_iter()
             .flatten()
@@ -156,10 +175,14 @@ pub(crate) fn read_project(folder: &Path, secrets: bool) -> Result<RawProject, D
             if !seen.insert(id.clone()) {
                 continue;
             }
-            let mut conn = connection(id, object(Some(value)).unwrap_or(&empty), folders);
+            let c = object(Some(value)).unwrap_or(&empty);
+            let mut conn = connection(id, c, folders, profiles, secrets);
             if let Some(c) = creds.remove(id) {
                 conn.user = c.user;
                 conn.password = c.password;
+                conn.ssh_user = c.ssh_user;
+                conn.ssh_password = c.ssh_password;
+                conn.jump_passwords = c.jump_passwords;
             }
             connections.push(conn);
         }
@@ -186,25 +209,28 @@ pub(crate) fn read_project(folder: &Path, secrets: bool) -> Result<RawProject, D
     })
 }
 
-fn connection(id: &str, c: &Map<String, Value>, folders: &Map<String, Value>) -> RawConnection {
+// `profiles` is the storage's `network-profiles`; only a profile defined there is resolved.
+fn connection(
+    id: &str,
+    c: &Map<String, Value>,
+    folders: &Map<String, Value>,
+    profiles: &Map<String, Value>,
+    secrets: bool,
+) -> RawConnection {
     let empty = Map::new();
     let cfg = object(c.get("configuration")).unwrap_or(&empty);
     let handlers = object(cfg.get("handlers"))
         .map(|m| {
             m.iter()
-                .filter_map(|(name, h)| {
-                    let h = h.as_object()?;
-                    Some((
-                        name.clone(),
-                        RawHandler {
-                            enabled: flag(h.get("enabled")),
-                            properties: strings(h.get("properties")),
-                        },
-                    ))
-                })
+                .filter_map(|(name, h)| Some((name.clone(), handler(h.as_object()?, secrets))))
                 .collect()
         })
         .unwrap_or_default();
+    let config_profile = text(cfg.get("config-profile"));
+    let profile_ssh = config_profile.as_ref().and_then(|p| {
+        let handlers = object(object(profiles.get(p))?.get("handlers"))?;
+        Some(handler(object(handlers.get("ssh_tunnel"))?, secrets))
+    });
     RawConnection {
         id: id.to_string(),
         provider: text(c.get("provider")).unwrap_or_default(),
@@ -223,9 +249,22 @@ fn connection(id: &str, c: &Map<String, Value>, folders: &Map<String, Value>) ->
             color: text(cfg.get("color")),
             properties: strings(cfg.get("properties")),
             handlers,
+            config_profile,
+            profile_ssh,
         },
-        user: None,
-        password: None,
+        ..Default::default()
+    }
+}
+
+fn handler(h: &Map<String, Value>, secrets: bool) -> RawHandler {
+    RawHandler {
+        enabled: flag(h.get("enabled")),
+        properties: strings(h.get("properties")),
+        user: text(h.get("user")),
+        password: secrets
+            .then(|| text(h.get("password")))
+            .flatten()
+            .map(Secret::new),
     }
 }
 

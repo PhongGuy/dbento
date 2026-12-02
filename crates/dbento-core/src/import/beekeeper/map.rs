@@ -3,13 +3,17 @@
 //! `defaultDatabase`.
 
 use super::db::RawConnection;
-use crate::import::model::{ConnectionDraft, SecretSetting, SkipReason, SourceTls, WarningKind};
+use crate::import::model::{
+    ConnectionDraft, SecretSetting, SkipReason, SourceTls, SshDraft, SshGap, WarningKind,
+};
 use crate::import::mysql::{self, Driver};
 use crate::import::pg;
 use crate::import::sqlite::map_path;
-use crate::{Color, Engine};
+use crate::{Color, Engine, JumpSpec, SshAuth};
 use std::path::Path;
 
+#[cfg(test)]
+mod ssh_tests;
 #[cfg(test)]
 mod tests;
 
@@ -42,16 +46,15 @@ pub(crate) fn engine(connection_type: Option<&str>) -> Result<Engine, SkipReason
     }
 }
 
-/// Skips in order CloudWorkspace (workspace_id != -1), UnsupportedDriver, SshTunnel, then maps;
-/// MySQL further skips a socket, IAM and Azure.
+/// Skips in order CloudWorkspace (workspace_id != -1), UnsupportedDriver, a tunnel's bad host or
+/// port, then maps; MySQL further skips a socket, IAM and Azure, and attaching the tunnel skips
+/// what `with_ssh` refuses.
 pub(crate) fn map_connection(raw: &RawConnection, ctx: &MapContext) -> Result<Mapped, SkipReason> {
     if raw.workspace_id != -1 {
         return Err(SkipReason::CloudWorkspace);
     }
     let engine = engine(raw.connection_type.as_deref())?;
-    if raw.ssh_enabled {
-        return Err(SkipReason::SshTunnel);
-    }
+    let tunnel = raw.ssh_enabled.then(|| tunnel(raw)).transpose()?;
     let mut mapped = match engine {
         Engine::Postgres => map_postgres(raw, ctx)?,
         Engine::Sqlite => {
@@ -74,11 +77,113 @@ pub(crate) fn map_connection(raw: &RawConnection, ctx: &MapContext) -> Result<Ma
         Engine::Libsql => return Err(SkipReason::UnsupportedDriver("libsql".to_owned())),
     };
     mapped.draft = mapped.draft.with_folder(raw.folder.clone());
+    if let Some(t) = tunnel {
+        let (draft, warnings) = mapped.draft.with_ssh(t.ssh)?;
+        mapped.draft = draft;
+        mapped.warnings.extend(t.warnings);
+        mapped.warnings.extend(warnings);
+    }
     match color(raw.label_color.as_deref()) {
         Ok(tag) => mapped.draft = mapped.draft.with_color(tag),
         Err(w) => mapped.warnings.push(w),
     }
     Ok(mapped)
+}
+
+/// A Beekeeper tunnel read into an ssh draft, with the settings Dbento cannot carry.
+struct Tunnel {
+    ssh: SshDraft,
+    warnings: Vec<WarningKind>,
+}
+
+/// Reads the `ssh*` columns. The bastion becomes the one jump hop; its key and an unusual
+/// keepalive have no place in the ssh table, so each is dropped with a warning.
+fn tunnel(raw: &RawConnection) -> Result<Tunnel, SkipReason> {
+    let host = non_blank(raw.ssh_host.as_deref()).ok_or(SkipReason::SshTunnel(SshGap::BadHost))?;
+    let port = ssh_port(raw.ssh_port)?;
+    let mut warnings = Vec::new();
+    let mut dropped = |name: &str, present: bool| {
+        if present {
+            warnings.push(WarningKind::DroppedParameter(format!("ssh.{name}")));
+        }
+    };
+    let auth = ssh_auth(raw.ssh_mode.as_deref());
+    dropped("sshMode", auth.is_none() && raw.ssh_mode.is_some());
+    // Beekeeper keeps the key path across mode changes but reads it only in keyfile mode.
+    let identity_file = non_blank(raw.ssh_keyfile.as_deref())
+        .filter(|_| auth == Some(SshAuth::Key))
+        .map(str::to_owned);
+    let jump = match non_blank(raw.bastion_host.as_deref()) {
+        Some(bastion) => {
+            let key_mode = raw.bastion_mode.as_deref() == Some("keyfile");
+            dropped(
+                "sshBastionKeyfile",
+                key_mode && non_blank(raw.bastion_keyfile.as_deref()).is_some(),
+            );
+            dropped(
+                "sshBastionKeyfilePassword",
+                key_mode
+                    && raw
+                        .bastion_keyfile_password
+                        .as_ref()
+                        .is_some_and(|p| !p.as_str().is_empty()),
+            );
+            let user = non_blank(raw.bastion_username.as_deref());
+            Some(vec![jump_spec(bastion, ssh_port(raw.bastion_port)?, user)?])
+        }
+        None => None,
+    };
+    // 60 s is Beekeeper's default, so only another value is worth a warning.
+    dropped(
+        "sshKeepaliveInterval",
+        raw.ssh_keepalive_interval.is_some_and(|i| i != 60),
+    );
+    let ssh = SshDraft {
+        host: host.to_owned(),
+        port,
+        user: non_blank(raw.ssh_username.as_deref()).map(str::to_owned),
+        auth,
+        identity_file,
+        jump,
+    };
+    Ok(Tunnel { ssh, warnings })
+}
+
+/// Beekeeper's `sshMode`; anything else is no known auth.
+fn ssh_auth(mode: Option<&str>) -> Option<SshAuth> {
+    match mode? {
+        "agent" => Some(SshAuth::Agent),
+        "userpass" => Some(SshAuth::Password),
+        "keyfile" => Some(SshAuth::Key),
+        _ => None,
+    }
+}
+
+/// An SSH port as stored: absent or 0 is unset, anything outside u16 is a bad host.
+fn ssh_port(port: Option<i64>) -> Result<Option<u16>, SkipReason> {
+    port.filter(|p| *p != 0)
+        .map(u16::try_from)
+        .transpose()
+        .map_err(|_| SkipReason::SshTunnel(SshGap::BadHost))
+}
+
+/// The bastion as `[user@]host[:port]`, built only through `JumpSpec::parse` so it passes the
+/// jump grammar's checks; anything it refuses is a bad host.
+fn jump_spec(host: &str, port: Option<u16>, user: Option<&str>) -> Result<JumpSpec, SkipReason> {
+    let mut entry = user.map_or_else(String::new, |u| format!("{u}@"));
+    if host.contains(':') && !host.starts_with('[') {
+        entry.push_str(&format!("[{host}]"));
+    } else {
+        entry.push_str(host);
+    }
+    if let Some(p) = port {
+        entry.push_str(&format!(":{p}"));
+    }
+    JumpSpec::parse(&entry).map_err(|_| SkipReason::SshTunnel(SshGap::BadHost))
+}
+
+fn non_blank(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|s| !s.is_empty())
 }
 
 /// The tag for a `labelColor`: Beekeeper's palette names map to the same words and `pink`

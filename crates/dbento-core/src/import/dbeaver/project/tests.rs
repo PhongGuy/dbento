@@ -294,3 +294,63 @@ fn debug_of_raw_records_never_shows_property_values_or_the_url() {
         "{text}"
     );
 }
+
+#[test]
+fn tunnel_credentials_and_a_same_file_network_profile_reach_the_raw_connection() {
+    let tmp = TempDir::new().unwrap();
+    put(tmp.path(), ".dbeaver/data-sources.json", br#"{
+      "network-profiles": {"corp": {"handlers": {"ssh_tunnel": {"enabled": true, "properties": {"host": "corp-gate.example"}}}}},
+      "connections": {
+        "pg-1": {"provider": "postgresql", "driver": "postgres-jdbc", "configuration": {"host": "h",
+          "handlers": {"ssh_tunnel": {"enabled": true, "user": "old", "password": "fake-ssh-old", "properties": {"host": "jump.example", "port": 22}}}}},
+        "pg-2": {"provider": "postgresql", "driver": "postgres-jdbc", "configuration": {"host": "h", "config-profile": "corp",
+          "handlers": {"ssh_tunnel": {"enabled": true}}}},
+        "pg-3": {"provider": "postgresql", "driver": "postgres-jdbc", "configuration": {"host": "h", "config-profile": "elsewhere"}}
+      }}"#);
+    put(
+        tmp.path(),
+        ".dbeaver/credentials-config.json",
+        &creds(
+            r#"{"pg-1":{"network/ssh_tunnel":{"user":"ops","password":"fake-ssh-pw","jumpServer0.password":"fake-ssh-hop"}}}"#,
+        ),
+    );
+    let p = read_project(tmp.path(), true).unwrap();
+    let (one, two, three) = (&p.connections[0], &p.connections[1], &p.connections[2]);
+    assert_eq!(
+        (
+            one.ssh_user.as_deref(),
+            one.ssh_password.as_ref().map(Secret::expose)
+        ),
+        (Some("ops"), Some("fake-ssh-pw"))
+    );
+    assert_eq!(
+        one.jump_passwords.get(&0).map(Secret::expose),
+        Some("fake-ssh-hop")
+    );
+    let h = &one.config.handlers["ssh_tunnel"];
+    assert_eq!(
+        (h.user.as_deref(), h.password.as_ref().map(Secret::expose)),
+        (Some("old"), Some("fake-ssh-old"))
+    );
+    assert_eq!(two.config.config_profile.as_deref(), Some("corp"));
+    let profile = two.config.profile_ssh.as_ref().unwrap();
+    assert_eq!(
+        profile.properties.get("host").map(String::as_str),
+        Some("corp-gate.example")
+    );
+    assert_eq!(
+        (
+            three.config.config_profile.as_deref(),
+            three.config.profile_ssh.is_none()
+        ),
+        (Some("elsewhere"), true)
+    );
+    let off = read_project(tmp.path(), false).unwrap();
+    assert!(
+        off.connections[0].ssh_password.is_none()
+            && off.connections[0].config.handlers["ssh_tunnel"]
+                .password
+                .is_none()
+    );
+    assert!(!format!("{p:?}").contains("fake-ssh"));
+}

@@ -157,6 +157,24 @@ fn the_fixture_ciphertext_is_what_the_helper_makes() {
         let c = encrypt(FIXTURE_KEY, &serde_json::to_vec(pw).unwrap(), [iv; 16]);
         assert!(modern.contains(&c), "{pw}");
     }
+    let ssh = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/beekeeper/ssh.sql"
+    ));
+    let old_ssh = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/beekeeper/old_ssh.sql"
+    ));
+    for (iv, pw, sql) in [
+        (0x31, "fake-ssh-pass", ssh),
+        (0x32, "fake-ssh-bastion-pw", ssh),
+        (0x33, "fake-ssh-pw-2", ssh),
+        (0x35, "fake-ssh-bastion-pass", ssh),
+        (0x34, "fake-ssh-old-pw", old_ssh),
+    ] {
+        let c = encrypt(FIXTURE_KEY, &serde_json::to_vec(pw).unwrap(), [iv; 16]);
+        assert!(sql.contains(&c), "{pw}");
+    }
     let good = encrypt(FIXTURE_KEY, br#""fake-pw-broken""#, [0x0b; 16]);
     assert!(good.starts_with('5') && modern.contains(&format!("6{}", &good[1..])));
     assert!(old.contains(&encrypt(FIXTURE_KEY, br#""fake-pw-legacy""#, [0x21; 16])));

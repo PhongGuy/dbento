@@ -13,10 +13,13 @@ mod tls;
 
 pub use model::{
     ConnectionDraft, ImportSet, ImportedConnection, ImportedQuery, ItemKind, SecretSetting,
-    SkipReason, Skipped, SourceTls, Warning, WarningKind,
+    SkipReason, Skipped, SourceTls, SshGap, SshView, Warning, WarningKind,
 };
 pub use plan::{Action, Applied, ApplyError, ImportPlan, Imported, OnConflict, PlanError, plan};
-pub use store::{ImportSecrets, SecretOutcome, StoredSecrets, store_secrets};
+pub use store::{
+    ImportSecrets, ImportSshSecrets, JumpSecrets, SecretOutcome, SshSecretSlot, StoredSecrets,
+    StoredSshSecrets, ssh_secret_slots, store_secrets, store_ssh_secrets,
+};
 
 pub mod beekeeper;
 pub mod datagrip;

@@ -3,11 +3,13 @@
 //! `plan` reads the workspace and composes the new `dbento.toml` text without writing anything;
 //! `ImportPlan::apply` writes it through a temporary file and a rename.
 
-use super::model::{ConnectionDraft, ImportSet, SecretSetting, SkipReason, Warning, WarningKind};
+use super::model::{
+    ConnectionDraft, ImportSet, SecretSetting, SkipReason, SshView, Warning, WarningKind,
+};
 use crate::edit::WriteError;
 use crate::workspace::ConnectionConfig;
 use crate::workspace::{TEMPLATE, color_word};
-use crate::{Engine, OpenError, TlsMode, Workspace};
+use crate::{Engine, OpenError, SshAuth, SshConfig, TlsMode, Workspace};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Write};
@@ -17,6 +19,8 @@ use std::path::{Component, Path, PathBuf};
 mod identity_tests;
 #[cfg(test)]
 mod query_tests;
+#[cfg(test)]
+mod ssh_tests;
 #[cfg(test)]
 mod tests;
 
@@ -534,7 +538,23 @@ fn same_server(dir: &Path, existing: &ConnectionConfig, draft: &ConnectionDraft)
                 && existing.port() == Some(draft.port().unwrap_or(default_port))
                 && existing.database() == draft.database()
                 && existing.user() == draft.user()
+                && same_tunnel(existing.ssh(), draft.ssh())
         }
+    }
+}
+
+// A tunnelled server is only the same behind the same tunnel: host case-insensitively, the
+// port with 22 standing for unset, the user, and the jump list exactly as written.
+fn same_tunnel(existing: Option<&SshConfig>, draft: Option<SshView<'_>>) -> bool {
+    match (existing, draft) {
+        (None, None) => true,
+        (Some(have), Some(want)) => {
+            have.host().eq_ignore_ascii_case(want.host())
+                && have.port().unwrap_or(22) == want.port().unwrap_or(22)
+                && have.user() == want.user()
+                && have.jump() == want.jump()
+        }
+        (Some(_), None) | (None, Some(_)) => false,
     }
 }
 
@@ -697,6 +717,39 @@ struct DraftToml {
     folder: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     settings: BTreeMap<String, String>,
+    // Last, so the subtable follows every plain key; keepalive keeps its default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ssh: Option<SshToml>,
+}
+
+#[derive(Serialize)]
+struct SshToml {
+    host: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auth: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    identity_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    jump: Option<Vec<String>>,
+}
+
+impl From<SshView<'_>> for SshToml {
+    fn from(v: SshView<'_>) -> Self {
+        SshToml {
+            host: v.host().to_owned(),
+            port: v.port(),
+            user: v.user().map(str::to_owned),
+            auth: v.auth().map(SshAuth::name),
+            identity_file: v.identity_file().map(str::to_owned),
+            jump: v
+                .jump()
+                .map(|hops| hops.iter().map(ToString::to_string).collect()),
+        }
+    }
 }
 
 impl From<&ConnectionDraft> for DraftToml {
@@ -723,6 +776,7 @@ impl From<&ConnectionDraft> for DraftToml {
             color: d.color().map(color_word),
             folder: d.folder().map(|f| f.as_str().to_owned()),
             settings: d.settings().clone(),
+            ssh: d.ssh().map(SshToml::from),
         }
     }
 }

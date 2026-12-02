@@ -1,9 +1,14 @@
 //! Data source to draft: engine, URL, user, parameters, TLS, SQLite paths and names.
 use super::*;
+use crate::import::datagrip::ssh::RawSshConfig;
 use crate::import::datagrip::xml::{RawLocal, RawSource, RawSsl};
-use crate::import::model::{SecretSetting, SkipReason, SourceTls, WarningKind};
+use crate::import::model::{SecretSetting, SkipReason, SourceTls, SshGap, WarningKind};
 use crate::{Engine, TlsMode};
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::LazyLock;
+
+static NO_SSH: LazyLock<HashMap<String, RawSshConfig>> = LazyLock::new(HashMap::new);
 
 fn src(driver: &str, url: &str) -> RawSource {
     RawSource {
@@ -25,6 +30,7 @@ fn ctx() -> MapContext<'static> {
         root: Path::new("/proj"),
         home: Some(Path::new("/home/u")),
         default_user: None,
+        ssh_configs: &NO_SSH,
     }
 }
 fn ok(s: &RawSource, local: Option<&RawLocal>) -> Mapped {
@@ -204,7 +210,7 @@ fn unusable_postgres_sources_are_skipped_with_a_reason() {
     };
     assert_eq!(
         skip(&pg("jdbc:postgresql://h/d"), Some(&ssh)),
-        SkipReason::SshTunnel
+        SkipReason::SshTunnel(SshGap::ConfigMissing)
     );
 }
 
@@ -975,7 +981,7 @@ fn unusable_mysql_sources_are_skipped_with_a_reason() {
     };
     assert_eq!(
         skip(&src("mysql.8", "jdbc:mysql://h/d"), Some(&tunnelled)),
-        SkipReason::SshTunnel
+        SkipReason::SshTunnel(SshGap::ConfigMissing)
     );
 }
 

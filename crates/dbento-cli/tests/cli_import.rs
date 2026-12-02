@@ -19,12 +19,15 @@ fn project() -> TempDir {
 }
 
 fn import(ws: &Path, project: &Path, extra: &[&str]) -> Output {
+    let jetbrains = TempDir::new().unwrap();
     dbento()
         .arg("--workspace")
         .arg(ws)
         .args(["import", "datagrip"])
         .arg(project)
         .arg("--no-consoles")
+        .arg("--jetbrains-config")
+        .arg(jetbrains.path())
         .args(extra)
         .output()
         .unwrap()
@@ -115,12 +118,15 @@ fn the_table_report_ends_with_the_secret_step() {
 #[test]
 fn without_a_workspace_flag_the_nearest_workspace_or_the_working_directory_is_used() {
     let p = project();
+    let jetbrains = TempDir::new().unwrap();
     let run_in = |dir: &Path| {
         dbento()
             .current_dir(dir)
             .args(["import", "datagrip"])
             .arg(p.path())
             .arg("--no-consoles")
+            .arg("--jetbrains-config")
+            .arg(jetbrains.path())
             .output()
             .unwrap()
     };
@@ -227,6 +233,7 @@ fn a_relative_project_folder_resolves_a_project_dir_sqlite_path_to_the_real_file
     let lite = r#"<project version="4"><component name="DataSourceManagerImpl"><data-source source="LOCAL" name="Lite" uuid="cccccccc-0000-4000-8000-000000000001"><driver-ref>sqlite.xerial</driver-ref><jdbc-url>jdbc:sqlite:$PROJECT_DIR$/app.db</jdbc-url></data-source></component></project>"#;
     let base = write_tree(&[("proj/.idea/dataSources.xml", lite), ("proj/app.db", "")]);
     let ws = TempDir::new().unwrap();
+    let jetbrains = TempDir::new().unwrap();
     let out = dbento()
         .current_dir(base.path())
         .arg("--workspace")
@@ -239,6 +246,8 @@ fn a_relative_project_folder_resolves_a_project_dir_sqlite_path_to_the_real_file
             "--format",
             "json",
         ])
+        .arg("--jetbrains-config")
+        .arg(jetbrains.path())
         .output()
         .unwrap();
     assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));

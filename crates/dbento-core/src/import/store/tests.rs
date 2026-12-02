@@ -20,6 +20,7 @@ fn pg_with(name: &str, host: &str, secret: SecretSetting) -> ImportedConnection 
         tls_cert: None,
         tls_key: None,
         settings: BTreeMap::new(),
+        ssh: None,
     };
     let draft = ConnectionDraft::postgres(pg, false);
     ImportedConnection::new(

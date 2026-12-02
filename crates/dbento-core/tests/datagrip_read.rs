@@ -1,7 +1,7 @@
 //! `read_datagrip` connections, skips and warnings on the synthetic fixtures.
 use dbento_core::import::datagrip::{DataGripOptions, read_datagrip};
-use dbento_core::import::{ItemKind, OnConflict, SkipReason, WarningKind, plan};
-use dbento_core::{Color, Engine, TlsMode, Workspace};
+use dbento_core::import::{ItemKind, OnConflict, SkipReason, SshGap, WarningKind, plan};
+use dbento_core::{Color, Engine, SshAuth, TlsMode, Workspace};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
@@ -32,7 +32,7 @@ fn modern_connections_skips_and_warnings() {
         skipped,
         [
             ("Cache", &SkipReason::UnsupportedDriver("redis".into())),
-            ("Tunnelled", &SkipReason::SshTunnel)
+            ("Tunnelled", &SkipReason::SshTunnel(SshGap::ConfigMissing))
         ]
     );
     assert_eq!(set.warnings()[0].subject(), "Orders DB");
@@ -243,7 +243,7 @@ fn mysql_and_mariadb_sources_import_as_mysql_and_forks_are_skipped() {
             ),
             ("TiDB", &SkipReason::UnsupportedDriver("tidb".into())),
             ("Cluster", &SkipReason::MultiHost),
-            ("Tunnelled", &SkipReason::SshTunnel),
+            ("Tunnelled", &SkipReason::SshTunnel(SshGap::ConfigMissing)),
         ]
     );
     let warnings: Vec<(&str, &str)> = set
@@ -275,5 +275,66 @@ fn mysql_and_mariadb_sources_import_as_mysql_and_forks_are_skipped() {
         again.actions().iter().all(|a| a.code() == "unchanged"),
         "{:?}",
         again.actions()
+    );
+}
+
+#[test]
+fn ssh_configs_come_from_the_project_then_the_ssh_config_folders() {
+    let project = Path::new(FIXTURES).join("ssh");
+    let options = Path::new(FIXTURES).join("ssh-options/DataGrip2025.1");
+    let set = read_datagrip(&project, &opts().ssh_config_dirs(vec![options.clone()])).unwrap();
+    let tunnels: Vec<(&str, &str, Option<SshAuth>)> = set
+        .connections()
+        .iter()
+        .map(|c| {
+            let s = c.draft().ssh().unwrap();
+            (c.name(), s.host(), s.auth())
+        })
+        .collect();
+    assert_eq!(
+        tunnels,
+        [
+            ("project-tunnel", "gate.example", Some(SshAuth::Password)),
+            ("options-tunnel", "office-gate.example", None)
+        ]
+    );
+    let skipped: Vec<(&str, &SkipReason)> = set
+        .skipped()
+        .iter()
+        .filter(|s| s.kind() == ItemKind::DataSource)
+        .map(|s| (s.subject(), s.reason()))
+        .collect();
+    assert_eq!(
+        skipped,
+        [
+            ("Dangling", &SkipReason::SshTunnel(SshGap::ConfigMissing)),
+            ("Proxied", &SkipReason::Proxy),
+            // The legacy inline form names a host but no configuration id.
+            ("Inline", &SkipReason::SshTunnel(SshGap::ConfigMissing))
+        ]
+    );
+    // Console folders are not SSH config folders.
+    for o in [opts(), opts().config_dirs(vec![options])] {
+        let without = read_datagrip(&project, &o).unwrap();
+        assert!(
+            without
+                .skipped()
+                .iter()
+                .any(|s| s.subject() == "Options tunnel"
+                    && *s.reason() == SkipReason::SshTunnel(SshGap::ConfigMissing))
+        );
+    }
+    let ws = TempDir::new().unwrap();
+    plan(ws.path(), &set, OnConflict::Skip)
+        .unwrap()
+        .apply()
+        .unwrap();
+    assert!(
+        Workspace::open(ws.path())
+            .unwrap()
+            .declared("project-tunnel")
+            .unwrap()
+            .ssh()
+            .is_some()
     );
 }

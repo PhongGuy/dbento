@@ -5,14 +5,19 @@
 use super::project::{RawConnection, RawHandler};
 use crate::import::color::{ColorMatch, from_rgb};
 use crate::import::datagrip::clean_folder;
-use crate::import::model::{ConnectionDraft, SecretSetting, SkipReason, SourceTls, WarningKind};
+use crate::import::model::{
+    ConnectionDraft, SecretSetting, SkipReason, SourceTls, SshDraft, SshGap, WarningKind,
+};
 use crate::import::mysql::{self, Driver};
 use crate::import::pg;
 use crate::import::sqlite::map_path;
-use crate::{Color, Engine};
+use crate::import::store::{ImportSshSecrets, JumpSecrets};
+use crate::{Color, Engine, JumpSpec, SshAuth};
 use std::collections::BTreeMap;
 use std::path::Path;
 
+#[cfg(test)]
+mod ssh_tests;
 #[cfg(test)]
 mod tests;
 
@@ -25,13 +30,15 @@ pub(crate) struct MapContext<'a> {
     pub(crate) connection_types: &'a BTreeMap<String, String>,
 }
 
-/// A draft with its folder, what changed on the way in report order, and whether the
-/// saved password may be stored (the `auth-model` is absent or `native`).
+/// A draft with its folder, what changed on the way in report order, whether the saved
+/// password may be stored (the `auth-model` is absent or `native`), and the tunnel's secrets.
 #[derive(Debug)]
 pub(crate) struct Mapped {
     pub(crate) draft: ConnectionDraft,
     pub(crate) warnings: Vec<WarningKind>,
     pub(crate) keep_secret: bool,
+    /// Some for every mapped tunnel, so hops that sign in by password are known without secrets.
+    pub(crate) ssh_secrets: Option<ImportSshSecrets>,
 }
 
 /// Allowlist: postgresql/postgres-jdbc, postgresql/postgresql, generic/postgresql;
@@ -55,15 +62,13 @@ pub(crate) fn detect_engine(provider: &str, driver: &str) -> Result<Engine, Skip
 }
 
 /// Maps a connection to a draft, or says why it cannot be imported. Skips are checked in
-/// order: engine, SSH tunnel, proxy, then a `${...}` placeholder in a field that is used.
+/// order: engine, proxy, SSH tunnel, then a `${...}` placeholder in a field that is used.
 pub(crate) fn map_connection(raw: &RawConnection, ctx: &MapContext) -> Result<Mapped, SkipReason> {
     let engine = detect_engine(&raw.provider, &raw.driver)?;
-    if handler(raw, "ssh_tunnel").is_some() {
-        return Err(SkipReason::SshTunnel);
-    }
     if handler(raw, "socks_proxy").is_some() {
         return Err(SkipReason::Proxy);
     }
+    let tunnel = ssh_handler(raw)?.map(|h| tunnel(raw, h)).transpose()?;
     let folder = raw
         .folder
         .as_deref()
@@ -82,6 +87,13 @@ pub(crate) fn map_connection(raw: &RawConnection, ctx: &MapContext) -> Result<Ma
         Engine::Libsql => return Err(SkipReason::UnsupportedDriver("libsql".to_owned())),
     };
     mapped.draft = mapped.draft.with_folder(folder);
+    if let Some(t) = tunnel {
+        let (draft, warnings) = mapped.draft.with_ssh(t.ssh)?;
+        mapped.draft = draft;
+        mapped.warnings.extend(t.warnings);
+        mapped.warnings.extend(warnings);
+        mapped.ssh_secrets = Some(t.secrets);
+    }
     match color(raw, ctx.connection_types) {
         Ok(tag) => mapped.draft = mapped.draft.with_color(tag),
         Err(w) => mapped.warnings.push(w),
@@ -215,6 +227,7 @@ fn map_postgres(raw: &RawConnection, ctx: &MapContext) -> Result<Mapped, SkipRea
         draft: ConnectionDraft::postgres(pg, raw.read_only),
         warnings,
         keep_secret: auth.is_none(),
+        ssh_secrets: None,
     })
 }
 
@@ -274,6 +287,7 @@ fn map_mysql(raw: &RawConnection, ctx: &MapContext) -> Result<Mapped, SkipReason
         draft: ConnectionDraft::mysql(my, raw.read_only),
         warnings,
         keep_secret: auth.is_none(),
+        ssh_secrets: None,
     })
 }
 
@@ -301,7 +315,164 @@ fn map_sqlite(raw: &RawConnection, ctx: &MapContext) -> Result<Mapped, SkipReaso
         draft,
         warnings,
         keep_secret: true,
+        ssh_secrets: None,
     })
+}
+
+/// A DBeaver tunnel read into an ssh draft, its secrets and what was dropped on the way.
+struct Tunnel {
+    ssh: SshDraft,
+    secrets: ImportSshSecrets,
+    warnings: Vec<WarningKind>,
+}
+
+/// DBeaver's `MAX_JUMP_SERVERS`, the hop count read when `jumpServer.count` is absent.
+const DEFAULT_JUMP_COUNT: usize = 5;
+
+/// The `ssh_tunnel` handler DBeaver connects through: an enabled one from the connection's
+/// network profile replaces the connection's own, and a host-less own handler that names a
+/// profile without one is `NetworkProfile`.
+fn ssh_handler(raw: &RawConnection) -> Result<Option<&RawHandler>, SkipReason> {
+    let profiled = non_blank(raw.config.config_profile.as_deref()).is_some();
+    let from_profile = raw.config.profile_ssh.as_ref().filter(|h| h.enabled);
+    if let Some(h) = from_profile.filter(|_| profiled) {
+        return Ok(Some(h));
+    }
+    match handler(raw, "ssh_tunnel") {
+        Some(own) if profiled && non_blank(prop(own, "host")).is_none() => {
+            Err(SkipReason::SshTunnel(SshGap::NetworkProfile))
+        }
+        own => Ok(own),
+    }
+}
+
+/// Reads an `ssh_tunnel` handler as DBeaver's SSHUtils loads it; the credentials node's login
+/// wins over the handler's own. Whatever Dbento cannot express is a named `SshTunnel` gap.
+fn tunnel(raw: &RawConnection, h: &RawHandler) -> Result<Tunnel, SkipReason> {
+    if non_blank(prop(h, "remoteHost")).is_some() || non_blank(prop(h, "remotePort")).is_some() {
+        return Err(SkipReason::SshTunnel(SshGap::RemoteForward));
+    }
+    let host = prop(h, "host").unwrap_or("").trim().to_owned();
+    let port = ssh_port(prop(h, "port"))?;
+    let mut warnings = Vec::new();
+    let mut dropped = |name: &str, present: bool| {
+        if present {
+            warnings.push(WarningKind::DroppedParameter(format!("ssh.{name}")));
+        }
+    };
+
+    let kind = auth_type(prop(h, "authType"));
+    let key_path = non_blank(prop(h, "keyPath")).map(|p| p.trim().to_owned());
+    dropped("keyValue", kind == SshAuth::Key && key_path.is_none());
+    dropped(
+        "agentAuthSockPath",
+        non_blank(prop(h, "agentAuthSockPath")).is_some(),
+    );
+    dropped(
+        "aliveInterval",
+        non_blank(prop(h, "aliveInterval")).is_some_and(|v| v.trim() != "0"),
+    );
+
+    // The saved password is the login password for PASSWORD and the key passphrase for keys.
+    let password = raw.ssh_password.clone().or_else(|| h.password.clone());
+    let mut secrets = ImportSshSecrets::default();
+    if kind == SshAuth::Password {
+        secrets.password = password;
+    } else if kind == SshAuth::Key {
+        secrets.key_passphrase = password;
+    }
+
+    let mut hops = Vec::new();
+    for i in 0..jump_count(h) {
+        let key = |k: &str| prop(h, &format!("jumpServer{i}.{k}"));
+        if !key("enabled").is_some_and(|v| v.trim().eq_ignore_ascii_case("true")) {
+            break;
+        }
+        let hop = jump_spec(key("host"), key("port"), key("name"))?;
+        dropped(
+            &format!("jumpServer{i}.keyPath"),
+            non_blank(key("keyPath")).is_some(),
+        );
+        let saved = raw.jump_passwords.get(&i).cloned();
+        // A hop's saved password follows its own auth; an agent hop keeps none.
+        let hop_auth = auth_type(key("authType"));
+        let uses_password = hop_auth == SshAuth::Password;
+        let js = JumpSecrets {
+            password: saved.clone().filter(|_| uses_password),
+            key_passphrase: saved.filter(|_| hop_auth == SshAuth::Key),
+            uses_password,
+        };
+        hops.push(hop.clone());
+        secrets.jumps.push((hop, js));
+    }
+    if prop(h, "bypassHostVerification").is_some_and(|v| v.trim().eq_ignore_ascii_case("true")) {
+        warnings.push(WarningKind::SshHostKeyVerified);
+    }
+
+    let user = non_blank(raw.ssh_user.as_deref())
+        .or_else(|| non_blank(h.user.as_deref()))
+        .map(|u| u.trim().to_owned());
+    let ssh = SshDraft {
+        host,
+        port,
+        user,
+        auth: Some(kind),
+        identity_file: key_path,
+        // No hops writes no `jump` key, so the route stays with `~/.ssh/config`.
+        jump: (!hops.is_empty()).then_some(hops),
+    };
+    Ok(Tunnel {
+        ssh,
+        secrets,
+        warnings,
+    })
+}
+
+fn prop<'a>(h: &'a RawHandler, name: &str) -> Option<&'a str> {
+    h.properties.get(name).map(String::as_str)
+}
+
+/// DBeaver's `authType`; missing or unknown is PASSWORD, as DBeaver's own lookup falls back.
+fn auth_type(value: Option<&str>) -> SshAuth {
+    match non_blank(value).map(str::trim) {
+        Some("PUBLIC_KEY") => SshAuth::Key,
+        Some("AGENT") => SshAuth::Agent,
+        _ => SshAuth::Password,
+    }
+}
+
+/// An SSH port as DBeaver writes it: blank or `0` is unset, anything not a port is a bad host.
+fn ssh_port(value: Option<&str>) -> Result<Option<u16>, SkipReason> {
+    match value.map(str::trim).unwrap_or("") {
+        "0" => Ok(None),
+        p => pg::parse_port(p).map_err(|_| SkipReason::SshTunnel(SshGap::BadHost)),
+    }
+}
+
+fn jump_count(h: &RawHandler) -> usize {
+    prop(h, "jumpServer.count")
+        .and_then(|c| c.trim().parse().ok())
+        .unwrap_or(DEFAULT_JUMP_COUNT)
+}
+
+/// One hop as `[name@]host[:port]`, built only through `JumpSpec::parse` so every hop passes
+/// the jump grammar's checks; anything it refuses is a bad host.
+fn jump_spec(
+    host: Option<&str>,
+    port: Option<&str>,
+    name: Option<&str>,
+) -> Result<JumpSpec, SkipReason> {
+    let host = host.unwrap_or("").trim();
+    let mut entry = non_blank(name).map_or_else(String::new, |n| format!("{}@", n.trim()));
+    if host.contains(':') && !host.starts_with('[') {
+        entry.push_str(&format!("[{host}]"));
+    } else {
+        entry.push_str(host);
+    }
+    if let Some(p) = ssh_port(port)? {
+        entry.push_str(&format!(":{p}"));
+    }
+    JumpSpec::parse(&entry).map_err(|_| SkipReason::SshTunnel(SshGap::BadHost))
 }
 
 /// The named network handler, when it is enabled.

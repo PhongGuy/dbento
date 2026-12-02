@@ -7,8 +7,10 @@ mod map;
 mod queries;
 
 use crate::import::datagrip::{assign_name, base_name};
-use crate::import::model::{ImportSet, ImportedConnection, ItemKind, WarningKind};
-use crate::import::store::ImportSecrets;
+use crate::import::model::{ImportSet, ImportedConnection, ItemKind, SshView, WarningKind};
+use crate::import::store::{ImportSecrets, ImportSshSecrets, JumpSecrets};
+use crate::{Secret, SshAuth};
+use db::{Ciphertext, RawConnection};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -112,6 +114,10 @@ pub fn read_beekeeper(
             }
         };
         let id = c.id.to_string();
+        let ssh = mapped
+            .draft
+            .ssh()
+            .map(|view| ssh_secrets(c, view, key.as_deref().map(String::as_str)));
         let name = assign_name(&base_name(&c.name), &mut used);
         set.add_connection(ImportedConnection::new(
             id.clone(),
@@ -126,13 +132,55 @@ pub fn read_beekeeper(
         let cipher = c.password.as_ref().filter(|p| !p.as_str().is_empty());
         if let (true, Some(key), Some(cipher)) = (mapped.keep_secret, &key, cipher) {
             match crypto::decrypt_string(key, cipher.as_str()) {
-                Some(secret) => secrets.insert(id, secret),
+                Some(secret) => secrets.insert(id.clone(), secret),
                 None => set.warn(c.name.clone(), WarningKind::SecretUnreadable),
             }
+        }
+        if let Some((ssh, unreadable)) = ssh {
+            if unreadable {
+                set.warn(c.name.clone(), WarningKind::SecretUnreadable);
+            }
+            secrets.insert_ssh(id, ssh);
         }
     }
     queries::collect(&app_db, raw.queries, &mut set);
     Ok(BeekeeperRead { set, secrets })
+}
+
+/// The tunnel's saved secrets for the modes that read them, and whether one failed to decrypt.
+/// Without a key nothing is decrypted, but a bastion that signs in by password is still marked.
+fn ssh_secrets(c: &RawConnection, ssh: SshView<'_>, key: Option<&str>) -> (ImportSshSecrets, bool) {
+    let mut unreadable = false;
+    let mut open = |wanted: bool, cipher: Option<&Ciphertext>| -> Option<Secret> {
+        let cipher = cipher.filter(|c| wanted && !c.as_str().is_empty())?;
+        let secret = crypto::decrypt_string(key?, cipher.as_str());
+        unreadable |= secret.is_none();
+        secret
+    };
+    let mut out = ImportSshSecrets {
+        password: open(
+            ssh.auth() == Some(SshAuth::Password),
+            c.ssh_password.as_ref(),
+        ),
+        key_passphrase: open(
+            ssh.auth() == Some(SshAuth::Key),
+            c.ssh_keyfile_password.as_ref(),
+        ),
+        jumps: Vec::new(),
+    };
+    if let Some(hop) = ssh.jump().and_then(<[_]>::first) {
+        let uses_password = c.bastion_mode.as_deref() == Some("userpass");
+        let password = open(uses_password, c.bastion_password.as_ref());
+        out.jumps.push((
+            hop.clone(),
+            JumpSecrets {
+                password,
+                key_passphrase: None,
+                uses_password,
+            },
+        ));
+    }
+    (out, unreadable)
 }
 
 /// Why a Beekeeper Studio data folder could not be read. Messages never quote file contents.

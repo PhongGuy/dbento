@@ -1,6 +1,6 @@
 //! The importer-neutral model: what a reader found, before it is planned against a workspace.
 
-use crate::{Color, Engine, FolderPath, TlsMode};
+use crate::{Color, Engine, FolderPath, JumpSpec, SshAuth, TlsMode};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -114,6 +114,7 @@ pub(crate) struct PgDraft {
     pub(crate) tls_cert: Option<String>,
     pub(crate) tls_key: Option<String>,
     pub(crate) settings: BTreeMap<String, String>,
+    pub(crate) ssh: Option<SshDraft>,
 }
 
 /// The MySQL fields of a draft; MySQL has no session settings and may name no database.
@@ -128,6 +129,74 @@ pub(crate) struct MysqlDraft {
     pub(crate) tls_ca: Option<String>,
     pub(crate) tls_cert: Option<String>,
     pub(crate) tls_key: Option<String>,
+    pub(crate) ssh: Option<SshDraft>,
+}
+
+/// The SSH tunnel of a Postgres or MySQL draft, as the source gave it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SshDraft {
+    pub(crate) host: String,
+    pub(crate) port: Option<u16>,
+    pub(crate) user: Option<String>,
+    pub(crate) auth: Option<SshAuth>,
+    pub(crate) identity_file: Option<String>,
+    /// Outermost first; None writes no `jump` key and leaves the route to `~/.ssh/config`.
+    pub(crate) jump: Option<Vec<JumpSpec>>,
+}
+
+/// A borrowed, read-only view of a draft's SSH tunnel.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy)]
+pub struct SshView<'a> {
+    ssh: &'a SshDraft,
+}
+
+impl<'a> SshView<'a> {
+    /// The SSH host or `~/.ssh/config` alias.
+    pub fn host(&self) -> &'a str {
+        &self.ssh.host
+    }
+
+    /// The SSH port, if the source gave one.
+    pub fn port(&self) -> Option<u16> {
+        self.ssh.port
+    }
+
+    /// The SSH user, if the source gave one.
+    pub fn user(&self) -> Option<&'a str> {
+        self.ssh.user.as_deref()
+    }
+
+    /// How the tunnel signs in, if known.
+    pub fn auth(&self) -> Option<SshAuth> {
+        self.ssh.auth
+    }
+
+    /// The private key path as the source wrote it.
+    pub fn identity_file(&self) -> Option<&'a str> {
+        self.ssh.identity_file.as_deref()
+    }
+
+    /// The jump hosts, outermost first; None leaves the route to `~/.ssh/config`.
+    pub fn jump(&self) -> Option<&'a [JumpSpec]> {
+        self.ssh.jump.as_deref()
+    }
+}
+
+// Restates the workspace's ssh-host rule: nothing ssh could read as an option, user or port.
+fn valid_ssh_host(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('-')
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+}
+
+// Restates the jump grammar's user rule, so a user never reaches ssh as an option.
+fn valid_ssh_user(user: &str) -> bool {
+    !user.is_empty()
+        && !user.starts_with('-')
+        && !user.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +260,56 @@ impl ConnectionDraft {
     pub(crate) fn with_folder(mut self, folder: Option<FolderPath>) -> Self {
         self.folder = folder;
         self
+    }
+
+    /// Attaches an SSH tunnel: the one place a source tunnel is checked against what Dbento can
+    /// write. An identity file under agent or password auth is dropped with a warning.
+    pub(crate) fn with_ssh(
+        mut self,
+        mut ssh: SshDraft,
+    ) -> Result<(ConnectionDraft, Vec<WarningKind>), SkipReason> {
+        let slot = match &mut self.kind {
+            DraftKind::Sqlite { .. } => return Err(SkipReason::SshTunnel(SshGap::Engine)),
+            DraftKind::Postgres(pg) if pg.host.starts_with('/') => {
+                return Err(SkipReason::UnixSocket);
+            }
+            DraftKind::Postgres(pg) => &mut pg.ssh,
+            DraftKind::Mysql(my) => &mut my.ssh,
+        };
+        let user_ok = ssh.user.as_deref().is_none_or(valid_ssh_user);
+        if !valid_ssh_host(&ssh.host) || !user_ok {
+            return Err(SkipReason::SshTunnel(SshGap::BadHost));
+        }
+        if ssh
+            .jump
+            .as_ref()
+            .is_some_and(|hops| hops.len() > crate::MAX_JUMPS)
+        {
+            return Err(SkipReason::SshTunnel(SshGap::TooManyJumps));
+        }
+        // The workspace refuses port 0, so a source's "unset" 0 becomes no port.
+        if ssh.port == Some(0) {
+            ssh.port = None;
+        }
+        let mut warnings = Vec::new();
+        if ssh.identity_file.is_some()
+            && matches!(ssh.auth, Some(SshAuth::Agent | SshAuth::Password))
+        {
+            ssh.identity_file = None;
+            warnings.push(WarningKind::DroppedParameter("ssh.identity_file".into()));
+        }
+        *slot = Some(ssh);
+        Ok((self, warnings))
+    }
+
+    /// The SSH tunnel the connection goes through, if any.
+    pub fn ssh(&self) -> Option<SshView<'_>> {
+        let ssh = match &self.kind {
+            DraftKind::Postgres(pg) => pg.ssh.as_ref(),
+            DraftKind::Mysql(my) => my.ssh.as_ref(),
+            DraftKind::Sqlite { .. } => None,
+        };
+        ssh.map(|ssh| SshView { ssh })
     }
 
     fn pg(&self) -> Option<&PgDraft> {
@@ -460,6 +579,38 @@ impl ItemKind {
     }
 }
 
+/// What part of a source's SSH tunnel Dbento cannot express.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshGap {
+    /// The tunnel forwards a remote port rather than a local one.
+    RemoteForward,
+    /// The tunnel lives in a network profile that could not be read.
+    NetworkProfile,
+    /// The tunnel's settings are missing or unreadable.
+    ConfigMissing,
+    /// The tunnel passes through more jump hosts than Dbento allows.
+    TooManyJumps,
+    /// The SSH host or user is not one Dbento can write.
+    BadHost,
+    /// The engine cannot run through a tunnel.
+    Engine,
+}
+
+impl SshGap {
+    /// The snake_case code used in reports.
+    pub fn code(self) -> &'static str {
+        match self {
+            SshGap::RemoteForward => "remote_forward",
+            SshGap::NetworkProfile => "network_profile",
+            SshGap::ConfigMissing => "config_missing",
+            SshGap::TooManyJumps => "too_many_jumps",
+            SshGap::BadHost => "bad_host",
+            SshGap::Engine => "engine",
+        }
+    }
+}
+
 /// Why an item was skipped.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -470,8 +621,8 @@ pub enum SkipReason {
     MissingUrl,
     /// The URL could not be parsed.
     InvalidUrl,
-    /// The connection goes through an SSH tunnel.
-    SshTunnel,
+    /// The connection goes through an SSH tunnel Dbento cannot express; holds the gap.
+    SshTunnel(SshGap),
     /// The Postgres or MySQL connection names no user.
     NoUser,
     /// The URL lists more than one host.
@@ -507,7 +658,7 @@ impl SkipReason {
             SkipReason::UnsupportedDriver(_) => "unsupported_driver",
             SkipReason::MissingUrl => "missing_url",
             SkipReason::InvalidUrl => "invalid_url",
-            SkipReason::SshTunnel => "ssh_tunnel",
+            SkipReason::SshTunnel(_) => "ssh_tunnel",
             SkipReason::NoUser => "no_user",
             SkipReason::MultiHost => "multi_host",
             SkipReason::ServiceFile => "service_file",
@@ -528,9 +679,9 @@ impl SkipReason {
     pub fn detail(&self) -> Option<&str> {
         match self {
             SkipReason::UnsupportedDriver(s) | SkipReason::UnknownMacro(s) => Some(s),
+            SkipReason::SshTunnel(gap) => Some(gap.code()),
             SkipReason::MissingUrl
             | SkipReason::InvalidUrl
-            | SkipReason::SshTunnel
             | SkipReason::NoUser
             | SkipReason::MultiHost
             | SkipReason::ServiceFile
@@ -587,6 +738,8 @@ pub enum WarningKind {
     SecretUnreadable,
     /// The connection's colour maps to no tag; holds the raw source value.
     ColorUnknown(String),
+    /// The source skipped SSH host key checks; Dbento verifies the host key.
+    SshHostKeyVerified,
 }
 
 impl WarningKind {
@@ -608,6 +761,7 @@ impl WarningKind {
             WarningKind::KeyMissing => "key_missing",
             WarningKind::SecretUnreadable => "secret_unreadable",
             WarningKind::ColorUnknown(_) => "color_unknown",
+            WarningKind::SshHostKeyVerified => "ssh_host_key_verified",
         }
     }
 
@@ -630,7 +784,8 @@ impl WarningKind {
             | WarningKind::ColorsNotImported
             | WarningKind::BoundByFolder
             | WarningKind::KeyMissing
-            | WarningKind::SecretUnreadable => None,
+            | WarningKind::SecretUnreadable
+            | WarningKind::SshHostKeyVerified => None,
         }
     }
 }

@@ -62,6 +62,8 @@ pub(crate) struct RawLocal {
     pub(crate) user_name: Option<String>,
     pub(crate) auth_provider: Option<String>,
     pub(crate) ssh_enabled: bool,
+    /// The `sshConfigs.xml` entry the tunnel uses.
+    pub(crate) ssh_config_id: Option<String>,
     pub(crate) ssl: Option<RawSsl>,
 }
 
@@ -104,16 +106,7 @@ pub(crate) fn read_project(folder: &Path) -> Result<Project, DataGripError> {
         let Some(text) = read_text(&path, required)? else {
             continue;
         };
-        let doc = Document::parse(&text).map_err(|e| DataGripError::Xml {
-            path: path.clone(),
-            line: e.pos().row,
-            // roxmltree quotes document text after the first quote; keep only the cause.
-            message: match e.to_string().split('\'').next().unwrap_or_default().trim() {
-                "" => "malformed XML".to_owned(),
-                cause => cause.to_owned(),
-            },
-        })?;
-        collect(&doc, &mut project);
+        collect(&parse(&path, &text)?, &mut project);
     }
     let uuids: HashSet<&str> = project.sources.iter().map(|s| s.uuid.as_str()).collect();
     project.forest =
@@ -199,10 +192,23 @@ fn locate(folder: &Path) -> Result<(PathBuf, PathBuf), DataGripError> {
 /// Metadata files beyond this size are refused; real ones are a few kilobytes.
 pub(super) const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Parses `text` read from `path`; the error never quotes document text.
+pub(super) fn parse<'i>(path: &Path, text: &'i str) -> Result<Document<'i>, DataGripError> {
+    Document::parse(text).map_err(|e| DataGripError::Xml {
+        path: path.to_path_buf(),
+        line: e.pos().row,
+        // roxmltree quotes document text after the first quote; keep only the cause.
+        message: match e.to_string().split('\'').next().unwrap_or_default().trim() {
+            "" => "malformed XML".to_owned(),
+            cause => cause.to_owned(),
+        },
+    })
+}
+
 /// Reads one file as UTF-8; an optional file that is absent yields `None`.
 /// Only a regular file within `MAX_METADATA_BYTES` is read, so a symlink to a
 /// device or FIFO, or a huge file, is refused before any byte is loaded.
-fn read_text(path: &Path, required: bool) -> Result<Option<String>, DataGripError> {
+pub(super) fn read_text(path: &Path, required: bool) -> Result<Option<String>, DataGripError> {
     let io = |message: String| DataGripError::Io {
         path: path.to_path_buf(),
         message,
@@ -299,7 +305,8 @@ fn raw_source(ds: Node<'_, '_>) -> RawSource {
 }
 
 fn raw_local(ds: Node<'_, '_>) -> RawLocal {
-    let ssh_enabled = child(ds, "ssh-properties")
+    let ssh = child(ds, "ssh-properties");
+    let ssh_enabled = ssh
         .and_then(|ssh| text(ssh, "enabled"))
         .is_some_and(|v| v == "true");
     let ssl = child(ds, "ssl-config").map(|ssl| RawSsl {
@@ -313,6 +320,7 @@ fn raw_local(ds: Node<'_, '_>) -> RawLocal {
         user_name: text(ds, "user-name"),
         auth_provider: text(ds, "auth-provider"),
         ssh_enabled,
+        ssh_config_id: ssh.and_then(|ssh| text(ssh, "ssh-config-id")),
         ssl,
     }
 }

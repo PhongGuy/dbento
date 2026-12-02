@@ -1,7 +1,12 @@
 //! `read_beekeeper` on the committed SQL fixtures, built into app.db in a tempdir.
 use dbento_core::import::beekeeper::{BeekeeperOptions, read_beekeeper};
-use dbento_core::import::{ItemKind, OnConflict, SkipReason, plan, store_secrets};
-use dbento_core::{Color, Engine, MemoryStore, SecretKey, SecretStore, TlsMode, Workspace};
+use dbento_core::import::{
+    ItemKind, OnConflict, SkipReason, plan, store_secrets, store_ssh_secrets,
+};
+use dbento_core::{
+    Color, Engine, MemoryStore, Secret, SecretKey, SecretStore, SshAuth, SshHome, TlsMode,
+    Workspace,
+};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
@@ -64,6 +69,7 @@ fn the_modern_fixture_reads_into_named_drafts_skips_warnings_and_secrets() {
             ("5", "iam"),
             ("6", "shop-lite"),
             ("7", "abs-lite"),
+            ("9", "tunnelled"),
             ("11", "broken-secret"),
             ("13", "orders-db-2")
         ]
@@ -106,7 +112,7 @@ fn the_modern_fixture_reads_into_named_drafts_skips_warnings_and_secrets() {
         (Some("/nonexistent/dbento-fixture/abs.db"), true)
     );
     assert_eq!(
-        (d[8].folder().map(|f| f.as_str()), d[8].tls()),
+        (d[9].folder().map(|f| f.as_str()), d[9].tls()),
         (Some("Prod"), Some(TlsMode::Off))
     );
 
@@ -125,7 +131,6 @@ fn the_modern_fixture_reads_into_named_drafts_skips_warnings_and_secrets() {
                 "Cockroach".to_owned(),
                 SkipReason::UnsupportedDriver("cockroachdb".into())
             ),
-            (ds, "Tunnelled".to_owned(), SkipReason::SshTunnel),
             (ds, "Cloud".to_owned(), SkipReason::CloudWorkspace),
             (ds, "No user".to_owned(), SkipReason::NoUser),
             (
@@ -164,7 +169,8 @@ fn the_modern_fixture_reads_into_named_drafts_skips_warnings_and_secrets() {
             ("1", "fake-pw-orders"),
             ("13", "fake-pw-orders-2"),
             ("2", "fake-pw-reports-é"),
-            ("4", "fake-pw-certs")
+            ("4", "fake-pw-certs"),
+            ("9", "fake-pw-tunnel")
         ]
     );
     let queries: Vec<String> = set
@@ -212,18 +218,45 @@ fn drafts_open_secrets_are_stored_and_no_password_or_key_reaches_a_file_or_debug
     let p = plan(ws.path(), read.set(), OnConflict::Skip).unwrap();
     let imported = p.imported().to_vec();
     p.apply().unwrap();
-    assert_eq!(Workspace::open(ws.path()).unwrap().connections().len(), 9);
+    assert_eq!(Workspace::open(ws.path()).unwrap().connections().len(), 10);
     let store = MemoryStore::new();
     let outcome = store_secrets(ws.path(), &imported, read.secrets(), &store, &|_| None);
     assert_eq!(
         outcome.stored(),
-        ["orders-db", "reporting-ro", "client-certs", "orders-db-2"]
+        [
+            "orders-db",
+            "reporting-ro",
+            "client-certs",
+            "tunnelled",
+            "orders-db-2"
+        ]
     );
     assert_eq!(
         stored(ws.path(), &store, "reporting-ro").as_deref(),
         Some("fake-pw-reports-é")
     );
     assert_eq!(stored(ws.path(), &store, "local-socket"), None);
+    let home_dir = TempDir::new().unwrap();
+    store_ssh_secrets(
+        ws.path(),
+        &imported,
+        read.secrets(),
+        Some(&SshHome::new(home_dir.path(), "tester")),
+        &store,
+        &|_| None,
+    );
+    let tunnel = Workspace::open(ws.path())
+        .unwrap()
+        .ssh_password_target("tunnelled", "jumper@jump.example:22")
+        .unwrap();
+    assert_eq!(
+        store
+            .get(&tunnel)
+            .unwrap()
+            .map(|s| s.expose().to_owned())
+            .as_deref(),
+        Some("fake-ssh-pw")
+    );
     let second = std::fs::read(ws.path().join("queries/Reports/Top orders-2.sql")).unwrap();
     assert_eq!(second, b"select count(*) from orders;");
     let mut texts = vec![format!("{read:?}")];
@@ -264,7 +297,13 @@ fn a_rerun_changes_nothing_and_stores_nothing() {
     assert!(outcome.stored().is_empty());
     assert_eq!(
         outcome.present(),
-        ["orders-db", "reporting-ro", "client-certs", "orders-db-2"]
+        [
+            "orders-db",
+            "reporting-ro",
+            "client-certs",
+            "tunnelled",
+            "orders-db-2"
+        ]
     );
     assert_eq!(files(ws.path()), before);
 }
@@ -432,4 +471,156 @@ fn the_mysql_fixture_imports_both_flavours_and_stores_each_secret_once() {
         let text = String::from_utf8_lossy(&bytes);
         assert!(!text.contains("fake-pw"), "{}: {text}", path.display());
     }
+}
+
+#[test]
+fn the_ssh_fixture_maps_keyfile_and_bastion_tunnels_and_stores_their_secrets_only_in_the_store() {
+    let (_tmp, dir) = data_folder("ssh.sql");
+    let read = read_beekeeper(&dir, &BeekeeperOptions::new()).unwrap();
+    let set = read.set();
+    // Name, auth, port, identity file and the hops as written.
+    type Row<'a> = (
+        &'a str,
+        Option<SshAuth>,
+        Option<u16>,
+        Option<&'a str>,
+        Vec<String>,
+    );
+    let rows: Vec<Row<'_>> = set
+        .connections()
+        .iter()
+        .map(|c| {
+            let s = c.draft().ssh().unwrap();
+            (
+                c.name(),
+                s.auth(),
+                s.port(),
+                s.identity_file(),
+                s.jump()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                "key-tunnel",
+                Some(SshAuth::Key),
+                Some(2222),
+                Some("/nonexistent/dbento-fixture/id_ed25519"),
+                vec![]
+            ),
+            (
+                "bastioned",
+                Some(SshAuth::Password),
+                None,
+                None,
+                vec!["edge@bastion.example:2200".to_owned()]
+            ),
+            (
+                "bastion-key",
+                Some(SshAuth::Agent),
+                None,
+                None,
+                vec!["b2.example".to_owned()]
+            ),
+        ]
+    );
+    let dropped: Vec<(&str, Option<&str>)> = set
+        .warnings()
+        .iter()
+        .filter(|w| w.kind().code() == "dropped_parameter")
+        .map(|w| (w.subject(), w.kind().detail()))
+        .collect();
+    assert_eq!(
+        dropped,
+        [
+            ("Bastion key", Some("ssh.sshBastionKeyfile")),
+            ("Bastion key", Some("ssh.sshBastionKeyfilePassword"))
+        ]
+    );
+
+    let ws = TempDir::new().unwrap();
+    let p = plan(ws.path(), set, OnConflict::Skip).unwrap();
+    let imported = p.imported().to_vec();
+    p.apply().unwrap();
+    let home_dir = TempDir::new().unwrap();
+    let store = MemoryStore::new();
+    store_ssh_secrets(
+        ws.path(),
+        &imported,
+        read.secrets(),
+        Some(&SshHome::new(home_dir.path(), "tester")),
+        &store,
+        &|_| None,
+    );
+    let opened = Workspace::open(ws.path()).unwrap();
+    let get = |k: Option<SecretKey>| {
+        store
+            .get(&k.unwrap())
+            .unwrap()
+            .map(|s| s.expose().to_owned())
+    };
+    assert_eq!(
+        get(opened.ssh_key_passphrase_target("key-tunnel")).as_deref(),
+        Some("fake-ssh-pass")
+    );
+    assert_eq!(
+        get(opened.ssh_password_target("bastioned", "ops@gate.example:22")).as_deref(),
+        Some("fake-ssh-pw-2")
+    );
+    assert_eq!(
+        get(opened.ssh_jump_password_target("bastioned", "edge@bastion.example:2200")).as_deref(),
+        Some("fake-ssh-bastion-pw")
+    );
+    for (path, bytes) in files(ws.path()) {
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains("fake-ssh"),
+            "{}",
+            path.display()
+        );
+    }
+    let off = read_beekeeper(&dir, &BeekeeperOptions::new().secrets(false)).unwrap();
+    let s = off.secrets().ssh("2").unwrap();
+    let (_, bastion) = &s.jumps()[0];
+    assert!(
+        s.password().is_none() && bastion.uses_password() && bastion.password().is_none(),
+        "{s:?}"
+    );
+}
+
+#[test]
+fn an_old_database_without_keyfile_or_bastion_detail_columns_still_imports_its_tunnel() {
+    let (_tmp, dir) = data_folder("old_ssh.sql");
+    let read = read_beekeeper(&dir, &BeekeeperOptions::new()).unwrap();
+    let c = &read.set().connections()[0];
+    let s = c.draft().ssh().unwrap();
+    assert_eq!(
+        (c.name(), s.host(), s.user(), s.auth()),
+        (
+            "old-tunnel",
+            "gate.example",
+            Some("ops"),
+            Some(SshAuth::Password)
+        )
+    );
+    assert_eq!(
+        s.jump()
+            .unwrap()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["bastion.example"]
+    );
+    assert_eq!(
+        read.secrets()
+            .ssh(c.source_id())
+            .and_then(|s| s.password())
+            .map(Secret::expose),
+        Some("fake-ssh-old-pw")
+    );
 }

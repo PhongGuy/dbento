@@ -60,8 +60,11 @@ fn import(s: &Setup) -> Output {
 }
 
 fn import_as(s: &Setup, format: &str) -> Output {
+    let home = s.tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
     dbento()
         .env("DBENTO_TEST_NO_KEYCHAIN", "1")
+        .env("DBENTO_TEST_SSH_HOME", &home)
         .arg("--workspace")
         .arg(&s.ws)
         .args(["import", "beekeeper"])
@@ -140,6 +143,11 @@ fn the_modern_report_then_a_rerun_that_changes_nothing() {
         },
         {
           "action": "add",
+          "from": "Tunnelled",
+          "name": "tunnelled"
+        },
+        {
+          "action": "add",
           "from": "Broken secret",
           "name": "broken-secret"
         },
@@ -157,8 +165,10 @@ fn the_modern_report_then_a_rerun_that_changes_nothing() {
         "dbento secret set local-socket",
         "dbento secret set client-certs",
         "dbento secret set iam",
+        "dbento secret set tunnelled",
         "dbento secret set broken-secret",
-        "dbento secret set orders-db-2"
+        "dbento secret set orders-db-2",
+        "dbento secret set tunnelled --ssh-password"
       ],
       "queries": [
         {
@@ -197,7 +207,9 @@ fn the_modern_report_then_a_rerun_that_changes_nothing() {
           "orders-db",
           "reporting-ro",
           "client-certs",
-          "orders-db-2"
+          "tunnelled",
+          "orders-db-2",
+          "tunnelled --ssh-password"
         ],
         "present": [],
         "stored": []
@@ -208,11 +220,6 @@ fn the_modern_report_then_a_rerun_that_changes_nothing() {
           "from": "Cockroach",
           "kind": "data_source",
           "reason": "unsupported_driver"
-        },
-        {
-          "from": "Tunnelled",
-          "kind": "data_source",
-          "reason": "ssh_tunnel"
         },
         {
           "from": "Cloud",
@@ -313,6 +320,14 @@ fn the_modern_report_then_a_rerun_that_changes_nothing() {
         assert_no_secret(&text);
     }
     assert_no_secret(&stderr);
+    let doc: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    let failed: Vec<&str> = doc["secrets"]["failed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap())
+        .collect();
+    assert!(failed.contains(&"tunnelled --ssh-password"), "{failed:?}");
 }
 
 #[test]

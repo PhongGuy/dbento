@@ -1,7 +1,13 @@
 //! `read_dbeaver` on the committed DBeaver fixtures, then planned into a workspace.
 use dbento_core::import::dbeaver::{DBeaverError, DBeaverOptions, read_dbeaver};
-use dbento_core::import::{ItemKind, OnConflict, SkipReason, StoredSecrets, plan, store_secrets};
-use dbento_core::{Color, Engine, MemoryStore, Secret, SecretKey, SecretStore, TlsMode, Workspace};
+use dbento_core::import::{
+    ItemKind, OnConflict, SkipReason, SshGap, SshSecretSlot, StoredSecrets, plan, store_secrets,
+    store_ssh_secrets,
+};
+use dbento_core::{
+    Color, Engine, MemoryStore, Secret, SecretKey, SecretStore, SshAuth, SshHome, TlsMode,
+    Workspace,
+};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
@@ -38,6 +44,7 @@ fn the_modern_project_reads_into_named_drafts_skips_and_secrets() {
         [
             ("postgres-jdbc-a1", "orders-db"),
             ("postgres-jdbc-b2", "reporting-ro"),
+            ("postgres-jdbc-f6", "tunnelled"),
             ("sqlite-jdbc-c3", "app-db"),
             ("sqlite_xerial-d4", "legacy-lite"),
             ("postgres-jdbc-i9", "orders-db-2")
@@ -49,6 +56,7 @@ fn the_modern_project_reads_into_named_drafts_skips_and_secrets() {
         [
             Some("orders_app"),
             Some("reporter"),
+            Some("tunnel_user"),
             None,
             None,
             Some("orders_ro")
@@ -93,7 +101,6 @@ fn the_modern_project_reads_into_named_drafts_skips_and_secrets() {
     assert_eq!(
         skipped,
         [
-            (ItemKind::DataSource, "Tunnelled", &SkipReason::SshTunnel),
             (ItemKind::DataSource, "Proxied", &SkipReason::Proxy),
             (ItemKind::DataSource, "Timeseries", &fork)
         ]
@@ -108,6 +115,7 @@ fn the_modern_project_reads_into_named_drafts_skips_and_secrets() {
         [
             ("postgres-jdbc-a1", "fake-pw-1"),
             ("postgres-jdbc-b2", "fake-pw-2"),
+            ("postgres-jdbc-f6", "fake-pw-6"),
             ("postgres-jdbc-i9", "fake-pw-9")
         ]
     );
@@ -121,7 +129,7 @@ fn the_modern_project_reads_into_named_drafts_skips_and_secrets() {
         [
             (None, "notes.sql".to_owned()),
             (Some("postgres-jdbc-a1"), "orders/top.sql".to_owned()),
-            (None, "tunnel.sql".to_owned())
+            (Some("postgres-jdbc-f6"), "tunnel.sql".to_owned())
         ]
     );
 }
@@ -130,11 +138,33 @@ fn the_modern_project_reads_into_named_drafts_skips_and_secrets() {
 fn every_draft_opens_and_no_fake_password_reaches_a_file_or_debug_output() {
     let read = read_dbeaver(&fixture("modern"), &DBeaverOptions::new()).unwrap();
     let ws = TempDir::new().unwrap();
-    plan(ws.path(), read.set(), OnConflict::Skip)
-        .unwrap()
-        .apply()
+    let p = plan(ws.path(), read.set(), OnConflict::Skip).unwrap();
+    let imported = p.imported().to_vec();
+    p.apply().unwrap();
+    let opened = Workspace::open(ws.path()).unwrap();
+    assert_eq!(opened.connections().len(), 6);
+    let home_dir = TempDir::new().unwrap();
+    let home = SshHome::new(home_dir.path(), "tester");
+    let store = MemoryStore::new();
+    store_ssh_secrets(
+        ws.path(),
+        &imported,
+        read.secrets(),
+        Some(&home),
+        &store,
+        &|_| None,
+    );
+    let key = opened
+        .ssh_password_target("tunnelled", "jump@jump.example:22")
         .unwrap();
-    assert_eq!(Workspace::open(ws.path()).unwrap().connections().len(), 5);
+    assert_eq!(
+        store
+            .get(&key)
+            .unwrap()
+            .map(|s| s.expose().to_owned())
+            .as_deref(),
+        Some("fake-ssh-pw")
+    );
     let mut texts = vec![format!("{read:?}")];
     for path in files(ws.path()) {
         texts.push(String::from_utf8_lossy(&std::fs::read(path).unwrap()).into_owned());
@@ -201,13 +231,14 @@ fn secrets_land_under_the_final_names_and_a_rerun_stores_and_replaces_nothing() 
     let first = import_with_secrets(ws.path(), &store);
     assert_eq!(
         first.stored(),
-        ["orders-db-3", "reporting-ro", "orders-db-2"]
+        ["orders-db-3", "reporting-ro", "tunnelled", "orders-db-2"]
     );
     assert!(first.needs_secret().is_empty());
     let expected = [
         ("orders-db", "users-own"),
         ("orders-db-3", "fake-pw-1"),
         ("reporting-ro", "fake-pw-2"),
+        ("tunnelled", "fake-pw-6"),
         ("orders-db-2", "fake-pw-9"),
     ];
     for (name, pw) in expected {
@@ -222,7 +253,7 @@ fn secrets_land_under_the_final_names_and_a_rerun_stores_and_replaces_nothing() 
     assert!(second.stored().is_empty(), "{second:?}");
     assert_eq!(
         second.present(),
-        ["orders-db-3", "reporting-ro", "orders-db-2"]
+        ["orders-db-3", "reporting-ro", "tunnelled", "orders-db-2"]
     );
     for (name, pw) in expected {
         assert_eq!(
@@ -242,7 +273,14 @@ fn the_mysql_project_imports_both_flavours_and_stores_each_secret_once() {
         .iter()
         .map(|c| (c.source_id(), c.name()))
         .collect();
-    assert_eq!(names, [("my-a1", "shop-mysql"), ("my-b2", "maria-ro")]);
+    assert_eq!(
+        names,
+        [
+            ("my-a1", "shop-mysql"),
+            ("my-b2", "maria-ro"),
+            ("my-d4", "tunnelled")
+        ]
+    );
     let shop = set.connections()[0].draft();
     assert_eq!(
         (
@@ -293,13 +331,7 @@ fn the_mysql_project_imports_both_flavours_and_stores_each_secret_once() {
         .map(|s| (s.kind(), s.subject(), s.reason()))
         .collect();
     let stars = SkipReason::UnsupportedDriver("mysql/starRocks".into());
-    assert_eq!(
-        skipped,
-        [
-            (ItemKind::DataSource, "Stars", &stars),
-            (ItemKind::DataSource, "Tunnelled", &SkipReason::SshTunnel)
-        ]
-    );
+    assert_eq!(skipped, [(ItemKind::DataSource, "Stars", &stars)]);
     let warnings: Vec<(&str, &str)> = set
         .warnings()
         .iter()
@@ -319,7 +351,11 @@ fn the_mysql_project_imports_both_flavours_and_stores_each_secret_once() {
         .collect();
     assert_eq!(
         secrets,
-        [("my-a1", "fake-pw-my-1"), ("my-b2", "fake-pw-my-2")]
+        [
+            ("my-a1", "fake-pw-my-1"),
+            ("my-b2", "fake-pw-my-2"),
+            ("my-d4", "fake-pw-my-4")
+        ]
     );
 
     let ws = TempDir::new().unwrap();
@@ -330,10 +366,10 @@ fn the_mysql_project_imports_both_flavours_and_stores_each_secret_once() {
         p.apply().unwrap();
         let outcome = store_secrets(ws.path(), &imported, read.secrets(), &store, &|_| None);
         if run == 0 {
-            assert_eq!(outcome.stored(), ["shop-mysql", "maria-ro"]);
+            assert_eq!(outcome.stored(), ["shop-mysql", "maria-ro", "tunnelled"]);
         } else {
             assert!(outcome.stored().is_empty(), "{outcome:?}");
-            assert_eq!(outcome.present(), ["shop-mysql", "maria-ro"]);
+            assert_eq!(outcome.present(), ["shop-mysql", "maria-ro", "tunnelled"]);
         }
     }
     assert_eq!(
@@ -348,4 +384,139 @@ fn the_mysql_project_imports_both_flavours_and_stores_each_secret_once() {
         let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
         assert!(!text.contains("fake-pw"), "{}: {text}", path.display());
     }
+}
+
+/// One imported tunnel: connection name, ssh host, auth, user and jump hops as written.
+type TunnelRow<'a> = (
+    &'a str,
+    &'a str,
+    Option<SshAuth>,
+    Option<&'a str>,
+    Vec<String>,
+);
+
+#[test]
+fn the_ssh_project_maps_tunnels_jumps_and_gaps_and_its_secrets_land_only_in_the_store() {
+    let read = read_dbeaver(&fixture("ssh"), &DBeaverOptions::new()).unwrap();
+    let set = read.set();
+    let tunnels: Vec<TunnelRow<'_>> = set
+        .connections()
+        .iter()
+        .map(|c| {
+            let s = c.draft().ssh().unwrap();
+            (
+                c.name(),
+                s.host(),
+                s.auth(),
+                s.user(),
+                s.jump()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        tunnels,
+        [
+            (
+                "password-tunnel",
+                "gate.example",
+                Some(SshAuth::Password),
+                Some("ops"),
+                vec![]
+            ),
+            (
+                "key-tunnel",
+                "gate.example",
+                Some(SshAuth::Key),
+                Some("ops"),
+                vec![]
+            ),
+            (
+                "agent-tunnel",
+                "gate.example",
+                Some(SshAuth::Agent),
+                None,
+                vec![]
+            ),
+            (
+                "jumped",
+                "gate.example",
+                Some(SshAuth::Password),
+                Some("ops"),
+                vec![
+                    "edge@outer.example:2200".to_owned(),
+                    "inner.example".to_owned()
+                ]
+            ),
+        ]
+    );
+    let skipped: Vec<(&str, &SkipReason)> = set
+        .skipped()
+        .iter()
+        .map(|s| (s.subject(), s.reason()))
+        .collect();
+    assert_eq!(
+        skipped,
+        [
+            ("Proxied tunnel", &SkipReason::Proxy),
+            ("Profiled", &SkipReason::SshTunnel(SshGap::NetworkProfile))
+        ]
+    );
+    assert!(
+        set.warnings()
+            .iter()
+            .any(|w| w.subject() == "Agent tunnel" && w.kind().code() == "ssh_host_key_verified")
+    );
+
+    let ws = TempDir::new().unwrap();
+    let p = plan(ws.path(), set, OnConflict::Skip).unwrap();
+    let imported = p.imported().to_vec();
+    p.apply().unwrap();
+    let home_dir = TempDir::new().unwrap();
+    let home = SshHome::new(home_dir.path(), "tester");
+    let store = MemoryStore::new();
+    let out = store_ssh_secrets(
+        ws.path(),
+        &imported,
+        read.secrets(),
+        Some(&home),
+        &store,
+        &|_| None,
+    );
+    let opened = Workspace::open(ws.path()).unwrap();
+    let get = |k: Option<SecretKey>| {
+        store
+            .get(&k.unwrap())
+            .unwrap()
+            .map(|s| s.expose().to_owned())
+    };
+    assert_eq!(
+        get(opened.ssh_password_target("password-tunnel", "ops@gate.example:22")).as_deref(),
+        Some("fake-ssh-pw")
+    );
+    assert_eq!(
+        get(opened.ssh_key_passphrase_target("key-tunnel")).as_deref(),
+        Some("fake-ssh-pass")
+    );
+    assert_eq!(
+        get(opened.ssh_jump_password_target("jumped", "edge@outer.example:2200")).as_deref(),
+        Some("fake-ssh-hop-pw")
+    );
+    assert!(
+        out.needs_secret()
+            .contains(&("jumped", &SshSecretSlot::Password)),
+        "{out:?}"
+    );
+    for path in files(ws.path()) {
+        let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+        assert!(
+            !text.contains("fake-ssh") && !text.contains("fake-pw"),
+            "{}: {text}",
+            path.display()
+        );
+    }
+    assert!(!format!("{read:?}").contains("fake-ssh"));
 }

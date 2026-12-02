@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Assumed shape of an IDE-wide options/sshConfigs.xml, synthetic values only. -->
+<application>
+  <component name="SshConfigs">
+    <configs>
+      <sshConfig authType="OPEN_SSH" host="office-gate.example" id="opt-1" username="ops" />
+    </configs>
+  </component>
+</application>
