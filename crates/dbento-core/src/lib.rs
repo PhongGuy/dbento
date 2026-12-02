@@ -153,6 +153,8 @@ mod tsql;
 pub use ranges::{result_ranges, statement_count, statement_ranges};
 mod capacity;
 pub use capacity::CapacityUnits;
+#[allow(dead_code)] // wired into connect by the SSH link pool
+mod pool;
 mod session;
 mod split;
 mod surreal;

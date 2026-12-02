@@ -302,7 +302,7 @@ pub struct ServerInfo {
 
 /// Why [`connect`] failed.
 #[non_exhaustive]
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum ConnectError {
     /// The SQLite or DuckDB database file is missing; it is never created.
     #[error("database file {} does not exist", path.display())]
