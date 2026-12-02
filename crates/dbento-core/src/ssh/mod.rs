@@ -11,10 +11,6 @@ mod link;
 mod openssh;
 mod prompt;
 #[cfg(unix)]
-#[expect(
-    dead_code,
-    reason = "the SSH link dials through a proxy once it reads ProxyCommand"
-)]
 mod proxy;
 pub use prompt::{SshPrompt, SshPromptCancelled, SshPromptField, SshPromptRequest, SshPrompter};
 mod resolve;

@@ -70,11 +70,63 @@ fn within(limit: Duration, done: impl Fn() -> bool) -> bool {
     true
 }
 
+/// Stops a proxy's group if the dial it serves is abandoned before it completes, which
+/// dropping the stream alone cannot promise once russh's session task holds it.
+pub(crate) struct DialGuard {
+    pgid: u32,
+    report: Arc<ProxyReport>,
+    armed: bool,
+}
+
+impl DialGuard {
+    /// The dial completed: the stream's own drop stops the command from now on.
+    pub(crate) fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DialGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            stop_after_grace(self.pgid, Arc::clone(&self.report));
+        }
+    }
+}
+
 impl ProxyStream {
     /// The process group the command leads (its pid).
+    #[cfg(test)]
     pub(crate) fn pgid(&self) -> u32 {
         self.pgid
     }
+
+    /// An armed guard that stops this command's group when dropped before it is disarmed.
+    pub(crate) fn guard(&self) -> DialGuard {
+        DialGuard {
+            pgid: self.pgid,
+            report: Arc::clone(&self.report),
+            armed: true,
+        }
+    }
+}
+
+/// Unless the leader exits within a grace, stop its group on a thread of its own: marked
+/// signalled first, SIGTERM, then SIGKILL if it ignores that. Never blocks the caller.
+fn stop_after_grace(pgid: u32, report: Arc<ProxyReport>) {
+    if report.status().is_some() {
+        return;
+    }
+    thread::spawn(move || {
+        if within(TERM_GRACE, || report.status().is_some()) {
+            return;
+        }
+        // Marked before the signal, so the exit it causes reads as a close, not a failure.
+        report.signalled.store(true, Ordering::SeqCst);
+        signal_group(pgid, "-TERM");
+        if !within(TERM_GRACE, || report.status().is_some()) {
+            signal_group(pgid, "-KILL");
+        }
+    });
 }
 
 impl AsyncRead for ProxyStream {
@@ -118,21 +170,7 @@ impl Drop for ProxyStream {
     /// grace later is stopped with its group, and SIGKILLed if it ignores SIGTERM. Never blocks.
     fn drop(&mut self) {
         self.stdin = None;
-        if self.report.status().is_some() {
-            return;
-        }
-        let (pgid, report) = (self.pgid, Arc::clone(&self.report));
-        thread::spawn(move || {
-            if within(TERM_GRACE, || report.status().is_some()) {
-                return;
-            }
-            // Marked before the signal, so the exit it causes reads as a close, not a failure.
-            report.signalled.store(true, Ordering::SeqCst);
-            signal_group(pgid, "-TERM");
-            if !within(TERM_GRACE, || report.status().is_some()) {
-                signal_group(pgid, "-KILL");
-            }
-        });
+        stop_after_grace(self.pgid, Arc::clone(&self.report));
     }
 }
 
