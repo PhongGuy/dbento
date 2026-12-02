@@ -13,6 +13,7 @@ use dbento_core::{
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -1592,7 +1593,7 @@ impl ConnectionForm {
         let route = match &self.jump_hosts {
             JumpHosts::Loading => return Vec::new(),
             JumpHosts::Failed(why) => {
-                let says = SharedString::from(format!("Jump hosts cannot be shown: {why}"));
+                let says = SharedString::from(format!("The SSH route cannot be shown: {why}"));
                 let line = div()
                     .id("conn-jump-error")
                     .aria_label(says.clone())
@@ -1607,14 +1608,32 @@ impl ConnectionForm {
         };
         let mut rows = Vec::new();
         if let Some(command) = &route.proxy_command {
+            // One truncated line keeps the row's height; hovering shows the whole command. The
+            // app's own tooltips hide under a dialog, so this one is the kit's.
             let command = SharedString::from(command.clone());
+            let tip = command.clone();
             let line = div()
                 .id("conn-proxy-command")
                 .aria_label(command.clone())
                 .test_support()
+                .min_w_0()
+                .truncate()
                 .text_xs()
                 .text_color(theme::dim(cx))
-                .child(command);
+                .child(command)
+                .tooltip(move |window, cx| {
+                    let tip = tip.clone();
+                    Tooltip::element(move |_, _| {
+                        div()
+                            .id("conn-proxy-command-tip")
+                            .aria_label(tip.clone())
+                            .test_support()
+                            .max_w(px(344.))
+                            .child(tip.clone())
+                    })
+                    .max_w(px(360.))
+                    .build(window, cx)
+                });
             rows.push(Self::row("Proxy command", line, cx));
         }
         if route.hops.is_empty() {

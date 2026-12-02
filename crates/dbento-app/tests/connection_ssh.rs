@@ -420,7 +420,10 @@ fn an_unresolvable_route_shows_one_dim_line_and_no_fields(cx: &mut TestAppContex
         present(cx, o.win, "conn-jump-error")
     });
     let line = label_of(cx, o.win, "conn-jump-error").unwrap();
-    assert!(line.starts_with("Jump hosts cannot be shown: "), "{line}");
+    assert!(
+        line.starts_with("The SSH route cannot be shown: "),
+        "{line}"
+    );
     assert!(!present(cx, o.win, "conn-jump-1-password"), "no fields");
     assert!(!present(cx, o.win, "conn-jump-hosts"), "no section");
 }
@@ -574,6 +577,27 @@ fn edit_connection_shows_the_proxy_command_read_only(cx: &mut TestAppContext) {
     assert_eq!(
         label_of(cx, win, "conn-proxy-command").as_deref(),
         Some("aws ssm start-session --target 10.0.0.5 --port 22")
+    );
+    // The row is one truncated line, so hovering it shows the whole command. It sits below
+    // the fold, so scroll to it as a user would.
+    assert!(!present(cx, win, "conn-proxy-command-tip"), "no tip yet");
+    cx.update_window(win, |_, w, cx| {
+        w.scroll(
+            "conn-body",
+            ScrollDelta::Pixels(point(px(0.), px(-400.))),
+            cx,
+        )
+    })
+    .unwrap();
+    cx.run_until_parked();
+    support::hover(cx, win, "conn-proxy-command");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(
+        label_of(cx, win, "conn-proxy-command-tip").as_deref(),
+        Some("aws ssm start-session --target 10.0.0.5 --port 22"),
+        "the tip holds the full command"
     );
     assert!(
         !present(cx, win, "conn-jump-hosts"),
