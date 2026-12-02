@@ -185,7 +185,7 @@ fn client(endpoint: &str) -> Client {
         .tls_provider(tls::Provider::Rustls(CryptoMode::Ring))
         .build_https();
     let conf = aws_sdk_s3::Config::builder()
-        .behavior_version(BehaviorVersion::v2026_11_10())
+        .behavior_version(BehaviorVersion::v2026_11_17())
         .region(Region::new(S3_REGION))
         .endpoint_url(endpoint)
         .force_path_style(true)

@@ -353,6 +353,16 @@ impl Renderer {
     ) -> Result<(), Malformed> {
         if self.is_null(column, row) {
             out.push_str("NULL");
+        } else if let Kind::Union(members) = &self.kind {
+            // As a child, a union quotes like its selected member would in the same place.
+            let u = column.as_union();
+            let id = u.type_id(row);
+            match members.iter().find(|(t, _)| *t == id) {
+                Some((_, m)) => {
+                    m.push_child(out, u.child(id).as_ref(), u.value_offset(row), tmp)?
+                }
+                None => out.push_str("NULL"),
+            }
         } else if self.is_nested() {
             self.push_text(out, column, row, tmp)?;
         } else {
@@ -436,7 +446,7 @@ impl Renderer {
                 out.push('}');
             }
             Kind::Union(members) => {
-                // A union's text is its member's own text, unquoted (DuckDB counts it nested).
+                // A union's own text is its member's text, unquoted; push_child quotes it as a child.
                 let u = column.as_union();
                 let id = u.type_id(row);
                 let member = members.iter().find(|(t, _)| *t == id).map(|(_, r)| r);
@@ -891,7 +901,7 @@ fn quoted(name: &str) -> String {
     }
 }
 
-/// Every DuckDB keyword (`duckdb_keywords()` on 2.0.0), lowercase and sorted; a member name
+/// Every DuckDB keyword (`duckdb_keywords()` on 2.0.1), lowercase and sorted; a member name
 /// that is one is quoted in type text.
 #[rustfmt::skip]
 const KEYWORDS: &[&str] = &[

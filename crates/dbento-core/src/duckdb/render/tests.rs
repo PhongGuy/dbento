@@ -212,6 +212,8 @@ const NESTED: &[&str] = &[
     "{'u': union_value(num := NULL::INTEGER)}",
     "[union_value(num := 2)]::UNION(num INTEGER, str VARCHAR)[]",
     "{'u': union_value(s := 'a,b')::UNION(n INTEGER, s VARCHAR)}",
+    "[union_value(s := 'a,b')::UNION(n INTEGER, s VARCHAR), union_value(s := 'x y')::UNION(n INTEGER, s VARCHAR)]",
+    "MAP {'k': union_value(s := 'it''s')::UNION(n INTEGER, s VARCHAR)}",
     "[1.5::DECIMAL(4,1), NULL]",
     "[1.0::DOUBLE, 'nan'::DOUBLE, 1e20]",
     "[DATE '2024-01-01', 'infinity'::DATE, DATE '0044-03-15 (BC)']",

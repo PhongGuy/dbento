@@ -32,7 +32,7 @@ fn a_client_builds_on_ring_rustls_with_a_pinned_behaviour_version() {
         .tls_provider(tls::Provider::Rustls(CryptoMode::Ring))
         .build_https();
     let conf = aws_sdk_dynamodb::Config::builder()
-        .behavior_version(BehaviorVersion::v2026_11_10())
+        .behavior_version(BehaviorVersion::v2026_11_17())
         .region(Region::new("eu-west-1"))
         .endpoint_url("http://127.0.0.1:5000")
         .credentials_provider(Credentials::new("AKIDTEST", "secret", None, None, "dbento"))

@@ -57,6 +57,29 @@ async fn a_next_token_and_consistent_read_ride_along_when_asked() {
     );
 }
 
+#[test]
+fn reads_keep_three_attempts_and_their_connections() {
+    let replay = Replay::new(vec![]);
+    let client = replay.client(false);
+    let retry = client
+        .inner
+        .config()
+        .retry_config()
+        .expect("a retry config");
+    assert_eq!(
+        retry.max_attempts(),
+        3,
+        "three attempts, not the SDK's four"
+    );
+    assert_eq!(retry.reconnect_mode(), ReconnectMode::ReuseAllConnections);
+    assert!(
+        retry
+            .retry_spec()
+            .is_some_and(|s| s.is_at_least(RetrySpec::V2_1)),
+        "Retry Behavior 2.1"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_read_is_retried_but_a_write_or_unknown_statement_gets_one_attempt() {
     let failing = || -> Vec<Reply> {
