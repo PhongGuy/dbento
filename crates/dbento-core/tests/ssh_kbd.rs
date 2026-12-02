@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use crate::ssh_support::{Tunnel, password, scalar};
 use dbento_core::{
-    ConnectError, ResolvedSsh, Secret, Session, SessionOptions, SshChainCheck, SshHop, SshPrompt,
-    SshPromptCancelled, SshPromptRequest, SshPrompter, SshSecrets, Workspace, connect, resolve_ssh,
+    ConnectError, ResolvedSsh, Secret, Session, SessionOptions, SshChainCheck, SshHop, SshLinks,
+    SshPrompt, SshPromptCancelled, SshPromptRequest, SshPrompter, SshSecrets, Workspace, connect,
+    resolve_ssh,
 };
 use dbento_testkit::{
     KBD_CODE, KBD_KEY_USER, KBD_OTP_USER, KBD_PASSWORD, KBD_PW_USER, KbdSshd, SSH_PASSWORD,
@@ -538,4 +539,90 @@ async fn after_a_partial_success_no_more_keys_spend_the_servers_tries() {
         .unwrap();
     assert_eq!(scalar(&mut s, "SELECT 1").await, "1");
     assert_eq!(script.seen().len(), 2, "both rounds asked after the key");
+}
+
+/// As `open`, sharing through `links`.
+async fn open_shared(
+    t: &Tunnel,
+    net: &SshNet,
+    prompter: Option<SshPrompter>,
+    links: &SshLinks,
+) -> Result<Session, ConnectError> {
+    let mut opts = SessionOptions::default();
+    opts.ssh_env = Some(t.env());
+    opts.ssh_secrets = password(KBD_PASSWORD);
+    opts.ssh_prompter = prompter;
+    opts.ssh_links = Some(links.clone());
+    let conn = t.ws.declared("pg").unwrap();
+    connect(&t.ws, conn, Some(Secret::new(net.pg().password())), opts).await
+}
+
+#[tokio::test]
+async fn sessions_on_one_link_answer_the_one_time_code_once() {
+    let net = ssh_net().await;
+    let kbd = kbd_sshd_on(net.network()).await;
+    let t = kbd_tunnel(&net, &kbd, KBD_OTP_USER, "");
+    // One code only: a second sign-in would find the script empty and be cancelled.
+    let script = Script::new(vec![Reply::Now(vec![KBD_CODE])]);
+    let links = SshLinks::default();
+    let mut a = open_shared(&t, &net, Some(script.prompter()), &links)
+        .await
+        .unwrap();
+    let mut b = open_shared(&t, &net, Some(script.prompter()), &links)
+        .await
+        .unwrap();
+    assert_eq!(scalar(&mut a, "SELECT 1").await, "1", "a runs");
+    assert_eq!(scalar(&mut b, "SELECT 1").await, "1", "b runs");
+    assert_eq!(script.seen().len(), 1, "one prompt for both sessions");
+}
+
+#[tokio::test]
+async fn concurrent_sessions_wait_on_one_prompt() {
+    let net = ssh_net().await;
+    let kbd = kbd_sshd_on(net.network()).await;
+    let t = kbd_tunnel(&net, &kbd, KBD_OTP_USER, "");
+    let script = Script::new(vec![Reply::After(
+        Duration::from_millis(500),
+        vec![KBD_CODE],
+    )]);
+    let links = SshLinks::default();
+    let (a, b) = tokio::join!(
+        open_shared(&t, &net, Some(script.prompter()), &links),
+        open_shared(&t, &net, Some(script.prompter()), &links),
+    );
+    let (mut a, mut b) = (a.unwrap(), b.unwrap());
+    assert_eq!(scalar(&mut a, "SELECT 1").await, "1", "a runs");
+    assert_eq!(scalar(&mut b, "SELECT 1").await, "1", "b runs");
+    assert_eq!(
+        script.seen().len(),
+        1,
+        "the second connect waited on the first one's prompt"
+    );
+}
+
+#[tokio::test]
+async fn a_session_that_cannot_ask_never_joins_a_prompting_open() {
+    let net = ssh_net().await;
+    let kbd = kbd_sshd_on(net.network()).await;
+    let t = kbd_tunnel(&net, &kbd, KBD_OTP_USER, "");
+    let script = Script::new(vec![Reply::After(Duration::from_secs(1), vec![KBD_CODE])]);
+    let links = SshLinks::default();
+    let (asking, silent) = tokio::join!(
+        open_shared(&t, &net, Some(script.prompter()), &links),
+        open_shared(&t, &net, None, &links),
+    );
+    let mut asking = asking.unwrap();
+    assert_eq!(
+        scalar(&mut asking, "SELECT 1").await,
+        "1",
+        "the prompting session runs"
+    );
+    assert!(
+        matches!(
+            silent.err(),
+            Some(ConnectError::SshPromptUnavailable { .. })
+        ),
+        "a session without a prompter signs in on its own and is refused"
+    );
+    assert_eq!(script.seen().len(), 1, "only the prompting session asked");
 }
