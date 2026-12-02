@@ -17,7 +17,8 @@ use std::time::Duration;
 pub(super) enum Refusal {
     /// A construct dbento cannot honour: "ProxyUseFdpass", "HostKeyAlias", "KnownHostsCommand",
     /// "UserKnownHostsFile", "GlobalKnownHostsFile", "RevokedHostKeys",
-    /// "CanonicalizeHostname", "a % token" or "an unsafe value in a ProxyCommand token".
+    /// "CanonicalizeHostname", "ProxyCommand -", "a % token" or "an unsafe value in a
+    /// ProxyCommand token".
     Unsupported(&'static str),
     /// The output lacks or garbles a needed key; the message names the key.
     Malformed(String),
@@ -146,6 +147,10 @@ impl<'a> Endpoint<'a> {
             .filter(|_| options.get("proxycommand") != base.get("proxycommand"))
             .and_then(|values| values.first().copied())
             .filter(|line| !line.is_empty() && !line.eq_ignore_ascii_case("none"));
+        // `-` hands ssh's own stdio to the connection, which only an ssh child process has.
+        if proxy_command == Some("-") {
+            return Err(Refusal::Unsupported("ProxyCommand -"));
+        }
         Ok(Endpoint {
             host_name,
             user,
@@ -445,6 +450,16 @@ mod tests {
         let out = format!("{BASE}proxycommand none\n");
         let r = from_ssh_g(&out, BASE, &conn(""), Path::new("/w"), &home).unwrap();
         assert_eq!(r.proxy_command, None, "none switches it off");
+    }
+
+    #[test]
+    fn proxycommand_dash_which_hands_over_ssh_own_stdio_refuses() {
+        let (_d, home) = home(&[]);
+        let out = format!("{BASE}proxycommand -\n");
+        let got = from_ssh_g(&out, BASE, &conn(""), Path::new("/w"), &home).map(|r| r.login());
+        assert_eq!(got, Err(Refusal::Unsupported("ProxyCommand -")), "target");
+        let got = hop_from_ssh_g(&out, BASE, "bastion", true, &home).map(|h| h.login());
+        assert_eq!(got, Err(Refusal::Unsupported("ProxyCommand -")), "hop");
     }
 
     #[test]
