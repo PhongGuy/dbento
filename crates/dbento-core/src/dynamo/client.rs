@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use aws_sdk_dynamodb::config::retry::RetryConfig;
+use aws_sdk_dynamodb::config::retry::{ReconnectMode, RetryConfig};
 use aws_sdk_dynamodb::config::timeout::TimeoutConfig;
 use aws_sdk_dynamodb::config::{
     BehaviorVersion, IdentityCache, Region, SharedCredentialsProvider, SharedHttpClient,
@@ -15,6 +15,7 @@ use aws_sdk_dynamodb::operation::execute_statement::{
 use aws_sdk_dynamodb::operation::list_tables::{ListTablesError, ListTablesOutput};
 use aws_sdk_dynamodb::operation::scan::{ScanError, ScanOutput};
 use aws_sdk_dynamodb::types::ReturnConsumedCapacity;
+use aws_smithy_types::retry::RetrySpec;
 
 use super::ops::{DynamoOp, allowed};
 use super::statement::Kind;
@@ -115,6 +116,13 @@ impl DynamoClient {
             .behavior_version(BehaviorVersion::v2026_11_17())
             .retry_partition(own_retry_quota("dynamodb", &region))
             .region(Region::new(region))
+            // The SDK's default retry shape, but three attempts where DynamoDB's default is four.
+            .retry_config(
+                RetryConfig::standard()
+                    .with_max_attempts(3)
+                    .with_retry_spec(RetrySpec::v2_1())
+                    .with_reconnect_mode(ReconnectMode::ReuseAllConnections),
+            )
             .timeout_config(timeouts.build())
             .credentials_provider(credentials)
             // Lazy, so SSO and role credentials refresh as they expire; bounded like the first load.
