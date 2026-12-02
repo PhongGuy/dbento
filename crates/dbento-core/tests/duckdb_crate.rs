@@ -1,4 +1,4 @@
-//! The duckdb crate behaviours the driver relies on, pinned at =1.20000.1 (libduckdb v2.0.0).
+//! The duckdb crate behaviours the driver relies on, pinned at =1.20001.0 (libduckdb v2.0.1).
 //! A failure here after a crate bump means the driver's premises moved: re-plan, do not patch.
 #![cfg(feature = "duckdb")]
 
@@ -30,12 +30,12 @@ fn shape(conn: &Connection, sql: &str) -> Vec<(String, DataType)> {
 }
 
 #[test]
-fn the_bundled_library_is_v2_0_0() {
+fn the_bundled_library_is_v2_0_1() {
     let (_dir, conn) = fresh();
     let v: String = conn
         .query_row("SELECT version()", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(v, "v2.0.0");
+    assert_eq!(v, "v2.0.1");
 }
 
 #[test]

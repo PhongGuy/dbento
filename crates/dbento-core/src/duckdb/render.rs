@@ -901,7 +901,7 @@ fn quoted(name: &str) -> String {
     }
 }
 
-/// Every DuckDB keyword (`duckdb_keywords()` on 2.0.0), lowercase and sorted; a member name
+/// Every DuckDB keyword (`duckdb_keywords()` on 2.0.1), lowercase and sorted; a member name
 /// that is one is quoted in type text.
 #[rustfmt::skip]
 const KEYWORDS: &[&str] = &[
