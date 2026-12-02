@@ -11,7 +11,7 @@ use dbento_app::ssh::{SshFollow, TypedHop, apply_follow, jump_logins, ssh_follow
 use dbento_app::ssh::{failure_text, is_ssh_failure, not_trusted_text};
 use dbento_core::{
     ConnectError, HostKey, HostKeyProblem, MemoryStore, Secret, SecretError, SecretKey,
-    SecretStore, SessionOptions, SshEnv, SshHome, SshSecrets, StatePaths, Workspace,
+    SecretStore, SessionOptions, SshEnv, SshHome, SshLinks, SshSecrets, StatePaths, Workspace,
     ssh_password_env_var,
 };
 use std::path::{Path, PathBuf};
@@ -1078,4 +1078,24 @@ fn every_connect_through_the_context_carries_the_prompter() {
     let mut options = SessionOptions::default();
     ctx(dir.path()).apply(&mut options, SshSecrets::default());
     assert!(options.ssh_prompter.is_some());
+}
+
+#[test]
+fn only_apply_shared_hands_core_the_contexts_link_pool() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = ctx(dir.path());
+    let mut options = SessionOptions::default();
+    options.ssh_links = Some(SshLinks::default());
+    c.apply(&mut options, SshSecrets::default());
+    assert!(options.ssh_links.is_none(), "apply never shares");
+    c.clone().apply_shared(&mut options, SshSecrets::default());
+    let links = options.ssh_links.as_ref().expect("apply_shared shares");
+    assert!(
+        links.same(&c.links),
+        "a clone of the context hands out the same pool"
+    );
+    assert!(
+        !links.same(&SshContext::none().links),
+        "another context has its own pool"
+    );
 }

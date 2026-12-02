@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use dbento_core::{
     ConnectError, ConnectionConfig, HostKey, HostKeyProblem, ResolvedSsh, Secret, SecretError,
-    SecretKey, SecretStore, SessionOptions, SshEnv, SshHome, SshHop, SshSecrets, StatePaths,
-    Workspace, move_secret, resolve_ssh, ssh_secrets_for,
+    SecretKey, SecretStore, SessionOptions, SshEnv, SshHome, SshHop, SshLinks, SshSecrets,
+    StatePaths, Workspace, move_secret, resolve_ssh, ssh_secrets_for,
 };
 
 use crate::host_keys::{HostKeyAnswer, HostKeyGate, HostKeyPrompt};
@@ -25,6 +25,8 @@ pub struct SshContext {
     pub gate: Arc<HostKeyGate<HostKey>>,
     /// The app's one queue of questions an SSH server asks at sign-in.
     pub prompts: Arc<SshPromptGate>,
+    /// Signed-in SSH links shared by the sessions of one connection; clones of the context share it.
+    pub links: SshLinks,
 }
 
 impl SshContext {
@@ -35,6 +37,7 @@ impl SshContext {
             state,
             gate: HostKeyGate::new(),
             prompts: SshPromptGate::new(),
+            links: SshLinks::default(),
         }
     }
 
@@ -49,11 +52,20 @@ impl SshContext {
         self.env.as_ref().map(SshEnv::home)
     }
 
-    /// Moves `secrets`, a clone of the env and the prompt queue's prompter into `options`.
+    /// Moves `secrets`, a clone of the env and the prompt queue's prompter into `options`, and
+    /// clears any link pool there: the session signs in on its own SSH connection.
     pub fn apply(&self, options: &mut SessionOptions, secrets: SshSecrets) {
         options.ssh_secrets = secrets;
         options.ssh_env.clone_from(&self.env);
         options.ssh_prompter = Some(self.prompts.prompter());
+        options.ssh_links = None;
+    }
+
+    /// As `apply`, then hands core this context's link pool, so the session rides a signed-in
+    /// SSH link that another session of the same connection already holds.
+    pub fn apply_shared(&self, options: &mut SessionOptions, secrets: SshSecrets) {
+        self.apply(options, secrets);
+        options.ssh_links = Some(self.links.clone());
     }
 }
 

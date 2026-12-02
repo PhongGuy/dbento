@@ -241,6 +241,7 @@ mod sort_after_edit;
 mod ssh_form;
 mod ssh_link;
 mod ssh_prompt;
+mod ssh_share;
 mod staged;
 mod staged_rows;
 mod start;
