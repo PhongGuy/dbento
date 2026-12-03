@@ -30,10 +30,24 @@ pub use resolve::{
     MAX_JUMPS, ResolvedSsh, SshHome, SshHop, SshResolveError, resolve_ssh, ssh_warnings,
 };
 
-/// Stops every running ProxyCommand and its children within about 500 ms; a no-op off Unix.
+/// Stops every running ProxyCommand and its children within about 500 ms, and from then on
+/// refuses to start one in this process (permanent: every caller is on its way out). A no-op
+/// off Unix.
 pub fn stop_proxies() {
     #[cfg(unix)]
     proxy::stop_all();
+}
+
+/// Runs `body`, then stops every ProxyCommand and refuses new ones, even if `body` panics;
+/// the panic resumes after the stop. Relies on `panic = unwind` (the default): under
+/// `panic = abort` nothing unwinds and the stop never runs.
+pub fn stopping_proxies<T>(body: impl FnOnce() -> T) -> T {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+    stop_proxies();
+    match outcome {
+        Ok(value) => value,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
 }
 
 /// Whether a connection on `engine` can reach its server through SSH in this build:

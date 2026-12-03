@@ -52,12 +52,20 @@ impl SecretStore for LazyKeychain {
 }
 
 /// The home whose `~/.ssh` resolves tunnels. Debug builds take `DBENTO_TEST_SSH_HOME` (user
-/// "tester") instead, so a subprocess test never reads the real `~/.ssh`.
+/// "tester") instead, so a subprocess test never reads the real `~/.ssh`; beside it,
+/// `DBENTO_TEST_SSH_OPENSSH` names the ssh that resolves that home's `.ssh/config`.
 pub(crate) fn ssh_home() -> Option<SshHome> {
     if cfg!(debug_assertions)
         && let Some(dir) = std::env::var_os("DBENTO_TEST_SSH_HOME")
     {
-        return Some(SshHome::new(dir, "tester"));
+        let home = SshHome::new(&dir, "tester");
+        return Some(match std::env::var_os("DBENTO_TEST_SSH_OPENSSH") {
+            Some(ssh) => {
+                let config = std::path::Path::new(&dir).join(".ssh").join("config");
+                home.with_openssh(ssh, Some(config))
+            }
+            None => home,
+        });
     }
     SshHome::from_env()
 }

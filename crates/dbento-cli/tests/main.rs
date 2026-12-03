@@ -31,6 +31,7 @@ mod cli_mysql_safety;
 mod cli_mysql_torture;
 mod cli_pg_torture;
 mod cli_postgres;
+mod cli_proxy;
 mod cli_query;
 mod cli_redis;
 mod cli_run_secret;
