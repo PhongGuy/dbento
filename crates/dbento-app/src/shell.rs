@@ -6091,10 +6091,10 @@ impl Shell {
         }
         let store = Arc::clone(&self.services.store);
         let name = name.to_owned();
-        let moved = cx
+        let applied = cx
             .background_spawn(async move { apply_proxy_follow(&*store, &follow, typed.as_ref()) });
         cx.spawn_in(window, async move |_, cx| {
-            if let Err(e) = moved.await {
+            if let Err(e) = applied.await {
                 let detail = format!("{e}. Store the proxy password again for {name}.");
                 let _ = cx.update(|window, cx| {
                     show_error("Proxy password not saved", detail, window, cx)
