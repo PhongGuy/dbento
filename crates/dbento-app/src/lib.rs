@@ -49,6 +49,7 @@ pub mod password_follow;
 pub mod persist;
 pub mod pick_row;
 pub mod plan_view;
+pub mod proxy_form;
 pub mod query_files;
 pub mod query_tab;
 pub mod recent_tabs;
