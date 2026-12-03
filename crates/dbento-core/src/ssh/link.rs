@@ -57,23 +57,29 @@ impl Report {
     }
 }
 
-/// Where SSH reads from: the home holding `~/.ssh`, Dbento's own known_hosts file and the
-/// ssh-agent socket, if any.
+/// Where SSH reads from: the home holding `~/.ssh`, Dbento's own known_hosts file, the
+/// ssh-agent socket, if any, and the shell a ProxyCommand runs under.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SshEnv {
     home: SshHome,
     known_hosts: PathBuf,
     agent: Option<PathBuf>,
+    /// The shell a ProxyCommand runs under.
+    #[cfg(unix)]
+    shell: PathBuf,
 }
 
 impl SshEnv {
-    /// `home` with Dbento's known_hosts at `known_hosts` and no agent.
+    /// `home` with Dbento's known_hosts at `known_hosts`, no agent, and ProxyCommands run
+    /// under `/bin/sh`.
     pub fn new(home: SshHome, known_hosts: impl Into<PathBuf>) -> SshEnv {
         SshEnv {
             home,
             known_hosts: known_hosts.into(),
             agent: None,
+            #[cfg(unix)]
+            shell: PathBuf::from("/bin/sh"),
         }
     }
 
@@ -85,10 +91,14 @@ impl SshEnv {
         }
     }
 
-    /// The running user's home, `paths.ssh_known_hosts` and `$SSH_AUTH_SOCK` on Unix;
-    /// `None` without a home.
+    /// The running user's home, `paths.ssh_known_hosts`, and on Unix `$SSH_AUTH_SOCK` and
+    /// the user's shell; `None` without a home.
     pub fn from_env(paths: &StatePaths) -> Option<SshEnv> {
-        let env = SshEnv::new(SshHome::from_env()?, paths.ssh_known_hosts.clone());
+        let env = SshEnv {
+            #[cfg(unix)]
+            shell: super::proxy::user_shell(),
+            ..SshEnv::new(SshHome::from_env()?, paths.ssh_known_hosts.clone())
+        };
         #[cfg(unix)]
         if let Some(socket) = std::env::var_os("SSH_AUTH_SOCK").filter(|s| !s.is_empty()) {
             return Some(env.with_agent(socket));
@@ -99,6 +109,12 @@ impl SshEnv {
     /// The home whose `~/.ssh` is read.
     pub fn home(&self) -> &SshHome {
         &self.home
+    }
+
+    /// The shell a ProxyCommand runs under.
+    #[cfg(unix)]
+    pub(crate) fn shell(&self) -> &Path {
+        &self.shell
     }
 
     /// The ssh-agent's socket (on Windows, its pipe), if one is set.
@@ -806,8 +822,8 @@ async fn proxy_exchange(
     checker: Checker,
 ) -> Result<(Result<Handle<Checker>, russh::Error>, Guard), ConnectError> {
     use super::proxy;
-    let (stream, report) = proxy::spawn(&proxy::user_shell(), command, env.home().dir())
-        .map_err(|e| end.unreachable(e))?;
+    let (stream, report) =
+        proxy::spawn(env.shell(), command, env.home().dir()).map_err(|e| end.unreachable(e))?;
     let _ = end.proxy.set(report);
     let guard = stream.guard();
     Ok((client::connect_stream(config, stream, checker).await, guard))
@@ -1185,6 +1201,40 @@ mod tests {
                 );
                 assert!(message.contains("exit status: 3"), "{message}");
                 assert!(message.contains("no route to instance"), "{message}");
+            }
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("a proxy that exits cannot carry a handshake"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_parser_env_uses_bin_sh_and_the_user_env_uses_the_users_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            quiet_env(dir.path()).shell(),
+            Path::new("/bin/sh"),
+            "SshEnv::new"
+        );
+        let Some(env) = SshEnv::from_env(&StatePaths::in_dir(dir.path())) else {
+            panic!("the test runner has a home and a user");
+        };
+        let want = crate::ssh::proxy::shell_from(std::env::var_os("SHELL").as_deref());
+        assert_eq!(env.shell(), want.as_path(), "SshEnv::from_env");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_test_environment_runs_the_proxycommand_under_bin_sh() {
+        let _serial = crate::ssh::proxy::SERIAL.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        // The outer shell expands the bare `$0` to its own name; the inner sh prints it and fails.
+        let cmd = "/bin/sh -c 'echo shell=$1 >&2; exit 3' x $0";
+        let end = proxied(cmd, Duration::from_secs(5));
+        match key_exchange(None, &end, &quiet_env(dir.path()), true).await {
+            Err(ConnectError::SshConnect { message, .. }) => {
+                assert!(message.contains("shell=/bin/sh"), "{message}");
+                assert!(message.contains("exit status: 3"), "{message}");
             }
             Err(other) => panic!("{other:?}"),
             Ok(_) => panic!("a proxy that exits cannot carry a handshake"),
