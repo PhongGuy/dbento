@@ -156,3 +156,75 @@ fn a_query_runs_its_proxycommand_through_the_test_hook_and_exit_stops_it() {
     assert_ne!(out.status.code(), Some(0), "nothing answered the connect");
     gone_within(pid, Duration::from_secs(2), "the proxy outlived dbento");
 }
+
+/// An initialize, its acknowledgement, then a query that hangs in the stalled connect.
+const HANDSHAKE_AND_QUERY: &str = concat!(
+    r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
+    "\n",
+    r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+    "\n",
+    r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"query","arguments":{"connection":"pg","sql":"SELECT 1"}}}"#,
+    "\n"
+);
+
+/// A child killed and reaped on drop.
+struct Reaped(std::process::Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The child's exit status within `limit`, failing past it.
+fn wait_at_most(child: &mut std::process::Child, limit: Duration) -> std::process::ExitStatus {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "dbento mcp did not exit within {limit:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn dbento_mcp_stops_its_proxycommand_on_term_hup_and_int() {
+    use std::io::Write;
+    for (signal, code) in [("TERM", 143), ("HUP", 129), ("INT", 130)] {
+        let Some(st) = Stalled::new(60) else { return };
+        let _kill = KillOnDrop(st.proxy_pid());
+        let mut mcp = Reaped(
+            st.command(&["mcp"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        // Stdin stays open: the client is still there when the signal comes.
+        mcp.0
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(HANDSHAKE_AND_QUERY.as_bytes())
+            .unwrap();
+        let pid = pid_within(&st.proxy_pid(), Duration::from_secs(10))
+            .unwrap_or_else(|| panic!("SIG{signal}: the query never started its ProxyCommand"));
+        assert!(
+            Command::new("kill")
+                .args([format!("-{signal}"), mcp.0.id().to_string()])
+                .status()
+                .unwrap()
+                .success(),
+            "kill delivers SIG{signal}"
+        );
+        let status = wait_at_most(&mut mcp.0, Duration::from_secs(5));
+        assert_eq!(status.code(), Some(code), "SIG{signal}");
+        gone_within(pid, Duration::from_secs(2), "the proxy outlived dbento mcp");
+    }
+}
