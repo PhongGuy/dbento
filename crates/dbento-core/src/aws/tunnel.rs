@@ -1,6 +1,6 @@
-//! An AWS HTTP client whose connections are channels opened through an SSH link: the endpoint's
-//! name goes to the dialler unresolved, TLS is checked against that name, and nothing listens
-//! locally.
+//! An AWS HTTP client whose connections are dialled through an SSH link or a proxy: the
+//! endpoint's name goes to the dialler unresolved, TLS is checked against that name, and nothing
+//! listens locally.
 
 use std::collections::HashMap;
 use std::error::Error as StdError;
@@ -26,8 +26,8 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::pki_types::CertificateDer;
 
 use crate::ConnectError;
+use crate::ssh::Dialer;
 use crate::ssh::stream::{self, DbStream, DialError};
-use crate::ssh::{Dialer, SshLink};
 
 type BoxError = Box<dyn StdError + Send + Sync>;
 
@@ -56,7 +56,7 @@ fn ended_by(route: &[String]) -> String {
     }
 }
 
-/// The SSH server refused one channel while the link stayed up.
+/// The SSH server refused one channel while the link stayed up, or the proxy refused a dial.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub(crate) struct TunnelRefused(pub(crate) ConnectError);
@@ -73,19 +73,46 @@ const POOL_IDLE: Duration = Duration::from_secs(30);
 static NATIVE_ROOTS: LazyLock<Vec<CertificateDer<'static>>> =
     LazyLock::new(|| rustls_native_certs::load_native_certs().certs);
 
-/// API traffic through `link`: each connection is a channel it opens, and once it closes every
-/// request fails as the tunnel going down, naming its route.
-pub(crate) fn tunnelled_client(link: Arc<SshLink>) -> SharedHttpClient {
-    let alive = {
-        let link = Arc::clone(&link);
-        Arc::new(move || !link.is_closed())
-    };
-    let route = link.route().to_vec();
-    let dial: DialFn = Arc::new(move |host, port| {
-        let dialer = Dialer::Ssh(Arc::clone(&link));
+/// API traffic over `dialer` (an SSH link or a proxy); every connection is dialled through it.
+/// Once an SSH link closes every request fails as the tunnel going down, naming its route; a
+/// proxy has no link to lose, so it is always up and its refusals stay typed.
+pub(crate) fn tunnelled_client(dialer: Dialer) -> SharedHttpClient {
+    let link = link_of(&dialer);
+    build(dial_over(dialer), link, Vec::new())
+}
+
+/// [`tunnelled_client`] for tests, with `extra_roots` added to the trusted CAs.
+#[cfg(test)]
+pub(crate) fn dialer_client_with(
+    dialer: Dialer,
+    extra_roots: Vec<CertificateDer<'static>>,
+) -> SharedHttpClient {
+    let link = link_of(&dialer);
+    build(dial_over(dialer), link, extra_roots)
+}
+
+fn dial_over(dialer: Dialer) -> DialFn {
+    Arc::new(move |host, port| {
+        let dialer = dialer.clone();
         Box::pin(async move { stream::dial(&dialer, &host, port).await })
-    });
-    build(dial, Link { alive, route }, Vec::new())
+    })
+}
+
+fn link_of(dialer: &Dialer) -> Link {
+    match dialer {
+        Dialer::Ssh(link) => {
+            let route = link.route().to_vec();
+            let link = Arc::clone(link);
+            Link {
+                alive: Arc::new(move || !link.is_closed()),
+                route,
+            }
+        }
+        Dialer::Direct | Dialer::Proxy(_) => Link {
+            alive: Arc::new(|| true),
+            route: Vec::new(),
+        },
+    }
 }
 
 /// The client for tests: `dial` and `alive` stand in for the link, `extra_roots` adds a test CA.
@@ -341,7 +368,7 @@ struct ConnectTimedOut;
 
 impl fmt::Display for ConnectTimedOut {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("connecting through the SSH link timed out")
+        f.write_str("connecting to the server timed out")
     }
 }
 

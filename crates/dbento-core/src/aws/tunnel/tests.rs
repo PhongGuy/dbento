@@ -244,3 +244,60 @@ fn tunnel_down_names_the_route() {
         "the SSH tunnel closed (the SSH server or a jump host on the route via ops@bastion:22, admin@inner:2222 ended the connection)"
     );
 }
+
+#[tokio::test]
+async fn https_through_a_proxy_sends_the_name_to_the_proxy_and_checks_it_by_tls() {
+    use crate::proxy_route::{Protocol, ProxyRoute};
+    use dbento_testkit::ConnectProxy;
+    let tls = named_tls(&[NAME]);
+    let server = FakeServer::start(Some(&tls), true, None).await;
+    let local = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    let proxy = ConnectProxy::start(None, &[(NAME, local)]).await;
+    let route = ProxyRoute::new(Protocol::Http, "127.0.0.1", proxy.port(), None, None);
+    let http = dialer_client_with(Dialer::Proxy(Arc::new(route)), ca_roots(&tls));
+    let response = send(&http, &format!("https://{NAME}:{}/", server.port))
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let t = proxy.targets();
+    assert!(
+        !t.is_empty() && t.iter().all(|t| *t == format!("{NAME}:{}", server.port)),
+        "{t:?}"
+    );
+    assert_eq!(server.seen()[0].sni.as_deref(), Some(NAME));
+    let other = named_tls(&["someone.else.invalid"]);
+    let wrong = dialer_client_with(
+        Dialer::Proxy(Arc::new(ProxyRoute::new(
+            Protocol::Http,
+            "127.0.0.1",
+            proxy.port(),
+            None,
+            None,
+        ))),
+        ca_roots(&other),
+    );
+    assert!(
+        send(&wrong, &format!("https://{NAME}:{}/", server.port))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a_refusing_proxy_surfaces_its_typed_error() {
+    use crate::proxy_route::{Protocol, ProxyRoute};
+    use dbento_testkit::ConnectProxy;
+    let proxy = ConnectProxy::start(Some(("alice", "pw")), &[]).await;
+    let route = ProxyRoute::new(Protocol::Http, "127.0.0.1", proxy.port(), None, None);
+    let http = dialer_client_with(Dialer::Proxy(Arc::new(route)), Vec::new());
+    let e = send(&http, &format!("https://{NAME}/")).await.unwrap_err();
+    let refused = in_chain::<TunnelRefused>(&e).expect("the refusal rides the chain");
+    assert!(
+        matches!(refused.0, ConnectError::ProxyAuth { .. }),
+        "{refused}"
+    );
+    assert!(
+        in_chain::<TunnelDown>(&e).is_none(),
+        "a proxy is never a link going down"
+    );
+}

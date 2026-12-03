@@ -205,24 +205,24 @@ impl Driver for MongoDriver {
         driver_syntax(uri).map_err(|reason| ConnectError::Open {
             message: format!("connection `{}`: {reason}", conn.name()),
         })?;
-        // A tunnelled client reaches every member, seed or advertised, through a SOCKS5 server
-        // that dials over the SSH link, so member names resolve on the bastion's side.
+        // A routed client reaches every member, seed or advertised, through a SOCKS5 server
+        // that dials over the SSH link or the proxy, so member names resolve on that side.
         let socks = match &params.dialer {
             Dialer::Ssh(_) => Some(SocksEndpoint::start(params.dialer.clone()).await.map_err(
                 |e| ConnectError::SshTunnel {
                     message: format!("cannot open the local SOCKS endpoint for MongoDB: {e}"),
                 },
             )?),
+            Dialer::Proxy(_) => Some(SocksEndpoint::start(params.dialer.clone()).await.map_err(
+                |e| ConnectError::Open {
+                    message: format!("cannot open the local SOCKS endpoint for MongoDB: {e}"),
+                },
+            )?),
             Dialer::Direct => None,
-            Dialer::Proxy(_) => {
-                return Err(ConnectError::Unsupported {
-                    reason: "MongoDB does not connect through a proxy yet".to_owned(),
-                });
-            }
         };
         // A failure reads the endpoint's refusal as it stands then, so the error names the
-        // member the bastion could not reach rather than the driver's selection timeout.
-        let refusal = || socks.as_ref().and_then(SocksEndpoint::last_refusal);
+        // member the route could not reach rather than the driver's selection timeout.
+        let refusal = || socks.as_ref().and_then(Refusal::of);
         let fail = |e| connect_error(conn, refusal(), socks.is_some(), e);
         // Open refused a password and the syntax check just refused text the driver would quote,
         // so neither this text nor an error built from it carries one.
@@ -273,10 +273,7 @@ impl Driver for MongoDriver {
         let (build, enforcement) =
             within(limit, conn.display_target(), async { Ok(handshake.await) })
                 .await
-                .map_err(|timeout| match refusal() {
-                    Some(message) => ConnectError::SshTunnel { message },
-                    None => timeout,
-                })??;
+                .map_err(|timeout| refusal().map_or(timeout, Refusal::into_error))??;
 
         let text = build.get_str("version").ok();
         let version = text
@@ -623,12 +620,37 @@ const UNIX_UNDER_PROXY: &str = "a Unix socket address cannot be reached through 
 /// advertised socket member the connection's own hosts do not name.
 const REFUSED_SOCKET: &str = "a member advertised a local socket the connection does not name";
 
-/// What a failed connect means: the endpoint's recorded SSH refusal when the driver saw only a
-/// selection timeout or a proxy error, a refused socket member when that error names one (worded
-/// for SSH when `proxied`), else `open_error`.
+/// What the SOCKS endpoint recorded of its last refused CONNECT.
+struct Refusal {
+    message: String,
+    route: Option<ConnectError>,
+}
+
+impl Refusal {
+    fn of(ep: &SocksEndpoint) -> Option<Refusal> {
+        Some(Refusal {
+            message: ep.last_refusal()?,
+            route: ep.last_route_error(),
+        })
+    }
+
+    /// A proxy's refusal keeps its type; anything else is the SSH tunnel's, as text.
+    fn into_error(self) -> ConnectError {
+        match self.route {
+            Some(e @ (ConnectError::ProxyConnect { .. } | ConnectError::ProxyAuth { .. })) => e,
+            Some(_) | None => ConnectError::SshTunnel {
+                message: self.message,
+            },
+        }
+    }
+}
+
+/// What a failed connect means: the endpoint's recorded refusal (a proxy's typed error, else
+/// the SSH refusal) when the driver saw only a selection timeout or a proxy error, a refused
+/// socket member when that error names one (worded for SSH when `proxied`), else `open_error`.
 fn connect_error(
     conn: &ConnectionConfig,
-    refusal: Option<String>,
+    refusal: Option<Refusal>,
     proxied: bool,
     e: Error,
 ) -> ConnectError {
@@ -637,8 +659,8 @@ fn connect_error(
         reason = "ErrorKind has too many variants to list; the rest share one arm"
     )]
     match (refusal, &*e.kind) {
-        (Some(message), ErrorKind::ServerSelection { .. } | ErrorKind::ProxyConnect { .. }) => {
-            ConnectError::SshTunnel { message }
+        (Some(refusal), ErrorKind::ServerSelection { .. } | ErrorKind::ProxyConnect { .. }) => {
+            refusal.into_error()
         }
         // The refusal reaches here inside a selection timeout's topology text, or on its own.
         (

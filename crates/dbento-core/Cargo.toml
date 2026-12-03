@@ -210,6 +210,11 @@ name = "mssql_thread"
 path = "tests/mssql_thread.rs"
 
 [[test]]
+name = "aws_env_proxy"
+path = "tests/aws_env_proxy.rs"
+required-features = ["dynamodb"]
+
+[[test]]
 name = "team"
 path = "tests/team/main.rs"
 required-features = ["team"]

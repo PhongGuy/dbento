@@ -298,10 +298,22 @@ async fn a_recorded_ssh_refusal_replaces_a_selection_timeout_and_nothing_else() 
         e.kind
     );
     let refusal = "the SSH server would not open a channel to m9:27017 (resolved on the SSH server): it could not connect there";
-    let tunnelled = connect_error(&mongo_conn(), Some(refusal.to_owned()), true, e.clone());
+    let recorded = |route| Refusal {
+        message: refusal.to_owned(),
+        route,
+    };
+    let tunnelled = connect_error(&mongo_conn(), Some(recorded(None)), true, e.clone());
     assert!(
         matches!(&tunnelled, ConnectError::SshTunnel { message } if message == refusal),
         "{tunnelled:?}"
+    );
+    let auth = ConnectError::ProxyAuth {
+        address: "proxy:3128".to_owned(),
+    };
+    let proxied = connect_error(&mongo_conn(), Some(recorded(Some(auth))), true, e.clone());
+    assert!(
+        matches!(&proxied, ConnectError::ProxyAuth { address } if address == "proxy:3128"),
+        "a proxy's refusal keeps its type: {proxied:?}"
     );
     assert!(matches!(
         connect_error(&mongo_conn(), None, false, e),
@@ -341,7 +353,7 @@ async fn a_recorded_ssh_refusal_replaces_a_proxy_error() {
         e.kind
     );
     let refusal = ep.last_refusal().expect("the endpoint recorded no refusal");
-    let tunnelled = connect_error(&mongo_conn(), Some(refusal.clone()), true, e.clone());
+    let tunnelled = connect_error(&mongo_conn(), Refusal::of(&ep), true, e.clone());
     assert!(
         matches!(&tunnelled, ConnectError::SshTunnel { message } if *message == refusal),
         "{tunnelled:?}"

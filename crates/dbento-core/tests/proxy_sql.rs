@@ -205,3 +205,30 @@ async fn redis_tls_through_the_proxy_names_the_database_host() {
         Some("localhost")
     );
 }
+
+#[tokio::test]
+async fn mongodb_answers_through_the_proxy_and_a_refusal_is_a_proxy_error() {
+    use dbento_testkit::MgUser;
+    let db = dbento_testkit::mongo_db().await;
+    let proxy = ConnectProxy::start(Some(("alice", PROXY_PW)), &[]).await;
+    let table = db.connection_toml("mg", MgUser::Root, &http_proxy_table("mg", proxy.port()));
+    let secret = db.password(MgUser::Root).map(Secret::new);
+    let (_dir, s) = proxied(&table, "mg", secret.clone(), true, &[]).await;
+    let mut s = s.unwrap();
+    let ran = run(&mut s, "db.proxy.find()", Limits::default()).await;
+    assert!(ran[0].is_ok(), "{:?}", ran[0].as_ref().err());
+    assert!(
+        proxy
+            .targets()
+            .iter()
+            .any(|t| t.ends_with(&format!(":{}", db.port()))),
+        "{:?}",
+        proxy.targets()
+    );
+    let (_dir, s) = proxied(&table, "mg", secret, false, &[]).await;
+    assert!(
+        matches!(s, Err(ConnectError::ProxyAuth { .. })),
+        "{:?}",
+        s.err()
+    );
+}

@@ -145,8 +145,8 @@ host's side, while the SRV and TXT records of a `mongodb+srv` uri are resolved o
 
 For DynamoDB, the `endpoint` host is resolved on the SSH host's side and its certificate is
 checked against that name; a plain `http` endpoint must then be the SSH host's own loopback.
-Credentials are still resolved on this machine, and `HTTPS_PROXY` is not applied to a tunnelled
-connection.
+Credentials are still resolved on this machine. `HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY` are
+never used; a connection reaches a proxy only through its `proxy` table.
 
 Refused with `invalid` when the file is read:
 
@@ -315,7 +315,9 @@ and TLS still checks the certificate against the database host, not the proxy. T
 and password are sent to the proxy in clear (SOCKS5 user/password auth, or HTTP Basic), so use a
 proxy you trust on a network you trust. A derived child connection uses its parent's proxy.
 A stored database password is tied to the proxy's type, host and port as well, so one saved
-without a proxy, or for another proxy, is not sent through this one.
+without a proxy, or for another proxy, is not sent through this one. `HTTPS_PROXY`, `HTTP_PROXY`
+and `ALL_PROXY` are never used; a connection reaches a proxy only through its `proxy` table. A
+DynamoDB connection's credentials are still resolved on this machine, directly.
 
 Refused with `invalid` when the file is read:
 
