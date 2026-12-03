@@ -7,7 +7,9 @@ use std::time::Duration;
 use crate::proxy_support::{PROXY_PW, http_proxy_table, ip_of, proxied, socks_proxy_table};
 use crate::support::run;
 use dbento_core::{ConnectError, ExecuteError, Limits, Secret};
-use dbento_testkit::{ConnectProxy, MyFlavor, RdUser};
+#[cfg(feature = "redis")]
+use dbento_testkit::RdUser;
+use dbento_testkit::{ConnectProxy, MyFlavor};
 
 const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
@@ -138,6 +140,7 @@ async fn mysql_queries_through_the_proxy_and_tls_checks_the_database_name() {
     }
 }
 
+#[cfg(feature = "redis")]
 #[tokio::test]
 async fn redis_answers_through_the_proxy() {
     let db = dbento_testkit::redis_db().await;
@@ -153,6 +156,7 @@ async fn redis_answers_through_the_proxy() {
     assert!(!t.is_empty() && t.iter().all(|t| *t == want), "{t:?}");
 }
 
+#[cfg(feature = "redis")]
 #[tokio::test]
 async fn redis_tls_through_the_proxy_names_the_database_host() {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
@@ -206,6 +210,7 @@ async fn redis_tls_through_the_proxy_names_the_database_host() {
     );
 }
 
+#[cfg(feature = "mongodb")]
 #[tokio::test]
 async fn mongodb_answers_through_the_proxy_and_a_refusal_is_a_proxy_error() {
     use dbento_testkit::MgUser;
