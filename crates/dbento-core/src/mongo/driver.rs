@@ -223,7 +223,8 @@ impl Driver for MongoDriver {
         // A failure reads the endpoint's refusal as it stands then, so the error names the
         // member the route could not reach rather than the driver's selection timeout.
         let refusal = || socks.as_ref().and_then(Refusal::of);
-        let fail = |e| connect_error(conn, refusal(), socks.is_some(), e);
+        let route = Route::of(&params.dialer);
+        let fail = |e| connect_error(conn, refusal(), &route, e);
         // Open refused a password and the syntax check just refused text the driver would quote,
         // so neither this text nor an error built from it carries one.
         let mut parse = ClientOptions::parse(uri);
@@ -232,7 +233,7 @@ impl Driver for MongoDriver {
         }
         let mut options = parse.await.map_err(|e| {
             if socks.is_some() && matches!(*e.kind, ErrorKind::DnsResolve { .. }) {
-                srv_error(conn, &e.kind)
+                srv_error(conn, &route, &e.kind)
             } else {
                 fail(e)
             }
@@ -620,6 +621,24 @@ const UNIX_UNDER_PROXY: &str = "a Unix socket address cannot be reached through 
 /// advertised socket member the connection's own hosts do not name.
 const REFUSED_SOCKET: &str = "a member advertised a local socket the connection does not name";
 
+/// How the driver reaches the deployment, which decides how a routed failure is worded.
+enum Route {
+    Direct,
+    Ssh,
+    /// The proxy's `host:port`.
+    Proxy(String),
+}
+
+impl Route {
+    fn of(dialer: &Dialer) -> Route {
+        match dialer {
+            Dialer::Direct => Route::Direct,
+            Dialer::Ssh(_) => Route::Ssh,
+            Dialer::Proxy(p) => Route::Proxy(p.address()),
+        }
+    }
+}
+
 /// What the SOCKS endpoint recorded of its last refused CONNECT.
 struct Refusal {
     message: String,
@@ -647,11 +666,11 @@ impl Refusal {
 
 /// What a failed connect means: the endpoint's recorded refusal (a proxy's typed error, else
 /// the SSH refusal) when the driver saw only a selection timeout or a proxy error, a refused
-/// socket member when that error names one (worded for SSH when `proxied`), else `open_error`.
+/// socket member when that error names one (worded for the route), else `open_error`.
 fn connect_error(
     conn: &ConnectionConfig,
     refusal: Option<Refusal>,
-    proxied: bool,
+    route: &Route,
     e: Error,
 ) -> ConnectError {
     #[allow(
@@ -666,17 +685,27 @@ fn connect_error(
         (
             None,
             ErrorKind::ServerSelection { message, .. } | ErrorKind::ProxyConnect { message, .. },
-        ) if proxied
+        ) if !matches!(route, Route::Direct)
             && (message.contains(UNIX_UNDER_PROXY) || message.contains(REFUSED_SOCKET)) =>
         {
-            ConnectError::SshTunnel {
-                message: "a member of this deployment advertised a local socket, which cannot \
-                          be reached over SSH; the SSH server reaches TCP members only"
-                    .to_owned(),
+            let advertised = "a member of this deployment advertised a local socket, which cannot \
+                              be reached";
+            match route {
+                Route::Proxy(address) => ConnectError::ProxyConnect {
+                    address: address.clone(),
+                    message: format!(
+                        "{advertised} through the proxy; the proxy reaches TCP members only"
+                    ),
+                },
+                Route::Ssh | Route::Direct => ConnectError::SshTunnel {
+                    message: format!(
+                        "{advertised} over SSH; the SSH server reaches TCP members only"
+                    ),
+                },
             }
         }
         (None, ErrorKind::ServerSelection { message, .. })
-            if !proxied && message.contains(REFUSED_SOCKET) =>
+            if matches!(route, Route::Direct) && message.contains(REFUSED_SOCKET) =>
         {
             ConnectError::Open {
                 message: format!(
@@ -690,13 +719,17 @@ fn connect_error(
     }
 }
 
-/// A tunnelled SRV or TXT lookup that failed: it ran on this machine, so a name only the
-/// bastion's DNS knows fails here, and the error says so.
-fn srv_error(conn: &ConnectionConfig, kind: &ErrorKind) -> ConnectError {
+/// A routed SRV or TXT lookup that failed: it ran on this machine, so a name only the SSH
+/// server's or the proxy's DNS knows fails here, and the error says where it was looked up.
+fn srv_error(conn: &ConnectionConfig, route: &Route, kind: &ErrorKind) -> ConnectError {
+    let not_there = match route {
+        Route::Proxy(_) => "not at the proxy",
+        Route::Ssh | Route::Direct => "not on the SSH server",
+    };
     ConnectError::Open {
         message: format!(
             "{}: the SRV and TXT records of a mongodb+srv uri are resolved on this machine, \
-             not on the SSH server; list the hosts in a mongodb:// uri instead ({kind})",
+             {not_there}; list the hosts in a mongodb:// uri instead ({kind})",
             conn.display_target()
         ),
     }

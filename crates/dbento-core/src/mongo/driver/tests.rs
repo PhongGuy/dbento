@@ -302,21 +302,22 @@ async fn a_recorded_ssh_refusal_replaces_a_selection_timeout_and_nothing_else() 
         message: refusal.to_owned(),
         route,
     };
-    let tunnelled = connect_error(&mongo_conn(), Some(recorded(None)), true, e.clone());
+    let tunnelled = connect_error(&mongo_conn(), Some(recorded(None)), &Route::Ssh, e.clone());
     assert!(
         matches!(&tunnelled, ConnectError::SshTunnel { message } if message == refusal),
         "{tunnelled:?}"
     );
+    let proxy = Route::Proxy("proxy:3128".to_owned());
     let auth = ConnectError::ProxyAuth {
         address: "proxy:3128".to_owned(),
     };
-    let proxied = connect_error(&mongo_conn(), Some(recorded(Some(auth))), true, e.clone());
+    let proxied = connect_error(&mongo_conn(), Some(recorded(Some(auth))), &proxy, e.clone());
     assert!(
         matches!(&proxied, ConnectError::ProxyAuth { address } if address == "proxy:3128"),
         "a proxy's refusal keeps its type: {proxied:?}"
     );
     assert!(matches!(
-        connect_error(&mongo_conn(), None, false, e),
+        connect_error(&mongo_conn(), None, &Route::Direct, e),
         ConnectError::Open { .. }
     ));
 }
@@ -353,13 +354,13 @@ async fn a_recorded_ssh_refusal_replaces_a_proxy_error() {
         e.kind
     );
     let refusal = ep.last_refusal().expect("the endpoint recorded no refusal");
-    let tunnelled = connect_error(&mongo_conn(), Refusal::of(&ep), true, e.clone());
+    let tunnelled = connect_error(&mongo_conn(), Refusal::of(&ep), &Route::Ssh, e.clone());
     assert!(
         matches!(&tunnelled, ConnectError::SshTunnel { message } if *message == refusal),
         "{tunnelled:?}"
     );
     assert!(matches!(
-        connect_error(&mongo_conn(), None, true, e),
+        connect_error(&mongo_conn(), None, &Route::Ssh, e),
         ConnectError::Open { .. }
     ));
 }
@@ -410,6 +411,36 @@ async fn a_direct_srv_lookup_that_fails_keeps_the_plain_open_error() {
         message.starts_with(&format!("{}: ", conn.display_target()))
             && message.contains("DNS resolution")
             && !message.contains("SSH server"),
+        "{message}"
+    );
+}
+
+// Through a proxy the SRV lookup still runs here, and the error says so without naming SSH.
+#[tokio::test]
+async fn a_proxied_srv_lookup_that_fails_says_it_was_not_resolved_at_the_proxy() {
+    let text = "dbento = 1\n[connections.c]\nengine = \"mongodb\"\nuri = \"mongodb+srv://gone.example.test/app\"\n[connections.c.proxy]\ntype = \"http\"\nhost = \"127.0.0.1\"\nport = 1\n";
+    let ws = crate::workspace::Workspace::from_text(
+        std::path::PathBuf::from("/ws"),
+        Path::new("/ws/dbento.toml"),
+        text,
+    )
+    .unwrap();
+    let conn = ws.declared("c").unwrap();
+    let opts = crate::session::SessionOptions {
+        mongo_dns: Some(nxdomain_server().await),
+        ..Default::default()
+    };
+    let err = crate::session::connect(&ws, conn, None, opts)
+        .await
+        .err()
+        .expect("an unresolvable SRV name connected");
+    let ConnectError::Open { message } = &err else {
+        panic!("{err:?}");
+    };
+    assert!(
+        message.contains("resolved on this machine, not at the proxy")
+            && message.contains("mongodb://")
+            && !message.contains("SSH"),
         "{message}"
     );
 }
