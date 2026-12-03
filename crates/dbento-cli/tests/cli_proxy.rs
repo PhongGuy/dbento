@@ -204,7 +204,7 @@ fn wait_at_most(child: &mut std::process::Child, limit: Duration) -> std::proces
         }
         assert!(
             Instant::now() < deadline,
-            "dbento mcp did not exit within {limit:?}"
+            "dbento did not exit within {limit:?}"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -244,5 +244,59 @@ fn dbento_mcp_stops_its_proxycommand_on_term_hup_and_int() {
         let status = wait_at_most(&mut mcp.0, Duration::from_secs(5));
         assert_eq!(status.code(), Some(code), "SIG{signal}");
         gone_within(pid, Duration::from_secs(2), "the proxy outlived dbento mcp");
+    }
+}
+
+/// `dbento <args>` through the stalled tunnel: once its ProxyCommand runs, SIG`signal` must
+/// end dbento with `code` and take the ProxyCommand with it. `setup` adds files first.
+fn a_signal_stops_the_proxy(args: &[&str], setup: impl Fn(&Stalled), signal: &str, code: i32) {
+    let Some(st) = Stalled::new(60) else { return };
+    setup(&st);
+    let _kill = KillOnDrop(st.proxy_pid());
+    let mut dbento = Reaped(
+        st.command(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = pid_within(&st.proxy_pid(), Duration::from_secs(10))
+        .unwrap_or_else(|| panic!("{args:?}: the ProxyCommand never ran"));
+    assert!(
+        Command::new("kill")
+            .args([format!("-{signal}"), dbento.0.id().to_string()])
+            .status()
+            .unwrap()
+            .success(),
+        "kill delivers SIG{signal}"
+    );
+    let status = wait_at_most(&mut dbento.0, Duration::from_secs(5));
+    assert_eq!(status.code(), Some(code), "{args:?} on SIG{signal}");
+    gone_within(pid, Duration::from_secs(2), "the proxy outlived dbento");
+}
+
+#[test]
+fn query_stops_its_proxycommand_on_term_and_hup() {
+    for (signal, code) in [("TERM", 143), ("HUP", 129)] {
+        a_signal_stops_the_proxy(&["query", "pg", "SELECT 1"], |_| {}, signal, code);
+    }
+}
+
+#[test]
+fn run_stops_its_proxycommand_on_term_and_hup() {
+    let saved = |st: &Stalled| {
+        std::fs::create_dir_all(st.ws.path().join("queries/pg")).unwrap();
+        std::fs::write(st.ws.path().join("queries/pg/one.sql"), "SELECT 1;\n").unwrap();
+    };
+    for (signal, code) in [("TERM", 143), ("HUP", 129)] {
+        a_signal_stops_the_proxy(&["run", "queries/pg/one.sql"], saved, signal, code);
+    }
+}
+
+#[test]
+fn ssh_trust_stops_its_proxycommand_on_term_and_hup() {
+    for (signal, code) in [("TERM", 143), ("HUP", 129)] {
+        a_signal_stops_the_proxy(&["ssh", "trust", "pg"], |_| {}, signal, code);
     }
 }

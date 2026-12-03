@@ -1,4 +1,6 @@
 //! Ctrl-C handling: the first press cancels the running statement, a later one exits.
+//! On Unix, SIGTERM and SIGHUP stop live ProxyCommands and exit at once with 128 plus the
+//! signal number.
 
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -31,8 +33,9 @@ pub(crate) struct Interrupt {
 }
 
 impl Interrupt {
-    /// Takes over Ctrl-C for the rest of the process. The handler is registered before this
-    /// returns, so no early press reaches the default handler, which would kill the process.
+    /// Takes over Ctrl-C, and on Unix SIGTERM and SIGHUP, for the rest of the process. The
+    /// handlers are registered before this returns, so no early signal reaches the default
+    /// handler, which would kill the process and leave its ProxyCommands running.
     /// It listens on its own thread and runtime, so a blocked write cannot delay an exit.
     /// Install it before connecting, then [`Interrupt::arm`] it with the session's handle.
     pub(crate) fn install() -> io::Result<Interrupt> {
@@ -52,18 +55,40 @@ impl Interrupt {
                 };
                 let _entered = runtime.enter();
                 #[cfg(unix)]
-                let signal =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt());
+                let signals = (|| {
+                    use tokio::signal::unix::{SignalKind, signal};
+                    Ok::<_, io::Error>((
+                        signal(SignalKind::interrupt())?,
+                        signal(SignalKind::terminate())?,
+                        signal(SignalKind::hangup())?,
+                    ))
+                })();
                 #[cfg(windows)]
-                let signal = tokio::signal::windows::ctrl_c();
-                let mut signal = match signal {
-                    Ok(signal) => signal,
+                let signals = tokio::signal::windows::ctrl_c();
+                let mut signals = match signals {
+                    Ok(signals) => signals,
                     Err(e) => return drop(registered.send(Err(e))),
                 };
                 let _ = registered.send(Ok(()));
                 runtime.block_on(async move {
                     let mut before = 0u32;
-                    while signal.recv().await.is_some() {
+                    loop {
+                        // TERM and HUP end the process from here; stderr may already be gone
+                        // after a hangup, so nothing is printed on that path.
+                        #[cfg(unix)]
+                        {
+                            let (int, term, hup) = &mut signals;
+                            tokio::select! {
+                                Some(()) = int.recv() => {}
+                                Some(()) = term.recv() => stop_and_exit(crate::Exit::Terminated),
+                                Some(()) = hup.recv() => stop_and_exit(crate::Exit::Hangup),
+                                else => break,
+                            }
+                        }
+                        #[cfg(windows)]
+                        if signals.recv().await.is_none() {
+                            break;
+                        }
                         match press(before) {
                             Press::Cancel => {
                                 tx.send_replace(true);
@@ -109,6 +134,29 @@ impl Interrupt {
             std::future::pending::<()>().await;
         }
     }
+}
+
+/// The exit code a TERM or HUP asked for, 0 until one arrives.
+#[cfg(unix)]
+static SIGNALLED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The code a TERM or HUP asked for. Stopping the proxies can fail the command on the main
+/// thread first, so `main` returns this code instead of its own when it is set.
+#[cfg(unix)]
+pub(crate) fn signalled() -> Option<u8> {
+    match SIGNALLED.load(std::sync::atomic::Ordering::SeqCst) {
+        0 => None,
+        code => Some(code),
+    }
+}
+
+/// Stops live ProxyCommands, then exits as a shell reports death by that signal. The code is
+/// recorded first, so whichever thread ends the process reports it.
+#[cfg(unix)]
+fn stop_and_exit(code: crate::Exit) -> ! {
+    SIGNALLED.store(code as u8, std::sync::atomic::Ordering::SeqCst);
+    dbento_core::stop_proxies();
+    std::process::exit(i32::from(code as u8))
 }
 
 /// A poisoned lock still holds a usable handle; a press must never panic over it.
