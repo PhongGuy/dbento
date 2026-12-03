@@ -212,3 +212,17 @@ fn a_proxycommand_is_refused_on_windows() {
         "{e:?}"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn a_proxycommand_with_a_percent_token_is_refused_as_proxycommand_on_windows() {
+    let config = "Host pxy\n  IdentityFile ~/.ssh/k%C\n  ProxyCommand nc %h %x\n";
+    let Some((_dir, home, _)) = fixture(config) else {
+        return;
+    };
+    let e = resolve_ssh(&conn("host = \"pxy\"\n"), Path::new("/w"), &home).unwrap_err();
+    assert!(
+        matches!(&e, SshResolveError::Unsupported { construct, .. } if *construct == "ProxyCommand"),
+        "{e:?}"
+    );
+}

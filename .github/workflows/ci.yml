@@ -80,6 +80,8 @@ jobs:
         run: rm -rf target/duckdb-sources
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -Dwarnings
+      - name: ProxyCommand process-group tests
+        run: cargo test --locked -p dbento-core --no-default-features --lib -- 'ssh::proxy::'
 
   each-feature:
     runs-on: ubuntu-26.04

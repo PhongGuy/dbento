@@ -377,3 +377,95 @@ async fn a_link_dropped_during_a_key_exchange_still_stops_its_proxy() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
+
+/// pxy behind a stand-in for a ProxyCommand that is slow to start, like an SSM session;
+/// `{TIMEOUT}` is a whole `ConnectTimeout` line, or empty for OpenSSH's default.
+const SLOW: &str = "Host pxy\n  HostName 127.0.0.1\n  Port {DEAD}\n  User tunnel\n{TIMEOUT}  ProxyCommand /bin/sh {HOME}/slow.sh %h {PORT}\n";
+
+/// Writes the stand-in that records its pid, sleeps `delay` seconds and then becomes the
+/// bridge; returns its pid file.
+fn slow_start(p: &Proxied, delay: u32) -> std::path::PathBuf {
+    let pid = p.home.path().join("slow.pid");
+    let script = format!(
+        "echo $$ > '{}'\nsleep {delay}\nexec {BRIDGE} \"$1\" \"$2\"\n",
+        pid.display()
+    );
+    std::fs::write(p.home.path().join("slow.sh"), script).unwrap();
+    pid
+}
+
+#[tokio::test]
+async fn a_proxycommand_slower_than_nothing_but_inside_the_timeout_connects() {
+    let config = SLOW.replace("{TIMEOUT}", "  ConnectTimeout 6\n");
+    let Some(p) = proxied(DIRECT_SSH, &config, false).await else {
+        return;
+    };
+    p.trust(&[p.bastion_line()]);
+    slow_start(&p, 2);
+    let start = Instant::now();
+    let mut s = p.session(None).await.unwrap();
+    let took = start.elapsed();
+    eprintln!("slow start: delay 2 s, ConnectTimeout 6 s, connected after {took:?}");
+    assert_eq!(scalar(&mut s, "SELECT 1").await, "1", "the session runs");
+    assert!(
+        took >= Duration::from_secs(2),
+        "the delay was waited out: {took:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_proxycommand_slower_than_the_timeout_fails_naming_it_and_is_stopped() {
+    let config = SLOW.replace("{TIMEOUT}", "  ConnectTimeout 2\n");
+    let Some(p) = proxied(DIRECT_SSH, &config, false).await else {
+        return;
+    };
+    p.trust(&[p.bastion_line()]);
+    let pid_file = slow_start(&p, 8);
+    let start = Instant::now();
+    let got = p.session(None).await;
+    let took = start.elapsed();
+    eprintln!("slow start: delay 8 s, ConnectTimeout 2 s, failed after {took:?}");
+    match got {
+        Err(ConnectError::SshConnect { message, .. }) => {
+            assert!(message.contains("no answer within 2 s"), "{message}");
+        }
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => panic!("a proxy past its timeout cannot connect"),
+    }
+    assert!(
+        took < Duration::from_secs(4),
+        "cut off near the timeout: {took:?}"
+    );
+    let pid: u32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while alive(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "the stand-in outlived the failed connect"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_slow_proxycommand_under_the_default_timeout_connects() {
+    let config = SLOW.replace("{TIMEOUT}", "");
+    let Some(p) = proxied(DIRECT_SSH, &config, false).await else {
+        return;
+    };
+    p.trust(&[p.bastion_line()]);
+    slow_start(&p, 5);
+    let start = Instant::now();
+    let mut s = p.session(None).await.unwrap();
+    let took = start.elapsed();
+    eprintln!("slow start: delay 5 s, default ConnectTimeout (15 s), connected after {took:?}");
+    assert_eq!(scalar(&mut s, "SELECT 1").await, "1", "the session runs");
+    assert!(
+        took >= Duration::from_secs(5),
+        "the delay was waited out: {took:?}"
+    );
+}

@@ -157,6 +157,24 @@ fn a_query_runs_its_proxycommand_through_the_test_hook_and_exit_stops_it() {
     gone_within(pid, Duration::from_secs(2), "the proxy outlived dbento");
 }
 
+#[test]
+fn the_test_home_runs_its_proxycommand_under_bin_sh_whatever_shell_says() {
+    let Some(st) = Stalled::new(2) else { return };
+    let _kill = KillOnDrop(st.proxy_pid());
+    // A login shell that cannot start: only /bin/sh can have run the command.
+    let out = st
+        .command(&["query", "pg", "SELECT 1"])
+        .env("SHELL", "/nonexistent/shell")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        pid_within(&st.proxy_pid(), Duration::ZERO).is_some(),
+        "the ProxyCommand never ran: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// An initialize, its acknowledgement, then a query that hangs in the stalled connect.
 const HANDSHAKE_AND_QUERY: &str = concat!(
     r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
