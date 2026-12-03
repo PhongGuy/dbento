@@ -5,7 +5,7 @@ use dbento_app::app::{AppPaths, Services};
 use dbento_app::explorer::connection_id;
 use dbento_app::launch::Target;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, TestAppContext};
+use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, ScrollDelta, TestAppContext};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -1151,4 +1151,33 @@ pub fn active_binding(
         let path = |p: Option<&Path>| p.map(Path::to_path_buf);
         Some((path(t.outside_file()), path(t.file()), t.title(), t.sql(cx)))
     })
+}
+/// Scrolls the connection dialog's body until `id` is visible: gpui-kit's `click` asserts its
+/// target is visible, and the body clips rows under its fold.
+pub fn into_view(cx: &mut TestAppContext, win: AnyWindowHandle, id: &'static str) {
+    for _ in 0..40 {
+        let (seen, above) = cx
+            .update_window(win, |_, w, cx| {
+                w.render_frame(cx);
+                let el = w
+                    .try_find(id)
+                    .unwrap_or_else(|| panic!("no {id} in the window"));
+                let Some(body) = w.try_find("conn-body") else {
+                    return (el.visible(), false);
+                };
+                (el.visible(), el.bounds().origin.y < body.bounds().origin.y)
+            })
+            .unwrap();
+        if seen {
+            return;
+        }
+        // Negative scrolls the content up, bringing lower rows in, as connection_ssh.rs does.
+        let dy = if above { px(120.) } else { px(-120.) };
+        cx.update_window(win, |_, w, cx| {
+            w.scroll("conn-body", ScrollDelta::Pixels(point(px(0.), dy)), cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+    panic!("{id} never scrolled into view");
 }
