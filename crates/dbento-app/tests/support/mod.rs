@@ -1152,6 +1152,7 @@ pub fn active_binding(
         Some((path(t.outside_file()), path(t.file()), t.title(), t.sql(cx)))
     })
 }
+
 /// Scrolls the connection dialog's body until `id` is visible: gpui-kit's `click` asserts its
 /// target is visible, and the body clips rows under its fold.
 pub fn into_view(cx: &mut TestAppContext, win: AnyWindowHandle, id: &'static str) {

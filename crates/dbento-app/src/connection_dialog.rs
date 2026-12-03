@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use dbento_core::{
     AuthLevel, Color, ConnectionSpec, Databases, Engine, FieldKind, FolderPath, FormField,
-    ProxyKind, Secret, SecretSource, TlsMode, secret_env_var, valid_database_name,
+    ProxyKind, Secret, SecretSource, TlsMode, proxy_engine, secret_env_var, valid_database_name,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -25,7 +25,10 @@ use gpui_kit::{
 
 use crate::confirm::{self, ChoiceStyle, with_keys};
 use crate::keymap::{SaveConnection, chip_keys, keys_for};
-use crate::proxy_form::{ProxyField, ProxyTyped, proxy_shown, proxy_spec};
+use crate::proxy_form::{
+    PROXY_NOTE, PROXY_PASSWORD_AGAIN, PROXY_USER_NEEDED, ProxyField, ProxyTyped, password_again,
+    proxy_shown, proxy_spec,
+};
 use crate::sidebar::{color_name, engine_icon, tag_color};
 use crate::ssh_form::{
     SSH_PLAINTEXT_NOTE, SshAuthChoice, SshField, SshTyped, identity_warning, shows_passphrase,
@@ -1380,6 +1383,11 @@ impl ConnectionForm {
         // Every engine carries the table; the loader refuses it where no proxy applies.
         spec.proxy = proxy_spec(self.loaded.proxy.as_ref(), &self.proxy_typed(cx))
             .map_err(|(f, says)| at(proxy_field(f))(says))?;
+        // A proxy password is keyed by the proxy login, so without a user it has nowhere to go.
+        let no_user = spec.proxy.as_ref().is_some_and(|p| p.user.is_none());
+        if no_user && self.proxy_password(cx).is_some() {
+            return Err(at(Field::ProxyUser)(PROXY_USER_NEEDED.to_owned()));
+        }
         if self.read_only != shown.read_only {
             spec.read_only = Some(self.read_only);
         }
@@ -2361,6 +2369,53 @@ impl ConnectionForm {
         rows
     }
 
+    // The proxy tick and, once ticked, its kind, server, login and password rows with the note
+    // that the proxy resolves the database host. A changed login asks for its password again.
+    fn proxy_rows(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let tick = Checkbox::new("conn-proxy")
+            .small()
+            .label("Connect through a proxy")
+            .checked(self.proxy_on)
+            .on_click(cx.listener(|this, checked: &bool, _, cx| this.set_proxy_on(*checked, cx)));
+        let mut rows = vec![Self::row("", tick, cx)];
+        if !self.proxy_on {
+            return rows;
+        }
+        let kind = ui::segmented(
+            "conn-proxy-type",
+            &["SOCKS5", "HTTP"],
+            usize::from(self.proxy_kind == ProxyKind::HttpConnect),
+            cx.listener(|this, ix: &usize, _, cx| {
+                let kind = [ProxyKind::Socks5, ProxyKind::HttpConnect][*ix];
+                this.set_proxy_kind(kind, cx);
+            }),
+            window,
+            cx,
+        );
+        rows.push(Self::row("Type", h_flex().child(kind), cx));
+        let (host, port) = (
+            ("conn-proxy-host", Field::ProxyHost),
+            ("conn-proxy-port", Field::ProxyPort),
+        );
+        rows.push(self.host_port_row("Proxy host", host, port, cx));
+        rows.extend(self.error_line(Some(ErrorAt::Field(Field::ProxyHost)), cx));
+        rows.extend(self.error_line(Some(ErrorAt::Field(Field::ProxyPort)), cx));
+        rows.push(self.text_row("Proxy user", "conn-proxy-user", Field::ProxyUser, cx));
+        rows.extend(self.error_line(Some(ErrorAt::Field(Field::ProxyUser)), cx));
+        let field = Field::ProxyPassword;
+        rows.push(self.text_row("Proxy password", "conn-proxy-password", field, cx));
+        let now = proxy_spec(self.loaded.proxy.as_ref(), &self.proxy_typed(cx))
+            .ok()
+            .flatten();
+        let typed = self.proxy_password(cx).is_some();
+        if password_again(self.loaded.proxy.as_ref(), now.as_ref(), typed) {
+            let id = "conn-proxy-password-note".into();
+            rows.push(Self::help_line(id, PROXY_PASSWORD_AGAIN, cx));
+        }
+        rows.push(Self::help_line("conn-proxy-note".into(), PROXY_NOTE, cx));
+        rows
+    }
+
     fn swatches(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let ring = cx.theme().foreground;
         let hollow = cx.theme().muted_foreground;
@@ -2494,6 +2549,16 @@ impl Render for ConnectionForm {
             if let Some(options) = sections.iter().position(|(t, _)| *t == "Options") {
                 let ssh = sections.remove(sections.len() - 1);
                 sections.insert(options, ssh);
+            }
+        }
+        // Proxy follows SSH, also before Options; a ticked proxy stays shown on an engine
+        // without one so the loader's refusal can be read and the tick turned off.
+        if proxy_engine(self.engine) || self.proxy_on {
+            let rows = self.proxy_rows(window, cx);
+            join(&mut sections, "Proxy", rows);
+            if let Some(options) = sections.iter().position(|(t, _)| *t == "Options") {
+                let proxy = sections.remove(sections.len() - 1);
+                sections.insert(options, proxy);
             }
         }
         let read_only = Checkbox::new("conn-read-only")
