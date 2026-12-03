@@ -1,7 +1,7 @@
 //! Writing a connection's `[connections.<name>.proxy]` table through `plan_edit`.
 use crate::edit::ws;
 use dbento_core::{
-    ConnectionSpec, Edit, EditError, ProxyKind, ProxySpec, SshSpec, Workspace, plan_edit,
+    Color, ConnectionSpec, Edit, EditError, ProxyKind, ProxySpec, SshSpec, Workspace, plan_edit,
 };
 
 const BASE: &str = "dbento = 1\n[connections.a]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\n\n[connections.b]\nengine = \"sqlite\"\npath = \"b.db\"\n";
@@ -132,4 +132,19 @@ fn an_inline_proxy_table_is_refused_only_when_the_edit_changes_it() {
             entry: "a.proxy".into()
         })
     );
+}
+
+#[test]
+fn a_color_edit_keeps_the_proxy_table_byte_for_byte() {
+    let (_d, w) = ws(WITH_PROXY);
+    let mut s = w.connection_spec("a").unwrap();
+    s.color = Some(Color::Red);
+    let out = put(&w, Some("a"), "a", s).unwrap();
+    let block = |t: &str| {
+        let start = t.find("[connections.a.proxy]").unwrap();
+        let end = t.find("[connections.b]").unwrap();
+        t[start..end].to_owned()
+    };
+    assert_eq!(block(&out), block(WITH_PROXY));
+    assert!(out.contains("color = \"red\""), "{out}");
 }

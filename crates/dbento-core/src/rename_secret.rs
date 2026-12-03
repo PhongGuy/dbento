@@ -4,8 +4,8 @@
 //! only when the two point at the same login and the pairing is unambiguous.
 
 use crate::{
-    ConnectionConfig, Engine, SecretError, SecretKey, SecretSource, SecretStore, SshHome,
-    Workspace, resolve_ssh,
+    ConnectionConfig, Engine, Secret, SecretError, SecretKey, SecretSource, SecretStore, SshHome,
+    Workspace, move_secret, resolve_ssh,
 };
 
 /// How closely a renamed connection matches the one it replaced.
@@ -144,17 +144,63 @@ pub fn proxy_password_move(
     new: &Workspace,
     to: &str,
 ) -> Option<(SecretKey, SecretKey)> {
-    if from == to {
-        return None;
+    proxy_follow(old, from, new, to).moved
+}
+
+/// What a saved edit does to a connection's proxy password entry.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProxyFollow {
+    /// (from, to) when the connection was renamed and the proxy login is unchanged.
+    pub moved: Option<(SecretKey, SecretKey)>,
+    /// Old entries no longer reachable: the login changed, or the proxy or its user went.
+    /// Never holds `to`.
+    pub drops: Vec<SecretKey>,
+    /// Where a typed proxy password goes; None without a proxy user after the edit.
+    pub to: Option<SecretKey>,
+}
+
+/// How the proxy password entry of `from` in `old` follows the edit that saved it as `to` in
+/// `new`: kept under one login, moved on a rename, dropped once its login is gone.
+pub fn proxy_follow(old: &Workspace, from: &str, new: &Workspace, to: &str) -> ProxyFollow {
+    let was = old.proxy_password_target(from);
+    let now = new.proxy_password_target(to);
+    let same_login = match (declared(old, from), declared(new, to)) {
+        (Some(a), Some(b)) => proxy_login(a).is_some_and(|l| proxy_login(b) == Some(l)),
+        _ => false,
+    };
+    let mut follow = ProxyFollow {
+        to: now.clone(),
+        ..ProxyFollow::default()
+    };
+    match (was, now) {
+        (Some(was), Some(now)) if was == now => {}
+        (Some(was), Some(now)) if same_login => follow.moved = Some((was, now)),
+        (Some(was), _) => follow.drops.push(was),
+        (None, _) => {}
     }
-    let was = proxy_login(declared(old, from)?)?;
-    let now = proxy_login(declared(new, to)?)?;
-    (was == now).then(|| {
-        (
-            SecretKey::proxy_password(old.dir(), from, was),
-            SecretKey::proxy_password(new.dir(), to, now),
-        )
-    })
+    follow
+}
+
+/// Stores `typed` at `to` (or moves `moved`), then deletes the stale entries; a set always
+/// precedes any delete, so a failed write leaves the old entry in place.
+pub fn apply_proxy_follow(
+    store: &dyn SecretStore,
+    f: &ProxyFollow,
+    typed: Option<&Secret>,
+) -> Result<(), SecretError> {
+    if let (Some(secret), Some(to)) = (typed, &f.to) {
+        store.set(to, secret)?;
+        if let Some((from, _)) = &f.moved {
+            store.delete(from)?;
+        }
+    } else if let Some((from, to)) = &f.moved {
+        move_secret(store, from, to)?;
+    }
+    for stale in &f.drops {
+        store.delete(stale)?;
+    }
+    Ok(())
 }
 
 /// The login a proxy password is pinned to; None without a proxy or its user.
