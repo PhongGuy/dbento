@@ -35,18 +35,11 @@ type Report = super::proxy::ProxyReport;
 #[cfg(not(unix))]
 enum Report {}
 
-/// Stops a proxy whose dial was abandoned; never built off Unix.
+/// Stops a ProxyCommand when dropped; never built off Unix.
 #[cfg(unix)]
-type Guard = super::proxy::DialGuard;
+type Guard = super::proxy::ProxyGuard;
 #[cfg(not(unix))]
 enum Guard {}
-
-#[cfg(not(unix))]
-impl Guard {
-    fn disarm(self) {
-        match self {}
-    }
-}
 
 #[cfg(not(unix))]
 impl Report {
@@ -167,6 +160,9 @@ pub(crate) struct SshLink {
     route: Vec<String>,
     /// Set once a channel open stalls: the sessions on it keep it, but none join it.
     retired: AtomicBool,
+    /// Stops the route's ProxyCommand once the link is gone, even if russh still holds its
+    /// stream; dropped after the disconnects are sent, so a clean close ends it on EOF.
+    _proxy: Option<Guard>,
 }
 
 impl SshLink {
@@ -199,8 +195,12 @@ impl SshLink {
             budget: Some(&budget),
         };
         let prev = link.hops.last().zip(via.last().map(String::as_str));
-        let handle = within_budget(&end, &budget, handshake(prev, &end, &login, env, conn)).await?;
+        let (handle, proxy) =
+            within_budget(&end, &budget, handshake(prev, &end, &login, env, conn)).await?;
         link.target = Some(handle);
+        if proxy.is_some() {
+            link._proxy = proxy;
+        }
         link.route = via;
         Ok(link)
     }
@@ -222,6 +222,7 @@ impl SshLink {
             channel_timeout: resolved.connect_timeout,
             route: Vec::new(),
             retired: AtomicBool::new(false),
+            _proxy: None,
         };
         let mut via: Vec<String> = Vec::new();
         let total = resolved.jumps.len();
@@ -242,9 +243,12 @@ impl SshLink {
             login.prompter = prompter;
             login.budget = Some(&budget);
             let prev = link.hops.last().zip(via.last().map(String::as_str));
-            let handle =
+            let (handle, proxy) =
                 within_budget(&end, &budget, handshake(prev, &end, &login, env, conn)).await?;
             link.hops.push(handle);
+            if proxy.is_some() {
+                link._proxy = proxy;
+            }
             via.push(hop.login());
         }
         Ok((link, via))
@@ -287,6 +291,15 @@ impl SshLink {
                 };
                 Err(refused(format!("no answer within {secs} s; {suspect}")))
             }
+        }
+    }
+
+    /// Asks the target's server session to re-exchange keys at the next opportunity; false
+    /// without a target or when the session has gone.
+    pub(crate) async fn rekey_soon(&self) -> bool {
+        match &self.target {
+            Some(handle) => handle.rekey_soon().await.is_ok(),
+            None => false,
         }
     }
 
@@ -455,7 +468,8 @@ pub async fn probe_host_key(
         let (link, via) = SshLink::open_hops(conn, &resolved, env, secrets, None).await?;
         let end = Endpoint::target(&resolved, &via);
         let prev = link.hops.last().zip(via.last().map(String::as_str));
-        let (handle, _permit) = within_budget(
+        // The proxy guard outlives the disconnect, so the command can end on EOF first.
+        let (handle, _permit, _guard) = within_budget(
             &end,
             &Budget::default(),
             key_exchange(prev, &end, env, false),
@@ -671,21 +685,23 @@ fn same_family(a: &Algorithm, b: &Algorithm) -> bool {
     ) || matches!((a, b), (Algorithm::Ecdsa { curve: x }, Algorithm::Ecdsa { curve: y }) if x == y)
 }
 
-/// The key exchange, then sign-in while the handshake slot is still held.
+/// The key exchange, then sign-in while the handshake slot is still held; returns the
+/// guard of the ProxyCommand dialled for it, if any.
 async fn handshake(
     prev: Option<(&Handle<Checker>, &str)>,
     end: &Endpoint<'_>,
     login: &auth::Login<'_>,
     env: &SshEnv,
     conn: &ConnectionConfig,
-) -> Result<Handle<Checker>, ConnectError> {
-    let (mut handle, _permit) = key_exchange(prev, end, env, true).await?;
+) -> Result<(Handle<Checker>, Option<Guard>), ConnectError> {
+    let (mut handle, _permit, guard) = key_exchange(prev, end, env, true).await?;
     auth::authenticate(&mut handle, login, env, conn).await?;
-    Ok(handle)
+    Ok((handle, guard))
 }
 
 /// The connect and the SSH key exchange under the host-key gate, returning the handshake
-/// slot for sign-in to keep; a refused key fails as its host-key error. The first server is
+/// slot for sign-in to keep and the guard of a ProxyCommand it started, which stops that
+/// command when dropped; a refused key fails as its host-key error. The first server is
 /// dialled over TCP, or through its ProxyCommand when it has one, each later one through a
 /// channel `prev`, the jump host before it, opens.
 /// With `advertise`, host certificates are asked for when an `@cert-authority` line names the
@@ -695,7 +711,7 @@ async fn key_exchange(
     end: &Endpoint<'_>,
     env: &SshEnv,
     advertise: bool,
-) -> Result<(Handle<Checker>, Option<OwnedSemaphorePermit>), ConnectError> {
+) -> Result<(Handle<Checker>, Option<OwnedSemaphorePermit>, Option<Guard>), ConnectError> {
     let address = end.address();
     let files = known_files(env).map_err(|e| end.unreachable(e))?;
     let id = Identity {
@@ -718,13 +734,13 @@ async fn key_exchange(
         certificates,
         seen: Arc::clone(&seen),
     };
-    // A proxied dial holds an armed guard until the exchange settles, since russh's session
-    // task keeps the stream while a key exchange is pending even after this future is dropped.
+    // A proxied dial holds its guard from the spawn, since russh's session task keeps the
+    // stream while a key exchange is pending even after this future is dropped.
     let mut guard = None;
     let connected = match (prev, end.proxy_command) {
         (None, Some(command)) => {
-            let (connected, armed) = proxy_exchange(end, command, env, config, checker).await?;
-            guard = Some(armed);
+            let (connected, stop) = proxy_exchange(end, command, env, config, checker).await?;
+            guard = Some(stop);
             connected
         }
         (None, None) => {
@@ -750,12 +766,7 @@ async fn key_exchange(
         }
     };
     match connected {
-        Ok(handle) => {
-            if let Some(guard) = guard {
-                guard.disarm();
-            }
-            Ok((handle, permit))
-        }
+        Ok(handle) => Ok((handle, permit, guard)),
         Err(e) => {
             let verdict = seen.lock().unwrap_or_else(PoisonError::into_inner).take();
             if let Some(refused) = refusal(end, verdict) {
@@ -782,7 +793,7 @@ async fn key_exchange(
 }
 
 /// The key exchange over a ProxyCommand started for `end`, whose report `end` keeps, with
-/// the armed guard that stops the command unless the caller disarms it.
+/// the guard that stops the command when dropped.
 #[cfg(unix)]
 async fn proxy_exchange(
     end: &Endpoint<'_>,
@@ -1044,6 +1055,7 @@ mod tests {
             channel_timeout: Duration::from_secs(1),
             route: Vec::new(),
             retired: AtomicBool::new(false),
+            _proxy: None,
         };
         assert!(link.is_closed());
         assert!(link.route().is_empty());

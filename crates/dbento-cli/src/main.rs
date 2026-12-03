@@ -47,6 +47,13 @@ pub(crate) enum Exit {
         allow(dead_code, reason = "only team commands sign out")
     )]
     SignedOut = 5,
+    /// `dbento mcp` stopped on a signal: 128 plus its number, as a shell reports it.
+    #[cfg(unix)]
+    Hangup = 129,
+    #[cfg(unix)]
+    Interrupted = 130,
+    #[cfg(unix)]
+    Terminated = 143,
 }
 
 #[derive(Parser)]
@@ -725,9 +732,8 @@ fn main() -> ExitCode {
             return ExitCode::from(Exit::Usage as u8);
         }
     };
-    let result = runtime.block_on(run(cli));
-    // Stopping proxies blocks briefly, so it runs here, off the runtime, before it goes.
-    dbento_core::stop_proxies();
+    // Proxies are stopped off the runtime, before it goes, even when the command panics.
+    let result = dbento_core::stopping_proxies(|| runtime.block_on(run(cli)));
     // Dropping the runtime would wait for a prompt read that never returns after a Ctrl-C.
     runtime.shutdown_background();
     match result {

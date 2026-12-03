@@ -23,7 +23,8 @@ pub(crate) struct McpArgs {
 }
 
 /// Exit 0 when the client disconnects, 2 when no workspace opens (message on stderr), 1 on a
-/// transport failure. Nothing but the protocol is written to stdout.
+/// transport failure, and on Unix 129, 130 or 143 when SIGHUP, SIGINT or SIGTERM stops it.
+/// Nothing but the protocol is written to stdout.
 pub(crate) async fn serve(workspace: Option<&Path>, args: &McpArgs) -> anyhow::Result<Exit> {
     let server = match server(workspace, args) {
         Ok(server) => server,
@@ -32,13 +33,52 @@ pub(crate) async fn serve(workspace: Option<&Path>, args: &McpArgs) -> anyhow::R
             return Ok(Exit::Refused);
         }
     };
-    match dbento_mcp::serve_stdio(server).await {
-        Ok(()) => Ok(Exit::Ok),
-        Err(e) => {
-            eprintln!("error: {e}");
-            Ok(Exit::Failed)
+    // Watch before serving so a signal during startup is not lost; a signal drops the serve
+    // future and returns, and main stops the ProxyCommands once the runtime is gone.
+    let signalled = signalled();
+    tokio::select! {
+        served = dbento_mcp::serve_stdio(server) => match served {
+            Ok(()) => Ok(Exit::Ok),
+            Err(e) => {
+                eprintln!("error: {e}");
+                Ok(Exit::Failed)
+            }
+        },
+        exit = signalled => Ok(exit),
+    }
+}
+
+/// The exit for the first SIGTERM, SIGHUP or SIGINT; pending if they cannot be watched.
+#[cfg(unix)]
+fn signalled() -> impl std::future::Future<Output = Exit> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let registered = (|| {
+        Ok::<_, std::io::Error>((
+            signal(SignalKind::terminate())?,
+            signal(SignalKind::hangup())?,
+            signal(SignalKind::interrupt())?,
+        ))
+    })();
+    async move {
+        let (mut term, mut hup, mut int) = match registered {
+            Ok(signals) => signals,
+            Err(e) => {
+                eprintln!("warning: cannot watch for signals: {e}");
+                return std::future::pending().await;
+            }
+        };
+        tokio::select! {
+            _ = term.recv() => Exit::Terminated,
+            _ = hup.recv() => Exit::Hangup,
+            _ = int.recv() => Exit::Interrupted,
         }
     }
+}
+
+/// Off Unix nothing is watched: the client's disconnect is the only way out.
+#[cfg(not(unix))]
+fn signalled() -> impl std::future::Future<Output = Exit> {
+    std::future::pending()
 }
 
 /// The server for the resolved workspace, with history and approvals shared with the app's

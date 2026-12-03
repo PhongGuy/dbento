@@ -1374,6 +1374,15 @@ impl Session {
         }
     }
 
+    /// A test seam: asks the SSH link's server session to re-exchange keys; false without a link.
+    #[doc(hidden)]
+    pub async fn rekey_ssh(&self) -> bool {
+        match &self.ssh {
+            Some(link) => link.rekey_soon().await,
+            None => false,
+        }
+    }
+
     /// Schemas in name order; Postgres leaves out `pg_*` and `information_schema`.
     pub async fn schemas(&mut self) -> Result<Vec<SchemaInfo>, IntrospectError> {
         match &mut self.inner {

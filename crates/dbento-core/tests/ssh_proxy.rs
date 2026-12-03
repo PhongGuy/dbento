@@ -14,6 +14,7 @@ use tempfile::TempDir;
 const BRIDGE: &str = env!("CARGO_BIN_EXE_dbento-test-bridge");
 const DIRECT: &str = "Host pxy\n  HostName 127.0.0.1\n  Port {DEAD}\n  User tunnel\n  ProxyCommand {BRIDGE} %h {PORT} --pid-file {HOME}/bridge-%p.pids\n";
 const DIRECT_SSH: &str = "host = \"pxy\"\nauth = \"password\"\n";
+const FROZEN: &str = "Host pxy\n  HostName 127.0.0.1\n  Port {DEAD}\n  User tunnel\n  ProxyCommand {BRIDGE} %h {PORT} --pid-file {HOME}/bridge-%p.pids --freeze {HOME}/freeze\n";
 const HOP: &str = "Host bastion\n  HostName 127.0.0.1\n  Port {DEAD}\n  User keyed\n  IdentityFile {KEY}\n  ProxyCommand {BRIDGE} %h {PORT} --pid-file {HOME}/bridge-%p.pids\n";
 const HOP_SSH: &str =
     "host = \"{INNER}\"\nport = 22\nuser = \"tunnel\"\nauth = \"password\"\njump = [\"bastion\"]\n";
@@ -247,4 +248,132 @@ async fn two_pooled_sessions_share_one_bridge() {
     assert_eq!(scalar(&mut b, "SELECT 2").await, "2");
     assert_eq!(p.bridge_pids().len(), 1, "one command for the shared link");
     assert_eq!(p.net.ssh_sessions().await, 1, "one SSH connection");
+}
+
+/// A child killed and reaped on drop, so a failed test leaves no bridge behind.
+struct Reaped(std::process::Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The first connection to `listener` within 5 s.
+fn accept_within(listener: &std::net::TcpListener) -> std::net::TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match listener.accept() {
+            Ok((socket, _)) => {
+                socket.set_nonblocking(false).unwrap();
+                return socket;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "the bridge never dialled");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+#[test]
+fn a_frozen_bridge_relays_nothing_and_outlives_both_ends() {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let freeze = dir.path().join("freeze");
+    let mut bridge = Reaped(
+        Command::new(BRIDGE)
+            .args([
+                "127.0.0.1",
+                port.as_str(),
+                "--freeze",
+                freeze.to_str().unwrap(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdin = bridge.0.stdin.take().unwrap();
+    let mut stdout = bridge.0.stdout.take().unwrap();
+    let mut server = accept_within(&listener);
+    // Before the freeze, bytes flow both ways.
+    stdin.write_all(b"up\n").unwrap();
+    let mut up = [0u8; 3];
+    server.read_exact(&mut up).unwrap();
+    assert_eq!(&up, b"up\n");
+    server.write_all(b"down\n").unwrap();
+    let mut down = [0u8; 5];
+    stdout.read_exact(&mut down).unwrap();
+    assert_eq!(&down, b"down\n");
+    std::fs::write(&freeze, "").unwrap();
+    stdin.write_all(b"lost\n").unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut buf = [0u8; 8];
+    match server.read(&mut buf) {
+        Err(e) => assert!(
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+            "{e}"
+        ),
+        Ok(n) => panic!("a frozen bridge relayed or closed: read {n} bytes"),
+    }
+    // End of input and the server's end: a frozen bridge exits on neither.
+    drop(stdin);
+    drop(server);
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(
+        bridge.0.try_wait().unwrap().is_none(),
+        "a frozen bridge exited"
+    );
+}
+
+/// SIGKILLs `pid` on drop if it still runs, so a failed test leaves no bridge behind.
+struct KillOnDrop(u32);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if alive(self.0) {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &self.0.to_string()])
+                .status();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_link_dropped_during_a_key_exchange_still_stops_its_proxy() {
+    let Some(p) = proxied(DIRECT_SSH, FROZEN, false).await else {
+        return;
+    };
+    p.trust(&[p.bastion_line()]);
+    let mut s = p.session(None).await.unwrap();
+    assert_eq!(scalar(&mut s, "SELECT 1").await, "1");
+    let pid = p.bridge_pids()[0];
+    let _kill = KillOnDrop(pid);
+    // From here the bridge drops what it reads and ignores the end of its input, so the
+    // server never answers the key exchange and only a stop can end the bridge.
+    std::fs::write(p.home.path().join("freeze"), "").unwrap();
+    assert!(s.rekey_ssh().await, "the link took the rekey request");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(s);
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while alive(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "the bridge outlived a link dropped mid key exchange"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
