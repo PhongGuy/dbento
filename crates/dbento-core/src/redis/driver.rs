@@ -504,7 +504,9 @@ impl Driver for RedisSession {
                     | ConnectError::SshTunnel { .. }
                     | ConnectError::SshPromptUnavailable { .. }
                     | ConnectError::SshPromptCancelled { .. }
-                    | ConnectError::SshPromptTimedOut { .. }) => other,
+                    | ConnectError::SshPromptTimedOut { .. }
+                    | ConnectError::ProxyConnect { .. }
+                    | ConnectError::ProxyAuth { .. }) => other,
                 })?;
             (Some(found.level), found.unprobeable)
         } else {

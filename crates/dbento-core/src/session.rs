@@ -421,6 +421,20 @@ pub enum ConnectError {
         /// The sign-in steps tried before the questions, joined with `; `.
         tried: String,
     },
+    /// The proxy could not be reached, timed out, or would not open the way to the database.
+    #[error("cannot reach the database through the proxy {address}: {message}")]
+    ProxyConnect {
+        /// The proxy's `host:port`, never the database's.
+        address: String,
+        /// What failed, in Dbento's words; nothing the proxy sent is quoted.
+        message: String,
+    },
+    /// The proxy refused the login, or wants one and none is configured.
+    #[error("the proxy {address} refused the login, or wants one and no proxy password is set")]
+    ProxyAuth {
+        /// The proxy's `host:port`.
+        address: String,
+    },
     /// The person cancelled the SSH server's keyboard-interactive questions.
     #[error("SSH login to {login}{} was cancelled at the server's prompt", place(*hop))]
     SshPromptCancelled {

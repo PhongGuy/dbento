@@ -158,6 +158,7 @@ pub use ranges::{result_ranges, statement_count, statement_ranges};
 mod capacity;
 pub use capacity::CapacityUnits;
 mod pool;
+mod proxy_route;
 mod session;
 mod split;
 mod surreal;

@@ -648,7 +648,9 @@ mod tests {
                 | ConnectError::SshTunnel { .. }
                 | ConnectError::SshPromptUnavailable { .. }
                 | ConnectError::SshPromptCancelled { .. }
-                | ConnectError::SshPromptTimedOut { .. }) => panic!("{other:?}"),
+                | ConnectError::SshPromptTimedOut { .. }
+                | ConnectError::ProxyConnect { .. }
+                | ConnectError::ProxyAuth { .. }) => panic!("{other:?}"),
             }
         }
     }
@@ -674,7 +676,9 @@ mod tests {
             | ConnectError::SshTunnel { .. }
             | ConnectError::SshPromptUnavailable { .. }
             | ConnectError::SshPromptCancelled { .. }
-            | ConnectError::SshPromptTimedOut { .. }) => panic!("{other:?}"),
+            | ConnectError::SshPromptTimedOut { .. }
+            | ConnectError::ProxyConnect { .. }
+            | ConnectError::ProxyAuth { .. }) => panic!("{other:?}"),
         }
         assert_eq!(
             crate::postgres::TLS_WAYS_OUT,
@@ -748,7 +752,9 @@ mod tests {
             | ConnectError::SshTunnel { .. }
             | ConnectError::SshPromptUnavailable { .. }
             | ConnectError::SshPromptCancelled { .. }
-            | ConnectError::SshPromptTimedOut { .. }) => panic!("{other:?}"),
+            | ConnectError::SshPromptTimedOut { .. }
+            | ConnectError::ProxyConnect { .. }
+            | ConnectError::ProxyAuth { .. }) => panic!("{other:?}"),
         }
     }
 
