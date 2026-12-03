@@ -21,10 +21,10 @@ pub use folder::{FolderPath, FolderPathError, WorkspaceItem};
 mod workspace;
 pub use workspace::{
     AuthLevel, Color, ConnectionConfig, Databases, DurationError, Engine, Folder,
-    FormattedDuration, InitError, JumpSpec, MAX_QUERY_FILE_BYTES, OpenError, QueryFileError,
-    ResolveError, SavedQuery, SecretPin, SecretSource, SshAuth, SshConfig, TlsMode, Workspace,
-    format_duration, is_env_secret_name, parse_duration, read_text_file, valid_database_name,
-    write_text_atomic,
+    FormattedDuration, InitError, JumpSpec, MAX_QUERY_FILE_BYTES, OpenError, ProxyConfig,
+    ProxyKind, QueryFileError, ResolveError, SavedQuery, SecretPin, SecretSource, SshAuth,
+    SshConfig, TlsMode, Workspace, format_duration, is_env_secret_name, parse_duration,
+    read_text_file, valid_database_name, write_text_atomic,
 };
 
 #[cfg(unix)]
@@ -43,7 +43,9 @@ pub use form::{ConnectionForm, FieldKind, FormField, FormSection, connection_for
 
 mod edit;
 mod write;
-pub use edit::{ConnectionSpec, Edit, EditError, EditPlan, SshSpec, WriteError, plan_edit};
+pub use edit::{
+    ConnectionSpec, Edit, EditError, EditPlan, ProxySpec, SshSpec, WriteError, plan_edit,
+};
 
 mod approval;
 pub use approval::{
