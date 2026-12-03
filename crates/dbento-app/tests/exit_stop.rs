@@ -387,3 +387,39 @@ fn a_second_signal_exits_before_the_backstop_with_the_first_code() {
         "the second signal left the proxy running",
     );
 }
+
+#[test]
+fn child_slow_quit() {
+    let Some(dir) = child_dir("child_slow_quit") else {
+        return;
+    };
+    // A quit request that takes most of the backstop before it returns.
+    dbento_app::exit::watch_signals(|| std::thread::sleep(Duration::from_secs(2))).unwrap();
+    std::fs::write(dir.join("ready"), "").unwrap();
+    std::thread::sleep(Duration::from_secs(30));
+    panic!("no exit within 30 s of watching");
+}
+
+#[test]
+fn a_slow_quit_request_does_not_delay_the_backstop() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = spawn_child("child_slow_quit", dir.path());
+    let ready = dir.path().join("ready");
+    let started = Instant::now();
+    while !ready.exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the child never started watching"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let sent = Instant::now();
+    kill("TERM", child.0.id());
+    let (status, out) = finish(&mut child, Duration::from_secs(10));
+    assert_eq!(status.code(), Some(143), "{out}");
+    assert!(
+        sent.elapsed() < dbento_app::exit::BACKSTOP + Duration::from_secs(1),
+        "the backstop waited for the quit request to return: {:?}",
+        sent.elapsed()
+    );
+}

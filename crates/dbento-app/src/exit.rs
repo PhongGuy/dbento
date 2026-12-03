@@ -97,13 +97,15 @@ mod unix {
                     // can read it; the first signal's code is never replaced.
                     let code = 128 + kind.as_raw_value();
                     let _ = SIGNALLED.compare_exchange(0, code, Ordering::SeqCst, Ordering::SeqCst);
+                    // The backstop counts from the signal, so a slow quit request cannot delay it.
+                    let backstop = tokio::time::Instant::now() + BACKSTOP;
                     request_quit();
                     // A clean quit ends the process before either of these fires.
                     tokio::select! {
                         Some(()) = term.recv() => {}
                         Some(()) = hup.recv() => {}
                         Some(()) = int.recv() => {}
-                        () = tokio::time::sleep(BACKSTOP) => {}
+                        () = tokio::time::sleep_until(backstop) => {}
                     }
                     dbento_core::stop_proxies();
                     std::process::exit(super::signalled().unwrap_or(code))
