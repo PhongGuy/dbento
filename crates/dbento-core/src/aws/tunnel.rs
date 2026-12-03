@@ -329,7 +329,7 @@ impl tower_service::Service<Uri> for Channels {
             match dial(host, port).await {
                 Ok(stream) => Ok(TokioIo::new(stream)),
                 Err(DialError::Io(e)) => Err(e.into()),
-                Err(DialError::Ssh(e)) => Err(BoxError::from(TunnelRefused(e))),
+                Err(DialError::Route(e)) => Err(BoxError::from(TunnelRefused(e))),
             }
         })
     }

@@ -214,6 +214,11 @@ impl Driver for MongoDriver {
                 },
             )?),
             Dialer::Direct => None,
+            Dialer::Proxy(_) => {
+                return Err(ConnectError::Unsupported {
+                    reason: "MongoDB does not connect through a proxy yet".to_owned(),
+                });
+            }
         };
         // A failure reads the endpoint's refusal as it stands then, so the error names the
         // member the bastion could not reach rather than the driver's selection timeout.

@@ -916,6 +916,11 @@ impl Driver for PgDriver {
         let tunnel = match &params.dialer {
             Dialer::Direct => None,
             Dialer::Ssh(link) => Some((link, tunnel_target(conn)?)),
+            Dialer::Proxy(_) => {
+                return Err(ConnectError::Unsupported {
+                    reason: "Postgres does not connect through a proxy yet".to_owned(),
+                });
+            }
         };
         let target = match tunnel {
             None => CancelTarget::of(&config),

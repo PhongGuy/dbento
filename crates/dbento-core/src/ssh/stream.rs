@@ -1,5 +1,5 @@
-//! One socket type for drivers that dial for themselves: TCP when connecting directly, an SSH
-//! channel when the connection goes through a tunnel.
+//! One socket type for drivers that dial for themselves: TCP when connecting directly or
+//! through a proxy, an SSH channel when the connection goes through a tunnel.
 
 use std::io;
 use std::pin::Pin;
@@ -11,20 +11,22 @@ use tokio::net::TcpStream;
 use super::{Dialer, SshStream};
 use crate::ConnectError;
 
-/// A database socket: TCP for `Dialer::Direct`, an SSH channel for `Dialer::Ssh`.
+/// A database socket: TCP for `Dialer::Direct` and `Dialer::Proxy`, an SSH channel for
+/// `Dialer::Ssh`.
 pub(crate) enum DbStream {
     Tcp(TcpStream),
     Ssh(SshStream),
 }
 
-/// Why [`dial`] failed: the direct socket's own error, or the tunnel's refusal.
+/// Why [`dial`] failed: the direct socket's own error, or the tunnel's or proxy's refusal.
 pub(crate) enum DialError {
     Io(io::Error),
-    Ssh(ConnectError),
+    Route(ConnectError),
 }
 
 /// Direct: a TCP connection to `host:port` with Nagle off, as the drivers set it themselves;
-/// SSH: a channel the link's server opens to `host:port`.
+/// SSH: a channel the link's server opens to `host:port`; proxy: a TCP stream the proxy has
+/// connected to `host:port`, with Nagle off as for a direct one.
 pub(crate) async fn dial(dialer: &Dialer, host: &str, port: u16) -> Result<DbStream, DialError> {
     match dialer {
         Dialer::Direct => {
@@ -38,7 +40,12 @@ pub(crate) async fn dial(dialer: &Dialer, host: &str, port: u16) -> Result<DbStr
             .channel(host, port)
             .await
             .map(DbStream::Ssh)
-            .map_err(DialError::Ssh),
+            .map_err(DialError::Route),
+        Dialer::Proxy(route) => {
+            let tcp = route.connect(host, port).await.map_err(DialError::Route)?;
+            tcp.set_nodelay(true).map_err(DialError::Io)?;
+            Ok(DbStream::Tcp(tcp))
+        }
     }
 }
 
@@ -127,7 +134,7 @@ mod tests {
         let mut s = match dial(&Dialer::Direct, "127.0.0.1", port).await {
             Ok(s) => s,
             Err(DialError::Io(e)) => panic!("{e}"),
-            Err(DialError::Ssh(e)) => panic!("{e}"),
+            Err(DialError::Route(e)) => panic!("{e}"),
         };
         let DbStream::Tcp(tcp) = &s else {
             panic!("not TCP")
@@ -161,7 +168,7 @@ mod tests {
             .port();
         match dial(&Dialer::Direct, "127.0.0.1", port).await {
             Err(DialError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused),
-            Err(DialError::Ssh(e)) => panic!("{e}"),
+            Err(DialError::Route(e)) => panic!("{e}"),
             Ok(_) => panic!("connected"),
         }
     }

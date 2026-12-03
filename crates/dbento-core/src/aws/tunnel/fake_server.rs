@@ -216,7 +216,7 @@ impl Dials {
             let refused = refuse.load(Ordering::SeqCst);
             Box::pin(async move {
                 if refused {
-                    return Err(DialError::Ssh(refusal(&host, p)));
+                    return Err(DialError::Route(refusal(&host, p)));
                 }
                 TcpStream::connect(("127.0.0.1", port))
                     .await

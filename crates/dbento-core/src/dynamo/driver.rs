@@ -201,6 +201,11 @@ impl Driver for DynamoSession {
         let api = match &params.dialer {
             Dialer::Ssh(link) => tunnelled_client(Arc::clone(link)),
             Dialer::Direct => creds.clone(),
+            Dialer::Proxy(_) => {
+                return Err(ConnectError::Unsupported {
+                    reason: "DynamoDB does not connect through a proxy yet".to_owned(),
+                });
+            }
         };
         let env = |k: &str| std::env::var(k).ok();
         DynamoSession::connect_with(params, &env, &AwsFiles::Default, creds, api).await

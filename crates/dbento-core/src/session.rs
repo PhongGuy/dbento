@@ -30,6 +30,7 @@ use crate::objects::{
     pg_relation_objects, pg_schema_objects, sqlite_definition, sqlite_relation_objects,
 };
 use crate::postgres::{PgCancel, PgDriver};
+use crate::proxy_route::ProxyRoute;
 use crate::redis::browse::{KeyBrowseError, KeyPage, KeyRead, KeyScan, KeyValuePage};
 use crate::redis::catalog::CommandDoc;
 #[cfg(feature = "redis")]
@@ -63,6 +64,9 @@ pub struct SessionOptions {
     pub key_passphrase: Option<Secret>,
     /// The SSH password and key passphrase; see [`crate::resolve_ssh_secrets`].
     pub ssh_secrets: SshSecrets,
+    /// The proxy password, used only when the connection's proxy names a user; see
+    /// [`crate::proxy_secret_for`].
+    pub proxy_secret: Option<Secret>,
     /// Where SSH settings, known hosts and the agent are read from; `None` is the running
     /// user's, see [`SshEnv::from_env`].
     pub ssh_env: Option<SshEnv>,
@@ -949,6 +953,11 @@ pub async fn connect(
     };
     if let Some(link) = &ssh {
         params.dialer = Dialer::Ssh(Arc::clone(link));
+    }
+    // The workspace refuses a proxy beside an ssh table, and on engines without a TCP server.
+    if let Some(proxy) = conn.proxy() {
+        let route = ProxyRoute::from_config(proxy, opts.proxy_secret.clone());
+        params.dialer = Dialer::Proxy(Arc::new(route));
     }
     // Every engine's session holds the link, so dropping the session closes the tunnel.
     let mut session = match conn.engine() {

@@ -40,7 +40,7 @@ impl SocksEndpoint {
         Self::start_with(dialer, HANDSHAKE_DEADLINE).await
     }
 
-    /// Binds a loopback port and serves it on the link's runtime (the caller's for `Direct`),
+    /// Binds a loopback port and serves it on the link's runtime (the caller's otherwise),
     /// giving each client `deadline` to finish its handshake.
     pub(crate) async fn start_with(
         dialer: Dialer,
@@ -50,7 +50,7 @@ impl SocksEndpoint {
         let pass = credential()?;
         let runtime = match &dialer {
             Dialer::Ssh(link) => link.runtime().clone(),
-            Dialer::Direct => tokio::runtime::Handle::current(),
+            Dialer::Direct | Dialer::Proxy(_) => tokio::runtime::Handle::current(),
         };
         // The listener registers with the reactor of the runtime that will serve it.
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -179,7 +179,7 @@ impl Serve {
             }
             Err(e) => {
                 let why = match e {
-                    DialError::Ssh(e) => e.to_string(),
+                    DialError::Route(e) => e.to_string(),
                     DialError::Io(e) => e.to_string(),
                 };
                 *self.refusal.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);

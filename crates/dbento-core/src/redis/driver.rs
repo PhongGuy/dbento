@@ -460,6 +460,11 @@ impl Driver for RedisSession {
                 .await??;
                 (connection, Some(DriverTask(task.abort_handle())))
             }
+            Dialer::Proxy(_) => {
+                return Err(ConnectError::Unsupported {
+                    reason: "Redis does not connect through a proxy yet".to_owned(),
+                });
+            }
         };
 
         // redis-rs discards its own HELLO's reply, so the server is asked again.

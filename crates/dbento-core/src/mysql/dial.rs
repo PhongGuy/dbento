@@ -82,8 +82,12 @@ pub(crate) enum Dialed {
 }
 
 impl MyDial {
-    pub(crate) fn new(opts: Opts, conn: &ConnectionConfig, dialer: &Dialer) -> MyDial {
-        match dialer {
+    pub(crate) fn new(
+        opts: Opts,
+        conn: &ConnectionConfig,
+        dialer: &Dialer,
+    ) -> Result<MyDial, ConnectError> {
+        Ok(match dialer {
             Dialer::Direct => MyDial::direct(opts),
             Dialer::Ssh(link) => MyDial {
                 opts,
@@ -93,7 +97,12 @@ impl MyDial {
                     port: conn.port().unwrap_or(3306),
                 },
             },
-        }
+            Dialer::Proxy(_) => {
+                return Err(ConnectError::Unsupported {
+                    reason: "MySQL does not connect through a proxy yet".to_owned(),
+                });
+            }
+        })
     }
 
     /// A `Dialer::Direct` dial of `opts`; `new` returns this for `Dialer::Direct`.

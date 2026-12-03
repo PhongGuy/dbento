@@ -508,6 +508,21 @@ async fn socks5_refuses_a_host_or_login_over_255_bytes_instead_of_truncating() {
 }
 
 #[tokio::test]
+async fn socks5_refuses_an_empty_password_before_dialling() {
+    let route = ProxyRoute::new(
+        Protocol::Socks5,
+        "127.0.0.1",
+        closed_port(),
+        Some("alice".into()),
+        Some(Secret::new("")),
+    );
+    assert_eq!(
+        message(&refused(&route, "db", 5432).await),
+        "the proxy password is empty; SOCKS5 needs 1 to 255 bytes"
+    );
+}
+
+#[tokio::test]
 async fn fast_socks5_accepts_our_login_and_carries_bytes() {
     use fast_socks5::server::{Config, DenyAuthentication, SimpleUserPassword, Socks5Socket};
     let port = echo().await;

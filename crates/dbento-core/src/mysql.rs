@@ -861,7 +861,7 @@ impl Driver for MysqlDriver {
             .init(vec!["SET NAMES utf8mb4"])
             .ssl_opts(ssl)
             .into();
-        let dial = MyDial::new(opts, conn, &params.dialer);
+        let dial = MyDial::new(opts, conn, &params.dialer)?;
         let handshake = async {
             let mut c = dial.conn().await.map_err(|e| match e {
                 Dialed::Ssh(e) => e,

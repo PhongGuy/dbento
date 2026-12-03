@@ -237,6 +237,37 @@ pub fn ssh_key_passphrase_env_var(connection: &str) -> String {
     )
 }
 
+/// The environment fallback for a proxy password: `DBENTO_PROXY_PASSWORD_<NAME>`, uppercased,
+/// `-` as `_`.
+pub fn proxy_password_env_var(connection: &str) -> String {
+    format!(
+        "DBENTO_PROXY_PASSWORD_{}",
+        connection.to_ascii_uppercase().replace('-', "_")
+    )
+}
+
+/// The proxy password for `conn`: its owner's keychain entry pinned to the proxy login, then
+/// the owner's env variable. `Ok(None)` without a proxy or `proxy.user`, the store untouched.
+/// A keychain that is unavailable falls through to the env; any other store error is returned.
+pub fn proxy_secret_for(
+    ws: &Workspace,
+    conn: &ConnectionConfig,
+    store: &dyn SecretStore,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<Secret>, SecretError> {
+    // A child database names no proxy entry of its own, so the key is built from the owner.
+    let Some(login) = conn.proxy().and_then(|p| p.login()) else {
+        return Ok(None);
+    };
+    let key = SecretKey::proxy_password(ws.dir(), conn.secret_owner(), login);
+    match store.get(&key) {
+        Ok(Some(secret)) => return Ok(Some(secret)),
+        Ok(None) | Err(SecretError::Unavailable { .. }) => {}
+        Err(e) => return Err(e),
+    }
+    Ok(lookup(&proxy_password_env_var(conn.secret_owner())).map(Secret::new))
+}
+
 /// Moves the stored secret; `Ok(false)` when `from` holds none. Deletes `from` only after
 /// `to` is set, so a failure never loses the secret.
 pub fn move_secret(

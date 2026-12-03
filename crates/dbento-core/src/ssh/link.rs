@@ -9,6 +9,7 @@ use super::{
 };
 use crate::paths::StatePaths;
 use crate::pool::Reusable;
+use crate::proxy_route::ProxyRoute;
 use crate::secrets::SshSecrets;
 use crate::session::ConnectError;
 use crate::workspace::{ConnectionConfig, Workspace};
@@ -131,11 +132,13 @@ pub(crate) async fn handshake_permit(target: &str) -> Option<OwnedSemaphorePermi
 /// A channel to the database, carried by the SSH link.
 pub(crate) type SshStream = russh::ChannelStream<Msg>;
 
-/// How a driver reaches its database: by its own socket, or through a session's SSH link.
+/// How a driver reaches its database: by its own socket, through a session's SSH link, or
+/// through the connection's proxy.
 #[derive(Clone)]
 pub(crate) enum Dialer {
     Direct,
     Ssh(Arc<SshLink>),
+    Proxy(Arc<ProxyRoute>),
 }
 
 /// The database host and port (Postgres's 5432 when unset) a tunnel opens its channels to.

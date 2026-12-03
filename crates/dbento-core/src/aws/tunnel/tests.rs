@@ -208,7 +208,7 @@ async fn a_refusal_from_a_link_that_just_died_is_tunnel_down() {
     let dying = Arc::clone(&flag);
     let dial: DialFn = Arc::new(move |host: String, port: u16| {
         dying.store(false, Ordering::SeqCst);
-        Box::pin(async move { Err(DialError::Ssh(fake_server::refusal(&host, port))) })
+        Box::pin(async move { Err(DialError::Route(fake_server::refusal(&host, port))) })
     });
     let http = tunnelled_client_with(dial, alive(&flag), Vec::new());
     let e = send(&http, "http://127.0.0.1:8000/").await.unwrap_err();

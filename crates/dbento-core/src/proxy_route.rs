@@ -1,7 +1,6 @@
 //! The client side of a connection proxy: a SOCKS5 or HTTP CONNECT handshake over a plain TCP
 //! stream, after which the stream carries the database protocol untouched. The database host
 //! is sent as written, so the proxy resolves it; nothing the proxy sends is ever quoted back.
-#![cfg_attr(not(test), expect(dead_code))]
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -13,7 +12,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use zeroize::Zeroizing;
 
-use crate::{ConnectError, Secret};
+use crate::{ConnectError, ProxyConfig, ProxyKind, Secret};
 
 /// How long reaching the proxy and the whole handshake may take together.
 pub(crate) const PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -83,6 +82,15 @@ impl ProxyRoute {
         }
     }
 
+    /// The route a connection's `proxy` table names; `password` is used only with its `user`.
+    pub(crate) fn from_config(p: &ProxyConfig, password: Option<Secret>) -> ProxyRoute {
+        let protocol = match p.kind {
+            ProxyKind::Socks5 => Protocol::Socks5,
+            ProxyKind::HttpConnect | _ => Protocol::Http,
+        };
+        ProxyRoute::new(protocol, p.host.clone(), p.port, p.user.clone(), password)
+    }
+
     /// `host:port`, an IPv6 host bracketed; what every error names.
     pub(crate) fn address(&self) -> String {
         target(&self.host, self.port)
@@ -123,7 +131,7 @@ impl ProxyRoute {
     }
 
     /// Refuses, before anything is dialled, a host or password that could break out of its
-    /// field, and anything SOCKS5 would have to truncate to fit its one-byte lengths.
+    /// field, and anything SOCKS5 cannot send: a length over its one-byte limit or an empty password.
     fn check(&self, host: &str) -> Result<(), Failure> {
         let refuse = |m: &str| Err(Failure::Connect(m.to_owned()));
         if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -136,6 +144,9 @@ impl ProxyRoute {
         if self.protocol == Protocol::Socks5 {
             if ip_of(host).is_none() && host.len() > 255 {
                 return refuse("the database host is longer than 255 bytes");
+            }
+            if login.is_some_and(|(_, pw)| pw.is_empty()) {
+                return refuse("the proxy password is empty; SOCKS5 needs 1 to 255 bytes");
             }
             if login.is_some_and(|(user, pw)| user.len() > 255 || pw.len() > 255) {
                 return refuse("the proxy login is longer than 255 bytes");
