@@ -295,3 +295,95 @@ fn a_caught_task_panic_leaves_the_proxy_running() {
     let (status, out) = finish(&mut child, Duration::from_secs(30));
     assert!(status.success() && out.contains("1 passed"), "{out}");
 }
+
+/// Sends SIG`signal` to `pid` with kill(1).
+fn kill(signal: &str, pid: u32) {
+    assert!(
+        Command::new("kill")
+            .args([format!("-{signal}"), pid.to_string()])
+            .status()
+            .unwrap()
+            .success(),
+        "kill delivers SIG{signal}"
+    );
+}
+
+#[test]
+fn child_signal_watch() {
+    let Some(dir) = child_dir("child_signal_watch") else {
+        return;
+    };
+    let marker = dir.join("quit");
+    // Like a GPUI main thread that never quits: request_quit only records the code.
+    dbento_app::exit::watch_signals(move || {
+        let code = dbento_app::exit::signalled().map_or("none".to_owned(), |c| c.to_string());
+        let _ = std::fs::write(&marker, code);
+    })
+    .unwrap();
+    start_proxy(&dir);
+    std::thread::sleep(Duration::from_secs(30));
+    panic!("no exit within 30 s of starting the proxy");
+}
+
+#[test]
+fn term_hup_and_int_stop_the_proxy_at_the_backstop() {
+    for (signal, code) in [("TERM", 143), ("HUP", 129), ("INT", 130)] {
+        let Some(dir) = prepared() else { return };
+        let _kill = KillOnDrop(pid_file(dir.path()));
+        let mut child = spawn_child("child_signal_watch", dir.path());
+        let pid = pid_within(&pid_file(dir.path()), Duration::from_secs(20))
+            .unwrap_or_else(|| panic!("SIG{signal}: the child never started its ProxyCommand"));
+        let sent = Instant::now();
+        kill(signal, child.0.id());
+        let (status, out) = finish(&mut child, Duration::from_secs(10));
+        assert_eq!(status.code(), Some(code), "SIG{signal}: {out}");
+        assert!(
+            sent.elapsed() >= dbento_app::exit::BACKSTOP - Duration::from_millis(100),
+            "SIG{signal}: exited before the backstop although nothing quit"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("quit")).ok(),
+            Some(code.to_string()),
+            "SIG{signal}: request_quit ran after the code was recorded"
+        );
+        gone_within(
+            pid,
+            Duration::from_secs(2),
+            "the backstop left the proxy running",
+        );
+    }
+}
+
+#[test]
+fn a_second_signal_exits_before_the_backstop_with_the_first_code() {
+    let Some(dir) = prepared() else { return };
+    let _kill = KillOnDrop(pid_file(dir.path()));
+    let mut child = spawn_child("child_signal_watch", dir.path());
+    let pid = pid_within(&pid_file(dir.path()), Duration::from_secs(20))
+        .expect("the child started its ProxyCommand");
+    let first = Instant::now();
+    kill("TERM", child.0.id());
+    let marker = dir.path().join("quit");
+    while !marker.exists() {
+        assert!(
+            first.elapsed() < Duration::from_secs(1),
+            "request_quit never ran"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Timed from the second signal: with the marker seen within 1 s, a child that waited
+    // for the backstop would need at least BACKSTOP - 1 s from here.
+    let second = Instant::now();
+    kill("INT", child.0.id());
+    let (status, out) = finish(&mut child, Duration::from_secs(10));
+    assert!(
+        second.elapsed() < dbento_app::exit::BACKSTOP - Duration::from_secs(1),
+        "the second signal waited for the backstop: {out}"
+    );
+    assert_eq!(status.code(), Some(143), "the first signal's code: {out}");
+    gone_within(
+        pid,
+        Duration::from_secs(2),
+        "the second signal left the proxy running",
+    );
+}
