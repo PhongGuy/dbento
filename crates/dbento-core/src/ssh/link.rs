@@ -290,6 +290,15 @@ impl SshLink {
         }
     }
 
+    /// Asks the target's server session to re-exchange keys at the next opportunity; false
+    /// without a target or when the session has gone.
+    pub(crate) async fn rekey_soon(&self) -> bool {
+        match &self.target {
+            Some(handle) => handle.rekey_soon().await.is_ok(),
+            None => false,
+        }
+    }
+
     /// True once the target or any jump host session has ended, or the target never opened.
     pub(crate) fn is_closed(&self) -> bool {
         self.target.as_ref().is_none_or(Handle::is_closed)
