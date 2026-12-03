@@ -40,6 +40,8 @@ pub struct SecretRename {
     pub passphrase: bool,
     /// Both sides have an ssh table, so the SSH password and key passphrase may be saved.
     pub ssh: bool,
+    /// Both sides keep a proxy with a user, so a proxy password may be saved.
+    pub proxy: bool,
 }
 
 /// The keychain connections of `old` that `new` appears to have renamed, sorted by `from`.
@@ -109,7 +111,8 @@ fn pair(a: &ConnectionConfig, b: &ConnectionConfig) -> Option<SecretRename> {
     let password = keychain_backed(a) && keychain_backed(b);
     let passphrase = a.tls_key().is_some() && b.tls_key().is_some();
     let ssh = a.ssh().is_some() && b.ssh().is_some();
-    if !(password || passphrase || ssh) {
+    let proxy = proxy_login(a).is_some() && proxy_login(b).is_some();
+    if !(password || passphrase || ssh || proxy) {
         return None;
     }
     let (matched, changed) = if a.same_session(b) {
@@ -129,7 +132,34 @@ fn pair(a: &ConnectionConfig, b: &ConnectionConfig) -> Option<SecretRename> {
         password,
         passphrase,
         ssh,
+        proxy,
     })
+}
+
+/// The proxy password's (from, to) entries when `from` became `to` and the proxy login is
+/// unchanged; None for the same name, a missing proxy or user, or a changed login.
+pub fn proxy_password_move(
+    old: &Workspace,
+    from: &str,
+    new: &Workspace,
+    to: &str,
+) -> Option<(SecretKey, SecretKey)> {
+    if from == to {
+        return None;
+    }
+    let was = proxy_login(declared(old, from)?)?;
+    let now = proxy_login(declared(new, to)?)?;
+    (was == now).then(|| {
+        (
+            SecretKey::proxy_password(old.dir(), from, was),
+            SecretKey::proxy_password(new.dir(), to, now),
+        )
+    })
+}
+
+/// The login a proxy password is pinned to; None without a proxy or its user.
+fn proxy_login(c: &ConnectionConfig) -> Option<String> {
+    c.proxy().and_then(|p| p.login())
 }
 
 /// Whether the connection's password lives in the keychain.

@@ -1,7 +1,7 @@
 //! Renames found between two versions of dbento.toml, and moving a secret without overwriting.
 use dbento_core::{
     Adopted, MemoryStore, RenameMatch, Secret, SecretError, SecretKey, SecretRename, SecretStore,
-    Workspace, adopt_secret, secret_renames,
+    Workspace, adopt_secret, proxy_password_move, secret_renames,
 };
 use std::path::{Path, PathBuf};
 
@@ -419,4 +419,56 @@ fn a_changed_ssh_login_keeps_the_ssh_password() {
             .is_none()
     );
     assert_eq!(moved.key_passphrase, Adopted::NothingStored);
+}
+
+fn proxied(name: &str, user: &str) -> String {
+    pg(
+        name,
+        "h",
+        "u",
+        "d",
+        &format!(
+            "secret = \"none\"\n[connections.{name}.proxy]\ntype = \"http\"\nhost = \"p\"\nport = 3128\nuser = \"{user}\"\n"
+        ),
+    )
+}
+
+#[test]
+fn a_rename_whose_only_secret_is_the_proxy_password_is_found() {
+    let r = renames(&proxied("a", "alice"), &proxied("b", "alice"));
+    assert_eq!(pairs(&r), pair("a", "b", RenameMatch::Exact));
+    assert!(r[0].proxy && !r[0].password && !r[0].passphrase && !r[0].ssh);
+}
+
+#[test]
+fn a_changed_proxy_is_listed_and_its_password_does_not_move() {
+    let old = ws(&proxied("a", "alice"));
+    let new = ws(&proxied("b", "bob"));
+    let r = secret_renames(&old, &new);
+    assert_eq!(pairs(&r), pair("a", "b", RenameMatch::SameLogin));
+    assert_eq!(r[0].changed, vec!["proxy"]);
+    assert_eq!(proxy_password_move(&old, "a", &new, "b"), None);
+}
+
+#[test]
+fn the_proxy_password_moves_only_between_two_names_with_one_login() {
+    let old = ws(&proxied("a", "alice"));
+    let new = ws(&proxied("b", "alice"));
+    let (from, to) = proxy_password_move(&old, "a", &new, "b").unwrap();
+    assert_eq!((from.connection(), to.connection()), ("a", "b"));
+    assert_eq!(from.pin(), to.pin());
+    assert_eq!(proxy_password_move(&old, "a", &old, "a"), None, "same name");
+    let plain = ws(&pg("b", "h", "u", "d", "secret = \"none\"\n"));
+    assert_eq!(
+        proxy_password_move(&old, "a", &plain, "b"),
+        None,
+        "no proxy on the new side"
+    );
+    assert!(
+        renames(
+            &pg("a", "h", "u", "d", "secret = \"none\"\n"),
+            &pg("b", "h", "u", "d", "secret = \"none\"\n")
+        )
+        .is_empty()
+    );
 }
