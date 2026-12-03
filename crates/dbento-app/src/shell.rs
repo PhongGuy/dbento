@@ -13,14 +13,14 @@ use std::time::Duration;
 use dbento_core::{
     ApprovalError, ApprovalRequest, ApprovalStore, Browse, Color, ConnectionSpec, Decision, Edit,
     EditError, EditPlan, Engine, FileKind, FileOpenError, FolderPath, GrantState, HostKey,
-    LogoutError, ObjectKey, ObjectRef, OpenError, QueryLanguage, RelationKind, RelationRef,
-    RenameMatch, SavedQuery, Secret, SecretError, SecretKey, ServerUrl, SessionOptions, Sort,
-    SyncState, WatchEvent, Workspace, WorkspaceItem, WorkspaceWatcher, WriteError, connect,
-    display_key, file_session_dir, file_workspace, migrate_legacy_passwords, move_secret,
-    plan_edit, probe_writable, proxy_password_move, proxy_secret_for, read_text_file,
-    resolve_key_passphrase, resolve_secret, secret_env_var, secret_renames, seen_text,
-    seen_workspace, sniff, suggested_file_name, team_logout, tls_key_is_encrypted, trust_host_key,
-    write_text_atomic,
+    LogoutError, ObjectKey, ObjectRef, OpenError, ProxyFollow, QueryLanguage, RelationKind,
+    RelationRef, RenameMatch, SavedQuery, Secret, SecretError, SecretKey, ServerUrl,
+    SessionOptions, Sort, SyncState, WatchEvent, Workspace, WorkspaceItem, WorkspaceWatcher,
+    WriteError, apply_proxy_follow, connect, display_key, file_session_dir, file_workspace,
+    migrate_legacy_passwords, move_secret, plan_edit, probe_writable, proxy_follow,
+    proxy_secret_for, read_text_file, resolve_key_passphrase, resolve_secret, secret_env_var,
+    secret_renames, seen_text, seen_workspace, sniff, suggested_file_name, team_logout,
+    tls_key_is_encrypted, trust_host_key, write_text_atomic,
 };
 use futures_util::FutureExt as _;
 use futures_util::future::{BoxFuture, Either, Shared, join, join_all, select};
@@ -142,13 +142,15 @@ async fn listed_within<E>(
 type TabRead = (WeakEntity<QueryTab>, TabDisk, DiskRead);
 
 /// The secrets a connection form typed: the database password, the client key's passphrase,
-/// the SSH password, the SSH key passphrase and each jump host's secrets under its shown login.
+/// the SSH password, the SSH key passphrase, each jump host's secrets under its shown login,
+/// and the proxy password.
 type TypedSecrets = (
     Option<Secret>,
     Option<Secret>,
     Option<Secret>,
     Option<Secret>,
     Vec<TypedHop>,
+    Option<Secret>,
 );
 
 // What `tab` knows of its saved query now; None for a tab with no file.
@@ -4786,7 +4788,7 @@ impl Shell {
                     return;
                 };
                 if let Written::Done(plan) = shell.write_edit(&edit, window, cx) {
-                    let typed = (None, None, None, None, Vec::new());
+                    let typed = (None, None, None, None, Vec::new(), None);
                     shell.finish_connection_write(base, &old, &name, *plan, typed, window, cx);
                 }
             });
@@ -5566,7 +5568,7 @@ impl Shell {
         let Some((form, _)) = self.connection_form.take() else {
             return false;
         };
-        for field in [Field::Password, Field::KeyPassphrase] {
+        for field in [Field::Password, Field::KeyPassphrase, Field::ProxyPassword] {
             let typed = form.read(cx).input(field).clone();
             typed.update(cx, |s, cx| s.set_value("", window, cx));
         }
@@ -5594,6 +5596,7 @@ impl Shell {
         let (typed_ssh_password, typed_ssh_passphrase) =
             (f.ssh_password(cx), f.ssh_key_passphrase(cx));
         let typed_hops = f.typed_jump_secrets(cx);
+        let typed_proxy = f.proxy_password(cx);
         let previous = f.previous().map(str::to_owned);
         let planned = f.test_edit(cx).and_then(|(name, mut spec)| {
             // A Test needs no name: an unnamed edit keeps its old name, so stored secrets
@@ -5674,9 +5677,12 @@ impl Shell {
                     .map_err(|e| e.to_string())??
                 }
             };
-            // The proxy password is pinned to the proxy login; before a rename is saved it is
-            // still under the old name, read when the typed name holds none.
-            let proxy_secret = {
+            // A typed proxy password beats the stored one. That is pinned to the proxy login;
+            // before a rename is saved it is still under the old name, read when the typed name
+            // holds none.
+            let proxy_secret = if let Some(typed) = typed_proxy {
+                Some(typed)
+            } else {
                 let (plan, name) = (Arc::clone(&plan), name.clone());
                 let (store, env, renamed) = (Arc::clone(&store), Arc::clone(&env), renamed.clone());
                 tokio::task::spawn_blocking(move || {
@@ -5861,8 +5867,16 @@ impl Shell {
                 let ssh_password = form.read(cx).ssh_password(cx);
                 let ssh_passphrase = form.read(cx).ssh_key_passphrase(cx);
                 let hops = form.read(cx).typed_jump_secrets(cx);
+                let proxy_password = form.read(cx).proxy_password(cx);
                 let old_name = previous.clone().unwrap_or_else(|| name.clone());
-                let typed = (password, key_passphrase, ssh_password, ssh_passphrase, hops);
+                let typed = (
+                    password,
+                    key_passphrase,
+                    ssh_password,
+                    ssh_passphrase,
+                    hops,
+                    proxy_password,
+                );
                 self.finish_connection_write(ws, &old_name, &name, plan, typed, window, cx);
             }
         }
@@ -5870,8 +5884,8 @@ impl Shell {
 
     // After a connection edit from `base` is written: a rename moves `queries/<old>/` before
     // install (a failed move keeps the rename and says so), the form closes, and the keychain
-    // follows off the UI thread. `typed` holds the DB and SSH passwords and key passphrases, and
-    // the secrets typed for each jump host.
+    // follows off the UI thread. `typed` holds the DB and SSH passwords and key passphrases, the
+    // secrets typed for each jump host, and the proxy password.
     #[allow(clippy::too_many_arguments)]
     fn finish_connection_write(
         &mut self,
@@ -5883,7 +5897,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (password, key_passphrase, ssh_password, ssh_passphrase, hops) = typed;
+        let (password, key_passphrase, ssh_password, ssh_passphrase, hops, proxy_password) = typed;
         let reads_key =
             |ws: &Workspace, name: &str| ws.declared(name).is_some_and(|c| c.tls_key().is_some());
         let key_before = reads_key(&base, old_name);
@@ -5896,7 +5910,7 @@ impl Shell {
         let folder =
             folder.map(|(old, new)| format!("Move queries/{old} to queries/{new} by hand."));
         let follow = password_follow(&base, old_name, plan.workspace(), name, password.is_some());
-        let proxy_move = proxy_password_move(&base, old_name, plan.workspace(), name);
+        let proxy = proxy_follow(&base, old_name, plan.workspace(), name);
         // A new connection has no old passphrase slot, so its key comes from the written plan.
         let passphrase_from = base
             .key_passphrase_target(old_name)
@@ -5917,9 +5931,7 @@ impl Shell {
         }
         self.close_connection_form(window, cx);
         self.follow_password(follow, password, name, window, cx);
-        if let Some((from, to)) = proxy_move {
-            self.follow_proxy_password(from, to, name, window, cx);
-        }
+        self.follow_proxy_password(proxy, proxy_password, name, window, cx);
         if let Some(from) = passphrase_from {
             self.follow_key_passphrase(
                 from,
@@ -6063,21 +6075,26 @@ impl Shell {
         .detach();
     }
 
-    // A rename that keeps the proxy login carries its proxy password to the new name, off the
-    // UI thread; nothing stored under the old name is nothing to move.
+    // The proxy password follows the saved connection off the UI thread: a typed one is stored
+    // at its pinned entry, a rename under one login moves it, and an entry whose login is gone
+    // is dropped.
     fn follow_proxy_password(
         &mut self,
-        from: SecretKey,
-        to: SecretKey,
+        follow: ProxyFollow,
+        typed: Option<Secret>,
         name: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if follow.moved.is_none() && follow.drops.is_empty() && typed.is_none() {
+            return;
+        }
         let store = Arc::clone(&self.services.store);
         let name = name.to_owned();
-        let moved = cx.background_spawn(async move { move_secret(&*store, &from, &to) });
+        let applied = cx
+            .background_spawn(async move { apply_proxy_follow(&*store, &follow, typed.as_ref()) });
         cx.spawn_in(window, async move |_, cx| {
-            if let Err(e) = moved.await {
+            if let Err(e) = applied.await {
                 let detail = format!("{e}. Store the proxy password again for {name}.");
                 let _ = cx.update(|window, cx| {
                     show_error("Proxy password not saved", detail, window, cx)

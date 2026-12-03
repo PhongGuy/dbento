@@ -392,17 +392,37 @@ pub struct ProxyConfig {
 impl ProxyConfig {
     /// `<type>://<user>@<host>:<port>`, an IPv6 host bracketed; None without a user.
     pub fn login(&self) -> Option<String> {
-        let user = self.user.as_deref()?;
-        let host = if self.host.contains(':') && !self.host.starts_with('[') {
-            format!("[{}]", self.host)
-        } else {
-            self.host.clone()
-        };
-        Some(format!(
-            "{}://{user}@{host}:{}",
-            self.kind.name(),
-            self.port
-        ))
+        proxy_login(self.kind, &self.host, self.port, self.user.as_deref())
+    }
+}
+
+// The proxy keychain account: the loaded table and the dialog's spec must name the same entry.
+pub(crate) fn proxy_login(
+    kind: ProxyKind,
+    host: &str,
+    port: u16,
+    user: Option<&str>,
+) -> Option<String> {
+    let user = user?;
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    Some(format!("{}://{user}@{host}:{port}", kind.name()))
+}
+
+/// Whether `engine` dials a TCP server a proxy can reach: what the loader accepts a `proxy` table on.
+pub fn proxy_engine(engine: Engine) -> bool {
+    match engine {
+        Engine::Postgres
+        | Engine::Mysql
+        | Engine::Mssql
+        | Engine::Surrealdb
+        | Engine::Redis
+        | Engine::Mongodb
+        | Engine::Dynamodb => true,
+        Engine::S3 | Engine::Sqlite | Engine::Duckdb | Engine::Libsql => false,
     }
 }
 
@@ -2408,13 +2428,13 @@ impl ConnectionConfig {
                     "`proxy` and `ssh` cannot both be set; a connection takes one route".to_owned(),
                 ));
             }
+            if !proxy_engine(engine) {
+                return Err(invalid(format!(
+                    "`proxy` is not valid for {}",
+                    engine.name()
+                )));
+            }
             match engine {
-                Engine::S3 | Engine::Sqlite | Engine::Duckdb | Engine::Libsql => {
-                    return Err(invalid(format!(
-                        "`proxy` is not valid for {}",
-                        engine.name()
-                    )));
-                }
                 Engine::Postgres if config.host.as_deref().is_some_and(|h| h.starts_with('/')) => {
                     return Err(invalid(
                         "a postgres socket cannot be reached through a proxy".to_owned(),
@@ -2448,7 +2468,11 @@ impl ConnectionConfig {
                 | Engine::Surrealdb
                 | Engine::Redis
                 | Engine::Mongodb
-                | Engine::Dynamodb => {}
+                | Engine::Dynamodb
+                | Engine::S3
+                | Engine::Sqlite
+                | Engine::Duckdb
+                | Engine::Libsql => {}
             }
             config.proxy = Some(proxy_config(proxy).map_err(invalid)?);
         }

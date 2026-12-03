@@ -1,7 +1,7 @@
 //! Renames found between two versions of dbento.toml, and moving a secret without overwriting.
 use dbento_core::{
     Adopted, MemoryStore, RenameMatch, Secret, SecretError, SecretKey, SecretRename, SecretStore,
-    Workspace, adopt_secret, proxy_password_move, secret_renames,
+    Workspace, adopt_secret, apply_proxy_follow, proxy_follow, proxy_password_move, secret_renames,
 };
 use std::path::{Path, PathBuf};
 
@@ -471,4 +471,167 @@ fn the_proxy_password_moves_only_between_two_names_with_one_login() {
         )
         .is_empty()
     );
+}
+
+fn proxied_as(name: &str, user: &str, port: u16) -> String {
+    proxied(name, user).replace("port = 3128", &format!("port = {port}"))
+}
+
+fn target(w: &Workspace, name: &str) -> SecretKey {
+    w.proxy_password_target(name).unwrap()
+}
+
+#[test]
+fn an_unchanged_proxy_only_names_its_target() {
+    let w = ws(&proxied("a", "alice"));
+    let f = proxy_follow(&w, "a", &w, "a");
+    assert_eq!(f.moved, None);
+    assert!(f.drops.is_empty());
+    assert_eq!(f.to, Some(target(&w, "a")));
+}
+
+#[test]
+fn a_rename_with_one_login_moves_the_entry() {
+    let (old, new) = (ws(&proxied("a", "alice")), ws(&proxied("b", "alice")));
+    let f = proxy_follow(&old, "a", &new, "b");
+    assert_eq!(f.moved, Some((target(&old, "a"), target(&new, "b"))));
+    assert!(f.drops.is_empty());
+    assert_eq!(f.to, Some(target(&new, "b")));
+    assert_eq!(proxy_password_move(&old, "a", &new, "b"), f.moved);
+}
+
+#[test]
+fn a_changed_login_drops_the_old_entry() {
+    let old = ws(&proxied("a", "alice"));
+    for new in [
+        ws(&proxied("a", "bob")),
+        ws(&proxied_as("a", "alice", 3129)),
+        ws(&proxied("b", "bob")),
+    ] {
+        let name = new.connections()[0].name().to_owned();
+        let f = proxy_follow(&old, "a", &new, &name);
+        assert_eq!(f.moved, None, "{name}");
+        assert_eq!(f.drops, vec![target(&old, "a")], "{name}");
+        assert_eq!(f.to, Some(target(&new, &name)), "{name}");
+        assert!(!f.drops.contains(&target(&new, &name)));
+    }
+}
+
+#[test]
+fn a_removed_proxy_or_user_drops_the_old_entry() {
+    let old = ws(&proxied("a", "alice"));
+    let plain = ws(&pg("a", "h", "u", "d", "secret = \"none\"\n"));
+    let no_user = ws(&proxied("a", "alice").replace("user = \"alice\"\n", ""));
+    for new in [plain, no_user] {
+        let f = proxy_follow(&old, "a", &new, "a");
+        assert_eq!(f.moved, None);
+        assert_eq!(f.drops, vec![target(&old, "a")]);
+        assert_eq!(f.to, None);
+    }
+}
+
+#[test]
+fn a_new_proxy_or_connection_only_names_its_target() {
+    let new = ws(&proxied("a", "alice"));
+    let plain = ws(&pg("a", "h", "u", "d", "secret = \"none\"\n"));
+    let empty = ws("");
+    for old in [plain, empty] {
+        let f = proxy_follow(&old, "a", &new, "a");
+        assert_eq!(
+            (f.moved, f.drops, f.to),
+            (None, vec![], Some(target(&new, "a")))
+        );
+    }
+}
+
+#[test]
+fn applying_a_follow_matches_every_row_of_the_keychain_table() {
+    let store = MemoryStore::new();
+    let a = ws(&proxied("a", "alice"));
+    let ka = target(&a, "a");
+    store.set(&ka, &Secret::new("old")).unwrap();
+    // Unchanged: nothing moves; a typed password overwrites.
+    apply_proxy_follow(&store, &proxy_follow(&a, "a", &a, "a"), None).unwrap();
+    assert_eq!(value(&store, &ka).as_deref(), Some("old"));
+    apply_proxy_follow(
+        &store,
+        &proxy_follow(&a, "a", &a, "a"),
+        Some(&Secret::new("new")),
+    )
+    .unwrap();
+    assert_eq!(value(&store, &ka).as_deref(), Some("new"));
+    // Renamed, same login: the entry moves.
+    let b = ws(&proxied("b", "alice"));
+    let kb = target(&b, "b");
+    apply_proxy_follow(&store, &proxy_follow(&a, "a", &b, "b"), None).unwrap();
+    assert_eq!(
+        (value(&store, &ka), value(&store, &kb).as_deref()),
+        (None, Some("new"))
+    );
+    // Login changed: the old entry goes and the typed one lands at the new key.
+    let bob = ws(&proxied("b", "bob"));
+    let kbob = target(&bob, "b");
+    apply_proxy_follow(
+        &store,
+        &proxy_follow(&b, "b", &bob, "b"),
+        Some(&Secret::new("bobs")),
+    )
+    .unwrap();
+    assert_eq!(
+        (value(&store, &kb), value(&store, &kbob).as_deref()),
+        (None, Some("bobs"))
+    );
+    // Proxy removed: the entry goes, and a typed password has nowhere to land.
+    let plain = ws(&pg("b", "h", "u", "d", "secret = \"none\"\n"));
+    apply_proxy_follow(
+        &store,
+        &proxy_follow(&bob, "b", &plain, "b"),
+        Some(&Secret::new("x")),
+    )
+    .unwrap();
+    assert_eq!(value(&store, &kbob), None);
+}
+
+#[test]
+fn a_rename_with_a_typed_password_stores_it_and_deletes_the_old_entry() {
+    let store = MemoryStore::new();
+    let (a, b) = (ws(&proxied("a", "alice")), ws(&proxied("b", "alice")));
+    store.set(&target(&a, "a"), &Secret::new("old")).unwrap();
+    let f = proxy_follow(&a, "a", &b, "b");
+    apply_proxy_follow(&store, &f, Some(&Secret::new("typed"))).unwrap();
+    assert_eq!(value(&store, &target(&b, "b")).as_deref(), Some("typed"));
+    assert_eq!(value(&store, &target(&a, "a")), None);
+}
+
+struct FailingSet(MemoryStore);
+impl SecretStore for FailingSet {
+    fn get(&self, k: &SecretKey) -> Result<Option<Secret>, SecretError> {
+        self.0.get(k)
+    }
+    fn set(&self, _: &SecretKey, _: &Secret) -> Result<(), SecretError> {
+        Err(SecretError::Failed {
+            message: "locked".into(),
+        })
+    }
+    fn delete(&self, k: &SecretKey) -> Result<(), SecretError> {
+        self.0.delete(k)
+    }
+}
+
+#[test]
+fn a_failed_write_keeps_the_old_entry() {
+    let (a, bob) = (ws(&proxied("a", "alice")), ws(&proxied("a", "bob")));
+    let failing = FailingSet(MemoryStore::new());
+    failing
+        .0
+        .set(&target(&a, "a"), &Secret::new("old"))
+        .unwrap();
+    let f = proxy_follow(&a, "a", &bob, "a");
+    assert!(apply_proxy_follow(&failing, &f, Some(&Secret::new("new"))).is_err());
+    assert_eq!(value(&failing, &target(&a, "a")).as_deref(), Some("old"));
+    // A failed delete comes after the new entry is written.
+    let deleting = FailingDelete(MemoryStore::new());
+    deleting.set(&target(&a, "a"), &Secret::new("old")).unwrap();
+    assert!(apply_proxy_follow(&deleting, &f, Some(&Secret::new("new"))).is_err());
+    assert_eq!(value(&deleting, &target(&bob, "a")).as_deref(), Some("new"));
 }
