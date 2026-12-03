@@ -24,8 +24,16 @@ use tokio::process::{ChildStdin, ChildStdout};
 use super::openssh::{PIPE_GRACE, STDERR_CAP, tail};
 use crate::group::{TERM_GRACE, signal_group};
 
-/// The groups whose leader the reaper has not yet seen through to an empty group.
-static LIVE: LazyLock<Mutex<HashMap<u32, Arc<ProxyReport>>>> = LazyLock::new(Mutex::default);
+/// The live proxy groups, and whether [`stop_all`] has closed this process to new ones.
+#[derive(Default)]
+struct Registry {
+    /// The groups whose leader the reaper has not yet seen through to an empty group.
+    live: HashMap<u32, Arc<ProxyReport>>,
+    /// Set by [`stop_all`] and never cleared outside tests: every caller is on its way out.
+    closed: bool,
+}
+
+static LIVE: LazyLock<Mutex<Registry>> = LazyLock::new(Mutex::default);
 
 /// Added to the exit message when the shell could not find the command.
 const NOT_FOUND_HINT: &str = " (the shell found no such command; an app started from the desktop may have a shorter PATH than your terminal)";
@@ -242,6 +250,11 @@ pub(crate) fn spawn(
     home: &Path,
 ) -> Result<(ProxyStream, Arc<ProxyReport>), String> {
     let fail = |e: &dyn Display| format!("ProxyCommand `{command}` could not start: {e}");
+    let closed = || format!("ProxyCommand `{command}` was not started: Dbento is shutting down");
+    // Checked before the fork, so nothing starts once a stop has begun.
+    if locked(&LIVE).closed {
+        return Err(closed());
+    }
     let mut cmd = Command::new(shell);
     cmd.arg("-c")
         .arg(format!("exec {command}"))
@@ -272,8 +285,18 @@ pub(crate) fn spawn(
         status: OnceLock::new(),
         signalled: AtomicBool::new(false),
     });
-    // Registered before the reaper starts, so its removal always follows this insert.
-    locked(&LIVE).insert(pgid, Arc::clone(&report));
+    // Registered before the reaper starts, so its removal always follows this insert. A stop
+    // that closed the registry since the check above has already taken its snapshot, so this
+    // child would escape it: abandon it instead.
+    {
+        let mut registry = locked(&LIVE);
+        if registry.closed {
+            drop(registry);
+            abandon(child);
+            return Err(closed());
+        }
+        registry.live.insert(pgid, Arc::clone(&report));
+    }
     drain_stderr(stderr, Arc::clone(&report));
     reap(child, pgid, Arc::clone(&report));
     let stream = ProxyStream {
@@ -324,16 +347,22 @@ fn reap(mut child: Child, pgid: u32, report: Arc<ProxyReport>) {
             // An emptied group's ESRCH is harmless.
             signal_group(pgid, "-KILL");
         }
-        locked(&LIVE).remove(&pgid);
+        locked(&LIVE).live.remove(&pgid);
     });
 }
 
 /// Stop every live proxy group: SIGTERM now, SIGKILL to any still registered after 500 ms.
+/// Closes the registry first, under the same lock, so no proxy starts after the snapshot.
 pub(crate) fn stop_all() {
-    let snapshot: Vec<(u32, Arc<ProxyReport>)> = locked(&LIVE)
-        .iter()
-        .map(|(pgid, report)| (*pgid, Arc::clone(report)))
-        .collect();
+    let snapshot: Vec<(u32, Arc<ProxyReport>)> = {
+        let mut registry = locked(&LIVE);
+        registry.closed = true;
+        registry
+            .live
+            .iter()
+            .map(|(pgid, report)| (*pgid, Arc::clone(report)))
+            .collect()
+    };
     for (pgid, report) in &snapshot {
         // A leader that already exited keeps its own status; only its leftovers are stopped.
         if report.status().is_none() {
@@ -343,10 +372,10 @@ pub(crate) fn stop_all() {
     }
     let deadline = Instant::now() + STOP_ALL_GRACE;
     let remaining = || {
-        let live = locked(&LIVE);
+        let registry = locked(&LIVE);
         snapshot
             .iter()
-            .filter(|(pgid, _)| live.contains_key(pgid))
+            .filter(|(pgid, _)| registry.live.contains_key(pgid))
             .map(|(pgid, _)| *pgid)
             .collect::<Vec<u32>>()
     };
@@ -363,7 +392,13 @@ pub(crate) fn stop_all() {
 /// The process groups now registered.
 #[cfg(test)]
 pub(crate) fn live_groups() -> Vec<u32> {
-    locked(&LIVE).keys().copied().collect()
+    locked(&LIVE).live.keys().copied().collect()
+}
+
+/// Lets proxies start again after a test's [`stop_all`].
+#[cfg(test)]
+pub(crate) fn reopen() {
+    locked(&LIVE).closed = false;
 }
 
 /// Whether `pid` is a live process (`ps -o stat= -p <pid>`); a zombie counts as gone.
@@ -383,13 +418,25 @@ pub(crate) fn alive(pid: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{SERIAL, alive, live_groups, shell_from, spawn, stop_all};
+    use super::{ProxyStream, SERIAL, alive, live_groups, reopen, shell_from, spawn, stop_all};
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     const SH: &str = "/bin/sh";
+
+    /// Reopens the spawn latch on drop, so a failed assertion cannot leave it closed for the
+    /// next test. Declare it after the `SERIAL` guard: it then drops, and reopens, first.
+    struct Reopen;
+
+    impl Drop for Reopen {
+        fn drop(&mut self) {
+            reopen();
+        }
+    }
+
+    const SHUTTING_DOWN: &str = "was not started: Dbento is shutting down";
 
     /// Polls `done` every 20 ms, failing once `limit` has passed.
     async fn settles(what: &str, limit: Duration, done: impl Fn() -> bool) {
@@ -629,6 +676,7 @@ mod tests {
     #[tokio::test]
     async fn stop_proxies_ends_every_live_proxy_within_its_bound() {
         let _serial = SERIAL.lock().await;
+        let _reopen = Reopen;
         let home = tempfile::tempdir().unwrap();
         let file = home.path().join("child.pid");
         let (a, ra) = spawn(Path::new(SH), "sleep 30", home.path()).unwrap();
@@ -671,6 +719,7 @@ mod tests {
     #[tokio::test]
     async fn stop_proxies_keeps_the_own_exit_of_a_proxy_only_clearing_its_children() {
         let _serial = SERIAL.lock().await;
+        let _reopen = Reopen;
         let home = tempfile::tempdir().unwrap();
         // The leader exits 3 by itself; its child ignores SIGTERM, so the reaper holds the
         // group registered through its grace while it clears it.
@@ -693,10 +742,73 @@ mod tests {
 
     #[tokio::test]
     async fn a_shell_that_cannot_start_says_so() {
+        let _serial = SERIAL.lock().await;
         let home = tempfile::tempdir().unwrap();
         match spawn(Path::new("/nonexistent/dbento-shell"), "cat", home.path()) {
             Err(e) => assert!(e.starts_with("ProxyCommand `cat` could not start: "), "{e}"),
             Ok(_) => panic!("a missing shell started"),
         }
+    }
+
+    #[tokio::test]
+    async fn after_stop_proxies_no_new_proxy_starts() {
+        let _serial = SERIAL.lock().await;
+        let _reopen = Reopen;
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("started.pid");
+        stop_all();
+        let cmd = format!("sh -c 'echo $$ > {}; exec cat'", file.display());
+        match spawn(Path::new(SH), &cmd, home.path()) {
+            Err(e) => assert_eq!(e, format!("ProxyCommand `{cmd}` {SHUTTING_DOWN}")),
+            Ok(_) => panic!("a proxy started after stop_proxies"),
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!file.exists(), "no process ran");
+    }
+
+    #[tokio::test]
+    async fn stopping_proxies_returns_the_body_value_and_closes_the_latch() {
+        let _serial = SERIAL.lock().await;
+        let _reopen = Reopen;
+        assert_eq!(crate::ssh::stopping_proxies(|| 7), 7);
+        let home = tempfile::tempdir().unwrap();
+        match spawn(Path::new(SH), "cat", home.path()) {
+            Err(e) => assert_eq!(e, format!("ProxyCommand `cat` {SHUTTING_DOWN}")),
+            Ok(_) => panic!("a proxy started after stopping_proxies"),
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_proxies_stops_them_when_its_body_panics() {
+        let _serial = SERIAL.lock().await;
+        let _reopen = Reopen;
+        let home = tempfile::tempdir().unwrap();
+        // Ignores SIGTERM and never reads its input, so only stop_all's SIGKILL ends it.
+        let cmd = "sh -c 'trap \"\" TERM HUP; exec sleep 600'";
+        // Held outside the body, as russh's session task holds a live stream: the stream's
+        // own drop cannot be what stops the command.
+        let held: std::sync::Mutex<Option<ProxyStream>> = std::sync::Mutex::new(None);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::ssh::stopping_proxies(|| {
+                let (stream, _report) = spawn(Path::new(SH), cmd, home.path()).unwrap();
+                *held.lock().unwrap() = Some(stream);
+                panic!("the body panics");
+            })
+        }));
+        let payload = unwound.expect_err("the panic resumes after the stop");
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"the body panics"));
+        let pgid = held
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(ProxyStream::pgid)
+            .unwrap();
+        settles(
+            "the proxy is stopped by the unwind",
+            Duration::from_secs(1),
+            || !alive(pgid),
+        )
+        .await;
+        drop(held);
     }
 }
