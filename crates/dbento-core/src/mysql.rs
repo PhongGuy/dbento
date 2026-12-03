@@ -389,7 +389,7 @@ impl KillDoor {
         let attempt = async {
             let side = match self.dial.conn().await {
                 Ok(side) => side,
-                Err(Dialed::Ssh(e)) => return Kill::Unreachable(e.to_string()),
+                Err(Dialed::Route(e)) => return Kill::Unreachable(e.to_string()),
                 Err(Dialed::Mysql(e)) => return Kill::Unreachable(e.to_string()),
             };
             let mut side = Guarded::new(side);
@@ -861,10 +861,10 @@ impl Driver for MysqlDriver {
             .init(vec!["SET NAMES utf8mb4"])
             .ssl_opts(ssl)
             .into();
-        let dial = MyDial::new(opts, conn, &params.dialer)?;
+        let dial = MyDial::new(opts, conn, &params.dialer);
         let handshake = async {
             let mut c = dial.conn().await.map_err(|e| match e {
-                Dialed::Ssh(e) => e,
+                Dialed::Route(e) => e,
                 Dialed::Mysql(e) => connect_error(conn, &e),
             })?;
             let (version, lower_case, opened_on): (String, u8, Option<String>) = c

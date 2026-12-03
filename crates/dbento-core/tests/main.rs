@@ -128,6 +128,7 @@ mod pg_tls;
 mod pg_values;
 mod proxy_route;
 mod proxy_secrets;
+mod proxy_sql;
 mod proxy_support;
 mod query_language;
 mod redis_catalog;
