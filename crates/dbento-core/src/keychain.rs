@@ -81,7 +81,8 @@ impl SecretStore for KeychainStore {
 
 /// The keychain account for `key`: a JSON array of workspace directory and connection, then the
 /// slot's tag and its pin, the path with forward slashes so one workspace has one account on
-/// every OS. A password ends in a fixed-length digest of its pin; the legacy password has no tag.
+/// every OS. A password or proxy password ends in a fixed-length digest of its pin; the legacy
+/// password has no tag.
 fn account(key: &SecretKey) -> String {
     let path = key.workspace_dir().to_string_lossy().replace('\\', "/");
     match key.slot() {
@@ -109,6 +110,11 @@ fn account(key: &SecretKey) -> String {
             key.ssh_login().unwrap_or_default()
         ])
         .to_string(),
+        Slot::ProxyPassword => {
+            let login = key.pin().unwrap_or_default();
+            let digest = hex::encode(&Sha256::digest(login.as_bytes())[..16]);
+            serde_json::json!([path, key.connection(), "proxy_password", digest]).to_string()
+        }
         Slot::SshJumpKeyPassphrase => serde_json::json!([
             path,
             key.connection(),
@@ -325,6 +331,24 @@ mod tests {
                 "a-b",
                 "ops@jump:2222"
             ))
+        );
+    }
+
+    #[test]
+    fn the_proxy_password_account_ends_in_the_digest_of_its_login() {
+        let login = "socks5://alice@proxy.corp:1080";
+        let digest = hex::encode(&Sha256::digest(login.as_bytes())[..16]);
+        let key = SecretKey::proxy_password("/home/u/w", "a-b", login);
+        assert_eq!(
+            account(&key),
+            format!(r#"["/home/u/w","a-b","proxy_password","{digest}"]"#)
+        );
+        let other = SecretKey::proxy_password("/home/u/w", "a-b", "socks5://alice@evil:1080");
+        assert_ne!(account(&key), account(&other));
+        let long = format!("http://alice@{}.example:3128", "h".repeat(2000));
+        assert_eq!(
+            account(&SecretKey::proxy_password("/home/u/w", "a-b", long)).len(),
+            account(&key).len()
         );
     }
 }

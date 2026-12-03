@@ -1,7 +1,9 @@
 //! A connection's keys as `dbento.toml` writes them, for building or editing one entry.
 
 use crate::folder::FolderPath;
-use crate::workspace::{AuthLevel, Color, Databases, Engine, SecretSource, SshAuth, TlsMode};
+use crate::workspace::{
+    AuthLevel, Color, Databases, Engine, ProxyKind, SecretSource, SshAuth, TlsMode,
+};
 
 /// A connection's keys as written in `dbento.toml`; `None` means the key is absent.
 #[non_exhaustive]
@@ -59,6 +61,8 @@ pub struct ConnectionSpec {
     pub consistent_read: Option<bool>,
     /// The `[connections.<name>.ssh]` sub-table.
     pub ssh: Option<SshSpec>,
+    /// The `[connections.<name>.proxy]` sub-table.
+    pub proxy: Option<ProxySpec>,
     /// `virtual_hosted` (S3).
     pub virtual_hosted: Option<bool>,
     /// `buckets` (S3).
@@ -99,6 +103,32 @@ impl SshSpec {
     }
 }
 
+/// A connection's `[connections.<name>.proxy]` keys as written.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxySpec {
+    /// `type`.
+    pub kind: ProxyKind,
+    /// `host`.
+    pub host: String,
+    /// `port`.
+    pub port: u16,
+    /// `user`.
+    pub user: Option<String>,
+}
+
+impl ProxySpec {
+    /// A spec without `user`.
+    pub fn new(kind: ProxyKind, host: impl Into<String>, port: u16) -> ProxySpec {
+        ProxySpec {
+            kind,
+            host: host.into(),
+            port,
+            user: None,
+        }
+    }
+}
+
 impl ConnectionSpec {
     /// A spec with only `engine` set.
     pub fn new(engine: Engine) -> Self {
@@ -129,6 +159,7 @@ impl ConnectionSpec {
             profile: None,
             consistent_read: None,
             ssh: None,
+            proxy: None,
             virtual_hosted: None,
             buckets: None,
             url: None,

@@ -67,13 +67,13 @@ A connection name matches `[A-Za-z0-9_-]+`.
 | Engine | Required | Optional |
 | --- | --- | --- |
 | `sqlite`, `duckdb` | `path` (relative paths resolve against the workspace folder) | none |
-| `postgres` | `host`, `database`, `user` | `port` (5432), `secret`, `tls`, `tls_ca`, `tls_cert`, `tls_key`, `settings`, `databases`, `ssh` |
-| `mysql` | `host`, `user` | `database`, `port` (3306), `secret`, `tls`, `tls_ca`, `tls_cert`, `tls_key`, `ssh` |
-| `mssql` | `host`, `user` | `database`, `port` (1433), `secret`, `tls`, `tls_ca`, `databases`, `read_only_user`, `ssh` |
-| `mongodb` | `uri` (`mongodb://` or `mongodb+srv://`) | `secret`, only with a user in `uri` (`"none"` is always accepted), `ssh` |
-| `surrealdb` | `host`, `namespace`, `database` | `port` (8000), `user`, `auth_level` (`root`, `namespace` or `database`, required with `user`), `secret` (only with `user`; `"none"` is always accepted), `tls`, `tls_ca`, `ssh` |
-| `redis` | none | `host` (`127.0.0.1`), `port` (6379), `database` (a DB index, `0`), `user`, `secret`, `tls`, `tls_ca`, `tls_cert`, `tls_key`, `ssh` |
-| `dynamodb` | none | `region`, `endpoint`, `access_key_id`, `profile`, `secret` (only with `access_key_id`, and never `"none"` there), `consistent_read` (bool), `ssh` |
+| `postgres` | `host`, `database`, `user` | `port` (5432), `secret`, `tls`, `tls_ca`, `tls_cert`, `tls_key`, `settings`, `databases`, `ssh`, `proxy` |
+| `mysql` | `host`, `user` | `database`, `port` (3306), `secret`, `tls`, `tls_ca`, `tls_cert`, `tls_key`, `ssh`, `proxy` |
+| `mssql` | `host`, `user` | `database`, `port` (1433), `secret`, `tls`, `tls_ca`, `databases`, `read_only_user`, `ssh`, `proxy` |
+| `mongodb` | `uri` (`mongodb://` or `mongodb+srv://`) | `secret`, only with a user in `uri` (`"none"` is always accepted), `ssh`, `proxy` |
+| `surrealdb` | `host`, `namespace`, `database` | `port` (8000), `user`, `auth_level` (`root`, `namespace` or `database`, required with `user`), `secret` (only with `user`; `"none"` is always accepted), `tls`, `tls_ca`, `ssh`, `proxy` |
+| `redis` | none | `host` (`127.0.0.1`), `port` (6379), `database` (a DB index, `0`), `user`, `secret`, `tls`, `tls_ca`, `tls_cert`, `tls_key`, `ssh`, `proxy` |
+| `dynamodb` | none | `region`, `endpoint`, `access_key_id`, `profile`, `secret` (only with `access_key_id`, and never `"none"` there), `consistent_read` (bool), `ssh`, `proxy` |
 | `s3` | none | `region`, `endpoint`, `access_key_id`, `profile`, `secret` (only with `access_key_id`, and never `"none"` there), `virtual_hosted` (bool, only with `endpoint`), `buckets` (a non-empty list of distinct bucket names, each without whitespace, a comma or `/`) |
 | `libsql` | `url` | `secret` (`"keychain"` by default, `"none"` for a server without auth), `tls_ca` |
 
@@ -103,6 +103,7 @@ Further rules:
   no user, query or fragment; a `tls` parameter is refused with a pointer to
   `http://127.0.0.1:<port>` for a local server without TLS.
 - `ssh` is a sub-table; see [SSH tunnels](#ssh-tunnels).
+- `proxy` is a sub-table; see [Proxies](#proxies).
 
 ## SSH tunnels
 
@@ -289,6 +290,49 @@ passphrases saved by DBeaver or Beekeeper Studio go to the keychain under the lo
 resolves to; one already there is kept. Every SSH secret still missing is listed as a
 `dbento secret set` step.
 
+## Proxies
+
+A server connection (`postgres`, `mysql`, `mssql`, `surrealdb`, `redis`, `mongodb` or `dynamodb`) may
+be reached through a SOCKS5 or HTTP CONNECT proxy, written as a sub-table directly under its entry:
+
+```toml
+[connections.prod.proxy]
+type = "socks5"
+host = "proxy.corp"
+port = 1080
+user = "alice"
+```
+
+| Key | Meaning |
+| --- | --- |
+| `type` (required) | `"socks5"` or `"http"` (an HTTP proxy's `CONNECT` tunnel) |
+| `host` (required) | the proxy host |
+| `port` (required) | the proxy port, 1-65535 |
+| `user` | the proxy user; without it no proxy password is looked up and the proxy is offered no auth |
+
+The connection's own host is sent to the proxy unresolved, so its name is resolved at the proxy,
+and TLS still checks the certificate against the database host, not the proxy. The proxy user
+and password are sent to the proxy in clear (SOCKS5 user/password auth, or HTTP Basic), so use a
+proxy you trust on a network you trust. A derived child connection uses its parent's proxy.
+A stored database password is tied to the proxy's type, host and port as well, so one saved
+without a proxy, or for another proxy, is not sent through this one.
+
+Refused with `invalid` when the file is read:
+
+- `proxy` together with `ssh`: a connection takes one route;
+- `proxy` on `s3`, `sqlite`, `duckdb` or `libsql`;
+- `proxy` on a Postgres connection whose `host` is a unix socket directory (starts with `/`);
+- `proxy` on a MongoDB connection whose `uri` names a unix socket host (ending in `.sock`);
+- `proxy` on a DynamoDB connection whose `endpoint` uses plain `http` (any letter case), even to
+  a loopback address;
+- a `type` other than `"socks5"` or `"http"`;
+- an empty or blank `host`, or a `host` holding whitespace or a control character;
+- a `port` of 0;
+- an empty `user`, a `user` over 255 bytes, or one holding `:` or a control character.
+
+A missing `type`, `host` or `port`, or any other key in the table, is refused with `parse`, and a
+`password` key is refused as a secret.
+
 ## Secrets
 
 No secret is ever written in `dbento.toml`.
@@ -330,6 +374,12 @@ host's resolved `user@host:port` and sent only to that login, so a changed jump 
 reuse the entry. A jump host's password has no environment variable. A jump host's key is opened
 with its own stored passphrase first, then with the connection's key passphrase (the keychain
 entry, or `DBENTO_SSH_KEY_PASSPHRASE_<NAME>`).
+
+A proxy password is used only with `proxy.user`. It is kept in the OS keychain beside the
+database secret, tied to `<type>://<user>@<host>:<port>` (an IPv6 host in `[]`), so a changed
+proxy type, host, port or user does not reuse it. When the keychain has none it is read from
+`DBENTO_PROXY_PASSWORD_<NAME>`, `<NAME>` being the connection name, or a derived child's parent,
+upper-cased with `-` written `_`.
 
 The full MongoDB driver syntax check is not part of the format: Dbento runs it when it connects
 and when it saves a connection, so a malformed but secret-free uri fails that one connection only.
