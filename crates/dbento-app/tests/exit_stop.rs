@@ -1,0 +1,297 @@
+//! ProxyCommand stop on fatal panics and signals. Each scenario runs in a child of this test
+//! binary: a hook or signal watcher changes the whole process, and a stop is permanent.
+#![cfg(unix)]
+use std::io::Read;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+use dbento_core::{SshEnv, SshHome, SshSecrets, StatePaths, Workspace, probe_host_key};
+
+/// Names the child scenario to run; unset, every child test returns at once.
+const CHILD: &str = "DBENTO_TEST_EXIT_CHILD";
+/// The directory the parent prepared for the child.
+const DIR: &str = "DBENTO_TEST_EXIT_DIR";
+
+/// The system `ssh`; CI must have one, elsewhere its absence skips the test.
+fn system_ssh() -> Option<PathBuf> {
+    let found = std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .filter(|d| d.is_absolute())
+            .map(|d| d.join("ssh"))
+            .find(|p| p.is_file())
+    });
+    assert!(
+        found.is_some() || std::env::var_os("CI").is_none(),
+        "CI must have ssh"
+    );
+    found
+}
+
+fn pid_file(dir: &Path) -> PathBuf {
+    dir.join("proxy.pid")
+}
+
+/// A home whose `pxy` ProxyCommand writes its pid and stalls without reading its input, and
+/// a workspace whose `pg` connection tunnels through it. Nothing answers a direct dial.
+fn prepare(dir: &Path) {
+    let home = dir.join("home");
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(dir.join("proxy.sh"), "echo $$ > \"$1\"\nexec sleep 600\n").unwrap();
+    let dead = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let config = format!(
+        "Host pxy\n  HostName 127.0.0.1\n  Port {dead}\n  User tunnel\n  ConnectTimeout 60\n  ProxyCommand /bin/sh {} {}\n",
+        dir.join("proxy.sh").display(),
+        pid_file(dir).display()
+    );
+    std::fs::write(home.join(".ssh/config"), config).unwrap();
+    std::fs::create_dir_all(dir.join("ws")).unwrap();
+    std::fs::create_dir_all(dir.join("state")).unwrap();
+    std::fs::write(
+        dir.join("ws/dbento.toml"),
+        "dbento = 1\n[connections.pg]\nengine = \"postgres\"\nhost = \"db.internal\"\nport = 5432\ndatabase = \"d\"\nuser = \"u\"\ntls = \"off\"\n[connections.pg.ssh]\nhost = \"pxy\"\nauth = \"password\"\n",
+    )
+    .unwrap();
+}
+
+/// The pid in `file`, waiting up to `limit` for it.
+fn pid_within(file: &Path, limit: Duration) -> Option<u32> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(file)
+            && let Ok(pid) = text.trim().parse()
+        {
+            return Some(pid);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Whether `pid` is a live process; a zombie counts as gone.
+fn alive(pid: u32) -> bool {
+    let out = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stat = String::from_utf8_lossy(&out.stdout);
+    !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+}
+
+/// Asserts `pid` ends within `limit`.
+fn gone_within(pid: u32, limit: Duration, what: &str) {
+    let deadline = Instant::now() + limit;
+    while alive(pid) {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// SIGKILLs the proxy named in the pid file on drop if it still runs.
+struct KillOnDrop(PathBuf);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Some(pid) = pid_within(&self.0, Duration::ZERO)
+            && alive(pid)
+        {
+            let _ = Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .status();
+        }
+    }
+}
+
+/// A child killed and reaped on drop.
+struct Reaped(Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Runs child test `name` of this binary against the prepared `dir`, core dumps off.
+fn spawn_child(name: &str, dir: &Path) -> Reaped {
+    let child = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("ulimit -c 0; exec \"$0\" \"$@\"")
+        .arg(std::env::current_exe().unwrap())
+        .arg(format!("exit_stop::{name}"))
+        .args(["--exact", "--nocapture", "--test-threads=1"])
+        .env(CHILD, name)
+        .env(DIR, dir)
+        .env("HOME", dir.join("home"))
+        .env_remove("SSH_AUTH_SOCK")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    Reaped(child)
+}
+
+/// The child's status within `limit`, failing past it, with its stdout and stderr.
+fn finish(child: &mut Reaped, limit: Duration) -> (ExitStatus, String) {
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the child did not exit within {limit:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut out = String::new();
+    if let Some(mut s) = child.0.stdout.take() {
+        let _ = s.read_to_string(&mut out);
+    }
+    if let Some(mut s) = child.0.stderr.take() {
+        let _ = s.read_to_string(&mut out);
+    }
+    (status, out)
+}
+
+/// The prepared directory when this process is the child for `name`.
+fn child_dir(name: &str) -> Option<PathBuf> {
+    (std::env::var(CHILD).as_deref() == Ok(name)).then(|| std::env::var_os(DIR).unwrap().into())
+}
+
+/// Starts the host-key probe of `pg` on its own thread and runtime, which never returns
+/// while the ProxyCommand stalls, and gives the ProxyCommand's pid once it wrote it.
+fn start_proxy(dir: &Path) -> u32 {
+    let ssh = system_ssh().unwrap();
+    let at = dir.to_owned();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ws = Workspace::open(at.join("ws")).unwrap();
+        let conn = ws.declared("pg").unwrap();
+        let home = SshHome::new(at.join("home"), "tester")
+            .with_openssh(ssh, Some(at.join("home/.ssh/config")));
+        let env = SshEnv::new(home, StatePaths::in_dir(&at.join("state")).ssh_known_hosts);
+        let _ = rt.block_on(probe_host_key(&ws, conn, &env, &SshSecrets::default()));
+    });
+    pid_within(&pid_file(dir), Duration::from_secs(10))
+        .expect("the probe never started its ProxyCommand")
+}
+
+/// A fresh prepared directory, or `None` without a system ssh.
+fn prepared() -> Option<tempfile::TempDir> {
+    system_ssh()?;
+    let dir = tempfile::tempdir().unwrap();
+    prepare(dir.path());
+    Some(dir)
+}
+
+fn fatal_panic() {
+    panic!("a fatal panic on the installing thread");
+}
+
+#[test]
+fn child_main_thread_panic() {
+    let Some(dir) = child_dir("child_main_thread_panic") else {
+        return;
+    };
+    dbento_app::exit::stop_proxies_on_fatal_panic();
+    let pid = start_proxy(&dir);
+    // Caught here, not by libtest, so the probe is still alive while the pid is checked.
+    let caught = std::panic::catch_unwind(fatal_panic);
+    assert!(caught.is_err(), "the closure panicked");
+    gone_within(
+        pid,
+        Duration::from_secs(2),
+        "a main-thread panic left the proxy running",
+    );
+}
+
+#[test]
+fn a_panic_on_the_installing_thread_stops_the_proxy() {
+    let Some(dir) = prepared() else { return };
+    let _kill = KillOnDrop(pid_file(dir.path()));
+    let mut child = spawn_child("child_main_thread_panic", dir.path());
+    let (status, out) = finish(&mut child, Duration::from_secs(30));
+    assert!(status.success() && out.contains("1 passed"), "{out}");
+}
+
+extern "C" fn cannot_unwind() {
+    panic!("a panic inside an extern \"C\" function");
+}
+
+#[test]
+fn child_extern_c_panic() {
+    let Some(dir) = child_dir("child_extern_c_panic") else {
+        return;
+    };
+    dbento_app::exit::stop_proxies_on_fatal_panic();
+    start_proxy(&dir);
+    // Another thread, so only the cannot-unwind rule can make this panic fatal.
+    let _ = std::thread::spawn(|| cannot_unwind()).join();
+    panic!("the process outlived a panic that cannot unwind");
+}
+
+#[test]
+fn a_panic_that_cannot_unwind_stops_the_proxy_before_the_abort() {
+    let Some(dir) = prepared() else { return };
+    let _kill = KillOnDrop(pid_file(dir.path()));
+    let mut child = spawn_child("child_extern_c_panic", dir.path());
+    let (status, out) = finish(&mut child, Duration::from_secs(30));
+    assert_eq!(
+        status.signal(),
+        Some(libc::SIGABRT),
+        "the child aborts: {out}"
+    );
+    let pid = pid_within(&pid_file(dir.path()), Duration::ZERO).expect("the proxy ran");
+    gone_within(
+        pid,
+        Duration::from_secs(2),
+        "the abort left the proxy running",
+    );
+}
+
+async fn a_task_that_panics() -> u8 {
+    panic!("a task panic the runtime catches")
+}
+
+#[test]
+fn child_caught_task_panic() {
+    let Some(dir) = child_dir("child_caught_task_panic") else {
+        return;
+    };
+    dbento_app::exit::stop_proxies_on_fatal_panic();
+    let pid = start_proxy(&dir);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let joined = rt.block_on(async { tokio::spawn(a_task_that_panics()).await });
+    assert!(joined.is_err_and(|e| e.is_panic()), "the task panicked");
+    // Longer than a stop takes, so a wrongly fatal hook would have ended the proxy by now.
+    std::thread::sleep(Duration::from_secs(1));
+    let survived = alive(pid);
+    dbento_core::stop_proxies();
+    assert!(survived, "a caught task panic stopped a live proxy");
+}
+
+#[test]
+fn a_caught_task_panic_leaves_the_proxy_running() {
+    let Some(dir) = prepared() else { return };
+    let _kill = KillOnDrop(pid_file(dir.path()));
+    let mut child = spawn_child("child_caught_task_panic", dir.path());
+    let (status, out) = finish(&mut child, Duration::from_secs(30));
+    assert!(status.success() && out.contains("1 passed"), "{out}");
+}
