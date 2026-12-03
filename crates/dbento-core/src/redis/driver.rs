@@ -793,8 +793,8 @@ fn redis_settings(
 }
 
 /// A connection over an SSH channel or a proxied stream to the configured host, wrapped in
-/// TLS naming that host under `tls = "verify"`. redis-rs keeps its own driver guard private, so the driver is spawned
-/// here and its handle returned for the session to abort.
+/// TLS naming that host under `tls = "verify"`. redis-rs keeps its own driver guard private,
+/// so the driver is spawned here and its handle returned for the session to abort.
 async fn tunneled(
     dialer: &Dialer,
     conn: &ConnectionConfig,

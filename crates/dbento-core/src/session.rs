@@ -956,7 +956,7 @@ pub async fn connect(
     }
     // The workspace refuses a proxy beside an ssh table, and on engines without a TCP server.
     if let Some(proxy) = conn.proxy() {
-        let route = ProxyRoute::from_config(proxy, opts.proxy_secret.clone());
+        let route = ProxyRoute::from_config(proxy, opts.proxy_secret);
         params.dialer = Dialer::Proxy(Arc::new(route));
     }
     // Every engine's session holds the link, so dropping the session closes the tunnel.

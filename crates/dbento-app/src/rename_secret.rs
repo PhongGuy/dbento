@@ -7,8 +7,8 @@ use std::path::Path;
 
 use dbento_core::{
     ConnectionConfig, RenameMatch, SecretError, SecretKey, SecretRename, SecretStore, SshHome,
-    Workspace, adopt_secret, key_passphrase_env_var, proxy_password_move, resolve_ssh,
-    secret_env_var, ssh_key_passphrase_env_var, ssh_password_env_var,
+    Workspace, adopt_secret, key_passphrase_env_var, proxy_password_env_var, proxy_password_move,
+    resolve_ssh, secret_env_var, ssh_key_passphrase_env_var, ssh_password_env_var,
 };
 
 use crate::app::EnvLookup;
@@ -384,6 +384,11 @@ pub fn env_lines(r: &SecretRename, held: Held, env: &EnvLookup) -> Vec<String> {
             r.ssh,
             held.ssh_passphrase || held.ssh_passphrase_taken,
             ssh_key_passphrase_env_var,
+        ),
+        (
+            r.proxy,
+            held.proxy_password || held.proxy_password_taken,
+            proxy_password_env_var,
         ),
     ];
     // A SameLogin line repeats the targets, since the user decides whether it is the same login.

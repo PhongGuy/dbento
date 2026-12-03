@@ -950,7 +950,7 @@ struct RawProxy {
 }
 
 // The proxy table's own rules; which engines and routes may carry one is the caller's check.
-// The host and user are later written into a CONNECT request, so line breaks never pass.
+// No hostname holds whitespace, and a `:` in the user would split Basic's `user:password` pair.
 fn proxy_config(raw: RawProxy) -> Result<ProxyConfig, String> {
     let kind = ProxyKind::parse(&raw.kind)
         .ok_or_else(|| format!("proxy `type` `{}` must be \"socks5\" or \"http\"", raw.kind))?;

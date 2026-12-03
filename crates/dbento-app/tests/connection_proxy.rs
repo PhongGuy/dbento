@@ -7,8 +7,9 @@ use dbento_app::app::start;
 use dbento_app::connection_dialog::Field;
 use dbento_app::explorer::connection_id;
 use dbento_app::launch::Target;
-use dbento_app::runner::{Event, spawn_on};
-use dbento_core::{MemoryStore, Secret, SecretStore};
+use dbento_app::runner::{Event, RunnerSpec, spawn_on};
+use dbento_app::ssh::SshContext;
+use dbento_core::{MemoryStore, Secret, SecretStore, Workspace};
 use dbento_testkit::{ConnectProxy, SECRET_VAR};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
@@ -46,7 +47,24 @@ async fn the_runner_connects_through_the_proxy_with_the_password_from_the_env() 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_missing_proxy_password_names_its_fix() {
     let proxy = ConnectProxy::start(Some(("alice", PW)), &[]).await;
-    let (_db, _dir, spec) = pg_spec(&proxy_table(proxy.port())).await;
+    // A keychain password that is not saved either, so the database-secret hint exists and
+    // must stay out; the proxy refuses before any database is reached.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("dbento.toml"),
+        format!(
+            "dbento = 1\n[connections.pg]\nengine = \"postgres\"\nhost = \"127.0.0.1\"\nport = 9\ndatabase = \"x\"\nuser = \"x\"\n{}",
+            proxy_table(proxy.port())
+        ),
+    )
+    .unwrap();
+    let spec = RunnerSpec {
+        workspace: Arc::new(Workspace::open(dir.path()).unwrap()),
+        connection: "pg".into(),
+        store: Arc::new(MemoryStore::new()),
+        env: Arc::new(|_| None),
+        ssh: SshContext::none(),
+    };
     let r = spawn_on(&here(), spec);
     let ev = r.events();
     r.send(run_cmd(1, "SELECT 1", None));

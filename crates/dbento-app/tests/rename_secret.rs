@@ -1315,3 +1315,33 @@ fn an_outside_rename_carries_the_proxy_password() {
     );
     assert!(store.get(&from).unwrap().is_none(), "the old entry is gone");
 }
+
+#[test]
+fn env_lines_name_the_proxy_variable() {
+    let proxy = |name: &str| {
+        pg(
+            name,
+            "u",
+            "d",
+            &format!(
+                "secret = \"none\"\n[connections.{name}.proxy]\ntype = \"socks5\"\nhost = \"p\"\nport = 1080\nuser = \"alice\"\n"
+            ),
+        )
+    };
+    let (old, new) = (at_w(&proxy("a")), at_w(&proxy("b")));
+    let r = secret_renames(&old, &new).remove(0);
+    let env = env_with(&["DBENTO_PROXY_PASSWORD_A"]);
+    assert_eq!(
+        env_lines(&r, Held::default(), &env),
+        vec!["DBENTO_PROXY_PASSWORD_A -> DBENTO_PROXY_PASSWORD_B".to_owned()],
+        "an env-only proxy password names its variable"
+    );
+    let held = Held {
+        proxy_password: true,
+        ..Held::default()
+    };
+    assert!(
+        env_lines(&r, held, &env).is_empty(),
+        "a keychain proxy password moves, so no variable is named"
+    );
+}
