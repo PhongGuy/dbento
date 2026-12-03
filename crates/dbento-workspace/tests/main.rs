@@ -10,6 +10,7 @@
 mod duration;
 mod folder_path;
 mod libsql;
+mod proxy;
 mod same_login;
 mod secret_errors;
 mod secret_key;

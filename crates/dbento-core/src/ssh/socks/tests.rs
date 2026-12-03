@@ -260,6 +260,26 @@ mod endpoint {
         assert!(through(&ep, "127.0.0.1", port, &pass).await.is_err());
         let why = ep.last_refusal().expect("the refusal was recorded");
         assert!(!why.is_empty());
+        assert!(
+            ep.last_route_error().is_none(),
+            "a TCP refusal has no route"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_proxy_refusal_keeps_its_typed_error() {
+        use crate::ConnectError;
+        use crate::proxy_route::{Protocol, ProxyRoute};
+        let proxy = dbento_testkit::ConnectProxy::start(Some(("alice", "pw")), &[]).await;
+        let route = ProxyRoute::new(Protocol::Http, "127.0.0.1", proxy.port(), None, None);
+        let ep = SocksEndpoint::start(Dialer::Proxy(std::sync::Arc::new(route)))
+            .await
+            .unwrap();
+        let pass = ep.credentials().1.to_owned();
+        assert!(through(&ep, "db.invalid", 27017, &pass).await.is_err());
+        let e = ep.last_route_error().expect("the proxy's error was kept");
+        assert!(matches!(e, ConnectError::ProxyAuth { .. }), "{e:?}");
+        assert_eq!(ep.last_refusal(), Some(e.to_string()));
     }
 
     #[tokio::test]

@@ -192,7 +192,7 @@ async fn login(
     let refused = |e: tiberius::error::Error| connect_error(host, target, &e);
     let stream = dial(dialer, &to.0, to.1).await.map_err(|e| match e {
         DialError::Io(e) => failed(&e),
-        DialError::Ssh(e) => e,
+        DialError::Route(e) => e,
     })?;
     let mut client = Client::connect(config, stream.compat_write())
         .await

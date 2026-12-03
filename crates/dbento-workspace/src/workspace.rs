@@ -8,7 +8,7 @@ use crate::jump::JumpSpec;
 use crate::kinds::{
     Capabilities, ConstraintKind, DefinitionKind, QueryLanguage, ReadOnlyEnforcement,
 };
-use crate::spec::{ConnectionSpec, SshSpec};
+use crate::spec::{ConnectionSpec, ProxySpec, SshSpec};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -345,6 +345,64 @@ impl SshConfig {
     /// `ProxyJump`, `Some(&[])` connects directly.
     pub fn jump(&self) -> Option<&[JumpSpec]> {
         self.jump.as_deref()
+    }
+}
+
+/// The protocol a connection's proxy speaks.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProxyKind {
+    /// SOCKS5, the server's name resolved by the proxy.
+    Socks5,
+    /// An HTTP proxy's `CONNECT` tunnel.
+    HttpConnect,
+}
+
+impl ProxyKind {
+    /// The word `dbento.toml` uses: `socks5` or `http`.
+    pub fn name(self) -> &'static str {
+        match self {
+            ProxyKind::Socks5 => "socks5",
+            ProxyKind::HttpConnect => "http",
+        }
+    }
+
+    /// The kind a `dbento.toml` word names, if any.
+    pub fn parse(word: &str) -> Option<ProxyKind> {
+        [ProxyKind::Socks5, ProxyKind::HttpConnect]
+            .into_iter()
+            .find(|kind| kind.name() == word)
+    }
+}
+
+/// A connection's `[connections.<name>.proxy]` table: the proxy its server is reached through.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyConfig {
+    /// `type`.
+    pub kind: ProxyKind,
+    /// `host`, as written.
+    pub host: String,
+    /// `port`.
+    pub port: u16,
+    /// `user`; a proxy password is looked up only with one.
+    pub user: Option<String>,
+}
+
+impl ProxyConfig {
+    /// `<type>://<user>@<host>:<port>`, an IPv6 host bracketed; None without a user.
+    pub fn login(&self) -> Option<String> {
+        let user = self.user.as_deref()?;
+        let host = if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        Some(format!(
+            "{}://{user}@{host}:{}",
+            self.kind.name(),
+            self.port
+        ))
     }
 }
 
@@ -768,6 +826,7 @@ pub struct ConnectionConfig {
     profile: Option<String>,
     consistent_read: bool,
     ssh: Option<SshConfig>,
+    proxy: Option<ProxyConfig>,
     virtual_hosted: bool,
     buckets: Option<Vec<String>>,
 }
@@ -822,6 +881,7 @@ struct RawConnection {
     profile: Option<String>,
     consistent_read: Option<bool>,
     ssh: Option<RawSsh>,
+    proxy: Option<RawProxy>,
     virtual_hosted: Option<bool>,
     buckets: Option<Vec<String>>,
 }
@@ -876,6 +936,53 @@ fn ssh_config(raw: RawSsh) -> Result<SshConfig, String> {
         identity_file: raw.identity_file,
         keepalive: raw.keepalive.unwrap_or(true),
         jump,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProxy {
+    #[serde(rename = "type")]
+    kind: String,
+    host: String,
+    port: u16,
+    user: Option<String>,
+}
+
+// The proxy table's own rules; which engines and routes may carry one is the caller's check.
+// No hostname holds whitespace, and a `:` in the user would split Basic's `user:password` pair.
+fn proxy_config(raw: RawProxy) -> Result<ProxyConfig, String> {
+    let kind = ProxyKind::parse(&raw.kind)
+        .ok_or_else(|| format!("proxy `type` `{}` must be \"socks5\" or \"http\"", raw.kind))?;
+    if raw.host.trim().is_empty() {
+        return Err("`proxy.host` must not be empty".to_owned());
+    }
+    if raw
+        .host
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("`proxy.host` must not hold whitespace or control characters".to_owned());
+    }
+    if raw.port == 0 {
+        return Err("`proxy.port` must be between 1 and 65535".to_owned());
+    }
+    if let Some(user) = &raw.user {
+        if user.is_empty() {
+            return Err("`proxy.user` must not be empty".to_owned());
+        }
+        if user.len() > 255 {
+            return Err("`proxy.user` must be at most 255 bytes".to_owned());
+        }
+        if user.chars().any(|c| c == ':' || c.is_control()) {
+            return Err("`proxy.user` must not hold `:` or control characters".to_owned());
+        }
+    }
+    Ok(ProxyConfig {
+        kind,
+        host: raw.host,
+        port: raw.port,
+        user: raw.user,
     })
 }
 
@@ -1509,6 +1616,15 @@ impl Workspace {
             identity_file: s.identity_file,
             keepalive: s.keepalive,
         });
+        // The source text already loaded, so `type` is one of the known words.
+        spec.proxy = raw.proxy.and_then(|p| {
+            Some(ProxySpec {
+                kind: ProxyKind::parse(&p.kind)?,
+                host: p.host,
+                port: p.port,
+                user: p.user,
+            })
+        });
         spec.virtual_hosted = raw.virtual_hosted;
         spec.buckets = raw.buckets;
         Some(spec)
@@ -1769,6 +1885,7 @@ impl ConnectionConfig {
             profile: None,
             consistent_read: false,
             ssh: None,
+            proxy: None,
             virtual_hosted: false,
             buckets: None,
         };
@@ -2284,6 +2401,57 @@ impl ConnectionConfig {
             }
             config.ssh = Some(ssh_config(ssh).map_err(invalid)?);
         }
+        // After the tunnel, so engine and ssh messages win; the proxy dials a TCP server by name.
+        if let Some(proxy) = raw.proxy {
+            if config.ssh.is_some() {
+                return Err(invalid(
+                    "`proxy` and `ssh` cannot both be set; a connection takes one route".to_owned(),
+                ));
+            }
+            match engine {
+                Engine::S3 | Engine::Sqlite | Engine::Duckdb | Engine::Libsql => {
+                    return Err(invalid(format!(
+                        "`proxy` is not valid for {}",
+                        engine.name()
+                    )));
+                }
+                Engine::Postgres if config.host.as_deref().is_some_and(|h| h.starts_with('/')) => {
+                    return Err(invalid(
+                        "a postgres socket cannot be reached through a proxy".to_owned(),
+                    ));
+                }
+                Engine::Mongodb
+                    if config
+                        .uri
+                        .as_deref()
+                        .is_some_and(crate::mongo_uri::has_socket_host) =>
+                {
+                    return Err(invalid(
+                        "a mongodb socket cannot be reached through a proxy".to_owned(),
+                    ));
+                }
+                // Signed requests over plain http would cross the proxy readable, loopback or not.
+                Engine::Dynamodb
+                    if config.endpoint.as_deref().is_some_and(|e| {
+                        e.trim_start()
+                            .split_once("://")
+                            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("http"))
+                    }) =>
+                {
+                    return Err(invalid(
+                        "`endpoint` uses plain http, which cannot go through a proxy".to_owned(),
+                    ));
+                }
+                Engine::Postgres
+                | Engine::Mysql
+                | Engine::Mssql
+                | Engine::Surrealdb
+                | Engine::Redis
+                | Engine::Mongodb
+                | Engine::Dynamodb => {}
+            }
+            config.proxy = Some(proxy_config(proxy).map_err(invalid)?);
+        }
         Ok(config)
     }
 
@@ -2420,6 +2588,7 @@ impl ConnectionConfig {
             profile,
             consistent_read,
             ssh,
+            proxy,
             virtual_hosted,
             buckets,
         } = self;
@@ -2456,6 +2625,7 @@ impl ConnectionConfig {
             ("profile", *profile != other.profile),
             ("consistent_read", *consistent_read != other.consistent_read),
             ("ssh", *ssh != other.ssh),
+            ("proxy", *proxy != other.proxy),
             ("virtual_hosted", *virtual_hosted != other.virtual_hosted),
             ("buckets", *buckets != other.buckets),
         ]
@@ -2708,6 +2878,12 @@ impl ConnectionConfig {
         self.ssh.as_ref()
     }
 
+    /// The proxy the server is reached through; `None` for a direct connection. A derived
+    /// child has its parent's.
+    pub fn proxy(&self) -> Option<&ProxyConfig> {
+        self.proxy.as_ref()
+    }
+
     /// Whether S3 puts the bucket in the host name; `false` when absent, and only with `endpoint`.
     pub fn virtual_hosted(&self) -> bool {
         self.virtual_hosted
@@ -2758,6 +2934,18 @@ struct SessionKey<'a> {
     // Absent on other engines, so their bindings stay byte-identical.
     #[serde(skip_serializing_if = "Option::is_none")]
     url: Option<&'a str>,
+    // Absent without a proxy, so every unproxied binding stays byte-identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proxy: Option<ProxyWire<'a>>,
+}
+
+#[derive(PartialEq, Serialize)]
+struct ProxyWire<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    host: &'a str,
+    port: u16,
+    user: Option<&'a str>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -2849,6 +3037,7 @@ impl ConnectionConfig {
             profile,
             consistent_read,
             ssh,
+            proxy,
             virtual_hosted,
         } = self;
         SessionKey {
@@ -2898,6 +3087,12 @@ impl ConnectionConfig {
             virtual_hosted: *virtual_hosted,
             profile: profile.as_deref(),
             url: url.as_deref(),
+            proxy: proxy.as_ref().map(|p| ProxyWire {
+                kind: p.kind.name(),
+                host: &p.host,
+                port: p.port,
+                user: p.user.as_deref(),
+            }),
         }
     }
 }

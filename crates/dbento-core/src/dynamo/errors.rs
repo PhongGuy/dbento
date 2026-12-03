@@ -30,8 +30,8 @@ enum Failure {
     Refused(DynamoOp),
     /// The SSH link carrying the requests is gone; the text names the route.
     TunnelDown(String),
-    /// The SSH server would not open a channel to the endpoint.
-    TunnelRefused(String),
+    /// The SSH server would not open a channel to the endpoint, or the proxy refused it.
+    TunnelRefused(ConnectError),
     /// The credentials provider failed to refresh, so nothing was sent.
     Credentials {
         message: String,
@@ -62,7 +62,7 @@ where
         return Failure::TunnelDown(down.to_string());
     }
     if let Some(refused) = in_chain::<TunnelRefused>(&error) {
-        return Failure::TunnelRefused(refused.to_string());
+        return Failure::TunnelRefused(refused.0.clone());
     }
     if let Some(failed) = refresh_failure(&error) {
         return Failure::Credentials {
@@ -104,7 +104,8 @@ where
         Failure::TunnelDown(_) => ExecuteError::SessionEnded {
             reason: "the SSH tunnel closed; reconnect".to_owned(),
         },
-        Failure::TunnelRefused(message) => ExecuteError::database("ssh", message),
+        Failure::TunnelRefused(e) if is_proxy(&e) => ExecuteError::database("proxy", e.to_string()),
+        Failure::TunnelRefused(e) => ExecuteError::database("ssh", e.to_string()),
         Failure::Timeout(_) => ExecuteError::Timeout,
         Failure::Credentials { message, hint } => {
             let error = ExecuteError::database("credentials", message);
@@ -130,6 +131,14 @@ where
             ExecuteError::database("transport", cause)
         }
     }
+}
+
+/// A proxy's own refusal, which keeps its type rather than reading as an SSH failure.
+fn is_proxy(e: &ConnectError) -> bool {
+    matches!(
+        e,
+        ConnectError::ProxyConnect { .. } | ConnectError::ProxyAuth { .. }
+    )
 }
 
 /// A ValidationException on a request that carried a NextToken gains STALE_TOKEN_HINT.
@@ -160,8 +169,12 @@ where
     E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
 {
     let message = match classify(error) {
-        Failure::TunnelDown(message) | Failure::TunnelRefused(message) => {
-            return Some(ConnectError::SshTunnel { message });
+        Failure::TunnelDown(message) => return Some(ConnectError::SshTunnel { message }),
+        Failure::TunnelRefused(e) if is_proxy(&e) => return Some(e),
+        Failure::TunnelRefused(e) => {
+            return Some(ConnectError::SshTunnel {
+                message: e.to_string(),
+            });
         }
         Failure::Service { code, .. } if code == "AccessDeniedException" => return None,
         Failure::Service { code, message } if AUTH.contains(&code.as_str()) => {

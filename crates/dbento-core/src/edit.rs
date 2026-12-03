@@ -11,7 +11,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, InlineTable, Item, Key, Table, Value};
 
-pub use dbento_workspace::{ConnectionSpec, SshSpec};
+pub use dbento_workspace::{ConnectionSpec, ProxySpec, SshSpec};
 
 /// One change to `dbento.toml`.
 // One edit is built per user action and consumed at once, so its size never matters and
@@ -631,7 +631,7 @@ fn put_folder(
 }
 
 /// Appends `[connections.<name>]` after the last table, so it never lands inside a
-/// later `[folders]` section, with the keys in the spec's order and its `ssh` table last.
+/// later `[folders]` section, with the keys in the spec's order, then its `ssh` and `proxy` tables.
 fn add_entry(doc: &mut DocumentMut, name: &str, spec: &ConnectionSpec) -> Result<(), EditError> {
     let last = last_position(doc.as_table()).unwrap_or(0);
     let mut table = new_table(values(spec));
@@ -639,6 +639,9 @@ fn add_entry(doc: &mut DocumentMut, name: &str, spec: &ConnectionSpec) -> Result
     table.decor_mut().set_prefix("\n");
     if let Some(ssh) = &spec.ssh {
         table.insert("ssh", Item::Table(ssh_table(ssh)));
+    }
+    if let Some(proxy) = &spec.proxy {
+        table.insert("proxy", Item::Table(proxy_table(proxy)));
     }
     connections(doc)?.insert(name, Item::Table(table));
     Ok(())
@@ -658,6 +661,14 @@ fn new_table<const N: usize>(values: [(&'static str, Option<Value>); N]) -> Tabl
 /// The `ssh` sub-table; with no position it renders right after the entry visited before it.
 fn ssh_table(ssh: &SshSpec) -> Table {
     let mut table = new_table(ssh_values(ssh));
+    table.set_position(None);
+    table.decor_mut().set_prefix("");
+    table
+}
+
+/// The `proxy` sub-table, placed like the `ssh` one.
+fn proxy_table(proxy: &ProxySpec) -> Table {
+    let mut table = new_table(proxy_values(proxy));
     table.set_position(None);
     table.decor_mut().set_prefix("");
     table
@@ -725,6 +736,7 @@ fn update_entry(
     let entry = entry_table(doc, name)?;
     update_keys(entry, values(old), values(new));
     update_ssh(entry, name, old.ssh.as_ref(), new.ssh.as_ref())?;
+    update_proxy(entry, name, old.proxy.as_ref(), new.proxy.as_ref())?;
     // Session settings are Postgres-only; inline, sub-table and dotted forms are all one key here.
     if new.engine != Engine::Postgres {
         entry.remove("settings");
@@ -802,6 +814,46 @@ fn ssh_values(ssh: &SshSpec) -> [(&'static str, Option<Value>); 6] {
             ssh.identity_file.as_deref().map(Value::from),
         ),
         ("keepalive", ssh.keepalive.map(Value::from)),
+    ]
+}
+
+/// Brings the entry's `proxy` table in line with the new spec, as `update_ssh` does for `ssh`.
+fn update_proxy(
+    entry: &mut Table,
+    name: &str,
+    old: Option<&ProxySpec>,
+    new: Option<&ProxySpec>,
+) -> Result<(), EditError> {
+    if old == new {
+        return Ok(());
+    }
+    let Some(new) = new else {
+        entry.remove("proxy");
+        return Ok(());
+    };
+    match (old, entry.get_mut("proxy")) {
+        (Some(old), Some(Item::Table(table))) => {
+            update_keys(table, proxy_values(old), proxy_values(new));
+        }
+        (_, None) => {
+            entry.insert("proxy", Item::Table(proxy_table(new)));
+        }
+        (_, Some(_)) => {
+            return Err(EditError::Unmergeable {
+                entry: format!("{name}.proxy"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The `proxy` table's keys in the order a new table writes them.
+fn proxy_values(proxy: &ProxySpec) -> [(&'static str, Option<Value>); 4] {
+    [
+        ("type", Some(Value::from(proxy.kind.name()))),
+        ("host", Some(Value::from(proxy.host.as_str()))),
+        ("port", Some(Value::from(i64::from(proxy.port)))),
+        ("user", proxy.user.as_deref().map(Value::from)),
     ]
 }
 

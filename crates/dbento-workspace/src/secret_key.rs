@@ -22,6 +22,8 @@ pub enum Slot {
     SshJumpPassword,
     /// A jump host's key passphrase, pinned to that hop's `user@host:port`.
     SshJumpKeyPassphrase,
+    /// The proxy password, pinned to the proxy's `<type>://<user>@<host>:<port>`.
+    ProxyPassword,
 }
 
 /// Identifies one connection's secret: the canonical workspace directory, the connection name,
@@ -74,6 +76,17 @@ impl Workspace {
     pub fn ssh_jump_key_passphrase_target(&self, name: &str, login: &str) -> Option<SecretKey> {
         self.declared(name)
             .map(|c| SecretKey::ssh_jump_key_passphrase_for(self, c, login))
+    }
+
+    /// As `secret_target`, for the proxy password; None too without a proxy or its `user`.
+    pub fn proxy_password_target(&self, name: &str) -> Option<SecretKey> {
+        let conn = self.declared(name)?;
+        let login = conn.proxy()?.login()?;
+        Some(SecretKey::proxy_password(
+            self.dir(),
+            conn.secret_owner(),
+            login,
+        ))
     }
 }
 
@@ -194,6 +207,19 @@ impl SecretKey {
         SecretKey::ssh_jump_key_passphrase(ws.dir(), conn.secret_owner(), login)
     }
 
+    /// The proxy password key for `connection`; `login` is the proxy's
+    /// `<type>://<user>@<host>:<port>`, so a repointed proxy names another entry.
+    pub fn proxy_password(
+        workspace_dir: impl Into<PathBuf>,
+        connection: impl Into<String>,
+        login: impl Into<String>,
+    ) -> Self {
+        SecretKey {
+            pin: Some(login.into()),
+            ..SecretKey::base(workspace_dir, connection, Slot::ProxyPassword)
+        }
+    }
+
     /// The same secret for the connection renamed to `connection`.
     pub fn renamed(&self, connection: impl Into<String>) -> Self {
         SecretKey {
@@ -219,12 +245,13 @@ impl SecretKey {
             Slot::Password
             | Slot::LegacyPassword
             | Slot::KeyPassphrase
-            | Slot::SshKeyPassphrase => None,
+            | Slot::SshKeyPassphrase
+            | Slot::ProxyPassword => None,
         }
     }
 
-    /// The pin text of a password key, or an SSH password's or jump secret's login; only the
-    /// keychain reads it.
+    /// The pin text of a password key, or the login of an SSH password, a jump secret or a proxy
+    /// password; only the keychain reads it.
     #[doc(hidden)]
     pub fn pin(&self) -> Option<&str> {
         self.pin.as_deref()

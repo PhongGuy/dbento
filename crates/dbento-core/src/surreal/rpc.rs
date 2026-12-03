@@ -299,7 +299,7 @@ impl Rpc {
         let stream = match dial(dialer, host, port).await {
             Ok(stream) => stream,
             Err(DialError::Io(e)) => return Err(open_error(conn, e.to_string())),
-            Err(DialError::Ssh(e)) => return Err(e),
+            Err(DialError::Route(e)) => return Err(e),
         };
         // Always a connector: `None` would build one with no roots at all.
         let connector = if tls {

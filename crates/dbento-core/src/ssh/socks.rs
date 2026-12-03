@@ -1,5 +1,6 @@
 //! A SOCKS5 server (RFC 1928 with RFC 1929 login) on loopback that carries each CONNECT over a
-//! [`Dialer`], so the MongoDB driver reaches every member through the session's SSH link.
+//! [`Dialer`], so the MongoDB driver reaches every member through the session's SSH link or
+//! proxy.
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -16,6 +17,7 @@ use tokio::task::{AbortHandle, JoinSet};
 
 use super::Dialer;
 use super::stream::{self, DialError};
+use crate::ConnectError;
 
 /// How long a client has to finish its handshake once it holds a slot.
 pub(crate) const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
@@ -30,8 +32,15 @@ pub(crate) struct SocksEndpoint {
     addr: SocketAddr,
     user: String,
     pass: String,
-    refusal: Arc<Mutex<Option<String>>>,
+    refusal: Arc<Mutex<Option<Refused>>>,
     task: AbortHandle,
+}
+
+/// The most recent CONNECT that could not reach its target: why, as text, and the route's
+/// typed error when the dialler gave one.
+struct Refused {
+    why: String,
+    route: Option<ConnectError>,
 }
 
 impl SocksEndpoint {
@@ -40,7 +49,7 @@ impl SocksEndpoint {
         Self::start_with(dialer, HANDSHAKE_DEADLINE).await
     }
 
-    /// Binds a loopback port and serves it on the link's runtime (the caller's for `Direct`),
+    /// Binds a loopback port and serves it on the link's runtime (the caller's otherwise),
     /// giving each client `deadline` to finish its handshake.
     pub(crate) async fn start_with(
         dialer: Dialer,
@@ -50,7 +59,7 @@ impl SocksEndpoint {
         let pass = credential()?;
         let runtime = match &dialer {
             Dialer::Ssh(link) => link.runtime().clone(),
-            Dialer::Direct => tokio::runtime::Handle::current(),
+            Dialer::Direct | Dialer::Proxy(_) => tokio::runtime::Handle::current(),
         };
         // The listener registers with the reactor of the runtime that will serve it.
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -94,10 +103,20 @@ impl SocksEndpoint {
 
     /// Why the most recent CONNECT could not reach its target, if one could not.
     pub(crate) fn last_refusal(&self) -> Option<String> {
+        self.refused(|r| Some(r.why.clone()))
+    }
+
+    /// The typed error of the most recent refused CONNECT, when its dialler gave one.
+    pub(crate) fn last_route_error(&self) -> Option<ConnectError> {
+        self.refused(|r| r.route.clone())
+    }
+
+    fn refused<T>(&self, read: impl Fn(&Refused) -> Option<T>) -> Option<T> {
         self.refusal
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .as_ref()
+            .and_then(read)
     }
 }
 
@@ -121,7 +140,7 @@ struct Serve {
     dialer: Dialer,
     user: String,
     pass: String,
-    refusal: Arc<Mutex<Option<String>>>,
+    refusal: Arc<Mutex<Option<Refused>>>,
     deadline: Duration,
 }
 
@@ -178,11 +197,17 @@ impl Serve {
                 }
             }
             Err(e) => {
-                let why = match e {
-                    DialError::Ssh(e) => e.to_string(),
-                    DialError::Io(e) => e.to_string(),
+                let refused = match e {
+                    DialError::Route(e) => Refused {
+                        why: e.to_string(),
+                        route: Some(e),
+                    },
+                    DialError::Io(e) => Refused {
+                        why: e.to_string(),
+                        route: None,
+                    },
                 };
-                *self.refusal.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
+                *self.refusal.lock().unwrap_or_else(PoisonError::into_inner) = Some(refused);
                 let _ = reply(&mut client, REP_FAILURE).await;
             }
         }

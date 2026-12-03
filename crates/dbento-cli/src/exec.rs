@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use dbento_core::{
     CancelHandle, ColumnInfo, ConnectError, ConnectionConfig, Engine, ExecuteError, Limits,
     Outcome, ReadOnlyEnforcement, ResultBatch, Session, SessionOptions, Unguarded, Workspace,
-    connect, read_only_residual, resolve_key_passphrase, resolve_secret, result_ranges,
-    ssh_secrets_for,
+    connect, proxy_password_env_var, proxy_secret_for, read_only_residual, resolve_key_passphrase,
+    resolve_secret, result_ranges, ssh_secrets_for,
 };
 
 use crate::Exit;
@@ -161,6 +161,7 @@ pub(crate) async fn open(
     {
         options.ssh_secrets = ssh_secrets_for(ws, conn, env, &store, &|v| std::env::var(v).ok())?;
     }
+    options.proxy_secret = proxy_secret_for(ws, conn, &store, &|v| std::env::var(v).ok())?;
     let supplied = secret.is_some();
     let connected = tokio::select! {
         r = connect(ws, conn, secret, options) => r,
@@ -176,6 +177,15 @@ pub(crate) async fn open(
                 "check {} with the server's admin, then run `dbento ssh trust {}`",
                 key.fingerprint(),
                 conn.name()
+            );
+            return crate::secret::with_hint(e, Some(hint));
+        }
+        // A refused or missing proxy login is fixed the same way whether a password was found.
+        if let ConnectError::ProxyAuth { .. } = &e {
+            let owner = conn.secret_owner();
+            let hint = format!(
+                "store it with `dbento secret set {owner} --proxy-password` or set {}",
+                proxy_password_env_var(owner)
             );
             return crate::secret::with_hint(e, Some(hint));
         }

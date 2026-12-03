@@ -46,6 +46,7 @@ use crate::introspect::{
     ColumnMeta, IntrospectError, RELATION_CAP, Relation, RelationKind, RelationList, RelationRef,
     SchemaInfo, capped,
 };
+use crate::proxy_route::ProxyRoute;
 use crate::rowedit::Param;
 use crate::secrets::{is_encrypted_pem, key_passphrase_env_var};
 use crate::session::{
@@ -53,7 +54,8 @@ use crate::session::{
     Limits, OnTruncate, Outcome, Prepared, StreamItem, TruncatedBy, Writes, refused,
 };
 use crate::split::split;
-use crate::ssh::{Dialer, SshLink, SshStream, tunnel_target};
+use crate::ssh::stream::{DbStream, DialError, dial};
+use crate::ssh::{Dialer, SshLink, tunnel_target};
 use crate::value::{BatchBuilder, CellRef, ColumnInfo, ColumnSource};
 use crate::workspace::{ConnectionConfig, TlsMode};
 
@@ -321,6 +323,12 @@ enum CancelTarget {
         host: String,
         port: u16,
     },
+    /// A fresh connection through the session's proxy, to the host as the proxy resolves it.
+    Proxy {
+        route: Arc<ProxyRoute>,
+        host: String,
+        port: u16,
+    },
 }
 
 impl CancelTarget {
@@ -398,8 +406,9 @@ impl PgCancel {
 
 /// Sends one cancel request and, where the stream can be wrapped, returns only once the
 /// server has hung up. A Unix socket under Rustls, or no target, falls back to tokio-postgres's
-/// own request, which returns after the write. An SSH target only ever goes through its link,
-/// and does nothing once the link is gone. Errors are ignored: the statement runs on.
+/// own request, which returns after the write. An SSH or proxy target only ever goes through
+/// its route, and an SSH one does nothing once the link is gone. Errors are ignored: the
+/// statement runs on.
 async fn send_cancel(token: CancelToken, connector: Connector, target: Option<CancelTarget>) {
     let _ = match (connector, target) {
         (connector, Some(CancelTarget::Ssh { link, host, port })) => {
@@ -407,14 +416,13 @@ async fn send_cancel(token: CancelToken, connector: Connector, target: Option<Ca
             let Ok(s) = link.channel(&host, port).await else {
                 return;
             };
-            match connector {
-                Connector::Plain => token.cancel_query_raw(UntilEof::new(s), NoTls).await,
-                Connector::Rustls(mut tls) => {
-                    let Ok(connect) =
-                        MakeTlsConnect::<UntilEof<SshStream>>::make_tls_connect(&mut tls, &host);
-                    token.cancel_query_raw(UntilEof::new(s), connect).await
-                }
-            }
+            cancel_over(&token, connector, s, &host).await
+        }
+        (connector, Some(CancelTarget::Proxy { route, host, port })) => {
+            let Ok(s) = route.connect(&host, port).await else {
+                return;
+            };
+            cancel_over(&token, connector, s, &host).await
         }
         (Connector::Plain, Some(CancelTarget::Tcp { host, port })) => {
             match TcpStream::connect((host.as_str(), port)).await {
@@ -439,6 +447,25 @@ async fn send_cancel(token: CancelToken, connector: Connector, target: Option<Ca
         (Connector::Plain, None) => token.cancel_query(NoTls).await,
         (Connector::Rustls(tls), _) => token.cancel_query(tls).await,
     };
+}
+
+/// Sends the cancel over a stream a route opened, under TLS naming the database host.
+async fn cancel_over<S>(
+    token: &CancelToken,
+    connector: Connector,
+    s: S,
+    host: &str,
+) -> Result<(), tokio_postgres::Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    match connector {
+        Connector::Plain => token.cancel_query_raw(UntilEof::new(s), NoTls).await,
+        Connector::Rustls(mut tls) => {
+            let Ok(connect) = MakeTlsConnect::<UntilEof<S>>::make_tls_connect(&mut tls, host);
+            token.cancel_query_raw(UntilEof::new(s), connect).await
+        }
+    }
 }
 
 /// A cancel connection whose shutdown waits for the server to hang up. The server signals
@@ -911,26 +938,41 @@ impl Driver for PgDriver {
         // Each connector yields its own Connection type, so each branch spawns its task. The
         // connection future ends once every Client handle is gone. Verify uses Require, so a
         // server without TLS is an error and never a plaintext fallback.
-        // Through SSH, the session and its cancels open channels to the host as the SSH
-        // server resolves it; nothing on that path dials the database host directly.
-        let tunnel = match &params.dialer {
-            Dialer::Direct => None,
-            Dialer::Ssh(link) => Some((link, tunnel_target(conn)?)),
-        };
-        let target = match tunnel {
-            None => CancelTarget::of(&config),
-            Some((link, (host, port))) => Some(CancelTarget::Ssh {
-                link: Arc::downgrade(link),
-                host: host.to_owned(),
-                port,
-            }),
+        // Through SSH or a proxy, the session and its cancels reach the host as the SSH server
+        // or the proxy resolves it; nothing on that path dials the database host directly.
+        let (tunnel, target) = match &params.dialer {
+            Dialer::Direct => (None, CancelTarget::of(&config)),
+            Dialer::Ssh(link) => {
+                let (host, port) = tunnel_target(conn)?;
+                let target = CancelTarget::Ssh {
+                    link: Arc::downgrade(link),
+                    host: host.to_owned(),
+                    port,
+                };
+                (Some((host, port)), Some(target))
+            }
+            Dialer::Proxy(route) => {
+                let host = conn.host().ok_or_else(|| ConnectError::ProxyConnect {
+                    address: route.address(),
+                    message:
+                        "the connection has no database host for the proxy to reach; set `host`"
+                            .to_owned(),
+                })?;
+                let port = conn.port().unwrap_or(5432);
+                let target = CancelTarget::Proxy {
+                    route: Arc::clone(route),
+                    host: host.to_owned(),
+                    port,
+                };
+                (Some((host, port)), Some(target))
+            }
         };
         // The connection task holds the only sender, so `closed` learns when it ends.
         let (alive, ended) = watch::channel(());
         // tokio-postgres bounds only the TCP connect; a server that accepts and then stays
         // silent (a paused container) would hang the startup and auth, so bound them all.
-        // Through SSH the channel open shares that budget. Under TLS the certificate must
-        // name the configured host, even when the SSH server resolves it.
+        // A tunnel's channel open or a proxy's handshake shares that budget. Under TLS the
+        // certificate must name the configured host, even when the route resolves it.
         let handshake = async {
             let fail = |e| connect_error(conn, e);
             let tls = if conn.tls() == Some(TlsMode::Verify) {
@@ -952,22 +994,33 @@ impl Driver for PgDriver {
                     let (client, connection) = config.connect(NoTls).await.map_err(fail)?;
                     (client, run_connection(connection, alive), Connector::Plain)
                 }
-                (Some((link, (host, port))), Some(mut tls)) => {
-                    let stream = link.channel(host, port).await?;
-                    let Ok(connect) = MakeTlsConnect::<SshStream>::make_tls_connect(&mut tls, host);
-                    let (client, connection) =
-                        config.connect_raw(stream, connect).await.map_err(fail)?;
-                    (
-                        client,
-                        run_connection(connection, alive),
-                        Connector::Rustls(tls),
-                    )
-                }
-                (Some((link, (host, port))), None) => {
-                    let stream = link.channel(host, port).await?;
-                    let (client, connection) =
-                        config.connect_raw(stream, NoTls).await.map_err(fail)?;
-                    (client, run_connection(connection, alive), Connector::Plain)
+                (Some((host, port)), tls) => {
+                    let stream = dial(&params.dialer, host, port)
+                        .await
+                        .map_err(|e| match e {
+                            DialError::Io(e) => ConnectError::Open {
+                                message: format!("{host}:{port}: {e}"),
+                            },
+                            DialError::Route(e) => e,
+                        })?;
+                    match tls {
+                        Some(mut tls) => {
+                            let Ok(connect) =
+                                MakeTlsConnect::<DbStream>::make_tls_connect(&mut tls, host);
+                            let (client, connection) =
+                                config.connect_raw(stream, connect).await.map_err(fail)?;
+                            (
+                                client,
+                                run_connection(connection, alive),
+                                Connector::Rustls(tls),
+                            )
+                        }
+                        None => {
+                            let (client, connection) =
+                                config.connect_raw(stream, NoTls).await.map_err(fail)?;
+                            (client, run_connection(connection, alive), Connector::Plain)
+                        }
+                    }
                 }
             })
         };

@@ -30,6 +30,7 @@ use crate::objects::{
     pg_relation_objects, pg_schema_objects, sqlite_definition, sqlite_relation_objects,
 };
 use crate::postgres::{PgCancel, PgDriver};
+use crate::proxy_route::ProxyRoute;
 use crate::redis::browse::{KeyBrowseError, KeyPage, KeyRead, KeyScan, KeyValuePage};
 use crate::redis::catalog::CommandDoc;
 #[cfg(feature = "redis")]
@@ -63,6 +64,9 @@ pub struct SessionOptions {
     pub key_passphrase: Option<Secret>,
     /// The SSH password and key passphrase; see [`crate::resolve_ssh_secrets`].
     pub ssh_secrets: SshSecrets,
+    /// The proxy password, used only when the connection's proxy names a user; see
+    /// [`crate::proxy_secret_for`].
+    pub proxy_secret: Option<Secret>,
     /// Where SSH settings, known hosts and the agent are read from; `None` is the running
     /// user's, see [`SshEnv::from_env`].
     pub ssh_env: Option<SshEnv>,
@@ -420,6 +424,20 @@ pub enum ConnectError {
         hop: Option<(usize, usize)>,
         /// The sign-in steps tried before the questions, joined with `; `.
         tried: String,
+    },
+    /// The proxy could not be reached, timed out, or would not open the way to the database.
+    #[error("cannot reach the database through the proxy {address}: {message}")]
+    ProxyConnect {
+        /// The proxy's `host:port`, never the database's.
+        address: String,
+        /// What failed, in Dbento's words; nothing the proxy sent is quoted.
+        message: String,
+    },
+    /// The proxy refused the login, or wants one and none is configured.
+    #[error("the proxy {address} refused the login, or wants one and no proxy password is set")]
+    ProxyAuth {
+        /// The proxy's `host:port`.
+        address: String,
     },
     /// The person cancelled the SSH server's keyboard-interactive questions.
     #[error("SSH login to {login}{} was cancelled at the server's prompt", place(*hop))]
@@ -935,6 +953,11 @@ pub async fn connect(
     };
     if let Some(link) = &ssh {
         params.dialer = Dialer::Ssh(Arc::clone(link));
+    }
+    // The workspace refuses a proxy beside an ssh table, and on engines without a TCP server.
+    if let Some(proxy) = conn.proxy() {
+        let route = ProxyRoute::from_config(proxy, opts.proxy_secret);
+        params.dialer = Dialer::Proxy(Arc::new(route));
     }
     // Every engine's session holds the link, so dropping the session closes the tunnel.
     let mut session = match conn.engine() {

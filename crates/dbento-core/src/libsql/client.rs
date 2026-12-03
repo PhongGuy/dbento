@@ -446,7 +446,7 @@ impl Client {
                     refused: refused(&e),
                     message: e.to_string(),
                 },
-                DialError::Ssh(e) => HttpError::Io {
+                DialError::Route(e) => HttpError::Io {
                     refused: false,
                     message: e.to_string(),
                 },

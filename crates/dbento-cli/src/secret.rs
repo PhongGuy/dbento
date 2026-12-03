@@ -221,6 +221,52 @@ pub(crate) fn delete_ssh_key_passphrase(
     Ok(())
 }
 
+/// The connection `name` with a `proxy` table and `proxy.user`, plus the proxy login its
+/// password is pinned to. A proxy without a user offers no auth, so it has no password slot.
+pub(crate) fn proxy_connection<'w>(
+    ws: &'w Workspace,
+    name: &str,
+) -> anyhow::Result<(&'w ConnectionConfig, String)> {
+    let conn = ws.declared(name).ok_or_else(|| {
+        anyhow::anyhow!("no such connection in dbento.toml; see `dbento connections`")
+    })?;
+    let Some(proxy) = conn.proxy() else {
+        bail!("connection {name:?} has no proxy table, so there is no proxy password");
+    };
+    let Some(login) = proxy.login() else {
+        bail!("connection {name:?} has no proxy.user, so its proxy takes no password");
+    };
+    Ok((conn, login))
+}
+
+/// The proxy password key of connection `name`, refused without a proxy user.
+fn proxy_password_target(ws: &Workspace, name: &str) -> anyhow::Result<SecretKey> {
+    proxy_connection(ws, name)?;
+    ws.proxy_password_target(name)
+        .context("no such connection in dbento.toml; see `dbento connections`")
+}
+
+/// Stores `secret` as the proxy password of connection `name`, pinned to its proxy login.
+pub(crate) fn set_proxy_password(
+    ws: &Workspace,
+    name: &str,
+    store: &dyn SecretStore,
+    secret: &Secret,
+) -> anyhow::Result<()> {
+    store.set(&proxy_password_target(ws, name)?, secret)?;
+    Ok(())
+}
+
+/// Removes the stored proxy password of connection `name`.
+pub(crate) fn delete_proxy_password(
+    ws: &Workspace,
+    name: &str,
+    store: &dyn SecretStore,
+) -> anyhow::Result<()> {
+    store.delete(&proxy_password_target(ws, name)?)?;
+    Ok(())
+}
+
 /// Which of a jump host's own secrets a command acts on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum JumpSecret {
@@ -1197,6 +1243,53 @@ mod tests {
         let report = jump_deleted_report(&ws, "tun", &home, which, &absent("x@hunter2:123"));
         assert!(!report.contains("hunter2"), "{report}");
         assert!(report.contains("nothing deleted"), "{report}");
+    }
+
+    const PROXIED: &str = "[connections.px]\nengine = \"postgres\"\nhost = \"h\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.px.proxy]\ntype = \"http\"\nhost = \"proxy.corp\"\nport = 3128\nuser = \"alice\"\n[connections.anon]\nengine = \"postgres\"\nhost = \"h\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.anon.proxy]\ntype = \"socks5\"\nhost = \"p\"\nport = 1080\n";
+
+    fn proxied_ws() -> (tempfile::TempDir, Workspace) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("dbento.toml"), format!("{TOML}{PROXIED}")).unwrap();
+        let ws = Workspace::open(dir.path()).unwrap();
+        (dir, ws)
+    }
+
+    #[test]
+    fn the_proxy_password_has_its_own_pinned_slot() {
+        let (_d, ws) = proxied_ws();
+        let store = MemoryStore::new();
+        set_proxy_password(&ws, "px", &store, &Secret::new("pp")).unwrap();
+        let key = ws.proxy_password_target("px").unwrap();
+        assert_eq!(store.get(&key).unwrap().unwrap().expose(), "pp");
+        assert!(
+            store
+                .get(&SecretKey::for_connection(&ws, ws.declared("px").unwrap()))
+                .unwrap()
+                .is_none()
+        );
+        delete_proxy_password(&ws, "px", &store).unwrap();
+        assert!(store.get(&key).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_proxy_password_needs_a_proxy_table_and_a_user() {
+        let (_d, ws) = proxied_ws();
+        let store = MemoryStore::new();
+        let e = set_proxy_password(&ws, "kc", &store, &Secret::new("pp"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            e,
+            "connection \"kc\" has no proxy table, so there is no proxy password"
+        );
+        let e = set_proxy_password(&ws, "anon", &store, &Secret::new("pp"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            e,
+            "connection \"anon\" has no proxy.user, so its proxy takes no password"
+        );
+        assert!(delete_proxy_password(&ws, "anon", &store).is_err());
     }
 
     #[test]

@@ -175,7 +175,7 @@ impl DynamoSession {
     ) -> Result<Self, ConnectError> {
         let conn = params.conn;
         // Credentials resolve on the direct client before the ping, so a slow credential source
-        // reports as a credential timeout; only API calls may ride an SSH tunnel.
+        // reports as a credential timeout; only API calls may ride an SSH tunnel or a proxy.
         let identity = identify(
             conn,
             params.secret,
@@ -199,7 +199,7 @@ impl Driver for DynamoSession {
     async fn connect(params: ConnectParams<'_>) -> Result<Self, ConnectError> {
         let creds = https_client();
         let api = match &params.dialer {
-            Dialer::Ssh(link) => tunnelled_client(Arc::clone(link)),
+            Dialer::Ssh(_) | Dialer::Proxy(_) => tunnelled_client(params.dialer.clone()),
             Dialer::Direct => creds.clone(),
         };
         let env = |k: &str| std::env::var(k).ok();

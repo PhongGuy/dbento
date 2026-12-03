@@ -406,3 +406,29 @@ async fn a_dead_pooled_channel_with_the_link_up_stays_transport() {
         "{e:?}"
     );
 }
+
+#[tokio::test]
+async fn a_proxy_refusal_stays_a_proxy_error_at_connect_and_on_statements() {
+    use crate::aws::tunnel::dialer_client_with;
+    use crate::proxy_route::{Protocol, ProxyRoute};
+    use crate::ssh::Dialer;
+    let proxy = dbento_testkit::ConnectProxy::start(Some(("alice", "pw")), &[]).await;
+    let route = ProxyRoute::new(Protocol::Http, "127.0.0.1", proxy.port(), None, None);
+    let mut settings = test_settings(false, None);
+    settings.endpoint = Some("http://dynamodb.test.invalid:8000".to_owned());
+    let http = dialer_client_with(Dialer::Proxy(Arc::new(route)), Vec::new());
+    let client = DynamoClient::new(settings, http);
+    let e = client.list_tables(None, Some(1)).await.unwrap_err();
+    let address = format!("127.0.0.1:{}", proxy.port());
+    match connect_error(e, TARGET, "hint") {
+        Some(ConnectError::ProxyAuth { address: a }) => assert_eq!(a, address),
+        other => panic!("{other:?}"),
+    }
+    match execute_error(client.execute_statement(insert()).await.unwrap_err()) {
+        ExecuteError::Database { code, message, .. } => {
+            assert_eq!(code, "proxy");
+            assert!(message.contains(&address), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+}

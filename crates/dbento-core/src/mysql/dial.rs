@@ -1,7 +1,9 @@
-//! How the MySQL driver opens each connection, directly or through the session's SSH link.
+//! How the MySQL driver opens each connection, directly, through the session's SSH link, or
+//! through its proxy.
 //!
-//! mysql_async only dials sockets itself, so a tunnelled connection dials a one-shot listener
-//! on loopback that pipes to a fresh SSH channel, with TLS still naming the configured host.
+//! mysql_async only dials sockets itself, so a routed connection dials a one-shot listener on
+//! loopback that pipes to a fresh SSH channel or proxied stream, with TLS still naming the
+//! configured host.
 
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Weak};
@@ -12,7 +14,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
+use crate::proxy_route::ProxyRoute;
 use crate::session::ConnectError;
+use crate::ssh::stream::DbStream;
 use crate::ssh::{Dialer, SshLink};
 use crate::workspace::ConnectionConfig;
 
@@ -73,24 +77,39 @@ enum Via {
         host: String,
         port: u16,
     },
+    Proxy {
+        route: Arc<ProxyRoute>,
+        host: String,
+        port: u16,
+    },
 }
 
-/// Why a dial failed: the tunnel, or MySQL itself.
+/// Why a dial failed: the tunnel or proxy, or MySQL itself.
 pub(crate) enum Dialed {
-    Ssh(ConnectError),
+    Route(ConnectError),
     Mysql(mysql_async::Error),
 }
 
 impl MyDial {
     pub(crate) fn new(opts: Opts, conn: &ConnectionConfig, dialer: &Dialer) -> MyDial {
+        let host = conn.host().unwrap_or("localhost").to_owned();
+        let port = conn.port().unwrap_or(3306);
         match dialer {
             Dialer::Direct => MyDial::direct(opts),
             Dialer::Ssh(link) => MyDial {
                 opts,
                 via: Via::Ssh {
                     link: Arc::downgrade(link),
-                    host: conn.host().unwrap_or("localhost").to_owned(),
-                    port: conn.port().unwrap_or(3306),
+                    host,
+                    port,
+                },
+            },
+            Dialer::Proxy(route) => MyDial {
+                opts,
+                via: Via::Proxy {
+                    route: Arc::clone(route),
+                    host,
+                    port,
                 },
             },
         }
@@ -105,21 +124,32 @@ impl MyDial {
     }
 
     pub(crate) async fn conn(&self) -> Result<Conn, Dialed> {
-        let (link, host, port) = match &self.via {
+        // The route opens first, so a refused forward or CONNECT fails before mysql_async runs.
+        // A failed local listener is the tunnel's error through SSH, a plain open error else.
+        type Wrap = fn(String) -> ConnectError;
+        let (stream, host, wrap): (DbStream, &str, Wrap) = match &self.via {
             Via::Direct => return Conn::new(self.opts.clone()).await.map_err(Dialed::Mysql),
-            Via::Ssh { link, host, port } => (link, host, *port),
+            Via::Ssh { link, host, port } => {
+                let Some(link) = link.upgrade() else {
+                    return Err(Dialed::Route(ConnectError::SshTunnel {
+                        message: "the session's SSH connection is closed".to_owned(),
+                    }));
+                };
+                let channel = link.channel(host, *port).await.map_err(Dialed::Route)?;
+                let wrap: Wrap = |message| ConnectError::SshTunnel { message };
+                (DbStream::Ssh(channel), host, wrap)
+            }
+            Via::Proxy { route, host, port } => {
+                let tcp = route.connect(host, *port).await.map_err(Dialed::Route)?;
+                tcp.set_nodelay(true).ok();
+                let wrap: Wrap = |message| ConnectError::Open { message };
+                (DbStream::Tcp(tcp), host, wrap)
+            }
         };
-        let tunnel = |message: String| Dialed::Ssh(ConnectError::SshTunnel { message });
-        let Some(link) = link.upgrade() else {
-            return Err(tunnel("the session's SSH connection is closed".to_owned()));
-        };
-        // The channel opens first, so a refused forward fails before mysql_async runs.
-        let stream = link.channel(host, port).await.map_err(Dialed::Ssh)?;
-        drop(link);
         let (local, _piping) = one_shot(stream).await.map_err(|e| {
-            tunnel(format!(
-                "cannot listen on 127.0.0.1 for the SSH channel: {e}"
-            ))
+            Dialed::Route(wrap(format!(
+                "cannot listen on 127.0.0.1 for the database connection: {e}"
+            )))
         })?;
         Conn::new(tunnel_opts(&self.opts, host, local))
             .await

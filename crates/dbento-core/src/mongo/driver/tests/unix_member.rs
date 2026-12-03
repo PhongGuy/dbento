@@ -12,7 +12,7 @@ use mongodb::options::ClientOptions;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixListener};
 
-use super::super::{connect_error, proxy_of};
+use super::super::{Refusal, Route, connect_error, proxy_of};
 use super::mongo_conn;
 use crate::session::ConnectError;
 use crate::ssh::Dialer;
@@ -239,11 +239,22 @@ async fn a_set_left_with_only_a_socket_member_says_it_cannot_cross_ssh() {
         .await
         .unwrap_err();
     assert_eq!(accepts.load(Ordering::SeqCst), 0, "the socket was dialled");
-    let mapped = connect_error(&mongo_conn(), ep.last_refusal(), true, e);
+    let mapped = connect_error(&mongo_conn(), Refusal::of(&ep), &Route::Ssh, e.clone());
     assert!(
         matches!(&mapped, ConnectError::SshTunnel { message }
             if message.contains("advertised a local socket")
                 && message.contains("cannot be reached over SSH")
+                && !message.contains("dbento-p4")),
+        "{mapped:?}"
+    );
+    let proxy = Route::Proxy("proxy:3128".to_owned());
+    let mapped = connect_error(&mongo_conn(), Refusal::of(&ep), &proxy, e);
+    assert!(
+        matches!(&mapped, ConnectError::ProxyConnect { address, message }
+            if address == "proxy:3128"
+                && message.contains("advertised a local socket")
+                && message.contains("the proxy reaches TCP members only")
+                && !message.contains("SSH")
                 && !message.contains("dbento-p4")),
         "{mapped:?}"
     );
@@ -263,7 +274,7 @@ async fn a_set_left_with_only_an_advertised_socket_says_it_was_not_dialled() {
         .await
         .unwrap_err();
     assert_eq!(accepts.load(Ordering::SeqCst), 0, "the socket was dialled");
-    let mapped = connect_error(&mongo_conn(), None, false, e);
+    let mapped = connect_error(&mongo_conn(), None, &Route::Direct, e);
     assert!(
         matches!(&mapped, ConnectError::Open { message }
             if message.contains("advertised a local socket")
@@ -355,7 +366,7 @@ async fn a_named_socket_is_never_dialled_through_the_proxy() {
         0,
         "the named socket was dialled through the proxy"
     );
-    let mapped = connect_error(&mongo_conn(), ep.last_refusal(), true, e);
+    let mapped = connect_error(&mongo_conn(), Refusal::of(&ep), &Route::Ssh, e);
     assert!(
         matches!(&mapped, ConnectError::Open { message }
             if message.contains("non-TCP address") && !message.contains("dbento-p5")),

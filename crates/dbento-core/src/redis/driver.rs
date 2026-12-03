@@ -36,7 +36,8 @@ use crate::session::{
     CancelHandle, Classification, ConnectError, ConnectParams, Driver, ExecuteError, ExtendError,
     Flavor, Limits, OnTruncate, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem, Writes,
 };
-use crate::ssh::{Dialer, SshLink};
+use crate::ssh::Dialer;
+use crate::ssh::stream::{DialError, dial};
 use crate::value::ColumnInfo;
 use crate::workspace::{ConnectionConfig, TlsMode};
 
@@ -452,10 +453,10 @@ impl Driver for RedisSession {
                 .map_err(|e| dial_error(conn, &target, e))?;
                 (connection, None)
             }
-            Dialer::Ssh(link) => {
+            dialer @ (Dialer::Ssh(_) | Dialer::Proxy(_)) => {
                 let (connection, task) = within(
                     &target,
-                    tunneled(link, conn, params.secret, params.key_passphrase, config),
+                    tunneled(dialer, conn, params.secret, params.key_passphrase, config),
                 )
                 .await??;
                 (connection, Some(DriverTask(task.abort_handle())))
@@ -504,7 +505,9 @@ impl Driver for RedisSession {
                     | ConnectError::SshTunnel { .. }
                     | ConnectError::SshPromptUnavailable { .. }
                     | ConnectError::SshPromptCancelled { .. }
-                    | ConnectError::SshPromptTimedOut { .. }) => other,
+                    | ConnectError::SshPromptTimedOut { .. }
+                    | ConnectError::ProxyConnect { .. }
+                    | ConnectError::ProxyAuth { .. }) => other,
                 })?;
             (Some(found.level), found.unprobeable)
         } else {
@@ -789,11 +792,11 @@ fn redis_settings(
     Ok(settings)
 }
 
-/// A connection over an SSH channel to the configured host, wrapped in TLS under
-/// `tls = "verify"`. redis-rs keeps its own driver guard private, so the driver is spawned
-/// here and its handle returned for the session to abort.
+/// A connection over an SSH channel or a proxied stream to the configured host, wrapped in
+/// TLS naming that host under `tls = "verify"`. redis-rs keeps its own driver guard private,
+/// so the driver is spawned here and its handle returned for the session to abort.
 async fn tunneled(
-    link: &SshLink,
+    dialer: &Dialer,
     conn: &ConnectionConfig,
     secret: Option<&Secret>,
     passphrase: Option<&Secret>,
@@ -801,7 +804,14 @@ async fn tunneled(
 ) -> Result<(MultiplexedConnection, tokio::task::JoinHandle<()>), ConnectError> {
     let target = conn.display_target();
     let host = conn.host().unwrap_or("127.0.0.1");
-    let channel = link.channel(host, conn.port().unwrap_or(6379)).await?;
+    let channel = dial(dialer, host, conn.port().unwrap_or(6379))
+        .await
+        .map_err(|e| match e {
+            DialError::Io(e) => ConnectError::Open {
+                message: format!("{target}: {e}"),
+            },
+            DialError::Route(e) => e,
+        })?;
     let settings = redis_settings(conn, secret)?;
     let failed = |e| dial_error(conn, &target, e);
     // The plain and TLS streams give two driver types, so each branch spawns its own.

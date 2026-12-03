@@ -21,10 +21,10 @@ pub use folder::{FolderPath, FolderPathError, WorkspaceItem};
 mod workspace;
 pub use workspace::{
     AuthLevel, Color, ConnectionConfig, Databases, DurationError, Engine, Folder,
-    FormattedDuration, InitError, JumpSpec, MAX_QUERY_FILE_BYTES, OpenError, QueryFileError,
-    ResolveError, SavedQuery, SecretPin, SecretSource, SshAuth, SshConfig, TlsMode, Workspace,
-    format_duration, is_env_secret_name, parse_duration, read_text_file, valid_database_name,
-    write_text_atomic,
+    FormattedDuration, InitError, JumpSpec, MAX_QUERY_FILE_BYTES, OpenError, ProxyConfig,
+    ProxyKind, QueryFileError, ResolveError, SavedQuery, SecretPin, SecretSource, SshAuth,
+    SshConfig, TlsMode, Workspace, format_duration, is_env_secret_name, parse_duration,
+    read_text_file, valid_database_name, write_text_atomic,
 };
 
 #[cfg(unix)]
@@ -43,7 +43,9 @@ pub use form::{ConnectionForm, FieldKind, FormField, FormSection, connection_for
 
 mod edit;
 mod write;
-pub use edit::{ConnectionSpec, Edit, EditError, EditPlan, SshSpec, WriteError, plan_edit};
+pub use edit::{
+    ConnectionSpec, Edit, EditError, EditPlan, ProxySpec, SshSpec, WriteError, plan_edit,
+};
 
 mod approval;
 pub use approval::{
@@ -67,15 +69,15 @@ pub use legacy_secret::{LegacyMigration, adopt_legacy_password, migrate_legacy_p
 mod rename_secret;
 pub use rename_secret::{
     Adopted, RenameMatch, SEEN_TEXT_MAX, SecretRename, SshAdopted, SshPasswordMove, adopt_secret,
-    adopt_ssh_secrets, secret_renames, seen_text, seen_workspace,
+    adopt_ssh_secrets, proxy_password_move, secret_renames, seen_text, seen_workspace,
 };
 
 mod secrets;
 pub use secrets::{
     HintAudience, MemoryStore, Secret, SecretError, SecretKey, SecretStore, SshSecrets, TimedStore,
-    key_passphrase_env_var, move_secret, resolve_key_passphrase, resolve_secret,
-    resolve_ssh_secrets, secret_env_var, secret_hint, secret_hint_for, ssh_key_passphrase_env_var,
-    ssh_password_env_var, tls_key_is_encrypted,
+    key_passphrase_env_var, move_secret, proxy_password_env_var, proxy_secret_for,
+    resolve_key_passphrase, resolve_secret, resolve_ssh_secrets, secret_env_var, secret_hint,
+    secret_hint_for, ssh_key_passphrase_env_var, ssh_password_env_var, tls_key_is_encrypted,
 };
 
 #[cfg(feature = "keychain")]
@@ -156,6 +158,7 @@ pub use ranges::{result_ranges, statement_count, statement_ranges};
 mod capacity;
 pub use capacity::CapacityUnits;
 mod pool;
+mod proxy_route;
 mod session;
 mod split;
 mod surreal;

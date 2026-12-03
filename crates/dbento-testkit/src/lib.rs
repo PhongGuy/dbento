@@ -23,6 +23,7 @@ use testcontainers_modules::testcontainers::{
 };
 use tokio_postgres::{Client, Config, NoTls, config::Host};
 
+mod connect_proxy;
 #[cfg(feature = "duckdb")]
 mod duck;
 #[cfg(feature = "dynamodb")]
@@ -51,6 +52,7 @@ mod sshd_kbd;
 mod surreal;
 #[cfg(feature = "redis")]
 pub use self::redis::*;
+pub use connect_proxy::ConnectProxy;
 #[cfg(feature = "duckdb")]
 pub use duck::duckdb_file;
 #[cfg(feature = "dynamodb")]
