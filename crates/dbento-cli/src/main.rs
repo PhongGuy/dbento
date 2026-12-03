@@ -150,6 +150,9 @@ enum SecretAction {
         /// Store the passphrase of the SSH tunnel's `identity_file` instead.
         #[arg(long)]
         ssh_key_passphrase: bool,
+        /// Store the password of the connection's proxy instead; it needs `proxy.user`.
+        #[arg(long)]
+        proxy_password: bool,
         /// Store a jump host's secret instead: its number (1 = outermost), alias or user@host:port.
         #[arg(long, value_name = "N|ALIAS|USER@HOST:PORT")]
         jump: Option<String>,
@@ -170,6 +173,9 @@ enum SecretAction {
         /// Remove the stored SSH `identity_file` passphrase instead.
         #[arg(long)]
         ssh_key_passphrase: bool,
+        /// Remove the stored proxy password instead.
+        #[arg(long)]
+        proxy_password: bool,
         /// Remove a jump host's secret instead: its number (1 = outermost), alias or user@host:port.
         #[arg(long, value_name = "N|ALIAS|USER@HOST:PORT")]
         jump: Option<String>,
@@ -232,6 +238,7 @@ enum SecretSlot {
     TlsKey,
     SshPassword,
     SshKeyPassphrase,
+    ProxyPassword,
 }
 
 impl SecretSlot {
@@ -242,6 +249,7 @@ impl SecretSlot {
         tls_key: bool,
         ssh_password: bool,
         ssh_key_passphrase: bool,
+        proxy_password: bool,
         mut jump: Option<String>,
         extra: &[String],
     ) -> anyhow::Result<(SecretSlot, Option<String>)> {
@@ -250,6 +258,7 @@ impl SecretSlot {
             (tls_key, SecretSlot::TlsKey),
             (ssh_password, SecretSlot::SshPassword),
             (ssh_key_passphrase, SecretSlot::SshKeyPassphrase),
+            (proxy_password, SecretSlot::ProxyPassword),
         ] {
             if set {
                 named.push(slot);
@@ -261,6 +270,7 @@ impl SecretSlot {
                 "--tls-key" => SecretSlot::TlsKey,
                 "--ssh-password" => SecretSlot::SshPassword,
                 "--ssh-key-passphrase" => SecretSlot::SshKeyPassphrase,
+                "--proxy-password" => SecretSlot::ProxyPassword,
                 "--jump" => {
                     let Some(selector) = rest.next() else {
                         anyhow::bail!(
@@ -281,7 +291,7 @@ impl SecretSlot {
             [] => SecretSlot::Password,
             [slot] => *slot,
             _ => anyhow::bail!(
-                "use at most one of --tls-key, --ssh-password and --ssh-key-passphrase"
+                "use at most one of --tls-key, --ssh-password, --ssh-key-passphrase and --proxy-password"
             ),
         };
         if jump.is_some() && slot.jump().is_none() {
@@ -295,7 +305,7 @@ impl SecretSlot {
         match self {
             SecretSlot::SshPassword => Some(secret::JumpSecret::Password),
             SecretSlot::SshKeyPassphrase => Some(secret::JumpSecret::KeyPassphrase),
-            SecretSlot::Password | SecretSlot::TlsKey => None,
+            SecretSlot::Password | SecretSlot::TlsKey | SecretSlot::ProxyPassword => None,
         }
     }
 }
@@ -539,6 +549,7 @@ async fn run(cli: Cli) -> anyhow::Result<Exit> {
                     tls_key,
                     ssh_password,
                     ssh_key_passphrase,
+                    proxy_password,
                     jump,
                     conn,
                     extra,
@@ -552,6 +563,7 @@ async fn run(cli: Cli) -> anyhow::Result<Exit> {
                         tls_key,
                         ssh_password,
                         ssh_key_passphrase,
+                        proxy_password,
                         jump,
                         &extra,
                     )?;
@@ -584,6 +596,13 @@ async fn run(cli: Cli) -> anyhow::Result<Exit> {
                                 format!("SSH key passphrase for '{conn}': "),
                             )
                         }
+                        SecretSlot::ProxyPassword => {
+                            let (_, login) = secret::proxy_connection(&ws, &conn)?;
+                            (
+                                "proxy password",
+                                format!("Proxy password for '{conn}' ({login}): "),
+                            )
+                        }
                     };
                     let secret = if std::io::stdin().is_terminal() {
                         let typed = rpassword::prompt_password(prompt)?;
@@ -604,6 +623,9 @@ async fn run(cli: Cli) -> anyhow::Result<Exit> {
                         SecretSlot::SshKeyPassphrase => {
                             secret::set_ssh_key_passphrase(&ws, &conn, &store, &secret)?;
                         }
+                        SecretSlot::ProxyPassword => {
+                            secret::set_proxy_password(&ws, &conn, &store, &secret)?;
+                        }
                     }
                     eprintln!("stored the {what} for '{conn}'");
                 }
@@ -611,6 +633,7 @@ async fn run(cli: Cli) -> anyhow::Result<Exit> {
                     tls_key,
                     ssh_password,
                     ssh_key_passphrase,
+                    proxy_password,
                     jump,
                     conn,
                 } => {
@@ -618,6 +641,7 @@ async fn run(cli: Cli) -> anyhow::Result<Exit> {
                         tls_key,
                         ssh_password,
                         ssh_key_passphrase,
+                        proxy_password,
                         jump,
                         &[],
                     )?;
@@ -646,6 +670,10 @@ async fn run(cli: Cli) -> anyhow::Result<Exit> {
                         SecretSlot::SshKeyPassphrase => {
                             secret::delete_ssh_key_passphrase(&ws, &conn, &store)?;
                             "SSH key passphrase"
+                        }
+                        SecretSlot::ProxyPassword => {
+                            secret::delete_proxy_password(&ws, &conn, &store)?;
+                            "proxy password"
                         }
                     };
                     eprintln!("deleted the {what} for '{conn}'");

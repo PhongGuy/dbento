@@ -34,6 +34,7 @@ mod cli_postgres;
 mod cli_proxy;
 mod cli_query;
 mod cli_redis;
+mod cli_route_proxy;
 mod cli_run_secret;
 mod cli_s3;
 mod cli_safety;

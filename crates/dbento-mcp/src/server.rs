@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use dbento_core::{
     ColumnMeta, ConnectionConfig, Databases, RelationKind, RelationRef, SecretStore,
-    SessionOptions, SshEnv, SshSecrets, StatePaths, Workspace, connect, resolve_key_passphrase,
-    resolve_secret, secret_hint, ssh_secrets_for,
+    SessionOptions, SshEnv, SshSecrets, StatePaths, Workspace, connect, proxy_secret_for,
+    resolve_key_passphrase, resolve_secret, secret_hint, ssh_secrets_for,
 };
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::{ToolCallContext, schema_for_output};
@@ -326,28 +326,31 @@ impl DbentoServer {
             .clone()
             .or_else(|| StatePaths::from_env().and_then(|paths| SshEnv::from_env(&paths)));
         let ssh_env_for_secrets = ssh_env.clone();
-        let (secret, key_passphrase, ssh_secrets, hint) = tokio::task::spawn_blocking(move || {
-            let secret = resolve_secret(&ws, &conn, &*store, &*env);
-            // A missed password is worth a hint on a failed connect; a found one never is.
-            let hint = match &secret {
-                Ok(None) => secret_hint(&ws, &conn, &*store),
-                Ok(Some(_)) | Err(_) => None,
-            };
-            let key_passphrase = resolve_key_passphrase(&ws, &conn, &*store, &*env);
-            let ssh_secrets = match &ssh_env_for_secrets {
-                Some(ssh_env) => ssh_secrets_for(&ws, &conn, ssh_env, &*store, &*env),
-                None => Ok(SshSecrets::default()),
-            };
-            secret
-                .and_then(|s| Ok((s, key_passphrase?, ssh_secrets?, hint)))
-                .map_err(|e| ToolError::from_secret(&e))
-        })
-        .await
-        .map_err(|_| ToolError::new("internal", "resolving the secret failed".to_owned()))??;
+        let (secret, key_passphrase, ssh_secrets, proxy_secret, hint) =
+            tokio::task::spawn_blocking(move || {
+                let secret = resolve_secret(&ws, &conn, &*store, &*env);
+                // A missed password is worth a hint on a failed connect; a found one never is.
+                let hint = match &secret {
+                    Ok(None) => secret_hint(&ws, &conn, &*store),
+                    Ok(Some(_)) | Err(_) => None,
+                };
+                let key_passphrase = resolve_key_passphrase(&ws, &conn, &*store, &*env);
+                let ssh_secrets = match &ssh_env_for_secrets {
+                    Some(ssh_env) => ssh_secrets_for(&ws, &conn, ssh_env, &*store, &*env),
+                    None => Ok(SshSecrets::default()),
+                };
+                let proxy_secret = proxy_secret_for(&ws, &conn, &*store, &*env);
+                secret
+                    .and_then(|s| Ok((s, key_passphrase?, ssh_secrets?, proxy_secret?, hint)))
+                    .map_err(|e| ToolError::from_secret(&e))
+            })
+            .await
+            .map_err(|_| ToolError::new("internal", "resolving the secret failed".to_owned()))??;
         let mut options = SessionOptions::default();
         options.key_passphrase = key_passphrase;
         options.ssh_env = ssh_env;
         options.ssh_secrets = ssh_secrets;
+        options.proxy_secret = proxy_secret;
         options.force_read_only = force_read_only;
         options.statement_timeout = Some(effective_timeout(
             self.options.timeout,

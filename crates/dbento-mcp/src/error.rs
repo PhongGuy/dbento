@@ -142,6 +142,15 @@ impl ToolError {
                  which an AI client can never give; open it in the Dbento app"
                     .to_owned(),
             ),
+            // The proxy's address only: its own refusal text is never relayed to the client.
+            ConnectError::ProxyConnect { address, .. } => ToolError::new(
+                "proxy",
+                format!("cannot reach the database through the proxy {address}"),
+            ),
+            ConnectError::ProxyAuth { address } => ToolError::new(
+                "proxy",
+                format!("the proxy {address} refused the credentials"),
+            ),
             _ => ToolError::new("connect", e.to_string()),
         }
     }
@@ -699,5 +708,27 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn proxy_errors_map_to_the_proxy_code_without_the_proxys_words() {
+        let connect = ToolError::from_connect(&ConnectError::ProxyConnect {
+            address: "proxy.corp:3128".into(),
+            message: "the proxy refused the target with HTTP status 403".into(),
+        });
+        assert_eq!(
+            (connect.code(), connect.message()),
+            (
+                "proxy",
+                "cannot reach the database through the proxy proxy.corp:3128"
+            )
+        );
+        let auth = ToolError::from_connect(&ConnectError::ProxyAuth {
+            address: "proxy.corp:3128".into(),
+        });
+        assert_eq!(
+            (auth.code(), auth.message()),
+            ("proxy", "the proxy proxy.corp:3128 refused the credentials")
+        );
     }
 }
