@@ -172,6 +172,16 @@ fn proxy_command_is_refused() {
 }
 
 #[test]
+fn the_parser_refuses_proxycommand_before_a_percent_token_of_the_same_host() {
+    for config in [
+        "Host jump\n  HostName %h.internal\n  ProxyCommand nc %h %p\n",
+        "Host jump\n  IdentityFile ~/.ssh/%r_key\n  ProxyCommand nc %x\n",
+    ] {
+        refused_for(resolve(JUMP, config, &[]).1, "ProxyCommand");
+    }
+}
+
+#[test]
 fn proxy_set_to_none_is_off() {
     for config in [
         "Host jump\n  ProxyJump none\n",

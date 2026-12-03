@@ -838,7 +838,7 @@ async fn proxy_exchange(
     _config: Arc<client::Config>,
     _checker: Checker,
 ) -> Result<(Result<Handle<Checker>, russh::Error>, Guard), ConnectError> {
-    Err(end.unreachable("ProxyCommand is not supported on this platform".to_owned()))
+    Err(end.unreachable("ProxyCommand is not supported on Windows".to_owned()))
 }
 
 /// The host-key error a failed handshake stands for, when the key was what failed it.

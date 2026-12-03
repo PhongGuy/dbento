@@ -242,6 +242,7 @@ pub fn resolve_ssh(
             program,
             config.as_deref(),
             OPENSSH_BUDGET,
+            cfg!(unix),
         );
     }
     let alias = ssh.host();
@@ -413,7 +414,11 @@ fn default_keys(home: &SshHome) -> Vec<PathBuf> {
 
 /// `conn` (whose ssh table is `ssh`) resolved by `program -G` against a `-F none` baseline,
 /// run in the SSH home so a relative key path means the same to ssh and to dbento. All calls
-/// share `budget`; every failure refuses.
+/// share `budget`; every failure refuses. Without `proxies_run` every ProxyCommand refuses.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the resolve inputs plus the platform seam tests flip"
+)]
 fn resolve_with_openssh(
     conn: &ConnectionConfig,
     ssh: &SshConfig,
@@ -422,6 +427,7 @@ fn resolve_with_openssh(
     program: &Path,
     config: Option<&Path>,
     budget: Duration,
+    proxies_run: bool,
 ) -> Result<ResolvedSsh, SshResolveError> {
     // One deadline for the whole resolve: each later call gets only the time the earlier
     // ones left.
@@ -496,7 +502,7 @@ fn resolve_with_openssh(
         alias,
         &overlay(ssh.jump().is_some(), ssh.user(), ssh.port()),
     )?;
-    let mut resolved = ssh_g::from_ssh_g(&out, &baseline, conn, ws_dir, home)
+    let mut resolved = ssh_g::from_ssh_g(&out, &baseline, conn, ws_dir, home, proxies_run)
         .map_err(|refusal| refused(alias, refusal))?;
     let entries = match ssh.jump() {
         Some(written) => written.to_vec(),
@@ -512,7 +518,7 @@ fn resolve_with_openssh(
         }
         let (out, baseline) =
             outputs(hop_alias, &overlay(!honour_own, entry.user(), entry.port()))?;
-        let hop = ssh_g::hop_from_ssh_g(&out, &baseline, hop_alias, keepalive, home)
+        let hop = ssh_g::hop_from_ssh_g(&out, &baseline, hop_alias, keepalive, home, proxies_run)
             .map_err(|r| refused(hop_alias, r))?;
         let own = if honour_own {
             ssh_g::jump_entries(&out, &baseline).map_err(|r| refused(hop_alias, r))?
@@ -529,9 +535,9 @@ fn resolve_with_openssh(
     )?;
 
     // Only the first server dialled can be reached through a ProxyCommand: one further along
-    // the route, or on a target behind hops, would be silently skipped, so it refuses. Windows
-    // runs none at all.
-    let construct = if cfg!(unix) {
+    // the route, or on a target behind hops, would be silently skipped, so it refuses. Without
+    // `proxies_run` none can run at all; the per-host read already refused those, this backs it.
+    let construct = if proxies_run {
         "ProxyCommand behind a jump host"
     } else {
         "ProxyCommand"
@@ -543,7 +549,7 @@ fn resolve_with_openssh(
         .chain([(&resolved.alias, &resolved.proxy_command)]);
     if let Some((_, (misplaced, _))) = dialled
         .enumerate()
-        .find(|(at, (_, command))| command.is_some() && (*at > 0 || !cfg!(unix)))
+        .find(|(at, (_, command))| command.is_some() && (*at > 0 || !proxies_run))
     {
         return Err(refused(misplaced, ssh_g::Refusal::Unsupported(construct)));
     }
@@ -650,16 +656,30 @@ mod tests {
         clippy::unwrap_used,
         reason = "a fixture that cannot be built fails the test"
     )]
-    /// `resolve_with_openssh` with `budget`, once more when a sibling test's fork still held
-    /// the fresh script open.
-    fn resolve(program: &Path, budget: Duration) -> Result<super::ResolvedSsh, SshResolveError> {
+    /// `resolve_with_openssh` with `budget` and `proxies_run`, once more when a sibling test's
+    /// fork still held the fresh script open.
+    fn resolve_as(
+        program: &Path,
+        budget: Duration,
+        proxies_run: bool,
+    ) -> Result<super::ResolvedSsh, SshResolveError> {
         let home_dir = tempfile::tempdir().unwrap();
         let mut home = SshHome::new(home_dir.path(), "tester");
         home.openssh = Some((program.to_path_buf(), None));
         let conn = conn();
         let ssh = conn.ssh().unwrap();
-        let once =
-            || resolve_with_openssh(&conn, ssh, Path::new("/w"), &home, program, None, budget);
+        let once = || {
+            resolve_with_openssh(
+                &conn,
+                ssh,
+                Path::new("/w"),
+                &home,
+                program,
+                None,
+                budget,
+                proxies_run,
+            )
+        };
         let first = once();
         if let Err(SshResolveError::OpenSsh { message, .. }) = &first
             && message.contains("Text file busy")
@@ -667,6 +687,93 @@ mod tests {
             return once();
         }
         first
+    }
+
+    fn resolve(program: &Path, budget: Duration) -> Result<super::ResolvedSsh, SshResolveError> {
+        resolve_as(program, budget, true)
+    }
+
+    #[expect(
+        clippy::unwrap_used,
+        reason = "a fixture that cannot be built fails the test"
+    )]
+    /// A [`fake_ssh`] with no pause whose real output for each `(alias, line)` also prints `line`.
+    fn fake_ssh_adding(dir: &Path, extra: &[(&str, &str)], jump: bool) -> PathBuf {
+        let p = fake_ssh(dir, ":", jump);
+        let added: String = extra
+            .iter()
+            .map(|(alias, line)| {
+                format!("[ \"$last\" = {alias} ] && [ $none = 0 ] && echo '{line}'\n")
+            })
+            .collect();
+        let body = std::fs::read_to_string(&p)
+            .unwrap()
+            .replace("exit 0\n", &format!("{added}exit 0\n"));
+        std::fs::write(&p, body).unwrap();
+        p
+    }
+
+    /// The alias and construct of an Unsupported refusal, else a panic naming what came back.
+    fn refused(r: &Result<super::ResolvedSsh, SshResolveError>) -> (String, &'static str) {
+        match r {
+            Err(SshResolveError::Unsupported {
+                alias, construct, ..
+            }) => (alias.clone(), *construct),
+            other => panic!("expected a refusal: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn without_proxies_the_target_refuses_proxycommand_before_its_percent_token() {
+        let d = tempfile::tempdir().unwrap();
+        let p = fake_ssh_adding(d.path(), &[("target", "proxycommand nc %h %C")], false);
+        let r = resolve_as(&p, Duration::from_secs(5), false);
+        assert_eq!(
+            refused(&r),
+            ("target".to_owned(), "ProxyCommand"),
+            "Windows order"
+        );
+        let r = resolve_as(&p, Duration::from_secs(5), true);
+        assert_eq!(
+            refused(&r),
+            ("target".to_owned(), "a % token"),
+            "Unix runs it, so the token refuses"
+        );
+    }
+
+    #[test]
+    fn without_proxies_a_hop_refuses_proxycommand_before_its_identityfile_token() {
+        let d = tempfile::tempdir().unwrap();
+        let p = fake_ssh_adding(
+            d.path(),
+            &[
+                ("inner", "proxycommand nc %h %p"),
+                ("inner", "identityfile ~/.ssh/k%C"),
+            ],
+            true,
+        );
+        let r = resolve_as(&p, Duration::from_secs(5), false);
+        assert_eq!(
+            refused(&r),
+            ("inner".to_owned(), "ProxyCommand"),
+            "Windows order"
+        );
+        let r = resolve_as(&p, Duration::from_secs(5), true);
+        assert_eq!(refused(&r), ("inner".to_owned(), "a % token"), "Unix order");
+    }
+
+    #[test]
+    fn without_proxies_a_first_hop_proxycommand_refuses_where_unix_takes_it() {
+        let d = tempfile::tempdir().unwrap();
+        let p = fake_ssh_adding(d.path(), &[("inner", "proxycommand nc %h %p")], true);
+        let r = resolve_as(&p, Duration::from_secs(5), false);
+        assert_eq!(refused(&r), ("inner".to_owned(), "ProxyCommand"), "Windows");
+        let r = resolve_as(&p, Duration::from_secs(5), true).unwrap();
+        assert_eq!(
+            r.jumps[0].proxy_command.as_deref(),
+            Some("nc inner 22"),
+            "Unix dials the first hop through it"
+        );
     }
 
     #[test]
