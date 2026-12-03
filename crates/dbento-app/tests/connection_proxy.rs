@@ -1,7 +1,8 @@
 //! The app with a proxied connection: the runner connects through it, a missing password
 //! names its fix, and Duplicate and an in-app rename keep the proxy and its password.
 use crate::support::{
-    self, click_id, here, launched, next_event, pg_spec, present, run_cmd, wait_real,
+    self, click_id, fill, here, label_of, launched, next_event, pg_spec, present, run_cmd,
+    wait_real,
 };
 use dbento_app::app::start;
 use dbento_app::connection_dialog::Field;
@@ -9,7 +10,7 @@ use dbento_app::explorer::connection_id;
 use dbento_app::launch::Target;
 use dbento_app::runner::{Event, RunnerSpec, spawn_on};
 use dbento_app::ssh::SshContext;
-use dbento_core::{MemoryStore, Secret, SecretStore, Workspace};
+use dbento_core::{MemoryStore, Secret, SecretKey, SecretStore, Workspace};
 use dbento_testkit::{ConnectProxy, SECRET_VAR};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
@@ -159,4 +160,148 @@ fn the_proxy_hint_names_the_owner() {
         None,
         "only a refused login has a fix"
     );
+}
+
+fn store_of(cx: &mut TestAppContext, o: &support::Opened) -> Arc<dyn SecretStore> {
+    o.shell
+        .read_with(cx, |s, _| Arc::clone(&s.services().store))
+}
+
+fn edit_px(cx: &mut TestAppContext, o: &support::Opened) {
+    support::gear(cx, o.win, "px");
+    wait_real(cx, "the dialog", |cx| present(cx, o.win, "conn-name"));
+}
+
+fn typed_proxy(cx: &mut TestAppContext, o: &support::Opened) -> String {
+    let f = support::form(cx, o);
+    f.read_with(cx, |f, cx| {
+        f.input(Field::ProxyPassword).read(cx).value().to_string()
+    })
+}
+
+#[gpui_kit::test]
+fn the_typed_proxy_password_is_cleared_when_the_dialog_closes(cx: &mut TestAppContext) {
+    let o = launched(cx, "", PX);
+    edit_px(cx, &o);
+    let cancelled = support::form(cx, &o);
+    fill(cx, &o, Field::ProxyPassword, "cancelled-pw");
+    assert_eq!(typed_proxy(cx, &o), "cancelled-pw");
+    click_id(cx, o.win, "conn-cancel");
+    let left = cancelled.read_with(cx, |f, cx| {
+        f.input(Field::ProxyPassword).read(cx).value().to_string()
+    });
+    assert_eq!(left, "", "cleared on Cancel");
+
+    edit_px(cx, &o);
+    let saved = support::form(cx, &o);
+    fill(cx, &o, Field::ProxyPassword, PW);
+    click_id(cx, o.win, "conn-save");
+    let left = saved.read_with(cx, |f, cx| {
+        f.input(Field::ProxyPassword).read(cx).value().to_string()
+    });
+    assert_eq!(left, "", "cleared on Save");
+}
+
+#[gpui_kit::test]
+fn a_typed_proxy_password_goes_to_its_pinned_entry_only(cx: &mut TestAppContext) {
+    let o = launched(cx, "", PX);
+    let store = store_of(cx, &o);
+    edit_px(cx, &o);
+    fill(cx, &o, Field::ProxyPassword, PW);
+    click_id(cx, o.win, "conn-save");
+    let key = o.fx.ws.proxy_password_target("px").unwrap();
+    wait_real(cx, "the stored proxy password", |_| {
+        store.get(&key).unwrap().is_some()
+    });
+    assert_eq!(store.get(&key).unwrap().unwrap().expose(), PW);
+    let text = std::fs::read_to_string(o.fx.dir.path().join("dbento.toml")).unwrap();
+    assert!(!text.contains(PW), "never in the file: {text}");
+}
+
+#[gpui_kit::test]
+fn a_changed_proxy_login_drops_the_old_entry_and_stores_the_typed_one(cx: &mut TestAppContext) {
+    let o = launched(cx, "", PX);
+    let store = store_of(cx, &o);
+    let old = o.fx.ws.proxy_password_target("px").unwrap();
+    store.set(&old, &Secret::new("stale")).unwrap();
+    edit_px(cx, &o);
+    fill(cx, &o, Field::ProxyUser, "bob");
+    fill(cx, &o, Field::ProxyPassword, PW);
+    click_id(cx, o.win, "conn-save");
+    let new = SecretKey::proxy_password(o.fx.ws.dir(), "px", "http://bob@127.0.0.1:9");
+    wait_real(cx, "the new entry", |_| store.get(&new).unwrap().is_some());
+    assert_eq!(store.get(&new).unwrap().unwrap().expose(), PW);
+    assert!(
+        store.get(&old).unwrap().is_none(),
+        "the old login's entry is gone"
+    );
+}
+
+#[gpui_kit::test]
+fn removing_the_proxy_drops_its_entry(cx: &mut TestAppContext) {
+    let o = launched(cx, "", PX);
+    let store = store_of(cx, &o);
+    let old = o.fx.ws.proxy_password_target("px").unwrap();
+    store.set(&old, &Secret::new("stale")).unwrap();
+    edit_px(cx, &o);
+    support::into_view(cx, o.win, "conn-proxy");
+    click_id(cx, o.win, "conn-proxy");
+    click_id(cx, o.win, "conn-save");
+    wait_real(cx, "the dropped entry", |_| {
+        store.get(&old).unwrap().is_none()
+    });
+    let text = std::fs::read_to_string(o.fx.dir.path().join("dbento.toml")).unwrap();
+    assert!(
+        text.contains("[connections.px]") && !text.contains("[connections.px.proxy]"),
+        "{text}"
+    );
+}
+
+/// A Test result other than "Testing…", after a click on Test.
+fn tested(cx: &mut TestAppContext, o: &support::Opened) -> String {
+    click_id(cx, o.win, "conn-test");
+    wait_real(cx, "the test result", |cx| {
+        label_of(cx, o.win, "conn-test-result").is_some_and(|l| l != "Testing\u{2026}")
+    });
+    label_of(cx, o.win, "conn-test-result").unwrap()
+}
+
+#[gpui_kit::test]
+fn test_uses_the_typed_proxy_password_before_the_stored_one(cx: &mut TestAppContext) {
+    // The proxy runs on its own runtime, which stays alive for the whole test.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let proxy = rt.block_on(ConnectProxy::start(Some(("alice", PW)), &[]));
+    let conn = PX.replace(
+        "[connections.px.proxy]\ntype = \"http\"\nhost = \"127.0.0.1\"\nport = 9\n",
+        &format!(
+            "[connections.px.proxy]\ntype = \"http\"\nhost = \"127.0.0.1\"\nport = {}\n",
+            proxy.port()
+        ),
+    );
+    let o = launched(cx, "", &conn);
+    let store = store_of(cx, &o);
+    let key = SecretKey::proxy_password(
+        o.fx.ws.dir(),
+        "px",
+        format!("http://alice@127.0.0.1:{}", proxy.port()),
+    );
+    store.set(&key, &Secret::new("stale")).unwrap();
+    edit_px(cx, &o);
+    let stored = tested(cx, &o);
+    assert!(
+        stored.contains("refused the login"),
+        "the stored password is wrong: {stored}"
+    );
+    fill(cx, &o, Field::ProxyPassword, PW);
+    let typed = tested(cx, &o);
+    assert!(
+        typed.starts_with("Failed:") && !typed.contains("refused the login"),
+        "{typed}"
+    );
+    assert!(
+        proxy.targets().iter().any(|t| t == "127.0.0.1:9"),
+        "past the proxy to the database port: {:?}",
+        proxy.targets()
+    );
+    drop(rt);
 }

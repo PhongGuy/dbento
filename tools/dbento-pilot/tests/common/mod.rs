@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::process::Command;
 
+pub mod dialog;
 pub mod team;
 
 /// The server binary: `GPUI_PILOT_BIN`, else `gpui-pilot` on `PATH`.

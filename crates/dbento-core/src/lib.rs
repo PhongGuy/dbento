@@ -24,7 +24,7 @@ pub use workspace::{
     FormattedDuration, InitError, JumpSpec, MAX_QUERY_FILE_BYTES, OpenError, ProxyConfig,
     ProxyKind, QueryFileError, ResolveError, SavedQuery, SecretPin, SecretSource, SshAuth,
     SshConfig, TlsMode, Workspace, format_duration, is_env_secret_name, parse_duration,
-    read_text_file, valid_database_name, write_text_atomic,
+    proxy_engine, read_text_file, valid_database_name, write_text_atomic,
 };
 
 #[cfg(unix)]
@@ -68,8 +68,9 @@ pub use legacy_secret::{LegacyMigration, adopt_legacy_password, migrate_legacy_p
 
 mod rename_secret;
 pub use rename_secret::{
-    Adopted, RenameMatch, SEEN_TEXT_MAX, SecretRename, SshAdopted, SshPasswordMove, adopt_secret,
-    adopt_ssh_secrets, proxy_password_move, secret_renames, seen_text, seen_workspace,
+    Adopted, ProxyFollow, RenameMatch, SEEN_TEXT_MAX, SecretRename, SshAdopted, SshPasswordMove,
+    adopt_secret, adopt_ssh_secrets, apply_proxy_follow, proxy_follow, proxy_password_move,
+    secret_renames, seen_text, seen_workspace,
 };
 
 mod secrets;

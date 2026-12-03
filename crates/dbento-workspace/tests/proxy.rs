@@ -1,5 +1,7 @@
 //! The optional `[connections.<name>.proxy]` table: parsing, load refusals, binding and its pin.
-use dbento_workspace::{ConnectionConfig, OpenError, ProxyKind, Workspace};
+use dbento_workspace::{
+    ConnectionConfig, Engine, OpenError, ProxyKind, ProxySpec, Workspace, proxy_engine,
+};
 use std::path::{Path, PathBuf};
 
 fn open(text: &str) -> Result<Workspace, OpenError> {
@@ -300,4 +302,79 @@ fn every_proxy_key_changes_the_session_and_is_listed_as_proxy() {
         assert_eq!(base.same_login(&other), login, "{label}");
     }
     assert!(base.same_session(&conn(&format!("{PG}{FULL}"))));
+}
+
+#[test]
+fn proxy_engine_agrees_with_the_loader_for_every_engine() {
+    let engines = [
+        (Engine::Postgres, PG),
+        (
+            Engine::Mysql,
+            "[connections.c]\nengine = \"mysql\"\nhost = \"db\"\nuser = \"u\"\n",
+        ),
+        (
+            Engine::Mssql,
+            "[connections.c]\nengine = \"mssql\"\nhost = \"db\"\nuser = \"u\"\n",
+        ),
+        (
+            Engine::Surrealdb,
+            "[connections.c]\nengine = \"surrealdb\"\nhost = \"db\"\nnamespace = \"n\"\ndatabase = \"d\"\n",
+        ),
+        (
+            Engine::Redis,
+            "[connections.c]\nengine = \"redis\"\nhost = \"cache.internal\"\n",
+        ),
+        (
+            Engine::Mongodb,
+            "[connections.c]\nengine = \"mongodb\"\nuri = \"mongodb://app@db:27017/shop\"\n",
+        ),
+        (
+            Engine::Dynamodb,
+            "[connections.c]\nengine = \"dynamodb\"\nregion = \"eu-west-1\"\n",
+        ),
+        (
+            Engine::S3,
+            "[connections.c]\nengine = \"s3\"\nregion = \"eu-west-1\"\n",
+        ),
+        (
+            Engine::Sqlite,
+            "[connections.c]\nengine = \"sqlite\"\npath = \"a.db\"\n",
+        ),
+        (
+            Engine::Duckdb,
+            "[connections.c]\nengine = \"duckdb\"\npath = \"a.duckdb\"\n",
+        ),
+        (
+            Engine::Libsql,
+            "[connections.c]\nengine = \"libsql\"\nurl = \"libsql://app-acme.turso.io\"\n",
+        ),
+    ];
+    for (engine, body) in engines {
+        assert_eq!(
+            conn(body).engine(),
+            engine,
+            "the body is a valid {}",
+            engine.name()
+        );
+        let accepted = open(&format!("{body}{PROXY}")).is_ok();
+        assert_eq!(proxy_engine(engine), accepted, "{}", engine.name());
+    }
+}
+
+#[test]
+fn the_spec_login_matches_the_loaded_proxy_login() {
+    for table in [
+        FULL.to_owned(),
+        PROXY.to_owned(),
+        FULL.replace("proxy.corp", "fd00::1"),
+    ] {
+        let ws = open(&format!("{PG}{table}")).unwrap();
+        let spec = ws.connection_spec("c").unwrap().proxy.unwrap();
+        let loaded = ws.declared("c").unwrap().proxy().unwrap().login();
+        assert_eq!(spec.login(), loaded, "{table}");
+    }
+    let mut spec = ProxySpec::new(ProxyKind::Socks5, "p", 1080);
+    assert_eq!(spec.login(), None);
+    spec.user = Some("bob".into());
+    assert_eq!(spec.login().as_deref(), Some("socks5://bob@p:1080"));
 }

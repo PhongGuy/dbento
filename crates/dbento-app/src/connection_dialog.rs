@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use dbento_core::{
-    AuthLevel, Color, ConnectionSpec, Databases, Engine, FieldKind, FolderPath, FormField, Secret,
-    SecretSource, TlsMode, secret_env_var, valid_database_name,
+    AuthLevel, Color, ConnectionSpec, Databases, Engine, FieldKind, FolderPath, FormField,
+    ProxyKind, Secret, SecretSource, TlsMode, proxy_engine, secret_env_var, valid_database_name,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -25,6 +25,10 @@ use gpui_kit::{
 
 use crate::confirm::{self, ChoiceStyle, with_keys};
 use crate::keymap::{SaveConnection, chip_keys, keys_for};
+use crate::proxy_form::{
+    PROXY_NOTE, PROXY_PASSWORD_AGAIN, PROXY_USER_NEEDED, ProxyField, ProxyTyped, password_again,
+    proxy_shown, proxy_spec,
+};
 use crate::sidebar::{color_name, engine_icon, tag_color};
 use crate::ssh_form::{
     SSH_PLAINTEXT_NOTE, SshAuthChoice, SshField, SshTyped, identity_warning, shows_passphrase,
@@ -108,6 +112,14 @@ pub enum Field {
     SshPassword,
     /// The SSH key's passphrase, which goes only to the keychain.
     SshKeyPassphrase,
+    /// The proxy's host.
+    ProxyHost,
+    /// The proxy's port.
+    ProxyPort,
+    /// The proxy login user.
+    ProxyUser,
+    /// The proxy password, which goes only to the keychain.
+    ProxyPassword,
 }
 
 /// The example a field shows while empty; the password has none.
@@ -142,6 +154,10 @@ pub fn placeholder(field: Field) -> Option<&'static str> {
         Field::SshIdentity => Some("e.g. ~/.ssh/id_ed25519"),
         Field::SshPassword => None,
         Field::SshKeyPassphrase => Some("only for an encrypted key"),
+        Field::ProxyHost => Some("e.g. proxy.corp"),
+        Field::ProxyPort => Some("e.g. 1080"),
+        Field::ProxyUser => Some("optional"),
+        Field::ProxyPassword => None,
     }
 }
 
@@ -313,6 +329,13 @@ pub struct ConnectionForm {
     ssh_keepalive: bool,
     // The home folder an absolute identity file is checked against.
     ssh_home: Option<PathBuf>,
+    proxy_host: Entity<InputState>,
+    proxy_port: Entity<InputState>,
+    proxy_user: Entity<InputState>,
+    proxy_password: Entity<InputState>,
+    // The proxy tick and kind segment; the text rows are the inputs above.
+    proxy_on: bool,
+    proxy_kind: ProxyKind,
     // The saved route's hops and, parallel to them, their typed secrets.
     jump_hosts: JumpHosts,
     jump_inputs: Vec<JumpInputs>,
@@ -408,6 +431,9 @@ impl ConnectionForm {
         let ssh_port = text(Field::SshPort, &shown.ssh.port);
         let ssh_user = text(Field::SshUser, &shown.ssh.user);
         let ssh_identity = text(Field::SshIdentity, &shown.ssh.identity_file);
+        let proxy_host = text(Field::ProxyHost, &shown.proxy.host);
+        let proxy_port = text(Field::ProxyPort, &shown.proxy.port);
+        let proxy_user = text(Field::ProxyUser, &shown.proxy.user);
         // Secrets are masked and never prefilled: the file holds none to show.
         let mut masked = |field: Field| {
             let hint = placeholder(field).unwrap_or("");
@@ -417,6 +443,7 @@ impl ConnectionForm {
         let key_passphrase = masked(Field::KeyPassphrase);
         let ssh_password = masked(Field::SshPassword);
         let ssh_key_passphrase = masked(Field::SshKeyPassphrase);
+        let proxy_password = masked(Field::ProxyPassword);
         let folder_changes = cx.subscribe_in(&folder, window, |this, _, e: &InputEvent, _, cx| {
             if matches!(e, InputEvent::Change) {
                 this.suggest(cx);
@@ -448,6 +475,10 @@ impl ConnectionForm {
             &ssh_identity,
             &ssh_password,
             &ssh_key_passphrase,
+            &proxy_host,
+            &proxy_port,
+            &proxy_user,
+            &proxy_password,
         ];
         let session_inputs = [&name, &read_only_user, &auth_level, &timeout, &buckets];
         let mut field_changes: Vec<Subscription> = server_inputs
@@ -513,6 +544,12 @@ impl ConnectionForm {
             ssh_auth: shown.ssh.auth,
             ssh_keepalive: shown.ssh.keepalive,
             ssh_home: None,
+            proxy_host,
+            proxy_port,
+            proxy_user,
+            proxy_password,
+            proxy_on: shown.proxy.on,
+            proxy_kind: shown.proxy.kind,
             jump_hosts: JumpHosts::Hops(crate::ssh::SshRoute::default()),
             jump_inputs: Vec::new(),
             _jump_changes: Vec::new(),
@@ -644,6 +681,9 @@ impl ConnectionForm {
                 was.ssh.identity_file,
                 now.ssh.identity_file,
             ),
+            (Field::ProxyHost, was.proxy.host, now.proxy.host),
+            (Field::ProxyPort, was.proxy.port, now.proxy.port),
+            (Field::ProxyUser, was.proxy.user, now.proxy.user),
         ] {
             let input = self.input(field).clone();
             if input.read(cx).value().trim() == was.trim() {
@@ -671,6 +711,12 @@ impl ConnectionForm {
         }
         if self.ssh_keepalive == was.ssh.keepalive {
             self.ssh_keepalive = now.ssh.keepalive;
+        }
+        if self.proxy_on == was.proxy.on {
+            self.proxy_on = now.proxy.on;
+        }
+        if self.proxy_kind == was.proxy.kind {
+            self.proxy_kind = now.proxy.kind;
         }
         for key in FLAG_FIELDS {
             if flag(&self.flags, key) == flag(&was.flags, key) {
@@ -785,6 +831,10 @@ impl ConnectionForm {
             Field::SshIdentity => &self.ssh_identity,
             Field::SshPassword => &self.ssh_password,
             Field::SshKeyPassphrase => &self.ssh_key_passphrase,
+            Field::ProxyHost => &self.proxy_host,
+            Field::ProxyPort => &self.proxy_port,
+            Field::ProxyUser => &self.proxy_user,
+            Field::ProxyPassword => &self.proxy_password,
         }
     }
 
@@ -916,6 +966,39 @@ impl ConnectionForm {
             auth: self.ssh_auth,
             identity_file: text(&self.ssh_identity),
             keepalive: self.ssh_keepalive,
+        }
+    }
+
+    /// The typed proxy password when non-empty and the tick is on. Never prefilled.
+    pub fn proxy_password(&self, cx: &App) -> Option<Secret> {
+        if !self.proxy_on {
+            return None;
+        }
+        let typed = self.proxy_password.read(cx).value();
+        (!typed.is_empty()).then(|| Secret::new(typed.to_string()))
+    }
+
+    /// Sets the "Connect through a proxy" tick, as a click on it does.
+    pub fn set_proxy_on(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.proxy_on = on;
+        self.touched(cx);
+    }
+
+    /// Sets the SOCKS5 / HTTP choice, as a click on its segment does.
+    pub fn set_proxy_kind(&mut self, kind: ProxyKind, cx: &mut Context<Self>) {
+        self.proxy_kind = kind;
+        self.touched(cx);
+    }
+
+    // What the proxy controls hold, untrimmed, as `proxy_spec` compares them with the loaded table.
+    fn proxy_typed(&self, cx: &App) -> ProxyTyped {
+        let text = |input: &Entity<InputState>| input.read(cx).value().to_string();
+        ProxyTyped {
+            on: self.proxy_on,
+            kind: self.proxy_kind,
+            host: text(&self.proxy_host),
+            port: text(&self.proxy_port),
+            user: text(&self.proxy_user),
         }
     }
 
@@ -1281,7 +1364,11 @@ impl ConnectionForm {
                         | Field::SshUser
                         | Field::SshIdentity
                         | Field::SshPassword
-                        | Field::SshKeyPassphrase => continue,
+                        | Field::SshKeyPassphrase
+                        | Field::ProxyHost
+                        | Field::ProxyPort
+                        | Field::ProxyUser
+                        | Field::ProxyPassword => continue,
                     };
                     if let Some(v) = changed(field, was) {
                         *key = v;
@@ -1292,6 +1379,14 @@ impl ConnectionForm {
         if takes_ssh(self.engine) {
             spec.ssh = ssh_spec(self.loaded.ssh.as_ref(), &self.ssh_typed(cx))
                 .map_err(|(f, says)| at(ssh_field(f))(says))?;
+        }
+        // Every engine carries the table; the loader refuses it where no proxy applies.
+        spec.proxy = proxy_spec(self.loaded.proxy.as_ref(), &self.proxy_typed(cx))
+            .map_err(|(f, says)| at(proxy_field(f))(says))?;
+        // A proxy password is keyed by the proxy login, so without a user it has nowhere to go.
+        let no_user = spec.proxy.as_ref().is_some_and(|p| p.user.is_none());
+        if no_user && self.proxy_password(cx).is_some() {
+            return Err(at(Field::ProxyUser)(PROXY_USER_NEEDED.to_owned()));
         }
         if self.read_only != shown.read_only {
             spec.read_only = Some(self.read_only);
@@ -1494,7 +1589,11 @@ impl ConnectionForm {
         let input = self.marked(input, field, cx);
         let input = if matches!(
             field,
-            Field::Password | Field::KeyPassphrase | Field::SshPassword | Field::SshKeyPassphrase
+            Field::Password
+                | Field::KeyPassphrase
+                | Field::SshPassword
+                | Field::SshKeyPassphrase
+                | Field::ProxyPassword
         ) {
             input.mask_toggle()
         } else {
@@ -2270,6 +2369,53 @@ impl ConnectionForm {
         rows
     }
 
+    // The proxy tick and, once ticked, its kind, server, login and password rows with the note
+    // that the proxy resolves the database host. A changed login asks for its password again.
+    fn proxy_rows(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let tick = Checkbox::new("conn-proxy")
+            .small()
+            .label("Connect through a proxy")
+            .checked(self.proxy_on)
+            .on_click(cx.listener(|this, checked: &bool, _, cx| this.set_proxy_on(*checked, cx)));
+        let mut rows = vec![Self::row("", tick, cx)];
+        if !self.proxy_on {
+            return rows;
+        }
+        let kind = ui::segmented(
+            "conn-proxy-type",
+            &["SOCKS5", "HTTP"],
+            usize::from(self.proxy_kind == ProxyKind::HttpConnect),
+            cx.listener(|this, ix: &usize, _, cx| {
+                let kind = [ProxyKind::Socks5, ProxyKind::HttpConnect][*ix];
+                this.set_proxy_kind(kind, cx);
+            }),
+            window,
+            cx,
+        );
+        rows.push(Self::row("Type", h_flex().child(kind), cx));
+        let (host, port) = (
+            ("conn-proxy-host", Field::ProxyHost),
+            ("conn-proxy-port", Field::ProxyPort),
+        );
+        rows.push(self.host_port_row("Proxy host", host, port, cx));
+        rows.extend(self.error_line(Some(ErrorAt::Field(Field::ProxyHost)), cx));
+        rows.extend(self.error_line(Some(ErrorAt::Field(Field::ProxyPort)), cx));
+        rows.push(self.text_row("Proxy user", "conn-proxy-user", Field::ProxyUser, cx));
+        rows.extend(self.error_line(Some(ErrorAt::Field(Field::ProxyUser)), cx));
+        let field = Field::ProxyPassword;
+        rows.push(self.text_row("Proxy password", "conn-proxy-password", field, cx));
+        let now = proxy_spec(self.loaded.proxy.as_ref(), &self.proxy_typed(cx))
+            .ok()
+            .flatten();
+        let typed = self.proxy_password(cx).is_some();
+        if password_again(self.loaded.proxy.as_ref(), now.as_ref(), typed) {
+            let id = "conn-proxy-password-note".into();
+            rows.push(Self::help_line(id, PROXY_PASSWORD_AGAIN, cx));
+        }
+        rows.push(Self::help_line("conn-proxy-note".into(), PROXY_NOTE, cx));
+        rows
+    }
+
     fn swatches(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let ring = cx.theme().foreground;
         let hollow = cx.theme().muted_foreground;
@@ -2403,6 +2549,16 @@ impl Render for ConnectionForm {
             if let Some(options) = sections.iter().position(|(t, _)| *t == "Options") {
                 let ssh = sections.remove(sections.len() - 1);
                 sections.insert(options, ssh);
+            }
+        }
+        // Proxy follows SSH, also before Options; a ticked proxy stays shown on an engine
+        // without one so the loader's refusal can be read and the tick turned off.
+        if proxy_engine(self.engine) || self.proxy_on {
+            let rows = self.proxy_rows(window, cx);
+            join(&mut sections, "Proxy", rows);
+            if let Some(options) = sections.iter().position(|(t, _)| *t == "Options") {
+                let proxy = sections.remove(sections.len() - 1);
+                sections.insert(options, proxy);
             }
         }
         let read_only = Checkbox::new("conn-read-only")
@@ -2585,6 +2741,7 @@ struct Shown {
     databases_choice: DatabasesChoice,
     chosen: Vec<String>,
     ssh: SshTyped,
+    proxy: ProxyTyped,
 }
 
 impl Shown {
@@ -2616,11 +2773,15 @@ impl Shown {
             Field::SshPort => &self.ssh.port,
             Field::SshUser => &self.ssh.user,
             Field::SshIdentity => &self.ssh.identity_file,
+            Field::ProxyHost => &self.proxy.host,
+            Field::ProxyPort => &self.proxy.port,
+            Field::ProxyUser => &self.proxy.user,
             Field::Name
             | Field::Password
             | Field::KeyPassphrase
             | Field::SshPassword
-            | Field::SshKeyPassphrase => "",
+            | Field::SshKeyPassphrase
+            | Field::ProxyPassword => "",
         }
         .to_owned()
     }
@@ -2684,6 +2845,7 @@ impl Shown {
             databases_choice,
             chosen,
             ssh: ssh_shown(spec.ssh.as_ref()),
+            proxy: proxy_shown(spec.proxy.as_ref()),
         }
     }
 }
@@ -2880,6 +3042,7 @@ fn clear_other_engine(spec: &mut ConnectionSpec) {
     if !takes_ssh(spec.engine) {
         spec.ssh = None;
     }
+    // `proxy` stays: the form keeps the table until its tick is turned off.
 }
 
 // The form field an SSH refusal shows under.
@@ -2888,6 +3051,14 @@ fn ssh_field(field: SshField) -> Field {
         SshField::Host => Field::SshHost,
         SshField::Port => Field::SshPort,
         SshField::Identity => Field::SshIdentity,
+    }
+}
+
+// The form field a proxy refusal shows under.
+fn proxy_field(field: ProxyField) -> Field {
+    match field {
+        ProxyField::Host => Field::ProxyHost,
+        ProxyField::Port => Field::ProxyPort,
     }
 }
 

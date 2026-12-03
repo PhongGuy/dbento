@@ -127,6 +127,11 @@ impl ProxySpec {
             user: None,
         }
     }
+
+    /// `<type>://<user>@<host>:<port>`, an IPv6 host bracketed; None without a user.
+    pub fn login(&self) -> Option<String> {
+        crate::workspace::proxy_login(self.kind, &self.host, self.port, self.user.as_deref())
+    }
 }
 
 impl ConnectionSpec {
