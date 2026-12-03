@@ -78,26 +78,17 @@ fn within(limit: Duration, done: impl Fn() -> bool) -> bool {
     true
 }
 
-/// Stops a proxy's group if the dial it serves is abandoned before it completes, which
-/// dropping the stream alone cannot promise once russh's session task holds it.
-pub(crate) struct DialGuard {
+/// Stops a proxy's group when dropped, after a grace in which a command that saw its input
+/// close may exit by itself. Its owner holds it for as long as the command serves it, since
+/// dropping the stream alone cannot stop the command once russh's session task holds it.
+pub(crate) struct ProxyGuard {
     pgid: u32,
     report: Arc<ProxyReport>,
-    armed: bool,
 }
 
-impl DialGuard {
-    /// The dial completed: the stream's own drop stops the command from now on.
-    pub(crate) fn disarm(mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for DialGuard {
+impl Drop for ProxyGuard {
     fn drop(&mut self) {
-        if self.armed {
-            stop_after_grace(self.pgid, Arc::clone(&self.report));
-        }
+        stop_after_grace(self.pgid, Arc::clone(&self.report));
     }
 }
 
@@ -108,12 +99,11 @@ impl ProxyStream {
         self.pgid
     }
 
-    /// An armed guard that stops this command's group when dropped before it is disarmed.
-    pub(crate) fn guard(&self) -> DialGuard {
-        DialGuard {
+    /// A guard that stops this command's group when dropped.
+    pub(crate) fn guard(&self) -> ProxyGuard {
+        ProxyGuard {
             pgid: self.pgid,
             report: Arc::clone(&self.report),
-            armed: true,
         }
     }
 }

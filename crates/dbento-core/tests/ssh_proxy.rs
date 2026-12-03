@@ -14,6 +14,7 @@ use tempfile::TempDir;
 const BRIDGE: &str = env!("CARGO_BIN_EXE_dbento-test-bridge");
 const DIRECT: &str = "Host pxy\n  HostName 127.0.0.1\n  Port {DEAD}\n  User tunnel\n  ProxyCommand {BRIDGE} %h {PORT} --pid-file {HOME}/bridge-%p.pids\n";
 const DIRECT_SSH: &str = "host = \"pxy\"\nauth = \"password\"\n";
+const FROZEN: &str = "Host pxy\n  HostName 127.0.0.1\n  Port {DEAD}\n  User tunnel\n  ProxyCommand {BRIDGE} %h {PORT} --pid-file {HOME}/bridge-%p.pids --freeze {HOME}/freeze\n";
 const HOP: &str = "Host bastion\n  HostName 127.0.0.1\n  Port {DEAD}\n  User keyed\n  IdentityFile {KEY}\n  ProxyCommand {BRIDGE} %h {PORT} --pid-file {HOME}/bridge-%p.pids\n";
 const HOP_SSH: &str =
     "host = \"{INNER}\"\nport = 22\nuser = \"tunnel\"\nauth = \"password\"\njump = [\"bastion\"]\n";
@@ -336,4 +337,43 @@ fn a_frozen_bridge_relays_nothing_and_outlives_both_ends() {
         bridge.0.try_wait().unwrap().is_none(),
         "a frozen bridge exited"
     );
+}
+
+/// SIGKILLs `pid` on drop if it still runs, so a failed test leaves no bridge behind.
+struct KillOnDrop(u32);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if alive(self.0) {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &self.0.to_string()])
+                .status();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_link_dropped_during_a_key_exchange_still_stops_its_proxy() {
+    let Some(p) = proxied(DIRECT_SSH, FROZEN, false).await else {
+        return;
+    };
+    p.trust(&[p.bastion_line()]);
+    let mut s = p.session(None).await.unwrap();
+    assert_eq!(scalar(&mut s, "SELECT 1").await, "1");
+    let pid = p.bridge_pids()[0];
+    let _kill = KillOnDrop(pid);
+    // From here the bridge drops what it reads and ignores the end of its input, so the
+    // server never answers the key exchange and only a stop can end the bridge.
+    std::fs::write(p.home.path().join("freeze"), "").unwrap();
+    assert!(s.rekey_ssh().await, "the link took the rekey request");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(s);
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while alive(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "the bridge outlived a link dropped mid key exchange"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
