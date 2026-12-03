@@ -17,14 +17,14 @@ use dbento_core::{
     KeyValuePage, Limits, ObjectKey, ObjectRead, OnTruncate, Outcome, ReadOnlyEnforcement,
     RelationRef, ResultBatch, ResultStream, Secret, SecretError, SecretStore, Session,
     SessionOptions, SshSecrets, TruncatedBy, Unguarded, ValueCursor, Workspace, Writes, connect,
-    resolve_key_passphrase, resolve_secret, secret_hint_for,
+    proxy_secret_for, resolve_key_passphrase, resolve_secret, secret_hint_for,
 };
 use futures_util::FutureExt as _;
 use futures_util::future::{Either, select};
 
 use crate::app::EnvLookup;
 use crate::host_keys::{Gated, with_trust};
-use crate::link::{ConnectCause, ConnectFailure, fix_hint};
+use crate::link::{self, ConnectCause, ConnectFailure, fix_hint};
 use crate::object_view::{PREVIEW_BYTES, Preview};
 use crate::objects::{ObjectItem, object_error_text};
 use crate::parks::{self, Parked};
@@ -787,10 +787,12 @@ async fn open_or_fix(
         secret,
         key_passphrase,
         ssh_secrets,
+        proxy_secret,
         hint,
     } = resolve_or_fix(spec).await?;
     let mut options = options(&conn);
     options.key_passphrase = key_passphrase;
+    options.proxy_secret = proxy_secret;
     spec.ssh.apply_shared(&mut options, ssh_secrets);
     // An unknown host key waits on the app's one question for that server, then retries once.
     let attempt = || connect(&spec.workspace, &conn, secret.clone(), options.clone());
@@ -800,10 +802,14 @@ async fn open_or_fix(
         .map_err(|g| match g {
             Gated::Failed(e) => {
                 let fix = fix_hint(ConnectCause::Connect(&e))
+                    .or_else(|| link::proxy_hint(conn.secret_owner(), &e))
                     .or_else(|| ssh_hint(&spec.connection, &e, &spec.ssh));
-                // An SSH failure's own fix comes first; the database-secret hint would mislead.
+                // An SSH or proxy failure's own fix comes first; the database-secret hint
+                // would mislead.
                 let message = match &hint {
-                    Some(h) if !ssh::is_ssh_failure(&e) => format!("{e}\nhint: {h}"),
+                    Some(h) if !ssh::is_ssh_failure(&e) && !link::is_proxy_failure(&e) => {
+                        format!("{e}\nhint: {h}")
+                    }
                     Some(_) | None => e.to_string(),
                 };
                 ConnectFailure::new(message, fix)
@@ -821,6 +827,8 @@ pub(crate) struct Resolved {
     pub(crate) key_passphrase: Option<Secret>,
     /// The SSH password and key passphrase; empty without an ssh table.
     pub(crate) ssh_secrets: SshSecrets,
+    /// The proxy password; None without a proxy user or a stored one.
+    pub(crate) proxy_secret: Option<Secret>,
     /// Where a missing secret would come from; `None` when one was found.
     pub(crate) hint: Option<String>,
 }
@@ -852,6 +860,8 @@ async fn resolve_or_fix(spec: &RunnerSpec) -> Result<Resolved, ConnectFailure> {
             resolve_key_passphrase(&ws, &conn, &*store, &|v| env(v)).map_err(secret_failure)?;
         let ssh_secrets =
             ssh::ssh_secrets(&ws, &conn, &ssh, &*store, &|v| env(v)).map_err(plain)?;
+        let proxy_secret =
+            proxy_secret_for(&ws, &conn, &*store, &|v| env(v)).map_err(secret_failure)?;
         let hint = match secret {
             None => secret_hint_for(&ws, &conn, &*store, HintAudience::App),
             Some(_) => None,
@@ -861,6 +871,7 @@ async fn resolve_or_fix(spec: &RunnerSpec) -> Result<Resolved, ConnectFailure> {
             secret,
             key_passphrase,
             ssh_secrets,
+            proxy_secret,
             hint,
         })
     })

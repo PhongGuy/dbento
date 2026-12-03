@@ -41,6 +41,7 @@ mod connection_dialog;
 mod connection_form;
 mod connection_look;
 mod connection_menu;
+mod connection_proxy;
 mod connection_rename;
 mod connection_secrets;
 mod connection_ssh;

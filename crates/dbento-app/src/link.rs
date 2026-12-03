@@ -1,6 +1,6 @@
 //! A connection's link state, as the explorer and the status bar show it.
 
-use dbento_core::{ConnectError, ConnectionConfig, SecretError};
+use dbento_core::{ConnectError, ConnectionConfig, SecretError, proxy_password_env_var};
 
 /// Whether `conn` shows as read-only, given what its session reported once connected: the
 /// config's rule alone before a session, and a session can raise it, as a VIEWER login does.
@@ -76,6 +76,25 @@ pub fn fix_hint(cause: ConnectCause<'_>) -> Option<String> {
         }
         ConnectCause::Secret(_) | ConnectCause::Connect(_) => None,
     }
+}
+
+/// The fix for a proxy that refused `owner`'s login: where its proxy password goes. None for
+/// any other failure, an unreachable proxy included, since its error already names the address.
+pub fn proxy_hint(owner: &str, e: &ConnectError) -> Option<String> {
+    matches!(e, ConnectError::ProxyAuth { .. }).then(|| {
+        format!(
+            "Store the proxy password with `dbento secret set {owner} --proxy-password` or set {}.",
+            proxy_password_env_var(owner)
+        )
+    })
+}
+
+/// Whether `e` failed at the connection's proxy, before the database was reached.
+pub fn is_proxy_failure(e: &ConnectError) -> bool {
+    matches!(
+        e,
+        ConnectError::ProxyConnect { .. } | ConnectError::ProxyAuth { .. }
+    )
 }
 
 /// A session that could not open: the error as the tab shows it and, when known, its fix.

@@ -7,8 +7,8 @@ use std::path::Path;
 
 use dbento_core::{
     ConnectionConfig, RenameMatch, SecretError, SecretKey, SecretRename, SecretStore, SshHome,
-    Workspace, adopt_secret, key_passphrase_env_var, resolve_ssh, secret_env_var,
-    ssh_key_passphrase_env_var, ssh_password_env_var,
+    Workspace, adopt_secret, key_passphrase_env_var, proxy_password_move, resolve_ssh,
+    secret_env_var, ssh_key_passphrase_env_var, ssh_password_env_var,
 };
 
 use crate::app::EnvLookup;
@@ -32,6 +32,8 @@ pub struct RenameKeys {
     /// Each jump host entry pair (password, then passphrase, per hop in the new route's order)
     /// whose login is on both routes; empty without a home or when either side does not resolve.
     pub ssh_jump: Vec<(SecretKey, SecretKey)>,
+    /// The proxy password entry pair, when both sides name the same proxy login.
+    pub proxy_password: Option<(SecretKey, SecretKey)>,
 }
 
 /// Per slot: whether the old name holds a secret, and whether the new name already does.
@@ -59,6 +61,10 @@ pub struct Held {
     pub ssh_jump: bool,
     /// Every held jump host entry already has a value under the new name.
     pub ssh_jump_taken: bool,
+    /// The old name holds a proxy password.
+    pub proxy_password: bool,
+    /// The new name already holds a proxy password.
+    pub proxy_password_taken: bool,
 }
 
 impl Held {
@@ -68,7 +74,7 @@ impl Held {
     }
 
     /// Per slot in display order: whether the move would carry it, and its name.
-    fn moves(&self) -> [(bool, &'static str); 5] {
+    fn moves(&self) -> [(bool, &'static str); 6] {
         [
             (self.password && !self.password_taken, "password"),
             (self.passphrase && !self.passphrase_taken, "key passphrase"),
@@ -81,6 +87,10 @@ impl Held {
                 "SSH key passphrase",
             ),
             (self.ssh_jump && !self.ssh_jump_taken, "jump host secrets"),
+            (
+                self.proxy_password && !self.proxy_password_taken,
+                "proxy password",
+            ),
         ]
     }
 }
@@ -127,6 +137,10 @@ pub fn rename_keys(
             .flatten(),
         ssh_password_stays,
         ssh_jump,
+        proxy_password: r
+            .proxy
+            .then(|| proxy_password_move(old, &r.from, new, &r.to))
+            .flatten(),
     }
 }
 
@@ -221,6 +235,10 @@ pub fn probe(store: &dyn SecretStore, keys: &RenameKeys) -> Result<Held, SecretE
         held.ssh_passphrase = has(from)?;
         held.ssh_passphrase_taken = has(to)?;
     }
+    if let Some((from, to)) = &keys.proxy_password {
+        held.proxy_password = has(from)?;
+        held.proxy_password_taken = has(to)?;
+    }
     if let Some((left, _)) = &keys.ssh_password_stays {
         held.ssh_password_left = has(left)?;
     }
@@ -253,6 +271,10 @@ pub fn adopt_held(
         (
             &keys.ssh_passphrase,
             held.ssh_passphrase && !held.ssh_passphrase_taken,
+        ),
+        (
+            &keys.proxy_password,
+            held.proxy_password && !held.proxy_password_taken,
         ),
     ];
     for (pair, wanted) in slots {

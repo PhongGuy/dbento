@@ -1283,3 +1283,35 @@ fn an_exact_outside_rename_moves_the_hop_entries_too(cx: &mut TestAppContext) {
         "an exact rename asks nothing"
     );
 }
+
+#[test]
+fn an_outside_rename_carries_the_proxy_password() {
+    let proxy = |name: &str| {
+        pg(
+            name,
+            "u",
+            "d",
+            &format!(
+                "secret = \"none\"\n[connections.{name}.proxy]\ntype = \"socks5\"\nhost = \"p\"\nport = 1080\nuser = \"alice\"\n"
+            ),
+        )
+    };
+    let (old, new) = (at_w(&proxy("a")), at_w(&proxy("b")));
+    let r = secret_renames(&old, &new);
+    let keys = rename_keys(&old, &new, &r[0], None);
+    let (from, to) = keys.proxy_password.clone().expect("a proxy password pair");
+    let store = MemoryStore::new();
+    store.set(&from, &Secret::new(SECRET)).unwrap();
+    let held = probe(&store, &keys).unwrap();
+    assert!(
+        held.proxy_password && !held.proxy_password_taken,
+        "the old name holds it, the new is free"
+    );
+    adopt_held(&store, &keys, held).unwrap();
+    assert_eq!(
+        store.get(&to).unwrap().unwrap().expose(),
+        SECRET,
+        "moved to the new name"
+    );
+    assert!(store.get(&from).unwrap().is_none(), "the old entry is gone");
+}

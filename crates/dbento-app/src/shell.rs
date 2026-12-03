@@ -17,9 +17,10 @@ use dbento_core::{
     RenameMatch, SavedQuery, Secret, SecretError, SecretKey, ServerUrl, SessionOptions, Sort,
     SyncState, WatchEvent, Workspace, WorkspaceItem, WorkspaceWatcher, WriteError, connect,
     display_key, file_session_dir, file_workspace, migrate_legacy_passwords, move_secret,
-    plan_edit, probe_writable, read_text_file, resolve_key_passphrase, resolve_secret,
-    secret_env_var, secret_renames, seen_text, seen_workspace, sniff, suggested_file_name,
-    team_logout, tls_key_is_encrypted, trust_host_key, write_text_atomic,
+    plan_edit, probe_writable, proxy_password_move, proxy_secret_for, read_text_file,
+    resolve_key_passphrase, resolve_secret, secret_env_var, secret_renames, seen_text,
+    seen_workspace, sniff, suggested_file_name, team_logout, tls_key_is_encrypted, trust_host_key,
+    write_text_atomic,
 };
 use futures_util::FutureExt as _;
 use futures_util::future::{BoxFuture, Either, Shared, join, join_all, select};
@@ -5673,6 +5674,31 @@ impl Shell {
                     .map_err(|e| e.to_string())??
                 }
             };
+            // The proxy password is pinned to the proxy login; before a rename is saved it is
+            // still under the old name, read when the typed name holds none.
+            let proxy_secret = {
+                let (plan, name) = (Arc::clone(&plan), name.clone());
+                let (store, env, renamed) = (Arc::clone(&store), Arc::clone(&env), renamed.clone());
+                tokio::task::spawn_blocking(move || {
+                    let ws = plan.workspace();
+                    let conn = ws.connection(&name).ok_or_else(|| missing(&name))?;
+                    let found =
+                        proxy_secret_for(ws, &conn, &*store, &*env).map_err(|e| e.to_string())?;
+                    let login = conn.proxy().and_then(|p| p.login());
+                    match (found, renamed, login) {
+                        (None, Some(old), Some(login)) => {
+                            match store.get(&SecretKey::proxy_password(ws.dir(), &old, login)) {
+                                Ok(found) => Ok(found),
+                                Err(SecretError::Unavailable { .. }) => Ok(None),
+                                Err(e) => Err(e.to_string()),
+                            }
+                        }
+                        (found, _, _) => Ok(found),
+                    }
+                })
+                .await
+                .map_err(|e| e.to_string())??
+            };
             let secret = match typed {
                 Some(typed) => Some(typed),
                 None => {
@@ -5724,6 +5750,7 @@ impl Shell {
             let conn = ws.connection(&name).ok_or_else(|| missing(&name))?;
             let mut options = SessionOptions::default();
             options.key_passphrase = key_passphrase;
+            options.proxy_secret = proxy_secret;
             // Signs in on its own SSH connection, so the typed login is what gets checked.
             ssh.apply(&mut options, ssh_secrets);
             // An unknown host key asks the user, as a tab's connect does, then tries once more.
@@ -5869,6 +5896,7 @@ impl Shell {
         let folder =
             folder.map(|(old, new)| format!("Move queries/{old} to queries/{new} by hand."));
         let follow = password_follow(&base, old_name, plan.workspace(), name, password.is_some());
+        let proxy_move = proxy_password_move(&base, old_name, plan.workspace(), name);
         // A new connection has no old passphrase slot, so its key comes from the written plan.
         let passphrase_from = base
             .key_passphrase_target(old_name)
@@ -5889,6 +5917,9 @@ impl Shell {
         }
         self.close_connection_form(window, cx);
         self.follow_password(follow, password, name, window, cx);
+        if let Some((from, to)) = proxy_move {
+            self.follow_proxy_password(from, to, name, window, cx);
+        }
         if let Some(from) = passphrase_from {
             self.follow_key_passphrase(
                 from,
@@ -6027,6 +6058,30 @@ impl Shell {
                 let detail = format!("{e}. Enter the password again for {name}.");
                 let _ =
                     cx.update(|window, cx| show_error("Password not saved", detail, window, cx));
+            }
+        })
+        .detach();
+    }
+
+    // A rename that keeps the proxy login carries its proxy password to the new name, off the
+    // UI thread; nothing stored under the old name is nothing to move.
+    fn follow_proxy_password(
+        &mut self,
+        from: SecretKey,
+        to: SecretKey,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let store = Arc::clone(&self.services.store);
+        let name = name.to_owned();
+        let moved = cx.background_spawn(async move { move_secret(&*store, &from, &to) });
+        cx.spawn_in(window, async move |_, cx| {
+            if let Err(e) = moved.await {
+                let detail = format!("{e}. Store the proxy password again for {name}.");
+                let _ = cx.update(|window, cx| {
+                    show_error("Proxy password not saved", detail, window, cx)
+                });
             }
         })
         .detach();
