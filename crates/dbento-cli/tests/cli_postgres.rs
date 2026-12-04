@@ -232,6 +232,10 @@ fn ctrl_c_during_a_slow_connect_exits_1() {
                 database = \"d\"\nuser = \"u\"\n";
     let ws = write_tree(&[("dbento.toml", toml)]);
     let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("dbento"))
+        .env(
+            "DBENTO_STATE_DIR",
+            dbento_testkit::fresh_state_dir(std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))),
+        )
         .current_dir(ws.path())
         .env("DBENTO_TEST_NO_KEYCHAIN", "1")
         .env("DBENTO_SECRET_PG", "p")
@@ -273,6 +277,10 @@ fn a_zero_timeout_flag_is_a_connect_error() {
                 database = \"d\"\nuser = \"u\"\n";
     let ws = write_tree(&[("dbento.toml", toml)]);
     let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("dbento"))
+        .env(
+            "DBENTO_STATE_DIR",
+            dbento_testkit::fresh_state_dir(std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))),
+        )
         .current_dir(ws.path())
         .env("DBENTO_TEST_NO_KEYCHAIN", "1")
         .env("DBENTO_SECRET_PG", "p")

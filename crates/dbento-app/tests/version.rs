@@ -5,6 +5,10 @@ use std::time::{Duration, Instant};
 /// so a regression to starting GPUI shows as a failure instead of a hung suite.
 fn run_headless(args: &[&std::ffi::OsStr]) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_dbento-app"))
+        .env(
+            "DBENTO_STATE_DIR",
+            dbento_testkit::fresh_state_dir(std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))),
+        )
         .args(args)
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
