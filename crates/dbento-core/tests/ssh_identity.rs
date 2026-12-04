@@ -5,7 +5,7 @@ use dbento_core::{ConnectError, SshEnv, SshSecrets, Workspace};
 use dbento_testkit::{
     AgentItem, SSH_CERT_USER, SSH_KEY_USER, SshNet, ssh_net, sshd_on, test_agent,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// `pg` through the fixture with `ssh` in its ssh table and `block` under `Host 127.0.0.1` in
 /// the home's `.ssh/config`, its host key trusted.
@@ -259,4 +259,75 @@ async fn a_public_key_identity_file_says_its_private_half_belongs_in_the_agent()
     let message = refused(&t, &net, t.env()).await;
     let want = format!("key {public}: a public key; its private half must be in the agent");
     assert!(message.contains(&want), "{message}");
+}
+
+/// `name`'s certificate copied to an unrelated name in `dir`, so nothing finds it beside a key.
+fn issued(net: &SshNet, dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join("issued.pub");
+    std::fs::copy(net.client_cert(name), &path).unwrap();
+    path
+}
+
+#[tokio::test]
+async fn a_certificate_file_at_any_name_signs_in_with_its_identity_file() {
+    let net = ssh_net().await;
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("id");
+    std::fs::copy(net.client_key("cert_ok"), &key).unwrap();
+    let cert = issued(&net, dir.path(), "cert_ok");
+    let ssh = format!(
+        "user = \"{SSH_CERT_USER}\"\nauth = \"key\"\nidentity_file = \"{}\"\n",
+        key.display()
+    );
+    let t = configured(
+        &net,
+        &ssh,
+        &format!("  CertificateFile {}\n", cert.display()),
+    );
+    signs_in(
+        &t,
+        &net,
+        t.env(),
+        "the certificate pairs with the opened key",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_certificate_file_that_is_missing_unsignable_or_rsa_says_why() {
+    let net = ssh_net().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cert = issued(&net, dir.path(), "cert_ok");
+    let gone = dir.path().join("gone-cert.pub");
+    let rsa_dir = tempfile::tempdir().unwrap();
+    let rsa_key = rsa_dir.path().join("id");
+    std::fs::copy(net.client_key("cert_rsa"), &rsa_key).unwrap();
+    let rsa_cert = issued(&net, rsa_dir.path(), "cert_rsa");
+    let stranger = net.client_key("stranger1");
+    for (key, file, tail) in [
+        (
+            &stranger,
+            &cert,
+            "no private key for it (neither an IdentityFile nor in the agent)",
+        ),
+        (&stranger, &gone, "missing"),
+        (
+            &rsa_key,
+            &rsa_cert,
+            "RSA certificates are not offered (this client signs them in a form OpenSSH 8.8 and later refuses)",
+        ),
+    ] {
+        let ssh = format!(
+            "user = \"{SSH_CERT_USER}\"\nauth = \"key\"\nidentity_file = \"{}\"\n",
+            key.display()
+        );
+        let t = configured(
+            &net,
+            &ssh,
+            &format!("  CertificateFile {}\n", file.display()),
+        );
+        let message = refused(&t, &net, t.env()).await;
+        let want = format!("certificate {}: {tail}", file.display());
+        assert!(message.contains(&want), "{tail}: {message}");
+    }
 }

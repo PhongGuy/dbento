@@ -35,6 +35,8 @@ pub(crate) struct Login<'a> {
     pub identity_agent: &'a IdentityAgent,
     /// IdentitiesOnly: the agent offers only keys whose public half an identity file names.
     pub identities_only: bool,
+    /// CertificateFile: certificates offered with whichever key file or agent key they certify.
+    pub certificate_files: &'a [PathBuf],
     pub auth: Option<SshAuth>,
     pub password: Option<&'a Secret>,
     /// The login a stored password is pinned to when it is withheld from this one.
@@ -75,6 +77,7 @@ pub(crate) async fn authenticate<H: Handler>(
         (None, None) => vec![SshAuth::Agent, SshAuth::Key, SshAuth::Password],
     };
     let mut tries = Tries::new(handle);
+    tries.load_certs(login);
     for method in order {
         let kind = match method {
             SshAuth::Password => MethodKind::Password,
@@ -93,6 +96,7 @@ pub(crate) async fn authenticate<H: Handler>(
             return Ok(());
         }
     }
+    tries.unpaired_certs();
     let pinned = login.hop.is_none().then_some(login.auth).flatten();
     let mode = kbd_mode(
         login.hop.is_some(),
@@ -125,6 +129,15 @@ struct Tries<'h, H: Handler> {
     rsa_hash: Option<Option<HashAlg>>,
     /// The encoded certificates handled so far, so one in the agent and beside a file goes once.
     offered: HashSet<Vec<u8>>,
+    /// The login's CertificateFile certificates that loaded.
+    certs: Vec<CertFile>,
+}
+
+/// A CertificateFile certificate that loaded, and whether some key was paired with it.
+struct CertFile {
+    shown: String,
+    cert: Certificate,
+    paired: bool,
 }
 
 impl<'h, H: Handler> Tries<'h, H> {
@@ -139,6 +152,62 @@ impl<'h, H: Handler> Tries<'h, H> {
             partial: false,
             rsa_hash: None,
             offered: HashSet::new(),
+            certs: Vec::new(),
+        }
+    }
+
+    /// Reads each CertificateFile once, recording a step for one that is missing or unreadable.
+    fn load_certs(&mut self, login: &Login<'_>) {
+        for path in login.certificate_files {
+            let shown = key_id_text(&path.display().to_string());
+            if !path.is_file() {
+                let note = if unexpanded(path) {
+                    " (Dbento does not expand `${VAR}` or `~user`)"
+                } else {
+                    ""
+                };
+                self.steps
+                    .push(format!("certificate {shown}: missing{note}"));
+                continue;
+            }
+            match russh::keys::load_openssh_certificate(path) {
+                Ok(cert) => self.certs.push(CertFile {
+                    shown,
+                    cert,
+                    paired: false,
+                }),
+                Err(e) => self
+                    .steps
+                    .push(format!("certificate {shown}: unreadable ({e})")),
+            }
+        }
+    }
+
+    /// Offers CertificateFile certificate `at` with the opened `key` and marks it paired.
+    async fn offer_cert_file(
+        &mut self,
+        login: &Login<'_>,
+        at: usize,
+        key: &Arc<PrivateKey>,
+        key_label: &str,
+    ) -> bool {
+        let Some(file) = self.certs.get_mut(at) else {
+            return false;
+        };
+        file.paired = true;
+        let (cert, shown) = (file.cert.clone(), file.shown.clone());
+        self.offer_file_cert(login, key, cert, &shown, key_label)
+            .await
+    }
+
+    /// A certificate nothing paired names no key here or in the agent; said once sign-in has
+    /// tried every key.
+    fn unpaired_certs(&mut self) {
+        for file in self.certs.iter().filter(|f| !f.paired) {
+            self.steps.push(format!(
+                "certificate {}: no private key for it (neither an IdentityFile nor in the agent)",
+                file.shown
+            ));
         }
     }
 
@@ -299,6 +368,23 @@ impl<'h, H: Handler> Tries<'h, H> {
                 }
             };
             let key = Arc::new(key);
+            // CertificateFile certificates for this key go first, then the one beside it.
+            let label = path.display().to_string();
+            let mine = key.public_key().key_data();
+            let matching: Vec<usize> = (0..self.certs.len())
+                .filter(|&at| self.certs[at].cert.public_key() == mine)
+                .collect();
+            for at in matching {
+                if self.moved_on() {
+                    break;
+                }
+                if self.offer_cert_file(login, at, &key, &label).await {
+                    return true;
+                }
+            }
+            if self.moved_on() {
+                break;
+            }
             if self.cert_beside(login, path, &key).await {
                 return true;
             }
@@ -336,12 +422,26 @@ impl<'h, H: Handler> Tries<'h, H> {
                 return false;
             }
         };
+        let label = path.display().to_string();
+        self.offer_file_cert(login, key, cert, &shown.to_string(), &label)
+            .await
+    }
+
+    /// Offers a certificate read from `shown` with the opened `key` (named `key_label`), unless
+    /// it was already offered or is unusable; any outcome but success is a step.
+    async fn offer_file_cert(
+        &mut self,
+        login: &Login<'_>,
+        key: &Arc<PrivateKey>,
+        cert: Certificate,
+        shown: &str,
+        key_label: &str,
+    ) -> bool {
         if !self.first_sight(&cert) {
             return false;
         }
-        let label = path.display().to_string();
         let mine = key.public_key().key_data();
-        if let Some(why) = cert_unusable(&cert, mine, &label, unix_now(), true) {
+        if let Some(why) = cert_unusable(&cert, mine, key_label, unix_now(), true) {
             self.steps.push(format!("certificate {shown}: {why}"));
             return false;
         }
