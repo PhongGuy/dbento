@@ -5,6 +5,7 @@ use dbento_core::{ConnectError, SshEnv, SshSecrets, Workspace};
 use dbento_testkit::{
     AgentItem, SSH_CERT_USER, SSH_KEY_USER, SshNet, ssh_net, sshd_on, test_agent,
 };
+use std::path::PathBuf;
 
 /// `pg` through the fixture with `ssh` in its ssh table and `block` under `Host 127.0.0.1` in
 /// the home's `.ssh/config`, its host key trusted.
@@ -187,4 +188,75 @@ async fn a_jump_host_and_its_target_each_use_their_own_identity_agent() {
         "each host with its own agent",
     )
     .await;
+}
+
+#[tokio::test]
+async fn identities_only_offers_only_the_listed_keys_from_the_agent() {
+    let net = ssh_net().await;
+    let key = net.client_key("ed25519");
+    let holder = test_agent(&[AgentItem::Key(&key)]).await;
+    let stranger = net.client_key("stranger1");
+    let block = |only: &str| {
+        format!(
+            "  IdentitiesOnly {only}\n  IdentityFile {}\n",
+            stranger.display()
+        )
+    };
+    let t = configured(&net, &login(SSH_KEY_USER, "agent"), &block("yes"));
+    let message = refused(&t, &net, t.env().with_agent(holder.socket())).await;
+    assert!(
+        message.contains("agent: 1 identities not offered (IdentitiesOnly)"),
+        "{message}"
+    );
+    let t = configured(&net, &login(SSH_KEY_USER, "agent"), &block("no"));
+    signs_in(
+        &t,
+        &net,
+        t.env().with_agent(holder.socket()),
+        "IdentitiesOnly no offers every key",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn identities_only_with_a_public_key_identity_file_signs_in_through_the_agent() {
+    let net = ssh_net().await;
+    let key = net.client_key("ed25519");
+    let (s1, s2, s3) = (
+        net.client_key("stranger1"),
+        net.client_key("stranger2"),
+        net.client_key("stranger3"),
+    );
+    // Offered first, three strangers would spend all of the fixture's MaxAuthTries 3.
+    let agent = test_agent(&[
+        AgentItem::Key(&s1),
+        AgentItem::Key(&s2),
+        AgentItem::Key(&s3),
+        AgentItem::Key(&key),
+    ])
+    .await;
+    let public = PathBuf::from(format!("{}.pub", key.display()));
+    let block = format!(
+        "  IdentitiesOnly yes\n  IdentityFile {}\n",
+        public.display()
+    );
+    let t = configured(&net, &login(SSH_KEY_USER, "agent"), &block);
+    signs_in(
+        &t,
+        &net,
+        t.env().with_agent(agent.socket()),
+        "only the listed key is offered",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_public_key_identity_file_says_its_private_half_belongs_in_the_agent() {
+    let net = ssh_net().await;
+    let public = format!("{}.pub", net.client_key("ed25519").display());
+    let ssh = format!("user = \"{SSH_KEY_USER}\"\nauth = \"key\"\nidentity_file = \"{public}\"\n");
+    let t = configured(&net, &ssh, "");
+    let message = refused(&t, &net, t.env()).await;
+    let want = format!("key {public}: a public key; its private half must be in the agent");
+    assert!(message.contains(&want), "{message}");
 }

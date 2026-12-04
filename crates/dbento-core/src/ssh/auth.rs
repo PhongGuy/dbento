@@ -33,6 +33,8 @@ pub(crate) struct Login<'a> {
     pub identity_files: &'a [PathBuf],
     /// The agent this host's IdentityAgent names, or none, or the environment's default.
     pub identity_agent: &'a IdentityAgent,
+    /// IdentitiesOnly: the agent offers only keys whose public half an identity file names.
+    pub identities_only: bool,
     pub auth: Option<SshAuth>,
     pub password: Option<&'a Secret>,
     /// The login a stored password is pinned to when it is withheld from this one.
@@ -169,9 +171,22 @@ impl<'h, H: Handler> Tries<'h, H> {
             self.steps.push("agent: holds no keys".to_owned());
             return false;
         }
-        let wanted = login.identity_files.first().and_then(|p| public_half(p));
+        // Every identity file's public half is wanted first, and under IdentitiesOnly it is
+        // also the fence: an agent key no file names is never offered.
+        let listed: Vec<KeyData> = login
+            .identity_files
+            .iter()
+            .filter_map(|p| public_half(p))
+            .map(|k| k.key_data().clone())
+            .collect();
+        let (ids, dropped) = fence(ids, login.identities_only, &listed);
+        if dropped > 0 {
+            self.steps.push(format!(
+                "agent: {dropped} identities not offered (IdentitiesOnly)"
+            ));
+        }
         let mut plain = 0;
-        for id in agent_order(ids, wanted.as_ref().map(PublicKey::key_data)) {
+        for id in agent_order(ids, &listed) {
             if self.moved_on() {
                 break;
             }
@@ -248,6 +263,14 @@ impl<'h, H: Handler> Tries<'h, H> {
                     ""
                 };
                 self.steps.push(format!("key {shown}: missing{note}"));
+                continue;
+            }
+            // A public key as IdentityFile names a key the agent signs with; there is no
+            // private half here to open.
+            if russh::keys::load_public_key(path).is_ok() {
+                self.steps.push(format!(
+                    "key {shown}: a public key; its private half must be in the agent"
+                ));
                 continue;
             }
             let key = match open_key(path, &phrases) {
@@ -672,19 +695,19 @@ fn utc_text(secs: u64) -> String {
     format!("{year:04}-{month:02}-{day:02} {h:02}:{m:02}:{s:02} UTC")
 }
 
-/// Offering order: certificates for `wanted`, `wanted` itself, other certificates, other keys;
-/// the agent's order is kept within each group.
-fn agent_order(mut ids: Vec<AgentIdentity>, wanted: Option<&KeyData>) -> Vec<AgentIdentity> {
+/// Offering order: certificates for any `wanted` key, the `wanted` keys, other certificates,
+/// other keys; the agent's order is kept within each group.
+fn agent_order(mut ids: Vec<AgentIdentity>, wanted: &[KeyData]) -> Vec<AgentIdentity> {
     ids.sort_by_key(|id| match id {
         AgentIdentity::Certificate { certificate, .. } => {
-            if wanted == Some(certificate.public_key()) {
+            if wanted.contains(certificate.public_key()) {
                 0
             } else {
                 2
             }
         }
         AgentIdentity::PublicKey { key, .. } => {
-            if wanted == Some(key.key_data()) {
+            if wanted.contains(key.key_data()) {
                 1
             } else {
                 3
@@ -692,6 +715,26 @@ fn agent_order(mut ids: Vec<AgentIdentity>, wanted: Option<&KeyData>) -> Vec<Age
         }
     });
     ids
+}
+
+/// Under IdentitiesOnly, the agent identities whose key, or whose certificate's key, is in
+/// `listed`, and how many were dropped; every identity and 0 otherwise.
+fn fence(ids: Vec<AgentIdentity>, only: bool, listed: &[KeyData]) -> (Vec<AgentIdentity>, usize) {
+    if !only {
+        return (ids, 0);
+    }
+    let total = ids.len();
+    let kept: Vec<AgentIdentity> = ids
+        .into_iter()
+        .filter(|id| match id {
+            AgentIdentity::Certificate { certificate, .. } => {
+                listed.contains(certificate.public_key())
+            }
+            AgentIdentity::PublicKey { key, .. } => listed.contains(key.key_data()),
+        })
+        .collect();
+    let dropped = total - kept.len();
+    (kept, dropped)
 }
 
 /// A certificate's wire encoding, the identity the offered set compares.
@@ -821,13 +864,21 @@ async fn connect_agent(dials: &[Dial]) -> Option<Agent> {
     None
 }
 
-/// An identity file's public key: `<path>.pub`, else the private key's own when it opens
-/// without a passphrase.
+/// An identity file's public key: `<path>.pub`, the file itself as a public key, the clear
+/// public section of an OpenSSH private key (encrypted or not), else an unencrypted legacy key.
+/// No passphrase is ever tried.
 fn public_half(path: &Path) -> Option<PublicKey> {
     let mut pub_path = path.as_os_str().to_owned();
     pub_path.push(".pub");
     russh::keys::load_public_key(PathBuf::from(pub_path))
+        .or_else(|_| russh::keys::load_public_key(path))
         .ok()
+        .or_else(|| {
+            let text = std::fs::read_to_string(path).ok()?;
+            PrivateKey::from_openssh(&text)
+                .ok()
+                .map(|k| k.public_key().clone())
+        })
         .or_else(|| {
             russh::keys::load_secret_key(path, None)
                 .ok()
@@ -979,10 +1030,11 @@ mod tests {
             }
             AgentIdentity::PublicKey { .. } => "key other".to_owned(),
         };
-        let order: Vec<String> = agent_order(ids.clone(), Some(wanted.public_key().key_data()))
-            .iter()
-            .map(label)
-            .collect();
+        let order: Vec<String> =
+            agent_order(ids.clone(), &[wanted.public_key().key_data().clone()])
+                .iter()
+                .map(label)
+                .collect();
         assert_eq!(
             order,
             [
@@ -992,7 +1044,7 @@ mod tests {
                 "key other"
             ]
         );
-        let order: Vec<String> = agent_order(ids, None).iter().map(label).collect();
+        let order: Vec<String> = agent_order(ids, &[]).iter().map(label).collect();
         assert_eq!(
             order,
             [
@@ -1019,5 +1071,106 @@ mod tests {
         let c = user_cert(&seeded(1), &seeded(9), CertType::User, "u");
         assert_eq!(cert_bytes(&c), c.to_bytes().ok());
         assert!(cert_bytes(&c).is_some_and(|b| !b.is_empty()));
+    }
+
+    fn label(id: &AgentIdentity) -> String {
+        match id {
+            AgentIdentity::Certificate { certificate, .. } => {
+                format!("cert {}", certificate.key_id())
+            }
+            AgentIdentity::PublicKey { key, .. } => {
+                format!("key {}", key.fingerprint(HashAlg::Sha256))
+            }
+        }
+    }
+
+    #[test]
+    fn identities_only_keeps_listed_keys_and_their_certificates() {
+        let (listed, other, ca) = (seeded(1), seeded(2), seeded(9));
+        let ids = vec![
+            AgentIdentity::from(other.public_key().clone()),
+            AgentIdentity::from(listed.public_key().clone()),
+            AgentIdentity::from(user_cert(&listed, &ca, CertType::User, "listed-cert")),
+            AgentIdentity::from(user_cert(&other, &ca, CertType::User, "other-cert")),
+        ];
+        let keep = [listed.public_key().key_data().clone()];
+        let (kept, dropped) = fence(ids.clone(), true, &keep);
+        let want = [
+            format!("key {}", listed.public_key().fingerprint(HashAlg::Sha256)),
+            "cert listed-cert".to_owned(),
+        ];
+        assert_eq!(kept.iter().map(label).collect::<Vec<_>>(), want);
+        assert_eq!(dropped, 2);
+        let (all, none) = fence(ids.clone(), false, &keep);
+        assert_eq!(
+            (all.len(), none),
+            (4, 0),
+            "IdentitiesOnly no keeps everything"
+        );
+        let (kept, dropped) = fence(ids, true, &[]);
+        assert_eq!(
+            (kept.len(), dropped),
+            (0, 4),
+            "an unknown public half matches nothing"
+        );
+    }
+
+    #[test]
+    fn every_listed_key_is_wanted_first() {
+        let (a, b, c) = (seeded(1), seeded(2), seeded(3));
+        let ids = vec![
+            AgentIdentity::from(c.public_key().clone()),
+            AgentIdentity::from(b.public_key().clone()),
+            AgentIdentity::from(a.public_key().clone()),
+        ];
+        let wanted = [
+            a.public_key().key_data().clone(),
+            b.public_key().key_data().clone(),
+        ];
+        let order: Vec<String> = agent_order(ids, &wanted).iter().map(label).collect();
+        let fp = |k: &PrivateKey| format!("key {}", k.public_key().fingerprint(HashAlg::Sha256));
+        assert_eq!(
+            order,
+            [fp(&b), fp(&a), fp(&c)],
+            "agent order kept within a group"
+        );
+    }
+
+    #[test]
+    fn the_public_half_comes_from_beside_the_file_itself_or_an_encrypted_keys_clear_section() {
+        use russh::keys::ssh_key::{Cipher, Kdf, LineEnding};
+        let dir = tempfile::tempdir().unwrap();
+        let key = seeded(4);
+        let want = Some(key.public_key().key_data().clone());
+        let half = |p: &Path| public_half(p).map(|k| k.key_data().clone());
+        let openssh_pub = key.public_key().to_openssh().unwrap();
+        let beside = dir.path().join("beside");
+        std::fs::write(&beside, "not a key").unwrap();
+        std::fs::write(dir.path().join("beside.pub"), &openssh_pub).unwrap();
+        assert_eq!(half(&beside), want, "<path>.pub");
+        let only_pub = dir.path().join("only.pub");
+        std::fs::write(&only_pub, &openssh_pub).unwrap();
+        assert_eq!(half(&only_pub), want, "the IdentityFile is the public key");
+        let locked = key
+            .encrypt_with(
+                Cipher::Aes256Ctr,
+                Kdf::Bcrypt {
+                    salt: vec![7; 16],
+                    rounds: 4,
+                },
+                0x0102_0304,
+                "pw",
+            )
+            .unwrap();
+        let enc = dir.path().join("enc");
+        std::fs::write(&enc, locked.to_openssh(LineEnding::LF).unwrap().as_bytes()).unwrap();
+        assert_eq!(
+            half(&enc),
+            want,
+            "an encrypted key's public section needs no passphrase"
+        );
+        let junk = dir.path().join("junk");
+        std::fs::write(&junk, "garbage").unwrap();
+        assert_eq!(half(&junk), None);
     }
 }
