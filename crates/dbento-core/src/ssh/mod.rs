@@ -3,6 +3,8 @@
 
 use crate::{ConnectionConfig, Engine, SecretError, SecretStore, SshSecrets, Workspace};
 
+#[allow(dead_code)] // wired into sign-in next
+mod agent_target;
 mod auth;
 mod jump;
 mod kbd;

@@ -687,7 +687,7 @@ fn cert_bytes(cert: &Certificate) -> Option<Vec<u8>> {
 }
 
 /// A key id fit for a step: no control or Unicode format (Cf) characters, at most 256 left.
-fn key_id_text(id: &str) -> String {
+pub(super) fn key_id_text(id: &str) -> String {
     id.chars()
         .filter(|&c| !c.is_control() && !is_format_char(c))
         .take(256)
