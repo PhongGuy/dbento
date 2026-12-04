@@ -3,7 +3,7 @@
 use crate::connection_proxy_form::{edit, open, px, radio, set};
 use crate::support::{self, click_id, fill, into_view, label_of, launched, present, wait_real};
 use dbento_app::connection_dialog::{Field, PIN_NOTE};
-use dbento_app::proxy_form::{PROXY_NOTE, PROXY_PASSWORD_AGAIN};
+use dbento_app::proxy_form::{PROXY_NOTE, PROXY_PASSWORD_AGAIN, PROXY_SSH_NOTE};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, TestAppContext};
 
@@ -144,5 +144,30 @@ fn adding_a_proxy_moves_the_saved_database_password_pin(cx: &mut TestAppContext)
     assert_eq!(
         label_of(cx, o.win, "conn-pin-note").as_deref(),
         Some(PIN_NOTE)
+    );
+}
+
+#[gpui_kit::test]
+fn with_ssh_ticked_the_note_says_the_proxy_resolves_the_ssh_server(cx: &mut TestAppContext) {
+    let (win, _f) = open(cx, Some(("px", px())));
+    assert_eq!(
+        label_of(cx, win, "conn-proxy-note").as_deref(),
+        Some(PROXY_NOTE)
+    );
+    click(cx, win, "conn-ssh");
+    assert_eq!(
+        label_of(cx, win, "conn-proxy-note").as_deref(),
+        Some(
+            "The SSH server's host is resolved by the proxy; the database host by the SSH server."
+        )
+    );
+    assert_eq!(
+        label_of(cx, win, "conn-proxy-note").as_deref(),
+        Some(PROXY_SSH_NOTE)
+    );
+    click(cx, win, "conn-ssh");
+    assert_eq!(
+        label_of(cx, win, "conn-proxy-note").as_deref(),
+        Some(PROXY_NOTE)
     );
 }
