@@ -2422,7 +2422,8 @@ impl ConnectionConfig {
             config.ssh = Some(ssh_config(ssh).map_err(invalid)?);
         }
         // After the tunnel, so engine and ssh messages win. The proxy dials a TCP server by name;
-        // beside ssh that server is the first SSH hop, so the socket and http checks are ssh's own.
+        // beside ssh that is the first SSH hop: ssh already refused sockets, and plain http rides
+        // inside the encrypted tunnel, so only a connection without ssh needs these checks.
         if let Some(proxy) = raw.proxy {
             if !proxy_engine(engine) {
                 return Err(invalid(format!(
@@ -2449,7 +2450,8 @@ impl ConnectionConfig {
                             "a mongodb socket cannot be reached through a proxy".to_owned(),
                         ));
                     }
-                    // Signed requests over plain http would cross the proxy readable, loopback or not.
+                    // Signed requests over plain http would cross the proxy readable,
+                    // loopback or not.
                     Engine::Dynamodb
                         if config.endpoint.as_deref().is_some_and(|e| {
                             e.trim_start()
