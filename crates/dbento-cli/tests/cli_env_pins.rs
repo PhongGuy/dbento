@@ -47,7 +47,7 @@ fn a_repointed_connection_is_refused_with_the_pin_fix() {
     assert!(!refused.status.success());
     let err = stderr(&refused);
     for part in [
-        format!("refusing to send {VAR} to the server 'pg' now points at"),
+        format!("refusing to send {VAR} to the connection 'pg' now points at"),
         "dbento secret pin pg".to_owned(),
         "--yes".to_owned(),
     ] {

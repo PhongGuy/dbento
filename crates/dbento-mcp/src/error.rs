@@ -1,8 +1,7 @@
 //! Tool failures as an AI client sees them: an `isError` result with a fixed code.
 
 use dbento_core::{
-    ConnectError, Engine, ExecuteError, HintAudience, HostKeyProblem, IntrospectError, OpenError,
-    SecretError, env_target_fix,
+    ConnectError, Engine, ExecuteError, HostKeyProblem, IntrospectError, OpenError, SecretError,
 };
 use rmcp::ErrorData;
 use rmcp::handler::server::tool::IntoCallToolResult;
@@ -64,11 +63,18 @@ impl ToolError {
     }
 
     /// The connection's secret could not be resolved. An environment secret refused for a new
-    /// target gets its own code and the command that confirms the target.
+    /// target gets its own code; only the user can confirm the target, so the AI is told to
+    /// leave the command to them and never how to run it unattended.
     pub(crate) fn from_secret(e: &SecretError) -> Self {
-        match env_target_fix(e, HintAudience::Cli, false) {
-            Some(fix) => ToolError::new("secret_target", format!("{e}. {fix}")),
-            None => ToolError::new("secret", e.to_string()),
+        match e {
+            SecretError::EnvTargetChanged { owner, .. } => ToolError::new(
+                "secret_target",
+                format!(
+                    "{e}. If the user made this change, they can confirm it by running \
+                     `dbento secret pin {owner}` themselves."
+                ),
+            ),
+            _ => ToolError::new("secret", e.to_string()),
         }
     }
 
@@ -330,6 +336,12 @@ mod tests {
             "{}",
             e.message
         );
+        assert!(
+            !e.message.contains("--yes"),
+            "the AI is never told how to confirm without a terminal: {}",
+            e.message
+        );
+        assert!(e.message.contains("themselves"), "{}", e.message);
         let other = ToolError::from_secret(&SecretError::Missing {
             variable: "V".into(),
         });

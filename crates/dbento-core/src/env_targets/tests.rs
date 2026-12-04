@@ -92,7 +92,8 @@ fn a_new_target_is_refused_unrecorded_and_the_value_never_shows() {
     let shown = format!("{e} {e:?}");
     assert!(!shown.contains("pw-Secret-1"), "{shown}");
     assert!(
-        shown.contains("refusing to send DBENTO_SECRET_PROD to the server 'prod' now points at"),
+        shown
+            .contains("refusing to send DBENTO_SECRET_PROD to the connection 'prod' now points at"),
         "{shown}"
     );
     assert_eq!(rec.trusted(PROD).unwrap(), vec![db("a").digest()]);

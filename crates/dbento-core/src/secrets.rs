@@ -76,7 +76,7 @@ pub enum SecretError {
     },
     /// An environment secret would go to a target it was never sent to on this machine.
     #[error(
-        "refusing to send {variable} to the server '{connection}' now points at ({target}): on this machine it was only sent to other servers"
+        "refusing to send {variable} to the connection '{connection}' now points at ({target}): on this machine it was only sent to other servers"
     )]
     EnvTargetChanged {
         /// The environment variable holding the secret.
