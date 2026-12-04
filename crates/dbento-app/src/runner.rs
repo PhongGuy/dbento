@@ -855,7 +855,8 @@ async fn resolve_or_fix(spec: &RunnerSpec) -> Result<Resolved, ConnectFailure> {
         let conn = ws
             .connection(&name)
             .ok_or_else(|| plain(format!("no connection `{name}` in dbento.toml")))?;
-        let secret = resolve_secret(&ws, &conn, &*store, &|v| env(v)).map_err(secret_failure)?;
+        let secret = resolve_secret(&ws, &conn, &*store, &|v| env(v), &*ssh.env_targets)
+            .map_err(secret_failure)?;
         let key_passphrase =
             resolve_key_passphrase(&ws, &conn, &*store, &|v| env(v)).map_err(secret_failure)?;
         let ssh_secrets =

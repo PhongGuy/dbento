@@ -5,8 +5,9 @@ use std::sync::OnceLock;
 
 use anyhow::{Context, bail};
 use dbento_core::{
-    Adopted, ConnectError, ConnectionConfig, KeychainStore, Secret, SecretError, SecretKey,
-    SecretSource, SecretStore, SshHome, TimedStore, Workspace, is_env_secret_name, resolve_ssh,
+    Adopted, ConnectError, ConnectionConfig, FileEnvTargets, KeychainStore, Secret, SecretError,
+    SecretKey, SecretSource, SecretStore, SshHome, StatePaths, TimedStore, Workspace,
+    is_env_secret_name, resolve_ssh,
 };
 
 /// The platform keychain, opened on first use so a SQLite run never touches it.
@@ -73,6 +74,11 @@ pub(crate) fn ssh_home() -> Option<SshHome> {
 /// The keychain with a time limit, so a locked keychain cannot hang the command.
 pub(crate) fn store() -> TimedStore<LazyKeychain> {
     TimedStore::new(LazyKeychain::default())
+}
+
+/// Where this machine's environment secrets were sent before, under the state folder.
+pub(crate) fn env_targets() -> FileEnvTargets {
+    FileEnvTargets::from_state(StatePaths::from_env().as_ref())
 }
 
 /// The connection `name` when it keeps its secret in the keychain; otherwise an error that

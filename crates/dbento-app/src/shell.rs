@@ -5710,11 +5710,12 @@ impl Shell {
                 None => {
                     let (plan, name) = (Arc::clone(&plan), name.clone());
                     let (store, env) = (Arc::clone(&store), Arc::clone(&env));
+                    let targets = Arc::clone(&ssh.env_targets);
                     tokio::task::spawn_blocking(move || {
                         let ws = plan.workspace();
                         let conn = ws.connection(&name).ok_or_else(|| missing(&name))?;
-                        let found =
-                            resolve_secret(ws, &conn, &*store, &*env).map_err(|e| e.to_string())?;
+                        let found = resolve_secret(ws, &conn, &*store, &*env, &*targets)
+                            .map_err(|e| e.to_string())?;
                         // Only a keychain connection reads the old name's secret.
                         match (found, renamed) {
                             (None, Some(old)) if keychain_backed(&conn) => store

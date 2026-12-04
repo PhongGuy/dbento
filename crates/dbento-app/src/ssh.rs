@@ -4,9 +4,10 @@
 use std::sync::Arc;
 
 use dbento_core::{
-    ConnectError, ConnectionConfig, HostKey, HostKeyProblem, ResolvedSsh, Secret, SecretError,
-    SecretKey, SecretStore, SessionOptions, SshEnv, SshHome, SshHop, SshLinks, SshSecrets,
-    StatePaths, Workspace, move_secret, resolve_ssh, ssh_secrets_for,
+    ConnectError, ConnectionConfig, EnvTargets, FileEnvTargets, HostKey, HostKeyProblem,
+    MemoryEnvTargets, ResolvedSsh, Secret, SecretError, SecretKey, SecretStore, SessionOptions,
+    SshEnv, SshHome, SshHop, SshLinks, SshSecrets, StatePaths, Workspace, move_secret, resolve_ssh,
+    ssh_secrets_for,
 };
 
 use crate::host_keys::{HostKeyAnswer, HostKeyGate, HostKeyPrompt};
@@ -27,24 +28,32 @@ pub struct SshContext {
     pub prompts: Arc<SshPromptGate>,
     /// Signed-in SSH links shared by the sessions of one connection; clones of the context share it.
     pub links: SshLinks,
+    /// Where environment secrets were sent before; every secret lookup checks it.
+    pub env_targets: Arc<dyn EnvTargets>,
 }
 
 impl SshContext {
-    /// A context over `env` and `state` with a fresh gate that has no prompt handler yet.
+    /// A context over `env` and `state` with a fresh gate that has no prompt handler yet. The
+    /// environment-secret record is the file under `state`; without one, its first use fails.
     pub fn new(env: Option<SshEnv>, state: Option<StatePaths>) -> SshContext {
+        let env_targets = Arc::new(FileEnvTargets::from_state(state.as_ref()));
         SshContext {
             env,
             state,
             gate: HostKeyGate::new(),
             prompts: SshPromptGate::new(),
             links: SshLinks::default(),
+            env_targets,
         }
     }
 
     /// No env, no state: SSH connections are refused. Its gate has no handler, so nothing is
-    /// asked.
+    /// asked, and environment secrets are recorded in memory only.
     pub fn none() -> SshContext {
-        SshContext::new(None, None)
+        SshContext {
+            env_targets: Arc::new(MemoryEnvTargets::new()),
+            ..SshContext::new(None, None)
+        }
     }
 
     /// The SSH home resolution reads, when there is an env.

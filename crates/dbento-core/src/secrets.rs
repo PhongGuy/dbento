@@ -1,5 +1,6 @@
 //! Secret values that refuse to print themselves.
 
+use crate::env_targets::{EnvTarget, EnvTargets, admit_env_value};
 use crate::ssh::ResolvedSsh;
 use crate::workspace::{ConnectionConfig, Engine, SecretSource, Workspace, is_env_secret_name};
 use std::collections::HashMap;
@@ -325,11 +326,14 @@ pub fn move_secret(
 ///
 /// SQLite and `secret = "none"` connections resolve to `None` without touching the store. Only
 /// an absent or `Unavailable` keychain falls through to the environment; a failing one is an error.
+/// A value from the environment goes only to a target `targets` has seen it sent to, or is
+/// recorded there on its first use.
 pub fn resolve_secret(
     ws: &Workspace,
     conn: &ConnectionConfig,
     store: &dyn SecretStore,
     env: &dyn Fn(&str) -> Option<String>,
+    targets: &dyn EnvTargets,
 ) -> Result<Option<Secret>, SecretError> {
     if conn.engine() == Engine::Sqlite {
         return Ok(None);
@@ -345,8 +349,9 @@ pub fn resolve_secret(
             })
         }
         SecretSource::Env(variable) => {
-            env(variable)
-                .map(|v| Some(Secret::new(v)))
+            let target = EnvTarget::database(conn);
+            admit_env_value(targets, variable, conn, &target, env(variable))?
+                .map(Some)
                 .ok_or_else(|| SecretError::Missing {
                     variable: variable.clone(),
                 })
@@ -357,7 +362,9 @@ pub fn resolve_secret(
                 Ok(None) | Err(SecretError::Unavailable { .. }) => {}
                 Err(e) => return Err(e),
             }
-            Ok(env(&secret_env_var(conn.secret_owner())).map(Secret::new))
+            let variable = secret_env_var(conn.secret_owner());
+            let target = EnvTarget::database(conn);
+            admit_env_value(targets, &variable, conn, &target, env(&variable))
         }
     }
 }

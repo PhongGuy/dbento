@@ -152,7 +152,13 @@ pub(crate) async fn open(
     interrupt: &Interrupt,
 ) -> anyhow::Result<Session> {
     let store = crate::secret::store();
-    let secret = resolve_secret(ws, conn, &store, &|v| std::env::var(v).ok())?;
+    let secret = resolve_secret(
+        ws,
+        conn,
+        &store,
+        &|v| std::env::var(v).ok(),
+        &crate::secret::env_targets(),
+    )?;
     options.key_passphrase = resolve_key_passphrase(ws, conn, &store, &|v| std::env::var(v).ok())?;
     options.ssh_env = crate::ssh::ssh_env();
     options.ssh_prompter = crate::ssh_prompt::terminal_prompter();

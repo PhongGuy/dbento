@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dbento_core::SshEnv;
+use dbento_core::{EnvTargets, SshEnv};
 use rmcp::ServiceExt;
 
 pub use server::DbentoServer;
@@ -37,6 +37,7 @@ pub struct McpOptions {
     approvals_dir: Option<PathBuf>,
     env_lookup: EnvLookup,
     ssh_env: Option<SshEnv>,
+    env_targets: Option<Arc<dyn EnvTargets>>,
 }
 
 impl McpOptions {
@@ -51,6 +52,7 @@ impl McpOptions {
             approvals_dir: None,
             env_lookup: Arc::new(|name| std::env::var(name).ok()),
             ssh_env: None,
+            env_targets: None,
         }
     }
 
@@ -92,6 +94,13 @@ impl McpOptions {
     /// environment's (`SshEnv::from_env` of `StatePaths::from_env`).
     pub fn ssh_env(mut self, env: SshEnv) -> Self {
         self.ssh_env = Some(env);
+        self
+    }
+
+    /// Record where environment secrets were sent in `targets`; unset, the file under
+    /// `StatePaths::from_env()`.
+    pub fn env_targets(mut self, targets: Arc<dyn EnvTargets>) -> Self {
+        self.env_targets = Some(targets);
         self
     }
 }

@@ -1,7 +1,8 @@
 //! Moving passwords saved before they were pinned to their server.
 use dbento_core::{
-    Adopted, LegacyMigration, MemoryStore, Secret, SecretError, SecretKey, SecretStore, Workspace,
-    adopt_legacy_password, migrate_legacy_passwords, resolve_secret, secret_hint,
+    Adopted, LegacyMigration, MemoryEnvTargets, MemoryStore, Secret, SecretError, SecretKey,
+    SecretStore, Workspace, adopt_legacy_password, migrate_legacy_passwords, resolve_secret,
+    secret_hint,
 };
 use std::path::{Path, PathBuf};
 
@@ -39,9 +40,15 @@ fn resolved(
     store: &dyn SecretStore,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Option<String> {
-    resolve_secret(w, w.declared(name).unwrap(), store, env)
-        .unwrap()
-        .map(|s| s.expose().to_owned())
+    resolve_secret(
+        w,
+        w.declared(name).unwrap(),
+        store,
+        env,
+        &MemoryEnvTargets::new(),
+    )
+    .unwrap()
+    .map(|s| s.expose().to_owned())
 }
 
 fn outcomes(

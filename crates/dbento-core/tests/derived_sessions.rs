@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use crate::support::{ms_reader, run, text};
 use dbento_core::{
-    ConnectError, ExecuteError, Limits, MemoryStore, Secret, SecretKey, SecretStore,
-    SessionOptions, Workspace, connect, resolve_secret,
+    ConnectError, ExecuteError, Limits, MemoryEnvTargets, MemoryStore, Secret, SecretKey,
+    SecretStore, SessionOptions, Workspace, connect, resolve_secret,
 };
 use dbento_testkit::PgDb;
 
@@ -54,7 +54,8 @@ async fn a_postgres_child_opens_its_own_database_with_the_parents_keychain_secre
         let key = SecretKey::for_connection(&ws, ws.declared("pg").unwrap());
         store.set(&key, &Secret::new(db.password())).unwrap();
         let child = ws.connection(&format!("pg/{other}")).unwrap();
-        let secret = resolve_secret(&ws, &child, &store, &no_env).unwrap();
+        let secret =
+            resolve_secret(&ws, &child, &store, &no_env, &MemoryEnvTargets::new()).unwrap();
         assert!(
             secret.is_some(),
             "the parent's keychain entry serves the child"

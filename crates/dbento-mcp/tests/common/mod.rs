@@ -218,7 +218,8 @@ impl TestServer {
         let options = configure(
             McpOptions::new(dir.path())
                 .history_file(state.path().join("history.jsonl"))
-                .approvals_dir(state.path().join("approvals")),
+                .approvals_dir(state.path().join("approvals"))
+                .env_targets(Arc::new(dbento_core::MemoryEnvTargets::new())),
         );
         // Secrets come from memory, never the machine's keychain.
         let server =

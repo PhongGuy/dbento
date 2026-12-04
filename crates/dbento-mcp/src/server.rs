@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dbento_core::{
-    ColumnMeta, ConnectionConfig, Databases, RelationKind, RelationRef, SecretStore,
-    SessionOptions, SshEnv, SshSecrets, StatePaths, Workspace, connect, proxy_secret_for,
-    resolve_key_passphrase, resolve_secret, secret_hint, ssh_secrets_for,
+    ColumnMeta, ConnectionConfig, Databases, EnvTargets, FileEnvTargets, RelationKind, RelationRef,
+    SecretStore, SessionOptions, SshEnv, SshSecrets, StatePaths, Workspace, connect,
+    proxy_secret_for, resolve_key_passphrase, resolve_secret, secret_hint, ssh_secrets_for,
 };
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::{ToolCallContext, schema_for_output};
@@ -326,9 +326,13 @@ impl DbentoServer {
             .clone()
             .or_else(|| StatePaths::from_env().and_then(|paths| SshEnv::from_env(&paths)));
         let ssh_env_for_secrets = ssh_env.clone();
+        let targets: Arc<dyn EnvTargets> = match &self.options.env_targets {
+            Some(targets) => Arc::clone(targets),
+            None => Arc::new(FileEnvTargets::from_state(StatePaths::from_env().as_ref())),
+        };
         let (secret, key_passphrase, ssh_secrets, proxy_secret, hint) =
             tokio::task::spawn_blocking(move || {
-                let secret = resolve_secret(&ws, &conn, &*store, &*env);
+                let secret = resolve_secret(&ws, &conn, &*store, &*env, &*targets);
                 // A missed password is worth a hint on a failed connect; a found one never is.
                 let hint = match &secret {
                     Ok(None) => secret_hint(&ws, &conn, &*store),

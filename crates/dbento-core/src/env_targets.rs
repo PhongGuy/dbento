@@ -250,7 +250,6 @@ impl EnvTargets for MemoryEnvTargets {
 /// `value` back only when `variable` may go to `target`: no value touches nothing, no record
 /// records `target` first, a known target passes, anything else is EnvTargetChanged.
 /// `connection` and `owner` in the error are `conn.name()` and `conn.secret_owner()`.
-#[cfg_attr(not(test), allow(dead_code, reason = "called by the secret resolvers"))]
 pub(crate) fn admit_env_value(
     targets: &dyn EnvTargets,
     variable: &str,
