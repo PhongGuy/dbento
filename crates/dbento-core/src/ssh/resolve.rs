@@ -7,7 +7,7 @@
 use super::jump::{build_chain, parse_entries};
 use super::{openssh, ssh_g};
 use crate::workspace::{ConnectionConfig, JumpSpec, SshAuth, SshConfig, Workspace};
-use ssh2_config::{ParseRule, SshConfig as OpenSshConfig};
+use ssh2_config::{HostParams, ParseRule, SshConfig as OpenSshConfig};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufReader, ErrorKind};
@@ -76,6 +76,21 @@ impl SshHome {
     }
 }
 
+/// Which ssh-agent a host signs in with, as the SSH config's IdentityAgent left it.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub enum IdentityAgent {
+    /// Unset, `SSH_AUTH_SOCK` or `$SSH_AUTH_SOCK`: the agent the environment names.
+    #[default]
+    Default,
+    /// `none`: no agent is asked.
+    Off,
+    /// A path: a Unix socket, or a named pipe on Windows.
+    Socket(PathBuf),
+    /// `$NAME`: the variable naming the socket, read when connecting.
+    Var(String),
+}
+
 /// A connection's SSH endpoint once `dbento.toml` and `~/.ssh/config` are merged.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -90,6 +105,12 @@ pub struct ResolvedSsh {
     pub user: String,
     /// The private keys to try, in order.
     pub identity_files: Vec<PathBuf>,
+    /// The ssh-agent this host signs in with.
+    pub identity_agent: IdentityAgent,
+    /// IdentitiesOnly: offer only the keys and certificates the config names.
+    pub identities_only: bool,
+    /// The CertificateFile certificates to offer, in order.
+    pub certificate_files: Vec<PathBuf>,
     /// How the tunnel signs in, if written.
     pub auth: Option<SshAuth>,
     /// Whether the tunnel sends keepalives.
@@ -117,6 +138,12 @@ pub struct SshHop {
     pub user: String,
     /// The private keys to try, in order.
     pub identity_files: Vec<PathBuf>,
+    /// The ssh-agent this host signs in with.
+    pub identity_agent: IdentityAgent,
+    /// IdentitiesOnly: offer only the keys and certificates the config names.
+    pub identities_only: bool,
+    /// The CertificateFile certificates to offer, in order.
+    pub certificate_files: Vec<PathBuf>,
     /// `ConnectTimeout`, else 15 seconds.
     pub connect_timeout: Duration,
     /// Whether this hop sends keepalives, inherited from the connection.
@@ -148,6 +175,9 @@ impl SshHop {
             port,
             user: user.to_owned(),
             identity_files,
+            identity_agent: IdentityAgent::Default,
+            identities_only: false,
+            certificate_files: Vec::new(),
             connect_timeout,
             keepalive,
             proxy_command: None,
@@ -175,9 +205,9 @@ pub enum SshResolveError {
     Unsupported {
         /// `ssh.host` as written, or the jump entry's host when a jump host holds it.
         alias: String,
-        /// "Match", "ProxyCommand", "a % token", or with `ssh -G` "ProxyCommand behind a jump
-        /// host", "ProxyUseFdpass", "an unsafe value in a ProxyCommand token" or a host-key
-        /// override such as "HostKeyAlias".
+        /// "Match", "ProxyCommand", "a % token", "an IdentityAgent token", or with `ssh -G`
+        /// "ProxyCommand behind a jump host", "ProxyUseFdpass", "an unsafe value in a
+        /// ProxyCommand token" or a host-key override such as "HostKeyAlias".
         construct: &'static str,
         /// The main config file; the construct may be in a file it includes.
         file: PathBuf,
@@ -274,6 +304,8 @@ pub fn resolve_ssh(
     {
         return Err(unsupported("ProxyCommand"));
     }
+    let (identity_agent, identities_only, certificate_files) =
+        identity_keys(&params, home, &file, &unsupported)?;
 
     // A `%` token is refused only in a value actually taken; one dbento.toml overrides is unused.
     let config_user = params.user.filter(|_| ssh.user().is_none());
@@ -309,6 +341,9 @@ pub fn resolve_ssh(
             .or(config_user)
             .unwrap_or_else(|| home.user.clone()),
         identity_files,
+        identity_agent,
+        identities_only,
+        certificate_files,
         auth: ssh.auth(),
         keepalive: ssh.keepalive(),
         connect_timeout: params.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT),
@@ -353,6 +388,8 @@ fn parser_hop(
     {
         return Err(unsupported("ProxyCommand"));
     }
+    let (identity_agent, identities_only, certificate_files) =
+        identity_keys(&params, home, file, &unsupported)?;
     let config_user = params.user.filter(|_| entry.user().is_none());
     let config_keys = params.identity_file.unwrap_or_default();
     if tokened(
@@ -381,6 +418,9 @@ fn parser_hop(
         } else {
             config_keys
         },
+        identity_agent,
+        identities_only,
+        certificate_files,
         connect_timeout: params.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT),
         keepalive,
         proxy_command: None,
@@ -395,6 +435,51 @@ fn own_entries(alias: &str, raw: Option<&[String]>) -> Result<Vec<JumpSpec>, Ssh
         alias: alias.to_owned(),
         message,
     })
+}
+
+/// A host's IdentityAgent, IdentitiesOnly and CertificateFile as the parser reads them; all
+/// three are always taken, so a `%` token in either path refuses, as does a flag word OpenSSH
+/// would reject.
+fn identity_keys(
+    params: &HostParams,
+    home: &SshHome,
+    file: &Path,
+    unsupported: &dyn Fn(&'static str) -> SshResolveError,
+) -> Result<(IdentityAgent, bool, Vec<PathBuf>), SshResolveError> {
+    let identity_agent = match params.unsupported_fields.get("identityagent") {
+        None => IdentityAgent::Default,
+        Some(args) => {
+            let value = args.join(" ");
+            if value.contains('%') {
+                return Err(unsupported("a % token"));
+            }
+            identity_agent(&value, home).map_err(unsupported)?
+        }
+    };
+    let identities_only = match params.unsupported_fields.get("identitiesonly") {
+        None => false,
+        Some(args) => match args.as_slice() {
+            [word] if word.eq_ignore_ascii_case("yes") || word.eq_ignore_ascii_case("true") => true,
+            [word] if word.eq_ignore_ascii_case("no") || word.eq_ignore_ascii_case("false") => {
+                false
+            }
+            _ => {
+                return Err(SshResolveError::Config {
+                    path: file.to_owned(),
+                    message: format!("IdentitiesOnly `{}` is not yes or no", args.join(" ")),
+                });
+            }
+        },
+    };
+    // ssh2-config has already expanded a leading `~`; anything still relative is the home's.
+    let certificate_files = match &params.certificate_file {
+        None => Vec::new(),
+        Some(cert) if cert.to_string_lossy().contains('%') => {
+            return Err(unsupported("a % token"));
+        }
+        Some(cert) => vec![home.dir.join(cert)],
+    };
+    Ok((identity_agent, identities_only, certificate_files))
 }
 
 /// Whether a `%` token sits in a value the parser would take; it cannot expand them.
@@ -598,6 +683,42 @@ fn is_none(args: &[String]) -> bool {
     matches!(args, [only] if only.eq_ignore_ascii_case("none"))
 }
 
+/// One IdentityAgent value as OpenSSH reads it; `Err` is the refused construct. A `$NAME`
+/// is kept for connect time; any other `$` form is a token dbento cannot expand.
+pub(super) fn identity_agent(value: &str, home: &SshHome) -> Result<IdentityAgent, &'static str> {
+    const TOKEN: &str = "an IdentityAgent token";
+    if value.eq_ignore_ascii_case("none") {
+        return Ok(IdentityAgent::Off);
+    }
+    if value == "SSH_AUTH_SOCK" || value == "$SSH_AUTH_SOCK" {
+        return Ok(IdentityAgent::Default);
+    }
+    if let Some(name) = value.strip_prefix('$') {
+        let mut chars = name.chars();
+        let leads = chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+        return if leads && chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            Ok(IdentityAgent::Var(name.to_owned()))
+        } else {
+            Err(TOKEN)
+        };
+    }
+    if value.contains("${") {
+        return Err(TOKEN);
+    }
+    // Both slashes count as rooted on every platform, so a pipe path and a socket path read
+    // alike everywhere; `~` and anything relative belong to the SSH home.
+    let path = Path::new(value);
+    if value.starts_with(['/', '\\']) || path.is_absolute() {
+        return Ok(IdentityAgent::Socket(path.to_path_buf()));
+    }
+    Ok(IdentityAgent::Socket(match value {
+        "~" => home.dir.clone(),
+        _ => home.dir.join(value.strip_prefix("~/").unwrap_or(value)),
+    }))
+}
+
 /// A dbento.toml key path: `~/` against the home, relative against the workspace.
 pub(super) fn expand_key(written: &str, home: &SshHome, ws_dir: &Path) -> PathBuf {
     if written == "~" {
@@ -611,7 +732,7 @@ pub(super) fn expand_key(written: &str, home: &SshHome, ws_dir: &Path) -> PathBu
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{SshHome, SshResolveError, resolve_with_openssh};
+    use super::{IdentityAgent, SshHome, SshResolveError, resolve_with_openssh};
     use crate::{ConnectionConfig, Workspace};
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
@@ -819,6 +940,35 @@ mod tests {
             start.elapsed() < Duration::from_secs(3),
             "stopped at the budget: {:?}",
             start.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_hop_and_its_target_keep_their_own_identity_keys() {
+        let d = tempfile::tempdir().unwrap();
+        let p = fake_ssh_adding(
+            d.path(),
+            &[
+                ("target", "identityagent /run/target.sock"),
+                ("target", "identitiesonly yes"),
+                ("inner", "identityagent none"),
+                ("inner", "certificatefile /c/inner-cert.pub"),
+            ],
+            true,
+        );
+        let r = resolve(&p, Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            r.identity_agent,
+            IdentityAgent::Socket(PathBuf::from("/run/target.sock"))
+        );
+        assert!(r.identities_only);
+        assert!(r.certificate_files.is_empty());
+        let hop = &r.jumps[0];
+        assert_eq!(hop.identity_agent, IdentityAgent::Off);
+        assert!(!hop.identities_only);
+        assert_eq!(
+            hop.certificate_files,
+            vec![PathBuf::from("/c/inner-cert.pub")]
         );
     }
 }

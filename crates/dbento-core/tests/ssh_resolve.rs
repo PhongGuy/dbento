@@ -1,7 +1,7 @@
 //! `~/.ssh/config` resolution of a connection's `ssh` table, against a temporary home.
 use dbento_core::{
-    ConnectionConfig, ResolvedSsh, SshAuth, SshHome, SshResolveError, Workspace, resolve_ssh,
-    ssh_warnings,
+    ConnectionConfig, IdentityAgent, ResolvedSsh, SshAuth, SshHome, SshResolveError, Workspace,
+    resolve_ssh, ssh_warnings,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -281,4 +281,116 @@ fn only_an_absolute_identity_file_outside_the_home_warns() {
             assert!(warnings[0].contains("/opt/keys/id"), "{warnings:?}");
         }
     }
+}
+
+#[test]
+fn the_parser_reads_identity_agent_identities_only_and_certificate_file() {
+    let config = "Host jump\n  IdentityAgent ~/agent.sock\n  IdentitiesOnly yes\n  CertificateFile ~/.ssh/jump-cert.pub\n";
+    let (d, r) = resolve(JUMP, config, &[]);
+    let r = r.unwrap();
+    assert_eq!(
+        r.identity_agent,
+        IdentityAgent::Socket(d.path().join("agent.sock"))
+    );
+    assert!(r.identities_only);
+    assert_eq!(
+        r.certificate_files,
+        vec![d.path().join(".ssh/jump-cert.pub")]
+    );
+    let (_d, plain) = resolve(JUMP, "Host jump\n  HostName 10.0.0.1\n", &[]);
+    let plain = plain.unwrap();
+    assert_eq!(
+        (
+            plain.identity_agent,
+            plain.identities_only,
+            plain.certificate_files
+        ),
+        (IdentityAgent::Default, false, Vec::new())
+    );
+}
+
+#[test]
+fn the_parser_reads_every_identity_agent_form() {
+    for (value, want) in [
+        ("none", IdentityAgent::Off),
+        ("NONE", IdentityAgent::Off),
+        ("SSH_AUTH_SOCK", IdentityAgent::Default),
+        ("$SSH_AUTH_SOCK", IdentityAgent::Default),
+        ("$MYSOCK", IdentityAgent::Var("MYSOCK".to_owned())),
+        (
+            "/run/a.sock",
+            IdentityAgent::Socket(PathBuf::from("/run/a.sock")),
+        ),
+        (
+            r"\\.\pipe\pageant.me",
+            IdentityAgent::Socket(PathBuf::from(r"\\.\pipe\pageant.me")),
+        ),
+        // ssh2-config unescapes a fully quoted value: `\\` becomes `\`, so this is not a pipe.
+        (
+            r#""\\.\pipe\pageant.me""#,
+            IdentityAgent::Socket(PathBuf::from(r"\.\pipe\pageant.me")),
+        ),
+    ] {
+        let (_d, r) = resolve(JUMP, &format!("Host jump\n  IdentityAgent {value}\n"), &[]);
+        assert_eq!(r.unwrap().identity_agent, want, "{value}");
+    }
+    let (d, r) = resolve(JUMP, "Host jump\n  IdentityAgent rel/a.sock\n", &[]);
+    assert_eq!(
+        r.unwrap().identity_agent,
+        IdentityAgent::Socket(d.path().join("rel/a.sock"))
+    );
+}
+
+#[test]
+fn the_parser_refuses_tokens_in_identity_agent_and_certificate_file() {
+    for line in [
+        "IdentityAgent /run/%h.sock",
+        "CertificateFile ~/.ssh/%h-cert.pub",
+    ] {
+        refused_for(
+            resolve(JUMP, &format!("Host jump\n  {line}\n"), &[]).1,
+            "a % token",
+        );
+    }
+    for value in ["${XDG_RUNTIME_DIR}/a.sock", "$bad-name"] {
+        refused_for(
+            resolve(JUMP, &format!("Host jump\n  IdentityAgent {value}\n"), &[]).1,
+            "an IdentityAgent token",
+        );
+    }
+}
+
+#[test]
+fn the_parser_refuses_an_identities_only_that_is_neither_yes_nor_no() {
+    let (_d, r) = resolve(JUMP, "Host jump\n  IdentitiesOnly true\n", &[]);
+    assert!(r.unwrap().identities_only, "OpenSSH's flag words");
+    let (_d, r) = resolve(JUMP, "Host jump\n  IdentitiesOnly maybe\n", &[]);
+    match r {
+        Err(SshResolveError::Config { message, .. }) => {
+            assert!(
+                message.contains("IdentitiesOnly") && message.contains("maybe"),
+                "{message}"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_parser_hop_reads_its_own_block() {
+    let config = "Host jump\n  ProxyJump bastion\n  IdentityAgent /run/target.sock\nHost bastion\n  HostName 10.0.0.9\n  IdentityAgent none\n  IdentitiesOnly yes\n  CertificateFile /c/hop-cert.pub\n";
+    let (_d, r) = resolve(JUMP, config, &[]);
+    let r = r.unwrap();
+    assert_eq!(
+        r.identity_agent,
+        IdentityAgent::Socket(PathBuf::from("/run/target.sock"))
+    );
+    assert!(!r.identities_only);
+    let hop = &r.jumps[0];
+    assert_eq!(hop.identity_agent, IdentityAgent::Off);
+    assert!(hop.identities_only);
+    assert_eq!(
+        hop.certificate_files,
+        vec![PathBuf::from("/c/hop-cert.pub")]
+    );
 }

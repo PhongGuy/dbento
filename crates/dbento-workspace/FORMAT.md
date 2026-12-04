@@ -176,7 +176,8 @@ Dbento then refuses:
   `%r` value holding anything but letters, digits, `.`, `_`, `-`, `:` and `@` (or starting
   with `-`);
 - an `IdentityFile` `%` token other than `%d`, `%u`, `%h`, `%r`, `%p` and `%%`, when
-  `dbento.toml` does not set `identity_file`;
+  `dbento.toml` does not set `identity_file`, and such a token in any `CertificateFile`;
+- an `IdentityAgent` holding `${`, or a `$` not followed by a plain variable name;
 - a `host` holding anything but letters, digits, `.`, `-`, `_` and `:`, or starting with `-`;
 - any failure or timeout of `ssh`; the host is then never read another way.
 
@@ -195,15 +196,17 @@ Without `ssh` on the PATH, Dbento reads `~/.ssh/config` itself and refuses:
 
 - a `Match` block anywhere in `~/.ssh/config` or a file it `Include`s;
 - `ProxyCommand` (other than `none`) for the host;
-- a `%` token in a value Dbento would use: `HostName`, and `User` or `IdentityFile` when
-  `dbento.toml` does not set them.
+- a `%` token in a value Dbento would use: `HostName`, `IdentityAgent`, `CertificateFile`,
+  and `User` or `IdentityFile` when `dbento.toml` does not set them;
+- an `IdentityAgent` holding `${`, or a `$` not followed by a plain variable name;
+- an `IdentitiesOnly` other than `yes`, `no`, `true` or `false`.
 
 It follows the host's `ProxyJump` (unless `jump` is written) the way `ssh -J` does: each jump
 host is resolved from its own `Host` block, and only the first entry's own `ProxyJump` is
 followed. It refuses, before any traffic:
 
-- a jump host whose `ProxyCommand` is set, or a `%` token in its `HostName`, `User` or
-  `IdentityFile`;
+- a jump host whose `ProxyCommand` is set, or a `%` token in its `HostName`, `User`,
+  `IdentityFile`, `IdentityAgent` or `CertificateFile`;
 - a `ProxyJump` entry it cannot read, by the same rules as a `jump` entry;
 - a loop, more than 8 jump hosts, or the same host and port twice in the route.
 
@@ -212,6 +215,32 @@ In each of these cases, write `host`, `port`, `user` and `identity_file` in `dbe
 An `identity_file` written as an absolute path outside the home folder loads with a warning,
 since a teammate sharing the workspace will rarely have the key at that path; prefer `~/` or a
 `~/.ssh/config` alias.
+
+### Agent and identities
+
+Both ways of reading `~/.ssh/config` honour three more settings, for the host and for every jump
+host on its own:
+
+- `IdentityAgent` picks the agent that host signs in with: `none` asks no agent,
+  `SSH_AUTH_SOCK` or `$SSH_AUTH_SOCK` asks the one the environment names, `$NAME` reads that
+  variable when connecting, and anything else is a socket path, with `~/` and relative paths
+  taken against the home folder. A named agent that is unset, missing or not answering ends the
+  agent step; Dbento never falls back to the default agent. On Windows only named pipes
+  (`\\.\pipe\...`) are reached this way.
+- `IdentitiesOnly yes` offers only the agent keys an identity file names, by its public half:
+  `<file>.pub`, the file itself, or the public section of an OpenSSH private key. The agent's
+  certificates for those keys are offered too, and a failed sign-in counts the keys left out.
+- `CertificateFile` certificates are offered first, with the matching key file or a key the
+  agent holds. RSA certificate files are skipped with a key file but sign in through the agent.
+  `${VAR}` in the path is not expanded. A certificate nothing could be paired with says so in a
+  failed sign-in, naming where its key was looked for.
+
+Without `ssh` on the PATH, three limits apply that `ssh -G` does not have:
+
+- only one `CertificateFile` per host is read;
+- within one `Host` block the last `IdentityAgent`, `IdentitiesOnly` and `CertificateFile` line
+  wins, where OpenSSH takes the first;
+- a quoted `IdentityAgent` has `\\` read as `\`, so write a pipe path unquoted.
 
 ### Certificates
 
@@ -249,10 +278,13 @@ lists keeps the certificate's refusal. A failed certificate is never offered for
 covers; pinning that host's plain key would let a broken certificate (other than from a revoked
 CA) connect through the plain-key check.
 
-For signing in, Dbento offers user certificates held by the SSH agent, and `<identity_file>-cert.pub`
-next to a key file it opens. A certificate is not offered when it belongs to another key, is a host
-certificate, or is outside its validity period, and a failed sign-in says why. RSA certificate files
-are skipped (load them into the agent with `ssh-add`). `CertificateFile` is ignored, not refused.
+For signing in, Dbento offers user certificates held by the SSH agent, `<identity_file>-cert.pub`
+next to a key file it opens, and each `CertificateFile` (see Agent and identities). A certificate is
+not offered when it belongs to another key, is a host certificate, or is outside its validity period,
+and a failed sign-in says why. An RSA certificate file paired with a key file is skipped, because
+this client signs it in a form that OpenSSH 8.8 and later refuses. A `CertificateFile` RSA
+certificate whose key is in the agent signs in, and loading any of them into the agent with
+`ssh-add` works too.
 
 ### Imported tunnels
 

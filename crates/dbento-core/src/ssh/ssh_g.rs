@@ -4,7 +4,8 @@
 
 use super::jump::parse_entries;
 use super::resolve::{
-    DEFAULT_CONNECT_TIMEOUT, DEFAULT_KEYS, ResolvedSsh, SshHome, SshHop, expand_key,
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_KEYS, IdentityAgent, ResolvedSsh, SshHome, SshHop, expand_key,
+    identity_agent,
 };
 use crate::ConnectionConfig;
 use crate::workspace::JumpSpec;
@@ -17,8 +18,8 @@ use std::time::Duration;
 pub(super) enum Refusal {
     /// A construct dbento cannot honour: "ProxyUseFdpass", "HostKeyAlias", "KnownHostsCommand",
     /// "UserKnownHostsFile", "GlobalKnownHostsFile", "RevokedHostKeys",
-    /// "CanonicalizeHostname", "ProxyCommand" (where none can run), "ProxyCommand -", "a % token"
-    /// or "an unsafe value in a ProxyCommand token".
+    /// "CanonicalizeHostname", "ProxyCommand" (where none can run), "ProxyCommand -", "a % token",
+    /// "an IdentityAgent token" or "an unsafe value in a ProxyCommand token".
     Unsupported(&'static str),
     /// The output lacks or garbles a needed key; the message names the key.
     Malformed(String),
@@ -67,6 +68,9 @@ pub(super) fn from_ssh_g(
         port: end.port,
         user: end.user.to_owned(),
         identity_files,
+        identity_agent: agent(&options, home)?,
+        identities_only: identities_only(&options)?,
+        certificate_files: end.certificate_files(&options, home)?,
         auth: ssh.auth(),
         keepalive: ssh.keepalive(),
         connect_timeout: end.connect_timeout,
@@ -93,6 +97,9 @@ pub(super) fn hop_from_ssh_g(
         port: end.port,
         user: end.user.to_owned(),
         identity_files: end.identity_files(&options, &base, home)?,
+        identity_agent: agent(&options, home)?,
+        identities_only: identities_only(&options)?,
+        certificate_files: end.certificate_files(&options, home)?,
         connect_timeout: end.connect_timeout,
         keepalive,
         proxy_command: end.proxy_command(alias)?,
@@ -213,6 +220,24 @@ impl<'a> Endpoint<'a> {
                 .filter(|path| path.is_file())
                 .collect());
         }
+        self.key_paths(options, "identityfile", home)
+    }
+
+    /// Every certificatefile line, expanded like an identityfile line.
+    fn certificate_files(
+        &self,
+        options: &Options<'_>,
+        home: &SshHome,
+    ) -> Result<Vec<PathBuf>, Refusal> {
+        self.key_paths(options, "certificatefile", home)
+    }
+
+    fn key_paths(
+        &self,
+        options: &Options<'_>,
+        key: &str,
+        home: &SshHome,
+    ) -> Result<Vec<PathBuf>, Refusal> {
         let tokens = Tokens {
             home,
             host_name: self.host_name,
@@ -220,11 +245,35 @@ impl<'a> Endpoint<'a> {
             port: self.port,
         };
         options
-            .get("identityfile")
+            .get(key)
             .into_iter()
             .flatten()
             .map(|written| tokens.key_path(written))
             .collect()
+    }
+}
+
+/// The identityagent line as printed; ssh has already expanded its `%` tokens, so none are
+/// expanded here.
+fn agent(options: &Options<'_>, home: &SshHome) -> Result<IdentityAgent, Refusal> {
+    match options
+        .get("identityagent")
+        .and_then(|values| values.first())
+    {
+        Some(value) => identity_agent(value, home).map_err(Refusal::Unsupported),
+        None => Ok(IdentityAgent::Default),
+    }
+}
+
+/// identitiesonly as printed; a client too old to print it never had it on.
+fn identities_only(options: &Options<'_>) -> Result<bool, Refusal> {
+    match options
+        .get("identitiesonly")
+        .and_then(|values| values.first())
+    {
+        None | Some(&"no") => Ok(false),
+        Some(&"yes") => Ok(true),
+        Some(other) => Err(garbled("identitiesonly", other)),
     }
 }
 
@@ -316,7 +365,7 @@ impl Tokens<'_> {
 #[cfg(test)]
 mod tests {
     use super::{Refusal, from_ssh_g, hop_from_ssh_g, jump_entries};
-    use crate::{ConnectionConfig, SshAuth, SshHome, Workspace};
+    use crate::{ConnectionConfig, IdentityAgent, SshAuth, SshHome, Workspace};
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
@@ -685,6 +734,126 @@ mod tests {
             got,
             Err(Refusal::Unsupported("a % token")),
             "a token alone still refuses as a token"
+        );
+    }
+
+    #[test]
+    fn identityagent_forms_read_as_ssh_would() {
+        let (d, home) = home(&[]);
+        let h = d.path();
+        let read = |value: &str| {
+            let out = format!("{BASE}identityagent {value}\n");
+            from_ssh_g(&out, BASE, &conn(""), Path::new("/w"), &home, true)
+                .map(|r| r.identity_agent)
+        };
+        let sock = |p: &str| -> Result<IdentityAgent, Refusal> {
+            Ok(IdentityAgent::Socket(PathBuf::from(p)))
+        };
+        assert_eq!(read("/run/user/1/a.sock"), sock("/run/user/1/a.sock"));
+        assert_eq!(
+            read("~/agent/a.sock"),
+            Ok(IdentityAgent::Socket(h.join("agent/a.sock"))),
+            "a raw ~/ is the SSH home"
+        );
+        assert_eq!(
+            read("/run/a-%h.sock"),
+            sock("/run/a-%h.sock"),
+            "ssh printed %%h as %h; taken verbatim"
+        );
+        assert_eq!(
+            read("rel/a.sock"),
+            Ok(IdentityAgent::Socket(h.join("rel/a.sock"))),
+            "relative to ssh -G's working directory"
+        );
+        assert_eq!(
+            read(r"\\.\pipe\pageant.me"),
+            sock(r"\\.\pipe\pageant.me"),
+            "a pipe is never joined to the home"
+        );
+        assert_eq!(
+            read("${XDG_RUNTIME_DIR}/a.sock"),
+            Err(Refusal::Unsupported("an IdentityAgent token"))
+        );
+        assert_eq!(
+            read("$bad-name"),
+            Err(Refusal::Unsupported("an IdentityAgent token"))
+        );
+        assert_eq!(
+            (read("none"), read("NONE")),
+            (Ok(IdentityAgent::Off), Ok(IdentityAgent::Off))
+        );
+        assert_eq!(read("SSH_AUTH_SOCK"), Ok(IdentityAgent::Default));
+        assert_eq!(read("$SSH_AUTH_SOCK"), Ok(IdentityAgent::Default));
+        assert_eq!(read("$MYSOCK"), Ok(IdentityAgent::Var("MYSOCK".to_owned())));
+        let absent = from_ssh_g(BASE, BASE, &conn(""), Path::new("/w"), &home, true).unwrap();
+        assert_eq!(absent.identity_agent, IdentityAgent::Default);
+    }
+
+    #[test]
+    fn identitiesonly_is_yes_or_no_and_absent_means_no() {
+        let (_d, home) = home(&[]);
+        let read = |out: String| {
+            from_ssh_g(&out, BASE, &conn(""), Path::new("/w"), &home, true)
+                .map(|r| r.identities_only)
+        };
+        assert_eq!(read(format!("{BASE}identitiesonly yes\n")), Ok(true));
+        assert_eq!(read(format!("{BASE}identitiesonly no\n")), Ok(false));
+        assert_eq!(
+            read(BASE.to_owned()),
+            Ok(false),
+            "a client that predates the key"
+        );
+        match read(format!("{BASE}identitiesonly maybe\n")) {
+            Err(Refusal::Malformed(m)) => assert!(m.contains("identitiesonly"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_certificatefile_line_is_taken_with_its_tokens_expanded() {
+        let (d, home) = home(&[]);
+        let h = d.path();
+        let out = set(
+            &moved(),
+            "certificatefile",
+            &[
+                "~/.ssh/c-%h-cert.pub",
+                "/x/two-cert.pub",
+                "${HOME}/c.pub",
+                "rel-cert.pub",
+            ],
+        );
+        let r = from_ssh_g(&out, BASE, &conn(""), Path::new("/w"), &home, true).unwrap();
+        assert_eq!(
+            r.certificate_files,
+            vec![
+                h.join(".ssh/c-10.0.0.5-cert.pub"),
+                PathBuf::from("/x/two-cert.pub"),
+                h.join("${HOME}/c.pub"),
+                h.join("rel-cert.pub"),
+            ]
+        );
+        let none = from_ssh_g(BASE, BASE, &conn(""), Path::new("/w"), &home, true).unwrap();
+        assert!(none.certificate_files.is_empty());
+        let bad = set(BASE, "certificatefile", &["~/c%C"]);
+        let got =
+            from_ssh_g(&bad, BASE, &conn(""), Path::new("/w"), &home, true).map(|r| r.login());
+        assert_eq!(got, Err(Refusal::Unsupported("a % token")));
+    }
+
+    #[test]
+    fn a_hop_reads_its_own_identity_keys() {
+        let (_d, home) = home(&[]);
+        let out = format!(
+            "{}identityagent none\nidentitiesonly yes\ncertificatefile /c/hop-cert.pub\n",
+            moved()
+        );
+        let hop = hop_from_ssh_g(&out, BASE, "bastion", true, &home, true).unwrap();
+        assert_eq!(hop.identity_agent, IdentityAgent::Off);
+        assert!(hop.identities_only);
+        assert_eq!(
+            hop.certificate_files,
+            vec![PathBuf::from("/c/hop-cert.pub")]
         );
     }
 }

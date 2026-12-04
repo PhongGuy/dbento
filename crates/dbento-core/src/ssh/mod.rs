@@ -3,6 +3,7 @@
 
 use crate::{ConnectionConfig, Engine, SecretError, SecretStore, SshSecrets, Workspace};
 
+mod agent_target;
 mod auth;
 mod jump;
 mod kbd;
@@ -27,7 +28,8 @@ pub use known_hosts::{
 pub(crate) use link::{Dialer, SshLink, SshStream, resolved, tunnel_target};
 pub use link::{SshChainCheck, SshEnv, probe_host_key, ssh_channel_check};
 pub use resolve::{
-    MAX_JUMPS, ResolvedSsh, SshHome, SshHop, SshResolveError, resolve_ssh, ssh_warnings,
+    IdentityAgent, MAX_JUMPS, ResolvedSsh, SshHome, SshHop, SshResolveError, resolve_ssh,
+    ssh_warnings,
 };
 
 /// Stops every running ProxyCommand and its children within about 500 ms, and from then on

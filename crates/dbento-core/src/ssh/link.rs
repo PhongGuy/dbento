@@ -18,7 +18,8 @@ use russh::keys::{Algorithm, HashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::{ChannelOpenFailure, Disconnect, Preferred};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,6 +69,16 @@ pub struct SshEnv {
     /// The shell a ProxyCommand runs under.
     #[cfg(unix)]
     shell: PathBuf,
+    /// Where an IdentityAgent `$NAME` is looked up.
+    vars: EnvVars,
+}
+
+/// The variables an [`SshEnv`] sees: a marker for the live process environment (never a copy,
+/// so nothing secret lands in `Debug` or a link key), or exactly the ones a test set.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum EnvVars {
+    Process,
+    Given(BTreeMap<String, OsString>),
 }
 
 impl SshEnv {
@@ -80,6 +91,31 @@ impl SshEnv {
             agent: None,
             #[cfg(unix)]
             shell: PathBuf::from("/bin/sh"),
+            vars: EnvVars::Given(BTreeMap::new()),
+        }
+    }
+
+    /// A variable as this environment sees it: the process's for `from_env`, else only
+    /// `with_var` values.
+    pub(crate) fn var(&self, name: &str) -> Option<OsString> {
+        match &self.vars {
+            EnvVars::Process => std::env::var_os(name),
+            EnvVars::Given(vars) => vars.get(name).cloned(),
+        }
+    }
+
+    /// The same environment with `name` set to `value`, for tests; nothing else is read.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_var(self, name: impl Into<String>, value: impl Into<OsString>) -> SshEnv {
+        let mut vars = match self.vars {
+            EnvVars::Process => BTreeMap::new(),
+            EnvVars::Given(vars) => vars,
+        };
+        vars.insert(name.into(), value.into());
+        SshEnv {
+            vars: EnvVars::Given(vars),
+            ..self
         }
     }
 
@@ -97,6 +133,7 @@ impl SshEnv {
         let env = SshEnv {
             #[cfg(unix)]
             shell: super::proxy::user_shell(),
+            vars: EnvVars::Process,
             ..SshEnv::new(SshHome::from_env()?, paths.ssh_known_hosts.clone())
         };
         #[cfg(unix)]
@@ -220,6 +257,9 @@ impl SshLink {
             port: resolved.port,
             alias: &resolved.alias,
             identity_files: &resolved.identity_files,
+            identity_agent: &resolved.identity_agent,
+            identities_only: resolved.identities_only,
+            certificate_files: &resolved.certificate_files,
             auth: resolved.auth,
             password: secrets.password_for(resolved),
             withheld: secrets.withheld_from(resolved),
@@ -385,6 +425,9 @@ fn hop_view<'a>(
         port: hop.port,
         alias: &hop.alias,
         identity_files: &hop.identity_files,
+        identity_agent: &hop.identity_agent,
+        identities_only: hop.identities_only,
+        certificate_files: &hop.certificate_files,
         auth: None,
         password,
         withheld: None,
@@ -1430,6 +1473,9 @@ mod tests {
             port: 22,
             user: "ops".to_owned(),
             identity_files: Vec::new(),
+            identity_agent: crate::IdentityAgent::Default,
+            identities_only: false,
+            certificate_files: Vec::new(),
             auth: None,
             keepalive: false,
             connect_timeout: Duration::from_secs(5),
@@ -1649,5 +1695,28 @@ mod tests {
                 .route
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_built_env_reads_only_the_variables_a_test_gave_it() {
+        let env = SshEnv::new(SshHome::new("/h", "t"), "/k").with_var("MYSOCK", "/run/a.sock");
+        assert_eq!(
+            env.var("MYSOCK"),
+            Some(std::ffi::OsString::from("/run/a.sock"))
+        );
+        assert_eq!(env.var("PATH"), None, "never the process environment");
+        assert_eq!(SshEnv::new(SshHome::new("/h", "t"), "/k").var("PATH"), None);
+    }
+
+    #[test]
+    fn the_process_environment_is_a_marker_never_a_copy() {
+        let env = SshEnv {
+            vars: EnvVars::Process,
+            ..SshEnv::new(SshHome::new("/h", "t"), "/k")
+        };
+        assert_eq!(env.var("PATH"), std::env::var_os("PATH"));
+        let shown = format!("{env:?}");
+        let path = std::env::var("PATH").unwrap_or_default();
+        assert!(path.len() < 2 || !shown.contains(&path), "{shown}");
     }
 }
