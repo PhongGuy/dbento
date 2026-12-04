@@ -140,6 +140,8 @@ struct CertFile {
     shown: String,
     cert: Certificate,
     paired: bool,
+    /// The agent holds its key, but IdentitiesOnly keeps that key back.
+    fenced: bool,
 }
 
 impl<'h, H: Handler> Tries<'h, H> {
@@ -178,6 +180,7 @@ impl<'h, H: Handler> Tries<'h, H> {
                     shown,
                     cert,
                     paired: false,
+                    fenced: false,
                 }),
                 Err(e) => self
                     .steps
@@ -208,6 +211,11 @@ impl<'h, H: Handler> Tries<'h, H> {
     fn unpaired_certs(&mut self) {
         let tail = unpaired_tail(self.looked);
         for file in self.certs.iter().filter(|f| !f.paired) {
+            let tail = if file.fenced {
+                "its key is in the agent, but IdentitiesOnly keeps it back"
+            } else {
+                tail
+            };
             self.steps
                 .push(format!("certificate {}: {tail}", file.shown));
         }
@@ -225,13 +233,7 @@ impl<'h, H: Handler> Tries<'h, H> {
             if self.moved_on() {
                 break;
             }
-            let held = ids.iter().any(|id| match id {
-                AgentIdentity::PublicKey { key, .. } => {
-                    key.key_data() == self.certs[at].cert.public_key()
-                }
-                AgentIdentity::Certificate { .. } => false,
-            });
-            if self.certs[at].paired || !held {
+            if self.certs[at].paired || !holds_plain(ids, &self.certs[at].cert) {
                 continue;
             }
             self.certs[at].paired = true;
@@ -293,8 +295,8 @@ impl<'h, H: Handler> Tries<'h, H> {
                 return false;
             }
         };
-        self.looked.0 = true;
         if ids.is_empty() {
+            self.looked.0 = true;
             self.steps.push("agent: holds no keys".to_owned());
             return false;
         }
@@ -306,7 +308,11 @@ impl<'h, H: Handler> Tries<'h, H> {
             .filter_map(|p| public_half(p))
             .map(|k| k.key_data().clone())
             .collect();
+        let before = ids.clone();
         let (ids, dropped) = fence(ids, login.identities_only, &listed);
+        for file in &mut self.certs {
+            file.fenced = holds_plain(&before, &file.cert) && !holds_plain(&ids, &file.cert);
+        }
         if dropped > 0 {
             self.steps.push(format!(
                 "agent: {dropped} identities not offered (IdentitiesOnly)"
@@ -319,6 +325,8 @@ impl<'h, H: Handler> Tries<'h, H> {
             Ok(false) => {}
             Err(()) => return false,
         }
+        // Only a pairing pass that reached every certificate searched the agent for them.
+        self.looked.0 = !self.moved_on();
         let mut plain = 0;
         for id in agent_order(ids, &listed) {
             if self.moved_on() {
@@ -860,16 +868,22 @@ fn cert_unusable(
 fn unpaired_tail(looked: (bool, bool)) -> &'static str {
     match looked {
         (true, true) => "no private key for it (neither an IdentityFile nor in the agent)",
-        (true, false) => {
-            "no private key for it in the agent (not every IdentityFile could be searched)"
-        }
+        (true, false) => "no private key for it in the agent (not every IdentityFile was searched)",
         (false, true) => {
-            "no private key for it among the identity files (the agent could not be searched)"
+            "no private key for it among the identity files (the agent was not searched)"
         }
         (false, false) => {
-            "not offered (neither the agent nor every IdentityFile could be searched for its key)"
+            "not offered (neither the agent nor every IdentityFile was searched for its key)"
         }
     }
+}
+
+/// Whether `ids` lists `cert`'s key as a plain key.
+fn holds_plain(ids: &[AgentIdentity], cert: &Certificate) -> bool {
+    ids.iter().any(|id| match id {
+        AgentIdentity::PublicKey { key, .. } => key.key_data() == cert.public_key(),
+        AgentIdentity::Certificate { .. } => false,
+    })
 }
 
 /// Signs a certificate sign-in with the plain key the agent holds, as `ssh` does: an agent
@@ -1193,23 +1207,16 @@ mod tests {
 
     #[test]
     fn an_unpaired_certificate_names_only_the_places_searched_for_its_key() {
-        let both = unpaired_tail((true, true));
+        // The podman tests pin the files-only and nothing-searched wordings.
         assert_eq!(
-            both, "no private key for it (neither an IdentityFile nor in the agent)",
+            unpaired_tail((true, true)),
+            "no private key for it (neither an IdentityFile nor in the agent)",
             "both searched"
         );
-        assert!(
-            unpaired_tail((true, false)).starts_with("no private key for it in the agent"),
+        assert_eq!(
+            unpaired_tail((true, false)),
+            "no private key for it in the agent (not every IdentityFile was searched)",
             "only the agent searched"
-        );
-        assert!(
-            unpaired_tail((false, true))
-                .starts_with("no private key for it among the identity files"),
-            "only the files searched"
-        );
-        assert!(
-            unpaired_tail((false, false)).starts_with("not offered"),
-            "nothing searched"
         );
     }
 

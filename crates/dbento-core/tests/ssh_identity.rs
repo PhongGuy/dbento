@@ -308,7 +308,7 @@ async fn a_certificate_file_that_is_missing_unsignable_or_rsa_says_why() {
         (
             &stranger,
             &cert,
-            "no private key for it among the identity files (the agent could not be searched)",
+            "no private key for it among the identity files (the agent was not searched)",
         ),
         (&stranger, &gone, "missing"),
         (
@@ -378,7 +378,7 @@ async fn identities_only_fences_the_agent_key_a_certificate_file_would_use() {
     let message = refused(&t, &net, t.env().with_agent(agent.socket())).await;
     assert!(
         message.contains(&format!(
-            "certificate {}: no private key for it",
+            "certificate {}: its key is in the agent, but IdentitiesOnly keeps it back",
             cert.display()
         )),
         "{message}"
@@ -397,7 +397,7 @@ async fn a_certificate_file_no_key_phase_looked_for_says_so() {
     );
     let message = refused(&t, &net, t.env()).await;
     let want = format!(
-        "certificate {}: not offered (neither the agent nor every IdentityFile could be searched for its key)",
+        "certificate {}: not offered (neither the agent nor every IdentityFile was searched for its key)",
         cert.display()
     );
     assert!(message.contains(&want), "{message}");
