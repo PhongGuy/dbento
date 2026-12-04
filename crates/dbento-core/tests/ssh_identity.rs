@@ -1,0 +1,190 @@
+//! The SSH config's IdentityAgent, IdentitiesOnly and CertificateFile against the sshd fixture,
+//! read by the parser from a temporary home's `.ssh/config`.
+use crate::ssh_support::{Tunnel, scalar, tunnel};
+use dbento_core::{ConnectError, SshEnv, SshSecrets, Workspace};
+use dbento_testkit::{
+    AgentItem, SSH_CERT_USER, SSH_KEY_USER, SshNet, ssh_net, sshd_on, test_agent,
+};
+
+/// `pg` through the fixture with `ssh` in its ssh table and `block` under `Host 127.0.0.1` in
+/// the home's `.ssh/config`, its host key trusted.
+fn configured(net: &SshNet, ssh: &str, block: &str) -> Tunnel {
+    let t = tunnel(net, ssh, "tls = \"off\"");
+    std::fs::write(
+        t.home.path().join(".ssh/config"),
+        format!("Host 127.0.0.1\n{block}"),
+    )
+    .unwrap();
+    t.trust(net);
+    t
+}
+
+/// The ssh table lines for `user` signing in by `auth` alone.
+fn login(user: &str, auth: &str) -> String {
+    format!("user = \"{user}\"\nauth = \"{auth}\"\n")
+}
+
+async fn signs_in(t: &Tunnel, net: &SshNet, env: SshEnv, what: &str) {
+    let mut s = t
+        .connect(net, env, SshSecrets::default())
+        .await
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+    assert_eq!(scalar(&mut s, "SELECT 1").await, "1", "{what}");
+}
+
+async fn refused(t: &Tunnel, net: &SshNet, env: SshEnv) -> String {
+    match t.connect(net, env, SshSecrets::default()).await {
+        Err(ConnectError::SshAuth { message }) => message,
+        other => panic!("expected a sign-in failure: {:?}", other.err()),
+    }
+}
+
+#[tokio::test]
+async fn identity_agent_picks_its_own_agent_over_the_default_one() {
+    let net = ssh_net().await;
+    let (key, stranger) = (net.client_key("ed25519"), net.client_key("stranger1"));
+    let holder = test_agent(&[AgentItem::Key(&key)]).await;
+    let crowd = test_agent(&[AgentItem::Key(&stranger)]).await;
+    let ssh = login(SSH_KEY_USER, "agent");
+    let t = configured(
+        &net,
+        &ssh,
+        &format!("  IdentityAgent {}\n", holder.socket().display()),
+    );
+    signs_in(
+        &t,
+        &net,
+        t.env().with_agent(crowd.socket()),
+        "the named agent holds the key",
+    )
+    .await;
+    let t = configured(
+        &net,
+        &ssh,
+        &format!("  IdentityAgent {}\n", crowd.socket().display()),
+    );
+    let message = refused(&t, &net, t.env().with_agent(holder.socket())).await;
+    assert!(
+        message.contains("agent: 1 key(s) rejected"),
+        "only the named agent is asked: {message}"
+    );
+}
+
+#[tokio::test]
+async fn identity_agent_none_switches_the_agent_off() {
+    let net = ssh_net().await;
+    let key = net.client_key("ed25519");
+    let holder = test_agent(&[AgentItem::Key(&key)]).await;
+    let t = configured(
+        &net,
+        &login(SSH_KEY_USER, "agent"),
+        "  IdentityAgent none\n",
+    );
+    let message = refused(&t, &net, t.env().with_agent(holder.socket())).await;
+    assert!(
+        message.contains("agent: switched off by IdentityAgent none"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn an_unreachable_identity_agent_never_falls_back_to_the_default() {
+    let net = ssh_net().await;
+    let key = net.client_key("ed25519");
+    let holder = test_agent(&[AgentItem::Key(&key)]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let gone = dir.path().join("no-agent.sock");
+    let t = configured(
+        &net,
+        &login(SSH_KEY_USER, "agent"),
+        &format!("  IdentityAgent {}\n", gone.display()),
+    );
+    let message = refused(&t, &net, t.env().with_agent(holder.socket())).await;
+    assert!(
+        message.contains(&format!(
+            "agent: cannot reach {} (IdentityAgent)",
+            gone.display()
+        )),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn a_dollar_name_identity_agent_reads_that_variable_through_the_env() {
+    let net = ssh_net().await;
+    let (key, stranger) = (net.client_key("ed25519"), net.client_key("stranger1"));
+    let holder = test_agent(&[AgentItem::Key(&key)]).await;
+    let crowd = test_agent(&[AgentItem::Key(&stranger)]).await;
+    let t = configured(
+        &net,
+        &login(SSH_KEY_USER, "agent"),
+        "  IdentityAgent $DBENTO_TEST_AGENT\n",
+    );
+    let env = t
+        .env()
+        .with_agent(crowd.socket())
+        .with_var("DBENTO_TEST_AGENT", holder.socket());
+    signs_in(&t, &net, env, "the variable names the agent").await;
+    let message = refused(&t, &net, t.env().with_agent(holder.socket())).await;
+    assert!(
+        message.contains("agent: $DBENTO_TEST_AGENT (IdentityAgent) is not set"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn a_jump_host_and_its_target_each_use_their_own_identity_agent() {
+    let net = ssh_net().await;
+    let inner = sshd_on(net.network()).await;
+    let (ed, stranger) = (net.client_key("ed25519"), net.client_key("stranger1"));
+    let (ck, cc) = (net.client_key("cert_ok"), net.client_cert("cert_ok"));
+    // `keyed` takes only the plain key and `certified` only the certificate, so a swap fails.
+    let hop_agent = test_agent(&[AgentItem::Key(&ed)]).await;
+    let target_agent = test_agent(&[AgentItem::Cert {
+        key: &ck,
+        cert: &cc,
+    }])
+    .await;
+    let default_agent = test_agent(&[AgentItem::Key(&stranger)]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let toml = format!(
+        "dbento = 1\n[connections.pg]\nengine = \"postgres\"\nhost = \"{}\"\nport = {}\ndatabase = \"{}\"\nuser = \"{}\"\ntls = \"off\"\n[connections.pg.ssh]\nhost = \"inner\"\nauth = \"agent\"\n",
+        net.db_host(),
+        net.db_port(),
+        net.pg().database(),
+        net.pg().user()
+    );
+    std::fs::write(dir.path().join("dbento.toml"), toml).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".ssh")).unwrap();
+    let config = format!(
+        "Host inner\n  HostName {}\n  User {SSH_CERT_USER}\n  ProxyJump bastion\n  IdentityAgent {}\nHost bastion\n  HostName 127.0.0.1\n  Port {}\n  User {SSH_KEY_USER}\n  IdentityAgent {}\n",
+        inner.alias(),
+        target_agent.socket().display(),
+        net.ssh_port(),
+        hop_agent.socket().display()
+    );
+    std::fs::write(home.path().join(".ssh/config"), config).unwrap();
+    let ws = Workspace::open(dir.path()).unwrap();
+    let t = Tunnel {
+        dir,
+        home,
+        state: tempfile::tempdir().unwrap(),
+        ws,
+    };
+    let known = format!(
+        "[127.0.0.1]:{} {}\n{} {}\n",
+        net.ssh_port(),
+        net.host_key(),
+        inner.alias(),
+        inner.host_key()
+    );
+    std::fs::write(t.paths().ssh_known_hosts, known).unwrap();
+    signs_in(
+        &t,
+        &net,
+        t.env().with_agent(default_agent.socket()),
+        "each host with its own agent",
+    )
+    .await;
+}

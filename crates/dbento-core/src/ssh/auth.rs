@@ -1,9 +1,10 @@
 //! Signing in to the SSH server once its host key is trusted.
 
-use super::SshEnv;
+use super::agent_target::{Dial, agent_target, dial_plan};
 use super::kbd::{KbdMode, Round, Unanswered, answer_round, kbd_mode};
 use super::link::{Budget, unix_now};
 use super::prompt::SshPrompter;
+use super::{IdentityAgent, SshEnv};
 use crate::numtext::civil;
 use crate::secrets::Secret;
 use crate::session::ConnectError;
@@ -30,6 +31,8 @@ pub(crate) struct Login<'a> {
     pub port: u16,
     pub alias: &'a str,
     pub identity_files: &'a [PathBuf],
+    /// The agent this host's IdentityAgent names, or none, or the environment's default.
+    pub identity_agent: &'a IdentityAgent,
     pub auth: Option<SshAuth>,
     pub password: Option<&'a Secret>,
     /// The login a stored password is pinned to when it is withheld from this one.
@@ -141,8 +144,18 @@ impl<'h, H: Handler> Tries<'h, H> {
     /// spend the server's tries on strangers. Each certificate gets its own step; plain keys
     /// share one count.
     async fn agent(&mut self, login: &Login<'_>, env: &SshEnv) -> bool {
-        let Some(mut agent) = connect_agent(env).await else {
-            self.steps.push("agent: none reachable".to_owned());
+        // The host's IdentityAgent alone decides which agent is asked; a named one that does
+        // not answer ends the phase rather than falling back to the default agent.
+        let target = agent_target(login.identity_agent, env.agent(), &|n| env.var(n));
+        let plan = match dial_plan(&target, cfg!(windows)) {
+            Ok(plan) => plan,
+            Err(step) => {
+                self.steps.push(step);
+                return false;
+            }
+        };
+        let Some(mut agent) = connect_agent(&plan.dials).await else {
+            self.steps.push(plan.unreachable);
             return false;
         };
         let ids = match agent.request_identities().await {
@@ -776,35 +789,36 @@ fn open_key(path: &Path, phrases: &[Option<&str>]) -> Result<PrivateKey, russh::
     Err(last)
 }
 
-/// The ssh-agent: the configured socket on Unix, OpenSSH's pipe then Pageant on Windows.
-async fn connect_agent(env: &SshEnv) -> Option<Agent> {
-    #[cfg(unix)]
-    {
-        let socket = env.agent()?;
-        AgentClient::connect_uds(socket)
-            .await
-            .ok()
-            .map(AgentClient::dynamic)
-    }
-    #[cfg(windows)]
-    {
-        let pipe = env.agent().map_or_else(
-            || r"\\.\pipe\openssh-ssh-agent".into(),
-            |p| p.as_os_str().to_owned(),
-        );
-        if let Ok(pipe) = AgentClient::connect_named_pipe(pipe).await {
-            return Some(pipe.dynamic());
+/// The first of `dials` that answers, in order. Unix reaches agents only over sockets and
+/// Windows only over named pipes and Pageant, so the other platform's dials are skipped.
+async fn connect_agent(dials: &[Dial]) -> Option<Agent> {
+    for dial in dials {
+        match dial {
+            #[cfg(unix)]
+            Dial::Uds(socket) => {
+                if let Ok(agent) = AgentClient::connect_uds(socket).await {
+                    return Some(agent.dynamic());
+                }
+            }
+            #[cfg(windows)]
+            Dial::Pipe(pipe) => {
+                if let Ok(agent) = AgentClient::connect_named_pipe(pipe).await {
+                    return Some(agent.dynamic());
+                }
+            }
+            #[cfg(windows)]
+            Dial::Pageant => {
+                if let Ok(agent) = AgentClient::connect_pageant().await {
+                    return Some(agent.dynamic());
+                }
+            }
+            #[cfg(not(unix))]
+            Dial::Uds(_) => {}
+            #[cfg(not(windows))]
+            Dial::Pipe(_) | Dial::Pageant => {}
         }
-        AgentClient::connect_pageant()
-            .await
-            .ok()
-            .map(AgentClient::dynamic)
     }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = env;
-        None
-    }
+    None
 }
 
 /// An identity file's public key: `<path>.pub`, else the private key's own when it opens

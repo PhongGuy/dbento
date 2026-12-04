@@ -97,7 +97,6 @@ impl SshEnv {
 
     /// A variable as this environment sees it: the process's for `from_env`, else only
     /// `with_var` values.
-    #[allow(dead_code)] // wired into sign-in next
     pub(crate) fn var(&self, name: &str) -> Option<OsString> {
         match &self.vars {
             EnvVars::Process => std::env::var_os(name),
@@ -258,6 +257,7 @@ impl SshLink {
             port: resolved.port,
             alias: &resolved.alias,
             identity_files: &resolved.identity_files,
+            identity_agent: &resolved.identity_agent,
             auth: resolved.auth,
             password: secrets.password_for(resolved),
             withheld: secrets.withheld_from(resolved),
@@ -423,6 +423,7 @@ fn hop_view<'a>(
         port: hop.port,
         alias: &hop.alias,
         identity_files: &hop.identity_files,
+        identity_agent: &hop.identity_agent,
         auth: None,
         password,
         withheld: None,
