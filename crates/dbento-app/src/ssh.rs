@@ -120,7 +120,7 @@ pub fn ssh_secrets(
     let Some(env) = ctx.env.as_ref() else {
         return Err(NO_HOME.to_owned());
     };
-    ssh_secrets_for(ws, conn, env, store, lookup).map_err(|e| e.to_string())
+    ssh_secrets_for(ws, conn, env, store, lookup, &*ctx.env_targets).map_err(|e| e.to_string())
 }
 
 /// The prompt an SshHostKeyUnknown carries, for `with_trust`.

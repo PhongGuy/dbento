@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use crate::proxy_support::PROXY_PW;
 use crate::ssh_support::{Tunnel, password, scalar};
 use dbento_core::{
-    ConnectError, HostKeyStatus, MemoryStore, Secret, SecretStore, Session, SessionOptions,
-    SshSecrets, Workspace, connect, probe_host_key, proxy_secret_for,
+    ConnectError, HostKeyStatus, MemoryEnvTargets, MemoryStore, Secret, SecretStore, Session,
+    SessionOptions, SshSecrets, Workspace, connect, probe_host_key, proxy_secret_for,
 };
 use dbento_testkit::{ConnectProxy, SSH_PASSWORD, SSH_USER, SshNet, ssh_net};
 
@@ -66,7 +66,7 @@ fn proxy_secret(t: &Tunnel, stored: bool) -> Option<Secret> {
         store.set(&key, &Secret::new(PROXY_PW)).unwrap();
     }
     let conn = t.ws.connection("pg").unwrap();
-    proxy_secret_for(&t.ws, &conn, &store, &|_| None).unwrap()
+    proxy_secret_for(&t.ws, &conn, &store, &|_| None, &MemoryEnvTargets::new()).unwrap()
 }
 
 /// Opens `pg` with the fixture's SSH password, and the proxy password when `stored`.

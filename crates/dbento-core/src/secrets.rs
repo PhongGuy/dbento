@@ -281,16 +281,20 @@ pub fn proxy_password_env_var(connection: &str) -> String {
 }
 
 /// The proxy password for `conn`: its owner's keychain entry pinned to the proxy login, then
-/// the owner's env variable. `Ok(None)` without a proxy or `proxy.user`, the store untouched.
+/// the owner's env variable, refused (`EnvTargetChanged`) for a proxy `targets` has not seen it
+/// sent to. `Ok(None)` without a proxy or `proxy.user`, the store untouched.
 /// A keychain that is unavailable falls through to the env; any other store error is returned.
 pub fn proxy_secret_for(
     ws: &Workspace,
     conn: &ConnectionConfig,
     store: &dyn SecretStore,
     lookup: &dyn Fn(&str) -> Option<String>,
+    targets: &dyn EnvTargets,
 ) -> Result<Option<Secret>, SecretError> {
     // A child database names no proxy entry of its own, so the key is built from the owner.
-    let Some(login) = conn.proxy().and_then(|p| p.login()) else {
+    let (Some(login), Some(target)) =
+        (conn.proxy().and_then(|p| p.login()), EnvTarget::proxy(conn))
+    else {
         return Ok(None);
     };
     let key = SecretKey::proxy_password(ws.dir(), conn.secret_owner(), login);
@@ -299,7 +303,8 @@ pub fn proxy_secret_for(
         Ok(None) | Err(SecretError::Unavailable { .. }) => {}
         Err(e) => return Err(e),
     }
-    Ok(lookup(&proxy_password_env_var(conn.secret_owner())).map(Secret::new))
+    let variable = proxy_password_env_var(conn.secret_owner());
+    admit_env_value(targets, &variable, conn, &target, lookup(&variable))
 }
 
 /// Moves the stored secret; `Ok(false)` when `from` holds none. Deletes `from` only after
@@ -544,7 +549,8 @@ impl SshSecrets {
 /// The SSH password and key passphrase for a connection with an `ssh` table: each from the
 /// keychain first, then `DBENTO_SSH_PASSWORD_<OWNER>` or `DBENTO_SSH_KEY_PASSPHRASE_<OWNER>`.
 ///
-/// The password's entry is pinned to `resolved.login()`, so a repointed host misses it. Each
+/// The password's entry is pinned to `resolved.login()`, so a repointed host misses it, and
+/// its env value goes only to a server `targets` has seen it sent to. Each
 /// jump host's password and passphrase come from the keychain only, under its own login. A
 /// connection without `ssh` resolves to nothing without touching the store. Only an absent or
 /// `Unavailable` keychain falls through to the environment; a failing one is an error.
@@ -554,14 +560,21 @@ pub fn resolve_ssh_secrets(
     resolved: &ResolvedSsh,
     store: &dyn SecretStore,
     env: &dyn Fn(&str) -> Option<String>,
+    targets: &dyn EnvTargets,
 ) -> Result<SshSecrets, SecretError> {
     if conn.ssh().is_none() {
         return Ok(SshSecrets::default());
     }
     let owner = conn.secret_owner();
-    let slot = |key: SecretKey, variable: String| match store.get(&key) {
+    // Each slot reads the keychain, then the environment. The password's value only goes to
+    // the SSH server it was first sent to; the passphrase unlocks a local key, so has no pin.
+    let server = EnvTarget::ssh(resolved);
+    let slot = |key: SecretKey, variable: String, pin: Option<&EnvTarget>| match store.get(&key) {
         Ok(Some(secret)) => Ok(Some(secret)),
-        Ok(None) | Err(SecretError::Unavailable { .. }) => Ok(env(&variable).map(Secret::new)),
+        Ok(None) | Err(SecretError::Unavailable { .. }) => match pin {
+            Some(target) => admit_env_value(targets, &variable, conn, target, env(&variable)),
+            None => Ok(env(&variable).map(Secret::new)),
+        },
         Err(e) => Err(e),
     };
     let login = resolved.login();
@@ -569,10 +582,12 @@ pub fn resolve_ssh_secrets(
         password: slot(
             SecretKey::ssh_password_for(ws, conn, &login),
             ssh_password_env_var(owner),
+            Some(&server),
         )?,
         key_passphrase: slot(
             SecretKey::ssh_key_passphrase_for(ws, conn),
             ssh_key_passphrase_env_var(owner),
+            None,
         )?,
         pinned_login: Some(login),
         hops: HashMap::new(),

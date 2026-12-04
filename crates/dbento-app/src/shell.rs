@@ -5685,11 +5685,12 @@ impl Shell {
             } else {
                 let (plan, name) = (Arc::clone(&plan), name.clone());
                 let (store, env, renamed) = (Arc::clone(&store), Arc::clone(&env), renamed.clone());
+                let targets = Arc::clone(&ssh.env_targets);
                 tokio::task::spawn_blocking(move || {
                     let ws = plan.workspace();
                     let conn = ws.connection(&name).ok_or_else(|| missing(&name))?;
-                    let found =
-                        proxy_secret_for(ws, &conn, &*store, &*env).map_err(|e| e.to_string())?;
+                    let found = proxy_secret_for(ws, &conn, &*store, &*env, &*targets)
+                        .map_err(|e| e.to_string())?;
                     let login = conn.proxy().and_then(|p| p.login());
                     match (found, renamed, login) {
                         (None, Some(old), Some(login)) => {

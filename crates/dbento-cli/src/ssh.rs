@@ -72,12 +72,13 @@ pub(crate) async fn trust(
     // a direct one signs in nowhere. Either way a proxy with a user needs its password.
     let store = crate::secret::store();
     let env_var = |v: &str| std::env::var(v).ok();
+    let targets = crate::secret::env_targets();
     let secrets = if ssh.jumps.is_empty() {
         SshSecrets::default()
     } else {
-        resolve_ssh_secrets(ws, &conn, &ssh, &store, &env_var)?
+        resolve_ssh_secrets(ws, &conn, &ssh, &store, &env_var, &targets)?
     }
-    .with_proxy_password(proxy_secret_for(ws, &conn, &store, &env_var)?);
+    .with_proxy_password(proxy_secret_for(ws, &conn, &store, &env_var, &targets)?);
     let interrupt =
         Interrupt::install().map_err(|e| anyhow::Error::new(e).context("cannot handle Ctrl-C"))?;
     let mut given = fingerprint;

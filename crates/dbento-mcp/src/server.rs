@@ -340,10 +340,12 @@ impl DbentoServer {
                 };
                 let key_passphrase = resolve_key_passphrase(&ws, &conn, &*store, &*env);
                 let ssh_secrets = match &ssh_env_for_secrets {
-                    Some(ssh_env) => ssh_secrets_for(&ws, &conn, ssh_env, &*store, &*env),
+                    Some(ssh_env) => {
+                        ssh_secrets_for(&ws, &conn, ssh_env, &*store, &*env, &*targets)
+                    }
                     None => Ok(SshSecrets::default()),
                 };
-                let proxy_secret = proxy_secret_for(&ws, &conn, &*store, &*env);
+                let proxy_secret = proxy_secret_for(&ws, &conn, &*store, &*env, &*targets);
                 secret
                     .and_then(|s| Ok((s, key_passphrase?, ssh_secrets?, proxy_secret?, hint)))
                     .map_err(|e| ToolError::from_secret(&e))

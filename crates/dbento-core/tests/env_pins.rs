@@ -1,7 +1,8 @@
 //! Environment secrets pinned to the target they were first sent to.
 use dbento_core::{
     EnvTargets, MemoryEnvTargets, MemoryStore, Secret, SecretError, SecretKey, SecretStore,
-    TargetDigest, Workspace, resolve_secret,
+    SshHome, TargetDigest, Workspace, proxy_secret_for, resolve_secret, resolve_ssh,
+    resolve_ssh_secrets,
 };
 use std::path::{Path, PathBuf};
 
@@ -142,5 +143,85 @@ fn a_derived_child_shares_its_parents_target() {
         rec.trusted("DBENTO_SECRET_PG").unwrap().len(),
         1,
         "one target for parent and child"
+    );
+}
+
+fn moved(host: &str) -> Workspace {
+    let text = format!(
+        "dbento = 1\n[connections.tun]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\nsecret = \"none\"\n[connections.tun.ssh]\nhost = \"{host}\"\nuser = \"ops\"\n[connections.px]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\nsecret = \"none\"\n[connections.px.proxy]\ntype = \"http\"\nhost = \"{host}\"\nport = 3128\nuser = \"alice\"\n"
+    );
+    Workspace::from_text(PathBuf::from("/w"), Path::new("/w/dbento.toml"), &text).unwrap()
+}
+
+fn tunnel_env(v: &str) -> Option<String> {
+    match v {
+        "DBENTO_SSH_PASSWORD_TUN" => Some("ssh-Secret-5".to_owned()),
+        "DBENTO_SSH_KEY_PASSPHRASE_TUN" => Some("pass".to_owned()),
+        "DBENTO_PROXY_PASSWORD_PX" => Some("px-Secret-6".to_owned()),
+        _ => None,
+    }
+}
+
+fn passphrase_only(v: &str) -> Option<String> {
+    (v == "DBENTO_SSH_KEY_PASSPHRASE_TUN").then(|| "pass".to_owned())
+}
+
+#[test]
+fn a_repointed_ssh_server_is_refused_and_the_passphrase_is_never_pinned() {
+    let home = tempfile::tempdir().unwrap();
+    let h = SshHome::new(home.path(), "tester");
+    let rec = MemoryEnvTargets::new();
+    let a = moved("jump-a");
+    let conn = a.declared("tun").unwrap();
+    let r = resolve_ssh(conn, Path::new("/w"), &h).unwrap();
+    let s = resolve_ssh_secrets(&a, conn, &r, &MemoryStore::new(), &tunnel_env, &rec).unwrap();
+    assert_eq!(
+        s.password.as_ref().map(Secret::expose),
+        Some("ssh-Secret-5")
+    );
+    assert!(
+        rec.trusted("DBENTO_SSH_KEY_PASSPHRASE_TUN")
+            .unwrap()
+            .is_empty()
+    );
+    let b = moved("jump-b");
+    let conn = b.declared("tun").unwrap();
+    let r = resolve_ssh(conn, Path::new("/w"), &h).unwrap();
+    let e = resolve_ssh_secrets(&b, conn, &r, &MemoryStore::new(), &tunnel_env, &rec).unwrap_err();
+    assert!(
+        matches!(&e, SecretError::EnvTargetChanged { variable, target, .. }
+            if variable == "DBENTO_SSH_PASSWORD_TUN" && target.contains("ops@jump-b:22")),
+        "{e:?}"
+    );
+    assert!(!format!("{e} {e:?}").contains("ssh-Secret-5"));
+    let s = resolve_ssh_secrets(&b, conn, &r, &MemoryStore::new(), &passphrase_only, &rec).unwrap();
+    assert_eq!(s.key_passphrase.as_ref().map(Secret::expose), Some("pass"));
+}
+
+#[test]
+fn a_repointed_proxy_is_refused() {
+    let rec = MemoryEnvTargets::new();
+    let a = moved("proxy-a");
+    let got = proxy_secret_for(
+        &a,
+        a.declared("px").unwrap(),
+        &MemoryStore::new(),
+        &tunnel_env,
+        &rec,
+    )
+    .unwrap();
+    assert_eq!(got.as_ref().map(Secret::expose), Some("px-Secret-6"));
+    let b = moved("proxy-b");
+    let e = proxy_secret_for(
+        &b,
+        b.declared("px").unwrap(),
+        &MemoryStore::new(),
+        &tunnel_env,
+        &rec,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&e, SecretError::EnvTargetChanged { variable, .. } if variable == "DBENTO_PROXY_PASSWORD_PX"),
+        "{e:?}"
     );
 }

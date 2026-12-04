@@ -3,8 +3,8 @@
 #![allow(dead_code)]
 
 use dbento_core::{
-    ConnectError, MemoryStore, Secret, SecretStore, Session, SessionOptions, Workspace, connect,
-    proxy_secret_for,
+    ConnectError, MemoryEnvTargets, MemoryStore, Secret, SecretStore, Session, SessionOptions,
+    Workspace, connect, proxy_secret_for,
 };
 use std::net::IpAddr;
 
@@ -57,7 +57,8 @@ pub async fn proxied(
         store.set(&key, &Secret::new(PROXY_PW)).unwrap();
     }
     let mut opts = SessionOptions::default();
-    opts.proxy_secret = proxy_secret_for(&ws, &conn, &store, &|_| None).unwrap();
+    opts.proxy_secret =
+        proxy_secret_for(&ws, &conn, &store, &|_| None, &MemoryEnvTargets::new()).unwrap();
     let session = connect(&ws, &conn, secret, opts).await;
     (dir, session)
 }
