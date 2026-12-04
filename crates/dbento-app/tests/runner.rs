@@ -1029,3 +1029,59 @@ async fn mysql_read_only_refuses_without_asking_and_a_timeout_stops_the_statemen
         assert!(started.elapsed() < Duration::from_secs(3), "{flavor}");
     }
 }
+
+fn refusing_spec(toml: &str, connection: &str, variable: &'static str) -> RunnerSpec {
+    let dir = tempfile::tempdir().unwrap().keep();
+    std::fs::write(dir.join("dbento.toml"), toml).unwrap();
+    let seen = dbento_core::MemoryEnvTargets::new();
+    dbento_core::EnvTargets::add(&seen, variable, &dbento_core::TargetDigest::of("elsewhere"))
+        .unwrap();
+    let mut ssh = dbento_app::ssh::SshContext::none();
+    ssh.env_targets = Arc::new(seen);
+    RunnerSpec {
+        workspace: Arc::new(Workspace::open(&dir).unwrap()),
+        connection: connection.into(),
+        store: Arc::new(MemoryStore::new()),
+        env: Arc::new(move |v| (v == variable).then(|| "env-Secret-3".to_owned())),
+        ssh,
+    }
+}
+
+async fn refusal(spec: RunnerSpec) -> (String, String) {
+    let r = spawn_on(&here(), spec);
+    let ev = r.events();
+    r.send(run(1, "SELECT 1"));
+    let Event::ConnectFailed { message, fix } = next(&ev).await else {
+        panic!("not refused")
+    };
+    assert!(!message.contains("env-Secret-3"), "{message}");
+    (message, fix.expect("a fix"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_env_database_secret_sent_elsewhere_is_refused_with_the_keychain_fix() {
+    let toml = "dbento = 1\n[connections.e]\nengine = \"postgres\"\nhost = \"127.0.0.1\"\nport = 1\ndatabase = \"d\"\nuser = \"u\"\nsecret = { env = \"DBENTO_SECRET_E\" }\n";
+    let (message, fix) = refusal(refusing_spec(toml, "e", "DBENTO_SECRET_E")).await;
+    assert!(
+        message.contains("refusing to send DBENTO_SECRET_E"),
+        "{message}"
+    );
+    assert!(
+        fix.contains("Keychain") && fix.contains("dbento secret pin e"),
+        "{fix}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_env_proxy_password_sent_elsewhere_is_refused_with_the_form_fix() {
+    let toml = "dbento = 1\n[connections.p]\nengine = \"postgres\"\nhost = \"127.0.0.1\"\nport = 1\ndatabase = \"d\"\nuser = \"u\"\nsecret = \"none\"\n[connections.p.proxy]\ntype = \"http\"\nhost = \"127.0.0.1\"\nport = 1\nuser = \"alice\"\n";
+    let (message, fix) = refusal(refusing_spec(toml, "p", "DBENTO_PROXY_PASSWORD_P")).await;
+    assert!(
+        message.contains("refusing to send DBENTO_PROXY_PASSWORD_P"),
+        "{message}"
+    );
+    assert!(
+        fix.contains("connection form") && fix.contains("dbento secret pin p"),
+        "{fix}"
+    );
+}
