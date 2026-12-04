@@ -9,7 +9,7 @@ use super::{
 };
 use crate::paths::StatePaths;
 use crate::pool::Reusable;
-use crate::proxy_route::ProxyRoute;
+use crate::proxy_route::{PROXY_CONNECT_TIMEOUT, ProxyRoute};
 use crate::secrets::SshSecrets;
 use crate::session::ConnectError;
 use crate::workspace::{ConnectionConfig, Workspace};
@@ -209,8 +209,10 @@ impl SshLink {
         secrets: &SshSecrets,
         prompter: Option<&SshPrompter>,
     ) -> Result<SshLink, ConnectError> {
-        let (mut link, via) = SshLink::open_hops(conn, resolved, env, secrets, prompter).await?;
-        let end = Endpoint::target(resolved, &via);
+        let route = first_route(conn, secrets);
+        let (mut link, via) =
+            SshLink::open_hops(conn, resolved, env, secrets, prompter, route.as_ref()).await?;
+        let end = Endpoint::target(resolved, &via, route.as_ref());
         let budget = Budget::default();
         let login = auth::Login {
             user: &resolved.user,
@@ -239,14 +241,25 @@ impl SshLink {
     }
 
     /// Signs in to every jump host of `resolved` in turn, leaving the target undialled, and
-    /// returns the link with the logins of those hops, outermost first.
+    /// returns the link with the logins of those hops, outermost first. `route`, the
+    /// connection's proxy, carries the dial to the first server only.
     async fn open_hops(
         conn: &ConnectionConfig,
         resolved: &ResolvedSsh,
         env: &SshEnv,
         secrets: &SshSecrets,
         prompter: Option<&SshPrompter>,
+        route: Option<&ProxyRoute>,
     ) -> Result<(SshLink, Vec<String>), ConnectError> {
+        // Two ways to reach the first server would leave one silently ignored, so refuse both.
+        if conn.proxy().is_some() && route_proxy(resolved).is_some() {
+            let first = resolved.jumps.first().map_or(&resolved.alias, |h| &h.alias);
+            return Err(ConnectError::SshUnsupported {
+                message: format!(
+                    "the connection names a proxy and ~/.ssh/config gives the first SSH server `{first}` a ProxyCommand; use one"
+                ),
+            });
+        }
         // Built up in place, so a failure further in still disconnects the hops already open.
         let mut link = SshLink {
             hops: Vec::new(),
@@ -270,6 +283,8 @@ impl SshLink {
                 proxy_command: hop.proxy_command.as_deref().filter(|_| n == 0),
                 route_proxy: route_proxy(resolved),
                 proxy: OnceLock::new(),
+                route: route.filter(|_| n == 0),
+                routed: OnceLock::new(),
             };
             let budget = Budget::default();
             let mut login = hop_view(hop, secrets, (n + 1, total));
@@ -498,8 +513,10 @@ pub async fn probe_host_key(
     // A key the gate refused comes back as its refusal error, which the probe reports as a
     // status; only a failure unrelated to the key stays an error.
     let probed = async {
-        let (link, via) = SshLink::open_hops(conn, &resolved, env, secrets, None).await?;
-        let end = Endpoint::target(&resolved, &via);
+        let route = first_route(conn, secrets);
+        let (link, via) =
+            SshLink::open_hops(conn, &resolved, env, secrets, None, route.as_ref()).await?;
+        let end = Endpoint::target(&resolved, &via, route.as_ref());
         let prev = link.hops.last().zip(via.last().map(String::as_str));
         // The proxy guard outlives the disconnect, so the command can end on EOF first.
         let (handle, _permit, _guard) = within_budget(
@@ -549,6 +566,10 @@ struct Endpoint<'a> {
     route_proxy: Option<&'a str>,
     /// The running command's report, once the dial has started it.
     proxy: OnceLock<Arc<Report>>,
+    /// The connection's proxy, kept only on the first server dialled.
+    route: Option<&'a ProxyRoute>,
+    /// Set once the proxy has opened the tunnel to this server.
+    routed: OnceLock<()>,
 }
 
 /// The ProxyCommand of the first server `resolved` dials: its first jump host, else itself.
@@ -561,9 +582,19 @@ fn route_proxy(resolved: &ResolvedSsh) -> Option<&str> {
         })
 }
 
+/// The proxy `conn` names, which carries the TCP dial to the first SSH server of its route.
+fn first_route(conn: &ConnectionConfig, secrets: &SshSecrets) -> Option<ProxyRoute> {
+    conn.proxy()
+        .map(|p| ProxyRoute::from_config(p, secrets.proxy_password.clone()))
+}
+
 impl<'a> Endpoint<'a> {
     /// The resolved SSH server itself, reached through `via`.
-    fn target(resolved: &'a ResolvedSsh, via: &'a [String]) -> Endpoint<'a> {
+    fn target(
+        resolved: &'a ResolvedSsh,
+        via: &'a [String],
+        route: Option<&'a ProxyRoute>,
+    ) -> Endpoint<'a> {
         Endpoint {
             host_name: &resolved.host_name,
             port: resolved.port,
@@ -577,6 +608,8 @@ impl<'a> Endpoint<'a> {
                 .filter(|_| resolved.jumps.is_empty()),
             route_proxy: route_proxy(resolved),
             proxy: OnceLock::new(),
+            route: route.filter(|_| resolved.jumps.is_empty()),
+            routed: OnceLock::new(),
         }
     }
 
@@ -594,6 +627,21 @@ impl<'a> Endpoint<'a> {
         ConnectError::SshConnect {
             address: self.address(),
             message,
+        }
+    }
+
+    /// A failure of the proxy at `proxy` to reach this server, named with its place on the route.
+    fn proxy_unreachable(&self, proxy: String, why: &str) -> ConnectError {
+        let place = match self.hop {
+            Some((n, m)) => format!(" (jump host {n} of {m})"),
+            None => String::new(),
+        };
+        ConnectError::ProxyConnect {
+            address: proxy,
+            message: format!(
+                "while dialling the SSH server {}{place}: {why}",
+                self.address()
+            ),
         }
     }
 }
@@ -635,6 +683,10 @@ async fn within_budget<T>(
         tokio::select! {
             done = &mut work => return done,
             () = tokio::time::sleep(left) => {
+                // Until the proxy has opened the tunnel, the silence is the proxy's.
+                if let (Some(route), None) = (end.route, end.routed.get()) {
+                    return Err(end.proxy_unreachable(route.address(), "timed out"));
+                }
                 let secs = end.connect_timeout.as_secs();
                 // A proxy that started but never answered usually said why on its stderr.
                 let tail = end.proxy.get().map(|report| report.tail()).unwrap_or_default();
@@ -770,13 +822,30 @@ async fn key_exchange(
     // A proxied dial holds its guard from the spawn, since russh's session task keeps the
     // stream while a key exchange is pending even after this future is dropped.
     let mut guard = None;
-    let connected = match (prev, end.proxy_command) {
-        (None, Some(command)) => {
+    let connected = match (prev, end.proxy_command, end.route) {
+        (None, Some(command), _) => {
             let (connected, stop) = proxy_exchange(end, command, env, config, checker).await?;
             guard = Some(stop);
             connected
         }
-        (None, None) => {
+        (None, None, Some(route)) => {
+            let limit = PROXY_CONNECT_TIMEOUT.min(end.connect_timeout);
+            let stream = route
+                .connect_within(end.host_name, end.port, limit)
+                .await
+                .map_err(|e| {
+                    // `ProxyAuth` names only the proxy, so it passes through as is.
+                    if let ConnectError::ProxyConnect { address, message } = e {
+                        end.proxy_unreachable(address, &message)
+                    } else {
+                        e
+                    }
+                })?;
+            let _ = end.routed.set(());
+            let _ = stream.set_nodelay(true);
+            client::connect_stream(config, stream, checker).await
+        }
+        (None, None, None) => {
             let stream = tokio::net::TcpStream::connect((end.host_name, end.port))
                 .await
                 .map_err(|e| end.unreachable(e.to_string()))?;
@@ -784,7 +853,7 @@ async fn key_exchange(
             let _ = stream.set_nodelay(true);
             client::connect_stream(config, stream, checker).await
         }
-        (Some((jump, jump_login)), _) => {
+        (Some((jump, jump_login)), _, _) => {
             let channel = jump
                 .channel_open_direct_tcpip(end.host_name, u32::from(end.port), "127.0.0.1", 0)
                 .await
@@ -987,6 +1056,7 @@ pub(super) fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy_route::Protocol;
     use crate::secrets::Secret;
     #[cfg(unix)]
     use crate::ssh::proxy::alive;
@@ -1099,6 +1169,8 @@ mod tests {
             proxy_command: None,
             route_proxy: None,
             proxy: OnceLock::new(),
+            route: None,
+            routed: OnceLock::new(),
         };
         let paused = async {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1161,6 +1233,8 @@ mod tests {
             proxy_command: None,
             route_proxy: None,
             proxy: OnceLock::new(),
+            route: None,
+            routed: OnceLock::new(),
         };
         // A 2 s budget around a question nobody answers: the ask's own cap ends it, not the budget.
         let asked = async {
@@ -1183,6 +1257,8 @@ mod tests {
             proxy_command: Some(cmd),
             route_proxy: Some(cmd),
             proxy: OnceLock::new(),
+            route: None,
+            routed: OnceLock::new(),
         }
     }
 
@@ -1333,5 +1409,245 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    const BASTION: &str = "bastion.invalid";
+
+    /// A workspace whose `c` names an HTTP proxy on 127.0.0.1:`port`. The SSH side comes from
+    /// a hand-built `ResolvedSsh`, so `c` needs no ssh table and loads under every validator.
+    fn proxied_ws(port: u16) -> Workspace {
+        let text = format!(
+            "dbento = 1\n[connections.c]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.c.proxy]\ntype = \"http\"\nhost = \"127.0.0.1\"\nport = {port}\nuser = \"alice\"\n"
+        );
+        Workspace::from_text(PathBuf::from("/w"), Path::new("/w/dbento.toml"), &text).unwrap()
+    }
+
+    /// `BASTION`:22 as resolved, behind `jumps`, dialled through `command` when it is first.
+    fn bastion(jumps: Vec<SshHop>, command: Option<&str>) -> ResolvedSsh {
+        ResolvedSsh {
+            alias: BASTION.to_owned(),
+            host_name: BASTION.to_owned(),
+            port: 22,
+            user: "ops".to_owned(),
+            identity_files: Vec::new(),
+            auth: None,
+            keepalive: false,
+            connect_timeout: Duration::from_secs(5),
+            jumps,
+            proxy_command: command.map(str::to_owned),
+        }
+    }
+
+    fn jump(alias: &str, command: Option<&str>) -> SshHop {
+        let mut hop = SshHop::new(
+            alias,
+            alias,
+            22,
+            "ops",
+            Vec::new(),
+            Duration::from_secs(5),
+            false,
+        );
+        hop.proxy_command = command.map(str::to_owned);
+        hop
+    }
+
+    fn plain_env(dir: &Path) -> SshEnv {
+        SshEnv::new(SshHome::new(dir, "tester"), dir.join("dbento_known_hosts"))
+    }
+
+    fn closed_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    /// A listener that answers each request once with `reply` (never, for `None`) and keeps
+    /// every socket open.
+    async fn answering(reply: Option<&'static [u8]>) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut s, _)) = listener.accept().await {
+                if let Some(reply) = reply {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(reply).await;
+                }
+                held.push(s);
+            }
+        });
+        port
+    }
+
+    fn failed(got: Result<SshLink, ConnectError>) -> ConnectError {
+        match got {
+            Ok(_) => panic!("the link opened"),
+            Err(e) => e,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_proxy_beside_a_first_hop_proxycommand_is_refused_before_any_dial() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let command = format!("sh -c 'touch {}'", marker.display());
+        let ws = proxied_ws(closed_port());
+        let conn = ws.declared("c").unwrap();
+        let env = plain_env(dir.path());
+        for (resolved, first) in [
+            (bastion(Vec::new(), Some(&command)), BASTION),
+            (bastion(vec![jump("hop", Some(&command))], None), "hop"),
+        ] {
+            let got = SshLink::open(conn, &resolved, &env, &SshSecrets::default(), None).await;
+            let e = failed(got);
+            let ConnectError::SshUnsupported { message } = &e else {
+                panic!("{first}: {e:?}")
+            };
+            assert_eq!(
+                *message,
+                format!(
+                    "the connection names a proxy and ~/.ssh/config gives the first SSH server `{first}` a ProxyCommand; use one"
+                )
+            );
+        }
+        assert!(!marker.exists(), "the ProxyCommand never ran");
+    }
+
+    #[tokio::test]
+    async fn the_first_ssh_server_is_dialled_through_the_proxy_never_directly() {
+        let dir = tempfile::tempdir().unwrap();
+        let dead = closed_port();
+        let ws = proxied_ws(dead);
+        let conn = ws.declared("c").unwrap();
+        let env = plain_env(dir.path());
+        for (resolved, place) in [
+            (bastion(Vec::new(), None), format!("{BASTION}:22")),
+            (
+                bastion(vec![jump("jump.invalid", None)], None),
+                "jump.invalid:22 (jump host 1 of 1)".to_owned(),
+            ),
+        ] {
+            let got = SshLink::open(conn, &resolved, &env, &SshSecrets::default(), None).await;
+            let e = failed(got);
+            let ConnectError::ProxyConnect { address, message } = &e else {
+                panic!("{place}: {e:?}")
+            };
+            assert_eq!(*address, format!("127.0.0.1:{dead}"));
+            assert!(
+                message.starts_with(&format!("while dialling the SSH server {place}: ")),
+                "{message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_proxy_that_wants_a_login_we_lack_is_proxy_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = answering(Some(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")).await;
+        let ws = proxied_ws(port);
+        let conn = ws.declared("c").unwrap();
+        let env = plain_env(dir.path());
+        let got = SshLink::open(
+            conn,
+            &bastion(Vec::new(), None),
+            &env,
+            &SshSecrets::default(),
+            None,
+        )
+        .await;
+        let e = failed(got);
+        let ConnectError::ProxyAuth { address } = &e else {
+            panic!("{e:?}")
+        };
+        assert_eq!(*address, format!("127.0.0.1:{port}"));
+    }
+
+    #[tokio::test]
+    async fn a_stalled_proxy_is_a_proxy_timeout_within_the_ssh_connect_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = answering(None).await;
+        let ws = proxied_ws(port);
+        let conn = ws.declared("c").unwrap();
+        let mut resolved = bastion(Vec::new(), None);
+        resolved.connect_timeout = Duration::from_secs(1);
+        let started = std::time::Instant::now();
+        let got = SshLink::open(
+            conn,
+            &resolved,
+            &plain_env(dir.path()),
+            &SshSecrets::default(),
+            None,
+        )
+        .await;
+        let e = failed(got);
+        let ConnectError::ProxyConnect { message, .. } = &e else {
+            panic!("{e:?}")
+        };
+        assert_eq!(
+            *message,
+            format!("while dialling the SSH server {BASTION}:22: timed out")
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_budget_running_out_before_the_proxy_answered_is_a_proxy_timeout() {
+        let route = ProxyRoute::new(Protocol::Http, "127.0.0.1", 3128, None, None);
+        let end = Endpoint {
+            host_name: BASTION,
+            port: 22,
+            keepalive: false,
+            connect_timeout: Duration::from_secs(2),
+            via: &[],
+            hop: Some((1, 2)),
+            proxy_command: None,
+            route_proxy: None,
+            proxy: OnceLock::new(),
+            route: Some(&route),
+            routed: OnceLock::new(),
+        };
+        let stuck = std::future::pending::<Result<(), ConnectError>>();
+        match within_budget(&end, &Budget::default(), stuck).await {
+            Err(ConnectError::ProxyConnect { address, message }) => {
+                assert_eq!(address, "127.0.0.1:3128");
+                assert_eq!(
+                    message,
+                    format!(
+                        "while dialling the SSH server {BASTION}:22 (jump host 1 of 2): timed out"
+                    )
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        let _ = end.routed.set(());
+        let stuck = std::future::pending::<Result<(), ConnectError>>();
+        match within_budget(&end, &Budget::default(), stuck).await {
+            Err(ConnectError::SshConnect { message, .. }) => {
+                assert!(message.contains("no answer within 2 s"), "{message}");
+            }
+            other => panic!("past the proxy it is the SSH server's silence: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn only_the_first_server_dialled_carries_the_route() {
+        let route = ProxyRoute::new(Protocol::Http, "127.0.0.1", 3128, None, None);
+        let direct = bastion(Vec::new(), None);
+        assert!(Endpoint::target(&direct, &[], Some(&route)).route.is_some());
+        let chained = bastion(vec![jump("hop", None)], None);
+        let via = vec!["ops@hop:22".to_owned()];
+        assert!(
+            Endpoint::target(&chained, &via, Some(&route))
+                .route
+                .is_none()
+        );
     }
 }
