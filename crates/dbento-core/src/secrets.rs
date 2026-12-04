@@ -4,6 +4,7 @@ use crate::ssh::ResolvedSsh;
 use crate::workspace::{ConnectionConfig, Engine, SecretSource, Workspace, is_env_secret_name};
 use std::collections::HashMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -71,6 +72,38 @@ pub enum SecretError {
         connection: String,
         /// The variable to use instead, named after the secret's owner.
         suggested: String,
+    },
+    /// An environment secret would go to a target it was never sent to on this machine.
+    #[error(
+        "refusing to send {variable} to the server '{connection}' now points at ({target}): on this machine it was only sent to other servers"
+    )]
+    EnvTargetChanged {
+        /// The environment variable holding the secret.
+        variable: String,
+        /// The connection that would send it.
+        connection: String,
+        /// The connection the secret belongs to, which `dbento secret pin` names.
+        owner: String,
+        /// The new target, readable.
+        target: String,
+    },
+    /// The record of where environment secrets were sent cannot be read.
+    #[error("cannot read {}: {message}", path.display())]
+    EnvTargetsUnreadable {
+        /// The record file.
+        path: PathBuf,
+        /// What went wrong.
+        message: String,
+    },
+    /// The record of where environment secrets were sent cannot be written.
+    #[error(
+        "cannot record which server {variable} is sent to: {message}; set DBENTO_STATE_DIR to a writable folder"
+    )]
+    EnvTargetsUnwritable {
+        /// The environment variable whose target was being recorded.
+        variable: String,
+        /// What went wrong.
+        message: String,
     },
 }
 
@@ -372,7 +405,10 @@ pub fn secret_hint_for(
         | Err(
             SecretError::Missing { .. }
             | SecretError::Failed { .. }
-            | SecretError::EnvNameRefused { .. },
+            | SecretError::EnvNameRefused { .. }
+            | SecretError::EnvTargetChanged { .. }
+            | SecretError::EnvTargetsUnreadable { .. }
+            | SecretError::EnvTargetsUnwritable { .. },
         ) => None,
     };
     let legacy = unavailable.is_none()

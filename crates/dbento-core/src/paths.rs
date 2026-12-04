@@ -29,12 +29,14 @@ pub struct StatePaths {
     pub team_conflicts: PathBuf,
     /// The SSH host keys Dbento has been told to trust, in OpenSSH known_hosts format.
     pub ssh_known_hosts: PathBuf,
+    /// Which target each pinned environment secret has been sent to, one `<VARIABLE> <hex32>` per line.
+    pub env_secret_targets: PathBuf,
 }
 
 impl StatePaths {
     /// The platform locations: state, settings, keymap and team under the config dir,
-    /// history, drafts, approvals, team conflicts and SSH known hosts under the data dir,
-    /// each in a `dbento` folder. `None` without a home directory.
+    /// history, drafts, approvals, team conflicts, SSH known hosts and environment secret
+    /// targets under the data dir, each in a `dbento` folder. `None` without a home directory.
     pub fn platform() -> Option<StatePaths> {
         let config = dirs::config_dir()?.join("dbento");
         let data = dirs::data_dir()?.join("dbento");
@@ -48,6 +50,7 @@ impl StatePaths {
             team: config.join("team.json"),
             team_conflicts: data.join("team-conflicts"),
             ssh_known_hosts: data.join("ssh_known_hosts"),
+            env_secret_targets: data.join("env_secret_targets"),
         })
     }
 
@@ -63,6 +66,7 @@ impl StatePaths {
             team: dir.join("team.json"),
             team_conflicts: dir.join("team-conflicts"),
             ssh_known_hosts: dir.join("ssh_known_hosts"),
+            env_secret_targets: dir.join("env_secret_targets"),
         }
     }
 

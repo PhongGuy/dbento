@@ -60,6 +60,10 @@ pub use history::{
     HistoryFilter, HistoryOutcome, HistorySource,
 };
 
+mod env_targets;
+pub use env_targets::{
+    EnvTarget, EnvTargets, FileEnvTargets, MemoryEnvTargets, TargetDigest, pin_env_target,
+};
 pub mod paths;
 pub use paths::StatePaths;
 

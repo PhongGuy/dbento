@@ -628,7 +628,7 @@ fn read_or_empty(path: &Path) -> std::io::Result<String> {
 
 /// Replaces `path` with `text` through a temporary file in the same folder and a rename,
 /// so a reader never sees half a file. The temporary file is created owner-only (0600).
-fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())

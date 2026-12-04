@@ -7,6 +7,7 @@ mod auth;
 mod jump;
 mod kbd;
 mod known_hosts;
+pub(crate) use known_hosts::replace_file;
 mod link;
 mod openssh;
 mod prompt;
