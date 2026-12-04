@@ -2421,58 +2421,59 @@ impl ConnectionConfig {
             }
             config.ssh = Some(ssh_config(ssh).map_err(invalid)?);
         }
-        // After the tunnel, so engine and ssh messages win; the proxy dials a TCP server by name.
+        // After the tunnel, so engine and ssh messages win. The proxy dials a TCP server by name;
+        // beside ssh that server is the first SSH hop, so the socket and http checks are ssh's own.
         if let Some(proxy) = raw.proxy {
-            if config.ssh.is_some() {
-                return Err(invalid(
-                    "`proxy` and `ssh` cannot both be set; a connection takes one route".to_owned(),
-                ));
-            }
             if !proxy_engine(engine) {
                 return Err(invalid(format!(
                     "`proxy` is not valid for {}",
                     engine.name()
                 )));
             }
-            match engine {
-                Engine::Postgres if config.host.as_deref().is_some_and(|h| h.starts_with('/')) => {
-                    return Err(invalid(
-                        "a postgres socket cannot be reached through a proxy".to_owned(),
-                    ));
+            if config.ssh.is_none() {
+                match engine {
+                    Engine::Postgres
+                        if config.host.as_deref().is_some_and(|h| h.starts_with('/')) =>
+                    {
+                        return Err(invalid(
+                            "a postgres socket cannot be reached through a proxy".to_owned(),
+                        ));
+                    }
+                    Engine::Mongodb
+                        if config
+                            .uri
+                            .as_deref()
+                            .is_some_and(crate::mongo_uri::has_socket_host) =>
+                    {
+                        return Err(invalid(
+                            "a mongodb socket cannot be reached through a proxy".to_owned(),
+                        ));
+                    }
+                    // Signed requests over plain http would cross the proxy readable, loopback or not.
+                    Engine::Dynamodb
+                        if config.endpoint.as_deref().is_some_and(|e| {
+                            e.trim_start()
+                                .split_once("://")
+                                .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("http"))
+                        }) =>
+                    {
+                        return Err(invalid(
+                            "`endpoint` uses plain http, which cannot go through a proxy"
+                                .to_owned(),
+                        ));
+                    }
+                    Engine::Postgres
+                    | Engine::Mysql
+                    | Engine::Mssql
+                    | Engine::Surrealdb
+                    | Engine::Redis
+                    | Engine::Mongodb
+                    | Engine::Dynamodb
+                    | Engine::S3
+                    | Engine::Sqlite
+                    | Engine::Duckdb
+                    | Engine::Libsql => {}
                 }
-                Engine::Mongodb
-                    if config
-                        .uri
-                        .as_deref()
-                        .is_some_and(crate::mongo_uri::has_socket_host) =>
-                {
-                    return Err(invalid(
-                        "a mongodb socket cannot be reached through a proxy".to_owned(),
-                    ));
-                }
-                // Signed requests over plain http would cross the proxy readable, loopback or not.
-                Engine::Dynamodb
-                    if config.endpoint.as_deref().is_some_and(|e| {
-                        e.trim_start()
-                            .split_once("://")
-                            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("http"))
-                    }) =>
-                {
-                    return Err(invalid(
-                        "`endpoint` uses plain http, which cannot go through a proxy".to_owned(),
-                    ));
-                }
-                Engine::Postgres
-                | Engine::Mysql
-                | Engine::Mssql
-                | Engine::Surrealdb
-                | Engine::Redis
-                | Engine::Mongodb
-                | Engine::Dynamodb
-                | Engine::S3
-                | Engine::Sqlite
-                | Engine::Duckdb
-                | Engine::Libsql => {}
             }
             config.proxy = Some(proxy_config(proxy).map_err(invalid)?);
         }

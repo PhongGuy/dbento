@@ -3,6 +3,7 @@ use crate::edit::ws;
 use dbento_core::{
     Color, ConnectionSpec, Edit, EditError, ProxyKind, ProxySpec, SshSpec, Workspace, plan_edit,
 };
+use std::path::{Path, PathBuf};
 
 const BASE: &str = "dbento = 1\n[connections.a]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\n\n[connections.b]\nengine = \"sqlite\"\npath = \"b.db\"\n";
 const WITH_PROXY: &str = "dbento = 1\n[connections.a]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.a.proxy]\ntype = \"socks5\" # corp\nhost = \"proxy.corp\"\nport = 1080\nuser = \"alice\"\n\n[connections.b]\nengine = \"sqlite\"\npath = \"b.db\"\n";
@@ -102,17 +103,23 @@ fn a_rename_carries_the_proxy_table() {
 }
 
 #[test]
-fn adding_ssh_to_a_proxied_connection_is_refused_and_drops_neither() {
+fn adding_ssh_to_a_proxied_connection_keeps_both_tables() {
     let (_d, w) = ws(WITH_PROXY);
     let mut s = w.connection_spec("a").unwrap();
     s.ssh = Some(SshSpec::new("bastion"));
-    match put(&w, Some("a"), "a", s) {
-        Err(EditError::Invalid { message }) => assert!(
-            message.contains("`proxy` and `ssh` cannot both be set"),
-            "{message}"
-        ),
-        other => panic!("{other:?}"),
-    }
+    let text = put(&w, Some("a"), "a", s).unwrap();
+    assert!(
+        text.contains("[connections.a.proxy]\ntype = \"socks5\" # corp\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("[connections.a.ssh]\nhost = \"bastion\"\n"),
+        "{text}"
+    );
+    let back =
+        Workspace::from_text(PathBuf::from("/w"), Path::new("/w/dbento.toml"), &text).unwrap();
+    let a = back.declared("a").unwrap();
+    assert!(a.ssh().is_some() && a.proxy().is_some());
 }
 
 #[test]

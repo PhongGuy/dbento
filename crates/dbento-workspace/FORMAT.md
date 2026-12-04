@@ -314,19 +314,21 @@ The connection's own host is sent to the proxy unresolved, so its name is resolv
 and TLS still checks the certificate against the database host, not the proxy. The proxy user
 and password are sent to the proxy in clear (SOCKS5 user/password auth, or HTTP Basic), so use a
 proxy you trust on a network you trust. A derived child connection uses its parent's proxy.
-A stored database password is tied to the proxy's type, host and port as well, so one saved
-without a proxy, or for another proxy, is not sent through this one. `HTTPS_PROXY`, `HTTP_PROXY`
-and `ALL_PROXY` are never used; a connection reaches a proxy only through its `proxy` table. A
-DynamoDB connection's credentials are still resolved on this machine, directly.
+Without `ssh`, a stored database password is tied to the proxy's type, host and port as well, so
+one saved without a proxy, or for another proxy, is not sent through this one; beside `ssh` the
+proxy is not part of that tie. `HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY` are never used; a
+connection reaches a proxy only through its `proxy` table. A DynamoDB connection's credentials are
+still resolved on this machine, directly.
 
 Refused with `invalid` when the file is read:
 
-- `proxy` together with `ssh`: a connection takes one route;
 - `proxy` on `s3`, `sqlite`, `duckdb` or `libsql`;
-- `proxy` on a Postgres connection whose `host` is a unix socket directory (starts with `/`);
-- `proxy` on a MongoDB connection whose `uri` names a unix socket host (ending in `.sock`);
-- `proxy` on a DynamoDB connection whose `endpoint` uses plain `http` (any letter case), even to
-  a loopback address;
+- without `ssh`, `proxy` on a Postgres connection whose `host` is a unix socket directory
+  (starts with `/`);
+- without `ssh`, `proxy` on a MongoDB connection whose `uri` names a unix socket host (ending in
+  `.sock`);
+- without `ssh`, `proxy` on a DynamoDB connection whose `endpoint` uses plain `http` (any letter
+  case), even to a loopback address;
 - a `type` other than `"socks5"` or `"http"`;
 - an empty or blank `host`, or a `host` holding whitespace or a control character;
 - a `port` of 0;
@@ -334,6 +336,13 @@ Refused with `invalid` when the file is read:
 
 A missing `type`, `host` or `port`, or any other key in the table, is refused with `parse`, and a
 `password` key is refused as a secret.
+
+### Proxy and SSH together
+
+A connection may hold both `proxy` and `ssh`. The proxy then carries only the TCP link to the
+first SSH server: the first jump host, else the `ssh` host, whose name the proxy resolves. The
+database host is resolved by the SSH server, and the proxy sees only SSH traffic. A `ProxyCommand`
+from `~/.ssh/config` on that first server is refused alongside a proxy.
 
 ## Secrets
 

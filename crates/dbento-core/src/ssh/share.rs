@@ -213,4 +213,34 @@ mod tests {
             "a directory cannot be read as a file"
         );
     }
+
+    #[test]
+    fn the_proxy_in_front_is_part_of_the_key() {
+        let f = fixture();
+        let with = |table: &str| {
+            std::fs::write(f.ws.dir().join("dbento.toml"), format!("{TOML}{table}")).unwrap();
+            let ws = Workspace::open(f.ws.dir()).unwrap();
+            let conn = ws.connection("a").unwrap();
+            let resolved = resolve_ssh(&conn, ws.dir(), f.env.home()).unwrap();
+            link_key(ws.dir(), &conn, &resolved, &f.env, true).unwrap()
+        };
+        let table = "[connections.a.proxy]\ntype = \"http\"\nhost = \"proxy.corp\"\nport = 3128\nuser = \"alice\"\n";
+        let none = with("");
+        assert_eq!(
+            Some(none.clone()),
+            key(&f, "a", true),
+            "no proxy keys as before"
+        );
+        let http = with(table);
+        assert_ne!(http, none, "a proxy added");
+        assert_eq!(with(table), http, "the same proxy again");
+        for (from, to) in [
+            ("\"http\"", "\"socks5\""),
+            ("proxy.corp", "proxy2.corp"),
+            ("3128", "3129"),
+            ("\"alice\"", "\"bob\""),
+        ] {
+            assert_ne!(with(&table.replace(from, to)), http, "{to}");
+        }
+    }
 }

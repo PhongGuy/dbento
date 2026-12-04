@@ -78,8 +78,9 @@ impl ConnectionConfig {
             ]);
             fields.push(("via", via));
         }
-        // The server's name resolves at the proxy, so a new proxy may lead elsewhere.
-        if let Some(proxy) = self.proxy() {
+        // The server's name resolves at the proxy, so a new proxy may lead elsewhere. Under ssh
+        // the database host resolves at the SSH server, so the proxy cannot redirect it.
+        if let Some(proxy) = self.proxy().filter(|_| self.ssh().is_none()) {
             let proxy = render(&[
                 ("type", json(proxy.kind.name())),
                 ("host", json(normal_host(&proxy.host))),

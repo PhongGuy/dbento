@@ -98,21 +98,28 @@ fn a_changed_login_asks_for_the_password_again(cx: &mut TestAppContext) {
 const PX: &str = "[connections.px]\nengine = \"postgres\"\nhost = \"127.0.0.1\"\nport = 9\ndatabase = \"x\"\nuser = \"x\"\n[connections.px.proxy]\ntype = \"http\"\nhost = \"127.0.0.1\"\nport = 9\nuser = \"alice\"\n";
 
 #[gpui_kit::test]
+fn save_writes_a_proxy_beside_ssh(cx: &mut TestAppContext) {
+    let o = launched(cx, "", PX);
+    let file = o.fx.dir.path().join("dbento.toml");
+    support::gear(cx, o.win, "px");
+    wait_real(cx, "the dialog", |cx| present(cx, o.win, "conn-name"));
+    click(cx, o.win, "conn-ssh");
+    fill(cx, &o, Field::SshHost, "bastion");
+    click_id(cx, o.win, "conn-save");
+    wait_real(cx, "both tables", |_| {
+        let text = std::fs::read_to_string(&file).unwrap();
+        text.contains("[connections.px.proxy]")
+            && text.contains("[connections.px.ssh]\nhost = \"bastion\"\n")
+    });
+}
+
+#[gpui_kit::test]
 fn save_shows_the_workspace_rules_own_words(cx: &mut TestAppContext) {
     let o = launched(cx, "", PX);
     let file = o.fx.dir.path().join("dbento.toml");
     let before = std::fs::read_to_string(&file).unwrap();
     support::gear(cx, o.win, "px");
     wait_real(cx, "the dialog", |cx| present(cx, o.win, "conn-name"));
-    click(cx, o.win, "conn-ssh");
-    fill(cx, &o, Field::SshHost, "bastion");
-    click_id(cx, o.win, "conn-save");
-    let says = label_of(cx, o.win, "conn-error").unwrap_or_default();
-    assert!(
-        says.contains("`proxy` and `ssh` cannot both be set"),
-        "{says}"
-    );
-    click(cx, o.win, "conn-ssh");
     radio(cx, o.win, "conn-engine", 1);
     fill(cx, &o, Field::Path, "data/app.db");
     click_id(cx, o.win, "conn-save");
