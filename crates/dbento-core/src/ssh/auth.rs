@@ -131,6 +131,8 @@ struct Tries<'h, H: Handler> {
     offered: HashSet<Vec<u8>>,
     /// The login's CertificateFile certificates that loaded.
     certs: Vec<CertFile>,
+    /// Which phases compared every key they could see against `certs`: the agent, the files.
+    looked: (bool, bool),
 }
 
 /// A CertificateFile certificate that loaded, and whether some key was paired with it.
@@ -153,6 +155,7 @@ impl<'h, H: Handler> Tries<'h, H> {
             rsa_hash: None,
             offered: HashSet::new(),
             certs: Vec::new(),
+            looked: (false, false),
         }
     }
 
@@ -200,15 +203,69 @@ impl<'h, H: Handler> Tries<'h, H> {
             .await
     }
 
-    /// A certificate nothing paired names no key here or in the agent; said once sign-in has
-    /// tried every key.
+    /// A certificate nothing paired gets one step once sign-in has tried every key, naming only
+    /// the places that were actually searched for its key.
     fn unpaired_certs(&mut self) {
+        let tail = unpaired_tail(self.looked);
         for file in self.certs.iter().filter(|f| !f.paired) {
-            self.steps.push(format!(
-                "certificate {}: no private key for it (neither an IdentityFile nor in the agent)",
-                file.shown
-            ));
+            self.steps
+                .push(format!("certificate {}: {tail}", file.shown));
         }
+    }
+
+    /// Offers each unpaired CertificateFile certificate whose key the agent holds plain, before
+    /// the agent's own identities; true on sign-in, and on an agent error `Err` with its step.
+    async fn agent_certs(
+        &mut self,
+        login: &Login<'_>,
+        agent: &mut Agent,
+        ids: &[AgentIdentity],
+    ) -> Result<bool, ()> {
+        for at in 0..self.certs.len() {
+            if self.moved_on() {
+                break;
+            }
+            let held = ids.iter().any(|id| match id {
+                AgentIdentity::PublicKey { key, .. } => {
+                    key.key_data() == self.certs[at].cert.public_key()
+                }
+                AgentIdentity::Certificate { .. } => false,
+            });
+            if self.certs[at].paired || !held {
+                continue;
+            }
+            self.certs[at].paired = true;
+            let (cert, shown) = (self.certs[at].cert.clone(), self.certs[at].shown.clone());
+            if !self.first_sight(&cert) {
+                continue;
+            }
+            let own = cert.public_key();
+            if let Some(why) = cert_unusable(&cert, own, &shown, unix_now(), false) {
+                self.steps.push(format!("certificate {shown}: {why}"));
+                continue;
+            }
+            let hash = self.hash_for(&PublicKey::new(own.clone(), "")).await;
+            let result = self
+                .handle
+                .authenticate_certificate_with(
+                    login.user.to_owned(),
+                    cert,
+                    hash,
+                    &mut PlainKeySigner(agent),
+                )
+                .await;
+            match result {
+                Ok(result) => match self.outcome(result) {
+                    None => return Ok(true),
+                    Some(outcome) => self.steps.push(format!("certificate {shown}: {outcome}")),
+                },
+                Err(e) => {
+                    self.steps.push(format!("certificate {shown}: {e}"));
+                    return Err(());
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Offers the agent's certificates and keys in `agent_order`, so a crowded agent does not
@@ -236,6 +293,7 @@ impl<'h, H: Handler> Tries<'h, H> {
                 return false;
             }
         };
+        self.looked.0 = true;
         if ids.is_empty() {
             self.steps.push("agent: holds no keys".to_owned());
             return false;
@@ -253,6 +311,13 @@ impl<'h, H: Handler> Tries<'h, H> {
             self.steps.push(format!(
                 "agent: {dropped} identities not offered (IdentitiesOnly)"
             ));
+        }
+        // A CertificateFile certificate goes ahead of the agent's own identities, so a crowded
+        // agent cannot spend the server's tries before it.
+        match self.agent_certs(login, &mut agent, &ids).await {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(()) => return false,
         }
         let mut plain = 0;
         for id in agent_order(ids, &listed) {
@@ -320,6 +385,8 @@ impl<'h, H: Handler> Tries<'h, H> {
         }
         let phrases = passphrases(login.hop_passphrase, login.passphrase);
         let stored = phrases.iter().flatten().count();
+        // A key that stays closed may be the one a CertificateFile certifies.
+        let mut all_opened = true;
         for path in login.identity_files {
             if self.moved_on() {
                 break;
@@ -345,6 +412,7 @@ impl<'h, H: Handler> Tries<'h, H> {
             let key = match open_key(path, &phrases) {
                 Ok(key) => key,
                 Err(russh::keys::Error::KeyIsEncrypted) => {
+                    all_opened = false;
                     self.want_passphrase = true;
                     self.steps
                         .push(format!("key {shown}: needs its passphrase"));
@@ -352,6 +420,7 @@ impl<'h, H: Handler> Tries<'h, H> {
                 }
                 // With a passphrase stored, a key that will not open may be holding a stale one.
                 Err(e) if stored > 0 => {
+                    all_opened = false;
                     self.want_passphrase = true;
                     let noun = if stored > 1 {
                         "passphrases"
@@ -363,6 +432,7 @@ impl<'h, H: Handler> Tries<'h, H> {
                     continue;
                 }
                 Err(e) => {
+                    all_opened = false;
                     self.steps.push(format!("key {shown}: unreadable ({e})"));
                     continue;
                 }
@@ -401,6 +471,7 @@ impl<'h, H: Handler> Tries<'h, H> {
                 Err(e) => self.steps.push(format!("key {shown}: {e}")),
             }
         }
+        self.looked.1 = all_opened && !self.moved_on();
         false
     }
 
@@ -784,6 +855,51 @@ fn cert_unusable(
     None
 }
 
+/// The tail of an unpaired CertificateFile's step, given whether the agent and every identity
+/// file were searched for its key.
+fn unpaired_tail(looked: (bool, bool)) -> &'static str {
+    match looked {
+        (true, true) => "no private key for it (neither an IdentityFile nor in the agent)",
+        (true, false) => {
+            "no private key for it in the agent (not every IdentityFile could be searched)"
+        }
+        (false, true) => {
+            "no private key for it among the identity files (the agent could not be searched)"
+        }
+        (false, false) => {
+            "not offered (neither the agent nor every IdentityFile could be searched for its key)"
+        }
+    }
+}
+
+/// Signs a certificate sign-in with the plain key the agent holds, as `ssh` does: an agent
+/// signs only for the exact key blob it was given.
+struct PlainKeySigner<'a>(&'a mut Agent);
+
+impl russh::Signer for PlainKeySigner<'_> {
+    type Error = russh::AgentAuthError;
+
+    fn auth_sign(
+        &mut self,
+        key: &AgentIdentity,
+        hash_alg: Option<HashAlg>,
+        to_sign: Vec<u8>,
+    ) -> impl Future<Output = Result<Vec<u8>, Self::Error>> + Send {
+        let plain = match key {
+            AgentIdentity::Certificate { certificate, .. } => {
+                AgentIdentity::from(PublicKey::new(certificate.public_key().clone(), ""))
+            }
+            AgentIdentity::PublicKey { .. } => key.clone(),
+        };
+        async move {
+            self.0
+                .sign_request(&plain, hash_alg, to_sign)
+                .await
+                .map_err(Into::into)
+        }
+    }
+}
+
 /// `YYYY-MM-DD HH:MM:SS UTC` from Unix seconds; `u64::MAX`, OpenSSH's "no end", is "forever".
 fn utc_text(secs: u64) -> String {
     if secs == u64::MAX {
@@ -1073,6 +1189,28 @@ mod tests {
         b.key_id(id).unwrap();
         b.valid_principal("certified").unwrap();
         b.sign(ca).unwrap()
+    }
+
+    #[test]
+    fn an_unpaired_certificate_names_only_the_places_searched_for_its_key() {
+        let both = unpaired_tail((true, true));
+        assert_eq!(
+            both, "no private key for it (neither an IdentityFile nor in the agent)",
+            "both searched"
+        );
+        assert!(
+            unpaired_tail((true, false)).starts_with("no private key for it in the agent"),
+            "only the agent searched"
+        );
+        assert!(
+            unpaired_tail((false, true))
+                .starts_with("no private key for it among the identity files"),
+            "only the files searched"
+        );
+        assert!(
+            unpaired_tail((false, false)).starts_with("not offered"),
+            "nothing searched"
+        );
     }
 
     #[test]

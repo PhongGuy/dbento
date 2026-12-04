@@ -308,7 +308,7 @@ async fn a_certificate_file_that_is_missing_unsignable_or_rsa_says_why() {
         (
             &stranger,
             &cert,
-            "no private key for it (neither an IdentityFile nor in the agent)",
+            "no private key for it among the identity files (the agent could not be searched)",
         ),
         (&stranger, &gone, "missing"),
         (
@@ -330,4 +330,75 @@ async fn a_certificate_file_that_is_missing_unsignable_or_rsa_says_why() {
         let want = format!("certificate {}: {tail}", file.display());
         assert!(message.contains(&want), "{tail}: {message}");
     }
+}
+
+#[tokio::test]
+async fn a_certificate_file_signs_in_with_its_plain_key_in_the_agent_ahead_of_a_crowd() {
+    let net = ssh_net().await;
+    for name in ["cert_ok", "cert_rsa"] {
+        let dir = tempfile::tempdir().unwrap();
+        let cert = issued(&net, dir.path(), name);
+        let key = net.client_key(name);
+        let (s1, s2, s3) = (
+            net.client_key("stranger1"),
+            net.client_key("stranger2"),
+            net.client_key("stranger3"),
+        );
+        // The agent signs only for the exact plain-key blob, and three strangers offered first
+        // would spend MaxAuthTries 3: success proves the certificate went first, signed plainly.
+        let agent = test_agent(&[
+            AgentItem::Key(&s1),
+            AgentItem::Key(&s2),
+            AgentItem::Key(&s3),
+            AgentItem::Key(&key),
+        ])
+        .await;
+        let t = configured(
+            &net,
+            &login(SSH_CERT_USER, "agent"),
+            &format!("  CertificateFile {}\n", cert.display()),
+        );
+        signs_in(&t, &net, t.env().with_agent(agent.socket()), name).await;
+    }
+}
+
+#[tokio::test]
+async fn identities_only_fences_the_agent_key_a_certificate_file_would_use() {
+    let net = ssh_net().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cert = issued(&net, dir.path(), "cert_ok");
+    let key = net.client_key("cert_ok");
+    let agent = test_agent(&[AgentItem::Key(&key)]).await;
+    let block = format!(
+        "  IdentitiesOnly yes\n  IdentityFile {}\n  CertificateFile {}\n",
+        net.client_key("stranger1").display(),
+        cert.display()
+    );
+    let t = configured(&net, &login(SSH_CERT_USER, "agent"), &block);
+    let message = refused(&t, &net, t.env().with_agent(agent.socket())).await;
+    assert!(
+        message.contains(&format!(
+            "certificate {}: no private key for it",
+            cert.display()
+        )),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn a_certificate_file_no_key_phase_looked_for_says_so() {
+    let net = ssh_net().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cert = issued(&net, dir.path(), "cert_ok");
+    let t = configured(
+        &net,
+        &login(SSH_CERT_USER, "password"),
+        &format!("  CertificateFile {}\n", cert.display()),
+    );
+    let message = refused(&t, &net, t.env()).await;
+    let want = format!(
+        "certificate {}: not offered (neither the agent nor every IdentityFile could be searched for its key)",
+        cert.display()
+    );
+    assert!(message.contains(&want), "{message}");
 }
