@@ -55,3 +55,50 @@ fn a_repointed_connection_is_refused_with_the_pin_fix() {
     }
     assert!(!err.contains(VALUE), "{err}");
 }
+
+#[test]
+fn secret_pin_admits_the_new_target() {
+    let state = tempfile::tempdir().unwrap();
+    let ws = write_tree(&[("dbento.toml", toml("127.0.0.1").as_str())]);
+    run(ws.path(), state.path(), &["query", "pg", "select 1"]);
+    std::fs::write(ws.path().join("dbento.toml"), toml("127.0.0.2")).unwrap();
+    assert!(
+        stderr(&run(ws.path(), state.path(), &["query", "pg", "select 1"]))
+            .contains("refusing to send")
+    );
+
+    let pinned = run(ws.path(), state.path(), &["secret", "pin", "pg", "--yes"]);
+    assert!(pinned.status.success(), "{}", stderr(&pinned));
+    assert!(stderr(&pinned).contains(VAR), "{}", stderr(&pinned));
+    let after = run(ws.path(), state.path(), &["query", "pg", "select 1"]);
+    assert!(!after.status.success(), "nothing listens");
+    assert!(
+        !stderr(&after).contains("refusing to send"),
+        "{}",
+        stderr(&after)
+    );
+    let record = std::fs::read_to_string(state.path().join("env_secret_targets")).unwrap();
+    assert_eq!(
+        record.lines().filter(|l| l.starts_with(VAR)).count(),
+        2,
+        "{record}"
+    );
+    assert!(!record.contains(VALUE), "{record}");
+}
+
+#[test]
+fn secret_pin_with_nothing_to_pin_fails_and_says_so() {
+    let state = tempfile::tempdir().unwrap();
+    let ws = write_tree(&[("dbento.toml", toml("127.0.0.1").as_str())]);
+    let out = dbento()
+        .current_dir(ws.path())
+        .env("DBENTO_STATE_DIR", state.path())
+        .env("DBENTO_TEST_NO_KEYCHAIN", "1")
+        .env_remove(VAR)
+        .args(["secret", "pin", "pg", "--yes"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("nothing to pin"), "{}", stderr(&out));
+    assert!(!state.path().join("env_secret_targets").exists());
+}

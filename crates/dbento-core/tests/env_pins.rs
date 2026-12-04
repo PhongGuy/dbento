@@ -1,8 +1,8 @@
 //! Environment secrets pinned to the target they were first sent to.
 use dbento_core::{
     EnvTargets, HintAudience, MemoryEnvTargets, MemoryStore, Secret, SecretError, SecretKey,
-    SecretStore, SshHome, TargetDigest, Workspace, env_target_fix, proxy_secret_for,
-    resolve_secret, resolve_ssh, resolve_ssh_secrets,
+    SecretStore, SshHome, TargetDigest, Workspace, env_target_fix, pinned_env_uses,
+    proxy_secret_for, resolve_secret, resolve_ssh, resolve_ssh_secrets,
 };
 use std::path::{Path, PathBuf};
 
@@ -264,4 +264,23 @@ fn the_fix_names_the_owner_and_the_app_fix_follows_the_source() {
         variable: "V".into(),
     };
     assert!(env_target_fix(&missing, HintAudience::Cli, false).is_none());
+}
+
+#[test]
+fn pin_uses_list_only_set_variables() {
+    let w = ws("db.example");
+    let uses = pinned_env_uses(w.declared("prod").unwrap(), None, &prod_env);
+    assert_eq!(uses.len(), 1);
+    assert_eq!(uses[0].variable, "DBENTO_SECRET_PROD");
+    assert_eq!(
+        uses[0].target,
+        dbento_core::EnvTarget::database(w.declared("prod").unwrap())
+    );
+    assert!(pinned_env_uses(w.declared("prod").unwrap(), None, &|_| None).is_empty());
+    let m = moved("proxy-a");
+    let px = pinned_env_uses(m.declared("px").unwrap(), None, &tunnel_env);
+    assert_eq!(
+        px.iter().map(|u| u.variable.as_str()).collect::<Vec<_>>(),
+        ["DBENTO_PROXY_PASSWORD_PX"]
+    );
 }

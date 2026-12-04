@@ -367,10 +367,26 @@ pub fn resolve_secret(
                 Ok(None) | Err(SecretError::Unavailable { .. }) => {}
                 Err(e) => return Err(e),
             }
-            let variable = secret_env_var(conn.secret_owner());
+            let Some(variable) = database_env_var(conn) else {
+                return Ok(None);
+            };
             let target = EnvTarget::database(conn);
             admit_env_value(targets, &variable, conn, &target, env(&variable))
         }
+    }
+}
+
+/// The variable `resolve_secret` reads `conn`'s database secret from: the name `secret = { env }`
+/// gives, else the owner's `DBENTO_SECRET_*` fallback. None for SQLite, `secret = "none"` and a
+/// refused name.
+pub(crate) fn database_env_var(conn: &ConnectionConfig) -> Option<String> {
+    if conn.engine() == Engine::Sqlite {
+        return None;
+    }
+    match conn.secret_source() {
+        SecretSource::Keychain => Some(secret_env_var(conn.secret_owner())),
+        SecretSource::Env(variable) if is_env_secret_name(variable) => Some(variable.clone()),
+        SecretSource::Env(_) | SecretSource::None => None,
     }
 }
 

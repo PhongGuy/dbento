@@ -5,9 +5,10 @@ use std::sync::OnceLock;
 
 use anyhow::{Context, bail};
 use dbento_core::{
-    Adopted, ConnectError, ConnectionConfig, FileEnvTargets, HintAudience, KeychainStore, Secret,
-    SecretError, SecretKey, SecretSource, SecretStore, SshHome, StatePaths, TimedStore, Workspace,
-    env_target_fix, is_env_secret_name, resolve_ssh,
+    Adopted, ConnectError, ConnectionConfig, EnvTargets, EnvUse, FileEnvTargets, HintAudience,
+    KeychainStore, Secret, SecretError, SecretKey, SecretSource, SecretStore, SshHome, StatePaths,
+    TimedStore, Workspace, env_target_fix, is_env_secret_name, pin_env_target, pinned_env_uses,
+    resolve_ssh, ssh_password_env_var,
 };
 
 /// The platform keychain, opened on first use so a SQLite run never touches it.
@@ -572,38 +573,80 @@ pub(crate) fn delete(ws: &Workspace, name: &str, store: &dyn SecretStore) -> any
     Ok(())
 }
 
-/// What `secret pin` shows, and whether a person must still answer.
+/// What `secret pin` shows, whether a person must still answer, and what it will pin: the
+/// legacy keychain password (`keychain`) and each set environment variable's current target.
 #[derive(Debug)]
 pub(crate) struct PinPlan {
     pub(crate) target: String,
     pub(crate) ask: bool,
+    pub(crate) keychain: bool,
+    pub(crate) env: Vec<EnvUse>,
 }
 
-/// Refuses a name without a keychain password, a missing legacy entry, and (when neither
-/// `yes` nor `terminal`) any confirmation at all; never writes.
+/// Refuses an undeclared name, nothing to pin (no legacy keychain entry and no set variable),
+/// and any confirmation without `yes` or `terminal`; never writes. A `secret = { env }`
+/// connection never asks the store; an Unavailable keychain counts as no keychain work. The SSH
+/// table is resolved against `home` only when its password variable is set.
 pub(crate) fn plan_pin(
     ws: &Workspace,
     name: &str,
     store: &dyn SecretStore,
+    env: &dyn Fn(&str) -> Option<String>,
+    home: Option<&SshHome>,
     yes: bool,
     terminal: bool,
 ) -> anyhow::Result<PinPlan> {
-    let conn = keychain_connection(ws, name)?;
+    // The name is not echoed: the user may have typed the secret in its place.
+    let conn = ws.declared(name).ok_or_else(|| {
+        anyhow::anyhow!("no such connection in dbento.toml; see `dbento connections`")
+    })?;
     let target = pin_target(conn);
-    if store
-        .get(&SecretKey::legacy_password(ws.dir(), name))?
-        .is_none()
-    {
+    let keychain = keychain_connection(ws, name).is_ok()
+        && match store.get(&SecretKey::legacy_password(ws.dir(), name)) {
+            Ok(found) => found.is_some(),
+            Err(SecretError::Unavailable { .. }) => false,
+            Err(e) => return Err(e.into()),
+        };
+    // Resolving the tunnel may run `ssh -G`, so it waits until its password is known to be set.
+    let resolved = home
+        .filter(|_| env(&ssh_password_env_var(conn.secret_owner())).is_some())
+        .and_then(|home| resolve_ssh(conn, ws.dir(), home).ok());
+    let env = pinned_env_uses(conn, resolved.as_ref(), env);
+    if !keychain && env.is_empty() {
         bail!(
-            "connection {name:?} has no password saved before pinning, so there is nothing to pin"
+            "connection {name:?} has no password saved before pinning and no environment secret set, so there is nothing to pin"
         );
     }
     if !yes && !terminal {
-        bail!(
-            "no terminal to confirm that the saved password of {name:?} may be sent to {target}; check the target, then pass --yes"
-        );
+        let saved =
+            keychain.then(|| format!("the saved password of {name:?} may be sent to {target}"));
+        let what = saved
+            .into_iter()
+            .chain(
+                env.iter()
+                    .map(|u| format!("{} may be sent to {}", u.variable, u.target.readable())),
+            )
+            .collect::<Vec<_>>()
+            .join(" and ");
+        bail!("no terminal to confirm that {what}; check the target, then pass --yes");
     }
-    Ok(PinPlan { target, ask: !yes })
+    Ok(PinPlan {
+        target,
+        ask: !yes,
+        keychain,
+        env,
+    })
+}
+
+/// Adds each planned variable's target; returns the variable names.
+pub(crate) fn pin_env(plan: &PinPlan, targets: &dyn EnvTargets) -> anyhow::Result<Vec<String>> {
+    plan.env
+        .iter()
+        .map(|u| {
+            pin_env_target(targets, &u.variable, &u.target)?;
+            Ok(u.variable.clone())
+        })
+        .collect()
 }
 
 /// Moves the legacy password of `name` to the key of its current target.
@@ -953,7 +996,7 @@ mod tests {
         let (_d, ws) = ws();
         let store = MemoryStore::new();
         store.set(&legacy(&ws, "kc"), &Secret::new("x")).unwrap();
-        let e = plan_pin(&ws, "kc", &store, false, false)
+        let e = plan_pin(&ws, "kc", &store, &|_| None, None, false, false)
             .unwrap_err()
             .to_string();
         assert!(e.contains("--yes"), "{e}");
@@ -976,11 +1019,13 @@ mod tests {
         let (_d, ws) = ws();
         let store = MemoryStore::new();
         store.set(&legacy(&ws, "kc"), &Secret::new("x")).unwrap();
-        let asked = plan_pin(&ws, "kc", &store, false, true).unwrap();
+        let asked = plan_pin(&ws, "kc", &store, &|_| None, None, false, true).unwrap();
         assert!(asked.ask, "a terminal is asked");
         assert_eq!(asked.target, "postgres u@h:5432/d");
         assert!(
-            !plan_pin(&ws, "kc", &store, true, false).unwrap().ask,
+            !plan_pin(&ws, "kc", &store, &|_| None, None, true, false)
+                .unwrap()
+                .ask,
             "--yes answers"
         );
     }
@@ -1001,7 +1046,7 @@ mod tests {
     #[test]
     fn pin_without_a_legacy_entry_says_so() {
         let (_d, ws) = ws();
-        let e = plan_pin(&ws, "kc", &MemoryStore::new(), true, true)
+        let e = plan_pin(&ws, "kc", &MemoryStore::new(), &|_| None, None, true, true)
             .unwrap_err()
             .to_string();
         assert!(e.contains("nothing to pin"), "{e}");
@@ -1012,7 +1057,10 @@ mod tests {
         let (_d, ws) = ws();
         // `Locked` cannot set or delete, so each refusal provably wrote nothing.
         for name in ["none", "lite", "missing"] {
-            assert!(plan_pin(&ws, name, &Locked, true, true).is_err(), "{name}");
+            assert!(
+                plan_pin(&ws, name, &Locked, &|_| None, None, true, true).is_err(),
+                "{name}"
+            );
         }
     }
 
@@ -1024,8 +1072,103 @@ mod tests {
         let ws = Workspace::open(dir.path()).unwrap();
         let store = MemoryStore::new();
         store.set(&legacy(&ws, "tun"), &Secret::new("x")).unwrap();
-        let plan = plan_pin(&ws, "tun", &store, true, false).unwrap();
+        let plan = plan_pin(&ws, "tun", &store, &|_| None, None, true, false).unwrap();
         assert_eq!(plan.target, "postgres u@db:5432/d via bastion:2222");
+    }
+
+    #[test]
+    fn pin_plans_the_variable_of_an_env_connection_and_records_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("dbento.toml"),
+            "dbento = 1\n[connections.e]\nengine = \"postgres\"\nhost = \"h\"\ndatabase = \"d\"\nuser = \"u\"\nsecret = { env = \"DBENTO_SECRET_E\" }\n",
+        )
+        .unwrap();
+        let ws = Workspace::open(dir.path()).unwrap();
+        let set = |v: &str| (v == "DBENTO_SECRET_E").then(|| "x".to_owned());
+        let plan = plan_pin(&ws, "e", &Locked, &set, None, true, false).unwrap();
+        assert!(!plan.keychain);
+        let names: Vec<_> = plan.env.iter().map(|u| u.variable.as_str()).collect();
+        assert_eq!(names, ["DBENTO_SECRET_E"]);
+        let targets = dbento_core::MemoryEnvTargets::new();
+        assert_eq!(pin_env(&plan, &targets).unwrap(), ["DBENTO_SECRET_E"]);
+        assert_eq!(
+            dbento_core::EnvTargets::trusted(&targets, "DBENTO_SECRET_E").unwrap(),
+            vec![plan.env[0].target.digest()]
+        );
+        let e = plan_pin(&ws, "e", &Locked, &|_| None, None, true, false)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("nothing to pin"), "{e}");
+    }
+
+    #[test]
+    fn a_locked_keychain_still_pins_the_fallback_variable() {
+        let (_d, ws) = ws();
+        let set = |v: &str| (v == "DBENTO_SECRET_KC").then(|| "x".to_owned());
+        let plan = plan_pin(&ws, "kc", &Locked, &set, None, true, false).unwrap();
+        assert!(
+            !plan.keychain,
+            "a locked keychain has no legacy entry to move"
+        );
+        assert_eq!(plan.env.len(), 1);
+        assert_eq!(plan.env[0].variable, "DBENTO_SECRET_KC");
+    }
+
+    #[test]
+    fn the_ssh_password_counts_only_with_a_home_and_the_order_is_db_ssh_proxy() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("dbento.toml"),
+            "dbento = 1\n[connections.t]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.t.ssh]\nhost = \"bastion\"\nuser = \"ops\"\n[connections.t.proxy]\ntype = \"http\"\nhost = \"proxy.corp\"\nport = 3128\nuser = \"alice\"\n",
+        )
+        .unwrap();
+        let ws = Workspace::open(dir.path()).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let home = dbento_core::SshHome::new(home.path(), "tester");
+        let all = |v: &str| {
+            [
+                "DBENTO_SECRET_T",
+                "DBENTO_SSH_PASSWORD_T",
+                "DBENTO_PROXY_PASSWORD_T",
+            ]
+            .contains(&v)
+            .then(|| "x".to_owned())
+        };
+        let names = |plan: &PinPlan| {
+            plan.env
+                .iter()
+                .map(|u| u.variable.clone())
+                .collect::<Vec<_>>()
+        };
+        let without = plan_pin(&ws, "t", &MemoryStore::new(), &all, None, true, false).unwrap();
+        assert_eq!(
+            names(&without),
+            ["DBENTO_SECRET_T", "DBENTO_PROXY_PASSWORD_T"]
+        );
+        let with = plan_pin(
+            &ws,
+            "t",
+            &MemoryStore::new(),
+            &all,
+            Some(&home),
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            names(&with),
+            [
+                "DBENTO_SECRET_T",
+                "DBENTO_SSH_PASSWORD_T",
+                "DBENTO_PROXY_PASSWORD_T"
+            ]
+        );
+        assert!(
+            with.env[1].target.readable().contains("ops@bastion:22"),
+            "{}",
+            with.env[1].target.readable()
+        );
     }
 
     const JUMPED: &str = "[connections.hops]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\nsecret = \"none\"\n[connections.hops.ssh]\nhost = \"target\"\nuser = \"app\"\njump = [\"ops@bastion\", \"admin@inner:2222\", \"ops@bastion:2200\"]\n";

@@ -4,7 +4,10 @@
 //! The record keeps variable names and target digests, never values or host names.
 
 use crate::paths::StatePaths;
-use crate::secrets::{HintAudience, Secret, SecretError};
+use crate::secrets::{
+    HintAudience, Secret, SecretError, database_env_var, proxy_password_env_var,
+    ssh_password_env_var,
+};
 use crate::ssh::{ResolvedSsh, replace_file};
 use crate::workspace::ConnectionConfig;
 use sha2::{Digest, Sha256};
@@ -283,6 +286,38 @@ pub fn pin_env_target(
     target: &EnvTarget,
 ) -> Result<(), SecretError> {
     targets.add(variable, &target.digest())
+}
+
+/// One pinned variable a connection would read, and the target its value would go to.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvUse {
+    /// The variable's name, never its value.
+    pub variable: String,
+    /// Where the value would be sent.
+    pub target: EnvTarget,
+}
+
+/// The pinned variables `conn` would read that `env` sets, database then SSH then proxy. The
+/// SSH password counts only when `resolved` is given.
+pub fn pinned_env_uses(
+    conn: &ConnectionConfig,
+    resolved: Option<&ResolvedSsh>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Vec<EnvUse> {
+    // The same variable and target each resolver would hand to `admit_env_value`.
+    let owner = conn.secret_owner();
+    let ssh = resolved
+        .filter(|_| conn.ssh().is_some())
+        .map(|r| (ssh_password_env_var(owner), EnvTarget::ssh(r)));
+    let proxy = EnvTarget::proxy(conn).map(|t| (proxy_password_env_var(owner), t));
+    let database = database_env_var(conn).map(|v| (v, EnvTarget::database(conn)));
+    [database, ssh, proxy]
+        .into_iter()
+        .flatten()
+        .filter(|(variable, _)| env(variable).is_some())
+        .map(|(variable, target)| EnvUse { variable, target })
+        .collect()
 }
 
 /// How to fix an EnvTargetChanged for `audience`, naming its `owner`; None for any other error.
