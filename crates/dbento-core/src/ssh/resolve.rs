@@ -7,7 +7,7 @@
 use super::jump::{build_chain, parse_entries};
 use super::{openssh, ssh_g};
 use crate::workspace::{ConnectionConfig, JumpSpec, SshAuth, SshConfig, Workspace};
-use ssh2_config::{ParseRule, SshConfig as OpenSshConfig};
+use ssh2_config::{HostParams, ParseRule, SshConfig as OpenSshConfig};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufReader, ErrorKind};
@@ -304,6 +304,8 @@ pub fn resolve_ssh(
     {
         return Err(unsupported("ProxyCommand"));
     }
+    let (identity_agent, identities_only, certificate_files) =
+        identity_keys(&params, home, &file, &unsupported)?;
 
     // A `%` token is refused only in a value actually taken; one dbento.toml overrides is unused.
     let config_user = params.user.filter(|_| ssh.user().is_none());
@@ -339,9 +341,9 @@ pub fn resolve_ssh(
             .or(config_user)
             .unwrap_or_else(|| home.user.clone()),
         identity_files,
-        identity_agent: IdentityAgent::Default,
-        identities_only: false,
-        certificate_files: Vec::new(),
+        identity_agent,
+        identities_only,
+        certificate_files,
         auth: ssh.auth(),
         keepalive: ssh.keepalive(),
         connect_timeout: params.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT),
@@ -386,6 +388,8 @@ fn parser_hop(
     {
         return Err(unsupported("ProxyCommand"));
     }
+    let (identity_agent, identities_only, certificate_files) =
+        identity_keys(&params, home, file, &unsupported)?;
     let config_user = params.user.filter(|_| entry.user().is_none());
     let config_keys = params.identity_file.unwrap_or_default();
     if tokened(
@@ -414,9 +418,9 @@ fn parser_hop(
         } else {
             config_keys
         },
-        identity_agent: IdentityAgent::Default,
-        identities_only: false,
-        certificate_files: Vec::new(),
+        identity_agent,
+        identities_only,
+        certificate_files,
         connect_timeout: params.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT),
         keepalive,
         proxy_command: None,
@@ -431,6 +435,51 @@ fn own_entries(alias: &str, raw: Option<&[String]>) -> Result<Vec<JumpSpec>, Ssh
         alias: alias.to_owned(),
         message,
     })
+}
+
+/// A host's IdentityAgent, IdentitiesOnly and CertificateFile as the parser reads them; all
+/// three are always taken, so a `%` token in either path refuses, as does a flag word OpenSSH
+/// would reject.
+fn identity_keys(
+    params: &HostParams,
+    home: &SshHome,
+    file: &Path,
+    unsupported: &dyn Fn(&'static str) -> SshResolveError,
+) -> Result<(IdentityAgent, bool, Vec<PathBuf>), SshResolveError> {
+    let identity_agent = match params.unsupported_fields.get("identityagent") {
+        None => IdentityAgent::Default,
+        Some(args) => {
+            let value = args.join(" ");
+            if value.contains('%') {
+                return Err(unsupported("a % token"));
+            }
+            identity_agent(&value, home).map_err(unsupported)?
+        }
+    };
+    let identities_only = match params.unsupported_fields.get("identitiesonly") {
+        None => false,
+        Some(args) => match args.as_slice() {
+            [word] if word.eq_ignore_ascii_case("yes") || word.eq_ignore_ascii_case("true") => true,
+            [word] if word.eq_ignore_ascii_case("no") || word.eq_ignore_ascii_case("false") => {
+                false
+            }
+            _ => {
+                return Err(SshResolveError::Config {
+                    path: file.to_owned(),
+                    message: format!("IdentitiesOnly `{}` is not yes or no", args.join(" ")),
+                });
+            }
+        },
+    };
+    // ssh2-config has already expanded a leading `~`; anything still relative is the home's.
+    let certificate_files = match &params.certificate_file {
+        None => Vec::new(),
+        Some(cert) if cert.to_string_lossy().contains('%') => {
+            return Err(unsupported("a % token"));
+        }
+        Some(cert) => vec![home.dir.join(cert)],
+    };
+    Ok((identity_agent, identities_only, certificate_files))
 }
 
 /// Whether a `%` token sits in a value the parser would take; it cannot expand them.
