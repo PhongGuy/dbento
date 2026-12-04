@@ -207,6 +207,7 @@ mod ssh_support;
 mod ssh_surreal;
 mod ssh_topology;
 mod ssh_tunnel;
+mod ssh_via_proxy;
 mod statement_ranges;
 mod support;
 mod surreal_cancel;

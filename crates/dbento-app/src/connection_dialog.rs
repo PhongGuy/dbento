@@ -26,8 +26,8 @@ use gpui_kit::{
 use crate::confirm::{self, ChoiceStyle, with_keys};
 use crate::keymap::{SaveConnection, chip_keys, keys_for};
 use crate::proxy_form::{
-    PROXY_NOTE, PROXY_PASSWORD_AGAIN, PROXY_USER_NEEDED, ProxyField, ProxyTyped, password_again,
-    proxy_shown, proxy_spec,
+    PROXY_NOTE, PROXY_PASSWORD_AGAIN, PROXY_SSH_NOTE, PROXY_USER_NEEDED, ProxyField, ProxyTyped,
+    password_again, proxy_shown, proxy_spec,
 };
 use crate::sidebar::{color_name, engine_icon, tag_color};
 use crate::ssh_form::{
@@ -2412,7 +2412,13 @@ impl ConnectionForm {
             let id = "conn-proxy-password-note".into();
             rows.push(Self::help_line(id, PROXY_PASSWORD_AGAIN, cx));
         }
-        rows.push(Self::help_line("conn-proxy-note".into(), PROXY_NOTE, cx));
+        // With SSH on, the proxy carries the hop to the SSH server, not to the database.
+        let note = if self.ssh_open() {
+            PROXY_SSH_NOTE
+        } else {
+            PROXY_NOTE
+        };
+        rows.push(Self::help_line("conn-proxy-note".into(), note, cx));
         rows
     }
 

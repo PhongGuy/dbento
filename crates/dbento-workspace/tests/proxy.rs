@@ -97,15 +97,13 @@ fn engines_without_a_tcp_server_refuse_a_proxy() {
     }
 }
 
+const SSH: &str = "[connections.c.ssh]\nhost = \"bastion\"\n";
+
 #[test]
-fn a_proxy_and_a_tunnel_together_are_refused() {
-    let e = refusal(&format!(
-        "{PG}{PROXY}[connections.c.ssh]\nhost = \"bastion\"\n"
-    ));
-    assert!(
-        e.contains("`proxy` and `ssh` cannot both be set; a connection takes one route"),
-        "{e}"
-    );
+fn a_proxy_and_a_tunnel_together_load_both() {
+    let c = conn(&format!("{PG}{PROXY}{SSH}"));
+    assert_eq!(c.ssh().map(|s| s.host()), Some("bastion"));
+    assert_eq!(c.proxy().map(|p| p.host.as_str()), Some("proxy.corp"));
 }
 
 #[test]
@@ -377,4 +375,67 @@ fn the_spec_login_matches_the_loaded_proxy_login() {
     assert_eq!(spec.login(), None);
     spec.user = Some("bob".into());
     assert_eq!(spec.login().as_deref(), Some("socks5://bob@p:1080"));
+}
+
+#[test]
+fn under_ssh_the_proxy_only_checks_step_aside_and_the_rest_still_hold() {
+    let dynamo = "[connections.c]\nengine = \"dynamodb\"\nregion = \"eu-west-1\"\nendpoint = \"http://127.0.0.1:8000\"\n";
+    let c = conn(&format!("{dynamo}{PROXY}{SSH}"));
+    assert!(
+        c.ssh().is_some() && c.proxy().is_some(),
+        "plain http rides inside SSH"
+    );
+    let socket = "[connections.c]\nengine = \"postgres\"\nhost = \"/var/run/postgresql\"\ndatabase = \"d\"\nuser = \"u\"\n";
+    let e = refusal(&format!("{socket}{PROXY}{SSH}"));
+    assert!(
+        e.contains("a postgres socket cannot be reached over SSH"),
+        "{e}"
+    );
+    let e = refusal(&format!(
+        "[connections.c]\nengine = \"sqlite\"\npath = \"a.db\"\n{PROXY}{SSH}"
+    ));
+    assert!(e.contains("`ssh` is not valid for sqlite"), "{e}");
+    let e = refusal(&format!(
+        "{PG}{SSH}{}",
+        PROXY.replace("port = 1080", "port = 0")
+    ));
+    assert!(
+        e.contains("`proxy.port` must be between 1 and 65535"),
+        "{e}"
+    );
+}
+
+#[test]
+fn under_ssh_the_database_password_pin_leaves_the_proxy_out() {
+    let tunnel = conn(&format!("{PG}{SSH}"));
+    let both = conn(&format!("{PG}{SSH}{FULL}"));
+    assert_eq!(
+        both.secret_pin(),
+        tunnel.secret_pin(),
+        "adding a proxy keeps the stored password"
+    );
+    assert!(
+        !both.secret_pin().as_str().contains("proxy"),
+        "{}",
+        both.secret_pin().as_str()
+    );
+    assert_ne!(
+        both.session_binding(),
+        tunnel.session_binding(),
+        "the session still reopens"
+    );
+}
+
+#[test]
+fn format_md_describes_a_proxy_in_front_of_ssh() {
+    let raw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/FORMAT.md")).unwrap();
+    let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        !text.contains("a connection takes one route"),
+        "the refusal bullet is gone"
+    );
+    assert!(
+        text.contains("### Proxy and SSH together"),
+        "the new section is there"
+    );
 }

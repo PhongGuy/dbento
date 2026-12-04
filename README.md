@@ -230,7 +230,7 @@ In the app, the connection dialog's "Connect over SSH" section edits the same se
 
 ### Proxies
 
-A Postgres, MySQL or MariaDB, SQL Server, SurrealDB, MongoDB, Redis or DynamoDB connection can instead go through a SOCKS5 proxy or an HTTP proxy's `CONNECT` tunnel, written as a `proxy` sub-table under the connection:
+A Postgres, MySQL or MariaDB, SQL Server, SurrealDB, MongoDB, Redis or DynamoDB connection can go through a SOCKS5 proxy or an HTTP proxy's `CONNECT` tunnel, written as a `proxy` sub-table under the connection:
 
 ```toml
 [connections.app-prod.proxy]
@@ -242,8 +242,8 @@ user = "alice"    # optional; without it the proxy is offered no login
 
 The connection's own host is sent to the proxy unresolved, so the name is resolved at the proxy, and TLS still checks the database's name, not the proxy's. The proxy password is kept in the keychain with `dbento secret set --proxy-password <connection>` (removed with `dbento secret delete --proxy-password`), or read from `DBENTO_PROXY_PASSWORD_<NAME>`; it is looked up only when `user` is set. Some limits are worth knowing:
 
-- A connection takes one route: `proxy` and `ssh` together are refused, so a proxy cannot carry an SSH tunnel.
-- S3, SQLite, DuckDB and libSQL connections cannot use a proxy, nor can a Postgres unix socket, a MongoDB socket host or a DynamoDB `endpoint` over plain `http`.
+- With an `ssh` table as well, the proxy carries the connection to the first SSH server (the first jump host, or the SSH host), and the proxy resolves that server's name. The database is still reached through the tunnel, its host resolved by the SSH server, so the proxy sees only SSH traffic. A `ProxyCommand` from `~/.ssh/config` for that first server cannot be combined with a proxy.
+- S3, SQLite, DuckDB and libSQL connections cannot use a proxy. Neither can a Postgres unix socket or a MongoDB socket host, which cannot use `ssh` either. A DynamoDB `endpoint` over plain `http` can use a proxy only beside an `ssh` table, which carries it inside the tunnel.
 - The proxy user and password reach the proxy in clear (SOCKS5 user/password, or HTTP Basic), so use a proxy you trust on a network you trust.
 - A `mongodb+srv` uri's SRV and TXT records are still looked up on this machine; the hosts they name are resolved at the proxy. DynamoDB credentials (profiles, SSO, instance metadata) are resolved on this machine, directly.
 - `HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY` are never used; only the `proxy` table routes a connection.
@@ -261,7 +261,7 @@ Each jump host has its own password and key passphrase in the keychain, tied to 
 
 When `dbento.toml` changes while the app is open (a `git pull`, another editor) and a connection was renamed, the app moves its keychain password, key passphrase, SSH secrets and proxy password to the new name. It does so without asking when only the name changed, asks first when the server and user stay the same but another setting changed, and never moves them when the server or user changed. A password kept in an environment variable such as `DBENTO_SECRET_<NAME>` cannot be moved, so the app names the variable to rename instead. A rename made while the app was closed, such as a pull before starting it, is caught the next time the app opens that workspace, as long as the app had opened it at least once before the change. The command line and the MCP server leave the move to the app: until the app has opened the workspace, `dbento` finds no password under the new name; store it with `dbento secret set`.
 
-A saved database password is tied to the server it was saved for: its host, port and user (for MongoDB its URI, for libSQL its URL, for DynamoDB and S3 its access key, region and endpoint) and the SSH server or proxy it goes through. If `dbento.toml` points a connection somewhere else, for example after a teammate's change, Dbento does not send the saved password there and asks for it again. Passwords saved by an older Dbento are tied to their server the first time the new app opens the workspace, as long as the connection still points where it did. Otherwise the app asks you to enter the password in the connection's form, and on the command line `dbento secret pin <connection>` shows the server and, once you confirm it (or with `--yes`), sends the old password there from then on.
+A saved database password is tied to the server it was saved for: its host, port and user (for MongoDB its URI, for libSQL its URL, for DynamoDB and S3 its access key, region and endpoint) and the SSH server it goes through, or without an SSH tunnel the proxy. If `dbento.toml` points a connection somewhere else, for example after a teammate's change, Dbento does not send the saved password there and asks for it again. Passwords saved by an older Dbento are tied to their server the first time the new app opens the workspace, as long as the connection still points where it did. Otherwise the app asks you to enter the password in the connection's form, and on the command line `dbento secret pin <connection>` shows the server and, once you confirm it (or with `--yes`), sends the old password there from then on.
 
 ## Download
 

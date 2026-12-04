@@ -7,6 +7,9 @@ use crate::connection_dialog::parse_port;
 
 /// The note under the proxy section while it is on.
 pub const PROXY_NOTE: &str = "The database host is resolved by the proxy, not on this machine.";
+/// The proxy note while the SSH rows are open: the proxy now resolves the SSH server.
+pub const PROXY_SSH_NOTE: &str =
+    "The SSH server's host is resolved by the proxy; the database host by the SSH server.";
 /// The line shown when a saved proxy login changed and no password is typed for the new one.
 pub const PROXY_PASSWORD_AGAIN: &str = "Enter the proxy password again";
 /// The refusal for a typed proxy password without a proxy user to store it under.

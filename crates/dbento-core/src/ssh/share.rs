@@ -5,7 +5,7 @@ use super::{ResolvedSsh, SshEnv, SshPrompter};
 use crate::pool::Pool;
 use crate::secrets::SshSecrets;
 use crate::session::ConnectError;
-use crate::workspace::ConnectionConfig;
+use crate::workspace::{ConnectionConfig, ProxyConfig};
 use futures_util::FutureExt as _;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -64,13 +64,14 @@ impl SshLinks {
 }
 
 /// What two sessions must agree on to ride one link: the workspace, the connection whose
-/// login it is, every resolved SSH setting, where SSH reads from, which host keys are trusted,
-/// and whether a person can answer prompts.
+/// login it is, every resolved SSH setting, the proxy the first server is reached through,
+/// where SSH reads from, which host keys are trusted, and whether a person can answer prompts.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct LinkKey {
     workspace: PathBuf,
     owner: String,
     resolved: ResolvedSsh,
+    proxy: Option<ProxyConfig>,
     env: SshEnv,
     known_hosts: [u8; 32],
     prompting: bool,
@@ -89,6 +90,7 @@ pub(super) fn link_key(
         workspace: ws_dir.to_path_buf(),
         owner: conn.secret_owner().to_owned(),
         resolved: resolved.clone(),
+        proxy: conn.proxy().cloned(),
         env: env.clone(),
         known_hosts: known_hosts_digest(env).ok()?,
         prompting,
@@ -210,5 +212,35 @@ mod tests {
             None,
             "a directory cannot be read as a file"
         );
+    }
+
+    #[test]
+    fn the_proxy_in_front_is_part_of_the_key() {
+        let f = fixture();
+        let with = |table: &str| {
+            std::fs::write(f.ws.dir().join("dbento.toml"), format!("{TOML}{table}")).unwrap();
+            let ws = Workspace::open(f.ws.dir()).unwrap();
+            let conn = ws.connection("a").unwrap();
+            let resolved = resolve_ssh(&conn, ws.dir(), f.env.home()).unwrap();
+            link_key(ws.dir(), &conn, &resolved, &f.env, true).unwrap()
+        };
+        let table = "[connections.a.proxy]\ntype = \"http\"\nhost = \"proxy.corp\"\nport = 3128\nuser = \"alice\"\n";
+        let none = with("");
+        assert_eq!(
+            Some(none.clone()),
+            key(&f, "a", true),
+            "no proxy keys as before"
+        );
+        let http = with(table);
+        assert_ne!(http, none, "a proxy added");
+        assert_eq!(with(table), http, "the same proxy again");
+        for (from, to) in [
+            ("\"http\"", "\"socks5\""),
+            ("proxy.corp", "proxy2.corp"),
+            ("3128", "3129"),
+            ("\"alice\"", "\"bob\""),
+        ] {
+            assert_ne!(with(&table.replace(from, to)), http, "{to}");
+        }
     }
 }

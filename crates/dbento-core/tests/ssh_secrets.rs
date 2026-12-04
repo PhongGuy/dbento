@@ -483,3 +483,11 @@ fn with_hop_replaces_only_the_values_it_is_given() {
         "the target's slots stay empty"
     );
 }
+
+#[test]
+fn the_proxy_password_rides_the_ssh_secrets_unprinted() {
+    let s = SshSecrets::default().with_proxy_password(Some(Secret::new("pp-Secret-9")));
+    let shown = format!("{s:?}");
+    assert!(!shown.contains("pp-Secret-9"), "{shown}");
+    assert!(shown.contains("proxy_password"), "{shown}");
+}

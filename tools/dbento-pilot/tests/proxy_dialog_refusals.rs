@@ -1,8 +1,10 @@
-//! QA under gpui-pilot: unticking a proxy removes its table, and Save shows the workspace's own
-//! refusal for a proxy beside SSH or on SQLite, writing nothing.
+//! QA under gpui-pilot: unticking a proxy removes its table, Save writes a proxy beside SSH, and
+//! Save shows the workspace's own refusal for a proxy on SQLite, writing nothing.
 mod common;
 
-use common::dialog::{cancel, click, close, edit_dialog, fill, name, save_and_close, tick, until};
+use common::dialog::{
+    cancel, click, close, edit_dialog, fill, into_view, name, save_and_close, tick, until,
+};
 use common::{Pilot, find_node, launch_args};
 use serde_json::json;
 
@@ -27,6 +29,32 @@ async fn unticking_the_proxy_removes_its_table() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_dialog_saves_a_proxy_beside_ssh() {
+    let ws = tempfile::tempdir().unwrap();
+    let file = ws.path().join("dbento.toml");
+    std::fs::write(&file, PX).unwrap();
+    let pilot = Pilot::start().await;
+    pilot.ok("launch", launch_args("headless", ws.path())).await;
+    edit_dialog(&pilot, "px").await;
+    tick(&pilot, "conn-ssh").await;
+    fill(&pilot, "conn-ssh-host", "bastion").await;
+    into_view(&pilot, "conn-proxy-note").await;
+    until(&pilot, "the SSH variant of the proxy note", |t| {
+        name(t, "conn-proxy-note")
+            .is_some_and(|n| n.contains("the database host by the SSH server"))
+    })
+    .await;
+    save_and_close(&pilot).await;
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        text.contains("[connections.px.proxy]")
+            && text.contains("[connections.px.ssh]\nhost = \"bastion\"\n"),
+        "{text}"
+    );
+    close(pilot).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_dialog_shows_the_workspace_refusals_in_its_own_words() {
     let ws = tempfile::tempdir().unwrap();
     let file = ws.path().join("dbento.toml");
@@ -34,16 +62,6 @@ async fn the_dialog_shows_the_workspace_refusals_in_its_own_words() {
     std::fs::write(ws.path().join("lite.sqlite"), b"").unwrap();
     let pilot = Pilot::start().await;
     pilot.ok("launch", launch_args("headless", ws.path())).await;
-
-    edit_dialog(&pilot, "px").await;
-    tick(&pilot, "conn-ssh").await;
-    fill(&pilot, "conn-ssh-host", "bastion").await;
-    click(&pilot, "conn-save").await;
-    until(&pilot, "the route refusal", |t| {
-        name(t, "conn-error").is_some_and(|e| e.contains("`proxy` and `ssh` cannot both be set"))
-    })
-    .await;
-    cancel(&pilot).await;
 
     // An engine error wins over the proxy one, so SQLite gets a valid path first.
     edit_dialog(&pilot, "px").await;
