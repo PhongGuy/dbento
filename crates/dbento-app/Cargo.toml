@@ -40,7 +40,7 @@ dbento-bench = { path = "../dbento-bench", optional = true }
 gpui-kit.workspace = true
 lsp-types.workspace = true
 anyhow.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 async-channel.workspace = true
 log.workspace = true
 futures-util.workspace = true

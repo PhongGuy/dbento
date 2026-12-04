@@ -47,7 +47,7 @@ pub(crate) enum Exit {
         allow(dead_code, reason = "only team commands sign out")
     )]
     SignedOut = 5,
-    /// `dbento mcp` stopped on a signal: 128 plus its number, as a shell reports it.
+    /// Stopped by a signal: 128 plus its number, as a shell reports it.
     #[cfg(unix)]
     Hangup = 129,
     #[cfg(unix)]
@@ -761,9 +761,19 @@ fn main() -> ExitCode {
         }
     };
     // Proxies are stopped off the runtime, before it goes, even when the command panics.
-    let result = dbento_core::stopping_proxies(|| runtime.block_on(run(cli)));
+    // A panic is held until the signal code is checked: after a hangup a print can panic
+    // while the proxies are being stopped, and that must not turn exit 129 into 101.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dbento_core::stopping_proxies(|| runtime.block_on(run(cli)))
+    }));
     // Dropping the runtime would wait for a prompt read that never returns after a Ctrl-C.
     runtime.shutdown_background();
+    // A TERM or HUP decides the code, and stderr may be gone after a hangup.
+    #[cfg(unix)]
+    if let Some(code) = interrupt::signalled() {
+        return ExitCode::from(code);
+    }
+    let result = result.unwrap_or_else(|payload| std::panic::resume_unwind(payload));
     match result {
         Ok(exit) => ExitCode::from(exit as u8),
         Err(e) => {
