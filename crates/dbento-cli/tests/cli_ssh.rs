@@ -2,9 +2,10 @@
 //! home (also `HOME`) and state folder, the keychain off and no agent.
 use crate::common::{dbento, write_tree};
 use dbento_testkit::{
-    InnerSshd, KBD_OTP_USER, SECRET_VAR, SSH_KEY_USER, SSH_PASSWORD, SSH_USER, SshNet, kbd_sshd_on,
-    ssh_net, sshd_on,
+    ConnectProxy, InnerSshd, KBD_OTP_USER, SECRET_VAR, SSH_KEY_USER, SSH_PASSWORD, SSH_USER,
+    SshNet, kbd_sshd_on, ssh_net, sshd_on,
 };
+use std::net::{IpAddr, Ipv4Addr};
 use std::process::Output;
 use tempfile::TempDir;
 
@@ -480,5 +481,55 @@ async fn without_terminals_a_server_asking_questions_is_refused_with_where_to_go
         ),
         "{}",
         err(&out)
+    );
+}
+
+// The CLI runs as a blocking child, so the in-process proxy needs a thread of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn trust_reaches_the_ssh_server_through_the_proxy() {
+    const PW: &str = "cli-ssh-proxy-Pw";
+    let net = ssh_net().await;
+    let proxy = ConnectProxy::start(
+        Some(("alice", PW)),
+        &[("bastion.invalid", IpAddr::V4(Ipv4Addr::LOCALHOST))],
+    )
+    .await;
+    let c = cli(&net);
+    let file = c.ws.path().join("dbento.toml");
+    let toml = std::fs::read_to_string(&file).unwrap().replace(
+        "[connections.pg.ssh]\nhost = \"127.0.0.1\"",
+        "[connections.pg.ssh]\nhost = \"bastion.invalid\"",
+    ) + &format!(
+        "[connections.pg.proxy]\ntype = \"http\"\nhost = \"127.0.0.1\"\nport = {}\nuser = \"alice\"\n",
+        proxy.port()
+    );
+    std::fs::write(&file, toml).unwrap();
+    let args = ["ssh", "trust", "pg", "--fingerprint", net.fingerprint()];
+    let out = dbento_ssh(&c, &net, &args, "", false);
+    assert_ne!(out.status.code(), Some(0), "no proxy password");
+    assert!(
+        err(&out).contains(&format!(
+            "the proxy 127.0.0.1:{} refused the login",
+            proxy.port()
+        )),
+        "{}",
+        err(&out)
+    );
+    assert_eq!(known(&c), "");
+    let pw = [("DBENTO_PROXY_PASSWORD_PG", PW)];
+    let out = dbento_ssh_with(&c, &net, &args, "", false, &pw);
+    assert_eq!(out.status.code(), Some(0), "{}", err(&out));
+    assert_eq!(
+        known(&c),
+        format!("[bastion.invalid]:{} {}\n", net.ssh_port(), net.host_key())
+    );
+    let query = ["query", "pg", "SELECT 1", "--format", "json"];
+    let out = dbento_ssh_with(&c, &net, &query, "", false, &pw);
+    assert_eq!(out.status.code(), Some(0), "{}", err(&out));
+    let want = format!("bastion.invalid:{}", net.ssh_port());
+    let seen = proxy.targets();
+    assert!(
+        !seen.is_empty() && seen.iter().all(|t| *t == want),
+        "{seen:?}"
     );
 }
