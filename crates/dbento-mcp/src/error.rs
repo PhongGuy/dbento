@@ -1,7 +1,8 @@
 //! Tool failures as an AI client sees them: an `isError` result with a fixed code.
 
 use dbento_core::{
-    ConnectError, Engine, ExecuteError, HostKeyProblem, IntrospectError, OpenError, SecretError,
+    ConnectError, Engine, ExecuteError, HintAudience, HostKeyProblem, IntrospectError, OpenError,
+    SecretError, env_target_fix,
 };
 use rmcp::ErrorData;
 use rmcp::handler::server::tool::IntoCallToolResult;
@@ -62,9 +63,13 @@ impl ToolError {
         )
     }
 
-    /// The connection's secret could not be resolved.
+    /// The connection's secret could not be resolved. An environment secret refused for a new
+    /// target gets its own code and the command that confirms the target.
     pub(crate) fn from_secret(e: &SecretError) -> Self {
-        ToolError::new("secret", e.to_string())
+        match env_target_fix(e, HintAudience::Cli, false) {
+            Some(fix) => ToolError::new("secret_target", format!("{e}. {fix}")),
+            None => ToolError::new("secret", e.to_string()),
+        }
     }
 
     /// The session did not open; a missing SQLite file counts as no connection. No message
@@ -305,6 +310,31 @@ impl IntoCallToolResult for ToolError {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn a_secret_sent_elsewhere_has_its_own_code_and_the_pin_fix() {
+        let e = ToolError::from_secret(&SecretError::EnvTargetChanged {
+            variable: "DBENTO_SECRET_PROD".into(),
+            connection: "prod".into(),
+            owner: "prod".into(),
+            target: "postgres u@h:5432/d".into(),
+        });
+        assert_eq!(e.code(), "secret_target");
+        assert!(
+            e.message.contains("refusing to send DBENTO_SECRET_PROD"),
+            "{}",
+            e.message
+        );
+        assert!(
+            e.message.contains("dbento secret pin prod"),
+            "{}",
+            e.message
+        );
+        let other = ToolError::from_secret(&SecretError::Missing {
+            variable: "V".into(),
+        });
+        assert_eq!(other.code(), "secret");
+    }
 
     #[test]
     fn a_secret_hint_rides_on_a_connect_failure_and_never_on_an_ssh_one() {

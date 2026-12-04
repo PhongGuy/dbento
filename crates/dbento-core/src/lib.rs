@@ -62,7 +62,8 @@ pub use history::{
 
 mod env_targets;
 pub use env_targets::{
-    EnvTarget, EnvTargets, FileEnvTargets, MemoryEnvTargets, TargetDigest, pin_env_target,
+    EnvTarget, EnvTargets, FileEnvTargets, MemoryEnvTargets, TargetDigest, env_target_fix,
+    pin_env_target,
 };
 pub mod paths;
 pub use paths::StatePaths;

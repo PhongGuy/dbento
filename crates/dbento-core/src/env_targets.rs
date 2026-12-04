@@ -4,7 +4,7 @@
 //! The record keeps variable names and target digests, never values or host names.
 
 use crate::paths::StatePaths;
-use crate::secrets::{Secret, SecretError};
+use crate::secrets::{HintAudience, Secret, SecretError};
 use crate::ssh::{ResolvedSsh, replace_file};
 use crate::workspace::ConnectionConfig;
 use sha2::{Digest, Sha256};
@@ -283,6 +283,32 @@ pub fn pin_env_target(
     target: &EnvTarget,
 ) -> Result<(), SecretError> {
     targets.add(variable, &target.digest())
+}
+
+/// How to fix an EnvTargetChanged for `audience`, naming its `owner`; None for any other error.
+/// `named_by_file` is true when the variable is the one `secret = { env }` names, which never
+/// reads the keychain.
+pub fn env_target_fix(
+    e: &SecretError,
+    audience: HintAudience,
+    named_by_file: bool,
+) -> Option<String> {
+    // A derived child reads its owner's variable, so the pin always goes through the owner.
+    let SecretError::EnvTargetChanged { owner, .. } = e else {
+        return None;
+    };
+    let pin = format!("`dbento secret pin {owner}`");
+    Some(match (audience, named_by_file) {
+        (HintAudience::Cli, _) => {
+            format!("If you made this change, run {pin} (add --yes without a terminal).")
+        }
+        (HintAudience::App, false) => format!(
+            "Enter the password in the connection form (it is then tied to this server) or run {pin}."
+        ),
+        (HintAudience::App, true) => {
+            format!("Switch the password source to Keychain and enter it, or run {pin}.")
+        }
+    })
 }
 
 #[cfg(test)]

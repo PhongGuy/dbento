@@ -153,7 +153,8 @@ pub(crate) async fn open(
 ) -> anyhow::Result<Session> {
     let store = crate::secret::store();
     let targets = crate::secret::env_targets();
-    let secret = resolve_secret(ws, conn, &store, &|v| std::env::var(v).ok(), &targets)?;
+    let secret = resolve_secret(ws, conn, &store, &|v| std::env::var(v).ok(), &targets)
+        .map_err(crate::secret::explain)?;
     options.key_passphrase = resolve_key_passphrase(ws, conn, &store, &|v| std::env::var(v).ok())?;
     options.ssh_env = crate::ssh::ssh_env();
     options.ssh_prompter = crate::ssh_prompt::terminal_prompter();
@@ -161,10 +162,11 @@ pub(crate) async fn open(
         && let Some(env) = &options.ssh_env
     {
         options.ssh_secrets =
-            ssh_secrets_for(ws, conn, env, &store, &|v| std::env::var(v).ok(), &targets)?;
+            ssh_secrets_for(ws, conn, env, &store, &|v| std::env::var(v).ok(), &targets)
+                .map_err(crate::secret::explain)?;
     }
-    options.proxy_secret =
-        proxy_secret_for(ws, conn, &store, &|v| std::env::var(v).ok(), &targets)?;
+    options.proxy_secret = proxy_secret_for(ws, conn, &store, &|v| std::env::var(v).ok(), &targets)
+        .map_err(crate::secret::explain)?;
     let supplied = secret.is_some();
     let connected = tokio::select! {
         r = connect(ws, conn, secret, options) => r,

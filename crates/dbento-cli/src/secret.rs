@@ -5,9 +5,9 @@ use std::sync::OnceLock;
 
 use anyhow::{Context, bail};
 use dbento_core::{
-    Adopted, ConnectError, ConnectionConfig, FileEnvTargets, KeychainStore, Secret, SecretError,
-    SecretKey, SecretSource, SecretStore, SshHome, StatePaths, TimedStore, Workspace,
-    is_env_secret_name, resolve_ssh,
+    Adopted, ConnectError, ConnectionConfig, FileEnvTargets, HintAudience, KeychainStore, Secret,
+    SecretError, SecretKey, SecretSource, SecretStore, SshHome, StatePaths, TimedStore, Workspace,
+    env_target_fix, is_env_secret_name, resolve_ssh,
 };
 
 /// The platform keychain, opened on first use so a SQLite run never touches it.
@@ -524,6 +524,14 @@ pub(crate) fn connect_hint(
 pub(crate) fn with_hint(e: ConnectError, hint: Option<String>) -> anyhow::Error {
     match hint {
         Some(h) => anyhow::anyhow!("{e}\nhint: {h}"),
+        None => anyhow::Error::new(e),
+    }
+}
+
+/// `e` as a CLI error; an environment secret refused for a new target says how to confirm it.
+pub(crate) fn explain(e: SecretError) -> anyhow::Error {
+    match env_target_fix(&e, HintAudience::Cli, false) {
+        Some(fix) => anyhow::anyhow!("{e}. {fix}"),
         None => anyhow::Error::new(e),
     }
 }

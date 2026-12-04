@@ -1,8 +1,8 @@
 //! Environment secrets pinned to the target they were first sent to.
 use dbento_core::{
-    EnvTargets, MemoryEnvTargets, MemoryStore, Secret, SecretError, SecretKey, SecretStore,
-    SshHome, TargetDigest, Workspace, proxy_secret_for, resolve_secret, resolve_ssh,
-    resolve_ssh_secrets,
+    EnvTargets, HintAudience, MemoryEnvTargets, MemoryStore, Secret, SecretError, SecretKey,
+    SecretStore, SshHome, TargetDigest, Workspace, env_target_fix, proxy_secret_for,
+    resolve_secret, resolve_ssh, resolve_ssh_secrets,
 };
 use std::path::{Path, PathBuf};
 
@@ -224,4 +224,44 @@ fn a_repointed_proxy_is_refused() {
         matches!(&e, SecretError::EnvTargetChanged { variable, .. } if variable == "DBENTO_PROXY_PASSWORD_PX"),
         "{e:?}"
     );
+    assert!(!format!("{e} {e:?}").contains("px-Secret-6"));
+}
+
+fn changed(connection: &str, owner: &str) -> SecretError {
+    SecretError::EnvTargetChanged {
+        variable: "DBENTO_SECRET_PROD".into(),
+        connection: connection.into(),
+        owner: owner.into(),
+        target: "postgres u@h:5432/d".into(),
+    }
+}
+
+#[test]
+fn the_fix_names_the_owner_and_the_app_fix_follows_the_source() {
+    let e = changed("prod", "prod");
+    assert_eq!(
+        env_target_fix(&e, HintAudience::Cli, false).as_deref(),
+        Some(
+            "If you made this change, run `dbento secret pin prod` (add --yes without a terminal)."
+        )
+    );
+    let kc = env_target_fix(&e, HintAudience::App, false).unwrap();
+    assert!(
+        kc.contains("connection form") && kc.contains("dbento secret pin prod"),
+        "{kc}"
+    );
+    let env = env_target_fix(&e, HintAudience::App, true).unwrap();
+    assert!(
+        env.contains("Keychain") && env.contains("dbento secret pin prod"),
+        "{env}"
+    );
+    let child = env_target_fix(&changed("pg/booking", "pg"), HintAudience::Cli, false).unwrap();
+    assert!(
+        child.contains("pin pg`") && !child.contains("pg/booking"),
+        "a child is pinned through its owner: {child}"
+    );
+    let missing = SecretError::Missing {
+        variable: "V".into(),
+    };
+    assert!(env_target_fix(&missing, HintAudience::Cli, false).is_none());
 }
