@@ -438,6 +438,8 @@ pub struct SshSecrets {
     pub(crate) pinned_login: Option<String>,
     /// Each jump host's stored secrets, keyed by the login it is dialled as.
     pub(crate) hops: HashMap<String, HopSecrets>,
+    /// The password of the proxy the first SSH server is reached through.
+    pub(crate) proxy_password: Option<Secret>,
 }
 
 /// One jump host's stored secrets.
@@ -478,6 +480,12 @@ impl SshSecrets {
         if passphrase.is_some() {
             entry.passphrase = passphrase;
         }
+        self
+    }
+
+    /// Sets the proxy password used to reach the first SSH server; `None` clears it.
+    pub fn with_proxy_password(mut self, password: Option<Secret>) -> SshSecrets {
+        self.proxy_password = password;
         self
     }
 
@@ -525,6 +533,7 @@ pub fn resolve_ssh_secrets(
         )?,
         pinned_login: Some(login),
         hops: HashMap::new(),
+        proxy_password: None,
     };
     // A jump host's secrets live only in the keychain, pinned to the login it is dialled as;
     // the target's environment variables never reach a hop.

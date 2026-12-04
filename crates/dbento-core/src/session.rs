@@ -49,7 +49,7 @@ use crate::ssh::{Dialer, HostKey, HostKeyProblem, SshEnv, SshLink, resolved, tun
 #[cfg(feature = "surrealdb")]
 use crate::surreal::{cancel::SurrealCancel, driver::SurrealDriver};
 use crate::value::{ColumnInfo, ResultBatch};
-use crate::workspace::{ConnectionConfig, Engine, Workspace};
+use crate::workspace::{ConnectionConfig, Engine, ProxyConfig, Workspace};
 use crate::{Secret, SshLinks, SshPrompter, SshSecrets};
 
 /// Per-session overrides of the connection's configuration.
@@ -881,6 +881,33 @@ enum StreamInner {
     Libsql(Box<<LibsqlDriver as Driver>::Stream>),
 }
 
+/// With an ssh table the proxy password moves into the SSH secrets and nothing is left over.
+fn split_proxy_secret(
+    tunnelled: bool,
+    ssh: SshSecrets,
+    proxy: Option<Secret>,
+) -> (SshSecrets, Option<Secret>) {
+    if tunnelled {
+        (ssh.with_proxy_password(proxy), None)
+    } else {
+        (ssh, proxy)
+    }
+}
+
+/// The link when there is one, else the proxy, else a direct dial. Behind a link the proxy
+/// only carries the first SSH server's TCP stream, so the database always rides the tunnel.
+fn dialer(
+    link: Option<&Arc<SshLink>>,
+    proxy: Option<&ProxyConfig>,
+    secret: Option<Secret>,
+) -> Dialer {
+    match (link, proxy) {
+        (Some(link), _) => Dialer::Ssh(Arc::clone(link)),
+        (None, Some(proxy)) => Dialer::Proxy(Arc::new(ProxyRoute::from_config(proxy, secret))),
+        (None, None) => Dialer::Direct,
+    }
+}
+
 /// Opens a session on `conn`. `secret` is the resolved password, if the engine needs one.
 pub async fn connect(
     ws: &Workspace,
@@ -894,11 +921,13 @@ pub async fn connect(
     if let Some(t) = timeout.filter(|t| !crate::workspace::timeout_in_range(*t)) {
         return Err(ConnectError::InvalidTimeout { timeout: t });
     }
+    let (ssh_secrets, proxy_secret) =
+        split_proxy_secret(conn.ssh().is_some(), opts.ssh_secrets, opts.proxy_secret);
     let mut params = ConnectParams {
         conn,
         secret: secret.as_ref(),
         key_passphrase: opts.key_passphrase.as_ref(),
-        ssh_secrets: opts.ssh_secrets,
+        ssh_secrets,
         dialer: Dialer::Direct,
         read_only,
         timeout,
@@ -951,14 +980,7 @@ pub async fn connect(
             })
         }
     };
-    if let Some(link) = &ssh {
-        params.dialer = Dialer::Ssh(Arc::clone(link));
-    }
-    // The workspace refuses a proxy beside an ssh table, and on engines without a TCP server.
-    if let Some(proxy) = conn.proxy() {
-        let route = ProxyRoute::from_config(proxy, opts.proxy_secret);
-        params.dialer = Dialer::Proxy(Arc::new(route));
-    }
+    params.dialer = dialer(ssh.as_ref(), conn.proxy(), proxy_secret);
     // Every engine's session holds the link, so dropping the session closes the tunnel.
     let mut session = match conn.engine() {
         Engine::Postgres => {
@@ -2792,5 +2814,32 @@ mod tests {
             timed.to_string(),
             "SSH login to app@db:22 timed out at the server's prompt"
         );
+    }
+
+    #[tokio::test]
+    async fn behind_ssh_the_proxy_password_rides_the_link_and_the_database_stays_on_it() {
+        use crate::workspace::Workspace;
+        use std::path::Path;
+        let text = "dbento = 1\n[connections.c]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.c.proxy]\ntype = \"http\"\nhost = \"proxy.corp\"\nport = 3128\nuser = \"alice\"\n";
+        let ws =
+            Workspace::from_text(PathBuf::from("/w"), Path::new("/w/dbento.toml"), text).unwrap();
+        let proxy = ws.declared("c").unwrap().proxy();
+        let (secrets, left) =
+            split_proxy_secret(true, SshSecrets::default(), Some(Secret::new("pp")));
+        assert_eq!(
+            secrets.proxy_password.as_ref().map(Secret::expose),
+            Some("pp")
+        );
+        assert!(left.is_none(), "nothing is left for a direct proxy dial");
+        let link = Arc::new(SshLink::unopened());
+        assert!(
+            matches!(dialer(Some(&link), proxy, left), Dialer::Ssh(_)),
+            "the database never bypasses the tunnel"
+        );
+        let (secrets, left) =
+            split_proxy_secret(false, SshSecrets::default(), Some(Secret::new("pp")));
+        assert!(secrets.proxy_password.is_none());
+        assert!(matches!(dialer(None, proxy, left), Dialer::Proxy(_)));
+        assert!(matches!(dialer(None, None, None), Dialer::Direct));
     }
 }

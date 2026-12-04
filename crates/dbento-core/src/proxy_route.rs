@@ -135,7 +135,7 @@ impl ProxyRoute {
     fn check(&self, host: &str) -> Result<(), Failure> {
         let refuse = |m: &str| Err(Failure::Connect(m.to_owned()));
         if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return refuse("the database host holds whitespace or a control character");
+            return refuse("the host holds whitespace or a control character");
         }
         let login = self.login();
         if login.is_some_and(|(_, pw)| pw.contains(['\r', '\n', '\0'])) {
@@ -143,7 +143,7 @@ impl ProxyRoute {
         }
         if self.protocol == Protocol::Socks5 {
             if ip_of(host).is_none() && host.len() > 255 {
-                return refuse("the database host is longer than 255 bytes");
+                return refuse("the host is longer than 255 bytes");
             }
             if login.is_some_and(|(_, pw)| pw.is_empty()) {
                 return refuse("the proxy password is empty; SOCKS5 needs 1 to 255 bytes");

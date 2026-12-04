@@ -377,7 +377,7 @@ impl ProxyKind {
 
 /// A connection's `[connections.<name>.proxy]` table: the proxy its server is reached through.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProxyConfig {
     /// `type`.
     pub kind: ProxyKind,

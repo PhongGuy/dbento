@@ -334,7 +334,7 @@ async fn a_host_or_password_that_could_inject_a_header_is_refused_before_diallin
     for host in ["db\r\nX-Evil: 1", "db x", "db\0"] {
         let m = message(&refused(&http(port, None), host, 5432).await);
         assert_eq!(
-            m, "the database host holds whitespace or a control character",
+            m, "the host holds whitespace or a control character",
             "{host:?}"
         );
     }
@@ -493,7 +493,7 @@ async fn a_domain_bound_address_is_read_whole_and_the_bytes_after_it_reach_the_e
 async fn socks5_refuses_a_host_or_login_over_255_bytes_instead_of_truncating() {
     let port = closed_port();
     let m = message(&refused(&socks(port, None), &"h".repeat(256), 5432).await);
-    assert_eq!(m, "the database host is longer than 255 bytes");
+    assert_eq!(m, "the host is longer than 255 bytes");
     let route = ProxyRoute::new(
         Protocol::Socks5,
         "127.0.0.1",

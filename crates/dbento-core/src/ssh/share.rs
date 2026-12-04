@@ -5,7 +5,7 @@ use super::{ResolvedSsh, SshEnv, SshPrompter};
 use crate::pool::Pool;
 use crate::secrets::SshSecrets;
 use crate::session::ConnectError;
-use crate::workspace::ConnectionConfig;
+use crate::workspace::{ConnectionConfig, ProxyConfig};
 use futures_util::FutureExt as _;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -64,13 +64,14 @@ impl SshLinks {
 }
 
 /// What two sessions must agree on to ride one link: the workspace, the connection whose
-/// login it is, every resolved SSH setting, where SSH reads from, which host keys are trusted,
-/// and whether a person can answer prompts.
+/// login it is, every resolved SSH setting, the proxy the first server is reached through,
+/// where SSH reads from, which host keys are trusted, and whether a person can answer prompts.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct LinkKey {
     workspace: PathBuf,
     owner: String,
     resolved: ResolvedSsh,
+    proxy: Option<ProxyConfig>,
     env: SshEnv,
     known_hosts: [u8; 32],
     prompting: bool,
@@ -89,6 +90,7 @@ pub(super) fn link_key(
         workspace: ws_dir.to_path_buf(),
         owner: conn.secret_owner().to_owned(),
         resolved: resolved.clone(),
+        proxy: conn.proxy().cloned(),
         env: env.clone(),
         known_hosts: known_hosts_digest(env).ok()?,
         prompting,

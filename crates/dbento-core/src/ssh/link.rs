@@ -185,6 +185,20 @@ pub(crate) struct SshLink {
 }
 
 impl SshLink {
+    /// A link with no hops and no target on the current runtime, already closed.
+    #[cfg(test)]
+    pub(crate) fn unopened() -> SshLink {
+        SshLink {
+            hops: Vec::new(),
+            target: None,
+            runtime: tokio::runtime::Handle::current(),
+            channel_timeout: Duration::from_secs(1),
+            route: Vec::new(),
+            retired: AtomicBool::new(false),
+            _proxy: None,
+        }
+    }
+
     /// Reaches the resolved SSH server through each jump host in turn. Every session passes
     /// the host-key gate and signs in within its own connect timeout before the next is
     /// dialled through it; `prompter` answers keyboard-interactive questions, its time paused.
@@ -1067,15 +1081,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_link_without_a_target_is_closed_and_names_no_route() {
-        let link = SshLink {
-            hops: Vec::new(),
-            target: None,
-            runtime: tokio::runtime::Handle::current(),
-            channel_timeout: Duration::from_secs(1),
-            route: Vec::new(),
-            retired: AtomicBool::new(false),
-            _proxy: None,
-        };
+        let link = SshLink::unopened();
         assert!(link.is_closed());
         assert!(link.route().is_empty());
     }
