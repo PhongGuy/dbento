@@ -29,6 +29,7 @@ pub use workspace::{
 
 #[cfg(unix)]
 mod group;
+mod outside;
 mod ssh;
 pub use ssh::{
     ForgetHostKeyError, HostKey, HostKeyProblem, HostKeyStatus, IdentityAgent, MAX_JUMPS,
