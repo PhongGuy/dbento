@@ -1,8 +1,8 @@
 //! `ssh -G` through the system OpenSSH client on a temporary `-F` config: Match exec, `%`
 //! tokens, a refused key, and how its failures read once connecting.
 use dbento_core::{
-    ConnectError, ConnectionConfig, SshEnv, SshHome, SshResolveError, SshSecrets, StatePaths,
-    Workspace, probe_host_key, resolve_ssh,
+    ConnectError, ConnectionConfig, IdentityAgent, SshEnv, SshHome, SshResolveError, SshSecrets,
+    StatePaths, Workspace, probe_host_key, resolve_ssh,
 };
 use std::path::{Path, PathBuf};
 
@@ -224,5 +224,74 @@ fn a_proxycommand_with_a_percent_token_is_refused_as_proxycommand_on_windows() {
     assert!(
         matches!(&e, SshResolveError::Unsupported { construct, .. } if *construct == "ProxyCommand"),
         "{e:?}"
+    );
+}
+
+/// ssh's own lines for `keys` on `alias`, so a failure records the form this platform prints.
+fn raw_lines(ssh: &Path, cfg: &Path, alias: &str, keys: &[&str]) -> String {
+    let out = std::process::Command::new(ssh)
+        .arg("-G")
+        .arg("-F")
+        .arg(cfg)
+        .args(["--", alias])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| keys.iter().any(|k| l.starts_with(&format!("{k} "))))
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+#[test]
+fn identity_keys_resolve_through_the_real_ssh() {
+    let config = "Host a\n  IdentityAgent none\n  IdentitiesOnly yes\n  CertificateFile ~/.ssh/c-%h-cert.pub\n  CertificateFile two-cert.pub\nHost b\n  IdentityAgent $DBENTO_TEST_SOCK\nHost c\n  IdentityAgent /tmp/dbento-agent-%h.sock\nHost d\n  HostName 10.9.9.9\n";
+    let Some((dir, home, ssh)) = fixture(config) else {
+        return;
+    };
+    let cfg = dir.path().join("cfg");
+    let keys = ["identityagent", "identitiesonly", "certificatefile"];
+    let get = |alias: &str| {
+        let seen = raw_lines(&ssh, &cfg, alias, &keys);
+        let r = resolve_ssh(
+            &conn(&format!("host = \"{alias}\"\n")),
+            Path::new("/w"),
+            &home,
+        )
+        .unwrap_or_else(|e| panic!("{alias}: {e}; ssh printed: {seen}"));
+        (r, seen)
+    };
+    let (a, seen) = get("a");
+    assert_eq!(
+        (&a.identity_agent, a.identities_only),
+        (&IdentityAgent::Off, true),
+        "ssh printed: {seen}"
+    );
+    assert_eq!(
+        a.certificate_files,
+        vec![
+            dir.path().join(".ssh/c-a-cert.pub"),
+            dir.path().join("two-cert.pub")
+        ],
+        "ssh printed: {seen}"
+    );
+    let (b, seen) = get("b");
+    assert_eq!(
+        b.identity_agent,
+        IdentityAgent::Var("DBENTO_TEST_SOCK".to_owned()),
+        "ssh printed: {seen}"
+    );
+    let (c, seen) = get("c");
+    assert_eq!(
+        c.identity_agent,
+        IdentityAgent::Socket(PathBuf::from("/tmp/dbento-agent-c.sock")),
+        "ssh printed: {seen}"
+    );
+    let (d, seen) = get("d");
+    assert_eq!(
+        (d.identity_agent, d.identities_only, d.certificate_files),
+        (IdentityAgent::Default, false, Vec::new()),
+        "ssh printed: {seen}"
     );
 }

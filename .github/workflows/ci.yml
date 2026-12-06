@@ -192,7 +192,7 @@ jobs:
           cargo test --locked -p dbento-core --no-default-features --features keychain,update
           --lib --test integration --
           update:: update_check:: update_config:: update_download::
-          update_install:: update_install_kind:: update_manifest:: update_signature:: ssh_openssh_real::
+          update_install:: update_install_kind:: update_manifest:: update_signature:: ssh_openssh_real:: ssh::agent_target::
       # The CLI and app test builds take the test kit's DuckDB, so libduckdb compiles here under cl.exe.
       - name: CLI self-update tests
         run: >-

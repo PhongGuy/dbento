@@ -183,6 +183,8 @@ mod ssh_certs;
 mod ssh_dynamo;
 mod ssh_hop_types;
 mod ssh_host_keys;
+#[cfg(unix)]
+mod ssh_identity;
 mod ssh_jump;
 mod ssh_jump_resolve;
 mod ssh_kbd;

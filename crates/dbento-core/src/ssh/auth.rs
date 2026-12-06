@@ -1,9 +1,10 @@
 //! Signing in to the SSH server once its host key is trusted.
 
-use super::SshEnv;
+use super::agent_target::{Dial, agent_target, dial_plan};
 use super::kbd::{KbdMode, Round, Unanswered, answer_round, kbd_mode};
 use super::link::{Budget, unix_now};
 use super::prompt::SshPrompter;
+use super::{IdentityAgent, SshEnv};
 use crate::numtext::civil;
 use crate::secrets::Secret;
 use crate::session::ConnectError;
@@ -30,6 +31,12 @@ pub(crate) struct Login<'a> {
     pub port: u16,
     pub alias: &'a str,
     pub identity_files: &'a [PathBuf],
+    /// The agent this host's IdentityAgent names, or none, or the environment's default.
+    pub identity_agent: &'a IdentityAgent,
+    /// IdentitiesOnly: the agent offers only keys whose public half an identity file names.
+    pub identities_only: bool,
+    /// CertificateFile: certificates offered with whichever key file or agent key they certify.
+    pub certificate_files: &'a [PathBuf],
     pub auth: Option<SshAuth>,
     pub password: Option<&'a Secret>,
     /// The login a stored password is pinned to when it is withheld from this one.
@@ -70,6 +77,7 @@ pub(crate) async fn authenticate<H: Handler>(
         (None, None) => vec![SshAuth::Agent, SshAuth::Key, SshAuth::Password],
     };
     let mut tries = Tries::new(handle);
+    tries.load_certs(login);
     for method in order {
         let kind = match method {
             SshAuth::Password => MethodKind::Password,
@@ -88,6 +96,7 @@ pub(crate) async fn authenticate<H: Handler>(
             return Ok(());
         }
     }
+    tries.unpaired_certs();
     let pinned = login.hop.is_none().then_some(login.auth).flatten();
     let mode = kbd_mode(
         login.hop.is_some(),
@@ -120,6 +129,19 @@ struct Tries<'h, H: Handler> {
     rsa_hash: Option<Option<HashAlg>>,
     /// The encoded certificates handled so far, so one in the agent and beside a file goes once.
     offered: HashSet<Vec<u8>>,
+    /// The login's CertificateFile certificates that loaded.
+    certs: Vec<CertFile>,
+    /// Which phases compared every key they could see against `certs`: the agent, the files.
+    looked: (bool, bool),
+}
+
+/// A CertificateFile certificate that loaded, and whether some key was paired with it.
+struct CertFile {
+    shown: String,
+    cert: Certificate,
+    paired: bool,
+    /// The agent holds its key, but IdentitiesOnly keeps that key back.
+    fenced: bool,
 }
 
 impl<'h, H: Handler> Tries<'h, H> {
@@ -134,15 +156,136 @@ impl<'h, H: Handler> Tries<'h, H> {
             partial: false,
             rsa_hash: None,
             offered: HashSet::new(),
+            certs: Vec::new(),
+            looked: (false, false),
         }
+    }
+
+    /// Reads each CertificateFile once, recording a step for one that is missing or unreadable.
+    fn load_certs(&mut self, login: &Login<'_>) {
+        for path in login.certificate_files {
+            let shown = key_id_text(&path.display().to_string());
+            if !path.is_file() {
+                let note = if unexpanded(path) {
+                    " (Dbento does not expand `${VAR}` or `~user`)"
+                } else {
+                    ""
+                };
+                self.steps
+                    .push(format!("certificate {shown}: missing{note}"));
+                continue;
+            }
+            match russh::keys::load_openssh_certificate(path) {
+                Ok(cert) => self.certs.push(CertFile {
+                    shown,
+                    cert,
+                    paired: false,
+                    fenced: false,
+                }),
+                Err(e) => self
+                    .steps
+                    .push(format!("certificate {shown}: unreadable ({e})")),
+            }
+        }
+    }
+
+    /// Offers CertificateFile certificate `at` with the opened `key` and marks it paired.
+    async fn offer_cert_file(
+        &mut self,
+        login: &Login<'_>,
+        at: usize,
+        key: &Arc<PrivateKey>,
+        key_label: &str,
+    ) -> bool {
+        let Some(file) = self.certs.get_mut(at) else {
+            return false;
+        };
+        file.paired = true;
+        let (cert, shown) = (file.cert.clone(), file.shown.clone());
+        self.offer_file_cert(login, key, cert, &shown, key_label)
+            .await
+    }
+
+    /// A certificate nothing paired gets one step once sign-in has tried every key, naming only
+    /// the places that were actually searched for its key.
+    fn unpaired_certs(&mut self) {
+        let tail = unpaired_tail(self.looked);
+        for file in self.certs.iter().filter(|f| !f.paired) {
+            let tail = if file.fenced {
+                "its key is in the agent, but IdentitiesOnly keeps it back"
+            } else {
+                tail
+            };
+            self.steps
+                .push(format!("certificate {}: {tail}", file.shown));
+        }
+    }
+
+    /// Offers each unpaired CertificateFile certificate whose key the agent holds plain, before
+    /// the agent's own identities; true on sign-in, and on an agent error `Err` with its step.
+    async fn agent_certs(
+        &mut self,
+        login: &Login<'_>,
+        agent: &mut Agent,
+        ids: &[AgentIdentity],
+    ) -> Result<bool, ()> {
+        for at in 0..self.certs.len() {
+            if self.moved_on() {
+                break;
+            }
+            if self.certs[at].paired || !holds_plain(ids, &self.certs[at].cert) {
+                continue;
+            }
+            self.certs[at].paired = true;
+            let (cert, shown) = (self.certs[at].cert.clone(), self.certs[at].shown.clone());
+            if !self.first_sight(&cert) {
+                continue;
+            }
+            let own = cert.public_key();
+            if let Some(why) = cert_unusable(&cert, own, &shown, unix_now(), false) {
+                self.steps.push(format!("certificate {shown}: {why}"));
+                continue;
+            }
+            let hash = self.hash_for(&PublicKey::new(own.clone(), "")).await;
+            let result = self
+                .handle
+                .authenticate_certificate_with(
+                    login.user.to_owned(),
+                    cert,
+                    hash,
+                    &mut PlainKeySigner(agent),
+                )
+                .await;
+            match result {
+                Ok(result) => match self.outcome(result) {
+                    None => return Ok(true),
+                    Some(outcome) => self.steps.push(format!("certificate {shown}: {outcome}")),
+                },
+                Err(e) => {
+                    self.steps.push(format!("certificate {shown}: {e}"));
+                    return Err(());
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Offers the agent's certificates and keys in `agent_order`, so a crowded agent does not
     /// spend the server's tries on strangers. Each certificate gets its own step; plain keys
     /// share one count.
     async fn agent(&mut self, login: &Login<'_>, env: &SshEnv) -> bool {
-        let Some(mut agent) = connect_agent(env).await else {
-            self.steps.push("agent: none reachable".to_owned());
+        // The host's IdentityAgent alone decides which agent is asked; a named one that does
+        // not answer ends the phase rather than falling back to the default agent.
+        let target = agent_target(login.identity_agent, env.agent(), &|n| env.var(n));
+        let plan = match dial_plan(&target, cfg!(windows)) {
+            Ok(plan) => plan,
+            Err(step) => {
+                self.steps.push(step);
+                return false;
+            }
+        };
+        let Some(mut agent) = connect_agent(&plan.dials).await else {
+            self.steps.push(plan.unreachable);
             return false;
         };
         let ids = match agent.request_identities().await {
@@ -153,12 +296,39 @@ impl<'h, H: Handler> Tries<'h, H> {
             }
         };
         if ids.is_empty() {
+            self.looked.0 = true;
             self.steps.push("agent: holds no keys".to_owned());
             return false;
         }
-        let wanted = login.identity_files.first().and_then(|p| public_half(p));
+        // Every identity file's public half is wanted first, and under IdentitiesOnly it is
+        // also the fence: an agent key no file names is never offered.
+        let listed: Vec<KeyData> = login
+            .identity_files
+            .iter()
+            .filter_map(|p| public_half(p))
+            .map(|k| k.key_data().clone())
+            .collect();
+        let before = ids.clone();
+        let (ids, dropped) = fence(ids, login.identities_only, &listed);
+        for file in &mut self.certs {
+            file.fenced = holds_plain(&before, &file.cert) && !holds_plain(&ids, &file.cert);
+        }
+        if dropped > 0 {
+            self.steps.push(format!(
+                "agent: {dropped} identities not offered (IdentitiesOnly)"
+            ));
+        }
+        // A CertificateFile certificate goes ahead of the agent's own identities, so a crowded
+        // agent cannot spend the server's tries before it.
+        match self.agent_certs(login, &mut agent, &ids).await {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(()) => return false,
+        }
+        // Only a pairing pass that reached every certificate searched the agent for them.
+        self.looked.0 = !self.moved_on();
         let mut plain = 0;
-        for id in agent_order(ids, wanted.as_ref().map(PublicKey::key_data)) {
+        for id in agent_order(ids, &listed) {
             if self.moved_on() {
                 break;
             }
@@ -223,6 +393,8 @@ impl<'h, H: Handler> Tries<'h, H> {
         }
         let phrases = passphrases(login.hop_passphrase, login.passphrase);
         let stored = phrases.iter().flatten().count();
+        // A key that stays closed may be the one a CertificateFile certifies.
+        let mut all_opened = true;
         for path in login.identity_files {
             if self.moved_on() {
                 break;
@@ -237,9 +409,18 @@ impl<'h, H: Handler> Tries<'h, H> {
                 self.steps.push(format!("key {shown}: missing{note}"));
                 continue;
             }
+            // A public key as IdentityFile names a key the agent signs with; there is no
+            // private half here to open.
+            if russh::keys::load_public_key(path).is_ok() {
+                self.steps.push(format!(
+                    "key {shown}: a public key; its private half must be in the agent"
+                ));
+                continue;
+            }
             let key = match open_key(path, &phrases) {
                 Ok(key) => key,
                 Err(russh::keys::Error::KeyIsEncrypted) => {
+                    all_opened = false;
                     self.want_passphrase = true;
                     self.steps
                         .push(format!("key {shown}: needs its passphrase"));
@@ -247,6 +428,7 @@ impl<'h, H: Handler> Tries<'h, H> {
                 }
                 // With a passphrase stored, a key that will not open may be holding a stale one.
                 Err(e) if stored > 0 => {
+                    all_opened = false;
                     self.want_passphrase = true;
                     let noun = if stored > 1 {
                         "passphrases"
@@ -258,11 +440,29 @@ impl<'h, H: Handler> Tries<'h, H> {
                     continue;
                 }
                 Err(e) => {
+                    all_opened = false;
                     self.steps.push(format!("key {shown}: unreadable ({e})"));
                     continue;
                 }
             };
             let key = Arc::new(key);
+            // CertificateFile certificates for this key go first, then the one beside it.
+            let label = path.display().to_string();
+            let mine = key.public_key().key_data();
+            let matching: Vec<usize> = (0..self.certs.len())
+                .filter(|&at| self.certs[at].cert.public_key() == mine)
+                .collect();
+            for at in matching {
+                if self.moved_on() {
+                    break;
+                }
+                if self.offer_cert_file(login, at, &key, &label).await {
+                    return true;
+                }
+            }
+            if self.moved_on() {
+                break;
+            }
             if self.cert_beside(login, path, &key).await {
                 return true;
             }
@@ -279,6 +479,7 @@ impl<'h, H: Handler> Tries<'h, H> {
                 Err(e) => self.steps.push(format!("key {shown}: {e}")),
             }
         }
+        self.looked.1 = all_opened && !self.moved_on();
         false
     }
 
@@ -300,12 +501,26 @@ impl<'h, H: Handler> Tries<'h, H> {
                 return false;
             }
         };
+        let label = path.display().to_string();
+        self.offer_file_cert(login, key, cert, &shown.to_string(), &label)
+            .await
+    }
+
+    /// Offers a certificate read from `shown` with the opened `key` (named `key_label`), unless
+    /// it was already offered or is unusable; any outcome but success is a step.
+    async fn offer_file_cert(
+        &mut self,
+        login: &Login<'_>,
+        key: &Arc<PrivateKey>,
+        cert: Certificate,
+        shown: &str,
+        key_label: &str,
+    ) -> bool {
         if !self.first_sight(&cert) {
             return false;
         }
-        let label = path.display().to_string();
         let mine = key.public_key().key_data();
-        if let Some(why) = cert_unusable(&cert, mine, &label, unix_now(), true) {
+        if let Some(why) = cert_unusable(&cert, mine, key_label, unix_now(), true) {
             self.steps.push(format!("certificate {shown}: {why}"));
             return false;
         }
@@ -648,6 +863,57 @@ fn cert_unusable(
     None
 }
 
+/// The tail of an unpaired CertificateFile's step, given whether the agent and every identity
+/// file were searched for its key.
+fn unpaired_tail(looked: (bool, bool)) -> &'static str {
+    match looked {
+        (true, true) => "no private key for it (neither an IdentityFile nor in the agent)",
+        (true, false) => "no private key for it in the agent (not every IdentityFile was searched)",
+        (false, true) => {
+            "no private key for it among the identity files (the agent was not searched)"
+        }
+        (false, false) => {
+            "not offered (neither the agent nor every IdentityFile was searched for its key)"
+        }
+    }
+}
+
+/// Whether `ids` lists `cert`'s key as a plain key.
+fn holds_plain(ids: &[AgentIdentity], cert: &Certificate) -> bool {
+    ids.iter().any(|id| match id {
+        AgentIdentity::PublicKey { key, .. } => key.key_data() == cert.public_key(),
+        AgentIdentity::Certificate { .. } => false,
+    })
+}
+
+/// Signs a certificate sign-in with the plain key the agent holds, as `ssh` does: an agent
+/// signs only for the exact key blob it was given.
+struct PlainKeySigner<'a>(&'a mut Agent);
+
+impl russh::Signer for PlainKeySigner<'_> {
+    type Error = russh::AgentAuthError;
+
+    fn auth_sign(
+        &mut self,
+        key: &AgentIdentity,
+        hash_alg: Option<HashAlg>,
+        to_sign: Vec<u8>,
+    ) -> impl Future<Output = Result<Vec<u8>, Self::Error>> + Send {
+        let plain = match key {
+            AgentIdentity::Certificate { certificate, .. } => {
+                AgentIdentity::from(PublicKey::new(certificate.public_key().clone(), ""))
+            }
+            AgentIdentity::PublicKey { .. } => key.clone(),
+        };
+        async move {
+            self.0
+                .sign_request(&plain, hash_alg, to_sign)
+                .await
+                .map_err(Into::into)
+        }
+    }
+}
+
 /// `YYYY-MM-DD HH:MM:SS UTC` from Unix seconds; `u64::MAX`, OpenSSH's "no end", is "forever".
 fn utc_text(secs: u64) -> String {
     if secs == u64::MAX {
@@ -659,19 +925,19 @@ fn utc_text(secs: u64) -> String {
     format!("{year:04}-{month:02}-{day:02} {h:02}:{m:02}:{s:02} UTC")
 }
 
-/// Offering order: certificates for `wanted`, `wanted` itself, other certificates, other keys;
-/// the agent's order is kept within each group.
-fn agent_order(mut ids: Vec<AgentIdentity>, wanted: Option<&KeyData>) -> Vec<AgentIdentity> {
+/// Offering order: certificates for any `wanted` key, the `wanted` keys, other certificates,
+/// other keys; the agent's order is kept within each group.
+fn agent_order(mut ids: Vec<AgentIdentity>, wanted: &[KeyData]) -> Vec<AgentIdentity> {
     ids.sort_by_key(|id| match id {
         AgentIdentity::Certificate { certificate, .. } => {
-            if wanted == Some(certificate.public_key()) {
+            if wanted.contains(certificate.public_key()) {
                 0
             } else {
                 2
             }
         }
         AgentIdentity::PublicKey { key, .. } => {
-            if wanted == Some(key.key_data()) {
+            if wanted.contains(key.key_data()) {
                 1
             } else {
                 3
@@ -681,13 +947,33 @@ fn agent_order(mut ids: Vec<AgentIdentity>, wanted: Option<&KeyData>) -> Vec<Age
     ids
 }
 
+/// Under IdentitiesOnly, the agent identities whose key, or whose certificate's key, is in
+/// `listed`, and how many were dropped; every identity and 0 otherwise.
+fn fence(ids: Vec<AgentIdentity>, only: bool, listed: &[KeyData]) -> (Vec<AgentIdentity>, usize) {
+    if !only {
+        return (ids, 0);
+    }
+    let total = ids.len();
+    let kept: Vec<AgentIdentity> = ids
+        .into_iter()
+        .filter(|id| match id {
+            AgentIdentity::Certificate { certificate, .. } => {
+                listed.contains(certificate.public_key())
+            }
+            AgentIdentity::PublicKey { key, .. } => listed.contains(key.key_data()),
+        })
+        .collect();
+    let dropped = total - kept.len();
+    (kept, dropped)
+}
+
 /// A certificate's wire encoding, the identity the offered set compares.
 fn cert_bytes(cert: &Certificate) -> Option<Vec<u8>> {
     cert.to_bytes().ok()
 }
 
 /// A key id fit for a step: no control or Unicode format (Cf) characters, at most 256 left.
-fn key_id_text(id: &str) -> String {
+pub(super) fn key_id_text(id: &str) -> String {
     id.chars()
         .filter(|&c| !c.is_control() && !is_format_char(c))
         .take(256)
@@ -776,44 +1062,53 @@ fn open_key(path: &Path, phrases: &[Option<&str>]) -> Result<PrivateKey, russh::
     Err(last)
 }
 
-/// The ssh-agent: the configured socket on Unix, OpenSSH's pipe then Pageant on Windows.
-async fn connect_agent(env: &SshEnv) -> Option<Agent> {
-    #[cfg(unix)]
-    {
-        let socket = env.agent()?;
-        AgentClient::connect_uds(socket)
-            .await
-            .ok()
-            .map(AgentClient::dynamic)
-    }
-    #[cfg(windows)]
-    {
-        let pipe = env.agent().map_or_else(
-            || r"\\.\pipe\openssh-ssh-agent".into(),
-            |p| p.as_os_str().to_owned(),
-        );
-        if let Ok(pipe) = AgentClient::connect_named_pipe(pipe).await {
-            return Some(pipe.dynamic());
+/// The first of `dials` that answers, in order. Unix reaches agents only over sockets and
+/// Windows only over named pipes and Pageant, so the other platform's dials are skipped.
+async fn connect_agent(dials: &[Dial]) -> Option<Agent> {
+    for dial in dials {
+        match dial {
+            #[cfg(unix)]
+            Dial::Uds(socket) => {
+                if let Ok(agent) = AgentClient::connect_uds(socket).await {
+                    return Some(agent.dynamic());
+                }
+            }
+            #[cfg(windows)]
+            Dial::Pipe(pipe) => {
+                if let Ok(agent) = AgentClient::connect_named_pipe(pipe).await {
+                    return Some(agent.dynamic());
+                }
+            }
+            #[cfg(windows)]
+            Dial::Pageant => {
+                if let Ok(agent) = AgentClient::connect_pageant().await {
+                    return Some(agent.dynamic());
+                }
+            }
+            #[cfg(not(unix))]
+            Dial::Uds(_) => {}
+            #[cfg(not(windows))]
+            Dial::Pipe(_) | Dial::Pageant => {}
         }
-        AgentClient::connect_pageant()
-            .await
-            .ok()
-            .map(AgentClient::dynamic)
     }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = env;
-        None
-    }
+    None
 }
 
-/// An identity file's public key: `<path>.pub`, else the private key's own when it opens
-/// without a passphrase.
+/// An identity file's public key: `<path>.pub`, the file itself as a public key, the clear
+/// public section of an OpenSSH private key (encrypted or not), else an unencrypted legacy key.
+/// No passphrase is ever tried.
 fn public_half(path: &Path) -> Option<PublicKey> {
     let mut pub_path = path.as_os_str().to_owned();
     pub_path.push(".pub");
     russh::keys::load_public_key(PathBuf::from(pub_path))
+        .or_else(|_| russh::keys::load_public_key(path))
         .ok()
+        .or_else(|| {
+            let text = std::fs::read_to_string(path).ok()?;
+            PrivateKey::from_openssh(&text)
+                .ok()
+                .map(|k| k.public_key().clone())
+        })
         .or_else(|| {
             russh::keys::load_secret_key(path, None)
                 .ok()
@@ -911,6 +1206,21 @@ mod tests {
     }
 
     #[test]
+    fn an_unpaired_certificate_names_only_the_places_searched_for_its_key() {
+        // The podman tests pin the files-only and nothing-searched wordings.
+        assert_eq!(
+            unpaired_tail((true, true)),
+            "no private key for it (neither an IdentityFile nor in the agent)",
+            "both searched"
+        );
+        assert_eq!(
+            unpaired_tail((true, false)),
+            "no private key for it in the agent (not every IdentityFile was searched)",
+            "only the agent searched"
+        );
+    }
+
+    #[test]
     fn utc_text_reads_like_a_clock_and_the_end_of_time_is_forever() {
         assert_eq!(utc_text(0), "1970-01-01 00:00:00 UTC");
         assert_eq!(utc_text(T1), "2000-01-02 00:00:00 UTC");
@@ -965,10 +1275,11 @@ mod tests {
             }
             AgentIdentity::PublicKey { .. } => "key other".to_owned(),
         };
-        let order: Vec<String> = agent_order(ids.clone(), Some(wanted.public_key().key_data()))
-            .iter()
-            .map(label)
-            .collect();
+        let order: Vec<String> =
+            agent_order(ids.clone(), &[wanted.public_key().key_data().clone()])
+                .iter()
+                .map(label)
+                .collect();
         assert_eq!(
             order,
             [
@@ -978,7 +1289,7 @@ mod tests {
                 "key other"
             ]
         );
-        let order: Vec<String> = agent_order(ids, None).iter().map(label).collect();
+        let order: Vec<String> = agent_order(ids, &[]).iter().map(label).collect();
         assert_eq!(
             order,
             [
@@ -1005,5 +1316,106 @@ mod tests {
         let c = user_cert(&seeded(1), &seeded(9), CertType::User, "u");
         assert_eq!(cert_bytes(&c), c.to_bytes().ok());
         assert!(cert_bytes(&c).is_some_and(|b| !b.is_empty()));
+    }
+
+    fn label(id: &AgentIdentity) -> String {
+        match id {
+            AgentIdentity::Certificate { certificate, .. } => {
+                format!("cert {}", certificate.key_id())
+            }
+            AgentIdentity::PublicKey { key, .. } => {
+                format!("key {}", key.fingerprint(HashAlg::Sha256))
+            }
+        }
+    }
+
+    #[test]
+    fn identities_only_keeps_listed_keys_and_their_certificates() {
+        let (listed, other, ca) = (seeded(1), seeded(2), seeded(9));
+        let ids = vec![
+            AgentIdentity::from(other.public_key().clone()),
+            AgentIdentity::from(listed.public_key().clone()),
+            AgentIdentity::from(user_cert(&listed, &ca, CertType::User, "listed-cert")),
+            AgentIdentity::from(user_cert(&other, &ca, CertType::User, "other-cert")),
+        ];
+        let keep = [listed.public_key().key_data().clone()];
+        let (kept, dropped) = fence(ids.clone(), true, &keep);
+        let want = [
+            format!("key {}", listed.public_key().fingerprint(HashAlg::Sha256)),
+            "cert listed-cert".to_owned(),
+        ];
+        assert_eq!(kept.iter().map(label).collect::<Vec<_>>(), want);
+        assert_eq!(dropped, 2);
+        let (all, none) = fence(ids.clone(), false, &keep);
+        assert_eq!(
+            (all.len(), none),
+            (4, 0),
+            "IdentitiesOnly no keeps everything"
+        );
+        let (kept, dropped) = fence(ids, true, &[]);
+        assert_eq!(
+            (kept.len(), dropped),
+            (0, 4),
+            "an unknown public half matches nothing"
+        );
+    }
+
+    #[test]
+    fn every_listed_key_is_wanted_first() {
+        let (a, b, c) = (seeded(1), seeded(2), seeded(3));
+        let ids = vec![
+            AgentIdentity::from(c.public_key().clone()),
+            AgentIdentity::from(b.public_key().clone()),
+            AgentIdentity::from(a.public_key().clone()),
+        ];
+        let wanted = [
+            a.public_key().key_data().clone(),
+            b.public_key().key_data().clone(),
+        ];
+        let order: Vec<String> = agent_order(ids, &wanted).iter().map(label).collect();
+        let fp = |k: &PrivateKey| format!("key {}", k.public_key().fingerprint(HashAlg::Sha256));
+        assert_eq!(
+            order,
+            [fp(&b), fp(&a), fp(&c)],
+            "agent order kept within a group"
+        );
+    }
+
+    #[test]
+    fn the_public_half_comes_from_beside_the_file_itself_or_an_encrypted_keys_clear_section() {
+        use russh::keys::ssh_key::{Cipher, Kdf, LineEnding};
+        let dir = tempfile::tempdir().unwrap();
+        let key = seeded(4);
+        let want = Some(key.public_key().key_data().clone());
+        let half = |p: &Path| public_half(p).map(|k| k.key_data().clone());
+        let openssh_pub = key.public_key().to_openssh().unwrap();
+        let beside = dir.path().join("beside");
+        std::fs::write(&beside, "not a key").unwrap();
+        std::fs::write(dir.path().join("beside.pub"), &openssh_pub).unwrap();
+        assert_eq!(half(&beside), want, "<path>.pub");
+        let only_pub = dir.path().join("only.pub");
+        std::fs::write(&only_pub, &openssh_pub).unwrap();
+        assert_eq!(half(&only_pub), want, "the IdentityFile is the public key");
+        let locked = key
+            .encrypt_with(
+                Cipher::Aes256Ctr,
+                Kdf::Bcrypt {
+                    salt: vec![7; 16],
+                    rounds: 4,
+                },
+                0x0102_0304,
+                "pw",
+            )
+            .unwrap();
+        let enc = dir.path().join("enc");
+        std::fs::write(&enc, locked.to_openssh(LineEnding::LF).unwrap().as_bytes()).unwrap();
+        assert_eq!(
+            half(&enc),
+            want,
+            "an encrypted key's public section needs no passphrase"
+        );
+        let junk = dir.path().join("junk");
+        std::fs::write(&junk, "garbage").unwrap();
+        assert_eq!(half(&junk), None);
     }
 }
