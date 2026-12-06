@@ -357,6 +357,11 @@ No secret is ever written in `dbento.toml`.
   letters, digits or `_`, such as `DBENTO_SECRET_SHARED`. Loading accepts any name; the refusal
   happens when the secret is read, fails only that connection, and does not quote the refused
   name. The message names the `DBENTO_SECRET_<NAME>` variable to export instead.
+- A secret read from the environment, through `{ env }` or the `DBENTO_SECRET_<NAME>`,
+  `DBENTO_SSH_PASSWORD_<NAME>` and `DBENTO_PROXY_PASSWORD_<NAME>` fallbacks, is pinned on each
+  machine to the target it was first sent to. A connection that later points the same variable
+  at another target is refused before connecting until `dbento secret pin <connection>` confirms
+  the new target. Key passphrase variables are not pinned.
 - A MongoDB `uri` is refused with `secret` (key `uri`) when any `:` appears anywhere before its
   last `@`, since a password may hold `/` and `?`. This also refuses an `@` written after a
   `host:port`, as in `mongodb://h:27017/db?appName=a@b`: write that `@` as `%40`. The uri is
