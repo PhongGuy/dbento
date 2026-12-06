@@ -5,10 +5,11 @@ use std::sync::OnceLock;
 
 use anyhow::{Context, bail};
 use dbento_core::{
-    Adopted, ConnectError, ConnectionConfig, EnvTargets, EnvUse, FileEnvTargets, HintAudience,
-    KeychainStore, Secret, SecretError, SecretKey, SecretSource, SecretStore, SshHome, StatePaths,
-    TimedStore, Workspace, env_target_fix, is_env_secret_name, pin_env_target, pinned_env_uses,
-    resolve_ssh, ssh_password_env_var,
+    Adopted, ConnectError, ConnectionConfig, EnvTarget, EnvTargets, EnvUse, FileEnvTargets,
+    HintAudience, KeychainStore, Secret, SecretError, SecretKey, SecretSource, SecretStore,
+    SshHome, StatePaths, TimedStore, Workspace, database_env_var, env_target_fix,
+    is_env_secret_name, pin_env_target, pinned_env_uses, proxy_password_env_var, resolve_ssh,
+    ssh_password_env_var,
 };
 
 /// The platform keychain, opened on first use so a SQLite run never touches it.
@@ -583,6 +584,20 @@ pub(crate) struct PinPlan {
     pub(crate) env: Vec<EnvUse>,
 }
 
+impl PinPlan {
+    /// The question a terminal answers before `name`'s planned secrets are pinned.
+    pub(crate) fn question(&self, name: &str) -> String {
+        let saved = self
+            .keychain
+            .then(|| format!("the saved password of '{name}'"));
+        let names: Vec<_> = saved
+            .into_iter()
+            .chain(self.env.iter().map(|u| u.variable.clone()))
+            .collect();
+        format!("send {} to this server?", names.join(" and "))
+    }
+}
+
 /// Refuses an undeclared name, nothing to pin (no legacy keychain entry and no set variable),
 /// and any confirmation without `yes` or `terminal`; never writes. A `secret = { env }`
 /// connection never asks the store; an Unavailable keychain counts as no keychain work. The SSH
@@ -601,21 +616,34 @@ pub(crate) fn plan_pin(
         anyhow::anyhow!("no such connection in dbento.toml; see `dbento connections`")
     })?;
     let target = pin_target(conn);
-    let keychain = keychain_connection(ws, name).is_ok()
+    let keychain_source = keychain_connection(ws, name).is_ok();
+    let keychain = keychain_source
         && match store.get(&SecretKey::legacy_password(ws.dir(), name)) {
             Ok(found) => found.is_some(),
             Err(SecretError::Unavailable { .. }) => false,
             Err(e) => return Err(e.into()),
         };
     // Resolving the tunnel may run `ssh -G`, so it waits until its password is known to be set.
-    let resolved = home
-        .filter(|_| env(&ssh_password_env_var(conn.secret_owner())).is_some())
-        .and_then(|home| resolve_ssh(conn, ws.dir(), home).ok());
-    let env = pinned_env_uses(conn, resolved.as_ref(), env);
-    if !keychain && env.is_empty() {
-        bail!(
-            "connection {name:?} has no password saved before pinning and no environment secret set, so there is nothing to pin"
-        );
+    // A set password whose tunnel cannot be resolved keeps the reason for the refusal below.
+    let ssh_variable = conn
+        .ssh()
+        .map(|_| ssh_password_env_var(conn.secret_owner()));
+    let ssh = ssh_variable
+        .as_deref()
+        .filter(|v| env(v).is_some())
+        .map(|_| match home {
+            None => Err("no home folder to read the SSH config from".to_owned()),
+            Some(home) => resolve_ssh(conn, ws.dir(), home).map_err(|e| e.to_string()),
+        });
+    let uses = pinned_env_uses(conn, ssh.as_ref().and_then(|r| r.as_ref().ok()), env);
+    if !keychain && uses.is_empty() {
+        bail!(nothing_to_pin(
+            name,
+            conn,
+            keychain_source,
+            ssh_variable,
+            ssh.and_then(Result::err),
+        ));
     }
     if !yes && !terminal {
         let saved =
@@ -623,7 +651,7 @@ pub(crate) fn plan_pin(
         let what = saved
             .into_iter()
             .chain(
-                env.iter()
+                uses.iter()
                     .map(|u| format!("{} may be sent to {}", u.variable, u.target.readable())),
             )
             .collect::<Vec<_>>()
@@ -634,8 +662,45 @@ pub(crate) fn plan_pin(
         target,
         ask: !yes,
         keychain,
-        env,
+        env: uses,
     })
+}
+
+/// Why `secret pin name` has nothing to do, naming each variable it checked but never a value.
+/// `unpinnable` is why a set SSH password could not be tied to its tunnel.
+fn nothing_to_pin(
+    name: &str,
+    conn: &ConnectionConfig,
+    keychain_source: bool,
+    ssh_variable: Option<String>,
+    unpinnable: Option<String>,
+) -> String {
+    let proxy = EnvTarget::proxy(conn).map(|_| proxy_password_env_var(conn.secret_owner()));
+    let (ssh_unset, ssh_set) = match unpinnable {
+        Some(reason) => (None, ssh_variable.map(|v| (v, reason))),
+        None => (ssh_variable, None),
+    };
+    let unset: Vec<_> = [database_env_var(conn), ssh_unset, proxy]
+        .into_iter()
+        .flatten()
+        .map(|v| format!("${v}"))
+        .collect();
+    let mut causes = Vec::new();
+    if keychain_source {
+        causes.push(format!("'{name}' has no password saved before pinning"));
+    }
+    match unset.as_slice() {
+        [] => {}
+        [one] => causes.push(format!("{one} is not set")),
+        [rest @ .., last] => causes.push(format!("{} and {last} are not set", rest.join(", "))),
+    }
+    if let Some((variable, reason)) = ssh_set {
+        causes.push(format!("${variable} is set but cannot be pinned: {reason}"));
+    }
+    if causes.is_empty() {
+        return format!("nothing to pin: '{name}' sends no secret");
+    }
+    format!("nothing to pin: {}", causes.join(" and "))
 }
 
 /// Adds each planned variable's target; returns the variable names.
@@ -1168,6 +1233,95 @@ mod tests {
             with.env[1].target.readable().contains("ops@bastion:22"),
             "{}",
             with.env[1].target.readable()
+        );
+    }
+
+    #[test]
+    fn nothing_to_pin_names_the_variables_it_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("dbento.toml"),
+            format!(
+                "{TOML}[connections.e]\nengine = \"postgres\"\nhost = \"h\"\ndatabase = \"d\"\nuser = \"u\"\nsecret = {{ env = \"DBENTO_SECRET_E\" }}\n[connections.t]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.t.ssh]\nhost = \"bastion\"\n[connections.t.proxy]\ntype = \"http\"\nhost = \"proxy.corp\"\nport = 3128\nuser = \"alice\"\n"
+            ),
+        )
+        .unwrap();
+        let ws = Workspace::open(dir.path()).unwrap();
+        let refusal = |name: &str| {
+            plan_pin(&ws, name, &MemoryStore::new(), &|_| None, None, true, true)
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            refusal("kc"),
+            "nothing to pin: 'kc' has no password saved before pinning and $DBENTO_SECRET_KC is not set"
+        );
+        assert_eq!(refusal("e"), "nothing to pin: $DBENTO_SECRET_E is not set");
+        assert_eq!(
+            refusal("t"),
+            "nothing to pin: 't' has no password saved before pinning and $DBENTO_SECRET_T, $DBENTO_SSH_PASSWORD_T and $DBENTO_PROXY_PASSWORD_T are not set"
+        );
+        for name in ["none", "lite"] {
+            assert_eq!(
+                refusal(name),
+                format!("nothing to pin: '{name}' sends no secret")
+            );
+        }
+    }
+
+    #[test]
+    fn a_set_ssh_password_that_cannot_be_pinned_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("dbento.toml"), format!("{TOML}{TUN}")).unwrap();
+        let ws = Workspace::open(dir.path()).unwrap();
+        let set = |v: &str| (v == "DBENTO_SSH_PASSWORD_TUN").then(|| "x".to_owned());
+        let homeless = plan_pin(&ws, "tun", &Locked, &set, None, true, false)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            homeless,
+            "nothing to pin: $DBENTO_SSH_PASSWORD_TUN is set but cannot be pinned: no home folder to read the SSH config from"
+        );
+        let home_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home_dir.path().join(".ssh")).unwrap();
+        std::fs::write(
+            home_dir.path().join(".ssh/config"),
+            "Host bastion\n  ProxyCommand ssh -W %h:%p hop\n",
+        )
+        .unwrap();
+        let home = dbento_core::SshHome::new(home_dir.path(), "tester");
+        let unresolved = plan_pin(&ws, "tun", &Locked, &set, Some(&home), true, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unresolved.starts_with(
+                "nothing to pin: $DBENTO_SSH_PASSWORD_TUN is set but cannot be pinned: "
+            ) && unresolved.contains("ProxyCommand"),
+            "{unresolved}"
+        );
+    }
+
+    #[test]
+    fn a_legacy_password_and_a_variable_are_confirmed_together() {
+        let (_d, ws) = ws();
+        let store = MemoryStore::new();
+        store.set(&legacy(&ws, "kc"), &Secret::new("x")).unwrap();
+        let set = |v: &str| (v == "DBENTO_SECRET_KC").then(|| "x".to_owned());
+        let e = plan_pin(&ws, "kc", &store, &set, None, false, false)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            e,
+            "no terminal to confirm that the saved password of \"kc\" may be sent to postgres u@h:5432/d and DBENTO_SECRET_KC may be sent to postgres u@h:5432/d; check the target, then pass --yes"
+        );
+        assert!(
+            store.get(&pinned(&ws, "kc")).unwrap().is_none(),
+            "nothing was pinned"
+        );
+        let plan = plan_pin(&ws, "kc", &store, &set, None, false, true).unwrap();
+        assert_eq!(
+            plan.question("kc"),
+            "send the saved password of 'kc' and DBENTO_SECRET_KC to this server?"
         );
     }
 

@@ -102,3 +102,15 @@ fn secret_pin_with_nothing_to_pin_fails_and_says_so() {
     assert!(stderr(&out).contains("nothing to pin"), "{}", stderr(&out));
     assert!(!state.path().join("env_secret_targets").exists());
 }
+
+#[test]
+fn secret_pin_without_a_terminal_or_yes_refuses_and_records_nothing() {
+    let state = tempfile::tempdir().unwrap();
+    let ws = write_tree(&[("dbento.toml", toml("127.0.0.1").as_str())]);
+    let out = run(ws.path(), state.path(), &["secret", "pin", "pg"]);
+    assert!(!out.status.success(), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("--yes") && err.contains(VAR), "{err}");
+    assert!(!err.contains(VALUE), "{err}");
+    assert!(!state.path().join("env_secret_targets").exists());
+}

@@ -711,15 +711,7 @@ async fn pin_secret(ws: &Workspace, conn: &str, yes: bool) -> anyhow::Result<Exi
     if plan.ask {
         let interrupt = interrupt::Interrupt::install()
             .map_err(|e| anyhow::Error::new(e).context("cannot handle Ctrl-C"))?;
-        let saved = plan
-            .keychain
-            .then(|| format!("the saved password of '{conn}'"));
-        let names: Vec<_> = saved
-            .into_iter()
-            .chain(plan.env.iter().map(|u| u.variable.clone()))
-            .collect();
-        let question = format!("send {} to this server?", names.join(" and "));
-        if !confirm::confirm(&question, false, &interrupt).await {
+        if !confirm::confirm(&plan.question(conn), false, &interrupt).await {
             return Ok(Exit::Refused);
         }
     }
