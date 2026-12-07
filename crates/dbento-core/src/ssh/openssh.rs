@@ -10,12 +10,14 @@ use std::time::Instant;
 const STDOUT_CAP: usize = 256 * 1024;
 
 /// How much stderr a reader keeps; the rest is drained so ssh never blocks on it.
+#[cfg(unix)]
 pub(super) const STDERR_CAP: usize = 64 * 1024;
 
 /// The stderr lines an error message keeps.
 const STDERR_LINES: usize = 20;
 
 /// The least time the pipe readers get after ssh exits.
+#[cfg(unix)]
 pub(super) use crate::outside::PIPE_GRACE;
 
 /// The client's file name in a PATH entry.
