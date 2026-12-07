@@ -507,7 +507,8 @@ impl Driver for RedisSession {
                     | ConnectError::SshPromptCancelled { .. }
                     | ConnectError::SshPromptTimedOut { .. }
                     | ConnectError::ProxyConnect { .. }
-                    | ConnectError::ProxyAuth { .. }) => other,
+                    | ConnectError::ProxyAuth { .. }
+                    | ConnectError::AiAccess { .. }) => other,
                 })?;
             (Some(found.level), found.unprobeable)
         } else {

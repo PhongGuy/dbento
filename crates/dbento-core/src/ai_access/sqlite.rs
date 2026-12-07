@@ -12,10 +12,6 @@ use crate::workspace::HiddenColumn;
 /// Installs, for the connection's life, an authorizer that returns Deny (never Ignore) for a
 /// Read of a hidden (table, column) compared ignoring ASCII case, any Read of sqlite_stat3 or
 /// sqlite_stat4, Attach, and AlterTable on a table holding a hidden column; Allow otherwise.
-#[allow(
-    dead_code,
-    reason = "the SQLite open path installs it once sessions carry an AI identity"
-)]
 pub(crate) fn install(conn: &mut Connection, hidden: &[HiddenColumn]) -> rusqlite::Result<()> {
     // Deny, not Ignore: Ignore would turn the column into NULL and serve the row anyway. A
     // rowid alias reaches the authorizer under its declared column name, so `rowid` is covered.

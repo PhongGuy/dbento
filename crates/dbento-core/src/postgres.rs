@@ -935,6 +935,10 @@ impl Driver for PgDriver {
     async fn connect(params: ConnectParams<'_>) -> Result<Self, ConnectError> {
         let conn = params.conn;
         let mut config = pg_config(conn, params.secret, params.timeout);
+        // An AI session logs in as `ai.user`; `connect` already swapped in that login's secret.
+        if let Some(user) = conn.ai().and_then(|ai| ai.user()).filter(|_| params.ai) {
+            config.user(user);
+        }
         // Each connector yields its own Connection type, so each branch spawns its task. The
         // connection future ends once every Client handle is gone. Verify uses Require, so a
         // server without TLS is an error and never a plaintext fallback.
