@@ -114,14 +114,26 @@ pub fn ssh_secrets(
     store: &dyn SecretStore,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<SshSecrets, ConnectFailure> {
+    ssh_secrets_or(ws, conn, ctx, store, lookup, &|e| secret_failure(&e, conn))
+}
+
+/// As `ssh_secrets`, with a failed lookup described by `failure`: a query tab passes
+/// `failure_for`, so a refused password offers its new target where the tab has the button.
+pub fn ssh_secrets_or(
+    ws: &Workspace,
+    conn: &ConnectionConfig,
+    ctx: &SshContext,
+    store: &dyn SecretStore,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    failure: &dyn Fn(SecretError) -> ConnectFailure,
+) -> Result<SshSecrets, ConnectFailure> {
     if conn.ssh().is_none() {
         return Ok(SshSecrets::default());
     }
     let Some(env) = ctx.env.as_ref() else {
         return Err(ConnectFailure::new(NO_HOME.to_owned(), None));
     };
-    ssh_secrets_for(ws, conn, env, store, lookup, &*ctx.env_targets)
-        .map_err(|e| failure_for(&e, ws, conn, ctx, lookup))
+    ssh_secrets_for(ws, conn, env, store, lookup, &*ctx.env_targets).map_err(failure)
 }
 
 /// The lead of a refused environment secret's fix when the tab offers its Allow button.

@@ -580,13 +580,10 @@ pub fn ask_retarget(
                     .text_sm()
                     .child(row.clone())
             });
-            // Enter and Escape both answer Cancel, closing with nothing sent: allowing a new
-            // target takes a click.
-            let close = |_: &_, _: &mut Window, _: &mut App| true;
+            // Enter and Escape both answer Cancel through the kit's default handlers, closing
+            // with nothing sent: allowing a new target takes a click.
             frame(dialog, DIALOG_WIDTH, Some(danger), cx)
                 .margin_top(dialog_top(window))
-                .on_ok(close)
-                .on_cancel(close)
                 .child(
                     v_flex()
                         .id("env-retarget-dialog")

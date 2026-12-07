@@ -692,7 +692,6 @@ async fn ensure_open(spec: &RunnerSpec, session: &mut Option<Session>, events: &
             message,
             fix,
             retarget,
-            ..
         }) => {
             let _ = events
                 .send(Event::ConnectFailed {
@@ -871,7 +870,8 @@ async fn resolve_or_fix(spec: &RunnerSpec) -> Result<Resolved, ConnectFailure> {
             .map_err(secret_failure)?;
         let key_passphrase =
             resolve_key_passphrase(&ws, &conn, &*store, &|v| env(v)).map_err(secret_failure)?;
-        let ssh_secrets = ssh::ssh_secrets(&ws, &conn, &ssh, &*store, &|v| env(v))?;
+        let ssh_secrets =
+            ssh::ssh_secrets_or(&ws, &conn, &ssh, &*store, &|v| env(v), &secret_failure)?;
         let proxy_secret = proxy_secret_for(&ws, &conn, &*store, &|v| env(v), &*ssh.env_targets)
             .map_err(secret_failure)?;
         let hint = match secret {
