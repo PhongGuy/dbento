@@ -8,8 +8,8 @@ use dbento_core::{
     Adopted, ConnectError, ConnectionConfig, EnvTarget, EnvTargets, EnvUse, FileEnvTargets,
     HintAudience, KeychainStore, Secret, SecretError, SecretKey, SecretSource, SecretStore,
     SshHome, StatePaths, TimedStore, Workspace, database_env_var, env_target_fix,
-    is_env_secret_name, pin_env_target, pinned_env_uses, proxy_password_env_var, resolve_ssh,
-    ssh_password_env_var,
+    is_env_secret_name, jump_password_env_var, pin_env_target, pinned_env_uses,
+    proxy_password_env_var, resolve_ssh, ssh_password_env_var,
 };
 
 /// The platform keychain, opened on first use so a SQLite run never touches it.
@@ -601,13 +601,16 @@ impl PinPlan {
 /// Refuses an undeclared name, nothing to pin (no legacy keychain entry and no set variable),
 /// and any confirmation without `yes` or `terminal`; never writes. A `secret = { env }`
 /// connection never asks the store; an Unavailable keychain counts as no keychain work. The SSH
-/// table is resolved against `home` only when its password variable is set.
+/// table is resolved against `home` only when its password variable is set or, per `jump_set`,
+/// some jump host password variable may be.
+#[allow(clippy::too_many_arguments)] // the pin inputs plus the jump variable switch
 pub(crate) fn plan_pin(
     ws: &Workspace,
     name: &str,
     store: &dyn SecretStore,
     env: &dyn Fn(&str) -> Option<String>,
     home: Option<&SshHome>,
+    jump_set: bool,
     yes: bool,
     terminal: bool,
 ) -> anyhow::Result<PinPlan> {
@@ -623,26 +626,39 @@ pub(crate) fn plan_pin(
             Err(SecretError::Unavailable { .. }) => false,
             Err(e) => return Err(e.into()),
         };
-    // Resolving the tunnel may run `ssh -G`, so it waits until its password is known to be set.
-    // A set password whose tunnel cannot be resolved keeps the reason for the refusal below.
+    // Resolving the tunnel may run `ssh -G`, so it waits until its password or some jump host
+    // password is known to be set. A failed resolution keeps its reason for the refusal below.
     let ssh_variable = conn
         .ssh()
         .map(|_| ssh_password_env_var(conn.secret_owner()));
-    let ssh = ssh_variable
-        .as_deref()
-        .filter(|v| env(v).is_some())
+    let ssh_set = ssh_variable.as_deref().is_some_and(|v| env(v).is_some());
+    let route = ssh_variable
+        .as_ref()
+        .filter(|_| ssh_set || jump_set)
         .map(|_| match home {
             None => Err("no home folder to read the SSH config from".to_owned()),
             Some(home) => resolve_ssh(conn, ws.dir(), home).map_err(|e| e.to_string()),
         });
-    let uses = pinned_env_uses(conn, ssh.as_ref().and_then(|r| r.as_ref().ok()), env);
+    let resolved = route.as_ref().and_then(|r| r.as_ref().ok());
+    let uses = pinned_env_uses(conn, resolved, env);
     if !keychain && uses.is_empty() {
+        // Hops sharing an alias read one variable, so the refusal names it once.
+        let mut hops: Vec<String> = Vec::new();
+        for hop in resolved.into_iter().flat_map(|r| &r.jumps) {
+            let variable = jump_password_env_var(&hop.alias);
+            if !hops.contains(&variable) {
+                hops.push(variable);
+            }
+        }
+        let reason = route.and_then(Result::err);
         bail!(nothing_to_pin(
             name,
             conn,
             keychain_source,
             ssh_variable,
-            ssh.and_then(Result::err),
+            hops,
+            reason.clone().filter(|_| ssh_set),
+            reason.filter(|_| jump_set),
         ));
     }
     if !yes && !terminal {
@@ -667,22 +683,27 @@ pub(crate) fn plan_pin(
 }
 
 /// Why `secret pin name` has nothing to do, naming each variable it checked but never a value.
-/// `unpinnable` is why a set SSH password could not be tied to its tunnel.
+/// `hops` are the jump host variables of a resolved route; `unpinnable` is why a set SSH
+/// password, and `jumps_unpinnable` why a set jump host variable, could not be tied to a server.
 fn nothing_to_pin(
     name: &str,
     conn: &ConnectionConfig,
     keychain_source: bool,
     ssh_variable: Option<String>,
+    hops: Vec<String>,
     unpinnable: Option<String>,
+    jumps_unpinnable: Option<String>,
 ) -> String {
     let proxy = EnvTarget::proxy(conn).map(|_| proxy_password_env_var(conn.secret_owner()));
     let (ssh_unset, ssh_set) = match unpinnable {
         Some(reason) => (None, ssh_variable.map(|v| (v, reason))),
         None => (ssh_variable, None),
     };
-    let unset: Vec<_> = [database_env_var(conn), ssh_unset, proxy]
+    let unset: Vec<_> = [database_env_var(conn), ssh_unset]
         .into_iter()
         .flatten()
+        .chain(hops)
+        .chain(proxy)
         .map(|v| format!("${v}"))
         .collect();
     let mut causes = Vec::new();
@@ -697,10 +718,28 @@ fn nothing_to_pin(
     if let Some((variable, reason)) = ssh_set {
         causes.push(format!("${variable} is set but cannot be pinned: {reason}"));
     }
+    if let Some(reason) = jumps_unpinnable {
+        causes.push(format!(
+            "a ${}* variable is set but the jump hosts of '{name}' cannot be resolved to pin it: \
+             {reason}",
+            jump_password_env_var("")
+        ));
+    }
     if causes.is_empty() {
         return format!("nothing to pin: '{name}' sends no secret");
     }
     format!("nothing to pin: {}", causes.join(" and "))
+}
+
+/// Whether any name starts with `DBENTO_SSH_JUMP_PASSWORD_`, ASCII case-insensitive. It sees
+/// names only, so `secret pin` can tell whether resolving the route may be worth it.
+pub(crate) fn jump_password_var_set(names: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
+    let prefix = jump_password_env_var("");
+    names.into_iter().any(|name| {
+        name.as_encoded_bytes()
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    })
 }
 
 /// Adds each planned variable's target; returns the variable names.
@@ -1061,7 +1100,7 @@ mod tests {
         let (_d, ws) = ws();
         let store = MemoryStore::new();
         store.set(&legacy(&ws, "kc"), &Secret::new("x")).unwrap();
-        let e = plan_pin(&ws, "kc", &store, &|_| None, None, false, false)
+        let e = plan_pin(&ws, "kc", &store, &|_| None, None, false, false, false)
             .unwrap_err()
             .to_string();
         assert!(e.contains("--yes"), "{e}");
@@ -1084,11 +1123,11 @@ mod tests {
         let (_d, ws) = ws();
         let store = MemoryStore::new();
         store.set(&legacy(&ws, "kc"), &Secret::new("x")).unwrap();
-        let asked = plan_pin(&ws, "kc", &store, &|_| None, None, false, true).unwrap();
+        let asked = plan_pin(&ws, "kc", &store, &|_| None, None, false, false, true).unwrap();
         assert!(asked.ask, "a terminal is asked");
         assert_eq!(asked.target, "postgres u@h:5432/d");
         assert!(
-            !plan_pin(&ws, "kc", &store, &|_| None, None, true, false)
+            !plan_pin(&ws, "kc", &store, &|_| None, None, false, true, false)
                 .unwrap()
                 .ask,
             "--yes answers"
@@ -1111,9 +1150,18 @@ mod tests {
     #[test]
     fn pin_without_a_legacy_entry_says_so() {
         let (_d, ws) = ws();
-        let e = plan_pin(&ws, "kc", &MemoryStore::new(), &|_| None, None, true, true)
-            .unwrap_err()
-            .to_string();
+        let e = plan_pin(
+            &ws,
+            "kc",
+            &MemoryStore::new(),
+            &|_| None,
+            None,
+            false,
+            true,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(e.contains("nothing to pin"), "{e}");
     }
 
@@ -1123,7 +1171,7 @@ mod tests {
         // `Locked` cannot set or delete, so each refusal provably wrote nothing.
         for name in ["none", "lite", "missing"] {
             assert!(
-                plan_pin(&ws, name, &Locked, &|_| None, None, true, true).is_err(),
+                plan_pin(&ws, name, &Locked, &|_| None, None, false, true, true).is_err(),
                 "{name}"
             );
         }
@@ -1137,7 +1185,7 @@ mod tests {
         let ws = Workspace::open(dir.path()).unwrap();
         let store = MemoryStore::new();
         store.set(&legacy(&ws, "tun"), &Secret::new("x")).unwrap();
-        let plan = plan_pin(&ws, "tun", &store, &|_| None, None, true, false).unwrap();
+        let plan = plan_pin(&ws, "tun", &store, &|_| None, None, false, true, false).unwrap();
         assert_eq!(plan.target, "postgres u@db:5432/d via bastion:2222");
     }
 
@@ -1151,7 +1199,7 @@ mod tests {
         .unwrap();
         let ws = Workspace::open(dir.path()).unwrap();
         let set = |v: &str| (v == "DBENTO_SECRET_E").then(|| "x".to_owned());
-        let plan = plan_pin(&ws, "e", &Locked, &set, None, true, false).unwrap();
+        let plan = plan_pin(&ws, "e", &Locked, &set, None, false, true, false).unwrap();
         assert!(!plan.keychain);
         let names: Vec<_> = plan.env.iter().map(|u| u.variable.as_str()).collect();
         assert_eq!(names, ["DBENTO_SECRET_E"]);
@@ -1161,7 +1209,7 @@ mod tests {
             dbento_core::EnvTargets::trusted(&targets, "DBENTO_SECRET_E").unwrap(),
             vec![plan.env[0].target.digest()]
         );
-        let e = plan_pin(&ws, "e", &Locked, &|_| None, None, true, false)
+        let e = plan_pin(&ws, "e", &Locked, &|_| None, None, false, true, false)
             .unwrap_err()
             .to_string();
         assert!(e.contains("nothing to pin"), "{e}");
@@ -1171,7 +1219,7 @@ mod tests {
     fn a_locked_keychain_still_pins_the_fallback_variable() {
         let (_d, ws) = ws();
         let set = |v: &str| (v == "DBENTO_SECRET_KC").then(|| "x".to_owned());
-        let plan = plan_pin(&ws, "kc", &Locked, &set, None, true, false).unwrap();
+        let plan = plan_pin(&ws, "kc", &Locked, &set, None, false, true, false).unwrap();
         assert!(
             !plan.keychain,
             "a locked keychain has no legacy entry to move"
@@ -1206,7 +1254,17 @@ mod tests {
                 .map(|u| u.variable.clone())
                 .collect::<Vec<_>>()
         };
-        let without = plan_pin(&ws, "t", &MemoryStore::new(), &all, None, true, false).unwrap();
+        let without = plan_pin(
+            &ws,
+            "t",
+            &MemoryStore::new(),
+            &all,
+            None,
+            false,
+            true,
+            false,
+        )
+        .unwrap();
         assert_eq!(
             names(&without),
             ["DBENTO_SECRET_T", "DBENTO_PROXY_PASSWORD_T"]
@@ -1217,6 +1275,7 @@ mod tests {
             &MemoryStore::new(),
             &all,
             Some(&home),
+            false,
             true,
             false,
         )
@@ -1248,9 +1307,18 @@ mod tests {
         .unwrap();
         let ws = Workspace::open(dir.path()).unwrap();
         let refusal = |name: &str| {
-            plan_pin(&ws, name, &MemoryStore::new(), &|_| None, None, true, true)
-                .unwrap_err()
-                .to_string()
+            plan_pin(
+                &ws,
+                name,
+                &MemoryStore::new(),
+                &|_| None,
+                None,
+                false,
+                true,
+                true,
+            )
+            .unwrap_err()
+            .to_string()
         };
         assert_eq!(
             refusal("kc"),
@@ -1275,7 +1343,7 @@ mod tests {
         std::fs::write(dir.path().join("dbento.toml"), format!("{TOML}{TUN}")).unwrap();
         let ws = Workspace::open(dir.path()).unwrap();
         let set = |v: &str| (v == "DBENTO_SSH_PASSWORD_TUN").then(|| "x".to_owned());
-        let homeless = plan_pin(&ws, "tun", &Locked, &set, None, true, false)
+        let homeless = plan_pin(&ws, "tun", &Locked, &set, None, false, true, false)
             .unwrap_err()
             .to_string();
         assert_eq!(
@@ -1290,7 +1358,7 @@ mod tests {
         )
         .unwrap();
         let home = dbento_core::SshHome::new(home_dir.path(), "tester");
-        let unresolved = plan_pin(&ws, "tun", &Locked, &set, Some(&home), true, false)
+        let unresolved = plan_pin(&ws, "tun", &Locked, &set, Some(&home), false, true, false)
             .unwrap_err()
             .to_string();
         assert!(
@@ -1307,7 +1375,7 @@ mod tests {
         let store = MemoryStore::new();
         store.set(&legacy(&ws, "kc"), &Secret::new("x")).unwrap();
         let set = |v: &str| (v == "DBENTO_SECRET_KC").then(|| "x".to_owned());
-        let e = plan_pin(&ws, "kc", &store, &set, None, false, false)
+        let e = plan_pin(&ws, "kc", &store, &set, None, false, false, false)
             .unwrap_err()
             .to_string();
         assert_eq!(
@@ -1318,7 +1386,7 @@ mod tests {
             store.get(&pinned(&ws, "kc")).unwrap().is_none(),
             "nothing was pinned"
         );
-        let plan = plan_pin(&ws, "kc", &store, &set, None, false, true).unwrap();
+        let plan = plan_pin(&ws, "kc", &store, &set, None, false, false, true).unwrap();
         assert_eq!(
             plan.question("kc"),
             "send the saved password of 'kc' and DBENTO_SECRET_KC to this server?"
@@ -1635,6 +1703,151 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("ProxyCommand")
+        );
+    }
+
+    #[test]
+    fn the_jump_flag_matches_the_prefix_in_any_case_by_name_only() {
+        let set =
+            |names: &[&str]| jump_password_var_set(names.iter().map(std::ffi::OsString::from));
+        assert!(set(&["PATH", "DBENTO_SSH_JUMP_PASSWORD_BASTION"]));
+        assert!(set(&["dbento_ssh_jump_password_x"]));
+        assert!(!set(&[
+            "DBENTO_SSH_PASSWORD_HOPS",
+            "DBENTO_SSH_JUMP_PASSWORD",
+            "X_DBENTO_SSH_JUMP_PASSWORD_A",
+        ]));
+        assert!(!set(&[]));
+    }
+
+    #[test]
+    fn a_set_hop_variable_alone_resolves_the_route_and_plans_that_hop() {
+        let (_d, ws, _h, home) = jumped();
+        let set = |v: &str| (v == "DBENTO_SSH_JUMP_PASSWORD_INNER").then(|| "x".to_owned());
+        let plan = plan_pin(&ws, "hops", &Locked, &set, Some(&home), true, true, false).unwrap();
+        assert!(!plan.keychain);
+        let planned: Vec<_> = plan
+            .env
+            .iter()
+            .map(|u| (u.variable.as_str(), u.target.readable()))
+            .collect();
+        assert_eq!(
+            planned,
+            [(
+                "DBENTO_SSH_JUMP_PASSWORD_INNER",
+                "ssh jump admin@inner:2222"
+            )]
+        );
+        let targets = dbento_core::MemoryEnvTargets::new();
+        assert_eq!(
+            pin_env(&plan, &targets).unwrap(),
+            ["DBENTO_SSH_JUMP_PASSWORD_INNER"]
+        );
+    }
+
+    #[test]
+    fn without_the_flag_or_the_ssh_variable_the_route_is_never_resolved() {
+        let (_d, ws, _h, home) = jumped();
+        let set = |v: &str| (v == "DBENTO_SSH_JUMP_PASSWORD_INNER").then(|| "x".to_owned());
+        let e = plan_pin(&ws, "hops", &Locked, &set, Some(&home), false, true, false)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(e, "nothing to pin: $DBENTO_SSH_PASSWORD_HOPS is not set");
+    }
+
+    #[test]
+    fn nothing_to_pin_lists_each_hop_variable_once_only_from_a_resolved_route() {
+        let (_d, ws, _h, home) = jumped();
+        let e = plan_pin(
+            &ws,
+            "hops",
+            &Locked,
+            &|_| None,
+            Some(&home),
+            true,
+            true,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            e,
+            "nothing to pin: $DBENTO_SSH_PASSWORD_HOPS, $DBENTO_SSH_JUMP_PASSWORD_BASTION and $DBENTO_SSH_JUMP_PASSWORD_INNER are not set"
+        );
+        let kc = plan_pin(
+            &ws,
+            "kc",
+            &MemoryStore::new(),
+            &|_| None,
+            Some(&home),
+            true,
+            true,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            kc,
+            "nothing to pin: 'kc' has no password saved before pinning and $DBENTO_SECRET_KC is not set",
+            "a connection without ssh never resolves, whatever the flag"
+        );
+    }
+
+    #[test]
+    fn a_flag_whose_route_cannot_be_resolved_says_why_without_claiming_the_ssh_variable() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("dbento.toml"), format!("{TOML}{TUN}")).unwrap();
+        let ws = Workspace::open(dir.path()).unwrap();
+        let flag_cause = "a $DBENTO_SSH_JUMP_PASSWORD_* variable is set but the jump hosts of 'tun' cannot be resolved to pin it: ";
+        let no_home = "no home folder to read the SSH config from";
+        let homeless = plan_pin(&ws, "tun", &Locked, &|_| None, None, true, true, false)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            homeless,
+            format!(
+                "nothing to pin: $DBENTO_SSH_PASSWORD_TUN is not set and {flag_cause}{no_home}"
+            )
+        );
+        let ssh_set = |v: &str| (v == "DBENTO_SSH_PASSWORD_TUN").then(|| "x".to_owned());
+        let both = plan_pin(&ws, "tun", &Locked, &ssh_set, None, true, true, false)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            both,
+            format!(
+                "nothing to pin: $DBENTO_SSH_PASSWORD_TUN is set but cannot be pinned: {no_home} and {flag_cause}{no_home}"
+            )
+        );
+        let home_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home_dir.path().join(".ssh")).unwrap();
+        std::fs::write(
+            home_dir.path().join(".ssh/config"),
+            "Host bastion\n  ProxyCommand ssh -W %h:%p hop\n",
+        )
+        .unwrap();
+        let home = dbento_core::SshHome::new(home_dir.path(), "tester");
+        let unresolved = plan_pin(
+            &ws,
+            "tun",
+            &Locked,
+            &|_| None,
+            Some(&home),
+            true,
+            true,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            unresolved.starts_with(&format!(
+                "nothing to pin: $DBENTO_SSH_PASSWORD_TUN is not set and {flag_cause}"
+            )) && unresolved.contains("ProxyCommand"),
+            "{unresolved}"
+        );
+        assert!(
+            !unresolved.contains("DBENTO_SSH_PASSWORD_TUN is set"),
+            "{unresolved}"
         );
     }
 }
