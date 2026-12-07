@@ -434,7 +434,7 @@ No secret is ever written in `dbento.toml`.
   happens when the secret is read, fails only that connection, and does not quote the refused
   name. The message names the `DBENTO_SECRET_<NAME>` variable to export instead.
 - A secret read from the environment, through `{ env }` or the `DBENTO_SECRET_<NAME>`,
-  `DBENTO_SSH_PASSWORD_<NAME>`, `DBENTO_SSH_JUMP_PASSWORD_<HOP>` and
+  `DBENTO_AI_PASSWORD_<NAME>`, `DBENTO_SSH_PASSWORD_<NAME>`, `DBENTO_SSH_JUMP_PASSWORD_<HOP>` and
   `DBENTO_PROXY_PASSWORD_<NAME>` fallbacks, is pinned on each machine to the target it was first
   sent to. A connection that later points the same variable at another target is refused before
   connecting until `dbento secret pin <connection>` confirms the new target. Key passphrase variables, `DBENTO_SSH_JUMP_KEY_PASSPHRASE_<HOP>`
@@ -482,6 +482,14 @@ database secret, tied to `<type>://<user>@<host>:<port>` (an IPv6 host in `[]`),
 proxy type, host, port or user does not reuse it. When the keychain has none it is read from
 `DBENTO_PROXY_PASSWORD_<NAME>`, `<NAME>` being the connection name, or a derived child's parent,
 upper-cased with `-` written `_`.
+
+The AI login (`ai.user`) has its own password, never the connection's main one. It is kept in
+the OS keychain under the connection's name, or a derived child's parent, tied to the
+connection's target with `ai.user` as the account, so a changed `ai.user`, host or port does not
+reuse it. When the keychain has none it is read from `DBENTO_AI_PASSWORD_<NAME>`, named like the
+proxy variable. It is required: without it an AI session refuses to connect rather than log in
+any other way. A `secret = "none"` connection's AI login takes no password. Renaming a
+connection does not move the AI password; store it again under the new name.
 
 The full MongoDB driver syntax check is not part of the format: Dbento runs it when it connects
 and when it saves a connection, so a malformed but secret-free uri fails that one connection only.
