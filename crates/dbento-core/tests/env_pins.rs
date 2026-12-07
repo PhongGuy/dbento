@@ -284,3 +284,39 @@ fn pin_uses_list_only_set_variables() {
         ["DBENTO_PROXY_PASSWORD_PX"]
     );
 }
+
+#[test]
+fn pin_uses_list_hops_outermost_first_between_ssh_and_proxy() {
+    let text = "dbento = 1\n[connections.r]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.r.ssh]\nhost = \"target\"\nuser = \"app\"\njump = [\"ops@bastion\", \"admin@inner:2222\", \"ops@bastion:2200\"]\n[connections.r.proxy]\ntype = \"http\"\nhost = \"proxy.corp\"\nport = 3128\nuser = \"alice\"\n";
+    let w = Workspace::from_text(PathBuf::from("/w"), Path::new("/w/dbento.toml"), text).unwrap();
+    let conn = w.declared("r").unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let r = resolve_ssh(conn, Path::new("/w"), &SshHome::new(home.path(), "tester")).unwrap();
+    let env = |v: &str| {
+        [
+            "DBENTO_SECRET_R",
+            "DBENTO_SSH_PASSWORD_R",
+            "DBENTO_SSH_JUMP_PASSWORD_BASTION",
+            "DBENTO_PROXY_PASSWORD_R",
+        ]
+        .contains(&v)
+        .then(|| "x".to_owned())
+    };
+    let uses = pinned_env_uses(conn, Some(&r), &env);
+    let names: Vec<&str> = uses.iter().map(|u| u.variable.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "DBENTO_SECRET_R",
+            "DBENTO_SSH_PASSWORD_R",
+            "DBENTO_SSH_JUMP_PASSWORD_BASTION",
+            "DBENTO_SSH_JUMP_PASSWORD_BASTION",
+            "DBENTO_PROXY_PASSWORD_R",
+        ]
+    );
+    assert_eq!(uses[2].target, dbento_core::EnvTarget::jump(&r.jumps[0]));
+    assert_eq!(uses[3].target, dbento_core::EnvTarget::jump(&r.jumps[2]));
+    let unresolved = pinned_env_uses(conn, None, &env);
+    let names: Vec<&str> = unresolved.iter().map(|u| u.variable.as_str()).collect();
+    assert_eq!(names, ["DBENTO_SECRET_R", "DBENTO_PROXY_PASSWORD_R"]);
+}

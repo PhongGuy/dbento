@@ -1,12 +1,13 @@
 //! Which target each environment secret has been sent to on this machine. A value read from
-//! `DBENTO_SECRET_*`, `DBENTO_SSH_PASSWORD_*` or `DBENTO_PROXY_PASSWORD_*` goes only to a target
-//! it went to before: the first use records the target, any other is refused until pinned.
+//! `DBENTO_SECRET_*`, `DBENTO_SSH_PASSWORD_*`, `DBENTO_SSH_JUMP_PASSWORD_*` or
+//! `DBENTO_PROXY_PASSWORD_*` goes only to a target it went to before: the first use records the
+//! target, any other is refused until pinned.
 //! The record keeps variable names and target digests, never values or host names.
 
 use crate::paths::StatePaths;
 use crate::secrets::{
-    HintAudience, Secret, SecretError, database_env_var, proxy_password_env_var,
-    ssh_password_env_var,
+    HintAudience, Secret, SecretError, database_env_var, jump_password_env_var,
+    proxy_password_env_var, ssh_password_env_var,
 };
 use crate::ssh::{ResolvedSsh, SshHop, replace_file};
 use crate::workspace::ConnectionConfig;
@@ -323,8 +324,9 @@ pub struct EnvUse {
     pub target: EnvTarget,
 }
 
-/// The pinned variables `conn` would read that `env` sets, database then SSH then proxy. The
-/// SSH password counts only when `resolved` is given.
+/// The pinned variables `conn` would read that `env` sets: database, SSH, each jump host's
+/// `DBENTO_SSH_JUMP_PASSWORD_*` outermost first, then proxy. The SSH and jump host passwords
+/// count only when `resolved` is given; hops sharing an alias each keep their own entry.
 pub fn pinned_env_uses(
     conn: &ConnectionConfig,
     resolved: Option<&ResolvedSsh>,
@@ -332,14 +334,19 @@ pub fn pinned_env_uses(
 ) -> Vec<EnvUse> {
     // The same variable and target each resolver would hand to `admit_env_value`.
     let owner = conn.secret_owner();
-    let ssh = resolved
-        .filter(|_| conn.ssh().is_some())
-        .map(|r| (ssh_password_env_var(owner), EnvTarget::ssh(r)));
+    let route = resolved.filter(|_| conn.ssh().is_some());
+    let ssh = route.map(|r| (ssh_password_env_var(owner), EnvTarget::ssh(r)));
+    let jumps = route
+        .into_iter()
+        .flat_map(|r| &r.jumps)
+        .map(|hop| (jump_password_env_var(&hop.alias), EnvTarget::jump(hop)));
     let proxy = EnvTarget::proxy(conn).map(|t| (proxy_password_env_var(owner), t));
     let database = database_env_var(conn).map(|v| (v, EnvTarget::database(conn)));
-    [database, ssh, proxy]
+    [database, ssh]
         .into_iter()
         .flatten()
+        .chain(jumps)
+        .chain(proxy)
         .filter(|(variable, _)| env(variable).is_some())
         .map(|(variable, target)| EnvUse { variable, target })
         .collect()
