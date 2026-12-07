@@ -95,6 +95,8 @@ depends = ["libxcb1", "libxkbcommon0", "libxkbcommon-x11-0", "libvulkan1", "libw
 section = "devel"
 # cargo-packager's default template plus StartupWMClass, so the shell matches the window to it.
 desktopTemplate = "packaging/dbento-app.desktop"
+# Defines the DuckDB type the desktop entry claims; shared-mime-info already knows the rest.
+files = { "packaging/dbento-mime.xml" = "/usr/share/mime/packages/dbento.xml" }
 
 [package.metadata.packager.macos]
 # Registers Dbento as an editor of database files and SQL scripts, never their owner.

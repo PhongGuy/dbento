@@ -262,6 +262,11 @@ fn the_command_writes_a_private_absolute_config() {
     );
     assert!(absolute(&c["deb"]["desktopTemplate"]));
     assert!(absolute(&c["macos"]["infoPlistPath"]));
+    let files = c["deb"]["files"].as_object().unwrap();
+    assert!(
+        !files.is_empty() && files.keys().all(|k| Path::new(k).is_absolute()),
+        "{files:?}"
+    );
     assert!(absolute(&c["binariesDir"]) && absolute(&c["outDir"]));
     assert_eq!(
         c["resources"].as_array().unwrap().last().unwrap(),
@@ -363,4 +368,20 @@ fn a_committed_preinstall_section_is_refused() {
         let err = config(&metadata(committed), None, &Signing::default()).unwrap_err();
         assert!(err.to_string().contains(key), "{err}");
     }
+}
+
+#[test]
+fn deb_files_resolve_their_sources_against_the_manifest_directory() {
+    let mut p = base();
+    p["deb"]["files"] = json!({
+        "packaging/dbento-mime.xml": "/usr/share/mime/packages/dbento.xml",
+        "/abs/x": "/usr/share/x"
+    });
+    assert_eq!(
+        unsigned(&metadata(p), None)["deb"]["files"],
+        json!({
+            "/r/crates/dbento-app/packaging/dbento-mime.xml": "/usr/share/mime/packages/dbento.xml",
+            "/abs/x": "/usr/share/x"
+        })
+    );
 }

@@ -235,7 +235,7 @@ full_deb_tree() {
   for f in usr/bin/dbento usr/bin/dbento-app usr/share/applications/dbento-app.desktop \
     usr/share/icons/hicolor/256x256/apps/dbento-app.png usr/lib/dbento-app/Inter-OFL.txt \
     usr/lib/dbento-app/JetBrainsMono-OFL.txt usr/lib/dbento-app/Lucide-ISC.txt \
-    usr/lib/dbento-app/THIRD-PARTY-NOTICES.html; do
+    usr/lib/dbento-app/THIRD-PARTY-NOTICES.html usr/share/mime/packages/dbento.xml; do
     mkdir -p "$d/$(dirname "$f")"
     printf x >"$d/$f"
   done
@@ -247,6 +247,13 @@ test_deb_layout_missing_names_each_absent_file() {
   rm "$WORK/layout/usr/lib/dbento-app/THIRD-PARTY-NOTICES.html" "$WORK/layout/usr/bin/dbento"
   [[ $(deb_layout_missing "$WORK/layout" | tr '\n' ' ') == "usr/bin/dbento usr/lib/dbento-app/THIRD-PARTY-NOTICES.html " ]] \
     || fail "missing list: $(deb_layout_missing "$WORK/layout" | tr '\n' ' ')"
+}
+
+test_deb_layout_requires_the_mime_package() {
+  full_deb_tree "$WORK/mimeless"
+  rm "$WORK/mimeless/usr/share/mime/packages/dbento.xml"
+  [[ $(deb_layout_missing "$WORK/mimeless") == "usr/share/mime/packages/dbento.xml" ]] \
+    || fail "missing list: $(deb_layout_missing "$WORK/mimeless")"
 }
 
 test_unpack_deb_reads_data_and_control() {

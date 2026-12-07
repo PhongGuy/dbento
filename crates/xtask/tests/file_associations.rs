@@ -238,3 +238,96 @@ fn the_fragment_survives_the_installer_template() {
         );
     }
 }
+
+// The MIME types that cover an extension: SQLite files by shared-mime-info's magic, `.sql`
+// by its glob, DuckDB by our package.
+fn mime_types_of(ext: &str) -> &'static [&'static str] {
+    match ext {
+        "sqlite" | "sqlite3" | "db" | "db3" => {
+            &["application/vnd.sqlite3", "application/x-sqlite3"]
+        }
+        "sql" => &["application/sql"],
+        "duckdb" => &["application/x-duckdb"],
+        other => panic!("{other} has no MIME type here; add it with its packaging"),
+    }
+}
+
+#[test]
+fn the_desktop_entry_claims_a_type_for_every_extension() {
+    let text = packaging("dbento-app.desktop");
+    let line = text
+        .lines()
+        .find_map(|l| l.strip_prefix("MimeType="))
+        .expect("a MimeType line");
+    let got: BTreeSet<&str> = line.split(';').filter(|t| !t.is_empty()).collect();
+    let want: BTreeSet<&str> = extensions(true)
+        .iter()
+        .flat_map(|e| mime_types_of(e))
+        .copied()
+        .collect();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn the_mime_package_defines_duckdb_by_name_and_header() {
+    let text = packaging("dbento-mime.xml");
+    let doc = roxmltree::Document::parse(&text).expect("well-formed XML");
+    let named = |tag: &'static str| {
+        doc.descendants()
+            .filter(move |n| n.tag_name().name() == tag)
+    };
+    let types: Vec<&str> = named("mime-type")
+        .filter_map(|n| n.attribute("type"))
+        .collect();
+    assert_eq!(types, ["application/x-duckdb"]);
+    let globs: BTreeSet<String> = named("glob")
+        .filter_map(|n| n.attribute("pattern"))
+        .map(str::to_owned)
+        .collect();
+    let duck: BTreeSet<String> = ASSOCIATED_EXTENSIONS
+        .iter()
+        .filter(|e| e.needs_duckdb)
+        .map(|e| format!("*.{}", e.extension))
+        .collect();
+    assert_eq!(globs, duck);
+    let m = named("match").next().expect("a magic match");
+    assert_eq!(
+        (
+            m.attribute("type"),
+            m.attribute("offset"),
+            m.attribute("value")
+        ),
+        (Some("string"), Some("8"), Some("DUCK")),
+        "dbento-core's sniff reads DUCK at offset 8"
+    );
+}
+
+#[test]
+fn update_mime_database_reads_the_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let packages = dir.path().join("mime/packages");
+    std::fs::create_dir_all(&packages).unwrap();
+    std::fs::write(packages.join("dbento.xml"), packaging("dbento-mime.xml")).unwrap();
+    let out = match std::process::Command::new("update-mime-database")
+        .arg(dir.path().join("mime"))
+        .output()
+    {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipped: update-mime-database is not installed (shared-mime-info)");
+            return;
+        }
+        Err(e) => panic!("update-mime-database: {e}"),
+    };
+    assert!(out.status.success(), "{out:?}");
+    let globs = std::fs::read_to_string(dir.path().join("mime/globs2")).unwrap();
+    assert!(
+        globs
+            .lines()
+            .any(|l| l == "50:application/x-duckdb:*.duckdb"),
+        "{globs}"
+    );
+    let magic = std::fs::read(dir.path().join("mime/magic")).unwrap();
+    let rule = b"[50:application/x-duckdb]\n>8=\0\x04DUCK\n";
+    assert!(magic.windows(rule.len()).any(|w| w == rule), "{magic:?}");
+}

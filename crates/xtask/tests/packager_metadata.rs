@@ -125,7 +125,7 @@ fn the_desktop_template_names_the_window_class() {
     for want in [
         "[Desktop Entry]",
         "Exec={{exec}} %f",
-        "MimeType=application/vnd.sqlite3;application/x-sqlite3;application/sql;",
+        "MimeType=application/vnd.sqlite3;application/x-sqlite3;application/sql;application/x-duckdb;",
         "Icon={{icon}}",
         "Name={{name}}",
         "StartupWMClass=dbento-app",
@@ -156,4 +156,14 @@ fn resources_ship_every_licence_text() {
         names,
         ["Inter-OFL.txt", "JetBrainsMono-OFL.txt", "Lucide-ISC.txt"]
     );
+}
+
+#[test]
+fn the_deb_ships_the_mime_package() {
+    let (c, dir) = section();
+    assert_eq!(
+        c["deb"]["files"],
+        json!({ "packaging/dbento-mime.xml": "/usr/share/mime/packages/dbento.xml" })
+    );
+    assert!(dir.join("packaging/dbento-mime.xml").is_file());
 }

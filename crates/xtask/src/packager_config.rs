@@ -139,6 +139,14 @@ pub fn packager_config(
     {
         *template = path_value(&manifest_dir.join(path));
     }
+    // cargo-packager resolves a deb file's source against its own cwd, so each key is
+    // rebased on the manifest; the install path it maps to is left alone.
+    if let Some(Value::Object(files)) = config.get_mut("deb").and_then(|deb| deb.get_mut("files")) {
+        *files = std::mem::take(files)
+            .into_iter()
+            .map(|(src, dest)| (manifest_dir.join(&src).to_string_lossy().into_owned(), dest))
+            .collect();
+    }
     if let Some(plist) = config
         .get_mut("macos")
         .and_then(|macos| macos.get_mut("infoPlistPath"))
