@@ -1,13 +1,10 @@
 //! The system OpenSSH client: finding it on PATH, checking an alias before it reaches ssh, and
 //! one bounded `ssh` call.
 
+use crate::outside::{self, OutsideError};
 use std::ffi::{OsStr, OsString};
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// The most stdout one call may print; more is refused, never truncated.
 const STDOUT_CAP: usize = 256 * 1024;
@@ -19,7 +16,7 @@ pub(super) const STDERR_CAP: usize = 64 * 1024;
 const STDERR_LINES: usize = 20;
 
 /// The least time the pipe readers get after ssh exits.
-pub(super) const PIPE_GRACE: Duration = Duration::from_millis(250);
+pub(super) use crate::outside::PIPE_GRACE;
 
 /// The client's file name in a PATH entry.
 #[cfg(windows)]
@@ -68,117 +65,40 @@ pub(super) enum RunError {
 /// One `program args..` call in `cwd`, stdin null, stopped at `deadline`; stdout on exit 0.
 ///
 /// A failure is text: "cannot start: ..", "exited with ..: <last 20 stderr lines>",
-/// "printed more than 256 KiB". The caller words a timeout. Only ssh itself is killed.
+/// "printed more than 256 KiB". The caller words a timeout. A stop reaches ssh's whole process
+/// group, so a `Match exec` helper does not outlive the call.
 pub(super) fn run(
     program: &Path,
     args: &[OsString],
     cwd: &Path,
     deadline: Instant,
 ) -> Result<Vec<u8>, RunError> {
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // A GUI build would otherwise flash a console window for every resolve.
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| RunError::Failed(format!("cannot start: {e}")))?;
-    // Each pipe drains on its own thread, never joined: a `Match exec` grandchild may hold a
-    // pipe open long after ssh is gone.
-    let stdout = drain(child.stdout.take(), STDOUT_CAP + 1);
-    let stderr = drain(child.stderr.take(), STDERR_CAP);
-
-    // Poll ssh and its stdout together, so an over-cap read is refused at once instead of
-    // leaving ssh blocked on a full pipe until the deadline.
-    let mut early = None;
-    let status = loop {
-        if early.is_none()
-            && let Ok(read) = stdout.try_recv()
-        {
-            early = Some(within_cap(&mut child, read)?);
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(e) => {
-                stop(&mut child);
-                return Err(RunError::Failed(format!("cannot wait for it: {e}")));
-            }
-        }
-        if Instant::now() >= deadline {
-            stop(&mut child);
-            return Err(RunError::TimedOut);
-        }
-        thread::sleep(Duration::from_millis(5));
+    let call = outside::Call {
+        program: program.as_os_str(),
+        args,
+        cwd,
+        deadline,
+        env: outside::Env::default(),
+        stdout_cap: STDOUT_CAP,
+        stderr_tail_lines: STDERR_LINES,
+        cancel: None,
     };
-    // An ssh that exits just before the deadline still gets `PIPE_GRACE` for its readers;
-    // only a pipe held open past both is a timeout.
-    let collect = |rx: mpsc::Receiver<std::io::Result<Vec<u8>>>| {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        rx.recv_timeout(remaining.max(PIPE_GRACE))
-            .map_err(|_| RunError::TimedOut)
-    };
-    if !status.success() {
-        let bytes = collect(stderr)?.unwrap_or_default();
-        return Err(RunError::Failed(format!(
-            "exited with {status}: {}",
-            tail(&bytes)
-        )));
-    }
-    match early {
-        Some(out) => Ok(out),
-        None => within_cap(&mut child, collect(stdout)?),
-    }
-}
-
-/// A finished stdout read, refused (and ssh stopped) when it failed or passed the cap.
-fn within_cap(child: &mut Child, read: std::io::Result<Vec<u8>>) -> Result<Vec<u8>, RunError> {
-    match read {
-        Ok(bytes) if bytes.len() <= STDOUT_CAP => Ok(bytes),
-        Ok(_) => {
-            stop(child);
+    match outside::run(call) {
+        Ok(done) if done.status.success() => Ok(done.stdout),
+        Ok(done) => Err(RunError::Failed(format!(
+            "exited with {}: {}",
+            done.status,
+            tail(&done.stderr)
+        ))),
+        Err(OutsideError::TimedOut) => Err(RunError::TimedOut),
+        Err(OutsideError::TooMuchOutput) => {
             Err(RunError::Failed("printed more than 256 KiB".to_owned()))
         }
-        Err(e) => {
-            stop(child);
-            Err(RunError::Failed(format!("cannot read its output: {e}")))
-        }
+        Err(OutsideError::NotFound) => Err(RunError::Failed("cannot start: not found".to_owned())),
+        Err(OutsideError::Spawn(e)) => Err(RunError::Failed(format!("cannot start: {e}"))),
+        Err(OutsideError::Io(e)) => Err(RunError::Failed(format!("cannot run it: {e}"))),
+        Err(OutsideError::Cancelled) => Err(RunError::Failed("cancelled".to_owned())),
     }
-}
-
-/// Kill ssh and reap it; its grandchildren are left alone.
-fn stop(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-/// Read up to `keep` bytes of `pipe` on a new thread and send them once, then discard the
-/// rest so the writer never blocks on a full pipe.
-fn drain<R: Read + Send + 'static>(
-    pipe: Option<R>,
-    keep: usize,
-) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let Some(mut pipe) = pipe else {
-            let _ = tx.send(Ok(Vec::new()));
-            return;
-        };
-        let mut bytes = Vec::new();
-        let limit = u64::try_from(keep).unwrap_or(u64::MAX);
-        let read = (&mut pipe)
-            .take(limit)
-            .read_to_end(&mut bytes)
-            .map(|_| bytes);
-        let _ = tx.send(read);
-        let _ = std::io::copy(&mut pipe, &mut std::io::sink());
-    });
-    rx
 }
 
 /// The last [`STDERR_LINES`] lines of ssh's stderr, lossy and trimmed.
@@ -207,18 +127,21 @@ mod tests {
         p
     }
 
-    /// `run` with a deadline `limit` from now, once more when a sibling test's fork still held
-    /// the fresh script open.
+    /// `run` with a deadline `limit` from each try, retried a few times while a sibling test's
+    /// fork still holds the fresh script open.
     fn run_fresh(p: &Path, cwd: &Path, limit: Duration) -> Result<Vec<u8>, RunError> {
         let args: [OsString; 0] = [];
-        let deadline = Instant::now() + limit;
-        let first = run(p, &args, cwd, deadline);
-        if let Err(RunError::Failed(e)) = &first
-            && e.contains("Text file busy")
-        {
-            return run(p, &args, cwd, deadline);
+        let mut tries = 1;
+        loop {
+            let r = run(p, &args, cwd, Instant::now() + limit);
+            let busy = matches!(&r, Err(RunError::Failed(e))
+                if e.starts_with("cannot start:") && e.contains("Text file busy"));
+            if !busy || tries == 10 {
+                return r;
+            }
+            tries += 1;
+            std::thread::sleep(Duration::from_millis(50));
         }
-        first
     }
 
     #[test]
@@ -299,6 +222,27 @@ mod tests {
             "the last 20 lines are kept: {e}"
         );
         assert!(!e.contains("line10"), "older lines are dropped: {e}");
+    }
+
+    #[test]
+    fn a_long_stderr_reports_its_last_lines() {
+        let d = tempfile::tempdir().unwrap();
+        let p = script(
+            d.path(),
+            "head -c 100000 /dev/zero | tr '\\0' x >&2\necho >&2\nfor i in $(seq 1 25); do echo line$i >&2; done\nexit 255",
+            0o755,
+        );
+        let Err(RunError::Failed(e)) = run_fresh(&p, d.path(), Duration::from_secs(10)) else {
+            panic!("a non-zero exit is a failure");
+        };
+        assert!(
+            e.contains("line25") && e.contains("line6"),
+            "the last 20 lines: {e}"
+        );
+        assert!(
+            !e.contains("line5\n") && !e.contains("xxxx"),
+            "older output is dropped: {e}"
+        );
     }
 
     #[test]
