@@ -1,5 +1,5 @@
-//! The system OpenSSH client: finding it on PATH, checking an alias before it reaches ssh, and
-//! one bounded `ssh` call.
+//! The system OpenSSH client: finding it (Windows' own first, else on PATH), checking an alias
+//! before it reaches ssh, and one bounded `ssh` call.
 
 use crate::outside::{self, OutsideError};
 use std::ffi::{OsStr, OsString};
@@ -31,6 +31,19 @@ pub(super) fn discover(path: Option<&OsStr>) -> Option<PathBuf> {
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(PROGRAM))
         .find(|candidate| runnable(candidate))
+}
+
+/// Windows' own client, `<system_root>\System32\OpenSSH\ssh.exe`, when `system_root` is
+/// absolute and that file exists; else [`discover`] on `path`. An ssh.exe from another suite
+/// (Git for Windows' MSYS build) may come first on PATH and read config and known_hosts
+/// differently, so the system one wins. A relative or empty root is never searched.
+pub(super) fn locate(system_root: Option<&OsStr>, path: Option<&OsStr>) -> Option<PathBuf> {
+    system_root
+        .map(Path::new)
+        .filter(|root| root.is_absolute())
+        .map(|root| root.join("System32").join("OpenSSH").join("ssh.exe"))
+        .filter(|own| own.is_file())
+        .or_else(|| discover(path))
 }
 
 #[cfg(unix)]
@@ -110,8 +123,8 @@ pub(super) fn tail(bytes: &[u8]) -> String {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{RunError, discover, run, valid_alias};
-    use std::ffi::OsString;
+    use super::{RunError, discover, locate, run, valid_alias};
+    use std::ffi::{OsStr, OsString};
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
@@ -278,6 +291,111 @@ mod tests {
             "a relative PATH entry is never searched"
         );
         assert_eq!(discover(None), None, "no PATH, no ssh");
+    }
+
+    #[expect(
+        clippy::unwrap_used,
+        reason = "a fixture that cannot be written fails the test"
+    )]
+    /// A SystemRoot temp dir and a PATH holding one executable ssh, which `discover` finds.
+    fn system_root_and_path() -> (tempfile::TempDir, tempfile::TempDir, OsString, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let on_path = tempfile::tempdir().unwrap();
+        let ssh = script(on_path.path(), "", 0o755);
+        let path = std::env::join_paths([on_path.path()]).unwrap();
+        (root, on_path, path, ssh)
+    }
+
+    fn system32_ssh(root: &Path) -> PathBuf {
+        root.join("System32").join("OpenSSH").join("ssh.exe")
+    }
+
+    #[test]
+    fn windows_own_openssh_wins_over_a_path_ssh() {
+        let (root, _on_path, path, _) = system_root_and_path();
+        let own = system32_ssh(root.path());
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        std::fs::write(&own, "").unwrap();
+        assert_eq!(
+            locate(Some(root.path().as_os_str()), Some(&path)),
+            Some(own),
+            "System32\\OpenSSH\\ssh.exe is preferred"
+        );
+    }
+
+    #[test]
+    fn a_missing_system32_ssh_falls_back_to_path() {
+        let (root, _on_path, path, ssh) = system_root_and_path();
+        assert_eq!(
+            locate(Some(root.path().as_os_str()), Some(&path)),
+            Some(ssh),
+            "no System32 ssh, so PATH"
+        );
+    }
+
+    #[test]
+    fn an_empty_or_unset_system_root_falls_back_to_path() {
+        let (_root, _on_path, path, ssh) = system_root_and_path();
+        assert_eq!(
+            locate(Some(OsStr::new("")), Some(&path)),
+            Some(ssh.clone()),
+            "an empty SystemRoot is ignored"
+        );
+        assert_eq!(
+            locate(None, Some(&path)),
+            Some(ssh),
+            "no SystemRoot, so PATH"
+        );
+    }
+
+    #[test]
+    fn a_relative_system_root_is_never_searched() {
+        // A relative root that climbs from the cwd to a tempdir holding a real System32 ssh,
+        // so only the relative-skip rule can refuse it.
+        let (root, _on_path, path, ssh) = system_root_and_path();
+        let own = system32_ssh(root.path());
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        std::fs::write(&own, "").unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let rel = PathBuf::from("../".repeat(cwd.components().count()))
+            .join(root.path().strip_prefix("/").unwrap());
+        assert!(
+            rel.is_relative() && system32_ssh(&rel).is_file(),
+            "the fixture reaches the System32 ssh"
+        );
+        assert_eq!(
+            locate(Some(rel.as_os_str()), Some(&path)),
+            Some(ssh),
+            "a relative SystemRoot falls back to PATH"
+        );
+    }
+
+    #[test]
+    fn a_directory_named_ssh_exe_in_system32_falls_back_to_path() {
+        let (root, _on_path, path, ssh) = system_root_and_path();
+        std::fs::create_dir_all(system32_ssh(root.path())).unwrap();
+        assert_eq!(
+            locate(Some(root.path().as_os_str()), Some(&path)),
+            Some(ssh),
+            "only a file counts"
+        );
+    }
+
+    #[test]
+    fn no_system32_ssh_and_no_path_ssh_is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let path = std::env::join_paths([empty.path()]).unwrap();
+        assert_eq!(
+            locate(Some(root.path().as_os_str()), Some(&path)),
+            None,
+            "nothing anywhere"
+        );
+        assert_eq!(
+            locate(Some(root.path().as_os_str()), None),
+            None,
+            "no PATH either"
+        );
     }
 
     #[test]
