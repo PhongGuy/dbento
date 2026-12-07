@@ -930,7 +930,9 @@ async fn key_exchange(
                 }
                 None => e.to_string(),
             };
-            // Fired only now, so a stop it causes cannot hide the command's own exit.
+            // Fired only now, so a stop it causes cannot hide the command's own exit. Off Unix
+            // there is never a guard to fire.
+            #[cfg(unix)]
             drop(guard);
             Err(end.unreachable(why))
         }
