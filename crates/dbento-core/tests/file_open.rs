@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use crate::support::{run, text};
 use dbento_core::{
-    FileKind, FileOpenError, Limits, Session, SessionOptions, Workspace, connect, file_session_dir,
-    file_workspace, holds_database, probe_writable, sniff,
+    ASSOCIATED_EXTENSIONS, FileKind, FileOpenError, Limits, Session, SessionOptions, Workspace,
+    connect, file_session_dir, file_workspace, holds_database, probe_writable, sniff,
 };
 
 fn sqlite_file(path: &Path, setup: &str) {
@@ -350,4 +350,98 @@ fn a_database_header_is_found_whatever_the_name() {
         "an empty file holds nothing"
     );
     assert!(!holds_database(&d.path().join("gone.db")));
+}
+
+const SCHEMA_WRITE: &str =
+    "PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = sql WHERE name = 't'";
+
+fn untrusted() -> SessionOptions {
+    #[allow(clippy::field_reassign_with_default)] // non_exhaustive: no struct-update literal
+    let o = {
+        let mut o = SessionOptions::default();
+        o.untrusted_file = true;
+        o
+    };
+    o
+}
+
+#[test]
+fn the_associated_extensions_are_six_and_only_duckdb_needs_duckdb() {
+    let got: Vec<(&str, bool)> = ASSOCIATED_EXTENSIONS
+        .iter()
+        .map(|e| (e.extension, e.needs_duckdb))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("sqlite", false),
+            ("sqlite3", false),
+            ("db", false),
+            ("db3", false),
+            ("duckdb", true),
+            ("sql", false)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_untrusted_file_session_distrusts_the_schema_locked_and_unlocked() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("app.sqlite");
+    sqlite_file(&p, "CREATE TABLE t(a INTEGER)");
+    let c = canonical(&p);
+    for read_only in [true, false] {
+        let ws = file_workspace(&c, FileKind::Sqlite, read_only, vdir(d.path(), &c)).unwrap();
+        let mut s = connect(&ws, &ws.connections()[0], None, untrusted())
+            .await
+            .unwrap();
+        let got = run(&mut s, "PRAGMA trusted_schema", Limits::default())
+            .await
+            .remove(0)
+            .unwrap();
+        assert_eq!(got.rows, [vec![text("0")]], "read_only = {read_only}");
+        s.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_untrusted_file_session_refuses_schema_writes() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("app.sqlite");
+    sqlite_file(&p, "CREATE TABLE t(a INTEGER)");
+    let c = canonical(&p);
+    let ws = file_workspace(&c, FileKind::Sqlite, false, vdir(d.path(), &c)).unwrap();
+    let mut s = connect(&ws, &ws.connections()[0], None, untrusted())
+        .await
+        .unwrap();
+    let r = run(&mut s, SCHEMA_WRITE, Limits::default()).await;
+    assert_eq!(
+        r.len(),
+        2,
+        "the pragma runs and the update stops the script"
+    );
+    let Err(e) = &r[1] else {
+        panic!("defensive mode lets the schema be written");
+    };
+    assert!(e.to_string().contains("may not be modified"), "{e}");
+    s.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_workspace_connection_keeps_sqlites_defaults() {
+    let fx = crate::support::sqlite_fixture("CREATE TABLE t(a INTEGER)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let got = run(&mut s, "PRAGMA trusted_schema", Limits::default())
+        .await
+        .remove(0)
+        .unwrap();
+    assert_eq!(got.rows, [vec![text("1")]]);
+    let r = run(&mut s, SCHEMA_WRITE, Limits::default()).await;
+    let errors: Vec<String> = r
+        .iter()
+        .filter_map(|x| x.as_ref().err())
+        .map(ToString::to_string)
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    s.close().await.unwrap();
 }

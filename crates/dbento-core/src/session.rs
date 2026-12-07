@@ -79,6 +79,9 @@ pub struct SessionOptions {
     /// The session runs only SQL that Dbento generated, so a database may enforce read-only
     /// by transaction alone. Other engines ignore it.
     pub trusted_sql: bool,
+    /// The session opens a database file handed in from outside any workspace, so SQLite
+    /// distrusts its schema: `trusted_schema` off and defensive mode on. Other engines ignore it.
+    pub untrusted_file: bool,
     /// A test seam: the one nameserver a MongoDB `mongodb+srv` uri is resolved against.
     #[doc(hidden)]
     pub mongo_dns: Option<std::net::SocketAddr>,
@@ -749,6 +752,8 @@ pub(crate) struct ConnectParams<'a> {
     /// See [`SessionOptions::trusted_sql`]. Only DuckDB reads it.
     #[cfg(feature = "duckdb")]
     pub(crate) trusted_sql: bool,
+    /// See [`SessionOptions::untrusted_file`]. Only SQLite reads it.
+    pub(crate) untrusted_file: bool,
     /// See [`SessionOptions::bounds`]. Only SurrealDB and libSQL read it.
     #[cfg(any(feature = "surrealdb", feature = "libsql"))]
     pub(crate) bounds: TestBounds,
@@ -778,6 +783,7 @@ impl<'a> ConnectParams<'a> {
             timeout: None,
             #[cfg(feature = "duckdb")]
             trusted_sql: false,
+            untrusted_file: false,
             #[cfg(feature = "surrealdb")]
             bounds: TestBounds::default(),
             ws_dir,
@@ -933,6 +939,7 @@ pub async fn connect(
         timeout,
         #[cfg(feature = "duckdb")]
         trusted_sql: opts.trusted_sql,
+        untrusted_file: opts.untrusted_file,
         #[cfg(any(feature = "surrealdb", feature = "libsql"))]
         bounds: opts.bounds,
         ws_dir: ws.dir(),

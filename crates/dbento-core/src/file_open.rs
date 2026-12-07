@@ -71,6 +71,33 @@ const DUCKDB_MAGIC: &[u8; 4] = b"DUCK";
 /// Extensions under which a zero-byte file is taken as a new, empty SQLite database.
 const EMPTY_SQLITE_EXTENSIONS: [&str; 3] = ["sqlite", "sqlite3", "db"];
 
+/// One file extension Dbento offers to open from the operating system.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AssociatedExtension {
+    /// The extension, lowercase, without its dot.
+    pub extension: &'static str,
+    /// Whether opening it needs the DuckDB engine, which some builds lack.
+    pub needs_duckdb: bool,
+}
+
+const fn associated(extension: &'static str, needs_duckdb: bool) -> AssociatedExtension {
+    AssociatedExtension {
+        extension,
+        needs_duckdb,
+    }
+}
+
+/// Every extension the packages register, in this order: sqlite, sqlite3, db, db3, duckdb, sql.
+pub const ASSOCIATED_EXTENSIONS: [AssociatedExtension; 6] = [
+    associated("sqlite", false),
+    associated("sqlite3", false),
+    associated("db", false),
+    associated("db3", false),
+    associated("duckdb", true),
+    associated("sql", false),
+];
+
 /// Tells what `path` holds: `.sql` by name alone, a database by its first 16 bytes.
 pub fn sniff(path: &Path) -> Result<FileKind, FileOpenError> {
     if has_extension(path, &["sql"]) {
