@@ -31,6 +31,7 @@ toml.workspace = true
 dbento-core = { path = "../dbento-core", default-features = false, features = ["keychain"] }
 dbento-testkit = { path = "../dbento-testkit", features = ["mongodb", "redis", "dynamodb"] }
 tokio = { workspace = true, features = ["macros", "rt"] }
+roxmltree.workspace = true
 
 [[test]]
 name = "integration"

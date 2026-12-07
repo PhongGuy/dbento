@@ -96,6 +96,10 @@ section = "devel"
 # cargo-packager's default template plus StartupWMClass, so the shell matches the window to it.
 desktopTemplate = "packaging/dbento-app.desktop"
 
+[package.metadata.packager.macos]
+# Registers Dbento as an editor of database files and SQL scripts, never their owner.
+infoPlistPath = "packaging/macos-document-types.plist"
+
 [[test]]
 name = "integration"
 path = "tests/main.rs"

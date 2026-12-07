@@ -254,6 +254,7 @@ fn the_command_writes_a_private_absolute_config() {
         c["resources"]
     );
     assert!(absolute(&c["deb"]["desktopTemplate"]));
+    assert!(absolute(&c["macos"]["infoPlistPath"]));
     assert!(absolute(&c["binariesDir"]) && absolute(&c["outDir"]));
     assert_eq!(
         c["resources"].as_array().unwrap().last().unwrap(),
@@ -304,4 +305,16 @@ fn a_signing_value_never_drops_silently_on_a_non_table_section() {
         let err = config(&metadata(committed), None, &signing).unwrap_err();
         assert!(err.to_string().contains(section), "{err}");
     }
+}
+
+#[test]
+fn the_info_plist_resolves_against_the_manifest_directory() {
+    let mut p = base();
+    p["macos"]["infoPlistPath"] = json!("packaging/macos-document-types.plist");
+    let c = unsigned(&metadata(p), None);
+    assert_eq!(
+        c["macos"]["infoPlistPath"],
+        "/r/crates/dbento-app/packaging/macos-document-types.plist"
+    );
+    assert_eq!(c["macos"]["minimumSystemVersion"], "11.0");
 }

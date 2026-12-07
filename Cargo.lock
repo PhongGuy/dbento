@@ -13716,6 +13716,7 @@ dependencies = [
  "icns",
  "ico",
  "resvg 0.50.0",
+ "roxmltree 0.21.2",
  "rusqlite",
  "serde",
  "serde_json",

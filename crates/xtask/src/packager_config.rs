@@ -57,7 +57,8 @@ impl Signing {
 
 /// Builds the config from `cargo metadata --no-deps --format-version 1` output: the package's
 /// packager section plus `name`, `version`, `binariesDir`, `outDir`, absolute icon, desktop
-/// template and resource paths, `notices` appended to the resources, and signing from `signing`.
+/// template, macOS plist and resource paths, `notices` appended to the resources, and signing
+/// from `signing`.
 /// Errors when the package or section is missing or the section already holds a signing setting.
 pub fn packager_config(
     metadata: &Value,
@@ -109,7 +110,8 @@ pub fn packager_config(
     config.insert("outDir".into(), path_value(out_dir));
 
     // A raw --config file does not move cargo-packager into the crate, so relative icon
-    // globs and the desktop template are anchored to the manifest directory here.
+    // globs, the desktop template and the macOS plist fragment are anchored to the manifest
+    // directory here.
     if let Some(Value::Array(icons)) = config.get_mut("icons") {
         for icon in icons {
             if let Some(path) = icon.as_str() {
@@ -123,6 +125,13 @@ pub fn packager_config(
         && let Some(path) = template.as_str()
     {
         *template = path_value(&manifest_dir.join(path));
+    }
+    if let Some(plist) = config
+        .get_mut("macos")
+        .and_then(|macos| macos.get_mut("infoPlistPath"))
+        && let Some(path) = plist.as_str()
+    {
+        *plist = path_value(&manifest_dir.join(path));
     }
 
     // Resources are anchored the same way; an object entry keeps its target and moves only

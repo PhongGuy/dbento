@@ -14,6 +14,7 @@ mod db;
 mod demo;
 mod dependencies;
 mod fake_exe;
+mod file_associations;
 mod icons;
 mod install;
 mod notices;

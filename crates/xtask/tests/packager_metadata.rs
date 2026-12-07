@@ -57,9 +57,21 @@ fn nothing_secret_or_derived_is_committed() {
         );
     }
     assert!(
-        c.get("macos").is_none() && c.get("windows").is_none(),
+        c.get("windows").is_none(),
         "signing comes from the environment"
     );
+    assert_eq!(
+        c["macos"],
+        json!({ "infoPlistPath": "packaging/macos-document-types.plist" }),
+        "macOS commits only its document types; signing comes from the environment"
+    );
+}
+
+#[test]
+fn the_document_types_fragment_is_committed() {
+    let (c, dir) = section();
+    let path = dir.join(c["macos"]["infoPlistPath"].as_str().unwrap());
+    assert!(path.is_file(), "{}", path.display());
 }
 
 #[test]
