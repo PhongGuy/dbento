@@ -184,7 +184,8 @@ enum SecretAction {
     },
     /// Confirm that the connection's current servers may receive its secrets: a password saved
     /// before passwords were tied to their server, and each DBENTO_SECRET_*,
-    /// DBENTO_SSH_PASSWORD_* or DBENTO_PROXY_PASSWORD_* variable that is set.
+    /// DBENTO_SSH_PASSWORD_*, DBENTO_SSH_JUMP_PASSWORD_* or DBENTO_PROXY_PASSWORD_* variable that
+    /// is set.
     Pin {
         /// The connection name from dbento.toml.
         conn: String,
@@ -699,6 +700,7 @@ async fn pin_secret(ws: &Workspace, conn: &str, yes: bool) -> anyhow::Result<Exi
         &store,
         &env,
         ssh.as_ref().map(dbento_core::SshEnv::home),
+        secret::jump_password_var_set(std::env::vars_os().map(|(name, _)| name)),
         yes,
         confirm::stdin_is_terminal(),
     )?;

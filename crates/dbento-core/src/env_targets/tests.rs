@@ -230,3 +230,26 @@ fn concurrent_first_uses_of_different_variables_all_stay_recorded() {
         }
     }
 }
+
+fn hop(alias: &str, user: &str, host_name: &str, port: u16) -> crate::SshHop {
+    crate::SshHop::new(
+        alias,
+        host_name,
+        port,
+        user,
+        Vec::new(),
+        std::time::Duration::from_secs(15),
+        true,
+    )
+}
+
+#[test]
+fn a_jump_target_is_the_hop_login_tagged_like_an_ssh_server() {
+    let t = EnvTarget::jump(&hop("bastion", "ops", "10.0.0.9", 2222));
+    assert_eq!(t.digest(), TargetDigest::of("ssh:ops@10.0.0.9:2222"));
+    assert_eq!(t.readable(), "ssh jump ops@10.0.0.9:2222");
+    assert_ne!(
+        t,
+        EnvTarget::jump(&hop("bastion", "root", "10.0.0.9", 2222))
+    );
+}

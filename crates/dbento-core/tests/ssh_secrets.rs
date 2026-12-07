@@ -1,8 +1,9 @@
 //! The SSH password and key passphrase: pinned keychain slots, env fallbacks and resolution.
 use dbento_core::{
-    ConnectionConfig, MemoryEnvTargets, MemoryStore, ResolvedSsh, Secret, SecretError, SecretKey,
-    SecretStore, SessionOptions, SshHome, SshSecrets, Workspace, resolve_ssh, resolve_ssh_secrets,
-    ssh_key_passphrase_env_var, ssh_password_env_var,
+    ConnectionConfig, EnvTarget, EnvTargets, FileEnvTargets, MemoryEnvTargets, MemoryStore,
+    ResolvedSsh, Secret, SecretError, SecretKey, SecretStore, SessionOptions, SshHome, SshSecrets,
+    Workspace, jump_password_env_var, resolve_ssh, resolve_ssh_secrets, ssh_key_passphrase_env_var,
+    ssh_password_env_var,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -468,7 +469,7 @@ fn a_connection_without_jumps_reads_no_jump_entry() {
 }
 
 #[test]
-fn hop_passwords_never_come_from_the_environment_and_a_failing_keychain_is_an_error() {
+fn the_targets_variables_never_reach_a_hop_and_a_failing_keychain_is_an_error() {
     let ws = jumped();
     let conn = ws.declared("hops").unwrap();
     let r = resolved(conn);
@@ -528,4 +529,230 @@ fn the_proxy_password_rides_the_ssh_secrets_unprinted() {
     let shown = format!("{s:?}");
     assert!(!shown.contains("pp-Secret-9"), "{shown}");
     assert!(shown.contains("proxy_password"), "{shown}");
+}
+
+#[test]
+fn jump_password_variable_names_map_the_alias() {
+    assert_eq!(
+        jump_password_env_var("bastion"),
+        "DBENTO_SSH_JUMP_PASSWORD_BASTION"
+    );
+    assert_eq!(
+        jump_password_env_var("jump-1.example.com"),
+        "DBENTO_SSH_JUMP_PASSWORD_JUMP_1_EXAMPLE_COM"
+    );
+    assert_eq!(
+        jump_password_env_var("fe80::1"),
+        "DBENTO_SSH_JUMP_PASSWORD_FE80__1"
+    );
+    assert_eq!(
+        jump_password_env_var("Bastion_2"),
+        "DBENTO_SSH_JUMP_PASSWORD_BASTION_2"
+    );
+    assert_eq!(
+        jump_password_env_var("bastion-1"),
+        jump_password_env_var("bastion.1"),
+        "punctuation maps one to one, so these share a variable"
+    );
+    assert!(
+        !jump_password_env_var("x").starts_with(&ssh_password_env_var("")),
+        "no connection name can produce a hop variable"
+    );
+}
+
+const BASTION_VAR: &str = "DBENTO_SSH_JUMP_PASSWORD_BASTION";
+
+/// A store holding nothing that fails the one read of `self.0`.
+struct FailsOn(SecretKey);
+impl SecretStore for FailsOn {
+    fn get(&self, key: &SecretKey) -> Result<Option<Secret>, SecretError> {
+        if *key == self.0 {
+            Err(SecretError::Failed {
+                message: "broken".into(),
+            })
+        } else {
+            Ok(None)
+        }
+    }
+    fn set(&self, _: &SecretKey, _: &Secret) -> Result<(), SecretError> {
+        unreachable!()
+    }
+    fn delete(&self, _: &SecretKey) -> Result<(), SecretError> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn a_hop_reads_its_variable_without_a_keychain_entry_and_pins_its_login() {
+    let ws = jumped();
+    let conn = ws.declared("hops").unwrap();
+    let r = resolved(conn);
+    let rec = MemoryEnvTargets::new();
+    let env = env_of(&[(BASTION_VAR, "b-env")]);
+    let found = resolve_ssh_secrets(&ws, conn, &r, &MemoryStore::new(), &env, &rec).unwrap();
+    assert_eq!(
+        shown(found.hop_secrets("ops@bastion:22")),
+        (Some("b-env"), None)
+    );
+    assert_eq!(shown(found.hop_secrets("admin@inner:2222")), (None, None));
+    assert!(
+        found.password.is_none(),
+        "a hop variable never fills the target's slot"
+    );
+    assert_eq!(
+        rec.trusted(BASTION_VAR).unwrap(),
+        vec![EnvTarget::jump(&r.jumps[0]).digest()]
+    );
+    assert!(
+        rec.trusted("DBENTO_SSH_JUMP_PASSWORD_INNER")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_hops_keychain_entry_wins_and_its_variable_is_neither_read_nor_pinned() {
+    let ws = jumped();
+    let conn = ws.declared("hops").unwrap();
+    let r = resolved(conn);
+    let store = MemoryStore::new();
+    store
+        .set(
+            &SecretKey::ssh_jump_password_for(&ws, conn, "ops@bastion:22"),
+            &Secret::new("b-kc"),
+        )
+        .unwrap();
+    let asked = Mutex::new(Vec::<String>::new());
+    let env = |name: &str| {
+        asked.lock().unwrap().push(name.to_owned());
+        (name == BASTION_VAR).then(|| "b-env".to_owned())
+    };
+    let rec = MemoryEnvTargets::new();
+    let found = resolve_ssh_secrets(&ws, conn, &r, &store, &env, &rec).unwrap();
+    assert_eq!(
+        shown(found.hop_secrets("ops@bastion:22")),
+        (Some("b-kc"), None)
+    );
+    assert!(rec.trusted(BASTION_VAR).unwrap().is_empty());
+    let asked = asked.into_inner().unwrap();
+    assert!(!asked.iter().any(|n| n == BASTION_VAR), "{asked:?}");
+    assert!(
+        asked.iter().any(|n| n == "DBENTO_SSH_JUMP_PASSWORD_INNER"),
+        "the hop without an entry reads its variable: {asked:?}"
+    );
+}
+
+#[test]
+fn a_hop_variable_sent_to_another_login_is_refused_without_showing_it() {
+    let ws = jumped();
+    let conn = ws.declared("hops").unwrap();
+    let r = resolved(conn);
+    let rec = MemoryEnvTargets::new();
+    let env = env_of(&[(BASTION_VAR, "hop-Secret-7")]);
+    resolve_ssh_secrets(&ws, conn, &r, &MemoryStore::new(), &env, &rec).unwrap();
+    let mut repointed = r.clone();
+    repointed.jumps[0].user = "root".to_owned();
+    let e =
+        resolve_ssh_secrets(&ws, conn, &repointed, &MemoryStore::new(), &env, &rec).unwrap_err();
+    assert!(
+        matches!(&e, SecretError::EnvTargetChanged { variable, connection, target, .. }
+            if variable == BASTION_VAR && connection == "hops" && target == "ssh jump root@bastion:22"),
+        "{e:?}"
+    );
+    assert!(!format!("{e} {e:?}").contains("hop-Secret-7"));
+    assert_eq!(
+        rec.trusted(BASTION_VAR).unwrap(),
+        vec![EnvTarget::jump(&r.jumps[0]).digest()]
+    );
+}
+
+#[test]
+fn two_hops_sharing_an_alias_pin_the_first_and_refuse_the_second() {
+    let text = "dbento = 1\n[connections.twice]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.twice.ssh]\nhost = \"target\"\nuser = \"app\"\njump = [\"ops@bastion\", \"ops@bastion:2200\"]\n";
+    let ws = Workspace::from_text(PathBuf::from("/w"), Path::new("/w/dbento.toml"), text).unwrap();
+    let conn = ws.declared("twice").unwrap();
+    let r = resolved(conn);
+    let rec = MemoryEnvTargets::new();
+    let env = env_of(&[(BASTION_VAR, "b-env")]);
+    let e = resolve_ssh_secrets(&ws, conn, &r, &MemoryStore::new(), &env, &rec).unwrap_err();
+    assert!(
+        matches!(&e, SecretError::EnvTargetChanged { target, .. } if target == "ssh jump ops@bastion:2200"),
+        "{e:?}"
+    );
+    assert_eq!(
+        rec.trusted(BASTION_VAR).unwrap(),
+        vec![EnvTarget::jump(&r.jumps[0]).digest()]
+    );
+}
+
+#[test]
+fn an_unavailable_keychain_falls_through_to_a_hops_variable() {
+    let ws = jumped();
+    let conn = ws.declared("hops").unwrap();
+    let r = resolved(conn);
+    let unavailable = Answering(SecretError::Unavailable {
+        message: "locked".into(),
+    });
+    let env = env_of(&[
+        (BASTION_VAR, "b-env"),
+        ("DBENTO_SSH_PASSWORD_HOPS", "t-env"),
+    ]);
+    let found =
+        resolve_ssh_secrets(&ws, conn, &r, &unavailable, &env, &MemoryEnvTargets::new()).unwrap();
+    assert_eq!(
+        shown(found.hop_secrets("ops@bastion:22")),
+        (Some("b-env"), None)
+    );
+    assert_eq!(
+        shown(found.hop_secrets("admin@inner:2222")),
+        (None, None),
+        "the target's variable never reaches a hop"
+    );
+}
+
+#[test]
+fn a_failing_keychain_entry_for_a_hop_is_an_error_and_pins_nothing() {
+    let ws = jumped();
+    let conn = ws.declared("hops").unwrap();
+    let r = resolved(conn);
+    let store = FailsOn(SecretKey::ssh_jump_password_for(
+        &ws,
+        conn,
+        "ops@bastion:22",
+    ));
+    let rec = MemoryEnvTargets::new();
+    let e = resolve_ssh_secrets(
+        &ws,
+        conn,
+        &r,
+        &store,
+        &env_of(&[(BASTION_VAR, "b-env")]),
+        &rec,
+    )
+    .unwrap_err();
+    assert!(matches!(e, SecretError::Failed { .. }), "{e:?}");
+    assert!(rec.trusted(BASTION_VAR).unwrap().is_empty());
+}
+
+#[test]
+fn an_unreadable_pin_record_refuses_a_hop_variable() {
+    let ws = jumped();
+    let conn = ws.declared("hops").unwrap();
+    let r = resolved(conn);
+    let dir = tempfile::tempdir().unwrap();
+    // A directory where the record file should be cannot be read as text.
+    let rec = FileEnvTargets::new(Some(dir.path().to_path_buf()));
+    let e = resolve_ssh_secrets(
+        &ws,
+        conn,
+        &r,
+        &MemoryStore::new(),
+        &env_of(&[(BASTION_VAR, "b-env")]),
+        &rec,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(e, SecretError::EnvTargetsUnreadable { .. }),
+        "{e:?}"
+    );
 }
