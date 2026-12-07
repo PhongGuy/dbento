@@ -839,7 +839,7 @@ pub(crate) async fn resolve(spec: &RunnerSpec) -> Result<Resolved, String> {
     resolve_or_fix(spec).await.map_err(|f| f.message)
 }
 
-/// `resolve`, whose failure also carries `fix_hint`'s fix for a secret that could not be read.
+/// `resolve`, whose failure also carries `secret_failure`'s fix for an unreadable secret.
 async fn resolve_or_fix(spec: &RunnerSpec) -> Result<Resolved, ConnectFailure> {
     let plain = |message: String| ConnectFailure::new(message, None);
     let (ws, store, env, name, ssh) = (
@@ -849,19 +849,18 @@ async fn resolve_or_fix(spec: &RunnerSpec) -> Result<Resolved, ConnectFailure> {
         spec.connection.clone(),
         spec.ssh.clone(),
     );
-    let secret_failure =
-        |e: SecretError| ConnectFailure::new(e.to_string(), fix_hint(ConnectCause::Secret(&e)));
     tokio::task::spawn_blocking(move || {
         let conn = ws
             .connection(&name)
             .ok_or_else(|| plain(format!("no connection `{name}` in dbento.toml")))?;
-        let secret = resolve_secret(&ws, &conn, &*store, &|v| env(v)).map_err(secret_failure)?;
+        let secret_failure = |e: SecretError| link::secret_failure(&e, &conn);
+        let secret = resolve_secret(&ws, &conn, &*store, &|v| env(v), &*ssh.env_targets)
+            .map_err(secret_failure)?;
         let key_passphrase =
             resolve_key_passphrase(&ws, &conn, &*store, &|v| env(v)).map_err(secret_failure)?;
-        let ssh_secrets =
-            ssh::ssh_secrets(&ws, &conn, &ssh, &*store, &|v| env(v)).map_err(plain)?;
-        let proxy_secret =
-            proxy_secret_for(&ws, &conn, &*store, &|v| env(v)).map_err(secret_failure)?;
+        let ssh_secrets = ssh::ssh_secrets(&ws, &conn, &ssh, &*store, &|v| env(v))?;
+        let proxy_secret = proxy_secret_for(&ws, &conn, &*store, &|v| env(v), &*ssh.env_targets)
+            .map_err(secret_failure)?;
         let hint = match secret {
             None => secret_hint_for(&ws, &conn, &*store, HintAudience::App),
             Some(_) => None,

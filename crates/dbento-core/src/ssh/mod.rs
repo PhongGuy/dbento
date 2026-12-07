@@ -1,13 +1,16 @@
 //! SSH tunnels: how a connection's `ssh` table is resolved before a tunnel opens, and
 //! which host keys are trusted.
 
-use crate::{ConnectionConfig, Engine, SecretError, SecretStore, SshSecrets, Workspace};
+use crate::{
+    ConnectionConfig, Engine, EnvTargets, SecretError, SecretStore, SshSecrets, Workspace,
+};
 
 mod agent_target;
 mod auth;
 mod jump;
 mod kbd;
 mod known_hosts;
+pub(crate) use known_hosts::replace_file;
 mod link;
 mod openssh;
 mod prompt;
@@ -71,12 +74,13 @@ pub fn ssh_secrets_for(
     env: &SshEnv,
     store: &dyn SecretStore,
     lookup: &dyn Fn(&str) -> Option<String>,
+    targets: &dyn EnvTargets,
 ) -> Result<SshSecrets, SecretError> {
     if conn.ssh().is_none() {
         return Ok(SshSecrets::default());
     }
     match resolve_ssh(conn, ws.dir(), env.home()) {
-        Ok(resolved) => crate::resolve_ssh_secrets(ws, conn, &resolved, store, lookup),
+        Ok(resolved) => crate::resolve_ssh_secrets(ws, conn, &resolved, store, lookup, targets),
         Err(_) => Ok(SshSecrets::default()),
     }
 }

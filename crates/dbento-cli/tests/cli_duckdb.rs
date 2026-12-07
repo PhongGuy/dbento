@@ -44,6 +44,10 @@ impl Holder {
     /// line after connect, so waiting for that line removes any race with the test's open.
     fn start(ws: &TempDir, extra: &[&str]) -> Holder {
         let mut child = Command::new(env!("CARGO_BIN_EXE_dbento"))
+            .env(
+                "DBENTO_STATE_DIR",
+                dbento_testkit::fresh_state_dir(std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))),
+            )
             .current_dir(ws.path())
             .args(["query", "duck", SPIN, "--format", "json"])
             .args(extra)

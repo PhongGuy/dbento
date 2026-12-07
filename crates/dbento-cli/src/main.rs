@@ -182,8 +182,9 @@ enum SecretAction {
         /// The connection name from dbento.toml.
         conn: String,
     },
-    /// Confirm that a password saved before passwords were tied to their server may be sent
-    /// to the connection's current server.
+    /// Confirm that the connection's current servers may receive its secrets: a password saved
+    /// before passwords were tied to their server, and each DBENTO_SECRET_*,
+    /// DBENTO_SSH_PASSWORD_* or DBENTO_PROXY_PASSWORD_* variable that is set.
     Pin {
         /// The connection name from dbento.toml.
         conn: String,
@@ -685,31 +686,54 @@ async fn run(cli: Cli) -> anyhow::Result<Exit> {
     Ok(Exit::Ok)
 }
 
-/// `dbento secret pin`: shows the target, asks a person at a terminal unless `--yes`
-/// answered, then moves the legacy password to the key of that target.
+/// `dbento secret pin`: shows the targets, asks a person at a terminal unless `--yes`
+/// answered, then moves the legacy password to the key of its target and lets each set
+/// environment secret go to its current target.
 async fn pin_secret(ws: &Workspace, conn: &str, yes: bool) -> anyhow::Result<Exit> {
     let store = secret::store();
-    let plan = secret::plan_pin(ws, conn, &store, yes, confirm::stdin_is_terminal())?;
-    eprintln!("'{conn}' connects to {}", plan.target);
+    let ssh = ssh::ssh_env();
+    let env = |v: &str| std::env::var(v).ok();
+    let plan = secret::plan_pin(
+        ws,
+        conn,
+        &store,
+        &env,
+        ssh.as_ref().map(dbento_core::SshEnv::home),
+        yes,
+        confirm::stdin_is_terminal(),
+    )?;
+    if plan.keychain {
+        eprintln!("'{conn}' connects to {}", plan.target);
+    }
+    for u in &plan.env {
+        eprintln!("{} would be sent to {}", u.variable, u.target.readable());
+    }
     if plan.ask {
         let interrupt = interrupt::Interrupt::install()
             .map_err(|e| anyhow::Error::new(e).context("cannot handle Ctrl-C"))?;
-        let question = format!("send the saved password of '{conn}' to this server?");
-        if !confirm::confirm(&question, false, &interrupt).await {
+        if !confirm::confirm(&plan.question(conn), false, &interrupt).await {
             return Ok(Exit::Refused);
         }
     }
-    match secret::pin(ws, conn, &store)? {
-        dbento_core::Adopted::Moved => {
-            eprintln!("the saved password of '{conn}' is now pinned to this server");
+    if plan.keychain {
+        match secret::pin(ws, conn, &store)? {
+            dbento_core::Adopted::Moved => {
+                eprintln!("the saved password of '{conn}' is now pinned to this server");
+            }
+            dbento_core::Adopted::TargetTaken => {
+                eprintln!("a password is already saved for this server; nothing changed");
+            }
+            dbento_core::Adopted::NothingStored => {
+                anyhow::bail!(
+                    "the saved password of {conn:?} disappeared before it could be pinned"
+                )
+            }
+            _ => anyhow::bail!("the saved password of {conn:?} was not pinned"),
         }
-        dbento_core::Adopted::TargetTaken => {
-            eprintln!("a password is already saved for this server; nothing changed");
-        }
-        dbento_core::Adopted::NothingStored => {
-            anyhow::bail!("the saved password of {conn:?} disappeared before it could be pinned")
-        }
-        _ => anyhow::bail!("the saved password of {conn:?} was not pinned"),
+    }
+    secret::pin_env(&plan, &secret::env_targets())?;
+    for u in &plan.env {
+        eprintln!("{} may now be sent to {}", u.variable, u.target.readable());
     }
     Ok(Exit::Ok)
 }

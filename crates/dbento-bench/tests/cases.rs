@@ -102,6 +102,10 @@ fn a_bad_postgres_url_in_the_environment_spares_sqlite_cases() {
     let path = dir.path().join("stress.sqlite");
     xtask::stress::build_sqlite_stress(&path, 10, 5).unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_dbento-bench"))
+        .env(
+            "DBENTO_STATE_DIR",
+            dbento_testkit::fresh_state_dir(std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))),
+        )
         .args(["sample", "stream_sqlite", "--sqlite"])
         .arg(&path)
         .env("DBENTO_PG_17_STRESS_URL", "not a url")

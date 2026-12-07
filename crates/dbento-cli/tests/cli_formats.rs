@@ -129,6 +129,10 @@ fn a_closed_stdout_ends_the_run_with_exit_1() {
     let ws = sqlite_ws("");
     let sql = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 5000000) SELECT x FROM r";
     let mut child = Command::new(assert_cmd::cargo::cargo_bin("dbento"))
+        .env(
+            "DBENTO_STATE_DIR",
+            dbento_testkit::fresh_state_dir(std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))),
+        )
         .current_dir(ws.path())
         .args(["query", "lite", sql, "--format", "csv"])
         .stdout(Stdio::piped())

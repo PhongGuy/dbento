@@ -13,10 +13,14 @@ pub const MANY: &str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 
 pub const LONG: &str =
     "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r) SELECT count(*) FROM r";
 
-/// The built `dbento`, with the TTY seam cleared.
+/// The built `dbento` with its own state folder and the TTY seam cleared.
 pub fn dbento() -> assert_cmd::Command {
     let mut cmd = assert_cmd::Command::cargo_bin("dbento").expect("binary");
-    cmd.env_remove("DBENTO_TEST_ASSUME_TTY");
+    cmd.env(
+        "DBENTO_STATE_DIR",
+        dbento_testkit::fresh_state_dir(std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))),
+    )
+    .env_remove("DBENTO_TEST_ASSUME_TTY");
     cmd
 }
 

@@ -1,0 +1,199 @@
+use super::*;
+use crate::workspace::Workspace;
+use std::path::{Path, PathBuf};
+
+const PROD: &str = "DBENTO_SECRET_PROD";
+
+fn ws(host: &str) -> Workspace {
+    let text = format!(
+        "dbento = 1\n[connections.prod]\nengine = \"postgres\"\nhost = \"{host}\"\ndatabase = \"d\"\nuser = \"u\"\nsecret = {{ env = \"{PROD}\" }}\n[connections.px]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.px.proxy]\ntype = \"http\"\nhost = \"proxy.corp\"\nport = 3128\nuser = \"alice\"\n"
+    );
+    Workspace::from_text(PathBuf::from("/w"), Path::new("/w/dbento.toml"), &text).unwrap()
+}
+
+fn db(host: &str) -> EnvTarget {
+    EnvTarget::database(ws(host).declared("prod").unwrap())
+}
+
+/// Admits `v` for `prod` pointed at `host`.
+fn admit(rec: &dyn EnvTargets, host: &str, v: Option<&str>) -> Result<Option<String>, SecretError> {
+    let w = ws(host);
+    let conn = w.declared("prod").unwrap();
+    admit_env_value(
+        rec,
+        PROD,
+        conn,
+        &EnvTarget::database(conn),
+        v.map(str::to_owned),
+    )
+    .map(|s| s.map(|s| s.expose().to_owned()))
+}
+
+#[test]
+fn a_digest_is_32_lowercase_hex_of_the_tagged_pin() {
+    let w = ws("a");
+    let t = db("a");
+    let d = t.digest();
+    assert_eq!(d.as_str().len(), 32);
+    assert!(
+        d.as_str()
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    );
+    let pin = w.declared("prod").unwrap().secret_pin();
+    assert_eq!(d, TargetDigest::of(&format!("db:{}", pin.as_str())));
+    assert_ne!(db("a").digest(), db("b").digest());
+    assert!(t.readable().contains("u@a:5432/d"), "{}", t.readable());
+}
+
+#[test]
+fn a_proxy_target_is_its_login_and_none_without_a_user() {
+    let w = ws("a");
+    let t = EnvTarget::proxy(w.declared("px").unwrap()).unwrap();
+    assert_eq!(
+        t.digest(),
+        TargetDigest::of("proxy:http://alice@proxy.corp:3128")
+    );
+    assert!(
+        t.readable().contains("alice@proxy.corp:3128"),
+        "{}",
+        t.readable()
+    );
+    assert!(EnvTarget::proxy(w.declared("prod").unwrap()).is_none());
+}
+
+#[test]
+fn first_use_records_and_the_same_target_passes_again() {
+    let rec = MemoryEnvTargets::new();
+    assert_eq!(admit(&rec, "a", Some("pw")).unwrap().as_deref(), Some("pw"));
+    assert_eq!(rec.trusted(PROD).unwrap(), vec![db("a").digest()]);
+    assert_eq!(admit(&rec, "a", Some("pw")).unwrap().as_deref(), Some("pw"));
+    assert_eq!(rec.trusted(PROD).unwrap().len(), 1);
+}
+
+#[test]
+fn a_new_target_is_refused_unrecorded_and_the_value_never_shows() {
+    let rec = MemoryEnvTargets::new();
+    admit(&rec, "a", Some("pw")).unwrap();
+    let e = admit(&rec, "evil", Some("pw-Secret-1")).unwrap_err();
+    let SecretError::EnvTargetChanged {
+        variable,
+        connection,
+        owner,
+        target,
+    } = &e
+    else {
+        panic!("{e:?}")
+    };
+    assert_eq!(variable, PROD);
+    assert_eq!(connection, "prod");
+    assert_eq!(owner, "prod");
+    assert!(target.contains("u@evil:5432/d"), "{target}");
+    let shown = format!("{e} {e:?}");
+    assert!(!shown.contains("pw-Secret-1"), "{shown}");
+    assert!(
+        shown
+            .contains("refusing to send DBENTO_SECRET_PROD to the connection 'prod' now points at"),
+        "{shown}"
+    );
+    assert_eq!(rec.trusted(PROD).unwrap(), vec![db("a").digest()]);
+}
+
+#[test]
+fn an_unset_variable_writes_nothing() {
+    let rec = MemoryEnvTargets::new();
+    assert_eq!(admit(&rec, "a", None).unwrap(), None);
+    assert!(rec.trusted(PROD).unwrap().is_empty());
+}
+
+#[test]
+fn a_pinned_target_joins_the_first() {
+    let rec = MemoryEnvTargets::new();
+    admit(&rec, "a", Some("pw")).unwrap();
+    pin_env_target(&rec, PROD, &db("b")).unwrap();
+    assert_eq!(admit(&rec, "b", Some("pw")).unwrap().as_deref(), Some("pw"));
+    assert_eq!(admit(&rec, "a", Some("pw")).unwrap().as_deref(), Some("pw"));
+}
+
+#[test]
+fn the_file_keeps_names_and_digests_only_across_a_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("env_secret_targets");
+    let rec = FileEnvTargets::new(Some(path.clone()));
+    assert!(
+        rec.trusted(PROD).unwrap().is_empty(),
+        "an absent file is first use"
+    );
+    admit(&rec, "a", Some("pw-Secret-2")).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains(&format!("{PROD} {}", db("a").digest().as_str())),
+        "{text}"
+    );
+    assert!(
+        !text.contains("pw-Secret-2") && !text.contains("u@a"),
+        "{text}"
+    );
+    let again = FileEnvTargets::new(Some(path));
+    assert!(matches!(
+        admit(&again, "b", Some("x")),
+        Err(SecretError::EnvTargetChanged { .. })
+    ));
+}
+
+#[test]
+fn comments_blanks_and_malformed_lines_are_skipped_and_a_write_merges() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("env_secret_targets");
+    let other = TargetDigest::of("db:elsewhere");
+    std::fs::write(
+        &path,
+        format!(
+            "# note\n\nnot a line at all\n{PROD} zz\nDBENTO_SECRET_OTHER {}\n",
+            other.as_str()
+        ),
+    )
+    .unwrap();
+    let rec = FileEnvTargets::new(Some(path.clone()));
+    assert!(
+        rec.trusted(PROD).unwrap().is_empty(),
+        "a malformed digest only removes trust"
+    );
+    rec.add(PROD, &db("a").digest()).unwrap();
+    let rec = FileEnvTargets::new(Some(path));
+    assert_eq!(rec.trusted("DBENTO_SECRET_OTHER").unwrap(), vec![other]);
+    assert_eq!(rec.trusted(PROD).unwrap(), vec![db("a").digest()]);
+}
+
+#[test]
+fn an_unreadable_file_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    // A directory where the file should be cannot be read as text.
+    let rec = FileEnvTargets::new(Some(dir.path().to_path_buf()));
+    assert!(matches!(
+        rec.trusted(PROD),
+        Err(SecretError::EnvTargetsUnreadable { .. })
+    ));
+    assert!(matches!(
+        admit(&rec, "a", Some("pw")),
+        Err(SecretError::EnvTargetsUnreadable { .. })
+    ));
+}
+
+#[test]
+fn an_unwritable_or_absent_location_fails_closed_on_first_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocker = dir.path().join("file");
+    std::fs::write(&blocker, "x").unwrap();
+    for rec in [
+        FileEnvTargets::new(Some(blocker.join("env_secret_targets"))),
+        FileEnvTargets::new(None),
+    ] {
+        let e = admit(&rec, "a", Some("pw")).unwrap_err();
+        assert!(
+            matches!(e, SecretError::EnvTargetsUnwritable { .. }),
+            "{e:?}"
+        );
+        assert!(e.to_string().contains("DBENTO_STATE_DIR"), "{e}");
+    }
+}

@@ -34,6 +34,10 @@ fn workspace(db: &DynamoDb, keys: &str) -> tempfile::TempDir {
 fn run(ws: &Path, home: &Path, extra: &[(String, String)], args: &[&str]) -> (i32, String, String) {
     let out = Command::new(assert_cmd::cargo::cargo_bin("dbento"))
         .env_clear()
+        .env(
+            "DBENTO_STATE_DIR",
+            dbento_testkit::fresh_state_dir(std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))),
+        )
         .env("HOME", home)
         .env("PATH", "/usr/bin:/bin")
         .env("AWS_CONFIG_FILE", home.join(".aws/config"))

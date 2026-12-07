@@ -1,7 +1,7 @@
 //! Where a proxy password comes from: the owner's keychain entry, then its env variable.
 use dbento_core::{
-    MemoryStore, Secret, SecretError, SecretKey, SecretStore, Workspace, proxy_password_env_var,
-    proxy_secret_for,
+    MemoryEnvTargets, MemoryStore, Secret, SecretError, SecretKey, SecretStore, Workspace,
+    proxy_password_env_var, proxy_secret_for,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -65,7 +65,7 @@ fn the_keychain_entry_wins_over_the_env() {
         .unwrap();
     for name in ["my-pg", "my-pg/app"] {
         let conn = w.connection(name).unwrap();
-        let got = proxy_secret_for(&w, &conn, &store, &env).unwrap();
+        let got = proxy_secret_for(&w, &conn, &store, &env, &MemoryEnvTargets::new()).unwrap();
         assert_eq!(
             got.unwrap().expose(),
             "kept",
@@ -83,14 +83,20 @@ fn a_missing_or_unavailable_keychain_falls_back_to_the_owners_env_variable() {
     for answer in [Ok(None), unavailable] {
         let store = answering(answer);
         let conn = w.connection("my-pg/app").unwrap();
-        let got = proxy_secret_for(&w, &conn, &store, &env).unwrap();
+        let got = proxy_secret_for(&w, &conn, &store, &env, &MemoryEnvTargets::new()).unwrap();
         assert_eq!(got.unwrap().expose(), "from-env");
     }
     let conn = w.connection("my-pg").unwrap();
     assert!(
-        proxy_secret_for(&w, &conn, &answering(Ok(None)), &|_| None)
-            .unwrap()
-            .is_none()
+        proxy_secret_for(
+            &w,
+            &conn,
+            &answering(Ok(None)),
+            &|_| None,
+            &MemoryEnvTargets::new()
+        )
+        .unwrap()
+        .is_none()
     );
 }
 
@@ -102,7 +108,7 @@ fn a_failing_keychain_is_an_error() {
     }));
     let conn = w.connection("my-pg").unwrap();
     assert!(matches!(
-        proxy_secret_for(&w, &conn, &store, &env),
+        proxy_secret_for(&w, &conn, &store, &env, &MemoryEnvTargets::new()),
         Err(SecretError::Failed { .. })
     ));
 }
@@ -116,7 +122,11 @@ fn without_a_proxy_user_nothing_is_read() {
         let w = ws(&body);
         let store = answering(Ok(Some("x")));
         let conn = w.connection("my-pg").unwrap();
-        assert!(proxy_secret_for(&w, &conn, &store, &env).unwrap().is_none());
+        assert!(
+            proxy_secret_for(&w, &conn, &store, &env, &MemoryEnvTargets::new())
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(store.reads.load(Ordering::SeqCst), 0);
     }
 }

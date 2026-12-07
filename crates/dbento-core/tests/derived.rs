@@ -436,8 +436,8 @@ user = "app"
 mod secrets {
     use super::open;
     use dbento_core::{
-        MemoryStore, Secret, SecretError, SecretKey, SecretStore, resolve_secret, secret_env_var,
-        secret_hint,
+        MemoryEnvTargets, MemoryStore, Secret, SecretError, SecretKey, SecretStore, resolve_secret,
+        secret_env_var, secret_hint,
     };
 
     const PARENTS: &str = "dbento = 1\n[connections.stayzy]\nengine = \"postgres\"\nhost = \"h\"\ndatabase = \"d\"\nuser = \"u\"\ndatabases = \"all\"\n[connections.my-srv]\nengine = \"mssql\"\nhost = \"h\"\nuser = \"u\"\ndatabases = [\"app\"]\n";
@@ -474,7 +474,14 @@ mod secrets {
         );
         let child = ws.connection("stayzy/booking").unwrap();
         let env = |_: &str| -> Option<String> { panic!("a refused name is never read") };
-        let err = resolve_secret(&ws, &child, &MemoryStore::new(), &env).expect_err("refused");
+        let err = resolve_secret(
+            &ws,
+            &child,
+            &MemoryStore::new(),
+            &env,
+            &MemoryEnvTargets::new(),
+        )
+        .expect_err("refused");
         assert!(
             matches!(&err, SecretError::EnvNameRefused { connection, suggested }
                 if connection == "stayzy/booking" && *suggested == secret_env_var("stayzy")),
@@ -488,14 +495,14 @@ mod secrets {
         let child = ws.connection("my-srv/app").unwrap();
         let store = MemoryStore::new();
         let env = |v: &str| (v == "DBENTO_SECRET_MY_SRV").then(|| "from-env".to_owned());
-        let got = resolve_secret(&ws, &child, &store, &env).unwrap();
+        let got = resolve_secret(&ws, &child, &store, &env, &MemoryEnvTargets::new()).unwrap();
         assert_eq!(
             got.map(|s| s.expose().to_owned()).as_deref(),
             Some("from-env")
         );
         let key = SecretKey::for_connection(&ws, ws.declared("my-srv").unwrap());
         store.set(&key, &Secret::new("from-keychain")).unwrap();
-        let got = resolve_secret(&ws, &child, &store, &no_env).unwrap();
+        let got = resolve_secret(&ws, &child, &store, &no_env, &MemoryEnvTargets::new()).unwrap();
         assert_eq!(
             got.map(|s| s.expose().to_owned()).as_deref(),
             Some("from-keychain")

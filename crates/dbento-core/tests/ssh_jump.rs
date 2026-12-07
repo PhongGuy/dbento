@@ -2,9 +2,10 @@
 //! as the final SSH server, which only the jump host can reach.
 use crate::ssh_support::{passphrase, password, scalar};
 use dbento_core::{
-    ConnectError, ConnectionConfig, HostKeyStatus, MemoryStore, ResolvedSsh, Secret, SecretKey,
-    SecretStore, SessionOptions, SshChainCheck, SshEnv, SshHome, SshHop, SshSecrets, StatePaths,
-    Workspace, connect, probe_host_key, resolve_ssh, resolve_ssh_secrets, trust_host_key,
+    ConnectError, ConnectionConfig, HostKeyStatus, MemoryEnvTargets, MemoryStore, ResolvedSsh,
+    Secret, SecretKey, SecretStore, SessionOptions, SshChainCheck, SshEnv, SshHome, SshHop,
+    SshSecrets, StatePaths, Workspace, connect, probe_host_key, resolve_ssh, resolve_ssh_secrets,
+    trust_host_key,
 };
 use dbento_testkit::{
     InnerSshd, SSH_KEY_PASSPHRASE, SSH_KEY_USER, SSH_NOFWD_USER, SSH_PASSWORD, SSH_USER, SshNet,
@@ -722,7 +723,15 @@ async fn a_hop_signs_in_with_the_password_stored_for_its_login() {
     store.set(&hop_key, &Secret::new(SSH_PASSWORD)).unwrap();
     let target_key = SecretKey::ssh_password_for(&c.ws, c.conn(), &r.login());
     store.set(&target_key, &Secret::new(SSH_PASSWORD)).unwrap();
-    let s = resolve_ssh_secrets(&c.ws, c.conn(), &r, &store, &|_: &str| None).unwrap();
+    let s = resolve_ssh_secrets(
+        &c.ws,
+        c.conn(),
+        &r,
+        &store,
+        &|_: &str| None,
+        &MemoryEnvTargets::new(),
+    )
+    .unwrap();
     let link = c.open(&r, &s).await.unwrap();
     answers(&c, &link, "the hop signed in by password").await;
 }
@@ -752,7 +761,15 @@ async fn a_password_in_the_targets_slot_or_for_another_login_never_reaches_the_h
         ("the target's slot", target_slot),
         ("another login", other_login),
     ] {
-        let s = resolve_ssh_secrets(&c.ws, c.conn(), &r, &store, &|_: &str| None).unwrap();
+        let s = resolve_ssh_secrets(
+            &c.ws,
+            c.conn(),
+            &r,
+            &store,
+            &|_: &str| None,
+            &MemoryEnvTargets::new(),
+        )
+        .unwrap();
         match c.open(&r, &s).await {
             Err(ConnectError::SshAuth { message }) => assert!(
                 message.contains(&format!("password: not stored for {hop}")),

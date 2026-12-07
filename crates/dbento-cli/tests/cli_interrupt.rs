@@ -6,12 +6,16 @@ use std::time::{Duration, Instant};
 
 fn spawn(ws: &tempfile::TempDir, sql: &str, tty: bool) -> Child {
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("dbento"));
-    cmd.current_dir(ws.path())
-        .args(["query", "lite", sql, "--format", "json"])
-        .env_remove("DBENTO_TEST_ASSUME_TTY")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.env(
+        "DBENTO_STATE_DIR",
+        dbento_testkit::fresh_state_dir(std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))),
+    )
+    .current_dir(ws.path())
+    .args(["query", "lite", sql, "--format", "json"])
+    .env_remove("DBENTO_TEST_ASSUME_TTY")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
     if tty {
         cmd.env("DBENTO_TEST_ASSUME_TTY", "1");
     }
