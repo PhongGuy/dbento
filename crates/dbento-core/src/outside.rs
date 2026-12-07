@@ -1,7 +1,6 @@
 //! One bounded call to an outside program: spawn it with a fixed environment, poll it against
 //! a deadline and a cancel check, drain both pipes without blocking it, and stop it early when
 //! its stdout passes a cap.
-#![expect(dead_code, reason = "callers move over in the next commits")]
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
@@ -134,11 +133,11 @@ pub(crate) fn run(call: Call<'_>) -> Result<Finished, OutsideError> {
         }
         thread::sleep(Duration::from_millis(5));
     };
-    // A pipe still open past the grace is held by something the program started; stop its
-    // group so that holder does not outlive the call.
+    // A pipe still open past the grace, or still filling past the cap, is fed by something the
+    // program started; stop its group so that writer does not outlive the call.
     let pgid = child.id();
     let held = |e: OutsideError| {
-        if matches!(e, OutsideError::TimedOut) {
+        if matches!(e, OutsideError::TimedOut | OutsideError::TooMuchOutput) {
             stop_exited_group(pgid);
         }
         e
@@ -148,7 +147,8 @@ pub(crate) fn run(call: Call<'_>) -> Result<Finished, OutsideError> {
         None => within_cap(
             collect(&stdout, call.deadline).map_err(held)?,
             call.stdout_cap,
-        )?,
+        )
+        .map_err(held)?,
     };
     let stderr = collect(&stderr, call.deadline).map_err(held)?;
     Ok(Finished {
@@ -185,12 +185,9 @@ fn stop(child: &mut Child) {
         while Instant::now() < deadline {
             match child.try_wait() {
                 // Helpers share the grace: wait for the group to empty, then KILL any member
-                // that ignored TERM (an emptied group's ESRCH is harmless).
+                // that ignored TERM.
                 Ok(Some(_)) => {
-                    while Instant::now() < deadline && signal_group(child.id(), "-0") {
-                        thread::sleep(Duration::from_millis(20));
-                    }
-                    signal_group(child.id(), "-KILL");
+                    drain_group(child.id(), deadline);
                     return;
                 }
                 Ok(None) => thread::sleep(Duration::from_millis(5)),
@@ -222,11 +219,21 @@ fn stop(child: &mut Child) {
 fn stop_exited_group(pgid: u32) {
     use crate::group::{TERM_GRACE, signal_group};
     if signal_group(pgid, "-TERM") {
-        let deadline = Instant::now() + TERM_GRACE;
-        while Instant::now() < deadline && signal_group(pgid, "-0") {
-            thread::sleep(Duration::from_millis(20));
+        drain_group(pgid, Instant::now() + TERM_GRACE);
+    }
+}
+
+/// Wait until `deadline` for the reaped leader's group to empty, and KILL it only when members
+/// still answer then: once the group is seen empty its id may be reused.
+#[cfg(unix)]
+fn drain_group(pgid: u32, deadline: Instant) {
+    use crate::group::signal_group;
+    while signal_group(pgid, "-0") {
+        if Instant::now() >= deadline {
+            signal_group(pgid, "-KILL");
+            return;
         }
-        signal_group(pgid, "-KILL");
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -531,6 +538,22 @@ mod tests {
         assert!(
             gone_within_3s(pid.trim()),
             "the grandchild {pid} still holds the pipe"
+        );
+    }
+
+    #[test]
+    fn oversized_stdout_after_exit_stops_the_writing_grandchild() {
+        let d = tempfile::tempdir().unwrap();
+        let r = sh(
+            "(sleep 0.2; head -c 4096 /dev/zero; sleep 30) & echo $! > pid",
+            d.path(),
+            Duration::from_secs(10),
+        );
+        assert!(matches!(r, Err(OutsideError::TooMuchOutput)), "{r:?}");
+        let pid = std::fs::read_to_string(d.path().join("pid")).unwrap();
+        assert!(
+            gone_within_3s(pid.trim()),
+            "the grandchild {pid} outlived the refusal"
         );
     }
 
