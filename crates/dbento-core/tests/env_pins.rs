@@ -2,7 +2,7 @@
 use dbento_core::{
     EnvTargets, HintAudience, MemoryEnvTargets, MemoryStore, Secret, SecretError, SecretKey,
     SecretStore, SshHome, TargetDigest, Workspace, env_target_fix, pinned_env_uses,
-    proxy_secret_for, resolve_secret, resolve_ssh, resolve_ssh_secrets,
+    proxy_secret_for, refused_env_uses, resolve_secret, resolve_ssh, resolve_ssh_secrets,
 };
 use std::path::{Path, PathBuf};
 
@@ -319,4 +319,105 @@ fn pin_uses_list_hops_outermost_first_between_ssh_and_proxy() {
     let unresolved = pinned_env_uses(conn, None, &env);
     let names: Vec<&str> = unresolved.iter().map(|u| u.variable.as_str()).collect();
     assert_eq!(names, ["DBENTO_SECRET_R", "DBENTO_PROXY_PASSWORD_R"]);
+}
+
+const ROUTED: &str = "dbento = 1\n[connections.r]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.r.ssh]\nhost = \"target\"\nuser = \"app\"\njump = [\"ops@bastion\", \"admin@inner:2222\", \"ops@bastion:2200\"]\n[connections.r.proxy]\ntype = \"http\"\nhost = \"proxy.corp\"\nport = 3128\nuser = \"alice\"\n";
+
+fn routed_env(v: &str) -> Option<String> {
+    [
+        "DBENTO_SECRET_R",
+        "DBENTO_SSH_PASSWORD_R",
+        "DBENTO_SSH_JUMP_PASSWORD_BASTION",
+        "DBENTO_PROXY_PASSWORD_R",
+    ]
+    .contains(&v)
+    .then(|| "routed-Secret-7".to_owned())
+}
+
+#[test]
+fn nothing_is_refused_before_any_use_is_recorded() {
+    let w = Workspace::from_text(PathBuf::from("/w"), Path::new("/w/dbento.toml"), ROUTED).unwrap();
+    let conn = w.declared("r").unwrap();
+    let rec = MemoryEnvTargets::new();
+    assert!(
+        refused_env_uses(conn, None, &routed_env, &rec)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn every_use_whose_record_lacks_its_target_is_refused_in_pin_order() {
+    let w = Workspace::from_text(PathBuf::from("/w"), Path::new("/w/dbento.toml"), ROUTED).unwrap();
+    let conn = w.declared("r").unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let r = resolve_ssh(conn, Path::new("/w"), &SshHome::new(home.path(), "tester")).unwrap();
+    let all = pinned_env_uses(conn, Some(&r), &routed_env);
+    let rec = MemoryEnvTargets::new();
+    let elsewhere = TargetDigest::of("elsewhere");
+    for v in [
+        "DBENTO_SECRET_R",
+        "DBENTO_SSH_PASSWORD_R",
+        "DBENTO_SSH_JUMP_PASSWORD_BASTION",
+    ] {
+        rec.add(v, &elsewhere).unwrap();
+    }
+    // The proxy's record already holds its target, so it is not refused.
+    let proxy = all
+        .iter()
+        .find(|u| u.variable == "DBENTO_PROXY_PASSWORD_R")
+        .unwrap();
+    rec.add(&proxy.variable, &proxy.target.digest()).unwrap();
+    let refused = refused_env_uses(conn, Some(&r), &routed_env, &rec).unwrap();
+    let names: Vec<&str> = refused.iter().map(|u| u.variable.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "DBENTO_SECRET_R",
+            "DBENTO_SSH_PASSWORD_R",
+            "DBENTO_SSH_JUMP_PASSWORD_BASTION",
+            "DBENTO_SSH_JUMP_PASSWORD_BASTION",
+        ]
+    );
+    assert_eq!(refused[2].target, dbento_core::EnvTarget::jump(&r.jumps[0]));
+    assert_eq!(refused[3].target, dbento_core::EnvTarget::jump(&r.jumps[2]));
+    assert!(!format!("{refused:?}").contains("routed-Secret-7"));
+}
+
+#[test]
+fn a_hop_already_trusted_is_not_refused_but_its_twin_alias_is() {
+    let w = Workspace::from_text(PathBuf::from("/w"), Path::new("/w/dbento.toml"), ROUTED).unwrap();
+    let conn = w.declared("r").unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let r = resolve_ssh(conn, Path::new("/w"), &SshHome::new(home.path(), "tester")).unwrap();
+    let rec = MemoryEnvTargets::new();
+    let first = dbento_core::EnvTarget::jump(&r.jumps[0]);
+    rec.add("DBENTO_SSH_JUMP_PASSWORD_BASTION", &first.digest())
+        .unwrap();
+    let env = |v: &str| (v == "DBENTO_SSH_JUMP_PASSWORD_BASTION").then(|| "x".to_owned());
+    let refused = refused_env_uses(conn, Some(&r), &env, &rec).unwrap();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].target, dbento_core::EnvTarget::jump(&r.jumps[2]));
+}
+
+#[test]
+fn an_unreadable_record_fails_closed() {
+    struct Broken;
+    impl EnvTargets for Broken {
+        fn trusted(&self, v: &str) -> Result<Vec<TargetDigest>, SecretError> {
+            Err(SecretError::EnvTargetsUnwritable {
+                variable: v.to_owned(),
+                message: "unreadable".to_owned(),
+            })
+        }
+        fn add(&self, v: &str, _: &TargetDigest) -> Result<(), SecretError> {
+            panic!("the record was written for {v}")
+        }
+    }
+    let w = ws("db.example");
+    let r = refused_env_uses(w.declared("evil").unwrap(), None, &prod_env, &Broken);
+    assert!(
+        matches!(r, Err(SecretError::EnvTargetsUnwritable { .. })),
+        "{r:?}"
+    );
 }

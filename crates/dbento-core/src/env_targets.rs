@@ -352,6 +352,31 @@ pub fn pinned_env_uses(
         .collect()
 }
 
+/// The uses `pinned_env_uses` lists whose variable already has a trusted set that lacks the
+/// use's target: exactly what the resolvers would refuse with EnvTargetChanged. Reads the
+/// record only, never adds to it; a record that cannot be read is an error.
+pub fn refused_env_uses(
+    conn: &ConnectionConfig,
+    resolved: Option<&ResolvedSsh>,
+    env: &dyn Fn(&str) -> Option<String>,
+    targets: &dyn EnvTargets,
+) -> Result<Vec<EnvUse>, SecretError> {
+    // Same rule as `admit_env_value`: an empty set would be pinned on first use, not refused.
+    // Twin hops share a variable, so each set is read once.
+    let mut sets: BTreeMap<String, Vec<TargetDigest>> = BTreeMap::new();
+    let mut refused = Vec::new();
+    for u in pinned_env_uses(conn, resolved, env) {
+        if !sets.contains_key(&u.variable) {
+            sets.insert(u.variable.clone(), targets.trusted(&u.variable)?);
+        }
+        let trusted = sets.get(&u.variable).map(Vec::as_slice).unwrap_or_default();
+        if !trusted.is_empty() && !trusted.contains(&u.target.digest()) {
+            refused.push(u);
+        }
+    }
+    Ok(refused)
+}
+
 /// How to fix an EnvTargetChanged for `audience`, naming its `owner`; None for any other error.
 /// `named_by_file` is true when the variable is the one `secret = { env }` names, which never
 /// reads the keychain.
