@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::ai_access::AiAccessError;
 #[cfg(feature = "s3")]
 use crate::aws::AwsCancel;
 use crate::capacity::CapacityUnits;
@@ -49,7 +50,7 @@ use crate::ssh::{Dialer, HostKey, HostKeyProblem, SshEnv, SshLink, resolved, tun
 #[cfg(feature = "surrealdb")]
 use crate::surreal::{cancel::SurrealCancel, driver::SurrealDriver};
 use crate::value::{ColumnInfo, ResultBatch};
-use crate::workspace::{ConnectionConfig, Engine, ProxyConfig, Workspace};
+use crate::workspace::{AiConfig, ConnectionConfig, Engine, ProxyConfig, Workspace};
 use crate::{Secret, SshLinks, SshPrompter, SshSecrets};
 
 /// Per-session overrides of the connection's configuration.
@@ -1176,6 +1177,20 @@ pub struct Session {
 }
 
 impl Session {
+    /// The hidden-column check for this session's engine. Only Postgres has one here;
+    /// validation refuses `ai` on the others, so reaching them fails closed.
+    pub(crate) async fn ai_check(&mut self, ai: &AiConfig) -> Result<(), AiAccessError> {
+        if let SessionInner::Postgres(d) = &mut self.inner {
+            return crate::ai_access::postgres(d, ai).await;
+        }
+        Err(AiAccessError::CheckFailed {
+            message: format!(
+                "hidden columns are not supported on {}",
+                self.engine().name()
+            ),
+        })
+    }
+
     /// The session's engine.
     pub fn engine(&self) -> Engine {
         match self.inner {

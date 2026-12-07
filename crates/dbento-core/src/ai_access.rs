@@ -1,6 +1,72 @@
 //! The hidden-column access check: proves that the AI login cannot read a column listed in
 //! `ai.hidden`, and names the grant to undo when it can.
 
+use crate::Session;
+use crate::introspect::IntrospectError;
+use crate::postgres::{PgDriver, cell};
+use crate::workspace::AiConfig;
+
+/// Checks that the session's login cannot read any `ai.hidden` column that applies to its
+/// database.
+pub async fn verify_ai_access(session: &mut Session, ai: &AiConfig) -> Result<(), AiAccessError> {
+    session.ai_check(ai).await
+}
+
+/// The Postgres check: runs the findings query for every hidden column of this database and
+/// reports the worst finding of the first column that has one.
+pub(crate) async fn postgres(d: &mut PgDriver, ai: &AiConfig) -> Result<(), AiAccessError> {
+    let failed = |e: IntrospectError| AiAccessError::CheckFailed {
+        message: e.to_string(),
+    };
+    // The login is quote_ident-ed like the roles the findings name, so the two compare equal.
+    let rows = d
+        .catalog(
+            "SELECT quote_ident(session_user::text), current_database()::text, \
+             current_setting('server_version_num')::int",
+            &[],
+        )
+        .await
+        .map_err(failed)?;
+    let Some(row) = rows.first() else {
+        return Err(AiAccessError::CheckFailed {
+            message: "the server did not name its login".to_owned(),
+        });
+    };
+    let login: String = cell(row, 0).map_err(failed)?;
+    let database: String = cell(row, 1).map_err(failed)?;
+    let version: i32 = cell(row, 2).map_err(failed)?;
+    let sql = findings_sql(version);
+    for hidden in ai.hidden().iter().filter(|h| h.applies_to(&database)) {
+        let column = hidden.to_string();
+        // Validation gives every Postgres name a schema; a name without one is refused, not guessed.
+        let Some(schema) = hidden.schema() else {
+            return Err(AiAccessError::CheckFailed {
+                message: format!("hidden column {column} has no schema"),
+            });
+        };
+        let rows = d
+            .catalog(&sql, &[&schema, &hidden.table(), &hidden.column()])
+            .await
+            .map_err(failed)?;
+        let findings = rows
+            .iter()
+            .map(|r| {
+                Ok(Finding {
+                    rule: cell(r, 0)?,
+                    role: cell(r, 1)?,
+                    object: cell(r, 2)?,
+                    detail: cell(r, 3)?,
+                })
+            })
+            .collect::<Result<Vec<_>, IntrospectError>>()
+            .map_err(failed)?;
+        if let Some(error) = worst(findings, &column, &login, version) {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 /// Why a connection's hidden columns are not safe to serve to the AI. Every variant's text
 /// names the column (`column`, as written in `ai.hidden`) and never a secret.
 #[non_exhaustive]
@@ -113,7 +179,6 @@ pub enum AiAccessError {
 }
 
 /// One row of the findings query: (rule, role, object, detail).
-#[allow(dead_code)]
 pub(crate) struct Finding {
     pub(crate) rule: String,
     pub(crate) role: Option<String>,
@@ -123,7 +188,6 @@ pub(crate) struct Finding {
 
 /// The findings query for `server_version_num` `version`: one row per way a role the session
 /// login can act as reaches column `$3` of table `$1.$2`.
-#[allow(dead_code)]
 pub(crate) fn findings_sql(version: i32) -> String {
     // Before 16 every member may SET ROLE; from 16 the SET option says so.
     let become_ = if version >= 160000 { "SET" } else { "MEMBER" };
@@ -216,7 +280,6 @@ fn rank(rule: &str) -> Option<u8> {
 /// The finding to report for `column`, or None: lowest rule order missing, nottable, superuser,
 /// createrole, column, view, routine, stats; among equals the login first for superuser and
 /// createrole and last otherwise, then by role and object.
-#[allow(dead_code)]
 pub(crate) fn worst(
     findings: Vec<Finding>,
     column: &str,
