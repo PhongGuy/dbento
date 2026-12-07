@@ -29,6 +29,8 @@ pub use workspace::{
 
 #[cfg(unix)]
 mod group;
+#[cfg(windows)]
+mod job;
 mod outside;
 mod ssh;
 pub use ssh::{

@@ -92,6 +92,8 @@ keyring-core = "1.0.0"
 zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rust"] }
 apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
 windows-native-keyring-store = "1.1.0"
+process-wrap = { version = "=11.0.0", default-features = false, features = ["std", "job-object", "creation-flags", "kill-on-drop"] }
+windows = { version = "0.62.2", default-features = false, features = ["Win32_System_Threading"] }
 clap = { version = "4.6.7", features = ["derive"] }
 anyhow = "1.0.104"
 lsp-types = { version = "=0.97.0", features = ["proposed"] }
