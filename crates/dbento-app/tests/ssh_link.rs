@@ -1172,6 +1172,7 @@ async fn a_refused_ssh_password_in_a_tab_offers_its_new_target() {
         store: Arc::new(MemoryStore::new()),
         env: Arc::new(ssh_env),
         ssh: refusing_ctx(files.path()),
+        untrusted_file: false,
     };
     let r = spawn_on(&crate::support::here(), spec);
     let ev = r.events();
