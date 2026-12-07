@@ -100,6 +100,21 @@ pub enum AiAccessError {
         /// The statement or step that closes the path.
         remedy: String,
     },
+    /// A role the AI login can act as holds a role that reaches the server's files or programs,
+    /// and so the data files underneath every privilege.
+    #[error(
+        "hidden column {column} is readable: role {role} holds {server_role}, which reaches the server's files outside SQL privileges; run: {remedy}"
+    )]
+    ServerFiles {
+        /// The hidden column as written in `ai.hidden`.
+        column: String,
+        /// The role that holds the path.
+        role: String,
+        /// The predefined role that reaches the server's files or programs.
+        server_role: String,
+        /// The statement or step that closes the path.
+        remedy: String,
+    },
     /// A role the AI login can act as has CREATEROLE on a server before Postgres 16.
     #[error(
         "hidden column {column} is readable: role {role} has CREATEROLE before Postgres 16 and can grant itself any role; run: {remedy}"
@@ -193,6 +208,8 @@ pub(crate) struct Finding {
 pub(crate) fn findings_sql(version: i32) -> String {
     // Before 16 every member may SET ROLE; from 16 the SET option says so.
     let become_ = if version >= 160000 { "SET" } else { "MEMBER" };
+    // `readers` is every role that reads the column by a grant, an owner-rights view, or a
+    // SECURITY DEFINER routine owned by a reader; a routine counts when its owner is one.
     let mut sql = format!(
         "WITH RECURSIVE
 roles AS (
@@ -214,7 +231,19 @@ views(oid) AS (
   UNION
   SELECT rw.ev_class FROM views v
   JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.refclassid = 'pg_class'::regclass AND d.refobjid = v.oid
-  JOIN pg_rewrite rw ON rw.oid = d.objid AND rw.ev_class <> v.oid)
+  JOIN pg_rewrite rw ON rw.oid = d.objid AND rw.ev_class <> v.oid),
+exposed AS (
+  SELECT c.oid, c.relkind FROM (SELECT DISTINCT oid FROM views) v JOIN pg_class c ON c.oid = v.oid
+  WHERE NOT EXISTS (SELECT 1 FROM pg_options_to_table(c.reloptions) o
+                    WHERE CASE WHEN o.option_name = 'security_invoker' THEN o.option_value::boolean ELSE false END)),
+readers(oid) AS (
+  SELECT r.oid FROM pg_roles r
+  WHERE EXISTS (SELECT 1 FROM tree t WHERE has_column_privilege(r.oid, t.oid, $3::text, 'SELECT'))
+     OR EXISTS (SELECT 1 FROM exposed e WHERE has_any_column_privilege(r.oid, e.oid, 'SELECT'))
+  UNION
+  SELECT r.oid FROM readers rd
+  JOIN pg_proc p ON p.proowner = rd.oid AND p.prosecdef
+  JOIN pg_roles r ON has_function_privilege(r.oid, p.oid, 'EXECUTE'))
 SELECT 'missing'::text AS rule, NULL::text AS role, format('%I.%I', $1::text, $2::text) AS object, NULL::text AS detail
   WHERE NOT EXISTS (SELECT 1 FROM base b JOIN pg_attribute a ON a.attrelid = b.oid
                     AND a.attname = $3::text AND a.attnum > 0 AND NOT a.attisdropped)
@@ -224,20 +253,25 @@ SELECT 'nottable', NULL, format('%I.%I', $1::text, $2::text), b.relkind::text FR
 UNION ALL
 SELECT 'superuser', quote_ident(r.rolname), NULL, NULL FROM roles r WHERE r.rolsuper
 UNION ALL
+SELECT 'serverfiles', quote_ident(r.rolname), s.rolname::text,
+       CASE WHEN EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.roleid = s.oid AND m.member = r.oid)
+            THEN 'direct' END
+  FROM roles r JOIN pg_roles s
+    ON s.rolname IN ('pg_execute_server_program', 'pg_read_server_files', 'pg_write_server_files')
+  WHERE pg_has_role(r.oid, s.oid, 'MEMBER')
+UNION ALL
 SELECT 'column', quote_ident(r.rolname), t.oid::regclass::text, NULL FROM roles r CROSS JOIN tree t
   WHERE has_column_privilege(r.oid, t.oid, $3::text, 'SELECT')
 UNION ALL
-SELECT 'view', quote_ident(r.rolname), c.oid::regclass::text, c.relkind::text
-  FROM (SELECT DISTINCT oid FROM views) v JOIN pg_class c ON c.oid = v.oid CROSS JOIN roles r
-  WHERE NOT EXISTS (SELECT 1 FROM pg_options_to_table(c.reloptions) o
-                    WHERE CASE WHEN o.option_name = 'security_invoker' THEN o.option_value::boolean ELSE false END)
-    AND has_any_column_privilege(r.oid, c.oid, 'SELECT')
+SELECT 'view', quote_ident(r.rolname), e.oid::regclass::text, e.relkind::text
+  FROM exposed e CROSS JOIN roles r
+  WHERE has_any_column_privilege(r.oid, e.oid, 'SELECT')
 UNION ALL
 SELECT 'routine', quote_ident(r.rolname), p.oid::regprocedure::text, NULL
   FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace CROSS JOIN roles r
   WHERE p.prosecdef AND n.nspname NOT IN ('pg_catalog', 'information_schema')
     AND has_function_privilege(r.oid, p.oid, 'EXECUTE')
-    AND EXISTS (SELECT 1 FROM tree t WHERE has_column_privilege(p.proowner, t.oid, $3::text, 'SELECT'))
+    AND p.proowner IN (SELECT oid FROM readers)
 "
     );
     if version < 160000 {
@@ -270,18 +304,20 @@ fn rank(rule: &str) -> Option<u8> {
         "missing" => Some(0),
         "nottable" => Some(1),
         "superuser" => Some(2),
-        "createrole" => Some(3),
-        "column" => Some(4),
-        "view" => Some(5),
-        "routine" => Some(6),
-        "stats" => Some(7),
+        "serverfiles" => Some(3),
+        "createrole" => Some(4),
+        "column" => Some(5),
+        "view" => Some(6),
+        "routine" => Some(7),
+        "stats" => Some(8),
         _ => None,
     }
 }
 
 /// The finding to report for `column`, or None: lowest rule order missing, nottable, superuser,
-/// createrole, column, view, routine, stats; among equals the login first for superuser and
-/// createrole and last otherwise, then by role and object.
+/// serverfiles, createrole, column, view, routine, stats; among equals the direct grantee first
+/// for serverfiles, the login first for superuser and createrole and last otherwise, then by
+/// role and object.
 pub(crate) fn worst(
     findings: Vec<Finding>,
     column: &str,
@@ -300,11 +336,33 @@ pub(crate) fn worst(
     let key = |f: &Finding| {
         let rank = rank(&f.rule).unwrap_or(u8::MAX);
         let is_login = f.role.as_deref() == Some(login);
-        let login_last = if rank <= 3 { !is_login } else { is_login };
-        (rank, login_last, f.role.clone(), f.object.clone())
+        let demoted = match f.rule.as_str() {
+            // The role holding the server-file grant itself is the one to revoke it from.
+            "serverfiles" => f.detail.as_deref() != Some("direct"),
+            "superuser" | "createrole" => !is_login,
+            _ => is_login,
+        };
+        (rank, demoted, f.role.clone(), f.object.clone())
     };
     let found = findings.into_iter().min_by_key(key)?;
     Some(verdict(found, column, login, version))
+}
+
+/// The revoke for a server-file role, with what that role lets its holder do.
+fn server_files_remedy(server_role: &str, role: &str) -> String {
+    let why = match server_role {
+        "pg_execute_server_program" => {
+            "it lets COPY ... PROGRAM run any command as the server's operating system user"
+        }
+        "pg_read_server_files" => {
+            "it lets COPY ... FROM read any file the server can, its data files included"
+        }
+        "pg_write_server_files" => {
+            "it lets COPY ... TO write any file the server can, its configuration included"
+        }
+        _ => "it reaches the server's files",
+    };
+    format!("REVOKE {server_role} FROM {role}; {why}")
 }
 
 /// The error for one finding, with the statement that closes its path.
@@ -333,6 +391,12 @@ fn verdict(found: Finding, column: &str, login: &str, version: i32) -> AiAccessE
             },
             column,
             role,
+        },
+        "serverfiles" => AiAccessError::ServerFiles {
+            remedy: server_files_remedy(&object, &role),
+            column,
+            role,
+            server_role: object,
         },
         "createrole" => AiAccessError::CreateRole {
             remedy: if own {
@@ -404,6 +468,7 @@ mod tests {
     fn remedy(e: AiAccessError) -> String {
         match e {
             AiAccessError::Superuser { remedy, .. }
+            | AiAccessError::ServerFiles { remedy, .. }
             | AiAccessError::CreateRole { remedy, .. }
             | AiAccessError::ColumnPrivilege { remedy, .. }
             | AiAccessError::View { remedy, .. }
@@ -419,7 +484,11 @@ mod tests {
     #[test]
     fn the_findings_query_follows_the_server_version() {
         let v17 = findings_sql(170000);
-        assert!(v17.contains("'SET'") && !v17.contains("'MEMBER'"), "{v17}");
+        assert!(
+            v17.contains("pg_has_role(session_user, r.oid, 'SET')")
+                && !v17.contains("pg_has_role(session_user, r.oid, 'MEMBER')"),
+            "{v17}"
+        );
         assert!(!v17.contains("'createrole'"));
         assert!(v17.contains("'nottable'"));
         assert!(v17.contains("pg_stats_ext s") && v17.contains("pg_stats_ext_exprs"));
@@ -434,6 +503,10 @@ mod tests {
         for sql in [&v17, &v15, &v13, &v11] {
             assert!(sql.contains("'MEMBER WITH ADMIN OPTION'"));
             assert!(sql.contains("CASE WHEN o.option_name = 'security_invoker'"));
+            // A routine counts when its owner reads the column by any path, and the server-file
+            // roles count wherever they sit in the role graph.
+            assert!(sql.contains("p.proowner IN (SELECT oid FROM readers)"));
+            assert!(sql.contains("'serverfiles'") && sql.contains("pg_execute_server_program"));
         }
     }
 
@@ -496,6 +569,54 @@ mod tests {
             remedy(e),
             "REVOKE pg_read_all_data FROM ai, or GRANT pg_read_all_data TO ai WITH INHERIT FALSE, SET FALSE"
         );
+    }
+
+    #[test]
+    fn a_server_file_role_names_the_direct_grant() {
+        let esp = "pg_execute_server_program";
+        let e = worst(
+            vec![
+                f("column", Some("ai"), Some("t"), None),
+                f("serverfiles", Some("ai"), Some(esp), None),
+                f("serverfiles", Some(esp), Some(esp), None),
+                f("serverfiles", Some("mid"), Some(esp), Some("direct")),
+            ],
+            C,
+            "ai",
+            170000,
+        )
+        .unwrap();
+        assert!(
+            matches!(&e, AiAccessError::ServerFiles { role, server_role, .. } if role == "mid" && server_role == esp),
+            "{e}"
+        );
+        assert!(remedy(e).starts_with("REVOKE pg_execute_server_program FROM mid;"));
+        let e = worst(
+            vec![
+                f("serverfiles", Some("ai"), Some(esp), Some("direct")),
+                f("superuser", Some("ai"), None, None),
+            ],
+            C,
+            "ai",
+            170000,
+        )
+        .unwrap();
+        assert!(matches!(e, AiAccessError::Superuser { .. }), "{e}");
+        let texts: Vec<String> = [esp, "pg_read_server_files", "pg_write_server_files"]
+            .into_iter()
+            .map(|s| {
+                let e = worst(
+                    vec![f("serverfiles", Some("ai"), Some(s), Some("direct"))],
+                    C,
+                    "ai",
+                    150000,
+                );
+                let text = remedy(e.unwrap());
+                assert!(text.starts_with(&format!("REVOKE {s} FROM ai;")), "{text}");
+                text
+            })
+            .collect();
+        assert!(texts[0] != texts[1] && texts[1] != texts[2] && texts[0] != texts[2]);
     }
 
     #[test]

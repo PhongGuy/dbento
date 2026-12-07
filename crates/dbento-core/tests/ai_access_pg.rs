@@ -320,3 +320,74 @@ async fn a_login_whose_name_needs_quoting_keeps_its_own_remedies() {
         "{err}"
     );
 }
+
+#[tokio::test]
+async fn a_definer_routine_whose_owner_reads_through_a_view_fails() {
+    let fx = AiPg::new().await;
+    let owner = fx.db.role("owner", "NOLOGIN").await;
+    fx.admin(&format!(
+        "CREATE VIEW v AS SELECT id, email FROM t; GRANT SELECT ON v TO \"{owner}\";
+         CREATE FUNCTION peek() RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT email FROM v';
+         ALTER FUNCTION peek() OWNER TO \"{owner}\""
+    ))
+    .await;
+    let err = fx.check(EMAIL).await.unwrap_err();
+    assert!(
+        matches!(&err, AiAccessError::Routine { routine, .. } if routine == "peek()"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn a_definer_routine_calling_another_definer_routine_fails() {
+    let fx = AiPg::new().await;
+    let inner = fx.db.role("inner", "NOLOGIN").await;
+    let outer = fx.db.role("outer", "NOLOGIN").await;
+    // Only the outer routine's owner may run the inner one, and the AI login may run the outer.
+    fx.admin(&format!(
+        "GRANT SELECT ON t TO \"{inner}\";
+         CREATE FUNCTION peek_in() RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT email FROM t';
+         ALTER FUNCTION peek_in() OWNER TO \"{inner}\";
+         REVOKE EXECUTE ON FUNCTION peek_in() FROM PUBLIC;
+         GRANT EXECUTE ON FUNCTION peek_in() TO \"{outer}\";
+         CREATE FUNCTION peek_out() RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT peek_in()';
+         ALTER FUNCTION peek_out() OWNER TO \"{outer}\""
+    ))
+    .await;
+    let err = fx.check(EMAIL).await.unwrap_err();
+    assert!(
+        matches!(&err, AiAccessError::Routine { routine, .. } if routine == "peek_out()"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn a_server_file_role_reached_through_a_chain_fails() {
+    let fx = AiPg::new().await;
+    let mid = fx.db.role("mid", "NOLOGIN").await;
+    let top = fx.db.role("top", "NOLOGIN").await;
+    fx.admin(&format!(
+        "GRANT \"{mid}\" TO \"{top}\"; GRANT \"{top}\" TO {{ai}}"
+    ))
+    .await;
+    for server in [
+        "pg_execute_server_program",
+        "pg_read_server_files",
+        "pg_write_server_files",
+    ] {
+        fx.admin(&format!("GRANT {server} TO \"{mid}\"")).await;
+        let err = fx.check(EMAIL).await.unwrap_err();
+        assert!(
+            matches!(&err, AiAccessError::ServerFiles { role, server_role, .. }
+                if *role == mid && server_role == server),
+            "{server}: {err}"
+        );
+        assert!(
+            err.to_string()
+                .contains(&format!("REVOKE {server} FROM {mid}")),
+            "{server}: {err}"
+        );
+        fx.admin(&format!("REVOKE {server} FROM \"{mid}\"")).await;
+    }
+    fx.check(EMAIL).await.unwrap();
+}
