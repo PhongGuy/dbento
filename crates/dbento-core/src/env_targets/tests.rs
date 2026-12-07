@@ -197,3 +197,36 @@ fn an_unwritable_or_absent_location_fails_closed_on_first_use() {
         assert!(e.to_string().contains("DBENTO_STATE_DIR"), "{e}");
     }
 }
+
+#[test]
+fn concurrent_first_uses_of_different_variables_all_stay_recorded() {
+    // Many writers released together into one record: each must merge onto the others'
+    // result, so no variable is left unknown and trusted fresh on its next use.
+    const WRITERS: usize = 8;
+    const ROUNDS: usize = 20;
+    let dir = tempfile::tempdir().unwrap();
+    let digest = db("a").digest();
+    for round in 0..ROUNDS {
+        let path = dir.path().join(format!("env_secret_targets_{round}"));
+        let start = std::sync::Barrier::new(WRITERS);
+        std::thread::scope(|s| {
+            for writer in 0..WRITERS {
+                let (path, start, digest) = (&path, &start, &digest);
+                s.spawn(move || {
+                    let rec = FileEnvTargets::new(Some(path.clone()));
+                    start.wait();
+                    rec.add(&format!("DBENTO_SECRET_W{writer}"), digest)
+                        .unwrap();
+                });
+            }
+        });
+        let rec = FileEnvTargets::new(Some(path));
+        for writer in 0..WRITERS {
+            assert_eq!(
+                rec.trusted(&format!("DBENTO_SECRET_W{writer}")).unwrap(),
+                vec![digest.clone()],
+                "round {round}: writer {writer}'s entry was lost"
+            );
+        }
+    }
+}
