@@ -596,3 +596,59 @@ mod last_lines_tests {
         assert_eq!(last_lines(b"", 2), b"", "empty stays empty");
     }
 }
+
+// The Windows branch of the runner: exit codes, the deadline and the stdout cap, through cmd.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::{Call, Env, Finished, OutsideError, run};
+    use std::ffi::{OsStr, OsString};
+    use std::time::{Duration, Instant};
+
+    fn cmd(body: &str, limit: Duration) -> Result<Finished, OutsideError> {
+        let args = [OsString::from("/C"), OsString::from(body)];
+        run(Call {
+            program: OsStr::new("cmd"),
+            args: &args,
+            cwd: &std::env::temp_dir(),
+            deadline: Instant::now() + limit,
+            env: Env::default(),
+            stdout_cap: 1024,
+            stderr_tail_lines: 5,
+            cancel: None,
+        })
+    }
+
+    #[test]
+    fn exit_code_comes_back() {
+        let out = cmd("exit 3", Duration::from_secs(30)).unwrap();
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+    }
+
+    // ping stands in for a hang because timeout.exe refuses a null stdin.
+    #[test]
+    fn a_hung_call_stops_at_the_deadline() {
+        let start = Instant::now();
+        let r = cmd("ping -n 30 127.0.0.1 >nul", Duration::from_millis(500));
+        assert!(matches!(r, Err(OutsideError::TimedOut)), "{r:?}");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn oversized_stdout_is_refused() {
+        let start = Instant::now();
+        let r = cmd(
+            "for /l %i in (1,1,2000) do @echo xxxxxxxxxxxxxxxx",
+            Duration::from_secs(30),
+        );
+        assert!(matches!(r, Err(OutsideError::TooMuchOutput)), "{r:?}");
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+}
