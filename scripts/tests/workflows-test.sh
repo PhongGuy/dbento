@@ -173,6 +173,21 @@ test_ci_windows_runs_on_every_push_and_pr() {
   if grep -qE 'DOCKER_HOST|ACCEPT_EULA' <<<"$job"; then fail "the windows job reaches for containers"; fi
 }
 
+# The Linux clippy never compiles cfg(windows) code, so the Windows runner lints the core's
+# Windows-only paths, once the build has warmed the cache.
+test_ci_windows_runs_clippy() {
+  local job build clippy
+  job=$(job_body "$CI" windows)
+  [[ -n $job ]] || { fail "ci has no windows job"; return 0; }
+  grep -qxF '          components: clippy' <<<"$job" || fail "the windows toolchain has no clippy component"
+  grep -qxF '        run: cargo clippy --locked -p dbento-core --no-default-features --features keychain,update --lib --tests -- -Dwarnings' \
+    <<<"$(step_body "$CI" windows 'Core clippy')" || fail "the windows job has no Core clippy step"
+  build=$(grep -nxF '      - name: Build the CLI and the app' <<<"$job" | cut -d: -f1) || true
+  clippy=$(grep -nxF '      - name: Core clippy' <<<"$job" | cut -d: -f1) || true
+  [[ -n $build && -n $clippy && $clippy -gt $build ]] \
+    || fail "Core clippy (line $clippy) does not follow the build step (line $build)"
+}
+
 # Beta clippy plus a check after cargo update, unlocked on purpose, read-only and pinned.
 test_weekly_checks_beta_and_updated_deps() {
   [[ -f $WEEKLY ]] || { fail "no weekly.yml"; return 0; }

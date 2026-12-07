@@ -12,7 +12,9 @@ use crate::ssh_support::{passphrase, password, scalar, tunnel};
 use dbento_core::{
     ConnectError, SessionOptions, SshEnv, SshHome, SshSecrets, StatePaths, Workspace, connect,
 };
-use dbento_testkit::{SSH_KEY_PASSPHRASE, SSH_KEY_USER, SSH_PASSWORD, SSH_USER, SshNet, ssh_net};
+#[cfg(unix)]
+use dbento_testkit::SshNet;
+use dbento_testkit::{SSH_KEY_PASSPHRASE, SSH_KEY_USER, SSH_PASSWORD, SSH_USER, ssh_net};
 
 /// `ssh` for the key user with `auth` (a whole line, or empty) and `identity_file`.
 fn key_login(auth: &str, identity: &Path) -> String {
