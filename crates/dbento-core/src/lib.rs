@@ -127,6 +127,8 @@ pub use team::{
     team_join, team_login, team_logout, team_resolve, team_sync, team_workspaces,
 };
 
+mod ai_access;
+pub use ai_access::AiAccessError;
 mod introspect;
 pub use introspect::{
     ColumnMeta, IntrospectError, RELATION_CAP, Relation, RelationKind, RelationList, RelationRef,
