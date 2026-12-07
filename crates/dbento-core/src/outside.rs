@@ -640,7 +640,8 @@ mod last_lines_tests {
     }
 }
 
-// The Windows branch of the runner: exit codes, the deadline, the stdout cap, and stopping the whole tree.
+// The Windows branch of the runner: exit codes, the deadline, the stdout cap, and stopping the
+// whole tree.
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::{Call, Env, Finished, OutsideError, run};

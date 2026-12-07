@@ -93,7 +93,7 @@ mod tests {
 
     #[test]
     fn a_missing_program_spawns_as_not_found() {
-        let r = Job::spawn(Command::new("dbento-no-such-program-481"));
+        let r = Job::spawn(Command::new("dbento-no-such-program"));
         assert!(
             matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::NotFound),
             "{:?}",
