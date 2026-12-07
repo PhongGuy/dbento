@@ -47,10 +47,14 @@ impl Job {
         self.leader()?.try_wait()
     }
 
-    /// Terminate every process in the job, then reap the program.
+    /// Terminate every process in the job, then reap the program. When the job refuses to
+    /// terminate, the program is killed on its own so the reap cannot wait forever.
     pub(crate) fn stop(&mut self) {
-        let _ = self.child.start_kill();
+        let terminated = self.child.start_kill().is_ok();
         if let Ok(leader) = self.leader() {
+            if !terminated {
+                let _ = leader.kill();
+            }
             let _ = leader.wait();
         }
     }
