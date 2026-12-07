@@ -2762,6 +2762,7 @@ dependencies = [
  "libc",
  "log",
  "lsp-types",
+ "percent-encoding",
  "rust-embed",
  "serde",
  "serde_json",
