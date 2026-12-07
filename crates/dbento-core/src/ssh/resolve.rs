@@ -54,16 +54,21 @@ impl SshHome {
         }
     }
 
-    /// The running user's home and name (`$USER`, else `$USERNAME`), with the first `ssh` on
-    /// PATH; `None` when the home or name is unknown.
+    /// The running user's home and name (`$USER`, else `$USERNAME`), with Windows' own
+    /// OpenSSH under `%SystemRoot%` when present, else the first `ssh` on PATH; `None` when the
+    /// home or name is unknown.
     pub fn from_env() -> Option<SshHome> {
         let dir = dirs::home_dir()?;
         let user = ["USER", "USERNAME"]
             .into_iter()
             .find_map(|var| std::env::var(var).ok().filter(|u| !u.is_empty()))?;
         let home = SshHome::new(dir, user);
+        #[cfg(windows)]
+        let system_root = std::env::var_os("SystemRoot");
+        #[cfg(not(windows))]
+        let system_root: Option<OsString> = None;
         Some(
-            match openssh::discover(std::env::var_os("PATH").as_deref()) {
+            match openssh::locate(system_root.as_deref(), std::env::var_os("PATH").as_deref()) {
                 Some(program) => home.with_openssh(program, None),
                 None => home,
             },
@@ -915,6 +920,22 @@ mod tests {
             start.elapsed() < Duration::from_secs(2),
             "stopped near the budget: {:?}",
             start.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_failing_ssh_names_its_full_path_in_the_error() {
+        let d = tempfile::tempdir().unwrap();
+        let p = fake_ssh(d.path(), "echo boom >&2; exit 255", false);
+        let e = resolve(&p, Duration::from_secs(5)).unwrap_err();
+        assert!(
+            matches!(e, SshResolveError::OpenSsh { .. }),
+            "a failing ssh is an OpenSsh error: {e:?}"
+        );
+        let shown = e.to_string();
+        assert!(
+            shown.contains(&format!("{} -G failed", p.display())),
+            "the trace names the ssh that ran: {shown}"
         );
     }
 
