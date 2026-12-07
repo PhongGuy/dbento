@@ -131,6 +131,7 @@ fn stale_events_are_dropped(cx: &mut TestAppContext) {
         m.apply(Event::ConnectFailed {
             message: "nope".into(),
             fix: None,
+            retarget: Vec::new(),
         });
         assert_eq!(m.error(), Some("nope"));
     });

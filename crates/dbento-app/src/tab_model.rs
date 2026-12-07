@@ -1056,8 +1056,13 @@ impl TabModel {
                 self.error = None;
                 self.failure = None;
             }
-            Event::ConnectFailed { message, fix } => {
-                self.failure = Some(ConnectFailure::new(message.clone(), fix));
+            Event::ConnectFailed {
+                message,
+                fix,
+                retarget,
+            } => {
+                self.failure =
+                    Some(ConnectFailure::new(message.clone(), fix).with_retarget(retarget));
                 self.error = Some(message);
             }
             Event::SettingsChanged { database } => {

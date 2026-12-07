@@ -511,7 +511,7 @@ async fn an_ssh_failure_leaves_out_the_database_secret_hint() {
     let ev = r.events();
     r.send(Command::Connect);
     match crate::support::next_event(&ev).await {
-        Event::ConnectFailed { message, fix } => {
+        Event::ConnectFailed { message, fix, .. } => {
             assert!(
                 message.contains("127.0.0.1:9"),
                 "the SSH address: {message}"
