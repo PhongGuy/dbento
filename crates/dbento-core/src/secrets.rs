@@ -577,10 +577,11 @@ impl SshSecrets {
 /// keychain first, then `DBENTO_SSH_PASSWORD_<OWNER>` or `DBENTO_SSH_KEY_PASSPHRASE_<OWNER>`.
 ///
 /// The password's entry is pinned to `resolved.login()`, so a repointed host misses it, and
-/// its env value goes only to a server `targets` has seen it sent to. Each
-/// jump host's password and passphrase come from the keychain only, under its own login. A
-/// connection without `ssh` resolves to nothing without touching the store. Only an absent or
-/// `Unavailable` keychain falls through to the environment; a failing one is an error.
+/// its env value goes only to a server `targets` has seen it sent to. Each jump host's
+/// password comes from the keychain under its own login, then `DBENTO_SSH_JUMP_PASSWORD_<HOP>`
+/// pinned to that login; its passphrase is keychain only. A connection without `ssh` resolves
+/// to nothing without touching the store. Only an absent or `Unavailable` keychain falls
+/// through to the environment; a failing one is an error.
 pub fn resolve_ssh_secrets(
     ws: &Workspace,
     conn: &ConnectionConfig,
@@ -620,8 +621,8 @@ pub fn resolve_ssh_secrets(
         hops: HashMap::new(),
         proxy_password: None,
     };
-    // A jump host's secrets live only in the keychain, pinned to the login it is dialled as;
-    // the target's environment variables never reach a hop.
+    // A jump host's password falls back to its own alias variable, pinned to the login it is
+    // dialled as; its passphrase is keychain only, and the target's variables never reach a hop.
     let hop_slot = |key: SecretKey| match store.get(&key) {
         Ok(found) => Ok(found),
         Err(SecretError::Unavailable { .. }) => Ok(None),
@@ -629,7 +630,11 @@ pub fn resolve_ssh_secrets(
     };
     for hop in &resolved.jumps {
         let hop_login = hop.login();
-        let password = hop_slot(SecretKey::ssh_jump_password_for(ws, conn, &hop_login))?;
+        let password = slot(
+            SecretKey::ssh_jump_password_for(ws, conn, &hop_login),
+            jump_password_env_var(&hop.alias),
+            Some(&EnvTarget::jump(hop)),
+        )?;
         let passphrase = hop_slot(SecretKey::ssh_jump_key_passphrase_for(ws, conn, &hop_login))?;
         secrets = secrets.with_hop(&hop_login, password, passphrase);
     }
