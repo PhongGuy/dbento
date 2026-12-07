@@ -390,7 +390,8 @@ No secret is ever written in `dbento.toml`.
   happens when the secret is read, fails only that connection, and does not quote the refused
   name. The message names the `DBENTO_SECRET_<NAME>` variable to export instead.
 - A secret read from the environment, through `{ env }` or the `DBENTO_SECRET_<NAME>`,
-  `DBENTO_SSH_PASSWORD_<NAME>` and `DBENTO_PROXY_PASSWORD_<NAME>` fallbacks, is pinned on each
+  `DBENTO_SSH_PASSWORD_<NAME>`, `DBENTO_SSH_JUMP_PASSWORD_<HOP>` and
+  `DBENTO_PROXY_PASSWORD_<NAME>` fallbacks, is pinned on each
   machine to the target it was first sent to. A connection that later points the same variable
   at another target is refused before connecting until `dbento secret pin <connection>` confirms
   the new target. Key passphrase variables are not pinned.
@@ -419,7 +420,14 @@ changed SSH host, port or user does not reuse it.
 
 Each jump host has its own keychain entries for a password and a key passphrase, tied to the jump
 host's resolved `user@host:port` and sent only to that login, so a changed jump host login does not
-reuse the entry. A jump host's password has no environment variable. A jump host's key is opened
+reuse the entry. Without a keychain entry, a jump host's password is read from
+`DBENTO_SSH_JUMP_PASSWORD_<HOP>`, `<HOP>` being the jump host as written (a `jump` entry's host or
+the `~/.ssh/config` `Host` name, never its user or port), upper-cased, with every character other
+than `A`-`Z` and `0`-`9` written `_` (`jump-1.example.com` reads
+`DBENTO_SSH_JUMP_PASSWORD_JUMP_1_EXAMPLE_COM`). The value is pinned to the jump host login it
+first went to. Names that map to one variable (`bastion-1` and `bastion.1`, or `ops@bastion` and
+`root@bastion`) share it: the first use pins one login, and `dbento secret pin` can add the other,
+which then receives the same value. A jump host's key is opened
 with its own stored passphrase first, then with the connection's key passphrase (the keychain
 entry, or `DBENTO_SSH_KEY_PASSPHRASE_<NAME>`).
 
