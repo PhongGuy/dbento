@@ -2,8 +2,8 @@
 use dbento_core::{
     ConnectionConfig, EnvTarget, EnvTargets, FileEnvTargets, MemoryEnvTargets, MemoryStore,
     ResolvedSsh, Secret, SecretError, SecretKey, SecretStore, SessionOptions, SshHome, SshSecrets,
-    Workspace, jump_password_env_var, resolve_ssh, resolve_ssh_secrets, ssh_key_passphrase_env_var,
-    ssh_password_env_var,
+    Workspace, jump_key_passphrase_env_var, jump_password_env_var, pinned_env_uses, resolve_ssh,
+    resolve_ssh_secrets, ssh_key_passphrase_env_var, ssh_password_env_var,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -754,5 +754,151 @@ fn an_unreadable_pin_record_refuses_a_hop_variable() {
     assert!(
         matches!(e, SecretError::EnvTargetsUnreadable { .. }),
         "{e:?}"
+    );
+}
+
+#[test]
+fn jump_key_passphrase_variable_names_map_the_alias_like_the_password() {
+    assert_eq!(
+        jump_key_passphrase_env_var("bastion"),
+        "DBENTO_SSH_JUMP_KEY_PASSPHRASE_BASTION"
+    );
+    assert_eq!(
+        jump_key_passphrase_env_var("jump-1.example.com"),
+        "DBENTO_SSH_JUMP_KEY_PASSPHRASE_JUMP_1_EXAMPLE_COM"
+    );
+    assert_eq!(
+        jump_key_passphrase_env_var("fe80::1"),
+        "DBENTO_SSH_JUMP_KEY_PASSPHRASE_FE80__1"
+    );
+    assert_eq!(
+        jump_key_passphrase_env_var("Bastion_2"),
+        "DBENTO_SSH_JUMP_KEY_PASSPHRASE_BASTION_2"
+    );
+    assert!(
+        !jump_key_passphrase_env_var("x").starts_with(&ssh_key_passphrase_env_var("")),
+        "no connection name can produce a hop passphrase variable"
+    );
+}
+
+const BASTION_KP_VAR: &str = "DBENTO_SSH_JUMP_KEY_PASSPHRASE_BASTION";
+
+#[test]
+fn a_hops_keychain_passphrase_beats_its_variable() {
+    let ws = jumped();
+    let conn = ws.declared("hops").unwrap();
+    let r = resolved(conn);
+    let store = MemoryStore::new();
+    store
+        .set(
+            &SecretKey::ssh_jump_key_passphrase_for(&ws, conn, "ops@bastion:22"),
+            &Secret::new("kp-kc"),
+        )
+        .unwrap();
+    let env = env_of(&[(BASTION_KP_VAR, "kp-env")]);
+    let found = resolve_ssh_secrets(&ws, conn, &r, &store, &env, &MemoryEnvTargets::new()).unwrap();
+    assert_eq!(
+        shown(found.hop_secrets("ops@bastion:22")),
+        (None, Some("kp-kc"))
+    );
+}
+
+#[test]
+fn a_hop_reads_its_passphrase_variable_without_a_keychain_entry() {
+    let ws = jumped();
+    let conn = ws.declared("hops").unwrap();
+    let r = resolved(conn);
+    let env = env_of(&[(BASTION_KP_VAR, "kp-env")]);
+    let found = resolve_ssh_secrets(
+        &ws,
+        conn,
+        &r,
+        &MemoryStore::new(),
+        &env,
+        &MemoryEnvTargets::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        shown(found.hop_secrets("ops@bastion:22")),
+        (None, Some("kp-env"))
+    );
+    assert_eq!(shown(found.hop_secrets("admin@inner:2222")), (None, None));
+    assert!(
+        found.key_passphrase.is_none(),
+        "a hop variable never fills the target's slot"
+    );
+}
+
+#[test]
+fn an_unavailable_keychain_falls_through_to_a_hops_passphrase_variable() {
+    let ws = jumped();
+    let conn = ws.declared("hops").unwrap();
+    let r = resolved(conn);
+    let unavailable = Answering(SecretError::Unavailable {
+        message: "locked".into(),
+    });
+    let env = env_of(&[(BASTION_KP_VAR, "kp-env")]);
+    let found =
+        resolve_ssh_secrets(&ws, conn, &r, &unavailable, &env, &MemoryEnvTargets::new()).unwrap();
+    assert_eq!(
+        shown(found.hop_secrets("ops@bastion:22")),
+        (None, Some("kp-env"))
+    );
+}
+
+#[test]
+fn a_hops_passphrase_variable_is_never_pinned() {
+    let ws = jumped();
+    let conn = ws.declared("hops").unwrap();
+    let r = resolved(conn);
+    let rec = MemoryEnvTargets::new();
+    let env = env_of(&[(BASTION_KP_VAR, "kp-env")]);
+    let found = resolve_ssh_secrets(&ws, conn, &r, &MemoryStore::new(), &env, &rec).unwrap();
+    assert_eq!(
+        shown(found.hop_secrets("ops@bastion:22")),
+        (None, Some("kp-env")),
+        "the variable was read"
+    );
+    assert!(
+        rec.trusted(BASTION_KP_VAR).unwrap().is_empty(),
+        "it unlocks a local key, so no login is recorded for it"
+    );
+    assert!(rec.trusted(BASTION_VAR).unwrap().is_empty());
+}
+
+#[test]
+fn the_connections_passphrase_variable_never_fills_a_hops_slot() {
+    let ws = jumped();
+    let conn = ws.declared("hops").unwrap();
+    let r = resolved(conn);
+    let env = env_of(&[("DBENTO_SSH_KEY_PASSPHRASE_HOPS", "t-env")]);
+    let found = resolve_ssh_secrets(
+        &ws,
+        conn,
+        &r,
+        &MemoryStore::new(),
+        &env,
+        &MemoryEnvTargets::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        found.key_passphrase.as_ref().map(Secret::expose),
+        Some("t-env")
+    );
+    assert_eq!(shown(found.hop_secrets("ops@bastion:22")), (None, None));
+    assert_eq!(shown(found.hop_secrets("admin@inner:2222")), (None, None));
+}
+
+#[test]
+fn a_hops_passphrase_variable_is_not_a_pinned_use() {
+    let ws = jumped();
+    let conn = ws.declared("hops").unwrap();
+    let r = resolved(conn);
+    let env = env_of(&[(BASTION_KP_VAR, "kp-env")]);
+    let uses = pinned_env_uses(conn, Some(&r), &env);
+    assert!(
+        uses.iter().all(|u| u.variable != BASTION_KP_VAR),
+        "{:?}",
+        uses.iter().map(|u| &u.variable).collect::<Vec<_>>()
     );
 }
