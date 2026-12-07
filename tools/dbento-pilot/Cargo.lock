@@ -2816,6 +2816,7 @@ dependencies = [
  "pg_query",
  "pkcs8",
  "proc-macro2",
+ "process-wrap 11.0.0",
  "redis",
  "regex",
  "regex-automata",
@@ -2854,6 +2855,7 @@ dependencies = [
  "unicode-width",
  "ureq",
  "url",
+ "windows 0.62.2",
  "windows-native-keyring-store",
  "zbus-secret-service-keyring-store",
  "zeroize",
@@ -7136,6 +7138,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
+
+[[package]]
 name = "no_std_io2"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8643,9 +8657,20 @@ checksum = "1f21b97672d2dc848e7b25701ab4535618b92f4861c13cc3f7f7bed52ad3c8da"
 dependencies = [
  "futures",
  "indexmap 2.14.2",
- "nix",
+ "nix 0.31.3",
  "tokio",
  "tracing",
+ "windows 0.62.2",
+]
+
+[[package]]
+name = "process-wrap"
+version = "11.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3655b18489c90df24f2c401ac65f908b17210e59cf676127f79890f67f3e30e"
+dependencies = [
+ "indexmap 2.14.2",
+ "nix 0.32.0",
  "windows 0.62.2",
 ]
 
@@ -9358,7 +9383,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "process-wrap",
+ "process-wrap 10.0.1",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -9537,7 +9562,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3aec6cb630dbe85d72ffd7bcd95f07e1bd69f9f270ee8adfa1afe443a6331438"
 dependencies = [
  "log",
- "nix",
+ "nix 0.31.3",
  "ssh-encoding",
  "windows-sys 0.61.2",
 ]

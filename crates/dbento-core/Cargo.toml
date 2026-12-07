@@ -92,6 +92,8 @@ apple-native-keyring-store = { workspace = true, optional = true }
 [target.'cfg(windows)'.dependencies]
 windows-native-keyring-store = { workspace = true, optional = true }
 self-replace = { workspace = true, optional = true }
+process-wrap.workspace = true
+windows.workspace = true
 
 [features]
 default = ["keychain", "duckdb", "mongodb", "surrealdb", "redis", "dynamodb", "s3", "libsql"]

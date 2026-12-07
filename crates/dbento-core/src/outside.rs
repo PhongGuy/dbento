@@ -5,7 +5,7 @@
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -83,22 +83,21 @@ pub(crate) fn run(call: Call<'_>) -> Result<Finished, OutsideError> {
         cmd.env_remove(name);
     }
     cmd.envs(call.env.fixed.iter().copied());
-    // Its own process group lets a stop reach whatever the program started; on Windows it
-    // only must not flash a console window.
+    // Its own process group lets a stop reach whatever the program started; on Windows a job
+    // object does that instead.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
 
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
+    let mut running = match spawn(cmd) {
+        Ok(running) => running,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(OutsideError::NotFound),
         Err(e) => return Err(OutsideError::Spawn(e)),
     };
     // Each pipe drains on its own thread, never joined: a grandchild may hold a pipe open
     // long after the program is gone.
-    let stdout = drain_head(child.stdout.take(), call.stdout_cap.saturating_add(1));
-    let stderr = drain_tail(child.stderr.take());
+    let (stdout, stderr) = take_pipes(&mut running);
+    let stdout = drain_head(stdout, call.stdout_cap.saturating_add(1));
+    let stderr = drain_tail(stderr);
 
     // Poll the program and its stdout together, so an over-cap read is refused at once instead
     // of leaving the program blocked on a full pipe until the deadline.
@@ -110,52 +109,89 @@ pub(crate) fn run(call: Call<'_>) -> Result<Finished, OutsideError> {
             match within_cap(read, call.stdout_cap) {
                 Ok(bytes) => early = Some(bytes),
                 Err(e) => {
-                    stop(&mut child);
+                    stop(&mut running);
                     return Err(e);
                 }
             }
         }
-        match child.try_wait() {
+        match try_wait(&mut running) {
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(e) => {
-                stop(&mut child);
+                stop(&mut running);
                 return Err(OutsideError::Io(e));
             }
         }
         if call.cancel.is_some_and(|cancelled| cancelled()) {
-            stop(&mut child);
+            stop(&mut running);
             return Err(OutsideError::Cancelled);
         }
         if Instant::now() >= call.deadline {
-            stop(&mut child);
+            stop(&mut running);
             return Err(OutsideError::TimedOut);
         }
         thread::sleep(Duration::from_millis(5));
     };
     // A pipe still open past the grace, or still filling past the cap, is fed by something the
     // program started; stop its group so that writer does not outlive the call.
-    let pgid = child.id();
-    let held = |e: OutsideError| {
+    let mut held = |e: OutsideError| {
         if matches!(e, OutsideError::TimedOut | OutsideError::TooMuchOutput) {
-            stop_exited_group(pgid);
+            stop_exited(&mut running);
         }
         e
     };
     let stdout = match early {
         Some(bytes) => bytes,
         None => within_cap(
-            collect(&stdout, call.deadline).map_err(held)?,
+            collect(&stdout, call.deadline).map_err(&mut held)?,
             call.stdout_cap,
         )
-        .map_err(held)?,
+        .map_err(&mut held)?,
     };
-    let stderr = collect(&stderr, call.deadline).map_err(held)?;
+    let stderr = collect(&stderr, call.deadline).map_err(&mut held)?;
     Ok(Finished {
         status,
         stdout,
         stderr: last_lines(&stderr, call.stderr_tail_lines).to_vec(),
     })
+}
+
+/// The running program: a process-group leader on Unix, a job on Windows. On Windows the job
+/// lives until both pipes are collected, and dropping it ends any helper still inside.
+#[cfg(unix)]
+type Running = std::process::Child;
+#[cfg(windows)]
+type Running = crate::job::Job;
+
+#[cfg(unix)]
+fn spawn(mut cmd: Command) -> io::Result<Running> {
+    cmd.spawn()
+}
+
+#[cfg(windows)]
+fn spawn(cmd: Command) -> io::Result<Running> {
+    crate::job::Job::spawn(cmd)
+}
+
+#[cfg(unix)]
+fn take_pipes(child: &mut Running) -> (Option<ChildStdout>, Option<ChildStderr>) {
+    (child.stdout.take(), child.stderr.take())
+}
+
+#[cfg(windows)]
+fn take_pipes(job: &mut Running) -> (Option<ChildStdout>, Option<ChildStderr>) {
+    (job.take_stdout(), job.take_stderr())
+}
+
+/// The program's own status; on Windows helpers left in its job do not hold it up.
+#[cfg(unix)]
+fn try_wait(child: &mut Running) -> io::Result<Option<ExitStatus>> {
+    child.try_wait()
+}
+
+#[cfg(windows)]
+fn try_wait(job: &mut Running) -> io::Result<Option<ExitStatus>> {
+    job.try_wait_leader()
 }
 
 /// One pipe reader's result once the program has exited. A program that exits just before the
@@ -178,7 +214,7 @@ fn within_cap(read: io::Result<Vec<u8>>, cap: usize) -> Result<Vec<u8>, OutsideE
 /// Stop the program's whole group: TERM, then up to [`TERM_GRACE`] for the program to exit and
 /// the group to empty, then KILL, then reap.
 #[cfg(unix)]
-fn stop(child: &mut Child) {
+fn stop(child: &mut Running) {
     use crate::group::{TERM_GRACE, signal_group};
     if signal_group(child.id(), "-TERM") {
         let deadline = Instant::now() + TERM_GRACE;
@@ -206,11 +242,22 @@ fn stop(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// Elsewhere there are no process groups to signal, so only the program itself is killed.
-#[cfg(not(unix))]
-fn stop(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
+/// End every process in the program's job, then reap the program.
+#[cfg(windows)]
+fn stop(job: &mut Running) {
+    job.stop();
+}
+
+/// Stop what is left of the group the reaped program led; its pid still names that group.
+#[cfg(unix)]
+fn stop_exited(child: &mut Running) {
+    stop_exited_group(child.id());
+}
+
+/// End whatever the reaped program left in its job.
+#[cfg(windows)]
+fn stop_exited(job: &mut Running) {
+    job.stop_exited();
 }
 
 /// Stop what is left of the group an already reaped program led: TERM, up to [`TERM_GRACE`]
@@ -236,10 +283,6 @@ fn drain_group(pgid: u32, deadline: Instant) {
         thread::sleep(Duration::from_millis(20));
     }
 }
-
-/// Without process groups there is nothing left to reach once the program is reaped.
-#[cfg(not(unix))]
-fn stop_exited_group(_pgid: u32) {}
 
 /// Read up to `keep` bytes of `pipe` on a new thread and send them once, then discard the
 /// rest so the writer never blocks on a full pipe.
@@ -597,11 +640,13 @@ mod last_lines_tests {
     }
 }
 
-// The Windows branch of the runner: exit codes, the deadline and the stdout cap, through cmd.
+// The Windows branch of the runner: exit codes, the deadline, the stdout cap, and stopping the
+// whole tree.
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::{Call, Env, Finished, OutsideError, run};
     use std::ffi::{OsStr, OsString};
+    use std::path::Path;
     use std::time::{Duration, Instant};
 
     fn cmd(body: &str, limit: Duration) -> Result<Finished, OutsideError> {
@@ -649,6 +694,147 @@ mod windows_tests {
             start.elapsed() < Duration::from_secs(20),
             "{:?}",
             start.elapsed()
+        );
+    }
+
+    /// Run a Windows PowerShell script in `cwd` under `limit`, optionally cancelled.
+    fn ps_with_cancel(
+        script: &str,
+        cwd: &Path,
+        limit: Duration,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<Finished, OutsideError> {
+        let args = [
+            OsString::from("-NoProfile"),
+            OsString::from("-NonInteractive"),
+            OsString::from("-Command"),
+            OsString::from(script),
+        ];
+        run(Call {
+            program: OsStr::new("powershell"),
+            args: &args,
+            cwd,
+            deadline: Instant::now() + limit,
+            env: Env::default(),
+            stdout_cap: 1024,
+            stderr_tail_lines: 5,
+            cancel,
+        })
+    }
+
+    fn ps(script: &str, cwd: &Path, limit: Duration) -> Result<Finished, OutsideError> {
+        ps_with_cancel(script, cwd, limit, None)
+    }
+
+    // A helper the program leaves running: a silent PowerShell sleep. With -NoNewWindow it
+    // inherits the program's stdout pipe, with -WindowStyle Hidden it holds none of its pipes;
+    // either way it starts inside the program's job.
+    const HELPER: &str =
+        "Start-Process powershell -ArgumentList '-NoProfile','-Command','Start-Sleep 60' -PassThru";
+    const WRITE_PID: &str = "Set-Content -Encoding ascii -Path pid -Value $p.Id";
+
+    /// The PID the script wrote to `pid` in `dir`.
+    #[expect(
+        clippy::unwrap_used,
+        reason = "a test helper, outside the lint's allowance for test functions"
+    )]
+    fn pid_in(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("pid"))
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    /// Whether `pid` is gone within 3 s, asking tasklist.
+    #[expect(
+        clippy::unwrap_used,
+        reason = "a test helper, outside the lint's allowance for test functions"
+    )]
+    fn gone_within_3s(pid: &str) -> bool {
+        let until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < until {
+            let out = std::process::Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            let listed = String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""));
+            if !listed {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    #[test]
+    fn a_timeout_kills_the_grandchild() {
+        let d = tempfile::tempdir().unwrap();
+        let script = format!("$p = {HELPER} -WindowStyle Hidden; {WRITE_PID}; Start-Sleep 60");
+        let r = ps(&script, d.path(), Duration::from_secs(10));
+        assert!(matches!(r, Err(OutsideError::TimedOut)), "{r:?}");
+        let pid = pid_in(d.path());
+        assert!(
+            gone_within_3s(&pid),
+            "the grandchild {pid} outlived the stop"
+        );
+    }
+
+    #[test]
+    fn a_cancel_kills_the_grandchild() {
+        let d = tempfile::tempdir().unwrap();
+        let pid_file = d.path().join("pid");
+        let cancel = move || std::fs::metadata(&pid_file).is_ok_and(|m| m.len() > 0);
+        let script = format!("$p = {HELPER} -WindowStyle Hidden; {WRITE_PID}; Start-Sleep 60");
+        let r = ps_with_cancel(&script, d.path(), Duration::from_secs(30), Some(&cancel));
+        assert!(matches!(r, Err(OutsideError::Cancelled)), "{r:?}");
+        let pid = pid_in(d.path());
+        assert!(!pid.is_empty(), "cancel fired before the pid was written");
+        assert!(
+            gone_within_3s(&pid),
+            "the grandchild {pid} outlived the cancel"
+        );
+    }
+
+    #[test]
+    fn a_pipe_held_by_a_grandchild_times_out_and_the_grandchild_dies() {
+        let d = tempfile::tempdir().unwrap();
+        let start = Instant::now();
+        let script = format!("$p = {HELPER} -NoNewWindow; {WRITE_PID}; 'out'");
+        let r = ps(&script, d.path(), Duration::from_secs(10));
+        assert!(
+            matches!(r, Err(OutsideError::TimedOut)),
+            "a pipe held past the limit: {r:?}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            start.elapsed()
+        );
+        let pid = pid_in(d.path());
+        assert!(
+            gone_within_3s(&pid),
+            "the grandchild {pid} still holds the pipe"
+        );
+    }
+
+    #[test]
+    fn a_clean_exit_returns_promptly_and_ends_the_leftover_helper() {
+        let d = tempfile::tempdir().unwrap();
+        let start = Instant::now();
+        let script = format!("$p = {HELPER} -WindowStyle Hidden; {WRITE_PID}; 'done'; exit 4");
+        let out = ps(&script, d.path(), Duration::from_secs(30)).unwrap();
+        assert_eq!(out.status.code(), Some(4), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "done");
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            start.elapsed()
+        );
+        let pid = pid_in(d.path());
+        assert!(
+            gone_within_3s(&pid),
+            "the helper {pid} outlived the finished call"
         );
     }
 }
