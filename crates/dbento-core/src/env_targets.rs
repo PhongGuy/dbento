@@ -12,6 +12,7 @@ use crate::ssh::{ResolvedSsh, replace_file};
 use crate::workspace::ConnectionConfig;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -196,7 +197,21 @@ impl EnvTargets for FileEnvTargets {
                 "no folder for Dbento's state was found".to_owned(),
             ));
         };
-        // Read, merge and rewrite the whole file, so a write never keeps a malformed line.
+        // Read, merge and rewrite the whole file, so a write never keeps a malformed line. The
+        // record is replaced by rename, so writers serialize on a sidecar lock file instead; a
+        // fresh handle per call makes two adds in one process exclude each other too.
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).map_err(|e| unwritable(e.to_string()))?;
+        }
+        let mut lock_name = path.file_name().unwrap_or_default().to_os_string();
+        lock_name.push(".lock");
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.with_file_name(lock_name))
+            .map_err(|e| unwritable(e.to_string()))?;
+        lock.lock().map_err(|e| unwritable(e.to_string()))?;
         let mut entries = self.read()?;
         if !entries
             .entry(variable.to_owned())
