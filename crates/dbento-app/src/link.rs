@@ -1,8 +1,8 @@
 //! A connection's link state, as the explorer and the status bar show it.
 
 use dbento_core::{
-    ConnectError, ConnectionConfig, HintAudience, SecretError, SecretSource, env_target_fix,
-    proxy_password_env_var,
+    ConnectError, ConnectionConfig, EnvTargets, EnvUse, HintAudience, SecretError, SecretSource,
+    env_target_fix, pin_env_target, proxy_password_env_var,
 };
 
 /// Whether `conn` shows as read-only, given what its session reported once connected: the
@@ -108,13 +108,34 @@ pub struct ConnectFailure {
     pub message: String,
     /// What `fix_hint` says about it.
     pub fix: Option<String>,
+    /// The environment secrets refused for a new target, which the user may allow; never values.
+    pub retarget: Vec<EnvUse>,
 }
 
 impl ConnectFailure {
-    /// A failure with `message` and an optional `fix`.
+    /// A failure with `message` and an optional `fix`, and nothing to allow.
     pub fn new(message: String, fix: Option<String>) -> Self {
-        ConnectFailure { message, fix }
+        ConnectFailure {
+            message,
+            fix,
+            retarget: Vec::new(),
+        }
     }
+
+    /// The same failure offering `retarget` to be allowed.
+    pub fn with_retarget(self, retarget: Vec<EnvUse>) -> Self {
+        ConnectFailure { retarget, ..self }
+    }
+}
+
+/// Pins each use in order (pin_env_target); the first failure stops it and says how many of
+/// the targets were already allowed, since those stay pinned.
+pub fn pin_retarget(targets: &dyn EnvTargets, uses: &[EnvUse]) -> Result<(), String> {
+    for (done, u) in uses.iter().enumerate() {
+        pin_env_target(targets, &u.variable, &u.target)
+            .map_err(|e| format!("allowed {done} of {} targets, then: {e}", uses.len()))?;
+    }
+    Ok(())
 }
 
 /// A failed secret lookup for `conn`: an EnvTargetChanged carries env_target_fix's app wording

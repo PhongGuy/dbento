@@ -1053,7 +1053,7 @@ async fn refusal(spec: RunnerSpec) -> (String, String) {
     let r = spawn_on(&here(), spec);
     let ev = r.events();
     r.send(run(1, "SELECT 1"));
-    let Event::ConnectFailed { message, fix } = next(&ev).await else {
+    let Event::ConnectFailed { message, fix, .. } = next(&ev).await else {
         panic!("not refused")
     };
     assert!(!message.contains("env-Secret-3"), "{message}");
@@ -1086,4 +1086,115 @@ async fn an_env_proxy_password_sent_elsewhere_is_refused_with_the_form_fix() {
         fix.contains("connection form") && fix.contains("dbento secret pin p"),
         "{fix}"
     );
+}
+
+const REFUSED_DB: &str = "dbento = 1\n[connections.e]\nengine = \"postgres\"\nhost = \"127.0.0.1\"\nport = 1\ndatabase = \"d\"\nuser = \"u\"\nsecret = { env = \"DBENTO_SECRET_E\" }\n";
+
+async fn refused_uses(ev: &Receiver<Event>, id: u64) -> (String, Vec<dbento_core::EnvUse>) {
+    let Event::ConnectFailed {
+        message,
+        fix,
+        retarget,
+    } = next(ev).await
+    else {
+        panic!("no connect failure")
+    };
+    // The button-first hint appears exactly when there is a button to press.
+    let leads = fix
+        .as_deref()
+        .is_some_and(|f| f.starts_with(dbento_app::ssh::RETARGET_HINT));
+    assert_eq!(leads, !retarget.is_empty(), "{fix:?}");
+    assert!(
+        matches!(next(ev).await, Event::RunDone { run_id } if run_id == id),
+        "the run ends after its connect failure"
+    );
+    (message, retarget)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_lists_the_refused_use_and_pinning_it_lets_the_retry_past() {
+    let spec = refusing_spec(REFUSED_DB, "e", "DBENTO_SECRET_E");
+    let targets = Arc::clone(&spec.ssh.env_targets);
+    let r = spawn_on(&here(), spec);
+    let ev = r.events();
+    r.send(run(1, "SELECT 1"));
+    let (message, retarget) = refused_uses(&ev, 1).await;
+    assert!(
+        message.contains("refusing to send DBENTO_SECRET_E"),
+        "{message}"
+    );
+    assert_eq!(retarget.len(), 1, "{retarget:?}");
+    assert_eq!(retarget[0].variable, "DBENTO_SECRET_E");
+    assert!(
+        retarget[0].target.readable().contains("127.0.0.1:1"),
+        "{retarget:?}"
+    );
+    assert!(
+        !format!("{retarget:?}{message}").contains("env-Secret-3"),
+        "the value leaked"
+    );
+    dbento_app::link::pin_retarget(&*targets, &retarget).unwrap();
+    r.send(run(2, "SELECT 1"));
+    let (message, retarget) = refused_uses(&ev, 2).await;
+    assert!(message.starts_with("cannot open the database"), "{message}");
+    assert!(retarget.is_empty(), "{retarget:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_pin_the_retry_is_refused_again_with_the_same_list() {
+    let spec = refusing_spec(REFUSED_DB, "e", "DBENTO_SECRET_E");
+    let targets = Arc::clone(&spec.ssh.env_targets);
+    let r = spawn_on(&here(), spec);
+    let ev = r.events();
+    r.send(run(1, "SELECT 1"));
+    let (_, first) = refused_uses(&ev, 1).await;
+    r.send(run(2, "SELECT 1"));
+    let (message, second) = refused_uses(&ev, 2).await;
+    assert!(message.contains("refusing to send"), "{message}");
+    assert_eq!(first, second);
+    assert_eq!(
+        dbento_core::EnvTargets::trusted(&*targets, "DBENTO_SECRET_E").unwrap(),
+        [dbento_core::TargetDigest::of("elsewhere")]
+    );
+}
+
+#[test]
+fn a_pin_that_fails_partway_says_how_far_it_got() {
+    struct SecondFails(std::sync::Mutex<usize>);
+    impl dbento_core::EnvTargets for SecondFails {
+        fn trusted(
+            &self,
+            _: &str,
+        ) -> Result<Vec<dbento_core::TargetDigest>, dbento_core::SecretError> {
+            Ok(Vec::new())
+        }
+        fn add(
+            &self,
+            v: &str,
+            _: &dbento_core::TargetDigest,
+        ) -> Result<(), dbento_core::SecretError> {
+            let mut n = self.0.lock().unwrap();
+            *n += 1;
+            if *n == 2 {
+                return Err(dbento_core::SecretError::EnvTargetsUnwritable {
+                    variable: v.to_owned(),
+                    message: "read-only file system".to_owned(),
+                });
+            }
+            Ok(())
+        }
+    }
+    let w = Workspace::from_text(
+        std::path::PathBuf::from("/w"),
+        std::path::Path::new("/w/dbento.toml"),
+        "dbento = 1\n[connections.p]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\nsecret = { env = \"DBENTO_SECRET_P\" }\n[connections.p.proxy]\ntype = \"http\"\nhost = \"proxy.corp\"\nport = 3128\nuser = \"alice\"\n",
+    )
+    .unwrap();
+    let env = |v: &str| v.starts_with("DBENTO_").then(|| "x".to_owned());
+    let uses = dbento_core::pinned_env_uses(w.declared("p").unwrap(), None, &env);
+    assert_eq!(uses.len(), 2, "{uses:?}");
+    let rec = SecondFails(std::sync::Mutex::new(0));
+    let err = dbento_app::link::pin_retarget(&rec, &uses).unwrap_err();
+    assert!(err.starts_with("allowed 1 of 2 targets, then: "), "{err}");
+    assert!(err.contains("read-only file system"), "{err}");
 }

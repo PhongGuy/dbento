@@ -164,8 +164,9 @@ jobs:
       - name: Pilot scenarios
         run: make LOCKED=--locked PILOT_SKIP="$PILOT_SKIP" pilot-check
 
-  # The release's Windows build, then the updater tests that need no database, since the
-  # runner has no podman. Runs on every push and pull request so it can be a required check.
+  # The release's Windows build, a clippy pass over the core's Windows-only code, then the
+  # updater tests that need no database, since the runner has no podman. Runs on every push
+  # and pull request so it can be a required check.
   windows:
     runs-on: windows-latest
     # Twice the slowest of five dispatched runs (41 minutes).
@@ -180,6 +181,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
+          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # rust-cache keeps this tree's folders but strips its files, which breaks a libduckdb-sys rerun.
       - name: Drop the cached DuckDB sources
@@ -187,6 +189,9 @@ jobs:
       # The features scripts/release.sh ships on Windows.
       - name: Build the CLI and the app
         run: cargo build --locked -p dbento-cli -p dbento-app --no-default-features --features dbento-core/keychain
+      # The Linux clippy never compiles cfg(windows) code, so the core's Windows paths are linted here.
+      - name: Core clippy
+        run: cargo clippy --locked -p dbento-core --no-default-features --features keychain,update --lib --tests -- -Dwarnings
       - name: Core updater and ssh -G tests
         run: >-
           cargo test --locked -p dbento-core --no-default-features --features keychain,update

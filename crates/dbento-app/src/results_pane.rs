@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dbento_core::{
-    ColumnInfo, EditValue, Engine, Outcome, RelationKind, RelationRef, Sort, named_source_columns,
-    quote_ident,
+    ColumnInfo, EditValue, Engine, EnvUse, Outcome, RelationKind, RelationRef, Sort,
+    named_source_columns, quote_ident,
 };
 use gpui_kit::ClipboardItem;
 use gpui_kit::assets::IconName;
@@ -308,6 +308,10 @@ pub struct RetryConnect;
 
 /// A request from the connect error to edit the tab's connection.
 pub struct EditConnection;
+
+/// A request from the connect error to allow these refused environment secrets their new
+/// targets; the list is the one the error showed, never recomputed.
+pub struct RetargetEnv(pub Vec<EnvUse>);
 
 /// The note an edit attempt on a free query result raises; `source` is the one relation the
 /// result's SQL reads, offered to open once the catalog says it is a table.
@@ -2020,7 +2024,8 @@ impl ResultsPane {
     }
 
     /// The session's failure to open in place of the empty grid: what failed, the error, its
-    /// fix when known, and Retry and Edit connection, styled as the statement error is.
+    /// fix when known, Allow new target for refused environment secrets, and Retry and Edit
+    /// connection, styled as the statement error is.
     fn connect_error_body(
         &self,
         connection: &str,
@@ -2073,6 +2078,19 @@ impl ResultsPane {
                     .flex()
                     .gap_2()
                     .pt_1()
+                    .when(!f.retarget.is_empty(), |el| {
+                        let uses = f.retarget.clone();
+                        el.child(
+                            button(
+                                "connect-error-retarget",
+                                ui::Icons::ShieldCheck,
+                                "Allow new target",
+                            )
+                            .on_click(
+                                cx.listener(move |_, _, _, cx| cx.emit(RetargetEnv(uses.clone()))),
+                            ),
+                        )
+                    })
                     .child(
                         button("connect-error-retry", ui::Icons::RotateCw, "Retry")
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(RetryConnect))),
@@ -3184,6 +3202,7 @@ impl Render for ResultsPane {
 impl EventEmitter<OpenTable> for ResultsPane {}
 impl EventEmitter<RetryConnect> for ResultsPane {}
 impl EventEmitter<EditConnection> for ResultsPane {}
+impl EventEmitter<RetargetEnv> for ResultsPane {}
 
 /// Text whose label, read by tests and assistive tech, is the shown text, as `footer-rows` is.
 fn value_label(id: &'static str, text: String) -> impl IntoElement + Styled + use<> {

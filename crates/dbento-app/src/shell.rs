@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use dbento_core::{
     ApprovalError, ApprovalRequest, ApprovalStore, Browse, Color, ConnectionSpec, Decision, Edit,
-    EditError, EditPlan, Engine, FileKind, FileOpenError, FolderPath, GrantState, HostKey,
+    EditError, EditPlan, Engine, EnvUse, FileKind, FileOpenError, FolderPath, GrantState, HostKey,
     LogoutError, ObjectKey, ObjectRef, OpenError, ProxyFollow, QueryLanguage, RelationKind,
     RelationRef, RenameMatch, SavedQuery, Secret, SecretError, SecretKey, ServerUrl,
     SessionOptions, Sort, SyncState, WatchEvent, Workspace, WorkspaceItem, WorkspaceWatcher,
@@ -76,7 +76,7 @@ use crate::keymap::{
     chip_keys, keys_for,
 };
 use crate::launch::Target;
-use crate::link::{ConnectFailure, LinkState, secret_failure};
+use crate::link::{ConnectFailure, LinkState, pin_retarget, secret_failure};
 use crate::nav::{Hop, NavHistory};
 use crate::palette::{self, Mode, PaletteCommand, PaletteEvent, PaletteInit, TableRef};
 use crate::password_follow::{
@@ -93,7 +93,7 @@ use crate::rename_secret::{
 };
 use crate::restore::plan_restore;
 use crate::results_pane::ResultView;
-use crate::runner::RunnerSpec;
+use crate::runner::{Event, RunnerSpec};
 use crate::schema_tree::{NodeKey, select_text};
 use crate::settings_dialog::{SettingsView, SettingsViewEvent};
 use crate::settings_store::{self, SettingsEvent, SettingsStore};
@@ -1911,6 +1911,7 @@ impl Shell {
             }
             // No session opened, so nothing is lost by reconnecting without asking.
             QueryTabEvent::Retry => this.reconnect_tab(tab, cx),
+            QueryTabEvent::Retarget(uses) => this.allow_new_targets(tab, uses.clone(), window, cx),
             QueryTabEvent::EditConnection => {
                 let name = tab.read(cx).model().read(cx).spec().connection.clone();
                 this.edit_connection(&name, window, cx);
@@ -3916,6 +3917,52 @@ impl Shell {
         self.keep_closing(closing.wait(), cx);
         tab.update(cx, |t, cx| t.set_workspace(&ws, cx));
         cx.notify();
+    }
+
+    /// Asks to allow the refused environment secrets `uses` their new targets. Confirm pins
+    /// exactly these on the blocking pool, then reconnects `tab`; a pin that fails becomes the
+    /// tab's connect failure, with no retry. Cancel changes nothing.
+    fn allow_new_targets(
+        &mut self,
+        tab: &Entity<QueryTab>,
+        uses: Vec<EnvUse>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let answer = confirm::ask_retarget(uses.clone(), window, cx);
+        let targets = Arc::clone(&self.services.ssh.env_targets);
+        let tab = tab.downgrade();
+        cx.spawn(async move |this, cx| {
+            if answer.recv().await != Ok(true) {
+                return;
+            }
+            let pinned = crate::tokio_bridge::spawn(cx, async move {
+                tokio::task::spawn_blocking(move || pin_retarget(&*targets, &uses))
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()))
+            });
+            let outcome = pinned.await.unwrap_or_else(|e| Err(e.to_string()));
+            let _ = this.update(cx, |shell, cx| {
+                let Some(tab) = tab.upgrade() else {
+                    return;
+                };
+                match outcome {
+                    Ok(()) => shell.reconnect_tab(&tab, cx),
+                    Err(message) => {
+                        let model = tab.read(cx).model().clone();
+                        model.update(cx, |m, cx| {
+                            m.apply(Event::ConnectFailed {
+                                message,
+                                fix: None,
+                                retarget: Vec::new(),
+                            });
+                            cx.notify();
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// Switches `tab` to connection `name` of the current dbento.toml without asking: the old

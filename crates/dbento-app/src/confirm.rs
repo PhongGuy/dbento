@@ -7,6 +7,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use dbento_core::EnvUse;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::Dialog;
@@ -521,6 +522,96 @@ pub fn pick(spec: PickAsk, window: &mut Window, cx: &mut App) -> async_channel::
                                 ),
                         )
                         .child(footer(cx).child(div().flex_1()).child(cancel)),
+                )
+        });
+    });
+    rx
+}
+
+/// The dialog that allows refused environment secrets their new targets:
+/// `env-retarget-dialog` labelled by its title, one `env-retarget-row-{i}` per use labelled
+/// `"{variable} → {target}"` (never a value), `env-retarget-cancel` and `env-retarget-confirm`.
+/// The receiver yields true once on Confirm; Cancel, Enter and Escape close it with nothing sent.
+pub fn ask_retarget(
+    uses: Vec<EnvUse>,
+    window: &mut Window,
+    cx: &mut App,
+) -> async_channel::Receiver<bool> {
+    let (tx, rx) = async_channel::bounded(1);
+    let title: SharedString = "Send to a new target?".into();
+    let rows: Vec<SharedString> = (uses.iter())
+        .map(|u| format!("{} → {}", u.variable, u.target.readable()).into())
+        .collect();
+    // Cancel takes the first focus once the first frame is drawn, so Space can only cancel.
+    let (cancel_focus, focused) = (cx.focus_handle(), Rc::new(Cell::new(false)));
+    window.defer(cx, move |window, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if !focused.replace(true) {
+                let handle = cancel_focus.clone();
+                window.defer(cx, move |window, cx| handle.focus(window, cx));
+            }
+            let danger = cx.theme().danger;
+            let cancel = with_keys(
+                ui::secondary(Button::new("env-retarget-cancel"))
+                    .label("Cancel")
+                    .h(px(32.))
+                    .track_focus(&cancel_focus),
+                Some("Esc"),
+                ChoiceStyle::Neutral,
+                cx,
+            )
+            .on_click(|_, window, cx| window.close_dialog(cx));
+            let confirm = {
+                let tx = tx.clone();
+                Button::new("env-retarget-confirm")
+                    .label("Allow and connect")
+                    .h(px(32.))
+                    .danger()
+                    .on_click(move |_, window, cx| {
+                        let _ = tx.try_send(true);
+                        window.close_dialog(cx);
+                    })
+            };
+            let row_list = (rows.iter().enumerate()).map(|(i, row)| {
+                div()
+                    .id(SharedString::from(format!("env-retarget-row-{i}")))
+                    .aria_label(row.clone())
+                    .test_support()
+                    .text_sm()
+                    .child(row.clone())
+            });
+            // Enter and Escape both answer Cancel through the kit's default handlers, closing
+            // with nothing sent: allowing a new target takes a click.
+            frame(dialog, DIALOG_WIDTH, Some(danger), cx)
+                .margin_top(dialog_top(window))
+                .child(
+                    v_flex()
+                        .id("env-retarget-dialog")
+                        .aria_label(title.clone())
+                        .test_support()
+                        .child(title_row(
+                            Some((ui::Icons::TriangleAlert, danger)),
+                            title.clone(),
+                            cx,
+                        ))
+                        .child(
+                            v_flex()
+                                .gap_3()
+                                .px_4()
+                                .pt_2()
+                                .pb_4()
+                                .child(div().text_sm().text_color(theme::dim(cx)).child(
+                                    "On this machine these were only sent to other servers. \
+                                     Allow each to go to the target shown, then connect again.",
+                                ))
+                                .child(v_flex().gap_1().children(row_list)),
+                        )
+                        .child(
+                            footer(cx)
+                                .child(div().flex_1())
+                                .child(cancel)
+                                .child(confirm),
+                        ),
                 )
         });
     });

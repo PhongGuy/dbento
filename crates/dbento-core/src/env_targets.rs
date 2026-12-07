@@ -73,7 +73,7 @@ impl EnvTarget {
         }
         EnvTarget {
             tagged: format!("db:{}", conn.secret_pin().as_str()),
-            readable,
+            readable: shown(&readable),
         }
     }
 
@@ -82,7 +82,7 @@ impl EnvTarget {
         let login = resolved.login();
         EnvTarget {
             tagged: format!("ssh:{login}"),
-            readable: format!("ssh {login}"),
+            readable: shown(&format!("ssh {login}")),
         }
     }
 
@@ -92,7 +92,7 @@ impl EnvTarget {
         let login = hop.login();
         EnvTarget {
             tagged: format!("ssh:{login}"),
-            readable: format!("ssh jump {login}"),
+            readable: shown(&format!("ssh jump {login}")),
         }
     }
 
@@ -101,7 +101,7 @@ impl EnvTarget {
         let login = conn.proxy()?.login()?;
         Some(EnvTarget {
             tagged: format!("proxy:{login}"),
-            readable: format!("proxy {login}"),
+            readable: shown(&format!("proxy {login}")),
         })
     }
 
@@ -114,6 +114,20 @@ impl EnvTarget {
     pub fn readable(&self) -> &str {
         &self.readable
     }
+}
+
+/// `text` with every hidden character as `\u{hex}`, so a spoofed host cannot pass for another in
+/// a message or a dialog. Backslashes stay single, keeping Windows file paths readable.
+fn shown(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if crate::is_hidden_char(c) {
+                format!("\\u{{{:x}}}", u32::from(c))
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 /// An IPv6 literal in brackets, so the port that follows stays readable.
@@ -350,6 +364,31 @@ pub fn pinned_env_uses(
         .filter(|(variable, _)| env(variable).is_some())
         .map(|(variable, target)| EnvUse { variable, target })
         .collect()
+}
+
+/// The uses `pinned_env_uses` lists whose variable already has a trusted set that lacks the
+/// use's target: exactly what the resolvers would refuse with EnvTargetChanged. Reads the
+/// record only, never adds to it; a record that cannot be read is an error.
+pub fn refused_env_uses(
+    conn: &ConnectionConfig,
+    resolved: Option<&ResolvedSsh>,
+    env: &dyn Fn(&str) -> Option<String>,
+    targets: &dyn EnvTargets,
+) -> Result<Vec<EnvUse>, SecretError> {
+    // Same rule as `admit_env_value`: an empty set would be pinned on first use, not refused.
+    // Twin hops share a variable, so each set is read once.
+    let mut sets: BTreeMap<String, Vec<TargetDigest>> = BTreeMap::new();
+    let mut refused = Vec::new();
+    for u in pinned_env_uses(conn, resolved, env) {
+        if !sets.contains_key(&u.variable) {
+            sets.insert(u.variable.clone(), targets.trusted(&u.variable)?);
+        }
+        let trusted = sets.get(&u.variable).map(Vec::as_slice).unwrap_or_default();
+        if !trusted.is_empty() && !trusted.contains(&u.target.digest()) {
+            refused.push(u);
+        }
+    }
+    Ok(refused)
 }
 
 /// How to fix an EnvTargetChanged for `audience`, naming its `owner`; None for any other error.

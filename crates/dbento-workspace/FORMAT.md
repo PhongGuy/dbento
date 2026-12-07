@@ -393,7 +393,8 @@ No secret is ever written in `dbento.toml`.
   `DBENTO_SSH_PASSWORD_<NAME>`, `DBENTO_SSH_JUMP_PASSWORD_<HOP>` and
   `DBENTO_PROXY_PASSWORD_<NAME>` fallbacks, is pinned on each machine to the target it was first
   sent to. A connection that later points the same variable at another target is refused before
-  connecting until `dbento secret pin <connection>` confirms the new target. Key passphrase variables are not pinned.
+  connecting until `dbento secret pin <connection>` confirms the new target. Key passphrase variables, `DBENTO_SSH_JUMP_KEY_PASSPHRASE_<HOP>`
+  included, are not pinned.
 - A MongoDB `uri` is refused with `secret` (key `uri`) when any `:` appears anywhere before its
   last `@`, since a password may hold `/` and `?`. This also refuses an `@` written after a
   `host:port`, as in `mongodb://h:27017/db?appName=a@b`: write that `@` as `%40`. The uri is
@@ -426,9 +427,11 @@ than `A`-`Z` and `0`-`9` written `_` (`jump-1.example.com` reads
 `DBENTO_SSH_JUMP_PASSWORD_JUMP_1_EXAMPLE_COM`). The value is pinned to the jump host login it
 first went to. Names that map to one variable (`bastion-1` and `bastion.1`, or `ops@bastion` and
 `root@bastion`) share it: the first use pins one login, and `dbento secret pin` can add the other,
-which then receives the same value. A jump host's key is opened with its own stored passphrase
-first, then with the connection's key passphrase (the keychain entry, or
-`DBENTO_SSH_KEY_PASSPHRASE_<NAME>`).
+which then receives the same value. A jump host's key is opened with its own passphrase first:
+its keychain entry, else `DBENTO_SSH_JUMP_KEY_PASSPHRASE_<HOP>` with the same `<HOP>` naming
+(`DBENTO_SSH_JUMP_KEY_PASSPHRASE_JUMP_1_EXAMPLE_COM`). That variable unlocks a local key and is
+never sent, so it is not pinned. Then the key is tried with the connection's key passphrase (the
+keychain entry, or `DBENTO_SSH_KEY_PASSPHRASE_<NAME>`).
 
 A proxy password is used only with `proxy.user`. It is kept in the OS keychain beside the
 database secret, tied to `<type>://<user>@<host>:<port>` (an IPv6 host in `[]`), so a changed

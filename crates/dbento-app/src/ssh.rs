@@ -4,10 +4,10 @@
 use std::sync::Arc;
 
 use dbento_core::{
-    ConnectError, ConnectionConfig, EnvTargets, FileEnvTargets, HostKey, HostKeyProblem,
+    ConnectError, ConnectionConfig, EnvTargets, EnvUse, FileEnvTargets, HostKey, HostKeyProblem,
     MemoryEnvTargets, ResolvedSsh, Secret, SecretError, SecretKey, SecretStore, SessionOptions,
-    SshEnv, SshHome, SshHop, SshLinks, SshSecrets, StatePaths, Workspace, move_secret, resolve_ssh,
-    ssh_secrets_for,
+    SshEnv, SshHome, SshHop, SshLinks, SshSecrets, StatePaths, Workspace, move_secret,
+    refused_env_uses, resolve_ssh, ssh_secrets_for,
 };
 
 use crate::host_keys::{HostKeyAnswer, HostKeyGate, HostKeyPrompt};
@@ -114,14 +114,65 @@ pub fn ssh_secrets(
     store: &dyn SecretStore,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<SshSecrets, ConnectFailure> {
+    ssh_secrets_or(ws, conn, ctx, store, lookup, &|e| secret_failure(&e, conn))
+}
+
+/// As `ssh_secrets`, with a failed lookup described by `failure`: a query tab passes
+/// `failure_for`, so a refused password offers its new target where the tab has the button.
+pub fn ssh_secrets_or(
+    ws: &Workspace,
+    conn: &ConnectionConfig,
+    ctx: &SshContext,
+    store: &dyn SecretStore,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    failure: &dyn Fn(SecretError) -> ConnectFailure,
+) -> Result<SshSecrets, ConnectFailure> {
     if conn.ssh().is_none() {
         return Ok(SshSecrets::default());
     }
     let Some(env) = ctx.env.as_ref() else {
         return Err(ConnectFailure::new(NO_HOME.to_owned(), None));
     };
-    ssh_secrets_for(ws, conn, env, store, lookup, &*ctx.env_targets)
-        .map_err(|e| secret_failure(&e, conn))
+    ssh_secrets_for(ws, conn, env, store, lookup, &*ctx.env_targets).map_err(failure)
+}
+
+/// The lead of a refused environment secret's fix when the tab offers its Allow button.
+pub const RETARGET_HINT: &str = "Choose Allow new target if you made this change. ";
+
+/// The uses `conn` would refuse now; empty when the record cannot be read.
+pub fn env_retarget(
+    ws: &Workspace,
+    conn: &ConnectionConfig,
+    ctx: &SshContext,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Vec<EnvUse> {
+    // The SSH and jump hops are listed only when the route resolves, as core's resolvers see it.
+    let resolved = match (conn.ssh(), ctx.env.as_ref()) {
+        (Some(_), Some(env)) => resolve_ssh(conn, ws.dir(), env.home()).ok(),
+        _ => None,
+    };
+    refused_env_uses(conn, resolved.as_ref(), lookup, &*ctx.env_targets).unwrap_or_default()
+}
+
+/// `secret_failure`, and for an EnvTargetChanged also the uses it refused; when there are
+/// any, the fix leads with RETARGET_HINT, since the tab then shows the button it names.
+pub fn failure_for(
+    e: &SecretError,
+    ws: &Workspace,
+    conn: &ConnectionConfig,
+    ctx: &SshContext,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> ConnectFailure {
+    let f = secret_failure(e, conn);
+    if !matches!(e, SecretError::EnvTargetChanged { .. }) {
+        return f;
+    }
+    let uses = env_retarget(ws, conn, ctx, lookup);
+    if uses.is_empty() {
+        return f;
+    }
+    let fix = f.fix.as_ref().map(|fix| format!("{RETARGET_HINT}{fix}"));
+    ConnectFailure { fix, ..f }.with_retarget(uses)
 }
 
 /// The prompt an SshHostKeyUnknown carries, for `with_trust`.

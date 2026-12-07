@@ -66,7 +66,7 @@ pub use history::{
 mod env_targets;
 pub use env_targets::{
     EnvTarget, EnvTargets, EnvUse, FileEnvTargets, MemoryEnvTargets, TargetDigest, env_target_fix,
-    pin_env_target, pinned_env_uses,
+    pin_env_target, pinned_env_uses, refused_env_uses,
 };
 pub mod paths;
 pub use paths::StatePaths;
@@ -84,8 +84,8 @@ pub use rename_secret::{
 mod secrets;
 pub use secrets::{
     HintAudience, MemoryStore, Secret, SecretError, SecretKey, SecretStore, SshSecrets, TimedStore,
-    database_env_var, jump_password_env_var, key_passphrase_env_var, move_secret,
-    proxy_password_env_var, proxy_secret_for, resolve_key_passphrase, resolve_secret,
+    database_env_var, jump_key_passphrase_env_var, jump_password_env_var, key_passphrase_env_var,
+    move_secret, proxy_password_env_var, proxy_secret_for, resolve_key_passphrase, resolve_secret,
     resolve_ssh_secrets, secret_env_var, secret_hint, secret_hint_for, ssh_key_passphrase_env_var,
     ssh_password_env_var, tls_key_is_encrypted,
 };

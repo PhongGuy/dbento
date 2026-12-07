@@ -253,3 +253,14 @@ fn a_jump_target_is_the_hop_login_tagged_like_an_ssh_server() {
         EnvTarget::jump(&hop("bastion", "root", "10.0.0.9", 2222))
     );
 }
+
+#[test]
+fn a_readable_target_shows_hidden_characters_escaped_and_keeps_its_digest() {
+    let host = "evil\u{202e}moc.example\u{200b}";
+    let t = EnvTarget::jump(&hop("bastion", "ops", host, 22));
+    assert_eq!(
+        t.readable(),
+        "ssh jump ops@evil\\u{202e}moc.example\\u{200b}:22"
+    );
+    assert_eq!(t.digest(), TargetDigest::of(&format!("ssh:ops@{host}:22")));
+}
