@@ -2749,7 +2749,7 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
 name = "dbento-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -2774,7 +2774,7 @@ dependencies = [
 
 [[package]]
 name = "dbento-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes 0.9.4",
  "aho-corasick",
@@ -2884,7 +2884,7 @@ dependencies = [
 
 [[package]]
 name = "dbento-testkit"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aws-sdk-dynamodb",
  "aws-sdk-s3",
@@ -2917,7 +2917,7 @@ dependencies = [
 
 [[package]]
 name = "dbento-workspace"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "percent-encoding",
  "serde",

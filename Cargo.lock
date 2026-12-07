@@ -2850,7 +2850,7 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
 name = "dbento-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -2878,7 +2878,7 @@ dependencies = [
 
 [[package]]
 name = "dbento-bench"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2891,7 +2891,7 @@ dependencies = [
 
 [[package]]
 name = "dbento-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -2917,7 +2917,7 @@ dependencies = [
 
 [[package]]
 name = "dbento-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes 0.9.4",
  "aho-corasick",
@@ -3012,7 +3012,7 @@ dependencies = [
 
 [[package]]
 name = "dbento-mcp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "dbento-core",
  "dbento-testkit",
@@ -3039,7 +3039,7 @@ dependencies = [
 
 [[package]]
 name = "dbento-testkit"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aws-sdk-dynamodb",
  "aws-sdk-s3",
@@ -3072,7 +3072,7 @@ dependencies = [
 
 [[package]]
 name = "dbento-workspace"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "percent-encoding",
  "serde",
@@ -13707,7 +13707,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
