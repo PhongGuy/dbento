@@ -45,6 +45,11 @@ const STOP_ALL_GRACE: Duration = Duration::from_millis(500);
 #[cfg(test)]
 pub(crate) static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// A pause, in milliseconds, each stderr drain takes before its first read, so a test can make
+/// the drain lag the reaper on purpose. Set only under `SERIAL`.
+#[cfg(test)]
+static DRAIN_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A running ProxyCommand as one byte stream: its stdout to read, its stdin to write.
 pub(crate) struct ProxyStream {
     stdin: Option<ChildStdin>,
@@ -57,6 +62,8 @@ pub(crate) struct ProxyStream {
 pub(crate) struct ProxyReport {
     command: String,
     stderr: Mutex<Vec<u8>>,
+    /// Set once the stderr drain has read its pipe to the end, so `stderr` holds all of it.
+    drained: AtomicBool,
     status: OnceLock<ExitStatus>,
     signalled: AtomicBool,
 }
@@ -189,10 +196,13 @@ impl ProxyReport {
         tail(&locked(&self.stderr))
     }
 
-    /// Waits up to `openssh::PIPE_GRACE` for a status, then words the failure.
+    /// Waits up to `openssh::PIPE_GRACE` for both a status and the end of stderr, so a command
+    /// that exits right after its last line is explained with that line, then words the failure.
+    /// A grandchild holding stderr open costs only the one grace; the wording uses what is there.
     pub(crate) async fn explain(&self) -> String {
         let deadline = Instant::now() + PIPE_GRACE;
-        while self.status().is_none() && Instant::now() < deadline {
+        let settled = || self.status().is_some() && self.drained.load(Ordering::SeqCst);
+        while !settled() && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let cmd = &self.command;
@@ -272,6 +282,7 @@ pub(crate) fn spawn(
     let report = Arc::new(ProxyReport {
         command: command.to_owned(),
         stderr: Mutex::default(),
+        drained: AtomicBool::new(false),
         status: OnceLock::new(),
         signalled: AtomicBool::new(false),
     });
@@ -308,6 +319,8 @@ fn abandon(mut child: Child) {
 /// never blocks on a full pipe.
 fn drain_stderr(mut stderr: ChildStderr, report: Arc<ProxyReport>) {
     thread::spawn(move || {
+        #[cfg(test)]
+        thread::sleep(Duration::from_millis(DRAIN_DELAY_MS.load(Ordering::SeqCst)));
         let mut chunk = [0u8; 8192];
         loop {
             match stderr.read(&mut chunk) {
@@ -322,6 +335,7 @@ fn drain_stderr(mut stderr: ChildStderr, report: Arc<ProxyReport>) {
                 Err(_) => break,
             }
         }
+        report.drained.store(true, Ordering::SeqCst);
     });
 }
 
@@ -408,9 +422,13 @@ pub(crate) fn alive(pid: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ProxyStream, SERIAL, alive, live_groups, reopen, shell_from, spawn, stop_all};
+    use super::{
+        DRAIN_DELAY_MS, ProxyStream, SERIAL, alive, live_groups, reopen, shell_from, spawn,
+        stop_all,
+    };
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -581,6 +599,32 @@ mod tests {
             text.matches(cmd).count() >= 2,
             "the shell's stderr follows: {text}"
         );
+    }
+
+    /// Puts the drain delay back to zero on drop, so a failed assertion cannot leave it set.
+    struct NoDrainDelay;
+
+    impl Drop for NoDrainDelay {
+        fn drop(&mut self) {
+            DRAIN_DELAY_MS.store(0, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fast_exit_is_explained_with_the_stderr_the_drain_has_not_yet_read() {
+        let _serial = SERIAL.lock().await;
+        let _reset = NoDrainDelay;
+        // The drain lags well inside the grace, so the status is published before the reason.
+        DRAIN_DELAY_MS.store(100, Ordering::SeqCst);
+        let home = tempfile::tempdir().unwrap();
+        let (_stream, report) =
+            spawn(Path::new(SH), "sh -c 'echo why >&2; exit 3'", home.path()).unwrap();
+        settles("the status", Duration::from_secs(5), || {
+            report.status().is_some()
+        })
+        .await;
+        let text = report.explain().await;
+        assert!(text.ends_with("exited with exit status: 3: why"), "{text}");
     }
 
     #[tokio::test]
