@@ -30,16 +30,20 @@ fn argv(args: &[&str]) -> Vec<String> {
     args.iter().map(|a| (*a).to_owned()).collect()
 }
 
-/// `resolve_ssh`, once more when a sibling test's fork still held the fresh script open.
-/// The failed spawn logs no argv, so the call log stays exact.
+/// `resolve_ssh`, retried a few times while a sibling test's fork still holds the fresh script
+/// open. A failed spawn logs no argv, so the call log stays exact.
 fn resolve(c: &ConnectionConfig, home: &SshHome) -> Result<ResolvedSsh, SshResolveError> {
-    let first = resolve_ssh(c, Path::new("/w"), home);
-    if let Err(SshResolveError::OpenSsh { message, .. }) = &first
-        && message.contains("Text file busy")
-    {
-        return resolve_ssh(c, Path::new("/w"), home);
+    let mut tries = 1;
+    loop {
+        let r = resolve_ssh(c, Path::new("/w"), home);
+        let busy = matches!(&r, Err(SshResolveError::OpenSsh { message, .. })
+            if message.starts_with("cannot start:") && message.contains("Text file busy"));
+        if !busy || tries == 10 {
+            return r;
+        }
+        tries += 1;
+        std::thread::sleep(Duration::from_millis(50));
     }
-    first
 }
 
 /// A fake `ssh` in a tempdir that is also the SSH home.

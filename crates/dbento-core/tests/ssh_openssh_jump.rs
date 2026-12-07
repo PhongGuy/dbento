@@ -66,17 +66,22 @@ impl Fake {
             .collect()
     }
 
-    /// `resolve_ssh`, once more when a sibling test's fork still held the fresh script open.
+    /// `resolve_ssh`, retried a few times while a sibling test's fork still holds the fresh
+    /// script open.
     fn resolve(&self, c: &ConnectionConfig) -> Result<ResolvedSsh, SshResolveError> {
         let home = SshHome::new(self.dir.path(), "tester")
             .with_openssh(self.program.clone(), Some(self.dir.path().join("cfg")));
-        let first = resolve_ssh(c, Path::new("/w"), &home);
-        if let Err(SshResolveError::OpenSsh { message, .. }) = &first
-            && message.contains("Text file busy")
-        {
-            return resolve_ssh(c, Path::new("/w"), &home);
+        let mut tries = 1;
+        loop {
+            let r = resolve_ssh(c, Path::new("/w"), &home);
+            let busy = matches!(&r, Err(SshResolveError::OpenSsh { message, .. })
+                if message.starts_with("cannot start:") && message.contains("Text file busy"));
+            if !busy || tries == 10 {
+                return r;
+            }
+            tries += 1;
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        first
     }
 }
 

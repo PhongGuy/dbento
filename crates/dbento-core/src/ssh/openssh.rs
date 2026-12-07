@@ -127,18 +127,21 @@ mod tests {
         p
     }
 
-    /// `run` with a deadline `limit` from now, once more when a sibling test's fork still held
-    /// the fresh script open.
+    /// `run` with a deadline `limit` from each try, retried a few times while a sibling test's
+    /// fork still holds the fresh script open.
     fn run_fresh(p: &Path, cwd: &Path, limit: Duration) -> Result<Vec<u8>, RunError> {
         let args: [OsString; 0] = [];
-        let deadline = Instant::now() + limit;
-        let first = run(p, &args, cwd, deadline);
-        if let Err(RunError::Failed(e)) = &first
-            && e.contains("Text file busy")
-        {
-            return run(p, &args, cwd, deadline);
+        let mut tries = 1;
+        loop {
+            let r = run(p, &args, cwd, Instant::now() + limit);
+            let busy = matches!(&r, Err(RunError::Failed(e))
+                if e.starts_with("cannot start:") && e.contains("Text file busy"));
+            if !busy || tries == 10 {
+                return r;
+            }
+            tries += 1;
+            std::thread::sleep(Duration::from_millis(50));
         }
-        first
     }
 
     #[test]
