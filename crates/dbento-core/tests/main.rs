@@ -7,6 +7,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #![warn(clippy::wildcard_enum_match_arm)]
 
+mod ai_access_cost;
 mod ai_access_pg;
 mod ai_access_sqlite;
 mod ai_connect;
