@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use dbento_app::app::{AppPaths, Services, start};
 use dbento_app::launch::{self, Launch, LaunchError};
+use dbento_app::os_open::{self, OpenQueue};
 use dbento_app::ssh::SshContext;
 use dbento_app::team::{self, TeamHooks};
 use dbento_core::paths::{STATE_DIR_VAR, StatePaths};
@@ -58,84 +59,103 @@ fn main() {
     }) {
         eprintln!("dbento: cannot watch for signals: {e}");
     }
-    gpui_kit::application()
-        .with_assets(dbento_app::ui::AppAssets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            dbento_app::theme::install(cx);
-            dbento_app::tokio_bridge::init(cx);
-            #[cfg(unix)]
-            cx.spawn(async move |cx| {
-                if quit_rx.recv().await.is_ok() {
-                    cx.update(|cx| cx.quit());
+    let opens = OpenQueue::new();
+    let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
+    let app = gpui_kit::application().with_assets(dbento_app::ui::AppAssets);
+    // Finder hands files over here, off any App: queue the path and wake the UI thread, never
+    // blocking. A full channel already holds a wake.
+    let incoming = opens.clone();
+    app.on_open_urls(move |urls| {
+        if incoming.push_urls(urls) {
+            let _ = wake_tx.try_send(());
+        }
+    });
+    app.run(move |cx| {
+        gpui_kit::init(cx);
+        dbento_app::theme::install(cx);
+        dbento_app::tokio_bridge::init(cx);
+        os_open::install(opens.clone(), cx);
+        cx.spawn(async move |cx| {
+            while wake_rx.recv().await.is_ok() {
+                cx.update(os_open::drain);
+            }
+        })
+        .detach();
+        #[cfg(unix)]
+        cx.spawn(async move |cx| {
+            if quit_rx.recv().await.is_ok() {
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+        // The real app follows outside edits to its workspace; test processes never ask to.
+        dbento_app::workspace_reload::enable_watching(cx);
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        // DBENTO_STATE_DIR keeps a run's state apart, as `make demo` does.
+        let Some(state_paths) = StatePaths::for_state_dir(std::env::var_os(STATE_DIR_VAR)) else {
+            eprintln!("dbento: no home directory for app state");
+            return cx.quit();
+        };
+        let paths = AppPaths::from(state_paths.clone());
+        // Connecting to the keychain can block, so it runs off the main thread; without
+        // one, secrets live in memory for this run.
+        let keychain =
+            cx.background_spawn(async { (KeychainStore::new(), KeychainTokenStore::new()) });
+        cx.spawn(async move |cx| {
+            let (secrets, tokens) = keychain.await;
+            let (store, secrets_in_memory): (Arc<dyn SecretStore>, bool) = match secrets {
+                Ok(k) => (Arc::new(TimedStore::new(k)), false),
+                Err(e) => {
+                    eprintln!("dbento: keychain unavailable ({e}); secrets last until quit");
+                    (Arc::new(MemoryStore::new()), true)
                 }
-            })
-            .detach();
-            // The real app follows outside edits to its workspace; test processes never ask to.
-            dbento_app::workspace_reload::enable_watching(cx);
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
-            })
-            .detach();
-            // DBENTO_STATE_DIR keeps a run's state apart, as `make demo` does.
-            let Some(state_paths) = StatePaths::for_state_dir(std::env::var_os(STATE_DIR_VAR))
-            else {
-                eprintln!("dbento: no home directory for app state");
-                return cx.quit();
             };
-            let paths = AppPaths::from(state_paths.clone());
-            // Connecting to the keychain can block, so it runs off the main thread; without
-            // one, secrets live in memory for this run.
-            let keychain =
-                cx.background_spawn(async { (KeychainStore::new(), KeychainTokenStore::new()) });
-            cx.spawn(async move |cx| {
-                let (secrets, tokens) = keychain.await;
-                let (store, secrets_in_memory): (Arc<dyn SecretStore>, bool) = match secrets {
-                    Ok(k) => (Arc::new(TimedStore::new(k)), false),
+            // Team tokens get the same timeout, since sign-in, join and sign-out read them
+            // outside the sync, and the same memory fallback lasting until quit.
+            let tokens: Arc<dyn TokenStore> = match tokens {
+                Ok(k) => Arc::new(TimedTokenStore::new(Arc::new(k), Duration::from_secs(10))),
+                Err(e) => {
+                    eprintln!("dbento: keychain unavailable ({e}); team sign-ins last until quit");
+                    Arc::new(MemoryTokenStore::new())
+                }
+            };
+            let services = Services {
+                paths,
+                store,
+                env: Arc::new(|v| std::env::var(v).ok()),
+                secrets_in_memory,
+                ssh: SshContext::new(SshEnv::from_env(&state_paths), Some(state_paths.clone())),
+            };
+            cx.update(|cx| {
+                // The schedule's first tick waits for `start` to install the settings store.
+                dbento_app::updates::install(
+                    Some(services.paths.update_state.clone()),
+                    dbento_app::updates::UpdateHooks::real(),
+                    cx,
+                );
+                team::install(TeamHooks::new(tokens, state_paths), cx);
+                // Reading the queue and attaching share this update, so no wake falls
+                // between them: a path queued earlier opens here, a later one drains.
+                let target = os_open::launch_target(target, opens.take_latest());
+                match start(services, target, cx) {
+                    Ok((window, shell)) => {
+                        os_open::attach(window, &shell, cx);
+                        cx.activate(true);
+                    }
                     Err(e) => {
-                        eprintln!("dbento: keychain unavailable ({e}); secrets last until quit");
-                        (Arc::new(MemoryStore::new()), true)
+                        eprintln!("dbento: {e}");
+                        cx.quit();
                     }
-                };
-                // Team tokens get the same timeout, since sign-in, join and sign-out read them
-                // outside the sync, and the same memory fallback lasting until quit.
-                let tokens: Arc<dyn TokenStore> = match tokens {
-                    Ok(k) => Arc::new(TimedTokenStore::new(Arc::new(k), Duration::from_secs(10))),
-                    Err(e) => {
-                        eprintln!(
-                            "dbento: keychain unavailable ({e}); team sign-ins last until quit"
-                        );
-                        Arc::new(MemoryTokenStore::new())
-                    }
-                };
-                let services = Services {
-                    paths,
-                    store,
-                    env: Arc::new(|v| std::env::var(v).ok()),
-                    secrets_in_memory,
-                    ssh: SshContext::new(SshEnv::from_env(&state_paths), Some(state_paths.clone())),
-                };
-                cx.update(|cx| {
-                    // The schedule's first tick waits for `start` to install the settings store.
-                    dbento_app::updates::install(
-                        Some(services.paths.update_state.clone()),
-                        dbento_app::updates::UpdateHooks::real(),
-                        cx,
-                    );
-                    team::install(TeamHooks::new(tokens, state_paths), cx);
-                    match start(services, target, cx) {
-                        Ok(_) => cx.activate(true),
-                        Err(e) => {
-                            eprintln!("dbento: {e}");
-                            cx.quit();
-                        }
-                    }
-                });
-            })
-            .detach();
-        });
+                }
+            });
+        })
+        .detach();
+    });
     if let Some(code) = dbento_app::exit::signalled() {
         std::process::exit(code);
     }
