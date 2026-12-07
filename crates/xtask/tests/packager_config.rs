@@ -33,7 +33,14 @@ fn base() -> Value {
 }
 
 fn config(m: &Value, target: Option<&str>, signing: &Signing) -> anyhow::Result<Value> {
-    packager_config(m, target, Path::new("/o"), Path::new(NOTICES), signing)
+    packager_config(
+        m,
+        target,
+        Path::new("/o"),
+        Path::new(NOTICES),
+        signing,
+        None,
+    )
 }
 
 fn unsigned(m: &Value, target: Option<&str>) -> Value {
@@ -260,6 +267,11 @@ fn the_command_writes_a_private_absolute_config() {
         c["resources"].as_array().unwrap().last().unwrap(),
         notices.to_str().unwrap()
     );
+    let fragment = std::fs::read_to_string(
+        xtask::workspace_root().join(xtask::packager_config::NSIS_FRAGMENT),
+    )
+    .unwrap();
+    assert_eq!(c["nsis"]["preinstallSection"], fragment.as_str());
 }
 
 #[test]
@@ -317,4 +329,38 @@ fn the_info_plist_resolves_against_the_manifest_directory() {
         "/r/crates/dbento-app/packaging/macos-document-types.plist"
     );
     assert_eq!(c["macos"]["minimumSystemVersion"], "11.0");
+}
+
+#[test]
+fn the_nsis_fragment_becomes_the_preinstall_section() {
+    let fragment = "Section \"A\"\nSectionEnd\n";
+    let c = packager_config(
+        &metadata(base()),
+        None,
+        Path::new("/o"),
+        Path::new(NOTICES),
+        &Signing::default(),
+        Some(fragment),
+    )
+    .unwrap();
+    assert_eq!(c["nsis"]["preinstallSection"], fragment);
+}
+
+#[test]
+fn without_a_fragment_no_nsis_section_appears() {
+    assert!(unsigned(&metadata(base()), None).get("nsis").is_none());
+}
+
+#[test]
+fn a_committed_preinstall_section_is_refused() {
+    for key in [
+        "preinstallSection",
+        "preinstall-section",
+        "preinstall_section",
+    ] {
+        let mut committed = base();
+        committed["nsis"] = json!({ key: "Section X\nSectionEnd" });
+        let err = config(&metadata(committed), None, &Signing::default()).unwrap_err();
+        assert!(err.to_string().contains(key), "{err}");
+    }
 }

@@ -12,12 +12,15 @@ use serde_json::{Map, Value};
 
 /// The package whose `[package.metadata.packager]` section is packaged.
 pub const PACKAGE: &str = "dbento-app";
+/// The NSIS fragment inlined as `nsis.preinstallSection`, relative to the workspace root.
+pub const NSIS_FRAGMENT: &str = "crates/dbento-app/packaging/windows-file-associations.nsh";
 /// Environment variable holding the macOS code-signing identity.
 pub const MACOS_IDENTITY_VAR: &str = "DBENTO_MACOS_SIGNING_IDENTITY";
 /// Environment variable holding the Windows sign command.
 pub const WINDOWS_SIGN_COMMAND_VAR: &str = "DBENTO_WINDOWS_SIGN_COMMAND";
 
-/// Every spelling cargo-packager accepts for a signing setting, by section.
+/// Every spelling cargo-packager accepts for a generated setting, by section: signing comes
+/// from the environment and the NSIS preinstall section from the committed fragment.
 const SECRET_KEYS: &[(&str, &[&str])] = &[
     (
         "macos",
@@ -32,6 +35,14 @@ const SECRET_KEYS: &[(&str, &[&str])] = &[
             "certificateThumbprint",
             "certificate-thumbprint",
             "certificate_thumbprint",
+        ],
+    ),
+    (
+        "nsis",
+        &[
+            "preinstallSection",
+            "preinstall-section",
+            "preinstall_section",
         ],
     ),
 ];
@@ -58,14 +69,16 @@ impl Signing {
 /// Builds the config from `cargo metadata --no-deps --format-version 1` output: the package's
 /// packager section plus `name`, `version`, `binariesDir`, `outDir`, absolute icon, desktop
 /// template, macOS plist and resource paths, `notices` appended to the resources, and signing
-/// from `signing`.
-/// Errors when the package or section is missing or the section already holds a signing setting.
+/// from `signing`, and `nsis_fragment` as `nsis.preinstallSection`.
+/// Errors when the package or section is missing or the section already holds a generated
+/// setting.
 pub fn packager_config(
     metadata: &Value,
     target: Option<&str>,
     out_dir: &Path,
     notices: &Path,
     signing: &Signing,
+    nsis_fragment: Option<&str>,
 ) -> anyhow::Result<Value> {
     let package = metadata["packages"]
         .as_array()
@@ -83,7 +96,7 @@ pub fn packager_config(
         {
             bail!(
                 "{name}.{found} must not be committed in [package.metadata.packager]; \
-                 set it through the environment"
+                 xtask packager-config sets it"
             );
         }
     }
@@ -176,11 +189,12 @@ pub fn packager_config(
         "signCommand",
         signing.windows_sign_command.as_deref(),
     )?;
+    add_setting(&mut config, "nsis", "preinstallSection", nsis_fragment)?;
     Ok(Value::Object(config))
 }
 
 /// Merges `key` into the `section` object, creating the object only when there is a value.
-/// Errors when the committed section is not a table, so a signing value is never dropped.
+/// Errors when the committed section is not a table, so a value is never dropped.
 fn add_setting(
     config: &mut Map<String, Value>,
     section: &str,
@@ -218,7 +232,8 @@ pub fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     options.open(path)?.write_all(contents)
 }
 
-/// Runs `cargo metadata`, reads the signing variables and writes the config to `output`.
+/// Runs `cargo metadata`, reads the signing variables and the NSIS fragment, and writes the
+/// config to `output`.
 /// Errors unless `notices` is a file, so a package never ships without its notices.
 pub fn run(
     out_dir: &Path,
@@ -236,7 +251,17 @@ pub fn run(
     let notices = std::path::absolute(notices)?;
     let metadata = crate::cargo_metadata()?;
     let signing = Signing::from_vars(|name| std::env::var(name).ok());
-    let config = packager_config(&metadata, target, &out_dir, &notices, &signing)?;
+    let fragment_path = crate::workspace_root().join(NSIS_FRAGMENT);
+    let fragment = std::fs::read_to_string(&fragment_path)
+        .with_context(|| format!("reading {}", fragment_path.display()))?;
+    let config = packager_config(
+        &metadata,
+        target,
+        &out_dir,
+        &notices,
+        &signing,
+        Some(&fragment),
+    )?;
     let mut json = serde_json::to_vec_pretty(&config)?;
     json.push(b'\n');
     write_private(output, &json).with_context(|| format!("writing {}", output.display()))
