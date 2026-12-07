@@ -19,12 +19,13 @@ pub const MACOS_IDENTITY_VAR: &str = "DBENTO_MACOS_SIGNING_IDENTITY";
 /// Environment variable holding the Windows sign command.
 pub const WINDOWS_SIGN_COMMAND_VAR: &str = "DBENTO_WINDOWS_SIGN_COMMAND";
 
-/// Every spelling cargo-packager accepts for a generated setting, by section: signing comes
-/// from the environment and the NSIS preinstall section from the committed fragment.
-const SECRET_KEYS: &[(&str, &[&str])] = &[
+/// Every spelling cargo-packager accepts for a generated setting, by section, with where the
+/// value really comes from, as a phrase and its subject for the refusal message.
+const GENERATED_KEYS: &[(&str, &[&str], (&str, &str))] = &[
     (
         "macos",
         &["signingIdentity", "signing-identity", "signing_identity"],
+        ("set it through", MACOS_IDENTITY_VAR),
     ),
     (
         "windows",
@@ -36,6 +37,7 @@ const SECRET_KEYS: &[(&str, &[&str])] = &[
             "certificate-thumbprint",
             "certificate_thumbprint",
         ],
+        ("set it through", WINDOWS_SIGN_COMMAND_VAR),
     ),
     (
         "nsis",
@@ -44,6 +46,7 @@ const SECRET_KEYS: &[(&str, &[&str])] = &[
             "preinstall-section",
             "preinstall_section",
         ],
+        ("it comes from", NSIS_FRAGMENT),
     ),
 ];
 
@@ -89,14 +92,14 @@ pub fn packager_config(
     };
     let mut config = section.clone();
 
-    for (name, keys) in SECRET_KEYS {
+    for (name, keys, (how, source)) in GENERATED_KEYS {
         if let Some(found) = keys
             .iter()
             .find(|key| config.get(*name).and_then(|s| s.get(**key)).is_some())
         {
             bail!(
                 "{name}.{found} must not be committed in [package.metadata.packager]; \
-                 xtask packager-config sets it"
+                 {how} {source}"
             );
         }
     }

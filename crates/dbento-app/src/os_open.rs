@@ -87,7 +87,8 @@ impl OpenQueue {
     }
 }
 
-/// What the window opens on at start: a queued file wins over the command line and the last workspace.
+/// What the window opens on at start: a queued file wins over the command line and the last
+/// workspace.
 pub fn launch_target(cli: Option<Target>, queued: Option<PathBuf>) -> Option<Target> {
     queued.map(Target::File).or(cli)
 }

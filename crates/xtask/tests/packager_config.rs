@@ -4,7 +4,10 @@ use std::path::Path;
 use std::process::Command;
 
 use serde_json::{Value, json};
-use xtask::packager_config::{Signing, packager_config, write_private};
+use xtask::packager_config::{
+    MACOS_IDENTITY_VAR, NSIS_FRAGMENT, Signing, WINDOWS_SIGN_COMMAND_VAR, packager_config,
+    write_private,
+};
 
 const NOTICES: &str = "/n/THIRD-PARTY-NOTICES.html";
 
@@ -127,6 +130,11 @@ fn committed_signing_settings_are_refused() {
         committed[section] = json!({ key: "x" });
         let err = config(&metadata(committed), None, &Signing::default()).unwrap_err();
         assert!(err.to_string().contains(key), "{err}");
+        let source = match section {
+            "macos" => MACOS_IDENTITY_VAR,
+            _ => WINDOWS_SIGN_COMMAND_VAR,
+        };
+        assert!(err.to_string().contains(source), "{err}");
     }
 }
 
@@ -367,6 +375,7 @@ fn a_committed_preinstall_section_is_refused() {
         committed["nsis"] = json!({ key: "Section X\nSectionEnd" });
         let err = config(&metadata(committed), None, &Signing::default()).unwrap_err();
         assert!(err.to_string().contains(key), "{err}");
+        assert!(err.to_string().contains(NSIS_FRAGMENT), "{err}");
     }
 }
 
