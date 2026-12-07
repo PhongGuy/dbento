@@ -376,6 +376,50 @@ first SSH server: the first jump host, else the `ssh` host, whose name the proxy
 database host is resolved by the SSH server, and the proxy sees only SSH traffic. A `ProxyCommand`
 from `~/.ssh/config` on that first server is refused alongside a proxy.
 
+## AI access
+
+A `postgres` or `sqlite` connection may carry an `ai` sub-table that shapes every MCP session on it:
+the login those sessions use, and the columns whose values the AI may not read.
+
+```toml
+[connections.prod.ai]
+user = "dbento_ai"
+hidden = ["public.users.email", "public.users.ssn"]
+```
+
+| Key | Meaning |
+| --- | --- |
+| `user` | Postgres only: the login every MCP session uses instead of the connection's `user`. Required when `hidden` is not empty. It needs its own password in the keychain, never the main one. |
+| `hidden` | the columns the AI may not read, as exact names with no patterns. Defaults to none. |
+
+Names in `hidden`:
+
+- Postgres: `schema.table.column`, or `database.schema.table.column` to apply to that database
+  only. SQLite: `table.column`, in the `main` schema.
+- Each part is taken literally, with no case folding. A part that holds `.` is double-quoted, as
+  in SQL, and `""` inside quotes is one `"`: `public."Odd.Table".email`.
+- Postgres names match as stored, so `public.t.email` and `public.t.Email` are two columns; SQLite
+  names match regardless of ASCII case, as SQLite resolves them.
+- On a connection with `databases`, every name must have four parts. A 3-part name applies to
+  whatever database the session is on; a 4-part name only when the session's database is its
+  first part.
+
+Both keys are optional, and an empty `ai` table is allowed. A derived child connection inherits
+its parent's `ai` table. MCP schema tools still show hidden columns' names and types; only their
+values are hidden.
+
+Refused with `invalid-ai` when the file is read:
+
+- `ai` on any engine other than `postgres` or `sqlite`;
+- `ai.user` on `sqlite`, or an empty or blank `ai.user`;
+- a non-empty `hidden` on `postgres` without `ai.user`;
+- `ai` on a connection with `tls_cert`, since the same client certificate would log the AI in as
+  the main user.
+
+Refused with `invalid-hidden`, naming the entry: a wrong number of parts, an empty part, an
+unclosed or stray quote, a name listed twice, or a name without its database part on a connection
+with `databases`. Any other key in the table is refused with `parse`.
+
 ## Secrets
 
 No secret is ever written in `dbento.toml`.
@@ -488,6 +532,8 @@ Saved queries are files below `queries/` with the extension of their language, i
 | `invalid` | A connection's keys are wrong for its engine. | `connection` |
 | `invalid-folder` | A `[folders]` path or colour is wrong. | `folder` |
 | `secret` | A secret in a MongoDB `uri`, a DynamoDB or S3 `endpoint`, or a libsql `url`. | `connection`, `key` |
+| `invalid-ai` | A connection's `ai` table is wrong for its engine, its `ai.user` or its `tls_cert`. | `connection` |
+| `invalid-hidden` | One `ai.hidden` entry is malformed, repeated, or lacks its database part. | `connection`, `name` |
 
 ### Precedence
 
@@ -500,7 +546,8 @@ Reading stops at the first fault, checked in this order:
 5. Folders, in key order (`invalid-folder`).
 6. Connections, in name order. Each checks its name (`invalid-name`), then its keys for the engine
    (`invalid`), then the `uri` or `endpoint` (`invalid` or `secret`). A MongoDB `secret` is
-   checked after the `uri`, whose user it depends on.
+   checked after the `uri`, whose user it depends on. The `ai` table comes last (`invalid-ai`, then
+   `invalid-hidden` per entry in order).
 
 The `endpoint` check tests that the value parses and is `http` or `https` before it looks for a
 user, so `ftp://u:p@h` reports `invalid`, not `secret`.

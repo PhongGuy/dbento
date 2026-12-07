@@ -7,6 +7,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #![warn(clippy::wildcard_enum_match_arm)]
 
+mod ai;
 mod duration;
 mod folder_path;
 mod libsql;

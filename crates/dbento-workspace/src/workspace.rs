@@ -2,6 +2,7 @@
 //!
 //! Parsing is synchronous and engine-free. No secret is ever read from or kept in the file.
 
+use crate::ai::{AiConfig, HiddenColumn};
 use crate::duration::parse_duration;
 use crate::folder::{FolderPath, parse_written};
 use crate::jump::JumpSpec;
@@ -512,6 +513,24 @@ pub enum OpenError {
         /// What is wrong, without the value.
         message: String,
     },
+    /// A connection's `ai` table is wrong as a whole: the engine, `ai.user`, or `tls_cert`.
+    #[error("connection `{connection}`: {message}")]
+    InvalidAi {
+        /// The connection name.
+        connection: String,
+        /// What is wrong.
+        message: String,
+    },
+    /// One `ai.hidden` entry is malformed, repeated, or lacks its database part.
+    #[error("connection `{connection}`: {message}")]
+    InvalidHidden {
+        /// The connection name.
+        connection: String,
+        /// The entry as written.
+        name: String,
+        /// What is wrong.
+        message: String,
+    },
 }
 
 impl OpenError {
@@ -527,6 +546,8 @@ impl OpenError {
             OpenError::Invalid { .. } => "invalid",
             OpenError::InvalidFolder { .. } => "invalid-folder",
             OpenError::Secret { .. } => "secret",
+            OpenError::InvalidAi { .. } => "invalid-ai",
+            OpenError::InvalidHidden { .. } => "invalid-hidden",
         }
     }
 }
@@ -849,6 +870,7 @@ pub struct ConnectionConfig {
     proxy: Option<ProxyConfig>,
     virtual_hosted: bool,
     buckets: Option<Vec<String>>,
+    ai: Option<AiConfig>,
 }
 
 #[derive(Deserialize)]
@@ -904,6 +926,15 @@ struct RawConnection {
     proxy: Option<RawProxy>,
     virtual_hosted: Option<bool>,
     buckets: Option<Vec<String>>,
+    ai: Option<RawAi>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAi {
+    user: Option<String>,
+    #[serde(default)]
+    hidden: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -1908,6 +1939,7 @@ impl ConnectionConfig {
             proxy: None,
             virtual_hosted: false,
             buckets: None,
+            ai: None,
         };
 
         // Checked ahead of the per-engine rules, whose messages would call it a postgres key.
@@ -2479,7 +2511,97 @@ impl ConnectionConfig {
             }
             config.proxy = Some(proxy_config(proxy).map_err(invalid)?);
         }
+        // Last, so engine-rule messages win and `tls_cert` is already resolved.
+        if let Some(ai) = raw.ai {
+            config.ai = Some(config.ai_config(ai)?);
+        }
         Ok(config)
+    }
+
+    // The `ai` table's rules: the engine first, then `ai.user`, the client certificate, and
+    // finally each hidden name, so a refusal of the whole table wins over one of its entries.
+    fn ai_config(&self, raw: RawAi) -> Result<AiConfig, OpenError> {
+        let invalid = |message: String| OpenError::InvalidAi {
+            connection: self.name.clone(),
+            message,
+        };
+        let engine = self.engine;
+        match engine {
+            Engine::Postgres | Engine::Sqlite => {}
+            Engine::Mysql
+            | Engine::Mssql
+            | Engine::Duckdb
+            | Engine::Mongodb
+            | Engine::Surrealdb
+            | Engine::Redis
+            | Engine::Dynamodb
+            | Engine::S3
+            | Engine::Libsql => {
+                let shown = if self.mariadb {
+                    "mariadb"
+                } else {
+                    engine.name()
+                };
+                return Err(invalid(format!("`ai` is not valid for {shown}")));
+            }
+        }
+        if engine == Engine::Sqlite && raw.user.is_some() {
+            return Err(invalid(
+                "`ai.user` is not valid for sqlite, which has no logins".to_owned(),
+            ));
+        }
+        if raw.user.as_deref().is_some_and(|u| u.trim().is_empty()) {
+            return Err(invalid("`ai.user` must not be empty".to_owned()));
+        }
+        if engine == Engine::Postgres && raw.user.is_none() && !raw.hidden.is_empty() {
+            return Err(invalid(
+                "`ai.hidden` needs `ai.user`, the login MCP sessions use".to_owned(),
+            ));
+        }
+        // The same certificate would be presented for the AI login and map to the main user.
+        if self.tls_cert.is_some() {
+            return Err(invalid(
+                "`ai` cannot be used with `tls_cert`, which would log the AI in as the main user"
+                    .to_owned(),
+            ));
+        }
+        let mut hidden: Vec<HiddenColumn> = Vec::with_capacity(raw.hidden.len());
+        for name in raw.hidden {
+            let refuse = |message: String| OpenError::InvalidHidden {
+                connection: self.name.clone(),
+                name: name.clone(),
+                message: format!("`ai.hidden` entry `{name}` {message}"),
+            };
+            let column = HiddenColumn::parse(&name, engine).map_err(&refuse)?;
+            if self.databases.is_some() && column.database().is_none() {
+                return Err(refuse(
+                    "needs database.schema.table.column on a connection with `databases`"
+                        .to_owned(),
+                ));
+            }
+            // SQLite resolves names regardless of ASCII case; Postgres matches them as stored.
+            let same = |other: &HiddenColumn| match engine {
+                Engine::Sqlite => {
+                    other.table().eq_ignore_ascii_case(column.table())
+                        && other.column().eq_ignore_ascii_case(column.column())
+                }
+                Engine::Postgres
+                | Engine::Mysql
+                | Engine::Mssql
+                | Engine::Duckdb
+                | Engine::Mongodb
+                | Engine::Surrealdb
+                | Engine::Redis
+                | Engine::Dynamodb
+                | Engine::S3
+                | Engine::Libsql => *other == column,
+            };
+            if hidden.iter().any(same) {
+                return Err(refuse("is listed twice".to_owned()));
+            }
+            hidden.push(column);
+        }
+        Ok(AiConfig::new(raw.user, hidden))
     }
 
     // Postgres's TLS keys: `verify` unless written or `local_off`, a CA path, and a client
@@ -2618,6 +2740,7 @@ impl ConnectionConfig {
             proxy,
             virtual_hosted,
             buckets,
+            ai,
         } = self;
         [
             (
@@ -2655,6 +2778,7 @@ impl ConnectionConfig {
             ("proxy", *proxy != other.proxy),
             ("virtual_hosted", *virtual_hosted != other.virtual_hosted),
             ("buckets", *buckets != other.buckets),
+            ("ai", *ai != other.ai),
         ]
         .into_iter()
         .filter_map(|(key, differs)| differs.then_some(key))
@@ -2900,6 +3024,12 @@ impl ConnectionConfig {
         self.consistent_read
     }
 
+    /// The `ai` table: the login MCP sessions use and the columns the AI may not read. A
+    /// derived child has its parent's.
+    pub fn ai(&self) -> Option<&AiConfig> {
+        self.ai.as_ref()
+    }
+
     /// The SSH tunnel the server is reached through; `None` for a direct connection.
     pub fn ssh(&self) -> Option<&SshConfig> {
         self.ssh.as_ref()
@@ -3028,7 +3158,8 @@ impl ConnectionConfig {
     fn session_key(&self) -> SessionKey<'_> {
         // Excluded: the name is the caller's key; colour, folder and the derived colour are
         // labels; mariadb is MySQL's driver and target; path resolves into file_path; parent
-        // and databases and buckets describe listing, not where a statement runs.
+        // and databases and buckets describe listing, not where a statement runs; ai only shapes
+        // MCP sessions, never the user's own.
         let ConnectionConfig {
             name: _,
             color: _,
@@ -3039,6 +3170,7 @@ impl ConnectionConfig {
             parent: _,
             databases: _,
             buckets: _,
+            ai: _,
             engine,
             read_only,
             statement_timeout,
