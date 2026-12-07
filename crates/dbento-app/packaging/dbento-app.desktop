@@ -9,4 +9,4 @@ Name={{name}}
 StartupWMClass=dbento-app
 Terminal=false
 Type=Application
-MimeType=application/vnd.sqlite3;application/x-sqlite3;application/sql;
+MimeType=application/vnd.sqlite3;application/x-sqlite3;application/sql;application/x-duckdb;

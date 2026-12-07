@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-duckdb">
+    <comment>DuckDB database</comment>
+    <glob pattern="*.duckdb"/>
+    <magic priority="50">
+      <match type="string" offset="8" value="DUCK"/>
+    </magic>
+  </mime-type>
+</mime-info>

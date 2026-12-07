@@ -370,6 +370,8 @@ pub struct Sidebar {
     // Set over a database file's session, which has no dbento.toml to edit: the explorer
     // then offers no way to add, change or remove a connection or folder.
     file_mode: bool,
+    // A file opened from outside: every catalog session distrusts its schema.
+    untrusted_file: bool,
     _filter_changes: Subscription,
 }
 
@@ -389,6 +391,7 @@ impl Sidebar {
     pub fn new(
         workspace: Arc<Workspace>,
         services: Services,
+        untrusted_file: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -426,6 +429,7 @@ impl Sidebar {
             quiet_tip: None,
             auto_opened: HashSet::new(),
             file_mode: false,
+            untrusted_file,
             _filter_changes: filter_changes,
         }
     }
@@ -839,6 +843,11 @@ impl Sidebar {
         cx.notify();
     }
 
+    /// Whether this explorer shows a file opened from outside, so its catalogs distrust it.
+    pub fn untrusted_file(&self) -> bool {
+        self.untrusted_file
+    }
+
     /// Collapses exactly `paths`, leaving out any that are not folders of the workspace.
     pub fn set_collapsed(
         &mut self,
@@ -965,6 +974,7 @@ impl Sidebar {
                 store: Arc::clone(&self.services.store),
                 env: Arc::clone(&self.services.env),
                 ssh: self.services.ssh.clone(),
+                untrusted_file: self.untrusted_file,
             };
             let runner = spawn_catalog(&tokio_bridge::handle(cx), spec);
             self.catalogs_started += 1;

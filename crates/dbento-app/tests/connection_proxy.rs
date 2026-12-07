@@ -65,6 +65,7 @@ async fn a_missing_proxy_password_names_its_fix() {
         store: Arc::new(MemoryStore::new()),
         env: Arc::new(|_| None),
         ssh: SshContext::none(),
+        untrusted_file: false,
     };
     let r = spawn_on(&here(), spec);
     let ev = r.events();

@@ -4,7 +4,10 @@ use std::path::Path;
 use std::process::Command;
 
 use serde_json::{Value, json};
-use xtask::packager_config::{Signing, packager_config, write_private};
+use xtask::packager_config::{
+    MACOS_IDENTITY_VAR, NSIS_FRAGMENT, Signing, WINDOWS_SIGN_COMMAND_VAR, packager_config,
+    write_private,
+};
 
 const NOTICES: &str = "/n/THIRD-PARTY-NOTICES.html";
 
@@ -33,7 +36,14 @@ fn base() -> Value {
 }
 
 fn config(m: &Value, target: Option<&str>, signing: &Signing) -> anyhow::Result<Value> {
-    packager_config(m, target, Path::new("/o"), Path::new(NOTICES), signing)
+    packager_config(
+        m,
+        target,
+        Path::new("/o"),
+        Path::new(NOTICES),
+        signing,
+        None,
+    )
 }
 
 fn unsigned(m: &Value, target: Option<&str>) -> Value {
@@ -120,6 +130,11 @@ fn committed_signing_settings_are_refused() {
         committed[section] = json!({ key: "x" });
         let err = config(&metadata(committed), None, &Signing::default()).unwrap_err();
         assert!(err.to_string().contains(key), "{err}");
+        let source = match section {
+            "macos" => MACOS_IDENTITY_VAR,
+            _ => WINDOWS_SIGN_COMMAND_VAR,
+        };
+        assert!(err.to_string().contains(source), "{err}");
     }
 }
 
@@ -254,11 +269,22 @@ fn the_command_writes_a_private_absolute_config() {
         c["resources"]
     );
     assert!(absolute(&c["deb"]["desktopTemplate"]));
+    assert!(absolute(&c["macos"]["infoPlistPath"]));
+    let files = c["deb"]["files"].as_object().unwrap();
+    assert!(
+        !files.is_empty() && files.keys().all(|k| Path::new(k).is_absolute()),
+        "{files:?}"
+    );
     assert!(absolute(&c["binariesDir"]) && absolute(&c["outDir"]));
     assert_eq!(
         c["resources"].as_array().unwrap().last().unwrap(),
         notices.to_str().unwrap()
     );
+    let fragment = std::fs::read_to_string(
+        xtask::workspace_root().join(xtask::packager_config::NSIS_FRAGMENT),
+    )
+    .unwrap();
+    assert_eq!(c["nsis"]["preinstallSection"], fragment.as_str());
 }
 
 #[test]
@@ -304,4 +330,67 @@ fn a_signing_value_never_drops_silently_on_a_non_table_section() {
         let err = config(&metadata(committed), None, &signing).unwrap_err();
         assert!(err.to_string().contains(section), "{err}");
     }
+}
+
+#[test]
+fn the_info_plist_resolves_against_the_manifest_directory() {
+    let mut p = base();
+    p["macos"]["infoPlistPath"] = json!("packaging/macos-document-types.plist");
+    let c = unsigned(&metadata(p), None);
+    assert_eq!(
+        c["macos"]["infoPlistPath"],
+        "/r/crates/dbento-app/packaging/macos-document-types.plist"
+    );
+    assert_eq!(c["macos"]["minimumSystemVersion"], "11.0");
+}
+
+#[test]
+fn the_nsis_fragment_becomes_the_preinstall_section() {
+    let fragment = "Section \"A\"\nSectionEnd\n";
+    let c = packager_config(
+        &metadata(base()),
+        None,
+        Path::new("/o"),
+        Path::new(NOTICES),
+        &Signing::default(),
+        Some(fragment),
+    )
+    .unwrap();
+    assert_eq!(c["nsis"]["preinstallSection"], fragment);
+}
+
+#[test]
+fn without_a_fragment_no_nsis_section_appears() {
+    assert!(unsigned(&metadata(base()), None).get("nsis").is_none());
+}
+
+#[test]
+fn a_committed_preinstall_section_is_refused() {
+    for key in [
+        "preinstallSection",
+        "preinstall-section",
+        "preinstall_section",
+    ] {
+        let mut committed = base();
+        committed["nsis"] = json!({ key: "Section X\nSectionEnd" });
+        let err = config(&metadata(committed), None, &Signing::default()).unwrap_err();
+        assert!(err.to_string().contains(key), "{err}");
+        assert!(err.to_string().contains(NSIS_FRAGMENT), "{err}");
+    }
+}
+
+#[test]
+fn deb_files_resolve_their_sources_against_the_manifest_directory() {
+    let mut p = base();
+    p["deb"]["files"] = json!({
+        "packaging/dbento-mime.xml": "/usr/share/mime/packages/dbento.xml",
+        "/abs/x": "/usr/share/x"
+    });
+    assert_eq!(
+        unsigned(&metadata(p), None)["deb"]["files"],
+        json!({
+            "/r/crates/dbento-app/packaging/dbento-mime.xml": "/usr/share/mime/packages/dbento.xml",
+            "/abs/x": "/usr/share/x"
+        })
+    );
 }

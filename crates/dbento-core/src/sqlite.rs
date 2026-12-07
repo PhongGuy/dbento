@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
+use rusqlite::config::DbConfig;
 use rusqlite::fallible_iterator::FallibleIterator as _;
 use rusqlite::limits::Limit;
 use rusqlite::types::{Value, ValueRef};
@@ -160,6 +161,7 @@ impl Driver for SqliteDriver {
             conn,
             read_only,
             timeout,
+            untrusted_file,
             ..
         } = params;
         let path = conn.sqlite_path().ok_or_else(|| ConnectError::Open {
@@ -173,7 +175,7 @@ impl Driver for SqliteDriver {
         let (opened_tx, opened_rx) = oneshot::channel();
         std::thread::Builder::new()
             .name("dbento-sqlite".into())
-            .spawn(move || match open(&path, read_only) {
+            .spawn(move || match open(&path, read_only, untrusted_file) {
                 Ok(conn) => {
                     let cancel = Arc::new(SqliteCancel {
                         generation: AtomicU64::new(0),
@@ -533,7 +535,9 @@ impl SqliteDriver {
 
 /// Opens an existing file only; SQLite would otherwise create an empty database.
 /// A read-only session also refuses ATTACH, so no second database can be opened writable.
-fn open(path: &Path, read_only: bool) -> Result<Connection, ConnectError> {
+/// An untrusted file also distrusts its schema: its views and triggers cannot call functions with
+/// side effects and the schema cannot be rewritten, whether or not the session may write.
+fn open(path: &Path, read_only: bool, untrusted_file: bool) -> Result<Connection, ConnectError> {
     if !path.exists() {
         return Err(ConnectError::NotFound {
             path: path.to_owned(),
@@ -549,6 +553,12 @@ fn open(path: &Path, read_only: bool) -> Result<Connection, ConnectError> {
         message: e.to_string(),
     };
     let conn = Connection::open_with_flags(path, flags).map_err(open_error)?;
+    if untrusted_file {
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
+            .map_err(open_error)?;
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
+            .map_err(open_error)?;
+    }
     if read_only {
         conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)
             .map_err(open_error)?;

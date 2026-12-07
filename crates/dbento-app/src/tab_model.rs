@@ -2809,6 +2809,7 @@ impl TabModel {
         let work = tokio_bridge::spawn(cx, async move {
             let found = runner::resolve(&spec).await?;
             let mut options = catalog_options(found.conn.statement_timeout());
+            options.untrusted_file = spec.untrusted_file;
             options.key_passphrase = found.key_passphrase;
             options.proxy_secret = found.proxy_secret;
             spec.ssh.apply_shared(&mut options, found.ssh_secrets);
@@ -3046,6 +3047,7 @@ impl TabModel {
         let work = tokio_bridge::spawn(cx, async move {
             let found = runner::resolve(&spec).await.map_err(Err)?;
             let mut options = dbento_core::SessionOptions::default();
+            options.untrusted_file = spec.untrusted_file;
             options.key_passphrase = found.key_passphrase;
             options.proxy_secret = found.proxy_secret;
             spec.ssh.apply_shared(&mut options, found.ssh_secrets);

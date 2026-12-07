@@ -162,6 +162,7 @@ pub fn spec(fx: &Fx, conn: &str) -> RunnerSpec {
         store: Arc::new(dbento_core::MemoryStore::new()),
         env: Arc::new(|_| None),
         ssh: dbento_app::ssh::SshContext::none(),
+        untrusted_file: false,
     }
 }
 pub const MANY: &str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 5000) SELECT x FROM r";
@@ -475,6 +476,7 @@ pub async fn pg_spec(extra: &str) -> (dbento_testkit::PgDb, tempfile::TempDir, R
         store: Arc::new(dbento_core::MemoryStore::new()),
         env: Arc::new(move |v| (v == dbento_testkit::SECRET_VAR).then(|| password.clone())),
         ssh: dbento_app::ssh::SshContext::none(),
+        untrusted_file: false,
     };
     (db, dir, spec)
 }
@@ -495,6 +497,7 @@ pub fn my_spec(db: &dbento_testkit::MyDb, extra: &str) -> (tempfile::TempDir, Ru
         store: Arc::new(dbento_core::MemoryStore::new()),
         env: Arc::new(move |v| (v == dbento_testkit::MY_SECRET_VAR).then(|| password.clone())),
         ssh: dbento_app::ssh::SshContext::none(),
+        untrusted_file: false,
     };
     (dir, spec)
 }
@@ -515,6 +518,7 @@ pub fn ms_spec(db: &dbento_testkit::MsDb, extra: &str) -> (tempfile::TempDir, Ru
         store: Arc::new(dbento_core::MemoryStore::new()),
         env: Arc::new(move |v| (v == dbento_testkit::MS_SECRET_VAR).then(|| password.clone())),
         ssh: dbento_app::ssh::SshContext::none(),
+        untrusted_file: false,
     };
     (dir, spec)
 }
@@ -541,6 +545,7 @@ pub fn redis_spec(
         store: Arc::new(dbento_core::MemoryStore::new()),
         env: Arc::new(move |v| (v == var).then(|| password.clone()).flatten()),
         ssh: dbento_app::ssh::SshContext::none(),
+        untrusted_file: false,
     };
     (dir, spec)
 }
@@ -941,6 +946,7 @@ pub fn s3_spec(s3: &dbento_testkit::S3Moto, extra: &str) -> (tempfile::TempDir, 
             (v == dbento_testkit::S3_SECRET_VAR).then(|| dbento_testkit::S3_SECRET.to_owned())
         }),
         ssh: dbento_app::ssh::SshContext::none(),
+        untrusted_file: false,
     };
     (dir, spec)
 }

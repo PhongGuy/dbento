@@ -44,6 +44,7 @@ mod mongo_completion;
 pub mod nav;
 pub mod object_view;
 pub mod objects;
+pub mod os_open;
 pub mod palette;
 mod parks;
 pub mod password_follow;

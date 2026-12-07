@@ -57,9 +57,21 @@ fn nothing_secret_or_derived_is_committed() {
         );
     }
     assert!(
-        c.get("macos").is_none() && c.get("windows").is_none(),
+        c.get("windows").is_none(),
         "signing comes from the environment"
     );
+    assert_eq!(
+        c["macos"],
+        json!({ "infoPlistPath": "packaging/macos-document-types.plist" }),
+        "macOS commits only its document types; signing comes from the environment"
+    );
+}
+
+#[test]
+fn the_document_types_fragment_is_committed() {
+    let (c, dir) = section();
+    let path = dir.join(c["macos"]["infoPlistPath"].as_str().unwrap());
+    assert!(path.is_file(), "{}", path.display());
 }
 
 #[test]
@@ -113,7 +125,7 @@ fn the_desktop_template_names_the_window_class() {
     for want in [
         "[Desktop Entry]",
         "Exec={{exec}} %f",
-        "MimeType=application/vnd.sqlite3;application/x-sqlite3;application/sql;",
+        "MimeType=application/vnd.sqlite3;application/x-sqlite3;application/sql;application/x-duckdb;",
         "Icon={{icon}}",
         "Name={{name}}",
         "StartupWMClass=dbento-app",
@@ -144,4 +156,14 @@ fn resources_ship_every_licence_text() {
         names,
         ["Inter-OFL.txt", "JetBrainsMono-OFL.txt", "Lucide-ISC.txt"]
     );
+}
+
+#[test]
+fn the_deb_ships_the_mime_package() {
+    let (c, dir) = section();
+    assert_eq!(
+        c["deb"]["files"],
+        json!({ "packaging/dbento-mime.xml": "/usr/share/mime/packages/dbento.xml" })
+    );
+    assert!(dir.join("packaging/dbento-mime.xml").is_file());
 }

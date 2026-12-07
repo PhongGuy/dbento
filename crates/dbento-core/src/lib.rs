@@ -11,8 +11,8 @@ pub use value::{CellRef, ColumnInfo, ColumnSource, DocumentRef, ResultBatch};
 
 mod file_open;
 pub use file_open::{
-    FileKind, FileOpenError, file_session_dir, file_workspace, holds_database, probe_writable,
-    sniff,
+    ASSOCIATED_EXTENSIONS, AssociatedExtension, FileKind, FileOpenError, file_session_dir,
+    file_workspace, holds_database, probe_writable, sniff,
 };
 
 mod folder;

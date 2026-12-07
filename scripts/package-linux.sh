@@ -184,7 +184,7 @@ deb_layout_missing() {
   for f in usr/bin/dbento usr/bin/dbento-app usr/share/applications/dbento-app.desktop \
     usr/share/icons/hicolor/256x256/apps/dbento-app.png usr/lib/dbento-app/Inter-OFL.txt \
     usr/lib/dbento-app/JetBrainsMono-OFL.txt usr/lib/dbento-app/Lucide-ISC.txt \
-    usr/lib/dbento-app/THIRD-PARTY-NOTICES.html; do
+    usr/lib/dbento-app/THIRD-PARTY-NOTICES.html usr/share/mime/packages/dbento.xml; do
     [[ -f $data/$f ]] || echo "$f"
   done
 }
