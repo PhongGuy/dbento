@@ -597,11 +597,12 @@ mod last_lines_tests {
     }
 }
 
-// The Windows branch of the runner: exit codes, the deadline and the stdout cap, through cmd.
+// The Windows branch of the runner: exit codes, the deadline, the stdout cap, and stopping the whole tree.
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::{Call, Env, Finished, OutsideError, run};
     use std::ffi::{OsStr, OsString};
+    use std::path::Path;
     use std::time::{Duration, Instant};
 
     fn cmd(body: &str, limit: Duration) -> Result<Finished, OutsideError> {
@@ -649,6 +650,150 @@ mod windows_tests {
             start.elapsed() < Duration::from_secs(20),
             "{:?}",
             start.elapsed()
+        );
+    }
+
+    /// Run a Windows PowerShell script in `cwd` under `limit`, optionally cancelled.
+    fn ps_with_cancel(
+        script: &str,
+        cwd: &Path,
+        limit: Duration,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<Finished, OutsideError> {
+        let args = [
+            OsString::from("-NoProfile"),
+            OsString::from("-NonInteractive"),
+            OsString::from("-Command"),
+            OsString::from(script),
+        ];
+        run(Call {
+            program: OsStr::new("powershell"),
+            args: &args,
+            cwd,
+            deadline: Instant::now() + limit,
+            env: Env::default(),
+            stdout_cap: 1024,
+            stderr_tail_lines: 5,
+            cancel,
+        })
+    }
+
+    fn ps(script: &str, cwd: &Path, limit: Duration) -> Result<Finished, OutsideError> {
+        ps_with_cancel(script, cwd, limit, None)
+    }
+
+    // ASSUMED (Windows runtime, provable only in CI): -NoNewWindow (CreateProcess with handle
+    // inheritance) passes the program's stdout pipe to the helper; -WindowStyle Hidden
+    // (ShellExecuteEx) passes none; both helpers start inside the program's job.
+    // A helper the program starts and leaves running: a hidden, silent PowerShell sleep. With
+    // -NoNewWindow it shares the program's console and inherits its stdout; without it, it
+    // gets its own (hidden) console and holds none of the program's pipes.
+    const HELPER: &str =
+        "Start-Process powershell -ArgumentList '-NoProfile','-Command','Start-Sleep 60' -PassThru";
+    const WRITE_PID: &str = "Set-Content -Encoding ascii -Path pid -Value $p.Id";
+
+    /// The PID the script wrote to `pid` in `dir`.
+    #[expect(
+        clippy::unwrap_used,
+        reason = "a test helper, outside the lint's allowance for test functions"
+    )]
+    fn pid_in(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("pid"))
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    /// Whether `pid` is gone within 3 s, asking tasklist.
+    #[expect(
+        clippy::unwrap_used,
+        reason = "a test helper, outside the lint's allowance for test functions"
+    )]
+    fn gone_within_3s(pid: &str) -> bool {
+        let until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < until {
+            let out = std::process::Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            let listed = String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""));
+            if !listed {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    #[test]
+    fn a_timeout_kills_the_grandchild() {
+        let d = tempfile::tempdir().unwrap();
+        let script = format!("$p = {HELPER} -WindowStyle Hidden; {WRITE_PID}; Start-Sleep 60");
+        let r = ps(&script, d.path(), Duration::from_secs(10));
+        assert!(matches!(r, Err(OutsideError::TimedOut)), "{r:?}");
+        let pid = pid_in(d.path());
+        assert!(
+            gone_within_3s(&pid),
+            "the grandchild {pid} outlived the stop"
+        );
+    }
+
+    #[test]
+    fn a_cancel_kills_the_grandchild() {
+        let d = tempfile::tempdir().unwrap();
+        let pid_file = d.path().join("pid");
+        let cancel = move || pid_file.exists();
+        let script = format!("$p = {HELPER} -WindowStyle Hidden; {WRITE_PID}; Start-Sleep 60");
+        let r = ps_with_cancel(&script, d.path(), Duration::from_secs(30), Some(&cancel));
+        assert!(matches!(r, Err(OutsideError::Cancelled)), "{r:?}");
+        let pid = pid_in(d.path());
+        assert!(!pid.is_empty(), "cancel fired before the pid was written");
+        assert!(
+            gone_within_3s(&pid),
+            "the grandchild {pid} outlived the cancel"
+        );
+    }
+
+    #[test]
+    fn a_pipe_held_by_a_grandchild_times_out_and_the_grandchild_dies() {
+        let d = tempfile::tempdir().unwrap();
+        let start = Instant::now();
+        let script = format!("$p = {HELPER} -NoNewWindow; {WRITE_PID}; 'out'");
+        let r = ps(&script, d.path(), Duration::from_secs(10));
+        assert!(
+            matches!(r, Err(OutsideError::TimedOut)),
+            "a pipe held past the limit: {r:?}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            start.elapsed()
+        );
+        let pid = pid_in(d.path());
+        assert!(
+            gone_within_3s(&pid),
+            "the grandchild {pid} still holds the pipe"
+        );
+    }
+
+    #[test]
+    fn a_clean_exit_returns_promptly_and_ends_the_leftover_helper() {
+        let d = tempfile::tempdir().unwrap();
+        let start = Instant::now();
+        let script = format!("$p = {HELPER} -WindowStyle Hidden; {WRITE_PID}; 'done'; exit 4");
+        let out = ps(&script, d.path(), Duration::from_secs(30)).unwrap();
+        assert_eq!(out.status.code(), Some(4), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "done");
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            start.elapsed()
+        );
+        let pid = pid_in(d.path());
+        assert!(
+            gone_within_3s(&pid),
+            "the helper {pid} outlived the finished call"
         );
     }
 }
