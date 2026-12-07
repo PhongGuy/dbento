@@ -262,6 +262,19 @@ pub fn ssh_password_env_var(connection: &str) -> String {
     )
 }
 
+/// The environment fallback for a jump host's password: `DBENTO_SSH_JUMP_PASSWORD_<HOP>`,
+/// `<HOP>` being the hop alias upper-cased, every character outside `[A-Z0-9]` written `_`.
+pub fn jump_password_env_var(alias: &str) -> String {
+    // An alias may be a hostname or an IPv6 literal, so every punctuation mark is mapped, not
+    // only `-`; the `JUMP_` infix keeps these apart from any connection's SSH password variable.
+    let hop: String = alias
+        .to_ascii_uppercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    format!("DBENTO_SSH_JUMP_PASSWORD_{hop}")
+}
+
 /// The environment fallback for an SSH `identity_file` passphrase:
 /// `DBENTO_SSH_KEY_PASSPHRASE_<NAME>`, uppercased, `-` as `_`.
 pub fn ssh_key_passphrase_env_var(connection: &str) -> String {

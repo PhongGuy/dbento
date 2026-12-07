@@ -1,8 +1,8 @@
 //! The SSH password and key passphrase: pinned keychain slots, env fallbacks and resolution.
 use dbento_core::{
     ConnectionConfig, MemoryEnvTargets, MemoryStore, ResolvedSsh, Secret, SecretError, SecretKey,
-    SecretStore, SessionOptions, SshHome, SshSecrets, Workspace, resolve_ssh, resolve_ssh_secrets,
-    ssh_key_passphrase_env_var, ssh_password_env_var,
+    SecretStore, SessionOptions, SshHome, SshSecrets, Workspace, jump_password_env_var,
+    resolve_ssh, resolve_ssh_secrets, ssh_key_passphrase_env_var, ssh_password_env_var,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -528,4 +528,33 @@ fn the_proxy_password_rides_the_ssh_secrets_unprinted() {
     let shown = format!("{s:?}");
     assert!(!shown.contains("pp-Secret-9"), "{shown}");
     assert!(shown.contains("proxy_password"), "{shown}");
+}
+
+#[test]
+fn jump_password_variable_names_map_the_alias() {
+    assert_eq!(
+        jump_password_env_var("bastion"),
+        "DBENTO_SSH_JUMP_PASSWORD_BASTION"
+    );
+    assert_eq!(
+        jump_password_env_var("jump-1.example.com"),
+        "DBENTO_SSH_JUMP_PASSWORD_JUMP_1_EXAMPLE_COM"
+    );
+    assert_eq!(
+        jump_password_env_var("fe80::1"),
+        "DBENTO_SSH_JUMP_PASSWORD_FE80__1"
+    );
+    assert_eq!(
+        jump_password_env_var("Bastion_2"),
+        "DBENTO_SSH_JUMP_PASSWORD_BASTION_2"
+    );
+    assert_eq!(
+        jump_password_env_var("bastion-1"),
+        jump_password_env_var("bastion.1"),
+        "punctuation maps one to one, so these share a variable"
+    );
+    assert!(
+        !jump_password_env_var("x").starts_with(&ssh_password_env_var("")),
+        "no connection name can produce a hop variable"
+    );
 }

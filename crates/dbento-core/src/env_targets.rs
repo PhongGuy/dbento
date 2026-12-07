@@ -8,7 +8,7 @@ use crate::secrets::{
     HintAudience, Secret, SecretError, database_env_var, proxy_password_env_var,
     ssh_password_env_var,
 };
-use crate::ssh::{ResolvedSsh, replace_file};
+use crate::ssh::{ResolvedSsh, SshHop, replace_file};
 use crate::workspace::ConnectionConfig;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -82,6 +82,16 @@ impl EnvTarget {
         EnvTarget {
             tagged: format!("ssh:{login}"),
             readable: format!("ssh {login}"),
+        }
+    }
+
+    /// The jump host a hop password logs in to: tagged like an SSH server, so a pin follows
+    /// the login, and named as a jump in messages.
+    pub fn jump(hop: &SshHop) -> EnvTarget {
+        let login = hop.login();
+        EnvTarget {
+            tagged: format!("ssh:{login}"),
+            readable: format!("ssh jump {login}"),
         }
     }
 
