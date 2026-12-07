@@ -88,6 +88,9 @@ impl ToolError {
                 "the connection's database file does not exist".to_owned(),
             ),
             ConnectError::SshHostKeyUnknown { .. } => ToolError::new("ssh_host_key", e.to_string()),
+            // The check's text names the hidden column, the path to it and its remedy, never a
+            // secret; it needs no keychain hint, since the login itself is what is wrong.
+            ConnectError::AiAccess { error } => ToolError::new("ai_access", error.to_string()),
             ConnectError::SshHostKeyChanged {
                 host,
                 port,
