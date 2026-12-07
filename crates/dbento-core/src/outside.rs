@@ -783,7 +783,7 @@ mod windows_tests {
     fn a_cancel_kills_the_grandchild() {
         let d = tempfile::tempdir().unwrap();
         let pid_file = d.path().join("pid");
-        let cancel = move || pid_file.exists();
+        let cancel = move || std::fs::metadata(&pid_file).is_ok_and(|m| m.len() > 0);
         let script = format!("$p = {HELPER} -WindowStyle Hidden; {WRITE_PID}; Start-Sleep 60");
         let r = ps_with_cancel(&script, d.path(), Duration::from_secs(30), Some(&cancel));
         assert!(matches!(r, Err(OutsideError::Cancelled)), "{r:?}");
