@@ -169,6 +169,7 @@ mod objects;
 mod open;
 mod open_file;
 mod original_value;
+mod os_open_guard;
 mod outside_files;
 mod overlays;
 mod palette;

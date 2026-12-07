@@ -619,6 +619,10 @@ pub struct Shell {
     // second one stacks on it; `close_confirmed` records Close on the window close question.
     asking: Option<Question>,
     questions: u64,
+    // The file the operating system asked to open, waiting on the question whose serial is
+    // `os_open_question`; a later request while that question is up replaces the path.
+    os_open_pending: Option<PathBuf>,
+    os_open_question: Option<u64>,
     close_confirmed: bool,
     // Tabs are being reopened from the saved session, which is saved once at the end.
     restoring: bool,
@@ -850,6 +854,8 @@ impl Shell {
             team: None,
             asking: None,
             questions: 0,
+            os_open_pending: None,
+            os_open_question: None,
             close_confirmed: false,
             restoring: false,
             next_query: 1,
@@ -3223,11 +3229,25 @@ impl Shell {
             Some(_) => "Switching workspaces",
             None => "Closing the workspace",
         };
+        self.guard_discard(verb, window, cx, move |shell, window, cx| {
+            shell.enter(target, window, cx);
+        });
+    }
+
+    // Runs `then` at once when no draft, staged edit or running statement is at risk, else
+    // behind the keep-or-discard question that names `verb` as what drops them.
+    fn guard_discard(
+        &mut self,
+        verb: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
         let lost = self.flush_drafts(cx);
         let staged = self.staged_total(cx);
         let running = running_titles(self.tabs.iter(), cx);
         if staged == 0 && lost == 0 && running.is_empty() {
-            return self.enter(target, window, cx);
+            return then(self, window, cx);
         }
         let (title, mut parts) = match staged {
             0 => ("Close the open tabs?".to_owned(), Vec::new()),
@@ -3235,14 +3255,55 @@ impl Shell {
         };
         parts.extend((lost > 0).then(|| lost_detail(lost)));
         parts.extend(running_detail(verb, &running));
-        self.ask_once(
-            title,
-            parts.join(" "),
-            "Keep",
-            window,
-            cx,
-            move |shell, window, cx| shell.enter(target, window, cx),
-        );
+        self.ask_once(title, parts.join(" "), "Keep", window, cx, then);
+    }
+
+    /// Opens `path`, handed over by the operating system, without dropping work silently:
+    /// a file that cannot open is refused before anything closes, the file already open only
+    /// stays, and anything else goes behind the keep-or-discard question a workspace switch
+    /// asks. A request while its own question is up replaces the target.
+    pub fn open_requested(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        // With a workspace open a bad file is refused in a dialog; the welcome view instead
+        // goes the `open_file` way, which shows its own error.
+        let canonical = match resolve_file(&path) {
+            Ok((canonical, _)) => canonical,
+            Err(e) if self.workspace.is_some() => {
+                return show_error("Cannot open file", e, window, cx);
+            }
+            Err(_) => path,
+        };
+        let open = self.file.as_ref().map(|f| &f.path);
+        if open.is_some_and(|p| std::fs::canonicalize(p).is_ok_and(|real| real == canonical)) {
+            return;
+        }
+        // Only the question this method asked takes a newer path; any other question on
+        // screen keeps the user's attention and the request is dropped.
+        if let Some(q) = &self.asking {
+            if Some(q.serial) == self.os_open_question {
+                self.os_open_pending = Some(canonical);
+            } else {
+                eprintln!(
+                    "dbento: skipped opening {}: another question is open",
+                    canonical.display()
+                );
+            }
+            return;
+        }
+        // No question is up, so whatever an earlier one left behind (its Keep) is stale.
+        self.os_open_question = None;
+        self.os_open_pending = Some(canonical);
+        self.guard_discard("Opening a file", window, cx, |shell, window, cx| {
+            shell.os_open_question = None;
+            if let Some(p) = shell.os_open_pending.take() {
+                shell.open_file(p, window, cx);
+            }
+        });
+        if self.os_open_pending.is_some() {
+            self.os_open_question = self.asking.as_ref().map(|q| q.serial);
+        }
     }
 
     fn enter(&mut self, target: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
