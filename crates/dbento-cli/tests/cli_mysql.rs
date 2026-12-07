@@ -100,6 +100,10 @@ async fn the_first_ctrl_c_stops_a_mysql_statement_on_the_server() {
     for (label, db) in my_matrix().await {
         let ws = workspace(&db, &[]);
         let mut child = Command::new(assert_cmd::cargo::cargo_bin("dbento"))
+            .env(
+                "DBENTO_STATE_DIR",
+                dbento_testkit::fresh_state_dir(std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))),
+            )
             .current_dir(ws.path())
             .env(MY_SECRET_VAR, db.password())
             .env_remove("DBENTO_TEST_ASSUME_TTY")

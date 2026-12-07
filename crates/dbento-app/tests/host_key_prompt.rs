@@ -19,6 +19,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// `tun`'s database password variable, as [`pw_var`] names it.
 const PW_VAR: &str = "DBENTO_SECRET_TEST_TUN_PW";
 /// A throwaway Ed25519 public key that is not the fixture's.
 const OTHER_KEY: &str =
@@ -45,13 +46,20 @@ fn the_question_shows_the_fingerprint_and_declines_by_default() {
     );
 }
 
+/// The variable `name`'s database password comes from. Each connection has its own, since an
+/// environment secret is only sent to the first target it went to.
+fn pw_var(name: &str) -> String {
+    format!("DBENTO_SECRET_TEST_{}_PW", name.to_uppercase())
+}
+
 /// Postgres `name` through the fixture's SSH server, reading `db_host` as the bastion sees it.
 pub(crate) fn tunnelled(f: &SshNet, name: &str, db_host: &str) -> String {
     format!(
-        "[connections.{name}]\nengine = \"postgres\"\nhost = \"{db_host}\"\nport = {}\ndatabase = \"{}\"\nuser = \"{}\"\ntls = \"off\"\nsecret = {{ env = \"{PW_VAR}\" }}\n[connections.{name}.ssh]\nhost = \"127.0.0.1\"\nport = {}\nuser = \"{SSH_USER}\"\nauth = \"password\"\n",
+        "[connections.{name}]\nengine = \"postgres\"\nhost = \"{db_host}\"\nport = {}\ndatabase = \"{}\"\nuser = \"{}\"\ntls = \"off\"\nsecret = {{ env = \"{}\" }}\n[connections.{name}.ssh]\nhost = \"127.0.0.1\"\nport = {}\nuser = \"{SSH_USER}\"\nauth = \"password\"\n",
         f.db_port(),
         f.pg().database(),
         f.pg().user(),
+        pw_var(name),
         f.ssh_port(),
     )
 }
@@ -72,7 +80,7 @@ pub(crate) fn runtime(cx: &mut TestAppContext) -> tokio::runtime::Handle {
     cx.update(|cx| dbento_app::tokio_bridge::handle(cx))
 }
 
-/// The app on `body` with the database password and each connection's SSH password (`x`, which
+/// The app on `body` with each connection's database and SSH passwords (SSH `x`, which
 /// the server refuses, for `bad`) in the environment; a non-empty `seed` is written as Dbento's
 /// known_hosts first.
 pub(crate) fn run(cx: &mut TestAppContext, f: &SshNet, body: &str, seed: &str) -> Run {
@@ -87,9 +95,11 @@ pub(crate) fn run(cx: &mut TestAppContext, f: &SshNet, body: &str, seed: &str) -
         std::fs::create_dir_all(known_hosts.parent().unwrap()).unwrap();
         std::fs::write(&known_hosts, seed).unwrap();
     }
-    let ssh = SSH_PASSWORD.to_owned();
+    let (ssh, db_pw) = (SSH_PASSWORD.to_owned(), f.pg().password().to_owned());
     let vars: Vec<(String, String)> = vec![
-        (PW_VAR.to_owned(), f.pg().password().to_owned()),
+        (pw_var("tun"), db_pw.clone()),
+        (pw_var("far"), db_pw.clone()),
+        (pw_var("bad"), db_pw),
         (ssh_password_env_var("tun"), ssh.clone()),
         (ssh_password_env_var("far"), ssh),
         (ssh_password_env_var("bad"), "x".to_owned()),

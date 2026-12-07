@@ -64,3 +64,13 @@ fn the_state_dir_moves_settings_and_keymap_too() {
     assert_eq!(p.settings, dir.path().join("settings.json"));
     assert_eq!(p.keymap, dir.path().join("keymap.json"));
 }
+
+#[test]
+fn the_env_secret_record_sits_beside_the_known_hosts() {
+    let p = StatePaths::in_dir(Path::new("/x"));
+    assert_eq!(p.env_secret_targets, Path::new("/x/env_secret_targets"));
+    if let Some(p) = StatePaths::platform() {
+        assert!(p.env_secret_targets.ends_with("dbento/env_secret_targets"));
+        assert_eq!(p.env_secret_targets.parent(), p.ssh_known_hosts.parent());
+    }
+}

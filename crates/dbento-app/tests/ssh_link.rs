@@ -179,7 +179,7 @@ fn without_a_home_a_tunnelled_connect_is_refused() {
     let w = ws();
     let conn = w.connection("tun").unwrap();
     let e = ssh_secrets(&w, &conn, &SshContext::none(), &Untouchable, &|_| None).unwrap_err();
-    assert_eq!(e, NO_HOME, "the refusal");
+    assert_eq!(e.message, NO_HOME, "the refusal");
 }
 
 #[test]
@@ -1098,5 +1098,35 @@ fn only_apply_shared_hands_core_the_contexts_link_pool() {
     assert!(
         !links.same(&SshContext::none().links),
         "another context has its own pool"
+    );
+}
+
+#[test]
+fn an_env_ssh_password_sent_elsewhere_is_refused_with_the_form_fix() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = ws();
+    let conn = w.connection("tun").unwrap();
+    let mut c = ctx(dir.path());
+    let seen = dbento_core::MemoryEnvTargets::new();
+    dbento_core::EnvTargets::add(
+        &seen,
+        "DBENTO_SSH_PASSWORD_TUN",
+        &dbento_core::TargetDigest::of("elsewhere"),
+    )
+    .unwrap();
+    c.env_targets = Arc::new(seen);
+    let env = |v: &str| (v == ssh_password_env_var("tun")).then(|| "ssh-Secret-9".to_owned());
+    let e = ssh_secrets(&w, &conn, &c, &MemoryStore::new(), &env).unwrap_err();
+    assert!(
+        e.message
+            .contains("refusing to send DBENTO_SSH_PASSWORD_TUN"),
+        "{}",
+        e.message
+    );
+    assert!(!e.message.contains("ssh-Secret-9"), "{}", e.message);
+    let fix = e.fix.expect("a fix");
+    assert!(
+        fix.contains("connection form") && fix.contains("dbento secret pin tun"),
+        "{fix}"
     );
 }

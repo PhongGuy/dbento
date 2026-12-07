@@ -1,6 +1,9 @@
 //! A connection's link state, as the explorer and the status bar show it.
 
-use dbento_core::{ConnectError, ConnectionConfig, SecretError, proxy_password_env_var};
+use dbento_core::{
+    ConnectError, ConnectionConfig, HintAudience, SecretError, SecretSource, env_target_fix,
+    proxy_password_env_var,
+};
 
 /// Whether `conn` shows as read-only, given what its session reported once connected: the
 /// config's rule alone before a session, and a session can raise it, as a VIEWER login does.
@@ -112,4 +115,16 @@ impl ConnectFailure {
     pub fn new(message: String, fix: Option<String>) -> Self {
         ConnectFailure { message, fix }
     }
+}
+
+/// A failed secret lookup for `conn`: an EnvTargetChanged carries env_target_fix's app wording
+/// (Keychain wording when the variable is the one `secret = { env }` names), anything else fix_hint's.
+pub fn secret_failure(e: &SecretError, conn: &ConnectionConfig) -> ConnectFailure {
+    let fix = if let SecretError::EnvTargetChanged { variable, .. } = e {
+        let named_by_file = matches!(conn.secret_source(), SecretSource::Env(v) if v == variable);
+        env_target_fix(e, HintAudience::App, named_by_file)
+    } else {
+        fix_hint(ConnectCause::Secret(e))
+    };
+    ConnectFailure::new(e.to_string(), fix)
 }

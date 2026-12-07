@@ -6,6 +6,7 @@
 #![allow(clippy::expect_used)]
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -246,6 +247,17 @@ pub async fn matrix() -> Vec<(String, PgDb)> {
         out.push((label, pg_db_at(&url).await));
     }
     out
+}
+
+/// A new empty folder under `base` for a spawned binary's DBENTO_STATE_DIR, kept after the
+/// call so the child can use it; pass the test's CARGO_TARGET_TMPDIR so `cargo clean` removes it.
+pub fn fresh_state_dir(base: &Path) -> PathBuf {
+    std::fs::create_dir_all(base).expect("create the state folder base");
+    tempfile::Builder::new()
+        .prefix("state-")
+        .tempdir_in(base)
+        .expect("create a state folder")
+        .keep()
 }
 
 /// Chinook's Postgres script after its `\c chinook;` line: tables and rows, no database commands.

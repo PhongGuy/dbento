@@ -1,7 +1,7 @@
 //! The SSH password and key passphrase: pinned keychain slots, env fallbacks and resolution.
 use dbento_core::{
-    ConnectionConfig, MemoryStore, ResolvedSsh, Secret, SecretError, SecretKey, SecretStore,
-    SessionOptions, SshHome, SshSecrets, Workspace, resolve_ssh, resolve_ssh_secrets,
+    ConnectionConfig, MemoryEnvTargets, MemoryStore, ResolvedSsh, Secret, SecretError, SecretKey,
+    SecretStore, SessionOptions, SshHome, SshSecrets, Workspace, resolve_ssh, resolve_ssh_secrets,
     ssh_key_passphrase_env_var, ssh_password_env_var,
 };
 use std::collections::HashSet;
@@ -142,6 +142,7 @@ fn a_connection_without_ssh_resolves_nothing_and_asks_no_store() {
         &tun,
         &Untouchable,
         &no_env,
+        &MemoryEnvTargets::new(),
     )
     .unwrap();
     assert!(found.password.is_none() && found.key_passphrase.is_none());
@@ -163,7 +164,7 @@ fn each_slot_reads_the_keychain_first_then_its_variable() {
         ("DBENTO_SSH_PASSWORD_TUN", "env-pw"),
         ("DBENTO_SSH_KEY_PASSPHRASE_TUN", "env-pp"),
     ]);
-    let found = resolve_ssh_secrets(&ws, conn, &r, &store, &env).unwrap();
+    let found = resolve_ssh_secrets(&ws, conn, &r, &store, &env, &MemoryEnvTargets::new()).unwrap();
     assert_eq!(found.password.unwrap().expose(), "kc-pw");
     assert_eq!(found.key_passphrase.unwrap().expose(), "env-pp");
 }
@@ -181,7 +182,15 @@ fn a_repointed_host_misses_the_pinned_password() {
         .unwrap();
     let after = ws_with("evil.example");
     let moved = after.declared("tun").unwrap();
-    let found = resolve_ssh_secrets(&after, moved, &resolved(moved), &store, &no_env).unwrap();
+    let found = resolve_ssh_secrets(
+        &after,
+        moved,
+        &resolved(moved),
+        &store,
+        &no_env,
+        &MemoryEnvTargets::new(),
+    )
+    .unwrap();
     assert!(
         found.password.is_none(),
         "the old host's password must not follow the new host"
@@ -192,8 +201,15 @@ fn a_repointed_host_misses_the_pinned_password() {
 fn an_absent_slot_is_not_an_error() {
     let ws = ws();
     let conn = ws.declared("tun").unwrap();
-    let found =
-        resolve_ssh_secrets(&ws, conn, &resolved(conn), &MemoryStore::new(), &no_env).unwrap();
+    let found = resolve_ssh_secrets(
+        &ws,
+        conn,
+        &resolved(conn),
+        &MemoryStore::new(),
+        &no_env,
+        &MemoryEnvTargets::new(),
+    )
+    .unwrap();
     assert!(found.password.is_none() && found.key_passphrase.is_none());
 }
 
@@ -206,13 +222,14 @@ fn an_unavailable_keychain_falls_through_and_a_failing_one_is_an_error() {
     let locked = Answering(SecretError::Unavailable {
         message: "locked".into(),
     });
-    let found = resolve_ssh_secrets(&ws, conn, &r, &locked, &env).unwrap();
+    let found =
+        resolve_ssh_secrets(&ws, conn, &r, &locked, &env, &MemoryEnvTargets::new()).unwrap();
     assert_eq!(found.password.unwrap().expose(), "env-pw");
     let broken = Answering(SecretError::Failed {
         message: "boom".into(),
     });
     assert!(matches!(
-        resolve_ssh_secrets(&ws, conn, &r, &broken, &env),
+        resolve_ssh_secrets(&ws, conn, &r, &broken, &env, &MemoryEnvTargets::new()),
         Err(SecretError::Failed { .. })
     ));
 }
@@ -241,7 +258,8 @@ fn a_derived_child_reads_its_parents_ssh_slots() {
         SecretKey::ssh_password_for(&ws, parent, &r.login()),
         "a child's accounts are its parent's"
     );
-    let found = resolve_ssh_secrets(&ws, &child, &r, &store, &no_env).unwrap();
+    let found =
+        resolve_ssh_secrets(&ws, &child, &r, &store, &no_env, &MemoryEnvTargets::new()).unwrap();
     assert_eq!(found.password.unwrap().expose(), "p");
     assert_eq!(found.key_passphrase.unwrap().expose(), "pp");
 }
@@ -270,6 +288,7 @@ fn ssh_secrets_for_reads_the_env_and_asks_nothing_when_the_table_does_not_resolv
         &env,
         &MemoryStore::new(),
         &lookup,
+        &MemoryEnvTargets::new(),
     )
     .unwrap();
     assert_eq!(found.password.unwrap().expose(), "pw");
@@ -284,6 +303,7 @@ fn ssh_secrets_for_reads_the_env_and_asks_nothing_when_the_table_does_not_resolv
         &env,
         &Untouchable,
         &|_| panic!("nothing may be read"),
+        &MemoryEnvTargets::new(),
     )
     .unwrap();
     assert!(none.password.is_none() && none.key_passphrase.is_none());
@@ -301,7 +321,15 @@ fn the_password_goes_only_to_the_login_it_was_read_for() {
             &Secret::new("kc-pw"),
         )
         .unwrap();
-    let found = resolve_ssh_secrets(&ws, conn, &pinned, &store, &no_env).unwrap();
+    let found = resolve_ssh_secrets(
+        &ws,
+        conn,
+        &pinned,
+        &store,
+        &no_env,
+        &MemoryEnvTargets::new(),
+    )
+    .unwrap();
     assert_eq!(
         found.password_for(&pinned).map(Secret::expose),
         Some("kc-pw"),
@@ -387,7 +415,8 @@ fn each_jump_hosts_secrets_are_read_by_its_own_login() {
             &Secret::new("t-pw"),
         )
         .unwrap();
-    let found = resolve_ssh_secrets(&ws, conn, &r, &store, &no_env).unwrap();
+    let found =
+        resolve_ssh_secrets(&ws, conn, &r, &store, &no_env, &MemoryEnvTargets::new()).unwrap();
     assert_eq!(
         shown(found.hop_secrets("ops@bastion:22")),
         (Some("b-pw"), None)
@@ -422,7 +451,15 @@ fn a_connection_without_jumps_reads_no_jump_entry() {
         inner: MemoryStore::new(),
         asked: Mutex::new(Vec::new()),
     };
-    resolve_ssh_secrets(&ws, conn, &resolved(conn), &store, &no_env).unwrap();
+    resolve_ssh_secrets(
+        &ws,
+        conn,
+        &resolved(conn),
+        &store,
+        &no_env,
+        &MemoryEnvTargets::new(),
+    )
+    .unwrap();
     assert_eq!(
         store.asked.lock().unwrap().len(),
         2,
@@ -442,7 +479,8 @@ fn hop_passwords_never_come_from_the_environment_and_a_failing_keychain_is_an_er
     let unavailable = Answering(SecretError::Unavailable {
         message: "locked".into(),
     });
-    let found = resolve_ssh_secrets(&ws, conn, &r, &unavailable, &env).unwrap();
+    let found =
+        resolve_ssh_secrets(&ws, conn, &r, &unavailable, &env, &MemoryEnvTargets::new()).unwrap();
     assert_eq!(found.password.as_ref().map(Secret::expose), Some("env-pw"));
     assert_eq!(
         found.key_passphrase.as_ref().map(Secret::expose),
@@ -459,7 +497,7 @@ fn hop_passwords_never_come_from_the_environment_and_a_failing_keychain_is_an_er
     let failing = Answering(SecretError::Failed {
         message: "broken".into(),
     });
-    assert!(resolve_ssh_secrets(&ws, conn, &r, &failing, &env).is_err());
+    assert!(resolve_ssh_secrets(&ws, conn, &r, &failing, &env, &MemoryEnvTargets::new()).is_err());
 }
 
 #[test]

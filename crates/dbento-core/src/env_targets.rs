@@ -1,0 +1,350 @@
+//! Which target each environment secret has been sent to on this machine. A value read from
+//! `DBENTO_SECRET_*`, `DBENTO_SSH_PASSWORD_*` or `DBENTO_PROXY_PASSWORD_*` goes only to a target
+//! it went to before: the first use records the target, any other is refused until pinned.
+//! The record keeps variable names and target digests, never values or host names.
+
+use crate::paths::StatePaths;
+use crate::secrets::{
+    HintAudience, Secret, SecretError, database_env_var, proxy_password_env_var,
+    ssh_password_env_var,
+};
+use crate::ssh::{ResolvedSsh, replace_file};
+use crate::workspace::ConnectionConfig;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+/// The record file's first line; a rewrite always starts with it.
+const HEADER: &str =
+    "# Dbento: which target each environment secret was sent to. No values are kept.";
+
+/// A fixed-length digest of a tagged target, the only form of a target the record keeps.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TargetDigest(String);
+
+impl TargetDigest {
+    /// First 16 bytes of SHA-256 over `tagged`, hex-encoded.
+    pub fn of(tagged: &str) -> TargetDigest {
+        TargetDigest(hex::encode(&Sha256::digest(tagged.as_bytes())[..16]))
+    }
+
+    /// The 32 lowercase hex characters.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// A digest read back from the record, or `None` when the text is not 32 lowercase hex.
+    fn parse(text: &str) -> Option<TargetDigest> {
+        let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+        (text.len() == 32 && text.bytes().all(hex)).then(|| TargetDigest(text.to_owned()))
+    }
+}
+
+/// Where an environment secret is about to be sent: the tagged pin that is digested, and a
+/// readable form for messages.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvTarget {
+    tagged: String,
+    readable: String,
+}
+
+impl EnvTarget {
+    /// The database server `conn`'s password goes to, named with the route it travels.
+    pub fn database(conn: &ConnectionConfig) -> EnvTarget {
+        let mut readable = format!("{} {}", conn.engine_label(), conn.display_target());
+        if let Some(ssh) = conn.ssh() {
+            readable.push_str(&format!(" via {}", ssh.host()));
+            if let Some(port) = ssh.port() {
+                readable.push_str(&format!(":{port}"));
+            }
+        } else if let Some(proxy) = conn.proxy() {
+            readable.push_str(&format!(
+                " through {}://{}:{}",
+                proxy.kind.name(),
+                bracketed(&proxy.host),
+                proxy.port
+            ));
+        }
+        EnvTarget {
+            tagged: format!("db:{}", conn.secret_pin().as_str()),
+            readable,
+        }
+    }
+
+    /// The SSH server an SSH password logs in to.
+    pub fn ssh(resolved: &ResolvedSsh) -> EnvTarget {
+        let login = resolved.login();
+        EnvTarget {
+            tagged: format!("ssh:{login}"),
+            readable: format!("ssh {login}"),
+        }
+    }
+
+    /// The proxy a proxy password logs in to; `None` without a proxy user.
+    pub fn proxy(conn: &ConnectionConfig) -> Option<EnvTarget> {
+        let login = conn.proxy()?.login()?;
+        Some(EnvTarget {
+            tagged: format!("proxy:{login}"),
+            readable: format!("proxy {login}"),
+        })
+    }
+
+    /// The digest the record keeps for this target.
+    pub fn digest(&self) -> TargetDigest {
+        TargetDigest::of(&self.tagged)
+    }
+
+    /// The target as messages name it.
+    pub fn readable(&self) -> &str {
+        &self.readable
+    }
+}
+
+/// An IPv6 literal in brackets, so the port that follows stays readable.
+fn bracketed(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    }
+}
+
+/// The per-machine record of which targets each environment variable's value was sent to.
+pub trait EnvTargets: Send + Sync {
+    /// The digests `variable`'s value was sent to; empty when it has no record.
+    fn trusted(&self, variable: &str) -> Result<Vec<TargetDigest>, SecretError>;
+    /// Adds `digest` to `variable`'s set; adding a present one changes nothing.
+    fn add(&self, variable: &str, digest: &TargetDigest) -> Result<(), SecretError>;
+}
+
+type Entries = BTreeMap<String, BTreeSet<TargetDigest>>;
+
+/// The record as a file of `<VARIABLE> <digest>` lines under Dbento's state folder.
+#[derive(Debug, Clone)]
+pub struct FileEnvTargets {
+    path: Option<PathBuf>,
+}
+
+impl FileEnvTargets {
+    /// `None` means no state location: reads find nothing, writes fail with EnvTargetsUnwritable.
+    pub fn new(path: Option<PathBuf>) -> FileEnvTargets {
+        FileEnvTargets { path }
+    }
+
+    /// The record at `paths.env_secret_targets`, or one with no location without state paths.
+    pub fn from_state(paths: Option<&StatePaths>) -> FileEnvTargets {
+        FileEnvTargets::new(paths.map(|p| p.env_secret_targets.clone()))
+    }
+
+    /// Every entry in the file. An absent file, or one under a regular file, is an empty
+    /// record; comments, blank and malformed lines are skipped, which only removes trust.
+    fn read(&self) -> Result<Entries, SecretError> {
+        let mut entries = Entries::new();
+        let Some(path) = &self.path else {
+            return Ok(entries);
+        };
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                return Ok(entries);
+            }
+            Err(e) => {
+                return Err(SecretError::EnvTargetsUnreadable {
+                    path: path.clone(),
+                    message: e.to_string(),
+                });
+            }
+        };
+        for line in text.lines().map(str::trim) {
+            if line.starts_with('#') {
+                continue;
+            }
+            let mut words = line.split_whitespace();
+            if let (Some(variable), Some(digest), None) = (words.next(), words.next(), words.next())
+                && let Some(digest) = TargetDigest::parse(digest)
+            {
+                entries
+                    .entry(variable.to_owned())
+                    .or_default()
+                    .insert(digest);
+            }
+        }
+        Ok(entries)
+    }
+}
+
+impl EnvTargets for FileEnvTargets {
+    fn trusted(&self, variable: &str) -> Result<Vec<TargetDigest>, SecretError> {
+        Ok(self
+            .read()?
+            .remove(variable)
+            .map(|set| set.into_iter().collect())
+            .unwrap_or_default())
+    }
+
+    fn add(&self, variable: &str, digest: &TargetDigest) -> Result<(), SecretError> {
+        let unwritable = |message: String| SecretError::EnvTargetsUnwritable {
+            variable: variable.to_owned(),
+            message,
+        };
+        let Some(path) = &self.path else {
+            return Err(unwritable(
+                "no folder for Dbento's state was found".to_owned(),
+            ));
+        };
+        // Read, merge and rewrite the whole file, so a write never keeps a malformed line.
+        let mut entries = self.read()?;
+        if !entries
+            .entry(variable.to_owned())
+            .or_default()
+            .insert(digest.clone())
+        {
+            return Ok(());
+        }
+        let mut text = format!("{HEADER}\n");
+        for (name, digests) in &entries {
+            for d in digests {
+                text.push_str(&format!("{name} {}\n", d.as_str()));
+            }
+        }
+        replace_file(path, &text).map_err(|e| unwritable(e.to_string()))
+    }
+}
+
+/// The record in process memory, for tests and callers that must not touch the machine's.
+#[derive(Debug, Default)]
+pub struct MemoryEnvTargets {
+    entries: Mutex<Entries>,
+}
+
+impl MemoryEnvTargets {
+    /// An empty record.
+    pub fn new() -> MemoryEnvTargets {
+        MemoryEnvTargets::default()
+    }
+
+    fn entries(&self) -> std::sync::MutexGuard<'_, Entries> {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl EnvTargets for MemoryEnvTargets {
+    fn trusted(&self, variable: &str) -> Result<Vec<TargetDigest>, SecretError> {
+        Ok(self
+            .entries()
+            .get(variable)
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default())
+    }
+
+    fn add(&self, variable: &str, digest: &TargetDigest) -> Result<(), SecretError> {
+        self.entries()
+            .entry(variable.to_owned())
+            .or_default()
+            .insert(digest.clone());
+        Ok(())
+    }
+}
+
+/// `value` back only when `variable` may go to `target`: no value touches nothing, no record
+/// records `target` first, a known target passes, anything else is EnvTargetChanged.
+/// `connection` and `owner` in the error are `conn.name()` and `conn.secret_owner()`.
+pub(crate) fn admit_env_value(
+    targets: &dyn EnvTargets,
+    variable: &str,
+    conn: &ConnectionConfig,
+    target: &EnvTarget,
+    value: Option<String>,
+) -> Result<Option<Secret>, SecretError> {
+    // Wrapped first, so a refused value is wiped when it drops.
+    let Some(secret) = value.map(Secret::new) else {
+        return Ok(None);
+    };
+    let digest = target.digest();
+    let trusted = targets.trusted(variable)?;
+    if trusted.is_empty() {
+        targets.add(variable, &digest)?;
+    } else if !trusted.contains(&digest) {
+        return Err(SecretError::EnvTargetChanged {
+            variable: variable.to_owned(),
+            connection: conn.name().to_owned(),
+            owner: conn.secret_owner().to_owned(),
+            target: target.readable().to_owned(),
+        });
+    }
+    Ok(Some(secret))
+}
+
+/// Adds `target` to `variable`'s set: only for an explicit user action.
+pub fn pin_env_target(
+    targets: &dyn EnvTargets,
+    variable: &str,
+    target: &EnvTarget,
+) -> Result<(), SecretError> {
+    targets.add(variable, &target.digest())
+}
+
+/// One pinned variable a connection would read, and the target its value would go to.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvUse {
+    /// The variable's name, never its value.
+    pub variable: String,
+    /// Where the value would be sent.
+    pub target: EnvTarget,
+}
+
+/// The pinned variables `conn` would read that `env` sets, database then SSH then proxy. The
+/// SSH password counts only when `resolved` is given.
+pub fn pinned_env_uses(
+    conn: &ConnectionConfig,
+    resolved: Option<&ResolvedSsh>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Vec<EnvUse> {
+    // The same variable and target each resolver would hand to `admit_env_value`.
+    let owner = conn.secret_owner();
+    let ssh = resolved
+        .filter(|_| conn.ssh().is_some())
+        .map(|r| (ssh_password_env_var(owner), EnvTarget::ssh(r)));
+    let proxy = EnvTarget::proxy(conn).map(|t| (proxy_password_env_var(owner), t));
+    let database = database_env_var(conn).map(|v| (v, EnvTarget::database(conn)));
+    [database, ssh, proxy]
+        .into_iter()
+        .flatten()
+        .filter(|(variable, _)| env(variable).is_some())
+        .map(|(variable, target)| EnvUse { variable, target })
+        .collect()
+}
+
+/// How to fix an EnvTargetChanged for `audience`, naming its `owner`; None for any other error.
+/// `named_by_file` is true when the variable is the one `secret = { env }` names, which never
+/// reads the keychain.
+pub fn env_target_fix(
+    e: &SecretError,
+    audience: HintAudience,
+    named_by_file: bool,
+) -> Option<String> {
+    // A derived child reads its owner's variable, so the pin always goes through the owner.
+    let SecretError::EnvTargetChanged { owner, .. } = e else {
+        return None;
+    };
+    let pin = format!("`dbento secret pin {owner}`");
+    Some(match (audience, named_by_file) {
+        (HintAudience::Cli, _) => {
+            format!("If you made this change, run {pin} (add --yes without a terminal).")
+        }
+        (HintAudience::App, false) => format!(
+            "Enter the password in the connection form (it is then tied to this server) or run {pin}."
+        ),
+        (HintAudience::App, true) => {
+            format!("Switch the password source to Keychain and enter it, or run {pin}.")
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests;

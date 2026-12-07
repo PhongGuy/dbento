@@ -2,6 +2,10 @@ use std::process::Command;
 
 fn run(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_dbento-bench"))
+        .env(
+            "DBENTO_STATE_DIR",
+            dbento_testkit::fresh_state_dir(std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))),
+        )
         .args(args)
         .env_remove("DBENTO_PG_17_STRESS_URL")
         .env_remove("DBENTO_STRESS_SQLITE")

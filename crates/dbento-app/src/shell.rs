@@ -76,7 +76,7 @@ use crate::keymap::{
     chip_keys, keys_for,
 };
 use crate::launch::Target;
-use crate::link::LinkState;
+use crate::link::{ConnectFailure, LinkState, secret_failure};
 use crate::nav::{Hop, NavHistory};
 use crate::palette::{self, Mode, PaletteCommand, PaletteEvent, PaletteInit, TableRef};
 use crate::password_follow::{
@@ -5685,11 +5685,12 @@ impl Shell {
             } else {
                 let (plan, name) = (Arc::clone(&plan), name.clone());
                 let (store, env, renamed) = (Arc::clone(&store), Arc::clone(&env), renamed.clone());
+                let targets = Arc::clone(&ssh.env_targets);
                 tokio::task::spawn_blocking(move || {
                     let ws = plan.workspace();
                     let conn = ws.connection(&name).ok_or_else(|| missing(&name))?;
-                    let found =
-                        proxy_secret_for(ws, &conn, &*store, &*env).map_err(|e| e.to_string())?;
+                    let found = proxy_secret_for(ws, &conn, &*store, &*env, &*targets)
+                        .map_err(|e| failure_line(secret_failure(&e, &conn)))?;
                     let login = conn.proxy().and_then(|p| p.login());
                     match (found, renamed, login) {
                         (None, Some(old), Some(login)) => {
@@ -5710,11 +5711,12 @@ impl Shell {
                 None => {
                     let (plan, name) = (Arc::clone(&plan), name.clone());
                     let (store, env) = (Arc::clone(&store), Arc::clone(&env));
+                    let targets = Arc::clone(&ssh.env_targets);
                     tokio::task::spawn_blocking(move || {
                         let ws = plan.workspace();
                         let conn = ws.connection(&name).ok_or_else(|| missing(&name))?;
-                        let found =
-                            resolve_secret(ws, &conn, &*store, &*env).map_err(|e| e.to_string())?;
+                        let found = resolve_secret(ws, &conn, &*store, &*env, &*targets)
+                            .map_err(|e| failure_line(secret_failure(&e, &conn)))?;
                         // Only a keychain connection reads the old name's secret.
                         match (found, renamed) {
                             (None, Some(old)) if keychain_backed(&conn) => store
@@ -5733,7 +5735,7 @@ impl Shell {
                 tokio::task::spawn_blocking(move || {
                     let ws = plan.workspace();
                     let conn = ws.connection(&name).ok_or_else(|| missing(&name))?;
-                    crate::ssh::ssh_secrets(ws, &conn, &ssh, &*store, &*env)
+                    crate::ssh::ssh_secrets(ws, &conn, &ssh, &*store, &*env).map_err(failure_line)
                 })
                 .await
                 .map_err(|e| e.to_string())??
@@ -8248,6 +8250,14 @@ fn edit_error_text(e: &EditError) -> String {
         return "Use letters, digits, - and _ only.".to_owned();
     }
     e.to_string()
+}
+
+/// `failure` as one line for the connection test: the message, then its fix when known.
+fn failure_line(failure: ConnectFailure) -> String {
+    match failure.fix {
+        Some(fix) => format!("{} {fix}", failure.message),
+        None => failure.message,
+    }
 }
 
 // A planned edit always holds its connection; this only guards the lookup.
