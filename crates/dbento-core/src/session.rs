@@ -1183,6 +1183,17 @@ impl Session {
         if let SessionInner::Postgres(d) = &mut self.inner {
             return crate::ai_access::postgres(d, ai).await;
         }
+        if let SessionInner::Sqlite(d) = &mut self.inner {
+            let hidden = ai.hidden().to_vec();
+            return d
+                .introspect(move |c| crate::ai_access::sqlite::check(c, &hidden))
+                .await
+                .unwrap_or_else(|e| {
+                    Err(AiAccessError::CheckFailed {
+                        message: e.to_string(),
+                    })
+                });
+        }
         Err(AiAccessError::CheckFailed {
             message: format!(
                 "hidden columns are not supported on {}",

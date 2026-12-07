@@ -6,6 +6,8 @@ use crate::introspect::IntrospectError;
 use crate::postgres::{PgDriver, cell};
 use crate::workspace::AiConfig;
 
+pub(crate) mod sqlite;
+
 /// Checks that the session's login cannot read any `ai.hidden` column that applies to its
 /// database.
 pub async fn verify_ai_access(session: &mut Session, ai: &AiConfig) -> Result<(), AiAccessError> {
