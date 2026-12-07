@@ -332,6 +332,9 @@ pub struct RunnerSpec {
     pub store: Arc<dyn SecretStore>,
     pub env: EnvLookup,
     pub ssh: crate::ssh::SshContext,
+    /// The connection is a database file opened from outside any workspace; its sessions
+    /// set `SessionOptions::untrusted_file`.
+    pub untrusted_file: bool,
 }
 
 /// The runner's session, shared with [`guarded`] so a panic can still close it.
@@ -791,6 +794,7 @@ async fn open_or_fix(
         hint,
     } = resolve_or_fix(spec).await?;
     let mut options = options(&conn);
+    options.untrusted_file = spec.untrusted_file;
     options.key_passphrase = key_passphrase;
     options.proxy_secret = proxy_secret;
     spec.ssh.apply_shared(&mut options, ssh_secrets);

@@ -1865,6 +1865,7 @@ impl Shell {
             store: Arc::clone(&self.services.store),
             env: Arc::clone(&self.services.env),
             ssh: self.services.ssh.clone(),
+            untrusted_file: self.file.is_some(),
         };
         let log = self.history_log.clone();
         let model = cx.new(|_| {
@@ -2286,6 +2287,7 @@ impl Shell {
             store: Arc::clone(&self.services.store),
             env: Arc::clone(&self.services.env),
             ssh: self.services.ssh.clone(),
+            untrusted_file: self.file.is_some(),
         };
         // A set folder stands in for the platform ones, which are then never read.
         let (downloads, home) = match &self.download_folder {
@@ -3693,7 +3695,8 @@ impl Shell {
         let ws = Arc::new(ws);
         let opened = Arc::clone(&ws);
         let services = self.services.clone();
-        let sidebar = cx.new(|cx| Sidebar::new(Arc::clone(&ws), services, window, cx));
+        let untrusted = self.file.is_some();
+        let sidebar = cx.new(|cx| Sidebar::new(Arc::clone(&ws), services, untrusted, window, cx));
         self._sidebar_events = Some(cx.subscribe_in(
             &sidebar,
             window,

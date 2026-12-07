@@ -506,6 +506,7 @@ async fn an_ssh_failure_leaves_out_the_database_secret_hint() {
         store: services.store,
         env: services.env,
         ssh: services.ssh,
+        untrusted_file: false,
     };
     let r = spawn_on(&crate::support::here(), spec);
     let ev = r.events();

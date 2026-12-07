@@ -161,6 +161,7 @@ async fn a_duckdb_idle_stop_and_cancel_leave_the_next_run_whole() {
         store: std::sync::Arc::new(dbento_core::MemoryStore::new()),
         env: std::sync::Arc::new(|_| None),
         ssh: dbento_app::ssh::SshContext::none(),
+        untrusted_file: false,
     };
     stop_and_cancel_when_idle_then_run(spec, "SELECT count(*) FROM range(50000000)").await;
 }

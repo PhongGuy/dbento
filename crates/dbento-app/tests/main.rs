@@ -106,6 +106,7 @@ mod fetch_next;
 mod fetch_next_model;
 mod fetch_next_view;
 mod fetch_on_scroll;
+mod file_hardening;
 mod file_launch;
 mod file_mode;
 mod file_state;

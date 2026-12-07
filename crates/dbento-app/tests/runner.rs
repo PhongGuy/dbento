@@ -333,6 +333,7 @@ async fn postgres_streams_and_cancels_pg_sleep_within_a_second() {
         store: Arc::new(MemoryStore::new()),
         env: Arc::new(move |v| (v == dbento_testkit::SECRET_VAR).then(|| password.clone())),
         ssh: dbento_app::ssh::SshContext::none(),
+        untrusted_file: false,
     };
     let r = spawn_on(&here(), spec);
     let ev = r.events();
@@ -1044,6 +1045,7 @@ fn refusing_spec(toml: &str, connection: &str, variable: &'static str) -> Runner
         store: Arc::new(MemoryStore::new()),
         env: Arc::new(move |v| (v == variable).then(|| "env-Secret-3".to_owned())),
         ssh,
+        untrusted_file: false,
     }
 }
 

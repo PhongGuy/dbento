@@ -267,6 +267,7 @@ pub(crate) fn tunnelled_spec(f: &SshNet, dir: &Path, files: &Path) -> RunnerSpec
             _ => None,
         }),
         ssh: services.ssh,
+        untrusted_file: false,
     }
 }
 
