@@ -265,14 +265,24 @@ pub fn ssh_password_env_var(connection: &str) -> String {
 /// The environment fallback for a jump host's password: `DBENTO_SSH_JUMP_PASSWORD_<HOP>`,
 /// `<HOP>` being the hop alias upper-cased, every character outside `[A-Z0-9]` written `_`.
 pub fn jump_password_env_var(alias: &str) -> String {
+    format!("DBENTO_SSH_JUMP_PASSWORD_{}", hop_suffix(alias))
+}
+
+/// The environment fallback for a jump host's key passphrase:
+/// `DBENTO_SSH_JUMP_KEY_PASSPHRASE_<HOP>`, `<HOP>` mapped as for [`jump_password_env_var`].
+pub fn jump_key_passphrase_env_var(alias: &str) -> String {
+    format!("DBENTO_SSH_JUMP_KEY_PASSPHRASE_{}", hop_suffix(alias))
+}
+
+/// A hop alias as a variable suffix: upper-cased, every character outside `[A-Z0-9]` as `_`.
+fn hop_suffix(alias: &str) -> String {
     // An alias may be a hostname or an IPv6 literal, so every punctuation mark is mapped, not
-    // only `-`; the `JUMP_` infix keeps these apart from any connection's SSH password variable.
-    let hop: String = alias
+    // only `-`; the `JUMP_` infix keeps these apart from any connection's SSH variables.
+    alias
         .to_ascii_uppercase()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    format!("DBENTO_SSH_JUMP_PASSWORD_{hop}")
+        .collect()
 }
 
 /// The environment fallback for an SSH `identity_file` passphrase:
@@ -579,7 +589,8 @@ impl SshSecrets {
 /// The password's entry is pinned to `resolved.login()`, so a repointed host misses it, and
 /// its env value goes only to a server `targets` has seen it sent to. Each jump host's
 /// password comes from the keychain under its own login, then `DBENTO_SSH_JUMP_PASSWORD_<HOP>`
-/// pinned to that login; its passphrase is keychain only. A connection without `ssh` resolves
+/// pinned to that login; its passphrase from the keychain, then its own unpinned
+/// `DBENTO_SSH_JUMP_KEY_PASSPHRASE_<HOP>`. A connection without `ssh` resolves
 /// to nothing without touching the store. Only an absent or `Unavailable` keychain falls
 /// through to the environment; a failing one is an error.
 pub fn resolve_ssh_secrets(
@@ -622,12 +633,7 @@ pub fn resolve_ssh_secrets(
         proxy_password: None,
     };
     // A jump host's password falls back to its own alias variable, pinned to the login it is
-    // dialled as; its passphrase is keychain only, and the target's variables never reach a hop.
-    let hop_slot = |key: SecretKey| match store.get(&key) {
-        Ok(found) => Ok(found),
-        Err(SecretError::Unavailable { .. }) => Ok(None),
-        Err(e) => Err(e),
-    };
+    // dialled as; its passphrase to its own unpinned variable. The target's never reach a hop.
     for hop in &resolved.jumps {
         let hop_login = hop.login();
         let password = slot(
@@ -635,7 +641,11 @@ pub fn resolve_ssh_secrets(
             jump_password_env_var(&hop.alias),
             Some(&EnvTarget::jump(hop)),
         )?;
-        let passphrase = hop_slot(SecretKey::ssh_jump_key_passphrase_for(ws, conn, &hop_login))?;
+        let passphrase = slot(
+            SecretKey::ssh_jump_key_passphrase_for(ws, conn, &hop_login),
+            jump_key_passphrase_env_var(&hop.alias),
+            None,
+        )?;
         secrets = secrets.with_hop(&hop_login, password, passphrase);
     }
     Ok(secrets)

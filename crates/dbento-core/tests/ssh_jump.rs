@@ -384,6 +384,28 @@ async fn the_shared_passphrase_opens_a_hop_key_and_a_wrong_one_points_at_the_hop
 }
 
 #[tokio::test]
+async fn a_hops_passphrase_variable_opens_its_key_past_a_wrong_shared_one() {
+    let c = chain(TARGET, "").await;
+    c.trust(&[c.bastion_line(), c.inner_line()]);
+    let r = c.resolved(vec![
+        c.hop(SSH_KEY_USER, vec![c.net.client_key("ed25519_enc")]),
+    ]);
+    let store = MemoryStore::new();
+    let target_key = SecretKey::ssh_password_for(&c.ws, c.conn(), &r.login());
+    store.set(&target_key, &Secret::new(SSH_PASSWORD)).unwrap();
+    // The connection's own passphrase is wrong; only the hop's variable can unlock its key.
+    let env = |name: &str| match name {
+        "DBENTO_SSH_KEY_PASSPHRASE_PG" => Some("wrong".to_owned()),
+        "DBENTO_SSH_JUMP_KEY_PASSPHRASE_BASTION" => Some(SSH_KEY_PASSPHRASE.to_owned()),
+        _ => None,
+    };
+    let s =
+        resolve_ssh_secrets(&c.ws, c.conn(), &r, &store, &env, &MemoryEnvTargets::new()).unwrap();
+    let link = c.open(&r, &s).await.unwrap();
+    answers(&c, &link, "the hop's variable opened its key").await;
+}
+
+#[tokio::test]
 async fn a_hop_ignores_the_connections_auth_and_identity_file() {
     // The target pins key auth with a key the server rejects; the hop must not inherit either.
     let stranger = "host = \"{INNER}\"\nport = 22\nuser = \"keyed\"\nauth = \"key\"\nidentity_file = \"{STRANGER}\"\n";
