@@ -73,7 +73,7 @@ impl EnvTarget {
         }
         EnvTarget {
             tagged: format!("db:{}", conn.secret_pin().as_str()),
-            readable,
+            readable: shown(&readable),
         }
     }
 
@@ -82,7 +82,7 @@ impl EnvTarget {
         let login = resolved.login();
         EnvTarget {
             tagged: format!("ssh:{login}"),
-            readable: format!("ssh {login}"),
+            readable: shown(&format!("ssh {login}")),
         }
     }
 
@@ -92,7 +92,7 @@ impl EnvTarget {
         let login = hop.login();
         EnvTarget {
             tagged: format!("ssh:{login}"),
-            readable: format!("ssh jump {login}"),
+            readable: shown(&format!("ssh jump {login}")),
         }
     }
 
@@ -101,7 +101,7 @@ impl EnvTarget {
         let login = conn.proxy()?.login()?;
         Some(EnvTarget {
             tagged: format!("proxy:{login}"),
-            readable: format!("proxy {login}"),
+            readable: shown(&format!("proxy {login}")),
         })
     }
 
@@ -114,6 +114,20 @@ impl EnvTarget {
     pub fn readable(&self) -> &str {
         &self.readable
     }
+}
+
+/// `text` with every hidden character as `\u{hex}`, so a spoofed host cannot pass for another in
+/// a message or a dialog. Backslashes stay single, keeping Windows file paths readable.
+fn shown(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if crate::is_hidden_char(c) {
+                format!("\\u{{{:x}}}", u32::from(c))
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 /// An IPv6 literal in brackets, so the port that follows stays readable.
