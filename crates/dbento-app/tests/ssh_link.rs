@@ -511,7 +511,7 @@ async fn an_ssh_failure_leaves_out_the_database_secret_hint() {
     let ev = r.events();
     r.send(Command::Connect);
     match crate::support::next_event(&ev).await {
-        Event::ConnectFailed { message, fix } => {
+        Event::ConnectFailed { message, fix, .. } => {
             assert!(
                 message.contains("127.0.0.1:9"),
                 "the SSH address: {message}"
@@ -1129,4 +1129,57 @@ fn an_env_ssh_password_sent_elsewhere_is_refused_with_the_form_fix() {
         fix.contains("connection form") && fix.contains("dbento secret pin tun"),
         "{fix}"
     );
+}
+
+/// A context over a temp home whose record already sent the SSH password of `tun` elsewhere.
+fn refusing_ctx(dir: &Path) -> SshContext {
+    let seen = dbento_core::MemoryEnvTargets::new();
+    let digest = dbento_core::TargetDigest::of("elsewhere");
+    dbento_core::EnvTargets::add(&seen, &ssh_password_env_var("tun"), &digest).unwrap();
+    SshContext {
+        env_targets: Arc::new(seen),
+        ..ctx(dir)
+    }
+}
+
+fn ssh_env(v: &str) -> Option<String> {
+    (v == ssh_password_env_var("tun")).then(|| "x".to_owned())
+}
+
+#[test]
+fn a_refused_ssh_password_under_test_keeps_cores_fix_and_offers_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = ws();
+    let conn = w.connection("tun").unwrap();
+    let ctx = refusing_ctx(dir.path());
+    let Err(f) = ssh_secrets(&w, &conn, &ctx, &MemoryStore::new(), &ssh_env) else {
+        panic!("not refused")
+    };
+    assert!(f.message.contains("refusing to send"), "{}", f.message);
+    let fix = f.fix.expect("core's fix");
+    assert!(!fix.starts_with(dbento_app::ssh::RETARGET_HINT), "{fix}");
+    assert!(f.retarget.is_empty(), "{:?}", f.retarget);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_ssh_password_in_a_tab_offers_its_new_target() {
+    let (dir, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(dir.path().join("dbento.toml"), TUN).unwrap();
+    let spec = RunnerSpec {
+        workspace: Arc::new(Workspace::open(dir.path()).unwrap()),
+        connection: "tun".into(),
+        store: Arc::new(MemoryStore::new()),
+        env: Arc::new(ssh_env),
+        ssh: refusing_ctx(files.path()),
+    };
+    let r = spawn_on(&crate::support::here(), spec);
+    let ev = r.events();
+    r.send(Command::Connect);
+    let Event::ConnectFailed { fix, retarget, .. } = crate::support::next_event(&ev).await else {
+        panic!("not refused")
+    };
+    let fix = fix.expect("a fix");
+    assert!(fix.starts_with(dbento_app::ssh::RETARGET_HINT), "{fix}");
+    assert_eq!(retarget.len(), 1, "{retarget:?}");
+    assert_eq!(retarget[0].variable, ssh_password_env_var("tun"));
 }

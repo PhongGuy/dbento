@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use dbento_core::{
-    ConnectionConfig, Engine, ExplainError, ExplainMode, ObjectKey, QueryLanguage,
+    ConnectionConfig, Engine, EnvUse, ExplainError, ExplainMode, ObjectKey, QueryLanguage,
     ReadOnlyEnforcement, RelationRef, Unguarded, Workspace, display_key, explain_request,
     explainable_list, read_only_residual,
 };
@@ -50,7 +50,9 @@ use crate::nav::NavHistory;
 use crate::object_view::{ObjectView, PreviewMode};
 use crate::objects::s3_url;
 use crate::pick_row::{ConnectionPick, pick_row, pickable_connections};
-use crate::results_pane::{EditConnection, OpenTable, ResultsPane, RetryConnect, skip_notice};
+use crate::results_pane::{
+    EditConnection, OpenTable, ResultsPane, RetargetEnv, RetryConnect, skip_notice,
+};
 use crate::run_target::run_range;
 use crate::sidebar::{Sidebar, color_name, tag_color};
 use crate::status_bar::run_elapsed;
@@ -559,6 +561,8 @@ pub enum QueryTabEvent {
     Retry,
     /// The connect error asked to edit the tab's connection.
     EditConnection,
+    /// The connect error asked to allow these refused environment secrets their new targets.
+    Retarget(Vec<EnvUse>),
     /// The disk banner asked to take the file's text.
     DiskReload,
     /// The disk banner asked to keep the tab's text.
@@ -643,7 +647,7 @@ pub struct QueryTab {
     _browse: Subscription,
     _open_table: Subscription,
     _catalog: Option<Subscription>,
-    _connect_error: [Subscription; 2],
+    _connect_error: [Subscription; 3],
 }
 
 // What one Format SQL or comment toggle replaced: the text and selection before it, and the
@@ -752,6 +756,9 @@ impl QueryTab {
             }),
             cx.subscribe(&results, |_, _, _: &EditConnection, cx| {
                 cx.emit(QueryTabEvent::EditConnection)
+            }),
+            cx.subscribe(&results, |_, _, e: &RetargetEnv, cx| {
+                cx.emit(QueryTabEvent::Retarget(e.0.clone()))
             }),
         ];
         let workspace = Arc::clone(&model.read(cx).spec().workspace);

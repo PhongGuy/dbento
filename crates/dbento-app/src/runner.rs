@@ -12,12 +12,12 @@ use dbento_core::message::{
     GroupInfo, MessageError, MessagePage, MessageRead, Position, SourceRef,
 };
 use dbento_core::{
-    CancelHandle, ColumnInfo, ConnectError, ConnectionConfig, EditTarget, Engine, ExecuteError,
-    ExplainMode, ExplainOutput, ExplainRequest, ForeignKey, HintAudience, KeyBrowseError, KeyRead,
-    KeyValuePage, Limits, ObjectKey, ObjectRead, OnTruncate, Outcome, ReadOnlyEnforcement,
-    RelationRef, ResultBatch, ResultStream, Secret, SecretError, SecretStore, Session,
-    SessionOptions, SshSecrets, TruncatedBy, Unguarded, ValueCursor, Workspace, Writes, connect,
-    proxy_secret_for, resolve_key_passphrase, resolve_secret, secret_hint_for,
+    CancelHandle, ColumnInfo, ConnectError, ConnectionConfig, EditTarget, Engine, EnvUse,
+    ExecuteError, ExplainMode, ExplainOutput, ExplainRequest, ForeignKey, HintAudience,
+    KeyBrowseError, KeyRead, KeyValuePage, Limits, ObjectKey, ObjectRead, OnTruncate, Outcome,
+    ReadOnlyEnforcement, RelationRef, ResultBatch, ResultStream, Secret, SecretError, SecretStore,
+    Session, SessionOptions, SshSecrets, TruncatedBy, Unguarded, ValueCursor, Workspace, Writes,
+    connect, proxy_secret_for, resolve_key_passphrase, resolve_secret, secret_hint_for,
 };
 use futures_util::FutureExt as _;
 use futures_util::future::{Either, select};
@@ -140,6 +140,8 @@ pub enum Event {
         message: String,
         /// How to fix it, when the failure says.
         fix: Option<String>,
+        /// The refused environment secrets the user may allow for their new targets.
+        retarget: Vec<EnvUse>,
     },
     /// Sent as a statement begins executing, before its columns are known: SQLite reports
     /// them only once its first step ends.
@@ -686,8 +688,18 @@ async fn ensure_open(spec: &RunnerSpec, session: &mut Option<Session>, events: &
                 .await;
             *session = Some(s);
         }
-        Err(ConnectFailure { message, fix, .. }) => {
-            let _ = events.send(Event::ConnectFailed { message, fix }).await;
+        Err(ConnectFailure {
+            message,
+            fix,
+            retarget,
+        }) => {
+            let _ = events
+                .send(Event::ConnectFailed {
+                    message,
+                    fix,
+                    retarget,
+                })
+                .await;
         }
     }
 }
@@ -853,12 +865,13 @@ async fn resolve_or_fix(spec: &RunnerSpec) -> Result<Resolved, ConnectFailure> {
         let conn = ws
             .connection(&name)
             .ok_or_else(|| plain(format!("no connection `{name}` in dbento.toml")))?;
-        let secret_failure = |e: SecretError| link::secret_failure(&e, &conn);
+        let secret_failure = |e: SecretError| ssh::failure_for(&e, &ws, &conn, &ssh, &|v| env(v));
         let secret = resolve_secret(&ws, &conn, &*store, &|v| env(v), &*ssh.env_targets)
             .map_err(secret_failure)?;
         let key_passphrase =
             resolve_key_passphrase(&ws, &conn, &*store, &|v| env(v)).map_err(secret_failure)?;
-        let ssh_secrets = ssh::ssh_secrets(&ws, &conn, &ssh, &*store, &|v| env(v))?;
+        let ssh_secrets =
+            ssh::ssh_secrets_or(&ws, &conn, &ssh, &*store, &|v| env(v), &secret_failure)?;
         let proxy_secret = proxy_secret_for(&ws, &conn, &*store, &|v| env(v), &*ssh.env_targets)
             .map_err(secret_failure)?;
         let hint = match secret {

@@ -70,7 +70,7 @@ async fn a_missing_proxy_password_names_its_fix() {
     let ev = r.events();
     r.send(run_cmd(1, "SELECT 1", None));
     let first = next_event(&ev).await;
-    let Event::ConnectFailed { message, fix } = &first else {
+    let Event::ConnectFailed { message, fix, .. } = &first else {
         panic!("{first:?}")
     };
     assert!(message.contains("refused the login"), "{message}");
