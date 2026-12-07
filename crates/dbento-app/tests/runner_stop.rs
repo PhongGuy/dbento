@@ -130,10 +130,12 @@ async fn a_mysql_idle_stop_and_cancel_leave_the_next_run_whole() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sqlite_idle_stop_and_cancel_leave_the_next_run_whole() {
+    // A stale cancel would act in the progress handler, which this run crosses hundreds of
+    // times; kept to a fraction of a second of CPU so a starved runner still ends it in time.
     let fx = fixture("CREATE TABLE t(x);", "");
     stop_and_cancel_when_idle_then_run(
         spec(&fx, "lite"),
-        "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 2000000) \
+        "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 100000) \
          SELECT count(*) FROM r",
     )
     .await;
