@@ -84,6 +84,12 @@ pub(crate) fn run(call: Call<'_>) -> Result<Finished, OutsideError> {
         cmd.env_remove(name);
     }
     cmd.envs(call.env.fixed.iter().copied());
+    // Its own process group lets a stop reach whatever the program started; on Windows it
+    // only must not flash a console window.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -128,11 +134,23 @@ pub(crate) fn run(call: Call<'_>) -> Result<Finished, OutsideError> {
         }
         thread::sleep(Duration::from_millis(5));
     };
+    // A pipe still open past the grace is held by something the program started; stop its
+    // group so that holder does not outlive the call.
+    let pgid = child.id();
+    let held = |e: OutsideError| {
+        if matches!(e, OutsideError::TimedOut) {
+            stop_exited_group(pgid);
+        }
+        e
+    };
     let stdout = match early {
         Some(bytes) => bytes,
-        None => within_cap(collect(&stdout, call.deadline)?, call.stdout_cap)?,
+        None => within_cap(
+            collect(&stdout, call.deadline).map_err(held)?,
+            call.stdout_cap,
+        )?,
     };
-    let stderr = collect(&stderr, call.deadline)?;
+    let stderr = collect(&stderr, call.deadline).map_err(held)?;
     Ok(Finished {
         status,
         stdout,
@@ -157,11 +175,64 @@ fn within_cap(read: io::Result<Vec<u8>>, cap: usize) -> Result<Vec<u8>, OutsideE
     }
 }
 
-/// Kill the program and reap it.
+/// Stop the program's whole group: TERM, then up to [`TERM_GRACE`] for the program to exit and
+/// the group to empty, then KILL, then reap.
+#[cfg(unix)]
+fn stop(child: &mut Child) {
+    use crate::group::{TERM_GRACE, signal_group};
+    if signal_group(child.id(), "-TERM") {
+        let deadline = Instant::now() + TERM_GRACE;
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                // Helpers share the grace: wait for the group to empty, then KILL any member
+                // that ignored TERM (an emptied group's ESRCH is harmless).
+                Ok(Some(_)) => {
+                    while Instant::now() < deadline && signal_group(child.id(), "-0") {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    signal_group(child.id(), "-KILL");
+                    return;
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(5)),
+                Err(_) => break,
+            }
+        }
+        // The program is still unreaped here, so its pid still names the group it leads.
+        if !signal_group(child.id(), "-KILL") {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+        return;
+    }
+    // Without the `kill` helper only the program itself is killed.
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Elsewhere there are no process groups to signal, so only the program itself is killed.
+#[cfg(not(unix))]
 fn stop(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+/// Stop what is left of the group an already reaped program led: TERM, up to [`TERM_GRACE`]
+/// for it to empty, then KILL.
+#[cfg(unix)]
+fn stop_exited_group(pgid: u32) {
+    use crate::group::{TERM_GRACE, signal_group};
+    if signal_group(pgid, "-TERM") {
+        let deadline = Instant::now() + TERM_GRACE;
+        while Instant::now() < deadline && signal_group(pgid, "-0") {
+            thread::sleep(Duration::from_millis(20));
+        }
+        signal_group(pgid, "-KILL");
+    }
+}
+
+/// Without process groups there is nothing left to reach once the program is reaped.
+#[cfg(not(unix))]
+fn stop_exited_group(_pgid: u32) {}
 
 /// Read up to `keep` bytes of `pipe` on a new thread and send them once, then discard the
 /// rest so the writer never blocks on a full pipe.
@@ -401,5 +472,104 @@ mod tests {
             "{:?}",
             start.elapsed()
         );
+    }
+
+    /// Whether `pid` still names a live process; polls up to 3 s for it to go.
+    #[expect(
+        clippy::unwrap_used,
+        reason = "a test helper, outside the lint's allowance for test functions"
+    )]
+    fn gone_within_3s(pid: &str) -> bool {
+        let until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < until {
+            let alive = std::process::Command::new("kill")
+                .args(["-0", pid])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            if !alive {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    #[test]
+    fn a_timeout_kills_the_backgrounded_grandchild() {
+        let d = tempfile::tempdir().unwrap();
+        let body = "sleep 30 >/dev/null 2>&1 & echo $! > pid; wait";
+        let r = sh(body, d.path(), Duration::from_millis(500));
+        assert!(matches!(r, Err(OutsideError::TimedOut)), "{r:?}");
+        let pid = std::fs::read_to_string(d.path().join("pid")).unwrap();
+        assert!(
+            gone_within_3s(pid.trim()),
+            "the grandchild {pid} outlived the stop"
+        );
+    }
+
+    #[test]
+    fn a_pipe_held_by_a_grandchild_times_out_and_the_grandchild_dies() {
+        let d = tempfile::tempdir().unwrap();
+        let start = Instant::now();
+        let r = sh(
+            "sleep 30 & echo $! > pid; echo out",
+            d.path(),
+            Duration::from_millis(500),
+        );
+        assert!(
+            matches!(r, Err(OutsideError::TimedOut)),
+            "a pipe held past the limit: {r:?}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            start.elapsed()
+        );
+        let pid = std::fs::read_to_string(d.path().join("pid")).unwrap();
+        assert!(
+            gone_within_3s(pid.trim()),
+            "the grandchild {pid} still holds the pipe"
+        );
+    }
+
+    #[test]
+    fn a_term_ignoring_shell_is_killed_after_the_grace() {
+        let d = tempfile::tempdir().unwrap();
+        let start = Instant::now();
+        let r = sh(
+            "trap '' TERM; while :; do sleep 0.1; done",
+            d.path(),
+            Duration::from_millis(300),
+        );
+        assert!(matches!(r, Err(OutsideError::TimedOut)), "{r:?}");
+        assert!(
+            start.elapsed() < Duration::from_secs(6),
+            "KILL follows TERM_GRACE: {:?}",
+            start.elapsed()
+        );
+    }
+}
+
+#[cfg(test)]
+mod last_lines_tests {
+    use super::last_lines;
+
+    #[test]
+    fn last_lines_edge_cases() {
+        assert_eq!(last_lines(b"a\nb\n", 0), b"", "zero lines keeps nothing");
+        assert_eq!(last_lines(b"only", 3), b"only", "no newline is one line");
+        assert_eq!(
+            last_lines(b"a\nb\nc\n", 2),
+            b"b\nc\n",
+            "a trailing newline is not a line"
+        );
+        assert_eq!(
+            last_lines(b"a\nb", 5),
+            b"a\nb",
+            "fewer lines than asked keeps all"
+        );
+        assert_eq!(last_lines(b"", 2), b"", "empty stays empty");
     }
 }
