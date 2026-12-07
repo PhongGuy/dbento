@@ -1,18 +1,15 @@
 //! One git call: fixed flags and environment, a time limit, a cancel flag, and the raw result.
 
 use std::ffi::{OsStr, OsString};
-use std::io::Read;
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{OnceLock, mpsc};
-use std::thread;
+use std::process::ExitStatus;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
 use super::{GitError, GitOptions, redact_token};
-#[cfg(unix)]
-use crate::group::{TERM_GRACE, signal_group};
+use crate::outside::{self, OutsideError};
 
 /// Flags that keep every call from taking optional locks, reading pathspecs as globs, starting
 /// an fsmonitor daemon, running an `ext::` helper or writing symlinks, whatever the config says.
@@ -52,8 +49,8 @@ const FIXED: [(&str, &str); 4] = [
 /// The most stderr lines a call keeps: enough for a full page of Potluck findings.
 const STDERR_LINES: usize = 50;
 
-/// The least time the pipe readers get after git exits.
-const PIPE_GRACE: Duration = Duration::from_millis(250);
+/// The most stdout a call accepts: four times the largest query file a workspace reads.
+const STDOUT_CAP: usize = 64 * 1024 * 1024;
 
 /// Which limit a call runs under.
 pub(crate) enum Reach {
@@ -132,80 +129,44 @@ fn no_hooks() -> Result<&'static Path, GitError> {
     Ok(NO_HOOKS.get_or_init(|| made).path())
 }
 
-/// Spawn git with the built `argv` under the fixed environment, then poll it until it exits,
-/// the limit passes or the cancel flag is set; the last two stop its whole process group.
+/// Run git with the built `argv` under the fixed environment until it exits, the limit passes or
+/// the cancel flag is set; the last two stop its whole process group.
 fn spawn(
     argv: &[OsString],
     cwd: &Path,
     limit: Duration,
     opts: &GitOptions,
 ) -> Result<Output, GitError> {
-    // A missing cwd also spawns as NotFound; it must not read as git being absent.
-    if !cwd.is_dir() {
-        return Err(GitError::Io(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("{} is not a folder", cwd.display()),
-        )));
-    }
-    let mut cmd = Command::new("git");
-    cmd.args(argv)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // Env, then scrub, then fixed: setting a key after its removal would undo the scrub.
-    for (key, value) in &opts.env {
-        cmd.env(key, value);
-    }
-    for name in SCRUBBED {
-        cmd.env_remove(name);
-    }
-    cmd.envs(FIXED);
-    // Git leads its own group, so a stop reaches its helpers too.
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-
-    let deadline = Instant::now() + limit;
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(GitError::Missing),
-        Err(e) => return Err(e.into()),
+    let cancelled = || opts.cancel.as_ref().is_some_and(|c| c.is_cancelled());
+    let cancel: Option<&dyn Fn() -> bool> = opts.cancel.is_some().then_some(&cancelled);
+    let call = outside::Call {
+        program: OsStr::new("git"),
+        args: argv,
+        cwd,
+        deadline: Instant::now() + limit,
+        env: outside::Env {
+            set: &opts.env,
+            remove: &SCRUBBED,
+            fixed: &FIXED,
+        },
+        stdout_cap: STDOUT_CAP,
+        stderr_tail_lines: STDERR_LINES,
+        cancel,
     };
-    // Each pipe drains on its own thread so a full pipe never stalls git; the threads are
-    // never joined, because a grandchild may keep a pipe open long after git is gone.
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
-
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if opts.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
-            stop_group(&mut child);
-            return Err(GitError::Cancelled);
-        }
-        if Instant::now() >= deadline {
-            stop_group(&mut child);
-            return Err(GitError::Timeout(limit));
-        }
-        thread::sleep(Duration::from_millis(5));
-    };
-    // A git that exits just before the deadline still gets `PIPE_GRACE` for its readers;
-    // only a pipe held open past both (by a grandchild) is a timeout.
-    let collect = |rx: mpsc::Receiver<std::io::Result<Vec<u8>>>| {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(remaining.max(PIPE_GRACE)) {
-            Ok(bytes) => bytes.map_err(GitError::from),
-            Err(_) => Err(GitError::Timeout(limit)),
-        }
-    };
-    let stdout = collect(stdout)?;
-    let stderr = collect(stderr)?;
-    Ok(Output {
-        status,
-        stdout,
-        stderr: tidy_stderr(&stderr),
-    })
+    match outside::run(call) {
+        Ok(done) => Ok(Output {
+            status: done.status,
+            stdout: done.stdout,
+            stderr: tidy_stderr(&done.stderr),
+        }),
+        Err(OutsideError::NotFound) => Err(GitError::Missing),
+        Err(OutsideError::Spawn(e) | OutsideError::Io(e)) => Err(GitError::Io(e)),
+        Err(OutsideError::TimedOut) => Err(GitError::Timeout(limit)),
+        Err(OutsideError::Cancelled) => Err(GitError::Cancelled),
+        Err(OutsideError::TooMuchOutput) => Err(GitError::Unexpected(
+            "git printed more than 64 MiB".to_owned(),
+        )),
+    }
 }
 
 /// Git's stderr as text fit to show or log: trimmed, its last [`STDERR_LINES`] lines, tokens masked.
@@ -214,58 +175,4 @@ fn tidy_stderr(bytes: &[u8]) -> String {
     let lines: Vec<&str> = text.trim().lines().collect();
     let kept = &lines[lines.len().saturating_sub(STDERR_LINES)..];
     redact_token(&kept.join("\n"))
-}
-
-/// Read `pipe` to its end on a new thread and send the bytes once.
-fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let result = match pipe {
-            Some(mut pipe) => pipe.read_to_end(&mut bytes).map(|_| bytes),
-            None => Ok(bytes),
-        };
-        let _ = tx.send(result);
-    });
-    rx
-}
-
-/// Stop `child` and every process it started: SIGTERM to its group so git can remove its
-/// locks, then SIGKILL to whatever outlives `TERM_GRACE`. Reaps the child.
-#[cfg(unix)]
-fn stop_group(child: &mut Child) {
-    if signal_group(child.id(), "-TERM") {
-        let deadline = Instant::now() + TERM_GRACE;
-        while Instant::now() < deadline {
-            match child.try_wait() {
-                // Helpers share the grace: wait for the group to empty, then KILL any member
-                // that ignored TERM (an emptied group's ESRCH is harmless).
-                Ok(Some(_)) => {
-                    while Instant::now() < deadline && signal_group(child.id(), "-0") {
-                        thread::sleep(Duration::from_millis(20));
-                    }
-                    signal_group(child.id(), "-KILL");
-                    return;
-                }
-                Ok(None) => thread::sleep(Duration::from_millis(5)),
-                Err(_) => break,
-            }
-        }
-        // Git is still unreaped here, so its pid still names the group it leads.
-        if !signal_group(child.id(), "-KILL") {
-            let _ = child.kill();
-        }
-        let _ = child.wait();
-        return;
-    }
-    // Without the `kill` helper git is killed at once.
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-/// Elsewhere there are no process groups to signal, so only git itself is killed.
-#[cfg(not(unix))]
-fn stop_group(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
 }

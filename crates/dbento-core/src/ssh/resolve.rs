@@ -777,8 +777,8 @@ mod tests {
         clippy::unwrap_used,
         reason = "a fixture that cannot be built fails the test"
     )]
-    /// `resolve_with_openssh` with `budget` and `proxies_run`, once more when a sibling test's
-    /// fork still held the fresh script open.
+    /// `resolve_with_openssh` with `budget` and `proxies_run`, retried a few times while a
+    /// sibling test's fork still holds the fresh script open.
     fn resolve_as(
         program: &Path,
         budget: Duration,
@@ -801,13 +801,17 @@ mod tests {
                 proxies_run,
             )
         };
-        let first = once();
-        if let Err(SshResolveError::OpenSsh { message, .. }) = &first
-            && message.contains("Text file busy")
-        {
-            return once();
+        let mut tries = 1;
+        loop {
+            let r = once();
+            let busy = matches!(&r, Err(SshResolveError::OpenSsh { message, .. })
+                if message.starts_with("cannot start:") && message.contains("Text file busy"));
+            if !busy || tries == 10 {
+                return r;
+            }
+            tries += 1;
+            std::thread::sleep(Duration::from_millis(50));
         }
-        first
     }
 
     fn resolve(program: &Path, budget: Duration) -> Result<super::ResolvedSsh, SshResolveError> {
