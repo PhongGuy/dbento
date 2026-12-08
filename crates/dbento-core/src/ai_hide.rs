@@ -203,7 +203,7 @@ fn mysql_guidance(
     let user = ai.user()?;
     let mariadb = conn.engine_label() == "mariadb";
     let q = |ident: &str| quote_ident(Engine::Mysql, ident);
-    let login = format!("'{}'@'%'", user.replace('\'', "''"));
+    let login = crate::ai_access::mysql::quote_account(user, "%");
     let table = format!("{}.{}", q(rel.schema()), q(rel.name()));
     let (hidden, visible): (Vec<&String>, Vec<&String>) = columns
         .iter()
@@ -211,7 +211,7 @@ fn mysql_guidance(
     let list = |cols: &[&String]| cols.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ");
 
     let mut lines = vec![
-        "-- change '%' if the AI login has another host".to_owned(),
+        "-- change `%` if the AI login has another host".to_owned(),
         "-- error 1147 on the REVOKE only means there was no table-wide SELECT to revoke"
             .to_owned(),
     ];

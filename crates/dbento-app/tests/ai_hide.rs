@@ -239,7 +239,7 @@ fn a_mysql_hide_asks_for_the_ai_login_then_shows_the_grants(cx: &mut TestAppCont
     let sql = label_of(cx, s.win, "confirm-sql").unwrap_or_default();
     assert!(
         sql.ends_with(
-            "GRANT SELECT (`id`), REFERENCES (`email`) ON `shop`.`users` TO 'dbento_ai'@'%';"
+            "GRANT SELECT (`id`), REFERENCES (`email`) ON `shop`.`users` TO `dbento_ai`@`%`;"
         ),
         "{sql}"
     );
