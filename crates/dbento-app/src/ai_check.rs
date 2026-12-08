@@ -6,8 +6,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use dbento_core::{
-    AiSecrets, ConnectError, ConnectionConfig, Secret, SecretError, SessionOptions, SshSecrets,
-    ai_password_env_var, ai_session_secrets, connect, proxy_secret_for, resolve_key_passphrase,
+    AiSecrets, ConnectError, ConnectionConfig, HiddenColumn, Secret, SecretError, SessionOptions,
+    SshSecrets, ai_password_env_var, ai_session_secrets, connect, proxy_secret_for,
+    resolve_key_passphrase,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -28,9 +29,9 @@ use crate::{ssh, theme, ui};
 /// What one AI session opened on a connection found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AiCheck {
-    /// The session opened as the AI's; `hidden` is the connection's `ai.hidden` count.
+    /// The session opened as the AI's; `hidden` counts the `ai.hidden` entries for its database.
     Passed {
-        /// How many columns `ai.hidden` lists.
+        /// How many `ai.hidden` entries apply to the session's database.
         hidden: usize,
     },
     /// The engine still lets the AI read a hidden column.
@@ -77,7 +78,7 @@ pub async fn check_ai_access(spec: &RunnerSpec) -> AiCheck {
     options.key_passphrase = key_passphrase;
     options.proxy_secret = proxy_secret;
     spec.ssh.apply_shared(&mut options, ssh_secrets);
-    let hidden = conn.ai().map_or(0, |ai| ai.hidden().len());
+    let hidden = hidden_count(&conn);
     // An unknown host key waits on the app's one question for that server, as a tab's does.
     let attempt = || {
         connect(
@@ -105,6 +106,17 @@ pub async fn check_ai_access(spec: &RunnerSpec) -> AiCheck {
             AiCheck::Failed(ssh::not_trusted_text(&spec.connection, &host, port, answer))
         }
     }
+}
+
+// How many `ai.hidden` entries apply to the session's database: a 4-part entry naming another
+// database of a `parent/db` family hides nothing here.
+fn hidden_count(conn: &ConnectionConfig) -> usize {
+    let applies = |h: &&HiddenColumn| match conn.database() {
+        Some(d) => h.applies_to(d),
+        None => h.database().is_none(),
+    };
+    conn.ai()
+        .map_or(0, |ai| ai.hidden().iter().filter(applies).count())
 }
 
 // Resolves the AI session's secrets as the runner resolves a tab's, on the blocking pool, with
@@ -338,4 +350,28 @@ pub fn ask_ai_password(
         });
     });
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hidden_count;
+    use dbento_core::Workspace;
+
+    #[test]
+    fn only_entries_for_the_session_database_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("dbento.toml"),
+            "dbento = 1\n[connections.c]\nengine = \"postgres\"\nhost = \"db.internal\"\n\
+             database = \"d\"\nuser = \"u\"\ndatabases = [\"app\", \"crm\"]\n\
+             [connections.c.ai]\nuser = \"dbento_ai\"\n\
+             hidden = [\"app.public.t.email\", \"app.public.t.phone\", \"crm.public.t.ssn\"]\n",
+        )
+        .unwrap();
+        let ws = Workspace::open(dir.path()).unwrap();
+        let count = |name: &str| hidden_count(&ws.connection(name).unwrap());
+        assert_eq!(count("c/app"), 2);
+        assert_eq!(count("c/crm"), 1);
+        assert_eq!(count("c"), 0);
+    }
 }
