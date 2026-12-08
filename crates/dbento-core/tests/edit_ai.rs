@@ -207,3 +207,25 @@ fn unhide_matches_by_the_engine_name_rule_not_by_the_written_text() {
         "no match changes nothing"
     );
 }
+
+#[test]
+fn a_mysql_hide_needs_a_login_and_matches_the_column_ignoring_case() {
+    let my = "dbento = 1\n[connections.m]\nengine = \"mysql\"\nhost = \"h\"\nuser = \"u\"\n";
+    let col = |n: &str| HiddenColumn::parse(n, Engine::Mysql).unwrap();
+    let (_d, w) = ws(my);
+    assert!(matches!(
+        hide(&w, "m", col("d.t.c"), None),
+        Err(EditError::AiLoginNeeded { .. })
+    ));
+    let written = hide(&w, "m", col("d.t.c"), Some("x")).unwrap();
+    assert_eq!(
+        written,
+        format!("{my}[connections.m.ai]\nuser = \"x\"\nhidden = [\"d.t.c\"]\n")
+    );
+    let (_d, w) = ws(&written);
+    assert_eq!(hide(&w, "m", col("d.t.C"), None).unwrap(), written);
+    assert_eq!(
+        unhide(&w, "m", col("d.t.C")).unwrap(),
+        format!("{my}[connections.m.ai]\nuser = \"x\"\n")
+    );
+}

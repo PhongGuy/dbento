@@ -212,3 +212,42 @@ fn a_child_database_hide_lands_on_its_parent_with_the_database(cx: &mut TestAppC
     });
     assert!(!toml().contains("hidden"), "{}", toml());
 }
+
+#[gpui_kit::test]
+fn a_mysql_hide_asks_for_the_ai_login_then_shows_the_grants(cx: &mut TestAppContext) {
+    let s = started(
+        cx,
+        "dbento = 1\n[connections.my]\nengine = \"mysql\"\nhost = \"127.0.0.1\"\nport = 9\ndatabase = \"shop\"\nuser = \"x\"\n",
+    );
+    let shell = s.shell.clone();
+    let rel = RelationRef::new("shop", "users");
+    let col = HiddenColumn::parse("shop.users.email", Engine::Mysql).unwrap();
+    let columns = vec!["id".to_owned(), "email".to_owned()];
+    cx.update_window(s.win, |_, w, cx| {
+        shell.update(cx, |sh, cx| {
+            sh.hide_from_ai("my", &rel, col, columns, w, cx)
+        })
+    })
+    .unwrap();
+    wait_real(cx, "the login prompt", |cx| present(cx, s.win, "save-name"));
+    cx.update_window(s.win, |_, w, cx| w.input("dbento_ai", cx))
+        .unwrap();
+    click_id(cx, s.win, "save-ok");
+    wait_real(cx, "the grants", |cx| {
+        present(cx, s.win, "ai-guidance-copy")
+    });
+    let sql = label_of(cx, s.win, "confirm-sql").unwrap_or_default();
+    assert!(
+        sql.ends_with(
+            "GRANT SELECT (`id`), REFERENCES (`email`) ON `shop`.`users` TO 'dbento_ai'@'%';"
+        ),
+        "{sql}"
+    );
+    let toml = std::fs::read_to_string(s.dir.path().join("dbento.toml")).unwrap();
+    assert!(
+        toml.contains(
+            "[connections.my.ai]\nuser = \"dbento_ai\"\nhidden = [\"shop.users.email\"]\n"
+        ),
+        "{toml}"
+    );
+}

@@ -318,3 +318,67 @@ async fn mysql_analyzes_a_read_and_only_plans_a_write() {
     assert_eq!(pilot.ok("close", json!({})).await["exit_code"], json!(0));
     pilot.assert_bus_untouched();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mysql_hide_from_ai_asks_for_the_login_and_shows_the_grants() {
+    let db = dbento_testkit::mysql_db().await;
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(
+        ws.path().join("dbento.toml"),
+        format!("dbento = 1\n{}", db.connection_toml("my", "")),
+    )
+    .unwrap();
+    my_exec(
+        ws.path(),
+        db.password(),
+        "CREATE TABLE t (id INT PRIMARY KEY, email VARCHAR(50))",
+    )
+    .await;
+    let pilot = launch(ws.path(), db.password()).await;
+    click(&pilot, "connection-toggle-my", json!({})).await;
+    let schema = format!("my.{}", db.database());
+    let (table, column) = (format!("{schema}.t"), format!("{schema}.t.email"));
+    let (tree, ix) = seek(&pilot, &schema).await;
+    if row_named(&tree, &table).is_none() {
+        click(&pilot, &format!("tree-toggle-{ix}"), json!({})).await;
+    }
+    let (tree, ix) = seek(&pilot, &table).await;
+    if row_named(&tree, &column).is_none() {
+        click(&pilot, &format!("tree-toggle-{ix}"), json!({})).await;
+    }
+    let (_, ix) = seek(&pilot, &column).await;
+    click(
+        &pilot,
+        &format!("tree-row-{ix}"),
+        json!({ "button": "right" }),
+    )
+    .await;
+    until(&pilot, "the menu", |t| {
+        find_node(t, "tree-menu-hide-ai").is_some()
+    })
+    .await;
+    click(&pilot, "tree-menu-hide-ai", json!({})).await;
+    until(&pilot, "the login prompt", |t| {
+        find_node(t, "save-name").is_some()
+    })
+    .await;
+    pilot
+        .ok(
+            "type",
+            json!({ "target": { "id": ["save-name"] }, "text": "dbento_ai" }),
+        )
+        .await;
+    click(&pilot, "save-ok", json!({})).await;
+    let tree = until(&pilot, "the grants", |t| {
+        find_node(t, "ai-guidance-copy").is_some()
+    })
+    .await;
+    let sql = name(&tree, "confirm-sql").unwrap_or_default();
+    assert!(sql.contains("REFERENCES (`email`)"), "{sql}");
+    let toml = std::fs::read_to_string(ws.path().join("dbento.toml")).unwrap();
+    assert!(
+        toml.contains(&format!("hidden = [\"{}.t.email\"]", db.database())),
+        "{toml}"
+    );
+    assert_eq!(pilot.ok("close", json!({})).await["exit_code"], json!(0));
+}
