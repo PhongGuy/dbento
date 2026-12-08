@@ -2,7 +2,7 @@
 //! the remedies they name, and the session checks around the role walk.
 
 use crate::ai_access::AiAccessError;
-use crate::ai_access::my_grants::Privilege;
+use crate::ai_access::my_grants::{Privilege, classify, server_privilege};
 use crate::introspect::{IntrospectError, quote_ident};
 use crate::mysql::MysqlDriver;
 use crate::mysql::catalog::{cell, text};
@@ -12,10 +12,6 @@ use crate::{Flavor, ServerInfo};
 
 /// One finding in one role state; `column` indexes `ai.hidden`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the remaining rules construct them")
-)]
 pub(crate) enum MyFinding {
     Missing {
         column: usize,
@@ -382,14 +378,16 @@ async fn restore(
     }
 }
 
-/// Rules 1 and 2 for every hidden column, in the current role state.
+/// Rules 1 to 9 in the current role state: the state-wide rules once, then each hidden column.
 async fn state_findings(
     d: &mut MysqlDriver,
     ai: &AiConfig,
-    _flavor: Flavor,
-    _account: &str,
+    flavor: Flavor,
+    account: &str,
 ) -> Result<Vec<MyFinding>, AiAccessError> {
     let mut findings = Vec::new();
+    grant_findings(d, &mut findings).await?;
+    definer_findings(d, account, &mut findings).await?;
     for (ix, hidden) in ai.hidden().iter().enumerate() {
         let (Some(schema), table) = (hidden.schema(), hidden.table()) else {
             return Err(failed(&format!("hidden column {hidden} has no database")));
@@ -404,42 +402,185 @@ async fn state_findings(
             )
             .await
             .map_err(catalog_failed)?;
-        let mut stored = None;
+        let mut columns = Vec::new();
         for row in &rows {
-            let (s, t, c) = (
+            let (s, t) = (
                 text(row, 0).map_err(catalog_failed)?,
                 text(row, 1).map_err(catalog_failed)?,
-                text(row, 2).map_err(catalog_failed)?,
             );
-            if s == schema && t == table && c.eq_ignore_ascii_case(hidden.column()) {
-                stored = Some(c);
+            if s == schema && t == table {
+                columns.push((
+                    text(row, 2).map_err(catalog_failed)?,
+                    cell(row, 3).map_err(catalog_failed)?.unwrap_or_default(),
+                    cell(row, 4).map_err(catalog_failed)?.unwrap_or_default(),
+                ));
             }
         }
-        let Some(column) = stored else {
+        let Some(column) = columns
+            .iter()
+            .find(|(c, ..)| c.eq_ignore_ascii_case(hidden.column()))
+            .map(|(c, ..)| c.clone())
+        else {
             findings.push(MyFinding::Unseen { column: ix });
             continue;
         };
         // Rule 2: the server must refuse to read it. Denied (1142, 1143) is the pass; an
         // unknown column (1054) means the name drifted; anything else is not a verdict.
-        let probe = format!(
-            "SELECT {} FROM {}.{} LIMIT 0",
-            quote_ident(Engine::Mysql, &column),
-            quote_ident(Engine::Mysql, schema),
-            quote_ident(Engine::Mysql, table),
-        );
-        match d.catalog(&probe).await {
-            Ok(_) => findings.push(MyFinding::Column { column: ix }),
-            Err(IntrospectError::Execute(ExecuteError::Database { code, .. }))
-                if code == "1142" || code == "1143" => {}
-            Err(IntrospectError::Execute(ExecuteError::Database { code, .. }))
-                if code == "1054" =>
-            {
-                findings.push(MyFinding::Missing { column: ix });
+        match probe(d, schema, table, &column).await? {
+            Probe::Read => findings.push(MyFinding::Column { column: ix }),
+            Probe::Denied => {}
+            Probe::Unknown => findings.push(MyFinding::Missing { column: ix }),
+        }
+        // Rule 3: MariaDB's HANDLER reads every column of a table once any one is selectable.
+        if flavor == Flavor::Mariadb
+            && columns
+                .iter()
+                .any(|(_, privileges, _)| privileges.split(',').any(|p| p.trim() == "select"))
+        {
+            findings.push(MyFinding::Handler { column: ix });
+        }
+        // Rule 6: a MySQL histogram stores sample values of the column for anyone to read.
+        if flavor == Flavor::Mysql {
+            let rows = d
+                .catalog_bound(
+                    "SELECT SCHEMA_NAME, TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMN_STATISTICS \
+                     WHERE SCHEMA_NAME = ? AND TABLE_NAME = ?",
+                    &[schema, table],
+                )
+                .await
+                .map_err(catalog_failed)?;
+            for row in &rows {
+                let (s, t, c) = (
+                    text(row, 0).map_err(catalog_failed)?,
+                    text(row, 1).map_err(catalog_failed)?,
+                    text(row, 2).map_err(catalog_failed)?,
+                );
+                if s == schema && t == table && c.eq_ignore_ascii_case(hidden.column()) {
+                    findings.push(MyFinding::Histogram { column: ix });
+                }
             }
-            Err(e) => return Err(catalog_failed(e)),
+        }
+        // Rule 7: a generated column may compute the hidden value, so one the AI can read and
+        // `ai.hidden` does not list is a leak. Plain columns have '' (MySQL) or NULL (MariaDB).
+        for (name, _, expression) in &columns {
+            if expression.is_empty() || ai.hides(Engine::Mysql, None, schema, table, name) {
+                continue;
+            }
+            match probe(d, schema, table, name).await? {
+                Probe::Read => findings.push(MyFinding::Generated {
+                    column: ix,
+                    name: name.clone(),
+                }),
+                Probe::Denied => {}
+                Probe::Unknown => {
+                    return Err(failed("a generated column vanished while the check ran"));
+                }
+            }
         }
     }
     Ok(findings)
+}
+
+/// What a `LIMIT 0` read of one column told the check.
+enum Probe {
+    Read,
+    Denied,
+    Unknown,
+}
+
+async fn probe(
+    d: &mut MysqlDriver,
+    schema: &str,
+    table: &str,
+    column: &str,
+) -> Result<Probe, AiAccessError> {
+    let sql = format!(
+        "SELECT {} FROM {}.{} LIMIT 0",
+        quote_ident(Engine::Mysql, column),
+        quote_ident(Engine::Mysql, schema),
+        quote_ident(Engine::Mysql, table),
+    );
+    match d.catalog(&sql).await {
+        Ok(_) => Ok(Probe::Read),
+        Err(IntrospectError::Execute(ExecuteError::Database { code, .. }))
+            if code == "1142" || code == "1143" =>
+        {
+            Ok(Probe::Denied)
+        }
+        Err(IntrospectError::Execute(ExecuteError::Database { code, .. })) if code == "1054" => {
+            Ok(Probe::Unknown)
+        }
+        Err(e) => Err(catalog_failed(e)),
+    }
+}
+
+/// Rules 4 and 5 over `SHOW GRANTS`, which in a role state includes the active roles'
+/// privileges. A line of unknown shape refuses, since it could grant anything.
+async fn grant_findings(
+    d: &mut MysqlDriver,
+    findings: &mut Vec<MyFinding>,
+) -> Result<(), AiAccessError> {
+    let rows = d.catalog("SHOW GRANTS").await.map_err(catalog_failed)?;
+    for row in &rows {
+        // Never echo the line: on MariaDB it can carry the password hash.
+        let line = text(row, 0).map_err(catalog_failed)?;
+        let Ok(grant) = classify(&line) else {
+            return Err(failed(
+                "a SHOW GRANTS line has a shape the check does not know",
+            ));
+        };
+        if let Some((privilege, global)) = server_privilege(&grant) {
+            findings.push(MyFinding::Server { privilege, global });
+        }
+    }
+    Ok(())
+}
+
+/// Rules 8 and 9: a view or routine running with another account's rights can read what this
+/// login cannot. One defined by this very account adds nothing it could not read itself.
+async fn definer_findings(
+    d: &mut MysqlDriver,
+    account: &str,
+    findings: &mut Vec<MyFinding>,
+) -> Result<(), AiAccessError> {
+    let rows = d
+        .catalog(
+            "SELECT TABLE_SCHEMA, TABLE_NAME, DEFINER FROM information_schema.VIEWS \
+             WHERE SECURITY_TYPE = 'DEFINER'",
+        )
+        .await
+        .map_err(catalog_failed)?;
+    for row in &rows {
+        if text(row, 2).map_err(catalog_failed)? != account {
+            findings.push(MyFinding::View {
+                schema: text(row, 0).map_err(catalog_failed)?,
+                name: text(row, 1).map_err(catalog_failed)?,
+            });
+        }
+    }
+    let rows = d
+        .catalog(
+            "SELECT ROUTINE_SCHEMA, ROUTINE_NAME, DEFINER, ROUTINE_TYPE FROM information_schema.ROUTINES \
+             WHERE SECURITY_TYPE = 'DEFINER'",
+        )
+        .await
+        .map_err(catalog_failed)?;
+    for row in &rows {
+        if text(row, 2).map_err(catalog_failed)? != account {
+            let kind = match text(row, 3).map_err(catalog_failed)?.as_str() {
+                "FUNCTION" => "FUNCTION",
+                "PACKAGE" => "PACKAGE",
+                "PACKAGE BODY" => "PACKAGE BODY",
+                _ => "PROCEDURE",
+            };
+            findings.push(MyFinding::Routine {
+                schema: text(row, 0).map_err(catalog_failed)?,
+                name: text(row, 1).map_err(catalog_failed)?,
+                kind,
+            });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

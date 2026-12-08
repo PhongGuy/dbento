@@ -6,7 +6,6 @@ use crate::introspect::IntrospectError;
 use crate::postgres::{PgDriver, cell};
 use crate::workspace::AiConfig;
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the MySQL check wires it in"))]
 pub(crate) mod my_grants;
 pub(crate) mod mysql;
 pub(crate) mod sqlite;
