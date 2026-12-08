@@ -1345,3 +1345,31 @@ fn env_lines_name_the_proxy_variable() {
         "a keychain proxy password moves, so no variable is named"
     );
 }
+
+#[test]
+fn an_outside_rename_carries_the_ai_password() {
+    let ai = |name: &str| {
+        pg(
+            name,
+            "u",
+            "d",
+            &format!("[connections.{name}.ai]\nuser = \"dbento_ai\"\n"),
+        )
+    };
+    let (old, new) = (at_w(&ai("a")), at_w(&ai("b")));
+    let r = secret_renames(&old, &new);
+    let keys = rename_keys(&old, &new, &r[0], None);
+    let (from, to) = keys.ai_password.clone().expect("an AI password pair");
+    let store = MemoryStore::new();
+    store.set(&from, &Secret::new(SECRET)).unwrap();
+    let held = probe(&store, &keys).unwrap();
+    assert!(held.ai_password && !held.ai_password_taken);
+    adopt_held(&store, &keys, held).unwrap();
+    assert_eq!(store.get(&to).unwrap().unwrap().expose(), SECRET);
+    assert!(store.get(&from).unwrap().is_none());
+    let env = env_with(&["DBENTO_AI_PASSWORD_A"]);
+    assert_eq!(
+        env_lines(&r[0], Held::default(), &env),
+        vec!["DBENTO_AI_PASSWORD_A -> DBENTO_AI_PASSWORD_B".to_owned()]
+    );
+}

@@ -11,6 +11,7 @@ mod ai_access_cost;
 mod ai_access_pg;
 mod ai_access_sqlite;
 mod ai_connect;
+mod ai_follow;
 mod ai_hide;
 mod ai_secrets;
 mod approval;

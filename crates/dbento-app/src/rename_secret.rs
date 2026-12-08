@@ -7,8 +7,9 @@ use std::path::Path;
 
 use dbento_core::{
     ConnectionConfig, RenameMatch, SecretError, SecretKey, SecretRename, SecretStore, SshHome,
-    Workspace, adopt_secret, key_passphrase_env_var, proxy_password_env_var, proxy_password_move,
-    resolve_ssh, secret_env_var, ssh_key_passphrase_env_var, ssh_password_env_var,
+    Workspace, adopt_secret, ai_password_env_var, ai_password_move, key_passphrase_env_var,
+    proxy_password_env_var, proxy_password_move, resolve_ssh, secret_env_var,
+    ssh_key_passphrase_env_var, ssh_password_env_var,
 };
 
 use crate::app::EnvLookup;
@@ -34,6 +35,8 @@ pub struct RenameKeys {
     pub ssh_jump: Vec<(SecretKey, SecretKey)>,
     /// The proxy password entry pair, when both sides name the same proxy login.
     pub proxy_password: Option<(SecretKey, SecretKey)>,
+    /// The AI login password entry pair, when both sides pin the same AI login and server.
+    pub ai_password: Option<(SecretKey, SecretKey)>,
 }
 
 /// Per slot: whether the old name holds a secret, and whether the new name already does.
@@ -65,6 +68,10 @@ pub struct Held {
     pub proxy_password: bool,
     /// The new name already holds a proxy password.
     pub proxy_password_taken: bool,
+    /// The old name holds an AI login password.
+    pub ai_password: bool,
+    /// The new name already holds an AI login password.
+    pub ai_password_taken: bool,
 }
 
 impl Held {
@@ -74,7 +81,7 @@ impl Held {
     }
 
     /// Per slot in display order: whether the move would carry it, and its name.
-    fn moves(&self) -> [(bool, &'static str); 6] {
+    fn moves(&self) -> [(bool, &'static str); 7] {
         [
             (self.password && !self.password_taken, "password"),
             (self.passphrase && !self.passphrase_taken, "key passphrase"),
@@ -90,6 +97,10 @@ impl Held {
             (
                 self.proxy_password && !self.proxy_password_taken,
                 "proxy password",
+            ),
+            (
+                self.ai_password && !self.ai_password_taken,
+                "AI login password",
             ),
         ]
     }
@@ -140,6 +151,10 @@ pub fn rename_keys(
         proxy_password: r
             .proxy
             .then(|| proxy_password_move(old, &r.from, new, &r.to))
+            .flatten(),
+        ai_password: r
+            .ai
+            .then(|| ai_password_move(old, &r.from, new, &r.to))
             .flatten(),
     }
 }
@@ -239,6 +254,10 @@ pub fn probe(store: &dyn SecretStore, keys: &RenameKeys) -> Result<Held, SecretE
         held.proxy_password = has(from)?;
         held.proxy_password_taken = has(to)?;
     }
+    if let Some((from, to)) = &keys.ai_password {
+        held.ai_password = has(from)?;
+        held.ai_password_taken = has(to)?;
+    }
     if let Some((left, _)) = &keys.ssh_password_stays {
         held.ssh_password_left = has(left)?;
     }
@@ -275,6 +294,10 @@ pub fn adopt_held(
         (
             &keys.proxy_password,
             held.proxy_password && !held.proxy_password_taken,
+        ),
+        (
+            &keys.ai_password,
+            held.ai_password && !held.ai_password_taken,
         ),
     ];
     for (pair, wanted) in slots {
@@ -389,6 +412,11 @@ pub fn env_lines(r: &SecretRename, held: Held, env: &EnvLookup) -> Vec<String> {
             r.proxy,
             held.proxy_password || held.proxy_password_taken,
             proxy_password_env_var,
+        ),
+        (
+            r.ai,
+            held.ai_password || held.ai_password_taken,
+            ai_password_env_var,
         ),
     ];
     // A SameLogin line repeats the targets, since the user decides whether it is the same login.

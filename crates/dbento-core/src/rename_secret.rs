@@ -42,6 +42,8 @@ pub struct SecretRename {
     pub ssh: bool,
     /// Both sides keep a proxy with a user, so a proxy password may be saved.
     pub proxy: bool,
+    /// Both sides name an AI login, so an AI password may be saved.
+    pub ai: bool,
 }
 
 /// The keychain connections of `old` that `new` appears to have renamed, sorted by `from`.
@@ -112,7 +114,8 @@ fn pair(a: &ConnectionConfig, b: &ConnectionConfig) -> Option<SecretRename> {
     let passphrase = a.tls_key().is_some() && b.tls_key().is_some();
     let ssh = a.ssh().is_some() && b.ssh().is_some();
     let proxy = proxy_login(a).is_some() && proxy_login(b).is_some();
-    if !(password || passphrase || ssh || proxy) {
+    let ai = a.ai_secret_pin().is_some() && b.ai_secret_pin().is_some();
+    if !(password || passphrase || ssh || proxy || ai) {
         return None;
     }
     let (matched, changed) = if a.same_session(b) {
@@ -133,6 +136,7 @@ fn pair(a: &ConnectionConfig, b: &ConnectionConfig) -> Option<SecretRename> {
         passphrase,
         ssh,
         proxy,
+        ai,
     })
 }
 
@@ -195,6 +199,55 @@ pub fn apply_proxy_follow(
             store.delete(from)?;
         }
     } else if let Some((from, to)) = &f.moved {
+        move_secret(store, from, to)?;
+    }
+    for stale in &f.drops {
+        store.delete(stale)?;
+    }
+    Ok(())
+}
+
+/// The AI password's (from, to) entries when `from` became `to` and its pin is unchanged;
+/// None for the same name, no AI login on either side, or a changed pin.
+pub fn ai_password_move(
+    old: &Workspace,
+    from: &str,
+    new: &Workspace,
+    to: &str,
+) -> Option<(SecretKey, SecretKey)> {
+    ai_follow(old, from, new, to).moved
+}
+
+/// What a saved edit does to a connection's AI password entry.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AiFollow {
+    /// (from, to) when the connection was renamed and the AI login's pin is unchanged.
+    pub moved: Option<(SecretKey, SecretKey)>,
+    /// Old entries no longer reachable: the AI login, server or engine changed, or `ai.user` went.
+    pub drops: Vec<SecretKey>,
+}
+
+/// How the AI password entry of `from` in `old` follows the edit that saved it as `to` in
+/// `new`. The entry is pinned to the AI login and server, so only a rename keeping that pin
+/// moves it; any other change leaves it unreachable and drops it.
+pub fn ai_follow(old: &Workspace, from: &str, new: &Workspace, to: &str) -> AiFollow {
+    let mut follow = AiFollow::default();
+    match (old.ai_password_target(from), new.ai_password_target(to)) {
+        (Some(was), Some(now)) if was == now => {}
+        (Some(was), Some(now)) if was.renamed(now.connection()) == now => {
+            follow.moved = Some((was, now));
+        }
+        (Some(was), _) => follow.drops.push(was),
+        (None, _) => {}
+    }
+    follow
+}
+
+/// Moves `f.moved`, then deletes the stale entries; the set precedes any delete, so a failed
+/// write leaves the old entry in place.
+pub fn apply_ai_follow(store: &dyn SecretStore, f: &AiFollow) -> Result<(), SecretError> {
+    if let Some((from, to)) = &f.moved {
         move_secret(store, from, to)?;
     }
     for stale in &f.drops {

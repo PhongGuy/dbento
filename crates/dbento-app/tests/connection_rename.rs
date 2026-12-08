@@ -645,3 +645,45 @@ fn test_connection_during_a_rename_to_another_login_never_reads_it(cx: &mut Test
         "the old login's password is never read"
     );
 }
+
+const AI_PG: &str = "dbento = 1\n[connections.px]\nengine = \"postgres\"\nhost = \"127.0.0.1\"\nport = 9\ndatabase = \"x\"\nuser = \"x\"\n[connections.px.ai]\nuser = \"dbento_ai\"\n";
+
+#[gpui_kit::test]
+fn a_dialog_rename_moves_the_ai_password_and_delete_removes_it(cx: &mut TestAppContext) {
+    let store: Arc<dyn SecretStore> = Arc::new(MemoryStore::new());
+    let s = support::started_with(cx, AI_PG, Arc::clone(&store));
+    let ws = dbento_core::Workspace::open(s.dir.path()).unwrap();
+    let old = ws.ai_password_target("px").unwrap();
+    store.set(&old, &Secret::new("ai-pw")).unwrap();
+    support::gear(cx, s.win, "px");
+    wait_real(cx, "the dialog", |cx| present(cx, s.win, "conn-name"));
+    let f = s
+        .shell
+        .read_with(cx, |sh, _| sh.connection_form().cloned().unwrap());
+    let name = f.read_with(cx, |f, _| f.input(Field::Name).clone());
+    cx.update_window(s.win, |_, w, cx| {
+        name.update(cx, |i, cx| i.set_value("px2".to_owned(), w, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    click_id(cx, s.win, "conn-save");
+    let new = old.renamed("px2");
+    wait_real(cx, "the moved AI password", |_| {
+        store.get(&new).unwrap().is_some()
+    });
+    assert!(store.get(&old).unwrap().is_none());
+    assert!(
+        s.toml()
+            .contains("[connections.px2.ai]\nuser = \"dbento_ai\"\n"),
+        "{}",
+        s.toml()
+    );
+    support::gear(cx, s.win, "px2");
+    wait_real(cx, "the dialog", |cx| present(cx, s.win, "conn-name"));
+    click_id(cx, s.win, "conn-delete");
+    wait_real(cx, "the question", |cx| present(cx, s.win, "delete-ok"));
+    click_id(cx, s.win, "delete-ok");
+    wait_real(cx, "the removed AI password", |_| {
+        store.get(&new).unwrap().is_none()
+    });
+}

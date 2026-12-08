@@ -11,16 +11,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use dbento_core::{
-    ApprovalError, ApprovalRequest, ApprovalStore, Browse, Color, ConnectionSpec, Decision, Edit,
-    EditError, EditPlan, Engine, EnvUse, FileKind, FileOpenError, FolderPath, GrantState, HostKey,
-    LogoutError, ObjectKey, ObjectRef, OpenError, ProxyFollow, QueryLanguage, RelationKind,
-    RelationRef, RenameMatch, SavedQuery, Secret, SecretError, SecretKey, ServerUrl,
+    AiFollow, ApprovalError, ApprovalRequest, ApprovalStore, Browse, Color, ConnectionSpec,
+    Decision, Edit, EditError, EditPlan, Engine, EnvUse, FileKind, FileOpenError, FolderPath,
+    GrantState, HostKey, LogoutError, ObjectKey, ObjectRef, OpenError, ProxyFollow, QueryLanguage,
+    RelationKind, RelationRef, RenameMatch, SavedQuery, Secret, SecretError, SecretKey, ServerUrl,
     SessionOptions, Sort, SyncState, WatchEvent, Workspace, WorkspaceItem, WorkspaceWatcher,
-    WriteError, apply_proxy_follow, connect, display_key, file_session_dir, file_workspace,
-    migrate_legacy_passwords, move_secret, plan_edit, probe_writable, proxy_follow,
-    proxy_secret_for, read_text_file, resolve_key_passphrase, resolve_secret, secret_env_var,
-    secret_renames, seen_text, seen_workspace, sniff, suggested_file_name, team_logout,
-    tls_key_is_encrypted, trust_host_key, write_text_atomic,
+    WriteError, ai_follow, apply_ai_follow, apply_proxy_follow, connect, display_key,
+    file_session_dir, file_workspace, migrate_legacy_passwords, move_secret, plan_edit,
+    probe_writable, proxy_follow, proxy_secret_for, read_text_file, resolve_key_passphrase,
+    resolve_secret, secret_env_var, secret_renames, seen_text, seen_workspace, sniff,
+    suggested_file_name, team_logout, tls_key_is_encrypted, trust_host_key, write_text_atomic,
 };
 use futures_util::FutureExt as _;
 use futures_util::future::{BoxFuture, Either, Shared, join, join_all, select};
@@ -6024,6 +6024,7 @@ impl Shell {
             folder.map(|(old, new)| format!("Move queries/{old} to queries/{new} by hand."));
         let follow = password_follow(&base, old_name, plan.workspace(), name, password.is_some());
         let proxy = proxy_follow(&base, old_name, plan.workspace(), name);
+        let ai = ai_follow(&base, old_name, plan.workspace(), name);
         // A new connection has no old passphrase slot, so its key comes from the written plan.
         let passphrase_from = base
             .key_passphrase_target(old_name)
@@ -6045,6 +6046,7 @@ impl Shell {
         self.close_connection_form(window, cx);
         self.follow_password(follow, password, name, window, cx);
         self.follow_proxy_password(proxy, proxy_password, name, window, cx);
+        self.follow_ai_password(ai, name, window, cx);
         if let Some(from) = passphrase_from {
             self.follow_key_passphrase(
                 from,
@@ -6217,6 +6219,34 @@ impl Shell {
         .detach();
     }
 
+    // The AI login password follows the saved connection off the UI thread: a rename under the
+    // same AI login and server moves it, and an entry that pin no longer reaches is dropped.
+    // A failure keeps the written edit and says how to store the password again.
+    fn follow_ai_password(
+        &mut self,
+        follow: AiFollow,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if follow.moved.is_none() && follow.drops.is_empty() {
+            return;
+        }
+        let store = Arc::clone(&self.services.store);
+        let name = name.to_owned();
+        let applied = cx.background_spawn(async move { apply_ai_follow(&*store, &follow) });
+        cx.spawn_in(window, async move |_, cx| {
+            if let Err(e) = applied.await {
+                let detail =
+                    format!("{e}. Store it again with `dbento secret set {name} --ai-password`.");
+                let _ = cx.update(|window, cx| {
+                    show_error("AI login password not moved", detail, window, cx)
+                });
+            }
+        })
+        .detach();
+    }
+
     // Delete asks once, and is refused while a tab runs on the connection. The refusal goes
     // to `form` when the dialog asked, else to an error dialog.
     fn ask_delete_connection(
@@ -6333,6 +6363,9 @@ impl Shell {
             self.remove_secret(SecretKey::legacy_password(ws.dir(), name), window, cx);
         }
         if let Some(key) = ws.key_passphrase_target(name).filter(|_| had_key) {
+            self.remove_secret(key, window, cx);
+        }
+        if let Some(key) = ws.ai_password_target(name) {
             self.remove_secret(key, window, cx);
         }
     }
