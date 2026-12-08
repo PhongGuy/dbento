@@ -195,7 +195,15 @@ async fn mariadb_handler_reads_a_hidden_column_and_its_hash_never_shows() {
         Limits::default(),
     )
     .await;
-    let read = ran[1].as_ref().unwrap();
+    let read = match ran.as_slice() {
+        [Ok(_), Ok(read), ..] => read,
+        _ => panic!(
+            "HANDLER OPEN or READ failed: {:?}",
+            ran.iter()
+                .map(|r| r.as_ref().err().map(ToString::to_string))
+                .collect::<Vec<_>>()
+        ),
+    };
     assert!(
         read.rows[0]
             .iter()
