@@ -3,12 +3,19 @@
 
 use crate::ai_access::AiAccessError;
 use crate::ai_access::my_grants::Privilege;
-use crate::introspect::quote_ident;
-use crate::workspace::{Engine, HiddenColumn};
+use crate::introspect::{IntrospectError, quote_ident};
+use crate::mysql::MysqlDriver;
+use crate::mysql::catalog::{cell, text};
+use crate::session::ExecuteError;
+use crate::workspace::{AiConfig, Engine, HiddenColumn};
 use crate::{Flavor, ServerInfo};
 
 /// One finding in one role state; `column` indexes `ai.hidden`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the remaining rules construct them")
+)]
 pub(crate) enum MyFinding {
     Missing {
         column: usize,
@@ -248,6 +255,191 @@ fn failed(message: &str) -> AiAccessError {
     AiAccessError::CheckFailed {
         message: message.to_owned(),
     }
+}
+
+fn catalog_failed(e: IntrospectError) -> AiAccessError {
+    failed(&e.to_string())
+}
+
+/// The MySQL and MariaDB check: rule 0, then rules 1 to 9 in each role state, then the role restore.
+pub(crate) async fn check(d: &mut MysqlDriver, ai: &AiConfig) -> Result<(), AiAccessError> {
+    if ai.hidden().is_empty() {
+        return Ok(());
+    }
+    let Some(ai_user) = ai.user() else {
+        return Err(failed("no ai.user to check"));
+    };
+    // Rule 0 first: an old MySQL has no CURRENT_ROLE(), so reading it would fail with a
+    // function error instead of naming the version.
+    let server = d.server();
+    let rows = d
+        .catalog("SELECT CURRENT_USER()")
+        .await
+        .map_err(catalog_failed)?;
+    let account = rows
+        .first()
+        .map(|r| text(r, 0))
+        .transpose()
+        .map_err(catalog_failed)?
+        .unwrap_or_default();
+    rule_zero(server, &account, ai_user)?;
+    let rows = d
+        .catalog("SELECT CURRENT_ROLE()")
+        .await
+        .map_err(catalog_failed)?;
+    let recorded = rows
+        .first()
+        .map(|r| cell(r, 0))
+        .transpose()
+        .map_err(catalog_failed)?
+        .flatten();
+
+    // Every state below changes the active role, so the restore runs whatever they return.
+    let found = walk_states(d, ai, server.flavor, &account).await;
+    let restored = restore(d, server.flavor, recorded.as_deref()).await;
+    match (found, restored) {
+        // A finding or a failed walk is what the user must fix first; the session is refused
+        // either way, so a failed restore behind it changes nothing.
+        (Err(e), _) => Err(e),
+        (Ok(()), restored) => restored,
+    }
+}
+
+/// Runs the rules in each role state the login can reach and returns the first state's verdict.
+async fn walk_states(
+    d: &mut MysqlDriver,
+    ai: &AiConfig,
+    flavor: Flavor,
+    account: &str,
+) -> Result<(), AiAccessError> {
+    // MySQL: one state with every granted role active. MariaDB: no role, then each role
+    // granted directly to this account, sorted, since SET ROLE takes one role at a time.
+    let mut states: Vec<(String, Option<String>)> = Vec::new();
+    if flavor == Flavor::Mysql {
+        states.push(("SET ROLE ALL".to_owned(), None));
+    } else {
+        states.push(("SET ROLE NONE".to_owned(), None));
+        let rows = d
+            .catalog_bound(
+                "SELECT ROLE_NAME FROM information_schema.APPLICABLE_ROLES WHERE GRANTEE = ?",
+                &[account],
+            )
+            .await
+            .map_err(catalog_failed)?;
+        let mut roles = rows
+            .iter()
+            .map(|r| text(r, 0))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(catalog_failed)?;
+        roles.sort();
+        roles.dedup();
+        for r in roles {
+            states.push((
+                format!("SET ROLE {}", quote_ident(Engine::Mysql, &r)),
+                Some(r),
+            ));
+        }
+    }
+    for (set, role) in &states {
+        d.catalog(set).await.map_err(catalog_failed)?;
+        let findings = state_findings(d, ai, flavor, account).await?;
+        if let Some(e) = verdict(findings, ai.hidden(), account, role.as_deref()) {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// Puts back the recorded role and proves it took: a mismatch or error refuses the session.
+async fn restore(
+    d: &mut MysqlDriver,
+    flavor: Flavor,
+    recorded: Option<&str>,
+) -> Result<(), AiAccessError> {
+    d.catalog(&restore_sql(flavor, recorded))
+        .await
+        .map_err(catalog_failed)?;
+    let rows = d
+        .catalog("SELECT CURRENT_ROLE()")
+        .await
+        .map_err(catalog_failed)?;
+    let now = rows
+        .first()
+        .map(|r| cell(r, 0))
+        .transpose()
+        .map_err(catalog_failed)?
+        .flatten();
+    // MySQL prints NONE for no role, never NULL.
+    let same = if flavor == Flavor::Mysql {
+        now.as_deref().unwrap_or("NONE") == recorded.unwrap_or("NONE")
+    } else {
+        now.as_deref() == recorded
+    };
+    if same {
+        Ok(())
+    } else {
+        Err(failed("the check could not put the session's role back"))
+    }
+}
+
+/// Rules 1 and 2 for every hidden column, in the current role state.
+async fn state_findings(
+    d: &mut MysqlDriver,
+    ai: &AiConfig,
+    _flavor: Flavor,
+    _account: &str,
+) -> Result<Vec<MyFinding>, AiAccessError> {
+    let mut findings = Vec::new();
+    for (ix, hidden) in ai.hidden().iter().enumerate() {
+        let (Some(schema), table) = (hidden.schema(), hidden.table()) else {
+            return Err(failed(&format!("hidden column {hidden} has no database")));
+        };
+        // Rule 1: the column must be visible. The catalog's `=` may fold case, so the exact
+        // database and table compare happens here; the column ignores ASCII case.
+        let rows = d
+            .catalog_bound(
+                "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, PRIVILEGES, GENERATION_EXPRESSION \
+                 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+                &[schema, table],
+            )
+            .await
+            .map_err(catalog_failed)?;
+        let mut stored = None;
+        for row in &rows {
+            let (s, t, c) = (
+                text(row, 0).map_err(catalog_failed)?,
+                text(row, 1).map_err(catalog_failed)?,
+                text(row, 2).map_err(catalog_failed)?,
+            );
+            if s == schema && t == table && c.eq_ignore_ascii_case(hidden.column()) {
+                stored = Some(c);
+            }
+        }
+        let Some(column) = stored else {
+            findings.push(MyFinding::Unseen { column: ix });
+            continue;
+        };
+        // Rule 2: the server must refuse to read it. Denied (1142, 1143) is the pass; an
+        // unknown column (1054) means the name drifted; anything else is not a verdict.
+        let probe = format!(
+            "SELECT {} FROM {}.{} LIMIT 0",
+            quote_ident(Engine::Mysql, &column),
+            quote_ident(Engine::Mysql, schema),
+            quote_ident(Engine::Mysql, table),
+        );
+        match d.catalog(&probe).await {
+            Ok(_) => findings.push(MyFinding::Column { column: ix }),
+            Err(IntrospectError::Execute(ExecuteError::Database { code, .. }))
+                if code == "1142" || code == "1143" => {}
+            Err(IntrospectError::Execute(ExecuteError::Database { code, .. }))
+                if code == "1054" =>
+            {
+                findings.push(MyFinding::Missing { column: ix });
+            }
+            Err(e) => return Err(catalog_failed(e)),
+        }
+    }
+    Ok(findings)
 }
 
 #[cfg(test)]

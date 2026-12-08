@@ -609,6 +609,19 @@ impl MysqlDriver {
         Ok(self.ask(sql.to_owned(), Vec::new()).await?.rows)
     }
 
+    /// As `catalog`, with `params` bound as text (binary protocol); select only text columns.
+    pub(crate) async fn catalog_bound(
+        &mut self,
+        sql: &str,
+        params: &[&str],
+    ) -> Result<Vec<Row>, IntrospectError> {
+        let values = params
+            .iter()
+            .map(|p| Value::Bytes(p.as_bytes().to_vec()))
+            .collect();
+        Ok(self.ask(sql.to_owned(), values).await?.rows)
+    }
+
     /// Settles what earlier statements owe, spending every earlier cancel; as for `ask`, only
     /// a lost session fails it.
     pub(crate) async fn prepare_explain(&mut self) -> Result<(), ExecuteError> {
@@ -852,7 +865,12 @@ impl Driver for MysqlDriver {
         let opts: Opts = OptsBuilder::default()
             .ip_or_hostname(conn.host().unwrap_or("localhost"))
             .tcp_port(conn.port().unwrap_or(3306))
-            .user(conn.user())
+            .user(
+                conn.ai()
+                    .and_then(|ai| ai.user())
+                    .filter(|_| params.ai)
+                    .or(conn.user()),
+            )
             .pass(params.secret.map(|s| s.expose()))
             .db_name(conn.database())
             .prefer_socket(false)
