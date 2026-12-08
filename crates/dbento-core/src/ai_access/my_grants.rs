@@ -20,9 +20,21 @@ pub(crate) enum GrantLine {
     Object {
         database: String,
         privileges: Vec<Privilege>,
+        target: Target,
     },
     /// A role grant, a PROXY grant, a partial-revoke `REVOKE` line, or MariaDB's `SET DEFAULT ROLE`.
     Ignored,
+}
+
+/// What an object grant is on: a database or table, or one routine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Target {
+    Table,
+    /// `kind`: "PROCEDURE", "FUNCTION", "PACKAGE" or "PACKAGE BODY"; `name` unquoted.
+    Routine {
+        kind: &'static str,
+        name: String,
+    },
 }
 
 /// A line of no known shape. Carries nothing, so no line text can leak through it.
@@ -283,10 +295,14 @@ pub(crate) fn classify(line: &str) -> Result<GrantLine, Unrecognised> {
         [Token::Punct('*'), Token::Punct('.'), Token::Punct('*')] => {
             Ok(GrantLine::Global(privileges))
         }
-        _ => Ok(GrantLine::Object {
-            database: object_database(target)?,
-            privileges,
-        }),
+        _ => {
+            let (database, target) = object_target(target)?;
+            Ok(GrantLine::Object {
+                database,
+                privileges,
+                target,
+            })
+        }
     }
 }
 
@@ -325,26 +341,37 @@ fn lookup(name: &str) -> Privilege {
         .map_or(Privilege::Unknown, |k| Privilege::Known(k))
 }
 
-/// The database of an object target: an optional object kind, then `<db>.<object>`.
-fn object_database(target: &[Token]) -> Result<String, Unrecognised> {
-    let target = match target {
-        [p, b, rest @ ..] if p.is_word("PACKAGE") && b.is_word("BODY") => rest,
-        [k, rest @ ..]
-            if ["TABLE", "PROCEDURE", "FUNCTION", "PACKAGE"]
-                .iter()
-                .any(|kind| k.is_word(kind)) =>
-        {
-            rest
+/// The database and target of an object grant: an optional object kind, then `<db>.<object>`.
+fn object_target(target: &[Token]) -> Result<(String, Target), Unrecognised> {
+    let (kind, rest) = match target {
+        [p, b, rest @ ..] if p.is_word("PACKAGE") && b.is_word("BODY") => {
+            (Some("PACKAGE BODY"), rest)
         }
-        whole => whole,
+        [k, rest @ ..] if k.is_word("TABLE") => (None, rest),
+        [k, rest @ ..] => match ["PROCEDURE", "FUNCTION", "PACKAGE"]
+            .into_iter()
+            .find(|kind| k.is_word(kind))
+        {
+            Some(kind) => (Some(kind), rest),
+            None => (None, target),
+        },
+        [] => (None, target),
     };
-    match target {
-        [db, Token::Punct('.'), object]
-            if object.name().is_some() || *object == Token::Punct('*') =>
-        {
-            db.name().map(str::to_owned).ok_or(Unrecognised)
-        }
-        _ => Err(Unrecognised),
+    let [db, Token::Punct('.'), object] = rest else {
+        return Err(Unrecognised);
+    };
+    let database = db.name().map(str::to_owned).ok_or(Unrecognised)?;
+    match (kind, object.name()) {
+        (None, Some(_)) => Ok((database, Target::Table)),
+        (None, None) if *object == Token::Punct('*') => Ok((database, Target::Table)),
+        (Some(kind), Some(name)) => Ok((
+            database,
+            Target::Routine {
+                kind,
+                name: name.to_owned(),
+            },
+        )),
+        (None | Some(_), None) => Err(Unrecognised),
     }
 }
 
@@ -385,6 +412,7 @@ pub(crate) fn server_privilege(line: &GrantLine) -> Option<(Privilege, bool)> {
         GrantLine::Object {
             database,
             privileges,
+            ..
         } if reaches_system_database(database) => privileges.first().map(|p| (*p, false)),
         GrantLine::Object { .. } | GrantLine::Ignored => None,
     }
@@ -392,7 +420,9 @@ pub(crate) fn server_privilege(line: &GrantLine) -> Option<(Privilege, bool)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GrantLine, Privilege, classify, reaches_system_database, server_privilege};
+    use super::{
+        GrantLine, Privilege, Target, classify, reaches_system_database, server_privilege,
+    };
     use Privilege::{Known, Unknown};
 
     const HASH: &str = "*3A9B8D0F2C2C1A2B3C4D5E6F7A8B9C0D1E2F3A4B";
@@ -401,6 +431,23 @@ mod tests {
         GrantLine::Object {
             database: database.to_owned(),
             privileges: privileges.to_vec(),
+            target: Target::Table,
+        }
+    }
+
+    fn routine(
+        database: &str,
+        kind: &'static str,
+        name: &str,
+        privileges: &[Privilege],
+    ) -> GrantLine {
+        GrantLine::Object {
+            database: database.to_owned(),
+            privileges: privileges.to_vec(),
+            target: Target::Routine {
+                kind,
+                name: name.to_owned(),
+            },
         }
     }
 
@@ -459,15 +506,37 @@ mod tests {
             ),
             (
                 "GRANT EXECUTE, ALTER ROUTINE ON PROCEDURE `p`.`peek` TO `ai`@`%`",
-                obj("p", &[Known("EXECUTE"), Known("ALTER ROUTINE")]),
+                routine(
+                    "p",
+                    "PROCEDURE",
+                    "peek",
+                    &[Known("EXECUTE"), Known("ALTER ROUTINE")],
+                ),
             ),
             (
                 "GRANT EXECUTE ON FUNCTION `p`.`f` TO `ai`@`%`",
-                obj("p", &[Known("EXECUTE")]),
+                routine("p", "FUNCTION", "f", &[Known("EXECUTE")]),
             ),
             (
                 "GRANT EXECUTE ON PACKAGE BODY `p`.`k` TO `ai`@`%`",
-                obj("p", &[Known("EXECUTE")]),
+                routine("p", "PACKAGE BODY", "k", &[Known("EXECUTE")]),
+            ),
+            (
+                "GRANT EXECUTE ON PACKAGE p.k TO `ai`@`%`",
+                routine("p", "PACKAGE", "k", &[Known("EXECUTE")]),
+            ),
+            (
+                "GRANT EXECUTE ON PROCEDURE `p`.`peek` TO `r_exec`@`%` WITH GRANT OPTION",
+                routine(
+                    "p",
+                    "PROCEDURE",
+                    "peek",
+                    &[Known("EXECUTE"), Known("GRANT OPTION")],
+                ),
+            ),
+            (
+                "GRANT SELECT ON TABLE `p`.`t` TO `ai`@`%`",
+                obj("p", &[Known("SELECT")]),
             ),
             (
                 "GRANT SELECT, INSERT ON `p`.`u` TO `ai`@`%` WITH GRANT OPTION",
@@ -535,10 +604,22 @@ mod tests {
             format!("GRANT USAGE ON *.* TO `ai`@`%` IDENTIFIED BY PASSWORD '{HASH}'"),
             format!("GRANT FROB ON *.* TO `ai`@`%` IDENTIFIED BY PASSWORD '{HASH}'"),
             format!("GARBLED '{HASH}'"),
+            format!(
+                "GRANT EXECUTE ON FUNCTION `p`.`f` TO `ai`@`%` IDENTIFIED BY PASSWORD '{HASH}'"
+            ),
         ] {
             let shown = format!("{:?}", classify(&line));
             assert!(!shown.contains("3A9B8D"), "{shown}");
         }
+        // A routine target keeps its kind, database and name, and nothing of the grantee.
+        let shown = format!(
+            "{:?}",
+            classify("GRANT EXECUTE ON PROCEDURE `p`.`peek` TO `granteex`@`hostx`")
+        );
+        assert!(
+            !shown.contains("granteex") && !shown.contains("hostx"),
+            "{shown}"
+        );
     }
 
     #[test]

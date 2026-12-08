@@ -232,3 +232,52 @@ async fn live_grant_lines_with_limits_admin_roles_and_default_roles_pass() {
             .unwrap_or_else(|e| panic!("{flavor:?}: {e}"));
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn routines_granted_through_a_role_pass_only_when_seen_as_invoker() {
+    let definer_proc = "CREATE PROCEDURE {db}.peek() SQL SECURITY DEFINER SELECT email FROM {db}.t";
+    let definer_fn = "CREATE FUNCTION {db}.f(i INT) RETURNS VARCHAR(50) READS SQL DATA SQL SECURITY DEFINER RETURN (SELECT email FROM {db}.t WHERE id = i)";
+    let invoker = "CREATE PROCEDURE {db}.inv() SQL SECURITY INVOKER SELECT 1";
+    // MySQL leaves a routine granted only through a role out of ROUTINES, so the grant line
+    // alone must fail it; MariaDB shows it, so an INVOKER one passes there.
+    let cases: [(MyFlavor, &str, &str, Option<&str>); 4] = [
+        (
+            Mysql,
+            definer_proc,
+            "PROCEDURE {db}.peek",
+            Some("PROCEDURE"),
+        ),
+        (Mysql, definer_fn, "FUNCTION {db}.f", Some("FUNCTION")),
+        (Mysql, invoker, "PROCEDURE {db}.inv", Some("PROCEDURE")),
+        (Mariadb, invoker, "PROCEDURE {db}.inv", None),
+    ];
+    for (flavor, create, object, fails_as) in cases {
+        let fx = AiMy::new(flavor).await;
+        let r = fx.db.role("rx").await;
+        fx.admin(&format!(
+            "{create}; GRANT EXECUTE ON {object} TO {r}; GRANT {r} TO {{ai}}"
+        ))
+        .await;
+        let checked = fx.check(&["t.email"]).await;
+        match fails_as {
+            Some(kind) => {
+                let err = checked
+                    .err()
+                    .unwrap_or_else(|| panic!("{object} through a role passed on {flavor:?}"));
+                assert!(
+                    matches!(&err, E::Routine { remedy, .. } if remedy.starts_with(&format!("REVOKE EXECUTE ON {kind}"))),
+                    "{object} on {flavor:?}: {err}"
+                );
+            }
+            None => checked.unwrap_or_else(|e| panic!("{object} on {flavor:?}: {e}")),
+        }
+    }
+    let fx = AiMy::new(Mysql).await;
+    fx.admin(&format!(
+        "{invoker}; GRANT EXECUTE ON PROCEDURE {{db}}.inv TO {{ai}}"
+    ))
+    .await;
+    fx.check(&["t.email"])
+        .await
+        .unwrap_or_else(|e| panic!("a directly granted INVOKER routine: {e}"));
+}

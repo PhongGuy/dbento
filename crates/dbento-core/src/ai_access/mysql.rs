@@ -2,7 +2,7 @@
 //! the remedies they name, and the session checks around the role walk.
 
 use crate::ai_access::AiAccessError;
-use crate::ai_access::my_grants::{Privilege, classify, server_privilege};
+use crate::ai_access::my_grants::{GrantLine, Privilege, Target, classify, server_privilege};
 use crate::introspect::{IntrospectError, quote_ident};
 use crate::mysql::MysqlDriver;
 use crate::mysql::catalog::{cell, text};
@@ -34,10 +34,12 @@ pub(crate) enum MyFinding {
         name: String,
     },
     /// `kind`: "PROCEDURE", "FUNCTION", "PACKAGE" or "PACKAGE BODY".
+    /// `seen`: listed in ROUTINES as DEFINER; otherwise known only from a grant line.
     Routine {
         schema: String,
         name: String,
         kind: &'static str,
+        seen: bool,
     },
     Histogram {
         column: usize,
@@ -177,14 +179,26 @@ pub(crate) fn verdict(
                 view,
             }
         }
-        MyFinding::Routine { schema, name, kind } => {
+        MyFinding::Routine {
+            schema,
+            name,
+            kind,
+            seen,
+        } => {
             let routine = object(&schema, &name);
+            let remedy = if seen {
+                format!(
+                    "REVOKE EXECUTE ON {kind} {routine} FROM {who}, or ALTER {kind} {routine} SQL SECURITY INVOKER"
+                )
+            } else {
+                format!(
+                    "REVOKE EXECUTE ON {kind} {routine} FROM {who} or the role that grants it; if it is SQL SECURITY INVOKER, grant EXECUTE to {who} directly instead, since MySQL hides routines granted only through a role from the check"
+                )
+            };
             AiAccessError::Routine {
                 column: first.to_string(),
                 role: holder,
-                remedy: format!(
-                    "REVOKE EXECUTE ON {kind} {routine} FROM {who}, or ALTER {kind} {routine} SQL SECURITY INVOKER"
-                ),
+                remedy,
                 routine,
             }
         }
@@ -386,8 +400,8 @@ async fn state_findings(
     account: &str,
 ) -> Result<Vec<MyFinding>, AiAccessError> {
     let mut findings = Vec::new();
-    grant_findings(d, &mut findings).await?;
-    definer_findings(d, account, &mut findings).await?;
+    let routines = grant_findings(d, &mut findings).await?;
+    definer_findings(d, account, &routines, &mut findings).await?;
     for (ix, hidden) in ai.hidden().iter().enumerate() {
         let (Some(schema), table) = (hidden.schema(), hidden.table()) else {
             return Err(failed(&format!("hidden column {hidden} has no database")));
@@ -433,9 +447,11 @@ async fn state_findings(
         }
         // Rule 3: MariaDB's HANDLER reads every column of a table once any one is selectable.
         if flavor == Flavor::Mariadb
-            && columns
-                .iter()
-                .any(|(_, privileges, _)| privileges.split(',').any(|p| p.trim() == "select"))
+            && columns.iter().any(|(_, privileges, _)| {
+                privileges
+                    .split(',')
+                    .any(|p| p.trim().eq_ignore_ascii_case("select"))
+            })
         {
             findings.push(MyFinding::Handler { column: ix });
         }
@@ -514,12 +530,17 @@ async fn probe(
     }
 }
 
+/// A routine some grant line names: kind, database and name.
+type GrantedRoutine = (&'static str, String, String);
+
 /// Rules 4 and 5 over `SHOW GRANTS`, which in a role state includes the active roles'
-/// privileges. A line of unknown shape refuses, since it could grant anything.
+/// privileges, returning the routines the lines grant for rule 9. A line of unknown shape
+/// refuses, since it could grant anything.
 async fn grant_findings(
     d: &mut MysqlDriver,
     findings: &mut Vec<MyFinding>,
-) -> Result<(), AiAccessError> {
+) -> Result<Vec<GrantedRoutine>, AiAccessError> {
+    let mut routines = Vec::new();
     let rows = d.catalog("SHOW GRANTS").await.map_err(catalog_failed)?;
     for row in &rows {
         // Never echo the line: on MariaDB it can carry the password hash.
@@ -532,8 +553,16 @@ async fn grant_findings(
         if let Some((privilege, global)) = server_privilege(&grant) {
             findings.push(MyFinding::Server { privilege, global });
         }
+        if let GrantLine::Object {
+            database,
+            target: Target::Routine { kind, name },
+            ..
+        } = grant
+        {
+            routines.push((kind, database, name));
+        }
     }
-    Ok(())
+    Ok(routines)
 }
 
 /// Rules 8 and 9: a view or routine running with another account's rights can read what this
@@ -541,6 +570,7 @@ async fn grant_findings(
 async fn definer_findings(
     d: &mut MysqlDriver,
     account: &str,
+    granted: &[GrantedRoutine],
     findings: &mut Vec<MyFinding>,
 ) -> Result<(), AiAccessError> {
     let rows = d
@@ -558,25 +588,49 @@ async fn definer_findings(
             });
         }
     }
+    // Every routine row is read, so a granted routine that ROUTINES shows is judged by its row;
+    // one ROUTINES leaves out (MySQL, granted through a role) is judged by its grant alone.
     let rows = d
         .catalog(
-            "SELECT ROUTINE_SCHEMA, ROUTINE_NAME, DEFINER, ROUTINE_TYPE FROM information_schema.ROUTINES \
-             WHERE SECURITY_TYPE = 'DEFINER'",
+            "SELECT ROUTINE_SCHEMA, ROUTINE_NAME, DEFINER, ROUTINE_TYPE, SECURITY_TYPE \
+             FROM information_schema.ROUTINES",
         )
         .await
         .map_err(catalog_failed)?;
+    let mut listed = Vec::new();
     for row in &rows {
-        if text(row, 2).map_err(catalog_failed)? != account {
-            let kind = match text(row, 3).map_err(catalog_failed)?.as_str() {
-                "FUNCTION" => "FUNCTION",
-                "PACKAGE" => "PACKAGE",
-                "PACKAGE BODY" => "PACKAGE BODY",
-                _ => "PROCEDURE",
-            };
+        let kind = match text(row, 3).map_err(catalog_failed)?.as_str() {
+            "FUNCTION" => "FUNCTION",
+            "PACKAGE" => "PACKAGE",
+            "PACKAGE BODY" => "PACKAGE BODY",
+            _ => "PROCEDURE",
+        };
+        let (schema, name) = (
+            text(row, 0).map_err(catalog_failed)?,
+            text(row, 1).map_err(catalog_failed)?,
+        );
+        if text(row, 4).map_err(catalog_failed)? == "DEFINER"
+            && text(row, 2).map_err(catalog_failed)? != account
+        {
             findings.push(MyFinding::Routine {
-                schema: text(row, 0).map_err(catalog_failed)?,
-                name: text(row, 1).map_err(catalog_failed)?,
+                schema: schema.clone(),
+                name: name.clone(),
                 kind,
+                seen: true,
+            });
+        }
+        listed.push((kind, schema, name));
+    }
+    for (kind, schema, name) in granted {
+        let shown = listed
+            .iter()
+            .any(|(k, s, n)| k == kind && s == schema && n.eq_ignore_ascii_case(name));
+        if !shown {
+            findings.push(MyFinding::Routine {
+                schema: schema.clone(),
+                name: name.clone(),
+                kind,
+                seen: false,
             });
         }
     }
@@ -621,6 +675,7 @@ mod tests {
                 schema: "shop".into(),
                 name: "peek".into(),
                 kind: "PROCEDURE",
+                seen: true,
             },
             view(),
             MyFinding::Column { column: 0 },
@@ -683,6 +738,7 @@ mod tests {
             schema: "shop".into(),
             name: name.into(),
             kind: "FUNCTION",
+            seen: true,
         };
         let e = verdict(vec![routine("zz"), routine("aa")], &hidden(), ME, None).unwrap();
         assert!(
@@ -772,6 +828,7 @@ mod tests {
                 schema: "shop".into(),
                 name: "peek".into(),
                 kind,
+                seen: true,
             });
             assert!(
                 matches!(&e, AiAccessError::Routine { routine, .. } if routine == "`shop`.`peek`"),
@@ -784,6 +841,24 @@ mod tests {
                 )
             );
         }
+        // A routine granted through a MySQL role is missing from ROUTINES, so its security
+        // type is unknown and the fix covers both.
+        let e = one(MyFinding::Routine {
+            schema: "shop".into(),
+            name: "peek".into(),
+            kind: "FUNCTION",
+            seen: false,
+        });
+        assert!(
+            matches!(&e, AiAccessError::Routine { routine, .. } if routine == "`shop`.`peek`"),
+            "{e}"
+        );
+        assert_eq!(
+            e.remedy(),
+            Some(
+                "REVOKE EXECUTE ON FUNCTION `shop`.`peek` FROM 'dbento_ai'@'%' or the role that grants it; if it is SQL SECURITY INVOKER, grant EXECUTE to 'dbento_ai'@'%' directly instead, since MySQL hides routines granted only through a role from the check"
+            )
+        );
         let e = one(MyFinding::Histogram { column: 0 });
         assert!(
             matches!(&e, AiAccessError::Histogram { table, .. } if table == "`shop`.`users`"),
