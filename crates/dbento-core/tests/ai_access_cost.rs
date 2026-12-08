@@ -50,8 +50,8 @@ async fn hidden_column_check_cost_on_postgres() {
         return;
     };
     let config = tokio_postgres::Config::from_str(&url).unwrap();
-    let host = match &config.get_hosts()[0] {
-        tokio_postgres::config::Host::Tcp(h) => h.clone(),
+    let host = match config.get_hosts().first() {
+        Some(tokio_postgres::config::Host::Tcp(h)) => h.clone(),
         other => panic!("needs a TCP host, got {other:?}"),
     };
     let port = config.get_ports().first().copied().unwrap_or(5432);
