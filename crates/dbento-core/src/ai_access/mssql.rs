@@ -6,6 +6,8 @@ use crate::introspect::{quote_ident, quote_literal};
 use crate::mssql::MssqlDriver;
 use crate::workspace::{AiConfig, Engine, HiddenColumn};
 
+#[expect(dead_code, reason = "the connection thread runs pass A")]
+pub(crate) mod pass_a;
 mod pass_b;
 mod reach;
 
@@ -112,7 +114,6 @@ pub(crate) struct Obj {
 /// A setting that lets an ownership chain or a context switch skip the AI's permissions;
 /// the strings are database names.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "pass A constructs the rest"))]
 pub(crate) enum Setting {
     ServerChaining,
     Chaining(String),
@@ -129,7 +130,6 @@ pub(crate) enum Copy {
 
 /// Where a table expression sits: a computed column, a CHECK or a DEFAULT constraint, by name.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "pass A constructs the rest"))]
 pub(crate) enum ExprPart {
     Computed(String),
     Check(String),
@@ -138,7 +138,6 @@ pub(crate) enum ExprPart {
 
 /// One finding; `column` indexes `ai.hidden`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "pass A constructs the rest"))]
 pub(crate) enum MsFinding {
     Failed {
         message: String,

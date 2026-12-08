@@ -179,7 +179,7 @@ const COPIES: &str = "SELECT CAST(t.is_tracked_by_cdc AS nvarchar(2)), \
 const COMPUTED: &str = "SELECT name FROM sys.computed_columns WHERE object_id = CAST(@P1 AS int)";
 
 /// A "0" or "1" flag cell; anything else is an answer the check cannot read.
-fn flag(cell: Option<&String>, what: &str) -> Result<bool, AiAccessError> {
+pub(super) fn flag(cell: Option<&String>, what: &str) -> Result<bool, AiAccessError> {
     match cell.map(String::as_str) {
         Some("1") => Ok(true),
         Some("0") => Ok(false),
