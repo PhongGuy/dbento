@@ -376,6 +376,12 @@ async fn container(flavor: MyFlavor, tls: Option<&ServerTls>) -> MyDb {
     launch(flavor, tls, host, |r| r, |r| r).await
 }
 
+/// A fresh container of `flavor` at the default tag, whatever URL variables say; for tests that
+/// change server-wide state.
+pub async fn my_throwaway(flavor: MyFlavor) -> MyDb {
+    container(flavor, None).await
+}
+
 /// A fresh `mysql:8.4` container on `network`, named a fresh alias, URL variables ignored;
 /// with `tls`, serving a certificate that names only the alias. Only port 3306 is published,
 /// on 127.0.0.1, where the `MyDb`'s own logins reach it without TLS.
