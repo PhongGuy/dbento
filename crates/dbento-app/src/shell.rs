@@ -5206,7 +5206,16 @@ impl Shell {
             copy = format!("{name}-copy-{n}");
             n += 1;
         }
-        self.open_connection_form(FormStart::Copy(copy, spec), window, cx);
+        let from = name.to_owned();
+        self.open_connection_form(
+            FormStart::Copy {
+                from,
+                name: copy,
+                spec,
+            },
+            window,
+            cx,
+        );
     }
 
     /// Asks once when a tab on `conn` or a child of it holds staged edits or runs a statement,
@@ -5552,7 +5561,7 @@ impl Shell {
         }
         let title = match start {
             FormStart::Edit(..) => "Edit connection",
-            FormStart::New | FormStart::Copy(..) => "New connection",
+            FormStart::New | FormStart::Copy { .. } => "New connection",
         };
         let folders = ws.folders().iter().map(|f| f.path().clone()).collect();
         let dir = ws.dir().to_path_buf();
@@ -5560,7 +5569,7 @@ impl Shell {
         let ssh_home = self.services.ssh.home().map(|h| h.dir().to_path_buf());
         let env_fallback = match &start {
             FormStart::Edit(name, _) => (self.services.env)(&secret_env_var(name)).is_some(),
-            FormStart::New | FormStart::Copy(..) => false,
+            FormStart::New | FormStart::Copy { .. } => false,
         };
         // Only an edited connection has a saved route whose hops the form can show.
         let tunnelled = match &start {
@@ -5568,7 +5577,7 @@ impl Shell {
                 .declared(name)
                 .is_some_and(|c| c.ssh().is_some())
                 .then(|| name.clone()),
-            FormStart::New | FormStart::Copy(..) => None,
+            FormStart::New | FormStart::Copy { .. } => None,
         };
         let form = cx.new(|cx| {
             let form = match start {
@@ -5576,9 +5585,15 @@ impl Shell {
                 FormStart::Edit(name, spec) => {
                     ConnectionForm::new(Some((name, spec)), folders, secrets_in_memory, window, cx)
                 }
-                FormStart::Copy(name, spec) => {
-                    ConnectionForm::copy_of(&name, spec, folders, secrets_in_memory, window, cx)
-                }
+                FormStart::Copy { from, name, spec } => ConnectionForm::copy_of(
+                    &from,
+                    &name,
+                    spec,
+                    folders,
+                    secrets_in_memory,
+                    window,
+                    cx,
+                ),
             };
             form.with_base_dir(dir)
                 .with_env_fallback(env_fallback)
@@ -6195,6 +6210,7 @@ impl Shell {
             return;
         }
         let previous = form.read(cx).previous().map(str::to_owned);
+        let copied_from = form.read(cx).copied_from().map(str::to_owned);
         let written = form
             .read(cx)
             .checked_edit(cx)
@@ -6206,10 +6222,19 @@ impl Shell {
             {
                 return Err((None, IN_USE.to_owned(), false));
             }
-            let edit = Edit::PutConnection {
-                previous: previous.clone(),
-                name: name.clone(),
-                spec,
+            // A duplicate copies its source's entry, so keys the form does not show (the AI
+            // login and hidden columns, session settings, jump hosts) are kept, never dropped.
+            let edit = match &copied_from {
+                Some(from) => Edit::CopyConnection {
+                    from: from.clone(),
+                    name: name.clone(),
+                    spec,
+                },
+                None => Edit::PutConnection {
+                    previous: previous.clone(),
+                    name: name.clone(),
+                    spec,
+                },
             };
             // A taken or malformed name is about the Name field; the rest is about the file.
             let plan = plan_edit(&ws, &edit).map_err(|e| {
@@ -8626,7 +8651,11 @@ fn ask_discard(
 enum FormStart {
     New,
     Edit(String, ConnectionSpec),
-    Copy(String, ConnectionSpec),
+    Copy {
+        from: String,
+        name: String,
+        spec: ConnectionSpec,
+    },
 }
 
 // What `write_edit` did: refused (already shown), found nothing to write, or wrote the plan.
