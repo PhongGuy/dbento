@@ -187,28 +187,13 @@ impl MsDb {
     /// The first cell of the first row as text; `None` for no row or NULL. Panics on a type
     /// other than the string, integer and bit types.
     pub async fn scalar(&self, sql: &str) -> Option<String> {
-        let mut client = self.client().await;
-        let row = client
-            .simple_query(sql)
-            .await
-            .expect("scalar query failed")
-            .into_row()
-            .await
-            .expect("scalar query failed")?;
-        let cell = row.into_iter().next()?;
-        #[allow(
-            clippy::wildcard_enum_match_arm,
-            reason = "ColumnData has too many variants to list; the rest share one arm"
-        )]
-        match cell {
-            ColumnData::String(v) => v.map(|s| s.into_owned()),
-            ColumnData::U8(v) => v.map(|n| n.to_string()),
-            ColumnData::I16(v) => v.map(|n| n.to_string()),
-            ColumnData::I32(v) => v.map(|n| n.to_string()),
-            ColumnData::I64(v) => v.map(|n| n.to_string()),
-            ColumnData::Bit(v) => v.map(|b| u8::from(b).to_string()),
-            other => panic!("scalar cannot render {other:?}"),
-        }
+        scalar_on(&mut self.client().await, sql).await
+    }
+
+    /// [`MsDb::scalar`] as `user` with `password` on this database.
+    pub async fn scalar_as(&self, user: &str, password: &str, sql: &str) -> Option<String> {
+        let config = config(&self.host, self.port, user, password, &self.database);
+        scalar_on(&mut connect(config).await, sql).await
     }
 
     fn config(&self, database: &str) -> Config {
@@ -257,6 +242,31 @@ impl Drop for MsDb {
             Ok(Err(e)) => eprintln!("dbento-testkit: cannot drop {}: {e}", self.database),
             Err(_) => eprintln!("dbento-testkit: dropping {} panicked", self.database),
         }
+    }
+}
+
+/// The first cell of the first row of `sql` on `client`, rendered as [`MsDb::scalar`] says.
+async fn scalar_on(client: &mut Client<Compat<TcpStream>>, sql: &str) -> Option<String> {
+    let row = client
+        .simple_query(sql)
+        .await
+        .expect("scalar query failed")
+        .into_row()
+        .await
+        .expect("scalar query failed")?;
+    let cell = row.into_iter().next()?;
+    #[allow(
+        clippy::wildcard_enum_match_arm,
+        reason = "ColumnData has too many variants to list; the rest share one arm"
+    )]
+    match cell {
+        ColumnData::String(v) => v.map(|s| s.into_owned()),
+        ColumnData::U8(v) => v.map(|n| n.to_string()),
+        ColumnData::I16(v) => v.map(|n| n.to_string()),
+        ColumnData::I32(v) => v.map(|n| n.to_string()),
+        ColumnData::I64(v) => v.map(|n| n.to_string()),
+        ColumnData::Bit(v) => v.map(|b| u8::from(b).to_string()),
+        other => panic!("scalar cannot render {other:?}"),
     }
 }
 
@@ -350,11 +360,25 @@ pub async fn mssql_db() -> MsDb {
     }
 }
 
+/// Ok when a fresh container may start under `env`: `DBENTO_MSSQL_URL` is ignored, so only the
+/// licence variable counts; otherwise `ms_source`'s error.
+fn container_source(env: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    ms_source(|k| (k != URL_VAR).then(|| env(k)).flatten()).map(|_| ())
+}
+
+/// A fresh container with a fresh database, `DBENTO_MSSQL_URL` ignored, for a test that changes
+/// server- or database-wide security state no other test may see. Panics like `mssql_tls`.
+pub async fn mssql_fresh() -> MsDb {
+    if let Err(e) = container_source(|k| std::env::var(k).ok()) {
+        panic!("{e}");
+    }
+    container(None).await
+}
+
 /// A fresh container, `DBENTO_MSSQL_URL` ignored, serving TLS with a "localhost" certificate
 /// from a fresh CA. The `MsDb` is on host "localhost"; the string is the CA's PEM.
 pub async fn mssql_tls() -> (MsDb, String) {
-    let source = ms_source(|k| (k != URL_VAR).then(|| std::env::var(k).ok()).flatten());
-    if let Err(e) = source {
+    if let Err(e) = container_source(|k| std::env::var(k).ok()) {
         panic!("{e}");
     }
     let tls = server_tls(&["localhost"]);
@@ -366,8 +390,7 @@ pub async fn mssql_tls() -> (MsDb, String) {
 /// `tls`, serving a certificate that names only the alias. Only port 1433 is published, on
 /// 127.0.0.1, where the `MsDb`'s own logins reach it.
 pub async fn mssql_on(network: &str, tls: bool) -> (MsDb, OnNetwork) {
-    let source = ms_source(|k| (k != URL_VAR).then(|| std::env::var(k).ok()).flatten());
-    if let Err(e) = source {
+    if let Err(e) = container_source(|k| std::env::var(k).ok()) {
         panic!("{e}");
     }
     let alias = network_alias("mssql");
@@ -728,6 +751,15 @@ mod tests {
             );
             assert!(m.contains("licen"), "{m}");
         }
+    }
+
+    #[test]
+    fn a_fresh_container_ignores_the_url_and_needs_the_licence() {
+        let url = ("DBENTO_MSSQL_URL", "mssql://sa:pw@127.0.0.1:1433");
+        let e = container_source(env(&[url])).unwrap_err();
+        assert!(e.contains("DBENTO_MSSQL_ACCEPT_EULA=Y"), "{e}");
+        assert!(container_source(env(&[("DBENTO_MSSQL_ACCEPT_EULA", "Y")])).is_ok());
+        assert!(container_source(env(&[url, ("DBENTO_MSSQL_ACCEPT_EULA", "Y")])).is_ok());
     }
 
     #[test]
