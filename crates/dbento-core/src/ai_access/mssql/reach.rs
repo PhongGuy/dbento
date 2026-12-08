@@ -115,19 +115,21 @@ pub(crate) fn copy_findings(
         let Some(f) = probe_finding(index, &blank, p) else {
             continue;
         };
+        // The probe's own refusal names the hidden column's probe, so a computed column's
+        // failure gets its own message; a column the server just listed cannot be missing.
         out.push(if matches!(f, MsFinding::Column { .. }) {
             MsFinding::Generated {
                 column: index,
                 name: name.clone(),
             }
-        } else if matches!(f, MsFinding::Failed { .. }) {
-            f
         } else {
-            // A computed column the server just listed cannot be missing; refuse, not pass.
+            let has = p.has_perms.map_or("NULL", |h| if h { "1" } else { "0" });
             MsFinding::Failed {
                 message: format!(
-                    "a computed column next to `ai.hidden` entry {} could not be probed",
-                    index + 1
+                    "the read probe of a computed column next to `ai.hidden` entry {} ended \
+                     with error {} while HAS_PERMS_BY_NAME answered {has}",
+                    index + 1,
+                    p.error
                 ),
             }
         });
@@ -135,16 +137,18 @@ pub(crate) fn copy_findings(
     out
 }
 
-/// Rules 4 and 5's facts: every non-shipped object the AI can see, in one statement.
+/// Rules 4 and 5's facts: every non-shipped object the AI can see, in one statement. SELECT and
+/// UPDATE also count when held on a single column only, since a column grant is enough to read
+/// through a chain or fire a trigger.
 const USABLE: &str = "SELECT s.name, o.name, RTRIM(o.type), \
      CAST(COALESCE(o.principal_id, s.principal_id) AS nvarchar(11)), \
-     CASE WHEN HAS_PERMS_BY_NAME(q.n, N'OBJECT', N'SELECT') = 1 THEN N'SELECT' \
+     CASE WHEN HAS_PERMS_BY_NAME(q.n, N'OBJECT', N'SELECT') = 1 OR cp.sel = 1 THEN N'SELECT' \
           WHEN HAS_PERMS_BY_NAME(q.n, N'OBJECT', N'EXECUTE') = 1 THEN N'EXECUTE' \
           WHEN HAS_PERMS_BY_NAME(q.n, N'OBJECT', N'INSERT') = 1 THEN N'INSERT' \
-          WHEN HAS_PERMS_BY_NAME(q.n, N'OBJECT', N'UPDATE') = 1 THEN N'UPDATE' \
+          WHEN HAS_PERMS_BY_NAME(q.n, N'OBJECT', N'UPDATE') = 1 OR cp.upd = 1 THEN N'UPDATE' \
           WHEN HAS_PERMS_BY_NAME(q.n, N'OBJECT', N'DELETE') = 1 THEN N'DELETE' END, \
      CAST(CASE WHEN HAS_PERMS_BY_NAME(q.n, N'OBJECT', N'INSERT') = 1 \
-               OR HAS_PERMS_BY_NAME(q.n, N'OBJECT', N'UPDATE') = 1 \
+               OR HAS_PERMS_BY_NAME(q.n, N'OBJECT', N'UPDATE') = 1 OR cp.upd = 1 \
                OR HAS_PERMS_BY_NAME(q.n, N'OBJECT', N'DELETE') = 1 THEN 1 ELSE 0 END AS nvarchar(2)), \
      CAST(ISNULL(OBJECTPROPERTY(o.object_id, 'IsIndexed'), 0) AS nvarchar(2)), \
      CAST(CASE WHEN OBJECTPROPERTY(o.object_id, 'HasAfterTrigger') = 1 \
@@ -155,14 +159,21 @@ const USABLE: &str = "SELECT s.name, o.name, RTRIM(o.type), \
                THEN 1 ELSE 0 END AS nvarchar(2)) \
      FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id \
      CROSS APPLY (SELECT QUOTENAME(s.name) + N'.' + QUOTENAME(o.name) AS n) q \
+     CROSS APPLY (SELECT \
+       CASE WHEN EXISTS (SELECT 1 FROM sys.columns c WHERE c.object_id = o.object_id \
+         AND HAS_PERMS_BY_NAME(q.n, N'OBJECT', N'SELECT', c.name, N'COLUMN') = 1) THEN 1 ELSE 0 END AS sel, \
+       CASE WHEN EXISTS (SELECT 1 FROM sys.columns c WHERE c.object_id = o.object_id \
+         AND HAS_PERMS_BY_NAME(q.n, N'OBJECT', N'UPDATE', c.name, N'COLUMN') = 1) THEN 1 ELSE 0 END AS upd) cp \
      LEFT JOIN sys.synonyms sn ON sn.object_id = o.object_id \
      WHERE o.is_ms_shipped = 0 AND o.type IN ('U','V','IF','TF','FN','P','AF','FS','FT','PC','X','SN')";
 
 /// Rule 7: whether table `@P2` is tracked by change data capture, and whether its column `@P1`
-/// is full-text indexed.
-const COPIES: &str = "SELECT CAST(is_tracked_by_cdc AS nvarchar(2)), \
-     CAST(COLUMNPROPERTY(object_id, @P1, 'IsFulltextIndexed') AS nvarchar(2)) \
-     FROM sys.tables WHERE object_id = CAST(@P2 AS int)";
+/// is in a full-text index. The catalog view exists whether or not full-text is installed.
+const COPIES: &str = "SELECT CAST(t.is_tracked_by_cdc AS nvarchar(2)), \
+     CAST(CASE WHEN EXISTS (SELECT 1 FROM sys.fulltext_index_columns f \
+       JOIN sys.columns c ON c.object_id = f.object_id AND c.column_id = f.column_id \
+       WHERE f.object_id = t.object_id AND c.name = @P1) THEN 1 ELSE 0 END AS nvarchar(2)) \
+     FROM sys.tables t WHERE t.object_id = CAST(@P2 AS int)";
 
 /// Rule 7: the computed columns of table `@P1`.
 const COMPUTED: &str = "SELECT name FROM sys.computed_columns WHERE object_id = CAST(@P1 AS int)";
@@ -229,11 +240,7 @@ pub(crate) async fn fetch_extras(
         return Err(unexpected(WHAT));
     };
     let cdc = flag(cdc.as_ref(), WHAT)?;
-    // NULL means the server would not judge the column, which the rule turns into a refusal.
-    let fulltext = match fulltext.as_deref() {
-        None => None,
-        Some(_) => Some(flag(fulltext.as_ref(), WHAT)?),
-    };
+    let fulltext = Some(flag(fulltext.as_ref(), WHAT)?);
     let mut computed = Vec::new();
     for row in rows(cat, COMPUTED, &[object_id]).await? {
         let [Some(name)] = &row[..] else {

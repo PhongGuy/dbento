@@ -94,3 +94,29 @@ async fn a_readable_computed_column_fails_until_it_is_hidden_too() {
         .await
         .unwrap_or_else(|e| panic!("{e}"));
 }
+
+#[tokio::test]
+async fn a_column_only_select_on_a_same_owner_view_fails() {
+    dbento_testkit::skip_without_mssql!();
+    let fx = AiMs::new().await;
+    fx.exec("CREATE VIEW dbo.v AS SELECT id, email FROM dbo.t")
+        .await;
+    fx.exec("GRANT SELECT ON dbo.v (id) TO dbento_ai").await;
+    assert!(
+        matches!(fx.check(EMAIL).await, Err(AiAccessError::View { view, .. }) if view == "[dbo].[v]")
+    );
+}
+
+#[tokio::test]
+async fn a_column_only_update_on_a_same_owner_table_with_a_trigger_fails() {
+    dbento_testkit::skip_without_mssql!();
+    let fx = AiMs::new().await;
+    fx.exec("CREATE TABLE dbo.w (v nvarchar(50))").await;
+    fx.exec("CREATE TABLE dbo.log (v nvarchar(50))").await;
+    fx.exec("CREATE TRIGGER dbo.copy ON dbo.w AFTER UPDATE AS INSERT dbo.log (v) SELECT email FROM dbo.t").await;
+    fx.check(EMAIL).await.unwrap_or_else(|e| panic!("{e}"));
+    fx.exec("GRANT UPDATE ON dbo.w (v) TO dbento_ai").await;
+    assert!(
+        matches!(fx.check(EMAIL).await, Err(AiAccessError::Routine { routine, .. }) if routine == "the triggers on [dbo].[w]")
+    );
+}
