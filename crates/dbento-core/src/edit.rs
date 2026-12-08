@@ -5,11 +5,12 @@
 
 use crate::folder::{FolderPath, WorkspaceItem, visible};
 use crate::workspace::{
-    Color, Databases, Engine, OpenError, SecretSource, TlsMode, Workspace, color_word, valid_name,
+    Color, Databases, Engine, HiddenColumn, OpenError, SecretSource, TlsMode, Workspace,
+    color_word, valid_name,
 };
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use toml_edit::{DocumentMut, InlineTable, Item, Key, Table, Value};
+use toml_edit::{Array, DocumentMut, InlineTable, Item, Key, Table, TableLike, Value};
 
 pub use dbento_workspace::{ConnectionSpec, ProxySpec, SshSpec};
 
@@ -59,6 +60,23 @@ pub enum Edit {
         item: WorkspaceItem,
         /// The folder it lands in; `None` is the top level.
         to: Option<FolderPath>,
+    },
+    /// Appends `column` to the connection's `ai.hidden`, creating `[connections.<name>.ai]` if
+    /// needed. `user` is written as `ai.user` only when the file has none.
+    HideFromAi {
+        /// The connection whose AI login loses the column.
+        connection: String,
+        /// The column to hide.
+        column: HiddenColumn,
+        /// The AI login to write when the file names none.
+        user: Option<String>,
+    },
+    /// Removes every `ai.hidden` entry naming `column`.
+    UnhideFromAi {
+        /// The connection whose AI login gets the column back.
+        connection: String,
+        /// The column to unhide.
+        column: HiddenColumn,
     },
 }
 
@@ -120,6 +138,14 @@ pub enum EditError {
     QueriesExist {
         /// The existing `queries/<new>/` folder, relative to the workspace directory.
         path: PathBuf,
+    },
+    /// A Postgres column can be hidden only from a named AI login, and none is set or given.
+    #[error(
+        "connection `{connection}` needs an AI login (`ai.user`) before a column can be hidden"
+    )]
+    AiLoginNeeded {
+        /// The connection without an AI login.
+        connection: String,
     },
     /// The edited file fails the workspace rules.
     #[error("{message}")]
@@ -408,6 +434,14 @@ pub fn plan_edit(ws: &Workspace, edit: &Edit) -> Result<EditPlan, EditError> {
                 deleted: false,
             });
         }
+        Edit::HideFromAi {
+            connection,
+            column,
+            user,
+        } => unchanged = hide_from_ai(ws, &mut doc, connection, column, user.as_deref())?,
+        Edit::UnhideFromAi { connection, column } => {
+            unchanged = unhide_from_ai(ws, &mut doc, connection, column)?;
+        }
     }
 
     // toml_edit always writes LF and ends with a newline, so a CRLF file is converted
@@ -690,6 +724,183 @@ fn entry_table<'a>(doc: &'a mut DocumentMut, name: &str) -> Result<&'a mut Table
         .get_mut(name)
         .and_then(Item::as_table_mut)
         .ok_or_else(|| EditError::Unmergeable { entry: name.into() })
+}
+
+/// Adds `column` to the entry's `ai.hidden`, in whichever form the file writes `ai`. Returns
+/// true when an entry already hides it, so nothing changes.
+fn hide_from_ai(
+    ws: &Workspace,
+    doc: &mut DocumentMut,
+    name: &str,
+    column: &HiddenColumn,
+    user: Option<&str>,
+) -> Result<bool, EditError> {
+    let conn = ws
+        .declared(name)
+        .ok_or_else(|| EditError::NotFound { name: name.into() })?;
+    let (engine, own_db) = (conn.engine(), conn.database());
+    let ai = conn.ai();
+    if ai.is_some_and(|ai| {
+        ai.hidden()
+            .iter()
+            .any(|h| hides_target(engine, own_db, h, column))
+    }) {
+        return Ok(true);
+    }
+    // Only a login the file lacks is written; one already there stays as it is.
+    let has_user = ai.and_then(|ai| ai.user()).is_some();
+    if engine == Engine::Postgres && !has_user && user.is_none() {
+        return Err(EditError::AiLoginNeeded {
+            connection: name.into(),
+        });
+    }
+    let new_user = user.filter(|_| !has_user);
+    let entry = entry_table(doc, name)?;
+    let Some(item) = entry.get_mut("ai") else {
+        let mut table = new_table([
+            ("user", new_user.map(Value::from)),
+            (
+                "hidden",
+                Some(Value::Array(Array::from_iter([column.to_string()]))),
+            ),
+        ]);
+        table.set_position(None);
+        table.decor_mut().set_prefix("");
+        entry.insert("ai", Item::Table(table));
+        return Ok(false);
+    };
+    let table = ai_table(item, name)?;
+    if let Some(u) = new_user {
+        table.insert("user", Item::Value(Value::from(u)));
+    }
+    match table.get_mut("hidden") {
+        None => {
+            let hidden = Array::from_iter([column.to_string()]);
+            table.insert("hidden", Item::Value(Value::Array(hidden)));
+        }
+        Some(item) => {
+            let hidden = hidden_array(item, name)?;
+            // A list of two or more keeps its layout: the new name copies the last one's
+            // leading whitespace, so a one-per-line list stays one per line.
+            let prefix = (hidden.len() >= 2)
+                .then(|| hidden.get(hidden.len() - 1))
+                .flatten()
+                .and_then(|v| v.decor().prefix().cloned());
+            hidden.push(column.to_string());
+            if let Some(prefix) = prefix
+                && let Some(last) = hidden.get_mut(hidden.len() - 1)
+            {
+                last.decor_mut().set_prefix(prefix);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Removes every `ai.hidden` entry that hides `column`, then a `hidden` left empty, then an
+/// `ai` table left empty. Returns true when no entry hid it, so nothing changes.
+fn unhide_from_ai(
+    ws: &Workspace,
+    doc: &mut DocumentMut,
+    name: &str,
+    column: &HiddenColumn,
+) -> Result<bool, EditError> {
+    let conn = ws
+        .declared(name)
+        .ok_or_else(|| EditError::NotFound { name: name.into() })?;
+    let (engine, own_db) = (conn.engine(), conn.database());
+    let entry = entry_table(doc, name)?;
+    let Some(item) = entry.get_mut("ai") else {
+        return Ok(true);
+    };
+    let table = ai_table(item, name)?;
+    let Some(item) = table.get_mut("hidden") else {
+        return Ok(true);
+    };
+    let hidden = hidden_array(item, name)?;
+    // Entries are matched by the engine's name rule, never by text, since the target is built
+    // from the schema tree and may differ in case or database part from what the file holds.
+    let doomed: Vec<usize> = hidden
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| {
+            v.as_str()
+                .and_then(|text| HiddenColumn::parse(text, engine).ok())
+                .is_some_and(|h| hides_target(engine, own_db, &h, column))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if doomed.is_empty() {
+        return Ok(true);
+    }
+    // The new first element takes over the removed first one's leading whitespace, so a
+    // one-line list never opens with a space and a one-per-line list keeps its indent.
+    let first_prefix = hidden.get(0).and_then(|v| v.decor().prefix().cloned());
+    for &i in doomed.iter().rev() {
+        hidden.remove(i);
+    }
+    if doomed.first() == Some(&0)
+        && let Some(prefix) = first_prefix
+        && let Some(first) = hidden.get_mut(0)
+    {
+        first.decor_mut().set_prefix(prefix);
+    }
+    if hidden.is_empty() {
+        table.remove("hidden");
+    }
+    if table.is_empty() {
+        entry.remove("ai");
+    }
+    Ok(false)
+}
+
+/// The entry's `ai`, written as a header table, dotted keys or an inline table alike.
+fn ai_table<'a>(item: &'a mut Item, name: &str) -> Result<&'a mut dyn TableLike, EditError> {
+    item.as_table_like_mut()
+        .ok_or_else(|| EditError::Unmergeable {
+            entry: format!("{name}.ai"),
+        })
+}
+
+/// The `ai.hidden` list; anything but an array cannot be edited.
+fn hidden_array<'a>(item: &'a mut Item, name: &str) -> Result<&'a mut Array, EditError> {
+    item.as_array_mut().ok_or_else(|| EditError::Unmergeable {
+        entry: format!("{name}.ai"),
+    })
+}
+
+/// Whether the entry `h` hides `target` on a connection whose own database is `own_db`, by
+/// the rule `AiConfig::hides` applies: a 3-part target names the connection's own database.
+fn hides_target(
+    engine: Engine,
+    own_db: Option<&str>,
+    h: &HiddenColumn,
+    target: &HiddenColumn,
+) -> bool {
+    match engine {
+        Engine::Postgres => {
+            h.schema() == target.schema()
+                && h.table() == target.table()
+                && h.column() == target.column()
+                && match target.database().or(own_db) {
+                    Some(d) => h.applies_to(d),
+                    None => h.database().is_none(),
+                }
+        }
+        Engine::Sqlite => {
+            h.table().eq_ignore_ascii_case(target.table())
+                && h.column().eq_ignore_ascii_case(target.column())
+        }
+        Engine::Mysql
+        | Engine::Mssql
+        | Engine::Duckdb
+        | Engine::Mongodb
+        | Engine::Surrealdb
+        | Engine::Redis
+        | Engine::Dynamodb
+        | Engine::S3
+        | Engine::Libsql => false,
+    }
 }
 
 /// Renames the connection's entry in place.

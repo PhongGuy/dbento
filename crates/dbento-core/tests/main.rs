@@ -42,6 +42,7 @@ mod dynamo_engine;
 mod dynamo_session;
 mod dynamo_shell_seams;
 mod edit;
+mod edit_ai;
 mod edit_apply;
 mod edit_folders;
 mod edit_proxy;
