@@ -427,8 +427,8 @@ refused with `parse`.
 
 On MySQL and MariaDB, grant the AI login ``REFERENCES (`col`)`` on each hidden column. It shows
 the column to the login and reads nothing, so a typo in a name fails the check instead of hiding
-nothing. On MariaDB a hidden column hides its whole table, since `HANDLER` reads every column once
-the login can select any. Also on MariaDB, if the marker was the login's only grant on the
+nothing. On MariaDB a hidden column hides its whole table, since `HANDLER` in older releases reads
+every column once the login can select any. Also on MariaDB, if the marker was the login's only grant on the
 database, revoking it leaves a login that cannot connect with that database selected: the session
 fails with a connection error (access denied to the database) instead of the missing-marker
 message. Grant the marker back.

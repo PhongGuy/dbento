@@ -177,7 +177,7 @@ async fn roles_are_checked_in_each_state_and_mariadb_names_the_role() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn mariadb_handler_reads_a_hidden_column_and_its_hash_never_shows() {
+async fn mariadb_handler_reads_a_hidden_column_or_is_refused_and_its_hash_never_shows() {
     let fx = AiMy::new(Mariadb).await;
     let ws = fx.workspace(&fx.login, &["t.email"]);
     fx.admin("GRANT SELECT (id) ON {db}.t TO {ai}").await;
@@ -195,21 +195,24 @@ async fn mariadb_handler_reads_a_hidden_column_and_its_hash_never_shows() {
         Limits::default(),
     )
     .await;
-    let read = match ran.as_slice() {
-        [Ok(_), Ok(read), ..] => read,
-        _ => panic!(
-            "HANDLER OPEN or READ failed: {:?}",
-            ran.iter()
-                .map(|r| r.as_ref().err().map(ToString::to_string))
-                .collect::<Vec<_>>()
-        ),
+    // Older MariaDB releases let HANDLER read every column to a login holding SELECT on one,
+    // which is why MariaDB hides whole tables; newer patch releases refuse the OPEN instead.
+    // Either way the hidden value must come from HANDLER or not at all.
+    let errors = |ran: &[Result<_, dbento_core::ExecuteError>]| {
+        ran.iter()
+            .map(|r| r.as_ref().err().map(ToString::to_string))
+            .collect::<Vec<_>>()
     };
-    assert!(
-        read.rows[0]
-            .iter()
-            .any(|c| matches!(c, Cell::Text(t) if t == "alice@x.com")),
-        "HANDLER is why MariaDB hides the table"
-    );
+    match ran.as_slice() {
+        [Ok(_), Ok(read), ..] => assert!(
+            read.rows[0]
+                .iter()
+                .any(|c| matches!(c, Cell::Text(t) if t == "alice@x.com")),
+            "an open HANDLER reads the hidden column"
+        ),
+        [Err(e)] => assert!(e.to_string().contains("(1142)"), "{:?}", errors(&ran)),
+        _ => panic!("unexpected HANDLER results: {:?}", errors(&ran)),
+    }
     s.close().await.unwrap();
     fx.admin("REVOKE SELECT (id) ON {db}.t FROM {ai}; GRANT FILE ON *.* TO {ai}")
         .await;
