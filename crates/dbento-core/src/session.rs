@@ -1238,26 +1238,25 @@ pub struct Session {
     ssh: Option<Arc<SshLink>>,
 }
 
-/// The verdict for an engine without a hidden-column check: SQL Server passes while nothing is
-/// hidden, since there is nothing for a check to find; anything else fails closed.
-fn unchecked_engine(engine: Engine, ai: &AiConfig) -> Result<(), AiAccessError> {
-    if engine == Engine::Mssql && ai.hidden().is_empty() {
-        return Ok(());
-    }
+/// The verdict for an engine without a hidden-column check: it fails closed.
+fn unchecked_engine(engine: Engine) -> Result<(), AiAccessError> {
     Err(AiAccessError::CheckFailed {
         message: format!("hidden columns are not supported on {}", engine.name()),
     })
 }
 
 impl Session {
-    /// The hidden-column check for this session's engine: Postgres, SQLite and MySQL have one;
-    /// any other engine goes through `unchecked_engine`.
+    /// The hidden-column check for this session's engine: Postgres, SQLite, MySQL and SQL
+    /// Server have one; any other engine goes through `unchecked_engine`.
     pub(crate) async fn ai_check(&mut self, ai: &AiConfig) -> Result<(), AiAccessError> {
         if let SessionInner::Postgres(d) = &mut self.inner {
             return crate::ai_access::postgres(d, ai).await;
         }
         if let SessionInner::Mysql(d) = &mut self.inner {
             return crate::ai_access::mysql::check(d, ai).await;
+        }
+        if let SessionInner::Mssql(d) = &mut self.inner {
+            return crate::ai_access::mssql::check(d, ai).await;
         }
         if let SessionInner::Sqlite(d) = &mut self.inner {
             let hidden = ai.hidden().to_vec();
@@ -1270,7 +1269,7 @@ impl Session {
                     })
                 });
         }
-        unchecked_engine(self.engine(), ai)
+        unchecked_engine(self.engine())
     }
 
     /// The session's engine.
@@ -2948,29 +2947,10 @@ mod tests {
     }
 
     #[test]
-    fn an_engine_without_its_check_passes_only_with_nothing_hidden() {
-        let ws = |hidden: &str| {
-            let text = format!(
-                "dbento = 1\n[connections.ms]\nengine = \"mssql\"\nhost = \"h\"\nuser = \"u\"\n[connections.ms.ai]\nuser = \"dbento_ai\"\nhidden = [{hidden}]\n"
-            );
-            Workspace::from_text(
-                PathBuf::from("/w"),
-                std::path::Path::new("/w/dbento.toml"),
-                &text,
-            )
-            .unwrap()
-        };
-        let empty = ws("");
-        let ai = empty.declared("ms").unwrap().ai().unwrap();
-        assert_eq!(unchecked_engine(Engine::Mssql, ai), Ok(()));
-        let one = ws("\"dbo.t.c\"");
-        let ai = one.declared("ms").unwrap().ai().unwrap();
-        assert!(
-            matches!(unchecked_engine(Engine::Mssql, ai), Err(AiAccessError::CheckFailed { message }) if message.contains("not supported on")),
-        );
+    fn an_engine_without_its_check_fails_closed() {
         assert!(matches!(
-            unchecked_engine(Engine::Duckdb, ai),
-            Err(AiAccessError::CheckFailed { .. })
+            unchecked_engine(Engine::Duckdb),
+            Err(AiAccessError::CheckFailed { message }) if message.contains("not supported on")
         ));
     }
 }

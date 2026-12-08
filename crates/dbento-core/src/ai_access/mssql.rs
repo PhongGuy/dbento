@@ -3,7 +3,70 @@
 
 use crate::ai_access::AiAccessError;
 use crate::introspect::{quote_ident, quote_literal};
-use crate::workspace::{Engine, HiddenColumn};
+use crate::mssql::MssqlDriver;
+use crate::workspace::{AiConfig, Engine, HiddenColumn};
+
+mod pass_b;
+
+/// One catalog statement with @P1.. bound as nvarchar(max); its rows as text cells.
+pub(crate) trait MsCatalog {
+    async fn rows(
+        &mut self,
+        sql: &str,
+        params: &[&str],
+    ) -> Result<Vec<Vec<Option<String>>>, String>;
+}
+
+impl MsCatalog for MssqlDriver {
+    async fn rows(
+        &mut self,
+        sql: &str,
+        params: &[&str],
+    ) -> Result<Vec<Vec<Option<String>>>, String> {
+        self.catalog(sql, params).await.map_err(|e| e.to_string())
+    }
+}
+
+/// Pass B on a switched session: rules 0 to 7 for each `ai.hidden` entry that applies to the
+/// session's database (`applies_on`). Empty `ai.hidden` passes. Pass A ran in `connect`.
+pub(crate) async fn check(d: &mut MssqlDriver, ai: &AiConfig) -> Result<(), AiAccessError> {
+    if ai.hidden().is_empty() {
+        return Ok(());
+    }
+    let Some(ai_user) = ai.user() else {
+        return Err(failed("no ai.user to check"));
+    };
+    let rows = d
+        .rows("SELECT DB_NAME()", &[])
+        .await
+        .map_err(|e| failed(&e))?;
+    let Some(database) = rows
+        .into_iter()
+        .next()
+        .and_then(|r| r.into_iter().next().flatten())
+    else {
+        return Err(failed("the server did not name its database"));
+    };
+    // Each entry keeps its `ai.hidden` index, so the verdict names the column as written.
+    let applying: Vec<(usize, &HiddenColumn)> = ai
+        .hidden()
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| h.applies_on(Engine::Mssql, &database))
+        .collect();
+    if applying.is_empty() {
+        return Ok(());
+    }
+    let (user, columns) = pass_b::fetch(d, &applying).await?;
+    match verdict(
+        pass_b::findings(ai_user, &user, &columns),
+        ai.hidden(),
+        ai_user,
+    ) {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
 
 /// A schema-qualified object in the database the check runs in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +78,10 @@ pub(crate) struct Obj {
 /// A setting that lets an ownership chain or a context switch skip the AI's permissions;
 /// the strings are database names.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "pass A and rules 4, 5 and 7 construct the rest")
+)]
 pub(crate) enum Setting {
     ServerChaining,
     Chaining(String),
@@ -24,6 +91,10 @@ pub(crate) enum Setting {
 
 /// A structure the server copies a column's values into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "pass A and rules 4, 5 and 7 construct the rest")
+)]
 pub(crate) enum Copy {
     Cdc,
     FullText,
@@ -31,6 +102,10 @@ pub(crate) enum Copy {
 
 /// Where a table expression sits: a computed column, a CHECK or a DEFAULT constraint, by name.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "pass A and rules 4, 5 and 7 construct the rest")
+)]
 pub(crate) enum ExprPart {
     Computed(String),
     Check(String),
@@ -39,6 +114,10 @@ pub(crate) enum ExprPart {
 
 /// One finding; `column` indexes `ai.hidden`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "pass A and rules 4, 5 and 7 construct the rest")
+)]
 pub(crate) enum MsFinding {
     Failed {
         message: String,
