@@ -112,6 +112,8 @@ pub enum SidebarEvent {
     Disconnect(String),
     /// Open the connection dialog on a new connection copied from the named one.
     Duplicate(String),
+    /// Open one AI session on the named connection and show what it found.
+    CheckAi(String),
     /// Show the definition of `object` on the named connection.
     ViewDefinition {
         /// The connection's name.
@@ -2642,6 +2644,7 @@ pub fn menu_icon(id: &str) -> Option<IconName> {
         "menu-disconnect" => Icons::CircleStop,
         "menu-duplicate" => Icons::CopyPlus,
         "menu-delete" => Icons::Trash,
+        "menu-check-ai" => Icons::EyeOff,
         "tree-menu-open" => Icons::Table2,
         "tree-menu-new-query" | "tree-menu-generate-select" | "tree-menu-generate-insert" => {
             Icons::FileCode
@@ -2694,7 +2697,7 @@ fn explorer_menu(menu: PopupMenu, weak: &WeakEntity<Sidebar>, cx: &mut App) -> P
         };
         let child = t.kind == (RowKind::Database { invalid: None });
         let menu = if child {
-            session_items(menu, &t.connection, weak, label).separator()
+            session_items(menu, &t.connection, conn.ai().is_some(), weak, label).separator()
         } else {
             menu
         };
@@ -2711,7 +2714,10 @@ fn explorer_menu(menu: PopupMenu, weak: &WeakEntity<Sidebar>, cx: &mut App) -> P
             | None => ws.connections().first().map(|c| c.name().to_owned()),
         };
         return match named {
-            Some(name) => session_items(menu.min_w(px(180.)), &name, weak, label),
+            Some(name) => {
+                let ai = ws.connection(&name).is_some_and(|c| c.ai().is_some());
+                session_items(menu.min_w(px(180.)), &name, ai, weak, label)
+            }
             None => menu,
         };
     }
@@ -2731,7 +2737,7 @@ fn explorer_menu(menu: PopupMenu, weak: &WeakEntity<Sidebar>, cx: &mut App) -> P
         };
         let item = WorkspaceItem::Connection(name.clone());
         let parent = conn.folder().cloned();
-        return session_items(menu, &name, weak, label)
+        return session_items(menu, &name, conn.ai().is_some(), weak, label)
             .separator()
             .item(
                 label("menu-edit", "Edit connection")
@@ -2792,10 +2798,12 @@ fn explorer_menu(menu: PopupMenu, weak: &WeakEntity<Sidebar>, cx: &mut App) -> P
 }
 
 // The session items a connection's menu leads with, a declared or a child connection's:
-// New query, Refresh schema and Disconnect on `name`.
+// New query, Refresh schema and Disconnect on `name`, then Check AI access when `ai` says the
+// connection hides columns from the AI.
 fn session_items(
     menu: PopupMenu,
     name: &str,
+    ai: bool,
     weak: &WeakEntity<Sidebar>,
     label: impl Fn(&'static str, &'static str) -> PopupMenuItem,
 ) -> PopupMenu {
@@ -2810,7 +2818,8 @@ fn session_items(
         sql: String::new(),
     };
     let refresh = name.to_owned();
-    menu.item(label("menu-new-query", "New query").on_click(emit(new_query)))
+    let menu = menu
+        .item(label("menu-new-query", "New query").on_click(emit(new_query)))
         .item(
             label("menu-refresh-schema", "Refresh schema")
                 .on_click(on_sidebar(weak, move |s, cx| {
@@ -2820,7 +2829,14 @@ fn session_items(
         .item(
             label("menu-disconnect", "Disconnect")
                 .on_click(emit(SidebarEvent::Disconnect(name.to_owned()))),
-        )
+        );
+    if !ai {
+        return menu;
+    }
+    menu.item(
+        label("menu-check-ai", "Check AI access")
+            .on_click(emit(SidebarEvent::CheckAi(name.to_owned()))),
+    )
 }
 
 /// What a right-click landed on: a workspace row, or a catalog row with what its menu needs.

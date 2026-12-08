@@ -4,6 +4,7 @@
 #![deny(missing_docs)]
 #![warn(clippy::wildcard_enum_match_arm)]
 
+pub mod ai_check;
 pub mod app;
 pub mod approvals;
 pub mod approvals_panel;

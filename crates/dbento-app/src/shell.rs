@@ -37,13 +37,14 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Action as _, AnyElement, AnyView, App, AppContext as _, BackgroundExecutor, ClickEvent,
-    Context, Decorations, DismissEvent, Div, ElementId, Entity, EntityId, FocusHandle,
-    Focusable as _, FontWeight, InteractiveElement, IntoElement, ModifiersChangedEvent,
-    MouseButton, ParentElement, PathPromptOptions, Pixels, Render, Role, ScrollHandle,
-    SharedString, Size, Stateful, StatefulInteractiveElement, Styled, Subscription, Task,
-    TestSupportExt, WeakEntity, Window, div, img, px, transparent_black,
+    ClipboardItem, Context, Decorations, DismissEvent, Div, ElementId, Entity, EntityId,
+    FocusHandle, Focusable as _, FontWeight, InteractiveElement, IntoElement,
+    ModifiersChangedEvent, MouseButton, ParentElement, PathPromptOptions, Pixels, Render, Role,
+    ScrollHandle, SharedString, Size, Stateful, StatefulInteractiveElement, Styled, Subscription,
+    Task, TestSupportExt, WeakEntity, Window, div, img, px, transparent_black,
 };
 
+use crate::ai_check::{AiCheck, ai_check_ask, ask_ai_password, check_ai_access};
 use crate::app::{
     BrowseSaved, PIN_EPOCH, RecentFile, SavedState, Services, SortSaved, TabState, TableState,
     WindowState, WorkspaceSession, recent_status,
@@ -3738,6 +3739,7 @@ impl Shell {
                 SidebarEvent::Notice(notice) => ui::notice(window, cx, notice.clone()),
                 SidebarEvent::Disconnect(name) => this.disconnect(name, window, cx),
                 SidebarEvent::Duplicate(name) => this.duplicate_connection(name, window, cx),
+                SidebarEvent::CheckAi(name) => this.check_ai_access(name, window, cx),
                 SidebarEvent::ViewDefinition { connection, object } => {
                     this.view_definition(connection, object.clone(), window, cx)
                 }
@@ -4927,6 +4929,90 @@ impl Shell {
         if let Some(spec) = spec {
             self.open_connection_form(FormStart::Edit(name.to_owned(), spec), window, cx);
         }
+    }
+
+    /// Opens one AI session on connection `connection` off the UI thread and shows what it
+    /// found: Copy fix puts the remedy on the clipboard, Check again reruns, and Enter password
+    /// stores the AI login's password, then reruns.
+    pub fn check_ai_access(
+        &mut self,
+        connection: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ws) = self.workspace.clone() else {
+            return;
+        };
+        let Some(conn) = ws.connection(connection) else {
+            return;
+        };
+        let owner = conn.secret_owner().to_owned();
+        let login = conn.ai().and_then(|ai| ai.user()).map(str::to_owned);
+        let spec = RunnerSpec {
+            workspace: Arc::clone(&ws),
+            connection: conn.name().to_owned(),
+            store: Arc::clone(&self.services.store),
+            env: Arc::clone(&self.services.env),
+            ssh: self.services.ssh.clone(),
+            untrusted_file: self.file.is_some(),
+        };
+        let name = spec.connection.clone();
+        let store = Arc::clone(&spec.store);
+        let run = crate::tokio_bridge::spawn(cx, async move { check_ai_access(&spec).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let check = run
+                .await
+                .unwrap_or_else(|e| AiCheck::Failed(e.to_string()));
+            let shown = ai_check_ask(&owner, &check);
+            let Ok(answer) = cx.update(|window, cx| ask(shown.clone(), window, cx)) else {
+                return;
+            };
+            let Ok(ix) = answer.recv().await else {
+                return;
+            };
+            match (shown.choices.get(ix).map(|c| c.id), &check) {
+                (Some("ai-check-copy"), AiCheck::Refused { remedy: Some(remedy), .. }) => {
+                    let remedy = remedy.clone();
+                    let _ = cx.update(|_, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(remedy));
+                    });
+                }
+                (Some("ai-check-retry"), _) => {
+                    let _ = this.update_in(cx, |s, window, cx| s.check_ai_access(&name, window, cx));
+                }
+                (Some("ai-check-password"), AiCheck::NoAiPassword { variable }) => {
+                    let (Some(login), Some(key)) = (login, ws.ai_password_target(&owner)) else {
+                        return;
+                    };
+                    let Ok(typed) =
+                        cx.update(|window, cx| ask_ai_password(&owner, &login, window, cx))
+                    else {
+                        return;
+                    };
+                    let Ok(Some(secret)) = typed.recv().await else {
+                        return;
+                    };
+                    // The keychain call can block, so it runs off the UI thread.
+                    let stored = cx
+                        .background_executor()
+                        .spawn(async move { store.set(&key, &secret) })
+                        .await;
+                    let _ = match stored {
+                        Ok(()) => {
+                            this.update_in(cx, |s, window, cx| s.check_ai_access(&name, window, cx))
+                        }
+                        Err(e) => cx.update(|window, cx| {
+                            let detail = format!(
+                                "{e}\n\nSave it with `dbento secret set {owner} --ai-password`, or set {variable}."
+                            );
+                            show_error("AI login password not saved", detail, window, cx);
+                        }),
+                    };
+                }
+                _ => {}
+            }
+        })
+        .detach();
     }
 
     /// Opens the connection dialog as a new connection copied from `name`, named "<name>-copy"
