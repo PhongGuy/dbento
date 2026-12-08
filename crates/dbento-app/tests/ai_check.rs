@@ -104,6 +104,11 @@ fn the_refused_dialog_copies_the_fix(cx: &mut TestAppContext) {
         detail.ends_with("\n\nFix: add `t.up` to `ai.hidden`"),
         "{detail}"
     );
+    assert_eq!(
+        detail.matches("add `t.up` to `ai.hidden`").count(),
+        1,
+        "the fix shows once: {detail}"
+    );
     assert!(
         !present(cx, o.win, "confirm-sql"),
         "a prose remedy is not shown as SQL"

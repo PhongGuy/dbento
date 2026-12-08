@@ -201,7 +201,7 @@ pub fn ai_check_ask(connection: &str, check: &AiCheck) -> Ask {
         AiCheck::Refused { message, remedy } => match remedy {
             Some(remedy) => (
                 "The AI can still read a hidden column",
-                format!("{message}\n\nFix: {remedy}"),
+                format!("{}\n\nFix: {remedy}", without_remedy(message, remedy)),
                 Some(choice("ai-check-copy", "Copy fix")),
             ),
             None => (
@@ -232,6 +232,15 @@ pub fn ai_check_ask(connection: &str, check: &AiCheck) -> Ask {
         default: 0,
         cancel: 0,
     }
+}
+
+// The finding without the remedy core's message ends with ("; run: <remedy>" or "; <remedy>"),
+// since the dialog shows the remedy on its own Fix line. Any other message is kept whole.
+fn without_remedy<'a>(message: &'a str, remedy: &str) -> &'a str {
+    message
+        .strip_suffix(remedy)
+        .and_then(|m| m.strip_suffix("; run: ").or_else(|| m.strip_suffix("; ")))
+        .unwrap_or(message)
 }
 
 // Ends the prompt with the typed password or a cancel, emptying the input first.
@@ -354,8 +363,27 @@ pub fn ask_ai_password(
 
 #[cfg(test)]
 mod tests {
-    use super::hidden_count;
+    use super::{AiCheck, ai_check_ask, hidden_count};
     use dbento_core::Workspace;
+
+    #[test]
+    fn a_refused_detail_names_the_fix_once() {
+        let remedy = "REVOKE SELECT ON public.t FROM \"ai\";";
+        let check = AiCheck::Refused {
+            message: format!(
+                "hidden column public.t.email is readable by role ai on table public.t; run: {remedy}"
+            ),
+            remedy: Some(remedy.to_owned()),
+        };
+        let detail = ai_check_ask("pg", &check).detail.unwrap();
+        assert_eq!(detail.matches(remedy).count(), 1, "{detail}");
+        assert!(
+            detail.starts_with(
+                "hidden column public.t.email is readable by role ai on table public.t\n\nFix: "
+            ),
+            "{detail}"
+        );
+    }
 
     #[test]
     fn only_entries_for_the_session_database_are_counted() {
