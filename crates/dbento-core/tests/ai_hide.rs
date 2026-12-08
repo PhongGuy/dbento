@@ -220,29 +220,29 @@ fn mysql_guidance_revokes_the_table_then_grants_the_visible_columns_and_the_mark
             &cols(&["id", "name", "email"])
         )
         .unwrap(),
-        "-- change '%' if the AI login has another host\n\
+        "-- change `%` if the AI login has another host\n\
          -- error 1147 on the REVOKE only means there was no table-wide SELECT to revoke\n\
          -- a MariaDB server needs REFERENCES alone: the check refuses any SELECT on the table there\n\
-         REVOKE SELECT ON `shop`.`users` FROM 'dbento_ai'@'%';\n\
-         GRANT SELECT (`id`, `name`), REFERENCES (`email`) ON `shop`.`users` TO 'dbento_ai'@'%';"
+         REVOKE SELECT ON `shop`.`users` FROM `dbento_ai`@`%`;\n\
+         GRANT SELECT (`id`, `name`), REFERENCES (`email`) ON `shop`.`users` TO `dbento_ai`@`%`;"
     );
     let w = ws(&format!(
         "{MARIA}[connections.my.ai]\nuser = \"dbento_ai\"\nhidden = [\"shop.users.email\"]\n"
     ));
     assert_eq!(
         ai_guidance(&w.connection("my").unwrap(), &rel, &cols(&["id", "email"])).unwrap(),
-        "-- change '%' if the AI login has another host\n\
+        "-- change `%` if the AI login has another host\n\
          -- error 1147 on the REVOKE only means there was no table-wide SELECT to revoke\n\
          -- MariaDB hides the whole table: HANDLER reads every column once the login can select any\n\
          -- keep this REFERENCES grant: a MariaDB login with no grant on the database cannot connect to it\n\
-         REVOKE SELECT ON `shop`.`users` FROM 'dbento_ai'@'%';\n\
-         GRANT REFERENCES (`email`) ON `shop`.`users` TO 'dbento_ai'@'%';"
+         REVOKE SELECT ON `shop`.`users` FROM `dbento_ai`@`%`;\n\
+         GRANT REFERENCES (`email`) ON `shop`.`users` TO `dbento_ai`@`%`;"
     );
     let w = ws(&format!("{MY}[connections.my.ai]\nuser = \"dbento_ai\"\n"));
     assert!(
         ai_guidance(&w.connection("my").unwrap(), &rel, &cols(&["id"]))
             .unwrap()
-            .ends_with("GRANT SELECT (`id`) ON `shop`.`users` TO 'dbento_ai'@'%';")
+            .ends_with("GRANT SELECT (`id`) ON `shop`.`users` TO `dbento_ai`@`%`;")
     );
     assert_eq!(
         ai_guidance(&ws(MY).connection("my").unwrap(), &rel, &cols(&["id"])),
@@ -261,6 +261,118 @@ fn mysql_guidance_with_every_column_hidden_grants_only_the_markers() {
         &cols(&["id", "email"]),
     )
     .unwrap();
-    assert!(sql.ends_with("REVOKE SELECT ON `shop`.`users` FROM 'dbento_ai'@'%';\nGRANT REFERENCES (`id`, `email`) ON `shop`.`users` TO 'dbento_ai'@'%';"), "{sql}");
+    assert!(sql.ends_with("REVOKE SELECT ON `shop`.`users` FROM `dbento_ai`@`%`;\nGRANT REFERENCES (`id`, `email`) ON `shop`.`users` TO `dbento_ai`@`%`;"), "{sql}");
     assert!(!sql.contains("SELECT ("), "{sql}");
+}
+
+#[test]
+fn mysql_guidance_quotes_the_login_as_backtick_identifiers() {
+    for (user, login) in [
+        (r#"o'brien"#, "`o'brien`@`%`"),
+        (r#"ai\\x"#, r"`ai\x`@`%`"),
+        (r#"a`b"#, "`a``b`@`%`"),
+        (r#"me@there"#, "`me@there`@`%`"),
+    ] {
+        let w = ws(&format!(
+            "{MY}[connections.my.ai]\nuser = \"{user}\"\nhidden = [\"shop.users.email\"]\n"
+        ));
+        let sql = ai_guidance(
+            &w.connection("my").unwrap(),
+            &RelationRef::new("shop", "users"),
+            &cols(&["id", "email"]),
+        )
+        .unwrap();
+        assert!(sql.starts_with("-- change `%` if"), "{sql}");
+        assert!(
+            sql.ends_with(&format!(
+                "REVOKE SELECT ON `shop`.`users` FROM {login};\nGRANT SELECT (`id`), REFERENCES (`email`) ON `shop`.`users` TO {login};"
+            )),
+            "{sql}"
+        );
+    }
+}
+
+// The suggested grants must land on the AI account itself whatever the session's sql_mode:
+// a backslash in a single-quoted name is an escape in one mode and a literal in another.
+#[tokio::test(flavor = "multi_thread")]
+async fn mysql_guidance_grants_reach_a_login_named_with_a_quote_a_backslash_and_a_backtick() {
+    use mysql_async::prelude::Queryable;
+
+    for (flavor, label) in [
+        (dbento_testkit::MyFlavor::Mysql, "mysql"),
+        (dbento_testkit::MyFlavor::Mariadb, "mariadb"),
+    ] {
+        let db = match flavor {
+            dbento_testkit::MyFlavor::Mysql => dbento_testkit::mysql_db().await,
+            dbento_testkit::MyFlavor::Mariadb => dbento_testkit::mariadb_db().await,
+        };
+        let run = db.database().trim_start_matches("dbento_t_");
+        let user = format!(r"q{run}o'b\x`y");
+        // Created and checked through a bound parameter and a default-mode literal, so neither
+        // depends on the quoting under test.
+        let literal = format!("'{}'@'%'", user.replace('\\', r"\\").replace('\'', "''"));
+        let text = format!(
+            "dbento = 1\n[connections.my]\nengine = \"{label}\"\nhost = \"db\"\nuser = \"u\"\ndatabase = \"{}\"\n[connections.my.ai]\nuser = \"{}\"\nhidden = [\"{}.t.email\"]\n",
+            db.database(),
+            user.replace('\\', r"\\"),
+            db.database()
+        );
+        let w =
+            Workspace::from_text(PathBuf::from("/w"), Path::new("/w/dbento.toml"), &text).unwrap();
+        let guidance = ai_guidance(
+            &w.connection("my").unwrap(),
+            &RelationRef::new(db.database(), "t"),
+            &cols(&["id", "email"]),
+        )
+        .unwrap();
+
+        let mut c = db.admin().await;
+        c.query_drop("CREATE TABLE t(id INT PRIMARY KEY, email VARCHAR(50))")
+            .await
+            .unwrap();
+        for mode in ["", ",NO_BACKSLASH_ESCAPES,ANSI_QUOTES"] {
+            c.query_drop("SET SESSION sql_mode = DEFAULT")
+                .await
+                .unwrap();
+            c.query_drop(format!("DROP USER IF EXISTS {literal}"))
+                .await
+                .unwrap();
+            c.query_drop(format!("CREATE USER {literal}"))
+                .await
+                .unwrap();
+            c.query_drop(format!(
+                "SET SESSION sql_mode = CONCAT(@@sql_mode, '{mode}')"
+            ))
+            .await
+            .unwrap();
+            for line in guidance.lines().filter(|l| !l.starts_with("--")) {
+                match c.query_drop(line).await {
+                    Ok(()) => {}
+                    Err(mysql_async::Error::Server(e))
+                        if e.code == 1147 && line.starts_with("REVOKE") => {}
+                    Err(e) => panic!("{label} mode {mode:?}: {line}: {e}"),
+                }
+            }
+            c.query_drop("SET SESSION sql_mode = DEFAULT")
+                .await
+                .unwrap();
+            let granted: Option<u64> = c
+                .exec_first(
+                    "SELECT COUNT(*) FROM mysql.columns_priv WHERE User = ? AND Db = ? AND Table_name = 't' AND Column_name = 'email'",
+                    (&user, db.database()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(granted, Some(1), "{label} mode {mode:?}:\n{guidance}");
+            let shown: Vec<String> = c.query(format!("SHOW GRANTS FOR {literal}")).await.unwrap();
+            assert!(
+                shown.iter().any(|g| g.contains("REFERENCES (`email`)")),
+                "{label} mode {mode:?}: {shown:?}"
+            );
+        }
+        c.query_drop(format!("DROP USER IF EXISTS {literal}"))
+            .await
+            .unwrap();
+        c.disconnect().await.unwrap();
+    }
 }

@@ -252,13 +252,23 @@ pub(crate) fn restore_sql(flavor: Flavor, recorded: Option<&str>) -> String {
     }
 }
 
-/// `'user'@'host'`, quotes doubled, from CURRENT_USER()'s `user@host`.
+/// `` `user`@`host` `` from CURRENT_USER()'s `user@host`.
 pub(crate) fn account_sql(current_user: &str) -> String {
-    let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
     match current_user.rsplit_once('@') {
-        Some((user, host)) => format!("{}@{}", quote(user), quote(host)),
-        None => quote(current_user),
+        Some((user, host)) => quote_account(user, host),
+        None => quote_ident(Engine::Mysql, current_user),
     }
+}
+
+/// An account name for SQL shown to the user. Backtick identifiers read the same in every
+/// sql_mode, where a backslash in a single-quoted name is an escape only without
+/// NO_BACKSLASH_ESCAPES.
+pub(crate) fn quote_account(user: &str, host: &str) -> String {
+    format!(
+        "{}@{}",
+        quote_ident(Engine::Mysql, user),
+        quote_ident(Engine::Mysql, host)
+    )
 }
 
 fn failed(message: &str) -> AiAccessError {
@@ -755,7 +765,7 @@ mod tests {
         assert_eq!(
             e.remedy(),
             Some(
-                "GRANT REFERENCES (`email`) ON `shop`.`users` TO 'dbento_ai'@'%', or fix the name in `ai.hidden`"
+                "GRANT REFERENCES (`email`) ON `shop`.`users` TO `dbento_ai`@`%`, or fix the name in `ai.hidden`"
             )
         );
         let e = one(MyFinding::Column { column: 1 });
@@ -766,13 +776,13 @@ mod tests {
         assert_eq!(
             e.remedy(),
             Some(
-                "REVOKE SELECT ON `shop`.`users` FROM 'dbento_ai'@'%', then GRANT SELECT (the visible columns), REFERENCES (`ssn`) ON `shop`.`users` TO 'dbento_ai'@'%'"
+                "REVOKE SELECT ON `shop`.`users` FROM `dbento_ai`@`%`, then GRANT SELECT (the visible columns), REFERENCES (`ssn`) ON `shop`.`users` TO `dbento_ai`@`%`"
             )
         );
         assert_eq!(
             one(MyFinding::Handler { column: 0 }).remedy(),
             Some(
-                "REVOKE SELECT ON `shop`.`users` FROM 'dbento_ai'@'%', then GRANT REFERENCES (`email`) ON `shop`.`users` TO 'dbento_ai'@'%'; on MariaDB the AI login may select no column of a table that holds a hidden one"
+                "REVOKE SELECT ON `shop`.`users` FROM `dbento_ai`@`%`, then GRANT REFERENCES (`email`) ON `shop`.`users` TO `dbento_ai`@`%`; on MariaDB the AI login may select no column of a table that holds a hidden one"
             )
         );
         let e = one(MyFinding::Server {
@@ -786,7 +796,7 @@ mod tests {
         assert_eq!(
             e.remedy(),
             Some(
-                "REVOKE FILE ON *.* FROM 'dbento_ai'@'%'; grant data privileges per database or table instead"
+                "REVOKE FILE ON *.* FROM `dbento_ai`@`%`; grant data privileges per database or table instead"
             )
         );
         let e = one(MyFinding::Server {
@@ -800,7 +810,7 @@ mod tests {
         assert_eq!(
             e.remedy(),
             Some(
-                "revoke every global privilege except USAGE and SHOW DATABASES from 'dbento_ai'@'%'"
+                "revoke every global privilege except USAGE and SHOW DATABASES from `dbento_ai`@`%`"
             )
         );
         assert_eq!(
@@ -810,7 +820,7 @@ mod tests {
             })
             .remedy(),
             Some(
-                "revoke every grant to 'dbento_ai'@'%' on the mysql, performance_schema and sys databases, wildcard database grants that match them included"
+                "revoke every grant to `dbento_ai`@`%` on the mysql, performance_schema and sys databases, wildcard database grants that match them included"
             )
         );
         let e = one(view());
@@ -821,7 +831,7 @@ mod tests {
         assert_eq!(
             e.remedy(),
             Some(
-                "recreate `shop`.`v` with SQL SECURITY INVOKER, or REVOKE SELECT ON `shop`.`v` FROM 'dbento_ai'@'%'"
+                "recreate `shop`.`v` with SQL SECURITY INVOKER, or REVOKE SELECT ON `shop`.`v` FROM `dbento_ai`@`%`"
             )
         );
         for kind in ["PROCEDURE", "FUNCTION"] {
@@ -838,7 +848,7 @@ mod tests {
             assert_eq!(
                 e.remedy().unwrap(),
                 format!(
-                    "REVOKE EXECUTE ON {kind} `shop`.`peek` FROM 'dbento_ai'@'%', or ALTER {kind} `shop`.`peek` SQL SECURITY INVOKER"
+                    "REVOKE EXECUTE ON {kind} `shop`.`peek` FROM `dbento_ai`@`%`, or ALTER {kind} `shop`.`peek` SQL SECURITY INVOKER"
                 )
             );
         }
@@ -857,7 +867,7 @@ mod tests {
         assert_eq!(
             e.remedy(),
             Some(
-                "REVOKE EXECUTE ON FUNCTION `shop`.`peek` FROM 'dbento_ai'@'%' or the role that grants it; if it is SQL SECURITY INVOKER, grant EXECUTE to 'dbento_ai'@'%' directly instead, since MySQL hides routines granted only through a role from the check"
+                "REVOKE EXECUTE ON FUNCTION `shop`.`peek` FROM `dbento_ai`@`%` or the role that grants it; if it is SQL SECURITY INVOKER, grant EXECUTE to `dbento_ai`@`%` directly instead, since MySQL hides routines granted only through a role from the check"
             )
         );
         let e = one(MyFinding::Histogram { column: 0 });
@@ -879,7 +889,7 @@ mod tests {
         );
         assert_eq!(
             e.remedy(),
-            Some("add `shop.users.gv` to `ai.hidden` and revoke its SELECT from 'dbento_ai'@'%'")
+            Some("add `shop.users.gv` to `ai.hidden` and revoke its SELECT from `dbento_ai`@`%`")
         );
     }
 
@@ -891,10 +901,10 @@ mod tests {
             matches!(&e, AiAccessError::HandlerRead { role, .. } if role == "r_outer"),
             "{e}"
         );
-        assert_eq!(e.remedy(), Some("REVOKE `r_outer` FROM 'dbento_ai'@'%'"));
+        assert_eq!(e.remedy(), Some("REVOKE `r_outer` FROM `dbento_ai`@`%`"));
         assert_eq!(
             in_role(MyFinding::Column { column: 0 }).remedy(),
-            Some("REVOKE `r_outer` FROM 'dbento_ai'@'%'")
+            Some("REVOKE `r_outer` FROM `dbento_ai`@`%`")
         );
         assert_eq!(
             in_role(view()).remedy(),
@@ -955,7 +965,14 @@ mod tests {
             restore_sql(Flavor::Mariadb, Some("r_out`er")),
             "SET ROLE `r_out``er`"
         );
-        assert_eq!(account_sql("o'brien@10.0.%"), "'o''brien'@'10.0.%'");
-        assert_eq!(account_sql("a@b@%"), "'a@b'@'%'");
+    }
+
+    #[test]
+    fn the_account_is_backtick_quoted_so_no_sql_mode_rereads_it() {
+        assert_eq!(account_sql("o'brien@10.0.%"), "`o'brien`@`10.0.%`");
+        assert_eq!(account_sql("a@b@%"), "`a@b`@`%`");
+        assert_eq!(account_sql(r"ai\x@%"), r"`ai\x`@`%`");
+        assert_eq!(account_sql("a`b@h`t"), "`a``b`@`h``t`");
+        assert_eq!(account_sql("bare"), "`bare`");
     }
 }

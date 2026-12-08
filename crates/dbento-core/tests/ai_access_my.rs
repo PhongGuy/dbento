@@ -179,9 +179,9 @@ async fn a_column_or_table_grant_fails_on_mysql() {
         );
         assert!(
             err.to_string().contains(&format!(
-                "REVOKE SELECT ON `{}`.`t` FROM {}",
+                "REVOKE SELECT ON `{}`.`t` FROM `{}`@`%`",
                 fx.db.database(),
-                fx.account()
+                fx.login
             )),
             "{err}"
         );
