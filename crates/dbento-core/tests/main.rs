@@ -45,6 +45,7 @@ mod dynamo_shell_seams;
 mod edit;
 mod edit_ai;
 mod edit_apply;
+mod edit_copy;
 mod edit_folders;
 mod edit_proxy;
 mod edit_ssh;

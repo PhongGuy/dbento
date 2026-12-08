@@ -1,14 +1,17 @@
 //! The connection menu: its order, New query, Refresh schema, Disconnect and Duplicate.
 use crate::support::{
-    MANY, Opened, click_id, exec, form, label_of, launched, opened, present, wait_real,
+    self, MANY, Opened, click_id, exec, form, label_of, launched, opened, present, wait_real,
 };
+use dbento_app::app::start;
 use dbento_app::catalog::CatalogQuery;
 use dbento_app::connection_dialog::Field;
 use dbento_app::explorer::{connection_id, part_id};
+use dbento_app::launch::Target;
 use dbento_app::link::LinkState;
-use dbento_core::RelationKind;
+use dbento_core::{MemoryStore, RelationKind, Secret, SecretStore, Workspace};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, TestAppContext};
+use std::sync::Arc;
 
 const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT); \
                  INSERT INTO t VALUES (1, 'b'), (2, 'a');";
@@ -201,6 +204,57 @@ fn duplicate_opens_a_copy_without_the_secret(cx: &mut TestAppContext) {
         None
     );
     assert!(f.read_with(cx, |f, cx| f.password(cx)).is_none());
+}
+
+const AI: &str = "[connections.pgai]\nengine = \"postgres\"\nhost = \"127.0.0.1\"\nport = 9\ndatabase = \"x\"\nuser = \"x\"\n[connections.pgai.ai]\nuser = \"dbento_ai\"\nhidden = [\"public.t.email\"]\n";
+
+// A saved duplicate hides the same columns from the AI as its source, and its AI login asks
+// for its own password rather than inheriting the source's.
+#[gpui_kit::test]
+fn a_saved_duplicate_keeps_the_ai_table_but_not_its_password(cx: &mut TestAppContext) {
+    support::init(cx);
+    support::init_tokio(cx);
+    let fx = support::fixture("", AI);
+    let store: Arc<dyn SecretStore> = Arc::new(MemoryStore::new());
+    let source = fx.ws.ai_password_target("pgai").unwrap();
+    store.set(&source, &Secret::new("x")).unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let mut services = support::services(files.path());
+    services.store = Arc::clone(&store);
+    let (win, _shell) = cx
+        .update(|cx| start(services, Some(Target::Workspace(fx.dir.path().into())), cx))
+        .unwrap();
+    present(cx, win, "connection-list");
+    menu(cx, win, "pgai");
+    click_id(cx, win, "menu-duplicate");
+    wait_real(cx, "the dialog", |cx| present(cx, win, "conn-name"));
+    click_id(cx, win, "conn-save");
+    let path = fx.dir.path().join("dbento.toml");
+    wait_real(cx, "the copy", |_| {
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("[connections.pgai-copy]")
+    });
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains(
+            "[connections.pgai-copy.ai]\nuser = \"dbento_ai\"\nhidden = [\"public.t.email\"]\n"
+        ),
+        "{text}"
+    );
+    let after = Workspace::open(fx.dir.path()).unwrap();
+    let ai = after.declared("pgai-copy").and_then(|c| c.ai()).unwrap();
+    assert_eq!(ai.hidden().len(), 1, "the copy hides the column too");
+    let copied = after.ai_password_target("pgai-copy").unwrap();
+    cx.run_until_parked();
+    assert!(
+        store.get(&copied).unwrap().is_none(),
+        "the copy's AI login has no password"
+    );
+    assert!(
+        store.get(&source).unwrap().is_some(),
+        "the source keeps its AI password"
+    );
 }
 
 #[gpui_kit::test]

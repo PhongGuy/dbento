@@ -291,6 +291,8 @@ pub enum TestState {
 /// The connection form view.
 pub struct ConnectionForm {
     previous: Option<String>,
+    // The connection a duplicate was copied from, whose unmodelled keys the save carries over.
+    copied_from: Option<String>,
     loaded: ConnectionSpec,
     engine: Engine,
     name: Entity<InputState>,
@@ -509,6 +511,7 @@ impl ConnectionForm {
         );
         let form = ConnectionForm {
             previous,
+            copied_from: None,
             engine: loaded.engine,
             name,
             path,
@@ -592,9 +595,10 @@ impl ConnectionForm {
         }
     }
 
-    /// A new-connection form prefilled from `spec` and named `name`: `previous` is None and the
-    /// password empty, so Save adds a connection and no secret is copied.
+    /// A new-connection form prefilled from `from`'s `spec` and named `name`: `previous` is None
+    /// and the password empty, so Save adds a copy of `from` and no secret is copied.
     pub fn copy_of(
+        from: &str,
         name: &str,
         spec: ConnectionSpec,
         folders: Vec<FolderPath>,
@@ -610,6 +614,7 @@ impl ConnectionForm {
             cx,
         );
         form.previous = None;
+        form.copied_from = Some(from.to_owned());
         form
     }
 
@@ -796,6 +801,11 @@ impl ConnectionForm {
     /// The name the edited connection had when the form opened; None for a new one.
     pub fn previous(&self) -> Option<&str> {
         self.previous.as_deref()
+    }
+
+    /// The connection this form duplicates; None unless it opened as a copy.
+    pub fn copied_from(&self) -> Option<&str> {
+        self.copied_from.as_deref()
     }
 
     /// The input behind a text field.

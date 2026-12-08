@@ -10,7 +10,7 @@ use crate::workspace::{
 };
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use toml_edit::{Array, DocumentMut, InlineTable, Item, Key, Table, TableLike, Value};
+use toml_edit::{Array, Decor, DocumentMut, InlineTable, Item, Key, Table, TableLike, Value};
 
 pub use dbento_workspace::{ConnectionSpec, ProxySpec, SshSpec};
 
@@ -28,6 +28,16 @@ pub enum Edit {
         /// The name the connection has after the edit.
         name: String,
         /// Every key the entry should have.
+        spec: ConnectionSpec,
+    },
+    /// Adds `name` as a copy of `from`'s entry with `spec` applied, so the keys the spec does
+    /// not model (`ai`, `settings`, `ssh.jump`) carry over; no secret is copied.
+    CopyConnection {
+        /// The connection being copied.
+        from: String,
+        /// The new connection's name.
+        name: String,
+        /// Every key the copy should have.
         spec: ConnectionSpec,
     },
     /// Removes the connection's entry.
@@ -346,6 +356,23 @@ pub fn plan_edit(ws: &Workspace, edit: &Edit) -> Result<EditPlan, EditError> {
                 }
             }
         }
+        Edit::CopyConnection { from, name, spec } => {
+            if !valid_name(name) {
+                return Err(EditError::InvalidName { name: name.clone() });
+            }
+            if ws.declared(from).is_none() {
+                return Err(EditError::NotFound { name: from.clone() });
+            }
+            if ws.declared(name).is_some() {
+                return Err(EditError::NameTaken { name: name.clone() });
+            }
+            let source = ws
+                .connection_spec(from)
+                .ok_or_else(|| EditError::NotFound { name: from.clone() })?;
+            // A copy is the source's entry cloned, then edited like any saved form.
+            copy_entry(&mut doc, from, name)?;
+            update_entry(&mut doc, name, &source, spec)?;
+        }
         Edit::DeleteConnection { name } => {
             if ws.declared(name).is_none() {
                 return Err(EditError::NotFound { name: name.clone() });
@@ -465,7 +492,7 @@ pub fn plan_edit(ws: &Workspace, edit: &Edit) -> Result<EditPlan, EditError> {
         },
     )?;
     // Open checks only what needs no driver, so a saved MongoDB uri also passes the driver's syntax.
-    if let Edit::PutConnection { name, spec, .. } = edit
+    if let Edit::PutConnection { name, spec, .. } | Edit::CopyConnection { name, spec, .. } = edit
         && spec.engine == Engine::Mongodb
         && let Some(uri) = &spec.uri
     {
@@ -679,6 +706,41 @@ fn add_entry(doc: &mut DocumentMut, name: &str, spec: &ConnectionSpec) -> Result
     }
     connections(doc)?.insert(name, Item::Table(table));
     Ok(())
+}
+
+/// Clones `from`'s entry as `[connections.<name>]` after the last table, a header table even
+/// when the source is inline or dotted. The source's header comment stays with the source, and
+/// each cloned sub-table moves after the copy's header so it never renders beside the source.
+fn copy_entry(doc: &mut DocumentMut, from: &str, name: &str) -> Result<(), EditError> {
+    let mut next = last_position(doc.as_table()).unwrap_or(0) + 1;
+    let conns = connections(doc)?;
+    let mut table = match conns.get(from) {
+        Some(Item::Table(t)) => t.clone(),
+        Some(Item::Value(Value::InlineTable(t))) => t.clone().into_table(),
+        Some(Item::None | Item::Value(_) | Item::ArrayOfTables(_)) | None => {
+            return Err(EditError::NotFound { name: from.into() });
+        }
+    };
+    table.set_dotted(false);
+    table.set_implicit(false);
+    *table.decor_mut() = Decor::new("\n", "");
+    reposition(&mut table, &mut next);
+    conns.insert(name, Item::Table(table));
+    Ok(())
+}
+
+/// Gives `table` position `next` and its sub-tables the following ones, keeping their order.
+fn reposition(table: &mut Table, next: &mut isize) {
+    table.set_position(Some(*next));
+    *next += 1;
+    let mut subs: Vec<&mut Table> = table
+        .iter_mut()
+        .filter_map(|(_, item)| item.as_table_mut())
+        .collect();
+    subs.sort_by_key(|t| t.position());
+    for sub in subs {
+        reposition(sub, next);
+    }
 }
 
 /// A table holding the present values, in order.
