@@ -4989,9 +4989,13 @@ impl Shell {
                     else {
                         return;
                     };
+                    // An empty field is a cancel: storing it would only fail the rerun.
                     let Ok(Some(secret)) = typed.recv().await else {
                         return;
                     };
+                    if secret.expose().is_empty() {
+                        return;
+                    }
                     // The keychain call can block, so it runs off the UI thread.
                     let stored = cx
                         .background_executor()

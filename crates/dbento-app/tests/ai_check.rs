@@ -200,3 +200,38 @@ fn a_password_the_keychain_refuses_is_reported_and_not_rerun(cx: &mut TestAppCon
         "no check ran after the failed store"
     );
 }
+
+#[gpui_kit::test]
+fn an_empty_ai_password_is_not_stored_and_not_rerun(cx: &mut TestAppContext) {
+    let store: Arc<dyn SecretStore> = Arc::new(MemoryStore::new());
+    let s = support::started_with(cx, NOPG_AI, Arc::clone(&store));
+    let shell = s.shell.clone();
+    cx.update_window(s.win, |_, w, cx| {
+        shell.update(cx, |sh, cx| sh.check_ai_access("nopg", w, cx))
+    })
+    .unwrap();
+    wait_real(cx, "the missing password", |cx| {
+        present(cx, s.win, "ai-check-password")
+    });
+    click_id(cx, s.win, "ai-check-password");
+    wait_real(cx, "the prompt", |cx| {
+        present(cx, s.win, "ai-password-field")
+    });
+    click_id(cx, s.win, "ai-password-ok");
+    assert!(
+        !present(cx, s.win, "ai-password-field"),
+        "OK closes the prompt"
+    );
+    let key = Workspace::open(s.dir.path())
+        .unwrap()
+        .ai_password_target("nopg")
+        .unwrap();
+    assert!(
+        store.get(&key).unwrap().is_none(),
+        "an empty password is not stored"
+    );
+    assert!(
+        !present(cx, s.win, "ai-check-retry"),
+        "no check ran after an empty password"
+    );
+}
