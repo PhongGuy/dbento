@@ -199,3 +199,42 @@ fn the_ai_table_is_a_differing_key() {
     assert_eq!(a.differing_keys(&b), vec!["ai"]);
     assert!(a.differing_keys(&a.clone()).is_empty());
 }
+
+#[test]
+fn hides_matches_postgres_exactly_and_sqlite_ignoring_case() {
+    let c = conn(&format!(
+        "{PG}[connections.c.ai]\nuser = \"ai\"\nhidden = [\"public.users.email\", \"d.public.users.ssn\", \"x.public.users.pin\"]\n"
+    ));
+    let ai = c.ai().unwrap();
+    let pg = |s, t, col| ai.hides(Engine::Postgres, Some("d"), s, t, col);
+    assert!(pg("public", "users", "email"));
+    assert!(
+        pg("public", "users", "ssn"),
+        "a 4-part entry naming the session's database"
+    );
+    assert!(!pg("public", "users", "pin"), "another database");
+    assert!(!pg("public", "users", "Email"), "Postgres names are exact");
+    assert!(!pg("other", "users", "email"));
+    assert!(!ai.hides(Engine::Postgres, None, "public", "users", "ssn"));
+    let c = conn(&format!(
+        "{LITE}[connections.c.ai]\nhidden = [\"Users.EMAIL\"]\n"
+    ));
+    let ai = c.ai().unwrap();
+    assert!(ai.hides(Engine::Sqlite, None, "main", "users", "email"));
+    assert!(ai.hides(Engine::Sqlite, None, "MAIN", "USERS", "Email"));
+    assert!(!ai.hides(Engine::Sqlite, None, "temp", "users", "email"));
+}
+
+#[test]
+fn a_new_hidden_column_writes_and_parses_back_the_same() {
+    let c = HiddenColumn::new(None, Some("my.schema".into()), "Odd \"T\"", "e.mail");
+    assert_eq!(c.to_string(), "\"my.schema\".\"Odd \"\"T\"\"\".\"e.mail\"");
+    assert_eq!(
+        HiddenColumn::parse(&c.to_string(), Engine::Postgres).unwrap(),
+        c
+    );
+    let four = HiddenColumn::new(Some("app".into()), Some("public".into()), "t", "c");
+    assert_eq!(four.to_string(), "app.public.t.c");
+    let lite = HiddenColumn::new(None, None, "t", "c");
+    assert_eq!(HiddenColumn::parse("t.c", Engine::Sqlite).unwrap(), lite);
+}

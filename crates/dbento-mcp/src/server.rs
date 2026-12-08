@@ -6,10 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dbento_core::{
-    AiLogin, ColumnMeta, ConnectionConfig, Databases, EnvTargets, FileEnvTargets, RelationKind,
-    RelationRef, SecretStore, SessionOptions, SshEnv, SshSecrets, StatePaths, Workspace,
-    ai_secret_for, connect, proxy_secret_for, resolve_key_passphrase, resolve_secret, secret_hint,
-    ssh_secrets_for,
+    ColumnMeta, ConnectionConfig, Databases, EnvTargets, FileEnvTargets, RelationKind, RelationRef,
+    SecretStore, SessionOptions, SshEnv, SshSecrets, StatePaths, Workspace, ai_session_secrets,
+    connect, proxy_secret_for, resolve_key_passphrase, secret_hint, ssh_secrets_for,
 };
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::{ToolCallContext, schema_for_output};
@@ -331,21 +330,16 @@ impl DbentoServer {
             Some(targets) => Arc::clone(targets),
             None => Arc::new(FileEnvTargets::from_state(StatePaths::from_env().as_ref())),
         };
-        let (secret, ai_secret, key_passphrase, ssh_secrets, proxy_secret, hint) =
+        let (secrets, key_passphrase, ssh_secrets, proxy_secret, hint) =
             tokio::task::spawn_blocking(move || {
                 // Every MCP session is the AI's. With an `ai.user` it logs in with that login's
                 // own password, failing closed when it is missing; the main secret is never read.
-                let ai_secret = ai_secret_for(&ws, &conn, &*store, &*env, &*targets);
+                let secrets = ai_session_secrets(&ws, &conn, &*store, &*env, &*targets);
                 let ai_login = conn.ai().and_then(|ai| ai.user()).is_some();
-                let secret = if ai_login {
-                    Ok(None)
-                } else {
-                    resolve_secret(&ws, &conn, &*store, &*env, &*targets)
-                };
                 // A missed main password is worth a hint on a failed connect; a found one, or
                 // one an AI login never uses, is not.
-                let hint = match &secret {
-                    Ok(None) if !ai_login => secret_hint(&ws, &conn, &*store),
+                let hint = match &secrets {
+                    Ok(s) if s.main.is_none() && !ai_login => secret_hint(&ws, &conn, &*store),
                     Ok(_) | Err(_) => None,
                 };
                 let key_passphrase = resolve_key_passphrase(&ws, &conn, &*store, &*env);
@@ -356,17 +350,8 @@ impl DbentoServer {
                     None => Ok(SshSecrets::default()),
                 };
                 let proxy_secret = proxy_secret_for(&ws, &conn, &*store, &*env, &*targets);
-                secret
-                    .and_then(|s| {
-                        Ok((
-                            s,
-                            ai_secret?,
-                            key_passphrase?,
-                            ssh_secrets?,
-                            proxy_secret?,
-                            hint,
-                        ))
-                    })
+                secrets
+                    .and_then(|s| Ok((s, key_passphrase?, ssh_secrets?, proxy_secret?, hint)))
                     .map_err(|e| ToolError::from_secret(&e))
             })
             .await
@@ -377,12 +362,12 @@ impl DbentoServer {
         options.ssh_secrets = ssh_secrets;
         options.proxy_secret = proxy_secret;
         options.force_read_only = force_read_only;
-        options.ai = Some(AiLogin::new(ai_secret));
+        options.ai = Some(secrets.login);
         options.statement_timeout = Some(effective_timeout(
             self.options.timeout,
             found.conn.statement_timeout(),
         ));
-        let session = connect(&found.ws, &found.conn, secret, options)
+        let session = connect(&found.ws, &found.conn, secrets.main, options)
             .await
             .map_err(|e| ToolError::from_connect(&e).with_hint(hint))?;
         Ok(Opened {

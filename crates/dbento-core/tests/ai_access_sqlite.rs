@@ -19,3 +19,37 @@ async fn verify_runs_the_sqlite_check_on_a_session() {
     );
     s.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_failed_check_carries_its_remedy_apart_from_the_text() {
+    let fx = sqlite_fixture(
+        "CREATE TABLE gt(id INT, email TEXT, gv TEXT GENERATED ALWAYS AS (upper(email)) VIRTUAL);",
+        "[connections.lite.ai]\nhidden = [\"gt.email\"]\n",
+    );
+    let conn = fx.ws.declared("lite").unwrap();
+    let mut s = fx.session(SessionOptions::default()).await;
+    let err = verify_ai_access(&mut s, conn.ai().unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(err.remedy(), Some("add `gt.gv` to `ai.hidden`"));
+    assert!(
+        err.to_string().ends_with("add `gt.gv` to `ai.hidden`"),
+        "{err}"
+    );
+    let fx = sqlite_fixture(
+        "CREATE TABLE t(id INT);",
+        "[connections.lite.ai]\nhidden = [\"t.nope\"]\n",
+    );
+    let conn = fx.ws.declared("lite").unwrap();
+    let mut s2 = fx.session(SessionOptions::default()).await;
+    let err = verify_ai_access(&mut s2, conn.ai().unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.remedy(),
+        None,
+        "a missing column has no statement to run"
+    );
+    s.close().await.unwrap();
+    s2.close().await.unwrap();
+}

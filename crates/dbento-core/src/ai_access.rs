@@ -195,6 +195,25 @@ pub enum AiAccessError {
     },
 }
 
+impl AiAccessError {
+    /// The statement or step that closes the path, for variants that carry one.
+    pub fn remedy(&self) -> Option<&str> {
+        match self {
+            AiAccessError::Superuser { remedy, .. }
+            | AiAccessError::ServerFiles { remedy, .. }
+            | AiAccessError::CreateRole { remedy, .. }
+            | AiAccessError::ColumnPrivilege { remedy, .. }
+            | AiAccessError::View { remedy, .. }
+            | AiAccessError::Routine { remedy, .. }
+            | AiAccessError::ExtendedStats { remedy, .. }
+            | AiAccessError::GeneratedColumn { remedy, .. } => Some(remedy),
+            AiAccessError::MissingColumn { .. }
+            | AiAccessError::NotATable { .. }
+            | AiAccessError::CheckFailed { .. } => None,
+        }
+    }
+}
+
 /// One row of the findings query: (rule, role, object, detail).
 pub(crate) struct Finding {
     pub(crate) rule: String,

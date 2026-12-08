@@ -76,19 +76,20 @@ pub use legacy_secret::{LegacyMigration, adopt_legacy_password, migrate_legacy_p
 
 mod rename_secret;
 pub use rename_secret::{
-    Adopted, ProxyFollow, RenameMatch, SEEN_TEXT_MAX, SecretRename, SshAdopted, SshPasswordMove,
-    adopt_secret, adopt_ssh_secrets, apply_proxy_follow, proxy_follow, proxy_password_move,
-    secret_renames, seen_text, seen_workspace,
+    Adopted, AiFollow, ProxyFollow, RenameMatch, SEEN_TEXT_MAX, SecretRename, SshAdopted,
+    SshPasswordMove, adopt_secret, adopt_ssh_secrets, ai_follow, ai_password_move, apply_ai_follow,
+    apply_proxy_follow, proxy_follow, proxy_password_move, secret_renames, seen_text,
+    seen_workspace,
 };
 
 mod secrets;
 pub use secrets::{
-    HintAudience, MemoryStore, Secret, SecretError, SecretKey, SecretStore, SshSecrets, TimedStore,
-    ai_password_env_var, ai_secret_for, database_env_var, jump_key_passphrase_env_var,
-    jump_password_env_var, key_passphrase_env_var, move_secret, proxy_password_env_var,
-    proxy_secret_for, resolve_key_passphrase, resolve_secret, resolve_ssh_secrets, secret_env_var,
-    secret_hint, secret_hint_for, ssh_key_passphrase_env_var, ssh_password_env_var,
-    tls_key_is_encrypted,
+    AiSecrets, HintAudience, MemoryStore, Secret, SecretError, SecretKey, SecretStore, SshSecrets,
+    TimedStore, ai_password_env_var, ai_secret_for, ai_session_secrets, database_env_var,
+    jump_key_passphrase_env_var, jump_password_env_var, key_passphrase_env_var, move_secret,
+    proxy_password_env_var, proxy_secret_for, resolve_key_passphrase, resolve_secret,
+    resolve_ssh_secrets, secret_env_var, secret_hint, secret_hint_for, ssh_key_passphrase_env_var,
+    ssh_password_env_var, tls_key_is_encrypted,
 };
 
 #[cfg(feature = "keychain")]
@@ -130,6 +131,8 @@ pub use team::{
 
 mod ai_access;
 pub use ai_access::{AiAccessError, verify_ai_access};
+mod ai_hide;
+pub use ai_hide::{AiColumnState, AiHideRefusal, ai_column_state, ai_guidance};
 mod introspect;
 pub use introspect::{
     ColumnMeta, IntrospectError, RELATION_CAP, Relation, RelationKind, RelationList, RelationRef,

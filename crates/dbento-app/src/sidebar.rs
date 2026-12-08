@@ -7,8 +7,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use dbento_core::{
-    Color, ConnectionConfig, Databases, Definition, Engine, FolderPath, KeyKind, ObjectKey,
-    ObjectRef, RelationKind, RelationRef, Workspace, WorkspaceItem, quote_ident, quote_literal,
+    AiColumnState, Color, ConnectionConfig, Databases, Definition, Engine, FolderPath,
+    HiddenColumn, KeyKind, ObjectKey, ObjectRef, RelationKind, RelationRef, Workspace,
+    WorkspaceItem, ai_column_state, quote_ident, quote_literal,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -46,9 +47,9 @@ use crate::objects::{s3_url, size_words};
 use crate::runner::RunnerSpec;
 use crate::schema_tree::{
     CatalogRow, CatalogTree, INFERRED_COLUMN_TOOLTIP, LoadRequest, NodeKey, ObjectGroup,
-    RevealStep, RowKind, catalog_entries, column_detail, count_text, db_index, group_title,
-    index_select_sql, insert_sql, node_connection, object_group_title, offers_definition,
-    qualified_name, select_text,
+    RevealStep, RowKind, ai_entry, catalog_entries, column_detail, count_text, db_index,
+    group_title, index_select_sql, insert_sql, node_connection, object_group_title,
+    offers_definition, qualified_name, select_text,
 };
 use crate::ui::{self, Icons, Notice, NoticeKind};
 use crate::{settings, theme, tokio_bridge};
@@ -112,6 +113,31 @@ pub enum SidebarEvent {
     Disconnect(String),
     /// Open the connection dialog on a new connection copied from the named one.
     Duplicate(String),
+    /// Open one AI session on the named connection and show what it found.
+    CheckAi(String),
+    /// Add `column` to the connection's `ai.hidden`, `columns` being the relation's columns in
+    /// table order for the grants shown after.
+    HideFromAi {
+        /// The connection's name, declared or derived.
+        connection: String,
+        /// The column's relation.
+        rel: RelationRef,
+        /// The entry that names the column.
+        column: HiddenColumn,
+        /// The relation's loaded column names.
+        columns: Vec<String>,
+    },
+    /// Remove the entries naming `column` from the connection's `ai.hidden`.
+    UnhideFromAi {
+        /// The connection's name, declared or derived.
+        connection: String,
+        /// The column's relation.
+        rel: RelationRef,
+        /// The entry that names the column.
+        column: HiddenColumn,
+        /// The relation's loaded column names.
+        columns: Vec<String>,
+    },
     /// Show the definition of `object` on the named connection.
     ViewDefinition {
         /// The connection's name.
@@ -1865,6 +1891,19 @@ impl Sidebar {
         }
     }
 
+    // Whether connection `conn`'s `ai.hidden` hides column `column` of the relation `key` names;
+    // the list is short and only visible rows ask, so a lookup per row stays cheap.
+    fn ai_hides(&self, conn: &str, key: &NodeKey, column: &str) -> bool {
+        let NodeKey::Relation { rel, .. } = key else {
+            return false;
+        };
+        self.workspace.connection(conn).is_some_and(|c| {
+            c.ai().is_some_and(|ai| {
+                ai.hides(c.engine(), c.database(), rel.schema(), rel.name(), column)
+            })
+        })
+    }
+
     // Schema, kind, relation and object group rows select on a click and expand only through
     // their chevron; a relation opens as a SELECT on the double click's second, an object asks
     // for its definition. Columns and status rows are inert, apart from a failed row's Retry.
@@ -2222,6 +2261,9 @@ impl Sidebar {
                         .truncate()
                         .child(row.label.clone()),
                 )
+                .when(self.ai_hides(&conn_name, &row.key, &row.label), |r| {
+                    r.child(ai_hidden_badge(visible, dim))
+                })
                 .child({
                     let detail = column_detail(type_name, *inferred);
                     mono_dim(detail.clone())
@@ -2346,6 +2388,22 @@ fn link_glyph(conn: &str, link: &LinkState, cx: &App) -> Option<AnyElement> {
             g.tooltip(move |window, cx| theme::tooltip(tip.clone(), window, cx))
         });
     Some(glyph.into_any_element())
+}
+
+// The eye-off mark after a column the connection's `ai.hidden` hides, keyed by its row.
+fn ai_hidden_badge(visible: usize, color: Hsla) -> AnyElement {
+    div()
+        .id(("tree-ai-hidden", visible))
+        .aria_label("Hidden from the AI")
+        .test_support()
+        .size(px(12.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(ui::icon(Icons::EyeOff, px(12.), color))
+        .tooltip(|window, cx| theme::tooltip("Hidden from the AI", window, cx))
+        .into_any_element()
 }
 
 // A parent with a written `databases` list as a muted 12 px mark keyed `connection-listed`,
@@ -2642,6 +2700,7 @@ pub fn menu_icon(id: &str) -> Option<IconName> {
         "menu-disconnect" => Icons::CircleStop,
         "menu-duplicate" => Icons::CopyPlus,
         "menu-delete" => Icons::Trash,
+        "menu-check-ai" | "tree-menu-hide-ai" | "tree-menu-unhide-ai" => Icons::EyeOff,
         "tree-menu-open" => Icons::Table2,
         "tree-menu-new-query" | "tree-menu-generate-select" | "tree-menu-generate-insert" => {
             Icons::FileCode
@@ -2694,7 +2753,7 @@ fn explorer_menu(menu: PopupMenu, weak: &WeakEntity<Sidebar>, cx: &mut App) -> P
         };
         let child = t.kind == (RowKind::Database { invalid: None });
         let menu = if child {
-            session_items(menu, &t.connection, weak, label).separator()
+            session_items(menu, &t.connection, conn.ai().is_some(), weak, label).separator()
         } else {
             menu
         };
@@ -2711,7 +2770,10 @@ fn explorer_menu(menu: PopupMenu, weak: &WeakEntity<Sidebar>, cx: &mut App) -> P
             | None => ws.connections().first().map(|c| c.name().to_owned()),
         };
         return match named {
-            Some(name) => session_items(menu.min_w(px(180.)), &name, weak, label),
+            Some(name) => {
+                let ai = ws.connection(&name).is_some_and(|c| c.ai().is_some());
+                session_items(menu.min_w(px(180.)), &name, ai, weak, label)
+            }
             None => menu,
         };
     }
@@ -2731,7 +2793,7 @@ fn explorer_menu(menu: PopupMenu, weak: &WeakEntity<Sidebar>, cx: &mut App) -> P
         };
         let item = WorkspaceItem::Connection(name.clone());
         let parent = conn.folder().cloned();
-        return session_items(menu, &name, weak, label)
+        return session_items(menu, &name, conn.ai().is_some(), weak, label)
             .separator()
             .item(
                 label("menu-edit", "Edit connection")
@@ -2792,10 +2854,12 @@ fn explorer_menu(menu: PopupMenu, weak: &WeakEntity<Sidebar>, cx: &mut App) -> P
 }
 
 // The session items a connection's menu leads with, a declared or a child connection's:
-// New query, Refresh schema and Disconnect on `name`.
+// New query, Refresh schema and Disconnect on `name`, then Check AI access when `ai` says the
+// connection hides columns from the AI.
 fn session_items(
     menu: PopupMenu,
     name: &str,
+    ai: bool,
     weak: &WeakEntity<Sidebar>,
     label: impl Fn(&'static str, &'static str) -> PopupMenuItem,
 ) -> PopupMenu {
@@ -2810,7 +2874,8 @@ fn session_items(
         sql: String::new(),
     };
     let refresh = name.to_owned();
-    menu.item(label("menu-new-query", "New query").on_click(emit(new_query)))
+    let menu = menu
+        .item(label("menu-new-query", "New query").on_click(emit(new_query)))
         .item(
             label("menu-refresh-schema", "Refresh schema")
                 .on_click(on_sidebar(weak, move |s, cx| {
@@ -2820,7 +2885,14 @@ fn session_items(
         .item(
             label("menu-disconnect", "Disconnect")
                 .on_click(emit(SidebarEvent::Disconnect(name.to_owned()))),
-        )
+        );
+    if !ai {
+        return menu;
+    }
+    menu.item(
+        label("menu-check-ai", "Check AI access")
+            .on_click(emit(SidebarEvent::CheckAi(name.to_owned()))),
+    )
 }
 
 /// What a right-click landed on: a workspace row, or a catalog row with what its menu needs.
@@ -3094,7 +3166,70 @@ fn catalog_menu(
         };
         menu = menu.item(item);
     }
-    menu
+    match ai_menu_item(&t, rel.as_ref(), weak, cx) {
+        Some(item) => menu.item(item),
+        None => menu,
+    }
+}
+
+// A table column outside a file session can be hidden from the AI, or unhidden once hidden.
+// The relation's kind and columns come from the loaded tree; a relation not listed there is
+// not offered, nor is any column `ai_column_state` refuses.
+fn ai_menu_item(
+    t: &CatalogTarget,
+    rel: Option<&RelationRef>,
+    weak: &WeakEntity<Sidebar>,
+    cx: &mut App,
+) -> Option<PopupMenuItem> {
+    let (RowKind::Column { .. }, Some(rel)) = (&t.kind, rel) else {
+        return None;
+    };
+    let (state, columns) = {
+        let s = weak.upgrade()?;
+        let s = s.read(cx);
+        if s.file_mode {
+            return None;
+        }
+        let kind = s
+            .tree
+            .relations(&t.connection, rel.schema())?
+            .items()
+            .iter()
+            .find(|r| r.name() == rel.name())?
+            .kind();
+        let columns: Vec<String> = s
+            .tree
+            .columns(&t.connection, rel)?
+            .iter()
+            .map(|c| c.name().to_owned())
+            .collect();
+        let state = ai_column_state(&s.workspace, &t.connection, rel, kind, &t.label);
+        (state, columns)
+    };
+    let entry = ai_entry(&state)?;
+    let item = ui::menu_item(entry.id, menu_icon(entry.id), entry.label, None, cx);
+    let (connection, rel) = (t.connection.clone(), rel.clone());
+    Some(item.on_click(on_sidebar(weak, move |_, cx| {
+        let (connection, rel, columns) = (connection.clone(), rel.clone(), columns.clone());
+        let event = if let AiColumnState::Hideable(column) = &state {
+            SidebarEvent::HideFromAi {
+                connection,
+                rel,
+                column: column.clone(),
+                columns,
+            }
+        } else if let AiColumnState::Hidden(column) = &state {
+            SidebarEvent::UnhideFromAi {
+                connection,
+                rel,
+                column: column.clone(),
+                columns,
+            }
+        } else {
+            return;
+        };
+        cx.emit(event);
+    })))
 }
 
 // The raw key an S3 prefix or object row stands for.

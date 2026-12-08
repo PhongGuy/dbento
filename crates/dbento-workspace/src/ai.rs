@@ -27,6 +27,47 @@ impl AiConfig {
     pub fn hidden(&self) -> &[HiddenColumn] {
         &self.hidden
     }
+
+    /// Whether an entry hides `table.column` for a session on `database`. Postgres: schema, table
+    /// and column exact, and the entry applies to `database` (a 4-part entry never applies when
+    /// `database` is None). SQLite: `schema` is `main` and table and column match ignoring ASCII
+    /// case. Every other engine hides nothing.
+    pub fn hides(
+        &self,
+        engine: Engine,
+        database: Option<&str>,
+        schema: &str,
+        table: &str,
+        column: &str,
+    ) -> bool {
+        // The same name rules as the duplicate check: SQLite resolves names regardless of ASCII
+        // case, Postgres matches them as stored.
+        self.hidden.iter().any(|h| match engine {
+            Engine::Postgres => {
+                h.schema.as_deref() == Some(schema)
+                    && h.table == table
+                    && h.column == column
+                    && match database {
+                        Some(d) => h.applies_to(d),
+                        None => h.database.is_none(),
+                    }
+            }
+            Engine::Sqlite => {
+                schema.eq_ignore_ascii_case("main")
+                    && h.table.eq_ignore_ascii_case(table)
+                    && h.column.eq_ignore_ascii_case(column)
+            }
+            Engine::Mysql
+            | Engine::Mssql
+            | Engine::Duckdb
+            | Engine::Mongodb
+            | Engine::Surrealdb
+            | Engine::Redis
+            | Engine::Dynamodb
+            | Engine::S3
+            | Engine::Libsql => false,
+        })
+    }
 }
 
 /// One `ai.hidden` entry: a column named exactly, with no pattern.
@@ -40,6 +81,21 @@ pub struct HiddenColumn {
 }
 
 impl HiddenColumn {
+    /// A column named by its parts, unquoted.
+    pub fn new(
+        database: Option<String>,
+        schema: Option<String>,
+        table: impl Into<String>,
+        column: impl Into<String>,
+    ) -> HiddenColumn {
+        HiddenColumn {
+            database,
+            schema,
+            table: table.into(),
+            column: column.into(),
+        }
+    }
+
     /// Postgres: 3 parts (schema.table.column) or 4 (database.schema.table.column);
     /// SQLite: 2 (table.column); any other engine or count is an Err(message).
     pub fn parse(text: &str, engine: Engine) -> Result<HiddenColumn, String> {

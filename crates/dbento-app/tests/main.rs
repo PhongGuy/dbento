@@ -9,6 +9,8 @@
 
 mod a11y_ids;
 mod add_to_workspace;
+mod ai_check;
+mod ai_hide;
 mod animator;
 mod appearance;
 mod approvals;

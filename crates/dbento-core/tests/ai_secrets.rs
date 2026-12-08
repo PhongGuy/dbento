@@ -2,8 +2,9 @@
 use std::path::{Path, PathBuf};
 
 use dbento_core::{
-    EnvTarget, MemoryEnvTargets, MemoryStore, Secret, SecretError, SecretStore, Workspace,
-    ai_password_env_var, ai_secret_for, pinned_env_uses,
+    EnvTarget, MemoryEnvTargets, MemoryStore, Secret, SecretError, SecretKey, SecretStore,
+    Workspace, ai_password_env_var, ai_secret_for, ai_session_secrets, pinned_env_uses,
+    resolve_secret,
 };
 
 fn ws(body: &str) -> Workspace {
@@ -118,4 +119,50 @@ fn pinned_uses_list_the_ai_variable_after_the_database() {
     let uses = pinned_env_uses(w.declared("my-pg").unwrap(), None, &set);
     let names: Vec<&str> = uses.iter().map(|u| u.variable.as_str()).collect();
     assert_eq!(names, ["DBENTO_SECRET_MAIN", "DBENTO_AI_PASSWORD_MY_PG"]);
+}
+
+/// A store that fails the test when the main password's entry is read.
+struct NoMain(MemoryStore, SecretKey);
+impl SecretStore for NoMain {
+    fn get(&self, k: &SecretKey) -> Result<Option<Secret>, SecretError> {
+        assert_ne!(k, &self.1, "the main secret was read");
+        self.0.get(k)
+    }
+    fn set(&self, k: &SecretKey, s: &Secret) -> Result<(), SecretError> {
+        self.0.set(k, s)
+    }
+    fn delete(&self, k: &SecretKey) -> Result<(), SecretError> {
+        self.0.delete(k)
+    }
+}
+
+#[test]
+fn an_ai_login_session_gets_the_ai_password_and_never_reads_the_main_one() {
+    let w = ws(&format!("{PG}{AI}"));
+    let store = NoMain(MemoryStore::new(), w.secret_target("my-pg").unwrap());
+    let conn = w.connection("my-pg/app").unwrap();
+    let got = ai_session_secrets(&w, &conn, &store, &env, &MemoryEnvTargets::new()).unwrap();
+    assert!(got.main.is_none());
+    let err =
+        ai_session_secrets(&w, &conn, &store, &|_| None, &MemoryEnvTargets::new()).unwrap_err();
+    assert!(
+        matches!(&err, SecretError::Missing { variable } if variable == "DBENTO_AI_PASSWORD_MY_PG"),
+        "{err}"
+    );
+    // The guarded key is the one the main-secret path reads for this connection.
+    store.0.set(&store.1, &Secret::new("main")).unwrap();
+    let main = resolve_secret(&w, &conn, &store.0, &|_| None, &MemoryEnvTargets::new()).unwrap();
+    assert_eq!(main.unwrap().expose(), "main");
+}
+
+#[test]
+fn without_an_ai_login_the_session_gets_the_main_secret() {
+    let w = ws(&format!("{PG}[connections.my-pg.ai]\nhidden = []\n"));
+    let store = MemoryStore::new();
+    store
+        .set(&w.secret_target("my-pg").unwrap(), &Secret::new("main"))
+        .unwrap();
+    let conn = w.declared("my-pg").unwrap();
+    let got = ai_session_secrets(&w, conn, &store, &|_| None, &MemoryEnvTargets::new()).unwrap();
+    assert_eq!(got.main.unwrap().expose(), "main");
 }

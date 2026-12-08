@@ -1,6 +1,7 @@
 //! Secret values that refuse to print themselves.
 
 use crate::env_targets::{EnvTarget, EnvTargets, admit_env_value};
+use crate::session::AiLogin;
 use crate::ssh::ResolvedSsh;
 use crate::workspace::{ConnectionConfig, Engine, SecretSource, Workspace, is_env_secret_name};
 use std::collections::HashMap;
@@ -367,6 +368,38 @@ pub fn ai_secret_for(
     admit_env_value(targets, &variable, conn, &target, lookup(&variable))?
         .map(Some)
         .ok_or(SecretError::Missing { variable })
+}
+
+/// What an AI session on a connection logs in with.
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub struct AiSecrets {
+    /// The main secret; `None` with an `ai.user`, whose session never reads it.
+    pub main: Option<Secret>,
+    /// The AI identity, carrying the AI login's password when `ai.user` needs one.
+    pub login: AiLogin,
+}
+
+/// With `ai.user`: that login's password ([`ai_secret_for`], failing closed) and `main: None`,
+/// the main secret never read. Without: [`resolve_secret`]'s main secret and a login with no secret.
+pub fn ai_session_secrets(
+    ws: &Workspace,
+    conn: &ConnectionConfig,
+    store: &dyn SecretStore,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    targets: &dyn EnvTargets,
+) -> Result<AiSecrets, SecretError> {
+    if conn.ai().and_then(|ai| ai.user()).is_some() {
+        let ai = ai_secret_for(ws, conn, store, lookup, targets)?;
+        return Ok(AiSecrets {
+            main: None,
+            login: AiLogin::new(ai),
+        });
+    }
+    Ok(AiSecrets {
+        main: resolve_secret(ws, conn, store, lookup, targets)?,
+        login: AiLogin::new(None),
+    })
 }
 
 /// Moves the stored secret; `Ok(false)` when `from` holds none. Deletes `from` only after
