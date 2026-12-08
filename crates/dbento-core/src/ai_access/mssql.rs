@@ -7,6 +7,7 @@ use crate::mssql::MssqlDriver;
 use crate::workspace::{AiConfig, Engine, HiddenColumn};
 
 mod pass_b;
+mod reach;
 
 /// One catalog statement with @P1.. bound as nvarchar(max); its rows as text cells.
 pub(crate) trait MsCatalog {
@@ -58,11 +59,44 @@ pub(crate) async fn check(d: &mut MssqlDriver, ai: &AiConfig) -> Result<(), AiAc
         return Ok(());
     }
     let (user, columns) = pass_b::fetch(d, &applying).await?;
-    match verdict(
-        pass_b::findings(ai_user, &user, &columns),
-        ai.hidden(),
-        ai_user,
-    ) {
+    let mut findings = pass_b::findings(ai_user, &user, &columns);
+    // Rules 4, 5 and 7 for each table the AI sees: what the AI can use is read once, then
+    // judged against each hidden column's table owner; a finding two columns share counts once.
+    let mut usable = None;
+    for c in &columns {
+        let pass_b::Seen::Table {
+            object,
+            object_id,
+            owner,
+        } = &c.seen
+        else {
+            continue;
+        };
+        let usable = match &mut usable {
+            Some(u) => u,
+            None => usable.insert(reach::fetch_usable(d).await?),
+        };
+        let mut found = reach::chain_findings(owner, usable, reach::SYNONYMS_CHAIN);
+        let Some(h) = ai.hidden().get(c.index) else {
+            return Err(failed("a finding names a column outside `ai.hidden`"));
+        };
+        let extras = reach::fetch_extras(d, object, object_id, h.column()).await?;
+        found.extend(reach::copy_findings(c.index, &extras, |g| {
+            ai.hides(
+                Engine::Mssql,
+                Some(&database),
+                &object.schema,
+                &object.name,
+                g,
+            )
+        }));
+        for f in found {
+            if !findings.contains(&f) {
+                findings.push(f);
+            }
+        }
+    }
+    match verdict(findings, ai.hidden(), ai_user) {
         Some(error) => Err(error),
         None => Ok(()),
     }
@@ -78,10 +112,7 @@ pub(crate) struct Obj {
 /// A setting that lets an ownership chain or a context switch skip the AI's permissions;
 /// the strings are database names.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "pass A and rules 4, 5 and 7 construct the rest")
-)]
+#[cfg_attr(not(test), expect(dead_code, reason = "pass A constructs the rest"))]
 pub(crate) enum Setting {
     ServerChaining,
     Chaining(String),
@@ -91,10 +122,6 @@ pub(crate) enum Setting {
 
 /// A structure the server copies a column's values into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "pass A and rules 4, 5 and 7 construct the rest")
-)]
 pub(crate) enum Copy {
     Cdc,
     FullText,
@@ -102,10 +129,7 @@ pub(crate) enum Copy {
 
 /// Where a table expression sits: a computed column, a CHECK or a DEFAULT constraint, by name.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "pass A and rules 4, 5 and 7 construct the rest")
-)]
+#[cfg_attr(not(test), expect(dead_code, reason = "pass A constructs the rest"))]
 pub(crate) enum ExprPart {
     Computed(String),
     Check(String),
@@ -114,10 +138,7 @@ pub(crate) enum ExprPart {
 
 /// One finding; `column` indexes `ai.hidden`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "pass A and rules 4, 5 and 7 construct the rest")
-)]
+#[cfg_attr(not(test), expect(dead_code, reason = "pass A constructs the rest"))]
 pub(crate) enum MsFinding {
     Failed {
         message: String,

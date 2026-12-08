@@ -1,0 +1,96 @@
+//! Pass B rules 4, 5 and 7 and pass A's A4 on SQL Server: what reaches the column through the
+//! table owner's objects, table expressions, and computed copies of it. These share one server
+//! whose master, msdb and tempdb every check scans: a test that creates a module there or changes
+//! server or database security settings belongs in `ai_access_ms_server.rs` on `mssql_fresh`.
+use dbento_core::AiAccessError;
+
+use crate::support::ai_ms::{AiMs, EMAIL};
+
+#[tokio::test]
+async fn dbo_views_and_routines_over_the_table_fail() {
+    dbento_testkit::skip_without_mssql!();
+    for (setup, grant, view) in [
+        (
+            "CREATE VIEW dbo.v AS SELECT email FROM dbo.t",
+            "GRANT SELECT ON dbo.v TO dbento_ai",
+            true,
+        ),
+        (
+            "CREATE PROCEDURE dbo.p AS SELECT email FROM dbo.t",
+            "GRANT EXECUTE ON dbo.p TO dbento_ai",
+            false,
+        ),
+        (
+            "CREATE FUNCTION dbo.f() RETURNS nvarchar(50) AS BEGIN RETURN (SELECT TOP 1 email FROM dbo.t) END",
+            "GRANT EXECUTE ON dbo.f TO dbento_ai",
+            false,
+        ),
+        (
+            "CREATE FUNCTION dbo.tvf() RETURNS TABLE AS RETURN SELECT email FROM dbo.t",
+            "GRANT SELECT ON dbo.tvf TO dbento_ai",
+            false,
+        ),
+    ] {
+        let fx = AiMs::new().await;
+        fx.exec(setup).await;
+        fx.exec(grant).await;
+        match fx.check(EMAIL).await {
+            Err(AiAccessError::View { .. }) if view => {}
+            Err(AiAccessError::Routine { .. }) if !view => {}
+            other => panic!("{setup}: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_two_hop_chain_fails_only_while_the_ai_can_use_the_second_hop() {
+    dbento_testkit::skip_without_mssql!();
+    let fx = AiMs::new().await;
+    for sql in [
+        "CREATE USER x WITHOUT LOGIN",
+        "CREATE SCHEMA xs AUTHORIZATION x",
+        "CREATE VIEW dbo.v2 AS SELECT email FROM dbo.t",
+        "GRANT SELECT ON dbo.v2 TO x",
+        "CREATE VIEW xs.v1 AS SELECT email FROM dbo.v2",
+        "GRANT SELECT ON xs.v1 TO dbento_ai",
+    ] {
+        fx.exec(sql).await;
+    }
+    // The owner changes at v2, so the server checks the AI there and the read fails.
+    assert!(fx.as_ai("SELECT email FROM xs.v1").await.is_err());
+    fx.check(EMAIL).await.unwrap_or_else(|e| panic!("{e}"));
+    fx.exec("GRANT SELECT ON dbo.v2 TO dbento_ai").await;
+    assert!(
+        matches!(fx.check(EMAIL).await, Err(AiAccessError::View { view, .. }) if view == "[dbo].[v2]")
+    );
+}
+
+#[tokio::test]
+async fn a_same_owner_trigger_on_a_writable_table_fails() {
+    dbento_testkit::skip_without_mssql!();
+    let fx = AiMs::new().await;
+    fx.exec("CREATE TABLE dbo.w (v nvarchar(50))").await;
+    fx.exec("CREATE TABLE dbo.log (v nvarchar(50))").await;
+    fx.exec("CREATE TRIGGER dbo.copy ON dbo.w AFTER INSERT AS INSERT dbo.log (v) SELECT email FROM dbo.t").await;
+    fx.check(EMAIL).await.unwrap_or_else(|e| panic!("{e}"));
+    fx.exec("GRANT INSERT ON dbo.w TO dbento_ai").await;
+    assert!(
+        matches!(fx.check(EMAIL).await, Err(AiAccessError::Routine { routine, .. }) if routine == "the triggers on [dbo].[w]")
+    );
+}
+
+#[tokio::test]
+async fn a_readable_computed_column_fails_until_it_is_hidden_too() {
+    dbento_testkit::skip_without_mssql!();
+    let fx = AiMs::new().await;
+    fx.exec("ALTER TABLE dbo.t ADD domain AS SUBSTRING(email, CHARINDEX(N'@', email) + 1, 50)")
+        .await;
+    fx.exec("GRANT SELECT ON dbo.t (domain) TO dbento_ai").await;
+    assert!(
+        matches!(fx.check(EMAIL).await, Err(AiAccessError::GeneratedColumn { generated, .. }) if generated == "dbo.t.domain")
+    );
+    fx.exec("DENY SELECT ON dbo.t (domain) TO dbento_ai").await;
+    fx.check(&["dbo.t.email", "dbo.t.domain"])
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+}

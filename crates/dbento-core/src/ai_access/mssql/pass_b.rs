@@ -193,13 +193,13 @@ const TEMPORAL: &str = "SELECT CAST(temporal_type AS nvarchar(4)), \
 
 /// The check's own refusal for an answer it cannot read; the answer itself stays out of the
 /// message, since catalog values are not ours to echo.
-fn unexpected(what: &str) -> AiAccessError {
+pub(super) fn unexpected(what: &str) -> AiAccessError {
     failed(&format!(
         "the server gave an unexpected answer to the {what} query"
     ))
 }
 
-async fn rows(
+pub(super) async fn rows(
     cat: &mut impl MsCatalog,
     sql: &str,
     params: &[&str],
@@ -226,7 +226,7 @@ async fn names(
 }
 
 /// Runs one read probe of `column` on `table`.
-async fn probe(
+pub(super) async fn probe(
     cat: &mut impl MsCatalog,
     table: &Obj,
     column: &str,

@@ -10,6 +10,7 @@
 mod ai_access_cost;
 mod ai_access_ms;
 mod ai_access_ms_premise;
+mod ai_access_ms_rules;
 mod ai_access_ms_server;
 mod ai_access_my;
 mod ai_access_my_global;
