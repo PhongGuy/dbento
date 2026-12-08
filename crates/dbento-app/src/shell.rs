@@ -13,14 +13,15 @@ use std::time::Duration;
 use dbento_core::{
     AiFollow, ApprovalError, ApprovalRequest, ApprovalStore, Browse, Color, ConnectionSpec,
     Decision, Edit, EditError, EditPlan, Engine, EnvUse, FileKind, FileOpenError, FolderPath,
-    GrantState, HostKey, LogoutError, ObjectKey, ObjectRef, OpenError, ProxyFollow, QueryLanguage,
-    RelationKind, RelationRef, RenameMatch, SavedQuery, Secret, SecretError, SecretKey, ServerUrl,
-    SessionOptions, Sort, SyncState, WatchEvent, Workspace, WorkspaceItem, WorkspaceWatcher,
-    WriteError, ai_follow, apply_ai_follow, apply_proxy_follow, connect, display_key,
-    file_session_dir, file_workspace, migrate_legacy_passwords, move_secret, plan_edit,
-    probe_writable, proxy_follow, proxy_secret_for, read_text_file, resolve_key_passphrase,
-    resolve_secret, secret_env_var, secret_renames, seen_text, seen_workspace, sniff,
-    suggested_file_name, team_logout, tls_key_is_encrypted, trust_host_key, write_text_atomic,
+    GrantState, HiddenColumn, HostKey, LogoutError, ObjectKey, ObjectRef, OpenError, ProxyFollow,
+    QueryLanguage, RelationKind, RelationRef, RenameMatch, SavedQuery, Secret, SecretError,
+    SecretKey, ServerUrl, SessionOptions, Sort, SyncState, WatchEvent, Workspace, WorkspaceItem,
+    WorkspaceWatcher, WriteError, ai_follow, ai_guidance, apply_ai_follow, apply_proxy_follow,
+    connect, display_key, file_session_dir, file_workspace, migrate_legacy_passwords, move_secret,
+    plan_edit, probe_writable, proxy_follow, proxy_secret_for, read_text_file,
+    resolve_key_passphrase, resolve_secret, secret_env_var, secret_renames, seen_text,
+    seen_workspace, sniff, suggested_file_name, team_logout, tls_key_is_encrypted, trust_host_key,
+    write_text_atomic,
 };
 use futures_util::FutureExt as _;
 use futures_util::future::{BoxFuture, Either, Shared, join, join_all, select};
@@ -3740,6 +3741,27 @@ impl Shell {
                 SidebarEvent::Disconnect(name) => this.disconnect(name, window, cx),
                 SidebarEvent::Duplicate(name) => this.duplicate_connection(name, window, cx),
                 SidebarEvent::CheckAi(name) => this.check_ai_access(name, window, cx),
+                SidebarEvent::HideFromAi {
+                    connection,
+                    rel,
+                    column,
+                    columns,
+                } => {
+                    this.hide_from_ai(connection, rel, column.clone(), columns.clone(), window, cx)
+                }
+                SidebarEvent::UnhideFromAi {
+                    connection,
+                    rel,
+                    column,
+                    columns,
+                } => this.unhide_from_ai(
+                    connection,
+                    rel,
+                    column.clone(),
+                    columns.clone(),
+                    window,
+                    cx,
+                ),
                 SidebarEvent::ViewDefinition { connection, object } => {
                     this.view_definition(connection, object.clone(), window, cx)
                 }
@@ -5012,6 +5034,149 @@ impl Shell {
                             show_error("AI login password not saved", detail, window, cx);
                         }),
                     };
+                }
+                _ => {}
+            }
+        })
+        .detach();
+    }
+
+    /// Hides `column` of `rel` from the AI on connection `connection`: the edit goes to the
+    /// declared entry that owns the connection's `ai` table. A Postgres entry without `ai.user`
+    /// first asks for the AI login. After the write, a note shows the grants to run, if any.
+    pub fn hide_from_ai(
+        &mut self,
+        connection: &str,
+        rel: &RelationRef,
+        column: HiddenColumn,
+        columns: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.refused_in_file(FILE_EDIT_REFUSED, window, cx) {
+            return;
+        }
+        let Some(ws) = self.workspace.clone() else {
+            return;
+        };
+        let Some(conn) = ws.connection(connection) else {
+            return;
+        };
+        let owner = conn.secret_owner().to_owned();
+        let hide = move |user: Option<String>| Edit::HideFromAi {
+            connection: owner.clone(),
+            column: column.clone(),
+            user,
+        };
+        let has_login = conn.ai().and_then(|ai| ai.user()).is_some();
+        if conn.engine() != Engine::Postgres || has_login {
+            return self.finish_ai_edit(hide(None), connection, rel, &columns, window, cx);
+        }
+        // The login is checked as the edit it becomes, so the dialog refuses what would not plan.
+        let check = {
+            let (ws, hide) = (Arc::clone(&ws), hide.clone());
+            move |login: &str| {
+                if login.is_empty() {
+                    return Some("Name the AI login.".into());
+                }
+                plan_edit(&ws, &hide(Some(login.to_owned())))
+                    .err()
+                    .map(|e| e.to_string().into())
+            }
+        };
+        let spec = TextAsk {
+            title: "AI login".into(),
+            hint: format!(
+                "The database login MCP sessions on {} log in as",
+                conn.secret_owner()
+            )
+            .into(),
+            ok: "Hide".into(),
+            initial: String::new(),
+            check: Rc::new(check),
+        };
+        let reply = ask_text(spec, window, cx);
+        let (connection, rel) = (connection.to_owned(), rel.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(login) = reply.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.finish_ai_edit(hide(Some(login)), &connection, &rel, &columns, window, cx)
+            });
+        })
+        .detach();
+    }
+
+    /// Gives `column` of `rel` back to the AI on connection `connection`, editing the declared
+    /// entry that owns its `ai` table; on Postgres a note then shows the grants to run.
+    pub fn unhide_from_ai(
+        &mut self,
+        connection: &str,
+        rel: &RelationRef,
+        column: HiddenColumn,
+        columns: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(owner) = (self.workspace.as_ref()).and_then(|ws| {
+            ws.connection(connection)
+                .map(|c| c.secret_owner().to_owned())
+        }) else {
+            return;
+        };
+        let edit = Edit::UnhideFromAi {
+            connection: owner,
+            column,
+        };
+        self.finish_ai_edit(edit, connection, rel, &columns, window, cx);
+    }
+
+    // Writes a hide or unhide through `apply_edit`, then shows the note for the new workspace:
+    // Postgres gets the grants with Copy SQL and Check now, a SQLite hide only says it applies.
+    fn finish_ai_edit(
+        &mut self,
+        edit: Edit,
+        connection: &str,
+        rel: &RelationRef,
+        columns: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let hidden = matches!(edit, Edit::HideFromAi { .. });
+        if !self.apply_edit(edit, window, cx) {
+            return;
+        }
+        let Some(ws) = self.workspace.clone() else {
+            return;
+        };
+        let Some(conn) = ws.connection(connection) else {
+            return;
+        };
+        let Some(shown) = ai_guidance_ask(
+            conn.engine(),
+            connection,
+            hidden,
+            ai_guidance(&conn, rel, columns),
+        ) else {
+            return;
+        };
+        let answer = ask(shown.clone(), window, cx);
+        let connection = connection.to_owned();
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(ix) = answer.recv().await else {
+                return;
+            };
+            match (shown.choices.get(ix).map(|c| c.id), &shown.sql) {
+                (Some("ai-guidance-copy"), Some(sql)) => {
+                    let sql = sql.to_string();
+                    let _ =
+                        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string(sql)));
+                }
+                (Some("ai-guidance-check"), _) => {
+                    let _ = this.update_in(cx, |s, window, cx| {
+                        s.check_ai_access(&connection, window, cx)
+                    });
                 }
                 _ => {}
             }
@@ -8600,6 +8765,60 @@ fn start_hop(tab: &Entity<QueryTab>, cx: &App) -> Option<Hop> {
     let filter = browse.browse().filter.clone().unwrap_or_default();
     let row = tab.results_pane().read(cx).current_row(cx);
     Some(Hop::new(browse.target().relation().clone(), filter).with_row(row))
+}
+
+// The note after a hide or unhide on `connection`: on Postgres the grants `sql` with Copy SQL and
+// Check now, on SQLite a hide's plain note. None when there is nothing to say.
+fn ai_guidance_ask(
+    engine: Engine,
+    connection: &str,
+    hidden: bool,
+    sql: Option<String>,
+) -> Option<Ask> {
+    let choice = |id: &'static str, label: &'static str| Choice {
+        id,
+        label: label.into(),
+        danger: false,
+    };
+    let title = if hidden {
+        "Hidden from the AI"
+    } else {
+        "Unhidden from the AI"
+    };
+    let (detail, sql, choices) = match (engine, sql) {
+        (Engine::Postgres, Some(sql)) => {
+            let detail = if hidden {
+                format!(
+                    "MCP sessions on `{connection}` refuse the connection until the AI login cannot read the column. Run this SQL as the table's owner."
+                )
+            } else {
+                format!(
+                    "Run this SQL as the table's owner so the AI login on `{connection}` can read the column again."
+                )
+            };
+            let choices = vec![
+                choice("ai-guidance-close", "Close"),
+                choice("ai-guidance-copy", "Copy SQL"),
+                choice("ai-guidance-check", "Check now"),
+            ];
+            (detail, Some(sql.into()), choices)
+        }
+        (Engine::Sqlite, _) if hidden => (
+            format!("Every MCP session on `{connection}` now refuses reads of the column."),
+            None,
+            vec![choice("ai-guidance-close", "Close")],
+        ),
+        _ => return None,
+    };
+    Some(Ask {
+        title: title.into(),
+        detail: Some(detail.into()),
+        sql,
+        language: "sql",
+        choices,
+        default: 0,
+        cancel: 0,
+    })
 }
 
 #[cfg(test)]

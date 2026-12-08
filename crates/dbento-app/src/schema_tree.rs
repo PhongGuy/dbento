@@ -5,11 +5,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use dbento_core::{
-    ColumnMeta, ConnectionConfig, ConstraintInfo, ConstraintKind, Databases, DefinitionKind,
-    Engine, FormatOptions, IndexInfo, ObjectCursor, ObjectRef, QueryLanguage, RELATION_CAP,
-    RelationKind, RelationList, RelationObjects, RelationRef, RoutineKind, SchemaInfo,
-    SchemaObjects, TriggerState, TypeKind, Workspace, display_key as display_object_key,
-    format_sql, quote_ident,
+    AiColumnState, ColumnMeta, ConnectionConfig, ConstraintInfo, ConstraintKind, Databases,
+    DefinitionKind, Engine, FormatOptions, IndexInfo, ObjectCursor, ObjectRef, QueryLanguage,
+    RELATION_CAP, RelationKind, RelationList, RelationObjects, RelationRef, RoutineKind,
+    SchemaInfo, SchemaObjects, TriggerState, TypeKind, Workspace,
+    display_key as display_object_key, format_sql, quote_ident,
 };
 use gpui_kit::App;
 
@@ -2697,6 +2697,25 @@ pub fn catalog_entries(kind: &RowKind, engine: Engine, cx: &App) -> Vec<MenuEntr
             copy_url,
         ],
     }
+}
+
+/// A column's AI item: `tree-menu-hide-ai` "Hide from AI" for Hideable, `tree-menu-unhide-ai`
+/// "Unhide from AI" for Hidden, None when refused.
+pub fn ai_entry(state: &AiColumnState) -> Option<MenuEntry> {
+    // The state is non-exhaustive, so anything but these two offers nothing.
+    let (id, label) = if matches!(state, AiColumnState::Hideable(_)) {
+        ("tree-menu-hide-ai", "Hide from AI")
+    } else if matches!(state, AiColumnState::Hidden(_)) {
+        ("tree-menu-unhide-ai", "Unhide from AI")
+    } else {
+        return None;
+    };
+    Some(MenuEntry {
+        id,
+        label,
+        enabled: true,
+        keys: None,
+    })
 }
 
 /// Whether `engine` can show the definition of a listed index, constraint, trigger, type or
