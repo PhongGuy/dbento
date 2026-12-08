@@ -1,4 +1,6 @@
 #![allow(dead_code)]
+pub mod ai_pg;
+
 use std::sync::Arc;
 
 use dbento_core::{

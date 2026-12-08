@@ -10,6 +10,7 @@
 #![deny(missing_docs)]
 #![warn(clippy::wildcard_enum_match_arm)]
 
+mod ai;
 mod duration;
 mod folder;
 mod jump;
@@ -21,6 +22,7 @@ mod secret_pin;
 mod spec;
 mod workspace;
 
+pub use ai::{AiConfig, HiddenColumn};
 pub use duration::{DurationError, FormattedDuration, format_duration, parse_duration};
 pub use folder::{FolderPath, FolderPathError, WorkspaceItem};
 #[doc(hidden)]

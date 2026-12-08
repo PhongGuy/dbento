@@ -14,6 +14,8 @@ fn ordinal(e: &OpenError) -> usize {
         OpenError::Invalid { .. } => 6,
         OpenError::InvalidFolder { .. } => 7,
         OpenError::Secret { .. } => 8,
+        OpenError::InvalidAi { .. } => 9,
+        OpenError::InvalidHidden { .. } => 10,
     }
 }
 
@@ -48,6 +50,15 @@ fn every_variant() -> Vec<OpenError> {
             key: s(),
             message: s(),
         },
+        OpenError::InvalidAi {
+            connection: s(),
+            message: s(),
+        },
+        OpenError::InvalidHidden {
+            connection: s(),
+            name: s(),
+            message: s(),
+        },
     ]
 }
 
@@ -57,7 +68,7 @@ fn every_open_error_variant_has_its_own_stable_code() {
     let ordinals: Vec<usize> = all.iter().map(ordinal).collect();
     assert_eq!(
         ordinals,
-        (0..9).collect::<Vec<_>>(),
+        (0..11).collect::<Vec<_>>(),
         "every_variant misses a variant"
     );
     let codes: Vec<&str> = all.iter().map(OpenError::code).collect();
@@ -73,6 +84,8 @@ fn every_open_error_variant_has_its_own_stable_code() {
             "invalid",
             "invalid-folder",
             "secret",
+            "invalid-ai",
+            "invalid-hidden",
         ]
     );
     let distinct: BTreeSet<&str> = codes.iter().copied().collect();

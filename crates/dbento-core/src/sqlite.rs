@@ -29,7 +29,7 @@ use crate::session::{
     Limits, OnTruncate, Outcome, Prepared, StreamItem, TruncatedBy,
 };
 use crate::value::{BatchBuilder, CellRef, ColumnInfo, ColumnSource, ResultBatch};
-use crate::workspace::Engine;
+use crate::workspace::{Engine, HiddenColumn};
 
 enum Request {
     Script {
@@ -162,6 +162,7 @@ impl Driver for SqliteDriver {
             read_only,
             timeout,
             untrusted_file,
+            ai,
             ..
         } = params;
         let path = conn.sqlite_path().ok_or_else(|| ConnectError::Open {
@@ -169,24 +170,27 @@ impl Driver for SqliteDriver {
         })?;
         // The open runs on the worker so the connection never crosses threads.
         let path = path.to_owned();
+        let hidden = conn.ai().filter(|_| ai).map(|a| a.hidden().to_vec());
         let unreported = Unreported::default();
         let owed = Arc::clone(&unreported);
         let (requests, rx) = std_mpsc::channel();
         let (opened_tx, opened_rx) = oneshot::channel();
         std::thread::Builder::new()
             .name("dbento-sqlite".into())
-            .spawn(move || match open(&path, read_only, untrusted_file) {
-                Ok(conn) => {
-                    let cancel = Arc::new(SqliteCancel {
-                        generation: AtomicU64::new(0),
-                        cancelled: AtomicU64::new(0),
-                    });
-                    if opened_tx.send(Ok(Arc::clone(&cancel))).is_ok() {
-                        worker(conn, read_only, &cancel, &owed, rx);
+            .spawn(
+                move || match open(&path, read_only, untrusted_file, hidden.as_deref()) {
+                    Ok(conn) => {
+                        let cancel = Arc::new(SqliteCancel {
+                            generation: AtomicU64::new(0),
+                            cancelled: AtomicU64::new(0),
+                        });
+                        if opened_tx.send(Ok(Arc::clone(&cancel))).is_ok() {
+                            worker(conn, read_only, &cancel, &owed, rx);
+                        }
                     }
-                }
-                Err(e) => drop(opened_tx.send(Err(e))),
-            })
+                    Err(e) => drop(opened_tx.send(Err(e))),
+                },
+            )
             .map_err(|e| ConnectError::Open {
                 message: e.to_string(),
             })?;
@@ -537,7 +541,14 @@ impl SqliteDriver {
 /// A read-only session also refuses ATTACH, so no second database can be opened writable.
 /// An untrusted file also distrusts its schema: its views and triggers cannot call functions with
 /// side effects and the schema cannot be rewritten, whether or not the session may write.
-fn open(path: &Path, read_only: bool, untrusted_file: bool) -> Result<Connection, ConnectError> {
+/// An AI session (`hidden` is `Some`) gets the hidden-column authorizer before any statement runs,
+/// so it already guards the schema load.
+fn open(
+    path: &Path,
+    read_only: bool,
+    untrusted_file: bool,
+    hidden: Option<&[HiddenColumn]>,
+) -> Result<Connection, ConnectError> {
     if !path.exists() {
         return Err(ConnectError::NotFound {
             path: path.to_owned(),
@@ -552,7 +563,10 @@ fn open(path: &Path, read_only: bool, untrusted_file: bool) -> Result<Connection
     let open_error = |e: rusqlite::Error| ConnectError::Open {
         message: e.to_string(),
     };
-    let conn = Connection::open_with_flags(path, flags).map_err(open_error)?;
+    let mut conn = Connection::open_with_flags(path, flags).map_err(open_error)?;
+    if let Some(hidden) = hidden {
+        crate::ai_access::sqlite::install(&mut conn, hidden).map_err(open_error)?;
+    }
     if untrusted_file {
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
             .map_err(open_error)?;

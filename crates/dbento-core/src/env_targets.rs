@@ -1,16 +1,16 @@
 //! Which target each environment secret has been sent to on this machine. A value read from
-//! `DBENTO_SECRET_*`, `DBENTO_SSH_PASSWORD_*`, `DBENTO_SSH_JUMP_PASSWORD_*` or
-//! `DBENTO_PROXY_PASSWORD_*` goes only to a target it went to before: the first use records the
-//! target, any other is refused until pinned.
+//! `DBENTO_SECRET_*`, `DBENTO_AI_PASSWORD_*`, `DBENTO_SSH_PASSWORD_*`,
+//! `DBENTO_SSH_JUMP_PASSWORD_*` or `DBENTO_PROXY_PASSWORD_*` goes only to a target it went to
+//! before: the first use records the target, any other is refused until pinned.
 //! The record keeps variable names and target digests, never values or host names.
 
 use crate::paths::StatePaths;
 use crate::secrets::{
-    HintAudience, Secret, SecretError, database_env_var, jump_password_env_var,
-    proxy_password_env_var, ssh_password_env_var,
+    HintAudience, Secret, SecretError, ai_password_env_var, database_env_var,
+    jump_password_env_var, proxy_password_env_var, ssh_password_env_var,
 };
 use crate::ssh::{ResolvedSsh, SshHop, replace_file};
-use crate::workspace::ConnectionConfig;
+use crate::workspace::{ConnectionConfig, SecretSource};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -75,6 +75,22 @@ impl EnvTarget {
             tagged: format!("db:{}", conn.secret_pin().as_str()),
             readable: shown(&readable),
         }
+    }
+
+    /// The database server the AI login's password goes to; `None` without `ai.user`. Tagged
+    /// like the database with the AI login's pin, so a changed `ai.user` is another target.
+    pub fn ai(conn: &ConnectionConfig) -> Option<EnvTarget> {
+        let pin = conn.ai_secret_pin()?;
+        let user = conn.ai()?.user()?;
+        let readable = format!(
+            "{} {} as AI login {user}",
+            conn.engine_label(),
+            conn.display_target()
+        );
+        Some(EnvTarget {
+            tagged: format!("db:{}", pin.as_str()),
+            readable: shown(&readable),
+        })
     }
 
     /// The SSH server an SSH password logs in to.
@@ -338,9 +354,9 @@ pub struct EnvUse {
     pub target: EnvTarget,
 }
 
-/// The pinned variables `conn` would read that `env` sets: database, SSH, each jump host's
-/// `DBENTO_SSH_JUMP_PASSWORD_*` outermost first, then proxy. The SSH and jump host passwords
-/// count only when `resolved` is given; hops sharing an alias each keep their own entry.
+/// The pinned variables `conn` would read that `env` sets: database, AI login, SSH, each jump
+/// host's `DBENTO_SSH_JUMP_PASSWORD_*` outermost first, then proxy. The SSH and jump host
+/// passwords count only when `resolved` is given; hops sharing an alias each keep their own entry.
 pub fn pinned_env_uses(
     conn: &ConnectionConfig,
     resolved: Option<&ResolvedSsh>,
@@ -356,7 +372,11 @@ pub fn pinned_env_uses(
         .map(|hop| (jump_password_env_var(&hop.alias), EnvTarget::jump(hop)));
     let proxy = EnvTarget::proxy(conn).map(|t| (proxy_password_env_var(owner), t));
     let database = database_env_var(conn).map(|v| (v, EnvTarget::database(conn)));
-    [database, ssh]
+    // `secret = "none"` leaves the AI login without a password too, so nothing is read.
+    let ai = EnvTarget::ai(conn)
+        .filter(|_| !matches!(conn.secret_source(), SecretSource::None))
+        .map(|t| (ai_password_env_var(owner), t));
+    [database, ai, ssh]
         .into_iter()
         .flatten()
         .chain(jumps)

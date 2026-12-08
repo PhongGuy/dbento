@@ -6,6 +6,7 @@
 // #[test] functions, not the helpers they call.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod ai_hidden;
 mod cancel;
 mod common;
 mod derived;

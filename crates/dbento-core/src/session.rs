@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::ai_access::AiAccessError;
 #[cfg(feature = "s3")]
 use crate::aws::AwsCancel;
 use crate::capacity::CapacityUnits;
@@ -49,7 +50,7 @@ use crate::ssh::{Dialer, HostKey, HostKeyProblem, SshEnv, SshLink, resolved, tun
 #[cfg(feature = "surrealdb")]
 use crate::surreal::{cancel::SurrealCancel, driver::SurrealDriver};
 use crate::value::{ColumnInfo, ResultBatch};
-use crate::workspace::{ConnectionConfig, Engine, ProxyConfig, Workspace};
+use crate::workspace::{AiConfig, ConnectionConfig, Engine, ProxyConfig, Workspace};
 use crate::{Secret, SshLinks, SshPrompter, SshSecrets};
 
 /// Per-session overrides of the connection's configuration.
@@ -82,12 +83,29 @@ pub struct SessionOptions {
     /// The session opens a database file handed in from outside any workspace, so SQLite
     /// distrusts its schema: `trusted_schema` off and defensive mode on. Other engines ignore it.
     pub untrusted_file: bool,
+    /// Marks the session as the AI's; `None` (the default) is the user's own session.
+    pub ai: Option<AiLogin>,
     /// A test seam: the one nameserver a MongoDB `mongodb+srv` uri is resolved against.
     #[doc(hidden)]
     pub mongo_dns: Option<std::net::SocketAddr>,
     /// A test seam: shorter bounds for a SurrealDB or libSQL session.
     #[doc(hidden)]
     pub bounds: TestBounds,
+}
+
+/// Marks a session as the AI's: on a connection with an `ai` table, connect logs in as `ai.user`
+/// (Postgres) or installs the authorizer (SQLite), then runs [`crate::verify_ai_access`].
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub struct AiLogin {
+    secret: Option<Secret>,
+}
+
+impl AiLogin {
+    /// An AI identity with the AI login's password, if the connection's `ai.user` needs one.
+    pub fn new(secret: Option<Secret>) -> AiLogin {
+        AiLogin { secret }
+    }
 }
 
 /// SurrealDB's bounds, shortened by tests that cannot wait them out; `None` keeps the real one.
@@ -458,6 +476,12 @@ pub enum ConnectError {
         /// The jump host's place on the route as (n, of m); `None` for the SSH server.
         hop: Option<(usize, usize)>,
     },
+    /// An AI session was refused: the engine does not deny every read of a hidden column.
+    #[error("{error}")]
+    AiAccess {
+        /// What the check found.
+        error: AiAccessError,
+    },
 }
 
 /// A jump host's place on the route as ` (jump host n of m)`; empty for the SSH server.
@@ -763,6 +787,8 @@ pub(crate) struct ConnectParams<'a> {
     /// See [`SessionOptions::mongo_dns`].
     #[cfg(feature = "mongodb")]
     pub(crate) mongo_dns: Option<std::net::SocketAddr>,
+    /// An AI session on a connection with an `ai` table; Postgres and SQLite read it.
+    pub(crate) ai: bool,
 }
 
 #[cfg(all(test, feature = "dynamodb"))]
@@ -789,6 +815,7 @@ impl<'a> ConnectParams<'a> {
             ws_dir,
             #[cfg(feature = "mongodb")]
             mongo_dns: None,
+            ai: false,
         }
     }
 }
@@ -929,6 +956,23 @@ pub async fn connect(
     }
     let (ssh_secrets, proxy_secret) =
         split_proxy_secret(conn.ssh().is_some(), opts.ssh_secrets, opts.proxy_secret);
+    // An AI session on a connection with an `ai` table: only Postgres and SQLite can enforce it,
+    // so any other engine fails closed before dialling. An `ai.user` brings its own password.
+    let ai = opts.ai.zip(conn.ai());
+    if ai.is_some() && !matches!(conn.engine(), Engine::Postgres | Engine::Sqlite) {
+        return Err(ConnectError::AiAccess {
+            error: AiAccessError::CheckFailed {
+                message: format!(
+                    "hidden columns are not supported on {}",
+                    conn.engine().name()
+                ),
+            },
+        });
+    }
+    let secret = match &ai {
+        Some((login, config)) if config.user().is_some() => login.secret.clone(),
+        Some(_) | None => secret,
+    };
     let mut params = ConnectParams {
         conn,
         secret: secret.as_ref(),
@@ -945,6 +989,7 @@ pub async fn connect(
         ws_dir: ws.dir(),
         #[cfg(feature = "mongodb")]
         mongo_dns: opts.mongo_dns,
+        ai: ai.is_some(),
     };
     // A connection with an ssh table never connects directly: the link opens first. The workspace
     // already refuses engines without a TCP server, so this refuses only an engine this build
@@ -1126,6 +1171,13 @@ pub async fn connect(
         }),
     }?;
     session.ssh = ssh;
+    // The check runs on the finished session, link attached; a refused session is closed.
+    if let Some((_, config)) = ai
+        && let Err(error) = session.ai_check(config).await
+    {
+        drop(session.close().await);
+        return Err(ConnectError::AiAccess { error });
+    }
     Ok(session)
 }
 
@@ -1176,6 +1228,31 @@ pub struct Session {
 }
 
 impl Session {
+    /// The hidden-column check for this session's engine. Only Postgres has one here;
+    /// validation refuses `ai` on the others, so reaching them fails closed.
+    pub(crate) async fn ai_check(&mut self, ai: &AiConfig) -> Result<(), AiAccessError> {
+        if let SessionInner::Postgres(d) = &mut self.inner {
+            return crate::ai_access::postgres(d, ai).await;
+        }
+        if let SessionInner::Sqlite(d) = &mut self.inner {
+            let hidden = ai.hidden().to_vec();
+            return d
+                .introspect(move |c| crate::ai_access::sqlite::check(c, &hidden))
+                .await
+                .unwrap_or_else(|e| {
+                    Err(AiAccessError::CheckFailed {
+                        message: e.to_string(),
+                    })
+                });
+        }
+        Err(AiAccessError::CheckFailed {
+            message: format!(
+                "hidden columns are not supported on {}",
+                self.engine().name()
+            ),
+        })
+    }
+
     /// The session's engine.
     pub fn engine(&self) -> Engine {
         match self.inner {

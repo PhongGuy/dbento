@@ -330,6 +330,45 @@ pub fn proxy_secret_for(
     admit_env_value(targets, &variable, conn, &target, lookup(&variable))
 }
 
+/// The environment fallback for the AI login's password: `DBENTO_AI_PASSWORD_<NAME>`,
+/// uppercased, `-` as `_`.
+pub fn ai_password_env_var(connection: &str) -> String {
+    format!(
+        "DBENTO_AI_PASSWORD_{}",
+        connection.to_ascii_uppercase().replace('-', "_")
+    )
+}
+
+/// The AI login's password for `conn`: its owner's keychain entry pinned to the AI login, then
+/// the owner's env variable, refused (`EnvTargetChanged`) for a login `targets` has not seen it
+/// sent to. `Ok(None)` without `ai.user` or with `secret = "none"`, the store untouched.
+/// Neither source holding it is `Missing`, so an AI session never falls back to another login.
+/// A keychain that is unavailable falls through to the env; any other store error is returned.
+pub fn ai_secret_for(
+    ws: &Workspace,
+    conn: &ConnectionConfig,
+    store: &dyn SecretStore,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    targets: &dyn EnvTargets,
+) -> Result<Option<Secret>, SecretError> {
+    if matches!(conn.secret_source(), SecretSource::None) {
+        return Ok(None);
+    }
+    let (Some(key), Some(target)) = (SecretKey::ai_password_for(ws, conn), EnvTarget::ai(conn))
+    else {
+        return Ok(None);
+    };
+    match store.get(&key) {
+        Ok(Some(secret)) => return Ok(Some(secret)),
+        Ok(None) | Err(SecretError::Unavailable { .. }) => {}
+        Err(e) => return Err(e),
+    }
+    let variable = ai_password_env_var(conn.secret_owner());
+    admit_env_value(targets, &variable, conn, &target, lookup(&variable))?
+        .map(Some)
+        .ok_or(SecretError::Missing { variable })
+}
+
 /// Moves the stored secret; `Ok(false)` when `from` holds none. Deletes `from` only after
 /// `to` is set, so a failure never loses the secret.
 pub fn move_secret(

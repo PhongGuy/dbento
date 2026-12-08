@@ -7,8 +7,8 @@ use anyhow::{Context, bail};
 use dbento_core::{
     Adopted, ConnectError, ConnectionConfig, EnvTarget, EnvTargets, EnvUse, FileEnvTargets,
     HintAudience, KeychainStore, Secret, SecretError, SecretKey, SecretSource, SecretStore,
-    SshHome, StatePaths, TimedStore, Workspace, database_env_var, env_target_fix,
-    is_env_secret_name, jump_password_env_var, pin_env_target, pinned_env_uses,
+    SshHome, StatePaths, TimedStore, Workspace, ai_password_env_var, database_env_var,
+    env_target_fix, is_env_secret_name, jump_password_env_var, pin_env_target, pinned_env_uses,
     proxy_password_env_var, resolve_ssh, ssh_password_env_var,
 };
 
@@ -272,6 +272,63 @@ pub(crate) fn delete_proxy_password(
     store: &dyn SecretStore,
 ) -> anyhow::Result<()> {
     store.delete(&proxy_password_target(ws, name)?)?;
+    Ok(())
+}
+
+/// The connection `name` with an `ai.user`, the login whose password the AI slot holds.
+pub(crate) fn ai_connection<'w>(
+    ws: &'w Workspace,
+    name: &str,
+) -> anyhow::Result<&'w ConnectionConfig> {
+    let conn = ws.declared(name).ok_or_else(|| {
+        anyhow::anyhow!("no such connection in dbento.toml; see `dbento connections`")
+    })?;
+    if conn.ai().and_then(|ai| ai.user()).is_none() {
+        bail!("connection {name:?} has no ai.user, so there is no AI password");
+    }
+    Ok(conn)
+}
+
+/// As `ai_connection`, also refusing `secret = "none"`, whose AI login takes no password; checked
+/// before any prompt so a refused connection never asks for a secret.
+pub(crate) fn ai_storable_connection<'w>(
+    ws: &'w Workspace,
+    name: &str,
+) -> anyhow::Result<&'w ConnectionConfig> {
+    let conn = ai_connection(ws, name)?;
+    if matches!(conn.secret_source(), SecretSource::None) {
+        bail!("connection {name:?} uses secret = \"none\", so its AI login takes no password");
+    }
+    Ok(conn)
+}
+
+/// The AI password key of connection `name`, from the connection `ai_connection` admitted.
+fn ai_password_target(ws: &Workspace, conn: &ConnectionConfig) -> anyhow::Result<SecretKey> {
+    ws.ai_password_target(conn.name())
+        .context("no such connection in dbento.toml; see `dbento connections`")
+}
+
+/// Stores `secret` as the AI login password of connection `name`, pinned to its AI login.
+pub(crate) fn set_ai_password(
+    ws: &Workspace,
+    name: &str,
+    store: &dyn SecretStore,
+    secret: &Secret,
+) -> anyhow::Result<()> {
+    let conn = ai_storable_connection(ws, name)?;
+    store.set(&ai_password_target(ws, conn)?, secret)?;
+    Ok(())
+}
+
+/// Removes the stored AI login password of connection `name`; allowed on `secret = "none"`, so a
+/// stale entry can still be removed.
+pub(crate) fn delete_ai_password(
+    ws: &Workspace,
+    name: &str,
+    store: &dyn SecretStore,
+) -> anyhow::Result<()> {
+    let conn = ai_connection(ws, name)?;
+    store.delete(&ai_password_target(ws, conn)?)?;
     Ok(())
 }
 
@@ -695,11 +752,14 @@ fn nothing_to_pin(
     jumps_unpinnable: Option<String>,
 ) -> String {
     let proxy = EnvTarget::proxy(conn).map(|_| proxy_password_env_var(conn.secret_owner()));
+    let ai = EnvTarget::ai(conn)
+        .filter(|_| !matches!(conn.secret_source(), SecretSource::None))
+        .map(|_| ai_password_env_var(conn.secret_owner()));
     let (ssh_unset, ssh_set) = match unpinnable {
         Some(reason) => (None, ssh_variable.map(|v| (v, reason))),
         None => (ssh_variable, None),
     };
-    let unset: Vec<_> = [database_env_var(conn), ssh_unset]
+    let unset: Vec<_> = [database_env_var(conn), ai, ssh_unset]
         .into_iter()
         .flatten()
         .chain(hops)
@@ -1648,6 +1708,42 @@ mod tests {
         );
         delete_proxy_password(&ws, "px", &store).unwrap();
         assert!(store.get(&key).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_ai_password_has_its_own_slot_and_needs_an_ai_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = format!(
+            "{TOML}[connections.kc.ai]\nuser = \"dbento_ai\"\n[connections.trust]\nengine = \"postgres\"\nhost = \"h\"\ndatabase = \"d\"\nuser = \"u\"\nsecret = \"none\"\n[connections.trust.ai]\nuser = \"dbento_ai\"\n"
+        );
+        std::fs::write(dir.path().join("dbento.toml"), toml).unwrap();
+        let ws = Workspace::open(dir.path()).unwrap();
+        let store = MemoryStore::new();
+        let secret = read_secret(&mut "ai-pw\n".as_bytes()).unwrap();
+        set_ai_password(&ws, "kc", &store, &secret).unwrap();
+        let key = ws.ai_password_target("kc").unwrap();
+        assert_eq!(store.get(&key).unwrap().unwrap().expose(), "ai-pw");
+        let main = SecretKey::for_connection(&ws, ws.declared("kc").unwrap());
+        assert!(store.get(&main).unwrap().is_none());
+        delete_ai_password(&ws, "kc", &store).unwrap();
+        assert!(store.get(&key).unwrap().is_none());
+        for (name, why) in [
+            ("lite", "no ai.user"),
+            ("none", "no ai.user"),
+            ("missing", "no such connection"),
+        ] {
+            let err = ai_connection(&ws, name).unwrap_err().to_string();
+            assert!(err.contains(why), "{name}: {err}");
+        }
+        // secret = "none": storing is refused, but a stale AI password can still be deleted.
+        let err = set_ai_password(&ws, "trust", &store, &secret)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("secret = \"none\""), "trust: {err}");
+        let stale = ws.ai_password_target("trust").unwrap();
+        store.set(&stale, &secret).unwrap();
+        delete_ai_password(&ws, "trust", &store).unwrap();
+        assert!(store.get(&stale).unwrap().is_none());
     }
 
     #[test]

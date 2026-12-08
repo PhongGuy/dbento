@@ -81,8 +81,8 @@ impl SecretStore for KeychainStore {
 
 /// The keychain account for `key`: a JSON array of workspace directory and connection, then the
 /// slot's tag and its pin, the path with forward slashes so one workspace has one account on
-/// every OS. A password or proxy password ends in a fixed-length digest of its pin; the legacy
-/// password has no tag.
+/// every OS. A password, AI password or proxy password ends in a fixed-length digest of its
+/// pin; the legacy password has no tag.
 fn account(key: &SecretKey) -> String {
     let path = key.workspace_dir().to_string_lossy().replace('\\', "/");
     match key.slot() {
@@ -114,6 +114,11 @@ fn account(key: &SecretKey) -> String {
             let login = key.pin().unwrap_or_default();
             let digest = hex::encode(&Sha256::digest(login.as_bytes())[..16]);
             serde_json::json!([path, key.connection(), "proxy_password", digest]).to_string()
+        }
+        Slot::AiPassword => {
+            let pin = key.pin().unwrap_or_default();
+            let digest = hex::encode(&Sha256::digest(pin.as_bytes())[..16]);
+            serde_json::json!([path, key.connection(), "ai_password", digest]).to_string()
         }
         Slot::SshJumpKeyPassphrase => serde_json::json!([
             path,
@@ -349,6 +354,21 @@ mod tests {
         assert_eq!(
             account(&SecretKey::proxy_password("/home/u/w", "a-b", long)).len(),
             account(&key).len()
+        );
+    }
+
+    #[test]
+    fn the_ai_password_account_ends_in_the_digest_of_its_pin() {
+        let pin = r#"{"v":1,"engine":"postgres","user":"dbento_ai","host":"db","port":5432}"#;
+        let digest = hex::encode(&Sha256::digest(pin.as_bytes())[..16]);
+        let key = SecretKey::ai_password("/home/u/w", "a-b", pin);
+        assert_eq!(
+            account(&key),
+            format!(r#"["/home/u/w","a-b","ai_password","{digest}"]"#)
+        );
+        assert_ne!(
+            account(&key),
+            account(&SecretKey::proxy_password("/home/u/w", "a-b", pin))
         );
     }
 }

@@ -513,3 +513,28 @@ fn a_glued_jump_before_the_name_reaches_the_keychain() {
         );
     }
 }
+
+const AI_PG: &str = "dbento = 1\n[connections.pg]\nengine = \"postgres\"\nhost = \"h\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.pg.ai]\nuser = \"dbento_ai\"\n";
+
+#[test]
+fn the_ai_password_flag_reaches_the_keychain_and_refuses_other_slots() {
+    for args in [
+        &["secret", "set", "--ai-password", "pg"][..],
+        &["secret", "set", "pg", "--ai-password"],
+        &["secret", "delete", "--ai-password", "pg"],
+    ] {
+        let out = run_in(AI_PG, args);
+        assert_eq!(out.status.code(), Some(3), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("disabled by DBENTO_TEST_NO_KEYCHAIN"),
+            "{args:?}: {err}"
+        );
+    }
+    let out = run_in(
+        AI_PG,
+        &["secret", "set", "pg", "--ai-password", "--proxy-password"],
+    );
+    assert_ne!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--ai-password"));
+}

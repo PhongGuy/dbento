@@ -92,6 +92,8 @@ pub struct PgDb {
     user: String,
     password: String,
     database: String,
+    // Roles made by `role`, dropped right after the database.
+    roles: std::sync::Mutex<Vec<String>>,
     // Held so the container lives exactly as long as the database handle.
     _container: Option<ContainerAsync<Postgres>>,
 }
@@ -146,6 +148,25 @@ impl PgDb {
         .await
     }
 
+    /// Creates role `<database>_<suffix>` with `attributes` (e.g. "LOGIN", "NOLOGIN") and this
+    /// server's password, and returns its name; the role is dropped right after the database.
+    pub async fn role(&self, suffix: &str, attributes: &str) -> String {
+        let name = format!("{}_{suffix}", self.database);
+        let password = self.password.replace('\'', "''");
+        self.admin()
+            .await
+            .batch_execute(&format!(
+                "CREATE ROLE \"{name}\" {attributes} PASSWORD '{password}'"
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("cannot create role {name}: {e}"));
+        self.roles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(name.clone());
+        name
+    }
+
     /// The first cell of the first row, as text.
     pub async fn scalar(&self, sql: &str) -> Option<String> {
         let client = self.admin().await;
@@ -176,6 +197,11 @@ impl Drop for PgDb {
             .dbname("postgres")
             .connect_timeout(std::time::Duration::from_secs(10));
         let name = self.database.clone();
+        let roles = std::mem::take(
+            self.roles
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         let dropped = std::thread::spawn(move || -> Result<(), String> {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -188,7 +214,14 @@ impl Drop for PgDb {
                 client
                     .batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
                     .await
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| e.to_string())?;
+                for role in roles {
+                    client
+                        .batch_execute(&format!("DROP ROLE IF EXISTS \"{role}\""))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(())
             })
         })
         .join();
@@ -938,6 +971,7 @@ async fn fresh_database(host: &str, port: u16, user: &str, password: &str) -> Pg
         user: user.to_owned(),
         password: password.to_owned(),
         database: name,
+        roles: Default::default(),
         _container: None,
     }
 }

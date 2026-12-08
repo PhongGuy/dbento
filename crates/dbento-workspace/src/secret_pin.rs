@@ -21,12 +21,23 @@ impl SecretPin {
 impl ConnectionConfig {
     /// The pin of the target this connection's password is sent to.
     pub fn secret_pin(&self) -> SecretPin {
+        self.pin_as(self.user())
+    }
+
+    /// The pin of the target the AI login's password is sent to: the connection's own pin with
+    /// `ai.user` as the account. `None` without `ai.user`.
+    pub fn ai_secret_pin(&self) -> Option<SecretPin> {
+        self.ai()?.user().map(|user| self.pin_as(Some(user)))
+    }
+
+    // The one pin format, with `user` naming the account that logs in.
+    fn pin_as(&self, user: Option<&str>) -> SecretPin {
         // Keys are written in a fixed order by hand, so the text never depends on whether
         // serde_json's `preserve_order` happens to be on in the build.
         let engine = self.engine();
         let mut fields = vec![("v", json(1)), ("engine", json(engine.name()))];
         let server = |fields: &mut Vec<(&str, String)>, default_port: u16| {
-            fields.push(("user", opt(self.user())));
+            fields.push(("user", opt(user)));
             fields.push(("host", opt(self.host().map(normal_host))));
             fields.push(("port", json(self.port().unwrap_or(default_port))));
         };

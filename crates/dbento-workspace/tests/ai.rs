@@ -1,0 +1,201 @@
+//! The `[connections.<name>.ai]` table: the login MCP uses and the columns it may not read.
+use std::path::{Path, PathBuf};
+
+use dbento_workspace::{ConnectionConfig, Engine, HiddenColumn, OpenError, Workspace};
+
+fn open(text: &str) -> Result<Workspace, OpenError> {
+    let text = format!("dbento = 1\n{text}");
+    Workspace::from_text(PathBuf::from("/w"), Path::new("/w/dbento.toml"), &text)
+}
+
+fn conn(text: &str) -> ConnectionConfig {
+    open(text)
+        .unwrap_or_else(|e| panic!("{text}: {e}"))
+        .declared("c")
+        .unwrap()
+        .clone()
+}
+
+/// The refusal's code and text.
+fn refusal(text: &str) -> (&'static str, String) {
+    match open(text) {
+        Ok(_) => panic!("accepted: {text}"),
+        Err(e) => (e.code(), e.to_string()),
+    }
+}
+
+const PG: &str = "[connections.c]\nengine = \"postgres\"\nhost = \"db.internal\"\ndatabase = \"d\"\nuser = \"u\"\n";
+const LITE: &str = "[connections.c]\nengine = \"sqlite\"\npath = \"app.db\"\n";
+
+#[test]
+fn a_postgres_ai_table_names_the_login_and_the_hidden_columns() {
+    let c = conn(&format!(
+        "{PG}[connections.c.ai]\nuser = \"dbento_ai\"\nhidden = [\"public.users.email\", 'app.public.\"Odd.Table\".\"e\"\"mail\"']\n"
+    ));
+    let ai = c.ai().expect("an ai table");
+    assert_eq!(ai.user(), Some("dbento_ai"));
+    let h = ai.hidden();
+    assert_eq!(h.len(), 2);
+    assert_eq!(
+        (h[0].database(), h[0].schema(), h[0].table(), h[0].column()),
+        (None, Some("public"), "users", "email")
+    );
+    assert_eq!(
+        (h[1].database(), h[1].schema(), h[1].table(), h[1].column()),
+        (Some("app"), Some("public"), "Odd.Table", "e\"mail")
+    );
+    assert_eq!(h[0].to_string(), "public.users.email");
+    assert_eq!(h[1].to_string(), r#"app.public."Odd.Table"."e""mail""#);
+}
+
+#[test]
+fn a_sqlite_ai_table_takes_two_part_names_and_no_user() {
+    let c = conn(&format!(
+        "{LITE}[connections.c.ai]\nhidden = [\"users.email\"]\n"
+    ));
+    let h = &c.ai().unwrap().hidden()[0];
+    assert_eq!(
+        (h.database(), h.schema(), h.table(), h.column()),
+        (None, None, "users", "email")
+    );
+    let (code, text) = refusal(&format!("{LITE}[connections.c.ai]\nuser = \"x\"\n"));
+    assert_eq!(code, "invalid-ai", "{text}");
+    assert!(text.contains("`ai.user`"), "{text}");
+}
+
+#[test]
+fn no_ai_table_means_none_and_an_empty_one_is_allowed() {
+    assert!(conn(PG).ai().is_none());
+    let c = conn(&format!("{PG}[connections.c.ai]\n"));
+    let ai = c.ai().unwrap();
+    assert_eq!((ai.user(), ai.hidden().len()), (None, 0));
+    let e = open(&format!("{PG}[connections.c.ai]\nusers = \"x\"\n")).unwrap_err();
+    assert_eq!(e.code(), "parse", "unknown ai keys: {e}");
+}
+
+#[test]
+fn engines_other_than_postgres_and_sqlite_refuse_an_ai_table() {
+    for body in [
+        "[connections.c]\nengine = \"mysql\"\nhost = \"h\"\nuser = \"u\"\n",
+        "[connections.c]\nengine = \"mariadb\"\nhost = \"h\"\nuser = \"u\"\n",
+        "[connections.c]\nengine = \"mssql\"\nhost = \"h\"\nuser = \"u\"\n",
+        "[connections.c]\nengine = \"duckdb\"\npath = \"x.duckdb\"\n",
+    ] {
+        let (code, text) = refusal(&format!("{body}[connections.c.ai]\nhidden = [\"a.b.c\"]\n"));
+        assert_eq!(code, "invalid-ai", "{body}: {text}");
+        assert!(text.contains("`ai` is not valid for"), "{text}");
+    }
+}
+
+#[test]
+fn postgres_hidden_columns_need_a_non_empty_ai_user() {
+    let (code, text) = refusal(&format!(
+        "{PG}[connections.c.ai]\nhidden = [\"public.t.email\"]\n"
+    ));
+    assert_eq!(code, "invalid-ai", "{text}");
+    assert!(text.contains("`ai.user`"), "{text}");
+    let (code, text) = refusal(&format!("{PG}[connections.c.ai]\nuser = \"\"\n"));
+    assert_eq!(code, "invalid-ai", "{text}");
+}
+
+#[test]
+fn a_client_certificate_connection_refuses_an_ai_table() {
+    let (code, text) = refusal(&format!(
+        "{PG}tls = \"verify\"\ntls_cert = \"c.crt\"\ntls_key = \"c.key\"\n[connections.c.ai]\nuser = \"dbento_ai\"\n"
+    ));
+    assert_eq!(code, "invalid-ai", "{text}");
+    assert!(text.contains("tls_cert"), "{text}");
+}
+
+#[test]
+fn malformed_and_repeated_names_are_refused_with_the_name() {
+    for (body, name) in [
+        (PG, "users.email"),
+        (PG, "a.b.c.d.e"),
+        (PG, "public..email"),
+        (PG, "public.users."),
+        (PG, "\"unclosed.users.email"),
+        (LITE, "email"),
+        (LITE, "main.users.email"),
+    ] {
+        let user = if body == PG {
+            "user = \"dbento_ai\"\n"
+        } else {
+            ""
+        };
+        let text = format!("{body}[connections.c.ai]\n{user}hidden = ['{name}']\n");
+        let err = open(&text)
+            .err()
+            .unwrap_or_else(|| panic!("accepted {name}"));
+        assert_eq!(err.code(), "invalid-hidden", "{name}: {err}");
+        assert!(
+            matches!(&err, OpenError::InvalidHidden { name: n, .. } if n == name),
+            "{err:?}"
+        );
+    }
+    let err = open(&format!(
+        "{PG}[connections.c.ai]\nuser = \"a\"\nhidden = [\"public.t.email\", \"public.t.email\"]\n"
+    ))
+    .unwrap_err();
+    assert_eq!(err.code(), "invalid-hidden");
+    assert!(err.to_string().contains("twice"), "{err}");
+    // SQLite resolves names regardless of ASCII case, so these name one column.
+    let err = open(&format!(
+        "{LITE}[connections.c.ai]\nhidden = [\"t.email\", \"T.EMAIL\"]\n"
+    ))
+    .unwrap_err();
+    assert_eq!(err.code(), "invalid-hidden", "{err}");
+    // Postgres names are case-sensitive as stored, so these are two columns.
+    conn(&format!(
+        "{PG}[connections.c.ai]\nuser = \"a\"\nhidden = [\"public.t.email\", \"public.t.Email\"]\n"
+    ));
+}
+
+#[test]
+fn a_multi_database_connection_needs_four_part_names_and_children_inherit_the_table() {
+    let base =
+        format!("{PG}databases = [\"app\", \"crm\"]\n[connections.c.ai]\nuser = \"dbento_ai\"\n");
+    let err = open(&format!("{base}hidden = [\"public.t.email\"]\n")).unwrap_err();
+    assert_eq!(err.code(), "invalid-hidden", "{err}");
+    assert!(
+        err.to_string().contains("database.schema.table.column"),
+        "{err}"
+    );
+    let ws = open(&format!("{base}hidden = [\"app.public.t.email\"]\n")).unwrap();
+    for name in ["c", "c/app", "c/crm"] {
+        let child = ws.connection(name).unwrap();
+        let ai = child.ai().expect("inherited");
+        assert_eq!(ai.user(), Some("dbento_ai"), "{name}");
+        assert_eq!(ai.hidden()[0].to_string(), "app.public.t.email", "{name}");
+    }
+    let child = ws.connection("c/app").unwrap();
+    let h = &child.ai().unwrap().hidden()[0];
+    assert!(h.applies_to("app"));
+    assert!(!h.applies_to("crm"));
+    let three = HiddenColumn::parse("public.t.email", Engine::Postgres).unwrap();
+    assert!(three.applies_to("anything"));
+}
+
+#[test]
+fn hidden_column_parse_and_display_round_trip() {
+    for (text, engine) in [
+        ("public.users.email", Engine::Postgres),
+        ("db.public.users.email", Engine::Postgres),
+        (r#"public."a.b"."c""d""#, Engine::Postgres),
+        ("users.email", Engine::Sqlite),
+    ] {
+        let h = HiddenColumn::parse(text, engine).unwrap();
+        assert_eq!(h.to_string(), text);
+    }
+    assert!(HiddenColumn::parse("users.email", Engine::Postgres).is_err());
+    assert!(HiddenColumn::parse("public.users.email", Engine::Sqlite).is_err());
+    assert!(HiddenColumn::parse("public.users.email", Engine::Mysql).is_err());
+}
+
+#[test]
+fn the_ai_table_is_a_differing_key() {
+    let a = conn(&format!("{PG}[connections.c.ai]\nuser = \"x\"\n"));
+    let b = conn(&format!("{PG}[connections.c.ai]\nuser = \"y\"\n"));
+    assert_eq!(a.differing_keys(&b), vec!["ai"]);
+    assert!(a.differing_keys(&a.clone()).is_empty());
+}

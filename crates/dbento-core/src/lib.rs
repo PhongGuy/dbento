@@ -20,10 +20,10 @@ pub use folder::{FolderPath, FolderPathError, WorkspaceItem};
 
 mod workspace;
 pub use workspace::{
-    AuthLevel, Color, ConnectionConfig, Databases, DurationError, Engine, Folder,
-    FormattedDuration, InitError, JumpSpec, MAX_QUERY_FILE_BYTES, OpenError, ProxyConfig,
-    ProxyKind, QueryFileError, ResolveError, SavedQuery, SecretPin, SecretSource, SshAuth,
-    SshConfig, TlsMode, Workspace, format_duration, is_env_secret_name, parse_duration,
+    AiConfig, AuthLevel, Color, ConnectionConfig, Databases, DurationError, Engine, Folder,
+    FormattedDuration, HiddenColumn, InitError, JumpSpec, MAX_QUERY_FILE_BYTES, OpenError,
+    ProxyConfig, ProxyKind, QueryFileError, ResolveError, SavedQuery, SecretPin, SecretSource,
+    SshAuth, SshConfig, TlsMode, Workspace, format_duration, is_env_secret_name, parse_duration,
     proxy_engine, read_text_file, valid_database_name, write_text_atomic,
 };
 
@@ -84,10 +84,11 @@ pub use rename_secret::{
 mod secrets;
 pub use secrets::{
     HintAudience, MemoryStore, Secret, SecretError, SecretKey, SecretStore, SshSecrets, TimedStore,
-    database_env_var, jump_key_passphrase_env_var, jump_password_env_var, key_passphrase_env_var,
-    move_secret, proxy_password_env_var, proxy_secret_for, resolve_key_passphrase, resolve_secret,
-    resolve_ssh_secrets, secret_env_var, secret_hint, secret_hint_for, ssh_key_passphrase_env_var,
-    ssh_password_env_var, tls_key_is_encrypted,
+    ai_password_env_var, ai_secret_for, database_env_var, jump_key_passphrase_env_var,
+    jump_password_env_var, key_passphrase_env_var, move_secret, proxy_password_env_var,
+    proxy_secret_for, resolve_key_passphrase, resolve_secret, resolve_ssh_secrets, secret_env_var,
+    secret_hint, secret_hint_for, ssh_key_passphrase_env_var, ssh_password_env_var,
+    tls_key_is_encrypted,
 };
 
 #[cfg(feature = "keychain")]
@@ -127,6 +128,8 @@ pub use team::{
     team_join, team_login, team_logout, team_resolve, team_sync, team_workspaces,
 };
 
+mod ai_access;
+pub use ai_access::{AiAccessError, verify_ai_access};
 mod introspect;
 pub use introspect::{
     ColumnMeta, IntrospectError, RELATION_CAP, Relation, RelationKind, RelationList, RelationRef,
@@ -173,10 +176,10 @@ mod session;
 mod split;
 mod surreal;
 pub use session::{
-    CancelHandle, Capabilities, Classification, ConnectError, ExecuteError, ExtendError, Flavor,
-    Limits, OnTruncate, Outcome, Pending, PendingExplain, QueryLanguage, ReadOnlyEnforcement,
-    ResultStream, Script, ServerInfo, Session, SessionOptions, TruncatedBy, Unguarded, Writes,
-    connect, read_only_residual,
+    AiLogin, CancelHandle, Capabilities, Classification, ConnectError, ExecuteError, ExtendError,
+    Flavor, Limits, OnTruncate, Outcome, Pending, PendingExplain, QueryLanguage,
+    ReadOnlyEnforcement, ResultStream, Script, ServerInfo, Session, SessionOptions, TruncatedBy,
+    Unguarded, Writes, connect, read_only_residual,
 };
 
 mod source;
