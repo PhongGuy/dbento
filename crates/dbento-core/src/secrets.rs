@@ -380,8 +380,9 @@ pub struct AiSecrets {
     pub login: AiLogin,
 }
 
-/// With `ai.user`: that login's password ([`ai_secret_for`], failing closed) and `main: None`,
-/// the main secret never read. Without: [`resolve_secret`]'s main secret and a login with no secret.
+/// With `ai.user` outside SQL Server: that login's password ([`ai_secret_for`], failing closed)
+/// and `main: None`, the main secret never read. Without, and on SQL Server, whose main login
+/// impersonates `ai.user`: [`resolve_secret`]'s main secret and a login with no secret.
 pub fn ai_session_secrets(
     ws: &Workspace,
     conn: &ConnectionConfig,

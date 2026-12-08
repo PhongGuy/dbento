@@ -6,9 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dbento_core::{
-    ColumnMeta, ConnectionConfig, Databases, EnvTargets, FileEnvTargets, RelationKind, RelationRef,
-    SecretStore, SessionOptions, SshEnv, SshSecrets, StatePaths, Workspace, ai_session_secrets,
-    connect, proxy_secret_for, resolve_key_passphrase, secret_hint, ssh_secrets_for,
+    ColumnMeta, ConnectionConfig, Databases, Engine, EnvTargets, FileEnvTargets, RelationKind,
+    RelationRef, SecretStore, SessionOptions, SshEnv, SshSecrets, StatePaths, Workspace,
+    ai_session_secrets, connect, proxy_secret_for, resolve_key_passphrase, secret_hint,
+    ssh_secrets_for,
 };
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::{ToolCallContext, schema_for_output};
@@ -333,9 +334,11 @@ impl DbentoServer {
         let (secrets, key_passphrase, ssh_secrets, proxy_secret, hint) =
             tokio::task::spawn_blocking(move || {
                 // Every MCP session is the AI's. With an `ai.user` it logs in with that login's
-                // own password, failing closed when it is missing; the main secret is never read.
+                // own password, failing closed when it is missing, and never reads the main
+                // secret; SQL Server's main login signs in and impersonates `ai.user` instead.
                 let secrets = ai_session_secrets(&ws, &conn, &*store, &*env, &*targets);
-                let ai_login = conn.ai().and_then(|ai| ai.user()).is_some();
+                let ai_login =
+                    conn.ai().and_then(|ai| ai.user()).is_some() && conn.engine() != Engine::Mssql;
                 // A missed main password is worth a hint on a failed connect; a found one, or
                 // one an AI login never uses, is not.
                 let hint = match &secrets {

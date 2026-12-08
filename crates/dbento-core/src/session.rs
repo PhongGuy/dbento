@@ -1239,7 +1239,7 @@ pub struct Session {
 }
 
 /// The verdict for an engine without a hidden-column check: SQL Server passes while nothing is
-/// hidden, since its session already runs as `ai.user`; anything else fails closed.
+/// hidden, since there is nothing for a check to find; anything else fails closed.
 fn unchecked_engine(engine: Engine, ai: &AiConfig) -> Result<(), AiAccessError> {
     if engine == Engine::Mssql && ai.hidden().is_empty() {
         return Ok(());

@@ -160,7 +160,10 @@ pub(crate) async fn start(
                         let cancel = Arc::new(MssqlCancel::new(client.attention_handle()));
                         let session = Thread {
                             cancel: Arc::clone(&cancel),
-                            refuses_writes: Cell::new(rules.reader.is_some()),
+                            refuses_writes: Cell::new(database_refuses(
+                                rules.read_only,
+                                rules.reader.is_some(),
+                            )),
                             rules,
                             database,
                         };
@@ -173,7 +176,12 @@ pub(crate) async fn start(
                                 tokio::time::timeout(CONNECT_TIMEOUT, switch)
                                     .await
                                     .unwrap_or_else(|_| Err(unanswered(&target)))
-                                    .map(|refuses| session.refuses_writes.set(refuses))
+                                    .map(|cannot| {
+                                        let read_only = session.rules.read_only;
+                                        session
+                                            .refuses_writes
+                                            .set(database_refuses(read_only, cannot));
+                                    })
                             }
                         };
                         let answer = switched
@@ -361,6 +369,12 @@ fn write_level(held: &[String], ai: bool) -> Result<bool, String> {
     ))
 }
 
+/// Whether the database refuses the session's writes. Only a read-only session claims it, so a
+/// writable AI session's denied write surfaces as the server's own permission error.
+fn database_refuses(read_only: bool, cannot_write: bool) -> bool {
+    read_only && cannot_write
+}
+
 /// The failed switch, naming the key it came from: "{target}: ai.user {name:?}: {why}" or
 /// "{target}: read_only_user {name:?}: {why}".
 fn switch_failed(target: &str, name: &str, ai: bool, why: &dyn Display) -> ConnectError {
@@ -384,7 +398,8 @@ struct Thread {
     cancel: Arc<MssqlCancel>,
     rules: Rules,
     database: String,
-    /// The database refuses the session's writes: a reader, or an AI user that cannot write.
+    /// The database refuses this read-only session's writes: a reader, or an `ai.user` that
+    /// cannot write.
     refuses_writes: Cell<bool>,
 }
 
@@ -1913,5 +1928,17 @@ mod tests {
             msg(false),
             "app@db:1433: read_only_user \"dbento_ai\": no such user (15517)"
         );
+    }
+
+    #[test]
+    fn only_a_read_only_session_reports_the_database_refusing_its_writes() {
+        let cannot_write = write_level(&[], true).unwrap();
+        assert!(database_refuses(true, cannot_write));
+        assert!(
+            !database_refuses(false, cannot_write),
+            "a writable AI session's denied write is the server's own error"
+        );
+        let can_write = write_level(&["INSERT".to_owned()], true).unwrap();
+        assert!(!database_refuses(true, can_write));
     }
 }

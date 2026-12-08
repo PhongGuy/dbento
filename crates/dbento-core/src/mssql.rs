@@ -38,7 +38,8 @@ pub(crate) struct MssqlDriver {
     requests: mpsc::UnboundedSender<Request>,
     server: ServerInfo,
     cancel: Arc<MssqlCancel>,
-    /// The database refuses the session's writes: a reader, or an `ai.user` that cannot write.
+    /// The database refuses this read-only session's writes: a reader, or an `ai.user` that
+    /// cannot write.
     reader: bool,
     /// Set once a USE or session SET is sent on this session; see `Session::settings_changed`.
     settings_changed: Arc<AtomicBool>,
