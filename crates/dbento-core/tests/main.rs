@@ -8,6 +8,8 @@
 #![warn(clippy::wildcard_enum_match_arm)]
 
 mod ai_access_cost;
+mod ai_access_ms_premise;
+mod ai_access_ms_server;
 mod ai_access_my;
 mod ai_access_my_global;
 mod ai_access_my_matrix;
