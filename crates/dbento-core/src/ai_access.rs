@@ -6,6 +6,11 @@ use crate::introspect::IntrospectError;
 use crate::postgres::{PgDriver, cell};
 use crate::workspace::AiConfig;
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the SQL Server check wires it in")
+)]
+pub(crate) mod mssql;
 pub(crate) mod my_grants;
 pub(crate) mod mysql;
 pub(crate) mod sqlite;
@@ -238,6 +243,44 @@ pub enum AiAccessError {
         /// The statement or step that closes the path.
         remedy: String,
     },
+    /// A database permission beyond reading and running lets the AI create or change what reads the column.
+    #[error(
+        "hidden column {column} is readable: {role} holds {privilege} on the database; run: {remedy}"
+    )]
+    DatabasePrivilege {
+        /// The hidden column as written in `ai.hidden`.
+        column: String,
+        /// The database user that holds the path.
+        role: String,
+        /// The database permission.
+        privilege: String,
+        /// The statement or step that closes the path.
+        remedy: String,
+    },
+    /// A database or server setting lets a chain or a context switch skip the AI's permissions.
+    #[error(
+        "hidden column {column} is not protected while {database} has {setting} on; run: {remedy}"
+    )]
+    DatabaseSetting {
+        /// The hidden column as written in `ai.hidden`.
+        column: String,
+        /// The database, quoted, or "the server".
+        database: String,
+        /// The setting that is on.
+        setting: String,
+        /// The statement or step that closes the path.
+        remedy: String,
+    },
+    /// The column's values are copied into another structure the AI may read.
+    #[error("hidden column {column} has values copied into {copy}; run: {remedy}")]
+    CopiedColumn {
+        /// The hidden column as written in `ai.hidden`.
+        column: String,
+        /// The structure that holds the copy.
+        copy: String,
+        /// The statement or step that closes the path.
+        remedy: String,
+    },
     /// The check itself could not run.
     #[error("the hidden column check could not run, so the session is refused: {message}")]
     CheckFailed {
@@ -261,7 +304,10 @@ impl AiAccessError {
             | AiAccessError::UnseenColumn { remedy, .. }
             | AiAccessError::ServerPrivilege { remedy, .. }
             | AiAccessError::HandlerRead { remedy, .. }
-            | AiAccessError::Histogram { remedy, .. } => Some(remedy),
+            | AiAccessError::Histogram { remedy, .. }
+            | AiAccessError::DatabasePrivilege { remedy, .. }
+            | AiAccessError::DatabaseSetting { remedy, .. }
+            | AiAccessError::CopiedColumn { remedy, .. } => Some(remedy),
             AiAccessError::MissingColumn { .. }
             | AiAccessError::NotATable { .. }
             | AiAccessError::CheckFailed { .. } => None,
@@ -551,7 +597,10 @@ mod tests {
             | AiAccessError::UnseenColumn { remedy, .. }
             | AiAccessError::ServerPrivilege { remedy, .. }
             | AiAccessError::HandlerRead { remedy, .. }
-            | AiAccessError::Histogram { remedy, .. } => remedy,
+            | AiAccessError::Histogram { remedy, .. }
+            | AiAccessError::DatabasePrivilege { remedy, .. }
+            | AiAccessError::DatabaseSetting { remedy, .. }
+            | AiAccessError::CopiedColumn { remedy, .. } => remedy,
             other @ (AiAccessError::MissingColumn { .. }
             | AiAccessError::NotATable { .. }
             | AiAccessError::GeneratedColumn { .. }
