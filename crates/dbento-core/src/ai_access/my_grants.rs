@@ -15,7 +15,8 @@ pub(crate) enum Privilege {
 pub(crate) enum GrantLine {
     /// `GRANT <privileges> ON *.*`, `WITH GRANT OPTION` appended as `GRANT OPTION`.
     Global(Vec<Privilege>),
-    /// A database, table, column or routine grant; `database` is the unquoted pattern, wildcards and `\` escapes kept.
+    /// A database, table, column or routine grant; `database` is the unquoted pattern, wildcards
+    /// and `\` escapes kept.
     Object {
         database: String,
         privileges: Vec<Privilege>,
@@ -269,12 +270,12 @@ pub(crate) fn classify(line: &str) -> Result<GrantLine, Unrecognised> {
     }
     let mut privileges = privileges(head)?;
     let target = tokens.get(on + 1..to).ok_or(Unrecognised)?;
-    // The tail past the grantee is read only for a final WITH GRANT OPTION; a hash there is skipped.
-    if let [.., w, g, o] = tokens.as_slice()
-        && w.is_word("WITH")
-        && g.is_word("GRANT")
-        && o.is_word("OPTION")
-        && tokens.len() > to + 4
+    // The tail past the grantee is read only for a WITH GRANT OPTION run, which MariaDB prints
+    // between REQUIRE and resource limits; a quoted hash never matches a bare word.
+    let tail = tokens.get(to + 2..).unwrap_or_default();
+    if tail
+        .windows(3)
+        .any(|w| w[0].is_word("WITH") && w[1].is_word("GRANT") && w[2].is_word("OPTION"))
     {
         privileges.push(lookup("GRANT OPTION"));
     }
@@ -407,6 +408,9 @@ mod tests {
     fn each_server_line_shape_classifies() {
         let maria_usage = format!("GRANT USAGE ON *.* TO `ai`@`%` IDENTIFIED BY PASSWORD '{HASH}'");
         let maria_option = format!("{maria_usage} WITH GRANT OPTION");
+        let maria_limits = format!(
+            "{maria_usage} REQUIRE SSL WITH GRANT OPTION MAX_QUERIES_PER_HOUR 10 MAX_USER_CONNECTIONS 3"
+        );
         let cases: Vec<(&str, GrantLine)> = vec![
             (
                 "GRANT USAGE ON *.* TO `ai`@`%`",
@@ -415,6 +419,10 @@ mod tests {
             (&maria_usage, GrantLine::Global(vec![Known("USAGE")])),
             (
                 &maria_option,
+                GrantLine::Global(vec![Known("USAGE"), Known("GRANT OPTION")]),
+            ),
+            (
+                &maria_limits,
                 GrantLine::Global(vec![Known("USAGE"), Known("GRANT OPTION")]),
             ),
             (
