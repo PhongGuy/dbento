@@ -378,8 +378,9 @@ from `~/.ssh/config` on that first server is refused alongside a proxy.
 
 ## AI access
 
-A `postgres`, `sqlite`, `mysql` or `mariadb` connection may carry an `ai` sub-table that shapes every MCP session on it:
-the login those sessions use, and the columns whose values the AI may not read.
+A `postgres`, `sqlite`, `mysql` or `mariadb` connection may carry an `ai` sub-table that shapes
+every MCP session on it: the login those sessions use, and the columns whose values the AI may not
+read.
 
 ```toml
 [connections.prod.ai]

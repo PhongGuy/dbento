@@ -74,7 +74,7 @@ fn no_ai_table_means_none_and_an_empty_one_is_allowed() {
 }
 
 #[test]
-fn engines_other_than_postgres_and_sqlite_refuse_an_ai_table() {
+fn engines_without_hidden_columns_refuse_an_ai_table() {
     for body in [
         "[connections.c]\nengine = \"mssql\"\nhost = \"h\"\nuser = \"u\"\n",
         "[connections.c]\nengine = \"duckdb\"\npath = \"x.duckdb\"\n",

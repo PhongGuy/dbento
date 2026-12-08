@@ -94,7 +94,7 @@ pub struct SessionOptions {
 }
 
 /// Marks a session as the AI's: on a connection with an `ai` table, connect logs in as `ai.user`
-/// (Postgres) or installs the authorizer (SQLite), then runs [`crate::verify_ai_access`].
+/// (Postgres, MySQL) or installs the authorizer (SQLite), then runs [`crate::verify_ai_access`].
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct AiLogin {
@@ -787,7 +787,7 @@ pub(crate) struct ConnectParams<'a> {
     /// See [`SessionOptions::mongo_dns`].
     #[cfg(feature = "mongodb")]
     pub(crate) mongo_dns: Option<std::net::SocketAddr>,
-    /// An AI session on a connection with an `ai` table; Postgres and SQLite read it.
+    /// An AI session on a connection with an `ai` table; Postgres, MySQL and SQLite read it.
     pub(crate) ai: bool,
 }
 
