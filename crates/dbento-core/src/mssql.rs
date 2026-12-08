@@ -38,7 +38,7 @@ pub(crate) struct MssqlDriver {
     requests: mpsc::UnboundedSender<Request>,
     server: ServerInfo,
     cancel: Arc<MssqlCancel>,
-    /// The session runs as a reader principal, so the database refuses its writes.
+    /// The database refuses the session's writes: a reader, or an `ai.user` that cannot write.
     reader: bool,
     /// Set once a USE or session SET is sent on this session; see `Session::settings_changed`.
     settings_changed: Arc<AtomicBool>,
@@ -285,19 +285,27 @@ impl Driver for MssqlDriver {
         let config = tiberius_config(conn, params.secret);
         let dial = dial_target(conn.host(), conn.port());
         let host = conn.host().unwrap_or_default().to_owned();
+        // Every AI session runs as `ai.user`, which then stands in for any read_only_user.
+        let ai = conn
+            .ai()
+            .and_then(|a| a.user())
+            .filter(|_| params.ai)
+            .map(|user| conn::AiSwitch {
+                user: user.to_owned(),
+            });
         let reader = conn
             .read_only_user()
-            .filter(|_| params.read_only)
+            .filter(|_| params.read_only && ai.is_none())
             .map(str::to_owned);
-        let reads_as_reader = reader.is_some();
         let settings_changed = Arc::new(AtomicBool::new(false));
         let rules = conn::Rules {
             timeout: params.timeout,
             read_only: params.read_only,
             reader,
             settings_changed: Arc::clone(&settings_changed),
+            ai,
         };
-        let (requests, server, cancel) = conn::start(
+        let (requests, server, cancel, refuses_writes) = conn::start(
             config,
             host,
             dial,
@@ -310,7 +318,7 @@ impl Driver for MssqlDriver {
             requests,
             server,
             cancel,
-            reader: reads_as_reader,
+            reader: refuses_writes,
             settings_changed,
         })
     }

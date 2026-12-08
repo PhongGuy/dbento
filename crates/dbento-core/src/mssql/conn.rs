@@ -2,6 +2,7 @@
 //! cutting each response's token stream into items. It ends when the session drops its
 //! request sender.
 
+use std::cell::Cell;
 use std::fmt::Display;
 use std::future::Future;
 use std::pin::{Pin, pin};
@@ -109,11 +110,19 @@ pub(crate) struct Rules {
     pub(crate) reader: Option<String>,
     /// The driver's flag, set before a batch with a USE or session SET is sent.
     pub(crate) settings_changed: Arc<AtomicBool>,
+    /// The user every AI session impersonates after the main login; `reader` is then None.
+    pub(crate) ai: Option<AiSwitch>,
+}
+
+/// The database user an AI session switches to for good, its connection's `ai.user`.
+pub(crate) struct AiSwitch {
+    pub(crate) user: String,
 }
 
 /// Starts the session's thread on a current-thread runtime of its own and waits for its
-/// login; returns the session's request channel and its cancel, built on the logged-in client.
-/// `host` is the configured host errors name; the socket opens to `dial` through `dialer`.
+/// login and any AI switch; returns the session's request channel, its cancel, built on the
+/// logged-in client, and whether the database refuses the session's writes. `host` is the
+/// configured host errors name; the socket opens to `dial` through `dialer`.
 pub(crate) async fn start(
     config: Config,
     host: String,
@@ -121,7 +130,7 @@ pub(crate) async fn start(
     target: String,
     rules: Rules,
     dialer: Dialer,
-) -> Result<(mpsc::UnboundedSender<Request>, ServerInfo, Arc<MssqlCancel>), ConnectError> {
+) -> Result<Opened, ConnectError> {
     let open = |message: String| ConnectError::Open { message };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -143,23 +152,34 @@ pub(crate) async fn start(
                 );
                 let opened = tokio::time::timeout(CONNECT_TIMEOUT, sign_in)
                     .await
-                    .unwrap_or_else(|_| {
-                        Err(open(format!(
-                            "{target}: the server did not answer within {} s",
-                            CONNECT_TIMEOUT.as_secs()
-                        )))
-                    });
+                    .unwrap_or_else(|_| Err(unanswered(&target)));
                 // Only the session holds the SSH link once logged in, so dropping it ends SSH.
                 drop(dialer);
                 match opened {
-                    Ok((client, server, database)) => {
+                    Ok((mut client, server, database)) => {
                         let cancel = Arc::new(MssqlCancel::new(client.attention_handle()));
-                        if opened_tx.send(Ok((server, Arc::clone(&cancel)))).is_ok() {
-                            let session = Thread {
-                                cancel,
-                                rules,
-                                database,
-                            };
+                        let session = Thread {
+                            cancel: Arc::clone(&cancel),
+                            refuses_writes: Cell::new(rules.reader.is_some()),
+                            rules,
+                            database,
+                        };
+                        // An AI session leaves the main login for `ai.user` before it answers,
+                        // so no AI statement ever runs as the login.
+                        let switched = match &session.rules.ai {
+                            None => Ok(()),
+                            Some(ai) => {
+                                let switch = become_ai(&mut client, &target, &ai.user);
+                                tokio::time::timeout(CONNECT_TIMEOUT, switch)
+                                    .await
+                                    .unwrap_or_else(|_| Err(unanswered(&target)))
+                                    .map(|refuses| session.refuses_writes.set(refuses))
+                            }
+                        };
+                        let answer = switched
+                            .map(|()| (server, Arc::clone(&cancel), session.refuses_writes.get()));
+                        let ok = answer.is_ok();
+                        if opened_tx.send(answer).is_ok() && ok {
                             serve(client, &session, rx).await;
                         }
                     }
@@ -170,11 +190,30 @@ pub(crate) async fn start(
             });
         })
         .map_err(|e| open(format!("cannot start the SQL Server thread: {e}")))?;
-    let (server, cancel) = opened_rx
+    let (server, cancel, refuses_writes) = opened_rx
         .await
         .map_err(|_| open("the SQL Server thread stopped while connecting".to_owned()))??;
-    Ok((requests, server, cancel))
+    Ok((requests, server, cancel, refuses_writes))
 }
+
+/// A login or switch that outran `CONNECT_TIMEOUT`.
+fn unanswered(target: &str) -> ConnectError {
+    ConnectError::Open {
+        message: format!(
+            "{target}: the server did not answer within {} s",
+            CONNECT_TIMEOUT.as_secs()
+        ),
+    }
+}
+
+/// What `start` hands the driver: the request channel, the server, the cancel, and whether
+/// the database refuses the session's writes.
+pub(crate) type Opened = (
+    mpsc::UnboundedSender<Request>,
+    ServerInfo,
+    Arc<MssqlCancel>,
+    bool,
+);
 
 /// The socket, the TDS login, the version and database query, and the switch to `reader` if
 /// there is one; any failure names the target.
@@ -232,18 +271,35 @@ const WRITE_RIGHTS: &str = "SELECT 0 AS r, N'db_owner' AS held WHERE IS_MEMBER('
      OR permission_name LIKE 'ALTER ANY %' OR permission_name LIKE 'CREATE %' \
      ORDER BY r, held";
 
-/// Impersonates `name` for the rest of the session and confirms it took and cannot write, so
-/// a session that reports the database's enforcement really has it. `NO REVERT` is only allowed
-/// ad hoc, hence the plain batches.
+/// Switches to the read-only user, which must not be able to write, so a session that
+/// reports the database's enforcement really has it.
 async fn become_reader(
     client: &mut MsClient,
     target: &str,
     name: &str,
 ) -> Result<(), ConnectError> {
+    let held = switch_to(client, target, name, false).await?;
+    write_level(&held, false)
+        .map(drop)
+        .map_err(|why| switch_failed(target, name, false, &why))
+}
+
+/// Switches an AI session to `ai.user`; Ok(true) when the database then refuses its writes.
+async fn become_ai(client: &mut MsClient, target: &str, name: &str) -> Result<bool, ConnectError> {
+    let held = switch_to(client, target, name, true).await?;
+    write_level(&held, true).map_err(|why| switch_failed(target, name, true, &why))
+}
+
+/// Impersonates `name` for the rest of the session, confirms it took, and returns what it
+/// holds that lets it write. `NO REVERT` is only allowed ad hoc, hence the plain batches.
+async fn switch_to(
+    client: &mut MsClient,
+    target: &str,
+    name: &str,
+    ai: bool,
+) -> Result<Vec<String>, ConnectError> {
     use tiberius::error::Error;
-    let failed = |why: &dyn Display| ConnectError::Open {
-        message: format!("{target}: read_only_user {name:?}: {why}"),
-    };
+    let failed = |why: &dyn Display| switch_failed(target, name, ai, why);
     #[allow(
         clippy::wildcard_enum_match_arm,
         reason = "Error has too many variants to list; the rest share one arm"
@@ -281,15 +337,37 @@ async fn become_reader(
         .into_first_result()
         .await
         .map_err(refused)?;
-    if rows.is_empty() {
-        return Ok(());
+    Ok(rows
+        .iter()
+        .filter_map(|r| r.get::<&str, _>(1).map(str::to_owned))
+        .collect())
+}
+
+/// WRITE_RIGHTS' `held` names: Ok(true) when the principal cannot write, so the database
+/// refuses writes; Ok(false) for an AI user that can (Dbento's own refusals then); Err(why)
+/// for a read_only_user that can.
+fn write_level(held: &[String], ai: bool) -> Result<bool, String> {
+    if held.is_empty() {
+        return Ok(true);
     }
-    let held: Vec<&str> = rows.iter().filter_map(|r| r.get(1)).take(3).collect();
-    Err(failed(&format_args!(
+    if ai {
+        return Ok(false);
+    }
+    let first: Vec<&str> = held.iter().take(3).map(String::as_str).collect();
+    Err(format!(
         "this principal can write, so it cannot enforce read-only; it holds {} ({} in all)",
-        held.join(", "),
-        rows.len()
-    )))
+        first.join(", "),
+        held.len()
+    ))
+}
+
+/// The failed switch, naming the key it came from: "{target}: ai.user {name:?}: {why}" or
+/// "{target}: read_only_user {name:?}: {why}".
+fn switch_failed(target: &str, name: &str, ai: bool, why: &dyn Display) -> ConnectError {
+    let key = if ai { "ai.user" } else { "read_only_user" };
+    ConnectError::Open {
+        message: format!("{target}: {key} {name:?}: {why}"),
+    }
 }
 
 /// How long a catalog call may run before Dbento stops it with `Timeout`.
@@ -300,12 +378,14 @@ const CATALOG_BOUND: Duration = Duration::from_secs(30);
 const CATALOG_SETTINGS: &str =
     "SET LOCK_TIMEOUT 5000; SET XACT_ABORT OFF; SET IMPLICIT_TRANSACTIONS OFF; ";
 
-/// What the thread holds for the whole session: its cancel, its rules, and the login's
-/// database, which every catalog call reads.
+/// What the thread holds for the whole session: its cancel, its rules, the login's database,
+/// which every catalog call reads, and whether the database refuses its writes.
 struct Thread {
     cancel: Arc<MssqlCancel>,
     rules: Rules,
     database: String,
+    /// The database refuses the session's writes: a reader, or an AI user that cannot write.
+    refuses_writes: Cell<bool>,
 }
 
 /// Serves requests until the session drops its sender. Once the client is gone, by `Close`
@@ -452,7 +532,7 @@ async fn catalog_in(
     }
     let rows = match rows {
         Ok(rows) => rows,
-        Err(e) => return read_error(e, session.rules.reader.is_some()).map(Err),
+        Err(e) => return read_error(e, session.refuses_writes.get()).map(Err),
     };
     let texts = rows
         .iter()
@@ -789,7 +869,7 @@ async fn serve_script(
                     continue;
                 };
                 if session.rules.read_only
-                    && let Some(refused) = refusal(&send.class, session.rules.reader.is_some())
+                    && let Some(refused) = refusal(&send.class, session.refuses_writes.get())
                 {
                     let _ = reply.send(Err(refused));
                     queue = Default::default();
@@ -1024,7 +1104,7 @@ async fn serve_send(
     if let Some(after) = session.rules.timeout {
         session.cancel.arm(guard.g, after);
     }
-    let reader = session.rules.reader.is_some();
+    let reader = session.refuses_writes.get();
     let stream = match client.simple_query_items(send.text).await {
         Ok(stream) => {
             guard.cancel.sent(guard.g);
@@ -1799,5 +1879,39 @@ mod tests {
                 "{sets} {columns}"
             );
         }
+    }
+
+    #[test]
+    fn a_principal_that_can_write_is_refused_only_as_the_read_only_user() {
+        assert_eq!(write_level(&[], false), Ok(true));
+        assert_eq!(write_level(&[], true), Ok(true));
+        let held = ["db_owner".to_owned(), "INSERT".to_owned()];
+        assert_eq!(write_level(&held, true), Ok(false));
+        let e = write_level(&held, false).unwrap_err();
+        assert!(
+            e.contains("cannot enforce read-only") && e.contains("db_owner, INSERT (2 in all)"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::wildcard_enum_match_arm,
+        reason = "any other error fails the test"
+    )]
+    fn a_failed_switch_names_the_key_it_came_from() {
+        let msg = |ai| match switch_failed("app@db:1433", "dbento_ai", ai, &"no such user (15517)")
+        {
+            ConnectError::Open { message, .. } => message,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            msg(true),
+            "app@db:1433: ai.user \"dbento_ai\": no such user (15517)"
+        );
+        assert_eq!(
+            msg(false),
+            "app@db:1433: read_only_user \"dbento_ai\": no such user (15517)"
+        );
     }
 }

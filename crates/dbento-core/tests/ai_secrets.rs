@@ -166,3 +166,25 @@ fn without_an_ai_login_the_session_gets_the_main_secret() {
     let got = ai_session_secrets(&w, conn, &store, &|_| None, &MemoryEnvTargets::new()).unwrap();
     assert_eq!(got.main.unwrap().expose(), "main");
 }
+
+const MS: &str = "[connections.ms]\nengine = \"mssql\"\nhost = \"db\"\nuser = \"owner\"\n[connections.ms.ai]\nuser = \"dbento_ai\"\nhidden = [\"dbo.t.email\"]\n";
+
+#[test]
+fn a_sql_server_ai_session_uses_the_main_secret_and_has_no_ai_password() {
+    let w = ws(MS);
+    let conn = w.declared("ms").unwrap();
+    let store = MemoryStore::new();
+    store
+        .set(&w.secret_target("ms").unwrap(), &Secret::new("main"))
+        .unwrap();
+    let env = |v: &str| -> Option<String> {
+        assert_ne!(v, "DBENTO_AI_PASSWORD_MS", "the AI variable was read");
+        None
+    };
+    let got = ai_session_secrets(&w, conn, &store, &env, &MemoryEnvTargets::new()).unwrap();
+    assert_eq!(got.main.unwrap().expose(), "main");
+    assert!(conn.ai_secret_pin().is_none());
+    assert!(w.ai_password_target("ms").is_none());
+    let ai = ai_secret_for(&w, conn, &store, &env, &MemoryEnvTargets::new()).unwrap();
+    assert!(ai.is_none());
+}

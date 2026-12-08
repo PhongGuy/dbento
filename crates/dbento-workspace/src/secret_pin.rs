@@ -25,8 +25,12 @@ impl ConnectionConfig {
     }
 
     /// The pin of the target the AI login's password is sent to: the connection's own pin with
-    /// `ai.user` as the account. `None` without `ai.user`.
+    /// `ai.user` as the account. `None` without `ai.user`, and on SQL Server, whose `ai.user` is
+    /// a database user the main login impersonates, so it has no password.
     pub fn ai_secret_pin(&self) -> Option<SecretPin> {
+        if self.engine() == Engine::Mssql {
+            return None;
+        }
         self.ai()?.user().map(|user| self.pin_as(Some(user)))
     }
 

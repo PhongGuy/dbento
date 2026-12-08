@@ -374,7 +374,7 @@ pub fn ai_secret_for(
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct AiSecrets {
-    /// The main secret; `None` with an `ai.user`, whose session never reads it.
+    /// The main secret; `None` with an `ai.user` outside SQL Server, whose session never reads it.
     pub main: Option<Secret>,
     /// The AI identity, carrying the AI login's password when `ai.user` needs one.
     pub login: AiLogin,
@@ -389,7 +389,8 @@ pub fn ai_session_secrets(
     lookup: &dyn Fn(&str) -> Option<String>,
     targets: &dyn EnvTargets,
 ) -> Result<AiSecrets, SecretError> {
-    if conn.ai().and_then(|ai| ai.user()).is_some() {
+    // SQL Server's AI session logs in as the main login and then impersonates `ai.user`.
+    if conn.ai().and_then(|ai| ai.user()).is_some() && conn.engine() != Engine::Mssql {
         let ai = ai_secret_for(ws, conn, store, lookup, targets)?;
         return Ok(AiSecrets {
             main: None,

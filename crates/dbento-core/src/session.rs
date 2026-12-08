@@ -94,7 +94,8 @@ pub struct SessionOptions {
 }
 
 /// Marks a session as the AI's: on a connection with an `ai` table, connect logs in as `ai.user`
-/// (Postgres, MySQL) or installs the authorizer (SQLite), then runs [`crate::verify_ai_access`].
+/// (Postgres, MySQL), logs in with the main secret and impersonates `ai.user` (SQL Server), or
+/// installs the authorizer (SQLite), then runs [`crate::verify_ai_access`].
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct AiLogin {
@@ -102,7 +103,8 @@ pub struct AiLogin {
 }
 
 impl AiLogin {
-    /// An AI identity with the AI login's password, if the connection's `ai.user` needs one.
+    /// An AI identity with the AI login's password, if the connection's `ai.user` needs one;
+    /// SQL Server never reads it.
     pub fn new(secret: Option<Secret>) -> AiLogin {
         AiLogin { secret }
     }
@@ -956,14 +958,15 @@ pub async fn connect(
     }
     let (ssh_secrets, proxy_secret) =
         split_proxy_secret(conn.ssh().is_some(), opts.ssh_secrets, opts.proxy_secret);
-    // An AI session on a connection with an `ai` table: only Postgres, SQLite and MySQL can
-    // enforce it, so any other engine fails closed before dialling. An `ai.user` brings its own
-    // password, and the driver logs in as that user.
+    // An AI session on a connection with an `ai` table: only Postgres, SQLite, MySQL and SQL
+    // Server can enforce it, so any other engine fails closed before dialling. An `ai.user`
+    // brings its own password and the driver logs in as that user, except on SQL Server, where
+    // the main login signs in and then impersonates `ai.user`.
     let ai = opts.ai.zip(conn.ai());
     if ai.is_some()
         && !matches!(
             conn.engine(),
-            Engine::Postgres | Engine::Sqlite | Engine::Mysql
+            Engine::Postgres | Engine::Sqlite | Engine::Mysql | Engine::Mssql
         )
     {
         return Err(ConnectError::AiAccess {
@@ -976,7 +979,9 @@ pub async fn connect(
         });
     }
     let secret = match &ai {
-        Some((login, config)) if config.user().is_some() => login.secret.clone(),
+        Some((login, config)) if config.user().is_some() && conn.engine() != Engine::Mssql => {
+            login.secret.clone()
+        }
         Some(_) | None => secret,
     };
     let mut params = ConnectParams {
@@ -1233,9 +1238,20 @@ pub struct Session {
     ssh: Option<Arc<SshLink>>,
 }
 
+/// The verdict for an engine without a hidden-column check: SQL Server passes while nothing is
+/// hidden, since its session already runs as `ai.user`; anything else fails closed.
+fn unchecked_engine(engine: Engine, ai: &AiConfig) -> Result<(), AiAccessError> {
+    if engine == Engine::Mssql && ai.hidden().is_empty() {
+        return Ok(());
+    }
+    Err(AiAccessError::CheckFailed {
+        message: format!("hidden columns are not supported on {}", engine.name()),
+    })
+}
+
 impl Session {
     /// The hidden-column check for this session's engine: Postgres, SQLite and MySQL have one;
-    /// validation refuses `ai` on the others, so reaching them fails closed.
+    /// any other engine goes through `unchecked_engine`.
     pub(crate) async fn ai_check(&mut self, ai: &AiConfig) -> Result<(), AiAccessError> {
         if let SessionInner::Postgres(d) = &mut self.inner {
             return crate::ai_access::postgres(d, ai).await;
@@ -1254,12 +1270,7 @@ impl Session {
                     })
                 });
         }
-        Err(AiAccessError::CheckFailed {
-            message: format!(
-                "hidden columns are not supported on {}",
-                self.engine().name()
-            ),
-        })
+        unchecked_engine(self.engine(), ai)
     }
 
     /// The session's engine.
@@ -2934,5 +2945,32 @@ mod tests {
         assert!(secrets.proxy_password.is_none());
         assert!(matches!(dialer(None, proxy, left), Dialer::Proxy(_)));
         assert!(matches!(dialer(None, None, None), Dialer::Direct));
+    }
+
+    #[test]
+    fn an_engine_without_its_check_passes_only_with_nothing_hidden() {
+        let ws = |hidden: &str| {
+            let text = format!(
+                "dbento = 1\n[connections.ms]\nengine = \"mssql\"\nhost = \"h\"\nuser = \"u\"\n[connections.ms.ai]\nuser = \"dbento_ai\"\nhidden = [{hidden}]\n"
+            );
+            Workspace::from_text(
+                PathBuf::from("/w"),
+                std::path::Path::new("/w/dbento.toml"),
+                &text,
+            )
+            .unwrap()
+        };
+        let empty = ws("");
+        let ai = empty.declared("ms").unwrap().ai().unwrap();
+        assert_eq!(unchecked_engine(Engine::Mssql, ai), Ok(()));
+        let one = ws("\"dbo.t.c\"");
+        let ai = one.declared("ms").unwrap().ai().unwrap();
+        assert!(
+            matches!(unchecked_engine(Engine::Mssql, ai), Err(AiAccessError::CheckFailed { message }) if message.contains("not supported on")),
+        );
+        assert!(matches!(
+            unchecked_engine(Engine::Duckdb, ai),
+            Err(AiAccessError::CheckFailed { .. })
+        ));
     }
 }
