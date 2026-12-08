@@ -130,6 +130,8 @@ pub use team::{
 
 mod ai_access;
 pub use ai_access::{AiAccessError, verify_ai_access};
+mod ai_hide;
+pub use ai_hide::{AiColumnState, AiHideRefusal, ai_column_state, ai_guidance};
 mod introspect;
 pub use introspect::{
     ColumnMeta, IntrospectError, RELATION_CAP, Relation, RelationKind, RelationList, RelationRef,
