@@ -62,6 +62,8 @@ pub struct MyDb {
     password: String,
     database: String,
     flavor: MyFlavor,
+    // Statements dropping the logins and roles made on this database, run after it is dropped.
+    accounts: std::sync::Mutex<Vec<String>>,
     // Declared before the permit, so the container is gone before another may start.
     container: Option<Held>,
     _permit: Option<OwnedSemaphorePermit>,
@@ -115,9 +117,73 @@ impl MyDb {
         row?.get::<Option<String>, usize>(0).flatten()
     }
 
+    /// Creates login `t<pid>_<n>_<suffix>`@`%` with [`MyDb::login_password`]; dropped with the
+    /// database.
+    pub async fn login(&self, suffix: &str) -> String {
+        let name = account_name(&self.database, suffix);
+        let account = format!("'{name}'@'%'");
+        // A login left by a dead run with the same pid would make CREATE USER fail.
+        self.account_sql(&[
+            format!("DROP USER IF EXISTS {account}"),
+            format!(
+                "CREATE USER {account} IDENTIFIED BY '{}'",
+                self.login_password()
+            ),
+        ])
+        .await;
+        self.remember(format!("DROP USER IF EXISTS {account}"));
+        name
+    }
+
+    /// `pw-<database>`.
+    pub fn login_password(&self) -> String {
+        format!("pw-{}", self.database)
+    }
+
+    /// Creates role `t<pid>_<n>_<suffix>` and returns it quoted for SQL: MySQL `` `name`@`%` ``
+    /// (as CURRENT_ROLE() prints it), MariaDB `` `name` ``.
+    pub async fn role(&self, suffix: &str) -> String {
+        let name = account_name(&self.database, suffix);
+        let (role, quoted) = match self.flavor {
+            MyFlavor::Mysql => (format!("'{name}'@'%'"), format!("`{name}`@`%`")),
+            MyFlavor::Mariadb => (format!("'{name}'"), format!("`{name}`")),
+        };
+        self.account_sql(&[
+            format!("DROP ROLE IF EXISTS {role}"),
+            format!("CREATE ROLE {role}"),
+        ])
+        .await;
+        self.remember(format!("DROP ROLE IF EXISTS {role}"));
+        quoted
+    }
+
+    async fn account_sql(&self, statements: &[String]) {
+        let mut conn = connect(&self.server_opts()).await;
+        for sql in statements {
+            conn.query_drop(sql)
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let _ = conn.disconnect().await;
+    }
+
+    fn remember(&self, drop_sql: String) {
+        self.accounts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(drop_sql);
+    }
+
     fn server_opts(&self) -> OptsBuilder {
         server_opts(&self.host, self.port, &self.user, &self.password)
     }
+}
+
+/// `t<pid>_<n>_<suffix>` from database `dbento_t_<pid>_<n>`: MySQL caps account names at 32
+/// characters, which the full database name would crowd out.
+fn account_name(database: &str, suffix: &str) -> String {
+    let run = database.strip_prefix("dbento_t_").unwrap_or(database);
+    format!("t{run}_{suffix}")
 }
 
 impl Drop for MyDb {
@@ -129,6 +195,12 @@ impl Drop for MyDb {
         }
         let opts = self.server_opts();
         let name = self.database.clone();
+        let accounts = std::mem::take(
+            &mut *self
+                .accounts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         let dropped = std::thread::spawn(move || -> Result<(), String> {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -143,6 +215,9 @@ impl Drop for MyDb {
                 conn.query_drop(format!("DROP DATABASE IF EXISTS `{name}`"))
                     .await
                     .map_err(|e| e.to_string())?;
+                for sql in accounts {
+                    conn.query_drop(sql).await.map_err(|e| e.to_string())?;
+                }
                 conn.disconnect().await.map_err(|e| e.to_string())
             })
         })
@@ -565,6 +640,7 @@ async fn fresh_database(host: &str, port: u16, user: &str, password: &str) -> My
         password: password.to_owned(),
         database: name,
         flavor,
+        accounts: std::sync::Mutex::new(Vec::new()),
         container: None,
         _permit: None,
     }
@@ -590,6 +666,13 @@ mod tests {
                 "a {name} start must not wait on a log line journald can drop: {conditions:?}"
             );
         }
+    }
+
+    #[test]
+    fn account_names_fit_mysqls_limit() {
+        let name = account_name("dbento_t_4194304_9999", "ai");
+        assert_eq!(name, "t4194304_9999_ai");
+        assert!(name.len() <= 32);
     }
 
     #[test]
