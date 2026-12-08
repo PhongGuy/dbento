@@ -141,14 +141,14 @@ fn copy_refusals_name_the_problem() {
 #[test]
 fn a_copy_the_ai_table_cannot_follow_is_refused() {
     let (_d, w) = ws(SOURCE);
-    let mut mysql = same(&w, "a");
-    mysql.engine = Engine::Mysql;
+    let mut mssql = same(&w, "a");
+    mssql.engine = Engine::Mssql;
     let mut cert = same(&w, "a");
     (cert.tls_cert, cert.tls_key) = (Some("c.pem".into()), Some("k.pem".into()));
     let mut listed = same(&w, "a");
     listed.databases = Some(Databases::Listed(vec!["d".into(), "e".into()]));
     for (what, spec, says) in [
-        ("engine", mysql, "`ai` is not valid for mysql"),
+        ("engine", mssql, "`ai` is not valid for mssql"),
         ("tls_cert", cert, "tls_cert"),
         ("databases", listed, "needs database.schema.table.column"),
     ] {

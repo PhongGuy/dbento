@@ -6,6 +6,8 @@ use crate::introspect::IntrospectError;
 use crate::postgres::{PgDriver, cell};
 use crate::workspace::AiConfig;
 
+pub(crate) mod my_grants;
+pub(crate) mod mysql;
 pub(crate) mod sqlite;
 
 /// Checks that the session's login cannot read any `ai.hidden` column that applies to its
@@ -187,6 +189,55 @@ pub enum AiAccessError {
         /// The statement or step that closes the path.
         remedy: String,
     },
+    /// The column is not visible to the AI login, so the check cannot confirm it exists.
+    #[error(
+        "hidden column {column} is not visible to the AI login, so the check cannot confirm it exists; run: {remedy}"
+    )]
+    UnseenColumn {
+        /// The hidden column as written in `ai.hidden`.
+        column: String,
+        /// The statement or step that closes the path.
+        remedy: String,
+    },
+    /// The login holds a global privilege beyond USAGE and SHOW DATABASES, or a grant reaching
+    /// mysql, performance_schema or sys.
+    #[error(
+        "hidden column {column} is readable: {role} holds {privilege} on the whole server or its system databases; run: {remedy}"
+    )]
+    ServerPrivilege {
+        /// The hidden column as written in `ai.hidden`.
+        column: String,
+        /// The account or role that holds the path.
+        role: String,
+        /// The privilege, or "an unrecognised privilege".
+        privilege: String,
+        /// The statement or step that closes the path.
+        remedy: String,
+    },
+    /// MariaDB: HANDLER reads every column of a table on which the login may select any column.
+    #[error(
+        "hidden column {column} is readable by {role} through HANDLER on {table}, which MariaDB opens with any SELECT on the table; run: {remedy}"
+    )]
+    HandlerRead {
+        /// The hidden column as written in `ai.hidden`.
+        column: String,
+        /// The account or role that holds the path.
+        role: String,
+        /// The table the path goes through.
+        table: String,
+        /// The statement or step that closes the path.
+        remedy: String,
+    },
+    /// A MySQL histogram holds the column's values.
+    #[error("hidden column {column} has values in a histogram on {table}; run: {remedy}")]
+    Histogram {
+        /// The hidden column as written in `ai.hidden`.
+        column: String,
+        /// The table the histogram belongs to.
+        table: String,
+        /// The statement or step that closes the path.
+        remedy: String,
+    },
     /// The check itself could not run.
     #[error("the hidden column check could not run, so the session is refused: {message}")]
     CheckFailed {
@@ -206,7 +257,11 @@ impl AiAccessError {
             | AiAccessError::View { remedy, .. }
             | AiAccessError::Routine { remedy, .. }
             | AiAccessError::ExtendedStats { remedy, .. }
-            | AiAccessError::GeneratedColumn { remedy, .. } => Some(remedy),
+            | AiAccessError::GeneratedColumn { remedy, .. }
+            | AiAccessError::UnseenColumn { remedy, .. }
+            | AiAccessError::ServerPrivilege { remedy, .. }
+            | AiAccessError::HandlerRead { remedy, .. }
+            | AiAccessError::Histogram { remedy, .. } => Some(remedy),
             AiAccessError::MissingColumn { .. }
             | AiAccessError::NotATable { .. }
             | AiAccessError::CheckFailed { .. } => None,
@@ -492,7 +547,11 @@ mod tests {
             | AiAccessError::ColumnPrivilege { remedy, .. }
             | AiAccessError::View { remedy, .. }
             | AiAccessError::Routine { remedy, .. }
-            | AiAccessError::ExtendedStats { remedy, .. } => remedy,
+            | AiAccessError::ExtendedStats { remedy, .. }
+            | AiAccessError::UnseenColumn { remedy, .. }
+            | AiAccessError::ServerPrivilege { remedy, .. }
+            | AiAccessError::HandlerRead { remedy, .. }
+            | AiAccessError::Histogram { remedy, .. } => remedy,
             other @ (AiAccessError::MissingColumn { .. }
             | AiAccessError::NotATable { .. }
             | AiAccessError::GeneratedColumn { .. }

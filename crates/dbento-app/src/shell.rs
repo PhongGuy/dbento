@@ -5042,8 +5042,9 @@ impl Shell {
     }
 
     /// Hides `column` of `rel` from the AI on connection `connection`: the edit goes to the
-    /// declared entry that owns the connection's `ai` table. A Postgres entry without `ai.user`
-    /// first asks for the AI login. After the write, a note shows the grants to run, if any.
+    /// declared entry that owns the connection's `ai` table. A Postgres or MySQL entry without
+    /// `ai.user` first asks for the AI login. After the write, a note shows the grants to run, if
+    /// any.
     pub fn hide_from_ai(
         &mut self,
         connection: &str,
@@ -5069,7 +5070,7 @@ impl Shell {
             user,
         };
         let has_login = conn.ai().and_then(|ai| ai.user()).is_some();
-        if conn.engine() != Engine::Postgres || has_login {
+        if !matches!(conn.engine(), Engine::Postgres | Engine::Mysql) || has_login {
             return self.finish_ai_edit(hide(None), connection, rel, &columns, window, cx);
         }
         // The login is checked as the edit it becomes, so the dialog refuses what would not plan.
@@ -5109,7 +5110,7 @@ impl Shell {
     }
 
     /// Gives `column` of `rel` back to the AI on connection `connection`, editing the declared
-    /// entry that owns its `ai` table; on Postgres a note then shows the grants to run.
+    /// entry that owns its `ai` table; on Postgres or MySQL a note then shows the grants to run.
     pub fn unhide_from_ai(
         &mut self,
         connection: &str,
@@ -5133,7 +5134,8 @@ impl Shell {
     }
 
     // Writes a hide or unhide through `apply_edit`, then shows the note for the new workspace:
-    // Postgres gets the grants with Copy SQL and Check now, a SQLite hide only says it applies.
+    // Postgres and MySQL get the grants with Copy SQL and Check now, a SQLite hide only says it
+    // applies.
     fn finish_ai_edit(
         &mut self,
         edit: Edit,
@@ -8796,8 +8798,8 @@ fn start_hop(tab: &Entity<QueryTab>, cx: &App) -> Option<Hop> {
     Some(Hop::new(browse.target().relation().clone(), filter).with_row(row))
 }
 
-// The note after a hide or unhide on `connection`: on Postgres the grants `sql` with Copy SQL and
-// Check now, on SQLite a hide's plain note. None when there is nothing to say.
+// The note after a hide or unhide on `connection`: on Postgres or MySQL the grants `sql` with
+// Copy SQL and Check now, on SQLite a hide's plain note. None when there is nothing to say.
 fn ai_guidance_ask(
     engine: Engine,
     connection: &str,
@@ -8815,14 +8817,26 @@ fn ai_guidance_ask(
         "Unhidden from the AI"
     };
     let (detail, sql, choices) = match (engine, sql) {
-        (Engine::Postgres, Some(sql)) => {
+        (engine @ (Engine::Postgres | Engine::Mysql), Some(sql)) => {
+            let mysql = engine == Engine::Mysql;
+            let runner = if mysql {
+                "an account that can grant on the table"
+            } else {
+                "the table's owner"
+            };
+            // A MariaDB unhide gives nothing back while the table holds another hidden column,
+            // so the MySQL note says what the grants allow rather than promising the column.
             let detail = if hidden {
                 format!(
-                    "MCP sessions on `{connection}` refuse the connection until the AI login cannot read the column. Run this SQL as the table's owner."
+                    "MCP sessions on `{connection}` refuse the connection until the AI login cannot read the column. Run this SQL as {runner}."
+                )
+            } else if mysql {
+                format!(
+                    "Run this SQL as {runner} so the AI login on `{connection}` gets the grants `ai.hidden` now allows (on MariaDB, the table stays hidden while it holds another hidden column)."
                 )
             } else {
                 format!(
-                    "Run this SQL as the table's owner so the AI login on `{connection}` can read the column again."
+                    "Run this SQL as {runner} so the AI login on `{connection}` can read the column again."
                 )
             };
             let choices = vec![
@@ -8852,8 +8866,32 @@ fn ai_guidance_ask(
 
 #[cfg(test)]
 mod tests {
-    use super::listed_within;
+    use super::{ai_guidance_ask, listed_within};
+    use dbento_core::Engine;
     use std::time::Duration;
+
+    #[test]
+    fn a_mysql_unhide_note_says_what_the_grants_give_back() {
+        let detail = |engine| {
+            ai_guidance_ask(engine, "my", false, Some("GRANT".to_owned()))
+                .and_then(|ask| ask.detail)
+                .map(|d| d.to_string())
+        };
+        assert_eq!(
+            detail(Engine::Mysql).as_deref(),
+            Some(
+                "Run this SQL as an account that can grant on the table so the AI login on `my` gets the grants `ai.hidden` now allows (on MariaDB, the table stays hidden while it holds another hidden column)."
+            ),
+            "the MySQL unhide note"
+        );
+        assert_eq!(
+            detail(Engine::Postgres).as_deref(),
+            Some(
+                "Run this SQL as the table's owner so the AI login on `my` can read the column again."
+            ),
+            "the Postgres unhide note"
+        );
+    }
 
     #[tokio::test]
     async fn a_database_list_that_never_answers_gives_up_at_the_cap() {

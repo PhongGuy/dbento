@@ -2,7 +2,9 @@
 //! refuses each read, and a failed check serves nothing.
 use crate::common::TestServer;
 use dbento_core::Decision;
-use dbento_testkit::{PgDb, SECRET_VAR, pg_db};
+use dbento_testkit::{
+    MY_SECRET_VAR, MyDb, MyFlavor, PgDb, SECRET_VAR, mariadb_db, mysql_db, pg_db,
+};
 use serde_json::{Value, json};
 
 /// Table `t(id, name, email)` with one row, and login `<db>_ai` that may read `id` and `name`.
@@ -224,4 +226,141 @@ async fn sqlite_with_an_unhidden_generated_column_serves_nothing() {
     let e = server.err("query", lq("SELECT id FROM gt")).await;
     assert_eq!(e["code"], "ai_access", "{e}");
     assert!(message(&e).contains("gt.gv"), "{e}");
+}
+
+/// The AI fixture of `flavor` (core `AiMy`'s grants), served as `my` hiding `<db>.t.email`.
+async fn hidden_my(flavor: MyFlavor) -> (MyDb, String) {
+    let db = match flavor {
+        MyFlavor::Mysql => mysql_db().await,
+        MyFlavor::Mariadb => mariadb_db().await,
+    };
+    let login = db.login("ai").await;
+    let ai = format!("'{login}'@'%'");
+    let grant = match flavor {
+        MyFlavor::Mysql => format!("GRANT SELECT (id, name), REFERENCES (email) ON t TO {ai}"),
+        MyFlavor::Mariadb => format!("GRANT REFERENCES (email) ON t TO {ai}"),
+    };
+    for sql in [
+        "CREATE TABLE t(id INT PRIMARY KEY, name VARCHAR(20), email VARCHAR(50))",
+        "INSERT INTO t VALUES (1, 'n1', 'alice@x.com')",
+        &grant,
+    ] {
+        db.scalar(sql).await;
+    }
+    (db, login)
+}
+
+async fn serve_my(db: &MyDb, login: &str, ai: Option<String>) -> TestServer {
+    let extra = format!(
+        "[connections.my.ai]\nuser = \"{login}\"\nhidden = [\"{}.t.email\"]",
+        db.database()
+    );
+    let toml = format!("dbento = 1\n{}", db.connection_toml("my", &extra));
+    let main = db.password().to_owned();
+    TestServer::start_with(&toml, move |o| {
+        o.env_lookup(move |v| {
+            if v == MY_SECRET_VAR {
+                Some(main.clone())
+            } else if v == "DBENTO_AI_PASSWORD_MY" {
+                ai.clone()
+            } else {
+                None
+            }
+        })
+    })
+    .await
+}
+
+fn mq(sql: &str) -> Value {
+    json!({"connection": "my", "sql": sql})
+}
+
+#[tokio::test]
+async fn mysql_refuses_every_read_of_a_hidden_column_and_serves_the_rest() {
+    let (db, login) = hidden_my(MyFlavor::Mysql).await;
+    let server = serve_my(&db, &login, Some(db.login_password())).await;
+    for sql in [
+        "SELECT email FROM t",
+        "SELECT * FROM t",
+        "TABLE t",
+        "SELECT id FROM t WHERE email LIKE 'a%'",
+        "SELECT id FROM t ORDER BY email",
+        "SELECT count(email) FROM t",
+        "WITH c AS (SELECT email FROM t) SELECT count(*) FROM c WHERE email LIKE 'a%'",
+        "SELECT upper(email) FROM t",
+    ] {
+        for tool in ["query", "explain"] {
+            let e = server.err(tool, mq(sql)).await;
+            assert!(!e.to_string().contains("alice"), "{tool} {sql}: {e}");
+        }
+        if sql != "TABLE t" {
+            let e = server.err("query", mq(sql)).await;
+            assert!(message(&e).contains("denied"), "{sql}: {e}");
+        }
+    }
+    assert_eq!(
+        server.ok("query", mq("SELECT count(*) FROM t")).await["rows"],
+        json!([["1"]])
+    );
+    // MySQL prunes a CTE column the outer query never reads before checking privileges, so
+    // this runs, yet it returns only what `count(*)` already does.
+    let unread = "WITH c AS (SELECT email FROM t) SELECT count(*) FROM c";
+    assert_eq!(server.ok("query", mq(unread)).await["rows"], json!([["1"]]));
+    assert_eq!(
+        server.ok("query", mq("SELECT id, name FROM t")).await["rows"],
+        json!([["1", "n1"]])
+    );
+    assert_eq!(
+        server.ok("query", mq("SELECT CURRENT_USER()")).await["rows"],
+        json!([[format!("{login}@%")]])
+    );
+    // MySQL checks privileges when the write is prepared for classification, so the AI login
+    // is refused before any approval is filed.
+    let e = server
+        .err("execute", mq("UPDATE t SET name = 'x' WHERE id = 1"))
+        .await;
+    let m = message(&e);
+    assert!(m.contains("denied") && m.contains(&login), "{e}");
+    assert_eq!(db.scalar("SELECT name FROM t").await.as_deref(), Some("n1"));
+}
+
+#[tokio::test]
+async fn mysql_over_granted_or_without_the_ai_password_serves_nothing() {
+    let (db, login) = hidden_my(MyFlavor::Mysql).await;
+    let e = serve_my(&db, &login, None)
+        .await
+        .err("query", mq("SELECT 1"))
+        .await;
+    assert_eq!(e["code"], "secret", "{e}");
+    assert!(message(&e).contains("DBENTO_AI_PASSWORD_MY"), "{e}");
+    db.scalar(&format!("GRANT SELECT ON t TO '{login}'@'%'"))
+        .await;
+    let server = serve_my(&db, &login, Some(db.login_password())).await;
+    for (tool, args) in [
+        ("query", mq("SELECT 1")),
+        ("list_schemas", json!({"connection": "my"})),
+    ] {
+        let e = server.err(tool, args).await;
+        assert_eq!(e["code"], "ai_access", "{tool}: {e}");
+        let m = message(&e);
+        assert!(
+            m.contains(&format!("{}.t.email", db.database())) && m.contains("REVOKE SELECT ON"),
+            "{tool}: {m}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mariadb_hides_the_whole_table_and_refuses_handler() {
+    let (db, login) = hidden_my(MyFlavor::Mariadb).await;
+    let server = serve_my(&db, &login, Some(db.login_password())).await;
+    for sql in ["SELECT email FROM t", "SELECT id FROM t", "HANDLER t OPEN"] {
+        let e = server.err("query", mq(sql)).await;
+        assert!(!e.to_string().contains("alice"), "{sql}: {e}");
+    }
+    db.scalar(&format!("GRANT SELECT (id) ON t TO '{login}'@'%'"))
+        .await;
+    let e = server.err("query", mq("SELECT 1")).await;
+    assert_eq!(e["code"], "ai_access", "{e}");
+    assert!(message(&e).contains("HANDLER"), "{e}");
 }

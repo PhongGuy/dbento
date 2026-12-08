@@ -94,7 +94,7 @@ pub struct SessionOptions {
 }
 
 /// Marks a session as the AI's: on a connection with an `ai` table, connect logs in as `ai.user`
-/// (Postgres) or installs the authorizer (SQLite), then runs [`crate::verify_ai_access`].
+/// (Postgres, MySQL) or installs the authorizer (SQLite), then runs [`crate::verify_ai_access`].
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct AiLogin {
@@ -787,7 +787,7 @@ pub(crate) struct ConnectParams<'a> {
     /// See [`SessionOptions::mongo_dns`].
     #[cfg(feature = "mongodb")]
     pub(crate) mongo_dns: Option<std::net::SocketAddr>,
-    /// An AI session on a connection with an `ai` table; Postgres and SQLite read it.
+    /// An AI session on a connection with an `ai` table; Postgres, MySQL and SQLite read it.
     pub(crate) ai: bool,
 }
 
@@ -956,10 +956,16 @@ pub async fn connect(
     }
     let (ssh_secrets, proxy_secret) =
         split_proxy_secret(conn.ssh().is_some(), opts.ssh_secrets, opts.proxy_secret);
-    // An AI session on a connection with an `ai` table: only Postgres and SQLite can enforce it,
-    // so any other engine fails closed before dialling. An `ai.user` brings its own password.
+    // An AI session on a connection with an `ai` table: only Postgres, SQLite and MySQL can
+    // enforce it, so any other engine fails closed before dialling. An `ai.user` brings its own
+    // password, and the driver logs in as that user.
     let ai = opts.ai.zip(conn.ai());
-    if ai.is_some() && !matches!(conn.engine(), Engine::Postgres | Engine::Sqlite) {
+    if ai.is_some()
+        && !matches!(
+            conn.engine(),
+            Engine::Postgres | Engine::Sqlite | Engine::Mysql
+        )
+    {
         return Err(ConnectError::AiAccess {
             error: AiAccessError::CheckFailed {
                 message: format!(
@@ -1228,11 +1234,14 @@ pub struct Session {
 }
 
 impl Session {
-    /// The hidden-column check for this session's engine. Only Postgres has one here;
+    /// The hidden-column check for this session's engine: Postgres, SQLite and MySQL have one;
     /// validation refuses `ai` on the others, so reaching them fails closed.
     pub(crate) async fn ai_check(&mut self, ai: &AiConfig) -> Result<(), AiAccessError> {
         if let SessionInner::Postgres(d) = &mut self.inner {
             return crate::ai_access::postgres(d, ai).await;
+        }
+        if let SessionInner::Mysql(d) = &mut self.inner {
+            return crate::ai_access::mysql::check(d, ai).await;
         }
         if let SessionInner::Sqlite(d) = &mut self.inner {
             let hidden = ai.hidden().to_vec();

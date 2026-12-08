@@ -811,7 +811,7 @@ fn hide_from_ai(
     }
     // Only a login the file lacks is written; one already there stays as it is.
     let has_user = ai.and_then(|ai| ai.user()).is_some();
-    if engine == Engine::Postgres && !has_user && user.is_none() {
+    if matches!(engine, Engine::Postgres | Engine::Mysql) && !has_user && user.is_none() {
         return Err(EditError::AiLoginNeeded {
             connection: name.into(),
         });
@@ -953,8 +953,12 @@ fn hides_target(
             h.table().eq_ignore_ascii_case(target.table())
                 && h.column().eq_ignore_ascii_case(target.column())
         }
-        Engine::Mysql
-        | Engine::Mssql
+        Engine::Mysql => {
+            h.schema() == target.schema()
+                && h.table() == target.table()
+                && h.column().eq_ignore_ascii_case(target.column())
+        }
+        Engine::Mssql
         | Engine::Duckdb
         | Engine::Mongodb
         | Engine::Surrealdb

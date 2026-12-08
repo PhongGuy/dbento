@@ -378,8 +378,9 @@ from `~/.ssh/config` on that first server is refused alongside a proxy.
 
 ## AI access
 
-A `postgres` or `sqlite` connection may carry an `ai` sub-table that shapes every MCP session on it:
-the login those sessions use, and the columns whose values the AI may not read.
+A `postgres`, `sqlite`, `mysql` or `mariadb` connection may carry an `ai` sub-table that shapes
+every MCP session on it: the login those sessions use, and the columns whose values the AI may not
+read.
 
 ```toml
 [connections.prod.ai]
@@ -389,13 +390,16 @@ hidden = ["public.users.email", "public.users.ssn"]
 
 | Key | Meaning |
 | --- | --- |
-| `user` | Postgres only: the login every MCP session uses instead of the connection's `user`. Required when `hidden` is not empty. It needs its own password in the keychain, never the main one. |
+| `user` | Postgres, MySQL and MariaDB: the login every MCP session uses instead of the connection's `user`. Required when `hidden` is not empty. It needs its own password in the keychain, never the main one. |
 | `hidden` | the columns the AI may not read, as exact names with no patterns. Defaults to none. |
 
 Names in `hidden`:
 
 - Postgres: `schema.table.column`, or `database.schema.table.column` to apply to that database
   only. SQLite: `table.column`, in the `main` schema.
+- MySQL and MariaDB: exactly three parts, `database.table.column`. The database and table match
+  as written and the column ignoring ASCII case, as the server resolves them; on a server with
+  `lower_case_table_names` set, a differently cased database or table name fails the check.
 - Each part is taken literally, with no case folding. A part that holds `.` is double-quoted, as
   in SQL, and `""` inside quotes is one `"`: `public."Odd.Table".email`.
 - Postgres names match as stored, so `public.t.email` and `public.t.Email` are two columns; SQLite
@@ -410,15 +414,24 @@ values are hidden.
 
 Refused with `invalid-ai` when the file is read:
 
-- `ai` on any engine other than `postgres` or `sqlite`;
+- `ai` on an engine other than `postgres`, `sqlite`, `mysql` or `mariadb`;
 - `ai.user` on `sqlite`, or an empty or blank `ai.user`;
-- a non-empty `hidden` on `postgres` without `ai.user`;
+- a non-empty `hidden` on `postgres` or `mysql` without `ai.user`;
 - `ai` on a connection with `tls_cert`, since the same client certificate would log the AI in as
   the main user.
 
 Refused with `invalid-hidden`, naming the entry: a wrong number of parts, an empty part, an
-unclosed or stray quote, a name listed twice, or a name without its database part on a connection
-with `databases`. Any other key in the table is refused with `parse`.
+unclosed or stray quote, a name listed twice, a name without its database part on a connection
+with `databases`, or a MySQL name without exactly three parts. Any other key in the table is
+refused with `parse`.
+
+On MySQL and MariaDB, grant the AI login ``REFERENCES (`col`)`` on each hidden column. It shows
+the column to the login and reads nothing, so a typo in a name fails the check instead of hiding
+nothing. On MariaDB a hidden column hides its whole table, since `HANDLER` in older releases reads
+every column once the login can select any. Also on MariaDB, if the marker was the login's only grant on the
+database, revoking it leaves a login that cannot connect with that database selected: the session
+fails with a connection error (access denied to the database) instead of the missing-marker
+message. Grant the marker back.
 
 ## Secrets
 
