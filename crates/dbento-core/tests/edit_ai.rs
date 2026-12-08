@@ -159,7 +159,7 @@ fn unhide_removes_the_entry_then_the_key_then_an_empty_table() {
 
 #[test]
 fn validation_still_refuses_ai_on_an_engine_without_it() {
-    let my = "dbento = 1\n[connections.m]\nengine = \"mysql\"\nhost = \"h\"\nuser = \"u\"\n";
+    let my = "dbento = 1\n[connections.m]\nengine = \"mssql\"\nhost = \"h\"\nuser = \"u\"\n";
     let (_d, w) = ws(my);
     assert!(matches!(
         hide(&w, "m", pg("d.t.c"), Some("x")),
@@ -171,7 +171,7 @@ fn validation_still_refuses_ai_on_an_engine_without_it() {
     );
     let (_d, w) = ws(&with_ai);
     let mut spec: ConnectionSpec = w.connection_spec("a").unwrap();
-    spec.engine = Engine::Mysql;
+    spec.engine = Engine::Mssql;
     let err = plan_edit(
         &w,
         &Edit::PutConnection {

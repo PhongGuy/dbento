@@ -76,8 +76,6 @@ fn no_ai_table_means_none_and_an_empty_one_is_allowed() {
 #[test]
 fn engines_other_than_postgres_and_sqlite_refuse_an_ai_table() {
     for body in [
-        "[connections.c]\nengine = \"mysql\"\nhost = \"h\"\nuser = \"u\"\n",
-        "[connections.c]\nengine = \"mariadb\"\nhost = \"h\"\nuser = \"u\"\n",
         "[connections.c]\nengine = \"mssql\"\nhost = \"h\"\nuser = \"u\"\n",
         "[connections.c]\nengine = \"duckdb\"\npath = \"x.duckdb\"\n",
     ] {
@@ -183,13 +181,14 @@ fn hidden_column_parse_and_display_round_trip() {
         ("db.public.users.email", Engine::Postgres),
         (r#"public."a.b"."c""d""#, Engine::Postgres),
         ("users.email", Engine::Sqlite),
+        ("shop.users.email", Engine::Mysql),
     ] {
         let h = HiddenColumn::parse(text, engine).unwrap();
         assert_eq!(h.to_string(), text);
     }
     assert!(HiddenColumn::parse("users.email", Engine::Postgres).is_err());
     assert!(HiddenColumn::parse("public.users.email", Engine::Sqlite).is_err());
-    assert!(HiddenColumn::parse("public.users.email", Engine::Mysql).is_err());
+    assert!(HiddenColumn::parse("users.email", Engine::Mysql).is_err());
 }
 
 #[test]
@@ -237,4 +236,77 @@ fn a_new_hidden_column_writes_and_parses_back_the_same() {
     assert_eq!(four.to_string(), "app.public.t.c");
     let lite = HiddenColumn::new(None, None, "t", "c");
     assert_eq!(HiddenColumn::parse("t.c", Engine::Sqlite).unwrap(), lite);
+}
+
+const MY: &str = "[connections.c]\nengine = \"mysql\"\nhost = \"h\"\nuser = \"u\"\n";
+const MARIA: &str = "[connections.c]\nengine = \"mariadb\"\nhost = \"h\"\nuser = \"u\"\n";
+
+#[test]
+fn a_mysql_or_mariadb_ai_table_takes_three_part_names_and_needs_a_user() {
+    for base in [MY, MARIA] {
+        let c = conn(&format!(
+            "{base}[connections.c.ai]\nuser = \"dbento_ai\"\nhidden = [\"shop.users.email\", 'shop.\"odd.t\".c']\n"
+        ));
+        let ai = c.ai().unwrap();
+        assert_eq!(ai.user(), Some("dbento_ai"));
+        let h = &ai.hidden()[0];
+        assert_eq!(
+            (h.database(), h.schema(), h.table(), h.column()),
+            (None, Some("shop"), "users", "email")
+        );
+        assert_eq!(ai.hidden()[1].to_string(), "shop.\"odd.t\".c");
+        let (code, text) = refusal(&format!(
+            "{base}[connections.c.ai]\nhidden = [\"shop.users.email\"]\n"
+        ));
+        assert_eq!(code, "invalid-ai", "{text}");
+        assert!(text.contains("`ai.user`"), "{text}");
+        conn(&format!("{base}[connections.c.ai]\nuser = \"dbento_ai\"\n"));
+    }
+}
+
+#[test]
+fn a_mysql_name_needs_exactly_three_parts() {
+    for name in ["users.email", "a.shop.users.email", "email"] {
+        let err = open(&format!(
+            "{MY}[connections.c.ai]\nuser = \"a\"\nhidden = ['{name}']\n"
+        ))
+        .err()
+        .unwrap_or_else(|| panic!("accepted {name}"));
+        assert_eq!(err.code(), "invalid-hidden", "{name}: {err}");
+        assert!(err.to_string().contains("database.table.column"), "{err}");
+    }
+}
+
+#[test]
+fn mysql_duplicates_ignore_the_case_of_the_column_only() {
+    let err = open(&format!(
+        "{MY}[connections.c.ai]\nuser = \"a\"\nhidden = [\"d.t.email\", \"d.t.EMAIL\"]\n"
+    ))
+    .unwrap_err();
+    assert_eq!(err.code(), "invalid-hidden");
+    assert!(err.to_string().contains("twice"), "{err}");
+    conn(&format!(
+        "{MY}[connections.c.ai]\nuser = \"a\"\nhidden = [\"d.t.email\", \"d.T.email\", \"D.t.email\"]\n"
+    ));
+}
+
+#[test]
+fn hides_matches_a_mysql_database_and_table_exactly_and_the_column_ignoring_case() {
+    let c = conn(&format!(
+        "{MY}[connections.c.ai]\nuser = \"a\"\nhidden = [\"shop.users.email\"]\n"
+    ));
+    let ai = c.ai().unwrap();
+    assert!(ai.hides(Engine::Mysql, None, "shop", "users", "email"));
+    assert!(ai.hides(Engine::Mysql, Some("other"), "shop", "users", "EMAIL"));
+    assert!(!ai.hides(Engine::Mysql, None, "Shop", "users", "email"));
+    assert!(!ai.hides(Engine::Mysql, None, "shop", "Users", "email"));
+}
+
+#[test]
+fn a_mysql_client_certificate_still_refuses_an_ai_table() {
+    let (code, text) = refusal(&format!(
+        "{MY}tls = \"verify\"\ntls_cert = \"c.crt\"\ntls_key = \"c.key\"\n[connections.c.ai]\nuser = \"dbento_ai\"\n"
+    ));
+    assert_eq!(code, "invalid-ai", "{text}");
+    assert!(text.contains("tls_cert"), "{text}");
 }

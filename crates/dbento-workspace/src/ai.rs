@@ -18,7 +18,8 @@ impl AiConfig {
         AiConfig { user, hidden }
     }
 
-    /// The login MCP sessions use instead of the connection's `user` (Postgres only).
+    /// The login MCP sessions use instead of the connection's `user` (Postgres, MySQL and
+    /// MariaDB).
     pub fn user(&self) -> Option<&str> {
         self.user.as_deref()
     }
@@ -31,7 +32,8 @@ impl AiConfig {
     /// Whether an entry hides `table.column` for a session on `database`. Postgres: schema, table
     /// and column exact, and the entry applies to `database` (a 4-part entry never applies when
     /// `database` is None). SQLite: `schema` is `main` and table and column match ignoring ASCII
-    /// case. Every other engine hides nothing.
+    /// case. MySQL: `schema` is the database and, with the table, matches exactly; the column
+    /// matches ignoring ASCII case; `database` is ignored. Every other engine hides nothing.
     pub fn hides(
         &self,
         engine: Engine,
@@ -57,8 +59,12 @@ impl AiConfig {
                     && h.table.eq_ignore_ascii_case(table)
                     && h.column.eq_ignore_ascii_case(column)
             }
-            Engine::Mysql
-            | Engine::Mssql
+            Engine::Mysql => {
+                h.schema.as_deref() == Some(schema)
+                    && h.table == table
+                    && h.column.eq_ignore_ascii_case(column)
+            }
+            Engine::Mssql
             | Engine::Duckdb
             | Engine::Mongodb
             | Engine::Surrealdb
@@ -97,7 +103,8 @@ impl HiddenColumn {
     }
 
     /// Postgres: 3 parts (schema.table.column) or 4 (database.schema.table.column);
-    /// SQLite: 2 (table.column); any other engine or count is an Err(message).
+    /// SQLite: 2 (table.column); MySQL: 3 (database.table.column, the database held as the
+    /// schema part); any other engine or count is an Err(message).
     pub fn parse(text: &str, engine: Engine) -> Result<HiddenColumn, String> {
         let parts = split_parts(text)?;
         let part = |i: usize| parts[i].clone();
@@ -124,9 +131,15 @@ impl HiddenColumn {
                 column: part(1),
             }),
             (Engine::Sqlite, _) => Err("needs table.column".to_owned()),
+            (Engine::Mysql, 3) => Ok(HiddenColumn {
+                database: None,
+                schema: Some(part(0)),
+                table: part(1),
+                column: part(2),
+            }),
+            (Engine::Mysql, _) => Err("needs database.table.column".to_owned()),
             (
-                Engine::Mysql
-                | Engine::Mssql
+                Engine::Mssql
                 | Engine::Duckdb
                 | Engine::Mongodb
                 | Engine::Surrealdb
@@ -147,7 +160,7 @@ impl HiddenColumn {
         self.database.as_deref()
     }
 
-    /// The schema part; `None` on SQLite.
+    /// The schema part (the database on MySQL); `None` on SQLite.
     pub fn schema(&self) -> Option<&str> {
         self.schema.as_deref()
     }
