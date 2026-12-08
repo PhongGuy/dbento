@@ -10,7 +10,8 @@ pub(crate) enum Privilege {
     Unknown,
 }
 
-/// What one line grants, as far as rules 4 and 5 care. Never holds the grantee or anything after it.
+/// What one line grants, as far as rules 4 and 5 care. Never holds the grantee or anything after
+/// it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum GrantLine {
     /// `GRANT <privileges> ON *.*`, `WITH GRANT OPTION` appended as `GRANT OPTION`.
@@ -22,7 +23,8 @@ pub(crate) enum GrantLine {
         privileges: Vec<Privilege>,
         target: Target,
     },
-    /// A role grant, a PROXY grant, a partial-revoke `REVOKE` line, or MariaDB's `SET DEFAULT ROLE`.
+    /// A role grant, a PROXY grant, a partial-revoke `REVOKE` line, or MariaDB's
+    /// `SET DEFAULT ROLE`.
     Ignored,
 }
 
@@ -375,7 +377,8 @@ fn object_target(target: &[Token]) -> Result<(String, Target), Unrecognised> {
     }
 }
 
-/// Whether grant pattern `pattern` (`%`, `_`, `\` escapes; ASCII case ignored) matches `mysql`, `performance_schema` or `sys`.
+/// Whether grant pattern `pattern` (`%`, `_`, `\` escapes; ASCII case ignored) matches `mysql`,
+/// `performance_schema` or `sys`.
 pub(crate) fn reaches_system_database(pattern: &str) -> bool {
     let pattern: Vec<char> = pattern.chars().collect();
     SYSTEM_DATABASES.iter().any(|name| {

@@ -271,7 +271,8 @@ fn catalog_failed(e: IntrospectError) -> AiAccessError {
     failed(&e.to_string())
 }
 
-/// The MySQL and MariaDB check: rule 0, then rules 1 to 9 in each role state, then the role restore.
+/// The MySQL and MariaDB check: rule 0, then rules 1 to 9 in each role state, then the role
+/// restore.
 pub(crate) async fn check(d: &mut MysqlDriver, ai: &AiConfig) -> Result<(), AiAccessError> {
     if ai.hidden().is_empty() {
         return Ok(());

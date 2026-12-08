@@ -8818,14 +8818,21 @@ fn ai_guidance_ask(
     };
     let (detail, sql, choices) = match (engine, sql) {
         (engine @ (Engine::Postgres | Engine::Mysql), Some(sql)) => {
-            let runner = if engine == Engine::Mysql {
+            let mysql = engine == Engine::Mysql;
+            let runner = if mysql {
                 "an account that can grant on the table"
             } else {
                 "the table's owner"
             };
+            // A MariaDB unhide gives nothing back while the table holds another hidden column,
+            // so the MySQL note says what the grants allow rather than promising the column.
             let detail = if hidden {
                 format!(
                     "MCP sessions on `{connection}` refuse the connection until the AI login cannot read the column. Run this SQL as {runner}."
+                )
+            } else if mysql {
+                format!(
+                    "Run this SQL as {runner} so the AI login on `{connection}` gets the grants `ai.hidden` now allows (on MariaDB, the table stays hidden while it holds another hidden column)."
                 )
             } else {
                 format!(
@@ -8859,8 +8866,32 @@ fn ai_guidance_ask(
 
 #[cfg(test)]
 mod tests {
-    use super::listed_within;
+    use super::{ai_guidance_ask, listed_within};
+    use dbento_core::Engine;
     use std::time::Duration;
+
+    #[test]
+    fn a_mysql_unhide_note_says_what_the_grants_give_back() {
+        let detail = |engine| {
+            ai_guidance_ask(engine, "my", false, Some("GRANT".to_owned()))
+                .and_then(|ask| ask.detail)
+                .map(|d| d.to_string())
+        };
+        assert_eq!(
+            detail(Engine::Mysql).as_deref(),
+            Some(
+                "Run this SQL as an account that can grant on the table so the AI login on `my` gets the grants `ai.hidden` now allows (on MariaDB, the table stays hidden while it holds another hidden column)."
+            ),
+            "the MySQL unhide note"
+        );
+        assert_eq!(
+            detail(Engine::Postgres).as_deref(),
+            Some(
+                "Run this SQL as the table's owner so the AI login on `my` can read the column again."
+            ),
+            "the Postgres unhide note"
+        );
+    }
 
     #[tokio::test]
     async fn a_database_list_that_never_answers_gives_up_at_the_cap() {

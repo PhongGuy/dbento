@@ -86,7 +86,7 @@ fn a_hidden_column_reads_as_hidden() {
 }
 
 #[test]
-fn only_postgres_and_sqlite_tables_in_reach_can_be_hidden() {
+fn only_supported_tables_in_reach_can_be_hidden() {
     for body in [
         "[connections.c]\nengine = \"mssql\"\nhost = \"h\"\nuser = \"u\"\n",
         "[connections.c]\nengine = \"duckdb\"\npath = \"x.duckdb\"\n",
