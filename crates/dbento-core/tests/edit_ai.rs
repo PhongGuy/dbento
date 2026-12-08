@@ -159,24 +159,21 @@ fn unhide_removes_the_entry_then_the_key_then_an_empty_table() {
 
 #[test]
 fn validation_still_refuses_ai_on_an_engine_without_it() {
-    let my = "dbento = 1\n[connections.m]\nengine = \"mssql\"\nhost = \"h\"\nuser = \"u\"\n";
-    let (_d, w) = ws(my);
+    let duck = "dbento = 1\n[connections.m]\nengine = \"duckdb\"\npath = \"x.duckdb\"\n";
+    let (_d, w) = ws(duck);
     assert!(matches!(
         hide(&w, "m", pg("d.t.c"), Some("x")),
         Err(EditError::Invalid { .. })
     ));
-    let with_ai = BASE.replace(
-        "user = \"u\"\n",
-        "user = \"u\"\n[connections.a.ai]\nuser = \"x\"\nhidden = [\"public.t.a\"]\n",
-    );
+    let with_ai = format!("{BASE}[connections.b.ai]\nhidden = [\"t.c\"]\n");
     let (_d, w) = ws(&with_ai);
-    let mut spec: ConnectionSpec = w.connection_spec("a").unwrap();
-    spec.engine = Engine::Mssql;
+    let mut spec: ConnectionSpec = w.connection_spec("b").unwrap();
+    spec.engine = Engine::Duckdb;
     let err = plan_edit(
         &w,
         &Edit::PutConnection {
-            previous: Some("a".into()),
-            name: "a".into(),
+            previous: Some("b".into()),
+            name: "b".into(),
             spec,
         },
     )

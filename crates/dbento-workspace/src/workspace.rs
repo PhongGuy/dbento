@@ -2527,9 +2527,8 @@ impl ConnectionConfig {
         };
         let engine = self.engine;
         match engine {
-            Engine::Postgres | Engine::Sqlite | Engine::Mysql => {}
-            Engine::Mssql
-            | Engine::Duckdb
+            Engine::Postgres | Engine::Sqlite | Engine::Mysql | Engine::Mssql => {}
+            Engine::Duckdb
             | Engine::Mongodb
             | Engine::Surrealdb
             | Engine::Redis
@@ -2552,7 +2551,7 @@ impl ConnectionConfig {
         if raw.user.as_deref().is_some_and(|u| u.trim().is_empty()) {
             return Err(invalid("`ai.user` must not be empty".to_owned()));
         }
-        if matches!(engine, Engine::Postgres | Engine::Mysql)
+        if matches!(engine, Engine::Postgres | Engine::Mysql | Engine::Mssql)
             && raw.user.is_none()
             && !raw.hidden.is_empty()
         {
@@ -2582,7 +2581,8 @@ impl ConnectionConfig {
                 ));
             }
             // SQLite resolves names regardless of ASCII case; Postgres matches them as stored;
-            // MySQL folds only column names, so database and table stay exact.
+            // MySQL folds only column names, so database and table stay exact; SQL Server's
+            // default collations fold every part, so a case variant counts as a duplicate.
             let same = |other: &HiddenColumn| match engine {
                 Engine::Sqlite => {
                     other.table().eq_ignore_ascii_case(column.table())
@@ -2593,8 +2593,18 @@ impl ConnectionConfig {
                         && other.table() == column.table()
                         && other.column().eq_ignore_ascii_case(column.column())
                 }
+                Engine::Mssql => {
+                    let fold = |a: Option<&str>, b: Option<&str>| match (a, b) {
+                        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                        (None, None) => true,
+                        (Some(_), None) | (None, Some(_)) => false,
+                    };
+                    fold(other.database(), column.database())
+                        && fold(other.schema(), column.schema())
+                        && other.table().eq_ignore_ascii_case(column.table())
+                        && other.column().eq_ignore_ascii_case(column.column())
+                }
                 Engine::Postgres
-                | Engine::Mssql
                 | Engine::Duckdb
                 | Engine::Mongodb
                 | Engine::Surrealdb
