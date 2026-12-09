@@ -179,6 +179,7 @@ pub(crate) async fn start(
                                 let mut cat = ThreadCatalog {
                                     client: &mut client,
                                     session: &session,
+                                    lost: false,
                                 };
                                 match pass_a::run(&mut cat, &ai.hidden, &ai.user).await {
                                     Err(error) => Err(ConnectError::AiAccess { error }),
@@ -422,6 +423,26 @@ struct Thread {
 struct ThreadCatalog<'a> {
     client: &'a mut MsClient,
     session: &'a Thread,
+    /// The client was lost, so no later statement is sent; each would only stall again.
+    lost: bool,
+}
+
+/// What a catalog call answers once its client is lost.
+const LOST: &str = "the connection to the server was lost";
+
+/// Sends through `send` unless the client was already lost, and remembers a loss.
+async fn fused(
+    lost: &mut bool,
+    send: impl Future<Output = Result<Result<Vec<Vec<Option<String>>>, ExecuteError>, Lost>>,
+) -> Result<Vec<Vec<Option<String>>>, String> {
+    if *lost {
+        return Err(LOST.to_owned());
+    }
+    let answer = send.await.unwrap_or_else(|Lost(e)| {
+        *lost = true;
+        Err(e)
+    });
+    answer.map_err(|e| e.to_string())
 }
 
 impl MsCatalog for ThreadCatalog<'_> {
@@ -431,11 +452,13 @@ impl MsCatalog for ThreadCatalog<'_> {
         params: &[&str],
     ) -> Result<Vec<Vec<Option<String>>>, String> {
         let owned: Vec<String> = params.iter().map(|p| (*p).to_owned()).collect();
-        let answer = catalog(self.client, self.session, sql, &owned).await;
-        self.session.cancel.end();
-        answer
-            .unwrap_or_else(|Lost(e)| Err(e))
-            .map_err(|e| e.to_string())
+        let (client, session) = (&mut *self.client, self.session);
+        fused(&mut self.lost, async move {
+            let answer = catalog(client, session, sql, &owned).await;
+            session.cancel.end();
+            answer
+        })
+        .await
     }
 }
 
@@ -1879,6 +1902,37 @@ mod tests {
 
     /// The live lock test can only bound the wait loosely, because the server sometimes gives up
     /// early, so the exact value is pinned here.
+    type Answer = Result<Result<Vec<Vec<Option<String>>>, ExecuteError>, Lost>;
+
+    async fn never_sent() -> Answer {
+        panic!("a statement was sent on a lost client")
+    }
+
+    #[tokio::test]
+    async fn a_lost_client_answers_every_later_catalog_call_without_sending() {
+        let mut lost = false;
+        let ok: Answer = Ok(Ok(vec![vec![Some("1".to_owned())]]));
+        assert_eq!(
+            fused(&mut lost, async { ok }).await,
+            Ok(vec![vec![Some("1".to_owned())]]),
+            "an answer passes through"
+        );
+        let refused: Answer = Ok(Err(ExecuteError::SessionClosed));
+        assert!(
+            fused(&mut lost, async { refused }).await.is_err(),
+            "a statement error"
+        );
+        assert!(!lost, "a statement error leaves the client usable");
+        let broke: Answer = Err(Lost(ExecuteError::SessionClosed));
+        assert!(fused(&mut lost, async { broke }).await.is_err(), "the loss");
+        assert!(lost, "the loss is remembered");
+        assert_eq!(
+            fused(&mut lost, never_sent()).await,
+            Err(LOST.to_owned()),
+            "a later call is answered without sending"
+        );
+    }
+
     #[test]
     fn a_catalog_call_waits_five_seconds_for_a_lock() {
         assert!(CATALOG_SETTINGS.starts_with("SET LOCK_TIMEOUT 5000;"));

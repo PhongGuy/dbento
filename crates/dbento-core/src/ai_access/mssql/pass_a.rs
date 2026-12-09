@@ -467,9 +467,29 @@ async fn fetch_scope(cat: &mut impl MsCatalog, db: &mut ScopeDb) -> Result<(), A
     Ok(())
 }
 
+/// A database's state, re-read after reading it failed.
+const STATE_SQL: &str = "SELECT CAST(state AS nvarchar(3)) FROM sys.databases WHERE name = @P1";
+
+/// STATE_SQL's answer for a database that was dropped (no row) or left ONLINE (a state other
+/// than 0) since the list was read: nobody can reach it now. Anything else keeps it refused.
+fn gone_or_offline(rows: &[Vec<Option<String>>]) -> bool {
+    match rows {
+        [] => true,
+        [row] => matches!(&row[..], [Some(st)] if st != "0" && st.parse::<u8>().is_ok()),
+        _ => false,
+    }
+}
+
+/// Whether a database whose read failed has since gone away; a failed re-read says no.
+async fn vanished(cat: &mut impl MsCatalog, name: &str) -> bool {
+    cat.rows(STATE_SQL, &[name])
+        .await
+        .is_ok_and(|rows| gone_or_offline(&rows))
+}
+
 /// Reads, as the main login, the server's settings and every online database, then A0, A1, A4
 /// and the copies in each database in scope. A database that errors part way is kept with
-/// `opened` false, so A0 refuses it.
+/// `opened` false, so A0 refuses it, unless it was dropped or left ONLINE meanwhile.
 pub(crate) async fn fetch(cat: &mut impl MsCatalog) -> Result<PassAFacts, AiAccessError> {
     const SERVER: &str = "server settings";
     const DATABASES: &str = "database list";
@@ -534,18 +554,20 @@ pub(crate) async fn fetch(cat: &mut impl MsCatalog) -> Result<PassAFacts, AiAcce
             d = q(name)
         );
         // A database the main login cannot read is kept in scope, unread, for A0 to refuse.
-        match one_flag(cat, &guest, &[], "guest access").await {
-            Ok(g) => db.guest = g,
-            Err(_) => {
-                db.opened = false;
-                facts.databases.push(db);
+        let read = match one_flag(cat, &guest, &[], "guest access").await {
+            Ok(g) => {
+                db.guest = g;
+                if !in_scope(&db.name, db.current, db.guest) {
+                    continue;
+                }
+                fetch_scope(cat, &mut db).await
+            }
+            Err(e) => Err(e),
+        };
+        if read.is_err() {
+            if vanished(cat, &db.name).await {
                 continue;
             }
-        }
-        if !in_scope(&db.name, db.current, db.guest) {
-            continue;
-        }
-        if fetch_scope(cat, &mut db).await.is_err() {
             db.opened = false;
         }
         facts.databases.push(db);
@@ -574,12 +596,12 @@ pub(crate) async fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::fetch;
     use super::{
         BoundRow, CopyRow, ExprRow, ExprTarget, PassAFacts, ScopeDb, bound_sql, copied_findings,
         expr_target, expression_finding, expressions_sql, findings, in_scope, needs_pass_a,
         switching_sql,
     };
+    use super::{STATE_SQL, fetch, gone_or_offline};
     use crate::ai_access::mssql::{Copy, ExprPart, MsCatalog, MsFinding as F, Obj, Setting};
     use crate::workspace::{Engine, HiddenColumn};
 
@@ -1014,6 +1036,91 @@ mod tests {
             &facts,
             &["[shop]", "GRANT SELECT ON sys.sql_expression_dependencies"],
         );
+    }
+
+    /// A server where reading one database fails (any statement containing `fail`), and the
+    /// re-read of its state answers `state`: no row when dropped, Err when that fails too.
+    struct Vanishing {
+        fail: &'static str,
+        state: Result<Option<&'static str>, ()>,
+    }
+
+    impl MsCatalog for Vanishing {
+        async fn rows(
+            &mut self,
+            sql: &str,
+            params: &[&str],
+        ) -> Result<Vec<Vec<Option<String>>>, String> {
+            let cells = |v: &[&str]| vec![v.iter().map(|c| Some((*c).to_owned())).collect()];
+            if sql == STATE_SQL {
+                assert_eq!(params, ["gone"], "the re-read names the failed database");
+                return match self.state {
+                    Ok(Some(st)) => Ok(cells(&[st])),
+                    Ok(None) => Ok(vec![]),
+                    Err(()) => Err("the re-read failed".to_owned()),
+                };
+            }
+            if sql.contains(self.fail) {
+                return Err("Database 'gone' cannot be opened (911)".to_owned());
+            }
+            if sql.starts_with("SELECT SUSER_SNAME()") {
+                Ok(cells(&["app", "shop", "1", "0"]))
+            } else if sql.contains("FROM sys.databases") {
+                let mut list = cells(&["gone", "0", "0", "1"]);
+                list.extend(cells(&["shop", "0", "0", "1"]));
+                Ok(list)
+            } else if sql.contains("VIEW DEFINITION") || sql.contains("N''SELECT''") {
+                Ok(cells(&["1"]))
+            } else if sql.contains("COUNT(*)") {
+                // guest reaches `gone`, so a failure in its scope read is reached too.
+                Ok(cells(&[if sql.contains("[gone]") { "1" } else { "0" }]))
+            } else {
+                Ok(vec![])
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_database_that_errors_is_skipped_only_once_it_is_gone_or_offline() {
+        for fail in ["[gone].sys.database_permissions", "[gone].sys.sql_modules"] {
+            for (state, kept) in [
+                (Ok(None), false),
+                (Ok(Some("6")), false),
+                (Ok(Some("0")), true),
+                (Ok(Some("x")), true),
+                (Err(()), true),
+            ] {
+                let facts = fetch(&mut Vanishing { fail, state }).await.unwrap();
+                let gone: Vec<&ScopeDb> = facts
+                    .databases
+                    .iter()
+                    .filter(|d| d.name == "gone")
+                    .collect();
+                match (&gone[..], kept) {
+                    ([d], true) => assert!(!d.opened, "{fail} {state:?}: refused"),
+                    ([], false) => {}
+                    _ => panic!("{fail} {state:?}: {} kept", gone.len()),
+                }
+                assert!(
+                    facts.databases.iter().any(|d| d.name == "shop" && d.opened),
+                    "{fail} {state:?}: the other database is still read"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_reread_skips_only_a_dropped_or_offline_database() {
+        let row = |v: Option<&str>| vec![vec![v.map(str::to_owned)]];
+        assert!(gone_or_offline(&[]), "dropped");
+        assert!(gone_or_offline(&row(Some("6"))), "offline");
+        assert!(gone_or_offline(&row(Some("1"))), "restoring");
+        assert!(!gone_or_offline(&row(Some("0"))), "online");
+        assert!(!gone_or_offline(&row(None)), "NULL state");
+        assert!(!gone_or_offline(&row(Some("abc"))), "unexpected state");
+        let mut two = row(Some("6"));
+        two.extend(row(Some("6")));
+        assert!(!gone_or_offline(&two), "two rows");
     }
 
     #[test]
