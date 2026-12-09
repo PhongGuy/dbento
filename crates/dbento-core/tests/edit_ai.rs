@@ -226,3 +226,25 @@ fn a_mysql_hide_needs_a_login_and_matches_the_column_ignoring_case() {
         format!("{my}[connections.m.ai]\nuser = \"x\"\n")
     );
 }
+
+#[test]
+fn a_sql_server_hide_needs_a_login_and_matches_ignoring_case() {
+    let ms = "dbento = 1\n[connections.m]\nengine = \"mssql\"\nhost = \"h\"\nuser = \"u\"\n";
+    let col = |n: &str| HiddenColumn::parse(n, Engine::Mssql).unwrap();
+    let (_d, w) = ws(ms);
+    assert!(matches!(
+        hide(&w, "m", col("dbo.t.c"), None),
+        Err(EditError::AiLoginNeeded { .. })
+    ));
+    let written = hide(&w, "m", col("dbo.t.c"), Some("x")).unwrap();
+    assert_eq!(
+        written,
+        format!("{ms}[connections.m.ai]\nuser = \"x\"\nhidden = [\"dbo.t.c\"]\n")
+    );
+    let (_d, w) = ws(&written);
+    assert_eq!(hide(&w, "m", col("DBO.T.C"), None).unwrap(), written);
+    assert_eq!(
+        unhide(&w, "m", col("dbo.T.c")).unwrap(),
+        format!("{ms}[connections.m.ai]\nuser = \"x\"\n")
+    );
+}

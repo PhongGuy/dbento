@@ -87,16 +87,12 @@ fn a_hidden_column_reads_as_hidden() {
 
 #[test]
 fn only_supported_tables_in_reach_can_be_hidden() {
-    for body in [
-        "[connections.c]\nengine = \"mssql\"\nhost = \"h\"\nuser = \"u\"\n",
-        "[connections.c]\nengine = \"duckdb\"\npath = \"x.duckdb\"\n",
-    ] {
-        assert_eq!(
-            state(&ws(body), "c", "s", "t", T, "x"),
-            AiColumnState::Refused(AiHideRefusal::Unsupported),
-            "{body}"
-        );
-    }
+    let duck = "[connections.c]\nengine = \"duckdb\"\npath = \"x.duckdb\"\n";
+    assert_eq!(
+        state(&ws(duck), "c", "s", "t", T, "x"),
+        AiColumnState::Refused(AiHideRefusal::Unsupported),
+        "{duck}"
+    );
     let cert = format!("{PG}tls = \"verify\"\ntls_cert = \"c.crt\"\ntls_key = \"c.key\"\n");
     assert_eq!(
         state(&ws(&cert), "pg", "public", "t", T, "x"),
@@ -375,4 +371,71 @@ async fn mysql_guidance_grants_reach_a_login_named_with_a_quote_a_backslash_and_
             .unwrap();
         c.disconnect().await.unwrap();
     }
+}
+
+const MS: &str =
+    "[connections.ms]\nengine = \"mssql\"\nhost = \"db\"\ndatabase = \"shop\"\nuser = \"u\"\n";
+
+#[test]
+fn a_sql_server_column_is_named_like_postgres_and_matched_ignoring_case() {
+    assert_eq!(
+        state(&ws(MS), "ms", "dbo", "users", T, "email"),
+        AiColumnState::Hideable(HiddenColumn::parse("dbo.users.email", Engine::Mssql).unwrap())
+    );
+    let w = ws(&format!(
+        "{MS}[connections.ms.ai]\nuser = \"dbento_ai\"\nhidden = [\"dbo.users.email\"]\n"
+    ));
+    assert_eq!(
+        state(&w, "ms", "DBO", "Users", T, "EMAIL"),
+        AiColumnState::Hidden(HiddenColumn::new(
+            None,
+            Some("DBO".into()),
+            "Users",
+            "EMAIL"
+        ))
+    );
+}
+
+#[test]
+fn sql_server_guidance_revokes_the_table_grants_the_rest_and_denies_the_hidden() {
+    let w = ws(&format!(
+        "{MS}[connections.ms.ai]\nuser = \"dbento ai\"\nhidden = [\"dbo.users.email\"]\n"
+    ));
+    let conn = w.connection("ms").unwrap();
+    let rel = RelationRef::new("dbo", "users");
+    assert_eq!(
+        ai_guidance(&conn, &rel, &cols(&["id", "EMAIL", "x]y"])).unwrap(),
+        "REVOKE SELECT ON OBJECT::[dbo].[users] FROM [dbento ai];\n\
+         GRANT SELECT ON OBJECT::[dbo].[users] ([id], [x]]y]) TO [dbento ai];\n\
+         DENY SELECT ON OBJECT::[dbo].[users] ([EMAIL]) TO [dbento ai];"
+    );
+    assert_eq!(
+        ai_guidance(&conn, &rel, &cols(&["email"])).unwrap(),
+        "REVOKE SELECT ON OBJECT::[dbo].[users] FROM [dbento ai];\n\
+         DENY SELECT ON OBJECT::[dbo].[users] ([email]) TO [dbento ai];\n\
+         GRANT VIEW DEFINITION ON OBJECT::[dbo].[users] TO [dbento ai];"
+    );
+    assert_eq!(
+        ai_guidance(&conn, &RelationRef::new("dbo", "orders"), &cols(&["id"])).unwrap(),
+        "REVOKE SELECT ON OBJECT::[dbo].[orders] FROM [dbento ai];\n\
+         GRANT SELECT ON OBJECT::[dbo].[orders] ([id]) TO [dbento ai];"
+    );
+    let parent = ws(
+        "[connections.ms]\nengine = \"mssql\"\nhost = \"db\"\nuser = \"u\"\ndatabases = [\"shop\"]\n[connections.ms.ai]\nuser = \"dbento_ai\"\nhidden = [\"shop.dbo.users.email\"]\n",
+    );
+    let g = ai_guidance(
+        &parent.connection("ms/shop").unwrap(),
+        &rel,
+        &cols(&["id", "email"]),
+    )
+    .unwrap();
+    assert!(
+        g.starts_with("USE [shop];\n")
+            && g.contains("DENY SELECT ON OBJECT::[dbo].[users] ([email])"),
+        "{g}"
+    );
+    assert_eq!(
+        ai_guidance(&ws(MS).connection("ms").unwrap(), &rel, &cols(&["id"])),
+        None
+    );
 }

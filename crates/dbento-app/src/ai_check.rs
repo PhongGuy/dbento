@@ -112,7 +112,7 @@ pub async fn check_ai_access(spec: &RunnerSpec) -> AiCheck {
 // database of a `parent/db` family hides nothing here.
 fn hidden_count(conn: &ConnectionConfig) -> usize {
     let applies = |h: &&HiddenColumn| match conn.database() {
-        Some(d) => h.applies_to(d),
+        Some(d) => h.applies_on(conn.engine(), d),
         None => h.database().is_none(),
     };
     conn.ai()

@@ -811,7 +811,10 @@ fn hide_from_ai(
     }
     // Only a login the file lacks is written; one already there stays as it is.
     let has_user = ai.and_then(|ai| ai.user()).is_some();
-    if matches!(engine, Engine::Postgres | Engine::Mysql) && !has_user && user.is_none() {
+    if matches!(engine, Engine::Postgres | Engine::Mysql | Engine::Mssql)
+        && !has_user
+        && user.is_none()
+    {
         return Err(EditError::AiLoginNeeded {
             connection: name.into(),
         });
@@ -958,8 +961,20 @@ fn hides_target(
                 && h.table() == target.table()
                 && h.column().eq_ignore_ascii_case(target.column())
         }
-        Engine::Mssql
-        | Engine::Duckdb
+        Engine::Mssql => {
+            let same = |a: Option<&str>, b: Option<&str>| match (a, b) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                (a, b) => a == b,
+            };
+            same(h.schema(), target.schema())
+                && h.table().eq_ignore_ascii_case(target.table())
+                && h.column().eq_ignore_ascii_case(target.column())
+                && match target.database().or(own_db) {
+                    Some(d) => h.applies_on(engine, d),
+                    None => h.database().is_none(),
+                }
+        }
+        Engine::Duckdb
         | Engine::Mongodb
         | Engine::Surrealdb
         | Engine::Redis

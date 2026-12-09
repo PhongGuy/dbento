@@ -251,3 +251,41 @@ fn a_mysql_hide_asks_for_the_ai_login_then_shows_the_grants(cx: &mut TestAppCont
         "{toml}"
     );
 }
+
+#[gpui_kit::test]
+fn a_sql_server_hide_asks_for_the_ai_user_then_shows_the_grants(cx: &mut TestAppContext) {
+    let s = started(
+        cx,
+        "dbento = 1\n[connections.ms]\nengine = \"mssql\"\nhost = \"127.0.0.1\"\nport = 9\ndatabase = \"shop\"\nuser = \"x\"\n",
+    );
+    let shell = s.shell.clone();
+    let rel = RelationRef::new("dbo", "users");
+    let col = HiddenColumn::parse("dbo.users.email", Engine::Mssql).unwrap();
+    let columns = vec!["id".to_owned(), "email".to_owned()];
+    cx.update_window(s.win, |_, w, cx| {
+        shell.update(cx, |sh, cx| {
+            sh.hide_from_ai("ms", &rel, col, columns, w, cx)
+        })
+    })
+    .unwrap();
+    wait_real(cx, "the login prompt", |cx| present(cx, s.win, "save-name"));
+    cx.update_window(s.win, |_, w, cx| w.input("dbento_ai", cx))
+        .unwrap();
+    click_id(cx, s.win, "save-ok");
+    wait_real(cx, "the grants", |cx| {
+        present(cx, s.win, "ai-guidance-copy")
+    });
+    assert_eq!(
+        label_of(cx, s.win, "confirm-sql").as_deref(),
+        Some(
+            "REVOKE SELECT ON OBJECT::[dbo].[users] FROM [dbento_ai];\nGRANT SELECT ON OBJECT::[dbo].[users] ([id]) TO [dbento_ai];\nDENY SELECT ON OBJECT::[dbo].[users] ([email]) TO [dbento_ai];"
+        )
+    );
+    let toml = std::fs::read_to_string(s.dir.path().join("dbento.toml")).unwrap();
+    assert!(
+        toml.contains(
+            "[connections.ms.ai]\nuser = \"dbento_ai\"\nhidden = [\"dbo.users.email\"]\n"
+        ),
+        "{toml}"
+    );
+}

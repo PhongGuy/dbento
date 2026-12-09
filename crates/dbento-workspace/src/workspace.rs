@@ -2556,7 +2556,7 @@ impl ConnectionConfig {
             && !raw.hidden.is_empty()
         {
             return Err(invalid(
-                "`ai.hidden` needs `ai.user`, the login MCP sessions use".to_owned(),
+                "`ai.hidden` needs `ai.user`, the account MCP sessions run as".to_owned(),
             ));
         }
         // The same certificate would be presented for the AI login and map to the main user.

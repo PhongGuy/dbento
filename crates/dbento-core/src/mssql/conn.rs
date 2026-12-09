@@ -943,7 +943,11 @@ async fn serve_script(
                     continue;
                 };
                 if session.rules.read_only
-                    && let Some(refused) = refusal(&send.class, session.refuses_writes.get())
+                    && let Some(refused) = refusal(
+                        &send.class,
+                        session.refuses_writes.get(),
+                        session.rules.ai.is_some(),
+                    )
                 {
                     let _ = reply.send(Err(refused));
                     queue = Default::default();
@@ -988,7 +992,9 @@ async fn serve_script(
 
 /// Why a read-only session will not send a batch: always for transaction control, and for a
 /// write unless the database itself would refuse it. `Unknown` is never refused on its own.
-fn refusal(class: &Classification, reader: bool) -> Option<ExecuteError> {
+/// `ai` names the fix for an AI session, whose writes the database refuses once `ai.user`
+/// holds no write rights.
+fn refusal(class: &Classification, reader: bool, ai: bool) -> Option<ExecuteError> {
     if class.transaction_control {
         return Some(ExecuteError::TransactionControl {
             reason: "transaction control is not available in a read-only SQL Server session; \
@@ -996,10 +1002,15 @@ fn refusal(class: &Classification, reader: bool) -> Option<ExecuteError> {
                 .to_owned(),
         });
     }
+    let message = if ai {
+        "SQL Server cannot refuse this write while ai.user can write, so Dbento refused the \
+         batch unsent; take ai.user's write rights away to let the database refuse writes"
+    } else {
+        "SQL Server cannot refuse this write without read_only_user, so Dbento refused the \
+         batch unsent; set read_only_user to let the database refuse writes"
+    };
     (class.writes == Writes::Yes && !reader).then(|| ExecuteError::ReadOnlyViolation {
-        message: "SQL Server cannot refuse this write without read_only_user, so Dbento refused \
-                  the batch unsent; set read_only_user to let the database refuse writes"
-            .to_owned(),
+        message: message.to_owned(),
     })
 }
 
@@ -1930,6 +1941,33 @@ mod tests {
             fused(&mut lost, never_sent()).await,
             Err(LOST.to_owned()),
             "a later call is answered without sending"
+        );
+    }
+
+    #[test]
+    fn a_refused_write_names_the_fix_for_the_session_kind() {
+        let write = Classification {
+            writes: Writes::Yes,
+            unguarded: Vec::new(),
+            transaction_control: false,
+            categories: Vec::new(),
+        };
+        let message = |ai| match refusal(&write, false, ai) {
+            Some(ExecuteError::ReadOnlyViolation { message }) => message,
+            other => panic!("not a read-only refusal: {other:?}"),
+        };
+        assert!(
+            message(false).contains("set read_only_user"),
+            "a plain session"
+        );
+        assert!(
+            message(true).contains("take ai.user's write rights away")
+                && !message(true).contains("read_only_user"),
+            "an AI session"
+        );
+        assert!(
+            refusal(&write, true, true).is_none(),
+            "the database refuses it"
         );
     }
 

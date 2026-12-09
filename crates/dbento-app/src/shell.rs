@@ -5042,8 +5042,8 @@ impl Shell {
     }
 
     /// Hides `column` of `rel` from the AI on connection `connection`: the edit goes to the
-    /// declared entry that owns the connection's `ai` table. A Postgres or MySQL entry without
-    /// `ai.user` first asks for the AI login. After the write, a note shows the grants to run, if
+    /// declared entry that owns the connection's `ai` table. A Postgres, MySQL or SQL Server
+    /// entry without `ai.user` first asks for the AI login (the AI user on SQL Server). After the write, a note shows the grants to run, if
     /// any.
     pub fn hide_from_ai(
         &mut self,
@@ -5070,15 +5070,19 @@ impl Shell {
             user,
         };
         let has_login = conn.ai().and_then(|ai| ai.user()).is_some();
-        if !matches!(conn.engine(), Engine::Postgres | Engine::Mysql) || has_login {
+        let engine = conn.engine();
+        if !matches!(engine, Engine::Postgres | Engine::Mysql | Engine::Mssql) || has_login {
             return self.finish_ai_edit(hide(None), connection, rel, &columns, window, cx);
         }
+        // SQL Server's AI identity is a database user the main login impersonates, not a login.
+        let mssql = engine == Engine::Mssql;
+        let what = if mssql { "AI user" } else { "AI login" };
         // The login is checked as the edit it becomes, so the dialog refuses what would not plan.
         let check = {
             let (ws, hide) = (Arc::clone(&ws), hide.clone());
             move |login: &str| {
                 if login.is_empty() {
-                    return Some("Name the AI login.".into());
+                    return Some(format!("Name the {what}.").into());
                 }
                 plan_edit(&ws, &hide(Some(login.to_owned())))
                     .err()
@@ -5086,11 +5090,18 @@ impl Shell {
             }
         };
         let spec = TextAsk {
-            title: "AI login".into(),
-            hint: format!(
-                "The database login MCP sessions on {} log in as",
-                conn.secret_owner()
-            )
+            title: what.into(),
+            hint: if mssql {
+                format!(
+                    "The database user MCP sessions on {} impersonate",
+                    conn.secret_owner()
+                )
+            } else {
+                format!(
+                    "The database login MCP sessions on {} log in as",
+                    conn.secret_owner()
+                )
+            }
             .into(),
             ok: "Hide".into(),
             initial: String::new(),
@@ -8798,8 +8809,9 @@ fn start_hop(tab: &Entity<QueryTab>, cx: &App) -> Option<Hop> {
     Some(Hop::new(browse.target().relation().clone(), filter).with_row(row))
 }
 
-// The note after a hide or unhide on `connection`: on Postgres or MySQL the grants `sql` with
-// Copy SQL and Check now, on SQLite a hide's plain note. None when there is nothing to say.
+// The note after a hide or unhide on `connection`: on Postgres, MySQL or SQL Server the grants
+// `sql` with Copy SQL and Check now, on SQLite a hide's plain note. None when there is nothing
+// to say.
 fn ai_guidance_ask(
     engine: Engine,
     connection: &str,
@@ -8837,6 +8849,24 @@ fn ai_guidance_ask(
             } else {
                 format!(
                     "Run this SQL as {runner} so the AI login on `{connection}` can read the column again."
+                )
+            };
+            let choices = vec![
+                choice("ai-guidance-close", "Close"),
+                choice("ai-guidance-copy", "Copy SQL"),
+                choice("ai-guidance-check", "Check now"),
+            ];
+            (detail, Some(sql.into()), choices)
+        }
+        (Engine::Mssql, Some(sql)) => {
+            let runner = "the table's owner or a db_owner";
+            let detail = if hidden {
+                format!(
+                    "MCP sessions on `{connection}` refuse the connection until the AI user cannot read the column. Run this SQL as {runner}."
+                )
+            } else {
+                format!(
+                    "Run this SQL as {runner} so the AI user on `{connection}` can read the column again."
                 )
             };
             let choices = vec![
@@ -8890,6 +8920,27 @@ mod tests {
                 "Run this SQL as the table's owner so the AI login on `my` can read the column again."
             ),
             "the Postgres unhide note"
+        );
+    }
+
+    #[test]
+    fn a_sql_server_note_names_the_ai_user_and_who_runs_the_sql() {
+        let detail = |hidden| {
+            ai_guidance_ask(Engine::Mssql, "ms", hidden, Some("GRANT".to_owned()))
+                .and_then(|ask| ask.detail)
+                .map(|d| d.to_string())
+        };
+        assert_eq!(
+            detail(true).as_deref(),
+            Some(
+                "MCP sessions on `ms` refuse the connection until the AI user cannot read the column. Run this SQL as the table's owner or a db_owner."
+            )
+        );
+        assert_eq!(
+            detail(false).as_deref(),
+            Some(
+                "Run this SQL as the table's owner or a db_owner so the AI user on `ms` can read the column again."
+            )
         );
     }
 
