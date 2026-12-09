@@ -175,6 +175,7 @@ mod rowedit_pg_torture;
 mod rowedit_reread;
 mod rowedit_sqlite;
 mod rowedit_target;
+mod run_cases_stack;
 mod s3_browse;
 mod s3_crate;
 mod s3_engine;

@@ -321,10 +321,15 @@ fn named_database(message: &str) -> Option<String> {
     Some(rest[..rest.find(']')?].to_owned())
 }
 
-/// Runs `case`, true when it finished without a panic; the panic's own message is printed by
-/// the hook as usual.
-pub async fn passes(case: impl Future<Output = ()>) -> bool {
-    AssertUnwindSafe(case).catch_unwind().await.is_ok()
+/// Runs the case `start` makes, true when it finished without a panic; the panic's own message
+/// is printed by the hook as usual.
+pub async fn passes<F: Future<Output = ()>>(start: impl FnOnce() -> F) -> bool {
+    // The case's future is made in this frame and moved to the heap, so the caller running many
+    // cases holds only a closure and a pointer per case, never every case's state inline.
+    AssertUnwindSafe(Box::pin(start()))
+        .catch_unwind()
+        .await
+        .is_ok()
 }
 
 /// Runs each named case on `$server` in turn, every one even after a failure, then fails
@@ -337,7 +342,7 @@ macro_rules! run_cases {
     ($server:expr; $($case:ident),+ $(,)?) => {{
         let mut failed: Vec<&str> = Vec::new();
         $(
-            if !crate::support::ai_ms::passes($case($server)).await {
+            if !crate::support::ai_ms::passes(|| $case($server)).await {
                 failed.push(stringify!($case));
             }
         )+
