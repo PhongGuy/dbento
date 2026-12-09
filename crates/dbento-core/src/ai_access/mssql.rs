@@ -6,7 +6,6 @@ use crate::introspect::{quote_ident, quote_literal};
 use crate::mssql::MssqlDriver;
 use crate::workspace::{AiConfig, Engine, HiddenColumn};
 
-#[expect(dead_code, reason = "the connection thread runs pass A")]
 pub(crate) mod pass_a;
 mod pass_b;
 mod reach;

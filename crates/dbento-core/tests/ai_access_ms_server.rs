@@ -1,6 +1,9 @@
 //! Everything that changes server- or database-wide security state, in one function on one
 //! throwaway server, so no concurrent check on the shared server sees it. Steps run in order.
+use dbento_core::AiAccessError;
+
 use crate::support::ai_ms::AiMs;
+use crate::support::ai_ms::EMAIL;
 
 #[tokio::test]
 async fn server_wide_cases_on_a_throwaway_server() {
@@ -10,6 +13,9 @@ async fn server_wide_cases_on_a_throwaway_server() {
     a_master_view_does_not_chain_into_the_user_database(&fx).await;
     a_guest_database_is_reachable_after_the_switch(&fx).await;
     a_viewer_login_sees_signatures_and_execute_as(&fx).await;
+    a_restricted_main_login_needs_view_any_definition(&fx).await;
+    each_setting_fails_the_check(&fx).await;
+    a_switching_module_behind_a_chain_fails_the_check(&fx).await;
 }
 
 // A1, A2 and A4 on a clean image: nothing in master, msdb or tempdb outside Microsoft's own
@@ -182,4 +188,139 @@ async fn a_viewer_login_sees_signatures_and_execute_as(fx: &AiMs) {
         fx.exec(sql).await;
     }
     fx.master("DROP LOGIN dbento_peek").await;
+}
+
+// A0: a main login needs IMPERSONATE on ai.user, VIEW ANY DEFINITION, a way into every online
+// database, and SELECT on the expression dependencies in each database in scope.
+async fn a_restricted_main_login_needs_view_any_definition(fx: &AiMs) {
+    const PW: &str = "DbentoMain2022!";
+    let in_db = |d: &str, sql: &str| format!("EXEC [{d}].sys.sp_executesql N'{sql}'");
+    let failed = async |want: &str| match fx.check_as("dbento_main", PW, EMAIL).await {
+        Err(AiAccessError::CheckFailed { message }) => {
+            assert!(message.contains(want), "{want}: {message}")
+        }
+        other => panic!("{want}: {other:?}"),
+    };
+    fx.master(&format!("CREATE LOGIN dbento_main WITH PASSWORD = N'{PW}'"))
+        .await;
+    fx.exec("CREATE USER dbento_main FOR LOGIN dbento_main")
+        .await;
+    fx.exec("GRANT IMPERSONATE ON USER::dbento_ai TO dbento_main")
+        .await;
+    for d in ["master", "msdb", "tempdb", "model"] {
+        fx.exec(&in_db(d, "CREATE USER dbento_main FOR LOGIN dbento_main"))
+            .await;
+    }
+    failed("GRANT VIEW ANY DEFINITION TO [dbento_main]").await;
+    fx.master("GRANT VIEW ANY DEFINITION TO dbento_main").await;
+    failed("sys.sql_expression_dependencies").await;
+    let grant = "GRANT SELECT ON sys.sql_expression_dependencies TO dbento_main";
+    for d in ["master", "msdb", "tempdb"] {
+        fx.exec(&in_db(d, grant)).await;
+    }
+    fx.exec(grant).await;
+    fx.check_as("dbento_main", PW, EMAIL)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    // Fail closed: a new database copies model's users, so drop the copy to lock the login out.
+    fx.exec("CREATE DATABASE dbento_closed").await;
+    fx.exec(&in_db("dbento_closed", "DROP USER dbento_main"))
+        .await;
+    failed("cannot open database [dbento_closed]").await;
+    fx.exec("DROP DATABASE dbento_closed").await;
+    for d in ["master", "msdb", "tempdb", "model"] {
+        fx.exec(&in_db(d, "DROP USER dbento_main")).await;
+    }
+    fx.exec("DROP USER dbento_main").await;
+    fx.master("DROP LOGIN dbento_main").await;
+}
+
+// A2 and A3, and A1 in tempdb: each setting fails the check, and turning it off passes again.
+async fn each_setting_fails_the_check(fx: &AiMs) {
+    let db = format!("[{}]", fx.db.database());
+    for (on, off, database, setting) in [
+        (
+            "ALTER DATABASE CURRENT SET DB_CHAINING ON",
+            "ALTER DATABASE CURRENT SET DB_CHAINING OFF",
+            db.as_str(),
+            "DB_CHAINING",
+        ),
+        (
+            "ALTER DATABASE CURRENT SET TRUSTWORTHY ON",
+            "ALTER DATABASE CURRENT SET TRUSTWORTHY OFF",
+            db.as_str(),
+            "TRUSTWORTHY",
+        ),
+        (
+            "EXEC sp_configure 'cross db ownership chaining', 1; RECONFIGURE",
+            "EXEC sp_configure 'cross db ownership chaining', 0; RECONFIGURE",
+            "the server",
+            "cross db ownership chaining",
+        ),
+        (
+            "CREATE DATABASE dbento_open; EXEC dbento_open.sys.sp_executesql N'GRANT CONNECT TO guest'",
+            "DROP DATABASE dbento_open",
+            "[dbento_open]",
+            "guest access",
+        ),
+    ] {
+        fx.exec(on).await;
+        match fx.check(EMAIL).await {
+            Err(AiAccessError::DatabaseSetting {
+                database: d,
+                setting: s,
+                ..
+            }) => assert_eq!((d.as_str(), s.as_str()), (database, setting), "{on}"),
+            other => panic!("{on}: {other:?}"),
+        }
+        fx.exec(off).await;
+    }
+    fx.check(EMAIL).await.unwrap_or_else(|e| panic!("{e}"));
+    fx.exec("EXEC tempdb.sys.sp_executesql N'CREATE PROCEDURE dbo.dbento_p WITH EXECUTE AS OWNER AS SELECT 1'").await;
+    match fx.check(EMAIL).await {
+        Err(AiAccessError::Routine { routine, .. }) => {
+            assert_eq!(routine, "[tempdb].[dbo].[dbento_p]", "a tempdb module")
+        }
+        other => panic!("{other:?}"),
+    }
+    fx.exec("EXEC tempdb.sys.sp_executesql N'DROP PROCEDURE dbo.dbento_p'")
+        .await;
+}
+
+// A1: v1 and f2 share an owner other than the table's, so rule 4 cannot see the chain; f2 runs
+// as its owner, so the AI reads the column through v1 until the check refuses it.
+async fn a_switching_module_behind_a_chain_fails_the_check(fx: &AiMs) {
+    for sql in [
+        "CREATE USER x WITHOUT LOGIN",
+        "CREATE SCHEMA xs AUTHORIZATION x",
+        "GRANT SELECT ON dbo.t TO x",
+        "CREATE FUNCTION xs.f2() RETURNS nvarchar(50) WITH EXECUTE AS OWNER AS BEGIN RETURN (SELECT TOP 1 email FROM dbo.t) END",
+        "CREATE VIEW xs.v1 AS SELECT xs.f2() AS e",
+        "GRANT SELECT ON xs.v1 TO dbento_ai",
+    ] {
+        fx.exec(sql).await;
+    }
+    assert_eq!(
+        fx.as_ai("SELECT e FROM xs.v1").await,
+        Ok(vec![vec![Some("alice@x.com".to_owned())]]),
+        "the AI reads the column through v1"
+    );
+    let f2 = format!("[{}].[xs].[f2]", fx.db.database());
+    assert!(
+        matches!(fx.check(EMAIL).await, Err(AiAccessError::Routine { routine, .. }) if routine == f2),
+        "the check does not name {f2}"
+    );
+    fx.exec("ALTER FUNCTION xs.f2() RETURNS nvarchar(50) AS BEGIN RETURN (SELECT TOP 1 email FROM dbo.t) END").await;
+    fx.check(EMAIL).await.unwrap_or_else(|e| panic!("{e}"));
+    for sql in [
+        "CREATE MASTER KEY ENCRYPTION BY PASSWORD = N'DbentoKey2022!'",
+        "CREATE CERTIFICATE dbento_f2 WITH SUBJECT = N'f2'",
+        "ADD SIGNATURE TO xs.f2 BY CERTIFICATE dbento_f2",
+    ] {
+        fx.exec(sql).await;
+    }
+    assert!(
+        matches!(fx.check(EMAIL).await, Err(AiAccessError::Routine { routine, .. }) if routine == f2),
+        "the check does not name {f2}"
+    );
 }

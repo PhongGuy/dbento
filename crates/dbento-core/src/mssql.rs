@@ -287,13 +287,12 @@ impl Driver for MssqlDriver {
         let dial = dial_target(conn.host(), conn.port());
         let host = conn.host().unwrap_or_default().to_owned();
         // Every AI session runs as `ai.user`, which then stands in for any read_only_user.
-        let ai = conn
-            .ai()
-            .and_then(|a| a.user())
-            .filter(|_| params.ai)
-            .map(|user| conn::AiSwitch {
+        let ai = conn.ai().filter(|_| params.ai).and_then(|a| {
+            a.user().map(|user| conn::AiSwitch {
                 user: user.to_owned(),
-            });
+                hidden: a.hidden().to_vec(),
+            })
+        });
         let reader = conn
             .read_only_user()
             .filter(|_| params.read_only && ai.is_none())

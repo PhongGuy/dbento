@@ -120,3 +120,43 @@ async fn a_column_only_update_on_a_same_owner_table_with_a_trigger_fails() {
         matches!(fx.check(EMAIL).await, Err(AiAccessError::Routine { routine, .. }) if routine == "the triggers on [dbo].[w]")
     );
 }
+
+// A4: a module in any table's expression, or a bound old-style default, runs in that table's
+// owner chain, so it fails the check whether or not the AI can use the module.
+#[tokio::test]
+async fn a_module_in_a_table_expression_or_a_bound_default_fails() {
+    dbento_testkit::skip_without_mssql!();
+    let fx = AiMs::new().await;
+    let db = fx.db.database().to_owned();
+    fx.exec("CREATE FUNCTION dbo.f_email(@id int) RETURNS nvarchar(50) AS BEGIN RETURN (SELECT email FROM dbo.t WHERE id = @id) END").await;
+    let routine = async |sql: &str, drop: &str, want: String| {
+        fx.exec(sql).await;
+        match fx.check(EMAIL).await {
+            Err(AiAccessError::Routine { routine, .. }) => assert_eq!(routine, want, "{sql}"),
+            other => panic!("{sql}: {other:?}"),
+        }
+        fx.exec(drop).await;
+    };
+    routine(
+        "CREATE TABLE dbo.u (id int, e AS dbo.f_email(id))",
+        "DROP TABLE dbo.u",
+        format!("[dbo].[f_email] in computed column [e] of [{db}].[dbo].[u]"),
+    )
+    .await;
+    routine(
+        "CREATE TABLE dbo.u (id int, e nvarchar(50) CONSTRAINT df_e DEFAULT dbo.f_email(1))",
+        "DROP TABLE dbo.u",
+        format!("[dbo].[f_email] in DEFAULT constraint [df_e] of [{db}].[dbo].[u]"),
+    )
+    .await;
+    fx.check(EMAIL).await.unwrap_or_else(|e| panic!("{e}"));
+    fx.exec("CREATE DEFAULT dbo.d_old AS 1").await;
+    fx.exec("CREATE TABLE dbo.w3 (v int)").await;
+    routine(
+        "EXEC sp_bindefault N'dbo.d_old', N'dbo.w3.v'",
+        "EXEC sp_unbindefault N'dbo.w3.v'",
+        format!("default [dbo].[d_old] bound to [{db}].[dbo].[w3].[v]"),
+    )
+    .await;
+    fx.check(EMAIL).await.unwrap_or_else(|e| panic!("{e}"));
+}

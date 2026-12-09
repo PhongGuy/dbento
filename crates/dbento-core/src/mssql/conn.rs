@@ -24,6 +24,7 @@ use super::{
     ATTENTION_BOUND, CONNECT_TIMEOUT, MssqlCancel, Stop, StreamError, connect_error,
     database_error, product_version, stream_error,
 };
+use crate::ai_access::mssql::{MsCatalog, pass_a};
 use crate::classify::mssql::{mssql_changes_settings, mssql_classification, mssql_single_query};
 use crate::introspect::{quote_ident, quote_literal};
 use crate::ranges::mssql_ranges;
@@ -34,7 +35,7 @@ use crate::session::{
 use crate::ssh::Dialer;
 use crate::ssh::stream::{DbStream, DialError, dial};
 use crate::value::{BatchBuilder, ColumnInfo, ResultBatch};
-use crate::workspace::Engine;
+use crate::workspace::{Engine, HiddenColumn};
 
 type MsClient = Client<Compat<DbStream>>;
 
@@ -114,9 +115,11 @@ pub(crate) struct Rules {
     pub(crate) ai: Option<AiSwitch>,
 }
 
-/// The database user an AI session switches to for good, its connection's `ai.user`.
+/// The database user an AI session switches to for good, its connection's `ai.user`, and the
+/// connection's `ai.hidden`; pass A runs as the main login first when `hidden` is non-empty.
 pub(crate) struct AiSwitch {
     pub(crate) user: String,
+    pub(crate) hidden: Vec<HiddenColumn>,
 }
 
 /// Starts the session's thread on a current-thread runtime of its own and waits for its
@@ -167,21 +170,31 @@ pub(crate) async fn start(
                             rules,
                             database,
                         };
-                        // An AI session leaves the main login for `ai.user` before it answers,
-                        // so no AI statement ever runs as the login.
+                        // An AI session passes pass A as the main login, then leaves it for
+                        // `ai.user` before it answers, so no AI statement ever runs as the login
+                        // and nothing runs between the check and the switch.
                         let switched = match &session.rules.ai {
                             None => Ok(()),
                             Some(ai) => {
-                                let switch = become_ai(&mut client, &target, &ai.user);
-                                tokio::time::timeout(CONNECT_TIMEOUT, switch)
-                                    .await
-                                    .unwrap_or_else(|_| Err(unanswered(&target)))
-                                    .map(|cannot| {
-                                        let read_only = session.rules.read_only;
-                                        session
-                                            .refuses_writes
-                                            .set(database_refuses(read_only, cannot));
-                                    })
+                                let mut cat = ThreadCatalog {
+                                    client: &mut client,
+                                    session: &session,
+                                };
+                                match pass_a::run(&mut cat, &ai.hidden, &ai.user).await {
+                                    Err(error) => Err(ConnectError::AiAccess { error }),
+                                    Ok(()) => {
+                                        let switch = become_ai(&mut client, &target, &ai.user);
+                                        tokio::time::timeout(CONNECT_TIMEOUT, switch)
+                                            .await
+                                            .unwrap_or_else(|_| Err(unanswered(&target)))
+                                            .map(|cannot| {
+                                                let read_only = session.rules.read_only;
+                                                session
+                                                    .refuses_writes
+                                                    .set(database_refuses(read_only, cannot));
+                                            })
+                                    }
+                                }
                             }
                         };
                         let answer = switched
@@ -401,6 +414,29 @@ struct Thread {
     /// The database refuses this read-only session's writes: a reader, or an `ai.user` that
     /// cannot write.
     refuses_writes: Cell<bool>,
+}
+
+/// Pass A's catalog on the thread's client before the switch: each statement goes through
+/// `catalog`, so `CATALOG_SETTINGS` and `CATALOG_BOUND` apply, and any stop, a lost client
+/// included, is the error's text, which fails the check closed.
+struct ThreadCatalog<'a> {
+    client: &'a mut MsClient,
+    session: &'a Thread,
+}
+
+impl MsCatalog for ThreadCatalog<'_> {
+    async fn rows(
+        &mut self,
+        sql: &str,
+        params: &[&str],
+    ) -> Result<Vec<Vec<Option<String>>>, String> {
+        let owned: Vec<String> = params.iter().map(|p| (*p).to_owned()).collect();
+        let answer = catalog(self.client, self.session, sql, &owned).await;
+        self.session.cancel.end();
+        answer
+            .unwrap_or_else(|Lost(e)| Err(e))
+            .map_err(|e| e.to_string())
+    }
 }
 
 /// Serves requests until the session drops its sender. Once the client is gone, by `Close`
