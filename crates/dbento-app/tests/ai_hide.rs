@@ -278,7 +278,7 @@ fn a_sql_server_hide_asks_for_the_ai_user_then_shows_the_grants(cx: &mut TestApp
     assert_eq!(
         label_of(cx, s.win, "confirm-sql").as_deref(),
         Some(
-            "REVOKE SELECT ON OBJECT::[dbo].[users] FROM [dbento_ai];\nGRANT SELECT ON OBJECT::[dbo].[users] ([id]) TO [dbento_ai];\nDENY SELECT ON OBJECT::[dbo].[users] ([email]) TO [dbento_ai];"
+            "REVOKE SELECT ON OBJECT::[dbo].[users] FROM [dbento_ai];\nGRANT SELECT ON OBJECT::[dbo].[users] ([id]) TO [dbento_ai];\nDENY SELECT ON OBJECT::[dbo].[users] ([email]) TO [dbento_ai];\n-- a later table-wide GRANT SELECT undoes this DENY, so run the DENY again after one"
         )
     );
     let toml = std::fs::read_to_string(s.dir.path().join("dbento.toml")).unwrap();

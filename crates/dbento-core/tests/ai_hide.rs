@@ -407,12 +407,14 @@ fn sql_server_guidance_revokes_the_table_grants_the_rest_and_denies_the_hidden()
         ai_guidance(&conn, &rel, &cols(&["id", "EMAIL", "x]y"])).unwrap(),
         "REVOKE SELECT ON OBJECT::[dbo].[users] FROM [dbento ai];\n\
          GRANT SELECT ON OBJECT::[dbo].[users] ([id], [x]]y]) TO [dbento ai];\n\
-         DENY SELECT ON OBJECT::[dbo].[users] ([EMAIL]) TO [dbento ai];"
+         DENY SELECT ON OBJECT::[dbo].[users] ([EMAIL]) TO [dbento ai];\n\
+         -- a later table-wide GRANT SELECT undoes this DENY, so run the DENY again after one"
     );
     assert_eq!(
         ai_guidance(&conn, &rel, &cols(&["email"])).unwrap(),
         "REVOKE SELECT ON OBJECT::[dbo].[users] FROM [dbento ai];\n\
          DENY SELECT ON OBJECT::[dbo].[users] ([email]) TO [dbento ai];\n\
+         -- a later table-wide GRANT SELECT undoes this DENY, so run the DENY again after one\n\
          GRANT VIEW DEFINITION ON OBJECT::[dbo].[users] TO [dbento ai];"
     );
     assert_eq!(

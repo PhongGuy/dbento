@@ -22,11 +22,13 @@ async fn the_probe_and_has_perms_agree_on_table_and_column_denies() {
     dbento_testkit::skip_without_mssql!();
     let fx = AiMs::new().await;
     assert_eq!(probed(&fx).await, row("230", "0"), "column DENY");
+    // A table-wide GRANT made after the column DENY undoes it: the column reads again, and the
+    // probe and HAS_PERMS_BY_NAME still agree.
     fx.exec("GRANT SELECT ON dbo.t TO dbento_ai").await;
     assert_eq!(
         probed(&fx).await,
-        row("230", "0"),
-        "column DENY under a table GRANT"
+        row("0", "1"),
+        "column DENY then a table GRANT"
     );
     let fx = AiMs::new().await;
     fx.exec("REVOKE SELECT ON dbo.t (email) FROM dbento_ai")
@@ -40,9 +42,9 @@ async fn the_probe_and_has_perms_agree_on_table_and_column_denies() {
     );
 }
 
-// Rule 4: a synonym's base table is checked as the caller, so it does not read a denied column.
+// Rule 4: a synonym chains to its base table like a view, so it reads a column denied to the AI.
 #[tokio::test]
-async fn a_synonym_does_not_read_a_denied_column() {
+async fn a_synonym_reads_a_denied_column() {
     dbento_testkit::skip_without_mssql!();
     let fx = AiMs::new().await;
     fx.exec("CREATE SYNONYM dbo.s FOR dbo.t").await;
@@ -51,8 +53,14 @@ async fn a_synonym_does_not_read_a_denied_column() {
         fx.as_ai("SELECT name FROM dbo.s").await,
         Ok(vec![vec![Some("n1".to_owned())]])
     );
-    let e = fx.as_ai("SELECT email FROM dbo.s").await.unwrap_err();
-    assert!(matches!(e, 229 | 230), "{e}");
+    assert_eq!(
+        fx.as_ai("SELECT email FROM dbo.s").await,
+        Ok(vec![vec![Some("alice@x.com".to_owned())]])
+    );
+    assert!(
+        fx.as_ai("SELECT email FROM dbo.t").await.is_err(),
+        "the table itself still refuses the column"
+    );
 }
 
 // The threat model: once NO REVERT has switched, nothing a batch sends gives the login back.

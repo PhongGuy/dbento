@@ -19,8 +19,8 @@ pub(super) fn guidance(
     let list = |cols: &[&String]| cols.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ");
 
     // A table-wide SELECT would outlast column grants, so it is revoked first; the DENY comes
-    // last because a later table-wide REVOKE would remove it. With every column hidden the check
-    // still needs the AI to see the table, hence VIEW DEFINITION.
+    // last because a later table-wide GRANT or REVOKE undoes it. With every column hidden the
+    // check still needs the AI to see the table, hence VIEW DEFINITION.
     let mut lines = Vec::new();
     if let (Some(_), Some(db)) = (conn.parent(), conn.database()) {
         lines.push(format!("USE {};", q(db)));
@@ -37,6 +37,10 @@ pub(super) fn guidance(
             "DENY SELECT ON {table} ({}) TO {user};",
             list(&hidden)
         ));
+        lines.push(
+            "-- a later table-wide GRANT SELECT undoes this DENY, so run the DENY again after one"
+                .to_owned(),
+        );
     }
     if visible.is_empty() && !hidden.is_empty() {
         lines.push(format!("GRANT VIEW DEFINITION ON {table} TO {user};"));

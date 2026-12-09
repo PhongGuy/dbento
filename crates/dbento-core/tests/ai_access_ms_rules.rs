@@ -121,6 +121,38 @@ async fn a_column_only_update_on_a_same_owner_table_with_a_trigger_fails() {
     );
 }
 
+// A synonym chains to its base table, so any synonym the AI can use fails the check.
+#[tokio::test]
+async fn a_synonym_over_the_table_fails() {
+    dbento_testkit::skip_without_mssql!();
+    let fx = AiMs::new().await;
+    fx.exec("CREATE SYNONYM dbo.s FOR dbo.t").await;
+    fx.check(EMAIL).await.unwrap_or_else(|e| panic!("{e}"));
+    fx.exec("GRANT SELECT ON dbo.s TO dbento_ai").await;
+    match fx.check(EMAIL).await {
+        Err(AiAccessError::View { view, .. }) => assert_eq!(view, "[dbo].[s]", "the synonym"),
+        other => panic!("{other:?}"),
+    }
+}
+
+// A table-wide GRANT made after the column DENY undoes it, so the check refuses until the DENY
+// is run again.
+#[tokio::test]
+async fn a_table_grant_after_the_column_deny_fails_until_the_deny_is_rerun() {
+    dbento_testkit::skip_without_mssql!();
+    let fx = AiMs::new().await;
+    fx.exec("GRANT SELECT ON dbo.t TO dbento_ai").await;
+    assert!(
+        matches!(
+            fx.check(EMAIL).await,
+            Err(AiAccessError::ColumnPrivilege { .. })
+        ),
+        "a column DENY then a table GRANT"
+    );
+    fx.exec("DENY SELECT ON dbo.t (email) TO dbento_ai").await;
+    fx.check(EMAIL).await.unwrap_or_else(|e| panic!("{e}"));
+}
+
 // A4: a module in any table's expression, or a bound old-style default, runs in that table's
 // owner chain, so it fails the check whether or not the AI can use the module.
 #[tokio::test]

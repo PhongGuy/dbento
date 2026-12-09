@@ -8862,7 +8862,7 @@ fn ai_guidance_ask(
             let runner = "the table's owner or a db_owner";
             let detail = if hidden {
                 format!(
-                    "MCP sessions on `{connection}` refuse the connection until the AI user cannot read the column. Run this SQL as {runner}."
+                    "MCP sessions on `{connection}` refuse the connection until the AI user cannot read the column. Run this SQL as {runner}. A later table-wide GRANT on the table undoes the DENY, and the check then refuses until the DENY is run again."
                 )
             } else {
                 format!(
@@ -8933,7 +8933,7 @@ mod tests {
         assert_eq!(
             detail(true).as_deref(),
             Some(
-                "MCP sessions on `ms` refuse the connection until the AI user cannot read the column. Run this SQL as the table's owner or a db_owner."
+                "MCP sessions on `ms` refuse the connection until the AI user cannot read the column. Run this SQL as the table's owner or a db_owner. A later table-wide GRANT on the table undoes the DENY, and the check then refuses until the DENY is run again."
             )
         );
         assert_eq!(

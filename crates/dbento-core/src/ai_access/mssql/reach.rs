@@ -1,14 +1,15 @@
 //! Pass B rules 4, 5 and 7: what reaches a hidden column around the AI's own column
 //! permission. Rule 4 is an ownership chain through the table owner's views and routines (and
-//! synonyms), rule 5 the owner's triggers on a table the AI may write, and rule 7 the copies the
-//! server keeps of the column: change data capture, full-text, and computed columns.
+//! every synonym), rule 5 the owner's triggers on a table the AI may write, and rule 7 the
+//! copies the server keeps of the column: change data capture, full-text, and computed columns.
 
 use super::pass_b::{Probe, probe, probe_finding, rows, unexpected};
 use super::{Copy, MsCatalog, MsFinding, Obj};
 use crate::ai_access::AiAccessError;
 
-/// Whether a synonym takes part in an ownership chain; set from the premise test.
-pub(crate) const SYNONYMS_CHAIN: bool = false;
+/// Whether a synonym takes part in an ownership chain. It does: the AI read a column denied to
+/// it through a synonym over the table, so every synonym the AI can use is a finding.
+pub(crate) const SYNONYMS_CHAIN: bool = true;
 
 /// An object the AI can see, and what it may do with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,7 +52,7 @@ pub(crate) fn chain_findings(
         let same = u.owner == owner;
         // Rule 4: a module the AI may use that the table's owner also owns reads the column
         // without the server checking the AI. An indexed view stores its rows, so it counts
-        // whoever owns it, and a synonym counts unless it only renames a local table.
+        // whoever owns it, and a synonym counts whenever synonyms chain, as they do.
         if let Some(permission) = &u.permission {
             let view = || MsFinding::View {
                 object: u.object.clone(),
@@ -257,7 +258,7 @@ pub(crate) async fn fetch_extras(
 
 #[cfg(test)]
 mod tests {
-    use super::{Extras, Usable, chain_findings, copy_findings};
+    use super::{Extras, SYNONYMS_CHAIN, Usable, chain_findings, copy_findings};
     use crate::ai_access::mssql::pass_b::Probe;
     use crate::ai_access::mssql::{Copy, MsFinding as F, Obj};
 
@@ -346,23 +347,22 @@ mod tests {
     }
 
     #[test]
-    fn a_synonym_is_a_finding_unless_it_names_a_local_table() {
+    fn every_usable_synonym_is_a_finding() {
         let mut local = u("s", "SN", "1", Some("SELECT"));
         local.local_table = true;
         let remote = u("r", "SN", "7", Some("SELECT"));
+        let view = |name: &str| F::View {
+            object: obj(name),
+            permission: "SELECT".into(),
+        };
         assert_eq!(
-            chain_findings("1", &[local.clone(), remote], false),
-            vec![F::View {
-                object: obj("r"),
-                permission: "SELECT".into()
-            }]
+            chain_findings("1", &[local.clone(), remote.clone()], SYNONYMS_CHAIN),
+            vec![view("s"), view("r")]
         );
         assert_eq!(
-            chain_findings("1", &[local], true),
-            vec![F::View {
-                object: obj("s"),
-                permission: "SELECT".into()
-            }]
+            chain_findings("1", &[local, remote], false),
+            vec![view("r")],
+            "without chaining only a synonym over something other than a local table counts"
         );
     }
 
