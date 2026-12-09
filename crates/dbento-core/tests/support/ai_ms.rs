@@ -78,7 +78,8 @@ impl AiMs {
             self.db.database(),
             list.join(", ")
         );
-        Workspace::from_text(PathBuf::from("/w"), Path::new("/w/dbento.toml"), &text).unwrap()
+        Workspace::from_text(PathBuf::from("/w"), Path::new("/w/dbento.toml"), &text)
+            .unwrap_or_else(|e| panic!("the fixture workspace: {e}"))
     }
 
     /// An AI session as `user`, read-only when `read_only`.
@@ -91,7 +92,9 @@ impl AiMs {
         read_only: bool,
     ) -> Result<Session, ConnectError> {
         let ws = self.workspace_as(user, extra, hidden);
-        let conn = ws.declared("ms").unwrap();
+        let conn = ws
+            .declared("ms")
+            .unwrap_or_else(|| panic!("the fixture declares no connection ms"));
         let mut opts = ai_options(None);
         opts.force_read_only = read_only;
         connect(&ws, conn, Some(Secret::new(password)), opts).await
@@ -124,7 +127,7 @@ impl AiMs {
     ) -> Result<(), AiAccessError> {
         match self.try_ai_as(user, password, "", hidden, true).await {
             Ok(s) => {
-                s.close().await.unwrap();
+                s.close().await.unwrap_or_else(|e| panic!("close: {e}"));
                 Ok(())
             }
             Err(ConnectError::AiAccess { error, .. }) => Err(error),
@@ -142,12 +145,12 @@ impl AiMs {
     pub async fn as_ai_all(&self, sqls: &[&str]) -> Vec<Result<Vec<Vec<Option<String>>>, u32>> {
         let mut c = self.db.client().await;
         let switch = format!("EXECUTE AS USER = N'{AI}' WITH NO REVERT");
-        c.simple_query(switch)
+        c.simple_query(&switch)
             .await
-            .unwrap()
+            .unwrap_or_else(|e| panic!("{switch}: {e}"))
             .into_results()
             .await
-            .unwrap();
+            .unwrap_or_else(|e| panic!("{switch}: {e}"));
         let mut out = Vec::new();
         for sql in sqls {
             #[allow(

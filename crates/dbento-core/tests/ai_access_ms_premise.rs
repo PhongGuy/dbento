@@ -9,7 +9,7 @@ const EMAIL_PROBE: &str = "DECLARE @v int; SELECT TOP (0) @v = CASE WHEN [email]
 async fn probed(fx: &AiMs) -> Vec<Vec<Option<String>>> {
     fx.as_ai(&probe("[dbo].[t]", "email", EMAIL_PROBE))
         .await
-        .unwrap()
+        .unwrap_or_else(|e| panic!("the probe failed with error {e}"))
 }
 
 fn row(e: &str, perms: &str) -> Vec<Vec<Option<String>>> {
@@ -57,9 +57,10 @@ async fn a_synonym_reads_a_denied_column() {
         fx.as_ai("SELECT email FROM dbo.s").await,
         Ok(vec![vec![Some("alice@x.com".to_owned())]])
     );
+    let got = fx.as_ai("SELECT email FROM dbo.t").await;
     assert!(
-        fx.as_ai("SELECT email FROM dbo.t").await.is_err(),
-        "the table itself still refuses the column"
+        got.is_err(),
+        "the table itself still refuses the column: {got:?}"
     );
 }
 
@@ -95,7 +96,8 @@ async fn a_same_owner_trigger_copies_the_hidden_column() {
     fx.exec("CREATE TRIGGER dbo.copy ON dbo.w AFTER INSERT AS INSERT dbo.log (v) SELECT email FROM dbo.t")
         .await;
     fx.exec("GRANT INSERT ON dbo.w TO dbento_ai").await;
-    assert!(fx.as_ai("INSERT dbo.w (v) VALUES (N'x')").await.is_ok());
+    let got = fx.as_ai("INSERT dbo.w (v) VALUES (N'x')").await;
+    assert!(got.is_ok(), "the AI could not write dbo.w: {got:?}");
     assert_eq!(
         fx.db.scalar("SELECT v FROM dbo.log").await.as_deref(),
         Some("alice@x.com")

@@ -19,17 +19,17 @@ async fn every_ai_session_runs_as_ai_user_read_only_or_not() {
             Some(AI),
             "{read_only}"
         );
+        let got = run(&mut s, "REVERT", Limits::default()).await.remove(0);
         assert!(
-            run(&mut s, "REVERT", Limits::default())
-                .await
-                .remove(0)
-                .is_err()
+            got.is_err(),
+            "REVERT ran: {:?}",
+            got.as_ref().map(|r| &r.rows)
         );
         assert_eq!(
             cell(&mut s, "SELECT USER_NAME()").await.as_deref(),
             Some(AI)
         );
-        s.close().await.unwrap();
+        s.close().await.unwrap_or_else(|e| panic!("close: {e}"));
     }
 }
 
@@ -42,7 +42,7 @@ async fn the_read_only_level_follows_what_ai_user_can_write() {
         s.read_only_enforcement(),
         Some(ReadOnlyEnforcement::Database)
     );
-    s.close().await.unwrap();
+    s.close().await.unwrap_or_else(|e| panic!("close: {e}"));
     fx.exec("GRANT INSERT TO dbento_ai").await;
     let mut s = fx.ai(&[], true).await;
     assert_eq!(
@@ -80,12 +80,14 @@ async fn an_approved_write_runs_as_ai_user_and_the_database_judges_it() {
     )
     .await
     .remove(0)
-    .unwrap();
+    .unwrap_or_else(|e| panic!("INSERT: {e}"));
+    let got = run(&mut s, "DELETE dbo.t", Limits::default())
+        .await
+        .remove(0);
     assert!(
-        run(&mut s, "DELETE dbo.t", Limits::default())
-            .await
-            .remove(0)
-            .is_err()
+        got.is_err(),
+        "DELETE ran: {:?}",
+        got.as_ref().map(|r| &r.rows)
     );
     assert_eq!(
         fx.db.scalar("SELECT COUNT(*) FROM dbo.t").await.as_deref(),
@@ -133,10 +135,15 @@ async fn a_correct_setup_passes_and_the_server_refuses_every_read_of_the_column(
         "UPDATE dbo.t SET v = email",
         "DELETE dbo.t OUTPUT deleted.email WHERE id = 99",
         "DBCC SHOW_STATISTICS ('dbo.t', st_email)",
+        // SQL Server refuses COUNT(*) on a table with a denied column (error 230), so the
+        // row count below goes through a visible column.
+        "SELECT COUNT(*) FROM dbo.t",
     ] {
+        let got = run(&mut s, sql, Limits::default()).await.remove(0);
         assert!(
-            run(&mut s, sql, Limits::default()).await.remove(0).is_err(),
-            "{sql} was allowed"
+            got.is_err(),
+            "{sql} was allowed: {:?}",
+            got.as_ref().map(|r| &r.rows)
         );
     }
     let histogram = "SELECT * FROM sys.dm_db_stats_histogram(OBJECT_ID(N'dbo.t'), \
@@ -145,12 +152,13 @@ async fn a_correct_setup_passes_and_the_server_refuses_every_read_of_the_column(
         assert!(ran.rows.is_empty(), "the histogram read {:?}", ran.rows);
     }
     assert_eq!(
-        cell(&mut s, "SELECT CAST(COUNT(*) AS nvarchar(11)) FROM dbo.t")
+        cell(&mut s, "SELECT CAST(COUNT(id) AS nvarchar(11)) FROM dbo.t")
             .await
             .as_deref(),
-        Some("1")
+        Some("1"),
+        "the visible row count"
     );
-    s.close().await.unwrap();
+    s.close().await.unwrap_or_else(|e| panic!("close: {e}"));
 }
 
 #[tokio::test]
@@ -181,20 +189,24 @@ async fn a_readable_column_an_owner_or_a_database_permission_fails() {
     fx.exec("REVOKE SELECT ON dbo.t (email) FROM dbento_ai")
         .await;
     fx.exec("GRANT SELECT ON dbo.t TO dbento_ai").await;
-    assert!(matches!(
-        fx.check(EMAIL).await,
-        Err(AiAccessError::ColumnPrivilege { .. })
-    ));
+    let got = fx.check(EMAIL).await;
+    assert!(
+        matches!(got, Err(AiAccessError::ColumnPrivilege { .. })),
+        "{got:?}"
+    );
     let fx = AiMs::new().await;
     fx.exec("ALTER ROLE db_owner ADD MEMBER dbento_ai").await;
-    assert!(matches!(
-        fx.check(EMAIL).await,
-        Err(AiAccessError::Superuser { .. })
-    ));
+    let got = fx.check(EMAIL).await;
+    assert!(
+        matches!(got, Err(AiAccessError::Superuser { .. })),
+        "{got:?}"
+    );
     let fx = AiMs::new().await;
     fx.exec("GRANT SHOWPLAN TO dbento_ai").await;
+    let got = fx.check(EMAIL).await;
     assert!(
-        matches!(fx.check(EMAIL).await, Err(AiAccessError::DatabasePrivilege { privilege, .. }) if privilege == "SHOWPLAN")
+        matches!(got, Err(AiAccessError::DatabasePrivilege { ref privilege, .. }) if *privilege == "SHOWPLAN"),
+        "{got:?}"
     );
 }
 
@@ -223,10 +235,17 @@ async fn a_temporal_tables_history_is_held_to_the_same_rule() {
     fx.check(tt).await.unwrap_or_else(|e| panic!("{e}"));
     let mut s = fx.ai(tt, true).await;
     let sql = "SELECT email FROM dbo.tt FOR SYSTEM_TIME ALL";
-    assert!(run(&mut s, sql, Limits::default()).await.remove(0).is_err());
-    s.close().await.unwrap();
-    fx.exec("GRANT SELECT ON dbo.tt_history TO dbento_ai").await;
+    let got = run(&mut s, sql, Limits::default()).await.remove(0);
     assert!(
-        matches!(fx.check(tt).await, Err(AiAccessError::ColumnPrivilege { table, .. }) if table == "[dbo].[tt_history]")
+        got.is_err(),
+        "{sql} was allowed: {:?}",
+        got.as_ref().map(|r| &r.rows)
+    );
+    s.close().await.unwrap_or_else(|e| panic!("close: {e}"));
+    fx.exec("GRANT SELECT ON dbo.tt_history TO dbento_ai").await;
+    let got = fx.check(tt).await;
+    assert!(
+        matches!(got, Err(AiAccessError::ColumnPrivilege { ref table, .. }) if *table == "[dbo].[tt_history]"),
+        "{got:?}"
     );
 }

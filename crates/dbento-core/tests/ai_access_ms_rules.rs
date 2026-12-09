@@ -57,11 +57,14 @@ async fn a_two_hop_chain_fails_only_while_the_ai_can_use_the_second_hop() {
         fx.exec(sql).await;
     }
     // The owner changes at v2, so the server checks the AI there and the read fails.
-    assert!(fx.as_ai("SELECT email FROM xs.v1").await.is_err());
+    let got = fx.as_ai("SELECT email FROM xs.v1").await;
+    assert!(got.is_err(), "the AI read through v1: {got:?}");
     fx.check(EMAIL).await.unwrap_or_else(|e| panic!("{e}"));
     fx.exec("GRANT SELECT ON dbo.v2 TO dbento_ai").await;
+    let got = fx.check(EMAIL).await;
     assert!(
-        matches!(fx.check(EMAIL).await, Err(AiAccessError::View { view, .. }) if view == "[dbo].[v2]")
+        matches!(got, Err(AiAccessError::View { ref view, .. }) if *view == "[dbo].[v2]"),
+        "{got:?}"
     );
 }
 
@@ -74,8 +77,10 @@ async fn a_same_owner_trigger_on_a_writable_table_fails() {
     fx.exec("CREATE TRIGGER dbo.copy ON dbo.w AFTER INSERT AS INSERT dbo.log (v) SELECT email FROM dbo.t").await;
     fx.check(EMAIL).await.unwrap_or_else(|e| panic!("{e}"));
     fx.exec("GRANT INSERT ON dbo.w TO dbento_ai").await;
+    let got = fx.check(EMAIL).await;
     assert!(
-        matches!(fx.check(EMAIL).await, Err(AiAccessError::Routine { routine, .. }) if routine == "the triggers on [dbo].[w]")
+        matches!(got, Err(AiAccessError::Routine { ref routine, .. }) if *routine == "the triggers on [dbo].[w]"),
+        "{got:?}"
     );
 }
 
@@ -86,8 +91,10 @@ async fn a_readable_computed_column_fails_until_it_is_hidden_too() {
     fx.exec("ALTER TABLE dbo.t ADD domain AS SUBSTRING(email, CHARINDEX(N'@', email) + 1, 50)")
         .await;
     fx.exec("GRANT SELECT ON dbo.t (domain) TO dbento_ai").await;
+    let got = fx.check(EMAIL).await;
     assert!(
-        matches!(fx.check(EMAIL).await, Err(AiAccessError::GeneratedColumn { generated, .. }) if generated == "dbo.t.domain")
+        matches!(got, Err(AiAccessError::GeneratedColumn { ref generated, .. }) if *generated == "dbo.t.domain"),
+        "{got:?}"
     );
     fx.exec("DENY SELECT ON dbo.t (domain) TO dbento_ai").await;
     fx.check(&["dbo.t.email", "dbo.t.domain"])
@@ -102,8 +109,10 @@ async fn a_column_only_select_on_a_same_owner_view_fails() {
     fx.exec("CREATE VIEW dbo.v AS SELECT id, email FROM dbo.t")
         .await;
     fx.exec("GRANT SELECT ON dbo.v (id) TO dbento_ai").await;
+    let got = fx.check(EMAIL).await;
     assert!(
-        matches!(fx.check(EMAIL).await, Err(AiAccessError::View { view, .. }) if view == "[dbo].[v]")
+        matches!(got, Err(AiAccessError::View { ref view, .. }) if *view == "[dbo].[v]"),
+        "{got:?}"
     );
 }
 
@@ -116,8 +125,10 @@ async fn a_column_only_update_on_a_same_owner_table_with_a_trigger_fails() {
     fx.exec("CREATE TRIGGER dbo.copy ON dbo.w AFTER UPDATE AS INSERT dbo.log (v) SELECT email FROM dbo.t").await;
     fx.check(EMAIL).await.unwrap_or_else(|e| panic!("{e}"));
     fx.exec("GRANT UPDATE ON dbo.w (v) TO dbento_ai").await;
+    let got = fx.check(EMAIL).await;
     assert!(
-        matches!(fx.check(EMAIL).await, Err(AiAccessError::Routine { routine, .. }) if routine == "the triggers on [dbo].[w]")
+        matches!(got, Err(AiAccessError::Routine { ref routine, .. }) if *routine == "the triggers on [dbo].[w]"),
+        "{got:?}"
     );
 }
 
@@ -142,12 +153,10 @@ async fn a_table_grant_after_the_column_deny_fails_until_the_deny_is_rerun() {
     dbento_testkit::skip_without_mssql!();
     let fx = AiMs::new().await;
     fx.exec("GRANT SELECT ON dbo.t TO dbento_ai").await;
+    let got = fx.check(EMAIL).await;
     assert!(
-        matches!(
-            fx.check(EMAIL).await,
-            Err(AiAccessError::ColumnPrivilege { .. })
-        ),
-        "a column DENY then a table GRANT"
+        matches!(got, Err(AiAccessError::ColumnPrivilege { .. })),
+        "a column DENY then a table GRANT: {got:?}"
     );
     fx.exec("DENY SELECT ON dbo.t (email) TO dbento_ai").await;
     fx.check(EMAIL).await.unwrap_or_else(|e| panic!("{e}"));
