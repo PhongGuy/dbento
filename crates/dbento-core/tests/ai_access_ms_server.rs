@@ -16,6 +16,7 @@ async fn server_wide_cases_on_a_throwaway_server() {
     a_restricted_main_login_needs_view_any_definition(&fx).await;
     each_setting_fails_the_check(&fx).await;
     a_switching_module_behind_a_chain_fails_the_check(&fx).await;
+    a_held_single_user_database_refuses_the_check(&fx).await;
 }
 
 // A1, A2 and A4 on a clean image: nothing in master, msdb or tempdb outside Microsoft's own
@@ -306,9 +307,10 @@ async fn a_switching_module_behind_a_chain_fails_the_check(fx: &AiMs) {
         "the AI reads the column through v1"
     );
     let f2 = format!("[{}].[xs].[f2]", fx.db.database());
+    let got = fx.check(EMAIL).await;
     assert!(
-        matches!(fx.check(EMAIL).await, Err(AiAccessError::Routine { routine, .. }) if routine == f2),
-        "the check does not name {f2}"
+        matches!(got, Err(AiAccessError::Routine { ref routine, .. }) if *routine == f2),
+        "the check does not name {f2}: {got:?}"
     );
     fx.exec("ALTER FUNCTION xs.f2() RETURNS nvarchar(50) AS BEGIN RETURN (SELECT TOP 1 email FROM dbo.t) END").await;
     fx.check(EMAIL).await.unwrap_or_else(|e| panic!("{e}"));
@@ -319,8 +321,35 @@ async fn a_switching_module_behind_a_chain_fails_the_check(fx: &AiMs) {
     ] {
         fx.exec(sql).await;
     }
+    let got = fx.check(EMAIL).await;
     assert!(
-        matches!(fx.check(EMAIL).await, Err(AiAccessError::Routine { routine, .. }) if routine == f2),
-        "the check does not name {f2}"
+        matches!(got, Err(AiAccessError::Routine { ref routine, .. }) if *routine == f2),
+        "the check does not name {f2}: {got:?}"
     );
+}
+
+// A0: while another session is in a SINGLE_USER database even sa cannot open it, so the check
+// waits briefly, then refuses naming it rather than skip a database it could not read.
+async fn a_held_single_user_database_refuses_the_check(fx: &AiMs) {
+    fx.exec("CREATE DATABASE dbento_solo").await;
+    fx.exec("ALTER DATABASE dbento_solo SET SINGLE_USER").await;
+    let mut holder = fx.db.client().await;
+    holder
+        .simple_query("USE dbento_solo")
+        .await
+        .unwrap_or_else(|e| panic!("USE dbento_solo: {e}"))
+        .into_results()
+        .await
+        .unwrap_or_else(|e| panic!("USE dbento_solo: {e}"));
+    match fx.check(EMAIL).await {
+        Err(AiAccessError::CheckFailed { message }) => {
+            for want in ["[dbento_solo]", "SINGLE_USER", "retry"] {
+                assert!(message.contains(want), "{want}: {message}");
+            }
+        }
+        other => panic!("a held SINGLE_USER database: {other:?}"),
+    }
+    drop(holder);
+    fx.exec("ALTER DATABASE dbento_solo SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE dbento_solo")
+        .await;
 }

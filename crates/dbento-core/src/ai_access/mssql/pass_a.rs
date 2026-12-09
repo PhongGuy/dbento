@@ -4,9 +4,13 @@
 //! table expression calls. Full-text and change data capture copies of a hidden column are
 //! flagged here too, read as the main login.
 
+use std::time::Duration;
+
+use tokio::time::{Instant, sleep};
+
 use super::pass_b::{rows, unexpected};
 use super::reach::flag;
-use super::{Copy, ExprPart, MsCatalog, MsFinding, Obj, Setting, q, verdict};
+use super::{Copy, ExprPart, MsCatalog, MsFinding, Obj, Setting, failed, q, verdict};
 use crate::ai_access::AiAccessError;
 use crate::workspace::{Engine, HiddenColumn};
 
@@ -467,30 +471,107 @@ async fn fetch_scope(cat: &mut impl MsCatalog, db: &mut ScopeDb) -> Result<(), A
     Ok(())
 }
 
-/// A database's state, re-read after reading it failed.
-const STATE_SQL: &str = "SELECT CAST(state AS nvarchar(3)) FROM sys.databases WHERE name = @P1";
+/// A database's state, access mode and the main login's access to it, re-read when the list
+/// showed it unopenable or reading it failed.
+const STATE_SQL: &str = "SELECT CAST(state AS nvarchar(3)), user_access_desc, \
+     CAST(HAS_DBACCESS(name) AS nvarchar(2)) FROM sys.databases WHERE name = @P1";
 
-/// STATE_SQL's answer for a database that was dropped (no row) or left ONLINE (a state other
-/// than 0) since the list was read: nobody can reach it now. Anything else keeps it refused.
-fn gone_or_offline(rows: &[Vec<Option<String>>]) -> bool {
-    match rows {
-        [] => true,
-        [row] => matches!(&row[..], [Some(st)] if st != "0" && st.parse::<u8>().is_ok()),
-        _ => false,
+/// How long pass A waits for another session to let go of a SINGLE_USER database.
+const SINGLE_USER_WAIT: Duration = Duration::from_secs(2);
+
+/// What a re-read of one database says about reading it now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Recheck {
+    /// Dropped, or no longer ONLINE: nobody, the AI included, can use it now.
+    Gone,
+    /// ONLINE and the main login may open it.
+    Readable,
+    /// ONLINE in SINGLE_USER mode with another session in it; carries user_access_desc.
+    Held(String),
+    /// Anything else, including an answer the check cannot read: kept for A0 to refuse.
+    Refused,
+}
+
+/// STATE_SQL's answer as a Recheck. RESTRICTED_USER is judged like MULTI_USER, by access alone.
+fn recheck(rows: &[Vec<Option<String>>]) -> Recheck {
+    let [row] = rows else {
+        return if rows.is_empty() {
+            Recheck::Gone
+        } else {
+            Recheck::Refused
+        };
+    };
+    let [Some(state), access_mode, access] = &row[..] else {
+        return Recheck::Refused;
+    };
+    match (
+        state.parse::<u8>(),
+        access.as_deref(),
+        access_mode.as_deref(),
+    ) {
+        (Ok(0), Some("1"), _) => Recheck::Readable,
+        (Ok(0), _, Some(mode @ "SINGLE_USER")) => Recheck::Held(mode.to_owned()),
+        (Ok(0), _, _) | (Err(_), _, _) => Recheck::Refused,
+        (Ok(_), _, _) => Recheck::Gone,
     }
 }
 
-/// Whether a database whose read failed has since gone away; a failed re-read says no.
-async fn vanished(cat: &mut impl MsCatalog, name: &str) -> bool {
-    cat.rows(STATE_SQL, &[name])
-        .await
-        .is_ok_and(|rows| gone_or_offline(&rows))
+/// Re-reads `name` until it is no longer held in SINGLE_USER mode or `until` passes; a failed
+/// re-read is Refused.
+async fn settle(cat: &mut impl MsCatalog, name: &str, until: Instant) -> Recheck {
+    loop {
+        let now = match cat.rows(STATE_SQL, &[name]).await {
+            Ok(rows) => recheck(&rows),
+            Err(_) => Recheck::Refused,
+        };
+        match now {
+            Recheck::Held(_) if Instant::now() < until => sleep(Duration::from_millis(100)).await,
+            Recheck::Held(_) | Recheck::Gone | Recheck::Readable | Recheck::Refused => return now,
+        }
+    }
+}
+
+/// The refusal for a database another session keeps in SINGLE_USER mode. It never carries the
+/// failed read's error text.
+fn held(name: &str, mode: &str) -> AiAccessError {
+    failed(&format!(
+        "database {} is in {mode} mode and another session is using it, so the main login \
+         cannot read it; retry once that session has left it",
+        q(name)
+    ))
+}
+
+/// Whether guest reaches `db`, then, when it is in scope, A1, A4 and the copies in it. Ok(false)
+/// when it is out of scope.
+async fn read_db(cat: &mut impl MsCatalog, db: &mut ScopeDb) -> Result<bool, AiAccessError> {
+    let guest = format!(
+        "SELECT CAST(CASE WHEN COUNT(*) > 0 THEN 1 ELSE 0 END AS nvarchar(2)) \
+         FROM {d}.sys.database_permissions p JOIN {d}.sys.database_principals u \
+         ON u.principal_id = p.grantee_principal_id WHERE u.name = N'guest' \
+         AND p.permission_name = N'CONNECT' AND p.state IN ('G', 'W')",
+        d = q(&db.name)
+    );
+    db.guest = one_flag(cat, &guest, &[], "guest access").await?;
+    if !in_scope(&db.name, db.current, db.guest) {
+        return Ok(false);
+    }
+    fetch_scope(cat, db).await?;
+    Ok(true)
 }
 
 /// Reads, as the main login, the server's settings and every online database, then A0, A1, A4
-/// and the copies in each database in scope. A database that errors part way is kept with
-/// `opened` false, so A0 refuses it, unless it was dropped or left ONLINE meanwhile.
+/// and the copies in each database in scope.
 pub(crate) async fn fetch(cat: &mut impl MsCatalog) -> Result<PassAFacts, AiAccessError> {
+    fetch_within(cat, SINGLE_USER_WAIT).await
+}
+
+/// `fetch`, waiting up to `wait` per database for a SINGLE_USER one to be let go. A database
+/// that cannot be opened or read is re-read: skipped once dropped or not ONLINE, read again once
+/// readable, refused outright while still held, and otherwise kept for A0 to refuse.
+async fn fetch_within(
+    cat: &mut impl MsCatalog,
+    wait: Duration,
+) -> Result<PassAFacts, AiAccessError> {
     const SERVER: &str = "server settings";
     const DATABASES: &str = "database list";
     let server = rows(
@@ -528,49 +609,55 @@ pub(crate) async fn fetch(cat: &mut impl MsCatalog) -> Result<PassAFacts, AiAcce
         let [Some(name), chaining, trustworthy, access] = &row[..] else {
             return Err(unexpected(DATABASES));
         };
+        let until = Instant::now() + wait;
+        // HAS_DBACCESS is 0 for a SINGLE_USER database another session is in, even for sa.
         if access.as_deref() != Some("1") {
-            facts.unopened.push(name.clone());
-            continue;
-        }
-        let mut db = ScopeDb {
-            name: name.clone(),
-            current: name == current,
-            can_view: false,
-            opened: true,
-            deps_readable: false,
-            chaining: flag(chaining.as_ref(), DATABASES)?,
-            trustworthy: flag(trustworthy.as_ref(), DATABASES)?,
-            guest: false,
-            switching: Vec::new(),
-            expressions: Vec::new(),
-            bound: Vec::new(),
-            copies: Vec::new(),
-        };
-        let guest = format!(
-            "SELECT CAST(CASE WHEN COUNT(*) > 0 THEN 1 ELSE 0 END AS nvarchar(2)) \
-             FROM {d}.sys.database_permissions p JOIN {d}.sys.database_principals u \
-             ON u.principal_id = p.grantee_principal_id WHERE u.name = N'guest' \
-             AND p.permission_name = N'CONNECT' AND p.state IN ('G', 'W')",
-            d = q(name)
-        );
-        // A database the main login cannot read is kept in scope, unread, for A0 to refuse.
-        let read = match one_flag(cat, &guest, &[], "guest access").await {
-            Ok(g) => {
-                db.guest = g;
-                if !in_scope(&db.name, db.current, db.guest) {
+            match settle(cat, name, until).await {
+                Recheck::Gone => continue,
+                Recheck::Held(mode) => return Err(held(name, &mode)),
+                Recheck::Refused => {
+                    facts.unopened.push(name.clone());
                     continue;
                 }
-                fetch_scope(cat, &mut db).await
+                Recheck::Readable => {}
             }
-            Err(e) => Err(e),
-        };
-        if read.is_err() {
-            if vanished(cat, &db.name).await {
-                continue;
-            }
-            db.opened = false;
         }
-        facts.databases.push(db);
+        // A failed read is tried once more after the re-read calls the database readable; a
+        // second failure keeps it, unread, for A0 to refuse.
+        let mut retried = false;
+        loop {
+            let mut db = ScopeDb {
+                name: name.clone(),
+                current: name == current,
+                can_view: false,
+                opened: true,
+                deps_readable: false,
+                chaining: flag(chaining.as_ref(), DATABASES)?,
+                trustworthy: flag(trustworthy.as_ref(), DATABASES)?,
+                guest: false,
+                switching: Vec::new(),
+                expressions: Vec::new(),
+                bound: Vec::new(),
+                copies: Vec::new(),
+            };
+            match read_db(cat, &mut db).await {
+                Ok(true) => facts.databases.push(db),
+                Ok(false) => {}
+                Err(_) => match settle(cat, name, until).await {
+                    Recheck::Gone => {}
+                    Recheck::Held(mode) => return Err(held(name, &mode)),
+                    Recheck::Readable if !retried => {
+                        retried = true;
+                        continue;
+                    }
+                    Recheck::Readable | Recheck::Refused => {
+                        db.opened = false;
+                        facts.databases.push(db);
+                    }
+                },
+            }
+            break;
+        }
     }
     Ok(facts)
 }
@@ -601,9 +688,11 @@ mod tests {
         expr_target, expression_finding, expressions_sql, findings, in_scope, needs_pass_a,
         switching_sql,
     };
-    use super::{STATE_SQL, fetch, gone_or_offline};
+    use super::{Recheck, STATE_SQL, fetch, fetch_within, recheck};
+    use crate::ai_access::AiAccessError;
     use crate::ai_access::mssql::{Copy, ExprPart, MsCatalog, MsFinding as F, Obj, Setting};
     use crate::workspace::{Engine, HiddenColumn};
+    use std::time::Duration;
 
     fn db(name: &str, current: bool) -> ScopeDb {
         ScopeDb {
@@ -1038,11 +1127,20 @@ mod tests {
         );
     }
 
+    /// One row of STATE_SQL: state, user_access_desc, HAS_DBACCESS.
+    type State = (&'static str, &'static str, &'static str);
+    const ONLINE: State = ("0", "MULTI_USER", "1");
+    const HELD: State = ("0", "SINGLE_USER", "0");
+
+    fn cells(v: &[&str]) -> Vec<Vec<Option<String>>> {
+        vec![v.iter().map(|c| Some((*c).to_owned())).collect()]
+    }
+
     /// A server where reading one database fails (any statement containing `fail`), and the
     /// re-read of its state answers `state`: no row when dropped, Err when that fails too.
     struct Vanishing {
         fail: &'static str,
-        state: Result<Option<&'static str>, ()>,
+        state: Result<Option<State>, ()>,
     }
 
     impl MsCatalog for Vanishing {
@@ -1051,11 +1149,10 @@ mod tests {
             sql: &str,
             params: &[&str],
         ) -> Result<Vec<Vec<Option<String>>>, String> {
-            let cells = |v: &[&str]| vec![v.iter().map(|c| Some((*c).to_owned())).collect()];
             if sql == STATE_SQL {
                 assert_eq!(params, ["gone"], "the re-read names the failed database");
                 return match self.state {
-                    Ok(Some(st)) => Ok(cells(&[st])),
+                    Ok(Some((st, ua, acc))) => Ok(cells(&[st, ua, acc])),
                     Ok(None) => Ok(vec![]),
                     Err(()) => Err("the re-read failed".to_owned()),
                 };
@@ -1080,17 +1177,21 @@ mod tests {
         }
     }
 
+    const WAIT: Duration = Duration::from_millis(300);
+
     #[tokio::test]
     async fn a_database_that_errors_is_skipped_only_once_it_is_gone_or_offline() {
         for fail in ["[gone].sys.database_permissions", "[gone].sys.sql_modules"] {
             for (state, kept) in [
                 (Ok(None), false),
-                (Ok(Some("6")), false),
-                (Ok(Some("0")), true),
-                (Ok(Some("x")), true),
+                (Ok(Some(("6", "MULTI_USER", "0"))), false),
+                (Ok(Some(ONLINE)), true),
+                (Ok(Some(("x", "MULTI_USER", "1"))), true),
                 (Err(()), true),
             ] {
-                let facts = fetch(&mut Vanishing { fail, state }).await.unwrap();
+                let facts = fetch_within(&mut Vanishing { fail, state }, WAIT)
+                    .await
+                    .unwrap_or_else(|e| panic!("{fail} {state:?}: {e}"));
                 let gone: Vec<&ScopeDb> = facts
                     .databases
                     .iter()
@@ -1109,18 +1210,160 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_read_that_fails_on_a_held_single_user_database_refuses_without_its_error() {
+        let fail = "[gone].sys.sql_modules";
+        let got = fetch_within(
+            &mut Vanishing {
+                fail,
+                state: Ok(Some(HELD)),
+            },
+            WAIT,
+        )
+        .await;
+        match got {
+            Err(AiAccessError::CheckFailed { message }) => {
+                for want in ["[gone]", "SINGLE_USER", "retry"] {
+                    assert!(message.contains(want), "{want}: {message}");
+                }
+                assert!(
+                    !message.contains("911"),
+                    "the read's error leaked: {message}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A server whose list shows `solo` unopenable, and whose re-read of it says SINGLE_USER
+    /// in use for the first `held` reads, then MULTI_USER and open.
+    struct SingleUser {
+        held: usize,
+        rereads: usize,
+    }
+
+    impl MsCatalog for SingleUser {
+        async fn rows(
+            &mut self,
+            sql: &str,
+            _params: &[&str],
+        ) -> Result<Vec<Vec<Option<String>>>, String> {
+            if sql == STATE_SQL {
+                self.rereads += 1;
+                let (st, ua, acc) = if self.rereads <= self.held {
+                    HELD
+                } else {
+                    ONLINE
+                };
+                return Ok(cells(&[st, ua, acc]));
+            }
+            if sql.starts_with("SELECT SUSER_SNAME()") {
+                Ok(cells(&["app", "solo", "1", "0"]))
+            } else if sql.contains("FROM sys.databases") {
+                Ok(cells(&["solo", "0", "0", "0"]))
+            } else if sql.contains("VIEW DEFINITION") || sql.contains("N''SELECT''") {
+                Ok(cells(&["1"]))
+            } else if sql.contains("COUNT(*)") {
+                Ok(cells(&["0"]))
+            } else {
+                Ok(vec![])
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_single_user_database_is_read_once_released_and_refused_while_held() {
+        let mut released = SingleUser {
+            held: 2,
+            rereads: 0,
+        };
+        let facts = fetch_within(&mut released, WAIT)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(facts.unopened.is_empty(), "{:?}", facts.unopened);
+        assert!(
+            facts.databases.iter().any(|d| d.name == "solo" && d.opened),
+            "{:?}",
+            facts.databases
+        );
+        let mut held = SingleUser {
+            held: usize::MAX,
+            rereads: 0,
+        };
+        match fetch_within(&mut held, WAIT).await {
+            Err(AiAccessError::CheckFailed { message }) => {
+                for want in ["[solo]", "SINGLE_USER", "retry"] {
+                    assert!(message.contains(want), "{want}: {message}");
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(held.rereads > 1, "re-read {} times", held.rereads);
+    }
+
     #[test]
-    fn a_reread_skips_only_a_dropped_or_offline_database() {
-        let row = |v: Option<&str>| vec![vec![v.map(str::to_owned)]];
-        assert!(gone_or_offline(&[]), "dropped");
-        assert!(gone_or_offline(&row(Some("6"))), "offline");
-        assert!(gone_or_offline(&row(Some("1"))), "restoring");
-        assert!(!gone_or_offline(&row(Some("0"))), "online");
-        assert!(!gone_or_offline(&row(None)), "NULL state");
-        assert!(!gone_or_offline(&row(Some("abc"))), "unexpected state");
-        let mut two = row(Some("6"));
-        two.extend(row(Some("6")));
-        assert!(!gone_or_offline(&two), "two rows");
+    fn a_reread_says_whether_the_database_is_gone_readable_held_or_refused() {
+        let row = |st: Option<&str>, ua: &str, acc: &str| {
+            vec![vec![
+                st.map(str::to_owned),
+                Some(ua.to_owned()),
+                Some(acc.to_owned()),
+            ]]
+        };
+        assert_eq!(recheck(&[]), Recheck::Gone, "dropped");
+        assert_eq!(
+            recheck(&row(Some("6"), "MULTI_USER", "0")),
+            Recheck::Gone,
+            "offline"
+        );
+        assert_eq!(
+            recheck(&row(Some("1"), "MULTI_USER", "0")),
+            Recheck::Gone,
+            "restoring"
+        );
+        assert_eq!(
+            recheck(&row(Some("0"), "SINGLE_USER", "0")),
+            Recheck::Held("SINGLE_USER".to_owned()),
+            "single user, held"
+        );
+        assert_eq!(
+            recheck(&row(Some("0"), "SINGLE_USER", "1")),
+            Recheck::Readable,
+            "single user, released"
+        );
+        assert_eq!(
+            recheck(&row(Some("0"), "MULTI_USER", "1")),
+            Recheck::Readable,
+            "released to multi user"
+        );
+        assert_eq!(
+            recheck(&row(Some("0"), "RESTRICTED_USER", "1")),
+            Recheck::Readable,
+            "restricted user, as multi user"
+        );
+        assert_eq!(
+            recheck(&row(Some("0"), "RESTRICTED_USER", "0")),
+            Recheck::Refused,
+            "restricted user without access, as multi user"
+        );
+        assert_eq!(
+            recheck(&row(Some("0"), "MULTI_USER", "0")),
+            Recheck::Refused,
+            "no access"
+        );
+        assert_eq!(
+            recheck(&row(None, "MULTI_USER", "1")),
+            Recheck::Refused,
+            "NULL state"
+        );
+        assert_eq!(
+            recheck(&row(Some("abc"), "MULTI_USER", "1")),
+            Recheck::Refused,
+            "bad state"
+        );
+        let mut two = row(Some("6"), "MULTI_USER", "0");
+        two.extend(row(Some("6"), "MULTI_USER", "0"));
+        assert_eq!(recheck(&two), Recheck::Refused, "two rows");
     }
 
     #[test]
