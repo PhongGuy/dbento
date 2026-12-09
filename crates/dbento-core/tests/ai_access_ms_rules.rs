@@ -1,14 +1,20 @@
 //! Pass B rules 4, 5 and 7 and pass A's A4 on SQL Server: what reaches the column through the
-//! table owner's objects, table expressions, and computed copies of it. These share one server
-//! whose master, msdb and tempdb every check scans: a test that creates a module there or changes
-//! server or database security settings belongs in `ai_access_ms_server.rs` on `mssql_fresh`.
+//! table owner's objects, table expressions, and computed copies of it. Pass A scans every
+//! database on the server, so the cases run one after another on one throwaway server, each in
+//! its own database.
 use dbento_core::AiAccessError;
+use dbento_testkit::MsDb;
 
-use crate::support::ai_ms::{AiMs, EMAIL};
+use crate::support::ai_ms::{AiMs, EMAIL, run_cases};
 
 #[tokio::test]
-async fn dbo_views_and_routines_over_the_table_fail() {
+async fn rule_cases_on_a_throwaway_server() {
     dbento_testkit::skip_without_mssql!();
+    let server = dbento_testkit::mssql_fresh().await;
+    run_cases!(&server; dbo_views_and_routines_over_the_table_fail, a_two_hop_chain_fails_only_while_the_ai_can_use_the_second_hop, a_same_owner_trigger_on_a_writable_table_fails, a_readable_computed_column_fails_until_it_is_hidden_too, a_column_only_select_on_a_same_owner_view_fails, a_column_only_update_on_a_same_owner_table_with_a_trigger_fails, a_synonym_over_the_table_fails, a_table_grant_after_the_column_deny_fails_until_the_deny_is_rerun, a_module_in_a_table_expression_or_a_bound_default_fails);
+}
+
+async fn dbo_views_and_routines_over_the_table_fail(server: &MsDb) {
     for (setup, grant, view) in [
         (
             "CREATE VIEW dbo.v AS SELECT email FROM dbo.t",
@@ -31,7 +37,7 @@ async fn dbo_views_and_routines_over_the_table_fail() {
             false,
         ),
     ] {
-        let fx = AiMs::new().await;
+        let fx = AiMs::on_server(server).await;
         fx.exec(setup).await;
         fx.exec(grant).await;
         match fx.check(EMAIL).await {
@@ -42,10 +48,8 @@ async fn dbo_views_and_routines_over_the_table_fail() {
     }
 }
 
-#[tokio::test]
-async fn a_two_hop_chain_fails_only_while_the_ai_can_use_the_second_hop() {
-    dbento_testkit::skip_without_mssql!();
-    let fx = AiMs::new().await;
+async fn a_two_hop_chain_fails_only_while_the_ai_can_use_the_second_hop(server: &MsDb) {
+    let fx = AiMs::on_server(server).await;
     for sql in [
         "CREATE USER x WITHOUT LOGIN",
         "CREATE SCHEMA xs AUTHORIZATION x",
@@ -68,10 +72,8 @@ async fn a_two_hop_chain_fails_only_while_the_ai_can_use_the_second_hop() {
     );
 }
 
-#[tokio::test]
-async fn a_same_owner_trigger_on_a_writable_table_fails() {
-    dbento_testkit::skip_without_mssql!();
-    let fx = AiMs::new().await;
+async fn a_same_owner_trigger_on_a_writable_table_fails(server: &MsDb) {
+    let fx = AiMs::on_server(server).await;
     fx.exec("CREATE TABLE dbo.w (v nvarchar(50))").await;
     fx.exec("CREATE TABLE dbo.log (v nvarchar(50))").await;
     fx.exec("CREATE TRIGGER dbo.copy ON dbo.w AFTER INSERT AS INSERT dbo.log (v) SELECT email FROM dbo.t").await;
@@ -84,10 +86,8 @@ async fn a_same_owner_trigger_on_a_writable_table_fails() {
     );
 }
 
-#[tokio::test]
-async fn a_readable_computed_column_fails_until_it_is_hidden_too() {
-    dbento_testkit::skip_without_mssql!();
-    let fx = AiMs::new().await;
+async fn a_readable_computed_column_fails_until_it_is_hidden_too(server: &MsDb) {
+    let fx = AiMs::on_server(server).await;
     fx.exec("ALTER TABLE dbo.t ADD domain AS SUBSTRING(email, CHARINDEX(N'@', email) + 1, 50)")
         .await;
     fx.exec("GRANT SELECT ON dbo.t (domain) TO dbento_ai").await;
@@ -102,10 +102,8 @@ async fn a_readable_computed_column_fails_until_it_is_hidden_too() {
         .unwrap_or_else(|e| panic!("{e}"));
 }
 
-#[tokio::test]
-async fn a_column_only_select_on_a_same_owner_view_fails() {
-    dbento_testkit::skip_without_mssql!();
-    let fx = AiMs::new().await;
+async fn a_column_only_select_on_a_same_owner_view_fails(server: &MsDb) {
+    let fx = AiMs::on_server(server).await;
     fx.exec("CREATE VIEW dbo.v AS SELECT id, email FROM dbo.t")
         .await;
     fx.exec("GRANT SELECT ON dbo.v (id) TO dbento_ai").await;
@@ -116,10 +114,8 @@ async fn a_column_only_select_on_a_same_owner_view_fails() {
     );
 }
 
-#[tokio::test]
-async fn a_column_only_update_on_a_same_owner_table_with_a_trigger_fails() {
-    dbento_testkit::skip_without_mssql!();
-    let fx = AiMs::new().await;
+async fn a_column_only_update_on_a_same_owner_table_with_a_trigger_fails(server: &MsDb) {
+    let fx = AiMs::on_server(server).await;
     fx.exec("CREATE TABLE dbo.w (v nvarchar(50))").await;
     fx.exec("CREATE TABLE dbo.log (v nvarchar(50))").await;
     fx.exec("CREATE TRIGGER dbo.copy ON dbo.w AFTER UPDATE AS INSERT dbo.log (v) SELECT email FROM dbo.t").await;
@@ -133,10 +129,8 @@ async fn a_column_only_update_on_a_same_owner_table_with_a_trigger_fails() {
 }
 
 // A synonym chains to its base table, so any synonym the AI can use fails the check.
-#[tokio::test]
-async fn a_synonym_over_the_table_fails() {
-    dbento_testkit::skip_without_mssql!();
-    let fx = AiMs::new().await;
+async fn a_synonym_over_the_table_fails(server: &MsDb) {
+    let fx = AiMs::on_server(server).await;
     fx.exec("CREATE SYNONYM dbo.s FOR dbo.t").await;
     fx.check(EMAIL).await.unwrap_or_else(|e| panic!("{e}"));
     fx.exec("GRANT SELECT ON dbo.s TO dbento_ai").await;
@@ -148,10 +142,8 @@ async fn a_synonym_over_the_table_fails() {
 
 // A table-wide GRANT made after the column DENY undoes it, so the check refuses until the DENY
 // is run again.
-#[tokio::test]
-async fn a_table_grant_after_the_column_deny_fails_until_the_deny_is_rerun() {
-    dbento_testkit::skip_without_mssql!();
-    let fx = AiMs::new().await;
+async fn a_table_grant_after_the_column_deny_fails_until_the_deny_is_rerun(server: &MsDb) {
+    let fx = AiMs::on_server(server).await;
     fx.exec("GRANT SELECT ON dbo.t TO dbento_ai").await;
     let got = fx.check(EMAIL).await;
     assert!(
@@ -164,10 +156,8 @@ async fn a_table_grant_after_the_column_deny_fails_until_the_deny_is_rerun() {
 
 // A4: a module in any table's expression, or a bound old-style default, runs in that table's
 // owner chain, so it fails the check whether or not the AI can use the module.
-#[tokio::test]
-async fn a_module_in_a_table_expression_or_a_bound_default_fails() {
-    dbento_testkit::skip_without_mssql!();
-    let fx = AiMs::new().await;
+async fn a_module_in_a_table_expression_or_a_bound_default_fails(server: &MsDb) {
+    let fx = AiMs::on_server(server).await;
     let db = fx.db.database().to_owned();
     fx.exec("CREATE FUNCTION dbo.f_email(@id int) RETURNS nvarchar(50) AS BEGIN RETURN (SELECT email FROM dbo.t WHERE id = @id) END").await;
     let routine = async |sql: &str, drop: &str, want: String| {

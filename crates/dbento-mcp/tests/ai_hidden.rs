@@ -368,7 +368,8 @@ async fn mariadb_hides_the_whole_table_and_refuses_handler() {
 #[tokio::test]
 async fn sql_server_mcp_runs_as_ai_user_and_the_server_refuses_the_column() {
     dbento_testkit::skip_without_mssql!();
-    let db = dbento_testkit::mssql_db().await;
+    // The check scans every database on the server, so it gets a server of its own.
+    let db = dbento_testkit::mssql_fresh().await;
     for sql in [
         "CREATE TABLE dbo.t (id int PRIMARY KEY, name nvarchar(20), email nvarchar(50))",
         "INSERT dbo.t VALUES (1, N'n1', N'alice@x.com')",

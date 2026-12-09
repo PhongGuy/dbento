@@ -196,6 +196,19 @@ impl MsDb {
         scalar_on(&mut connect(config).await, sql).await
     }
 
+    /// A fresh database on this one's server, dropped from it when the handle drops. Drop it
+    /// before the handle holding the server's container.
+    pub async fn sibling(&self) -> MsDb {
+        fresh_database(
+            &self.host,
+            self.port,
+            &self.user,
+            &self.password,
+            Duration::ZERO,
+        )
+        .await
+    }
+
     fn config(&self, database: &str) -> Config {
         config(&self.host, self.port, &self.user, &self.password, database)
     }

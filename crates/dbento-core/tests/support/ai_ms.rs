@@ -1,6 +1,13 @@
 //! A SQL Server database with `dbo.t(id, name, email)` holding one row and user `dbento_ai`
 //! (without a login) that may read `id` and `name` and is denied `email`, and AI sessions on it.
+//! Tests whose verdict rests on pass A's server-wide scan run their cases with `run_cases!` on
+//! one throwaway server per file.
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use futures_util::FutureExt;
 
 use dbento_core::{AiAccessError, ConnectError, Secret, Session, Workspace, connect};
 use dbento_testkit::{MS_SECRET_VAR, MsDb};
@@ -40,6 +47,11 @@ pub struct AiMs {
 impl AiMs {
     pub async fn new() -> AiMs {
         AiMs::on(dbento_testkit::mssql_db().await).await
+    }
+
+    /// The fixture in a fresh database of its own on `server`.
+    pub async fn on_server(server: &MsDb) -> AiMs {
+        AiMs::on(server.sibling().await).await
     }
 
     pub async fn on(db: MsDb) -> AiMs {
@@ -130,7 +142,20 @@ impl AiMs {
                 s.close().await.unwrap_or_else(|e| panic!("close: {e}"));
                 Ok(())
             }
-            Err(ConnectError::AiAccess { error, .. }) => Err(error),
+            Err(ConnectError::AiAccess { mut error, .. }) => {
+                if let AiAccessError::CheckFailed { message, .. } = &mut error
+                    && let Some(name) = named_database(message)
+                {
+                    // The harness client opens the fixture's own database, which may be the
+                    // one at fault, so a failed diagnosis must not hide the verdict.
+                    let seen = AssertUnwindSafe(self.diagnose(&name))
+                        .catch_unwind()
+                        .await
+                        .unwrap_or_else(|_| "the diagnosis itself failed".to_owned());
+                    message.push_str(&format!("\n[test diagnostics for {name}]\n{seen}"));
+                }
+                Err(error)
+            }
             Err(e) => panic!("not a check verdict: {e}"),
         }
     }
@@ -185,4 +210,142 @@ impl AiMs {
     pub async fn as_ai(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>, u32> {
         self.as_ai_all(&[sql]).await.remove(0)
     }
+
+    /// Every row of `sql` as text (each cell must be a string type), or the error as text.
+    async fn texts(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>, String> {
+        let mut c = self.db.client().await;
+        let rows = c
+            .simple_query(sql)
+            .await
+            .map_err(|e| e.to_string())?
+            .into_first_result()
+            .await
+            .map_err(|e| e.to_string())?;
+        rows.iter()
+            .map(|r| {
+                (0..r.len())
+                    .map(|i| {
+                        r.try_get::<&str, usize>(i)
+                            .map(|c| c.map(str::to_owned))
+                            .map_err(|e| e.to_string())
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// What sa sees of database `name` now: its sys.databases row and access, its state again a
+    /// second later, and the sessions, requests and locks in it with each holder's input buffer.
+    async fn diagnose(&self, name: &str) -> String {
+        let lit = name.replace('\'', "''");
+        let mut out = String::new();
+        let mut line = |label: &str, got: &Result<Vec<Vec<Option<String>>>, String>| {
+            out.push_str(&format!("{label}: {got:?}\n"));
+        };
+        let row = self
+            .texts(&format!(
+                "SELECT state_desc, user_access_desc, CAST(is_auto_close_on AS nvarchar(2)), \
+                 CONVERT(nvarchar(30), create_date, 126), CAST(HAS_DBACCESS(name) AS nvarchar(2)), \
+                 CAST(database_id AS nvarchar(11)) FROM sys.databases WHERE name = N'{lit}'"
+            ))
+            .await;
+        line(
+            "state, user_access, auto_close, created, HAS_DBACCESS, id",
+            &row,
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let again = self
+            .texts(&format!(
+                "SELECT state_desc FROM sys.databases WHERE name = N'{lit}'"
+            ))
+            .await;
+        line("state 1 s later", &again);
+        let Some(id) = row
+            .ok()
+            .and_then(|r| r.first().and_then(|c| c.get(5).cloned().flatten()))
+            .and_then(|id| id.parse::<i32>().ok())
+        else {
+            return out;
+        };
+        let mut holders = Vec::new();
+        for (label, sql) in [
+            (
+                "sessions (id, login, status, program)",
+                format!(
+                    "SELECT CAST(session_id AS nvarchar(11)), login_name, status, program_name \
+                     FROM sys.dm_exec_sessions WHERE database_id = {id}"
+                ),
+            ),
+            (
+                "requests (session, command, wait_type, blocked by)",
+                format!(
+                    "SELECT CAST(session_id AS nvarchar(11)), command, wait_type, \
+                     CAST(blocking_session_id AS nvarchar(11)) \
+                     FROM sys.dm_exec_requests WHERE database_id = {id}"
+                ),
+            ),
+            (
+                "locks (session, resource, mode, status)",
+                format!(
+                    "SELECT CAST(request_session_id AS nvarchar(11)), resource_type, \
+                     request_mode, request_status FROM sys.dm_tran_locks \
+                     WHERE resource_database_id = {id}"
+                ),
+            ),
+        ] {
+            let got = self.texts(&sql).await;
+            for r in got.iter().flatten() {
+                if let Some(Ok(sid)) = r.first().cloned().flatten().map(|s| s.parse::<i32>())
+                    && !holders.contains(&sid)
+                {
+                    holders.push(sid);
+                }
+            }
+            line(label, &got);
+        }
+        for sid in holders {
+            let got = self
+                .texts(&format!(
+                    "SELECT event_info FROM sys.dm_exec_input_buffer({sid}, NULL)"
+                ))
+                .await;
+            line(&format!("input buffer of session {sid}"), &got);
+        }
+        out
+    }
 }
+
+/// The unbracketed name of the first `database [...]` a check message names, if any.
+fn named_database(message: &str) -> Option<String> {
+    let rest = &message[message.find("database [")? + "database [".len()..];
+    Some(rest[..rest.find(']')?].to_owned())
+}
+
+/// Runs `case`, true when it finished without a panic; the panic's own message is printed by
+/// the hook as usual.
+pub async fn passes(case: impl Future<Output = ()>) -> bool {
+    AssertUnwindSafe(case).catch_unwind().await.is_ok()
+}
+
+/// Runs each named case on `$server` in turn, every one even after a failure, then fails
+/// naming every case that panicked.
+#[allow(
+    unused_macros,
+    reason = "only the files that run cases on their own server use it"
+)]
+macro_rules! run_cases {
+    ($server:expr; $($case:ident),+ $(,)?) => {{
+        let mut failed: Vec<&str> = Vec::new();
+        $(
+            if !crate::support::ai_ms::passes($case($server)).await {
+                failed.push(stringify!($case));
+            }
+        )+
+        assert!(failed.is_empty(), "failed cases: {failed:?}");
+    }};
+}
+#[allow(
+    unused_imports,
+    reason = "only the files that run cases on their own server use it"
+)]
+pub(crate) use run_cases;

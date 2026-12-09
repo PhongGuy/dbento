@@ -1,17 +1,26 @@
 //! SQL Server AI sessions: the main login switches to `ai.user` for good, and the check refuses
-//! a session that could read a hidden column. These share one server whose master, msdb and
-//! tempdb every check scans: a test that creates a module there or changes server or database
-//! security settings belongs in `ai_access_ms_server.rs` on `mssql_fresh`.
+//! a session that could read a hidden column. Pass A scans every database on the server, so the
+//! cases run one after another on one throwaway server, each in its own database.
+#![allow(
+    clippy::missing_assert_message,
+    reason = "the cases are tests run by this file's one test, unchanged from when each was its own"
+)]
 use dbento_core::{AiAccessError, ConnectError, ExecuteError, Limits, ReadOnlyEnforcement};
+use dbento_testkit::MsDb;
 
-use crate::support::ai_ms::{AI, AiMs, EMAIL};
+use crate::support::ai_ms::{AI, AiMs, EMAIL, run_cases};
 use crate::support::ai_my::cell;
 use crate::support::run;
 
 #[tokio::test]
-async fn every_ai_session_runs_as_ai_user_read_only_or_not() {
+async fn ai_session_cases_on_a_throwaway_server() {
     dbento_testkit::skip_without_mssql!();
-    let fx = AiMs::new().await;
+    let server = dbento_testkit::mssql_fresh().await;
+    run_cases!(&server; every_ai_session_runs_as_ai_user_read_only_or_not, the_read_only_level_follows_what_ai_user_can_write, an_approved_write_runs_as_ai_user_and_the_database_judges_it, a_missing_ai_user_is_a_connect_error_naming_the_key, a_correct_setup_passes_and_the_server_refuses_every_read_of_the_column, a_typo_or_a_table_the_ai_cannot_see_is_unseen, a_readable_column_an_owner_or_a_database_permission_fails, db_datareader_with_a_column_deny_passes, a_temporal_tables_history_is_held_to_the_same_rule);
+}
+
+async fn every_ai_session_runs_as_ai_user_read_only_or_not(server: &MsDb) {
+    let fx = AiMs::on_server(server).await;
     for read_only in [true, false] {
         let mut s = fx.ai(&[], read_only).await;
         assert_eq!(
@@ -33,10 +42,8 @@ async fn every_ai_session_runs_as_ai_user_read_only_or_not() {
     }
 }
 
-#[tokio::test]
-async fn the_read_only_level_follows_what_ai_user_can_write() {
-    dbento_testkit::skip_without_mssql!();
-    let fx = AiMs::new().await;
+async fn the_read_only_level_follows_what_ai_user_can_write(server: &MsDb) {
+    let fx = AiMs::on_server(server).await;
     let s = fx.ai(&[], true).await;
     assert_eq!(
         s.read_only_enforcement(),
@@ -67,10 +74,8 @@ async fn the_read_only_level_follows_what_ai_user_can_write() {
     );
 }
 
-#[tokio::test]
-async fn an_approved_write_runs_as_ai_user_and_the_database_judges_it() {
-    dbento_testkit::skip_without_mssql!();
-    let fx = AiMs::new().await;
+async fn an_approved_write_runs_as_ai_user_and_the_database_judges_it(server: &MsDb) {
+    let fx = AiMs::on_server(server).await;
     fx.exec("GRANT INSERT ON dbo.t TO dbento_ai").await;
     let mut s = fx.ai(&[], false).await;
     run(
@@ -95,10 +100,8 @@ async fn an_approved_write_runs_as_ai_user_and_the_database_judges_it() {
     );
 }
 
-#[tokio::test]
-async fn a_missing_ai_user_is_a_connect_error_naming_the_key() {
-    dbento_testkit::skip_without_mssql!();
-    let fx = AiMs::new().await;
+async fn a_missing_ai_user_is_a_connect_error_naming_the_key(server: &MsDb) {
+    let fx = AiMs::on_server(server).await;
     fx.exec("DROP USER dbento_ai").await;
     match fx.try_ai("", &[], true).await {
         Err(ConnectError::Open { message, .. }) => assert!(
@@ -110,10 +113,8 @@ async fn a_missing_ai_user_is_a_connect_error_naming_the_key() {
     }
 }
 
-#[tokio::test]
-async fn a_correct_setup_passes_and_the_server_refuses_every_read_of_the_column() {
-    dbento_testkit::skip_without_mssql!();
-    let fx = AiMs::new().await;
+async fn a_correct_setup_passes_and_the_server_refuses_every_read_of_the_column(server: &MsDb) {
+    let fx = AiMs::on_server(server).await;
     for sql in [
         "ALTER TABLE dbo.t ADD v nvarchar(50) NULL",
         "GRANT SELECT, UPDATE ON dbo.t (v) TO dbento_ai",
@@ -161,10 +162,8 @@ async fn a_correct_setup_passes_and_the_server_refuses_every_read_of_the_column(
     s.close().await.unwrap_or_else(|e| panic!("close: {e}"));
 }
 
-#[tokio::test]
-async fn a_typo_or_a_table_the_ai_cannot_see_is_unseen() {
-    dbento_testkit::skip_without_mssql!();
-    let fx = AiMs::new().await;
+async fn a_typo_or_a_table_the_ai_cannot_see_is_unseen(server: &MsDb) {
+    let fx = AiMs::on_server(server).await;
     assert_eq!(
         fx.check(&["dbo.t.emial"]).await,
         Err(AiAccessError::UnseenColumn {
@@ -182,10 +181,8 @@ async fn a_typo_or_a_table_the_ai_cannot_see_is_unseen() {
     );
 }
 
-#[tokio::test]
-async fn a_readable_column_an_owner_or_a_database_permission_fails() {
-    dbento_testkit::skip_without_mssql!();
-    let fx = AiMs::new().await;
+async fn a_readable_column_an_owner_or_a_database_permission_fails(server: &MsDb) {
+    let fx = AiMs::on_server(server).await;
     fx.exec("REVOKE SELECT ON dbo.t (email) FROM dbento_ai")
         .await;
     fx.exec("GRANT SELECT ON dbo.t TO dbento_ai").await;
@@ -194,14 +191,14 @@ async fn a_readable_column_an_owner_or_a_database_permission_fails() {
         matches!(got, Err(AiAccessError::ColumnPrivilege { .. })),
         "{got:?}"
     );
-    let fx = AiMs::new().await;
+    let fx = AiMs::on_server(server).await;
     fx.exec("ALTER ROLE db_owner ADD MEMBER dbento_ai").await;
     let got = fx.check(EMAIL).await;
     assert!(
         matches!(got, Err(AiAccessError::Superuser { .. })),
         "{got:?}"
     );
-    let fx = AiMs::new().await;
+    let fx = AiMs::on_server(server).await;
     fx.exec("GRANT SHOWPLAN TO dbento_ai").await;
     let got = fx.check(EMAIL).await;
     assert!(
@@ -210,19 +207,15 @@ async fn a_readable_column_an_owner_or_a_database_permission_fails() {
     );
 }
 
-#[tokio::test]
-async fn db_datareader_with_a_column_deny_passes() {
-    dbento_testkit::skip_without_mssql!();
-    let fx = AiMs::new().await;
+async fn db_datareader_with_a_column_deny_passes(server: &MsDb) {
+    let fx = AiMs::on_server(server).await;
     fx.exec("ALTER ROLE db_datareader ADD MEMBER dbento_ai")
         .await;
     fx.check(EMAIL).await.unwrap_or_else(|e| panic!("{e}"));
 }
 
-#[tokio::test]
-async fn a_temporal_tables_history_is_held_to_the_same_rule() {
-    dbento_testkit::skip_without_mssql!();
-    let fx = AiMs::new().await;
+async fn a_temporal_tables_history_is_held_to_the_same_rule(server: &MsDb) {
+    let fx = AiMs::on_server(server).await;
     fx.exec(
         "CREATE TABLE dbo.tt (id int PRIMARY KEY, email nvarchar(50), \
          vf datetime2 GENERATED ALWAYS AS ROW START NOT NULL, vt datetime2 GENERATED ALWAYS AS ROW END NOT NULL, \

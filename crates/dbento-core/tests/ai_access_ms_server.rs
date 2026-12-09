@@ -1,22 +1,25 @@
 //! Everything that changes server- or database-wide security state, in one function on one
-//! throwaway server, so no concurrent check on the shared server sees it. Steps run in order.
+//! throwaway server, so no concurrent check on the shared server sees it. Steps run in order on
+//! one fixture database.
 use dbento_core::AiAccessError;
 
 use crate::support::ai_ms::AiMs;
-use crate::support::ai_ms::EMAIL;
+use crate::support::ai_ms::{EMAIL, run_cases};
 
 #[tokio::test]
 async fn server_wide_cases_on_a_throwaway_server() {
     dbento_testkit::skip_without_mssql!();
     let fx = AiMs::on(dbento_testkit::mssql_fresh().await).await;
-    clean_image_has_no_switching_module_or_setting(&fx).await;
-    a_master_view_does_not_chain_into_the_user_database(&fx).await;
-    a_guest_database_is_reachable_after_the_switch(&fx).await;
-    a_viewer_login_sees_signatures_and_execute_as(&fx).await;
-    a_restricted_main_login_needs_view_any_definition(&fx).await;
-    each_setting_fails_the_check(&fx).await;
-    a_switching_module_behind_a_chain_fails_the_check(&fx).await;
-    a_held_single_user_database_refuses_the_check(&fx).await;
+    run_cases!(&fx;
+        clean_image_has_no_switching_module_or_setting,
+        a_master_view_does_not_chain_into_the_user_database,
+        a_guest_database_is_reachable_after_the_switch,
+        a_viewer_login_sees_signatures_and_execute_as,
+        a_restricted_main_login_needs_view_any_definition,
+        each_setting_fails_the_check,
+        a_switching_module_behind_a_chain_fails_the_check,
+        a_held_single_user_database_refuses_the_check,
+    );
 }
 
 // A1, A2 and A4 on a clean image: nothing in master, msdb or tempdb outside Microsoft's own
@@ -328,8 +331,8 @@ async fn a_switching_module_behind_a_chain_fails_the_check(fx: &AiMs) {
     );
 }
 
-// A0: while another session is in a SINGLE_USER database even sa cannot open it, so the check
-// waits briefly, then refuses naming it rather than skip a database it could not read.
+// Pass A never opens a SINGLE_USER database, where it could take the only connection, so the
+// check refuses at once naming it rather than skip a database it did not read.
 async fn a_held_single_user_database_refuses_the_check(fx: &AiMs) {
     fx.exec("CREATE DATABASE dbento_solo").await;
     fx.exec("ALTER DATABASE dbento_solo SET SINGLE_USER").await;
