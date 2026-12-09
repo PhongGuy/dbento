@@ -364,3 +364,37 @@ async fn mariadb_hides_the_whole_table_and_refuses_handler() {
     assert_eq!(e["code"], "ai_access", "{e}");
     assert!(message(&e).contains("HANDLER"), "{e}");
 }
+
+#[tokio::test]
+async fn sql_server_mcp_runs_as_ai_user_and_the_server_refuses_the_column() {
+    dbento_testkit::skip_without_mssql!();
+    // The check scans every database on the server, so it gets a server of its own.
+    let db = dbento_testkit::mssql_fresh().await;
+    for sql in [
+        "CREATE TABLE dbo.t (id int PRIMARY KEY, name nvarchar(20), email nvarchar(50))",
+        "INSERT dbo.t VALUES (1, N'n1', N'alice@x.com')",
+        "CREATE USER dbento_ai WITHOUT LOGIN",
+        "GRANT SELECT ON dbo.t (id, name) TO dbento_ai",
+        "DENY SELECT ON dbo.t (email) TO dbento_ai",
+    ] {
+        db.scalar(sql).await;
+    }
+    let extra =
+        "tls = \"off\"\n[connections.ms.ai]\nuser = \"dbento_ai\"\nhidden = [\"dbo.t.email\"]";
+    let server = TestServer::mssql(&db, extra).await;
+    let ok = server
+        .ok(
+            "query",
+            json!({"connection": "ms", "sql": "SELECT USER_NAME() AS u, name FROM dbo.t"}),
+        )
+        .await;
+    assert!(ok.to_string().contains("dbento_ai"), "{ok}");
+    let e = server
+        .err(
+            "query",
+            json!({"connection": "ms", "sql": "SELECT email FROM dbo.t"}),
+        )
+        .await;
+    assert!(!message(&e).is_empty(), "{e}");
+    assert!(!e.to_string().contains("alice@x.com"), "{e}");
+}

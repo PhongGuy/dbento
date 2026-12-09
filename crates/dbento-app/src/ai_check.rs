@@ -112,7 +112,7 @@ pub async fn check_ai_access(spec: &RunnerSpec) -> AiCheck {
 // database of a `parent/db` family hides nothing here.
 fn hidden_count(conn: &ConnectionConfig) -> usize {
     let applies = |h: &&HiddenColumn| match conn.database() {
-        Some(d) => h.applies_to(d),
+        Some(d) => h.applies_on(conn.engine(), d),
         None => h.database().is_none(),
     };
     conn.ai()
@@ -120,7 +120,8 @@ fn hidden_count(conn: &ConnectionConfig) -> usize {
 }
 
 // Resolves the AI session's secrets as the runner resolves a tab's, on the blocking pool, with
-// `ai_session_secrets` in place of the main secret, so an `ai.user` never reads the main one.
+// `ai_session_secrets` in place of the main secret, so an `ai.user` never reads the main one
+// (except on SQL Server, whose main login impersonates `ai.user`).
 async fn resolve_ai(spec: &RunnerSpec) -> Result<AiResolved, AiCheck> {
     let (ws, store, env, name, ssh) = (
         Arc::clone(&spec.workspace),

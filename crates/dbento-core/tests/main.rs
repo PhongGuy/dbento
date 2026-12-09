@@ -8,6 +8,10 @@
 #![warn(clippy::wildcard_enum_match_arm)]
 
 mod ai_access_cost;
+mod ai_access_ms;
+mod ai_access_ms_premise;
+mod ai_access_ms_rules;
+mod ai_access_ms_server;
 mod ai_access_my;
 mod ai_access_my_global;
 mod ai_access_my_matrix;
@@ -171,6 +175,7 @@ mod rowedit_pg_torture;
 mod rowedit_reread;
 mod rowedit_sqlite;
 mod rowedit_target;
+mod run_cases_stack;
 mod s3_browse;
 mod s3_crate;
 mod s3_engine;

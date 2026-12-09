@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 
 use anyhow::{Context, bail};
 use dbento_core::{
-    Adopted, ConnectError, ConnectionConfig, EnvTarget, EnvTargets, EnvUse, FileEnvTargets,
+    Adopted, ConnectError, ConnectionConfig, Engine, EnvTarget, EnvTargets, EnvUse, FileEnvTargets,
     HintAudience, KeychainStore, Secret, SecretError, SecretKey, SecretSource, SecretStore,
     SshHome, StatePaths, TimedStore, Workspace, ai_password_env_var, database_env_var,
     env_target_fix, is_env_secret_name, jump_password_env_var, pin_env_target, pinned_env_uses,
@@ -285,6 +285,11 @@ pub(crate) fn ai_connection<'w>(
     })?;
     if conn.ai().and_then(|ai| ai.user()).is_none() {
         bail!("connection {name:?} has no ai.user, so there is no AI password");
+    }
+    if conn.engine() == Engine::Mssql {
+        bail!(
+            "connection {name:?} is SQL Server, whose AI sessions log in with the main password and impersonate ai.user, so there is no AI password"
+        );
     }
     Ok(conn)
 }
@@ -1945,5 +1950,26 @@ mod tests {
             !unresolved.contains("DBENTO_SSH_PASSWORD_TUN is set"),
             "{unresolved}"
         );
+    }
+
+    #[test]
+    fn sql_server_has_no_ai_password_to_set_or_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = "dbento = 1\n[connections.ms]\nengine = \"mssql\"\nhost = \"h\"\nuser = \"u\"\n[connections.ms.ai]\nuser = \"dbento_ai\"\n";
+        std::fs::write(dir.path().join("dbento.toml"), toml).unwrap();
+        let ws = Workspace::open(dir.path()).unwrap();
+        let store = MemoryStore::new();
+        let secret = read_secret(&mut "ai-pw\n".as_bytes()).unwrap();
+        let err = set_ai_password(&ws, "ms", &store, &secret)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("SQL Server") && err.contains("main password"),
+            "{err}"
+        );
+        let err = delete_ai_password(&ws, "ms", &store)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("SQL Server"), "{err}");
     }
 }

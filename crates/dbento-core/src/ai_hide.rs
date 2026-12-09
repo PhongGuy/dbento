@@ -1,5 +1,7 @@
 //! Which table column a "Hide from AI" names, whether `ai.hidden` already hides it, and the
-//! Postgres or MySQL grants that make the AI login's privileges match the list.
+//! Postgres, MySQL or SQL Server grants that make the AI login's privileges match the list.
+
+mod mssql;
 
 use crate::introspect::{RelationKind, RelationRef, quote_ident};
 use crate::workspace::{ConnectionConfig, Engine, HiddenColumn, Workspace};
@@ -71,7 +73,7 @@ pub fn ai_column_state(
     }
 }
 
-// The entry naming the column. A Postgres entry carries the database when the declared entry
+// The entry naming the column. A Postgres or SQL Server entry carries the database when the declared entry
 // that owns `ai` has `databases`, since its list then serves every child database.
 fn target(
     ws: &Workspace,
@@ -82,9 +84,8 @@ fn target(
 ) -> Result<HiddenColumn, AiHideRefusal> {
     let engine = conn.engine();
     match engine {
-        Engine::Postgres | Engine::Sqlite | Engine::Mysql => {}
-        Engine::Mssql
-        | Engine::Duckdb
+        Engine::Postgres | Engine::Sqlite | Engine::Mysql | Engine::Mssql => {}
+        Engine::Duckdb
         | Engine::Mongodb
         | Engine::Surrealdb
         | Engine::Redis
@@ -134,8 +135,8 @@ fn target(
 }
 
 /// The statements that leave the AI login reading exactly the columns of `rel` that
-/// `ai.hidden` does not hide, `columns` in table order. None unless Postgres or MySQL with
-/// `ai.user`.
+/// `ai.hidden` does not hide, `columns` in table order. None unless Postgres, MySQL or SQL
+/// Server with `ai.user`.
 pub fn ai_guidance(
     conn: &ConnectionConfig,
     rel: &RelationRef,
@@ -144,8 +145,8 @@ pub fn ai_guidance(
     match conn.engine() {
         Engine::Postgres => {}
         Engine::Mysql => return mysql_guidance(conn, rel, columns),
+        Engine::Mssql => return mssql::guidance(conn, rel, columns),
         Engine::Sqlite
-        | Engine::Mssql
         | Engine::Duckdb
         | Engine::Mongodb
         | Engine::Surrealdb

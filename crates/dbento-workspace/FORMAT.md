@@ -378,7 +378,7 @@ from `~/.ssh/config` on that first server is refused alongside a proxy.
 
 ## AI access
 
-A `postgres`, `sqlite`, `mysql` or `mariadb` connection may carry an `ai` sub-table that shapes
+A `postgres`, `sqlite`, `mysql`, `mariadb` or `mssql` (SQL Server) connection may carry an `ai` sub-table that shapes
 every MCP session on it: the login those sessions use, and the columns whose values the AI may not
 read.
 
@@ -390,13 +390,16 @@ hidden = ["public.users.email", "public.users.ssn"]
 
 | Key | Meaning |
 | --- | --- |
-| `user` | Postgres, MySQL and MariaDB: the login every MCP session uses instead of the connection's `user`. Required when `hidden` is not empty. It needs its own password in the keychain, never the main one. |
+| `user` | Postgres, MySQL and MariaDB: the login every MCP session uses instead of the connection's `user`. Required when `hidden` is not empty. It needs its own password in the keychain, never the main one. SQL Server: a database user, ideally `CREATE USER ... WITHOUT LOGIN`, which every AI session impersonates after the main login, with no password of its own. |
 | `hidden` | the columns the AI may not read, as exact names with no patterns. Defaults to none. |
 
 Names in `hidden`:
 
 - Postgres: `schema.table.column`, or `database.schema.table.column` to apply to that database
   only. SQLite: `table.column`, in the `main` schema.
+- SQL Server: the Postgres form. Every part, the database included, matches ignoring ASCII case,
+  so `dbo.t.email` and `DBO.T.Email` are the same column; on a case-sensitive collation a name
+  cased differently from the server's fails the check as unseen.
 - MySQL and MariaDB: exactly three parts, `database.table.column`. The database and table match
   as written and the column ignoring ASCII case, as the server resolves them; on a server with
   `lower_case_table_names` set, a differently cased database or table name fails the check.
@@ -414,9 +417,9 @@ values are hidden.
 
 Refused with `invalid-ai` when the file is read:
 
-- `ai` on an engine other than `postgres`, `sqlite`, `mysql` or `mariadb`;
+- `ai` on an engine other than `postgres`, `sqlite`, `mysql`, `mariadb` or `mssql`;
 - `ai.user` on `sqlite`, or an empty or blank `ai.user`;
-- a non-empty `hidden` on `postgres` or `mysql` without `ai.user`;
+- a non-empty `hidden` on `postgres`, `mysql` or `mssql` without `ai.user`;
 - `ai` on a connection with `tls_cert`, since the same client certificate would log the AI in as
   the main user.
 

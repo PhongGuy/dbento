@@ -75,14 +75,10 @@ fn no_ai_table_means_none_and_an_empty_one_is_allowed() {
 
 #[test]
 fn engines_without_hidden_columns_refuse_an_ai_table() {
-    for body in [
-        "[connections.c]\nengine = \"mssql\"\nhost = \"h\"\nuser = \"u\"\n",
-        "[connections.c]\nengine = \"duckdb\"\npath = \"x.duckdb\"\n",
-    ] {
-        let (code, text) = refusal(&format!("{body}[connections.c.ai]\nhidden = [\"a.b.c\"]\n"));
-        assert_eq!(code, "invalid-ai", "{body}: {text}");
-        assert!(text.contains("`ai` is not valid for"), "{text}");
-    }
+    let body = "[connections.c]\nengine = \"duckdb\"\npath = \"x.duckdb\"\n";
+    let (code, text) = refusal(&format!("{body}[connections.c.ai]\nhidden = [\"a.b.c\"]\n"));
+    assert_eq!(code, "invalid-ai", "{body}: {text}");
+    assert!(text.contains("`ai` is not valid for"), "{text}");
 }
 
 #[test]
@@ -309,4 +305,69 @@ fn a_mysql_client_certificate_still_refuses_an_ai_table() {
     ));
     assert_eq!(code, "invalid-ai", "{text}");
     assert!(text.contains("tls_cert"), "{text}");
+}
+
+const MS: &str = "[connections.c]\nengine = \"mssql\"\nhost = \"h\"\nuser = \"u\"\n";
+
+#[test]
+fn a_sql_server_ai_table_takes_postgres_names_and_needs_a_user() {
+    for base in [MS.to_owned(), MS.replace("mssql", "sqlserver")] {
+        let c = conn(&format!(
+            "{base}[connections.c.ai]\nuser = \"dbento_ai\"\nhidden = [\"dbo.users.email\", 'app.dbo.\"odd.t\".c']\n"
+        ));
+        let ai = c.ai().unwrap();
+        let h = &ai.hidden()[0];
+        assert_eq!(
+            (h.database(), h.schema(), h.table(), h.column()),
+            (None, Some("dbo"), "users", "email")
+        );
+        assert_eq!(ai.hidden()[1].to_string(), "app.dbo.\"odd.t\".c");
+        let (code, text) = refusal(&format!(
+            "{base}[connections.c.ai]\nhidden = [\"dbo.users.email\"]\n"
+        ));
+        assert_eq!(code, "invalid-ai", "{text}");
+        assert!(text.contains("`ai.user`"), "{text}");
+        let err = open(&format!(
+            "{base}[connections.c.ai]\nuser = \"a\"\nhidden = [\"users.email\"]\n"
+        ))
+        .unwrap_err();
+        assert_eq!(err.code(), "invalid-hidden");
+        assert!(err.to_string().contains("schema.table.column"), "{err}");
+    }
+}
+
+#[test]
+fn sql_server_duplicates_and_matching_ignore_case() {
+    for pair in [
+        "\"dbo.t.email\", \"DBO.T.EMAIL\"",
+        "\"app.dbo.t.c\", \"APP.dbo.t.c\"",
+    ] {
+        let err = open(&format!(
+            "{MS}[connections.c.ai]\nuser = \"a\"\nhidden = [{pair}]\n"
+        ))
+        .unwrap_err();
+        assert_eq!(err.code(), "invalid-hidden", "{pair}");
+        assert!(err.to_string().contains("twice"), "{err}");
+    }
+    let c = conn(&format!(
+        "{MS}[connections.c.ai]\nuser = \"a\"\nhidden = [\"dbo.users.email\", \"app.dbo.orders.card\"]\n"
+    ));
+    let ai = c.ai().unwrap();
+    assert!(ai.hides(Engine::Mssql, None, "DBO", "Users", "EMAIL"));
+    assert!(ai.hides(Engine::Mssql, Some("crm"), "dbo", "users", "email"));
+    assert!(ai.hides(Engine::Mssql, Some("APP"), "dbo", "orders", "Card"));
+    assert!(!ai.hides(Engine::Mssql, Some("crm"), "dbo", "orders", "card"));
+    assert!(!ai.hides(Engine::Mssql, None, "dbo", "orders", "card"));
+    let four = HiddenColumn::parse("app.dbo.t.c", Engine::Mssql).unwrap();
+    assert!(four.applies_on(Engine::Mssql, "APP"));
+    assert!(!four.applies_on(Engine::Postgres, "APP"));
+    assert!(four.applies_on(Engine::Postgres, "app"));
+}
+
+#[test]
+fn a_multi_database_sql_server_connection_needs_four_part_names() {
+    let base = format!("{MS}databases = [\"app\"]\n[connections.c.ai]\nuser = \"dbento_ai\"\n");
+    let err = open(&format!("{base}hidden = [\"dbo.t.email\"]\n")).unwrap_err();
+    assert_eq!(err.code(), "invalid-hidden", "{err}");
+    open(&format!("{base}hidden = [\"app.dbo.t.email\"]\n")).unwrap();
 }

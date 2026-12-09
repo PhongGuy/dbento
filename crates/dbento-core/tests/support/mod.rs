@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+pub mod ai_ms;
 pub mod ai_my;
 pub mod ai_pg;
 

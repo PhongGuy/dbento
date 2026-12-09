@@ -94,7 +94,8 @@ pub struct SessionOptions {
 }
 
 /// Marks a session as the AI's: on a connection with an `ai` table, connect logs in as `ai.user`
-/// (Postgres, MySQL) or installs the authorizer (SQLite), then runs [`crate::verify_ai_access`].
+/// (Postgres, MySQL), logs in with the main secret and impersonates `ai.user` (SQL Server), or
+/// installs the authorizer (SQLite), then runs [`crate::verify_ai_access`].
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct AiLogin {
@@ -102,7 +103,8 @@ pub struct AiLogin {
 }
 
 impl AiLogin {
-    /// An AI identity with the AI login's password, if the connection's `ai.user` needs one.
+    /// An AI identity with the AI login's password, if the connection's `ai.user` needs one;
+    /// SQL Server never reads it.
     pub fn new(secret: Option<Secret>) -> AiLogin {
         AiLogin { secret }
     }
@@ -956,14 +958,15 @@ pub async fn connect(
     }
     let (ssh_secrets, proxy_secret) =
         split_proxy_secret(conn.ssh().is_some(), opts.ssh_secrets, opts.proxy_secret);
-    // An AI session on a connection with an `ai` table: only Postgres, SQLite and MySQL can
-    // enforce it, so any other engine fails closed before dialling. An `ai.user` brings its own
-    // password, and the driver logs in as that user.
+    // An AI session on a connection with an `ai` table: only Postgres, SQLite, MySQL and SQL
+    // Server can enforce it, so any other engine fails closed before dialling. An `ai.user`
+    // brings its own password and the driver logs in as that user, except on SQL Server, where
+    // the main login signs in and then impersonates `ai.user`.
     let ai = opts.ai.zip(conn.ai());
     if ai.is_some()
         && !matches!(
             conn.engine(),
-            Engine::Postgres | Engine::Sqlite | Engine::Mysql
+            Engine::Postgres | Engine::Sqlite | Engine::Mysql | Engine::Mssql
         )
     {
         return Err(ConnectError::AiAccess {
@@ -976,7 +979,9 @@ pub async fn connect(
         });
     }
     let secret = match &ai {
-        Some((login, config)) if config.user().is_some() => login.secret.clone(),
+        Some((login, config)) if config.user().is_some() && conn.engine() != Engine::Mssql => {
+            login.secret.clone()
+        }
         Some(_) | None => secret,
     };
     let mut params = ConnectParams {
@@ -1233,15 +1238,25 @@ pub struct Session {
     ssh: Option<Arc<SshLink>>,
 }
 
+/// The verdict for an engine without a hidden-column check: it fails closed.
+fn unchecked_engine(engine: Engine) -> Result<(), AiAccessError> {
+    Err(AiAccessError::CheckFailed {
+        message: format!("hidden columns are not supported on {}", engine.name()),
+    })
+}
+
 impl Session {
-    /// The hidden-column check for this session's engine: Postgres, SQLite and MySQL have one;
-    /// validation refuses `ai` on the others, so reaching them fails closed.
+    /// The hidden-column check for this session's engine: Postgres, SQLite, MySQL and SQL
+    /// Server have one; any other engine goes through `unchecked_engine`.
     pub(crate) async fn ai_check(&mut self, ai: &AiConfig) -> Result<(), AiAccessError> {
         if let SessionInner::Postgres(d) = &mut self.inner {
             return crate::ai_access::postgres(d, ai).await;
         }
         if let SessionInner::Mysql(d) = &mut self.inner {
             return crate::ai_access::mysql::check(d, ai).await;
+        }
+        if let SessionInner::Mssql(d) = &mut self.inner {
+            return crate::ai_access::mssql::check(d, ai).await;
         }
         if let SessionInner::Sqlite(d) = &mut self.inner {
             let hidden = ai.hidden().to_vec();
@@ -1254,12 +1269,7 @@ impl Session {
                     })
                 });
         }
-        Err(AiAccessError::CheckFailed {
-            message: format!(
-                "hidden columns are not supported on {}",
-                self.engine().name()
-            ),
-        })
+        unchecked_engine(self.engine())
     }
 
     /// The session's engine.
@@ -2934,5 +2944,13 @@ mod tests {
         assert!(secrets.proxy_password.is_none());
         assert!(matches!(dialer(None, proxy, left), Dialer::Proxy(_)));
         assert!(matches!(dialer(None, None, None), Dialer::Direct));
+    }
+
+    #[test]
+    fn an_engine_without_its_check_fails_closed() {
+        assert!(matches!(
+            unchecked_engine(Engine::Duckdb),
+            Err(AiAccessError::CheckFailed { message }) if message.contains("not supported on")
+        ));
     }
 }

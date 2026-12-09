@@ -2,6 +2,7 @@
 //! cutting each response's token stream into items. It ends when the session drops its
 //! request sender.
 
+use std::cell::Cell;
 use std::fmt::Display;
 use std::future::Future;
 use std::pin::{Pin, pin};
@@ -23,6 +24,7 @@ use super::{
     ATTENTION_BOUND, CONNECT_TIMEOUT, MssqlCancel, Stop, StreamError, connect_error,
     database_error, product_version, stream_error,
 };
+use crate::ai_access::mssql::{MsCatalog, pass_a};
 use crate::classify::mssql::{mssql_changes_settings, mssql_classification, mssql_single_query};
 use crate::introspect::{quote_ident, quote_literal};
 use crate::ranges::mssql_ranges;
@@ -33,7 +35,7 @@ use crate::session::{
 use crate::ssh::Dialer;
 use crate::ssh::stream::{DbStream, DialError, dial};
 use crate::value::{BatchBuilder, ColumnInfo, ResultBatch};
-use crate::workspace::Engine;
+use crate::workspace::{Engine, HiddenColumn};
 
 type MsClient = Client<Compat<DbStream>>;
 
@@ -109,11 +111,21 @@ pub(crate) struct Rules {
     pub(crate) reader: Option<String>,
     /// The driver's flag, set before a batch with a USE or session SET is sent.
     pub(crate) settings_changed: Arc<AtomicBool>,
+    /// The user every AI session impersonates after the main login; `reader` is then None.
+    pub(crate) ai: Option<AiSwitch>,
+}
+
+/// The database user an AI session switches to for good, its connection's `ai.user`, and the
+/// connection's `ai.hidden`; pass A runs as the main login first when `hidden` is non-empty.
+pub(crate) struct AiSwitch {
+    pub(crate) user: String,
+    pub(crate) hidden: Vec<HiddenColumn>,
 }
 
 /// Starts the session's thread on a current-thread runtime of its own and waits for its
-/// login; returns the session's request channel and its cancel, built on the logged-in client.
-/// `host` is the configured host errors name; the socket opens to `dial` through `dialer`.
+/// login and any AI switch; returns the session's request channel, its cancel, built on the
+/// logged-in client, and whether the database refuses the session's writes. `host` is the
+/// configured host errors name; the socket opens to `dial` through `dialer`.
 pub(crate) async fn start(
     config: Config,
     host: String,
@@ -121,7 +133,7 @@ pub(crate) async fn start(
     target: String,
     rules: Rules,
     dialer: Dialer,
-) -> Result<(mpsc::UnboundedSender<Request>, ServerInfo, Arc<MssqlCancel>), ConnectError> {
+) -> Result<Opened, ConnectError> {
     let open = |message: String| ConnectError::Open { message };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -143,23 +155,53 @@ pub(crate) async fn start(
                 );
                 let opened = tokio::time::timeout(CONNECT_TIMEOUT, sign_in)
                     .await
-                    .unwrap_or_else(|_| {
-                        Err(open(format!(
-                            "{target}: the server did not answer within {} s",
-                            CONNECT_TIMEOUT.as_secs()
-                        )))
-                    });
+                    .unwrap_or_else(|_| Err(unanswered(&target)));
                 // Only the session holds the SSH link once logged in, so dropping it ends SSH.
                 drop(dialer);
                 match opened {
-                    Ok((client, server, database)) => {
+                    Ok((mut client, server, database)) => {
                         let cancel = Arc::new(MssqlCancel::new(client.attention_handle()));
-                        if opened_tx.send(Ok((server, Arc::clone(&cancel)))).is_ok() {
-                            let session = Thread {
-                                cancel,
-                                rules,
-                                database,
-                            };
+                        let session = Thread {
+                            cancel: Arc::clone(&cancel),
+                            refuses_writes: Cell::new(database_refuses(
+                                rules.read_only,
+                                rules.reader.is_some(),
+                            )),
+                            rules,
+                            database,
+                        };
+                        // An AI session passes pass A as the main login, then leaves it for
+                        // `ai.user` before it answers, so no AI statement ever runs as the login
+                        // and nothing runs between the check and the switch.
+                        let switched = match &session.rules.ai {
+                            None => Ok(()),
+                            Some(ai) => {
+                                let mut cat = ThreadCatalog {
+                                    client: &mut client,
+                                    session: &session,
+                                    lost: false,
+                                };
+                                match pass_a::run(&mut cat, &ai.hidden, &ai.user).await {
+                                    Err(error) => Err(ConnectError::AiAccess { error }),
+                                    Ok(()) => {
+                                        let switch = become_ai(&mut client, &target, &ai.user);
+                                        tokio::time::timeout(CONNECT_TIMEOUT, switch)
+                                            .await
+                                            .unwrap_or_else(|_| Err(unanswered(&target)))
+                                            .map(|cannot| {
+                                                let read_only = session.rules.read_only;
+                                                session
+                                                    .refuses_writes
+                                                    .set(database_refuses(read_only, cannot));
+                                            })
+                                    }
+                                }
+                            }
+                        };
+                        let answer = switched
+                            .map(|()| (server, Arc::clone(&cancel), session.refuses_writes.get()));
+                        let ok = answer.is_ok();
+                        if opened_tx.send(answer).is_ok() && ok {
                             serve(client, &session, rx).await;
                         }
                     }
@@ -170,11 +212,30 @@ pub(crate) async fn start(
             });
         })
         .map_err(|e| open(format!("cannot start the SQL Server thread: {e}")))?;
-    let (server, cancel) = opened_rx
+    let (server, cancel, refuses_writes) = opened_rx
         .await
         .map_err(|_| open("the SQL Server thread stopped while connecting".to_owned()))??;
-    Ok((requests, server, cancel))
+    Ok((requests, server, cancel, refuses_writes))
 }
+
+/// A login or switch that outran `CONNECT_TIMEOUT`.
+fn unanswered(target: &str) -> ConnectError {
+    ConnectError::Open {
+        message: format!(
+            "{target}: the server did not answer within {} s",
+            CONNECT_TIMEOUT.as_secs()
+        ),
+    }
+}
+
+/// What `start` hands the driver: the request channel, the server, the cancel, and whether
+/// the database refuses the session's writes.
+pub(crate) type Opened = (
+    mpsc::UnboundedSender<Request>,
+    ServerInfo,
+    Arc<MssqlCancel>,
+    bool,
+);
 
 /// The socket, the TDS login, the version and database query, and the switch to `reader` if
 /// there is one; any failure names the target.
@@ -232,18 +293,35 @@ const WRITE_RIGHTS: &str = "SELECT 0 AS r, N'db_owner' AS held WHERE IS_MEMBER('
      OR permission_name LIKE 'ALTER ANY %' OR permission_name LIKE 'CREATE %' \
      ORDER BY r, held";
 
-/// Impersonates `name` for the rest of the session and confirms it took and cannot write, so
-/// a session that reports the database's enforcement really has it. `NO REVERT` is only allowed
-/// ad hoc, hence the plain batches.
+/// Switches to the read-only user, which must not be able to write, so a session that
+/// reports the database's enforcement really has it.
 async fn become_reader(
     client: &mut MsClient,
     target: &str,
     name: &str,
 ) -> Result<(), ConnectError> {
+    let held = switch_to(client, target, name, false).await?;
+    write_level(&held, false)
+        .map(drop)
+        .map_err(|why| switch_failed(target, name, false, &why))
+}
+
+/// Switches an AI session to `ai.user`; Ok(true) when the database then refuses its writes.
+async fn become_ai(client: &mut MsClient, target: &str, name: &str) -> Result<bool, ConnectError> {
+    let held = switch_to(client, target, name, true).await?;
+    write_level(&held, true).map_err(|why| switch_failed(target, name, true, &why))
+}
+
+/// Impersonates `name` for the rest of the session, confirms it took, and returns what it
+/// holds that lets it write. `NO REVERT` is only allowed ad hoc, hence the plain batches.
+async fn switch_to(
+    client: &mut MsClient,
+    target: &str,
+    name: &str,
+    ai: bool,
+) -> Result<Vec<String>, ConnectError> {
     use tiberius::error::Error;
-    let failed = |why: &dyn Display| ConnectError::Open {
-        message: format!("{target}: read_only_user {name:?}: {why}"),
-    };
+    let failed = |why: &dyn Display| switch_failed(target, name, ai, why);
     #[allow(
         clippy::wildcard_enum_match_arm,
         reason = "Error has too many variants to list; the rest share one arm"
@@ -281,15 +359,43 @@ async fn become_reader(
         .into_first_result()
         .await
         .map_err(refused)?;
-    if rows.is_empty() {
-        return Ok(());
+    Ok(rows
+        .iter()
+        .filter_map(|r| r.get::<&str, _>(1).map(str::to_owned))
+        .collect())
+}
+
+/// WRITE_RIGHTS' `held` names: Ok(true) when the principal cannot write, so the database
+/// refuses writes; Ok(false) for an AI user that can (Dbento's own refusals then); Err(why)
+/// for a read_only_user that can.
+fn write_level(held: &[String], ai: bool) -> Result<bool, String> {
+    if held.is_empty() {
+        return Ok(true);
     }
-    let held: Vec<&str> = rows.iter().filter_map(|r| r.get(1)).take(3).collect();
-    Err(failed(&format_args!(
+    if ai {
+        return Ok(false);
+    }
+    let first: Vec<&str> = held.iter().take(3).map(String::as_str).collect();
+    Err(format!(
         "this principal can write, so it cannot enforce read-only; it holds {} ({} in all)",
-        held.join(", "),
-        rows.len()
-    )))
+        first.join(", "),
+        held.len()
+    ))
+}
+
+/// Whether the database refuses the session's writes. Only a read-only session claims it, so a
+/// writable AI session's denied write surfaces as the server's own permission error.
+fn database_refuses(read_only: bool, cannot_write: bool) -> bool {
+    read_only && cannot_write
+}
+
+/// The failed switch, naming the key it came from: "{target}: ai.user {name:?}: {why}" or
+/// "{target}: read_only_user {name:?}: {why}".
+fn switch_failed(target: &str, name: &str, ai: bool, why: &dyn Display) -> ConnectError {
+    let key = if ai { "ai.user" } else { "read_only_user" };
+    ConnectError::Open {
+        message: format!("{target}: {key} {name:?}: {why}"),
+    }
 }
 
 /// How long a catalog call may run before Dbento stops it with `Timeout`.
@@ -300,12 +406,60 @@ const CATALOG_BOUND: Duration = Duration::from_secs(30);
 const CATALOG_SETTINGS: &str =
     "SET LOCK_TIMEOUT 5000; SET XACT_ABORT OFF; SET IMPLICIT_TRANSACTIONS OFF; ";
 
-/// What the thread holds for the whole session: its cancel, its rules, and the login's
-/// database, which every catalog call reads.
+/// What the thread holds for the whole session: its cancel, its rules, the login's database,
+/// which every catalog call reads, and whether the database refuses its writes.
 struct Thread {
     cancel: Arc<MssqlCancel>,
     rules: Rules,
     database: String,
+    /// The database refuses this read-only session's writes: a reader, or an `ai.user` that
+    /// cannot write.
+    refuses_writes: Cell<bool>,
+}
+
+/// Pass A's catalog on the thread's client before the switch: each statement goes through
+/// `catalog`, so `CATALOG_SETTINGS` and `CATALOG_BOUND` apply, and any stop, a lost client
+/// included, is the error's text, which fails the check closed.
+struct ThreadCatalog<'a> {
+    client: &'a mut MsClient,
+    session: &'a Thread,
+    /// The client was lost, so no later statement is sent; each would only stall again.
+    lost: bool,
+}
+
+/// What a catalog call answers once its client is lost.
+const LOST: &str = "the connection to the server was lost";
+
+/// Sends through `send` unless the client was already lost, and remembers a loss.
+async fn fused(
+    lost: &mut bool,
+    send: impl Future<Output = Result<Result<Vec<Vec<Option<String>>>, ExecuteError>, Lost>>,
+) -> Result<Vec<Vec<Option<String>>>, String> {
+    if *lost {
+        return Err(LOST.to_owned());
+    }
+    let answer = send.await.unwrap_or_else(|Lost(e)| {
+        *lost = true;
+        Err(e)
+    });
+    answer.map_err(|e| e.to_string())
+}
+
+impl MsCatalog for ThreadCatalog<'_> {
+    async fn rows(
+        &mut self,
+        sql: &str,
+        params: &[&str],
+    ) -> Result<Vec<Vec<Option<String>>>, String> {
+        let owned: Vec<String> = params.iter().map(|p| (*p).to_owned()).collect();
+        let (client, session) = (&mut *self.client, self.session);
+        fused(&mut self.lost, async move {
+            let answer = catalog(client, session, sql, &owned).await;
+            session.cancel.end();
+            answer
+        })
+        .await
+    }
 }
 
 /// Serves requests until the session drops its sender. Once the client is gone, by `Close`
@@ -452,7 +606,7 @@ async fn catalog_in(
     }
     let rows = match rows {
         Ok(rows) => rows,
-        Err(e) => return read_error(e, session.rules.reader.is_some()).map(Err),
+        Err(e) => return read_error(e, session.refuses_writes.get()).map(Err),
     };
     let texts = rows
         .iter()
@@ -789,7 +943,11 @@ async fn serve_script(
                     continue;
                 };
                 if session.rules.read_only
-                    && let Some(refused) = refusal(&send.class, session.rules.reader.is_some())
+                    && let Some(refused) = refusal(
+                        &send.class,
+                        session.refuses_writes.get(),
+                        session.rules.ai.is_some(),
+                    )
                 {
                     let _ = reply.send(Err(refused));
                     queue = Default::default();
@@ -834,7 +992,9 @@ async fn serve_script(
 
 /// Why a read-only session will not send a batch: always for transaction control, and for a
 /// write unless the database itself would refuse it. `Unknown` is never refused on its own.
-fn refusal(class: &Classification, reader: bool) -> Option<ExecuteError> {
+/// `ai` names the fix for an AI session, whose writes the database refuses once `ai.user`
+/// holds no write rights.
+fn refusal(class: &Classification, reader: bool, ai: bool) -> Option<ExecuteError> {
     if class.transaction_control {
         return Some(ExecuteError::TransactionControl {
             reason: "transaction control is not available in a read-only SQL Server session; \
@@ -842,10 +1002,15 @@ fn refusal(class: &Classification, reader: bool) -> Option<ExecuteError> {
                 .to_owned(),
         });
     }
+    let message = if ai {
+        "SQL Server cannot refuse this write while ai.user can write, so Dbento refused the \
+         batch unsent; take ai.user's write rights away to let the database refuse writes"
+    } else {
+        "SQL Server cannot refuse this write without read_only_user, so Dbento refused the \
+         batch unsent; set read_only_user to let the database refuse writes"
+    };
     (class.writes == Writes::Yes && !reader).then(|| ExecuteError::ReadOnlyViolation {
-        message: "SQL Server cannot refuse this write without read_only_user, so Dbento refused \
-                  the batch unsent; set read_only_user to let the database refuse writes"
-            .to_owned(),
+        message: message.to_owned(),
     })
 }
 
@@ -1024,7 +1189,7 @@ async fn serve_send(
     if let Some(after) = session.rules.timeout {
         session.cancel.arm(guard.g, after);
     }
-    let reader = session.rules.reader.is_some();
+    let reader = session.refuses_writes.get();
     let stream = match client.simple_query_items(send.text).await {
         Ok(stream) => {
             guard.cancel.sent(guard.g);
@@ -1748,6 +1913,64 @@ mod tests {
 
     /// The live lock test can only bound the wait loosely, because the server sometimes gives up
     /// early, so the exact value is pinned here.
+    type Answer = Result<Result<Vec<Vec<Option<String>>>, ExecuteError>, Lost>;
+
+    async fn never_sent() -> Answer {
+        panic!("a statement was sent on a lost client")
+    }
+
+    #[tokio::test]
+    async fn a_lost_client_answers_every_later_catalog_call_without_sending() {
+        let mut lost = false;
+        let ok: Answer = Ok(Ok(vec![vec![Some("1".to_owned())]]));
+        assert_eq!(
+            fused(&mut lost, async { ok }).await,
+            Ok(vec![vec![Some("1".to_owned())]]),
+            "an answer passes through"
+        );
+        let refused: Answer = Ok(Err(ExecuteError::SessionClosed));
+        assert!(
+            fused(&mut lost, async { refused }).await.is_err(),
+            "a statement error"
+        );
+        assert!(!lost, "a statement error leaves the client usable");
+        let broke: Answer = Err(Lost(ExecuteError::SessionClosed));
+        assert!(fused(&mut lost, async { broke }).await.is_err(), "the loss");
+        assert!(lost, "the loss is remembered");
+        assert_eq!(
+            fused(&mut lost, never_sent()).await,
+            Err(LOST.to_owned()),
+            "a later call is answered without sending"
+        );
+    }
+
+    #[test]
+    fn a_refused_write_names_the_fix_for_the_session_kind() {
+        let write = Classification {
+            writes: Writes::Yes,
+            unguarded: Vec::new(),
+            transaction_control: false,
+            categories: Vec::new(),
+        };
+        let message = |ai| match refusal(&write, false, ai) {
+            Some(ExecuteError::ReadOnlyViolation { message }) => message,
+            other => panic!("not a read-only refusal: {other:?}"),
+        };
+        assert!(
+            message(false).contains("set read_only_user"),
+            "a plain session"
+        );
+        assert!(
+            message(true).contains("take ai.user's write rights away")
+                && !message(true).contains("read_only_user"),
+            "an AI session"
+        );
+        assert!(
+            refusal(&write, true, true).is_none(),
+            "the database refuses it"
+        );
+    }
+
     #[test]
     fn a_catalog_call_waits_five_seconds_for_a_lock() {
         assert!(CATALOG_SETTINGS.starts_with("SET LOCK_TIMEOUT 5000;"));
@@ -1799,5 +2022,51 @@ mod tests {
                 "{sets} {columns}"
             );
         }
+    }
+
+    #[test]
+    fn a_principal_that_can_write_is_refused_only_as_the_read_only_user() {
+        assert_eq!(write_level(&[], false), Ok(true));
+        assert_eq!(write_level(&[], true), Ok(true));
+        let held = ["db_owner".to_owned(), "INSERT".to_owned()];
+        assert_eq!(write_level(&held, true), Ok(false));
+        let e = write_level(&held, false).unwrap_err();
+        assert!(
+            e.contains("cannot enforce read-only") && e.contains("db_owner, INSERT (2 in all)"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::wildcard_enum_match_arm,
+        reason = "any other error fails the test"
+    )]
+    fn a_failed_switch_names_the_key_it_came_from() {
+        let msg = |ai| match switch_failed("app@db:1433", "dbento_ai", ai, &"no such user (15517)")
+        {
+            ConnectError::Open { message, .. } => message,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            msg(true),
+            "app@db:1433: ai.user \"dbento_ai\": no such user (15517)"
+        );
+        assert_eq!(
+            msg(false),
+            "app@db:1433: read_only_user \"dbento_ai\": no such user (15517)"
+        );
+    }
+
+    #[test]
+    fn only_a_read_only_session_reports_the_database_refusing_its_writes() {
+        let cannot_write = write_level(&[], true).unwrap();
+        assert!(database_refuses(true, cannot_write));
+        assert!(
+            !database_refuses(false, cannot_write),
+            "a writable AI session's denied write is the server's own error"
+        );
+        let can_write = write_level(&["INSERT".to_owned()], true).unwrap();
+        assert!(!database_refuses(true, can_write));
     }
 }

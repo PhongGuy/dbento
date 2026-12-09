@@ -19,7 +19,7 @@ impl AiConfig {
     }
 
     /// The login MCP sessions use instead of the connection's `user` (Postgres, MySQL and
-    /// MariaDB).
+    /// MariaDB); on SQL Server, the database user every AI session impersonates.
     pub fn user(&self) -> Option<&str> {
         self.user.as_deref()
     }
@@ -33,7 +33,8 @@ impl AiConfig {
     /// and column exact, and the entry applies to `database` (a 4-part entry never applies when
     /// `database` is None). SQLite: `schema` is `main` and table and column match ignoring ASCII
     /// case. MySQL: `schema` is the database and, with the table, matches exactly; the column
-    /// matches ignoring ASCII case; `database` is ignored. Every other engine hides nothing.
+    /// matches ignoring ASCII case; `database` is ignored. SQL Server: as Postgres, every part
+    /// (the database included) ignoring ASCII case. Every other engine hides nothing.
     pub fn hides(
         &self,
         engine: Engine,
@@ -64,8 +65,18 @@ impl AiConfig {
                     && h.table == table
                     && h.column.eq_ignore_ascii_case(column)
             }
-            Engine::Mssql
-            | Engine::Duckdb
+            Engine::Mssql => {
+                h.schema
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(schema))
+                    && h.table.eq_ignore_ascii_case(table)
+                    && h.column.eq_ignore_ascii_case(column)
+                    && match database {
+                        Some(d) => h.applies_on(Engine::Mssql, d),
+                        None => h.database.is_none(),
+                    }
+            }
+            Engine::Duckdb
             | Engine::Mongodb
             | Engine::Surrealdb
             | Engine::Redis
@@ -102,26 +113,26 @@ impl HiddenColumn {
         }
     }
 
-    /// Postgres: 3 parts (schema.table.column) or 4 (database.schema.table.column);
+    /// Postgres and SQL Server: 3 parts (schema.table.column) or 4 (database.schema.table.column);
     /// SQLite: 2 (table.column); MySQL: 3 (database.table.column, the database held as the
     /// schema part); any other engine or count is an Err(message).
     pub fn parse(text: &str, engine: Engine) -> Result<HiddenColumn, String> {
         let parts = split_parts(text)?;
         let part = |i: usize| parts[i].clone();
         match (engine, parts.len()) {
-            (Engine::Postgres, 3) => Ok(HiddenColumn {
+            (Engine::Postgres | Engine::Mssql, 3) => Ok(HiddenColumn {
                 database: None,
                 schema: Some(part(0)),
                 table: part(1),
                 column: part(2),
             }),
-            (Engine::Postgres, 4) => Ok(HiddenColumn {
+            (Engine::Postgres | Engine::Mssql, 4) => Ok(HiddenColumn {
                 database: Some(part(0)),
                 schema: Some(part(1)),
                 table: part(2),
                 column: part(3),
             }),
-            (Engine::Postgres, _) => {
+            (Engine::Postgres | Engine::Mssql, _) => {
                 Err("needs schema.table.column or database.schema.table.column".to_owned())
             }
             (Engine::Sqlite, 2) => Ok(HiddenColumn {
@@ -139,8 +150,7 @@ impl HiddenColumn {
             }),
             (Engine::Mysql, _) => Err("needs database.table.column".to_owned()),
             (
-                Engine::Mssql
-                | Engine::Duckdb
+                Engine::Duckdb
                 | Engine::Mongodb
                 | Engine::Surrealdb
                 | Engine::Redis
@@ -155,7 +165,7 @@ impl HiddenColumn {
         }
     }
 
-    /// The database part of a 4-part Postgres name.
+    /// The database part of a 4-part Postgres or SQL Server name.
     pub fn database(&self) -> Option<&str> {
         self.database.as_deref()
     }
@@ -178,6 +188,27 @@ impl HiddenColumn {
     /// True for a name without a database part, or whose database is `database`.
     pub fn applies_to(&self, database: &str) -> bool {
         self.database.as_deref().is_none_or(|d| d == database)
+    }
+
+    /// As `applies_to`, ignoring ASCII case in the database on SQL Server, whose database
+    /// names are case-insensitive; exact on every other engine.
+    pub fn applies_on(&self, engine: Engine, database: &str) -> bool {
+        match engine {
+            Engine::Mssql => self
+                .database
+                .as_deref()
+                .is_none_or(|d| d.eq_ignore_ascii_case(database)),
+            Engine::Postgres
+            | Engine::Sqlite
+            | Engine::Mysql
+            | Engine::Duckdb
+            | Engine::Mongodb
+            | Engine::Surrealdb
+            | Engine::Redis
+            | Engine::Dynamodb
+            | Engine::S3
+            | Engine::Libsql => self.applies_to(database),
+        }
     }
 }
 
