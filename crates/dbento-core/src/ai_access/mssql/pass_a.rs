@@ -203,14 +203,11 @@ pub(crate) fn expression_finding(database: &str, row: &ExprRow) -> Option<MsFind
 /// reads means anything past it.
 fn blind_spot(f: &PassAFacts) -> Option<String> {
     let who = q(&f.login);
-    let grant = format!(
-        "GRANT VIEW ANY DEFINITION TO {who}, or GRANT VIEW DEFINITION in each of master, msdb, \
-         tempdb and the connection's database"
-    );
     if !f.view_any_database {
         return Some(format!(
             "the main login {who} lacks VIEW ANY DATABASE, so the check cannot list the \
-             databases the AI could reach; GRANT VIEW ANY DEFINITION TO {who}"
+             databases the AI could reach; GRANT VIEW ANY DATABASE TO {who} and revoke any \
+             DENY of it, or GRANT VIEW ANY DEFINITION TO {who}"
         ));
     }
     if let Some(d) = f.unopened.first() {
@@ -222,6 +219,11 @@ fn blind_spot(f: &PassAFacts) -> Option<String> {
     }
     for db in &f.databases {
         let d = q(&db.name);
+        let grant = format!(
+            "GRANT VIEW ANY DEFINITION TO {who}, or GRANT VIEW DEFINITION in {d} and in each \
+             other database in scope (master, msdb, tempdb, the connection's database and any \
+             database guest can connect to)"
+        );
         if !db.opened {
             return Some(format!(
                 "the main login {who} could not read database {d}; {grant}"
@@ -401,6 +403,10 @@ async fn fetch_scope(cat: &mut impl MsCatalog, db: &mut ScopeDb) -> Result<(), A
         q(name)
     );
     db.deps_readable = one_flag(cat, &deps, &[], "dependency permission").await?;
+    // A0 refuses this database anyway; reading on would fail and hide the grant it needs.
+    if !db.can_view || !db.deps_readable {
+        return Ok(());
+    }
     for row in rows(cat, &switching_sql(name), &[]).await? {
         let [s, n] = &row[..] else {
             return Err(unexpected(WHAT));
@@ -568,12 +574,13 @@ pub(crate) async fn run(
 
 #[cfg(test)]
 mod tests {
+    use super::fetch;
     use super::{
         BoundRow, CopyRow, ExprRow, ExprTarget, PassAFacts, ScopeDb, bound_sql, copied_findings,
         expr_target, expression_finding, expressions_sql, findings, in_scope, needs_pass_a,
         switching_sql,
     };
-    use crate::ai_access::mssql::{Copy, ExprPart, MsFinding as F, Obj, Setting};
+    use crate::ai_access::mssql::{Copy, ExprPart, MsCatalog, MsFinding as F, Obj, Setting};
     use crate::workspace::{Engine, HiddenColumn};
 
     fn db(name: &str, current: bool) -> ScopeDb {
@@ -971,5 +978,48 @@ mod tests {
             Some(ExprTarget::Other)
         );
         assert_eq!(expr_target(&[s("1")]), None, "short row");
+    }
+
+    /// A server where the main login sees `shop` but holds no SELECT on its dependency view,
+    /// so reading that view is refused as it would be by the server.
+    struct NoDeps;
+
+    impl MsCatalog for NoDeps {
+        async fn rows(
+            &mut self,
+            sql: &str,
+            _params: &[&str],
+        ) -> Result<Vec<Vec<Option<String>>>, String> {
+            let cells = |v: &[&str]| vec![v.iter().map(|c| Some((*c).to_owned())).collect()];
+            if sql.starts_with("SELECT SUSER_SNAME()") {
+                Ok(cells(&["app", "shop", "1", "0"]))
+            } else if sql.contains("FROM sys.databases") {
+                Ok(cells(&["shop", "0", "0", "1"]))
+            } else if sql.contains("sql_expression_dependencies'', N''OBJECT''") {
+                Ok(cells(&["0"]))
+            } else if sql.contains("sys.sql_expression_dependencies") {
+                Err("The SELECT permission was denied (229)".to_owned())
+            } else if sql.contains("VIEW DEFINITION") || sql.contains("COUNT(*)") {
+                Ok(cells(&[if sql.contains("COUNT(*)") { "0" } else { "1" }]))
+            } else {
+                Ok(vec![])
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_login_without_the_dependency_view_is_told_to_grant_it() {
+        let facts = fetch(&mut NoDeps).await.unwrap();
+        failed_with(
+            &facts,
+            &["[shop]", "GRANT SELECT ON sys.sql_expression_dependencies"],
+        );
+    }
+
+    #[test]
+    fn a_denied_view_any_database_names_its_own_grant() {
+        let mut f = clean();
+        f.view_any_database = false;
+        failed_with(&f, &["GRANT VIEW ANY DATABASE TO [app]", "DENY"]);
     }
 }
