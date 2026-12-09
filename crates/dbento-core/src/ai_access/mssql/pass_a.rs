@@ -4,10 +4,6 @@
 //! table expression calls. Full-text and change data capture copies of a hidden column are
 //! flagged here too, read as the main login.
 
-use std::time::Duration;
-
-use tokio::time::{Instant, sleep};
-
 use super::pass_b::{rows, unexpected};
 use super::reach::flag;
 use super::{Copy, ExprPart, MsCatalog, MsFinding, Obj, Setting, failed, q, verdict};
@@ -218,7 +214,8 @@ fn blind_spot(f: &PassAFacts) -> Option<String> {
         let d = q(d);
         return Some(format!(
             "the main login {who} cannot open database {d}, so the check cannot tell whether \
-             guest reaches it; in {d}, CREATE USER {who} FOR LOGIN {who}, or make {who} a sysadmin"
+             guest reaches it; in {d}, CREATE USER {who} FOR LOGIN {who}, or make {who} a \
+             sysadmin, or retry if {d} was only briefly unavailable"
         ));
     }
     for db in &f.databases {
@@ -230,7 +227,8 @@ fn blind_spot(f: &PassAFacts) -> Option<String> {
         );
         if !db.opened {
             return Some(format!(
-                "the main login {who} could not read database {d}; {grant}"
+                "the main login {who} could not read database {d}; {grant}, or retry if {d} \
+                 was only briefly unavailable"
             ));
         }
         if !db.can_view {
@@ -476,9 +474,6 @@ async fn fetch_scope(cat: &mut impl MsCatalog, db: &mut ScopeDb) -> Result<(), A
 const STATE_SQL: &str = "SELECT CAST(state AS nvarchar(3)), user_access_desc, \
      CAST(HAS_DBACCESS(name) AS nvarchar(2)) FROM sys.databases WHERE name = @P1";
 
-/// How long pass A waits for another session to let go of a SINGLE_USER database.
-const SINGLE_USER_WAIT: Duration = Duration::from_secs(2);
-
 /// What a re-read of one database says about reading it now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Recheck {
@@ -486,8 +481,8 @@ enum Recheck {
     Gone,
     /// ONLINE and the main login may open it.
     Readable,
-    /// ONLINE in SINGLE_USER mode with another session in it; carries user_access_desc.
-    Held(String),
+    /// ONLINE in SINGLE_USER mode, which pass A never opens.
+    SingleUser,
     /// Anything else, including an answer the check cannot read: kept for A0 to refuse.
     Refused,
 }
@@ -506,37 +501,32 @@ fn recheck(rows: &[Vec<Option<String>>]) -> Recheck {
     };
     match (
         state.parse::<u8>(),
-        access.as_deref(),
         access_mode.as_deref(),
+        access.as_deref(),
     ) {
-        (Ok(0), Some("1"), _) => Recheck::Readable,
-        (Ok(0), _, Some(mode @ "SINGLE_USER")) => Recheck::Held(mode.to_owned()),
+        (Ok(0), Some(SINGLE_USER), _) => Recheck::SingleUser,
+        (Ok(0), _, Some("1")) => Recheck::Readable,
         (Ok(0), _, _) | (Err(_), _, _) => Recheck::Refused,
         (Ok(_), _, _) => Recheck::Gone,
     }
 }
 
-/// Re-reads `name` until it is no longer held in SINGLE_USER mode or `until` passes; a failed
-/// re-read is Refused.
-async fn settle(cat: &mut impl MsCatalog, name: &str, until: Instant) -> Recheck {
-    loop {
-        let now = match cat.rows(STATE_SQL, &[name]).await {
-            Ok(rows) => recheck(&rows),
-            Err(_) => Recheck::Refused,
-        };
-        match now {
-            Recheck::Held(_) if Instant::now() < until => sleep(Duration::from_millis(100)).await,
-            Recheck::Held(_) | Recheck::Gone | Recheck::Readable | Recheck::Refused => return now,
-        }
+/// Re-reads `name` once; a failed re-read is Refused.
+async fn settle(cat: &mut impl MsCatalog, name: &str) -> Recheck {
+    match cat.rows(STATE_SQL, &[name]).await {
+        Ok(rows) => recheck(&rows),
+        Err(_) => Recheck::Refused,
     }
 }
 
-/// The refusal for a database another session keeps in SINGLE_USER mode. It never carries the
-/// failed read's error text.
-fn held(name: &str, mode: &str) -> AiAccessError {
+const SINGLE_USER: &str = "SINGLE_USER";
+
+/// The refusal for a SINGLE_USER database: opening it as the main login could take its only
+/// connection. It never carries a failed read's error text.
+fn single_user(name: &str) -> AiAccessError {
     failed(&format!(
-        "database {} is in {mode} mode and another session is using it, so the main login \
-         cannot read it; retry once that session has left it",
+        "database {} is in {SINGLE_USER} mode, and the check does not open it because that \
+         could take its only connection; retry once it is back in MULTI_USER mode",
         q(name)
     ))
 }
@@ -560,18 +550,10 @@ async fn read_db(cat: &mut impl MsCatalog, db: &mut ScopeDb) -> Result<bool, AiA
 }
 
 /// Reads, as the main login, the server's settings and every online database, then A0, A1, A4
-/// and the copies in each database in scope.
+/// and the copies in each database in scope. A SINGLE_USER database refuses the check unopened.
+/// One that cannot be opened or read is re-read once: skipped once dropped or not ONLINE, read
+/// again once readable, and otherwise kept for A0 to refuse.
 pub(crate) async fn fetch(cat: &mut impl MsCatalog) -> Result<PassAFacts, AiAccessError> {
-    fetch_within(cat, SINGLE_USER_WAIT).await
-}
-
-/// `fetch`, waiting up to `wait` per database for a SINGLE_USER one to be let go. A database
-/// that cannot be opened or read is re-read: skipped once dropped or not ONLINE, read again once
-/// readable, refused outright while still held, and otherwise kept for A0 to refuse.
-async fn fetch_within(
-    cat: &mut impl MsCatalog,
-    wait: Duration,
-) -> Result<PassAFacts, AiAccessError> {
     const SERVER: &str = "server settings";
     const DATABASES: &str = "database list";
     let server = rows(
@@ -600,21 +582,22 @@ async fn fetch_within(
     let list = rows(
         cat,
         "SELECT name, CAST(is_db_chaining_on AS nvarchar(2)), \
-         CAST(is_trustworthy_on AS nvarchar(2)), CAST(HAS_DBACCESS(name) AS nvarchar(2)) \
-         FROM sys.databases WHERE state = 0 ORDER BY name",
+         CAST(is_trustworthy_on AS nvarchar(2)), CAST(HAS_DBACCESS(name) AS nvarchar(2)), \
+         user_access_desc FROM sys.databases WHERE state = 0 ORDER BY name",
         &[],
     )
     .await?;
     for row in list {
-        let [Some(name), chaining, trustworthy, access] = &row[..] else {
+        let [Some(name), chaining, trustworthy, access, access_mode] = &row[..] else {
             return Err(unexpected(DATABASES));
         };
-        let until = Instant::now() + wait;
-        // HAS_DBACCESS is 0 for a SINGLE_USER database another session is in, even for sa.
+        if access_mode.as_deref() == Some(SINGLE_USER) {
+            return Err(single_user(name));
+        }
         if access.as_deref() != Some("1") {
-            match settle(cat, name, until).await {
+            match settle(cat, name).await {
                 Recheck::Gone => continue,
-                Recheck::Held(mode) => return Err(held(name, &mode)),
+                Recheck::SingleUser => return Err(single_user(name)),
                 Recheck::Refused => {
                     facts.unopened.push(name.clone());
                     continue;
@@ -643,9 +626,9 @@ async fn fetch_within(
             match read_db(cat, &mut db).await {
                 Ok(true) => facts.databases.push(db),
                 Ok(false) => {}
-                Err(_) => match settle(cat, name, until).await {
+                Err(_) => match settle(cat, name).await {
                     Recheck::Gone => {}
-                    Recheck::Held(mode) => return Err(held(name, &mode)),
+                    Recheck::SingleUser => return Err(single_user(name)),
                     Recheck::Readable if !retried => {
                         retried = true;
                         continue;
@@ -688,11 +671,10 @@ mod tests {
         expr_target, expression_finding, expressions_sql, findings, in_scope, needs_pass_a,
         switching_sql,
     };
-    use super::{Recheck, STATE_SQL, fetch, fetch_within, recheck};
+    use super::{Recheck, STATE_SQL, fetch, recheck};
     use crate::ai_access::AiAccessError;
     use crate::ai_access::mssql::{Copy, ExprPart, MsCatalog, MsFinding as F, Obj, Setting};
     use crate::workspace::{Engine, HiddenColumn};
-    use std::time::Duration;
 
     fn db(name: &str, current: bool) -> ScopeDb {
         ScopeDb {
@@ -766,7 +748,7 @@ mod tests {
         failed_with(&f, &["master", "GRANT VIEW ANY DEFINITION TO [app]"]);
         let mut f = clean();
         f.databases[3].opened = false;
-        failed_with(&f, &["tempdb"]);
+        failed_with(&f, &["tempdb", "retry"]);
         let mut f = clean();
         f.databases[2].deps_readable = false;
         f.databases[2].switching = vec![o("p")];
@@ -786,6 +768,7 @@ mod tests {
             &[
                 "cannot open database [crm]",
                 "CREATE USER [app] FOR LOGIN [app]",
+                "retry",
             ],
         );
     }
@@ -1105,7 +1088,7 @@ mod tests {
             if sql.starts_with("SELECT SUSER_SNAME()") {
                 Ok(cells(&["app", "shop", "1", "0"]))
             } else if sql.contains("FROM sys.databases") {
-                Ok(cells(&["shop", "0", "0", "1"]))
+                Ok(cells(&["shop", "0", "0", "1", "MULTI_USER"]))
             } else if sql.contains("sql_expression_dependencies'', N''OBJECT''") {
                 Ok(cells(&["0"]))
             } else if sql.contains("sys.sql_expression_dependencies") {
@@ -1130,7 +1113,7 @@ mod tests {
     /// One row of STATE_SQL: state, user_access_desc, HAS_DBACCESS.
     type State = (&'static str, &'static str, &'static str);
     const ONLINE: State = ("0", "MULTI_USER", "1");
-    const HELD: State = ("0", "SINGLE_USER", "0");
+    const SOLO: State = ("0", "SINGLE_USER", "0");
 
     fn cells(v: &[&str]) -> Vec<Vec<Option<String>>> {
         vec![v.iter().map(|c| Some((*c).to_owned())).collect()]
@@ -1163,8 +1146,8 @@ mod tests {
             if sql.starts_with("SELECT SUSER_SNAME()") {
                 Ok(cells(&["app", "shop", "1", "0"]))
             } else if sql.contains("FROM sys.databases") {
-                let mut list = cells(&["gone", "0", "0", "1"]);
-                list.extend(cells(&["shop", "0", "0", "1"]));
+                let mut list = cells(&["gone", "0", "0", "1", "MULTI_USER"]);
+                list.extend(cells(&["shop", "0", "0", "1", "MULTI_USER"]));
                 Ok(list)
             } else if sql.contains("VIEW DEFINITION") || sql.contains("N''SELECT''") {
                 Ok(cells(&["1"]))
@@ -1177,8 +1160,6 @@ mod tests {
         }
     }
 
-    const WAIT: Duration = Duration::from_millis(300);
-
     #[tokio::test]
     async fn a_database_that_errors_is_skipped_only_once_it_is_gone_or_offline() {
         for fail in ["[gone].sys.database_permissions", "[gone].sys.sql_modules"] {
@@ -1189,7 +1170,7 @@ mod tests {
                 (Ok(Some(("x", "MULTI_USER", "1"))), true),
                 (Err(()), true),
             ] {
-                let facts = fetch_within(&mut Vanishing { fail, state }, WAIT)
+                let facts = fetch(&mut Vanishing { fail, state })
                     .await
                     .unwrap_or_else(|e| panic!("{fail} {state:?}: {e}"));
                 let gone: Vec<&ScopeDb> = facts
@@ -1211,15 +1192,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_read_that_fails_on_a_held_single_user_database_refuses_without_its_error() {
+    async fn a_read_that_fails_on_a_now_single_user_database_refuses_without_its_error() {
         let fail = "[gone].sys.sql_modules";
-        let got = fetch_within(
-            &mut Vanishing {
-                fail,
-                state: Ok(Some(HELD)),
-            },
-            WAIT,
-        )
+        let got = fetch(&mut Vanishing {
+            fail,
+            state: Ok(Some(SOLO)),
+        })
         .await;
         match got {
             Err(AiAccessError::CheckFailed { message }) => {
@@ -1235,32 +1213,30 @@ mod tests {
         }
     }
 
-    /// A server whose list shows `solo` unopenable, and whose re-read of it says SINGLE_USER
-    /// in use for the first `held` reads, then MULTI_USER and open.
-    struct SingleUser {
-        held: usize,
-        rereads: usize,
+    /// A server whose list shows `solo` in `mode` with HAS_DBACCESS `access`; every statement
+    /// it is sent is logged.
+    struct Solo {
+        mode: &'static str,
+        access: &'static str,
+        sent: Vec<String>,
     }
 
-    impl MsCatalog for SingleUser {
+    impl MsCatalog for Solo {
         async fn rows(
             &mut self,
             sql: &str,
             _params: &[&str],
         ) -> Result<Vec<Vec<Option<String>>>, String> {
+            self.sent.push(sql.to_owned());
             if sql == STATE_SQL {
-                self.rereads += 1;
-                let (st, ua, acc) = if self.rereads <= self.held {
-                    HELD
-                } else {
-                    ONLINE
-                };
-                return Ok(cells(&[st, ua, acc]));
+                return Ok(cells(&["0", self.mode, "1"]));
             }
             if sql.starts_with("SELECT SUSER_SNAME()") {
-                Ok(cells(&["app", "solo", "1", "0"]))
+                Ok(cells(&["app", "shop", "1", "0"]))
             } else if sql.contains("FROM sys.databases") {
-                Ok(cells(&["solo", "0", "0", "0"]))
+                let mut list = cells(&["shop", "0", "0", "1", "MULTI_USER"]);
+                list.extend(cells(&["solo", "0", "0", self.access, self.mode]));
+                Ok(list)
             } else if sql.contains("VIEW DEFINITION") || sql.contains("N''SELECT''") {
                 Ok(cells(&["1"]))
             } else if sql.contains("COUNT(*)") {
@@ -1272,25 +1248,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_single_user_database_is_read_once_released_and_refused_while_held() {
-        let mut released = SingleUser {
-            held: 2,
-            rereads: 0,
+    async fn a_single_user_database_is_refused_at_once_without_being_opened() {
+        for access in ["0", "1"] {
+            let mut cat = Solo {
+                mode: "SINGLE_USER",
+                access,
+                sent: vec![],
+            };
+            match fetch(&mut cat).await {
+                Err(AiAccessError::CheckFailed { message }) => {
+                    for want in ["[solo]", "SINGLE_USER", "retry"] {
+                        assert!(message.contains(want), "{access} {want}: {message}");
+                    }
+                }
+                other => panic!("{access}: {other:?}"),
+            }
+            assert!(
+                !cat.sent
+                    .iter()
+                    .any(|s| s.contains("[solo]") || s == STATE_SQL),
+                "{access}: opened or re-read solo: {:?}",
+                cat.sent
+            );
+        }
+        let mut cat = Solo {
+            mode: "MULTI_USER",
+            access: "1",
+            sent: vec![],
         };
-        let facts = fetch_within(&mut released, WAIT)
-            .await
-            .unwrap_or_else(|e| panic!("{e}"));
-        assert!(facts.unopened.is_empty(), "{:?}", facts.unopened);
+        fetch(&mut cat).await.unwrap_or_else(|e| panic!("{e}"));
         assert!(
-            facts.databases.iter().any(|d| d.name == "solo" && d.opened),
-            "{:?}",
-            facts.databases
+            cat.sent.iter().any(|s| s.contains("[solo]")),
+            "a MULTI_USER database is read: {:?}",
+            cat.sent
         );
-        let mut held = SingleUser {
-            held: usize::MAX,
-            rereads: 0,
-        };
-        match fetch_within(&mut held, WAIT).await {
+    }
+
+    #[tokio::test]
+    async fn an_unopenable_database_that_turns_single_user_on_the_reread_is_refused() {
+        // The list says MULTI_USER without access; the re-read then finds SINGLE_USER.
+        struct Turned(Solo);
+        impl MsCatalog for Turned {
+            async fn rows(
+                &mut self,
+                sql: &str,
+                params: &[&str],
+            ) -> Result<Vec<Vec<Option<String>>>, String> {
+                if sql.contains("FROM sys.databases") && sql != STATE_SQL {
+                    let mut list = cells(&["shop", "0", "0", "1", "MULTI_USER"]);
+                    list.extend(cells(&["solo", "0", "0", "0", "MULTI_USER"]));
+                    return Ok(list);
+                }
+                self.0.rows(sql, params).await
+            }
+        }
+        let mut turned = Turned(Solo {
+            mode: "SINGLE_USER",
+            access: "0",
+            sent: vec![],
+        });
+        match fetch(&mut turned).await {
             Err(AiAccessError::CheckFailed { message }) => {
                 for want in ["[solo]", "SINGLE_USER", "retry"] {
                     assert!(message.contains(want), "{want}: {message}");
@@ -1298,11 +1315,12 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert!(held.rereads > 1, "re-read {} times", held.rereads);
+        let reads = turned.0.sent.iter().filter(|s| *s == STATE_SQL).count();
+        assert_eq!(reads, 1, "re-read solo {reads} times");
     }
 
     #[test]
-    fn a_reread_says_whether_the_database_is_gone_readable_held_or_refused() {
+    fn a_reread_says_whether_the_database_is_gone_readable_single_user_or_refused() {
         let row = |st: Option<&str>, ua: &str, acc: &str| {
             vec![vec![
                 st.map(str::to_owned),
@@ -1323,13 +1341,13 @@ mod tests {
         );
         assert_eq!(
             recheck(&row(Some("0"), "SINGLE_USER", "0")),
-            Recheck::Held("SINGLE_USER".to_owned()),
-            "single user, held"
+            Recheck::SingleUser,
+            "single user, in use"
         );
         assert_eq!(
             recheck(&row(Some("0"), "SINGLE_USER", "1")),
-            Recheck::Readable,
-            "single user, released"
+            Recheck::SingleUser,
+            "single user, free: still never opened"
         );
         assert_eq!(
             recheck(&row(Some("0"), "MULTI_USER", "1")),
