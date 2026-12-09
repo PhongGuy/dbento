@@ -221,19 +221,23 @@ impl Drop for MsDb {
                         .await
                         .map_err(|e| format!("cannot kill container {id}: {e}"));
                 }
-                let mut client = try_connect(config).await?;
-                let sql = format!(
-                    "ALTER DATABASE [{name}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; \
-                     DROP DATABASE [{name}]"
-                );
-                client
-                    .simple_query(sql)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .into_results()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok(())
+                // Each batch gets a fresh master session, so a failed first batch cannot leave
+                // the fallback inside the database or on a half-read stream.
+                drop_database(&name, |sql| {
+                    let config = config.clone();
+                    async move {
+                        try_connect(config)
+                            .await?
+                            .simple_query(sql)
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .into_results()
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(())
+                    }
+                })
+                .await
             })
         })
         .join();
@@ -243,6 +247,44 @@ impl Drop for MsDb {
             Err(_) => eprintln!("dbento-testkit: dropping {} panicked", self.database),
         }
     }
+}
+
+/// `name` as a bracketed SQL Server identifier, any `]` doubled.
+fn bracketed(name: &str) -> String {
+    format!("[{}]", name.replace(']', "]]"))
+}
+
+/// Drops `name` from a session that first enters it, so the single-user slot is this
+/// session's own and no other connection can claim it before the DROP (Microsoft's
+/// DROP DATABASE Example D).
+fn drop_sql(name: &str) -> String {
+    let db = bracketed(name);
+    format!(
+        "USE {db}; ALTER DATABASE {db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; \
+         USE [master]; DROP DATABASE {db};"
+    )
+}
+
+/// The fallback drop: no connection can enter an OFFLINE database, so nothing can block it.
+/// SQL Server leaves an offline database's files on disk, which a test server can afford.
+fn offline_drop_sql(name: &str) -> String {
+    let db = bracketed(name);
+    format!("ALTER DATABASE {db} SET OFFLINE WITH ROLLBACK IMMEDIATE; DROP DATABASE {db};")
+}
+
+/// Drops `name` through `run`, which executes one batch: [`drop_sql`] first, then
+/// [`offline_drop_sql`] if it fails. Errs naming both errors when both fail.
+async fn drop_database<F, Fut>(name: &str, mut run: F) -> Result<(), String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let Err(first) = run(drop_sql(name)).await else {
+        return Ok(());
+    };
+    run(offline_drop_sql(name))
+        .await
+        .map_err(|second| format!("{first}; offline fallback: {second}"))
 }
 
 /// The first cell of the first row of `sql` on `client`, rendered as [`MsDb::scalar`] says.
@@ -652,6 +694,85 @@ mod tests {
         let got = login_until(Duration::ZERO, PAUSE, login).await;
         assert!(got.unwrap_err().contains("Login failed"));
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn the_drop_enters_the_database_before_claiming_the_single_slot() {
+        assert_eq!(
+            drop_sql("db_1"),
+            "USE [db_1]; ALTER DATABASE [db_1] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; \
+             USE [master]; DROP DATABASE [db_1];"
+        );
+    }
+
+    #[test]
+    fn the_fallback_takes_the_database_offline_before_dropping_it() {
+        assert_eq!(
+            offline_drop_sql("db_1"),
+            "ALTER DATABASE [db_1] SET OFFLINE WITH ROLLBACK IMMEDIATE; DROP DATABASE [db_1];"
+        );
+    }
+
+    #[test]
+    fn a_closing_bracket_in_the_name_is_doubled() {
+        assert!(
+            drop_sql("a]b").contains("USE [a]]b];"),
+            "{}",
+            drop_sql("a]b")
+        );
+        assert!(
+            offline_drop_sql("a]b").contains("DROP DATABASE [a]]b];"),
+            "{}",
+            offline_drop_sql("a]b")
+        );
+    }
+
+    type BatchLog = Arc<std::sync::Mutex<Vec<String>>>;
+
+    // A fake batch runner that answers with `script` in order and records each batch.
+    fn batches(
+        script: Vec<Result<(), String>>,
+    ) -> (
+        impl FnMut(String) -> std::future::Ready<Result<(), String>>,
+        BatchLog,
+    ) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let mut script = script.into_iter();
+        let run = move |sql: String| {
+            log.lock().expect("batch log poisoned").push(sql);
+            std::future::ready(script.next().expect("a batch was run too often"))
+        };
+        (run, seen)
+    }
+
+    #[tokio::test]
+    async fn a_clean_drop_runs_only_the_single_user_batch() {
+        let (run, seen) = batches(vec![Ok(())]);
+        assert_eq!(drop_database("db_1", run).await, Ok(()));
+        let seen = seen.lock().expect("batch log poisoned").clone();
+        assert_eq!(seen, vec![drop_sql("db_1")], "only one batch should run");
+    }
+
+    #[tokio::test]
+    async fn a_failed_drop_falls_back_to_offline() {
+        let (run, seen) = batches(vec![Err("in use".to_owned()), Ok(())]);
+        assert_eq!(drop_database("db_1", run).await, Ok(()));
+        let seen = seen.lock().expect("batch log poisoned").clone();
+        assert_eq!(
+            seen,
+            vec![drop_sql("db_1"), offline_drop_sql("db_1")],
+            "the offline batch should follow the failed one"
+        );
+    }
+
+    #[tokio::test]
+    async fn when_both_batches_fail_both_errors_are_named() {
+        let (run, _) = batches(vec![Err("in use".to_owned()), Err("offline".to_owned())]);
+        let e = drop_database("db_1", run)
+            .await
+            .expect_err("both batches failed");
+        assert!(e.contains("in use") && e.contains("offline"), "{e}");
     }
 
     #[test]
