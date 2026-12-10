@@ -1,7 +1,8 @@
 //! A saved password bound to its tls_ca: read once, keyed by contents, refused unbound.
 use dbento_core::{
-    CaPem, ConnectionConfig, MemoryStore, Secret, SecretError, SecretKey, SecretStore, TimedStore,
-    Workspace, bind_ca, move_secret, read_ca,
+    Adopted, CaPem, ConnectionConfig, MemoryStore, Secret, SecretError, SecretKey, SecretStore,
+    TimedStore, Workspace, adopt_legacy_password, ai_follow, apply_ai_follow, bind_ca,
+    bound_secret_target, move_secret, read_ca,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -473,10 +474,6 @@ fn every_live_test_that_sets_tls_ca_reads_it() {
         }
     }
 }
-
-use dbento_core::{
-    Adopted, adopt_legacy_password, ai_follow, apply_ai_follow, bound_secret_target,
-};
 
 #[test]
 fn adoption_binds_the_ca_and_a_rename_moves_the_bound_entry() {
