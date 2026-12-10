@@ -955,3 +955,44 @@ fn an_edit_keeps_a_parents_databases(cx: &mut TestAppContext) {
     assert_eq!(edited.databases, Some(listed), "an edit elsewhere keeps it");
     assert_eq!(edited.user.as_deref(), Some("me"));
 }
+
+// One connection per shape the form must read back unchanged: listed databases, a tunnel,
+// a proxy, the AWS engines and a sample of the others.
+const SHAPES: &str = "dbento = 1\n\
+[connections.listed]\nengine = \"postgres\"\nhost = \"h\"\nport = 5433\ndatabase = \"app\"\nuser = \"u\"\ndatabases = [\"app\", \"booking\"]\ncolor = \"red\"\nread_only = true\nstatement_timeout = \"30s\"\n\
+[connections.tun]\nengine = \"postgres\"\nhost = \"db\"\ndatabase = \"d\"\nuser = \"u\"\n[connections.tun.ssh]\nhost = \"jump\"\nuser = \"ops\"\njump = [\"ops@bastion\"]\n\
+[connections.px]\nengine = \"mysql\"\nhost = \"127.0.0.1\"\nport = 9\ndatabase = \"x\"\nuser = \"x\"\n[connections.px.proxy]\ntype = \"http\"\nhost = \"127.0.0.1\"\nport = 9\nuser = \"alice\"\n\
+[connections.dy]\nengine = \"dynamodb\"\nregion = \"eu-west-1\"\nendpoint = \"http://127.0.0.1:9\"\nconsistent_read = true\n\
+[connections.bucket]\nengine = \"s3\"\nregion = \"eu-west-1\"\nbuckets = [\"a\", \"b\"]\n\
+[connections.lite]\nengine = \"sqlite\"\npath = \"data/app.db\"\n\
+[connections.mongo]\nengine = \"mongodb\"\nuri = \"mongodb://127.0.0.1:9\"\n\
+[connections.sr]\nengine = \"surrealdb\"\nhost = \"127.0.0.1\"\nport = 9\nnamespace = \"app\"\ndatabase = \"main\"\n";
+
+#[gpui_kit::test]
+fn an_untouched_edit_is_not_unsaved(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("dbento.toml"), SHAPES).unwrap();
+    let ws = dbento_core::Workspace::open(dir.path()).unwrap();
+    for name in ["listed", "tun", "px", "dy", "bucket", "lite", "mongo", "sr"] {
+        let spec = ws.connection_spec(name).unwrap();
+        let (_, f) = open(cx, Some((name, spec)));
+        assert!(
+            !f.read_with(cx, |f, cx| f.unsaved(cx)),
+            "an untouched {name} is not unsaved"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn an_untouched_new_form_is_not_unsaved(cx: &mut TestAppContext) {
+    let (win, f) = open(cx, None);
+    assert!(
+        !f.read_with(cx, |f, cx| f.unsaved(cx)),
+        "a blank form is not unsaved"
+    );
+    set(cx, win, &f, Field::Name, "pg");
+    assert!(
+        f.read_with(cx, |f, cx| f.unsaved(cx)),
+        "a typed name is unsaved"
+    );
+}

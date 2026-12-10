@@ -75,9 +75,7 @@ async fn a_changed_port_shows_the_pin_note() {
             .ok("screenshot", json!({ "save_to": dir.join("pin-note.png") }))
             .await;
     }
-    pilot
-        .ok("click", json!({ "target": { "id": ["conn-cancel"] } }))
-        .await;
+    common::dialog::discard(&pilot).await;
     assert_eq!(
         pilot.ok("close", json!({})).await["exit_code"],
         json!(0),
