@@ -473,3 +473,63 @@ fn every_live_test_that_sets_tls_ca_reads_it() {
         }
     }
 }
+
+use dbento_core::{
+    Adopted, adopt_legacy_password, ai_follow, apply_ai_follow, bound_secret_target,
+};
+
+#[test]
+fn adoption_binds_the_ca_and_a_rename_moves_the_bound_entry() {
+    let (dir, ws) = tls_ws(WITH_CA);
+    write_ca(&dir, "A");
+    let store = MemoryStore::new();
+    store
+        .set(
+            &SecretKey::legacy_password(ws.dir(), "prod"),
+            &Secret::new("x"),
+        )
+        .unwrap();
+    let ca = read(&ws);
+    assert_eq!(
+        adopt_legacy_password(&store, &ws, "prod", Some(&ca)).unwrap(),
+        Adopted::Moved
+    );
+    let from = bound_secret_target(&ws, "prod").unwrap().unwrap();
+    assert_eq!(store.get(&from).unwrap().unwrap().expose(), "x");
+    let text = std::fs::read_to_string(dir.path().join("dbento.toml")).unwrap();
+    std::fs::write(
+        dir.path().join("dbento.toml"),
+        text.replace("connections.prod", "connections.prod2"),
+    )
+    .unwrap();
+    let renamed = Workspace::open(dir.path()).unwrap();
+    let to = bound_secret_target(&renamed, "prod2").unwrap().unwrap();
+    assert!(move_secret(&store, &from, &to).unwrap());
+    assert_eq!(store.get(&to).unwrap().unwrap().expose(), "x");
+}
+
+#[test]
+fn a_renamed_tls_ca_connection_moves_its_bound_ai_password() {
+    let (dir, ws) = tls_ws(&format!(
+        "{WITH_CA}\n[connections.prod.ai]\nuser = \"dbento_ai\""
+    ));
+    write_ca(&dir, "A");
+    let store = MemoryStore::new();
+    let from = dbento_core::bound_ai_password_target(&ws, "prod")
+        .unwrap()
+        .unwrap();
+    store.set(&from, &Secret::new("ai")).unwrap();
+    let text = std::fs::read_to_string(dir.path().join("dbento.toml")).unwrap();
+    std::fs::write(
+        dir.path().join("dbento.toml"),
+        text.replace("connections.prod", "connections.prod2"),
+    )
+    .unwrap();
+    let renamed = Workspace::open(dir.path()).unwrap();
+    apply_ai_follow(&store, &ai_follow(&ws, "prod", &renamed, "prod2")).unwrap();
+    let to = dbento_core::bound_ai_password_target(&renamed, "prod2")
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.get(&to).unwrap().unwrap().expose(), "ai");
+    assert!(store.get(&from).unwrap().is_none(), "the old entry is gone");
+}

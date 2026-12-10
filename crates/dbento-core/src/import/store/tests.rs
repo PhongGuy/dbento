@@ -314,3 +314,38 @@ fn an_imported_password_is_pinned_to_the_imported_server() {
         "another host misses the entry"
     );
 }
+
+#[test]
+fn an_imported_tls_ca_connection_stores_under_the_key_bound_to_its_ca() {
+    let ws = existing(&[]);
+    std::fs::write(ws.path().join("ca.pem"), "A").unwrap();
+    let draft = PgDraft {
+        host: "db.example".to_owned(),
+        port: None,
+        database: "orders".to_owned(),
+        user: "app".to_owned(),
+        secret: SecretSetting::Keychain,
+        tls: Some(TlsMode::Verify),
+        tls_ca: Some("ca.pem".to_owned()),
+        tls_cert: None,
+        tls_key: None,
+        settings: BTreeMap::new(),
+        ssh: None,
+    };
+    let c = ImportedConnection::new(
+        "id-orders-db.example".to_owned(),
+        "orders".to_owned(),
+        "orders".to_owned(),
+        ConnectionDraft::postgres(draft, false),
+    );
+    let set = set_of(vec![c]);
+    let store = MemoryStore::new();
+    let given = secrets(&[("id-orders-db.example", "x")]);
+    let out = import(ws.path(), &set, OnConflict::Rename, &given, &store, &no_env);
+    assert_eq!(out.stored(), ["orders"], "the password was stored");
+    let opened = Workspace::open(ws.path()).unwrap();
+    let key = crate::bound_secret_target(&opened, "orders")
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.get(&key).unwrap().unwrap().expose(), "x");
+}
