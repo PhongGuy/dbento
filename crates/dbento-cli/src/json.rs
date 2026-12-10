@@ -5,10 +5,10 @@
 use std::io::{self, Write};
 use std::time::Duration;
 
-use dbento_core::{ColumnInfo, Engine, ExecuteError, Outcome, ResultBatch, Unguarded};
+use dbento_core::{ColumnInfo, Engine, ExecuteError, Outcome, ResultBatch};
 
 use crate::cell::cell_text;
-use crate::confirm::unguarded_words;
+use crate::confirm::Refusal;
 use crate::exec::Sink;
 
 /// Writes `{"dbento":1,...}` to `out` as events arrive, flushing after every batch and statement.
@@ -242,15 +242,18 @@ impl<W: Write> Sink for JsonSink<W> {
         self.out.flush()
     }
 
-    fn refused(&mut self, index: usize, sql: &str, kind: Unguarded) -> io::Result<()> {
+    fn refused(&mut self, index: usize, sql: &str, refusal: &Refusal) -> io::Result<()> {
         self.next_statement()?;
-        let (_, reason) = unguarded_words(kind);
         write!(
             self.out,
-            "{{\"index\":{index},\"sql\":{},\"status\":\"refused\",\"reason\":{}}}",
+            "{{\"index\":{index},\"sql\":{},\"status\":\"refused\",\"reason\":{}",
             quote(sql),
-            quote(reason)
+            quote(refusal.reason())
         )?;
+        if let Some(production) = refusal.production() {
+            write!(self.out, ",\"production\":{production}")?;
+        }
+        self.out.write_all(b"}")?;
         self.out.flush()
     }
 

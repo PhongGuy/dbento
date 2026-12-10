@@ -5,14 +5,14 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use dbento_core::{
-    CancelHandle, ColumnInfo, ConnectError, ConnectionConfig, Engine, ExecuteError, Limits,
-    Outcome, ReadOnlyEnforcement, ResultBatch, Session, SessionOptions, Unguarded, Workspace,
-    connect, proxy_password_env_var, proxy_secret_for, read_only_residual, resolve_key_passphrase,
-    resolve_secret, result_ranges, ssh_secrets_for,
+    CancelHandle, Classification, ColumnInfo, ConnectError, ConnectionConfig, Engine, ExecuteError,
+    Limits, Outcome, ReadOnlyEnforcement, ResultBatch, Session, SessionOptions, Workspace, connect,
+    proxy_password_env_var, proxy_secret_for, read_only_residual, resolve_key_passphrase,
+    resolve_secret, result_ranges, ssh_secrets_for, write_question,
 };
 
 use crate::Exit;
-use crate::confirm::{confirm, unguarded_words};
+use crate::confirm::{Refusal, Why, confirm};
 use crate::csv::CsvSink;
 use crate::interrupt::Interrupt;
 use crate::json::{JsonSink, described};
@@ -33,7 +33,8 @@ pub(crate) struct ExecArgs {
     /// Stop any statement that runs longer than this, for example `30s` or `500ms`.
     #[arg(long, value_parser = dbento_core::parse_duration, value_name = "DUR")]
     pub timeout: Option<Duration>,
-    /// Run an UPDATE or DELETE without WHERE, a DROP or a TRUNCATE without asking.
+    /// Run an UPDATE or DELETE without WHERE, a DROP, a TRUNCATE, or a write on a connection
+    /// that confirms writes, without asking.
     #[arg(long)]
     pub yes: bool,
 }
@@ -62,8 +63,8 @@ pub(crate) trait Sink {
         error: &ExecuteError,
         elapsed: Duration,
     ) -> io::Result<()>;
-    /// The statement was not run because nobody confirmed its unguarded write.
-    fn refused(&mut self, index: usize, sql: &str, kind: Unguarded) -> io::Result<()>;
+    /// The statement was not run because nobody confirmed it.
+    fn refused(&mut self, index: usize, sql: &str, refusal: &Refusal) -> io::Result<()>;
     /// `closing` is a failure the session reported only on close, such as a cut-short
     /// write's failed commit; it belongs to the run, since its statement was already reported.
     fn end(&mut self, closing: Option<&ExecuteError>) -> io::Result<()>;
@@ -115,6 +116,8 @@ pub(crate) async fn execute(
         sql,
         limits,
         yes: args.yes,
+        confirm_writes: conn.confirms_writes(),
+        production: conn.is_production(),
         stop: &stop,
     };
     let exit = match args.format {
@@ -215,6 +218,10 @@ struct Run<'a> {
     sql: &'a str,
     limits: Limits,
     yes: bool,
+    /// The connection asks before any statement that may write.
+    confirm_writes: bool,
+    /// The connection is red, so its questions say "production".
+    production: bool,
     stop: &'a Stop<'a>,
 }
 
@@ -276,6 +283,8 @@ async fn run_script(
         sql,
         limits,
         yes,
+        confirm_writes: _,
+        production: _,
         stop,
     } = *run;
     sink.begin(connection)?;
@@ -284,7 +293,8 @@ async fn run_script(
     let ask = !session.is_read_only();
     let mut exit = Exit::Ok;
     // A statement that fails to prepare has no `Pending`, so its text comes from the ranges.
-    let ranges = result_ranges(session.engine(), sql);
+    let engine = session.engine();
+    let ranges = result_ranges(engine, sql);
     let mut script = session.script(sql);
     let mut index = 0;
     let mut settled = None;
@@ -317,20 +327,15 @@ async fn run_script(
             }
         };
         let text = pending.sql().to_owned();
-        if let Some(&kind) = pending.classification().unguarded.first().filter(|_| ask) {
-            let (phrase, _) = unguarded_words(kind);
-            if !confirm(
-                &format!("{phrase} on '{connection}'; run it?"),
-                yes,
-                stop.interrupt,
-            )
-            .await
-            {
-                pending.skip();
-                sink.refused(index, &text, kind)?;
-                exit = Exit::Refused;
-                break;
-            }
+        if let Some(refusal) = ask
+            .then(|| question(engine, &text, pending.classification(), run))
+            .flatten()
+            && !confirm(&refusal.prompt(), yes, stop.interrupt).await
+        {
+            pending.skip();
+            sink.refused(index, &text, &refusal)?;
+            exit = Exit::Refused;
+            break;
         }
         let mut stream = match pending.execute(limits).await {
             Ok(s) => s,
@@ -378,6 +383,28 @@ async fn run_script(
         exit = exit.max(Exit::Failed);
     }
     Ok((exit, settled))
+}
+
+/// The one question to ask before `sql` runs, or None when it needs no yes: its first unguarded
+/// kind wins, else a possible write on a connection that confirms writes.
+fn question(
+    engine: Engine,
+    sql: &str,
+    classification: &Classification,
+    run: &Run<'_>,
+) -> Option<Refusal> {
+    let production = run.confirm_writes.then_some(run.production);
+    if let Some(&kind) = classification.unguarded.first() {
+        return Some(Refusal::new(
+            Why::Unguarded(kind),
+            run.connection,
+            production,
+        ));
+    }
+    run.confirm_writes
+        .then(|| write_question(engine, sql, classification))
+        .flatten()
+        .map(|q| Refusal::write(q, run.connection, run.production))
 }
 
 /// The text of result `index` when preparing it failed, and whether that result continues the
