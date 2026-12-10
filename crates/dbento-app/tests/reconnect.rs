@@ -253,3 +253,35 @@ fn a_recolour_to_red_asks_before_the_next_write_without_a_reconnect(cx: &mut Tes
     o.idle(cx);
     assert_eq!(o.fx.count("SELECT count(*) FROM t WHERE x = 2"), 0);
 }
+
+#[gpui_kit::test]
+fn a_switch_from_red_to_a_plain_connection_writes_without_asking(cx: &mut TestAppContext) {
+    let o = opened(
+        cx,
+        "CREATE TABLE t(x); INSERT INTO t VALUES (1);",
+        "color = \"red\"",
+        0,
+    );
+    let plain = "[connections.lite2]\nengine = \"sqlite\"\npath = \"data/app.db\"\n";
+    rewrite(&o.fx, "color = \"red\"", plain);
+    reload(cx, o.win);
+    let (shell, tab) = (
+        o.shell.clone(),
+        o.shell.read_with(cx, |s, _| s.tab().unwrap().clone()),
+    );
+    cx.update_window(o.win, |_, w, cx| {
+        shell.update(cx, |s, cx| s.switch_tab_connection(&tab, "lite2", w, cx))
+    })
+    .unwrap();
+    o.run(cx, "UPDATE t SET x = 2 WHERE x = 1");
+    // A stale production flag would park the run on a question, so either ends the wait.
+    let m = o.model(cx);
+    wait_real(cx, "the run or a question", |cx| {
+        present(cx, o.win, "confirm-skip") || m.read_with(cx, |m, _| !m.running())
+    });
+    assert!(
+        !present(cx, o.win, "confirm-skip"),
+        "a plain connection does not ask"
+    );
+    assert_eq!(o.fx.count("SELECT count(*) FROM t WHERE x = 2"), 1);
+}

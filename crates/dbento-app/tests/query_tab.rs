@@ -617,6 +617,18 @@ fn run_all_on_production_runs_every_write_after_one_question(cx: &mut TestAppCon
     answer(cx, &o, "confirm-run-all");
     assert_eq!(o.fx.count("SELECT count(*) FROM t WHERE x IN (7, 8)"), 2);
 }
+#[gpui_kit::test]
+fn run_all_on_an_unguarded_production_write_runs_the_rest_without_asking(cx: &mut TestAppContext) {
+    let o = opened(cx, T, "color = \"red\"", 0);
+    o.run(cx, "UPDATE t SET x = 9; UPDATE t SET x = 5 WHERE x = 9");
+    wait_real(cx, "the dialog", |cx| present(cx, o.win, "confirm-run-all"));
+    assert_eq!(
+        label_of(cx, o.win, "confirm-detail").as_deref(),
+        Some("It has no WHERE clause, so it changes every row. This runs on production.")
+    );
+    answer(cx, &o, "confirm-run-all");
+    assert_eq!(o.fx.count("SELECT count(*) FROM t WHERE x = 5"), 3);
+}
 
 #[gpui_kit::test]
 fn cancel_on_production_runs_nothing(cx: &mut TestAppContext) {

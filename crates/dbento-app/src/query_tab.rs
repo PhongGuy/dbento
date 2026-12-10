@@ -877,8 +877,8 @@ impl QueryTab {
         });
     }
 
-    /// Re-reads the model's connection: `conn`, `session_conn`, state Current, the completion
-    /// provider, then schedules the draft (its connection changed).
+    /// Re-reads the model's connection: `conn`, `session_conn`, the confirm flags, state Current,
+    /// the completion provider, then schedules the draft (its connection changed).
     pub fn follow_connection(&mut self, cx: &mut Context<Self>) {
         let spec = self.model.read(cx).spec();
         let Some(c) = spec
@@ -893,6 +893,9 @@ impl QueryTab {
             let name = c.name().to_owned();
             self.results.update(cx, |p, _| p.set_catalog(sidebar, name));
         }
+        // The old connection's confirm and production flags must not ask on the new one.
+        let (on, prod) = (c.confirms_writes(), c.is_production());
+        self.model.update(cx, |m, _| m.set_display(on, prod));
         self.conn = c.clone();
         self.session_conn = c;
         self.state = ConnState::Current;
