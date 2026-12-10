@@ -152,6 +152,29 @@ fn check_for_updates_reports_in_a_toast(cx: &mut TestAppContext) {
     );
 }
 
+#[gpui_kit::test]
+fn check_now_in_open_settings_reports_only_under_the_button(cx: &mut TestAppContext) {
+    let o = open(cx, None);
+    cx.update_window(o.win, |_, w, cx| {
+        w.dispatch_action(Box::new(keymap::OpenSettings), cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        present(cx, o.win, "settings-dialog"),
+        "Settings did not open"
+    );
+    click_id(cx, o.win, "settings-check-now");
+    assert_eq!(
+        label_of(cx, o.win, "settings-update-status").as_deref(),
+        Some("Dbento 99.0.0 is available.")
+    );
+    assert!(
+        !present(cx, o.win, "notice"),
+        "the report also toasted over Settings"
+    );
+}
+
 #[test]
 fn check_for_updates_is_in_the_palette_and_the_keymap() {
     assert!(PaletteCommand::ALL.contains(&PaletteCommand::CheckForUpdates));
