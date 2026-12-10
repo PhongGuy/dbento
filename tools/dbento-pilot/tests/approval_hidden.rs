@@ -114,6 +114,11 @@ async fn a_long_statement_scrolls_within_a_capped_box() {
         find_node(&tree, "approval-hidden").is_none(),
         "plain newlines are not hidden characters"
     );
+    assert_eq!(
+        name(&tree, "approval-sql-lines"),
+        Some("200 lines"),
+        "the caption counts every line"
+    );
 
     // The box stops at its cap while the text runs far below it, and the buttons stay on screen.
     let boxed = bounds(&tree, "approval-sql-scroll");

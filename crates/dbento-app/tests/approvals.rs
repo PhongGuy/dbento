@@ -942,6 +942,10 @@ fn a_long_statement_keeps_its_whole_text(cx: &mut TestAppContext) {
     file(&s, "calm", &sql, vec![], 1);
     tick(cx);
     assert_eq!(label_of(cx, s.win, "approval-sql"), Some(sql));
+    assert_eq!(
+        label_of(cx, s.win, "approval-sql-lines").as_deref(),
+        Some("200 lines")
+    );
 }
 
 #[gpui_kit::test]
@@ -953,4 +957,26 @@ fn approving_escaped_sql_grants_the_raw_statement(cx: &mut TestAppContext) {
     let raw_id = dbento_core::approval_id(s.dir.path(), "calm", RLO_SQL, r.target());
     assert_eq!(raw_id, r.id(), "the request is bound to the raw SQL");
     assert_eq!(store(&s).claim(&raw_id).unwrap(), Claim::Granted);
+}
+
+#[gpui_kit::test]
+fn a_one_line_statement_is_counted_as_one_line(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    file(&s, "calm", "DELETE FROM t WHERE a = 1", vec![], 1);
+    tick(cx);
+    assert_eq!(
+        label_of(cx, s.win, "approval-sql-lines").as_deref(),
+        Some("1 line")
+    );
+}
+
+#[gpui_kit::test]
+fn a_hidden_character_in_a_shell_method_shows_escaped_in_the_headline(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    file(&s, "calm", "db.orders.delete\u{1160}Many({})", vec![], 1);
+    tick(cx);
+    assert_eq!(
+        label_of(cx, s.win, "approval-connection").as_deref(),
+        Some("calm \u{B7} delete\\u{1160}Many")
+    );
 }

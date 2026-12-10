@@ -398,7 +398,9 @@ pub fn ask_approval(
     // Display only: the request keeps the raw SQL its id is bound to and that runs.
     let sql: SharedString = display_sql(r.sql()).into();
     let hidden = has_hidden_sql_chars(r.sql());
-    let connection: SharedString = headline(r.connection(), r.sql()).into();
+    // A shell method name is lifted from the raw text, so it can carry hidden characters too.
+    let connection: SharedString = display_sql(&headline(r.connection(), r.sql())).into();
+    let lines: SharedString = line_caption(&sql).into();
     let class: Option<SharedString> = class_label(r.writes(), r.unguarded()).map(Into::into);
     // The folder name reads at a glance; the full path stays in the tooltip.
     let path: SharedString = r.workspace().display().to_string().into();
@@ -559,6 +561,7 @@ pub fn ask_approval(
                                                 .text_size(mono_size),
                                         ),
                                 )
+                                .child(text("approval-sql-lines", lines.clone()).text_color(dim))
                                 // Enter here reaches the dialog's on_ok, which answers nothing.
                                 .child(
                                     div()
@@ -590,4 +593,32 @@ pub fn ask_approval(
         });
     });
     asked
+}
+
+// "1 line" or "N lines" for the SQL as shown; empty SQL still reads as one line.
+fn line_caption(shown: &str) -> String {
+    match shown.lines().count().max(1) {
+        1 => "1 line".to_owned(),
+        n => format!("{n} lines"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::line_caption;
+
+    #[test]
+    fn a_trailing_newline_adds_no_line() {
+        assert_eq!(line_caption("SELECT 1;\n"), "1 line", "one line then LF");
+    }
+
+    #[test]
+    fn crlf_breaks_count_once() {
+        assert_eq!(line_caption("a\r\nb\r\n"), "2 lines", "two CRLF lines");
+    }
+
+    #[test]
+    fn empty_sql_still_reads_one_line() {
+        assert_eq!(line_caption(""), "1 line", "never zero lines");
+    }
 }
