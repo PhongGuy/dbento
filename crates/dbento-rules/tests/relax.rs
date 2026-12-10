@@ -218,3 +218,66 @@ fn a_first_entry_over_200_bytes_is_cut_at_200() {
     assert_eq!(detail.len(), 200);
     assert!(detail.starts_with("connections.ppp"), "{detail}");
 }
+
+// A workspace of Postgres connections, each `(name, host, extra lines)`.
+fn pg_ws(conns: &[(&str, &str, &str)]) -> String {
+    let mut text = "dbento = 1\n".to_owned();
+    for (name, host, extra) in conns {
+        text.push_str(&format!(
+            "\n[connections.{name}]\nengine = \"postgres\"\nhost = \"{host}\"\ndatabase = \"d\"\nuser = \"ada\"\n{extra}"
+        ));
+    }
+    text
+}
+
+#[test]
+fn turning_tls_off_relaxes() {
+    let old = pg_ws(&[("prod", "db.example", "")]);
+    for new in [
+        pg_ws(&[("prod", "db.example", "tls = \"off\"\n")]),
+        // Effective mode: loopback defaults to off when `tls` is unwritten.
+        pg_ws(&[("prod", "localhost", "")]),
+    ] {
+        assert_eq!(
+            summary(&tip(&old, &new)),
+            vec![relaxed("relax_tls", "connections.prod.tls")],
+            "{new}"
+        );
+    }
+}
+
+#[test]
+fn turning_tls_on_or_keeping_it_is_not_a_relaxation() {
+    let off = pg_ws(&[("prod", "db.example", "tls = \"off\"\n")]);
+    let on = pg_ws(&[("prod", "db.example", "tls = \"verify\"\n")]);
+    let default_on = pg_ws(&[("prod", "db.example", "")]);
+    assert!(tip(&off, &on).is_empty());
+    assert!(tip(&on, &default_on).is_empty());
+    assert!(tip(&off, &off).is_empty());
+}
+
+#[test]
+fn tls_relaxes_alongside_the_other_safeguards_in_rule_order() {
+    let old = pg_ws(&[
+        ("a", "db.example", "read_only = true\n"),
+        ("b", "db.example", ""),
+    ]);
+    let new = pg_ws(&[
+        ("a", "db.example", "tls = \"off\"\n"),
+        ("b", "db.example", "tls = \"off\"\n"),
+    ]);
+    assert_eq!(
+        summary(&tip(&old, &new)),
+        vec![
+            relaxed("relax_read_only", "connections.a.read_only"),
+            relaxed("relax_tls", "connections.a.tls connections.b.tls"),
+        ]
+    );
+}
+
+#[test]
+fn engines_without_tls_never_relax_it() {
+    let old = ws("", &[("prod", "")]);
+    let new = ws("", &[("prod", "read_only = false\n")]);
+    assert!(tip(&old, &new).is_empty());
+}
