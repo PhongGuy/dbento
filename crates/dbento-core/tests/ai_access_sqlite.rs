@@ -53,3 +53,21 @@ async fn a_failed_check_carries_its_remedy_apart_from_the_text() {
     s.close().await.unwrap();
     s2.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn verify_refuses_an_fts5_table_as_a_hidden_target() {
+    let fx = sqlite_fixture(
+        "CREATE VIRTUAL TABLE docs USING fts5(title, body);",
+        "[connections.lite.ai]\nhidden = [\"docs.body\"]\n",
+    );
+    let conn = fx.ws.declared("lite").unwrap();
+    let mut s = fx.session(SessionOptions::default()).await;
+    let err = verify_ai_access(&mut s, conn.ai().unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, AiAccessError::NotATable { object, .. } if object == "docs"),
+        "{err}"
+    );
+    s.close().await.unwrap();
+}
