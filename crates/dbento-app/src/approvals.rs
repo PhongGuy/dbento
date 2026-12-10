@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use dbento_core::{
     ApprovalRequest, ApprovalStore, ApprovalTarget, Color, Decision, Unguarded, Verdict, Workspace,
-    Writes, leading_keyword,
+    Writes, display_sql, has_hidden_sql_chars, leading_keyword,
 };
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -32,6 +32,10 @@ pub const FOLDER_TIP_DROP: f32 = 6.;
 
 /// What the dialog says when the connection now resolves to another target than the request's.
 pub const CHANGED_NOTE: &str = "This connection changed after the AI asked. Approving can only ever run against the target shown.";
+
+/// What the dialog says when the SQL carries characters it shows as escapes.
+pub const HIDDEN_NOTE: &str =
+    "This SQL contains invisible or control characters, shown here as \\u{\u{2026}}.";
 
 /// One request as the dialog shows it, with its connection's tag read from its own workspace.
 #[derive(Debug, Clone)]
@@ -391,12 +395,14 @@ pub fn ask_approval(
     let reason_input =
         cx.new(|cx| InputState::new(window, cx).placeholder("Reason for denying (optional)"));
     let r = shown.request;
-    let sql: SharedString = r.sql().to_owned().into();
+    // Display only: the request keeps the raw SQL its id is bound to and that runs.
+    let sql: SharedString = display_sql(r.sql()).into();
+    let hidden = has_hidden_sql_chars(r.sql());
     let connection: SharedString = headline(r.connection(), r.sql()).into();
     let class: Option<SharedString> = class_label(r.writes(), r.unguarded()).map(Into::into);
     // The folder name reads at a glance; the full path stays in the tooltip.
     let path: SharedString = r.workspace().display().to_string().into();
-    let target: SharedString = r.target().display().to_owned().into();
+    let target: SharedString = display_sql(r.target().display()).into();
     let workspace: SharedString = r
         .workspace()
         .file_name()
@@ -492,6 +498,9 @@ pub fn ask_approval(
                                     text("approval-changed", CHANGED_NOTE.into())
                                         .text_color(warning)
                                 }))
+                                .children(hidden.then(|| {
+                                    text("approval-hidden", HIDDEN_NOTE.into()).text_color(warning)
+                                }))
                                 .child(
                                     h_flex()
                                         .gap_2()
@@ -528,17 +537,27 @@ pub fn ask_approval(
                                             .tooltip_placement(Placement::Right),
                                     ),
                                 )
+                                // A long statement scrolls inside a capped box; the text never
+                                // shrinks, so every line stays reachable.
                                 .child(
-                                    text("approval-sql", sql.clone())
+                                    div()
+                                        .id("approval-sql-scroll")
+                                        .test_support()
+                                        .max_h(px(240.))
+                                        .overflow_y_scroll()
                                         .mt_1()
                                         .p_2()
                                         .rounded(radius)
                                         .border_1()
                                         .border_color(border)
                                         .bg(theme::editor_fill(cx))
-                                        .text_color(cx.theme().foreground)
-                                        .font_family(mono)
-                                        .text_size(mono_size),
+                                        .child(
+                                            text("approval-sql", sql.clone())
+                                                .flex_none()
+                                                .text_color(cx.theme().foreground)
+                                                .font_family(mono)
+                                                .text_size(mono_size),
+                                        ),
                                 )
                                 // Enter here reaches the dialog's on_ok, which answers nothing.
                                 .child(

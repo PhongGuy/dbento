@@ -523,3 +523,23 @@ fn the_title_and_its_x_stay_put_while_the_list_scrolls(cx: &mut TestAppContext) 
         "the close X left the title row: title {title:?}, close {close:?}"
     );
 }
+
+#[gpui_kit::test]
+fn a_pending_row_shows_hidden_characters_as_escapes(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    click_id(cx, s.win, "rail-approvals");
+    let r = ApprovalRequest::new(
+        s.dir.path(),
+        "calm",
+        crate::support::approval_target(s.dir.path(), "calm"),
+        "DELETE FROM t \u{202E}-- x\nWHERE a = 1",
+        Writes::Yes,
+        vec![],
+    );
+    store(&s).request(&r).unwrap();
+    tick(cx);
+    assert_eq!(
+        label_of(cx, s.win, ("approvals-pending", 0usize)).as_deref(),
+        Some("calm \u{B7} c.db \u{B7} DELETE FROM t \\u{202e}-- x")
+    );
+}

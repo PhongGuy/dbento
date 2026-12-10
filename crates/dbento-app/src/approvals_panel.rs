@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use dbento_core::{ApprovalRequest, Decision, GrantState};
+use dbento_core::{ApprovalRequest, Decision, GrantState, display_sql};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
@@ -123,7 +123,7 @@ fn summary(r: &ApprovalRequest) -> String {
         "{} \u{b7} {} \u{b7} {}",
         r.connection(),
         r.target().display(),
-        first_line(r.sql()).unwrap_or_default()
+        first_line(&display_sql(r.sql())).unwrap_or_default()
     )
 }
 
