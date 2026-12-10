@@ -12,7 +12,7 @@ use dbento_core::{
     ConnectError, EditBatch, EditTarget, EditValue, Engine, ExecuteError, ExplainMode,
     ExplainOutput, ExplainRequest, ForeignKey, HistoryEntry, HistoryOutcome, KeyKind, Keyset,
     Outcome, ReadOnlyEnforcement, RelationRef, RereadError, ResultBatch, RowKey, Sort, Unguarded,
-    Workspace, browse_sql, render_sql, result_ranges, statement_count,
+    Workspace, WriteQuestion, browse_sql, render_sql, result_ranges, statement_count,
 };
 use gpui_kit::{Context, Entity, EventEmitter, Pixels, Task};
 
@@ -168,6 +168,10 @@ pub struct PendingConfirm {
     pub kinds: Vec<Unguarded>,
     /// The question is for an explain's ANALYZE, which runs the statement and rolls it back.
     pub analyze: bool,
+    /// The connection confirms writes and this statement may write.
+    pub write: Option<WriteQuestion>,
+    /// The connection is production; it changes the question's wording only.
+    pub production: bool,
 }
 
 /// What a discard question holds back.
@@ -416,6 +420,10 @@ pub struct TabModel {
     /// Why a table tab on an engine that cannot edit rows runs as a plain query.
     not_editable: Option<String>,
     filter_error: Option<String>,
+    /// The displayed config's write confirmation and production flags. A recolour is a label
+    /// change that keeps the session, so the spec's config alone can lag behind the screen.
+    display_confirms: bool,
+    display_production: bool,
     /// Staged edits of the browse result, keyed by result row.
     edits: StagedEdits,
     /// Undo and redo steps of `edits`.
@@ -598,6 +606,8 @@ impl TabModel {
             target_landed: None,
             not_editable: None,
             filter_error: None,
+            display_confirms: false,
+            display_production: false,
             edits: StagedEdits::default(),
             edit_history: EditHistory::default(),
             save: SaveState::Idle,
@@ -666,7 +676,7 @@ impl TabModel {
                 run_id: self.run_id,
                 sql,
                 limits: self.limits,
-                confirm_writes: false,
+                confirm_writes: self.confirms_writes(),
             });
         }
         cx.notify();
@@ -704,7 +714,7 @@ impl TabModel {
             r.send(Command::Explain {
                 run_id: self.run_id,
                 request,
-                confirm_writes: false,
+                confirm_writes: self.confirms_writes(),
             });
         }
         cx.notify();
@@ -819,6 +829,48 @@ impl TabModel {
             self.withdrawn = true;
         }
         cx.notify();
+    }
+
+    /// Runs the statement waiting on a confirmation and every later write question of the run;
+    /// an unguarded statement still asks.
+    pub fn answer_all(&mut self, cx: &mut Context<Self>) {
+        if self.fence.is_some() {
+            return;
+        }
+        let (Some(p), Some(r)) = (self.confirm.take(), &self.runner) else {
+            return;
+        };
+        r.send(Command::ConfirmAll {
+            run_id: p.run_id,
+            stmt: p.stmt,
+        });
+        cx.notify();
+    }
+
+    /// Records the displayed config's flags; either side asking makes the tab ask.
+    pub fn set_display(&mut self, confirms_writes: bool, production: bool) {
+        self.display_confirms = confirms_writes;
+        self.display_production = production;
+    }
+
+    /// Whether a write on this tab's connection asks first, from the displayed or spec config.
+    pub fn confirms_writes(&self) -> bool {
+        self.display_confirms
+            || self
+                .spec
+                .workspace
+                .connection(&self.spec.connection)
+                .is_some_and(|c| c.confirms_writes())
+    }
+
+    /// Whether this tab's connection is production, from the displayed or spec config.
+    pub fn is_production(&self) -> bool {
+        self.display_production
+            || self
+                .spec
+                .workspace
+                .connection(&self.spec.connection)
+                .is_some_and(|c| c.is_production())
     }
 
     /// Asks the runner for one more batch of the parked result; a no-op unless `has_more`.
@@ -1234,7 +1286,7 @@ impl TabModel {
                 sql,
                 kinds,
                 analyze,
-                write: _,
+                write,
             } if run_id == self.run_id => {
                 self.mark_started(stmt);
                 let entry = self.entry(stmt);
@@ -1246,6 +1298,8 @@ impl TabModel {
                     sql,
                     kinds,
                     analyze,
+                    write,
+                    production: self.is_production(),
                 });
             }
             // An explain is statement 0 and sends no StatementDone when it gets an answer.
@@ -3571,7 +3625,7 @@ impl TabModel {
                     max_rows: Some(max_rows),
                     ..self.limits
                 },
-                confirm_writes: false,
+                confirm_writes: self.confirms_writes(),
             });
         }
         if let Continuation::Skip(rows) = how {
