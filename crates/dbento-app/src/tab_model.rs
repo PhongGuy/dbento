@@ -666,6 +666,7 @@ impl TabModel {
                 run_id: self.run_id,
                 sql,
                 limits: self.limits,
+                confirm_writes: false,
             });
         }
         cx.notify();
@@ -703,6 +704,7 @@ impl TabModel {
             r.send(Command::Explain {
                 run_id: self.run_id,
                 request,
+                confirm_writes: false,
             });
         }
         cx.notify();
@@ -1232,6 +1234,7 @@ impl TabModel {
                 sql,
                 kinds,
                 analyze,
+                write: _,
             } if run_id == self.run_id => {
                 self.mark_started(stmt);
                 let entry = self.entry(stmt);
@@ -3568,6 +3571,7 @@ impl TabModel {
                     max_rows: Some(max_rows),
                     ..self.limits
                 },
+                confirm_writes: false,
             });
         }
         if let Continuation::Skip(rows) = how {

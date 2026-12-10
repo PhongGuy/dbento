@@ -116,6 +116,7 @@ fn stale_events_are_dropped(cx: &mut TestAppContext) {
             sql: "x".into(),
             kinds: Vec::new(),
             analyze: false,
+            write: None,
         });
         m.apply(Event::StatementDone {
             run_id: 0,
