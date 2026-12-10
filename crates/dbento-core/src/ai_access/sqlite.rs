@@ -54,25 +54,43 @@ pub(crate) fn install(conn: &mut Connection, hidden: &[HiddenColumn]) -> rusqlit
     }))
 }
 
-/// Every hidden column exists on a table (`sqlite_master.type = 'table'`, so not a view) in
-/// `main`, and no table holding one has a generated column
-/// (`PRAGMA table_xinfo` hidden 2 or 3) that is not itself hidden.
+/// Every hidden column exists on an ordinary table in `main` (not a view, virtual or shadow
+/// table), no table holding one has a generated column (`PRAGMA table_xinfo` hidden 2 or 3)
+/// that is not itself hidden, and no virtual table's definition names that table or a view
+/// over it.
 pub(crate) fn check(
     conn: &Connection,
     hidden: &[HiddenColumn],
 ) -> rusqlite::Result<Result<(), AiAccessError>> {
+    let vtables = definitions(
+        conn,
+        "SELECT l.name, m.sql FROM pragma_table_list AS l
+         JOIN main.sqlite_master AS m ON m.name = l.name
+         WHERE l.schema = 'main' AND l.type = 'virtual'",
+    )?;
+    let views = definitions(
+        conn,
+        "SELECT name, sql FROM main.sqlite_master WHERE type = 'view'",
+    )?;
     for h in hidden {
         let column = h.to_string();
         let kind: Option<String> = conn
             .query_row(
-                "SELECT type FROM main.sqlite_master WHERE name = ?1 COLLATE NOCASE",
+                "SELECT type FROM pragma_table_list
+                 WHERE schema = 'main' AND name = ?1 COLLATE NOCASE",
                 [h.table()],
                 |r| r.get(0),
             )
             .optional()?;
+        // A shadow table is reported as one only while its module is loaded, so a table named
+        // `<virtual table>_...` is taken for a shadow table whatever the module.
+        let table = h.table().to_ascii_lowercase();
+        let shadow = vtables
+            .iter()
+            .any(|(name, _)| table.starts_with(&format!("{}_", name.to_ascii_lowercase())));
         match kind.as_deref() {
             None => return Ok(Err(AiAccessError::MissingColumn { column })),
-            Some("table") => {}
+            Some("table") if !shadow => {}
             Some(_) => {
                 return Ok(Err(AiAccessError::NotATable {
                     column,
@@ -106,8 +124,50 @@ pub(crate) fn check(
                 generated,
             }));
         }
+        // A virtual table can index the table's rows, as FTS5 `content=` does, directly or
+        // through views; any definition naming the table or such a view counts, strictly.
+        let mut reach = vec![table];
+        while let Some((name, _)) = views.iter().find(|(name, sql)| {
+            !reach.contains(&name.to_ascii_lowercase()) && reach.iter().any(|r| names(sql, r))
+        }) {
+            reach.push(name.to_ascii_lowercase());
+        }
+        if let Some((name, _)) = vtables
+            .iter()
+            .find(|(_, sql)| reach.iter().any(|r| names(sql, r)))
+        {
+            let vtable = written(name);
+            return Ok(Err(AiAccessError::CopiedColumn {
+                column,
+                copy: format!("virtual table {vtable}"),
+                remedy: format!("DROP TABLE {vtable}"),
+            }));
+        }
     }
     Ok(Ok(()))
+}
+
+// Each (name, sql) row a schema query returns.
+fn definitions(conn: &Connection, sql: &str) -> rusqlite::Result<Vec<(String, String)>> {
+    conn.prepare(sql)?
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            ))
+        })?
+        .collect()
+}
+
+// Whether `sql` holds the lowercase `name` as a whole identifier: no identifier character
+// (ASCII alphanumeric, `_` or any non-ASCII) touches it on either side.
+fn names(sql: &str, name: &str) -> bool {
+    let sql = sql.to_lowercase();
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_' || !c.is_ascii();
+    sql.match_indices(name).any(|(at, _)| {
+        !sql[..at].chars().next_back().is_some_and(ident)
+            && !sql[at + name.len()..].chars().next().is_some_and(ident)
+    })
 }
 
 // One part of a name as `ai.hidden` would write it: double-quoted when it holds `.` or `"`.
@@ -277,5 +337,69 @@ mod tests {
             check(&c, &hidden(&["gt.email", "gt.gv", "gt.gs"])).unwrap(),
             Ok(())
         );
+    }
+
+    // A fresh in-memory database holding `schema`, for cases that must not mask each other.
+    fn db(schema: &str) -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(schema).unwrap();
+        c
+    }
+
+    fn not_a_table(c: &Connection, name: &str, want: &str) {
+        let got = check(c, &hidden(&[name])).unwrap();
+        assert!(
+            matches!(&got, Err(AiAccessError::NotATable { object, .. }) if object == want),
+            "{name}: {got:?}"
+        );
+    }
+
+    fn copied_into(c: &Connection, name: &str, vtable: &str) {
+        let got = check(c, &hidden(&[name])).unwrap();
+        let (copy, remedy) = (
+            format!("virtual table {vtable}"),
+            format!("DROP TABLE {vtable}"),
+        );
+        assert!(
+            matches!(&got, Err(AiAccessError::CopiedColumn { copy: c, remedy: r, .. })
+                if *c == copy && *r == remedy),
+            "{name}: {got:?}"
+        );
+    }
+
+    #[test]
+    fn the_check_refuses_virtual_and_shadow_tables_as_targets() {
+        let c = db("CREATE VIRTUAL TABLE docs USING fts5(title, body);
+            CREATE VIRTUAL TABLE geo USING rtree(id, a, b);
+            CREATE TABLE docs_mine(a);");
+        not_a_table(&c, "docs.body", "docs");
+        not_a_table(&c, "docs_content.c1", "docs_content");
+        not_a_table(&c, "geo.a", "geo");
+        not_a_table(&c, "geo_node.data", "geo_node");
+        // An ordinary table named like a shadow table may be one of a module not loaded here.
+        not_a_table(&c, "docs_mine.a", "docs_mine");
+    }
+
+    #[test]
+    fn the_check_refuses_a_virtual_table_naming_the_hidden_table() {
+        const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, email TEXT);";
+        for content in ["t", "'t'", "\"T\"", "[t]"] {
+            let c = db(&format!(
+                "{T} CREATE VIRTUAL TABLE ix USING fts5(email, content={content}, content_rowid=id);"
+            ));
+            copied_into(&c, "t.email", "ix");
+        }
+        let c = db(&format!(
+            "{T} CREATE VIEW v AS SELECT id, email FROM t; CREATE VIEW w AS SELECT * FROM v;
+            CREATE VIRTUAL TABLE ix USING fts5(email, content=w, content_rowid=id);"
+        ));
+        copied_into(&c, "t.email", "ix");
+        // Strict: any mention of the name counts, even as a column.
+        let c = db(&format!("{T} CREATE VIRTUAL TABLE ix USING fts5(t, x);"));
+        copied_into(&c, "t.email", "ix");
+        let c = db(&format!(
+            "{T} CREATE VIRTUAL TABLE notes USING fts5(x, tt, t_x);"
+        ));
+        assert_eq!(check(&c, &hidden(&["t.email"])).unwrap(), Ok(()));
     }
 }

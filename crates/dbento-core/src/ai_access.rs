@@ -83,9 +83,10 @@ pub enum AiAccessError {
         /// The hidden column as written in `ai.hidden`.
         column: String,
     },
-    /// The hidden name's relation is a view or other non-table relation.
+    /// The hidden name's relation is a view, virtual or shadow table, or other relation that
+    /// is not an ordinary table.
     #[error(
-        "hidden column {column} names {object}, which is not a table; name the table that stores the column"
+        "hidden column {column} names {object}, which is not an ordinary table; only an ordinary table's columns can be hidden"
     )]
     NotATable {
         /// The hidden column as written in `ai.hidden`.
