@@ -1373,3 +1373,36 @@ fn an_outside_rename_carries_the_ai_password() {
         vec!["DBENTO_AI_PASSWORD_A -> DBENTO_AI_PASSWORD_B".to_owned()]
     );
 }
+
+#[test]
+fn a_tls_ca_rename_binds_both_keys_and_moves_the_entry() {
+    use dbento_app::rename_secret::bind_rename_keys;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("ca.pem"), "A").unwrap();
+    let open = |body: &str| {
+        Workspace::from_text(
+            dir.path().to_path_buf(),
+            &dir.path().join("dbento.toml"),
+            &format!("{LITE}{body}"),
+        )
+        .unwrap()
+    };
+    let ca = "tls_ca = \"ca.pem\"\n";
+    let (old, new) = (open(&pg("a", "x", "x", ca)), open(&pg("b", "x", "x", ca)));
+    let unbound = rename_keys(&old, &new, &secret_renames(&old, &new)[0], None);
+    let store = MemoryStore::new();
+    assert!(matches!(
+        probe(&store, &unbound),
+        Err(SecretError::CaUnbound { .. })
+    ));
+    let keys = bind_rename_keys(unbound).unwrap();
+    let (from, _) = keys.password.clone().unwrap();
+    store.set(&from, &Secret::new(SECRET)).unwrap();
+    let held = probe(&store, &keys).unwrap();
+    adopt_held(&store, &keys, held).unwrap();
+    let target = dbento_core::bound_secret_target(&new, "b")
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.get(&target).unwrap().unwrap().expose(), SECRET);
+    assert!(store.get(&from).unwrap().is_none());
+}

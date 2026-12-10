@@ -7,9 +7,9 @@ use std::path::Path;
 
 use dbento_core::{
     ConnectionConfig, RenameMatch, SecretError, SecretKey, SecretRename, SecretStore, SshHome,
-    Workspace, adopt_secret, ai_password_env_var, ai_password_move, key_passphrase_env_var,
-    proxy_password_env_var, proxy_password_move, resolve_ssh, secret_env_var,
-    ssh_key_passphrase_env_var, ssh_password_env_var,
+    Workspace, adopt_secret, ai_password_env_var, ai_password_move, bind_key_from_disk,
+    key_passphrase_env_var, proxy_password_env_var, proxy_password_move, resolve_ssh,
+    secret_env_var, ssh_key_passphrase_env_var, ssh_password_env_var,
 };
 
 use crate::app::EnvLookup;
@@ -157,6 +157,21 @@ pub fn rename_keys(
             .then(|| ai_password_move(old, &r.from, new, &r.to))
             .flatten(),
     }
+}
+
+/// `keys` with the password and AI login pairs bound to the CA bytes their `tls_ca` holds now,
+/// so the move acts on the entries a connect reads; the other slots carry no CA and pass through.
+/// An unreadable CA fails the whole rename rather than moving a half-bound set.
+pub fn bind_rename_keys(keys: RenameKeys) -> Result<RenameKeys, SecretError> {
+    let bind = |pair: Option<(SecretKey, SecretKey)>| -> Result<_, SecretError> {
+        pair.map(|(from, to)| Ok((bind_key_from_disk(&from)?, bind_key_from_disk(&to)?)))
+            .transpose()
+    };
+    Ok(RenameKeys {
+        password: bind(keys.password)?,
+        ai_password: bind(keys.ai_password)?,
+        ..keys
+    })
 }
 
 /// Hop entries are pinned to their login, so a hop pairs only when its login is on both
