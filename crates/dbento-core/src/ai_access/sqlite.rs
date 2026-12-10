@@ -159,14 +159,22 @@ fn definitions(conn: &Connection, sql: &str) -> rusqlite::Result<Vec<(String, St
         .collect()
 }
 
-// Whether `sql` holds the lowercase `name` as a whole identifier: no identifier character
-// (ASCII alphanumeric, `_` or any non-ASCII) touches it on either side.
+// Whether `sql` holds the ASCII-lowercase `name` as a whole identifier, as written or with a
+// `"` or `'` in it doubled by quoting; no identifier character (ASCII alphanumeric, `_` or
+// any non-ASCII) may touch it. Case folds as SQLite folds it, ASCII only.
 fn names(sql: &str, name: &str) -> bool {
-    let sql = sql.to_lowercase();
+    let sql = sql.to_ascii_lowercase();
     let ident = |c: char| c.is_ascii_alphanumeric() || c == '_' || !c.is_ascii();
-    sql.match_indices(name).any(|(at, _)| {
-        !sql[..at].chars().next_back().is_some_and(ident)
-            && !sql[at + name.len()..].chars().next().is_some_and(ident)
+    let forms = [
+        name.to_owned(),
+        name.replace('"', "\"\""),
+        name.replace('\'', "''"),
+    ];
+    forms.iter().any(|form| {
+        sql.match_indices(form.as_str()).any(|(at, _)| {
+            !sql[..at].chars().next_back().is_some_and(ident)
+                && !sql[at + form.len()..].chars().next().is_some_and(ident)
+        })
     })
 }
 
@@ -401,5 +409,25 @@ mod tests {
             "{T} CREATE VIRTUAL TABLE notes USING fts5(x, tt, t_x);"
         ));
         assert_eq!(check(&c, &hidden(&["t.email"])).unwrap(), Ok(()));
+    }
+
+    #[test]
+    fn the_check_matches_names_as_sqlite_folds_their_case() {
+        // SQLite folds ASCII case only, so a non-ASCII name must match as written.
+        let c = db("CREATE TABLE \"Ü\"(id INTEGER PRIMARY KEY, email TEXT);
+            CREATE VIRTUAL TABLE ix USING fts5(email, content=\"Ü\", content_rowid=id);");
+        copied_into(&c, "Ü.email", "ix");
+    }
+
+    #[test]
+    fn the_check_matches_a_quote_doubled_in_a_definition() {
+        let c = db(
+            "CREATE TABLE \"a\"\"b\"(id INTEGER PRIMARY KEY, email TEXT);
+            CREATE VIRTUAL TABLE ix USING fts5(email, content=\"a\"\"b\", content_rowid=id);",
+        );
+        copied_into(&c, "\"a\"\"b\".email", "ix");
+        let c = db("CREATE TABLE \"a'b\"(id INTEGER PRIMARY KEY, email TEXT);
+            CREATE VIRTUAL TABLE ix USING fts5(email, content='a''b', content_rowid=id);");
+        copied_into(&c, "a'b.email", "ix");
     }
 }
