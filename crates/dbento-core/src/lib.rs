@@ -198,6 +198,8 @@ mod dynamo;
 mod libsql;
 mod s3;
 pub use s3::names::{display_key, is_hidden_char, suggested_file_name};
+mod reveal;
+pub use reveal::{display_sql, has_hidden_sql_chars, is_hidden_sql_char};
 pub use s3::{
     DEFAULT_MAX_DOWNLOAD, DownloadError, DownloadOptions, DownloadProgress, DownloadReport,
     MAX_READ_BYTES, ObjectBrowseError, ObjectChunk, ObjectCursor, ObjectKey, ObjectList,
