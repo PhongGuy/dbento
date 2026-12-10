@@ -16,8 +16,8 @@ struct Safeguard {
     relaxed: fn(&ConnectionConfig, &ConnectionConfig) -> bool,
 }
 
-// Report order: read_only, the production colour, then TLS.
-const SAFEGUARDS: [Safeguard; 3] = [
+// Report order: read_only, the production colour, TLS, then the TLS CA.
+const SAFEGUARDS: [Safeguard; 4] = [
     Safeguard {
         rule: "relax_read_only",
         key: "read_only",
@@ -32,6 +32,11 @@ const SAFEGUARDS: [Safeguard; 3] = [
         rule: "relax_tls",
         key: "tls",
         relaxed: tls_turned_off,
+    },
+    Safeguard {
+        rule: "change_tls_ca",
+        key: "tls_ca",
+        relaxed: tls_ca_added_or_changed,
     },
 ];
 
@@ -48,8 +53,14 @@ fn tls_turned_off(old: &ConnectionConfig, new: &ConnectionConfig) -> bool {
     old.tls() == Some(TlsMode::Verify) && new.tls() == Some(TlsMode::Off)
 }
 
+// A new or different CA path changes who the connection trusts; removing the path is not
+// flagged.
+fn tls_ca_added_or_changed(old: &ConnectionConfig, new: &ConnectionConfig) -> bool {
+    new.tls_ca().is_some() && old.tls_ca() != new.tls_ca()
+}
+
 /// One finding per relaxed safeguard, in the order `relax_read_only`, `relax_color`, `relax_tls`,
-/// each listing the relaxed connections' keys in name order.
+/// `change_tls_ca`, each listing the relaxed connections' keys in name order.
 pub(crate) fn relaxations(old: &Workspace, new: &Workspace) -> Vec<Finding> {
     let new_by_name: BTreeMap<&str, &ConnectionConfig> =
         new.connections().iter().map(|c| (c.name(), c)).collect();

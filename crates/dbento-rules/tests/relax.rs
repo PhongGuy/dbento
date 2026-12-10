@@ -281,3 +281,51 @@ fn engines_without_tls_never_relax_it() {
     let new = ws("", &[("prod", "read_only = false\n")]);
     assert!(tip(&old, &new).is_empty());
 }
+
+#[test]
+fn adding_or_changing_tls_ca_is_flagged() {
+    let none = pg_ws(&[("prod", "db.example", "")]);
+    let ca_a = pg_ws(&[("prod", "db.example", "tls_ca = \"certs/a.pem\"\n")]);
+    let ca_b = pg_ws(&[("prod", "db.example", "tls_ca = \"certs/b.pem\"\n")]);
+    for (old, new) in [(&none, &ca_a), (&ca_a, &ca_b)] {
+        assert_eq!(
+            summary(&tip(old, new)),
+            vec![relaxed("change_tls_ca", "connections.prod.tls_ca")],
+            "{old} -> {new}"
+        );
+    }
+}
+
+#[test]
+fn removing_or_keeping_tls_ca_is_not_flagged() {
+    let none = pg_ws(&[("prod", "db.example", "")]);
+    let ca_a = pg_ws(&[("prod", "db.example", "tls_ca = \"certs/a.pem\"\n")]);
+    assert!(tip(&ca_a, &none).is_empty());
+    assert!(tip(&ca_a, &ca_a).is_empty());
+}
+
+#[test]
+fn tls_ca_on_libsql_is_flagged_too() {
+    let lib = |extra: &str| {
+        format!(
+            "dbento = 1\n\n[connections.edge]\nengine = \"libsql\"\nurl = \"libsql://app-acme.turso.io\"\n{extra}"
+        )
+    };
+    assert_eq!(
+        summary(&tip(&lib(""), &lib("tls_ca = \"ca.pem\"\n"))),
+        vec![relaxed("change_tls_ca", "connections.edge.tls_ca")]
+    );
+}
+
+#[test]
+fn tls_off_and_a_new_ca_give_two_findings_in_rule_order() {
+    let old = pg_ws(&[("prod", "db.example", "")]);
+    let new = pg_ws(&[("prod", "db.example", "tls = \"off\"\ntls_ca = \"ca.pem\"\n")]);
+    assert_eq!(
+        summary(&tip(&old, &new)),
+        vec![
+            relaxed("relax_tls", "connections.prod.tls"),
+            relaxed("change_tls_ca", "connections.prod.tls_ca"),
+        ]
+    );
+}
