@@ -3,7 +3,7 @@
 mod common;
 
 use common::dialog::{
-    cancel, click, close, edit_dialog, fill, into_view, name, save_and_close, tick, until,
+    click, close, discard, edit_dialog, fill, into_view, name, save_and_close, tick, until,
 };
 use common::{Pilot, find_node, launch_args};
 use serde_json::json;
@@ -85,7 +85,7 @@ async fn the_dialog_shows_the_workspace_refusals_in_its_own_words() {
         name(t, "conn-error").is_some_and(|e| e.contains("`proxy` is not valid for sqlite"))
     })
     .await;
-    cancel(&pilot).await;
+    discard(&pilot).await;
     assert_eq!(
         std::fs::read_to_string(&file).unwrap(),
         PX,
@@ -111,6 +111,6 @@ async fn the_dialog_shows_the_workspace_refusals_in_its_own_words() {
         find_node(&tree, "conn-proxy").is_none(),
         "a fresh SQLite connection has no tick"
     );
-    cancel(&pilot).await;
+    discard(&pilot).await;
     close(pilot).await;
 }

@@ -112,6 +112,20 @@ pub async fn cancel(pilot: &Pilot) {
     .await;
 }
 
+/// Cancels an edited dialog: Cancel asks first, and Discard closes both the question and it.
+pub async fn discard(pilot: &Pilot) {
+    click(pilot, "conn-cancel").await;
+    until(pilot, "the discard question", |t| {
+        find_node(t, "discard-close").is_some()
+    })
+    .await;
+    click(pilot, "discard-close").await;
+    until(pilot, "the dialog to close", |t| {
+        find_node(t, "conn-dialog").is_none() && find_node(t, "discard-close").is_none()
+    })
+    .await;
+}
+
 pub async fn save_and_close(pilot: &Pilot) {
     click(pilot, "conn-save").await;
     until(pilot, "the dialog to close", |t| {
