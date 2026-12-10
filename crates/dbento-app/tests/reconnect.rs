@@ -237,3 +237,19 @@ fn reconnect_cuts_a_running_statement_and_the_new_session_runs(cx: &mut TestAppC
     );
     assert_eq!(label_of(cx, o.win, "status-rows").as_deref(), Some("1 row"));
 }
+
+#[gpui_kit::test]
+fn a_recolour_to_red_asks_before_the_next_write_without_a_reconnect(cx: &mut TestAppContext) {
+    let o = opened(cx, "CREATE TABLE t(x); INSERT INTO t VALUES (1);", "", 0);
+    rewrite(&o.fx, "color = \"red\"", "");
+    reload(cx, o.win);
+    assert_eq!(tab_state(cx, &o), ConnState::Current);
+    o.run(cx, "UPDATE t SET x = 2 WHERE x = 1");
+    wait_real(cx, "the production question", |cx| {
+        present(cx, o.win, "confirm-run-all")
+    });
+    cx.update_window(o.win, |_, w, cx| w.click("confirm-skip", cx))
+        .unwrap();
+    o.idle(cx);
+    assert_eq!(o.fx.count("SELECT count(*) FROM t WHERE x = 2"), 0);
+}

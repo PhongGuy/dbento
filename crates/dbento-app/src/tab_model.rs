@@ -540,6 +540,8 @@ pub struct ApplyPrompt {
     pub detail: String,
     /// The batch's statements, capped for the preview.
     pub sql: String,
+    /// The connection is production; the title and detail say so.
+    pub production: bool,
 }
 
 /// An apply's answer: core's (`Err(Ok)`) or a secret or workspace failure (`Err(Err)`).
@@ -3154,11 +3156,19 @@ impl TabModel {
             }
             Ok(Ok(applied)) => {
                 self.prompts += 1;
+                let production = self.is_production();
+                let mut title = title;
+                let mut detail = staged::prompt_detail(applied.affected());
+                if production {
+                    title.push_str(" on production");
+                    detail.push_str(&staged::production_note(&self.spec.connection));
+                }
                 self.prompt = Some(ApplyPrompt {
                     id: self.prompts,
                     title,
-                    detail: staged::prompt_detail(applied.affected()),
+                    detail,
                     sql,
+                    production,
                 });
                 self.applied = Some(applied);
                 self.save = SaveState::Prompt;

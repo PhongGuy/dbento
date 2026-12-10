@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use dbento_core::{
     ConnectionConfig, Engine, EnvUse, ExplainError, ExplainMode, ObjectKey, QueryLanguage,
-    ReadOnlyEnforcement, RelationRef, Unguarded, Workspace, display_key, explain_request,
-    explainable_list, read_only_residual,
+    ReadOnlyEnforcement, RelationRef, Unguarded, Workspace, WriteQuestion, display_key,
+    explain_request, explainable_list, read_only_residual,
 };
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -330,18 +330,85 @@ pub fn confirm_explanation(kind: Option<Unguarded>) -> &'static str {
     }
 }
 
-/// The question asked before a guarded statement runs: Cancel (Enter and Escape) or a
-/// destructive "Run anyway", with the statement boxed under the explanation and highlighted
-/// in `engine`'s prompt language. A flush names the one command it runs, and SurrealDB's
-/// explanations speak of records.
-pub fn unguarded_ask(kind: Option<Unguarded>, engine: Engine, connection: &str, sql: &str) -> Ask {
+/// The sentence a question on a production connection ends with.
+const ON_PRODUCTION: &str = " This runs on production.";
+
+/// The question asked before a guarded statement, or a `write` on a connection that confirms
+/// writes, runs: Cancel (Enter and Escape), a destructive "Run anyway" (or "Run" for a write
+/// alone), and "Run all" when `write` is set, with the statement boxed under the explanation
+/// and highlighted in `engine`'s prompt language. A flush names the one command it runs,
+/// SurrealDB's explanations speak of records, and `production` only changes the wording.
+pub fn unguarded_ask(
+    kind: Option<Unguarded>,
+    write: Option<&WriteQuestion>,
+    production: bool,
+    engine: Engine,
+    connection: &str,
+    sql: &str,
+) -> Ask {
     let flush = (kind == Some(Unguarded::FlushKeys)).then(|| flush_command(sql));
-    let title = match (kind, flush) {
-        (_, Some(command)) => format!("{command} on '{connection}'"),
-        (Some(kind), None) => confirm_title(kind, connection),
-        (None, None) => format!("Run this statement on '{connection}'?"),
+    // A write alone is its own question; an unguarded one keeps its title and gains a sentence.
+    let alone = write.filter(|_| kind.is_none());
+    let title = match (kind, flush, alone) {
+        (_, Some(command), _) => format!("{command} on '{connection}'"),
+        (Some(kind), None, _) => confirm_title(kind, connection),
+        (None, None, Some(_)) if production => format!("This runs on production: '{connection}'"),
+        (None, None, Some(_)) => format!("Confirm write on '{connection}'"),
+        (None, None, None) => format!("Run this statement on '{connection}'?"),
     };
-    let detail = match (kind, flush, engine) {
+    let mut detail = match alone {
+        Some(q) => write_detail(q),
+        None => unguarded_detail(kind, flush, engine).to_owned(),
+    };
+    if production && alone.is_none() {
+        detail.push_str(ON_PRODUCTION);
+    }
+    let mut choices = vec![
+        Choice {
+            id: "confirm-skip",
+            label: "Cancel".into(),
+            danger: false,
+        },
+        Choice {
+            id: "confirm-run",
+            label: if alone.is_some() { "Run" } else { "Run anyway" }.into(),
+            danger: true,
+        },
+    ];
+    if write.is_some() {
+        choices.push(Choice {
+            id: "confirm-run-all",
+            label: "Run all".into(),
+            danger: false,
+        });
+    }
+    Ask {
+        title: title.into(),
+        detail: Some(detail.into()),
+        sql: Some(sql.to_owned().into()),
+        language: prompt_language(engine),
+        choices,
+        default: 0,
+        cancel: 0,
+    }
+}
+
+/// A write question's explanation: what runs, or that Dbento cannot read it.
+fn write_detail(q: &WriteQuestion) -> String {
+    match (q.unreadable, q.label.as_str()) {
+        (true, _) => "Dbento cannot read this statement, so it may write. Run it?".to_owned(),
+        (false, "statement") => "This statement may change data. Run it?".to_owned(),
+        (false, label) => format!("{label} may change data. Run it?"),
+    }
+}
+
+/// An unguarded statement's explanation on `engine`, naming a flush's one command.
+fn unguarded_detail(
+    kind: Option<Unguarded>,
+    flush: Option<&'static str>,
+    engine: Engine,
+) -> &'static str {
+    match (kind, flush, engine) {
         (_, Some("FLUSHALL"), _) => "It deletes every key in every database on the server.",
         (_, Some(_), _) => "It deletes every key in this database.",
         // SurrealDB stores records, not rows.
@@ -352,32 +419,13 @@ pub fn unguarded_ask(kind: Option<Unguarded>, engine: Engine, connection: &str, 
             "It has no WHERE clause, so it deletes every record."
         }
         _ => confirm_explanation(kind),
-    };
-    Ask {
-        title: title.into(),
-        detail: Some(detail.into()),
-        sql: Some(sql.to_owned().into()),
-        language: prompt_language(engine),
-        choices: vec![
-            Choice {
-                id: "confirm-skip",
-                label: "Cancel".into(),
-                danger: false,
-            },
-            Choice {
-                id: "confirm-run",
-                label: "Run anyway".into(),
-                danger: true,
-            },
-        ],
-        default: 0,
-        cancel: 0,
     }
 }
 
 /// The question asked before an explain's ANALYZE runs `sql`: Cancel (Enter and Escape) or
-/// a destructive "Run ANALYZE", naming any unguarded `kinds` the statement also is.
-pub fn analyze_ask(kinds: &[Unguarded], connection: &str, sql: &str) -> Ask {
+/// a destructive "Run ANALYZE", naming any unguarded `kinds` the statement also is and, when
+/// `production`, that it runs on production.
+pub fn analyze_ask(kinds: &[Unguarded], production: bool, connection: &str, sql: &str) -> Ask {
     let mut detail = "ANALYZE executes the statement to time it. Its changes are rolled back, \
         but sequence values it takes and effects outside the transaction are kept."
         .to_owned();
@@ -390,6 +438,9 @@ pub fn analyze_ask(kinds: &[Unguarded], connection: &str, sql: &str) -> Ask {
             detail.push(' ');
             detail.push_str(sentence);
         }
+    }
+    if production {
+        detail.push_str(ON_PRODUCTION);
     }
     Ask {
         title: format!("EXPLAIN ANALYZE runs this statement on '{connection}'").into(),
@@ -1202,6 +1253,11 @@ impl QueryTab {
                 state
             }
         };
+        // A recolour is a label change that keeps the session, so the displayed flags ask too.
+        if self.state != ConnState::Gone {
+            let (on, prod) = (self.conn.confirms_writes(), self.conn.is_production());
+            self.model.update(cx, |m, _| m.set_display(on, prod));
+        }
         let fence = self.state.fence();
         self.model.update(cx, |m, cx| m.set_fence(fence, cx));
         cx.notify();
@@ -1442,6 +1498,8 @@ impl QueryTab {
                 p.kinds.clone(),
                 p.analyze,
                 p.sql.clone(),
+                p.write.clone(),
+                p.production,
             )
         });
         let key = pending.as_ref().map(|(key, ..)| *key);
@@ -1449,7 +1507,7 @@ impl QueryTab {
             self.asking = None;
             window.close_dialog(cx);
         }
-        let Some((key, kinds, analyze, sql)) = pending else {
+        let Some((key, kinds, analyze, sql, write, production)) = pending else {
             return;
         };
         if self.asking == Some(key) {
@@ -1458,15 +1516,16 @@ impl QueryTab {
         self.asking = Some(key);
         let connection = self.session_conn.name();
         let spec = if analyze {
-            analyze_ask(&kinds, connection, &sql)
+            analyze_ask(&kinds, production, connection, &sql)
         } else {
             let engine = self.session_conn.engine();
-            unguarded_ask(kinds.first().copied(), engine, connection, &sql)
+            let kind = kinds.first().copied();
+            unguarded_ask(kind, write.as_ref(), production, engine, connection, &sql)
         };
         let reply = ask(spec, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             // A dialog that closes unanswered counts as Cancel, which stops the run.
-            let run = reply.recv().await == Ok(1);
+            let reply = reply.recv().await;
             let _ = this.update(cx, |this, cx| {
                 if this.asking == Some(key) {
                     this.asking = None;
@@ -1474,7 +1533,10 @@ impl QueryTab {
                 // Answer only the question this dialog asked; a later one has its own.
                 this.model.update(cx, |m, cx| {
                     if m.confirm().map(|p| (p.run_id, p.stmt)) == Some(key) {
-                        m.answer(run, cx);
+                        match reply {
+                            Ok(2) => m.answer_all(cx),
+                            other => m.answer(other == Ok(1), cx),
+                        }
                     }
                 });
             });
@@ -1519,7 +1581,7 @@ impl QueryTab {
                 Choice {
                     id: "apply-commit",
                     label: "Commit".into(),
-                    danger: false,
+                    danger: prompt.production,
                 },
             ],
             default: 0,
