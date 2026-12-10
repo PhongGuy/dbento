@@ -636,9 +636,12 @@ impl ResultsPane {
         cx.notify();
     }
 
-    /// The index of the result the pane shows, if any.
+    /// The index of the result the pane shows, if any. A pick made in an earlier run is
+    /// ignored even before `sync` clears it, so a frame drawn first never indexes a new run by it.
     pub fn displayed(&self, cx: &App) -> Option<usize> {
-        displayed(self.model.read(cx).results(), self.selected)
+        let m = self.model.read(cx);
+        let current = self.built.is_some_and(|(run, ..)| run == m.run_id());
+        displayed(m.results(), self.selected.filter(|_| current))
     }
 
     /// The record view's row, or the grid selection's row.

@@ -13,7 +13,7 @@ use gpui_kit::{
 
 use crate::link::LinkState;
 use crate::query_tab::QueryTab;
-use crate::results_pane::{MORE_ROWS, MORE_ROWS_RELEASED, format_rows, row_count, shown};
+use crate::results_pane::{MORE_ROWS, MORE_ROWS_RELEASED, format_rows, row_count};
 use crate::runner::{StatementEnd, StopReason};
 use crate::sidebar::{color_name, tag_color};
 use crate::tab_model::{CapView, StatementResult, TabModel};
@@ -107,17 +107,6 @@ pub fn truncation_text(end: Option<&StatementEnd>, cap: Option<CapView>) -> Opti
         ) => Some(format!("memory budget reached at {}", format_rows(*rows))),
         _ => None,
     }
-}
-
-/// The statement the status chip describes: the run's first failed statement, else the
-/// skipped one its run stopped at, else the shown one, else the last; None for an empty run.
-pub fn status_subject(results: &[StatementResult], shown: Option<usize>) -> Option<usize> {
-    let failed = |r: &StatementResult| matches!(r.store.end(), Some(StatementEnd::Failed(_)));
-    let skipped = |r: &StatementResult| matches!(r.store.end(), Some(StatementEnd::Skipped));
-    (results.iter().position(failed))
-        .or_else(|| results.iter().position(skipped))
-        .or(shown)
-        .or(results.len().checked_sub(1))
 }
 
 /// The status chip's icon for its statement.
@@ -233,11 +222,13 @@ pub fn status_bar(
         );
     }
     let results = model.results();
-    let shown_ix = shown(results);
-    let shown = shown_ix.map(|ix| &results[ix]);
-    // A failure names its own statement; else the grid's result, else what ran last.
-    if let Some(ix) = status_subject(results, shown_ix) {
-        let r = &results[ix];
+    // Every chip describes the one result the grid shows, else what ran last.
+    let pane = tab.results_pane().read(cx);
+    let subject = pane
+        .displayed(cx)
+        .or(results.len().checked_sub(1))
+        .map(|ix| &results[ix]);
+    if let Some(r) = subject {
         let mark = match status_mark(r.store.end(), model.running()) {
             StatusMark::Failed => ui::icon(ui::Icons::CircleX, px(12.), danger),
             StatusMark::Running => ui::icon(ui::Icons::Clock, px(12.), dim),
@@ -262,7 +253,7 @@ pub fn status_bar(
                     .child(statement_text(r)),
             );
         // Before its first rows a running statement has nothing to count yet.
-        if shown_ix == Some(ix) {
+        if !r.store.columns().is_empty() {
             let rows = match model.awaiting_rows(r.stmt) {
                 Some(_) => "Running\u{2026}".to_owned(),
                 None => row_count(r.store.rows(), model.more_rows(r.stmt)),
@@ -271,7 +262,7 @@ pub fn status_bar(
         }
         left = left.child(last);
     }
-    if let Some(text) = tab.results_pane().read(cx).was_text(cx) {
+    if let Some(text) = pane.was_text(cx) {
         left = left.child(
             div()
                 .id("status-was")
@@ -284,12 +275,12 @@ pub fn status_bar(
         );
     }
     // A browse that can continue lost nothing, so it reads as more rows, like its footer.
-    let paused = shown
+    let paused = subject
         .filter(|r| r.stmt == 0 && model.continuation().is_some())
         .map(|_| MORE_ROWS_RELEASED.to_owned());
     let cut = truncation_text(
-        shown.and_then(|r| r.store.end()),
-        shown.and_then(|r| model.cap_view(r.stmt)),
+        subject.and_then(|r| r.store.end()),
+        subject.and_then(|r| model.cap_view(r.stmt)),
     );
     if let Some(text) = paused {
         left = left.child(ui::chip("status-paused", text, cx).text_color(dim));
