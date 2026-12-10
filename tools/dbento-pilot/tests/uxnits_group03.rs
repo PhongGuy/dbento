@@ -275,7 +275,7 @@ async fn editor_menu_explorer_tip_approval_tip_and_preview_inset() {
             bounds(&tree, "approval-connection"),
             bounds(&tree, "approval-target"),
             bounds(&tree, "approval-workspace"),
-            bounds(&tree, "approval-sql"),
+            bounds(&tree, "approval-sql-scroll"),
         );
         // The label's hover area reaches below its text; the line is the text alone.
         let line = Rect {

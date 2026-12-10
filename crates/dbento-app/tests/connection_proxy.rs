@@ -188,6 +188,7 @@ fn the_typed_proxy_password_is_cleared_when_the_dialog_closes(cx: &mut TestAppCo
     fill(cx, &o, Field::ProxyPassword, "cancelled-pw");
     assert_eq!(typed_proxy(cx, &o), "cancelled-pw");
     click_id(cx, o.win, "conn-cancel");
+    click_id(cx, o.win, "discard-close");
     let left = cancelled.read_with(cx, |f, cx| {
         f.input(Field::ProxyPassword).read(cx).value().to_string()
     });

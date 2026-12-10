@@ -224,7 +224,7 @@ async fn amber_note_sql_wells_and_secondary_buttons_in_light() {
     pilot.ok("wait", json!({ "ms": 500 })).await;
     let approval = dir.join("sql-well-approval-light.png");
     shot(&pilot, &approval).await;
-    let edge = edge_ratio(&approval, bounds(&tree, "approval-sql"));
+    let edge = edge_ratio(&approval, bounds(&tree, "approval-sql-scroll"));
     eprintln!("approval well edge {edge:.2}");
     assert!(edge >= 3.0, "the approval well's edge reads {edge:.2}");
     click(&pilot, "approval-deny", 1).await;
