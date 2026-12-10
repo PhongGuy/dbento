@@ -481,7 +481,8 @@ pub fn env_notice(lines: &[String]) -> Ask {
 
 /// Why an outside rename's secrets did not move, and what to enter again for `to`: the slots
 /// `held` would have moved ("password" alone keeps today's "Enter the password again for
-/// {to}."); None (the probe failed) reads as the password alone.
+/// {to}."); None (the probe failed) reads as the password alone. An unreadable `tls_ca` asks
+/// for the file to be fixed first.
 pub fn not_moved_text(e: &SecretError, to: &str, held: Option<Held>) -> String {
     let names: Vec<&str> = held
         .map(|h| {
@@ -491,10 +492,20 @@ pub fn not_moved_text(e: &SecretError, to: &str, held: Option<Held>) -> String {
                 .collect()
         })
         .unwrap_or_default();
+    // Retyping cannot help while the CA is unreadable: the new key binds to its bytes.
+    let ca_unreadable = matches!(e, SecretError::TlsCaUnreadable { .. });
     let named = match names.as_slice() {
-        [] | ["password"] => return format!("{e}. Enter the password again for {to}."),
+        [] | ["password"] if !ca_unreadable => {
+            return format!("{e}. Enter the password again for {to}.");
+        }
+        [] => "password".to_owned(),
         [only] => (*only).to_owned(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     };
+    if ca_unreadable {
+        return format!(
+            "{e}. Make the tls_ca file readable, then enter the {named} for {to} again in Edit connection."
+        );
+    }
     format!("{e}. Enter the {named} for {to} again in Edit connection.")
 }

@@ -534,7 +534,7 @@ pub fn env_target_fix(
     };
     let pin = format!("`dbento secret pin {owner}`");
     Some(match (audience, named_by_file) {
-        (HintAudience::Cli, _) => {
+        (HintAudience::Cli | HintAudience::Ai, _) => {
             format!("If you made this change, run {pin} (add --yes without a terminal).")
         }
         (HintAudience::App, false) => format!(

@@ -4,7 +4,9 @@ use crate::ca::{CaPem, bind_ca, bind_key_from_disk, read_ca};
 use crate::env_targets::{EnvTarget, EnvTargets, admit_env_value};
 use crate::session::AiLogin;
 use crate::ssh::ResolvedSsh;
-use crate::workspace::{ConnectionConfig, Engine, SecretSource, Workspace, is_env_secret_name};
+use crate::workspace::{
+    ConnectionConfig, Engine, SecretSource, TlsMode, Workspace, is_env_secret_name,
+};
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
@@ -659,6 +661,8 @@ pub enum HintAudience {
     Cli,
     /// A desktop app user, pointed at the connection form.
     App,
+    /// The AI over MCP: the CLI wording, but never a file path.
+    Ai,
 }
 
 /// [`secret_hint_for`] worded for the CLI.
@@ -672,7 +676,8 @@ pub fn secret_hint(
 
 /// For a keychain connection with a password, where a missing secret can be supplied, worded
 /// for `audience`, plus the keychain's reason when it is unavailable; `None` for
-/// `secret = "none"`, `{ env }` and SQLite. A password saved before pinning changes the text.
+/// `secret = "none"`, `{ env }` and SQLite. An unreadable `tls_ca`, or a password saved before
+/// pinning, before TLS was pinned or for the other TLS mode, changes the text.
 pub fn secret_hint_for(
     ws: &Workspace,
     conn: &ConnectionConfig,
@@ -686,9 +691,27 @@ pub fn secret_hint_for(
     }
     let name = conn.secret_owner();
     let variable = secret_env_var(name);
-    // An unavailable keychain cannot answer for the legacy entry either, so only a readable
-    // one is asked whether an unpinned password is waiting for confirmation.
-    let unavailable = match store.get(&SecretKey::for_connection(ws, conn)) {
+    // A hint is not a connect, so it reads the CA itself; until the file reads, no key can be
+    // bound and no entry is looked up. The AI hears the reason without the path.
+    let ca = match read_ca(conn) {
+        Ok(ca) => ca,
+        Err(e) => {
+            let lead = match audience {
+                HintAudience::Cli | HintAudience::App => e.to_string(),
+                HintAudience::Ai => format!(
+                    "connection '{}': its tls_ca file cannot be read",
+                    conn.name()
+                ),
+            };
+            return Some(format!(
+                "{lead}; the saved password for '{name}' is looked up only once that file can be read"
+            ));
+        }
+    };
+    let current = bind_ca(&SecretKey::for_connection(ws, conn), ca.as_ref()).ok()?;
+    // An unavailable keychain cannot answer for older entries either, so only a readable one
+    // is asked whether a password is waiting for confirmation.
+    let unavailable = match store.get(&current) {
         Err(e @ SecretError::Unavailable { .. }) => Some(e),
         Ok(_)
         | Err(
@@ -702,32 +725,96 @@ pub fn secret_hint_for(
             | SecretError::TlsCaUnreadable { .. },
         ) => None,
     };
-    let legacy = unavailable.is_none()
-        && matches!(
-            store.get(&SecretKey::legacy_password(ws.dir(), name)),
-            Ok(Some(_))
-        );
-    let mut hint = match (audience, legacy) {
-        (HintAudience::Cli, false) => format!(
+    let held = |key: &SecretKey| matches!(store.get(key), Ok(Some(_)));
+    // The probes mirror what `dbento secret pin` adopts: the other TLS mode bound to the CA on
+    // disk now, the pre-TLS entry, and the bare-name entry.
+    let waiting = unavailable.is_none().then(|| {
+        let other = conn.tls().and_then(|now| {
+            let old = match now {
+                TlsMode::Verify => TlsMode::Off,
+                TlsMode::Off => TlsMode::Verify,
+            };
+            let key = SecretKey::password_with_tls_for(ws, conn, old)?;
+            let key = bind_ca(&key, ca.as_ref()).ok()?;
+            held(&key).then_some(Waiting::OtherTls { old, now })
+        });
+        other
+            .or_else(|| {
+                SecretKey::password_v1_for(ws, conn)
+                    .filter(|key| held(key))
+                    .map(|_| Waiting::BeforeTls)
+            })
+            .or_else(|| {
+                held(&SecretKey::legacy_password(ws.dir(), name)).then_some(Waiting::Legacy)
+            })
+    });
+    let waiting = waiting.flatten();
+    let cli = matches!(audience, HintAudience::Cli | HintAudience::Ai);
+    let saved = format!("the saved password for '{name}'");
+    let confirm = format!("run `dbento secret pin {name}`");
+    let mut hint = match (cli, waiting) {
+        (true, None) => format!(
             "no secret was found for '{name}': run `dbento secret set {name}` or set {variable}"
         ),
-        (HintAudience::Cli, true) => format!(
-            "the saved password for '{name}' was stored before passwords were tied to their \
-             server; run `dbento secret pin {name}` to confirm this server, or \
-             `dbento secret set {name}`"
-        ),
-        (HintAudience::App, false) => format!(
+        (false, None) => format!(
             "no password is saved for '{name}': edit the connection to enter it, or set {variable}"
         ),
-        (HintAudience::App, true) => format!(
-            "the saved password for '{name}' is not sent until you confirm this server: edit \
-             the connection to enter it"
+        (true, Some(Waiting::Legacy)) => format!(
+            "{saved} was stored before passwords were tied to their server; {confirm} to \
+             confirm this server, or `dbento secret set {name}`"
+        ),
+        (false, Some(Waiting::Legacy)) => format!(
+            "{saved} is not sent until you confirm this server: edit the connection to enter it"
+        ),
+        (true, Some(Waiting::BeforeTls)) => format!(
+            "{saved} was saved before its TLS settings were tied to it; {confirm} to confirm \
+             them, or `dbento secret set {name}`"
+        ),
+        (false, Some(Waiting::BeforeTls)) => format!(
+            "{saved} was saved before its TLS settings were tied to it and is not sent until \
+             you confirm them: edit the connection to enter it"
+        ),
+        (true, Some(Waiting::OtherTls { old, now })) => format!(
+            "{saved} was saved for tls = {}; dbento.toml now says {}; {confirm} to confirm, \
+             or `dbento secret set {name}`",
+            tls_word(old),
+            tls_word(now)
+        ),
+        (false, Some(Waiting::OtherTls { old, now })) => format!(
+            "{saved} was saved for tls = {}; dbento.toml now says {}, so it is not sent until \
+             you confirm: edit the connection to enter it",
+            tls_word(old),
+            tls_word(now)
         ),
     };
-    if let Some(e) = unavailable {
-        hint.push_str(&format!("; {e}"));
+    match unavailable {
+        Some(e) => hint.push_str(&format!("; {e}")),
+        // A password is bound to the CA bytes it was saved with, so new bytes find nothing.
+        None if ca.is_some() && waiting.is_none() => {
+            hint.push_str("; a changed tls_ca file asks for the password again");
+        }
+        None => {}
     }
     Some(hint)
+}
+
+/// Why a password that exists is not released, as `secret_hint_for` explains it.
+#[derive(Clone, Copy)]
+enum Waiting {
+    /// Saved under the bare connection name, before pinning.
+    Legacy,
+    /// Saved under the pin from before TLS settings were part of it.
+    BeforeTls,
+    /// Saved for TLS mode `old`; the connection now says `now`.
+    OtherTls { old: TlsMode, now: TlsMode },
+}
+
+// The word `dbento.toml` uses for a TLS mode.
+fn tls_word(mode: TlsMode) -> &'static str {
+    match mode {
+        TlsMode::Verify => "verify",
+        TlsMode::Off => "off",
+    }
 }
 
 /// The passphrase for a connection's encrypted `tls_key`: keychain first, then

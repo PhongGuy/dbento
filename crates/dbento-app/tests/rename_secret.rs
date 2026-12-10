@@ -1406,3 +1406,24 @@ fn a_tls_ca_rename_binds_both_keys_and_moves_the_entry() {
     assert_eq!(store.get(&target).unwrap().unwrap().expose(), SECRET);
     assert!(store.get(&from).unwrap().is_none());
 }
+
+#[test]
+fn a_failed_move_over_an_unreadable_tls_ca_names_the_file_not_a_retype() {
+    let e = SecretError::TlsCaUnreadable {
+        connection: "pg2".into(),
+        path: PathBuf::from("/w/ca.pem"),
+        reason: "missing".into(),
+    };
+    let plain = Held {
+        password: true,
+        ..Held::default()
+    };
+    for held in [Some(plain), None] {
+        let text = not_moved_text(&e, "pg2", held);
+        assert!(text.contains("/w/ca.pem"), "{text}");
+        assert!(
+            text.ends_with("Make the tls_ca file readable, then enter the password for pg2 again in Edit connection."),
+            "{text}"
+        );
+    }
+}

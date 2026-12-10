@@ -6,10 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dbento_core::{
-    ColumnMeta, ConnectionConfig, Databases, Engine, EnvTargets, FileEnvTargets, RelationKind,
-    RelationRef, SecretStore, SessionOptions, SshEnv, SshSecrets, StatePaths, Workspace,
-    ai_session_secrets, connect, proxy_secret_for, resolve_key_passphrase, secret_hint,
-    ssh_secrets_for,
+    ColumnMeta, ConnectionConfig, Databases, Engine, EnvTargets, FileEnvTargets, HintAudience,
+    RelationKind, RelationRef, SecretStore, SessionOptions, SshEnv, SshSecrets, StatePaths,
+    Workspace, ai_session_secrets, connect, proxy_secret_for, resolve_key_passphrase,
+    secret_hint_for, ssh_secrets_for,
 };
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::{ToolCallContext, schema_for_output};
@@ -342,7 +342,9 @@ impl DbentoServer {
                 // A missed main password is worth a hint on a failed connect; a found one, or
                 // one an AI login never uses, is not.
                 let hint = match &secrets {
-                    Ok(s) if s.main.is_none() && !ai_login => secret_hint(&ws, &conn, &*store),
+                    Ok(s) if s.main.is_none() && !ai_login => {
+                        secret_hint_for(&ws, &conn, &*store, HintAudience::Ai)
+                    }
                     Ok(_) | Err(_) => None,
                 };
                 let key_passphrase = resolve_key_passphrase(&ws, &conn, &*store, &*env);
