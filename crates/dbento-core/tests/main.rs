@@ -144,6 +144,7 @@ mod pg_read_only;
 mod pg_settings_changed;
 mod pg_tls;
 mod pg_values;
+mod pin_v1;
 mod proxy_docs;
 mod proxy_route;
 mod proxy_secrets;

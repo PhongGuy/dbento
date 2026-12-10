@@ -103,6 +103,46 @@ impl EnvTarget {
         }))
     }
 
+    /// The target `conn`'s password was recorded under before TLS joined the pin; `None` for
+    /// an engine whose pin did not change.
+    #[doc(hidden)]
+    pub fn database_v1(conn: &ConnectionConfig) -> Option<EnvTarget> {
+        let pin = conn.secret_pin_v1()?;
+        Some(EnvTarget {
+            tagged: format!("db:{}", pin.as_str()),
+            readable: shown(&format!(
+                "{} {}",
+                conn.engine_label(),
+                conn.display_target()
+            )),
+        })
+    }
+
+    /// As `database_v1`, for the AI login; `None` also without `ai.user`.
+    #[doc(hidden)]
+    pub fn ai_v1(conn: &ConnectionConfig) -> Option<EnvTarget> {
+        let pin = conn.ai_secret_pin_v1()?;
+        let user = conn.ai()?.user()?;
+        Some(EnvTarget {
+            tagged: format!("db:{}", pin.as_str()),
+            readable: shown(&format!(
+                "{} {} as AI login {user}",
+                conn.engine_label(),
+                conn.display_target()
+            )),
+        })
+    }
+
+    /// `database_v1`, only where `conn` lets a v1 record carry over to its current target.
+    pub(crate) fn database_carried(conn: &ConnectionConfig) -> Option<EnvTarget> {
+        EnvTarget::database_v1(conn).filter(|_| conn.pin_migrates_from_v1())
+    }
+
+    /// As `database_carried`, for the AI login.
+    pub(crate) fn ai_carried(conn: &ConnectionConfig) -> Option<EnvTarget> {
+        EnvTarget::ai_v1(conn).filter(|_| conn.pin_migrates_from_v1())
+    }
+
     /// The SSH server an SSH password logs in to.
     pub fn ssh(resolved: &ResolvedSsh) -> EnvTarget {
         let login = resolved.login();
@@ -356,13 +396,15 @@ impl EnvTargets for MemoryEnvTargets {
 }
 
 /// `value` back only when `variable` may go to `target`: no value touches nothing, no record
-/// records `target` first, a known target passes, anything else is EnvTargetChanged.
+/// records `target` first, a known target passes, anything else is EnvTargetChanged. A record
+/// holding `earlier` (the same target under an older pin) gains `target` and passes.
 /// `connection` and `owner` in the error are `conn.name()` and `conn.secret_owner()`.
 pub(crate) fn admit_env_value(
     targets: &dyn EnvTargets,
     variable: &str,
     conn: &ConnectionConfig,
     target: &EnvTarget,
+    earlier: Option<&EnvTarget>,
     value: Option<String>,
 ) -> Result<Option<Secret>, SecretError> {
     // Wrapped first, so a refused value is wiped when it drops.
@@ -371,7 +413,8 @@ pub(crate) fn admit_env_value(
     };
     let digest = target.digest();
     let trusted = targets.trusted(variable)?;
-    if trusted.is_empty() {
+    let carried = earlier.is_some_and(|e| trusted.contains(&e.digest()));
+    if trusted.is_empty() || (carried && !trusted.contains(&digest)) {
         targets.add(variable, &digest)?;
     } else if !trusted.contains(&digest) {
         return Err(SecretError::EnvTargetChanged {
@@ -451,14 +494,26 @@ pub fn refused_env_uses(
 ) -> Result<Vec<EnvUse>, SecretError> {
     // Same rule as `admit_env_value`: an empty set would be pinned on first use, not refused.
     // Twin hops share a variable, so each set is read once.
+    // A set holding the v1 target the resolver would carry over is admitted, not refused.
     let mut sets: BTreeMap<String, Vec<TargetDigest>> = BTreeMap::new();
+    let carried: BTreeMap<String, TargetDigest> = [
+        database_env_var(conn).zip(EnvTarget::database_carried(conn)),
+        EnvTarget::ai_carried(conn).map(|t| (ai_password_env_var(conn.secret_owner()), t)),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|(variable, t)| (variable, t.digest()))
+    .collect();
     let mut refused = Vec::new();
     for u in pinned_env_uses(conn, resolved, env) {
         if !sets.contains_key(&u.variable) {
             sets.insert(u.variable.clone(), targets.trusted(&u.variable)?);
         }
         let trusted = sets.get(&u.variable).map(Vec::as_slice).unwrap_or_default();
-        if !trusted.is_empty() && !trusted.contains(&u.target.digest()) {
+        let carries = carried
+            .get(&u.variable)
+            .is_some_and(|d| trusted.contains(d));
+        if !trusted.is_empty() && !carries && !trusted.contains(&u.target.digest()) {
             refused.push(u);
         }
     }

@@ -382,7 +382,7 @@ pub fn proxy_secret_for(
         Err(e) => return Err(e),
     }
     let variable = proxy_password_env_var(conn.secret_owner());
-    admit_env_value(targets, &variable, conn, &target, lookup(&variable))
+    admit_env_value(targets, &variable, conn, &target, None, lookup(&variable))
 }
 
 /// The environment fallback for the AI login's password: `DBENTO_AI_PASSWORD_<NAME>`,
@@ -418,15 +418,23 @@ pub fn ai_secret_for(
     ) else {
         return Ok(None);
     };
-    match store.get(&bind_ca(&key, ca)?) {
-        Ok(Some(secret)) => return Ok(Some(secret.released_for(ca))),
-        Ok(None) | Err(SecretError::Unavailable { .. }) => {}
-        Err(e) => return Err(e),
+    let key = bind_ca(&key, ca)?;
+    let v1 = SecretKey::ai_password_v1_for(ws, conn);
+    if let Some(secret) = stored_or_carried(store, conn, &key, v1)? {
+        return Ok(Some(secret.released_for(ca)));
     }
     let variable = ai_password_env_var(conn.secret_owner());
-    admit_env_value(targets, &variable, conn, &target, lookup(&variable))?
-        .map(|s| Some(s.released_for(ca)))
-        .ok_or(SecretError::Missing { variable })
+    let earlier = EnvTarget::ai_carried(conn);
+    admit_env_value(
+        targets,
+        &variable,
+        conn,
+        &target,
+        earlier.as_ref(),
+        lookup(&variable),
+    )?
+    .map(|s| Some(s.released_for(ca)))
+    .ok_or(SecretError::Missing { variable })
 }
 
 /// What an AI session on a connection logs in with.
@@ -561,28 +569,72 @@ pub fn resolve_secret(
         }
         SecretSource::Env(variable) => {
             let target = EnvTarget::database(conn, ca)?;
-            admit_env_value(targets, variable, conn, &target, env(variable))?
-                .map(|s| Some(s.released_for(ca)))
-                .ok_or_else(|| SecretError::Missing {
-                    variable: variable.clone(),
-                })
+            let earlier = EnvTarget::database_carried(conn);
+            admit_env_value(
+                targets,
+                variable,
+                conn,
+                &target,
+                earlier.as_ref(),
+                env(variable),
+            )?
+            .map(|s| Some(s.released_for(ca)))
+            .ok_or_else(|| SecretError::Missing {
+                variable: variable.clone(),
+            })
         }
         SecretSource::Keychain => {
             // Both are bound before the store is asked, so a missing CA never reaches it.
             let key = bind_ca(&SecretKey::for_connection(ws, conn), ca)?;
             let target = EnvTarget::database(conn, ca)?;
-            match store.get(&key) {
-                Ok(Some(secret)) => return Ok(Some(secret.released_for(ca))),
-                Ok(None) | Err(SecretError::Unavailable { .. }) => {}
-                Err(e) => return Err(e),
+            let v1 = SecretKey::password_v1_for(ws, conn);
+            if let Some(secret) = stored_or_carried(store, conn, &key, v1)? {
+                return Ok(Some(secret.released_for(ca)));
             }
             let variable = secret_env_var(conn.secret_owner());
-            Ok(
-                admit_env_value(targets, &variable, conn, &target, env(&variable))?
-                    .map(|s| s.released_for(ca)),
-            )
+            let earlier = EnvTarget::database_carried(conn);
+            Ok(admit_env_value(
+                targets,
+                &variable,
+                conn,
+                &target,
+                earlier.as_ref(),
+                env(&variable),
+            )?
+            .map(|s| s.released_for(ca)))
         }
     }
+}
+
+/// The secret under the bound v2 `key`, else one saved under the `v1` key, moved to `key` only
+/// where `conn` lets a v1 pin migrate. `Ok(None)` when neither holds one or the keychain is
+/// unavailable. The v1 entry is deleted only after `key` is set, so a failed set keeps it.
+fn stored_or_carried(
+    store: &dyn SecretStore,
+    conn: &ConnectionConfig,
+    key: &SecretKey,
+    v1: Option<SecretKey>,
+) -> Result<Option<Secret>, SecretError> {
+    match store.get(key) {
+        Ok(Some(secret)) => return Ok(Some(secret)),
+        Ok(None) => {}
+        Err(SecretError::Unavailable { .. }) => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    // `v1` is `None` for an engine whose pin never moved, so those pay no second read.
+    let Some(v1) = v1.filter(|_| conn.pin_migrates_from_v1()) else {
+        return Ok(None);
+    };
+    let Some(secret) = (match store.get(&v1) {
+        Ok(found) => found,
+        Err(SecretError::Unavailable { .. }) => None,
+        Err(e) => return Err(e),
+    }) else {
+        return Ok(None);
+    };
+    store.set(key, &secret)?;
+    store.delete(&v1)?;
+    Ok(Some(secret))
 }
 
 /// The variable `resolve_secret` reads `conn`'s database secret from: the name `secret = { env }`
@@ -801,7 +853,7 @@ pub fn resolve_ssh_secrets(
     let slot = |key: SecretKey, variable: String, pin: Option<&EnvTarget>| match store.get(&key) {
         Ok(Some(secret)) => Ok(Some(secret)),
         Ok(None) | Err(SecretError::Unavailable { .. }) => match pin {
-            Some(target) => admit_env_value(targets, &variable, conn, target, env(&variable)),
+            Some(target) => admit_env_value(targets, &variable, conn, target, None, env(&variable)),
             None => Ok(env(&variable).map(Secret::new)),
         },
         Err(e) => Err(e),

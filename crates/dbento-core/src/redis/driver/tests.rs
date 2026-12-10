@@ -67,7 +67,7 @@ fn defaults_are_localhost_6379_db0_and_the_default_user() {
 }
 
 #[test]
-fn a_missing_ca_file_is_a_tls_error() {
+fn a_tls_ca_without_its_bytes_is_a_tls_error() {
     let (_d, ws) = workspace("tls = \"verify\"\ntls_ca = \"nope.pem\"\nsecret = \"none\"");
     assert!(matches!(
         client(ws.declared("c").unwrap(), None, None, None),

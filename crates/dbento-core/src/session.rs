@@ -958,7 +958,7 @@ fn check_ca(params: &ConnectParams<'_>) -> Result<(), ConnectError> {
     let refuse = |message: &str| Err(crate::postgres::tls_error(conn, message.to_owned()));
     // Paths stay out of these messages: an AI client sees connect errors.
     let unread = match (conn.tls_ca(), params.ca) {
-        (Some(_), None) => Some("the connection's tls_ca file was not read for this connect"),
+        (Some(_), None) => Some(crate::postgres::CA_UNREAD),
         (Some(path), Some(ca)) if ca.path() != path => {
             Some("the CA bytes given were not read from its tls_ca file")
         }
