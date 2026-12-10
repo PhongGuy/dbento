@@ -8,7 +8,7 @@ use dbento_core::{CellRef, Engine, RelationRef, quote_ident, quote_literal};
 use gpui_kit::actions;
 use gpui_kit::component::table::TableSelection;
 
-use crate::grid::{data_col, is_numeric};
+use crate::grid::{ColumnView, GridSelection, data_col, is_numeric};
 use crate::results::ResultStore;
 
 actions!(
@@ -72,6 +72,51 @@ pub fn copy_text(store: &ResultStore, sel: TableSelection) -> Option<String> {
     }
 }
 
+/// The text for range `sel` as `format`: its loaded rows (table rows below `inserted` are
+/// inserted rows and left out) over its visible data columns, mapped through `view`; whole rows
+/// take every visible column. One cell as TSV without headers copies raw, as `copy_text` does.
+/// None when no loaded row or column is covered.
+pub fn copy_range(
+    store: &ResultStore,
+    sel: &GridSelection,
+    view: Option<&ColumnView>,
+    inserted: usize,
+    format: &CopyFormat,
+    headers: bool,
+) -> Option<String> {
+    let width = store.columns().len();
+    // Table rows past the inserted ones are loaded rows; the rest have no loaded value.
+    let rows: Vec<u64> = sel
+        .rows()
+        .into_iter()
+        .filter_map(|r| r.checked_sub(inserted))
+        .map(|r| r as u64)
+        .filter(|&r| r < store.rows())
+        .collect();
+    let data = |ix: usize| match view {
+        Some(view) => view.data_col(ix),
+        None => data_col(ix),
+    };
+    let visible = match view {
+        Some(view) => view.visible().to_vec(),
+        None => (0..width).collect(),
+    };
+    let cols: Vec<usize> = match sel.cols() {
+        Some(span) => span.filter_map(data).collect(),
+        None => visible,
+    };
+    let cols: Vec<usize> = cols.into_iter().filter(|&c| c < width).collect();
+    if rows.is_empty() || cols.is_empty() {
+        return None;
+    }
+    if let ([row], [col], CopyFormat::Tsv, false) =
+        (rows.as_slice(), cols.as_slice(), format, headers)
+    {
+        return store.cell(*row, *col).map(cell_copy);
+    }
+    Some(render_rows(store, rows.into_iter(), &cols, format, headers))
+}
+
 /// How copied or exported rows are written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CopyFormat {
@@ -107,6 +152,18 @@ pub fn copy_rows(
     format: &CopyFormat,
     headers: bool,
 ) -> String {
+    let loaded = rows.start.min(store.rows())..rows.end.min(store.rows());
+    render_rows(store, loaded, cols, format, headers)
+}
+
+/// `copy_rows` over any ascending run of loaded rows, so a range with gaps renders as a block.
+fn render_rows(
+    store: &ResultStore,
+    loaded: impl Iterator<Item = u64> + Clone,
+    cols: &[usize],
+    format: &CopyFormat,
+    headers: bool,
+) -> String {
     let columns = store.columns();
     let cols: Vec<usize> = cols
         .iter()
@@ -114,7 +171,6 @@ pub fn copy_rows(
         .filter(|c| *c < columns.len())
         .collect();
     let names: Vec<&str> = cols.iter().map(|&c| columns[c].name()).collect();
-    let loaded = rows.start.min(store.rows())..rows.end.min(store.rows());
     // Every row as (cell, column type, Postgres oid, stored as a number), the inputs each format
     // needs; a row the store cannot supply whole is skipped rather than given a made-up cell.
     let cells = |row: u64| {

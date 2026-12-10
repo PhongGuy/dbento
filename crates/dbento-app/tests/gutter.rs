@@ -50,6 +50,7 @@ fn the_gutter_is_column_zero_and_ids_keep_data_indexes(cx: &mut TestAppContext) 
             model: model.clone(),
             stmt: 0,
             selection: Default::default(),
+            range: None,
             editing: None,
             menu_target: Default::default(),
         };

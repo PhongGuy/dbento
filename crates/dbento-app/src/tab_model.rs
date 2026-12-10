@@ -2401,23 +2401,44 @@ impl TabModel {
     /// Marks a loaded row deleted, dropping its cell edits, or removes an inserted row;
     /// false when the row cannot be edited.
     pub fn delete_at(&mut self, at: GridRow, cx: &mut Context<Self>) -> bool {
+        self.delete_rows(&[at], cx)
+    }
+
+    /// `delete_at` for every row of `rows` as one undo step; rows it refuses are skipped.
+    /// True when any row was staged or removed.
+    pub fn delete_rows(&mut self, rows: &[GridRow], cx: &mut Context<Self>) -> bool {
         if !self.can_edit_rows() {
             return false;
         }
-        let deleted = match at {
-            GridRow::Inserted(ix) => self.track(|edits| edits.remove_new(ix)),
-            GridRow::Loaded(row) => {
-                if row >= self.results[0].store.rows() || self.edits.is_deleted(row) {
-                    return false;
+        let mut loaded = Vec::new();
+        let mut inserted = Vec::new();
+        for &at in rows {
+            match at {
+                GridRow::Inserted(ix) => inserted.push(ix),
+                GridRow::Loaded(row) => {
+                    if row >= self.results[0].store.rows() || self.edits.is_deleted(row) {
+                        continue;
+                    }
+                    let Some(key) = self.row_key(row) else {
+                        continue;
+                    };
+                    loaded.push((row, key, self.loaded_target_values(row)));
                 }
-                let Some(key) = self.row_key(row) else {
-                    return false;
-                };
-                let expected = self.loaded_target_values(row);
-                self.track(|edits| edits.delete(row, key, expected));
-                true
             }
-        };
+        }
+        // Removing an inserted row shifts the later ones down, so the highest goes first.
+        inserted.sort_unstable();
+        inserted.dedup();
+        let deleted = self.track(|edits| {
+            let mut any = !loaded.is_empty();
+            for (row, key, expected) in loaded {
+                edits.delete(row, key, expected);
+            }
+            for ix in inserted.into_iter().rev() {
+                any |= edits.remove_new(ix);
+            }
+            any
+        });
         cx.notify();
         deleted
     }
