@@ -991,7 +991,7 @@ impl Driver for LibsqlDriver {
     type Stream = LibsqlStream;
 
     async fn connect(params: ConnectParams<'_>) -> Result<Self, ConnectError> {
-        let client = Client::new(params.conn, params.secret)?;
+        let client = Client::new(params.conn, params.secret, params.ca)?;
         let scope = probe(&client).await?;
         Ok(LibsqlDriver {
             shared: Arc::new(Shared {

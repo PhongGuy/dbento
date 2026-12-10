@@ -283,6 +283,12 @@ fn unreachable_ws(extra: &str) -> (tempfile::TempDir, Workspace) {
     (dir, ws)
 }
 
+/// A fresh CA's PEM: two calls give two unrelated CAs, each parsed by the driver, so only the
+/// digest check can refuse a swap between them.
+fn real_ca() -> String {
+    dbento_testkit::named_tls(&["db.example"]).ca_pem
+}
+
 #[tokio::test]
 async fn a_tls_ca_connection_without_its_ca_bytes_fails_before_dialling() {
     let (dir, ws) = unreachable_ws(WITH_CA);
@@ -335,7 +341,7 @@ async fn ca_bytes_for_a_connection_without_tls_ca_are_refused() {
 #[tokio::test]
 async fn a_second_read_of_a_swapped_ca_is_refused() {
     let (dir, ws) = unreachable_ws(WITH_CA);
-    write_ca(&dir, "A");
+    write_ca(&dir, &real_ca());
     let conn = ws.declared("prod").unwrap();
     let key = dbento_core::bound_secret_target(&ws, "prod")
         .unwrap()
@@ -343,7 +349,7 @@ async fn a_second_read_of_a_swapped_ca_is_refused() {
     let store = MemoryStore::new();
     store.set(&key, &Secret::new("pw")).unwrap();
     let released = release_secret(&ws, conn, &store, &no_env, &MemoryEnvTargets::new()).unwrap();
-    write_ca(&dir, "B");
+    write_ca(&dir, &real_ca());
     let mut opts = SessionOptions::default();
     opts.ca = read_ca(conn).unwrap();
     let e = connect(&ws, conn, released.secret, opts)
@@ -361,7 +367,7 @@ async fn an_ai_login_released_under_one_ca_is_refused_with_a_fresh_read_of_anoth
     let (dir, ws) = unreachable_ws(&format!(
         "{WITH_CA}\n[connections.prod.ai]\nuser = \"dbento_ai\""
     ));
-    write_ca(&dir, "A");
+    write_ca(&dir, &real_ca());
     let conn = ws.declared("prod").unwrap();
     let variable = dbento_core::ai_password_env_var("prod");
     let env = |v: &str| (v == variable).then(|| "ai-pw".to_owned());
@@ -373,7 +379,7 @@ async fn an_ai_login_released_under_one_ca_is_refused_with_a_fresh_read_of_anoth
         &MemoryEnvTargets::new(),
     )
     .unwrap();
-    write_ca(&dir, "B");
+    write_ca(&dir, &real_ca());
     let mut opts = SessionOptions::default();
     opts.ai = Some(secrets.login);
     opts.ca = read_ca(conn).unwrap();
@@ -389,8 +395,8 @@ async fn an_ai_login_released_under_one_ca_is_refused_with_a_fresh_read_of_anoth
 async fn ca_bytes_read_from_another_connections_tls_ca_are_refused() {
     let (dir, ws) = unreachable_ws(WITH_CA);
     let (other_dir, other) = tls_ws(WITH_CA);
-    write_ca(&dir, "A");
-    write_ca(&other_dir, "A");
+    write_ca(&dir, &real_ca());
+    write_ca(&other_dir, &real_ca());
     let mut opts = SessionOptions::default();
     opts.ca = Some(read(&other));
     let e = connect(&ws, ws.declared("prod").unwrap(), None, opts)
@@ -406,7 +412,7 @@ async fn ca_bytes_read_from_another_connections_tls_ca_are_refused() {
 #[tokio::test]
 async fn an_env_secret_under_a_swapped_ca_is_not_called_a_saved_password() {
     let (dir, ws) = unreachable_ws(WITH_CA);
-    write_ca(&dir, "A");
+    write_ca(&dir, &real_ca());
     let conn = ws.declared("prod").unwrap();
     let env = |v: &str| (v == "DBENTO_SECRET_PROD").then(|| "from-env".to_owned());
     let released = release_secret(
@@ -417,7 +423,7 @@ async fn an_env_secret_under_a_swapped_ca_is_not_called_a_saved_password() {
         &MemoryEnvTargets::new(),
     )
     .unwrap();
-    write_ca(&dir, "B");
+    write_ca(&dir, &real_ca());
     let mut opts = SessionOptions::default();
     opts.ca = read_ca(conn).unwrap();
     let e = connect(&ws, conn, released.secret, opts)
