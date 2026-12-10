@@ -355,3 +355,115 @@ async fn a_second_read_of_a_swapped_ca_is_refused() {
         "{e:?}"
     );
 }
+
+#[tokio::test]
+async fn an_ai_login_released_under_one_ca_is_refused_with_a_fresh_read_of_another() {
+    let (dir, ws) = unreachable_ws(&format!(
+        "{WITH_CA}\n[connections.prod.ai]\nuser = \"dbento_ai\""
+    ));
+    write_ca(&dir, "A");
+    let conn = ws.declared("prod").unwrap();
+    let variable = dbento_core::ai_password_env_var("prod");
+    let env = |v: &str| (v == variable).then(|| "ai-pw".to_owned());
+    let secrets = ai_session_secrets(
+        &ws,
+        conn,
+        &MemoryStore::new(),
+        &env,
+        &MemoryEnvTargets::new(),
+    )
+    .unwrap();
+    write_ca(&dir, "B");
+    let mut opts = SessionOptions::default();
+    opts.ai = Some(secrets.login);
+    opts.ca = read_ca(conn).unwrap();
+    // The main secret is unmarked; only the AI login's, swapped in, carries CA A's digest.
+    let e = connect(&ws, conn, secrets.main, opts).await.err().unwrap();
+    assert!(
+        matches!(&e, ConnectError::Tls { message, .. } if message.contains("tls_ca")),
+        "{e:?}"
+    );
+}
+
+#[tokio::test]
+async fn ca_bytes_read_from_another_connections_tls_ca_are_refused() {
+    let (dir, ws) = unreachable_ws(WITH_CA);
+    let (other_dir, other) = tls_ws(WITH_CA);
+    write_ca(&dir, "A");
+    write_ca(&other_dir, "A");
+    let mut opts = SessionOptions::default();
+    opts.ca = Some(read(&other));
+    let e = connect(&ws, ws.declared("prod").unwrap(), None, opts)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&e, ConnectError::Tls { message, .. } if message.contains("tls_ca")),
+        "{e:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_env_secret_under_a_swapped_ca_is_not_called_a_saved_password() {
+    let (dir, ws) = unreachable_ws(WITH_CA);
+    write_ca(&dir, "A");
+    let conn = ws.declared("prod").unwrap();
+    let env = |v: &str| (v == "DBENTO_SECRET_PROD").then(|| "from-env".to_owned());
+    let released = release_secret(
+        &ws,
+        conn,
+        &MemoryStore::new(),
+        &env,
+        &MemoryEnvTargets::new(),
+    )
+    .unwrap();
+    write_ca(&dir, "B");
+    let mut opts = SessionOptions::default();
+    opts.ca = read_ca(conn).unwrap();
+    let e = connect(&ws, conn, released.secret, opts)
+        .await
+        .err()
+        .unwrap();
+    let ConnectError::Tls { message, .. } = &e else {
+        panic!("{e:?}");
+    };
+    assert!(message.contains("tls_ca"), "{message}");
+    assert!(
+        !message.contains("saved"),
+        "an env secret is not saved: {message}"
+    );
+    assert!(
+        !message.contains("ca.pem"),
+        "the message stays path-free: {message}"
+    );
+}
+
+#[test]
+fn every_live_test_that_sets_tls_ca_reads_it() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let quiet = [
+        "tls_pin.rs",
+        "pin_v1.rs",
+        "dynamo_engine.rs",
+        "mongo_engine.rs",
+        "s3_engine.rs",
+        "connection_form.rs",
+        "ssh_tunnel.rs",
+        "libsql_engine.rs",
+        "redis_engine.rs",
+    ];
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if quiet.contains(&name.as_str()) || path.extension().is_none_or(|e| e != "rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        if text.contains("tls_ca") && text.contains("connect(") {
+            assert!(
+                text.contains("read_ca(") || text.contains("Released"),
+                "{name} connects with tls_ca but never reads it"
+            );
+        }
+    }
+}

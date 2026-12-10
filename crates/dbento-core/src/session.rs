@@ -970,7 +970,7 @@ fn check_ca(params: &ConnectParams<'_>) -> Result<(), ConnectError> {
     }
     match params.secret.and_then(Secret::ca_digest) {
         Some(released) if params.ca.map(CaPem::digest) != Some(released) => {
-            refuse("the tls_ca file changed after the saved password was released; connect again")
+            refuse("the tls_ca file changed after the password was released; connect again")
         }
         Some(_) | None => Ok(()),
     }
