@@ -32,8 +32,8 @@ use crate::browse::{BrowseEvent, and_filter};
 use crate::catalog::CatalogQuery;
 use crate::confirm::{self, ChoiceStyle};
 use crate::copy::{
-    CopyCells, CopyFormat, copy_as, copy_range, insert_maps_nothing, insert_target,
-    insert_unwritable,
+    CopyBlock, CopyCells, CopyFormat, copy_as, copy_block, insert_refusal, range_block,
+    selection_block,
 };
 use crate::export::{Rest, chosen_path, export_format, export_notice, export_text, write_export};
 use crate::grid::{ColumnView, GridSelection, ResultsDelegate, data_col, loaded_selection};
@@ -750,7 +750,7 @@ impl ResultsPane {
 
     /// How many rows the grid's range covers; 1 with no range.
     pub fn selected_rows(&self, cx: &App) -> usize {
-        self.range(cx).map_or(1, |r| r.rows().len())
+        self.range(cx).map_or(1, GridSelection::row_count)
     }
 
     /// Moves the range's moving corner by `step`, growing it from the kit's cell or row
@@ -1368,19 +1368,9 @@ impl ResultsPane {
         cx: &mut Context<Self>,
     ) -> Option<String> {
         let text = match self.range(cx) {
-            Some(range) => {
-                let stmt = self.table.read(cx).delegate().stmt;
-                let m = self.model.read(cx);
-                let inserted = if stmt == 0 { m.edits().inserted() } else { 0 };
-                let store = &m.results().get(stmt)?.store;
-                copy_range(
-                    store,
-                    range,
-                    self.column_view(cx),
-                    inserted,
-                    format,
-                    headers,
-                )?
+            Some(_) => {
+                let (store, block) = self.selected_block(cx)?;
+                copy_block(store, &block, format, headers)
             }
             None => {
                 let (store, sel) = self.loaded_store(cx)?;
@@ -1464,34 +1454,50 @@ impl ResultsPane {
         {
             return;
         }
-        let target = insert_target(engine, &table);
         let format = CopyFormat::Insert {
             engine,
             table,
             columns,
         };
-        // A value with no literal refuses the whole copy rather than leave rows out of it.
-        let refusal = self.loaded_store(cx).and_then(|(store, sel)| {
-            if insert_maps_nothing(store, sel, &format) {
-                Some(format!("no selected column comes from {target}"))
-            } else {
-                insert_unwritable(store, sel, &format)
-                    .map(|col| format!("{col} holds a value with no SQL literal"))
-            }
-        });
-        if let Some(reason) = refusal {
-            let text = format!("Nothing copied as SQL INSERT: {reason}");
-            ui::notice(
-                window,
-                cx,
-                ui::Notice {
-                    text,
-                    kind: ui::NoticeKind::Warning,
-                },
-            );
+        // The checks read the same cells the text does, and a value with no literal refuses
+        // the whole copy rather than leave rows out of it.
+        let Some((store, block)) = self.selected_block(cx) else {
             return;
+        };
+        match insert_refusal(store, &block, &format) {
+            Some(reason) => {
+                let text = format!("Nothing copied as SQL INSERT: {reason}");
+                ui::notice(
+                    window,
+                    cx,
+                    ui::Notice {
+                        text,
+                        kind: ui::NoticeKind::Warning,
+                    },
+                );
+            }
+            None => {
+                let text = copy_block(store, &block, &format, false);
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
         }
-        self.copy_selection_as(&format, false, cx);
+    }
+
+    /// The shown result's store and the loaded cells the grid's range, or else the kit's
+    /// selection, covers.
+    fn selected_block<'a>(&self, cx: &'a App) -> Option<(&'a ResultStore, CopyBlock)> {
+        let Some(range) = self.range(cx) else {
+            let (store, sel) = self.loaded_store(cx)?;
+            return Some((store, selection_block(store, sel)?));
+        };
+        let stmt = self.table.read(cx).delegate().stmt;
+        let m = self.model.read(cx);
+        let inserted = if stmt == 0 { m.edits().inserted() } else { 0 };
+        let store = &m.results().get(stmt)?.store;
+        Some((
+            store,
+            range_block(store, range, self.column_view(cx), inserted)?,
+        ))
     }
 
     /// Asks for a file in the workspace folder and writes result `stmt`'s loaded rows there,

@@ -1,6 +1,7 @@
 //! The results grid selects a range: Shift+arrows and Shift+click grow a rectangle, Ctrl+click
 //! adds whole rows, and copy and Delete act on all of it.
-use crate::support::{Opened, launched};
+use crate::support::{self, Opened, launched};
+use dbento_app::grid::GridSelection;
 use dbento_app::results_pane::ResultsPane;
 use dbento_core::RelationKind;
 use gpui_kit::component::table::{TableDelegate as _, TableSelection, TableState};
@@ -166,4 +167,51 @@ fn a_read_only_grid_refuses_to_delete_a_range(cx: &mut TestAppContext) {
     assert_eq!(copied(cx, &o).as_deref(), Some("a\nb"));
     let cols = table(cx, &o).read_with(cx, |t, cx| t.delegate().columns_count(cx));
     assert_eq!(cols, 4, "gutter and three columns");
+}
+
+/// Copy as SQL INSERT reads the whole range: its focus on a computed column refuses nothing
+/// while other columns of the range come from the table.
+#[gpui_kit::test]
+fn a_range_copies_as_insert_through_any_mapped_column(cx: &mut TestAppContext) {
+    let o = support::opened(cx, T, "", 0);
+    o.run(cx, "SELECT id, name, id + 1 AS total FROM t");
+    o.idle(cx);
+    select(cx, &o, 0, 0);
+    cx.simulate_keystrokes(o.win, "shift-down shift-right shift-right");
+    cx.run_until_parked();
+    let pane = pane(cx, &o);
+    cx.update_window(o.win, |_, w, cx| {
+        pane.update(cx, |p, cx| p.copy_selection_as_insert(w, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+        Some(
+            "-- Skipped columns not in main.t: total\n\
+             INSERT INTO main.t (id, name) VALUES (1, 'a');\n\
+             INSERT INTO main.t (id, name) VALUES (2, 'b');"
+        )
+    );
+}
+
+#[test]
+fn the_row_count_matches_the_listed_rows() {
+    let mut cases = vec![
+        GridSelection::new((0, 1), (0, 1)),
+        GridSelection::new((3, 2), (1, 0)),
+        GridSelection::new((5, 1), (5, 3)),
+    ];
+    // Rows added inside the rectangle count once; rows outside it add to it.
+    let mut mixed = GridSelection::new((2, 1), (4, 2));
+    mixed.toggle_row(3);
+    mixed.toggle_row(0);
+    mixed.toggle_row(9);
+    cases.push(mixed);
+    let mut lone = GridSelection::new((1, 1), (1, 1));
+    lone.toggle_row(1);
+    cases.push(lone);
+    for sel in cases {
+        assert_eq!(sel.row_count(), sel.rows().len(), "{sel:?}");
+    }
 }

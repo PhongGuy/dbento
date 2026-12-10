@@ -407,6 +407,13 @@ impl GridSelection {
         rows.extend(self.extra_rows.iter().copied());
         rows.into_iter().collect()
     }
+
+    /// How many rows `rows` lists, without listing them.
+    pub fn row_count(&self) -> usize {
+        let rect = self.rect_rows();
+        let outside = self.extra_rows.iter().filter(|r| !rect.contains(r)).count();
+        rect.count() + outside
+    }
 }
 
 /// The data column shown at table column `ix`; `None` for the row-number gutter at 0.

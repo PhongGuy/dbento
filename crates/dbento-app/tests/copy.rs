@@ -1,7 +1,7 @@
 use crate::support;
 use dbento_app::copy::{
-    CopyFormat, cell_copy, copy_as, copy_range, copy_rows, copy_text, document_json,
-    insert_maps_nothing, insert_unwritable, json_literal,
+    CopyFormat, cell_copy, copy_as, copy_block, copy_range, copy_rows, copy_text, document_json,
+    insert_maps_nothing, insert_refusal, insert_unwritable, json_literal, range_block,
 };
 use dbento_app::grid::{ColumnView, GridSelection};
 use dbento_app::results::ResultStore;
@@ -1031,5 +1031,56 @@ fn a_range_over_inserted_rows_copies_only_its_loaded_rows() {
     assert_eq!(
         copy_range(&s, &inserted_only, None, 1, &CopyFormat::Tsv, false),
         None
+    );
+}
+
+/// A range INSERT checks every cell it copies: a value with no literal in any row refuses
+/// the whole copy, wherever the focus sits, even on an inserted row.
+#[test]
+fn a_range_insert_is_refused_for_a_value_in_any_of_its_rows() {
+    let s = store("SELECT 1 AS a, NULL AS d UNION ALL SELECT 2, x'00ff'");
+    let f = insert(Engine::Surrealdb, "main", &s);
+    let refused = Some("d holds a value with no SQL literal");
+    // The focus sits on row 0's NULL; the bytes are in row 1.
+    let sel = GridSelection::new((1, 1), (0, 2));
+    let block = range_block(&s, &sel, None, 0).expect("the range covers loaded rows");
+    assert_eq!(insert_refusal(&s, &block, &f).as_deref(), refused);
+    // One inserted row pinned on top: the focus on it still checks the loaded rows below.
+    let pinned = GridSelection::new((2, 1), (0, 2));
+    let block = range_block(&s, &pinned, None, 1).expect("the range covers loaded rows");
+    assert_eq!(insert_refusal(&s, &block, &f).as_deref(), refused);
+    let clean = GridSelection::new((0, 1), (1, 1));
+    let block = range_block(&s, &clean, None, 0).expect("the range covers loaded rows");
+    assert_eq!(
+        insert_refusal(&s, &block, &f),
+        None,
+        "column a always has a literal"
+    );
+    assert_eq!(insert_refusal(&s, &block, &CopyFormat::Csv), None);
+}
+
+/// A range INSERT maps if any of its columns belongs to the table, whichever column the
+/// focus is on.
+#[test]
+fn a_range_insert_maps_through_any_of_its_columns() {
+    let s = store("SELECT 1 AS n, 2 AS total, 'x' AS b");
+    let f = CopyFormat::Insert {
+        engine: Engine::Sqlite,
+        table: RelationRef::new("main", "t"),
+        columns: vec![Some("a".into()), None, Some("b".into())],
+    };
+    // The focus is on the unmapped `total`.
+    let sel = GridSelection::new((0, 1), (0, 2));
+    let block = range_block(&s, &sel, None, 0).expect("the range covers a loaded row");
+    assert_eq!(insert_refusal(&s, &block, &f), None);
+    assert_eq!(
+        copy_block(&s, &block, &f, false),
+        "-- Skipped columns not in main.t: total\nINSERT INTO main.t (a) VALUES (1);"
+    );
+    let only_total = GridSelection::new((0, 2), (0, 2));
+    let block = range_block(&s, &only_total, None, 0).expect("the range covers a loaded row");
+    assert_eq!(
+        insert_refusal(&s, &block, &f).as_deref(),
+        Some("no selected column comes from main.t")
     );
 }
