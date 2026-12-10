@@ -150,6 +150,7 @@ fn the_typed_password_is_cleared_when_the_dialog_closes(cx: &mut TestAppContext)
     new_pg(cx, &o, "pg", "cancelled-pw");
     let cancelled = form(cx, &o);
     click_id(cx, o.win, "conn-cancel");
+    click_id(cx, o.win, "discard-close");
     assert!(cancelled.read_with(cx, |f, cx| f.password(cx)).is_none());
 
     new_pg(cx, &o, "pg", "saved-pw");

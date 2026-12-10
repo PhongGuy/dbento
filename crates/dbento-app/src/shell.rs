@@ -5559,7 +5559,7 @@ impl Shell {
     }
 
     // One dialog at a time, and none while the window closes. The form lives as the dialog's
-    // child; Escape closes it like Cancel, while a stray click outside keeps the typed fields.
+    // child; Escape asks like Cancel, while a stray click outside keeps the typed fields.
     fn open_connection_form(
         &mut self,
         start: FormStart,
@@ -5614,7 +5614,11 @@ impl Shell {
         });
         let events = cx.subscribe_in(&form, window, |this, form, event, window, cx| match event {
             ConnectionFormEvent::Save => this.save_connection(window, cx),
-            ConnectionFormEvent::Cancel => this.close_connection_form(window, cx),
+            ConnectionFormEvent::Cancel => {
+                if this.cancel_connection_form(window, cx) {
+                    this.close_connection_form(window, cx);
+                }
+            }
             ConnectionFormEvent::Reload => this.rebase_connection_form(form, window, cx),
             ConnectionFormEvent::Test => this.test_connection(form, window, cx),
             ConnectionFormEvent::Delete => {
@@ -5648,6 +5652,14 @@ impl Shell {
                 confirm::frame(dialog, FORM_WIDTH, None, cx)
                     .margin_top(top)
                     .overlay_closable(false)
+                    .on_cancel({
+                        let shell = shell.clone();
+                        move |_, window, cx| {
+                            shell
+                                .update(cx, |s, cx| s.cancel_connection_form(window, cx))
+                                .unwrap_or(true)
+                        }
+                    })
                     .on_close(move |_, window, cx| {
                         let _ = shell.update(cx, |s, cx| s.drop_connection_form(window, cx));
                     })
@@ -5947,6 +5959,34 @@ impl Shell {
             spec,
         };
         plan_edit(base, &edit).is_ok_and(|plan| pin_moves(base, old, plan.workspace(), &name))
+    }
+
+    // Whether the connection dialog may close now. An unchanged form may; a changed one asks
+    // "Discard changes?" and stays, Discard closing it later; another question on screen keeps it.
+    fn cancel_connection_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((form, _)) = &self.connection_form else {
+            return true;
+        };
+        if self.asking.is_some() {
+            return false;
+        }
+        let form = form.read(cx);
+        if !form.unsaved(cx) {
+            return true;
+        }
+        let detail = match form.previous() {
+            Some(name) => format!("Your changes to {name} are not saved."),
+            None => "This connection is not saved.".to_owned(),
+        };
+        self.ask_once(
+            "Discard changes?",
+            detail,
+            "Keep editing",
+            window,
+            cx,
+            |shell, window, cx| shell.close_connection_form(window, cx),
+        );
+        false
     }
 
     fn close_connection_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
