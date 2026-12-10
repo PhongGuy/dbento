@@ -4,6 +4,7 @@ use dbento_app::explorer::{connection_id, part_id};
 use crate::support::{click_id, fill, form, label_of, opened, present};
 use dbento_app::connection_dialog::{Field, TestState, engine_hint};
 use dbento_core::{Engine, FieldKind, connection_form};
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::px;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
@@ -97,7 +98,15 @@ fn plan_errors_show_inline_and_keep_the_dialog_open(cx: &mut TestAppContext) {
     assert!(msg.contains("statement_timeout"), "{msg}");
     assert_eq!(toml(&o), before, "nothing is written");
     click_id(cx, o.win, "conn-cancel");
-    assert!(!present(cx, o.win, "conn-name"));
+    assert!(
+        present(cx, o.win, "conn-name"),
+        "Cancel asks before dropping the typed fields"
+    );
+    click_id(cx, o.win, "discard-close");
+    assert!(
+        !present(cx, o.win, "conn-name"),
+        "Discard closes the dialog"
+    );
 }
 
 #[gpui_kit::test]
@@ -843,4 +852,109 @@ fn a_cleared_inline_error_keeps_its_line_until_the_next_save(cx: &mut TestAppCon
         before.origin.y,
         "the blank line under Name is gone once a new error lands elsewhere"
     );
+}
+
+fn escape(cx: &mut TestAppContext, o: &support::Opened) {
+    cx.update_window(o.win, |_, w, cx| w.press("escape", cx))
+        .unwrap();
+    cx.run_until_parked();
+}
+fn dialog_open(cx: &mut TestAppContext, o: &support::Opened) -> bool {
+    cx.update_window(o.win, |_, w, cx| w.has_active_dialog(cx))
+        .unwrap()
+}
+fn host_of(cx: &mut TestAppContext, o: &support::Opened) -> String {
+    let f = form(cx, o);
+    f.read_with(cx, |f, cx| {
+        f.input(Field::Host).read(cx).value().to_string()
+    })
+}
+
+// Edits nopg's host, then tries to close the dialog with `close`: the question shows and the
+// form stays; Keep keeps the typed host; a second try answered Discard closes everything.
+fn an_edit_asks_before(cx: &mut TestAppContext, close: fn(&mut TestAppContext, &support::Opened)) {
+    let o = opened(cx, "", "", 0);
+    support::gear(cx, o.win, "nopg");
+    form(cx, &o);
+    fill(cx, &o, Field::Host, "db.example");
+    close(cx, &o);
+    assert!(present(cx, o.win, "discard-keep"), "the question shows");
+    assert!(present(cx, o.win, "conn-name"), "the form stays");
+    click_id(cx, o.win, "discard-keep");
+    assert!(
+        !present(cx, o.win, "discard-keep"),
+        "Keep closes the question"
+    );
+    assert_eq!(host_of(cx, &o), "db.example", "Keep keeps the typed host");
+    close(cx, &o);
+    click_id(cx, o.win, "discard-close");
+    assert!(
+        o.shell.read_with(cx, |s, _| s.connection_form().is_none()),
+        "Discard drops the form"
+    );
+    assert!(!present(cx, o.win, "conn-name"), "Discard closes the form");
+    assert!(!dialog_open(cx, &o), "no dialog is left behind");
+    support::gear(cx, o.win, "nopg");
+    assert_eq!(host_of(cx, &o), "127.0.0.1", "nothing was saved");
+}
+
+#[gpui_kit::test]
+fn escape_on_an_edited_form_asks_first(cx: &mut TestAppContext) {
+    an_edit_asks_before(cx, escape);
+}
+
+#[gpui_kit::test]
+fn cancel_on_an_edited_form_asks_first(cx: &mut TestAppContext) {
+    an_edit_asks_before(cx, |cx, o| click_id(cx, o.win, "conn-cancel"));
+}
+
+#[gpui_kit::test]
+fn a_typed_password_alone_asks(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    support::gear(cx, o.win, "nopg");
+    form(cx, &o);
+    fill(cx, &o, Field::Password, "x");
+    escape(cx, &o);
+    assert!(present(cx, o.win, "discard-keep"), "the question shows");
+    assert!(present(cx, o.win, "conn-name"), "the form stays");
+}
+
+#[gpui_kit::test]
+fn a_new_form_with_an_unreadable_port_asks(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    click_id(cx, o.win, "connection-new");
+    form(cx, &o);
+    fill(cx, &o, Field::Port, "abc");
+    escape(cx, &o);
+    assert!(present(cx, o.win, "discard-keep"), "the question shows");
+    assert!(present(cx, o.win, "conn-name"), "the form stays");
+}
+
+#[gpui_kit::test]
+fn untouched_forms_close_on_escape_at_once(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    let opens: [fn(&mut TestAppContext, &support::Opened); 3] = [
+        |cx, o| click_id(cx, o.win, "connection-new"),
+        |cx, o| support::gear(cx, o.win, "nopg"),
+        |cx, o| {
+            cx.update_window(o.win, |_, w, cx| w.right_click(connection_id("nopg"), cx))
+                .unwrap();
+            cx.run_until_parked();
+            click_id(cx, o.win, "menu-duplicate");
+        },
+    ];
+    for (ix, open) in opens.into_iter().enumerate() {
+        open(cx, &o);
+        form(cx, &o);
+        escape(cx, &o);
+        assert!(
+            !present(cx, o.win, "discard-keep"),
+            "form {ix} asks nothing"
+        );
+        assert!(!dialog_open(cx, &o), "form {ix} closes");
+        assert!(
+            o.shell.read_with(cx, |s, _| s.connection_form().is_none()),
+            "form {ix} is dropped"
+        );
+    }
 }
