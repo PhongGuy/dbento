@@ -42,6 +42,7 @@ impl fmt::Display for Secret {
 }
 
 pub use dbento_workspace::SecretKey;
+use dbento_workspace::{BoundId, CaUnbound};
 
 /// Why a secret could not be read or stored.
 #[non_exhaustive]
@@ -107,6 +108,32 @@ pub enum SecretError {
         /// What went wrong.
         message: String,
     },
+    /// A key tied to a `tls_ca` file reached a store before the file was read and bound.
+    #[error(
+        "connection '{connection}': its tls_ca file was not read before its password was looked up"
+    )]
+    CaUnbound {
+        /// The connection the key belongs to.
+        connection: String,
+    },
+    /// A connection's `tls_ca` file could not be read.
+    #[error("connection '{connection}': cannot read its tls_ca file {}: {reason}", path.display())]
+    TlsCaUnreadable {
+        /// The connection naming the file.
+        connection: String,
+        /// The resolved `tls_ca` path.
+        path: PathBuf,
+        /// What went wrong.
+        reason: String,
+    },
+}
+
+impl From<CaUnbound> for SecretError {
+    fn from(e: CaUnbound) -> Self {
+        SecretError::CaUnbound {
+            connection: e.connection,
+        }
+    }
 }
 
 /// Somewhere secrets are kept, keyed by [`SecretKey`]. Deleting an absent entry succeeds.
@@ -119,10 +146,11 @@ pub trait SecretStore: Send + Sync {
     fn delete(&self, key: &SecretKey) -> Result<(), SecretError>;
 }
 
-/// A [`SecretStore`] in process memory, for tests and callers without a keychain.
+/// A [`SecretStore`] in process memory, for tests and callers without a keychain. Like every
+/// store it reaches an entry only through a key's bound identity.
 #[derive(Debug, Default)]
 pub struct MemoryStore {
-    entries: Mutex<HashMap<SecretKey, String>>,
+    entries: Mutex<HashMap<BoundId, String>>,
 }
 
 impl MemoryStore {
@@ -131,24 +159,26 @@ impl MemoryStore {
         Self::default()
     }
 
-    fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<SecretKey, String>> {
+    fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<BoundId, String>> {
         self.entries.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
 impl SecretStore for MemoryStore {
     fn get(&self, key: &SecretKey) -> Result<Option<Secret>, SecretError> {
-        Ok(self.entries().get(key).map(|v| Secret::new(v.clone())))
+        let id = key.bound_id()?;
+        Ok(self.entries().get(&id).map(|v| Secret::new(v.clone())))
     }
 
     fn set(&self, key: &SecretKey, secret: &Secret) -> Result<(), SecretError> {
-        self.entries()
-            .insert(key.clone(), secret.expose().to_owned());
+        let id = key.bound_id()?;
+        self.entries().insert(id, secret.expose().to_owned());
         Ok(())
     }
 
     fn delete(&self, key: &SecretKey) -> Result<(), SecretError> {
-        self.entries().remove(key);
+        let id = key.bound_id()?;
+        self.entries().remove(&id);
         Ok(())
     }
 }
@@ -220,17 +250,21 @@ pub(crate) fn timed_call<S: ?Sized + Send + Sync + 'static, T: Send + 'static>(
 }
 
 impl<S: SecretStore + 'static> SecretStore for TimedStore<S> {
+    // An unbound key is refused here, before a worker thread is spawned for it.
     fn get(&self, key: &SecretKey) -> Result<Option<Secret>, SecretError> {
+        key.bound_id()?;
         let key = key.clone();
         self.timed(move |s| s.get(&key))
     }
 
     fn set(&self, key: &SecretKey, secret: &Secret) -> Result<(), SecretError> {
+        key.bound_id()?;
         let (key, secret) = (key.clone(), secret.clone());
         self.timed(move |s| s.set(&key, &secret))
     }
 
     fn delete(&self, key: &SecretKey) -> Result<(), SecretError> {
+        key.bound_id()?;
         let key = key.clone();
         self.timed(move |s| s.delete(&key))
     }
@@ -531,7 +565,9 @@ pub fn secret_hint_for(
             | SecretError::EnvNameRefused { .. }
             | SecretError::EnvTargetChanged { .. }
             | SecretError::EnvTargetsUnreadable { .. }
-            | SecretError::EnvTargetsUnwritable { .. },
+            | SecretError::EnvTargetsUnwritable { .. }
+            | SecretError::CaUnbound { .. }
+            | SecretError::TlsCaUnreadable { .. },
         ) => None,
     };
     let legacy = unavailable.is_none()

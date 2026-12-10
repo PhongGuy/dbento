@@ -6,7 +6,7 @@
 use crate::secrets::{Secret, SecretError, SecretKey, SecretStore};
 #[cfg(feature = "team")]
 use crate::team::{TeamAccount, TeamToken, TokenStore};
-use dbento_workspace::Slot;
+use dbento_workspace::{BoundId, Slot};
 use keyring_core::{CredentialStore, Entry, Error};
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -29,9 +29,11 @@ impl KeychainStore {
         Ok(KeychainStore { store })
     }
 
+    // The account comes from the bound identity, so an unbound key never reaches the keychain.
     fn entry(&self, key: &SecretKey) -> Result<Entry, SecretError> {
+        let id = key.bound_id()?;
         self.store
-            .build(SERVICE, &account(key), None)
+            .build(SERVICE, &account(&id), None)
             .map_err(map_error)
     }
 }
@@ -82,8 +84,8 @@ impl SecretStore for KeychainStore {
 /// The keychain account for `key`: a JSON array of workspace directory and connection, then the
 /// slot's tag and its pin, the path with forward slashes so one workspace has one account on
 /// every OS. A password, AI password or proxy password ends in a fixed-length digest of its
-/// pin; the legacy password has no tag.
-fn account(key: &SecretKey) -> String {
+/// pin; the legacy password has no tag. A pre-TLS pin keeps the tag its entry was saved under.
+fn account(key: &BoundId) -> String {
     let path = key.workspace_dir().to_string_lossy().replace('\\', "/");
     match key.slot() {
         Slot::Password | Slot::PasswordV1 => {
@@ -235,36 +237,64 @@ mod tests {
     use super::*;
 
     #[allow(clippy::unwrap_used)]
-    fn pg_at(dir: &str, name: &str, host: &str) -> SecretKey {
+    fn pg_at(dir: &str, name: &str, host: &str) -> BoundId {
         let text = format!(
             "dbento = 1\n[connections.{name}]\nengine = \"postgres\"\nhost = \"{host}\"\ndatabase = \"d\"\nuser = \"ada\"\n"
         );
         let file = std::path::Path::new(dir).join("dbento.toml");
         let ws = crate::Workspace::from_text(dir.into(), &file, &text).unwrap();
         SecretKey::for_connection(&ws, ws.declared(name).unwrap())
+            .bound_id()
+            .unwrap()
     }
 
     #[test]
     fn the_legacy_account_is_todays_two_part_array() {
         assert_eq!(
-            account(&SecretKey::legacy_password(r"C:\work\db", "prod")),
+            account(
+                &SecretKey::legacy_password(r"C:\work\db", "prod")
+                    .bound_id()
+                    .unwrap()
+            ),
             r#"["C:/work/db","prod"]"#
         );
         assert_eq!(
-            account(&SecretKey::legacy_password("/home/u/w", "a-b")),
+            account(
+                &SecretKey::legacy_password("/home/u/w", "a-b")
+                    .bound_id()
+                    .unwrap()
+            ),
             r#"["/home/u/w","a-b"]"#
         );
         assert_eq!(
-            account(&SecretKey::key_passphrase("/home/u/w", "a-b")),
+            account(
+                &SecretKey::key_passphrase("/home/u/w", "a-b")
+                    .bound_id()
+                    .unwrap()
+            ),
             r#"["/home/u/w","a-b","tls_key"]"#
         );
     }
 
     #[test]
     fn the_password_account_ends_in_the_pin_digest() {
-        // The digest of {"v":1,"engine":"postgres","user":"ada","host":"db.example","port":5432}.
+        // The digest of the v2 text {"v":2,"engine":"postgres","user":"ada","host":"db.example",
+        // "port":5432,"tls":"verify","tls_ca":null}.
         assert_eq!(
             account(&pg_at("/home/u/w", "a-b", "db.example")),
+            r#"["/home/u/w","a-b","password","a38b069ad14ae20f700d79ae3ada95b2"]"#
+        );
+    }
+
+    #[test]
+    fn a_v1_key_keeps_the_account_its_entry_was_saved_under() {
+        let text = "dbento = 1\n[connections.a-b]\nengine = \"postgres\"\nhost = \"db.example\"\ndatabase = \"d\"\nuser = \"ada\"\n";
+        let file = std::path::Path::new("/home/u/w").join("dbento.toml");
+        let ws = crate::Workspace::from_text("/home/u/w".into(), &file, text).unwrap();
+        let v1 = SecretKey::password_v1_for(&ws, ws.declared("a-b").unwrap()).unwrap();
+        // The digest of {"v":1,"engine":"postgres","user":"ada","host":"db.example","port":5432}.
+        assert_eq!(
+            account(&v1.bound_id().unwrap()),
             r#"["/home/u/w","a-b","password","0a6763095d721239f90c46a71ec96629"]"#
         );
     }
@@ -283,15 +313,19 @@ mod tests {
     #[test]
     fn the_ssh_slots_have_their_own_accounts() {
         assert_eq!(
-            account(&SecretKey::ssh_password(
-                "/home/u/w",
-                "a-b",
-                "ops@jump:2222"
-            )),
+            account(
+                &SecretKey::ssh_password("/home/u/w", "a-b", "ops@jump:2222")
+                    .bound_id()
+                    .unwrap()
+            ),
             r#"["/home/u/w","a-b","ssh_password","ops@jump:2222"]"#
         );
         assert_eq!(
-            account(&SecretKey::ssh_key_passphrase("/home/u/w", "a-b")),
+            account(
+                &SecretKey::ssh_key_passphrase("/home/u/w", "a-b")
+                    .bound_id()
+                    .unwrap()
+            ),
             r#"["/home/u/w","a-b","ssh_key"]"#
         );
     }
@@ -309,33 +343,33 @@ mod tests {
     #[test]
     fn the_jump_slots_have_their_own_accounts() {
         assert_eq!(
-            account(&SecretKey::ssh_jump_password(
-                "/home/u/w",
-                "a-b",
-                "ops@jump:2222"
-            )),
+            account(
+                &SecretKey::ssh_jump_password("/home/u/w", "a-b", "ops@jump:2222")
+                    .bound_id()
+                    .unwrap()
+            ),
             r#"["/home/u/w","a-b","ssh_jump_password","ops@jump:2222"]"#
         );
         assert_eq!(
-            account(&SecretKey::ssh_jump_key_passphrase(
-                "/home/u/w",
-                "a-b",
-                "ops@jump:2222"
-            )),
+            account(
+                &SecretKey::ssh_jump_key_passphrase("/home/u/w", "a-b", "ops@jump:2222")
+                    .bound_id()
+                    .unwrap()
+            ),
             r#"["/home/u/w","a-b","ssh_jump_key","ops@jump:2222"]"#
         );
         // One login in the target's slot and a jump slot never shares an account.
         assert_ne!(
-            account(&SecretKey::ssh_password(
-                "/home/u/w",
-                "a-b",
-                "ops@jump:2222"
-            )),
-            account(&SecretKey::ssh_jump_password(
-                "/home/u/w",
-                "a-b",
-                "ops@jump:2222"
-            ))
+            account(
+                &SecretKey::ssh_password("/home/u/w", "a-b", "ops@jump:2222")
+                    .bound_id()
+                    .unwrap()
+            ),
+            account(
+                &SecretKey::ssh_jump_password("/home/u/w", "a-b", "ops@jump:2222")
+                    .bound_id()
+                    .unwrap()
+            )
         );
     }
 
@@ -345,15 +379,23 @@ mod tests {
         let digest = hex::encode(&Sha256::digest(login.as_bytes())[..16]);
         let key = SecretKey::proxy_password("/home/u/w", "a-b", login);
         assert_eq!(
-            account(&key),
+            account(&key.bound_id().unwrap()),
             format!(r#"["/home/u/w","a-b","proxy_password","{digest}"]"#)
         );
         let other = SecretKey::proxy_password("/home/u/w", "a-b", "socks5://alice@evil:1080");
-        assert_ne!(account(&key), account(&other));
+        assert_ne!(
+            account(&key.bound_id().unwrap()),
+            account(&other.bound_id().unwrap())
+        );
         let long = format!("http://alice@{}.example:3128", "h".repeat(2000));
         assert_eq!(
-            account(&SecretKey::proxy_password("/home/u/w", "a-b", long)).len(),
-            account(&key).len()
+            account(
+                &SecretKey::proxy_password("/home/u/w", "a-b", long)
+                    .bound_id()
+                    .unwrap()
+            )
+            .len(),
+            account(&key.bound_id().unwrap()).len()
         );
     }
 
@@ -363,12 +405,16 @@ mod tests {
         let digest = hex::encode(&Sha256::digest(pin.as_bytes())[..16]);
         let key = SecretKey::ai_password("/home/u/w", "a-b", pin);
         assert_eq!(
-            account(&key),
+            account(&key.bound_id().unwrap()),
             format!(r#"["/home/u/w","a-b","ai_password","{digest}"]"#)
         );
         assert_ne!(
-            account(&key),
-            account(&SecretKey::proxy_password("/home/u/w", "a-b", pin))
+            account(&key.bound_id().unwrap()),
+            account(
+                &SecretKey::proxy_password("/home/u/w", "a-b", pin)
+                    .bound_id()
+                    .unwrap()
+            )
         );
     }
 }

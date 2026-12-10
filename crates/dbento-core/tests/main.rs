@@ -243,6 +243,7 @@ mod surreal_login;
 mod surreal_read_only;
 mod surreal_results;
 mod surreal_use;
+mod tls_pin;
 mod update_check;
 mod update_config;
 mod update_download;

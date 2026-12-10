@@ -82,6 +82,8 @@ pub use rename_secret::{
     seen_workspace,
 };
 
+mod ca;
+pub use ca::{CaPem, bind_ca, read_ca};
 mod secrets;
 pub use secrets::{
     AiSecrets, HintAudience, MemoryStore, Secret, SecretError, SecretKey, SecretStore, SshSecrets,

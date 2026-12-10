@@ -46,6 +46,7 @@ pub enum CaBinding {
 
 /// A key that names exactly one stored entry: its CA, if any, has been read and folded in.
 /// A store reaches an entry only through one.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BoundId {
     workspace_dir: PathBuf,
@@ -82,6 +83,7 @@ impl BoundId {
 }
 
 /// A key whose `tls_ca` was not read was asked for its stored entry.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
     "connection '{connection}': its tls_ca file was not read before its password was looked up"
@@ -92,9 +94,10 @@ pub struct CaUnbound {
 }
 
 /// Identifies one connection's secret: the canonical workspace directory, the connection name,
-/// and which of its secrets: the password, the client key's passphrase, or an SSH one.
+/// and which of its secrets: the password, the client key's passphrase, or an SSH one. It is
+/// not hashable: stores key entries by its `bound_id()`.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretKey {
     workspace_dir: PathBuf,
     connection: String,
