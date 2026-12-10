@@ -745,9 +745,13 @@ impl Shell {
             .map(|u| {
                 vec![
                     cx.observe(&u, |_, _, cx| cx.notify()),
-                    cx.subscribe_in(&u, window, |_, _, event, window, cx| match event {
+                    // Open Settings shows the report under Check now, so a toast would repeat
+                    // it; whether Settings is open is decided when the report lands.
+                    cx.subscribe_in(&u, window, |this, _, event, window, cx| match event {
                         UpdatesEvent::Reported(report) => {
-                            ui::notice(window, cx, updates::report_notice(report))
+                            if this.settings_view.is_none() {
+                                ui::notice(window, cx, updates::report_notice(report))
+                            }
                         }
                     }),
                 ]
