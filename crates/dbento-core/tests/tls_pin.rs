@@ -28,8 +28,6 @@ pub(crate) fn read(ws: &Workspace) -> CaPem {
 }
 
 /// Counts `get` calls and stores in memory.
-// Kept for the connect tests that count how often a password is read.
-#[allow(dead_code)]
 #[derive(Default)]
 pub(crate) struct Counting {
     pub(crate) gets: AtomicUsize,
@@ -270,4 +268,90 @@ fn the_readable_env_target_names_the_tls_mode_and_the_ca() {
     let (_d, plain) = tls_ws("");
     let p = EnvTarget::database(plain.declared("prod").unwrap(), None).unwrap();
     assert!(p.readable().contains("tls verify"), "{}", p.readable());
+}
+
+use dbento_core::{ConnectError, SessionOptions, connect};
+
+fn unreachable_ws(extra: &str) -> (tempfile::TempDir, Workspace) {
+    // Port 1 on loopback refuses at once, so a passed check ends in Refused.
+    let (dir, _) = tls_ws("");
+    let toml = format!(
+        "dbento = 1\n[connections.prod]\nengine = \"postgres\"\nhost = \"127.0.0.1\"\nport = 1\ndatabase = \"d\"\nuser = \"u\"\ntls = \"verify\"\n{extra}\n"
+    );
+    std::fs::write(dir.path().join("dbento.toml"), toml).unwrap();
+    let ws = Workspace::open(dir.path()).unwrap();
+    (dir, ws)
+}
+
+#[tokio::test]
+async fn a_tls_ca_connection_without_its_ca_bytes_fails_before_dialling() {
+    let (dir, ws) = unreachable_ws(WITH_CA);
+    write_ca(&dir, &dbento_testkit::named_tls(&["db.example"]).ca_pem);
+    let conn = ws.declared("prod").unwrap();
+    for secret in [Some(Secret::new("typed")), None] {
+        let e = connect(&ws, conn, secret, SessionOptions::default())
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&e, ConnectError::Tls { message, .. } if message.contains("tls_ca")),
+            "{e:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn typed_and_passwordless_connects_with_the_ca_bytes_reach_the_server() {
+    let (dir, ws) = unreachable_ws(WITH_CA);
+    write_ca(&dir, &dbento_testkit::named_tls(&["db.example"]).ca_pem);
+    let conn = ws.declared("prod").unwrap();
+    for secret in [Some(Secret::new("typed")), None] {
+        let mut opts = SessionOptions::default();
+        opts.ca = read_ca(conn).unwrap();
+        let e = connect(&ws, conn, secret, opts).await.err().unwrap();
+        // Past the check the driver dials and is refused; the exact variant is the driver's.
+        assert!(
+            matches!(e, ConnectError::Refused { .. } | ConnectError::Open { .. }),
+            "{e:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ca_bytes_for_a_connection_without_tls_ca_are_refused() {
+    let (dir, ws) = unreachable_ws("");
+    let (other_dir, other) = tls_ws(WITH_CA);
+    write_ca(&other_dir, "A");
+    let mut opts = SessionOptions::default();
+    opts.ca = Some(read(&other));
+    let e = connect(&ws, ws.declared("prod").unwrap(), None, opts)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(e, ConnectError::Tls { .. }), "{e:?}");
+    drop(dir);
+}
+
+#[tokio::test]
+async fn a_second_read_of_a_swapped_ca_is_refused() {
+    let (dir, ws) = unreachable_ws(WITH_CA);
+    write_ca(&dir, "A");
+    let conn = ws.declared("prod").unwrap();
+    let key = dbento_core::bound_secret_target(&ws, "prod")
+        .unwrap()
+        .unwrap();
+    let store = MemoryStore::new();
+    store.set(&key, &Secret::new("pw")).unwrap();
+    let released = release_secret(&ws, conn, &store, &no_env, &MemoryEnvTargets::new()).unwrap();
+    write_ca(&dir, "B");
+    let mut opts = SessionOptions::default();
+    opts.ca = read_ca(conn).unwrap();
+    let e = connect(&ws, conn, released.secret, opts)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&e, ConnectError::Tls { message, .. } if message.contains("tls_ca")),
+        "{e:?}"
+    );
 }

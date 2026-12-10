@@ -18,7 +18,7 @@ use dbento_core::{
     SecretKey, ServerUrl, SessionOptions, Sort, SyncState, WatchEvent, Workspace, WorkspaceItem,
     WorkspaceWatcher, WriteError, ai_follow, ai_guidance, apply_ai_follow, apply_proxy_follow,
     connect, display_key, file_session_dir, file_workspace, migrate_legacy_passwords, move_secret,
-    plan_edit, probe_writable, proxy_follow, proxy_secret_for, read_text_file,
+    plan_edit, probe_writable, proxy_follow, proxy_secret_for, read_ca, read_text_file,
     resolve_key_passphrase, resolve_secret, secret_env_var, secret_renames, seen_text,
     seen_workspace, sniff, suggested_file_name, team_logout, tls_key_is_encrypted, trust_host_key,
     write_text_atomic,
@@ -6100,28 +6100,32 @@ impl Shell {
                 .await
                 .map_err(|e| e.to_string())??
             };
-            let secret = match typed {
-                Some(typed) => Some(typed),
-                None => {
-                    let (plan, name) = (Arc::clone(&plan), name.clone());
-                    let (store, env) = (Arc::clone(&store), Arc::clone(&env));
-                    let targets = Arc::clone(&ssh.env_targets);
-                    tokio::task::spawn_blocking(move || {
-                        let ws = plan.workspace();
-                        let conn = ws.connection(&name).ok_or_else(|| missing(&name))?;
-                        let found = resolve_secret(ws, &conn, &*store, &*env, &*targets)
-                            .map_err(|e| failure_line(secret_failure(&e, &conn)))?;
-                        // Only a keychain connection reads the old name's secret.
-                        match (found, renamed) {
-                            (None, Some(old)) if keychain_backed(&conn) => store
-                                .get(&SecretKey::password(ws.dir(), old, &conn.secret_pin()))
-                                .map_err(|e| e.to_string()),
-                            (found, _) => Ok(found),
-                        }
-                    })
-                    .await
-                    .map_err(|e| e.to_string())??
-                }
+            // One read of tls_ca serves the connect and, when nothing was typed, the saved
+            // password's release, so both use the same bytes.
+            let (secret, ca) = {
+                let (plan, name) = (Arc::clone(&plan), name.clone());
+                let (store, env) = (Arc::clone(&store), Arc::clone(&env));
+                let targets = Arc::clone(&ssh.env_targets);
+                tokio::task::spawn_blocking(move || {
+                    let ws = plan.workspace();
+                    let conn = ws.connection(&name).ok_or_else(|| missing(&name))?;
+                    let ca = read_ca(&conn).map_err(|e| failure_line(secret_failure(&e, &conn)))?;
+                    if typed.is_some() {
+                        return Ok::<_, String>((typed, ca));
+                    }
+                    let found = resolve_secret(ws, &conn, ca.as_ref(), &*store, &*env, &*targets)
+                        .map_err(|e| failure_line(secret_failure(&e, &conn)))?;
+                    // Only a keychain connection reads the old name's secret.
+                    let found = match (found, renamed) {
+                        (None, Some(old)) if keychain_backed(&conn) => store
+                            .get(&SecretKey::password(ws.dir(), old, &conn.secret_pin()))
+                            .map_err(|e| e.to_string())?,
+                        (found, _) => found,
+                    };
+                    Ok((found, ca))
+                })
+                .await
+                .map_err(|e| e.to_string())??
             };
             // SSH secrets are read under the name as typed, never a rename's old name.
             let mut ssh_secrets = {
@@ -6152,6 +6156,7 @@ impl Shell {
             let conn = ws.connection(&name).ok_or_else(|| missing(&name))?;
             let mut options = SessionOptions::default();
             options.key_passphrase = key_passphrase;
+            options.ca = ca;
             options.proxy_secret = proxy_secret;
             // Signs in on its own SSH connection, so the typed login is what gets checked.
             ssh.apply(&mut options, ssh_secrets);

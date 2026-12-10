@@ -757,9 +757,12 @@ fn nothing_to_pin(
     jumps_unpinnable: Option<String>,
 ) -> String {
     let proxy = EnvTarget::proxy(conn).map(|_| proxy_password_env_var(conn.secret_owner()));
-    let ai = EnvTarget::ai(conn)
-        .filter(|_| !matches!(conn.secret_source(), SecretSource::None))
-        .map(|_| ai_password_env_var(conn.secret_owner()));
+    // An AI login variable exists wherever the AI login has a pin and a user; naming it needs
+    // no CA read.
+    let ai = (conn.ai_secret_pin().is_some()
+        && conn.ai().and_then(|ai| ai.user()).is_some()
+        && !matches!(conn.secret_source(), SecretSource::None))
+    .then(|| ai_password_env_var(conn.secret_owner()));
     let (ssh_unset, ssh_set) = match unpinnable {
         Some(reason) => (None, ssh_variable.map(|v| (v, reason))),
         None => (ssh_variable, None),
@@ -1445,7 +1448,7 @@ mod tests {
             .to_string();
         assert_eq!(
             e,
-            "no terminal to confirm that the saved password of \"kc\" may be sent to postgres u@h:5432/d and DBENTO_SECRET_KC may be sent to postgres u@h:5432/d; check the target, then pass --yes"
+            "no terminal to confirm that the saved password of \"kc\" may be sent to postgres u@h:5432/d and DBENTO_SECRET_KC may be sent to postgres u@h:5432/d [tls verify]; check the target, then pass --yes"
         );
         assert!(
             store.get(&pinned(&ws, "kc")).unwrap().is_none(),

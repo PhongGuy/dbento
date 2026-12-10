@@ -12,12 +12,13 @@ use dbento_core::message::{
     GroupInfo, MessageError, MessagePage, MessageRead, Position, SourceRef,
 };
 use dbento_core::{
-    CancelHandle, ColumnInfo, ConnectError, ConnectionConfig, EditTarget, Engine, EnvUse,
+    CaPem, CancelHandle, ColumnInfo, ConnectError, ConnectionConfig, EditTarget, Engine, EnvUse,
     ExecuteError, ExplainMode, ExplainOutput, ExplainRequest, ForeignKey, HintAudience,
     KeyBrowseError, KeyRead, KeyValuePage, Limits, ObjectKey, ObjectRead, OnTruncate, Outcome,
-    ReadOnlyEnforcement, RelationRef, ResultBatch, ResultStream, Secret, SecretError, SecretStore,
-    Session, SessionOptions, SshSecrets, TruncatedBy, Unguarded, ValueCursor, Workspace, Writes,
-    connect, proxy_secret_for, resolve_key_passphrase, resolve_secret, secret_hint_for,
+    ReadOnlyEnforcement, RelationRef, Released, ResultBatch, ResultStream, Secret, SecretError,
+    SecretStore, Session, SessionOptions, SshSecrets, TruncatedBy, Unguarded, ValueCursor,
+    Workspace, Writes, connect, proxy_secret_for, release_secret, resolve_key_passphrase,
+    secret_hint_for,
 };
 use futures_util::FutureExt as _;
 use futures_util::future::{Either, select};
@@ -800,12 +801,14 @@ async fn open_or_fix(
     let Resolved {
         conn,
         secret,
+        ca,
         key_passphrase,
         ssh_secrets,
         proxy_secret,
         hint,
     } = resolve_or_fix(spec).await?;
     let mut options = options(&conn);
+    options.ca = ca;
     options.untrusted_file = spec.untrusted_file;
     options.key_passphrase = key_passphrase;
     options.proxy_secret = proxy_secret;
@@ -840,6 +843,8 @@ async fn open_or_fix(
 pub(crate) struct Resolved {
     pub(crate) conn: ConnectionConfig,
     pub(crate) secret: Option<Secret>,
+    /// The `tls_ca` bytes `secret` was released with; every connect sending it carries these.
+    pub(crate) ca: Option<CaPem>,
     pub(crate) key_passphrase: Option<Secret>,
     /// The SSH password and key passphrase; empty without an ssh table.
     pub(crate) ssh_secrets: SshSecrets,
@@ -870,8 +875,9 @@ async fn resolve_or_fix(spec: &RunnerSpec) -> Result<Resolved, ConnectFailure> {
             .connection(&name)
             .ok_or_else(|| plain(format!("no connection `{name}` in dbento.toml")))?;
         let secret_failure = |e: SecretError| ssh::failure_for(&e, &ws, &conn, &ssh, &|v| env(v));
-        let secret = resolve_secret(&ws, &conn, &*store, &|v| env(v), &*ssh.env_targets)
-            .map_err(secret_failure)?;
+        let Released { secret, ca, .. } =
+            release_secret(&ws, &conn, &*store, &|v| env(v), &*ssh.env_targets)
+                .map_err(secret_failure)?;
         let key_passphrase =
             resolve_key_passphrase(&ws, &conn, &*store, &|v| env(v)).map_err(secret_failure)?;
         let ssh_secrets =
@@ -885,6 +891,7 @@ async fn resolve_or_fix(spec: &RunnerSpec) -> Result<Resolved, ConnectFailure> {
         Ok(Resolved {
             conn: conn.into_owned(),
             secret,
+            ca,
             key_passphrase,
             ssh_secrets,
             proxy_secret,

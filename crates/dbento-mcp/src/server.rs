@@ -366,6 +366,7 @@ impl DbentoServer {
         options.proxy_secret = proxy_secret;
         options.force_read_only = force_read_only;
         options.ai = Some(secrets.login);
+        options.ca = secrets.ca;
         options.statement_timeout = Some(effective_timeout(
             self.options.timeout,
             found.conn.statement_timeout(),
