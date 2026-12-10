@@ -1,7 +1,7 @@
 //! The key that names one connection's secret in a secret store.
 
 use crate::secret_pin::SecretPin;
-use crate::workspace::{ConnectionConfig, Workspace};
+use crate::workspace::{ConnectionConfig, TlsMode, Workspace};
 use std::path::{Path, PathBuf};
 
 /// Which of a connection's secrets a key names.
@@ -26,6 +26,69 @@ pub enum Slot {
     ProxyPassword,
     /// The AI login's password, pinned like the database password but with `ai.user`.
     AiPassword,
+    /// A database password saved under the pin text from before TLS settings were pinned.
+    PasswordV1,
+    /// An AI login's password saved under the pin text from before TLS settings were pinned.
+    AiPasswordV1,
+}
+
+/// Whether a key's secret is tied to the contents of a `tls_ca` file, and if so to which.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CaBinding {
+    /// The connection has no `tls_ca`.
+    NoCa,
+    /// The connection names this `tls_ca` file, which has not been read yet.
+    Unbound(PathBuf),
+    /// The SHA-256 of the `tls_ca` bytes the key was bound to.
+    Bound([u8; 32]),
+}
+
+/// A key that names exactly one stored entry: its CA, if any, has been read and folded in.
+/// A store reaches an entry only through one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct BoundId {
+    workspace_dir: PathBuf,
+    connection: String,
+    slot: Slot,
+    pin: Option<String>,
+}
+
+impl BoundId {
+    /// The workspace directory.
+    pub fn workspace_dir(&self) -> &Path {
+        &self.workspace_dir
+    }
+
+    /// The connection name.
+    pub fn connection(&self) -> &str {
+        &self.connection
+    }
+
+    /// Which of the connection's secrets this names.
+    pub fn slot(&self) -> Slot {
+        self.slot
+    }
+
+    /// The pin text, ending in `|ca:<hex digest>` when bound to a CA, or an SSH or proxy login.
+    pub fn pin(&self) -> Option<&str> {
+        self.pin.as_deref()
+    }
+
+    /// The `user@host:port` an SSH password or jump host secret is pinned to.
+    pub fn ssh_login(&self) -> Option<&str> {
+        ssh_login(self.slot, self.pin.as_deref())
+    }
+}
+
+/// A key whose `tls_ca` was not read was asked for its stored entry.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "connection '{connection}': its tls_ca file was not read before its password was looked up"
+)]
+pub struct CaUnbound {
+    /// The connection the key belongs to.
+    pub connection: String,
 }
 
 /// Identifies one connection's secret: the canonical workspace directory, the connection name,
@@ -39,6 +102,8 @@ pub struct SecretKey {
     /// The pin text of a database password, or the `user@host:port` of an SSH password or a
     /// jump host's secret, so a repointed target or hop names another entry.
     pin: Option<String>,
+    /// The `tls_ca` a database password is tied to; only pin-based password keys have one.
+    ca: CaBinding,
 }
 
 // Keychain writes take their key only from these targets, so a name that is not written in
@@ -104,6 +169,23 @@ impl SecretKey {
             connection: connection.into(),
             slot,
             pin: None,
+            ca: CaBinding::NoCa,
+        }
+    }
+
+    // A pin-based key starts unbound when its pin names a CA: the file is read later, once.
+    fn pinned(
+        workspace_dir: impl Into<PathBuf>,
+        connection: impl Into<String>,
+        slot: Slot,
+        pin: &SecretPin,
+    ) -> Self {
+        SecretKey {
+            pin: Some(pin.as_str().to_owned()),
+            ca: pin
+                .tls_ca()
+                .map_or(CaBinding::NoCa, |p| CaBinding::Unbound(p.to_path_buf())),
+            ..SecretKey::base(workspace_dir, connection, slot)
         }
     }
 
@@ -113,10 +195,39 @@ impl SecretKey {
         connection: impl Into<String>,
         pin: &SecretPin,
     ) -> Self {
-        SecretKey {
-            pin: Some(pin.as_str().to_owned()),
-            ..SecretKey::base(workspace_dir, connection, Slot::Password)
-        }
+        SecretKey::pinned(workspace_dir, connection, Slot::Password, pin)
+    }
+
+    /// The key of a password saved under the pre-TLS pin; None when the engine's pin is unchanged.
+    pub fn password_v1_for(ws: &Workspace, conn: &ConnectionConfig) -> Option<Self> {
+        let pin = conn.secret_pin_v1()?;
+        Some(SecretKey::pinned(
+            ws.dir(),
+            conn.secret_owner(),
+            Slot::PasswordV1,
+            &pin,
+        ))
+    }
+
+    /// As `password_v1_for`, for the AI login's password.
+    pub fn ai_password_v1_for(ws: &Workspace, conn: &ConnectionConfig) -> Option<Self> {
+        let pin = conn.ai_secret_pin_v1()?;
+        Some(SecretKey::pinned(
+            ws.dir(),
+            conn.secret_owner(),
+            Slot::AiPasswordV1,
+            &pin,
+        ))
+    }
+
+    /// The password key the connection would have with TLS mode `mode`; None without a mode.
+    pub fn password_with_tls_for(
+        ws: &Workspace,
+        conn: &ConnectionConfig,
+        mode: TlsMode,
+    ) -> Option<Self> {
+        let pin = conn.secret_pin_with_tls(mode)?;
+        Some(SecretKey::password(ws.dir(), conn.secret_owner(), &pin))
     }
 
     /// The unpinned password key an older Dbento stored `connection`'s password under.
@@ -243,10 +354,11 @@ impl SecretKey {
     /// `ai.user`. A derived child names its owner's entry.
     pub fn ai_password_for(ws: &Workspace, conn: &ConnectionConfig) -> Option<Self> {
         let pin = conn.ai_secret_pin()?;
-        Some(SecretKey::ai_password(
+        Some(SecretKey::pinned(
             ws.dir(),
             conn.secret_owner(),
-            pin.as_str(),
+            Slot::AiPassword,
+            &pin,
         ))
     }
 
@@ -268,16 +380,54 @@ impl SecretKey {
     /// store reads it.
     #[doc(hidden)]
     pub fn ssh_login(&self) -> Option<&str> {
-        match self.slot {
-            Slot::SshPassword | Slot::SshJumpPassword | Slot::SshJumpKeyPassphrase => {
-                self.pin.as_deref()
+        ssh_login(self.slot, self.pin.as_deref())
+    }
+
+    /// The CA binding of a database password key.
+    #[doc(hidden)]
+    pub fn ca(&self) -> &CaBinding {
+        &self.ca
+    }
+
+    /// This key bound to the CA at `path` whose bytes hash to `digest`. A key without a CA, or
+    /// one already bound, comes back unchanged; `path` must be the key's own `tls_ca`.
+    #[doc(hidden)]
+    pub fn bind_digest(&self, path: &Path, digest: [u8; 32]) -> Result<SecretKey, CaUnbound> {
+        match &self.ca {
+            CaBinding::Unbound(own) if own == path => Ok(SecretKey {
+                ca: CaBinding::Bound(digest),
+                ..self.clone()
+            }),
+            CaBinding::Unbound(_) => Err(self.unbound()),
+            CaBinding::NoCa | CaBinding::Bound(_) => Ok(self.clone()),
+        }
+    }
+
+    /// The identity of the one stored entry this key names, with a bound CA's digest folded
+    /// into the pin as `<pin>|ca:<hex>`. An unbound key has none: its CA is unread.
+    pub fn bound_id(&self) -> Result<BoundId, CaUnbound> {
+        let pin = match &self.ca {
+            CaBinding::NoCa => self.pin.clone(),
+            CaBinding::Unbound(_) => return Err(self.unbound()),
+            CaBinding::Bound(digest) => {
+                let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+                Some(format!(
+                    "{}|ca:{hex}",
+                    self.pin.as_deref().unwrap_or_default()
+                ))
             }
-            Slot::Password
-            | Slot::LegacyPassword
-            | Slot::KeyPassphrase
-            | Slot::SshKeyPassphrase
-            | Slot::ProxyPassword
-            | Slot::AiPassword => None,
+        };
+        Ok(BoundId {
+            workspace_dir: self.workspace_dir.clone(),
+            connection: self.connection.clone(),
+            slot: self.slot,
+            pin,
+        })
+    }
+
+    fn unbound(&self) -> CaUnbound {
+        CaUnbound {
+            connection: self.connection.clone(),
         }
     }
 
@@ -296,5 +446,20 @@ impl SecretKey {
     /// The connection name.
     pub fn connection(&self) -> &str {
         &self.connection
+    }
+}
+
+// Only SSH and jump host secrets carry a `user@host:port` login as their pin.
+fn ssh_login(slot: Slot, pin: Option<&str>) -> Option<&str> {
+    match slot {
+        Slot::SshPassword | Slot::SshJumpPassword | Slot::SshJumpKeyPassphrase => pin,
+        Slot::Password
+        | Slot::LegacyPassword
+        | Slot::KeyPassphrase
+        | Slot::SshKeyPassphrase
+        | Slot::ProxyPassword
+        | Slot::AiPassword
+        | Slot::PasswordV1
+        | Slot::AiPasswordV1 => None,
     }
 }

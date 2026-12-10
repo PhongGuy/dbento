@@ -86,7 +86,7 @@ impl SecretStore for KeychainStore {
 fn account(key: &SecretKey) -> String {
     let path = key.workspace_dir().to_string_lossy().replace('\\', "/");
     match key.slot() {
-        Slot::Password => {
+        Slot::Password | Slot::PasswordV1 => {
             let pin = key.pin().unwrap_or_default();
             let digest = hex::encode(&Sha256::digest(pin.as_bytes())[..16]);
             serde_json::json!([path, key.connection(), "password", digest]).to_string()
@@ -115,7 +115,7 @@ fn account(key: &SecretKey) -> String {
             let digest = hex::encode(&Sha256::digest(login.as_bytes())[..16]);
             serde_json::json!([path, key.connection(), "proxy_password", digest]).to_string()
         }
-        Slot::AiPassword => {
+        Slot::AiPassword | Slot::AiPasswordV1 => {
             let pin = key.pin().unwrap_or_default();
             let digest = hex::encode(&Sha256::digest(pin.as_bytes())[..16]);
             serde_json::json!([path, key.connection(), "ai_password", digest]).to_string()
