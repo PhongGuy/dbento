@@ -180,3 +180,40 @@ fn a_failed_move_keeps_the_v1_entry_and_reports_the_error() {
     assert!(matches!(got, Err(SecretError::Failed { .. })), "{got:?}");
     assert_eq!(store.get(&v1).unwrap().unwrap().expose(), "pw");
 }
+
+/// A store whose deletes fail, so a moved secret's old entry stays behind.
+struct FailingDelete(MemoryStore);
+impl SecretStore for FailingDelete {
+    fn get(&self, k: &SecretKey) -> Result<Option<Secret>, SecretError> {
+        self.0.get(k)
+    }
+    fn set(&self, k: &SecretKey, s: &Secret) -> Result<(), SecretError> {
+        self.0.set(k, s)
+    }
+    fn delete(&self, _: &SecretKey) -> Result<(), SecretError> {
+        Err(SecretError::Failed {
+            message: "locked".into(),
+        })
+    }
+}
+
+#[test]
+fn a_failed_v1_delete_still_releases_the_moved_secret() {
+    let w = ws(&pg("db.example", ""));
+    let (inner, v1) = saved_v1(&w);
+    let store = FailingDelete(inner);
+    let conn = w.declared("prod").unwrap();
+    let got = resolve_secret(&w, conn, None, &store, &no_env, &MemoryEnvTargets::new());
+    let got = got.unwrap().unwrap();
+    assert_eq!(got.expose(), "pw", "the moved secret is released");
+    let v2 = SecretKey::for_connection(&w, conn);
+    assert_eq!(
+        store.get(&v2).unwrap().unwrap().expose(),
+        "pw",
+        "the secret now sits under the current key"
+    );
+    assert!(
+        store.get(&v1).unwrap().is_some(),
+        "the undeletable v1 entry is left in place"
+    );
+}

@@ -1,8 +1,9 @@
 //! A saved password bound to its tls_ca: read once, keyed by contents, refused unbound.
 use dbento_core::{
-    Adopted, CaPem, ConnectionConfig, MemoryStore, Secret, SecretError, SecretKey, SecretStore,
-    TimedStore, Workspace, adopt_legacy_password, ai_follow, apply_ai_follow, bind_ca,
-    bound_secret_target, move_secret, read_ca,
+    Adopted, CaPem, ConnectError, ConnectionConfig, EnvTarget, MemoryEnvTargets, MemoryStore,
+    Secret, SecretError, SecretKey, SecretStore, SessionOptions, TimedStore, Workspace,
+    adopt_legacy_password, ai_follow, ai_session_secrets, apply_ai_follow, bind_ca,
+    bound_secret_target, connect, move_secret, read_ca, release_secret, resolve_secret,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -158,10 +159,6 @@ fn read_ca_refuses_a_fifo_without_blocking() {
     );
 }
 
-use dbento_core::{
-    EnvTarget, MemoryEnvTargets, ai_session_secrets, release_secret, resolve_secret,
-};
-
 fn no_env(_: &str) -> Option<String> {
     None
 }
@@ -270,8 +267,6 @@ fn the_readable_env_target_names_the_tls_mode_and_the_ca() {
     let p = EnvTarget::database(plain.declared("prod").unwrap(), None).unwrap();
     assert!(p.readable().contains("tls verify"), "{}", p.readable());
 }
-
-use dbento_core::{ConnectError, SessionOptions, connect};
 
 fn unreachable_ws(extra: &str) -> (tempfile::TempDir, Workspace) {
     // Port 1 on loopback refuses at once, so a passed check ends in Refused.

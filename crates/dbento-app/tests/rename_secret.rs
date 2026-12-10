@@ -5,8 +5,8 @@ use dbento_app::launch::Target;
 use dbento_app::persist::{load_json, save_json};
 use dbento_app::rename_secret::not_moved_text;
 use dbento_app::rename_secret::{
-    Held, RenameKeys, adopt_held, env_lines, env_notice, move_ask, probe, rename_keys, stays_line,
-    still_renamed,
+    Held, RenameKeys, adopt_held, bind_rename_keys, env_lines, env_notice, move_ask, probe,
+    rename_keys, stays_line, still_renamed,
 };
 use dbento_core::{
     Edit, MemoryStore, Secret, SecretError, SecretKey, SecretRename, SecretStore, SshHome,
@@ -1376,7 +1376,6 @@ fn an_outside_rename_carries_the_ai_password() {
 
 #[test]
 fn a_tls_ca_rename_binds_both_keys_and_moves_the_entry() {
-    use dbento_app::rename_secret::bind_rename_keys;
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("ca.pem"), "A").unwrap();
     let open = |body: &str| {
@@ -1405,6 +1404,49 @@ fn a_tls_ca_rename_binds_both_keys_and_moves_the_entry() {
         .unwrap();
     assert_eq!(store.get(&target).unwrap().unwrap().expose(), SECRET);
     assert!(store.get(&from).unwrap().is_none());
+}
+
+#[test]
+fn a_tls_ca_rename_with_a_missing_ca_file_moves_nothing_and_names_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca_path = dir.path().join("ca.pem");
+    std::fs::write(&ca_path, "A").unwrap();
+    let open = |body: &str| {
+        Workspace::from_text(
+            dir.path().to_path_buf(),
+            &dir.path().join("dbento.toml"),
+            &format!("{LITE}{body}"),
+        )
+        .unwrap()
+    };
+    let ca = "tls_ca = \"ca.pem\"\n";
+    let (old, new) = (open(&pg("a", "x", "x", ca)), open(&pg("b", "x", "x", ca)));
+    let unbound = rename_keys(&old, &new, &secret_renames(&old, &new)[0], None);
+    // Save the password while the CA reads, then lose the file before the rename binds.
+    let saved = dbento_core::bound_secret_target(&old, "a")
+        .unwrap()
+        .unwrap();
+    let store = MemoryStore::new();
+    store.set(&saved, &Secret::new(SECRET)).unwrap();
+    std::fs::remove_file(&ca_path).unwrap();
+    let got = bind_rename_keys(unbound);
+    match got {
+        Err(SecretError::TlsCaUnreadable {
+            connection, path, ..
+        }) => {
+            assert_eq!(path, ca_path, "the error names the missing file");
+            assert!(
+                connection == "a" || connection == "b",
+                "the error names a side of the rename: {connection}"
+            );
+        }
+        other => panic!("a missing tls_ca must fail the bind, got {other:?}"),
+    }
+    assert_eq!(
+        store.get(&saved).unwrap().unwrap().expose(),
+        SECRET,
+        "nothing moves: the old entry still holds the password"
+    );
 }
 
 #[test]

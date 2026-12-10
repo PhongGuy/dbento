@@ -635,7 +635,14 @@ fn stored_or_carried(
         return Ok(None);
     };
     store.set(key, &secret)?;
-    store.delete(&v1)?;
+    // The secret already sits under its current key, so a stale old entry is only untidy:
+    // say so on stderr and release the secret rather than fail the connect.
+    if let Err(e) = store.delete(&v1) {
+        eprintln!(
+            "dbento: cannot remove the older keychain entry for '{}': {e}",
+            conn.secret_owner()
+        );
+    }
     Ok(Some(secret))
 }
 
