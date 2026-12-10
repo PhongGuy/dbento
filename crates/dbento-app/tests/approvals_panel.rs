@@ -543,3 +543,15 @@ fn a_pending_row_shows_hidden_characters_as_escapes(cx: &mut TestAppContext) {
         Some("calm \u{B7} c.db \u{B7} DELETE FROM t \\u{202e}-- x")
     );
 }
+
+#[gpui_kit::test]
+fn a_pending_row_shows_hidden_characters_in_its_target_as_escapes(cx: &mut TestAppContext) {
+    let s = started(cx, &TOML.replace("c.db", "c\u{202E}.db"));
+    click_id(cx, s.win, "rail-approvals");
+    file(&s, 1);
+    tick(cx);
+    assert_eq!(
+        label_of(cx, s.win, ("approvals-pending", 0usize)).as_deref(),
+        Some("calm \u{B7} c\\u{202e}.db \u{B7} INSERT INTO t VALUES (1)")
+    );
+}

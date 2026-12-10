@@ -122,7 +122,7 @@ fn summary(r: &ApprovalRequest) -> String {
     format!(
         "{} \u{b7} {} \u{b7} {}",
         r.connection(),
-        r.target().display(),
+        display_sql(r.target().display()),
         first_line(&display_sql(r.sql())).unwrap_or_default()
     )
 }
