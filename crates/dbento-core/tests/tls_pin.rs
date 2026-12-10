@@ -158,3 +158,116 @@ fn read_ca_refuses_a_fifo_without_blocking() {
         "a FIFO is refused"
     );
 }
+
+use dbento_core::{
+    EnvTarget, MemoryEnvTargets, ai_session_secrets, release_secret, resolve_secret,
+};
+
+fn no_env(_: &str) -> Option<String> {
+    None
+}
+
+#[test]
+fn an_unreadable_ca_refuses_before_the_store_or_env_is_asked() {
+    let (_dir, ws) = tls_ws(&format!(
+        "{WITH_CA}\n[connections.prod.ai]\nuser = \"dbento_ai\""
+    ));
+    let conn = ws.declared("prod").unwrap();
+    let store = Counting::default();
+    let asked = AtomicUsize::new(0);
+    let env = |_: &str| {
+        asked.fetch_add(1, Ordering::SeqCst);
+        Some("from-env".to_owned())
+    };
+    let e = release_secret(&ws, conn, &store, &env, &MemoryEnvTargets::new()).unwrap_err();
+    assert!(
+        matches!(&e, SecretError::TlsCaUnreadable { path, .. } if path.ends_with("ca.pem")),
+        "{e}"
+    );
+    assert!(e.to_string().contains("ca.pem"), "{e}");
+    let e = ai_session_secrets(&ws, conn, &store, &env, &MemoryEnvTargets::new()).unwrap_err();
+    assert!(matches!(e, SecretError::TlsCaUnreadable { .. }), "{e}");
+    assert_eq!(store.gets.load(Ordering::SeqCst), 0);
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn release_returns_the_bound_secret_and_the_bytes_it_was_bound_with() {
+    let (dir, ws) = tls_ws(WITH_CA);
+    write_ca(&dir, "A");
+    let key = dbento_core::bound_secret_target(&ws, "prod")
+        .unwrap()
+        .unwrap();
+    let store = MemoryStore::new();
+    store.set(&key, &Secret::new("pw")).unwrap();
+    let got = release_secret(
+        &ws,
+        ws.declared("prod").unwrap(),
+        &store,
+        &no_env,
+        &MemoryEnvTargets::new(),
+    )
+    .unwrap();
+    assert_eq!(got.secret.as_ref().unwrap().expose(), "pw");
+    let ca = got.ca.unwrap();
+    assert_eq!(ca.bytes(), b"A");
+    assert_eq!(
+        got.secret.as_ref().unwrap().ca_digest(),
+        Some(ca.digest()),
+        "the secret remembers its CA"
+    );
+    assert_eq!(Secret::new("typed").ca_digest(), None);
+    write_ca(&dir, "B");
+    let rotated = release_secret(
+        &ws,
+        ws.declared("prod").unwrap(),
+        &store,
+        &no_env,
+        &MemoryEnvTargets::new(),
+    )
+    .unwrap();
+    assert!(
+        rotated.secret.is_none(),
+        "new CA contents miss the old entry"
+    );
+}
+
+#[test]
+fn an_env_secret_is_pinned_to_the_ca_contents_it_was_first_sent_with() {
+    let (dir, ws) = tls_ws(WITH_CA);
+    let conn = ws.declared("prod").unwrap();
+    let env = |v: &str| (v == "DBENTO_SECRET_PROD").then(|| "from-env".to_owned());
+    let targets = MemoryEnvTargets::new();
+    write_ca(&dir, "A");
+    let a = read(&ws);
+    assert_eq!(
+        resolve_secret(&ws, conn, Some(&a), &MemoryStore::new(), &env, &targets)
+            .unwrap()
+            .unwrap()
+            .expose(),
+        "from-env"
+    );
+    write_ca(&dir, "B");
+    let b = read(&ws);
+    assert!(matches!(
+        resolve_secret(&ws, conn, Some(&b), &MemoryStore::new(), &env, &targets),
+        Err(SecretError::EnvTargetChanged { .. })
+    ));
+    assert!(matches!(
+        EnvTarget::database(conn, None),
+        Err(SecretError::CaUnbound { .. })
+    ));
+}
+
+#[test]
+fn the_readable_env_target_names_the_tls_mode_and_the_ca() {
+    let (dir, ws) = tls_ws(&format!("tls = \"off\"\n{WITH_CA}"));
+    write_ca(&dir, "A");
+    let ca = read(&ws);
+    let t = EnvTarget::database(ws.declared("prod").unwrap(), Some(&ca)).unwrap();
+    assert!(t.readable().contains("tls off"), "{}", t.readable());
+    assert!(t.readable().contains(&ca.fingerprint()), "{}", t.readable());
+    let (_d, plain) = tls_ws("");
+    let p = EnvTarget::database(plain.declared("prod").unwrap(), None).unwrap();
+    assert!(p.readable().contains("tls verify"), "{}", p.readable());
+}

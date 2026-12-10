@@ -286,6 +286,24 @@ mod tests {
         );
     }
 
+    // Unix only: the pin names the joined `tls_ca` path, whose separator differs on Windows.
+    #[cfg(unix)]
+    #[test]
+    fn a_bound_password_account_digests_the_pin_with_its_ca() {
+        let text = "dbento = 1\n[connections.a-b]\nengine = \"postgres\"\nhost = \"db.example\"\ndatabase = \"d\"\nuser = \"ada\"\ntls_ca = \"ca.pem\"\n";
+        let file = std::path::Path::new("/home/u/w").join("dbento.toml");
+        let ws = crate::Workspace::from_text("/home/u/w".into(), &file, text).unwrap();
+        let key = SecretKey::for_connection(&ws, ws.declared("a-b").unwrap());
+        let bound = key
+            .bind_digest(std::path::Path::new("/home/u/w/ca.pem"), [0x11; 32])
+            .unwrap();
+        // The digest of the v2 text with "tls_ca":"/home/u/w/ca.pem", then "|ca:" and 64 "1"s.
+        assert_eq!(
+            account(&bound.bound_id().unwrap()),
+            r#"["/home/u/w","a-b","password","d9ef5328aa92fa23487a9b9dcc291f34"]"#
+        );
+    }
+
     #[test]
     fn a_v1_key_keeps_the_account_its_entry_was_saved_under() {
         let text = "dbento = 1\n[connections.a-b]\nengine = \"postgres\"\nhost = \"db.example\"\ndatabase = \"d\"\nuser = \"ada\"\n";

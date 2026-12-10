@@ -1,5 +1,6 @@
 //! Secret values that refuse to print themselves.
 
+use crate::ca::{CaPem, bind_ca, bind_key_from_disk, read_ca};
 use crate::env_targets::{EnvTarget, EnvTargets, admit_env_value};
 use crate::session::AiLogin;
 use crate::ssh::ResolvedSsh;
@@ -13,19 +14,38 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 /// A secret such as a database password. `Debug` and `Display` print `<redacted>`, and its
-/// memory is wiped when it drops.
+/// memory is wiped when it drops. A password released for a `tls_ca` remembers that CA's digest.
 #[derive(Clone)]
-pub struct Secret(Zeroizing<String>);
+pub struct Secret {
+    value: Zeroizing<String>,
+    ca: Option<[u8; 32]>,
+}
 
 impl Secret {
     /// Wraps a secret value.
     pub fn new(value: impl Into<String>) -> Self {
-        Secret(Zeroizing::new(value.into()))
+        Secret {
+            value: Zeroizing::new(value.into()),
+            ca: None,
+        }
     }
 
     /// The secret itself; the only way to read it.
     pub fn expose(&self) -> &str {
-        &self.0
+        &self.value
+    }
+
+    /// The SHA-256 of the `tls_ca` bytes this secret was released under; `None` for a secret
+    /// that was not released for a CA, such as a typed one.
+    #[doc(hidden)]
+    pub fn ca_digest(&self) -> Option<[u8; 32]> {
+        self.ca
+    }
+
+    // Marks a released secret with the CA it was released under, so connect can refuse others.
+    fn released_for(mut self, ca: Option<&CaPem>) -> Self {
+        self.ca = ca.map(CaPem::digest);
+        self
     }
 }
 
@@ -379,9 +399,12 @@ pub fn ai_password_env_var(connection: &str) -> String {
 /// sent to. `Ok(None)` without `ai.user` or with `secret = "none"`, the store untouched.
 /// Neither source holding it is `Missing`, so an AI session never falls back to another login.
 /// A keychain that is unavailable falls through to the env; any other store error is returned.
+/// With a `tls_ca`, both sources are keyed by `ca` (read from it, else `CaUnbound`), and the
+/// secret released carries its digest.
 pub fn ai_secret_for(
     ws: &Workspace,
     conn: &ConnectionConfig,
+    ca: Option<&CaPem>,
     store: &dyn SecretStore,
     lookup: &dyn Fn(&str) -> Option<String>,
     targets: &dyn EnvTargets,
@@ -389,18 +412,20 @@ pub fn ai_secret_for(
     if matches!(conn.secret_source(), SecretSource::None) {
         return Ok(None);
     }
-    let (Some(key), Some(target)) = (SecretKey::ai_password_for(ws, conn), EnvTarget::ai(conn))
-    else {
+    let (Some(key), Some(target)) = (
+        SecretKey::ai_password_for(ws, conn),
+        EnvTarget::ai(conn, ca)?,
+    ) else {
         return Ok(None);
     };
-    match store.get(&key) {
-        Ok(Some(secret)) => return Ok(Some(secret)),
+    match store.get(&bind_ca(&key, ca)?) {
+        Ok(Some(secret)) => return Ok(Some(secret.released_for(ca))),
         Ok(None) | Err(SecretError::Unavailable { .. }) => {}
         Err(e) => return Err(e),
     }
     let variable = ai_password_env_var(conn.secret_owner());
     admit_env_value(targets, &variable, conn, &target, lookup(&variable))?
-        .map(Some)
+        .map(|s| Some(s.released_for(ca)))
         .ok_or(SecretError::Missing { variable })
 }
 
@@ -412,11 +437,14 @@ pub struct AiSecrets {
     pub main: Option<Secret>,
     /// The AI identity, carrying the AI login's password when `ai.user` needs one.
     pub login: AiLogin,
+    /// The `tls_ca` bytes both secrets were released under, for the connect that sends them.
+    pub ca: Option<CaPem>,
 }
 
 /// With `ai.user` outside SQL Server: that login's password ([`ai_secret_for`], failing closed)
 /// and `main: None`, the main secret never read. Without, and on SQL Server, whose main login
-/// impersonates `ai.user`: [`resolve_secret`]'s main secret and a login with no secret.
+/// impersonates `ai.user`: [`resolve_secret`]'s main secret and a login with no secret. The
+/// `tls_ca` file is read first, once, so an unreadable one fails before any store or env access.
 pub fn ai_session_secrets(
     ws: &Workspace,
     conn: &ConnectionConfig,
@@ -424,18 +452,63 @@ pub fn ai_session_secrets(
     lookup: &dyn Fn(&str) -> Option<String>,
     targets: &dyn EnvTargets,
 ) -> Result<AiSecrets, SecretError> {
+    let ca = read_ca(conn)?;
     // SQL Server's AI session logs in as the main login and then impersonates `ai.user`.
     if conn.ai().and_then(|ai| ai.user()).is_some() && conn.engine() != Engine::Mssql {
-        let ai = ai_secret_for(ws, conn, store, lookup, targets)?;
+        let ai = ai_secret_for(ws, conn, ca.as_ref(), store, lookup, targets)?;
         return Ok(AiSecrets {
             main: None,
             login: AiLogin::new(ai),
+            ca,
         });
     }
     Ok(AiSecrets {
-        main: resolve_secret(ws, conn, store, lookup, targets)?,
+        main: resolve_secret(ws, conn, ca.as_ref(), store, lookup, targets)?,
         login: AiLogin::new(None),
+        ca,
     })
+}
+
+/// A connection's password and the `tls_ca` bytes it was released under, read once.
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub struct Released {
+    /// The password, as [`resolve_secret`] finds it.
+    pub secret: Option<Secret>,
+    /// The CA bytes the password is bound to; the connect that sends it must carry these.
+    pub ca: Option<CaPem>,
+}
+
+/// Reads `conn`'s `tls_ca` once, then [`resolve_secret`] with those bytes, so a shell takes
+/// the password and the CA it is bound to from one call. An unreadable CA fails first.
+pub fn release_secret(
+    ws: &Workspace,
+    conn: &ConnectionConfig,
+    store: &dyn SecretStore,
+    env: &dyn Fn(&str) -> Option<String>,
+    targets: &dyn EnvTargets,
+) -> Result<Released, SecretError> {
+    let ca = read_ca(conn)?;
+    let secret = resolve_secret(ws, conn, ca.as_ref(), store, env, targets)?;
+    Ok(Released { secret, ca })
+}
+
+/// [`Workspace::secret_target`] bound to the CA its `tls_ca` path holds now; `Ok(None)` exactly
+/// where that is `None`. For store sites that do not connect (set, delete, rename, import).
+pub fn bound_secret_target(ws: &Workspace, name: &str) -> Result<Option<SecretKey>, SecretError> {
+    ws.secret_target(name)
+        .map(|key| bind_key_from_disk(&key))
+        .transpose()
+}
+
+/// As [`bound_secret_target`], for the AI login's password.
+pub fn bound_ai_password_target(
+    ws: &Workspace,
+    name: &str,
+) -> Result<Option<SecretKey>, SecretError> {
+    ws.ai_password_target(name)
+        .map(|key| bind_key_from_disk(&key))
+        .transpose()
 }
 
 /// Moves the stored secret; `Ok(false)` when `from` holds none. Deletes `from` only after
@@ -463,10 +536,12 @@ pub fn move_secret(
 /// SQLite and `secret = "none"` connections resolve to `None` without touching the store. Only
 /// an absent or `Unavailable` keychain falls through to the environment; a failing one is an error.
 /// A value from the environment goes only to a target `targets` has seen it sent to, or is
-/// recorded there on its first use.
+/// recorded there on its first use. With a `tls_ca`, both sources are keyed by `ca` (read from
+/// it, else `CaUnbound`), and the secret released carries its digest.
 pub fn resolve_secret(
     ws: &Workspace,
     conn: &ConnectionConfig,
+    ca: Option<&CaPem>,
     store: &dyn SecretStore,
     env: &dyn Fn(&str) -> Option<String>,
     targets: &dyn EnvTargets,
@@ -485,22 +560,27 @@ pub fn resolve_secret(
             })
         }
         SecretSource::Env(variable) => {
-            let target = EnvTarget::database(conn);
+            let target = EnvTarget::database(conn, ca)?;
             admit_env_value(targets, variable, conn, &target, env(variable))?
-                .map(Some)
+                .map(|s| Some(s.released_for(ca)))
                 .ok_or_else(|| SecretError::Missing {
                     variable: variable.clone(),
                 })
         }
         SecretSource::Keychain => {
-            match store.get(&SecretKey::for_connection(ws, conn)) {
-                Ok(Some(secret)) => return Ok(Some(secret)),
+            // Both are bound before the store is asked, so a missing CA never reaches it.
+            let key = bind_ca(&SecretKey::for_connection(ws, conn), ca)?;
+            let target = EnvTarget::database(conn, ca)?;
+            match store.get(&key) {
+                Ok(Some(secret)) => return Ok(Some(secret.released_for(ca))),
                 Ok(None) | Err(SecretError::Unavailable { .. }) => {}
                 Err(e) => return Err(e),
             }
             let variable = secret_env_var(conn.secret_owner());
-            let target = EnvTarget::database(conn);
-            admit_env_value(targets, &variable, conn, &target, env(&variable))
+            Ok(
+                admit_env_value(targets, &variable, conn, &target, env(&variable))?
+                    .map(|s| s.released_for(ca)),
+            )
         }
     }
 }

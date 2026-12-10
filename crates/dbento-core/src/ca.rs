@@ -3,6 +3,7 @@
 
 use crate::secrets::{SecretError, SecretKey};
 use crate::workspace::ConnectionConfig;
+use dbento_workspace::CaBinding;
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::io::Read;
@@ -55,11 +56,15 @@ impl fmt::Debug for CaPem {
 /// Reads `conn`'s `tls_ca` file once; `None` when it names none. A missing file, anything but a
 /// regular file, or one over 1 MiB is `TlsCaUnreadable`.
 pub fn read_ca(conn: &ConnectionConfig) -> Result<Option<CaPem>, SecretError> {
-    let Some(path) = conn.tls_ca() else {
-        return Ok(None);
-    };
+    conn.tls_ca()
+        .map(|path| read_ca_file(conn.name(), path))
+        .transpose()
+}
+
+// The one capped reader behind every CA read, naming `connection` in its errors.
+fn read_ca_file(connection: &str, path: &Path) -> Result<CaPem, SecretError> {
     let unreadable = |reason: String| SecretError::TlsCaUnreadable {
-        connection: conn.name().to_owned(),
+        connection: connection.to_owned(),
         path: path.to_path_buf(),
         reason,
     };
@@ -72,11 +77,11 @@ pub fn read_ca(conn: &ConnectionConfig) -> Result<Option<CaPem>, SecretError> {
         return Err(unreadable("the file is larger than 1 MiB".to_owned()));
     }
     let digest = Sha256::digest(&bytes).into();
-    Ok(Some(CaPem {
+    Ok(CaPem {
         path: path.to_path_buf(),
         bytes: bytes.into(),
         digest,
-    }))
+    })
 }
 
 // Open first and check the opened handle, so a FIFO cannot block the open and a path swapped
@@ -105,5 +110,19 @@ pub fn bind_ca(key: &SecretKey, ca: Option<&CaPem>) -> Result<SecretKey, SecretE
             key.bound_id()?;
             Ok(key.clone())
         }
+    }
+}
+
+/// `key` bound to the bytes its own `tls_ca` path holds now, read through the same capped reader
+/// as `read_ca`; a key without a CA, or one already bound, comes back unchanged. For store sites
+/// that do not connect: if the file changes before a later connect, that connect's read binds
+/// another digest, so its lookup misses this entry and the password never goes to the new CA.
+pub fn bind_key_from_disk(key: &SecretKey) -> Result<SecretKey, SecretError> {
+    match key.ca() {
+        CaBinding::Unbound(path) => {
+            let ca = read_ca_file(key.connection(), path)?;
+            Ok(key.bind_digest(ca.path(), ca.digest())?)
+        }
+        CaBinding::NoCa | CaBinding::Bound(_) => Ok(key.clone()),
     }
 }

@@ -43,6 +43,7 @@ fn resolved(
     resolve_secret(
         w,
         w.declared(name).unwrap(),
+        None,
         store,
         env,
         &MemoryEnvTargets::new(),

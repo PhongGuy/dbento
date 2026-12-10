@@ -4,13 +4,14 @@
 //! before: the first use records the target, any other is refused until pinned.
 //! The record keeps variable names and target digests, never values or host names.
 
+use crate::ca::{CaPem, bind_ca, read_ca};
 use crate::paths::StatePaths;
 use crate::secrets::{
-    HintAudience, Secret, SecretError, ai_password_env_var, database_env_var,
+    HintAudience, Secret, SecretError, SecretKey, ai_password_env_var, database_env_var,
     jump_password_env_var, proxy_password_env_var, ssh_password_env_var,
 };
 use crate::ssh::{ResolvedSsh, SshHop, replace_file};
-use crate::workspace::{ConnectionConfig, SecretSource};
+use crate::workspace::{ConnectionConfig, Engine, SecretPin, SecretSource, TlsMode};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -55,8 +56,10 @@ pub struct EnvTarget {
 }
 
 impl EnvTarget {
-    /// The database server `conn`'s password goes to, named with the route it travels.
-    pub fn database(conn: &ConnectionConfig) -> EnvTarget {
+    /// The database server `conn`'s password goes to, named with the route it travels and the
+    /// TLS it is sent under. With a `tls_ca`, tagged by the digest of `ca`, read from that path;
+    /// without it, or for another path, `CaUnbound`.
+    pub fn database(conn: &ConnectionConfig, ca: Option<&CaPem>) -> Result<EnvTarget, SecretError> {
         let mut readable = format!("{} {}", conn.engine_label(), conn.display_target());
         if let Some(ssh) = conn.ssh() {
             readable.push_str(&format!(" via {}", ssh.host()));
@@ -71,26 +74,33 @@ impl EnvTarget {
                 proxy.port
             ));
         }
-        EnvTarget {
-            tagged: format!("db:{}", conn.secret_pin().as_str()),
+        readable.push_str(&tls_suffix(conn, ca));
+        Ok(EnvTarget {
+            tagged: bound_tag(conn, &conn.secret_pin(), ca)?,
             readable: shown(&readable),
-        }
+        })
     }
 
     /// The database server the AI login's password goes to; `None` without `ai.user`. Tagged
     /// like the database with the AI login's pin, so a changed `ai.user` is another target.
-    pub fn ai(conn: &ConnectionConfig) -> Option<EnvTarget> {
-        let pin = conn.ai_secret_pin()?;
-        let user = conn.ai()?.user()?;
+    pub fn ai(
+        conn: &ConnectionConfig,
+        ca: Option<&CaPem>,
+    ) -> Result<Option<EnvTarget>, SecretError> {
+        let (Some(pin), Some(user)) = (conn.ai_secret_pin(), conn.ai().and_then(|ai| ai.user()))
+        else {
+            return Ok(None);
+        };
         let readable = format!(
-            "{} {} as AI login {user}",
+            "{} {} as AI login {user}{}",
             conn.engine_label(),
-            conn.display_target()
+            conn.display_target(),
+            tls_suffix(conn, ca)
         );
-        Some(EnvTarget {
-            tagged: format!("db:{}", pin.as_str()),
+        Ok(Some(EnvTarget {
+            tagged: bound_tag(conn, &pin, ca)?,
             readable: shown(&readable),
-        })
+        }))
     }
 
     /// The SSH server an SSH password logs in to.
@@ -129,6 +139,45 @@ impl EnvTarget {
     /// The target as messages name it.
     pub fn readable(&self) -> &str {
         &self.readable
+    }
+}
+
+/// `db:<pin>`, with `|ca:<hex>` when the pin names a CA: the identity a bound key's entry has.
+fn bound_tag(
+    conn: &ConnectionConfig,
+    pin: &SecretPin,
+    ca: Option<&CaPem>,
+) -> Result<String, SecretError> {
+    // The key's own binding folds the digest in, so the tag and the keychain agree on it.
+    let key = bind_ca(&SecretKey::password("", conn.name(), pin), ca)?;
+    let id = key.bound_id()?;
+    Ok(format!("db:{}", id.pin().unwrap_or_default()))
+}
+
+/// ` [tls verify]`, ` [tls off]` or ` [tls verify, ca <fingerprint>]` for an engine whose pin
+/// names its TLS; libSQL always verifies, so it shows only its CA. Empty for other engines.
+fn tls_suffix(conn: &ConnectionConfig, ca: Option<&CaPem>) -> String {
+    let mut parts = Vec::new();
+    match conn.engine() {
+        Engine::Postgres | Engine::Mysql | Engine::Mssql | Engine::Redis | Engine::Surrealdb => {
+            match conn.tls() {
+                Some(TlsMode::Verify) => parts.push("tls verify".to_owned()),
+                Some(TlsMode::Off) => parts.push("tls off".to_owned()),
+                None => {}
+            }
+        }
+        Engine::Libsql => {}
+        Engine::Sqlite | Engine::Duckdb | Engine::Mongodb | Engine::Dynamodb | Engine::S3 => {
+            return String::new();
+        }
+    }
+    if let Some(ca) = ca.filter(|_| conn.secret_pin().tls_ca().is_some()) {
+        parts.push(format!("ca {}", ca.fingerprint()));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", parts.join(", "))
     }
 }
 
@@ -357,6 +406,8 @@ pub struct EnvUse {
 /// The pinned variables `conn` would read that `env` sets: database, AI login, SSH, each jump
 /// host's `DBENTO_SSH_JUMP_PASSWORD_*` outermost first, then proxy. The SSH and jump host
 /// passwords count only when `resolved` is given; hops sharing an alias each keep their own entry.
+/// The `tls_ca` file is read here; when it cannot be read, a password bound to it is left out,
+/// since the resolvers refuse before reading its variable.
 pub fn pinned_env_uses(
     conn: &ConnectionConfig,
     resolved: Option<&ResolvedSsh>,
@@ -371,9 +422,12 @@ pub fn pinned_env_uses(
         .flat_map(|r| &r.jumps)
         .map(|hop| (jump_password_env_var(&hop.alias), EnvTarget::jump(hop)));
     let proxy = EnvTarget::proxy(conn).map(|t| (proxy_password_env_var(owner), t));
-    let database = database_env_var(conn).map(|v| (v, EnvTarget::database(conn)));
+    let ca = read_ca(conn).ok().flatten();
+    let database = database_env_var(conn).zip(EnvTarget::database(conn, ca.as_ref()).ok());
     // `secret = "none"` leaves the AI login without a password too, so nothing is read.
-    let ai = EnvTarget::ai(conn)
+    let ai = EnvTarget::ai(conn, ca.as_ref())
+        .ok()
+        .flatten()
         .filter(|_| !matches!(conn.secret_source(), SecretSource::None))
         .map(|t| (ai_password_env_var(owner), t));
     [database, ai, ssh]
