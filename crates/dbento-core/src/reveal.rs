@@ -59,19 +59,23 @@ pub fn is_hidden_sql_char(c: char) -> bool {
 }
 
 /// `sql` safe to show: each hidden character (see [`is_hidden_sql_char`]) as `\u{hex}`, except a
-/// CR that ends a CRLF line break. A run of backslashes directly before `u{` is doubled, so a
-/// literal `\u{202e}` typed in the SQL never looks like an escape.
+/// CR that ends a CRLF line break. A run of backslashes directly before `u{` or before a
+/// character shown as an escape is doubled, so no two different SQL texts ever show alike.
 pub fn display_sql(sql: &str) -> String {
     let mut shown = String::with_capacity(sql.len());
     let mut rest = sql;
     while let Some(c) = rest.chars().next() {
         if c == '\\' {
-            // Take the whole backslash run at once: only a run that leads into `u{` could be
-            // mistaken for an escape, so only that run is doubled.
+            // Take the whole backslash run at once: only a run that leads into `u{` or into an
+            // escape could be misread, so only that run is doubled.
             let tail = rest.trim_start_matches('\\');
             let run = &rest[..rest.len() - tail.len()];
             shown.push_str(run);
-            if tail.starts_with("u{") {
+            let escape_next = tail
+                .chars()
+                .next()
+                .is_some_and(|n| is_escaped(n, &tail[n.len_utf8()..]));
+            if tail.starts_with("u{") || escape_next {
                 shown.push_str(run);
             }
             rest = tail;
@@ -207,6 +211,7 @@ mod tests {
             '\u{034F}',
             '\u{3164}',
             '\u{115F}',
+            '\u{1160}',
             '\u{FFA0}',
             '\u{2800}',
         ] {
@@ -263,6 +268,25 @@ mod tests {
             display_sql(r"a\u"),
             r"a\u",
             "a backslash-u without a brace stays"
+        );
+    }
+
+    #[test]
+    fn a_backslash_before_a_hidden_character_differs_from_a_typed_escape() {
+        let before_hidden = display_sql("\\\u{202E}");
+        assert_eq!(
+            before_hidden, "\\\\\\u{202e}",
+            "the backslash run is doubled before the escape"
+        );
+        assert_ne!(
+            before_hidden,
+            display_sql(r"\u{202e}"),
+            "a real hidden character never shows like a typed escape"
+        );
+        assert_eq!(
+            display_sql("\\\r\n"),
+            "\\\r\n",
+            "a CR that starts a line break does not double the run"
         );
     }
 
