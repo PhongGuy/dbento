@@ -1,10 +1,12 @@
 //! The value panel: its dock slot, toggles, following the cursor, views and image lifetime.
 use crate::support;
-use crate::support::{Opened, click_id, opened, present};
+use crate::support::{Opened, click_id, opened, palette_pick, palette_rows, present, wait_real};
 use dbento_app::app::{AppPaths, SavedState, start};
 use dbento_app::launch::Target;
+use dbento_app::palette::Mode;
 use dbento_app::persist::{load_json, save_json};
-use gpui_kit::TestAppContext;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AppContext as _, TestAppContext};
 
 const T: &str = "CREATE TABLE b(id INTEGER PRIMARY KEY, note TEXT); INSERT INTO b VALUES (1, 'n');";
 
@@ -111,4 +113,48 @@ fn a_saved_inspector_wins_over_a_saved_value_panel(cx: &mut TestAppContext) {
 fn an_older_state_file_opens_with_the_panel_closed() {
     let s: SavedState = serde_json::from_str(r#"{"inspector_open": true}"#).unwrap();
     assert!(s.inspector_open && !s.value_panel_open);
+}
+
+#[gpui_kit::test]
+fn ctrl_shift_j_toggles_the_value_panel(cx: &mut TestAppContext) {
+    let o = opened(cx, T, "", 0);
+    cx.update_window(o.win, |_, w, cx| w.press("ctrl-shift-j", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(o.shell.read_with(cx, |s, _| s.value_panel_open()));
+    cx.update_window(o.win, |_, w, cx| w.press("ctrl-shift-j", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(!o.shell.read_with(cx, |s, _| s.value_panel_open()));
+}
+
+#[gpui_kit::test]
+fn the_palette_toggles_the_value_panel(cx: &mut TestAppContext) {
+    let o = opened(cx, T, "", 0);
+    let shell = o.shell.clone();
+    cx.update_window(o.win, |_, w, cx| {
+        shell.update(cx, |s, cx| s.open_palette(Mode::Commands, w, cx))
+    })
+    .unwrap();
+    cx.update_window(o.win, |_, w, cx| w.input("value panel", cx))
+        .unwrap();
+    wait_real(cx, "the command row", |cx| {
+        palette_rows(cx, o.win)
+            .iter()
+            .any(|r| r == "Toggle value panel")
+    });
+    palette_pick(cx, o.win, "Toggle value panel");
+    assert!(o.shell.read_with(cx, |s, _| s.value_panel_open()));
+}
+
+#[gpui_kit::test]
+fn the_inspector_header_opens_the_value_panel(cx: &mut TestAppContext) {
+    let o = opened(cx, T, "", 0);
+    o.shell.update(cx, |s, cx| s.toggle_inspector(cx));
+    assert!(present(cx, o.win, "inspector-value-panel"));
+    click_id(cx, o.win, "inspector-value-panel");
+    assert!(
+        o.shell
+            .read_with(cx, |s, _| s.value_panel_open() && !s.inspector_open())
+    );
 }

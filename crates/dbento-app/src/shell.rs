@@ -75,7 +75,7 @@ use crate::keymap::{
     GoToTab5, GoToTab6, GoToTab7, GoToTab8, MoveTabLeft, MoveTabRight, NavBack, NavForward,
     NewConnection, NewTab, OpenCommands, OpenPalette, OpenQuery, OpenSettings, OpenWorkspace,
     RecentTabBack, RecentTabForward, ReloadWorkspace, SaveQuery, ToggleHistory, ToggleRowInspector,
-    chip_keys, keys_for,
+    ToggleValuePanel, chip_keys, keys_for,
 };
 use crate::launch::Target;
 use crate::link::{ConnectFailure, LinkState, pin_retarget, secret_failure};
@@ -2526,6 +2526,7 @@ impl Shell {
             C::CloseWorkspace => self.close_workspace(window, cx),
             C::ToggleHistory => self.toggle_history(cx),
             C::ToggleRowInspector => self.toggle_inspector(cx),
+            C::ToggleValuePanel => self.toggle_value_panel(cx),
             C::CycleAppearance => self.cycle_appearance(cx),
             C::OpenSettings => self.open_settings(window, cx),
             C::JoinTeamWorkspace => self.open_team_dialog(TeamDialogMode::Join, window, cx),
@@ -7890,6 +7891,7 @@ impl Render for Shell {
             )
             .on_action(cx.listener(|this, _: &ToggleHistory, _, cx| this.toggle_history(cx)))
             .on_action(cx.listener(|this, _: &ToggleRowInspector, _, cx| this.toggle_inspector(cx)))
+            .on_action(cx.listener(|this, _: &ToggleValuePanel, _, cx| this.toggle_value_panel(cx)))
             .on_action(cx.listener(|this, _: &NavBack, window, cx| {
                 this.nav_back(window, cx);
             }))

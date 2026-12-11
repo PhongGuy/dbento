@@ -238,6 +238,8 @@ pub enum PaletteCommand {
     ToggleHistory,
     /// Shows or hides the row inspector.
     ToggleRowInspector,
+    /// Shows or hides the value panel.
+    ToggleValuePanel,
     /// Moves to the next appearance: System, Dark, Light.
     CycleAppearance,
     /// Opens the Settings dialog.
@@ -250,7 +252,7 @@ pub enum PaletteCommand {
 
 impl PaletteCommand {
     /// Every command, in the order the Commands group lists them.
-    pub const ALL: [PaletteCommand; 22] = [
+    pub const ALL: [PaletteCommand; 23] = [
         Self::NewTab,
         Self::CloseTab,
         Self::SaveQuery,
@@ -269,6 +271,7 @@ impl PaletteCommand {
         Self::TeamSignOut,
         Self::ToggleHistory,
         Self::ToggleRowInspector,
+        Self::ToggleValuePanel,
         Self::CycleAppearance,
         Self::OpenSettings,
         Self::CheckForUpdates,
@@ -296,6 +299,7 @@ impl PaletteCommand {
             Self::TeamSignOut => "Sign out of team server",
             Self::ToggleHistory => "Toggle history",
             Self::ToggleRowInspector => "Toggle row inspector",
+            Self::ToggleValuePanel => "Toggle value panel",
             Self::CycleAppearance => "Toggle appearance",
             Self::OpenSettings => "Open settings",
             Self::CheckForUpdates => "Check for updates",
@@ -322,6 +326,7 @@ impl PaletteCommand {
             Self::CloseWorkspace => Box::new(keymap::CloseWorkspace),
             Self::ToggleHistory => Box::new(keymap::ToggleHistory),
             Self::ToggleRowInspector => Box::new(keymap::ToggleRowInspector),
+            Self::ToggleValuePanel => Box::new(keymap::ToggleValuePanel),
             Self::CycleAppearance => Box::new(CycleAppearance),
             Self::OpenSettings => Box::new(keymap::OpenSettings),
             Self::CheckForUpdates => Box::new(keymap::CheckForUpdates),
