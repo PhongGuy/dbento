@@ -287,6 +287,7 @@ mod update_banner;
 mod update_quit;
 mod updates;
 mod user_keymap;
+mod value_panel;
 mod value_view;
 mod version;
 mod widths;
