@@ -156,4 +156,45 @@ mod tests {
             "statement 1: consumed 1.5 capacity units\n"
         );
     }
+
+    #[test]
+    fn the_core_reader_reads_back_what_push_field_writes() {
+        use super::push_field;
+        use dbento_core::EditValue;
+        use dbento_core::data_import::{CsvOptions, FileFormat, preview_file};
+        // Every value of up to three pieces over the characters CSV treats specially.
+        let pieces = ["a", " ", ",", "\"", "\r", "\n", "\r\n", "é"];
+        let (mut values, mut frontier) = (vec![String::new()], vec![String::new()]);
+        for _ in 0..3 {
+            frontier = frontier
+                .iter()
+                .flat_map(|v| pieces.iter().map(move |p| format!("{v}{p}")))
+                .collect();
+            values.extend(frontier.iter().cloned());
+        }
+        let mut text = String::from("value,null,again\n");
+        // A NULL cell is nothing between its delimiters, as CsvSink::batch writes it.
+        for v in &values {
+            push_field(&mut text, v);
+            text.push_str(",,");
+            push_field(&mut text, v);
+            text.push('\n');
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("round.csv");
+        std::fs::write(&path, &text).unwrap();
+        let p = preview_file(&path, &FileFormat::Csv(CsvOptions::default()), usize::MAX).unwrap();
+        assert_eq!(p.columns, ["value", "null", "again"]);
+        let want: Vec<Vec<EditValue>> = values
+            .iter()
+            .map(|v| {
+                vec![
+                    EditValue::Text(v.clone()),
+                    EditValue::Null,
+                    EditValue::Text(v.clone()),
+                ]
+            })
+            .collect();
+        assert_eq!(p.rows, want);
+    }
 }

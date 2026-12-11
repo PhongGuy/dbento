@@ -1,0 +1,145 @@
+//! Importing rows from a file into a table.
+//!
+//! The reader keeps each field's quotedness, so an empty quoted field stays text while an empty
+//! unquoted one can mean NULL.
+
+use std::fs::File;
+use std::path::Path;
+
+use crate::EditValue;
+
+pub(crate) mod csv;
+
+#[cfg(test)]
+mod tests;
+
+/// How a CSV file is split into records and fields.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CsvOptions {
+    /// The first record names the columns.
+    pub header: bool,
+    /// The ASCII byte between fields.
+    pub delimiter: u8,
+    /// The ASCII byte that quotes a field.
+    pub quote: u8,
+    /// Which unquoted fields read as NULL.
+    pub null: NullMarker,
+}
+
+impl Default for CsvOptions {
+    fn default() -> Self {
+        Self {
+            header: true,
+            delimiter: b',',
+            quote: b'"',
+            null: NullMarker::EmptyUnquoted,
+        }
+    }
+}
+
+/// Which fields read as SQL NULL. A quoted field is always text.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NullMarker {
+    /// An empty unquoted field is NULL.
+    EmptyUnquoted,
+    /// An unquoted field equal to this text is NULL.
+    Text(String),
+    /// No field is NULL.
+    Never,
+}
+
+/// The format of an import file.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileFormat {
+    /// Comma (or other delimiter) separated values.
+    Csv(CsvOptions),
+}
+
+/// The first records of a file, as the import would read them.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Preview {
+    /// The header's names, or `column1..N` without a header.
+    pub columns: Vec<String>,
+    /// The data records read, each field as NULL or text.
+    pub rows: Vec<Vec<EditValue>>,
+    /// More data records follow the ones in `rows`.
+    pub more: bool,
+}
+
+/// Why a file could not be read as records.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ReadError {
+    /// Opening or reading the file failed.
+    #[error("the file could not be read: {0}")]
+    Io(String),
+    /// A field holds bytes that are not UTF-8.
+    #[error("the file is not valid UTF-8 at byte {offset}")]
+    InvalidUtf8 {
+        /// The file offset of the first invalid byte.
+        offset: u64,
+    },
+    /// A record's width differs from the first record's.
+    #[error("record has {found} fields, expected {expected}")]
+    FieldCount {
+        /// The first record's field count.
+        expected: usize,
+        /// This record's field count.
+        found: usize,
+    },
+    /// The file ends inside a quoted field.
+    #[error("a quoted field is not closed before the end of the file")]
+    UnclosedQuote,
+    /// A record's field bytes pass the size limit.
+    #[error("a record is larger than {limit} bytes")]
+    RecordTooLarge {
+        /// The limit in bytes.
+        limit: usize,
+    },
+    /// The delimiter or quote cannot be used.
+    #[error("invalid CSV options: {0}")]
+    InvalidOptions(&'static str),
+}
+
+/// The first `limit` data records; `columns` is the header, else column1..N.
+pub fn preview_file(path: &Path, format: &FileFormat, limit: usize) -> Result<Preview, ReadError> {
+    let FileFormat::Csv(options) = format;
+    let file = File::open(path).map_err(|e| ReadError::Io(e.to_string()))?;
+    let mut records = csv::CsvRecords::new(file, options)?;
+    let mut columns = Vec::new();
+    if options.header
+        && let Some(header) = records.next_record()
+    {
+        columns = header?.fields.into_iter().map(|f| f.text).collect();
+    }
+    // One record past the limit tells whether more follow.
+    let mut rows = Vec::new();
+    let mut more = false;
+    while let Some(record) = records.next_record() {
+        let record = record?;
+        if !options.header && columns.is_empty() {
+            columns = (1..=record.fields.len())
+                .map(|i| format!("column{i}"))
+                .collect();
+        }
+        if rows.len() >= limit {
+            more = true;
+            break;
+        }
+        let row = record
+            .fields
+            .into_iter()
+            .map(|f| csv::field_value(f, &options.null).map_or(EditValue::Null, EditValue::Text))
+            .collect();
+        rows.push(row);
+    }
+    Ok(Preview {
+        columns,
+        rows,
+        more,
+    })
+}
