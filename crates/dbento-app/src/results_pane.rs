@@ -34,7 +34,9 @@ use crate::confirm::{self, ChoiceStyle};
 use crate::copy::{
     CopyCells, CopyFormat, copy_as, insert_maps_nothing, insert_target, insert_unwritable,
 };
-use crate::export::{Rest, chosen_path, export_format, export_notice, export_text, write_export};
+use crate::export::{
+    Done, Rest, chosen_path, export_format, export_notice, export_text, write_export,
+};
 use crate::grid::{ColumnView, ResultsDelegate, data_col, loaded_selection};
 use crate::grid_menu::{
     GridTarget, MenuEntry, MenuSection, filter_clause, filter_label, insert_table, menu_sections,
@@ -1448,7 +1450,15 @@ impl ResultsPane {
             );
             let notice = match written {
                 Ok((rows, rest)) => ui::Notice {
-                    text: export_notice(rows, &file, rest),
+                    text: export_notice(
+                        &Done {
+                            rows,
+                            rest,
+                            sheet_full: false,
+                            cells_cut: 0,
+                        },
+                        &file,
+                    ),
                     kind: match rest {
                         Rest::None => ui::NoticeKind::Success,
                         Rest::Fetchable | Rest::Withheld => ui::NoticeKind::Warning,

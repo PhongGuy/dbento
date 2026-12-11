@@ -4,9 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #![warn(clippy::wildcard_enum_match_arm)]
 mod support;
-use dbento_app::export::{
-    ExportFormat, Rest, chosen_path, export_format, export_notice, export_text, write_export,
-};
+use dbento_app::export::{ExportFormat, chosen_path, export_format, export_text, write_export};
 use dbento_app::results::ResultStore;
 use gpui_kit::AppContext as _;
 use gpui_kit::TestAppContext;
@@ -76,23 +74,6 @@ fn a_tsv_export_matches_the_tsv_copy() {
     assert_eq!(
         export_format(Path::new("/tmp/orders.csv")),
         ExportFormat::Csv
-    );
-}
-
-#[test]
-fn the_notice_says_when_only_the_loaded_rows_were_exported() {
-    assert_eq!(
-        export_notice(2, "rows.json", Rest::None),
-        "Exported 2 rows to rows.json"
-    );
-    assert_eq!(
-        export_notice(1_230, "orders.tsv", Rest::Fetchable),
-        "Exported the 1,230 loaded rows to orders.tsv; the result has more. \
-         Fetch all first to export everything."
-    );
-    assert_eq!(
-        export_notice(1, "orders.tsv", Rest::Withheld),
-        "Exported the 1 loaded row to orders.tsv; the result has more."
     );
 }
 

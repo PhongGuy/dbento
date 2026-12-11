@@ -102,6 +102,7 @@ mod explorer_look;
 mod explorer_menu;
 mod explorer_menu_connections;
 mod explorer_quiet;
+mod export_rows;
 mod fence_model;
 mod fence_tab;
 mod fetch_next;
