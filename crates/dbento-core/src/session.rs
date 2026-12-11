@@ -1297,6 +1297,12 @@ pub struct Session {
     ai_session: bool,
 }
 
+/// A driver with manual transaction control, borrowed from its session.
+enum TxnDriver<'d> {
+    Postgres(&'d mut PgDriver),
+    Sqlite(&'d mut SqliteDriver),
+}
+
 /// The verdict for an engine without a hidden-column check: it fails closed.
 fn unchecked_engine(engine: Engine) -> Result<(), AiAccessError> {
     Err(AiAccessError::CheckFailed {
@@ -2314,8 +2320,11 @@ impl Session {
     /// Exact once the session owes nothing: a truncated read's own report arrives when the
     /// session settles. `Unknown` on an engine without manual transactions.
     pub fn transaction_state(&mut self) -> TxnState {
-        self.txn_driver()
-            .map_or(TxnState::Unknown, |d| d.transaction_state())
+        match self.txn_driver() {
+            Some(TxnDriver::Postgres(d)) => d.transaction_state(),
+            Some(TxnDriver::Sqlite(d)) => d.transaction_state(),
+            None => TxnState::Unknown,
+        }
     }
 
     /// Opens a transaction block. Refused on an engine without manual transactions, then on a
@@ -2326,30 +2335,34 @@ impl Session {
         if read_only {
             return Err(TxnError::ReadOnly);
         }
-        driver.begin().await
+        match driver {
+            TxnDriver::Postgres(d) => d.begin().await,
+            TxnDriver::Sqlite(d) => d.begin().await,
+        }
     }
 
     /// Commits the open transaction block; a failed block is refused without sending anything.
     pub async fn commit(&mut self) -> Result<(), TxnError> {
-        self.txn_driver()
-            .ok_or(TxnError::Unsupported)?
-            .commit()
-            .await
+        match self.txn_driver().ok_or(TxnError::Unsupported)? {
+            TxnDriver::Postgres(d) => d.commit().await,
+            TxnDriver::Sqlite(d) => d.commit().await,
+        }
     }
 
     /// Rolls the open transaction block back, failed or not.
     pub async fn rollback(&mut self) -> Result<(), TxnError> {
-        self.txn_driver()
-            .ok_or(TxnError::Unsupported)?
-            .rollback()
-            .await
+        match self.txn_driver().ok_or(TxnError::Unsupported)? {
+            TxnDriver::Postgres(d) => d.rollback().await,
+            TxnDriver::Sqlite(d) => d.rollback().await,
+        }
     }
 
     /// The driver behind manual transaction control; `None` for an engine without it.
-    fn txn_driver(&mut self) -> Option<&mut PgDriver> {
+    fn txn_driver(&mut self) -> Option<TxnDriver<'_>> {
         match &mut self.inner {
-            SessionInner::Postgres(d) => Some(d),
-            SessionInner::Sqlite(_) | SessionInner::Mysql(_) | SessionInner::Mssql(_) => None,
+            SessionInner::Postgres(d) => Some(TxnDriver::Postgres(d)),
+            SessionInner::Sqlite(d) => Some(TxnDriver::Sqlite(d)),
+            SessionInner::Mysql(_) | SessionInner::Mssql(_) => None,
             #[cfg(feature = "duckdb")]
             SessionInner::Duckdb(_) => None,
             #[cfg(feature = "surrealdb")]
@@ -2409,9 +2422,8 @@ impl Script<'_> {
     pub fn transaction_state(&self) -> TxnState {
         match &self.inner {
             ScriptInner::Postgres(s) => s.transaction_state(),
-            ScriptInner::Sqlite(_) | ScriptInner::Mysql(_) | ScriptInner::Mssql(_) => {
-                TxnState::Unknown
-            }
+            ScriptInner::Sqlite(s) => s.transaction_state(),
+            ScriptInner::Mysql(_) | ScriptInner::Mssql(_) => TxnState::Unknown,
             #[cfg(feature = "duckdb")]
             ScriptInner::Duckdb(_) => TxnState::Unknown,
             #[cfg(feature = "surrealdb")]

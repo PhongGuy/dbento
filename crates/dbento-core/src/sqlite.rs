@@ -6,7 +6,7 @@
 
 use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,7 @@ use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
     Limits, OnTruncate, Outcome, Prepared, StreamItem, TruncatedBy,
 };
+use crate::txn::{TxnError, TxnState};
 use crate::value::{BatchBuilder, CellRef, ColumnInfo, ColumnSource, ResultBatch};
 use crate::workspace::{Engine, HiddenColumn};
 use crate::{ParamName, ParamValue, ParamValues};
@@ -137,12 +138,25 @@ fn take_unreported(unreported: &Unreported) -> Option<ExecuteError> {
         .take()
 }
 
+/// The connection's transaction state as the worker last published it: `b'I'` in autocommit,
+/// `b'T'` inside a transaction, `0` once the connection is closed. Read with
+/// `TxnState::from_ready_status`.
+type TxnStatus = Arc<AtomicU8>;
+
+/// Publishes `conn`'s transaction state; called before anything that tells a caller a
+/// statement or job has ended, so the caller never reads the state from before it.
+fn publish(status: &TxnStatus, conn: &Connection) {
+    let byte = if conn.is_autocommit() { b'I' } else { b'T' };
+    status.store(byte, Ordering::Release);
+}
+
 /// The async handle to a worker thread that owns one SQLite connection.
 pub(crate) struct SqliteDriver {
     requests: std_mpsc::Sender<Request>,
     timeout: Option<Duration>,
     cancel: Arc<SqliteCancel>,
     unreported: Unreported,
+    status: TxnStatus,
 }
 
 /// The async handle to one script on the worker.
@@ -152,6 +166,14 @@ pub(crate) struct SqliteScript {
     cancel: Arc<SqliteCancel>,
     /// The prepared statement's generation, which `execute` runs it under.
     generation: u64,
+    status: TxnStatus,
+}
+
+impl SqliteScript {
+    /// The session's transaction state after the last statement that ended.
+    pub(crate) fn transaction_state(&self) -> TxnState {
+        TxnState::from_ready_status(self.status.load(Ordering::Acquire))
+    }
 }
 
 impl SqliteDriver {
@@ -169,6 +191,7 @@ impl SqliteDriver {
             timeout: self.timeout,
             cancel: Arc::clone(&self.cancel),
             generation: 0,
+            status: Arc::clone(&self.status),
         }
     }
 }
@@ -194,6 +217,8 @@ impl Driver for SqliteDriver {
         let hidden = conn.ai().filter(|_| ai).map(|a| a.hidden().to_vec());
         let unreported = Unreported::default();
         let owed = Arc::clone(&unreported);
+        let status = Arc::new(AtomicU8::new(b'I'));
+        let published = Arc::clone(&status);
         let (requests, rx) = std_mpsc::channel();
         let (opened_tx, opened_rx) = oneshot::channel();
         std::thread::Builder::new()
@@ -206,7 +231,7 @@ impl Driver for SqliteDriver {
                             cancelled: AtomicU64::new(0),
                         });
                         if opened_tx.send(Ok(Arc::clone(&cancel))).is_ok() {
-                            worker(conn, read_only, &cancel, &owed, rx);
+                            worker(conn, read_only, &cancel, &owed, &published, rx);
                         }
                     }
                     Err(e) => drop(opened_tx.send(Err(e))),
@@ -223,6 +248,7 @@ impl Driver for SqliteDriver {
             timeout,
             cancel,
             unreported,
+            status,
         })
     }
 
@@ -533,9 +559,14 @@ impl SqliteDriver {
             return Err(ExecuteError::SessionClosed);
         }
         let (reply, answer) = oneshot::channel();
+        let status = Arc::clone(&self.status);
         let job = Box::new(move |conn: Option<&Connection>| {
             let result = match conn {
-                Some(c) => job(c).map_err(map_error),
+                Some(c) => {
+                    let result = job(c).map_err(map_error);
+                    publish(&status, c);
+                    result
+                }
                 None => Err(ExecuteError::SessionClosed),
             };
             let _ = reply.send(result);
@@ -544,6 +575,46 @@ impl SqliteDriver {
             return Err(ExecuteError::SessionClosed);
         }
         answer.await.unwrap_or(Err(ExecuteError::SessionClosed))
+    }
+
+    /// The session's transaction state after the last statement that ended.
+    pub(crate) fn transaction_state(&self) -> TxnState {
+        TxnState::from_ready_status(self.status.load(Ordering::Acquire))
+    }
+
+    /// Opens a deferred transaction with a plain `BEGIN`, once the worker has settled and no
+    /// transaction is open.
+    pub(crate) async fn begin(&mut self) -> Result<(), TxnError> {
+        self.settle_worker().await?;
+        match self.transaction_state() {
+            TxnState::Idle => {}
+            TxnState::Open | TxnState::Failed => return Err(TxnError::AlreadyOpen),
+            TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
+        }
+        Ok(self.on_worker(|c| c.execute_batch("BEGIN")).await?)
+    }
+
+    /// Commits the open transaction. SQLite never leaves one failed, so only `NotOpen` refuses.
+    pub(crate) async fn commit(&mut self) -> Result<(), TxnError> {
+        self.settle_worker().await?;
+        match self.transaction_state() {
+            TxnState::Open => {}
+            TxnState::Failed => return Err(TxnError::Failed),
+            TxnState::Idle => return Err(TxnError::NotOpen),
+            TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
+        }
+        Ok(self.on_worker(|c| c.execute_batch("COMMIT")).await?)
+    }
+
+    /// Rolls the open transaction back.
+    pub(crate) async fn rollback(&mut self) -> Result<(), TxnError> {
+        self.settle_worker().await?;
+        match self.transaction_state() {
+            TxnState::Open | TxnState::Failed => {}
+            TxnState::Idle => return Err(TxnError::NotOpen),
+            TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
+        }
+        Ok(self.on_worker(|c| c.execute_batch("ROLLBACK")).await?)
     }
 }
 
@@ -597,6 +668,7 @@ fn worker(
     read_only: bool,
     cancel: &Arc<SqliteCancel>,
     unreported: &Unreported,
+    status: &TxnStatus,
     requests: std_mpsc::Receiver<Request>,
 ) {
     // The handler is installed once here, since installing needs the connection mutably and
@@ -619,19 +691,25 @@ fn worker(
             Request::Script { sql, ctl, values } => {
                 if conn.as_ref().is_some_and(|c| {
                     let script = (sql.as_str(), &values, &ctl);
-                    serve_script(c, read_only, cancel, unreported, &armed, script)
+                    serve_script(c, read_only, cancel, unreported, status, &armed, script)
                 }) {
                     conn = None;
+                    status.store(0, Ordering::Release);
                 }
                 for msg in ctl.iter() {
                     msg.reject(ExecuteError::SessionClosed);
                 }
             }
+            // A dropped stream's statement sent no end, so its state is published here.
             Request::Settle { done } => {
+                if let Some(c) = conn.as_ref() {
+                    publish(status, c);
+                }
                 let _ = done.send(());
             }
             Request::Close { done } => {
                 conn = None;
+                status.store(0, Ordering::Release);
                 let _ = done.send(());
             }
             Request::Introspect(job) => job(conn.as_ref()),
@@ -647,6 +725,7 @@ fn serve_script(
     read_only: bool,
     cancel: &Arc<SqliteCancel>,
     unreported: &Unreported,
+    status: &TxnStatus,
     armed: &Armed,
     (sql, values, ctl): (&str, &ParamValues, &std_mpsc::Receiver<Ctl>),
 ) -> bool {
@@ -726,6 +805,7 @@ fn serve_script(
                         read_only,
                         resume,
                         unreported: Arc::clone(unreported),
+                        status: Arc::clone(status),
                         armed: Arc::clone(armed),
                     };
                     if run_statement(conn, &mut stmt, limits, control, reply, &events, counts) {
@@ -797,6 +877,8 @@ struct Control {
     resume: Option<std_mpsc::Receiver<Option<u64>>>,
     /// Where a dropped write leaves its failed commit for the session to report.
     unreported: Unreported,
+    /// Where the statement's end publishes the transaction state.
+    status: TxnStatus,
     /// The slot the connection's progress handler polls for this statement's stop condition.
     armed: Armed,
 }
@@ -886,6 +968,7 @@ fn stream_rows(
             if let Some(r) = reply.take() {
                 match step {
                     Err(e) => {
+                        publish(&control.status, conn);
                         let _ = r.send(Err(control.map_error(e)));
                         return Streamed {
                             truncated: false,
@@ -1012,6 +1095,7 @@ fn stream_rows(
     let delta = conn.total_changes() - changes_before;
     let rows_affected =
         (ncols == 0 && (counts || delta > 0)).then(|| if delta == 0 { 0 } else { conn.changes() });
+    publish(&control.status, conn);
     let _ = events.blocking_send(match failure {
         Some(e) => Event::Failed(e),
         None => Event::Done(Outcome {
