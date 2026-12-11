@@ -211,7 +211,8 @@ impl<E: Write> Sink for ExportSink<E> {
         Ok(())
     }
 
-    /// The rows written before the failure are closed into a well-formed result first.
+    /// The rows written before the failure are closed into a well-formed result first; the
+    /// statement's error is noted even when that close fails, which then ends the run.
     fn failed(
         &mut self,
         index: usize,
@@ -219,8 +220,9 @@ impl<E: Write> Sink for ExportSink<E> {
         error: &ExecuteError,
         _elapsed: Duration,
     ) -> io::Result<()> {
-        self.close()?;
-        writeln!(self.err, "{}", error_note(index, error, self.engine))
+        let closed = self.close();
+        writeln!(self.err, "{}", error_note(index, error, self.engine))?;
+        closed
     }
 
     fn refused(&mut self, index: usize, _sql: &str, refusal: &Refusal) -> io::Result<()> {

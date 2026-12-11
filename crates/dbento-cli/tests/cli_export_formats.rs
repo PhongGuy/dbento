@@ -122,3 +122,57 @@ fn max_rows_cuts_a_new_format_and_says_so() {
     assert_eq!(String::from_utf8(out).unwrap().lines().count(), 3);
     assert!(err.contains("statement 1 truncated by --max-rows"), "{err}");
 }
+
+#[cfg(feature = "redis")]
+#[test]
+fn sql_on_an_engine_without_insert_says_so_before_connecting() {
+    // Port 1 never answers, so only a check made before connecting can produce the message.
+    let ws = crate::common::write_tree(&[(
+        "dbento.toml",
+        "dbento = 1\n[connections.rd]\nengine = \"redis\"\nhost = \"127.0.0.1\"\nport = 1\n\
+         database = \"0\"\nsecret = \"none\"\n",
+    )]);
+    let out = dbento()
+        .current_dir(ws.path())
+        .args(["query", "rd", "GET k", "--format", "sql", "--table", "t"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert!(
+        out.stdout.is_empty() && err.contains("redis has no SQL INSERT output"),
+        "{err}"
+    );
+    assert!(!err.contains("needs --table"), "{err}");
+}
+
+// A full disk under stdout makes the XLSX writer's close fail after the statement already has.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_statement_error_is_noted_even_when_closing_its_output_fails() {
+    let ws = sqlite_ws("");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_dbento"))
+        .env(
+            "DBENTO_STATE_DIR",
+            dbento_testkit::fresh_state_dir(std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))),
+        )
+        .env_remove("DBENTO_TEST_ASSUME_TTY")
+        .current_dir(ws.path())
+        .args([
+            "query",
+            "lite",
+            "select 1 as a union all select abs(-9223372036854775807 - 1)",
+            "--format",
+            "xlsx",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::fs::File::create("/dev/full").unwrap())
+        .output()
+        .unwrap();
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert_ne!(out.status.code(), Some(0), "{err}");
+    assert!(
+        err.contains("error: statement 1: integer overflow"),
+        "{err}"
+    );
+}

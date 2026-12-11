@@ -191,13 +191,18 @@ fn insert_table(
     if !sql_format {
         return Ok(None);
     }
+    if !InsertTarget::supports(engine) {
+        anyhow::bail!(
+            "{} has no SQL INSERT output; use another --format",
+            engine.name()
+        );
+    }
     // SQL Server's login may default to another schema, so a bare name there is never guessed.
     let default = match engine {
         Engine::Mssql => None,
         _ => default_schema(engine, conn),
     };
     let table = match &args.table {
-        _ if !InsertTarget::supports(engine) => None,
         Some(text) => Some(
             parse_table(engine, text, default.as_deref()).ok_or_else(|| {
                 anyhow::anyhow!(
