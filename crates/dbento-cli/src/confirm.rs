@@ -1,10 +1,11 @@
 //! The yes-or-no prompt asked before an unguarded statement runs: an `UPDATE` or `DELETE`
 //! without `WHERE`, a `DROP`, a `TRUNCATE`, a MongoDB update or delete with an empty filter, or a
-//! Redis `FLUSHDB` or `FLUSHALL`.
+//! Redis `FLUSHDB` or `FLUSHALL`, and before any statement that may write on a connection that
+//! confirms writes.
 
 use std::io::{self, BufRead, IsTerminal, Write};
 
-use dbento_core::Unguarded;
+use dbento_core::{Unguarded, WriteQuestion};
 
 use crate::interrupt::Interrupt;
 
@@ -21,6 +22,102 @@ pub(crate) fn unguarded_words(kind: Unguarded) -> (&'static str, &'static str) {
         _ => "unguarded_write",
     };
     (kind.label(), reason)
+}
+
+/// Why a statement was asked about, and on which connection; it words the prompt, the
+/// refusal note and the JSON fields alike.
+pub(crate) struct Refusal {
+    why: Why,
+    connection: String,
+    /// `Some(is_production)` when the connection confirms writes, else `None`.
+    production: Option<bool>,
+}
+
+/// What made the statement need a yes.
+pub(crate) enum Why {
+    Unguarded(Unguarded),
+    Write { label: String, unreadable: bool },
+}
+
+impl Refusal {
+    /// The question for `connection`; `production` is `Some(is_production)` only when the
+    /// connection confirms writes.
+    pub(crate) fn new(why: Why, connection: &str, production: Option<bool>) -> Self {
+        Self {
+            why,
+            connection: connection.to_owned(),
+            production,
+        }
+    }
+
+    /// A refusal for a statement that may write, from its core question.
+    pub(crate) fn write(question: WriteQuestion, connection: &str, production: bool) -> Self {
+        let why = Why::Write {
+            label: question.label,
+            unreadable: question.unreadable,
+        };
+        Self::new(why, connection, Some(production))
+    }
+
+    /// The JSON `reason`: the unguarded kind, or `confirm_write`.
+    pub(crate) fn reason(&self) -> &'static str {
+        match &self.why {
+            Why::Unguarded(kind) => unguarded_words(*kind).1,
+            Why::Write { .. } => "confirm_write",
+        }
+    }
+
+    /// The JSON `production` flag, present only on a connection that confirms writes.
+    pub(crate) fn production(&self) -> Option<bool> {
+        self.production
+    }
+
+    /// The question asked on a terminal.
+    pub(crate) fn prompt(&self) -> String {
+        let place = self.place();
+        match &self.why {
+            Why::Unguarded(kind) => format!("{} on {place}; run it?", unguarded_words(*kind).0),
+            Why::Write {
+                unreadable: true, ..
+            } => format!("Dbento cannot read this statement, so it may write, on {place}; run it?"),
+            Why::Write { label, .. } => format!("{label} may change data on {place}; run it?"),
+        }
+    }
+
+    /// The stderr note for statement `index` (counted from 0) once it was refused.
+    pub(crate) fn note(&self, index: usize) -> String {
+        let n = index + 1;
+        let place = self.place();
+        match &self.why {
+            // Off a confirming connection the note keeps its older, placeless wording.
+            Why::Unguarded(kind) if self.production.is_none() => format!(
+                "refused: statement {n}: {}; pass --yes to run it",
+                unguarded_words(*kind).0
+            ),
+            Why::Unguarded(kind) => format!(
+                "refused: statement {n}: {} on {place}; pass --yes to run it",
+                unguarded_words(*kind).0
+            ),
+            Why::Write {
+                unreadable: true, ..
+            } => format!(
+                "refused: statement {n}: Dbento cannot read it, so it may write, on {place}; \
+                 pass --yes to run it"
+            ),
+            Why::Write { label, .. } => format!(
+                "refused: statement {n}: {label} may change data on {place}; pass --yes to run it"
+            ),
+        }
+    }
+
+    /// `production '<conn>'` on a production connection, else `'<conn>'`.
+    fn place(&self) -> String {
+        if self.production == Some(true) {
+            format!("production '{}'", self.connection)
+        } else {
+            format!("'{}'", self.connection)
+        }
+    }
 }
 
 /// Whether stdin is a person at a terminal. Debug builds also accept the test seam

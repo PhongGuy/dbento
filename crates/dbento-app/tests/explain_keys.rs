@@ -30,6 +30,7 @@ fn key(cx: &mut TestAppContext, o: &Opened, k: &str) {
 fn the_analyze_ask_says_it_runs_and_rolls_back() {
     let a = analyze_ask(
         &[Unguarded::DeleteWithoutWhere, Unguarded::Drop],
+        false,
         "prod",
         "DELETE FROM t",
     );
@@ -61,7 +62,7 @@ fn the_analyze_ask_says_it_runs_and_rolls_back() {
     );
     assert_eq!((a.default, a.cancel), (0, 0));
     assert!(
-        !analyze_ask(&[], "dev", "INSERT INTO t VALUES (1)")
+        !analyze_ask(&[], false, "dev", "INSERT INTO t VALUES (1)")
             .detail
             .unwrap()
             .contains("WHERE")
@@ -210,4 +211,15 @@ fn sql_server_hides_explain_but_its_key_still_says_why(cx: &mut TestAppContext) 
     assert!(present(cx, s.win, "editor-menu-run"));
     assert!(!present(cx, s.win, "editor-menu-explain"));
     assert!(!present(cx, s.win, "editor-menu-explain-analyze"));
+}
+
+#[test]
+fn a_production_analyze_says_so_without_run_all() {
+    let a = analyze_ask(&[], true, "prod", "UPDATE t SET x = 1 WHERE id = 2");
+    let d = a.detail.unwrap();
+    assert!(
+        d.ends_with("effects outside the transaction are kept. This runs on production."),
+        "{d}"
+    );
+    assert_eq!(a.choices.len(), 2);
 }

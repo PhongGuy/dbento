@@ -25,6 +25,7 @@ fn run(run_id: u64, sql: &str) -> Command {
             max_rows: Some(1_000),
             ..AppLimits::default()
         },
+        confirm_writes: false,
     }
 }
 fn here() -> tokio::runtime::Handle {

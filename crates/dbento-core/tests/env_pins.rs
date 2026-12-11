@@ -39,6 +39,7 @@ fn the_env_fallback_is_recorded_on_first_use_and_refused_after_a_repoint() {
     let got = resolve_secret(
         &first,
         first.declared("prod").unwrap(),
+        None,
         &MemoryStore::new(),
         &prod_env,
         &rec,
@@ -48,6 +49,7 @@ fn the_env_fallback_is_recorded_on_first_use_and_refused_after_a_repoint() {
     let e = resolve_secret(
         &moved,
         moved.declared("prod").unwrap(),
+        None,
         &MemoryStore::new(),
         &prod_env,
         &rec,
@@ -68,6 +70,7 @@ fn another_connection_naming_the_variable_is_refused() {
     resolve_secret(
         &w,
         w.declared("prod").unwrap(),
+        None,
         &MemoryStore::new(),
         &prod_env,
         &rec,
@@ -76,6 +79,7 @@ fn another_connection_naming_the_variable_is_refused() {
     let e = resolve_secret(
         &w,
         w.declared("evil").unwrap(),
+        None,
         &MemoryStore::new(),
         &prod_env,
         &rec,
@@ -96,7 +100,10 @@ fn a_keychain_hit_and_an_unset_variable_leave_the_record_alone() {
         .set(&SecretKey::for_connection(&w, conn), &Secret::new("kc"))
         .unwrap();
     assert_eq!(
-        exposed(resolve_secret(&w, conn, &store, &prod_env, &Untouched)).as_deref(),
+        exposed(resolve_secret(
+            &w, conn, None, &store, &prod_env, &Untouched
+        ))
+        .as_deref(),
         Some("kc")
     );
     let rec = MemoryEnvTargets::new();
@@ -104,6 +111,7 @@ fn a_keychain_hit_and_an_unset_variable_leave_the_record_alone() {
         exposed(resolve_secret(
             &w,
             conn,
+            None,
             &MemoryStore::new(),
             &|_| None,
             &rec
@@ -114,6 +122,7 @@ fn a_keychain_hit_and_an_unset_variable_leave_the_record_alone() {
     let e = resolve_secret(
         &w,
         w.declared("evil").unwrap(),
+        None,
         &MemoryStore::new(),
         &|_| None,
         &rec,
@@ -132,11 +141,27 @@ fn a_derived_child_shares_its_parents_target() {
     let parent = w.connection("pg").unwrap();
     let child = w.connection("pg/booking").unwrap();
     assert_eq!(
-        exposed(resolve_secret(&w, &parent, &MemoryStore::new(), &env, &rec)).as_deref(),
+        exposed(resolve_secret(
+            &w,
+            &parent,
+            None,
+            &MemoryStore::new(),
+            &env,
+            &rec
+        ))
+        .as_deref(),
         Some("pg-Secret-8")
     );
     assert_eq!(
-        exposed(resolve_secret(&w, &child, &MemoryStore::new(), &env, &rec)).as_deref(),
+        exposed(resolve_secret(
+            &w,
+            &child,
+            None,
+            &MemoryStore::new(),
+            &env,
+            &rec
+        ))
+        .as_deref(),
         Some("pg-Secret-8")
     );
     assert_eq!(
@@ -274,7 +299,7 @@ fn pin_uses_list_only_set_variables() {
     assert_eq!(uses[0].variable, "DBENTO_SECRET_PROD");
     assert_eq!(
         uses[0].target,
-        dbento_core::EnvTarget::database(w.declared("prod").unwrap())
+        dbento_core::EnvTarget::database(w.declared("prod").unwrap(), None).unwrap()
     );
     assert!(pinned_env_uses(w.declared("prod").unwrap(), None, &|_| None).is_empty());
     let m = moved("proxy-a");

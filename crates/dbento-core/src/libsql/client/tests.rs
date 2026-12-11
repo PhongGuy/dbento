@@ -75,7 +75,7 @@ async fn a_pipeline_posts_json_with_the_bearer_only_in_its_header() {
     )])
     .await;
     let url = format!("{}/prefix", fake.url);
-    let client = Client::new(&conn(&url), Some(&Secret::new("tok-123"))).unwrap();
+    let client = Client::new(&conn(&url), Some(&Secret::new("tok-123")), None).unwrap();
     let got = client
         .pipeline(Some("b0"), &[json!({"type": "get_autocommit"})])
         .await
@@ -111,7 +111,7 @@ async fn a_pipeline_posts_json_with_the_bearer_only_in_its_header() {
 async fn a_redirect_is_never_followed_and_names_its_target() {
     let location = "location: https://elsewhere.example/v3/pipeline\r\n";
     let fake = serve(vec![reply("307 Temporary Redirect", location, "")]).await;
-    let client = Client::new(&conn(&fake.url), Some(&Secret::new("tok-123"))).unwrap();
+    let client = Client::new(&conn(&fake.url), Some(&Secret::new("tok-123")), None).unwrap();
     let e = client
         .pipeline(None, &[json!({"type": "close"})])
         .await
@@ -136,7 +136,7 @@ async fn a_body_that_echoes_the_token_is_redacted_and_cut_short() {
         "x".repeat(1000)
     );
     let fake = serve(vec![reply("400 Bad Request", "", &long)]).await;
-    let client = Client::new(&conn(&fake.url), Some(&Secret::new("tok-123"))).unwrap();
+    let client = Client::new(&conn(&fake.url), Some(&Secret::new("tok-123")), None).unwrap();
     let e = client.pipeline(None, &[]).await.err().unwrap();
     let text = format!("{e:?}");
     assert!(
@@ -157,7 +157,7 @@ async fn a_body_that_echoes_the_token_is_redacted_and_cut_short() {
 async fn a_base_url_on_another_origin_is_refused_and_the_same_one_is_not() {
     let other = r#"{"baton":null,"base_url":"https://elsewhere.example","results":[]}"#;
     let fake = serve(vec![reply("200 OK", "", other)]).await;
-    let client = Client::new(&conn(&fake.url), None).unwrap();
+    let client = Client::new(&conn(&fake.url), None, None).unwrap();
     let e = client.pipeline(None, &[]).await.err().unwrap();
     assert!(
         matches!(&e, HttpError::Protocol(m) if m.contains("another")),
@@ -174,7 +174,7 @@ async fn a_base_url_on_another_origin_is_refused_and_the_same_one_is_not() {
             .await
             .unwrap();
     });
-    let client = Client::new(&conn(&url), None).unwrap();
+    let client = Client::new(&conn(&url), None, None).unwrap();
     assert!(client.pipeline(None, &[]).await.is_ok(), "same origin");
     server.await.unwrap();
 }

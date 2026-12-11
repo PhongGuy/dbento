@@ -12,7 +12,7 @@ use dbento_core::{
     ConnectError, EditBatch, EditTarget, EditValue, Engine, ExecuteError, ExplainMode,
     ExplainOutput, ExplainRequest, ForeignKey, HistoryEntry, HistoryOutcome, KeyKind, Keyset,
     Outcome, ReadOnlyEnforcement, RelationRef, RereadError, ResultBatch, RowKey, Sort, Unguarded,
-    Workspace, browse_sql, render_sql, result_ranges, statement_count,
+    Workspace, WriteQuestion, browse_sql, render_sql, result_ranges, statement_count,
 };
 use gpui_kit::{Context, Entity, EventEmitter, Pixels, Task};
 
@@ -168,6 +168,10 @@ pub struct PendingConfirm {
     pub kinds: Vec<Unguarded>,
     /// The question is for an explain's ANALYZE, which runs the statement and rolls it back.
     pub analyze: bool,
+    /// The connection confirms writes and this statement may write.
+    pub write: Option<WriteQuestion>,
+    /// The connection is production; it changes the question's wording only.
+    pub production: bool,
 }
 
 /// What a discard question holds back.
@@ -416,6 +420,10 @@ pub struct TabModel {
     /// Why a table tab on an engine that cannot edit rows runs as a plain query.
     not_editable: Option<String>,
     filter_error: Option<String>,
+    /// The displayed config's write confirmation and production flags. A recolour is a label
+    /// change that keeps the session, so the spec's config alone can lag behind the screen.
+    display_confirms: bool,
+    display_production: bool,
     /// Staged edits of the browse result, keyed by result row.
     edits: StagedEdits,
     /// Undo and redo steps of `edits`.
@@ -532,6 +540,8 @@ pub struct ApplyPrompt {
     pub detail: String,
     /// The batch's statements, capped for the preview.
     pub sql: String,
+    /// The connection is production; the title and detail say so.
+    pub production: bool,
 }
 
 /// An apply's answer: core's (`Err(Ok)`) or a secret or workspace failure (`Err(Err)`).
@@ -598,6 +608,8 @@ impl TabModel {
             target_landed: None,
             not_editable: None,
             filter_error: None,
+            display_confirms: false,
+            display_production: false,
             edits: StagedEdits::default(),
             edit_history: EditHistory::default(),
             save: SaveState::Idle,
@@ -666,6 +678,7 @@ impl TabModel {
                 run_id: self.run_id,
                 sql,
                 limits: self.limits,
+                confirm_writes: self.confirms_writes(),
             });
         }
         cx.notify();
@@ -703,6 +716,7 @@ impl TabModel {
             r.send(Command::Explain {
                 run_id: self.run_id,
                 request,
+                confirm_writes: self.confirms_writes(),
             });
         }
         cx.notify();
@@ -817,6 +831,48 @@ impl TabModel {
             self.withdrawn = true;
         }
         cx.notify();
+    }
+
+    /// Runs the statement waiting on a confirmation and every later write question of the run;
+    /// an unguarded statement still asks.
+    pub fn answer_all(&mut self, cx: &mut Context<Self>) {
+        if self.fence.is_some() {
+            return;
+        }
+        let (Some(p), Some(r)) = (self.confirm.take(), &self.runner) else {
+            return;
+        };
+        r.send(Command::ConfirmAll {
+            run_id: p.run_id,
+            stmt: p.stmt,
+        });
+        cx.notify();
+    }
+
+    /// Records the displayed config's flags; either side asking makes the tab ask.
+    pub fn set_display(&mut self, confirms_writes: bool, production: bool) {
+        self.display_confirms = confirms_writes;
+        self.display_production = production;
+    }
+
+    /// Whether a write on this tab's connection asks first, from the displayed or spec config.
+    pub fn confirms_writes(&self) -> bool {
+        self.display_confirms
+            || self
+                .spec
+                .workspace
+                .connection(&self.spec.connection)
+                .is_some_and(|c| c.confirms_writes())
+    }
+
+    /// Whether this tab's connection is production, from the displayed or spec config.
+    pub fn is_production(&self) -> bool {
+        self.display_production
+            || self
+                .spec
+                .workspace
+                .connection(&self.spec.connection)
+                .is_some_and(|c| c.is_production())
     }
 
     /// Asks the runner for one more batch of the parked result; a no-op unless `has_more`.
@@ -1232,6 +1288,7 @@ impl TabModel {
                 sql,
                 kinds,
                 analyze,
+                write,
             } if run_id == self.run_id => {
                 self.mark_started(stmt);
                 let entry = self.entry(stmt);
@@ -1243,6 +1300,8 @@ impl TabModel {
                     sql,
                     kinds,
                     analyze,
+                    write,
+                    production: self.is_production(),
                 });
             }
             // An explain is statement 0 and sends no StatementDone when it gets an answer.
@@ -2021,11 +2080,19 @@ impl TabModel {
     }
 
     /// `with_filter` then `set_browse`; on Err stores the message as `filter_error`. A valid
-    /// filter with edits staged asks `Discard::Filter` instead. False without a browse state,
-    /// on Err, or when it asks.
+    /// filter with edits staged asks `Discard::Filter` instead. A deferred browse takes the
+    /// filter and loads now, as an explicit run. False without a browse state, on Err, or
+    /// when it asks.
     pub fn apply_filter(&mut self, filter: &str, cx: &mut Context<Self>) -> bool {
         if self.fence.is_some() {
             return false;
+        }
+        if let Some((rel, browse)) = self.deferred_target.take() {
+            let filter = Some(filter.trim())
+                .filter(|f| !f.is_empty())
+                .map(str::to_owned);
+            self.load_target_browse(rel, Browse::new(filter, browse.sort), cx);
+            return true;
         }
         let Some(state) = &self.browse else {
             return false;
@@ -2832,6 +2899,7 @@ impl TabModel {
             let mut options = catalog_options(found.conn.statement_timeout());
             options.untrusted_file = spec.untrusted_file;
             options.key_passphrase = found.key_passphrase;
+            options.ca = found.ca;
             options.proxy_secret = found.proxy_secret;
             spec.ssh.apply_shared(&mut options, found.ssh_secrets);
             // The first connect may meet an unknown host key; the second, in `reread`, then
@@ -3070,6 +3138,7 @@ impl TabModel {
             let mut options = dbento_core::SessionOptions::default();
             options.untrusted_file = spec.untrusted_file;
             options.key_passphrase = found.key_passphrase;
+            options.ca = found.ca;
             options.proxy_secret = found.proxy_secret;
             spec.ssh.apply_shared(&mut options, found.ssh_secrets);
             // A connect failure means nothing was sent, so meeting an unknown host key may ask
@@ -3118,11 +3187,19 @@ impl TabModel {
             }
             Ok(Ok(applied)) => {
                 self.prompts += 1;
+                let production = self.is_production();
+                let mut title = title;
+                let mut detail = staged::prompt_detail(applied.affected());
+                if production {
+                    title.push_str(" on production");
+                    detail.push_str(&staged::production_note(&self.spec.connection));
+                }
                 self.prompt = Some(ApplyPrompt {
                     id: self.prompts,
                     title,
-                    detail: staged::prompt_detail(applied.affected()),
+                    detail,
                     sql,
+                    production,
                 });
                 self.applied = Some(applied);
                 self.save = SaveState::Prompt;
@@ -3589,6 +3666,7 @@ impl TabModel {
                     max_rows: Some(max_rows),
                     ..self.limits
                 },
+                confirm_writes: self.confirms_writes(),
             });
         }
         if let Continuation::Skip(rows) = how {

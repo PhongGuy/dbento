@@ -6,7 +6,7 @@ use dbento_app::confirm::{
     text_frame,
 };
 use dbento_app::query_tab::{confirm_explanation, unguarded_ask};
-use dbento_core::{Engine, Unguarded};
+use dbento_core::{Engine, Unguarded, WriteQuestion};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext, px};
 
@@ -120,6 +120,8 @@ fn the_explanation_names_what_happens_to_every_row() {
 fn the_unguarded_ask_reads_cancel_and_run_anyway_and_carries_the_sql() {
     let a = unguarded_ask(
         Some(Unguarded::DeleteWithoutWhere),
+        None,
+        false,
         Engine::Postgres,
         "prod",
         "DELETE FROM t",
@@ -200,6 +202,8 @@ fn the_dialog_is_480_px_under_the_toolbar_with_a_48_px_footer(cx: &mut TestAppCo
 fn a_mongodb_prompt_previews_in_javascript() {
     let a = unguarded_ask(
         Some(Unguarded::DeleteAllDocuments),
+        None,
+        false,
         Engine::Mongodb,
         "shop",
         "db.orders.deleteMany({})",
@@ -318,4 +322,102 @@ fn a_framed_dialogs_top_ignores_its_content_height(cx: &mut TestAppContext) {
             "the top moved with the body's height: {pair:?}"
         );
     }
+}
+
+#[test]
+fn a_production_write_asks_run_or_run_all() {
+    let q = WriteQuestion::new("UPDATE", false);
+    let sql = "UPDATE t SET x = 1 WHERE id = 2";
+    let a = unguarded_ask(None, Some(&q), true, Engine::Postgres, "prod", sql);
+    assert_eq!(a.title.to_string(), "This runs on production: 'prod'");
+    assert_eq!(a.detail.as_deref(), Some("UPDATE may change data. Run it?"));
+    assert_eq!(a.sql.as_deref(), Some(sql));
+    let buttons: Vec<_> = a
+        .choices
+        .iter()
+        .map(|c| (c.id, c.label.to_string(), c.danger))
+        .collect();
+    assert_eq!(
+        buttons,
+        [
+            ("confirm-skip", "Cancel".to_owned(), false),
+            ("confirm-run", "Run".to_owned(), true),
+            ("confirm-run-all", "Run all".to_owned(), false)
+        ]
+    );
+    assert_eq!((a.default, a.cancel), (0, 0));
+    let cte = WriteQuestion::new("statement", false);
+    assert_eq!(
+        unguarded_ask(None, Some(&cte), true, Engine::Postgres, "prod", "WITH x")
+            .detail
+            .as_deref(),
+        Some("This statement may change data. Run it?")
+    );
+    let odd = WriteQuestion::new("UPDAT", true);
+    assert_eq!(
+        unguarded_ask(None, Some(&odd), true, Engine::Postgres, "prod", "UPDAT t")
+            .detail
+            .as_deref(),
+        Some("Dbento cannot read this statement, so it may write. Run it?")
+    );
+}
+
+#[test]
+fn a_confirmed_write_off_production_asks_in_neutral_words() {
+    let q = WriteQuestion::new("INSERT", false);
+    let a = unguarded_ask(
+        None,
+        Some(&q),
+        false,
+        Engine::Sqlite,
+        "dev",
+        "INSERT INTO t VALUES (1)",
+    );
+    assert_eq!(a.title.to_string(), "Confirm write on 'dev'");
+    assert_eq!(a.detail.as_deref(), Some("INSERT may change data. Run it?"));
+    assert_eq!(a.choices.len(), 3);
+}
+
+#[test]
+fn an_unguarded_write_on_production_is_one_question_that_says_so() {
+    let q = WriteQuestion::new("DELETE", false);
+    let a = unguarded_ask(
+        Some(Unguarded::DeleteWithoutWhere),
+        Some(&q),
+        true,
+        Engine::Postgres,
+        "prod",
+        "DELETE FROM t",
+    );
+    assert_eq!(a.title.to_string(), "DELETE without WHERE on 'prod'");
+    assert_eq!(
+        a.detail.as_deref(),
+        Some("It has no WHERE clause, so it deletes every row. This runs on production.")
+    );
+    let ids: Vec<_> = a
+        .choices
+        .iter()
+        .map(|c| (c.id, c.label.to_string()))
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            ("confirm-skip", "Cancel".to_owned()),
+            ("confirm-run", "Run anyway".to_owned()),
+            ("confirm-run-all", "Run all".to_owned())
+        ]
+    );
+    let plain = unguarded_ask(
+        Some(Unguarded::DeleteWithoutWhere),
+        None,
+        false,
+        Engine::Postgres,
+        "dev",
+        "DELETE FROM t",
+    );
+    assert_eq!(plain.choices.len(), 2);
+    assert_eq!(
+        plain.detail.as_deref(),
+        Some(confirm_explanation(Some(Unguarded::DeleteWithoutWhere)))
+    );
 }

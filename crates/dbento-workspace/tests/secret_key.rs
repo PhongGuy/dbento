@@ -132,3 +132,70 @@ fn jump_targets_exist_only_for_declared_connections() {
         );
     }
 }
+
+use dbento_workspace::{CaBinding, TlsMode};
+
+const PG_CA: &str = "[connections.pg]\nengine = \"postgres\"\nhost = \"db.example\"\ndatabase = \"d\"\nuser = \"ada\"\ndatabases = [\"app\"]\ntls_ca = \"ca.pem\"\n";
+
+#[test]
+fn a_tls_ca_key_starts_unbound_and_has_no_identity() {
+    let w = open(PG_CA);
+    let key = w.secret_target("pg").unwrap();
+    assert_eq!(key.ca(), &CaBinding::Unbound("/w/ca.pem".into()));
+    assert_eq!(key.bound_id().unwrap_err().connection, "pg");
+    assert!(
+        open(PG).secret_target("pg").unwrap().bound_id().is_ok(),
+        "no tls_ca: NoCa"
+    );
+}
+
+#[test]
+fn binding_folds_the_digest_and_needs_the_keys_own_path() {
+    let w = open(PG_CA);
+    let key = w.secret_target("pg").unwrap();
+    let a = key.bind_digest(Path::new("/w/ca.pem"), [0xab; 32]).unwrap();
+    let b = key.bind_digest(Path::new("/w/ca.pem"), [0xcd; 32]).unwrap();
+    let id = a.bound_id().unwrap();
+    assert_eq!(
+        id.pin().unwrap(),
+        format!("{}|ca:{}", key.pin().unwrap(), "ab".repeat(32))
+    );
+    assert_ne!(id, b.bound_id().unwrap(), "other contents, other entry");
+    assert!(
+        key.bind_digest(Path::new("/w/other.pem"), [0xab; 32])
+            .is_err()
+    );
+}
+
+#[test]
+fn a_childs_key_binds_like_its_owner() {
+    let w = open(PG_CA);
+    let child = w.connection("pg/app").unwrap();
+    let key = SecretKey::for_connection(&w, &child);
+    assert_eq!(key, w.secret_target("pg").unwrap());
+    assert_eq!(key.ca(), &CaBinding::Unbound("/w/ca.pem".into()));
+}
+
+#[test]
+fn v1_and_other_mode_keys_name_their_own_entries() {
+    let w = open(PG_CA);
+    let conn = w.declared("pg").unwrap();
+    let v1 = SecretKey::password_v1_for(&w, conn).unwrap();
+    assert_eq!(v1.slot(), Slot::PasswordV1);
+    assert_eq!(v1.ca(), &CaBinding::NoCa, "a v1 entry was never CA-bound");
+    assert_eq!(v1.pin(), conn.secret_pin_v1().as_ref().map(|p| p.as_str()));
+    let other = SecretKey::password_with_tls_for(&w, conn, TlsMode::Off).unwrap();
+    assert_eq!(other.slot(), Slot::Password);
+    assert_ne!(other.pin(), w.secret_target("pg").unwrap().pin());
+    assert!(matches!(other.ca(), CaBinding::Unbound(_)));
+    let mongo = open("[connections.m]\nengine = \"mongodb\"\nuri = \"mongodb://db.example/x\"\n");
+    assert!(SecretKey::password_v1_for(&mongo, mongo.declared("m").unwrap()).is_none());
+}
+
+#[test]
+fn the_ai_v1_key_uses_the_ai_slot() {
+    let w = open(&format!("{PG}[connections.pg.ai]\nuser = \"dbento_ai\"\n"));
+    let v1 = SecretKey::ai_password_v1_for(&w, w.declared("pg").unwrap()).unwrap();
+    assert_eq!(v1.slot(), Slot::AiPasswordV1);
+    assert!(v1.pin().unwrap().contains(r#""user":"dbento_ai""#));
+}

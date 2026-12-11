@@ -276,8 +276,18 @@ pub fn store_secrets(
         {
             continue;
         }
-        let Some(key) = ws.secret_target(i.name()) else {
-            continue;
+        let key = match crate::bound_secret_target(&ws, i.name()) {
+            Ok(Some(key)) => key,
+            Ok(None) => continue,
+            // An unreadable tls_ca leaves no key to store under; a saved secret is reported lost.
+            Err(e) => {
+                let outcome = match secrets.get(i.source_id()) {
+                    Some(_) => SecretOutcome::Failed(e.to_string()),
+                    None => SecretOutcome::Missing,
+                };
+                outcomes.push((i.name().to_owned(), outcome));
+                continue;
+            }
         };
         let secret = secrets.get(i.source_id());
         let set = |s: &Secret| match store.set(&key, s) {

@@ -18,7 +18,9 @@ use tiberius::{AttentionHandle, AuthMethod, Config, EncryptionLevel};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::Secret;
+use crate::ca::CaPem;
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
+use crate::postgres::{CA_UNREAD, tls_error};
 use crate::session::{
     CancelHandle, ConnectError, ConnectParams, Driver, ExecuteError, ExtendError, Limits,
     OnTruncate, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem,
@@ -283,7 +285,7 @@ impl Driver for MssqlDriver {
 
     async fn connect(params: ConnectParams<'_>) -> Result<Self, ConnectError> {
         let conn = params.conn;
-        let config = tiberius_config(conn, params.secret);
+        let config = tiberius_config(conn, params.secret, params.ca)?;
         let dial = dial_target(conn.host(), conn.port());
         let host = conn.host().unwrap_or_default().to_owned();
         // Every AI session runs as `ai.user`, which then stands in for any read_only_user.
@@ -440,8 +442,13 @@ impl Driver for MssqlDriver {
 }
 
 /// The tiberius settings for `conn`: the configured host stays both the address and the TLS
-/// name, whichever way the socket is dialled.
-fn tiberius_config(conn: &ConnectionConfig, secret: Option<&Secret>) -> Config {
+/// name, whichever way the socket is dialled. Its extra roots are `ca`, the `tls_ca` bytes bound
+/// at release; a set `tls_ca` without them is a `Tls` error.
+fn tiberius_config(
+    conn: &ConnectionConfig,
+    secret: Option<&Secret>,
+    ca: Option<&CaPem>,
+) -> Result<Config, ConnectError> {
     let mut config = Config::new();
     config.host(conn.host().unwrap_or("localhost"));
     config.port(conn.port().unwrap_or(1433));
@@ -458,16 +465,19 @@ fn tiberius_config(conn: &ConnectionConfig, secret: Option<&Secret>) -> Config {
             config.encryption(EncryptionLevel::Off);
             config.trust_cert();
         }
+        // The bundle stays in this arm: tiberius panics on a bundle after `trust_cert`. It parses
+        // the bytes itself, PEM or DER, as it parsed the file.
         Some(TlsMode::Verify) | None => {
             config.encryption(EncryptionLevel::Required);
-            if let Some(ca) = conn.tls_ca() {
-                config.trust_cert_ca(ca.display());
+            if conn.tls_ca().is_some() {
+                let ca = ca.ok_or_else(|| tls_error(conn, CA_UNREAD.to_owned()))?;
+                config.trust_cert_ca_bundle(ca.bytes().to_vec());
             }
         }
     }
     config.command_timeout(None);
     config.application_name("dbento");
-    config
+    Ok(config)
 }
 
 /// A failed login as a `ConnectError`: a refused certificate is `Tls` with the fix in Dbento's
@@ -782,7 +792,7 @@ mod tests {
     #[test]
     fn the_config_keeps_the_configured_host_as_address_and_tls_name() {
         let (_d, ws) = declared("tls = \"verify\"");
-        let config = tiberius_config(ws.declared("m").unwrap(), None);
+        let config = tiberius_config(ws.declared("m").unwrap(), None, None).unwrap();
         assert_eq!(config.get_addr(), "db.internal:1433");
         let shown = format!("{config:?}");
         assert!(shown.contains("host: Some(\"db.internal\")"), "{shown}");
@@ -795,11 +805,49 @@ mod tests {
         let (_e, tunneled) = declared(
             "tls = \"verify\"\n[connections.m.ssh]\nhost = \"bastion.example\"\nuser = \"me\"\nauth = \"password\"",
         );
-        let a = format!("{:?}", tiberius_config(direct.declared("m").unwrap(), None));
+        let a = format!(
+            "{:?}",
+            tiberius_config(direct.declared("m").unwrap(), None, None).unwrap()
+        );
         let b = format!(
             "{:?}",
-            tiberius_config(tunneled.declared("m").unwrap(), None)
+            tiberius_config(tunneled.declared("m").unwrap(), None, None).unwrap()
         );
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn sql_server_trusts_the_bound_bytes_not_the_path() {
+        let (dir, ws) = declared("tls = \"verify\"\ntls_ca = \"ca.pem\"");
+        let pem = dbento_testkit::named_tls(&["db.internal"]).ca_pem;
+        std::fs::write(dir.path().join("ca.pem"), &pem).unwrap();
+        let conn = ws.declared("m").unwrap();
+        let ca = crate::read_ca(conn).unwrap();
+        std::fs::remove_file(dir.path().join("ca.pem")).unwrap();
+        let shown = format!("{:?}", tiberius_config(conn, None, ca.as_ref()).unwrap());
+        assert!(
+            shown.contains(&format!("Bundle {{ len: {} }}", pem.len())),
+            "{shown}"
+        );
+        assert!(!shown.contains("File("), "{shown}");
+        assert!(tiberius_config(conn, None, None).is_err());
+    }
+
+    #[test]
+    fn sql_server_still_takes_a_der_ca() {
+        use rustls::pki_types::pem::PemObject as _;
+        let (dir, ws) = declared("tls = \"verify\"\ntls_ca = \"ca.der\"");
+        let pem = dbento_testkit::named_tls(&["db.internal"]).ca_pem;
+        let der = rustls::pki_types::CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
+        std::fs::write(dir.path().join("ca.der"), &der).unwrap();
+        let ca = crate::read_ca(ws.declared("m").unwrap()).unwrap();
+        let shown = format!(
+            "{:?}",
+            tiberius_config(ws.declared("m").unwrap(), None, ca.as_ref()).unwrap()
+        );
+        assert!(
+            shown.contains(&format!("Bundle {{ len: {} }}", der.len())),
+            "{shown}"
+        );
     }
 }

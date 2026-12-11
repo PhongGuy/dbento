@@ -24,14 +24,14 @@ use mysql_async::{
     Row, SslOpts, TextProtocol, Value,
 };
 use pkcs8::der::pem::{self, LineEnding};
-use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::PrivateKeyDer;
 
 use self::dial::{Dialed, MyDial};
 use crate::Secret;
+use crate::ca::CaPem;
 use crate::classify::{mysql_changes_settings, mysql_classification, mysql_counts_rows};
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
-use crate::postgres::{TLS_WAYS_OUT, client_auth, tls_error};
+use crate::postgres::{TLS_WAYS_OUT, ca_certificates, client_auth, tls_error};
 use crate::rowedit::{EditValue, Param};
 use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
@@ -859,7 +859,7 @@ impl Driver for MysqlDriver {
         let conn = params.conn;
         // Every file is read and checked here, before any I/O; side connections reuse its dial.
         let ssl = match conn.tls() {
-            Some(TlsMode::Verify) => Some(ssl_opts(conn, params.key_passphrase)?),
+            Some(TlsMode::Verify) => Some(ssl_opts(conn, params.ca, params.key_passphrase)?),
             _ => None,
         };
         let opts: Opts = OptsBuilder::default()
@@ -1958,24 +1958,18 @@ fn statement_sets(
     }
 }
 
-/// `tls = "verify"`: the built-in webpki roots plus the certificates in `tls_ca`, and the
-/// client identity from `tls_cert` and `tls_key` when both are set. Errors are `Tls`.
-fn ssl_opts(conn: &ConnectionConfig, passphrase: Option<&Secret>) -> Result<SslOpts, ConnectError> {
+/// `tls = "verify"`: the built-in webpki roots plus the certificates in `ca`, the `tls_ca` bytes
+/// bound at release, and the client identity from `tls_cert` and `tls_key` when both are set.
+/// Errors are `Tls`.
+fn ssl_opts(
+    conn: &ConnectionConfig,
+    ca: Option<&CaPem>,
+    passphrase: Option<&Secret>,
+) -> Result<SslOpts, ConnectError> {
     let mut ssl = SslOpts::default();
-    if let Some(path) = conn.tls_ca() {
-        let fail = |e: String| tls_error(conn, format!("{}: {e}", path.display()));
-        let bytes = std::fs::read(path).map_err(|e| fail(e.to_string()))?;
-        let certs = CertificateDer::pem_slice_iter(&bytes)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| fail(e.to_string()))?;
-        // A CA file that adds no roots is a mistake the user should hear about, as on Postgres.
-        if certs.is_empty() {
-            return Err(tls_error(
-                conn,
-                format!("no certificates in {}", path.display()),
-            ));
-        }
-        ssl = ssl.with_root_certs(vec![bytes.into()]);
+    // Parsed only to refuse bytes with no certificate; mysql_async takes the PEM itself.
+    if let (Some(_), Some(ca)) = (ca_certificates(conn, ca)?, ca) {
+        ssl = ssl.with_root_certs(vec![ca.bytes().to_vec().into()]);
     }
     // client_auth answers Some only when both paths are set.
     if let Some((chain, key)) = client_auth(conn, passphrase)?
@@ -2095,6 +2089,27 @@ fn execute_error(e: &mysql_async::Error, stop: Option<Stop>) -> ExecuteError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssl_opts_use_the_ca_bytes_not_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("dbento.toml"),
+            "dbento = 1\n[connections.m]\nengine = \"mysql\"\nhost = \"db.example\"\nuser = \"u\"\ntls_ca = \"ca.pem\"\n",
+        )
+        .unwrap();
+        let ws = crate::Workspace::open(dir.path()).unwrap();
+        let conn = ws.declared("m").unwrap();
+        std::fs::write(
+            dir.path().join("ca.pem"),
+            dbento_testkit::named_tls(&["db.example"]).ca_pem,
+        )
+        .unwrap();
+        let ca = crate::read_ca(conn).unwrap();
+        std::fs::remove_file(dir.path().join("ca.pem")).unwrap();
+        assert!(ssl_opts(conn, ca.as_ref(), None).is_ok());
+        assert!(ssl_opts(conn, None, None).is_err());
+    }
 
     fn server_error(code: u16) -> mysql_async::Error {
         mysql_async::Error::Server(mysql_async::ServerError {

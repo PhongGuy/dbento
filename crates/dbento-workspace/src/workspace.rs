@@ -839,6 +839,8 @@ pub struct ConnectionConfig {
     mariadb: bool,
     read_only: bool,
     color: Option<Color>,
+    // Unset means "ask on production"; resolved by `confirms_writes`.
+    confirm_writes: Option<bool>,
     folder: Option<FolderPath>,
     effective_color: Option<Color>,
     statement_timeout: Option<Duration>,
@@ -911,6 +913,7 @@ struct RawConnection {
     databases: Option<RawDatabases>,
     read_only: Option<bool>,
     color: Option<String>,
+    confirm_writes: Option<bool>,
     folder: Option<String>,
     statement_timeout: Option<String>,
     uri: Option<String>,
@@ -1907,6 +1910,7 @@ impl ConnectionConfig {
             mariadb: raw.engine == "mariadb",
             read_only: raw.read_only.unwrap_or(false),
             color,
+            confirm_writes: raw.confirm_writes,
             folder,
             // Resolved by `Workspace::from_text` once every folder is known.
             effective_color: color,
@@ -2699,6 +2703,11 @@ impl ConnectionConfig {
         self.effective_color == Some(Color::Red)
     }
 
+    /// Whether a statement that may write asks first: `confirm_writes` if set, else production.
+    pub fn confirms_writes(&self) -> bool {
+        self.confirm_writes.unwrap_or(self.is_production())
+    }
+
     /// The configured statement timeout, if any.
     pub fn statement_timeout(&self) -> Option<Duration> {
         self.statement_timeout
@@ -2723,6 +2732,7 @@ impl ConnectionConfig {
         let ConnectionConfig {
             name: _,
             color: _,
+            confirm_writes: _,
             folder: _,
             effective_color: _,
             parent: _,
@@ -3180,6 +3190,7 @@ impl ConnectionConfig {
         let ConnectionConfig {
             name: _,
             color: _,
+            confirm_writes: _,
             folder: _,
             effective_color: _,
             mariadb: _,

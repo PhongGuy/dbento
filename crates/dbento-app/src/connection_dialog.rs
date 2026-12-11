@@ -355,6 +355,9 @@ pub struct ConnectionForm {
     color: Option<Color>,
     error: Option<String>,
     error_at: Option<ErrorAt>,
+    // The last error anchored to a control and its text: an edit clears the error, but its
+    // line stays blank until the next refusal, so the form does not move under the pointer.
+    error_room: Option<(ErrorAt, String)>,
     stale: bool,
     folders: Vec<FolderPath>,
     suggestions: Vec<FolderPath>,
@@ -569,6 +572,7 @@ impl ConnectionForm {
             loaded,
             error: None,
             error_at: None,
+            error_room: None,
             stale: false,
             folders,
             suggestions: Vec::new(),
@@ -1488,6 +1492,7 @@ impl ConnectionForm {
         cx: &mut Context<Self>,
     ) {
         self.error_at = error.is_some().then_some(at).flatten();
+        self.error_room = at.zip(error.clone());
         self.error = error;
         self.stale = stale;
         cx.notify();
@@ -1513,6 +1518,7 @@ impl ConnectionForm {
             return;
         }
         let old = std::mem::replace(&mut self.engine, engine);
+        self.error_room = None;
         self.show_placeholders(window, cx);
         let (was, now) = (descriptor_fields(old), descriptor_fields(engine));
         let port_default = |fields: &[FormField]| {
@@ -1847,18 +1853,33 @@ impl ConnectionForm {
     }
 
     // The error line, when the error is about `at`: under that control and aligned with it,
-    // or below the form for an error about none, where a stale file also offers Reload.
+    // or below the form for an error about none, where a stale file also offers Reload. A
+    // cleared error about `at` keeps its line as invisible text, the same height, unnamed.
     fn error_line(&self, at: Option<ErrorAt>, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let says = self.error.clone().filter(|_| self.error_at == at)?;
-        let line = div()
-            .id("conn-error")
-            .aria_label(SharedString::from(says.clone()))
-            .test_support()
-            .flex_1()
-            .min_w_0()
-            .text_sm()
-            .text_color(cx.theme().danger)
-            .child(says);
+        let line = if let Some(says) = self.error.clone().filter(|_| self.error_at == at) {
+            div()
+                .id("conn-error")
+                .aria_label(SharedString::from(says.clone()))
+                .test_support()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .text_color(cx.theme().danger)
+                .child(says)
+                .into_any_element()
+        } else {
+            let (_, said) = self
+                .error_room
+                .clone()
+                .filter(|(room, _)| Some(*room) == at)?;
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .text_color(gpui_kit::transparent_black())
+                .child(said)
+                .into_any_element()
+        };
         let row = h_flex()
             .gap_2()
             .when(at.is_some(), |row| row.pl(px(LABEL_WIDTH + 12.)))
