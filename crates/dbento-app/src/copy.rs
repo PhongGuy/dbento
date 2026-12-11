@@ -193,9 +193,9 @@ pub enum CopyFormat {
 }
 
 /// Rows `rows` and data columns `cols` of `store` as `format`, as `copy_as` renders them. Rows
-/// past the loaded ones, unknown columns, a row missing a cell (as in `copy_text`) are left out,
-/// and an INSERT row holding a value it cannot write becomes a comment naming the column;
-/// `headers` adds a header line to TSV and CSV, while the other formats always name columns.
+/// past the loaded ones, unknown columns, a row missing a cell (as in `copy_text`) are left out;
+/// `headers` adds a header line to TSV and CSV, while the other formats always name columns. An
+/// INSERT on an engine without one, or mapping no column, is empty: callers check `insert_refusal`.
 pub fn copy_rows(
     store: &ResultStore,
     rows: Range<u64>,
@@ -232,13 +232,11 @@ fn render_rows(
             columns: targets,
         } => {
             // Core's targets are per selected column; an engine without SQL INSERT, or a
-            // selection the table takes none of, has no core target and keeps copy's own text.
+            // selection the table takes none of, has no target and renders nothing.
             let mapped = cols.iter().map(|&c| targets.get(c).cloned().flatten());
             match InsertTarget::new(*engine, table.clone(), mapped.collect()) {
                 Some(target) => ExportFormat::Insert(target),
-                None => {
-                    return insert_without_target(store, loaded, &cols, *engine, table, targets);
-                }
+                None => return String::new(),
             }
         }
     };
@@ -252,6 +250,7 @@ fn render_rows(
         .with_headers(headers)
         .with_trailing_newline(false)
         .with_documents(documents);
+    // Copy never asks for XLSX and a Vec never fails a write, so the writer has no error to give.
     let mut out = Vec::new();
     let Ok(mut writer) = ExportWriter::new(&export, &infos, options, &mut out) else {
         return String::new();
@@ -278,79 +277,6 @@ fn render_rows(
         return String::new();
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-/// An INSERT core has no target for: the left-out labels on one comment line, then a
-/// statement per row, or a comment naming the column whose value has no SQL literal.
-fn insert_without_target(
-    store: &ResultStore,
-    loaded: impl Iterator<Item = u64>,
-    cols: &[usize],
-    engine: Engine,
-    table: &RelationRef,
-    targets: &[Option<String>],
-) -> String {
-    let columns = store.columns();
-    let target = insert_target(engine, table);
-    let writes = insert_writes(cols, targets);
-    let label = |i: usize| skipped_label(columns[cols[i]].name());
-    let mut lines = Vec::new();
-    let skipped: Vec<String> = (0..cols.len())
-        .filter(|&i| writes[i].is_none())
-        .map(label)
-        .collect();
-    if !skipped.is_empty() {
-        lines.push(format!(
-            "-- Skipped columns not in {}: {}",
-            skipped_label(&target),
-            skipped.join(", ")
-        ));
-    }
-    let kept: Vec<usize> = (0..cols.len()).filter(|&i| writes[i].is_some()).collect();
-    let idents: Vec<String> = writes
-        .iter()
-        .flatten()
-        .map(|n| quote_ident(engine, n))
-        .collect();
-    // A row the store cannot supply whole is skipped, and a value with no literal is never
-    // guessed: its row becomes a comment naming it.
-    for row in loaded {
-        let Some(cells) = cols
-            .iter()
-            .map(|&c| store.cell(row, c))
-            .collect::<Option<Vec<_>>>()
-        else {
-            continue;
-        };
-        let values: Result<Vec<String>, usize> = kept
-            .iter()
-            .map(|&i| {
-                let info = &columns[cols[i]];
-                let number = store.is_number(row, cols[i]);
-                sql_literal(
-                    engine,
-                    cells[i],
-                    info.type_name(),
-                    info.pg_type_oid(),
-                    number,
-                )
-                .ok_or(i)
-            })
-            .collect();
-        lines.push(match values {
-            Ok(values) => format!(
-                "INSERT INTO {target} ({}) VALUES ({});",
-                idents.join(", "),
-                values.join(", ")
-            ),
-            Err(i) => format!(
-                "-- Skipped row {}: {} holds a value with no SQL literal",
-                row + 1,
-                label(i)
-            ),
-        });
-    }
-    lines.join("\n")
 }
 
 /// The selection (table indexes, gutter at 0) as `format`; Tsv without headers equals
@@ -438,11 +364,6 @@ fn insert_writes(cols: &[usize], targets: &[Option<String>]) -> Vec<Option<Strin
             })
         })
         .collect()
-}
-
-/// A result label on one line, so it cannot end the SQL comment that names it.
-fn skipped_label(name: &str) -> String {
-    name.replace("\r\n", " ").replace(['\r', '\n'], " ")
 }
 
 /// The `schema.name` an INSERT into `table` names, quoted as `engine` needs.
