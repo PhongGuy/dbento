@@ -147,6 +147,7 @@ mod pg_params_run;
 mod pg_park;
 mod pg_query_text;
 mod pg_read_only;
+mod pg_ready_status;
 mod pg_settings_changed;
 mod pg_tls;
 mod pg_values;
