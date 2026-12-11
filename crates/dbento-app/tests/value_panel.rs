@@ -5,6 +5,7 @@ use crate::support::{
 };
 use dbento_app::app::{AppPaths, SavedState, start};
 use dbento_app::launch::Target;
+use dbento_app::object_view::hex_line;
 use dbento_app::palette::Mode;
 use dbento_app::persist::{load_json, save_json};
 use dbento_app::results_pane::{CursorCell, ResultView, ResultsPane};
@@ -394,4 +395,110 @@ fn viewing_json_on_a_browse_result_stages_nothing_and_shows_staged_values(cx: &m
         .update(cx, |m, cx| m.stage_cell(0, 3, "staged", cx));
     select(cx, &o, 0, 3);
     assert_eq!(shown_text(cx, &o).as_deref(), Some("staged"));
+}
+
+#[gpui_kit::test]
+fn an_inserted_row_shows_its_staged_value(cx: &mut TestAppContext) {
+    let o = launched(cx, &values(&png(4, 3)), "");
+    o.open_relation(cx, "v", RelationKind::Table);
+    o.wait_browse(cx, "SELECT *\nFROM main.v\nORDER BY id ASC");
+    o.shell.update(cx, |s, cx| s.toggle_value_panel(cx));
+    let m = o.model(cx);
+    let ix = m.update(cx, |m, cx| m.add_row(cx)).unwrap();
+    assert!(m.update(cx, |m, cx| m.stage_text(
+        GridRow::Inserted(ix),
+        3,
+        "fresh",
+        cx
+    )));
+    cx.run_until_parked();
+    cx.update_window(o.win, |_, w, cx| w.render_frame(cx))
+        .unwrap();
+    select(cx, &o, 0, 3);
+    assert_eq!(
+        panel(cx, &o).read_with(cx, |p, _| p.showing()),
+        Some(CursorCell {
+            stmt: 0,
+            row: GridRow::Inserted(0),
+            col: 3
+        })
+    );
+    assert_eq!(shown_text(cx, &o).as_deref(), Some("fresh"));
+}
+
+#[gpui_kit::test]
+fn json_opens_pretty_in_its_own_view(cx: &mut TestAppContext) {
+    let o = with_values(cx);
+    select(cx, &o, 0, 1);
+    assert!(present(cx, o.win, "value-panel-json"));
+    assert_eq!(shown_text(cx, &o).as_deref(), Some(DOC_PRETTY));
+    select(cx, &o, 1, 3);
+    assert!(
+        !present(cx, o.win, "value-panel-tab-text"),
+        "NULL offers no tabs"
+    );
+}
+
+#[gpui_kit::test]
+fn switching_tabs_shows_the_raw_text_and_its_bytes(cx: &mut TestAppContext) {
+    let o = with_values(cx);
+    select(cx, &o, 0, 1);
+    click_id(cx, o.win, "value-panel-tab-text");
+    assert_eq!(shown_text(cx, &o).as_deref(), Some(DOC));
+    click_id(cx, o.win, "value-panel-tab-hex");
+    assert_eq!(
+        label_of(cx, o.win, ("value-panel-hex-row", 0usize)),
+        Some(hex_line(&DOC.as_bytes()[..16], 0))
+    );
+    click_id(cx, o.win, "value-panel-tab-json");
+    assert_eq!(shown_text(cx, &o).as_deref(), Some(DOC_PRETTY));
+}
+
+#[gpui_kit::test]
+fn binary_opens_on_hex(cx: &mut TestAppContext) {
+    let o = with_values(cx);
+    select(cx, &o, 1, 2);
+    assert_eq!(
+        label_of(cx, o.win, ("value-panel-hex-row", 0usize)),
+        Some(hex_line(&[0, 0xff, 0x10], 0))
+    );
+    assert!(!present(cx, o.win, "value-panel-tab-json"));
+}
+
+#[gpui_kit::test]
+fn the_json_view_folds(cx: &mut TestAppContext) {
+    let o = with_values(cx);
+    select(cx, &o, 0, 1);
+    let _ = shown_text(cx, &o);
+    let editor = panel(cx, &o)
+        .read_with(cx, |p, _| p.editor().cloned())
+        .unwrap();
+    wait_real(cx, "fold candidates", |cx| {
+        editor.read_with(cx, |e, _| !e.fold_candidates().is_empty())
+    });
+    editor.update(cx, |e, cx| e.fold_all(cx));
+    assert!(editor.read_with(cx, |e, _| !e.display_map().folded_ranges().is_empty()));
+}
+
+#[gpui_kit::test]
+fn hidden_columns_do_not_shift_the_shown_cell(cx: &mut TestAppContext) {
+    let o = with_values(cx);
+    o.model(cx).update(cx, |m, cx| m.hide_column(0, 0, cx));
+    cx.run_until_parked();
+    let table = pane(cx, &o).read_with(cx, |p, _| p.table().clone());
+    // Visible column 1 is now `doc`, data column 1.
+    cx.update_window(o.win, |_, _, cx| {
+        table.update(cx, |t, cx| t.set_selected_cell(0, 1, cx))
+    })
+    .unwrap();
+    settle(cx, &o);
+    assert_eq!(
+        panel(cx, &o).read_with(cx, |p, _| p.showing()),
+        Some(CursorCell {
+            stmt: 0,
+            row: GridRow::Loaded(0),
+            col: 1
+        })
+    );
+    assert_eq!(shown_text(cx, &o).as_deref(), Some(DOC_PRETTY));
 }

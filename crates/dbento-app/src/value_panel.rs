@@ -1,12 +1,14 @@
 //! The value panel: a right-dock view of the grid cell under the cursor, read-only.
 
+use std::ops::Range;
+
 use dbento_core::CellRef;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, Role, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, TestSupportExt as _, Window, div,
+    Subscription, Task, TestSupportExt as _, Window, div, px, uniform_list,
 };
 
 use crate::query_tab::QueryTab;
@@ -16,7 +18,7 @@ use crate::staged::{GridRow, cell_of};
 use crate::tab_model::TabModel;
 use crate::value_view::{
     Declared, IMAGE_LIMITS, Prepared, ValueKind, ValueTab, copy_cell, count_label, default_tab,
-    prepare,
+    hex_row, hex_row_count, prepare, tabs_for,
 };
 use crate::{theme, ui};
 
@@ -84,7 +86,7 @@ pub struct ValuePanel {
     view: Option<ValueTab>,
     generation: u64,
     copies: u64,
-    // The Text view's editor, with the generation and tab it was built for.
+    // The Text or JSON view's editor, with the generation and tab it was built for.
     editor: Option<(u64, ValueTab, Entity<EditorState>)>,
     _prepare: Option<Task<()>>,
     _follows: Vec<Subscription>,
@@ -186,9 +188,20 @@ impl ValuePanel {
         self.view
     }
 
-    /// The Text view's editor, once rendered.
+    /// The Text or JSON view's editor, once rendered.
     pub fn editor(&self) -> Option<&Entity<EditorState>> {
         self.editor.as_ref().map(|(.., e)| e)
+    }
+
+    /// Shows view `tab`; ignored unless the shown value offers it.
+    pub fn set_tab(&mut self, tab: ValueTab, cx: &mut Context<Self>) {
+        let offered = self
+            .prepared()
+            .is_some_and(|p| tabs_for(&p.kind).contains(&tab));
+        if offered && self.view != Some(tab) {
+            self.view = Some(tab);
+            cx.notify();
+        }
     }
 
     /// Installs a background preparation; ignored unless `generation` is the current one.
@@ -271,9 +284,12 @@ impl ValuePanel {
         cx.notify();
     }
 
-    // Builds the Text view's editor once per cell and view; it needs the window.
+    // Builds the Text or JSON view's editor once per cell and view, never per frame, so a
+    // large value reaches the editor once; it needs the window, so render calls it.
     fn sync_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (State::Ready(p), Some(view @ ValueTab::Text)) = (&self.state, self.view) else {
+        let (State::Ready(p), Some(view @ (ValueTab::Text | ValueTab::Json))) =
+            (&self.state, self.view)
+        else {
             self.editor = None;
             return;
         };
@@ -284,17 +300,88 @@ impl ValuePanel {
         {
             return;
         }
-        let text = p.text.clone().unwrap_or_default();
+        let json = view == ValueTab::Json;
+        let text = if json {
+            p.pretty.clone().or_else(|| p.text.clone())
+        } else {
+            p.text.clone()
+        }
+        .unwrap_or_default();
         let editor = cx.new(|cx| {
-            let mut state = EditorState::new(window, cx)
-                .line_number(false)
-                .folding(false)
-                .soft_wrap(true)
-                .default_value(text);
+            let state = EditorState::new(window, cx);
+            let state = if json {
+                state.language("json").folding(true).soft_wrap(false)
+            } else {
+                state.folding(false).soft_wrap(true)
+            };
+            let mut state = state.line_number(false).default_value(text);
             state.set_readonly(true, cx);
             state
         });
         self.editor = Some((self.generation, view, editor));
+    }
+
+    // The Hex view's rows `range`, each a mono line labelled with its text.
+    fn hex_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let (mono, mono_size) = (
+            cx.theme().mono_font_family.clone(),
+            cx.theme().mono_font_size,
+        );
+        let Some(bytes) = self.prepared().and_then(|p| p.bytes.as_deref()) else {
+            return Vec::new();
+        };
+        range
+            .filter_map(|i| {
+                let line = hex_row(bytes, i)?;
+                Some(
+                    div()
+                        .id(("value-panel-hex-row", i))
+                        .aria_label(line.clone())
+                        .test_support()
+                        .px_2()
+                        .h(px(20.))
+                        .font_family(mono.clone())
+                        .text_size(mono_size)
+                        .whitespace_nowrap()
+                        .child(line)
+                        .into_any_element(),
+                )
+            })
+            .collect()
+    }
+
+    // The view switcher over the tabs the shown kind offers; none for NULL and unsupported.
+    fn tabs(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let tabs = tabs_for(&self.prepared()?.kind);
+        if tabs.is_empty() {
+            return None;
+        }
+        let options: Vec<_> = tabs.iter().map(|t| (t.id(), t.label())).collect();
+        let selected = self
+            .view
+            .and_then(|v| tabs.iter().position(|&t| t == v))
+            .unwrap_or_default();
+        let this = cx.entity().downgrade();
+        let control = ui::segmented_ids(
+            "value-panel-tabs",
+            &options,
+            selected,
+            move |ix, _, cx| {
+                if let Some(&tab) = tabs.get(*ix) {
+                    this.update(cx, |p, cx| p.set_tab(tab, cx)).ok();
+                }
+            },
+            window,
+            cx,
+        );
+        Some(
+            div()
+                .flex_none()
+                .px_3()
+                .py_1()
+                .child(control)
+                .into_any_element(),
+        )
     }
 
     // A one-line dim note in place of a view.
@@ -310,7 +397,7 @@ impl ValuePanel {
             .into_any_element()
     }
 
-    fn body(&self, cx: &Context<Self>) -> AnyElement {
+    fn body(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = match &self.state {
             State::Empty => {
                 return Self::note("value-panel-empty", "Select a cell to view its value", cx);
@@ -327,18 +414,32 @@ impl ValuePanel {
             ValueKind::Text | ValueKind::Json | ValueKind::Binary | ValueKind::Image(_) => {}
         }
         let view = match (self.view, &self.editor) {
-            (Some(ValueTab::Text), Some((.., editor))) => div()
-                .id("value-panel-text")
+            (Some(tab @ (ValueTab::Text | ValueTab::Json)), Some((.., editor))) => div()
+                .id(if tab == ValueTab::Json {
+                    "value-panel-json"
+                } else {
+                    "value-panel-text"
+                })
                 .role(Role::Group)
                 .test_support()
                 .flex_1()
                 .min_h_0()
                 .child(Editor::new(editor).readonly(true).bordered(false).h_full())
                 .into_any_element(),
-            (Some(ValueTab::Text | ValueTab::Json | ValueTab::Hex | ValueTab::Image) | None, _) => {
+            (Some(ValueTab::Hex), _) => uniform_list(
+                "value-panel-hex",
+                hex_row_count(p.bytes.as_ref().map_or(0, Vec::len)),
+                cx.processor(|this, range: Range<usize>, _, cx| this.hex_rows(range, cx)),
+            )
+            .test_support()
+            .flex_1()
+            .min_h_0()
+            .into_any_element(),
+            (Some(ValueTab::Text | ValueTab::Json | ValueTab::Image) | None, _) => {
                 div().flex_1().min_h_0().into_any_element()
             }
         };
+        let tabs = self.tabs(window, cx);
         let count = count_label(p).map(|label| {
             div()
                 .id("value-panel-count")
@@ -355,6 +456,7 @@ impl ValuePanel {
             .flex_col()
             .flex_1()
             .min_h_0()
+            .children(tabs)
             .child(view)
             .children(count)
             .into_any_element()
@@ -375,6 +477,6 @@ impl Render for ValuePanel {
             .flex_col()
             .text_color(cx.theme().sidebar_foreground)
             .child(header)
-            .child(self.body(cx))
+            .child(self.body(window, cx))
     }
 }
