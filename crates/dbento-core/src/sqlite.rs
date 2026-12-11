@@ -30,11 +30,13 @@ use crate::session::{
 };
 use crate::value::{BatchBuilder, CellRef, ColumnInfo, ColumnSource, ResultBatch};
 use crate::workspace::{Engine, HiddenColumn};
+use crate::{ParamName, ParamValue, ParamValues};
 
 enum Request {
     Script {
         sql: String,
         ctl: std_mpsc::Receiver<Ctl>,
+        values: ParamValues,
     },
     /// Answered once every earlier script has let go of its statements.
     Settle {
@@ -152,6 +154,25 @@ pub(crate) struct SqliteScript {
     generation: u64,
 }
 
+impl SqliteDriver {
+    /// A script whose statements bind their parameters from `values` on the worker.
+    pub(crate) fn start_script_with(&mut self, sql: &str, values: ParamValues) -> SqliteScript {
+        let (ctl, ctl_rx) = std_mpsc::channel();
+        // A dead worker drops the receiver; the first `Next` then reports the session closed.
+        let _ = self.requests.send(Request::Script {
+            sql: sql.to_owned(),
+            ctl: ctl_rx,
+            values,
+        });
+        SqliteScript {
+            ctl,
+            timeout: self.timeout,
+            cancel: Arc::clone(&self.cancel),
+            generation: 0,
+        }
+    }
+}
+
 impl Driver for SqliteDriver {
     type Script = SqliteScript;
     type Stream = SqliteStream;
@@ -206,18 +227,7 @@ impl Driver for SqliteDriver {
     }
 
     fn start_script(&mut self, sql: &str) -> SqliteScript {
-        let (ctl, ctl_rx) = std_mpsc::channel();
-        // A dead worker drops the receiver; the first `Next` then reports the session closed.
-        let _ = self.requests.send(Request::Script {
-            sql: sql.to_owned(),
-            ctl: ctl_rx,
-        });
-        SqliteScript {
-            ctl,
-            timeout: self.timeout,
-            cancel: Arc::clone(&self.cancel),
-            generation: 0,
-        }
+        self.start_script_with(sql, ParamValues::default())
     }
 
     async fn prepare_next(script: &mut SqliteScript) -> Option<Result<Prepared, ExecuteError>> {
@@ -618,9 +628,10 @@ fn worker(
     let mut conn = Some(conn);
     for request in requests {
         match request {
-            Request::Script { sql, ctl } => {
+            Request::Script { sql, ctl, values } => {
                 if conn.as_ref().is_some_and(|c| {
-                    serve_script(c, read_only, cancel, unreported, &armed, &sql, &ctl)
+                    let script = (sql.as_str(), &values, &ctl);
+                    serve_script(c, read_only, cancel, unreported, &armed, script)
                 }) {
                     conn = None;
                 }
@@ -649,8 +660,7 @@ fn serve_script(
     cancel: &Arc<SqliteCancel>,
     unreported: &Unreported,
     armed: &Armed,
-    sql: &str,
-    ctl: &std_mpsc::Receiver<Ctl>,
+    (sql, values, ctl): (&str, &ParamValues, &std_mpsc::Receiver<Ctl>),
 ) -> bool {
     let mut batch = Batch::new(conn, sql);
     // The prepared statement, with whether it reports a row count (see `counts_rows`).
@@ -674,17 +684,26 @@ fn serve_script(
                             ended = true;
                             Some(Err(prepare_error(e, sql)))
                         }
-                        Ok(Some(stmt)) => {
+                        Ok(Some(mut stmt)) => {
+                            // Read before binding, so the statement text never holds a value.
                             let sql = stmt.expanded_sql().unwrap_or_default().trim().to_owned();
                             let classification = sqlite_classification(&sql, stmt.readonly());
                             let column_count = Some(stmt.column_count());
-                            current = Some((stmt, counts_rows(&sql)));
                             prepared += 1;
-                            Some(Ok(Prepared {
-                                sql,
-                                classification,
-                                column_count,
-                            }))
+                            match bind(&mut stmt, &sql, values) {
+                                Ok(()) => {
+                                    current = Some((stmt, counts_rows(&sql)));
+                                    Some(Ok(Prepared {
+                                        sql,
+                                        classification,
+                                        column_count,
+                                    }))
+                                }
+                                Err(e) => {
+                                    ended = true;
+                                    Some(Err(e))
+                                }
+                            }
                         }
                     }
                 };
@@ -732,6 +751,53 @@ fn serve_script(
         }
     }
     false
+}
+
+/// Binds `values` by SQLite's own parameter names, so a name the detector read differently
+/// (`:a::b`) finds no value. A statement outside the allowlist binds nothing, and any
+/// parameter left without a value refuses the statement rather than running it as NULL.
+fn bind(stmt: &mut Statement<'_>, sql: &str, values: &ParamValues) -> Result<(), ExecuteError> {
+    let takes = crate::params::sqlite::takes_params(sql);
+    let mut names = Vec::new();
+    for i in 1..=stmt.parameter_count() {
+        let number = u32::try_from(i).unwrap_or(u32::MAX);
+        let (key, label) = match stmt.parameter_name(i) {
+            Some(name) => match name.strip_prefix('?').and_then(|n| n.parse().ok()) {
+                Some(n) => (ParamName::Numbered(n), name.to_owned()),
+                None => (ParamName::Named(name.to_owned()), name.to_owned()),
+            },
+            None => (ParamName::Numbered(number), format!("?{i}")),
+        };
+        match values.get(&key).filter(|_| takes) {
+            Some(value) => stmt
+                .raw_bind_parameter(i, sqlite_value(value))
+                .map_err(map_error)?,
+            None => names.push(label),
+        }
+    }
+    if names.is_empty() {
+        Ok(())
+    } else {
+        Err(ExecuteError::UnboundParameters { names })
+    }
+}
+
+/// A canonical integer that fits i64 binds as INTEGER, any other text as TEXT, so `007`
+/// and `-0` keep their spelling.
+fn sqlite_value(value: &ParamValue) -> Value {
+    match value {
+        ParamValue::Null => Value::Null,
+        ParamValue::Text(t) => {
+            let digits = t.strip_prefix('-').unwrap_or(t);
+            let canonical = t == "0"
+                || (digits.starts_with(|c: char| matches!(c, '1'..='9'))
+                    && digits.bytes().all(|b| b.is_ascii_digit()));
+            canonical
+                .then(|| t.parse().ok())
+                .flatten()
+                .map_or_else(|| Value::Text(t.clone()), Value::Integer)
+        }
+    }
 }
 
 /// What may stop one statement: its deadline, or a cancel of its generation.

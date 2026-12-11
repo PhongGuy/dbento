@@ -587,8 +587,9 @@ pub enum ExecuteError {
         detail: Option<String>,
         /// The server's hint (Postgres).
         hint: Option<String>,
-        /// 0-based byte offset into the statement: the text as sent on Postgres, the trimmed
-        /// `statement_ranges` range text on SQLite.
+        /// 0-based byte offset into the statement: the text as sent on Postgres (the user's
+        /// text for a statement run with parameters), the trimmed `statement_ranges` range
+        /// text on SQLite.
         position: Option<usize>,
     },
     /// The statement ran past the statement timeout.
@@ -602,6 +603,12 @@ pub enum ExecuteError {
     ReadOnlyViolation {
         /// The database's message, or why Dbento refused or reported the batch.
         message: String,
+    },
+    /// Placeholders with no value when the statement was bound, labelled as written.
+    #[error("no value for {}; a parameter never runs as NULL by default", .names.join(", "))]
+    UnboundParameters {
+        /// The placeholders' labels.
+        names: Vec<String>,
     },
     /// The statement is refused without running.
     #[error("unsupported: {reason}")]
@@ -1462,6 +1469,49 @@ impl Session {
         self.engine().capabilities()
     }
 
+    /// Checks `values` with `check_params`, then starts the script with them; empty values is
+    /// [`Session::script`]. Errs `Unsupported` on an engine that does not bind values yet.
+    pub fn script_with<'s>(
+        &'s mut self,
+        sql: &str,
+        values: &crate::ParamValues,
+    ) -> Result<Script<'s>, crate::ParamError> {
+        if values.is_empty() {
+            return Ok(self.script(sql));
+        }
+        let engine = self.engine();
+        crate::check_params(engine, sql, values)?;
+        let inner = match &mut self.inner {
+            SessionInner::Postgres(d) => {
+                ScriptInner::Postgres(d.start_script_with(sql, values.clone()))
+            }
+            SessionInner::Sqlite(d) => {
+                ScriptInner::Sqlite(d.start_script_with(sql, values.clone()))
+            }
+            SessionInner::Mysql(_) | SessionInner::Mssql(_) => {
+                return Err(crate::ParamError::Unsupported { engine });
+            }
+            #[cfg(feature = "duckdb")]
+            SessionInner::Duckdb(_) => return Err(crate::ParamError::Unsupported { engine }),
+            #[cfg(feature = "surrealdb")]
+            SessionInner::Surreal(_) => return Err(crate::ParamError::Unsupported { engine }),
+            #[cfg(feature = "mongodb")]
+            SessionInner::Mongodb(_) => return Err(crate::ParamError::Unsupported { engine }),
+            #[cfg(feature = "redis")]
+            SessionInner::Redis(_) => return Err(crate::ParamError::Unsupported { engine }),
+            #[cfg(feature = "dynamodb")]
+            SessionInner::Dynamodb(_) => return Err(crate::ParamError::Unsupported { engine }),
+            #[cfg(feature = "s3")]
+            SessionInner::S3(_) => return Err(crate::ParamError::Unsupported { engine }),
+            #[cfg(feature = "libsql")]
+            SessionInner::Libsql(_) => return Err(crate::ParamError::Unsupported { engine }),
+        };
+        Ok(Script {
+            inner,
+            _session: PhantomData,
+        })
+    }
+
     /// Starts a script; its statements are prepared one at a time by [`Script::next`].
     pub fn script<'s>(&'s mut self, sql: &str) -> Script<'s> {
         let inner = match &mut self.inner {
@@ -2176,6 +2226,15 @@ impl Session {
         }
         if !crate::classify::leading_keyword(&request.sql).eq_ignore_ascii_case("EXPLAIN") {
             return Err(unsupported("an explain request must hold an EXPLAIN"));
+        }
+        // A placeholder would reach the server unbound, so explain refuses it with the reason.
+        if matches!(request.engine, Engine::Postgres | Engine::Sqlite)
+            && crate::placeholders(request.engine, &request.statement)
+                .map_or(true, |found| !found.is_empty())
+        {
+            return Err(unsupported(
+                "Explain does not take parameters yet; run the statement instead",
+            ));
         }
         let (sql, form) = match (&self.inner, request.engine) {
             (SessionInner::Postgres(_), Engine::Postgres)

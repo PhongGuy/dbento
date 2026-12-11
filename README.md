@@ -377,9 +377,19 @@ dbento run report.sql --conn app-dev --format csv > report.csv
 
 On a MongoDB, SurrealDB, Redis, DynamoDB or S3 connection, `dbento query` takes that engine's language instead of SQL (`dbento query assets "ls s3://app-assets/images/"`), and `dbento run` refuses a file whose extension belongs to another language.
 
-Both commands take `--format table|json|csv|jsonl|markdown|sql|xlsx`, `--max-rows N`, `--read-only`, `--timeout 30s`, and `--yes` to run an `UPDATE` or `DELETE` without `WHERE`, a `DROP`, a `TRUNCATE`, or a write on a connection that confirms writes, without asking. `--format sql` writes one `INSERT` per row into `--table [SCHEMA.]NAME`, or into the one table a single `SELECT` reads; SQL Server always needs `--table SCHEMA.NAME`. `--format xlsx` needs stdout redirected to a file and one statement; pick it over `csv` for spreadsheets, since its cells are never run as formulas. `dbento download <conn> s3://bucket/key -o <file>` saves one S3 object; it refuses to replace an existing file without `--force`, and an object larger than `--max-size` (1GiB by default).
+Both commands take `--format table|json|csv|jsonl|markdown|sql|xlsx`, `--max-rows N`, `--read-only`, `--timeout 30s`, `--param NAME=VALUE` and `--param-null NAME` (see Parameters below), and `--yes` to run an `UPDATE` or `DELETE` without `WHERE`, a `DROP`, a `TRUNCATE`, or a write on a connection that confirms writes, without asking. `--format sql` writes one `INSERT` per row into `--table [SCHEMA.]NAME`, or into the one table a single `SELECT` reads; SQL Server always needs `--table SCHEMA.NAME`. `--format xlsx` needs stdout redirected to a file and one statement; pick it over `csv` for spreadsheets, since its cells are never run as formulas. `dbento download <conn> s3://bucket/key -o <file>` saves one S3 object; it refuses to replace an existing file without `--force`, and an object larger than `--max-size` (1GiB by default).
 
 Every command finds the nearest `dbento.toml` above the working directory, or takes `--workspace <dir>`.
+
+**Parameters.** On Postgres and SQLite, a statement can use placeholders (`:name` and `$1` on Postgres; `:name`, `@name`, `$name`, `?` and `?1` on SQLite) and take their values from `--param NAME=VALUE` or `--param-null NAME`, each repeatable:
+
+```sh
+dbento query app-dev "select * from orders where customer_id = :id" --param id=42
+```
+
+Values are sent to the database as bound parameters, never spliced into the SQL, and nothing is ever bound NULL unless you ask with `--param-null`. NAME is the placeholder as written (`:id`, `$1`), a bare name for a `:name`, or a bare number for a numbered placeholder (`$1`, `?` or `?1`). `$1` and `?1` mean parameter 1 in every statement of the run. A missing, unknown or repeated value, or numbering with a gap, is refused before anything connects (exit 3). Values show up in `ps` and in your shell history, so do not pass secrets this way. Inside `ARRAY[...]`, a `:name` is found only right after the `[` or a `,`: write `ARRAY[:a]`, not `ARRAY[lower(:a)]`.
+
+In the app, Run on a Postgres or SQLite statement with placeholders first asks you for a value for each one, with a NULL checkbox beside it. Dbento remembers the values per saved file (or per unsaved tab) until you quit, so the next run fills them in; they are never written to disk or to the query history. One exception on both the CLI and the app: a database error message can repeat a value you typed, for example one that is not a valid number, and the app keeps that message in the query history like any other error.
 
 ### The desktop app
 

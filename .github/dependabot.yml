@@ -17,6 +17,7 @@ updates:
       - dependency-name: "gpui*"
       - dependency-name: "mongodb*"
       - dependency-name: "tiberius"
+      - dependency-name: "tokio-postgres"
   # The SHA-pinned workflow actions, monthly, as one grouped PR.
   - package-ecosystem: "github-actions"
     directory: "/"

@@ -659,6 +659,7 @@ impl Owed {
             | ExecuteError::Timeout
             | ExecuteError::Cancelled
             | ExecuteError::Unsupported { .. }
+            | ExecuteError::UnboundParameters { .. }
             | ExecuteError::TransactionControl { .. }
             | ExecuteError::StoppedAtDrainCap
             | ExecuteError::Syntax { .. }

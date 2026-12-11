@@ -20,9 +20,9 @@ use dbento_core::{
     CaPem, CancelHandle, ColumnInfo, ConnectError, ConnectionConfig, EditTarget, Engine, EnvUse,
     ExecuteError, ExplainMode, ExplainOutput, ExplainRequest, ForeignKey, HintAudience,
     KeyBrowseError, KeyRead, KeyValuePage, Limits, ObjectKey, ObjectRead, OnTruncate, Outcome,
-    ReadOnlyEnforcement, RelationRef, Released, ResultBatch, ResultStream, Secret, SecretError,
-    SecretStore, Session, SessionOptions, SshSecrets, TruncatedBy, Unguarded, ValueCursor,
-    Workspace, WriteQuestion, Writes, connect, proxy_secret_for, release_secret,
+    ParamValues, ReadOnlyEnforcement, RelationRef, Released, ResultBatch, ResultStream, Secret,
+    SecretError, SecretStore, Session, SessionOptions, SshSecrets, TruncatedBy, Unguarded,
+    ValueCursor, Workspace, WriteQuestion, Writes, connect, proxy_secret_for, release_secret,
     resolve_key_passphrase, secret_hint_for, write_question,
 };
 use futures_util::FutureExt as _;
@@ -81,6 +81,8 @@ pub enum Command {
         limits: AppLimits,
         /// The connection confirms writes: any statement that may write asks first.
         confirm_writes: bool,
+        /// Values for the script's placeholders, sent as bind parameters.
+        params: ParamValues,
     },
     /// Explain one checked statement; an ANALYZE that could write asks first on a writable
     /// session. Ends with `Planned` and `RunDone`, or a skipped `StatementDone` on Skip or Stop.
@@ -599,7 +601,8 @@ async fn run(
                 sql,
                 limits,
                 confirm_writes,
-            } => (run_id, Work::Script(sql, limits, confirm_writes)),
+                params,
+            } => (run_id, Work::Script(sql, limits, confirm_writes, params)),
             Command::Explain {
                 run_id,
                 request,
@@ -649,8 +652,8 @@ async fn run(
             Some(s) => {
                 // An explain settles its own block, so it leaves the session clean.
                 let (after, tail) = match &work {
-                    Work::Script(sql, limits, confirm) => {
-                        run_script(s, sql, *limits, *confirm, &cx).await
+                    Work::Script(sql, limits, confirm, params) => {
+                        run_script(s, sql, *limits, *confirm, params, &cx).await
                     }
                     Work::Explain(request, confirm) => {
                         (run_explain(s, request, *confirm, &cx).await, Tail::Clean)
@@ -1119,7 +1122,7 @@ pub(crate) fn sqlite_file(spec: &RunnerSpec) -> Option<PathBuf> {
 
 /// What a `Run` or an `Explain` asks of the session, and whether its writes are confirmed.
 enum Work {
-    Script(String, AppLimits, bool),
+    Script(String, AppLimits, bool, ParamValues),
     Explain(ExplainRequest, bool),
 }
 
@@ -1244,6 +1247,7 @@ async fn run_script(
     sql: &str,
     limits: AppLimits,
     confirm_writes: bool,
+    params: &ParamValues,
     cx: &Ctx<'_>,
 ) -> (After, Tail) {
     // A read-only session never asks: the engine refuses the write itself.
@@ -1251,7 +1255,6 @@ async fn run_script(
     let ask = !read_only;
     let run_id = cx.run_id;
     let engine = session.engine();
-    let mut script = session.script(sql);
     let done = |stmt, end, elapsed| {
         cx.send(Event::StatementDone {
             run_id,
@@ -1259,6 +1262,21 @@ async fn run_script(
             end,
             elapsed,
         })
+    };
+    // Values that do not fit the script (one missing, one unused) end the run before any
+    // statement starts, as statement 0's failure.
+    let mut script = match session.script_with(sql, params) {
+        Ok(script) => script,
+        Err(e) => {
+            let reason = e.to_string();
+            done(
+                0,
+                StatementEnd::Failed(ExecuteError::Unsupported { reason }),
+                Duration::ZERO,
+            )
+            .await;
+            return (After::Idle, Tail::Clean);
+        }
     };
     let mut core_limits = Limits::default();
     core_limits.max_rows = limits.max_rows;

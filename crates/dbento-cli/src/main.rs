@@ -11,6 +11,7 @@ mod import;
 mod interrupt;
 mod json;
 mod mcp;
+mod params;
 mod run;
 mod secret;
 mod self_update;

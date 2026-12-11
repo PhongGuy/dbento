@@ -31,6 +31,7 @@ mod cli_mssql_torture;
 mod cli_mysql;
 mod cli_mysql_safety;
 mod cli_mysql_torture;
+mod cli_params;
 mod cli_pg_torture;
 mod cli_postgres;
 mod cli_production;

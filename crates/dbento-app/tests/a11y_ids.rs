@@ -54,6 +54,26 @@ fn the_pilot_ids_are_in_the_accessibility_tree(cx: &mut gpui_kit::TestAppContext
     assert_eq!(value.as_deref(), Some("2 rows"));
 }
 
+#[gpui_kit::test]
+fn the_parameter_prompt_ids_carry_roles(cx: &mut gpui_kit::TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    o.run(cx, "SELECT :a");
+    support::wait_real(cx, "the prompt", |cx| {
+        support::present(cx, o.win, "params-dialog")
+    });
+    assert_roles(
+        cx,
+        o.win,
+        &[
+            "params-dialog",
+            "param-field-0",
+            "param-null-0",
+            "params-run",
+            "params-cancel",
+        ],
+    );
+}
+
 /// The session backend finds a connection row by the same spelling the headless path sees for
 /// its element id: `kind-name`, or `kind[name]` when the name holds a hyphen.
 #[test]

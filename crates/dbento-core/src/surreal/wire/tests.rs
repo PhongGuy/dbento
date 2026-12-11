@@ -113,6 +113,7 @@ fn an_iam_refusal_is_a_violation_only_in_a_read_only_session() {
         | ExecuteError::Timeout
         | ExecuteError::Cancelled
         | ExecuteError::Unsupported { .. }
+        | ExecuteError::UnboundParameters { .. }
         | ExecuteError::TransactionControl { .. }
         | ExecuteError::SessionClosed
         | ExecuteError::StoppedAtDrainCap
@@ -163,6 +164,7 @@ fn the_error_table_maps_each_wire_error() {
         | ExecuteError::Cancelled
         | ExecuteError::ReadOnlyViolation { .. }
         | ExecuteError::Unsupported { .. }
+        | ExecuteError::UnboundParameters { .. }
         | ExecuteError::TransactionControl { .. }
         | ExecuteError::SessionClosed
         | ExecuteError::StoppedAtDrainCap
@@ -191,6 +193,7 @@ fn an_encode_failure_says_to_cast_and_that_the_statement_may_have_run() {
         | ExecuteError::Cancelled
         | ExecuteError::ReadOnlyViolation { .. }
         | ExecuteError::Unsupported { .. }
+        | ExecuteError::UnboundParameters { .. }
         | ExecuteError::TransactionControl { .. }
         | ExecuteError::SessionClosed
         | ExecuteError::StoppedAtDrainCap
@@ -228,6 +231,7 @@ fn a_call_level_error_carries_its_position_and_others_none() {
         | ExecuteError::Cancelled
         | ExecuteError::ReadOnlyViolation { .. }
         | ExecuteError::Unsupported { .. }
+        | ExecuteError::UnboundParameters { .. }
         | ExecuteError::TransactionControl { .. }
         | ExecuteError::SessionClosed
         | ExecuteError::StoppedAtDrainCap

@@ -16,6 +16,7 @@ rusqlite.workspace = true
 sqlite3-parser.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tokio-postgres.workspace = true
+bytes.workspace = true
 pg_query.workspace = true
 sqlparser.workspace = true
 tiberius.workspace = true
@@ -193,6 +194,7 @@ tar.workspace = true
 flate2.workspace = true
 fast-socks5.workspace = true
 hickory-proto.workspace = true
+proptest.workspace = true
 zip.workspace = true
 
 [[bin]]

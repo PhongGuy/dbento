@@ -9,7 +9,7 @@ use dbento_app::result_body::{
 use dbento_app::results::ResultStore;
 use dbento_app::runner::StatementEnd;
 use dbento_app::tab_model::{StatementResult, TabModel, statement_source};
-use dbento_core::{Engine, ExecuteError};
+use dbento_core::{Engine, ExecuteError, ParamValues};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
@@ -49,7 +49,14 @@ fn jump_lands_on_the_token_and_refuses_a_changed_editor(cx: &mut TestAppContext)
     let m = model(cx, &fx);
     let editor = "-- head\nSELECT 1;\n-- why\nSELECT nope_col FROM t";
     let start = "-- head\n".len();
-    m.update(cx, |m, cx| m.run_at(editor[start..].to_owned(), start, cx));
+    m.update(cx, |m, cx| {
+        m.run_at(
+            editor[start..].to_owned(),
+            start,
+            ParamValues::default(),
+            cx,
+        )
+    });
     ran(cx, &m);
     m.read_with(cx, |m, _| {
         let r = &m.results()[1];
@@ -218,7 +225,9 @@ fn on_postgres_jump_counts_the_comment_before_the_failing_statement(cx: &mut Tes
     let (_db, _dir, spec) = rt.block_on(support::pg_spec(""));
     let m = cx.new(|_| TabModel::new(spec));
     let editor = "SELECT 1;\n-- the café check\nSELECT 'é', nope_col";
-    m.update(cx, |m, cx| m.run_at(editor.to_owned(), 0, cx));
+    m.update(cx, |m, cx| {
+        m.run_at(editor.to_owned(), 0, ParamValues::default(), cx)
+    });
     ran(cx, &m);
     m.read_with(cx, |m, _| {
         assert_eq!(

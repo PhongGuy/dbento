@@ -1169,3 +1169,50 @@ impl LqFixture {
         }
     }
 }
+
+pub fn named(n: &str) -> dbento_core::ParamName {
+    dbento_core::ParamName::Named(n.to_owned())
+}
+
+pub fn num(n: u32) -> dbento_core::ParamName {
+    dbento_core::ParamName::Numbered(n)
+}
+
+/// Values from pairs; `None` is NULL.
+pub fn values(pairs: &[(dbento_core::ParamName, Option<&str>)]) -> dbento_core::ParamValues {
+    let mut v = dbento_core::ParamValues::default();
+    for (name, value) in pairs {
+        v.set(
+            name.clone(),
+            value.map_or(dbento_core::ParamValue::Null, |t| {
+                dbento_core::ParamValue::Text(t.to_owned())
+            }),
+        );
+    }
+    v
+}
+
+/// `run`, through `Session::script_with`.
+pub async fn run_with(
+    session: &mut Session,
+    sql: &str,
+    vals: &dbento_core::ParamValues,
+    limits: Limits,
+) -> Vec<Result<Ran, ExecuteError>> {
+    let mut out = Vec::new();
+    let mut script = session
+        .script_with(sql, vals)
+        .expect("the values fit the script");
+    while let Some(next) = script.next().await {
+        let result = match next {
+            Ok(p) => collect(p, limits).await,
+            Err(e) => Err(e),
+        };
+        let failed = result.is_err();
+        out.push(result);
+        if failed {
+            break;
+        }
+    }
+    out
+}
