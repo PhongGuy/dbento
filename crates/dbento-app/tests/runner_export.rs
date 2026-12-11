@@ -312,3 +312,129 @@ async fn an_export_cuts_a_parked_read_only_postgres_result_without_closing_the_s
     let big = "SELECT g, repeat('x', 100) FROM generate_series(1, 5000000) g";
     cut_keeps_the_session(r, big, "SELECT 1", dir.path(), 1).await;
 }
+
+/// The names in `dir`, so a test can tell no temp file was left behind.
+fn names(dir: &Path) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Every event until the runner ends and its event channel closes.
+async fn until_closed(ev: &async_channel::Receiver<Event>) -> Vec<Event> {
+    let mut seen = Vec::new();
+    while let Ok(Ok(e)) = tokio::time::timeout(Duration::from_secs(20), ev.recv()).await {
+        seen.push(e);
+    }
+    assert!(ev.is_closed(), "the runner ended within 20 s: {seen:?}");
+    seen
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_close_cancels_the_export_answers_it_and_ends_the_runner() {
+    let fx = fixture("", "");
+    let r = spawn_on(&here(), spec(&fx, "lite"));
+    let ev = r.events();
+    let session_gen = connect(&r).await;
+    let before = names(fx.dir.path());
+    let out = fx.dir.path().join("huge.csv");
+    r.send(export(1, session_gen, HUGE, &out));
+    until_event(&ev, |e| {
+        matches!(e, Event::ExportProgress { export_id: 1, .. })
+    })
+    .await;
+    r.send(Command::Close);
+    let seen = until_closed(&ev).await;
+    assert!(
+        matches!(
+            done_with(&seen, 1),
+            Some(Err(ExportFailed::Export(ExportError::Cancelled { .. })))
+        ),
+        "{seen:?}"
+    );
+    assert_eq!(
+        names(fx.dir.path()),
+        before,
+        "no file and no temp file is left"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_export_cancels_the_first_then_runs() {
+    let fx = fixture("", "");
+    let r = spawn_on(&here(), spec(&fx, "lite"));
+    let ev = r.events();
+    let session_gen = connect(&r).await;
+    let before = names(fx.dir.path());
+    let (huge, all) = (
+        fx.dir.path().join("huge.csv"),
+        fx.dir.path().join("all.csv"),
+    );
+    r.send(export(1, session_gen, HUGE, &huge));
+    until_event(&ev, |e| {
+        matches!(e, Event::ExportProgress { export_id: 1, .. })
+    })
+    .await;
+    r.send(export(2, session_gen, MANY, &all));
+    let (seen, _) = until_event(&ev, |e| matches!(e, Event::ExportDone { export_id: 2, .. })).await;
+    let first = seen
+        .iter()
+        .position(|e| matches!(e, Event::ExportDone { export_id: 1, .. }))
+        .expect("ExportDone 1");
+    assert!(first < seen.len() - 1, "{seen:?}");
+    assert!(
+        matches!(
+            done_with(&seen, 1),
+            Some(Err(ExportFailed::Export(ExportError::Cancelled { .. })))
+        ),
+        "{seen:?}"
+    );
+    assert_eq!(
+        done_with(&seen, 2)
+            .and_then(|r| r.as_ref().ok())
+            .map(|s| s.rows),
+        Some(5000),
+        "{seen:?}"
+    );
+    let mut want = before;
+    want.push("all.csv".into());
+    want.sort();
+    assert_eq!(
+        names(fx.dir.path()),
+        want,
+        "only the second export's file appears"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hang_up_cancels_the_export_answers_it_and_ends_the_runner() {
+    let fx = fixture("", "");
+    let r = spawn_on(&here(), spec(&fx, "lite"));
+    let ev = r.events();
+    let session_gen = connect(&r).await;
+    let before = names(fx.dir.path());
+    let out = fx.dir.path().join("huge.csv");
+    r.send(export(1, session_gen, HUGE, &out));
+    until_event(&ev, |e| {
+        matches!(e, Event::ExportProgress { export_id: 1, .. })
+    })
+    .await;
+    // Dropping the view's end closes the runner's inbox.
+    drop(r);
+    let seen = until_closed(&ev).await;
+    assert!(
+        matches!(
+            done_with(&seen, 1),
+            Some(Err(ExportFailed::Export(ExportError::Cancelled { .. })))
+        ),
+        "{seen:?}"
+    );
+    assert_eq!(
+        names(fx.dir.path()),
+        before,
+        "no file and no temp file is left"
+    );
+}

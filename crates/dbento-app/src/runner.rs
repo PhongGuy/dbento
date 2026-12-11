@@ -109,29 +109,32 @@ pub enum Command {
     /// Open the session now if none is open, so the next `Run` does not wait for it.
     Connect,
     /// Describe `rel` for editing on this tab's session, connecting first. Sent only while no
-    /// run is active; a run in progress drops it.
+    /// run or export is active; a run or an export in progress drops it.
     Target { rel: RelationRef },
     /// Name the column of `rel` each of `columns` reads (`Session::source_columns`) and send
-    /// the answer on `reply`. Sent only while no run is active; a run in progress drops it.
+    /// the answer on `reply`. Sent only while no run or export is active; a run or an export
+    /// in progress drops it.
     SourceColumns {
         rel: RelationRef,
         columns: Arc<[ColumnInfo]>,
         reply: Sender<SourceColumns>,
     },
     /// Read one page of a Redis key's value and send it on `reply`, connecting first. Sent
-    /// only while no run is active; a run in progress drops it.
+    /// only while no run or export is active; a run or an export in progress drops it.
     ReadKey {
         read: KeyRead,
         reply: Sender<KeyValueAnswer>,
     },
     /// Run one stream call and send its answer on `reply`, connecting first. Sent only while no
-    /// run is active; a run in progress drops it, closing `reply` unanswered.
+    /// run or export is active; a run or an export in progress drops it, closing `reply`
+    /// unanswered.
     Messages {
         call: MessageCall,
         reply: Sender<MessageAnswer>,
     },
     /// Read an S3 object's HEAD and its first `PREVIEW_BYTES` and send them on `reply`,
-    /// connecting first. Sent only while no run is active; a run in progress drops it.
+    /// connecting first. Sent only while no run or export is active; a run or an export in
+    /// progress drops it.
     ReadObject {
         key: ObjectKey,
         reply: Sender<ObjectAnswer>,
@@ -711,6 +714,8 @@ async fn whole_export(
     (inbox, events): (&Receiver<Command>, &Sender<Event>),
 ) -> After {
     let Some(s) = session.as_mut() else {
+        let result = Err(ExportFailed::SessionReopened);
+        let _ = events.send(Event::ExportDone { export_id, result }).await;
         return After::Idle;
     };
     let cancel = ExportCancel::new();
