@@ -525,3 +525,42 @@ mod progress {
         );
     }
 }
+
+mod reader_end {
+    use tokio::sync::mpsc;
+
+    use crate::data_import::run::{Msg, next_message};
+    use crate::data_import::{ImportError, ReadError};
+
+    #[tokio::test]
+    async fn a_reader_that_stops_without_done_is_an_error() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let chunk = Msg::Chunk {
+            first: 1,
+            rows: vec![vec![None]],
+        };
+        assert!(tx.send(chunk).await.is_ok(), "the channel is open");
+        drop(tx);
+        let got = next_message(&mut rx).await;
+        assert!(
+            matches!(got, Ok(Msg::Chunk { first: 1, .. })),
+            "the chunk arrives"
+        );
+        let got = next_message(&mut rx).await;
+        assert!(
+            matches!(got, Err(ImportError::File(ReadError::Io(_)))),
+            "a closed channel without Done is not the end of the file"
+        );
+    }
+
+    #[tokio::test]
+    async fn done_ends_the_file() {
+        let (tx, mut rx) = mpsc::channel(2);
+        assert!(tx.send(Msg::Done).await.is_ok(), "the channel is open");
+        drop(tx);
+        assert!(
+            matches!(next_message(&mut rx).await, Ok(Msg::Done)),
+            "Done is the end"
+        );
+    }
+}

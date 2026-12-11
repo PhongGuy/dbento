@@ -266,15 +266,26 @@ fn importable(target: &EditTarget) -> Result<(), ImportError> {
     }
 }
 
-/// What the reader thread sends: the file's width once, then batches, or the error that
-/// ended the file.
-enum Msg {
+/// What the reader thread sends: the file's width once, then batches, then `Done` or the
+/// error that ended the file. An empty file sends only `Done`.
+pub(super) enum Msg {
     Width(usize),
     Chunk {
         first: u64,
         rows: Vec<Vec<Option<String>>>,
     },
     Failed(ImportError),
+    Done,
+}
+
+/// The reader's next message. The channel closing before `Done` means the reader stopped
+/// early (it panicked), which must not pass for the end of the file.
+pub(super) async fn next_message(rx: &mut mpsc::Receiver<Msg>) -> Result<Msg, ImportError> {
+    rx.recv().await.ok_or_else(|| {
+        ImportError::File(ReadError::Io(
+            "the file reader stopped before the end of the file".to_owned(),
+        ))
+    })
 }
 
 /// Everything up to the last batch: returns the rows sent with the transaction still open.
@@ -302,13 +313,14 @@ async fn run(
     let (tx, mut rx) = mpsc::channel::<Msg>(2);
     tokio::task::spawn_blocking(move || read_batches(records, &options, &indexes, per_batch, &tx));
 
-    match rx.recv().await {
-        Some(Msg::Width(width)) => req.mapping.check(&target, width)?,
-        Some(Msg::Failed(e)) => return Err(e),
-        Some(Msg::Chunk { .. }) | None => return Err(ImportError::NoRows),
+    match next_message(&mut rx).await? {
+        Msg::Width(width) => req.mapping.check(&target, width)?,
+        Msg::Failed(e) => return Err(e),
+        Msg::Chunk { .. } | Msg::Done => return Err(ImportError::NoRows),
     }
-    let Some(mut msg) = rx.recv().await else {
-        return Err(ImportError::NoRows);
+    let mut msg = match next_message(&mut rx).await? {
+        Msg::Done => return Err(ImportError::NoRows),
+        other @ (Msg::Width(_) | Msg::Chunk { .. } | Msg::Failed(_)) => other,
     };
     let unstarted = |e| fail(e, progress, 0);
     pin_session(session, engine, target.pins())
@@ -331,18 +343,16 @@ async fn run(
                 progress.add(n);
             }
             Msg::Failed(e) => return Err(e),
+            Msg::Done => return Ok(sent),
             Msg::Width(_) => {}
         }
-        match rx.recv().await {
-            Some(next) => msg = next,
-            None => return Ok(sent),
-        }
+        msg = next_message(&mut rx).await?;
     }
 }
 
 /// The reader thread: sends the file's width, then the mapped records in batches of at most
-/// `per_batch` rows or about `BATCH_BYTES` of text. Stops when the receiver is gone, or after
-/// the width when the mapping reaches past it.
+/// `per_batch` rows or about `BATCH_BYTES` of text, then `Done`. Stops when the receiver is
+/// gone, or after the width when the mapping reaches past it.
 fn read_batches(
     mut records: CsvRecords<File>,
     options: &CsvOptions,
@@ -362,7 +372,10 @@ fn read_batches(
     let mut pending = None;
     let first = records.next_record();
     let width = match first {
-        None => 0,
+        None => {
+            let _ = tx.blocking_send(Msg::Done);
+            return;
+        }
         Some(Err(e)) => {
             let _ = tx.blocking_send(failed(1, records.line(), e));
             return;
@@ -409,9 +422,10 @@ fn read_batches(
             bytes = 0;
         }
     }
-    if !rows.is_empty() {
-        let _ = tx.blocking_send(Msg::Chunk { first, rows });
+    if !rows.is_empty() && tx.blocking_send(Msg::Chunk { first, rows }).is_err() {
+        return;
     }
+    let _ = tx.blocking_send(Msg::Done);
 }
 
 /// The record cut to the mapped file columns in mapping order; a file column mapped twice is
