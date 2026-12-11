@@ -132,6 +132,7 @@ mod history_panel;
 mod history_pg;
 mod host_key_prompt;
 mod host_keys;
+mod import_dialog;
 mod import_form;
 mod inspector_dock;
 mod inspector_look;

@@ -3135,12 +3135,14 @@ impl TabModel {
         // A fresh session, never the tab's: it must not join a user's BEGIN or a parked stream.
         let work = tokio_bridge::spawn(cx, async move {
             let found = runner::resolve(&spec).await.map_err(Err)?;
-            let mut options = dbento_core::SessionOptions::default();
-            options.untrusted_file = spec.untrusted_file;
-            options.key_passphrase = found.key_passphrase;
-            options.ca = found.ca;
-            options.proxy_secret = found.proxy_secret;
-            spec.ssh.apply_shared(&mut options, found.ssh_secrets);
+            let options = runner::shared_options(
+                &spec,
+                dbento_core::SessionOptions::default(),
+                found.ca,
+                found.key_passphrase,
+                found.proxy_secret,
+                found.ssh_secrets,
+            );
             // A connect failure means nothing was sent, so meeting an unknown host key may ask
             // and retry once; it becomes a message so an SSH one carries its fix.
             let attempt = || {
