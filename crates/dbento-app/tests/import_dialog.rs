@@ -231,3 +231,131 @@ fn escape_closes_the_dialog_and_drops_its_form(cx: &mut TestAppContext) {
     assert!(!present(cx, o.win, "import-dialog"));
     assert_eq!(picked(cx, &o), None, "Escape drops the form too");
 }
+
+/// Opens the dialog on `text`, waits for its preview and clicks Import.
+fn run(cx: &mut TestAppContext, o: &Opened, text: &str) {
+    dialog(cx, o, text);
+    wait_real(cx, "the preview", |cx| {
+        present(cx, o.win, ("import-preview-row", 0usize))
+    });
+    click_id(cx, o.win, "import-run");
+}
+fn notice(cx: &mut TestAppContext, o: &Opened, want: &str) {
+    wait_real(cx, want, |cx| {
+        label_of(cx, o.win, "notice").as_deref() == Some(want)
+    });
+}
+
+#[gpui_kit::test]
+fn commit_adds_the_rows_and_says_so(cx: &mut TestAppContext) {
+    let o = opened(cx, "");
+    run(cx, &o, "id,name\n1,a\n2,b\n");
+    wait_real(cx, "the commit prompt", |cx| {
+        present(cx, o.win, "apply-commit")
+    });
+    assert_eq!(
+        label_of(cx, o.win, "confirm-detail").as_deref(),
+        Some("2 rows added. Locks are held until you choose.")
+    );
+    assert_eq!(table(&o), "", "nothing is visible before commit");
+    click_id(cx, o.win, "apply-commit");
+    notice(cx, &o, "2 rows added to t");
+    assert_eq!(table(&o), "1:a 2:b");
+}
+
+#[gpui_kit::test]
+fn roll_back_leaves_the_table_empty(cx: &mut TestAppContext) {
+    let o = opened(cx, "");
+    run(cx, &o, "id,name\n1,a\n");
+    wait_real(cx, "the commit prompt", |cx| {
+        present(cx, o.win, "apply-rollback")
+    });
+    click_id(cx, o.win, "apply-rollback");
+    notice(cx, &o, "Import into t rolled back");
+    assert_eq!(table(&o), "");
+}
+
+#[gpui_kit::test]
+fn a_skipped_column_takes_its_default(cx: &mut TestAppContext) {
+    let o = opened(cx, "");
+    dialog(cx, &o, "id,name\n1,a\n");
+    wait_real(cx, "the mapping", |cx| {
+        map(cx, &o, 1).as_deref() == Some("name")
+    });
+    click_id(cx, o.win, ("import-map", 1usize));
+    click_id(cx, o.win, ("import-map-pick", 0usize));
+    click_id(cx, o.win, "import-run");
+    wait_real(cx, "the commit prompt", |cx| {
+        present(cx, o.win, "apply-commit")
+    });
+    click_id(cx, o.win, "apply-commit");
+    notice(cx, &o, "1 row added to t");
+    assert_eq!(table(&o), "1:none");
+}
+
+#[gpui_kit::test]
+fn a_refused_value_stays_in_the_dialog(cx: &mut TestAppContext) {
+    let o = opened(cx, "");
+    run(cx, &o, "id,name\n1,a\n1,b\n");
+    wait_real(cx, "the error", |cx| {
+        label_of(cx, o.win, "import-error").as_deref()
+            == Some("record 2, column \"id\": UNIQUE constraint failed: t.id")
+    });
+    assert!(present(cx, o.win, "import-dialog") && !present(cx, o.win, "apply-commit"));
+    assert_eq!(table(&o), "");
+}
+
+#[gpui_kit::test]
+fn production_asks_first_and_notes_it_in_the_prompt(cx: &mut TestAppContext) {
+    let o = opened(cx, "color = \"red\"");
+    run(cx, &o, "id,name\n1,a\n");
+    wait_real(cx, "the production ask", |cx| {
+        present(cx, o.win, "import-ask-cancel")
+    });
+    click_id(cx, o.win, "import-ask-cancel");
+    assert!(present(cx, o.win, "import-dialog") && !present(cx, o.win, "apply-commit"));
+    click_id(cx, o.win, "import-run");
+    wait_real(cx, "the production ask again", |cx| {
+        present(cx, o.win, "import-ask-run")
+    });
+    click_id(cx, o.win, "import-ask-run");
+    wait_real(cx, "the commit prompt", |cx| {
+        present(cx, o.win, "apply-commit")
+    });
+    assert_eq!(
+        label_of(cx, o.win, "confirm-detail").as_deref(),
+        Some("1 row added. Locks are held until you choose. Commits on production 'lite'.")
+    );
+    click_id(cx, o.win, "apply-commit");
+    notice(cx, &o, "1 row added to t");
+}
+
+fn million() -> String {
+    (1..=1_000_000).fold(String::from("id,name\n"), |s, i| s + &format!("{i},n\n"))
+}
+
+#[gpui_kit::test]
+fn stop_rolls_back_a_running_import(cx: &mut TestAppContext) {
+    let o = opened(cx, "");
+    run(cx, &o, &million());
+    wait_real(cx, "the Stop button", |cx| {
+        present(cx, o.win, "import-stop")
+    });
+    click_id(cx, o.win, "import-stop");
+    wait_real(cx, "the cancel", |cx| {
+        label_of(cx, o.win, "import-error").is_some_and(|e| e.starts_with("cancelled after"))
+    });
+    assert!(!present(cx, o.win, "apply-commit"));
+    assert_eq!(table(&o), "");
+}
+
+#[gpui_kit::test]
+fn closing_a_running_import_rolls_it_back(cx: &mut TestAppContext) {
+    let o = opened(cx, "");
+    run(cx, &o, &million());
+    wait_real(cx, "the run", |cx| present(cx, o.win, "import-progress"));
+    click_id(cx, o.win, "import-close");
+    cx.run_until_parked();
+    assert!(!present(cx, o.win, "apply-commit"));
+    wait_real(cx, "the rollback", |_| table(&o).is_empty());
+}

@@ -80,7 +80,7 @@ async fn read_rows(
 
 /// How long a COMMIT waits for reads parked on its SQLite file to let go; the busy timeout
 /// then still covers a reset in flight.
-const RELEASE_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const RELEASE_WAIT: Duration = Duration::from_secs(5);
 
 /// How a failed reload's notice begins, so a later successful one can clear it.
 const RELOAD_FAILED: &str = "Could not reload";

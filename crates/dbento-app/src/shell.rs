@@ -2381,7 +2381,7 @@ impl Shell {
                 return;
             };
             let Ok(work) = this.update(cx, |_, cx| {
-                crate::tokio_bridge::spawn(cx, describe_import(spec, rel))
+                crate::tokio_bridge::spawn(cx, describe_import(spec.clone(), rel))
             }) else {
                 return;
             };
@@ -2391,7 +2391,7 @@ impl Shell {
             let _ = this.update_in(cx, |shell, window, cx| match described {
                 Ok(target) => {
                     let form = ImportForm::new(path, target);
-                    shell.import_dialog = Some(ImportDialog::open(form, window, cx));
+                    shell.import_dialog = Some(ImportDialog::open(form, spec, window, cx));
                     cx.notify();
                 }
                 Err(text) => {
@@ -8921,16 +8921,7 @@ async fn describe_import(spec: RunnerSpec, rel: RelationRef) -> Result<EditTarge
     };
     crate::host_keys::with_trust(&spec.ssh.gate, unknown, attempt)
         .await
-        .map_err(|g| match g {
-            // A connect failure carries its SSH fix; any other is the import's own text.
-            crate::host_keys::Gated::Failed(ImportError::Connect(c)) => {
-                crate::ssh::connect_message(&spec.connection, &c, &spec.ssh)
-            }
-            crate::host_keys::Gated::Failed(e) => e.to_string(),
-            crate::host_keys::Gated::NotTrusted { host, port, answer } => {
-                crate::ssh::not_trusted_text(&spec.connection, &host, port, answer)
-            }
-        })
+        .map_err(|g| crate::import_view::failure_text(&spec, g))
 }
 
 // Why a dbento.toml could not be used, for the banner: a parse error's own message, which

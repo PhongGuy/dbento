@@ -1,27 +1,38 @@
 //! The import dialog: the CSV options, a preview of the file and the per-column mapping, around
-//! one [`ImportForm`]. The dialog owns the form, so closing it drops the form.
+//! one [`ImportForm`], then the run with its progress and Stop and the commit prompt. The dialog
+//! owns the form and the run's progress, so closing it drops the form and stops the run.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use dbento_core::data_import::{ReadError, preview_file};
+use dbento_core::data_import::{
+    self, ImportError, ImportProgress, ImportRequest, ReadError, preview_file,
+};
+use dbento_core::{Applied, RelationRef, SessionOptions};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _,
     WeakEntity, Window, div, px,
 };
 
-use crate::confirm::{dialog_top, footer, frame, title_row};
+use crate::confirm::{ask, dialog_top, footer, frame, title_row};
+use crate::host_keys::{Gated, with_trust};
 use crate::import_data::{
-    Delimiter, ImportForm, NullChoice, PREVIEW_ROWS, Quote, preview_row_label,
+    Delimiter, ImportForm, NullChoice, PREVIEW_ROWS, Quote, commit_ask, done_notice,
+    preview_row_label, production_ask, progress_text,
 };
-use crate::ui;
+use crate::runner::{self, RunnerSpec};
+use crate::{parks, ssh, tokio_bridge, ui};
 
 /// The dialog's width: wider than an ask, so a preview row and a mapping row fit.
 const WIDTH: f32 = 560.;
+
+/// How often a running import's progress is redrawn.
+const TICK: Duration = Duration::from_millis(100);
 
 /// The import dialog's view of one form.
 pub struct ImportDialog {
@@ -30,17 +41,43 @@ pub struct ImportDialog {
     // newest is answered, the form's preview and mapping are for older options.
     asked: u64,
     answered: u64,
+    // The connection the import runs on.
+    spec: RunnerSpec,
+    // The running import's progress; None when nothing runs.
+    progress: Option<ImportProgress>,
+    // Why the last run failed, shown until the next run or option change.
+    failed: Option<String>,
+    // Redraws the progress while the import runs.
+    ticker: Option<Task<()>>,
+}
+
+// Closing the dialog mid-run stops the import, which then rolls back.
+impl Drop for ImportDialog {
+    fn drop(&mut self) {
+        if let Some(progress) = self.progress.take() {
+            progress.cancel();
+        }
+    }
 }
 
 impl ImportDialog {
     /// Opens the dialog on `form` and starts its first preview. The returned handle is weak:
     /// the open dialog holds the only strong one, so closing it drops the form.
-    pub fn open(form: ImportForm, window: &mut Window, cx: &mut App) -> WeakEntity<Self> {
+    pub fn open(
+        form: ImportForm,
+        spec: RunnerSpec,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> WeakEntity<Self> {
         let view = cx.new(|cx| {
             let mut dialog = Self {
                 form,
                 asked: 0,
                 answered: 0,
+                spec,
+                progress: None,
+                failed: None,
+                ticker: None,
             };
             dialog.reread(cx);
             dialog
@@ -64,6 +101,7 @@ impl ImportDialog {
     // Applies one option change and reads the preview again under it.
     fn change(&mut self, edit: impl FnOnce(&mut ImportForm), cx: &mut Context<Self>) {
         edit(&mut self.form);
+        self.failed = None;
         self.reread(cx);
         cx.notify();
     }
@@ -105,6 +143,178 @@ impl ImportDialog {
         let read = self.form.preview().is_some() || self.form.preview_error().is_some();
         read.then(|| self.form.request().err()).flatten()
     }
+
+    // Import pressed: a connection that confirms writes asks first, and only Import runs.
+    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let config = self.spec.workspace.connection(&self.spec.connection);
+        if !config.is_some_and(|c| c.confirms_writes()) {
+            self.run(window, cx);
+            return;
+        }
+        let spec = production_ask(&self.spec.connection, self.form.target().relation());
+        let reply = ask(spec, window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if reply.recv().await == Ok(1) {
+                let _ = this.update_in(cx, |dialog, window, cx| dialog.run(window, cx));
+            }
+        })
+        .detach();
+    }
+
+    // Runs the import off the UI thread with a fresh progress, redrawn on a tick. A failure
+    // stays in the dialog; the open transaction closes the dialog and asks commit or roll back.
+    // The run is detached, so a dialog closed mid-run still sees its import roll back.
+    fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(req) = self.form.request() else {
+            return;
+        };
+        if self.progress.is_some() {
+            return;
+        }
+        let progress = ImportProgress::new();
+        self.progress = Some(progress.clone());
+        self.failed = None;
+        let spec = self.spec.clone();
+        let rel = self.form.target().relation().clone();
+        let work = tokio_bridge::spawn(cx, run_import(spec.clone(), req, progress));
+        self.tick(cx);
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = work
+                .await
+                .unwrap_or_else(|e| Err(format!("the import stopped: {e}")));
+            let open = this.update_in(cx, |dialog, window, cx| {
+                dialog.progress = None;
+                match &result {
+                    Ok(_) => window.close_dialog(cx),
+                    Err(text) => dialog.failed = Some(text.clone()),
+                }
+                cx.notify();
+            });
+            let Ok(applied) = result else {
+                return;
+            };
+            if open.is_err() {
+                let _ = cx.update(|_, cx| tokio_bridge::spawn(cx, applied.rollback()).detach());
+                return;
+            }
+            let _ = cx.update(|window, cx| finish(spec, rel, applied, window, cx));
+        })
+        .detach();
+    }
+
+    // Redraws while the import runs, so its row count moves.
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        self.ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                let more = this.update(cx, |dialog, cx| {
+                    cx.notify();
+                    dialog.progress.is_some()
+                });
+                if !matches!(more, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+}
+
+// Asks commit or roll back over the import's open transaction, ends it the chosen way and says
+// how it ended.
+fn finish(spec: RunnerSpec, rel: RelationRef, applied: Applied, window: &mut Window, cx: &mut App) {
+    let config = spec.workspace.connection(&spec.connection);
+    let production = config
+        .filter(|c| c.is_production())
+        .map(|c| c.name().to_owned());
+    let added = applied.affected();
+    let reply = ask(commit_ask(&rel, added, production.as_deref()), window, cx);
+    let file = runner::sqlite_file(&spec);
+    window
+        .spawn(cx, async move |cx| {
+            let commit = reply.recv().await == Ok(1);
+            let Ok(work) = cx.update(|_, cx| {
+                tokio_bridge::spawn(cx, async move {
+                    if !commit {
+                        return applied.rollback().await;
+                    }
+                    // Reads parked on the file hold its shared lock, which would fail the COMMIT.
+                    if let Some(file) = file {
+                        parks::release(&file, crate::tab_model::RELEASE_WAIT).await;
+                    }
+                    applied.commit().await
+                })
+            }) else {
+                return;
+            };
+            let notice = match work.await {
+                Ok(Ok(())) => ui::Notice {
+                    text: done_notice(&rel, added, commit),
+                    kind: ui::NoticeKind::Success,
+                },
+                Ok(Err(e)) => ui::Notice {
+                    text: e.to_string(),
+                    kind: ui::NoticeKind::Warning,
+                },
+                Err(e) => ui::Notice {
+                    text: format!("the import's transaction stopped: {e}"),
+                    kind: ui::NoticeKind::Warning,
+                },
+            };
+            let _ = cx.update(|window, cx| ui::notice(window, cx, notice));
+        })
+        .detach();
+}
+
+// Imports on a fresh session of the spec's connection with its secrets and SSH settings; an
+// unknown host key asks once and retries. A failure is the text to show.
+async fn run_import(
+    spec: RunnerSpec,
+    req: ImportRequest,
+    progress: ImportProgress,
+) -> Result<Applied, String> {
+    let found = runner::resolve(&spec).await?;
+    let options = runner::shared_options(
+        &spec,
+        SessionOptions::default(),
+        found.ca,
+        found.key_passphrase,
+        found.proxy_secret,
+        found.ssh_secrets,
+    );
+    let attempt = || {
+        data_import::import_file(
+            &spec.workspace,
+            &found.conn,
+            found.secret.clone(),
+            options.clone(),
+            req.clone(),
+            &progress,
+        )
+    };
+    let unknown = |e: &ImportError| {
+        let ImportError::Connect(c) = e else {
+            return None;
+        };
+        ssh::unknown_key(&spec.connection, c)
+    };
+    with_trust(&spec.ssh.gate, unknown, attempt)
+        .await
+        .map_err(|g| failure_text(&spec, g))
+}
+
+/// The text of a failed describe or import: a connect failure carries its SSH fix, an untrusted
+/// host key says so, and any other failure is the import's own text.
+pub(crate) fn failure_text(spec: &RunnerSpec, gated: Gated<ImportError>) -> String {
+    match gated {
+        Gated::Failed(ImportError::Connect(c)) => {
+            ssh::connect_message(&spec.connection, &c, &spec.ssh)
+        }
+        Gated::Failed(e) => e.to_string(),
+        Gated::NotTrusted { host, port, answer } => {
+            ssh::not_trusted_text(&spec.connection, &host, port, answer)
+        }
+    }
 }
 
 impl Render for ImportDialog {
@@ -117,13 +327,42 @@ impl Render for ImportDialog {
         let mapping = self.mapping_rows(&this, cx);
         let problem = self.problem();
         let danger = cx.theme().danger;
+        let running = self.progress.as_ref().map(ImportProgress::sent);
         let run = Button::new("import-run")
             .primary()
             .label("Import")
             .h(px(32.))
             .disabled(
-                problem.is_some() || self.form.preview().is_none() || self.asked != self.answered,
-            );
+                problem.is_some()
+                    || running.is_some()
+                    || self.form.preview().is_none()
+                    || self.asked != self.answered,
+            )
+            .on_click(cx.listener(|dialog, _, window, cx| dialog.start(window, cx)));
+        let status = running.map(|sent| {
+            let text: SharedString = progress_text(sent).into();
+            let stop = self.progress.clone();
+            h_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .id("import-progress")
+                        .aria_label(text.clone())
+                        .test_support()
+                        .text_sm()
+                        .child(text),
+                )
+                .child(
+                    ui::secondary(Button::new("import-stop"))
+                        .label("Stop")
+                        .h(px(32.))
+                        .on_click(move |_, _, _| {
+                            if let Some(progress) = &stop {
+                                progress.cancel();
+                            }
+                        }),
+                )
+        });
         let close = ui::secondary(Button::new("import-close"))
             .label("Close")
             .h(px(32.))
@@ -142,7 +381,7 @@ impl Render for ImportDialog {
                     .child(options)
                     .child(section("Preview", preview, cx))
                     .child(section("Columns", mapping, cx))
-                    .children(problem.map(|text| {
+                    .children(self.failed.clone().or(problem).map(|text| {
                         div()
                             .id("import-error")
                             .aria_label(text.clone())
@@ -152,7 +391,13 @@ impl Render for ImportDialog {
                             .child(text)
                     })),
             )
-            .child(footer(cx).child(div().flex_1()).child(close).child(run))
+            .child(
+                footer(cx)
+                    .children(status)
+                    .child(div().flex_1())
+                    .child(close)
+                    .child(run),
+            )
     }
 }
 
