@@ -1270,6 +1270,7 @@ impl TabModel {
                 stmt,
                 sql,
                 columns,
+                ..
             } if run_id == self.run_id => {
                 self.mark_started(stmt);
                 let entry = self.entry(stmt);
@@ -1428,7 +1429,9 @@ impl TabModel {
             | Event::RunDone { .. }
             | Event::SettingsLost { .. }
             | Event::Target { .. }
-            | Event::Settling { .. } => {}
+            | Event::Settling { .. }
+            | Event::ExportProgress { .. }
+            | Event::ExportDone { .. } => {}
         }
     }
 

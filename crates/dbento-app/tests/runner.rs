@@ -80,7 +80,9 @@ async fn a_select_connects_lazily_and_streams() {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
-        | Event::SettleFailed { .. }) => panic!("{other:?}"),
+        | Event::SettleFailed { .. }
+        | Event::ExportProgress { .. }
+        | Event::ExportDone { .. }) => panic!("{other:?}"),
     }
     assert!(
         matches!(next(&ev).await, Event::Batch { run_id: 1, stmt: 0, batch } if batch.len() == 1)
@@ -111,7 +113,9 @@ async fn a_select_connects_lazily_and_streams() {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
-        | Event::SettleFailed { .. }) => panic!("{other:?}"),
+        | Event::SettleFailed { .. }
+        | Event::ExportProgress { .. }
+        | Event::ExportDone { .. }) => panic!("{other:?}"),
     }
     assert!(matches!(next(&ev).await, Event::RunDone { run_id: 1 }));
 }
@@ -155,7 +159,9 @@ async fn the_row_cap_truncates() {
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
-            | Event::SettleFailed { .. } => {}
+            | Event::SettleFailed { .. }
+            | Event::ExportProgress { .. }
+            | Event::ExportDone { .. } => {}
         }
     }
     assert_eq!(rows, 1000);
@@ -190,7 +196,9 @@ async fn a_failure_ends_the_script() {
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
-            | Event::SettleFailed { .. } => {}
+            | Event::SettleFailed { .. }
+            | Event::ExportProgress { .. }
+            | Event::ExportDone { .. } => {}
         }
     }
     assert_eq!(done.len(), 2, "{done:?}");
@@ -230,7 +238,9 @@ async fn connect_failure_is_reported_and_retried() {
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
-            | Event::SettleFailed { .. }) => panic!("{other:?}"),
+            | Event::SettleFailed { .. }
+            | Event::ExportProgress { .. }
+            | Event::ExportDone { .. }) => panic!("{other:?}"),
         }
         assert!(matches!(next(&ev).await, Event::RunDone { run_id } if run_id == id));
     }
@@ -313,7 +323,9 @@ async fn cancel_stops_a_long_statement() {
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
-            | Event::SettleFailed { .. } => {}
+            | Event::SettleFailed { .. }
+            | Event::ExportProgress { .. }
+            | Event::ExportDone { .. } => {}
         }
     }
 }
@@ -405,7 +417,9 @@ async fn unguarded_update_waits_and_skip_runs_nothing() {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
-        | Event::SettleFailed { .. }) => panic!("{other:?}"),
+        | Event::SettleFailed { .. }
+        | Event::ExportProgress { .. }
+        | Event::ExportDone { .. }) => panic!("{other:?}"),
     }
     r.send(Command::Confirm { run_id: 0, stmt: 0 }); // stale: ignored
     r.send(Command::Skip { run_id: 1, stmt: 0 });
@@ -456,7 +470,9 @@ async fn unguarded_update_waits_and_skip_runs_nothing() {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
-        | Event::SettleFailed { .. }) => panic!("{other:?}"),
+        | Event::SettleFailed { .. }
+        | Event::ExportProgress { .. }
+        | Event::ExportDone { .. }) => panic!("{other:?}"),
     }
     assert_eq!(fx.count("SELECT count(*) FROM t WHERE x = 0"), 3);
 }
@@ -502,7 +518,9 @@ async fn read_only_refuses_without_asking() {
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
-            | Event::SettleFailed { .. } => {}
+            | Event::SettleFailed { .. }
+            | Event::ExportProgress { .. }
+            | Event::ExportDone { .. } => {}
         }
     }
 }
@@ -550,7 +568,9 @@ async fn a_new_run_abandons_a_waiting_statement() {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
-        | Event::SettleFailed { .. }) => panic!("{other:?}"),
+        | Event::SettleFailed { .. }
+        | Event::ExportProgress { .. }
+        | Event::ExportDone { .. }) => panic!("{other:?}"),
     }
 }
 
@@ -587,7 +607,9 @@ async fn a_missing_keychain_secret_adds_the_hint() {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
-        | Event::SettleFailed { .. }) => panic!("{other:?}"),
+        | Event::SettleFailed { .. }
+        | Event::ExportProgress { .. }
+        | Event::ExportDone { .. }) => panic!("{other:?}"),
     }
 }
 
@@ -631,7 +653,9 @@ async fn a_legacy_password_gets_the_apps_confirm_hint() {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
-        | Event::SettleFailed { .. }) => panic!("{other:?}"),
+        | Event::SettleFailed { .. }
+        | Event::ExportProgress { .. }
+        | Event::ExportDone { .. }) => panic!("{other:?}"),
     }
 }
 
@@ -760,7 +784,9 @@ async fn a_new_run_mid_script_runs_no_further_statement() {
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
-            | Event::SettleFailed { .. } => {}
+            | Event::SettleFailed { .. }
+            | Event::ExportProgress { .. }
+            | Event::ExportDone { .. } => {}
         }
     }
     loop {
@@ -790,7 +816,9 @@ async fn a_new_run_mid_script_runs_no_further_statement() {
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
-            | Event::SettleFailed { .. } => {}
+            | Event::SettleFailed { .. }
+            | Event::ExportProgress { .. }
+            | Event::ExportDone { .. } => {}
         }
     }
 }
@@ -875,7 +903,9 @@ fn ends(events: Vec<Event>) -> Vec<StatementEnd> {
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
-            | Event::SettleFailed { .. } => None,
+            | Event::SettleFailed { .. }
+            | Event::ExportProgress { .. }
+            | Event::ExportDone { .. } => None,
         })
         .collect()
 }
@@ -932,7 +962,9 @@ async fn mysql_runs_asks_cancels_and_describes_a_keyless_table() {
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
-            | Event::SettleFailed { .. }) => panic!("{flavor}: {other:?}"),
+            | Event::SettleFailed { .. }
+            | Event::ExportProgress { .. }
+            | Event::ExportDone { .. }) => panic!("{flavor}: {other:?}"),
         }
         r.send(Command::Skip { run_id: 2, stmt: 0 });
         until_run_done(&ev, 2).await;

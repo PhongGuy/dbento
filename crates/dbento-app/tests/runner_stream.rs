@@ -382,7 +382,9 @@ fn done_elapsed(seen: &[Event]) -> Duration {
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
-            | Event::SettleFailed { .. } => None,
+            | Event::SettleFailed { .. }
+            | Event::ExportProgress { .. }
+            | Event::ExportDone { .. } => None,
         })
         .unwrap()
 }

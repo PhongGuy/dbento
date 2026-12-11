@@ -218,6 +218,7 @@ mod run_target;
 mod runner;
 mod runner_browse;
 mod runner_explain;
+mod runner_export;
 mod runner_lifecycle;
 mod runner_redis;
 mod runner_s3;
