@@ -4,7 +4,8 @@ use dbento_core::{Engine, ParamError, ParamValue, ParamValues, check_params, pla
 
 /// The flags as values for `sql` on `engine`, or why not, before anything connects. Each `set`
 /// entry splits at its first '='; one without '=' or with an empty NAME fails with the fixed
-/// text "a --param takes NAME=VALUE", which never repeats the argument.
+/// text "a --param takes NAME=VALUE", and a `nulls` entry with '=' with "a --param-null takes
+/// NAME only"; neither repeats the argument.
 pub(crate) fn values(
     engine: Engine,
     sql: &str,
@@ -29,7 +30,13 @@ pub(crate) fn values(
             Some(_) | None => anyhow::bail!("a --param takes NAME=VALUE"),
         }
     }
-    given.extend(nulls.iter().map(|key| (key.as_str(), ParamValue::Null)));
+    // A NAME with '=' is likely NAME=VALUE typed on the wrong flag, so it is never repeated.
+    for key in nulls {
+        if key.contains('=') {
+            anyhow::bail!("a --param-null takes NAME only");
+        }
+        given.push((key.as_str(), ParamValue::Null));
+    }
     // Keys naming nothing are gathered into one error; a second key for one placeholder
     // fails at once, since either value could be the one meant.
     let mut unused = Vec::new();

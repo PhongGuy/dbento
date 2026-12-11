@@ -101,6 +101,14 @@ fn a_malformed_param_never_echoes_its_value() {
     assert!(!err.contains("hunter2"), "{err}");
 }
 
+#[test]
+fn a_param_null_with_a_value_never_echoes_it() {
+    let (code, err) = offline("pg", "SELECT :pw", &["--param-null", "pw=hunter2-secret"]);
+    assert_eq!(code, Some(3), "{err}");
+    assert!(err.contains("a --param-null takes NAME only"), "{err}");
+    assert!(!err.contains("hunter2"), "{err}");
+}
+
 #[cfg(feature = "duckdb")]
 #[test]
 fn duckdb_refuses_params_before_opening() {
