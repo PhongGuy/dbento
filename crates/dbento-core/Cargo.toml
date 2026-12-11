@@ -192,6 +192,7 @@ tar.workspace = true
 flate2.workspace = true
 fast-socks5.workspace = true
 hickory-proto.workspace = true
+proptest.workspace = true
 
 [[bin]]
 name = "dbento-test-bridge"

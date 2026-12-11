@@ -2965,6 +2965,7 @@ dependencies = [
  "pkcs8",
  "proc-macro2",
  "process-wrap 11.0.0",
+ "proptest",
  "redis",
  "regex",
  "regex-automata",
