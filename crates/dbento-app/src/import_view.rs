@@ -16,7 +16,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, ElementId, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
-    TestSupportExt as _, WeakEntity, Window, div, px,
+    TestSupportExt as _, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::confirm::{ask, dialog_top, footer, frame, title_row};
@@ -101,8 +101,17 @@ impl ImportDialog {
         &self.form
     }
 
+    // Whether an import is in flight; its request was taken from the current options and
+    // mapping, so they stay put until it ends.
+    fn locked(&self) -> bool {
+        self.progress.is_some()
+    }
+
     // Applies one option change and reads the preview again under it.
     fn change(&mut self, edit: impl FnOnce(&mut ImportForm), cx: &mut Context<Self>) {
+        if self.locked() {
+            return;
+        }
         edit(&mut self.form);
         self.failed = None;
         self.reread(cx);
@@ -137,6 +146,9 @@ impl ImportDialog {
 
     // Points file column `column` at `table_column`, or skips it.
     fn pick(&mut self, column: usize, table_column: Option<String>, cx: &mut Context<Self>) {
+        if self.locked() {
+            return;
+        }
         self.form.set_mapping(column, table_column);
         cx.notify();
     }
@@ -513,8 +525,10 @@ impl ImportDialog {
                 .child(div().w(px(96.)).text_sm().child(label))
                 .child(control)
         };
+        // Mid-run the controls dim; `change` refuses their picks until the run ends.
         v_flex()
             .gap_2()
+            .when(self.locked(), |d| d.opacity(0.5))
             .child(row("First row", header.into_any_element()))
             .child(row("Delimiter", delimiter.into_any_element()))
             .child(row("Quote", quote.into_any_element()))
@@ -585,6 +599,7 @@ impl ImportDialog {
         let table: Arc<[String]> = self.form.table_columns().into();
         let names = self.form.file_column_labels();
         let mapping = self.form.mapping();
+        let locked = self.locked();
         let muted = cx.theme().muted_foreground;
         v_flex()
             .id("import-mapping")
@@ -617,7 +632,8 @@ impl ImportDialog {
                                 .ghost()
                                 .xsmall()
                                 .label(shown)
-                                .dropdown_caret(true),
+                                .dropdown_caret(true)
+                                .disabled(locked),
                         )
                         .dropdown_menu(move |menu, _, _| {
                             map_menu(menu, &this, i, &table, current.as_deref())

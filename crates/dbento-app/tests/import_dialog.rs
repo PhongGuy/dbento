@@ -366,6 +366,41 @@ fn stop_rolls_back_a_running_import(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_options_and_mapping_are_locked_while_an_import_runs(cx: &mut TestAppContext) {
+    let o = opened(cx, "");
+    run(cx, &o, &million());
+    wait_real(cx, "the run", |cx| present(cx, o.win, "import-progress"));
+    let form = |cx: &mut TestAppContext| {
+        o.shell.read_with(cx, |s, cx| {
+            let f = s.import_form(cx).unwrap();
+            (f.header, f.delimiter, f.mapping().to_vec())
+        })
+    };
+    let before = form(cx);
+    click_id(cx, o.win, "import-header-off");
+    click_id(cx, o.win, "import-delim-semicolon");
+    assert_eq!(
+        form(cx),
+        before,
+        "a click on an option does nothing mid-run"
+    );
+    let map_disabled = cx
+        .update_window(o.win, |_, w, cx| {
+            w.render_frame(cx);
+            w.try_find(("import-map", 1usize))
+                .map(|e| e.disabled() == Some(true))
+        })
+        .unwrap();
+    assert_eq!(map_disabled, Some(true), "the mapping is disabled mid-run");
+    click_id(cx, o.win, "import-stop");
+    wait_real(cx, "the cancel", |cx| {
+        label_of(cx, o.win, "import-error").is_some_and(|e| e.starts_with("cancelled after"))
+    });
+    click_id(cx, o.win, "import-header-off");
+    assert!(!form(cx).0, "the options are back once the run has ended");
+}
+
+#[gpui_kit::test]
 fn closing_a_running_import_rolls_it_back(cx: &mut TestAppContext) {
     let o = opened(cx, "");
     run(cx, &o, &million());
