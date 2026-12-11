@@ -5,8 +5,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use dbento_app::runner::{Command, Event, ExportFailed, Runner, StatementEnd, spawn_on};
-use dbento_core::Writes;
 use dbento_core::export::{ExportError, ExportFormat, ExportOptions};
+use dbento_core::{ExecuteError, ParamName, ParamValue, ParamValues, Writes};
 
 /// 3,000,000 rows: an export of it is still streaming when a test cancels it.
 const HUGE: &str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 3000000) SELECT x FROM r";
@@ -19,10 +19,11 @@ fn export(export_id: u64, session_gen: u64, sql: &str, path: &Path) -> Command {
         export_id,
         session_gen,
         sql: sql.into(),
-        format: ExportFormat::Csv,
+        format: Box::new(ExportFormat::Csv),
         path: path.to_path_buf(),
         options,
         expect_columns: Vec::new(),
+        params: ParamValues::default(),
     }
 }
 
@@ -437,4 +438,40 @@ async fn a_hang_up_cancels_the_export_answers_it_and_ends_the_runner() {
         before,
         "no file and no temp file is left"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_binds_the_values_it_carries_and_fails_unbound_without_them() {
+    let fx = fixture("CREATE TABLE t(a); INSERT INTO t VALUES (1),(2),(3)", "");
+    let r = spawn_on(&here(), spec(&fx, "lite"));
+    let ev = r.events();
+    let session_gen = connect(&r).await;
+    let sql = "SELECT a FROM t WHERE a >= :lo ORDER BY a";
+    let out = fx.dir.path().join("bound.csv");
+    let mut values = ParamValues::default();
+    values.set(ParamName::Named(":lo".into()), ParamValue::Text("2".into()));
+    let mut bound = export(1, session_gen, sql, &out);
+    if let Command::Export { params, .. } = &mut bound {
+        *params = values;
+    }
+    r.send(bound);
+    let (seen, _) = until_event(&ev, |e| matches!(e, Event::ExportDone { export_id: 1, .. })).await;
+    assert!(
+        matches!(done_with(&seen, 1), Some(Ok(s)) if s.rows == 2),
+        "{seen:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "a\n2\n3\n");
+    let missing = fx.dir.path().join("unbound.csv");
+    r.send(export(2, session_gen, sql, &missing));
+    let (seen, _) = until_event(&ev, |e| matches!(e, Event::ExportDone { export_id: 2, .. })).await;
+    assert!(
+        matches!(
+            done_with(&seen, 2),
+            Some(Err(ExportFailed::Export(ExportError::Execute(
+                ExecuteError::UnboundParameters { .. }
+            ))))
+        ),
+        "{seen:?}"
+    );
+    assert!(!missing.exists(), "the file was written");
 }

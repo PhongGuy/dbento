@@ -9,7 +9,9 @@ use dbento_core::export::{
     ExportCancel, ExportError, ExportFormat, ExportJob, ExportOptions, ExportProgress,
     ExportRefusal, export_statement,
 };
-use dbento_core::{ExecuteError, Limits, Session, SessionOptions};
+use dbento_core::{
+    ExecuteError, Limits, ParamName, ParamValue, ParamValues, Session, SessionOptions,
+};
 
 /// 2,000,000 rows: still streaming when a test cancels or drops the export.
 const HUGE: &str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 2000000) SELECT x FROM r";
@@ -25,6 +27,44 @@ fn csv(sql: &str, path: &Path) -> ExportJob {
 }
 
 fn quiet(_: ExportProgress) {}
+
+/// Values by name, as a parameterized run gave them.
+fn values(pairs: &[(&str, &str)]) -> ParamValues {
+    let mut v = ParamValues::default();
+    for (name, value) in pairs {
+        v.set(
+            ParamName::Named((*name).into()),
+            ParamValue::Text((*value).into()),
+        );
+    }
+    v
+}
+
+/// Exports `sql` bound with `params` and expects the file to hold `want`; a value only another
+/// statement of the run used rides along and is ignored.
+async fn exports_bound(s: &mut Session, dir: &Path, sql: &str, params: ParamValues, want: &str) {
+    let out = dir.join("bound.csv");
+    let job = csv(sql, &out).with_params(params);
+    let summary = export_statement(s, job, &ExportCancel::new(), &quiet)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), want, "{sql}");
+    assert_eq!(summary.rows, want.lines().count() as u64 - 1, "{sql}");
+}
+
+/// Exports `sql` without values: the export fails as unbound and writes nothing.
+async fn refuses_unbound(s: &mut Session, dir: &Path, sql: &str, label: &str) {
+    let out = dir.join("unbound.csv");
+    let r = export_statement(s, csv(sql, &out), &ExportCancel::new(), &quiet).await;
+    match r {
+        Err(ExportError::Execute(ExecuteError::UnboundParameters { names })) => {
+            assert_eq!(names, vec![label.to_owned()], "{sql}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!out.exists(), "the file was written");
+    assert!(temps(dir).is_empty(), "a temp file was left");
+}
 
 /// Temp files an export left in `dir`.
 fn temps(dir: &Path) -> Vec<String> {
@@ -349,4 +389,50 @@ async fn a_postgres_export_cannot_advance_a_sequence() {
     assert_eq!(summary.rows, 1);
     assert_eq!(std::fs::read_to_string(&out).unwrap(), "one\n1\n");
     writes_again(&mut s).await;
+}
+
+#[tokio::test]
+async fn a_sqlite_export_binds_the_run_s_values_and_refuses_without_them() {
+    let fx = sqlite_fixture("CREATE TABLE t(a); INSERT INTO t VALUES (1),(2),(3)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let sql = "SELECT a FROM t WHERE a >= :lo ORDER BY a";
+    let params = values(&[(":lo", "2"), (":hi", "9")]);
+    exports_bound(&mut s, fx.dir.path(), sql, params, "a\n2\n3\n").await;
+    refuses_unbound(&mut s, fx.dir.path(), sql, ":lo").await;
+    writes_again(&mut s).await;
+}
+
+#[tokio::test]
+async fn a_postgres_export_binds_the_run_s_values_and_refuses_without_them() {
+    let fx = pg_fixture("").await;
+    fx.db
+        .admin()
+        .await
+        .batch_execute("CREATE TABLE t(a int); INSERT INTO t VALUES (1),(2),(3)")
+        .await
+        .unwrap();
+    let mut s = fx.session(SessionOptions::default()).await;
+    let sql = "SELECT a FROM t WHERE a >= :lo ORDER BY a";
+    let params = values(&[(":lo", "2"), (":hi", "9")]);
+    exports_bound(&mut s, fx.dir.path(), sql, params, "a\n2\n3\n").await;
+    refuses_unbound(&mut s, fx.dir.path(), sql, ":lo").await;
+    writes_again(&mut s).await;
+}
+
+#[cfg(feature = "duckdb")]
+#[tokio::test]
+async fn values_on_an_engine_that_cannot_bind_them_are_refused() {
+    let fx = crate::support::duckdb_fixture("CREATE TABLE t(a INTEGER)", "read_only = true\n");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let out = fx.dir.path().join("duck.csv");
+    let job = csv("SELECT a FROM t", &out).with_params(values(&[(":lo", "2")]));
+    let r = export_statement(&mut s, job, &ExportCancel::new(), &quiet).await;
+    assert!(
+        matches!(
+            r,
+            Err(ExportError::Refused(ExportRefusal::ParamsUnsupported))
+        ),
+        "{r:?}"
+    );
+    assert!(!out.exists(), "the file was written");
 }

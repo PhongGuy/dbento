@@ -309,6 +309,9 @@ pub enum ExportRefusal {
     /// The statement's columns differ from those shown.
     #[error("the statement now returns other columns")]
     ColumnsChanged,
+    /// The run bound parameter values, which this engine cannot bind.
+    #[error("this engine cannot bind the run's parameters")]
+    ParamsUnsupported,
 }
 
 /// Streams rows of one result to `W` as one format. Rows go out as they arrive, through a

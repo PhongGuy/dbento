@@ -1640,8 +1640,8 @@ impl PgDriver {
     }
 
     /// A script whose statements run in the read-only wrapper, as on a read-only session.
-    pub(crate) fn start_read_only_script(&mut self, sql: &str) -> PgScript {
-        let mut script = self.start_script(sql);
+    pub(crate) fn start_read_only_script(&mut self, sql: &str, values: ParamValues) -> PgScript {
+        let mut script = self.start_script_with(sql, values);
         script.read_only = true;
         script
     }

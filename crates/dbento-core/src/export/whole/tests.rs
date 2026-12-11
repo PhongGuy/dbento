@@ -108,16 +108,29 @@ async fn a_writable_sqlite_statement_runs_under_query_only_and_the_session_write
         "{mode:?}"
     );
     assert!(
-        drain(s.read_only_script("INSERT INTO t VALUES (2)", &mode))
-            .await
-            .is_err()
+        drain(s.read_only_script(
+            "INSERT INTO t VALUES (2)",
+            &mode,
+            &crate::ParamValues::default()
+        ))
+        .await
+        .is_err()
     );
-    let read = drain(s.read_only_script("SELECT CAST(count(*) AS TEXT) FROM t", &mode)).await;
+    let read = drain(s.read_only_script(
+        "SELECT CAST(count(*) AS TEXT) FROM t",
+        &mode,
+        &crate::ParamValues::default(),
+    ))
+    .await;
     assert_eq!(read.unwrap(), [["1"]]);
     assert!(
-        drain(s.read_only_script("SELECT * FROM missing", &mode))
-            .await
-            .is_err()
+        drain(s.read_only_script(
+            "SELECT * FROM missing",
+            &mode,
+            &crate::ParamValues::default()
+        ))
+        .await
+        .is_err()
     );
     s.end_read_only(mode).await.unwrap();
     drain(s.script("INSERT INTO t VALUES (3)")).await.unwrap();
@@ -175,7 +188,12 @@ async fn a_postgres_wrapper_refuses_nextval() {
     let (db, _dir, mut s) = pg("CREATE SEQUENCE s").await;
     let mode = s.begin_read_only().await.unwrap();
     assert!(matches!(mode, ReadOnlyMode::PgWrapper), "{mode:?}");
-    let r = drain(s.read_only_script("SELECT nextval('s')::text", &mode)).await;
+    let r = drain(s.read_only_script(
+        "SELECT nextval('s')::text",
+        &mode,
+        &crate::ParamValues::default(),
+    ))
+    .await;
     assert!(
         matches!(&r, Err(ExecuteError::ReadOnlyViolation { .. })),
         "{r:?}"
@@ -200,12 +218,18 @@ async fn a_postgres_wrapper_sees_the_session_s_temp_tables_and_settings() {
     let mode = s.begin_read_only().await.unwrap();
     let sql = "SELECT v::text, current_setting('application_name') FROM tt";
     assert_eq!(
-        drain(s.read_only_script(sql, &mode)).await.unwrap(),
+        drain(s.read_only_script(sql, &mode, &crate::ParamValues::default()))
+            .await
+            .unwrap(),
         [["7", "export_probe"]]
     );
-    let flag = drain(s.read_only_script("SHOW transaction_read_only", &mode))
-        .await
-        .unwrap();
+    let flag = drain(s.read_only_script(
+        "SHOW transaction_read_only",
+        &mode,
+        &crate::ParamValues::default(),
+    ))
+    .await
+    .unwrap();
     assert_eq!(flag, [["on"]]);
 }
 

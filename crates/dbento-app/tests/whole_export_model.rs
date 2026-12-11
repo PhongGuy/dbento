@@ -3,7 +3,9 @@ use crate::support::{fixture, init_tokio, ready, spec, wait_real};
 use dbento_app::export::{ExportEnd, SESSION_REOPENED, file_options, whole_export_notice};
 use dbento_app::tab_model::{Fence, SWITCH_WHILE_RUNNING, SwitchBlocked, TabModel};
 use dbento_core::export::{ExportFormat, ExportRefusal, InsertTarget};
-use dbento_core::{Engine, ExplainMode, RelationRef, explain_request};
+use dbento_core::{
+    Engine, ExplainMode, ParamName, ParamValue, ParamValues, RelationRef, explain_request,
+};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
 const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, x); INSERT INTO t(x) VALUES (1),(2),(3);";
@@ -390,4 +392,38 @@ fn whole_export_notices_say_what_happened_to_the_file() {
         .0,
         format!("Export failed: {SESSION_REOPENED}; big.csv was not changed")
     );
+}
+
+#[gpui_kit::test]
+fn a_whole_export_binds_the_values_of_the_run_that_produced_it(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let m = model(cx, &fx);
+    // Each statement takes only its own value; the export of either binds the run's values.
+    let sql =
+        "SELECT x FROM t WHERE x >= :lo ORDER BY x; SELECT x FROM t WHERE x <= :hi ORDER BY x";
+    let mut values = ParamValues::default();
+    values.set(ParamName::Named(":lo".into()), ParamValue::Text("2".into()));
+    values.set(ParamName::Named(":hi".into()), ParamValue::Text("1".into()));
+    m.update(cx, |m, cx| m.request_run_with(sql.into(), 0, values, cx));
+    wait_real(cx, "the run", |cx| m.read_with(cx, |m, _| !m.running()));
+    for (stmt, name, want) in [(0, "lo.csv", "x\n2\n3\n"), (1, "hi.csv", "x\n1\n")] {
+        let out = fx.dir.path().join(name);
+        let to = out.clone();
+        assert!(
+            m.update(cx, |m, cx| m.start_export(
+                stmt,
+                ExportFormat::Csv,
+                to,
+                file_options(Engine::Sqlite),
+                cx
+            )),
+            "export {stmt} starts"
+        );
+        wait_real(cx, "the end", |cx| {
+            m.read_with(cx, |m, _| m.export_end().is_some())
+        });
+        let end = m.update(cx, |m, _| m.take_export_end()).unwrap();
+        assert!(matches!(end, ExportEnd::Done { .. }), "{end:?}");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), want, "{name}");
+    }
 }

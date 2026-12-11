@@ -1573,10 +1573,28 @@ impl Session {
     }
 
     /// A one-statement script in `mode`: Postgres `PgWrapper` forces the read-only wrapper.
-    pub(crate) fn read_only_script<'s>(&'s mut self, sql: &str, mode: &ReadOnlyMode) -> Script<'s> {
-        if let (SessionInner::Postgres(d), ReadOnlyMode::PgWrapper) = (&mut self.inner, mode) {
+    /// Postgres and SQLite always bind from `values`, so a placeholder without a value fails as
+    /// unbound and a value the statement does not take is ignored; other engines bind nothing.
+    pub(crate) fn read_only_script<'s>(
+        &'s mut self,
+        sql: &str,
+        mode: &ReadOnlyMode,
+        values: &crate::ParamValues,
+    ) -> Script<'s> {
+        if let SessionInner::Postgres(d) = &mut self.inner {
+            let script = if matches!(mode, ReadOnlyMode::PgWrapper) {
+                d.start_read_only_script(sql, values.clone())
+            } else {
+                d.start_script_with(sql, values.clone())
+            };
             return Script {
-                inner: ScriptInner::Postgres(d.start_read_only_script(sql)),
+                inner: ScriptInner::Postgres(script),
+                _session: PhantomData,
+            };
+        }
+        if let SessionInner::Sqlite(d) = &mut self.inner {
+            return Script {
+                inner: ScriptInner::Sqlite(d.start_script_with(sql, values.clone())),
                 _session: PhantomData,
             };
         }

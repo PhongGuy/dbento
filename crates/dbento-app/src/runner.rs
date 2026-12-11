@@ -147,11 +147,14 @@ pub enum Command {
         /// The generation of the session that produced the result; another one refuses it.
         session_gen: u64,
         sql: String,
-        format: ExportFormat,
+        /// Boxed: an INSERT target would make every `Command` as large.
+        format: Box<ExportFormat>,
         path: PathBuf,
         options: ExportOptions,
         /// The column names an INSERT target was built for; empty for other formats.
         expect_columns: Vec<String>,
+        /// The values the result's run bound to its placeholders.
+        params: ParamValues,
     },
     /// Cancel export `export_id`; ignored when it is not running.
     CancelExport { export_id: u64 },
@@ -487,12 +490,13 @@ async fn run(
             path,
             options,
             expect_columns,
+            params,
         } = command
         {
             // An export re-runs a shown result, so it never connects: a session other than the
             // one that produced the result could see other data or settings.
             let after = if wanted == session_gen && session.is_some() {
-                let job = ExportJob::new(sql, format, path, options);
+                let job = ExportJob::new(sql, *format, path, options).with_params(params);
                 let job = if expect_columns.is_empty() {
                     job
                 } else {

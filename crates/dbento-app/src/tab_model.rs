@@ -137,6 +137,8 @@ pub struct WholeExport {
     pub session_gen: u64,
     /// The result is parked, so the export also stops it fetching.
     pub parked: bool,
+    /// The values the result's run bound, which the re-run binds again.
+    pub params: ParamValues,
 }
 
 /// The export in flight: its id, destination and rows written so far.
@@ -1149,12 +1151,22 @@ impl TabModel {
         }
         let parked = matches!(self.cap_view(r.stmt), Some(CapView::Parked { .. }))
             || self.paused == Some(r.stmt);
+        // SQLite reports a bound statement's text with NULL for each placeholder, so a run with
+        // values re-runs its own slice of the run text, placeholders and all.
+        let sql = match &self.run_text {
+            Some((engine, text)) if !self.run_params.is_empty() => text
+                [result_ranges(*engine, text).get(r.stmt)?.clone()]
+            .trim()
+            .to_owned(),
+            Some(_) | None => r.sql.clone(),
+        };
         Some(WholeExport {
-            sql: r.sql.clone(),
+            sql,
             columns: columns.iter().map(|c| c.name().to_owned()).collect(),
             engine,
             session_gen: r.session_gen,
             parked,
+            params: self.run_params.clone(),
         })
     }
 
@@ -1178,10 +1190,11 @@ impl TabModel {
             export_id: id,
             session_gen: whole.session_gen,
             sql: whole.sql,
-            format,
+            format: Box::new(format),
             path: path.clone(),
             options,
             expect_columns: whole.columns,
+            params: whole.params,
         });
         self.export = Some(RunningExport { id, path, rows: 0 });
         self.export_end = None;

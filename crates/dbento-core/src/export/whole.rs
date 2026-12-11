@@ -15,8 +15,8 @@ use super::RowWritten;
 use super::{ExportError, ExportFormat, ExportOptions, ExportRefusal, ExportSummary, ExportWriter};
 use crate::session::ReadOnlyMode;
 use crate::{
-    CancelHandle, ColumnInfo, Engine, ExecuteError, Limits, ReadOnlyEnforcement, ResultBatch,
-    Session, Writes,
+    CancelHandle, ColumnInfo, Engine, ExecuteError, Limits, ParamValues, ReadOnlyEnforcement,
+    ResultBatch, Session, Writes,
 };
 
 /// Whether a whole-result export may re-run a statement.
@@ -133,6 +133,7 @@ pub struct ExportJob {
     path: PathBuf,
     options: ExportOptions,
     expect: Option<Vec<String>>,
+    params: ParamValues,
     #[cfg(test)]
     sheet_rows: Option<u32>,
     #[cfg(test)]
@@ -153,6 +154,7 @@ impl ExportJob {
             path: path.into(),
             options,
             expect: None,
+            params: ParamValues::default(),
             #[cfg(test)]
             sheet_rows: None,
             #[cfg(test)]
@@ -164,6 +166,13 @@ impl ExportJob {
     /// `ColumnsChanged`.
     pub fn expect_columns(mut self, names: Vec<String>) -> Self {
         self.expect = Some(names);
+        self
+    }
+
+    /// The values the result's run bound; the re-run binds those its statement takes and
+    /// ignores the rest. Empty binds nothing.
+    pub fn with_params(mut self, params: ParamValues) -> Self {
+        self.params = params;
         self
     }
 
@@ -325,7 +334,8 @@ async fn pump(
     if session.engine() == Engine::Sqlite && names_pragma(&job.sql) {
         return Err(ExportError::Refused(ExportRefusal::NoColumns));
     }
-    let mut script = session.read_only_script(&job.sql, mode);
+    let binds = matches!(session.engine(), Engine::Postgres | Engine::Sqlite);
+    let mut script = session.read_only_script(&job.sql, mode, &job.params);
     let mut pending = match script.next().await {
         None => return Err(ExportError::Refused(ExportRefusal::NotOneStatement)),
         Some(Err(e)) => return Err(execute_error(e)),
@@ -342,6 +352,10 @@ async fn pump(
     // and PRAGMA query_only = 0 change the user's session.
     if class.transaction_control || pending.column_count() == Some(0) {
         return Err(ExportError::Refused(ExportRefusal::NoColumns));
+    }
+    // Values the engine would silently drop would export other rows than the result showed.
+    if !binds && !job.params.is_empty() {
+        return Err(ExportError::Refused(ExportRefusal::ParamsUnsupported));
     }
     if cancel.is_cancelled() {
         return Err(ExportError::Cancelled { rows: 0 });
