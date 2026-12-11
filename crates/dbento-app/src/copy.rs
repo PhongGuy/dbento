@@ -204,8 +204,7 @@ pub enum CopyFormat {
     },
 }
 
-/// Rows `rows` and data columns `cols` of `store` as `format`; the renderer `copy_as` and
-/// `export::export_text` share. Rows past the loaded ones, unknown columns, a row missing a cell
+/// Rows `rows` and data columns `cols` of `store` as `format`, as `copy_as` renders them. Rows past the loaded ones, unknown columns, a row missing a cell
 /// (as in `copy_text`) are left out, and an INSERT row holding a value it cannot write becomes a
 /// comment naming the column; `headers` adds a header line to TSV and CSV, while the other
 /// formats always name columns.

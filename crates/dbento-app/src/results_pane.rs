@@ -2,10 +2,12 @@
 //! default the last with columns), its footer, and the tab's connection or session error.
 
 use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use dbento_core::export::{ExportFormat, ExportFormatKind, InsertTarget};
 use dbento_core::{
     ColumnInfo, EditValue, Engine, EnvUse, Outcome, RelationKind, RelationRef, Sort,
     named_source_columns, quote_ident,
@@ -32,11 +34,12 @@ use crate::browse::{BrowseEvent, and_filter};
 use crate::catalog::CatalogQuery;
 use crate::confirm::{self, ChoiceStyle};
 use crate::copy::{
-    CopyBlock, CopyCells, CopyFormat, copy_as, copy_block, insert_refusal, range_block,
-    selection_block,
+    CopyBlock, CopyCells, CopyFormat, copy_as, copy_block, insert_refusal, insert_target,
+    range_block, selection_block,
 };
 use crate::export::{
-    Done, Rest, chosen_path, export_format, export_notice, export_text, write_export,
+    Done, Rest, chosen_path, export_file_name, export_kind, export_notice, export_rows,
+    failed_notice,
 };
 use crate::grid::{ColumnView, GridSelection, ResultsDelegate, data_col, loaded_selection};
 use crate::grid_menu::{
@@ -1399,6 +1402,35 @@ impl ResultsPane {
     /// reconnect keeps its own column names. A notice says why nothing was copied.
     pub fn copy_selection_as_insert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let stmt = self.table.read(cx).delegate().stmt;
+        self.with_insert_columns(
+            stmt,
+            window,
+            cx,
+            Self::finish_insert_copy,
+            insert_copy_failed,
+        );
+    }
+
+    /// Resolves which table column each of result `stmt`'s columns writes, as Copy as INSERT does:
+    /// at once from `named_source_columns` or the epoch rule, else through `model.source_columns`.
+    /// After every await, and before calling `then` or `failed`, it re-checks that the run id and
+    /// the shown statement are still the ones it started with; if either changed, it drops the
+    /// request silently, a failed answer included. A failed answer for the current run calls `failed`.
+    fn with_insert_columns(
+        &mut self,
+        stmt: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(
+            &mut Self,
+            Engine,
+            RelationRef,
+            Vec<Option<String>>,
+            &mut Window,
+            &mut Context<Self>,
+        ) + 'static,
+        failed: impl FnOnce(&str, &mut Window, &mut App) + 'static,
+    ) {
         let m = self.model.read(cx);
         let Some((engine, table)) = insert_table(m, stmt) else {
             return;
@@ -1407,15 +1439,18 @@ impl ResultsPane {
             return;
         };
         let columns: Arc<[ColumnInfo]> = result.store.columns().into();
-        let run = m.run_id();
+        let shown = (m.run_id(), stmt);
         // Only the session the result ran on can name its sources: another connection's
         // catalog reads the same OIDs as other tables, so the result's own labels stand.
         let names = named_source_columns(&table, &columns).or_else(|| {
             (result.epoch != m.epoch())
                 .then(|| columns.iter().map(|c| Some(c.name().to_owned())).collect())
         });
+        if self.shown_result(cx) != shown {
+            return;
+        }
         if let Some(names) = names {
-            self.finish_insert_copy((run, stmt), engine, table, names, window, cx);
+            then(self, engine, table, names, window, cx);
             return;
         }
         let asked = self
@@ -1423,40 +1458,45 @@ impl ResultsPane {
             .update(cx, |m, cx| m.source_columns(table.clone(), columns, cx));
         let answer = match asked {
             Ok(answer) => answer,
-            Err(e) => return insert_copy_failed(&e, window, cx),
+            Err(e) => return failed(&e, window, cx),
         };
         cx.spawn_in(window, async move |this, cx| {
-            // The runner drops a request that meets a run in progress.
+            // The runner drops a request that meets a run in progress, which is also the only
+            // time it answers for a replaced run, so the re-check below silences that answer.
             let named =
                 (answer.recv().await).unwrap_or_else(|_| Err("wait for the run to finish".into()));
-            let _ = this.update_in(cx, |p, window, cx| match named {
-                Ok(names) => p.finish_insert_copy((run, stmt), engine, table, names, window, cx),
-                Err(e) => insert_copy_failed(&e, window, cx),
+            let _ = this.update_in(cx, |p, window, cx| {
+                if p.shown_result(cx) != shown {
+                    return;
+                }
+                match named {
+                    Ok(names) => then(p, engine, table, names, window, cx),
+                    Err(e) => failed(&e, window, cx),
+                }
             });
         })
         .detach();
     }
 
-    /// Copies the selection of `shown` (run id, statement) into `table` with result columns
-    /// written as `columns` names them; a newer run or another statement shown meanwhile copies
-    /// nothing, and a selection with no column of the table, or holding a value with no SQL
-    /// literal, gives a notice instead.
+    /// The current run id and the statement the grid shows.
+    fn shown_result(&self, cx: &App) -> (u64, usize) {
+        (
+            self.model.read(cx).run_id(),
+            self.table.read(cx).delegate().stmt,
+        )
+    }
+
+    /// Copies the selection into `table` with result columns written as `columns` names them;
+    /// a selection with no column of the table, or holding a value with no SQL literal, gives a
+    /// notice instead.
     fn finish_insert_copy(
         &mut self,
-        shown: (u64, usize),
         engine: Engine,
         table: RelationRef,
         columns: Vec<Option<String>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if (
-            self.model.read(cx).run_id(),
-            self.table.read(cx).delegate().stmt,
-        ) != shown
-        {
-            return;
-        }
         let format = CopyFormat::Insert {
             engine,
             table,
@@ -1503,9 +1543,10 @@ impl ResultsPane {
         ))
     }
 
-    /// Asks for a file in the workspace folder and writes result `stmt`'s loaded rows there,
-    /// as the file's extension asks (`export::export_format`), off the main thread; a notice
-    /// says how it went and whether the result has rows the export left out. Nothing re-runs, and a run that replaced the rows meanwhile fails it.
+    /// Asks for a file in the workspace folder and writes result `stmt`'s loaded rows there in
+    /// the format the file's extension asks for (`export::export_kind`, CSV by default); a `.sql`
+    /// file names its INSERT columns as Copy as INSERT does first. A notice says how it went and
+    /// whether the result has rows the export left out. Nothing re-runs.
     fn export_result(&mut self, stmt: usize, window: &mut Window, cx: &mut Context<Self>) {
         let m = self.model.read(cx);
         if m.results()
@@ -1514,10 +1555,8 @@ impl ResultsPane {
         {
             return;
         }
-        let name = insert_table(m, stmt).map_or_else(
-            || "result.csv".to_owned(),
-            |(_, t)| format!("{}.csv", t.name()),
-        );
+        let table = insert_table(m, stmt).map(|(_, t)| t.name().to_owned());
+        let name = export_file_name(table.as_deref(), ExportFormatKind::Csv);
         let run = m.run_id();
         let reply = cx.prompt_for_new_path(m.spec().workspace.dir(), Some(&name));
         cx.spawn_in(window, async move |this, cx| {
@@ -1526,62 +1565,120 @@ impl ResultsPane {
                 Ok(Some(path)) => path,
                 Ok(None) => return,
                 Err(text) => {
-                    let notice = ui::Notice {
-                        text,
-                        kind: ui::NoticeKind::Warning,
-                    };
-                    let _ = this.update_in(cx, |_, window, cx| ui::notice(window, cx, notice));
+                    let _ = this.update_in(cx, |_, window, cx| warn(text, window, cx));
                     return;
                 }
             };
-            // Only the snapshot is taken here; rendering a large result would stall the window.
-            // A parked stream can Fetch all; a cut-short end or rows still arriving leave rows out too.
-            let Ok(snapshot) = this.update(cx, |this, cx| {
-                let m = this.model.read(cx);
-                let store = &m.results().get(stmt).filter(|_| m.run_id() == run)?.store;
-                let rest = match (m.cap_view(stmt), store.end()) {
-                    (Some(CapView::Parked { .. }), _) => Rest::Fetchable,
-                    (_, None | Some(StatementEnd::Truncated(_))) => Rest::Withheld,
-                    _ => Rest::None,
+            let _ = this.update_in(cx, |p, window, cx| {
+                let Some(format) =
+                    ExportFormat::from_kind(export_kind(ExportFormatKind::Csv, &path))
+                else {
+                    return p.export_as_insert(stmt, run, path, window, cx);
                 };
-                Some((store.snapshot(), rest))
-            }) else {
-                return;
-            };
-            let written = match snapshot {
-                Some((store, rest)) => {
-                    let (to, rows) = (path.clone(), store.rows());
-                    cx.background_spawn(async move {
-                        write_export(&to, &export_text(&store, export_format(&to)))
-                    })
-                    .await
-                    .map(|()| (rows, rest))
-                    .map_err(|e| e.to_string())
-                }
-                None => Err("the result changed while choosing the file".to_owned()),
-            };
-            let file = path.file_name().map_or_else(
-                || path.display().to_string(),
-                |f| f.to_string_lossy().into_owned(),
+                p.export_loaded(stmt, run, path, format, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Exports result `stmt` of run `run` to `path` as SQL INSERT into its single table, once
+    /// its columns are named. A run that replaced the result meanwhile drops it silently, as
+    /// Copy as INSERT does; a result with no table, or none of its columns, says so instead.
+    fn export_as_insert(
+        &mut self,
+        stmt: usize,
+        run: u64,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let m = self.model.read(cx);
+        if m.run_id() != run {
+            return;
+        }
+        let file = file_label(&path);
+        if insert_table(m, stmt).is_none() {
+            let text = format!(
+                "Nothing exported: {file} asks for SQL INSERT, but this result has no single table to insert into"
             );
-            let notice = match written {
-                Ok((rows, rest)) => ui::Notice {
-                    text: export_notice(
-                        &Done {
-                            rows,
-                            rest,
-                            sheet_full: false,
-                            cells_cut: 0,
-                        },
-                        &file,
+            return warn(text, window, cx);
+        }
+        let failed_file = file.clone();
+        self.with_insert_columns(
+            stmt,
+            window,
+            cx,
+            move |p, engine, table, columns, window, cx| {
+                let target = insert_target(engine, &table);
+                match InsertTarget::new(engine, table, columns) {
+                    Some(t) => {
+                        p.export_loaded(stmt, run, path, ExportFormat::Insert(t), window, cx)
+                    }
+                    None => warn(
+                        format!("Nothing exported: no column of the result comes from {target}"),
+                        window,
+                        cx,
                     ),
-                    kind: match rest {
-                        Rest::None => ui::NoticeKind::Success,
-                        Rest::Fetchable | Rest::Withheld => ui::NoticeKind::Warning,
-                    },
-                },
-                Err(e) => ui::Notice {
-                    text: format!("Export failed: {e}"),
+                }
+            },
+            move |reason, window, cx| warn(failed_notice(0, &failed_file, reason), window, cx),
+        );
+    }
+
+    /// Writes a snapshot of result `stmt`'s loaded rows to `path` as `format` off the main
+    /// thread, so a large result never stalls the window; a run that replaced the rows since
+    /// `run` fails it.
+    fn export_loaded(
+        &mut self,
+        stmt: usize,
+        run: u64,
+        path: PathBuf,
+        format: ExportFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let file = file_label(&path);
+        // A parked stream can Fetch all; a cut-short end or rows still arriving leave rows out too.
+        let m = self.model.read(cx);
+        let Some(store) = m
+            .results()
+            .get(stmt)
+            .filter(|_| m.run_id() == run)
+            .map(|r| &r.store)
+        else {
+            let text = "Export failed: the result changed while choosing the file".to_owned();
+            return warn(text, window, cx);
+        };
+        let rest = match (m.cap_view(stmt), store.end()) {
+            (Some(CapView::Parked { .. }), _) => Rest::Fetchable,
+            (_, None | Some(StatementEnd::Truncated(_))) => Rest::Withheld,
+            _ => Rest::None,
+        };
+        let store = store.snapshot();
+        cx.spawn_in(window, async move |this, cx| {
+            let written = cx
+                .background_spawn(async move { export_rows(&store, &format, &path) })
+                .await;
+            let notice = match written {
+                Ok(w) => {
+                    let done = Done {
+                        rows: w.rows,
+                        rest,
+                        sheet_full: w.sheet_full,
+                        cells_cut: w.cells_cut,
+                    };
+                    let whole = rest == Rest::None && !w.sheet_full && w.cells_cut == 0;
+                    ui::Notice {
+                        text: export_notice(&done, &file),
+                        kind: if whole {
+                            ui::NoticeKind::Success
+                        } else {
+                            ui::NoticeKind::Warning
+                        },
+                    }
+                }
+                Err(f) => ui::Notice {
+                    text: failed_notice(f.rows, &file, &f.reason),
                     kind: ui::NoticeKind::Warning,
                 },
             };
@@ -3482,6 +3579,20 @@ fn grid_menu(
         }
     }
     menu
+}
+
+/// Shows `text` as a warning notice.
+fn warn(text: String, window: &mut Window, cx: &mut App) {
+    let kind = ui::NoticeKind::Warning;
+    ui::notice(window, cx, ui::Notice { text, kind });
+}
+
+/// `path`'s file name for a notice, else the whole path.
+fn file_label(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |f| f.to_string_lossy().into_owned(),
+    )
 }
 
 /// The notice for a Copy as SQL INSERT whose column names could not be read.
