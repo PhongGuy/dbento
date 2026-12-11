@@ -436,6 +436,22 @@ impl SqliteDriver {
         }
     }
 
+    /// The connection's `query_only` before this call; sets it to `set` when given.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the whole-result export runner calls it next")
+    )]
+    pub(crate) async fn query_only(&mut self, set: Option<bool>) -> Result<bool, ExecuteError> {
+        self.on_worker(move |c| {
+            let was = c.query_row("PRAGMA query_only", [], |r| r.get::<_, bool>(0))?;
+            if let Some(on) = set {
+                c.pragma_update(None, "query_only", on)?;
+            }
+            Ok(was)
+        })
+        .await
+    }
+
     /// Runs `read` on the worker behind every earlier script, once they have settled.
     pub(crate) async fn introspect<T: Send + 'static>(
         &mut self,

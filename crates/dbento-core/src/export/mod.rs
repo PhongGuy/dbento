@@ -8,11 +8,13 @@ use crate::{CellRef, ColumnInfo, DocumentRef, ExecuteError, ResultBatch};
 
 mod insert;
 mod text;
+mod whole;
 mod xlsx;
 use insert::InsertRows;
 pub use insert::{InsertTarget, sql_literal};
 use text::TextFormat;
 pub use text::{cell_text, document_json, json_literal};
+pub use whole::{Availability, whole_result_export};
 use xlsx::XlsxSheet;
 
 #[cfg(test)]
