@@ -43,6 +43,9 @@ fn end_of(seen: &[Event], id: u64) -> Option<&StatementEnd> {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
+        | Event::Transaction { .. }
+        | Event::TransactionLost { .. }
+        | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. } => None,
     })
 }
@@ -277,6 +280,7 @@ async fn the_memory_budget_still_ends_a_fetch_all() {
         },
         confirm_writes: false,
         params: dbento_core::ParamValues::default(),
+        manual: false,
     });
     until_event(&ev, |e| parked_at(e, 1)).await;
     r.send(Command::Fetch {
@@ -328,6 +332,9 @@ async fn the_time_parked_at_the_cap_is_not_statement_time() {
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
+            | Event::Transaction { .. }
+            | Event::TransactionLost { .. }
+            | Event::TransactionFailed { .. }
             | Event::SettleFailed { .. } => None,
         })
         .unwrap();

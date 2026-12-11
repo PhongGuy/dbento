@@ -29,6 +29,7 @@ fn run(run_id: u64, sql: String, budget: u64) -> Command {
         },
         confirm_writes: false,
         params: dbento_core::ParamValues::default(),
+        manual: false,
     }
 }
 #[tokio::test(flavor = "multi_thread")]
@@ -182,6 +183,9 @@ async fn a_held_batch_past_the_budget_parks_and_stops_on_the_pull() {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
+        | Event::Transaction { .. }
+        | Event::TransactionLost { .. }
+        | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }) => {
             panic!("the held batch was sent or not weighed: {other:?}")
         }

@@ -27,6 +27,7 @@ fn run(run_id: u64, sql: &str) -> Command {
         },
         confirm_writes: false,
         params: dbento_core::ParamValues::default(),
+        manual: false,
     }
 }
 fn here() -> tokio::runtime::Handle {
@@ -81,6 +82,9 @@ async fn a_select_connects_lazily_and_streams() {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
+        | Event::Transaction { .. }
+        | Event::TransactionLost { .. }
+        | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }) => panic!("{other:?}"),
     }
     assert!(
@@ -112,6 +116,9 @@ async fn a_select_connects_lazily_and_streams() {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
+        | Event::Transaction { .. }
+        | Event::TransactionLost { .. }
+        | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }) => panic!("{other:?}"),
     }
     assert!(matches!(next(&ev).await, Event::RunDone { run_id: 1 }));
@@ -156,6 +163,9 @@ async fn the_row_cap_truncates() {
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
+            | Event::Transaction { .. }
+            | Event::TransactionLost { .. }
+            | Event::TransactionFailed { .. }
             | Event::SettleFailed { .. } => {}
         }
     }
@@ -191,6 +201,9 @@ async fn a_failure_ends_the_script() {
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
+            | Event::Transaction { .. }
+            | Event::TransactionLost { .. }
+            | Event::TransactionFailed { .. }
             | Event::SettleFailed { .. } => {}
         }
     }
@@ -231,6 +244,9 @@ async fn connect_failure_is_reported_and_retried() {
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
+            | Event::Transaction { .. }
+            | Event::TransactionLost { .. }
+            | Event::TransactionFailed { .. }
             | Event::SettleFailed { .. }) => panic!("{other:?}"),
         }
         assert!(matches!(next(&ev).await, Event::RunDone { run_id } if run_id == id));
@@ -314,6 +330,9 @@ async fn cancel_stops_a_long_statement() {
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
+            | Event::Transaction { .. }
+            | Event::TransactionLost { .. }
+            | Event::TransactionFailed { .. }
             | Event::SettleFailed { .. } => {}
         }
     }
@@ -406,6 +425,9 @@ async fn unguarded_update_waits_and_skip_runs_nothing() {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
+        | Event::Transaction { .. }
+        | Event::TransactionLost { .. }
+        | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }) => panic!("{other:?}"),
     }
     r.send(Command::Confirm { run_id: 0, stmt: 0 }); // stale: ignored
@@ -457,6 +479,9 @@ async fn unguarded_update_waits_and_skip_runs_nothing() {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
+        | Event::Transaction { .. }
+        | Event::TransactionLost { .. }
+        | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }) => panic!("{other:?}"),
     }
     assert_eq!(fx.count("SELECT count(*) FROM t WHERE x = 0"), 3);
@@ -503,6 +528,9 @@ async fn read_only_refuses_without_asking() {
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
+            | Event::Transaction { .. }
+            | Event::TransactionLost { .. }
+            | Event::TransactionFailed { .. }
             | Event::SettleFailed { .. } => {}
         }
     }
@@ -551,6 +579,9 @@ async fn a_new_run_abandons_a_waiting_statement() {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
+        | Event::Transaction { .. }
+        | Event::TransactionLost { .. }
+        | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }) => panic!("{other:?}"),
     }
 }
@@ -588,6 +619,9 @@ async fn a_missing_keychain_secret_adds_the_hint() {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
+        | Event::Transaction { .. }
+        | Event::TransactionLost { .. }
+        | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }) => panic!("{other:?}"),
     }
 }
@@ -632,6 +666,9 @@ async fn a_legacy_password_gets_the_apps_confirm_hint() {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
+        | Event::Transaction { .. }
+        | Event::TransactionLost { .. }
+        | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }) => panic!("{other:?}"),
     }
 }
@@ -761,6 +798,9 @@ async fn a_new_run_mid_script_runs_no_further_statement() {
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
+            | Event::Transaction { .. }
+            | Event::TransactionLost { .. }
+            | Event::TransactionFailed { .. }
             | Event::SettleFailed { .. } => {}
         }
     }
@@ -791,6 +831,9 @@ async fn a_new_run_mid_script_runs_no_further_statement() {
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
+            | Event::Transaction { .. }
+            | Event::TransactionLost { .. }
+            | Event::TransactionFailed { .. }
             | Event::SettleFailed { .. } => {}
         }
     }
@@ -876,6 +919,9 @@ fn ends(events: Vec<Event>) -> Vec<StatementEnd> {
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
+            | Event::Transaction { .. }
+            | Event::TransactionLost { .. }
+            | Event::TransactionFailed { .. }
             | Event::SettleFailed { .. } => None,
         })
         .collect()
@@ -933,6 +979,9 @@ async fn mysql_runs_asks_cancels_and_describes_a_keyless_table() {
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
+            | Event::Transaction { .. }
+            | Event::TransactionLost { .. }
+            | Event::TransactionFailed { .. }
             | Event::SettleFailed { .. }) => panic!("{flavor}: {other:?}"),
         }
         r.send(Command::Skip { run_id: 2, stmt: 0 });

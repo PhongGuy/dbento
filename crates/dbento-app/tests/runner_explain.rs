@@ -54,6 +54,9 @@ async fn a_sqlite_explain_plans_without_asking_or_running() {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
+        | Event::Transaction { .. }
+        | Event::TransactionLost { .. }
+        | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }) => panic!("{other:?}"),
     }
     assert!(matches!(
@@ -117,6 +120,9 @@ async fn a_writing_analyze_on_a_writable_postgres_session_asks_first() {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
+        | Event::Transaction { .. }
+        | Event::TransactionLost { .. }
+        | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }) => panic!("{other:?}"),
     }
     r.send(Command::Skip { run_id: 1, stmt: 0 });
@@ -176,6 +182,9 @@ async fn a_writing_analyze_on_a_writable_postgres_session_asks_first() {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
+        | Event::Transaction { .. }
+        | Event::TransactionLost { .. }
+        | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }) => panic!("{other:?}"),
     }
     assert!(matches!(

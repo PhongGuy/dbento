@@ -94,6 +94,9 @@ async fn a_failed_connect_is_reported_and_the_next_run_retries() {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
+        | Event::Transaction { .. }
+        | Event::TransactionLost { .. }
+        | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }) => panic!("{other:?}"),
     }
     r.send(run_cmd(1, "SELECT 1", Some(10)));

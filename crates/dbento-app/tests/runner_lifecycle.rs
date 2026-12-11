@@ -454,6 +454,9 @@ async fn a_run_that_moves_the_search_path_reports_the_schema() {
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
+            | Event::Transaction { .. }
+            | Event::TransactionLost { .. }
+            | Event::TransactionFailed { .. }
             | Event::SettleFailed { .. } => None,
         })
     };

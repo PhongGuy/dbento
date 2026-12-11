@@ -4,8 +4,9 @@
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use async_channel::{Receiver, Sender, TryRecvError};
 use dbento_core::message::{
@@ -16,9 +17,9 @@ use dbento_core::{
     ExecuteError, ExplainMode, ExplainOutput, ExplainRequest, ForeignKey, HintAudience,
     KeyBrowseError, KeyRead, KeyValuePage, Limits, ObjectKey, ObjectRead, OnTruncate, Outcome,
     ParamValues, ReadOnlyEnforcement, RelationRef, Released, ResultBatch, ResultStream, Secret,
-    SecretError, SecretStore, Session, SessionOptions, SshSecrets, TruncatedBy, Unguarded,
-    ValueCursor, Workspace, WriteQuestion, Writes, connect, proxy_secret_for, release_secret,
-    resolve_key_passphrase, secret_hint_for, write_question,
+    SecretError, SecretStore, Session, SessionOptions, SshSecrets, TruncatedBy, TxnError, TxnState,
+    Unguarded, ValueCursor, Workspace, WriteQuestion, Writes, connect, proxy_secret_for,
+    release_secret, resolve_key_passphrase, secret_hint_for, write_question,
 };
 use futures_util::FutureExt as _;
 use futures_util::future::{Either, select};
@@ -30,6 +31,7 @@ use crate::object_view::{PREVIEW_BYTES, Preview};
 use crate::objects::{ObjectItem, object_error_text};
 use crate::parks::{self, Parked};
 use crate::ssh::{self, not_trusted, ssh_hint, unknown_key};
+use crate::txn::{COMMIT_UNKNOWN, NOTHING_OPEN, TxnTrack};
 
 /// The answer to `Command::SourceColumns`: per column, the relation's column it reads.
 pub type SourceColumns = Result<Vec<Option<String>>, String>;
@@ -78,7 +80,14 @@ pub enum Command {
         confirm_writes: bool,
         /// Values for the script's placeholders, sent as bind parameters.
         params: ParamValues,
+        /// The tab is in Manual mode: an idle session opens Dbento's transaction first.
+        manual: bool,
     },
+    /// Commit the session's open transaction; answered by `Transaction`, after a
+    /// `TransactionFailed` when it did not commit.
+    Commit,
+    /// Roll the session's open transaction back; answered as `Commit` is.
+    Rollback,
     /// Explain one checked statement; an ANALYZE that could write asks first on a writable
     /// session. Ends with `Planned` and `RunDone`, or a skipped `StatementDone` on Skip or Stop.
     Explain {
@@ -253,6 +262,25 @@ pub enum Event {
     SettleFailed {
         message: String,
     },
+    /// The session's transaction changed: sent after a statement or a run only when it
+    /// differs from the last one sent, and always after a Commit or Rollback.
+    Transaction {
+        state: TxnState,
+        /// Statements executed while the block was open, a typed BEGIN included.
+        statements: u64,
+        /// When the block opened; None when idle.
+        since: Option<SystemTime>,
+    },
+    /// The session died with a transaction open; its `statements` were rolled back.
+    TransactionLost {
+        statements: u64,
+    },
+    /// A Commit, Rollback or Dbento's own BEGIN failed. `unknown` marks a COMMIT whose
+    /// connection broke before its answer, which also closes the session.
+    TransactionFailed {
+        message: String,
+        unknown: bool,
+    },
 }
 
 /// How one statement ended.
@@ -423,6 +451,9 @@ async fn run(
     let mut session = slot.lock().await;
     // Set when the runner drops a session whose USE/SET changes a reopen would lose.
     let mut lost_settings = false;
+    // The last transaction state reported to the tab. Locked only between awaits; a Mutex
+    // rather than a RefCell so the task's future stays Send.
+    let txn = Mutex::new(TxnTrack::default());
     let mut next = idle(&inbox, &mut session, &mut lost_settings, &events).await;
     while let Some(command) = next.take() {
         if matches!(command, Command::Connect) {
@@ -513,6 +544,21 @@ async fn run(
             next = idle(&inbox, &mut session, &mut lost_settings, &events).await;
             continue;
         }
+        // Ending a transaction never connects: without a session there is nothing to end.
+        if let Command::Commit | Command::Rollback = command {
+            let commit = matches!(command, Command::Commit);
+            end_transaction(
+                &spec,
+                &mut session,
+                &mut lost_settings,
+                &txn,
+                commit,
+                &events,
+            )
+            .await;
+            next = idle(&inbox, &mut session, &mut lost_settings, &events).await;
+            continue;
+        }
         let (run_id, work) = match command {
             Command::Run {
                 run_id,
@@ -520,7 +566,11 @@ async fn run(
                 limits,
                 confirm_writes,
                 params,
-            } => (run_id, Work::Script(sql, limits, confirm_writes, params)),
+                manual,
+            } => (
+                run_id,
+                Work::Script(sql, limits, confirm_writes, params, manual),
+            ),
             Command::Explain {
                 run_id,
                 request,
@@ -538,7 +588,9 @@ async fn run(
             | Command::SourceColumns { .. }
             | Command::ReadKey { .. }
             | Command::Messages { .. }
-            | Command::ReadObject { .. } => {
+            | Command::ReadObject { .. }
+            | Command::Commit
+            | Command::Rollback => {
                 next = idle(&inbox, &mut session, &mut lost_settings, &events).await; // a Confirm, Skip, Pull or Fetch nobody waits for
                 continue;
             }
@@ -553,6 +605,34 @@ async fn run(
         }
         // A Run connects if no pre-connect did, and again after a failure, so it retries.
         ensure_open(&spec, &mut session, &events).await;
+        // In Manual mode an idle session opens Dbento's transaction before the script, since the
+        // script borrows the session; a run that executes nothing rolls it back unseen.
+        // The state is read before matching: a pattern guard cannot call a `&mut self` method.
+        let manual = matches!(work, Work::Script(.., true));
+        let open_first = manual
+            && session
+                .as_mut()
+                .is_some_and(|s| s.transaction_state() == TxnState::Idle);
+        let begun = match session.as_mut() {
+            Some(s) if open_first => s.begin().await.map(|()| true),
+            Some(_) | None => Ok(false),
+        };
+        let began = match begun {
+            Ok(began) => began,
+            Err(e) => {
+                // Autocommitting silently is what Manual mode exists to prevent.
+                let message = e.to_string();
+                let _ = events
+                    .send(Event::TransactionFailed {
+                        message,
+                        unknown: false,
+                    })
+                    .await;
+                let _ = events.send(Event::RunDone { run_id }).await;
+                next = idle(&inbox, &mut session, &mut lost_settings, &events).await;
+                continue;
+            }
+        };
         let cx = Ctx {
             run_id,
             inbox: &inbox,
@@ -562,13 +642,16 @@ async fn run(
                 .as_ref()
                 .filter(|s| s.engine() == Engine::Sqlite)
                 .and_then(|_| sqlite_file(&spec)),
+            txn: &txn,
+            executed: AtomicU64::new(0),
+            unreported: AtomicU64::new(0),
         };
         let mut settings_changed = false;
         let after = match session.as_mut() {
             Some(s) => {
                 // An explain settles its own block, so it leaves the session clean.
                 let (after, tail) = match &work {
-                    Work::Script(sql, limits, confirm, params) => {
+                    Work::Script(sql, limits, confirm, params, _) => {
                         run_script(s, sql, *limits, *confirm, params, &cx).await
                     }
                     Work::Explain(request, confirm) => {
@@ -580,6 +663,16 @@ async fn run(
                 // drains a write's rows itself so its commit is kept.
                 if keeps_session(&after) {
                     finish(&mut session, &mut lost_settings, tail, run_id, &events).await;
+                    if let Some(s) = session.as_mut() {
+                        if began
+                            && cx.executed.load(Ordering::Relaxed) == 0
+                            && let Err(e) = s.rollback().await
+                        {
+                            log::warn!("rolling back an unused transaction: {e}");
+                        }
+                        // Settled now, so a cut or parked statement's state is exact.
+                        cx.report(s.transaction_state()).await;
+                    }
                 }
                 after
             }
@@ -798,6 +891,70 @@ async fn finish(
     let _ = events.send(Event::Disconnected { reason }).await;
 }
 
+/// Commits or rolls back the session's transaction and always reports the state after.
+/// A COMMIT whose connection broke closes the session, since its fate is unknown; Rollback
+/// with nothing open is no failure, Commit with nothing open is.
+async fn end_transaction(
+    spec: &RunnerSpec,
+    session: &mut Option<Session>,
+    lost: &mut bool,
+    txn: &Mutex<TxnTrack>,
+    commit: bool,
+    events: &Sender<Event>,
+) {
+    let result = match session.as_mut() {
+        None if commit => Err(TxnError::NotOpen),
+        None => Ok(()),
+        Some(s) if commit => {
+            // Other tabs' parked reads of the same file hold the lock the commit needs.
+            if s.engine() == Engine::Sqlite
+                && let Some(file) = sqlite_file(spec)
+            {
+                parks::release(&file, crate::tab_model::RELEASE_WAIT).await;
+            }
+            s.commit().await
+        }
+        Some(s) => s.rollback().await,
+    };
+    let failed = match result {
+        Ok(()) => None,
+        Err(TxnError::NotOpen) if !commit => None,
+        Err(TxnError::NotOpen) => Some((NOTHING_OPEN.to_owned(), false)),
+        Err(TxnError::CommitUnknown(e)) => Some((format!("{COMMIT_UNKNOWN} ({e})"), true)),
+        Err(e) => Some((e.to_string(), false)),
+    };
+    if let Some((message, unknown)) = failed {
+        let _ = events
+            .send(Event::TransactionFailed { message, unknown })
+            .await;
+        if unknown {
+            // Not a lost transaction: the tab was already told its fate is unknown.
+            if let Some(s) = drop_session(session, lost) {
+                let _ = s.close().await;
+            }
+            let reason = COMMIT_UNKNOWN.to_owned();
+            let _ = events.send(Event::Disconnected { reason }).await;
+        }
+    }
+    let state = session
+        .as_mut()
+        .map_or(TxnState::Idle, Session::transaction_state);
+    let r = lock(txn).ended(state, SystemTime::now());
+    let _ = events
+        .send(Event::Transaction {
+            state: r.state,
+            statements: r.statements,
+            since: r.since,
+        })
+        .await;
+}
+
+/// The runner's transaction memory; a panic while it was held cannot leave it half-written,
+/// so a poisoned lock is taken as is.
+fn lock(txn: &Mutex<TxnTrack>) -> std::sync::MutexGuard<'_, TxnTrack> {
+    txn.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Takes a session the runner will reopen later, marking `lost` if it carried USE/SET changes.
 fn drop_session(session: &mut Option<Session>, lost: &mut bool) -> Option<Session> {
     let s = session.take();
@@ -953,7 +1110,8 @@ pub(crate) fn sqlite_file(spec: &RunnerSpec) -> Option<PathBuf> {
 
 /// What a `Run` or an `Explain` asks of the session, and whether its writes are confirmed.
 enum Work {
-    Script(String, AppLimits, bool, ParamValues),
+    /// The script, its limits, whether writes are confirmed, its values, and Manual mode.
+    Script(String, AppLimits, bool, ParamValues, bool),
     Explain(ExplainRequest, bool),
 }
 
@@ -999,12 +1157,39 @@ struct Ctx<'a> {
     tuning: RunnerTuning,
     /// The SQLite file the session reads, where its parked reads register; None on Postgres.
     file: Option<PathBuf>,
+    /// The last transaction state reported, shared with the runner's loop.
+    txn: &'a Mutex<TxnTrack>,
+    /// Statements of this run that reached `Executing`.
+    executed: AtomicU64,
+    /// Statements executed since the last report was weighed.
+    unreported: AtomicU64,
 }
 
 impl Ctx<'_> {
     /// Sends `event`; false once the view has gone away.
     async fn send(&self, event: Event) -> bool {
         self.events.send(event).await.is_ok()
+    }
+
+    /// Counts a statement that began executing.
+    fn executing(&self) {
+        self.executed.fetch_add(1, Ordering::Relaxed);
+        self.unreported.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Weighs `state` with the statements executed since the last call and tells the tab
+    /// when it changed.
+    async fn report(&self, state: TxnState) {
+        let executed = self.unreported.swap(0, Ordering::Relaxed);
+        let next = lock(self.txn).observe(state, executed, SystemTime::now());
+        if let Some(r) = next {
+            self.send(Event::Transaction {
+                state: r.state,
+                statements: r.statements,
+                since: r.since,
+            })
+            .await;
+        }
     }
 
     /// Reads one queued command without waiting. A new Run or Explain, a Close or this run's
@@ -1056,7 +1241,9 @@ impl Ctx<'_> {
                 | Command::SourceColumns { .. }
                 | Command::ReadKey { .. }
                 | Command::Messages { .. }
-                | Command::ReadObject { .. } => {}
+                | Command::ReadObject { .. }
+                | Command::Commit
+                | Command::Rollback => {}
             }
         }
     }
@@ -1200,12 +1387,14 @@ async fn run_script(
             sql: text.clone(),
         })
         .await;
+        cx.executing();
         let mut stream = match pending.execute(core_limits).await {
             Ok(s) => s,
             Err(e) => {
                 let end = StatementEnd::Failed(e);
                 tail = Tail::of(&end).unwrap_or(tail);
                 done(stmt, end, started.elapsed()).await;
+                cx.report(script.transaction_state()).await;
                 return (After::Idle, tail);
             }
         };
@@ -1277,7 +1466,15 @@ async fn run_script(
         };
         tail = after.or_else(|| Tail::of(&end)).unwrap_or(tail);
         let failed = matches!(end, StatementEnd::Failed(_));
+        // A statement that ran to its end reports at once; a cut one owes a settle first,
+        // so the run's end reports it.
+        let ended = failed || matches!(end, StatementEnd::Complete(_));
         done(stmt, end, plan.ran(&tally)).await;
+        // The stream borrows the script, whose state is read next.
+        drop(stream);
+        if ended {
+            cx.report(script.transaction_state()).await;
+        }
         if failed {
             return (After::Idle, tail);
         }
@@ -1412,7 +1609,9 @@ fn cut_by(command: Command, run_id: u64) -> Option<Flow> {
         | Command::SourceColumns { .. }
         | Command::ReadKey { .. }
         | Command::Messages { .. }
-        | Command::ReadObject { .. } => None,
+        | Command::ReadObject { .. }
+        | Command::Commit
+        | Command::Rollback => None,
     }
 }
 
@@ -1649,7 +1848,9 @@ async fn at_cap(
         | Command::SourceColumns { .. }
         | Command::ReadKey { .. }
         | Command::Messages { .. }
-        | Command::ReadObject { .. }) => AtCap::End(cut_by(c, cx.run_id).unwrap_or(Flow::Hangup)),
+        | Command::ReadObject { .. }
+        | Command::Commit
+        | Command::Rollback) => AtCap::End(cut_by(c, cx.run_id).unwrap_or(Flow::Hangup)),
     }
 }
 

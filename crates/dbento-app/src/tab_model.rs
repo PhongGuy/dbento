@@ -706,6 +706,7 @@ impl TabModel {
                 limits: self.limits,
                 confirm_writes: self.confirms_writes(),
                 params,
+                manual: false,
             });
         }
         cx.notify();
@@ -1456,6 +1457,9 @@ impl TabModel {
             | Event::RunDone { .. }
             | Event::SettingsLost { .. }
             | Event::Target { .. }
+            | Event::Transaction { .. }
+            | Event::TransactionLost { .. }
+            | Event::TransactionFailed { .. }
             | Event::Settling { .. } => {}
         }
     }
@@ -3747,6 +3751,7 @@ impl TabModel {
                 confirm_writes: self.confirms_writes(),
                 // The continuation's text is Dbento's own browse SQL, with no placeholders.
                 params: ParamValues::default(),
+                manual: false,
             });
         }
         if let Continuation::Skip(rows) = how {
