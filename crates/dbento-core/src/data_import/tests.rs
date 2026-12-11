@@ -503,3 +503,25 @@ mod insert {
         }
     }
 }
+
+mod progress {
+    use crate::data_import::{ImportError, ImportProgress};
+
+    #[test]
+    fn finish_after_a_cancel_reports_it() {
+        let p = ImportProgress::new();
+        p.cancel();
+        assert!(matches!(
+            p.finish(3),
+            Err(ImportError::Cancelled { sent: 3 })
+        ));
+        let q = ImportProgress::new();
+        q.clone().add(2);
+        assert!(q.finish(q.sent()).is_ok());
+        q.clone().cancel();
+        assert!(
+            q.cancelled(),
+            "clones share the state; a late cancel lands on nothing"
+        );
+    }
+}

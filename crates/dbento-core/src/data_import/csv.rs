@@ -19,7 +19,6 @@ pub(crate) struct Field {
 /// One record and the line it starts on.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Record {
-    #[cfg_attr(not(test), allow(dead_code))] // the import run reports it
     pub(crate) line: u64,
     pub(crate) fields: Vec<Field>,
 }
@@ -103,7 +102,6 @@ impl<R: Read> CsvRecords<R> {
     }
 
     /// Where the record being read, or last read, starts.
-    #[cfg_attr(not(test), allow(dead_code))] // the import run reports it
     pub(crate) fn line(&self) -> u64 {
         self.line
     }

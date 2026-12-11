@@ -11,8 +11,10 @@ use crate::EditValue;
 pub(crate) mod csv;
 pub(crate) mod insert;
 mod mapping;
+mod run;
 
 pub use mapping::{ColumnMapping, MapError};
+pub use run::{ImportError, ImportProgress, ImportRequest, describe, import_file};
 
 #[cfg(test)]
 mod tests;

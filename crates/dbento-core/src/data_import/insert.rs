@@ -1,5 +1,4 @@
 //! Multi-row INSERT statements, their batch size, and reading which record a refusal blames.
-#![cfg_attr(not(test), allow(dead_code))] // the import run uses these
 
 use crate::introspect::quote_ident;
 use crate::rowedit::Param;
@@ -8,7 +7,6 @@ use crate::{EditTarget, Engine};
 /// The most records one INSERT carries.
 pub(crate) const BATCH_ROWS: usize = 500;
 /// The most field bytes one INSERT carries.
-#[allow(dead_code)] // the import run sizes batches by it; no test reads it yet
 pub(crate) const BATCH_BYTES: usize = 4 << 20;
 
 /// One INSERT with its parameters in placeholder order.
@@ -116,6 +114,7 @@ pub(crate) fn row_error(engine: Engine, code: &str, sqlstate: Option<&str>) -> b
 
 /// The first of `columns` named as `column "c"`, `column 'c'`, `` `c` `` after `.` or `column `,
 /// or `<table>.c` ending at a non-identifier character or the end.
+#[cfg_attr(not(test), allow(dead_code))] // the per-record replay names the column with it
 pub(crate) fn column_named(message: &str, table: &str, columns: &[String]) -> Option<String> {
     let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     columns
