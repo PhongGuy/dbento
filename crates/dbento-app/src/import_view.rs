@@ -14,22 +14,25 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _,
-    WeakEntity, Window, div, px,
+    App, AppContext as _, Context, ElementId, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
+    TestSupportExt as _, WeakEntity, Window, div, px,
 };
 
 use crate::confirm::{ask, dialog_top, footer, frame, title_row};
 use crate::host_keys::{Gated, HostKeyPrompt, with_trust};
 use crate::import_data::{
-    Delimiter, ImportForm, NullChoice, PREVIEW_ROWS, Quote, commit_ask, done_notice,
-    preview_row_label, production_ask, progress_text,
+    Delimiter, ImportForm, NullChoice, PREVIEW_ROWS, PreviewCell, Quote, commit_ask, done_notice,
+    preview_cells, production_ask, progress_text,
 };
 use crate::runner::{self, RunnerSpec};
-use crate::{parks, ssh, staged, tokio_bridge, ui};
+use crate::{parks, settings, ssh, staged, theme, tokio_bridge, ui};
 
 /// The dialog's width: wider than an ask, so a preview row and a mapping row fit.
 const WIDTH: f32 = 560.;
+
+/// The width of every preview column, so cells line up under the file's column names.
+const PREVIEW_CELL: f32 = 120.;
 
 /// How often a running import's progress is redrawn.
 const TICK: Duration = Duration::from_millis(100);
@@ -518,27 +521,62 @@ impl ImportDialog {
             .child(row("NULL is", null.into_any_element()))
     }
 
-    // One line per preview record, each cell shown escaped by the form's label helper.
+    // The preview as a small table: the file's column names over one row per record, every
+    // column one fixed width so cells line up. A real NULL is dimmed and italic, as in the grid.
     fn preview_rows(&self, cx: &App) -> impl IntoElement + use<> {
-        let muted = cx.theme().muted_foreground;
+        let theme = cx.theme();
+        let (fg, muted, border) = (theme.foreground, theme.muted_foreground, theme.border);
+        let dim = theme::dim(cx);
+        let (mono, mono_size) = settings::grid_font(cx);
         let rows = self.form.preview().map_or(&[][..], |p| p.rows.as_slice());
-        v_flex()
+        let cell = |id: ElementId, label: SharedString| {
+            div()
+                .id(id)
+                .aria_label(label.clone())
+                .test_support()
+                .w(px(PREVIEW_CELL))
+                .flex_none()
+                .px_2()
+                .truncate()
+                .child(label)
+        };
+        let head = h_flex()
+            .flex_none()
+            .border_b_1()
+            .border_color(border)
+            .text_xs()
+            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+            .text_color(muted)
+            .children(
+                self.form
+                    .file_column_labels()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(c, name)| cell(("import-preview-head", c).into(), name.into())),
+            );
+        let body = rows.iter().enumerate().map(|(r, row)| {
+            let cells = preview_cells(row)
+                .into_iter()
+                .enumerate()
+                .map(|(c, value)| {
+                    let id = SharedString::from(format!("import-preview-cell-{r}-{c}")).into();
+                    match value {
+                        PreviewCell::Null => cell(id, "NULL".into()).text_color(dim).italic(),
+                        PreviewCell::Text(text) => cell(id, text.into()).text_color(fg),
+                    }
+                });
+            h_flex()
+                .id(("import-preview-row", r))
+                .flex_none()
+                .font_family(mono.clone())
+                .text_size(mono_size)
+                .children(cells)
+        });
+        div()
             .id("import-preview")
             .max_h(px(160.))
-            .overflow_y_scroll()
-            .children(rows.iter().enumerate().map(|(r, row)| {
-                let label: SharedString = preview_row_label(row).into();
-                div()
-                    .id(("import-preview-row", r))
-                    .aria_label(label.clone())
-                    .test_support()
-                    .text_sm()
-                    .text_color(muted)
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .child(label)
-            }))
+            .overflow_scroll()
+            .child(v_flex().text_sm().child(head).children(body))
     }
 
     // One row per file column: its escaped name, then a dropdown of skip and the table's

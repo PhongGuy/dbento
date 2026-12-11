@@ -1,8 +1,8 @@
 //! The import form: CSV options, the default mapping, the request and the texts.
 use crate::support::{Fx, fixture};
 use dbento_app::import_data::{
-    Delimiter, ImportForm, NullChoice, PREVIEW_ROWS, Quote, commit_ask, done_notice,
-    preview_row_label, production_ask, progress_text,
+    Delimiter, ImportForm, NullChoice, PREVIEW_ROWS, PreviewCell, Quote, commit_ask, done_notice,
+    preview_cells, production_ask, progress_text,
 };
 use dbento_core::data_import::{CsvOptions, NullMarker, describe, preview_file};
 use dbento_core::{EditValue, RelationRef, SessionOptions};
@@ -32,6 +32,9 @@ async fn opened_form(text: &str, header: bool) -> (Fx, ImportForm) {
 }
 fn some(s: &str) -> Option<String> {
     Some(s.to_owned())
+}
+fn text(s: &str) -> PreviewCell {
+    PreviewCell::Text(s.to_owned())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -117,7 +120,11 @@ fn texts() {
         EditValue::Null,
         EditValue::Text(String::new()),
     ];
-    assert_eq!(preview_row_label(&cells), "1, NULL, ");
+    assert_eq!(
+        preview_cells(&cells),
+        [text("1"), PreviewCell::Null, text("")],
+        "one cell per value, a real NULL kept apart from text"
+    );
     assert_eq!(
         (progress_text(1), progress_text(1500)),
         ("1 row sent".to_owned(), "1500 rows sent".to_owned())
@@ -176,18 +183,36 @@ async fn hidden_characters_in_the_file_show_escaped_once() {
     assert_eq!(form.file_column_labels(), ["id", "na\\u{202e}me"]);
     let rows = &form.preview().unwrap().rows;
     assert_eq!(
-        (preview_row_label(&rows[0]), preview_row_label(&rows[1])),
-        ("1, a\\u{7}b".to_owned(), "2, \\N".to_owned()),
+        (preview_cells(&rows[0]), preview_cells(&rows[1])),
+        (
+            vec![text("1"), text("a\\u{7}b")],
+            vec![text("2"), text("\\N")]
+        ),
         "a control character is escaped; a plain backslash is not doubled"
     );
     let (_fx, form) = opened_form("id,name\n1,\"a\nb\tc\"\n2,\"x\\\r\n\"\n", true).await;
     let rows = &form.preview().unwrap().rows;
     assert_eq!(
-        (preview_row_label(&rows[0]), preview_row_label(&rows[1])),
+        (preview_cells(&rows[0]), preview_cells(&rows[1])),
         (
-            "1, a\\u{a}b\\u{9}c".to_owned(),
-            "2, x\\\\\\u{d}\\u{a}".to_owned()
+            vec![text("1"), text("a\\u{a}b\\u{9}c")],
+            vec![text("2"), text("x\\\\\\u{d}\\u{a}")]
         ),
         "line breaks and tabs keep a cell on one line; a backslash before one is doubled"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_comma_stays_in_its_cell_and_the_word_null_is_text() {
+    let (_fx, form) = opened_form("id,name\n1,\"Hopper, Jr.\"\n2,NULL\n3,\n", true).await;
+    let rows = &form.preview().unwrap().rows;
+    assert_eq!(
+        rows.iter().map(|r| preview_cells(r)).collect::<Vec<_>>(),
+        [
+            vec![text("1"), text("Hopper, Jr.")],
+            vec![text("2"), text("NULL")],
+            vec![text("3"), PreviewCell::Null],
+        ],
+        "a quoted comma is one cell; only an empty field reads as NULL by default"
     );
 }

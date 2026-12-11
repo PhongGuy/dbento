@@ -78,7 +78,8 @@ async fn import_a_csv_into_sqlite_and_commit() {
         )
         .await;
     until(&pilot, "the preview", |t| {
-        name(t, "import-preview-row-1") == Some("2, b")
+        name(t, "import-preview-cell-1-0") == Some("2")
+            && name(t, "import-preview-cell-1-1") == Some("b")
     })
     .await;
     click(&pilot, "import-run").await;

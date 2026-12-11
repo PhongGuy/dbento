@@ -209,12 +209,26 @@ impl ImportForm {
     }
 }
 
-/// A preview record as one line: cells joined ", ", NULL as "NULL", hidden characters escaped.
-pub fn preview_row_label(row: &[EditValue]) -> String {
+/// One preview cell: a real NULL, or the field's text escaped onto one line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviewCell {
+    /// A field the NULL choice read as NULL.
+    Null,
+    /// The field's text, hidden characters escaped.
+    Text(String),
+}
+
+/// A preview record as one cell per value, so a comma inside a field or a field reading
+/// "NULL" is never mistaken for a cell boundary or a real NULL.
+pub fn preview_cells(row: &[EditValue]) -> Vec<PreviewCell> {
     row.iter()
-        .map(|v| one_line(&display_text(v, "")))
-        .collect::<Vec<_>>()
-        .join(", ")
+        .map(|v| match v {
+            EditValue::Null => PreviewCell::Null,
+            EditValue::Default | EditValue::Text(_) | EditValue::Bytes(_) | _ => {
+                PreviewCell::Text(one_line(&display_text(v, "")))
+            }
+        })
+        .collect()
 }
 
 /// `text` shown escaped on one line: hidden characters as [`display_sql`] shows them, and line

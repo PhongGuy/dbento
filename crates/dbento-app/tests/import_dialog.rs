@@ -7,7 +7,7 @@ use crate::support::{Opened, browsing, click_id, label_of, launched, present, wa
 use dbento_app::explorer::part_id;
 use dbento_app::runner::{RunnerTuning, StatementEnd};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, ElementId, TestAppContext};
+use gpui_kit::{AppContext as _, ElementId, SharedString, TestAppContext};
 
 const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT DEFAULT 'none');";
 
@@ -99,8 +99,14 @@ fn dialog(cx: &mut TestAppContext, o: &Opened, text: &str) {
         present(cx, o.win, "import-dialog")
     });
 }
+/// Preview row `r` as its cells' labels joined " | ", or None before it shows.
 fn row(cx: &mut TestAppContext, o: &Opened, r: usize) -> Option<String> {
-    label_of(cx, o.win, ("import-preview-row", r))
+    let cell = |c: usize| SharedString::from(format!("import-preview-cell-{r}-{c}"));
+    let cells: Vec<String> = (0..).map_while(|c| label_of(cx, o.win, cell(c))).collect();
+    (!cells.is_empty()).then(|| cells.join(" | "))
+}
+fn head(cx: &mut TestAppContext, o: &Opened, c: usize) -> Option<String> {
+    label_of(cx, o.win, ("import-preview-head", c))
 }
 fn map(cx: &mut TestAppContext, o: &Opened, i: usize) -> Option<String> {
     label_of(cx, o.win, ("import-map", i))
@@ -109,11 +115,16 @@ fn map(cx: &mut TestAppContext, o: &Opened, i: usize) -> Option<String> {
 #[gpui_kit::test]
 fn the_dialog_previews_the_file_and_maps_by_header(cx: &mut TestAppContext) {
     let o = opened(cx, "");
-    dialog(cx, &o, "ID,name\n1,a\n2,\n");
+    dialog(cx, &o, "ID,name\n1,\"a, b\"\n2,\n");
     wait_real(cx, "the preview", |cx| {
-        row(cx, &o, 1).as_deref() == Some("2, NULL")
+        row(cx, &o, 1).as_deref() == Some("2 | NULL")
     });
-    assert_eq!(row(cx, &o, 0).as_deref(), Some("1, a"));
+    assert_eq!(row(cx, &o, 0).as_deref(), Some("1 | a, b"));
+    assert_eq!(
+        (head(cx, &o, 0).as_deref(), head(cx, &o, 1).as_deref()),
+        (Some("ID"), Some("name")),
+        "the file's column names head the preview"
+    );
     assert_eq!(
         (map(cx, &o, 0).as_deref(), map(cx, &o, 1).as_deref()),
         (Some("id"), Some("name"))
@@ -129,9 +140,9 @@ fn turning_the_header_off_maps_by_position(cx: &mut TestAppContext) {
     click_id(cx, o.win, "import-header-on");
     click_id(cx, o.win, "import-header-off");
     wait_real(cx, "the headerless preview", |cx| {
-        row(cx, &o, 1).as_deref() == Some("2, b")
+        row(cx, &o, 1).as_deref() == Some("2 | b")
     });
-    assert_eq!(row(cx, &o, 0).as_deref(), Some("1, a"));
+    assert_eq!(row(cx, &o, 0).as_deref(), Some("1 | a"));
     assert_eq!(map(cx, &o, 1).as_deref(), Some("name"));
 }
 
@@ -149,12 +160,12 @@ fn delimiter_quote_and_null_marker_re_read_the_preview(cx: &mut TestAppContext) 
     });
     click_id(cx, o.win, "import-quote-single");
     wait_real(cx, "the quoted preview", |cx| {
-        row(cx, &o, 0).as_deref() == Some("1, a;b")
+        row(cx, &o, 0).as_deref() == Some("1 | a;b")
     });
-    assert_eq!(row(cx, &o, 1).as_deref(), Some("2, \\N"));
+    assert_eq!(row(cx, &o, 1).as_deref(), Some("2 | \\N"));
     click_id(cx, o.win, "import-null-backslash");
     wait_real(cx, "the NULL marker", |cx| {
-        row(cx, &o, 1).as_deref() == Some("2, NULL")
+        row(cx, &o, 1).as_deref() == Some("2 | NULL")
     });
     assert!(!present(cx, o.win, "import-error"));
 }
@@ -221,7 +232,7 @@ fn run_waits_for_the_preview_of_the_current_options(cx: &mut TestAppContext) {
         .unwrap();
     assert_eq!(before, Some(true), "Run waits while the preview is re-read");
     wait_real(cx, "the headerless preview", |cx| {
-        row(cx, &o, 0).as_deref() == Some("id, name")
+        row(cx, &o, 0).as_deref() == Some("id | name")
     });
     let after = cx
         .update_window(o.win, |_, w, cx| run_disabled(w, cx))
@@ -242,9 +253,7 @@ fn escape_closes_the_dialog_and_drops_its_form(cx: &mut TestAppContext) {
 /// Opens the dialog on `text`, waits for its preview and clicks Import.
 fn run(cx: &mut TestAppContext, o: &Opened, text: &str) {
     dialog(cx, o, text);
-    wait_real(cx, "the preview", |cx| {
-        present(cx, o.win, ("import-preview-row", 0usize))
-    });
+    wait_real(cx, "the preview", |cx| row(cx, o, 0).is_some());
     click_id(cx, o.win, "import-run");
 }
 fn notice(cx: &mut TestAppContext, o: &Opened, want: &str) {
