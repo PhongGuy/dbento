@@ -112,6 +112,8 @@ fn a_budget_stop_reads_as_such() {
         elapsed: None,
         source: None,
         plan: None,
+        writes: None,
+        session_gen: 0,
     };
     assert_eq!(summary(&r), "2,048 rows (memory budget)");
     let end = StatementEnd::Stopped {

@@ -3,6 +3,7 @@
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 
+use dbento_core::Engine;
 use dbento_core::export::{
     ExportCut, ExportFormatKind, ExportOptions, ExportWriter, RowView, RowWritten,
 };
@@ -81,6 +82,110 @@ pub fn failed_notice(rows: u64, file: &str, reason: &str) -> String {
         "Export failed after {}: {reason}; {file} was not changed",
         format_rows(rows)
     )
+}
+
+/// How a whole-result export ended, for its notice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExportEnd {
+    /// Every row reached the file.
+    Done {
+        /// The destination's file name.
+        file: String,
+        /// Rows in the file.
+        rows: u64,
+        /// The XLSX sheet filled before the last row.
+        full: bool,
+        /// Cells cut to the XLSX cell limit.
+        cells_cut: u64,
+        /// Result sets after the exported one, left out.
+        extra_results: u32,
+    },
+    /// Cancelled; the file was not changed.
+    Cancelled {
+        /// The destination's file name.
+        file: String,
+        /// Rows written to the temp file before the cancel.
+        rows: u64,
+    },
+    /// Failed; the file was not changed.
+    Failed {
+        /// The destination's file name.
+        file: String,
+        /// Rows written before the failure.
+        rows: u64,
+        /// The failure, for the notice.
+        reason: String,
+    },
+}
+
+/// Why an export of a result from a session that has since closed wrote nothing.
+pub const SESSION_REOPENED: &str =
+    "the session that produced this result has closed; run the statement again, then export";
+
+/// The notice text and whether it is a plain success (else a warning).
+pub fn whole_export_notice(end: &ExportEnd) -> (String, bool) {
+    match end {
+        ExportEnd::Done {
+            file,
+            rows,
+            full,
+            cells_cut,
+            extra_results,
+        } => {
+            let mut parts = vec![format!("Exported {} to {file}", format_rows(*rows))];
+            if *full {
+                parts.push("XLSX holds no more rows".to_owned());
+            }
+            if *cells_cut > 0 {
+                let (n, verb) = (
+                    group_digits(*cells_cut),
+                    plural(*cells_cut, "cell was", "cells were"),
+                );
+                parts.push(format!(
+                    "{n} {verb} cut to 32,767 characters, the XLSX limit"
+                ));
+            }
+            if *extra_results > 0 {
+                let n = u64::from(*extra_results);
+                parts.push(format!(
+                    "the statement returned {} more {}, which {} left out",
+                    group_digits(n),
+                    plural(n, "result set", "result sets"),
+                    plural(n, "was", "were")
+                ));
+            }
+            let plain = parts.len() == 1;
+            (parts.join("; "), plain)
+        }
+        ExportEnd::Cancelled { file, rows } => (
+            format!(
+                "Export cancelled after {}; {file} was not changed",
+                format_rows(*rows)
+            ),
+            false,
+        ),
+        ExportEnd::Failed {
+            file,
+            rows: 0,
+            reason,
+        } => (
+            format!("Export failed: {reason}; {file} was not changed"),
+            false,
+        ),
+        ExportEnd::Failed { file, rows, reason } => (failed_notice(*rows, file, reason), false),
+    }
+}
+
+fn plural(n: u64, one: &'static str, many: &'static str) -> &'static str {
+    if n == 1 { one } else { many }
+}
+
+/// Options for a file export on `engine`: headers, a final newline, documents on MongoDB.
+pub fn file_options(engine: Engine) -> ExportOptions {
+    ExportOptions::default()
+        .with_headers(true)
+        .with_trailing_newline(true)
+        .with_documents(engine == Engine::Mongodb)
 }
 
 /// What the save dialog's `reply` leaves to export: the chosen path, None when it was cancelled

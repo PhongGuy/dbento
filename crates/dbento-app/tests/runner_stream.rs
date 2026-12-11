@@ -241,6 +241,8 @@ fn a_stopped_statement_says_so() {
             elapsed: None,
             source: None,
             plan: None,
+            writes: None,
+            session_gen: 0,
         })
     };
     assert_eq!(

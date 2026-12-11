@@ -290,6 +290,7 @@ mod update_quit;
 mod updates;
 mod user_keymap;
 mod version;
+mod whole_export_model;
 mod widths;
 mod window_identity;
 mod workspace_banner;

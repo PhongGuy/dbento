@@ -16,6 +16,8 @@ fn result(sql: &str) -> StatementResult {
         elapsed: None,
         source: None,
         plan: None,
+        writes: None,
+        session_gen: 0,
     }
 }
 #[test]
