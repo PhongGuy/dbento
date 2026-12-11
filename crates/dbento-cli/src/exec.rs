@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 
 use dbento_core::{
     CancelHandle, Classification, ColumnInfo, ConnectError, ConnectionConfig, Engine, ExecuteError,
-    Limits, Outcome, ReadOnlyEnforcement, ResultBatch, Session, SessionOptions, Workspace, connect,
-    proxy_password_env_var, proxy_secret_for, read_only_residual, release_secret,
-    resolve_key_passphrase, result_ranges, ssh_secrets_for, write_question,
+    Limits, Outcome, ParamValues, ReadOnlyEnforcement, ResultBatch, Session, SessionOptions,
+    Workspace, connect, proxy_password_env_var, proxy_secret_for, read_only_residual,
+    release_secret, resolve_key_passphrase, result_ranges, ssh_secrets_for, write_question,
 };
 
 use crate::Exit;
@@ -37,6 +37,14 @@ pub(crate) struct ExecArgs {
     /// that confirms writes, without asking.
     #[arg(long)]
     pub yes: bool,
+    /// Bind a parameter: `id=42`, `:id=42`, `$1=42`, `2=x`. Repeatable; the value may be empty.
+    // Raw strings, split by `params::values`: a clap value parser would quote a malformed value
+    // in its error.
+    #[arg(long = "param", value_name = "NAME=VALUE")]
+    pub param: Vec<String>,
+    /// Bind a parameter to NULL. Repeatable.
+    #[arg(long = "param-null", value_name = "NAME")]
+    pub param_null: Vec<String>,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -71,13 +79,15 @@ pub(crate) trait Sink {
 }
 
 /// Runs `sql` on `conn`, statement by statement, writing the chosen format to stdout.
-/// A connect failure is an `Err` (exit 3); a statement or output failure is exit 1.
+/// A parameter or connect failure is an `Err` (exit 3); a statement or output failure is exit 1.
 pub(crate) async fn execute(
     ws: &Workspace,
     conn: &ConnectionConfig,
     sql: &str,
     args: &ExecArgs,
 ) -> anyhow::Result<Exit> {
+    // Parameters are checked against the text alone, so a bad flag never connects.
+    let params = crate::params::values(conn.engine(), sql, &args.param, &args.param_null)?;
     let mut options = SessionOptions::default();
     options.force_read_only = args.read_only;
     options.statement_timeout = args.timeout;
@@ -118,6 +128,7 @@ pub(crate) async fn execute(
         yes: args.yes,
         confirm_writes: conn.confirms_writes(),
         production: conn.is_production(),
+        params: &params,
         stop: &stop,
     };
     let exit = match args.format {
@@ -224,6 +235,8 @@ struct Run<'a> {
     confirm_writes: bool,
     /// The connection is red, so its questions say "production".
     production: bool,
+    /// The values bound to the script's placeholders, already checked against it.
+    params: &'a ParamValues,
     stop: &'a Stop<'a>,
 }
 
@@ -287,6 +300,7 @@ async fn run_script(
         yes,
         confirm_writes: _,
         production: _,
+        params,
         stop,
     } = *run;
     sink.begin(connection)?;
@@ -297,7 +311,14 @@ async fn run_script(
     // A statement that fails to prepare has no `Pending`, so its text comes from the ranges.
     let engine = session.engine();
     let ranges = result_ranges(engine, sql);
-    let mut script = session.script(sql);
+    // The values were checked before connecting, so a refusal here is only a safety net.
+    let mut script = match session.script_with(sql, params) {
+        Ok(script) => script,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return Ok((Exit::Usage, None));
+        }
+    };
     let mut index = 0;
     let mut settled = None;
     'statements: loop {
