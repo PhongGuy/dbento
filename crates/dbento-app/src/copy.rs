@@ -1,14 +1,14 @@
 //! Copying the grid's selection as text: a cell raw, rows and columns as TSV, or rows in
 //! one of the other `CopyFormat`s.
 
-use std::fmt::Write as _;
 use std::ops::Range;
 
-use dbento_core::{CellRef, Engine, RelationRef, quote_ident, quote_literal};
+use dbento_core::export::{self, ExportFormat, ExportOptions, ExportWriter, InsertTarget, RowView};
+use dbento_core::{CellRef, ColumnInfo, Engine, RelationRef, quote_ident};
 use gpui_kit::actions;
 use gpui_kit::component::table::TableSelection;
 
-use crate::grid::{ColumnView, GridSelection, data_col, is_numeric};
+use crate::grid::{ColumnView, GridSelection, data_col};
 use crate::results::ResultStore;
 
 actions!(
@@ -21,19 +21,7 @@ actions!(
 
 /// The whole value: NULL is empty, text unclipped, bytes as `\x` and every byte in hex.
 pub fn cell_copy(cell: CellRef<'_>) -> String {
-    match cell {
-        CellRef::Null => String::new(),
-        CellRef::Text(s) => s.to_owned(),
-        CellRef::Bytes(b) => {
-            let mut out = String::from("\\x");
-            for byte in b {
-                let _ = write!(out, "{byte:02x}");
-            }
-            out
-        }
-        // A kind core adds later is flagged, never copied as empty.
-        _ => "(unsupported value)".to_owned(),
-    }
+    export::cell_text(cell)
 }
 
 /// A TSV field: quoted, with `"` doubled, when it holds a tab, CR, LF or `"`.
@@ -233,135 +221,134 @@ fn render_rows(
         .copied()
         .filter(|c| *c < columns.len())
         .collect();
-    let names: Vec<&str> = cols.iter().map(|&c| columns[c].name()).collect();
-    // Every row as (cell, column type, Postgres oid, stored as a number), the inputs each format
-    // needs; a row the store cannot supply whole is skipped rather than given a made-up cell.
-    let cells = |row: u64| {
-        cols.iter()
-            .map(|&c| {
-                let info = &columns[c];
-                let cell = store.cell(row, c)?;
-                Some((
-                    cell,
-                    info.type_name(),
-                    info.pg_type_oid(),
-                    store.is_number(row, c),
-                ))
-            })
-            .collect::<Option<Vec<_>>>()
-    };
-    let loaded_cells = || loaded.clone().filter_map(cells);
-    let delimited = |sep: &str,
-                     quote: fn(&str) -> String,
-                     cell: fn(CellRef<'_>) -> String,
-                     lines: &mut Vec<String>| {
-        if headers {
-            lines.push(names.iter().map(|n| quote(n)).collect::<Vec<_>>().join(sep));
-        }
-        for row in loaded_cells() {
-            let fields: Vec<String> = row.into_iter().map(|(c, ..)| cell(c)).collect();
-            lines.push(fields.join(sep));
-        }
-    };
-    let mut lines = Vec::new();
-    match format {
-        CopyFormat::Tsv => delimited("\t", tsv_quote, field, &mut lines),
-        CopyFormat::Csv => delimited(",", csv_quote, csv_cell, &mut lines),
-        CopyFormat::Json => {
-            // Rows that carry a stored document copy it whole, since the cells are only a flat
-            // view of it; any row without one falls back to the cell objects for every row.
-            let documents: Option<Vec<String>> = loaded
-                .clone()
-                .map(|row| {
-                    let doc = store.document(row)?.to_extended_json(false);
-                    Some(format!("  {}", document_json(&doc)))
-                })
-                .collect();
-            if let Some(documents) = documents.filter(|d| !d.is_empty()) {
-                return format!("[\n{}\n]", documents.join(",\n"));
-            }
-            let objects: Vec<String> = loaded_cells()
-                .map(|row| {
-                    let pairs: Vec<String> = names
-                        .iter()
-                        .zip(row)
-                        .map(|(name, (cell, t, oid, num))| {
-                            let value = json_literal(cell, t, oid, num);
-                            format!("{}: {}", json_string(name), value)
-                        })
-                        .collect();
-                    format!("  {{{}}}", pairs.join(", "))
-                })
-                .collect();
-            if objects.is_empty() {
-                return "[]".to_owned();
-            }
-            return format!("[\n{}\n]", objects.join(",\n"));
-        }
-        CopyFormat::Markdown => {
-            let line = |fields: Vec<String>| format!("| {} |", fields.join(" | "));
-            lines.push(line(names.iter().map(|n| markdown_text(n)).collect()));
-            lines.push(line(vec!["---".to_owned(); names.len()]));
-            for row in loaded_cells() {
-                lines.push(line(
-                    row.into_iter().map(|(c, ..)| markdown_cell(c)).collect(),
-                ));
-            }
-        }
+    let export = match format {
+        CopyFormat::Tsv => ExportFormat::Tsv,
+        CopyFormat::Csv => ExportFormat::Csv,
+        CopyFormat::Json => ExportFormat::Json,
+        CopyFormat::Markdown => ExportFormat::Markdown,
         CopyFormat::Insert {
             engine,
             table,
             columns: targets,
         } => {
-            let target = insert_target(*engine, table);
-            // The labels left out are listed on one comment line.
-            let writes = insert_writes(&cols, targets);
-            let target_of = |i: usize| writes[i].clone();
-            let kept: Vec<usize> = (0..cols.len())
-                .filter(|&i| target_of(i).is_some())
-                .collect();
-            let skipped: Vec<String> = (0..cols.len())
-                .filter(|&i| target_of(i).is_none())
-                .map(|i| skipped_label(names[i]))
-                .collect();
-            if !skipped.is_empty() {
-                lines.push(format!(
-                    "-- Skipped columns not in {target}: {}",
-                    skipped.join(", ")
-                ));
-            }
-            let idents: Vec<String> = kept
-                .iter()
-                .filter_map(|&i| target_of(i))
-                .map(|n| quote_ident(*engine, &n))
-                .collect();
-            // A value with no literal is never guessed: its row becomes a comment naming it.
-            for (n, row) in loaded.clone().filter_map(|r| Some((r, cells(r)?))) {
-                let values: Result<Vec<String>, usize> = kept
-                    .iter()
-                    .map(|&i| {
-                        let (cell, t, oid, num) = row[i];
-                        sql_literal(*engine, cell, t, oid, num).ok_or(i)
-                    })
-                    .collect();
-                let values = match values {
-                    Ok(values) => values,
-                    Err(i) => {
-                        lines.push(format!(
-                            "-- Skipped row {}: {} holds a value with no SQL literal",
-                            n + 1,
-                            skipped_label(names[i])
-                        ));
-                        continue;
-                    }
-                };
-                lines.push(format!(
-                    "INSERT INTO {target} ({}) VALUES ({});",
-                    idents.join(", "),
-                    values.join(", ")
-                ));
+            // Core's targets are per selected column; an engine without SQL INSERT, or a
+            // selection the table takes none of, has no core target and keeps copy's own text.
+            let mapped = cols.iter().map(|&c| targets.get(c).cloned().flatten());
+            match InsertTarget::new(*engine, table.clone(), mapped.collect()) {
+                Some(target) => ExportFormat::Insert(target),
+                None => {
+                    return insert_without_target(store, loaded, &cols, *engine, table, targets);
+                }
             }
         }
+    };
+    // Rows that all carry a stored document copy it whole, since the cells are only a flat
+    // view of it; one row without a document puts every row back on its cells.
+    let documents = *format == CopyFormat::Json
+        && loaded.clone().next().is_some()
+        && loaded.clone().all(|row| store.document(row).is_some());
+    let infos: Vec<ColumnInfo> = cols.iter().map(|&c| columns[c].clone()).collect();
+    let options = ExportOptions::default()
+        .with_headers(headers)
+        .with_trailing_newline(false)
+        .with_documents(documents);
+    let mut out = Vec::new();
+    let Ok(mut writer) = ExportWriter::new(&export, &infos, options, &mut out) else {
+        return String::new();
+    };
+    for row in loaded {
+        // A row the store cannot supply whole is skipped rather than given a made-up cell.
+        let Some(cells) = cols
+            .iter()
+            .map(|&c| store.cell(row, c))
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let numbers: Vec<bool> = cols.iter().map(|&c| store.is_number(row, c)).collect();
+        let mut view = RowView::new(&cells, &numbers);
+        if let Some(doc) = store.document(row).filter(|_| documents) {
+            view = view.with_document(doc);
+        }
+        if writer.write_row(view).is_err() {
+            return String::new();
+        }
+    }
+    if writer.finish().is_err() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// An INSERT core has no target for: the left-out labels on one comment line, then a
+/// statement per row, or a comment naming the column whose value has no SQL literal.
+fn insert_without_target(
+    store: &ResultStore,
+    loaded: impl Iterator<Item = u64>,
+    cols: &[usize],
+    engine: Engine,
+    table: &RelationRef,
+    targets: &[Option<String>],
+) -> String {
+    let columns = store.columns();
+    let target = insert_target(engine, table);
+    let writes = insert_writes(cols, targets);
+    let label = |i: usize| skipped_label(columns[cols[i]].name());
+    let mut lines = Vec::new();
+    let skipped: Vec<String> = (0..cols.len())
+        .filter(|&i| writes[i].is_none())
+        .map(label)
+        .collect();
+    if !skipped.is_empty() {
+        lines.push(format!(
+            "-- Skipped columns not in {}: {}",
+            skipped_label(&target),
+            skipped.join(", ")
+        ));
+    }
+    let kept: Vec<usize> = (0..cols.len()).filter(|&i| writes[i].is_some()).collect();
+    let idents: Vec<String> = writes
+        .iter()
+        .flatten()
+        .map(|n| quote_ident(engine, n))
+        .collect();
+    // A row the store cannot supply whole is skipped, and a value with no literal is never
+    // guessed: its row becomes a comment naming it.
+    for row in loaded {
+        let Some(cells) = cols
+            .iter()
+            .map(|&c| store.cell(row, c))
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let values: Result<Vec<String>, usize> = kept
+            .iter()
+            .map(|&i| {
+                let info = &columns[cols[i]];
+                let number = store.is_number(row, cols[i]);
+                sql_literal(
+                    engine,
+                    cells[i],
+                    info.type_name(),
+                    info.pg_type_oid(),
+                    number,
+                )
+                .ok_or(i)
+            })
+            .collect();
+        lines.push(match values {
+            Ok(values) => format!(
+                "INSERT INTO {target} ({}) VALUES ({});",
+                idents.join(", "),
+                values.join(", ")
+            ),
+            Err(i) => format!(
+                "-- Skipped row {}: {} holds a value with no SQL literal",
+                row + 1,
+                label(i)
+            ),
+        });
     }
     lines.join("\n")
 }
@@ -488,100 +475,23 @@ fn selected(store: &ResultStore, sel: TableSelection) -> Option<(Range<u64>, Vec
     Some((rows, cols))
 }
 
-/// `cell` as a JSON value: null, a boolean for t/true/f/false in a `bool` or `boolean`
-/// column, a bare number when the text is a JSON number and the column is numeric or the cell
-/// was `stored_number`, else a string (bytes as their `\x` hex text).
+/// `cell` as a JSON value, as `dbento_core::export::json_literal` writes it.
 pub fn json_literal(
     cell: CellRef<'_>,
     type_name: &str,
     pg_oid: Option<u32>,
     stored_number: bool,
 ) -> String {
-    let CellRef::Text(text) = cell else {
-        return match cell {
-            CellRef::Null => "null".to_owned(),
-            other @ (CellRef::Text(_) | CellRef::Bytes(_) | _) => json_string(&cell_copy(other)),
-        };
-    };
-    let t = type_name.to_ascii_lowercase();
-    if t == "bool" || t == "boolean" {
-        match text {
-            "t" | "true" => return "true".to_owned(),
-            "f" | "false" => return "false".to_owned(),
-            _ => {}
-        }
-    }
-    if bare_number(text, type_name, pg_oid, stored_number) {
-        text.to_owned()
-    } else {
-        json_string(text)
-    }
+    export::json_literal(cell, type_name, pg_oid, stored_number)
 }
 
-/// Whether `text` may go unquoted: it reads as a JSON number (so NaN and Infinity do not) in
-/// a numeric column, or the engine stored it as a number, as SQLite does per value in an
-/// untyped or non-numeric column.
-fn bare_number(text: &str, type_name: &str, pg_oid: Option<u32>, stored_number: bool) -> bool {
-    let numeric = is_numeric(type_name, pg_oid) || stored_number;
-    numeric && text.trim() == text && serde_json::from_str::<serde_json::Number>(text).is_ok()
-}
-
-/// A document's relaxed Extended JSON as JSON: as is when it is an object, else (a document
-/// that will not decode renders as a comment) quoted as a string.
+/// A document's relaxed Extended JSON as JSON, as `dbento_core::export::document_json` writes it.
 pub fn document_json(ext_json: &str) -> String {
-    if ext_json.starts_with('{') {
-        ext_json.to_owned()
-    } else {
-        json_string(ext_json)
-    }
+    export::document_json(ext_json)
 }
 
-fn json_string(text: &str) -> String {
-    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_owned())
-}
-
-fn tsv_quote(text: &str) -> String {
-    field(CellRef::Text(text))
-}
-
-fn csv_quote(text: &str) -> String {
-    if text.contains([',', '"', '\r', '\n']) {
-        format!("\"{}\"", text.replace('"', "\"\""))
-    } else {
-        text.to_owned()
-    }
-}
-
-/// A CSV field as Postgres COPY CSV writes it: NULL bare and empty text as `""`, so the two
-/// read back apart.
-fn csv_cell(cell: CellRef<'_>) -> String {
-    match cell {
-        CellRef::Text("") => "\"\"".to_owned(),
-        other @ (CellRef::Null | CellRef::Text(_) | CellRef::Bytes(_) | _) => {
-            csv_quote(&cell_copy(other))
-        }
-    }
-}
-
-/// Markdown table text: `|` escaped and line breaks as `<br>`, so a value stays in its cell.
-fn markdown_text(text: &str) -> String {
-    text.replace('|', "\\|")
-        .replace("\r\n", "<br>")
-        .replace(['\r', '\n'], "<br>")
-}
-
-fn markdown_cell(cell: CellRef<'_>) -> String {
-    match cell {
-        CellRef::Null => "NULL".to_owned(),
-        other @ (CellRef::Text(_) | CellRef::Bytes(_) | _) => markdown_text(&cell_copy(other)),
-    }
-}
-
-/// `cell` as an SQL literal for `engine`: NULL, a bare number (as `bare_number` allows, and an
-/// infinite SQLite real as `9e999` or `-9e999`), bytes as `X'..'` on SQLite and MySQL,
-/// `E'\\x..'::bytea` on Postgres, `'\xHH..'::BLOB` on DuckDB or `0x..` on SQL Server, text as
-/// `quote_literal` writes it. None for a kind or engine core adds later, so an INSERT never
-/// carries a value it did not read.
+/// `cell` as an SQL literal for `engine`, as `dbento_core::export::sql_literal` writes it; None
+/// when it has none, so an INSERT never carries a value it did not read.
 pub(crate) fn sql_literal(
     engine: Engine,
     cell: CellRef<'_>,
@@ -589,41 +499,5 @@ pub(crate) fn sql_literal(
     pg_oid: Option<u32>,
     stored_number: bool,
 ) -> Option<String> {
-    Some(match cell {
-        CellRef::Null => "NULL".to_owned(),
-        // SQLite has no infinity literal; an overflowing one reads back infinite, as its quote()
-        // writes it. NaN never arrives, since SQLite stores it as NULL.
-        CellRef::Text(text) if engine == Engine::Sqlite && stored_number && text == "inf" => {
-            "9e999".to_owned()
-        }
-        CellRef::Text(text) if engine == Engine::Sqlite && stored_number && text == "-inf" => {
-            "-9e999".to_owned()
-        }
-        CellRef::Text(text) if bare_number(text, type_name, pg_oid, stored_number) => {
-            text.to_owned()
-        }
-        // DuckDB reads `X'..'` and `\x00ff` as text, so every byte gets its own escape.
-        CellRef::Bytes(bytes) if engine == Engine::Duckdb => {
-            let escaped: String = bytes.iter().map(|b| format!("\\x{b:02x}")).collect();
-            format!("'{escaped}'::BLOB")
-        }
-        CellRef::Bytes(_) => {
-            let hex = cell_copy(cell);
-            match engine {
-                Engine::Sqlite | Engine::Mysql | Engine::Libsql => format!("X'{}'", &hex[2..]),
-                Engine::Postgres => format!("{}::bytea", quote_literal(engine, &hex)),
-                Engine::Mssql => format!("0x{}", &hex[2..]),
-                Engine::Duckdb
-                | Engine::Mongodb
-                | Engine::Surrealdb
-                | Engine::Redis
-                | Engine::Dynamodb
-                | Engine::S3 => {
-                    return None;
-                }
-            }
-        }
-        CellRef::Text(text) => quote_literal(engine, text),
-        _ => return None,
-    })
+    export::sql_literal(engine, cell, type_name, pg_oid, stored_number)
 }
