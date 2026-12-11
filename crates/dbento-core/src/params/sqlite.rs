@@ -35,10 +35,6 @@ pub(crate) fn placeholders(sql: &str) -> Result<Vec<Placeholder>, ParamError> {
 }
 
 /// Whether one statement's text is in the allowlist (after any WITH clause and EXPLAIN [QUERY PLAN]).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the SQLite worker binds through it next")
-)]
 pub(crate) fn takes_params(statement: &str) -> bool {
     Tokenizer::new(&SQLiteDialect {}, statement)
         .tokenize()

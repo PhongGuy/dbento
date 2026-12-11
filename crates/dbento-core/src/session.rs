@@ -1434,7 +1434,10 @@ impl Session {
             SessionInner::Postgres(d) => {
                 ScriptInner::Postgres(d.start_script_with(sql, values.clone()))
             }
-            SessionInner::Sqlite(_) | SessionInner::Mysql(_) | SessionInner::Mssql(_) => {
+            SessionInner::Sqlite(d) => {
+                ScriptInner::Sqlite(d.start_script_with(sql, values.clone()))
+            }
+            SessionInner::Mysql(_) | SessionInner::Mssql(_) => {
                 return Err(crate::ParamError::Unsupported { engine });
             }
             #[cfg(feature = "duckdb")]
