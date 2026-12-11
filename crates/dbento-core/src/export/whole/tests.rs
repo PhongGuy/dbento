@@ -1,6 +1,7 @@
 //! The read-only re-run a whole-result export rests on, and which sessions are offered it.
 use super::{
-    Availability, ExportCancel, ExportJob, ExportProgress, export_statement, whole_result_export,
+    Availability, ExportCancel, ExportJob, ExportProgress, export_statement, starts_with_pragma,
+    whole_result_export,
 };
 use crate::export::{ExportCut, ExportError, ExportFormat, ExportOptions, ExportRefusal};
 use crate::session::ReadOnlyMode;
@@ -290,4 +291,25 @@ async fn an_xlsx_save_that_runs_out_of_disk_fails_as_a_write_and_leaves_nothing(
     assert!(temps(&dir).is_empty(), "{:?}", temps(&dir));
     drain(s.script("INSERT INTO t VALUES (1)")).await.unwrap();
     assert_eq!(count(&dir), 1);
+}
+
+#[test]
+fn only_a_leading_pragma_keyword_counts() {
+    for sql in [
+        "PRAGMA x",
+        "\n pragma(x)",
+        "/* a */PRAGMA x",
+        "-- a\n-- b\nPragma x",
+    ] {
+        assert!(starts_with_pragma(sql), "{sql:?}");
+    }
+    for sql in [
+        "SELECT 1 -- PRAGMA",
+        "pragmatic",
+        "/* PRAGMA */ SELECT 1",
+        "-- PRAGMA",
+        "/* PRAGMA",
+    ] {
+        assert!(!starts_with_pragma(sql), "{sql:?}");
+    }
 }

@@ -321,6 +321,10 @@ async fn pump(
     server: &CancelHandle,
     progress: &(dyn Fn(ExportProgress) + Send + Sync),
 ) -> Result<Pumped, ExportError> {
+    // SQLite applies some pragmas while preparing, before any check below could refuse one.
+    if session.engine() == Engine::Sqlite && starts_with_pragma(&job.sql) {
+        return Err(ExportError::Refused(ExportRefusal::NoColumns));
+    }
     let mut script = session.read_only_script(&job.sql, mode);
     let mut pending = match script.next().await {
         None => return Err(ExportError::Refused(ExportRefusal::NotOneStatement)),
@@ -415,6 +419,27 @@ async fn pump(
         rows,
         end,
     })
+}
+
+/// Whether `sql`'s first keyword, past whitespace and comments, is PRAGMA. The text is only
+/// read, never changed; an unclosed comment holds no keyword.
+fn starts_with_pragma(sql: &str) -> bool {
+    let mut rest = sql;
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("--") {
+            rest = after.split_once('\n').map_or("", |(_, tail)| tail);
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            rest = after.split_once("*/").map_or("", |(_, tail)| tail);
+        } else {
+            break;
+        }
+    }
+    let word = rest
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .next()
+        .unwrap_or("");
+    word.eq_ignore_ascii_case("pragma")
 }
 
 /// A statement's own failure, or the session lost under it.

@@ -212,6 +212,32 @@ async fn a_pragma_that_would_lift_query_only_is_refused_and_query_only_is_unchan
 }
 
 #[tokio::test]
+async fn a_sqlite_pragma_is_refused_before_it_is_prepared() {
+    let fx = sqlite_fixture("CREATE TABLE t(a)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let out = fx.dir.path().join("pragma.csv");
+    let cache = pragma(&mut s, "cache_size").await;
+    // SQLite applies some pragmas while preparing; cache_size is never restored, so an
+    // unchanged value proves the statement was never even prepared.
+    for sql in [
+        "PRAGMA cache_size = 123",
+        "  pragma cache_size = 124",
+        "/* x */ PRAGMA cache_size = 125",
+        "-- x\nPRAGMA cache_size = 126",
+        "/* a */ -- b\n /* c */ Pragma cache_size(127)",
+    ] {
+        let r = export_statement(&mut s, csv(sql, &out), &ExportCancel::new(), &quiet).await;
+        assert!(
+            matches!(r, Err(ExportError::Refused(ExportRefusal::NoColumns))),
+            "{sql}: {r:?}"
+        );
+    }
+    assert_eq!(pragma(&mut s, "cache_size").await, cache);
+    assert!(!out.exists(), "the file was written");
+    writes_again(&mut s).await;
+}
+
+#[tokio::test]
 async fn an_attach_never_runs() {
     let fx = sqlite_fixture("CREATE TABLE t(a)", "");
     let mut s = fx.session(SessionOptions::default()).await;
