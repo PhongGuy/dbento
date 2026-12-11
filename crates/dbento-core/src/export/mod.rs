@@ -14,7 +14,9 @@ use insert::InsertRows;
 pub use insert::{InsertTarget, sql_literal};
 use text::TextFormat;
 pub use text::{cell_text, document_json, json_literal};
-pub use whole::{Availability, whole_result_export};
+pub use whole::{
+    Availability, ExportCancel, ExportJob, ExportProgress, export_statement, whole_result_export,
+};
 use xlsx::XlsxSheet;
 
 #[cfg(test)]
@@ -233,6 +235,8 @@ pub struct ExportSummary {
     /// Rows left out because they were short of cells, or (INSERT) held a value with no SQL
     /// literal.
     pub skipped_rows: u64,
+    /// Result sets after the exported one, reported rather than written; 0 from a writer.
+    pub extra_results: u32,
 }
 
 /// Why an export stopped before the result's last row.
@@ -473,6 +477,7 @@ impl<W: Write + Send> ExportWriter<W> {
             cells_cut,
             truncated: self.truncated,
             skipped_rows: self.skipped_rows,
+            extra_results: 0,
         })
     }
 

@@ -1200,10 +1200,12 @@ impl Driver for PgDriver {
         script.current_abortable |= abortable;
         match prepared {
             Ok(statement) => {
+                let column_count = Some(statement.columns().len());
                 script.current = Some((sql.clone(), statement));
                 Some(Ok(Prepared {
                     sql,
                     classification,
+                    column_count,
                 }))
             }
             Err(e) => Some(Err(fail_script(script, e, Some(&sql)).await)),
@@ -1554,10 +1556,6 @@ impl PgDriver {
 
     /// Whether a transaction block is open, probed only while one may be; `None` when the
     /// probe fails, as in an aborted block. A clean probe clears the maybe-in-block flag.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the whole-result export runner calls it next")
-    )]
     pub(crate) async fn open_transaction(&self) -> Option<bool> {
         if !self.read_check.maybe_in_tx.load(Ordering::SeqCst) {
             return Some(false);
@@ -1570,10 +1568,6 @@ impl PgDriver {
     }
 
     /// A script whose statements run in the read-only wrapper, as on a read-only session.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the whole-result export runner calls it next")
-    )]
     pub(crate) fn start_read_only_script(&mut self, sql: &str) -> PgScript {
         let mut script = self.start_script(sql);
         script.read_only = true;

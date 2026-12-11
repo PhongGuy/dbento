@@ -338,6 +338,7 @@ impl Driver for MongoDriver {
         let classification = mongo_classification(&statement.op);
         let prepared = Prepared {
             sql: script.src[statement.range.clone()].to_owned(),
+            column_count: None,
             classification: classification.clone(),
         };
         script.current = Some((statement, classification));

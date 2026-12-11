@@ -1,6 +1,8 @@
 //! The read-only re-run a whole-result export rests on, and which sessions are offered it.
-use super::{Availability, whole_result_export};
-use crate::export::{ExportError, ExportRefusal};
+use super::{
+    Availability, ExportCancel, ExportJob, ExportProgress, export_statement, whole_result_export,
+};
+use crate::export::{ExportCut, ExportError, ExportFormat, ExportOptions, ExportRefusal};
 use crate::session::ReadOnlyMode;
 use crate::{
     CellRef, Engine, ExecuteError, Limits, ReadOnlyEnforcement, Script, Secret, Session,
@@ -232,4 +234,60 @@ async fn an_open_or_aborted_postgres_block_is_refused() {
         s.begin_read_only().await.unwrap(),
         ReadOnlyMode::PgWrapper
     ));
+}
+
+fn quiet(_: ExportProgress) {}
+
+/// Counts rows past several batches, so the pump is still streaming when the writer stops.
+const MANY_ROWS: &str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 200000) SELECT x FROM r";
+
+/// Files an export left in `dir` besides the database.
+fn temps(dir: &tempfile::TempDir) -> Vec<String> {
+    std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".dbento-export-"))
+        .collect()
+}
+
+#[tokio::test]
+async fn an_xlsx_export_past_its_sheet_rows_stops_the_stream_and_commits_what_fits() {
+    let (dir, ws) = lite("CREATE TABLE t(a)");
+    let mut s = lite_session(&ws, SessionOptions::default()).await;
+    let out = dir.path().join("full.xlsx");
+    let options = ExportOptions::default().with_headers(true);
+    // Many batches, so the pump sees the writer's Full and cancels a stream still running.
+    let job = ExportJob::new(MANY_ROWS, ExportFormat::Xlsx, &out, options).with_sheet_rows(3);
+    let summary = export_statement(&mut s, job, &ExportCancel::new(), &quiet)
+        .await
+        .unwrap();
+    assert_eq!(
+        summary.rows, 2,
+        "the header takes one of the three sheet rows"
+    );
+    assert!(matches!(summary.truncated, Some(ExportCut::XlsxRowLimit)));
+    assert!(std::fs::read(&out).unwrap().starts_with(b"PK"));
+    drain(s.script("INSERT INTO t VALUES (1)")).await.unwrap();
+    assert_eq!(count(&dir), 1);
+}
+
+#[tokio::test]
+async fn an_xlsx_save_that_runs_out_of_disk_fails_as_a_write_and_leaves_nothing() {
+    let (dir, ws) = lite("CREATE TABLE t(a)");
+    let mut s = lite_session(&ws, SessionOptions::default()).await;
+    let out = dir.path().join("disk.xlsx");
+    std::fs::write(&out, "old").unwrap();
+    let job = ExportJob::new(
+        MANY_ROWS,
+        ExportFormat::Xlsx,
+        &out,
+        ExportOptions::default(),
+    )
+    .with_room(64);
+    let r = export_statement(&mut s, job, &ExportCancel::new(), &quiet).await;
+    assert!(matches!(r, Err(ExportError::Xlsx { .. })), "{r:?}");
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "old");
+    assert!(temps(&dir).is_empty(), "{:?}", temps(&dir));
+    drain(s.script("INSERT INTO t VALUES (1)")).await.unwrap();
+    assert_eq!(count(&dir), 1);
 }

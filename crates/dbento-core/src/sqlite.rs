@@ -437,10 +437,6 @@ impl SqliteDriver {
     }
 
     /// The connection's `query_only` before this call; sets it to `set` when given.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the whole-result export runner calls it next")
-    )]
     pub(crate) async fn query_only(&mut self, set: Option<bool>) -> Result<bool, ExecuteError> {
         self.on_worker(move |c| {
             let was = c.query_row("PRAGMA query_only", [], |r| r.get::<_, bool>(0))?;
@@ -681,11 +677,13 @@ fn serve_script(
                         Ok(Some(stmt)) => {
                             let sql = stmt.expanded_sql().unwrap_or_default().trim().to_owned();
                             let classification = sqlite_classification(&sql, stmt.readonly());
+                            let column_count = Some(stmt.column_count());
                             current = Some((stmt, counts_rows(&sql)));
                             prepared += 1;
                             Some(Ok(Prepared {
                                 sql,
                                 classification,
+                                column_count,
                             }))
                         }
                     }

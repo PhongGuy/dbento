@@ -1,0 +1,310 @@
+//! Whole-result export: one statement re-run read-only and streamed to a file that appears
+//! only once every row is written; any other end leaves the destination as it was.
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use crate::support::{Cell, MANY, pg_fixture, run, sqlite_fixture};
+use dbento_core::export::{
+    ExportCancel, ExportError, ExportFormat, ExportJob, ExportOptions, ExportProgress,
+    ExportRefusal, export_statement,
+};
+use dbento_core::{ExecuteError, Limits, Session, SessionOptions};
+
+/// 2,000,000 rows: still streaming when a test cancels or drops the export.
+const HUGE: &str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 2000000) SELECT x FROM r";
+
+fn options() -> ExportOptions {
+    ExportOptions::default()
+        .with_headers(true)
+        .with_trailing_newline(true)
+}
+
+fn csv(sql: &str, path: &Path) -> ExportJob {
+    ExportJob::new(sql, ExportFormat::Csv, path, options())
+}
+
+fn quiet(_: ExportProgress) {}
+
+/// Temp files an export left in `dir`.
+fn temps(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".dbento-export-"))
+        .collect()
+}
+
+/// A plain INSERT still runs: the export gave the session its writes back.
+async fn writes_again(s: &mut Session) {
+    let r = run(s, "INSERT INTO t VALUES (99)", Limits::default()).await;
+    assert!(r[0].is_ok(), "{:?}", r[0].as_ref().err());
+}
+
+/// The session's own value of a one-value SQLite pragma, read as text.
+async fn pragma(s: &mut Session, name: &str) -> String {
+    let sql = format!("SELECT CAST({name} AS TEXT) FROM pragma_{name}");
+    let mut r = run(s, &sql, Limits::default()).await;
+    let ran = r.remove(0).unwrap();
+    match &ran.rows[0][0] {
+        Cell::Text(t) => t.clone(),
+        other @ (Cell::Null | Cell::Bytes(_)) => panic!("{name}: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn every_row_lands_in_the_file_and_the_first_batch_reports_progress() {
+    let fx = sqlite_fixture("CREATE TABLE t(a)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let out = fx.dir.path().join("all.csv");
+    let seen = AtomicU64::new(0);
+    let tick = |p: ExportProgress| {
+        seen.fetch_max(p.rows, Ordering::SeqCst);
+    };
+    let summary = export_statement(&mut s, csv(MANY, &out), &ExportCancel::new(), &tick)
+        .await
+        .unwrap();
+    assert_eq!((summary.rows, summary.extra_results), (5000, 0));
+    assert!(seen.load(Ordering::SeqCst) > 0, "no progress was reported");
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert_eq!(text.lines().count(), 5001);
+    assert!(
+        text.starts_with("x\n1\n2\n") && text.ends_with("5000\n"),
+        "{}",
+        &text[..20]
+    );
+    assert!(temps(fx.dir.path()).is_empty(), "a temp file was left");
+    writes_again(&mut s).await;
+    assert_eq!(fx.count("SELECT count(*) FROM t WHERE a = 99"), 1);
+}
+
+#[tokio::test]
+async fn a_cancel_mid_stream_leaves_the_old_file_whole() {
+    let fx = sqlite_fixture("CREATE TABLE t(a)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let out = fx.dir.path().join("old.csv");
+    std::fs::write(&out, "old\n").unwrap();
+    let cancel = ExportCancel::new();
+    let stop = cancel.clone();
+    let tick = move |_: ExportProgress| stop.cancel();
+    let r = export_statement(&mut s, csv(HUGE, &out), &cancel, &tick).await;
+    assert!(
+        matches!(r, Err(ExportError::Cancelled { rows }) if rows > 0),
+        "{r:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "old\n");
+    assert!(temps(fx.dir.path()).is_empty(), "a temp file was left");
+    writes_again(&mut s).await;
+}
+
+#[tokio::test]
+async fn a_cancel_before_the_start_runs_nothing() {
+    let fx = sqlite_fixture("CREATE TABLE t(a)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let out = fx.dir.path().join("none.csv");
+    let cancel = ExportCancel::new();
+    cancel.cancel();
+    let r = export_statement(&mut s, csv(MANY, &out), &cancel, &quiet).await;
+    assert!(
+        matches!(r, Err(ExportError::Cancelled { rows: 0 })),
+        "{r:?}"
+    );
+    assert!(!out.exists(), "the file was written");
+    writes_again(&mut s).await;
+}
+
+#[tokio::test]
+async fn a_writer_that_cannot_create_its_file_fails_and_keeps_the_session() {
+    let fx = sqlite_fixture("CREATE TABLE t(a)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let out = fx.dir.path().join("missing").join("out.csv");
+    let r = export_statement(&mut s, csv(MANY, &out), &ExportCancel::new(), &quiet).await;
+    assert!(matches!(r, Err(ExportError::Io { .. })), "{r:?}");
+    assert!(!out.exists(), "the file was written");
+    writes_again(&mut s).await;
+}
+
+#[tokio::test]
+async fn a_dropped_export_removes_its_temp_file() {
+    let fx = sqlite_fixture("CREATE TABLE t(a)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let out = fx.dir.path().join("dropped.csv");
+    let cancel = ExportCancel::new();
+    let mut export = Box::pin(export_statement(&mut s, csv(HUGE, &out), &cancel, &quiet));
+    // Dropped only once its writer has made the temp file, so the cleanup is real.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while temps(fx.dir.path()).is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no temp file appeared"
+        );
+        tokio::select! {
+            r = &mut export => panic!("the export ended before it was dropped: {r:?}"),
+            () = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+    }
+    drop(export);
+    while !temps(fx.dir.path()).is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{:?}",
+            temps(fx.dir.path())
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!out.exists(), "the file was written");
+}
+
+#[tokio::test]
+async fn writes_scripts_and_statements_without_rows_are_refused_before_they_run() {
+    let fx = sqlite_fixture("CREATE TABLE t(a)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let out = fx.dir.path().join("refused.csv");
+    for (sql, want) in [
+        (
+            "INSERT INTO t VALUES (1) RETURNING a",
+            ExportRefusal::Writes,
+        ),
+        (
+            "SELECT 1; INSERT INTO t VALUES (2)",
+            ExportRefusal::NotOneStatement,
+        ),
+        ("BEGIN", ExportRefusal::NoColumns),
+    ] {
+        let r = export_statement(&mut s, csv(sql, &out), &ExportCancel::new(), &quiet).await;
+        assert!(
+            matches!(&r, Err(ExportError::Refused(got)) if *got == want),
+            "{sql}: {r:?}"
+        );
+    }
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 0);
+    assert!(!out.exists(), "the file was written");
+    writes_again(&mut s).await;
+    assert_eq!(
+        fx.count("SELECT count(*) FROM t WHERE a = 99"),
+        1,
+        "no transaction was left open"
+    );
+}
+
+#[tokio::test]
+async fn a_pragma_that_would_lift_query_only_is_refused_and_query_only_is_unchanged() {
+    let fx = sqlite_fixture("CREATE TABLE t(a)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let out = fx.dir.path().join("pragma.csv");
+    let lift = || csv("PRAGMA query_only = 0", &out);
+    let r = export_statement(&mut s, lift(), &ExportCancel::new(), &quiet).await;
+    assert!(
+        matches!(r, Err(ExportError::Refused(ExportRefusal::NoColumns))),
+        "{r:?}"
+    );
+    assert_eq!(pragma(&mut s, "query_only").await, "0");
+    writes_again(&mut s).await;
+    // A query_only the user set stays on: the refused PRAGMA did not lift it either.
+    run(&mut s, "PRAGMA query_only = 1", Limits::default()).await;
+    let r = export_statement(&mut s, lift(), &ExportCancel::new(), &quiet).await;
+    assert!(
+        matches!(r, Err(ExportError::Refused(ExportRefusal::NoColumns))),
+        "{r:?}"
+    );
+    assert_eq!(pragma(&mut s, "query_only").await, "1");
+    assert!(!out.exists(), "the file was written");
+}
+
+#[tokio::test]
+async fn an_attach_never_runs() {
+    let fx = sqlite_fixture("CREATE TABLE t(a)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let out = fx.dir.path().join("attach.csv");
+    let other = fx.dir.path().join("other.db");
+    let sql = format!("ATTACH '{}' AS other", other.display());
+    let r = export_statement(&mut s, csv(&sql, &out), &ExportCancel::new(), &quiet).await;
+    assert!(
+        matches!(r, Err(ExportError::Refused(ExportRefusal::NoColumns))),
+        "{r:?}"
+    );
+    assert!(!other.exists(), "ATTACH created its file");
+    let attached = run(
+        &mut s,
+        "SELECT name FROM pragma_database_list",
+        Limits::default(),
+    )
+    .await;
+    let names = &attached[0].as_ref().unwrap().rows;
+    assert_eq!(names.len(), 1, "{names:?}");
+    writes_again(&mut s).await;
+}
+
+#[tokio::test]
+async fn a_failed_statement_gives_the_session_its_writes_back() {
+    let fx = sqlite_fixture("CREATE TABLE t(a)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let out = fx.dir.path().join("failed.csv");
+    let r = export_statement(
+        &mut s,
+        csv("SELECT * FROM missing", &out),
+        &ExportCancel::new(),
+        &quiet,
+    )
+    .await;
+    assert!(matches!(r, Err(ExportError::Execute(_))), "{r:?}");
+    assert!(!out.exists(), "the file was written");
+    writes_again(&mut s).await;
+}
+
+#[tokio::test]
+async fn a_postgres_export_cannot_advance_a_sequence() {
+    let fx = pg_fixture("").await;
+    fx.db
+        .admin()
+        .await
+        .batch_execute("CREATE SEQUENCE s; CREATE TABLE t(a int)")
+        .await
+        .unwrap();
+    let mut s = fx.session(SessionOptions::default()).await;
+    let out = fx.dir.path().join("seq.csv");
+    let r = export_statement(
+        &mut s,
+        csv("SELECT nextval('s')", &out),
+        &ExportCancel::new(),
+        &quiet,
+    )
+    .await;
+    assert!(
+        matches!(
+            r,
+            Err(ExportError::Refused(ExportRefusal::Writes)) | Err(ExportError::Execute(_))
+        ),
+        "{r:?}"
+    );
+    assert_eq!(
+        fx.db
+            .scalar("SELECT is_called::text FROM s")
+            .await
+            .as_deref(),
+        Some("false")
+    );
+    let r = export_statement(&mut s, csv("BEGIN", &out), &ExportCancel::new(), &quiet).await;
+    assert!(
+        matches!(
+            r,
+            Err(ExportError::Execute(
+                ExecuteError::TransactionControl { .. }
+            ))
+        ),
+        "{r:?}"
+    );
+    assert!(!out.exists(), "the file was written");
+    // A successful export leaves its wrapper rolled back: the session writes again.
+    let summary = export_statement(
+        &mut s,
+        csv("SELECT 1 AS one", &out),
+        &ExportCancel::new(),
+        &quiet,
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary.rows, 1);
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "one\n1\n");
+    writes_again(&mut s).await;
+}

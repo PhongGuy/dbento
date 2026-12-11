@@ -761,6 +761,9 @@ pub(crate) const DRAIN_CAP: Duration = Duration::from_secs(10);
 pub(crate) struct Prepared {
     pub(crate) sql: String,
     pub(crate) classification: Classification,
+    /// The result columns the prepared statement will return, where the driver knows before
+    /// it runs (SQLite, Postgres); `None` elsewhere.
+    pub(crate) column_count: Option<usize>,
 }
 
 /// One event of a running statement.
@@ -1267,10 +1270,6 @@ pub fn read_only_residual(engine: Engine) -> Option<&'static str> {
 }
 
 /// How one statement is held to read-only for a whole-result export.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the whole-result export runner calls it next")
-)]
 #[derive(Debug)]
 pub(crate) enum ReadOnlyMode {
     /// The session is read-only already.
@@ -1492,10 +1491,6 @@ impl Session {
     }
 
     /// Settles, then readies the session to run one statement under database-enforced read-only.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the whole-result export runner calls it next")
-    )]
     pub(crate) async fn begin_read_only(&mut self) -> Result<ReadOnlyMode, ExportError> {
         if whole_result_export(self.engine(), self.read_only, Writes::No) != Availability::Offered {
             return Err(ExportError::Refused(ExportRefusal::NotEnforced));
@@ -1528,10 +1523,6 @@ impl Session {
     }
 
     /// A one-statement script in `mode`: Postgres `PgWrapper` forces the read-only wrapper.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the whole-result export runner calls it next")
-    )]
     pub(crate) fn read_only_script<'s>(&'s mut self, sql: &str, mode: &ReadOnlyMode) -> Script<'s> {
         if let (SessionInner::Postgres(d), ReadOnlyMode::PgWrapper) = (&mut self.inner, mode) {
             return Script {
@@ -1543,10 +1534,6 @@ impl Session {
     }
 
     /// Restores what `begin_read_only` changed (SQLite's saved `query_only`); a no-op otherwise.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the whole-result export runner calls it next")
-    )]
     pub(crate) async fn end_read_only(&mut self, mode: ReadOnlyMode) -> Result<(), ExecuteError> {
         if let (SessionInner::Sqlite(d), ReadOnlyMode::SqliteQueryOnly { saved }) =
             (&mut self.inner, mode)
@@ -2400,6 +2387,11 @@ impl<'a> Pending<'a> {
     /// What the statement does, known before it runs.
     pub fn classification(&self) -> &Classification {
         &self.prepared.classification
+    }
+
+    /// How many columns the statement returns, where the engine knows before it runs.
+    pub(crate) fn column_count(&self) -> Option<usize> {
+        self.prepared.column_count
     }
 
     /// Whether no statement follows this one in the script. Nothing runs to find out; a

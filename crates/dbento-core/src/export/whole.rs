@@ -1,6 +1,23 @@
-//! Whole-result export: re-running a result's statement under database-enforced read-only.
+//! Whole-result export: re-running a result's statement under database-enforced read-only and
+//! streaming every row to a temp file beside the destination, renamed over it only on success.
 
-use crate::{Engine, ReadOnlyEnforcement, Writes};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use tempfile::NamedTempFile;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use super::RowWritten;
+use super::{ExportError, ExportFormat, ExportOptions, ExportRefusal, ExportSummary, ExportWriter};
+use crate::session::ReadOnlyMode;
+use crate::{
+    CancelHandle, ColumnInfo, Engine, ExecuteError, Limits, ReadOnlyEnforcement, ResultBatch,
+    Session, Writes,
+};
 
 /// Whether a whole-result export may re-run a statement.
 #[non_exhaustive]
@@ -40,6 +57,491 @@ pub fn whole_result_export(
         (true, Writes::Yes) => Availability::Writes,
         (true, Writes::No | Writes::Unknown) => Availability::Offered,
     }
+}
+
+/// Stops a whole-result export: the flag stops it between batches, and while an export has it
+/// armed, the session's running statement is cancelled on the server too.
+#[non_exhaustive]
+#[derive(Clone, Default)]
+pub struct ExportCancel {
+    inner: Arc<CancelState>,
+}
+
+#[derive(Default)]
+struct CancelState {
+    flag: AtomicBool,
+    handle: Mutex<Option<CancelHandle>>,
+}
+
+impl ExportCancel {
+    /// A cancel nothing has fired yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the flag and, once armed, cancels the running statement on the server.
+    pub fn cancel(&self) {
+        self.inner.flag.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.slot().as_ref() {
+            handle.cancel();
+        }
+    }
+
+    /// Whether `cancel` has been called.
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.flag.load(Ordering::SeqCst)
+    }
+
+    /// Aims later cancels at `handle`; the flag is read under the lock, so a cancel racing
+    /// the arm still reaches the server.
+    fn arm(&self, handle: CancelHandle) {
+        let mut slot = self.slot();
+        if self.is_cancelled() {
+            handle.cancel();
+        }
+        *slot = Some(handle);
+    }
+
+    fn disarm(&self) {
+        *self.slot() = None;
+    }
+
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<CancelHandle>> {
+        self.inner
+            .handle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Disarms the cancel however the export ends, a dropped future included, so a late cancel
+/// never reaches a later statement.
+struct Disarm<'a>(&'a ExportCancel);
+
+impl Drop for Disarm<'_> {
+    fn drop(&mut self) {
+        self.0.disarm();
+    }
+}
+
+/// One statement to re-run and the file to stream its rows to.
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub struct ExportJob {
+    sql: String,
+    format: ExportFormat,
+    path: PathBuf,
+    options: ExportOptions,
+    expect: Option<Vec<String>>,
+    #[cfg(test)]
+    sheet_rows: Option<u32>,
+    #[cfg(test)]
+    room: Option<u64>,
+}
+
+impl ExportJob {
+    /// Exports `sql`'s rows as `format` to `path`.
+    pub fn new(
+        sql: impl Into<String>,
+        format: ExportFormat,
+        path: impl Into<PathBuf>,
+        options: ExportOptions,
+    ) -> Self {
+        Self {
+            sql: sql.into(),
+            format,
+            path: path.into(),
+            options,
+            expect: None,
+            #[cfg(test)]
+            sheet_rows: None,
+            #[cfg(test)]
+            room: None,
+        }
+    }
+
+    /// The column names an INSERT target was built for; a re-run with other names is
+    /// `ColumnsChanged`.
+    pub fn expect_columns(mut self, names: Vec<String>) -> Self {
+        self.expect = Some(names);
+        self
+    }
+
+    /// Test seam: the XLSX sheet's row count, passed to `ExportWriter::set_xlsx_sheet_rows`.
+    #[cfg(test)]
+    pub(crate) fn with_sheet_rows(mut self, rows: u32) -> Self {
+        self.sheet_rows = Some(rows);
+        self
+    }
+
+    /// Test seam: the bytes the temp file takes before a write fails as a full disk.
+    #[cfg(test)]
+    pub(crate) fn with_room(mut self, bytes: u64) -> Self {
+        self.room = Some(bytes);
+        self
+    }
+}
+
+/// Rows written so far by a running export.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy)]
+pub struct ExportProgress {
+    /// Rows handed to the writer.
+    pub rows: u64,
+}
+
+/// Progress goes out on the first batch, then at most this often.
+const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+
+/// Re-runs `job`'s one statement read-only on `session` and streams every row to its file,
+/// which appears only once every row is written; any other end leaves the destination as it
+/// was. The session is settled and its read-only mode undone before the file is committed.
+pub async fn export_statement(
+    session: &mut Session,
+    job: ExportJob,
+    cancel: &ExportCancel,
+    progress: &(dyn Fn(ExportProgress) + Send + Sync),
+) -> Result<ExportSummary, ExportError> {
+    let server = session.cancel_handle();
+    cancel.arm(server.clone());
+    let _disarm = Disarm(cancel);
+    let mode = session.begin_read_only().await?;
+    let pumped = pump(session, &job, &mode, cancel, &server, progress).await;
+    // Whatever the statement did, the session is made whole before the file can appear:
+    // the Postgres wrapper's ROLLBACK is owed until the settle, SQLite's query_only until
+    // the restore. A session either step loses is reopened by the caller, uncommitted.
+    let settled = session.settle().await;
+    let restored = session.end_read_only(mode).await;
+    let lost = match (settled, restored) {
+        (Err(e), _) if e.closes_session() => Some(e),
+        (_, Err(e)) => Some(e),
+        (Ok(()) | Err(_), Ok(())) => None,
+    };
+    let Pumped {
+        tx,
+        writer,
+        rows,
+        end,
+    } = match (pumped, lost) {
+        (Ok(pumped), None) => pumped,
+        (Ok(pumped), Some(e)) => {
+            pumped.discard().await;
+            return Err(ExportError::SessionLost(e));
+        }
+        (Err(_), Some(e)) => return Err(ExportError::SessionLost(e)),
+        (Err(e), None) => return Err(e),
+    };
+    let extra_results = match end {
+        End::Finished { extra_results } => extra_results,
+        End::Full => 0,
+        End::WriterGone => {
+            drop(tx);
+            return Err(written(writer, rows)
+                .await
+                .err()
+                .unwrap_or(ExportError::Cancelled { rows }));
+        }
+        End::Cancelled => {
+            discard(tx, writer).await;
+            return Err(ExportError::Cancelled { rows });
+        }
+        End::Failed(e) => {
+            discard(tx, writer).await;
+            return Err(failed(e, cancel, rows));
+        }
+    };
+    if cancel.is_cancelled() {
+        discard(tx, writer).await;
+        return Err(ExportError::Cancelled { rows });
+    }
+    // A writer that already failed has dropped its receiver; its own error is the answer.
+    let _ = tx.send(ToWriter::Commit).await;
+    drop(tx);
+    let mut summary = written(writer, rows).await?;
+    summary.extra_results = extra_results;
+    Ok(summary)
+}
+
+/// How the pump stopped feeding the writer.
+enum End {
+    /// The statement's last row was sent.
+    Finished { extra_results: u32 },
+    /// The writer's sheet is full; what fits is committed.
+    Full,
+    /// The writer failed and dropped its end of the channel.
+    WriterGone,
+    /// The cancel flag was seen between batches.
+    Cancelled,
+    /// The statement failed mid-stream.
+    Failed(ExecuteError),
+}
+
+/// A pumped statement: the writer still holds its temp file, awaiting `Commit` or a hang-up.
+struct Pumped {
+    tx: mpsc::Sender<ToWriter>,
+    writer: JoinHandle<Result<ExportSummary, ExportError>>,
+    rows: u64,
+    end: End,
+}
+
+impl Pumped {
+    async fn discard(self) {
+        discard(self.tx, self.writer).await;
+    }
+}
+
+/// Hangs up on the writer and waits for it, so its temp file is gone before the export ends.
+async fn discard(
+    tx: mpsc::Sender<ToWriter>,
+    writer: JoinHandle<Result<ExportSummary, ExportError>>,
+) {
+    drop(tx);
+    let _ = written(writer, 0).await;
+}
+
+/// The writer's answer; a panic in it is the caller's panic.
+async fn written(
+    writer: JoinHandle<Result<ExportSummary, ExportError>>,
+    rows: u64,
+) -> Result<ExportSummary, ExportError> {
+    match writer.await {
+        Ok(result) => result,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(_) => Err(ExportError::Cancelled { rows }),
+    }
+}
+
+/// Runs the statement in `mode` and feeds its batches to a new writer. Everything that would
+/// refuse the statement is checked before it runs; the script is dropped before returning.
+async fn pump(
+    session: &mut Session,
+    job: &ExportJob,
+    mode: &ReadOnlyMode,
+    cancel: &ExportCancel,
+    server: &CancelHandle,
+    progress: &(dyn Fn(ExportProgress) + Send + Sync),
+) -> Result<Pumped, ExportError> {
+    let mut script = session.read_only_script(&job.sql, mode);
+    let mut pending = match script.next().await {
+        None => return Err(ExportError::Refused(ExportRefusal::NotOneStatement)),
+        Some(Err(e)) => return Err(execute_error(e)),
+        Some(Ok(pending)) => pending,
+    };
+    if !pending.is_last().await {
+        return Err(ExportError::Refused(ExportRefusal::NotOneStatement));
+    }
+    let class = pending.classification();
+    if class.writes == Writes::Yes {
+        return Err(ExportError::Refused(ExportRefusal::Writes));
+    }
+    // A statement without columns never runs: SQLite's query_only still lets BEGIN, ATTACH
+    // and PRAGMA query_only = 0 change the user's session.
+    if class.transaction_control || pending.column_count() == Some(0) {
+        return Err(ExportError::Refused(ExportRefusal::NoColumns));
+    }
+    if cancel.is_cancelled() {
+        return Err(ExportError::Cancelled { rows: 0 });
+    }
+    let mut stream = pending
+        .execute(Limits::default())
+        .await
+        .map_err(|e| failed(e, cancel, 0))?;
+    let columns = stream.columns().to_vec();
+    // An engine that cannot count columns before the run, on a database-enforced read-only
+    // session, is only told here.
+    if columns.is_empty() {
+        return Err(ExportError::Refused(ExportRefusal::NoColumns));
+    }
+    if let (ExportFormat::Insert(_), Some(expect)) = (&job.format, &job.expect)
+        && !columns
+            .iter()
+            .map(ColumnInfo::name)
+            .eq(expect.iter().map(String::as_str))
+    {
+        server.cancel();
+        return Err(ExportError::Refused(ExportRefusal::ColumnsChanged));
+    }
+    let full = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel(2);
+    let writer = {
+        let file = WriteFile {
+            format: job.format.clone(),
+            columns,
+            options: job.options.clone(),
+            dest: job.path.clone(),
+            full: Arc::clone(&full),
+            #[cfg(test)]
+            sheet_rows: job.sheet_rows,
+            #[cfg(test)]
+            room: job.room,
+        };
+        tokio::task::spawn_blocking(move || file.run(rx))
+    };
+    let mut rows = 0u64;
+    let mut reported: Option<Instant> = None;
+    let end = loop {
+        if cancel.is_cancelled() {
+            break End::Cancelled;
+        }
+        if full.load(Ordering::SeqCst) {
+            break End::Full;
+        }
+        match stream.next_batch().await {
+            Ok(Some(batch)) => {
+                let n = batch.len() as u64;
+                if tx.send(ToWriter::Rows(Box::new(batch))).await.is_err() {
+                    break End::WriterGone;
+                }
+                rows += n;
+                if reported.is_none_or(|at| at.elapsed() >= PROGRESS_EVERY) {
+                    progress(ExportProgress { rows });
+                    reported = Some(Instant::now());
+                }
+            }
+            Ok(None) => {
+                let extra_results = stream.outcome().map_or(0, |o| o.extra_results);
+                break End::Finished { extra_results };
+            }
+            Err(e) => break End::Failed(e),
+        }
+    };
+    // A stream stopped before its end would otherwise be drained by the settle.
+    if !matches!(end, End::Finished { .. }) {
+        server.cancel();
+    }
+    Ok(Pumped {
+        tx,
+        writer,
+        rows,
+        end,
+    })
+}
+
+/// A statement's own failure, or the session lost under it.
+fn execute_error(e: ExecuteError) -> ExportError {
+    if e.closes_session() {
+        ExportError::SessionLost(e)
+    } else {
+        ExportError::Execute(e)
+    }
+}
+
+/// A statement's failure after `rows` rows: a cancel only while the flag says one was asked.
+fn failed(e: ExecuteError, cancel: &ExportCancel, rows: u64) -> ExportError {
+    if matches!(e, ExecuteError::Cancelled) && cancel.is_cancelled() {
+        ExportError::Cancelled { rows }
+    } else {
+        execute_error(e)
+    }
+}
+
+/// What the pump sends the writer; a batch is boxed so `Commit` stays small.
+enum ToWriter {
+    Rows(Box<ResultBatch>),
+    Commit,
+}
+
+/// The blocking writer's half: everything it needs to own the temp file.
+struct WriteFile {
+    format: ExportFormat,
+    columns: Vec<ColumnInfo>,
+    options: ExportOptions,
+    dest: PathBuf,
+    full: Arc<AtomicBool>,
+    #[cfg(test)]
+    sheet_rows: Option<u32>,
+    #[cfg(test)]
+    room: Option<u64>,
+}
+
+impl WriteFile {
+    /// Encodes batches into a temp file beside the destination and renames it over the
+    /// destination on `Commit`; a hang-up without `Commit` deletes the temp file.
+    fn run(self, mut rx: mpsc::Receiver<ToWriter>) -> Result<ExportSummary, ExportError> {
+        let tmp = temp_beside(&self.dest)?;
+        let out = TempOut {
+            file: tmp.as_file().try_clone()?,
+            #[cfg(test)]
+            room: self.room,
+        };
+        // XLSX scratch files sit beside the destination, never in a tmpfs /tmp.
+        let options = self.options.with_temp_dir(folder_of(&self.dest));
+        let mut writer = ExportWriter::new(&self.format, &self.columns, options, out)?;
+        #[cfg(test)]
+        if let Some(rows) = self.sheet_rows {
+            writer.set_xlsx_sheet_rows(rows);
+        }
+        while let Some(message) = rx.blocking_recv() {
+            match message {
+                ToWriter::Rows(batch) => {
+                    if !self.full.load(Ordering::SeqCst)
+                        && writer.write_batch(&batch)? == RowWritten::Full
+                    {
+                        self.full.store(true, Ordering::SeqCst);
+                    }
+                }
+                ToWriter::Commit => {
+                    let summary = writer.finish()?;
+                    tmp.as_file().sync_all()?;
+                    tmp.persist(&self.dest).map_err(|e| e.error)?;
+                    return Ok(summary);
+                }
+            }
+        }
+        // Hung up without Commit: `tmp` drops here and deletes the file; nobody reads this.
+        Err(ExportError::Cancelled { rows: 0 })
+    }
+}
+
+/// The temp file as the writer's output; a test can give it a disk that fills.
+struct TempOut {
+    file: std::fs::File,
+    #[cfg(test)]
+    room: Option<u64>,
+}
+
+impl Write for TempOut {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        #[cfg(test)]
+        if let Some(room) = &mut self.room {
+            let len = buf.len() as u64;
+            if len > *room {
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
+            *room -= len;
+        }
+        self.file.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// The folder a destination sits in; `.` for a bare file name.
+fn folder_of(dest: &Path) -> &Path {
+    match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+/// A `.dbento-export-` temp file beside `dest`. Its mode follows the umask as a new file's
+/// would, or copies the file it will replace, since the rename carries it over.
+fn temp_beside(dest: &Path) -> std::io::Result<NamedTempFile> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".dbento-export-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let tmp = builder.tempfile_in(folder_of(dest))?;
+    #[cfg(unix)]
+    if let Ok(meta) = std::fs::metadata(dest) {
+        tmp.as_file().set_permissions(meta.permissions())?;
+    }
+    Ok(tmp)
 }
 
 #[cfg(test)]
