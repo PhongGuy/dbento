@@ -1,13 +1,15 @@
-//! The value panel: a right-dock view of the grid cell under the cursor, read-only.
+//! The value panel: a right-dock view of the grid cell under the cursor, editing a text or
+//! JSON value of an editable browse result through a draft.
 
 use std::ops::Range;
 use std::sync::Arc;
 
-use dbento_core::CellRef;
-use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::input::{Editor, EditorState};
+use dbento_core::{CellRef, EditValue};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, EventEmitter, ImageSource,
+    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, ImageSource,
     InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Render, RenderImage, Role,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task,
     TestSupportExt as _, Window, div, img, px, uniform_list,
@@ -19,8 +21,9 @@ use crate::shell::panel_box;
 use crate::staged::{GridRow, cell_of};
 use crate::tab_model::TabModel;
 use crate::value_view::{
-    Declared, IMAGE_LIMITS, Prepared, PreviewError, RgbaPreview, ValueKind, ValueTab, copy_cell,
-    count_label, default_tab, hex_row, hex_row_count, image_caption, prepare, tabs_for,
+    Declared, DraftCheck, HIDDEN_CHARACTERS, IMAGE_LIMITS, Prepared, PreviewError, RgbaPreview,
+    ValueKind, ValueTab, check_draft, copy_cell, count_label, default_tab, edit_offer, has_hidden,
+    hex_row, hex_row_count, image_caption, prepare, tabs_for,
 };
 use crate::{theme, ui};
 
@@ -48,17 +51,22 @@ pub fn shown_cell<'a>(m: &'a TabModel, at: &CursorCell) -> Option<CellRef<'a>> {
     }
 }
 
-// A cell's identity, cheap to compare on every notify: the run, the position and the shown
-// slice's address and length, so a re-staged or reloaded value reads as a new cell.
+/// Why Apply found its cell gone: the row was deleted, the result replaced or editing stopped.
+const CANNOT_EDIT: &str = "This cell can no longer be edited";
+
+// A cell's identity, cheap to compare on every notify: the run, the staged edits' stamp, the
+// position and the shown slice's address and length, so a re-staged or reloaded value reads as
+// a new cell. Stamps only ever compare for equality: undo brings an older one back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CellKey {
     run: u64,
+    stamp: u64,
     at: CursorCell,
     cell: (u8, usize, usize),
 }
 
 impl CellKey {
-    fn new(run: u64, at: CursorCell, cell: Option<CellRef<'_>>) -> Self {
+    fn new(run: u64, stamp: u64, at: CursorCell, cell: Option<CellRef<'_>>) -> Self {
         let cell = match cell {
             None => (0, 0, 0),
             Some(CellRef::Null) => (1, 0, 0),
@@ -66,8 +74,27 @@ impl CellKey {
             Some(CellRef::Bytes(b)) => (3, b.as_ptr() as usize, b.len()),
             Some(_) => (4, 0, 0),
         };
-        Self { run, at, cell }
+        Self {
+            run,
+            stamp,
+            at,
+            cell,
+        }
     }
+}
+
+// The editable copy of one cell's stored text, with what was checked on its last change.
+struct Draft {
+    at: CursorCell,
+    run: u64,
+    kind: ValueKind,
+    declared: Declared,
+    opening: String,
+    editor: Entity<EditorState>,
+    dirty: bool,
+    check: DraftCheck,
+    hidden: bool,
+    _changes: Subscription,
 }
 
 // What the panel has for the cell under the cursor.
@@ -92,6 +119,13 @@ pub struct ValuePanel {
     editor: Option<(u64, ValueTab, Entity<EditorState>)>,
     // The Image view's preview, held until the cell changes or the panel closes.
     image: Option<Arc<RenderImage>>,
+    // The shown cell's declared column type.
+    declared: Option<Declared>,
+    // The draft over an editable cell, and the generation a draft was last tried for.
+    draft: Option<Draft>,
+    drafted: Option<u64>,
+    // Why the last Apply staged nothing, until the draft changes.
+    action_error: Option<String>,
     _prepare: Option<Task<()>>,
     _follows: Vec<Subscription>,
 }
@@ -112,6 +146,10 @@ impl ValuePanel {
             copies: 0,
             editor: None,
             image: None,
+            declared: None,
+            draft: None,
+            drafted: None,
+            action_error: None,
             _prepare: None,
             _follows: Vec::new(),
         }
@@ -193,9 +231,62 @@ impl ValuePanel {
         self.view
     }
 
-    /// The Text or JSON view's editor, once rendered.
+    /// The draft when there is one, else the Text or JSON view's editor, once rendered.
     pub fn editor(&self) -> Option<&Entity<EditorState>> {
-        self.editor.as_ref().map(|(.., e)| e)
+        self.draft()
+            .or_else(|| self.editor.as_ref().map(|(.., e)| e))
+    }
+
+    /// The draft editor on an editable text or JSON cell: the stored text as it opened.
+    pub fn draft(&self) -> Option<&Entity<EditorState>> {
+        self.draft.as_ref().map(|d| &d.editor)
+    }
+
+    /// The draft's cell while its text differs from the opening text.
+    pub fn pinned(&self) -> Option<CursorCell> {
+        self.draft.as_ref().filter(|d| d.dirty).map(|d| d.at)
+    }
+
+    /// Stages the draft as `EditValue::Text` through `TabModel::set_value`; false when it is
+    /// unchanged, blocked by the JSON check, or refused (then `value-panel-error` says why).
+    pub fn apply(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(d) = &self.draft else {
+            return false;
+        };
+        if !d.dirty || matches!(d.check, DraftCheck::Blocks(_)) {
+            return false;
+        }
+        let (at, run, text) = (d.at, d.run, d.editor.read(cx).value().to_string());
+        // The model re-checks the cell, so a deleted row or a replaced result stages nothing.
+        let staged = at.stmt == 0
+            && self.followed_model(cx).is_some_and(|m| {
+                m.update(cx, |m, cx| {
+                    m.run_id() == run && m.set_value(at.row, at.col, EditValue::Text(text), cx)
+                })
+            });
+        if !staged {
+            self.action_error = Some(CANNOT_EDIT.to_owned());
+            cx.notify();
+            return false;
+        }
+        self.draft = None;
+        self.key = None;
+        self.refresh(cx);
+        true
+    }
+
+    /// Drops the draft; the panel follows the cursor again.
+    pub fn discard(&mut self, cx: &mut Context<Self>) {
+        self.draft = None;
+        self.action_error = None;
+        self.key = None;
+        self.refresh(cx);
+        cx.notify();
+    }
+
+    // The followed query tab's model.
+    fn followed_model(&self, cx: &App) -> Option<Entity<TabModel>> {
+        self.tab.as_ref().map(|t| t.read(cx).model().clone())
     }
 
     /// The shown preview, while the Image view has one.
@@ -243,13 +334,17 @@ impl ValuePanel {
         self.clear(cx);
     }
 
-    // Drops the prepared value, any preparation still running, the editor and the preview.
+    // Drops the prepared value, any preparation still running, the editors and the preview.
     // The preview leaves every window's atlas in a deferred effect, once no window is
     // mid-update and all of them are reachable.
     fn clear(&mut self, cx: &mut Context<Self>) {
         self.state = State::Empty;
         self.view = None;
         self.editor = None;
+        self.declared = None;
+        self.draft = None;
+        self.drafted = None;
+        self.action_error = None;
         self._prepare = None;
         if let Some(image) = self.image.take() {
             cx.defer(move |cx| cx.drop_image(image, None));
@@ -262,13 +357,25 @@ impl ValuePanel {
         if !self.open {
             return;
         }
+        // A changed draft holds the panel on its cell until a new run replaces the result.
+        if let Some(d) = &self.draft
+            && d.dirty
+            && self.followed_model(cx).map(|m| m.read(cx).run_id()) == Some(d.run)
+        {
+            return cx.notify();
+        }
         let at = self
             .tab
             .as_ref()
             .and_then(|t| t.read(cx).results_pane().read(cx).cursor_cell(cx));
         let key = at.and_then(|at| {
             let m = self.tab.as_ref()?.read(cx).model().read(cx);
-            Some(CellKey::new(m.run_id(), at, shown_cell(m, &at)))
+            Some(CellKey::new(
+                m.run_id(),
+                m.edits().stamp(),
+                at,
+                shown_cell(m, &at),
+            ))
         });
         if key == self.key {
             return;
@@ -289,6 +396,7 @@ impl ValuePanel {
             return cx.notify();
         };
         let declared = Declared::of(col);
+        self.declared = Some(declared.clone());
         let Some(copy) =
             shown_cell(m, &at).map(|c| copy_cell(c, &declared, IMAGE_LIMITS.max_encoded))
         else {
@@ -313,8 +421,8 @@ impl ValuePanel {
     // Builds the Text or JSON view's editor once per cell and view, never per frame, so a
     // large value reaches the editor once; it needs the window, so render calls it.
     fn sync_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (State::Ready(p), Some(view @ (ValueTab::Text | ValueTab::Json))) =
-            (&self.state, self.view)
+        let (None, State::Ready(p), Some(view @ (ValueTab::Text | ValueTab::Json))) =
+            (&self.draft, &self.state, self.view)
         else {
             self.editor = None;
             return;
@@ -345,6 +453,156 @@ impl ValuePanel {
             state
         });
         self.editor = Some((self.generation, view, editor));
+    }
+
+    // Builds the draft once per cell, from the model's whole stored text, when the model lets
+    // the first statement's browse result set the cell and the value is edited as text.
+    fn sync_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drafted == Some(self.generation) {
+            return;
+        }
+        let (State::Ready(p), Some(at), Some(declared), Some(model)) = (
+            &self.state,
+            self.showing,
+            &self.declared,
+            self.followed_model(cx),
+        ) else {
+            return;
+        };
+        self.drafted = Some(self.generation);
+        let m = model.read(cx);
+        if at.stmt != 0
+            || !m.can_set(at.row, at.col)
+            || edit_offer(&p.kind, p.cap, declared).text.is_err()
+        {
+            return;
+        }
+        let Some(EditValue::Text(opening)) = m.settable(at.row, at.col) else {
+            return;
+        };
+        let (run, kind, declared) = (m.run_id(), p.kind.clone(), declared.clone());
+        let json = matches!(kind, ValueKind::Json);
+        // Typed text lands as typed: no auto-closed brackets, no indent added on Enter.
+        let editor = cx.new(|cx| {
+            let state = EditorState::new(window, cx);
+            let state = if json {
+                state.language("json").folding(true).soft_wrap(false)
+            } else {
+                state.folding(false).soft_wrap(true)
+            };
+            state
+                .auto_close(false)
+                .smart_indent(false)
+                .line_number(false)
+                .default_value(opening.clone())
+        });
+        let changes = cx.subscribe(&editor, |this, _, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change) {
+                this.draft_changed(cx);
+            }
+        });
+        self.editor = None;
+        self.draft = Some(Draft {
+            at,
+            run,
+            hidden: has_hidden(&opening),
+            kind,
+            declared,
+            opening,
+            editor,
+            dirty: false,
+            check: DraftCheck::Fine,
+            _changes: changes,
+        });
+    }
+
+    // Re-checks the draft after each edit; any edit clears a refused Apply's error.
+    fn draft_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(d) = &mut self.draft else {
+            return;
+        };
+        let value = d.editor.read(cx).value();
+        d.dirty = value.as_ref() != d.opening.as_str();
+        d.check = if d.dirty {
+            check_draft(&value, &d.kind, &d.declared)
+        } else {
+            DraftCheck::Fine
+        };
+        d.hidden = has_hidden(&value);
+        self.action_error = None;
+        cx.notify();
+    }
+
+    // The draft's error, warning, Apply and Discard; Apply and Discard only while it differs.
+    fn actions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let d = self.draft.as_ref()?;
+        let error = self.action_error.clone().or_else(|| match &d.check {
+            DraftCheck::Blocks(why) if d.dirty => Some(why.clone()),
+            DraftCheck::Blocks(_) | DraftCheck::Warns(_) | DraftCheck::Fine => None,
+        });
+        let warns = match &d.check {
+            DraftCheck::Warns(why) if d.dirty => Some(why.as_str()),
+            DraftCheck::Warns(_) | DraftCheck::Blocks(_) | DraftCheck::Fine => None,
+        };
+        let warning = [d.hidden.then_some(HIDDEN_CHARACTERS), warns]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n");
+        let line = |id: &'static str, text: String, color| {
+            div()
+                .id(id)
+                .aria_label(text.clone())
+                .test_support()
+                .px_3()
+                .py_1()
+                .text_color(color)
+                .child(text)
+        };
+        let refused = self.followed_model(cx).is_none_or(|m| {
+            let m = m.read(cx);
+            m.run_id() != d.run || !m.can_set(d.at.row, d.at.col)
+        });
+        let blocked =
+            refused || self.action_error.is_some() || matches!(d.check, DraftCheck::Blocks(_));
+        let buttons = d.dirty.then(|| {
+            div()
+                .flex()
+                .gap_1()
+                .px_3()
+                .py_1()
+                .child(
+                    ui::accessibility_id(Button::new("value-panel-apply"), "value-panel-apply")
+                        .primary()
+                        .xsmall()
+                        .label("Apply")
+                        .disabled(blocked)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.apply(cx);
+                        })),
+                )
+                .child(ui::secondary(
+                    ui::accessibility_id(Button::new("value-panel-discard"), "value-panel-discard")
+                        .xsmall()
+                        .label("Discard")
+                        .on_click(cx.listener(|this, _, _, cx| this.discard(cx))),
+                ))
+        });
+        Some(
+            div()
+                .id("value-panel-actions")
+                .test_support()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .children(error.map(|e| line("value-panel-error", e, cx.theme().danger)))
+                .children(
+                    (!warning.is_empty())
+                        .then(|| line("value-panel-warning", warning, cx.theme().warning)),
+                )
+                .children(buttons)
+                .into_any_element(),
+        )
     }
 
     // The Hex view's rows `range`, each a mono line labelled with its text.
@@ -473,8 +731,14 @@ impl ValuePanel {
             }
             ValueKind::Text | ValueKind::Json | ValueKind::Binary | ValueKind::Image(_) => {}
         }
-        let view = match (self.view, &self.editor) {
-            (Some(tab @ (ValueTab::Text | ValueTab::Json)), Some((.., editor))) => div()
+        // A draft takes the Text and JSON views' place, writable.
+        let editor = match (&self.draft, &self.editor) {
+            (Some(d), _) => Some((&d.editor, false)),
+            (None, Some((.., e))) => Some((e, true)),
+            (None, None) => None,
+        };
+        let view = match (self.view, editor) {
+            (Some(tab @ (ValueTab::Text | ValueTab::Json)), Some((editor, readonly))) => div()
                 .id(if tab == ValueTab::Json {
                     "value-panel-json"
                 } else {
@@ -484,7 +748,12 @@ impl ValuePanel {
                 .test_support()
                 .flex_1()
                 .min_h_0()
-                .child(Editor::new(editor).readonly(true).bordered(false).h_full())
+                .child(
+                    Editor::new(editor)
+                        .readonly(readonly)
+                        .bordered(false)
+                        .h_full(),
+                )
                 .into_any_element(),
             (Some(ValueTab::Hex), _) => uniform_list(
                 "value-panel-hex",
@@ -501,6 +770,7 @@ impl ValuePanel {
             }
         };
         let tabs = self.tabs(window, cx);
+        let actions = self.actions(cx);
         let error = match &p.preview {
             Some(Err(e)) => {
                 let message = e.message();
@@ -538,14 +808,25 @@ impl ValuePanel {
             .children(error)
             .child(view)
             .children(count)
+            .children(actions)
             .into_any_element()
     }
 }
 
 impl Render for ValuePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_draft(window, cx);
         self.sync_editor(window, cx);
-        let header = ui::panel_header("Value", cx).child(
+        let dirty = self.pinned().map(|_| {
+            div()
+                .id("value-panel-dirty")
+                .aria_label("Unapplied draft")
+                .test_support()
+                .pr_2()
+                .text_color(cx.theme().warning)
+                .child("Unapplied draft")
+        });
+        let header = ui::panel_header("Value", cx).children(dirty).child(
             ui::panel_close("value-panel-close", cx)
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(ValuePanelEvent::Close))),
         );

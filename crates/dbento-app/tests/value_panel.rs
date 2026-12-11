@@ -2,7 +2,7 @@
 use crate::support;
 use crate::support::{
     Opened, click_id, fixture, label_of, launched, opened, palette_pick, palette_rows, present,
-    ready, wait_real,
+    ready, value_of, wait_idle, wait_prompt, wait_real,
 };
 use dbento_app::app::{AppPaths, SavedState, start};
 use dbento_app::launch::Target;
@@ -13,7 +13,9 @@ use dbento_app::results_pane::{CursorCell, ResultView, ResultsPane};
 use dbento_app::staged::GridRow;
 use dbento_app::value_panel::ValuePanel;
 use dbento_app::value_view::{Declared, IMAGE_LIMITS, ValueKind, ValueTab, copy_cell, prepare};
+use dbento_app::value_view::{HIDDEN_CHARACTERS, JsonCheck, check_json};
 use dbento_core::{CellRef, EditValue, RelationKind};
+use gpui_kit::component::input::EditorState;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Entity, Focusable as _, TestAppContext};
 
@@ -630,4 +632,254 @@ fn every_staging_change_moves_the_stamp(cx: &mut TestAppContext) {
     let mut touched = edits.clone();
     touched.clear_marks();
     assert_eq!(edits, touched, "the stamp is not part of equality");
+}
+
+/// `values` plus row 3 holding CRLF and a bidi override, and row 4 holding 1.2 MB of text.
+fn editable_values() -> String {
+    format!(
+        "{} INSERT INTO v(id, note) VALUES (3, 'a' || char(13, 10) || 'b' || char(8238)), \
+         (4, hex(zeroblob(600000)));",
+        values(&png(4, 3))
+    )
+}
+/// The browse of `v` with the panel open; `extra` goes into the connection's table.
+fn browsing_v(cx: &mut TestAppContext, extra: &str) -> Opened {
+    let o = launched(cx, &editable_values(), extra);
+    o.open_relation(cx, "v", RelationKind::Table);
+    o.wait_browse(cx, "SELECT *\nFROM main.v\nORDER BY id ASC");
+    o.shell.update(cx, |s, cx| s.toggle_value_panel(cx));
+    o
+}
+fn draft(cx: &mut TestAppContext, o: &Opened) -> Option<Entity<EditorState>> {
+    cx.run_until_parked();
+    cx.update_window(o.win, |_, w, cx| w.render_frame(cx))
+        .unwrap();
+    panel(cx, o).read_with(cx, |p, _| p.draft().cloned())
+}
+fn draft_text(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
+    draft(cx, o).map(|e| e.read_with(cx, |e, _| e.value().to_string()))
+}
+fn pinned(cx: &mut TestAppContext, o: &Opened) -> Option<CursorCell> {
+    panel(cx, o).read_with(cx, |p, _| p.pinned())
+}
+/// Replaces the draft's whole text by typing into it, as a user does.
+fn type_draft(cx: &mut TestAppContext, o: &Opened, text: &str) {
+    let e = draft(cx, o).expect("a draft editor");
+    cx.update_window(o.win, |_, w, cx| {
+        e.update(cx, |e, cx| {
+            e.focus(w, cx);
+            e.select_all(w, cx);
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(o.win, |_, w, cx| w.input(text, cx))
+        .unwrap();
+    cx.run_until_parked();
+}
+fn press(cx: &mut TestAppContext, o: &Opened, id: &'static str) {
+    assert!(present(cx, o.win, id), "{id} is not shown");
+    click_id(cx, o.win, id);
+}
+fn staged(cx: &mut TestAppContext, o: &Opened, row: u64, col: usize) -> Option<EditValue> {
+    o.model(cx)
+        .read_with(cx, |m, _| m.edits().cell(row, col).cloned())
+}
+fn nothing_staged(cx: &mut TestAppContext, o: &Opened) -> bool {
+    o.model(cx).read_with(cx, |m, _| m.edits().is_empty())
+}
+const AT_J0: CursorCell = CursorCell {
+    stmt: 0,
+    row: GridRow::Loaded(0),
+    col: 4,
+};
+
+#[gpui_kit::test]
+fn opening_json_cells_on_a_browse_result_stages_nothing(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    for (row, col, stored) in [(0, 4, "[1,2]"), (0, 1, DOC), (1, 4, "{}")] {
+        select(cx, &o, row, col);
+        assert_eq!(kind(cx, &o), Some(ValueKind::Json));
+        assert_eq!(
+            draft_text(cx, &o).as_deref(),
+            Some(stored),
+            "the stored text, unformatted"
+        );
+        assert!(!present(cx, o.win, "value-panel-apply"));
+        click_id(cx, o.win, "value-panel-tab-text");
+        click_id(cx, o.win, "value-panel-tab-json");
+    }
+    assert!(
+        nothing_staged(cx, &o),
+        "opening or switching tabs staged an edit"
+    );
+}
+
+#[gpui_kit::test]
+fn an_edit_stages_one_typed_value_on_its_cell(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 4);
+    type_draft(cx, &o, "[1, 2, 3]");
+    assert_eq!(
+        draft_text(cx, &o).as_deref(),
+        Some("[1, 2, 3]"),
+        "no bracket was auto-closed"
+    );
+    assert_eq!(pinned(cx, &o), Some(AT_J0));
+    click_id(cx, o.win, "value-panel-tab-hex");
+    assert!(
+        present(cx, o.win, "value-panel-dirty"),
+        "the marker shows on every tab"
+    );
+    // Moving the cursor keeps the draft on its own cell.
+    select(cx, &o, 1, 3);
+    assert_eq!(panel(cx, &o).read_with(cx, |p, _| p.showing()), Some(AT_J0));
+    press(cx, &o, "value-panel-apply");
+    assert_eq!(o.model(cx).read_with(cx, |m, _| m.edits().len()), 1);
+    assert_eq!(
+        staged(cx, &o, 0, 4),
+        Some(EditValue::Text("[1, 2, 3]".into()))
+    );
+    assert_eq!(staged(cx, &o, 1, 3), None);
+    settle(cx, &o);
+    assert_eq!(pinned(cx, &o), None);
+    assert!(!present(cx, o.win, "value-panel-dirty"));
+    assert_eq!(
+        panel(cx, &o).read_with(cx, |p, _| p.showing()),
+        Some(CursorCell {
+            stmt: 0,
+            row: GridRow::Loaded(1),
+            col: 3
+        }),
+        "applied, the panel follows the cursor again"
+    );
+}
+
+#[gpui_kit::test]
+fn a_restaged_cell_reopens_the_draft(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 3);
+    assert_eq!(draft_text(cx, &o).as_deref(), Some("plain"));
+    let m = o.model(cx);
+    // The grid's in-cell editor stages through the same model call; same length both times.
+    assert!(m.update(cx, |m, cx| m.stage_cell(0, 3, "x1", cx)));
+    settle(cx, &o);
+    assert_eq!(draft_text(cx, &o).as_deref(), Some("x1"));
+    assert!(m.update(cx, |m, cx| m.stage_cell(0, 3, "x2", cx)));
+    settle(cx, &o);
+    assert_eq!(draft_text(cx, &o).as_deref(), Some("x2"));
+}
+
+#[gpui_kit::test]
+fn an_applied_edit_commits_through_the_prompt(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 4);
+    type_draft(cx, &o, "{\"b\": 2}");
+    press(cx, &o, "value-panel-apply");
+    press(cx, &o, "save-edits");
+    let m = o.model(cx);
+    wait_prompt(cx, &m);
+    m.update(cx, |m, cx| m.commit(cx));
+    wait_idle(cx, &m);
+    assert_eq!(value_of(&o.fx, "v", "j", 1), "{\"b\": 2}");
+}
+
+#[gpui_kit::test]
+fn discard_and_a_new_run_drop_the_draft(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 4);
+    type_draft(cx, &o, "[9]");
+    press(cx, &o, "value-panel-discard");
+    settle(cx, &o);
+    assert_eq!(pinned(cx, &o), None);
+    assert_eq!(draft_text(cx, &o).as_deref(), Some("[1,2]"));
+    assert!(!present(cx, o.win, "value-panel-apply"));
+    type_draft(cx, &o, "[8]");
+    o.run(cx, "SELECT 'zz' AS n");
+    o.idle(cx);
+    settle(cx, &o);
+    assert_eq!(pinned(cx, &o), None);
+    assert!(draft(cx, &o).is_none(), "a plain result has no draft");
+    assert!(nothing_staged(cx, &o));
+}
+
+#[gpui_kit::test]
+fn invalid_json_on_a_declared_json_column_stages_nothing(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 4);
+    type_draft(cx, &o, "[1,");
+    let JsonCheck::Invalid {
+        line,
+        column,
+        message,
+    } = check_json("[1,")
+    else {
+        panic!("[1, parsed");
+    };
+    assert_eq!(
+        label_of(cx, o.win, "value-panel-error"),
+        Some(format!(
+            "Invalid JSON at line {line}, column {column}: {message}"
+        ))
+    );
+    click_id(cx, o.win, "value-panel-apply");
+    assert!(!panel(cx, &o).update(cx, |p, cx| p.apply(cx)));
+    assert!(nothing_staged(cx, &o));
+}
+
+#[gpui_kit::test]
+fn invalid_json_in_a_text_column_warns_and_still_applies(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 1);
+    type_draft(cx, &o, "{\"a\": ");
+    let JsonCheck::Invalid {
+        line,
+        column,
+        message,
+    } = check_json("{\"a\": ")
+    else {
+        panic!("parsed");
+    };
+    assert_eq!(
+        label_of(cx, o.win, "value-panel-warning"),
+        Some(format!(
+            "Not valid JSON at line {line}, column {column}: {message}; the column takes any text"
+        ))
+    );
+    assert!(!present(cx, o.win, "value-panel-error"));
+    press(cx, &o, "value-panel-apply");
+    assert_eq!(
+        staged(cx, &o, 0, 1),
+        Some(EditValue::Text("{\"a\": ".into()))
+    );
+}
+
+#[gpui_kit::test]
+fn hidden_characters_open_unchanged_warn_and_stage_nothing(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 2, 3);
+    assert_eq!(draft_text(cx, &o).as_deref(), Some("a\r\nb\u{202e}"));
+    assert_eq!(
+        label_of(cx, o.win, "value-panel-warning").as_deref(),
+        Some(HIDDEN_CHARACTERS)
+    );
+    assert!(!present(cx, o.win, "value-panel-apply"));
+    assert_eq!(pinned(cx, &o), None);
+    assert!(nothing_staged(cx, &o));
+}
+
+#[gpui_kit::test]
+fn applying_to_a_deleted_row_fails_closed(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 4);
+    type_draft(cx, &o, "[7]");
+    o.model(cx)
+        .update(cx, |m, cx| assert!(m.delete_at(GridRow::Loaded(0), cx)));
+    assert!(!panel(cx, &o).update(cx, |p, cx| p.apply(cx)));
+    assert_eq!(
+        label_of(cx, o.win, "value-panel-error").as_deref(),
+        Some("This cell can no longer be edited")
+    );
+    assert_eq!(staged(cx, &o, 0, 4), None);
+    assert!(o.model(cx).read_with(cx, |m, _| m.edits().is_deleted(0)));
 }
