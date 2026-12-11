@@ -11,6 +11,8 @@ async fn the_status_follows_each_ready_for_query() {
     c.batch_execute("BEGIN").await.unwrap();
     assert_eq!(c.transaction_status(), b'T');
     assert!(c.batch_execute("SELECT 1/0").await.is_err());
+    // The error returns before its ReadyForQuery is read; an empty query waits for it.
+    c.batch_execute("").await.unwrap();
     assert_eq!(c.transaction_status(), b'E');
     c.batch_execute("ROLLBACK").await.unwrap();
     assert_eq!(c.transaction_status(), b'I');
@@ -29,6 +31,7 @@ async fn pipelined_requests_leave_the_status_of_the_last_one() {
     let (a, b) = join(c.simple_query("SELECT 1"), c.batch_execute("SELECT 1/0")).await;
     a.unwrap();
     assert!(b.is_err());
+    c.batch_execute("").await.unwrap();
     assert_eq!(c.transaction_status(), b'E');
     let (a, b) = join(c.batch_execute("ROLLBACK"), c.simple_query("SELECT 1")).await;
     a.unwrap();

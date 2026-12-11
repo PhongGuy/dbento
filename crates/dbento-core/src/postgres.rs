@@ -1686,9 +1686,11 @@ impl PgDriver {
     }
 
     /// Settles before a transaction command, so the status byte is the last statement's. An
-    /// earlier statement's drain error is that statement's; only a lost session counts.
+    /// earlier statement's drain error is that statement's; only a lost session counts, and a
+    /// capped drain keeps its own reason.
     async fn settle_for_txn(&self) -> Result<(), TxnError> {
         match self.settle_session().await {
+            Err(ExecuteError::StoppedAtDrainCap) => Err(ExecuteError::StoppedAtDrainCap.into()),
             Err(e) if e.closes_session() => Err(ExecuteError::SessionClosed.into()),
             Ok(()) | Err(_) => Ok(()),
         }
