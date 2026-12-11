@@ -94,10 +94,11 @@ async fn a_whole_export_shows_progress_cancels_cleanly_and_then_writes_every_row
     click(&pilot, "run-all").await;
     until(&pilot, "the second result", 30, |t| rows_loaded(t) == 500).await;
     export_whole(&pilot, &out).await;
-    until(&pilot, "the done notice", 60, |t| {
+    let tree = until(&pilot, "the done notice", 60, |t| {
         name(t, "notice") == Some("Exported 500 rows to whole.csv")
     })
     .await;
+    assert_eq!(rows_loaded(&tree), 500, "the grid keeps its loaded rows");
     pilot.ok("close", json!({})).await;
     let text = std::fs::read_to_string(&out).unwrap();
     assert_eq!(text.lines().count(), 501, "a header and every row");

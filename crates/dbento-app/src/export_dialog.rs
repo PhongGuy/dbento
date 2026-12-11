@@ -4,7 +4,6 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use dbento_core::Engine;
 use dbento_core::export::ExportFormatKind;
 use gpui_kit::base::Selectable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -41,15 +40,12 @@ pub struct ExportChoice {
     pub whole: bool,
 }
 
-/// What the Whole result scope warns about once picked: the timeout always, the parked result
-/// that stops fetching, and DynamoDB's read capacity spent again.
+/// What the Whole result scope warns about once picked: the timeout always, and the parked
+/// result that stops fetching.
 fn whole_note(whole: &WholeExport) -> String {
     let mut note = "The statement timeout covers the whole export.".to_owned();
     if whole.parked {
         note.push_str(" The loaded result stops fetching.");
-    }
-    if whole.engine == Engine::Dynamodb {
-        note.push_str(" It reads capacity again.");
     }
     note
 }

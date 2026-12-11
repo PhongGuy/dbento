@@ -312,7 +312,8 @@ pub enum ExportRefusal {
 }
 
 /// Streams rows of one result to `W` as one format. Rows go out as they arrive, through a
-/// buffer that `finish` flushes; a failing write is `ExportError::Io`, never a short file.
+/// buffer that `finish` flushes; a failing write is reported as `ExportError::Io`, so a short
+/// file never passes for a whole one.
 pub struct ExportWriter<W: Write + Send> {
     out: BufWriter<W>,
     encoder: Encoder,
