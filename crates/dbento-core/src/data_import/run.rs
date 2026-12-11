@@ -609,23 +609,32 @@ async fn attempt(
                 .bound_warnings()
                 .await
                 .map_err(|e| fail(e, progress, sent))?;
-            let failures: Vec<&str> = warnings
-                .iter()
-                .filter(|(level, _)| level == "Warning" || level == "Error")
-                .map(|(_, message)| message.as_str())
-                .collect();
-            if !failures.is_empty() {
-                return Ok(Some(Refusal {
+            Ok(
+                statement_refusal(inserted, expected, &warnings).map(|message| Refusal {
                     code: String::new(),
-                    message: failures.join("; "),
-                }));
-            }
-            Ok((inserted != expected).then(|| Refusal {
-                code: String::new(),
-                message: format!("{inserted} rows were inserted, expected {expected}"),
-            }))
+                    message,
+                }),
+            )
         }
     }
+}
+
+/// Why a statement that ran still refused its rows: any Warning or Error row among
+/// `(level, message)` warnings (Notes pass), else a row count other than `expected`.
+pub(super) fn statement_refusal(
+    inserted: u64,
+    expected: u64,
+    warnings: &[(String, String)],
+) -> Option<String> {
+    let failures: Vec<&str> = warnings
+        .iter()
+        .filter(|(level, _)| level == "Warning" || level == "Error")
+        .map(|(_, message)| message.as_str())
+        .collect();
+    if !failures.is_empty() {
+        return Some(failures.join("; "));
+    }
+    (inserted != expected).then(|| format!("{inserted} rows were inserted, expected {expected}"))
 }
 
 /// The import error for a failed statement; a cancel wins over whatever the statement reported.

@@ -564,3 +564,43 @@ mod reader_end {
         );
     }
 }
+
+mod statement_check {
+    use crate::data_import::run::statement_refusal;
+
+    fn rows(levels: &[(&str, &str)]) -> Vec<(String, String)> {
+        levels
+            .iter()
+            .map(|(l, m)| ((*l).to_owned(), (*m).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn notes_alone_pass() {
+        let notes = rows(&[("Note", "Data truncated for column 'a' at row 1")]);
+        assert_eq!(statement_refusal(2, 2, &notes), None, "a Note is ignored");
+    }
+
+    #[test]
+    fn warning_and_error_rows_refuse_with_their_messages() {
+        let shown = rows(&[
+            ("Note", "ignored"),
+            ("Warning", "soft warning"),
+            ("Error", "hard error"),
+        ]);
+        assert_eq!(
+            statement_refusal(2, 2, &shown).as_deref(),
+            Some("soft warning; hard error"),
+            "Warning and Error rows refuse, Notes stay out of the message"
+        );
+    }
+
+    #[test]
+    fn a_short_row_count_refuses() {
+        assert_eq!(
+            statement_refusal(1, 2, &[]).as_deref(),
+            Some("1 rows were inserted, expected 2"),
+            "fewer rows than sent is a refusal"
+        );
+    }
+}

@@ -390,6 +390,21 @@ impl MyFixture {
     pub fn rel(&self, name: &str) -> RelationRef {
         RelationRef::new(self.db.database(), name)
     }
+    pub async fn import(
+        &self,
+        req: ImportRequest,
+        progress: &ImportProgress,
+    ) -> Result<Applied, ImportError> {
+        import_file(
+            &self.ws,
+            self.conn(),
+            Some(self.secret()),
+            SessionOptions::default(),
+            req,
+            progress,
+        )
+        .await
+    }
     pub async fn target(&self, name: &str) -> EditTarget {
         let mut s = self.session(SessionOptions::default()).await;
         let t = s.edit_target(&self.rel(name)).await.unwrap();
