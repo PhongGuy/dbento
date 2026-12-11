@@ -114,7 +114,6 @@ pub(crate) fn row_error(engine: Engine, code: &str, sqlstate: Option<&str>) -> b
 
 /// The first of `columns` named as `column "c"`, `column 'c'`, `` `c` `` after `.` or `column `,
 /// or `<table>.c` ending at a non-identifier character or the end.
-#[cfg_attr(not(test), allow(dead_code))] // the per-record replay names the column with it
 pub(crate) fn column_named(message: &str, table: &str, columns: &[String]) -> Option<String> {
     let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     columns

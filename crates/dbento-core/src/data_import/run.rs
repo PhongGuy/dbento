@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::mpsc;
 
 use super::csv::{CsvRecords, Field, field_value};
-use super::insert::{BATCH_BYTES, Insert, insert_rows, row_error, rows_per_batch};
+use super::insert::{BATCH_BYTES, Insert, column_named, insert_rows, row_error, rows_per_batch};
 use super::{ColumnMapping, CsvOptions, FileFormat, MapError, ReadError};
 use crate::introspect::IntrospectError;
 use crate::rowedit::{Applied, NotEditable, begin_statement, pin_session};
@@ -468,17 +468,71 @@ async fn insert_batch(
         .map_err(|e| fail(e, progress, sent))?;
     let insert = insert_rows(target, columns, rows);
     if let Some(refusal) = attempt(session, &insert, n, progress, sent).await? {
-        return Err(ImportError::Batch {
+        let found = replay(session, target, columns, first, rows, progress, sent).await;
+        return Err(found.unwrap_or(ImportError::Batch {
             first,
             last: first + n - 1,
             message: refusal.message,
-        });
+        }));
     }
     session
         .run_bound("RELEASE SAVEPOINT dbento_import", &[])
         .await
         .map_err(|e| fail(e, progress, sent))?;
     Ok(n)
+}
+
+/// After a batch is refused: undoes it, then inserts its rows again one at a time, each under
+/// its own savepoint, so the first row refused alone names its record and column. `None` when
+/// every row passes alone. A cancel wins throughout.
+async fn replay(
+    session: &mut Session,
+    target: &EditTarget,
+    columns: &[String],
+    first: u64,
+    rows: &[Vec<Option<String>>],
+    progress: &ImportProgress,
+    sent: u64,
+) -> Option<ImportError> {
+    if progress.cancelled() {
+        return Some(ImportError::Cancelled { sent });
+    }
+    if let Err(e) = session
+        .run_bound("ROLLBACK TO SAVEPOINT dbento_import", &[])
+        .await
+    {
+        return Some(fail(e, progress, sent));
+    }
+    for (record, row) in (first..).zip(rows) {
+        if let Err(e) = session.run_bound("SAVEPOINT dbento_row", &[]).await {
+            return Some(fail(e, progress, sent));
+        }
+        let insert = insert_rows(target, columns, std::slice::from_ref(row));
+        let step = match attempt(session, &insert, 1, progress, sent).await {
+            Err(e) => return Some(e),
+            Ok(step) => step,
+        };
+        // A refused row's savepoint goes first: on Postgres nothing else runs until it is undone.
+        let undo = if step.is_some() {
+            "ROLLBACK TO SAVEPOINT dbento_row"
+        } else {
+            "RELEASE SAVEPOINT dbento_row"
+        };
+        if let Err(e) = session.run_bound(undo, &[]).await {
+            return Some(fail(e, progress, sent));
+        }
+        if progress.cancelled() {
+            return Some(ImportError::Cancelled { sent });
+        }
+        if let Some(Refusal { message }) = step {
+            return Some(ImportError::Value {
+                record,
+                column: column_named(&message, target.relation().name(), columns),
+                message,
+            });
+        }
+    }
+    None
 }
 
 /// Runs one INSERT. A value refusal, a MySQL Warning or Error row, or a row count other than

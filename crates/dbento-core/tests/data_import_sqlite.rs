@@ -226,3 +226,33 @@ async fn a_keyless_table_takes_an_import_and_a_plain_view_is_refused() {
         "{err:?}"
     );
 }
+
+#[tokio::test]
+async fn a_strict_bad_value_names_record_and_column() {
+    let fx = sqlite_fixture(
+        "CREATE TABLE st(id INTEGER PRIMARY KEY, n INTEGER) STRICT;",
+        "",
+    );
+    let err = import(&fx, "id,n\n1,1\n2,abc\n", "st", &ID_N)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, ImportError::Value { record: 2, column: Some(c), message }
+        if c == "n" && message.contains("cannot store TEXT value in INTEGER column st.n")),
+        "{err:?}"
+    );
+    assert_eq!(fx.count("SELECT count(*) FROM st"), 0, "nothing stays");
+}
+
+#[tokio::test]
+async fn a_conflict_with_an_earlier_batch_names_its_record() {
+    let fx = sqlite_fixture(SETUP, "");
+    let err = import(&fx, &(numbered_csv(599) + "1,1\n"), "t", &ID_N)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "record 600, column \"id\": UNIQUE constraint failed: t.id"
+    );
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 0, "nothing stays");
+}
