@@ -1639,7 +1639,11 @@ impl ResultsPane {
                         None => return p.export_as_insert(stmt, run, path, whole, window, cx),
                     },
                 };
-                p.export_to(stmt, run, path, format, whole, window, cx);
+                if whole {
+                    p.export_whole(stmt, run, path, format, window, cx);
+                } else {
+                    p.export_loaded(stmt, run, path, format, window, cx);
+                }
             });
         })
         .detach();
@@ -1679,7 +1683,11 @@ impl ResultsPane {
                 match InsertTarget::new(engine, table, columns) {
                     Some(t) => {
                         let format = ExportFormat::Insert(t);
-                        p.export_to(stmt, run, path, format, whole, window, cx);
+                        if whole {
+                            p.export_whole(stmt, run, path, format, window, cx);
+                        } else {
+                            p.export_loaded(stmt, run, path, format, window, cx);
+                        }
                     }
                     None => warn(
                         format!("Nothing exported: no column of the result comes from {target}"),
@@ -1690,26 +1698,6 @@ impl ResultsPane {
             },
             move |reason, window, cx| warn(failed_notice(0, &failed_file, reason), window, cx),
         );
-    }
-
-    /// Exports result `stmt` of run `run` to `path` as `format`: the whole result when `whole`,
-    /// else its loaded rows.
-    #[allow(clippy::too_many_arguments)]
-    fn export_to(
-        &mut self,
-        stmt: usize,
-        run: u64,
-        path: PathBuf,
-        format: ExportFormat,
-        whole: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if whole {
-            self.export_whole(stmt, run, path, format, window, cx);
-        } else {
-            self.export_loaded(stmt, run, path, format, window, cx);
-        }
     }
 
     /// Starts the whole-result export of result `stmt` of run `run` to `path` as `format`; the

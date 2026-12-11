@@ -213,12 +213,12 @@ pub fn ask_export(
                                 .px_4()
                                 .pt_2()
                                 .pb_4()
+                                .child(v_flex().children(rows))
                                 .child(div().text_sm().text_color(theme::dim(cx)).child(
                                     "A file name ending in a known extension picks its own format.",
                                 ))
                                 .child(scopes)
-                                .children(shown_note)
-                                .child(v_flex().children(rows)),
+                                .children(shown_note),
                         )
                         .child(footer(cx).child(div().flex_1()).child(cancel).child(save)),
                 )
