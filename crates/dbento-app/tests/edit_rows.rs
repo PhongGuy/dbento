@@ -167,6 +167,47 @@ fn delete_removes_an_inserted_row_and_revert_row_undoes_one_row(cx: &mut TestApp
     assert!(!m.update(cx, |m, cx| m.revert_row(Loaded(1), cx)));
 }
 
+/// Deleting a range that mixes inserted and loaded rows takes them all as one step, and one
+/// undo brings every inserted row back in its place.
+#[gpui_kit::test]
+fn deleting_mixed_rows_is_one_undo_step(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let m = ready(cx, &fx, "t");
+    m.update(cx, |m, cx| {
+        for (ix, name) in ["n0", "n1", "n2"].into_iter().enumerate() {
+            assert_eq!(m.add_row(cx), Some(ix));
+            assert!(m.stage_text(Inserted(ix), 1, name, cx));
+        }
+    });
+    let names = |cx: &mut TestAppContext| {
+        m.read_with(cx, |m, _| {
+            (0..m.edits().inserted())
+                .map(|ix| m.edits().new_cell(ix, 1).cloned())
+                .collect::<Vec<_>>()
+        })
+    };
+    let deleted = |cx: &mut TestAppContext| {
+        m.read_with(cx, |m, _| {
+            (0..2).filter(|&r| m.edits().is_deleted(r)).count()
+        })
+    };
+    let rows = [Inserted(0), Loaded(0), Inserted(2), Loaded(1)];
+    assert!(m.update(cx, |m, cx| m.delete_rows(&rows, cx)));
+    assert_eq!(
+        names(cx),
+        vec![Some(text("n1"))],
+        "only the unselected row stays"
+    );
+    assert_eq!(deleted(cx), 2, "both loaded rows are staged deleted");
+    assert!(m.update(cx, |m, cx| m.undo(cx)));
+    assert_eq!(
+        names(cx),
+        vec![Some(text("n0")), Some(text("n1")), Some(text("n2"))],
+        "one undo restores every inserted row in order"
+    );
+    assert_eq!(deleted(cx), 0, "and every loaded row");
+}
+
 #[gpui_kit::test]
 fn a_locator_cell_is_never_set(cx: &mut TestAppContext) {
     let fx = fixture(

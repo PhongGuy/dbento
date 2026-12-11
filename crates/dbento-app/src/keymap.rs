@@ -57,6 +57,22 @@ gpui_kit::actions!(
         CancelCellEdit,
         /// Marks the selected grid row deleted.
         DeleteRow,
+        /// Grows the grid's range one row up.
+        ExtendUp,
+        /// Grows the grid's range one row down.
+        ExtendDown,
+        /// Grows the grid's range one column left.
+        ExtendLeft,
+        /// Grows the grid's range one column right.
+        ExtendRight,
+        /// Grows the grid's range one page up.
+        ExtendPageUp,
+        /// Grows the grid's range one page down.
+        ExtendPageDown,
+        /// Grows the grid's range to the first row.
+        ExtendHome,
+        /// Grows the grid's range to the last row.
+        ExtendEnd,
         /// Saves the staged edits, else the tab's query.
         SaveEdits,
         /// Undoes the last change to the staged edits.
@@ -168,6 +184,18 @@ pub const NEW_CONNECTION_KEYS: &str = "secondary-shift-n";
 pub const EDIT_CELL_KEYS: [&str; 2] = ["enter", "f2"];
 /// The keys for `DeleteRow`.
 pub const DELETE_ROW_KEYS: &str = "delete";
+/// The keys that grow the grid's range: `ExtendUp`, `ExtendDown`, `ExtendLeft`, `ExtendRight`,
+/// `ExtendPageUp`, `ExtendPageDown`, `ExtendHome` and `ExtendEnd`.
+pub const EXTEND_KEYS: [&str; 8] = [
+    "shift-up",
+    "shift-down",
+    "shift-left",
+    "shift-right",
+    "shift-pageup",
+    "shift-pagedown",
+    "shift-home",
+    "shift-end",
+];
 /// The keys for `OpenSelected`, in the explorer.
 pub const EXPLORER_OPEN_KEYS: &str = "enter";
 /// The explorer's tree keys, as in VS Code and Zed: `TreeSelectPrev`, `TreeSelectNext`,
@@ -596,6 +624,62 @@ pub fn bindings() -> Vec<Binding> {
             || Box::new(DeleteRow),
             Some("DataTable"),
             Some("Delete row"),
+        ),
+        row(
+            "grid.extend_up",
+            EXTEND_KEYS[0],
+            || Box::new(ExtendUp),
+            Some("DataTable"),
+            Some("Extend selection up"),
+        ),
+        row(
+            "grid.extend_down",
+            EXTEND_KEYS[1],
+            || Box::new(ExtendDown),
+            Some("DataTable"),
+            Some("Extend selection down"),
+        ),
+        row(
+            "grid.extend_left",
+            EXTEND_KEYS[2],
+            || Box::new(ExtendLeft),
+            Some("DataTable"),
+            Some("Extend selection left"),
+        ),
+        row(
+            "grid.extend_right",
+            EXTEND_KEYS[3],
+            || Box::new(ExtendRight),
+            Some("DataTable"),
+            Some("Extend selection right"),
+        ),
+        row(
+            "grid.extend_page_up",
+            EXTEND_KEYS[4],
+            || Box::new(ExtendPageUp),
+            Some("DataTable"),
+            Some("Extend selection a page up"),
+        ),
+        row(
+            "grid.extend_page_down",
+            EXTEND_KEYS[5],
+            || Box::new(ExtendPageDown),
+            Some("DataTable"),
+            Some("Extend selection a page down"),
+        ),
+        row(
+            "grid.extend_home",
+            EXTEND_KEYS[6],
+            || Box::new(ExtendHome),
+            Some("DataTable"),
+            Some("Extend selection to the first row"),
+        ),
+        row(
+            "grid.extend_end",
+            EXTEND_KEYS[7],
+            || Box::new(ExtendEnd),
+            Some("DataTable"),
+            Some("Extend selection to the last row"),
         ),
         // The open cell editor's `Input` takes `secondary-z` for its own typing; the pane
         // ignores a `secondary-shift-z` that reaches it from there.
