@@ -5,8 +5,9 @@ use std::borrow::Cow;
 
 use dbento_core::{CellRef, ColumnInfo};
 
+use crate::object_view::{HEX_ROW, MAX_HEX_ROWS, hex_line, safe_text};
 use crate::objects::size_words;
-use crate::record::parse_hex;
+use crate::record::{parse_hex, pretty_json};
 
 /// An image format the panel can preview.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -344,4 +345,319 @@ fn decode_bounded(
         source_height: height,
         bgra: rgba.into_raw(),
     })
+}
+
+/// Most bytes of one cell the panel copies, except an image's, which goes to `max_encoded`.
+pub const VIEW_INPUT_CAP: usize = 4 << 20;
+
+/// An owned copy of a cell, taken so preparation can run off the UI thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CellCopy {
+    /// SQL NULL.
+    Null,
+    /// Text, possibly a prefix.
+    Text(String),
+    /// Bytes, possibly a prefix.
+    Bytes(Vec<u8>),
+    /// A cell variant this build does not know.
+    Unsupported,
+}
+
+/// A cell copy with how much of the stored form it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Copied {
+    /// The copied value.
+    pub value: CellCopy,
+    /// Bytes copied and bytes in the stored form.
+    pub cap: ViewCap,
+}
+
+/// At most VIEW_INPUT_CAP of `cell` (text cut on a char boundary), or up to `image_cap` when
+/// its first bytes, or the first decoded bytes of a bytea text, are an image's magic.
+pub fn copy_cell(cell: CellRef<'_>, declared: &Declared, image_cap: usize) -> Copied {
+    let none = |value| Copied {
+        value,
+        cap: ViewCap::whole(0),
+    };
+    match cell {
+        CellRef::Null => none(CellCopy::Null),
+        CellRef::Bytes(bytes) => {
+            let limit = cap_for(sniff_image(bytes), image_cap);
+            let shown = bytes.len().min(limit);
+            Copied {
+                value: CellCopy::Bytes(bytes.get(..shown).unwrap_or(bytes).to_vec()),
+                cap: ViewCap {
+                    shown,
+                    total: bytes.len(),
+                },
+            }
+        }
+        CellRef::Text(text) => {
+            copy_bytea_text(text, declared, image_cap).unwrap_or_else(|| copy_text(text))
+        }
+        _ => none(CellCopy::Unsupported),
+    }
+}
+
+fn cap_for(image: Option<ImageFormat>, image_cap: usize) -> usize {
+    if image.is_some() {
+        image_cap
+    } else {
+        VIEW_INPUT_CAP
+    }
+}
+
+// Bytea text is sniffed by decoding its first 16 bytes, then copied as `\x` plus two hex
+// digits per byte allowed. None when it is not bytea, the head does not decode or the cut
+// is not on a char boundary; the caller then copies it as plain text.
+fn copy_bytea_text(text: &str, declared: &Declared, image_cap: usize) -> Option<Copied> {
+    const SNIFF_CHARS: usize = 34;
+    if !declared.is_bytea() {
+        return None;
+    }
+    let head = if text.len() <= SNIFF_CHARS {
+        text
+    } else {
+        text.get(..SNIFF_CHARS)?
+    };
+    let limit = cap_for(sniff_image(&parse_hex(head)?), image_cap);
+    let end = limit.saturating_mul(2).saturating_add(2);
+    let shown = if text.len() <= end {
+        text
+    } else {
+        text.get(..end)?
+    };
+    Some(Copied {
+        value: CellCopy::Text(shown.to_owned()),
+        cap: ViewCap {
+            shown: shown.len(),
+            total: text.len(),
+        },
+    })
+}
+
+fn copy_text(text: &str) -> Copied {
+    let end = text.floor_char_boundary(VIEW_INPUT_CAP);
+    let shown = text.get(..end).unwrap_or_default();
+    Copied {
+        value: CellCopy::Text(shown.to_owned()),
+        cap: ViewCap {
+            shown: shown.len(),
+            total: text.len(),
+        },
+    }
+}
+
+/// One of the panel's views of a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueTab {
+    /// Wrapped text.
+    Text,
+    /// Pretty, foldable JSON.
+    Json,
+    /// A hex dump.
+    Hex,
+    /// An image preview.
+    Image,
+}
+
+impl ValueTab {
+    /// The tab's element id.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Text => "value-panel-tab-text",
+            Self::Json => "value-panel-tab-json",
+            Self::Hex => "value-panel-tab-hex",
+            Self::Image => "value-panel-tab-image",
+        }
+    }
+
+    /// The tab's label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Text => "Text",
+            Self::Json => "JSON",
+            Self::Hex => "Hex",
+            Self::Image => "Image",
+        }
+    }
+}
+
+/// The views a kind offers, in tab order; none for NULL and unsupported cells.
+pub fn tabs_for(kind: &ValueKind) -> Vec<ValueTab> {
+    match kind {
+        ValueKind::Null | ValueKind::Unsupported => Vec::new(),
+        ValueKind::Text | ValueKind::Binary => vec![ValueTab::Text, ValueTab::Hex],
+        ValueKind::Json => vec![ValueTab::Text, ValueTab::Json, ValueTab::Hex],
+        ValueKind::Image(_) => vec![ValueTab::Text, ValueTab::Hex, ValueTab::Image],
+    }
+}
+
+/// The view a kind opens on.
+pub fn default_tab(kind: &ValueKind) -> Option<ValueTab> {
+    match kind {
+        ValueKind::Null | ValueKind::Unsupported => None,
+        ValueKind::Text => Some(ValueTab::Text),
+        ValueKind::Json => Some(ValueTab::Json),
+        ValueKind::Binary => Some(ValueTab::Hex),
+        ValueKind::Image(_) => Some(ValueTab::Image),
+    }
+}
+
+/// Everything the panel's views show for one copied cell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prepared {
+    /// The value's kind.
+    pub kind: ValueKind,
+    /// Bytes shown and in the whole value; decoded bytes for a bytea.
+    pub cap: ViewCap,
+    /// The Text view: the text made safe, or the first bytes as lossy UTF-8.
+    pub text: Option<String>,
+    /// The JSON view, for whole JSON nested no deeper than the pretty printer allows.
+    pub pretty: Option<String>,
+    /// What the Hex view shows: the bytes, or the raw text's UTF-8.
+    pub bytes: Option<Vec<u8>>,
+    /// Characters of the raw text, for Text and Json.
+    pub chars: Option<usize>,
+    /// The image preview, for Image only.
+    pub preview: Option<Result<RgbaPreview, PreviewError>>,
+}
+
+/// Prepares every view of a copy. A whole copy is detected; a capped one is never parsed as
+/// JSON, and a capped image is refused rather than decoded from a prefix.
+pub fn prepare(copy: Copied, declared: &Declared, limits: PreviewLimits) -> Prepared {
+    let cap = copy.cap;
+    match copy.value {
+        CellCopy::Null => empty(ValueKind::Null, cap),
+        CellCopy::Unsupported => empty(ValueKind::Unsupported, cap),
+        CellCopy::Bytes(bytes) if cap.is_whole() => of_whole_bytes(bytes, limits),
+        CellCopy::Bytes(bytes) => of_capped_bytes(bytes, cap),
+        CellCopy::Text(text) if cap.is_whole() => {
+            let detected = detect(CellRef::Text(&text), declared);
+            match (detected.kind, detected.bytes) {
+                (ValueKind::Json, _) => {
+                    let pretty = pretty_json(&text).map(|p| safe_text(&p));
+                    Prepared {
+                        pretty,
+                        ..of_text(text, ValueKind::Json, cap)
+                    }
+                }
+                (ValueKind::Binary | ValueKind::Image(_), Some(bytes)) => {
+                    of_whole_bytes(bytes.into_owned(), limits)
+                }
+                (
+                    ValueKind::Null
+                    | ValueKind::Text
+                    | ValueKind::Binary
+                    | ValueKind::Image(_)
+                    | ValueKind::Unsupported,
+                    _,
+                ) => of_text(text, ValueKind::Text, cap),
+            }
+        }
+        // A capped bytea prefix is hex-decoded and its cap rescaled to decoded bytes.
+        CellCopy::Text(text) => match declared.is_bytea().then(|| parse_hex(&text)).flatten() {
+            Some(bytes) => {
+                let total = cap.total.saturating_sub(2) / 2;
+                let shown = bytes.len();
+                of_capped_bytes(bytes, ViewCap { shown, total })
+            }
+            None => of_text(text, ValueKind::Text, cap),
+        },
+    }
+}
+
+fn empty(kind: ValueKind, cap: ViewCap) -> Prepared {
+    Prepared {
+        kind,
+        cap,
+        text: None,
+        pretty: None,
+        bytes: None,
+        chars: None,
+        preview: None,
+    }
+}
+
+fn of_text(text: String, kind: ValueKind, cap: ViewCap) -> Prepared {
+    Prepared {
+        text: Some(safe_text(&text)),
+        chars: Some(text.chars().count()),
+        bytes: Some(text.into_bytes()),
+        ..empty(kind, cap)
+    }
+}
+
+fn bytes_view(bytes: Vec<u8>, kind: ValueKind, cap: ViewCap) -> Prepared {
+    let head = bytes.get(..VIEW_INPUT_CAP).unwrap_or(&bytes);
+    Prepared {
+        text: Some(safe_text(&String::from_utf8_lossy(head))),
+        bytes: Some(bytes),
+        ..empty(kind, cap)
+    }
+}
+
+fn of_whole_bytes(bytes: Vec<u8>, limits: PreviewLimits) -> Prepared {
+    let cap = ViewCap::whole(bytes.len());
+    match sniff_image(&bytes) {
+        Some(format) => {
+            let preview = decode_preview(&bytes, format, limits);
+            Prepared {
+                preview: Some(preview),
+                ..bytes_view(bytes, ValueKind::Image(format), cap)
+            }
+        }
+        None => bytes_view(bytes, ValueKind::Binary, cap),
+    }
+}
+
+fn of_capped_bytes(bytes: Vec<u8>, cap: ViewCap) -> Prepared {
+    match sniff_image(&bytes) {
+        Some(format) => Prepared {
+            preview: Some(Err(PreviewError::EncodedTooLarge(cap.total))),
+            ..bytes_view(bytes, ValueKind::Image(format), cap)
+        },
+        None => bytes_view(bytes, ValueKind::Binary, cap),
+    }
+}
+
+/// The size line under the views: characters and size, or how much of the value is shown.
+pub fn count_label(p: &Prepared) -> Option<String> {
+    let words = |n: usize| size_words(u64::try_from(n).unwrap_or(u64::MAX));
+    match p.kind {
+        ValueKind::Null | ValueKind::Unsupported => None,
+        ValueKind::Text | ValueKind::Json | ValueKind::Binary | ValueKind::Image(_) => {
+            Some(if !p.cap.is_whole() {
+                format!("First {} of {}", words(p.cap.shown), words(p.cap.total))
+            } else if let Some(chars) = p.chars {
+                let unit = if chars == 1 { "char" } else { "chars" };
+                format!("{chars} {unit} \u{b7} {}", words(p.cap.total))
+            } else {
+                words(p.cap.total)
+            })
+        }
+    }
+}
+
+/// An image's caption: its format and its own size, not the preview's.
+pub fn image_caption(format: ImageFormat, source_width: u32, source_height: u32) -> String {
+    format!(
+        "{} \u{b7} {source_width} \u{d7} {source_height}",
+        format.name()
+    )
+}
+
+/// Rows the Hex view has for `len` bytes, at most MAX_HEX_ROWS.
+pub fn hex_row_count(len: usize) -> usize {
+    len.div_ceil(HEX_ROW).min(MAX_HEX_ROWS)
+}
+
+/// Row `i` of the Hex view, or None past the last row.
+pub fn hex_row(bytes: &[u8], i: usize) -> Option<String> {
+    if i >= hex_row_count(bytes.len()) {
+        return None;
+    }
+    let start = i * HEX_ROW;
+    let chunk = bytes.get(start..bytes.len().min(start + HEX_ROW))?;
+    Some(hex_line(chunk, u64::try_from(start).ok()?))
 }

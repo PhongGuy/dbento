@@ -1,8 +1,11 @@
 //! The value panel's pure rules: detection, the JSON check, caps, preparation and image decode.
+use dbento_app::object_view::{MAX_HEX_ROWS, hex_line};
 use dbento_app::record::pretty_json;
 use dbento_app::value_view::{
-    Declared, IMAGE_LIMITS, ImageFormat, JsonCheck, PreviewError, PreviewLimits, ValueKind,
-    ViewCap, check_json, decode_preview, detect, sniff_image,
+    CellCopy, Copied, Declared, IMAGE_LIMITS, ImageFormat, JsonCheck, Prepared, PreviewError,
+    PreviewLimits, VIEW_INPUT_CAP, ValueKind, ValueTab, ViewCap, check_json, copy_cell,
+    count_label, decode_preview, default_tab, detect, hex_row, hex_row_count, image_caption,
+    prepare, sniff_image, tabs_for,
 };
 use dbento_core::CellRef;
 
@@ -326,4 +329,197 @@ fn preview_errors_read_as_sentences() {
         "Cannot decode the image: bad"
     );
     assert_eq!(PreviewError::Panicked.message(), "Cannot decode the image");
+}
+
+fn prepared(cell: CellRef<'_>, declared: &Declared) -> Prepared {
+    prepare(
+        copy_cell(cell, declared, IMAGE_LIMITS.max_encoded),
+        declared,
+        IMAGE_LIMITS,
+    )
+}
+
+#[test]
+fn a_long_text_is_cut_on_a_char_boundary() {
+    let s = format!("a{}", "\u{e9}".repeat(VIEW_INPUT_CAP / 2));
+    let c = copy_cell(CellRef::Text(&s), &named("text"), IMAGE_LIMITS.max_encoded);
+    assert_eq!(
+        c.cap,
+        ViewCap {
+            shown: VIEW_INPUT_CAP - 1,
+            total: VIEW_INPUT_CAP + 1
+        }
+    );
+    assert!(matches!(&c.value, CellCopy::Text(t) if t.len() == VIEW_INPUT_CAP - 1));
+}
+
+#[test]
+fn bytes_are_capped_unless_they_are_an_image() {
+    let plain = vec![7u8; VIEW_INPUT_CAP + 5];
+    let c = copy_cell(
+        CellRef::Bytes(&plain),
+        &named("BLOB"),
+        IMAGE_LIMITS.max_encoded,
+    );
+    assert_eq!(
+        c.cap,
+        ViewCap {
+            shown: VIEW_INPUT_CAP,
+            total: VIEW_INPUT_CAP + 5
+        }
+    );
+    let mut img = PNG_MAGIC.to_vec();
+    img.resize(VIEW_INPUT_CAP + 5, 0);
+    let c = copy_cell(
+        CellRef::Bytes(&img),
+        &named("BLOB"),
+        IMAGE_LIMITS.max_encoded,
+    );
+    assert!(c.cap.is_whole(), "an image is copied up to the image cap");
+    let c = copy_cell(CellRef::Bytes(&img[..40]), &named("BLOB"), 32);
+    assert_eq!(
+        c.cap,
+        ViewCap {
+            shown: 32,
+            total: 40
+        }
+    );
+}
+
+#[test]
+fn a_capped_bytea_text_decodes_its_prefix() {
+    let text = format!("\\x{}", "00".repeat(VIEW_INPUT_CAP + 10));
+    let p = prepared(CellRef::Text(&text), &pg("bytea", 17));
+    assert_eq!(p.kind, ValueKind::Binary);
+    assert_eq!(
+        p.cap,
+        ViewCap {
+            shown: VIEW_INPUT_CAP,
+            total: VIEW_INPUT_CAP + 10
+        }
+    );
+    assert_eq!(p.bytes.as_ref().map(Vec::len), Some(VIEW_INPUT_CAP));
+}
+
+#[test]
+fn a_capped_bytea_text_that_is_not_hex_stays_text() {
+    // The first 34 chars decode, and the 2 + 2 * cap cut lands inside an `é`.
+    let text = format!("\\x{}{}", "0".repeat(33), "\u{e9}".repeat(VIEW_INPUT_CAP));
+    let p = prepared(CellRef::Text(&text), &pg("bytea", 17));
+    assert_eq!(p.kind, ValueKind::Text);
+    assert!(!p.cap.is_whole());
+    let early = format!("\\x{}", "\u{e9}".repeat(VIEW_INPUT_CAP + 1));
+    let p = prepared(CellRef::Text(&early), &pg("bytea", 17));
+    assert_eq!(p.kind, ValueKind::Text);
+    assert!(p.cap.shown <= VIEW_INPUT_CAP, "{:?}", p.cap);
+}
+
+#[test]
+fn a_capped_declared_json_value_is_a_text_prefix() {
+    let text = format!("[{}1]", "1,".repeat(VIEW_INPUT_CAP / 2));
+    let p = prepared(CellRef::Text(&text), &pg("jsonb", 3802));
+    assert_eq!(p.kind, ValueKind::Text);
+    assert_eq!(p.pretty, None);
+    assert_eq!(p.cap.shown, VIEW_INPUT_CAP);
+}
+
+#[test]
+fn whole_json_is_pretty_and_counted() {
+    let p = prepared(CellRef::Text("{\"a\":1}"), &pg("json", 114));
+    assert_eq!(p.kind, ValueKind::Json);
+    assert_eq!(p.pretty.as_deref(), Some("{\n  \"a\": 1\n}"));
+    assert_eq!(p.text.as_deref(), Some("{\"a\":1}"));
+    assert_eq!(p.chars, Some(7));
+    assert_eq!(count_label(&p).as_deref(), Some("7 chars \u{b7} 7 bytes"));
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let p = prepared(CellRef::Text(&deep), &named("TEXT"));
+    assert_eq!((p.kind, p.pretty), (ValueKind::Json, None));
+}
+
+#[test]
+fn shown_text_is_made_safe_but_hex_shows_the_raw_bytes() {
+    let p = prepared(CellRef::Text("a\u{202e}b"), &named("TEXT"));
+    assert_eq!(p.text.as_deref(), Some("a\\u{202e}b"));
+    assert_eq!(p.bytes.as_deref(), Some("a\u{202e}b".as_bytes()));
+    assert_eq!(p.chars, Some(3));
+}
+
+#[test]
+fn bytes_show_as_lossy_text_and_hex() {
+    let p = prepared(CellRef::Bytes(&[0x68, 0x69, 0xff]), &named("BLOB"));
+    assert_eq!(p.kind, ValueKind::Binary);
+    assert_eq!(p.text.as_deref(), Some("hi\u{fffd}"));
+    assert_eq!(p.chars, None);
+    assert_eq!(count_label(&p).as_deref(), Some("3 bytes"));
+}
+
+#[test]
+fn an_image_is_previewed_and_a_capped_one_is_refused() {
+    let img = png(4, 3);
+    let p = prepared(CellRef::Bytes(&img), &named("BLOB"));
+    assert_eq!(p.kind, ValueKind::Image(ImageFormat::Png));
+    assert!(matches!(&p.preview, Some(Ok(r)) if (r.width, r.height) == (4, 3)));
+    let copy = copy_cell(CellRef::Bytes(&img), &named("BLOB"), 16);
+    let p = prepare(copy, &named("BLOB"), IMAGE_LIMITS);
+    assert_eq!(
+        p.preview,
+        Some(Err(PreviewError::EncodedTooLarge(img.len())))
+    );
+}
+
+#[test]
+fn null_and_capped_values_label_as_the_spec_says() {
+    let p = prepared(CellRef::Null, &named("TEXT"));
+    assert_eq!((p.kind.clone(), count_label(&p)), (ValueKind::Null, None));
+    assert_eq!(tabs_for(&p.kind), Vec::<ValueTab>::new());
+    let big = "x".repeat(VIEW_INPUT_CAP + (1 << 20));
+    let p = prepared(CellRef::Text(&big), &named("TEXT"));
+    assert_eq!(count_label(&p).as_deref(), Some("First 4.0 MiB of 5.0 MiB"));
+    let one = prepared(CellRef::Text("x"), &named("TEXT"));
+    assert_eq!(count_label(&one).as_deref(), Some("1 char \u{b7} 1 byte"));
+}
+
+#[test]
+fn each_kind_offers_its_tabs_and_opens_on_one() {
+    use ValueTab::{Hex, Image, Json, Text};
+    let png_kind = ValueKind::Image(ImageFormat::Png);
+    assert_eq!(tabs_for(&ValueKind::Json), vec![Text, Json, Hex]);
+    assert_eq!(tabs_for(&png_kind), vec![Text, Hex, Image]);
+    assert_eq!(tabs_for(&ValueKind::Binary), vec![Text, Hex]);
+    assert_eq!(default_tab(&ValueKind::Json), Some(Json));
+    assert_eq!(default_tab(&png_kind), Some(Image));
+    assert_eq!(default_tab(&ValueKind::Binary), Some(Hex));
+    assert_eq!(default_tab(&ValueKind::Text), Some(Text));
+    assert_eq!(default_tab(&ValueKind::Null), None);
+    assert_eq!((Hex.id(), Hex.label()), ("value-panel-tab-hex", "Hex"));
+    assert_eq!(
+        image_caption(ImageFormat::Webp, 4, 3),
+        "WebP \u{b7} 4 \u{d7} 3"
+    );
+}
+
+#[test]
+fn hex_rows_are_counted_and_capped() {
+    assert_eq!(
+        (hex_row_count(0), hex_row_count(16), hex_row_count(17)),
+        (0, 1, 2)
+    );
+    assert_eq!(hex_row_count(usize::MAX / 2), MAX_HEX_ROWS);
+    let bytes = [0u8, 0xff, 0x10];
+    assert_eq!(hex_row(&bytes, 0), Some(hex_line(&bytes, 0)));
+    assert_eq!(hex_row(&bytes, 1), None);
+    let long = [1u8; 20];
+    assert_eq!(hex_row(&long, 1), Some(hex_line(&long[16..], 16)));
+}
+
+#[test]
+fn copying_never_changes_what_was_copied() {
+    let c = copy_cell(CellRef::Text("{\"a\": 1}"), &named("TEXT"), 64);
+    assert_eq!(
+        c,
+        Copied {
+            value: CellCopy::Text("{\"a\": 1}".into()),
+            cap: ViewCap::whole(8)
+        }
+    );
 }
