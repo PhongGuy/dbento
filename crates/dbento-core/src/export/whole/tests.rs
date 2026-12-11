@@ -1,6 +1,6 @@
 //! The read-only re-run a whole-result export rests on, and which sessions are offered it.
 use super::{
-    Availability, ExportCancel, ExportJob, ExportProgress, export_statement, starts_with_pragma,
+    Availability, ExportCancel, ExportJob, ExportProgress, export_statement, names_pragma,
     whole_result_export,
 };
 use crate::export::{ExportCut, ExportError, ExportFormat, ExportOptions, ExportRefusal};
@@ -294,22 +294,22 @@ async fn an_xlsx_save_that_runs_out_of_disk_fails_as_a_write_and_leaves_nothing(
 }
 
 #[test]
-fn only_a_leading_pragma_keyword_counts() {
+fn pragma_counts_as_a_whole_word_anywhere() {
     for sql in [
         "PRAGMA x",
         "\n pragma(x)",
         "/* a */PRAGMA x",
-        "-- a\n-- b\nPragma x",
+        "SELECT 1; Pragma x = 1",
+        "EXPLAIN QUERY PLAN PRAGMA x",
+        "SELECT 'pragma'",
     ] {
-        assert!(starts_with_pragma(sql), "{sql:?}");
+        assert!(names_pragma(sql), "{sql:?}");
     }
     for sql in [
-        "SELECT 1 -- PRAGMA",
+        "SELECT * FROM pragma_table_info('t')",
         "pragmatic",
-        "/* PRAGMA */ SELECT 1",
-        "-- PRAGMA",
-        "/* PRAGMA",
+        "SELECT x_pragma, pragma$1",
     ] {
-        assert!(!starts_with_pragma(sql), "{sql:?}");
+        assert!(!names_pragma(sql), "{sql:?}");
     }
 }

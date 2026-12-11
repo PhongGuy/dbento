@@ -225,16 +225,32 @@ async fn a_sqlite_pragma_is_refused_before_it_is_prepared() {
         "/* x */ PRAGMA cache_size = 125",
         "-- x\nPRAGMA cache_size = 126",
         "/* a */ -- b\n /* c */ Pragma cache_size(127)",
+        "SELECT 1; PRAGMA cache_size = 77",
+        "EXPLAIN PRAGMA cache_size = 78",
+        "EXPLAIN QUERY PLAN PRAGMA cache_size = 79",
     ] {
         let r = export_statement(&mut s, csv(sql, &out), &ExportCancel::new(), &quiet).await;
         assert!(
             matches!(r, Err(ExportError::Refused(ExportRefusal::NoColumns))),
             "{sql}: {r:?}"
         );
+        assert_eq!(pragma(&mut s, "cache_size").await, cache, "{sql}");
     }
-    assert_eq!(pragma(&mut s, "cache_size").await, cache);
     assert!(!out.exists(), "the file was written");
     writes_again(&mut s).await;
+}
+
+#[tokio::test]
+async fn a_pragma_table_valued_function_still_exports() {
+    let fx = sqlite_fixture("CREATE TABLE t(a)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let out = fx.dir.path().join("columns.csv");
+    let sql = "SELECT name FROM pragma_table_info('t')";
+    let summary = export_statement(&mut s, csv(sql, &out), &ExportCancel::new(), &quiet)
+        .await
+        .unwrap();
+    assert_eq!(summary.rows, 1);
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "name\na\n");
 }
 
 #[tokio::test]
