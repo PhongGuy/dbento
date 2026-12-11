@@ -2,8 +2,9 @@
 //! text each cell shows.
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::ops::RangeInclusive;
 use std::rc::Rc;
 
 use dbento_core::{CellRef, ColumnInfo, EditValue, Engine, FkDirection, display_key};
@@ -12,9 +13,9 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::table::{Column, TableDelegate, TableSelection, TableState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, Div, Edges, Entity, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled,
-    TestSupportExt, Window, div, px,
+    AnyElement, App, Context, Div, Edges, Entity, Focusable as _, FontWeight, InteractiveElement,
+    IntoElement, Modifiers, MouseButton, MouseDownEvent, ParentElement, Pixels, SharedString,
+    StatefulInteractiveElement, Styled, TestSupportExt, Window, div, px,
 };
 
 use crate::grid_menu::GridTarget;
@@ -119,6 +120,9 @@ pub struct ResultsDelegate {
     pub stmt: usize,
     /// The table's selection, mirrored by the pane because `render_td` cannot read its own state.
     pub selection: TableSelection,
+    /// The range grown from the kit's cell with Shift or Ctrl; None while only the kit's
+    /// selection applies.
+    pub range: Option<GridSelection>,
     /// The open in-cell editor: table row, full table column (data + 1) and its input.
     pub editing: Option<(usize, usize, Entity<InputState>)>,
     /// Where the last right-click landed, shared with the pane, whose context menu reads it.
@@ -334,6 +338,84 @@ pub fn selection_marks(sel: TableSelection, row_ix: usize, col_ix: usize) -> (bo
     }
 }
 
+/// A range selection in visible table indexes (gutter at column 0): the rectangle between
+/// `anchor` and `focus`, plus rows added whole. The kit's selected cell always sits on `focus`.
+/// A rectangle with an end on the gutter covers whole rows, and so does a lone cell once whole
+/// rows join it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GridSelection {
+    anchor: (usize, usize),
+    focus: (usize, usize),
+    extra_rows: BTreeSet<usize>,
+}
+
+impl GridSelection {
+    /// The rectangle from `anchor` to `focus`, each a (table row, table column).
+    pub fn new(anchor: (usize, usize), focus: (usize, usize)) -> Self {
+        GridSelection {
+            anchor,
+            focus,
+            extra_rows: BTreeSet::new(),
+        }
+    }
+
+    /// Where the range started.
+    pub fn anchor(&self) -> (usize, usize) {
+        self.anchor
+    }
+
+    /// The moving corner, where the kit's cursor sits.
+    pub fn focus(&self) -> (usize, usize) {
+        self.focus
+    }
+
+    /// Moves the moving corner, keeping the anchor and the added rows.
+    pub fn set_focus(&mut self, focus: (usize, usize)) {
+        self.focus = focus;
+    }
+
+    /// Adds table row `row` whole, or drops it when it was added.
+    pub fn toggle_row(&mut self, row: usize) {
+        if !self.extra_rows.remove(&row) {
+            self.extra_rows.insert(row);
+        }
+    }
+
+    /// The rectangle's table columns; None when it covers whole rows.
+    pub fn cols(&self) -> Option<RangeInclusive<usize>> {
+        let (a, f) = (self.anchor.1, self.focus.1);
+        let lone = self.anchor == self.focus && !self.extra_rows.is_empty();
+        (a != 0 && f != 0 && !lone).then(|| a.min(f)..=a.max(f))
+    }
+
+    fn rect_rows(&self) -> RangeInclusive<usize> {
+        let (a, f) = (self.anchor.0, self.focus.0);
+        a.min(f)..=a.max(f)
+    }
+
+    /// Whether the cell at table (`row`, `col`) is selected; the gutter only on a whole row.
+    pub fn contains(&self, row: usize, col: usize) -> bool {
+        if self.extra_rows.contains(&row) {
+            return true;
+        }
+        self.rect_rows().contains(&row) && self.cols().is_none_or(|c| c.contains(&col))
+    }
+
+    /// Every selected table row, ascending.
+    pub fn rows(&self) -> Vec<usize> {
+        let mut rows: BTreeSet<usize> = self.rect_rows().collect();
+        rows.extend(self.extra_rows.iter().copied());
+        rows.into_iter().collect()
+    }
+
+    /// How many rows `rows` lists, without listing them.
+    pub fn row_count(&self) -> usize {
+        let rect = self.rect_rows();
+        let outside = self.extra_rows.iter().filter(|r| !rect.contains(r)).count();
+        rect.count() + outside
+    }
+}
+
 /// The data column shown at table column `ix`; `None` for the row-number gutter at 0.
 pub fn data_col(ix: usize) -> Option<usize> {
     ix.checked_sub(1)
@@ -347,6 +429,49 @@ pub fn loaded_selection(sel: TableSelection, inserted: usize) -> Option<TableSel
         TableSelection::Cell(r, c) => Some(TableSelection::Cell(r.checked_sub(inserted)?, c)),
         other @ (TableSelection::None | TableSelection::Column(_)) => Some(other),
     }
+}
+
+/// Shift+click and Ctrl+click on a cell, ahead of the kit's own click: Shift moves the range's
+/// moving corner there, Ctrl adds or drops the cell's row whole. Stopping the mouse down keeps
+/// the kit from selecting the cell (or opening an editor on a double click), so the grid takes
+/// focus here instead.
+fn modifier_click(
+    table: &mut TableState<ResultsDelegate>,
+    row: usize,
+    col: usize,
+    modifiers: Modifiers,
+    window: &mut Window,
+    cx: &mut Context<TableState<ResultsDelegate>>,
+) {
+    let (shift, ctrl) = (modifiers.shift, modifiers.secondary(cx));
+    if !shift && !ctrl {
+        return;
+    }
+    cx.stop_propagation();
+    window.focus(&table.focus_handle(cx), cx);
+    // The range grows from the kit's cell, a selected row standing for its gutter cell.
+    let base = match table.selection() {
+        TableSelection::Cell(r, c) => (r, c),
+        TableSelection::Row(r) => (r, 0),
+        TableSelection::None | TableSelection::Column(_) => (row, col),
+    };
+    let mut range = table
+        .delegate()
+        .range
+        .clone()
+        .unwrap_or_else(|| GridSelection::new(base, base));
+    if shift {
+        range.set_focus((row, col));
+    } else {
+        range.toggle_row(row);
+    }
+    let focus = range.focus();
+    table.delegate_mut().range = Some(range);
+    // The pane keeps the range on the select event naming its focus.
+    if table.selection() != TableSelection::Cell(focus.0, focus.1) {
+        table.set_selected_cell(focus.0, focus.1, cx);
+    }
+    cx.notify();
 }
 
 impl ResultsDelegate {
@@ -648,13 +773,29 @@ impl TableDelegate for ResultsDelegate {
         // Targets and the editor count every column, hidden ones included.
         let full = self.data(col_ix, cx).map_or(0, |d| d + 1);
         let menu_target = Rc::clone(&self.menu_target);
-        let target = cell_layer().on_mouse_down(MouseButton::Right, move |_, _, _| {
-            menu_target.set(GridTarget::Cell(row_ix, full));
-        });
+        let target = cell_layer()
+            .on_mouse_down(MouseButton::Right, move |_, _, _| {
+                menu_target.set(GridTarget::Cell(row_ix, full));
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |table, e: &MouseDownEvent, window, cx| {
+                    // Shift+click inside the open editor selects its text instead.
+                    let editing = table.delegate().editing.as_ref();
+                    if editing.is_none_or(|(r, c, _)| (*r, *c) != (row_ix, full)) {
+                        modifier_click(table, row_ix, col_ix, e.modifiers, window, cx);
+                    }
+                }),
+            );
         let (mono, mono_size) = settings::grid_font(cx);
         let row_height = settings::active_metrics(cx).grid_row;
         let theme = cx.theme();
         let (mark, ring) = selection_marks(self.selection, row_ix, col_ix);
+        let mark = mark
+            || self
+                .range
+                .as_ref()
+                .is_some_and(|r| r.contains(row_ix, col_ix));
         // The mark spans the cell's padding, so it sits in an absolute layer over the cell.
         let overlay = mark.then(|| {
             cell_layer()

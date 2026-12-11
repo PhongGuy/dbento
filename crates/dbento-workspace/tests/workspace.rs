@@ -286,3 +286,62 @@ fn only_dbento_secret_names_supply_an_env_secret() {
         assert!(!dbento_workspace::is_env_secret_name(bad), "{bad:?}");
     }
 }
+
+#[test]
+fn confirm_writes_defaults_to_production_and_can_be_set_either_way() {
+    let lite = |extra: &str| {
+        format!("dbento = 1\n[connections.s]\nengine = \"sqlite\"\npath = \"x.db\"\n{extra}")
+    };
+    for (extra, want) in [
+        ("", false),
+        ("color = \"red\"\n", true),
+        ("color = \"blue\"\n", false),
+        ("color = \"red\"\nconfirm_writes = false\n", false),
+        ("confirm_writes = true\n", true),
+        ("color = \"green\"\nconfirm_writes = true\n", true),
+        (
+            "folder = \"Prod\"\n[folders.\"Prod\"]\ncolor = \"red\"\n",
+            true,
+        ),
+    ] {
+        let ws = ws_with(&lite(extra))
+            .1
+            .unwrap_or_else(|e| panic!("{extra}: {e}"));
+        assert_eq!(
+            ws.declared("s").unwrap().confirms_writes(),
+            want,
+            "{extra:?}"
+        );
+    }
+}
+
+#[test]
+fn confirm_writes_must_be_a_bool_and_stays_out_of_folders() {
+    let err = open_err(&format!("{PG}confirm_writes = \"yes\"\n"));
+    assert!(matches!(err, OpenError::Parse { .. }), "{err:?}");
+    let err = open_err(&format!(
+        "{PG}folder = \"Prod\"\n[folders.\"Prod\"]\ncolor = \"red\"\nconfirm_writes = true\n"
+    ));
+    assert!(matches!(err, OpenError::Parse { .. }), "{err:?}");
+    assert!(err.to_string().contains("confirm_writes"), "{err}");
+}
+
+#[test]
+fn database_children_inherit_confirm_writes() {
+    for (extra, want) in [
+        ("color = \"red\"\n", true),
+        ("color = \"red\"\nconfirm_writes = false\n", false),
+        ("confirm_writes = true\n", true),
+    ] {
+        let ws = ws_with(&format!("{PG}databases = [\"app\"]\n{extra}"))
+            .1
+            .unwrap();
+        for name in ["p", "p/app"] {
+            assert_eq!(
+                ws.connection(name).unwrap().confirms_writes(),
+                want,
+                "{name} {extra:?}"
+            );
+        }
+    }
+}

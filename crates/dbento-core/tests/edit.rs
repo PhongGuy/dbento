@@ -518,3 +518,18 @@ fn a_postgres_save_keeps_its_settings() {
         "{text}"
     );
 }
+
+#[test]
+fn a_hand_written_confirm_writes_survives_a_form_save() {
+    let text = BASE.replace(
+        "color = \"red\"\n",
+        "color = \"red\"\nconfirm_writes = false # quiet\n",
+    );
+    let (_d, w) = ws(&text);
+    let mut s = w.connection_spec("prod").unwrap();
+    s.port = Some(6432);
+    assert_eq!(
+        put(&w, Some("prod"), "prod", s).unwrap(),
+        text.replace("port = 5432 # default port", "port = 6432 # default port")
+    );
+}

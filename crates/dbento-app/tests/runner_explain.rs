@@ -5,12 +5,13 @@ use crate::support::{
 use std::time::Duration;
 
 use dbento_app::runner::{Command, Event, RunnerTuning, StatementEnd, spawn_on, spawn_tuned};
-use dbento_core::{Engine, ExecuteError, ExplainMode, Unguarded, explain_request};
+use dbento_core::{Engine, ExecuteError, ExplainMode, Unguarded, WriteQuestion, explain_request};
 
 fn explain(run_id: u64, engine: Engine, sql: &str, mode: ExplainMode) -> Command {
     Command::Explain {
         run_id,
         request: explain_request(engine, sql, mode).unwrap(),
+        confirm_writes: false,
     }
 }
 
@@ -92,6 +93,7 @@ async fn a_writing_analyze_on_a_writable_postgres_session_asks_first() {
             kinds,
             analyze: true,
             sql,
+            ..
         } => {
             assert_eq!(kinds, [Unguarded::DeleteWithoutWhere]);
             assert_eq!(sql, "DELETE FROM t");
@@ -362,7 +364,11 @@ async fn an_edited_mysql_request_is_refused_before_anything_is_sent() {
         let ev = r.events();
         let mut request = explain_request(Engine::Mysql, "SELECT 1", ExplainMode::Analyze).unwrap();
         request.sql = "ANALYZE TABLE t".to_owned();
-        r.send(Command::Explain { run_id: 1, request });
+        r.send(Command::Explain {
+            run_id: 1,
+            request,
+            confirm_writes: false,
+        });
         let (seen, _) = until_event(&ev, |e| matches!(e, Event::RunDone { run_id: 1 })).await;
         assert!(
             seen.iter().any(|e| matches!(
@@ -399,7 +405,11 @@ async fn an_edited_writing_analyze_is_refused_before_it_asks() {
     let mut request =
         explain_request(Engine::Postgres, "UPDATE t SET a = 2", ExplainMode::Analyze).unwrap();
     request.sql = "UPDATE t SET a = 2".to_owned();
-    r.send(Command::Explain { run_id: 1, request });
+    r.send(Command::Explain {
+        run_id: 1,
+        request,
+        confirm_writes: false,
+    });
     let (seen, _) = until_event(&ev, |e| {
         matches!(e, Event::RunDone { .. } | Event::NeedsConfirm { .. })
     })
@@ -489,4 +499,35 @@ async fn a_cancel_while_the_explain_waits_to_report_executing_still_stops_it() {
         )),
         "{seen:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_production_analyze_carries_the_write_question() {
+    let (_db, _dir, spec) = pg_spec("").await;
+    let r = spawn_on(&here(), spec);
+    let ev = r.events();
+    r.send(run_cmd(1, "CREATE TABLE t(x int)", None));
+    until_event(&ev, |e| matches!(e, Event::RunDone { run_id: 1 })).await;
+    r.send(Command::Explain {
+        run_id: 2,
+        request: explain_request(
+            Engine::Postgres,
+            "UPDATE t SET x = 1 WHERE x = 0",
+            ExplainMode::Analyze,
+        )
+        .unwrap(),
+        confirm_writes: true,
+    });
+    let (seen, _) = until_event(&ev, |e| matches!(e, Event::NeedsConfirm { run_id: 2, .. })).await;
+    let Some(Event::NeedsConfirm {
+        analyze: true,
+        write,
+        ..
+    }) = seen.last()
+    else {
+        panic!("{seen:?}")
+    };
+    assert_eq!(write.as_ref(), Some(&WriteQuestion::new("UPDATE", false)));
+    r.send(Command::Skip { run_id: 2, stmt: 0 });
+    until_event(&ev, |e| matches!(e, Event::RunDone { run_id: 2 })).await;
 }

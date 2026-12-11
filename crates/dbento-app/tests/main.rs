@@ -120,6 +120,7 @@ mod format_keys;
 mod frame;
 mod grid;
 mod grid_menu;
+mod grid_range;
 mod grid_step;
 mod gutter;
 mod harness;

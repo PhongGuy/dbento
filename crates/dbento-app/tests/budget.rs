@@ -27,6 +27,7 @@ fn run(run_id: u64, sql: String, budget: u64) -> Command {
             max_rows: None,
             max_result_bytes: budget,
         },
+        confirm_writes: false,
     }
 }
 #[tokio::test(flavor = "multi_thread")]

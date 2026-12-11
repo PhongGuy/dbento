@@ -5,7 +5,7 @@
 
 use crate::{
     ConnectionConfig, Engine, Secret, SecretError, SecretKey, SecretSource, SecretStore, SshHome,
-    Workspace, move_secret, resolve_ssh,
+    Workspace, bind_key_from_disk, move_secret, resolve_ssh,
 };
 
 /// How closely a renamed connection matches the one it replaced.
@@ -245,13 +245,18 @@ pub fn ai_follow(old: &Workspace, from: &str, new: &Workspace, to: &str) -> AiFo
 }
 
 /// Moves `f.moved`, then deletes the stale entries; the set precedes any delete, so a failed
-/// write leaves the old entry in place.
+/// write leaves the old entry in place. Keys tied to a `tls_ca` are bound to the bytes on disk
+/// now; a stale entry whose CA can no longer be read cannot be named, so it is left alone.
 pub fn apply_ai_follow(store: &dyn SecretStore, f: &AiFollow) -> Result<(), SecretError> {
     if let Some((from, to)) = &f.moved {
-        move_secret(store, from, to)?;
+        move_secret(store, &bind_key_from_disk(from)?, &bind_key_from_disk(to)?)?;
     }
     for stale in &f.drops {
-        store.delete(stale)?;
+        match bind_key_from_disk(stale) {
+            Ok(key) => store.delete(&key)?,
+            Err(SecretError::TlsCaUnreadable { .. }) => {}
+            Err(e) => return Err(e),
+        }
     }
     Ok(())
 }

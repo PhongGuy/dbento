@@ -204,7 +204,7 @@ fn chips_spell_the_vertical_arrows_and_home_and_end() {
     assert_eq!(keymap::chip_keys("end"), "End");
 }
 
-const IDS: [&str; 56] = [
+const IDS: [&str; 64] = [
     "view.cycle_appearance",
     "app.open_settings",
     "app.check_for_updates",
@@ -236,6 +236,14 @@ const IDS: [&str; 56] = [
     "connection.save",
     "grid.edit_cell",
     "grid.delete_row",
+    "grid.extend_up",
+    "grid.extend_down",
+    "grid.extend_left",
+    "grid.extend_right",
+    "grid.extend_page_up",
+    "grid.extend_page_down",
+    "grid.extend_home",
+    "grid.extend_end",
     "edits.undo",
     "edits.redo",
     "edits.save",

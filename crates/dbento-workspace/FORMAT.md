@@ -55,6 +55,7 @@ A connection name matches `[A-Za-z0-9_-]+`.
 | `engine` | string, required | The engine (next section). |
 | `read_only` | bool | Every statement runs read-only, enforced by the database. Defaults to `false`. |
 | `color` | string | One of `red`, `orange`, `yellow`, `green`, `teal`, `blue`, `purple`, `gray`. Red marks production. |
+| `confirm_writes` | bool | Ask before any statement that may write runs, in the app and the CLI. Defaults to `true` on a production connection (effective colour red) and `false` elsewhere. |
 | `folder` | string | The folder path the connection sits in. |
 | `statement_timeout` | string | A duration such as `30s` or `5m`, above zero and at most 2147483647 ms. |
 
@@ -455,6 +456,11 @@ No secret is ever written in `dbento.toml`.
   sent to. A connection that later points the same variable at another target is refused before
   connecting until `dbento secret pin <connection>` confirms the new target. Key passphrase variables, `DBENTO_SSH_JUMP_KEY_PASSPHRASE_<HOP>`
   included, are not pinned.
+- A saved password, from the keychain or the environment, is also tied to the connection's
+  effective `tls` mode and, with a `tls_ca`, to that path and the file's contents, so a changed
+  CA file asks for the password again. A password saved by an older Dbento carries over on its
+  own, except for a remote connection with `tls = "off"` or any connection with a `tls_ca`: those
+  wait for `dbento secret pin <connection>` or the app's confirm.
 - A MongoDB `uri` is refused with `secret` (key `uri`) when any `:` appears anywhere before its
   last `@`, since a password may hold `/` and `?`. This also refuses an `@` written after a
   `host:port`, as in `mongodb://h:27017/db?appName=a@b`: write that `@` as `%40`. The uri is
@@ -519,6 +525,8 @@ dropped before the path is read. A folder table holds only `color`.
 A connection's effective colour is its own `color`, else the colour of the nearest ancestor
 folder (its own folder included) that declares one, else none. Folders a connection names but
 `[folders]` does not declare still exist in the tree, without a colour of their own.
+
+A red folder also turns on `confirm_writes` for its connections unless they set it.
 
 ## The `queries/` folder
 

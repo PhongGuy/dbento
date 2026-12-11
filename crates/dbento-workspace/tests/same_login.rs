@@ -88,10 +88,10 @@ fn cases() -> Vec<(&'static str, bool, String, String)> {
         ),
         ("port", true, PG.into(), with(PG, "port = 5433\n")),
         ("secret", false, PG.into(), with(PG, "secret = \"none\"\n")),
-        ("tls", false, PGL.into(), with(PGL, "tls = \"verify\"\n")),
+        ("tls", true, PGL.into(), with(PGL, "tls = \"verify\"\n")),
         (
             "tls_ca",
-            false,
+            true,
             with(PG, "tls_ca = \"ca.pem\"\n"),
             with(PG, "tls_ca = \"ca2.pem\"\n"),
         ),

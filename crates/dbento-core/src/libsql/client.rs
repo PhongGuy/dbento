@@ -20,7 +20,7 @@ use crate::session::refused;
 use crate::ssh::Dialer;
 use crate::ssh::stream::{DialError, dial};
 use crate::workspace::ConnectionConfig;
-use crate::{ConnectError, Secret};
+use crate::{CaPem, ConnectError, Secret};
 
 /// The largest NDJSON line or pipeline body read into memory.
 pub(crate) const MAX_LINE: usize = 256 << 20;
@@ -204,6 +204,7 @@ impl Client {
     pub(crate) fn new(
         conn: &ConnectionConfig,
         token: Option<&Secret>,
+        ca: Option<&CaPem>,
     ) -> Result<Client, ConnectError> {
         let origin = conn
             .url()
@@ -213,7 +214,7 @@ impl Client {
             })?;
         // `rustls_config` names `conn.host()`, which a libsql connection lacks: name the url's host.
         let tls = if origin.tls {
-            let config = rustls_config(conn, None).map_err(|e| {
+            let config = rustls_config(conn, ca, None).map_err(|e| {
                 if let ConnectError::Tls { message, .. } = e {
                     ConnectError::Tls {
                         host: origin.host.clone(),

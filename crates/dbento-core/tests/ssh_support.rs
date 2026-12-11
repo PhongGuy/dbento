@@ -5,7 +5,7 @@
 use crate::support::{Cell, run};
 use dbento_core::{
     ConnectError, Limits, Secret, Session, SessionOptions, SshEnv, SshHome, SshSecrets, StatePaths,
-    Workspace, connect, ssh_channel_check,
+    Workspace, connect, read_ca, ssh_channel_check,
 };
 use dbento_testkit::{SSH_PASSWORD, SSH_USER, SshNet};
 use tempfile::TempDir;
@@ -89,7 +89,9 @@ impl Tunnel {
         let mut opts = SessionOptions::default();
         opts.ssh_env = Some(self.env());
         opts.ssh_secrets = password(SSH_PASSWORD);
-        connect(&self.ws, self.ws.declared(name).unwrap(), secret, opts).await
+        let conn = self.ws.declared(name).unwrap();
+        opts.ca = read_ca(conn).unwrap();
+        connect(&self.ws, conn, secret, opts).await
     }
 
     pub fn paths(&self) -> StatePaths {
@@ -131,6 +133,7 @@ impl Tunnel {
         opts.ssh_env = Some(env);
         opts.ssh_secrets = secrets;
         let conn = self.ws.declared("pg").unwrap();
+        opts.ca = read_ca(conn).unwrap();
         connect(&self.ws, conn, Some(Secret::new(net.pg().password())), opts).await
     }
 }
