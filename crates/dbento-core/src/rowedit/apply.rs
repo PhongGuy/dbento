@@ -96,6 +96,7 @@ impl Applied {
             | ExecuteError::Cancelled
             | ExecuteError::ReadOnlyViolation { .. }
             | ExecuteError::Unsupported { .. }
+            | ExecuteError::UnboundParameters { .. }
             | ExecuteError::TransactionControl { .. }
             | ExecuteError::SessionClosed
             | ExecuteError::StoppedAtDrainCap
@@ -418,6 +419,7 @@ fn failure_message(e: ExecuteError) -> String {
         | ExecuteError::Cancelled
         | ExecuteError::ReadOnlyViolation { .. }
         | ExecuteError::Unsupported { .. }
+        | ExecuteError::UnboundParameters { .. }
         | ExecuteError::TransactionControl { .. }
         | ExecuteError::SessionClosed
         | ExecuteError::StoppedAtDrainCap

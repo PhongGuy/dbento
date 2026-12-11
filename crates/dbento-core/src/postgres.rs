@@ -40,12 +40,12 @@ use tokio_postgres::{
 };
 use tokio_postgres_rustls::MakeRustlsConnect;
 
-use crate::Secret;
 use crate::classify::{PgReach, pg_classification, pg_reach};
 use crate::introspect::{
     ColumnMeta, IntrospectError, RELATION_CAP, Relation, RelationKind, RelationList, RelationRef,
     SchemaInfo, capped,
 };
+use crate::params::pg::PgPiece;
 use crate::proxy_route::ProxyRoute;
 use crate::rowedit::Param;
 use crate::secrets::{is_encrypted_pem, key_passphrase_env_var};
@@ -58,6 +58,7 @@ use crate::ssh::stream::{DbStream, DialError, dial};
 use crate::ssh::{Dialer, SshLink, tunnel_target};
 use crate::value::{BatchBuilder, CellRef, ColumnInfo, ColumnSource};
 use crate::workspace::{ConnectionConfig, TlsMode};
+use crate::{Engine, ParamValue, ParamValues, Secret};
 
 /// Startup options: UTF-8 text in the forms the grid expects, then the connection's settings,
 /// then the statement timeout. Values escape whitespace and `\` so one setting is one option.
@@ -882,7 +883,13 @@ pub(crate) struct PgScript {
     client: Arc<Client>,
     sql: String,
     pieces: std::vec::IntoIter<Range<usize>>,
+    /// The values a script started by `start_script_with` binds; `None` runs every piece as
+    /// written. Boxed, like `current_bound`, so every engine's `Script` stays small.
+    values: Option<Box<ParamValues>>,
+    /// The text as sent and its prepared statement.
     current: Option<(String, Statement)>,
+    /// The prepared statement's placeholders and values, when it runs with values.
+    current_bound: Option<Box<Bound>>,
     /// The prepared statement cannot write: it runs inside the read-only wrapper, or the
     /// catalog shows that nothing volatile is reachable from it.
     current_abortable: bool,
@@ -1068,7 +1075,9 @@ impl Driver for PgDriver {
             client: Arc::clone(&self.client),
             sql: sql.to_owned(),
             pieces: pieces.into_iter(),
+            values: None,
             current: None,
+            current_bound: None,
             current_abortable: false,
             current_sets: false,
             settings_changed: Arc::clone(&self.settings_changed),
@@ -1083,6 +1092,7 @@ impl Driver for PgDriver {
 
     async fn prepare_next(script: &mut PgScript) -> Option<Result<Prepared, ExecuteError>> {
         script.current = None;
+        script.current_bound = None;
         script.current_sets = false;
         // Unread rows that cannot write are drained only for a next statement: at the end of
         // the script they stay owed for `close` to abort or a later script to settle, unless a
@@ -1122,7 +1132,26 @@ impl Driver for PgDriver {
         }
         let range = script.pieces.next()?;
         let sql = script.sql[range].trim().to_owned();
-        let class = pg_classification(&sql);
+        // A piece with placeholders runs its sent text (`:name` swapped to `$k`); any other
+        // piece runs as written.
+        let bound = match script.values.as_ref() {
+            Some(values) => match crate::params::pg::piece(&sql) {
+                Ok(Some(piece)) => match param_texts(&piece, values) {
+                    Ok(texts) => Some(Box::new(Bound { piece, texts })),
+                    Err(e) => {
+                        script.ended = true;
+                        return Some(Err(e));
+                    }
+                },
+                // `check_params` already refused a Gap; no placeholders runs as written.
+                Ok(None) | Err(_) => None,
+            },
+            None => None,
+        };
+        let sent = bound
+            .as_ref()
+            .map_or_else(|| sql.clone(), |b| b.piece.sent().to_owned());
+        let class = pg_classification(&sent);
         // A parser refusal outranks transaction control; either one ends the script.
         let refusal = match class.refusal {
             Some(reason) => Some(ExecuteError::Unsupported {
@@ -1150,7 +1179,7 @@ impl Driver for PgDriver {
         // A read in a read-write session can still write through a volatile function, so its
         // reach is checked against the catalog alongside the prepare, pipelined.
         let reach =
-            (!script.read_only && classification.writes == Writes::No).then(|| pg_reach(&sql));
+            (!script.read_only && classification.writes == Writes::No).then(|| pg_reach(&sent));
         // The wrapper travels alone, before the user's text: its SELECT takes the snapshot,
         // so the statement cannot make the transaction read-write. It is owed from before
         // it is sent, so any failure after this point ends it.
@@ -1173,23 +1202,27 @@ impl Driver for PgDriver {
         let (prepared, abortable) = match reach {
             Some(reach) => {
                 futures_util::future::join(
-                    script.client.prepare(&sql),
+                    script.client.prepare(&sent),
                     cannot_write(&script.client, &script.read_check, reach),
                 )
                 .await
             }
-            None => (script.client.prepare(&sql).await, false),
+            None => (script.client.prepare(&sent).await, false),
         };
         script.current_abortable |= abortable;
         match prepared {
             Ok(statement) => {
-                script.current = Some((sql.clone(), statement));
+                script.current = Some((sent, statement));
+                script.current_bound = bound;
                 Some(Ok(Prepared {
                     sql,
                     classification,
                 }))
             }
-            Err(e) => Some(Err(fail_script(script, e, Some(&sql)).await)),
+            Err(e) => Some(Err(map_position(
+                fail_script(script, e, Some(&sent)).await,
+                bound.as_ref().map(|b| &b.piece),
+            ))),
         }
     }
 
@@ -1522,6 +1555,13 @@ WHERE n.nspname = $1::text AND c.relname = $2::text AND a.attnum > 0 AND NOT a.a
 ORDER BY a.attnum";
 
 impl PgDriver {
+    /// A script whose pieces with placeholders run with `values`.
+    pub(crate) fn start_script_with(&mut self, sql: &str, values: ParamValues) -> PgScript {
+        let mut script = self.start_script(sql);
+        script.values = Some(Box::new(values));
+        script
+    }
+
     /// Settles what earlier statements owe, leaving a write's drain error unreported for
     /// `Session::settle` or `close`.
     async fn settle_session(&self) -> Result<(), ExecuteError> {
@@ -1877,6 +1917,47 @@ fn first_cell(messages: &[SimpleQueryMessage]) -> Result<String, ExecuteError> {
             reason: "the EXPLAIN returned no plan".to_owned(),
         }),
     }
+}
+
+/// A prepared piece that runs with values: the detector's piece and its values in `$1..` order.
+struct Bound {
+    piece: PgPiece,
+    /// `None` is NULL, bound only by explicit choice.
+    #[expect(dead_code, reason = "the execute path binds these next")]
+    texts: Vec<Option<String>>,
+}
+
+/// The values for `piece` in `$1..` order; any placeholder without a value fails the
+/// statement rather than binding NULL.
+fn param_texts(piece: &PgPiece, values: &ParamValues) -> Result<Vec<Option<String>>, ExecuteError> {
+    let mut texts = Vec::with_capacity(piece.order().len());
+    let mut missing = Vec::new();
+    for name in piece.order() {
+        match values.get(name) {
+            Some(ParamValue::Text(t)) => texts.push(Some(t.clone())),
+            Some(ParamValue::Null) => texts.push(None),
+            None => missing.push(crate::params::label(Engine::Postgres, name)),
+        }
+    }
+    if missing.is_empty() {
+        Ok(texts)
+    } else {
+        Err(ExecuteError::UnboundParameters { names: missing })
+    }
+}
+
+/// Moves a server position, already a byte offset into the sent text, onto the user's text.
+fn map_position(mut err: ExecuteError, piece: Option<&PgPiece>) -> ExecuteError {
+    if let (
+        Some(piece),
+        ExecuteError::Database {
+            position: Some(p), ..
+        },
+    ) = (piece, &mut err)
+    {
+        *p = piece.user_offset(*p);
+    }
+    err
 }
 
 /// Ends the script on a failed wrapper or prepare: the wrapper ends, and the statement's
