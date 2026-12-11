@@ -83,7 +83,21 @@ pub struct StagedEdits {
     /// Values a conflict reload read per loaded row; they replace the staged guard values.
     baseline: BTreeMap<u64, Vec<(String, EditValue)>>,
     stamp: Stamp,
+    /// One id per inserted row, in `new_rows` order; it stays with its row as others go.
+    new_ids: RowIds,
 }
+
+/// Inserted-row ids, which never make two edit sets unequal.
+#[derive(Debug, Clone, Default)]
+struct RowIds(Vec<u64>);
+
+impl PartialEq for RowIds {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for RowIds {}
 
 /// A change counter that never makes two edit sets unequal.
 #[derive(Debug, Clone, Copy, Default)]
@@ -131,6 +145,16 @@ impl StagedEdits {
         self.new_rows.len()
     }
 
+    /// Inserted row `ix`'s id, unique in the process and kept while its index shifts.
+    pub fn new_row_id(&self, ix: usize) -> Option<u64> {
+        self.new_ids.0.get(ix).copied()
+    }
+
+    /// The current index of the inserted row with id `id`; None once it is gone.
+    pub fn new_row_index(&self, id: u64) -> Option<usize> {
+        self.new_ids.0.iter().position(|&i| i == id)
+    }
+
     /// Appends an inserted row holding `(data column, column name, value)` cells; its index.
     /// A DEFAULT cell is dropped, since an absent cell is DEFAULT.
     pub fn add_row(&mut self, cells: Vec<(usize, String, EditValue)>) -> usize {
@@ -141,6 +165,9 @@ impl StagedEdits {
             .map(|(col, name, value)| (col, (name, value)))
             .collect();
         self.new_rows.push(cells);
+        self.new_ids
+            .0
+            .push(NEXT_STAMP.fetch_add(1, Ordering::Relaxed));
         self.new_rows.len() - 1
     }
 
@@ -170,6 +197,9 @@ impl StagedEdits {
             return false;
         }
         self.new_rows.remove(ix);
+        if ix < self.new_ids.0.len() {
+            self.new_ids.0.remove(ix);
+        }
         self.new_marks = std::mem::take(&mut self.new_marks)
             .into_iter()
             .filter(|&(i, _)| i != ix)
@@ -366,6 +396,7 @@ impl StagedEdits {
         self.touch();
         self.rows.clear();
         self.new_rows.clear();
+        self.new_ids.0.clear();
         self.baseline.clear();
         self.clear_marks();
     }

@@ -86,6 +86,8 @@ impl CellKey {
 // The editable copy of one cell's stored text, with what was checked on its last change.
 struct Draft {
     at: CursorCell,
+    // An inserted row's id: its index shifts when an earlier inserted row goes.
+    row_id: Option<u64>,
     run: u64,
     kind: ValueKind,
     declared: Declared,
@@ -256,12 +258,16 @@ impl ValuePanel {
         if !d.dirty || matches!(d.check, DraftCheck::Blocks(_)) {
             return false;
         }
-        let (at, run, text) = (d.at, d.run, d.editor.read(cx).value().to_string());
+        let (at, run, row_id, text) =
+            (d.at, d.run, d.row_id, d.editor.read(cx).value().to_string());
         // The model re-checks the cell, so a deleted row or a replaced result stages nothing.
         let staged = at.stmt == 0
             && self.followed_model(cx).is_some_and(|m| {
                 m.update(cx, |m, cx| {
-                    m.run_id() == run && m.set_value(at.row, at.col, EditValue::Text(text), cx)
+                    let row = draft_row(m, at.row, row_id);
+                    m.run_id() == run
+                        && row
+                            .is_some_and(|row| m.set_value(row, at.col, EditValue::Text(text), cx))
                 })
             });
         if !staged {
@@ -281,7 +287,6 @@ impl ValuePanel {
         self.action_error = None;
         self.key = None;
         self.refresh(cx);
-        cx.notify();
     }
 
     // The followed query tab's model.
@@ -480,6 +485,15 @@ impl ValuePanel {
         let Some(EditValue::Text(opening)) = m.settable(at.row, at.col) else {
             return;
         };
+        let row_id = match at.row {
+            GridRow::Inserted(ix) => Some(m.edits().new_row_id(ix)),
+            GridRow::Loaded(_) => None,
+        };
+        // An inserted row without an id cannot be followed, so it gets no draft.
+        if row_id == Some(None) {
+            return;
+        }
+        let row_id = row_id.flatten();
         let (run, kind, declared) = (m.run_id(), p.kind.clone(), declared.clone());
         let json = matches!(kind, ValueKind::Json);
         // Typed text lands as typed: no auto-closed brackets, no indent added on Enter.
@@ -504,6 +518,7 @@ impl ValuePanel {
         self.editor = None;
         self.draft = Some(Draft {
             at,
+            row_id,
             run,
             hidden: has_hidden(&opening),
             kind,
@@ -561,7 +576,8 @@ impl ValuePanel {
         };
         let refused = self.followed_model(cx).is_none_or(|m| {
             let m = m.read(cx);
-            m.run_id() != d.run || !m.can_set(d.at.row, d.at.col)
+            m.run_id() != d.run
+                || draft_row(m, d.at.row, d.row_id).is_none_or(|row| !m.can_set(row, d.at.col))
         });
         let blocked =
             refused || self.action_error.is_some() || matches!(d.check, DraftCheck::Blocks(_));
@@ -838,6 +854,15 @@ impl Render for ValuePanel {
             .text_color(cx.theme().sidebar_foreground)
             .child(header)
             .child(self.body(window, cx))
+    }
+}
+
+// Where the draft's row is now: a loaded row stays put, an inserted row is found by its id.
+fn draft_row(m: &TabModel, row: GridRow, row_id: Option<u64>) -> Option<GridRow> {
+    match (row, row_id) {
+        (GridRow::Loaded(_), _) => Some(row),
+        (GridRow::Inserted(_), Some(id)) => m.edits().new_row_index(id).map(GridRow::Inserted),
+        (GridRow::Inserted(_), None) => None,
     }
 }
 

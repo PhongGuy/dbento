@@ -883,3 +883,78 @@ fn applying_to_a_deleted_row_fails_closed(cx: &mut TestAppContext) {
     assert_eq!(staged(cx, &o, 0, 4), None);
     assert!(o.model(cx).read_with(cx, |m, _| m.edits().is_deleted(0)));
 }
+
+/// The browse of `v` with three inserted rows whose note is r0, r1 and r2.
+fn with_three_inserted(
+    cx: &mut TestAppContext,
+) -> (Opened, Entity<dbento_app::tab_model::TabModel>) {
+    let o = browsing_v(cx, "");
+    let m = o.model(cx);
+    for note in ["r0", "r1", "r2"] {
+        let ix = m.update(cx, |m, cx| m.add_row(cx)).unwrap();
+        assert!(
+            m.update(cx, |m, cx| m.stage_text(GridRow::Inserted(ix), 3, note, cx)),
+            "staged {note}"
+        );
+    }
+    cx.run_until_parked();
+    cx.update_window(o.win, |_, w, cx| w.render_frame(cx))
+        .unwrap();
+    (o, m)
+}
+fn inserted_notes(
+    cx: &mut TestAppContext,
+    m: &Entity<dbento_app::tab_model::TabModel>,
+) -> Vec<Option<EditValue>> {
+    m.read_with(cx, |m, _| {
+        (0..m.edits().inserted())
+            .map(|ix| m.edits().new_cell(ix, 3).cloned())
+            .collect()
+    })
+}
+fn text(s: &str) -> Option<EditValue> {
+    Some(EditValue::Text(s.into()))
+}
+
+#[gpui_kit::test]
+fn a_draft_on_an_inserted_row_follows_it_when_an_earlier_row_goes(cx: &mut TestAppContext) {
+    let (o, m) = with_three_inserted(cx);
+    select(cx, &o, 1, 3);
+    assert_eq!(draft_text(cx, &o).as_deref(), Some("r1"));
+    type_draft(cx, &o, "NEW");
+    assert!(
+        m.update(cx, |m, cx| m.delete_at(GridRow::Inserted(0), cx)),
+        "r0 removed"
+    );
+    assert!(
+        panel(cx, &o).update(cx, |p, cx| p.apply(cx)),
+        "applied to its own row"
+    );
+    assert_eq!(
+        inserted_notes(cx, &m),
+        vec![text("NEW"), text("r2")],
+        "the draft's own row took the text"
+    );
+}
+
+#[gpui_kit::test]
+fn a_draft_on_an_inserted_row_undone_away_fails_closed(cx: &mut TestAppContext) {
+    let (o, m) = with_three_inserted(cx);
+    select(cx, &o, 2, 3);
+    assert_eq!(draft_text(cx, &o).as_deref(), Some("r2"));
+    type_draft(cx, &o, "NEW");
+    // Undo the note, then the row; adding a row again puts a new row at the same index.
+    assert!(m.update(cx, |m, cx| m.undo(cx)), "undone");
+    assert!(m.update(cx, |m, cx| m.undo(cx)), "undone");
+    let ix = m.update(cx, |m, cx| m.add_row(cx)).unwrap();
+    assert_eq!(ix, 2);
+    assert!(
+        !panel(cx, &o).update(cx, |p, cx| p.apply(cx)),
+        "the draft's row is gone"
+    );
+    assert_eq!(
+        label_of(cx, o.win, "value-panel-error").as_deref(),
+        Some("This cell can no longer be edited")
+    );
+    assert_eq!(inserted_notes(cx, &m), vec![text("r0"), text("r1"), None]);
+}
