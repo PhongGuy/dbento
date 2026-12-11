@@ -4,7 +4,10 @@ use std::hash::{BuildHasher, RandomState};
 use std::time::Duration;
 
 use crate::support::{Cell, my_fixtures, run};
-use dbento_core::{ConnectError, ExecuteError, Limits, Secret, SessionOptions, Workspace, connect};
+use dbento_core::{
+    ConnectError, ConnectionConfig, ExecuteError, Limits, Secret, SessionOptions, Workspace,
+    connect, read_ca,
+};
 use dbento_testkit::{CERT_USER, ClientCert, MyDb, MyFlavor, my_tls};
 use pkcs8::der::pem::LineEnding;
 use pkcs8::pkcs5::pbes2;
@@ -72,6 +75,13 @@ fn workspace(db: &MyDb, cert: &ClientCert, locked_key: &str) -> (tempfile::TempD
     (dir, ws)
 }
 
+/// Options carrying `conn`'s `tls_ca` bytes, read the way a shell reads them before connecting.
+fn with_ca(conn: &ConnectionConfig) -> SessionOptions {
+    let mut opts = SessionOptions::default();
+    opts.ca = read_ca(conn).unwrap();
+    opts
+}
+
 fn names_both_ways_out(r: Result<dbento_core::Session, ConnectError>) -> bool {
     matches!(r, Err(ConnectError::Tls { ref message, .. })
         if message.contains("tls_ca") && message.contains("tls = \"off\""))
@@ -83,7 +93,7 @@ async fn tls_on(flavor: MyFlavor) {
     let (_dir, ws) = workspace(&db, &cert, &encrypted_key(&cert, &passphrase));
     let root = || Some(Secret::new(db.password()));
     let conn = |name: &str| ws.declared(name).unwrap();
-    let mut s = connect(&ws, conn("root"), root(), SessionOptions::default())
+    let mut s = connect(&ws, conn("root"), root(), with_ca(conn("root")))
         .await
         .unwrap();
     let cipher = run(
@@ -114,9 +124,9 @@ async fn tls_on(flavor: MyFlavor) {
         matches!(r.last(), Some(Err(ExecuteError::Cancelled))),
         "{flavor:?}"
     );
-    let mut locked = SessionOptions::default();
+    let mut locked = with_ca(conn("locked"));
     locked.key_passphrase = Some(Secret::new(&passphrase));
-    for (name, opts) in [("plain", SessionOptions::default()), ("locked", locked)] {
+    for (name, opts) in [("plain", with_ca(conn("plain"))), ("locked", locked)] {
         let mut s = connect(&ws, conn(name), None, opts)
             .await
             .unwrap_or_else(|e| panic!("{flavor:?} {name}: {e}"));
@@ -129,7 +139,7 @@ async fn tls_on(flavor: MyFlavor) {
             "{flavor:?} {name}"
         );
     }
-    match connect(&ws, conn("nocert"), None, SessionOptions::default()).await {
+    match connect(&ws, conn("nocert"), None, with_ca(conn("nocert"))).await {
         Err(ConnectError::Open { message }) => assert!(message.contains("1045"), "{message}"),
         other => panic!("{flavor:?}: {:?}", other.err()),
     }
@@ -167,14 +177,8 @@ async fn a_tls_ca_without_certificates_is_refused_before_connecting() {
                 user = \"u\"\nsecret = \"none\"\ntls = \"verify\"\ntls_ca = \"empty.pem\"\n";
     std::fs::write(dir.path().join("dbento.toml"), toml).unwrap();
     let ws = Workspace::open(dir.path()).unwrap();
-    match connect(
-        &ws,
-        ws.declared("c").unwrap(),
-        None,
-        SessionOptions::default(),
-    )
-    .await
-    {
+    let conn = ws.declared("c").unwrap();
+    match connect(&ws, conn, None, with_ca(conn)).await {
         Err(ConnectError::Tls { message, .. }) => {
             assert!(
                 message.contains("no certificates") && message.contains("empty.pem"),
@@ -200,12 +204,7 @@ async fn a_certificate_for_another_host_name_names_tls_ca_and_tls_off() {
     );
     std::fs::write(dir.path().join("dbento.toml"), toml).unwrap();
     let ws = Workspace::open(dir.path()).unwrap();
-    let r = connect(
-        &ws,
-        ws.declared("c").unwrap(),
-        Some(Secret::new(db.password())),
-        SessionOptions::default(),
-    )
-    .await;
+    let conn = ws.declared("c").unwrap();
+    let r = connect(&ws, conn, Some(Secret::new(db.password())), with_ca(conn)).await;
     assert!(names_both_ways_out(r));
 }

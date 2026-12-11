@@ -38,27 +38,27 @@ fn each_engine_pins_its_target_with_defaults_filled() {
     let cases: Vec<(String, &str)> = vec![
         (
             pg("db.example"),
-            r#"{"v":1,"engine":"postgres","user":"ada","host":"db.example","port":5432}"#,
+            r#"{"v":2,"engine":"postgres","user":"ada","host":"db.example","port":5432,"tls":"verify","tls_ca":null}"#,
         ),
         (
             server("mysql"),
-            r#"{"v":1,"engine":"mysql","user":"ada","host":"db.example","port":3306}"#,
+            r#"{"v":2,"engine":"mysql","user":"ada","host":"db.example","port":3306,"tls":"verify","tls_ca":null}"#,
         ),
         (
             server("mariadb"),
-            r#"{"v":1,"engine":"mysql","user":"ada","host":"db.example","port":3306}"#,
+            r#"{"v":2,"engine":"mysql","user":"ada","host":"db.example","port":3306,"tls":"verify","tls_ca":null}"#,
         ),
         (
             server("mssql"),
-            r#"{"v":1,"engine":"mssql","user":"ada","host":"db.example","port":1433}"#,
+            r#"{"v":2,"engine":"mssql","user":"ada","host":"db.example","port":1433,"tls":"verify","tls_ca":null}"#,
         ),
         (
             server("redis"),
-            r#"{"v":1,"engine":"redis","user":"ada","host":"db.example","port":6379}"#,
+            r#"{"v":2,"engine":"redis","user":"ada","host":"db.example","port":6379,"tls":"verify","tls_ca":null}"#,
         ),
         (
             SR.to_owned(),
-            r#"{"v":1,"engine":"surrealdb","user":"ada","host":"db.example","port":8000}"#,
+            r#"{"v":2,"engine":"surrealdb","user":"ada","host":"db.example","port":8000,"tls":"verify","tls_ca":null}"#,
         ),
         (
             MG.to_owned(),
@@ -116,6 +116,8 @@ fn host_spellings_that_reach_the_same_socket_share_a_pin() {
         &["::1", "[::1]", "0:0:0:0:0:0:0:1"],
         &["127.0.0.1", "127.0.0.1."],
     ];
+    // TLS is written out: the default mode follows a loopback test that sees `[::1]` as remote.
+    let pg = |host: &str| format!("{}tls = \"verify\"\n", pg(host));
     for group in groups {
         let first = pin(&pg(group[0]));
         for host in &group[1..] {
@@ -242,11 +244,11 @@ fn surrealdb_pins_what_its_level_signs_in_to() {
     let db = |s: String| s.replace("database = \"d\"", "database = \"e\"");
     assert_eq!(
         pin(&at("namespace")),
-        r#"{"v":1,"engine":"surrealdb","user":"ada","host":"db.example","port":8000,"namespace":"n"}"#
+        r#"{"v":2,"engine":"surrealdb","user":"ada","host":"db.example","port":8000,"namespace":"n","tls":"verify","tls_ca":null}"#
     );
     assert_eq!(
         pin(&at("database")),
-        r#"{"v":1,"engine":"surrealdb","user":"ada","host":"db.example","port":8000,"namespace":"n","database":"d"}"#
+        r#"{"v":2,"engine":"surrealdb","user":"ada","host":"db.example","port":8000,"namespace":"n","database":"d","tls":"verify","tls_ca":null}"#
     );
     assert_eq!(
         pin(&at("root")),
@@ -277,7 +279,7 @@ fn the_ssh_hop_is_part_of_the_pin() {
     let hop = via("host = \"bastion\"\nport = 2222\n");
     assert_eq!(
         hop,
-        r#"{"v":1,"engine":"postgres","user":"ada","host":"db.internal","port":5432,"via":{"host":"bastion","port":2222}}"#
+        r#"{"v":2,"engine":"postgres","user":"ada","host":"db.internal","port":5432,"tls":"verify","tls_ca":null,"via":{"host":"bastion","port":2222}}"#
     );
     assert!(via("host = \"bastion\"\n").ends_with(r#""via":{"host":"bastion","port":null}}"#));
     assert_ne!(pin(&base), via("host = \"bastion\"\n"), "adding the hop");
@@ -316,4 +318,144 @@ fn a_derived_child_shares_its_parents_pin() {
     ));
     let parent = w.declared("c").unwrap().secret_pin();
     assert_eq!(w.connection("c/app").unwrap().secret_pin(), parent);
+}
+
+#[test]
+fn server_engines_pin_v2_with_their_effective_tls() {
+    let off_ca = format!(
+        "{}tls = \"off\"\ntls_ca = \"certs/ca.pem\"\n",
+        pg("db.example")
+    );
+    let cases: Vec<(String, &str)> = vec![
+        (
+            pg("db.example"),
+            r#"{"v":2,"engine":"postgres","user":"ada","host":"db.example","port":5432,"tls":"verify","tls_ca":null}"#,
+        ),
+        (
+            server("mysql"),
+            r#"{"v":2,"engine":"mysql","user":"ada","host":"db.example","port":3306,"tls":"verify","tls_ca":null}"#,
+        ),
+        (
+            server("mssql"),
+            r#"{"v":2,"engine":"mssql","user":"ada","host":"db.example","port":1433,"tls":"verify","tls_ca":null}"#,
+        ),
+        (
+            server("redis"),
+            r#"{"v":2,"engine":"redis","user":"ada","host":"db.example","port":6379,"tls":"verify","tls_ca":null}"#,
+        ),
+        (
+            SR.to_owned(),
+            r#"{"v":2,"engine":"surrealdb","user":"ada","host":"db.example","port":8000,"tls":"verify","tls_ca":null}"#,
+        ),
+        (
+            off_ca,
+            r#"{"v":2,"engine":"postgres","user":"ada","host":"db.example","port":5432,"tls":"off","tls_ca":"/w/certs/ca.pem"}"#,
+        ),
+    ];
+    for (body, want) in cases {
+        assert_eq!(pin(&body), want, "{body}");
+    }
+}
+
+#[test]
+fn libsql_pins_v2_with_its_tls_ca() {
+    let lib = "engine = \"libsql\"\nurl = \"libsql://app-acme.turso.io\"\n";
+    assert_eq!(
+        pin(lib),
+        r#"{"v":2,"engine":"libsql","url":"https://app-acme.turso.io:443","tls_ca":null}"#
+    );
+    assert_eq!(
+        pin(&format!("{lib}tls_ca = \"ca.pem\"\n")),
+        r#"{"v":2,"engine":"libsql","url":"https://app-acme.turso.io:443","tls_ca":"/w/ca.pem"}"#
+    );
+}
+
+#[test]
+fn verify_and_off_differ_and_a_written_verify_is_the_remote_default() {
+    for engine in ["mysql", "mssql", "redis"] {
+        let base = server(engine);
+        assert_ne!(
+            pin(&base),
+            pin(&format!("{base}tls = \"off\"\n")),
+            "{engine}"
+        );
+        assert_eq!(
+            pin(&base),
+            pin(&format!("{base}tls = \"verify\"\n")),
+            "{engine}"
+        );
+    }
+    let p = pg("db.example");
+    assert_ne!(pin(&p), pin(&format!("{p}tls = \"off\"\n")));
+    assert_eq!(pin(&p), pin(&format!("{p}tls = \"verify\"\n")));
+    assert_ne!(
+        pin(&p),
+        pin(&format!("{p}tls_ca = \"a.pem\"\n")),
+        "an added CA"
+    );
+    assert_ne!(
+        pin(&format!("{p}tls_ca = \"a.pem\"\n")),
+        pin(&format!("{p}tls_ca = \"b.pem\"\n")),
+        "another CA path"
+    );
+}
+
+#[test]
+fn engines_without_tls_keep_their_v1_text() {
+    assert_eq!(
+        pin(MG),
+        r#"{"v":1,"engine":"mongodb","uri":"mongodb://app@db.example:27017/shop?authSource=admin"}"#
+    );
+    assert!(
+        pin("engine = \"sqlite\"\npath = \"a.db\"\n").starts_with(r#"{"v":1,"engine":"sqlite""#)
+    );
+    assert!(
+        conn(MG).secret_pin_v1().is_none(),
+        "nothing moved, nothing to migrate"
+    );
+}
+
+#[test]
+fn the_v1_pin_is_the_pre_tls_text() {
+    let c = conn(&format!("{}tls = \"off\"\n", pg("db.example")));
+    assert_eq!(
+        c.secret_pin_v1().unwrap().as_str(),
+        r#"{"v":1,"engine":"postgres","user":"ada","host":"db.example","port":5432}"#
+    );
+    let other = c
+        .secret_pin_with_tls(dbento_workspace::TlsMode::Verify)
+        .unwrap();
+    assert_eq!(
+        other.as_str(),
+        pin(&pg("db.example")),
+        "the verify pin of an off connection"
+    );
+}
+
+#[test]
+fn a_hostile_tls_ca_path_is_pinned_without_being_read() {
+    let started = std::time::Instant::now();
+    let p = pin(&format!("{}tls_ca = \"/dev/zero\"\n", pg("db.example")));
+    assert!(
+        p.ends_with(r#""tls":"verify","tls_ca":"/dev/zero"}"#),
+        "{p}"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+}
+
+#[test]
+fn only_unweakened_connections_migrate_from_v1() {
+    let proxy = "[connections.c.proxy]\ntype = \"http\"\nhost = \"proxy.corp\"\nport = 3128\n";
+    for (body, migrates) in [
+        (pg("db.example"), true),
+        (format!("{}tls = \"verify\"\n", pg("db.example")), true),
+        (pg("localhost"), true),
+        (format!("{}tls = \"off\"\n", pg("127.0.0.1")), true),
+        (format!("{}tls = \"off\"\n", pg("db.example")), false),
+        (format!("{}tls_ca = \"ca.pem\"\n", pg("db.example")), false),
+        (format!("{}tls_ca = \"ca.pem\"\n", pg("localhost")), false),
+        (format!("{}{proxy}", pg("localhost")), false),
+    ] {
+        assert_eq!(conn(&body).pin_migrates_from_v1(), migrates, "{body}");
+    }
 }

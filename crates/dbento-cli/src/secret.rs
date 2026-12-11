@@ -5,9 +5,9 @@ use std::sync::OnceLock;
 
 use anyhow::{Context, bail};
 use dbento_core::{
-    Adopted, ConnectError, ConnectionConfig, Engine, EnvTarget, EnvTargets, EnvUse, FileEnvTargets,
-    HintAudience, KeychainStore, Secret, SecretError, SecretKey, SecretSource, SecretStore,
-    SshHome, StatePaths, TimedStore, Workspace, ai_password_env_var, database_env_var,
+    Adopted, CaPem, ConnectError, ConnectionConfig, Engine, EnvTarget, EnvTargets, EnvUse,
+    FileEnvTargets, HintAudience, KeychainStore, Secret, SecretError, SecretKey, SecretSource,
+    SecretStore, SshHome, StatePaths, TimedStore, Workspace, ai_password_env_var, database_env_var,
     env_target_fix, is_env_secret_name, jump_password_env_var, pin_env_target, pinned_env_uses,
     proxy_password_env_var, resolve_ssh, ssh_password_env_var,
 };
@@ -308,8 +308,9 @@ pub(crate) fn ai_storable_connection<'w>(
 }
 
 /// The AI password key of connection `name`, from the connection `ai_connection` admitted.
+/// Bound to the CA its `tls_ca` holds now, so the entry is the one a connect releases.
 fn ai_password_target(ws: &Workspace, conn: &ConnectionConfig) -> anyhow::Result<SecretKey> {
-    ws.ai_password_target(conn.name())
+    dbento_core::bound_ai_password_target(ws, conn.name())?
         .context("no such connection in dbento.toml; see `dbento connections`")
 }
 
@@ -561,10 +562,11 @@ fn ssh_key_passphrase_target(ws: &Workspace, name: &str) -> anyhow::Result<Secre
         .context("no such connection in dbento.toml; see `dbento connections`")
 }
 
-/// The password key of keychain connection `name`, from the declared-only target.
+/// The password key of keychain connection `name`, from the declared-only target, bound to the
+/// CA its `tls_ca` holds now.
 fn secret_target(ws: &Workspace, name: &str) -> anyhow::Result<SecretKey> {
     keychain_connection(ws, name)?;
-    ws.secret_target(name)
+    dbento_core::bound_secret_target(ws, name)?
         .context("no such connection in dbento.toml; see `dbento connections`")
 }
 
@@ -638,9 +640,11 @@ pub(crate) fn delete(ws: &Workspace, name: &str, store: &dyn SecretStore) -> any
 
 /// What `secret pin` shows, whether a person must still answer, and what it will pin: the
 /// legacy keychain password (`keychain`) and each set environment variable's current target.
+/// `ca` is the one read of `tls_ca` the target shows, and the bytes `pin` binds.
 #[derive(Debug)]
 pub(crate) struct PinPlan {
     pub(crate) target: String,
+    pub(crate) ca: Option<CaPem>,
     pub(crate) ask: bool,
     pub(crate) keychain: bool,
     pub(crate) env: Vec<EnvUse>,
@@ -680,14 +684,15 @@ pub(crate) fn plan_pin(
     let conn = ws.declared(name).ok_or_else(|| {
         anyhow::anyhow!("no such connection in dbento.toml; see `dbento connections`")
     })?;
-    let target = pin_target(conn);
+    // An unreadable tls_ca leaves nothing pinnable: the keychain key cannot be bound and the
+    // database and AI variables have no target, so say so instead of "nothing to pin".
+    let ca = dbento_core::read_ca(conn)?;
+    // The person approves the TLS mode and CA fingerprint the password will be bound to.
+    let target = EnvTarget::database(conn, ca.as_ref())?
+        .readable()
+        .to_owned();
     let keychain_source = keychain_connection(ws, name).is_ok();
-    let keychain = keychain_source
-        && match store.get(&SecretKey::legacy_password(ws.dir(), name)) {
-            Ok(found) => found.is_some(),
-            Err(SecretError::Unavailable { .. }) => false,
-            Err(e) => return Err(e.into()),
-        };
+    let keychain = keychain_source && adoptable(ws, conn, store, ca.as_ref())?;
     // Resolving the tunnel may run `ssh -G`, so it waits until its password or some jump host
     // password is known to be set. A failed resolution keeps its reason for the refusal below.
     let ssh_variable = conn
@@ -738,6 +743,7 @@ pub(crate) fn plan_pin(
     }
     Ok(PinPlan {
         target,
+        ca,
         ask: !yes,
         keychain,
         env: uses,
@@ -757,9 +763,12 @@ fn nothing_to_pin(
     jumps_unpinnable: Option<String>,
 ) -> String {
     let proxy = EnvTarget::proxy(conn).map(|_| proxy_password_env_var(conn.secret_owner()));
-    let ai = EnvTarget::ai(conn)
-        .filter(|_| !matches!(conn.secret_source(), SecretSource::None))
-        .map(|_| ai_password_env_var(conn.secret_owner()));
+    // An AI login variable exists wherever the AI login has a pin and a user; naming it needs
+    // no CA read.
+    let ai = (conn.ai_secret_pin().is_some()
+        && conn.ai().and_then(|ai| ai.user()).is_some()
+        && !matches!(conn.secret_source(), SecretSource::None))
+    .then(|| ai_password_env_var(conn.secret_owner()));
     let (ssh_unset, ssh_set) = match unpinnable {
         Some(reason) => (None, ssh_variable.map(|v| (v, reason))),
         None => (ssh_variable, None),
@@ -818,23 +827,35 @@ pub(crate) fn pin_env(plan: &PinPlan, targets: &dyn EnvTargets) -> anyhow::Resul
         .collect()
 }
 
-/// Moves the legacy password of `name` to the key of its current target.
-pub(crate) fn pin(ws: &Workspace, name: &str, store: &dyn SecretStore) -> anyhow::Result<Adopted> {
-    keychain_connection(ws, name)?;
-    Ok(dbento_core::adopt_legacy_password(store, ws, name)?)
-}
-
-/// `<engine> <target>`, plus ` via <ssh host>[:<port>]` with the port only when written.
-fn pin_target(conn: &ConnectionConfig) -> String {
-    let mut target = format!("{} {}", conn.engine_label(), conn.display_target());
-    if let Some(ssh) = conn.ssh() {
-        target.push_str(" via ");
-        target.push_str(ssh.host());
-        if let Some(port) = ssh.port() {
-            target.push_str(&format!(":{port}"));
+/// Whether any entry `secret pin` may adopt (legacy, v1 or other TLS mode) holds a password; an
+/// Unavailable keychain counts as none.
+fn adoptable(
+    ws: &Workspace,
+    conn: &ConnectionConfig,
+    store: &dyn SecretStore,
+    ca: Option<&CaPem>,
+) -> anyhow::Result<bool> {
+    for key in dbento_core::adoption_sources(ws, conn, ca)? {
+        match store.get(&key) {
+            Ok(Some(_)) => return Ok(true),
+            Ok(None) => {}
+            Err(SecretError::Unavailable { .. }) => return Ok(false),
+            Err(e) => return Err(e.into()),
         }
     }
-    target
+    Ok(false)
+}
+
+/// Moves the legacy, v1 or other-TLS-mode password of `name` to the key of its current target,
+/// bound to `ca`, the plan's read of `tls_ca` that the person confirmed.
+pub(crate) fn pin(
+    ws: &Workspace,
+    name: &str,
+    store: &dyn SecretStore,
+    ca: Option<&CaPem>,
+) -> anyhow::Result<Adopted> {
+    keychain_connection(ws, name)?;
+    Ok(dbento_core::adopt_legacy_password(store, ws, name, ca)?)
 }
 
 #[cfg(test)]
@@ -1190,7 +1211,7 @@ mod tests {
         store.set(&legacy(&ws, "kc"), &Secret::new("x")).unwrap();
         let asked = plan_pin(&ws, "kc", &store, &|_| None, None, false, false, true).unwrap();
         assert!(asked.ask, "a terminal is asked");
-        assert_eq!(asked.target, "postgres u@h:5432/d");
+        assert_eq!(asked.target, "postgres u@h:5432/d [tls verify]");
         assert!(
             !plan_pin(&ws, "kc", &store, &|_| None, None, false, true, false)
                 .unwrap()
@@ -1204,7 +1225,7 @@ mod tests {
         let (_d, ws) = ws();
         let store = MemoryStore::new();
         store.set(&legacy(&ws, "kc"), &Secret::new("x")).unwrap();
-        assert_eq!(pin(&ws, "kc", &store).unwrap(), Adopted::Moved);
+        assert_eq!(pin(&ws, "kc", &store, None).unwrap(), Adopted::Moved);
         assert_eq!(
             store.get(&pinned(&ws, "kc")).unwrap().unwrap().expose(),
             "x"
@@ -1251,7 +1272,10 @@ mod tests {
         let store = MemoryStore::new();
         store.set(&legacy(&ws, "tun"), &Secret::new("x")).unwrap();
         let plan = plan_pin(&ws, "tun", &store, &|_| None, None, false, true, false).unwrap();
-        assert_eq!(plan.target, "postgres u@db:5432/d via bastion:2222");
+        assert_eq!(
+            plan.target,
+            "postgres u@db:5432/d via bastion:2222 [tls verify]"
+        );
     }
 
     #[test]
@@ -1445,7 +1469,7 @@ mod tests {
             .to_string();
         assert_eq!(
             e,
-            "no terminal to confirm that the saved password of \"kc\" may be sent to postgres u@h:5432/d and DBENTO_SECRET_KC may be sent to postgres u@h:5432/d; check the target, then pass --yes"
+            "no terminal to confirm that the saved password of \"kc\" may be sent to postgres u@h:5432/d [tls verify] and DBENTO_SECRET_KC may be sent to postgres u@h:5432/d [tls verify]; check the target, then pass --yes"
         );
         assert!(
             store.get(&pinned(&ws, "kc")).unwrap().is_none(),
@@ -1971,5 +1995,141 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("SQL Server"), "{err}");
+    }
+
+    #[test]
+    fn set_with_tls_ca_writes_the_entry_release_finds() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("dbento.toml"),
+            TOML.replace(
+                "user = \"u\"\n[connections.none]",
+                "user = \"u\"\ntls_ca = \"ca.pem\"\n[connections.none]",
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("ca.pem"), "A").unwrap();
+        let ws = Workspace::open(dir.path()).unwrap();
+        let store = MemoryStore::new();
+        set(&ws, "kc", &store, &Secret::new("x")).unwrap();
+        let got = dbento_core::release_secret(
+            &ws,
+            ws.declared("kc").unwrap(),
+            &store,
+            &|_| None,
+            &dbento_core::MemoryEnvTargets::new(),
+        )
+        .unwrap();
+        assert_eq!(got.secret.unwrap().expose(), "x");
+        delete(&ws, "kc", &store).unwrap();
+    }
+
+    #[test]
+    fn pin_plans_and_moves_a_v1_entry() {
+        let (_d, ws) = ws();
+        let store = MemoryStore::new();
+        let v1 = SecretKey::password_v1_for(&ws, ws.declared("kc").unwrap()).unwrap();
+        store.set(&v1, &Secret::new("x")).unwrap();
+        assert!(
+            plan_pin(&ws, "kc", &store, &|_| None, None, false, true, false)
+                .unwrap()
+                .keychain,
+            "a v1 entry is keychain work"
+        );
+        assert_eq!(pin(&ws, "kc", &store, None).unwrap(), Adopted::Moved);
+        assert!(store.get(&v1).unwrap().is_none(), "the v1 entry moved");
+    }
+
+    #[test]
+    fn pin_binds_an_other_mode_entry_to_the_ca() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("dbento.toml"),
+            TOML.replace(
+                "user = \"u\"\n[connections.none]",
+                "user = \"u\"\ntls = \"off\"\ntls_ca = \"ca.pem\"\n[connections.none]",
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("ca.pem"), "A").unwrap();
+        let ws = Workspace::open(dir.path()).unwrap();
+        let conn = ws.declared("kc").unwrap();
+        let ca = dbento_core::read_ca(conn).unwrap();
+        let verify =
+            SecretKey::password_with_tls_for(&ws, conn, dbento_core::TlsMode::Verify).unwrap();
+        let verify = dbento_core::bind_ca(&verify, ca.as_ref()).unwrap();
+        let store = MemoryStore::new();
+        store.set(&verify, &Secret::new("x")).unwrap();
+        assert!(
+            plan_pin(&ws, "kc", &store, &|_| None, None, false, true, false)
+                .unwrap()
+                .keychain,
+            "an other-mode entry is keychain work"
+        );
+        assert_eq!(pin(&ws, "kc", &store, ca.as_ref()).unwrap(), Adopted::Moved);
+        let now = dbento_core::bound_secret_target(&ws, "kc")
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.get(&now).unwrap().unwrap().expose(), "x");
+    }
+
+    #[test]
+    fn pin_says_when_the_tls_ca_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("dbento.toml"),
+            TOML.replace(
+                "user = \"u\"\n[connections.none]",
+                "user = \"u\"\ntls_ca = \"ca.pem\"\n[connections.none]",
+            ),
+        )
+        .unwrap();
+        let ws = Workspace::open(dir.path()).unwrap();
+        let set = |v: &str| (v == "DBENTO_SECRET_KC").then(|| "x".to_owned());
+        let e = plan_pin(
+            &ws,
+            "kc",
+            &MemoryStore::new(),
+            &set,
+            None,
+            false,
+            true,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("tls_ca"), "{e}");
+        assert!(e.contains("ca.pem"), "the CLI names the file: {e}");
+    }
+
+    #[test]
+    fn the_pin_target_shows_the_tls_mode_and_the_ca_it_binds() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("dbento.toml"),
+            TOML.replace(
+                "user = \"u\"\n[connections.none]",
+                "user = \"u\"\ntls = \"off\"\ntls_ca = \"ca.pem\"\n[connections.none]",
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("ca.pem"), "A").unwrap();
+        let ws = Workspace::open(dir.path()).unwrap();
+        let store = MemoryStore::new();
+        store.set(&legacy(&ws, "kc"), &Secret::new("x")).unwrap();
+        let plan = plan_pin(&ws, "kc", &store, &|_| None, None, false, true, false).unwrap();
+        let ca = plan.ca.clone().unwrap();
+        assert_eq!(
+            plan.target,
+            format!("postgres u@h:5432/d [tls off, ca {}]", ca.fingerprint())
+        );
+        // The bytes shown are the bytes bound, even if the file changes after the prompt.
+        std::fs::write(dir.path().join("ca.pem"), "B").unwrap();
+        assert_eq!(
+            pin(&ws, "kc", &store, plan.ca.as_ref()).unwrap(),
+            Adopted::Moved
+        );
+        let shown = dbento_core::bind_ca(&ws.secret_target("kc").unwrap(), Some(&ca)).unwrap();
+        assert_eq!(store.get(&shown).unwrap().unwrap().expose(), "x");
     }
 }

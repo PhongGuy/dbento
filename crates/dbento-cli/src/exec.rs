@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use dbento_core::{
     CancelHandle, Classification, ColumnInfo, ConnectError, ConnectionConfig, Engine, ExecuteError,
     Limits, Outcome, ReadOnlyEnforcement, ResultBatch, Session, SessionOptions, Workspace, connect,
-    proxy_password_env_var, proxy_secret_for, read_only_residual, resolve_key_passphrase,
-    resolve_secret, result_ranges, ssh_secrets_for, write_question,
+    proxy_password_env_var, proxy_secret_for, read_only_residual, release_secret,
+    resolve_key_passphrase, result_ranges, ssh_secrets_for, write_question,
 };
 
 use crate::Exit;
@@ -156,8 +156,10 @@ pub(crate) async fn open(
 ) -> anyhow::Result<Session> {
     let store = crate::secret::store();
     let targets = crate::secret::env_targets();
-    let secret = resolve_secret(ws, conn, &store, &|v| std::env::var(v).ok(), &targets)
+    let released = release_secret(ws, conn, &store, &|v| std::env::var(v).ok(), &targets)
         .map_err(crate::secret::explain)?;
+    let secret = released.secret;
+    options.ca = released.ca;
     options.key_passphrase = resolve_key_passphrase(ws, conn, &store, &|v| std::env::var(v).ok())?;
     options.ssh_env = crate::ssh::ssh_env();
     options.ssh_prompter = crate::ssh_prompt::terminal_prompter();

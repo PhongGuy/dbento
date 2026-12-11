@@ -55,7 +55,7 @@ async fn a_postgres_child_opens_its_own_database_with_the_parents_keychain_secre
         store.set(&key, &Secret::new(db.password())).unwrap();
         let child = ws.connection(&format!("pg/{other}")).unwrap();
         let secret =
-            resolve_secret(&ws, &child, &store, &no_env, &MemoryEnvTargets::new()).unwrap();
+            resolve_secret(&ws, &child, None, &store, &no_env, &MemoryEnvTargets::new()).unwrap();
         assert!(
             secret.is_some(),
             "the parent's keychain entry serves the child"

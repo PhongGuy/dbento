@@ -161,3 +161,43 @@ fn apply_stores_the_typed_password_under_the_new_pin_then_drops() {
         "the legacy entry is gone"
     );
 }
+
+/// A workspace in `dir` from `body`, parsed from text; `ca.pem` in `dir` is real.
+fn in_dir(dir: &std::path::Path, body: &str) -> Workspace {
+    Workspace::from_text(
+        dir.to_path_buf(),
+        &dir.join("dbento.toml"),
+        &format!("dbento = 1\n{body}"),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_tls_ca_rename_moves_the_bound_password_and_a_typed_one_is_stored_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("ca.pem"), "A").unwrap();
+    let with_ca = |n: &str| format!("{}tls_ca = \"ca.pem\"\n", pg(n, "h"));
+    let (base, now) = (
+        in_dir(dir.path(), &with_ca("a")),
+        in_dir(dir.path(), &with_ca("b")),
+    );
+    let store = MemoryStore::new();
+    let from = dbento_core::bound_secret_target(&base, "a")
+        .unwrap()
+        .unwrap();
+    store.set(&from, &Secret::new("pw")).unwrap();
+    apply_password_follow(&store, &password_follow(&base, "a", &now, "b", false), None).unwrap();
+    let to = dbento_core::bound_secret_target(&now, "b")
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.get(&to).unwrap().unwrap().expose(), "pw");
+    assert!(store.get(&from).unwrap().is_none());
+    let typed = Secret::new("typed");
+    apply_password_follow(
+        &store,
+        &password_follow(&now, "b", &now, "b", true),
+        Some(&typed),
+    )
+    .unwrap();
+    assert_eq!(store.get(&to).unwrap().unwrap().expose(), "typed");
+}

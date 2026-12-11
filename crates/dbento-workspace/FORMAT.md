@@ -456,6 +456,11 @@ No secret is ever written in `dbento.toml`.
   sent to. A connection that later points the same variable at another target is refused before
   connecting until `dbento secret pin <connection>` confirms the new target. Key passphrase variables, `DBENTO_SSH_JUMP_KEY_PASSPHRASE_<HOP>`
   included, are not pinned.
+- A saved password, from the keychain or the environment, is also tied to the connection's
+  effective `tls` mode and, with a `tls_ca`, to that path and the file's contents, so a changed
+  CA file asks for the password again. A password saved by an older Dbento carries over on its
+  own, except for a remote connection with `tls = "off"` or any connection with a `tls_ca`: those
+  wait for `dbento secret pin <connection>` or the app's confirm.
 - A MongoDB `uri` is refused with `secret` (key `uri`) when any `:` appears anywhere before its
   last `@`, since a password may hold `/` and `?`. This also refuses an `@` written after a
   `host:port`, as in `mongodb://h:27017/db?appName=a@b`: write that `@` as `%40`. The uri is

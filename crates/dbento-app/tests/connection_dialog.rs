@@ -819,6 +819,41 @@ fn a_squeezed_dialog_shows_the_engine_cards_two_to_a_row(cx: &mut TestAppContext
     .unwrap();
 }
 
+#[gpui_kit::test]
+fn a_cleared_inline_error_keeps_its_line_until_the_next_save(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    click_id(cx, o.win, "connection-new");
+    form(cx, &o);
+    let host_at = |cx: &mut TestAppContext| {
+        cx.update_window(o.win, |_, w, cx| {
+            w.render_frame(cx);
+            w.find("conn-host").bounds()
+        })
+        .unwrap()
+    };
+    click_id(cx, o.win, "conn-save");
+    assert!(present(cx, o.win, "conn-error"), "an empty Name is refused");
+    let before = host_at(cx);
+    // Typed, not set: only a keystroke's change event clears the error.
+    let name = form(cx, &o).read_with(cx, |f, _| f.input(Field::Name).clone());
+    cx.update_window(o.win, |_, w, cx| {
+        name.update(cx, |s, cx| s.focus(w, cx));
+        w.input("x", cx);
+    })
+    .unwrap();
+    assert!(!present(cx, o.win, "conn-error"), "typing clears the error");
+    assert_eq!(host_at(cx), before, "Host stays under the pointer");
+    // The next Save, a footer click, may close the room; this one fails on another field.
+    click_id(cx, o.win, "conn-save");
+    let msg = label_of(cx, o.win, "conn-error").unwrap();
+    assert!(!msg.is_empty(), "the next refusal shows");
+    assert_ne!(
+        host_at(cx).origin.y,
+        before.origin.y,
+        "the blank line under Name is gone once a new error lands elsewhere"
+    );
+}
+
 fn escape(cx: &mut TestAppContext, o: &support::Opened) {
     cx.update_window(o.win, |_, w, cx| w.press("escape", cx))
         .unwrap();
