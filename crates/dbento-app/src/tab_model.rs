@@ -258,7 +258,7 @@ pub enum SwitchBlocked {
     Unknown,
     /// The tab browses a table, whose staged edits belong to its connection.
     Browse,
-    /// A statement runs; its results belong to the connection it runs on.
+    /// A statement or an export runs; its results belong to the connection it runs on.
     Running,
 }
 
@@ -301,8 +301,9 @@ pub fn fence_text(f: Fence) -> &'static str {
     }
 }
 
-/// What a connection pick says when the tab's statement still runs.
-pub const SWITCH_WHILE_RUNNING: &str = "Cancel the running statement before switching connection.";
+/// What a connection pick says when the tab's statement or export still runs.
+pub const SWITCH_WHILE_RUNNING: &str =
+    "Cancel the running statement or export before switching connection.";
 
 /// Why a stream parked at its row cap was closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1047,7 +1048,7 @@ impl TabModel {
 
     /// Retires the runner as `reconnect` does, drops the old connection's results, error and
     /// notice (the SQL stays), points the spec at `name` in `workspace`, the current
-    /// dbento.toml, and connects a new runner. Refused while a statement runs.
+    /// dbento.toml, and connects a new runner. Refused while a statement or an export runs.
     pub fn switch_connection(
         &mut self,
         name: &str,
@@ -1066,7 +1067,7 @@ impl TabModel {
         if self.browses() {
             return Err(SwitchBlocked::Browse);
         }
-        if self.running() {
+        if self.running() || self.export.is_some() {
             return Err(SwitchBlocked::Running);
         }
         let closing = self.retire_runner(cx);
@@ -1093,8 +1094,8 @@ impl TabModel {
         Ok(closing)
     }
 
-    /// Some when result `stmt` came from the tab's SQL in this connection epoch on the open
-    /// session, `whole_result_export` offers it, and no export is running.
+    /// Some when result `stmt` came from the tab's SQL in this connection epoch on the open,
+    /// unfenced session, `whole_result_export` offers it, and no export is running.
     pub fn whole_export(&self, stmt: usize) -> Option<WholeExport> {
         let r = self.results.get(stmt)?;
         let columns = r.store.columns();
@@ -1109,7 +1110,8 @@ impl TabModel {
             && self.append.is_none();
         let same_session =
             r.epoch == self.epoch && self.connected && r.session_gen == self.session_gen;
-        if !plain || !same_session || self.export.is_some() {
+        let free = !self.closed && self.fence.is_none() && self.export.is_none();
+        if !plain || !same_session || !free {
             return None;
         }
         let engine = r.engine?;

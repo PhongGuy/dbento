@@ -1,7 +1,7 @@
 //! The tab tracks one whole-result export: which results offer it, its progress, and how it ended.
 use crate::support::{fixture, init_tokio, ready, spec, wait_real};
 use dbento_app::export::{ExportEnd, SESSION_REOPENED, file_options, whole_export_notice};
-use dbento_app::tab_model::TabModel;
+use dbento_app::tab_model::{Fence, SWITCH_WHILE_RUNNING, SwitchBlocked, TabModel};
 use dbento_core::export::{ExportFormat, ExportRefusal, InsertTarget};
 use dbento_core::{Engine, ExplainMode, RelationRef, explain_request};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
@@ -263,6 +263,82 @@ fn an_insert_export_refuses_a_result_whose_columns_changed(cx: &mut TestAppConte
         }
     );
     assert!(!out.exists(), "a refused export writes nothing");
+}
+
+#[gpui_kit::test]
+fn a_fenced_tab_offers_no_whole_export(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let m = model(cx, &fx);
+    run_to_end(cx, &m, "SELECT x FROM t ORDER BY x");
+    m.read_with(cx, |m, _| {
+        assert!(m.whole_export(0).is_some(), "offered before the fence");
+    });
+    m.update(cx, |m, cx| m.set_fence(Some(Fence::Gone), cx));
+    let out = fx.dir.path().join("fenced.csv");
+    m.read_with(cx, |m, _| {
+        assert!(
+            m.whole_export(0).is_none(),
+            "a fenced session re-runs nothing"
+        );
+    });
+    assert!(
+        !m.update(cx, |m, cx| m.start_export(
+            0,
+            ExportFormat::Csv,
+            out.clone(),
+            file_options(Engine::Sqlite),
+            cx
+        )),
+        "a fenced tab does not export"
+    );
+    assert!(!out.exists(), "nothing was written");
+}
+
+#[gpui_kit::test]
+fn a_switch_is_refused_while_an_export_runs(cx: &mut TestAppContext) {
+    let fx = fixture("", "read_only = true");
+    let m = model(cx, &fx);
+    let out = exporting_huge(cx, &m, &fx, "switch.csv");
+    let ws = m.read_with(cx, |m, _| std::sync::Arc::clone(&m.spec().workspace));
+    let switched = m.update(cx, |m, cx| m.switch_connection("nopg", ws, cx).err());
+    assert_eq!(switched, Some(SwitchBlocked::Running));
+    m.read_with(cx, |m, _| {
+        assert!(m.exporting().is_some(), "the export goes on");
+        assert_eq!(m.spec().connection, "lite");
+    });
+    assert_eq!(
+        SWITCH_WHILE_RUNNING,
+        "Cancel the running statement or export before switching connection."
+    );
+    m.update(cx, |m, _| m.cancel_export());
+    wait_real(cx, "the end", |cx| {
+        m.read_with(cx, |m, _| m.export_end().is_some())
+    });
+    assert!(!out.exists(), "a cancelled export writes nothing");
+}
+
+#[gpui_kit::test]
+fn a_reconnect_mid_export_ends_it_cancelled(cx: &mut TestAppContext) {
+    let fx = fixture("", "read_only = true");
+    let m = model(cx, &fx);
+    let out = exporting_huge(cx, &m, &fx, "reconnect.csv");
+    m.update(cx, |m, cx| {
+        let ws = std::sync::Arc::clone(&m.spec().workspace);
+        let _closing = m.reconnect(ws, cx);
+    });
+    m.read_with(cx, |m, _| {
+        assert!(m.exporting().is_none(), "the tab is not left exporting");
+        assert!(
+            matches!(m.export_end(), Some(ExportEnd::Cancelled { file, rows }) if file == "reconnect.csv" && *rows > 0),
+            "{:?}",
+            m.export_end()
+        );
+    });
+    // The retired runner's Close cancels the export, which deletes its temp file.
+    wait_real(cx, "the new session", |cx| {
+        m.read_with(cx, |m, _| m.read_only().is_some())
+    });
+    assert!(!out.exists(), "a cancelled export writes nothing");
 }
 
 #[test]
