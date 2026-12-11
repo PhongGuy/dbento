@@ -12,6 +12,9 @@ use sqlparser::{
 
 use super::{ParamError, ParamName, Placeholder, gaps};
 
+/// SQLite's default SQLITE_MAX_VARIABLE_NUMBER, which the bundled build keeps.
+const MAX_VARIABLE: u32 = 32766;
+
 /// The script's placeholders, unique by name in order of first appearance; `Gap` per statement.
 pub(crate) fn placeholders(sql: &str) -> Result<Vec<Placeholder>, ParamError> {
     let Ok(tokens) = Tokenizer::new(&SQLiteDialect {}, sql).tokenize() else {
@@ -51,14 +54,14 @@ enum Lexed {
 
 /// The placeholders in one statement's tokens, in order. A `:` or `@` counts only when a
 /// word or number follows it with nothing between, as SQLite lexes `:name` and `:1`.
-/// None for a `?N` SQLite cannot number, which leaves the statement to the engine.
+/// None for a `?N` outside 1 to SQLite's variable limit, which leaves the statement to the engine.
 fn lexed(tokens: &[Token]) -> Option<Vec<Lexed>> {
     let mut out = Vec::new();
     for (i, token) in tokens.iter().enumerate() {
         if let Token::Placeholder(p) = token {
             out.push(match p.strip_prefix('?') {
                 Some("") => Lexed::Bare,
-                Some(n) => Lexed::Index(n.parse().ok().filter(|n| *n > 0)?),
+                Some(n) => Lexed::Index(n.parse().ok().filter(|n| (1..=MAX_VARIABLE).contains(n))?),
                 None => Lexed::Name(p.clone()),
             });
         } else if matches!(token, Token::Colon | Token::AtSign) {

@@ -495,3 +495,23 @@ fn a_value_under_the_wrong_sigil_is_reported_as_unused() {
         ":1 is a mix-up for $1"
     );
 }
+
+#[test]
+fn sqlite_a_number_past_the_variable_limit_is_left_to_the_engine() {
+    assert_eq!(
+        placeholders(Engine::Sqlite, "select ?4294967295, ?"),
+        Ok(vec![])
+    );
+    assert_eq!(
+        placeholders(Engine::Sqlite, "select ?1, ?32767"),
+        Ok(vec![])
+    );
+    assert_eq!(
+        placeholders(Engine::Sqlite, "select ?32766").unwrap_err(),
+        ParamError::Gap {
+            by: "?32766".into(),
+            missing: (1..32766).collect()
+        },
+        "the limit itself is still numbered"
+    );
+}

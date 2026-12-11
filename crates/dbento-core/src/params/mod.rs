@@ -89,10 +89,6 @@ impl ParamValues {
         self.0.is_empty()
     }
 
-    fn keys(&self) -> impl Iterator<Item = &ParamName> {
-        self.0.keys()
-    }
-
     /// Every name and its value, ordered by name.
     pub fn iter(&self) -> impl Iterator<Item = (&ParamName, &ParamValue)> {
         self.0.iter()
@@ -170,10 +166,10 @@ pub(crate) fn gaps(taken: impl IntoIterator<Item = u32>, max: u32) -> Vec<u32> {
 /// across its statements. Empty for other engines, for text the lexer rejects, and for
 /// statements outside queries and DML; `Gap` when a statement's numbering skips an index.
 pub fn placeholders(engine: Engine, sql: &str) -> Result<Vec<Placeholder>, ParamError> {
-    let mut out: Vec<Placeholder> = Vec::new();
     if engine == Engine::Sqlite {
         return sqlite::placeholders(sql);
     }
+    let mut out: Vec<Placeholder> = Vec::new();
     if engine != Engine::Postgres {
         return Ok(out);
     }
@@ -207,7 +203,8 @@ pub fn check_params(engine: Engine, sql: &str, values: &ParamValues) -> Result<(
         .filter(|p| values.get(&p.name).is_none())
         .collect();
     let unused: Vec<&ParamName> = values
-        .keys()
+        .iter()
+        .map(|(name, _)| name)
         .filter(|name| !found.iter().any(|p| &p.name == *name))
         .collect();
     // A value numbered like a missing placeholder but under another sigil (`?1` for `$1`)
@@ -215,7 +212,7 @@ pub fn check_params(engine: Engine, sql: &str, values: &ParamValues) -> Result<(
     let mixed_up = unused.iter().any(|u| {
         missing
             .iter()
-            .any(|m| number(u).is_some() && number(u) == number(&m.name))
+            .any(|m| number(u).is_some_and(|n| Some(n) == number(&m.name)))
     });
     if !missing.is_empty() && !mixed_up {
         return Err(ParamError::Missing {
