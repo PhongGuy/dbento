@@ -1141,13 +1141,14 @@ impl ResultsPane {
         &self.filter
     }
 
-    /// Puts the applied filter back into the filter input, dropping text typed over it.
+    /// Puts the applied (or deferred) filter back into the filter input, dropping text typed
+    /// over it.
     pub fn reset_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self
             .model
             .read(cx)
-            .browse()
-            .and_then(|b| b.browse().filter.clone())
+            .browse_settings()
+            .and_then(|b| b.filter)
             .unwrap_or_default();
         self.filter
             .update(cx, |s, cx| s.set_value(text, window, cx));
@@ -2656,12 +2657,11 @@ impl Render for ResultsPane {
             theme.secondary_hover,
         );
         let (mono, mono_size) = (theme.mono_font_family.clone(), theme.mono_font_size);
-        let filter_row = self
-            .model
-            .read(cx)
-            .browse()
-            .is_some()
-            .then(|| self.filter_row(cx));
+        let shows_filter = {
+            let m = self.model.read(cx);
+            m.browse().is_some() || m.deferred_target().is_some()
+        };
+        let filter_row = shows_filter.then(|| self.filter_row(cx));
         let (edit_strip, banner) = (self.edit_strip(cx), self.edit_banner(cx));
         let kept = self.kept_band(cx);
         let export = self.export_button(cx);
@@ -2762,12 +2762,15 @@ impl Render for ResultsPane {
         };
         // The empty text never covers rows the user is inserting into an empty table.
         let filter = m.browse().and_then(|b| b.browse().filter.clone());
-        let busy = m.running() || m.browses();
+        // A deferred browse is idle until Run, so it says so rather than staying quiet.
+        let waits = m.deferred_target().is_some();
+        let busy = m.running() || (m.browses() && !waits);
         let run_keys = keys_for(&RunStatement, cx);
         let empty = empty_text(
             results,
             self.selected,
             busy,
+            waits,
             filter.as_deref(),
             run_keys.as_deref(),
         )

@@ -1296,7 +1296,7 @@ impl Shell {
                     draft: tab.draft_id().unwrap_or_default().to_owned(),
                     file: tab.file().map(Path::to_path_buf),
                     outside_file: tab.outside_file().map(Path::to_path_buf),
-                    table: tab.origin().map(|rel| table_state(rel, model)),
+                    table: tab.origin().map(|rel| table_state(rel, tab, cx)),
                     number: tab.number(),
                 }
             })
@@ -8363,9 +8363,9 @@ fn point_at(
     tab.mark_saved(cx);
 }
 
-// Gives a restored tab its table back, with the select when `fresh` (no draft or file text).
-// A tab that still browsed defers its target to the first run, so restoring runs nothing; a
-// table gone by then fails that load and runs the SQL as a plain query.
+// Gives a restored tab its table back, with its saved browse text (else the select) when
+// `fresh` (no draft or file text). A tab that still browsed defers its target to the first
+// run, so restoring runs nothing; a table gone by then runs the SQL as a plain query.
 fn restore_table(
     tab: &mut QueryTab,
     table: &TableState,
@@ -8374,10 +8374,16 @@ fn restore_table(
     cx: &mut Context<QueryTab>,
 ) {
     let rel = RelationRef::new(&table.schema, &table.name);
-    if fresh {
-        point_at(tab, &rel, window, cx);
-    } else {
-        tab.set_origin(rel.clone());
+    let saved = table.browse.as_ref().and_then(|b| b.sql.as_deref());
+    match saved.filter(|_| fresh) {
+        // set_sql emits no Change, so the deferral set below survives it.
+        Some(sql) => {
+            tab.set_origin(rel.clone());
+            tab.set_sql(sql, window, cx);
+            tab.mark_saved(cx);
+        }
+        None if fresh => point_at(tab, &rel, window, cx),
+        None => tab.set_origin(rel.clone()),
     }
     if let Some(b) = &table.browse {
         let sort = b.sort.as_ref().map(|s| Sort::new(&s.column, s.descending));
@@ -8385,17 +8391,23 @@ fn restore_table(
         tab.model()
             .clone()
             .update(cx, |m, cx| m.defer_target(rel, browse, cx));
+        tab.results_pane()
+            .clone()
+            .update(cx, |p, cx| p.reset_filter(window, cx));
     }
 }
 
-// What the session keeps of a tab opened on `rel`: the relation and the browse it runs.
-fn table_state(rel: &RelationRef, m: &TabModel) -> TableState {
-    let browse = m.browse_settings().map(|b| BrowseSaved {
+// What the session keeps of a tab opened on `rel`: the relation and the browse it runs, with
+// the editor's text while unedited, since a deferred browse cannot rebuild it offline.
+fn table_state(rel: &RelationRef, tab: &QueryTab, cx: &App) -> TableState {
+    let sql = (!tab.edited(cx)).then(|| tab.sql(cx));
+    let browse = tab.model().read(cx).browse_settings().map(|b| BrowseSaved {
         filter: b.filter,
         sort: b.sort.map(|s| SortSaved {
             column: s.column,
             descending: s.descending,
         }),
+        sql,
     });
     TableState {
         schema: rel.schema().to_owned(),

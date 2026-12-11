@@ -2,8 +2,10 @@
 use crate::support;
 use crate::support::{Opened, label_of, launched, present, wait_real};
 use dbento_app::app::{AppPaths, SavedState, start};
+use dbento_app::keymap::{RUN_STATEMENT_KEYS, plus_keys};
 use dbento_app::launch::Target;
 use dbento_app::persist::{load_json, save_json};
+use dbento_app::result_body::empty_text;
 use dbento_app::schema_tree::NodeKey;
 use dbento_app::shell::Shell;
 use dbento_core::{RelationKind, RelationRef, Sort};
@@ -88,8 +90,16 @@ fn write_session(o: &Opened, tabs: serde_json::Value) {
     save_json(&path, &state).unwrap();
 }
 
-#[gpui_kit::test]
-fn a_restored_table_tab_keeps_its_title_table_and_browse_state(cx: &mut TestAppContext) {
+/// The active tab's filter input text.
+fn filter_text(cx: &mut TestAppContext, shell: &Entity<Shell>) -> String {
+    shell.read_with(cx, |s, cx| {
+        let pane = s.tab().unwrap().read(cx).results_pane().read(cx);
+        pane.filter_input().read(cx).value().to_string()
+    })
+}
+
+/// Album browsed with `AlbumId > 1` and sorted by Title descending, ready to restart.
+fn filtered_and_sorted(cx: &mut TestAppContext) -> Opened {
     let o = launched(cx, T, "");
     o.open_relation(cx, "Album", RelationKind::Table);
     o.wait_browse(cx, "SELECT *\nFROM main.Album\nORDER BY AlbumId ASC");
@@ -102,13 +112,18 @@ fn a_restored_table_tab_keeps_its_title_table_and_browse_state(cx: &mut TestAppC
     wait_real(cx, "the sort", |cx| {
         browse(cx, &o.shell).is_some_and(|b| b.2 == BROWSED)
     });
+    o
+}
 
+#[gpui_kit::test]
+fn a_restored_table_tab_keeps_its_title_table_and_browse_state(cx: &mut TestAppContext) {
+    let o = filtered_and_sorted(cx);
     let (win, shell) = restart(cx, &o);
     let (title, origin, sql, runs) = active(cx, &shell);
     assert_eq!(title, "main.Album");
     assert_eq!(origin, Some(album()));
     assert_eq!(runs, 0, "restore runs nothing");
-    assert!(!sql.is_empty(), "the editor holds the table's select");
+    assert_eq!(sql, BROWSED, "the editor holds the saved browse text");
     assert_eq!(
         label_of(cx, win, ("tab", 0usize)).as_deref(),
         Some("main.Album")
@@ -179,4 +194,93 @@ fn a_restored_table_that_is_gone_runs_as_a_plain_query(cx: &mut TestAppContext) 
             .browse()
             .is_none()
     }));
+}
+
+#[gpui_kit::test]
+fn a_second_restart_keeps_the_saved_browse_text(cx: &mut TestAppContext) {
+    let o = filtered_and_sorted(cx);
+    let _first = restart(cx, &o);
+    cx.run_until_parked();
+    let (_, shell) = restart(cx, &o);
+    let (_, _, sql, runs) = active(cx, &shell);
+    assert_eq!(sql, BROWSED, "the text survives a restore that ran nothing");
+    assert_eq!(runs, 0, "restore runs nothing");
+}
+
+#[gpui_kit::test]
+fn a_deferred_browse_shows_its_filter_and_the_run_hint(cx: &mut TestAppContext) {
+    let o = filtered_and_sorted(cx);
+    let (win, shell) = restart(cx, &o);
+    assert!(present(cx, win, "browse-filter"), "the filter bar shows");
+    assert_eq!(filter_text(cx, &shell), "AlbumId > 1");
+    let want = format!("Run to load rows with {}", plus_keys(RUN_STATEMENT_KEYS));
+    assert_eq!(label_of(cx, win, "result-empty"), Some(want));
+}
+
+#[gpui_kit::test]
+fn enter_on_a_deferred_filter_loads_the_browse_with_it(cx: &mut TestAppContext) {
+    let o = filtered_and_sorted(cx);
+    let (win, shell) = restart(cx, &o);
+    let input = shell.read_with(cx, |s, cx| {
+        let pane = s.tab().unwrap().read(cx).results_pane().read(cx);
+        pane.filter_input().clone()
+    });
+    cx.update_window(win, |_, w, cx| {
+        input.update(cx, |s, cx| s.set_value("", w, cx));
+        input.update(cx, |s, cx| s.focus(w, cx));
+        w.input("AlbumId > 2", cx);
+        w.press("enter", cx);
+    })
+    .unwrap();
+    wait_real(cx, "the filtered browse", |cx| browse(cx, &shell).is_some());
+    let want =
+        "SELECT *\nFROM main.Album\nWHERE (\nAlbumId > 2\n)\nORDER BY Title DESC, AlbumId ASC";
+    assert_eq!(
+        browse(cx, &shell),
+        Some((
+            Some("AlbumId > 2".into()),
+            Some(Sort::new("Title", true)),
+            want.into()
+        ))
+    );
+}
+
+#[gpui_kit::test]
+fn a_session_without_saved_browse_text_restores_the_plain_select(cx: &mut TestAppContext) {
+    let o = launched(cx, T, "");
+    write_session(
+        &o,
+        serde_json::json!([{
+            "connection": "lite",
+            "draft": "d1",
+            "table": { "schema": "main", "name": "Album", "browse": { "filter": "AlbumId > 1", "sort": null } }
+        }]),
+    );
+    let (win, shell) = restart(cx, &o);
+    let (_, origin, sql, runs) = active(cx, &shell);
+    assert_eq!(
+        (origin, sql.as_str(), runs),
+        (Some(album()), "SELECT *\nFROM main.Album", 0)
+    );
+    assert!(present(cx, win, "browse-filter"), "the filter bar shows");
+    assert_eq!(filter_text(cx, &shell), "AlbumId > 1");
+}
+#[test]
+fn an_empty_deferred_browse_says_run_loads_its_rows() {
+    let keys = Some("secondary-enter");
+    assert_eq!(
+        empty_text(&[], None, false, true, None, keys),
+        Some(format!(
+            "Run to load rows with {}",
+            plus_keys("secondary-enter")
+        ))
+    );
+    assert_eq!(
+        empty_text(&[], None, false, true, None, None).as_deref(),
+        Some("Run to load rows")
+    );
+    assert_eq!(
+        empty_text(&[], None, false, false, None, None).as_deref(),
+        Some("Run a statement")
+    );
 }

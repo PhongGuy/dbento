@@ -2080,11 +2080,19 @@ impl TabModel {
     }
 
     /// `with_filter` then `set_browse`; on Err stores the message as `filter_error`. A valid
-    /// filter with edits staged asks `Discard::Filter` instead. False without a browse state,
-    /// on Err, or when it asks.
+    /// filter with edits staged asks `Discard::Filter` instead. A deferred browse takes the
+    /// filter and loads now, as an explicit run. False without a browse state, on Err, or
+    /// when it asks.
     pub fn apply_filter(&mut self, filter: &str, cx: &mut Context<Self>) -> bool {
         if self.fence.is_some() {
             return false;
+        }
+        if let Some((rel, browse)) = self.deferred_target.take() {
+            let filter = Some(filter.trim())
+                .filter(|f| !f.is_empty())
+                .map(str::to_owned);
+            self.load_target_browse(rel, Browse::new(filter, browse.sort), cx);
+            return true;
         }
         let Some(state) = &self.browse else {
             return false;
