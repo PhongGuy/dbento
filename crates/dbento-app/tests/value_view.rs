@@ -523,3 +523,51 @@ fn copying_never_changes_what_was_copied() {
         }
     );
 }
+
+// Decodes `encoded` once and prints the process's peak RSS before and after, for the caps note.
+fn print_peak_rss(label: &str, encoded: &[u8], format: ImageFormat) {
+    let hwm = || {
+        std::fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .find(|l| l.starts_with("VmHWM:"))
+            .map(str::to_owned)
+            .unwrap()
+    };
+    // Writing 5 resets the peak, so building the input does not count.
+    std::fs::write("/proc/self/clear_refs", "5").unwrap();
+    let before = hwm();
+    let started = std::time::Instant::now();
+    let p = decode_preview(encoded, format, IMAGE_LIMITS).unwrap();
+    eprintln!(
+        "{label} ({} bytes) to {}x{} in {:?}; {before} then {}",
+        encoded.len(),
+        p.width,
+        p.height,
+        started.elapsed(),
+        hwm()
+    );
+}
+
+// Prints the peak RSS of one 40 MP decode for the caps note; run by hand on a release build.
+#[test]
+#[ignore = "measurement for the value panel caps note"]
+fn peak_rss_decoding_a_40_mp_png() {
+    let big = image::RgbImage::from_fn(8000, 5000, |x, y| image::Rgb([x as u8, y as u8, 128]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(big)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .unwrap();
+    print_peak_rss("40 MP PNG", &out.into_inner(), ImageFormat::Png);
+}
+
+// The same for an image file named by DBENTO_RSS_FIXTURE, such as an animated WebP or a
+// progressive JPEG that no crate here can encode; run by hand on a release build.
+#[test]
+#[ignore = "measurement for the value panel caps note"]
+fn peak_rss_decoding_a_fixture() {
+    let path = std::env::var("DBENTO_RSS_FIXTURE").unwrap();
+    let encoded = std::fs::read(&path).unwrap();
+    let format = sniff_image(&encoded).unwrap();
+    print_peak_rss(&format!("{path} as {}", format.name()), &encoded, format);
+}
