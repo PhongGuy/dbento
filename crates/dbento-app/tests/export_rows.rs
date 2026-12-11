@@ -108,6 +108,7 @@ fn the_notice_says_what_was_left_out() {
     let done = |rows, rest| Done {
         rows,
         rest,
+        whole: false,
         sheet_full: false,
         cells_cut: 0,
     };
@@ -126,6 +127,7 @@ fn the_notice_says_what_was_left_out() {
     let full = Done {
         rows: 1_048_575,
         rest: Rest::None,
+        whole: false,
         sheet_full: true,
         cells_cut: 0,
     };
@@ -136,6 +138,7 @@ fn the_notice_says_what_was_left_out() {
     let cut = Done {
         rows: 2,
         rest: Rest::None,
+        whole: false,
         sheet_full: false,
         cells_cut: 3,
     };
@@ -156,6 +159,26 @@ fn the_notice_says_what_was_left_out() {
     assert_eq!(
         failed_notice(0, "out.csv", "No such file or directory (os error 2)"),
         "Export failed after 0 rows: No such file or directory (os error 2); out.csv was not changed"
+    );
+}
+
+#[test]
+fn a_partial_export_points_at_whole_result_when_it_is_offered() {
+    let done = |rest| Done {
+        rows: 1_000,
+        rest,
+        whole: true,
+        sheet_full: false,
+        cells_cut: 0,
+    };
+    let more = "Exported the 1,000 loaded rows to o.csv; the result has more. \
+        Pick Whole result in Export to write everything.";
+    assert_eq!(export_notice(&done(Rest::Fetchable), "o.csv"), more);
+    assert_eq!(export_notice(&done(Rest::Withheld), "o.csv"), more);
+    assert_eq!(
+        export_notice(&done(Rest::None), "o.csv"),
+        "Exported 1,000 rows to o.csv",
+        "a complete export suggests nothing"
     );
 }
 

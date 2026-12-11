@@ -31,6 +31,8 @@ pub struct Done {
     pub rows: u64,
     /// What the result has beyond the loaded rows.
     pub rest: Rest,
+    /// Whether the Export dialog offers this result's Whole result scope.
+    pub whole: bool,
     /// Whether the XLSX sheet filled up before the last row.
     pub sheet_full: bool,
     /// Cells cut to the XLSX cell limit.
@@ -38,8 +40,8 @@ pub struct Done {
 }
 
 /// The completion notice for `done` written to `file`; when the result has more, it says only
-/// the loaded rows went and points at Fetch all when that would load the rest, then names what
-/// the XLSX limits left out.
+/// the loaded rows went and points at Whole result when offered, else at Fetch all when that
+/// would load the rest, then names what the XLSX limits left out.
 pub fn export_notice(done: &Done, file: &str) -> String {
     let rows = done.rows;
     let loaded = || {
@@ -51,6 +53,10 @@ pub fn export_notice(done: &Done, file: &str) -> String {
     };
     let mut text = match done.rest {
         Rest::None => format!("Exported {} to {file}", format_rows(rows)),
+        Rest::Fetchable | Rest::Withheld if done.whole => format!(
+            "{} Pick Whole result in Export to write everything.",
+            loaded()
+        ),
         Rest::Fetchable => format!("{} Fetch all first to export everything.", loaded()),
         Rest::Withheld => loaded(),
     };

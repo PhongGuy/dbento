@@ -90,7 +90,9 @@ fn the_strip_export_writes_the_loaded_rows_without_a_rerun(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
-fn exporting_a_parked_result_says_the_rest_was_left_out(cx: &mut TestAppContext) {
+fn exporting_a_parked_result_says_the_rest_was_left_out_and_points_at_whole_result(
+    cx: &mut TestAppContext,
+) {
     let o = opened(cx, "", "", 0);
     let m = o.model(cx);
     m.update(cx, |m, _| m.set_max_rows(Some(1_000)));
@@ -106,7 +108,7 @@ fn exporting_a_parked_result_says_the_rest_was_left_out(cx: &mut TestAppContext)
     assert_eq!(
         label_of(cx, o.win, "notice").as_deref(),
         Some(
-            "Exported the 1,000 loaded rows to orders.tsv; the result has more. Fetch all first to export everything."
+            "Exported the 1,000 loaded rows to orders.tsv; the result has more. Pick Whole result in Export to write everything."
         )
     );
     let text = std::fs::read_to_string(&out).unwrap();

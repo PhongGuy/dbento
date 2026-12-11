@@ -1759,6 +1759,7 @@ impl ResultsPane {
             (_, None | Some(StatementEnd::Truncated(_))) => Rest::Withheld,
             _ => Rest::None,
         };
+        let whole = m.whole_export(stmt).is_some();
         let store = store.snapshot();
         cx.spawn_in(window, async move |this, cx| {
             let written = cx
@@ -1769,13 +1770,14 @@ impl ResultsPane {
                     let done = Done {
                         rows: w.rows,
                         rest,
+                        whole,
                         sheet_full: w.sheet_full,
                         cells_cut: w.cells_cut,
                     };
-                    let whole = rest == Rest::None && !w.sheet_full && w.cells_cut == 0;
+                    let complete = rest == Rest::None && !w.sheet_full && w.cells_cut == 0;
                     ui::Notice {
                         text: export_notice(&done, &file),
-                        kind: if whole {
+                        kind: if complete {
                             ui::NoticeKind::Success
                         } else {
                             ui::NoticeKind::Warning
