@@ -95,7 +95,7 @@ impl<R: Read> CsvRecords<R> {
     }
 
     /// The same reader with another per-record byte limit.
-    #[cfg_attr(not(test), allow(dead_code))] // only tests shrink the limit
+    #[cfg(test)]
     pub(crate) fn with_record_limit(mut self, limit: usize) -> Self {
         self.limit = limit;
         self
