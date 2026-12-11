@@ -456,6 +456,7 @@ pub fn run_cmd(run_id: u64, sql: &str, max_rows: Option<u64>) -> Command {
             ..AppLimits::default()
         },
         confirm_writes: false,
+        params: dbento_core::ParamValues::default(),
     }
 }
 /// A `Run` on a connection that confirms writes, as the tab sends for a production one.
@@ -465,6 +466,7 @@ pub fn prod_cmd(run_id: u64, sql: &str) -> Command {
         sql: sql.into(),
         limits: AppLimits::default(),
         confirm_writes: true,
+        params: dbento_core::ParamValues::default(),
     }
 }
 pub fn here() -> tokio::runtime::Handle {

@@ -218,6 +218,7 @@ mod runner;
 mod runner_browse;
 mod runner_explain;
 mod runner_lifecycle;
+mod runner_params;
 mod runner_redis;
 mod runner_s3;
 mod runner_stop;
