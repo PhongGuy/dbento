@@ -1,0 +1,158 @@
+//! The text encoders (CSV, TSV, JSON) and the cell literal helpers they and copy share.
+
+use std::fmt::Write as _;
+
+use crate::{CellRef, ColumnInfo, is_numeric_type};
+
+/// The whole value: NULL is empty, text unclipped, bytes as `\x` and every byte in hex.
+pub fn cell_text(cell: CellRef<'_>) -> String {
+    match cell {
+        CellRef::Null => String::new(),
+        CellRef::Text(s) => s.to_owned(),
+        CellRef::Bytes(b) => {
+            let mut out = String::with_capacity(2 + 2 * b.len());
+            out.push_str("\\x");
+            for byte in b {
+                let _ = write!(out, "{byte:02x}");
+            }
+            out
+        }
+    }
+}
+
+/// `cell` as a JSON value: null, a boolean for t/true/f/false in a `bool` or `boolean`
+/// column, a bare number when the text is a JSON number and the column is numeric or the cell
+/// was `stored_number`, else a string (bytes as their `\x` hex text).
+pub fn json_literal(
+    cell: CellRef<'_>,
+    type_name: &str,
+    pg_oid: Option<u32>,
+    stored_number: bool,
+) -> String {
+    let text = match cell {
+        CellRef::Null => return "null".to_owned(),
+        CellRef::Bytes(_) => return json_string(&cell_text(cell)),
+        CellRef::Text(text) => text,
+    };
+    if type_name.eq_ignore_ascii_case("bool") || type_name.eq_ignore_ascii_case("boolean") {
+        match text {
+            "t" | "true" => return "true".to_owned(),
+            "f" | "false" => return "false".to_owned(),
+            _ => {}
+        }
+    }
+    if bare_number(text, type_name, pg_oid, stored_number) {
+        text.to_owned()
+    } else {
+        json_string(text)
+    }
+}
+
+/// Whether `text` may go unquoted: it reads as a JSON number (so NaN and Infinity do not) in
+/// a numeric column, or the engine stored it as a number, as SQLite does per value in an
+/// untyped or non-numeric column.
+pub(crate) fn bare_number(
+    text: &str,
+    type_name: &str,
+    pg_oid: Option<u32>,
+    stored_number: bool,
+) -> bool {
+    let numeric = stored_number || is_numeric_type(type_name, pg_oid);
+    numeric && text.trim() == text && serde_json::from_str::<serde_json::Number>(text).is_ok()
+}
+
+/// A document's relaxed Extended JSON as JSON: as is when it is an object, else (a document
+/// that will not decode renders as a comment) quoted as a string.
+pub fn document_json(ext_json: &str) -> String {
+    if ext_json.starts_with('{') {
+        ext_json.to_owned()
+    } else {
+        json_string(ext_json)
+    }
+}
+
+pub(crate) fn json_string(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_owned())
+}
+
+/// A TSV field: quoted, with `"` doubled, when it holds a tab, CR, LF or `"`.
+fn tsv_quote(text: &str) -> String {
+    if text.contains(['\t', '\r', '\n', '"']) {
+        format!("\"{}\"", text.replace('"', "\"\""))
+    } else {
+        text.to_owned()
+    }
+}
+
+fn csv_quote(text: &str) -> String {
+    if text.contains([',', '"', '\r', '\n']) {
+        format!("\"{}\"", text.replace('"', "\"\""))
+    } else {
+        text.to_owned()
+    }
+}
+
+/// A CSV field as Postgres COPY CSV writes it: NULL bare and empty text as `""`, so the two
+/// read back apart.
+fn csv_cell(cell: CellRef<'_>) -> String {
+    match cell {
+        CellRef::Text("") => "\"\"".to_owned(),
+        CellRef::Null | CellRef::Text(_) | CellRef::Bytes(_) => csv_quote(&cell_text(cell)),
+    }
+}
+
+/// The text formats: each row is one logical line, JSON's framed by its array brackets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TextFormat {
+    Csv,
+    Tsv,
+    Json,
+}
+
+impl TextFormat {
+    /// The header line, when the format has one and `headers` asks for it.
+    pub(super) fn header(self, columns: &[ColumnInfo], headers: bool) -> Option<String> {
+        let sep = match self {
+            Self::Csv if headers => ",",
+            Self::Tsv if headers => "\t",
+            Self::Csv | Self::Tsv | Self::Json => return None,
+        };
+        let quote = if self == Self::Csv {
+            csv_quote
+        } else {
+            tsv_quote
+        };
+        let names: Vec<String> = columns.iter().map(|c| quote(c.name())).collect();
+        Some(names.join(sep))
+    }
+
+    /// One row as its line: `cells` holds exactly one cell per column, `numbers` whether each
+    /// was stored as a number (a missing flag is false).
+    pub(super) fn row(
+        self,
+        columns: &[ColumnInfo],
+        cells: &[CellRef<'_>],
+        numbers: &[bool],
+    ) -> String {
+        match self {
+            Self::Csv => join(cells.iter().map(|c| csv_cell(*c)), ","),
+            Self::Tsv => join(cells.iter().map(|c| tsv_quote(&cell_text(*c))), "\t"),
+            Self::Json => {
+                let pairs = columns
+                    .iter()
+                    .zip(cells)
+                    .enumerate()
+                    .map(|(i, (col, cell))| {
+                        let number = numbers.get(i).copied().unwrap_or(false);
+                        let value = json_literal(*cell, col.type_name(), col.pg_type_oid(), number);
+                        format!("{}: {value}", json_string(col.name()))
+                    });
+                format!("  {{{}}}", join(pairs, ", "))
+            }
+        }
+    }
+}
+
+fn join(fields: impl Iterator<Item = String>, sep: &str) -> String {
+    fields.collect::<Vec<_>>().join(sep)
+}
