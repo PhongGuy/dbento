@@ -2,13 +2,15 @@
 //! a row at a time and streams them to any `Write`, so a whole result never sits in memory.
 
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::{CellRef, ColumnInfo, DocumentRef, ExecuteError, ResultBatch};
 
 mod text;
+mod xlsx;
 use text::TextFormat;
 pub use text::{cell_text, document_json, json_literal};
+use xlsx::XlsxSheet;
 
 #[cfg(test)]
 mod tests;
@@ -23,6 +25,8 @@ pub enum ExportFormat {
     Tsv,
     /// One JSON array of objects keyed by column name.
     Json,
+    /// One Excel sheet; numbers and booleans keep their kind and nothing becomes a formula.
+    Xlsx,
 }
 
 /// A format without its settings, as a file extension or a picker names it.
@@ -35,13 +39,15 @@ pub enum ExportFormatKind {
     Tsv,
     /// `.json`
     Json,
+    /// `.xlsx`
+    Xlsx,
 }
 
 impl ExportFormatKind {
     /// The format `path`'s extension names, in any case; None for none or an unknown one.
     pub fn from_extension(path: &Path) -> Option<ExportFormatKind> {
         let ext = path.extension()?.to_str()?;
-        [Self::Csv, Self::Tsv, Self::Json]
+        [Self::Csv, Self::Tsv, Self::Json, Self::Xlsx]
             .into_iter()
             .find(|kind| ext.eq_ignore_ascii_case(kind.extension()))
     }
@@ -52,6 +58,7 @@ impl ExportFormatKind {
             Self::Csv => "csv",
             Self::Tsv => "tsv",
             Self::Json => "json",
+            Self::Xlsx => "xlsx",
         }
     }
 }
@@ -63,6 +70,7 @@ impl ExportFormat {
             Self::Csv => ExportFormatKind::Csv,
             Self::Tsv => ExportFormatKind::Tsv,
             Self::Json => ExportFormatKind::Json,
+            Self::Xlsx => ExportFormatKind::Xlsx,
         }
     }
 
@@ -72,29 +80,34 @@ impl ExportFormat {
             ExportFormatKind::Csv => Self::Csv,
             ExportFormatKind::Tsv => Self::Tsv,
             ExportFormatKind::Json => Self::Json,
+            ExportFormatKind::Xlsx => Self::Xlsx,
         })
     }
 
-    fn text(&self) -> TextFormat {
+    /// The text encoder of this format; None for XLSX.
+    fn text(&self) -> Option<TextFormat> {
         match self {
-            Self::Csv => TextFormat::Csv,
-            Self::Tsv => TextFormat::Tsv,
-            Self::Json => TextFormat::Json,
+            Self::Csv => Some(TextFormat::Csv),
+            Self::Tsv => Some(TextFormat::Tsv),
+            Self::Json => Some(TextFormat::Json),
+            Self::Xlsx => None,
         }
     }
 }
 
-/// How an export is written. `headers` names the columns on a first line in CSV and TSV only;
-/// the other formats always name them.
+/// How an export is written. `headers` names the columns on a first line in CSV, TSV and XLSX
+/// only; the other formats always name them.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportOptions {
-    /// Whether CSV and TSV start with a line of column names.
+    /// Whether CSV, TSV and XLSX start with a line of column names.
     pub headers: bool,
     /// Whether a non-empty output ends in a newline.
     pub trailing_newline: bool,
     /// Whether a JSON row that carries a stored document writes it whole instead of its cells.
     pub documents: bool,
+    /// Where XLSX keeps its sheet's temp files; None for the system's temp folder.
+    temp_dir: Option<PathBuf>,
 }
 
 impl Default for ExportOptions {
@@ -103,6 +116,7 @@ impl Default for ExportOptions {
             headers: true,
             trailing_newline: true,
             documents: false,
+            temp_dir: None,
         }
     }
 }
@@ -124,6 +138,17 @@ impl ExportOptions {
     pub fn with_documents(mut self, on: bool) -> Self {
         self.documents = on;
         self
+    }
+
+    /// These options with XLSX's temp files kept in `dir`.
+    pub fn with_temp_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.temp_dir = Some(dir.into());
+        self
+    }
+
+    /// The folder XLSX keeps its temp files in, when one was asked for.
+    pub fn temp_dir(&self) -> Option<&Path> {
+        self.temp_dir.as_deref()
     }
 }
 
@@ -214,6 +239,18 @@ pub enum ExportError {
     /// The connection went away mid-export.
     #[error("the session was lost: {0}")]
     SessionLost(ExecuteError),
+    /// The result is wider than an XLSX sheet.
+    #[error("{columns} columns is more than an XLSX sheet holds (16,384)")]
+    TooManyColumns {
+        /// The result's column count.
+        columns: usize,
+    },
+    /// The XLSX writer failed.
+    #[error("XLSX: {message}")]
+    Xlsx {
+        /// The writer's own message.
+        message: String,
+    },
 }
 
 /// Why a statement may not be exported, decided before it runs.
@@ -244,13 +281,20 @@ pub enum ExportRefusal {
 /// buffer that `finish` flushes; a failing write is `ExportError::Io`, never a short file.
 pub struct ExportWriter<W: Write + Send> {
     out: BufWriter<W>,
-    format: TextFormat,
+    encoder: Encoder,
     columns: Vec<ColumnInfo>,
     options: ExportOptions,
     /// Whether any line went out, so the next one needs a newline before it.
     wrote: bool,
     rows: u64,
     skipped_rows: u64,
+    truncated: Option<ExportCut>,
+}
+
+/// A text format writes lines as rows come; XLSX builds its sheet and writes it in `finish`.
+enum Encoder {
+    Text(TextFormat),
+    Xlsx(Box<XlsxSheet>),
 }
 
 impl<W: Write + Send> ExportWriter<W> {
@@ -261,16 +305,27 @@ impl<W: Write + Send> ExportWriter<W> {
         options: ExportOptions,
         out: W,
     ) -> Result<Self, ExportError> {
+        let encoder = match format.text() {
+            Some(text) => Encoder::Text(text),
+            None => Encoder::Xlsx(Box::new(XlsxSheet::new(
+                columns,
+                options.headers,
+                options.temp_dir(),
+            )?)),
+        };
         let mut writer = Self {
             out: BufWriter::new(out),
-            format: format.text(),
+            encoder,
             columns: columns.to_vec(),
             options,
             wrote: false,
             rows: 0,
             skipped_rows: 0,
+            truncated: None,
         };
-        if let Some(header) = writer.format.header(columns, writer.options.headers) {
+        if let Encoder::Text(text) = writer.encoder
+            && let Some(header) = text.header(columns, writer.options.headers)
+        {
             writer.line(&header)?;
         }
         Ok(writer)
@@ -282,15 +337,27 @@ impl<W: Write + Send> ExportWriter<W> {
             self.skipped_rows += 1;
             return Ok(RowWritten::Written);
         };
+        let format = match &mut self.encoder {
+            Encoder::Text(format) => *format,
+            Encoder::Xlsx(sheet) => {
+                if !sheet.has_room() {
+                    self.truncated = Some(ExportCut::XlsxRowLimit);
+                    return Ok(RowWritten::Full);
+                }
+                sheet.row(&self.columns, cells, row.numbers)?;
+                self.rows += 1;
+                return Ok(RowWritten::Written);
+            }
+        };
         // A stored document is the row whole, since the cells are only a flat view of it.
         let line = match row.document.filter(|_| self.options.documents) {
-            Some(doc) if self.format == TextFormat::Json => {
+            Some(doc) if format == TextFormat::Json => {
                 format!("  {}", document_json(&doc.to_extended_json(false)))
             }
-            Some(_) | None => self.format.row(&self.columns, cells, row.numbers),
+            Some(_) | None => format.row(&self.columns, cells, row.numbers),
         };
         // JSON opens its array at the first row, so an empty result can close it as `[]`.
-        if self.format == TextFormat::Json {
+        if format == TextFormat::Json {
             if self.rows == 0 {
                 self.line("[")?;
             } else {
@@ -325,8 +392,13 @@ impl<W: Write + Send> ExportWriter<W> {
 
     /// Closes the format, flushes the output and says what was written.
     pub fn finish(mut self) -> Result<ExportSummary, ExportError> {
-        if self.format == TextFormat::Json {
-            self.line(if self.rows == 0 { "[]" } else { "]" })?;
+        let mut cells_cut = 0;
+        match self.encoder {
+            Encoder::Text(TextFormat::Json) => {
+                self.line(if self.rows == 0 { "[]" } else { "]" })?;
+            }
+            Encoder::Text(TextFormat::Csv | TextFormat::Tsv) => {}
+            Encoder::Xlsx(sheet) => cells_cut = sheet.finish(&mut self.out)?,
         }
         if self.wrote && self.options.trailing_newline {
             self.out.write_all(b"\n")?;
@@ -334,10 +406,27 @@ impl<W: Write + Send> ExportWriter<W> {
         self.out.flush()?;
         Ok(ExportSummary {
             rows: self.rows,
-            cells_cut: 0,
-            truncated: None,
+            cells_cut,
+            truncated: self.truncated,
             skipped_rows: self.skipped_rows,
         })
+    }
+
+    /// Lowers the sheet's row count, so a test can fill it.
+    #[cfg(test)]
+    pub(crate) fn set_xlsx_sheet_rows(&mut self, rows: u32) {
+        if let Encoder::Xlsx(sheet) = &mut self.encoder {
+            sheet.sheet_rows = rows;
+        }
+    }
+
+    /// The rows an XLSX sheet holds, header included; None for another format.
+    #[cfg(test)]
+    pub(crate) fn xlsx_sheet_rows(&self) -> Option<u32> {
+        match &self.encoder {
+            Encoder::Xlsx(sheet) => Some(sheet.sheet_rows),
+            Encoder::Text(_) => None,
+        }
     }
 
     /// Writes `text` as the next line: newlines go between lines, never after the last.

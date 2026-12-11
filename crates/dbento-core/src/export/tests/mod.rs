@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod text;
+mod xlsx;
 
 use super::{ExportFormat, ExportOptions, ExportSummary, ExportWriter};
 use crate::value::BatchBuilder;

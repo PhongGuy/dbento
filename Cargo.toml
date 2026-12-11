@@ -28,6 +28,7 @@ missing_assert_message = "warn"
 [workspace.dependencies]
 log = "0.4.34"
 roxmltree = "0.21.1"
+rust_xlsxwriter = { version = "0.105.0", default-features = false, features = ["constant_memory"] }
 percent-encoding = "2.3.2"
 rusqlite = { version = "0.43.0", features = ["bundled", "column_decltype", "limits", "hooks", "column_metadata"] }
 sqlite3-parser = "0.17.0"
@@ -61,6 +62,7 @@ minisign-verify = "=0.3.0"
 semver = "1.0.28"
 tar = { version = "=0.4.46", default-features = false }
 flate2 = "1.1.11"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 self-replace = "=1.5.1"
 wiremock = "0.6.5"
 minisign = "=0.10.0"
