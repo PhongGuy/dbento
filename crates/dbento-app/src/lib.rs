@@ -91,6 +91,7 @@ pub mod team_dialog;
 pub mod team_view;
 pub mod theme;
 pub mod tokio_bridge;
+pub mod txn;
 pub mod ui;
 pub mod update_banner;
 pub mod updates;
