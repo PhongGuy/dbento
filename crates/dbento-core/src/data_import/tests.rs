@@ -250,3 +250,256 @@ mod reader {
         ));
     }
 }
+
+mod mapping {
+    use crate::data_import::{ColumnMapping, MapError, Preview};
+    use crate::{ColumnMeta, EditColumn, EditTarget, Engine, RelationRef};
+
+    pub(super) fn col(name: &str, ty: &str, insertable: bool) -> EditColumn {
+        EditColumn::new(
+            ColumnMeta::new(name, ty, true, None, None),
+            ty.to_owned(),
+            insertable,
+        )
+    }
+    pub(super) fn target(engine: Engine, cols: Vec<EditColumn>) -> EditTarget {
+        EditTarget::new(
+            RelationRef::new("s", "t"),
+            engine,
+            cols,
+            vec![],
+            vec![],
+            false,
+        )
+    }
+    fn lite() -> EditTarget {
+        target(
+            Engine::Sqlite,
+            vec![
+                col("id", "INTEGER", true),
+                col("Name", "TEXT", true),
+                col("g", "INT", false),
+                col("pic", "BLOB", true),
+                col("raw", "", true),
+            ],
+        )
+    }
+    fn preview(columns: &[&str]) -> Preview {
+        Preview {
+            columns: columns.iter().map(|c| (*c).to_owned()).collect(),
+            rows: vec![],
+            more: false,
+        }
+    }
+    fn map(p: &[(usize, &str)]) -> ColumnMapping {
+        ColumnMapping::new(p.iter().map(|(i, c)| (*i, (*c).to_owned())).collect())
+    }
+    fn pairs(m: &ColumnMapping) -> Vec<(usize, &str)> {
+        m.pairs().iter().map(|(i, c)| (*i, c.as_str())).collect()
+    }
+
+    #[test]
+    fn by_name_ignores_case_maps_each_column_once_and_keeps_what_check_refuses() {
+        assert_eq!(
+            pairs(&ColumnMapping::by_name(
+                &preview(&["ID", "name", "other", "g"]),
+                &lite()
+            )),
+            [(0, "id"), (1, "Name"), (3, "g")]
+        );
+        let twice = ColumnMapping::by_name(&preview(&["id", "ID"]), &lite());
+        assert_eq!(pairs(&twice), [(0, "id")]);
+        assert_eq!(twice.check(&lite(), 2), Ok(()));
+    }
+
+    #[test]
+    fn by_position_skips_columns_an_import_cannot_fill() {
+        let m = ColumnMapping::by_position(
+            &preview(&["column1", "column2", "column3", "column4"]),
+            &lite(),
+        );
+        assert_eq!(pairs(&m), [(0, "id"), (1, "Name"), (2, "raw")]);
+        assert_eq!(m.check(&lite(), 4), Ok(()));
+    }
+
+    #[test]
+    fn check_refuses_each_bad_mapping() {
+        let t = lite();
+        let s = |c: &str| c.to_owned();
+        assert_eq!(map(&[]).check(&t, 2), Err(MapError::Empty));
+        assert_eq!(
+            map(&[(2, "id")]).check(&t, 2),
+            Err(MapError::NoSuchFileColumn { index: 2 })
+        );
+        assert_eq!(
+            map(&[(0, "name")]).check(&t, 2),
+            Err(MapError::UnknownColumn { column: s("name") })
+        );
+        assert_eq!(
+            map(&[(0, "id"), (1, "id")]).check(&t, 2),
+            Err(MapError::DuplicateTarget { column: s("id") })
+        );
+        assert_eq!(
+            map(&[(0, "g")]).check(&t, 2),
+            Err(MapError::NotWritable { column: s("g") })
+        );
+        assert_eq!(
+            map(&[(0, "pic")]).check(&t, 2),
+            Err(MapError::Unsupported { column: s("pic") })
+        );
+        assert_eq!(map(&[(0, "raw"), (0, "id")]).check(&t, 1), Ok(()));
+        let pg = target(Engine::Postgres, vec![col_of("b", "pg_catalog.bytea")]);
+        assert_eq!(map(&[(0, "b")]).check(&pg, 1), Ok(()));
+        let my = target(
+            Engine::Mysql,
+            vec![col_of("b", "varbinary(4)"), col_of("v", "varchar(4)")],
+        );
+        assert_eq!(
+            map(&[(0, "b")]).check(&my, 1),
+            Err(MapError::Unsupported { column: s("b") })
+        );
+        assert_eq!(map(&[(0, "v")]).check(&my, 1), Ok(()));
+        assert_eq!(
+            MapError::NoSuchFileColumn { index: 2 }.to_string(),
+            "the file has no column 3"
+        );
+    }
+    fn col_of(name: &str, ty: &str) -> EditColumn {
+        col(name, ty, true)
+    }
+}
+
+mod insert {
+    use super::mapping::{col, target};
+    use crate::data_import::insert::{column_named, insert_rows, row_error, rows_per_batch};
+    use crate::rowedit::Param;
+    use crate::{EditTarget, Engine, RelationRef};
+
+    fn t(s: &str) -> Option<String> {
+        Some(s.to_owned())
+    }
+    fn names(n: &[&str]) -> Vec<String> {
+        n.iter().map(|c| (*c).to_owned()).collect()
+    }
+    fn text(s: &str) -> Param {
+        Param::Text(s.to_owned())
+    }
+
+    #[test]
+    fn each_engine_binds_its_own_way() {
+        let pg = EditTarget::new(
+            RelationRef::new("app", "My T"),
+            Engine::Postgres,
+            vec![
+                col("id", "pg_catalog.int4", true),
+                col("v", "pg_catalog.\"varchar\"", true),
+            ],
+            vec![],
+            vec![],
+            false,
+        );
+        let ins = insert_rows(
+            &pg,
+            &names(&["id", "v"]),
+            &[vec![t("1"), t("a")], vec![t("2"), None]],
+        );
+        assert_eq!(
+            ins.sql,
+            "INSERT INTO app.\"My T\" (id, v) VALUES ($1::text::pg_catalog.int4, \
+            $2::text::pg_catalog.\"varchar\"), ($3::text::pg_catalog.int4, NULL::pg_catalog.\"varchar\")"
+        );
+        assert_eq!(ins.params, [text("1"), text("a"), text("2")]);
+        let lite = EditTarget::new(
+            RelationRef::new("main", "t"),
+            Engine::Sqlite,
+            vec![col("id", "INTEGER", true), col("name", "TEXT", true)],
+            vec![],
+            vec![],
+            false,
+        );
+        let ins = insert_rows(
+            &lite,
+            &names(&["id", "name"]),
+            &[vec![t("1"), t("a")], vec![None, t("b")]],
+        );
+        assert_eq!(
+            ins.sql,
+            "INSERT INTO main.t (id, name) VALUES (?1, ?2), (NULL, ?3)"
+        );
+        assert_eq!(ins.params, [text("1"), text("a"), text("b")]);
+        let my = target(
+            Engine::Mysql,
+            vec![col("id", "int", true), col("v", "varchar(3)", true)],
+        );
+        let ins = insert_rows(&my, &names(&["id", "v"]), &[vec![t("1"), None]]);
+        assert_eq!(
+            (ins.sql.as_str(), ins.params),
+            (
+                "INSERT INTO `s`.`t` (`id`, `v`) VALUES (?, NULL)",
+                vec![text("1")]
+            )
+        );
+    }
+
+    #[test]
+    fn batches_stay_under_each_parameter_limit() {
+        assert_eq!(rows_per_batch(Engine::Postgres, 2), 500);
+        assert_eq!(rows_per_batch(Engine::Postgres, 200), 327);
+        assert_eq!(rows_per_batch(Engine::Sqlite, 200), 163);
+        assert_eq!(rows_per_batch(Engine::Mysql, 1000), 65);
+        assert_eq!(rows_per_batch(Engine::Sqlite, 40_000), 1);
+    }
+
+    #[test]
+    fn value_refusals_are_replayed_and_others_are_not() {
+        for (engine, code, state, replay) in [
+            (Engine::Postgres, "22P02", None, true),
+            (Engine::Postgres, "23505", None, true),
+            (Engine::Postgres, "55000", None, false),
+            (Engine::Postgres, "42809", None, false),
+            (Engine::Sqlite, "1555", None, true),
+            (Engine::Sqlite, "3091", None, true),
+            (Engine::Sqlite, "20", None, true),
+            (Engine::Sqlite, "1", None, false),
+            (Engine::Mysql, "1062", Some("23000"), true),
+            (Engine::Mysql, "1406", Some("22001"), true),
+            (Engine::Mysql, "1366", Some("HY000"), true),
+            (Engine::Mysql, "1393", Some("HY000"), false),
+        ] {
+            assert_eq!(row_error(engine, code, state), replay, "{engine:?} {code}");
+        }
+    }
+
+    #[test]
+    fn the_column_a_message_names() {
+        let cols = names(&["id", "n", "abc"]);
+        for (message, want) in [
+            (
+                "null value in column \"n\" of relation \"t\" violates not-null constraint",
+                Some("n"),
+            ),
+            (
+                "Incorrect integer value: 'abc' for column 'n' at row 1",
+                Some("n"),
+            ),
+            (
+                "Incorrect integer value: 'abc' for column `db`.`t`.`n` at row 1",
+                Some("n"),
+            ),
+            ("cannot store TEXT value in INTEGER column t.n", Some("n")),
+            ("UNIQUE constraint failed: t.id", Some("id")),
+            (
+                "duplicate key value violates unique constraint \"t_pkey\"",
+                None,
+            ),
+            ("Duplicate entry '1' for key 't.PRIMARY'", None),
+            ("NOT NULL constraint failed: t.nn", None),
+        ] {
+            assert_eq!(
+                column_named(message, "t", &cols).as_deref(),
+                want,
+                "{message}"
+            );
+        }
+    }
+}

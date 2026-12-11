@@ -30,6 +30,7 @@ mod client_cert;
 mod column_source;
 mod connect_refused;
 mod connection_form;
+mod data_import_sqlite;
 mod databases;
 mod datagrip_config_dirs;
 mod datagrip_folders;

@@ -9,6 +9,10 @@ use std::path::Path;
 use crate::EditValue;
 
 pub(crate) mod csv;
+pub(crate) mod insert;
+mod mapping;
+
+pub use mapping::{ColumnMapping, MapError};
 
 #[cfg(test)]
 mod tests;
