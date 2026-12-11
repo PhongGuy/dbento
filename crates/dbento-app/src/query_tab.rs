@@ -10,9 +10,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use dbento_core::{
-    ConnectionConfig, Engine, EnvUse, ExplainError, ExplainMode, ObjectKey, QueryLanguage,
-    ReadOnlyEnforcement, RelationRef, Unguarded, Workspace, WriteQuestion, display_key,
-    explain_request, explainable_list, read_only_residual,
+    ConnectionConfig, Engine, EnvUse, ExplainError, ExplainMode, ObjectKey, ParamValues,
+    QueryLanguage, ReadOnlyEnforcement, RelationRef, Unguarded, Workspace, WriteQuestion,
+    display_key, explain_request, explainable_list, placeholders, read_only_residual,
 };
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -49,6 +49,8 @@ use crate::message_view::{Follow, GroupRow, MessageView, Panel, dropped_text};
 use crate::nav::NavHistory;
 use crate::object_view::{ObjectView, PreviewMode};
 use crate::objects::s3_url;
+use crate::param_memory::{MemoryKey, ParamMemory};
+use crate::params_dialog::{ParamRow, ask_params};
 use crate::pick_row::{ConnectionPick, pick_row, pickable_connections};
 use crate::results_pane::{
     EditConnection, OpenTable, ResultsPane, RetargetEnv, RetryConnect, skip_notice,
@@ -56,7 +58,7 @@ use crate::results_pane::{
 use crate::run_target::run_range;
 use crate::sidebar::{Sidebar, color_name, tag_color};
 use crate::status_bar::run_elapsed;
-use crate::tab_model::{Discard, Fence, ROW_LIMITS, TabModel, fence_text};
+use crate::tab_model::{Discard, Fence, ParamAsk, ROW_LIMITS, TabModel, fence_text};
 use crate::workspace_reload::DiskBanner;
 use crate::{staged, theme, ui, update_banner};
 
@@ -656,6 +658,10 @@ pub struct QueryTab {
     prompting: Option<u64>,
     /// The id of the discard question whose dialog is on screen.
     discarding: Option<u64>,
+    /// The parameter question whose dialog is on screen.
+    asking_params: Option<ParamAsk>,
+    /// Why the last run's placeholders could not be asked for, shown once and cleared.
+    param_warning: Option<String>,
     // The text this tab last matched on disk or was generated with; empty for a fresh tab.
     baseline: String,
     // The file this tab edits; None until first saved.
@@ -742,6 +748,7 @@ impl QueryTab {
             this.sync_confirm(window, cx);
             this.sync_apply(window, cx);
             this.sync_discard(window, cx);
+            this.sync_params(window, cx);
         });
         // Any user edit leaves the browse SQL behind, so the tab stops browsing for good,
         // once staged edits are discarded.
@@ -826,6 +833,8 @@ impl QueryTab {
             asking: None,
             prompting: None,
             discarding: None,
+            asking_params: None,
+            param_warning: None,
             baseline: String::new(),
             file: None,
             disk: None,
@@ -1322,7 +1331,7 @@ impl QueryTab {
     pub fn run_all(&mut self, cx: &mut Context<Self>) {
         self.dismiss_completion(cx);
         let sql = self.editor.read(cx).value().to_string();
-        self.model.update(cx, |m, cx| m.request_run(sql, cx));
+        self.run_asking(sql, 0, cx);
     }
 
     /// Runs the selection, else the statement at the caret; an editor without a statement
@@ -1335,8 +1344,31 @@ impl QueryTab {
             return;
         };
         let (sql, start) = (text[range.clone()].to_owned(), range.start);
-        self.model
-            .update(cx, |m, cx| m.request_run_at(sql, start, cx));
+        self.run_asking(sql, start, cx);
+    }
+
+    // Runs text without placeholders at once; text with them waits on the prompt for values,
+    // and text whose placeholders cannot be numbered runs nothing and warns.
+    fn run_asking(&mut self, sql: String, start: usize, cx: &mut Context<Self>) {
+        match placeholders(self.session_conn.engine(), &sql) {
+            Ok(found) if found.is_empty() => {
+                self.model
+                    .update(cx, |m, cx| m.request_run_at(sql, start, cx));
+            }
+            Ok(placeholders) => {
+                let ask = ParamAsk {
+                    sql,
+                    start,
+                    placeholders,
+                };
+                self.model.update(cx, |m, cx| m.ask_params(ask, cx));
+            }
+            Err(e) => {
+                self.param_warning = Some(e.to_string());
+                // The warning needs the window, which the model's observer brings.
+                self.model.update(cx, |_, cx| cx.notify());
+            }
+        }
     }
 
     /// Explains the selection, else the statement at the caret, in `mode`. A statement that
@@ -1549,6 +1581,68 @@ impl QueryTab {
 }
 
 impl QueryTab {
+    /// What this tab's parameter values are remembered under: its file, else the tab itself.
+    fn param_key(&self, cx: &Context<Self>) -> MemoryKey {
+        match &self.file {
+            Some(FileBinding::Saved(path) | FileBinding::Outside(path)) => {
+                MemoryKey::File(path.clone())
+            }
+            None => MemoryKey::Tab(cx.entity_id().as_u64()),
+        }
+    }
+
+    /// Shows a stashed placeholder warning, opens the prompt for a new parameter question
+    /// and closes one whose question went away. A prompt closed unanswered cancels the run.
+    fn sync_params(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.param_warning.take() {
+            let kind = ui::NoticeKind::Warning;
+            ui::notice(window, cx, ui::Notice { text, kind });
+        }
+        let pending = self.model.read(cx).params_ask().cloned();
+        if self.asking_params.is_some() && self.asking_params != pending {
+            self.asking_params = None;
+            window.close_dialog(cx);
+        }
+        let Some(ask) = pending else {
+            return;
+        };
+        if self.asking_params.as_ref() == Some(&ask) {
+            return;
+        }
+        self.asking_params = Some(ask.clone());
+        let key = self.param_key(cx);
+        let known = cx.default_global::<ParamMemory>().recall(&key);
+        let rows = (ask.placeholders.iter())
+            .map(|p| ParamRow {
+                label: p.label.clone(),
+                prefill: known.get(&p.name).cloned(),
+            })
+            .collect();
+        let reply = ask_params(rows, window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let reply = reply.recv().await.ok();
+            let _ = this.update(cx, |this, cx| {
+                if this.asking_params.as_ref() == Some(&ask) {
+                    this.asking_params = None;
+                }
+                // Answer only the question this dialog asked; a later one has its own.
+                if this.model.read(cx).params_ask() != Some(&ask) {
+                    return;
+                }
+                let values = reply.map(|values| {
+                    let mut out = ParamValues::default();
+                    for (p, v) in ask.placeholders.iter().zip(values) {
+                        out.set(p.name.clone(), v);
+                    }
+                    cx.default_global::<ParamMemory>().remember(key, &out);
+                    out
+                });
+                this.model.update(cx, |m, cx| m.answer_params(values, cx));
+            });
+        })
+        .detach();
+    }
+
     /// Whether this tab's Commit or Roll back dialog is on screen.
     pub fn apply_dialog_open(&self) -> bool {
         self.prompting.is_some()
