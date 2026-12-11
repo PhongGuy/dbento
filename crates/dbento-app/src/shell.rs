@@ -8888,13 +8888,14 @@ fn folder_named(
     Ok(path)
 }
 
-// Describes table `rel` of the spec's connection on a session of its own, with its secrets and
-// SSH settings; an unknown host key asks once and retries. Any failure is the text to show.
+// Describes table `rel` on a read-only catalog session of the spec's connection, with its
+// timeout, secrets and SSH settings; an unknown host key asks once and retries. A failure is
+// the text to show.
 async fn describe_import(spec: RunnerSpec, rel: RelationRef) -> Result<EditTarget, String> {
     let found = runner::resolve(&spec).await?;
     let options = runner::shared_options(
         &spec,
-        SessionOptions::default(),
+        crate::catalog::catalog_options(found.conn.statement_timeout()),
         found.ca,
         found.key_passphrase,
         found.proxy_secret,

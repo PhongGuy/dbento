@@ -2896,12 +2896,14 @@ impl TabModel {
         // a changed shape lands as None.
         let work = tokio_bridge::spawn(cx, async move {
             let found = runner::resolve(&spec).await?;
-            let mut options = catalog_options(found.conn.statement_timeout());
-            options.untrusted_file = spec.untrusted_file;
-            options.key_passphrase = found.key_passphrase;
-            options.ca = found.ca;
-            options.proxy_secret = found.proxy_secret;
-            spec.ssh.apply_shared(&mut options, found.ssh_secrets);
+            let options = runner::shared_options(
+                &spec,
+                catalog_options(found.conn.statement_timeout()),
+                found.ca,
+                found.key_passphrase,
+                found.proxy_secret,
+                found.ssh_secrets,
+            );
             // The first connect may meet an unknown host key; the second, in `reread`, then
             // finds it trusted.
             let attempt = || {
