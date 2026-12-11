@@ -291,6 +291,7 @@ mod updates;
 mod user_keymap;
 mod version;
 mod whole_export_model;
+mod whole_export_view;
 mod widths;
 mod window_identity;
 mod workspace_banner;
