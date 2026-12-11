@@ -4,7 +4,7 @@ use dbento_app::plan_view::PlanView;
 use dbento_app::results::ResultStore;
 use dbento_app::results_pane::{ResultMark, displayed, result_mark, summary};
 use dbento_app::runner::{StatementEnd, StopReason};
-use dbento_app::status_bar::{StatusMark, status_mark, status_subject};
+use dbento_app::status_bar::{StatusMark, status_mark};
 use dbento_app::tab_model::{PlanResult, StatementResult};
 use dbento_core::{ColumnInfo, Engine, ExecuteError, ExplainMode};
 use gpui_kit::TestAppContext;
@@ -65,15 +65,32 @@ fn a_skipped_statement_says_skipped_on_its_tab_and_body(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
-fn a_skipped_statement_is_the_status_subject_without_a_check(cx: &mut TestAppContext) {
+fn a_picked_skipped_statement_is_the_status_subject_without_a_check(cx: &mut TestAppContext) {
     let o = cancelled_at_question(cx);
+    // With no pick the bar describes what the grid shows: the SELECT's rows.
+    let grid = o
+        .model(cx)
+        .read_with(cx, |m, _| displayed(m.results(), None));
+    assert_eq!(grid, Some(0), "the grid opens on the rows");
+    assert_eq!(
+        label_of(cx, o.win, "status-statement").as_deref(),
+        Some("SELECT x FROM t;")
+    );
+    click_id(cx, o.win, ("statement-result", 1usize));
+    assert_eq!(
+        label_of(cx, o.win, "status-statement").as_deref(),
+        Some("UPDATE t SET x = 0"),
+        "the picked skipped statement is the subject"
+    );
+    assert!(
+        !present(cx, o.win, "status-rows"),
+        "a skipped statement has no rows"
+    );
     o.model(cx).read_with(cx, |m, _| {
-        let results = m.results();
-        let ix = status_subject(results, Some(0)).unwrap();
-        assert_eq!(ix, 1);
         assert_eq!(
-            status_mark(results[ix].store.end(), false),
-            StatusMark::Neutral
+            status_mark(m.results()[1].store.end(), false),
+            StatusMark::Neutral,
+            "skipped is neither a failure nor a success"
         );
     });
 }
