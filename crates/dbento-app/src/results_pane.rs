@@ -1406,16 +1406,21 @@ impl ResultsPane {
             stmt,
             window,
             cx,
-            Self::finish_insert_copy,
+            move |p, engine, table, names, window, cx| {
+                // The copy reads the grid's selection, which another shown result does not hold.
+                if p.table.read(cx).delegate().stmt == stmt {
+                    p.finish_insert_copy(engine, table, names, window, cx);
+                }
+            },
             insert_copy_failed,
         );
     }
 
     /// Resolves which table column each of result `stmt`'s columns writes, as Copy as INSERT does:
     /// at once from `named_source_columns` or the epoch rule, else through `model.source_columns`.
-    /// After every await, and before calling `then` or `failed`, it re-checks that the run id and
-    /// the shown statement are still the ones it started with; if either changed, it drops the
-    /// request silently, a failed answer included. A failed answer for the current run calls `failed`.
+    /// After every await, and before calling `then` or `failed`, it re-checks that the run id is
+    /// still the one it started with; if not, it drops the request silently, a failed answer
+    /// included. A failed answer for the current run calls `failed`.
     fn with_insert_columns(
         &mut self,
         stmt: usize,
@@ -1439,16 +1444,13 @@ impl ResultsPane {
             return;
         };
         let columns: Arc<[ColumnInfo]> = result.store.columns().into();
-        let shown = (m.run_id(), stmt);
+        let run = m.run_id();
         // Only the session the result ran on can name its sources: another connection's
         // catalog reads the same OIDs as other tables, so the result's own labels stand.
         let names = named_source_columns(&table, &columns).or_else(|| {
             (result.epoch != m.epoch())
                 .then(|| columns.iter().map(|c| Some(c.name().to_owned())).collect())
         });
-        if self.shown_result(cx) != shown {
-            return;
-        }
         if let Some(names) = names {
             then(self, engine, table, names, window, cx);
             return;
@@ -1466,7 +1468,7 @@ impl ResultsPane {
             let named =
                 (answer.recv().await).unwrap_or_else(|_| Err("wait for the run to finish".into()));
             let _ = this.update_in(cx, |p, window, cx| {
-                if p.shown_result(cx) != shown {
+                if p.model.read(cx).run_id() != run {
                     return;
                 }
                 match named {
@@ -1476,14 +1478,6 @@ impl ResultsPane {
             });
         })
         .detach();
-    }
-
-    /// The current run id and the statement the grid shows.
-    fn shown_result(&self, cx: &App) -> (u64, usize) {
-        (
-            self.model.read(cx).run_id(),
-            self.table.read(cx).delegate().stmt,
-        )
     }
 
     /// Copies the selection into `table` with result columns written as `columns` names them;
@@ -1582,8 +1576,9 @@ impl ResultsPane {
     }
 
     /// Exports result `stmt` of run `run` to `path` as SQL INSERT into its single table, once
-    /// its columns are named. A run that replaced the result meanwhile drops it silently, as
-    /// Copy as INSERT does; a result with no table, or none of its columns, says so instead.
+    /// its columns are named. A run that replaced the result while the dialog was open fails it
+    /// as it fails every format; one that replaces it while the columns are named drops it
+    /// silently, as Copy as INSERT does. A result with no table, or none of its columns, says so.
     fn export_as_insert(
         &mut self,
         stmt: usize,
@@ -1594,7 +1589,7 @@ impl ResultsPane {
     ) {
         let m = self.model.read(cx);
         if m.run_id() != run {
-            return;
+            return warn(CHANGED_WHILE_CHOOSING.to_owned(), window, cx);
         }
         let file = file_label(&path);
         if insert_table(m, stmt).is_none() {
@@ -1646,8 +1641,7 @@ impl ResultsPane {
             .filter(|_| m.run_id() == run)
             .map(|r| &r.store)
         else {
-            let text = "Export failed: the result changed while choosing the file".to_owned();
-            return warn(text, window, cx);
+            return warn(CHANGED_WHILE_CHOOSING.to_owned(), window, cx);
         };
         let rest = match (m.cap_view(stmt), store.end()) {
             (Some(CapView::Parked { .. }), _) => Rest::Fetchable,
@@ -3580,6 +3574,9 @@ fn grid_menu(
     }
     menu
 }
+
+/// The notice for an export whose result a new run replaced while the save dialog was open.
+const CHANGED_WHILE_CHOOSING: &str = "Export failed: the result changed while choosing the file";
 
 /// Shows `text` as a warning notice.
 fn warn(text: String, window: &mut Window, cx: &mut App) {

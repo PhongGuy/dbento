@@ -159,6 +159,28 @@ fn runtime(cx: &mut TestAppContext) -> tokio::runtime::Handle {
     cx.update(|cx| dbento_app::tokio_bridge::handle(cx))
 }
 
+/// Showing another result while the save dialog is open still exports the one asked for, as
+/// SQL INSERT too: only a new run drops an export.
+#[gpui_kit::test]
+fn a_sql_export_survives_showing_another_result_meanwhile(cx: &mut TestAppContext) {
+    let o = opened(cx, TABLE, "", 0);
+    o.run(cx, "SELECT 1 AS a; SELECT id, name FROM t ORDER BY id");
+    o.idle(cx);
+    let out = o.files.path().join("t.sql");
+    let target = out.clone();
+    cx.update_window(o.win, |_, w, cx| w.click("result-export", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(o.win, |_, w, cx| w.click(("statement-result", 0usize), cx))
+        .unwrap();
+    cx.simulate_new_path_selection(move |_| Some(target));
+    wait_real(cx, "the file", |_| out.exists());
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        "INSERT INTO main.t (id, name) VALUES (1, 'b');\nINSERT INTO main.t (id, name) VALUES (2, 'a');\n"
+    );
+}
+
 /// A Postgres pane with table `t` made by `setup`, `sql` run and finished; the files folder kept.
 /// The caller holds `rt.enter()` for the whole test, since a container's drop needs a runtime.
 fn pg_pane(
@@ -213,8 +235,39 @@ fn a_postgres_insert_export_resolves_aliases_through_the_catalog(cx: &mut TestAp
     );
 }
 
+/// A run that replaces the result while the save dialog is open fails an INSERT export with
+/// the notice every other format gives, and writes nothing.
+#[gpui_kit::test]
+fn a_new_run_while_choosing_the_file_fails_an_insert_export(cx: &mut TestAppContext) {
+    let rt = runtime(cx);
+    let _enter = rt.enter();
+    let (_db, _dir, files, win, model) = pg_pane(
+        cx,
+        &rt,
+        "CREATE TABLE t(a int); INSERT INTO t VALUES (1);",
+        "SELECT a AS n FROM t",
+    );
+    let out = files.path().join("t.sql");
+    let target = out.clone();
+    cx.update_window(win, |_, w, cx| w.click("result-export", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.simulate_new_path_selection(move |_| Some(target));
+    // The dialog's answer is read on a later tick, so the new run starts first.
+    model.update(cx, |m, cx| m.run("SELECT 2 AS z".into(), cx));
+    wait_real(cx, "the new run", |cx| {
+        model.read_with(cx, |m, _| !m.running())
+    });
+    cx.run_until_parked();
+    assert!(!out.exists(), "no file for a replaced result");
+    assert_eq!(
+        label_of(cx, win, "notice").as_deref(),
+        Some("Export failed: the result changed while choosing the file")
+    );
+}
+
 /// A run that replaces the result while its INSERT columns are being named drops the export
-/// silently, as copy drops its INSERT.
+/// silently once the catalog answers, as copy drops its INSERT.
 #[gpui_kit::test]
 fn a_new_run_during_insert_resolution_drops_the_export(cx: &mut TestAppContext) {
     let rt = runtime(cx);
@@ -231,7 +284,9 @@ fn a_new_run_during_insert_resolution_drops_the_export(cx: &mut TestAppContext) 
         .unwrap();
     cx.run_until_parked();
     cx.simulate_new_path_selection(move |_| Some(target));
-    // The catalog answer crosses threads, so the new run lands before the pane reads it.
+    // The dialog's answer sends the alias to the catalog, whose answer crosses threads, so the
+    // new run starts before the pane reads it.
+    cx.run_until_parked();
     model.update(cx, |m, cx| m.run("SELECT 2 AS z".into(), cx));
     wait_real(cx, "the new run", |cx| {
         model.read_with(cx, |m, _| !m.running())
