@@ -34,6 +34,8 @@ pub mod history;
 pub mod history_panel;
 pub mod host_keys;
 pub mod identity;
+pub mod import_data;
+pub mod import_view;
 pub mod inspector;
 pub mod key_view;
 pub mod keymap;
