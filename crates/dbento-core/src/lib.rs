@@ -23,8 +23,8 @@ pub use workspace::{
     AiConfig, AuthLevel, Color, ConnectionConfig, Databases, DurationError, Engine, Folder,
     FormattedDuration, HiddenColumn, InitError, JumpSpec, MAX_QUERY_FILE_BYTES, OpenError,
     ProxyConfig, ProxyKind, QueryFileError, ResolveError, SavedQuery, SecretPin, SecretSource,
-    SshAuth, SshConfig, TlsMode, Workspace, format_duration, is_env_secret_name, parse_duration,
-    proxy_engine, read_text_file, valid_database_name, write_text_atomic,
+    SshAuth, SshConfig, TlsMode, TransactionMode, Workspace, format_duration, is_env_secret_name,
+    parse_duration, proxy_engine, read_text_file, valid_database_name, write_text_atomic,
 };
 
 #[cfg(unix)]

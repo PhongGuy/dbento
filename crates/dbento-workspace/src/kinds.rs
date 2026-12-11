@@ -27,6 +27,8 @@ pub struct Capabilities {
     pub key_browser: bool,
     /// Buckets and prefixes can be listed, and objects read and downloaded.
     pub object_browser: bool,
+    /// The app can hold a transaction open across statements and report its state.
+    pub manual_transactions: bool,
 }
 
 /// The language a connection's query text is written in.
