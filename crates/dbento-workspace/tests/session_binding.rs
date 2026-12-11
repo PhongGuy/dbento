@@ -299,3 +299,10 @@ fn a_profile_is_bound_only_when_present() {
     pair_differs("profile", &dev, &format!("{bare}profile = \"prod\"\n"));
     pair_differs("profile against the chain", bare, &dev);
 }
+
+#[test]
+fn confirm_writes_is_a_label() {
+    let (a, b) = (conn(SQL), conn(&format!("{SQL}confirm_writes = true\n")));
+    pair_same("confirm_writes", &a, &b);
+    assert!(a.differing_keys(&b).is_empty());
+}

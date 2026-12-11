@@ -17,11 +17,11 @@ use dbento_core::{
     QueryLanguage, RelationKind, RelationRef, RenameMatch, SavedQuery, Secret, SecretError,
     SecretKey, ServerUrl, SessionOptions, Sort, SyncState, WatchEvent, Workspace, WorkspaceItem,
     WorkspaceWatcher, WriteError, ai_follow, ai_guidance, apply_ai_follow, apply_proxy_follow,
-    connect, display_key, file_session_dir, file_workspace, migrate_legacy_passwords, move_secret,
-    plan_edit, probe_writable, proxy_follow, proxy_secret_for, read_text_file,
-    resolve_key_passphrase, resolve_secret, secret_env_var, secret_renames, seen_text,
-    seen_workspace, sniff, suggested_file_name, team_logout, tls_key_is_encrypted, trust_host_key,
-    write_text_atomic,
+    bind_ca, bind_key_from_disk, connect, display_key, file_session_dir, file_workspace,
+    migrate_legacy_passwords, move_secret, plan_edit, probe_writable, proxy_follow,
+    proxy_secret_for, read_ca, read_text_file, resolve_key_passphrase, resolve_secret,
+    secret_env_var, secret_renames, seen_text, seen_workspace, sniff, suggested_file_name,
+    team_logout, tls_key_is_encrypted, trust_host_key, write_text_atomic,
 };
 use futures_util::FutureExt as _;
 use futures_util::future::{BoxFuture, Either, Shared, join, join_all, select};
@@ -90,8 +90,8 @@ use crate::query_files::{ask_name, name_problem, not_a_script, query_rel, save_t
 use crate::query_tab::{FileBinding, QueryTab, QueryTabEvent, TOOLBAR_HEIGHT, toolbar_level};
 use crate::recent_tabs::Recent;
 use crate::rename_secret::{
-    adopt_held, env_lines, env_notice, move_ask, not_moved_text, probe, rename_keys, stays_line,
-    still_renamed,
+    adopt_held, bind_rename_keys, env_lines, env_notice, move_ask, not_moved_text, probe,
+    rename_keys, stays_line, still_renamed,
 };
 use crate::restore::plan_restore;
 use crate::results_pane::ResultView;
@@ -745,9 +745,13 @@ impl Shell {
             .map(|u| {
                 vec![
                     cx.observe(&u, |_, _, cx| cx.notify()),
-                    cx.subscribe_in(&u, window, |_, _, event, window, cx| match event {
+                    // Open Settings shows the report under Check now, so a toast would repeat
+                    // it; whether Settings is open is decided when the report lands.
+                    cx.subscribe_in(&u, window, |this, _, event, window, cx| match event {
                         UpdatesEvent::Reported(report) => {
-                            ui::notice(window, cx, updates::report_notice(report))
+                            if this.settings_view.is_none() {
+                                ui::notice(window, cx, updates::report_notice(report))
+                            }
                         }
                     }),
                 ]
@@ -1292,7 +1296,7 @@ impl Shell {
                     draft: tab.draft_id().unwrap_or_default().to_owned(),
                     file: tab.file().map(Path::to_path_buf),
                     outside_file: tab.outside_file().map(Path::to_path_buf),
-                    table: tab.origin().map(|rel| table_state(rel, model)),
+                    table: tab.origin().map(|rel| table_state(rel, tab, cx)),
                     number: tab.number(),
                 }
             })
@@ -4382,9 +4386,17 @@ impl Shell {
                     secret_renames(&old, &new)
                         .into_iter()
                         .map(|r| {
+                            // The password and AI pairs bind to their CA first; an unreadable
+                            // CA reports as a failed probe, so nothing moves.
                             let keys = rename_keys(&old, &new, &r, home.as_ref());
+                            let (keys, held) = match bind_rename_keys(keys.clone()) {
+                                Ok(bound) => {
+                                    let held = probe(&*probing, &bound);
+                                    (bound, held)
+                                }
+                                Err(e) => (keys, Err(e)),
+                            };
                             let asked = new.declared(&r.to).cloned();
-                            let held = probe(&*probing, &keys);
                             (r, keys, asked, held)
                         })
                         .collect::<Vec<_>>()
@@ -5018,10 +5030,11 @@ impl Shell {
                     if secret.expose().is_empty() {
                         return;
                     }
-                    // The keychain call can block, so it runs off the UI thread.
+                    // The keychain call and the CA read can block, so they run off the UI thread;
+                    // the key binds to the CA a connect will release it under.
                     let stored = cx
                         .background_executor()
-                        .spawn(async move { store.set(&key, &secret) })
+                        .spawn(async move { store.set(&bind_key_from_disk(&key)?, &secret) })
                         .await;
                     let _ = match stored {
                         Ok(()) => {
@@ -6140,28 +6153,35 @@ impl Shell {
                 .await
                 .map_err(|e| e.to_string())??
             };
-            let secret = match typed {
-                Some(typed) => Some(typed),
-                None => {
-                    let (plan, name) = (Arc::clone(&plan), name.clone());
-                    let (store, env) = (Arc::clone(&store), Arc::clone(&env));
-                    let targets = Arc::clone(&ssh.env_targets);
-                    tokio::task::spawn_blocking(move || {
-                        let ws = plan.workspace();
-                        let conn = ws.connection(&name).ok_or_else(|| missing(&name))?;
-                        let found = resolve_secret(ws, &conn, &*store, &*env, &*targets)
-                            .map_err(|e| failure_line(secret_failure(&e, &conn)))?;
-                        // Only a keychain connection reads the old name's secret.
-                        match (found, renamed) {
-                            (None, Some(old)) if keychain_backed(&conn) => store
-                                .get(&SecretKey::password(ws.dir(), old, &conn.secret_pin()))
-                                .map_err(|e| e.to_string()),
-                            (found, _) => Ok(found),
+            // One read of tls_ca serves the connect and, when nothing was typed, the saved
+            // password's release, so both use the same bytes.
+            let (secret, ca) = {
+                let (plan, name) = (Arc::clone(&plan), name.clone());
+                let (store, env) = (Arc::clone(&store), Arc::clone(&env));
+                let targets = Arc::clone(&ssh.env_targets);
+                tokio::task::spawn_blocking(move || {
+                    let ws = plan.workspace();
+                    let conn = ws.connection(&name).ok_or_else(|| missing(&name))?;
+                    let ca = read_ca(&conn).map_err(|e| failure_line(secret_failure(&e, &conn)))?;
+                    if typed.is_some() {
+                        return Ok::<_, String>((typed, ca));
+                    }
+                    let found = resolve_secret(ws, &conn, ca.as_ref(), &*store, &*env, &*targets)
+                        .map_err(|e| failure_line(secret_failure(&e, &conn)))?;
+                    // Only a keychain connection reads the old name's secret.
+                    let found = match (found, renamed) {
+                        (None, Some(old)) if keychain_backed(&conn) => {
+                            let key = SecretKey::password(ws.dir(), old, &conn.secret_pin());
+                            bind_ca(&key, ca.as_ref())
+                                .and_then(|key| store.get(&key))
+                                .map_err(|e| failure_line(secret_failure(&e, &conn)))?
                         }
-                    })
-                    .await
-                    .map_err(|e| e.to_string())??
-                }
+                        (found, _) => found,
+                    };
+                    Ok((found, ca))
+                })
+                .await
+                .map_err(|e| e.to_string())??
             };
             // SSH secrets are read under the name as typed, never a rename's old name.
             let mut ssh_secrets = {
@@ -6192,6 +6212,7 @@ impl Shell {
             let conn = ws.connection(&name).ok_or_else(|| missing(&name))?;
             let mut options = SessionOptions::default();
             options.key_passphrase = key_passphrase;
+            options.ca = ca;
             options.proxy_secret = proxy_secret;
             // Signs in on its own SSH connection, so the typed login is what gets checked.
             ssh.apply(&mut options, ssh_secrets);
@@ -6703,10 +6724,11 @@ impl Shell {
         }
     }
 
-    // Deletes a stored secret no connection reads any more, off the UI thread.
+    // Deletes a stored secret no connection reads any more, off the UI thread. A CA-pinned key
+    // binds to its CA first; an unreadable CA leaves the entry and says so.
     fn remove_secret(&mut self, key: SecretKey, window: &mut Window, cx: &mut Context<Self>) {
         let store = Arc::clone(&self.services.store);
-        let removed = cx.background_spawn(async move { store.delete(&key) });
+        let removed = cx.background_spawn(async move { store.delete(&bind_key_from_disk(&key)?) });
         cx.spawn_in(window, async move |_, cx| {
             if let Err(e) = removed.await {
                 let _ = cx.update(|window, cx| {
@@ -8341,9 +8363,9 @@ fn point_at(
     tab.mark_saved(cx);
 }
 
-// Gives a restored tab its table back, with the select when `fresh` (no draft or file text).
-// A tab that still browsed defers its target to the first run, so restoring runs nothing; a
-// table gone by then fails that load and runs the SQL as a plain query.
+// Gives a restored tab its table back, with its saved browse text (else the select) when
+// `fresh` (no draft or file text). A tab that still browsed defers its target to the first
+// run, so restoring runs nothing; a table gone by then runs the SQL as a plain query.
 fn restore_table(
     tab: &mut QueryTab,
     table: &TableState,
@@ -8352,10 +8374,16 @@ fn restore_table(
     cx: &mut Context<QueryTab>,
 ) {
     let rel = RelationRef::new(&table.schema, &table.name);
-    if fresh {
-        point_at(tab, &rel, window, cx);
-    } else {
-        tab.set_origin(rel.clone());
+    let saved = table.browse.as_ref().and_then(|b| b.sql.as_deref());
+    match saved.filter(|_| fresh) {
+        // set_sql emits no Change, so the deferral set below survives it.
+        Some(sql) => {
+            tab.set_origin(rel.clone());
+            tab.set_sql(sql, window, cx);
+            tab.mark_saved(cx);
+        }
+        None if fresh => point_at(tab, &rel, window, cx),
+        None => tab.set_origin(rel.clone()),
     }
     if let Some(b) = &table.browse {
         let sort = b.sort.as_ref().map(|s| Sort::new(&s.column, s.descending));
@@ -8363,17 +8391,23 @@ fn restore_table(
         tab.model()
             .clone()
             .update(cx, |m, cx| m.defer_target(rel, browse, cx));
+        tab.results_pane()
+            .clone()
+            .update(cx, |p, cx| p.reset_filter(window, cx));
     }
 }
 
-// What the session keeps of a tab opened on `rel`: the relation and the browse it runs.
-fn table_state(rel: &RelationRef, m: &TabModel) -> TableState {
-    let browse = m.browse_settings().map(|b| BrowseSaved {
+// What the session keeps of a tab opened on `rel`: the relation and the browse it runs, with
+// the editor's text while unedited, since a deferred browse cannot rebuild it offline.
+fn table_state(rel: &RelationRef, tab: &QueryTab, cx: &App) -> TableState {
+    let sql = (!tab.edited(cx)).then(|| tab.sql(cx));
+    let browse = tab.model().read(cx).browse_settings().map(|b| BrowseSaved {
         filter: b.filter,
         sort: b.sort.map(|s| SortSaved {
             column: s.column,
             descending: s.descending,
         }),
+        sql,
     });
     TableState {
         schema: rel.schema().to_owned(),

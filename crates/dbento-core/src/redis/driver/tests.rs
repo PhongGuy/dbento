@@ -41,7 +41,7 @@ fn the_client_carries_resp3_the_db_index_and_the_login() {
         "host = \"cache.internal\"\nport = 6380\ndatabase = \"3\"\nuser = \"dbento_ro\"\ntls = \"verify\"",
     );
     let secret = Secret::new("pw");
-    let c = client(ws.declared("c").unwrap(), Some(&secret), None).unwrap();
+    let c = client(ws.declared("c").unwrap(), Some(&secret), None, None).unwrap();
     let info = c.get_connection_info();
     assert!(
         matches!(info.addr(), ConnectionAddr::TcpTls { host, port: 6380, insecure: false, .. } if host == "cache.internal")
@@ -57,7 +57,7 @@ fn the_client_carries_resp3_the_db_index_and_the_login() {
 #[test]
 fn defaults_are_localhost_6379_db0_and_the_default_user() {
     let (_d, ws) = workspace("secret = \"none\"");
-    let c = client(ws.declared("c").unwrap(), None, None).unwrap();
+    let c = client(ws.declared("c").unwrap(), None, None, None).unwrap();
     let info = c.get_connection_info();
     assert!(matches!(info.addr(), ConnectionAddr::Tcp(h, 6379) if h == "127.0.0.1"));
     assert_eq!(
@@ -67,10 +67,10 @@ fn defaults_are_localhost_6379_db0_and_the_default_user() {
 }
 
 #[test]
-fn a_missing_ca_file_is_a_tls_error() {
+fn a_tls_ca_without_its_bytes_is_a_tls_error() {
     let (_d, ws) = workspace("tls = \"verify\"\ntls_ca = \"nope.pem\"\nsecret = \"none\"");
     assert!(matches!(
-        client(ws.declared("c").unwrap(), None, None),
+        client(ws.declared("c").unwrap(), None, None, None),
         Err(ConnectError::Tls { .. })
     ));
 }
@@ -129,10 +129,15 @@ async fn the_tunneled_handshake_verifies_the_configured_host_against_tls_ca() {
             "host = \"{host}\"\ntls = \"verify\"\ntls_ca = \"ca.pem\"\nsecret = \"none\""
         ));
         std::fs::write(d.path().join("ca.pem"), &tls.ca_pem).unwrap();
+        let conn = ws.declared("c").unwrap();
+        let ca = crate::read_ca(conn).unwrap();
+        // A second, unrelated CA replaces the file: only the bytes read above may be trusted.
+        let unrelated = dbento_testkit::named_tls(&["cache.internal"]).ca_pem;
+        std::fs::write(d.path().join("ca.pem"), unrelated).unwrap();
         let (client, server_end) = tokio::io::duplex(64 * 1024);
         let acceptor = acceptor(&tls, false);
         let served = tokio::spawn(async move { acceptor.accept(server_end).await.is_ok() });
-        match tls_wrap(ws.declared("c").unwrap(), None, client).await {
+        match tls_wrap(conn, ca.as_ref(), None, client).await {
             Ok(stream) => {
                 assert!(ok, "{host} was accepted");
                 assert!(served.await.unwrap());
@@ -166,8 +171,30 @@ async fn the_tunneled_handshake_presents_the_configured_client_certificate() {
         let acceptor = acceptor(&tls, true);
         let served = tokio::spawn(async move { acceptor.accept(server_end).await.is_ok() });
         // Under TLS 1.3 the client finishes first; the server's verdict is the one that counts.
-        let wrapped = tls_wrap(ws.declared("c").unwrap(), None, client).await;
+        let conn = ws.declared("c").unwrap();
+        let ca = crate::read_ca(conn).unwrap();
+        let wrapped = tls_wrap(conn, ca.as_ref(), None, client).await;
         assert_eq!(served.await.unwrap(), ok, "pair {pair}");
         drop(wrapped);
     }
+}
+
+#[test]
+fn the_client_needs_the_ca_bytes_when_tls_ca_is_set() {
+    let (d, ws) = workspace(
+        "host = \"cache.internal\"\ntls = \"verify\"\ntls_ca = \"ca.pem\"\nsecret = \"none\"",
+    );
+    std::fs::write(
+        d.path().join("ca.pem"),
+        dbento_testkit::named_tls(&["cache.internal"]).ca_pem,
+    )
+    .unwrap();
+    let conn = ws.declared("c").unwrap();
+    let ca = crate::read_ca(conn).unwrap();
+    std::fs::remove_file(d.path().join("ca.pem")).unwrap();
+    assert!(client(conn, None, ca.as_ref(), None).is_ok());
+    assert!(matches!(
+        client(conn, None, None, None),
+        Err(ConnectError::Tls { .. })
+    ));
 }

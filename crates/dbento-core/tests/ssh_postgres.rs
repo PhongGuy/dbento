@@ -2,10 +2,10 @@
 //! the session survives it.
 use std::time::Duration;
 
-use crate::ssh_support::{password, password_login, scalar, tunnel_with};
+use crate::ssh_support::{password_login, scalar, tunnel_with};
 use crate::support::run;
-use dbento_core::{ExecuteError, Limits};
-use dbento_testkit::{SSH_PASSWORD, ssh_net};
+use dbento_core::{ExecuteError, Limits, Secret};
+use dbento_testkit::ssh_net;
 
 #[tokio::test]
 async fn both_tls_modes_cancel_through_the_tunnel() {
@@ -20,7 +20,7 @@ async fn both_tls_modes_cancel_through_the_tunnel() {
         );
         t.trust(&net);
         let mut s = t
-            .connect(&net, t.env(), password(SSH_PASSWORD))
+            .session("pg", Some(Secret::new(net.pg().password())))
             .await
             .unwrap();
         let cancel = s.cancel_handle();

@@ -51,7 +51,7 @@ use crate::ssh::{Dialer, HostKey, HostKeyProblem, SshEnv, SshLink, resolved, tun
 use crate::surreal::{cancel::SurrealCancel, driver::SurrealDriver};
 use crate::value::{ColumnInfo, ResultBatch};
 use crate::workspace::{AiConfig, ConnectionConfig, Engine, ProxyConfig, Workspace};
-use crate::{Secret, SshLinks, SshPrompter, SshSecrets};
+use crate::{CaPem, Secret, SshLinks, SshPrompter, SshSecrets};
 
 /// Per-session overrides of the connection's configuration.
 #[non_exhaustive]
@@ -63,6 +63,10 @@ pub struct SessionOptions {
     pub statement_timeout: Option<Duration>,
     /// Decrypts an encrypted `tls_key`; see [`crate::resolve_key_passphrase`].
     pub key_passphrase: Option<Secret>,
+    /// The `tls_ca` bytes from the same read that released the password ([`crate::release_secret`],
+    /// [`crate::AiSecrets::ca`]), or from [`crate::read_ca`] for a typed or absent password.
+    /// Required exactly when the connection sets `tls_ca`.
+    pub ca: Option<CaPem>,
     /// The SSH password and key passphrase; see [`crate::resolve_ssh_secrets`].
     pub ssh_secrets: SshSecrets,
     /// The proxy password, used only when the connection's proxy names a user; see
@@ -769,6 +773,8 @@ pub(crate) enum StreamItem {
 pub(crate) struct ConnectParams<'a> {
     pub(crate) conn: &'a ConnectionConfig,
     pub(crate) secret: Option<&'a Secret>,
+    /// See [`SessionOptions::ca`]; checked against `conn` and `secret` before any dial.
+    pub(crate) ca: Option<&'a CaPem>,
     pub(crate) key_passphrase: Option<&'a Secret>,
     pub(crate) ssh_secrets: SshSecrets,
     /// How the driver reaches the database; every tunnelled engine reads it.
@@ -804,6 +810,7 @@ impl<'a> ConnectParams<'a> {
         ConnectParams {
             conn,
             secret,
+            ca: None,
             key_passphrase: None,
             ssh_secrets: SshSecrets::default(),
             dialer: Dialer::Direct,
@@ -943,7 +950,34 @@ fn dialer(
     }
 }
 
-/// Opens a session on `conn`. `secret` is the resolved password, if the engine needs one.
+/// Fails closed unless the CA bytes are those of `conn`'s own `tls_ca`, and, for a secret released
+/// under a CA, those same bytes: a second read of a file swapped after release has another digest.
+/// It runs on the secret actually sent, after the AI login has taken the main one's place.
+fn check_ca(params: &ConnectParams<'_>) -> Result<(), ConnectError> {
+    let conn = params.conn;
+    let refuse = |message: &str| Err(crate::postgres::tls_error(conn, message.to_owned()));
+    // Paths stay out of these messages: an AI client sees connect errors.
+    let unread = match (conn.tls_ca(), params.ca) {
+        (Some(_), None) => Some(crate::postgres::CA_UNREAD),
+        (Some(path), Some(ca)) if ca.path() != path => {
+            Some("the CA bytes given were not read from its tls_ca file")
+        }
+        (None, Some(_)) => Some("CA bytes were given, but the connection sets no tls_ca"),
+        (Some(_), Some(_)) | (None, None) => None,
+    };
+    if let Some(why) = unread {
+        return refuse(why);
+    }
+    match params.secret.and_then(Secret::ca_digest) {
+        Some(released) if params.ca.map(CaPem::digest) != Some(released) => {
+            refuse("the tls_ca file changed after the password was released; connect again")
+        }
+        Some(_) | None => Ok(()),
+    }
+}
+
+/// Opens a session on `conn`. `secret` is the resolved password, if the engine needs one, and
+/// `opts.ca` the `tls_ca` bytes it was released with; see [`SessionOptions::ca`].
 pub async fn connect(
     ws: &Workspace,
     conn: &ConnectionConfig,
@@ -987,6 +1021,7 @@ pub async fn connect(
     let mut params = ConnectParams {
         conn,
         secret: secret.as_ref(),
+        ca: opts.ca.as_ref(),
         key_passphrase: opts.key_passphrase.as_ref(),
         ssh_secrets,
         dialer: Dialer::Direct,
@@ -1002,6 +1037,7 @@ pub async fn connect(
         mongo_dns: opts.mongo_dns,
         ai: ai.is_some(),
     };
+    check_ca(&params)?;
     // A connection with an ssh table never connects directly: the link opens first. The workspace
     // already refuses engines without a TCP server, so this refuses only an engine this build
     // lacks, before anything is dialled.

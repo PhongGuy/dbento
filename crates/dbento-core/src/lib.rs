@@ -73,7 +73,9 @@ pub mod paths;
 pub use paths::StatePaths;
 
 mod legacy_secret;
-pub use legacy_secret::{LegacyMigration, adopt_legacy_password, migrate_legacy_passwords};
+pub use legacy_secret::{
+    LegacyMigration, adopt_legacy_password, adoption_sources, migrate_legacy_passwords,
+};
 
 mod rename_secret;
 pub use rename_secret::{
@@ -83,14 +85,17 @@ pub use rename_secret::{
     seen_workspace,
 };
 
+mod ca;
+pub use ca::{CaPem, bind_ca, bind_key_from_disk, read_ca};
 mod secrets;
 pub use secrets::{
-    AiSecrets, HintAudience, MemoryStore, Secret, SecretError, SecretKey, SecretStore, SshSecrets,
-    TimedStore, ai_password_env_var, ai_secret_for, ai_session_secrets, database_env_var,
-    jump_key_passphrase_env_var, jump_password_env_var, key_passphrase_env_var, move_secret,
-    proxy_password_env_var, proxy_secret_for, resolve_key_passphrase, resolve_secret,
-    resolve_ssh_secrets, secret_env_var, secret_hint, secret_hint_for, ssh_key_passphrase_env_var,
-    ssh_password_env_var, tls_key_is_encrypted,
+    AiSecrets, HintAudience, MemoryStore, Released, Secret, SecretError, SecretKey, SecretStore,
+    SshSecrets, TimedStore, ai_password_env_var, ai_secret_for, ai_session_secrets,
+    bound_ai_password_target, bound_secret_target, database_env_var, jump_key_passphrase_env_var,
+    jump_password_env_var, key_passphrase_env_var, move_secret, proxy_password_env_var,
+    proxy_secret_for, release_secret, resolve_key_passphrase, resolve_secret, resolve_ssh_secrets,
+    secret_env_var, secret_hint, secret_hint_for, ssh_key_passphrase_env_var, ssh_password_env_var,
+    tls_key_is_encrypted,
 };
 
 #[cfg(feature = "keychain")]
@@ -142,6 +147,8 @@ pub use introspect::{
 
 mod classify;
 pub use classify::leading_keyword;
+mod write_check;
+pub use write_check::{WriteQuestion, write_question};
 mod explain;
 pub use explain::{
     Actual, ExplainError, ExplainMode, ExplainOutput, ExplainRequest, Plan, PlanNode,

@@ -32,18 +32,21 @@ use crate::browse::{BrowseEvent, and_filter};
 use crate::catalog::CatalogQuery;
 use crate::confirm::{self, ChoiceStyle};
 use crate::copy::{
-    CopyCells, CopyFormat, copy_as, insert_maps_nothing, insert_target, insert_unwritable,
+    CopyBlock, CopyCells, CopyFormat, copy_as, copy_block, insert_refusal, range_block,
+    selection_block,
 };
 use crate::export::{
     Done, Rest, chosen_path, export_format, export_notice, export_text, write_export,
 };
-use crate::grid::{ColumnView, ResultsDelegate, data_col, loaded_selection};
+use crate::grid::{ColumnView, GridSelection, ResultsDelegate, data_col, loaded_selection};
 use crate::grid_menu::{
     GridTarget, MenuEntry, MenuSection, filter_clause, filter_label, insert_table, menu_sections,
 };
 use crate::keymap::{
-    CancelCellEdit, CommitCellEdit, CommitCellEditRight, DeleteRow, EditCell, RedoEdit,
-    RunStatement, SaveEdits, SaveQuery, ToggleRowInspector, UndoEdit, chip_keys, keys_for,
+    CancelCellEdit, CommitCellEdit, CommitCellEditRight, DeleteRow, EditCell, ExtendDown,
+    ExtendEnd, ExtendHome, ExtendLeft, ExtendPageDown, ExtendPageUp, ExtendRight, ExtendUp,
+    RedoEdit, RunStatement, SaveEdits, SaveQuery, ToggleRowInspector, UndoEdit, chip_keys,
+    keys_for,
 };
 use crate::link::ConnectFailure;
 use crate::plan_view::PlanView;
@@ -381,6 +384,19 @@ impl StripActions {
     }
 }
 
+/// Where a Shift key moves the grid range's moving corner.
+#[derive(Debug, Clone, Copy)]
+enum Extend {
+    Up,
+    Down,
+    Left,
+    Right,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+}
+
 /// The data columns `view` shows, in order; None when it hides nothing, as with no view.
 fn visible_cols(view: Option<&ColumnView>) -> Option<&[usize]> {
     view.filter(|v| v.any_hidden()).map(ColumnView::visible)
@@ -456,6 +472,7 @@ impl ResultsPane {
             model: model.clone(),
             stmt: 0,
             selection: Default::default(),
+            range: None,
             editing: None,
             menu_target: Rc::clone(&menu_target),
         };
@@ -495,8 +512,15 @@ impl ResultsPane {
                         | TableSelection::Column(_)
                         | TableSelection::Cell(..)) => other,
                     };
+                    // Only the select event naming the range's own corner keeps it; any other
+                    // click, arrow or clear collapses the grid back to the kit's selection.
+                    let keep = matches!(*event, TableEvent::SelectCell(row, col)
+                        if this.range(cx).is_some_and(|r| r.focus() == (row, col)));
                     this.table.update(cx, |t, cx| {
                         t.delegate_mut().selection = sel;
+                        if !keep {
+                            t.delegate_mut().range = None;
+                        }
                         cx.notify();
                     });
                 }
@@ -721,6 +745,64 @@ impl ResultsPane {
         self.column_view(cx).map_or(sel, |v| v.full_selection(sel))
     }
 
+    /// The grid's range, while one is grown past the kit's selection.
+    fn range<'a>(&self, cx: &'a App) -> Option<&'a GridSelection> {
+        self.table.read(cx).delegate().range.as_ref()
+    }
+
+    /// How many rows the grid's range covers; 1 with no range.
+    pub fn selected_rows(&self, cx: &App) -> usize {
+        self.range(cx).map_or(1, GridSelection::row_count)
+    }
+
+    /// Moves the range's moving corner by `step`, growing it from the kit's cell or row
+    /// the first time; the far corner stays where the range began.
+    fn extend(&mut self, step: Extend, cx: &mut Context<Self>) {
+        let table = self.table.read(cx);
+        let (rows, cols) = (
+            table.delegate().rows_count(cx),
+            table.delegate().columns_count(cx),
+        );
+        let base = match table.selection() {
+            TableSelection::Cell(r, c) => (r, c),
+            TableSelection::Row(r) => (r, 0),
+            TableSelection::None | TableSelection::Column(_) => return,
+        };
+        if rows == 0 || cols < 2 {
+            return;
+        }
+        let page = table.visible_range().rows().len().max(1);
+        let mut range = table
+            .delegate()
+            .range
+            .clone()
+            .unwrap_or_else(|| GridSelection::new(base, base));
+        let (row, col) = range.focus();
+        let (last_row, last_col) = (rows - 1, cols - 1);
+        // A range begun on the gutter stays there until a key moves it right.
+        let first_col = col.min(1);
+        let next = match step {
+            Extend::Up => (row.saturating_sub(1), col),
+            Extend::Down => ((row + 1).min(last_row), col),
+            Extend::Left => (row, col.saturating_sub(1).max(first_col)),
+            Extend::Right => (row, (col + 1).min(last_col)),
+            Extend::PageUp => (row.saturating_sub(page), col),
+            Extend::PageDown => ((row + page).min(last_row), col),
+            Extend::Home => (0, col),
+            Extend::End => (last_row, col),
+        };
+        range.set_focus(next);
+        self.table.update(cx, |t, cx| {
+            t.delegate_mut().range = Some(range);
+            if t.selection() != TableSelection::Cell(next.0, next.1) {
+                t.set_selected_cell(next.0, next.1, cx);
+            }
+            t.scroll_to_row(next.0, cx);
+            t.scroll_to_col(next.1, cx);
+            cx.notify();
+        });
+    }
+
     /// The full column (data + 1) at visible table column `ix`.
     fn full_col(&self, ix: usize, cx: &App) -> usize {
         self.column_view(cx)
@@ -841,8 +923,14 @@ impl ResultsPane {
         }
     }
 
-    /// Marks the row of the selection deleted.
+    /// Marks the selection's rows deleted, every row of a range as one undo step.
     pub fn delete_selected(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(rows) = self.range(cx).map(GridSelection::rows) {
+            return self.model.update(cx, |m, cx| {
+                let at: Vec<_> = rows.into_iter().map(|r| m.grid_row(r)).collect();
+                m.delete_rows(&at, cx)
+            });
+        }
         let row = match self.table.read(cx).selection() {
             TableSelection::Row(r) | TableSelection::Cell(r, _) => r,
             TableSelection::None | TableSelection::Column(_) => return false,
@@ -926,6 +1014,9 @@ impl ResultsPane {
         let input = self.cell_editor.clone();
         self.table.update(cx, |t, cx| {
             t.delegate_mut().editing = at.map(|(r, c)| (r, c, input));
+            if at.is_some() {
+                t.delegate_mut().range = None;
+            }
             cx.notify();
         });
         cx.notify();
@@ -1143,13 +1234,14 @@ impl ResultsPane {
         &self.filter
     }
 
-    /// Puts the applied filter back into the filter input, dropping text typed over it.
+    /// Puts the applied (or deferred) filter back into the filter input, dropping text typed
+    /// over it.
     pub fn reset_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self
             .model
             .read(cx)
-            .browse()
-            .and_then(|b| b.browse().filter.clone())
+            .browse_settings()
+            .and_then(|b| b.filter)
             .unwrap_or_default();
         self.filter
             .update(cx, |s, cx| s.set_value(text, window, cx));
@@ -1278,8 +1370,16 @@ impl ResultsPane {
         headers: bool,
         cx: &mut Context<Self>,
     ) -> Option<String> {
-        let (store, sel) = self.loaded_store(cx)?;
-        let text = copy_as(store, sel, format, headers)?;
+        let text = match self.range(cx) {
+            Some(_) => {
+                let (store, block) = self.selected_block(cx)?;
+                copy_block(store, &block, format, headers)
+            }
+            None => {
+                let (store, sel) = self.loaded_store(cx)?;
+                copy_as(store, sel, format, headers)?
+            }
+        };
         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
         Some(text)
     }
@@ -1357,34 +1457,50 @@ impl ResultsPane {
         {
             return;
         }
-        let target = insert_target(engine, &table);
         let format = CopyFormat::Insert {
             engine,
             table,
             columns,
         };
-        // A value with no literal refuses the whole copy rather than leave rows out of it.
-        let refusal = self.loaded_store(cx).and_then(|(store, sel)| {
-            if insert_maps_nothing(store, sel, &format) {
-                Some(format!("no selected column comes from {target}"))
-            } else {
-                insert_unwritable(store, sel, &format)
-                    .map(|col| format!("{col} holds a value with no SQL literal"))
-            }
-        });
-        if let Some(reason) = refusal {
-            let text = format!("Nothing copied as SQL INSERT: {reason}");
-            ui::notice(
-                window,
-                cx,
-                ui::Notice {
-                    text,
-                    kind: ui::NoticeKind::Warning,
-                },
-            );
+        // The checks read the same cells the text does, and a value with no literal refuses
+        // the whole copy rather than leave rows out of it.
+        let Some((store, block)) = self.selected_block(cx) else {
             return;
+        };
+        match insert_refusal(store, &block, &format) {
+            Some(reason) => {
+                let text = format!("Nothing copied as SQL INSERT: {reason}");
+                ui::notice(
+                    window,
+                    cx,
+                    ui::Notice {
+                        text,
+                        kind: ui::NoticeKind::Warning,
+                    },
+                );
+            }
+            None => {
+                let text = copy_block(store, &block, &format, false);
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
         }
-        self.copy_selection_as(&format, false, cx);
+    }
+
+    /// The shown result's store and the loaded cells the grid's range, or else the kit's
+    /// selection, covers.
+    fn selected_block<'a>(&self, cx: &'a App) -> Option<(&'a ResultStore, CopyBlock)> {
+        let Some(range) = self.range(cx) else {
+            let (store, sel) = self.loaded_store(cx)?;
+            return Some((store, selection_block(store, sel)?));
+        };
+        let stmt = self.table.read(cx).delegate().stmt;
+        let m = self.model.read(cx);
+        let inserted = if stmt == 0 { m.edits().inserted() } else { 0 };
+        let store = &m.results().get(stmt)?.store;
+        Some((
+            store,
+            range_block(store, range, self.column_view(cx), inserted)?,
+        ))
     }
 
     /// Asks for a file in the workspace folder and writes result `stmt`'s loaded rows there,
@@ -1570,14 +1686,22 @@ impl ResultsPane {
         // The target counts every column; the kit selects by visible ones.
         match grid {
             GridTarget::Cell(row, col) => {
-                if let Some(ix) = self.table_col(col, cx) {
-                    self.table
-                        .update(cx, |t, cx| t.set_selected_cell(row, ix, cx));
+                if let Some(ix) = self.table_col(col, cx)
+                    && !self.range(cx).is_some_and(|r| r.contains(row, ix))
+                {
+                    // Dropped here, not on the select event, so the menu built now sees no range.
+                    self.table.update(cx, |t, cx| {
+                        t.delegate_mut().range = None;
+                        t.set_selected_cell(row, ix, cx);
+                    });
                 }
             }
             GridTarget::Header(col) => {
                 if let Some(ix) = self.table_col(col, cx) {
-                    self.table.update(cx, |t, cx| t.set_selected_col(ix, cx));
+                    self.table.update(cx, |t, cx| {
+                        t.delegate_mut().range = None;
+                        t.set_selected_col(ix, cx);
+                    });
                 }
             }
             GridTarget::Below => {}
@@ -1658,8 +1782,11 @@ impl ResultsPane {
                 let ix = at.and_then(|at| model.update(cx, |m, cx| m.duplicate_row(at, cx)));
                 self.select_inserted(ix, window, cx);
             }
+            // A right-click inside the range kept it, so Delete acts on all of its rows.
             "grid-menu-delete-row" => {
-                if let Some(at) = at {
+                if self.range(cx).is_some() {
+                    self.delete_selected(cx);
+                } else if let Some(at) = at {
                     model.update(cx, |m, cx| m.delete_at(at, cx));
                 }
             }
@@ -1841,6 +1968,7 @@ impl ResultsPane {
             self.drop_editor(window, cx);
             self.table.update(cx, |t, cx| {
                 t.delegate_mut().selection = TableSelection::None;
+                t.delegate_mut().range = None;
                 t.delegate_mut().editing = None;
                 t.clear_selection(cx);
             });
@@ -1871,6 +1999,7 @@ impl ResultsPane {
                 t.delegate_mut().stmt = stmt;
                 // The kit keeps its selection across a refresh; a new result starts unselected.
                 t.delegate_mut().selection = TableSelection::None;
+                t.delegate_mut().range = None;
                 t.delegate_mut().editing = None;
                 t.clear_selection(cx);
                 t.refresh(cx);
@@ -1888,6 +2017,7 @@ impl ResultsPane {
             self.table.update(cx, |t, cx| {
                 if moved {
                     t.delegate_mut().selection = TableSelection::None;
+                    t.delegate_mut().range = None;
                     t.delegate_mut().editing = None;
                     t.clear_selection(cx);
                 }
@@ -1901,6 +2031,7 @@ impl ResultsPane {
             self.drop_editor(window, cx);
             self.table.update(cx, |t, cx| {
                 t.delegate_mut().selection = TableSelection::None;
+                t.delegate_mut().range = None;
                 t.delegate_mut().editing = None;
                 t.clear_selection(cx);
             });
@@ -2666,12 +2797,11 @@ impl Render for ResultsPane {
             theme.secondary_hover,
         );
         let (mono, mono_size) = (theme.mono_font_family.clone(), theme.mono_font_size);
-        let filter_row = self
-            .model
-            .read(cx)
-            .browse()
-            .is_some()
-            .then(|| self.filter_row(cx));
+        let shows_filter = {
+            let m = self.model.read(cx);
+            m.browse().is_some() || m.deferred_target().is_some()
+        };
+        let filter_row = shows_filter.then(|| self.filter_row(cx));
         let (edit_strip, banner) = (self.edit_strip(cx), self.edit_banner(cx));
         let kept = self.kept_band(cx);
         let export = self.export_button(cx);
@@ -2772,12 +2902,15 @@ impl Render for ResultsPane {
         };
         // The empty text never covers rows the user is inserting into an empty table.
         let filter = m.browse().and_then(|b| b.browse().filter.clone());
-        let busy = m.running() || m.browses();
+        // A deferred browse is idle until Run, so it says so rather than staying quiet.
+        let waits = m.deferred_target().is_some();
+        let busy = m.running() || (m.browses() && !waits);
         let run_keys = keys_for(&RunStatement, cx);
         let empty = empty_text(
             results,
             self.selected,
             busy,
+            waits,
             filter.as_deref(),
             run_keys.as_deref(),
         )
@@ -3110,6 +3243,16 @@ impl Render for ResultsPane {
             .on_action(cx.listener(|this, _: &DeleteRow, _, cx| {
                 this.delete_selected(cx);
             }))
+            .on_action(cx.listener(|this, _: &ExtendUp, _, cx| this.extend(Extend::Up, cx)))
+            .on_action(cx.listener(|this, _: &ExtendDown, _, cx| this.extend(Extend::Down, cx)))
+            .on_action(cx.listener(|this, _: &ExtendLeft, _, cx| this.extend(Extend::Left, cx)))
+            .on_action(cx.listener(|this, _: &ExtendRight, _, cx| this.extend(Extend::Right, cx)))
+            .on_action(cx.listener(|this, _: &ExtendPageUp, _, cx| this.extend(Extend::PageUp, cx)))
+            .on_action(
+                cx.listener(|this, _: &ExtendPageDown, _, cx| this.extend(Extend::PageDown, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ExtendHome, _, cx| this.extend(Extend::Home, cx)))
+            .on_action(cx.listener(|this, _: &ExtendEnd, _, cx| this.extend(Extend::End, cx)))
             .on_action(cx.listener(|this, _: &SaveEdits, window, cx| {
                 this.save_edits(window, cx);
             }))
@@ -3324,6 +3467,12 @@ fn grid_menu(
                 })
                 .flatten();
             let label: SharedString = clause.map_or(label.into(), |c| filter_label(&c).into());
+            // Delete acts on every row of a range the right-click landed in.
+            let rows = weak.read_with(cx, |p, cx| p.selected_rows(cx)).unwrap_or(1);
+            let label = match id {
+                "grid-menu-delete-row" if rows > 1 => format!("Delete {rows} rows").into(),
+                _ => label,
+            };
             let weak = weak.clone();
             let item = ui::menu_item_if(id, Some(grid_menu_icon(id)), label, keys, enabled, cx)
                 .on_click(move |_, window, cx| {

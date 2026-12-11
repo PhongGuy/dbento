@@ -3,6 +3,7 @@ use crate::support::{LONG, fixture, init_tokio, spec, wait_real};
 use dbento_app::link::LinkState;
 use dbento_app::runner::{Event, SETTINGS_LOST, StatementEnd, StopReason};
 use dbento_app::tab_model::TabModel;
+use dbento_core::WriteQuestion;
 use dbento_core::{CellRef, ExecuteError};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use std::sync::Arc;
@@ -116,6 +117,7 @@ fn stale_events_are_dropped(cx: &mut TestAppContext) {
             sql: "x".into(),
             kinds: Vec::new(),
             analyze: false,
+            write: None,
         });
         m.apply(Event::StatementDone {
             run_id: 0,
@@ -460,5 +462,65 @@ fn a_cancel_while_the_next_statement_prepares_ends_the_script(cx: &mut TestAppCo
     wait_real(cx, "the stop", |cx| m.read_with(cx, |m, _| !m.running()));
     m.read_with(cx, |m, _| {
         assert_eq!(m.results().len(), 1, "the second statement never started");
+    });
+}
+
+#[gpui_kit::test]
+fn a_red_connection_sends_its_writes_to_the_production_question(cx: &mut TestAppContext) {
+    let fx = fixture(T, "color = \"red\"");
+    let m = model(cx, &fx);
+    m.update(cx, |m, cx| {
+        m.run("UPDATE t SET x = 9 WHERE x = 1".into(), cx)
+    });
+    wait_real(cx, "the question", |cx| {
+        m.read_with(cx, |m, _| m.confirm().is_some())
+    });
+    m.read_with(cx, |m, _| {
+        let p = m.confirm().unwrap();
+        assert!(p.kinds.is_empty() && p.production);
+        assert_eq!(p.write, Some(WriteQuestion::new("UPDATE", false)));
+    });
+    m.update(cx, |m, cx| m.answer_all(cx));
+    wait_real(cx, "the update", |cx| m.read_with(cx, |m, _| !m.running()));
+    assert_eq!(fx.count("SELECT count(*) FROM t WHERE x = 9"), 1);
+}
+
+#[gpui_kit::test]
+fn confirm_writes_without_red_asks_without_production(cx: &mut TestAppContext) {
+    let fx = fixture(T, "confirm_writes = true");
+    let m = model(cx, &fx);
+    m.update(cx, |m, cx| {
+        m.run("UPDATE t SET x = 9 WHERE x = 1".into(), cx)
+    });
+    wait_real(cx, "the question", |cx| {
+        m.read_with(cx, |m, _| m.confirm().is_some())
+    });
+    m.read_with(cx, |m, _| {
+        let p = m.confirm().unwrap();
+        assert!(p.write.is_some() && !p.production);
+    });
+}
+
+#[gpui_kit::test]
+fn confirm_writes_false_turns_the_question_off(cx: &mut TestAppContext) {
+    let fx = fixture(T, "color = \"red\"\nconfirm_writes = false");
+    let m = model(cx, &fx);
+    run_to_end(cx, &m, "UPDATE t SET x = 9 WHERE x = 1");
+    assert_eq!(fx.count("SELECT count(*) FROM t WHERE x = 9"), 1);
+}
+
+#[gpui_kit::test]
+fn the_display_config_alone_turns_the_question_on(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let m = model(cx, &fx);
+    m.update(cx, |m, _| m.set_display(true, true));
+    m.update(cx, |m, cx| {
+        m.run("UPDATE t SET x = 9 WHERE x = 1".into(), cx)
+    });
+    wait_real(cx, "the question", |cx| {
+        m.read_with(cx, |m, _| {
+            m.confirm()
+                .is_some_and(|p| p.write.is_some() && p.production)
+        })
     });
 }
