@@ -150,6 +150,7 @@ async fn read_only_is_refused_and_an_open_import_is_invisible() {
     let ro = setup("read_only = true").await;
     let err = import(&ro, &numbered_csv(2), "t", &ID_N).await.unwrap_err();
     assert!(matches!(err, ImportError::ReadOnly), "{err:?}");
+    assert_eq!(scalar(&ro, "SELECT count(*) FROM t").await, "0");
     let fx = setup("").await;
     let applied = import(&fx, &numbered_csv(2), "t", &ID_N).await.unwrap();
     assert_eq!(scalar(&fx, "SELECT count(*) FROM t").await, "0");

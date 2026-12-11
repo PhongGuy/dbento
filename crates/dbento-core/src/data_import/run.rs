@@ -546,7 +546,8 @@ async fn replay(
 
 /// The column of a row Postgres refused with a data exception (SQLSTATE class 22) whose
 /// message names none: each non-NULL cell is cast alone, as its INSERT placeholder casts it,
-/// under a savepoint, and the first cast that fails names the column.
+/// under a savepoint, and the first cast that fails names the column. The cast type has no
+/// size modifier, so a length or precision overflow (22001, 22003) may report no column.
 async fn locate(
     session: &mut Session,
     target: &EditTarget,
