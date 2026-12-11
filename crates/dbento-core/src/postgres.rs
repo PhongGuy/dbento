@@ -771,29 +771,28 @@ AND NOT EXISTS (
         OR EXISTS (SELECT FROM pg_catalog.pg_operator x JOIN pg_catalog.pg_proc q ON q.oid = x.oprcode
                    WHERE x.oid = y.o AND q.provolatile = 'v')))";
 
-/// Whether aborting a truncated read loses nothing. Inside a transaction block close never
-/// commits, so it is abortable and the check, whose failure would abort the user's
-/// transaction, is never sent; elsewhere `nothing_volatile` decides.
-async fn cannot_write(client: &Client, check: &ReadCheckState, reach: Option<PgReach>) -> bool {
-    if check.maybe_in_tx.load(Ordering::SeqCst) {
-        match in_transaction_block(client).await {
-            Some(true) => return true,
-            Some(false) => check.maybe_in_tx.store(false, Ordering::SeqCst),
-            None => return false,
-        }
-    }
-    nothing_volatile(client, check, reach).await
+/// The block state the server reported in its last ReadyForQuery.
+fn block_state(client: &Client) -> TxnState {
+    TxnState::from_ready_status(client.transaction_status())
 }
 
-/// Whether a transaction block is open: within one, now() is the block's start, not this
-/// statement's. `None` when the probe fails, as it does in an aborted block.
-async fn in_transaction_block(client: &Client) -> Option<bool> {
-    let probe = "SELECT pg_catalog.now() = pg_catalog.statement_timestamp()";
-    let messages = client.simple_query(probe).await.ok()?;
-    messages.iter().find_map(|m| match m {
-        SimpleQueryMessage::Row(row) => row.get(0).map(|same| same == "f"),
-        SimpleQueryMessage::CommandComplete(_) | SimpleQueryMessage::RowDescription(_) | _ => None,
-    })
+/// Whether aborting a truncated read loses nothing. Inside an open block close never
+/// commits, so it is abortable and the check, whose failure would abort the user's
+/// transaction, is never sent; elsewhere `nothing_volatile` decides. The state is read when
+/// this is called, so a prepare joined with the returned future cannot move it first.
+fn cannot_write<'a>(
+    client: &'a Client,
+    check: &'a ReadCheckState,
+    reach: Option<PgReach>,
+) -> impl Future<Output = bool> + 'a {
+    let state = block_state(client);
+    async move {
+        match state {
+            TxnState::Open => true,
+            TxnState::Failed | TxnState::Unknown => false,
+            TxnState::Idle => nothing_volatile(client, check, reach).await,
+        }
+    }
 }
 
 /// Runs `READ_CHECK_SQL` for `reach`, preparing it on first use; anything but a proof of no
@@ -891,9 +890,6 @@ type ReadCheck = Arc<ReadCheckState>;
 struct ReadCheckState {
     /// `READ_CHECK_SQL`, prepared on first use so later reads only bind and execute it.
     statement: Mutex<Option<Statement>>,
-    /// A transaction block may be open: only transaction control, which the classifier flags,
-    /// or an edit's `run_bound` can open one. Cleared once a probe finds none.
-    maybe_in_tx: AtomicBool,
 }
 
 /// One script: its text, the pieces not yet prepared, and the statement prepared last.
@@ -1193,9 +1189,6 @@ impl Driver for PgDriver {
             return Some(Err(e));
         }
         let classification = class.classification;
-        if classification.transaction_control {
-            script.read_check.maybe_in_tx.store(true, Ordering::SeqCst);
-        }
         script.current_sets = class.sets_session;
         script.current_abortable = script.read_only;
         // A read in a read-write session can still write through a volatile function, so its
@@ -1785,15 +1778,9 @@ impl PgDriver {
                     .await?;
                 return self.client.query(sql, params).await;
             }
-            // An aborted block (probe None) counts as open: its SAVEPOINT fails and reports it.
-            let in_block = self.read_check.maybe_in_tx.load(Ordering::SeqCst)
-                && match in_transaction_block(&self.client).await {
-                    Some(false) => {
-                        self.read_check.maybe_in_tx.store(false, Ordering::SeqCst);
-                        false
-                    }
-                    _ => true,
-                };
+            // Any state but idle is the user's block; an aborted one's SAVEPOINT fails and
+            // reports it.
+            let in_block = block_state(&self.client) != TxnState::Idle;
             let (open, close) = if in_block {
                 (
                     "SAVEPOINT dbento_catalog; SET LOCAL search_path = pg_catalog",
@@ -1855,18 +1842,11 @@ impl PgDriver {
         if self.cancel.requested.swap(false, Ordering::SeqCst) {
             return Err(ExecuteError::Cancelled);
         }
-        // An aborted block (probe None) counts as open: its SAVEPOINT fails and reports it.
+        // Any state but idle is the user's block; an aborted one's SAVEPOINT fails and
+        // reports it.
         let block = if self.read_only {
             Block::ReadOnly
-        } else if self.read_check.maybe_in_tx.load(Ordering::SeqCst)
-            && match in_transaction_block(&self.client).await {
-                Some(false) => {
-                    self.read_check.maybe_in_tx.store(false, Ordering::SeqCst);
-                    false
-                }
-                _ => true,
-            }
-        {
+        } else if block_state(&self.client) != TxnState::Idle {
             Block::Savepoint
         } else {
             Block::Begin
@@ -1877,7 +1857,7 @@ impl PgDriver {
             .block = block;
         let result = match self.client.batch_execute(block.open()).await {
             Err(e) => {
-                // A cancel that broke the probe or the open was aimed at this explain.
+                // A cancel that broke the open was aimed at this explain.
                 let err = if self.cancel.requested.load(Ordering::SeqCst) {
                     ExecuteError::Cancelled
                 } else {
@@ -1925,8 +1905,6 @@ impl PgDriver {
 
     /// Runs one statement with every parameter sent as TEXT and returns the rows it changed.
     pub(crate) async fn run_bound(&self, sql: &str, params: &[Param]) -> Result<u64, ExecuteError> {
-        // An edit's BEGIN bypasses the classifier, so any bound statement may open a block.
-        self.read_check.maybe_in_tx.store(true, Ordering::SeqCst);
         // Postgres reads bytes as `\x` hex text, the same text the generator writes.
         let texts = bound_texts(params);
         let types = vec![Type::TEXT; texts.len()];

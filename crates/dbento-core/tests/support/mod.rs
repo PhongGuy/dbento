@@ -318,6 +318,25 @@ pub async fn collect(p: Pending<'_>, limits: Limits) -> Result<Ran, ExecuteError
     })
 }
 
+/// Runs `sql` statement by statement and records, after each stream is read to its end and
+/// before the next statement is asked for, whether it succeeded and the state the script
+/// reports; stops after the first failure.
+pub async fn states(session: &mut Session, sql: &str) -> Vec<(bool, dbento_core::TxnState)> {
+    let mut out = Vec::new();
+    let mut script = session.script(sql);
+    while let Some(next) = script.next().await {
+        let ok = match next {
+            Ok(p) => collect(p, Limits::default()).await.is_ok(),
+            Err(_) => false,
+        };
+        out.push((ok, script.transaction_state()));
+        if !ok {
+            break;
+        }
+    }
+    out
+}
+
 /// Run every statement of `sql` in order, stopping after the first error.
 pub async fn run(
     session: &mut Session,
