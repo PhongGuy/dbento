@@ -1,6 +1,8 @@
 //! Encoder tests over in-memory columns and batches.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod insert;
+mod lines;
 mod text;
 mod xlsx;
 

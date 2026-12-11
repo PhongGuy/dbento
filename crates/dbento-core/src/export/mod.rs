@@ -6,8 +6,11 @@ use std::path::{Path, PathBuf};
 
 use crate::{CellRef, ColumnInfo, DocumentRef, ExecuteError, ResultBatch};
 
+mod insert;
 mod text;
 mod xlsx;
+use insert::InsertRows;
+pub use insert::{InsertTarget, sql_literal};
 use text::TextFormat;
 pub use text::{cell_text, document_json, json_literal};
 use xlsx::XlsxSheet;
@@ -25,6 +28,12 @@ pub enum ExportFormat {
     Tsv,
     /// One JSON array of objects keyed by column name.
     Json,
+    /// One JSON object per line, keyed by column name.
+    JsonLines,
+    /// A Markdown table, `|` escaped and line breaks as `<br>` inside a cell.
+    Markdown,
+    /// One SQL INSERT statement per row into a table.
+    Insert(InsertTarget),
     /// One Excel sheet; numbers and booleans keep their kind and nothing becomes a formula.
     Xlsx,
 }
@@ -39,6 +48,12 @@ pub enum ExportFormatKind {
     Tsv,
     /// `.json`
     Json,
+    /// `.jsonl`, also read from `.ndjson`
+    JsonLines,
+    /// `.md`, also read from `.markdown`
+    Markdown,
+    /// `.sql`
+    Insert,
     /// `.xlsx`
     Xlsx,
 }
@@ -47,9 +62,22 @@ impl ExportFormatKind {
     /// The format `path`'s extension names, in any case; None for none or an unknown one.
     pub fn from_extension(path: &Path) -> Option<ExportFormatKind> {
         let ext = path.extension()?.to_str()?;
-        [Self::Csv, Self::Tsv, Self::Json, Self::Xlsx]
-            .into_iter()
-            .find(|kind| ext.eq_ignore_ascii_case(kind.extension()))
+        let alias = |kind, other: &str| ext.eq_ignore_ascii_case(other).then_some(kind);
+        alias(Self::JsonLines, "ndjson")
+            .or_else(|| alias(Self::Markdown, "markdown"))
+            .or_else(|| {
+                [
+                    Self::Csv,
+                    Self::Tsv,
+                    Self::Json,
+                    Self::JsonLines,
+                    Self::Markdown,
+                    Self::Insert,
+                    Self::Xlsx,
+                ]
+                .into_iter()
+                .find(|kind| ext.eq_ignore_ascii_case(kind.extension()))
+            })
     }
 
     /// The file extension, without the dot.
@@ -58,6 +86,9 @@ impl ExportFormatKind {
             Self::Csv => "csv",
             Self::Tsv => "tsv",
             Self::Json => "json",
+            Self::JsonLines => "jsonl",
+            Self::Markdown => "md",
+            Self::Insert => "sql",
             Self::Xlsx => "xlsx",
         }
     }
@@ -70,28 +101,24 @@ impl ExportFormat {
             Self::Csv => ExportFormatKind::Csv,
             Self::Tsv => ExportFormatKind::Tsv,
             Self::Json => ExportFormatKind::Json,
+            Self::JsonLines => ExportFormatKind::JsonLines,
+            Self::Markdown => ExportFormatKind::Markdown,
+            Self::Insert(_) => ExportFormatKind::Insert,
             Self::Xlsx => ExportFormatKind::Xlsx,
         }
     }
 
-    /// The format of `kind` when it needs no settings; None for one that does.
+    /// The format of `kind` when it needs no settings; None for one that does (INSERT).
     pub fn from_kind(kind: ExportFormatKind) -> Option<ExportFormat> {
         Some(match kind {
             ExportFormatKind::Csv => Self::Csv,
             ExportFormatKind::Tsv => Self::Tsv,
             ExportFormatKind::Json => Self::Json,
+            ExportFormatKind::JsonLines => Self::JsonLines,
+            ExportFormatKind::Markdown => Self::Markdown,
+            ExportFormatKind::Insert => return None,
             ExportFormatKind::Xlsx => Self::Xlsx,
         })
-    }
-
-    /// The text encoder of this format; None for XLSX.
-    fn text(&self) -> Option<TextFormat> {
-        match self {
-            Self::Csv => Some(TextFormat::Csv),
-            Self::Tsv => Some(TextFormat::Tsv),
-            Self::Json => Some(TextFormat::Json),
-            Self::Xlsx => None,
-        }
     }
 }
 
@@ -201,7 +228,8 @@ pub struct ExportSummary {
     pub cells_cut: u64,
     /// Why the export stopped before the last row, if it did.
     pub truncated: Option<ExportCut>,
-    /// Rows left out because they were short of cells.
+    /// Rows left out because they were short of cells, or (INSERT) held a value with no SQL
+    /// literal.
     pub skipped_rows: u64,
 }
 
@@ -291,9 +319,11 @@ pub struct ExportWriter<W: Write + Send> {
     truncated: Option<ExportCut>,
 }
 
-/// A text format writes lines as rows come; XLSX builds its sheet and writes it in `finish`.
+/// A text format writes lines as rows come, INSERT a statement per row; XLSX builds its sheet
+/// and writes it in `finish`.
 enum Encoder {
     Text(TextFormat),
+    Insert(InsertRows),
     Xlsx(Box<XlsxSheet>),
 }
 
@@ -305,9 +335,20 @@ impl<W: Write + Send> ExportWriter<W> {
         options: ExportOptions,
         out: W,
     ) -> Result<Self, ExportError> {
-        let encoder = match format.text() {
-            Some(text) => Encoder::Text(text),
-            None => Encoder::Xlsx(Box::new(XlsxSheet::new(
+        // INSERT's comment naming the columns its table does not take depends only on them.
+        let mut first_line = None;
+        let encoder = match format {
+            ExportFormat::Csv => Encoder::Text(TextFormat::Csv),
+            ExportFormat::Tsv => Encoder::Text(TextFormat::Tsv),
+            ExportFormat::Json => Encoder::Text(TextFormat::Json),
+            ExportFormat::JsonLines => Encoder::Text(TextFormat::JsonLines),
+            ExportFormat::Markdown => Encoder::Text(TextFormat::Markdown),
+            ExportFormat::Insert(target) => {
+                let (rows, comment) = InsertRows::new(target, columns);
+                first_line = comment;
+                Encoder::Insert(rows)
+            }
+            ExportFormat::Xlsx => Encoder::Xlsx(Box::new(XlsxSheet::new(
                 columns,
                 options.headers,
                 options.temp_dir(),
@@ -323,10 +364,11 @@ impl<W: Write + Send> ExportWriter<W> {
             skipped_rows: 0,
             truncated: None,
         };
-        if let Encoder::Text(text) = writer.encoder
-            && let Some(header) = text.header(columns, writer.options.headers)
-        {
-            writer.line(&header)?;
+        if let Encoder::Text(text) = writer.encoder {
+            first_line = text.header(columns, writer.options.headers);
+        }
+        if let Some(line) = first_line {
+            writer.line(&line)?;
         }
         Ok(writer)
     }
@@ -339,6 +381,20 @@ impl<W: Write + Send> ExportWriter<W> {
         };
         let format = match &mut self.encoder {
             Encoder::Text(format) => *format,
+            Encoder::Insert(insert) => {
+                let n = self.rows + self.skipped_rows + 1;
+                match insert.row(&self.columns, cells, row.numbers, n) {
+                    Ok(statement) => {
+                        self.line(&statement)?;
+                        self.rows += 1;
+                    }
+                    Err(comment) => {
+                        self.line(&comment)?;
+                        self.skipped_rows += 1;
+                    }
+                }
+                return Ok(RowWritten::Written);
+            }
             Encoder::Xlsx(sheet) => {
                 if !sheet.has_room() {
                     self.truncated = Some(ExportCut::XlsxRowLimit);
@@ -353,6 +409,9 @@ impl<W: Write + Send> ExportWriter<W> {
         let line = match row.document.filter(|_| self.options.documents) {
             Some(doc) if format == TextFormat::Json => {
                 format!("  {}", document_json(&doc.to_extended_json(false)))
+            }
+            Some(doc) if format == TextFormat::JsonLines => {
+                document_json(&doc.to_extended_json(false))
             }
             Some(_) | None => format.row(&self.columns, cells, row.numbers),
         };
@@ -397,7 +456,10 @@ impl<W: Write + Send> ExportWriter<W> {
             Encoder::Text(TextFormat::Json) => {
                 self.line(if self.rows == 0 { "[]" } else { "]" })?;
             }
-            Encoder::Text(TextFormat::Csv | TextFormat::Tsv) => {}
+            Encoder::Text(
+                TextFormat::Csv | TextFormat::Tsv | TextFormat::JsonLines | TextFormat::Markdown,
+            )
+            | Encoder::Insert(_) => {}
             Encoder::Xlsx(sheet) => cells_cut = sheet.finish(&mut self.out)?,
         }
         if self.wrote && self.options.trailing_newline {
@@ -425,7 +487,7 @@ impl<W: Write + Send> ExportWriter<W> {
     pub(crate) fn xlsx_sheet_rows(&self) -> Option<u32> {
         match &self.encoder {
             Encoder::Xlsx(sheet) => Some(sheet.sheet_rows),
-            Encoder::Text(_) => None,
+            Encoder::Text(_) | Encoder::Insert(_) => None,
         }
     }
 

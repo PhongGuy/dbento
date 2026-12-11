@@ -1,4 +1,4 @@
-//! The text encoders (CSV, TSV, JSON) and the cell literal helpers they and copy share.
+//! The text encoders (CSV, TSV, JSON, JSON Lines, Markdown) and the cell literal helpers they and copy share.
 
 use std::fmt::Write as _;
 
@@ -101,21 +101,62 @@ fn csv_cell(cell: CellRef<'_>) -> String {
     }
 }
 
+/// Markdown table text: `|` escaped and line breaks as `<br>`, so a value stays in its cell.
+fn markdown_text(text: &str) -> String {
+    text.replace('|', "\\|")
+        .replace("\r\n", "<br>")
+        .replace(['\r', '\n'], "<br>")
+}
+
+fn markdown_cell(cell: CellRef<'_>) -> String {
+    match cell {
+        CellRef::Null => "NULL".to_owned(),
+        CellRef::Text(_) | CellRef::Bytes(_) => markdown_text(&cell_text(cell)),
+    }
+}
+
+/// One Markdown table line of `fields`.
+fn markdown_line(fields: impl Iterator<Item = String>) -> String {
+    format!("| {} |", join(fields, " | "))
+}
+
+/// One row as a JSON object keyed by column name.
+fn json_object(columns: &[ColumnInfo], cells: &[CellRef<'_>], numbers: &[bool]) -> String {
+    let pairs = columns
+        .iter()
+        .zip(cells)
+        .enumerate()
+        .map(|(i, (col, cell))| {
+            let number = numbers.get(i).copied().unwrap_or(false);
+            let value = json_literal(*cell, col.type_name(), col.pg_type_oid(), number);
+            format!("{}: {value}", json_string(col.name()))
+        });
+    format!("{{{}}}", join(pairs, ", "))
+}
+
 /// The text formats: each row is one logical line, JSON's framed by its array brackets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TextFormat {
     Csv,
     Tsv,
     Json,
+    JsonLines,
+    Markdown,
 }
 
 impl TextFormat {
-    /// The header line, when the format has one and `headers` asks for it.
+    /// The header line, when the format has one and `headers` asks for it; Markdown's table
+    /// head (names and `---` line) is written whatever `headers` says.
     pub(super) fn header(self, columns: &[ColumnInfo], headers: bool) -> Option<String> {
         let sep = match self {
             Self::Csv if headers => ",",
             Self::Tsv if headers => "\t",
-            Self::Csv | Self::Tsv | Self::Json => return None,
+            Self::Markdown => {
+                let names = markdown_line(columns.iter().map(|c| markdown_text(c.name())));
+                let rule = markdown_line(columns.iter().map(|_| "---".to_owned()));
+                return Some(format!("{names}\n{rule}"));
+            }
+            Self::Csv | Self::Tsv | Self::Json | Self::JsonLines => return None,
         };
         let quote = if self == Self::Csv {
             csv_quote
@@ -137,18 +178,9 @@ impl TextFormat {
         match self {
             Self::Csv => join(cells.iter().map(|c| csv_cell(*c)), ","),
             Self::Tsv => join(cells.iter().map(|c| tsv_quote(&cell_text(*c))), "\t"),
-            Self::Json => {
-                let pairs = columns
-                    .iter()
-                    .zip(cells)
-                    .enumerate()
-                    .map(|(i, (col, cell))| {
-                        let number = numbers.get(i).copied().unwrap_or(false);
-                        let value = json_literal(*cell, col.type_name(), col.pg_type_oid(), number);
-                        format!("{}: {value}", json_string(col.name()))
-                    });
-                format!("  {{{}}}", join(pairs, ", "))
-            }
+            Self::Json => format!("  {}", json_object(columns, cells, numbers)),
+            Self::JsonLines => json_object(columns, cells, numbers),
+            Self::Markdown => markdown_line(cells.iter().map(|c| markdown_cell(*c))),
         }
     }
 }
