@@ -13742,6 +13742,7 @@ dependencies = [
  "dbento-testkit",
  "icns",
  "ico",
+ "png",
  "resvg 0.50.0",
  "roxmltree 0.21.2",
  "rusqlite",
