@@ -295,3 +295,24 @@ proptest! {
         prop_assert_eq!(j, after.len());
     }
 }
+
+#[test]
+fn a_colon_glued_to_the_token_before_it_is_never_swapped() {
+    assert!(
+        pg("SELECT a:b").is_empty(),
+        "a$1 would lex as one identifier"
+    );
+    assert!(
+        pg("SELECT 1:b").is_empty(),
+        "1$1 would not lex as a number and a parameter"
+    );
+}
+
+#[test]
+fn a_parameter_number_out_of_range_leaves_the_statement_to_the_server() {
+    assert_eq!(placeholders(Engine::Postgres, "SELECT $0, :a"), Ok(vec![]));
+    assert_eq!(
+        placeholders(Engine::Postgres, "SELECT $70000, :a"),
+        Ok(vec![])
+    );
+}
