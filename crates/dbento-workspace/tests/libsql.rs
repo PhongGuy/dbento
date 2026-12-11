@@ -174,7 +174,7 @@ fn the_pin_is_the_canonical_origin() {
     };
     assert_eq!(
         pin("libsql://app-acme.turso.io"),
-        r#"{"v":1,"engine":"libsql","url":"https://app-acme.turso.io:443"}"#
+        r#"{"v":2,"engine":"libsql","url":"https://app-acme.turso.io:443","tls_ca":null}"#
     );
     assert_eq!(
         pin("libsql://X.turso.io"),

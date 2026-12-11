@@ -574,6 +574,11 @@ pub fn prompt_detail(affected: u64) -> String {
     format!("Affects {affected} {rows}. Locks are held until you choose.")
 }
 
+/// The apply prompt's note on a production connection, with its leading space.
+pub fn production_note(connection: &str) -> String {
+    format!(" Commits on production '{connection}'.")
+}
+
 /// The first `PREVIEW_LINES` statements of `sql` (one per line), then a count of the rest,
 /// with built-in casts shown without their `pg_catalog.` schema. Only the shown text changes.
 pub fn preview(sql: &str) -> String {

@@ -27,13 +27,13 @@ fn the_variable_serves_until_a_keychain_entry_wins_and_a_child_reads_its_parents
     let store = MemoryStore::new();
     for name in ["my-pg", "my-pg/app"] {
         let conn = w.connection(name).unwrap();
-        let got = ai_secret_for(&w, &conn, &store, &env, &MemoryEnvTargets::new()).unwrap();
+        let got = ai_secret_for(&w, &conn, None, &store, &env, &MemoryEnvTargets::new()).unwrap();
         assert_eq!(got.unwrap().expose(), "from-env", "{name}");
     }
     let key = w.ai_password_target("my-pg").unwrap();
     store.set(&key, &Secret::new("kept")).unwrap();
     let conn = w.connection("my-pg/app").unwrap();
-    let got = ai_secret_for(&w, &conn, &store, &env, &MemoryEnvTargets::new()).unwrap();
+    let got = ai_secret_for(&w, &conn, None, &store, &env, &MemoryEnvTargets::new()).unwrap();
     assert_eq!(got.unwrap().expose(), "kept");
     assert!(
         w.ai_password_target("my-pg/app").is_none(),
@@ -50,6 +50,7 @@ fn a_missing_ai_password_fails_closed_and_no_ai_user_or_secret_needs_none() {
     let err = ai_secret_for(
         &w,
         w.declared("my-pg").unwrap(),
+        None,
         &store,
         &|_| None,
         &targets,
@@ -66,7 +67,8 @@ fn a_missing_ai_password_fails_closed_and_no_ai_user_or_secret_needs_none() {
         (lite.to_owned(), "l"),
     ] {
         let w = ws(&body);
-        let got = ai_secret_for(&w, w.declared(name).unwrap(), &store, &env, &targets).unwrap();
+        let got =
+            ai_secret_for(&w, w.declared(name).unwrap(), None, &store, &env, &targets).unwrap();
         assert!(got.is_none(), "{body}");
     }
 }
@@ -79,6 +81,7 @@ fn the_variable_and_the_entry_are_pinned_to_the_ai_login() {
     ai_secret_for(
         &first,
         first.declared("my-pg").unwrap(),
+        None,
         &store,
         &env,
         &targets,
@@ -88,6 +91,7 @@ fn the_variable_and_the_entry_are_pinned_to_the_ai_login() {
     let err = ai_secret_for(
         &moved,
         moved.declared("my-pg").unwrap(),
+        None,
         &store,
         &env,
         &targets,
@@ -99,8 +103,8 @@ fn the_variable_and_the_entry_are_pinned_to_the_ai_login() {
         moved.ai_password_target("my-pg")
     );
     let conn = first.declared("my-pg").unwrap();
-    let target = EnvTarget::ai(conn).unwrap();
-    assert_ne!(target, EnvTarget::database(conn));
+    let target = EnvTarget::ai(conn, None).unwrap().unwrap();
+    assert_ne!(target, EnvTarget::database(conn, None).unwrap());
     assert!(
         target.readable().contains("dbento_ai"),
         "{}",
@@ -151,7 +155,15 @@ fn an_ai_login_session_gets_the_ai_password_and_never_reads_the_main_one() {
     );
     // The guarded key is the one the main-secret path reads for this connection.
     store.0.set(&store.1, &Secret::new("main")).unwrap();
-    let main = resolve_secret(&w, &conn, &store.0, &|_| None, &MemoryEnvTargets::new()).unwrap();
+    let main = resolve_secret(
+        &w,
+        &conn,
+        None,
+        &store.0,
+        &|_| None,
+        &MemoryEnvTargets::new(),
+    )
+    .unwrap();
     assert_eq!(main.unwrap().expose(), "main");
 }
 
@@ -185,6 +197,6 @@ fn a_sql_server_ai_session_uses_the_main_secret_and_has_no_ai_password() {
     assert_eq!(got.main.unwrap().expose(), "main");
     assert!(conn.ai_secret_pin().is_none());
     assert!(w.ai_password_target("ms").is_none());
-    let ai = ai_secret_for(&w, conn, &store, &env, &MemoryEnvTargets::new()).unwrap();
+    let ai = ai_secret_for(&w, conn, None, &store, &env, &MemoryEnvTargets::new()).unwrap();
     assert!(ai.is_none());
 }

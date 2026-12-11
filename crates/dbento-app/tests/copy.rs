@@ -1,8 +1,9 @@
 use crate::support;
 use dbento_app::copy::{
-    CopyFormat, cell_copy, copy_as, copy_rows, copy_text, document_json, insert_maps_nothing,
-    insert_unwritable, json_literal,
+    CopyFormat, cell_copy, copy_as, copy_block, copy_range, copy_rows, copy_text, document_json,
+    insert_maps_nothing, insert_refusal, insert_unwritable, json_literal, range_block,
 };
+use dbento_app::grid::{ColumnView, GridSelection};
 use dbento_app::results::ResultStore;
 use dbento_app::results_pane::ResultsPane;
 use dbento_app::tab_model::TabModel;
@@ -948,4 +949,138 @@ fn insert_writes_null_and_empty_text_apart() {
             "{engine:?}"
         );
     }
+}
+
+const RANGE_SQL: &str = "SELECT 1 AS a, 'x' AS b, 10 AS c \
+    UNION ALL SELECT 2, 'y', 20 UNION ALL SELECT 3, 'z', 30";
+
+#[test]
+fn a_rectangle_copies_its_block_in_every_format() {
+    let s = store(RANGE_SQL);
+    // Table rows 0..=1 over table columns 1..=2, which are data columns a and b.
+    let sel = GridSelection::new((0, 1), (1, 2));
+    let tsv = copy_range(&s, &sel, None, 0, &CopyFormat::Tsv, false);
+    assert_eq!(tsv.as_deref(), Some("1\tx\n2\ty"));
+    let csv = copy_range(&s, &sel, None, 0, &CopyFormat::Csv, true);
+    assert_eq!(csv.as_deref(), Some("a,b\n1,x\n2,y"));
+    let json = copy_range(&s, &sel, None, 0, &CopyFormat::Json, false);
+    assert_eq!(
+        json.as_deref(),
+        Some("[\n  {\"a\": 1, \"b\": \"x\"},\n  {\"a\": 2, \"b\": \"y\"}\n]")
+    );
+    let md = copy_range(&s, &sel, None, 0, &CopyFormat::Markdown, false);
+    assert_eq!(
+        md.as_deref(),
+        Some("| a | b |\n| --- | --- |\n| 1 | x |\n| 2 | y |")
+    );
+    // Dragging the focus back over the anchor leaves one cell, copied raw as a cell is.
+    let one = GridSelection::new((1, 2), (1, 2));
+    assert_eq!(
+        copy_range(&s, &one, None, 0, &CopyFormat::Tsv, false).as_deref(),
+        Some("y")
+    );
+}
+
+#[test]
+fn a_hidden_column_inside_a_rectangle_is_left_out() {
+    let s = store(RANGE_SQL);
+    let mut view = ColumnView::new(vec!["a".into(), "b".into(), "c".into()]);
+    assert!(view.hide(1), "b hides");
+    // Visible table columns 1 and 2 now show data columns a and c.
+    let sel = GridSelection::new((0, 1), (2, 2));
+    assert_eq!(
+        copy_range(&s, &sel, Some(&view), 0, &CopyFormat::Tsv, false).as_deref(),
+        Some("1\t10\n2\t20\n3\t30")
+    );
+}
+
+#[test]
+fn ctrl_clicked_rows_copy_whole_rows_and_join_a_rectangle_over_its_columns() {
+    let s = store(RANGE_SQL);
+    let mut rows = GridSelection::new((0, 2), (0, 2));
+    rows.toggle_row(2);
+    assert_eq!(
+        copy_range(&s, &rows, None, 0, &CopyFormat::Tsv, false).as_deref(),
+        Some("1\tx\t10\n3\tz\t30")
+    );
+    let mut block = GridSelection::new((0, 2), (1, 3));
+    block.toggle_row(2);
+    assert_eq!(
+        copy_range(&s, &block, None, 0, &CopyFormat::Tsv, false).as_deref(),
+        Some("x\t10\ny\t20\nz\t30")
+    );
+    // A rectangle that starts on the gutter is whole rows.
+    let mut gutter = GridSelection::new((0, 0), (0, 0));
+    gutter.toggle_row(1);
+    assert_eq!(
+        copy_range(&s, &gutter, None, 0, &CopyFormat::Tsv, false).as_deref(),
+        Some("1\tx\t10\n2\ty\t20")
+    );
+}
+
+#[test]
+fn a_range_over_inserted_rows_copies_only_its_loaded_rows() {
+    let s = store(RANGE_SQL);
+    // One inserted row pins table row 0; table rows 1..=2 are loaded rows 0..=1.
+    let sel = GridSelection::new((0, 1), (2, 1));
+    assert_eq!(
+        copy_range(&s, &sel, None, 1, &CopyFormat::Tsv, false).as_deref(),
+        Some("1\n2")
+    );
+    let inserted_only = GridSelection::new((0, 1), (0, 2));
+    assert_eq!(
+        copy_range(&s, &inserted_only, None, 1, &CopyFormat::Tsv, false),
+        None
+    );
+}
+
+/// A range INSERT checks every cell it copies: a value with no literal in any row refuses
+/// the whole copy, wherever the focus sits, even on an inserted row.
+#[test]
+fn a_range_insert_is_refused_for_a_value_in_any_of_its_rows() {
+    let s = store("SELECT 1 AS a, NULL AS d UNION ALL SELECT 2, x'00ff'");
+    let f = insert(Engine::Surrealdb, "main", &s);
+    let refused = Some("d holds a value with no SQL literal");
+    // The focus sits on row 0's NULL; the bytes are in row 1.
+    let sel = GridSelection::new((1, 1), (0, 2));
+    let block = range_block(&s, &sel, None, 0).expect("the range covers loaded rows");
+    assert_eq!(insert_refusal(&s, &block, &f).as_deref(), refused);
+    // One inserted row pinned on top: the focus on it still checks the loaded rows below.
+    let pinned = GridSelection::new((2, 1), (0, 2));
+    let block = range_block(&s, &pinned, None, 1).expect("the range covers loaded rows");
+    assert_eq!(insert_refusal(&s, &block, &f).as_deref(), refused);
+    let clean = GridSelection::new((0, 1), (1, 1));
+    let block = range_block(&s, &clean, None, 0).expect("the range covers loaded rows");
+    assert_eq!(
+        insert_refusal(&s, &block, &f),
+        None,
+        "column a always has a literal"
+    );
+    assert_eq!(insert_refusal(&s, &block, &CopyFormat::Csv), None);
+}
+
+/// A range INSERT maps if any of its columns belongs to the table, whichever column the
+/// focus is on.
+#[test]
+fn a_range_insert_maps_through_any_of_its_columns() {
+    let s = store("SELECT 1 AS n, 2 AS total, 'x' AS b");
+    let f = CopyFormat::Insert {
+        engine: Engine::Sqlite,
+        table: RelationRef::new("main", "t"),
+        columns: vec![Some("a".into()), None, Some("b".into())],
+    };
+    // The focus is on the unmapped `total`.
+    let sel = GridSelection::new((0, 1), (0, 2));
+    let block = range_block(&s, &sel, None, 0).expect("the range covers a loaded row");
+    assert_eq!(insert_refusal(&s, &block, &f), None);
+    assert_eq!(
+        copy_block(&s, &block, &f, false),
+        "-- Skipped columns not in main.t: total\nINSERT INTO main.t (a) VALUES (1);"
+    );
+    let only_total = GridSelection::new((0, 2), (0, 2));
+    let block = range_block(&s, &only_total, None, 0).expect("the range covers a loaded row");
+    assert_eq!(
+        insert_refusal(&s, &block, &f).as_deref(),
+        Some("no selected column comes from main.t")
+    );
 }

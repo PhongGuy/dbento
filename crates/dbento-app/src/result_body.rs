@@ -76,20 +76,27 @@ fn dml_verb(sql: &str) -> Option<&'static str> {
     .find_map(|(k, verb)| k.eq_ignore_ascii_case(keyword).then_some(verb))
 }
 
-/// No results and not `busy` (`running() || browses()`, so a loading table tab stays quiet):
-/// "Run a statement with <run_keys>" ("Run a statement" when unbound); an ended result with
-/// columns and no rows "No rows", or "No rows match <filter>" with a filter; else None.
+/// No results and not `busy` (a running or loading table tab stays quiet): "Run a statement
+/// with <run_keys>", or "Run to load rows with <run_keys>" for a `deferred` browse (without
+/// " with ..." when unbound); an ended result with columns and no rows "No rows", or "No rows
+/// match <filter>" with a filter; else None.
 pub fn empty_text(
     results: &[StatementResult],
     selected: Option<usize>,
     busy: bool,
+    deferred: bool,
     filter: Option<&str>,
     run_keys: Option<&str>,
 ) -> Option<String> {
     if results.is_empty() {
+        let prompt = if deferred {
+            "Run to load rows"
+        } else {
+            "Run a statement"
+        };
         return (!busy).then(|| match run_keys {
-            Some(k) => format!("Run a statement with {}", plus_keys(k)),
-            None => "Run a statement".to_owned(),
+            Some(k) => format!("{prompt} with {}", plus_keys(k)),
+            None => prompt.to_owned(),
         });
     }
     let r = &results[body_subject(results, selected)?];

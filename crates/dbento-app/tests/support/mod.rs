@@ -455,6 +455,16 @@ pub fn run_cmd(run_id: u64, sql: &str, max_rows: Option<u64>) -> Command {
             max_rows,
             ..AppLimits::default()
         },
+        confirm_writes: false,
+    }
+}
+/// A `Run` on a connection that confirms writes, as the tab sends for a production one.
+pub fn prod_cmd(run_id: u64, sql: &str) -> Command {
+    Command::Run {
+        run_id,
+        sql: sql.into(),
+        limits: AppLimits::default(),
+        confirm_writes: true,
     }
 }
 pub fn here() -> tokio::runtime::Handle {

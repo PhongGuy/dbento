@@ -275,6 +275,7 @@ async fn the_memory_budget_still_ends_a_fetch_all() {
             max_rows: Some(1000),
             max_result_bytes: 1 << 20,
         },
+        confirm_writes: false,
     });
     until_event(&ev, |e| parked_at(e, 1)).await;
     r.send(Command::Fetch {

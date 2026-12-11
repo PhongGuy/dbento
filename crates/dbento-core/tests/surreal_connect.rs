@@ -84,7 +84,9 @@ async fn wss_try(db: &dbento_testkit::SrDb, extra: &str) -> Result<Session, Conn
     let ws = dbento_core::Workspace::open(dir.path()).unwrap();
     let conn = ws.declared("sr").unwrap();
     let secret = Some(dbento_core::Secret::new(db.password()));
-    dbento_core::connect(&ws, conn, secret, SessionOptions::default()).await
+    let mut opts = SessionOptions::default();
+    opts.ca = dbento_core::read_ca(conn).unwrap();
+    dbento_core::connect(&ws, conn, secret, opts).await
 }
 
 #[tokio::test]

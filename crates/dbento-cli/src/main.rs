@@ -752,7 +752,7 @@ async fn pin_secret(ws: &Workspace, conn: &str, yes: bool) -> anyhow::Result<Exi
         }
     }
     if plan.keychain {
-        match secret::pin(ws, conn, &store)? {
+        match secret::pin(ws, conn, &store, plan.ca.as_ref())? {
             dbento_core::Adopted::Moved => {
                 eprintln!("the saved password of '{conn}' is now pinned to this server");
             }

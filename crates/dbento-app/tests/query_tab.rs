@@ -523,7 +523,14 @@ fn a_redis_badge_names_the_level_its_acl_gives_and_the_residual() {
 #[test]
 fn a_flush_names_the_one_command_it_runs() {
     let flush = |sql| {
-        let a = unguarded_ask(Some(Unguarded::FlushKeys), Engine::Redis, "cache", sql);
+        let a = unguarded_ask(
+            Some(Unguarded::FlushKeys),
+            None,
+            false,
+            Engine::Redis,
+            "cache",
+            sql,
+        );
         (a.title.to_string(), a.detail.unwrap().to_string())
     };
     assert_eq!(
@@ -545,10 +552,17 @@ fn a_flush_names_the_one_command_it_runs() {
 #[test]
 fn a_surrealdb_prompt_speaks_of_records() {
     let detail = |kind| {
-        unguarded_ask(Some(kind), Engine::Surrealdb, "s", "DELETE person")
-            .detail
-            .unwrap()
-            .to_string()
+        unguarded_ask(
+            Some(kind),
+            None,
+            false,
+            Engine::Surrealdb,
+            "s",
+            "DELETE person",
+        )
+        .detail
+        .unwrap()
+        .to_string()
     };
     assert_eq!(
         detail(Unguarded::DeleteWithoutWhere),
@@ -585,5 +599,45 @@ fn redis_command_lines_are_highlighted_as_shell() {
         LanguageRegistry::singleton()
             .language(editor_language(Engine::Redis))
             .is_some()
+    );
+}
+
+#[gpui_kit::test]
+fn run_all_on_production_runs_every_write_after_one_question(cx: &mut TestAppContext) {
+    let o = opened(cx, T, "color = \"red\"", 0);
+    o.run(
+        cx,
+        "UPDATE t SET x = 7 WHERE x = 1; UPDATE t SET x = 8 WHERE x = 2",
+    );
+    wait_real(cx, "the dialog", |cx| present(cx, o.win, "confirm-run-all"));
+    assert_eq!(
+        label_of(cx, o.win, "confirm-detail").as_deref(),
+        Some("UPDATE may change data. Run it?")
+    );
+    answer(cx, &o, "confirm-run-all");
+    assert_eq!(o.fx.count("SELECT count(*) FROM t WHERE x IN (7, 8)"), 2);
+}
+#[gpui_kit::test]
+fn run_all_on_an_unguarded_production_write_runs_the_rest_without_asking(cx: &mut TestAppContext) {
+    let o = opened(cx, T, "color = \"red\"", 0);
+    o.run(cx, "UPDATE t SET x = 9; UPDATE t SET x = 5 WHERE x = 9");
+    wait_real(cx, "the dialog", |cx| present(cx, o.win, "confirm-run-all"));
+    assert_eq!(
+        label_of(cx, o.win, "confirm-detail").as_deref(),
+        Some("It has no WHERE clause, so it changes every row. This runs on production.")
+    );
+    answer(cx, &o, "confirm-run-all");
+    assert_eq!(o.fx.count("SELECT count(*) FROM t WHERE x = 5"), 3);
+}
+
+#[gpui_kit::test]
+fn cancel_on_production_runs_nothing(cx: &mut TestAppContext) {
+    let o = opened(cx, T, "color = \"red\"", 0);
+    o.run(cx, "UPDATE t SET x = 7 WHERE x = 1");
+    answer(cx, &o, "confirm-skip");
+    assert_eq!(o.fx.count("SELECT count(*) FROM t WHERE x = 7"), 0);
+    assert_eq!(
+        label_of(cx, o.win, ("statement-result", 0usize)).as_deref(),
+        Some("skipped")
     );
 }

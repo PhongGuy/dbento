@@ -5,12 +5,10 @@ use std::time::Duration;
 
 use unicode_width::UnicodeWidthStr;
 
-use dbento_core::{
-    CapacityUnits, ColumnInfo, Engine, ExecuteError, Outcome, ResultBatch, Unguarded,
-};
+use dbento_core::{CapacityUnits, ColumnInfo, Engine, ExecuteError, Outcome, ResultBatch};
 
 use crate::cell::cell_text;
-use crate::confirm::unguarded_words;
+use crate::confirm::Refusal;
 use crate::exec::Sink;
 use crate::json::{error_code, error_sqlstate};
 
@@ -51,15 +49,6 @@ pub(crate) fn error_note(index: usize, error: &ExecuteError, engine: Engine) -> 
         ),
         None => format!("error: statement {}: {message} ({code})", index + 1),
     }
-}
-
-/// The stderr line for a statement skipped because nobody confirmed its unguarded write.
-pub(crate) fn refused_note(index: usize, kind: Unguarded) -> String {
-    let (phrase, _) = unguarded_words(kind);
-    format!(
-        "refused: statement {}: {phrase}; pass --yes to run it",
-        index + 1
-    )
 }
 
 /// The note for result sets a statement returned past its first, or None when there were none.
@@ -215,8 +204,8 @@ impl<W: Write, E: Write> Sink for TableSink<W, E> {
         writeln!(self.err, "{}", error_note(index, error, self.engine))
     }
 
-    fn refused(&mut self, index: usize, _sql: &str, kind: Unguarded) -> io::Result<()> {
-        writeln!(self.err, "{}", refused_note(index, kind))
+    fn refused(&mut self, index: usize, _sql: &str, refusal: &Refusal) -> io::Result<()> {
+        writeln!(self.err, "{}", refusal.note(index))
     }
 
     /// A closing failure is already on stderr, where these formats report every error.

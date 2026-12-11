@@ -74,6 +74,7 @@ pub async fn check_ai_access(spec: &RunnerSpec) -> AiCheck {
     let mut options = SessionOptions::default();
     options.force_read_only = true;
     options.ai = Some(secrets.login);
+    options.ca = secrets.ca;
     options.untrusted_file = spec.untrusted_file;
     options.key_passphrase = key_passphrase;
     options.proxy_secret = proxy_secret;

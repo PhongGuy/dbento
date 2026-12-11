@@ -3,7 +3,7 @@
 
 use dbento_core::{
     ConnectionConfig, Secret, SecretError, SecretKey, SecretSource, SecretStore, Workspace,
-    move_secret,
+    bind_key_from_disk, move_secret,
 };
 
 /// What a written connection edit does to its keychain password, applied in order: the move,
@@ -70,20 +70,21 @@ pub fn password_follow(
 }
 
 /// Carries out `follow` on `store`: the move, then `typed` at `follow.to` (a typed password
-/// without a `to` is not stored), then the drops.
+/// without a `to` is not stored), then the drops. Each key is bound to the CA bytes its
+/// `tls_ca` holds now, so a CA-pinned entry is the one a connect reads; an unreadable CA fails.
 pub fn apply_password_follow(
     store: &dyn SecretStore,
     follow: &PasswordFollow,
     typed: Option<&Secret>,
 ) -> Result<(), SecretError> {
     if let Some((from, to)) = &follow.moved {
-        move_secret(store, from, to)?;
+        move_secret(store, &bind_key_from_disk(from)?, &bind_key_from_disk(to)?)?;
     }
     if let (Some(to), Some(secret)) = (&follow.to, typed) {
-        store.set(to, secret)?;
+        store.set(&bind_key_from_disk(to)?, secret)?;
     }
     for key in &follow.drops {
-        store.delete(key)?;
+        store.delete(&bind_key_from_disk(key)?)?;
     }
     Ok(())
 }

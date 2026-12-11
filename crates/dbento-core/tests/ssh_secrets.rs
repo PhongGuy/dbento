@@ -5,7 +5,6 @@ use dbento_core::{
     Workspace, jump_key_passphrase_env_var, jump_password_env_var, pinned_env_uses, resolve_ssh,
     resolve_ssh_secrets, ssh_key_passphrase_env_var, ssh_password_env_var,
 };
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -427,16 +426,19 @@ fn each_jump_hosts_secrets_are_read_by_its_own_login() {
         (None, Some("i-pp"))
     );
     assert_eq!(shown(found.hop_secrets("app@target:22")), (None, None));
-    let asked: HashSet<SecretKey> = store.asked.lock().unwrap().iter().cloned().collect();
-    let mut wanted = HashSet::from([
+    let asked = store.asked.lock().unwrap().clone();
+    let mut wanted = vec![
         SecretKey::ssh_password_for(&ws, conn, &r.login()),
         SecretKey::ssh_key_passphrase_for(&ws, conn),
-    ]);
+    ];
     for login in &logins {
-        wanted.insert(SecretKey::ssh_jump_password_for(&ws, conn, login));
-        wanted.insert(SecretKey::ssh_jump_key_passphrase_for(&ws, conn, login));
+        wanted.push(SecretKey::ssh_jump_password_for(&ws, conn, login));
+        wanted.push(SecretKey::ssh_jump_key_passphrase_for(&ws, conn, login));
     }
-    assert_eq!(asked, wanted);
+    assert!(
+        wanted.iter().all(|k| asked.contains(k)) && asked.iter().all(|k| wanted.contains(k)),
+        "asked {asked:?}, wanted {wanted:?}"
+    );
     assert_eq!(
         store.asked.lock().unwrap().len(),
         6,

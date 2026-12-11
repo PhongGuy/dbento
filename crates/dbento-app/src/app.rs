@@ -276,6 +276,10 @@ pub struct BrowseSaved {
     pub filter: Option<String>,
     /// The sort column and direction.
     pub sort: Option<SortSaved>,
+    /// The editor's unedited browse text, shown again before the first run; absent from
+    /// sessions saved before it was kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sql: Option<String>,
 }
 
 /// One sort column and its direction.
