@@ -1546,7 +1546,9 @@ impl Shell {
     // rather than on every render.
     fn follow_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tab = self.tab().cloned();
-        self.inspector.update(cx, |i, cx| i.follow(tab, window, cx));
+        self.inspector
+            .update(cx, |i, cx| i.follow(tab.clone(), window, cx));
+        self.value_panel.update(cx, |p, cx| p.follow(tab, cx));
     }
 
     /// A new tab on `connection` (else the active tab's, else the first) holding `sql`, marked

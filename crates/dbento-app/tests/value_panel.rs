@@ -1,12 +1,19 @@
 //! The value panel: its dock slot, toggles, following the cursor, views and image lifetime.
 use crate::support;
-use crate::support::{Opened, click_id, opened, palette_pick, palette_rows, present, wait_real};
+use crate::support::{
+    Opened, click_id, label_of, launched, opened, palette_pick, palette_rows, present, wait_real,
+};
 use dbento_app::app::{AppPaths, SavedState, start};
 use dbento_app::launch::Target;
 use dbento_app::palette::Mode;
 use dbento_app::persist::{load_json, save_json};
+use dbento_app::results_pane::{CursorCell, ResultView, ResultsPane};
+use dbento_app::staged::GridRow;
+use dbento_app::value_panel::ValuePanel;
+use dbento_app::value_view::{Declared, IMAGE_LIMITS, ValueKind, ValueTab, copy_cell, prepare};
+use dbento_core::{CellRef, RelationKind};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, TestAppContext};
+use gpui_kit::{AppContext as _, Entity, Focusable as _, TestAppContext};
 
 const T: &str = "CREATE TABLE b(id INTEGER PRIMARY KEY, note TEXT); INSERT INTO b VALUES (1, 'n');";
 
@@ -157,4 +164,234 @@ fn the_inspector_header_opens_the_value_panel(cx: &mut TestAppContext) {
         o.shell
             .read_with(cx, |s, _| s.value_panel_open() && !s.inspector_open())
     );
+}
+
+fn png(w: u32, h: u32) -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(w, h, image::Rgba([10, 20, 30, 255]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .unwrap();
+    out.into_inner()
+}
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+const DOC: &str = "{\"a\": [1, 2], \"n\": 123456789012345678901234567890}";
+const DOC_PRETTY: &str =
+    "{\n  \"a\": [\n    1,\n    2\n  ],\n  \"n\": 123456789012345678901234567890\n}";
+/// v: id, doc TEXT, pic BLOB, note TEXT, j JSON; row 0 holds JSON, a PNG and text.
+fn values(pic: &[u8]) -> String {
+    format!(
+        "CREATE TABLE v(id INTEGER PRIMARY KEY, doc TEXT, pic BLOB, note TEXT, j JSON); \
+         INSERT INTO v VALUES (1, '{DOC}', X'{}', 'plain', '[1,2]'), (2, '{{not json', X'00ff10', NULL, '{{}}');",
+        hex(pic)
+    )
+}
+fn pane(cx: &mut TestAppContext, o: &Opened) -> Entity<ResultsPane> {
+    o.shell
+        .read_with(cx, |s, cx| s.tab().unwrap().read(cx).results_pane().clone())
+}
+fn panel(cx: &mut TestAppContext, o: &Opened) -> Entity<ValuePanel> {
+    o.shell.read_with(cx, |s, _| s.value_panel().clone())
+}
+/// Selects table row `row`, data column `data`, and waits for the panel to finish.
+fn select(cx: &mut TestAppContext, o: &Opened, row: usize, data: usize) {
+    let table = pane(cx, o).read_with(cx, |p, _| p.table().clone());
+    cx.update_window(o.win, |_, w, cx| {
+        table.update(cx, |t, cx| t.set_selected_cell(row, data + 1, cx));
+        table.read(cx).focus_handle(cx).focus(w, cx);
+    })
+    .unwrap();
+    settle(cx, o);
+}
+fn settle(cx: &mut TestAppContext, o: &Opened) {
+    let p = panel(cx, o);
+    wait_real(cx, "the value panel", |cx| {
+        p.read_with(cx, |p, _| !p.loading())
+    });
+}
+fn kind(cx: &mut TestAppContext, o: &Opened) -> Option<ValueKind> {
+    panel(cx, o).read_with(cx, |p, _| p.prepared().map(|p| p.kind.clone()))
+}
+fn shown_text(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
+    cx.run_until_parked();
+    cx.update_window(o.win, |_, w, cx| w.render_frame(cx))
+        .unwrap();
+    panel(cx, o).read_with(cx, |p, cx| {
+        p.editor().map(|e| e.read(cx).value().to_string())
+    })
+}
+fn with_values(cx: &mut TestAppContext) -> Opened {
+    let o = opened(cx, &values(&png(4, 3)), "", 0);
+    o.run(cx, "SELECT * FROM v");
+    o.idle(cx);
+    o.shell.update(cx, |s, cx| s.toggle_value_panel(cx));
+    o
+}
+
+#[gpui_kit::test]
+fn the_panel_follows_the_cursor_through_each_kind(cx: &mut TestAppContext) {
+    let o = with_values(cx);
+    select(cx, &o, 0, 1);
+    assert_eq!(kind(cx, &o), Some(ValueKind::Json));
+    assert_eq!(
+        panel(cx, &o).read_with(cx, |p, _| p.tab()),
+        Some(ValueTab::Json)
+    );
+    let pretty = panel(cx, &o).read_with(cx, |p, _| p.prepared().and_then(|p| p.pretty.clone()));
+    assert_eq!(pretty.as_deref(), Some(DOC_PRETTY));
+    select(cx, &o, 0, 3);
+    assert_eq!(kind(cx, &o), Some(ValueKind::Text));
+    assert_eq!(shown_text(cx, &o).as_deref(), Some("plain"));
+    assert_eq!(
+        label_of(cx, o.win, "value-panel-count").as_deref(),
+        Some("5 chars \u{b7} 5 bytes")
+    );
+    select(cx, &o, 0, 4);
+    assert_eq!(
+        kind(cx, &o),
+        Some(ValueKind::Json),
+        "a column declared JSON"
+    );
+    select(cx, &o, 1, 1);
+    assert_eq!(
+        kind(cx, &o),
+        Some(ValueKind::Text),
+        "text that does not parse"
+    );
+    select(cx, &o, 1, 3);
+    assert_eq!(kind(cx, &o), Some(ValueKind::Null));
+    assert_eq!(
+        label_of(cx, o.win, "value-panel-note").as_deref(),
+        Some("NULL")
+    );
+    select(cx, &o, 1, 2);
+    assert_eq!(kind(cx, &o), Some(ValueKind::Binary));
+    assert_eq!(
+        panel(cx, &o).read_with(cx, |p, _| p.tab()),
+        Some(ValueTab::Hex)
+    );
+    assert_eq!(
+        panel(cx, &o).read_with(cx, |p, _| p.showing()),
+        Some(CursorCell {
+            stmt: 0,
+            row: GridRow::Loaded(1),
+            col: 2
+        })
+    );
+}
+
+#[gpui_kit::test]
+fn a_notify_without_a_cursor_move_copies_nothing(cx: &mut TestAppContext) {
+    let o = with_values(cx);
+    select(cx, &o, 0, 1);
+    let before = panel(cx, &o).read_with(cx, |p, _| (p.generation(), p.copies()));
+    o.model(cx).update(cx, |_, cx| cx.notify());
+    pane(cx, &o).update(cx, |_, cx| cx.notify());
+    let table = pane(cx, &o).read_with(cx, |p, _| p.table().clone());
+    table.update(cx, |_, cx| cx.notify());
+    settle(cx, &o);
+    assert_eq!(
+        panel(cx, &o).read_with(cx, |p, _| (p.generation(), p.copies())),
+        before
+    );
+}
+
+#[gpui_kit::test]
+fn a_late_result_for_an_old_cell_is_dropped(cx: &mut TestAppContext) {
+    let o = with_values(cx);
+    select(cx, &o, 0, 3);
+    let stale = panel(cx, &o).read_with(cx, |p, _| p.generation()) - 1;
+    let text = Declared::new("TEXT", None);
+    let old = prepare(
+        copy_cell(CellRef::Text("stale"), &text, IMAGE_LIMITS.max_encoded),
+        &text,
+        IMAGE_LIMITS,
+    );
+    panel(cx, &o).update(cx, |p, cx| p.install(stale, old, cx));
+    assert_eq!(kind(cx, &o), Some(ValueKind::Text));
+    assert_eq!(shown_text(cx, &o).as_deref(), Some("plain"));
+}
+
+#[gpui_kit::test]
+fn a_value_over_the_cap_shows_its_prefix_unparsed(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    o.run(
+        cx,
+        "SELECT '[' || replace(hex(zeroblob(2621440)), '0', 'x') AS big",
+    );
+    o.idle(cx);
+    o.shell.update(cx, |s, cx| s.toggle_value_panel(cx));
+    select(cx, &o, 0, 0);
+    assert_eq!(kind(cx, &o), Some(ValueKind::Text));
+    assert_eq!(
+        label_of(cx, o.win, "value-panel-count").as_deref(),
+        Some("First 4.0 MiB of 5.0 MiB")
+    );
+}
+
+#[gpui_kit::test]
+fn the_record_view_a_new_run_and_a_cleared_selection_empty_the_panel(cx: &mut TestAppContext) {
+    let o = with_values(cx);
+    select(cx, &o, 0, 3);
+    let pane = pane(cx, &o);
+    cx.update_window(o.win, |_, w, cx| {
+        pane.update(cx, |p, cx| p.set_view(ResultView::Record, w, cx))
+    })
+    .unwrap();
+    assert!(present(cx, o.win, "value-panel-empty"));
+    cx.update_window(o.win, |_, w, cx| {
+        pane.update(cx, |p, cx| p.set_view(ResultView::Grid, w, cx))
+    })
+    .unwrap();
+    select(cx, &o, 0, 3);
+    // The pane's sync starts every new result unselected, so the panel has nothing to show.
+    o.run(cx, "SELECT 'zz' AS n");
+    o.idle(cx);
+    settle(cx, &o);
+    assert!(present(cx, o.win, "value-panel-empty"));
+    select(cx, &o, 0, 0);
+    assert_eq!(shown_text(cx, &o).as_deref(), Some("zz"));
+    let table = pane.read_with(cx, |p, _| p.table().clone());
+    cx.update_window(o.win, |_, _, cx| {
+        table.update(cx, |t, cx| t.clear_selection(cx))
+    })
+    .unwrap();
+    assert!(present(cx, o.win, "value-panel-empty"));
+}
+
+#[gpui_kit::test]
+fn the_panel_follows_the_active_tab(cx: &mut TestAppContext) {
+    let o = with_values(cx);
+    select(cx, &o, 0, 3);
+    let shell = o.shell.clone();
+    cx.update_window(o.win, |_, w, cx| shell.update(cx, |s, cx| s.new_tab(w, cx)))
+        .unwrap();
+    assert!(present(cx, o.win, "value-panel-empty"));
+    cx.update_window(o.win, |_, w, cx| {
+        shell.update(cx, |s, cx| s.activate(0, w, cx))
+    })
+    .unwrap();
+    settle(cx, &o);
+    assert_eq!(shown_text(cx, &o).as_deref(), Some("plain"));
+}
+
+#[gpui_kit::test]
+fn viewing_json_on_a_browse_result_stages_nothing_and_shows_staged_values(cx: &mut TestAppContext) {
+    let o = launched(cx, &values(&png(4, 3)), "");
+    o.open_relation(cx, "v", RelationKind::Table);
+    o.wait_browse(cx, "SELECT *\nFROM main.v\nORDER BY id ASC");
+    o.shell.update(cx, |s, cx| s.toggle_value_panel(cx));
+    select(cx, &o, 0, 1);
+    select(cx, &o, 0, 4);
+    assert_eq!(kind(cx, &o), Some(ValueKind::Json));
+    assert!(
+        o.model(cx).read_with(cx, |m, _| m.edits().is_empty()),
+        "viewing staged an edit"
+    );
+    o.model(cx)
+        .update(cx, |m, cx| m.stage_cell(0, 3, "staged", cx));
+    select(cx, &o, 0, 3);
+    assert_eq!(shown_text(cx, &o).as_deref(), Some("staged"));
 }

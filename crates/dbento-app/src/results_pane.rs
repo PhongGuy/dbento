@@ -324,6 +324,17 @@ struct ReadonlyNote {
     _catalog: Option<Subscription>,
 }
 
+/// One cell of a result: the statement, the row behind the table row and the data column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorCell {
+    /// The result's statement index.
+    pub stmt: usize,
+    /// The loaded or inserted row.
+    pub row: GridRow,
+    /// The data column, past hidden ones.
+    pub col: usize,
+}
+
 /// What the pane shows of the displayed result: the grid, or one row as a form.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ResultView {
@@ -678,6 +689,30 @@ impl ResultsPane {
             ResultView::Grid => self.grid_row_selected(cx),
             ResultView::Plan => None,
         }
+    }
+
+    /// The grid's selected cell: the shown result, the row behind the table row and the data
+    /// column past hidden ones; None outside the Grid view, on the gutter, or past the rows.
+    pub fn cursor_cell(&self, cx: &App) -> Option<CursorCell> {
+        if self.view() != ResultView::Grid {
+            return None;
+        }
+        let stmt = self.table.read(cx).delegate().stmt;
+        if self.displayed(cx) != Some(stmt) {
+            return None;
+        }
+        let TableSelection::Cell(row, col) = self.selection(cx) else {
+            return None;
+        };
+        let col = data_col(col)?;
+        let m = self.model.read(cx);
+        let store = &m.results().get(stmt)?.store;
+        let row = record_at(m, stmt, row);
+        let exists = match row {
+            GridRow::Loaded(r) => r < store.rows(),
+            GridRow::Inserted(ix) => ix < m.edits().inserted(),
+        };
+        (exists && col < store.columns().len()).then_some(CursorCell { stmt, row, col })
     }
 
     /// Selects table row `row` in the grid (after `sync`); in the Record view it also becomes
