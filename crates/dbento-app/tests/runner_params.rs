@@ -2,9 +2,10 @@
 use crate::support::{fixture, init_tokio, opened, spec, wait_real};
 use async_channel::Receiver;
 use dbento_app::runner::{AppLimits, Command, Event, RunnerTuning, StatementEnd, spawn_on};
-use dbento_app::tab_model::{ParamAsk, TabModel};
+use dbento_app::tab_model::{Fence, ParamAsk, TabModel};
 use dbento_core::{
-    CellRef, Engine, ExecuteError, ParamName, ParamValue, ParamValues, placeholders,
+    Browse, CellRef, Engine, ExecuteError, ParamName, ParamValue, ParamValues, RelationRef,
+    placeholders,
 };
 use gpui_kit::{AppContext as _, TestAppContext};
 use std::time::Duration;
@@ -117,6 +118,41 @@ fn the_model_runs_an_answered_question_and_drops_a_cancelled_one(cx: &mut TestAp
         }
     });
     assert_eq!(cell.as_deref(), Some("seven"));
+}
+
+fn ask_n() -> ParamAsk {
+    let sql = "SELECT :n AS v";
+    ParamAsk {
+        sql: sql.to_owned(),
+        start: 0,
+        placeholders: placeholders(Engine::Sqlite, sql).unwrap(),
+    }
+}
+
+#[gpui_kit::test]
+fn a_fenced_tab_never_asks_for_values(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    let m = o.model(cx);
+    m.update(cx, |m, cx| m.set_fence(Some(Fence::Gone), cx));
+    m.update(cx, |m, cx| m.ask_params(ask_n(), cx));
+    assert!(
+        m.read_with(cx, |m, _| m.params_ask().is_none()),
+        "a fenced tab would run nothing, so it does not ask"
+    );
+}
+
+#[gpui_kit::test]
+fn a_restored_table_tab_loads_its_target_instead_of_asking(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    let m = o.model(cx);
+    let rel = RelationRef::new("main", "t");
+    m.update(cx, |m, cx| m.defer_target(rel, Browse::default(), cx));
+    m.update(cx, |m, cx| m.ask_params(ask_n(), cx));
+    assert!(
+        m.read_with(cx, |m, _| m.params_ask().is_none()
+            && m.deferred_target().is_none()),
+        "the run loads the restored table, so it does not ask"
+    );
 }
 
 #[gpui_kit::test]

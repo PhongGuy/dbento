@@ -2242,12 +2242,8 @@ impl TabModel {
         params: ParamValues,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.fence.is_some() {
-            return false;
-        }
-        if let Some((rel, browse)) = self.deferred_target.take() {
-            self.load_target_browse(rel, browse, cx);
-            return true;
+        if let Some(ran) = self.run_preempted(cx) {
+            return ran;
         }
         let asked = self.discard.is_some();
         if self.ask_discard(Discard::Run(sql.clone(), params.clone()), cx) {
@@ -2261,8 +2257,23 @@ impl TabModel {
         }
     }
 
-    /// Holds `ask` until the view answers it with `answer_params`.
+    // A run decided before its text matters: a fenced tab runs nothing (Some(false)) and a
+    // restored table tab loads its target (Some(true)). None lets the text run.
+    fn run_preempted(&mut self, cx: &mut Context<Self>) -> Option<bool> {
+        if self.fence.is_some() {
+            return Some(false);
+        }
+        let (rel, browse) = self.deferred_target.take()?;
+        self.load_target_browse(rel, browse, cx);
+        Some(true)
+    }
+
+    /// Holds `ask` until the view answers it with `answer_params`; a run the fence or a
+    /// restored table decides asks nothing.
     pub fn ask_params(&mut self, ask: ParamAsk, cx: &mut Context<Self>) {
+        if self.run_preempted(cx).is_some() {
+            return;
+        }
         self.params_ask = Some(ask);
         cx.notify();
     }
