@@ -1,0 +1,622 @@
+mod reader {
+    use crate::EditValue;
+    use crate::data_import::csv::{CsvRecords, Field, field_value};
+    use crate::data_import::{CsvOptions, FileFormat, NullMarker, ReadError, preview_file};
+
+    fn opts() -> CsvOptions {
+        CsvOptions::default()
+    }
+    fn records(input: &[u8], o: &CsvOptions) -> Result<Vec<Vec<(String, bool)>>, ReadError> {
+        let mut reader = CsvRecords::new(input, o)?;
+        let mut out = Vec::new();
+        while let Some(record) = reader.next_record() {
+            out.push(
+                record?
+                    .fields
+                    .into_iter()
+                    .map(|f| (f.text, f.quoted))
+                    .collect(),
+            );
+        }
+        Ok(out)
+    }
+    fn f(text: &str, quoted: bool) -> (String, bool) {
+        (text.to_owned(), quoted)
+    }
+    fn plain(fields: &[&str]) -> Vec<(String, bool)> {
+        fields.iter().map(|t| f(t, false)).collect()
+    }
+
+    #[test]
+    fn records_split_quote_and_end_as_rfc_4180_says() {
+        assert_eq!(
+            records(b"a,b\n1,2\n", &opts()).unwrap(),
+            [plain(&["a", "b"]), plain(&["1", "2"])]
+        );
+        assert_eq!(
+            records(b"\"x,y\",\"say \"\"hi\"\"\",\"l1\r\nl2\"\r\n", &opts()).unwrap(),
+            [vec![
+                f("x,y", true),
+                f("say \"hi\"", true),
+                f("l1\r\nl2", true)
+            ]]
+        );
+        assert_eq!(
+            records(b"a,b\r\n1,2\r\n", &opts()).unwrap(),
+            [plain(&["a", "b"]), plain(&["1", "2"])]
+        );
+        assert_eq!(
+            records(b"a\rb,c\n", &opts()).unwrap(),
+            [plain(&["a\rb", "c"])]
+        );
+        assert_eq!(
+            records(b"\xef\xbb\xbfid,n\n1,2", &opts()).unwrap(),
+            [plain(&["id", "n"]), plain(&["1", "2"])]
+        );
+        assert_eq!(
+            records(b"1,,\"\"\n", &opts()).unwrap(),
+            [vec![f("1", false), f("", false), f("", true)]]
+        );
+        assert_eq!(
+            records(b"a\n\nb\n", &opts()).unwrap(),
+            [plain(&["a"]), plain(&[""]), plain(&["b"])]
+        );
+        assert_eq!(
+            records(b"a\"b,c\n", &opts()).unwrap(),
+            [plain(&["a\"b", "c"])]
+        );
+        assert_eq!(
+            records(b"\"a\"b,c\n", &opts()).unwrap(),
+            [vec![f("ab", true), f("c", false)]]
+        );
+    }
+
+    #[test]
+    fn other_delimiter_and_quote() {
+        let mut o = opts();
+        (o.delimiter, o.quote) = (b';', b'\'');
+        assert_eq!(
+            records(b"a;'b;c'\n", &o).unwrap(),
+            [vec![f("a", false), f("b;c", true)]]
+        );
+    }
+
+    #[test]
+    fn records_know_their_starting_line_and_errors_end_the_read() {
+        let mut r = CsvRecords::new(&b"a,b\n\"x\ny\",2\nz,3\n"[..], &opts()).unwrap();
+        let lines: Vec<u64> = std::iter::from_fn(|| r.next_record())
+            .map(|x| x.unwrap().line)
+            .collect();
+        assert_eq!(lines, [1, 2, 4]);
+        let mut r = CsvRecords::new(&b"a,b\n1,2\n3\n4,5\n"[..], &opts()).unwrap();
+        assert!(r.next_record().unwrap().is_ok() && r.next_record().unwrap().is_ok());
+        assert_eq!(
+            r.next_record(),
+            Some(Err(ReadError::FieldCount {
+                expected: 2,
+                found: 1
+            }))
+        );
+        assert_eq!(r.line(), 3);
+        assert_eq!(r.next_record(), None);
+    }
+
+    #[test]
+    fn malformed_input_is_refused() {
+        assert_eq!(records(b"a,\"b\n", &opts()), Err(ReadError::UnclosedQuote));
+        assert_eq!(
+            records(b"ab,c\n\xff,d\n", &opts()),
+            Err(ReadError::InvalidUtf8 { offset: 5 })
+        );
+        assert_eq!(
+            records(b"\xef\xbb\xbfa\n\xff\n", &opts()),
+            Err(ReadError::InvalidUtf8 { offset: 5 })
+        );
+        let read = |input: &[u8]| {
+            let mut r = CsvRecords::new(input, &opts())
+                .unwrap()
+                .with_record_limit(8);
+            r.next_record().unwrap().map(|rec| rec.fields.len())
+        };
+        assert_eq!(read(b"1234,5678\n"), Ok(2));
+        assert_eq!(
+            read(b"12345,6789\n"),
+            Err(ReadError::RecordTooLarge { limit: 8 })
+        );
+        for (delimiter, quote) in [(b'"', b'"'), (b'\n', b'"'), (b',', b'\r')] {
+            let mut o = opts();
+            (o.delimiter, o.quote) = (delimiter, quote);
+            assert!(matches!(
+                CsvRecords::new(&b""[..], &o),
+                Err(ReadError::InvalidOptions(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_record_of_many_empty_fields_passes_the_limit() {
+        let mut r = CsvRecords::new(&b",,,,,,,,,\n"[..], &opts())
+            .unwrap()
+            .with_record_limit(8);
+        assert_eq!(
+            r.next_record(),
+            Some(Err(ReadError::RecordTooLarge { limit: 8 }))
+        );
+    }
+
+    /// A source that hands out one byte per read, as a slow pipe might.
+    struct OneByte<'a>(&'a [u8]);
+    impl std::io::Read for OneByte<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let (Some(&byte), Some(slot)) = (self.0.first(), buf.first_mut()) else {
+                return Ok(0);
+            };
+            *slot = byte;
+            self.0 = &self.0[1..];
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn a_bom_split_across_reads_is_still_skipped() {
+        let read = |input: &'static [u8]| {
+            let mut r = CsvRecords::new(OneByte(input), &opts()).unwrap();
+            std::iter::from_fn(|| r.next_record())
+                .map(|x| {
+                    x.unwrap()
+                        .fields
+                        .into_iter()
+                        .map(|f| f.text)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(read(b"\xef\xbb\xbfid,n\n1,2\n"), [["id", "n"], ["1", "2"]]);
+        assert_eq!(read(b"ab\n"), [["ab"]]);
+    }
+
+    #[test]
+    fn null_markers() {
+        let v = |text: &str, quoted: bool, null: &NullMarker| {
+            field_value(
+                Field {
+                    text: text.to_owned(),
+                    quoted,
+                },
+                null,
+            )
+        };
+        let marker = NullMarker::Text("\\N".to_owned());
+        assert_eq!(v("", false, &NullMarker::EmptyUnquoted), None);
+        assert_eq!(v("", true, &NullMarker::EmptyUnquoted).as_deref(), Some(""));
+        assert_eq!(
+            v("NULL", false, &NullMarker::EmptyUnquoted).as_deref(),
+            Some("NULL")
+        );
+        assert_eq!(v("\\N", false, &marker), None);
+        assert_eq!(v("\\N", true, &marker).as_deref(), Some("\\N"));
+        assert_eq!(v("", false, &marker).as_deref(), Some(""));
+        assert_eq!(v("", false, &NullMarker::Never).as_deref(), Some(""));
+    }
+
+    fn file(text: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("in.csv");
+        std::fs::write(&path, text).unwrap();
+        (dir, path)
+    }
+    fn t(s: &str) -> EditValue {
+        EditValue::Text(s.to_owned())
+    }
+
+    #[test]
+    fn preview_reads_the_header_and_says_whether_more_follow() {
+        let (_d, path) = file("id,Name\n1,a\n2,\n3,\"\"\n");
+        let csv = FileFormat::Csv(opts());
+        let p = preview_file(&path, &csv, 2).unwrap();
+        assert_eq!(p.columns, ["id", "Name"]);
+        assert_eq!(
+            p.rows,
+            [vec![t("1"), t("a")], vec![t("2"), EditValue::Null]]
+        );
+        assert!(p.more);
+        let all = preview_file(&path, &csv, usize::MAX).unwrap();
+        assert_eq!((all.rows.len(), all.more), (3, false));
+        assert_eq!(all.rows[2], [t("3"), t("")]);
+    }
+
+    #[test]
+    fn preview_without_a_header_and_of_short_files() {
+        let (_d, path) = file("1,a\n");
+        let mut o = opts();
+        o.header = false;
+        let p = preview_file(&path, &FileFormat::Csv(o), 20).unwrap();
+        assert_eq!(
+            (p.columns, p.rows),
+            (
+                vec!["column1".to_owned(), "column2".to_owned()],
+                vec![vec![t("1"), t("a")]]
+            )
+        );
+        for (text, width) in [("id,n\n", 2), ("", 0)] {
+            let (_d, path) = file(text);
+            let p = preview_file(&path, &FileFormat::Csv(opts()), 20).unwrap();
+            assert_eq!((p.columns.len(), p.rows.len(), p.more), (width, 0, false));
+        }
+        let missing = std::path::Path::new("/nonexistent/dbento/in.csv");
+        assert!(matches!(
+            preview_file(missing, &FileFormat::Csv(opts()), 20),
+            Err(ReadError::Io(_))
+        ));
+    }
+}
+
+mod mapping {
+    use crate::data_import::{ColumnMapping, MapError, Preview};
+    use crate::{ColumnMeta, EditColumn, EditTarget, Engine, RelationRef};
+
+    pub(super) fn col(name: &str, ty: &str, insertable: bool) -> EditColumn {
+        EditColumn::new(
+            ColumnMeta::new(name, ty, true, None, None),
+            ty.to_owned(),
+            insertable,
+        )
+    }
+    pub(super) fn target(engine: Engine, cols: Vec<EditColumn>) -> EditTarget {
+        EditTarget::new(
+            RelationRef::new("s", "t"),
+            engine,
+            cols,
+            vec![],
+            vec![],
+            false,
+        )
+    }
+    fn lite() -> EditTarget {
+        target(
+            Engine::Sqlite,
+            vec![
+                col("id", "INTEGER", true),
+                col("Name", "TEXT", true),
+                col("g", "INT", false),
+                col("pic", "BLOB", true),
+                col("raw", "", true),
+            ],
+        )
+    }
+    fn preview(columns: &[&str]) -> Preview {
+        Preview {
+            columns: columns.iter().map(|c| (*c).to_owned()).collect(),
+            rows: vec![],
+            more: false,
+        }
+    }
+    fn map(p: &[(usize, &str)]) -> ColumnMapping {
+        ColumnMapping::new(p.iter().map(|(i, c)| (*i, (*c).to_owned())).collect())
+    }
+    fn pairs(m: &ColumnMapping) -> Vec<(usize, &str)> {
+        m.pairs().iter().map(|(i, c)| (*i, c.as_str())).collect()
+    }
+
+    #[test]
+    fn by_name_ignores_case_maps_each_column_once_and_keeps_what_check_refuses() {
+        assert_eq!(
+            pairs(&ColumnMapping::by_name(
+                &preview(&["ID", "name", "other", "g"]),
+                &lite()
+            )),
+            [(0, "id"), (1, "Name"), (3, "g")]
+        );
+        let twice = ColumnMapping::by_name(&preview(&["id", "ID"]), &lite());
+        assert_eq!(pairs(&twice), [(0, "id")]);
+        assert_eq!(twice.check(&lite(), 2), Ok(()));
+    }
+
+    #[test]
+    fn by_name_prefers_the_column_whose_case_matches_exactly() {
+        let t = target(
+            Engine::Postgres,
+            vec![col("name", "text", true), col("Name", "text", true)],
+        );
+        assert_eq!(
+            pairs(&ColumnMapping::by_name(&preview(&["Name"]), &t)),
+            [(0, "Name")]
+        );
+        assert_eq!(
+            pairs(&ColumnMapping::by_name(&preview(&["NAME", "Name"]), &t)),
+            [(0, "name"), (1, "Name")]
+        );
+    }
+
+    #[test]
+    fn by_position_skips_columns_an_import_cannot_fill() {
+        let m = ColumnMapping::by_position(
+            &preview(&["column1", "column2", "column3", "column4"]),
+            &lite(),
+        );
+        assert_eq!(pairs(&m), [(0, "id"), (1, "Name"), (2, "raw")]);
+        assert_eq!(m.check(&lite(), 4), Ok(()));
+    }
+
+    #[test]
+    fn check_refuses_each_bad_mapping() {
+        let t = lite();
+        let s = |c: &str| c.to_owned();
+        assert_eq!(map(&[]).check(&t, 2), Err(MapError::Empty));
+        assert_eq!(
+            map(&[(2, "id")]).check(&t, 2),
+            Err(MapError::NoSuchFileColumn { index: 2 })
+        );
+        assert_eq!(
+            map(&[(0, "name")]).check(&t, 2),
+            Err(MapError::UnknownColumn { column: s("name") })
+        );
+        assert_eq!(
+            map(&[(0, "id"), (1, "id")]).check(&t, 2),
+            Err(MapError::DuplicateTarget { column: s("id") })
+        );
+        assert_eq!(
+            map(&[(0, "g")]).check(&t, 2),
+            Err(MapError::NotWritable { column: s("g") })
+        );
+        assert_eq!(
+            map(&[(0, "pic")]).check(&t, 2),
+            Err(MapError::Unsupported { column: s("pic") })
+        );
+        assert_eq!(map(&[(0, "raw"), (0, "id")]).check(&t, 1), Ok(()));
+        let pg = target(Engine::Postgres, vec![col_of("b", "pg_catalog.bytea")]);
+        assert_eq!(map(&[(0, "b")]).check(&pg, 1), Ok(()));
+        let my = target(
+            Engine::Mysql,
+            vec![col_of("b", "varbinary(4)"), col_of("v", "varchar(4)")],
+        );
+        assert_eq!(
+            map(&[(0, "b")]).check(&my, 1),
+            Err(MapError::Unsupported { column: s("b") })
+        );
+        assert_eq!(map(&[(0, "v")]).check(&my, 1), Ok(()));
+        assert_eq!(
+            MapError::NoSuchFileColumn { index: 2 }.to_string(),
+            "the file has no column 3"
+        );
+    }
+    fn col_of(name: &str, ty: &str) -> EditColumn {
+        col(name, ty, true)
+    }
+}
+
+mod insert {
+    use super::mapping::{col, target};
+    use crate::data_import::insert::{column_named, insert_rows, row_error, rows_per_batch};
+    use crate::rowedit::Param;
+    use crate::{EditTarget, Engine, RelationRef};
+
+    fn t(s: &str) -> Option<String> {
+        Some(s.to_owned())
+    }
+    fn names(n: &[&str]) -> Vec<String> {
+        n.iter().map(|c| (*c).to_owned()).collect()
+    }
+    fn text(s: &str) -> Param {
+        Param::Text(s.to_owned())
+    }
+
+    #[test]
+    fn each_engine_binds_its_own_way() {
+        let pg = EditTarget::new(
+            RelationRef::new("app", "My T"),
+            Engine::Postgres,
+            vec![
+                col("id", "pg_catalog.int4", true),
+                col("v", "pg_catalog.\"varchar\"", true),
+            ],
+            vec![],
+            vec![],
+            false,
+        );
+        let ins = insert_rows(
+            &pg,
+            &names(&["id", "v"]),
+            &[vec![t("1"), t("a")], vec![t("2"), None]],
+        );
+        assert_eq!(
+            ins.sql,
+            "INSERT INTO app.\"My T\" (id, v) VALUES ($1::text::pg_catalog.int4, \
+            $2::text::pg_catalog.\"varchar\"), ($3::text::pg_catalog.int4, NULL::pg_catalog.\"varchar\")"
+        );
+        assert_eq!(ins.params, [text("1"), text("a"), text("2")]);
+        let lite = EditTarget::new(
+            RelationRef::new("main", "t"),
+            Engine::Sqlite,
+            vec![col("id", "INTEGER", true), col("name", "TEXT", true)],
+            vec![],
+            vec![],
+            false,
+        );
+        let ins = insert_rows(
+            &lite,
+            &names(&["id", "name"]),
+            &[vec![t("1"), t("a")], vec![None, t("b")]],
+        );
+        assert_eq!(
+            ins.sql,
+            "INSERT INTO main.t (id, name) VALUES (?1, ?2), (NULL, ?3)"
+        );
+        assert_eq!(ins.params, [text("1"), text("a"), text("b")]);
+        let my = target(
+            Engine::Mysql,
+            vec![col("id", "int", true), col("v", "varchar(3)", true)],
+        );
+        let ins = insert_rows(&my, &names(&["id", "v"]), &[vec![t("1"), None]]);
+        assert_eq!(
+            (ins.sql.as_str(), ins.params),
+            (
+                "INSERT INTO `s`.`t` (`id`, `v`) VALUES (?, NULL)",
+                vec![text("1")]
+            )
+        );
+    }
+
+    #[test]
+    fn batches_stay_under_each_parameter_limit() {
+        assert_eq!(rows_per_batch(Engine::Postgres, 2), 500);
+        assert_eq!(rows_per_batch(Engine::Postgres, 200), 327);
+        assert_eq!(rows_per_batch(Engine::Sqlite, 200), 163);
+        assert_eq!(rows_per_batch(Engine::Mysql, 1000), 65);
+        assert_eq!(rows_per_batch(Engine::Sqlite, 40_000), 1);
+    }
+
+    #[test]
+    fn value_refusals_are_replayed_and_others_are_not() {
+        for (engine, code, state, replay) in [
+            (Engine::Postgres, "22P02", None, true),
+            (Engine::Postgres, "23505", None, true),
+            (Engine::Postgres, "55000", None, false),
+            (Engine::Postgres, "42809", None, false),
+            (Engine::Sqlite, "1555", None, true),
+            (Engine::Sqlite, "3091", None, true),
+            (Engine::Sqlite, "20", None, true),
+            (Engine::Sqlite, "1", None, false),
+            (Engine::Mysql, "1062", Some("23000"), true),
+            (Engine::Mysql, "1406", Some("22001"), true),
+            (Engine::Mysql, "1366", Some("HY000"), true),
+            (Engine::Mysql, "1393", Some("HY000"), false),
+        ] {
+            assert_eq!(row_error(engine, code, state), replay, "{engine:?} {code}");
+        }
+    }
+
+    #[test]
+    fn the_column_a_message_names() {
+        let cols = names(&["id", "n", "abc"]);
+        for (message, want) in [
+            (
+                "null value in column \"n\" of relation \"t\" violates not-null constraint",
+                Some("n"),
+            ),
+            (
+                "Incorrect integer value: 'abc' for column 'n' at row 1",
+                Some("n"),
+            ),
+            (
+                "Incorrect integer value: 'abc' for column `db`.`t`.`n` at row 1",
+                Some("n"),
+            ),
+            ("cannot store TEXT value in INTEGER column t.n", Some("n")),
+            ("UNIQUE constraint failed: t.id", Some("id")),
+            (
+                "duplicate key value violates unique constraint \"t_pkey\"",
+                None,
+            ),
+            ("Duplicate entry '1' for key 't.PRIMARY'", None),
+            ("NOT NULL constraint failed: t.nn", None),
+        ] {
+            assert_eq!(
+                column_named(message, "t", &cols).as_deref(),
+                want,
+                "{message}"
+            );
+        }
+    }
+}
+
+mod progress {
+    use crate::data_import::{ImportError, ImportProgress};
+
+    #[test]
+    fn finish_after_a_cancel_reports_it() {
+        let p = ImportProgress::new();
+        p.cancel();
+        assert!(matches!(
+            p.finish(3),
+            Err(ImportError::Cancelled { sent: 3 })
+        ));
+        let q = ImportProgress::new();
+        q.clone().add(2);
+        assert!(q.finish(q.sent()).is_ok());
+        q.clone().cancel();
+        assert!(
+            q.cancelled(),
+            "clones share the state; a late cancel lands on nothing"
+        );
+    }
+}
+
+mod reader_end {
+    use tokio::sync::mpsc;
+
+    use crate::data_import::run::{Msg, next_message};
+    use crate::data_import::{ImportError, ReadError};
+
+    #[tokio::test]
+    async fn a_reader_that_stops_without_done_is_an_error() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let chunk = Msg::Chunk {
+            first: 1,
+            rows: vec![vec![None]],
+        };
+        assert!(tx.send(chunk).await.is_ok(), "the channel is open");
+        drop(tx);
+        let got = next_message(&mut rx).await;
+        assert!(
+            matches!(got, Ok(Msg::Chunk { first: 1, .. })),
+            "the chunk arrives"
+        );
+        let got = next_message(&mut rx).await;
+        assert!(
+            matches!(got, Err(ImportError::File(ReadError::Io(_)))),
+            "a closed channel without Done is not the end of the file"
+        );
+    }
+
+    #[tokio::test]
+    async fn done_ends_the_file() {
+        let (tx, mut rx) = mpsc::channel(2);
+        assert!(tx.send(Msg::Done).await.is_ok(), "the channel is open");
+        drop(tx);
+        assert!(
+            matches!(next_message(&mut rx).await, Ok(Msg::Done)),
+            "Done is the end"
+        );
+    }
+}
+
+mod statement_check {
+    use crate::data_import::run::statement_refusal;
+
+    fn rows(levels: &[(&str, &str)]) -> Vec<(String, String)> {
+        levels
+            .iter()
+            .map(|(l, m)| ((*l).to_owned(), (*m).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn notes_alone_pass() {
+        let notes = rows(&[("Note", "Data truncated for column 'a' at row 1")]);
+        assert_eq!(statement_refusal(2, 2, &notes), None, "a Note is ignored");
+    }
+
+    #[test]
+    fn warning_and_error_rows_refuse_with_their_messages() {
+        let shown = rows(&[
+            ("Note", "ignored"),
+            ("Warning", "soft warning"),
+            ("Error", "hard error"),
+        ]);
+        assert_eq!(
+            statement_refusal(2, 2, &shown).as_deref(),
+            Some("soft warning; hard error"),
+            "Warning and Error rows refuse, Notes stay out of the message"
+        );
+    }
+
+    #[test]
+    fn a_short_row_count_refuses() {
+        assert_eq!(
+            statement_refusal(1, 2, &[]).as_deref(),
+            Some("1 rows were inserted, expected 2"),
+            "fewer rows than sent is a refusal"
+        );
+    }
+}

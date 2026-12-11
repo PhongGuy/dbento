@@ -826,12 +826,14 @@ async fn open_or_fix(
         proxy_secret,
         hint,
     } = resolve_or_fix(spec).await?;
-    let mut options = options(&conn);
-    options.ca = ca;
-    options.untrusted_file = spec.untrusted_file;
-    options.key_passphrase = key_passphrase;
-    options.proxy_secret = proxy_secret;
-    spec.ssh.apply_shared(&mut options, ssh_secrets);
+    let options = shared_options(
+        spec,
+        options(&conn),
+        ca,
+        key_passphrase,
+        proxy_secret,
+        ssh_secrets,
+    );
     // An unknown host key waits on the app's one question for that server, then retries once.
     let attempt = || connect(&spec.workspace, &conn, secret.clone(), options.clone());
     let unknown = |e: &ConnectError| unknown_key(&spec.connection, e);
@@ -856,6 +858,25 @@ async fn open_or_fix(
                 not_trusted(&spec.connection, &host, port, answer)
             }
         })
+}
+
+/// `base` with what every session on the spec's connection carries: the released CA, the
+/// file's trust, the client key's passphrase, the proxy password and the SSH settings.
+pub(crate) fn shared_options(
+    spec: &RunnerSpec,
+    base: SessionOptions,
+    ca: Option<CaPem>,
+    key_passphrase: Option<Secret>,
+    proxy_secret: Option<Secret>,
+    ssh_secrets: SshSecrets,
+) -> SessionOptions {
+    let mut options = base;
+    options.ca = ca;
+    options.untrusted_file = spec.untrusted_file;
+    options.key_passphrase = key_passphrase;
+    options.proxy_secret = proxy_secret;
+    spec.ssh.apply_shared(&mut options, ssh_secrets);
+    options
 }
 
 /// A connection with the secrets a session on it needs.

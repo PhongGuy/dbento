@@ -80,7 +80,7 @@ async fn read_rows(
 
 /// How long a COMMIT waits for reads parked on its SQLite file to let go; the busy timeout
 /// then still covers a reset in flight.
-const RELEASE_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const RELEASE_WAIT: Duration = Duration::from_secs(5);
 
 /// How a failed reload's notice begins, so a later successful one can clear it.
 const RELOAD_FAILED: &str = "Could not reload";
@@ -2896,12 +2896,14 @@ impl TabModel {
         // a changed shape lands as None.
         let work = tokio_bridge::spawn(cx, async move {
             let found = runner::resolve(&spec).await?;
-            let mut options = catalog_options(found.conn.statement_timeout());
-            options.untrusted_file = spec.untrusted_file;
-            options.key_passphrase = found.key_passphrase;
-            options.ca = found.ca;
-            options.proxy_secret = found.proxy_secret;
-            spec.ssh.apply_shared(&mut options, found.ssh_secrets);
+            let options = runner::shared_options(
+                &spec,
+                catalog_options(found.conn.statement_timeout()),
+                found.ca,
+                found.key_passphrase,
+                found.proxy_secret,
+                found.ssh_secrets,
+            );
             // The first connect may meet an unknown host key; the second, in `reread`, then
             // finds it trusted.
             let attempt = || {
@@ -3135,12 +3137,14 @@ impl TabModel {
         // A fresh session, never the tab's: it must not join a user's BEGIN or a parked stream.
         let work = tokio_bridge::spawn(cx, async move {
             let found = runner::resolve(&spec).await.map_err(Err)?;
-            let mut options = dbento_core::SessionOptions::default();
-            options.untrusted_file = spec.untrusted_file;
-            options.key_passphrase = found.key_passphrase;
-            options.ca = found.ca;
-            options.proxy_secret = found.proxy_secret;
-            spec.ssh.apply_shared(&mut options, found.ssh_secrets);
+            let options = runner::shared_options(
+                &spec,
+                dbento_core::SessionOptions::default(),
+                found.ca,
+                found.key_passphrase,
+                found.proxy_secret,
+                found.ssh_secrets,
+            );
             // A connect failure means nothing was sent, so meeting an unknown host key may ask
             // and retry once; it becomes a message so an SSH one carries its fix.
             let attempt = || {
