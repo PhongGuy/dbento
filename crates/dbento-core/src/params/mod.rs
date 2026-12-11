@@ -8,6 +8,7 @@ use std::fmt;
 use crate::Engine;
 
 pub(crate) mod pg;
+pub(crate) mod sqlite;
 
 #[cfg(test)]
 mod tests;
@@ -88,6 +89,10 @@ impl ParamValues {
         self.0.is_empty()
     }
 
+    fn keys(&self) -> impl Iterator<Item = &ParamName> {
+        self.0.keys()
+    }
+
     /// Every name and its value, ordered by name.
     pub fn iter(&self) -> impl Iterator<Item = (&ParamName, &ParamValue)> {
         self.0.iter()
@@ -166,6 +171,9 @@ pub(crate) fn gaps(taken: impl IntoIterator<Item = u32>, max: u32) -> Vec<u32> {
 /// statements outside queries and DML; `Gap` when a statement's numbering skips an index.
 pub fn placeholders(engine: Engine, sql: &str) -> Result<Vec<Placeholder>, ParamError> {
     let mut out: Vec<Placeholder> = Vec::new();
+    if engine == Engine::Sqlite {
+        return sqlite::placeholders(sql);
+    }
     if engine != Engine::Postgres {
         return Ok(out);
     }
@@ -194,23 +202,40 @@ pub fn check_params(engine: Engine, sql: &str, values: &ParamValues) -> Result<(
         };
     }
     let found = placeholders(engine, sql)?;
-    let missing: Vec<String> = found
+    let missing: Vec<&Placeholder> = found
         .iter()
         .filter(|p| values.get(&p.name).is_none())
-        .map(|p| p.label.clone())
         .collect();
-    if !missing.is_empty() {
-        return Err(ParamError::Missing { names: missing });
+    let unused: Vec<&ParamName> = values
+        .keys()
+        .filter(|name| !found.iter().any(|p| &p.name == *name))
+        .collect();
+    // A value numbered like a missing placeholder but under another sigil (`?1` for `$1`)
+    // is a sigil mix-up, so the value is the one to report; otherwise the missing value is.
+    let mixed_up = unused.iter().any(|u| {
+        missing
+            .iter()
+            .any(|m| number(u).is_some() && number(u) == number(&m.name))
+    });
+    if !missing.is_empty() && !mixed_up {
+        return Err(ParamError::Missing {
+            names: missing.iter().map(|p| p.label.clone()).collect(),
+        });
     }
-    let unused: Vec<String> = values
-        .iter()
-        .filter(|(name, _)| !found.iter().any(|p| &p.name == *name))
-        .map(|(name, _)| label(engine, name))
-        .collect();
     if !unused.is_empty() {
-        return Err(ParamError::Unused { names: unused });
+        return Err(ParamError::Unused {
+            names: unused.iter().map(|name| label(engine, name)).collect(),
+        });
     }
     Ok(())
+}
+
+/// The number a name carries whatever its sigil: `?1`, `$1`, `:1` and `@1` all carry 1.
+fn number(name: &ParamName) -> Option<u32> {
+    match name {
+        ParamName::Numbered(n) => Some(*n),
+        ParamName::Named(n) => n.get(1..).and_then(|digits| digits.parse().ok()),
+    }
 }
 
 /// A name as the engine writes it: Postgres numbers with `$`, SQLite with `?`.

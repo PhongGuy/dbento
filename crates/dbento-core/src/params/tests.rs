@@ -316,3 +316,182 @@ fn a_parameter_number_out_of_range_leaves_the_statement_to_the_server() {
         Ok(vec![])
     );
 }
+
+fn lite(sql: &str) -> Vec<String> {
+    placeholders(Engine::Sqlite, sql)
+        .unwrap()
+        .into_iter()
+        .map(|p| p.label)
+        .collect()
+}
+fn lite_names(sql: &str) -> Vec<ParamName> {
+    placeholders(Engine::Sqlite, sql)
+        .unwrap()
+        .into_iter()
+        .map(|p| p.name)
+        .collect()
+}
+
+#[test]
+fn sqlite_numbers_as_sqlite_does() {
+    assert_eq!(lite("select :a, ?, ?3, ?"), [":a", "?2", "?3", "?4"]);
+    assert_eq!(lite("select ?, ?"), ["?1", "?2"]);
+    assert_eq!(
+        lite_names("select ?1, $1"),
+        [ParamName::Numbered(1), named("$1")]
+    );
+    assert_eq!(lite("select :a, @a, $a, :a"), [":a", "@a", "$a"]);
+    assert_eq!(lite_names("select :1, @1"), [named(":1"), named("@1")]);
+    assert_eq!(
+        lite("select ?; select ?"),
+        ["?1"],
+        "each statement numbers from 1"
+    );
+}
+
+#[test]
+fn sqlite_numbering_must_not_skip() {
+    let e = placeholders(Engine::Sqlite, "select :a, ?, ?5, ?").unwrap_err();
+    assert_eq!(
+        e,
+        ParamError::Gap {
+            by: "?5".into(),
+            missing: vec![3, 4]
+        }
+    );
+    assert_eq!(
+        e.to_string(),
+        "?5 leaves ?3 to ?4 unnumbered; number parameters from ?1 without gaps"
+    );
+    assert_eq!(
+        placeholders(Engine::Sqlite, "select ?5").unwrap_err(),
+        ParamError::Gap {
+            by: "?5".into(),
+            missing: vec![1, 2, 3, 4]
+        }
+    );
+    assert_eq!(
+        placeholders(Engine::Sqlite, "select ?2, ?").unwrap_err(),
+        ParamError::Gap {
+            by: "?2".into(),
+            missing: vec![1]
+        }
+    );
+    assert_eq!(
+        placeholders(Engine::Sqlite, "select ?2, ?4")
+            .unwrap_err()
+            .to_string(),
+        "?4 leaves ?1, ?3 unnumbered; number parameters from ?1 without gaps"
+    );
+}
+
+#[test]
+fn sqlite_skips_strings_identifiers_and_comments() {
+    assert_eq!(
+        lite("select ':a', \"b:c\", [d:e], `f:g`, -- :h\n :i /* :j */"),
+        [":i"]
+    );
+    assert!(lite("select 'unterminated :a").is_empty());
+}
+
+#[test]
+fn sqlite_trigger_bodies_end_only_at_end() {
+    assert_eq!(
+        lite("CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE t SET a = :a; END; SELECT :b"),
+        [":b"]
+    );
+    assert_eq!(
+        lite(
+            "create temp trigger tr after insert on t begin delete from t where a = :a; end; select :b"
+        ),
+        [":b"]
+    );
+}
+
+#[test]
+fn sqlite_takes_parameters_only_in_queries_and_dml() {
+    for sql in [
+        "INSERT INTO t VALUES (:a)",
+        "REPLACE INTO t VALUES (:a)",
+        "UPDATE t SET a = :a",
+        "DELETE FROM t WHERE a = :a",
+        "WITH w(x) AS (SELECT :a), v AS (SELECT 1) SELECT * FROM w",
+        "WITH RECURSIVE r(x) AS (SELECT :a UNION ALL SELECT x + 1 FROM r WHERE x < 3) SELECT x FROM r",
+        "WITH w AS (SELECT 1) INSERT INTO t SELECT :a FROM w",
+        "EXPLAIN QUERY PLAN SELECT :a",
+        "EXPLAIN SELECT :a",
+        "VALUES (:a)",
+    ] {
+        assert_eq!(lite(sql), [":a"], "{sql}");
+    }
+    for sql in [
+        "CREATE TABLE t AS SELECT :a",
+        "ATTACH :f AS x",
+        "PRAGMA user_version = :a",
+    ] {
+        assert!(lite(sql).is_empty(), "{sql}");
+    }
+    assert!(sqlite::takes_params("SELECT NULL"), "a plain query");
+    assert!(
+        sqlite::takes_params("  -- c\nWITH x AS (SELECT 1) DELETE FROM t"),
+        "a commented WITH delete"
+    );
+    assert!(
+        !sqlite::takes_params("CREATE TABLE t AS SELECT NULL"),
+        "DDL never takes parameters"
+    );
+}
+
+#[test]
+fn sqlite_check_params_names_the_missing_bare_parameter() {
+    assert_eq!(
+        check_params(Engine::Sqlite, "select :a, ?", &vals(&[named(":a")])),
+        Err(ParamError::Missing {
+            names: vec!["?2".into()]
+        })
+    );
+    assert_eq!(
+        check_params(
+            Engine::Sqlite,
+            "select $1",
+            &vals(&[ParamName::Numbered(1)])
+        ),
+        Err(ParamError::Unused {
+            names: vec!["?1".into()]
+        })
+    );
+}
+
+#[test]
+fn sqlite_a_number_a_name_already_holds_is_that_name() {
+    assert_eq!(lite("select :a, ?1"), [":a"], "?1 is :a's own slot");
+    assert_eq!(lite("select ?1, :a"), ["?1", ":a"]);
+}
+
+#[test]
+fn sqlite_a_case_end_inside_a_trigger_does_not_end_it() {
+    assert_eq!(
+        lite(
+            "CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE t SET a = CASE WHEN 1 THEN :a END; END; SELECT :b"
+        ),
+        [":b"]
+    );
+}
+
+#[test]
+fn a_value_under_the_wrong_sigil_is_reported_as_unused() {
+    assert_eq!(
+        check_params(Engine::Postgres, "SELECT :a", &vals(&[named(":b")])),
+        Err(ParamError::Missing {
+            names: vec![":a".into()]
+        }),
+        "an unrelated value leaves the missing one to report"
+    );
+    assert_eq!(
+        check_params(Engine::Postgres, "SELECT $1", &vals(&[named(":1")])),
+        Err(ParamError::Unused {
+            names: vec![":1".into()]
+        }),
+        ":1 is a mix-up for $1"
+    );
+}
