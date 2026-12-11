@@ -120,7 +120,7 @@ async fn sqld_reports_each_token_scope_and_refuses_bad_tokens_without_echoing_th
     let server = dbento_testkit::libsql_server().await;
     let c = conn(server.url());
     let scope = |token: Option<String>| {
-        let client = Client::new(&c, token.map(Secret::new).as_ref()).unwrap();
+        let client = Client::new(&c, token.map(Secret::new).as_ref(), None).unwrap();
         async move { probe(&client).await }
     };
     assert_eq!(

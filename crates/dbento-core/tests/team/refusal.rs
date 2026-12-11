@@ -131,6 +131,11 @@ fn rule_text_and_token_redaction() {
     assert_eq!(rule_text("branch_delete"), "deletes the default branch");
     assert_eq!(rule_text("tag_move"), "moves an existing tag");
     assert_eq!(rule_text("tag_delete"), "deletes an existing tag");
+    assert_eq!(rule_text("relax_tls"), "turns TLS off on a connection");
+    assert_eq!(
+        rule_text("change_tls_ca"),
+        "adds or changes a connection's TLS CA"
+    );
     assert_eq!(
         rule_text("force_push"),
         "rewrites the default branch's history"

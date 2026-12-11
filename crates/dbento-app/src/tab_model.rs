@@ -2811,6 +2811,7 @@ impl TabModel {
             let mut options = catalog_options(found.conn.statement_timeout());
             options.untrusted_file = spec.untrusted_file;
             options.key_passphrase = found.key_passphrase;
+            options.ca = found.ca;
             options.proxy_secret = found.proxy_secret;
             spec.ssh.apply_shared(&mut options, found.ssh_secrets);
             // The first connect may meet an unknown host key; the second, in `reread`, then
@@ -3049,6 +3050,7 @@ impl TabModel {
             let mut options = dbento_core::SessionOptions::default();
             options.untrusted_file = spec.untrusted_file;
             options.key_passphrase = found.key_passphrase;
+            options.ca = found.ca;
             options.proxy_secret = found.proxy_secret;
             spec.ssh.apply_shared(&mut options, found.ssh_secrets);
             // A connect failure means nothing was sent, so meeting an unknown host key may ask

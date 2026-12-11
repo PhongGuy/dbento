@@ -74,6 +74,18 @@ impl ToolError {
                      `dbento secret pin {owner}` themselves."
                 ),
             ),
+            // The core text names the local tls_ca path, which never reaches the AI.
+            SecretError::TlsCaUnreadable { connection, .. } => ToolError::new(
+                "secret",
+                format!("connection '{connection}': its tls_ca file cannot be read"),
+            ),
+            SecretError::CaUnbound { connection } => ToolError::new(
+                "secret",
+                format!(
+                    "connection '{connection}': its tls_ca file was not read before its password \
+                     was looked up"
+                ),
+            ),
             _ => ToolError::new("secret", e.to_string()),
         }
     }
@@ -349,6 +361,28 @@ mod tests {
             variable: "V".into(),
         });
         assert_eq!(other.code(), "secret");
+    }
+
+    #[test]
+    fn a_tls_ca_secret_failure_never_names_the_local_file() {
+        let path = "/home/someone/private/ca.pem";
+        for e in [
+            SecretError::TlsCaUnreadable {
+                connection: "prod".into(),
+                path: path.into(),
+                reason: format!("{path}: no such file"),
+            },
+            SecretError::CaUnbound {
+                connection: "prod".into(),
+            },
+        ] {
+            let t = ToolError::from_secret(&e);
+            assert_eq!(t.code(), "secret");
+            assert!(!t.message.contains("/home"), "{}", t.message);
+            assert!(!t.message.contains("ca.pem"), "{}", t.message);
+            assert!(t.message.contains("prod"), "{}", t.message);
+            assert!(t.message.contains("tls_ca"), "{}", t.message);
+        }
     }
 
     #[test]

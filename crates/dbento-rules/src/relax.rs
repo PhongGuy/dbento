@@ -3,35 +3,64 @@
 
 use std::collections::BTreeMap;
 
-use dbento_workspace::{ConnectionConfig, Workspace};
+use dbento_workspace::{ConnectionConfig, TlsMode, Workspace};
 use potluck_kind::{Code, Finding};
 
 use crate::detail::{MAX_DETAIL, cap, segment};
 
-// A production safeguard: the rule that reports dropping it, its key, and whether a connection
-// holds it in effect.
+// A production safeguard: the rule that reports weakening it, its key, and whether a
+// connection's change from `old` to `new` weakens it.
 struct Safeguard {
     rule: &'static str,
     key: &'static str,
-    held: fn(&ConnectionConfig) -> bool,
+    relaxed: fn(&ConnectionConfig, &ConnectionConfig) -> bool,
 }
 
-// Report order: read_only first, then the production colour.
-const SAFEGUARDS: [Safeguard; 2] = [
+// Report order: read_only, the production colour, TLS, then the TLS CA.
+const SAFEGUARDS: [Safeguard; 4] = [
     Safeguard {
         rule: "relax_read_only",
         key: "read_only",
-        held: ConnectionConfig::read_only,
+        relaxed: read_only_dropped,
     },
     Safeguard {
         rule: "relax_color",
         key: "color",
-        held: ConnectionConfig::is_production,
+        relaxed: production_dropped,
+    },
+    Safeguard {
+        rule: "relax_tls",
+        key: "tls",
+        relaxed: tls_turned_off,
+    },
+    Safeguard {
+        rule: "change_tls_ca",
+        key: "tls_ca",
+        relaxed: tls_ca_added_or_changed,
     },
 ];
 
-/// One finding per relaxed safeguard, `relax_read_only` before `relax_color`, each listing the
-/// relaxed connections' keys in name order.
+fn read_only_dropped(old: &ConnectionConfig, new: &ConnectionConfig) -> bool {
+    old.read_only() && !new.read_only()
+}
+
+fn production_dropped(old: &ConnectionConfig, new: &ConnectionConfig) -> bool {
+    old.is_production() && !new.is_production()
+}
+
+// The effective mode decides, so a host moved onto loopback with `tls` unwritten counts too.
+fn tls_turned_off(old: &ConnectionConfig, new: &ConnectionConfig) -> bool {
+    old.tls() == Some(TlsMode::Verify) && new.tls() == Some(TlsMode::Off)
+}
+
+// A new or different CA path changes who the connection trusts; removing the path is not
+// flagged.
+fn tls_ca_added_or_changed(old: &ConnectionConfig, new: &ConnectionConfig) -> bool {
+    new.tls_ca().is_some() && old.tls_ca() != new.tls_ca()
+}
+
+/// One finding per relaxed safeguard, in the order `relax_read_only`, `relax_color`, `relax_tls`,
+/// `change_tls_ca`, each listing the relaxed connections' keys in name order.
 pub(crate) fn relaxations(old: &Workspace, new: &Workspace) -> Vec<Finding> {
     let new_by_name: BTreeMap<&str, &ConnectionConfig> =
         new.connections().iter().map(|c| (c.name(), c)).collect();
@@ -46,7 +75,7 @@ pub(crate) fn relaxations(old: &Workspace, new: &Workspace) -> Vec<Finding> {
         .filter_map(|guard| {
             let entries: Vec<String> = shared
                 .iter()
-                .filter(|(_, (o, n))| (guard.held)(o) && !(guard.held)(n))
+                .filter(|(_, (o, n))| (guard.relaxed)(o, n))
                 .map(|(name, _)| format!("connections.{}.{}", segment(name), guard.key))
                 .collect();
             (!entries.is_empty()).then(|| {

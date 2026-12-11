@@ -477,6 +477,7 @@ mod secrets {
         let err = resolve_secret(
             &ws,
             &child,
+            None,
             &MemoryStore::new(),
             &env,
             &MemoryEnvTargets::new(),
@@ -495,14 +496,16 @@ mod secrets {
         let child = ws.connection("my-srv/app").unwrap();
         let store = MemoryStore::new();
         let env = |v: &str| (v == "DBENTO_SECRET_MY_SRV").then(|| "from-env".to_owned());
-        let got = resolve_secret(&ws, &child, &store, &env, &MemoryEnvTargets::new()).unwrap();
+        let got =
+            resolve_secret(&ws, &child, None, &store, &env, &MemoryEnvTargets::new()).unwrap();
         assert_eq!(
             got.map(|s| s.expose().to_owned()).as_deref(),
             Some("from-env")
         );
         let key = SecretKey::for_connection(&ws, ws.declared("my-srv").unwrap());
         store.set(&key, &Secret::new("from-keychain")).unwrap();
-        let got = resolve_secret(&ws, &child, &store, &no_env, &MemoryEnvTargets::new()).unwrap();
+        let got =
+            resolve_secret(&ws, &child, None, &store, &no_env, &MemoryEnvTargets::new()).unwrap();
         assert_eq!(
             got.map(|s| s.expose().to_owned()).as_deref(),
             Some("from-keychain")

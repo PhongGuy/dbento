@@ -12,7 +12,7 @@ async fn a_server_failure_is_an_unexpected_catalog_answer_without_the_token() {
         r#"{"error":"invalid utf-8 sequence of 1 bytes from index 0"}"#,
     )])
     .await;
-    let client = Client::new(&conn(&fake.url), Some(&Secret::new("tok-123"))).unwrap();
+    let client = Client::new(&conn(&fake.url), Some(&Secret::new("tok-123")), None).unwrap();
     match schemas(&client).await {
         Err(IntrospectError::Unexpected { message }) => {
             assert!(

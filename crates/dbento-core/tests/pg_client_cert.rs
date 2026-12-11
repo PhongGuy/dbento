@@ -5,7 +5,9 @@
 use std::hash::{BuildHasher, RandomState};
 
 use crate::support::{run, text};
-use dbento_core::{ConnectError, Limits, Secret, SessionOptions, Workspace, connect};
+use dbento_core::{
+    ConnectError, ConnectionConfig, Limits, Secret, SessionOptions, Workspace, connect, read_ca,
+};
 use dbento_testkit::{CERT_USER, ClientCert, PgDb};
 use pkcs8::der::pem::LineEnding;
 use pkcs8::pkcs5::pbes2;
@@ -67,9 +69,10 @@ fn workspace(db: &PgDb, cert: &ClientCert, locked_key: &str) -> (tempfile::TempD
     (dir, ws)
 }
 
-fn with_passphrase(passphrase: Option<&str>) -> SessionOptions {
+fn with_passphrase(conn: &ConnectionConfig, passphrase: Option<&str>) -> SessionOptions {
     let mut opts = SessionOptions::default();
     opts.key_passphrase = passphrase.map(Secret::new);
+    opts.ca = read_ca(conn).unwrap();
     opts
 }
 
@@ -78,13 +81,8 @@ async fn try_connect(
     name: &str,
     passphrase: Option<&str>,
 ) -> Result<dbento_core::Session, ConnectError> {
-    connect(
-        ws,
-        ws.declared(name).unwrap(),
-        None,
-        with_passphrase(passphrase),
-    )
-    .await
+    let conn = ws.declared(name).unwrap();
+    connect(ws, conn, None, with_passphrase(conn, passphrase)).await
 }
 
 #[tokio::test]

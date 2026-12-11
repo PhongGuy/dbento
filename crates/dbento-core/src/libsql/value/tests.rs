@@ -91,7 +91,7 @@ fn what_a_cell_cannot_hold_is_an_error_never_null() {
 async fn sqld_values_round_trip_and_an_infinite_float_is_refused() {
     let server = dbento_testkit::libsql_server().await;
     let token = Secret::new(server.mint(&serde_json::json!({})));
-    let client = Client::new(&conn(server.url()), Some(&token)).unwrap();
+    let client = Client::new(&conn(server.url()), Some(&token), None).unwrap();
     let sql = "SELECT 9223372036854775807, -9223372036854775808, 1e308, 0.1, -0.0, 4.35, x'00ff', x'', \
                '', NULL, 'é', 1.0, 1e-320, 123456789.12345679, 1e999";
     let mut c = client.cursor(None, sql).await.unwrap();
