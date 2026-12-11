@@ -41,6 +41,7 @@ use tokio_postgres::{
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::Secret;
+use crate::ca::CaPem;
 use crate::classify::{PgReach, pg_classification, pg_reach};
 use crate::introspect::{
     ColumnMeta, IntrospectError, RELATION_CAP, Relation, RelationKind, RelationList, RelationRef,
@@ -252,38 +253,54 @@ pub(crate) fn client_auth(
     Ok(Some((chain, key)))
 }
 
-/// A rustls connector that trusts the platform's roots plus the certificates in `tls_ca`,
+/// The message for a `tls_ca` connection whose CA bytes were not read for this connect. It names
+/// no path: an AI client sees connect errors.
+pub(crate) const CA_UNREAD: &str = "the connection's tls_ca file was not read for this connect";
+
+/// The certificates in `ca`, the `tls_ca` bytes bound when the secret was released; `None` when
+/// `conn` sets no `tls_ca`. A set `tls_ca` without bytes, or bytes with no certificate, is a `Tls`
+/// error.
+pub(crate) fn ca_certificates(
+    conn: &ConnectionConfig,
+    ca: Option<&CaPem>,
+) -> Result<Option<Vec<CertificateDer<'static>>>, ConnectError> {
+    if conn.tls_ca().is_none() {
+        return Ok(None);
+    }
+    let Some(ca) = ca else {
+        return Err(tls_error(conn, CA_UNREAD.to_owned()));
+    };
+    let path = ca.path().display();
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(ca.bytes())
+        .collect::<Result<_, _>>()
+        .map_err(|e| tls_error(conn, format!("{path}: {e}")))?;
+    // A CA file that adds no roots is a mistake the user should hear about, not ignore.
+    if certs.is_empty() {
+        return Err(tls_error(conn, format!("no certificates in {path}")));
+    }
+    Ok(Some(certs))
+}
+
+/// A rustls connector that trusts the platform's roots plus the certificates in `ca`,
 /// presenting the client certificate when one is configured.
 /// There is deliberately no non-verifying mode.
 fn rustls_connector(
     conn: &ConnectionConfig,
+    ca: Option<&CaPem>,
     passphrase: Option<&Secret>,
 ) -> Result<MakeRustlsConnect, ConnectError> {
-    rustls_config(conn, passphrase).map(MakeRustlsConnect::new)
+    rustls_config(conn, ca, passphrase).map(MakeRustlsConnect::new)
 }
 
 /// The client configuration behind `rustls_connector`, also used by SurrealDB's WebSocket.
 pub(crate) fn rustls_config(
     conn: &ConnectionConfig,
+    ca: Option<&CaPem>,
     passphrase: Option<&Secret>,
 ) -> Result<rustls::ClientConfig, ConnectError> {
     let client = client_auth(conn, passphrase)?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let extra: Vec<CertificateDer<'static>> = match conn.tls_ca() {
-        Some(path) => CertificateDer::pem_file_iter(path)
-            .and_then(|it| it.collect())
-            .map_err(|e| tls_error(conn, format!("{}: {e}", path.display())))?,
-        None => Vec::new(),
-    };
-    // A CA file that adds no roots is a mistake the user should hear about, not ignore.
-    if let Some(path) = conn.tls_ca()
-        && extra.is_empty()
-    {
-        return Err(tls_error(
-            conn,
-            format!("no certificates in {}", path.display()),
-        ));
-    }
+    let extra = ca_certificates(conn, ca)?.unwrap_or_default();
     let verifier = Verifier::new_with_extra_roots(extra, Arc::clone(&provider))
         .map_err(|e| tls_error(conn, e.to_string()))?;
     let builder = rustls::ClientConfig::builder_with_provider(provider)
@@ -981,7 +998,7 @@ impl Driver for PgDriver {
             let fail = |e| connect_error(conn, e);
             let tls = if conn.tls() == Some(TlsMode::Verify) {
                 config.ssl_mode(SslMode::Require);
-                Some(rustls_connector(conn, params.key_passphrase)?)
+                Some(rustls_connector(conn, params.ca, params.key_passphrase)?)
             } else {
                 None
             };
@@ -2008,6 +2025,32 @@ fn execute_error(e: tokio_postgres::Error, cancel: &PgCancel, sql: Option<&str>)
 mod tests {
     use super::*;
     use tokio_postgres::types::Kind;
+
+    fn pg_with_ca(dir: &std::path::Path) -> crate::Workspace {
+        std::fs::write(
+            dir.join("dbento.toml"),
+            "dbento = 1\n[connections.p]\nengine = \"postgres\"\nhost = \"db.example\"\ndatabase = \"d\"\nuser = \"u\"\ntls_ca = \"ca.pem\"\n",
+        )
+        .unwrap();
+        crate::Workspace::open(dir).unwrap()
+    }
+
+    #[test]
+    fn the_rustls_config_uses_the_ca_bytes_not_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = pg_with_ca(dir.path());
+        let conn = ws.declared("p").unwrap();
+        std::fs::write(
+            dir.path().join("ca.pem"),
+            dbento_testkit::named_tls(&["db.example"]).ca_pem,
+        )
+        .unwrap();
+        let ca = crate::read_ca(conn).unwrap();
+        std::fs::write(dir.path().join("ca.pem"), "swapped").unwrap();
+        assert!(rustls_config(conn, ca.as_ref(), None).is_ok());
+        let e = rustls_config(conn, None, None).err().unwrap().to_string();
+        assert!(e.contains("tls_ca"), "{e}");
+    }
 
     #[test]
     fn setting_values_escape_whitespace_and_backslashes() {

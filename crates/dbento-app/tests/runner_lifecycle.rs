@@ -1,8 +1,11 @@
 //! Truncation policy, settling, reconnecting, and the panic path of the runner.
-use crate::support::{MANY, fixture, here, next_event, pg_spec, run_cmd, spec, until_event};
+use crate::support::{
+    MANY, fixture, here, next_event, pg_spec, prod_cmd, run_cmd, spec, until_event,
+};
 use dbento_app::runner::{
     Command, Event, RunnerTuning, SessionSlot, StatementEnd, guarded, spawn_tuned,
 };
+use dbento_core::{Unguarded, WriteQuestion};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -480,4 +483,120 @@ fn the_database_label_names_what_moved() {
         "ns/db: app/prod"
     );
     assert_eq!(database_label(Engine::Postgres, "audit"), "schema: audit");
+}
+
+const ROWS: &str = "CREATE TABLE t(x); INSERT INTO t VALUES (1), (2);";
+
+/// The next question of run `id`: its statement, write question and unguarded kinds.
+async fn asked(
+    ev: &async_channel::Receiver<Event>,
+    id: u64,
+) -> (usize, Option<WriteQuestion>, Vec<Unguarded>) {
+    let (mut seen, _) = until_event(
+        ev,
+        |e| matches!(e, Event::NeedsConfirm { run_id, .. } if *run_id == id),
+    )
+    .await;
+    let Some(Event::NeedsConfirm {
+        stmt, write, kinds, ..
+    }) = seen.pop()
+    else {
+        panic!("{seen:?}")
+    };
+    (stmt, write, kinds)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_production_write_asks_with_its_question_and_skip_runs_nothing() {
+    let fx = fixture(ROWS, "");
+    let r = spawn_tuned(&here(), spec(&fx, "lite"), tuning());
+    let ev = r.events();
+    r.send(prod_cmd(1, "UPDATE t SET x = 9 WHERE x = 1"));
+    let (stmt, write, kinds) = asked(&ev, 1).await;
+    assert_eq!((stmt, kinds), (0, vec![]));
+    assert_eq!(write, Some(WriteQuestion::new("UPDATE", false)));
+    r.send(Command::Skip { run_id: 1, stmt: 0 });
+    run_done(&ev, 1).await;
+    assert_eq!(fx.count("SELECT count(*) FROM t WHERE x = 9"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_and_writes_off_production_never_ask() {
+    let fx = fixture(ROWS, "");
+    let r = spawn_tuned(&here(), spec(&fx, "lite"), tuning());
+    let ev = r.events();
+    r.send(prod_cmd(1, "SELECT x FROM t"));
+    let seen = run_done(&ev, 1).await;
+    assert!(
+        !has(&seen, |e| matches!(e, Event::NeedsConfirm { .. })),
+        "{seen:?}"
+    );
+    r.send(run_cmd(2, "UPDATE t SET x = 9 WHERE x = 1", None));
+    let seen = run_done(&ev, 2).await;
+    assert!(
+        !has(&seen, |e| matches!(e, Event::NeedsConfirm { .. })),
+        "{seen:?}"
+    );
+    assert_eq!(fx.count("SELECT count(*) FROM t WHERE x = 9"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_all_answers_the_rest_but_an_unguarded_statement_still_asks() {
+    let fx = fixture(ROWS, "");
+    let r = spawn_tuned(&here(), spec(&fx, "lite"), tuning());
+    let ev = r.events();
+    r.send(prod_cmd(
+        1,
+        "UPDATE t SET x = 9 WHERE x = 1; INSERT INTO t VALUES (3); DELETE FROM t",
+    ));
+    let (stmt, write, _) = asked(&ev, 1).await;
+    assert_eq!(stmt, 0);
+    assert!(write.is_some());
+    r.send(Command::ConfirmAll { run_id: 1, stmt: 0 });
+    // The INSERT runs unasked; the DELETE without WHERE asks once, still carrying its write.
+    let (stmt, write, kinds) = asked(&ev, 1).await;
+    assert_eq!(stmt, 2);
+    assert_eq!(kinds, [Unguarded::DeleteWithoutWhere]);
+    assert_eq!(write, Some(WriteQuestion::new("DELETE", false)));
+    r.send(Command::Skip { run_id: 1, stmt: 2 });
+    run_done(&ev, 1).await;
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 3);
+    assert_eq!(fx.count("SELECT count(*) FROM t WHERE x = 9"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_all_lasts_only_for_its_run() {
+    let fx = fixture(ROWS, "");
+    let r = spawn_tuned(&here(), spec(&fx, "lite"), tuning());
+    let ev = r.events();
+    r.send(prod_cmd(1, "UPDATE t SET x = 9 WHERE x = 1"));
+    asked(&ev, 1).await;
+    r.send(Command::ConfirmAll { run_id: 1, stmt: 0 });
+    run_done(&ev, 1).await;
+    r.send(prod_cmd(2, "UPDATE t SET x = 8 WHERE x = 2"));
+    let (stmt, write, _) = asked(&ev, 2).await;
+    assert_eq!((stmt, write.is_some()), (0, true));
+    r.send(Command::Skip { run_id: 2, stmt: 0 });
+    run_done(&ev, 2).await;
+    assert_eq!(fx.count("SELECT count(*) FROM t WHERE x = 8"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_only_session_never_asks_on_production() {
+    let fx = fixture(ROWS, "read_only = true");
+    let r = spawn_tuned(&here(), spec(&fx, "lite"), tuning());
+    let ev = r.events();
+    r.send(prod_cmd(1, "UPDATE t SET x = 9 WHERE x = 1"));
+    let seen = run_done(&ev, 1).await;
+    assert!(
+        !has(&seen, |e| matches!(e, Event::NeedsConfirm { .. })),
+        "{seen:?}"
+    );
+    assert!(has(&seen, |e| matches!(
+        e,
+        Event::StatementDone {
+            end: StatementEnd::Failed(_),
+            ..
+        }
+    )));
 }

@@ -1,5 +1,5 @@
 use crate::support;
-use crate::support::{MANY, label_of, opened, present, wait_real};
+use crate::support::{MANY, click_id, label_of, opened, present, wait_real};
 use dbento_app::results_pane::format_rows;
 use dbento_app::runner::Event;
 use dbento_app::status_bar::format_elapsed;
@@ -152,4 +152,60 @@ fn a_later_failure_hides_the_earlier_statements_rows(cx: &mut TestAppContext) {
     o.run(cx, "SELECT x FROM t; SELECT nope FROM t");
     o.idle(cx);
     assert!(!present(cx, o.win, "status-rows"));
+}
+#[gpui_kit::test]
+fn the_bar_describes_the_result_the_grid_shows(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    o.model(cx).update(cx, |m, _| m.set_max_rows(Some(1_000)));
+    o.run(cx, &format!("{MANY};\nSELECT nope"));
+    o.idle(cx);
+    // The grid opens on the failure, so the bar names it and borrows nothing from result 1.
+    assert!(
+        label_of(cx, o.win, "status-statement").as_deref() == Some("SELECT nope"),
+        "the failure is the subject"
+    );
+    assert!(
+        !present(cx, o.win, "status-truncated"),
+        "no chip of result 1"
+    );
+    assert!(!present(cx, o.win, "status-rows"), "a failure has no rows");
+    click_id(cx, o.win, ("statement-result", 0usize));
+    assert_eq!(
+        label_of(cx, o.win, "status-statement"),
+        Some(format!("{MANY};")),
+        "the picked result is the subject"
+    );
+    assert!(present(cx, o.win, "status-rows"), "its rows are counted");
+    assert_eq!(
+        label_of(cx, o.win, "status-truncated").as_deref(),
+        Some("truncated at 1,000 rows")
+    );
+    click_id(cx, o.win, ("statement-result", 1usize));
+    assert_eq!(
+        label_of(cx, o.win, "status-statement").as_deref(),
+        Some("SELECT nope"),
+        "back on the failure"
+    );
+    assert!(
+        !present(cx, o.win, "status-truncated"),
+        "the chip follows the pick"
+    );
+}
+#[gpui_kit::test]
+fn a_pick_from_an_earlier_run_does_not_steer_the_bar(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    o.run(cx, "SELECT 1;\nSELECT 2");
+    o.idle(cx);
+    click_id(cx, o.win, ("statement-result", 1usize));
+    assert_eq!(
+        label_of(cx, o.win, "status-statement").as_deref(),
+        Some("SELECT 2")
+    );
+    o.run(cx, "SELECT 3;\nSELECT 4;\nSELECT 5");
+    o.idle(cx);
+    assert_eq!(
+        label_of(cx, o.win, "status-statement").as_deref(),
+        Some("SELECT 5"),
+        "the new run shows its last result, not the old pick"
+    );
 }

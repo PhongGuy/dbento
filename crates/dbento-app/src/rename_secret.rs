@@ -7,9 +7,9 @@ use std::path::Path;
 
 use dbento_core::{
     ConnectionConfig, RenameMatch, SecretError, SecretKey, SecretRename, SecretStore, SshHome,
-    Workspace, adopt_secret, ai_password_env_var, ai_password_move, key_passphrase_env_var,
-    proxy_password_env_var, proxy_password_move, resolve_ssh, secret_env_var,
-    ssh_key_passphrase_env_var, ssh_password_env_var,
+    Workspace, adopt_secret, ai_password_env_var, ai_password_move, bind_key_from_disk,
+    key_passphrase_env_var, proxy_password_env_var, proxy_password_move, resolve_ssh,
+    secret_env_var, ssh_key_passphrase_env_var, ssh_password_env_var,
 };
 
 use crate::app::EnvLookup;
@@ -157,6 +157,21 @@ pub fn rename_keys(
             .then(|| ai_password_move(old, &r.from, new, &r.to))
             .flatten(),
     }
+}
+
+/// `keys` with the password and AI login pairs bound to the CA bytes their `tls_ca` holds now,
+/// so the move acts on the entries a connect reads; the other slots carry no CA and pass through.
+/// An unreadable CA fails the whole rename rather than moving a half-bound set.
+pub fn bind_rename_keys(keys: RenameKeys) -> Result<RenameKeys, SecretError> {
+    let bind = |pair: Option<(SecretKey, SecretKey)>| -> Result<_, SecretError> {
+        pair.map(|(from, to)| Ok((bind_key_from_disk(&from)?, bind_key_from_disk(&to)?)))
+            .transpose()
+    };
+    Ok(RenameKeys {
+        password: bind(keys.password)?,
+        ai_password: bind(keys.ai_password)?,
+        ..keys
+    })
 }
 
 /// Hop entries are pinned to their login, so a hop pairs only when its login is on both
@@ -466,7 +481,8 @@ pub fn env_notice(lines: &[String]) -> Ask {
 
 /// Why an outside rename's secrets did not move, and what to enter again for `to`: the slots
 /// `held` would have moved ("password" alone keeps today's "Enter the password again for
-/// {to}."); None (the probe failed) reads as the password alone.
+/// {to}."); None (the probe failed) reads as the password alone. An unreadable `tls_ca` asks
+/// for the file to be fixed first.
 pub fn not_moved_text(e: &SecretError, to: &str, held: Option<Held>) -> String {
     let names: Vec<&str> = held
         .map(|h| {
@@ -476,10 +492,20 @@ pub fn not_moved_text(e: &SecretError, to: &str, held: Option<Held>) -> String {
                 .collect()
         })
         .unwrap_or_default();
+    // Retyping cannot help while the CA is unreadable: the new key binds to its bytes.
+    let ca_unreadable = matches!(e, SecretError::TlsCaUnreadable { .. });
     let named = match names.as_slice() {
-        [] | ["password"] => return format!("{e}. Enter the password again for {to}."),
+        [] | ["password"] if !ca_unreadable => {
+            return format!("{e}. Enter the password again for {to}.");
+        }
+        [] => "password".to_owned(),
         [only] => (*only).to_owned(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     };
+    if ca_unreadable {
+        return format!(
+            "{e}. Make the tls_ca file readable, then enter the {named} for {to} again in Edit connection."
+        );
+    }
     format!("{e}. Enter the {named} for {to} again in Edit connection.")
 }

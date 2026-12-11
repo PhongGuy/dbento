@@ -286,3 +286,41 @@ async fn whats_new_shows_the_signed_notes() {
     assert!(find_node(&pilot.ok("tree", json!({})).await, "update-banner").is_some());
     pilot.assert_bus_untouched();
 }
+
+// With Settings open, a manual check reports under Check now only; a toast with the same
+// text would repeat it. The default build has no feed, so the report is Disabled.
+#[tokio::test(flavor = "multi_thread")]
+async fn check_now_in_settings_reports_once() {
+    let (ws, state) = (sqlite_workspace(), tempfile::tempdir().unwrap());
+    let pilot = Pilot::start().await;
+    let mut args = launch_args("headless", ws.path());
+    args["env"] = json!({ "DBENTO_STATE_DIR": state.path() });
+    pilot.ok("launch", args).await;
+    pilot.ok("key", json!({ "keys": "ctrl-," })).await;
+    until(&pilot, "the dialog", |t| {
+        find_node(t, "settings-dialog").is_some()
+    })
+    .await;
+    click(&pilot, "settings-check-now").await;
+    until(&pilot, "the manual report", |t| {
+        name(t, "settings-update-status")
+            == Some("Update checks are not configured for this build.")
+    })
+    .await;
+    pilot.ok("wait", json!({ "ms": 300 })).await;
+    if let Some(dir) = std::env::var_os("DBENTO_SHOTS_DIR").map(std::path::PathBuf::from) {
+        std::fs::create_dir_all(&dir).unwrap();
+        pilot
+            .ok(
+                "screenshot",
+                json!({ "save_to": dir.join("settings-check-now.png") }),
+            )
+            .await;
+    }
+    let tree = pilot.ok("tree", json!({})).await;
+    assert!(
+        find_node(&tree, "notice").is_none(),
+        "the report also toasted over Settings: {tree}"
+    );
+    pilot.assert_bus_untouched();
+}

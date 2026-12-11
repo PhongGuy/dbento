@@ -7,7 +7,10 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::support::{pg_fixture, run, text};
-use dbento_core::{ConnectError, ExecuteError, Limits, Secret, SessionOptions, Workspace, connect};
+use dbento_core::{
+    ConnectError, ConnectionConfig, ExecuteError, Limits, Secret, SecretError, SessionOptions,
+    Workspace, connect, read_ca,
+};
 
 async fn tls_workspace(
     ca_file: Option<&str>,
@@ -28,17 +31,20 @@ async fn tls_workspace(
     (db, dir, ws)
 }
 
+/// Options carrying `conn`'s `tls_ca` bytes, read the way a shell reads them before connecting.
+fn with_ca(conn: &ConnectionConfig) -> SessionOptions {
+    let mut opts = SessionOptions::default();
+    opts.ca = read_ca(conn).unwrap();
+    opts
+}
+
 #[tokio::test]
 async fn verify_with_tls_ca_connects_and_cancels_over_tls() {
     let (db, _dir, ws) = tls_workspace(Some("ca.pem")).await;
-    let mut s = connect(
-        &ws,
-        ws.declared("pg").unwrap(),
-        Some(Secret::new(db.password())),
-        SessionOptions::default(),
-    )
-    .await
-    .unwrap();
+    let conn = ws.declared("pg").unwrap();
+    let mut s = connect(&ws, conn, Some(Secret::new(db.password())), with_ca(conn))
+        .await
+        .unwrap();
     let r = run(
         &mut s,
         "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
@@ -117,14 +123,10 @@ async fn a_cancel_on_a_tls_session_opens_with_an_ssl_request() {
     )
     .unwrap();
     let ws = Workspace::open(dir.path()).unwrap();
-    let mut s = connect(
-        &ws,
-        ws.declared("pg").unwrap(),
-        Some(Secret::new(db.password())),
-        SessionOptions::default(),
-    )
-    .await
-    .unwrap();
+    let conn = ws.declared("pg").unwrap();
+    let mut s = connect(&ws, conn, Some(Secret::new(db.password())), with_ca(conn))
+        .await
+        .unwrap();
     let cancel = s.cancel_handle();
     let t = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(300));
@@ -183,7 +185,7 @@ async fn verify_against_a_server_without_tls_fails() {
 }
 
 #[tokio::test]
-async fn an_unreadable_tls_ca_is_a_tls_error() {
+async fn an_unreadable_tls_ca_is_refused_by_the_read_naming_the_file() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("dbento.toml"),
@@ -191,17 +193,11 @@ async fn an_unreadable_tls_ca_is_a_tls_error() {
     )
     .unwrap();
     let ws = Workspace::open(dir.path()).unwrap();
-    let err = connect(
-        &ws,
-        ws.declared("pg").unwrap(),
-        None,
-        SessionOptions::default(),
-    )
-    .await
-    .err()
-    .expect("no CA file");
+    // The file is read before any connect, so the read names it; the connect never starts.
+    let err = read_ca(ws.declared("pg").unwrap()).expect_err("no CA file");
     assert!(
-        matches!(&err, ConnectError::Tls { .. }) && err.to_string().contains("nope.pem"),
+        matches!(&err, SecretError::TlsCaUnreadable { path, .. } if path.ends_with("nope.pem"))
+            && err.to_string().contains("nope.pem"),
         "{err:?}"
     );
 }
@@ -221,14 +217,10 @@ async fn a_tls_ca_file_without_certificates_is_a_tls_error() {
         )
         .unwrap();
         let ws = Workspace::open(dir.path()).unwrap();
+        let conn = ws.declared("pg").unwrap();
         let err = tokio::time::timeout(
             Duration::from_secs(20),
-            connect(
-                &ws,
-                ws.declared("pg").unwrap(),
-                Some(Secret::new("p")),
-                SessionOptions::default(),
-            ),
+            connect(&ws, conn, Some(Secret::new("p")), with_ca(conn)),
         )
         .await
         .expect("bounded")

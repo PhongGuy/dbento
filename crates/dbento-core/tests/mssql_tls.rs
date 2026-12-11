@@ -1,7 +1,7 @@
 //! TLS against the stock and the test-CA certificate, and login errors.
 
 use crate::support::{ms_fixture, ms_off, run, text};
-use dbento_core::{ConnectError, Limits, Secret, SessionOptions, connect};
+use dbento_core::{ConnectError, Limits, Secret, SessionOptions, connect, read_ca};
 
 #[tokio::test]
 async fn verify_refuses_the_stock_v1_certificate_with_the_tls_hint() {
@@ -36,7 +36,9 @@ async fn verify_with_tls_ca_connects_encrypted_and_without_it_names_tls_ca() {
     let (db, ca) = dbento_testkit::mssql_tls().await;
     let fx = ms_fixture(db, "tls_ca = \"ca.pem\"");
     std::fs::write(fx.dir.path().join("ca.pem"), &ca).unwrap();
-    let mut s = fx.session(SessionOptions::default()).await;
+    let mut opts = SessionOptions::default();
+    opts.ca = read_ca(fx.conn()).unwrap();
+    let mut s = fx.session(opts).await;
     let sql = "SELECT encrypt_option FROM sys.dm_exec_connections WHERE session_id = @@SPID";
     assert_eq!(
         run(&mut s, sql, Limits::default())

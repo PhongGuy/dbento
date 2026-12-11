@@ -71,7 +71,7 @@ async fn a_whole_body_yields_its_entries_then_ends() {
         true,
     )])
     .await;
-    let client = Client::new(&conn(&fake.url), Some(&Secret::new("tok"))).unwrap();
+    let client = Client::new(&conn(&fake.url), Some(&Secret::new("tok")), None).unwrap();
     let mut c = client.cursor(None, "SELECT x FROM t").await.unwrap();
     assert!(matches!(c.next().await, Ok(Some(Entry::Begin(_)))));
     assert_eq!((c.baton(), c.began()), (Some("b1"), true));
@@ -105,7 +105,7 @@ async fn a_cut_after_the_columns_and_one_before_them_are_both_broken() {
         chunked(&[HEAD], false),
     ])
     .await;
-    let client = Client::new(&conn(&fake.url), None).unwrap();
+    let client = Client::new(&conn(&fake.url), None, None).unwrap();
     let mut c = client.cursor(None, "SELECT x FROM t").await.unwrap();
     assert!(matches!(c.next().await, Ok(Some(Entry::Begin(_)))));
     assert!(matches!(c.next().await, Ok(Some(Entry::Row(_)))));
@@ -138,7 +138,7 @@ async fn a_line_past_the_cap_is_too_long_and_a_failed_status_is_not_a_cursor() {
         ),
     ])
     .await;
-    let client = Client::new(&conn(&fake.url), None)
+    let client = Client::new(&conn(&fake.url), None, None)
         .unwrap()
         .with_max_line(128);
     let mut c = client.cursor(None, "SELECT z").await.unwrap();
@@ -164,7 +164,7 @@ async fn dropping_a_cursor_closes_its_socket() {
         // The client's drop must close the socket: the read ends in EOF, not at the timeout.
         tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf)).await
     });
-    let client = Client::new(&conn(&url), None).unwrap();
+    let client = Client::new(&conn(&url), None, None).unwrap();
     let mut c = client.cursor(None, "SELECT 1").await.unwrap();
     assert!(matches!(c.next().await, Ok(Some(Entry::Begin(_)))));
     drop(c);
@@ -204,7 +204,7 @@ fn an_incomplete_result_says_whether_the_statement_began() {
 async fn sqld_cuts_a_cursor_at_invalid_utf8_text_after_the_rows_before_it() {
     let server = dbento_testkit::libsql_server().await;
     let token = Secret::new(server.mint(&json!({})));
-    let client = Client::new(&conn(server.url()), Some(&token)).unwrap();
+    let client = Client::new(&conn(server.url()), Some(&token), None).unwrap();
     let sql = "WITH v(x) AS (VALUES (1), (2), (3)) \
                SELECT CASE WHEN x = 2 THEN CAST(x'ff' AS TEXT) ELSE 'ok' END FROM v";
     let mut c = client.cursor(None, sql).await.unwrap();
@@ -238,7 +238,7 @@ async fn a_step_error_quoting_the_token_is_redacted_and_cut_short() {
         "error": {"message": long, "code": "SQLITE_tok"}})
     .to_string();
     let fake = serve(vec![chunked(&[HEAD, BEGIN, failed.as_str()], true)]).await;
-    let client = Client::new(&conn(&fake.url), Some(&Secret::new("tok"))).unwrap();
+    let client = Client::new(&conn(&fake.url), Some(&Secret::new("tok")), None).unwrap();
     let mut c = client.cursor(None, "SELECT x FROM t").await.unwrap();
     assert!(matches!(c.next().await, Ok(Some(Entry::Begin(_)))));
     let Ok(Some(Entry::Failed { code, message })) = c.next().await else {

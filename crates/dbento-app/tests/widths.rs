@@ -66,6 +66,7 @@ fn the_grid_sizes_data_columns_from_the_first_batch(cx: &mut TestAppContext) {
             model: model.clone(),
             stmt: 0,
             selection: Default::default(),
+            range: None,
             editing: None,
             menu_target: Default::default(),
         };

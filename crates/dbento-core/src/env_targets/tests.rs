@@ -12,7 +12,7 @@ fn ws(host: &str) -> Workspace {
 }
 
 fn db(host: &str) -> EnvTarget {
-    EnvTarget::database(ws(host).declared("prod").unwrap())
+    EnvTarget::database(ws(host).declared("prod").unwrap(), None).unwrap()
 }
 
 /// Admits `v` for `prod` pointed at `host`.
@@ -23,7 +23,8 @@ fn admit(rec: &dyn EnvTargets, host: &str, v: Option<&str>) -> Result<Option<Str
         rec,
         PROD,
         conn,
-        &EnvTarget::database(conn),
+        &EnvTarget::database(conn, None).unwrap(),
+        None,
         v.map(str::to_owned),
     )
     .map(|s| s.map(|s| s.expose().to_owned()))

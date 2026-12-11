@@ -1,6 +1,7 @@
 use dbento_app::results::ResultStore;
+use dbento_app::results_pane::displayed;
 use dbento_app::runner::StatementEnd;
-use dbento_app::status_bar::{statement_text, status_subject};
+use dbento_app::status_bar::statement_text;
 use dbento_app::tab_model::StatementResult;
 use dbento_core::{ColumnInfo, ExecuteError};
 use std::sync::Arc;
@@ -37,13 +38,27 @@ fn a_statement_that_failed_to_prepare_shows_its_error() {
     assert_eq!(statement_text(&r), "the statement was cancelled");
 }
 #[test]
-fn the_chip_names_the_failed_statement_over_the_shown_one() {
+fn the_bar_follows_the_pick_then_the_failure_then_the_shown_result() {
     let ok = || result("SELECT 1");
     let mut bad = result("SELECT nope FROM t");
     bad.store
         .finish(StatementEnd::Failed(ExecuteError::Cancelled));
-    assert_eq!(status_subject(&[ok(), bad], Some(0)), Some(1));
-    assert_eq!(status_subject(&[ok(), ok()], Some(0)), Some(0));
-    assert_eq!(status_subject(&[ok(), ok()], None), Some(1));
-    assert_eq!(status_subject(&[], None), None);
+    let failed = [ok(), bad];
+    assert_eq!(
+        displayed(&failed, Some(0)),
+        Some(0),
+        "a pick wins over a failure"
+    );
+    assert_eq!(displayed(&failed, None), Some(1), "else the failure");
+    assert_eq!(
+        displayed(&failed, Some(5)),
+        Some(1),
+        "a pick past the run is ignored"
+    );
+    assert_eq!(
+        displayed(&[ok(), ok()], None),
+        None,
+        "no columns, nothing shown"
+    );
+    assert_eq!(displayed(&[], None), None);
 }
