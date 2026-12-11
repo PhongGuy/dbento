@@ -91,5 +91,6 @@ pub mod ui;
 pub mod update_banner;
 pub mod updates;
 pub mod user_keymap;
+pub mod value_view;
 pub mod window_controls;
 pub mod workspace_reload;
