@@ -1,7 +1,8 @@
 //! The value panel: its dock slot, toggles, following the cursor, views and image lifetime.
 use crate::support;
 use crate::support::{
-    Opened, click_id, label_of, launched, opened, palette_pick, palette_rows, present, wait_real,
+    Opened, click_id, fixture, label_of, launched, opened, palette_pick, palette_rows, present,
+    ready, wait_real,
 };
 use dbento_app::app::{AppPaths, SavedState, start};
 use dbento_app::launch::Target;
@@ -12,7 +13,7 @@ use dbento_app::results_pane::{CursorCell, ResultView, ResultsPane};
 use dbento_app::staged::GridRow;
 use dbento_app::value_panel::ValuePanel;
 use dbento_app::value_view::{Declared, IMAGE_LIMITS, ValueKind, ValueTab, copy_cell, prepare};
-use dbento_core::{CellRef, RelationKind};
+use dbento_core::{CellRef, EditValue, RelationKind};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Entity, Focusable as _, TestAppContext};
 
@@ -565,4 +566,68 @@ fn a_broken_image_falls_back_to_hex_with_its_error(cx: &mut TestAppContext) {
     let error = label_of(cx, o.win, "value-panel-error").unwrap_or_default();
     assert!(error.starts_with("Cannot decode the image"), "{error}");
     assert!(panel(cx, &o).read_with(cx, |p, _| p.image().is_none()));
+}
+
+const T2: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, pic BLOB); \
+                  INSERT INTO t VALUES (1, 'a', X'00'), (2, NULL, NULL);";
+
+#[gpui_kit::test]
+fn can_set_agrees_with_settable(cx: &mut TestAppContext) {
+    let fx = fixture(T2, "");
+    let m = ready(cx, &fx, "t");
+    m.update(cx, |m, cx| {
+        assert!(m.delete_at(GridRow::Loaded(1), cx));
+        assert_eq!(m.add_row(cx), Some(0));
+    });
+    m.read_with(cx, |m, _| {
+        let rows = [
+            GridRow::Loaded(0),
+            GridRow::Loaded(1),
+            GridRow::Loaded(9),
+            GridRow::Inserted(0),
+            GridRow::Inserted(1),
+        ];
+        for at in rows {
+            for col in 0..4 {
+                assert_eq!(
+                    m.can_set(at, col),
+                    m.settable(at, col).is_some(),
+                    "{at:?} {col}"
+                );
+            }
+        }
+        assert!(m.can_set(GridRow::Loaded(0), 2));
+        assert!(!m.can_set(GridRow::Loaded(1), 1), "a deleted row");
+    });
+}
+
+#[gpui_kit::test]
+fn every_staging_change_moves_the_stamp(cx: &mut TestAppContext) {
+    let fx = fixture(T2, "");
+    let m = ready(cx, &fx, "t");
+    let stamp = |cx: &mut TestAppContext| m.read_with(cx, |m, _| m.edits().stamp());
+    let s0 = stamp(cx);
+    assert!(m.update(cx, |m, cx| m.stage_cell(0, 1, "x1", cx)));
+    let s1 = stamp(cx);
+    // Same length, same cell: the case an address-and-length key cannot tell apart.
+    assert!(m.update(cx, |m, cx| m.stage_cell(0, 1, "x2", cx)));
+    let s2 = stamp(cx);
+    assert!(m.update(cx, |m, cx| m.undo(cx)));
+    let s3 = stamp(cx);
+    assert!(m.update(cx, |m, cx| m.redo(cx)));
+    let s4 = stamp(cx);
+    assert!(m.update(cx, |m, cx| m.set_value(
+        GridRow::Loaded(0),
+        1,
+        EditValue::Null,
+        cx
+    )));
+    let s5 = stamp(cx);
+    for (a, b) in [(s0, s1), (s1, s2), (s2, s3), (s3, s4), (s4, s5)] {
+        assert_ne!(a, b);
+    }
+    let edits = m.read_with(cx, |m, _| m.edits().clone());
+    let mut touched = edits.clone();
+    touched.clear_marks();
+    assert_eq!(edits, touched, "the stamp is not part of equality");
 }
