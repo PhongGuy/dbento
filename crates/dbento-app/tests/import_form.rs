@@ -180,4 +180,14 @@ async fn hidden_characters_in_the_file_show_escaped_once() {
         ("1, a\\u{7}b".to_owned(), "2, \\N".to_owned()),
         "a control character is escaped; a plain backslash is not doubled"
     );
+    let (_fx, form) = opened_form("id,name\n1,\"a\nb\tc\"\n2,\"x\\\r\n\"\n", true).await;
+    let rows = &form.preview().unwrap().rows;
+    assert_eq!(
+        (preview_row_label(&rows[0]), preview_row_label(&rows[1])),
+        (
+            "1, a\\u{a}b\\u{9}c".to_owned(),
+            "2, x\\\\\\u{d}\\u{a}".to_owned()
+        ),
+        "line breaks and tabs keep a cell on one line; a backslash before one is doubled"
+    );
 }

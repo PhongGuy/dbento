@@ -1,6 +1,7 @@
 //! The import dialog's model: the CSV options, the file preview, the per-column mapping and
 //! the words the import flow shows. GPUI-free; the dialog view drives it.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use dbento_core::data_import::{
@@ -159,7 +160,7 @@ impl ImportForm {
 
     /// The file's column names as the dialog shows them, hidden characters escaped.
     pub fn file_column_labels(&self) -> Vec<String> {
-        self.file_columns().iter().map(|c| display_sql(c)).collect()
+        self.file_columns().iter().map(|c| one_line(c)).collect()
     }
 
     /// Every column of the table, in table order.
@@ -211,9 +212,30 @@ impl ImportForm {
 /// A preview record as one line: cells joined ", ", NULL as "NULL", hidden characters escaped.
 pub fn preview_row_label(row: &[EditValue]) -> String {
     row.iter()
-        .map(|v| display_sql(&display_text(v, "")))
+        .map(|v| one_line(&display_text(v, "")))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// `text` shown escaped on one line: hidden characters as [`display_sql`] shows them, and line
+/// breaks and tabs, which it keeps as layout, in the same `\u{hex}` form. A backslash run right
+/// before one of those is doubled, as `display_sql` does before its own escapes.
+fn one_line(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(['\n', '\r', '\t']) {
+        let (part, tail) = rest.split_at(at);
+        shown.push_str(&display_sql(part));
+        let run = part.len() - part.trim_end_matches('\\').len();
+        shown.extend(std::iter::repeat_n('\\', run));
+        let mut chars = tail.chars();
+        if let Some(c) = chars.next() {
+            let _ = write!(shown, "\\u{{{:x}}}", u32::from(c));
+        }
+        rest = chars.as_str();
+    }
+    shown.push_str(&display_sql(rest));
+    shown
 }
 
 /// "1 row" or "N rows", without digit grouping.

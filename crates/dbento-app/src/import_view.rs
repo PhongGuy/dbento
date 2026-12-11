@@ -26,8 +26,10 @@ const WIDTH: f32 = 560.;
 /// The import dialog's view of one form.
 pub struct ImportDialog {
     form: ImportForm,
-    // Numbers the preview reads; an answer to anything but the newest is dropped.
+    // Numbers the preview reads; an answer to anything but the newest is dropped. Until the
+    // newest is answered, the form's preview and mapping are for older options.
     asked: u64,
+    answered: u64,
 }
 
 impl ImportDialog {
@@ -35,7 +37,11 @@ impl ImportDialog {
     /// the open dialog holds the only strong one, so closing it drops the form.
     pub fn open(form: ImportForm, window: &mut Window, cx: &mut App) -> WeakEntity<Self> {
         let view = cx.new(|cx| {
-            let mut dialog = Self { form, asked: 0 };
+            let mut dialog = Self {
+                form,
+                asked: 0,
+                answered: 0,
+            };
             dialog.reread(cx);
             dialog
         });
@@ -79,6 +85,7 @@ impl ImportDialog {
                 .unwrap_or_else(|e| Err(ReadError::Io(e.to_string())));
             let _ = this.update(cx, |dialog, cx| {
                 if dialog.asked == asked {
+                    dialog.answered = asked;
                     dialog.form.set_preview(preview);
                     cx.notify();
                 }
@@ -114,7 +121,9 @@ impl Render for ImportDialog {
             .primary()
             .label("Import")
             .h(px(32.))
-            .disabled(problem.is_some() || self.form.preview().is_none());
+            .disabled(
+                problem.is_some() || self.form.preview().is_none() || self.asked != self.answered,
+            );
         let close = ui::secondary(Button::new("import-close"))
             .label("Close")
             .h(px(32.))

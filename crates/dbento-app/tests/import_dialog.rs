@@ -190,3 +190,44 @@ fn a_bad_file_shows_its_error_and_close_closes(cx: &mut TestAppContext) {
     assert_eq!(picked(cx, &o), None, "closing the dialog drops its form");
     assert_eq!(table(&o), "");
 }
+
+#[gpui_kit::test]
+fn run_waits_for_the_preview_of_the_current_options(cx: &mut TestAppContext) {
+    let o = opened(cx, "");
+    dialog(cx, &o, "id,name\n1,a\n");
+    let run_disabled = |w: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+        w.render_frame(cx);
+        // The tree marks only a disabled button; an enabled one carries no flag.
+        w.try_find("import-run").map(|e| e.disabled() == Some(true))
+    };
+    wait_real(cx, "Run enabled on the first preview", |cx| {
+        cx.update_window(o.win, |_, w, cx| run_disabled(w, cx))
+            .unwrap()
+            == Some(false)
+    });
+    // The click and the check share one turn, so the re-read cannot have landed yet.
+    let before = cx
+        .update_window(o.win, |_, w, cx| {
+            w.click("import-header-off", cx);
+            run_disabled(w, cx)
+        })
+        .unwrap();
+    assert_eq!(before, Some(true), "Run waits while the preview is re-read");
+    wait_real(cx, "the headerless preview", |cx| {
+        row(cx, &o, 0).as_deref() == Some("id, name")
+    });
+    let after = cx
+        .update_window(o.win, |_, w, cx| run_disabled(w, cx))
+        .unwrap();
+    assert_eq!(after, Some(false), "Run is back once the new preview is in");
+}
+
+#[gpui_kit::test]
+fn escape_closes_the_dialog_and_drops_its_form(cx: &mut TestAppContext) {
+    let o = opened(cx, "");
+    dialog(cx, &o, "id,name\n1,a\n");
+    cx.update_window(o.win, |_, w, cx| w.press("escape", cx))
+        .unwrap();
+    assert!(!present(cx, o.win, "import-dialog"));
+    assert_eq!(picked(cx, &o), None, "Escape drops the form too");
+}
