@@ -2,10 +2,12 @@
 use dbento_app::object_view::{MAX_HEX_ROWS, hex_line};
 use dbento_app::record::pretty_json;
 use dbento_app::value_view::{
-    CellCopy, Copied, Declared, IMAGE_LIMITS, ImageFormat, JsonCheck, Prepared, PreviewError,
-    PreviewLimits, VIEW_INPUT_CAP, ValueKind, ValueTab, ViewCap, check_json, copy_cell,
-    count_label, decode_preview, default_tab, detect, hex_row, hex_row_count, image_caption,
-    prepare, sniff_image, tabs_for,
+    BINARY_NOT_TEXT, CellCopy, Copied, Declared, DraftCheck, EDIT_TEXT_CAP, IMAGE_LIMITS,
+    ImageFormat, JsonCheck, NULL_NOT_TEXT, Prepared, PreviewError, PreviewLimits,
+    TOO_DEEP_TO_FORMAT, TOO_LARGE_TO_EDIT, VIEW_INPUT_CAP, ValueKind, ValueTab, ViewCap,
+    check_draft, check_json, copy_cell, count_label, decode_preview, default_tab, detect,
+    edit_offer, format_draft, has_hidden, hex_row, hex_row_count, image_caption, prepare,
+    sniff_image, tabs_for,
 };
 use dbento_core::CellRef;
 
@@ -570,4 +572,143 @@ fn peak_rss_decoding_a_fixture() {
     let encoded = std::fs::read(&path).unwrap();
     let format = sniff_image(&encoded).unwrap();
     print_peak_rss(&format!("{path} as {}", format.name()), &encoded, format);
+}
+
+#[test]
+fn text_and_json_edit_only_when_whole_and_small() {
+    let text = named("text");
+    assert_eq!(
+        edit_offer(&ValueKind::Text, ViewCap::whole(10), &text).text,
+        Ok(())
+    );
+    assert_eq!(
+        edit_offer(&ValueKind::Json, ViewCap::whole(EDIT_TEXT_CAP), &text).text,
+        Ok(())
+    );
+    assert_eq!(
+        edit_offer(&ValueKind::Text, ViewCap::whole(EDIT_TEXT_CAP + 1), &text).text,
+        Err(TOO_LARGE_TO_EDIT)
+    );
+    assert_eq!(
+        edit_offer(
+            &ValueKind::Json,
+            ViewCap {
+                shown: 4,
+                total: 10
+            },
+            &text
+        )
+        .text,
+        Err(TOO_LARGE_TO_EDIT)
+    );
+}
+
+#[test]
+fn a_bytea_that_failed_to_decode_is_not_edited_as_text() {
+    let o = edit_offer(&ValueKind::Text, ViewCap::whole(4), &pg("bytea", 17));
+    assert_eq!(o.text, Err(BINARY_NOT_TEXT));
+    assert!(o.replace && o.set_null);
+}
+
+#[test]
+fn replace_and_set_null_never_need_the_whole_value() {
+    let capped = ViewCap {
+        shown: 4,
+        total: 1 << 30,
+    };
+    let o = edit_offer(&ValueKind::Binary, capped, &named("BLOB"));
+    assert!(o.replace && o.set_null);
+    assert_eq!(o.text, Err(BINARY_NOT_TEXT));
+    let o = edit_offer(&ValueKind::Text, capped, &named("text"));
+    assert!(o.set_null && !o.replace);
+}
+
+#[test]
+fn a_null_offers_replace_only_on_a_binary_column() {
+    assert!(edit_offer(&ValueKind::Null, ViewCap::whole(0), &pg("bytea", 17)).replace);
+    assert!(edit_offer(&ValueKind::Null, ViewCap::whole(0), &named("blob")).replace);
+    let o = edit_offer(&ValueKind::Null, ViewCap::whole(0), &named("text"));
+    assert!(!o.replace && !o.set_null);
+    assert_eq!(o.text, Err(NULL_NOT_TEXT));
+    assert!(
+        edit_offer(
+            &ValueKind::Image(ImageFormat::Png),
+            ViewCap::whole(9),
+            &named("")
+        )
+        .replace
+    );
+}
+
+#[test]
+fn hidden_characters_are_bidi_and_controls_but_not_line_breaks_or_tabs() {
+    assert!(!has_hidden("a\r\nb\tc\n"));
+    assert!(has_hidden("a\u{202e}b"));
+    assert!(has_hidden("a\u{0}b"));
+    assert!(has_hidden("a\u{2066}"));
+}
+
+#[test]
+fn invalid_json_blocks_on_a_declared_json_column_and_warns_on_text() {
+    let JsonCheck::Invalid {
+        line,
+        column,
+        message,
+    } = check_json("[1,")
+    else {
+        panic!("[1, parsed");
+    };
+    let at = format!("line {line}, column {column}: {message}");
+    let blocks = DraftCheck::Blocks(format!("Invalid JSON at {at}"));
+    assert_eq!(
+        check_draft("[1,", &ValueKind::Json, &pg("jsonb", 3802)),
+        blocks
+    );
+    assert_eq!(
+        check_draft("[1,", &ValueKind::Json, &named("JSON")),
+        blocks,
+        "SQLite declared JSON"
+    );
+    assert_eq!(
+        check_draft("[1,", &ValueKind::Json, &named("text")),
+        DraftCheck::Warns(format!("Not valid JSON at {at}; the column takes any text"))
+    );
+    assert_eq!(
+        check_draft("[1,", &ValueKind::Text, &named("text")),
+        DraftCheck::Fine
+    );
+    assert_eq!(
+        check_draft("[1]", &ValueKind::Json, &pg("json", 114)),
+        DraftCheck::Fine
+    );
+}
+
+#[test]
+fn deep_json_passes_the_draft_check_but_does_not_format() {
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    assert_eq!(
+        check_draft(&deep, &ValueKind::Json, &pg("jsonb", 3802)),
+        DraftCheck::Fine
+    );
+    assert_eq!(format_draft(&deep), Err(TOO_DEEP_TO_FORMAT.to_owned()));
+}
+
+#[test]
+fn format_re_indents_and_names_an_invalid_position() {
+    let doc = "{\"a\": [1, 2], \"n\": 123456789012345678901234567890}";
+    assert_eq!(format_draft(doc), Ok(pretty_json(doc).unwrap()));
+    let JsonCheck::Invalid {
+        line,
+        column,
+        message,
+    } = check_json("{\"a\":")
+    else {
+        panic!("parsed");
+    };
+    assert_eq!(
+        format_draft("{\"a\":"),
+        Err(format!(
+            "Invalid JSON at line {line}, column {column}: {message}"
+        ))
+    );
 }

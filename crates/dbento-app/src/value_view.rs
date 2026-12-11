@@ -5,7 +5,7 @@ use std::borrow::Cow;
 
 use dbento_core::{CellRef, ColumnInfo};
 
-use crate::object_view::{HEX_ROW, MAX_HEX_ROWS, hex_line, safe_text};
+use crate::object_view::{HEX_ROW, MAX_HEX_ROWS, hex_line, hidden, safe_text};
 use crate::objects::size_words;
 use crate::record::{parse_hex, pretty_json};
 
@@ -660,4 +660,110 @@ pub fn hex_row(bytes: &[u8], i: usize) -> Option<String> {
     let start = i * HEX_ROW;
     let chunk = bytes.get(start..bytes.len().min(start + HEX_ROW))?;
     Some(hex_line(chunk, u64::try_from(start).ok()?))
+}
+
+/// Most bytes of a value the panel edits as text.
+pub const EDIT_TEXT_CAP: usize = 1 << 20;
+/// Why a text value over the edit cap, or shown cut, is not edited here.
+pub const TOO_LARGE_TO_EDIT: &str = "Too large to edit here; save it to a file";
+/// Why a binary value is not edited as text.
+pub const BINARY_NOT_TEXT: &str = "Binary values are replaced from a file";
+/// Why a NULL is not edited as text.
+pub const NULL_NOT_TEXT: &str = "NULL is set to a value in the grid or the record form";
+/// Why a value of an unsupported type is not edited.
+pub const UNSUPPORTED_NOT_TEXT: &str = "This value's type cannot be edited here";
+/// Why Format refused a draft nested past the formatter's depth.
+pub const TOO_DEEP_TO_FORMAT: &str = "Too deeply nested to format";
+/// The warning shown while a draft holds hidden characters.
+pub const HIDDEN_CHARACTERS: &str = "Contains hidden characters; they are kept as stored";
+
+/// What the panel may change on a cell the model lets it set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditOffer {
+    /// Ok when the value is edited as text, else why not.
+    pub text: Result<(), &'static str>,
+    /// Whether Set NULL is offered.
+    pub set_null: bool,
+    /// Whether Replace from file is offered.
+    pub replace: bool,
+}
+
+/// What the panel offers on a settable cell of this kind, view cap and declared type.
+pub fn edit_offer(kind: &ValueKind, cap: ViewCap, declared: &Declared) -> EditOffer {
+    // A bytea shown as Text (its hex failed to decode) is still binary, so it is replaced, not typed.
+    let text = match kind {
+        ValueKind::Text | ValueKind::Json if declared.is_bytea() => Err(BINARY_NOT_TEXT),
+        ValueKind::Text | ValueKind::Json if cap.is_whole() && cap.total <= EDIT_TEXT_CAP => Ok(()),
+        ValueKind::Text | ValueKind::Json => Err(TOO_LARGE_TO_EDIT),
+        ValueKind::Binary | ValueKind::Image(_) => Err(BINARY_NOT_TEXT),
+        ValueKind::Null => Err(NULL_NOT_TEXT),
+        ValueKind::Unsupported => Err(UNSUPPORTED_NOT_TEXT),
+    };
+    EditOffer {
+        text,
+        set_null: !matches!(kind, ValueKind::Null),
+        replace: is_binary_column(kind, declared),
+    }
+}
+
+/// Binary or Image kind, or a column named bytea (by `is_bytea`) or blob, any case.
+pub fn is_binary_column(kind: &ValueKind, declared: &Declared) -> bool {
+    matches!(kind, ValueKind::Binary | ValueKind::Image(_))
+        || declared.is_bytea()
+        || declared.name.eq_ignore_ascii_case("blob")
+}
+
+/// A bidi or control character other than tab, LF and CR (`object_view::hidden`).
+pub fn has_hidden(text: &str) -> bool {
+    text.chars()
+        .any(|c| !matches!(c, '\t' | '\n' | '\r') && hidden(c))
+}
+
+/// The draft check's verdict: stage freely, refuse to stage, or stage with a warning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DraftCheck {
+    /// Nothing to say.
+    Fine,
+    /// Apply is refused, with the reason.
+    Blocks(String),
+    /// Apply is allowed, with a warning.
+    Warns(String),
+}
+
+/// Checks a draft: invalid JSON blocks on a declared JSON column and only warns on JSON-looking text.
+pub fn check_draft(text: &str, kind: &ValueKind, declared: &Declared) -> DraftCheck {
+    if !declared.is_json() && !matches!(kind, ValueKind::Json) {
+        return DraftCheck::Fine;
+    }
+    match check_json(text) {
+        JsonCheck::Valid => DraftCheck::Fine,
+        JsonCheck::Invalid {
+            line,
+            column,
+            message,
+        } => {
+            let at = format!("line {line}, column {column}: {message}");
+            if declared.is_json() {
+                DraftCheck::Blocks(format!("Invalid JSON at {at}"))
+            } else {
+                DraftCheck::Warns(format!("Not valid JSON at {at}; the column takes any text"))
+            }
+        }
+    }
+}
+
+/// `record::pretty_json` of `text`, else why not: TOO_DEEP_TO_FORMAT or the invalid position.
+pub fn format_draft(text: &str) -> Result<String, String> {
+    // check_json takes any depth, so valid JSON that pretty_json refuses is too deep for it.
+    if let JsonCheck::Invalid {
+        line,
+        column,
+        message,
+    } = check_json(text)
+    {
+        return Err(format!(
+            "Invalid JSON at line {line}, column {column}: {message}"
+        ));
+    }
+    pretty_json(text).ok_or_else(|| TOO_DEEP_TO_FORMAT.to_owned())
 }

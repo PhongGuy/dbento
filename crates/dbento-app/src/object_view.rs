@@ -91,7 +91,7 @@ pub fn preview_mode(bytes: &[u8], truncated: bool, content_type: Option<&str>) -
 }
 
 /// Characters that can disguise or reorder text: controls, line separators and bidi controls.
-fn hidden(c: char) -> bool {
+pub fn hidden(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
