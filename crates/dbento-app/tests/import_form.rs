@@ -169,3 +169,15 @@ fn texts() {
         [("import-ask-cancel", false), ("import-ask-run", true)]
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hidden_characters_in_the_file_show_escaped_once() {
+    let (_fx, form) = opened_form("id,na\u{202e}me\n1,a\u{7}b\n2,\\N\n", true).await;
+    assert_eq!(form.file_column_labels(), ["id", "na\\u{202e}me"]);
+    let rows = &form.preview().unwrap().rows;
+    assert_eq!(
+        (preview_row_label(&rows[0]), preview_row_label(&rows[1])),
+        ("1, a\\u{7}b".to_owned(), "2, \\N".to_owned()),
+        "a control character is escaped; a plain backslash is not doubled"
+    );
+}

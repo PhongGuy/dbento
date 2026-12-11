@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use dbento_core::data_import::{
     ColumnMapping, CsvOptions, FileFormat, ImportRequest, NullMarker, Preview, ReadError,
 };
-use dbento_core::{EditTarget, EditValue, RelationRef};
+use dbento_core::{EditTarget, EditValue, RelationRef, display_sql};
 
 use crate::confirm::{Ask, Choice};
 use crate::record::display_text;
@@ -157,6 +157,11 @@ impl ImportForm {
         self.preview().map_or(&[], |p| p.columns.as_slice())
     }
 
+    /// The file's column names as the dialog shows them, hidden characters escaped.
+    pub fn file_column_labels(&self) -> Vec<String> {
+        self.file_columns().iter().map(|c| display_sql(c)).collect()
+    }
+
     /// Every column of the table, in table order.
     pub fn table_columns(&self) -> Vec<String> {
         self.target
@@ -203,10 +208,10 @@ impl ImportForm {
     }
 }
 
-/// A preview record as one line: cells joined ", ", NULL as "NULL".
+/// A preview record as one line: cells joined ", ", NULL as "NULL", hidden characters escaped.
 pub fn preview_row_label(row: &[EditValue]) -> String {
     row.iter()
-        .map(|v| display_text(v, ""))
+        .map(|v| display_sql(&display_text(v, "")))
         .collect::<Vec<_>>()
         .join(", ")
 }

@@ -71,6 +71,7 @@ use crate::history::HistoryLog;
 use crate::history_panel::{HistoryPanel, HistoryPanelEvent};
 use crate::host_keys::{HostKeyAnswer, HostKeyPrompt, host_key_ask, serve_prompts};
 use crate::import_data::ImportForm;
+use crate::import_view::ImportDialog;
 use crate::inspector::{Inspector, InspectorEvent};
 use crate::keymap::{
     CheckForUpdates, CloseTab, CloseWorkspace, GoToLastTab, GoToTab1, GoToTab2, GoToTab3, GoToTab4,
@@ -616,8 +617,8 @@ pub struct Shell {
     // Stands in for the platform downloads folder when set, so a test reads no user folder.
     download_folder: Option<PathBuf>,
     _downloads_notify: Subscription,
-    // The import form of the last picked file, its table described.
-    pending_import: Option<Entity<ImportForm>>,
+    // The open import dialog, held weakly: the dialog owns its view, so closing it drops the form.
+    import_dialog: Option<WeakEntity<ImportDialog>>,
     // The open workspace's team sync, when the folder is bound and team mode is installed,
     // and the observation that redraws the window when its status changes.
     team: Option<(Entity<TeamSession>, [Subscription; 2])>,
@@ -825,7 +826,7 @@ impl Shell {
             last_download_dir: None,
             download_folder: None,
             _downloads_notify: downloads_notify,
-            pending_import: None,
+            import_dialog: None,
             services,
             history_log,
             history_panel: None,
@@ -2342,7 +2343,7 @@ impl Shell {
     }
 
     /// Asks for a file to import into table `rel` of `connection`, then describes the table on
-    /// a session of its own and opens the import form; a cancelled pick does nothing and a
+    /// a session of its own and opens the import dialog; a cancelled pick does nothing and a
     /// failed describe shows its text as a warning.
     pub fn import_data(
         &mut self,
@@ -2389,7 +2390,8 @@ impl Shell {
                 .unwrap_or_else(|e| Err(format!("Describing the table failed: {e}")));
             let _ = this.update_in(cx, |shell, window, cx| match described {
                 Ok(target) => {
-                    shell.pending_import = Some(cx.new(|_| ImportForm::new(path, target)));
+                    let form = ImportForm::new(path, target);
+                    shell.import_dialog = Some(ImportDialog::open(form, window, cx));
                     cx.notify();
                 }
                 Err(text) => {
@@ -2404,9 +2406,10 @@ impl Shell {
         .detach();
     }
 
-    /// The import form of the last file picked for an import, once its table is described.
+    /// The open import dialog's form; None once that dialog has closed.
     pub fn import_form<'a>(&self, cx: &'a App) -> Option<&'a ImportForm> {
-        self.pending_import.as_ref().map(|form| form.read(cx))
+        let dialog = self.import_dialog.as_ref()?.upgrade()?;
+        Some(dialog.read(cx).form())
     }
 
     /// Sets the folder the first save dialog opens in, in place of the platform's downloads
