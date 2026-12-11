@@ -61,7 +61,9 @@ async fn connected(spec: RunnerSpec) -> (bool, Option<ReadOnlyEnforcement>) {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
-        | Event::SettleFailed { .. }) => panic!("{other:?}"),
+        | Event::SettleFailed { .. }
+        | Event::ExportProgress { .. }
+        | Event::ExportDone { .. }) => panic!("{other:?}"),
     }
 }
 
@@ -97,7 +99,9 @@ async fn outcome_of(spec: RunnerSpec, sql: &str) -> (Outcome, usize) {
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
-            | Event::SettleFailed { .. } => None,
+            | Event::SettleFailed { .. }
+            | Event::ExportProgress { .. }
+            | Event::ExportDone { .. } => None,
         })
         .unwrap_or_else(|| panic!("no completed statement in {seen:?}"));
     (outcome, rows)

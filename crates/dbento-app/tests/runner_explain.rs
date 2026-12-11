@@ -54,7 +54,9 @@ async fn a_sqlite_explain_plans_without_asking_or_running() {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
-        | Event::SettleFailed { .. }) => panic!("{other:?}"),
+        | Event::SettleFailed { .. }
+        | Event::ExportProgress { .. }
+        | Event::ExportDone { .. }) => panic!("{other:?}"),
     }
     assert!(matches!(
         next_event(&ev).await,
@@ -117,7 +119,9 @@ async fn a_writing_analyze_on_a_writable_postgres_session_asks_first() {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
-        | Event::SettleFailed { .. }) => panic!("{other:?}"),
+        | Event::SettleFailed { .. }
+        | Event::ExportProgress { .. }
+        | Event::ExportDone { .. }) => panic!("{other:?}"),
     }
     r.send(Command::Skip { run_id: 1, stmt: 0 });
     assert!(matches!(
@@ -176,7 +180,9 @@ async fn a_writing_analyze_on_a_writable_postgres_session_asks_first() {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
-        | Event::SettleFailed { .. }) => panic!("{other:?}"),
+        | Event::SettleFailed { .. }
+        | Event::ExportProgress { .. }
+        | Event::ExportDone { .. }) => panic!("{other:?}"),
     }
     assert!(matches!(
         next_event(&ev).await,

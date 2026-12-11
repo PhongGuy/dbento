@@ -1233,11 +1233,13 @@ impl Driver for PgDriver {
         script.current_abortable |= abortable;
         match prepared {
             Ok(statement) => {
+                let column_count = Some(statement.columns().len());
                 script.current = Some((sent, statement));
                 script.current_bound = bound;
                 Some(Ok(Prepared {
                     sql,
                     classification,
+                    column_count,
                 }))
             }
             Err(e) => Some(Err(map_position(
@@ -1622,6 +1624,26 @@ impl PgDriver {
             return Err(ExecuteError::SessionClosed);
         }
         result
+    }
+
+    /// Whether a transaction block is open, probed only while one may be; `None` when the
+    /// probe fails, as in an aborted block. A clean probe clears the maybe-in-block flag.
+    pub(crate) async fn open_transaction(&self) -> Option<bool> {
+        if !self.read_check.maybe_in_tx.load(Ordering::SeqCst) {
+            return Some(false);
+        }
+        let open = in_transaction_block(&self.client).await;
+        if open == Some(false) {
+            self.read_check.maybe_in_tx.store(false, Ordering::SeqCst);
+        }
+        open
+    }
+
+    /// A script whose statements run in the read-only wrapper, as on a read-only session.
+    pub(crate) fn start_read_only_script(&mut self, sql: &str, values: ParamValues) -> PgScript {
+        let mut script = self.start_script_with(sql, values);
+        script.read_only = true;
+        script
     }
 
     /// Resolves once the connection task has ended: the socket closed or failed.

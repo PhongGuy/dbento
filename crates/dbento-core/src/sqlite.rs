@@ -446,6 +446,18 @@ impl SqliteDriver {
         }
     }
 
+    /// The connection's `query_only` before this call; sets it to `set` when given.
+    pub(crate) async fn query_only(&mut self, set: Option<bool>) -> Result<bool, ExecuteError> {
+        self.on_worker(move |c| {
+            let was = c.query_row("PRAGMA query_only", [], |r| r.get::<_, bool>(0))?;
+            if let Some(on) = set {
+                c.pragma_update(None, "query_only", on)?;
+            }
+            Ok(was)
+        })
+        .await
+    }
+
     /// Runs `read` on the worker behind every earlier script, once they have settled.
     pub(crate) async fn introspect<T: Send + 'static>(
         &mut self,
@@ -676,6 +688,7 @@ fn serve_script(
                             // Read before binding, so the statement text never holds a value.
                             let sql = stmt.expanded_sql().unwrap_or_default().trim().to_owned();
                             let classification = sqlite_classification(&sql, stmt.readonly());
+                            let column_count = Some(stmt.column_count());
                             prepared += 1;
                             match bind(&mut stmt, &sql, values) {
                                 Ok(()) => {
@@ -683,6 +696,7 @@ fn serve_script(
                                     Some(Ok(Prepared {
                                         sql,
                                         classification,
+                                        column_count,
                                     }))
                                 }
                                 Err(e) => {

@@ -2,23 +2,28 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use async_channel::Receiver;
+use dbento_core::export::{
+    Availability, ExportError, ExportFormat, ExportOptions, whole_result_export,
+};
 use dbento_core::message::{MessageError, MessageRead, SourceRef};
 use dbento_core::{
     Applied, ApplyError, Browse, CancelHandle, CellRef, Change, ChangeOutcome, ColumnInfo,
     ConnectError, EditBatch, EditTarget, EditValue, Engine, ExecuteError, ExplainMode,
     ExplainOutput, ExplainRequest, ForeignKey, HistoryEntry, HistoryOutcome, KeyKind, Keyset,
     Outcome, ParamValues, Placeholder, ReadOnlyEnforcement, RelationRef, RereadError, ResultBatch,
-    RowKey, Sort, Unguarded, Workspace, WriteQuestion, browse_sql, render_sql, result_ranges,
-    statement_count,
+    RowKey, Sort, Unguarded, Workspace, WriteQuestion, Writes, browse_sql, render_sql,
+    result_ranges, statement_count,
 };
 use gpui_kit::{Context, Entity, EventEmitter, Pixels, Task};
 
 use crate::browse::{self, BrowseEvent, BrowseState, EditBlock};
 use crate::catalog::catalog_options;
+use crate::export::{ExportEnd, SESSION_REOPENED};
 use crate::grid::{ColumnView, cell_display, fit_width_at};
 use crate::history::{HistoryLog, history_outcome};
 use crate::host_keys::{Gated, with_trust};
@@ -32,8 +37,8 @@ use crate::object_view::{ObjectView, PreviewMode};
 use crate::parks;
 use crate::results::ResultStore;
 use crate::runner::{
-    self, AppLimits, Command, Event, KeyValueAnswer, MessageAnswer, MessageCall, MessageReply,
-    Runner, RunnerSpec, RunnerTuning, SourceColumns, StatementEnd, StopReason,
+    self, AppLimits, Command, Event, ExportFailed, KeyValueAnswer, MessageAnswer, MessageCall,
+    MessageReply, Runner, RunnerSpec, RunnerTuning, SourceColumns, StatementEnd, StopReason,
 };
 use crate::settings;
 use crate::ssh::{connect_message, failure_text, not_trusted_text, unknown_key};
@@ -112,6 +117,35 @@ pub struct StatementResult {
     pub source: Option<Range<usize>>,
     /// Set when the statement was explained rather than run; such a result is never recorded.
     pub plan: Option<PlanResult>,
+    /// Whether the statement may write, as its engine's parser told; None before it started.
+    pub writes: Option<Writes>,
+    /// The generation of the session it ran on, so a re-run can tell it is the same session.
+    pub session_gen: u64,
+}
+
+/// What a whole-result export of one shown result re-runs, and on which session.
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub struct WholeExport {
+    /// The statement to re-run.
+    pub sql: String,
+    /// The result's column names, which an INSERT export's target was built for.
+    pub columns: Vec<String>,
+    /// The engine it ran on.
+    pub engine: Engine,
+    /// The generation of the session that produced the result.
+    pub session_gen: u64,
+    /// The result is parked, so the export also stops it fetching.
+    pub parked: bool,
+    /// The values the result's run bound, which the re-run binds again.
+    pub params: ParamValues,
+}
+
+/// The export in flight: its id, destination and rows written so far.
+struct RunningExport {
+    id: u64,
+    path: PathBuf,
+    rows: u64,
 }
 
 /// An explain's result: the mode it ran in and, once it ended well, the database's output.
@@ -238,7 +272,7 @@ pub enum SwitchBlocked {
     Unknown,
     /// The tab browses a table, whose staged edits belong to its connection.
     Browse,
-    /// A statement runs; its results belong to the connection it runs on.
+    /// A statement or an export runs; its results belong to the connection it runs on.
     Running,
 }
 
@@ -281,8 +315,9 @@ pub fn fence_text(f: Fence) -> &'static str {
     }
 }
 
-/// What a connection pick says when the tab's statement still runs.
-pub const SWITCH_WHILE_RUNNING: &str = "Cancel the running statement before switching connection.";
+/// What a connection pick says when the tab's statement or export still runs.
+pub const SWITCH_WHILE_RUNNING: &str =
+    "Cancel the running statement or export before switching connection.";
 
 /// Why a stream parked at its row cap was closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -502,6 +537,13 @@ pub struct TabModel {
     groups_task: Option<Task<()>>,
     /// The pending-entries read in flight.
     pending_task: Option<Task<()>>,
+    /// The open session's generation, as `Connected` reported it.
+    session_gen: u64,
+    /// The whole-result export in flight; it holds the session as a run does.
+    export: Option<RunningExport>,
+    export_ids: u64,
+    /// How the last export ended, until the view takes it.
+    export_end: Option<ExportEnd>,
 }
 
 /// The conflicting rows as a reload read them, by loaded row.
@@ -662,6 +704,10 @@ impl TabModel {
             ring_bytes: RING_BYTES,
             groups_task: None,
             pending_task: None,
+            session_gen: 0,
+            export: None,
+            export_ids: 0,
+            export_end: None,
         }
     }
 
@@ -1032,7 +1078,7 @@ impl TabModel {
 
     /// Retires the runner as `reconnect` does, drops the old connection's results, error and
     /// notice (the SQL stays), points the spec at `name` in `workspace`, the current
-    /// dbento.toml, and connects a new runner. Refused while a statement runs.
+    /// dbento.toml, and connects a new runner. Refused while a statement or an export runs.
     pub fn switch_connection(
         &mut self,
         name: &str,
@@ -1051,7 +1097,7 @@ impl TabModel {
         if self.browses() {
             return Err(SwitchBlocked::Browse);
         }
-        if self.running() {
+        if self.running() || self.export.is_some() {
             return Err(SwitchBlocked::Running);
         }
         let closing = self.retire_runner(cx);
@@ -1076,6 +1122,123 @@ impl TabModel {
             r.send(Command::Connect);
         }
         Ok(closing)
+    }
+
+    /// Some when result `stmt` came from the tab's SQL in this connection epoch on the open,
+    /// unfenced session, `whole_result_export` offers it, and no export is running.
+    pub fn whole_export(&self, stmt: usize) -> Option<WholeExport> {
+        let r = self.results.get(stmt)?;
+        let columns = r.store.columns();
+        // Only a plain result of the editor's text re-runs: a browse, a key, object or stream
+        // view, an explain and a continuation each show something other than their SQL's rows.
+        let plain = !columns.is_empty()
+            && r.plan.is_none()
+            && !self.browses()
+            && self.key_view.is_none()
+            && self.object_view.is_none()
+            && self.message_view.is_none()
+            && self.append.is_none();
+        let same_session =
+            r.epoch == self.epoch && self.connected && r.session_gen == self.session_gen;
+        let free = !self.closed && self.fence.is_none() && self.export.is_none();
+        if !plain || !same_session || !free {
+            return None;
+        }
+        let engine = r.engine?;
+        let writes = r.writes.unwrap_or(Writes::Unknown);
+        if whole_result_export(engine, self.read_only_level, writes) != Availability::Offered {
+            return None;
+        }
+        let parked = matches!(self.cap_view(r.stmt), Some(CapView::Parked { .. }))
+            || self.paused == Some(r.stmt);
+        // SQLite reports a bound statement's text with NULL for each placeholder, so a run with
+        // values re-runs its own slice of the run text, placeholders and all.
+        let sql = match &self.run_text {
+            Some((engine, text)) if !self.run_params.is_empty() => text
+                [result_ranges(*engine, text).get(r.stmt)?.clone()]
+            .trim()
+            .to_owned(),
+            Some(_) | None => r.sql.clone(),
+        };
+        Some(WholeExport {
+            sql,
+            columns: columns.iter().map(|c| c.name().to_owned()).collect(),
+            engine,
+            session_gen: r.session_gen,
+            parked,
+            params: self.run_params.clone(),
+        })
+    }
+
+    /// Sends `Command::Export` for result `stmt`; false when `whole_export(stmt)` is None.
+    pub fn start_export(
+        &mut self,
+        stmt: usize,
+        format: ExportFormat,
+        path: PathBuf,
+        options: ExportOptions,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (Some(whole), Some(r)) = (self.whole_export(stmt), &self.runner) else {
+            return false;
+        };
+        self.export_ids += 1;
+        let id = self.export_ids;
+        // The result's names travel with every format; the runner checks them for INSERT, whose
+        // target maps columns by position.
+        r.send(Command::Export {
+            export_id: id,
+            session_gen: whole.session_gen,
+            sql: whole.sql,
+            format: Box::new(format),
+            path: path.clone(),
+            options,
+            expect_columns: whole.columns,
+            params: whole.params,
+        });
+        self.export = Some(RunningExport { id, path, rows: 0 });
+        self.export_end = None;
+        cx.notify();
+        true
+    }
+
+    /// Asks the runner to cancel the running export; its `ExportDone` then ends it.
+    pub fn cancel_export(&mut self) {
+        if let (Some(e), Some(r)) = (&self.export, &self.runner) {
+            r.send(Command::CancelExport { export_id: e.id });
+        }
+    }
+
+    /// Rows written so far while an export runs.
+    pub fn exporting(&self) -> Option<u64> {
+        self.export.as_ref().map(|e| e.rows)
+    }
+
+    /// How the last export ended, until `take_export_end`.
+    pub fn export_end(&self) -> Option<&ExportEnd> {
+        self.export_end.as_ref()
+    }
+
+    /// Takes how the last export ended, so its notice shows once.
+    pub fn take_export_end(&mut self) -> Option<ExportEnd> {
+        self.export_end.take()
+    }
+
+    // A run or an export holds the session: the runner drops a target, column, key, stream or
+    // object read that meets either, so none is sent until it ends.
+    fn session_busy(&self) -> bool {
+        self.running || self.export.is_some()
+    }
+
+    // Ends the running export, if any, as `end` words it from its file name and rows so far.
+    fn end_export(&mut self, end: impl FnOnce(String, u64) -> ExportEnd) {
+        if let Some(e) = self.export.take() {
+            let file = e.path.file_name().map_or_else(
+                || e.path.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            self.export_end = Some(end(file, e.rows));
+        }
     }
 
     /// A browse state, or a table tab still loading its target.
@@ -1105,6 +1268,8 @@ impl TabModel {
         self.settling = false;
         // No event reaches a retired runner's model, so an unfinished statement ends here.
         self.finish_unfinished(StopReason::Closed);
+        // Its Close cancels the export, which deletes the temp file.
+        self.end_export(|file, rows| ExportEnd::Cancelled { file, rows });
         self.append = None;
         self.ticking = None;
         self.executing = None;
@@ -1129,8 +1294,10 @@ impl TabModel {
                 read_only,
                 level,
                 cancel,
+                session_gen,
                 ..
             } => {
+                self.session_gen = session_gen;
                 self.read_only = Some(read_only);
                 self.read_only_level = level;
                 self.connected = true;
@@ -1177,6 +1344,11 @@ impl TabModel {
                 if self.target_pending.take().is_some() {
                     self.target_landed = Some(Err(message.clone()));
                 }
+                self.end_export(|file, rows| ExportEnd::Failed {
+                    file,
+                    rows,
+                    reason: message.clone(),
+                });
                 self.error = Some(message);
                 self.failure = None;
                 // No statement of a dead runner ends by itself, so none may stay "running".
@@ -1298,11 +1470,15 @@ impl TabModel {
                 stmt,
                 sql,
                 columns,
+                writes,
             } if run_id == self.run_id => {
                 self.mark_started(stmt);
+                let session_gen = self.session_gen;
                 let entry = self.entry(stmt);
                 entry.sql = sql;
                 entry.store = ResultStore::new(columns);
+                entry.writes = Some(writes);
+                entry.session_gen = session_gen;
                 // A result with other column names drops its slot's view for good.
                 if let Some(ix) = self.results.iter().position(|r| r.stmt == stmt)
                     && self.column_view(ix).is_none()
@@ -1443,6 +1619,37 @@ impl TabModel {
                 self.target_pending = None;
                 self.target_landed = Some(result.map(|t| (t, foreign_keys)));
             }
+            Event::ExportProgress { export_id, rows } => {
+                if let Some(e) = self.export.as_mut().filter(|e| e.id == export_id) {
+                    e.rows = rows;
+                }
+            }
+            Event::ExportDone { export_id, result }
+                if self.export.as_ref().is_some_and(|e| e.id == export_id) =>
+            {
+                self.end_export(|file, rows| match result {
+                    Ok(summary) => ExportEnd::Done {
+                        file,
+                        rows: summary.rows,
+                        full: summary.truncated.is_some(),
+                        cells_cut: summary.cells_cut,
+                        extra_results: summary.extra_results,
+                    },
+                    Err(ExportFailed::Export(ExportError::Cancelled { rows })) => {
+                        ExportEnd::Cancelled { file, rows }
+                    }
+                    Err(ExportFailed::Export(e)) => ExportEnd::Failed {
+                        file,
+                        rows,
+                        reason: e.to_string(),
+                    },
+                    Err(ExportFailed::SessionReopened) => ExportEnd::Failed {
+                        file,
+                        rows: 0,
+                        reason: SESSION_REOPENED.to_owned(),
+                    },
+                });
+            }
             Event::Executing { .. }
             | Event::StatementStarted { .. }
             | Event::NeedsConfirm { .. }
@@ -1456,12 +1663,14 @@ impl TabModel {
             | Event::RunDone { .. }
             | Event::SettingsLost { .. }
             | Event::Target { .. }
-            | Event::Settling { .. } => {}
+            | Event::Settling { .. }
+            | Event::ExportDone { .. } => {}
         }
     }
 
     /// Asks the runner which column of `rel` each of `columns` reads; the answer comes on the
-    /// returned channel. Err while a run holds the session, which answers only between runs.
+    /// returned channel. Err while a run or an export holds the session, which answers only
+    /// between them.
     pub fn source_columns(
         &mut self,
         rel: RelationRef,
@@ -1476,6 +1685,9 @@ impl TabModel {
         }
         if self.running {
             return Err("wait for the run to finish".to_owned());
+        }
+        if self.export.is_some() {
+            return Err("wait for the export to finish".to_owned());
         }
         if self.runner.is_none() {
             self.start_runner(cx);
@@ -1506,7 +1718,7 @@ impl TabModel {
     }
 
     /// Asks for the value's next page; false when the value is read to its end, a page is
-    /// already in flight, or a run holds the session.
+    /// already in flight, or a run or an export holds the session.
     pub fn load_more_value(&mut self, cx: &mut Context<Self>) -> bool {
         let more = self.key_view.as_ref().is_some_and(KeyView::has_more);
         more && self.message_view.is_none() && self.read_value(cx)
@@ -1518,10 +1730,10 @@ impl TabModel {
     }
 
     /// Shows S3 object `key` in `bucket`: its HEAD and a preview of its first bytes, read now.
-    /// False while the tab is closed, fenced or running, which leaves it as it was, and false
-    /// when no runner starts, after the old results are cleared.
+    /// False while the tab is closed, fenced, running or exporting, which leaves it as it was,
+    /// and false when no runner starts, after the old results are cleared.
     pub fn open_object(&mut self, bucket: String, key: String, cx: &mut Context<Self>) -> bool {
-        if self.closed || self.fence.is_some() || self.running {
+        if self.closed || self.fence.is_some() || self.session_busy() {
             return false;
         }
         self.key_task = None;
@@ -1574,7 +1786,8 @@ impl TabModel {
 
     // Sends the key view's next read to the runner and lands its answer in result 0.
     fn read_value(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.closed || self.fence.is_some() || self.running || self.message_view.is_some() {
+        if self.closed || self.fence.is_some() || self.session_busy() || self.message_view.is_some()
+        {
             return false;
         }
         let Some(read) = self.key_view.as_ref().and_then(KeyView::read) else {
@@ -1641,6 +1854,8 @@ impl TabModel {
                 elapsed: None,
                 source: None,
                 plan: None,
+                writes: None,
+                session_gen: 0,
             });
         }
         let store = &mut self.results[0].store;
@@ -1675,7 +1890,7 @@ impl TabModel {
     // Sends Follow's next read when the session is free and nothing is in flight. Once a Run
     // has replaced result 0, that read is a fresh newest page rather than a poll.
     fn flush_follow(&mut self, cx: &mut Context<Self>) {
-        if self.closed || self.fence.is_some() || self.running {
+        if self.closed || self.fence.is_some() || self.session_busy() {
             return;
         }
         let Some(view) = &self.message_view else {
@@ -1876,7 +2091,7 @@ impl TabModel {
         call: MessageCall,
         cx: &mut Context<Self>,
     ) -> Option<Receiver<MessageAnswer>> {
-        if self.closed || self.fence.is_some() || self.running {
+        if self.closed || self.fence.is_some() || self.session_busy() {
             return None;
         }
         if self.runner.is_none() {
@@ -1960,6 +2175,8 @@ impl TabModel {
                 elapsed: None,
                 source: None,
                 plan: None,
+                writes: None,
+                session_gen: 0,
             });
             self.message_run = self.run_id;
         }
@@ -1997,12 +2214,13 @@ impl TabModel {
         if self.closed || self.fence.is_some() {
             return;
         }
-        // A run drops a Target, so the target replaces the run as a new Run would: the run is
-        // stopped as Cancel stops it, and the Target goes out once it has ended.
-        let queued = self.running;
-        if queued {
+        // A run or an export drops a Target, so the target replaces it as a new Run would: it
+        // is stopped as Cancel stops it, and the Target goes out once it has ended.
+        let queued = self.session_busy();
+        if self.running {
             self.stop_run();
         }
+        self.cancel_export();
         if self.runner.is_none() {
             // The new target replaces any pending one, so a new runner need not ask for both.
             self.target_pending = None;
@@ -3471,7 +3689,7 @@ impl TabModel {
 
     // Asks for the target held behind a run once that run has ended.
     fn flush_target(&mut self) {
-        if !self.target_queued || self.running {
+        if !self.target_queued || self.session_busy() {
             return;
         }
         self.target_queued = false;
@@ -4221,6 +4439,8 @@ impl TabModel {
                     elapsed: None,
                     source,
                     plan,
+                    writes: None,
+                    session_gen: 0,
                 });
                 self.results.len() - 1
             }
@@ -4256,7 +4476,8 @@ impl TabModel {
             }
             // The runner ended without saying so: a run left waiting would never finish.
             let _ = this.update(cx, |m, cx| {
-                if m.running || m.paused().is_some() || m.target_pending.is_some() {
+                let waiting = m.running || m.export.is_some() || m.target_pending.is_some();
+                if waiting || m.paused().is_some() {
                     m.apply(Event::Stopped {
                         message: "session stopped".into(),
                     });

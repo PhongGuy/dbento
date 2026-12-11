@@ -29,6 +29,7 @@ thiserror.workspace = true
 unicode-properties.workspace = true
 unicode-width.workspace = true
 roxmltree.workspace = true
+rust_xlsxwriter.workspace = true
 percent-encoding.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
@@ -194,6 +195,7 @@ flate2.workspace = true
 fast-socks5.workspace = true
 hickory-proto.workspace = true
 proptest.workspace = true
+zip.workspace = true
 
 [[bin]]
 name = "dbento-test-bridge"

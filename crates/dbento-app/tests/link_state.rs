@@ -106,6 +106,7 @@ fn report_read_only(cx: &mut TestAppContext, o: &support::Opened) {
             level: Some(dbento_core::ReadOnlyEnforcement::Database),
             engine: dbento_core::Engine::Sqlite,
             cancel: session.cancel_handle(),
+            session_gen: 1,
         });
         cx.notify();
     });

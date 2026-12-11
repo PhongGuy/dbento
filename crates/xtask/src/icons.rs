@@ -114,8 +114,8 @@ fn straight_rgba(pixmap: &Pixmap) -> Vec<u8> {
         .collect()
 }
 
-/// Sorted export paths whose file under `generated` differs or is missing, plus every
-/// non-export file there.
+/// Sorted export paths whose file under `generated` is missing or shows other content, plus
+/// every non-export file there.
 pub fn stale(generated: &Path, exports: &[Export]) -> anyhow::Result<Vec<PathBuf>> {
     let mut on_disk = BTreeSet::new();
     if generated.exists() {
@@ -128,13 +128,80 @@ pub fn stale(generated: &Path, exports: &[Export]) -> anyhow::Result<Vec<PathBuf
             .then(|| std::fs::read(generated.join(&export.path)))
             .transpose()
             .with_context(|| format!("reading {}", export.path.display()))?;
-        if current.as_deref() != Some(export.bytes.as_slice()) {
+        if !current.is_some_and(|current| same_content(&export.path, &current, &export.bytes)) {
             stale.insert(export.path.clone());
         }
     }
     // Whatever is left on disk is not an export at all.
     stale.extend(on_disk);
     Ok(stale.into_iter().collect())
+}
+
+/// Whether a committed export shows what the fresh one shows. The deflate bytes depend on
+/// which zlib backend the build unified, so differing bytes fall back to comparing the decoded
+/// pixels and structure; a file that does not decode is never current.
+fn same_content(path: &Path, committed: &[u8], fresh: &[u8]) -> bool {
+    if committed == fresh {
+        return true;
+    }
+    fn equal<T: PartialEq>(committed: Option<T>, fresh: Option<T>) -> bool {
+        committed.is_some_and(|committed| fresh.is_some_and(|fresh| committed == fresh))
+    }
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some("png") => equal(png_content(committed), png_content(fresh)),
+        Some("ico") => equal(ico_content(committed), ico_content(fresh)),
+        Some("icns") => equal(icns_content(committed), icns_content(fresh)),
+        _ => false,
+    }
+}
+
+/// The IHDR fields (size, depth, colour type, interlace) and the straight RGBA pixels.
+fn png_content(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let header = bytes.get(8..33)?.to_vec();
+    let image = ico::IconImage::read_png(std::io::Cursor::new(bytes)).ok()?;
+    Some((header, image.rgba_data().to_vec()))
+}
+
+/// One ICO entry: width, height, bits per pixel, whether it holds a PNG, and its RGBA pixels.
+type IcoEntry = (u32, u32, u16, bool, Vec<u8>);
+
+/// Each entry in order.
+fn ico_content(bytes: &[u8]) -> Option<Vec<IcoEntry>> {
+    let dir = ico::IconDir::read(std::io::Cursor::new(bytes)).ok()?;
+    dir.entries()
+        .iter()
+        .map(|entry| {
+            let image = entry.decode().ok()?;
+            Some((
+                entry.width(),
+                entry.height(),
+                entry.bits_per_pixel(),
+                entry.is_png(),
+                image.rgba_data().to_vec(),
+            ))
+        })
+        .collect()
+}
+
+/// One ICNS element: its OSType, width, height and decoded pixels.
+type IcnsElement = (icns::OSType, u32, u32, Vec<u8>);
+
+/// Each element in order.
+fn icns_content(bytes: &[u8]) -> Option<Vec<IcnsElement>> {
+    let family = icns::IconFamily::read(std::io::Cursor::new(bytes)).ok()?;
+    family
+        .elements
+        .iter()
+        .map(|element| {
+            let image = element.decode_image().ok()?;
+            Some((
+                element.ostype,
+                image.width(),
+                image.height(),
+                image.data().to_vec(),
+            ))
+        })
+        .collect()
 }
 
 fn collect_files(root: &Path, rel: &Path, out: &mut BTreeSet<PathBuf>) -> anyhow::Result<()> {

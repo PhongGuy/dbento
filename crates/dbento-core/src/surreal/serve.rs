@@ -309,6 +309,7 @@ impl Served {
                             later = true;
                             let _ = reply.send(Some(Ok(Prepared {
                                 sql: current.text.clone(),
+                                column_count: None,
                                 classification: Classification {
                                     writes: class.writes,
                                     unguarded: Vec::new(),
@@ -334,6 +335,7 @@ impl Served {
                     let _ = reply.send(handed.as_ref().map(|(_, unit, _, class)| {
                         Ok(Prepared {
                             sql: text[unit.range.clone()].to_owned(),
+                            column_count: None,
                             classification: class.clone(),
                         })
                     }));

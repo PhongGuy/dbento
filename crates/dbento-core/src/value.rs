@@ -121,6 +121,27 @@ impl ColumnInfo {
     pub fn is_overflow(&self) -> bool {
         self.overflow
     }
+
+    /// Whether this column holds numbers, as `is_numeric_type` decides.
+    pub fn is_numeric(&self) -> bool {
+        is_numeric_type(&self.type_name, self.pg_type_oid)
+    }
+}
+
+/// Whether a column of `type_name` holds numbers; the Postgres type `pg_oid` wins when known,
+/// else the declared type is read the way SQLite's affinity rules read it.
+pub fn is_numeric_type(type_name: &str, pg_oid: Option<u32>) -> bool {
+    // int2, int4, int8, float4, float8, numeric.
+    const PG_NUMERIC: [u32; 6] = [21, 23, 20, 700, 701, 1700];
+    match pg_oid {
+        Some(oid) => PG_NUMERIC.contains(&oid),
+        None => {
+            let t = type_name.to_ascii_uppercase();
+            ["INT", "REAL", "FLOA", "DOUB", "NUM", "DEC"]
+                .iter()
+                .any(|k| t.contains(k))
+        }
+    }
 }
 
 /// One column of a batch being built, grown cell by cell until `finish` packs it.

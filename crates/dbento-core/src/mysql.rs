@@ -996,6 +996,7 @@ impl Driver for MysqlDriver {
         script.current = Some(sql.clone());
         Some(Ok(Prepared {
             sql,
+            column_count: None,
             classification,
         }))
     }
