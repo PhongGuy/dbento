@@ -93,7 +93,7 @@ version = "1.0"
 version = "1.11"
 
 [dependencies.fallible-iterator]
-version = "0.2"
+version = "0.3"
 
 [dependencies.futures-channel]
 version = "0.3"
@@ -108,13 +108,13 @@ default-features = false
 version = "0.4"
 
 [dependencies.parking_lot]
-version = "0.12"
+version = "0.13"
 
 [dependencies.percent-encoding]
 version = "2.0"
 
 [dependencies.phf]
-version = "0.13"
+version = "0.14"
 
 [dependencies.pin-project-lite]
 version = "0.2.11"

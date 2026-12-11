@@ -178,7 +178,7 @@ regex = "1.13.1"
 regex-automata = { version = "0.4.18", default-features = false, features = ["nfa", "perf"] }
 serde_core = { version = "1.0.230", features = ["alloc"] }
 serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
-syn = { version = "2.0.119", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
+syn = { version = "3.0.10", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 
 [dev-dependencies]
 tempfile.workspace = true
