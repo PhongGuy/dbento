@@ -1,14 +1,16 @@
 //! The value panel: a right-dock view of the grid cell under the cursor, read-only.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use dbento_core::CellRef;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Role, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, TestSupportExt as _, Window, div, px, uniform_list,
+    AnyElement, AppContext as _, Context, Entity, EventEmitter, ImageSource,
+    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Render, RenderImage, Role,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task,
+    TestSupportExt as _, Window, div, img, px, uniform_list,
 };
 
 use crate::query_tab::QueryTab;
@@ -17,8 +19,8 @@ use crate::shell::panel_box;
 use crate::staged::{GridRow, cell_of};
 use crate::tab_model::TabModel;
 use crate::value_view::{
-    Declared, IMAGE_LIMITS, Prepared, ValueKind, ValueTab, copy_cell, count_label, default_tab,
-    hex_row, hex_row_count, prepare, tabs_for,
+    Declared, IMAGE_LIMITS, Prepared, PreviewError, RgbaPreview, ValueKind, ValueTab, copy_cell,
+    count_label, default_tab, hex_row, hex_row_count, image_caption, prepare, tabs_for,
 };
 use crate::{theme, ui};
 
@@ -88,6 +90,8 @@ pub struct ValuePanel {
     copies: u64,
     // The Text or JSON view's editor, with the generation and tab it was built for.
     editor: Option<(u64, ValueTab, Entity<EditorState>)>,
+    // The Image view's preview, held until the cell changes or the panel closes.
+    image: Option<Arc<RenderImage>>,
     _prepare: Option<Task<()>>,
     _follows: Vec<Subscription>,
 }
@@ -107,6 +111,7 @@ impl ValuePanel {
             generation: 0,
             copies: 0,
             editor: None,
+            image: None,
             _prepare: None,
             _follows: Vec::new(),
         }
@@ -118,7 +123,7 @@ impl ValuePanel {
         if open {
             self.refresh(cx);
         } else {
-            self.forget();
+            self.forget(cx);
         }
         cx.notify();
     }
@@ -150,7 +155,7 @@ impl ValuePanel {
             None => Vec::new(),
         };
         self.tab = tab;
-        self.forget();
+        self.forget(cx);
         self.refresh(cx);
         cx.notify();
     }
@@ -193,6 +198,11 @@ impl ValuePanel {
         self.editor.as_ref().map(|(.., e)| e)
     }
 
+    /// The shown preview, while the Image view has one.
+    pub fn image(&self) -> Option<&Arc<RenderImage>> {
+        self.image.as_ref()
+    }
+
     /// Shows view `tab`; ignored unless the shown value offers it.
     pub fn set_tab(&mut self, tab: ValueTab, cx: &mut Context<Self>) {
         let offered = self
@@ -205,29 +215,45 @@ impl ValuePanel {
     }
 
     /// Installs a background preparation; ignored unless `generation` is the current one.
-    pub fn install(&mut self, generation: u64, prepared: Prepared, cx: &mut Context<Self>) {
+    pub fn install(&mut self, generation: u64, mut prepared: Prepared, cx: &mut Context<Self>) {
         if generation != self.generation {
             return;
         }
         self.view = default_tab(&prepared.kind);
+        // The decoded pixels move into the render image; a preview that fails opens on Hex
+        // with its error.
+        if let Some(Ok(preview)) = &mut prepared.preview {
+            match render_image(preview) {
+                Ok(image) => self.image = Some(image),
+                Err(e) => prepared.preview = Some(Err(e)),
+            }
+        }
+        if matches!(prepared.preview, Some(Err(_))) {
+            self.view = Some(ValueTab::Hex);
+        }
         self.state = State::Ready(Box::new(prepared));
         self._prepare = None;
         cx.notify();
     }
 
     // Drops the shown value and its key, so the next refresh starts from nothing.
-    fn forget(&mut self) {
+    fn forget(&mut self, cx: &mut Context<Self>) {
         self.key = None;
         self.showing = None;
-        self.clear();
+        self.clear(cx);
     }
 
-    // Drops the prepared value, any preparation still running and the editor.
-    fn clear(&mut self) {
+    // Drops the prepared value, any preparation still running, the editor and the preview.
+    // The preview leaves every window's atlas in a deferred effect, once no window is
+    // mid-update and all of them are reachable.
+    fn clear(&mut self, cx: &mut Context<Self>) {
         self.state = State::Empty;
         self.view = None;
         self.editor = None;
         self._prepare = None;
+        if let Some(image) = self.image.take() {
+            cx.defer(move |cx| cx.drop_image(image, None));
+        }
     }
 
     // The key is computed from the cell's identity first, and the cell is copied only when
@@ -249,7 +275,7 @@ impl ValuePanel {
         }
         self.key = key;
         self.generation += 1;
-        self.clear();
+        self.clear(cx);
         self.showing = at;
         let (Some(tab), Some(at)) = (self.tab.clone(), at) else {
             return cx.notify();
@@ -397,6 +423,40 @@ impl ValuePanel {
             .into_any_element()
     }
 
+    // The preview scaled to fit, captioned with the format and the image's own size.
+    fn image_view(&self, p: &Prepared, cx: &Context<Self>) -> AnyElement {
+        let (ValueKind::Image(format), Some(Ok(preview)), Some(image)) =
+            (&p.kind, &p.preview, &self.image)
+        else {
+            return div().flex_1().min_h_0().into_any_element();
+        };
+        let caption = image_caption(*format, preview.source_width, preview.source_height);
+        div()
+            .id("value-panel-image")
+            .aria_label(caption.clone())
+            .test_support()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div().flex_1().min_h_0().p_3().child(
+                    img(ImageSource::Render(Arc::clone(image)))
+                        .object_fit(ObjectFit::Contain)
+                        .size_full(),
+                ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .px_3()
+                    .py_1()
+                    .text_color(theme::dim(cx))
+                    .child(caption),
+            )
+            .into_any_element()
+    }
+
     fn body(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = match &self.state {
             State::Empty => {
@@ -435,11 +495,29 @@ impl ValuePanel {
             .flex_1()
             .min_h_0()
             .into_any_element(),
-            (Some(ValueTab::Text | ValueTab::Json | ValueTab::Image) | None, _) => {
+            (Some(ValueTab::Image), _) => self.image_view(p, cx),
+            (Some(ValueTab::Text | ValueTab::Json) | None, _) => {
                 div().flex_1().min_h_0().into_any_element()
             }
         };
         let tabs = self.tabs(window, cx);
+        let error = match &p.preview {
+            Some(Err(e)) => {
+                let message = e.message();
+                Some(
+                    div()
+                        .id("value-panel-error")
+                        .aria_label(message.clone())
+                        .test_support()
+                        .flex_none()
+                        .px_3()
+                        .py_1()
+                        .text_color(cx.theme().danger)
+                        .child(message),
+                )
+            }
+            Some(Ok(_)) | None => None,
+        };
         let count = count_label(p).map(|label| {
             div()
                 .id("value-panel-count")
@@ -457,6 +535,7 @@ impl ValuePanel {
             .flex_1()
             .min_h_0()
             .children(tabs)
+            .children(error)
             .child(view)
             .children(count)
             .into_any_element()
@@ -479,4 +558,13 @@ impl Render for ValuePanel {
             .child(header)
             .child(self.body(window, cx))
     }
+}
+
+// Moves a decoded preview's BGRA pixels into a one-frame render image, leaving the preview's
+// sizes behind for the caption.
+fn render_image(preview: &mut RgbaPreview) -> Result<Arc<RenderImage>, PreviewError> {
+    let bgra = std::mem::take(&mut preview.bgra);
+    let buffer = image::RgbaImage::from_raw(preview.width, preview.height, bgra)
+        .ok_or_else(|| PreviewError::Decode("bad buffer".to_owned()))?;
+    Ok(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
 }

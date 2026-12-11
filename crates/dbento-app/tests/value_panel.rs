@@ -502,3 +502,67 @@ fn hidden_columns_do_not_shift_the_shown_cell(cx: &mut TestAppContext) {
     );
     assert_eq!(shown_text(cx, &o).as_deref(), Some(DOC_PRETTY));
 }
+
+fn in_atlas(cx: &mut TestAppContext, o: &Opened, image: &gpui_kit::RenderImage) -> bool {
+    cx.run_until_parked();
+    cx.update_window(o.win, |_, w, cx| {
+        w.render_frame(cx);
+        w.has_image_atlas_entry(image)
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn a_png_blob_previews_and_leaves_the_atlas_with_its_cell(cx: &mut TestAppContext) {
+    let o = with_values(cx);
+    select(cx, &o, 0, 2);
+    assert_eq!(
+        kind(cx, &o),
+        Some(ValueKind::Image(dbento_app::value_view::ImageFormat::Png))
+    );
+    assert_eq!(
+        panel(cx, &o).read_with(cx, |p, _| p.tab()),
+        Some(ValueTab::Image)
+    );
+    assert_eq!(
+        label_of(cx, o.win, "value-panel-image").as_deref(),
+        Some("PNG \u{b7} 4 \u{d7} 3")
+    );
+    let image = panel(cx, &o)
+        .read_with(cx, |p, _| p.image().cloned())
+        .unwrap();
+    assert!(in_atlas(cx, &o, &image), "the preview was painted");
+    select(cx, &o, 0, 3);
+    assert!(panel(cx, &o).read_with(cx, |p, _| p.image().is_none()));
+    assert!(!in_atlas(cx, &o, &image), "the old preview left the atlas");
+}
+
+#[gpui_kit::test]
+fn closing_the_panel_releases_the_image(cx: &mut TestAppContext) {
+    let o = with_values(cx);
+    select(cx, &o, 0, 2);
+    let image = panel(cx, &o)
+        .read_with(cx, |p, _| p.image().cloned())
+        .unwrap();
+    assert!(in_atlas(cx, &o, &image));
+    click_id(cx, o.win, "value-panel-close");
+    assert!(!in_atlas(cx, &o, &image));
+    assert!(panel(cx, &o).read_with(cx, |p, _| p.image().is_none()));
+}
+
+#[gpui_kit::test]
+fn a_broken_image_falls_back_to_hex_with_its_error(cx: &mut TestAppContext) {
+    let broken = b"\x89PNG\r\n\x1a\n\0";
+    let o = opened(cx, &values(broken), "", 0);
+    o.run(cx, "SELECT * FROM v");
+    o.idle(cx);
+    o.shell.update(cx, |s, cx| s.toggle_value_panel(cx));
+    select(cx, &o, 0, 2);
+    assert_eq!(
+        panel(cx, &o).read_with(cx, |p, _| p.tab()),
+        Some(ValueTab::Hex)
+    );
+    let error = label_of(cx, o.win, "value-panel-error").unwrap_or_default();
+    assert!(error.starts_with("Cannot decode the image"), "{error}");
+    assert!(panel(cx, &o).read_with(cx, |p, _| p.image().is_none()));
+}
