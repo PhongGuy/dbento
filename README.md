@@ -115,8 +115,8 @@ This hides a column's values in place, and nothing else. It does not cover:
 - On Redis and Valkey, Dbento checks the user's ACL against the server's command table when it connects. A user whose ACL refuses every write is enforced by the server; otherwise Dbento refuses writes and commands it cannot classify. The check runs once, so a later `ACL SETUSER` can widen the user.
 - DynamoDB has no read-only session. A read-only connection sends only `ListTables`, `DescribeTable`, `Scan` and PartiQL `SELECT`, but only IAM stops someone with the same keys from writing, so give a production connection keys that can only read.
 - S3 browsing is read-only by design: Dbento sends only `ListBuckets`, `ListObjectsV2`, `HeadObject` and `GetObject`, and has no command that writes or deletes. IAM still decides what the keys may do, so give a production connection keys granted only `s3:ListAllMyBuckets`, `s3:ListBucket` and `s3:GetObject`.
-- A connection tagged red, or in a red folder, is marked as production in its query tab's toolbar and the status bar.
-- `UPDATE` or `DELETE` without `WHERE`, `DROP` (and MongoDB's `drop` or SurrealDB's `REMOVE`), `TRUNCATE`, `updateMany` or `deleteMany` with an empty filter, and `FLUSHDB` or `FLUSHALL` ask before they run. DynamoDB statements never ask.
+- A connection tagged red, or in a red folder, is marked as production in its query tab's toolbar and the status bar, and asks before any statement that may write, unless it sets `confirm_writes = false`. `confirm_writes = true` asks the same way on any connection.
+- `UPDATE` or `DELETE` without `WHERE`, `DROP` (and MongoDB's `drop` or SurrealDB's `REMOVE`), `TRUNCATE`, `updateMany` or `deleteMany` with an empty filter, and `FLUSHDB` or `FLUSHALL` ask before they run. DynamoDB statements ask only on a connection that confirms writes.
 - Write detection follows each engine: `pg_query` for Postgres and DuckDB, so a write hidden in a CTE is still caught; SQLite's own read-only check; the server's describe for libSQL; sqlparser for MySQL and SQL Server; an allowlist of read methods for MongoDB; the server's command table for Redis; a keyword scan for SurrealDB; and the first keyword of a PartiQL statement for DynamoDB. Outside a read-only session, a statement the parser cannot handle is never blocked for that reason alone.
 
 ### Also
@@ -375,7 +375,7 @@ dbento run report.sql --conn app-dev --format csv > report.csv
 
 On a MongoDB, SurrealDB, Redis, DynamoDB or S3 connection, `dbento query` takes that engine's language instead of SQL (`dbento query assets "ls s3://app-assets/images/"`), and `dbento run` refuses a file whose extension belongs to another language.
 
-Both commands take `--format table|json|csv`, `--max-rows N`, `--read-only`, `--timeout 30s`, and `--yes` to run an `UPDATE` or `DELETE` without `WHERE`, a `DROP` or a `TRUNCATE` without asking. `dbento download <conn> s3://bucket/key -o <file>` saves one S3 object; it refuses to replace an existing file without `--force`, and an object larger than `--max-size` (1GiB by default).
+Both commands take `--format table|json|csv`, `--max-rows N`, `--read-only`, `--timeout 30s`, and `--yes` to run an `UPDATE` or `DELETE` without `WHERE`, a `DROP`, a `TRUNCATE`, or a write on a connection that confirms writes, without asking. `dbento download <conn> s3://bucket/key -o <file>` saves one S3 object; it refuses to replace an existing file without `--force`, and an object larger than `--max-size` (1GiB by default).
 
 Every command finds the nearest `dbento.toml` above the working directory, or takes `--workspace <dir>`.
 

@@ -146,6 +146,8 @@ pub use introspect::{
 
 mod classify;
 pub use classify::leading_keyword;
+mod write_check;
+pub use write_check::{WriteQuestion, write_question};
 mod explain;
 pub use explain::{
     Actual, ExplainError, ExplainMode, ExplainOutput, ExplainRequest, Plan, PlanNode,

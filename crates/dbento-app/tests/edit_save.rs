@@ -39,6 +39,7 @@ fn commit_writes_the_edit_and_runs_the_browse_again(cx: &mut TestAppContext) {
     .unwrap();
     let prompt = m.read_with(cx, |m, _| m.apply_prompt().cloned()).unwrap();
     assert_eq!(prompt.title, "Apply changes to main.t");
+    assert!(!prompt.production);
     assert_eq!(
         prompt.detail,
         "Affects 1 row. Locks are held until you choose."
@@ -144,4 +145,23 @@ fn nothing_staged_saves_nothing(cx: &mut TestAppContext) {
     assert!(!m.update(cx, |m, cx| m.save(cx)));
     assert_eq!(m.read_with(cx, |m, _| m.save_state()), SaveState::Idle);
     assert!(m.read_with(cx, |m, _| m.apply_prompt().is_none()));
+}
+
+#[gpui_kit::test]
+fn a_production_apply_prompt_says_where_it_commits(cx: &mut TestAppContext) {
+    let fx = fixture(T, "color = \"red\"");
+    let m = ready(cx, &fx, "t");
+    assert!(m.update(cx, |m, cx| m.stage_cell(0, 1, "z", cx)));
+    assert!(m.update(cx, |m, cx| m.save(cx)));
+    wait_prompt(cx, &m);
+    let prompt = m.read_with(cx, |m, _| m.apply_prompt().cloned()).unwrap();
+    assert!(prompt.production);
+    assert_eq!(prompt.title, "Apply changes to main.t on production");
+    assert_eq!(
+        prompt.detail,
+        "Affects 1 row. Locks are held until you choose. Commits on production 'lite'."
+    );
+    m.update(cx, |m, cx| m.rollback(cx));
+    wait_idle(cx, &m);
+    assert_eq!(value_of(&fx, "t", "name", 1), "b");
 }

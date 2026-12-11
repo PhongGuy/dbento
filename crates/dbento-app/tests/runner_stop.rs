@@ -193,6 +193,7 @@ async fn a_queued_stop_skips_the_explain(spec: RunnerSpec, engine: Engine) {
     r.send(Command::Explain {
         run_id: 2,
         request: explain_request(engine, "SELECT 1", ExplainMode::Plan).unwrap(),
+        confirm_writes: false,
     });
     r.send(Command::Stop { run_id: 2 });
     let (seen, _) = tokio::time::timeout(

@@ -17,8 +17,8 @@ use dbento_core::{
     KeyBrowseError, KeyRead, KeyValuePage, Limits, ObjectKey, ObjectRead, OnTruncate, Outcome,
     ReadOnlyEnforcement, RelationRef, Released, ResultBatch, ResultStream, Secret, SecretError,
     SecretStore, Session, SessionOptions, SshSecrets, TruncatedBy, Unguarded, ValueCursor,
-    Workspace, Writes, connect, proxy_secret_for, release_secret, resolve_key_passphrase,
-    secret_hint_for,
+    Workspace, WriteQuestion, Writes, connect, proxy_secret_for, release_secret,
+    resolve_key_passphrase, secret_hint_for, write_question,
 };
 use futures_util::FutureExt as _;
 use futures_util::future::{Either, select};
@@ -74,15 +74,22 @@ pub enum Command {
         run_id: u64,
         sql: String,
         limits: AppLimits,
+        /// The connection confirms writes: any statement that may write asks first.
+        confirm_writes: bool,
     },
     /// Explain one checked statement; an ANALYZE that could write asks first on a writable
     /// session. Ends with `Planned` and `RunDone`, or a skipped `StatementDone` on Skip or Stop.
     Explain {
         run_id: u64,
         request: ExplainRequest,
+        /// The connection confirms writes; the question then carries its write question.
+        confirm_writes: bool,
     },
     /// Run the statement that is waiting on a confirmation.
     Confirm { run_id: u64, stmt: usize },
+    /// Run the waiting statement and skip the confirm-writes question for the rest of this
+    /// run; unguarded statements still ask.
+    ConfirmAll { run_id: u64, stmt: usize },
     /// Leave the waiting statement unrun.
     Skip { run_id: u64, stmt: usize },
     /// Send one more batch of the parked result of run `run_id`.
@@ -164,6 +171,8 @@ pub enum Event {
         kinds: Vec<Unguarded>,
         /// The question is for an explain's ANALYZE, which runs the statement and rolls it back.
         analyze: bool,
+        /// Set when the connection confirms writes and the statement may write.
+        write: Option<WriteQuestion>,
     },
     /// An explain's answer; `elapsed` excludes the wait for a confirmation.
     Planned {
@@ -507,10 +516,16 @@ async fn run(
                 run_id,
                 sql,
                 limits,
-            } => (run_id, Work::Script(sql, limits)),
-            Command::Explain { run_id, request } => (run_id, Work::Explain(request)),
+                confirm_writes,
+            } => (run_id, Work::Script(sql, limits, confirm_writes)),
+            Command::Explain {
+                run_id,
+                request,
+                confirm_writes,
+            } => (run_id, Work::Explain(request, confirm_writes)),
             Command::Close => break,
             Command::Confirm { .. }
+            | Command::ConfirmAll { .. }
             | Command::Skip { .. }
             | Command::Pull { .. }
             | Command::Fetch { .. }
@@ -550,8 +565,12 @@ async fn run(
             Some(s) => {
                 // An explain settles its own block, so it leaves the session clean.
                 let (after, tail) = match &work {
-                    Work::Script(sql, limits) => run_script(s, sql, *limits, &cx).await,
-                    Work::Explain(request) => (run_explain(s, request, &cx).await, Tail::Clean),
+                    Work::Script(sql, limits, confirm) => {
+                        run_script(s, sql, *limits, *confirm, &cx).await
+                    }
+                    Work::Explain(request, confirm) => {
+                        (run_explain(s, request, *confirm, &cx).await, Tail::Clean)
+                    }
                 };
                 settings_changed = s.settings_changed();
                 // A Close or a hangup closes the session next anyway, and core's close
@@ -908,10 +927,10 @@ pub(crate) fn sqlite_file(spec: &RunnerSpec) -> Option<PathBuf> {
     Some(parks::file_key(conn.sqlite_path()?))
 }
 
-/// What a `Run` or an `Explain` asks of the session.
+/// What a `Run` or an `Explain` asks of the session, and whether its writes are confirmed.
 enum Work {
-    Script(String, AppLimits),
-    Explain(ExplainRequest),
+    Script(String, AppLimits, bool),
+    Explain(ExplainRequest, bool),
 }
 
 /// What ended a script: nothing, a command that must run next, or the view going away.
@@ -1003,6 +1022,7 @@ impl Ctx<'_> {
                     return Some(c);
                 }
                 Command::Confirm { .. }
+                | Command::ConfirmAll { .. }
                 | Command::Skip { .. }
                 | Command::Pull { .. }
                 | Command::Fetch { .. }
@@ -1026,12 +1046,14 @@ async fn run_script(
     session: &mut Session,
     sql: &str,
     limits: AppLimits,
+    confirm_writes: bool,
     cx: &Ctx<'_>,
 ) -> (After, Tail) {
     // A read-only session never asks: the engine refuses the write itself.
     let read_only = session.is_read_only();
     let ask = !read_only;
     let run_id = cx.run_id;
+    let engine = session.engine();
     let mut script = session.script(sql);
     let done = |stmt, end, elapsed| {
         cx.send(Event::StatementDone {
@@ -1047,6 +1069,8 @@ async fn run_script(
     let mut tail = Tail::Clean;
     // Whether the statement just run was the last; a read-only last cut closes, not drains.
     let mut was_last = false;
+    // Run all answers the confirm-writes question for the rest of this script only.
+    let mut prod_ok = false;
     loop {
         // A new Run or Explain, a Close or this run's Stop sent mid-script abandons the
         // statements not yet begun.
@@ -1082,17 +1106,24 @@ async fn run_script(
         }
         let text = pending.sql().to_owned();
         let kinds = pending.classification().unguarded.clone();
-        if ask && !kinds.is_empty() {
+        let write = if confirm_writes {
+            write_question(engine, &text, pending.classification())
+        } else {
+            None
+        };
+        if ask && (!kinds.is_empty() || (write.is_some() && !prod_ok)) {
             cx.send(Event::NeedsConfirm {
                 run_id,
                 stmt,
                 sql: text.clone(),
                 kinds,
                 analyze: false,
+                write,
             })
             .await;
             match answer(cx.inbox, run_id, stmt).await {
                 Answer::Run => {}
+                Answer::RunAll => prod_ok = true,
                 Answer::Skip => {
                     pending.skip();
                     done(stmt, StatementEnd::Skipped, Duration::ZERO).await;
@@ -1217,7 +1248,12 @@ async fn run_script(
 
 /// Explains `request` as statement 0 of its run. An ANALYZE that could write asks first on a
 /// writable session, since it executes the statement; a read-only one lets the engine refuse.
-async fn run_explain(session: &mut Session, request: &ExplainRequest, cx: &Ctx<'_>) -> After {
+async fn run_explain(
+    session: &mut Session,
+    request: &ExplainRequest,
+    confirm_writes: bool,
+    cx: &Ctx<'_>,
+) -> After {
     let run_id = cx.run_id;
     // The session re-checks the request first, so a refused one sends nothing and asks nothing.
     if let Err(e) = session.explain_sql(request) {
@@ -1240,10 +1276,13 @@ async fn run_explain(session: &mut Session, request: &ExplainRequest, cx: &Ctx<'
             sql: request.statement.trim().to_owned(),
             kinds: c.unguarded.clone(),
             analyze: true,
+            write: confirm_writes
+                .then(|| write_question(request.engine, &request.statement, c))
+                .flatten(),
         })
         .await;
         match answer(cx.inbox, run_id, 0).await {
-            Answer::Run => {}
+            Answer::Run | Answer::RunAll => {}
             Answer::Skip | Answer::Stop => {
                 cx.send(Event::StatementDone {
                     run_id,
@@ -1324,6 +1363,7 @@ fn cut_by(command: Command, run_id: u64) -> Option<Flow> {
         Command::Close => Some(Flow::Cut(StopReason::Closed, Some(command))),
         Command::Stop { run_id: r } if r == run_id => Some(Flow::Cut(StopReason::User, None)),
         Command::Confirm { .. }
+        | Command::ConfirmAll { .. }
         | Command::Skip { .. }
         | Command::Pull { .. }
         | Command::Fetch { .. }
@@ -1560,6 +1600,7 @@ async fn at_cap(
         c @ (Command::Run { .. }
         | Command::Explain { .. }
         | Command::Confirm { .. }
+        | Command::ConfirmAll { .. }
         | Command::Skip { .. }
         | Command::Pull { .. }
         | Command::Stop { .. }
@@ -1656,6 +1697,8 @@ fn end_of(stream: &ResultStream<'_>) -> StatementEnd {
 
 enum Answer {
     Run,
+    /// Run, and stop asking the confirm-writes question for the rest of the run.
+    RunAll,
     Skip,
     Stop,
     Interrupt(Command),
@@ -1670,6 +1713,9 @@ async fn answer(inbox: &Receiver<Command>, run_id: u64, stmt: usize) -> Answer {
             Err(_) => return Answer::Hangup,
             Ok(Command::Confirm { run_id: r, stmt: s }) if (r, s) == (run_id, stmt) => {
                 return Answer::Run;
+            }
+            Ok(Command::ConfirmAll { run_id: r, stmt: s }) if (r, s) == (run_id, stmt) => {
+                return Answer::RunAll;
             }
             Ok(Command::Skip { run_id: r, stmt: s }) if (r, s) == (run_id, stmt) => {
                 return Answer::Skip;
