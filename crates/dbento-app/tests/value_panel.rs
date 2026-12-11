@@ -12,6 +12,7 @@ use dbento_app::persist::{load_json, save_json};
 use dbento_app::results_pane::{CursorCell, ResultView, ResultsPane};
 use dbento_app::staged::GridRow;
 use dbento_app::value_panel::ValuePanel;
+use dbento_app::value_view::TOO_LARGE_TO_EDIT;
 use dbento_app::value_view::{Declared, IMAGE_LIMITS, ValueKind, ValueTab, copy_cell, prepare};
 use dbento_app::value_view::{HIDDEN_CHARACTERS, JsonCheck, check_json};
 use dbento_core::{CellRef, EditValue, RelationKind};
@@ -957,4 +958,63 @@ fn a_draft_on_an_inserted_row_undone_away_fails_closed(cx: &mut TestAppContext) 
         Some("This cell can no longer be edited")
     );
     assert_eq!(inserted_notes(cx, &m), vec![text("r0"), text("r1"), None]);
+}
+
+#[gpui_kit::test]
+fn a_read_only_connection_shows_no_editor(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "read_only = true");
+    select(cx, &o, 0, 4);
+    assert!(draft(cx, &o).is_none());
+    assert_eq!(
+        label_of(cx, o.win, "value-panel-why").as_deref(),
+        Some("read-only connection")
+    );
+    assert!(!present(cx, o.win, "value-panel-apply"));
+    assert_eq!(
+        shown_text(cx, &o).as_deref(),
+        Some("[\n  1,\n  2\n]"),
+        "the read-only pretty view"
+    );
+}
+
+#[gpui_kit::test]
+fn a_plain_result_says_to_open_the_table(cx: &mut TestAppContext) {
+    let o = with_values(cx);
+    select(cx, &o, 0, 4);
+    assert!(draft(cx, &o).is_none());
+    assert_eq!(
+        label_of(cx, o.win, "value-panel-why").as_deref(),
+        Some("Open the table to edit its values")
+    );
+}
+
+#[gpui_kit::test]
+fn a_large_text_has_no_editor(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 3, 3);
+    assert!(draft(cx, &o).is_none());
+    assert_eq!(
+        label_of(cx, o.win, "value-panel-why").as_deref(),
+        Some(TOO_LARGE_TO_EDIT)
+    );
+}
+
+#[gpui_kit::test]
+fn a_draft_kept_across_a_save_says_it_cannot_be_applied(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    let m = o.model(cx);
+    assert!(m.update(cx, |m, cx| m.stage_cell(1, 1, "other", cx)));
+    select(cx, &o, 0, 4);
+    type_draft(cx, &o, "[6]");
+    assert!(m.update(cx, |m, cx| m.save(cx)), "the save starts");
+    wait_prompt(cx, &m);
+    assert_eq!(
+        label_of(cx, o.win, "value-panel-why").as_deref(),
+        Some("Saving changes: the draft is kept but cannot be applied")
+    );
+    assert_eq!(draft_text(cx, &o).as_deref(), Some("[6]"));
+    assert!(!panel(cx, &o).update(cx, |p, cx| p.apply(cx)));
+    assert_eq!(staged(cx, &o, 0, 4), None);
+    m.update(cx, |m, cx| m.rollback(cx));
+    wait_idle(cx, &m);
 }

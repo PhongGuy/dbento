@@ -19,7 +19,7 @@ use crate::query_tab::QueryTab;
 use crate::results_pane::CursorCell;
 use crate::shell::panel_box;
 use crate::staged::{GridRow, cell_of};
-use crate::tab_model::TabModel;
+use crate::tab_model::{SaveState, TabModel};
 use crate::value_view::{
     Declared, DraftCheck, HIDDEN_CHARACTERS, IMAGE_LIMITS, Prepared, PreviewError, RgbaPreview,
     ValueKind, ValueTab, check_draft, copy_cell, count_label, default_tab, edit_offer, has_hidden,
@@ -48,6 +48,21 @@ pub fn shown_cell<'a>(m: &'a TabModel, at: &CursorCell) -> Option<CellRef<'a>> {
         (Some(value), _) => cell_of(value),
         (None, GridRow::Inserted(_)) => None,
         (None, GridRow::Loaded(r)) => store.cell(r, at.col),
+    }
+}
+
+/// Why the model will not let the panel change the cell at `at`, or None.
+pub fn model_block(m: &TabModel, at: &CursorCell) -> Option<&'static str> {
+    if let Some(block) = m.edit_block() {
+        Some(block.reason())
+    } else if !m.editable() || at.stmt != 0 {
+        Some("Open the table to edit its values")
+    } else if m.save_state() != SaveState::Idle {
+        Some("Saving changes")
+    } else if !m.can_set(at.row, at.col) {
+        Some("This column cannot be edited")
+    } else {
+        None
     }
 }
 
@@ -382,8 +397,9 @@ impl ValuePanel {
                 shown_cell(m, &at),
             ))
         });
+        // The why line follows a save starting or ending even when the cell is the same.
         if key == self.key {
-            return;
+            return cx.notify();
         }
         self.key = key;
         self.generation += 1;
@@ -574,11 +590,7 @@ impl ValuePanel {
                 .text_color(color)
                 .child(text)
         };
-        let refused = self.followed_model(cx).is_none_or(|m| {
-            let m = m.read(cx);
-            m.run_id() != d.run
-                || draft_row(m, d.at.row, d.row_id).is_none_or(|row| !m.can_set(row, d.at.col))
-        });
+        let refused = self.draft_block(cx).is_some();
         let blocked =
             refused || self.action_error.is_some() || matches!(d.check, DraftCheck::Blocks(_));
         let buttons = d.dirty.then(|| {
@@ -617,6 +629,54 @@ impl ValuePanel {
                         .then(|| line("value-panel-warning", warning, cx.theme().warning)),
                 )
                 .children(buttons)
+                .into_any_element(),
+        )
+    }
+
+    // Why the draft cannot be applied now: its run or row is gone, or the model refuses it.
+    fn draft_block(&self, cx: &App) -> Option<&'static str> {
+        let d = self.draft.as_ref()?;
+        let Some(model) = self.followed_model(cx) else {
+            return Some(CANNOT_EDIT);
+        };
+        let m = model.read(cx);
+        match draft_row(m, d.at.row, d.row_id) {
+            Some(row) if m.run_id() == d.run => model_block(m, &CursorCell { row, ..d.at }),
+            Some(_) | None => Some(CANNOT_EDIT),
+        }
+    }
+
+    // The why line: what keeps a changed draft from applying, else why the shown cell has no
+    // draft, from the model first and then from the value itself.
+    fn why(&self, p: &Prepared, cx: &Context<Self>) -> Option<AnyElement> {
+        let text = match &self.draft {
+            Some(d) => {
+                let block = self.draft_block(cx)?;
+                if d.dirty {
+                    format!("{block}: the draft is kept but cannot be applied")
+                } else {
+                    block.to_owned()
+                }
+            }
+            None => {
+                let at = self.showing?;
+                let model = self.followed_model(cx)?;
+                let declared = self.declared.as_ref()?;
+                model_block(model.read(cx), &at)
+                    .or_else(|| edit_offer(&p.kind, p.cap, declared).text.err())?
+                    .to_owned()
+            }
+        };
+        Some(
+            div()
+                .id("value-panel-why")
+                .aria_label(text.clone())
+                .test_support()
+                .flex_none()
+                .px_3()
+                .py_1()
+                .text_color(theme::dim(cx))
+                .child(text)
                 .into_any_element(),
         )
     }
@@ -740,12 +800,19 @@ impl ValuePanel {
             State::Loading => return div().flex_1().into_any_element(),
             State::Ready(p) => p,
         };
-        match p.kind {
-            ValueKind::Null => return Self::note("value-panel-note", "NULL", cx),
-            ValueKind::Unsupported => {
-                return Self::note("value-panel-note", "(unsupported value)", cx);
-            }
-            ValueKind::Text | ValueKind::Json | ValueKind::Binary | ValueKind::Image(_) => {}
+        let why = self.why(p, cx);
+        let note = match p.kind {
+            ValueKind::Null => Some("NULL"),
+            ValueKind::Unsupported => Some("(unsupported value)"),
+            ValueKind::Text | ValueKind::Json | ValueKind::Binary | ValueKind::Image(_) => None,
+        };
+        if let Some(note) = note {
+            return div()
+                .flex()
+                .flex_col()
+                .child(Self::note("value-panel-note", note, cx))
+                .children(why)
+                .into_any_element();
         }
         // A draft takes the Text and JSON views' place, writable.
         let editor = match (&self.draft, &self.editor) {
@@ -824,6 +891,7 @@ impl ValuePanel {
             .children(error)
             .child(view)
             .children(count)
+            .children(why)
             .children(actions)
             .into_any_element()
     }
