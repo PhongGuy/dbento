@@ -1582,7 +1582,7 @@ impl QueryTab {
 
 impl QueryTab {
     /// What this tab's parameter values are remembered under: its file, else the tab itself.
-    fn param_key(&self, cx: &Context<Self>) -> MemoryKey {
+    pub(crate) fn param_key(&self, cx: &Context<Self>) -> MemoryKey {
         match &self.file {
             Some(FileBinding::Saved(path) | FileBinding::Outside(path)) => {
                 MemoryKey::File(path.clone())

@@ -81,6 +81,7 @@ use crate::launch::Target;
 use crate::link::{ConnectFailure, LinkState, pin_retarget, secret_failure};
 use crate::nav::{Hop, NavHistory};
 use crate::palette::{self, Mode, PaletteCommand, PaletteEvent, PaletteInit, TableRef};
+use crate::param_memory::ParamMemory;
 use crate::password_follow::{
     PasswordFollow, apply_password_follow, keychain_backed, password_follow, pin_moves,
 };
@@ -2836,9 +2837,15 @@ impl Shell {
                     FileBinding::Saved(rel) => rel.display().to_string(),
                     FileBinding::Outside(path) => file_name_of(path),
                 };
-                tab.update(cx, |t, cx| match bound {
-                    FileBinding::Saved(rel) => t.set_file(rel, sql, cx),
-                    FileBinding::Outside(path) => t.set_outside_file(path, Some(sql), cx),
+                // Remembered parameter values follow the tab to the file it now names.
+                tab.update(cx, |t, cx| {
+                    let old = t.param_key(cx);
+                    match bound {
+                        FileBinding::Saved(rel) => t.set_file(rel, sql, cx),
+                        FileBinding::Outside(path) => t.set_outside_file(path, Some(sql), cx),
+                    }
+                    let new = t.param_key(cx);
+                    cx.default_global::<ParamMemory>().moved(&old, new);
                 });
                 let text = format!("Saved {shown}");
                 let kind = ui::NoticeKind::Success;
