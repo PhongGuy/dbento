@@ -681,6 +681,23 @@ impl Client {
         simple_query::simple_query(self.inner(), query).await
     }
 
+    /// Binds `statement` with text-format results and runs it to completion on the extended
+    /// protocol (Bind, Describe portal, Execute, Sync), yielding the messages `simple_query_raw` would.
+    ///
+    /// A parameter count that differs from the statement's is an error, as in `query_raw`.
+    pub async fn query_text<P, I>(
+        &self,
+        statement: &Statement,
+        params: I,
+    ) -> Result<SimpleQueryStream, Error>
+    where
+        P: BorrowToSql,
+        I: IntoIterator<Item = P>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        query::query_text(self.inner(), statement, params).await
+    }
+
     /// Executes a sequence of SQL statements using the simple query protocol.
     ///
     /// Statements should be separated by semicolons. If an error occurs, execution of the sequence will stop at that

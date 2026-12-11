@@ -1,0 +1,17 @@
+Source: crates.io tokio-postgres 0.7.18 (tokio-postgres-0.7.18.crate),
+sha256 a528f7d280f6d5b9cd149635c8705b0dd049754bc67d81d31fa25169a93809d3.
+The tarball is unchanged except for the patches below.
+
+P1
+  Change: Client::query_text binds a prepared statement with text-format
+          results and runs it on the extended protocol (Bind, Describe
+          portal, Execute, Sync), returning a SimpleQueryStream that yields
+          the messages simple_query_raw would. encode_bind_raw takes the
+          result format (every existing caller passes binary, 1), and
+          encode_bind_formats sits beside encode_bind. SimpleQueryStream
+          skips NoData, Describe portal's answer for a statement without
+          rows; every other message is handled as before.
+  Files: src/query.rs, src/simple_query.rs, src/client.rs
+  Upstream: rust-postgres/rust-postgres#961,
+            https://github.com/rust-postgres/rust-postgres/pull/961
+            (open since 2022-10-31; issue #882)
