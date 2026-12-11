@@ -1550,11 +1550,7 @@ impl ResultsPane {
         {
             return;
         }
-        let table = insert_table(m, stmt);
-        let insert = table
-            .as_ref()
-            .is_some_and(|(e, _)| InsertTarget::supports(*e));
-        let table = table.map(|(_, t)| t.name().to_owned());
+        let insert = insert_table(m, stmt).is_some_and(|(e, _)| InsertTarget::supports(e));
         let run = m.run_id();
         let ask = ExportAsk {
             insert,
@@ -1571,11 +1567,10 @@ impl ResultsPane {
                     return warn(CHANGED_WHILE_CHOOSING.to_owned(), window, cx);
                 }
                 if kind != ExportFormatKind::Insert {
-                    return p.save_export(stmt, run, table, kind, None, window, cx);
+                    return p.save_export(stmt, run, kind, None, window, cx);
                 }
                 // INSERT names its columns before the file is asked for, so a result that maps
                 // none says so without a dialog; a run replacing it meanwhile drops it silently.
-                let label = table.clone();
                 p.with_insert_columns(
                     stmt,
                     window,
@@ -1583,7 +1578,7 @@ impl ResultsPane {
                     move |p, engine, relation, columns, window, cx| {
                         let target = insert_target(engine, &relation);
                         match InsertTarget::new(engine, relation, columns) {
-                            Some(t) => p.save_export(stmt, run, label, kind, Some(t), window, cx),
+                            Some(t) => p.save_export(stmt, run, kind, Some(t), window, cx),
                             None => warn(
                                 format!(
                                     "Nothing exported: no column of the result comes from {target}"
@@ -1603,19 +1598,17 @@ impl ResultsPane {
     /// Asks where to save result `stmt` of run `run`, suggesting a name for `kind`, then
     /// exports it in the format the chosen name's extension gives, else `kind`. A name that
     /// asks for INSERT uses `insert` when it was resolved already, else resolves it now.
-    // Two callers pass the export's identity and choice through; a struct for them adds nothing.
-    #[allow(clippy::too_many_arguments)]
     fn save_export(
         &mut self,
         stmt: usize,
         run: u64,
-        table: Option<String>,
         kind: ExportFormatKind,
         insert: Option<InsertTarget>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let m = self.model.read(cx);
+        let table = insert_table(m, stmt).map(|(_, t)| t.name().to_owned());
         let name = export_file_name(table.as_deref(), kind);
         let reply = cx.prompt_for_new_path(m.spec().workspace.dir(), Some(&name));
         cx.spawn_in(window, async move |this, cx| {

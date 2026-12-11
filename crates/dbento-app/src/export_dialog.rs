@@ -49,8 +49,8 @@ const FORMATS: [(ExportFormatKind, &str, &str); 7] = [
 
 /// Dialog `export-dialog`: one button per format (`export-format-csv`, `-tsv`, `-json`,
 /// `-jsonl`, `-markdown`, `-insert`, `-xlsx`; INSERT disabled when `!insert`),
-/// `export-dialog-cancel` (the default; Enter and Escape close it) and `export-save`. The
-/// receiver yields the chosen kind once on Export; closing it sends nothing.
+/// `export-dialog-cancel` (Escape) and `export-save` (Enter). The receiver yields the chosen
+/// kind once on Export; closing it sends nothing.
 pub fn ask_export(
     spec: ExportAsk,
     window: &mut Window,
@@ -58,12 +58,13 @@ pub fn ask_export(
 ) -> async_channel::Receiver<ExportFormatKind> {
     let (tx, rx) = async_channel::bounded(1);
     let chosen = Rc::new(Cell::new(spec.initial));
-    // Cancel takes the first focus once the first frame is drawn, so Space never saves.
-    let (cancel_focus, focused): (FocusHandle, _) = (cx.focus_handle(), Rc::new(Cell::new(false)));
+    // Export takes the first focus once the first frame is drawn, so the ring sits on what
+    // Enter presses: picking a format is harmless, and the save dialog still follows.
+    let (save_focus, focused): (FocusHandle, _) = (cx.focus_handle(), Rc::new(Cell::new(false)));
     window.defer(cx, move |window, cx| {
         window.open_dialog(cx, move |dialog, window, cx| {
             if !focused.replace(true) {
-                let handle = cancel_focus.clone();
+                let handle = save_focus.clone();
                 window.defer(cx, move |window, cx| handle.focus(window, cx));
             }
             // The choice is the dialog's own state, painted as the selected row; a click only
@@ -87,8 +88,7 @@ pub fn ask_export(
             let cancel = with_keys(
                 ui::secondary(Button::new("export-dialog-cancel"))
                     .label("Cancel")
-                    .h(px(32.))
-                    .track_focus(&cancel_focus),
+                    .h(px(32.)),
                 Some("Esc"),
                 ChoiceStyle::Neutral,
                 cx,
@@ -96,17 +96,28 @@ pub fn ask_export(
             .on_click(|_, window, cx| window.close_dialog(cx));
             let save = {
                 let (tx, chosen) = (tx.clone(), Rc::clone(&chosen));
-                Button::new("export-save")
+                let button = Button::new("export-save")
                     .label("Export")
                     .h(px(32.))
                     .primary()
-                    .on_click(move |_, window, cx| {
+                    .track_focus(&save_focus);
+                with_keys(button, Some("\u{23CE}"), ChoiceStyle::Primary, cx).on_click(
+                    move |_, window, cx| {
                         let _ = tx.try_send(chosen.get());
                         window.close_dialog(cx);
-                    })
+                    },
+                )
+            };
+            let ok = {
+                let (tx, chosen) = (tx.clone(), Rc::clone(&chosen));
+                move |_: &_, _: &mut Window, _: &mut App| {
+                    let _ = tx.try_send(chosen.get());
+                    true
+                }
             };
             frame(dialog, DIALOG_WIDTH, None, cx)
                 .margin_top(dialog_top(window))
+                .on_ok(ok)
                 .child(
                     v_flex()
                         .id("export-dialog")

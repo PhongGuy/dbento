@@ -206,6 +206,69 @@ fn the_list_picks_the_format_unless_the_file_names_a_known_one(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+fn enter_exports_the_chosen_format(cx: &mut TestAppContext) {
+    let o = opened(cx, TABLE, "", 0);
+    o.run(cx, "SELECT id, name FROM t ORDER BY id");
+    o.idle(cx);
+    cx.update_window(o.win, |_, w, cx| w.click("result-export", cx))
+        .unwrap();
+    cx.run_until_parked();
+    support::click_id(cx, o.win, "export-format-markdown");
+    cx.update_window(o.win, |_, w, cx| w.press("enter", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(cx.did_prompt_for_new_path(), "Enter goes on to the file");
+    let md = o.files.path().join("rows.txt");
+    let target = md.clone();
+    cx.simulate_new_path_selection(move |_| Some(target));
+    wait_real(cx, "the markdown", |_| md.exists());
+    assert_eq!(
+        std::fs::read_to_string(&md).unwrap(),
+        "| id | name |\n| --- | --- |\n| 1 | b |\n| 2 | a |\n"
+    );
+}
+
+#[gpui_kit::test]
+fn a_new_run_while_choosing_the_format_says_so_and_asks_no_file(cx: &mut TestAppContext) {
+    let o = opened(cx, TABLE, "", 0);
+    o.run(cx, "SELECT id, name FROM t");
+    o.idle(cx);
+    cx.update_window(o.win, |_, w, cx| w.click("result-export", cx))
+        .unwrap();
+    cx.run_until_parked();
+    // Started from the model: a click on Run would land outside the modal and close it.
+    o.model(cx)
+        .update(cx, |m, cx| m.run("SELECT 2 AS z".into(), cx));
+    o.idle(cx);
+    support::click_id(cx, o.win, "export-save");
+    assert!(
+        !cx.did_prompt_for_new_path(),
+        "no file for a replaced result"
+    );
+    assert_eq!(
+        label_of(cx, o.win, "notice").as_deref(),
+        Some("Export failed: the result changed while choosing the file")
+    );
+}
+
+#[gpui_kit::test]
+fn insert_picked_with_no_mapped_column_says_so_before_the_file(cx: &mut TestAppContext) {
+    let o = opened(cx, TABLE, "", 0);
+    o.run(cx, "SELECT id + 1 AS n FROM t");
+    o.idle(cx);
+    cx.update_window(o.win, |_, w, cx| w.click("result-export", cx))
+        .unwrap();
+    cx.run_until_parked();
+    support::click_id(cx, o.win, "export-format-insert");
+    support::click_id(cx, o.win, "export-save");
+    assert!(!cx.did_prompt_for_new_path(), "no file is asked for");
+    assert_eq!(
+        label_of(cx, o.win, "notice").as_deref(),
+        Some("Nothing exported: no column of the result comes from main.t")
+    );
+}
+
+#[gpui_kit::test]
 fn insert_is_disabled_without_a_table(cx: &mut TestAppContext) {
     let o = opened(cx, TABLE, "", 0);
     o.run(cx, "SELECT 1 AS a");
