@@ -387,6 +387,8 @@ dbento query app-dev "select * from orders where customer_id = :id" --param id=4
 
 Values are sent to the database as bound parameters, never spliced into the SQL, and nothing is ever bound NULL unless you ask with `--param-null`. NAME is the placeholder as written (`:id`, `$1`), a bare name for a `:name`, or a bare number for a numbered placeholder (`$1`, `?` or `?1`). `$1` and `?1` mean parameter 1 in every statement of the run. A missing, unknown or repeated value, or numbering with a gap, is refused before anything connects (exit 3). Values show up in `ps` and in your shell history, so do not pass secrets this way. Inside `ARRAY[...]`, a `:name` is found only right after the `[` or a `,`: write `ARRAY[:a]`, not `ARRAY[lower(:a)]`.
 
+In the app, Run on a Postgres or SQLite statement with placeholders first asks you for a value for each one, with a NULL checkbox beside it. Dbento remembers the values per saved file (or per unsaved tab) until you quit, so the next run fills them in; they are never written to disk or to the query history. One exception on both the CLI and the app: a database error message can repeat a value you typed, for example one that is not a valid number, and the app keeps that message in the query history like any other error.
+
 ### The desktop app
 
 Open the app on a workspace by passing its folder:
