@@ -57,6 +57,7 @@ use crate::session::{
 use crate::split::split;
 use crate::ssh::stream::{DbStream, DialError, dial};
 use crate::ssh::{Dialer, SshLink, tunnel_target};
+use crate::txn::{TxnError, TxnState};
 use crate::value::{BatchBuilder, CellRef, ColumnInfo, ColumnSource};
 use crate::workspace::{ConnectionConfig, TlsMode};
 use crate::{Engine, ParamValue, ParamValues, Secret};
@@ -1624,6 +1625,75 @@ impl PgDriver {
         result
     }
 
+    /// The session's transaction state; see `txn_state`.
+    pub(crate) fn transaction_state(&self) -> TxnState {
+        txn_state(&self.client, self.read_only)
+    }
+
+    /// Opens a transaction block with a plain `BEGIN`, once the session owes nothing and no
+    /// block is open.
+    pub(crate) async fn begin(&mut self) -> Result<(), TxnError> {
+        self.settle_for_txn().await?;
+        match self.transaction_state() {
+            TxnState::Idle => {}
+            TxnState::Open | TxnState::Failed => return Err(TxnError::AlreadyOpen),
+            TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
+        }
+        let sent = self.client.batch_execute("BEGIN").await;
+        Ok(self.txn_result(sent).await?)
+    }
+
+    /// Commits the open block. A failed block is refused unsent, since the server would only
+    /// roll it back; a COMMIT whose session ends before the answer is `CommitUnknown`.
+    pub(crate) async fn commit(&mut self) -> Result<(), TxnError> {
+        self.settle_for_txn().await?;
+        match self.transaction_state() {
+            TxnState::Open => {}
+            TxnState::Failed => return Err(TxnError::Failed),
+            TxnState::Idle => return Err(TxnError::NotOpen),
+            TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
+        }
+        let sent = self.client.batch_execute("COMMIT").await;
+        match self.txn_result(sent).await {
+            Ok(()) => Ok(()),
+            Err(lost) if lost.closes_session() => Err(TxnError::CommitUnknown(lost)),
+            Err(other) => Err(TxnError::Session(other)),
+        }
+    }
+
+    /// Maps a transaction command's result through `catalog_error`, once its status is read.
+    async fn txn_result(
+        &self,
+        sent: Result<(), tokio_postgres::Error>,
+    ) -> Result<(), ExecuteError> {
+        let Err(e) = sent else { return Ok(()) };
+        let answered = e.as_db_error().is_some();
+        let err = self.catalog_error(e);
+        await_ready(&self.client, answered).await;
+        Err(err)
+    }
+
+    /// Rolls the open block back, failed or not.
+    pub(crate) async fn rollback(&mut self) -> Result<(), TxnError> {
+        self.settle_for_txn().await?;
+        match self.transaction_state() {
+            TxnState::Open | TxnState::Failed => {}
+            TxnState::Idle => return Err(TxnError::NotOpen),
+            TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
+        }
+        let sent = self.client.batch_execute("ROLLBACK").await;
+        Ok(self.txn_result(sent).await?)
+    }
+
+    /// Settles before a transaction command, so the status byte is the last statement's. An
+    /// earlier statement's drain error is that statement's; only a lost session counts.
+    async fn settle_for_txn(&self) -> Result<(), TxnError> {
+        match self.settle_session().await {
+            Err(e) if e.closes_session() => Err(ExecuteError::SessionClosed.into()),
+            Ok(()) | Err(_) => Ok(()),
+        }
+    }
+
     /// Resolves once the connection task has ended: the socket closed or failed.
     pub(crate) async fn closed(&self) {
         let mut ended = self.ended.clone();
@@ -1905,6 +1975,25 @@ impl PgDriver {
     }
 }
 
+/// The transaction state the server last reported. A closed session is `Unknown`; a read-only
+/// one is `Idle`, since its only block is Dbento's own read-only wrapper.
+fn txn_state(client: &Client, read_only: bool) -> TxnState {
+    if client.is_closed() {
+        TxnState::Unknown
+    } else if read_only {
+        TxnState::Idle
+    } else {
+        TxnState::from_ready_status(client.transaction_status())
+    }
+}
+
+impl PgScript {
+    /// The session's transaction state after the script's last statement; see `txn_state`.
+    pub(crate) fn transaction_state(&self) -> TxnState {
+        txn_state(&self.client, self.read_only)
+    }
+}
+
 /// Bound parameters as the TEXT values Postgres receives. `bound` already sends bytes to
 /// Postgres as `\x` hex text, so a `Param::Bytes` never reaches this driver.
 fn bound_texts(params: &[Param]) -> Vec<&str> {
@@ -1947,11 +2036,13 @@ impl PgStream {
     /// The statement's error, after its wrapper has ended; a failed ending has already
     /// closed the session, so the next request reports that.
     async fn fail(&self, e: tokio_postgres::Error) -> ExecuteError {
+        let answered = e.as_db_error().is_some();
         let err = map_position(
             execute_error(e, &self.cancel, Some(&self.sql)),
             self.piece.as_ref(),
         );
         let _ = self.settle().await;
+        await_ready(&self.client, answered).await;
         err
     }
 }
@@ -2055,9 +2146,21 @@ async fn fail_script(
     sql: Option<&str>,
 ) -> ExecuteError {
     script.ended = true;
+    let answered = e.as_db_error().is_some();
     let err = execute_error(e, &script.cancel, sql);
     let _ = settle(&script.client, &script.owed, &script.close, &script.cancel).await;
+    await_ready(&script.client, answered).await;
     err
+}
+
+/// After the server answered a request with an error, waits until that request's
+/// ReadyForQuery has been read, so the caller holding the error sees the status it left. The
+/// server flushes an ErrorResponse on its own and tokio-postgres returns it at once; an empty
+/// query is answered only after it.
+async fn await_ready(client: &Client, answered: bool) {
+    if answered && !client.is_closed() {
+        let _ = tokio::time::timeout(DRAIN_CAP, client.batch_execute("")).await;
+    }
 }
 
 fn outcome(

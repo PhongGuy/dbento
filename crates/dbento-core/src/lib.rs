@@ -177,7 +177,9 @@ pub use crate::redis::browse::{
 };
 pub use crate::redis::catalog::{ArgDoc, CommandDoc};
 mod tsql;
+mod txn;
 pub use ranges::{result_ranges, statement_count, statement_ranges};
+pub use txn::{TxnError, TxnState};
 mod capacity;
 pub use capacity::CapacityUnits;
 mod params;

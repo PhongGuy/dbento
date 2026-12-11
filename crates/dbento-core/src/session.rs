@@ -49,6 +49,7 @@ use crate::sqlite::{SqliteCancel, SqliteDriver};
 use crate::ssh::{Dialer, HostKey, HostKeyProblem, SshEnv, SshLink, resolved, tunnel_target};
 #[cfg(feature = "surrealdb")]
 use crate::surreal::{cancel::SurrealCancel, driver::SurrealDriver};
+use crate::txn::{TxnError, TxnState};
 use crate::value::{ColumnInfo, ResultBatch};
 use crate::workspace::{AiConfig, ConnectionConfig, Engine, ProxyConfig, Workspace};
 use crate::{CaPem, Secret, SshLinks, SshPrompter, SshSecrets};
@@ -1003,6 +1004,7 @@ pub async fn connect(
     // Server can enforce it, so any other engine fails closed before dialling. An `ai.user`
     // brings its own password and the driver logs in as that user, except on SQL Server, where
     // the main login signs in and then impersonates `ai.user`.
+    let ai_session = opts.ai.is_some();
     let ai = opts.ai.zip(conn.ai());
     if ai.is_some()
         && !matches!(
@@ -1096,6 +1098,7 @@ pub async fn connect(
                 inner: SessionInner::Postgres(d),
                 read_only: level,
                 ssh: None,
+                ai_session: false,
             })
         }
         Engine::Mysql => {
@@ -1105,6 +1108,7 @@ pub async fn connect(
                 inner: SessionInner::Mysql(d),
                 read_only: level,
                 ssh: None,
+                ai_session: false,
             })
         }
         Engine::Sqlite => {
@@ -1114,6 +1118,7 @@ pub async fn connect(
                 inner: SessionInner::Sqlite(d),
                 read_only: level,
                 ssh: None,
+                ai_session: false,
             })
         }
         Engine::Mssql => {
@@ -1123,6 +1128,7 @@ pub async fn connect(
                 inner: SessionInner::Mssql(d),
                 read_only: level,
                 ssh: None,
+                ai_session: false,
             })
         }
         #[cfg(feature = "duckdb")]
@@ -1133,6 +1139,7 @@ pub async fn connect(
                 inner: SessionInner::Duckdb(d),
                 read_only: level,
                 ssh: None,
+                ai_session: false,
             })
         }
         #[cfg(not(feature = "duckdb"))]
@@ -1147,6 +1154,7 @@ pub async fn connect(
                 inner: SessionInner::Mongodb(d),
                 read_only: level,
                 ssh: None,
+                ai_session: false,
             })
         }
         #[cfg(not(feature = "mongodb"))]
@@ -1161,6 +1169,7 @@ pub async fn connect(
                 inner: SessionInner::Surreal(d),
                 read_only: level,
                 ssh: None,
+                ai_session: false,
             })
         }
         #[cfg(not(feature = "surrealdb"))]
@@ -1175,6 +1184,7 @@ pub async fn connect(
                 inner: SessionInner::Redis(d),
                 read_only: level,
                 ssh: None,
+                ai_session: false,
             })
         }
         #[cfg(not(feature = "redis"))]
@@ -1189,6 +1199,7 @@ pub async fn connect(
                 inner: SessionInner::Dynamodb(d),
                 read_only: level,
                 ssh: None,
+                ai_session: false,
             })
         }
         #[cfg(not(feature = "dynamodb"))]
@@ -1203,6 +1214,7 @@ pub async fn connect(
                 inner: SessionInner::S3(d),
                 read_only: level,
                 ssh: None,
+                ai_session: false,
             })
         }
         #[cfg(not(feature = "s3"))]
@@ -1217,6 +1229,7 @@ pub async fn connect(
                 inner: SessionInner::Libsql(d),
                 read_only: level,
                 ssh: None,
+                ai_session: false,
             })
         }
         #[cfg(not(feature = "libsql"))]
@@ -1225,6 +1238,7 @@ pub async fn connect(
         }),
     }?;
     session.ssh = ssh;
+    session.ai_session = ai_session;
     // The check runs on the finished session, link attached; a refused session is closed.
     if let Some((_, config)) = ai
         && let Err(error) = session.ai_check(config).await
@@ -1279,6 +1293,8 @@ pub struct Session {
     /// The SSH link the driver's connection runs through; declared after `inner` so the
     /// driver closes before the link, and dropping the session ends SSH.
     ssh: Option<Arc<SshLink>>,
+    /// The session was opened for the AI, which may never open a transaction of its own.
+    ai_session: bool,
 }
 
 /// The verdict for an engine without a hidden-column check: it fails closed.
@@ -2294,6 +2310,63 @@ impl Session {
         }
     }
 
+    /// Whether the session is inside a transaction block, as the engine last reported it.
+    /// Exact once the session owes nothing: a truncated read's own report arrives when the
+    /// session settles. `Unknown` on an engine without manual transactions.
+    pub fn transaction_state(&mut self) -> TxnState {
+        self.txn_driver()
+            .map_or(TxnState::Unknown, |d| d.transaction_state())
+    }
+
+    /// Opens a transaction block. Refused on an engine without manual transactions, then on a
+    /// read-only or AI session, then when a block is already open.
+    pub async fn begin(&mut self) -> Result<(), TxnError> {
+        let read_only = self.read_only.is_some() || self.ai_session;
+        let driver = self.txn_driver().ok_or(TxnError::Unsupported)?;
+        if read_only {
+            return Err(TxnError::ReadOnly);
+        }
+        driver.begin().await
+    }
+
+    /// Commits the open transaction block; a failed block is refused without sending anything.
+    pub async fn commit(&mut self) -> Result<(), TxnError> {
+        self.txn_driver()
+            .ok_or(TxnError::Unsupported)?
+            .commit()
+            .await
+    }
+
+    /// Rolls the open transaction block back, failed or not.
+    pub async fn rollback(&mut self) -> Result<(), TxnError> {
+        self.txn_driver()
+            .ok_or(TxnError::Unsupported)?
+            .rollback()
+            .await
+    }
+
+    /// The driver behind manual transaction control; `None` for an engine without it.
+    fn txn_driver(&mut self) -> Option<&mut PgDriver> {
+        match &mut self.inner {
+            SessionInner::Postgres(d) => Some(d),
+            SessionInner::Sqlite(_) | SessionInner::Mysql(_) | SessionInner::Mssql(_) => None,
+            #[cfg(feature = "duckdb")]
+            SessionInner::Duckdb(_) => None,
+            #[cfg(feature = "surrealdb")]
+            SessionInner::Surreal(_) => None,
+            #[cfg(feature = "mongodb")]
+            SessionInner::Mongodb(_) => None,
+            #[cfg(feature = "redis")]
+            SessionInner::Redis(_) => None,
+            #[cfg(feature = "dynamodb")]
+            SessionInner::Dynamodb(_) => None,
+            #[cfg(feature = "s3")]
+            SessionInner::S3(_) => None,
+            #[cfg(feature = "libsql")]
+            SessionInner::Libsql(_) => None,
+        }
+    }
+
     /// Closes the connection and waits for the engine to let go of it. A truncated write's
     /// unread rows are drained first, so its commit is kept; an error from that drain, or one
     /// an earlier drain left unreported, is returned. Past the drain cap Postgres stops the
@@ -2331,6 +2404,31 @@ pub struct Script<'s> {
 }
 
 impl Script<'_> {
+    /// The session's transaction state after the statements run so far; see
+    /// [`Session::transaction_state`].
+    pub fn transaction_state(&self) -> TxnState {
+        match &self.inner {
+            ScriptInner::Postgres(s) => s.transaction_state(),
+            ScriptInner::Sqlite(_) | ScriptInner::Mysql(_) | ScriptInner::Mssql(_) => {
+                TxnState::Unknown
+            }
+            #[cfg(feature = "duckdb")]
+            ScriptInner::Duckdb(_) => TxnState::Unknown,
+            #[cfg(feature = "surrealdb")]
+            ScriptInner::Surreal(_) => TxnState::Unknown,
+            #[cfg(feature = "mongodb")]
+            ScriptInner::Mongodb(_) => TxnState::Unknown,
+            #[cfg(feature = "redis")]
+            ScriptInner::Redis(_) => TxnState::Unknown,
+            #[cfg(feature = "dynamodb")]
+            ScriptInner::Dynamodb(_) => TxnState::Unknown,
+            #[cfg(feature = "s3")]
+            ScriptInner::S3(_) => TxnState::Unknown,
+            #[cfg(feature = "libsql")]
+            ScriptInner::Libsql(_) => TxnState::Unknown,
+        }
+    }
+
     /// Prepares the next statement; `None` once the script is done. A statement that fails
     /// to prepare ends the script.
     pub async fn next(&mut self) -> Option<Result<Pending<'_>, ExecuteError>> {
