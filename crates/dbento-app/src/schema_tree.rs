@@ -2621,6 +2621,11 @@ pub fn catalog_entries(kind: &RowKind, engine: Engine, cx: &App) -> Vec<MenuEntr
             (sql && *kind == RelationKind::Table)
                 .then(|| entry("tree-menu-generate-insert", "Generate INSERT")),
         )
+        // An import is one transaction of typed inserts, so only engines that edit rows offer it.
+        .chain(
+            (*kind == RelationKind::Table && engine.capabilities().edit_rows)
+                .then(|| entry("tree-menu-import", "Import data...")),
+        )
         // Offered only where the engine can answer for this kind of relation.
         .chain(
             match kind {

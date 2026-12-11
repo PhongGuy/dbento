@@ -227,5 +227,7 @@ pub use rowedit::{
 
 pub mod import;
 
+pub mod data_import;
+
 /// The crate version, as reported by `dbento --version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

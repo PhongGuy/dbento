@@ -171,6 +171,13 @@ pub enum SidebarEvent {
         /// The object's raw key.
         key: String,
     },
+    /// Pick a file and import its rows into table `rel` of the named connection.
+    ImportData {
+        /// The connection's name, declared or derived.
+        connection: String,
+        /// The table to fill.
+        rel: RelationRef,
+    },
     /// Ask where to save S3 object `key`, then download it.
     DownloadObject {
         /// The connection's name.
@@ -3086,6 +3093,27 @@ fn catalog_menu(
                 })),
                 None => continue,
             },
+            // Greyed out where the explorer shows the connection as read-only.
+            "tree-menu-import" => {
+                let Some(rel) = rel.clone() else { continue };
+                let locked = weak
+                    .upgrade()
+                    .is_some_and(|s| s.read(cx).shows_lock(config));
+                ui::menu_item_if(
+                    entry.id,
+                    menu_icon(entry.id),
+                    entry.label,
+                    None,
+                    !locked,
+                    cx,
+                )
+                .on_click(on_sidebar(weak, move |_, cx| {
+                    cx.emit(SidebarEvent::ImportData {
+                        connection: conn.clone(),
+                        rel: rel.clone(),
+                    })
+                }))
+            }
             "tree-menu-count" => match rel.clone() {
                 Some(rel) => {
                     item.on_click(on_sidebar(weak, move |s, cx| s.count_rows(&conn, &rel, cx)))

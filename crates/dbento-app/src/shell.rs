@@ -10,15 +10,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use dbento_core::data_import::{self, ImportError};
 use dbento_core::{
     AiFollow, ApprovalError, ApprovalRequest, ApprovalStore, Browse, Color, ConnectionSpec,
-    Decision, Edit, EditError, EditPlan, Engine, EnvUse, FileKind, FileOpenError, FolderPath,
-    GrantState, HiddenColumn, HostKey, LogoutError, ObjectKey, ObjectRef, OpenError, ProxyFollow,
-    QueryLanguage, RelationKind, RelationRef, RenameMatch, SavedQuery, Secret, SecretError,
-    SecretKey, ServerUrl, SessionOptions, Sort, SyncState, WatchEvent, Workspace, WorkspaceItem,
-    WorkspaceWatcher, WriteError, ai_follow, ai_guidance, apply_ai_follow, apply_proxy_follow,
-    bind_ca, bind_key_from_disk, connect, display_key, file_session_dir, file_workspace,
-    migrate_legacy_passwords, move_secret, plan_edit, probe_writable, proxy_follow,
+    Decision, Edit, EditError, EditPlan, EditTarget, Engine, EnvUse, FileKind, FileOpenError,
+    FolderPath, GrantState, HiddenColumn, HostKey, LogoutError, ObjectKey, ObjectRef, OpenError,
+    ProxyFollow, QueryLanguage, RelationKind, RelationRef, RenameMatch, SavedQuery, Secret,
+    SecretError, SecretKey, ServerUrl, SessionOptions, Sort, SyncState, WatchEvent, Workspace,
+    WorkspaceItem, WorkspaceWatcher, WriteError, ai_follow, ai_guidance, apply_ai_follow,
+    apply_proxy_follow, bind_ca, bind_key_from_disk, connect, display_key, file_session_dir,
+    file_workspace, migrate_legacy_passwords, move_secret, plan_edit, probe_writable, proxy_follow,
     proxy_secret_for, read_ca, read_text_file, resolve_key_passphrase, resolve_secret,
     secret_env_var, secret_renames, seen_text, seen_workspace, sniff, suggested_file_name,
     team_logout, tls_key_is_encrypted, trust_host_key, write_text_atomic,
@@ -69,6 +70,8 @@ use crate::drafts::{DraftSlot, Drafts};
 use crate::history::HistoryLog;
 use crate::history_panel::{HistoryPanel, HistoryPanelEvent};
 use crate::host_keys::{HostKeyAnswer, HostKeyPrompt, host_key_ask, serve_prompts};
+use crate::import_data::ImportForm;
+use crate::import_view::ImportDialog;
 use crate::inspector::{Inspector, InspectorEvent};
 use crate::keymap::{
     CheckForUpdates, CloseTab, CloseWorkspace, GoToLastTab, GoToTab1, GoToTab2, GoToTab3, GoToTab4,
@@ -96,7 +99,7 @@ use crate::rename_secret::{
 };
 use crate::restore::plan_restore;
 use crate::results_pane::ResultView;
-use crate::runner::{Event, RunnerSpec};
+use crate::runner::{self, Event, RunnerSpec};
 use crate::schema_tree::{NodeKey, select_text};
 use crate::settings_dialog::{SettingsView, SettingsViewEvent};
 use crate::settings_store::{self, SettingsEvent, SettingsStore};
@@ -615,6 +618,8 @@ pub struct Shell {
     // Stands in for the platform downloads folder when set, so a test reads no user folder.
     download_folder: Option<PathBuf>,
     _downloads_notify: Subscription,
+    // The open import dialog, held weakly: the dialog owns its view, so closing it drops the form.
+    import_dialog: Option<WeakEntity<ImportDialog>>,
     // The open workspace's team sync, when the folder is bound and team mode is installed,
     // and the observation that redraws the window when its status changes.
     team: Option<(Entity<TeamSession>, [Subscription; 2])>,
@@ -822,6 +827,7 @@ impl Shell {
             last_download_dir: None,
             download_folder: None,
             _downloads_notify: downloads_notify,
+            import_dialog: None,
             services,
             history_log,
             history_panel: None,
@@ -2337,6 +2343,76 @@ impl Shell {
         .detach();
     }
 
+    /// Asks for a file to import into table `rel` of `connection`, then describes the table on
+    /// a session of its own and opens the import dialog; a cancelled pick does nothing and a
+    /// failed describe shows its text as a warning.
+    pub fn import_data(
+        &mut self,
+        connection: &str,
+        rel: RelationRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ws) = self.workspace.clone() else {
+            return;
+        };
+        if self.closing || ws.connection(connection).is_none() {
+            return;
+        }
+        let spec = RunnerSpec {
+            workspace: ws,
+            connection: connection.to_owned(),
+            store: Arc::clone(&self.services.store),
+            env: Arc::clone(&self.services.env),
+            ssh: self.services.ssh.clone(),
+            untrusted_file: self.file.is_some(),
+        };
+        let reply = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import data".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let path = match reply.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                Ok(Ok(None) | Err(_)) | Err(_) => None,
+            };
+            let Some(path) = path else {
+                return;
+            };
+            let Ok(work) = this.update(cx, |_, cx| {
+                crate::tokio_bridge::spawn(cx, describe_import(spec.clone(), rel))
+            }) else {
+                return;
+            };
+            let described = work
+                .await
+                .unwrap_or_else(|e| Err(format!("Describing the table failed: {e}")));
+            let _ = this.update_in(cx, |shell, window, cx| match described {
+                Ok(target) => {
+                    let form = ImportForm::new(path, target);
+                    shell.import_dialog = Some(ImportDialog::open(form, spec, window, cx));
+                    cx.notify();
+                }
+                Err(text) => {
+                    let notice = ui::Notice {
+                        text,
+                        kind: ui::NoticeKind::Warning,
+                    };
+                    ui::notice(window, cx, notice);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The open import dialog's form; None once that dialog has closed.
+    pub fn import_form<'a>(&self, cx: &'a App) -> Option<&'a ImportForm> {
+        let dialog = self.import_dialog.as_ref()?.upgrade()?;
+        Some(dialog.read(cx).form())
+    }
+
     /// Sets the folder the first save dialog opens in, in place of the platform's downloads
     /// folder.
     pub fn set_download_folder(&mut self, dir: PathBuf) {
@@ -3788,6 +3864,9 @@ impl Shell {
                 } => this.open_object(*connection, bucket.clone(), key.clone(), window, cx),
                 SidebarEvent::DownloadObject { connection, key } => {
                     this.download_object(connection, key.clone(), window, cx)
+                }
+                SidebarEvent::ImportData { connection, rel } => {
+                    this.import_data(connection, rel.clone(), window, cx)
                 }
                 SidebarEvent::Definition {
                     connection,
@@ -8817,6 +8896,34 @@ fn folder_named(
         return Err(format!("A folder `{}` already exists.", path.as_str()).into());
     }
     Ok(path)
+}
+
+// Describes table `rel` on a read-only catalog session of the spec's connection, with its
+// timeout, secrets and SSH settings; an unknown host key asks once and retries. A failure is
+// the text to show.
+async fn describe_import(spec: RunnerSpec, rel: RelationRef) -> Result<EditTarget, String> {
+    let found = runner::resolve(&spec).await?;
+    let options = runner::shared_options(
+        &spec,
+        crate::catalog::catalog_options(found.conn.statement_timeout()),
+        found.ca,
+        found.key_passphrase,
+        found.proxy_secret,
+        found.ssh_secrets,
+    );
+    let attempt = || {
+        data_import::describe(
+            &spec.workspace,
+            &found.conn,
+            found.secret.clone(),
+            options.clone(),
+            &rel,
+        )
+    };
+    let unknown = |e: &ImportError| crate::import_view::unknown_key(&spec.connection, e);
+    crate::host_keys::with_trust(&spec.ssh.gate, unknown, attempt)
+        .await
+        .map_err(|g| crate::import_view::failure_text(&spec, g))
 }
 
 // Why a dbento.toml could not be used, for the banner: a parse error's own message, which
