@@ -12,7 +12,7 @@ use super::csv::{CsvRecords, Field, field_value};
 use super::insert::{BATCH_BYTES, Insert, column_named, insert_rows, row_error, rows_per_batch};
 use super::{ColumnMapping, CsvOptions, FileFormat, MapError, ReadError};
 use crate::introspect::IntrospectError;
-use crate::rowedit::{Applied, NotEditable, begin_statement, pin_session};
+use crate::rowedit::{Applied, NotEditable, Param, begin_statement, pin_session};
 use crate::session::{CancelHandle, ConnectError, ExecuteError, Session, SessionOptions, connect};
 use crate::workspace::{ConnectionConfig, Engine, Workspace};
 use crate::{EditTarget, RelationRef, Secret};
@@ -446,8 +446,10 @@ fn mapped(fields: Vec<Field>, indexes: &[usize], null: &super::NullMarker) -> Ve
     row
 }
 
-/// A refusal of a batch's values, as opposed to a failure of the session.
+/// A refusal of a batch's values, as opposed to a failure of the session. `code` is the
+/// database's error code, empty when the statement itself succeeded.
 struct Refusal {
+    code: String,
     message: String,
 }
 
@@ -524,12 +526,60 @@ async fn replay(
         if progress.cancelled() {
             return Some(ImportError::Cancelled { sent });
         }
-        if let Some(Refusal { message }) = step {
+        if let Some(Refusal { code, message }) = step {
+            let column = match column_named(&message, target.relation().name(), columns) {
+                Some(column) => Some(column),
+                None => locate(session, target, columns, row, &code).await,
+            };
+            if progress.cancelled() {
+                return Some(ImportError::Cancelled { sent });
+            }
             return Some(ImportError::Value {
                 record,
-                column: column_named(&message, target.relation().name(), columns),
+                column,
                 message,
             });
+        }
+    }
+    None
+}
+
+/// The column of a row Postgres refused with a data exception (SQLSTATE class 22) whose
+/// message names none: each non-NULL cell is cast alone, as its INSERT placeholder casts it,
+/// under a savepoint, and the first cast that fails names the column.
+async fn locate(
+    session: &mut Session,
+    target: &EditTarget,
+    columns: &[String],
+    row: &[Option<String>],
+    code: &str,
+) -> Option<String> {
+    if session.engine() != Engine::Postgres || !code.starts_with("22") {
+        return None;
+    }
+    for (name, cell) in columns.iter().zip(row) {
+        let (Some(text), Some(column)) = (cell, target.column(name)) else {
+            continue;
+        };
+        session
+            .run_bound("SAVEPOINT dbento_probe", &[])
+            .await
+            .ok()?;
+        // The outer cast keeps the answer a text column whatever the type, as Postgres
+        // `query_bound` reads every column as text.
+        let probe = format!("SELECT ($1::text::{})::text", column.cast_type());
+        let refused = session
+            .query_bound(&probe, &[Param::Text(text.clone())])
+            .await
+            .is_err();
+        let undo = if refused {
+            "ROLLBACK TO SAVEPOINT dbento_probe"
+        } else {
+            "RELEASE SAVEPOINT dbento_probe"
+        };
+        session.run_bound(undo, &[]).await.ok()?;
+        if refused {
+            return Some(name.clone());
         }
     }
     None
@@ -551,7 +601,7 @@ async fn attempt(
             sqlstate,
             message,
             ..
-        }) if row_error(engine, &code, sqlstate.as_deref()) => Ok(Some(Refusal { message })),
+        }) if row_error(engine, &code, sqlstate.as_deref()) => Ok(Some(Refusal { code, message })),
         Err(e) => Err(fail(e, progress, sent)),
         Ok(inserted) => {
             let warnings = session
@@ -565,10 +615,12 @@ async fn attempt(
                 .collect();
             if !failures.is_empty() {
                 return Ok(Some(Refusal {
+                    code: String::new(),
                     message: failures.join("; "),
                 }));
             }
             Ok((inserted != expected).then(|| Refusal {
+                code: String::new(),
                 message: format!("{inserted} rows were inserted, expected {expected}"),
             }))
         }

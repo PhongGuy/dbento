@@ -174,6 +174,21 @@ impl PgFixture {
             .await
             .unwrap()
     }
+    pub async fn import(
+        &self,
+        req: ImportRequest,
+        progress: &ImportProgress,
+    ) -> Result<Applied, ImportError> {
+        import_file(
+            &self.ws,
+            self.conn(),
+            Some(self.secret()),
+            SessionOptions::default(),
+            req,
+            progress,
+        )
+        .await
+    }
     pub async fn target(&self, schema: &str, name: &str) -> EditTarget {
         let mut s = self.session(SessionOptions::default()).await;
         let t = s
