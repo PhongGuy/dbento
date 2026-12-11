@@ -26,6 +26,7 @@ fn run(run_id: u64, sql: &str) -> Command {
             ..AppLimits::default()
         },
         confirm_writes: false,
+        params: dbento_core::ParamValues::default(),
     }
 }
 fn here() -> tokio::runtime::Handle {

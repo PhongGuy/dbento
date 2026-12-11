@@ -1,0 +1,101 @@
+//! The query parameter values a tab or file was last run with, kept for this process only.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use dbento_core::ParamValues;
+use gpui_kit::Global;
+
+/// What a set of values is remembered under: a saved file's path, or an unsaved tab's id.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum MemoryKey {
+    /// The file a tab is bound to.
+    File(PathBuf),
+    /// An unbound tab, by its entity id.
+    Tab(u64),
+}
+
+/// The values last run under each key. Nothing here is ever written to disk.
+#[derive(Default)]
+pub struct ParamMemory {
+    values: HashMap<MemoryKey, ParamValues>,
+}
+
+impl Global for ParamMemory {}
+
+impl ParamMemory {
+    /// The values remembered under `key`; empty when it has none.
+    pub fn recall(&self, key: &MemoryKey) -> ParamValues {
+        self.values.get(key).cloned().unwrap_or_default()
+    }
+
+    /// Merges `values` over what `key` already holds, so a name not run this time keeps its value.
+    pub fn remember(&mut self, key: MemoryKey, values: &ParamValues) {
+        let entry = self.values.entry(key).or_default();
+        for (name, value) in values.iter() {
+            entry.set(name.clone(), value.clone());
+        }
+    }
+
+    /// `to` takes over `from`'s values, as when a tab is saved to a file. Re-saving onto the
+    /// same key keeps them rather than dropping them.
+    pub fn moved(&mut self, from: &MemoryKey, to: MemoryKey) {
+        if *from == to {
+            return;
+        }
+        if let Some(values) = self.values.remove(from) {
+            self.values.insert(to, values);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dbento_core::{ParamName, ParamValue};
+    fn one(name: &str, v: &str) -> ParamValues {
+        let mut p = ParamValues::default();
+        p.set(ParamName::Named(name.into()), ParamValue::Text(v.into()));
+        p
+    }
+    #[test]
+    fn values_come_back_per_key_and_merge() {
+        let mut m = ParamMemory::default();
+        assert!(m.recall(&MemoryKey::Tab(1)).is_empty());
+        m.remember(MemoryKey::Tab(1), &one(":a", "1"));
+        m.remember(MemoryKey::Tab(1), &one(":b", "2"));
+        m.remember(MemoryKey::Tab(2), &one(":a", "9"));
+        let t1 = m.recall(&MemoryKey::Tab(1));
+        assert_eq!(
+            t1.get(&ParamName::Named(":a".into())),
+            Some(&ParamValue::Text("1".into()))
+        );
+        assert_eq!(
+            t1.get(&ParamName::Named(":b".into())),
+            Some(&ParamValue::Text("2".into()))
+        );
+        assert_eq!(m.recall(&MemoryKey::Tab(2)), one(":a", "9"));
+    }
+    #[test]
+    fn a_move_carries_the_values_to_the_new_key() {
+        let mut m = ParamMemory::default();
+        let file = MemoryKey::File("queries/lite/q.sql".into());
+        m.remember(file.clone(), &one(":a", "old"));
+        m.remember(MemoryKey::Tab(1), &one(":a", "1"));
+        m.moved(&MemoryKey::Tab(1), file.clone());
+        assert!(m.recall(&MemoryKey::Tab(1)).is_empty());
+        assert_eq!(m.recall(&file), one(":a", "1"));
+    }
+    #[test]
+    fn a_move_onto_the_same_key_keeps_the_values() {
+        let mut m = ParamMemory::default();
+        let file = MemoryKey::File("queries/lite/q.sql".into());
+        m.remember(file.clone(), &one(":a", "1"));
+        m.moved(&file, file.clone());
+        assert_eq!(
+            m.recall(&file),
+            one(":a", "1"),
+            "re-saving a bound file keeps its values"
+        );
+    }
+}

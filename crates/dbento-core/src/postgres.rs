@@ -33,20 +33,20 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tokio_postgres::config::{Host, SslMode};
 use tokio_postgres::error::ErrorPosition;
 use tokio_postgres::tls::MakeTlsConnect;
-use tokio_postgres::types::{FromSql, Kind, ToSql, Type};
+use tokio_postgres::types::{Format, FromSql, IsNull, Kind, ToSql, Type, to_sql_checked};
 use tokio_postgres::{
     CancelToken, Client, Column, Config, NoTls, Row, SimpleQueryMessage, SimpleQueryRow,
     SimpleQueryStream, Statement,
 };
 use tokio_postgres_rustls::MakeRustlsConnect;
 
-use crate::Secret;
 use crate::ca::CaPem;
 use crate::classify::{PgReach, pg_classification, pg_reach};
 use crate::introspect::{
     ColumnMeta, IntrospectError, RELATION_CAP, Relation, RelationKind, RelationList, RelationRef,
     SchemaInfo, capped,
 };
+use crate::params::pg::PgPiece;
 use crate::proxy_route::ProxyRoute;
 use crate::rowedit::Param;
 use crate::secrets::{is_encrypted_pem, key_passphrase_env_var};
@@ -59,6 +59,7 @@ use crate::ssh::stream::{DbStream, DialError, dial};
 use crate::ssh::{Dialer, SshLink, tunnel_target};
 use crate::value::{BatchBuilder, CellRef, ColumnInfo, ColumnSource};
 use crate::workspace::{ConnectionConfig, TlsMode};
+use crate::{Engine, ParamValue, ParamValues, Secret};
 
 /// Startup options: UTF-8 text in the forms the grid expects, then the connection's settings,
 /// then the statement timeout. Values escape whitespace and `\` so one setting is one option.
@@ -899,7 +900,13 @@ pub(crate) struct PgScript {
     client: Arc<Client>,
     sql: String,
     pieces: std::vec::IntoIter<Range<usize>>,
+    /// The values a script started by `start_script_with` binds; `None` runs every piece as
+    /// written. Boxed, like `current_bound`, so every engine's `Script` stays small.
+    values: Option<Box<ParamValues>>,
+    /// The text as sent and its prepared statement.
     current: Option<(String, Statement)>,
+    /// The prepared statement's placeholders and values, when it runs with values.
+    current_bound: Option<Box<Bound>>,
     /// The prepared statement cannot write: it runs inside the read-only wrapper, or the
     /// catalog shows that nothing volatile is reachable from it.
     current_abortable: bool,
@@ -937,6 +944,10 @@ pub(crate) struct PgStream {
     abortable: bool,
     /// The statement's text as sent, which an error's position counts into.
     sql: String,
+    /// Held until the stream ends, so the server's prepared statement outlives its portal.
+    _statement: Statement,
+    /// A bound statement's piece, which maps an error's position onto the user's text.
+    piece: Option<PgPiece>,
 }
 
 impl Drop for PgStream {
@@ -1085,7 +1096,9 @@ impl Driver for PgDriver {
             client: Arc::clone(&self.client),
             sql: sql.to_owned(),
             pieces: pieces.into_iter(),
+            values: None,
             current: None,
+            current_bound: None,
             current_abortable: false,
             current_sets: false,
             settings_changed: Arc::clone(&self.settings_changed),
@@ -1100,6 +1113,7 @@ impl Driver for PgDriver {
 
     async fn prepare_next(script: &mut PgScript) -> Option<Result<Prepared, ExecuteError>> {
         script.current = None;
+        script.current_bound = None;
         script.current_sets = false;
         // Unread rows that cannot write are drained only for a next statement: at the end of
         // the script they stay owed for `close` to abort or a later script to settle, unless a
@@ -1139,7 +1153,26 @@ impl Driver for PgDriver {
         }
         let range = script.pieces.next()?;
         let sql = script.sql[range].trim().to_owned();
-        let class = pg_classification(&sql);
+        // A piece with placeholders runs its sent text (`:name` swapped to `$k`); any other
+        // piece runs as written.
+        let bound = match script.values.as_ref() {
+            Some(values) => match crate::params::pg::piece(&sql) {
+                Ok(Some(piece)) => match param_texts(&piece, values) {
+                    Ok(texts) => Some(Box::new(Bound { piece, texts })),
+                    Err(e) => {
+                        script.ended = true;
+                        return Some(Err(e));
+                    }
+                },
+                // `check_params` already refused a Gap; no placeholders runs as written.
+                Ok(None) | Err(_) => None,
+            },
+            None => None,
+        };
+        let sent = bound
+            .as_ref()
+            .map_or_else(|| sql.clone(), |b| b.piece.sent().to_owned());
+        let class = pg_classification(&sent);
         // A parser refusal outranks transaction control; either one ends the script.
         let refusal = match class.refusal {
             Some(reason) => Some(ExecuteError::Unsupported {
@@ -1167,7 +1200,7 @@ impl Driver for PgDriver {
         // A read in a read-write session can still write through a volatile function, so its
         // reach is checked against the catalog alongside the prepare, pipelined.
         let reach =
-            (!script.read_only && classification.writes == Writes::No).then(|| pg_reach(&sql));
+            (!script.read_only && classification.writes == Writes::No).then(|| pg_reach(&sent));
         // The wrapper travels alone, before the user's text: its SELECT takes the snapshot,
         // so the statement cannot make the transaction read-write. It is owed from before
         // it is sent, so any failure after this point ends it.
@@ -1190,23 +1223,27 @@ impl Driver for PgDriver {
         let (prepared, abortable) = match reach {
             Some(reach) => {
                 futures_util::future::join(
-                    script.client.prepare(&sql),
+                    script.client.prepare(&sent),
                     cannot_write(&script.client, &script.read_check, reach),
                 )
                 .await
             }
-            None => (script.client.prepare(&sql).await, false),
+            None => (script.client.prepare(&sent).await, false),
         };
         script.current_abortable |= abortable;
         match prepared {
             Ok(statement) => {
-                script.current = Some((sql.clone(), statement));
+                script.current = Some((sent, statement));
+                script.current_bound = bound;
                 Some(Ok(Prepared {
                     sql,
                     classification,
                 }))
             }
-            Err(e) => Some(Err(fail_script(script, e, Some(&sql)).await)),
+            Err(e) => Some(Err(map_position(
+                fail_script(script, e, Some(&sent)).await,
+                bound.as_ref().map(|b| &b.piece),
+            ))),
         }
     }
 
@@ -1219,6 +1256,7 @@ impl Driver for PgDriver {
         limits: Limits,
     ) -> Result<(Vec<ColumnInfo>, PgStream), ExecuteError> {
         let (sql, statement) = script.current.take().ok_or(ExecuteError::SessionClosed)?;
+        let bound = script.current_bound.take();
         // Earlier cancel requests land before this statement is sent. One still flagged here
         // came after `prepare_next`'s settle, so it was aimed at this statement: it never runs.
         script.cancel.spend().await;
@@ -1230,10 +1268,35 @@ impl Driver for PgDriver {
         if script.current_sets {
             script.settings_changed.store(true, Ordering::SeqCst);
         }
-        let mut rows = match script.client.simple_query_raw(&sql).await {
+        // A bound statement runs over the extended protocol with text values and text results;
+        // its rows arrive as the same stream a simple query yields, so the drain is unchanged.
+        let sent = match bound.as_deref() {
+            // Checked here so a mismatch is a clear error, never tokio-postgres's count refusal
+            // read as a lost session.
+            Some(b) if b.texts.len() != statement.params().len() => {
+                let _ = settle(&script.client, &script.owed, &script.close, &script.cancel).await;
+                return Err(ExecuteError::Unsupported {
+                    reason: format!(
+                        "the statement takes {} parameters but {} were bound",
+                        statement.params().len(),
+                        b.texts.len()
+                    ),
+                });
+            }
+            Some(b) => {
+                script
+                    .client
+                    .query_text(&statement, b.texts.iter().map(|t| TextParam(t.as_deref())))
+                    .await
+            }
+            None => script.client.simple_query_raw(&sql).await,
+        };
+        let piece = bound.map(|b| b.piece);
+        let mut rows = match sent {
             Ok(rows) => Box::pin(rows),
             Err(e) => {
-                let err = execute_error(e, &script.cancel, Some(&sql));
+                let err =
+                    map_position(execute_error(e, &script.cancel, Some(&sql)), piece.as_ref());
                 let _ = settle(&script.client, &script.owed, &script.close, &script.cancel).await;
                 return Err(err);
             }
@@ -1252,6 +1315,8 @@ impl Driver for PgDriver {
             close_on_truncate: limits.on_truncate == OnTruncate::Close,
             abortable: script.current_abortable,
             sql,
+            _statement: statement.clone(),
+            piece,
         };
         // The first message tells a row statement from one without rows, and carries a
         // failure that comes before any row.
@@ -1539,6 +1604,13 @@ WHERE n.nspname = $1::text AND c.relname = $2::text AND a.attnum > 0 AND NOT a.a
 ORDER BY a.attnum";
 
 impl PgDriver {
+    /// A script whose pieces with placeholders run with `values`.
+    pub(crate) fn start_script_with(&mut self, sql: &str, values: ParamValues) -> PgScript {
+        let mut script = self.start_script(sql);
+        script.values = Some(Box::new(values));
+        script
+    }
+
     /// Settles what earlier statements owe, leaving a write's drain error unreported for
     /// `Session::settle` or `close`.
     async fn settle_session(&self) -> Result<(), ExecuteError> {
@@ -1875,7 +1947,10 @@ impl PgStream {
     /// The statement's error, after its wrapper has ended; a failed ending has already
     /// closed the session, so the next request reports that.
     async fn fail(&self, e: tokio_postgres::Error) -> ExecuteError {
-        let err = execute_error(e, &self.cancel, Some(&self.sql));
+        let err = map_position(
+            execute_error(e, &self.cancel, Some(&self.sql)),
+            self.piece.as_ref(),
+        );
         let _ = self.settle().await;
         err
     }
@@ -1894,6 +1969,82 @@ fn first_cell(messages: &[SimpleQueryMessage]) -> Result<String, ExecuteError> {
             reason: "the EXPLAIN returned no plan".to_owned(),
         }),
     }
+}
+
+/// A prepared piece that runs with values: the detector's piece and its values in `$1..` order.
+struct Bound {
+    piece: PgPiece,
+    /// `None` is NULL, bound only by explicit choice.
+    texts: Vec<Option<String>>,
+}
+
+/// One value sent in text format, so the server parses it as the type its prepare inferred.
+/// Its `Debug` never shows the value, since tokio-postgres may log parameters.
+struct TextParam<'a>(Option<&'a str>);
+
+impl fmt::Debug for TextParam<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TextParam(..)")
+    }
+}
+
+impl ToSql for TextParam<'_> {
+    fn to_sql(
+        &self,
+        _: &Type,
+        out: &mut bytes::BytesMut,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        match self.0 {
+            Some(t) => {
+                out.extend_from_slice(t.as_bytes());
+                Ok(IsNull::No)
+            }
+            None => Ok(IsNull::Yes),
+        }
+    }
+
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+
+    fn encode_format(&self, _: &Type) -> Format {
+        Format::Text
+    }
+
+    to_sql_checked!();
+}
+
+/// The values for `piece` in `$1..` order; any placeholder without a value fails the
+/// statement rather than binding NULL.
+fn param_texts(piece: &PgPiece, values: &ParamValues) -> Result<Vec<Option<String>>, ExecuteError> {
+    let mut texts = Vec::with_capacity(piece.order().len());
+    let mut missing = Vec::new();
+    for name in piece.order() {
+        match values.get(name) {
+            Some(ParamValue::Text(t)) => texts.push(Some(t.clone())),
+            Some(ParamValue::Null) => texts.push(None),
+            None => missing.push(crate::params::label(Engine::Postgres, name)),
+        }
+    }
+    if missing.is_empty() {
+        Ok(texts)
+    } else {
+        Err(ExecuteError::UnboundParameters { names: missing })
+    }
+}
+
+/// Moves a server position, already a byte offset into the sent text, onto the user's text.
+fn map_position(mut err: ExecuteError, piece: Option<&PgPiece>) -> ExecuteError {
+    if let (
+        Some(piece),
+        ExecuteError::Database {
+            position: Some(p), ..
+        },
+    ) = (piece, &mut err)
+    {
+        *p = piece.user_offset(*p);
+    }
+    err
 }
 
 /// Ends the script on a failed wrapper or prepare: the wrapper ends, and the statement's

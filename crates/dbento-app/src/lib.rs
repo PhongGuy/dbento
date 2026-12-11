@@ -49,6 +49,8 @@ pub mod object_view;
 pub mod objects;
 pub mod os_open;
 pub mod palette;
+pub mod param_memory;
+pub mod params_dialog;
 mod parks;
 pub mod password_follow;
 pub mod persist;

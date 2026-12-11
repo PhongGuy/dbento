@@ -11,8 +11,9 @@ use dbento_core::{
     Applied, ApplyError, Browse, CancelHandle, CellRef, Change, ChangeOutcome, ColumnInfo,
     ConnectError, EditBatch, EditTarget, EditValue, Engine, ExecuteError, ExplainMode,
     ExplainOutput, ExplainRequest, ForeignKey, HistoryEntry, HistoryOutcome, KeyKind, Keyset,
-    Outcome, ReadOnlyEnforcement, RelationRef, RereadError, ResultBatch, RowKey, Sort, Unguarded,
-    Workspace, WriteQuestion, browse_sql, render_sql, result_ranges, statement_count,
+    Outcome, ParamValues, Placeholder, ReadOnlyEnforcement, RelationRef, RereadError, ResultBatch,
+    RowKey, Sort, Unguarded, Workspace, WriteQuestion, browse_sql, render_sql, result_ranges,
+    statement_count,
 };
 use gpui_kit::{Context, Entity, EventEmitter, Pixels, Task};
 
@@ -177,8 +178,8 @@ pub struct PendingConfirm {
 /// What a discard question holds back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Discard {
-    /// Running this SQL.
-    Run(String),
+    /// Running this SQL with these parameter values.
+    Run(String, ParamValues),
     /// Explaining this request.
     Explain(ExplainRequest),
     /// Applying this browse filter.
@@ -189,6 +190,17 @@ pub enum Discard {
     SetSort(Option<Sort>),
     /// Leaving the browse state because the editor's SQL was edited.
     Edit,
+}
+
+/// A run waiting on values for its placeholders.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParamAsk {
+    /// The text to run once answered.
+    pub sql: String,
+    /// The editor offset `sql` begins at.
+    pub start: usize,
+    /// The placeholders the text takes, in the order they are asked.
+    pub placeholders: Vec<Placeholder>,
 }
 
 /// A "Discard N pending changes?" question waiting on Keep or Discard.
@@ -390,6 +402,10 @@ pub struct TabModel {
     run_text: Option<(Engine, String)>,
     /// The editor offset the current run's text began at, for each statement's `source`.
     run_start: usize,
+    /// The current run's parameter values, so a re-run binds them again.
+    run_params: ParamValues,
+    /// A run waiting on parameter values.
+    params_ask: Option<ParamAsk>,
     /// The current run is an explain on this engine in this mode, with `analyze_unavailable`.
     explain: Option<(Engine, ExplainMode, bool)>,
     /// The run start a pending `Discard::Run` or `Discard::Explain` question was asked with.
@@ -592,6 +608,8 @@ impl TabModel {
             tuning,
             run_text: None,
             run_start: 0,
+            run_params: ParamValues::default(),
+            params_ask: None,
             explain: None,
             discard_start: 0,
             closed: false,
@@ -665,20 +683,29 @@ impl TabModel {
     /// clearing the previous results. A stopped runner is replaced first. Refused while a
     /// commit settles with edits staged.
     pub fn run(&mut self, sql: String, cx: &mut Context<Self>) {
-        self.run_at(sql, 0, cx);
+        self.run_at(sql, 0, ParamValues::default(), cx);
     }
 
-    /// `run`, for text that begins at editor offset `start`, so each result knows its range.
-    pub fn run_at(&mut self, sql: String, start: usize, cx: &mut Context<Self>) {
+    /// `run`, for text that begins at editor offset `start`, so each result knows its range,
+    /// binding `params` to its placeholders.
+    pub fn run_at(
+        &mut self,
+        sql: String,
+        start: usize,
+        params: ParamValues,
+        cx: &mut Context<Self>,
+    ) {
         if !self.begin_run(&sql, start, cx) {
             return;
         }
+        self.run_params = params.clone();
         if let Some(r) = &self.runner {
             r.send(Command::Run {
                 run_id: self.run_id,
                 sql,
                 limits: self.limits,
                 confirm_writes: self.confirms_writes(),
+                params,
             });
         }
         cx.notify();
@@ -803,6 +830,7 @@ impl TabModel {
             .connection(&self.spec.connection)
             .map(|c| (c.engine(), text.to_owned()));
         self.run_start = start;
+        self.run_params = ParamValues::default();
         self.explain = None;
         true
     }
@@ -2203,22 +2231,68 @@ impl TabModel {
     /// `request_run` for text that begins at editor offset `start`; Discard runs it there.
     /// A restored table tab's first run loads its target instead, browsing as it was left.
     pub fn request_run_at(&mut self, sql: String, start: usize, cx: &mut Context<Self>) -> bool {
-        if self.fence.is_some() {
-            return false;
-        }
-        if let Some((rel, browse)) = self.deferred_target.take() {
-            self.load_target_browse(rel, browse, cx);
-            return true;
+        self.request_run_with(sql, start, ParamValues::default(), cx)
+    }
+
+    /// `request_run_at`, binding `params` to the text's placeholders.
+    pub fn request_run_with(
+        &mut self,
+        sql: String,
+        start: usize,
+        params: ParamValues,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(ran) = self.run_preempted(cx) {
+            return ran;
         }
         let asked = self.discard.is_some();
-        if self.ask_discard(Discard::Run(sql.clone()), cx) {
-            self.run_at(sql, start, cx);
+        if self.ask_discard(Discard::Run(sql.clone(), params.clone()), cx) {
+            self.run_at(sql, start, params, cx);
             true
         } else {
             if !asked {
                 self.discard_start = start;
             }
             false
+        }
+    }
+
+    // A run decided before its text matters: a fenced tab runs nothing (Some(false)) and a
+    // restored table tab loads its target (Some(true)). None lets the text run.
+    fn run_preempted(&mut self, cx: &mut Context<Self>) -> Option<bool> {
+        if self.fence.is_some() {
+            return Some(false);
+        }
+        let (rel, browse) = self.deferred_target.take()?;
+        self.load_target_browse(rel, browse, cx);
+        Some(true)
+    }
+
+    /// Holds `ask` until the view answers it with `answer_params`; a run the fence or a
+    /// restored table decides asks nothing.
+    pub fn ask_params(&mut self, ask: ParamAsk, cx: &mut Context<Self>) {
+        if self.run_preempted(cx).is_some() {
+            return;
+        }
+        self.params_ask = Some(ask);
+        cx.notify();
+    }
+
+    /// The run waiting on parameter values.
+    pub fn params_ask(&self) -> Option<&ParamAsk> {
+        self.params_ask.as_ref()
+    }
+
+    /// Some runs the asked text with the values; None cancels and nothing runs.
+    pub fn answer_params(&mut self, values: Option<ParamValues>, cx: &mut Context<Self>) {
+        let Some(ask) = self.params_ask.take() else {
+            return;
+        };
+        match values {
+            Some(values) => {
+                self.request_run_with(ask.sql, ask.start, values, cx);
+            }
+            None => cx.notify(),
         }
     }
 
@@ -2264,11 +2338,11 @@ impl TabModel {
         match &action {
             // `clear_browse` drops the edits, history and banner itself. A run's go first, so a
             // commit still settling does not refuse the run the user chose to discard for.
-            Discard::Run(sql) => {
+            Discard::Run(sql, params) => {
                 self.edits.clear();
                 self.edit_history.clear();
                 self.banner = None;
-                self.run_at(sql.clone(), self.discard_start, cx)
+                self.run_at(sql.clone(), self.discard_start, params.clone(), cx)
             }
             Discard::Explain(request) => {
                 self.edits.clear();
@@ -3671,6 +3745,8 @@ impl TabModel {
                     ..self.limits
                 },
                 confirm_writes: self.confirms_writes(),
+                // The continuation's text is Dbento's own browse SQL, with no placeholders.
+                params: ParamValues::default(),
             });
         }
         if let Continuation::Skip(rows) = how {
@@ -3713,7 +3789,8 @@ impl TabModel {
         };
         self.max_rows = raise_target(self.max_rows);
         let start = self.run_start;
-        self.run_at(text, start, cx);
+        let params = self.run_params.clone();
+        self.run_at(text, start, params, cx);
         true
     }
 

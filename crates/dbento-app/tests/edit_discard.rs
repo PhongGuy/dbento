@@ -4,7 +4,7 @@ use crate::support::{
     Opened, fixture, label_of, launched, present, ready, wait_real, wait_unlocked,
 };
 use dbento_app::tab_model::Discard;
-use dbento_core::RelationKind;
+use dbento_core::{ParamValues, RelationKind};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
 
@@ -58,7 +58,10 @@ fn a_run_with_staged_edits_asks_first(cx: &mut TestAppContext) {
         .read_with(cx, |m, _| m.discard_question().cloned())
         .unwrap();
     assert_eq!(q.title, "Discard 1 pending change?");
-    assert_eq!(q.action, Discard::Run("SELECT 1".into()));
+    assert_eq!(
+        q.action,
+        Discard::Run("SELECT 1".into(), ParamValues::default())
+    );
     assert_eq!(m.read_with(cx, |m, _| m.run_id()), run, "nothing ran");
     assert!(
         !m.update(cx, |m, cx| m.request_run("SELECT 2".into(), cx)),
@@ -70,7 +73,7 @@ fn a_run_with_staged_edits_asks_first(cx: &mut TestAppContext) {
     );
     assert_eq!(
         m.update(cx, |m, cx| m.answer_discard(q.id, false, cx)),
-        Some(Discard::Run("SELECT 1".into()))
+        Some(Discard::Run("SELECT 1".into(), ParamValues::default()))
     );
     m.read_with(cx, |m, _| {
         assert!(m.discard_question().is_none());

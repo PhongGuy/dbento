@@ -180,6 +180,10 @@ mod tsql;
 pub use ranges::{result_ranges, statement_count, statement_ranges};
 mod capacity;
 pub use capacity::CapacityUnits;
+mod params;
+pub use params::{
+    ParamError, ParamName, ParamValue, ParamValues, Placeholder, check_params, placeholders,
+};
 mod pool;
 mod proxy_route;
 mod session;

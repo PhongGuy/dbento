@@ -228,6 +228,17 @@ impl ToolError {
             ExecuteError::TransactionControl { .. } => "transaction_control",
             ExecuteError::Unsupported { .. } => "unsupported",
             ExecuteError::Syntax { .. } => "syntax",
+            // MCP binds no values, so the AI must write them into the statement itself.
+            ExecuteError::UnboundParameters { names } => {
+                return ToolError::new(
+                    "unbound_parameters",
+                    format!(
+                        "the statement has placeholders ({}) that need values, and this \
+                         server binds no parameters; write the values into the SQL",
+                        names.join(", ")
+                    ),
+                );
+            }
             ExecuteError::SessionClosed
             | ExecuteError::SessionEnded { .. }
             | ExecuteError::StoppedAtDrainCap => "session_closed",
@@ -705,6 +716,21 @@ mod tests {
         );
         let v = ToolError::from_execute(&ExecuteError::database("42P01", "no")).to_value();
         assert!(v["error"].get("hint").is_none(), "{v}");
+    }
+
+    #[test]
+    fn unbound_parameters_have_their_own_code_and_ask_for_values_in_the_sql() {
+        let e = ToolError::from_execute(&ExecuteError::UnboundParameters {
+            names: vec![":id".into(), "$2".into()],
+        });
+        assert_eq!(e.code(), "unbound_parameters", "{}", e.message());
+        assert!(e.message().contains(":id, $2"), "{}", e.message());
+        assert!(e.message().contains("placeholders"), "{}", e.message());
+        assert!(
+            e.message().contains("binds no parameters"),
+            "{}",
+            e.message()
+        );
     }
 
     #[test]
