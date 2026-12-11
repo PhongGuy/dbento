@@ -1,8 +1,11 @@
 //! Import data from the explorer: the menu item, the picker, the dialog, the run and the prompt.
 use std::path::PathBuf;
 
-use crate::support::{Opened, click_id, label_of, launched, present, wait_real};
+use std::time::Duration;
+
+use crate::support::{Opened, browsing, click_id, label_of, launched, present, wait_real};
 use dbento_app::explorer::part_id;
+use dbento_app::runner::{RunnerTuning, StatementEnd};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, ElementId, TestAppContext};
 
@@ -10,7 +13,11 @@ const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT DEFAULT 'none'
 
 /// The app on `T` with `extra` in `lite`'s table, open down to table `t` at tree row 2.
 fn opened(cx: &mut TestAppContext, extra: &str) -> Opened {
-    let o = launched(cx, T, extra);
+    opened_on(cx, T, extra)
+}
+/// [`opened`] on the setup SQL `setup`.
+fn opened_on(cx: &mut TestAppContext, setup: &str, extra: &str) -> Opened {
+    let o = launched(cx, setup, extra);
     click_id(cx, o.win, part_id("connection-toggle", "lite"));
     wait_real(cx, "the table row", |cx| {
         label_of(cx, o.win, ("tree-row", 2usize)).as_deref() == Some("lite.main.t")
@@ -358,4 +365,41 @@ fn closing_a_running_import_rolls_it_back(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(!present(cx, o.win, "apply-commit"));
     wait_real(cx, "the rollback", |_| table(&o).is_empty());
+}
+
+/// `n` rows of `id,name` numbered from `from`.
+fn numbered(from: u64, n: u64) -> String {
+    (from..from + n).fold(String::from("id,name\n"), |s, i| s + &format!("{i},n\n"))
+}
+
+#[gpui_kit::test]
+fn an_import_lets_a_parked_browse_of_its_file_go_first(cx: &mut TestAppContext) {
+    let setup = format!(
+        "{T} INSERT INTO t(id) WITH RECURSIVE c(i) AS \
+         (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 5000) SELECT i FROM c;"
+    );
+    let o = opened_on(cx, &setup, "");
+    // A browse of `t` paused on its first rows, holding the file's shared lock.
+    let tuning = RunnerTuning {
+        idle_complete: Duration::from_secs(120),
+        ..RunnerTuning::default()
+    };
+    let reader = browsing(cx, &o.fx, "t", tuning, "");
+    reader.update(cx, |m, _| m.set_max_rows(Some(100_000)));
+    wait_real(cx, "the paused browse", |cx| {
+        reader.read_with(cx, |m, _| m.paused().is_some())
+    });
+    // Big enough that the insert spills its page cache, which a parked read would hold up.
+    run(cx, &o, &numbered(100_001, 300_000));
+    wait_real(cx, "the commit prompt", |cx| {
+        present(cx, o.win, "apply-commit")
+    });
+    // The import let the browse go before it began, so the browse ran on to its end.
+    wait_real(cx, "the released browse", |cx| {
+        reader.read_with(cx, |m, _| {
+            matches!(m.results()[0].store.end(), Some(StatementEnd::Complete(_)))
+        })
+    });
+    click_id(cx, o.win, "apply-commit");
+    notice(cx, &o, "300000 rows added to t");
 }

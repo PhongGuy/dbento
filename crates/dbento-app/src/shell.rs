@@ -8913,12 +8913,7 @@ async fn describe_import(spec: RunnerSpec, rel: RelationRef) -> Result<EditTarge
             &rel,
         )
     };
-    let unknown = |e: &ImportError| {
-        let ImportError::Connect(c) = e else {
-            return None;
-        };
-        crate::ssh::unknown_key(&spec.connection, c)
-    };
+    let unknown = |e: &ImportError| crate::import_view::unknown_key(&spec.connection, e);
     crate::host_keys::with_trust(&spec.ssh.gate, unknown, attempt)
         .await
         .map_err(|g| crate::import_view::failure_text(&spec, g))

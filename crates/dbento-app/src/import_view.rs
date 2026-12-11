@@ -8,7 +8,7 @@ use std::time::Duration;
 use dbento_core::data_import::{
     self, ImportError, ImportProgress, ImportRequest, ReadError, preview_file,
 };
-use dbento_core::{Applied, RelationRef, SessionOptions};
+use dbento_core::{Applied, ApplyError, ExecuteError, HostKey, RelationRef, SessionOptions};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _};
@@ -20,13 +20,13 @@ use gpui_kit::{
 };
 
 use crate::confirm::{ask, dialog_top, footer, frame, title_row};
-use crate::host_keys::{Gated, with_trust};
+use crate::host_keys::{Gated, HostKeyPrompt, with_trust};
 use crate::import_data::{
     Delimiter, ImportForm, NullChoice, PREVIEW_ROWS, Quote, commit_ask, done_notice,
     preview_row_label, production_ask, progress_text,
 };
 use crate::runner::{self, RunnerSpec};
-use crate::{parks, ssh, tokio_bridge, ui};
+use crate::{parks, ssh, staged, tokio_bridge, ui};
 
 /// The dialog's width: wider than an ask, so a preview row and a mapping row fit.
 const WIDTH: f32 = 560.;
@@ -198,6 +198,7 @@ impl ImportDialog {
                 let _ = cx.update(|_, cx| tokio_bridge::spawn(cx, applied.rollback()).detach());
                 return;
             }
+            // A closed window drops `applied` unasked, and its closed session rolls back.
             let _ = cx.update(|window, cx| finish(spec, rel, applied, window, cx));
         })
         .detach();
@@ -233,6 +234,7 @@ fn finish(spec: RunnerSpec, rel: RelationRef, applied: Applied, window: &mut Win
     window
         .spawn(cx, async move |cx| {
             let commit = reply.recv().await == Ok(1);
+            // A closed window drops `applied` unasked, and its closed session rolls back.
             let Ok(work) = cx.update(|_, cx| {
                 tokio_bridge::spawn(cx, async move {
                     if !commit {
@@ -253,11 +255,20 @@ fn finish(spec: RunnerSpec, rel: RelationRef, applied: Applied, window: &mut Win
                     kind: ui::NoticeKind::Success,
                 },
                 Ok(Err(e)) => ui::Notice {
-                    text: e.to_string(),
+                    text: if commit {
+                        staged::commit_error_text(&e)
+                    } else {
+                        e.to_string()
+                    },
                     kind: ui::NoticeKind::Warning,
                 },
                 Err(e) => ui::Notice {
-                    text: format!("the import's transaction stopped: {e}"),
+                    text: if commit {
+                        let lost = ApplyError::CommitUnknown(ExecuteError::SessionClosed);
+                        staged::commit_error_text(&lost)
+                    } else {
+                        format!("the rollback stopped: {e}")
+                    },
                     kind: ui::NoticeKind::Warning,
                 },
             };
@@ -274,6 +285,10 @@ async fn run_import(
     progress: ImportProgress,
 ) -> Result<Applied, String> {
     let found = runner::resolve(&spec).await?;
+    // A read parked on the file would hold up every page-cache spill, so it lets go first.
+    if let Some(file) = runner::sqlite_file(&spec) {
+        parks::release(&file, crate::tab_model::RELEASE_WAIT).await;
+    }
     let options = runner::shared_options(
         &spec,
         SessionOptions::default(),
@@ -292,15 +307,18 @@ async fn run_import(
             &progress,
         )
     };
-    let unknown = |e: &ImportError| {
-        let ImportError::Connect(c) = e else {
-            return None;
-        };
-        ssh::unknown_key(&spec.connection, c)
-    };
+    let unknown = |e: &ImportError| unknown_key(&spec.connection, e);
     with_trust(&spec.ssh.gate, unknown, attempt)
         .await
         .map_err(|g| failure_text(&spec, g))
+}
+
+/// The host key question a failed describe or import connect carries, for `with_trust`.
+pub(crate) fn unknown_key(connection: &str, e: &ImportError) -> Option<HostKeyPrompt<HostKey>> {
+    let ImportError::Connect(c) = e else {
+        return None;
+    };
+    ssh::unknown_key(connection, c)
 }
 
 /// The text of a failed describe or import: a connect failure carries its SSH fix, an untrusted
