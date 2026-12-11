@@ -5,6 +5,7 @@ use std::borrow::Cow;
 
 use dbento_core::{CellRef, ColumnInfo};
 
+use crate::objects::size_words;
 use crate::record::parse_hex;
 
 /// An image format the panel can preview.
@@ -28,6 +29,15 @@ impl ImageFormat {
             Self::Jpeg => "JPEG",
             Self::Gif => "GIF",
             Self::Webp => "WebP",
+        }
+    }
+
+    fn codec(self) -> image::ImageFormat {
+        match self {
+            Self::Png => image::ImageFormat::Png,
+            Self::Jpeg => image::ImageFormat::Jpeg,
+            Self::Gif => image::ImageFormat::Gif,
+            Self::Webp => image::ImageFormat::WebP,
         }
     }
 }
@@ -208,4 +218,130 @@ impl ViewCap {
     pub fn is_whole(self) -> bool {
         self.shown == self.total
     }
+}
+
+/// The bounds an image preview decodes under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewLimits {
+    /// Largest encoded size read, in bytes.
+    pub max_encoded: usize,
+    /// Largest width times height the header may claim.
+    pub max_pixels: u64,
+    /// Largest allocation the decoder may make, in bytes.
+    pub max_alloc: u64,
+    /// Longest edge of the preview; larger images are scaled down to it.
+    pub max_edge: u32,
+}
+
+/// The limits the value panel previews images under.
+pub const IMAGE_LIMITS: PreviewLimits = PreviewLimits {
+    max_encoded: 32 << 20,
+    max_pixels: 40_000_000,
+    max_alloc: 256 << 20,
+    max_edge: 2048,
+};
+
+/// A decoded preview: BGRA pixels at the preview size, with the source's own size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RgbaPreview {
+    /// Preview width in pixels.
+    pub width: u32,
+    /// Preview height in pixels.
+    pub height: u32,
+    /// The image's own width.
+    pub source_width: u32,
+    /// The image's own height.
+    pub source_height: u32,
+    /// `width * height` BGRA pixels, row by row.
+    pub bgra: Vec<u8>,
+}
+
+/// Why an image did not preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviewError {
+    /// The header claims more pixels than the limit.
+    TooLarge {
+        /// Claimed width.
+        width: u32,
+        /// Claimed height.
+        height: u32,
+    },
+    /// The encoded bytes exceed the limit; holds their length.
+    EncodedTooLarge(usize),
+    /// The codec rejected the bytes.
+    Decode(String),
+    /// The codec panicked.
+    Panicked,
+}
+
+impl PreviewError {
+    /// The error as the panel shows it.
+    pub fn message(&self) -> String {
+        match self {
+            Self::TooLarge { width, height } => {
+                format!("Image too large to preview: {width} \u{d7} {height}")
+            }
+            Self::EncodedTooLarge(n) => format!(
+                "Image too large to preview: {}",
+                size_words(u64::try_from(*n).unwrap_or(u64::MAX))
+            ),
+            Self::Decode(m) => format!("Cannot decode the image: {m}"),
+            Self::Panicked => "Cannot decode the image".to_owned(),
+        }
+    }
+}
+
+/// Decodes the first frame of `bytes` under `limits`, downscaled to `max_edge`, as BGRA.
+pub fn decode_preview(
+    bytes: &[u8],
+    format: ImageFormat,
+    limits: PreviewLimits,
+) -> Result<RgbaPreview, PreviewError> {
+    if bytes.len() > limits.max_encoded {
+        return Err(PreviewError::EncodedTooLarge(bytes.len()));
+    }
+    // A codec bug on hostile input must cost one preview, not the app.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        decode_bounded(bytes, format, limits)
+    }))
+    .unwrap_or(Err(PreviewError::Panicked))
+}
+
+// The header is read first and an oversized image refused before any pixel buffer exists;
+// only `max_alloc` is set, so the reader reports any header size instead of failing on it.
+fn decode_bounded(
+    bytes: &[u8],
+    format: ImageFormat,
+    limits: PreviewLimits,
+) -> Result<RgbaPreview, PreviewError> {
+    let reader = || {
+        let mut r = image::ImageReader::with_format(std::io::Cursor::new(bytes), format.codec());
+        let mut l = image::Limits::default();
+        l.max_alloc = Some(limits.max_alloc);
+        r.limits(l);
+        r
+    };
+    let decode_err = |e: image::ImageError| PreviewError::Decode(e.to_string());
+    let (width, height) = reader().into_dimensions().map_err(decode_err)?;
+    if u64::from(width) * u64::from(height) > limits.max_pixels {
+        return Err(PreviewError::TooLarge { width, height });
+    }
+    let image = reader().decode().map_err(decode_err)?;
+    // Shrink before widening to RGBA, so the full-size RGBA copy never exists.
+    let image = if width.max(height) > limits.max_edge {
+        image.thumbnail(limits.max_edge, limits.max_edge)
+    } else {
+        image
+    };
+    let mut rgba = image.into_rgba8();
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    Ok(RgbaPreview {
+        width: rgba.width(),
+        height: rgba.height(),
+        source_width: width,
+        source_height: height,
+        bgra: rgba.into_raw(),
+    })
 }
