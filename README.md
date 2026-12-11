@@ -33,7 +33,7 @@ Other engines are tracked in the [issue tracker](https://github.com/PhongGuy/dbe
 
 ### A result grid that keeps up
 
-Results stream in as the database sends them, into a virtualized grid that fetches the next batch as you scroll. A row limit (1k, 10k, 100k or 1M rows, or none, with only a memory budget) stops collecting and marks the result truncated. Dbento never rewrites your SQL to add a `LIMIT`, and a type it does not know is shown, never turned into NULL. Copy cells as TSV, CSV, JSON, Markdown or `INSERT` statements, export loaded rows to CSV, TSV or JSON, and step through one row in the record view.
+Results stream in as the database sends them, into a virtualized grid that fetches the next batch as you scroll. A row limit (1k, 10k, 100k or 1M rows, or none, with only a memory budget) stops collecting and marks the result truncated. Dbento never rewrites your SQL to add a `LIMIT`, and a type it does not know is shown, never turned into NULL. Copy cells as TSV, CSV, JSON, Markdown or `INSERT` statements, export loaded rows to CSV, TSV, JSON, JSON Lines, Markdown, SQL `INSERT` or XLSX (pick XLSX for spreadsheets: its cells are never run as formulas), and step through one row in the record view.
 
 ### An editor that knows your schema
 

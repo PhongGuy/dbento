@@ -49,11 +49,15 @@ async fn a_million_row_export_keeps_the_window_responsive() {
     })
     .await;
 
-    // Answer the save dialog, then poll the tree without settling until the notice shows:
-    // each read is answered on the main thread, so the slowest one is the longest stall.
+    // Save as CSV from the format dialog, answer the save dialog, then poll the tree without
+    // settling until the notice shows: each read is answered on the main thread, so the
+    // slowest one is the longest stall.
     let out = ws.path().join("big.csv");
     pilot
         .ok("click", json!({ "target": { "id": ["result-export"] } }))
+        .await;
+    pilot
+        .ok("click", json!({ "target": { "id": ["export-save"] } }))
         .await;
     pilot
         .ok("pick_file", json!({ "paths": [&out], "settle_ms": 0 }))

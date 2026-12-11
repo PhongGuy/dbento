@@ -41,6 +41,7 @@ use crate::export::{
     Done, Rest, chosen_path, export_file_name, export_kind, export_notice, export_rows,
     failed_notice,
 };
+use crate::export_dialog::{ExportAsk, ask_export};
 use crate::grid::{ColumnView, GridSelection, ResultsDelegate, data_col, loaded_selection};
 use crate::grid_menu::{
     GridTarget, MenuEntry, MenuSection, filter_clause, filter_label, insert_table, menu_sections,
@@ -1549,9 +1550,73 @@ impl ResultsPane {
         {
             return;
         }
-        let table = insert_table(m, stmt).map(|(_, t)| t.name().to_owned());
-        let name = export_file_name(table.as_deref(), ExportFormatKind::Csv);
+        let table = insert_table(m, stmt);
+        let insert = table
+            .as_ref()
+            .is_some_and(|(e, _)| InsertTarget::supports(*e));
+        let table = table.map(|(_, t)| t.name().to_owned());
         let run = m.run_id();
+        let ask = ExportAsk {
+            insert,
+            initial: ExportFormatKind::Csv,
+        };
+        let answer = ask_export(ask, window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            // Closing the format dialog unanswered exports nothing and says nothing.
+            let Ok(kind) = answer.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |p, window, cx| {
+                if p.model.read(cx).run_id() != run {
+                    return warn(CHANGED_WHILE_CHOOSING.to_owned(), window, cx);
+                }
+                if kind != ExportFormatKind::Insert {
+                    return p.save_export(stmt, run, table, kind, None, window, cx);
+                }
+                // INSERT names its columns before the file is asked for, so a result that maps
+                // none says so without a dialog; a run replacing it meanwhile drops it silently.
+                let label = table.clone();
+                p.with_insert_columns(
+                    stmt,
+                    window,
+                    cx,
+                    move |p, engine, relation, columns, window, cx| {
+                        let target = insert_target(engine, &relation);
+                        match InsertTarget::new(engine, relation, columns) {
+                            Some(t) => p.save_export(stmt, run, label, kind, Some(t), window, cx),
+                            None => warn(
+                                format!(
+                                    "Nothing exported: no column of the result comes from {target}"
+                                ),
+                                window,
+                                cx,
+                            ),
+                        }
+                    },
+                    |reason, window, cx| warn(format!("Export failed: {reason}"), window, cx),
+                );
+            });
+        })
+        .detach();
+    }
+
+    /// Asks where to save result `stmt` of run `run`, suggesting a name for `kind`, then
+    /// exports it in the format the chosen name's extension gives, else `kind`. A name that
+    /// asks for INSERT uses `insert` when it was resolved already, else resolves it now.
+    // Two callers pass the export's identity and choice through; a struct for them adds nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn save_export(
+        &mut self,
+        stmt: usize,
+        run: u64,
+        table: Option<String>,
+        kind: ExportFormatKind,
+        insert: Option<InsertTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let m = self.model.read(cx);
+        let name = export_file_name(table.as_deref(), kind);
         let reply = cx.prompt_for_new_path(m.spec().workspace.dir(), Some(&name));
         cx.spawn_in(window, async move |this, cx| {
             // A dialog that fails says so, like a failed write; a cancelled one says nothing.
@@ -1564,10 +1629,12 @@ impl ResultsPane {
                 }
             };
             let _ = this.update_in(cx, |p, window, cx| {
-                let Some(format) =
-                    ExportFormat::from_kind(export_kind(ExportFormatKind::Csv, &path))
-                else {
-                    return p.export_as_insert(stmt, run, path, window, cx);
+                let format = match ExportFormat::from_kind(export_kind(kind, &path)) {
+                    Some(format) => format,
+                    None => match insert {
+                        Some(target) => ExportFormat::Insert(target),
+                        None => return p.export_as_insert(stmt, run, path, window, cx),
+                    },
                 };
                 p.export_loaded(stmt, run, path, format, window, cx);
             });

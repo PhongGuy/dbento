@@ -26,6 +26,7 @@ pub mod editor_completion;
 pub mod exit;
 pub mod explorer;
 pub mod export;
+pub mod export_dialog;
 pub mod format;
 pub mod grid;
 pub mod grid_menu;
