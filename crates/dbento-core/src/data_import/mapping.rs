@@ -52,15 +52,18 @@ pub enum MapError {
 }
 
 impl ColumnMapping {
-    /// Each header name to the table column of the same name, ignoring ASCII case. A table
-    /// column is filled at most once (the first matching header wins); columns `check` would
-    /// refuse are kept so the user sees why.
+    /// Each header name to the table column of the same name, preferring an exact-case match
+    /// and otherwise ignoring ASCII case. A table column is filled at most once (the first
+    /// matching header wins); columns `check` would refuse are kept so the user sees why.
     pub fn by_name(preview: &Preview, target: &EditTarget) -> Self {
         let mut pairs: Vec<(usize, String)> = Vec::new();
         for (i, header) in preview.columns.iter().enumerate() {
-            let found = target.columns().iter().find(|c| {
-                c.name().eq_ignore_ascii_case(header) && !pairs.iter().any(|(_, n)| n == c.name())
-            });
+            let free = |c: &&EditColumn| !pairs.iter().any(|(_, n)| n == c.name());
+            let mut free_columns = target.columns().iter().filter(free);
+            let found = free_columns
+                .clone()
+                .find(|c| c.name() == header)
+                .or_else(|| free_columns.find(|c| c.name().eq_ignore_ascii_case(header)));
             if let Some(c) = found {
                 pairs.push((i, c.name().to_owned()));
             }

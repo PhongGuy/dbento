@@ -313,6 +313,22 @@ mod mapping {
     }
 
     #[test]
+    fn by_name_prefers_the_column_whose_case_matches_exactly() {
+        let t = target(
+            Engine::Postgres,
+            vec![col("name", "text", true), col("Name", "text", true)],
+        );
+        assert_eq!(
+            pairs(&ColumnMapping::by_name(&preview(&["Name"]), &t)),
+            [(0, "Name")]
+        );
+        assert_eq!(
+            pairs(&ColumnMapping::by_name(&preview(&["NAME", "Name"]), &t)),
+            [(0, "name"), (1, "Name")]
+        );
+    }
+
+    #[test]
     fn by_position_skips_columns_an_import_cannot_fill() {
         let m = ColumnMapping::by_position(
             &preview(&["column1", "column2", "column3", "column4"]),
