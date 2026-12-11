@@ -3,11 +3,12 @@
 use std::io::{self, Write};
 use std::time::Duration;
 
-use dbento_core::{ColumnInfo, Engine, ExecuteError, Outcome, ResultBatch, Unguarded};
+use dbento_core::{ColumnInfo, Engine, ExecuteError, Outcome, ResultBatch};
 
 use crate::cell::cell_text;
+use crate::confirm::Refusal;
 use crate::exec::Sink;
-use crate::table::{capacity_phrase, error_note, more_results, refused_note};
+use crate::table::{capacity_phrase, error_note, more_results};
 
 /// Streams each result as CSV on `out`; failures and truncation notes go to `err`.
 /// NULL is an empty unquoted field and empty text is `""`, so the two stay apart.
@@ -125,8 +126,8 @@ impl<W: Write, E: Write> Sink for CsvSink<W, E> {
         writeln!(self.err, "{}", error_note(index, error, self.engine))
     }
 
-    fn refused(&mut self, index: usize, _sql: &str, kind: Unguarded) -> io::Result<()> {
-        writeln!(self.err, "{}", refused_note(index, kind))
+    fn refused(&mut self, index: usize, _sql: &str, refusal: &Refusal) -> io::Result<()> {
+        writeln!(self.err, "{}", refusal.note(index))
     }
 
     /// A closing failure is already on stderr, where these formats report every error.

@@ -194,6 +194,8 @@ pub fn rule_text(rule: &str) -> &str {
         "too_large" => "a file over the size limit",
         "relax_read_only" => "relaxes read-only on a connection",
         "relax_color" => "relaxes a connection's color tag",
+        "relax_tls" => "turns TLS off on a connection",
+        "change_tls_ca" => "adds or changes a connection's TLS CA",
         "format_unsupported" => "a workspace format this server does not accept",
         "default_branch_missing" => "the workspace's default branch is missing, so push it first",
         "branch_delete" => "deletes the default branch",

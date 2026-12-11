@@ -289,6 +289,15 @@ const MODIFIERS: &[(&str, ArgKind)] = &[
     ("comment", ArgKind::Any),
 ];
 
+/// The shell name of `method`, such as `insertOne`, read from its row in [`METHODS`].
+pub(crate) fn method_name(method: MongoMethod) -> &'static str {
+    // Every variant has a row, so the fallback never shows.
+    METHODS
+        .iter()
+        .find(|r| r.method == Some(method))
+        .map_or("statement", |r| r.name)
+}
+
 const fn coll(name: &'static str, method: M, params: &'static [Param], build: Build) -> Row {
     let method = Some(method);
     let scope = Scope::Collection;

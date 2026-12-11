@@ -89,6 +89,7 @@ fn the_keychain_entry_wins_over_the_environment() {
         exposed(resolve_secret(
             &ws,
             conn,
+            None,
             &store,
             &env,
             &MemoryEnvTargets::new()
@@ -106,6 +107,7 @@ fn an_absent_or_unavailable_entry_falls_back_to_the_named_variable() {
         exposed(resolve_secret(
             &ws,
             conn,
+            None,
             &MemoryStore::new(),
             &env,
             &MemoryEnvTargets::new()
@@ -116,6 +118,7 @@ fn an_absent_or_unavailable_entry_falls_back_to_the_named_variable() {
         exposed(resolve_secret(
             &ws,
             conn,
+            None,
             &Broken::Unavailable,
             &env,
             &MemoryEnvTargets::new()
@@ -126,6 +129,7 @@ fn an_absent_or_unavailable_entry_falls_back_to_the_named_variable() {
         exposed(resolve_secret(
             &ws,
             conn,
+            None,
             &MemoryStore::new(),
             &env_of(&[]),
             &MemoryEnvTargets::new()
@@ -139,8 +143,15 @@ fn a_failing_keychain_is_an_error_not_a_fallback() {
     let (_d, ws) = workspace();
     let conn = ws.declared("my-db").unwrap();
     let env = env_of(&[("DBENTO_SECRET_MY_DB", "from-env")]);
-    let err = resolve_secret(&ws, conn, &Broken::Failing, &env, &MemoryEnvTargets::new())
-        .expect_err("Failed propagates");
+    let err = resolve_secret(
+        &ws,
+        conn,
+        None,
+        &Broken::Failing,
+        &env,
+        &MemoryEnvTargets::new(),
+    )
+    .expect_err("Failed propagates");
     assert!(matches!(err, SecretError::Failed { .. }), "{err:?}");
 }
 
@@ -159,6 +170,7 @@ fn an_env_secret_reads_only_its_variable() {
         exposed(resolve_secret(
             &ws,
             conn,
+            None,
             &store,
             &env_of(&[("DBENTO_SECRET_APP_PW", "pw")]),
             &MemoryEnvTargets::new()
@@ -168,6 +180,7 @@ fn an_env_secret_reads_only_its_variable() {
     let err = resolve_secret(
         &ws,
         conn,
+        None,
         &store,
         &env_of(&[("DBENTO_SECRET_BYENV", "x")]),
         &MemoryEnvTargets::new(),
@@ -193,6 +206,7 @@ fn secret_none_and_sqlite_resolve_to_nothing() {
             exposed(resolve_secret(
                 &ws,
                 conn,
+                None,
                 &store,
                 &env,
                 &MemoryEnvTargets::new()
@@ -316,6 +330,7 @@ fn an_env_secret_outside_dbento_secret_is_refused_unread() {
     let err = resolve_secret(
         &ws,
         conn,
+        None,
         &MemoryStore::new(),
         &env,
         &MemoryEnvTargets::new(),
@@ -339,6 +354,7 @@ fn an_env_secret_outside_dbento_secret_is_refused_unread() {
         exposed(resolve_secret(
             &ws,
             other,
+            None,
             &MemoryStore::new(),
             &env,
             &MemoryEnvTargets::new()
@@ -356,8 +372,8 @@ fn a_refused_env_name_never_falls_back_to_the_keychain() {
         .set(&SecretKey::for_connection(&ws, conn), &Secret::new("kc"))
         .unwrap();
     let env = env_of(&[("PGPASSWORD", "x"), ("DBENTO_SECRET_APP", "x")]);
-    let err =
-        resolve_secret(&ws, conn, &store, &env, &MemoryEnvTargets::new()).expect_err("refused");
+    let err = resolve_secret(&ws, conn, None, &store, &env, &MemoryEnvTargets::new())
+        .expect_err("refused");
     assert!(matches!(err, SecretError::EnvNameRefused { .. }), "{err:?}");
 }
 
@@ -370,6 +386,7 @@ fn an_accepted_env_name_is_read() {
         exposed(resolve_secret(
             &ws,
             conn,
+            None,
             &MemoryStore::new(),
             &env,
             &MemoryEnvTargets::new()

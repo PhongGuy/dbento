@@ -17,6 +17,7 @@ use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream, client_async
 
 use super::decode::{Wire, decode, envelope};
 use super::wire::{WireError, field};
+use crate::ca::CaPem;
 use crate::postgres::{TLS_WAYS_OUT, rustls_config, tls_error};
 use crate::secrets::Secret;
 use crate::session::ConnectError;
@@ -281,6 +282,7 @@ impl Rpc {
     /// on HTTP/1.1. A 101 without `cbor` fails here, as that socket would speak JSON.
     pub(crate) async fn open(
         conn: &ConnectionConfig,
+        ca: Option<&CaPem>,
         passphrase: Option<&Secret>,
         call_bound: Duration,
         dialer: &Dialer,
@@ -303,7 +305,7 @@ impl Rpc {
         };
         // Always a connector: `None` would build one with no roots at all.
         let connector = if tls {
-            Connector::Rustls(Arc::new(rustls_config(conn, passphrase)?))
+            Connector::Rustls(Arc::new(rustls_config(conn, ca, passphrase)?))
         } else {
             Connector::Plain
         };
