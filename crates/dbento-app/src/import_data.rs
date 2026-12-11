@@ -1,0 +1,299 @@
+//! The import dialog's model: the CSV options, the file preview, the per-column mapping and
+//! the words the import flow shows. GPUI-free; the dialog view drives it.
+
+use std::path::{Path, PathBuf};
+
+use dbento_core::data_import::{
+    ColumnMapping, CsvOptions, FileFormat, ImportRequest, NullMarker, Preview, ReadError,
+};
+use dbento_core::{EditTarget, EditValue, RelationRef};
+
+use crate::confirm::{Ask, Choice};
+use crate::record::display_text;
+use crate::staged::production_note;
+
+/// Data records the preview reads.
+pub const PREVIEW_ROWS: usize = 20;
+
+/// The byte between fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delimiter {
+    /// `,`
+    Comma,
+    /// `;`
+    Semicolon,
+    /// A tab.
+    Tab,
+    /// `|`
+    Pipe,
+}
+
+/// The byte that quotes a field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quote {
+    /// `"`
+    Double,
+    /// `'`
+    Single,
+}
+
+/// Which unquoted fields read as NULL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NullChoice {
+    /// An empty unquoted field.
+    EmptyUnquoted,
+    /// An unquoted field equal to this text.
+    Text(String),
+    /// None; every field is text.
+    Never,
+}
+
+/// One import being set up: a file, the table it fills, how the file reads and which file
+/// column fills which table column.
+pub struct ImportForm {
+    /// The first record names the columns.
+    pub header: bool,
+    /// The byte between fields.
+    pub delimiter: Delimiter,
+    /// The byte that quotes a field.
+    pub quote: Quote,
+    /// Which fields read as NULL.
+    pub null: NullChoice,
+    path: PathBuf,
+    target: EditTarget,
+    preview: Option<Result<Preview, ReadError>>,
+    mapping: Vec<Option<String>>,
+}
+
+impl ImportForm {
+    /// A form for `path` into `target` with dbento's own CSV defaults and no preview yet.
+    pub fn new(path: PathBuf, target: EditTarget) -> Self {
+        Self {
+            header: true,
+            delimiter: Delimiter::Comma,
+            quote: Quote::Double,
+            null: NullChoice::EmptyUnquoted,
+            path,
+            target,
+            preview: None,
+            mapping: Vec::new(),
+        }
+    }
+
+    /// The file imported.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The table filled, as described when the form opened.
+    pub fn target(&self) -> &EditTarget {
+        &self.target
+    }
+
+    /// The reader options the form's choices stand for.
+    pub fn csv_options(&self) -> CsvOptions {
+        let mut options = CsvOptions::default();
+        options.header = self.header;
+        options.delimiter = match self.delimiter {
+            Delimiter::Comma => b',',
+            Delimiter::Semicolon => b';',
+            Delimiter::Tab => b'\t',
+            Delimiter::Pipe => b'|',
+        };
+        options.quote = match self.quote {
+            Quote::Double => b'"',
+            Quote::Single => b'\'',
+        };
+        options.null = match &self.null {
+            NullChoice::EmptyUnquoted => NullMarker::EmptyUnquoted,
+            NullChoice::Text(marker) => NullMarker::Text(marker.clone()),
+            NullChoice::Never => NullMarker::Never,
+        };
+        options
+    }
+
+    /// The file format the form's choices stand for.
+    pub fn format(&self) -> FileFormat {
+        FileFormat::Csv(self.csv_options())
+    }
+
+    /// Stores the preview and resets the mapping: by_name with a header, else by_position.
+    pub fn set_preview(&mut self, preview: Result<Preview, ReadError>) {
+        self.mapping = match &preview {
+            Ok(p) => {
+                let mapping = if self.header {
+                    ColumnMapping::by_name(p, &self.target)
+                } else {
+                    ColumnMapping::by_position(p, &self.target)
+                };
+                let mut per_column = vec![None; p.columns.len()];
+                for (index, column) in mapping.pairs() {
+                    if let Some(slot) = per_column.get_mut(*index) {
+                        *slot = Some(column.clone());
+                    }
+                }
+                per_column
+            }
+            Err(_) => Vec::new(),
+        };
+        self.preview = Some(preview);
+    }
+
+    /// The preview read, if one was and it succeeded.
+    pub fn preview(&self) -> Option<&Preview> {
+        self.preview.as_ref().and_then(|p| p.as_ref().ok())
+    }
+
+    /// Why the file could not be previewed, as the dialog shows it.
+    pub fn preview_error(&self) -> Option<String> {
+        match &self.preview {
+            Some(Err(e)) => Some(e.to_string()),
+            Some(Ok(_)) | None => None,
+        }
+    }
+
+    /// The file's column names: the header, or column1..N.
+    pub fn file_columns(&self) -> &[String] {
+        self.preview().map_or(&[], |p| p.columns.as_slice())
+    }
+
+    /// Every column of the table, in table order.
+    pub fn table_columns(&self) -> Vec<String> {
+        self.target
+            .columns()
+            .iter()
+            .map(|c| c.name().to_owned())
+            .collect()
+    }
+
+    /// The table column each file column fills, None where it is skipped.
+    pub fn mapping(&self) -> &[Option<String>] {
+        &self.mapping
+    }
+
+    /// Points `file_column` at `table_column`, or skips it with None.
+    pub fn set_mapping(&mut self, file_column: usize, table_column: Option<String>) {
+        if let Some(slot) = self.mapping.get_mut(file_column) {
+            *slot = table_column;
+        }
+    }
+
+    /// The request the form stands for, or why it cannot run: the preview's error, or the
+    /// mapping's.
+    pub fn request(&self) -> Result<ImportRequest, String> {
+        if let Some(error) = self.preview_error() {
+            return Err(error);
+        }
+        let pairs = self
+            .mapping
+            .iter()
+            .enumerate()
+            .filter_map(|(i, column)| column.clone().map(|c| (i, c)))
+            .collect();
+        let mapping = ColumnMapping::new(pairs);
+        mapping
+            .check(&self.target, self.file_columns().len())
+            .map_err(|e| e.to_string())?;
+        Ok(ImportRequest::new(
+            self.path.clone(),
+            self.format(),
+            self.target.relation().clone(),
+            mapping,
+        ))
+    }
+}
+
+/// A preview record as one line: cells joined ", ", NULL as "NULL".
+pub fn preview_row_label(row: &[EditValue]) -> String {
+    row.iter()
+        .map(|v| display_text(v, ""))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// "1 row" or "N rows", without digit grouping.
+fn rows(n: u64) -> String {
+    format!("{n} {}", if n == 1 { "row" } else { "rows" })
+}
+
+/// The running import's progress: "N rows sent".
+pub fn progress_text(sent: u64) -> String {
+    format!("{} sent", rows(sent))
+}
+
+/// The prompt after the rows are in: roll back or commit the open transaction, the commit
+/// painted destructive on production.
+pub fn commit_ask(rel: &RelationRef, added: u64, production: Option<&str>) -> Ask {
+    let on = if production.is_some() {
+        " on production"
+    } else {
+        ""
+    };
+    let note = production.map(production_note).unwrap_or_default();
+    Ask {
+        title: format!("Import into {}.{}{on}", rel.schema(), rel.name()).into(),
+        detail: Some(
+            format!(
+                "{} added. Locks are held until you choose.{note}",
+                rows(added)
+            )
+            .into(),
+        ),
+        sql: None,
+        language: "sql",
+        choices: vec![
+            Choice {
+                id: "apply-rollback",
+                label: "Roll back".into(),
+                danger: false,
+            },
+            Choice {
+                id: "apply-commit",
+                label: "Commit".into(),
+                danger: production.is_some(),
+            },
+        ],
+        default: 0,
+        cancel: 0,
+    }
+}
+
+/// The question before an import into a production connection starts.
+pub fn production_ask(connection: &str, rel: &RelationRef) -> Ask {
+    Ask {
+        title: format!("Import into production '{connection}'?").into(),
+        detail: Some(
+            format!(
+                "The rows go into {}.{} in one transaction, and you commit or roll back at the end.",
+                rel.schema(),
+                rel.name()
+            )
+            .into(),
+        ),
+        sql: None,
+        language: "sql",
+        choices: vec![
+            Choice {
+                id: "import-ask-cancel",
+                label: "Cancel".into(),
+                danger: false,
+            },
+            Choice {
+                id: "import-ask-run",
+                label: "Import".into(),
+                danger: true,
+            },
+        ],
+        default: 0,
+        cancel: 0,
+    }
+}
+
+/// The notice once the import ends: rows added after a commit, else that it rolled back.
+pub fn done_notice(rel: &RelationRef, added: u64, committed: bool) -> String {
+    if committed {
+        format!("{} added to {}", rows(added), rel.name())
+    } else {
+        format!("Import into {} rolled back", rel.name())
+    }
+}
