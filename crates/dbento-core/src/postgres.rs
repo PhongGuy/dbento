@@ -33,7 +33,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tokio_postgres::config::{Host, SslMode};
 use tokio_postgres::error::ErrorPosition;
 use tokio_postgres::tls::MakeTlsConnect;
-use tokio_postgres::types::{FromSql, Kind, ToSql, Type};
+use tokio_postgres::types::{Format, FromSql, IsNull, Kind, ToSql, Type, to_sql_checked};
 use tokio_postgres::{
     CancelToken, Client, Column, Config, NoTls, Row, SimpleQueryMessage, SimpleQueryRow,
     SimpleQueryStream, Statement,
@@ -927,6 +927,10 @@ pub(crate) struct PgStream {
     abortable: bool,
     /// The statement's text as sent, which an error's position counts into.
     sql: String,
+    /// Held until the stream ends, so the server's prepared statement outlives its portal.
+    _statement: Statement,
+    /// A bound statement's piece, which maps an error's position onto the user's text.
+    piece: Option<PgPiece>,
 }
 
 impl Drop for PgStream {
@@ -1235,6 +1239,7 @@ impl Driver for PgDriver {
         limits: Limits,
     ) -> Result<(Vec<ColumnInfo>, PgStream), ExecuteError> {
         let (sql, statement) = script.current.take().ok_or(ExecuteError::SessionClosed)?;
+        let bound = script.current_bound.take();
         // Earlier cancel requests land before this statement is sent. One still flagged here
         // came after `prepare_next`'s settle, so it was aimed at this statement: it never runs.
         script.cancel.spend().await;
@@ -1246,10 +1251,35 @@ impl Driver for PgDriver {
         if script.current_sets {
             script.settings_changed.store(true, Ordering::SeqCst);
         }
-        let mut rows = match script.client.simple_query_raw(&sql).await {
+        // A bound statement runs over the extended protocol with text values and text results;
+        // its rows arrive as the same stream a simple query yields, so the drain is unchanged.
+        let sent = match bound.as_deref() {
+            // Checked here so a mismatch is a clear error, never tokio-postgres's count refusal
+            // read as a lost session.
+            Some(b) if b.texts.len() != statement.params().len() => {
+                let _ = settle(&script.client, &script.owed, &script.close, &script.cancel).await;
+                return Err(ExecuteError::Unsupported {
+                    reason: format!(
+                        "the statement takes {} parameters but {} were bound",
+                        statement.params().len(),
+                        b.texts.len()
+                    ),
+                });
+            }
+            Some(b) => {
+                script
+                    .client
+                    .query_text(&statement, b.texts.iter().map(|t| TextParam(t.as_deref())))
+                    .await
+            }
+            None => script.client.simple_query_raw(&sql).await,
+        };
+        let piece = bound.map(|b| b.piece);
+        let mut rows = match sent {
             Ok(rows) => Box::pin(rows),
             Err(e) => {
-                let err = execute_error(e, &script.cancel, Some(&sql));
+                let err =
+                    map_position(execute_error(e, &script.cancel, Some(&sql)), piece.as_ref());
                 let _ = settle(&script.client, &script.owed, &script.close, &script.cancel).await;
                 return Err(err);
             }
@@ -1268,6 +1298,8 @@ impl Driver for PgDriver {
             close_on_truncate: limits.on_truncate == OnTruncate::Close,
             abortable: script.current_abortable,
             sql,
+            _statement: statement.clone(),
+            piece,
         };
         // The first message tells a row statement from one without rows, and carries a
         // failure that comes before any row.
@@ -1898,7 +1930,10 @@ impl PgStream {
     /// The statement's error, after its wrapper has ended; a failed ending has already
     /// closed the session, so the next request reports that.
     async fn fail(&self, e: tokio_postgres::Error) -> ExecuteError {
-        let err = execute_error(e, &self.cancel, Some(&self.sql));
+        let err = map_position(
+            execute_error(e, &self.cancel, Some(&self.sql)),
+            self.piece.as_ref(),
+        );
         let _ = self.settle().await;
         err
     }
@@ -1923,8 +1958,43 @@ fn first_cell(messages: &[SimpleQueryMessage]) -> Result<String, ExecuteError> {
 struct Bound {
     piece: PgPiece,
     /// `None` is NULL, bound only by explicit choice.
-    #[expect(dead_code, reason = "the execute path binds these next")]
     texts: Vec<Option<String>>,
+}
+
+/// One value sent in text format, so the server parses it as the type its prepare inferred.
+/// Its `Debug` never shows the value, since tokio-postgres may log parameters.
+struct TextParam<'a>(Option<&'a str>);
+
+impl fmt::Debug for TextParam<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TextParam(..)")
+    }
+}
+
+impl ToSql for TextParam<'_> {
+    fn to_sql(
+        &self,
+        _: &Type,
+        out: &mut bytes::BytesMut,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        match self.0 {
+            Some(t) => {
+                out.extend_from_slice(t.as_bytes());
+                Ok(IsNull::No)
+            }
+            None => Ok(IsNull::Yes),
+        }
+    }
+
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+
+    fn encode_format(&self, _: &Type) -> Format {
+        Format::Text
+    }
+
+    to_sql_checked!();
 }
 
 /// The values for `piece` in `$1..` order; any placeholder without a value fails the

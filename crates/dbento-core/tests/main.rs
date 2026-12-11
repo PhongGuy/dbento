@@ -140,6 +140,7 @@ mod pg_explain;
 mod pg_introspect;
 mod pg_limits;
 mod pg_params;
+mod pg_params_run;
 mod pg_park;
 mod pg_query_text;
 mod pg_read_only;

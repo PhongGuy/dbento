@@ -27,10 +27,6 @@ pub(crate) struct PgPiece {
     placeholders: Vec<Placeholder>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the Postgres driver binds through these next")
-)]
 impl PgPiece {
     /// The text the server receives.
     pub(crate) fn sent(&self) -> &str {
@@ -43,6 +39,7 @@ impl PgPiece {
     }
 
     /// The swaps, ascending by position.
+    #[cfg(test)]
     pub(crate) fn substitutions(&self) -> &[Subst] {
         &self.substitutions
     }
