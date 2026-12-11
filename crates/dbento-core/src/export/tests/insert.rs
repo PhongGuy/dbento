@@ -261,3 +261,42 @@ fn a_target_that_maps_no_column_is_refused() {
         "one column is enough"
     );
 }
+
+#[test]
+fn a_line_break_in_the_table_name_cannot_end_a_comment() {
+    let cols = untyped(&["a", "extra"]);
+    let b = batch(
+        2,
+        &[&[(CellRef::Text("1"), true), (CellRef::Text("2"), true)]],
+    );
+    let table = "t\nDROP TABLE users; --";
+    let target = InsertTarget::new(
+        Engine::Sqlite,
+        RelationRef::new("main", table),
+        vec![Some("a".into()), None],
+    );
+    let out = copy_text(&ExportFormat::Insert(target.unwrap()), &cols, false, &b);
+    let comment = out.lines().next().unwrap();
+    assert!(
+        comment.starts_with("-- Skipped columns not in ") && comment.ends_with(": extra"),
+        "{out}"
+    );
+    // Run as a script, the file only inserts: the name stays inside its quoted identifier.
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(&format!(
+        "CREATE TABLE users (id); CREATE TABLE \"{table}\" (a); {out}"
+    ))
+    .unwrap();
+    let users: i64 = db
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name = 'users'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(users, 1, "users survives: {out}");
+    let a: i64 = db
+        .query_row(&format!("SELECT a FROM \"{table}\""), [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(a, 1, "the row went in");
+}

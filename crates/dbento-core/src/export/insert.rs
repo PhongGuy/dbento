@@ -73,8 +73,11 @@ impl InsertRows {
             }
         }
         let idents: Vec<String> = written.iter().map(|n| quote_ident(engine, n)).collect();
-        let comment = (!skipped.is_empty())
-            .then(|| format!("-- Skipped columns not in {table}: {}", skipped.join(", ")));
+        // The quoted table name may hold a line break, which would end the comment early.
+        let comment = (!skipped.is_empty()).then(|| {
+            let table = one_line(&table);
+            format!("-- Skipped columns not in {table}: {}", skipped.join(", "))
+        });
         let prefix = format!("INSERT INTO {table} ({}) VALUES (", idents.join(", "));
         (
             Self {
@@ -119,7 +122,7 @@ impl InsertRows {
     }
 }
 
-/// A result label on one line, so it cannot end the SQL comment that names it.
+/// A name on one line, so it cannot end the SQL comment that names it.
 fn one_line(name: &str) -> String {
     name.replace("\r\n", " ").replace(['\r', '\n'], " ")
 }
