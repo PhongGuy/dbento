@@ -1,6 +1,6 @@
 //! A streaming RFC 4180 record reader that remembers which fields were quoted.
 
-use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::io::{BufRead, BufReader, Chain, Cursor, ErrorKind, Read};
 
 use super::{CsvOptions, NullMarker, ReadError};
 
@@ -46,7 +46,8 @@ struct FieldBuf {
 
 /// Reads records one at a time from any byte source.
 pub(crate) struct CsvRecords<R> {
-    input: BufReader<R>,
+    /// The cursor holds the opening bytes read while looking for a byte order mark.
+    input: BufReader<Chain<Cursor<Vec<u8>>, R>>,
     delimiter: u8,
     quote: u8,
     limit: usize,
@@ -81,7 +82,7 @@ impl<R: Read> CsvRecords<R> {
             ));
         }
         Ok(Self {
-            input: BufReader::new(input),
+            input: BufReader::new(Cursor::new(Vec::new()).chain(input)),
             delimiter,
             quote,
             limit: RECORD_LIMIT,
@@ -138,20 +139,27 @@ impl<R: Read> CsvRecords<R> {
     }
 
     /// Steps over a byte order mark at the start of the file, still counting it in offsets.
+    /// The first bytes are read straight from the source, however short its reads, and put
+    /// back in front of it when they are not a mark.
     fn skip_bom(&mut self) -> Result<(), ReadError> {
         self.started = true;
-        loop {
-            match self.input.fill_buf() {
-                Ok(buf) if buf.starts_with(BOM) => {
-                    self.input.consume(BOM.len());
-                    self.offset += BOM.len() as u64;
-                    return Ok(());
-                }
-                Ok(_) => return Ok(()),
+        let (front, source) = self.input.get_mut().get_mut();
+        let mut head = Vec::with_capacity(BOM.len());
+        while head.len() < BOM.len() {
+            let mut byte = [0u8];
+            match source.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => head.extend_from_slice(&byte),
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => return Err(ReadError::Io(e.to_string())),
             }
         }
+        if head == BOM {
+            self.offset += BOM.len() as u64;
+        } else {
+            *front = Cursor::new(head);
+        }
+        Ok(())
     }
 
     /// A state machine over single bytes: a delimiter ends a field, LF or CRLF ends a record,
@@ -199,6 +207,10 @@ impl<R: Read> CsvRecords<R> {
                 State::FieldStart | State::Unquoted | State::QuoteInQuoted => {
                     if byte == self.delimiter || ends_line {
                         fields.push(finish(field)?);
+                        // Empty fields cost memory too, so their count is bounded as well.
+                        if fields.len() > self.limit {
+                            return Err(ReadError::RecordTooLarge { limit: self.limit });
+                        }
                         if ends_line {
                             if byte == b'\r' {
                                 self.bump(b'\n');

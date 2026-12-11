@@ -134,6 +134,48 @@ mod reader {
     }
 
     #[test]
+    fn a_record_of_many_empty_fields_passes_the_limit() {
+        let mut r = CsvRecords::new(&b",,,,,,,,,\n"[..], &opts())
+            .unwrap()
+            .with_record_limit(8);
+        assert_eq!(
+            r.next_record(),
+            Some(Err(ReadError::RecordTooLarge { limit: 8 }))
+        );
+    }
+
+    /// A source that hands out one byte per read, as a slow pipe might.
+    struct OneByte<'a>(&'a [u8]);
+    impl std::io::Read for OneByte<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let (Some(&byte), Some(slot)) = (self.0.first(), buf.first_mut()) else {
+                return Ok(0);
+            };
+            *slot = byte;
+            self.0 = &self.0[1..];
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn a_bom_split_across_reads_is_still_skipped() {
+        let read = |input: &'static [u8]| {
+            let mut r = CsvRecords::new(OneByte(input), &opts()).unwrap();
+            std::iter::from_fn(|| r.next_record())
+                .map(|x| {
+                    x.unwrap()
+                        .fields
+                        .into_iter()
+                        .map(|f| f.text)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(read(b"\xef\xbb\xbfid,n\n1,2\n"), [["id", "n"], ["1", "2"]]);
+        assert_eq!(read(b"ab\n"), [["ab"]]);
+    }
+
+    #[test]
     fn null_markers() {
         let v = |text: &str, quoted: bool, null: &NullMarker| {
             field_value(
