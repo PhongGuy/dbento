@@ -14,7 +14,7 @@ use dbento_app::staged::GridRow;
 use dbento_app::value_panel::ValuePanel;
 use dbento_app::value_view::TOO_LARGE_TO_EDIT;
 use dbento_app::value_view::{Declared, IMAGE_LIMITS, ValueKind, ValueTab, copy_cell, prepare};
-use dbento_app::value_view::{HIDDEN_CHARACTERS, JsonCheck, check_json};
+use dbento_app::value_view::{HIDDEN_CHARACTERS, JsonCheck, TOO_DEEP_TO_FORMAT, check_json};
 use dbento_core::{CellRef, EditValue, RelationKind};
 use gpui_kit::component::input::EditorState;
 use gpui_kit::test::TestWindowExt as _;
@@ -1017,4 +1017,63 @@ fn a_draft_kept_across_a_save_says_it_cannot_be_applied(cx: &mut TestAppContext)
     assert_eq!(staged(cx, &o, 0, 4), None);
     m.update(cx, |m, cx| m.rollback(cx));
     wait_idle(cx, &m);
+}
+
+#[gpui_kit::test]
+fn format_changes_only_the_draft(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 1);
+    press(cx, &o, "value-panel-format");
+    assert_eq!(draft_text(cx, &o).as_deref(), Some(DOC_PRETTY));
+    assert!(
+        present(cx, o.win, "value-panel-apply"),
+        "a formatted draft differs"
+    );
+    assert!(nothing_staged(cx, &o));
+    press(cx, &o, "value-panel-discard");
+    settle(cx, &o);
+    assert_eq!(draft_text(cx, &o).as_deref(), Some(DOC));
+    assert!(nothing_staged(cx, &o));
+}
+
+#[gpui_kit::test]
+fn format_says_when_json_is_too_deep(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 4);
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    type_draft(cx, &o, &deep);
+    press(cx, &o, "value-panel-format");
+    assert_eq!(
+        label_of(cx, o.win, "value-panel-error").as_deref(),
+        Some(TOO_DEEP_TO_FORMAT)
+    );
+    assert_eq!(draft_text(cx, &o), Some(deep));
+}
+
+#[gpui_kit::test]
+fn set_null_stages_null_even_on_a_large_value(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 3, 3);
+    press(cx, &o, "value-panel-set-null");
+    assert_eq!(staged(cx, &o, 3, 3), Some(EditValue::Null));
+    select(cx, &o, 1, 3);
+    assert!(!present(cx, o.win, "value-panel-set-null"), "already NULL");
+}
+
+#[gpui_kit::test]
+fn set_null_drops_an_open_draft(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 4);
+    type_draft(cx, &o, "[5]");
+    press(cx, &o, "value-panel-set-null");
+    assert_eq!(staged(cx, &o, 0, 4), Some(EditValue::Null));
+    assert_eq!(pinned(cx, &o), None);
+}
+
+#[gpui_kit::test]
+fn a_read_only_connection_offers_no_set_null_or_format(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "read_only = true");
+    select(cx, &o, 0, 4);
+    assert!(!present(cx, o.win, "value-panel-set-null"));
+    assert!(!present(cx, o.win, "value-panel-format"));
 }

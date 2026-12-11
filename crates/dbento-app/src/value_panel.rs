@@ -22,8 +22,8 @@ use crate::staged::{GridRow, cell_of};
 use crate::tab_model::{SaveState, TabModel};
 use crate::value_view::{
     Declared, DraftCheck, HIDDEN_CHARACTERS, IMAGE_LIMITS, Prepared, PreviewError, RgbaPreview,
-    ValueKind, ValueTab, check_draft, copy_cell, count_label, default_tab, edit_offer, has_hidden,
-    hex_row, hex_row_count, image_caption, prepare, tabs_for,
+    ValueKind, ValueTab, check_draft, copy_cell, count_label, default_tab, edit_offer,
+    format_draft, has_hidden, hex_row, hex_row_count, image_caption, prepare, tabs_for,
 };
 use crate::{theme, ui};
 
@@ -304,6 +304,70 @@ impl ValuePanel {
         self.refresh(cx);
     }
 
+    /// Pretty-prints the draft with `format_draft`; changes only the draft, or says why not.
+    pub fn format(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = self
+            .draft
+            .as_ref()
+            .filter(|d| matches!(d.kind, ValueKind::Json))
+        else {
+            return;
+        };
+        let editor = d.editor.clone();
+        match format_draft(&editor.read(cx).value()) {
+            // Setting the text emits no change event, so the draft is re-checked by hand.
+            Ok(pretty) => {
+                editor.update(cx, |e, cx| e.set_value(pretty, window, cx));
+                self.draft_changed(cx);
+            }
+            Err(why) => {
+                self.action_error = Some(why);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Stages `EditValue::Null` on the shown cell, dropping any draft; false when refused.
+    pub fn set_null(&mut self, cx: &mut Context<Self>) -> bool {
+        let staged = match (self.null_target(cx), self.followed_model(cx)) {
+            (Some(at), Some(model)) => {
+                model.update(cx, |m, cx| m.set_value(at.row, at.col, EditValue::Null, cx))
+            }
+            (None, _) | (_, None) => false,
+        };
+        if !staged {
+            self.action_error = Some(CANNOT_EDIT.to_owned());
+            cx.notify();
+            return false;
+        }
+        self.draft = None;
+        self.action_error = None;
+        self.key = None;
+        self.refresh(cx);
+        true
+    }
+
+    // The cell Set NULL would stage, when the value offers it and the model lets it be set:
+    // the draft's own row while there is a draft, else the shown cell of the current run.
+    fn null_target(&self, cx: &App) -> Option<CursorCell> {
+        let State::Ready(p) = &self.state else {
+            return None;
+        };
+        if !edit_offer(&p.kind, p.cap, self.declared.as_ref()?).set_null {
+            return None;
+        }
+        let model = self.followed_model(cx)?;
+        let m = model.read(cx);
+        let (at, run) = match &self.draft {
+            Some(d) => {
+                let row = draft_row(m, d.at.row, d.row_id)?;
+                (CursorCell { row, ..d.at }, d.run)
+            }
+            None => (self.showing?, self.key?.run),
+        };
+        (m.run_id() == run && model_block(m, &at).is_none()).then_some(at)
+    }
+
     // The followed query tab's model.
     fn followed_model(&self, cx: &App) -> Option<Entity<TabModel>> {
         self.tab.as_ref().map(|t| t.read(cx).model().clone())
@@ -564,22 +628,32 @@ impl ValuePanel {
         cx.notify();
     }
 
-    // The draft's error, warning, Apply and Discard; Apply and Discard only while it differs.
+    // The draft's error and warning, then Format on a JSON draft, Set NULL where the cell takes
+    // it, and Apply and Discard while the draft differs.
     fn actions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let d = self.draft.as_ref()?;
-        let error = self.action_error.clone().or_else(|| match &d.check {
-            DraftCheck::Blocks(why) if d.dirty => Some(why.clone()),
-            DraftCheck::Blocks(_) | DraftCheck::Warns(_) | DraftCheck::Fine => None,
-        });
-        let warns = match &d.check {
-            DraftCheck::Warns(why) if d.dirty => Some(why.as_str()),
-            DraftCheck::Warns(_) | DraftCheck::Blocks(_) | DraftCheck::Fine => None,
+        let d = self.draft.as_ref();
+        let error = self
+            .action_error
+            .clone()
+            .or_else(|| match d.map(|d| (&d.check, d.dirty)) {
+                Some((DraftCheck::Blocks(why), true)) => Some(why.clone()),
+                Some((DraftCheck::Blocks(_) | DraftCheck::Warns(_) | DraftCheck::Fine, _))
+                | None => None,
+            });
+        let warns = match d.map(|d| (&d.check, d.dirty)) {
+            Some((DraftCheck::Warns(why), true)) => Some(why.as_str()),
+            Some((DraftCheck::Warns(_) | DraftCheck::Blocks(_) | DraftCheck::Fine, _)) | None => {
+                None
+            }
         };
-        let warning = [d.hidden.then_some(HIDDEN_CHARACTERS), warns]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join("\n");
+        let warning = [
+            d.is_some_and(|d| d.hidden).then_some(HIDDEN_CHARACTERS),
+            warns,
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n");
         let line = |id: &'static str, text: String, color| {
             div()
                 .id(id)
@@ -590,32 +664,55 @@ impl ValuePanel {
                 .text_color(color)
                 .child(text)
         };
-        let refused = self.draft_block(cx).is_some();
-        let blocked =
-            refused || self.action_error.is_some() || matches!(d.check, DraftCheck::Blocks(_));
-        let buttons = d.dirty.then(|| {
-            div()
-                .flex()
-                .gap_1()
-                .px_3()
-                .py_1()
-                .child(
-                    ui::accessibility_id(Button::new("value-panel-apply"), "value-panel-apply")
-                        .primary()
-                        .xsmall()
-                        .label("Apply")
-                        .disabled(blocked)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.apply(cx);
-                        })),
-                )
-                .child(ui::secondary(
+        let format = d.filter(|d| matches!(d.kind, ValueKind::Json)).map(|_| {
+            ui::secondary(
+                ui::accessibility_id(Button::new("value-panel-format"), "value-panel-format")
+                    .xsmall()
+                    .label("Format")
+                    .on_click(cx.listener(|this, _, window, cx| this.format(window, cx))),
+            )
+        });
+        let set_null = self.null_target(cx).map(|_| {
+            ui::secondary(
+                ui::accessibility_id(Button::new("value-panel-set-null"), "value-panel-set-null")
+                    .xsmall()
+                    .label("Set NULL")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_null(cx);
+                    })),
+            )
+        });
+        let blocked = self.draft_block(cx).is_some()
+            || self.action_error.is_some()
+            || d.is_some_and(|d| matches!(d.check, DraftCheck::Blocks(_)));
+        let apply = d.filter(|d| d.dirty).map(|_| {
+            [
+                ui::accessibility_id(Button::new("value-panel-apply"), "value-panel-apply")
+                    .primary()
+                    .xsmall()
+                    .label("Apply")
+                    .disabled(blocked)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.apply(cx);
+                    })),
+                ui::secondary(
                     ui::accessibility_id(Button::new("value-panel-discard"), "value-panel-discard")
                         .xsmall()
                         .label("Discard")
                         .on_click(cx.listener(|this, _, _, cx| this.discard(cx))),
-                ))
+                ),
+            ]
         });
+        let buttons = [format, set_null]
+            .into_iter()
+            .flatten()
+            .chain(apply.into_iter().flatten())
+            .collect::<Vec<_>>();
+        if error.is_none() && warning.is_empty() && buttons.is_empty() {
+            return None;
+        }
+        let row =
+            (!buttons.is_empty()).then(|| div().flex().gap_1().px_3().py_1().children(buttons));
         Some(
             div()
                 .id("value-panel-actions")
@@ -628,7 +725,7 @@ impl ValuePanel {
                     (!warning.is_empty())
                         .then(|| line("value-panel-warning", warning, cx.theme().warning)),
                 )
-                .children(buttons)
+                .children(row)
                 .into_any_element(),
         )
     }
