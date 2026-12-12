@@ -134,8 +134,8 @@ fn the_idle_warning_offers_keep_open(cx: &mut TestAppContext) {
 }
 
 // Resizes the window and draws a few frames, since the toolbar collapses one level per frame.
-fn resize(cx: &mut TestAppContext, win: AnyWindowHandle, w: f32, h: f32) {
-    cx.simulate_window_resize(win, size(px(w), px(h)));
+fn resize(cx: &mut TestAppContext, win: AnyWindowHandle, w: f32) {
+    cx.simulate_window_resize(win, size(px(w), px(600.)));
     for _ in 0..(TOOLBAR_LEVELS + 2) {
         cx.update_window(win, |_, w, cx| w.render_frame(cx))
             .unwrap();
@@ -143,32 +143,80 @@ fn resize(cx: &mut TestAppContext, win: AnyWindowHandle, w: f32, h: f32) {
     }
 }
 
-fn bounds(cx: &mut TestAppContext, win: AnyWindowHandle, id: &'static str) -> Bounds<Pixels> {
+fn bounds(
+    cx: &mut TestAppContext,
+    win: AnyWindowHandle,
+    id: &'static str,
+) -> Option<Bounds<Pixels>> {
     cx.update_window(win, move |_, w, cx| {
         w.render_frame(cx);
         w.try_find(id).map(|e| e.bounds())
     })
     .unwrap()
-    .unwrap_or_else(|| panic!("no {id}"))
 }
 
-// Asserts each of `ids` lies inside the toolbar, with some width, at a window `w` wide.
-fn in_view(cx: &mut TestAppContext, win: AnyWindowHandle, w: f32, ids: &[&'static str]) {
-    resize(cx, win, w, 600.);
-    let bar = bounds(cx, win, "query-toolbar");
+// Whether `inner` lies wholly within `outer`, allowing for rounding.
+fn inside(inner: Bounds<Pixels>, outer: Bounds<Pixels>) -> bool {
+    let e = px(0.5);
+    inner.size.width > e
+        && inner.left() >= outer.left() - e
+        && inner.right() <= outer.right() + e
+        && inner.top() >= outer.top() - e
+        && inner.bottom() <= outer.bottom() + e
+}
+
+// The toolbar items a transaction must not push out of view.
+const LEAD: [&str; 4] = [
+    "query-connection",
+    "production-band",
+    "run-split",
+    "conn-reconnect",
+];
+
+// Which of LEAD show in full inside the toolbar at a window `w` wide.
+fn lead_shown(cx: &mut TestAppContext, win: AnyWindowHandle, w: f32) -> Vec<&'static str> {
+    resize(cx, win, w);
+    let bar = bounds(cx, win, "query-toolbar").expect("a toolbar");
+    LEAD.into_iter()
+        .filter(|id| bounds(cx, win, id).is_some_and(|b| inside(b, bar)))
+        .collect()
+}
+
+// Asserts each of `ids` lies wholly inside the window, the tab area and the transaction row at
+// a window `w` wide, and returns which of LEAD show.
+fn txn_in_view(
+    cx: &mut TestAppContext,
+    win: AnyWindowHandle,
+    w: f32,
+    ids: &[&'static str],
+) -> Vec<&'static str> {
+    let lead = lead_shown(cx, win, w);
+    let view = cx
+        .update_window(win, |_, w, _| {
+            Bounds::new(Default::default(), w.viewport_size())
+        })
+        .unwrap();
+    let tabs = bounds(cx, win, "tab-area").expect("a tab area");
+    let row = bounds(cx, win, "txn-row").expect("the transaction row");
+    assert!(
+        inside(row, view) && inside(row, tabs),
+        "at {w} the row {row:?} is cut"
+    );
     for id in ids {
-        let b = bounds(cx, win, id);
+        let b = bounds(cx, win, id).unwrap_or_else(|| panic!("at {w} no {id}"));
         assert!(
-            b.size.width > px(0.5) && b.left() >= bar.left() && b.right() <= bar.right() + px(0.5),
-            "at {w} wide {id} {b:?} is outside the toolbar {bar:?}"
+            inside(b, view) && inside(b, tabs) && inside(b, row),
+            "at {w} {id} {b:?} is outside the row {row:?} or the tab area {tabs:?}"
         );
     }
+    lead
 }
 
 #[gpui_kit::test]
-fn a_narrow_toolbar_keeps_commit_roll_back_and_reconnect_in_view(cx: &mut TestAppContext) {
-    // A fenced tab with an open transaction: the rest of the toolbar gives way first.
-    let o = opened(cx, T, MANUAL, 0);
+fn every_transaction_control_stays_in_view_down_to_the_narrowest_window(cx: &mut TestAppContext) {
+    // A production tab with an open transaction whose settings then changed under it.
+    let red = format!("color = \"red\"\n{MANUAL}");
+    let o = opened(cx, T, &red, 0);
     let m = o.model(cx);
     let (base, offset) = (SystemTime::now(), Arc::new(AtomicU64::new(0)));
     let off = Arc::clone(&offset);
@@ -180,21 +228,40 @@ fn a_narrow_toolbar_keeps_commit_roll_back_and_reconnect_in_view(cx: &mut TestAp
     o.run(cx, "SELECT 1");
     o.idle(cx);
     shown(cx, &o);
-    rewrite(&o.fx, &format!("{MANUAL}\nstatement_timeout = \"1s\""), "");
+    rewrite(&o.fx, &format!("{red}\nstatement_timeout = \"1s\""), "");
     reload(cx, o.win);
-    let ids = [
-        "txn-indicator",
-        "txn-commit",
-        "txn-rollback",
-        "conn-reconnect",
-    ];
-    for w in [1200., 900., 700.] {
-        in_view(cx, o.win, w, &ids);
-    }
-    // The idle warning and Keep open join them without pushing any out.
+    assert!(present(cx, o.win, "conn-reconnect"));
+    let (min_w, _) = dbento_app::app::MIN_WINDOW;
+    let widths = [1200., 900., 700., min_w];
+    let ids = ["txn-indicator", "txn-commit", "txn-rollback"];
+    let plain: Vec<_> = widths
+        .iter()
+        .map(|w| txn_in_view(cx, o.win, *w, &ids))
+        .collect();
+    // The idle warning and Keep open join them.
     offset.store(14 * 60, Ordering::SeqCst);
     cx.executor().advance_clock(TXN_TICK);
     cx.run_until_parked();
     let all = [&ids[..], &["txn-idle-warning", "txn-keep-open"]].concat();
-    in_view(cx, o.win, 900., &all);
+    let warned: Vec<_> = widths
+        .iter()
+        .map(|w| txn_in_view(cx, o.win, *w, &all))
+        .collect();
+    // With the transaction gone, the toolbar shows the same lead items at each width.
+    click_id(cx, o.win, "txn-rollback");
+    wait_real(cx, "the indicator to go", |cx| {
+        !present(cx, o.win, "txn-indicator")
+    });
+    assert!(!present(cx, o.win, "txn-row"));
+    for (i, w) in widths.iter().enumerate() {
+        let none = lead_shown(cx, o.win, *w);
+        assert_eq!(
+            plain[i], none,
+            "at {w} an open transaction changes the toolbar"
+        );
+        assert_eq!(
+            warned[i], none,
+            "at {w} the idle warning changes the toolbar"
+        );
+    }
 }

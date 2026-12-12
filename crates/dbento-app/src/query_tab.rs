@@ -1782,57 +1782,42 @@ impl QueryTab {
 
 impl EventEmitter<QueryTabEvent> for QueryTab {}
 
-// The toolbar's lead items, gathered so they can sit in the row or in one group.
-#[derive(Default)]
-struct Items(Vec<AnyElement>);
-
-impl ParentElement for Items {
-    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
-        self.0.extend(elements);
-    }
-}
-
-impl Items {
-    fn when(self, cond: bool, then: impl FnOnce(Self) -> Self) -> Self {
-        if cond { then(self) } else { self }
-    }
-}
-
 impl QueryTab {
     // The note that the session no longer matches dbento.toml, with Reconnect when the
-    // connection still exists; nothing while the session is current. They are separate toolbar
-    // items, so the note truncates while Reconnect keeps its width.
-    fn chip(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let Some(fence) = self.state.fence() else {
-            return Vec::new();
-        };
-        let text = fence_text(fence);
+    // connection still exists; None while the session is current.
+    fn chip(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let text = fence_text(self.state.fence()?);
         let warning = cx.theme().warning;
         let reconnect = matches!(self.state, ConnState::Changed { .. }).then(|| {
             Button::new("conn-reconnect")
                 .outline()
                 .compact()
-                .ml_1()
                 .label("Reconnect")
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(QueryTabEvent::Reconnect)))
-                .into_any_element()
         });
-        let chip = ui::chip_base(cx)
-            .id("conn-chip")
-            .role(Role::Status)
-            .aria_label(text)
-            .test_support()
-            .flex_shrink(1.)
-            .min_w(CHIP_MIN)
-            .overflow_hidden()
-            .border_color(warning)
-            .text_color(warning)
-            .child(div().min_w_0().truncate().child(text))
-            .tooltip(move |window, cx| theme::tooltip(text, window, cx));
-        [chip.into_any_element()]
-            .into_iter()
-            .chain(reconnect)
-            .collect()
+        Some(
+            div()
+                .flex()
+                .flex_shrink(1.)
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .child(
+                    ui::chip_base(cx)
+                        .id("conn-chip")
+                        .role(Role::Status)
+                        .aria_label(text)
+                        .test_support()
+                        .flex_shrink(1.)
+                        .min_w(CHIP_MIN)
+                        .overflow_hidden()
+                        .border_color(warning)
+                        .text_color(warning)
+                        .child(div().min_w_0().truncate().child(text))
+                        .tooltip(move |window, cx| theme::tooltip(text, window, cx)),
+                )
+                .children(reconnect),
+        )
     }
 }
 
@@ -1908,16 +1893,15 @@ impl QueryTab {
             )
     }
 
-    // The open transaction: how long and how many statements, Commit and Roll back, and the
-    // idle countdown with Keep open, as separate toolbar items so only the indicator truncates.
-    // None while nothing is open.
+    // The row under the toolbar while a transaction is open: how long and how many statements,
+    // Commit and Roll back, and the idle countdown with Keep open. A narrow window wraps it onto
+    // more lines rather than clipping a control. None while nothing is open.
     fn txn_status(
         &self,
         bar: TxnBar,
         production: bool,
-        labelled: bool,
         cx: &mut Context<Self>,
-    ) -> Option<Vec<AnyElement>> {
+    ) -> Option<impl IntoElement + use<>> {
         if !bar.report.open() {
             return None;
         }
@@ -1960,15 +1944,7 @@ impl QueryTab {
                 again.update(cx, |m, cx| m.end_txn(false, cx));
             }));
         let idle = bar.warning.map(|left| {
-            // Unlabelled, the countdown keeps only its seconds; the full sentence stays as the
-            // label and the tooltip.
             let says: SharedString = format!("Rolls back in {} s", left.as_secs()).into();
-            let shown: SharedString = if labelled {
-                says.clone()
-            } else {
-                format!("{} s", left.as_secs()).into()
-            };
-            let tip = says.clone();
             h_flex()
                 .flex_none()
                 .gap_1()
@@ -1980,8 +1956,7 @@ impl QueryTab {
                         .test_support()
                         .whitespace_nowrap()
                         .text_color(warning)
-                        .child(shown)
-                        .tooltip(move |window, cx| theme::tooltip(tip.clone(), window, cx)),
+                        .child(says),
                 )
                 .child(
                     ui::accessibility_id(Button::new("txn-keep-open"), "txn-keep-open")
@@ -1994,14 +1969,23 @@ impl QueryTab {
                         })),
                 )
         });
-        let fixed = [commit.into_any_element(), rollback.into_any_element()];
-        let idle = idle.map(IntoElement::into_any_element);
+        let border = cx.theme().border;
         Some(
-            [indicator.into_any_element()]
-                .into_iter()
-                .chain(fixed)
-                .chain(idle)
-                .collect(),
+            h_flex()
+                .id("txn-row")
+                .test_support()
+                .flex_none()
+                .flex_wrap()
+                .min_h(px(32.))
+                .py_1()
+                .px_2()
+                .gap_1()
+                .border_b_1()
+                .border_color(border)
+                .child(indicator)
+                .child(commit)
+                .child(rollback)
+                .children(idle),
         )
     }
 }
@@ -2302,8 +2286,7 @@ impl Render for QueryTab {
         if let Some(c) = self.conn.effective_color() {
             toolbar = toolbar.aria_label(color_name(c));
         }
-        let txn_open = txn.report.open();
-        let lead = Items::default()
+        let row = row
             // The connection and its safety badges lead, so the tab says where it runs first.
             .child(connection)
             .children(badge)
@@ -2459,48 +2442,9 @@ impl Render for QueryTab {
                         cx.notify();
                     })),
             )
-            .child(self.txn_switch(&txn, closed, cx));
-        // While a transaction is open the items up to the mode switch form one group that gives
-        // way last and clips, so Commit, Roll back and Reconnect stay in view.
-        let row = if txn_open {
-            row.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .h_full()
-                    .flex_shrink(0.001)
-                    .min_w_0()
-                    .overflow_hidden()
-                    .children(lead.0),
-            )
-        } else {
-            row.children(lead.0)
-        };
-        let row = row
+            .child(self.txn_switch(&txn, closed, cx))
             .child(div().flex_1())
-            .children(
-                self.txn_status(txn, production, labelled, cx)
-                    .into_iter()
-                    .flatten(),
-            )
-            .map(|row| {
-                // With no transaction open the lead keeps its items, so the fence note and
-                // Reconnect share one shrinking group, as before, and Reconnect is cut first.
-                if txn_open || chip.is_empty() {
-                    row.children(chip)
-                } else {
-                    row.child(
-                        div()
-                            .flex()
-                            .flex_shrink(1.)
-                            .min_w_0()
-                            .items_center()
-                            .gap_1()
-                            .children(chip),
-                    )
-                }
-            })
+            .children(chip)
             .children(run_summary);
         let toolbar = toolbar
             .flex()
@@ -2590,6 +2534,7 @@ impl Render for QueryTab {
             .min_h_0()
             .relative()
             .child(toolbar)
+            .children(self.txn_status(txn, production, cx))
             .children(self.disk_row(cx))
             .when_some(object, |d, pane| {
                 let editor = self.object_editor.as_ref().map(|(_, e)| e.clone());
