@@ -2,7 +2,8 @@
 //! session refuses, the idle clock, and the words the tab shows.
 use dbento_app::txn::{
     IDLE_ROLLBACK, IDLE_WARNING, IdleClock, IdleStep, MODE_BROWSE, MODE_READ_ONLY, TabTxn,
-    TxnOutcome, TxnReport, TxnTrack, elapsed_text, indicator_text, lost_text, mode_blocked,
+    TxnOutcome, TxnReport, TxnTrack, elapsed_text, ended_text, indicator_text, lost_text,
+    mode_blocked,
 };
 use dbento_core::{Engine, TransactionMode, TxnState};
 use std::time::{Duration, SystemTime};
@@ -286,4 +287,16 @@ fn the_words_the_tab_shows() {
         "Transaction lost: the connection dropped, so its 2 statements were rolled back and the session's settings were reset. Run again to go on."
     );
     assert!(lost_text(1).contains("its 1 statement was rolled back"));
+}
+
+#[test]
+fn the_ended_notice_names_the_ending_statement_and_the_first_not_run() {
+    assert_eq!(
+        ended_text(Engine::Sqlite, 2),
+        "The transaction ended at statement 2; statements 3 onward did not run. Run them again to continue in a new transaction."
+    );
+    assert_eq!(
+        ended_text(Engine::Postgres, 1),
+        "The transaction ended at statement 1; statements 2 onward did not run. Run them again to continue in a new transaction."
+    );
 }

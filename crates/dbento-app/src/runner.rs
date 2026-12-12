@@ -304,7 +304,7 @@ pub enum Event {
         statements: u64,
     },
     /// Manual mode stopped the run before statement `stmt`: the transaction had ended, so
-    /// that statement and every later one did not run. Sent just before `RunDone`.
+    /// that statement and every later one did not run. Sent before `RunDone`.
     TransactionEnded {
         run_id: u64,
         stmt: usize,

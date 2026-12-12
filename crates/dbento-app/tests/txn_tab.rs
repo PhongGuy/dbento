@@ -4,7 +4,7 @@ use crate::support::{Fx, fixture, init_tokio, ready, spec, wait_prompt, wait_rea
 use dbento_app::runner::Event;
 use dbento_app::tab_model::{Fence, SaveState, TabModel};
 use dbento_app::txn::{self, IDLE_ROLLED_BACK, SAVE_IN_TXN, TXN_TICK, TxnOutcome, lost_text};
-use dbento_core::{TransactionMode, TxnState};
+use dbento_core::{Engine, TransactionMode, TxnState};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -271,4 +271,29 @@ fn the_idle_rollback_warns_a_minute_ahead_and_keep_open_restarts_it(cx: &mut Tes
         Some(IDLE_ROLLED_BACK.to_owned())
     );
     assert_eq!(rows(&fx), 1);
+}
+
+#[gpui_kit::test]
+fn a_commit_mid_script_stops_the_run_and_the_tab_says_where(cx: &mut TestAppContext) {
+    let fx = fixture(T, MANUAL);
+    let m = model(cx, &fx);
+    m.update(cx, |m, cx| {
+        m.run(
+            "INSERT INTO t VALUES (2, 'b'); COMMIT; INSERT INTO t VALUES (3, 'c')".into(),
+            cx,
+        )
+    });
+    wait_real(cx, "the stop notice", |cx| {
+        m.read_with(cx, |m, _| !m.running() && m.notice().is_some())
+    });
+    assert_eq!(
+        m.read_with(cx, |m, _| m.notice().map(str::to_owned)),
+        Some(txn::ended_text(Engine::Sqlite, 2))
+    );
+    assert!(!m.read_with(cx, |m, _| m.txn().open()));
+    assert_eq!(
+        rows(&fx),
+        2,
+        "the INSERT before the COMMIT is kept; the last never ran"
+    );
 }

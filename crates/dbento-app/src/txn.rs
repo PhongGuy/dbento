@@ -421,6 +421,16 @@ pub fn lost_text(statements: u64) -> String {
     )
 }
 
+/// What the tab says when a manual run stopped before statement `stmt` (0-based) because
+/// the transaction had ended.
+pub fn ended_text(_engine: Engine, stmt: usize) -> String {
+    // Every engine shares this sentence for now; the engine is taken so one can add its own.
+    format!(
+        "The transaction ended at statement {stmt}; statements {} onward did not run. Run them again to continue in a new transaction.",
+        stmt + 1
+    )
+}
+
 fn statements_text(n: u64) -> String {
     if n == 1 {
         "1 statement".to_owned()

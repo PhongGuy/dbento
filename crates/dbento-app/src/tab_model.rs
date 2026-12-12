@@ -1390,6 +1390,9 @@ impl TabModel {
                 since,
             } => self.txn_reported(state, statements, since),
             Event::TransactionLost { statements } => self.txn_lost(statements),
+            Event::TransactionEnded { run_id, stmt } if run_id == self.run_id => {
+                self.txn_ended(stmt);
+            }
             Event::TransactionFailed { message, .. } => self.txn_failed(message),
             Event::SettleFailed { message } => {
                 // A failed commit after the run must not leave its last statement shown as Ok.
