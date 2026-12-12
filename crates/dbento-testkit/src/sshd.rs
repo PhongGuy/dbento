@@ -61,6 +61,10 @@ impl HostCert {
 
 const IMAGE: &str = "dbento-sshd";
 
+/// The base both sshd Dockerfiles build `FROM`; listed in images.txt so CI pre-pulls it.
+/// The Dockerfile literals cannot interpolate it, so a test keeps them in step.
+pub const SSHD_BASE: &str = "docker.io/library/alpine:3.24";
+
 const DOCKERFILE: &str = r#"FROM docker.io/library/alpine:3.24
 RUN apk add --no-cache openssh-server openssh-keygen socat \
  && ssh-keygen -q -t ed25519 -N '' -C '' -f /etc/ssh/ssh_host_ed25519_key \
@@ -724,4 +728,20 @@ async fn forward_in(container: &ContainerAsync<GenericImage>, host: &str, port: 
     })
     .await;
     listen
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_dockerfile_builds_from_the_listed_base() {
+        let froms: Vec<&str> = super::DOCKERFILE
+            .lines()
+            .filter(|l| l.starts_with("FROM "))
+            .collect();
+        assert_eq!(
+            froms,
+            [format!("FROM {}", super::SSHD_BASE)],
+            "sshd Dockerfile base drifted"
+        );
+    }
 }
