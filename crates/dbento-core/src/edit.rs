@@ -1036,6 +1036,10 @@ fn update_entry(
     if !matches!(new.engine, Engine::Postgres | Engine::Mssql) {
         entry.remove("databases");
     }
+    // A hand-written Manual default goes once the form makes it invalid, so the save is not refused.
+    if !new.engine.capabilities().manual_transactions || new.read_only == Some(true) {
+        entry.remove("transaction_mode");
+    }
     Ok(())
 }
 
