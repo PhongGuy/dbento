@@ -1,4 +1,5 @@
 //! The value panel's pure rules: detection, the JSON check, caps, preparation and image decode.
+use crate::support::png;
 use dbento_app::object_view::{MAX_HEX_ROWS, hex_line};
 use dbento_app::record::pretty_json;
 use dbento_app::value_view::{
@@ -178,14 +179,6 @@ fn only_a_whole_view_counts_as_whole() {
     );
 }
 
-fn png(w: u32, h: u32) -> Vec<u8> {
-    let img = image::RgbaImage::from_pixel(w, h, image::Rgba([10, 20, 30, 255]));
-    let mut out = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(img)
-        .write_to(&mut out, image::ImageFormat::Png)
-        .unwrap();
-    out.into_inner()
-}
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffff_u32;
     for &b in data {

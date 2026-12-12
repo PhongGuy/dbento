@@ -119,7 +119,6 @@ async fn json_folds_and_an_image_previews_in_the_value_panel() {
         name(t, "value-panel-image") == Some("PNG \u{b7} 64 \u{d7} 48")
     })
     .await;
-    pilot.call("screenshot", json!({})).await;
     click(&pilot, "value-panel-close").await;
     until(&pilot, "the panel to close", |t| {
         find_node(t, "value-panel").is_none()
@@ -358,7 +357,6 @@ async fn a_json_edit_commits_and_a_second_rolls_back() {
     .await;
 
     edit_and_apply(&pilot, r#"{"b": [2]}"#).await;
-    pilot.call("screenshot", json!({})).await;
     click(&pilot, "save-edits").await;
     until(&pilot, "the prompt", |t| {
         find_node(t, "apply-commit").is_some()

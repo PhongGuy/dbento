@@ -82,34 +82,22 @@ pub struct StagedEdits {
     new_marks: BTreeMap<usize, String>,
     /// Values a conflict reload read per loaded row; they replace the staged guard values.
     baseline: BTreeMap<u64, Vec<(String, EditValue)>>,
-    stamp: Stamp,
+    stamp: Ignored<u64>,
     /// One id per inserted row, in `new_rows` order; it stays with its row as others go.
-    new_ids: RowIds,
+    new_ids: Ignored<Vec<u64>>,
 }
 
-/// Inserted-row ids, which never make two edit sets unequal.
-#[derive(Debug, Clone, Default)]
-struct RowIds(Vec<u64>);
-
-impl PartialEq for RowIds {
-    fn eq(&self, _: &Self) -> bool {
-        true
-    }
-}
-
-impl Eq for RowIds {}
-
-/// A change counter that never makes two edit sets unequal.
+/// Bookkeeping `==` ignores, so it never makes two edit sets unequal: the stamp and row ids.
 #[derive(Debug, Clone, Copy, Default)]
-struct Stamp(u64);
+struct Ignored<T>(T);
 
-impl PartialEq for Stamp {
+impl<T> PartialEq for Ignored<T> {
     fn eq(&self, _: &Self) -> bool {
         true
     }
 }
 
-impl Eq for Stamp {}
+impl<T> Eq for Ignored<T> {}
 
 // One process-wide counter, so a stamp is unique across tabs and undo snapshots.
 static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
@@ -122,7 +110,7 @@ impl StagedEdits {
 
     // Every mutating method calls this first, whether or not it changes anything.
     fn touch(&mut self) {
-        self.stamp = Stamp(NEXT_STAMP.fetch_add(1, Ordering::Relaxed));
+        self.stamp = Ignored(NEXT_STAMP.fetch_add(1, Ordering::Relaxed));
     }
 
     /// The number of staged changes: loaded rows plus inserted rows.

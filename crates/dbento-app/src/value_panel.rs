@@ -38,7 +38,7 @@ pub enum ValuePanelEvent {
 }
 
 /// The cell's shown value: its staged value on the browse result, else the loaded one; None for DEFAULT.
-pub fn shown_cell<'a>(m: &'a TabModel, at: &CursorCell) -> Option<CellRef<'a>> {
+fn shown_cell<'a>(m: &'a TabModel, at: &CursorCell) -> Option<CellRef<'a>> {
     let store = &m.results().get(at.stmt)?.store;
     let browse = at.stmt == 0 && m.browse_result();
     let staged = match at.row {
@@ -54,7 +54,7 @@ pub fn shown_cell<'a>(m: &'a TabModel, at: &CursorCell) -> Option<CellRef<'a>> {
 }
 
 /// Why the model will not let the panel change the cell at `at`, or None.
-pub fn model_block(m: &TabModel, at: &CursorCell) -> Option<&'static str> {
+fn model_block(m: &TabModel, at: &CursorCell) -> Option<&'static str> {
     if let Some(block) = m.edit_block() {
         Some(block.reason())
     } else if !m.editable() || at.stmt != 0 {
@@ -65,6 +65,16 @@ pub fn model_block(m: &TabModel, at: &CursorCell) -> Option<&'static str> {
         Some("This column cannot be edited")
     } else {
         None
+    }
+}
+
+// An editor shaped for its content: JSON folds and scrolls sideways, text wraps unfolded.
+fn editor_for(json: bool, window: &mut Window, cx: &mut Context<EditorState>) -> EditorState {
+    let state = EditorState::new(window, cx);
+    if json {
+        state.language("json").folding(true).soft_wrap(false)
+    } else {
+        state.folding(false).soft_wrap(true)
     }
 }
 
@@ -319,6 +329,8 @@ impl ValuePanel {
     pub fn discard(&mut self, cx: &mut Context<Self>) {
         self.draft = None;
         self.action_error = None;
+        self.format_error = None;
+        self.file_error = None;
         self.key = None;
         self.refresh(cx);
     }
@@ -736,13 +748,9 @@ impl ValuePanel {
         }
         .unwrap_or_default();
         let editor = cx.new(|cx| {
-            let state = EditorState::new(window, cx);
-            let state = if json {
-                state.language("json").folding(true).soft_wrap(false)
-            } else {
-                state.folding(false).soft_wrap(true)
-            };
-            let mut state = state.line_number(false).default_value(text);
+            let mut state = editor_for(json, window, cx)
+                .line_number(false)
+                .default_value(text);
             state.set_readonly(true, cx);
             state
         });
@@ -787,13 +795,7 @@ impl ValuePanel {
         let json = matches!(kind, ValueKind::Json);
         // Typed text lands as typed: no auto-closed brackets, no indent added on Enter.
         let editor = cx.new(|cx| {
-            let state = EditorState::new(window, cx);
-            let state = if json {
-                state.language("json").folding(true).soft_wrap(false)
-            } else {
-                state.folding(false).soft_wrap(true)
-            };
-            state
+            editor_for(json, window, cx)
                 .auto_close(false)
                 .smart_indent(false)
                 .line_number(false)

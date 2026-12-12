@@ -709,7 +709,7 @@ pub fn edit_offer(kind: &ValueKind, cap: ViewCap, declared: &Declared) -> EditOf
 }
 
 /// Binary or Image kind, or a column named bytea (by `is_bytea`) or blob, any case.
-pub fn is_binary_column(kind: &ValueKind, declared: &Declared) -> bool {
+fn is_binary_column(kind: &ValueKind, declared: &Declared) -> bool {
     matches!(kind, ValueKind::Binary | ValueKind::Image(_))
         || declared.is_bytea()
         || declared.name.eq_ignore_ascii_case("blob")

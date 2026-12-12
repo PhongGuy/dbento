@@ -1,8 +1,8 @@
 //! The value panel: its dock slot, toggles, following the cursor, views and image lifetime.
 use crate::support;
 use crate::support::{
-    Opened, click_id, fixture, label_of, launched, opened, palette_pick, palette_rows, present,
-    ready, value_of, wait_idle, wait_prompt, wait_real,
+    Opened, click_id, fixture, label_of, launched, opened, palette_pick, palette_rows, png,
+    present, ready, value_of, wait_idle, wait_prompt, wait_real,
 };
 use dbento_app::app::{AppPaths, SavedState, start};
 use dbento_app::launch::Target;
@@ -12,9 +12,10 @@ use dbento_app::persist::{load_json, save_json};
 use dbento_app::results_pane::{CursorCell, ResultView, ResultsPane};
 use dbento_app::staged::GridRow;
 use dbento_app::value_panel::ValuePanel;
-use dbento_app::value_view::{Declared, IMAGE_LIMITS, ValueKind, ValueTab, copy_cell, prepare};
-use dbento_app::value_view::{HIDDEN_CHARACTERS, JsonCheck, TOO_DEEP_TO_FORMAT, check_json};
-use dbento_app::value_view::{REPLACE_FILE_CAP, TOO_LARGE_TO_EDIT};
+use dbento_app::value_view::{
+    Declared, HIDDEN_CHARACTERS, IMAGE_LIMITS, JsonCheck, REPLACE_FILE_CAP, TOO_DEEP_TO_FORMAT,
+    TOO_LARGE_TO_EDIT, ValueKind, ValueTab, check_json, copy_cell, prepare,
+};
 use dbento_core::{CellRef, EditValue, RelationKind};
 use gpui_kit::component::input::EditorState;
 use gpui_kit::test::TestWindowExt as _;
@@ -171,14 +172,6 @@ fn the_inspector_header_opens_the_value_panel(cx: &mut TestAppContext) {
     );
 }
 
-fn png(w: u32, h: u32) -> Vec<u8> {
-    let img = image::RgbaImage::from_pixel(w, h, image::Rgba([10, 20, 30, 255]));
-    let mut out = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(img)
-        .write_to(&mut out, image::ImageFormat::Png)
-        .unwrap();
-    out.into_inner()
-}
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -1048,6 +1041,28 @@ fn format_says_when_json_is_too_deep(cx: &mut TestAppContext) {
         Some(TOO_DEEP_TO_FORMAT)
     );
     assert_eq!(draft_text(cx, &o), Some(deep));
+}
+
+#[gpui_kit::test]
+fn discard_clears_a_stale_format_error_once_the_cursor_cell_is_gone(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 4);
+    type_draft(cx, &o, &format!("{}{}", "[".repeat(200), "]".repeat(200)));
+    press(cx, &o, "value-panel-format");
+    assert!(present(cx, o.win, "value-panel-error"), "format refused");
+    // The changed draft holds the panel while the selection goes away under it.
+    let table = pane(cx, &o).read_with(cx, |p, _| p.table().clone());
+    cx.update_window(o.win, |_, _, cx| {
+        table.update(cx, |t, cx| t.clear_selection(cx))
+    })
+    .unwrap();
+    press(cx, &o, "value-panel-discard");
+    settle(cx, &o);
+    assert!(draft(cx, &o).is_none(), "the draft is dropped");
+    assert!(
+        !present(cx, o.win, "value-panel-error"),
+        "the format error outlived its draft"
+    );
 }
 
 #[gpui_kit::test]
