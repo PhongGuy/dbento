@@ -278,3 +278,124 @@ async fn measure_value_panel_caps() {
     assert!(colours.len() > 16, "the 2048 px preview did not paint");
     assert_eq!(pilot.ok("close", json!({})).await["exit_code"], json!(0));
 }
+
+/// The first cell of `sql`'s first row, as text.
+async fn scalar(ws: &Path, sql: &str) -> String {
+    let w = dbento_core::Workspace::open(ws).unwrap();
+    let conn = w.declared("lite").unwrap();
+    let mut s = dbento_core::connect(&w, conn, None, Default::default())
+        .await
+        .unwrap();
+    let mut out = None;
+    {
+        let mut script = s.script(sql);
+        let mut stream = script
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .execute(Default::default())
+            .await
+            .unwrap();
+        while let Some(b) = stream.next_batch().await.unwrap() {
+            if out.is_none() && !b.is_empty() {
+                out = Some(match b.cell(0, 0) {
+                    dbento_core::CellRef::Text(t) => t.to_owned(),
+                    other => format!("{other:?}"),
+                });
+            }
+        }
+    }
+    s.close().await.unwrap();
+    out.expect("a row")
+}
+/// Replaces the draft's text with `text` and applies it.
+async fn edit_and_apply(pilot: &Pilot, text: &str) {
+    click(pilot, "value-panel-json").await;
+    pilot.ok("key", json!({ "keys": "ctrl-a" })).await;
+    pilot.ok("type", json!({ "text": text })).await;
+    until(pilot, "the Apply button", |t| {
+        find_node(t, "value-panel-apply").is_some()
+    })
+    .await;
+    click(pilot, "value-panel-apply").await;
+    until(pilot, "the staged edit", |t| {
+        name(t, "pending-changes") == Some("1 pending change")
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_json_edit_commits_and_a_second_rolls_back() {
+    let ws = sqlite_workspace();
+    exec(
+        ws.path(),
+        r#"CREATE TABLE v(id INTEGER PRIMARY KEY, j JSON); INSERT INTO v VALUES (1, '{"a": 1}');"#,
+    )
+    .await;
+    let pilot = Pilot::start().await;
+    pilot.ok("launch", launch_args("headless", ws.path())).await;
+    click(&pilot, "connection-toggle-lite").await;
+    until(&pilot, "the table row", |t| {
+        name(t, "tree-row-2") == Some("lite.main.v")
+    })
+    .await;
+    pilot
+        .ok(
+            "click",
+            json!({ "target": { "id": ["tree-row-2"] }, "count": 2 }),
+        )
+        .await;
+    until(&pilot, "one row", |t| {
+        name(t, "footer-rows") == Some("1 row")
+    })
+    .await;
+    pilot.ok("key", json!({ "keys": "ctrl-shift-j" })).await;
+    click_cell(&pilot, "cell-0-1").await;
+    until(&pilot, "the draft", |t| {
+        find_node(t, "value-panel-json").is_some()
+    })
+    .await;
+
+    edit_and_apply(&pilot, r#"{"b": [2]}"#).await;
+    pilot.call("screenshot", json!({})).await;
+    click(&pilot, "save-edits").await;
+    until(&pilot, "the prompt", |t| {
+        find_node(t, "apply-commit").is_some()
+    })
+    .await;
+    click(&pilot, "apply-commit").await;
+    // The exact text proves no bracket or quote was paired by the editor while typing.
+    until(&pilot, "the committed browse", |t| {
+        name(t, "cell-0-1") == Some(r#"{"b": [2]}"#) && find_node(t, "pending-changes").is_none()
+    })
+    .await;
+    assert_eq!(
+        scalar(ws.path(), "SELECT j FROM v WHERE id = 1").await,
+        r#"{"b": [2]}"#
+    );
+
+    // A second edit rolled back leaves the committed value in the database.
+    click_cell(&pilot, "cell-0-1").await;
+    until(&pilot, "the draft", |t| {
+        find_node(t, "value-panel-json").is_some()
+    })
+    .await;
+    edit_and_apply(&pilot, "[0]").await;
+    click(&pilot, "save-edits").await;
+    until(&pilot, "the prompt", |t| {
+        find_node(t, "apply-rollback").is_some()
+    })
+    .await;
+    click(&pilot, "apply-rollback").await;
+    until(&pilot, "the prompt to close", |t| {
+        find_node(t, "apply-rollback").is_none()
+    })
+    .await;
+    assert_eq!(
+        scalar(ws.path(), "SELECT j FROM v WHERE id = 1").await,
+        r#"{"b": [2]}"#
+    );
+    assert_eq!(pilot.ok("close", json!({})).await["exit_code"], json!(0));
+    pilot.assert_bus_untouched();
+}
