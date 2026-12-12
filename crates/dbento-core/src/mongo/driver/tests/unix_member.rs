@@ -21,6 +21,10 @@ use crate::ssh::socks::SocksEndpoint;
 /// How long the monitors get to see the advertised member after the first command.
 const SETTLE: Duration = Duration::from_secs(2);
 
+/// How long the fake primary holds its replies waiting for the seed socket's first dial; below
+/// the five second server selection timeout so a miss still fails as "never dialled".
+const SEED_DIAL_GATE: Duration = Duration::from_secs(4);
+
 // A primary of set `rs0` at `me` that reports `hosts` as the set's members.
 fn primary_hello(me: &str, hosts: &RawArrayBuf) -> RawDocumentBuf {
     rawdoc! {
@@ -423,17 +427,25 @@ async fn a_named_socket_seed_the_primary_lists_again_is_dialled_again() {
     // The primary lists only itself until `lists_socket` is set, then the socket as well.
     let lists_socket = Arc::new(AtomicBool::new(false));
     let toggle = Arc::clone(&lists_socket);
+    let accepts_gate = Arc::clone(&accepts);
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let (tcp, sock, toggle) = (tcp.clone(), sock.clone(), Arc::clone(&toggle));
-            tokio::spawn(serve_hello(stream, move || {
-                let mut hosts = RawArrayBuf::new();
-                hosts.push(tcp.as_str());
-                if toggle.load(Ordering::SeqCst) {
-                    hosts.push(sock.as_str());
-                }
-                primary_hello(&tcp, &hosts)
-            }));
+            let seed_dials = Arc::clone(&accepts_gate);
+            // Hold the reply until the seed socket has been dialled: the first reply drops the
+            // seed from the set, and a dropped server's monitor never dials at all.
+            tokio::spawn(async move {
+                let _ = accepted_more_than(&seed_dials, 0, SEED_DIAL_GATE).await;
+                serve_hello(stream, move || {
+                    let mut hosts = RawArrayBuf::new();
+                    hosts.push(tcp.as_str());
+                    if toggle.load(Ordering::SeqCst) {
+                        hosts.push(sock.as_str());
+                    }
+                    primary_hello(&tcp, &hosts)
+                })
+                .await
+            });
         }
     });
 
@@ -452,8 +464,7 @@ async fn a_named_socket_seed_the_primary_lists_again_is_dialled_again() {
         accepted_more_than(&accepts, 0, Duration::from_secs(10)).await,
         "the seed socket was never dialled"
     );
-    // The primary's reply removes the socket; its monitor is gone once the set has settled.
-    tokio::time::sleep(SETTLE).await;
+    // The ping returned only after the primary's reply removed the seed, so this is the baseline.
     let before = accepts.load(Ordering::SeqCst);
 
     lists_socket.store(true, Ordering::SeqCst);
