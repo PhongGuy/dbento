@@ -494,6 +494,7 @@ impl ImportDialog {
 
     // The JSON options: the two checkboxes that relax a record's keys.
     fn json_rows(&self, this: &WeakEntity<Self>) -> Vec<gpui_kit::AnyElement> {
+        let locked = self.locked();
         let flag = |id: &'static str,
                     label: &'static str,
                     checked: bool,
@@ -503,6 +504,7 @@ impl ImportDialog {
                 .small()
                 .label(label)
                 .checked(checked)
+                .disabled(locked)
                 .on_click(move |&on: &bool, _, cx| {
                     let _ = this.update(cx, |dialog, cx| dialog.change(|f| set(f, on), cx));
                 });
