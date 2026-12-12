@@ -17,6 +17,7 @@ use crate::duckdb::{DuckCancel, DuckDriver};
 #[cfg(feature = "dynamodb")]
 use crate::dynamo::{driver::DynamoSession, stream::DynamoCancel};
 use crate::explain::{ExplainMode, ExplainOutput, ExplainRequest};
+use crate::export::{Availability, ExportError, ExportRefusal, whole_result_export};
 use crate::fkeys::{FkDirection, ForeignKey, pg_foreign_keys, sort_keys, sqlite_foreign_keys};
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 #[cfg(feature = "libsql")]
@@ -586,8 +587,9 @@ pub enum ExecuteError {
         detail: Option<String>,
         /// The server's hint (Postgres).
         hint: Option<String>,
-        /// 0-based byte offset into the statement: the text as sent on Postgres, the trimmed
-        /// `statement_ranges` range text on SQLite.
+        /// 0-based byte offset into the statement: the text as sent on Postgres (the user's
+        /// text for a statement run with parameters), the trimmed `statement_ranges` range
+        /// text on SQLite.
         position: Option<usize>,
     },
     /// The statement ran past the statement timeout.
@@ -601,6 +603,12 @@ pub enum ExecuteError {
     ReadOnlyViolation {
         /// The database's message, or why Dbento refused or reported the batch.
         message: String,
+    },
+    /// Placeholders with no value when the statement was bound, labelled as written.
+    #[error("no value for {}; a parameter never runs as NULL by default", .names.join(", "))]
+    UnboundParameters {
+        /// The placeholders' labels.
+        names: Vec<String>,
     },
     /// The statement is refused without running.
     #[error("unsupported: {reason}")]
@@ -760,6 +768,9 @@ pub(crate) const DRAIN_CAP: Duration = Duration::from_secs(10);
 pub(crate) struct Prepared {
     pub(crate) sql: String,
     pub(crate) classification: Classification,
+    /// The result columns the prepared statement will return, where the driver knows before
+    /// it runs (SQLite, Postgres); `None` elsewhere.
+    pub(crate) column_count: Option<usize>,
 }
 
 /// One event of a running statement.
@@ -1265,6 +1276,17 @@ pub fn read_only_residual(engine: Engine) -> Option<&'static str> {
     }
 }
 
+/// How one statement is held to read-only for a whole-result export.
+#[derive(Debug)]
+pub(crate) enum ReadOnlyMode {
+    /// The session is read-only already.
+    Enforced,
+    /// A writable Postgres session runs the statement in its read-only wrapper.
+    PgWrapper,
+    /// A writable SQLite session has `query_only` on; `saved` is its value before.
+    SqliteQueryOnly { saved: bool },
+}
+
 /// An open connection to one database.
 pub struct Session {
     inner: SessionInner,
@@ -1447,6 +1469,49 @@ impl Session {
         self.engine().capabilities()
     }
 
+    /// Checks `values` with `check_params`, then starts the script with them; empty values is
+    /// [`Session::script`]. Errs `Unsupported` on an engine that does not bind values yet.
+    pub fn script_with<'s>(
+        &'s mut self,
+        sql: &str,
+        values: &crate::ParamValues,
+    ) -> Result<Script<'s>, crate::ParamError> {
+        if values.is_empty() {
+            return Ok(self.script(sql));
+        }
+        let engine = self.engine();
+        crate::check_params(engine, sql, values)?;
+        let inner = match &mut self.inner {
+            SessionInner::Postgres(d) => {
+                ScriptInner::Postgres(d.start_script_with(sql, values.clone()))
+            }
+            SessionInner::Sqlite(d) => {
+                ScriptInner::Sqlite(d.start_script_with(sql, values.clone()))
+            }
+            SessionInner::Mysql(_) | SessionInner::Mssql(_) => {
+                return Err(crate::ParamError::Unsupported { engine });
+            }
+            #[cfg(feature = "duckdb")]
+            SessionInner::Duckdb(_) => return Err(crate::ParamError::Unsupported { engine }),
+            #[cfg(feature = "surrealdb")]
+            SessionInner::Surreal(_) => return Err(crate::ParamError::Unsupported { engine }),
+            #[cfg(feature = "mongodb")]
+            SessionInner::Mongodb(_) => return Err(crate::ParamError::Unsupported { engine }),
+            #[cfg(feature = "redis")]
+            SessionInner::Redis(_) => return Err(crate::ParamError::Unsupported { engine }),
+            #[cfg(feature = "dynamodb")]
+            SessionInner::Dynamodb(_) => return Err(crate::ParamError::Unsupported { engine }),
+            #[cfg(feature = "s3")]
+            SessionInner::S3(_) => return Err(crate::ParamError::Unsupported { engine }),
+            #[cfg(feature = "libsql")]
+            SessionInner::Libsql(_) => return Err(crate::ParamError::Unsupported { engine }),
+        };
+        Ok(Script {
+            inner,
+            _session: PhantomData,
+        })
+    }
+
     /// Starts a script; its statements are prepared one at a time by [`Script::next`].
     pub fn script<'s>(&'s mut self, sql: &str) -> Script<'s> {
         let inner = match &mut self.inner {
@@ -1473,6 +1538,77 @@ impl Session {
             inner,
             _session: PhantomData,
         }
+    }
+
+    /// Settles, then readies the session to run one statement under database-enforced read-only.
+    pub(crate) async fn begin_read_only(&mut self) -> Result<ReadOnlyMode, ExportError> {
+        if whole_result_export(self.engine(), self.read_only, Writes::No) != Availability::Offered {
+            return Err(ExportError::Refused(ExportRefusal::NotEnforced));
+        }
+        // An earlier statement's drain error is that statement's; only a lost session counts.
+        if let Err(e) = self.settle().await
+            && e.closes_session()
+        {
+            return Err(ExportError::SessionLost(e));
+        }
+        if self.read_only.is_some() {
+            return Ok(ReadOnlyMode::Enforced);
+        }
+        // A writable session is offered only on Postgres and SQLite. Postgres cannot wrap a
+        // statement inside the user's own open (or aborted) block, so that is refused.
+        if let SessionInner::Postgres(d) = &mut self.inner {
+            return match d.open_transaction().await {
+                Some(false) => Ok(ReadOnlyMode::PgWrapper),
+                Some(true) | None => Err(ExportError::Refused(ExportRefusal::OpenTransaction)),
+            };
+        }
+        if let SessionInner::Sqlite(d) = &mut self.inner {
+            return match d.query_only(Some(true)).await {
+                Ok(saved) => Ok(ReadOnlyMode::SqliteQueryOnly { saved }),
+                Err(e) if e.closes_session() => Err(ExportError::SessionLost(e)),
+                Err(e) => Err(ExportError::Execute(e)),
+            };
+        }
+        Err(ExportError::Refused(ExportRefusal::NotEnforced))
+    }
+
+    /// A one-statement script in `mode`: Postgres `PgWrapper` forces the read-only wrapper.
+    /// Postgres and SQLite always bind from `values`, so a placeholder without a value fails as
+    /// unbound and a value the statement does not take is ignored; other engines bind nothing.
+    pub(crate) fn read_only_script<'s>(
+        &'s mut self,
+        sql: &str,
+        mode: &ReadOnlyMode,
+        values: &crate::ParamValues,
+    ) -> Script<'s> {
+        if let SessionInner::Postgres(d) = &mut self.inner {
+            let script = if matches!(mode, ReadOnlyMode::PgWrapper) {
+                d.start_read_only_script(sql, values.clone())
+            } else {
+                d.start_script_with(sql, values.clone())
+            };
+            return Script {
+                inner: ScriptInner::Postgres(script),
+                _session: PhantomData,
+            };
+        }
+        if let SessionInner::Sqlite(d) = &mut self.inner {
+            return Script {
+                inner: ScriptInner::Sqlite(d.start_script_with(sql, values.clone())),
+                _session: PhantomData,
+            };
+        }
+        self.script(sql)
+    }
+
+    /// Restores what `begin_read_only` changed (SQLite's saved `query_only`); a no-op otherwise.
+    pub(crate) async fn end_read_only(&mut self, mode: ReadOnlyMode) -> Result<(), ExecuteError> {
+        if let (SessionInner::Sqlite(d), ReadOnlyMode::SqliteQueryOnly { saved }) =
+            (&mut self.inner, mode)
+        {
+            d.query_only(Some(saved)).await?;
+        }
+        Ok(())
     }
 
     /// A handle that cancels this session's running statement from any task or thread.
@@ -2109,6 +2245,15 @@ impl Session {
         if !crate::classify::leading_keyword(&request.sql).eq_ignore_ascii_case("EXPLAIN") {
             return Err(unsupported("an explain request must hold an EXPLAIN"));
         }
+        // A placeholder would reach the server unbound, so explain refuses it with the reason.
+        if matches!(request.engine, Engine::Postgres | Engine::Sqlite)
+            && crate::placeholders(request.engine, &request.statement)
+                .map_or(true, |found| !found.is_empty())
+        {
+            return Err(unsupported(
+                "Explain does not take parameters yet; run the statement instead",
+            ));
+        }
         let (sql, form) = match (&self.inner, request.engine) {
             (SessionInner::Postgres(_), Engine::Postgres)
             | (SessionInner::Sqlite(_), Engine::Sqlite) => (request.sql.clone(), request.mode),
@@ -2319,6 +2464,11 @@ impl<'a> Pending<'a> {
     /// What the statement does, known before it runs.
     pub fn classification(&self) -> &Classification {
         &self.prepared.classification
+    }
+
+    /// How many columns the statement returns, where the engine knows before it runs.
+    pub(crate) fn column_count(&self) -> Option<usize> {
+        self.prepared.column_count
     }
 
     /// Whether no statement follows this one in the script. Nothing runs to find out; a

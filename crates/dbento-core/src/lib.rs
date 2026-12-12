@@ -6,8 +6,9 @@
 #![deny(missing_docs)]
 #![warn(clippy::wildcard_enum_match_arm)]
 
+pub mod export;
 mod value;
-pub use value::{CellRef, ColumnInfo, ColumnSource, DocumentRef, ResultBatch};
+pub use value::{CellRef, ColumnInfo, ColumnSource, DocumentRef, ResultBatch, is_numeric_type};
 
 mod file_open;
 pub use file_open::{
@@ -180,6 +181,10 @@ mod tsql;
 pub use ranges::{result_ranges, statement_count, statement_ranges};
 mod capacity;
 pub use capacity::CapacityUnits;
+mod params;
+pub use params::{
+    ParamError, ParamName, ParamValue, ParamValues, Placeholder, check_params, placeholders,
+};
 mod pool;
 mod proxy_route;
 mod session;
@@ -222,6 +227,8 @@ pub use rowedit::{
 };
 
 pub mod import;
+
+pub mod data_import;
 
 /// The crate version, as reported by `dbento --version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

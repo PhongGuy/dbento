@@ -94,17 +94,7 @@ pub fn staged_display(value: &EditValue) -> (SharedString, bool) {
 /// Whether a column of `type_name` (and Postgres type `pg_oid`, which wins when known)
 /// holds numbers, so its cells align right.
 pub fn is_numeric(type_name: &str, pg_oid: Option<u32>) -> bool {
-    // int2, int4, int8, float4, float8, numeric.
-    const PG_NUMERIC: [u32; 6] = [21, 23, 20, 700, 701, 1700];
-    match pg_oid {
-        Some(oid) => PG_NUMERIC.contains(&oid),
-        None => {
-            let t = type_name.to_ascii_uppercase();
-            ["INT", "REAL", "FLOA", "DOUB", "NUM", "DEC"]
-                .iter()
-                .any(|k| t.contains(k))
-        }
-    }
+    dbento_core::is_numeric_type(type_name, pg_oid)
 }
 
 fn numeric_column(col: &ColumnInfo) -> bool {

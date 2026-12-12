@@ -167,6 +167,7 @@ fn serve_script(
                     Ok(Prepared {
                         classification,
                         sql: text,
+                        column_count: None,
                     })
                 });
                 if matches!(item, Some(Err(_))) {

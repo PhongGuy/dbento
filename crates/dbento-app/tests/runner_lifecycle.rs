@@ -454,7 +454,9 @@ async fn a_run_that_moves_the_search_path_reports_the_schema() {
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
-            | Event::SettleFailed { .. } => None,
+            | Event::SettleFailed { .. }
+            | Event::ExportProgress { .. }
+            | Event::ExportDone { .. } => None,
         })
     };
     r.send(run_cmd(1, "SELECT 1", Some(10)));

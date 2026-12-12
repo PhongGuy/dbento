@@ -33,7 +33,7 @@ Other engines are tracked in the [issue tracker](https://github.com/PhongGuy/dbe
 
 ### A result grid that keeps up
 
-Results stream in as the database sends them, into a virtualized grid that fetches the next batch as you scroll. A row limit (1k, 10k, 100k or 1M rows, or none, with only a memory budget) stops collecting and marks the result truncated. Dbento never rewrites your SQL to add a `LIMIT`, and a type it does not know is shown, never turned into NULL. Copy cells as TSV, CSV, JSON, Markdown or `INSERT` statements, export loaded rows to CSV, TSV or JSON, and step through one row in the record view.
+Results stream in as the database sends them, into a virtualized grid that fetches the next batch as you scroll. A row limit (1k, 10k, 100k or 1M rows, or none, with only a memory budget) stops collecting and marks the result truncated. Dbento never rewrites your SQL to add a `LIMIT`, and a type it does not know is shown, never turned into NULL. Copy cells as TSV, CSV, JSON, Markdown or `INSERT` statements, export loaded rows to CSV, TSV, JSON, JSON Lines, Markdown, SQL `INSERT` or XLSX (pick XLSX for spreadsheets: its cells are never run as formulas), and step through one row in the record view. Export can also run the statement again and stream the whole result straight to a file without loading it, with a progress line and Cancel. The re-run is read-only and the database enforces it: on Postgres and SQLite connections, and on any other SQL or document connection whose read-only mode the database itself enforces, never on Redis, DynamoDB or S3. A statement that writes is never run again. A file is replaced only once every row is written, and the statement timeout covers the whole export.
 
 ### An editor that knows your schema
 
@@ -60,6 +60,8 @@ The NoSQL stores and S3 share the same explorer, editor and grid, each in its ow
 ### Editing you review before it lands
 
 Edit cells, add rows and delete rows in a browsed Postgres, SQLite, MySQL or MariaDB table. Changes are staged, then applied in one transaction with typed parameters, after a prompt that says how many rows they affect and asks you to commit or roll back. Rows without a primary key are found by `ctid` and `xmin` on Postgres and by `rowid` on SQLite. MySQL and MariaDB need a primary key or a unique key on NOT NULL columns, an invisible one included; a table with neither, a view, and a table whose engine cannot roll back, such as MyISAM, are shown but not edited. A row someone else changed or deleted in the meantime is marked instead of overwritten.
+
+Import a CSV file (UTF-8) into a Postgres, SQLite, MySQL or MariaDB table with Import data... in the table's menu in the explorer. Choose the header, delimiter, quote and NULL marker, check the first 20 rows and which column each file column fills, and the rows go in as one transaction; the same prompt then says how many rows were added and asks you to commit or roll back. The database converts every value, and a value it refuses is reported with its record, and with its column when the database names one. An empty unquoted field is NULL and `""` is empty text, as `dbento query --format csv` writes them. On a `read_only` connection the database refuses the import, and a connection that confirms writes, such as a production one, asks before it starts.
 
 In a browsed table, the grid marks primary and foreign key columns, and the row inspector lists the rows a row's foreign keys point at or come from, each a link that opens that table filtered to them.
 
@@ -375,9 +377,19 @@ dbento run report.sql --conn app-dev --format csv > report.csv
 
 On a MongoDB, SurrealDB, Redis, DynamoDB or S3 connection, `dbento query` takes that engine's language instead of SQL (`dbento query assets "ls s3://app-assets/images/"`), and `dbento run` refuses a file whose extension belongs to another language.
 
-Both commands take `--format table|json|csv`, `--max-rows N`, `--read-only`, `--timeout 30s`, and `--yes` to run an `UPDATE` or `DELETE` without `WHERE`, a `DROP`, a `TRUNCATE`, or a write on a connection that confirms writes, without asking. `dbento download <conn> s3://bucket/key -o <file>` saves one S3 object; it refuses to replace an existing file without `--force`, and an object larger than `--max-size` (1GiB by default).
+Both commands take `--format table|json|csv|jsonl|markdown|sql|xlsx`, `--max-rows N`, `--read-only`, `--timeout 30s`, `--param NAME=VALUE` and `--param-null NAME` (see Parameters below), and `--yes` to run an `UPDATE` or `DELETE` without `WHERE`, a `DROP`, a `TRUNCATE`, or a write on a connection that confirms writes, without asking. `--format sql` writes one `INSERT` per row into `--table [SCHEMA.]NAME`, or into the one table a single `SELECT` reads; SQL Server always needs `--table SCHEMA.NAME`. `--format xlsx` needs stdout redirected to a file and one statement; pick it over `csv` for spreadsheets, since its cells are never run as formulas. `dbento download <conn> s3://bucket/key -o <file>` saves one S3 object; it refuses to replace an existing file without `--force`, and an object larger than `--max-size` (1GiB by default).
 
 Every command finds the nearest `dbento.toml` above the working directory, or takes `--workspace <dir>`.
+
+**Parameters.** On Postgres and SQLite, a statement can use placeholders (`:name` and `$1` on Postgres; `:name`, `@name`, `$name`, `?` and `?1` on SQLite) and take their values from `--param NAME=VALUE` or `--param-null NAME`, each repeatable:
+
+```sh
+dbento query app-dev "select * from orders where customer_id = :id" --param id=42
+```
+
+Values are sent to the database as bound parameters, never spliced into the SQL, and nothing is ever bound NULL unless you ask with `--param-null`. NAME is the placeholder as written (`:id`, `$1`), a bare name for a `:name`, or a bare number for a numbered placeholder (`$1`, `?` or `?1`). `$1` and `?1` mean parameter 1 in every statement of the run. A missing, unknown or repeated value, or numbering with a gap, is refused before anything connects (exit 3). Values show up in `ps` and in your shell history, so do not pass secrets this way. Inside `ARRAY[...]`, a `:name` is found only right after the `[` or a `,`: write `ARRAY[:a]`, not `ARRAY[lower(:a)]`.
+
+In the app, Run on a Postgres or SQLite statement with placeholders first asks you for a value for each one, with a NULL checkbox beside it. Dbento remembers the values per saved file (or per unsaved tab) until you quit, so the next run fills them in; they are never written to disk or to the query history. One exception on both the CLI and the app: a database error message can repeat a value you typed, for example one that is not a valid number, and the app keeps that message in the query history like any other error.
 
 ### The desktop app
 

@@ -5,6 +5,9 @@ pub mod ai_pg;
 
 use std::sync::Arc;
 
+use dbento_core::data_import::{
+    ColumnMapping, CsvOptions, FileFormat, ImportError, ImportProgress, ImportRequest, import_file,
+};
 use dbento_core::{
     Applied, ApplyError, CellRef, Change, ChangeOutcome, ConnectError, ConnectionConfig, EditBatch,
     EditTarget, EditValue, ExecuteError, Limits, Outcome, Pending, RelationRef, RowKey, Secret,
@@ -88,6 +91,58 @@ impl Fixture {
     }
 }
 
+/// Writes `text` as `name` in `dir` and returns its path.
+pub fn csv_file(dir: &std::path::Path, name: &str, text: &str) -> std::path::PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, text).unwrap();
+    path
+}
+/// `rows` data rows `i,i` under an `id,n` header.
+pub fn numbered_csv(rows: usize) -> String {
+    (1..=rows).fold(String::from("id,n\n"), |s, i| s + &format!("{i},{i}\n"))
+}
+/// A `width`-column table's DDL (`c1 <ty>`..) and a CSV of `rows` rows whose cells are the row number.
+pub fn wide(table: &str, ty: &str, width: usize, rows: usize) -> (String, String, Vec<String>) {
+    let cols: Vec<String> = (1..=width).map(|i| format!("c{i}")).collect();
+    let ddl = format!(
+        "CREATE TABLE {table}({})",
+        cols.iter()
+            .map(|c| format!("{c} {ty}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let text = (1..=rows).fold(cols.join(",") + "\n", |s, r| {
+        s + &vec![r.to_string(); width].join(",") + "\n"
+    });
+    (ddl, text, cols)
+}
+/// A default-options CSV request with `(file column, table column)` pairs.
+pub fn csv_request(
+    path: std::path::PathBuf,
+    table: RelationRef,
+    p: &[(usize, &str)],
+) -> ImportRequest {
+    let mapping = ColumnMapping::new(p.iter().map(|(i, c)| (*i, (*c).to_owned())).collect());
+    ImportRequest::new(path, FileFormat::Csv(CsvOptions::default()), table, mapping)
+}
+impl Fixture {
+    pub async fn import(
+        &self,
+        req: ImportRequest,
+        progress: &ImportProgress,
+    ) -> Result<Applied, ImportError> {
+        import_file(
+            &self.ws,
+            self.ws.declared("lite").unwrap(),
+            None,
+            SessionOptions::default(),
+            req,
+            progress,
+        )
+        .await
+    }
+}
+
 pub struct PgFixture {
     pub db: dbento_testkit::PgDb,
     pub dir: tempfile::TempDir,
@@ -118,6 +173,21 @@ impl PgFixture {
         connect(&self.ws, self.conn(), Some(self.secret()), opts)
             .await
             .unwrap()
+    }
+    pub async fn import(
+        &self,
+        req: ImportRequest,
+        progress: &ImportProgress,
+    ) -> Result<Applied, ImportError> {
+        import_file(
+            &self.ws,
+            self.conn(),
+            Some(self.secret()),
+            SessionOptions::default(),
+            req,
+            progress,
+        )
+        .await
     }
     pub async fn target(&self, schema: &str, name: &str) -> EditTarget {
         let mut s = self.session(SessionOptions::default()).await;
@@ -319,6 +389,21 @@ impl MyFixture {
     }
     pub fn rel(&self, name: &str) -> RelationRef {
         RelationRef::new(self.db.database(), name)
+    }
+    pub async fn import(
+        &self,
+        req: ImportRequest,
+        progress: &ImportProgress,
+    ) -> Result<Applied, ImportError> {
+        import_file(
+            &self.ws,
+            self.conn(),
+            Some(self.secret()),
+            SessionOptions::default(),
+            req,
+            progress,
+        )
+        .await
     }
     pub async fn target(&self, name: &str) -> EditTarget {
         let mut s = self.session(SessionOptions::default()).await;
@@ -1083,4 +1168,51 @@ impl LqFixture {
             other @ (Cell::Null | Cell::Bytes(_)) => panic!("{other:?}"),
         }
     }
+}
+
+pub fn named(n: &str) -> dbento_core::ParamName {
+    dbento_core::ParamName::Named(n.to_owned())
+}
+
+pub fn num(n: u32) -> dbento_core::ParamName {
+    dbento_core::ParamName::Numbered(n)
+}
+
+/// Values from pairs; `None` is NULL.
+pub fn values(pairs: &[(dbento_core::ParamName, Option<&str>)]) -> dbento_core::ParamValues {
+    let mut v = dbento_core::ParamValues::default();
+    for (name, value) in pairs {
+        v.set(
+            name.clone(),
+            value.map_or(dbento_core::ParamValue::Null, |t| {
+                dbento_core::ParamValue::Text(t.to_owned())
+            }),
+        );
+    }
+    v
+}
+
+/// `run`, through `Session::script_with`.
+pub async fn run_with(
+    session: &mut Session,
+    sql: &str,
+    vals: &dbento_core::ParamValues,
+    limits: Limits,
+) -> Vec<Result<Ran, ExecuteError>> {
+    let mut out = Vec::new();
+    let mut script = session
+        .script_with(sql, vals)
+        .expect("the values fit the script");
+    while let Some(next) = script.next().await {
+        let result = match next {
+            Ok(p) => collect(p, limits).await,
+            Err(e) => Err(e),
+        };
+        let failed = result.is_err();
+        out.push(result);
+        if failed {
+            break;
+        }
+    }
+    out
 }

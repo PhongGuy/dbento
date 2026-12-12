@@ -16,6 +16,7 @@ pub struct EditColumn {
     meta: ColumnMeta,
     cast_type: String,
     editable: bool,
+    insertable: bool,
 }
 
 impl EditColumn {
@@ -24,6 +25,7 @@ impl EditColumn {
             meta,
             cast_type,
             editable,
+            insertable: editable,
         }
     }
 
@@ -46,6 +48,12 @@ impl EditColumn {
     /// False for generated columns and `GENERATED ALWAYS` identity columns.
     pub fn editable(&self) -> bool {
         self.editable
+    }
+
+    /// False only for generated and `GENERATED ALWAYS` identity columns. Unlike `editable`, a
+    /// MySQL relation refused for editing keeps its columns insertable.
+    pub fn insertable(&self) -> bool {
+        self.insertable
     }
 }
 

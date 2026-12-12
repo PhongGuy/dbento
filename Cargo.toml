@@ -2,7 +2,7 @@
 members = ["crates/dbento-core", "crates/dbento-workspace", "crates/dbento-rules", "crates/dbento-cli", "crates/dbento-mcp", "crates/dbento-app", "crates/dbento-testkit", "crates/dbento-bench", "crates/xtask"]
 resolver = "3"
 # A path dependency under the root would otherwise become a workspace member.
-exclude = ["vendor/tiberius", "vendor/mongodb"]
+exclude = ["vendor/tiberius", "vendor/mongodb", "vendor/tokio-postgres"]
 
 [workspace.package]
 version = "0.4.0"
@@ -28,6 +28,7 @@ missing_assert_message = "warn"
 [workspace.dependencies]
 log = "0.4.34"
 roxmltree = "0.21.1"
+rust_xlsxwriter = { version = "0.105.0", default-features = false, features = ["constant_memory"] }
 percent-encoding = "2.3.2"
 rusqlite = { version = "0.43.0", features = ["bundled", "column_decltype", "limits", "hooks", "column_metadata"] }
 sqlite3-parser = "0.17.0"
@@ -61,11 +62,14 @@ minisign-verify = "=0.3.0"
 semver = "1.0.28"
 tar = { version = "=0.4.46", default-features = false }
 flate2 = "1.1.11"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 self-replace = "=1.5.1"
 wiremock = "0.6.5"
 minisign = "=0.10.0"
 notify-debouncer-full = "=0.8.0"
 sqlparser = { version = "=0.64.0", default-features = false, features = ["std"] }
+proptest = "1.12.0"
+bytes = "1.12.2"
 tokio-postgres-rustls = "0.14.0"
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-platform-verifier = "0.7.1"
@@ -155,3 +159,4 @@ lto = "thin"
 [patch.crates-io]
 tiberius = { path = "vendor/tiberius" }
 mongodb = { path = "vendor/mongodb" }
+tokio-postgres = { path = "vendor/tokio-postgres" }

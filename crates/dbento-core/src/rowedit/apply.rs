@@ -75,6 +75,15 @@ impl fmt::Debug for Applied {
 }
 
 impl Applied {
+    /// An open transaction on `session` that wrote `affected` rows and learned no keys.
+    pub(crate) fn open(session: Session, affected: u64) -> Applied {
+        Applied {
+            session,
+            affected,
+            keys: Vec::new(),
+        }
+    }
+
     /// The rows the batch touched.
     pub fn affected(&self) -> u64 {
         self.affected
@@ -96,6 +105,7 @@ impl Applied {
             | ExecuteError::Cancelled
             | ExecuteError::ReadOnlyViolation { .. }
             | ExecuteError::Unsupported { .. }
+            | ExecuteError::UnboundParameters { .. }
             | ExecuteError::TransactionControl { .. }
             | ExecuteError::SessionClosed
             | ExecuteError::StoppedAtDrainCap
@@ -145,24 +155,10 @@ pub async fn apply_with(
     let mut session = connect(ws, conn, secret, options).await?;
     let mut started = pin_session(&mut session, conn.engine(), batch.target().pins()).await;
     if started.is_ok() {
-        // MySQL reads BEGIN as a block opener in stored programs; START TRANSACTION never is.
-        // SQLite takes the write lock up front, so no other writer can slip in between a
-        // guard's read and its write. Postgres reads committed rows whatever the database
-        // default, so a guard that waited on a row lock sees the row its holder committed.
-        let begin = match conn.engine() {
-            Engine::Mysql => "START TRANSACTION",
-            Engine::Sqlite => "BEGIN IMMEDIATE",
-            Engine::Postgres => "BEGIN ISOLATION LEVEL READ COMMITTED",
-            Engine::Mssql
-            | Engine::Duckdb
-            | Engine::Mongodb
-            | Engine::Surrealdb
-            | Engine::Redis
-            | Engine::Dynamodb
-            | Engine::S3
-            | Engine::Libsql => "BEGIN",
-        };
-        started = session.run_bound(begin, &[]).await.map(drop);
+        started = session
+            .run_bound(begin_statement(conn.engine(), false), &[])
+            .await
+            .map(drop);
     }
     if let Err(e) = started {
         let _ = session.close().await;
@@ -282,9 +278,32 @@ pub async fn apply_with(
     Err(ApplyError::Rejected { outcomes })
 }
 
+/// The statement that opens a write transaction on `engine`; a read-only Postgres session
+/// opens it read-only so the database itself refuses the writes.
+pub(crate) fn begin_statement(engine: Engine, read_only: bool) -> &'static str {
+    // MySQL reads BEGIN as a block opener in stored programs; START TRANSACTION never is.
+    // SQLite takes the write lock up front, so no other writer can slip in between a
+    // guard's read and its write. Postgres reads committed rows whatever the database
+    // default, so a guard that waited on a row lock sees the row its holder committed.
+    match engine {
+        Engine::Postgres if read_only => "BEGIN READ ONLY",
+        Engine::Postgres => "BEGIN ISOLATION LEVEL READ COMMITTED",
+        Engine::Mysql => "START TRANSACTION",
+        Engine::Sqlite => "BEGIN IMMEDIATE",
+        Engine::Mssql
+        | Engine::Duckdb
+        | Engine::Mongodb
+        | Engine::Surrealdb
+        | Engine::Redis
+        | Engine::Dynamodb
+        | Engine::S3
+        | Engine::Libsql => "BEGIN",
+    }
+}
+
 /// Sets everything an apply session needs before BEGIN: the lock timeouts and the target's
 /// pins, the browse session's settings that shape the text of keys and values.
-pub(super) async fn pin_session(
+pub(crate) async fn pin_session(
     session: &mut Session,
     engine: Engine,
     pins: &[(String, String)],
@@ -418,6 +437,7 @@ fn failure_message(e: ExecuteError) -> String {
         | ExecuteError::Cancelled
         | ExecuteError::ReadOnlyViolation { .. }
         | ExecuteError::Unsupported { .. }
+        | ExecuteError::UnboundParameters { .. }
         | ExecuteError::TransactionControl { .. }
         | ExecuteError::SessionClosed
         | ExecuteError::StoppedAtDrainCap

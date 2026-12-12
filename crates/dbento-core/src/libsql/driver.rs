@@ -1109,6 +1109,7 @@ impl Driver for LibsqlDriver {
         script.current = Some((sql.clone(), classification.writes));
         Some(Ok(Prepared {
             sql,
+            column_count: None,
             classification,
         }))
     }

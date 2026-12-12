@@ -112,6 +112,7 @@ fn each_row_kind_has_its_own_items(cx: &mut TestAppContext) {
                 "tree-menu-count",
                 "tree-menu-generate-select",
                 "tree-menu-generate-insert",
+                "tree-menu-import",
                 "tree-menu-refresh",
             ]
         );
@@ -174,6 +175,7 @@ fn each_row_kind_has_its_own_items(cx: &mut TestAppContext) {
                 "Count rows",
                 "Generate SELECT",
                 "Generate INSERT",
+                "Import data...",
                 "Refresh",
             ]
         );
@@ -721,5 +723,26 @@ fn view_definition_shows_only_where_the_engine_answers(cx: &mut TestAppContext) 
         );
         assert!(has(&event, Engine::Mssql));
         assert!(!has(&event, Engine::Surrealdb));
+    });
+}
+
+#[gpui_kit::test]
+fn import_is_offered_on_tables_of_engines_that_edit_rows(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        let has = |kind: RelationKind, engine: Engine| {
+            catalog_entries(&RowKind::Relation(kind), engine, cx)
+                .iter()
+                .any(|e| e.id == "tree-menu-import")
+        };
+        for engine in [Engine::Postgres, Engine::Sqlite, Engine::Mysql] {
+            assert!(
+                has(RelationKind::Table, engine) && !has(RelationKind::View, engine),
+                "{engine:?}"
+            );
+        }
+        assert!(
+            !has(RelationKind::Table, Engine::Duckdb) && !has(RelationKind::Table, Engine::Mssql),
+            "no import on engines that cannot edit rows"
+        );
     });
 }

@@ -32,6 +32,8 @@ dbento-core = { path = "../dbento-core", default-features = false, features = ["
 dbento-testkit = { path = "../dbento-testkit", features = ["mongodb", "redis", "dynamodb"] }
 tokio = { workspace = true, features = ["macros", "rt"] }
 roxmltree.workspace = true
+# Re-encodes icon fixtures; the version the icon crates already lock.
+png = "=0.18.1"
 
 [[test]]
 name = "integration"

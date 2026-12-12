@@ -541,7 +541,9 @@ async fn an_ssh_failure_leaves_out_the_database_secret_hint() {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
-        | Event::SettleFailed { .. }) => panic!("{other:?}"),
+        | Event::SettleFailed { .. }
+        | Event::ExportProgress { .. }
+        | Event::ExportDone { .. }) => panic!("{other:?}"),
     }
 }
 

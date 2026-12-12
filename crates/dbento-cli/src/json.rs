@@ -115,6 +115,9 @@ pub(crate) fn error_code(e: &ExecuteError, engine: Engine) -> (String, String) {
         // The CLI's JSON contract predates the split; transaction control stays "unsupported".
         ExecuteError::TransactionControl { reason } => ("unsupported".to_owned(), reason.clone()),
         ExecuteError::Syntax { .. } => ("syntax".to_owned(), e.message_for(engine)),
+        ExecuteError::UnboundParameters { .. } => {
+            ("unbound_parameters".to_owned(), e.message_for(engine))
+        }
         ExecuteError::SessionClosed | ExecuteError::SessionEnded { .. } => {
             ("session_closed".to_owned(), e.message_for(engine))
         }
@@ -293,6 +296,16 @@ mod tests {
         let (code, message) = error_code(&e, Engine::Surrealdb);
         assert_eq!(code, "session_closed");
         assert!(message.contains("the server went away"), "{message}");
+    }
+
+    #[test]
+    fn unbound_parameters_have_their_own_code_and_name_the_placeholders() {
+        let e = ExecuteError::UnboundParameters {
+            names: vec![":a".into()],
+        };
+        let (code, message) = error_code(&e, Engine::Sqlite);
+        assert_eq!(code, "unbound_parameters", "{message}");
+        assert!(message.contains(":a"), "{message}");
     }
 
     #[test]

@@ -240,6 +240,7 @@ impl Driver for DynamoSession {
         let classification = partiql_classification(&statement);
         let prepared = Prepared {
             sql: script.src[statement.range.clone()].to_owned(),
+            column_count: None,
             classification: classification.clone(),
         };
         script.current = Some((statement, classification));

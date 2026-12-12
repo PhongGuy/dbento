@@ -43,7 +43,9 @@ fn end_of(seen: &[Event], id: u64) -> Option<&StatementEnd> {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
-        | Event::SettleFailed { .. } => None,
+        | Event::SettleFailed { .. }
+        | Event::ExportProgress { .. }
+        | Event::ExportDone { .. } => None,
     })
 }
 fn truncated_at(seen: &[Event], id: u64, rows: u64) -> bool {
@@ -276,6 +278,7 @@ async fn the_memory_budget_still_ends_a_fetch_all() {
             max_result_bytes: 1 << 20,
         },
         confirm_writes: false,
+        params: dbento_core::ParamValues::default(),
     });
     until_event(&ev, |e| parked_at(e, 1)).await;
     r.send(Command::Fetch {
@@ -327,7 +330,9 @@ async fn the_time_parked_at_the_cap_is_not_statement_time() {
             | Event::Disconnected { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
-            | Event::SettleFailed { .. } => None,
+            | Event::SettleFailed { .. }
+            | Event::ExportProgress { .. }
+            | Event::ExportDone { .. } => None,
         })
         .unwrap();
     assert!(elapsed < Duration::from_millis(900), "{elapsed:?}");
