@@ -41,6 +41,8 @@ gpui_kit::actions!(
         ToggleHistory,
         /// Shows or hides the row inspector.
         ToggleRowInspector,
+        /// Shows or hides the value panel.
+        ToggleValuePanel,
         /// Re-reads `dbento.toml` and installs the result.
         ReloadWorkspace,
         /// Opens the connection dialog for a new connection.
@@ -176,6 +178,8 @@ pub const OPEN_QUERY_KEYS: &str = "secondary-o";
 pub const HISTORY_KEYS: &str = "secondary-shift-h";
 /// The keys for `ToggleRowInspector`; debug builds give `ctrl-shift-i` to the kit's inspector.
 pub const INSPECTOR_KEYS: &str = "secondary-shift-d";
+/// The keys for `ToggleValuePanel`; Ctrl+Shift+V stays free for pasting on Linux.
+pub const VALUE_PANEL_KEYS: &str = "secondary-shift-j";
 /// The keys for `ReloadWorkspace`.
 pub const RELOAD_WORKSPACE_KEYS: &str = "secondary-shift-r";
 /// The keys for `NewConnection`.
@@ -474,6 +478,13 @@ pub fn bindings() -> Vec<Binding> {
             || Box::new(ToggleRowInspector),
             None,
             Some("Toggle row inspector"),
+        ),
+        row(
+            "view.toggle_value_panel",
+            VALUE_PANEL_KEYS,
+            || Box::new(ToggleValuePanel),
+            None,
+            Some("Toggle value panel"),
         ),
         row(
             "workspace.reload",

@@ -294,6 +294,8 @@ mod update_banner;
 mod update_quit;
 mod updates;
 mod user_keymap;
+mod value_panel;
+mod value_view;
 mod version;
 mod whole_export_model;
 mod whole_export_view;

@@ -414,7 +414,7 @@ pub fn parse_edit(text: &str, shown: &EditValue, bytes: bool) -> Result<Option<E
 }
 
 /// `\x` followed by pairs of hex digits (either case); "" is no bytes.
-fn parse_hex(text: &str) -> Option<Vec<u8>> {
+pub fn parse_hex(text: &str) -> Option<Vec<u8>> {
     if text.is_empty() {
         return Some(Vec::new());
     }

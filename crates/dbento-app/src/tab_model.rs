@@ -2662,6 +2662,26 @@ impl TabModel {
         self.settable_cell(at, col).map(|cell| cell.shown)
     }
 
+    /// Whether `settable(at, col)` is Some, without copying the cell's value.
+    pub fn can_set(&self, at: GridRow, col: usize) -> bool {
+        self.settable_guard(at, col).is_some()
+    }
+
+    /// Whether the browsed table's column behind result column `col` accepts NULL; false
+    /// when the column or the browse target is unknown.
+    pub fn nullable(&self, col: usize) -> bool {
+        let Some(name) = self
+            .results()
+            .first()
+            .and_then(|r| r.store.columns().get(col))
+        else {
+            return false;
+        };
+        self.browse()
+            .and_then(|b| b.target().column(name.name()))
+            .is_some_and(|c| c.meta().nullable())
+    }
+
     /// In-cell editor text: single-line text as is, "" for NULL or DEFAULT; None for bytes,
     /// multi-line text, or a cell `settable` refuses.
     pub fn cell_text_at(&self, at: GridRow, col: usize) -> Option<String> {
@@ -3599,6 +3619,29 @@ impl TabModel {
     /// The `settable` checks, keeping what staging needs: the column name, and for a
     /// loaded row its key and loaded value. Unlike the in-cell editor, any value kind counts.
     fn settable_cell(&self, at: GridRow, col: usize) -> Option<SettableCell> {
+        let (column, key) = self.settable_guard(at, col)?;
+        let (loaded, shown) = match (at, key) {
+            (GridRow::Loaded(row), Some(key)) => {
+                let original = staged::edit_value(self.results[0].store.cell(row, col)?)?;
+                let shown = self.edits.cell(row, col).unwrap_or(&original).clone();
+                (Some((key, original)), shown)
+            }
+            (GridRow::Inserted(ix), _) => {
+                let shown = self.edits.new_cell(ix, col).cloned();
+                (None, shown.unwrap_or(EditValue::Default))
+            }
+            (GridRow::Loaded(_), None) => return None,
+        };
+        Some(SettableCell {
+            column: column.to_owned(),
+            loaded,
+            shown,
+        })
+    }
+
+    /// Every `settable` guard, copying no cell value: the column name, and for a loaded
+    /// row its key. Shared with `can_set` so the two cannot drift.
+    fn settable_guard(&self, at: GridRow, col: usize) -> Option<(&str, Option<RowKey>)> {
         if !self.can_edit_rows() {
             return None;
         }
@@ -3608,28 +3651,19 @@ impl TabModel {
         if !target.column(column).is_some_and(|c| c.editable()) {
             return None;
         }
-        let (loaded, shown) = match at {
+        match at {
             GridRow::Loaded(row) => {
                 if row >= store.rows() || self.edits.is_deleted(row) {
                     return None;
                 }
-                let original = staged::edit_value(store.cell(row, col)?)?;
-                let shown = self.edits.cell(row, col).unwrap_or(&original).clone();
-                (Some((self.row_key(row)?, original)), shown)
-            }
-            GridRow::Inserted(ix) => {
-                if ix >= self.edits.inserted() {
+                let cell = store.cell(row, col)?;
+                if !matches!(cell, CellRef::Null | CellRef::Text(_) | CellRef::Bytes(_)) {
                     return None;
                 }
-                let shown = self.edits.new_cell(ix, col).cloned();
-                (None, shown.unwrap_or(EditValue::Default))
+                Some((column, Some(self.row_key(row)?)))
             }
-        };
-        Some(SettableCell {
-            column: column.to_owned(),
-            loaded,
-            shown,
-        })
+            GridRow::Inserted(ix) => (ix < self.edits.inserted()).then_some((column, None)),
+        }
     }
 
     /// Stages `value` on a cell `settable_cell` returned for `at`.

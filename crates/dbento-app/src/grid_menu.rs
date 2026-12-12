@@ -379,7 +379,7 @@ pub fn menu_entries(
             "grid-menu-set-null",
             "Set NULL",
             shown.as_ref().is_some_and(|v| *v != EditValue::Null)
-                && col.is_some_and(|col| nullable(m, col)),
+                && col.is_some_and(|col| m.nullable(col)),
         ),
         entry(
             "grid-menu-set-default",
@@ -413,14 +413,4 @@ pub fn menu_entries(
             copy(CopyKind::Delete),
         ),
     ]
-}
-
-/// Whether the browsed table's column behind result column `col` accepts NULL.
-fn nullable(m: &TabModel, col: usize) -> bool {
-    let Some(name) = m.results().first().and_then(|r| r.store.columns().get(col)) else {
-        return false;
-    };
-    m.browse()
-        .and_then(|b| b.target().column(name.name()))
-        .is_some_and(|c| c.meta().nullable())
 }
