@@ -1,5 +1,6 @@
 //! The value panel under gpui-pilot: JSON folds, an image previews, the panel closes; its
-//! tabs stage nothing on a browsed table; and an ignored run that measures the panel's caps.
+//! tabs stage nothing on a browsed table; JSON edits commit, a parked draft included; and an
+//! ignored run that measures the panel's caps.
 mod common;
 
 use std::path::Path;
@@ -393,6 +394,86 @@ async fn a_json_edit_commits_and_a_second_rolls_back() {
     assert_eq!(
         scalar(ws.path(), "SELECT j FROM v WHERE id = 1").await,
         r#"{"b": [2]}"#
+    );
+    assert_eq!(pilot.ok("close", json!({})).await["exit_code"], json!(0));
+    pilot.assert_bus_untouched();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parked_json_draft_survives_closing_the_panel_and_commits() {
+    let ws = sqlite_workspace();
+    exec(
+        ws.path(),
+        r#"CREATE TABLE v(id INTEGER PRIMARY KEY, j JSON); INSERT INTO v VALUES (1, '{"a": 1}');"#,
+    )
+    .await;
+    let pilot = Pilot::start().await;
+    pilot.ok("launch", launch_args("headless", ws.path())).await;
+    click(&pilot, "connection-toggle-lite").await;
+    until(&pilot, "the table row", |t| {
+        name(t, "tree-row-2") == Some("lite.main.v")
+    })
+    .await;
+    pilot
+        .ok(
+            "click",
+            json!({ "target": { "id": ["tree-row-2"] }, "count": 2 }),
+        )
+        .await;
+    until(&pilot, "one row", |t| {
+        name(t, "footer-rows") == Some("1 row")
+    })
+    .await;
+    pilot.ok("key", json!({ "keys": "ctrl-shift-j" })).await;
+    click_cell(&pilot, "cell-0-1").await;
+    until(&pilot, "the draft", |t| {
+        find_node(t, "value-panel-json").is_some()
+    })
+    .await;
+    click(&pilot, "value-panel-json").await;
+    pilot.ok("key", json!({ "keys": "ctrl-a" })).await;
+    pilot.ok("type", json!({ "text": r#"{"c": 3}"# })).await;
+    until(&pilot, "the dirty marker", |t| {
+        find_node(t, "value-panel-dirty").is_some()
+    })
+    .await;
+
+    click(&pilot, "value-panel-close").await;
+    until(&pilot, "the panel to close", |t| {
+        find_node(t, "value-panel").is_none()
+    })
+    .await;
+    // The cursor moves off the draft's cell while the panel is closed.
+    click_cell(&pilot, "cell-0-0").await;
+    pilot.ok("key", json!({ "keys": "ctrl-shift-j" })).await;
+    let tree = until(&pilot, "the draft back", |t| {
+        find_node(t, "value-panel-dirty").is_some() && find_node(t, "value-panel-apply").is_some()
+    })
+    .await;
+    assert!(
+        find_node(&tree, "pending-changes").is_none(),
+        "parking staged: {tree}"
+    );
+    assert!(find_node(&tree, "value-panel-dropped").is_none(), "{tree}");
+
+    click(&pilot, "value-panel-apply").await;
+    until(&pilot, "the staged edit", |t| {
+        name(t, "pending-changes") == Some("1 pending change")
+    })
+    .await;
+    click(&pilot, "save-edits").await;
+    until(&pilot, "the prompt", |t| {
+        find_node(t, "apply-commit").is_some()
+    })
+    .await;
+    click(&pilot, "apply-commit").await;
+    until(&pilot, "the committed browse", |t| {
+        name(t, "cell-0-1") == Some(r#"{"c": 3}"#) && find_node(t, "pending-changes").is_none()
+    })
+    .await;
+    assert_eq!(
+        scalar(ws.path(), "SELECT j FROM v WHERE id = 1").await,
+        r#"{"c": 3}"#
     );
     assert_eq!(pilot.ok("close", json!({})).await["exit_code"], json!(0));
     pilot.assert_bus_untouched();
