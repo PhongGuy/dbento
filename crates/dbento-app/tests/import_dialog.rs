@@ -447,3 +447,103 @@ fn an_import_lets_a_parked_browse_of_its_file_go_first(cx: &mut TestAppContext) 
     click_id(cx, o.win, "apply-commit");
     notice(cx, &o, "300000 rows added to t");
 }
+
+/// Opens the dialog on a file `name` holding `bytes`, and waits for it.
+fn dialog_on(cx: &mut TestAppContext, o: &Opened, name: &str, bytes: &[u8]) {
+    let path = o.files.path().join(name);
+    std::fs::write(&path, bytes).unwrap();
+    menu(cx, o);
+    cx.simulate_path_prompt_response(move |_| Some(vec![path.clone()]));
+    wait_real(cx, "the import dialog", |cx| {
+        present(cx, o.win, "import-dialog")
+    });
+}
+fn run_enabled(cx: &mut TestAppContext, o: &Opened) -> bool {
+    cx.update_window(o.win, |_, w, cx| {
+        w.render_frame(cx);
+        w.try_find("import-run").map(|e| e.disabled() != Some(true))
+    })
+    .unwrap()
+        == Some(true)
+}
+
+#[gpui_kit::test]
+fn a_json_lines_file_presets_its_format_and_shows_the_json_options(cx: &mut TestAppContext) {
+    let o = opened(cx, "");
+    dialog_on(
+        cx,
+        &o,
+        "in.jsonl",
+        b"{\"id\": 1, \"name\": \"a\"}\n{\"id\": 2, \"name\": true}\n",
+    );
+    wait_real(cx, "the JSON preview", |cx| {
+        row(cx, &o, 1).as_deref() == Some("2 | true")
+    });
+    assert_eq!(row(cx, &o, 0).as_deref(), Some("1 | a"));
+    assert_eq!(
+        (map(cx, &o, 0).as_deref(), map(cx, &o, 1).as_deref()),
+        (Some("id"), Some("name"))
+    );
+    assert!(present(cx, o.win, "import-missing-null") && present(cx, o.win, "import-ignore-extra"));
+    assert!(!present(cx, o.win, "import-delim-comma") && !present(cx, o.win, "import-header-on"));
+    click_id(cx, o.win, "import-format-csv");
+    wait_real(cx, "the CSV options", |cx| {
+        present(cx, o.win, "import-delim-comma")
+    });
+    assert!(!present(cx, o.win, "import-missing-null"));
+}
+
+#[gpui_kit::test]
+fn a_missing_key_fails_until_missing_keys_are_null(cx: &mut TestAppContext) {
+    let o = opened(cx, "");
+    dialog_on(
+        cx,
+        &o,
+        "in.jsonl",
+        b"{\"id\": 1, \"name\": \"a\"}\n{\"id\": 2}\n",
+    );
+    wait_real(cx, "the preview", |cx| {
+        row(cx, &o, 1).as_deref() == Some("2 | NULL")
+    });
+    click_id(cx, o.win, "import-run");
+    wait_real(cx, "the missing key", |cx| {
+        label_of(cx, o.win, "import-error").as_deref()
+            == Some(
+                "record 2 (line 2): the record has no key \"name\"; tick \"Missing keys are NULL\" to read it as NULL",
+            )
+    });
+    click_id(cx, o.win, "import-missing-null");
+    wait_real(cx, "Run after the re-read", |cx| run_enabled(cx, &o));
+    assert!(!present(cx, o.win, "import-error"));
+    click_id(cx, o.win, "import-run");
+    wait_real(cx, "the commit prompt", |cx| {
+        present(cx, o.win, "apply-commit")
+    });
+    click_id(cx, o.win, "apply-commit");
+    notice(cx, &o, "2 rows added to t");
+    assert_eq!(table(&o), "1:a 2:-");
+}
+
+#[gpui_kit::test]
+fn choosing_an_encoding_re_reads_the_preview(cx: &mut TestAppContext) {
+    let o = opened(cx, "");
+    dialog_on(cx, &o, "in.csv", b"id,name\n1,caf\xe9\n");
+    wait_real(cx, "the UTF-8 error", |cx| {
+        label_of(cx, o.win, "import-error").as_deref()
+            == Some("the file is not valid UTF-8 at byte 13")
+    });
+    assert_eq!(
+        label_of(cx, o.win, "import-encoding").as_deref(),
+        Some("Auto (BOM, else UTF-8)")
+    );
+    click_id(cx, o.win, "import-encoding");
+    assert_eq!(
+        label_of(cx, o.win, ("import-encoding-pick", 6usize)).as_deref(),
+        Some("Windows-1252 (Latin-1)")
+    );
+    click_id(cx, o.win, ("import-encoding-pick", 6usize));
+    wait_real(cx, "the decoded preview", |cx| {
+        row(cx, &o, 0).as_deref() == Some("1 | caf\u{e9}")
+    });
+    assert!(!present(cx, o.win, "import-error"));
+}

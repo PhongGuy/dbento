@@ -620,3 +620,770 @@ mod statement_check {
         );
     }
 }
+
+mod decode {
+    use std::io::Read;
+    use std::path::PathBuf;
+
+    use crate::EditValue;
+    use crate::data_import::decode::{open_reader, read_error};
+    use crate::data_import::{CsvOptions, FileFormat, ReadError, TextEncoding, preview_file};
+
+    pub(super) fn enc(label: &str) -> TextEncoding {
+        TextEncoding::from_label(label).unwrap()
+    }
+    /// A source that hands out at most `size` bytes per read.
+    struct Chunks {
+        data: Vec<u8>,
+        at: usize,
+        size: usize,
+    }
+    impl Read for Chunks {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.size.min(buf.len()).min(self.data.len() - self.at);
+            buf[..n].copy_from_slice(&self.data[self.at..self.at + n]);
+            self.at += n;
+            Ok(n)
+        }
+    }
+    /// All of `input` decoded under `encoding` from `size`-byte reads, and where the text starts.
+    fn decode(
+        input: &[u8],
+        encoding: TextEncoding,
+        size: usize,
+    ) -> Result<(String, u64), ReadError> {
+        let source = Chunks {
+            data: input.to_vec(),
+            at: 0,
+            size,
+        };
+        let text = open_reader(source, encoding)?;
+        let (mut reader, start) = (text.reader, text.start);
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).map_err(read_error)?;
+        Ok((String::from_utf8(out).unwrap(), start))
+    }
+    fn ok(text: &str, start: u64) -> Result<(String, u64), ReadError> {
+        Ok((text.to_owned(), start))
+    }
+    /// `text` as UTF-16 with its byte order mark.
+    pub(super) fn utf16(text: &str, little: bool) -> Vec<u8> {
+        let mut out = if little {
+            vec![0xff, 0xfe]
+        } else {
+            vec![0xfe, 0xff]
+        };
+        for unit in text.encode_utf16() {
+            out.extend(if little {
+                unit.to_le_bytes()
+            } else {
+                unit.to_be_bytes()
+            });
+        }
+        out
+    }
+    pub(super) fn file_named(name: &str, bytes: &[u8]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        (dir, path)
+    }
+    fn t(s: &str) -> EditValue {
+        EditValue::Text(s.to_owned())
+    }
+    fn csv(encoding: TextEncoding) -> FileFormat {
+        FileFormat::Csv(CsvOptions {
+            encoding,
+            ..CsvOptions::default()
+        })
+    }
+
+    #[test]
+    fn the_byte_order_mark_rules() {
+        let auto = TextEncoding::auto();
+        let (le, be) = (utf16("id", true), utf16("id", false));
+        assert_eq!(decode(&le, auto, 4096), ok("id", 2));
+        assert_eq!(decode(&be, auto, 4096), ok("id", 2));
+        assert_eq!(decode(b"\xef\xbb\xbfid", auto, 1), ok("id", 3));
+        assert_eq!(decode(b"id", auto, 4096), ok("id", 0));
+        assert_eq!(decode(b"", auto, 4096), ok("", 0));
+        assert_eq!(decode(&le, enc("utf-16le"), 1), ok("id", 2));
+        assert_eq!(decode(b"\xef\xbb\xbfid", enc("utf-8"), 4096), ok("id", 3));
+        assert_eq!(
+            decode(&le, enc("windows-1252"), 4096),
+            Err(ReadError::BomMismatch {
+                bom: "UTF-16LE",
+                chosen: "Windows-1252 (Latin-1)"
+            })
+        );
+        assert_eq!(
+            decode(&be, enc("utf-16le"), 4096),
+            Err(ReadError::BomMismatch {
+                bom: "UTF-16BE",
+                chosen: "UTF-16LE"
+            })
+        );
+        assert_eq!(decode(b"i\0d\0", enc("utf-16le"), 4096), ok("id", 0));
+        assert_eq!(
+            decode(b"caf\xe9", enc("windows-1252"), 4096),
+            ok("caf\u{e9}", 0)
+        );
+        assert_eq!(decode(b"\xff\xfe", enc("utf-16le"), 1), ok("", 2));
+    }
+
+    #[test]
+    fn a_malformed_sequence_is_placed_exactly_however_the_reads_split_it() {
+        // "Ab", a lone high surrogate, then "c": the bad unit starts at byte 6, after the mark.
+        let lone = b"\xff\xfeA\0b\0\0\xd8c\0";
+        for size in [1, 2, 3, 7, 4096] {
+            assert_eq!(
+                decode(lone, TextEncoding::auto(), size),
+                Err(ReadError::InvalidEncoding {
+                    encoding: "UTF-16LE",
+                    offset: 6
+                }),
+                "reads of {size}"
+            );
+        }
+        assert_eq!(
+            decode(b"\xff\xfeA\0b\0c", TextEncoding::auto(), 4096),
+            Err(ReadError::InvalidEncoding {
+                encoding: "UTF-16LE",
+                offset: 6
+            }),
+            "an odd byte at the end"
+        );
+        assert_eq!(
+            decode(b"ab\x81", enc("shift_jis"), 1),
+            Err(ReadError::InvalidEncoding {
+                encoding: "Shift_JIS",
+                offset: 2
+            }),
+            "a lead byte at the end"
+        );
+        // The opener's three-byte head is the decoder's first read and the next covers bytes
+        // 3..8195, so prefix 8194 puts the lead byte last in that read and the trail in the next.
+        for prefix in 8186..=8198 {
+            let mut long = vec![b'a'; prefix];
+            long.extend(b"\x81 cd");
+            assert_eq!(
+                decode(&long, enc("shift_jis"), usize::MAX),
+                Err(ReadError::InvalidEncoding {
+                    encoding: "Shift_JIS",
+                    offset: prefix as u64
+                }),
+                "prefix {prefix}"
+            );
+        }
+        // Each 0x80 decodes to three bytes, so the output outgrows one buffer.
+        assert_eq!(
+            decode(&[0x80; 3000], enc("windows-1252"), 4096),
+            ok(&"\u{20ac}".repeat(3000), 0)
+        );
+    }
+
+    #[test]
+    fn csv_reads_in_the_chosen_encoding() {
+        let (_d, path) = file_named("in.csv", b"id,name\n1,caf\xe9\n");
+        assert_eq!(
+            preview_file(&path, &csv(TextEncoding::auto()), 20),
+            Err(ReadError::InvalidUtf8 { offset: 13 })
+        );
+        let p = preview_file(&path, &csv(enc("windows-1252")), 20).unwrap();
+        assert_eq!(p.rows, [vec![t("1"), t("caf\u{e9}")]]);
+        for little in [true, false] {
+            let (_d, path) = file_named("in.csv", &utf16("id,name\r\n1,\u{e9}\r\n", little));
+            let p = preview_file(&path, &csv(TextEncoding::auto()), 20).unwrap();
+            assert_eq!(p.columns, ["id", "name"]);
+            assert_eq!(p.rows, [vec![t("1"), t("\u{e9}")]]);
+            assert!(matches!(
+                preview_file(&path, &csv(enc("windows-1252")), 20),
+                Err(ReadError::BomMismatch { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn a_leading_feff_after_a_decoded_mark_is_text() {
+        let (_d, path) = file_named("in.csv", &utf16("\u{feff}a,b\n1,2\n", true));
+        let p = preview_file(&path, &csv(TextEncoding::auto()), 20).unwrap();
+        assert_eq!(
+            p.columns,
+            ["\u{feff}a", "b"],
+            "only the first mark is a byte order mark"
+        );
+    }
+
+    #[test]
+    fn csv_errors_keep_their_file_offsets() {
+        let (_d, path) = file_named("in.csv", b"\xef\xbb\xbfa\n\xff\n");
+        assert_eq!(
+            preview_file(&path, &csv(TextEncoding::auto()), 20),
+            Err(ReadError::InvalidUtf8 { offset: 5 })
+        );
+        let (_d, path) = file_named("in.csv", b"\xff\xfea\0\n\0\0\xd8\n\0");
+        assert_eq!(
+            preview_file(&path, &csv(TextEncoding::auto()), 20),
+            Err(ReadError::InvalidEncoding {
+                encoding: "UTF-16LE",
+                offset: 6
+            })
+        );
+    }
+
+    #[test]
+    fn encodings_by_label_and_the_common_list() {
+        assert_eq!(TextEncoding::default(), TextEncoding::auto());
+        assert_eq!(TextEncoding::auto().name(), "Auto (BOM, else UTF-8)");
+        assert_eq!(enc("ISO-8859-1"), enc("windows-1252"));
+        assert_eq!(enc("latin1").name(), "Windows-1252 (Latin-1)");
+        assert_eq!(enc("utf-16").name(), "UTF-16LE");
+        assert_eq!(
+            TextEncoding::from_label("iso-2022-kr"),
+            None,
+            "the replacement encoding is refused"
+        );
+        assert_eq!(TextEncoding::from_label("klingon"), None);
+        let names: Vec<&str> = TextEncoding::common()
+            .iter()
+            .map(TextEncoding::name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Auto (BOM, else UTF-8)",
+                "UTF-8",
+                "UTF-16LE",
+                "UTF-16BE",
+                "Windows-1250",
+                "Windows-1251",
+                "Windows-1252 (Latin-1)",
+                "ISO-8859-2",
+                "ISO-8859-15",
+                "KOI8-R",
+                "Shift_JIS",
+                "GB18030",
+                "EUC-KR",
+                "Big5",
+            ]
+        );
+        assert_eq!(
+            ReadError::InvalidEncoding {
+                encoding: "UTF-16LE",
+                offset: 6
+            }
+            .to_string(),
+            "the file is not valid UTF-16LE at byte 6"
+        );
+        assert_eq!(
+            ReadError::BomMismatch {
+                bom: "UTF-16LE",
+                chosen: "Shift_JIS"
+            }
+            .to_string(),
+            "the file starts with a UTF-16LE byte order mark, but Shift_JIS is chosen"
+        );
+    }
+}
+
+mod json_split {
+    use proptest::prelude::*;
+    use serde_json::{Value, json};
+
+    use crate::data_import::ReadError;
+    use crate::data_import::json::Elements;
+
+    fn elements(input: &[u8]) -> Result<Vec<(u64, u64, String)>, ReadError> {
+        let mut e = Elements::new(input, 0);
+        let mut out = Vec::new();
+        while let Some(x) = e.next_element() {
+            let x = x?;
+            out.push((x.line, x.offset, String::from_utf8(x.bytes).unwrap()));
+        }
+        Ok(out)
+    }
+    fn bad(message: &str) -> Result<Vec<(u64, u64, String)>, ReadError> {
+        Err(ReadError::InvalidJson {
+            message: message.to_owned(),
+        })
+    }
+
+    #[test]
+    fn elements_end_only_outside_strings_and_nesting() {
+        let got = elements(b"[{\"a\":\"x],\\\"y\"},\n [1,[2]], 3]").unwrap();
+        let want: [(u64, u64, &str); 3] = [
+            (1, 1, "{\"a\":\"x],\\\"y\"}"),
+            (2, 18, "[1,[2]]"),
+            (2, 27, "3"),
+        ];
+        assert_eq!(got, want.map(|(l, o, s)| (l, o, s.to_owned())));
+        assert!(elements(b" [ ] \n").unwrap().is_empty());
+    }
+
+    #[test]
+    fn malformed_arrays_are_refused() {
+        for input in [&b""[..], &b"{\"a\": 1}"[..], &b"  1"[..]] {
+            assert_eq!(elements(input), Err(ReadError::NotAnArray));
+        }
+        assert_eq!(elements(b"[1,,2]"), bad("expected a value"));
+        assert_eq!(elements(b"[1,]"), bad("expected a value"));
+        assert_eq!(elements(b"[1, 2"), bad("the array is not closed"));
+        assert_eq!(elements(b"[\"a]"), bad("the array is not closed"));
+        assert_eq!(elements(b"[1] x"), bad("text follows the end of the array"));
+        let mut e = Elements::new(&b"[1234,12345]"[..], 0).with_record_limit(4);
+        assert_eq!(e.next_element().unwrap().unwrap().bytes, b"1234");
+        assert_eq!(
+            e.next_element(),
+            Some(Err(ReadError::RecordTooLarge { limit: 4 }))
+        );
+        assert_eq!(e.next_element(), None, "an error ends the read");
+    }
+
+    #[test]
+    fn nesting_is_capped_at_128() {
+        let nested = |n: usize| format!("[{}{}]", "[".repeat(n), "]".repeat(n));
+        assert_eq!(elements(nested(128).as_bytes()).unwrap().len(), 1);
+        assert_eq!(
+            elements(nested(129).as_bytes()),
+            bad("the record nests deeper than 128 levels")
+        );
+    }
+
+    fn value() -> impl Strategy<Value = Value> {
+        let leaf = prop_oneof![
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::Bool),
+            any::<i64>().prop_map(|n| json!(n)),
+            ".*".prop_map(Value::String),
+        ];
+        leaf.prop_recursive(4, 32, 6, |inner| {
+            prop_oneof![
+                prop::collection::vec(inner.clone(), 0..6).prop_map(Value::Array),
+                prop::collection::vec((".*", inner), 0..6)
+                    .prop_map(|kv| Value::Object(kv.into_iter().collect())),
+            ]
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn the_splitter_cuts_each_element_back_out(
+            items in prop::collection::vec(value(), 0..8),
+            pretty in any::<bool>(),
+        ) {
+            let array = Value::Array(items.clone());
+            let text = if pretty { serde_json::to_string_pretty(&array) } else { serde_json::to_string(&array) }.unwrap();
+            let got = elements(text.as_bytes()).unwrap();
+            prop_assert_eq!(got.len(), items.len());
+            for ((line, offset, bytes), item) in got.iter().zip(&items) {
+                prop_assert_eq!(&serde_json::from_str::<Value>(bytes).unwrap(), item);
+                prop_assert!(text[*offset as usize..].starts_with(bytes.as_str()));
+                prop_assert_eq!(*line, 1 + text[..*offset as usize].matches('\n').count() as u64);
+            }
+        }
+    }
+}
+
+mod json_records {
+    use crate::data_import::json::JsonRecords;
+    use crate::data_import::{Cell, JsonLayout, ReadError};
+
+    type Got = Result<Vec<(u64, Vec<(String, Cell)>)>, ReadError>;
+    fn records(input: &[u8], layout: JsonLayout) -> Got {
+        let mut r = JsonRecords::new(input, layout, 0);
+        let mut out = Vec::new();
+        while let Some(x) = r.next_record() {
+            let x = x?;
+            out.push((x.line, x.entries));
+        }
+        Ok(out)
+    }
+    fn text(s: &str) -> Cell {
+        Cell::Text(s.to_owned())
+    }
+    fn kv(k: &str, c: Cell) -> (String, Cell) {
+        (k.to_owned(), c)
+    }
+
+    #[test]
+    fn values_become_cells_and_keep_their_source_text() {
+        let got = records(
+            br#"[{"s": "a\"b\u00e9", "n": 12345678901234567890.123456789, "e": 1E400, "z": null, "t": true, "f": false, "o": {"x": [1, 2]}, "a": [ ]}]"#,
+            JsonLayout::Array,
+        );
+        let entries = vec![
+            kv("s", text("a\"b\u{e9}")),
+            kv("n", text("12345678901234567890.123456789")),
+            kv("e", text("1E400")),
+            kv("z", Cell::Null),
+            kv("t", Cell::Bool(true)),
+            kv("f", Cell::Bool(false)),
+            kv("o", text("{\"x\": [1, 2]}")),
+            kv("a", text("[ ]")),
+        ];
+        assert_eq!(got, Ok(vec![(1, entries)]));
+    }
+
+    #[test]
+    fn json_lines_skip_blank_lines_trim_cr_and_count_lines() {
+        let got = records(
+            b"{\"id\": 1}\r\n\r\n   \n{\"id\": 2}\n{\"id\": 3}",
+            JsonLayout::Lines,
+        );
+        let id = |n: &str| vec![kv("id", text(n))];
+        assert_eq!(got, Ok(vec![(1, id("1")), (4, id("2")), (5, id("3"))]));
+    }
+
+    #[test]
+    fn each_record_must_be_one_object_with_unique_keys() {
+        for (line, found) in [
+            ("[1]", "array"),
+            ("\"x\"", "string"),
+            ("-2", "number"),
+            ("true", "boolean"),
+            ("null", "null"),
+        ] {
+            assert_eq!(
+                records(line.as_bytes(), JsonLayout::Lines),
+                Err(ReadError::NotAnObject { found }),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            records(b"[{\"a\": 1}, 2]", JsonLayout::Array),
+            Err(ReadError::NotAnObject { found: "number" })
+        );
+        assert_eq!(
+            records(br#"{"a": 1, "\u0061": 2}"#, JsonLayout::Lines),
+            Err(ReadError::DuplicateKey { key: "a".into() })
+        );
+        let many = |n: usize| {
+            let keys: Vec<String> = (0..n).map(|i| format!("\"k{i}\": 1")).collect();
+            format!("{{{}}}", keys.join(", "))
+        };
+        assert!(records(many(4096).as_bytes(), JsonLayout::Lines).is_ok());
+        assert_eq!(
+            records(many(4097).as_bytes(), JsonLayout::Lines),
+            Err(ReadError::TooManyKeys { limit: 4096 })
+        );
+    }
+
+    #[test]
+    fn a_malformed_non_object_is_bad_json_not_a_wrong_type() {
+        for line in ["nul", "tru", "fals", "\"x", "[1", "-", "true false"] {
+            let got = records(line.as_bytes(), JsonLayout::Lines);
+            assert!(
+                matches!(got, Err(ReadError::InvalidJson { .. })),
+                "{line}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bad_json_names_its_line_and_ends_the_read() {
+        let mut r = JsonRecords::new(&b"{\"a\": 1}\n\n{\"a\":\n"[..], JsonLayout::Lines, 0);
+        assert!(r.next_record().unwrap().is_ok());
+        let Some(Err(ReadError::InvalidJson { message })) = r.next_record() else {
+            panic!("expected bad JSON")
+        };
+        assert!(message.starts_with("EOF while parsing"), "{message}");
+        assert_eq!(r.line(), 3);
+        assert_eq!(r.next_record(), None);
+        let Err(ReadError::InvalidJson { message }) = records(b"{\"a\": 1} x", JsonLayout::Lines)
+        else {
+            panic!()
+        };
+        assert!(message.starts_with("trailing characters"), "{message}");
+    }
+
+    #[test]
+    fn invalid_utf8_and_size_and_depth_are_refused_with_offsets() {
+        assert_eq!(
+            records(b"{\"a\":1}\n{\"a\":\"\xff\"}\n", JsonLayout::Lines),
+            Err(ReadError::InvalidUtf8 { offset: 14 })
+        );
+        assert_eq!(
+            records(b"[{\"a\":\"\xff\"}]", JsonLayout::Array),
+            Err(ReadError::InvalidUtf8 { offset: 7 })
+        );
+        let mut r = JsonRecords::new(&b"{\"a\":\"\xff\"}"[..], JsonLayout::Lines, 3);
+        assert_eq!(
+            r.next_record(),
+            Some(Err(ReadError::InvalidUtf8 { offset: 9 })),
+            "offsets count from start"
+        );
+        let mut r = JsonRecords::new(&b"{\"a\":1}\n{\"a\":123}\n"[..], JsonLayout::Lines, 0)
+            .with_record_limit(8);
+        assert!(r.next_record().unwrap().is_ok());
+        assert_eq!(
+            r.next_record(),
+            Some(Err(ReadError::RecordTooLarge { limit: 8 }))
+        );
+        let deep = |n: usize| format!("{{\"a\": {}{}}}", "[".repeat(n), "]".repeat(n));
+        assert!(records(deep(127).as_bytes(), JsonLayout::Lines).is_ok());
+        assert_eq!(
+            records(deep(128).as_bytes(), JsonLayout::Lines),
+            Err(ReadError::InvalidJson {
+                message: "the record nests deeper than 128 levels".into()
+            })
+        );
+    }
+}
+
+mod json_keys {
+    use std::path::Path;
+
+    use super::decode::{file_named, utf16};
+    use super::mapping::col;
+    use crate::data_import::json::{KeyIndex, numeric_bool};
+    use crate::data_import::{
+        Cell, CsvOptions, ExtraKey, FileFormat, JsonLayout, JsonOptions, MissingKey, ReadError,
+        guess_format, preview_file,
+    };
+    use crate::{EditValue, Engine};
+
+    fn json(layout: JsonLayout) -> FileFormat {
+        FileFormat::Json(JsonOptions {
+            layout,
+            ..JsonOptions::default()
+        })
+    }
+    fn t(s: &str) -> EditValue {
+        EditValue::Text(s.to_owned())
+    }
+    fn lines(records: &[String]) -> Vec<u8> {
+        records.join("\n").into_bytes()
+    }
+
+    #[test]
+    fn preview_takes_the_union_of_keys_in_first_seen_order() {
+        let (_d, path) = file_named(
+            "in.jsonl",
+            b"{\"id\":1,\"name\":\"a\"}\n{\"name\":\"b\",\"extra\":true}\n{\"id\":3}\n",
+        );
+        let p = preview_file(&path, &json(JsonLayout::Lines), 2).unwrap();
+        assert_eq!(p.columns, ["id", "name", "extra"]);
+        assert_eq!(
+            p.rows,
+            [
+                vec![t("1"), t("a"), EditValue::Null],
+                vec![EditValue::Null, t("b"), t("true")]
+            ]
+        );
+        assert!(p.more);
+        let mut late: Vec<String> = (1..=30).map(|i| format!("{{\"id\":{i}}}")).collect();
+        late[24] = "{\"id\":25,\"late\":1}".into();
+        let (_d, path) = file_named("in.jsonl", &lines(&late));
+        let p = preview_file(&path, &json(JsonLayout::Lines), 20).unwrap();
+        assert_eq!(
+            (p.columns.len(), p.rows.len(), p.rows[0].len(), p.more),
+            (2, 20, 2, true)
+        );
+        let mut past: Vec<String> = (1..=1001).map(|i| format!("{{\"id\":{i}}}")).collect();
+        past[1000] = "{\"id\":1001,\"late\":1}".into();
+        let (_d, path) = file_named("in.jsonl", &lines(&past));
+        assert_eq!(
+            preview_file(&path, &json(JsonLayout::Lines), 20)
+                .unwrap()
+                .columns,
+            ["id"]
+        );
+    }
+
+    #[test]
+    fn the_preview_refuses_too_many_keys_and_bad_records() {
+        let wide = |records: usize, keys: usize| {
+            let all: Vec<String> = (0..records)
+                .map(|r| {
+                    let k: Vec<String> = (0..keys)
+                        .map(|i| format!("\"k{}\": 1", r * keys + i))
+                        .collect();
+                    format!("{{{}}}", k.join(","))
+                })
+                .collect();
+            lines(&all)
+        };
+        let (_d, path) = file_named("in.jsonl", &wide(4, 1024));
+        assert_eq!(
+            preview_file(&path, &json(JsonLayout::Lines), 20)
+                .unwrap()
+                .columns
+                .len(),
+            4096
+        );
+        let (_d, path) = file_named("in.jsonl", &wide(5, 1000));
+        assert_eq!(
+            preview_file(&path, &json(JsonLayout::Lines), 20),
+            Err(ReadError::TooManyKeys { limit: 4096 })
+        );
+        let (_d, path) = file_named("in.jsonl", b"{\"a\":1}\n[1]\n");
+        assert_eq!(
+            preview_file(&path, &json(JsonLayout::Lines), 20),
+            Err(ReadError::NotAnObject { found: "array" })
+        );
+        assert_eq!(
+            preview_file(&path, &json(JsonLayout::Array), 20),
+            Err(ReadError::NotAnArray)
+        );
+        // Key discovery reads past the shown rows, so a bad record there still fails the preview.
+        let mut late: Vec<String> = (1..=30).map(|i| format!("{{\"id\":{i}}}")).collect();
+        late[24] = "[1]".into();
+        let (_d, path) = file_named("in.jsonl", &lines(&late));
+        assert_eq!(
+            preview_file(&path, &json(JsonLayout::Lines), 20),
+            Err(ReadError::NotAnObject { found: "array" })
+        );
+        let (_d, path) = file_named("in.json", &utf16("[{\"id\": 1}]", true));
+        assert_eq!(
+            preview_file(&path, &json(JsonLayout::Array), 20)
+                .unwrap()
+                .columns,
+            ["id"]
+        );
+        let (_d, path) = file_named("in.jsonl", b"{\"name\": \"caf\xe9\"}\n");
+        assert_eq!(
+            preview_file(&path, &json(JsonLayout::Lines), 20),
+            Err(ReadError::InvalidUtf8 { offset: 13 })
+        );
+        let latin = FileFormat::Json(JsonOptions {
+            layout: JsonLayout::Lines,
+            encoding: super::decode::enc("windows-1252"),
+            ..JsonOptions::default()
+        });
+        assert_eq!(
+            preview_file(&path, &latin, 20).unwrap().rows,
+            [vec![t("caf\u{e9}")]]
+        );
+    }
+
+    #[test]
+    fn guess_format_reads_extensions_and_the_first_character() {
+        let csv = FileFormat::Csv(CsvOptions::default());
+        let cases: Vec<(&str, Vec<u8>, FileFormat)> = vec![
+            ("in.csv", b"[1]".to_vec(), csv.clone()),
+            ("noext", b"".to_vec(), csv.clone()),
+            ("in.jsonl", b"[{}]".to_vec(), json(JsonLayout::Lines)),
+            ("IN.NDJSON", b"".to_vec(), json(JsonLayout::Lines)),
+            (
+                "in.json",
+                b" \n [{\"a\":1}]".to_vec(),
+                json(JsonLayout::Array),
+            ),
+            ("in.json", b"{\"a\":1}\n".to_vec(), json(JsonLayout::Lines)),
+            (
+                "in.json",
+                b"\xef\xbb\xbf [".to_vec(),
+                json(JsonLayout::Array),
+            ),
+            ("in.json", utf16("\n[", true), json(JsonLayout::Array)),
+            ("in.json", b"".to_vec(), json(JsonLayout::Lines)),
+        ];
+        for (name, bytes, want) in cases {
+            let (_d, path) = file_named(name, &bytes);
+            assert_eq!(guess_format(&path), want, "{name} {bytes:?}");
+        }
+        assert_eq!(
+            guess_format(Path::new("/nonexistent/dbento/in.json")),
+            json(JsonLayout::Lines)
+        );
+    }
+
+    fn cols(n: &[&str]) -> Vec<String> {
+        n.iter().map(|c| (*c).to_owned()).collect()
+    }
+    fn kv(k: &str, v: &str) -> (String, Cell) {
+        (k.to_owned(), Cell::Text(v.to_owned()))
+    }
+    fn tx(s: &str) -> Cell {
+        Cell::Text(s.to_owned())
+    }
+
+    #[test]
+    fn key_index_checks_mapped_columns_only() {
+        let c = cols(&["id", "name", "note"]);
+        let strict = KeyIndex::new(&c, &[0, 1], MissingKey::Error, ExtraKey::Error);
+        assert_eq!(
+            strict.row(vec![kv("name", "a"), kv("id", "1")]),
+            Ok(vec![tx("1"), tx("a"), Cell::Null]),
+            "note is skipped"
+        );
+        assert_eq!(
+            strict.row(vec![kv("id", "1"), kv("name", "a"), kv("note", "n")]),
+            Ok(vec![tx("1"), tx("a"), tx("n")])
+        );
+        assert_eq!(
+            strict.row(vec![kv("id", "1")]),
+            Err(ReadError::MissingKey { key: "name".into() })
+        );
+        assert_eq!(
+            strict.row(vec![kv("id", "1"), kv("name", "a"), kv("x", "9")]),
+            Err(ReadError::UnexpectedKey { key: "x".into() })
+        );
+        let lenient = KeyIndex::new(&c, &[0, 1], MissingKey::Null, ExtraKey::Ignore);
+        assert_eq!(
+            lenient.row(vec![kv("x", "9"), kv("id", "1")]),
+            Ok(vec![tx("1"), Cell::Null, Cell::Null])
+        );
+        assert_eq!(
+            ReadError::UnexpectedKey { key: "x".into() }.to_string(),
+            "the key \"x\" is not among the previewed columns; tick \"Ignore keys not in the preview\" to skip it"
+        );
+        assert_eq!(
+            ReadError::MissingKey { key: "n".into() }.to_string(),
+            "the record has no key \"n\"; tick \"Missing keys are NULL\" to read it as NULL"
+        );
+    }
+
+    #[test]
+    fn bools_are_numbers_only_where_the_column_needs_them() {
+        for (engine, ty, want) in [
+            (Engine::Postgres, "pg_catalog.int4", false),
+            (Engine::Mysql, "tinyint(1)", true),
+            (Engine::Mysql, "int", true),
+            (Engine::Mysql, "bigint unsigned", true),
+            (Engine::Mysql, "decimal(8,2)", true),
+            (Engine::Mysql, "varchar(5)", false),
+            (Engine::Mysql, "enum('true','false')", false),
+            (Engine::Sqlite, "INTEGER", true),
+            (Engine::Sqlite, "BOOLEAN", true),
+            (Engine::Sqlite, "NUMERIC", true),
+            (Engine::Sqlite, "FLOATING POINT", true),
+            (Engine::Sqlite, "REAL", false),
+            (Engine::Sqlite, "", false),
+            (Engine::Sqlite, "ANY", false),
+        ] {
+            assert_eq!(
+                numeric_bool(engine, &col("c", ty, true)),
+                want,
+                "{engine:?} {ty}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_json_names_the_fault_without_serde_positions() {
+        let (_d, path) = file_named("in.jsonl", b"{\"a\":1}\n{\"a\": 1,}\n");
+        assert_eq!(
+            preview_file(&path, &json(JsonLayout::Lines), 20),
+            Err(ReadError::InvalidJson {
+                message: "trailing comma".into()
+            })
+        );
+    }
+}
+
+mod json_run {
+    use crate::data_import::Cell;
+    use crate::data_import::run::mapped;
+
+    #[test]
+    fn a_bool_follows_each_target_column() {
+        let cells = vec![Cell::Text("1".into()), Cell::Bool(true), Cell::Null];
+        let s = |t: &str| Some(t.to_owned());
+        assert_eq!(
+            mapped(cells, &[1, 0, 1, 2], &[true, false, false, false]),
+            [s("1"), s("1"), s("true"), None]
+        );
+        assert_eq!(mapped(vec![Cell::Bool(false)], &[0], &[true]), [s("0")]);
+    }
+}

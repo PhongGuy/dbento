@@ -1,18 +1,22 @@
 //! Importing rows from a file into a table.
 //!
-//! The reader keeps each field's quotedness, so an empty quoted field stays text while an empty
-//! unquoted one can mean NULL.
+//! The CSV reader keeps each field's quotedness, so an empty quoted field stays text while an
+//! empty unquoted one can mean NULL. The JSON reader takes an array of objects or one object per
+//! line, and its keys name the file columns.
 
-use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 use crate::EditValue;
 
 pub(crate) mod csv;
+mod decode;
 pub(crate) mod insert;
+pub(crate) mod json;
 mod mapping;
 mod run;
 
+pub use decode::TextEncoding;
 pub use mapping::{ColumnMapping, MapError};
 pub use run::{ImportError, ImportProgress, ImportRequest, describe, import_file};
 
@@ -31,6 +35,8 @@ pub struct CsvOptions {
     pub quote: u8,
     /// Which unquoted fields read as NULL.
     pub null: NullMarker,
+    /// The file's text encoding.
+    pub encoding: TextEncoding,
 }
 
 impl Default for CsvOptions {
@@ -40,6 +46,7 @@ impl Default for CsvOptions {
             delimiter: b',',
             quote: b'"',
             null: NullMarker::EmptyUnquoted,
+            encoding: TextEncoding::auto(),
         }
     }
 }
@@ -62,6 +69,63 @@ pub enum NullMarker {
 pub enum FileFormat {
     /// Comma (or other delimiter) separated values.
     Csv(CsvOptions),
+    /// A JSON array of objects, or one object per line.
+    Json(JsonOptions),
+}
+
+/// How a JSON file is read into records.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct JsonOptions {
+    /// Whether the file is one array or one object per line.
+    pub layout: JsonLayout,
+    /// The file's text encoding.
+    pub encoding: TextEncoding,
+    /// What a record without a mapped column's key does.
+    pub missing: MissingKey,
+    /// What a key outside the previewed columns does.
+    pub extra: ExtraKey,
+}
+
+/// What a record without a mapped column's key does.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MissingKey {
+    /// The import stops.
+    #[default]
+    Error,
+    /// The column reads NULL.
+    Null,
+}
+
+/// What a key that is not among the previewed columns does.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExtraKey {
+    /// The import stops.
+    #[default]
+    Error,
+    /// The key is skipped.
+    Ignore,
+}
+
+/// How a JSON file holds its records.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JsonLayout {
+    /// One array whose elements are the records.
+    #[default]
+    Array,
+    /// One record per line (JSON Lines).
+    Lines,
+}
+
+/// One value read from a file: CSV gives NULL or text, JSON may also give a boolean.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Cell {
+    Null,
+    Text(String),
+    Bool(bool),
 }
 
 /// The first records of a file, as the import would read them.
@@ -89,6 +153,22 @@ pub enum ReadError {
         /// The file offset of the first invalid byte.
         offset: u64,
     },
+    /// The file holds a sequence that is not valid in its encoding.
+    #[error("the file is not valid {encoding} at byte {offset}")]
+    InvalidEncoding {
+        /// The encoding's shown name.
+        encoding: &'static str,
+        /// The file offset of the sequence's first byte.
+        offset: u64,
+    },
+    /// The file's byte order mark names another encoding than the chosen one.
+    #[error("the file starts with a {bom} byte order mark, but {chosen} is chosen")]
+    BomMismatch {
+        /// The encoding the mark names.
+        bom: &'static str,
+        /// The chosen encoding.
+        chosen: &'static str,
+    },
     /// A record's width differs from the first record's.
     #[error("record has {found} fields, expected {expected}")]
     FieldCount {
@@ -106,16 +186,93 @@ pub enum ReadError {
         /// The limit in bytes.
         limit: usize,
     },
+    /// The file is not well-formed JSON.
+    #[error("invalid JSON: {message}")]
+    InvalidJson {
+        /// What is wrong.
+        message: String,
+    },
+    /// A JSON array file does not start with an array.
+    #[error("the file is not a JSON array; choose JSON Lines for one object per line")]
+    NotAnArray,
+    /// A JSON record is some other value than an object.
+    #[error("the record is a JSON {found}, not an object")]
+    NotAnObject {
+        /// The kind of value found: array, string, number, boolean or null.
+        found: &'static str,
+    },
+    /// A JSON record names one key twice.
+    #[error("the record has the key \"{key}\" twice")]
+    DuplicateKey {
+        /// The repeated key, unescaped.
+        key: String,
+    },
+    /// The JSON keys pass the column limit.
+    #[error("the file has more than {limit} distinct keys")]
+    TooManyKeys {
+        /// The most keys allowed.
+        limit: usize,
+    },
+    /// A record lacks the key of a mapped column.
+    #[error("the record has no key \"{key}\"; tick \"Missing keys are NULL\" to read it as NULL")]
+    MissingKey {
+        /// The missing key.
+        key: String,
+    },
+    /// A record has a key that is not among the previewed columns.
+    #[error(
+        "the key \"{key}\" is not among the previewed columns; tick \"Ignore keys not in the preview\" to skip it"
+    )]
+    UnexpectedKey {
+        /// The unexpected key.
+        key: String,
+    },
     /// The delimiter or quote cannot be used.
     #[error("invalid CSV options: {0}")]
     InvalidOptions(&'static str),
 }
 
-/// The first `limit` data records; `columns` is the header, else column1..N.
+/// The format a file most likely has: JSON Lines for `.jsonl` and `.ndjson`; for `.json` an
+/// array when the first character after any byte order mark is `[`, else JSON Lines; else CSV.
+pub fn guess_format(path: &Path) -> FileFormat {
+    let extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let layout = match extension.as_deref() {
+        Some("jsonl" | "ndjson") => JsonLayout::Lines,
+        Some("json") if starts_with_bracket(path) => JsonLayout::Array,
+        Some("json") => JsonLayout::Lines,
+        _ => return FileFormat::Csv(CsvOptions::default()),
+    };
+    FileFormat::Json(JsonOptions {
+        layout,
+        ..JsonOptions::default()
+    })
+}
+
+/// Whether the first non-space character in the file's first 4 KiB of text is `[`; any read
+/// failure counts as no.
+fn starts_with_bracket(path: &Path) -> bool {
+    let Ok(text) = decode::open(path, TextEncoding::auto()) else {
+        return false;
+    };
+    let mut head = Vec::new();
+    if text.reader.take(4096).read_to_end(&mut head).is_err() {
+        return false;
+    }
+    head.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[')
+}
+
+/// The first `limit` data records; `columns` is the header, else column1..N, or for JSON the
+/// keys of the records read.
 pub fn preview_file(path: &Path, format: &FileFormat, limit: usize) -> Result<Preview, ReadError> {
-    let FileFormat::Csv(options) = format;
-    let file = File::open(path).map_err(|e| ReadError::Io(e.to_string()))?;
-    let mut records = csv::CsvRecords::new(file, options)?;
+    let options = match format {
+        FileFormat::Csv(options) => options,
+        FileFormat::Json(options) => return json::preview(path, options, limit),
+    };
+    let text = decode::open(path, options.encoding)?;
+    let mut records = csv::CsvRecords::new(text.reader, options)?.starting_at(text.start);
     let mut columns = Vec::new();
     if options.header
         && let Some(header) = records.next_record()

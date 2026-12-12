@@ -1,8 +1,12 @@
-//! CSV import into SQLite: mapping, one transaction across the commit prompt, batches,
+//! CSV and JSON import into SQLite: mapping, one transaction across the commit prompt, batches,
 //! cancel, read-only and refusals.
-use crate::support::{Fixture, csv_file, csv_request, numbered_csv, sqlite_fixture, wide};
+use crate::support::{
+    Fixture, csv_file, csv_request, json_options, json_request, numbered_csv, sqlite_fixture, wide,
+};
 use dbento_core::RelationRef;
-use dbento_core::data_import::{ImportError, ImportProgress, MapError, ReadError};
+use dbento_core::data_import::{
+    ImportError, ImportProgress, JsonLayout, MapError, ReadError, TextEncoding,
+};
 
 const SETUP: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, n INTEGER DEFAULT 7,
   g INT GENERATED ALWAYS AS (n * 2) VIRTUAL, pic BLOB);";
@@ -255,4 +259,194 @@ async fn a_conflict_with_an_earlier_batch_names_its_record() {
         "record 600, column \"id\": UNIQUE constraint failed: t.id"
     );
     assert_eq!(fx.count("SELECT count(*) FROM t"), 0, "nothing stays");
+}
+
+/// `text` as UTF-16LE with its byte order mark.
+fn utf16le(text: &str) -> Vec<u8> {
+    [0xff, 0xfe]
+        .into_iter()
+        .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_json_array_imports_by_key_and_commits() {
+    let fx = sqlite_fixture(SETUP, "");
+    let path = csv_file(
+        fx.dir.path(),
+        "in.json",
+        r#"[{"name": "a", "id": 1, "n": 3}, {"id": 2, "n": null, "name": "b"}]"#,
+    );
+    let req = json_request(
+        path,
+        rel("t"),
+        &[(1, "id"), (0, "name"), (2, "n")],
+        &["name", "id", "n"],
+        json_options(JsonLayout::Array, false, false),
+    );
+    let applied = fx.import(req, &ImportProgress::new()).await.unwrap();
+    assert_eq!(applied.affected(), 2);
+    applied.commit().await.unwrap();
+    assert_eq!(
+        fx.text("SELECT group_concat(id || ':' || name || ':' || coalesce(n, '-'), ' ' ORDER BY id) FROM t"),
+        "1:a:3 2:b:-"
+    );
+}
+
+#[tokio::test]
+async fn a_json_lines_error_names_record_and_line_and_rolls_back() {
+    let fx = sqlite_fixture(SETUP, "");
+    let path = fx.dir.path().join("in.jsonl");
+    std::fs::write(
+        &path,
+        utf16le("{\"id\": 1, \"n\": 1}\r\n\r\n{\"id\": 2, \"n\": }\r\n"),
+    )
+    .unwrap();
+    let req = json_request(
+        path,
+        rel("t"),
+        &ID_N,
+        &["id", "n"],
+        json_options(JsonLayout::Lines, false, false),
+    );
+    let err = fx.import(req, &ImportProgress::new()).await.unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            ImportError::Read {
+                record: 2,
+                line: 3,
+                error: ReadError::InvalidJson { .. }
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(
+        err.to_string()
+            .starts_with("record 2 (line 3): invalid JSON: "),
+        "{err}"
+    );
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 0);
+}
+
+#[tokio::test]
+async fn a_bom_that_disagrees_with_the_chosen_encoding_stops_the_import() {
+    let fx = sqlite_fixture(SETUP, "");
+    let path = fx.dir.path().join("in.jsonl");
+    std::fs::write(&path, utf16le("{\"id\": 1, \"n\": 1}\n")).unwrap();
+    let mut options = json_options(JsonLayout::Lines, false, false);
+    options.encoding = TextEncoding::from_label("windows-1252").unwrap();
+    let err = fx
+        .import(
+            json_request(path, rel("t"), &ID_N, &["id", "n"], options),
+            &ImportProgress::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ImportError::File(ReadError::BomMismatch {
+                bom: "UTF-16LE",
+                ..
+            })
+        ),
+        "{err:?}"
+    );
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 0);
+}
+
+const JT: &str = "CREATE TABLE jt(id INTEGER PRIMARY KEY, amount TEXT, doc TEXT, raw TEXT, ok BOOLEAN, flag INTEGER, label TEXT);";
+/// Imports JSON `text` into `jt`, mapping each previewed column to its namesake.
+async fn import_json(
+    fx: &Fixture,
+    text: &str,
+    columns: &[&str],
+    layout: JsonLayout,
+    missing_null: bool,
+    ignore_extra: bool,
+) -> Result<dbento_core::Applied, ImportError> {
+    let path = csv_file(fx.dir.path(), "in.json", text);
+    let pairs: Vec<(usize, &str)> = columns.iter().copied().enumerate().collect();
+    let req = json_request(
+        path,
+        rel("jt"),
+        &pairs,
+        columns,
+        json_options(layout, missing_null, ignore_extra),
+    );
+    fx.import(req, &ImportProgress::new()).await
+}
+const VALUES: &str = r#"[{"id": 1, "amount": 12345678901234567890.123456789, "doc": {"a": [1, {"b": 2}]}, "raw": [true, null], "ok": true, "flag": null, "label": false}]"#;
+const ALL: [&str; 7] = ["id", "amount", "doc", "raw", "ok", "flag", "label"];
+const MISSING: &str = "{\"id\": 1, \"label\": \"a\"}\n{\"id\": 2}\n";
+const EXTRA: &str =
+    "{\"id\": 3, \"label\": \"c\"}\r\n\r\n{\"id\": 4, \"label\": \"d\", \"zzz\": 1}\r\n";
+const MISSING_TEXT: &str = "record 2 (line 2): the record has no key \"label\"; tick \"Missing keys are NULL\" to read it as NULL";
+const EXTRA_TEXT: &str = "record 2 (line 3): the key \"zzz\" is not among the previewed columns; tick \"Ignore keys not in the preview\" to skip it";
+
+#[tokio::test]
+async fn json_numbers_stay_exact_nest_into_json_and_bools_follow_the_column() {
+    let fx = sqlite_fixture(JT, "");
+    import_json(&fx, VALUES, &ALL, JsonLayout::Array, false, false)
+        .await
+        .unwrap()
+        .commit()
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.text("SELECT amount || '|' || json_extract(doc, '$.a[1].b') || '|' || json_extract(raw, '$[0]') || '|' || ok || '|' || typeof(ok) || '|' || coalesce(flag, '-') || '|' || label FROM jt"),
+        "12345678901234567890.123456789|2|1|1|integer|-|false"
+    );
+    import_json(
+        &fx,
+        r#"[{"id": 2, "flag": false}]"#,
+        &["id", "flag"],
+        JsonLayout::Array,
+        false,
+        false,
+    )
+    .await
+    .unwrap()
+    .commit()
+    .await
+    .unwrap();
+    assert_eq!(
+        fx.text("SELECT flag || typeof(flag) FROM jt WHERE id = 2"),
+        "0integer"
+    );
+}
+
+#[tokio::test]
+async fn json_missing_and_unexpected_keys_follow_their_settings() {
+    let fx = sqlite_fixture(JT, "");
+    let cols = ["id", "label"];
+    let err = import_json(&fx, MISSING, &cols, JsonLayout::Lines, false, false)
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), MISSING_TEXT);
+    import_json(&fx, MISSING, &cols, JsonLayout::Lines, true, false)
+        .await
+        .unwrap()
+        .commit()
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.text("SELECT count(*) || '|' || count(label) FROM jt"),
+        "2|1"
+    );
+    let err = import_json(&fx, EXTRA, &cols, JsonLayout::Lines, false, false)
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), EXTRA_TEXT);
+    import_json(&fx, EXTRA, &cols, JsonLayout::Lines, false, true)
+        .await
+        .unwrap()
+        .commit()
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.text("SELECT group_concat(label, ',' ORDER BY id) FROM jt WHERE id > 2"),
+        "c,d"
+    );
 }

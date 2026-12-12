@@ -1,16 +1,17 @@
 //! Running an import: a blocking reader thread turns the file into mapped batches, and the
 //! async side inserts each one under a savepoint inside one transaction on a private session.
 
-use std::fs::File;
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::mpsc;
 
-use super::csv::{CsvRecords, Field, field_value};
+use super::csv::{CsvRecords, field_value};
 use super::insert::{BATCH_BYTES, Insert, column_named, insert_rows, row_error, rows_per_batch};
-use super::{ColumnMapping, CsvOptions, FileFormat, MapError, ReadError};
+use super::json::{JsonRecords, KeyIndex, numeric_bool};
+use super::{Cell, ColumnMapping, FileFormat, MapError, NullMarker, ReadError, decode};
 use crate::introspect::IntrospectError;
 use crate::rowedit::{Applied, NotEditable, Param, begin_statement, pin_session};
 use crate::session::{CancelHandle, ConnectError, ExecuteError, Session, SessionOptions, connect};
@@ -29,6 +30,8 @@ pub struct ImportRequest {
     pub table: RelationRef,
     /// Which file column fills which table column.
     pub mapping: ColumnMapping,
+    /// A JSON file's previewed columns, in key order; CSV ignores them.
+    pub columns: Vec<String>,
 }
 
 impl ImportRequest {
@@ -44,7 +47,14 @@ impl ImportRequest {
             format,
             table,
             mapping,
+            columns: Vec::new(),
         }
+    }
+
+    /// The same request over a JSON file's previewed `columns`.
+    pub fn with_columns(mut self, columns: Vec<String>) -> Self {
+        self.columns = columns;
+        self
     }
 }
 
@@ -299,19 +309,40 @@ async fn run(
         .await
         .map_err(ImportError::Describe)?;
     importable(&target)?;
-    let FileFormat::Csv(options) = req.format;
-    let file =
-        File::open(&req.path).map_err(|e| ImportError::File(ReadError::Io(e.to_string())))?;
-    let records = CsvRecords::new(file, &options).map_err(ImportError::File)?;
     let engine = target.engine();
     let pairs = req.mapping.pairs();
     let indexes: Vec<usize> = pairs.iter().map(|(i, _)| *i).collect();
     let columns: Vec<String> = pairs.iter().map(|(_, c)| c.clone()).collect();
+    // An unknown column counts as text here; `check` refuses it once the width is known.
+    let numeric: Vec<bool> = columns
+        .iter()
+        .map(|name| target.column(name).is_some_and(|c| numeric_bool(engine, c)))
+        .collect();
     let per_batch = rows_per_batch(engine, columns.len());
+    let rows = match req.format {
+        FileFormat::Csv(options) => {
+            let text = decode::open(&req.path, options.encoding).map_err(ImportError::File)?;
+            Rows::Csv {
+                records: CsvRecords::new(text.reader, &options)
+                    .map_err(ImportError::File)?
+                    .starting_at(text.start),
+                header: options.header,
+                null: options.null,
+            }
+        }
+        FileFormat::Json(options) => {
+            let text = decode::open(&req.path, options.encoding).map_err(ImportError::File)?;
+            Rows::Json {
+                records: JsonRecords::new(text.reader, options.layout, text.start),
+                keys: KeyIndex::new(&req.columns, &indexes, options.missing, options.extra),
+                width: req.columns.len(),
+            }
+        }
+    };
 
     // Two batches in flight bound the memory the reader can run ahead by.
     let (tx, mut rx) = mpsc::channel::<Msg>(2);
-    tokio::task::spawn_blocking(move || read_batches(records, &options, &indexes, per_batch, &tx));
+    tokio::task::spawn_blocking(move || read_batches(rows, &indexes, &numeric, per_batch, &tx));
 
     match next_message(&mut rx).await? {
         Msg::Width(width) => req.mapping.check(&target, width)?,
@@ -350,13 +381,60 @@ async fn run(
     }
 }
 
+/// A file's records as cells per file column, whatever its format.
+enum Rows {
+    Csv {
+        records: CsvRecords<Box<dyn Read + Send>>,
+        header: bool,
+        null: NullMarker,
+    },
+    Json {
+        records: JsonRecords<Box<dyn Read + Send>>,
+        keys: KeyIndex,
+        width: usize,
+    },
+}
+
+impl Rows {
+    /// The next record's cells, or `None` at the end.
+    fn next(&mut self) -> Option<Result<Vec<Cell>, ReadError>> {
+        match self {
+            Self::Csv { records, null, .. } => Some(records.next_record()?.map(|r| {
+                r.fields
+                    .into_iter()
+                    .map(|f| field_value(f, null).map_or(Cell::Null, Cell::Text))
+                    .collect()
+            })),
+            Self::Json { records, keys, .. } => {
+                Some(records.next_record()?.and_then(|r| keys.row(r.entries)))
+            }
+        }
+    }
+
+    /// The line of the record being read, or last read.
+    fn line(&self) -> u64 {
+        match self {
+            Self::Csv { records, .. } => records.line(),
+            Self::Json { records, .. } => records.line(),
+        }
+    }
+
+    /// The file's width given its first record, and whether that record is a header.
+    fn opening(&self, first: &[Cell]) -> (usize, bool) {
+        match self {
+            Self::Csv { header, .. } => (first.len(), *header),
+            Self::Json { width, .. } => (*width, false),
+        }
+    }
+}
+
 /// The reader thread: sends the file's width, then the mapped records in batches of at most
 /// `per_batch` rows or about `BATCH_BYTES` of text, then `Done`. Stops when the receiver is
 /// gone, or after the width when the mapping reaches past it.
 fn read_batches(
-    mut records: CsvRecords<File>,
-    options: &CsvOptions,
+    mut records: Rows,
     indexes: &[usize],
+    numeric: &[bool],
     per_batch: usize,
     tx: &mpsc::Sender<Msg>,
 ) {
@@ -370,7 +448,7 @@ fn read_batches(
     };
     // The header, or the first data record, gives the width; a header is not a record.
     let mut pending = None;
-    let first = records.next_record();
+    let first = records.next();
     let width = match first {
         None => {
             let _ = tx.blocking_send(Msg::Done);
@@ -380,10 +458,10 @@ fn read_batches(
             let _ = tx.blocking_send(failed(1, records.line(), e));
             return;
         }
-        Some(Ok(r)) => {
-            let width = r.fields.len();
-            if !options.header {
-                pending = Some(r.fields);
+        Some(Ok(cells)) => {
+            let (width, header) = records.opening(&cells);
+            if !header {
+                pending = Some(cells);
             }
             width
         }
@@ -395,11 +473,11 @@ fn read_batches(
     let mut bytes = 0;
     let mut first = 1;
     loop {
-        let fields = match pending.take() {
-            Some(fields) => fields,
-            None => match records.next_record() {
+        let cells = match pending.take() {
+            Some(cells) => cells,
+            None => match records.next() {
                 None => break,
-                Some(Ok(r)) => r.fields,
+                Some(Ok(cells)) => cells,
                 Some(Err(e)) => {
                     let _ = tx.blocking_send(failed(record + 1, records.line(), e));
                     return;
@@ -407,7 +485,7 @@ fn read_batches(
             },
         };
         record += 1;
-        let row = mapped(fields, indexes, &options.null);
+        let row = mapped(cells, indexes, numeric);
         bytes += row.iter().flatten().map(String::len).sum::<usize>();
         rows.push(row);
         if rows.len() >= per_batch || bytes >= BATCH_BYTES {
@@ -428,22 +506,38 @@ fn read_batches(
     let _ = tx.blocking_send(Msg::Done);
 }
 
-/// The record cut to the mapped file columns in mapping order; a file column mapped twice is
-/// cloned from its first use.
-fn mapped(fields: Vec<Field>, indexes: &[usize], null: &super::NullMarker) -> Vec<Option<String>> {
-    let mut fields: Vec<Option<Field>> = fields.into_iter().map(Some).collect();
-    let mut row: Vec<Option<String>> = Vec::with_capacity(indexes.len());
-    for (k, &i) in indexes.iter().enumerate() {
-        let value = match fields.get_mut(i).and_then(Option::take) {
-            Some(field) => field_value(field, null),
-            None => indexes[..k]
-                .iter()
-                .position(|&j| j == i)
-                .and_then(|p| row.get(p).cloned().flatten()),
-        };
-        row.push(value);
+/// The record cut to the mapped file columns in mapping order. A bool reads `1`/`0` where
+/// `numeric[k]` says the k-th target column wants it, else `true`/`false`.
+pub(super) fn mapped(cells: Vec<Cell>, indexes: &[usize], numeric: &[bool]) -> Vec<Option<String>> {
+    // A file column's last use takes its cell; earlier uses clone it, so each target column
+    // still sees the raw cell and spells a bool its own way.
+    let mut taken = vec![false; cells.len()];
+    let mut is_last = vec![false; indexes.len()];
+    for (k, &i) in indexes.iter().enumerate().rev() {
+        if let Some(seen) = taken.get_mut(i) {
+            is_last[k] = !*seen;
+            *seen = true;
+        }
     }
-    row
+    let mut cells: Vec<Option<Cell>> = cells.into_iter().map(Some).collect();
+    indexes
+        .iter()
+        .zip(&is_last)
+        .zip(numeric)
+        .map(|((&i, &last), &numeric)| {
+            let cell = if last {
+                cells.get_mut(i).and_then(Option::take)
+            } else {
+                cells.get(i).cloned().flatten()
+            };
+            match cell? {
+                Cell::Null => None,
+                Cell::Text(text) => Some(text),
+                Cell::Bool(b) if numeric => Some(if b { "1" } else { "0" }.to_owned()),
+                Cell::Bool(b) => Some(b.to_string()),
+            }
+        })
+        .collect()
 }
 
 /// A refusal of a batch's values, as opposed to a failure of the session. `code` is the

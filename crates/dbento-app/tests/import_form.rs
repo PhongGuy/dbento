@@ -1,10 +1,13 @@
 //! The import form: CSV options, the default mapping, the request and the texts.
 use crate::support::{Fx, fixture};
 use dbento_app::import_data::{
-    Delimiter, ImportForm, NullChoice, PREVIEW_ROWS, PreviewCell, Quote, commit_ask, done_notice,
-    preview_cells, production_ask, progress_text,
+    Delimiter, FormatChoice, ImportForm, NullChoice, PREVIEW_ROWS, PreviewCell, Quote, commit_ask,
+    done_notice, preview_cells, production_ask, progress_text,
 };
-use dbento_core::data_import::{CsvOptions, NullMarker, describe, preview_file};
+use dbento_core::data_import::{
+    CsvOptions, ExtraKey, FileFormat, JsonLayout, MissingKey, NullMarker, TextEncoding, describe,
+    guess_format, preview_file,
+};
 use dbento_core::{EditValue, RelationRef, SessionOptions};
 
 const SETUP: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, Name TEXT, n INT, g INT GENERATED ALWAYS AS (n * 2) VIRTUAL);";
@@ -215,4 +218,58 @@ async fn a_comma_stays_in_its_cell_and_the_word_null_is_text() {
         ],
         "a quoted comma is one cell; only an empty field reads as NULL by default"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn json_choices_reach_the_reader_and_the_request_names_the_columns() {
+    let fx = fixture(SETUP, "");
+    let conn = fx.ws.declared("lite").unwrap();
+    let target = describe(
+        &fx.ws,
+        conn,
+        None,
+        SessionOptions::default(),
+        &RelationRef::new("main", "t"),
+    )
+    .await
+    .unwrap();
+    let path = fx.dir.path().join("in.jsonl");
+    std::fs::write(&path, "{\"ID\": 1, \"name\": \"a\", \"extra\": 2}\n").unwrap();
+    let guess = guess_format(&path);
+    let mut form = ImportForm::guessed(path, target, &guess);
+    assert_eq!(form.kind, FormatChoice::JsonLines);
+    let preview = preview_file(form.path(), &form.format(), PREVIEW_ROWS);
+    form.set_preview(preview);
+    assert_eq!(form.file_columns(), ["ID", "name", "extra"]);
+    assert_eq!(form.mapping(), [some("id"), some("Name"), None]);
+    let req = form.request().unwrap();
+    assert_eq!(req.columns, ["ID", "name", "extra"]);
+    assert!(matches!(&req.format, FileFormat::Json(o)
+        if o.layout == JsonLayout::Lines && o.missing == MissingKey::Error && o.extra == ExtraKey::Error));
+    (form.missing_null, form.ignore_extra) = (true, true);
+    let o = form.json_options();
+    assert_eq!(
+        (o.layout, o.missing, o.extra),
+        (JsonLayout::Lines, MissingKey::Null, ExtraKey::Ignore)
+    );
+    form.kind = FormatChoice::JsonArray;
+    assert_eq!(form.json_options().layout, JsonLayout::Array);
+    form.kind = FormatChoice::Csv;
+    assert!(matches!(form.format(), FileFormat::Csv(_)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_encoding_reaches_both_readers() {
+    let (_fx, mut form) = opened_form("id\n1\n", true).await;
+    assert_eq!(
+        (form.kind, form.encoding),
+        (FormatChoice::Csv, TextEncoding::auto())
+    );
+    let latin = TextEncoding::from_label("latin1").unwrap();
+    form.encoding = latin;
+    assert_eq!(
+        (form.csv_options().encoding, form.json_options().encoding),
+        (latin, latin)
+    );
+    assert_eq!(form.request().unwrap().columns, ["id"]);
 }

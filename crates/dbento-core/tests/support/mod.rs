@@ -6,7 +6,8 @@ pub mod ai_pg;
 use std::sync::Arc;
 
 use dbento_core::data_import::{
-    ColumnMapping, CsvOptions, FileFormat, ImportError, ImportProgress, ImportRequest, import_file,
+    ColumnMapping, CsvOptions, ExtraKey, FileFormat, ImportError, ImportProgress, ImportRequest,
+    JsonLayout, JsonOptions, MissingKey, import_file,
 };
 use dbento_core::{
     Applied, ApplyError, CellRef, Change, ChangeOutcome, ConnectError, ConnectionConfig, EditBatch,
@@ -124,6 +125,34 @@ pub fn csv_request(
 ) -> ImportRequest {
     let mapping = ColumnMapping::new(p.iter().map(|(i, c)| (*i, (*c).to_owned())).collect());
     ImportRequest::new(path, FileFormat::Csv(CsvOptions::default()), table, mapping)
+}
+/// A JSON request over the previewed `columns` with `(file column, table column)` pairs.
+pub fn json_request(
+    path: std::path::PathBuf,
+    table: RelationRef,
+    p: &[(usize, &str)],
+    columns: &[&str],
+    options: JsonOptions,
+) -> ImportRequest {
+    let mapping = ColumnMapping::new(p.iter().map(|(i, c)| (*i, (*c).to_owned())).collect());
+    ImportRequest::new(path, FileFormat::Json(options), table, mapping)
+        .with_columns(columns.iter().map(|c| (*c).to_owned()).collect())
+}
+/// JSON options of `layout`; missing keys read as NULL and unknown keys are skipped when asked.
+pub fn json_options(layout: JsonLayout, missing_null: bool, ignore_extra: bool) -> JsonOptions {
+    let mut o = JsonOptions::default();
+    o.layout = layout;
+    o.missing = if missing_null {
+        MissingKey::Null
+    } else {
+        MissingKey::Error
+    };
+    o.extra = if ignore_extra {
+        ExtraKey::Ignore
+    } else {
+        ExtraKey::Error
+    };
+    o
 }
 impl Fixture {
     pub async fn import(
