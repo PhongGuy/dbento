@@ -1,7 +1,8 @@
 //! SQLite binds by name or number on its worker and never runs an unbound parameter as NULL.
-use crate::support::{named, num, run, run_with, sqlite_fixture, text, values};
+use crate::support::{collect, named, num, run, run_with, sqlite_fixture, text, values};
 use dbento_core::{
-    Engine, ExecuteError, ExplainMode, Limits, ParamError, SessionOptions, explain_request,
+    Engine, ExecuteError, ExplainMode, Limits, ParamError, SessionOptions, Unguarded,
+    explain_request,
 };
 
 fn limits() -> Limits {
@@ -172,10 +173,103 @@ async fn a_value_never_reaches_the_statement_text_or_debug_output() {
     let r = run_with(&mut s, "SELECT :pw AS v", &v, limits()).await;
     let ran = r[0].as_ref().unwrap();
     assert_eq!(
-        ran.sql, "SELECT NULL AS v",
-        "Pending::sql is the pre-bind text"
+        ran.sql, "SELECT :pw AS v",
+        "Pending::sql is the text as written"
     );
+    assert!(!ran.sql.contains("hunter2"));
     assert_eq!(ran.rows, vec![vec![text("hunter2-secret")]]);
+}
+
+/// The text each statement of `sql` reports before it runs, skipping each one.
+async fn texts(sql: &str, v: &dbento_core::ParamValues) -> Vec<String> {
+    let fx = sqlite_fixture("", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let mut script = s.script_with(sql, v).expect("the values fit the script");
+    let mut out = Vec::new();
+    while let Some(next) = script.next().await {
+        let p = next.expect("the statement prepares and binds");
+        out.push(p.sql().to_owned());
+        collect(p, limits()).await.expect("the statement runs");
+    }
+    out
+}
+
+#[tokio::test]
+async fn placeholders_keep_the_form_they_were_written_in() {
+    let v = values(&[
+        (num(1), Some("1")),
+        (num(2), Some("2")),
+        (named("@a"), Some("3")),
+        (named("$a"), Some("4")),
+    ]);
+    let sql = "SELECT ?, ?2, @a, $a";
+    assert_eq!(texts(sql, &v).await, vec![sql]);
+}
+
+#[tokio::test]
+async fn a_literal_null_beside_a_placeholder_stays_as_written() {
+    let v = values(&[(named(":a"), Some("1"))]);
+    assert_eq!(texts("SELECT NULL, :a", &v).await, vec!["SELECT NULL, :a"]);
+}
+
+#[tokio::test]
+async fn a_repeated_name_stays_as_written() {
+    let v = values(&[(named(":id"), Some("1"))]);
+    assert_eq!(texts("SELECT :id, :id", &v).await, vec!["SELECT :id, :id"]);
+}
+
+#[tokio::test]
+async fn each_statement_of_a_script_reports_its_own_text() {
+    let v = values(&[(named(":id"), Some("1"))]);
+    assert_eq!(
+        texts(
+            "CREATE TABLE t(id); INSERT INTO t VALUES(:id); SELECT * FROM t WHERE id = :id",
+            &v
+        )
+        .await,
+        vec![
+            "CREATE TABLE t(id);",
+            "INSERT INTO t VALUES(:id);",
+            "SELECT * FROM t WHERE id = :id"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn empty_pieces_and_comments_before_a_statement_are_passed_over() {
+    let v = values(&[(named(":a"), Some("1"))]);
+    let got = texts(";; -- note\nSELECT :a; ; /* c */ SELECT 2 + :a", &v).await;
+    assert_eq!(
+        got,
+        vec![";; -- note\nSELECT :a;", "; /* c */ SELECT 2 + :a"]
+    );
+}
+
+#[tokio::test]
+async fn a_trigger_body_with_semicolons_does_not_shift_the_next_statement() {
+    let v = values(&[(named(":a"), Some("1"))]);
+    let got = texts(
+        "CREATE TABLE t(x); CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE t SET x = CASE WHEN 1 THEN 2 END; END; SELECT :a",
+        &v,
+    )
+    .await;
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert_eq!(got[2], "SELECT :a");
+}
+
+#[tokio::test]
+async fn an_update_with_a_placeholder_and_no_where_still_asks_first() {
+    let fx = sqlite_fixture("CREATE TABLE t(x)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let v = values(&[(named(":v"), Some("1"))]);
+    let mut script = s.script_with("UPDATE t SET x = :v", &v).unwrap();
+    let p = script.next().await.unwrap().unwrap();
+    assert_eq!(p.sql(), "UPDATE t SET x = :v");
+    assert_eq!(
+        p.classification().unguarded.as_slice(),
+        &[Unguarded::UpdateWithoutWhere]
+    );
+    p.skip();
 }
 
 #[tokio::test]

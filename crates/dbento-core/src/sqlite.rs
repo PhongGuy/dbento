@@ -751,6 +751,8 @@ fn serve_script(
     let (mut prepared, mut scouted, mut scout_done) = (0usize, 0usize, false);
     // Batch does not advance past a statement that fails to prepare, so that error ends it.
     let mut ended = false;
+    // Where the next statement's text starts in `sql`; lost once the two stop agreeing.
+    let mut cursor = Some(0usize);
     for msg in ctl.iter() {
         match msg {
             Ctl::Next { reply } => {
@@ -765,14 +767,17 @@ fn serve_script(
                             Some(Err(prepare_error(e, sql)))
                         }
                         Ok(Some(mut stmt)) => {
-                            // Read before binding, so the statement text never holds a value.
-                            let sql = stmt.expanded_sql().unwrap_or_default().trim().to_owned();
-                            let classification = sqlite_classification(&sql, stmt.readonly());
+                            // Read before binding, so the expanded text never holds a value.
+                            let expanded = stmt.expanded_sql().unwrap_or_default();
+                            let sql = statement_text(&stmt, sql, &mut cursor, &expanded);
+                            // The checks read the statement itself, past any `;` or comment before it.
+                            let body = &sql[skip_filler(sql.as_bytes())..];
+                            let classification = sqlite_classification(body, stmt.readonly());
                             let column_count = Some(stmt.column_count());
                             prepared += 1;
-                            match bind(&mut stmt, &sql, values) {
+                            match bind(&mut stmt, body, values) {
                                 Ok(()) => {
-                                    current = Some((stmt, counts_rows(&sql)));
+                                    current = Some((stmt, counts_rows(body)));
                                     Some(Ok(Prepared {
                                         sql,
                                         classification,
@@ -832,6 +837,80 @@ fn serve_script(
         }
     }
     false
+}
+
+/// The statement's text as the user wrote it, placeholders included, taken from `script` at
+/// `cursor`. When that text cannot be lined up with SQLite's own, the pre-bind expanded text
+/// stands in for this statement and every later one.
+fn statement_text(
+    stmt: &Statement<'_>,
+    script: &str,
+    cursor: &mut Option<usize>,
+    expanded: &str,
+) -> String {
+    let names: Vec<&str> = (1..=stmt.parameter_count())
+        .filter_map(|i| stmt.parameter_name(i))
+        .collect();
+    let span =
+        cursor.and_then(|at| Some(at..at + source_span(script.get(at..)?, expanded, &names)?));
+    *cursor = span.as_ref().map(|r| r.end);
+    span.and_then(|r| script.get(r))
+        .unwrap_or(expanded)
+        .trim()
+        .to_owned()
+}
+
+/// How many bytes of `src` the next statement spans, filler before it included. `expanded` is
+/// SQLite's pre-bind text, where each placeholder reads `NULL`; the two are walked together, and
+/// every mismatch must be a placeholder (`?NNN` or one of `names`) in `src` against that `NULL`.
+fn source_span(src: &str, expanded: &str, names: &[&str]) -> Option<usize> {
+    let (s, e) = (src.as_bytes(), expanded.as_bytes());
+    let (mut i, mut j) = (skip_filler(s), skip_filler(e));
+    while j < e.len() {
+        if s.get(i) == Some(&e[j]) {
+            (i, j) = (i + 1, j + 1);
+            continue;
+        }
+        // Placeholders never start with `N`, so a literal NULL has already matched byte for byte.
+        if !e[j..].starts_with(b"NULL") {
+            return None;
+        }
+        let rest = src.get(i..)?;
+        let len = match rest.strip_prefix('?') {
+            Some(digits) => 1 + digits.bytes().take_while(u8::is_ascii_digit).count(),
+            None => names
+                .iter()
+                .filter(|n| rest.starts_with(**n))
+                .map(|n| n.len())
+                .max()?,
+        };
+        (i, j) = (i + len, j + 4);
+    }
+    src.is_char_boundary(i).then_some(i)
+}
+
+/// How many bytes of whitespace, empty `;` pieces and comments open `b`; SQLite passes over
+/// them, and may or may not record them as part of the statement.
+fn skip_filler(b: &[u8]) -> usize {
+    let mut at = 0;
+    loop {
+        match &b[at..] {
+            [c, ..] if c.is_ascii_whitespace() || *c == b';' => at += 1,
+            [b'-', b'-', rest @ ..] => {
+                at = rest
+                    .iter()
+                    .position(|&c| c == b'\n')
+                    .map_or(b.len(), |p| at + 2 + p + 1);
+            }
+            [b'/', b'*', rest @ ..] => {
+                at = rest
+                    .windows(2)
+                    .position(|w| w == b"*/")
+                    .map_or(b.len(), |p| at + 2 + p + 2);
+            }
+            _ => return at,
+        }
+    }
 }
 
 /// Binds `values` by SQLite's own parameter names, so a name the detector read differently
@@ -1267,5 +1346,68 @@ mod cancel_tests {
         };
         cancel.cancel();
         assert!(cancel.hits(5));
+    }
+}
+
+#[cfg(test)]
+mod source_span_tests {
+    use super::source_span;
+
+    fn span<'a>(src: &'a str, expanded: &str, names: &[&str]) -> Option<&'a str> {
+        source_span(src, expanded, names).map(|n| src[..n].trim())
+    }
+
+    #[test]
+    fn placeholders_line_up_with_their_null() {
+        let src = "SELECT ?, ?12, :a, @b, $c; SELECT 2";
+        let expanded = "SELECT NULL, NULL, NULL, NULL, NULL;";
+        assert_eq!(
+            span(src, expanded, &["?12", ":a", "@b", "$c"]),
+            Some("SELECT ?, ?12, :a, @b, $c;")
+        );
+    }
+
+    #[test]
+    fn the_longest_name_wins() {
+        assert_eq!(
+            span("SELECT :a::b", "SELECT NULL", &[":a::b"]),
+            Some("SELECT :a::b")
+        );
+        assert_eq!(
+            span("SELECT $a(x)", "SELECT NULL", &["$a(x)"]),
+            Some("SELECT $a(x)")
+        );
+        assert_eq!(
+            span("SELECT :id, :idx", "SELECT NULL, NULL", &[":id", ":idx"]),
+            Some("SELECT :id, :idx")
+        );
+    }
+
+    #[test]
+    fn a_literal_null_is_not_a_placeholder() {
+        assert_eq!(
+            span("SELECT NULL, :a", "SELECT NULL, NULL", &[":a"]),
+            Some("SELECT NULL, :a")
+        );
+    }
+
+    #[test]
+    fn filler_sqlite_left_out_still_lines_up() {
+        let src = ";; -- note\n /* c */ SELECT :a; SELECT 2";
+        let text = ";; -- note\n /* c */ SELECT :a;";
+        assert_eq!(span(src, "SELECT NULL;", &[":a"]), Some(text));
+        assert_eq!(
+            span(src, "-- note\n /* c */ SELECT NULL;", &[":a"]),
+            Some(text)
+        );
+    }
+
+    #[test]
+    fn text_that_does_not_line_up_is_refused() {
+        assert_eq!(span("SELECT 1", "SELECT 2", &[]), None);
+        assert_eq!(span("SELECT :a", "SELECT NULL", &[":b"]), None);
+        assert_eq!(span("SELECT 1", "SELECT 1, 2", &[]), None);
+        assert_eq!(span("SELECT é", "SELECT è", &[]), None);
+        assert_eq!(span("SELECT :é", "SELECT NULL", &[":é"]), Some("SELECT :é"));
     }
 }
