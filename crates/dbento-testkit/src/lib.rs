@@ -1057,6 +1057,60 @@ impl Listener {
 mod tests {
     use super::*;
 
+    /// The non-comment lines of images.txt, as a sorted set.
+    fn listed_images() -> std::collections::BTreeSet<String> {
+        include_str!("../images.txt")
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn every_listed_image_is_fully_qualified_on_docker_hub() {
+        let listed = listed_images();
+        assert!(!listed.is_empty(), "images.txt lists no image");
+        for image in &listed {
+            assert!(image.starts_with("docker.io/"), "{image}");
+            assert_eq!(image.matches('/').count(), 2, "{image}");
+            assert!(
+                image.rsplit_once(':').is_some_and(|(_, t)| !t.is_empty()),
+                "{image}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_sshd_base_is_listed() {
+        assert!(
+            listed_images().contains(SSHD_BASE),
+            "{SSHD_BASE} missing from images.txt"
+        );
+    }
+
+    #[cfg(all(feature = "mongodb", feature = "redis", feature = "dynamodb"))]
+    #[test]
+    fn images_txt_matches_the_testkit_tags() {
+        let expected: std::collections::BTreeSet<String> = [
+            format!("docker.io/library/postgres:{PG_TAG}"),
+            format!("docker.io/library/mysql:{MYSQL_TAG}"),
+            format!("docker.io/library/mariadb:{MARIADB_TAG}"),
+            format!("docker.io/library/mongo:{MONGO_TAG}"),
+            format!("docker.io/valkey/valkey:{VALKEY_TAG}"),
+            format!("docker.io/motoserver/moto:{MOTO_TAG}"),
+            format!("docker.io/surrealdb/surrealdb:{SURREAL_TAG}"),
+            SSHD_BASE.to_owned(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            listed_images(),
+            expected,
+            "images.txt drifted from the testkit tags"
+        );
+    }
+
     #[test]
     fn network_aliases_are_distinct_dns_labels() {
         let (a, b) = (network_alias("mysql"), network_alias("mysql"));

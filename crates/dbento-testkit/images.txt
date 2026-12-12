@@ -1,0 +1,9 @@
+# Docker Hub images the test suite pulls; CI pre-pulls them with scripts/pull-test-images.sh.
+docker.io/library/postgres:17-alpine
+docker.io/library/mysql:8.4
+docker.io/library/mariadb:11.4
+docker.io/library/mongo:8.0
+docker.io/valkey/valkey:9.0.7-alpine
+docker.io/motoserver/moto:5.2.5
+docker.io/surrealdb/surrealdb:v3.3.5
+docker.io/library/alpine:3.24

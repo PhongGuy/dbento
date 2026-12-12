@@ -478,6 +478,20 @@ test_release_build_marks_and_stages_update_files() {
     || fail "the release artifact does not carry dist/ and update/"
 }
 
+# Both container-using jobs pre-pull the Docker Hub test images before they run any test.
+test_ci_pre_pulls_test_images_before_the_tests() {
+  local job last body pull run
+  for job in gate:Gate pilot:"Pilot scenarios"; do
+    last=${job#*:}; job=${job%%:*}
+    body=$(job_body "$CI" "$job")
+    pull=$(grep -nxF '      - name: Pull test images' <<<"$body" | cut -d: -f1) || true
+    run=$(grep -nxF "      - name: $last" <<<"$body" | cut -d: -f1) || true
+    [[ -n $pull && -n $run && $pull -lt $run ]] || fail "$job: Pull test images (line $pull) not before $last (line $run)"
+    step_body "$CI" "$job" "Pull test images" | grep -qxF '        run: scripts/pull-test-images.sh' \
+      || fail "$job: Pull test images does not run the script"
+  done
+}
+
 for t in $(declare -F | awk '{print $3}' | grep '^test_'); do "$t"; done
 if ((FAILS > 0)); then echo "$FAILS failure(s)" >&2; exit 1; fi
 echo "workflow tests passed"

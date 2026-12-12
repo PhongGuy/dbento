@@ -227,3 +227,22 @@ async fn start_kbd_sshd(network: &str, alias: &str) -> ContainerAsync<GenericIma
     .await
     .unwrap_or_else(|e| panic!("{}", start_hint(&e)))
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_kbd_dockerfile_builds_both_stages_from_the_listed_base() {
+        let froms: Vec<&str> = super::KBD_DOCKERFILE
+            .lines()
+            .filter(|l| l.starts_with("FROM "))
+            .collect();
+        assert_eq!(
+            froms,
+            [
+                format!("FROM {} AS pam", crate::SSHD_BASE),
+                format!("FROM {}", crate::SSHD_BASE)
+            ],
+            "kbd sshd Dockerfile base drifted"
+        );
+    }
+}

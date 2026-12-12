@@ -645,8 +645,9 @@ mod last_lines_tests {
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::{Call, Env, Finished, OutsideError, run};
+    use std::cell::Cell;
     use std::ffi::{OsStr, OsString};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
     fn cmd(body: &str, limit: Duration) -> Result<Finished, OutsideError> {
@@ -722,10 +723,6 @@ mod windows_tests {
         })
     }
 
-    fn ps(script: &str, cwd: &Path, limit: Duration) -> Result<Finished, OutsideError> {
-        ps_with_cancel(script, cwd, limit, None)
-    }
-
     // A helper the program leaves running: a silent PowerShell sleep. With -NoNewWindow it
     // inherits the program's stdout pipe, with -WindowStyle Hidden it holds none of its pipes;
     // either way it starts inside the program's job.
@@ -767,13 +764,89 @@ mod windows_tests {
         false
     }
 
+    /// A cancel hook that never cancels. It notes the first poll that sees the pid file, and the
+    /// last poll of all: `run` polls only while the leader runs, so that is about when the leader
+    /// exited, or the deadline if it never did.
+    struct Watch {
+        dir: PathBuf,
+        pid_at: Cell<Option<Instant>>,
+        last_poll: Cell<Option<Instant>>,
+    }
+
+    impl Watch {
+        fn new(dir: &Path) -> Self {
+            Self {
+                dir: dir.to_owned(),
+                pid_at: Cell::new(None),
+                last_poll: Cell::new(None),
+            }
+        }
+
+        fn poll(&self) -> bool {
+            let now = Instant::now();
+            self.last_poll.set(Some(now));
+            if self.pid_at.get().is_none()
+                && std::fs::metadata(self.dir.join("pid")).is_ok_and(|m| m.len() > 0)
+            {
+                self.pid_at.set(Some(now));
+            }
+            false
+        }
+    }
+
+    /// One watched run of a script: its result, when it returned, and its deadline.
+    struct Attempt {
+        dir: tempfile::TempDir,
+        watch: Watch,
+        deadline: Instant,
+        returned: Instant,
+        result: Result<Finished, OutsideError>,
+    }
+
+    /// Run `script` under a limit of 10, 20 and then 40 s until `reached` says the attempt got to
+    /// the scenario under test. Cold PowerShell on a loaded runner can spend a whole limit before
+    /// it writes the pid, so such an attempt proves nothing and the next one runs.
+    #[expect(
+        clippy::unwrap_used,
+        reason = "a test helper, outside the lint's allowance for test functions"
+    )]
+    fn until_reached(test: &str, script: &str, reached: impl Fn(&Attempt) -> bool) -> Attempt {
+        const LIMITS: [u64; 3] = [10, 20, 40];
+        for secs in LIMITS {
+            let dir = tempfile::tempdir().unwrap();
+            let watch = Watch::new(dir.path());
+            let limit = Duration::from_secs(secs);
+            let deadline = Instant::now() + limit;
+            let result = ps_with_cancel(script, dir.path(), limit, Some(&|| watch.poll()));
+            let attempt = Attempt {
+                dir,
+                watch,
+                deadline,
+                returned: Instant::now(),
+                result,
+            };
+            if reached(&attempt) {
+                return attempt;
+            }
+        }
+        panic!(
+            "{test}: the scenario was never reached under limits of {LIMITS:?} s, because the \
+             script never wrote its pid in time"
+        );
+    }
+
     #[test]
     fn a_timeout_kills_the_grandchild() {
-        let d = tempfile::tempdir().unwrap();
         let script = format!("$p = {HELPER} -WindowStyle Hidden; {WRITE_PID}; Start-Sleep 60");
-        let r = ps(&script, d.path(), Duration::from_secs(10));
-        assert!(matches!(r, Err(OutsideError::TimedOut)), "{r:?}");
-        let pid = pid_in(d.path());
+        let a = until_reached("a_timeout_kills_the_grandchild", &script, |a| {
+            a.watch.pid_at.get().is_some()
+        });
+        assert!(
+            matches!(a.result, Err(OutsideError::TimedOut)),
+            "{:?}",
+            a.result
+        );
+        let pid = pid_in(a.dir.path());
         assert!(
             gone_within_3s(&pid),
             "the grandchild {pid} outlived the stop"
@@ -786,7 +859,7 @@ mod windows_tests {
         let pid_file = d.path().join("pid");
         let cancel = move || std::fs::metadata(&pid_file).is_ok_and(|m| m.len() > 0);
         let script = format!("$p = {HELPER} -WindowStyle Hidden; {WRITE_PID}; Start-Sleep 60");
-        let r = ps_with_cancel(&script, d.path(), Duration::from_secs(30), Some(&cancel));
+        let r = ps_with_cancel(&script, d.path(), Duration::from_secs(60), Some(&cancel));
         assert!(matches!(r, Err(OutsideError::Cancelled)), "{r:?}");
         let pid = pid_in(d.path());
         assert!(!pid.is_empty(), "cancel fired before the pid was written");
@@ -796,40 +869,66 @@ mod windows_tests {
         );
     }
 
+    // The leader must exit well before the deadline, so the timeout comes from the pipe the
+    // grandchild holds and not from the leader still starting up. The pid file is read after the
+    // call, since the leader exits too soon after writing it for a poll to catch it reliably.
     #[test]
     fn a_pipe_held_by_a_grandchild_times_out_and_the_grandchild_dies() {
-        let d = tempfile::tempdir().unwrap();
-        let start = Instant::now();
         let script = format!("$p = {HELPER} -NoNewWindow; {WRITE_PID}; 'out'");
-        let r = ps(&script, d.path(), Duration::from_secs(10));
-        assert!(
-            matches!(r, Err(OutsideError::TimedOut)),
-            "a pipe held past the limit: {r:?}"
+        let a = until_reached(
+            "a_pipe_held_by_a_grandchild_times_out_and_the_grandchild_dies",
+            &script,
+            |a| {
+                a.watch
+                    .last_poll
+                    .get()
+                    .is_some_and(|t| t + Duration::from_secs(1) < a.deadline)
+                    && std::fs::metadata(a.dir.path().join("pid")).is_ok_and(|m| m.len() > 0)
+            },
         );
         assert!(
-            start.elapsed() < Duration::from_secs(20),
-            "{:?}",
-            start.elapsed()
+            matches!(a.result, Err(OutsideError::TimedOut)),
+            "a pipe held past the limit: {:?}",
+            a.result
         );
-        let pid = pid_in(d.path());
+        let late = a.returned.saturating_duration_since(a.deadline);
+        assert!(
+            late < Duration::from_secs(10),
+            "returned {late:?} after the deadline"
+        );
+        let pid = pid_in(a.dir.path());
         assert!(
             gone_within_3s(&pid),
             "the grandchild {pid} still holds the pipe"
         );
     }
 
+    // Timed from the leader's exit rather than the start, so PowerShell's startup does not count
+    // while any wait on the helper or the deadline still would.
     #[test]
     fn a_clean_exit_returns_promptly_and_ends_the_leftover_helper() {
         let d = tempfile::tempdir().unwrap();
-        let start = Instant::now();
+        let watch = Watch::new(d.path());
         let script = format!("$p = {HELPER} -WindowStyle Hidden; {WRITE_PID}; 'done'; exit 4");
-        let out = ps(&script, d.path(), Duration::from_secs(30)).unwrap();
+        let out = ps_with_cancel(
+            &script,
+            d.path(),
+            Duration::from_secs(60),
+            Some(&|| watch.poll()),
+        )
+        .unwrap();
+        let returned = Instant::now();
         assert_eq!(out.status.code(), Some(4), "{out:?}");
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "done");
+        let exited = watch.last_poll.get();
         assert!(
-            start.elapsed() < Duration::from_secs(20),
-            "{:?}",
-            start.elapsed()
+            exited.is_some(),
+            "the watch was never polled while the leader ran"
+        );
+        let after_exit = exited.map(|t| returned.saturating_duration_since(t));
+        assert!(
+            after_exit.is_some_and(|gap| gap < Duration::from_secs(5)),
+            "returned {after_exit:?} after the leader exited"
         );
         let pid = pid_in(d.path());
         assert!(
