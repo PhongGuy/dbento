@@ -17,6 +17,8 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU8;
 use std::task::{Context, Poll, ready};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::Framed;
@@ -98,8 +100,11 @@ where
     )
     .await?;
 
+    // One status cell is shared by the codec, which writes each ReadyForQuery's byte, and the
+    // client, which reads it.
+    let status = Arc::new(AtomicU8::new(0));
     let mut stream = StartupStream {
-        inner: Framed::new(stream, PostgresCodec),
+        inner: Framed::new(stream, PostgresCodec::new(Arc::clone(&status))),
         buf: BackendMessages::empty(),
         delayed: VecDeque::new(),
     };
@@ -120,6 +125,7 @@ where
         config.ssl_negotiation,
         process_id,
         secret_key,
+        status,
     );
     let connection = Connection::new(stream.inner, stream.delayed, parameters, receiver);
 

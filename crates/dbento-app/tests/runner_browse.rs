@@ -43,6 +43,9 @@ async fn target_connects_and_describes_a_table() {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
+        | Event::Transaction { .. }
+        | Event::TransactionLost { .. }
+        | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }
         | Event::ExportProgress { .. }
         | Event::ExportDone { .. }) => panic!("{other:?}"),
@@ -71,6 +74,9 @@ async fn target_connects_and_describes_a_table() {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
+        | Event::Transaction { .. }
+        | Event::TransactionLost { .. }
+        | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }
         | Event::ExportProgress { .. }
         | Event::ExportDone { .. }) => panic!("{other:?}"),
@@ -150,6 +156,9 @@ async fn target_carries_the_tables_foreign_keys() {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
+        | Event::Transaction { .. }
+        | Event::TransactionLost { .. }
+        | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }
         | Event::ExportProgress { .. }
         | Event::ExportDone { .. }) => panic!("{other:?}"),
@@ -209,6 +218,9 @@ async fn a_failed_foreign_key_read_still_answers_the_target_without_keys() {
         | Event::Disconnected { .. }
         | Event::Target { .. }
         | Event::Settling { .. }
+        | Event::Transaction { .. }
+        | Event::TransactionLost { .. }
+        | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }
         | Event::ExportProgress { .. }
         | Event::ExportDone { .. }) => panic!("{other:?}"),

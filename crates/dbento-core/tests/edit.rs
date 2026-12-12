@@ -533,3 +533,37 @@ fn a_hand_written_confirm_writes_survives_a_form_save() {
         text.replace("port = 5432 # default port", "port = 6432 # default port")
     );
 }
+
+#[test]
+fn a_hand_written_transaction_mode_survives_a_form_save() {
+    let text = BASE.replace(
+        "color = \"red\"\n",
+        "color = \"red\"\ntransaction_mode = \"manual\" # explicit\n",
+    );
+    let (_d, w) = ws(&text);
+    let mut s = w.connection_spec("prod").unwrap();
+    s.port = Some(6432);
+    assert_eq!(
+        put(&w, Some("prod"), "prod", s).unwrap(),
+        text.replace("port = 5432 # default port", "port = 6432 # default port")
+    );
+}
+
+#[test]
+fn a_form_save_that_makes_transaction_mode_invalid_drops_it() {
+    let text = BASE.replace(
+        "color = \"red\"\n",
+        "color = \"red\"\ntransaction_mode = \"manual\" # explicit\n",
+    );
+    let (_d, w) = ws(&text);
+    let mut to_mysql = w.connection_spec("prod").unwrap();
+    to_mysql.engine = Engine::Mysql;
+    let mut read_only = w.connection_spec("prod").unwrap();
+    read_only.read_only = Some(true);
+    for (what, spec) in [("engine", to_mysql), ("read_only", read_only)] {
+        let saved = put(&w, Some("prod"), "prod", spec).unwrap();
+        assert!(!saved.contains("transaction_mode"), "{what}: {saved}");
+        let (_d, reopened) = ws(&saved);
+        assert!(reopened.declared("prod").is_some(), "{what}: {saved}");
+    }
+}

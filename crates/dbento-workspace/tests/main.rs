@@ -19,6 +19,7 @@ mod secret_pin;
 mod session_binding;
 mod ssh;
 mod text_files;
+mod transaction_mode;
 mod workspace;
 mod workspace_extra;
 mod workspace_files;

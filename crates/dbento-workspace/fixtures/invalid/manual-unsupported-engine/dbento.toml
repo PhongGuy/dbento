@@ -1,0 +1,6 @@
+dbento = 1
+
+[connections.a]
+engine = "duckdb"
+path = "a.duckdb"
+transaction_mode = "manual"

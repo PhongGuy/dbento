@@ -15,3 +15,15 @@ P1
   Upstream: rust-postgres/rust-postgres#961,
             https://github.com/rust-postgres/rust-postgres/pull/961
             (open since 2022-10-31; issue #882)
+
+P2
+  Change: Client::transaction_status returns the transaction status byte
+          of the last ReadyForQuery the connection read: b'I' idle, b'T'
+          in a block, b'E' in a failed block, 0 before the first. One
+          Arc<AtomicU8> made in connect_raw is shared by PostgresCodec and
+          Client; the codec stores the byte (Release) as it decodes a whole
+          ReadyForQuery, before the message batch reaches the response
+          channel, so a caller that has read its own ReadyForQuery sees at
+          least that status. The client loads it with Acquire.
+  Files: src/codec.rs, src/connect_raw.rs, src/client.rs
+  Upstream: none filed

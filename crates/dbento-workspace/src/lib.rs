@@ -39,8 +39,8 @@ pub use spec::{ConnectionSpec, ProxySpec, SshSpec};
 pub use workspace::{
     AuthLevel, Color, ConnectionConfig, Databases, Engine, Folder, InitError, MAX_QUERY_FILE_BYTES,
     OpenError, ProxyConfig, ProxyKind, QueryFileError, ResolveError, SavedQuery, SecretSource,
-    SshAuth, SshConfig, TEMPLATE, TlsMode, Workspace, proxy_engine, read_text_file,
-    valid_database_name, write_text_atomic,
+    SshAuth, SshConfig, TEMPLATE, TlsMode, TransactionMode, Workspace, proxy_engine,
+    read_text_file, valid_database_name, write_text_atomic,
 };
 #[doc(hidden)]
 pub use workspace::{

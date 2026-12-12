@@ -26,6 +26,7 @@ fn run(run_id: u64, sql: &str, params: ParamValues) -> Command {
         },
         confirm_writes: false,
         params,
+        manual: false,
     }
 }
 fn one(name: &str, v: &str) -> ParamValues {
