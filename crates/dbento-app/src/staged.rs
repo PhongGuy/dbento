@@ -5,6 +5,7 @@
 //! rows are kept apart, in the order added. GPUI-free.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use dbento_core::{
     ApplyError, CellRef, Change, ChangeOutcome, EditValue, ExecuteError, RelationRef, RowKey,
@@ -81,9 +82,37 @@ pub struct StagedEdits {
     new_marks: BTreeMap<usize, String>,
     /// Values a conflict reload read per loaded row; they replace the staged guard values.
     baseline: BTreeMap<u64, Vec<(String, EditValue)>>,
+    stamp: Ignored<u64>,
+    /// One id per inserted row, in `new_rows` order; it stays with its row as others go.
+    new_ids: Ignored<Vec<u64>>,
 }
 
+/// Bookkeeping `==` ignores, so it never makes two edit sets unequal: the stamp and row ids.
+#[derive(Debug, Clone, Copy, Default)]
+struct Ignored<T>(T);
+
+impl<T> PartialEq for Ignored<T> {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl<T> Eq for Ignored<T> {}
+
+// One process-wide counter, so a stamp is unique across tabs and undo snapshots.
+static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
+
 impl StagedEdits {
+    /// Moves on every mutating call; equal stamps mean equal edits. Ignored by `==`.
+    pub fn stamp(&self) -> u64 {
+        self.stamp.0
+    }
+
+    // Every mutating method calls this first, whether or not it changes anything.
+    fn touch(&mut self) {
+        self.stamp = Ignored(NEXT_STAMP.fetch_add(1, Ordering::Relaxed));
+    }
+
     /// The number of staged changes: loaded rows plus inserted rows.
     pub fn len(&self) -> usize {
         self.rows.len() + self.new_rows.len()
@@ -104,15 +133,29 @@ impl StagedEdits {
         self.new_rows.len()
     }
 
+    /// Inserted row `ix`'s id, unique in the process and kept while its index shifts.
+    pub fn new_row_id(&self, ix: usize) -> Option<u64> {
+        self.new_ids.0.get(ix).copied()
+    }
+
+    /// The current index of the inserted row with id `id`; None once it is gone.
+    pub fn new_row_index(&self, id: u64) -> Option<usize> {
+        self.new_ids.0.iter().position(|&i| i == id)
+    }
+
     /// Appends an inserted row holding `(data column, column name, value)` cells; its index.
     /// A DEFAULT cell is dropped, since an absent cell is DEFAULT.
     pub fn add_row(&mut self, cells: Vec<(usize, String, EditValue)>) -> usize {
+        self.touch();
         let cells = cells
             .into_iter()
             .filter(|(_, _, value)| *value != EditValue::Default)
             .map(|(col, name, value)| (col, (name, value)))
             .collect();
         self.new_rows.push(cells);
+        self.new_ids
+            .0
+            .push(NEXT_STAMP.fetch_add(1, Ordering::Relaxed));
         self.new_rows.len() - 1
     }
 
@@ -123,6 +166,7 @@ impl StagedEdits {
 
     /// Sets an inserted cell (DEFAULT removes it); false when there is no such row.
     pub fn stage_new(&mut self, ix: usize, col: usize, column: &str, value: EditValue) -> bool {
+        self.touch();
         let Some(cells) = self.new_rows.get_mut(ix) else {
             return false;
         };
@@ -136,10 +180,14 @@ impl StagedEdits {
 
     /// Removes inserted row `ix`; later rows and their marks move up. False when absent.
     pub fn remove_new(&mut self, ix: usize) -> bool {
+        self.touch();
         if ix >= self.new_rows.len() {
             return false;
         }
         self.new_rows.remove(ix);
+        if ix < self.new_ids.0.len() {
+            self.new_ids.0.remove(ix);
+        }
         self.new_marks = std::mem::take(&mut self.new_marks)
             .into_iter()
             .filter(|&(i, _)| i != ix)
@@ -150,6 +198,7 @@ impl StagedEdits {
 
     /// Drops loaded row `row`'s change and mark; false when it had none.
     pub fn revert_row(&mut self, row: u64) -> bool {
+        self.touch();
         self.marks.remove(&row);
         self.rows.remove(&row).is_some()
     }
@@ -157,6 +206,7 @@ impl StagedEdits {
     /// Unstages one cell; drops the row edit and its mark once its last cell goes. False when
     /// not staged.
     pub fn revert_cell(&mut self, row: u64, col: usize) -> bool {
+        self.touch();
         let Some(RowEdit::Update {
             cells, originals, ..
         }) = self.rows.get_mut(&row)
@@ -189,6 +239,7 @@ impl StagedEdits {
         original: &EditValue,
         value: EditValue,
     ) -> bool {
+        self.touch();
         if value == *original {
             if let Some(RowEdit::Update {
                 cells, originals, ..
@@ -221,11 +272,13 @@ impl StagedEdits {
     /// Marks `row` deleted, replacing any cell edits; `expected` holds the loaded columns
     /// the delete is guarded by.
     pub fn delete(&mut self, row: u64, key: RowKey, expected: Vec<(String, EditValue)>) {
+        self.touch();
         self.rows.insert(row, RowEdit::Delete { key, expected });
     }
 
     /// Replaces row `row`'s guard values with what a reload read; kept until `clear`.
     pub fn rebaseline(&mut self, row: u64, values: Vec<(String, EditValue)>) {
+        self.touch();
         self.baseline.insert(row, values);
     }
 
@@ -306,6 +359,7 @@ impl StagedEdits {
 
     /// Replaces every mark: `outcome_text` of outcome i marks `rows[i]`.
     pub fn set_outcomes(&mut self, rows: &[GridRow], outcomes: &[ChangeOutcome]) {
+        self.touch();
         self.clear_marks();
         for (&row, outcome) in rows.iter().zip(outcomes) {
             let Some(text) = outcome_text(outcome) else {
@@ -320,14 +374,17 @@ impl StagedEdits {
 
     /// Drops every outcome mark.
     pub fn clear_marks(&mut self) {
+        self.touch();
         self.marks.clear();
         self.new_marks.clear();
     }
 
     /// Drops every edit, inserted row, mark and baseline.
     pub fn clear(&mut self) {
+        self.touch();
         self.rows.clear();
         self.new_rows.clear();
+        self.new_ids.0.clear();
         self.baseline.clear();
         self.clear_marks();
     }

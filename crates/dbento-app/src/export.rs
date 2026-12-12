@@ -1,24 +1,16 @@
-//! Writing a result's loaded rows to a file as CSV, TSV or JSON; nothing re-runs.
+//! Writing a result's loaded rows to a file through core's encoders; nothing re-runs.
 
 use std::fmt::Display;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use crate::copy::{CopyFormat, copy_rows};
+use dbento_core::Engine;
+use dbento_core::export::{
+    ExportCut, ExportFormatKind, ExportOptions, ExportWriter, RowView, RowWritten,
+};
+
 use crate::labels::group_digits;
 use crate::results::ResultStore;
 use crate::results_pane::format_rows;
-
-/// The file format an export writes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExportFormat {
-    /// Comma-separated with a header line.
-    Csv,
-    /// An array of objects keyed by column name.
-    Json,
-    /// Tab-separated with a header line, as copying the rows as TSV writes it.
-    Tsv,
-}
 
 /// What an export left behind in its result beyond the loaded rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,9 +23,27 @@ pub enum Rest {
     Withheld,
 }
 
-/// The completion notice for `rows` written to `file`; when `rest` says the result has more,
-/// it says only the loaded rows went, and points at Fetch all when that would load the rest.
-pub fn export_notice(rows: u64, file: &str, rest: Rest) -> String {
+/// How a finished export went: rows written, what the result held beyond them, and what the
+/// XLSX limits left out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Done {
+    /// Rows written.
+    pub rows: u64,
+    /// What the result has beyond the loaded rows.
+    pub rest: Rest,
+    /// Whether the Export dialog offers this result's Whole result scope.
+    pub whole: bool,
+    /// Whether the XLSX sheet filled up before the last row.
+    pub sheet_full: bool,
+    /// Cells cut to the XLSX cell limit.
+    pub cells_cut: u64,
+}
+
+/// The completion notice for `done` written to `file`; when the result has more, it says only
+/// the loaded rows went and points at Whole result when offered, else at Fetch all when that
+/// would load the rest, then names what the XLSX limits left out.
+pub fn export_notice(done: &Done, file: &str) -> String {
+    let rows = done.rows;
     let loaded = || {
         format!(
             "Exported the {} loaded {file_rows} to {file}; the result has more.",
@@ -41,21 +51,147 @@ pub fn export_notice(rows: u64, file: &str, rest: Rest) -> String {
             file_rows = if rows == 1 { "row" } else { "rows" }
         )
     };
-    match rest {
+    let mut text = match done.rest {
         Rest::None => format!("Exported {} to {file}", format_rows(rows)),
+        Rest::Fetchable | Rest::Withheld if done.whole => format!(
+            "{} Pick Whole result in Export to write everything.",
+            loaded()
+        ),
         Rest::Fetchable => format!("{} Fetch all first to export everything.", loaded()),
         Rest::Withheld => loaded(),
+    };
+    let mut extra = Vec::new();
+    if done.sheet_full {
+        extra.push("XLSX holds no more rows; the rest was left out.".to_owned());
+    }
+    if done.cells_cut > 0 {
+        let n = group_digits(done.cells_cut);
+        extra.push(if done.cells_cut == 1 {
+            format!("{n} cell was cut to 32,767 characters, the XLSX limit.")
+        } else {
+            format!("{n} cells were cut to 32,767 characters, the XLSX limit.")
+        });
+    }
+    if !extra.is_empty() && !text.ends_with('.') {
+        text.push('.');
+    }
+    for sentence in extra {
+        text.push(' ');
+        text.push_str(&sentence);
+    }
+    text
+}
+
+/// The notice for an export that failed after `rows` rows; the destination `file` is untouched.
+pub fn failed_notice(rows: u64, file: &str, reason: &str) -> String {
+    format!(
+        "Export failed after {}: {reason}; {file} was not changed",
+        format_rows(rows)
+    )
+}
+
+/// How a whole-result export ended, for its notice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExportEnd {
+    /// Every row reached the file.
+    Done {
+        /// The destination's file name.
+        file: String,
+        /// Rows in the file.
+        rows: u64,
+        /// The XLSX sheet filled before the last row.
+        full: bool,
+        /// Cells cut to the XLSX cell limit.
+        cells_cut: u64,
+        /// Result sets after the exported one, left out.
+        extra_results: u32,
+    },
+    /// Cancelled; the file was not changed.
+    Cancelled {
+        /// The destination's file name.
+        file: String,
+        /// Rows written to the temp file before the cancel.
+        rows: u64,
+    },
+    /// Failed; the file was not changed.
+    Failed {
+        /// The destination's file name.
+        file: String,
+        /// Rows written before the failure.
+        rows: u64,
+        /// The failure, for the notice.
+        reason: String,
+    },
+}
+
+/// Why an export of a result from a session that has since closed wrote nothing.
+pub const SESSION_REOPENED: &str =
+    "the session that produced this result has closed; run the statement again, then export";
+
+/// The notice text and whether it is a plain success (else a warning).
+pub fn whole_export_notice(end: &ExportEnd) -> (String, bool) {
+    match end {
+        ExportEnd::Done {
+            file,
+            rows,
+            full,
+            cells_cut,
+            extra_results,
+        } => {
+            let mut parts = vec![format!("Exported {} to {file}", format_rows(*rows))];
+            if *full {
+                parts.push("XLSX holds no more rows".to_owned());
+            }
+            if *cells_cut > 0 {
+                let (n, verb) = (
+                    group_digits(*cells_cut),
+                    plural(*cells_cut, "cell was", "cells were"),
+                );
+                parts.push(format!(
+                    "{n} {verb} cut to 32,767 characters, the XLSX limit"
+                ));
+            }
+            if *extra_results > 0 {
+                let n = u64::from(*extra_results);
+                parts.push(format!(
+                    "the statement returned {} more {}, which {} left out",
+                    group_digits(n),
+                    plural(n, "result set", "result sets"),
+                    plural(n, "was", "were")
+                ));
+            }
+            let plain = parts.len() == 1;
+            (parts.join("; "), plain)
+        }
+        ExportEnd::Cancelled { file, rows } => (
+            format!(
+                "Export cancelled after {}; {file} was not changed",
+                format_rows(*rows)
+            ),
+            false,
+        ),
+        ExportEnd::Failed {
+            file,
+            rows: 0,
+            reason,
+        } => (
+            format!("Export failed: {reason}; {file} was not changed"),
+            false,
+        ),
+        ExportEnd::Failed { file, rows, reason } => (failed_notice(*rows, file, reason), false),
     }
 }
 
-/// The format `path`'s extension asks for, in any case: `.json` is JSON, `.tsv` TSV, anything
-/// else CSV.
-pub fn export_format(path: &Path) -> ExportFormat {
-    match path.extension() {
-        Some(ext) if ext.eq_ignore_ascii_case("json") => ExportFormat::Json,
-        Some(ext) if ext.eq_ignore_ascii_case("tsv") => ExportFormat::Tsv,
-        _ => ExportFormat::Csv,
-    }
+fn plural(n: u64, one: &'static str, many: &'static str) -> &'static str {
+    if n == 1 { one } else { many }
+}
+
+/// Options for a file export on `engine`: headers, a final newline, documents on MongoDB.
+pub fn file_options(engine: Engine) -> ExportOptions {
+    ExportOptions::default()
+        .with_headers(true)
+        .with_trailing_newline(true)
+        .with_documents(engine == Engine::Mongodb)
 }
 
 /// What the save dialog's `reply` leaves to export: the chosen path, None when it was cancelled
@@ -70,41 +206,101 @@ pub fn chosen_path<E: Display, C>(
     }
 }
 
-/// `copy::copy_rows` over every loaded row and column, with headers.
-pub fn export_text(store: &ResultStore, format: ExportFormat) -> String {
-    let format = match format {
-        ExportFormat::Csv => CopyFormat::Csv,
-        ExportFormat::Json => CopyFormat::Json,
-        ExportFormat::Tsv => CopyFormat::Tsv,
-    };
-    let cols: Vec<usize> = (0..store.columns().len()).collect();
-    copy_rows(store, 0..store.rows(), &cols, &format, true)
+/// The kind a known extension of `path` asks for, in any case, else `chosen`.
+pub fn export_kind(chosen: ExportFormatKind, path: &Path) -> ExportFormatKind {
+    ExportFormatKind::from_extension(path).unwrap_or(chosen)
 }
 
-/// Writes `text` to a temp sibling of `path`, then renames it over `path`, so a reader never
-/// sees half a file and a failed write leaves the old one whole. A new file gets the umask's
-/// mode like `File::create`; an overwritten one keeps its mode.
-pub fn write_export(path: &Path, text: &str) -> std::io::Result<()> {
+/// `<table or "result">.<extension>`, the name the save dialog proposes.
+pub fn export_file_name(table: Option<&str>, kind: ExportFormatKind) -> String {
+    format!("{}.{}", table.unwrap_or("result"), kind.extension())
+}
+
+/// What a finished `export_rows` wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Written {
+    /// Rows in the file.
+    pub rows: u64,
+    /// Whether the XLSX sheet filled up and the rows after it were left out.
+    pub sheet_full: bool,
+    /// Cells cut to the XLSX cell limit.
+    pub cells_cut: u64,
+}
+
+/// Why `export_rows` failed, after how many rows; the destination was not touched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failed {
+    /// Rows written to the temp file before the failure.
+    pub rows: u64,
+    /// The failure, for the notice.
+    pub reason: String,
+}
+
+/// Every loaded row of `store` as `format`, through a `.dbento-export-` temp sibling renamed
+/// over `path`, so a reader never sees half a file and a failed export leaves the old one whole.
+/// A new file gets the umask's mode like `File::create`; an overwritten one keeps its mode.
+pub fn export_rows(
+    store: &ResultStore,
+    format: &dbento_core::export::ExportFormat,
+    path: &Path,
+) -> Result<Written, Failed> {
+    let mut rows = 0;
+    let failed = |rows, e: &dyn Display| Failed {
+        rows,
+        reason: e.to_string(),
+    };
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
     // A temp file defaults to 0600, which the rename would carry over to the export, so
     // ask for 0666 through the umask and then copy any existing file's mode onto it.
-    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = tempfile::Builder::new();
+    builder.prefix(".dbento-export-");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         builder.permissions(std::fs::Permissions::from_mode(0o666));
     }
-    let mut tmp = builder.tempfile_in(dir)?;
+    let tmp = builder.tempfile_in(dir).map_err(|e| failed(0, &e))?;
     #[cfg(unix)]
     if let Ok(meta) = std::fs::metadata(path) {
-        tmp.as_file().set_permissions(meta.permissions())?;
+        tmp.as_file()
+            .set_permissions(meta.permissions())
+            .map_err(|e| failed(0, &e))?;
     }
-    tmp.write_all(text.as_bytes())?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|e| e.error)?;
-    Ok(())
+    // Stored documents replace the cells only when every row has one, as copying does.
+    let documents = store.rows() > 0 && (0..store.rows()).all(|r| store.document(r).is_some());
+    let options = ExportOptions::default()
+        .with_documents(documents)
+        .with_temp_dir(dir);
+    let mut writer = ExportWriter::new(format, store.columns(), options, tmp.as_file())
+        .map_err(|e| failed(0, &e))?;
+    let width = store.columns().len();
+    for row in 0..store.rows() {
+        // A row the store cannot supply whole is skipped rather than given a made-up cell.
+        let Some(cells) = (0..width)
+            .map(|c| store.cell(row, c))
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let numbers: Vec<bool> = (0..width).map(|c| store.is_number(row, c)).collect();
+        let mut view = RowView::new(&cells, &numbers);
+        if let Some(doc) = store.document(row) {
+            view = view.with_document(doc);
+        }
+        if writer.write_row(view).map_err(|e| failed(rows, &e))? == RowWritten::Full {
+            break;
+        }
+        rows += 1;
+    }
+    let summary = writer.finish().map_err(|e| failed(rows, &e))?;
+    tmp.as_file().sync_all().map_err(|e| failed(rows, &e))?;
+    tmp.persist(path).map_err(|e| failed(rows, &e.error))?;
+    Ok(Written {
+        rows: summary.rows,
+        sheet_full: summary.truncated == Some(ExportCut::XlsxRowLimit),
+        cells_cut: summary.cells_cut,
+    })
 }

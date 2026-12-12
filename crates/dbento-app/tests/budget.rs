@@ -114,6 +114,8 @@ fn a_budget_stop_reads_as_such() {
         elapsed: None,
         source: None,
         plan: None,
+        writes: None,
+        session_gen: 0,
     };
     assert_eq!(summary(&r), "2,048 rows (memory budget)");
     let end = StatementEnd::Stopped {
@@ -186,7 +188,9 @@ async fn a_held_batch_past_the_budget_parks_and_stops_on_the_pull() {
         | Event::Transaction { .. }
         | Event::TransactionLost { .. }
         | Event::TransactionFailed { .. }
-        | Event::SettleFailed { .. }) => {
+        | Event::SettleFailed { .. }
+        | Event::ExportProgress { .. }
+        | Event::ExportDone { .. }) => {
             panic!("the held batch was sent or not weighed: {other:?}")
         }
     }

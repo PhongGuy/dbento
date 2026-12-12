@@ -576,6 +576,7 @@ impl Driver for RedisSession {
         };
         let prepared = Prepared {
             sql: script.src[statement.range.clone()].to_owned(),
+            column_count: None,
             classification: classification.clone(),
         };
         script.current = Some((statement, classification));

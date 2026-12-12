@@ -46,7 +46,9 @@ fn end_of(seen: &[Event], id: u64) -> Option<&StatementEnd> {
         | Event::Transaction { .. }
         | Event::TransactionLost { .. }
         | Event::TransactionFailed { .. }
-        | Event::SettleFailed { .. } => None,
+        | Event::SettleFailed { .. }
+        | Event::ExportProgress { .. }
+        | Event::ExportDone { .. } => None,
     })
 }
 fn truncated_at(seen: &[Event], id: u64, rows: u64) -> bool {
@@ -335,7 +337,9 @@ async fn the_time_parked_at_the_cap_is_not_statement_time() {
             | Event::Transaction { .. }
             | Event::TransactionLost { .. }
             | Event::TransactionFailed { .. }
-            | Event::SettleFailed { .. } => None,
+            | Event::SettleFailed { .. }
+            | Event::ExportProgress { .. }
+            | Event::ExportDone { .. } => None,
         })
         .unwrap();
     assert!(elapsed < Duration::from_millis(900), "{elapsed:?}");

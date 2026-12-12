@@ -9,6 +9,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use async_channel::{Receiver, Sender, TryRecvError};
+use dbento_core::export::{
+    ExportCancel, ExportError, ExportFormat, ExportJob, ExportOptions, ExportProgress,
+    ExportSummary, export_statement,
+};
 use dbento_core::message::{
     GroupInfo, MessageError, MessagePage, MessageRead, Position, SourceRef,
 };
@@ -115,33 +119,53 @@ pub enum Command {
     /// Open the session now if none is open, so the next `Run` does not wait for it.
     Connect,
     /// Describe `rel` for editing on this tab's session, connecting first. Sent only while no
-    /// run is active; a run in progress drops it.
+    /// run or export is active; a run or an export in progress drops it.
     Target { rel: RelationRef },
     /// Name the column of `rel` each of `columns` reads (`Session::source_columns`) and send
-    /// the answer on `reply`. Sent only while no run is active; a run in progress drops it.
+    /// the answer on `reply`. Sent only while no run or export is active; a run or an export
+    /// in progress drops it.
     SourceColumns {
         rel: RelationRef,
         columns: Arc<[ColumnInfo]>,
         reply: Sender<SourceColumns>,
     },
     /// Read one page of a Redis key's value and send it on `reply`, connecting first. Sent
-    /// only while no run is active; a run in progress drops it.
+    /// only while no run or export is active; a run or an export in progress drops it.
     ReadKey {
         read: KeyRead,
         reply: Sender<KeyValueAnswer>,
     },
     /// Run one stream call and send its answer on `reply`, connecting first. Sent only while no
-    /// run is active; a run in progress drops it, closing `reply` unanswered.
+    /// run or export is active; a run or an export in progress drops it, closing `reply`
+    /// unanswered.
     Messages {
         call: MessageCall,
         reply: Sender<MessageAnswer>,
     },
     /// Read an S3 object's HEAD and its first `PREVIEW_BYTES` and send them on `reply`,
-    /// connecting first. Sent only while no run is active; a run in progress drops it.
+    /// connecting first. Sent only while no run or export is active; a run or an export in
+    /// progress drops it.
     ReadObject {
         key: ObjectKey,
         reply: Sender<ObjectAnswer>,
     },
+    /// Re-run `sql` read-only and stream it to `path`; never connects. Ends with `ExportDone`.
+    Export {
+        export_id: u64,
+        /// The generation of the session that produced the result; another one refuses it.
+        session_gen: u64,
+        sql: String,
+        /// Boxed: an INSERT target would make every `Command` as large.
+        format: Box<ExportFormat>,
+        path: PathBuf,
+        options: ExportOptions,
+        /// The column names an INSERT target was built for; empty for other formats.
+        expect_columns: Vec<String>,
+        /// The values the result's run bound to its placeholders.
+        params: ParamValues,
+    },
+    /// Cancel export `export_id`; ignored when it is not running.
+    CancelExport { export_id: u64 },
 }
 
 /// What the runner reports, in order. Every `Run` ends with `RunDone`; `Stopped` means the
@@ -154,6 +178,8 @@ pub enum Event {
         level: Option<ReadOnlyEnforcement>,
         engine: Engine,
         cancel: CancelHandle,
+        /// Unique per successful open across the process, so a result names its session.
+        session_gen: u64,
     },
     ConnectFailed {
         message: String,
@@ -174,6 +200,8 @@ pub enum Event {
         stmt: usize,
         sql: String,
         columns: Arc<[ColumnInfo]>,
+        /// Whether the statement may write, as its engine's parser tells.
+        writes: Writes,
     },
     NeedsConfirm {
         run_id: u64,
@@ -281,7 +309,28 @@ pub enum Event {
         message: String,
         unknown: bool,
     },
+    /// Rows export `export_id` has written so far; dropped when the view lags.
+    ExportProgress {
+        export_id: u64,
+        rows: u64,
+    },
+    /// How export `export_id` ended.
+    ExportDone {
+        export_id: u64,
+        result: Result<ExportSummary, ExportFailed>,
+    },
 }
+
+/// Why a whole-result export wrote no file.
+#[derive(Debug)]
+pub enum ExportFailed {
+    Export(ExportError),
+    /// The result came from a session this runner no longer holds.
+    SessionReopened,
+}
+
+/// Session generations, drawn once per successful open by every runner in the process.
+static NEXT_SESSION_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// How one statement ended.
 #[derive(Debug)]
@@ -454,16 +503,52 @@ async fn run(
     // The last transaction state reported to the tab. Locked only between awaits; a Mutex
     // rather than a RefCell so the task's future stays Send.
     let txn = Mutex::new(TxnTrack::default());
+    // The generation of the open session, as `Connected` reported it.
+    let mut session_gen = 0;
     let mut next = idle(&inbox, &mut session, &mut lost_settings, &txn, &events).await;
     while let Some(command) = next.take() {
         if matches!(command, Command::Connect) {
-            ensure_open(&spec, &mut session, &events).await;
+            ensure_open(&spec, &mut session, &mut session_gen, &events).await;
             next = idle(&inbox, &mut session, &mut lost_settings, &txn, &events).await;
+            continue;
+        }
+        if let Command::Export {
+            export_id,
+            session_gen: wanted,
+            sql,
+            format,
+            path,
+            options,
+            expect_columns,
+            params,
+        } = command
+        {
+            // An export re-runs a shown result, so it never connects: a session other than the
+            // one that produced the result could see other data or settings.
+            let after = if wanted == session_gen && session.is_some() {
+                let job = ExportJob::new(sql, *format, path, options).with_params(params);
+                let job = if expect_columns.is_empty() {
+                    job
+                } else {
+                    job.expect_columns(expect_columns)
+                };
+                let cx = (&inbox, &events);
+                whole_export(&mut session, &mut lost_settings, &txn, export_id, job, cx).await
+            } else {
+                let result = Err(ExportFailed::SessionReopened);
+                let _ = events.send(Event::ExportDone { export_id, result }).await;
+                After::Idle
+            };
+            next = match after {
+                After::Idle => idle(&inbox, &mut session, &mut lost_settings, &txn, &events).await,
+                After::Next(command) => Some(command),
+                After::Hangup => None,
+            };
             continue;
         }
         if let Command::Target { rel } = command {
             // Every Target is answered, so a failed connect still ends the tab's wait.
-            ensure_open(&spec, &mut session, &events).await;
+            ensure_open(&spec, &mut session, &mut session_gen, &events).await;
             let (result, foreign_keys) = match session.as_mut() {
                 // An engine core cannot edit yet answers before edit_target, so the tab browses.
                 Some(s) if !s.capabilities().edit_rows => (
@@ -502,7 +587,7 @@ async fn run(
             reply,
         } = command
         {
-            ensure_open(&spec, &mut session, &events).await;
+            ensure_open(&spec, &mut session, &mut session_gen, &events).await;
             let result = match session.as_mut() {
                 Some(s) => s
                     .source_columns(&rel, &columns)
@@ -515,7 +600,7 @@ async fn run(
             continue;
         }
         if let Command::ReadKey { read, reply } = command {
-            ensure_open(&spec, &mut session, &events).await;
+            ensure_open(&spec, &mut session, &mut session_gen, &events).await;
             let result = match session.as_mut() {
                 Some(s) => read_value(s, read).await.map_err(|e| e.to_string()),
                 None => Err("not connected".to_owned()),
@@ -525,7 +610,7 @@ async fn run(
             continue;
         }
         if let Command::ReadObject { key, reply } = command {
-            ensure_open(&spec, &mut session, &events).await;
+            ensure_open(&spec, &mut session, &mut session_gen, &events).await;
             let result = match session.as_mut() {
                 Some(s) => read_preview(s, key).await,
                 None => Err("not connected".to_owned()),
@@ -535,7 +620,7 @@ async fn run(
             continue;
         }
         if let Command::Messages { call, reply } = command {
-            ensure_open(&spec, &mut session, &events).await;
+            ensure_open(&spec, &mut session, &mut session_gen, &events).await;
             let result = match session.as_mut() {
                 Some(s) => message_call(s, call).await,
                 None => Err(MessageError::SessionClosed),
@@ -590,7 +675,9 @@ async fn run(
             | Command::Messages { .. }
             | Command::ReadObject { .. }
             | Command::Commit
-            | Command::Rollback => {
+            | Command::Rollback
+            | Command::Export { .. }
+            | Command::CancelExport { .. } => {
                 next = idle(&inbox, &mut session, &mut lost_settings, &txn, &events).await; // a Confirm, Skip, Pull or Fetch nobody waits for
                 continue;
             }
@@ -612,7 +699,7 @@ async fn run(
             continue;
         }
         // A Run connects if no pre-connect did, and again after a failure, so it retries.
-        ensure_open(&spec, &mut session, &events).await;
+        ensure_open(&spec, &mut session, &mut session_gen, &events).await;
         // In Manual mode an idle session opens Dbento's transaction before the script, since the
         // script borrows the session; a run that executes nothing rolls it back unseen.
         // The state is read before matching: a pattern guard cannot call a `&mut self` method.
@@ -674,11 +761,14 @@ async fn run(
                 // A Close or a hangup closes the session next anyway, and core's close
                 // drains a write's rows itself so its commit is kept.
                 if keeps_session(&after) {
+                    // An export runs next on this session, so a read-only cut keeps it open.
+                    let keep = matches!(after, After::Next(Command::Export { .. }));
                     finish(
                         &mut session,
                         &mut lost_settings,
                         &txn,
                         tail,
+                        keep,
                         run_id,
                         &events,
                     )
@@ -723,6 +813,70 @@ async fn run(
     {
         log::warn!("closing the session: {e}");
     }
+}
+
+/// Streams `job` to its file on the open session while watching the inbox, then settles the
+/// session as a run would and reports `ExportDone`. A Cancel of this export, or a command that
+/// needs the session (kept and returned to run next), cancels it; the export is always awaited.
+async fn whole_export(
+    session: &mut Option<Session>,
+    lost: &mut bool,
+    txn: &Mutex<TxnTrack>,
+    export_id: u64,
+    job: ExportJob,
+    (inbox, events): (&Receiver<Command>, &Sender<Event>),
+) -> After {
+    let Some(s) = session.as_mut() else {
+        let result = Err(ExportFailed::SessionReopened);
+        let _ = events.send(Event::ExportDone { export_id, result }).await;
+        return After::Idle;
+    };
+    let cancel = ExportCancel::new();
+    // A lagging view loses progress lines, never the export's end.
+    let progress = |p: ExportProgress| {
+        let rows = p.rows;
+        let _ = events.try_send(Event::ExportProgress { export_id, rows });
+    };
+    let mut after = After::Idle;
+    let result = {
+        // Boxed so `run`'s own future stays small.
+        let mut export = Box::pin(export_statement(s, job, &cancel, &progress));
+        loop {
+            // Receiving is cancel-safe, so losing the race to the export drops no command.
+            match select(export.as_mut(), std::pin::pin!(inbox.recv())).await {
+                Either::Left((result, _)) => break result,
+                Either::Right((command, _)) => {
+                    after = match command {
+                        Ok(Command::CancelExport { export_id: id }) if id == export_id => {
+                            cancel.cancel();
+                            continue;
+                        }
+                        Ok(
+                            c @ (Command::Run { .. }
+                            | Command::Explain { .. }
+                            | Command::Export { .. }
+                            | Command::Close
+                            | Command::Commit
+                            | Command::Rollback),
+                        ) => After::Next(c),
+                        Err(_) => After::Hangup,
+                        Ok(_) => continue,
+                    };
+                    cancel.cancel();
+                    break export.await;
+                }
+            }
+        }
+    };
+    let tail = match &result {
+        Err(ExportError::SessionLost(_)) => Tail::Lost,
+        Ok(_) | Err(_) => Tail::Clean,
+    };
+    // Only a Cut tail sends `Settling`, so the run id it would carry is never read.
+    finish(session, lost, txn, tail, false, 0, events).await;
+    let result = result.map_err(ExportFailed::Export);
+    let _ = events.send(Event::ExportDone { export_id, result }).await;
+    after
 }
 
 /// The object's HEAD, then its first `PREVIEW_BYTES`, errors as the app shows them.
@@ -773,7 +927,11 @@ fn keeps_session(after: &After) -> bool {
         after,
         After::Idle
             | After::Next(
-                Command::Run { .. } | Command::Explain { .. } | Command::Commit | Command::Rollback
+                Command::Run { .. }
+                    | Command::Explain { .. }
+                    | Command::Export { .. }
+                    | Command::Commit
+                    | Command::Rollback
             )
     )
 }
@@ -816,18 +974,25 @@ async fn idle(
 
 /// Opens the session if none is open, reporting `Connected` or `ConnectFailed`; an open
 /// session is left alone and reports nothing.
-async fn ensure_open(spec: &RunnerSpec, session: &mut Option<Session>, events: &Sender<Event>) {
+async fn ensure_open(
+    spec: &RunnerSpec,
+    session: &mut Option<Session>,
+    session_gen: &mut u64,
+    events: &Sender<Event>,
+) {
     if session.is_some() {
         return;
     }
     match open_or_fix(spec, |_| SessionOptions::default()).await {
         Ok(s) => {
+            *session_gen = NEXT_SESSION_GEN.fetch_add(1, Ordering::Relaxed);
             let _ = events
                 .send(Event::Connected {
                     read_only: s.is_read_only(),
                     level: s.read_only_enforcement(),
                     engine: s.engine(),
                     cancel: s.cancel_handle(),
+                    session_gen: *session_gen,
                 })
                 .await;
             *session = Some(s);
@@ -875,13 +1040,15 @@ const END_UNCONFIRMED: &str = "the session cannot tell whether the transaction e
 /// Why the first run after a reopen that lost the session's settings was refused.
 pub const SETTINGS_LOST: &str = "The connection was reopened and this session's USE/SET changes were lost. Run again to continue on the configured database.";
 
-/// Ends a run's use of the session. A cut-short read-only result closes it outright; any
-/// other run settles, reporting a drain error or closing the session past the drain cap.
+/// Ends a run's use of the session. A cut-short read-only result closes it outright, unless
+/// `keep_state` asks to keep the session, when the cut is cancelled and settled; any other
+/// run settles, reporting a drain error or closing the session past the drain cap.
 async fn finish(
     session: &mut Option<Session>,
     lost: &mut bool,
     txn: &Mutex<TxnTrack>,
     tail: Tail,
+    keep_state: bool,
     run_id: u64,
     events: &Sender<Event>,
 ) {
@@ -889,9 +1056,13 @@ async fn finish(
     let reason = match tail {
         Tail::Lost => LOST.to_owned(),
         Tail::StoppedAtCap => ExecuteError::StoppedAtDrainCap.to_string(),
-        Tail::Cut if s.is_read_only() => CUT_READ_ONLY.to_owned(),
+        Tail::Cut if s.is_read_only() && !keep_state => CUT_READ_ONLY.to_owned(),
         Tail::Clean | Tail::Cut => {
             if matches!(tail, Tail::Cut) {
+                // A read-only cut has nothing to commit, so its rows are cancelled, not drained.
+                if s.is_read_only() {
+                    s.cancel_handle().cancel();
+                }
                 let _ = events.send(Event::Settling { run_id }).await;
             }
             match s.settle().await {
@@ -1256,6 +1427,7 @@ impl Ctx<'_> {
             Ok(
                 command @ (Command::Run { .. }
                 | Command::Explain { .. }
+                | Command::Export { .. }
                 | Command::Close
                 | Command::Commit
                 | Command::Rollback),
@@ -1285,6 +1457,7 @@ impl Ctx<'_> {
             match &c {
                 Command::Run { .. }
                 | Command::Explain { .. }
+                | Command::Export { .. }
                 | Command::Close
                 | Command::Commit
                 | Command::Rollback => return Some(c),
@@ -1305,7 +1478,8 @@ impl Ctx<'_> {
                 | Command::SourceColumns { .. }
                 | Command::ReadKey { .. }
                 | Command::Messages { .. }
-                | Command::ReadObject { .. } => {}
+                | Command::ReadObject { .. }
+                | Command::CancelExport { .. } => {}
             }
         }
     }
@@ -1442,6 +1616,7 @@ async fn run_script(
         } else {
             OnTruncate::Drain
         };
+        let writes = pending.classification().writes;
         let started = Instant::now(); // the wait for an answer is not statement time
         cx.send(Event::Executing {
             run_id,
@@ -1465,6 +1640,7 @@ async fn run_script(
             stmt,
             sql: text,
             columns: stream.columns().into(),
+            writes,
         })
         .await;
         let plan = Plan {
@@ -1655,7 +1831,7 @@ enum Flow {
 /// How `command` cuts a stream of run `run_id`, if it does.
 fn cut_by(command: Command, run_id: u64) -> Option<Flow> {
     match command {
-        Command::Run { .. } | Command::Explain { .. } => {
+        Command::Run { .. } | Command::Explain { .. } | Command::Export { .. } => {
             Some(Flow::Cut(StopReason::NewRun, Some(command)))
         }
         Command::Close => Some(Flow::Cut(StopReason::Closed, Some(command))),
@@ -1673,7 +1849,8 @@ fn cut_by(command: Command, run_id: u64) -> Option<Flow> {
         | Command::SourceColumns { .. }
         | Command::ReadKey { .. }
         | Command::Messages { .. }
-        | Command::ReadObject { .. } => None,
+        | Command::ReadObject { .. }
+        | Command::CancelExport { .. } => None,
     }
 }
 
@@ -1827,6 +2004,8 @@ async fn pump(stream: &mut ResultStream<'_>, cx: &Ctx<'_>, plan: &Plan, tally: &
 }
 
 /// Whether a stream that stopped yielding batches resumes or ends.
+// Returned once per stream end and matched at once, so boxing the flow buys nothing.
+#[allow(clippy::large_enum_variant)]
 enum AtCap {
     Resume,
     End(Flow),
@@ -1896,8 +2075,8 @@ async fn at_cap(
                 ExecuteError::SessionClosed,
             ))),
         },
-        // wait_fetch returns only this run's Stop, a Run, Commit, Rollback or Close besides a
-        // Fetch.
+        // wait_fetch returns only this run's Stop, a Run, Explain, Export, Commit, Rollback or
+        // Close besides a Fetch.
         c @ (Command::Run { .. }
         | Command::Explain { .. }
         | Command::Confirm { .. }
@@ -1913,7 +2092,9 @@ async fn at_cap(
         | Command::Messages { .. }
         | Command::ReadObject { .. }
         | Command::Commit
-        | Command::Rollback) => AtCap::End(cut_by(c, cx.run_id).unwrap_or(Flow::Hangup)),
+        | Command::Rollback
+        | Command::Export { .. }
+        | Command::CancelExport { .. }) => AtCap::End(cut_by(c, cx.run_id).unwrap_or(Flow::Hangup)),
     }
 }
 
@@ -2028,6 +2209,7 @@ async fn answer(inbox: &Receiver<Command>, run_id: u64, stmt: usize) -> Answer {
             Ok(
                 command @ (Command::Run { .. }
                 | Command::Explain { .. }
+                | Command::Export { .. }
                 | Command::Close
                 | Command::Commit
                 | Command::Rollback),

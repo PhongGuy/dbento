@@ -1,19 +1,22 @@
 //! The statement loop shared by `query` and `run`, reporting each event to a [`Sink`].
 
-use std::io;
+use std::io::{self, IsTerminal};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
+use dbento_core::export::{ExportFormatKind, InsertTarget};
 use dbento_core::{
     CancelHandle, Classification, ColumnInfo, ConnectError, ConnectionConfig, Engine, ExecuteError,
-    Limits, Outcome, ParamValues, ReadOnlyEnforcement, ResultBatch, Session, SessionOptions,
-    Workspace, connect, proxy_password_env_var, proxy_secret_for, read_only_residual,
-    release_secret, resolve_key_passphrase, result_ranges, ssh_secrets_for, write_question,
+    Limits, Outcome, ParamValues, ReadOnlyEnforcement, RelationRef, ResultBatch, Session,
+    SessionOptions, Workspace, connect, default_schema, proxy_password_env_var, proxy_secret_for,
+    read_only_residual, release_secret, resolve_key_passphrase, result_ranges, single_source,
+    ssh_secrets_for, statement_count, write_question,
 };
 
 use crate::Exit;
 use crate::confirm::{Refusal, Why, confirm};
 use crate::csv::CsvSink;
+use crate::export_sink::{ExportSink, parse_table, xlsx_refusal};
 use crate::interrupt::Interrupt;
 use crate::json::{JsonSink, described};
 use crate::table::TableSink;
@@ -37,6 +40,9 @@ pub(crate) struct ExecArgs {
     /// that confirms writes, without asking.
     #[arg(long)]
     pub yes: bool,
+    /// The table `--format sql` inserts into.
+    #[arg(long, value_name = "[SCHEMA.]NAME")]
+    pub table: Option<String>,
     /// Bind a parameter: `id=42`, `:id=42`, `$1=42`, `2=x`. Repeatable; the value may be empty.
     // Raw strings, split by `params::values`: a clap value parser would quote a malformed value
     // in its error.
@@ -52,6 +58,10 @@ pub(crate) enum Format {
     Table,
     Json,
     Csv,
+    Jsonl,
+    Markdown,
+    Sql,
+    Xlsx,
 }
 
 /// Rows a table collects when `--max-rows` is absent, since it buffers a whole result to align it.
@@ -88,6 +98,7 @@ pub(crate) async fn execute(
 ) -> anyhow::Result<Exit> {
     // Parameters are checked against the text alone, so a bad flag never connects.
     let params = crate::params::values(conn.engine(), sql, &args.param, &args.param_null)?;
+    let table = insert_table(conn, sql, args)?;
     let mut options = SessionOptions::default();
     options.force_read_only = args.read_only;
     options.statement_timeout = args.timeout;
@@ -116,7 +127,12 @@ pub(crate) async fn execute(
     let mut limits = Limits::default();
     limits.max_rows = args.max_rows.or(match args.format {
         Format::Table => Some(TABLE_DEFAULT_ROWS),
-        Format::Json | Format::Csv => None,
+        Format::Json
+        | Format::Csv
+        | Format::Jsonl
+        | Format::Markdown
+        | Format::Sql
+        | Format::Xlsx => None,
     });
     let out = io::BufWriter::new(io::stdout());
     let name = conn.name();
@@ -141,8 +157,76 @@ pub(crate) async fn execute(
         Format::Csv => {
             run_and_close(session, &run, &mut CsvSink::new(out, io::stderr(), engine)).await
         }
+        Format::Jsonl => export(session, &run, ExportFormatKind::JsonLines, None).await,
+        Format::Markdown => export(session, &run, ExportFormatKind::Markdown, None).await,
+        Format::Sql => export(session, &run, ExportFormatKind::Insert, table).await,
+        Format::Xlsx => export(session, &run, ExportFormatKind::Xlsx, None).await,
     };
     Ok(exit)
+}
+
+/// Runs the script into one core export writer per result on stdout.
+async fn export(
+    session: Session,
+    run: &Run<'_>,
+    kind: ExportFormatKind,
+    table: Option<RelationRef>,
+) -> Exit {
+    let engine = session.engine();
+    run_and_close(
+        session,
+        run,
+        &mut ExportSink::new(kind, table, engine, io::stderr()),
+    )
+    .await
+}
+
+/// Checks the export formats' arguments before connecting: the table `--format sql` inserts
+/// into, from `--table` or the one table a one-statement `sql` reads, and that `--format xlsx`
+/// has a redirected stdout and one statement. An `Err` is a usage error.
+fn insert_table(
+    conn: &ConnectionConfig,
+    sql: &str,
+    args: &ExecArgs,
+) -> anyhow::Result<Option<RelationRef>> {
+    let engine = conn.engine();
+    let sql_format = matches!(args.format, Format::Sql);
+    if args.table.is_some() && !sql_format {
+        anyhow::bail!("--table works only with --format sql");
+    }
+    if matches!(args.format, Format::Xlsx)
+        && let Some(why) = xlsx_refusal(io::stdout().is_terminal(), statement_count(engine, sql))
+    {
+        anyhow::bail!(why);
+    }
+    if !sql_format {
+        return Ok(None);
+    }
+    if !InsertTarget::supports(engine) {
+        anyhow::bail!(
+            "{} has no SQL INSERT output; use another --format",
+            engine.name()
+        );
+    }
+    // SQL Server's login may default to another schema, so a bare name there is never guessed.
+    let default = match engine {
+        Engine::Mssql => None,
+        _ => default_schema(engine, conn),
+    };
+    let table = match &args.table {
+        Some(text) => Some(
+            parse_table(engine, text, default.as_deref()).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--table {text:?} is not a [SCHEMA.]NAME this connection can resolve"
+                )
+            })?,
+        ),
+        None if engine == Engine::Mssql => None,
+        None => single_source(engine, sql, default.as_deref()),
+    };
+    table
+        .map(Some)
+        .ok_or_else(|| anyhow::anyhow!("--format sql needs --table"))
 }
 
 /// A Ctrl-C press abandoned the connect; `open` has already said so.

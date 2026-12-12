@@ -6,8 +6,9 @@
 #![deny(missing_docs)]
 #![warn(clippy::wildcard_enum_match_arm)]
 
+pub mod export;
 mod value;
-pub use value::{CellRef, ColumnInfo, ColumnSource, DocumentRef, ResultBatch};
+pub use value::{CellRef, ColumnInfo, ColumnSource, DocumentRef, ResultBatch, is_numeric_type};
 
 mod file_open;
 pub use file_open::{

@@ -211,6 +211,7 @@ impl Driver for S3Session {
         let text = script.src.get(range).unwrap_or_default().to_owned();
         let prepared = Prepared {
             sql: text.clone(),
+            column_count: None,
             classification: read_classification(),
         };
         script.current = Some((parsed, text));

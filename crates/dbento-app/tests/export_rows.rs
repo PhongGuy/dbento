@@ -1,0 +1,275 @@
+//! Loaded rows written through core's encoders, without the GPUI pane.
+use crate::support;
+use dbento_app::export::{
+    Done, Failed, Rest, Written, export_file_name, export_kind, export_notice, export_rows,
+    failed_notice,
+};
+use dbento_app::results::ResultStore;
+use dbento_core::export::{ExportFormat, ExportFormatKind};
+use std::path::Path;
+
+fn store(sql: &str) -> ResultStore {
+    let (columns, batches) = support::batches(sql);
+    let mut s = ResultStore::new(columns);
+    for b in batches {
+        s.push(b);
+    }
+    s
+}
+
+fn exported(store: &ResultStore, format: ExportFormat) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out");
+    export_rows(store, &format, &path).unwrap();
+    std::fs::read_to_string(&path).unwrap()
+}
+
+#[test]
+fn loaded_rows_write_through_core_and_end_in_a_newline() {
+    let s = store("SELECT 1 AS a, 'x,y' AS b UNION ALL SELECT 2, NULL");
+    assert_eq!(exported(&s, ExportFormat::Csv), "a,b\n1,\"x,y\"\n2,\n");
+    assert_eq!(
+        exported(&s, ExportFormat::Json),
+        "[\n  {\"a\": 1, \"b\": \"x,y\"},\n  {\"a\": 2, \"b\": null}\n]\n"
+    );
+    assert_eq!(
+        exported(&s, ExportFormat::Markdown),
+        "| a | b |\n| --- | --- |\n| 1 | x,y |\n| 2 | NULL |\n"
+    );
+    assert_eq!(
+        exported(&s, ExportFormat::JsonLines),
+        "{\"a\": 1, \"b\": \"x,y\"}\n{\"a\": 2, \"b\": null}\n"
+    );
+}
+
+#[test]
+fn a_tsv_export_matches_the_tsv_copy() {
+    let s = store("SELECT 1 AS a, 'x\ty' AS b, '' AS c UNION ALL SELECT 2, NULL, 'z'");
+    assert_eq!(
+        exported(&s, ExportFormat::Tsv),
+        "a\tb\tc\n1\t\"x\ty\"\t\n2\t\tz\n"
+    );
+}
+
+#[test]
+fn csv_export_quotes_empty_text_and_leaves_null_bare() {
+    let s = store(
+        "SELECT 1 AS a, '' AS b, NULL AS c UNION ALL SELECT 2, 'a,\"b\"' || char(10) || 'c', 'æø 日本'",
+    );
+    assert_eq!(
+        exported(&s, ExportFormat::Csv),
+        "a,b,c\n1,\"\",\n2,\"a,\"\"b\"\"\nc\",æø 日本\n"
+    );
+    assert_eq!(
+        exported(&s, ExportFormat::Json),
+        "[\n  {\"a\": 1, \"b\": \"\", \"c\": null},\n  {\"a\": 2, \"b\": \"a,\\\"b\\\"\\nc\", \"c\": \"æø 日本\"}\n]\n"
+    );
+}
+
+#[test]
+fn an_xlsx_export_is_a_workbook() {
+    let s = store("SELECT 1 AS a UNION ALL SELECT 2");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.xlsx");
+    let written = export_rows(&s, &ExportFormat::Xlsx, &path).unwrap();
+    assert_eq!(
+        written,
+        Written {
+            rows: 2,
+            sheet_full: false,
+            cells_cut: 0
+        }
+    );
+    assert!(
+        std::fs::read(&path).unwrap().starts_with(b"PK\x03\x04"),
+        "a zip"
+    );
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        1,
+        "no temp file left"
+    );
+}
+
+#[test]
+fn a_known_extension_wins_over_the_chosen_kind() {
+    use ExportFormatKind as K;
+    assert_eq!(export_kind(K::Csv, Path::new("/w/r.json")), K::Json);
+    assert_eq!(export_kind(K::Markdown, Path::new("/w/r.txt")), K::Markdown);
+    assert_eq!(export_kind(K::Json, Path::new("/w/r.XLSX")), K::Xlsx);
+    assert_eq!(export_kind(K::Insert, Path::new("/w/t.csv")), K::Csv);
+    assert_eq!(export_kind(K::Tsv, Path::new("/w/r")), K::Tsv);
+    assert_eq!(export_file_name(Some("orders"), K::Markdown), "orders.md");
+    assert_eq!(export_file_name(None, K::Xlsx), "result.xlsx");
+}
+
+#[test]
+fn the_notice_says_what_was_left_out() {
+    let done = |rows, rest| Done {
+        rows,
+        rest,
+        whole: false,
+        sheet_full: false,
+        cells_cut: 0,
+    };
+    assert_eq!(
+        export_notice(&done(2, Rest::None), "rows.json"),
+        "Exported 2 rows to rows.json"
+    );
+    assert_eq!(
+        export_notice(&done(1_230, Rest::Fetchable), "orders.tsv"),
+        "Exported the 1,230 loaded rows to orders.tsv; the result has more. Fetch all first to export everything."
+    );
+    assert_eq!(
+        export_notice(&done(1, Rest::Withheld), "orders.tsv"),
+        "Exported the 1 loaded row to orders.tsv; the result has more."
+    );
+    let full = Done {
+        rows: 1_048_575,
+        rest: Rest::None,
+        whole: false,
+        sheet_full: true,
+        cells_cut: 0,
+    };
+    assert_eq!(
+        export_notice(&full, "big.xlsx"),
+        "Exported 1,048,575 rows to big.xlsx. XLSX holds no more rows; the rest was left out."
+    );
+    let cut = Done {
+        rows: 2,
+        rest: Rest::None,
+        whole: false,
+        sheet_full: false,
+        cells_cut: 3,
+    };
+    assert_eq!(
+        export_notice(&cut, "r.xlsx"),
+        "Exported 2 rows to r.xlsx. 3 cells were cut to 32,767 characters, the XLSX limit."
+    );
+    assert_eq!(
+        export_notice(
+            &Done {
+                cells_cut: 1,
+                ..cut
+            },
+            "r.xlsx"
+        ),
+        "Exported 2 rows to r.xlsx. 1 cell was cut to 32,767 characters, the XLSX limit."
+    );
+    assert_eq!(
+        failed_notice(0, "out.csv", "No such file or directory (os error 2)"),
+        "Export failed after 0 rows: No such file or directory (os error 2); out.csv was not changed"
+    );
+}
+
+#[test]
+fn a_partial_export_points_at_whole_result_when_it_is_offered() {
+    let done = |rest| Done {
+        rows: 1_000,
+        rest,
+        whole: true,
+        sheet_full: false,
+        cells_cut: 0,
+    };
+    let more = "Exported the 1,000 loaded rows to o.csv; the result has more. \
+        Pick Whole result in Export to write everything.";
+    assert_eq!(export_notice(&done(Rest::Fetchable), "o.csv"), more);
+    assert_eq!(export_notice(&done(Rest::Withheld), "o.csv"), more);
+    assert_eq!(
+        export_notice(&done(Rest::None), "o.csv"),
+        "Exported 1,000 rows to o.csv",
+        "a complete export suggests nothing"
+    );
+}
+
+#[test]
+fn a_snapshot_renders_the_same_export_on_another_thread() {
+    let mut s = store("SELECT 1 AS a, 'x' AS b UNION ALL SELECT 3, 'z' UNION ALL SELECT 2, NULL");
+    s.sort_local(0, true);
+    let want = (
+        exported(&s, ExportFormat::Csv),
+        exported(&s, ExportFormat::Json),
+    );
+    let snap = s.snapshot();
+    for b in support::batches("SELECT 9 AS a, 'late' AS b").1 {
+        s.push(b);
+    }
+    let got = std::thread::spawn(move || {
+        (
+            exported(&snap, ExportFormat::Csv),
+            exported(&snap, ExportFormat::Json),
+        )
+    })
+    .join()
+    .unwrap();
+    assert_eq!(got, want);
+    assert_eq!(got.0, "a,b\n3,z\n2,\n1,x\n");
+}
+
+#[test]
+fn a_failed_export_leaves_the_old_file_and_no_temp() {
+    let s = store("SELECT 1 AS a");
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("out.csv");
+    std::fs::write(&p, "old").unwrap();
+    export_rows(&s, &ExportFormat::Csv, &p).unwrap();
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "a\n1\n");
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        1,
+        "no temp file left"
+    );
+    let failed: Failed =
+        export_rows(&s, &ExportFormat::Csv, &dir.path().join("missing/out.csv")).unwrap_err();
+    assert_eq!(failed.rows, 0);
+    assert!(!failed.reason.is_empty(), "the reason is named");
+    let names: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["out.csv"], "the old file stays and no temp is left");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_write_that_fails_midway_leaves_the_old_file_whole() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let s = store("SELECT 1 AS a");
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("out.csv");
+    std::fs::write(&p, "old").unwrap();
+    // A read-only folder refuses the temp sibling, so the export fails before the rename.
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let failed = export_rows(&s, &ExportFormat::Csv, &p);
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(failed.is_err(), "{failed:?}");
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "old");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_export_creates_a_new_file_through_the_umask() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("new.csv");
+    // SAFETY: umask has no memory-safety preconditions.
+    let old = unsafe { libc::umask(0o027) };
+    let written = export_rows(&store("SELECT 1 AS a"), &ExportFormat::Csv, &p);
+    unsafe { libc::umask(old) };
+    written.unwrap();
+    let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o666 & !0o027, "got {mode:o}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_export_keeps_an_overwritten_files_mode() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("out.csv");
+    std::fs::write(&p, "old").unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
+    export_rows(&store("SELECT 1 AS a"), &ExportFormat::Csv, &p).unwrap();
+    let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o640, "got {mode:o}");
+}

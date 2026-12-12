@@ -32,6 +32,8 @@ fn ended(stmt: usize, sql: &str, end: Option<StatementEnd>) -> StatementResult {
         elapsed: None,
         source: None,
         plan: None,
+        writes: None,
+        session_gen: 0,
     };
     if let Some(end) = end {
         r.store.finish(end);

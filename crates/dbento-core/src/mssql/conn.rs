@@ -928,6 +928,7 @@ async fn serve_script(
                 let _ = reply.send(handed.map(|send| {
                     Ok(Prepared {
                         sql: send.text.to_owned(),
+                        column_count: None,
                         classification: send.class.clone(),
                     })
                 }));
@@ -1257,6 +1258,7 @@ async fn serve_send(
                     handed = Some(lead);
                     let _ = reply.send(Some(Ok(Prepared {
                         sql: send.text.to_owned(),
+                        column_count: None,
                         classification: Classification {
                             writes: send.class.writes,
                             unguarded: Vec::new(),

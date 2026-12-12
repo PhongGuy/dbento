@@ -241,6 +241,8 @@ fn a_stopped_statement_says_so() {
             elapsed: None,
             source: None,
             plan: None,
+            writes: None,
+            session_gen: 0,
         })
     };
     assert_eq!(
@@ -385,7 +387,9 @@ fn done_elapsed(seen: &[Event]) -> Duration {
             | Event::Transaction { .. }
             | Event::TransactionLost { .. }
             | Event::TransactionFailed { .. }
-            | Event::SettleFailed { .. } => None,
+            | Event::SettleFailed { .. }
+            | Event::ExportProgress { .. }
+            | Event::ExportDone { .. } => None,
         })
         .unwrap()
 }

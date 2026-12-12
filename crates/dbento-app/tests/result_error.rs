@@ -250,6 +250,8 @@ fn an_empty_database_code_shows_no_code() {
         elapsed: None,
         source: None,
         plan: None,
+        writes: None,
+        session_gen: 0,
     };
     let v = error_view(&r).unwrap();
     assert_eq!((v.message.as_str(), v.code.as_deref()), ("x", None));
@@ -271,6 +273,8 @@ fn a_timeout_names_the_configured_statement_timeout() {
             elapsed: None,
             source: None,
             plan: None,
+            writes: None,
+            session_gen: 0,
         }
     };
     let message = |engine, limit| error_view_timed(&timed_out(engine), limit).unwrap().message;

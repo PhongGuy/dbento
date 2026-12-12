@@ -533,7 +533,7 @@ fn an_insert_writes_table_column_names_and_names_what_it_skips() {
 }
 
 /// SurrealDB has no bytes literal here, so an INSERT never guesses one: the copy is refused
-/// naming the column, and `copy_rows` says which row it left out instead of dropping it unseen.
+/// naming the column, and `copy_rows` renders nothing for an engine without SQL INSERT.
 #[test]
 fn a_value_with_no_sql_literal_is_named_never_dropped_silently() {
     let s = store("SELECT 1 AS a, x'00ff' AS d UNION ALL SELECT 2, NULL");
@@ -565,8 +565,8 @@ fn a_value_with_no_sql_literal_is_named_never_dropped_silently() {
     );
     assert_eq!(
         copy_rows(&s, 0..2, &[0, 1], &f, false),
-        "-- Skipped row 1: d holds a value with no SQL literal\n\
-         INSERT INTO `main`.`t` (`a`, `d`) VALUES (2, NULL);"
+        "",
+        "an engine without SQL INSERT renders nothing; callers check insert_refusal first"
     );
 }
 

@@ -46,7 +46,9 @@ async fn target_connects_and_describes_a_table() {
         | Event::Transaction { .. }
         | Event::TransactionLost { .. }
         | Event::TransactionFailed { .. }
-        | Event::SettleFailed { .. }) => panic!("{other:?}"),
+        | Event::SettleFailed { .. }
+        | Event::ExportProgress { .. }
+        | Event::ExportDone { .. }) => panic!("{other:?}"),
     }
     r.send(Command::Target {
         rel: RelationRef::new("main", "k"),
@@ -75,7 +77,9 @@ async fn target_connects_and_describes_a_table() {
         | Event::Transaction { .. }
         | Event::TransactionLost { .. }
         | Event::TransactionFailed { .. }
-        | Event::SettleFailed { .. }) => panic!("{other:?}"),
+        | Event::SettleFailed { .. }
+        | Event::ExportProgress { .. }
+        | Event::ExportDone { .. }) => panic!("{other:?}"),
     }
 }
 
@@ -155,7 +159,9 @@ async fn target_carries_the_tables_foreign_keys() {
         | Event::Transaction { .. }
         | Event::TransactionLost { .. }
         | Event::TransactionFailed { .. }
-        | Event::SettleFailed { .. }) => panic!("{other:?}"),
+        | Event::SettleFailed { .. }
+        | Event::ExportProgress { .. }
+        | Event::ExportDone { .. }) => panic!("{other:?}"),
     }
 }
 
@@ -215,7 +221,9 @@ async fn a_failed_foreign_key_read_still_answers_the_target_without_keys() {
         | Event::Transaction { .. }
         | Event::TransactionLost { .. }
         | Event::TransactionFailed { .. }
-        | Event::SettleFailed { .. }) => panic!("{other:?}"),
+        | Event::SettleFailed { .. }
+        | Event::ExportProgress { .. }
+        | Event::ExportDone { .. }) => panic!("{other:?}"),
     }
     r.send(run_cmd(1, "SELECT 1", None));
     let (_, rows) = until_event(&ev, |e| matches!(e, Event::RunDone { run_id: 1 })).await;

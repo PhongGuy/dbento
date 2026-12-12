@@ -33,7 +33,7 @@ Other engines are tracked in the [issue tracker](https://github.com/PhongGuy/dbe
 
 ### A result grid that keeps up
 
-Results stream in as the database sends them, into a virtualized grid that fetches the next batch as you scroll. A row limit (1k, 10k, 100k or 1M rows, or none, with only a memory budget) stops collecting and marks the result truncated. Dbento never rewrites your SQL to add a `LIMIT`, and a type it does not know is shown, never turned into NULL. Copy cells as TSV, CSV, JSON, Markdown or `INSERT` statements, export loaded rows to CSV, TSV or JSON, and step through one row in the record view.
+Results stream in as the database sends them, into a virtualized grid that fetches the next batch as you scroll. A row limit (1k, 10k, 100k or 1M rows, or none, with only a memory budget) stops collecting and marks the result truncated. Dbento never rewrites your SQL to add a `LIMIT`, and a type it does not know is shown, never turned into NULL. Copy cells as TSV, CSV, JSON, Markdown or `INSERT` statements, export loaded rows to CSV, TSV, JSON, JSON Lines, Markdown, SQL `INSERT` or XLSX (pick XLSX for spreadsheets: its cells are never run as formulas), and step through one row in the record view. Export can also run the statement again and stream the whole result straight to a file without loading it, with a progress line and Cancel. The re-run is read-only and the database enforces it: on Postgres and SQLite connections, and on any other SQL or document connection whose read-only mode the database itself enforces, never on Redis, DynamoDB or S3. A statement that writes is never run again. A file is replaced only once every row is written, and the statement timeout covers the whole export.
 
 ### An editor that knows your schema
 
@@ -379,7 +379,7 @@ dbento run report.sql --conn app-dev --format csv > report.csv
 
 On a MongoDB, SurrealDB, Redis, DynamoDB or S3 connection, `dbento query` takes that engine's language instead of SQL (`dbento query assets "ls s3://app-assets/images/"`), and `dbento run` refuses a file whose extension belongs to another language.
 
-Both commands take `--format table|json|csv`, `--max-rows N`, `--read-only`, `--timeout 30s`, `--param NAME=VALUE` and `--param-null NAME` (see Parameters below), and `--yes` to run an `UPDATE` or `DELETE` without `WHERE`, a `DROP`, a `TRUNCATE`, or a write on a connection that confirms writes, without asking. `dbento download <conn> s3://bucket/key -o <file>` saves one S3 object; it refuses to replace an existing file without `--force`, and an object larger than `--max-size` (1GiB by default).
+Both commands take `--format table|json|csv|jsonl|markdown|sql|xlsx`, `--max-rows N`, `--read-only`, `--timeout 30s`, `--param NAME=VALUE` and `--param-null NAME` (see Parameters below), and `--yes` to run an `UPDATE` or `DELETE` without `WHERE`, a `DROP`, a `TRUNCATE`, or a write on a connection that confirms writes, without asking. `--format sql` writes one `INSERT` per row into `--table [SCHEMA.]NAME`, or into the one table a single `SELECT` reads; SQL Server always needs `--table SCHEMA.NAME`. `--format xlsx` needs stdout redirected to a file and one statement; pick it over `csv` for spreadsheets, since its cells are never run as formulas. `dbento download <conn> s3://bucket/key -o <file>` saves one S3 object; it refuses to replace an existing file without `--force`, and an object larger than `--max-size` (1GiB by default).
 
 Every command finds the nearest `dbento.toml` above the working directory, or takes `--workspace <dir>`.
 

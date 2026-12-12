@@ -13,7 +13,9 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Subscription, TestSupportExt, Window, div, px, relative,
 };
 
-use crate::keymap::{NavBack, NavForward, RedoEdit, SaveEdits, UndoEdit, keys_for, plus_keys};
+use crate::keymap::{
+    NavBack, NavForward, RedoEdit, SaveEdits, ToggleValuePanel, UndoEdit, keys_for, plus_keys,
+};
 use crate::query_tab::QueryTab;
 use crate::record::{key_text, record_at, record_fields, references};
 use crate::record_form::RecordForm;
@@ -358,6 +360,13 @@ impl Render for Inspector {
                     false => window.dispatch_action(Box::new(NavForward), cx),
                 })
         };
+        // Hands the dock to the value panel, which shows the cell under the cursor in full.
+        let value_panel = Button::new("inspector-value-panel")
+            .ghost()
+            .xsmall()
+            .child(ui::icon(Icons::FileCode, px(12.), fg))
+            .tooltip(tip("Value panel", keys_for(&ToggleValuePanel, cx)))
+            .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleValuePanel), cx));
         let nav = self.tab.is_some().then(|| {
             h_flex()
                 .flex_none()
@@ -413,6 +422,7 @@ impl Render for Inspector {
         }
         .child(div().flex_1())
         .children(nav)
+        .child(value_panel)
         .child(close);
         let detail = head.as_ref().filter(|h| h.table.is_some()).map(|h| {
             div()

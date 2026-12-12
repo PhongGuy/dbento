@@ -78,7 +78,7 @@ use crate::keymap::{
     GoToTab5, GoToTab6, GoToTab7, GoToTab8, MoveTabLeft, MoveTabRight, NavBack, NavForward,
     NewConnection, NewTab, OpenCommands, OpenPalette, OpenQuery, OpenSettings, OpenWorkspace,
     RecentTabBack, RecentTabForward, ReloadWorkspace, SaveQuery, ToggleHistory, ToggleRowInspector,
-    chip_keys, keys_for,
+    ToggleValuePanel, chip_keys, keys_for,
 };
 use crate::launch::Target;
 use crate::link::{ConnectFailure, LinkState, pin_retarget, secret_failure};
@@ -117,6 +117,7 @@ use crate::txn::TxnOutcome;
 use crate::ui::{self, Icons};
 use crate::update_banner;
 use crate::updates::{self, UpdatesEvent};
+use crate::value_panel::{ValuePanel, ValuePanelEvent};
 use crate::workspace_reload::{
     self, DiskBanner, DiskRead, TabDisk, TabVerdict, TomlVerdict, disk_diff, judge_tab, judge_toml,
     labelled_diff,
@@ -134,6 +135,17 @@ const PANEL_MIN: Pixels = px(100.);
 // The right dock's opening width; a definition gets more, since statements run long.
 const DOCK_WIDTH: Pixels = px(320.);
 const DEFINITION_DOCK_WIDTH: Pixels = px(480.);
+
+// The one panel the right dock holds, if any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dock {
+    Closed,
+    History,
+    Inspector,
+    Approvals,
+    Definition,
+    Value,
+}
 
 // The list `list` answers within `cap`, or empty when it fails; `None` once the cap passes,
 // so the caller abandons the session the list still holds.
@@ -564,13 +576,15 @@ pub struct Shell {
     services: Services,
     // Every tab records its ended statements here.
     history_log: Entity<HistoryLog>,
-    // The open workspace's history dock, shown on the right while `history_open`.
+    // The panel the right dock shows; only history, the inspector and the value panel are saved.
+    dock: Dock,
+    // The open workspace's history dock.
     history_panel: Option<Entity<HistoryPanel>>,
-    history_open: bool,
-    // The row inspector, sharing the dock slot with the history panel while `inspector_open`;
-    // it follows the active tab whether shown or not.
+    // The row inspector; it follows the active tab whether shown or not.
     inspector: Entity<Inspector>,
-    inspector_open: bool,
+    // The value panel, shown in the dock or not.
+    value_panel: Entity<ValuePanel>,
+    _value_panel_events: Subscription,
     // The sidebar, tab area and dock split; its sizes are what the close saves.
     split: Entity<ResizableState>,
     // The opening width of the dock last drawn, so a switch to a dock of another width starts
@@ -691,10 +705,8 @@ pub struct Shell {
     // This session's recorded answers, newest first, and the dock panel that lists both.
     approvals_decided: Vec<SessionDecision>,
     approvals_panel: Entity<ApprovalsPanel>,
-    approvals_open: bool,
-    // The definition dock's panel, shown while `definition_open`, a flag never saved.
+    // The definition dock's panel, never saved as the open dock.
     definition_panel: Entity<DefinitionPanel>,
-    definition_open: bool,
     _definition_events: Subscription,
     // Listens for the approvals panel's close X.
     _approvals_panel_events: Subscription,
@@ -813,15 +825,38 @@ impl Shell {
                 DefinitionPanelEvent::OpenInTab { connection, sql } => {
                     this.open_sql(connection, sql, window, cx)
                 }
-                DefinitionPanelEvent::Close => this.set_dock(false, false, false, false, cx),
+                DefinitionPanelEvent::Close => this.set_dock(Dock::Closed, cx),
             },
         );
         let approvals_panel = cx.new(ApprovalsPanel::new);
         // Same path as the rail toggle, so the X and the rail close the dock alike.
         let approvals_events = cx.subscribe(&approvals_panel, |this, _, event, cx| match event {
             ApprovalsPanelEvent::Close => {
-                if this.approvals_open {
+                if this.dock == Dock::Approvals {
                     this.toggle_approvals(cx);
+                }
+            }
+        });
+        // History wins over the inspector, and both over the value panel, as the saved state reads.
+        let dock = if history_open {
+            Dock::History
+        } else if saved.inspector_open {
+            Dock::Inspector
+        } else if saved.value_panel_open {
+            Dock::Value
+        } else {
+            Dock::Closed
+        };
+        let value_panel = cx.new(|cx| {
+            let mut panel = ValuePanel::new(cx);
+            panel.set_open(dock == Dock::Value, cx);
+            panel
+        });
+        // The X goes the rail's way, so it is saved alike.
+        let value_panel_events = cx.subscribe(&value_panel, |this, _, event, cx| match event {
+            ValuePanelEvent::Close => {
+                if this.dock == Dock::Value {
+                    this.toggle_value_panel(cx);
                 }
             }
         });
@@ -844,10 +879,11 @@ impl Shell {
             import_dialog: None,
             services,
             history_log,
+            dock,
             history_panel: None,
-            history_open,
             inspector,
-            inspector_open: saved.inspector_open && !history_open,
+            value_panel,
+            _value_panel_events: value_panel_events,
             split: cx.new(|_| ResizableState::default()),
             dock_width: None,
             sidebar_width: saved.sidebar_width,
@@ -913,9 +949,7 @@ impl Shell {
             approvals_decided: Vec::new(),
             approvals_panel,
             _approvals_panel_events: approvals_events,
-            approvals_open: false,
             definition_panel,
-            definition_open: false,
             _definition_events: definition_events,
             _approvals: approvals,
             _approval_asks: approval_asks,
@@ -1421,7 +1455,7 @@ impl Shell {
 
     /// Whether the history panel shows.
     pub fn history_open(&self) -> bool {
-        self.history_open
+        self.dock == Dock::History
     }
 
     /// The state of the sidebar, tab area and history dock split.
@@ -1431,7 +1465,7 @@ impl Shell {
 
     /// Shows the history panel when hidden (closing the inspector), else hides it; saved.
     pub fn toggle_history(&mut self, cx: &mut Context<Self>) {
-        self.set_dock(!self.history_open, false, false, false, cx);
+        self.toggle_dock(Dock::History, cx);
     }
 
     /// The row inspector.
@@ -1441,23 +1475,23 @@ impl Shell {
 
     /// Whether the row inspector shows.
     pub fn inspector_open(&self) -> bool {
-        self.inspector_open
+        self.dock == Dock::Inspector
     }
 
     /// Shows the inspector when hidden (closing the history panel), else hides it; saved.
     pub fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
-        self.set_dock(false, !self.inspector_open, false, false, cx);
+        self.toggle_dock(Dock::Inspector, cx);
     }
 
     /// Whether the approvals panel shows.
     pub fn approvals_open(&self) -> bool {
-        self.approvals_open
+        self.dock == Dock::Approvals
     }
 
     /// Shows the approvals panel when hidden (closing history or the inspector), else hides
     /// it; not saved.
     pub fn toggle_approvals(&mut self, cx: &mut Context<Self>) {
-        self.set_dock(false, false, !self.approvals_open, false, cx);
+        self.toggle_dock(Dock::Approvals, cx);
         self.show_approvals(cx);
     }
 
@@ -1474,13 +1508,13 @@ impl Shell {
         };
         self.definition_panel
             .update(cx, |p, cx| p.loading(connection, object.clone(), cx));
-        self.set_dock(false, false, false, true, cx);
+        self.set_dock(Dock::Definition, cx);
         sidebar.update(cx, |s, cx| s.load_definition(connection, &object, cx));
     }
 
     /// Whether the definition panel shows.
     pub fn definition_open(&self) -> bool {
-        self.definition_open
+        self.dock == Dock::Definition
     }
 
     /// The definition panel, shown or not.
@@ -1488,24 +1522,51 @@ impl Shell {
         &self.definition_panel
     }
 
-    // The dock slot holds at most one panel; the history and inspector flags are saved
-    // together, the approvals and definition flags never.
-    fn set_dock(
-        &mut self,
-        history: bool,
-        inspector: bool,
-        approvals: bool,
-        definition: bool,
-        cx: &mut Context<Self>,
-    ) {
-        (self.history_open, self.inspector_open) = (history, inspector);
-        self.approvals_open = approvals;
-        self.definition_open = definition;
+    /// The value panel, shown or not.
+    pub fn value_panel(&self) -> &Entity<ValuePanel> {
+        &self.value_panel
+    }
+
+    /// Whether the value panel shows.
+    pub fn value_panel_open(&self) -> bool {
+        self.dock == Dock::Value
+    }
+
+    /// Shows the value panel when hidden (closing any other dock), else hides it; saved.
+    pub fn toggle_value_panel(&mut self, cx: &mut Context<Self>) {
+        self.toggle_dock(Dock::Value, cx);
+    }
+
+    // Opens `dock` in the slot, or closes the slot when `dock` already shows there.
+    fn toggle_dock(&mut self, dock: Dock, cx: &mut Context<Self>) {
+        self.set_dock(
+            if self.dock == dock {
+                Dock::Closed
+            } else {
+                dock
+            },
+            cx,
+        );
+    }
+
+    // The dock slot holds at most one panel; opening approvals or a definition saves every
+    // saved kind as closed, since neither is ever restored.
+    fn set_dock(&mut self, dock: Dock, cx: &mut Context<Self>) {
+        self.dock = dock;
+        let (history, inspector, value) = (
+            dock == Dock::History,
+            dock == Dock::Inspector,
+            dock == Dock::Value,
+        );
         if let Some(panel) = &self.history_panel {
             panel.update(cx, |p, cx| p.set_visible(history, cx));
         }
+        self.value_panel.update(cx, |p, cx| p.set_open(value, cx));
         self.update_saved(
-            move |s| (s.history_open, s.inspector_open) = (history, inspector),
+            move |s| {
+                (s.history_open, s.inspector_open, s.value_panel_open) =
+                    (history, inspector, value);
+            },
             cx,
         );
         for tab in &self.tabs {
@@ -1519,7 +1580,9 @@ impl Shell {
     // rather than on every render.
     fn follow_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tab = self.tab().cloned();
-        self.inspector.update(cx, |i, cx| i.follow(tab, window, cx));
+        self.inspector
+            .update(cx, |i, cx| i.follow(tab.clone(), window, cx));
+        self.value_panel.update(cx, |p, cx| p.follow(tab, cx));
     }
 
     /// A new tab on `connection` (else the active tab's, else the first) holding `sql`, marked
@@ -1975,7 +2038,7 @@ impl Shell {
                 this.save_session(cx);
             }
         });
-        let inspector = self.inspector_open;
+        let inspector = self.dock == Dock::Inspector;
         let pane = tab.read(cx).results_pane().clone();
         pane.update(cx, |p, cx| p.set_inspector_open(inspector, cx));
         self.tab_observes.push([observe, events, browse]);
@@ -2569,6 +2632,7 @@ impl Shell {
             C::CloseWorkspace => self.close_workspace(window, cx),
             C::ToggleHistory => self.toggle_history(cx),
             C::ToggleRowInspector => self.toggle_inspector(cx),
+            C::ToggleValuePanel => self.toggle_value_panel(cx),
             C::CycleAppearance => self.cycle_appearance(cx),
             C::OpenSettings => self.open_settings(window, cx),
             C::JoinTeamWorkspace => self.open_team_dialog(TeamDialogMode::Join, window, cx),
@@ -3496,7 +3560,9 @@ impl Shell {
         }
         self.follow_active(window, cx);
         // The dock names an object of the old workspace, whose sidebar would answer its load.
-        self.definition_open = false;
+        if self.dock == Dock::Definition {
+            self.dock = Dock::Closed;
+        }
         self.definition_panel.update(cx, |p, cx| p.clear(cx));
         self.watch = None;
         self.watch_generation = self.watch_generation.wrapping_add(1);
@@ -3975,7 +4041,7 @@ impl Shell {
         let explorer = sidebar.downgrade();
         self.sidebar = Some(sidebar);
         let log = self.history_log.clone();
-        let open = self.history_open;
+        let open = self.dock == Dock::History;
         let panel = cx.new(|cx| {
             let mut panel = HistoryPanel::new(log, Arc::clone(&ws), Some(explorer), window, cx);
             panel.set_visible(open, cx);
@@ -3989,7 +4055,7 @@ impl Shell {
                     }
                     // Same path as the rail toggle, so the closed dock is saved alike.
                     HistoryPanelEvent::Close => {
-                        if this.history_open {
+                        if this.dock == Dock::History {
                             this.toggle_history(cx);
                         }
                     }
@@ -8123,30 +8189,23 @@ impl Render for Shell {
         let expanded = self
             .tab()
             .is_some_and(|t| t.read(cx).results_pane().read(cx).view() == ResultView::Record);
-        let inspector = self.inspector_open && !expanded;
-        let docked = self.history_open || inspector || self.approvals_open || self.definition_open;
-        let sides = if docked { 2. } else { 1. };
+        let docked: Option<AnyView> = match self.dock {
+            Dock::Closed => None,
+            Dock::History => self.history_panel.clone().map(Into::into),
+            Dock::Inspector => (!expanded).then(|| self.inspector.clone().into()),
+            Dock::Approvals => Some(self.approvals_panel.clone().into()),
+            Dock::Definition => Some(self.definition_panel.clone().into()),
+            Dock::Value => Some(self.value_panel.clone().into()),
+        };
+        let sides = if docked.is_some() { 2. } else { 1. };
         let split_width = content_size(window).width - RAIL_WIDTH - GUTTER;
         let side_max = ((split_width - MIN_TAB_AREA) / sides).max(PANEL_MIN);
         // The gutters are padding inside the resizable panels, every gap on the tab area's
         // side, so the sidebar box is its panel's saved width and each resize handle stays on
         // a box edge, reaching into the gap beside it.
-        let docked: Option<AnyView> = if self.approvals_open {
-            Some(self.approvals_panel.clone().into())
-        } else if self.definition_open {
-            Some(self.definition_panel.clone().into())
-        } else if self.inspector_open {
-            inspector.then(|| self.inspector.clone().into())
-        } else {
-            self.history_panel
-                .clone()
-                .filter(|_| self.history_open)
-                .map(Into::into)
-        };
-        let dock_width = if self.definition_open && !self.approvals_open {
-            DEFINITION_DOCK_WIDTH
-        } else {
-            DOCK_WIDTH
+        let dock_width = match self.dock {
+            Dock::Definition | Dock::Value => DEFINITION_DOCK_WIDTH,
+            Dock::Closed | Dock::History | Dock::Inspector | Dock::Approvals => DOCK_WIDTH,
         };
         let shown = docked.as_ref().map(|_| dock_width);
         if let (Some(was), Some(now)) = (self.dock_width, shown)
@@ -8212,6 +8271,7 @@ impl Render for Shell {
             )
             .on_action(cx.listener(|this, _: &ToggleHistory, _, cx| this.toggle_history(cx)))
             .on_action(cx.listener(|this, _: &ToggleRowInspector, _, cx| this.toggle_inspector(cx)))
+            .on_action(cx.listener(|this, _: &ToggleValuePanel, _, cx| this.toggle_value_panel(cx)))
             .on_action(cx.listener(|this, _: &NavBack, window, cx| {
                 this.nav_back(window, cx);
             }))
@@ -8472,7 +8532,7 @@ impl Shell {
                     Icons::Clock,
                     "History",
                     keys_for(&ToggleHistory, cx),
-                    self.history_open,
+                    self.dock == Dock::History,
                     cx,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_history(cx))),
@@ -8534,7 +8594,7 @@ impl Shell {
             Icons::Bot,
             "MCP approvals",
             None,
-            self.approvals_open,
+            self.dock == Dock::Approvals,
             cx,
         )
         .children(badge)

@@ -1213,3 +1213,12 @@ pub fn into_view(cx: &mut TestAppContext, win: AnyWindowHandle, id: &'static str
     }
     panic!("{id} never scrolled into view");
 }
+/// A `w` by `h` PNG of one flat colour.
+pub fn png(w: u32, h: u32) -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(w, h, image::Rgba([10, 20, 30, 255]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .unwrap();
+    out.into_inner()
+}

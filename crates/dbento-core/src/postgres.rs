@@ -1227,11 +1227,13 @@ impl Driver for PgDriver {
         script.current_abortable |= abortable;
         match prepared {
             Ok(statement) => {
+                let column_count = Some(statement.columns().len());
                 script.current = Some((sent, statement));
                 script.current_bound = bound;
                 Some(Ok(Prepared {
                     sql,
                     classification,
+                    column_count,
                 }))
             }
             Err(e) => Some(Err(map_position(
@@ -1687,6 +1689,23 @@ impl PgDriver {
             Err(e) if e.closes_session() => Err(ExecuteError::SessionClosed.into()),
             Ok(()) | Err(_) => Ok(()),
         }
+    }
+
+    /// Whether a transaction block is open, read from the last ReadyForQuery status; `None`
+    /// once the session is gone. An aborted block counts as open.
+    pub(crate) fn open_transaction(&self) -> Option<bool> {
+        match self.transaction_state() {
+            TxnState::Idle => Some(false),
+            TxnState::Open | TxnState::Failed => Some(true),
+            TxnState::Unknown => None,
+        }
+    }
+
+    /// A script whose statements run in the read-only wrapper, as on a read-only session.
+    pub(crate) fn start_read_only_script(&mut self, sql: &str, values: ParamValues) -> PgScript {
+        let mut script = self.start_script_with(sql, values);
+        script.read_only = true;
+        script
     }
 
     /// Resolves once the connection task has ended: the socket closed or failed.
