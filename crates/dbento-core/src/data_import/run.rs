@@ -299,7 +299,11 @@ async fn run(
         .await
         .map_err(ImportError::Describe)?;
     importable(&target)?;
-    let FileFormat::Csv(options) = req.format;
+    let FileFormat::Csv(options) = req.format else {
+        return Err(ImportError::File(ReadError::InvalidOptions(
+            "JSON import is not available yet",
+        )));
+    };
     let text = decode::open(&req.path, options.encoding).map_err(ImportError::File)?;
     let records = CsvRecords::new(text.reader, &options)
         .map_err(ImportError::File)?

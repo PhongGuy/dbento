@@ -3,28 +3,29 @@
 //! The array splitter cuts a top-level array into its elements' bytes without parsing them, and
 //! the line reader does the same for JSON Lines, so one record at a time stays under the size and
 //! depth caps and keeps its file position. Each record then becomes its object's entries.
-#![expect(
-    dead_code,
-    reason = "the import run is the caller and is not wired in yet"
-)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::marker::PhantomData;
+use std::path::Path;
 
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::value::RawValue;
 
 use super::csv::RECORD_LIMIT;
-use super::decode::read_error;
-use super::{Cell, JsonLayout, ReadError};
+use super::decode::{self, read_error};
+use super::{Cell, ExtraKey, JsonLayout, JsonOptions, MissingKey, Preview, ReadError};
+use crate::{EditColumn, EditValue, Engine};
 
 /// The deepest nesting one record may have.
 pub(crate) const DEPTH_LIMIT: usize = 128;
 
-/// The most keys one object may have.
+/// The most keys one object may have, and the most distinct keys a preview may find.
 pub(crate) const KEY_LIMIT: usize = 4096;
+
+/// The fewest records the preview reads to find the file's keys.
+pub(crate) const DISCOVERY: usize = 1000;
 
 /// One element of the array: its bytes, trimmed, and where they start.
 #[derive(Debug, PartialEq)]
@@ -44,6 +45,18 @@ pub(crate) struct Elements<R> {
     opened: bool,
     closed: bool,
     done: bool,
+}
+
+/// serde's message without its position, which counts within the record rather than the file.
+fn json_error(e: &serde_json::Error) -> ReadError {
+    let message = e.to_string();
+    let position = format!(" at line {} column {}", e.line(), e.column());
+    ReadError::InvalidJson {
+        message: message
+            .strip_suffix(&position)
+            .unwrap_or(&message)
+            .to_owned(),
+    }
 }
 
 fn invalid(message: &str) -> ReadError {
@@ -355,6 +368,13 @@ impl<R: Read> JsonRecords<R> {
     }
 
     /// The line of the record being read, or last read.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the import run is the caller and is not wired in yet"
+        )
+    )]
     pub(crate) fn line(&self) -> u64 {
         match &self.source {
             Source::Array(elements) => elements.line(),
@@ -428,10 +448,7 @@ fn record_of(element: &Element) -> Result<Vec<(String, Cell)>, ReadError> {
     if let Some(found) = found {
         return Err(ReadError::NotAnObject { found });
     }
-    let entries =
-        serde_json::from_slice::<Entries>(&element.bytes).map_err(|e| ReadError::InvalidJson {
-            message: e.to_string(),
-        })?;
+    let entries = serde_json::from_slice::<Entries>(&element.bytes).map_err(|e| json_error(&e))?;
     if entries.0.len() > KEY_LIMIT {
         return Err(ReadError::TooManyKeys { limit: KEY_LIMIT });
     }
@@ -450,14 +467,183 @@ fn record_of(element: &Element) -> Result<Vec<(String, Cell)>, ReadError> {
 fn cell_of(raw: &RawValue) -> Result<Cell, ReadError> {
     let text = raw.get();
     Ok(match text.as_bytes().first() {
-        Some(b'"') => Cell::Text(serde_json::from_str::<String>(text).map_err(|e| {
-            ReadError::InvalidJson {
-                message: e.to_string(),
-            }
-        })?),
+        Some(b'"') => Cell::Text(serde_json::from_str::<String>(text).map_err(|e| json_error(&e))?),
         Some(b'n') => Cell::Null,
         Some(b't') => Cell::Bool(true),
         Some(b'f') => Cell::Bool(false),
         _ => Cell::Text(text.to_owned()),
     })
+}
+
+/// The first `limit` records with the keys of every record read as columns, in first-seen
+/// order. At least `DISCOVERY` records are read so a key that starts late still shows.
+pub(crate) fn preview(
+    path: &Path,
+    options: &JsonOptions,
+    limit: usize,
+) -> Result<Preview, ReadError> {
+    let text = decode::open(path, options.encoding)?;
+    let mut records = JsonRecords::new(text.reader, options.layout, text.start);
+    let (mut columns, mut index) = (Vec::new(), HashMap::new());
+    let (mut kept, mut read) = (Vec::new(), 0);
+    while read < DISCOVERY.max(limit + 1) {
+        let Some(record) = records.next_record() else {
+            break;
+        };
+        read += 1;
+        let mut row = Vec::new();
+        for (key, cell) in record?.entries {
+            let at = *index.entry(key).or_insert_with_key(|key| {
+                columns.push(key.clone());
+                columns.len() - 1
+            });
+            row.push((at, cell));
+        }
+        if columns.len() > KEY_LIMIT {
+            return Err(ReadError::TooManyKeys { limit: KEY_LIMIT });
+        }
+        if kept.len() < limit {
+            kept.push(row);
+        }
+    }
+    // Rows are padded to the final width, so a key first seen late reads NULL before it.
+    let rows = kept
+        .into_iter()
+        .map(|cells| {
+            let mut row = vec![EditValue::Null; columns.len()];
+            for (at, cell) in cells {
+                row[at] = match cell {
+                    Cell::Null => EditValue::Null,
+                    Cell::Text(text) => EditValue::Text(text),
+                    Cell::Bool(b) => EditValue::Text(b.to_string()),
+                };
+            }
+            row
+        })
+        .collect();
+    Ok(Preview {
+        columns,
+        rows,
+        more: read > limit,
+    })
+}
+
+/// Places a record's entries under the previewed columns, checking keys only where they
+/// matter: a missing key fails only for a mapped column.
+pub(crate) struct KeyIndex {
+    columns: HashMap<String, usize>,
+    names: Vec<String>,
+    mapped: Vec<bool>,
+    missing: MissingKey,
+    extra: ExtraKey,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the import run is the caller and is not wired in yet"
+    )
+)]
+impl KeyIndex {
+    /// An index over the previewed `columns`, of which those at `mapped` go to the table.
+    pub(crate) fn new(
+        columns: &[String],
+        mapped: &[usize],
+        missing: MissingKey,
+        extra: ExtraKey,
+    ) -> Self {
+        let mut is_mapped = vec![false; columns.len()];
+        for &i in mapped {
+            if let Some(slot) = is_mapped.get_mut(i) {
+                *slot = true;
+            }
+        }
+        Self {
+            columns: columns
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (c.clone(), i))
+                .collect(),
+            names: columns.to_vec(),
+            mapped: is_mapped,
+            missing,
+            extra,
+        }
+    }
+
+    /// One cell per column; a key not found reads NULL unless its column is mapped and
+    /// missing keys are errors.
+    pub(crate) fn row(&self, entries: Vec<(String, Cell)>) -> Result<Vec<Cell>, ReadError> {
+        let mut cells: Vec<Option<Cell>> = vec![None; self.names.len()];
+        for (key, cell) in entries {
+            match self.columns.get(&key) {
+                Some(&at) => cells[at] = Some(cell),
+                None if self.extra == ExtraKey::Error => {
+                    return Err(ReadError::UnexpectedKey { key });
+                }
+                None => {}
+            }
+        }
+        cells
+            .into_iter()
+            .zip(&self.mapped)
+            .zip(&self.names)
+            .map(|((cell, &mapped), name)| match cell {
+                Some(cell) => Ok(cell),
+                None if mapped && self.missing == MissingKey::Error => {
+                    Err(ReadError::MissingKey { key: name.clone() })
+                }
+                None => Ok(Cell::Null),
+            })
+            .collect()
+    }
+}
+
+/// Whether a JSON boolean goes into `column` as `1`/`0` rather than `true`/`false`: MySQL
+/// numeric types, whose strict mode refuses the words, and SQLite INTEGER or NUMERIC affinity.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the import run is the caller and is not wired in yet"
+    )
+)]
+pub(crate) fn numeric_bool(engine: Engine, column: &EditColumn) -> bool {
+    let ty = column.meta().type_name();
+    if engine == Engine::Mysql {
+        // The base word only: a substring test would count `enum(...)` as numeric.
+        const NUMERIC: [&str; 15] = [
+            "tinyint",
+            "smallint",
+            "mediumint",
+            "int",
+            "integer",
+            "bigint",
+            "decimal",
+            "dec",
+            "numeric",
+            "fixed",
+            "float",
+            "double",
+            "real",
+            "bool",
+            "boolean",
+        ];
+        let base = ty.split(['(', ' ']).next().unwrap_or_default();
+        return NUMERIC.iter().any(|n| base.eq_ignore_ascii_case(n));
+    }
+    if engine == Engine::Sqlite || engine == Engine::Libsql {
+        // SQLite's affinity rules in their order; a STRICT `ANY` column keeps text as text.
+        let t = ty.trim().to_ascii_uppercase();
+        if t.contains("INT") {
+            return true;
+        }
+        let text = ["CHAR", "CLOB", "TEXT", "BLOB"]
+            .iter()
+            .any(|s| t.contains(s));
+        let real = ["REAL", "FLOA", "DOUB"].iter().any(|s| t.contains(s));
+        return !(text || real || t.is_empty() || t == "ANY");
+    }
+    false
 }

@@ -1118,3 +1118,237 @@ mod json_records {
         );
     }
 }
+
+mod json_keys {
+    use std::path::Path;
+
+    use super::decode::{file_named, utf16};
+    use super::mapping::col;
+    use crate::data_import::json::{KeyIndex, numeric_bool};
+    use crate::data_import::{
+        Cell, CsvOptions, ExtraKey, FileFormat, JsonLayout, JsonOptions, MissingKey, ReadError,
+        guess_format, preview_file,
+    };
+    use crate::{EditValue, Engine};
+
+    fn json(layout: JsonLayout) -> FileFormat {
+        FileFormat::Json(JsonOptions {
+            layout,
+            ..JsonOptions::default()
+        })
+    }
+    fn t(s: &str) -> EditValue {
+        EditValue::Text(s.to_owned())
+    }
+    fn lines(records: &[String]) -> Vec<u8> {
+        records.join("\n").into_bytes()
+    }
+
+    #[test]
+    fn preview_takes_the_union_of_keys_in_first_seen_order() {
+        let (_d, path) = file_named(
+            "in.jsonl",
+            b"{\"id\":1,\"name\":\"a\"}\n{\"name\":\"b\",\"extra\":true}\n{\"id\":3}\n",
+        );
+        let p = preview_file(&path, &json(JsonLayout::Lines), 2).unwrap();
+        assert_eq!(p.columns, ["id", "name", "extra"]);
+        assert_eq!(
+            p.rows,
+            [
+                vec![t("1"), t("a"), EditValue::Null],
+                vec![EditValue::Null, t("b"), t("true")]
+            ]
+        );
+        assert!(p.more);
+        let mut late: Vec<String> = (1..=30).map(|i| format!("{{\"id\":{i}}}")).collect();
+        late[24] = "{\"id\":25,\"late\":1}".into();
+        let (_d, path) = file_named("in.jsonl", &lines(&late));
+        let p = preview_file(&path, &json(JsonLayout::Lines), 20).unwrap();
+        assert_eq!(
+            (p.columns.len(), p.rows.len(), p.rows[0].len(), p.more),
+            (2, 20, 2, true)
+        );
+        let mut past: Vec<String> = (1..=1001).map(|i| format!("{{\"id\":{i}}}")).collect();
+        past[1000] = "{\"id\":1001,\"late\":1}".into();
+        let (_d, path) = file_named("in.jsonl", &lines(&past));
+        assert_eq!(
+            preview_file(&path, &json(JsonLayout::Lines), 20)
+                .unwrap()
+                .columns,
+            ["id"]
+        );
+    }
+
+    #[test]
+    fn the_preview_refuses_too_many_keys_and_bad_records() {
+        let wide = |records: usize, keys: usize| {
+            let all: Vec<String> = (0..records)
+                .map(|r| {
+                    let k: Vec<String> = (0..keys)
+                        .map(|i| format!("\"k{}\": 1", r * keys + i))
+                        .collect();
+                    format!("{{{}}}", k.join(","))
+                })
+                .collect();
+            lines(&all)
+        };
+        let (_d, path) = file_named("in.jsonl", &wide(4, 1024));
+        assert_eq!(
+            preview_file(&path, &json(JsonLayout::Lines), 20)
+                .unwrap()
+                .columns
+                .len(),
+            4096
+        );
+        let (_d, path) = file_named("in.jsonl", &wide(5, 1000));
+        assert_eq!(
+            preview_file(&path, &json(JsonLayout::Lines), 20),
+            Err(ReadError::TooManyKeys { limit: 4096 })
+        );
+        let (_d, path) = file_named("in.jsonl", b"{\"a\":1}\n[1]\n");
+        assert_eq!(
+            preview_file(&path, &json(JsonLayout::Lines), 20),
+            Err(ReadError::NotAnObject { found: "array" })
+        );
+        assert_eq!(
+            preview_file(&path, &json(JsonLayout::Array), 20),
+            Err(ReadError::NotAnArray)
+        );
+        let (_d, path) = file_named("in.json", &utf16("[{\"id\": 1}]", true));
+        assert_eq!(
+            preview_file(&path, &json(JsonLayout::Array), 20)
+                .unwrap()
+                .columns,
+            ["id"]
+        );
+        let (_d, path) = file_named("in.jsonl", b"{\"name\": \"caf\xe9\"}\n");
+        assert_eq!(
+            preview_file(&path, &json(JsonLayout::Lines), 20),
+            Err(ReadError::InvalidUtf8 { offset: 13 })
+        );
+        let latin = FileFormat::Json(JsonOptions {
+            layout: JsonLayout::Lines,
+            encoding: super::decode::enc("windows-1252"),
+            ..JsonOptions::default()
+        });
+        assert_eq!(
+            preview_file(&path, &latin, 20).unwrap().rows,
+            [vec![t("caf\u{e9}")]]
+        );
+    }
+
+    #[test]
+    fn guess_format_reads_extensions_and_the_first_character() {
+        let csv = FileFormat::Csv(CsvOptions::default());
+        let cases: Vec<(&str, Vec<u8>, FileFormat)> = vec![
+            ("in.csv", b"[1]".to_vec(), csv.clone()),
+            ("noext", b"".to_vec(), csv.clone()),
+            ("in.jsonl", b"[{}]".to_vec(), json(JsonLayout::Lines)),
+            ("IN.NDJSON", b"".to_vec(), json(JsonLayout::Lines)),
+            (
+                "in.json",
+                b" \n [{\"a\":1}]".to_vec(),
+                json(JsonLayout::Array),
+            ),
+            ("in.json", b"{\"a\":1}\n".to_vec(), json(JsonLayout::Lines)),
+            (
+                "in.json",
+                b"\xef\xbb\xbf [".to_vec(),
+                json(JsonLayout::Array),
+            ),
+            ("in.json", utf16("\n[", true), json(JsonLayout::Array)),
+            ("in.json", b"".to_vec(), json(JsonLayout::Lines)),
+        ];
+        for (name, bytes, want) in cases {
+            let (_d, path) = file_named(name, &bytes);
+            assert_eq!(guess_format(&path), want, "{name} {bytes:?}");
+        }
+        assert_eq!(
+            guess_format(Path::new("/nonexistent/dbento/in.json")),
+            json(JsonLayout::Lines)
+        );
+    }
+
+    fn cols(n: &[&str]) -> Vec<String> {
+        n.iter().map(|c| (*c).to_owned()).collect()
+    }
+    fn kv(k: &str, v: &str) -> (String, Cell) {
+        (k.to_owned(), Cell::Text(v.to_owned()))
+    }
+    fn tx(s: &str) -> Cell {
+        Cell::Text(s.to_owned())
+    }
+
+    #[test]
+    fn key_index_checks_mapped_columns_only() {
+        let c = cols(&["id", "name", "note"]);
+        let strict = KeyIndex::new(&c, &[0, 1], MissingKey::Error, ExtraKey::Error);
+        assert_eq!(
+            strict.row(vec![kv("name", "a"), kv("id", "1")]),
+            Ok(vec![tx("1"), tx("a"), Cell::Null]),
+            "note is skipped"
+        );
+        assert_eq!(
+            strict.row(vec![kv("id", "1"), kv("name", "a"), kv("note", "n")]),
+            Ok(vec![tx("1"), tx("a"), tx("n")])
+        );
+        assert_eq!(
+            strict.row(vec![kv("id", "1")]),
+            Err(ReadError::MissingKey { key: "name".into() })
+        );
+        assert_eq!(
+            strict.row(vec![kv("id", "1"), kv("name", "a"), kv("x", "9")]),
+            Err(ReadError::UnexpectedKey { key: "x".into() })
+        );
+        let lenient = KeyIndex::new(&c, &[0, 1], MissingKey::Null, ExtraKey::Ignore);
+        assert_eq!(
+            lenient.row(vec![kv("x", "9"), kv("id", "1")]),
+            Ok(vec![tx("1"), Cell::Null, Cell::Null])
+        );
+        assert_eq!(
+            ReadError::UnexpectedKey { key: "x".into() }.to_string(),
+            "the key \"x\" is not among the previewed columns; tick \"Ignore keys not in the preview\" to skip it"
+        );
+        assert_eq!(
+            ReadError::MissingKey { key: "n".into() }.to_string(),
+            "the record has no key \"n\"; tick \"Missing keys are NULL\" to read it as NULL"
+        );
+    }
+
+    #[test]
+    fn bools_are_numbers_only_where_the_column_needs_them() {
+        for (engine, ty, want) in [
+            (Engine::Postgres, "pg_catalog.int4", false),
+            (Engine::Mysql, "tinyint(1)", true),
+            (Engine::Mysql, "int", true),
+            (Engine::Mysql, "bigint unsigned", true),
+            (Engine::Mysql, "decimal(8,2)", true),
+            (Engine::Mysql, "varchar(5)", false),
+            (Engine::Mysql, "enum('true','false')", false),
+            (Engine::Sqlite, "INTEGER", true),
+            (Engine::Sqlite, "BOOLEAN", true),
+            (Engine::Sqlite, "NUMERIC", true),
+            (Engine::Sqlite, "FLOATING POINT", true),
+            (Engine::Sqlite, "REAL", false),
+            (Engine::Sqlite, "", false),
+            (Engine::Sqlite, "ANY", false),
+        ] {
+            assert_eq!(
+                numeric_bool(engine, &col("c", ty, true)),
+                want,
+                "{engine:?} {ty}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_json_names_the_fault_without_serde_positions() {
+        let (_d, path) = file_named("in.jsonl", b"{\"a\":1}\n{\"a\": 1,}\n");
+        assert_eq!(
+            preview_file(&path, &json(JsonLayout::Lines), 20),
+            Err(ReadError::InvalidJson {
+                message: "trailing comma".into()
+            })
+        );
+    }
+}
