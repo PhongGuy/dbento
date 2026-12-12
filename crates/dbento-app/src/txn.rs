@@ -213,6 +213,8 @@ pub struct TabTxn {
     clock: Option<IdleClock>,
     warning: Option<Duration>,
     waiters: Vec<async_channel::Sender<TxnOutcome>>,
+    ending_commit: Option<bool>,
+    held: bool,
 }
 
 impl TabTxn {
@@ -224,6 +226,8 @@ impl TabTxn {
             clock: None,
             warning: None,
             waiters: Vec::new(),
+            ending_commit: None,
+            held: false,
         }
     }
 
@@ -252,6 +256,23 @@ impl TabTxn {
         !self.waiters.is_empty()
     }
 
+    /// Whether the end under way is a Commit (`true`) or a Rollback, or None when none is.
+    pub fn ending_commit(&self) -> Option<bool> {
+        self.ending_commit
+    }
+
+    /// Holds the idle clock still (`held`), as while a question about the transaction is up;
+    /// a release restarts it from `now`, so the user gets the full idle time again.
+    pub fn hold(&mut self, held: bool, now: SystemTime) {
+        if self.held && !held {
+            self.keep_open(now);
+        }
+        self.held = held;
+        if held {
+            self.warning = None;
+        }
+    }
+
     /// Time left before the idle rollback, while the warning shows.
     pub fn warning(&self) -> Option<Duration> {
         self.warning
@@ -270,9 +291,13 @@ impl TabTxn {
         }
     }
 
-    /// Starts waiting for a Commit or Rollback; the receiver gets its outcome once.
-    pub fn begin_end(&mut self) -> async_channel::Receiver<TxnOutcome> {
+    /// Starts waiting for a Commit (`commit`) or Rollback; the receiver gets its outcome once.
+    /// A waiter joining an end already under way keeps that end's way.
+    pub fn begin_end(&mut self, commit: bool) -> async_channel::Receiver<TxnOutcome> {
         let (tx, rx) = async_channel::bounded(1);
+        if self.waiters.is_empty() {
+            self.ending_commit = Some(commit);
+        }
         self.waiters.push(tx);
         rx
     }
@@ -299,7 +324,7 @@ impl TabTxn {
     /// Reads the idle clock; quiet when nothing is open or an end is already on its way.
     pub fn tick(&mut self, now: SystemTime) -> IdleStep {
         let step = match self.clock {
-            Some(clock) if self.open() && !self.ending() => clock.step(now),
+            Some(clock) if self.open() && !self.ending() && !self.held => clock.step(now),
             Some(_) | None => IdleStep::Quiet,
         };
         self.warning = match step {
@@ -310,6 +335,7 @@ impl TabTxn {
     }
 
     fn resolve(&mut self, outcome: &TxnOutcome) {
+        self.ending_commit = None;
         for tx in self.waiters.drain(..) {
             let _ = tx.try_send(outcome.clone());
         }

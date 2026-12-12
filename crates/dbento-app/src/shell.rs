@@ -4108,10 +4108,12 @@ impl Shell {
     }
 
     /// Asks Commit, Roll back or Cancel for the open transactions of `tabs`; Commit or Roll
-    /// back ends each (a tab already ending is waited on), and `then` runs only once every one
-    /// has ended. Cancel runs nothing; a tab that refuses, fails or does not end within
-    /// `TXN_END_CAP` is named in an error instead, except that a quit's Roll back then closes
-    /// anyway. Commit is offered only while every tab can commit.
+    /// back ends each (a tab already ending the same way is waited on), and `then` runs only
+    /// once every one has ended. Cancel runs nothing; a tab that refuses, fails, is already
+    /// ending the other way or does not end within `TXN_END_CAP` is named in an error instead,
+    /// except that a quit's Roll back then closes anyway unless a Commit was under way. The
+    /// idle rollback waits while the question is up. Commit is offered only while every tab
+    /// can commit.
     fn ask_txn(
         &mut self,
         tabs: Vec<Entity<QueryTab>>,
@@ -4164,6 +4166,10 @@ impl Shell {
             cx,
         );
         self.txn_asking = true;
+        for tab in &tabs {
+            let model = tab.read(cx).model().clone();
+            model.update(cx, |m, cx| m.hold_txn(true, cx));
+        }
         let tabs: Vec<WeakEntity<QueryTab>> = tabs.iter().map(Entity::downgrade).collect();
         let (action, quit) = (action.to_owned(), action == QUIT_ACTION);
         cx.spawn_in(window, async move |this, cx| {
@@ -4172,41 +4178,55 @@ impl Shell {
                 Ok(2) => Some(true),
                 Ok(_) | Err(_) => None,
             };
-            // Every tab is asked to end, so a refusal never stops the loop partway; a tab already
-            // ending is waited on instead of asked again.
-            let ends: Vec<(String, Option<async_channel::Receiver<TxnOutcome>>)> = match commit {
-                None => Vec::new(),
-                Some(commit) => this
-                    .update(cx, |shell, cx| {
-                        shell.txn_quit_rollback = quit && !commit;
-                        let live: Vec<_> = tabs.iter().filter_map(WeakEntity::upgrade).collect();
-                        open_txns(live.iter(), cx)
-                            .into_iter()
-                            .map(|tab| {
-                                let model = tab.read(cx).model().clone();
-                                let end = model.update(cx, |m, cx| {
-                                    m.pending_txn_end().or_else(|| m.end_txn(commit, cx))
-                                });
-                                (tab.read(cx).title(), end)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-            };
+            // The idle clocks held while the question was up start again. Every tab is then asked
+            // to end, so a refusal never stops the loop partway; a tab already ending the chosen
+            // way is waited on, and one ending the other way is named rather than counted.
+            let ends: Vec<(String, EndWait)> = this
+                .update(cx, |shell, cx| {
+                    let live: Vec<_> = tabs.iter().filter_map(WeakEntity::upgrade).collect();
+                    for tab in &live {
+                        let model = tab.read(cx).model().clone();
+                        model.update(cx, |m, cx| m.hold_txn(false, cx));
+                    }
+                    let Some(commit) = commit else {
+                        return Vec::new();
+                    };
+                    shell.txn_quit_rollback = quit && !commit;
+                    open_txns(live.iter(), cx)
+                        .into_iter()
+                        .map(|tab| {
+                            let model = tab.read(cx).model().clone();
+                            let end = model.update(cx, |m, cx| match m.txn().ending_commit() {
+                                Some(under_way) if under_way != commit => EndWait::Crossed,
+                                Some(_) => EndWait::from(m.pending_txn_end()),
+                                None => EndWait::from(m.end_txn(commit, cx)),
+                            });
+                            (tab.read(cx).title(), end)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             // One cap bounds the whole wait; once it fires, the rest are read without waiting.
             let mut cap = std::pin::pin!(cx.background_executor().timer(TXN_END_CAP));
-            let (mut capped, mut failed, mut slow) = (false, Vec::new(), Vec::new());
+            let (mut capped, mut failed, mut slow, mut crossed) =
+                (false, Vec::new(), Vec::new(), Vec::new());
             for (title, end) in ends {
                 let outcome = match end {
-                    None => Some(None),
-                    Some(end) if capped => end.try_recv().ok().map(Some),
-                    Some(end) => match select(std::pin::pin!(end.recv()), cap.as_mut()).await {
-                        Either::Left((got, _)) => Some(got.ok()),
-                        Either::Right(_) => {
-                            capped = true;
-                            end.try_recv().ok().map(Some)
+                    EndWait::Crossed => {
+                        crossed.push(title);
+                        continue;
+                    }
+                    EndWait::Refused => Some(None),
+                    EndWait::On(end) if capped => end.try_recv().ok().map(Some),
+                    EndWait::On(end) => {
+                        match select(std::pin::pin!(end.recv()), cap.as_mut()).await {
+                            Either::Left((got, _)) => Some(got.ok()),
+                            Either::Right(_) => {
+                                capped = true;
+                                end.try_recv().ok().map(Some)
+                            }
                         }
-                    },
+                    }
                 };
                 match outcome {
                     Some(Some(TxnOutcome::Ended)) => {}
@@ -4221,8 +4241,10 @@ impl Shell {
                 if commit.is_none() || shell.closing {
                     return;
                 }
-                let ended = failed.is_empty() && slow.is_empty();
-                if ended || (quit && commit == Some(false)) {
+                // A quit's Roll back closes past a failed or slow end, never past a Commit
+                // already under way, whose outcome the user has not seen.
+                let ended = failed.is_empty() && slow.is_empty() && crossed.is_empty();
+                if ended || (quit && commit == Some(false) && crossed.is_empty()) {
                     shell.txn_waived = !ended;
                     return then(shell, window, cx);
                 }
@@ -4231,6 +4253,12 @@ impl Shell {
                     parts.push(format!(
                         "{} could not commit or roll back.",
                         failed.join(", ")
+                    ));
+                }
+                if !crossed.is_empty() {
+                    parts.push(format!(
+                        "{} was already ending the other way.",
+                        crossed.join(", ")
                     ));
                 }
                 if !slow.is_empty() {
@@ -8958,6 +8986,20 @@ fn recent_file_status(files: &[RecentFile]) -> Vec<(RecentFile, bool)> {
 // Whether `tab`'s session holds an open transaction, healthy or failed.
 fn txn_open(tab: &Entity<QueryTab>, cx: &App) -> bool {
     tab.read(cx).model().read(cx).txn().open()
+}
+
+// What the transaction question waits on for one tab: its end, nothing when the end was
+// refused, or an end already under way the other way than the user chose.
+enum EndWait {
+    On(async_channel::Receiver<TxnOutcome>),
+    Refused,
+    Crossed,
+}
+
+impl From<Option<async_channel::Receiver<TxnOutcome>>> for EndWait {
+    fn from(end: Option<async_channel::Receiver<TxnOutcome>>) -> Self {
+        end.map_or(EndWait::Refused, EndWait::On)
+    }
 }
 
 // The tabs among `tabs` whose session holds an open transaction.

@@ -77,7 +77,7 @@ impl TabModel {
             }
             self.abort_save(cx);
         }
-        let done = self.txn.begin_end();
+        let done = self.txn.begin_end(commit);
         if let Some(r) = &self.runner {
             r.send(if commit {
                 Command::Commit
@@ -91,7 +91,15 @@ impl TabModel {
 
     /// A waiter on the Commit or Roll back already under way, or None when none is.
     pub fn pending_txn_end(&mut self) -> Option<Receiver<TxnOutcome>> {
-        self.txn.ending().then(|| self.txn.begin_end())
+        let commit = self.txn.ending_commit()?;
+        Some(self.txn.begin_end(commit))
+    }
+
+    /// Holds the idle clock still while a question about the transaction is up; a release
+    /// restarts it.
+    pub fn hold_txn(&mut self, held: bool, cx: &mut Context<Self>) {
+        self.txn.hold(held, (self.clock)());
+        cx.notify();
     }
 
     /// The user keeps the transaction open: the idle clock starts again.

@@ -305,3 +305,76 @@ fn a_commit_that_never_answers_says_so_and_does_not_quit(cx: &mut TestAppContext
     quit(cx, &p);
     question(cx, p.win);
 }
+
+// Closes every tab with the transaction question up and an end already under way on the
+// silenced session, as an idle rollback or a toolbar Commit leaves it, then answers `answer`.
+fn close_all_crossing(cx: &mut TestAppContext, under_way_commit: bool, answer: &'static str) {
+    let p = pg_txn(cx);
+    let tab = p.shell.read_with(cx, |s, _| s.tab().unwrap().clone());
+    let m = tab.read_with(cx, |t, _| t.model().clone());
+    let shell = p.shell.clone();
+    cx.update_window(p.win, |_, w, cx| {
+        shell.update(cx, |s, cx| s.close_tabs_except(None, w, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    question(cx, p.win);
+    p.silent.store(true, Ordering::SeqCst);
+    let sent = m.update(cx, |m, cx| m.end_txn(under_way_commit, cx));
+    assert!(sent.is_some(), "the earlier end is sent");
+    click_id(cx, p.win, answer);
+    wait_real(cx, "the error", |cx| present(cx, p.win, "save-error-ok"));
+    let detail = label_of(cx, p.win, "confirm-detail").unwrap();
+    assert!(
+        detail.starts_with("Closing these tabs did not go ahead"),
+        "{detail}"
+    );
+    assert!(detail.contains("the other way"), "{detail}");
+    assert_eq!(
+        p.shell.read_with(cx, |s, _| s.tabs().len()),
+        1,
+        "the tab stays"
+    );
+    assert!(m.read_with(cx, |m, _| m.txn().open()));
+}
+
+#[gpui_kit::test]
+fn a_commit_answered_while_a_rollback_is_under_way_does_not_count_as_ended(
+    cx: &mut TestAppContext,
+) {
+    close_all_crossing(cx, false, "txn-ask-commit");
+}
+
+#[gpui_kit::test]
+fn a_roll_back_answered_while_a_commit_is_under_way_is_named_as_crossed(cx: &mut TestAppContext) {
+    close_all_crossing(cx, true, "txn-ask-rollback");
+}
+
+#[gpui_kit::test]
+fn the_idle_rollback_waits_while_the_transaction_question_is_up(cx: &mut TestAppContext) {
+    let o = open_txn(cx);
+    let m = o.model(cx);
+    let start = std::time::SystemTime::now();
+    let now = Arc::new(std::sync::Mutex::new(start));
+    let read = Arc::clone(&now);
+    m.update(cx, |m, _| {
+        m.set_clock(Arc::new(move || *read.lock().unwrap()))
+    });
+    let shell = o.shell.clone();
+    cx.update_window(o.win, |_, w, cx| {
+        shell.update(cx, |s, cx| s.close_tabs_except(None, w, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    asked(cx, &o);
+    *now.lock().unwrap() = start + dbento_app::txn::IDLE_ROLLBACK * 2;
+    cx.executor().advance_clock(dbento_app::txn::TXN_TICK * 3);
+    cx.run_until_parked();
+    assert!(
+        m.read_with(cx, |m, _| m.txn().open() && !m.txn().ending()),
+        "no idle rollback while the question is up"
+    );
+    click_id(cx, o.win, "txn-ask-commit");
+    wait_real(cx, "the tabs to close", |cx| tabs(cx, &o) == 0);
+    assert_eq!(rows(&o), 2);
+}

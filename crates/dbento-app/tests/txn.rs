@@ -110,7 +110,7 @@ fn an_end_resolves_once_the_runner_reports_idle() {
     let mut t = TabTxn::new(TransactionMode::Manual);
     t.observe(open(1), at(0));
     assert!(t.open());
-    let rx = t.begin_end();
+    let rx = t.begin_end(false);
     assert!(t.ending());
     t.observe(open(1), at(1));
     assert!(rx.is_empty(), "still open: nothing resolves yet");
@@ -123,7 +123,7 @@ fn an_end_resolves_once_the_runner_reports_idle() {
 fn a_failed_end_resolves_with_its_message_and_keeps_the_transaction() {
     let mut t = TabTxn::new(TransactionMode::Auto);
     t.observe(open(2), at(0));
-    let rx = t.begin_end();
+    let rx = t.begin_end(false);
     t.end_failed("deferred constraint violated".into());
     assert!(t.open() && !t.ending());
     assert_eq!(
@@ -136,7 +136,7 @@ fn a_failed_end_resolves_with_its_message_and_keeps_the_transaction() {
 fn a_lost_session_fails_a_waiting_end() {
     let mut t = TabTxn::new(TransactionMode::Manual);
     t.observe(open(2), at(0));
-    let rx = t.begin_end();
+    let rx = t.begin_end(false);
     t.lost(2);
     assert_eq!(rx.try_recv(), Ok(TxnOutcome::Failed(lost_text(2))));
     t.observe(TxnReport::IDLE, at(1));
@@ -173,8 +173,41 @@ fn an_idle_or_ending_tab_never_ticks_toward_a_rollback() {
     let mut t = TabTxn::new(TransactionMode::Manual);
     assert_eq!(t.tick(at(3600)), IdleStep::Quiet);
     t.observe(open(1), at(0));
-    let _rx = t.begin_end();
+    let _rx = t.begin_end(false);
     assert_eq!(t.tick(at(3600)), IdleStep::Quiet);
+}
+
+#[test]
+fn an_end_under_way_says_which_way_it_ends_until_it_resolves() {
+    let mut t = TabTxn::new(TransactionMode::Manual);
+    t.observe(open(1), at(0));
+    assert_eq!(t.ending_commit(), None);
+    let _commit = t.begin_end(true);
+    assert_eq!(t.ending_commit(), Some(true));
+    let _joined = t.begin_end(false);
+    assert_eq!(
+        t.ending_commit(),
+        Some(true),
+        "a joining waiter keeps the first way"
+    );
+    t.end_failed("refused".into());
+    assert_eq!(t.ending_commit(), None);
+    let _rollback = t.begin_end(false);
+    assert_eq!(t.ending_commit(), Some(false));
+    t.observe(TxnReport::IDLE, at(1));
+    assert_eq!(t.ending_commit(), None);
+}
+
+#[test]
+fn a_held_tab_never_rolls_back_and_its_clock_restarts_on_release() {
+    let mut t = TabTxn::new(TransactionMode::Manual);
+    t.observe(open(1), at(0));
+    t.hold(true, at(60));
+    assert_eq!(t.tick(at(3600)), IdleStep::Quiet);
+    assert_eq!(t.warning(), None);
+    t.hold(false, at(3600));
+    assert_eq!(t.tick(at(3600 + 60)), IdleStep::Quiet);
+    assert_eq!(t.tick(at(3600 + 15 * 60)), IdleStep::RollBack);
 }
 
 #[test]
