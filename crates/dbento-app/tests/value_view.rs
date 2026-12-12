@@ -801,3 +801,23 @@ fn a_read_stops_one_byte_past_the_cap() {
     ));
     assert_eq!(read_bounded(&[1u8, 2, 3][..], 10).unwrap(), vec![1, 2, 3]);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_fifo_is_refused_without_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("pipe");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&at)
+        .status()
+        .unwrap();
+    assert!(made.success(), "mkfifo made the pipe");
+    // Opening a FIFO without a writer blocks, so the read runs on its own thread with a deadline.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(read_capped(&at, 10)).ok());
+    let read = rx.recv_timeout(std::time::Duration::from_secs(5));
+    assert!(
+        matches!(read, Ok(Err(ReadCapped::Io(_)))),
+        "refused, not blocked: {read:?}"
+    );
+}

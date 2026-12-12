@@ -427,6 +427,12 @@ impl ValuePanel {
         let Some(name) = suggested_name(&p.kind, &declared) else {
             return;
         };
+        // An inserted row is found again by its id, since an earlier one may go meanwhile.
+        let row_id = match (&self.draft, at.row) {
+            (Some(d), _) => d.row_id,
+            (None, GridRow::Inserted(ix)) => model.read(cx).edits().new_row_id(ix),
+            (None, GridRow::Loaded(_)) => None,
+        };
         self.file_error = None;
         let dir = model.read(cx).spec().workspace.dir().to_path_buf();
         let reply = cx.prompt_for_new_path(&dir, Some(name));
@@ -442,9 +448,8 @@ impl ValuePanel {
             };
             // The shown value may be a staged edit, which only the model's thread can read.
             let copy = model.read_with(cx, |m, _| {
-                (m.run_id() == key.run)
-                    .then(|| shown_cell(m, &at).map(whole_copy))
-                    .flatten()
+                let row = draft_row(m, at.row, row_id).filter(|_| m.run_id() == key.run)?;
+                shown_cell(m, &CursorCell { row, ..at }).map(whole_copy)
             });
             let Some(copy) = copy else {
                 let _ = this.update(cx, |this, cx| {
@@ -541,10 +546,27 @@ impl ValuePanel {
         if !staged {
             return self.file_failed(CANNOT_EDIT.to_owned(), cx);
         }
-        self.draft = None;
+        // A draft begun on another cell while the file was chosen stays.
+        if self.draft_on(&target, cx) {
+            self.draft = None;
+        }
         self.action_error = None;
         self.key = None;
         self.refresh(cx);
+    }
+
+    // Whether the draft sits on `target`'s cell: the same run, column and row, found by id on
+    // an inserted row.
+    fn draft_on(&self, target: &Target, cx: &App) -> bool {
+        let (Some(d), Some(model)) = (&self.draft, self.followed_model(cx)) else {
+            return false;
+        };
+        let m = model.read(cx);
+        d.run == target.run
+            && d.at.stmt == target.at.stmt
+            && d.at.col == target.at.col
+            && draft_row(m, d.at.row, d.row_id).is_some()
+            && draft_row(m, d.at.row, d.row_id) == draft_row(m, target.at.row, target.row_id)
     }
 
     // Shows why a Save or Replace from file did nothing.
@@ -1116,11 +1138,20 @@ impl ValuePanel {
     }
 
     fn body(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // A save refused after its cell went still says why under the empty panel.
+        let note = |id, text, cx: &mut Context<Self>| {
+            div()
+                .flex()
+                .flex_col()
+                .child(Self::note(id, text, cx))
+                .children(self.actions(cx))
+                .into_any_element()
+        };
         let p = match &self.state {
             State::Empty => {
-                return Self::note("value-panel-empty", "Select a cell to view its value", cx);
+                return note("value-panel-empty", "Select a cell to view its value", cx);
             }
-            State::Default => return Self::note("value-panel-note", "DEFAULT", cx),
+            State::Default => return note("value-panel-note", "DEFAULT", cx),
             State::Loading => return div().flex_1().into_any_element(),
             State::Ready(p) => p,
         };

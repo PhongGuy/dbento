@@ -1175,3 +1175,60 @@ fn a_read_only_connection_still_saves_but_never_replaces(cx: &mut TestAppContext
     assert!(present(cx, o.win, "value-panel-save-file"));
     assert!(!present(cx, o.win, "value-panel-replace-file"));
 }
+
+#[gpui_kit::test]
+fn save_follows_an_inserted_row_by_id_and_refuses_one_that_went(cx: &mut TestAppContext) {
+    let (o, m) = with_three_inserted(cx);
+    select(cx, &o, 1, 3);
+    let out = o.files.path().join("value.txt");
+    press(cx, &o, "value-panel-save-file");
+    assert!(
+        m.update(cx, |m, cx| m.delete_at(GridRow::Inserted(0), cx)),
+        "r0 removed while the dialog is open"
+    );
+    let target = out.clone();
+    cx.simulate_new_path_selection(move |_| Some(target));
+    wait_real(cx, "the file", |_| out.exists());
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        "r1",
+        "the row it was opened on"
+    );
+    select(cx, &o, 1, 3);
+    let gone = o.files.path().join("gone.txt");
+    press(cx, &o, "value-panel-save-file");
+    assert!(
+        m.update(cx, |m, cx| m.delete_at(GridRow::Inserted(1), cx)),
+        "the shown row removed"
+    );
+    let target = gone.clone();
+    cx.simulate_new_path_selection(move |_| Some(target));
+    wait_real(cx, "the refusal", |cx| {
+        label_of(cx, o.win, "value-panel-error").is_some()
+    });
+    assert_eq!(
+        label_of(cx, o.win, "value-panel-error").as_deref(),
+        Some("The result changed while choosing the file")
+    );
+    assert!(!gone.exists(), "nothing written");
+}
+
+#[gpui_kit::test]
+fn a_replace_keeps_a_draft_begun_on_another_cell(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 1, 2);
+    let dir = tempfile::tempdir().unwrap();
+    let small = dir.path().join("small.bin");
+    std::fs::write(&small, [9u8, 8, 7]).unwrap();
+    press(cx, &o, "value-panel-replace-file");
+    select(cx, &o, 0, 3);
+    type_draft(cx, &o, "kept");
+    cx.simulate_path_prompt_response(move |_| Some(vec![small]));
+    wait_real(cx, "the staged bytes", |cx| staged(cx, &o, 1, 2).is_some());
+    assert_eq!(
+        draft_text(cx, &o).as_deref(),
+        Some("kept"),
+        "the other cell's draft stays"
+    );
+    assert!(pinned(cx, &o).is_some(), "still unapplied");
+}

@@ -833,12 +833,42 @@ impl std::fmt::Display for ReadCapped {
     }
 }
 
-/// The file's bytes when it is at most `cap`: the size is checked first, the read stops at cap + 1.
+/// The file's bytes when it is a regular file of at most `cap`: the kind and size are checked
+/// first, the open never blocks, and the read stops at cap + 1.
 pub fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, ReadCapped> {
-    if std::fs::metadata(path).map_err(ReadCapped::Io)?.len() > cap {
+    let meta = std::fs::metadata(path).map_err(ReadCapped::Io)?;
+    if !meta.is_file() {
+        return Err(not_regular());
+    }
+    if meta.len() > cap {
         return Err(ReadCapped::TooLarge { cap });
     }
-    read_bounded(std::fs::File::open(path).map_err(ReadCapped::Io)?, cap)
+    // A FIFO or device swapped in after the check is caught on the handle itself.
+    let file = open_nonblocking(path).map_err(ReadCapped::Io)?;
+    if !file.metadata().map_err(ReadCapped::Io)?.is_file() {
+        return Err(not_regular());
+    }
+    read_bounded(file, cap)
+}
+
+fn not_regular() -> ReadCapped {
+    ReadCapped::Io(std::io::Error::other("not a regular file"))
+}
+
+// Opening a FIFO without a writer blocks; O_NONBLOCK makes it return at once instead, and has
+// no effect on reading a regular file.
+#[cfg(unix)]
+fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
 }
 
 /// At most `cap` bytes of `r`; TooLarge when it yields more.
