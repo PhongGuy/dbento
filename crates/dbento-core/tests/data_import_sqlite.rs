@@ -1,8 +1,12 @@
 //! CSV import into SQLite: mapping, one transaction across the commit prompt, batches,
 //! cancel, read-only and refusals.
-use crate::support::{Fixture, csv_file, csv_request, numbered_csv, sqlite_fixture, wide};
+use crate::support::{
+    Fixture, csv_file, csv_request, json_options, json_request, numbered_csv, sqlite_fixture, wide,
+};
 use dbento_core::RelationRef;
-use dbento_core::data_import::{ImportError, ImportProgress, MapError, ReadError};
+use dbento_core::data_import::{
+    ImportError, ImportProgress, JsonLayout, MapError, ReadError, TextEncoding,
+};
 
 const SETUP: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, n INTEGER DEFAULT 7,
   g INT GENERATED ALWAYS AS (n * 2) VIRTUAL, pic BLOB);";
@@ -255,4 +259,99 @@ async fn a_conflict_with_an_earlier_batch_names_its_record() {
         "record 600, column \"id\": UNIQUE constraint failed: t.id"
     );
     assert_eq!(fx.count("SELECT count(*) FROM t"), 0, "nothing stays");
+}
+
+/// `text` as UTF-16LE with its byte order mark.
+fn utf16le(text: &str) -> Vec<u8> {
+    [0xff, 0xfe]
+        .into_iter()
+        .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_json_array_imports_by_key_and_commits() {
+    let fx = sqlite_fixture(SETUP, "");
+    let path = csv_file(
+        fx.dir.path(),
+        "in.json",
+        r#"[{"name": "a", "id": 1, "n": 3}, {"id": 2, "n": null, "name": "b"}]"#,
+    );
+    let req = json_request(
+        path,
+        rel("t"),
+        &[(1, "id"), (0, "name"), (2, "n")],
+        &["name", "id", "n"],
+        json_options(JsonLayout::Array, false, false),
+    );
+    let applied = fx.import(req, &ImportProgress::new()).await.unwrap();
+    assert_eq!(applied.affected(), 2);
+    applied.commit().await.unwrap();
+    assert_eq!(
+        fx.text("SELECT group_concat(id || ':' || name || ':' || coalesce(n, '-'), ' ' ORDER BY id) FROM t"),
+        "1:a:3 2:b:-"
+    );
+}
+
+#[tokio::test]
+async fn a_json_lines_error_names_record_and_line_and_rolls_back() {
+    let fx = sqlite_fixture(SETUP, "");
+    let path = fx.dir.path().join("in.jsonl");
+    std::fs::write(
+        &path,
+        utf16le("{\"id\": 1, \"n\": 1}\r\n\r\n{\"id\": 2, \"n\": }\r\n"),
+    )
+    .unwrap();
+    let req = json_request(
+        path,
+        rel("t"),
+        &ID_N,
+        &["id", "n"],
+        json_options(JsonLayout::Lines, false, false),
+    );
+    let err = fx.import(req, &ImportProgress::new()).await.unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            ImportError::Read {
+                record: 2,
+                line: 3,
+                error: ReadError::InvalidJson { .. }
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(
+        err.to_string()
+            .starts_with("record 2 (line 3): invalid JSON: "),
+        "{err}"
+    );
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 0);
+}
+
+#[tokio::test]
+async fn a_bom_that_disagrees_with_the_chosen_encoding_stops_the_import() {
+    let fx = sqlite_fixture(SETUP, "");
+    let path = fx.dir.path().join("in.jsonl");
+    std::fs::write(&path, utf16le("{\"id\": 1, \"n\": 1}\n")).unwrap();
+    let mut options = json_options(JsonLayout::Lines, false, false);
+    options.encoding = TextEncoding::from_label("windows-1252").unwrap();
+    let err = fx
+        .import(
+            json_request(path, rel("t"), &ID_N, &["id", "n"], options),
+            &ImportProgress::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ImportError::File(ReadError::BomMismatch {
+                bom: "UTF-16LE",
+                ..
+            })
+        ),
+        "{err:?}"
+    );
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 0);
 }

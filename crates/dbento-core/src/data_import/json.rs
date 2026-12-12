@@ -368,13 +368,6 @@ impl<R: Read> JsonRecords<R> {
     }
 
     /// The line of the record being read, or last read.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the import run is the caller and is not wired in yet"
-        )
-    )]
     pub(crate) fn line(&self) -> u64 {
         match &self.source {
             Source::Array(elements) => elements.line(),
@@ -538,13 +531,6 @@ pub(crate) struct KeyIndex {
     extra: ExtraKey,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the import run is the caller and is not wired in yet"
-    )
-)]
 impl KeyIndex {
     /// An index over the previewed `columns`, of which those at `mapped` go to the table.
     pub(crate) fn new(
@@ -602,13 +588,6 @@ impl KeyIndex {
 
 /// Whether a JSON boolean goes into `column` as `1`/`0` rather than `true`/`false`: MySQL
 /// numeric types, whose strict mode refuses the words, and SQLite INTEGER or NUMERIC affinity.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the import run is the caller and is not wired in yet"
-    )
-)]
 pub(crate) fn numeric_bool(engine: Engine, column: &EditColumn) -> bool {
     let ty = column.meta().type_name();
     if engine == Engine::Mysql {

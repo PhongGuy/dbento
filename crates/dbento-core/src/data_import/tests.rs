@@ -1352,3 +1352,19 @@ mod json_keys {
         );
     }
 }
+
+mod json_run {
+    use crate::data_import::Cell;
+    use crate::data_import::run::mapped;
+
+    #[test]
+    fn a_bool_follows_each_target_column() {
+        let cells = vec![Cell::Text("1".into()), Cell::Bool(true), Cell::Null];
+        let s = |t: &str| Some(t.to_owned());
+        assert_eq!(
+            mapped(cells, &[1, 0, 1, 2], &[true, false, false, false]),
+            [s("1"), s("1"), s("true"), None]
+        );
+        assert_eq!(mapped(vec![Cell::Bool(false)], &[0], &[true]), [s("0")]);
+    }
+}
