@@ -252,6 +252,20 @@ impl ValuePanel {
         usize::from(self.pinned().is_some()) + self.parked.len()
     }
 
+    /// Forgets the draft parked for query tab `tab`, once that tab is gone.
+    pub fn drop_tab(&mut self, tab: EntityId) {
+        self.parked.retain(|(t, _)| *t != tab);
+    }
+
+    /// Forgets every parked draft and the live one, when all tabs close at once.
+    pub fn drop_all(&mut self, cx: &mut Context<Self>) {
+        // Nothing parks here: the followed tab is closing too.
+        self.parked.clear();
+        self.draft = None;
+        self.key = None;
+        cx.notify();
+    }
+
     // Takes the followed tab's parked draft back when its cell still holds the text it opened
     // with, on its row as it is now; any change drops it. A save in flight leaves it parked.
     fn unpark(&mut self, cx: &App) -> Unparked {
@@ -307,6 +321,8 @@ impl ValuePanel {
             }
             None => Vec::new(),
         };
+        // The tab being left keeps its changed draft for when it is followed again.
+        self.park();
         self.tab = tab;
         self.forget(cx);
         self.refresh(cx);

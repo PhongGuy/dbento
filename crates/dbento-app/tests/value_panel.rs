@@ -1363,3 +1363,93 @@ fn a_parked_draft_waits_out_a_save_and_comes_back(cx: &mut TestAppContext) {
     assert_eq!(draft_text(cx, &o).as_deref(), Some("[6]"));
     assert_eq!(staged(cx, &o, 0, 4), None);
 }
+
+fn new_tab(cx: &mut TestAppContext, o: &Opened) {
+    let shell = o.shell.clone();
+    cx.update_window(o.win, |_, w, cx| shell.update(cx, |s, cx| s.new_tab(w, cx)))
+        .unwrap();
+    cx.run_until_parked();
+}
+
+fn active_id(cx: &mut TestAppContext, o: &Opened) -> gpui_kit::EntityId {
+    o.shell.read_with(cx, |s, _| s.tab().unwrap().entity_id())
+}
+
+fn activate_id(cx: &mut TestAppContext, o: &Opened, id: gpui_kit::EntityId) {
+    let shell = o.shell.clone();
+    cx.update_window(o.win, |_, w, cx| {
+        shell.update(cx, |s, cx| {
+            let ix = s.tabs().iter().position(|t| t.entity_id() == id).unwrap();
+            s.activate(ix, w, cx)
+        })
+    })
+    .unwrap();
+    settle(cx, o);
+}
+
+#[gpui_kit::test]
+fn switching_tabs_and_back_keeps_a_changed_draft(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 4);
+    type_draft(cx, &o, "[4]");
+    let a = active_id(cx, &o);
+    assert_eq!(
+        panel(cx, &o).read_with(cx, |p, _| p.drafts_for(a)),
+        1,
+        "a live draft counts"
+    );
+    new_tab(cx, &o);
+    let b = active_id(cx, &o);
+    assert!(present(cx, o.win, "value-panel-empty"));
+    assert!(!present(cx, o.win, "value-panel-dirty"));
+    assert_eq!(
+        panel(cx, &o).read_with(cx, |p, _| (
+            p.drafts_for(a),
+            p.drafts_for(b),
+            p.drafts_total()
+        )),
+        (1, 0, 1)
+    );
+    activate_id(cx, &o, a);
+    assert_eq!(draft_text(cx, &o).as_deref(), Some("[4]"));
+    assert_eq!(pinned(cx, &o), Some(AT_J0));
+    assert!(nothing_staged(cx, &o));
+}
+
+#[gpui_kit::test]
+fn drop_tab_forgets_a_parked_draft(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 4);
+    type_draft(cx, &o, "[5]");
+    let a = active_id(cx, &o);
+    new_tab(cx, &o);
+    panel(cx, &o).update(cx, |p, _| p.drop_tab(a));
+    assert_eq!(panel(cx, &o).read_with(cx, |p, _| p.drafts_total()), 0);
+    activate_id(cx, &o, a);
+    assert_eq!(pinned(cx, &o), None);
+    assert_eq!(
+        draft_text(cx, &o).as_deref(),
+        Some("[1,2]"),
+        "a fresh draft"
+    );
+    assert!(
+        !present(cx, o.win, "value-panel-dropped"),
+        "a forgotten draft says nothing"
+    );
+}
+
+#[gpui_kit::test]
+fn drop_all_forgets_live_and_parked_drafts(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 4);
+    type_draft(cx, &o, "[5]");
+    new_tab(cx, &o);
+    let a = o.shell.read_with(cx, |s, _| s.tabs()[0].entity_id());
+    activate_id(cx, &o, a);
+    assert_eq!(pinned(cx, &o), Some(AT_J0), "restored live");
+    new_tab(cx, &o);
+    activate_id(cx, &o, a);
+    panel(cx, &o).update(cx, |p, cx| p.drop_all(cx));
+    assert_eq!(panel(cx, &o).read_with(cx, |p, _| p.drafts_total()), 0);
+    assert_eq!(pinned(cx, &o), None);
+}
