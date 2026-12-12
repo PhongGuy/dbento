@@ -12,9 +12,9 @@ use dbento_app::persist::{load_json, save_json};
 use dbento_app::results_pane::{CursorCell, ResultView, ResultsPane};
 use dbento_app::staged::GridRow;
 use dbento_app::value_panel::ValuePanel;
-use dbento_app::value_view::TOO_LARGE_TO_EDIT;
 use dbento_app::value_view::{Declared, IMAGE_LIMITS, ValueKind, ValueTab, copy_cell, prepare};
 use dbento_app::value_view::{HIDDEN_CHARACTERS, JsonCheck, TOO_DEEP_TO_FORMAT, check_json};
+use dbento_app::value_view::{REPLACE_FILE_CAP, TOO_LARGE_TO_EDIT};
 use dbento_core::{CellRef, EditValue, RelationKind};
 use gpui_kit::component::input::EditorState;
 use gpui_kit::test::TestWindowExt as _;
@@ -1109,4 +1109,69 @@ fn a_refused_format_leaves_a_valid_draft_appliable(cx: &mut TestAppContext) {
     press(cx, &o, "value-panel-format");
     press(cx, &o, "value-panel-apply");
     assert_eq!(staged(cx, &o, 0, 4), text(&deep));
+}
+
+#[gpui_kit::test]
+fn save_writes_the_whole_value_even_when_capped(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    o.run(cx, "SELECT zeroblob(5242880) AS b");
+    o.idle(cx);
+    o.shell.update(cx, |s, cx| s.toggle_value_panel(cx));
+    select(cx, &o, 0, 0);
+    assert_eq!(
+        label_of(cx, o.win, "value-panel-count").as_deref(),
+        Some("First 4.0 MiB of 5.0 MiB")
+    );
+    let out = o.files.path().join("value.bin");
+    let (target, ws) = (out.clone(), o.fx.dir.path().to_path_buf());
+    press(cx, &o, "value-panel-save-file");
+    cx.simulate_new_path_selection(move |dir| {
+        assert_eq!(dir, ws.as_path(), "the dialog opens in the workspace");
+        Some(target)
+    });
+    wait_real(cx, "the file", |_| {
+        std::fs::metadata(&out).is_ok_and(|m| m.len() == 5_242_880)
+    });
+    assert!(std::fs::read(&out).unwrap().iter().all(|b| *b == 0));
+}
+
+#[gpui_kit::test]
+fn replace_from_file_refuses_a_file_over_the_cap_and_stages_a_small_one(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 3);
+    assert!(
+        !present(cx, o.win, "value-panel-replace-file"),
+        "a text column"
+    );
+    select(cx, &o, 1, 2);
+    let dir = tempfile::tempdir().unwrap();
+    let big = dir.path().join("big.bin");
+    std::fs::File::create(&big)
+        .unwrap()
+        .set_len(REPLACE_FILE_CAP + 1)
+        .unwrap();
+    press(cx, &o, "value-panel-replace-file");
+    cx.simulate_path_prompt_response(move |_| Some(vec![big]));
+    wait_real(cx, "the refusal", |cx| {
+        label_of(cx, o.win, "value-panel-error").is_some()
+    });
+    assert_eq!(
+        label_of(cx, o.win, "value-panel-error").as_deref(),
+        Some("The file is larger than 32.0 MiB")
+    );
+    assert!(nothing_staged(cx, &o));
+    let small = dir.path().join("small.bin");
+    std::fs::write(&small, [9u8, 8, 7]).unwrap();
+    press(cx, &o, "value-panel-replace-file");
+    cx.simulate_path_prompt_response(move |_| Some(vec![small]));
+    wait_real(cx, "the staged bytes", |cx| staged(cx, &o, 1, 2).is_some());
+    assert_eq!(staged(cx, &o, 1, 2), Some(EditValue::Bytes(vec![9, 8, 7])));
+}
+
+#[gpui_kit::test]
+fn a_read_only_connection_still_saves_but_never_replaces(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "read_only = true");
+    select(cx, &o, 1, 2);
+    assert!(present(cx, o.win, "value-panel-save-file"));
+    assert!(!present(cx, o.win, "value-panel-replace-file"));
 }

@@ -3,11 +3,11 @@ use dbento_app::object_view::{MAX_HEX_ROWS, hex_line};
 use dbento_app::record::pretty_json;
 use dbento_app::value_view::{
     BINARY_NOT_TEXT, CellCopy, Copied, Declared, DraftCheck, EDIT_TEXT_CAP, IMAGE_LIMITS,
-    ImageFormat, JsonCheck, NULL_NOT_TEXT, Prepared, PreviewError, PreviewLimits,
-    TOO_DEEP_TO_FORMAT, TOO_LARGE_TO_EDIT, VIEW_INPUT_CAP, ValueKind, ValueTab, ViewCap,
-    check_draft, check_json, copy_cell, count_label, decode_preview, default_tab, detect,
-    edit_offer, format_draft, has_hidden, hex_row, hex_row_count, image_caption, prepare,
-    sniff_image, tabs_for,
+    ImageFormat, JsonCheck, NULL_NOT_TEXT, Prepared, PreviewError, PreviewLimits, REPLACE_FILE_CAP,
+    ReadCapped, TOO_DEEP_TO_FORMAT, TOO_LARGE_TO_EDIT, VIEW_INPUT_CAP, ValueKind, ValueTab,
+    ViewCap, check_draft, check_json, copy_cell, count_label, decode_preview, default_tab, detect,
+    edit_offer, file_bytes, format_draft, has_hidden, hex_row, hex_row_count, image_caption,
+    prepare, read_bounded, read_capped, sniff_image, suggested_name, tabs_for, whole_copy,
 };
 use dbento_core::CellRef;
 
@@ -711,4 +711,93 @@ fn format_re_indents_and_names_an_invalid_position() {
             "Invalid JSON at line {line}, column {column}: {message}"
         ))
     );
+}
+
+#[test]
+fn suggested_names_are_fixed() {
+    assert_eq!(
+        suggested_name(&ValueKind::Json, &named("text")),
+        Some("value.json")
+    );
+    assert_eq!(
+        suggested_name(&ValueKind::Text, &pg("jsonb", 3802)),
+        Some("value.json")
+    );
+    assert_eq!(
+        suggested_name(&ValueKind::Text, &named("text")),
+        Some("value.txt")
+    );
+    assert_eq!(
+        suggested_name(&ValueKind::Binary, &named("blob")),
+        Some("value.bin")
+    );
+    for (format, name) in [
+        (ImageFormat::Png, "value.png"),
+        (ImageFormat::Jpeg, "value.jpg"),
+        (ImageFormat::Gif, "value.gif"),
+        (ImageFormat::Webp, "value.webp"),
+    ] {
+        assert_eq!(
+            suggested_name(&ValueKind::Image(format), &named("blob")),
+            Some(name)
+        );
+    }
+    assert_eq!(suggested_name(&ValueKind::Null, &named("text")), None);
+    assert_eq!(suggested_name(&ValueKind::Unsupported, &named("x")), None);
+}
+
+#[test]
+fn file_bytes_decode_bytea_and_keep_text_as_utf8() {
+    assert_eq!(
+        file_bytes(whole_copy(CellRef::Text("\\x00ff")), &pg("bytea", 17)),
+        Some(vec![0, 0xff])
+    );
+    assert_eq!(
+        file_bytes(whole_copy(CellRef::Text("h\u{e9}")), &named("text")),
+        Some("h\u{e9}".as_bytes().to_vec())
+    );
+    assert_eq!(
+        file_bytes(whole_copy(CellRef::Bytes(&[1u8, 2])), &named("blob")),
+        Some(vec![1, 2])
+    );
+    assert_eq!(file_bytes(whole_copy(CellRef::Null), &named("blob")), None);
+    let big = "x".repeat(VIEW_INPUT_CAP + 10);
+    assert_eq!(
+        file_bytes(whole_copy(CellRef::Text(&big)), &named("text")).map(|b| b.len()),
+        Some(VIEW_INPUT_CAP + 10),
+        "never the capped prefix"
+    );
+}
+
+#[test]
+fn a_file_over_the_cap_is_refused_before_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("f");
+    std::fs::write(&at, [7u8; 10]).unwrap();
+    assert_eq!(read_capped(&at, 10).unwrap(), vec![7; 10]);
+    assert!(matches!(
+        read_capped(&at, 9),
+        Err(ReadCapped::TooLarge { cap: 9 })
+    ));
+    assert!(matches!(
+        read_capped(&dir.path().join("missing"), 9),
+        Err(ReadCapped::Io(_))
+    ));
+    assert_eq!(
+        ReadCapped::TooLarge {
+            cap: REPLACE_FILE_CAP
+        }
+        .to_string(),
+        "The file is larger than 32.0 MiB"
+    );
+}
+
+#[test]
+fn a_read_stops_one_byte_past_the_cap() {
+    // A file that grew after its size was checked yields more than the cap.
+    assert!(matches!(
+        read_bounded(std::io::repeat(1), 10),
+        Err(ReadCapped::TooLarge { cap: 10 })
+    ));
+    assert_eq!(read_bounded(&[1u8, 2, 3][..], 10).unwrap(), vec![1, 2, 3]);
 }

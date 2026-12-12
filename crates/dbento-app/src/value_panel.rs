@@ -10,20 +10,22 @@ use gpui_kit::component::input::{Editor, EditorState, InputEvent};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, ImageSource,
-    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Render, RenderImage, Role,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task,
-    TestSupportExt as _, Window, div, img, px, uniform_list,
+    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, PathPromptOptions, Render,
+    RenderImage, Role, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
+    Subscription, Task, TestSupportExt as _, Window, div, img, px, uniform_list,
 };
 
+use crate::objects::size_words;
 use crate::query_tab::QueryTab;
 use crate::results_pane::CursorCell;
 use crate::shell::panel_box;
 use crate::staged::{GridRow, cell_of};
 use crate::tab_model::{SaveState, TabModel};
 use crate::value_view::{
-    Declared, DraftCheck, HIDDEN_CHARACTERS, IMAGE_LIMITS, Prepared, PreviewError, RgbaPreview,
-    ValueKind, ValueTab, check_draft, copy_cell, count_label, default_tab, edit_offer,
-    format_draft, has_hidden, hex_row, hex_row_count, image_caption, prepare, tabs_for,
+    Declared, DraftCheck, HIDDEN_CHARACTERS, IMAGE_LIMITS, Prepared, PreviewError,
+    REPLACE_FILE_CAP, ReadCapped, RgbaPreview, ValueKind, ValueTab, check_draft, copy_cell,
+    count_label, default_tab, edit_offer, file_bytes, format_draft, has_hidden, hex_row,
+    hex_row_count, image_caption, prepare, read_capped, suggested_name, tabs_for, whole_copy,
 };
 use crate::{theme, ui};
 
@@ -68,6 +70,17 @@ pub fn model_block(m: &TabModel, at: &CursorCell) -> Option<&'static str> {
 
 /// Why Apply found its cell gone: the row was deleted, the result replaced or editing stopped.
 const CANNOT_EDIT: &str = "This cell can no longer be edited";
+/// Why Save found a different value under its cell once the dialog closed.
+const RESULT_CHANGED: &str = "The result changed while choosing the file";
+
+// A cell the panel may stage on: its position, the run it belongs to and, on an inserted row,
+// the row's id, so a late file read finds the row again or stages nothing.
+#[derive(Debug, Clone, Copy)]
+struct Target {
+    at: CursorCell,
+    run: u64,
+    row_id: Option<u64>,
+}
 
 // A cell's identity, cheap to compare on every notify: the run, the staged edits' stamp, the
 // position and the shown slice's address and length, so a re-staged or reloaded value reads as
@@ -145,6 +158,8 @@ pub struct ValuePanel {
     action_error: Option<String>,
     // Why Format left the draft as it was; it does not stop Apply.
     format_error: Option<String>,
+    // Why the last Save or Replace from file failed; it does not stop Apply either.
+    file_error: Option<String>,
     _prepare: Option<Task<()>>,
     _follows: Vec<Subscription>,
 }
@@ -170,6 +185,7 @@ impl ValuePanel {
             drafted: None,
             action_error: None,
             format_error: None,
+            file_error: None,
             _prepare: None,
             _follows: Vec::new(),
         }
@@ -350,8 +366,7 @@ impl ValuePanel {
         true
     }
 
-    // The cell Set NULL would stage, when the value offers it and the model lets it be set:
-    // the draft's own row while there is a draft, else the shown cell of the current run.
+    // The cell Set NULL would stage, when the value offers it and the column takes NULL.
     fn null_target(&self, cx: &App) -> Option<CursorCell> {
         let State::Ready(p) = &self.state else {
             return None;
@@ -359,16 +374,183 @@ impl ValuePanel {
         if !edit_offer(&p.kind, p.cap, self.declared.as_ref()?).set_null {
             return None;
         }
+        let at = self.stage_target(cx)?.at;
+        let model = self.followed_model(cx)?;
+        model.read(cx).nullable(at.col).then_some(at)
+    }
+
+    // The cell Replace from file would stage, when the value offers it.
+    fn replace_target(&self, cx: &App) -> Option<Target> {
+        let State::Ready(p) = &self.state else {
+            return None;
+        };
+        if !edit_offer(&p.kind, p.cap, self.declared.as_ref()?).replace {
+            return None;
+        }
+        self.stage_target(cx)
+    }
+
+    // Where a stage from the panel lands, when the model lets it be set: the draft's own row
+    // while there is a draft, else the shown cell of the current run.
+    fn stage_target(&self, cx: &App) -> Option<Target> {
         let model = self.followed_model(cx)?;
         let m = model.read(cx);
-        let (at, run) = match &self.draft {
+        let (at, run, row_id) = match &self.draft {
             Some(d) => {
                 let row = draft_row(m, d.at.row, d.row_id)?;
-                (CursorCell { row, ..d.at }, d.run)
+                (CursorCell { row, ..d.at }, d.run, d.row_id)
             }
-            None => (self.showing?, self.key?.run),
+            None => {
+                let at = self.showing?;
+                let row_id = match at.row {
+                    GridRow::Inserted(ix) => Some(m.edits().new_row_id(ix)?),
+                    GridRow::Loaded(_) => None,
+                };
+                (at, self.key?.run, row_id)
+            }
         };
-        (m.run_id() == run && model_block(m, &at).is_none() && m.nullable(at.col)).then_some(at)
+        (m.run_id() == run && model_block(m, &at).is_none()).then_some(Target { at, run, row_id })
+    }
+
+    /// Asks where to save the shown value and writes it whole there, never opening the file;
+    /// the value is read from the model once the dialog closes, on an unchanged run.
+    pub fn save_to_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (State::Ready(p), Some(at), Some(declared), Some(key), Some(model)) = (
+            &self.state,
+            self.showing,
+            self.declared.clone(),
+            self.key,
+            self.followed_model(cx),
+        ) else {
+            return;
+        };
+        let Some(name) = suggested_name(&p.kind, &declared) else {
+            return;
+        };
+        self.file_error = None;
+        let dir = model.read(cx).spec().workspace.dir().to_path_buf();
+        let reply = cx.prompt_for_new_path(&dir, Some(name));
+        cx.spawn_in(window, async move |this, cx| {
+            let path = match reply.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Err(e)) => {
+                    let why = format!("Could not save the file: {e}");
+                    let _ = this.update(cx, |this, cx| this.file_failed(why, cx));
+                    return;
+                }
+            };
+            // The shown value may be a staged edit, which only the model's thread can read.
+            let copy = model.read_with(cx, |m, _| {
+                (m.run_id() == key.run)
+                    .then(|| shown_cell(m, &at).map(whole_copy))
+                    .flatten()
+            });
+            let Some(copy) = copy else {
+                let _ = this.update(cx, |this, cx| {
+                    this.file_failed(RESULT_CHANGED.to_owned(), cx)
+                });
+                return;
+            };
+            let to = path.clone();
+            let written = cx
+                .background_spawn(async move {
+                    let bytes = file_bytes(copy, &declared).ok_or(RESULT_CHANGED.to_owned())?;
+                    std::fs::write(&to, &bytes)
+                        .map(|()| bytes.len())
+                        .map_err(|e| format!("Could not save the file: {e}"))
+                })
+                .await;
+            let file = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |f| f.to_string_lossy().into_owned(),
+            );
+            let _ = this.update_in(cx, |this, window, cx| match written {
+                Ok(len) => {
+                    let len = u64::try_from(len).unwrap_or(u64::MAX);
+                    let notice = ui::Notice {
+                        text: format!("Saved {} to {file}", size_words(len)),
+                        kind: ui::NoticeKind::Success,
+                    };
+                    ui::notice(window, cx, notice);
+                }
+                Err(why) => this.file_failed(why, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Asks for a file and stages its bytes on the shown binary cell, refusing a file over
+    /// REPLACE_FILE_CAP; the cell is re-checked once the file is read, and a change stages nothing.
+    pub fn replace_from_file(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.replace_target(cx) else {
+            return;
+        };
+        self.file_error = None;
+        let reply = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Replace value".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let path = match reply.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                Ok(Ok(None)) | Err(_) => None,
+                Ok(Err(e)) => {
+                    let why = ReadCapped::Io(std::io::Error::other(e.to_string())).to_string();
+                    let _ = this.update(cx, |this, cx| this.file_failed(why, cx));
+                    None
+                }
+            };
+            let Some(path) = path else {
+                return;
+            };
+            let read = cx
+                .background_spawn(async move { read_capped(&path, REPLACE_FILE_CAP) })
+                .await;
+            let _ = this.update(cx, |this, cx| this.finish_replace(target, read, cx));
+        })
+        .detach();
+    }
+
+    // Stages the read bytes on the target cell when its run and row are still there and the
+    // model still lets it be set; anything else says why on the error line.
+    fn finish_replace(
+        &mut self,
+        target: Target,
+        read: Result<Vec<u8>, ReadCapped>,
+        cx: &mut Context<Self>,
+    ) {
+        let bytes = match read {
+            Ok(bytes) => bytes,
+            Err(e) => return self.file_failed(e.to_string(), cx),
+        };
+        let Target { at, run, row_id } = target;
+        let staged = self.followed_model(cx).is_some_and(|model| {
+            model.update(cx, |m, cx| {
+                let Some(row) = draft_row(m, at.row, row_id) else {
+                    return false;
+                };
+                let at = CursorCell { row, ..at };
+                m.run_id() == run
+                    && model_block(m, &at).is_none()
+                    && m.set_value(row, at.col, EditValue::Bytes(bytes), cx)
+            })
+        });
+        if !staged {
+            return self.file_failed(CANNOT_EDIT.to_owned(), cx);
+        }
+        self.draft = None;
+        self.action_error = None;
+        self.key = None;
+        self.refresh(cx);
+    }
+
+    // Shows why a Save or Replace from file did nothing.
+    fn file_failed(&mut self, why: String, cx: &mut Context<Self>) {
+        self.file_error = Some(why);
+        cx.notify();
     }
 
     // The followed query tab's model.
@@ -433,6 +615,7 @@ impl ValuePanel {
         self.drafted = None;
         self.action_error = None;
         self.format_error = None;
+        self.file_error = None;
         self._prepare = None;
         if let Some(image) = self.image.take() {
             cx.defer(move |cx| cx.drop_image(image, None));
@@ -630,6 +813,7 @@ impl ValuePanel {
         d.hidden = has_hidden(&value);
         self.action_error = None;
         self.format_error = None;
+        self.file_error = None;
         cx.notify();
     }
 
@@ -680,6 +864,28 @@ impl ValuePanel {
                     })),
             )
         });
+        let replace = self.replace_target(cx).map(|_| {
+            ui::secondary(
+                ui::accessibility_id(
+                    Button::new("value-panel-replace-file"),
+                    "value-panel-replace-file",
+                )
+                .xsmall()
+                .label("Replace from file")
+                .on_click(cx.listener(|this, _, _, cx| this.replace_from_file(cx))),
+            )
+        });
+        let save = self.saveable().then(|| {
+            ui::secondary(
+                ui::accessibility_id(
+                    Button::new("value-panel-save-file"),
+                    "value-panel-save-file",
+                )
+                .xsmall()
+                .label("Save to file")
+                .on_click(cx.listener(|this, _, window, cx| this.save_to_file(window, cx))),
+            )
+        });
         let blocked = self.draft_block(cx).is_some()
             || self.action_error.is_some()
             || d.is_some_and(|d| matches!(d.check, DraftCheck::Blocks(_)));
@@ -701,7 +907,7 @@ impl ValuePanel {
                 ),
             ]
         });
-        let buttons = [format, set_null]
+        let buttons = [format, set_null, replace, save]
             .into_iter()
             .flatten()
             .chain(apply.into_iter().flatten())
@@ -728,13 +934,22 @@ impl ValuePanel {
         )
     }
 
-    // The action row's error: a refused Apply or Set NULL, a refused Format, else what the
-    // draft check blocks on.
+    // Whether the shown value has a file form to save.
+    fn saveable(&self) -> bool {
+        match (&self.state, &self.declared) {
+            (State::Ready(p), Some(declared)) => suggested_name(&p.kind, declared).is_some(),
+            (State::Ready(_), None) | (State::Empty | State::Default | State::Loading, _) => false,
+        }
+    }
+
+    // The action row's error: a refused Apply or Set NULL, a refused Format, a failed Save or
+    // Replace from file, else what the draft check blocks on.
     fn action_message(&self) -> Option<String> {
         let d = self.draft.as_ref();
         self.action_error
             .clone()
             .or_else(|| self.format_error.clone())
+            .or_else(|| self.file_error.clone())
             .or_else(|| match d.map(|d| (&d.check, d.dirty)) {
                 Some((DraftCheck::Blocks(why), true)) => Some(why.clone()),
                 Some((DraftCheck::Blocks(_) | DraftCheck::Warns(_) | DraftCheck::Fine, _))

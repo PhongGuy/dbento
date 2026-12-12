@@ -2,6 +2,8 @@
 //! it a view shows. No gpui here, so every rule is testable on its own.
 
 use std::borrow::Cow;
+use std::io::Read;
+use std::path::Path;
 
 use dbento_core::{CellRef, ColumnInfo};
 
@@ -766,4 +768,88 @@ pub fn format_draft(text: &str) -> Result<String, String> {
         ));
     }
     pretty_json(text).ok_or_else(|| TOO_DEEP_TO_FORMAT.to_owned())
+}
+
+/// Largest file Replace from file reads.
+pub const REPLACE_FILE_CAP: u64 = 32 << 20;
+
+/// "value.json", "value.txt", "value.bin" or the image's extension; None for Null and Unsupported.
+pub fn suggested_name(kind: &ValueKind, declared: &Declared) -> Option<&'static str> {
+    // A capped JSON value is shown as Text, so the declared type names it too.
+    match kind {
+        ValueKind::Json => Some("value.json"),
+        ValueKind::Text if declared.is_json() => Some("value.json"),
+        ValueKind::Text => Some("value.txt"),
+        ValueKind::Binary => Some("value.bin"),
+        ValueKind::Image(ImageFormat::Png) => Some("value.png"),
+        ValueKind::Image(ImageFormat::Jpeg) => Some("value.jpg"),
+        ValueKind::Image(ImageFormat::Gif) => Some("value.gif"),
+        ValueKind::Image(ImageFormat::Webp) => Some("value.webp"),
+        ValueKind::Null | ValueKind::Unsupported => None,
+    }
+}
+
+/// The whole cell, uncapped, for saving.
+pub fn whole_copy(cell: CellRef<'_>) -> CellCopy {
+    match cell {
+        CellRef::Null => CellCopy::Null,
+        CellRef::Text(text) => CellCopy::Text(text.to_owned()),
+        CellRef::Bytes(bytes) => CellCopy::Bytes(bytes.to_vec()),
+        _ => CellCopy::Unsupported,
+    }
+}
+
+/// The bytes a file of the value holds: decoded bytea, the raw bytes, or the text's UTF-8.
+pub fn file_bytes(copy: CellCopy, declared: &Declared) -> Option<Vec<u8>> {
+    // Bytea text that does not decode is shown as text, so it is saved as that text.
+    match copy {
+        CellCopy::Text(text) if declared.is_bytea() => {
+            Some(parse_hex(&text).unwrap_or_else(|| text.into_bytes()))
+        }
+        CellCopy::Text(text) => Some(text.into_bytes()),
+        CellCopy::Bytes(bytes) => Some(bytes),
+        CellCopy::Null | CellCopy::Unsupported => None,
+    }
+}
+
+/// Why Replace from file read nothing.
+#[derive(Debug)]
+pub enum ReadCapped {
+    /// The file holds more than the cap.
+    TooLarge {
+        /// The cap it went over, in bytes.
+        cap: u64,
+    },
+    /// The file could not be opened or read.
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for ReadCapped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge { cap } => write!(f, "The file is larger than {}", size_words(*cap)),
+            Self::Io(e) => write!(f, "Could not read the file: {e}"),
+        }
+    }
+}
+
+/// The file's bytes when it is at most `cap`: the size is checked first, the read stops at cap + 1.
+pub fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, ReadCapped> {
+    if std::fs::metadata(path).map_err(ReadCapped::Io)?.len() > cap {
+        return Err(ReadCapped::TooLarge { cap });
+    }
+    read_bounded(std::fs::File::open(path).map_err(ReadCapped::Io)?, cap)
+}
+
+/// At most `cap` bytes of `r`; TooLarge when it yields more.
+pub fn read_bounded(r: impl Read, cap: u64) -> Result<Vec<u8>, ReadCapped> {
+    // One byte past the cap is enough to tell a file that grew since its size was checked.
+    let mut out = Vec::new();
+    r.take(cap.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(ReadCapped::Io)?;
+    if u64::try_from(out.len()).unwrap_or(u64::MAX) > cap {
+        return Err(ReadCapped::TooLarge { cap });
+    }
+    Ok(out)
 }
