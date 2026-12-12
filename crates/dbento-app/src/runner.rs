@@ -4,9 +4,9 @@
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use async_channel::{Receiver, Sender, TryRecvError};
 use dbento_core::export::{
@@ -21,9 +21,9 @@ use dbento_core::{
     ExecuteError, ExplainMode, ExplainOutput, ExplainRequest, ForeignKey, HintAudience,
     KeyBrowseError, KeyRead, KeyValuePage, Limits, ObjectKey, ObjectRead, OnTruncate, Outcome,
     ParamValues, ReadOnlyEnforcement, RelationRef, Released, ResultBatch, ResultStream, Secret,
-    SecretError, SecretStore, Session, SessionOptions, SshSecrets, TruncatedBy, Unguarded,
-    ValueCursor, Workspace, WriteQuestion, Writes, connect, proxy_secret_for, release_secret,
-    resolve_key_passphrase, secret_hint_for, write_question,
+    SecretError, SecretStore, Session, SessionOptions, SshSecrets, TruncatedBy, TxnError, TxnState,
+    Unguarded, ValueCursor, Workspace, WriteQuestion, Writes, connect, proxy_secret_for,
+    release_secret, resolve_key_passphrase, secret_hint_for, write_question,
 };
 use futures_util::FutureExt as _;
 use futures_util::future::{Either, select};
@@ -35,6 +35,7 @@ use crate::object_view::{PREVIEW_BYTES, Preview};
 use crate::objects::{ObjectItem, object_error_text};
 use crate::parks::{self, Parked};
 use crate::ssh::{self, not_trusted, ssh_hint, unknown_key};
+use crate::txn::{COMMIT_UNKNOWN, NOTHING_OPEN, TxnTrack};
 
 /// The answer to `Command::SourceColumns`: per column, the relation's column it reads.
 pub type SourceColumns = Result<Vec<Option<String>>, String>;
@@ -83,7 +84,14 @@ pub enum Command {
         confirm_writes: bool,
         /// Values for the script's placeholders, sent as bind parameters.
         params: ParamValues,
+        /// The tab is in Manual mode: an idle session opens Dbento's transaction first.
+        manual: bool,
     },
+    /// Commit the session's open transaction; answered by `Transaction`, after a
+    /// `TransactionFailed` when it did not commit.
+    Commit,
+    /// Roll the session's open transaction back; answered as `Commit` is.
+    Rollback,
     /// Explain one checked statement; an ANALYZE that could write asks first on a writable
     /// session. Ends with `Planned` and `RunDone`, or a skipped `StatementDone` on Skip or Stop.
     Explain {
@@ -282,6 +290,25 @@ pub enum Event {
     SettleFailed {
         message: String,
     },
+    /// The session's transaction changed: sent after a statement or a run only when it
+    /// differs from the last one sent, and always after a Commit or Rollback.
+    Transaction {
+        state: TxnState,
+        /// Statements executed while the block was open, a typed BEGIN included.
+        statements: u64,
+        /// When the block opened; None when idle.
+        since: Option<SystemTime>,
+    },
+    /// The session died with a transaction open; its `statements` were rolled back.
+    TransactionLost {
+        statements: u64,
+    },
+    /// A Commit, Rollback or Dbento's own BEGIN failed. `unknown` marks a COMMIT whose
+    /// connection broke before its answer, which also closes the session.
+    TransactionFailed {
+        message: String,
+        unknown: bool,
+    },
     /// Rows export `export_id` has written so far; dropped when the view lags.
     ExportProgress {
         export_id: u64,
@@ -473,13 +500,16 @@ async fn run(
     let mut session = slot.lock().await;
     // Set when the runner drops a session whose USE/SET changes a reopen would lose.
     let mut lost_settings = false;
+    // The last transaction state reported to the tab. Locked only between awaits; a Mutex
+    // rather than a RefCell so the task's future stays Send.
+    let txn = Mutex::new(TxnTrack::default());
     // The generation of the open session, as `Connected` reported it.
     let mut session_gen = 0;
-    let mut next = idle(&inbox, &mut session, &mut lost_settings, &events).await;
+    let mut next = idle(&inbox, &mut session, &mut lost_settings, &txn, &events).await;
     while let Some(command) = next.take() {
         if matches!(command, Command::Connect) {
             ensure_open(&spec, &mut session, &mut session_gen, &events).await;
-            next = idle(&inbox, &mut session, &mut lost_settings, &events).await;
+            next = idle(&inbox, &mut session, &mut lost_settings, &txn, &events).await;
             continue;
         }
         if let Command::Export {
@@ -503,14 +533,14 @@ async fn run(
                     job.expect_columns(expect_columns)
                 };
                 let cx = (&inbox, &events);
-                whole_export(&mut session, &mut lost_settings, export_id, job, cx).await
+                whole_export(&mut session, &mut lost_settings, &txn, export_id, job, cx).await
             } else {
                 let result = Err(ExportFailed::SessionReopened);
                 let _ = events.send(Event::ExportDone { export_id, result }).await;
                 After::Idle
             };
             next = match after {
-                After::Idle => idle(&inbox, &mut session, &mut lost_settings, &events).await,
+                After::Idle => idle(&inbox, &mut session, &mut lost_settings, &txn, &events).await,
                 After::Next(command) => Some(command),
                 After::Hangup => None,
             };
@@ -548,7 +578,7 @@ async fn run(
                     foreign_keys,
                 })
                 .await;
-            next = idle(&inbox, &mut session, &mut lost_settings, &events).await;
+            next = idle(&inbox, &mut session, &mut lost_settings, &txn, &events).await;
             continue;
         }
         if let Command::SourceColumns {
@@ -566,7 +596,7 @@ async fn run(
                 None => Err("not connected".to_owned()),
             };
             let _ = reply.try_send(result);
-            next = idle(&inbox, &mut session, &mut lost_settings, &events).await;
+            next = idle(&inbox, &mut session, &mut lost_settings, &txn, &events).await;
             continue;
         }
         if let Command::ReadKey { read, reply } = command {
@@ -576,7 +606,7 @@ async fn run(
                 None => Err("not connected".to_owned()),
             };
             let _ = reply.try_send(result);
-            next = idle(&inbox, &mut session, &mut lost_settings, &events).await;
+            next = idle(&inbox, &mut session, &mut lost_settings, &txn, &events).await;
             continue;
         }
         if let Command::ReadObject { key, reply } = command {
@@ -586,7 +616,7 @@ async fn run(
                 None => Err("not connected".to_owned()),
             };
             let _ = reply.try_send(result);
-            next = idle(&inbox, &mut session, &mut lost_settings, &events).await;
+            next = idle(&inbox, &mut session, &mut lost_settings, &txn, &events).await;
             continue;
         }
         if let Command::Messages { call, reply } = command {
@@ -596,7 +626,22 @@ async fn run(
                 None => Err(MessageError::SessionClosed),
             };
             let _ = reply.try_send(result);
-            next = idle(&inbox, &mut session, &mut lost_settings, &events).await;
+            next = idle(&inbox, &mut session, &mut lost_settings, &txn, &events).await;
+            continue;
+        }
+        // Ending a transaction never connects: without a session there is nothing to end.
+        if let Command::Commit | Command::Rollback = command {
+            let commit = matches!(command, Command::Commit);
+            end_transaction(
+                &spec,
+                &mut session,
+                &mut lost_settings,
+                &txn,
+                commit,
+                &events,
+            )
+            .await;
+            next = idle(&inbox, &mut session, &mut lost_settings, &txn, &events).await;
             continue;
         }
         let (run_id, work) = match command {
@@ -606,7 +651,11 @@ async fn run(
                 limits,
                 confirm_writes,
                 params,
-            } => (run_id, Work::Script(sql, limits, confirm_writes, params)),
+                manual,
+            } => (
+                run_id,
+                Work::Script(sql, limits, confirm_writes, params, manual),
+            ),
             Command::Explain {
                 run_id,
                 request,
@@ -625,22 +674,64 @@ async fn run(
             | Command::ReadKey { .. }
             | Command::Messages { .. }
             | Command::ReadObject { .. }
+            | Command::Commit
+            | Command::Rollback
             | Command::Export { .. }
             | Command::CancelExport { .. } => {
-                next = idle(&inbox, &mut session, &mut lost_settings, &events).await; // a Confirm, Skip, Pull or Fetch nobody waits for
+                next = idle(&inbox, &mut session, &mut lost_settings, &txn, &events).await; // a Confirm, Skip, Pull or Fetch nobody waits for
                 continue;
             }
         };
         // A reopened session would run on the configured database, so the first run after
         // losing a switch is refused once and the next one proceeds.
-        if std::mem::take(&mut lost_settings) {
-            let _ = events.send(Event::SettingsLost { run_id }).await;
+        // A lost transaction is refused the same way, so the user sees its work is gone.
+        let settings = std::mem::take(&mut lost_settings);
+        let txn_lost = lock(&txn).take_refusal();
+        if settings || txn_lost.is_some() {
+            if settings {
+                let _ = events.send(Event::SettingsLost { run_id }).await;
+            }
+            if let Some(statements) = txn_lost {
+                let _ = events.send(Event::TransactionLost { statements }).await;
+            }
             let _ = events.send(Event::RunDone { run_id }).await;
-            next = idle(&inbox, &mut session, &mut lost_settings, &events).await;
+            next = idle(&inbox, &mut session, &mut lost_settings, &txn, &events).await;
             continue;
         }
         // A Run connects if no pre-connect did, and again after a failure, so it retries.
         ensure_open(&spec, &mut session, &mut session_gen, &events).await;
+        // In Manual mode an idle session opens Dbento's transaction before the script, since the
+        // script borrows the session; a run that executes nothing rolls it back unseen.
+        // The state is read before matching: a pattern guard cannot call a `&mut self` method.
+        let manual = matches!(work, Work::Script(.., true));
+        let open_first = manual
+            && session
+                .as_mut()
+                .is_some_and(|s| s.transaction_state() == TxnState::Idle);
+        let begun = match session.as_mut() {
+            Some(s) if open_first => s.begin().await.map(|()| true),
+            Some(_) | None => Ok(false),
+        };
+        // Remembered before any report shows it, so losing the session still refuses a run.
+        if matches!(begun, Ok(true)) {
+            lock(&txn).began();
+        }
+        let began = match begun {
+            Ok(began) => began,
+            Err(e) => {
+                // Autocommitting silently is what Manual mode exists to prevent.
+                let message = e.to_string();
+                let _ = events
+                    .send(Event::TransactionFailed {
+                        message,
+                        unknown: false,
+                    })
+                    .await;
+                let _ = events.send(Event::RunDone { run_id }).await;
+                next = idle(&inbox, &mut session, &mut lost_settings, &txn, &events).await;
+                continue;
+            }
+        };
         let cx = Ctx {
             run_id,
             inbox: &inbox,
@@ -650,13 +741,16 @@ async fn run(
                 .as_ref()
                 .filter(|s| s.engine() == Engine::Sqlite)
                 .and_then(|_| sqlite_file(&spec)),
+            txn: &txn,
+            executed: AtomicU64::new(0),
+            unreported: AtomicU64::new(0),
         };
         let mut settings_changed = false;
         let after = match session.as_mut() {
             Some(s) => {
                 // An explain settles its own block, so it leaves the session clean.
                 let (after, tail) = match &work {
-                    Work::Script(sql, limits, confirm, params) => {
+                    Work::Script(sql, limits, confirm, params, _) => {
                         run_script(s, sql, *limits, *confirm, params, &cx).await
                     }
                     Work::Explain(request, confirm) => {
@@ -672,12 +766,23 @@ async fn run(
                     finish(
                         &mut session,
                         &mut lost_settings,
+                        &txn,
                         tail,
                         keep,
                         run_id,
                         &events,
                     )
                     .await;
+                    if let Some(s) = session.as_mut() {
+                        if began
+                            && cx.executed.load(Ordering::Relaxed) == 0
+                            && let Err(e) = s.rollback().await
+                        {
+                            log::warn!("rolling back an unused transaction: {e}");
+                        }
+                        // Settled now, so a cut or parked statement's state is exact.
+                        cx.report(s.transaction_state()).await;
+                    }
                 }
                 after
             }
@@ -696,7 +801,7 @@ async fn run(
         }
         let _ = events.send(Event::RunDone { run_id }).await;
         next = match after {
-            After::Idle => idle(&inbox, &mut session, &mut lost_settings, &events).await,
+            After::Idle => idle(&inbox, &mut session, &mut lost_settings, &txn, &events).await,
             After::Next(command) => Some(command),
             After::Hangup => None,
         };
@@ -716,6 +821,7 @@ async fn run(
 async fn whole_export(
     session: &mut Option<Session>,
     lost: &mut bool,
+    txn: &Mutex<TxnTrack>,
     export_id: u64,
     job: ExportJob,
     (inbox, events): (&Receiver<Command>, &Sender<Event>),
@@ -749,7 +855,9 @@ async fn whole_export(
                             c @ (Command::Run { .. }
                             | Command::Explain { .. }
                             | Command::Export { .. }
-                            | Command::Close),
+                            | Command::Close
+                            | Command::Commit
+                            | Command::Rollback),
                         ) => After::Next(c),
                         Err(_) => After::Hangup,
                         Ok(_) => continue,
@@ -765,7 +873,7 @@ async fn whole_export(
         Ok(_) | Err(_) => Tail::Clean,
     };
     // Only a Cut tail sends `Settling`, so the run id it would carry is never read.
-    finish(session, lost, tail, false, 0, events).await;
+    finish(session, lost, txn, tail, false, 0, events).await;
     let result = result.map_err(ExportFailed::Export);
     let _ = events.send(Event::ExportDone { export_id, result }).await;
     after
@@ -818,7 +926,13 @@ fn keeps_session(after: &After) -> bool {
     matches!(
         after,
         After::Idle
-            | After::Next(Command::Run { .. } | Command::Explain { .. } | Command::Export { .. })
+            | After::Next(
+                Command::Run { .. }
+                    | Command::Explain { .. }
+                    | Command::Export { .. }
+                    | Command::Commit
+                    | Command::Rollback
+            )
     )
 }
 
@@ -829,6 +943,7 @@ async fn idle(
     inbox: &Receiver<Command>,
     session: &mut Option<Session>,
     lost: &mut bool,
+    txn: &Mutex<TxnTrack>,
     events: &Sender<Event>,
 ) -> Option<Command> {
     let Some(s) = session.as_ref() else {
@@ -853,6 +968,7 @@ async fn idle(
             reason: LOST.to_owned(),
         })
         .await;
+    report_loss(txn, events).await;
     inbox.recv().await.ok()
 }
 
@@ -919,6 +1035,8 @@ pub fn database_label(engine: Engine, name: &str) -> String {
 /// Why a session ends: a cut-short read-only result, or a lost connection.
 const CUT_READ_ONLY: &str = "the read-only session closed to end a cut-short result";
 const LOST: &str = "the session closed; any open transaction is lost";
+/// Why a Commit or Rollback that raised no error still failed: the state after it is unknown.
+const END_UNCONFIRMED: &str = "the session cannot tell whether the transaction ended";
 /// Why the first run after a reopen that lost the session's settings was refused.
 pub const SETTINGS_LOST: &str = "The connection was reopened and this session's USE/SET changes were lost. Run again to continue on the configured database.";
 
@@ -928,6 +1046,7 @@ pub const SETTINGS_LOST: &str = "The connection was reopened and this session's 
 async fn finish(
     session: &mut Option<Session>,
     lost: &mut bool,
+    txn: &Mutex<TxnTrack>,
     tail: Tail,
     keep_state: bool,
     run_id: u64,
@@ -969,6 +1088,97 @@ async fn finish(
         let _ = s.close().await;
     }
     let _ = events.send(Event::Disconnected { reason }).await;
+    report_loss(txn, events).await;
+}
+
+/// After a session died: a block it held open is reported lost, with the statements it
+/// took along, and the tab is told the session is idle again. Arms one refused run.
+async fn report_loss(txn: &Mutex<TxnTrack>, events: &Sender<Event>) {
+    let lost = lock(txn).lost();
+    if let Some(statements) = lost {
+        let _ = events.send(Event::TransactionLost { statements }).await;
+        let idle = Event::Transaction {
+            state: TxnState::Idle,
+            statements: 0,
+            since: None,
+        };
+        let _ = events.send(idle).await;
+    }
+}
+
+/// Commits or rolls back the session's transaction and always reports the state after.
+/// A COMMIT whose connection broke closes the session, since its fate is unknown; Rollback
+/// with nothing open is no failure, Commit with nothing open is.
+async fn end_transaction(
+    spec: &RunnerSpec,
+    session: &mut Option<Session>,
+    lost: &mut bool,
+    txn: &Mutex<TxnTrack>,
+    commit: bool,
+    events: &Sender<Event>,
+) {
+    let result = match session.as_mut() {
+        None if commit => Err(TxnError::NotOpen),
+        None => Ok(()),
+        Some(s) if commit => {
+            // Other tabs' parked reads of the same file hold the lock the commit needs.
+            if s.engine() == Engine::Sqlite
+                && let Some(file) = sqlite_file(spec)
+            {
+                parks::release(&file, crate::tab_model::RELEASE_WAIT).await;
+            }
+            s.commit().await
+        }
+        Some(s) => s.rollback().await,
+    };
+    let mut failed = match result {
+        Ok(()) => None,
+        Err(TxnError::NotOpen) if !commit => None,
+        Err(TxnError::NotOpen) => Some((NOTHING_OPEN.to_owned(), false)),
+        Err(TxnError::CommitUnknown(e)) => Some((format!("{COMMIT_UNKNOWN} ({e})"), true)),
+        Err(e) => Some((e.to_string(), false)),
+    };
+    // An end the engine cannot confirm is not an end: the tab's waiter is failed rather than
+    // left pending on a report that would only repeat the open one.
+    let confirmed = session.as_mut().is_none_or(|s| {
+        matches!(
+            s.transaction_state(),
+            TxnState::Idle | TxnState::Open | TxnState::Failed
+        )
+    });
+    if failed.is_none() && !confirmed {
+        failed = Some((END_UNCONFIRMED.to_owned(), false));
+    }
+    if let Some((message, unknown)) = failed {
+        let _ = events
+            .send(Event::TransactionFailed { message, unknown })
+            .await;
+        if unknown {
+            // Not a lost transaction: the tab was already told its fate is unknown.
+            if let Some(s) = drop_session(session, lost) {
+                let _ = s.close().await;
+            }
+            let reason = COMMIT_UNKNOWN.to_owned();
+            let _ = events.send(Event::Disconnected { reason }).await;
+        }
+    }
+    let state = session
+        .as_mut()
+        .map_or(TxnState::Idle, Session::transaction_state);
+    let r = lock(txn).ended(state, SystemTime::now());
+    let _ = events
+        .send(Event::Transaction {
+            state: r.state,
+            statements: r.statements,
+            since: r.since,
+        })
+        .await;
+}
+
+/// The runner's transaction memory; a panic while it was held cannot leave it half-written,
+/// so a poisoned lock is taken as is.
+fn lock(txn: &Mutex<TxnTrack>) -> std::sync::MutexGuard<'_, TxnTrack> {
+    txn.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Takes a session the runner will reopen later, marking `lost` if it carried USE/SET changes.
@@ -1126,7 +1336,8 @@ pub(crate) fn sqlite_file(spec: &RunnerSpec) -> Option<PathBuf> {
 
 /// What a `Run` or an `Explain` asks of the session, and whether its writes are confirmed.
 enum Work {
-    Script(String, AppLimits, bool, ParamValues),
+    /// The script, its limits, whether writes are confirmed, its values, and Manual mode.
+    Script(String, AppLimits, bool, ParamValues, bool),
     Explain(ExplainRequest, bool),
 }
 
@@ -1172,6 +1383,12 @@ struct Ctx<'a> {
     tuning: RunnerTuning,
     /// The SQLite file the session reads, where its parked reads register; None on Postgres.
     file: Option<PathBuf>,
+    /// The last transaction state reported, shared with the runner's loop.
+    txn: &'a Mutex<TxnTrack>,
+    /// Statements of this run that reached `Executing`.
+    executed: AtomicU64,
+    /// Statements executed since the last report was weighed.
+    unreported: AtomicU64,
 }
 
 impl Ctx<'_> {
@@ -1180,16 +1397,40 @@ impl Ctx<'_> {
         self.events.send(event).await.is_ok()
     }
 
-    /// Reads one queued command without waiting. A new Run or Explain, a Close or this run's
-    /// Stop, read after a prepare as before one, abandons the prepared statement unsent; the tab
-    /// has already recorded it as replaced. A closed inbox hangs up; other commands are dropped.
+    /// Counts a statement that began executing.
+    fn executing(&self) {
+        self.executed.fetch_add(1, Ordering::Relaxed);
+        self.unreported.fetch_add(1, Ordering::Relaxed);
+        lock(self.txn).executing();
+    }
+
+    /// Weighs `state` with the statements executed since the last call and tells the tab
+    /// when it changed.
+    async fn report(&self, state: TxnState) {
+        let executed = self.unreported.swap(0, Ordering::Relaxed);
+        let next = lock(self.txn).observe(state, executed, SystemTime::now());
+        if let Some(r) = next {
+            self.send(Event::Transaction {
+                state: r.state,
+                statements: r.statements,
+                since: r.since,
+            })
+            .await;
+        }
+    }
+
+    /// Reads one queued command without waiting. A new Run or Explain, a Commit or Rollback, a
+    /// Close or this run's Stop, read after a prepare as before one, abandons the prepared
+    /// statement unsent; the tab has already recorded it as replaced. A closed inbox hangs up; other commands are dropped.
     fn interrupted(&self) -> Option<After> {
         match self.inbox.try_recv() {
             Ok(
                 command @ (Command::Run { .. }
                 | Command::Explain { .. }
                 | Command::Export { .. }
-                | Command::Close),
+                | Command::Close
+                | Command::Commit
+                | Command::Rollback),
             ) => Some(After::Next(command)),
             Ok(Command::Stop { run_id }) if run_id == self.run_id => Some(After::Idle),
             Err(TryRecvError::Closed) => Some(After::Hangup),
@@ -1209,7 +1450,7 @@ impl Ctx<'_> {
     }
 
     /// Waits for a command of this run that `wanted` accepts or a `Stop` of it, or for any
-    /// `Run`, `Explain` or `Close`; every other command is dropped.
+    /// `Run`, `Explain`, `Commit`, `Rollback` or `Close`; every other command is dropped.
     async fn wait_for(&self, wanted: impl Fn(&Command) -> bool) -> Option<Command> {
         loop {
             let c = self.inbox.recv().await.ok()?;
@@ -1217,7 +1458,9 @@ impl Ctx<'_> {
                 Command::Run { .. }
                 | Command::Explain { .. }
                 | Command::Export { .. }
-                | Command::Close => return Some(c),
+                | Command::Close
+                | Command::Commit
+                | Command::Rollback => return Some(c),
                 Command::Stop { run_id } if *run_id == self.run_id => return Some(c),
                 Command::Pull { run_id } | Command::Fetch { run_id, .. }
                     if *run_id == self.run_id && wanted(&c) =>
@@ -1381,12 +1624,14 @@ async fn run_script(
             sql: text.clone(),
         })
         .await;
+        cx.executing();
         let mut stream = match pending.execute(core_limits).await {
             Ok(s) => s,
             Err(e) => {
                 let end = StatementEnd::Failed(e);
                 tail = Tail::of(&end).unwrap_or(tail);
                 done(stmt, end, started.elapsed()).await;
+                cx.report(script.transaction_state()).await;
                 return (After::Idle, tail);
             }
         };
@@ -1459,7 +1704,15 @@ async fn run_script(
         };
         tail = after.or_else(|| Tail::of(&end)).unwrap_or(tail);
         let failed = matches!(end, StatementEnd::Failed(_));
+        // A statement that ran to its end reports at once; a cut one owes a settle first,
+        // so the run's end reports it.
+        let ended = failed || matches!(end, StatementEnd::Complete(_));
         done(stmt, end, plan.ran(&tally)).await;
+        // The stream borrows the script, whose state is read next.
+        drop(stream);
+        if ended {
+            cx.report(script.transaction_state()).await;
+        }
         if failed {
             return (After::Idle, tail);
         }
@@ -1582,6 +1835,8 @@ fn cut_by(command: Command, run_id: u64) -> Option<Flow> {
             Some(Flow::Cut(StopReason::NewRun, Some(command)))
         }
         Command::Close => Some(Flow::Cut(StopReason::Closed, Some(command))),
+        // Ending the transaction is the user's own stop; it runs once the stream settled.
+        Command::Commit | Command::Rollback => Some(Flow::Cut(StopReason::User, Some(command))),
         Command::Stop { run_id: r } if r == run_id => Some(Flow::Cut(StopReason::User, None)),
         Command::Confirm { .. }
         | Command::ConfirmAll { .. }
@@ -1820,7 +2075,8 @@ async fn at_cap(
                 ExecuteError::SessionClosed,
             ))),
         },
-        // wait_fetch returns only this run's Stop, a Run, Explain, Export or Close besides a Fetch.
+        // wait_fetch returns only this run's Stop, a Run, Explain, Export, Commit, Rollback or
+        // Close besides a Fetch.
         c @ (Command::Run { .. }
         | Command::Explain { .. }
         | Command::Confirm { .. }
@@ -1835,6 +2091,8 @@ async fn at_cap(
         | Command::ReadKey { .. }
         | Command::Messages { .. }
         | Command::ReadObject { .. }
+        | Command::Commit
+        | Command::Rollback
         | Command::Export { .. }
         | Command::CancelExport { .. }) => AtCap::End(cut_by(c, cx.run_id).unwrap_or(Flow::Hangup)),
     }
@@ -1932,7 +2190,8 @@ enum Answer {
 }
 
 /// Waits for the answer to statement `stmt` of run `run_id`; this run's Stop ends the script,
-/// a new Run or a Close abandons it, and answers meant for anything else are ignored.
+/// a new Run, a Commit, a Rollback or a Close abandons it, and answers meant for anything
+/// else are ignored.
 async fn answer(inbox: &Receiver<Command>, run_id: u64, stmt: usize) -> Answer {
     loop {
         match inbox.recv().await {
@@ -1951,7 +2210,9 @@ async fn answer(inbox: &Receiver<Command>, run_id: u64, stmt: usize) -> Answer {
                 command @ (Command::Run { .. }
                 | Command::Explain { .. }
                 | Command::Export { .. }
-                | Command::Close),
+                | Command::Close
+                | Command::Commit
+                | Command::Rollback),
             ) => return Answer::Interrupt(command),
             Ok(_) => {}
         }

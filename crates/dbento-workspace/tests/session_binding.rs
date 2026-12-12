@@ -306,3 +306,17 @@ fn confirm_writes_is_a_label() {
     pair_same("confirm_writes", &a, &b);
     assert!(a.differing_keys(&b).is_empty());
 }
+
+#[test]
+fn transaction_mode_is_not_part_of_the_session() {
+    let (a, b) = (
+        conn(PG),
+        conn(&format!("{PG}transaction_mode = \"manual\"\n")),
+    );
+    pair_same("transaction_mode", &a, &b);
+    assert!(
+        a.differing_keys(&b).is_empty(),
+        "{:?}",
+        a.differing_keys(&b)
+    );
+}

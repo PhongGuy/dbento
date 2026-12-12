@@ -11,8 +11,9 @@ use std::sync::Arc;
 
 use dbento_core::{
     ConnectionConfig, Engine, EnvUse, ExplainError, ExplainMode, ObjectKey, ParamValues,
-    QueryLanguage, ReadOnlyEnforcement, RelationRef, Unguarded, Workspace, WriteQuestion,
-    display_key, explain_request, explainable_list, placeholders, read_only_residual,
+    QueryLanguage, ReadOnlyEnforcement, RelationRef, TransactionMode, TxnState, Unguarded,
+    Workspace, WriteQuestion, display_key, explain_request, explainable_list, placeholders,
+    read_only_residual,
 };
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -59,6 +60,7 @@ use crate::run_target::run_range;
 use crate::sidebar::{Sidebar, color_name, tag_color};
 use crate::status_bar::run_elapsed;
 use crate::tab_model::{Discard, Fence, ParamAsk, ROW_LIMITS, TabModel, fence_text};
+use crate::txn::{TxnReport, indicator_text};
 use crate::workspace_reload::DiskBanner;
 use crate::{staged, theme, ui, update_banner};
 
@@ -1819,6 +1821,175 @@ impl QueryTab {
     }
 }
 
+// What the toolbar's transaction controls show, read from the model once per frame.
+struct TxnBar {
+    mode: TransactionMode,
+    report: TxnReport,
+    blocked: Option<SharedString>,
+    warning: Option<std::time::Duration>,
+    can_commit: bool,
+    can_roll_back: bool,
+}
+
+impl TxnBar {
+    fn of(m: &TabModel) -> Self {
+        let txn = m.txn();
+        Self {
+            mode: txn.mode(),
+            report: txn.report(),
+            blocked: m.mode_blocked().map(SharedString::from),
+            warning: txn.warning(),
+            can_commit: m.can_commit(),
+            can_roll_back: m.can_roll_back(),
+        }
+    }
+
+    // The controls' layout, without the ticking elapsed time and countdown, so the toolbar
+    // re-measures its overflow when a control comes or goes but not every second.
+    fn shape(&self) -> (bool, bool, bool, bool, bool, bool) {
+        (
+            self.mode == TransactionMode::Manual,
+            self.report.open(),
+            self.report.state == TxnState::Failed,
+            self.blocked.is_some(),
+            self.warning.is_some(),
+            self.can_commit,
+        )
+    }
+}
+
+impl QueryTab {
+    // The Auto / Manual switch; while it is off, its wrapper names why, as label and tooltip.
+    fn txn_switch(&self, bar: &TxnBar, closed: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let text = match bar.mode {
+            TransactionMode::Manual => "Manual",
+            TransactionMode::Auto => "Auto",
+            _ => "Auto",
+        };
+        let next = match bar.mode {
+            TransactionMode::Manual => TransactionMode::Auto,
+            TransactionMode::Auto => TransactionMode::Manual,
+            _ => TransactionMode::Auto,
+        };
+        let model = self.model.clone();
+        div()
+            .id("txn-mode-tip")
+            .test_support()
+            .when_some(bar.blocked.clone(), |d, why| {
+                d.aria_label(why.clone())
+                    .tooltip(move |window, cx| theme::tooltip(why.clone(), window, cx))
+            })
+            .child(
+                ui::accessibility_id(Button::new("txn-mode"), "txn-mode")
+                    .ghost()
+                    .small()
+                    .label(text)
+                    .accessibility_label(text)
+                    .disabled(closed || bar.blocked.is_some())
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        model.update(cx, |m, cx| m.set_txn_mode(next, cx));
+                        cx.notify();
+                    })),
+            )
+    }
+
+    // The row under the toolbar while a transaction is open: how long and how many statements,
+    // Commit and Roll back, and the idle countdown with Keep open. A narrow window wraps it onto
+    // more lines rather than clipping a control. None while nothing is open.
+    fn txn_status(
+        &self,
+        bar: TxnBar,
+        production: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        if !bar.report.open() {
+            return None;
+        }
+        let warning = cx.theme().warning;
+        let failed = bar.report.state == TxnState::Failed;
+        let text: SharedString = indicator_text(bar.report, std::time::SystemTime::now()).into();
+        let indicator = ui::chip_base(cx)
+            .id("txn-indicator")
+            .role(Role::Status)
+            .aria_label(text.clone())
+            .test_support()
+            .flex_shrink(1.)
+            .min_w(CHIP_MIN)
+            .overflow_hidden()
+            .when(failed, |d| d.border_color(warning).text_color(warning))
+            .child(div().min_w_0().truncate().child(text));
+        // On production Commit takes the danger style and says where it commits.
+        let commit_label = if production {
+            "Commit to production"
+        } else {
+            "Commit"
+        };
+        let (model, again, keep) = (self.model.clone(), self.model.clone(), self.model.clone());
+        let commit = ui::accessibility_id(Button::new("txn-commit"), "txn-commit")
+            .small()
+            .label("Commit")
+            .accessibility_label(commit_label)
+            .map(|b| if production { b.danger() } else { b.primary() })
+            .disabled(!bar.can_commit)
+            .on_click(cx.listener(move |_, _, _, cx| {
+                model.update(cx, |m, cx| m.end_txn(true, cx));
+            }));
+        let rollback = ui::accessibility_id(Button::new("txn-rollback"), "txn-rollback")
+            .outline()
+            .small()
+            .label("Roll back")
+            .accessibility_label("Roll back")
+            .disabled(!bar.can_roll_back)
+            .on_click(cx.listener(move |_, _, _, cx| {
+                again.update(cx, |m, cx| m.end_txn(false, cx));
+            }));
+        let idle = bar.warning.map(|left| {
+            let says: SharedString = format!("Rolls back in {} s", left.as_secs()).into();
+            h_flex()
+                .flex_none()
+                .gap_1()
+                .child(
+                    div()
+                        .id("txn-idle-warning")
+                        .role(Role::Status)
+                        .aria_label(says.clone())
+                        .test_support()
+                        .whitespace_nowrap()
+                        .text_color(warning)
+                        .child(says),
+                )
+                .child(
+                    ui::accessibility_id(Button::new("txn-keep-open"), "txn-keep-open")
+                        .ghost()
+                        .small()
+                        .label("Keep open")
+                        .accessibility_label("Keep open")
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            keep.update(cx, |m, cx| m.keep_txn_open(cx));
+                        })),
+                )
+        });
+        let border = cx.theme().border;
+        Some(
+            h_flex()
+                .id("txn-row")
+                .test_support()
+                .flex_none()
+                .flex_wrap()
+                .min_h(px(32.))
+                .py_1()
+                .px_2()
+                .gap_1()
+                .border_b_1()
+                .border_color(border)
+                .child(indicator)
+                .child(commit)
+                .child(rollback)
+                .children(idle),
+        )
+    }
+}
+
 impl QueryTab {
     // The row under the toolbar saying the file changed, went or cannot be read, with the
     // choices each case offers; the shell acts on them.
@@ -2024,6 +2195,7 @@ impl Render for QueryTab {
             read_only_badge_text(&self.session_conn, m.read_only_level()).into();
         let production = self.conn.is_production();
         let limit = row_limit_label(m.max_rows());
+        let txn = TxnBar::of(m);
         let contents = {
             let mut h = DefaultHasher::new();
             let changed = match self.state {
@@ -2037,6 +2209,7 @@ impl Render for QueryTab {
             )
                 .hash(&mut h);
             (&badge_text, &limit).hash(&mut h);
+            txn.shape().hash(&mut h);
             h.finish()
         };
         if contents != self.toolbar_contents {
@@ -2269,6 +2442,7 @@ impl Render for QueryTab {
                         cx.notify();
                     })),
             )
+            .child(self.txn_switch(&txn, closed, cx))
             .child(div().flex_1())
             .children(chip)
             .children(run_summary);
@@ -2360,6 +2534,7 @@ impl Render for QueryTab {
             .min_h_0()
             .relative()
             .child(toolbar)
+            .children(self.txn_status(txn, production, cx))
             .children(self.disk_row(cx))
             .when_some(object, |d, pane| {
                 let editor = self.object_editor.as_ref().map(|(_, e)| e.clone());
