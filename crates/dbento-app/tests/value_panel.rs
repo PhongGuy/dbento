@@ -1247,3 +1247,119 @@ fn a_replace_keeps_a_draft_begun_on_another_cell(cx: &mut TestAppContext) {
     );
     assert!(pinned(cx, &o).is_some(), "still unapplied");
 }
+
+/// Closes or opens the value panel through the shell, as Ctrl+Shift+J does.
+fn toggle(cx: &mut TestAppContext, o: &Opened) {
+    o.shell.update(cx, |s, cx| s.toggle_value_panel(cx));
+    cx.run_until_parked();
+}
+const DROPPED: &str = "Unapplied draft dropped: the cell changed";
+
+#[gpui_kit::test]
+fn closing_and_reopening_the_panel_keeps_a_changed_draft_on_its_cell(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 4);
+    type_draft(cx, &o, "[1, 2, 3]");
+    let before = draft(cx, &o).expect("a draft").entity_id();
+    toggle(cx, &o);
+    assert!(!present(cx, o.win, "value-panel"));
+    assert_eq!(panel(cx, &o).read_with(cx, |p, _| p.drafts_total()), 1);
+    // The cursor moves while the panel is closed; the draft still pins its own cell.
+    select(cx, &o, 1, 3);
+    toggle(cx, &o);
+    settle(cx, &o);
+    assert_eq!(draft_text(cx, &o).as_deref(), Some("[1, 2, 3]"));
+    assert_eq!(
+        draft(cx, &o).map(|e| e.entity_id()),
+        Some(before),
+        "the same editor came back"
+    );
+    assert_eq!(pinned(cx, &o), Some(AT_J0));
+    assert_eq!(panel(cx, &o).read_with(cx, |p, _| p.showing()), Some(AT_J0));
+    assert!(present(cx, o.win, "value-panel-dirty"));
+    assert!(!present(cx, o.win, "value-panel-dropped"));
+    assert!(nothing_staged(cx, &o), "parking staged nothing");
+    press(cx, &o, "value-panel-apply");
+    assert_eq!(staged(cx, &o, 0, 4), text("[1, 2, 3]"));
+}
+
+#[gpui_kit::test]
+fn a_parked_draft_on_an_inserted_row_follows_it_when_an_earlier_row_goes(cx: &mut TestAppContext) {
+    let (o, m) = with_three_inserted(cx);
+    select(cx, &o, 1, 3);
+    type_draft(cx, &o, "NEW");
+    toggle(cx, &o);
+    assert!(m.update(cx, |m, cx| m.delete_at(GridRow::Inserted(0), cx)));
+    toggle(cx, &o);
+    settle(cx, &o);
+    assert_eq!(draft_text(cx, &o).as_deref(), Some("NEW"));
+    assert!(panel(cx, &o).update(cx, |p, cx| p.apply(cx)));
+    assert_eq!(inserted_notes(cx, &m), vec![text("NEW"), text("r2")]);
+}
+
+#[gpui_kit::test]
+fn a_new_run_while_parked_drops_the_draft_and_says_so(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 4);
+    type_draft(cx, &o, "[8]");
+    toggle(cx, &o);
+    o.run(cx, "SELECT 'zz' AS n");
+    o.idle(cx);
+    toggle(cx, &o);
+    settle(cx, &o);
+    assert_eq!(
+        label_of(cx, o.win, "value-panel-dropped").as_deref(),
+        Some(DROPPED)
+    );
+    assert_eq!(pinned(cx, &o), None);
+    assert!(!present(cx, o.win, "value-panel-dirty"));
+    assert_eq!(panel(cx, &o).read_with(cx, |p, _| p.drafts_total()), 0);
+    assert!(nothing_staged(cx, &o));
+}
+
+#[gpui_kit::test]
+fn a_cell_staged_from_the_grid_while_parked_drops_the_draft(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 3);
+    type_draft(cx, &o, "mine");
+    toggle(cx, &o);
+    let m = o.model(cx);
+    assert!(m.update(cx, |m, cx| m.stage_cell(0, 3, "grid", cx)));
+    toggle(cx, &o);
+    settle(cx, &o);
+    assert_eq!(
+        label_of(cx, o.win, "value-panel-dropped").as_deref(),
+        Some(DROPPED)
+    );
+    assert_eq!(pinned(cx, &o), None);
+    assert_eq!(
+        draft_text(cx, &o).as_deref(),
+        Some("grid"),
+        "a fresh draft over the staged value"
+    );
+    assert_eq!(staged(cx, &o, 0, 3), text("grid"));
+    assert_eq!(panel(cx, &o).read_with(cx, |p, _| p.drafts_total()), 0);
+}
+
+#[gpui_kit::test]
+fn a_parked_draft_waits_out_a_save_and_comes_back(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    let m = o.model(cx);
+    assert!(m.update(cx, |m, cx| m.stage_cell(1, 1, "other", cx)));
+    select(cx, &o, 0, 4);
+    type_draft(cx, &o, "[6]");
+    toggle(cx, &o);
+    assert!(m.update(cx, |m, cx| m.save(cx)), "the save starts");
+    wait_prompt(cx, &m);
+    toggle(cx, &o);
+    settle(cx, &o);
+    assert_eq!(pinned(cx, &o), None, "no restore while saving");
+    assert!(!present(cx, o.win, "value-panel-dropped"));
+    assert_eq!(panel(cx, &o).read_with(cx, |p, _| p.drafts_total()), 1);
+    m.update(cx, |m, cx| m.rollback(cx));
+    wait_idle(cx, &m);
+    settle(cx, &o);
+    assert_eq!(pinned(cx, &o), Some(AT_J0));
+    assert_eq!(draft_text(cx, &o).as_deref(), Some("[6]"));
+    assert_eq!(staged(cx, &o, 0, 4), None);
+}

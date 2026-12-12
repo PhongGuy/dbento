@@ -9,7 +9,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, InputEvent};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, ImageSource,
+    AnyElement, App, AppContext as _, Context, Entity, EntityId, EventEmitter, Hsla, ImageSource,
     InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, PathPromptOptions, Render,
     RenderImage, Role, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
     Subscription, Task, TestSupportExt as _, Window, div, img, px, uniform_list,
@@ -82,6 +82,8 @@ fn editor_for(json: bool, window: &mut Window, cx: &mut Context<EditorState>) ->
 const CANNOT_EDIT: &str = "This cell can no longer be edited";
 /// Why Save found a different value under its cell once the dialog closed.
 const RESULT_CHANGED: &str = "The result changed while choosing the file";
+/// Why a parked draft did not come back.
+const DROPPED: &str = "Unapplied draft dropped: the cell changed";
 
 // A cell the panel may stage on: its position, the run it belongs to and, on an inserted row,
 // the row's id, so a late file read finds the row again or stages nothing.
@@ -137,6 +139,13 @@ struct Draft {
     _changes: Subscription,
 }
 
+// What became of the followed tab's parked draft on a refresh.
+enum Unparked {
+    Nothing,
+    Back(Draft),
+    Dropped,
+}
+
 // What the panel has for the cell under the cursor.
 enum State {
     Empty,
@@ -164,6 +173,10 @@ pub struct ValuePanel {
     // The draft over an editable cell, and the generation a draft was last tried for.
     draft: Option<Draft>,
     drafted: Option<u64>,
+    // Changed drafts set aside by query tab while the panel is closed, and whether the
+    // followed tab's one was dropped because its cell changed meanwhile.
+    parked: Vec<(EntityId, Draft)>,
+    dropped: bool,
     // Why the last Apply or Set NULL staged nothing, until the draft changes.
     action_error: Option<String>,
     // Why Format left the draft as it was; it does not stop Apply.
@@ -193,6 +206,8 @@ impl ValuePanel {
             declared: None,
             draft: None,
             drafted: None,
+            parked: Vec::new(),
+            dropped: false,
             action_error: None,
             format_error: None,
             file_error: None,
@@ -207,9 +222,63 @@ impl ValuePanel {
         if open {
             self.refresh(cx);
         } else {
+            self.park();
             self.forget(cx);
         }
         cx.notify();
+    }
+
+    // Sets a changed draft aside under its tab, replacing any older one; a clean draft goes.
+    fn park(&mut self) {
+        let (Some(tab), Some(d)) = (&self.tab, self.draft.take()) else {
+            return;
+        };
+        if d.dirty {
+            let id = tab.entity_id();
+            self.parked.retain(|(t, _)| *t != id);
+            self.parked.push((id, d));
+        }
+    }
+
+    /// Unapplied drafts held for query tab `tab`: its live dirty draft when it is the followed
+    /// tab, plus a parked one.
+    pub fn drafts_for(&self, tab: EntityId) -> usize {
+        let live = self.tab.as_ref().map(Entity::entity_id) == Some(tab) && self.pinned().is_some();
+        usize::from(live) + self.parked.iter().filter(|(t, _)| *t == tab).count()
+    }
+
+    /// Unapplied drafts held for every tab, live and parked.
+    pub fn drafts_total(&self) -> usize {
+        usize::from(self.pinned().is_some()) + self.parked.len()
+    }
+
+    // Takes the followed tab's parked draft back when its cell still holds the text it opened
+    // with, on its row as it is now; any change drops it. A save in flight leaves it parked.
+    fn unpark(&mut self, cx: &App) -> Unparked {
+        let (Some(tab), Some(model)) = (&self.tab, self.followed_model(cx)) else {
+            return Unparked::Nothing;
+        };
+        let m = model.read(cx);
+        let id = tab.entity_id();
+        let Some(ix) = self.parked.iter().position(|(t, _)| *t == id) else {
+            return Unparked::Nothing;
+        };
+        if self.pinned().is_some() || m.save_state() != SaveState::Idle {
+            return Unparked::Nothing;
+        }
+        let (_, mut d) = self.parked.swap_remove(ix);
+        let row = draft_row(m, d.at.row, d.row_id).filter(|&row| {
+            m.run_id() == d.run
+                && m.can_set(row, d.at.col)
+                && matches!(m.settable(row, d.at.col), Some(EditValue::Text(t)) if t == d.opening)
+        });
+        match row {
+            Some(row) => {
+                d.at.row = row;
+                Unparked::Back(d)
+            }
+            None => Unparked::Dropped,
+        }
     }
 
     /// Whether the panel is in the dock.
@@ -647,6 +716,7 @@ impl ValuePanel {
         self.declared = None;
         self.draft = None;
         self.drafted = None;
+        self.dropped = false;
         self.action_error = None;
         self.format_error = None;
         self.file_error = None;
@@ -669,10 +739,15 @@ impl ValuePanel {
         {
             return cx.notify();
         }
-        let at = self
-            .tab
-            .as_ref()
-            .and_then(|t| t.read(cx).results_pane().read(cx).cursor_cell(cx));
+        let unparked = self.unpark(cx);
+        // A restored draft's cell stands in for the cursor's, so later notifies hold on it.
+        let at = match &unparked {
+            Unparked::Back(d) => Some(d.at),
+            Unparked::Nothing | Unparked::Dropped => self
+                .tab
+                .as_ref()
+                .and_then(|t| t.read(cx).results_pane().read(cx).cursor_cell(cx)),
+        };
         let key = at.and_then(|at| {
             let m = self.tab.as_ref()?.read(cx).model().read(cx);
             Some(CellKey::new(
@@ -683,13 +758,22 @@ impl ValuePanel {
             ))
         });
         // The why line follows a save starting or ending even when the cell is the same.
-        if key == self.key {
+        if key == self.key && matches!(unparked, Unparked::Nothing) {
             return cx.notify();
         }
         self.key = key;
         self.generation += 1;
         self.clear(cx);
         self.showing = at;
+        // A restored draft is this cell's draft already, so sync_draft builds no other.
+        match unparked {
+            Unparked::Back(d) => {
+                self.draft = Some(d);
+                self.drafted = Some(self.generation);
+            }
+            Unparked::Dropped => self.dropped = true,
+            Unparked::Nothing => {}
+        }
         let (Some(tab), Some(at)) = (self.tab.clone(), at) else {
             return cx.notify();
         };
@@ -860,16 +944,6 @@ impl ValuePanel {
         .flatten()
         .collect::<Vec<_>>()
         .join("\n");
-        let line = |id: &'static str, text: String, color| {
-            div()
-                .id(id)
-                .aria_label(text.clone())
-                .test_support()
-                .px_3()
-                .py_1()
-                .text_color(color)
-                .child(text)
-        };
         let format = d.filter(|d| matches!(d.kind, ValueKind::Json)).map(|_| {
             ui::secondary(
                 ui::accessibility_id(Button::new("value-panel-format"), "value-panel-format")
@@ -948,14 +1022,26 @@ impl ValuePanel {
                 .flex()
                 .flex_col()
                 .flex_none()
-                .children(error.map(|e| line("value-panel-error", e, cx.theme().danger)))
+                .children(error.map(|e| Self::line("value-panel-error", e, cx.theme().danger)))
                 .children(
                     (!warning.is_empty())
-                        .then(|| line("value-panel-warning", warning, cx.theme().warning)),
+                        .then(|| Self::line("value-panel-warning", warning, cx.theme().warning)),
                 )
                 .children(row)
                 .into_any_element(),
         )
+    }
+
+    // One coloured message line, labelled with its text.
+    fn line(id: &'static str, text: String, color: Hsla) -> impl IntoElement {
+        div()
+            .id(id)
+            .aria_label(text.clone())
+            .test_support()
+            .px_3()
+            .py_1()
+            .text_color(color)
+            .child(text)
     }
 
     // Whether the shown value has a file form to save.
@@ -1270,6 +1356,13 @@ impl Render for ValuePanel {
                 .text_color(cx.theme().warning)
                 .child("Unapplied draft")
         });
+        let dropped = self.dropped.then(|| {
+            Self::line(
+                "value-panel-dropped",
+                DROPPED.to_owned(),
+                cx.theme().warning,
+            )
+        });
         let header = ui::panel_header("Value", cx).children(dirty).child(
             ui::panel_close("value-panel-close", cx)
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(ValuePanelEvent::Close))),
@@ -1281,6 +1374,7 @@ impl Render for ValuePanel {
             .flex_col()
             .text_color(cx.theme().sidebar_foreground)
             .child(header)
+            .children(dropped)
             .child(self.body(window, cx))
     }
 }
