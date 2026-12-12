@@ -206,6 +206,39 @@ async fn commit_stops_a_parked_stream_then_commits() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn commit_at_its_row_cap_ends_the_park_then_commits() {
+    let fx = fixture(T, "");
+    let r = spawn_on(&here(), spec(&fx, "lite"));
+    let ev = r.events();
+    // The default limits, so the SELECT parks at its row cap waiting for a Fetch.
+    r.send(manual_cmd(
+        1,
+        &format!("INSERT INTO t VALUES (1); {MANY}"),
+        false,
+    ));
+    let (mut seen, _) =
+        until_event(&ev, |e| matches!(e, Event::ParkedAtCap { run_id: 1, .. })).await;
+    r.send(Command::Commit);
+    seen.extend(run_done(&ev, 1).await);
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, Event::StatementDone { stmt: 1, .. })),
+        "{seen:?}"
+    );
+    assert_eq!(reports(&seen), [(TxnState::Open, 1), (TxnState::Open, 2)]);
+    assert_eq!(next_report(&ev).await, (TxnState::Idle, 0, false));
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 1);
+    // The runner is free again: a following run executes.
+    r.send(run_cmd(2, "SELECT 1", Some(1000)));
+    let ran = run_done(&ev, 2).await;
+    assert!(
+        ran.iter()
+            .any(|e| matches!(e, Event::Executing { run_id: 2, .. })),
+        "{ran:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_connection_loses_the_transaction_and_refuses_one_run() {
     let (db, _dir, spec) = pg_spec("").await;
     let r = spawn_on(&here(), spec);
