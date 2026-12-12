@@ -334,3 +334,34 @@ async fn values_that_do_not_fit_are_refused_before_anything_runs() {
     );
     assert_eq!(fx.count("SELECT count(*) FROM t"), 0, "nothing ran");
 }
+
+#[tokio::test]
+async fn a_delete_after_an_empty_piece_still_asks_first() {
+    let fx = sqlite_fixture("CREATE TABLE t(x)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let mut script = s.script("SELECT 1;; DELETE FROM t");
+    script.next().await.unwrap().unwrap().skip();
+    let p = script.next().await.unwrap().unwrap();
+    assert_eq!(
+        p.classification().unguarded.as_slice(),
+        &[Unguarded::DeleteWithoutWhere]
+    );
+    p.skip();
+}
+
+#[tokio::test]
+async fn a_parameter_binds_after_an_empty_piece() {
+    let fx = sqlite_fixture("", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let v = values(&[(named(":a"), Some("7"))]);
+    let r = run_with(&mut s, "SELECT 1;; SELECT :a AS v", &v, limits()).await;
+    assert_eq!(r[1].as_ref().unwrap().rows, vec![vec![text("7")]]);
+}
+
+#[tokio::test]
+async fn literals_that_look_like_placeholders_stay_as_written() {
+    let v = values(&[(named(":a"), Some("1"))]);
+    let first = "SELECT ':x', 'NULL', \"é\", :a FROM (SELECT 1 AS \"é\");";
+    let sql = format!("{first} SELECT :a");
+    assert_eq!(texts(&sql, &v).await, vec![first, "SELECT :a"]);
+}

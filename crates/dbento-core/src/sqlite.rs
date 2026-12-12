@@ -768,8 +768,8 @@ fn serve_script(
                         }
                         Ok(Some(mut stmt)) => {
                             // Read before binding, so the expanded text never holds a value.
-                            let expanded = stmt.expanded_sql().unwrap_or_default();
-                            let sql = statement_text(&stmt, sql, &mut cursor, &expanded);
+                            let expanded = stmt.expanded_sql();
+                            let sql = statement_text(&stmt, sql, &mut cursor, expanded.as_deref());
                             // The checks read the statement itself, past any `;` or comment before it.
                             let body = &sql[skip_filler(sql.as_bytes())..];
                             let classification = sqlite_classification(body, stmt.readonly());
@@ -846,8 +846,13 @@ fn statement_text(
     stmt: &Statement<'_>,
     script: &str,
     cursor: &mut Option<usize>,
-    expanded: &str,
+    expanded: Option<&str>,
 ) -> String {
+    // Without SQLite's text there is nothing to line up against, so the cursor is lost too.
+    let Some(expanded) = expanded else {
+        *cursor = None;
+        return String::new();
+    };
     let names: Vec<&str> = (1..=stmt.parameter_count())
         .filter_map(|i| stmt.parameter_name(i))
         .collect();
