@@ -19,7 +19,7 @@ use dbento_app::value_view::{
 use dbento_core::{CellRef, EditValue, RelationKind};
 use gpui_kit::component::input::EditorState;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, Entity, Focusable as _, TestAppContext};
+use gpui_kit::{AppContext as _, Entity, Focusable as _, TestAppContext, VisualTestContext};
 
 const T: &str = "CREATE TABLE b(id INTEGER PRIMARY KEY, note TEXT); INSERT INTO b VALUES (1, 'n');";
 
@@ -1246,4 +1246,374 @@ fn a_replace_keeps_a_draft_begun_on_another_cell(cx: &mut TestAppContext) {
         "the other cell's draft stays"
     );
     assert!(pinned(cx, &o).is_some(), "still unapplied");
+}
+
+/// Closes or opens the value panel through the shell, as Ctrl+Shift+J does.
+fn toggle(cx: &mut TestAppContext, o: &Opened) {
+    o.shell.update(cx, |s, cx| s.toggle_value_panel(cx));
+    cx.run_until_parked();
+}
+const DROPPED: &str = "Unapplied draft dropped: the cell changed";
+
+#[gpui_kit::test]
+fn closing_and_reopening_the_panel_keeps_a_changed_draft_on_its_cell(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 4);
+    type_draft(cx, &o, "[1, 2, 3]");
+    let before = draft(cx, &o).expect("a draft").entity_id();
+    toggle(cx, &o);
+    assert!(!present(cx, o.win, "value-panel"));
+    assert_eq!(panel(cx, &o).read_with(cx, |p, _| p.drafts_total()), 1);
+    // The cursor moves while the panel is closed; the draft still pins its own cell.
+    select(cx, &o, 1, 3);
+    toggle(cx, &o);
+    settle(cx, &o);
+    assert_eq!(draft_text(cx, &o).as_deref(), Some("[1, 2, 3]"));
+    assert_eq!(
+        draft(cx, &o).map(|e| e.entity_id()),
+        Some(before),
+        "the same editor came back"
+    );
+    assert_eq!(pinned(cx, &o), Some(AT_J0));
+    assert_eq!(panel(cx, &o).read_with(cx, |p, _| p.showing()), Some(AT_J0));
+    assert!(present(cx, o.win, "value-panel-dirty"));
+    assert!(!present(cx, o.win, "value-panel-dropped"));
+    assert!(nothing_staged(cx, &o), "parking staged nothing");
+    press(cx, &o, "value-panel-apply");
+    assert_eq!(staged(cx, &o, 0, 4), text("[1, 2, 3]"));
+}
+
+#[gpui_kit::test]
+fn a_parked_draft_on_an_inserted_row_follows_it_when_an_earlier_row_goes(cx: &mut TestAppContext) {
+    let (o, m) = with_three_inserted(cx);
+    select(cx, &o, 1, 3);
+    type_draft(cx, &o, "NEW");
+    toggle(cx, &o);
+    assert!(m.update(cx, |m, cx| m.delete_at(GridRow::Inserted(0), cx)));
+    toggle(cx, &o);
+    settle(cx, &o);
+    assert_eq!(draft_text(cx, &o).as_deref(), Some("NEW"));
+    assert!(panel(cx, &o).update(cx, |p, cx| p.apply(cx)));
+    assert_eq!(inserted_notes(cx, &m), vec![text("NEW"), text("r2")]);
+}
+
+#[gpui_kit::test]
+fn a_new_run_while_parked_drops_the_draft_and_says_so(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 4);
+    type_draft(cx, &o, "[8]");
+    toggle(cx, &o);
+    o.run(cx, "SELECT 'zz' AS n");
+    o.idle(cx);
+    toggle(cx, &o);
+    settle(cx, &o);
+    assert_eq!(
+        label_of(cx, o.win, "value-panel-dropped").as_deref(),
+        Some(DROPPED)
+    );
+    assert_eq!(pinned(cx, &o), None);
+    assert!(!present(cx, o.win, "value-panel-dirty"));
+    assert_eq!(panel(cx, &o).read_with(cx, |p, _| p.drafts_total()), 0);
+    assert!(nothing_staged(cx, &o));
+}
+
+#[gpui_kit::test]
+fn a_cell_staged_from_the_grid_while_parked_drops_the_draft(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 3);
+    type_draft(cx, &o, "mine");
+    toggle(cx, &o);
+    let m = o.model(cx);
+    assert!(m.update(cx, |m, cx| m.stage_cell(0, 3, "grid", cx)));
+    toggle(cx, &o);
+    settle(cx, &o);
+    assert_eq!(
+        label_of(cx, o.win, "value-panel-dropped").as_deref(),
+        Some(DROPPED)
+    );
+    assert_eq!(pinned(cx, &o), None);
+    assert_eq!(
+        draft_text(cx, &o).as_deref(),
+        Some("grid"),
+        "a fresh draft over the staged value"
+    );
+    assert_eq!(staged(cx, &o, 0, 3), text("grid"));
+    assert_eq!(panel(cx, &o).read_with(cx, |p, _| p.drafts_total()), 0);
+}
+
+#[gpui_kit::test]
+fn a_parked_draft_waits_out_a_save_and_comes_back(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    let m = o.model(cx);
+    assert!(m.update(cx, |m, cx| m.stage_cell(1, 1, "other", cx)));
+    select(cx, &o, 0, 4);
+    type_draft(cx, &o, "[6]");
+    toggle(cx, &o);
+    assert!(m.update(cx, |m, cx| m.save(cx)), "the save starts");
+    wait_prompt(cx, &m);
+    toggle(cx, &o);
+    settle(cx, &o);
+    assert_eq!(pinned(cx, &o), None, "no restore while saving");
+    assert!(!present(cx, o.win, "value-panel-dropped"));
+    assert_eq!(panel(cx, &o).read_with(cx, |p, _| p.drafts_total()), 1);
+    m.update(cx, |m, cx| m.rollback(cx));
+    wait_idle(cx, &m);
+    settle(cx, &o);
+    assert_eq!(pinned(cx, &o), Some(AT_J0));
+    assert_eq!(draft_text(cx, &o).as_deref(), Some("[6]"));
+    assert_eq!(staged(cx, &o, 0, 4), None);
+}
+
+fn new_tab(cx: &mut TestAppContext, o: &Opened) {
+    let shell = o.shell.clone();
+    cx.update_window(o.win, |_, w, cx| shell.update(cx, |s, cx| s.new_tab(w, cx)))
+        .unwrap();
+    cx.run_until_parked();
+}
+
+fn active_id(cx: &mut TestAppContext, o: &Opened) -> gpui_kit::EntityId {
+    o.shell.read_with(cx, |s, _| s.tab().unwrap().entity_id())
+}
+
+fn activate_id(cx: &mut TestAppContext, o: &Opened, id: gpui_kit::EntityId) {
+    let shell = o.shell.clone();
+    cx.update_window(o.win, |_, w, cx| {
+        shell.update(cx, |s, cx| {
+            let ix = s.tabs().iter().position(|t| t.entity_id() == id).unwrap();
+            s.activate(ix, w, cx)
+        })
+    })
+    .unwrap();
+    settle(cx, o);
+}
+
+#[gpui_kit::test]
+fn switching_tabs_and_back_keeps_a_changed_draft(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 4);
+    type_draft(cx, &o, "[4]");
+    let a = active_id(cx, &o);
+    assert_eq!(
+        panel(cx, &o).read_with(cx, |p, _| p.drafts_for(a)),
+        1,
+        "a live draft counts"
+    );
+    new_tab(cx, &o);
+    let b = active_id(cx, &o);
+    assert!(present(cx, o.win, "value-panel-empty"));
+    assert!(!present(cx, o.win, "value-panel-dirty"));
+    assert_eq!(
+        panel(cx, &o).read_with(cx, |p, _| (
+            p.drafts_for(a),
+            p.drafts_for(b),
+            p.drafts_total()
+        )),
+        (1, 0, 1)
+    );
+    activate_id(cx, &o, a);
+    assert_eq!(draft_text(cx, &o).as_deref(), Some("[4]"));
+    assert_eq!(pinned(cx, &o), Some(AT_J0));
+    assert!(nothing_staged(cx, &o));
+}
+
+#[gpui_kit::test]
+fn drop_tab_forgets_a_parked_draft(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 4);
+    type_draft(cx, &o, "[5]");
+    let a = active_id(cx, &o);
+    new_tab(cx, &o);
+    panel(cx, &o).update(cx, |p, _| p.drop_tab(a));
+    assert_eq!(panel(cx, &o).read_with(cx, |p, _| p.drafts_total()), 0);
+    activate_id(cx, &o, a);
+    assert_eq!(pinned(cx, &o), None);
+    assert_eq!(
+        draft_text(cx, &o).as_deref(),
+        Some("[1,2]"),
+        "a fresh draft"
+    );
+    assert!(
+        !present(cx, o.win, "value-panel-dropped"),
+        "a forgotten draft says nothing"
+    );
+}
+
+#[gpui_kit::test]
+fn drop_all_forgets_live_and_parked_drafts(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 4);
+    type_draft(cx, &o, "[5]");
+    new_tab(cx, &o);
+    let a = o.shell.read_with(cx, |s, _| s.tabs()[0].entity_id());
+    activate_id(cx, &o, a);
+    assert_eq!(pinned(cx, &o), Some(AT_J0), "restored live");
+    new_tab(cx, &o);
+    activate_id(cx, &o, a);
+    panel(cx, &o).update(cx, |p, cx| p.drop_all(cx));
+    assert_eq!(panel(cx, &o).read_with(cx, |p, _| p.drafts_total()), 0);
+    assert_eq!(pinned(cx, &o), None);
+}
+
+/// Asks to close tab `ix` and returns the question's detail once it is on screen.
+fn ask_close_tab(cx: &mut TestAppContext, o: &Opened, ix: usize) -> Option<String> {
+    let shell = o.shell.clone();
+    cx.update_window(o.win, |_, w, cx| {
+        shell.update(cx, |s, cx| s.close_tab_at(ix, w, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    wait_real(cx, "the question", |cx| {
+        present(cx, o.win, "confirm-dialog")
+    });
+    label_of(cx, o.win, "confirm-detail")
+}
+const TAB_DROPS: &str = "Closing the tab drops an unapplied value panel draft.";
+
+#[gpui_kit::test]
+fn closing_a_tab_with_only_a_draft_asks_and_drops_it(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 4);
+    type_draft(cx, &o, "[3]");
+    toggle(cx, &o);
+    assert_eq!(
+        ask_close_tab(cx, &o, 0).as_deref(),
+        Some(TAB_DROPS),
+        "a parked draft asks"
+    );
+    click_id(cx, o.win, "discard-keep");
+    toggle(cx, &o);
+    settle(cx, &o);
+    assert_eq!(
+        ask_close_tab(cx, &o, 0).as_deref(),
+        Some(TAB_DROPS),
+        "a live draft asks"
+    );
+    click_id(cx, o.win, "discard-close");
+    assert_eq!(o.shell.read_with(cx, |s, _| s.tabs().len()), 0);
+    assert_eq!(
+        panel(cx, &o).read_with(cx, |p, _| p.drafts_total()),
+        0,
+        "the closed tab's draft went"
+    );
+}
+
+#[gpui_kit::test]
+fn closing_other_tabs_counts_a_parked_draft(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 4);
+    type_draft(cx, &o, "[2]");
+    new_tab(cx, &o);
+    let keep = o.shell.read_with(cx, |s, _| s.active().unwrap());
+    let shell = o.shell.clone();
+    cx.update_window(o.win, |_, w, cx| {
+        shell.update(cx, |s, cx| s.close_tabs_except(Some(keep), w, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    wait_real(cx, "the question", |cx| {
+        present(cx, o.win, "confirm-dialog")
+    });
+    assert_eq!(
+        label_of(cx, o.win, "confirm-detail").as_deref(),
+        Some(TAB_DROPS)
+    );
+    click_id(cx, o.win, "discard-close");
+    assert_eq!(o.shell.read_with(cx, |s, _| s.tabs().len()), 1);
+    assert_eq!(panel(cx, &o).read_with(cx, |p, _| p.drafts_total()), 0);
+}
+
+#[gpui_kit::test]
+fn closing_the_window_with_only_a_parked_draft_asks(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 4);
+    type_draft(cx, &o, "[7]");
+    toggle(cx, &o);
+    let mut v = VisualTestContext::from_window(o.win, cx);
+    assert!(!v.simulate_close(), "the question holds the window");
+    wait_real(cx, "the question", |cx| {
+        present(cx, o.win, "confirm-dialog")
+    });
+    assert_eq!(
+        label_of(cx, o.win, "confirm-detail").as_deref(),
+        Some("Closing Dbento drops an unapplied value panel draft.")
+    );
+}
+
+#[gpui_kit::test]
+fn switching_workspaces_with_only_a_draft_asks(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 4);
+    type_draft(cx, &o, "[9]");
+    let other_ws = support::fixture("", "");
+    let other = other_ws.dir.path().to_path_buf();
+    let shell = o.shell.clone();
+    cx.update_window(o.win, |_, w, cx| {
+        shell.update(cx, |s, cx| s.switch_workspace(other, w, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    wait_real(cx, "the question", |cx| present(cx, o.win, "discard-close"));
+    assert_eq!(
+        label_of(cx, o.win, "confirm-detail").as_deref(),
+        Some("Switching workspaces drops an unapplied value panel draft.")
+    );
+    click_id(cx, o.win, "discard-keep");
+    assert_eq!(draft_text(cx, &o).as_deref(), Some("[9]"));
+}
+
+#[gpui_kit::test]
+fn a_workspace_switch_leaves_no_phantom_draft(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 4);
+    type_draft(cx, &o, "[1]");
+    new_tab(cx, &o); // one parked draft, plus the active empty tab
+    let shell = o.shell.clone();
+    let first = support::fixture("", "");
+    let to = first.dir.path().to_path_buf();
+    cx.update_window(o.win, |_, w, cx| {
+        shell.update(cx, |s, cx| s.switch_workspace(to, w, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    wait_real(cx, "the question", |cx| present(cx, o.win, "discard-close"));
+    click_id(cx, o.win, "discard-close");
+    assert_eq!(panel(cx, &o).read_with(cx, |p, _| p.drafts_total()), 0);
+    // Nothing is at risk now, so a second switch asks nothing.
+    let second = support::fixture("", "");
+    let to = second.dir.path().to_path_buf();
+    cx.update_window(o.win, |_, w, cx| {
+        shell.update(cx, |s, cx| s.switch_workspace(to, w, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        !present(cx, o.win, "confirm-dialog"),
+        "a phantom draft asked"
+    );
+}
+
+#[gpui_kit::test]
+fn closing_other_tabs_keeps_the_kept_tabs_draft(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 4);
+    type_draft(cx, &o, "[2]");
+    let a = active_id(cx, &o);
+    new_tab(cx, &o);
+    activate_id(cx, &o, a);
+    let keep = o.shell.read_with(cx, |s, _| s.active().unwrap());
+    let shell = o.shell.clone();
+    cx.update_window(o.win, |_, w, cx| {
+        shell.update(cx, |s, cx| s.close_tabs_except(Some(keep), w, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        !present(cx, o.win, "confirm-dialog"),
+        "the closing tab holds nothing"
+    );
+    assert_eq!(o.shell.read_with(cx, |s, _| s.tabs().len()), 1);
+    settle(cx, &o);
+    assert_eq!(pinned(cx, &o), Some(AT_J0));
+    assert_eq!(draft_text(cx, &o).as_deref(), Some("[2]"));
+    assert_eq!(panel(cx, &o).read_with(cx, |p, _| p.drafts_total()), 1);
 }
