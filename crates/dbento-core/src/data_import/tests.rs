@@ -983,3 +983,138 @@ mod json_split {
         }
     }
 }
+
+mod json_records {
+    use crate::data_import::json::JsonRecords;
+    use crate::data_import::{Cell, JsonLayout, ReadError};
+
+    type Got = Result<Vec<(u64, Vec<(String, Cell)>)>, ReadError>;
+    fn records(input: &[u8], layout: JsonLayout) -> Got {
+        let mut r = JsonRecords::new(input, layout, 0);
+        let mut out = Vec::new();
+        while let Some(x) = r.next_record() {
+            let x = x?;
+            out.push((x.line, x.entries));
+        }
+        Ok(out)
+    }
+    fn text(s: &str) -> Cell {
+        Cell::Text(s.to_owned())
+    }
+    fn kv(k: &str, c: Cell) -> (String, Cell) {
+        (k.to_owned(), c)
+    }
+
+    #[test]
+    fn values_become_cells_and_keep_their_source_text() {
+        let got = records(
+            br#"[{"s": "a\"b\u00e9", "n": 12345678901234567890.123456789, "e": 1E400, "z": null, "t": true, "f": false, "o": {"x": [1, 2]}, "a": [ ]}]"#,
+            JsonLayout::Array,
+        );
+        let entries = vec![
+            kv("s", text("a\"b\u{e9}")),
+            kv("n", text("12345678901234567890.123456789")),
+            kv("e", text("1E400")),
+            kv("z", Cell::Null),
+            kv("t", Cell::Bool(true)),
+            kv("f", Cell::Bool(false)),
+            kv("o", text("{\"x\": [1, 2]}")),
+            kv("a", text("[ ]")),
+        ];
+        assert_eq!(got, Ok(vec![(1, entries)]));
+    }
+
+    #[test]
+    fn json_lines_skip_blank_lines_trim_cr_and_count_lines() {
+        let got = records(
+            b"{\"id\": 1}\r\n\r\n   \n{\"id\": 2}\n{\"id\": 3}",
+            JsonLayout::Lines,
+        );
+        let id = |n: &str| vec![kv("id", text(n))];
+        assert_eq!(got, Ok(vec![(1, id("1")), (4, id("2")), (5, id("3"))]));
+    }
+
+    #[test]
+    fn each_record_must_be_one_object_with_unique_keys() {
+        for (line, found) in [
+            ("[1]", "array"),
+            ("\"x\"", "string"),
+            ("-2", "number"),
+            ("true", "boolean"),
+            ("null", "null"),
+        ] {
+            assert_eq!(
+                records(line.as_bytes(), JsonLayout::Lines),
+                Err(ReadError::NotAnObject { found }),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            records(b"[{\"a\": 1}, 2]", JsonLayout::Array),
+            Err(ReadError::NotAnObject { found: "number" })
+        );
+        assert_eq!(
+            records(br#"{"a": 1, "\u0061": 2}"#, JsonLayout::Lines),
+            Err(ReadError::DuplicateKey { key: "a".into() })
+        );
+        let many = |n: usize| {
+            let keys: Vec<String> = (0..n).map(|i| format!("\"k{i}\": 1")).collect();
+            format!("{{{}}}", keys.join(", "))
+        };
+        assert!(records(many(4096).as_bytes(), JsonLayout::Lines).is_ok());
+        assert_eq!(
+            records(many(4097).as_bytes(), JsonLayout::Lines),
+            Err(ReadError::TooManyKeys { limit: 4096 })
+        );
+    }
+
+    #[test]
+    fn bad_json_names_its_line_and_ends_the_read() {
+        let mut r = JsonRecords::new(&b"{\"a\": 1}\n\n{\"a\":\n"[..], JsonLayout::Lines, 0);
+        assert!(r.next_record().unwrap().is_ok());
+        let Some(Err(ReadError::InvalidJson { message })) = r.next_record() else {
+            panic!("expected bad JSON")
+        };
+        assert!(message.starts_with("EOF while parsing"), "{message}");
+        assert_eq!(r.line(), 3);
+        assert_eq!(r.next_record(), None);
+        let Err(ReadError::InvalidJson { message }) = records(b"{\"a\": 1} x", JsonLayout::Lines)
+        else {
+            panic!()
+        };
+        assert!(message.starts_with("trailing characters"), "{message}");
+    }
+
+    #[test]
+    fn invalid_utf8_and_size_and_depth_are_refused_with_offsets() {
+        assert_eq!(
+            records(b"{\"a\":1}\n{\"a\":\"\xff\"}\n", JsonLayout::Lines),
+            Err(ReadError::InvalidUtf8 { offset: 14 })
+        );
+        assert_eq!(
+            records(b"[{\"a\":\"\xff\"}]", JsonLayout::Array),
+            Err(ReadError::InvalidUtf8 { offset: 7 })
+        );
+        let mut r = JsonRecords::new(&b"{\"a\":\"\xff\"}"[..], JsonLayout::Lines, 3);
+        assert_eq!(
+            r.next_record(),
+            Some(Err(ReadError::InvalidUtf8 { offset: 9 })),
+            "offsets count from start"
+        );
+        let mut r = JsonRecords::new(&b"{\"a\":1}\n{\"a\":123}\n"[..], JsonLayout::Lines, 0)
+            .with_record_limit(8);
+        assert!(r.next_record().unwrap().is_ok());
+        assert_eq!(
+            r.next_record(),
+            Some(Err(ReadError::RecordTooLarge { limit: 8 }))
+        );
+        let deep = |n: usize| format!("{{\"a\": {}{}}}", "[".repeat(n), "]".repeat(n));
+        assert!(records(deep(127).as_bytes(), JsonLayout::Lines).is_ok());
+        assert_eq!(
+            records(deep(128).as_bytes(), JsonLayout::Lines),
+            Err(ReadError::InvalidJson {
+                message: "the record nests deeper than 128 levels".into()
+            })
+        );
+    }
+}

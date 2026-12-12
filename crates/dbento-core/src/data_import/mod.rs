@@ -80,6 +80,21 @@ pub enum JsonLayout {
     Lines,
 }
 
+/// One value read from a file: CSV gives NULL or text, JSON may also give a boolean.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the import run is the caller and is not wired in yet"
+    )
+)]
+pub(crate) enum Cell {
+    Null,
+    Text(String),
+    Bool(bool),
+}
+
 /// The first records of a file, as the import would read them.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,6 +162,24 @@ pub enum ReadError {
     /// A JSON array file does not start with an array.
     #[error("the file is not a JSON array; choose JSON Lines for one object per line")]
     NotAnArray,
+    /// A JSON record is some other value than an object.
+    #[error("the record is a JSON {found}, not an object")]
+    NotAnObject {
+        /// The kind of value found: array, string, number, boolean or null.
+        found: &'static str,
+    },
+    /// A JSON record names one key twice.
+    #[error("the record has the key \"{key}\" twice")]
+    DuplicateKey {
+        /// The repeated key, unescaped.
+        key: String,
+    },
+    /// The JSON keys pass the column limit.
+    #[error("the file has more than {limit} distinct keys")]
+    TooManyKeys {
+        /// The most keys allowed.
+        limit: usize,
+    },
     /// The delimiter or quote cannot be used.
     #[error("invalid CSV options: {0}")]
     InvalidOptions(&'static str),
