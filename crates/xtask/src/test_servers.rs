@@ -531,3 +531,29 @@ fn feed(runtime: &str, args: &[&str], input: &str) -> Result<bool> {
 fn as_strs(args: &[String]) -> Vec<&str> {
     args.iter().map(String::as_str).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_docker_hub_test_server_is_in_the_pre_pull_list() {
+        let list = include_str!("../../dbento-testkit/images.txt");
+        let listed: Vec<&str> = list.lines().map(str::trim).collect();
+        for engine in [
+            Engine::Postgres,
+            Engine::Mysql,
+            Engine::Mariadb,
+            Engine::Mongo,
+            Engine::Redis,
+            Engine::Dynamo,
+            Engine::Surreal,
+        ] {
+            let image = engine.image();
+            assert!(
+                listed.contains(&image.as_str()),
+                "{image} missing from images.txt"
+            );
+        }
+    }
+}

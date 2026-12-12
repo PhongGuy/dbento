@@ -60,6 +60,10 @@ jobs:
         run: cargo install --locked cargo-about --version 0.9.3 --features cli
       - name: Install cargo-deny
         run: cargo install --locked cargo-deny --version 0.20.2
+      # Docker Hub rate-limits anonymous pulls from shared runners; pull the test images up front.
+      - name: Pull test images
+        run: scripts/pull-test-images.sh
+        timeout-minutes: 20
       - name: Gate
         run: make LOCKED=--locked workflows-lint script-test check icons-check windows-check notices-check
 
@@ -161,6 +165,10 @@ jobs:
           cargo install --locked gpui-pilot
           --git https://github.com/PhongGuy/gpui-pilot
           --rev 3271f5f432bea372eb2e55f1d0c088a220394c56
+      # Docker Hub rate-limits anonymous pulls from shared runners; pull the test images up front.
+      - name: Pull test images
+        run: scripts/pull-test-images.sh
+        timeout-minutes: 20
       - name: Pilot scenarios
         run: make LOCKED=--locked PILOT_SKIP="$PILOT_SKIP" pilot-check
 
