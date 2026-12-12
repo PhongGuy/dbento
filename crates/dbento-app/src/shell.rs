@@ -950,6 +950,14 @@ impl Shell {
             Some(q) => q.dialog.close(window, cx),
             None => {}
         }
+        // Open transactions are settled before anything else is asked; the close then starts over.
+        let open = open_txns(self.tabs.iter(), cx);
+        if !open.is_empty() {
+            self.ask_txn(open, "Closing Dbento", window, cx, |shell, window, cx| {
+                shell.title_close(window, cx)
+            });
+            return false;
+        }
         if !self.close_confirmed {
             let lost = self.flush_drafts(cx);
             let staged = self.staged_total(cx);
@@ -3030,6 +3038,24 @@ impl Shell {
             .filter(|(ix, _)| Some(*ix) != keep)
             .map(|(_, t)| t)
             .collect();
+        // As in `close_tab_at`, open transactions are settled first and the close starts over.
+        let open = open_txns(closing.iter().copied(), cx);
+        if !open.is_empty() {
+            let keep_id = keep.and_then(|ix| self.tabs.get(ix)).map(|t| t.entity_id());
+            return self.ask_txn(
+                open,
+                "Closing these tabs",
+                window,
+                cx,
+                move |shell, w, cx| {
+                    let keep =
+                        keep_id.and_then(|id| shell.tabs.iter().position(|t| t.entity_id() == id));
+                    if keep_id.is_none() || keep.is_some() {
+                        shell.close_tabs_except(keep, w, cx);
+                    }
+                },
+            );
+        }
         // As in `close_tab_at`, a tab whose apply prompt is open rolls back without asking.
         let staged: usize = closing
             .iter()
@@ -3341,6 +3367,13 @@ impl Shell {
             Some(_) => "Switching workspaces",
             None => "Closing the workspace",
         };
+        // Open transactions are settled first; the switch then starts over and asks the rest.
+        let open = open_txns(self.tabs.iter(), cx);
+        if !open.is_empty() {
+            return self.ask_txn(open, verb, window, cx, move |shell, window, cx| {
+                shell.switch_to(target, window, cx)
+            });
+        }
         self.guard_discard(verb, window, cx, move |shell, window, cx| {
             shell.enter(target, window, cx);
         });
@@ -4048,8 +4081,9 @@ impl Shell {
     }
 
     /// Asks Commit, Roll back or Cancel for the open transactions of `tabs`; Commit or Roll
-    /// back ends each, and `then` runs only once every one has ended. Cancel or a failed end
-    /// runs nothing. Commit is offered only while every tab can commit.
+    /// back ends each, and `then` runs only once every one has ended. Cancel runs nothing; a
+    /// tab that refuses or fails to end is named in an error instead. Commit is offered only
+    /// while every tab can commit.
     fn ask_txn(
         &mut self,
         tabs: Vec<Entity<QueryTab>>,
@@ -4103,36 +4137,54 @@ impl Shell {
         );
         self.txn_asking = true;
         let tabs: Vec<WeakEntity<QueryTab>> = tabs.iter().map(Entity::downgrade).collect();
+        let action = action.to_owned();
         cx.spawn_in(window, async move |this, cx| {
             let commit = match reply.recv().await {
                 Ok(1) => Some(false),
                 Ok(2) => Some(true),
                 Ok(_) | Err(_) => None,
             };
-            // Ask every tab to end; one that can no longer end its open block fails the lot.
-            let ends = commit.and_then(|commit| {
-                this.update(cx, |_, cx| {
-                    let mut ends = Vec::new();
-                    for tab in tabs.iter().filter_map(WeakEntity::upgrade) {
-                        let model = tab.read(cx).model().clone();
-                        if !model.read(cx).txn().open() {
-                            continue;
-                        }
-                        ends.push(model.update(cx, |m, cx| m.end_txn(commit, cx))?);
-                    }
-                    Some(ends)
-                })
-                .ok()
-                .flatten()
-            });
-            let mut ended = ends.is_some();
-            for end in ends.unwrap_or_default() {
-                ended &= end.recv().await == Ok(TxnOutcome::Ended);
+            // Every tab is asked to end, so a refusal never stops the loop partway; a tab that
+            // refuses or fails is named in an error and `then` does not run.
+            let ends: Vec<(String, Option<async_channel::Receiver<TxnOutcome>>)> = match commit {
+                None => Vec::new(),
+                Some(commit) => this
+                    .update(cx, |_, cx| {
+                        let live: Vec<_> = tabs.iter().filter_map(WeakEntity::upgrade).collect();
+                        open_txns(live.iter(), cx)
+                            .into_iter()
+                            .map(|tab| {
+                                let model = tab.read(cx).model().clone();
+                                let end = model.update(cx, |m, cx| m.end_txn(commit, cx));
+                                (tab.read(cx).title(), end)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            };
+            let mut failed = Vec::new();
+            for (title, end) in ends {
+                let ended = match end {
+                    Some(end) => end.recv().await == Ok(TxnOutcome::Ended),
+                    None => false,
+                };
+                if !ended {
+                    failed.push(title);
+                }
             }
             let _ = this.update_in(cx, |shell, window, cx| {
                 shell.txn_asking = false;
-                if ended {
+                if commit.is_none() {
+                    return;
+                }
+                if failed.is_empty() {
                     then(shell, window, cx);
+                } else {
+                    let detail = format!(
+                        "{action} did not go ahead: {} could not commit or roll back.",
+                        failed.join(", ")
+                    );
+                    show_error("Transaction not ended", detail, window, cx);
                 }
             });
         })
@@ -5472,6 +5524,18 @@ impl Shell {
     /// then disconnects those tabs and catalogs; children share the parent's credentials. Close drops the staged edits and cancels the statements; the tabs
     /// stay open and reconnect on their next run.
     pub fn disconnect(&mut self, conn: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // Open transactions on `conn` are settled first; the disconnect then starts over.
+        let on_conn = self
+            .tabs
+            .iter()
+            .filter(|t| runs_on(&t.read(cx).model().read(cx).spec().connection, conn));
+        let open = open_txns(on_conn, cx);
+        if !open.is_empty() {
+            let conn = conn.to_owned();
+            return self.ask_txn(open, "Disconnecting", window, cx, move |shell, w, cx| {
+                shell.disconnect(&conn, w, cx)
+            });
+        }
         let ask = format!("Disconnect {conn}?");
         let Some((title, detail)) = self.retire_question(conn, ask, "Disconnecting", cx) else {
             return self.disconnect_now(conn, cx);
@@ -8839,6 +8903,14 @@ fn recent_file_status(files: &[RecentFile]) -> Vec<(RecentFile, bool)> {
 // Whether `tab`'s session holds an open transaction, healthy or failed.
 fn txn_open(tab: &Entity<QueryTab>, cx: &App) -> bool {
     tab.read(cx).model().read(cx).txn().open()
+}
+
+// The tabs among `tabs` whose session holds an open transaction.
+fn open_txns<'a>(
+    tabs: impl Iterator<Item = &'a Entity<QueryTab>>,
+    cx: &App,
+) -> Vec<Entity<QueryTab>> {
+    tabs.filter(|t| txn_open(t, cx)).cloned().collect()
 }
 
 // The transaction question's title and detail for the tabs titled `titles`: both of two,
