@@ -39,6 +39,10 @@ use crate::settings;
 use crate::ssh::{connect_message, failure_text, not_trusted_text, unknown_key};
 use crate::staged::{self, EditHistory, GridRow, StagedEdits};
 use crate::tokio_bridge;
+use crate::txn::{self, TabTxn, TxnClock};
+use dbento_core::TransactionMode;
+
+mod tab_txn;
 
 /// The row limits the `row-limit` button cycles through; None leaves only the memory budget.
 pub const ROW_LIMITS: [Option<u64>; 5] = [
@@ -466,6 +470,12 @@ pub struct TabModel {
     append: Option<Append>,
     /// Committed updates waiting for the commit's re-run to start.
     kept_next: Vec<KeptRow>,
+    /// The tab's manual transaction: mode, last report and idle clock.
+    txn: TabTxn,
+    /// The wall clock the idle rollback reads.
+    clock: TxnClock,
+    /// Ticks the idle clock while a transaction is open.
+    txn_ticker: Option<Task<()>>,
     /// The current run's candidates, checked against its first statement's complete rows.
     kept_check: Vec<KeptRow>,
     /// Committed rows the commit's complete re-run no longer loads; `kept_rows`.
@@ -573,6 +583,10 @@ impl TabModel {
 
     /// A tab whose runners use `tuning`; `new` uses the default.
     pub fn with_tuning(spec: RunnerSpec, tuning: RunnerTuning) -> Self {
+        let mode = spec
+            .workspace
+            .connection(&spec.connection)
+            .map_or(TransactionMode::Auto, |c| c.transaction_mode());
         TabModel {
             spec,
             runner: None,
@@ -644,6 +658,9 @@ impl TabModel {
             discards: 0,
             append: None,
             kept_next: Vec::new(),
+            txn: TabTxn::new(mode),
+            clock: txn::system_clock(),
+            txn_ticker: None,
             kept_check: Vec::new(),
             kept: Vec::new(),
             conflicts: Vec::new(),
@@ -706,7 +723,7 @@ impl TabModel {
                 limits: self.limits,
                 confirm_writes: self.confirms_writes(),
                 params,
-                manual: false,
+                manual: self.manual_run(),
             });
         }
         cx.notify();
@@ -1063,6 +1080,7 @@ impl TabModel {
         self.cap = None;
         self.spec.workspace = workspace;
         self.spec.connection = name.to_owned();
+        self.txn.set_mode(self.default_txn_mode());
         self.epoch += 1;
         // A different connection never had the old session's settings to lose.
         self.lost_settings = false;
@@ -1116,6 +1134,7 @@ impl TabModel {
         self.message_task = None;
         self.groups_task = None;
         self.pending_task = None;
+        self.txn_gone();
         self.flush_history(cx);
         cx.notify();
         Closing(events)
@@ -1182,6 +1201,7 @@ impl TabModel {
                 self.failure = None;
                 // No statement of a dead runner ends by itself, so none may stay "running".
                 self.finish_unfinished(StopReason::Lost);
+                self.txn_gone();
             }
             // A read-only session closing to end a cut result is routine, not news.
             Event::Disconnected { reason } => {
@@ -1192,6 +1212,13 @@ impl TabModel {
                     self.notice = Some(reason);
                 }
             }
+            Event::Transaction {
+                state,
+                statements,
+                since,
+            } => self.txn_reported(state, statements, since),
+            Event::TransactionLost { statements } => self.txn_lost(statements),
+            Event::TransactionFailed { message, .. } => self.txn_failed(message),
             Event::SettleFailed { message } => {
                 // A failed commit after the run must not leave its last statement shown as Ok.
                 if self.append.is_none()
@@ -1457,9 +1484,6 @@ impl TabModel {
             | Event::RunDone { .. }
             | Event::SettingsLost { .. }
             | Event::Target { .. }
-            | Event::Transaction { .. }
-            | Event::TransactionLost { .. }
-            | Event::TransactionFailed { .. }
             | Event::Settling { .. } => {}
         }
     }
@@ -2808,7 +2832,7 @@ impl TabModel {
     /// behind `apply_prompt`; a rejected batch sets the banner and row marks. A parked stream
     /// is stopped first (`Stopping`). False when `can_save` is not.
     pub fn save(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.fence.is_some() || !self.can_save() {
+        if self.fence.is_some() || !self.can_save() || self.save_refused_in_txn(cx) {
             return false;
         }
         self.banner = None;
@@ -4250,6 +4274,7 @@ impl TabModel {
                     m.flush_history(cx);
                     m.flush_browse(cx);
                     m.flush_save(cx);
+                    m.flush_txn(cx);
                     m.flush_stale(cx);
                     m.flush_target();
                     m.flush_follow(cx);
