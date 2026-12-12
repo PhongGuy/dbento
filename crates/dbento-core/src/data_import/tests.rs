@@ -1225,6 +1225,14 @@ mod json_keys {
             preview_file(&path, &json(JsonLayout::Array), 20),
             Err(ReadError::NotAnArray)
         );
+        // Key discovery reads past the shown rows, so a bad record there still fails the preview.
+        let mut late: Vec<String> = (1..=30).map(|i| format!("{{\"id\":{i}}}")).collect();
+        late[24] = "[1]".into();
+        let (_d, path) = file_named("in.jsonl", &lines(&late));
+        assert_eq!(
+            preview_file(&path, &json(JsonLayout::Lines), 20),
+            Err(ReadError::NotAnObject { found: "array" })
+        );
         let (_d, path) = file_named("in.json", &utf16("[{\"id\": 1}]", true));
         assert_eq!(
             preview_file(&path, &json(JsonLayout::Array), 20)
