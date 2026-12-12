@@ -1,11 +1,12 @@
-//! The import dialog's model: the CSV options, the file preview, the per-column mapping and
+//! The import dialog's model: the format, encoding and reader options, the file preview, the per-column mapping and
 //! the words the import flow shows. GPUI-free; the dialog view drives it.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use dbento_core::data_import::{
-    ColumnMapping, CsvOptions, FileFormat, ImportRequest, NullMarker, Preview, ReadError,
+    ColumnMapping, CsvOptions, ExtraKey, FileFormat, ImportRequest, JsonLayout, JsonOptions,
+    MissingKey, NullMarker, Preview, ReadError, TextEncoding,
 };
 use dbento_core::{EditTarget, EditValue, RelationRef, display_sql};
 
@@ -15,6 +16,28 @@ use crate::staged::production_note;
 
 /// Data records the preview reads.
 pub const PREVIEW_ROWS: usize = 20;
+
+/// How the file holds its records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormatChoice {
+    /// Delimited text.
+    Csv,
+    /// One JSON array of objects.
+    JsonArray,
+    /// One JSON object per line.
+    JsonLines,
+}
+
+impl FormatChoice {
+    /// The choice a file format stands for; any format the dialog cannot offer reads as CSV.
+    pub fn of(format: &FileFormat) -> Self {
+        match format {
+            FileFormat::Json(o) if o.layout == JsonLayout::Lines => Self::JsonLines,
+            FileFormat::Json(_) => Self::JsonArray,
+            FileFormat::Csv(_) | _ => Self::Csv,
+        }
+    }
+}
 
 /// The byte between fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +75,14 @@ pub enum NullChoice {
 /// One import being set up: a file, the table it fills, how the file reads and which file
 /// column fills which table column.
 pub struct ImportForm {
+    /// How the file holds its records.
+    pub kind: FormatChoice,
+    /// The file's text encoding, for every format.
+    pub encoding: TextEncoding,
+    /// JSON: a record without a mapped key reads NULL there instead of failing.
+    pub missing_null: bool,
+    /// JSON: a key outside the previewed columns is skipped instead of failing.
+    pub ignore_extra: bool,
     /// The first record names the columns.
     pub header: bool,
     /// The byte between fields.
@@ -70,6 +101,10 @@ impl ImportForm {
     /// A form for `path` into `target` with dbento's own CSV defaults and no preview yet.
     pub fn new(path: PathBuf, target: EditTarget) -> Self {
         Self {
+            kind: FormatChoice::Csv,
+            encoding: TextEncoding::auto(),
+            missing_null: false,
+            ignore_extra: false,
             header: true,
             delimiter: Delimiter::Comma,
             quote: Quote::Double,
@@ -78,6 +113,14 @@ impl ImportForm {
             target,
             preview: None,
             mapping: Vec::new(),
+        }
+    }
+
+    /// [`Self::new`] with the format preset to `guess`, the format the file most likely has.
+    pub fn guessed(path: PathBuf, target: EditTarget, guess: &FileFormat) -> Self {
+        Self {
+            kind: FormatChoice::of(guess),
+            ..Self::new(path, target)
         }
     }
 
@@ -91,9 +134,10 @@ impl ImportForm {
         &self.target
     }
 
-    /// The reader options the form's choices stand for.
+    /// The CSV reader options the form's choices stand for.
     pub fn csv_options(&self) -> CsvOptions {
         let mut options = CsvOptions::default();
+        options.encoding = self.encoding;
         options.header = self.header;
         options.delimiter = match self.delimiter {
             Delimiter::Comma => b',',
@@ -113,16 +157,44 @@ impl ImportForm {
         options
     }
 
-    /// The file format the form's choices stand for.
-    pub fn format(&self) -> FileFormat {
-        FileFormat::Csv(self.csv_options())
+    /// The JSON reader options the form's choices stand for.
+    pub fn json_options(&self) -> JsonOptions {
+        let mut options = JsonOptions::default();
+        options.layout = if self.kind == FormatChoice::JsonLines {
+            JsonLayout::Lines
+        } else {
+            JsonLayout::Array
+        };
+        options.encoding = self.encoding;
+        options.missing = if self.missing_null {
+            MissingKey::Null
+        } else {
+            MissingKey::Error
+        };
+        options.extra = if self.ignore_extra {
+            ExtraKey::Ignore
+        } else {
+            ExtraKey::Error
+        };
+        options
     }
 
-    /// Stores the preview and resets the mapping: by_name with a header, else by_position.
+    /// The file format the form's choices stand for.
+    pub fn format(&self) -> FileFormat {
+        match self.kind {
+            FormatChoice::Csv => FileFormat::Csv(self.csv_options()),
+            FormatChoice::JsonArray | FormatChoice::JsonLines => {
+                FileFormat::Json(self.json_options())
+            }
+        }
+    }
+
+    /// Stores the preview and resets the mapping: by_name with a header or JSON keys, else
+    /// by_position.
     pub fn set_preview(&mut self, preview: Result<Preview, ReadError>) {
         self.mapping = match &preview {
             Ok(p) => {
-                let mapping = if self.header {
+                let mapping = if self.header || self.kind != FormatChoice::Csv {
                     ColumnMapping::by_name(p, &self.target)
                 } else {
                     ColumnMapping::by_position(p, &self.target)
@@ -205,7 +277,8 @@ impl ImportForm {
             self.format(),
             self.target.relation().clone(),
             mapping,
-        ))
+        )
+        .with_columns(self.file_columns().to_vec()))
     }
 }
 

@@ -1,15 +1,17 @@
-//! The import dialog: the CSV options, a preview of the file and the per-column mapping, around
-//! one [`ImportForm`], then the run with its progress and Stop and the commit prompt. The dialog
-//! owns the form and the run's progress, so closing it drops the form and stops the run.
+//! The import dialog: the format, encoding and reader options, a preview of the file and the
+//! per-column mapping, around one [`ImportForm`], then the run with its progress and Stop and the
+//! commit prompt. The dialog owns the form and the run's progress, so closing it drops the form
+//! and stops the run.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use dbento_core::data_import::{
-    self, ImportError, ImportProgress, ImportRequest, ReadError, preview_file,
+    self, ImportError, ImportProgress, ImportRequest, ReadError, TextEncoding, preview_file,
 };
 use dbento_core::{Applied, ApplyError, ExecuteError, HostKey, RelationRef, SessionOptions};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::component::{h_flex, v_flex};
@@ -22,8 +24,8 @@ use gpui_kit::{
 use crate::confirm::{ask, dialog_top, footer, frame, title_row};
 use crate::host_keys::{Gated, HostKeyPrompt, with_trust};
 use crate::import_data::{
-    Delimiter, ImportForm, NullChoice, PREVIEW_ROWS, PreviewCell, Quote, commit_ask, done_notice,
-    preview_cells, production_ask, progress_text,
+    Delimiter, FormatChoice, ImportForm, NullChoice, PREVIEW_ROWS, PreviewCell, Quote, commit_ask,
+    done_notice, preview_cells, production_ask, progress_text,
 };
 use crate::runner::{self, RunnerSpec};
 use crate::{parks, settings, ssh, staged, theme, tokio_bridge, ui};
@@ -435,13 +437,100 @@ impl Render for ImportDialog {
 }
 
 impl ImportDialog {
-    // The four option rows, each a segmented control whose pick re-reads the preview.
+    // Format and Encoding, then the chosen format's own options; every pick re-reads the
+    // preview.
     fn options(
         &self,
         this: &WeakEntity<Self>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let format = ui::segmented_ids(
+            "import-format",
+            &[
+                ("import-format-csv", "CSV"),
+                ("import-format-json", "JSON array"),
+                ("import-format-jsonl", "JSON Lines"),
+            ],
+            match self.form.kind {
+                FormatChoice::Csv => 0,
+                FormatChoice::JsonArray => 1,
+                FormatChoice::JsonLines => 2,
+            },
+            on_pick(this, |f, ix| {
+                f.kind = match ix {
+                    1 => FormatChoice::JsonArray,
+                    2 => FormatChoice::JsonLines,
+                    _ => FormatChoice::Csv,
+                }
+            }),
+            window,
+            cx,
+        );
+        let current = self.form.encoding;
+        let picker = this.clone();
+        let encoding = ui::MenuButton::new(
+            Button::new("import-encoding")
+                .ghost()
+                .xsmall()
+                .label(current.name())
+                .dropdown_caret(true)
+                .disabled(self.locked()),
+        )
+        .dropdown_menu(move |menu, _, _| encoding_menu(menu, &picker, current));
+        let rest = if self.form.kind == FormatChoice::Csv {
+            self.csv_rows(this, window, cx)
+        } else {
+            self.json_rows(this)
+        };
+        // Mid-run the controls dim; `change` refuses their picks until the run ends.
+        v_flex()
+            .gap_2()
+            .when(self.locked(), |d| d.opacity(0.5))
+            .child(option_row("Format", format.into_any_element()))
+            .child(option_row("Encoding", encoding.into_any_element()))
+            .children(rest)
+    }
+
+    // The JSON options: the two checkboxes that relax a record's keys.
+    fn json_rows(&self, this: &WeakEntity<Self>) -> Vec<gpui_kit::AnyElement> {
+        let flag = |id: &'static str,
+                    label: &'static str,
+                    checked: bool,
+                    set: fn(&mut ImportForm, bool)| {
+            let this = this.clone();
+            let check = Checkbox::new(id)
+                .small()
+                .label(label)
+                .checked(checked)
+                .on_click(move |&on: &bool, _, cx| {
+                    let _ = this.update(cx, |dialog, cx| dialog.change(|f| set(f, on), cx));
+                });
+            option_row("", check.into_any_element()).into_any_element()
+        };
+        vec![
+            flag(
+                "import-missing-null",
+                "Missing keys are NULL",
+                self.form.missing_null,
+                |f, on| f.missing_null = on,
+            ),
+            flag(
+                "import-ignore-extra",
+                "Ignore keys not in the preview",
+                self.form.ignore_extra,
+                |f, on| f.ignore_extra = on,
+            ),
+        ]
+    }
+
+    // The four CSV option rows, each a segmented control.
+    fn csv_rows(
+        &self,
+        this: &WeakEntity<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui_kit::AnyElement> {
         let form = &self.form;
         let null = match &form.null {
             NullChoice::EmptyUnquoted => 0,
@@ -519,20 +608,15 @@ impl ImportDialog {
             window,
             cx,
         );
-        let row = |label: &'static str, control: gpui_kit::AnyElement| {
-            h_flex()
-                .gap_3()
-                .child(div().w(px(96.)).text_sm().child(label))
-                .child(control)
-        };
-        // Mid-run the controls dim; `change` refuses their picks until the run ends.
-        v_flex()
-            .gap_2()
-            .when(self.locked(), |d| d.opacity(0.5))
-            .child(row("First row", header.into_any_element()))
-            .child(row("Delimiter", delimiter.into_any_element()))
-            .child(row("Quote", quote.into_any_element()))
-            .child(row("NULL is", null.into_any_element()))
+        [
+            ("First row", header.into_any_element()),
+            ("Delimiter", delimiter.into_any_element()),
+            ("Quote", quote.into_any_element()),
+            ("NULL is", null.into_any_element()),
+        ]
+        .into_iter()
+        .map(|(label, control)| option_row(label, control).into_any_element())
+        .collect()
     }
 
     // The preview as a small table: the file's column names over one row per record, every
@@ -652,6 +736,41 @@ fn on_pick(
     move |&ix, _, cx| {
         let _ = this.update(cx, |dialog, cx| dialog.change(|f| edit(f, ix), cx));
     }
+}
+
+// One option row: its label in a fixed column, then the control.
+fn option_row(label: &'static str, control: gpui_kit::AnyElement) -> gpui_kit::Div {
+    h_flex()
+        .gap_3()
+        .child(div().w(px(96.)).text_sm().child(label))
+        .child(control)
+}
+
+// The encoding menu: every offered encoding by name, the current one checked.
+fn encoding_menu(
+    menu: PopupMenu,
+    this: &WeakEntity<ImportDialog>,
+    current: TextEncoding,
+) -> PopupMenu {
+    let choices = TextEncoding::common().iter().copied().enumerate();
+    choices.fold(menu, |menu, (n, encoding)| {
+        let label: SharedString = encoding.name().into();
+        let this = this.clone();
+        let row = PopupMenuItem::element(move |_, _| {
+            div()
+                .id(("import-encoding-pick", n))
+                .aria_label(label.clone())
+                .test_support()
+                .child(label.clone())
+        })
+        .checked(encoding == current)
+        .on_click(move |_, _, cx| {
+            let _ = this.update(cx, |dialog, cx| {
+                dialog.change(|f| f.encoding = encoding, cx)
+            });
+        });
+        menu.item(row)
+    })
 }
 
 // The mapping menu of file column `column`: "skip" at 0, then each table column, the current

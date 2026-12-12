@@ -2475,17 +2475,30 @@ impl Shell {
             let Some(path) = path else {
                 return;
             };
+            // The file's likely format is read off the UI thread beside the table describe; a
+            // guess that fails to run leaves the form on CSV.
+            let file = path.clone();
             let Ok(work) = this.update(cx, |_, cx| {
-                crate::tokio_bridge::spawn(cx, describe_import(spec.clone(), rel))
+                let describe = describe_import(spec.clone(), rel);
+                crate::tokio_bridge::spawn(cx, async move {
+                    let guess =
+                        tokio::task::spawn_blocking(move || data_import::guess_format(&file));
+                    let (described, guess) = tokio::join!(describe, guess);
+                    (described, guess.ok())
+                })
             }) else {
                 return;
             };
-            let described = work
-                .await
-                .unwrap_or_else(|e| Err(format!("Describing the table failed: {e}")));
+            let (described, guess) = match work.await {
+                Ok(done) => done,
+                Err(e) => (Err(format!("Describing the table failed: {e}")), None),
+            };
             let _ = this.update_in(cx, |shell, window, cx| match described {
                 Ok(target) => {
-                    let form = ImportForm::new(path, target);
+                    let form = match &guess {
+                        Some(guess) => ImportForm::guessed(path, target, guess),
+                        None => ImportForm::new(path, target),
+                    };
                     shell.import_dialog = Some(ImportDialog::open(form, spec, window, cx));
                     cx.notify();
                 }
