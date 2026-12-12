@@ -303,6 +303,12 @@ pub enum Event {
     TransactionLost {
         statements: u64,
     },
+    /// Manual mode stopped the run before statement `stmt`: the transaction had ended, so
+    /// that statement and every later one did not run. Sent just before `RunDone`.
+    TransactionEnded {
+        run_id: u64,
+        stmt: usize,
+    },
     /// A Commit, Rollback or Dbento's own BEGIN failed. `unknown` marks a COMMIT whose
     /// connection broke before its answer, which also closes the session.
     TransactionFailed {
@@ -750,8 +756,8 @@ async fn run(
             Some(s) => {
                 // An explain settles its own block, so it leaves the session clean.
                 let (after, tail) = match &work {
-                    Work::Script(sql, limits, confirm, params, _) => {
-                        run_script(s, sql, *limits, *confirm, params, &cx).await
+                    Work::Script(sql, limits, confirm, params, manual) => {
+                        run_script(s, sql, *limits, *confirm, params, *manual, &cx).await
                     }
                     Work::Explain(request, confirm) => {
                         (run_explain(s, request, *confirm, &cx).await, Tail::Clean)
@@ -1495,6 +1501,7 @@ async fn run_script(
     limits: AppLimits,
     confirm_writes: bool,
     params: &ParamValues,
+    manual: bool,
     cx: &Ctx<'_>,
 ) -> (After, Tail) {
     // A read-only session never asks: the engine refuses the write itself.
@@ -1565,6 +1572,13 @@ async fn run_script(
         if let Some(after) = cx.interrupted() {
             pending.skip();
             return (after, tail);
+        }
+        // In Manual mode, once the script has ended the transaction, no later statement may
+        // run outside it: the run stops here, before any prompt asks about the statement.
+        if manual && pending.transaction_state() == TxnState::Idle {
+            pending.skip();
+            cx.send(Event::TransactionEnded { run_id, stmt }).await;
+            return (After::Idle, tail);
         }
         let text = pending.sql().to_owned();
         let kinds = pending.classification().unguarded.clone();

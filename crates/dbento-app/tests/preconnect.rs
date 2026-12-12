@@ -96,6 +96,7 @@ async fn a_failed_connect_is_reported_and_the_next_run_retries() {
         | Event::Settling { .. }
         | Event::Transaction { .. }
         | Event::TransactionLost { .. }
+        | Event::TransactionEnded { .. }
         | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }
         | Event::ExportProgress { .. }

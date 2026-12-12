@@ -1690,6 +1690,7 @@ impl TabModel {
             | Event::StatementDone { .. }
             | Event::RunDone { .. }
             | Event::SettingsLost { .. }
+            | Event::TransactionEnded { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
             | Event::ExportDone { .. } => {}

@@ -84,6 +84,7 @@ async fn a_select_connects_lazily_and_streams() {
         | Event::Settling { .. }
         | Event::Transaction { .. }
         | Event::TransactionLost { .. }
+        | Event::TransactionEnded { .. }
         | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }
         | Event::ExportProgress { .. }
@@ -120,6 +121,7 @@ async fn a_select_connects_lazily_and_streams() {
         | Event::Settling { .. }
         | Event::Transaction { .. }
         | Event::TransactionLost { .. }
+        | Event::TransactionEnded { .. }
         | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }
         | Event::ExportProgress { .. }
@@ -169,6 +171,7 @@ async fn the_row_cap_truncates() {
             | Event::Settling { .. }
             | Event::Transaction { .. }
             | Event::TransactionLost { .. }
+            | Event::TransactionEnded { .. }
             | Event::TransactionFailed { .. }
             | Event::SettleFailed { .. }
             | Event::ExportProgress { .. }
@@ -209,6 +212,7 @@ async fn a_failure_ends_the_script() {
             | Event::Settling { .. }
             | Event::Transaction { .. }
             | Event::TransactionLost { .. }
+            | Event::TransactionEnded { .. }
             | Event::TransactionFailed { .. }
             | Event::SettleFailed { .. }
             | Event::ExportProgress { .. }
@@ -254,6 +258,7 @@ async fn connect_failure_is_reported_and_retried() {
             | Event::Settling { .. }
             | Event::Transaction { .. }
             | Event::TransactionLost { .. }
+            | Event::TransactionEnded { .. }
             | Event::TransactionFailed { .. }
             | Event::SettleFailed { .. }
             | Event::ExportProgress { .. }
@@ -342,6 +347,7 @@ async fn cancel_stops_a_long_statement() {
             | Event::Settling { .. }
             | Event::Transaction { .. }
             | Event::TransactionLost { .. }
+            | Event::TransactionEnded { .. }
             | Event::TransactionFailed { .. }
             | Event::SettleFailed { .. }
             | Event::ExportProgress { .. }
@@ -439,6 +445,7 @@ async fn unguarded_update_waits_and_skip_runs_nothing() {
         | Event::Settling { .. }
         | Event::Transaction { .. }
         | Event::TransactionLost { .. }
+        | Event::TransactionEnded { .. }
         | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }
         | Event::ExportProgress { .. }
@@ -495,6 +502,7 @@ async fn unguarded_update_waits_and_skip_runs_nothing() {
         | Event::Settling { .. }
         | Event::Transaction { .. }
         | Event::TransactionLost { .. }
+        | Event::TransactionEnded { .. }
         | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }
         | Event::ExportProgress { .. }
@@ -546,6 +554,7 @@ async fn read_only_refuses_without_asking() {
             | Event::Settling { .. }
             | Event::Transaction { .. }
             | Event::TransactionLost { .. }
+            | Event::TransactionEnded { .. }
             | Event::TransactionFailed { .. }
             | Event::SettleFailed { .. }
             | Event::ExportProgress { .. }
@@ -599,6 +608,7 @@ async fn a_new_run_abandons_a_waiting_statement() {
         | Event::Settling { .. }
         | Event::Transaction { .. }
         | Event::TransactionLost { .. }
+        | Event::TransactionEnded { .. }
         | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }
         | Event::ExportProgress { .. }
@@ -641,6 +651,7 @@ async fn a_missing_keychain_secret_adds_the_hint() {
         | Event::Settling { .. }
         | Event::Transaction { .. }
         | Event::TransactionLost { .. }
+        | Event::TransactionEnded { .. }
         | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }
         | Event::ExportProgress { .. }
@@ -690,6 +701,7 @@ async fn a_legacy_password_gets_the_apps_confirm_hint() {
         | Event::Settling { .. }
         | Event::Transaction { .. }
         | Event::TransactionLost { .. }
+        | Event::TransactionEnded { .. }
         | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }
         | Event::ExportProgress { .. }
@@ -824,6 +836,7 @@ async fn a_new_run_mid_script_runs_no_further_statement() {
             | Event::Settling { .. }
             | Event::Transaction { .. }
             | Event::TransactionLost { .. }
+            | Event::TransactionEnded { .. }
             | Event::TransactionFailed { .. }
             | Event::SettleFailed { .. }
             | Event::ExportProgress { .. }
@@ -859,6 +872,7 @@ async fn a_new_run_mid_script_runs_no_further_statement() {
             | Event::Settling { .. }
             | Event::Transaction { .. }
             | Event::TransactionLost { .. }
+            | Event::TransactionEnded { .. }
             | Event::TransactionFailed { .. }
             | Event::SettleFailed { .. }
             | Event::ExportProgress { .. }
@@ -949,6 +963,7 @@ fn ends(events: Vec<Event>) -> Vec<StatementEnd> {
             | Event::Settling { .. }
             | Event::Transaction { .. }
             | Event::TransactionLost { .. }
+            | Event::TransactionEnded { .. }
             | Event::TransactionFailed { .. }
             | Event::SettleFailed { .. }
             | Event::ExportProgress { .. }
@@ -1011,6 +1026,7 @@ async fn mysql_runs_asks_cancels_and_describes_a_keyless_table() {
             | Event::Settling { .. }
             | Event::Transaction { .. }
             | Event::TransactionLost { .. }
+            | Event::TransactionEnded { .. }
             | Event::TransactionFailed { .. }
             | Event::SettleFailed { .. }
             | Event::ExportProgress { .. }
