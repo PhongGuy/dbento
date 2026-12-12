@@ -287,6 +287,7 @@ mod title_controls;
 mod tree_affordances;
 mod tree_menu;
 mod txn;
+mod txn_prompts;
 mod txn_runner;
 mod txn_tab;
 mod txn_toolbar;
