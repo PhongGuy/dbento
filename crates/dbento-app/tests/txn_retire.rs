@@ -335,7 +335,10 @@ fn close_all_crossing(cx: &mut TestAppContext, under_way_commit: bool, answer: &
         1,
         "the tab stays"
     );
-    assert!(m.read_with(cx, |m, _| m.txn().open()));
+    assert!(
+        m.read_with(cx, |m, _| m.txn().open()),
+        "the transaction stays open"
+    );
 }
 
 #[gpui_kit::test]
