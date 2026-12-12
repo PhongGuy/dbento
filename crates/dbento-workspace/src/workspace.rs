@@ -78,6 +78,7 @@ impl Engine {
             language: QueryLanguage::Sql,
             key_browser: false,
             object_browser: false,
+            manual_transactions: false,
         };
         match self {
             Engine::Postgres => Capabilities {
@@ -87,6 +88,7 @@ impl Engine {
                 tls: true,
                 edit_rows: true,
                 explain: true,
+                manual_transactions: true,
                 ..none
             },
             Engine::Sqlite => Capabilities {
@@ -95,6 +97,7 @@ impl Engine {
                 edit_rows: true,
                 explain: true,
                 table_definition: true,
+                manual_transactions: true,
                 ..none
             },
             Engine::Mysql => Capabilities {
@@ -237,6 +240,26 @@ pub enum TlsMode {
     Verify,
     /// Plain TCP.
     Off,
+}
+
+/// How the app opens transactions on a connection's query tabs; the CLI and MCP ignore it.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransactionMode {
+    /// Every statement commits on its own.
+    #[default]
+    Auto,
+    /// A transaction opens before a query tab's first statement and stays open until committed
+    /// or rolled back.
+    Manual,
+}
+
+// The file's spelling; serde refuses any other word, which reads as a `parse` error.
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RawTransactionMode {
+    Auto,
+    Manual,
 }
 
 /// The level a SurrealDB user signs in at.
@@ -841,6 +864,7 @@ pub struct ConnectionConfig {
     color: Option<Color>,
     // Unset means "ask on production"; resolved by `confirms_writes`.
     confirm_writes: Option<bool>,
+    transaction_mode: TransactionMode,
     folder: Option<FolderPath>,
     effective_color: Option<Color>,
     statement_timeout: Option<Duration>,
@@ -914,6 +938,7 @@ struct RawConnection {
     read_only: Option<bool>,
     color: Option<String>,
     confirm_writes: Option<bool>,
+    transaction_mode: Option<RawTransactionMode>,
     folder: Option<String>,
     statement_timeout: Option<String>,
     uri: Option<String>,
@@ -1911,6 +1936,10 @@ impl ConnectionConfig {
             read_only: raw.read_only.unwrap_or(false),
             color,
             confirm_writes: raw.confirm_writes,
+            transaction_mode: match raw.transaction_mode {
+                None | Some(RawTransactionMode::Auto) => TransactionMode::Auto,
+                Some(RawTransactionMode::Manual) => TransactionMode::Manual,
+            },
             folder,
             // Resolved by `Workspace::from_text` once every folder is known.
             effective_color: color,
@@ -2010,6 +2039,23 @@ impl ConnectionConfig {
                         engine.name()
                     )));
                 }
+            }
+        }
+
+        // Manual mode needs typed transaction control and a writable session; a session forced
+        // read-only at run time is refused when it begins, not here.
+        if config.transaction_mode == TransactionMode::Manual {
+            if !engine.capabilities().manual_transactions {
+                return Err(invalid(format!(
+                    "`transaction_mode = \"manual\"` is not supported on {} yet",
+                    config.engine_label()
+                )));
+            }
+            if config.read_only {
+                return Err(invalid(
+                    "`transaction_mode = \"manual\"` needs a writable connection, but `read_only` is true"
+                        .to_owned(),
+                ));
             }
         }
 
@@ -2708,6 +2754,11 @@ impl ConnectionConfig {
         self.confirm_writes.unwrap_or(self.is_production())
     }
 
+    /// How the app opens transactions on this connection's query tabs.
+    pub fn transaction_mode(&self) -> TransactionMode {
+        self.transaction_mode
+    }
+
     /// The configured statement timeout, if any.
     pub fn statement_timeout(&self) -> Option<Duration> {
         self.statement_timeout
@@ -2733,6 +2784,7 @@ impl ConnectionConfig {
             name: _,
             color: _,
             confirm_writes: _,
+            transaction_mode: _,
             folder: _,
             effective_color: _,
             parent: _,
@@ -3191,6 +3243,7 @@ impl ConnectionConfig {
             name: _,
             color: _,
             confirm_writes: _,
+            transaction_mode: _,
             folder: _,
             effective_color: _,
             mariadb: _,

@@ -58,6 +58,14 @@ A connection name matches `[A-Za-z0-9_-]+`.
 | `confirm_writes` | bool | Ask before any statement that may write runs, in the app and the CLI. Defaults to `true` on a production connection (effective colour red) and `false` elsewhere. |
 | `folder` | string | The folder path the connection sits in. |
 | `statement_timeout` | string | A duration such as `30s` or `5m`, above zero and at most 2147483647 ms. |
+| `transaction_mode` | string | `"auto"` (default) or `"manual"`: how the desktop app opens transactions on the connection's query tabs. |
+
+`transaction_mode` is read only by the desktop app; the CLI and MCP ignore it. `"manual"` opens a
+transaction before a query tab's first statement, and an open transaction rolls back after 15
+minutes without a statement. It is accepted on Postgres and SQLite only: another engine, or
+`read_only = true` written in the file, is `invalid` at precedence step 6's keys for the engine (a
+session forced read-only at run time refuses to begin one instead). Databases under `databases`
+inherit it.
 
 ## Keys per engine
 

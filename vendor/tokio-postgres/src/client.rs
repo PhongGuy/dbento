@@ -33,6 +33,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::task::{Context, Poll, ready};
 #[cfg(feature = "runtime")]
 use std::time::Duration;
@@ -186,6 +187,7 @@ pub struct Client {
     ssl_negotiation: SslNegotiation,
     process_id: i32,
     secret_key: i32,
+    transaction_status: Arc<AtomicU8>,
 }
 
 impl Client {
@@ -195,6 +197,7 @@ impl Client {
         ssl_negotiation: SslNegotiation,
         process_id: i32,
         secret_key: i32,
+        transaction_status: Arc<AtomicU8>,
     ) -> Client {
         Client {
             inner: Arc::new(InnerClient {
@@ -208,6 +211,7 @@ impl Client {
             ssl_negotiation,
             process_id,
             secret_key,
+            transaction_status,
         }
     }
 
@@ -779,6 +783,12 @@ impl Client {
     /// to flush the local cache and allow the new, updated definitions to be loaded.
     pub fn clear_type_cache(&self) {
         self.inner().clear_type_cache();
+    }
+
+    /// The transaction status byte of the last ReadyForQuery the connection read:
+    /// b'I' idle, b'T' in a block, b'E' in a failed block; 0 before the first.
+    pub fn transaction_status(&self) -> u8 {
+        self.transaction_status.load(Ordering::Acquire)
     }
 
     /// Determines if the connection to the server has already closed.

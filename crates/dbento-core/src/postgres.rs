@@ -57,6 +57,7 @@ use crate::session::{
 use crate::split::split;
 use crate::ssh::stream::{DbStream, DialError, dial};
 use crate::ssh::{Dialer, SshLink, tunnel_target};
+use crate::txn::{TxnError, TxnState};
 use crate::value::{BatchBuilder, CellRef, ColumnInfo, ColumnSource};
 use crate::workspace::{ConnectionConfig, TlsMode};
 use crate::{Engine, ParamValue, ParamValues, Secret};
@@ -770,29 +771,28 @@ AND NOT EXISTS (
         OR EXISTS (SELECT FROM pg_catalog.pg_operator x JOIN pg_catalog.pg_proc q ON q.oid = x.oprcode
                    WHERE x.oid = y.o AND q.provolatile = 'v')))";
 
-/// Whether aborting a truncated read loses nothing. Inside a transaction block close never
-/// commits, so it is abortable and the check, whose failure would abort the user's
-/// transaction, is never sent; elsewhere `nothing_volatile` decides.
-async fn cannot_write(client: &Client, check: &ReadCheckState, reach: Option<PgReach>) -> bool {
-    if check.maybe_in_tx.load(Ordering::SeqCst) {
-        match in_transaction_block(client).await {
-            Some(true) => return true,
-            Some(false) => check.maybe_in_tx.store(false, Ordering::SeqCst),
-            None => return false,
-        }
-    }
-    nothing_volatile(client, check, reach).await
+/// The block state the server reported in its last ReadyForQuery.
+fn block_state(client: &Client) -> TxnState {
+    TxnState::from_ready_status(client.transaction_status())
 }
 
-/// Whether a transaction block is open: within one, now() is the block's start, not this
-/// statement's. `None` when the probe fails, as it does in an aborted block.
-async fn in_transaction_block(client: &Client) -> Option<bool> {
-    let probe = "SELECT pg_catalog.now() = pg_catalog.statement_timestamp()";
-    let messages = client.simple_query(probe).await.ok()?;
-    messages.iter().find_map(|m| match m {
-        SimpleQueryMessage::Row(row) => row.get(0).map(|same| same == "f"),
-        SimpleQueryMessage::CommandComplete(_) | SimpleQueryMessage::RowDescription(_) | _ => None,
-    })
+/// Whether aborting a truncated read loses nothing. Inside an open block close never
+/// commits, so it is abortable and the check, whose failure would abort the user's
+/// transaction, is never sent; elsewhere `nothing_volatile` decides. The state is read when
+/// this is called, so a prepare joined with the returned future cannot move it first.
+fn cannot_write<'a>(
+    client: &'a Client,
+    check: &'a ReadCheckState,
+    reach: Option<PgReach>,
+) -> impl Future<Output = bool> + 'a {
+    let state = block_state(client);
+    async move {
+        match state {
+            TxnState::Open => true,
+            TxnState::Failed | TxnState::Unknown => false,
+            TxnState::Idle => nothing_volatile(client, check, reach).await,
+        }
+    }
 }
 
 /// Runs `READ_CHECK_SQL` for `reach`, preparing it on first use; anything but a proof of no
@@ -890,9 +890,6 @@ type ReadCheck = Arc<ReadCheckState>;
 struct ReadCheckState {
     /// `READ_CHECK_SQL`, prepared on first use so later reads only bind and execute it.
     statement: Mutex<Option<Statement>>,
-    /// A transaction block may be open: only transaction control, which the classifier flags,
-    /// or an edit's `run_bound` can open one. Cleared once a probe finds none.
-    maybe_in_tx: AtomicBool,
 }
 
 /// One script: its text, the pieces not yet prepared, and the statement prepared last.
@@ -1192,9 +1189,6 @@ impl Driver for PgDriver {
             return Some(Err(e));
         }
         let classification = class.classification;
-        if classification.transaction_control {
-            script.read_check.maybe_in_tx.store(true, Ordering::SeqCst);
-        }
         script.current_sets = class.sets_session;
         script.current_abortable = script.read_only;
         // A read in a read-write session can still write through a volatile function, so its
@@ -1626,17 +1620,85 @@ impl PgDriver {
         result
     }
 
-    /// Whether a transaction block is open, probed only while one may be; `None` when the
-    /// probe fails, as in an aborted block. A clean probe clears the maybe-in-block flag.
-    pub(crate) async fn open_transaction(&self) -> Option<bool> {
-        if !self.read_check.maybe_in_tx.load(Ordering::SeqCst) {
-            return Some(false);
+    /// The session's transaction state; see `txn_state`.
+    pub(crate) fn transaction_state(&self) -> TxnState {
+        txn_state(&self.client, self.read_only)
+    }
+
+    /// Opens a transaction block with a plain `BEGIN`, once the session owes nothing and no
+    /// block is open.
+    pub(crate) async fn begin(&mut self) -> Result<(), TxnError> {
+        self.settle_for_txn().await?;
+        match self.transaction_state() {
+            TxnState::Idle => {}
+            TxnState::Open | TxnState::Failed => return Err(TxnError::AlreadyOpen),
+            TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
         }
-        let open = in_transaction_block(&self.client).await;
-        if open == Some(false) {
-            self.read_check.maybe_in_tx.store(false, Ordering::SeqCst);
+        let sent = self.client.batch_execute("BEGIN").await;
+        Ok(self.txn_result(sent).await?)
+    }
+
+    /// Commits the open block. A failed block is refused unsent, since the server would only
+    /// roll it back; a COMMIT whose session ends before the answer is `CommitUnknown`.
+    pub(crate) async fn commit(&mut self) -> Result<(), TxnError> {
+        self.settle_for_txn().await?;
+        match self.transaction_state() {
+            TxnState::Open => {}
+            TxnState::Failed => return Err(TxnError::Failed),
+            TxnState::Idle => return Err(TxnError::NotOpen),
+            TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
         }
-        open
+        let sent = self.client.batch_execute("COMMIT").await;
+        match self.txn_result(sent).await {
+            Ok(()) => Ok(()),
+            Err(lost) if lost.closes_session() => Err(TxnError::CommitUnknown(lost)),
+            Err(other) => Err(TxnError::Session(other)),
+        }
+    }
+
+    /// Maps a transaction command's result through `catalog_error`, once its status is read.
+    async fn txn_result(
+        &self,
+        sent: Result<(), tokio_postgres::Error>,
+    ) -> Result<(), ExecuteError> {
+        let Err(e) = sent else { return Ok(()) };
+        let answered = e.as_db_error().is_some();
+        let err = self.catalog_error(e);
+        await_ready(&self.client, answered).await;
+        Err(err)
+    }
+
+    /// Rolls the open block back, failed or not.
+    pub(crate) async fn rollback(&mut self) -> Result<(), TxnError> {
+        self.settle_for_txn().await?;
+        match self.transaction_state() {
+            TxnState::Open | TxnState::Failed => {}
+            TxnState::Idle => return Err(TxnError::NotOpen),
+            TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
+        }
+        let sent = self.client.batch_execute("ROLLBACK").await;
+        Ok(self.txn_result(sent).await?)
+    }
+
+    /// Settles before a transaction command, so the status byte is the last statement's. An
+    /// earlier statement's drain error is that statement's; only a lost session counts, and a
+    /// capped drain keeps its own reason.
+    async fn settle_for_txn(&self) -> Result<(), TxnError> {
+        match self.settle_session().await {
+            Err(ExecuteError::StoppedAtDrainCap) => Err(ExecuteError::StoppedAtDrainCap.into()),
+            Err(e) if e.closes_session() => Err(ExecuteError::SessionClosed.into()),
+            Ok(()) | Err(_) => Ok(()),
+        }
+    }
+
+    /// Whether a transaction block is open, read from the last ReadyForQuery status; `None`
+    /// once the session is gone. An aborted block counts as open.
+    pub(crate) fn open_transaction(&self) -> Option<bool> {
+        match self.transaction_state() {
+            TxnState::Idle => Some(false),
+            TxnState::Open | TxnState::Failed => Some(true),
+            TxnState::Unknown => None,
+        }
     }
 
     /// A script whose statements run in the read-only wrapper, as on a read-only session.
@@ -1735,15 +1797,9 @@ impl PgDriver {
                     .await?;
                 return self.client.query(sql, params).await;
             }
-            // An aborted block (probe None) counts as open: its SAVEPOINT fails and reports it.
-            let in_block = self.read_check.maybe_in_tx.load(Ordering::SeqCst)
-                && match in_transaction_block(&self.client).await {
-                    Some(false) => {
-                        self.read_check.maybe_in_tx.store(false, Ordering::SeqCst);
-                        false
-                    }
-                    _ => true,
-                };
+            // Any state but idle is the user's block; an aborted one's SAVEPOINT fails and
+            // reports it.
+            let in_block = block_state(&self.client) != TxnState::Idle;
             let (open, close) = if in_block {
                 (
                     "SAVEPOINT dbento_catalog; SET LOCAL search_path = pg_catalog",
@@ -1805,18 +1861,11 @@ impl PgDriver {
         if self.cancel.requested.swap(false, Ordering::SeqCst) {
             return Err(ExecuteError::Cancelled);
         }
-        // An aborted block (probe None) counts as open: its SAVEPOINT fails and reports it.
+        // Any state but idle is the user's block; an aborted one's SAVEPOINT fails and
+        // reports it.
         let block = if self.read_only {
             Block::ReadOnly
-        } else if self.read_check.maybe_in_tx.load(Ordering::SeqCst)
-            && match in_transaction_block(&self.client).await {
-                Some(false) => {
-                    self.read_check.maybe_in_tx.store(false, Ordering::SeqCst);
-                    false
-                }
-                _ => true,
-            }
-        {
+        } else if block_state(&self.client) != TxnState::Idle {
             Block::Savepoint
         } else {
             Block::Begin
@@ -1827,7 +1876,7 @@ impl PgDriver {
             .block = block;
         let result = match self.client.batch_execute(block.open()).await {
             Err(e) => {
-                // A cancel that broke the probe or the open was aimed at this explain.
+                // A cancel that broke the open was aimed at this explain.
                 let err = if self.cancel.requested.load(Ordering::SeqCst) {
                     ExecuteError::Cancelled
                 } else {
@@ -1875,8 +1924,6 @@ impl PgDriver {
 
     /// Runs one statement with every parameter sent as TEXT and returns the rows it changed.
     pub(crate) async fn run_bound(&self, sql: &str, params: &[Param]) -> Result<u64, ExecuteError> {
-        // An edit's BEGIN bypasses the classifier, so any bound statement may open a block.
-        self.read_check.maybe_in_tx.store(true, Ordering::SeqCst);
         // Postgres reads bytes as `\x` hex text, the same text the generator writes.
         let texts = bound_texts(params);
         let types = vec![Type::TEXT; texts.len()];
@@ -1927,6 +1974,25 @@ impl PgDriver {
     }
 }
 
+/// The transaction state the server last reported. A closed session is `Unknown`; a read-only
+/// one is `Idle`, since its only block is Dbento's own read-only wrapper.
+fn txn_state(client: &Client, read_only: bool) -> TxnState {
+    if client.is_closed() {
+        TxnState::Unknown
+    } else if read_only {
+        TxnState::Idle
+    } else {
+        TxnState::from_ready_status(client.transaction_status())
+    }
+}
+
+impl PgScript {
+    /// The session's transaction state after the script's last statement; see `txn_state`.
+    pub(crate) fn transaction_state(&self) -> TxnState {
+        txn_state(&self.client, self.read_only)
+    }
+}
+
 /// Bound parameters as the TEXT values Postgres receives. `bound` already sends bytes to
 /// Postgres as `\x` hex text, so a `Param::Bytes` never reaches this driver.
 fn bound_texts(params: &[Param]) -> Vec<&str> {
@@ -1969,11 +2035,13 @@ impl PgStream {
     /// The statement's error, after its wrapper has ended; a failed ending has already
     /// closed the session, so the next request reports that.
     async fn fail(&self, e: tokio_postgres::Error) -> ExecuteError {
+        let answered = e.as_db_error().is_some();
         let err = map_position(
             execute_error(e, &self.cancel, Some(&self.sql)),
             self.piece.as_ref(),
         );
         let _ = self.settle().await;
+        await_ready(&self.client, answered).await;
         err
     }
 }
@@ -2077,9 +2145,21 @@ async fn fail_script(
     sql: Option<&str>,
 ) -> ExecuteError {
     script.ended = true;
+    let answered = e.as_db_error().is_some();
     let err = execute_error(e, &script.cancel, sql);
     let _ = settle(&script.client, &script.owed, &script.close, &script.cancel).await;
+    await_ready(&script.client, answered).await;
     err
+}
+
+/// After the server answered a request with an error, waits until that request's
+/// ReadyForQuery has been read, so the caller holding the error sees the status it left. The
+/// server flushes an ErrorResponse on its own and tokio-postgres returns it at once; an empty
+/// query is answered only after it.
+async fn await_ready(client: &Client, answered: bool) {
+    if answered && !client.is_closed() {
+        let _ = tokio::time::timeout(DRAIN_CAP, client.batch_execute("")).await;
+    }
 }
 
 fn outcome(

@@ -1,0 +1,346 @@
+//! Manual transactions through the runner: Dbento's own BEGIN, the report after each
+//! statement, Commit and Roll back, and a declined prompt that opens nothing.
+use crate::support::{
+    MANY, fixture, here, manual_cmd, next_event, pg_spec, run_cmd, spec, until_event,
+};
+use dbento_app::runner::{AppLimits, Command, Event, spawn_on};
+use dbento_core::TxnState;
+
+const T: &str = "CREATE TABLE t(x);";
+
+async fn run_done(ev: &async_channel::Receiver<Event>, id: u64) -> Vec<Event> {
+    until_event(
+        ev,
+        |e| matches!(e, Event::RunDone { run_id } if *run_id == id),
+    )
+    .await
+    .0
+}
+fn reports(seen: &[Event]) -> Vec<(TxnState, u64)> {
+    seen.iter()
+        .filter_map(|e| {
+            if let Event::Transaction {
+                state, statements, ..
+            } = e
+            {
+                Some((*state, *statements))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+/// The next `Transaction` event as (state, statements, has a start), skipping others.
+async fn next_report(ev: &async_channel::Receiver<Event>) -> (TxnState, u64, bool) {
+    loop {
+        if let Event::Transaction {
+            state,
+            statements,
+            since,
+        } = next_event(ev).await
+        {
+            return (state, statements, since.is_some());
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn manual_mode_opens_before_the_first_statement_and_reports_after_the_run() {
+    let fx = fixture(T, "");
+    let r = spawn_on(&here(), spec(&fx, "lite"));
+    let ev = r.events();
+    r.send(manual_cmd(
+        1,
+        "INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)",
+        false,
+    ));
+    let seen = run_done(&ev, 1).await;
+    let n = seen.len();
+    assert!(
+        matches!(seen[n - 3], Event::StatementDone { stmt: 1, .. }),
+        "{seen:?}"
+    );
+    assert!(
+        matches!(
+            seen[n - 2],
+            Event::Transaction {
+                state: TxnState::Open,
+                statements: 2,
+                since: Some(_)
+            }
+        ),
+        "{seen:?}"
+    );
+    assert_eq!(
+        reports(&seen),
+        [(TxnState::Open, 1), (TxnState::Open, 2)],
+        "one report per statement"
+    );
+    assert_eq!(
+        fx.count("SELECT count(*) FROM t"),
+        0,
+        "nothing is visible before Commit"
+    );
+    r.send(Command::Commit);
+    assert_eq!(next_report(&ev).await, (TxnState::Idle, 0, false));
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn roll_back_leaves_nothing_and_the_next_manual_run_opens_a_new_transaction() {
+    let fx = fixture(T, "");
+    let r = spawn_on(&here(), spec(&fx, "lite"));
+    let ev = r.events();
+    r.send(manual_cmd(1, "INSERT INTO t VALUES (1)", false));
+    assert_eq!(reports(&run_done(&ev, 1).await), [(TxnState::Open, 1)]);
+    r.send(Command::Rollback);
+    assert_eq!(next_report(&ev).await, (TxnState::Idle, 0, false));
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 0);
+    r.send(manual_cmd(2, "INSERT INTO t VALUES (2)", false));
+    assert_eq!(reports(&run_done(&ev, 2).await), [(TxnState::Open, 1)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_mode_reports_a_typed_begin_and_its_commit() {
+    let fx = fixture(T, "");
+    let r = spawn_on(&here(), spec(&fx, "lite"));
+    let ev = r.events();
+    r.send(run_cmd(1, "BEGIN; INSERT INTO t VALUES (1)", Some(1000)));
+    assert_eq!(
+        reports(&run_done(&ev, 1).await),
+        [(TxnState::Open, 1), (TxnState::Open, 2)]
+    );
+    r.send(run_cmd(2, "COMMIT", Some(1000)));
+    assert_eq!(reports(&run_done(&ev, 2).await), [(TxnState::Idle, 0)]);
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_auto_run_on_an_idle_session_reports_nothing() {
+    let fx = fixture(T, "");
+    let r = spawn_on(&here(), spec(&fx, "lite"));
+    let ev = r.events();
+    r.send(run_cmd(
+        1,
+        "INSERT INTO t VALUES (1); SELECT x FROM t",
+        Some(1000),
+    ));
+    assert!(reports(&run_done(&ev, 1).await).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declined_prompt_opens_no_transaction() {
+    let fx = fixture(T, "color = \"red\"");
+    let r = spawn_on(&here(), spec(&fx, "lite"));
+    let ev = r.events();
+    r.send(manual_cmd(1, "INSERT INTO t VALUES (1)", true));
+    until_event(&ev, |e| {
+        matches!(
+            e,
+            Event::NeedsConfirm {
+                run_id: 1,
+                stmt: 0,
+                ..
+            }
+        )
+    })
+    .await;
+    r.send(Command::Skip { run_id: 1, stmt: 0 });
+    assert!(reports(&run_done(&ev, 1).await).is_empty());
+    // Had Dbento's BEGIN survived the skip, this run would leave the session Open and say so.
+    r.send(run_cmd(2, "SELECT 1", Some(1000)));
+    assert!(reports(&run_done(&ev, 2).await).is_empty());
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commit_with_nothing_open_fails_and_still_reports_idle() {
+    let fx = fixture(T, "");
+    let r = spawn_on(&here(), spec(&fx, "lite"));
+    let ev = r.events();
+    r.send(Command::Commit);
+    let first = next_event(&ev).await;
+    let Event::TransactionFailed {
+        message,
+        unknown: false,
+    } = &first
+    else {
+        panic!("{first:?}")
+    };
+    assert!(!message.is_empty(), "the failure says why");
+    assert_eq!(next_report(&ev).await, (TxnState::Idle, 0, false));
+    r.send(Command::Rollback);
+    assert_eq!(next_report(&ev).await, (TxnState::Idle, 0, false));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commit_stops_a_parked_stream_then_commits() {
+    let fx = fixture(T, "");
+    let r = spawn_on(&here(), spec(&fx, "lite"));
+    let ev = r.events();
+    // Room past the default row cap, so the SELECT parks for a Pull rather than at its cap.
+    r.send(Command::Run {
+        run_id: 1,
+        sql: format!("INSERT INTO t VALUES (1); {MANY}"),
+        limits: AppLimits {
+            max_rows: Some(10_000),
+            ..AppLimits::default()
+        },
+        confirm_writes: false,
+        params: dbento_core::ParamValues::default(),
+        manual: true,
+    });
+    // The INSERT's report comes before the park, so the whole run's events are kept.
+    let (mut seen, _) = until_event(&ev, |e| matches!(e, Event::Paused { run_id: 1, .. })).await;
+    r.send(Command::Commit);
+    seen.extend(run_done(&ev, 1).await);
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, Event::StatementDone { stmt: 1, .. })),
+        "{seen:?}"
+    );
+    // The INSERT reports when it ends; the cut SELECT only after the run's settle.
+    assert_eq!(reports(&seen), [(TxnState::Open, 1), (TxnState::Open, 2)]);
+    assert_eq!(next_report(&ev).await, (TxnState::Idle, 0, false));
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commit_at_its_row_cap_ends_the_park_then_commits() {
+    let fx = fixture(T, "");
+    let r = spawn_on(&here(), spec(&fx, "lite"));
+    let ev = r.events();
+    // The default limits, so the SELECT parks at its row cap waiting for a Fetch.
+    r.send(manual_cmd(
+        1,
+        &format!("INSERT INTO t VALUES (1); {MANY}"),
+        false,
+    ));
+    let (mut seen, _) =
+        until_event(&ev, |e| matches!(e, Event::ParkedAtCap { run_id: 1, .. })).await;
+    r.send(Command::Commit);
+    seen.extend(run_done(&ev, 1).await);
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, Event::StatementDone { stmt: 1, .. })),
+        "{seen:?}"
+    );
+    assert_eq!(reports(&seen), [(TxnState::Open, 1), (TxnState::Open, 2)]);
+    assert_eq!(next_report(&ev).await, (TxnState::Idle, 0, false));
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 1);
+    // The runner is free again: a following run executes.
+    r.send(run_cmd(2, "SELECT 1", Some(1000)));
+    let ran = run_done(&ev, 2).await;
+    assert!(
+        ran.iter()
+            .any(|e| matches!(e, Event::Executing { run_id: 2, .. })),
+        "{ran:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_connection_loses_the_transaction_and_refuses_one_run() {
+    let (db, _dir, spec) = pg_spec("").await;
+    let r = spawn_on(&here(), spec);
+    let ev = r.events();
+    r.send(manual_cmd(
+        1,
+        "CREATE TABLE t(x int); INSERT INTO t VALUES (1)",
+        false,
+    ));
+    assert_eq!(
+        reports(&run_done(&ev, 1).await),
+        [(TxnState::Open, 1), (TxnState::Open, 2)]
+    );
+    db.scalar("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE application_name = 'dbento' AND datname = current_database()").await;
+    let (seen, _) = until_event(&ev, |e| matches!(e, Event::Transaction { .. })).await;
+    assert!(
+        seen.iter().any(|e| matches!(e, Event::Disconnected { .. })),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, Event::TransactionLost { statements: 2 })),
+        "{seen:?}"
+    );
+    assert!(
+        matches!(
+            seen.last(),
+            Some(Event::Transaction {
+                state: TxnState::Idle,
+                statements: 0,
+                since: None
+            })
+        ),
+        "{seen:?}"
+    );
+    r.send(run_cmd(2, "SELECT 1", Some(1000)));
+    let refused = run_done(&ev, 2).await;
+    assert!(
+        refused
+            .iter()
+            .any(|e| matches!(e, Event::TransactionLost { statements: 2 })),
+        "{refused:?}"
+    );
+    assert!(
+        !refused.iter().any(|e| matches!(e, Event::Executing { .. })),
+        "{refused:?}"
+    );
+    r.send(run_cmd(3, "SELECT 1", Some(1000)));
+    let ran = run_done(&ev, 3).await;
+    assert!(
+        ran.iter()
+            .any(|e| matches!(e, Event::Executing { run_id: 3, .. })),
+        "{ran:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_lost_during_the_first_statement_still_refuses_one_run() {
+    let (db, _dir, spec) = pg_spec("").await;
+    let r = spawn_on(&here(), spec);
+    let ev = r.events();
+    r.send(manual_cmd(1, "SELECT pg_sleep(30)", false));
+    until_event(&ev, |e| matches!(e, Event::Executing { run_id: 1, .. })).await;
+    db.scalar("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE application_name = 'dbento' AND datname = current_database()").await;
+    let seen = run_done(&ev, 1).await;
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, Event::TransactionLost { statements: 1 })),
+        "{seen:?}"
+    );
+    r.send(run_cmd(2, "SELECT 1", Some(1000)));
+    let refused = run_done(&ev, 2).await;
+    assert!(
+        refused
+            .iter()
+            .any(|e| matches!(e, Event::TransactionLost { statements: 1 })),
+        "{refused:?}"
+    );
+    assert!(
+        !refused.iter().any(|e| matches!(e, Event::Executing { .. })),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_transaction_refuses_commit_and_rolls_back() {
+    let (_db, _dir, spec) = pg_spec("").await;
+    let r = spawn_on(&here(), spec);
+    let ev = r.events();
+    // Fails while executing, not while preparing, so the statement counts.
+    r.send(manual_cmd(
+        1,
+        "SELECT 1 / (x - 2) FROM generate_series(1, 3) x",
+        false,
+    ));
+    assert_eq!(reports(&run_done(&ev, 1).await), [(TxnState::Failed, 1)]);
+    r.send(Command::Commit);
+    let first = next_event(&ev).await;
+    let Event::TransactionFailed { unknown: false, .. } = first else {
+        panic!("{first:?}")
+    };
+    assert_eq!(next_report(&ev).await, (TxnState::Failed, 1, true));
+    r.send(Command::Rollback);
+    assert_eq!(next_report(&ev).await, (TxnState::Idle, 0, false));
+}
