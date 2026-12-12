@@ -66,11 +66,14 @@ fn is_open(state: TxnState) -> bool {
     matches!(state, TxnState::Open | TxnState::Failed)
 }
 
-/// The runner's memory of the last report sent and of a lost transaction still owed a refusal.
+/// The runner's memory of the last report sent, of a block Dbento began that no report shows
+/// yet, of the statements since, and of a lost transaction still owed a refusal.
 #[derive(Debug)]
 pub struct TxnTrack {
     last: TxnReport,
     refusal: Option<u64>,
+    began: bool,
+    unreported: u64,
 }
 
 impl Default for TxnTrack {
@@ -78,6 +81,8 @@ impl Default for TxnTrack {
         TxnTrack {
             last: TxnReport::IDLE,
             refusal: None,
+            began: false,
+            unreported: 0,
         }
     }
 }
@@ -91,7 +96,10 @@ impl TxnTrack {
         executed: u64,
         now: SystemTime,
     ) -> Option<TxnReport> {
+        // A state the engine cannot tell folds nothing, so its statements stay unreported.
         let next = self.fold(state, executed, now)?;
+        self.unreported = 0;
+        self.began &= state != TxnState::Idle;
         (next != self.last).then(|| {
             self.last = next;
             next
@@ -100,17 +108,32 @@ impl TxnTrack {
 
     /// The state after a Commit or Rollback, reported whether or not it changed.
     pub fn ended(&mut self, state: TxnState, now: SystemTime) -> TxnReport {
+        self.began &= state != TxnState::Idle;
         if let Some(next) = self.fold(state, 0, now) {
             self.last = next;
         }
         self.last
     }
 
-    /// The session died: returns the statements lost when a block was open, and arms one
-    /// refusal so the next run says so instead of silently starting afresh.
+    /// Dbento began a block on the session, which no report may show yet.
+    pub fn began(&mut self) {
+        self.began = true;
+    }
+
+    /// A statement began executing since the last report.
+    pub fn executing(&mut self) {
+        self.unreported += 1;
+    }
+
+    /// The session died: returns the statements lost when a block was open or Dbento had
+    /// begun one, and arms one refusal so the next run says so instead of silently starting
+    /// afresh.
     pub fn lost(&mut self) -> Option<u64> {
         let was = std::mem::replace(&mut self.last, TxnReport::IDLE);
-        let lost = was.open().then_some(was.statements);
+        let unreported = std::mem::take(&mut self.unreported);
+        let lost =
+            (was.open() || std::mem::take(&mut self.began)).then_some(was.statements + unreported);
+        self.began = false;
         if lost.is_some() {
             self.refusal = lost;
         }

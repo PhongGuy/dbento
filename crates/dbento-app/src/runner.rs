@@ -625,6 +625,10 @@ async fn run(
             Some(s) if open_first => s.begin().await.map(|()| true),
             Some(_) | None => Ok(false),
         };
+        // Remembered before any report shows it, so losing the session still refuses a run.
+        if matches!(begun, Ok(true)) {
+            lock(&txn).began();
+        }
         let began = match begun {
             Ok(began) => began,
             Err(e) => {
@@ -1226,6 +1230,7 @@ impl Ctx<'_> {
     fn executing(&self) {
         self.executed.fetch_add(1, Ordering::Relaxed);
         self.unreported.fetch_add(1, Ordering::Relaxed);
+        lock(self.txn).executing();
     }
 
     /// Weighs `state` with the statements executed since the last call and tells the tab

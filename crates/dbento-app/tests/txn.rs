@@ -55,6 +55,32 @@ fn an_open_transaction_counts_statements_and_keeps_its_start() {
 }
 
 #[test]
+fn a_lost_session_with_dbentos_unreported_begin_refuses_one_run() {
+    let mut t = TxnTrack::default();
+    t.began();
+    t.executing();
+    assert_eq!(t.lost(), Some(1), "the cut statement went with the session");
+    assert_eq!(t.take_refusal(), Some(1));
+    assert_eq!(t.lost(), None, "a loss clears what Dbento began");
+    t.began();
+    t.observe(TxnState::Idle, 0, at(0));
+    assert_eq!(
+        t.lost(),
+        None,
+        "an unused begin rolled back refuses nothing"
+    );
+    t.began();
+    t.executing();
+    t.observe(TxnState::Open, 1, at(1));
+    t.executing();
+    assert_eq!(
+        t.lost(),
+        Some(2),
+        "statements since the last report count too"
+    );
+}
+
+#[test]
 fn an_end_always_reports_even_when_nothing_changed() {
     let mut t = TxnTrack::default();
     assert_eq!(t.ended(TxnState::Idle, at(0)), TxnReport::IDLE);

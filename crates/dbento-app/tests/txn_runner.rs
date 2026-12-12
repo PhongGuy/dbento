@@ -296,6 +296,34 @@ async fn a_dropped_connection_loses_the_transaction_and_refuses_one_run() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_session_lost_during_the_first_statement_still_refuses_one_run() {
+    let (db, _dir, spec) = pg_spec("").await;
+    let r = spawn_on(&here(), spec);
+    let ev = r.events();
+    r.send(manual_cmd(1, "SELECT pg_sleep(30)", false));
+    until_event(&ev, |e| matches!(e, Event::Executing { run_id: 1, .. })).await;
+    db.scalar("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE application_name = 'dbento' AND datname = current_database()").await;
+    let seen = run_done(&ev, 1).await;
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, Event::TransactionLost { statements: 1 })),
+        "{seen:?}"
+    );
+    r.send(run_cmd(2, "SELECT 1", Some(1000)));
+    let refused = run_done(&ev, 2).await;
+    assert!(
+        refused
+            .iter()
+            .any(|e| matches!(e, Event::TransactionLost { statements: 1 })),
+        "{refused:?}"
+    );
+    assert!(
+        !refused.iter().any(|e| matches!(e, Event::Executing { .. })),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_failed_transaction_refuses_commit_and_rolls_back() {
     let (_db, _dir, spec) = pg_spec("").await;
     let r = spawn_on(&here(), spec);
