@@ -2502,11 +2502,11 @@ pub struct Script<'s> {
     _session: PhantomData<&'s mut Session>,
 }
 
-impl Script<'_> {
-    /// The session's transaction state after the statements run so far; see
-    /// [`Session::transaction_state`].
-    pub fn transaction_state(&self) -> TxnState {
-        match &self.inner {
+impl ScriptInner {
+    /// The session's transaction state as the engine reports it; engines without a tracked
+    /// state read `Unknown`.
+    fn transaction_state(&self) -> TxnState {
+        match self {
             ScriptInner::Postgres(s) => s.transaction_state(),
             ScriptInner::Sqlite(s) => s.transaction_state(),
             ScriptInner::Mysql(_) | ScriptInner::Mssql(_) => TxnState::Unknown,
@@ -2525,6 +2525,14 @@ impl Script<'_> {
             #[cfg(feature = "libsql")]
             ScriptInner::Libsql(_) => TxnState::Unknown,
         }
+    }
+}
+
+impl Script<'_> {
+    /// The session's transaction state after the statements run so far; see
+    /// [`Session::transaction_state`].
+    pub fn transaction_state(&self) -> TxnState {
+        self.inner.transaction_state()
     }
 
     /// Prepares the next statement; `None` once the script is done. A statement that fails
@@ -2566,6 +2574,12 @@ pub struct Pending<'a> {
 }
 
 impl<'a> Pending<'a> {
+    /// The session's transaction state before this statement runs; see
+    /// [`Session::transaction_state`]. Exact: `Script::next` settles before it prepares.
+    pub fn transaction_state(&self) -> TxnState {
+        self.script.transaction_state()
+    }
+
     /// The statement's exact text.
     pub fn sql(&self) -> &str {
         &self.prepared.sql

@@ -1,5 +1,5 @@
 //! Postgres manual transactions: `Session::begin`, `commit`, `rollback` and the reported state.
-use crate::support::{pg_fixture, run};
+use crate::support::{pending_states, pg_fixture, run};
 use dbento_core::{AiLogin, Limits, SessionOptions, TxnError, TxnState};
 
 const SETUP: &str = "CREATE TABLE t(id int PRIMARY KEY)";
@@ -168,4 +168,20 @@ async fn an_engine_without_the_capability_is_unsupported_and_unknown() {
     assert!(matches!(s.begin().await, Err(TxnError::Unsupported)));
     assert!(matches!(s.commit().await, Err(TxnError::Unsupported)));
     assert_eq!(s.transaction_state(), TxnState::Unknown);
+}
+
+#[tokio::test]
+async fn each_prepared_statement_sees_the_state_the_last_one_left() {
+    let fx = pg_fixture("").await;
+    fx.db.admin().await.batch_execute(SETUP).await.unwrap();
+    let mut s = fx.session(SessionOptions::default()).await;
+    s.begin().await.unwrap();
+    assert_eq!(
+        pending_states(
+            &mut s,
+            "INSERT INTO t VALUES (1); COMMIT; INSERT INTO t VALUES (2)"
+        )
+        .await,
+        [TxnState::Open, TxnState::Open, TxnState::Idle]
+    );
 }
