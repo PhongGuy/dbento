@@ -1,8 +1,17 @@
 //! Quit, Close others, a workspace switch and Disconnect ask the transaction question for
-//! every tab they would end, and go on only once each transaction has ended.
+//! every tab they would end, and go on only once each transaction has ended, or for a quit's
+//! Roll back once the wait is capped.
 use crate::support::{click_id, files_changed, fixture, label_of, present, rewrite, wait_real};
 use crate::txn_prompts::{asked, open_txn, rows, tabs};
-use gpui_kit::{AppContext as _, TestAppContext};
+use dbento_app::app::{Services, start};
+use dbento_app::launch::Target;
+use dbento_app::shell::{QUIT_CAP, Shell, TXN_END_CAP};
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
+use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[gpui_kit::test]
 fn quit_asks_and_roll_back_lets_the_window_close(cx: &mut TestAppContext) {
@@ -120,4 +129,147 @@ fn a_tab_that_cannot_commit_at_the_answer_stops_the_quit_and_says_so(cx: &mut Te
     );
     assert!(!cx.update(|cx| cx.windows().is_empty()), "the window stays");
     assert!(m.read_with(cx, |m, _| m.txn().open()));
+}
+
+// A TCP relay to Postgres that can go silent, dropping bytes both ways as a lost network does.
+fn relay(host: &str, port: u16) -> (u16, Arc<AtomicBool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let local = listener.local_addr().unwrap().port();
+    let (silent, target) = (Arc::new(AtomicBool::new(false)), format!("{host}:{port}"));
+    let quiet = Arc::clone(&silent);
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let Ok(server) = TcpStream::connect(&target) else {
+                continue;
+            };
+            let back = (server.try_clone().unwrap(), client.try_clone().unwrap());
+            for (mut from, mut to) in [(client, server), back] {
+                let quiet = Arc::clone(&quiet);
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 8192];
+                    while let Ok(n @ 1..) = from.read(&mut buf) {
+                        if !quiet.load(Ordering::SeqCst) && to.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+    });
+    (local, silent)
+}
+
+struct PgTxn {
+    win: AnyWindowHandle,
+    shell: Entity<Shell>,
+    silent: Arc<AtomicBool>,
+    _dirs: (tempfile::TempDir, tempfile::TempDir),
+    rt: tokio::runtime::Handle,
+    db: Option<dbento_testkit::PgDb>,
+}
+
+// The container's drop needs a runtime, even while a failed test unwinds.
+impl Drop for PgTxn {
+    fn drop(&mut self) {
+        let _enter = self.rt.enter();
+        self.db.take();
+    }
+}
+
+// A window on a manual Postgres connection reached through `relay`, with a transaction open.
+fn pg_txn(cx: &mut TestAppContext) -> PgTxn {
+    crate::support::init(cx);
+    crate::support::init_tokio(cx);
+    let rt = cx.update(|cx| dbento_app::tokio_bridge::handle(cx));
+    let db = rt.block_on(dbento_testkit::pg_db());
+    let (port, silent) = relay(db.host(), db.port());
+    let (ws, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let toml = format!(
+        "dbento = 1\n[connections.pg]\nengine = \"postgres\"\nhost = \"127.0.0.1\"\nport = {port}\n\
+         database = \"{}\"\nuser = \"{}\"\nsecret = {{ env = \"{}\" }}\ntransaction_mode = \"manual\"\n",
+        db.database(),
+        db.user(),
+        dbento_testkit::SECRET_VAR
+    );
+    std::fs::write(ws.path().join("dbento.toml"), toml).unwrap();
+    let password = db.password().to_owned();
+    let services = Services {
+        env: Arc::new(move |v| (v == dbento_testkit::SECRET_VAR).then(|| password.clone())),
+        ..crate::support::services(files.path())
+    };
+    let target = Some(Target::Workspace(ws.path().into()));
+    let (win, shell) = cx.update(|cx| start(services, target, cx)).unwrap();
+    assert!(present(cx, win, "connection-list"), "the workspace opens");
+    crate::support::open_connection_row(cx, win, "pg");
+    let tab = shell.read_with(cx, |s, _| s.tab().unwrap().clone());
+    cx.update_window(win, |_, w, cx| {
+        tab.update(cx, |t, cx| t.set_sql("SELECT 1", w, cx));
+        w.click("run-all", cx);
+    })
+    .unwrap();
+    let m = tab.read_with(cx, |t, _| t.model().clone());
+    wait_real(cx, "the open transaction", |cx| {
+        m.read_with(cx, |m, _| m.txn().open() && !m.running())
+    });
+    cx.update(|cx| tab.update(cx, |t, cx| t.mark_saved(cx)));
+    let _dirs = (ws, files);
+    PgTxn {
+        win,
+        shell,
+        silent,
+        _dirs,
+        rt,
+        db: Some(db),
+    }
+}
+
+fn quit(cx: &mut TestAppContext, p: &PgTxn) {
+    let shell = p.shell.clone();
+    cx.update_window(p.win, |_, w, cx| {
+        shell.update(cx, |s, cx| s.title_close(w, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+fn question(cx: &mut TestAppContext, win: AnyWindowHandle) -> String {
+    wait_real(cx, "the question", |cx| present(cx, win, "txn-ask-cancel"));
+    label_of(cx, win, "confirm-detail").unwrap()
+}
+
+#[gpui_kit::test]
+fn a_quit_whose_roll_back_never_answers_closes_within_the_cap(cx: &mut TestAppContext) {
+    let p = pg_txn(cx);
+    p.silent.store(true, Ordering::SeqCst);
+    quit(cx, &p);
+    question(cx, p.win);
+    click_id(cx, p.win, "txn-ask-rollback");
+    assert!(
+        !cx.update(|cx| cx.windows().is_empty()),
+        "the quit waits for the roll back"
+    );
+    cx.executor().advance_clock(TXN_END_CAP);
+    wait_real(cx, "the window to close", |cx| {
+        cx.executor().advance_clock(QUIT_CAP);
+        cx.update(|cx| cx.windows().is_empty())
+    });
+}
+
+#[gpui_kit::test]
+fn a_commit_that_never_answers_says_so_and_does_not_quit(cx: &mut TestAppContext) {
+    let p = pg_txn(cx);
+    p.silent.store(true, Ordering::SeqCst);
+    quit(cx, &p);
+    question(cx, p.win);
+    click_id(cx, p.win, "txn-ask-commit");
+    cx.run_until_parked();
+    cx.executor().advance_clock(TXN_END_CAP);
+    wait_real(cx, "the error", |cx| present(cx, p.win, "save-error-ok"));
+    let detail = label_of(cx, p.win, "confirm-detail").unwrap();
+    assert!(detail.contains("did not answer within"), "{detail}");
+    assert!(!cx.update(|cx| cx.windows().is_empty()), "the window stays");
+    click_id(cx, p.win, "save-error-ok");
+    // The question is free again, so the next quit asks once more.
+    quit(cx, &p);
+    question(cx, p.win);
 }

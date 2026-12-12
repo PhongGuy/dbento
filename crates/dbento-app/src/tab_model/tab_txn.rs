@@ -89,6 +89,11 @@ impl TabModel {
         Some(done)
     }
 
+    /// A waiter on the Commit or Roll back already under way, or None when none is.
+    pub fn pending_txn_end(&mut self) -> Option<Receiver<TxnOutcome>> {
+        self.txn.ending().then(|| self.txn.begin_end())
+    }
+
     /// The user keeps the transaction open: the idle clock starts again.
     pub fn keep_txn_open(&mut self, cx: &mut Context<Self>) {
         self.txn.keep_open((self.clock)());

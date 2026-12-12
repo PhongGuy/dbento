@@ -447,6 +447,13 @@ pub const FILE_RELOAD_REFUSED: &str =
 /// How long a window close waits for its sessions to close before closing anyway.
 pub const QUIT_CAP: Duration = Duration::from_secs(12);
 
+/// How long the transaction question waits for its Commit or Roll back before giving up;
+/// a quit's bound, so it matches `QUIT_CAP`.
+pub const TXN_END_CAP: Duration = QUIT_CAP;
+
+// The transaction question's action for a quit, whose Roll back may close without an answer.
+const QUIT_ACTION: &str = "Closing Dbento";
+
 /// The most database sessions opening a workspace may start; the rest connect on first Run.
 pub const PRECONNECT_CAP: usize = 4;
 
@@ -630,6 +637,10 @@ pub struct Shell {
     questions: u64,
     // The transaction question is on screen or its Commit / Roll back is still ending.
     txn_asking: bool,
+    // The quit's Roll back is still ending, so a second close request closes at once.
+    txn_quit_rollback: bool,
+    // The next close request skips the transaction question; closing rolls back instead.
+    txn_waived: bool,
     // The file the operating system asked to open, waiting on the question whose serial is
     // `os_open_question`; a later request while that question is up replaces the path.
     os_open_pending: Option<PathBuf>,
@@ -871,6 +882,8 @@ impl Shell {
             asking: None,
             questions: 0,
             txn_asking: false,
+            txn_quit_rollback: false,
+            txn_waived: false,
             os_open_pending: None,
             os_open_question: None,
             close_confirmed: false,
@@ -950,10 +963,12 @@ impl Shell {
             Some(q) => q.dialog.close(window, cx),
             None => {}
         }
-        // Open transactions are settled before anything else is asked; the close then starts over.
+        // Open transactions are settled before anything else is asked; the close then starts
+        // over. A quit already rolling back goes on, since closing a session rolls it back.
+        let waived = std::mem::take(&mut self.txn_waived) || self.txn_quit_rollback;
         let open = open_txns(self.tabs.iter(), cx);
-        if !open.is_empty() {
-            self.ask_txn(open, "Closing Dbento", window, cx, |shell, window, cx| {
+        if !waived && !open.is_empty() {
+            self.ask_txn(open, QUIT_ACTION, window, cx, |shell, window, cx| {
                 shell.title_close(window, cx)
             });
             return false;
@@ -4081,9 +4096,10 @@ impl Shell {
     }
 
     /// Asks Commit, Roll back or Cancel for the open transactions of `tabs`; Commit or Roll
-    /// back ends each, and `then` runs only once every one has ended. Cancel runs nothing; a
-    /// tab that refuses or fails to end is named in an error instead. Commit is offered only
-    /// while every tab can commit.
+    /// back ends each (a tab already ending is waited on), and `then` runs only once every one
+    /// has ended. Cancel runs nothing; a tab that refuses, fails or does not end within
+    /// `TXN_END_CAP` is named in an error instead, except that a quit's Roll back then closes
+    /// anyway. Commit is offered only while every tab can commit.
     fn ask_txn(
         &mut self,
         tabs: Vec<Entity<QueryTab>>,
@@ -4137,55 +4153,82 @@ impl Shell {
         );
         self.txn_asking = true;
         let tabs: Vec<WeakEntity<QueryTab>> = tabs.iter().map(Entity::downgrade).collect();
-        let action = action.to_owned();
+        let (action, quit) = (action.to_owned(), action == QUIT_ACTION);
         cx.spawn_in(window, async move |this, cx| {
             let commit = match reply.recv().await {
                 Ok(1) => Some(false),
                 Ok(2) => Some(true),
                 Ok(_) | Err(_) => None,
             };
-            // Every tab is asked to end, so a refusal never stops the loop partway; a tab that
-            // refuses or fails is named in an error and `then` does not run.
+            // Every tab is asked to end, so a refusal never stops the loop partway; a tab already
+            // ending is waited on instead of asked again.
             let ends: Vec<(String, Option<async_channel::Receiver<TxnOutcome>>)> = match commit {
                 None => Vec::new(),
                 Some(commit) => this
-                    .update(cx, |_, cx| {
+                    .update(cx, |shell, cx| {
+                        shell.txn_quit_rollback = quit && !commit;
                         let live: Vec<_> = tabs.iter().filter_map(WeakEntity::upgrade).collect();
                         open_txns(live.iter(), cx)
                             .into_iter()
                             .map(|tab| {
                                 let model = tab.read(cx).model().clone();
-                                let end = model.update(cx, |m, cx| m.end_txn(commit, cx));
+                                let end = model.update(cx, |m, cx| {
+                                    m.pending_txn_end().or_else(|| m.end_txn(commit, cx))
+                                });
                                 (tab.read(cx).title(), end)
                             })
                             .collect()
                     })
                     .unwrap_or_default(),
             };
-            let mut failed = Vec::new();
+            // One cap bounds the whole wait; once it fires, the rest are read without waiting.
+            let mut cap = std::pin::pin!(cx.background_executor().timer(TXN_END_CAP));
+            let (mut capped, mut failed, mut slow) = (false, Vec::new(), Vec::new());
             for (title, end) in ends {
-                let ended = match end {
-                    Some(end) => end.recv().await == Ok(TxnOutcome::Ended),
-                    None => false,
+                let outcome = match end {
+                    None => Some(None),
+                    Some(end) if capped => end.try_recv().ok().map(Some),
+                    Some(end) => match select(std::pin::pin!(end.recv()), cap.as_mut()).await {
+                        Either::Left((got, _)) => Some(got.ok()),
+                        Either::Right(_) => {
+                            capped = true;
+                            end.try_recv().ok().map(Some)
+                        }
+                    },
                 };
-                if !ended {
-                    failed.push(title);
+                match outcome {
+                    Some(Some(TxnOutcome::Ended)) => {}
+                    Some(_) => failed.push(title),
+                    None => slow.push(title),
                 }
             }
             let _ = this.update_in(cx, |shell, window, cx| {
                 shell.txn_asking = false;
-                if commit.is_none() {
+                shell.txn_quit_rollback = false;
+                // A second close request already closed the window without this answer.
+                if commit.is_none() || shell.closing {
                     return;
                 }
-                if failed.is_empty() {
-                    then(shell, window, cx);
-                } else {
-                    let detail = format!(
-                        "{action} did not go ahead: {} could not commit or roll back.",
-                        failed.join(", ")
-                    );
-                    show_error("Transaction not ended", detail, window, cx);
+                let ended = failed.is_empty() && slow.is_empty();
+                if ended || (quit && commit == Some(false)) {
+                    shell.txn_waived = !ended;
+                    return then(shell, window, cx);
                 }
+                let mut parts = vec![format!("{action} did not go ahead.")];
+                if !failed.is_empty() {
+                    parts.push(format!(
+                        "{} could not commit or roll back.",
+                        failed.join(", ")
+                    ));
+                }
+                if !slow.is_empty() {
+                    parts.push(format!(
+                        "{} did not answer within {} s.",
+                        slow.join(", "),
+                        TXN_END_CAP.as_secs()
+                    ));
+                }
+                show_error("Transaction not ended", parts.join(" "), window, cx);
             });
         })
         .detach();
