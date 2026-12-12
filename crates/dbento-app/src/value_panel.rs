@@ -141,8 +141,10 @@ pub struct ValuePanel {
     // The draft over an editable cell, and the generation a draft was last tried for.
     draft: Option<Draft>,
     drafted: Option<u64>,
-    // Why the last Apply staged nothing, until the draft changes.
+    // Why the last Apply or Set NULL staged nothing, until the draft changes.
     action_error: Option<String>,
+    // Why Format left the draft as it was; it does not stop Apply.
+    format_error: Option<String>,
     _prepare: Option<Task<()>>,
     _follows: Vec<Subscription>,
 }
@@ -167,6 +169,7 @@ impl ValuePanel {
             draft: None,
             drafted: None,
             action_error: None,
+            format_error: None,
             _prepare: None,
             _follows: Vec::new(),
         }
@@ -321,7 +324,7 @@ impl ValuePanel {
                 self.draft_changed(cx);
             }
             Err(why) => {
-                self.action_error = Some(why);
+                self.format_error = Some(why);
                 cx.notify();
             }
         }
@@ -365,7 +368,7 @@ impl ValuePanel {
             }
             None => (self.showing?, self.key?.run),
         };
-        (m.run_id() == run && model_block(m, &at).is_none()).then_some(at)
+        (m.run_id() == run && model_block(m, &at).is_none() && m.nullable(at.col)).then_some(at)
     }
 
     // The followed query tab's model.
@@ -429,6 +432,7 @@ impl ValuePanel {
         self.draft = None;
         self.drafted = None;
         self.action_error = None;
+        self.format_error = None;
         self._prepare = None;
         if let Some(image) = self.image.take() {
             cx.defer(move |cx| cx.drop_image(image, None));
@@ -625,6 +629,7 @@ impl ValuePanel {
         };
         d.hidden = has_hidden(&value);
         self.action_error = None;
+        self.format_error = None;
         cx.notify();
     }
 
@@ -632,14 +637,7 @@ impl ValuePanel {
     // it, and Apply and Discard while the draft differs.
     fn actions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let d = self.draft.as_ref();
-        let error = self
-            .action_error
-            .clone()
-            .or_else(|| match d.map(|d| (&d.check, d.dirty)) {
-                Some((DraftCheck::Blocks(why), true)) => Some(why.clone()),
-                Some((DraftCheck::Blocks(_) | DraftCheck::Warns(_) | DraftCheck::Fine, _))
-                | None => None,
-            });
+        let error = self.action_message();
         let warns = match d.map(|d| (&d.check, d.dirty)) {
             Some((DraftCheck::Warns(why), true)) => Some(why.as_str()),
             Some((DraftCheck::Warns(_) | DraftCheck::Blocks(_) | DraftCheck::Fine, _)) | None => {
@@ -728,6 +726,20 @@ impl ValuePanel {
                 .children(row)
                 .into_any_element(),
         )
+    }
+
+    // The action row's error: a refused Apply or Set NULL, a refused Format, else what the
+    // draft check blocks on.
+    fn action_message(&self) -> Option<String> {
+        let d = self.draft.as_ref();
+        self.action_error
+            .clone()
+            .or_else(|| self.format_error.clone())
+            .or_else(|| match d.map(|d| (&d.check, d.dirty)) {
+                Some((DraftCheck::Blocks(why), true)) => Some(why.clone()),
+                Some((DraftCheck::Blocks(_) | DraftCheck::Warns(_) | DraftCheck::Fine, _))
+                | None => None,
+            })
     }
 
     // Why the draft cannot be applied now: its run or row is gone, or the model refuses it.
@@ -909,6 +921,7 @@ impl ValuePanel {
                 .flex_col()
                 .child(Self::note("value-panel-note", note, cx))
                 .children(why)
+                .children(self.actions(cx))
                 .into_any_element();
         }
         // A draft takes the Text and JSON views' place, writable.
@@ -951,7 +964,9 @@ impl ValuePanel {
         };
         let tabs = self.tabs(window, cx);
         let actions = self.actions(cx);
+        // One error line at a time: an action's error stands in for the preview's until it clears.
         let error = match &p.preview {
+            Some(Err(_)) if self.action_message().is_some() => None,
             Some(Err(e)) => {
                 let message = e.message();
                 Some(

@@ -2375,6 +2375,21 @@ impl TabModel {
         self.settable_guard(at, col).is_some()
     }
 
+    /// Whether the browsed table's column behind result column `col` accepts NULL; false
+    /// when the column or the browse target is unknown.
+    pub fn nullable(&self, col: usize) -> bool {
+        let Some(name) = self
+            .results()
+            .first()
+            .and_then(|r| r.store.columns().get(col))
+        else {
+            return false;
+        };
+        self.browse()
+            .and_then(|b| b.target().column(name.name()))
+            .is_some_and(|c| c.meta().nullable())
+    }
+
     /// In-cell editor text: single-line text as is, "" for NULL or DEFAULT; None for bytes,
     /// multi-line text, or a cell `settable` refuses.
     pub fn cell_text_at(&self, at: GridRow, col: usize) -> Option<String> {

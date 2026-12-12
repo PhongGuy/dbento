@@ -1077,3 +1077,36 @@ fn a_read_only_connection_offers_no_set_null_or_format(cx: &mut TestAppContext) 
     assert!(!present(cx, o.win, "value-panel-set-null"));
     assert!(!present(cx, o.win, "value-panel-format"));
 }
+
+#[gpui_kit::test]
+fn set_null_is_not_offered_on_a_not_null_column(cx: &mut TestAppContext) {
+    let o = launched(
+        cx,
+        "CREATE TABLE n(id INTEGER PRIMARY KEY, req TEXT NOT NULL, opt TEXT); \
+         INSERT INTO n VALUES (1, 'a', 'b');",
+        "",
+    );
+    o.open_relation(cx, "n", RelationKind::Table);
+    o.wait_browse(cx, "SELECT *\nFROM main.n\nORDER BY id ASC");
+    o.shell.update(cx, |s, cx| s.toggle_value_panel(cx));
+    select(cx, &o, 0, 2);
+    assert!(present(cx, o.win, "value-panel-set-null"), "opt takes NULL");
+    select(cx, &o, 0, 1);
+    assert!(
+        !present(cx, o.win, "value-panel-set-null"),
+        "req is NOT NULL"
+    );
+    assert!(!panel(cx, &o).update(cx, |p, cx| p.set_null(cx)));
+    assert!(nothing_staged(cx, &o));
+}
+
+#[gpui_kit::test]
+fn a_refused_format_leaves_a_valid_draft_appliable(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    select(cx, &o, 0, 4);
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    type_draft(cx, &o, &deep);
+    press(cx, &o, "value-panel-format");
+    press(cx, &o, "value-panel-apply");
+    assert_eq!(staged(cx, &o, 0, 4), text(&deep));
+}
