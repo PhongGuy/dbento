@@ -1,6 +1,9 @@
 //! Manual transaction control: the state a session reports and why `begin`, `commit` or
 //! `rollback` did nothing or failed.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use crate::ExecuteError;
 
 /// Whether the session is inside a transaction block, as the engine last reported it.
@@ -27,6 +30,41 @@ impl TxnState {
             b'E' => TxnState::Failed,
             _ => TxnState::Unknown,
         }
+    }
+}
+
+/// One session's transaction state, published by its driver before anything tells a
+/// caller that a statement, stream or job ended, and read without I/O.
+// The state is kept as its Postgres ready-status byte so one decoder serves every engine.
+#[derive(Debug, Clone)]
+pub(crate) struct TxnCell(Arc<AtomicU8>);
+
+impl TxnCell {
+    pub(crate) fn new(state: TxnState) -> TxnCell {
+        TxnCell(Arc::new(AtomicU8::new(ready_status(state))))
+    }
+
+    pub(crate) fn publish(&self, state: TxnState) {
+        self.0.store(ready_status(state), Ordering::Release);
+    }
+
+    pub(crate) fn get(&self) -> TxnState {
+        TxnState::from_ready_status(self.0.load(Ordering::Acquire))
+    }
+
+    /// Marks the session closed, so the state reads `Unknown` from now on.
+    pub(crate) fn close(&self) {
+        self.publish(TxnState::Unknown);
+    }
+}
+
+/// The inverse of `TxnState::from_ready_status`; `Unknown` is the unset `0`.
+fn ready_status(state: TxnState) -> u8 {
+    match state {
+        TxnState::Idle => b'I',
+        TxnState::Open => b'T',
+        TxnState::Failed => b'E',
+        TxnState::Unknown => 0,
     }
 }
 
@@ -59,7 +97,7 @@ pub enum TxnError {
 
 #[cfg(test)]
 mod tests {
-    use super::TxnState;
+    use super::{TxnCell, TxnState};
 
     #[test]
     fn ready_status_bytes_map_to_states() {
@@ -71,5 +109,23 @@ mod tests {
             "failed"
         );
         assert_eq!(TxnState::from_ready_status(0), TxnState::Unknown, "unset");
+    }
+
+    #[test]
+    fn a_cell_reads_what_was_published_and_unknown_once_closed() {
+        let cell = TxnCell::new(TxnState::Idle);
+        let seen = cell.clone();
+        assert_eq!(seen.get(), TxnState::Idle);
+        for state in [
+            TxnState::Open,
+            TxnState::Failed,
+            TxnState::Idle,
+            TxnState::Open,
+        ] {
+            cell.publish(state);
+            assert_eq!(seen.get(), state, "{state:?}");
+        }
+        cell.close();
+        assert_eq!(seen.get(), TxnState::Unknown);
     }
 }
