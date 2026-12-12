@@ -620,3 +620,257 @@ mod statement_check {
         );
     }
 }
+
+mod decode {
+    use std::io::Read;
+    use std::path::PathBuf;
+
+    use crate::EditValue;
+    use crate::data_import::decode::{open_reader, read_error};
+    use crate::data_import::{CsvOptions, FileFormat, ReadError, TextEncoding, preview_file};
+
+    pub(super) fn enc(label: &str) -> TextEncoding {
+        TextEncoding::from_label(label).unwrap()
+    }
+    /// A source that hands out at most `size` bytes per read.
+    struct Chunks {
+        data: Vec<u8>,
+        at: usize,
+        size: usize,
+    }
+    impl Read for Chunks {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.size.min(buf.len()).min(self.data.len() - self.at);
+            buf[..n].copy_from_slice(&self.data[self.at..self.at + n]);
+            self.at += n;
+            Ok(n)
+        }
+    }
+    /// All of `input` decoded under `encoding` from `size`-byte reads, and where the text starts.
+    fn decode(
+        input: &[u8],
+        encoding: TextEncoding,
+        size: usize,
+    ) -> Result<(String, u64), ReadError> {
+        let source = Chunks {
+            data: input.to_vec(),
+            at: 0,
+            size,
+        };
+        let text = open_reader(source, encoding)?;
+        let (mut reader, start) = (text.reader, text.start);
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).map_err(read_error)?;
+        Ok((String::from_utf8(out).unwrap(), start))
+    }
+    fn ok(text: &str, start: u64) -> Result<(String, u64), ReadError> {
+        Ok((text.to_owned(), start))
+    }
+    /// `text` as UTF-16 with its byte order mark.
+    pub(super) fn utf16(text: &str, little: bool) -> Vec<u8> {
+        let mut out = if little {
+            vec![0xff, 0xfe]
+        } else {
+            vec![0xfe, 0xff]
+        };
+        for unit in text.encode_utf16() {
+            out.extend(if little {
+                unit.to_le_bytes()
+            } else {
+                unit.to_be_bytes()
+            });
+        }
+        out
+    }
+    pub(super) fn file_named(name: &str, bytes: &[u8]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        (dir, path)
+    }
+    fn t(s: &str) -> EditValue {
+        EditValue::Text(s.to_owned())
+    }
+    fn csv(encoding: TextEncoding) -> FileFormat {
+        FileFormat::Csv(CsvOptions {
+            encoding,
+            ..CsvOptions::default()
+        })
+    }
+
+    #[test]
+    fn the_byte_order_mark_rules() {
+        let auto = TextEncoding::auto();
+        let (le, be) = (utf16("id", true), utf16("id", false));
+        assert_eq!(decode(&le, auto, 4096), ok("id", 2));
+        assert_eq!(decode(&be, auto, 4096), ok("id", 2));
+        assert_eq!(decode(b"\xef\xbb\xbfid", auto, 1), ok("id", 3));
+        assert_eq!(decode(b"id", auto, 4096), ok("id", 0));
+        assert_eq!(decode(b"", auto, 4096), ok("", 0));
+        assert_eq!(decode(&le, enc("utf-16le"), 1), ok("id", 2));
+        assert_eq!(decode(b"\xef\xbb\xbfid", enc("utf-8"), 4096), ok("id", 3));
+        assert_eq!(
+            decode(&le, enc("windows-1252"), 4096),
+            Err(ReadError::BomMismatch {
+                bom: "UTF-16LE",
+                chosen: "Windows-1252 (Latin-1)"
+            })
+        );
+        assert_eq!(
+            decode(&be, enc("utf-16le"), 4096),
+            Err(ReadError::BomMismatch {
+                bom: "UTF-16BE",
+                chosen: "UTF-16LE"
+            })
+        );
+        assert_eq!(decode(b"i\0d\0", enc("utf-16le"), 4096), ok("id", 0));
+        assert_eq!(
+            decode(b"caf\xe9", enc("windows-1252"), 4096),
+            ok("caf\u{e9}", 0)
+        );
+        assert_eq!(decode(b"\xff\xfe", enc("utf-16le"), 1), ok("", 2));
+    }
+
+    #[test]
+    fn a_malformed_sequence_is_placed_exactly_however_the_reads_split_it() {
+        // "Ab", a lone high surrogate, then "c": the bad unit starts at byte 6, after the mark.
+        let lone = b"\xff\xfeA\0b\0\0\xd8c\0";
+        for size in [1, 2, 3, 7, 4096] {
+            assert_eq!(
+                decode(lone, TextEncoding::auto(), size),
+                Err(ReadError::InvalidEncoding {
+                    encoding: "UTF-16LE",
+                    offset: 6
+                }),
+                "reads of {size}"
+            );
+        }
+        assert_eq!(
+            decode(b"\xff\xfeA\0b\0c", TextEncoding::auto(), 4096),
+            Err(ReadError::InvalidEncoding {
+                encoding: "UTF-16LE",
+                offset: 6
+            }),
+            "an odd byte at the end"
+        );
+        assert_eq!(
+            decode(b"ab\x81", enc("shift_jis"), 1),
+            Err(ReadError::InvalidEncoding {
+                encoding: "Shift_JIS",
+                offset: 2
+            }),
+            "a lead byte at the end"
+        );
+        // The opener's three-byte head is the decoder's first read and the next covers bytes
+        // 3..8195, so prefix 8194 puts the lead byte last in that read and the trail in the next.
+        for prefix in 8186..=8198 {
+            let mut long = vec![b'a'; prefix];
+            long.extend(b"\x81 cd");
+            assert_eq!(
+                decode(&long, enc("shift_jis"), usize::MAX),
+                Err(ReadError::InvalidEncoding {
+                    encoding: "Shift_JIS",
+                    offset: prefix as u64
+                }),
+                "prefix {prefix}"
+            );
+        }
+        // Each 0x80 decodes to three bytes, so the output outgrows one buffer.
+        assert_eq!(
+            decode(&[0x80; 3000], enc("windows-1252"), 4096),
+            ok(&"\u{20ac}".repeat(3000), 0)
+        );
+    }
+
+    #[test]
+    fn csv_reads_in_the_chosen_encoding() {
+        let (_d, path) = file_named("in.csv", b"id,name\n1,caf\xe9\n");
+        assert_eq!(
+            preview_file(&path, &csv(TextEncoding::auto()), 20),
+            Err(ReadError::InvalidUtf8 { offset: 13 })
+        );
+        let p = preview_file(&path, &csv(enc("windows-1252")), 20).unwrap();
+        assert_eq!(p.rows, [vec![t("1"), t("caf\u{e9}")]]);
+        for little in [true, false] {
+            let (_d, path) = file_named("in.csv", &utf16("id,name\r\n1,\u{e9}\r\n", little));
+            let p = preview_file(&path, &csv(TextEncoding::auto()), 20).unwrap();
+            assert_eq!(p.columns, ["id", "name"]);
+            assert_eq!(p.rows, [vec![t("1"), t("\u{e9}")]]);
+            assert!(matches!(
+                preview_file(&path, &csv(enc("windows-1252")), 20),
+                Err(ReadError::BomMismatch { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn csv_errors_keep_their_file_offsets() {
+        let (_d, path) = file_named("in.csv", b"\xef\xbb\xbfa\n\xff\n");
+        assert_eq!(
+            preview_file(&path, &csv(TextEncoding::auto()), 20),
+            Err(ReadError::InvalidUtf8 { offset: 5 })
+        );
+        let (_d, path) = file_named("in.csv", b"\xff\xfea\0\n\0\0\xd8\n\0");
+        assert_eq!(
+            preview_file(&path, &csv(TextEncoding::auto()), 20),
+            Err(ReadError::InvalidEncoding {
+                encoding: "UTF-16LE",
+                offset: 6
+            })
+        );
+    }
+
+    #[test]
+    fn encodings_by_label_and_the_common_list() {
+        assert_eq!(TextEncoding::default(), TextEncoding::auto());
+        assert_eq!(TextEncoding::auto().name(), "Auto (BOM, else UTF-8)");
+        assert_eq!(enc("ISO-8859-1"), enc("windows-1252"));
+        assert_eq!(enc("latin1").name(), "Windows-1252 (Latin-1)");
+        assert_eq!(enc("utf-16").name(), "UTF-16LE");
+        assert_eq!(
+            TextEncoding::from_label("iso-2022-kr"),
+            None,
+            "the replacement encoding is refused"
+        );
+        assert_eq!(TextEncoding::from_label("klingon"), None);
+        let names: Vec<&str> = TextEncoding::common()
+            .iter()
+            .map(TextEncoding::name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Auto (BOM, else UTF-8)",
+                "UTF-8",
+                "UTF-16LE",
+                "UTF-16BE",
+                "Windows-1250",
+                "Windows-1251",
+                "Windows-1252 (Latin-1)",
+                "ISO-8859-2",
+                "ISO-8859-15",
+                "KOI8-R",
+                "Shift_JIS",
+                "GB18030",
+                "EUC-KR",
+                "Big5",
+            ]
+        );
+        assert_eq!(
+            ReadError::InvalidEncoding {
+                encoding: "UTF-16LE",
+                offset: 6
+            }
+            .to_string(),
+            "the file is not valid UTF-16LE at byte 6"
+        );
+        assert_eq!(
+            ReadError::BomMismatch {
+                bom: "UTF-16LE",
+                chosen: "Shift_JIS"
+            }
+            .to_string(),
+            "the file starts with a UTF-16LE byte order mark, but Shift_JIS is chosen"
+        );
+    }
+}

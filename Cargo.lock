@@ -2949,6 +2949,7 @@ dependencies = [
  "dbento-workspace",
  "dirs 7.0.0",
  "duckdb",
+ "encoding_rs",
  "fast-socks5",
  "flate2",
  "foldhash 0.2.0",

@@ -3,16 +3,17 @@
 //! The reader keeps each field's quotedness, so an empty quoted field stays text while an empty
 //! unquoted one can mean NULL.
 
-use std::fs::File;
 use std::path::Path;
 
 use crate::EditValue;
 
 pub(crate) mod csv;
+mod decode;
 pub(crate) mod insert;
 mod mapping;
 mod run;
 
+pub use decode::TextEncoding;
 pub use mapping::{ColumnMapping, MapError};
 pub use run::{ImportError, ImportProgress, ImportRequest, describe, import_file};
 
@@ -31,6 +32,8 @@ pub struct CsvOptions {
     pub quote: u8,
     /// Which unquoted fields read as NULL.
     pub null: NullMarker,
+    /// The file's text encoding.
+    pub encoding: TextEncoding,
 }
 
 impl Default for CsvOptions {
@@ -40,6 +43,7 @@ impl Default for CsvOptions {
             delimiter: b',',
             quote: b'"',
             null: NullMarker::EmptyUnquoted,
+            encoding: TextEncoding::auto(),
         }
     }
 }
@@ -89,6 +93,22 @@ pub enum ReadError {
         /// The file offset of the first invalid byte.
         offset: u64,
     },
+    /// The file holds a sequence that is not valid in its encoding.
+    #[error("the file is not valid {encoding} at byte {offset}")]
+    InvalidEncoding {
+        /// The encoding's shown name.
+        encoding: &'static str,
+        /// The file offset of the sequence's first byte.
+        offset: u64,
+    },
+    /// The file's byte order mark names another encoding than the chosen one.
+    #[error("the file starts with a {bom} byte order mark, but {chosen} is chosen")]
+    BomMismatch {
+        /// The encoding the mark names.
+        bom: &'static str,
+        /// The chosen encoding.
+        chosen: &'static str,
+    },
     /// A record's width differs from the first record's.
     #[error("record has {found} fields, expected {expected}")]
     FieldCount {
@@ -114,8 +134,8 @@ pub enum ReadError {
 /// The first `limit` data records; `columns` is the header, else column1..N.
 pub fn preview_file(path: &Path, format: &FileFormat, limit: usize) -> Result<Preview, ReadError> {
     let FileFormat::Csv(options) = format;
-    let file = File::open(path).map_err(|e| ReadError::Io(e.to_string()))?;
-    let mut records = csv::CsvRecords::new(file, options)?;
+    let text = decode::open(path, options.encoding)?;
+    let mut records = csv::CsvRecords::new(text.reader, options)?.starting_at(text.start);
     let mut columns = Vec::new();
     if options.header
         && let Some(header) = records.next_record()

@@ -1,7 +1,7 @@
 //! Running an import: a blocking reader thread turns the file into mapped batches, and the
 //! async side inserts each one under a savepoint inside one transaction on a private session.
 
-use std::fs::File;
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 
 use super::csv::{CsvRecords, Field, field_value};
 use super::insert::{BATCH_BYTES, Insert, column_named, insert_rows, row_error, rows_per_batch};
-use super::{ColumnMapping, CsvOptions, FileFormat, MapError, ReadError};
+use super::{ColumnMapping, CsvOptions, FileFormat, MapError, ReadError, decode};
 use crate::introspect::IntrospectError;
 use crate::rowedit::{Applied, NotEditable, Param, begin_statement, pin_session};
 use crate::session::{CancelHandle, ConnectError, ExecuteError, Session, SessionOptions, connect};
@@ -300,9 +300,10 @@ async fn run(
         .map_err(ImportError::Describe)?;
     importable(&target)?;
     let FileFormat::Csv(options) = req.format;
-    let file =
-        File::open(&req.path).map_err(|e| ImportError::File(ReadError::Io(e.to_string())))?;
-    let records = CsvRecords::new(file, &options).map_err(ImportError::File)?;
+    let text = decode::open(&req.path, options.encoding).map_err(ImportError::File)?;
+    let records = CsvRecords::new(text.reader, &options)
+        .map_err(ImportError::File)?
+        .starting_at(text.start);
     let engine = target.engine();
     let pairs = req.mapping.pairs();
     let indexes: Vec<usize> = pairs.iter().map(|(i, _)| *i).collect();
@@ -354,7 +355,7 @@ async fn run(
 /// `per_batch` rows or about `BATCH_BYTES` of text, then `Done`. Stops when the receiver is
 /// gone, or after the width when the mapping reaches past it.
 fn read_batches(
-    mut records: CsvRecords<File>,
+    mut records: CsvRecords<Box<dyn Read + Send>>,
     options: &CsvOptions,
     indexes: &[usize],
     per_batch: usize,
