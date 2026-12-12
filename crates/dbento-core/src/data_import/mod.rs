@@ -10,6 +10,7 @@ use crate::EditValue;
 pub(crate) mod csv;
 mod decode;
 pub(crate) mod insert;
+pub(crate) mod json;
 mod mapping;
 mod run;
 
@@ -66,6 +67,17 @@ pub enum NullMarker {
 pub enum FileFormat {
     /// Comma (or other delimiter) separated values.
     Csv(CsvOptions),
+}
+
+/// How a JSON file holds its records.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JsonLayout {
+    /// One array whose elements are the records.
+    #[default]
+    Array,
+    /// One record per line (JSON Lines).
+    Lines,
 }
 
 /// The first records of a file, as the import would read them.
@@ -126,6 +138,15 @@ pub enum ReadError {
         /// The limit in bytes.
         limit: usize,
     },
+    /// The file is not well-formed JSON.
+    #[error("invalid JSON: {message}")]
+    InvalidJson {
+        /// What is wrong.
+        message: String,
+    },
+    /// A JSON array file does not start with an array.
+    #[error("the file is not a JSON array; choose JSON Lines for one object per line")]
+    NotAnArray,
     /// The delimiter or quote cannot be used.
     #[error("invalid CSV options: {0}")]
     InvalidOptions(&'static str),

@@ -885,3 +885,101 @@ mod decode {
         );
     }
 }
+
+mod json_split {
+    use proptest::prelude::*;
+    use serde_json::{Value, json};
+
+    use crate::data_import::ReadError;
+    use crate::data_import::json::Elements;
+
+    fn elements(input: &[u8]) -> Result<Vec<(u64, u64, String)>, ReadError> {
+        let mut e = Elements::new(input, 0);
+        let mut out = Vec::new();
+        while let Some(x) = e.next_element() {
+            let x = x?;
+            out.push((x.line, x.offset, String::from_utf8(x.bytes).unwrap()));
+        }
+        Ok(out)
+    }
+    fn bad(message: &str) -> Result<Vec<(u64, u64, String)>, ReadError> {
+        Err(ReadError::InvalidJson {
+            message: message.to_owned(),
+        })
+    }
+
+    #[test]
+    fn elements_end_only_outside_strings_and_nesting() {
+        let got = elements(b"[{\"a\":\"x],\\\"y\"},\n [1,[2]], 3]").unwrap();
+        let want: [(u64, u64, &str); 3] = [
+            (1, 1, "{\"a\":\"x],\\\"y\"}"),
+            (2, 18, "[1,[2]]"),
+            (2, 27, "3"),
+        ];
+        assert_eq!(got, want.map(|(l, o, s)| (l, o, s.to_owned())));
+        assert!(elements(b" [ ] \n").unwrap().is_empty());
+    }
+
+    #[test]
+    fn malformed_arrays_are_refused() {
+        for input in [&b""[..], &b"{\"a\": 1}"[..], &b"  1"[..]] {
+            assert_eq!(elements(input), Err(ReadError::NotAnArray));
+        }
+        assert_eq!(elements(b"[1,,2]"), bad("expected a value"));
+        assert_eq!(elements(b"[1,]"), bad("expected a value"));
+        assert_eq!(elements(b"[1, 2"), bad("the array is not closed"));
+        assert_eq!(elements(b"[\"a]"), bad("the array is not closed"));
+        assert_eq!(elements(b"[1] x"), bad("text follows the end of the array"));
+        let mut e = Elements::new(&b"[1234,12345]"[..], 0).with_record_limit(4);
+        assert_eq!(e.next_element().unwrap().unwrap().bytes, b"1234");
+        assert_eq!(
+            e.next_element(),
+            Some(Err(ReadError::RecordTooLarge { limit: 4 }))
+        );
+        assert_eq!(e.next_element(), None, "an error ends the read");
+    }
+
+    #[test]
+    fn nesting_is_capped_at_128() {
+        let nested = |n: usize| format!("[{}{}]", "[".repeat(n), "]".repeat(n));
+        assert_eq!(elements(nested(128).as_bytes()).unwrap().len(), 1);
+        assert_eq!(
+            elements(nested(129).as_bytes()),
+            bad("the record nests deeper than 128 levels")
+        );
+    }
+
+    fn value() -> impl Strategy<Value = Value> {
+        let leaf = prop_oneof![
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::Bool),
+            any::<i64>().prop_map(|n| json!(n)),
+            ".*".prop_map(Value::String),
+        ];
+        leaf.prop_recursive(4, 32, 6, |inner| {
+            prop_oneof![
+                prop::collection::vec(inner.clone(), 0..6).prop_map(Value::Array),
+                prop::collection::vec((".*", inner), 0..6)
+                    .prop_map(|kv| Value::Object(kv.into_iter().collect())),
+            ]
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn the_splitter_cuts_each_element_back_out(
+            items in prop::collection::vec(value(), 0..8),
+            pretty in any::<bool>(),
+        ) {
+            let array = Value::Array(items.clone());
+            let text = if pretty { serde_json::to_string_pretty(&array) } else { serde_json::to_string(&array) }.unwrap();
+            let got = elements(text.as_bytes()).unwrap();
+            prop_assert_eq!(got.len(), items.len());
+            for ((line, offset, bytes), item) in got.iter().zip(&items) {
+                prop_assert_eq!(&serde_json::from_str::<Value>(bytes).unwrap(), item);
+                prop_assert!(text[*offset as usize..].starts_with(bytes.as_str()));
+                prop_assert_eq!(*line, 1 + text[..*offset as usize].matches('\n').count() as u64);
+            }
+        }
+    }
+}
