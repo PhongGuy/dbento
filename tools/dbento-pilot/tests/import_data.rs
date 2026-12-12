@@ -1,5 +1,5 @@
-//! CSV and JSON Lines import under gpui-pilot: Import data from the table's menu, the real file picker
-//! answered by pick_file, the preview, the commit prompt, then the rows in the grid.
+//! CSV and JSON Lines import under gpui-pilot: Import data from the table's menu, the real file
+//! picker answered by pick_file, the preview, the commit prompt, then the rows in the grid.
 mod common;
 
 use std::path::Path;

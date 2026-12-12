@@ -1,5 +1,5 @@
-//! The import dialog's model: the format, encoding and reader options, the file preview, the per-column mapping and
-//! the words the import flow shows. GPUI-free; the dialog view drives it.
+//! The import dialog's model: the format, encoding and reader options, the file preview, the
+//! per-column mapping and the words the import flow shows. GPUI-free; the dialog view drives it.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};

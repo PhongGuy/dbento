@@ -1,5 +1,5 @@
-//! CSV import into Postgres: casts, the cast probe, conflicts, batch refusals, read-only,
-//! visibility, cancel, the parameter limit and views.
+//! CSV and JSON import into Postgres: casts, the cast probe, conflicts, batch refusals,
+//! read-only, visibility, cancel, the parameter limit and views.
 use std::time::{Duration, Instant};
 
 use crate::support::{

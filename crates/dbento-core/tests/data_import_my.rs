@@ -1,5 +1,5 @@
-//! CSV import into MySQL and MariaDB: casts and defaults, refused columns and tables, value,
-//! conflict errors, Notes, visibility, rollback, batches, the parameter limit, views.
+//! CSV and JSON import into MySQL and MariaDB: casts and defaults, refused columns and tables,
+//! value, conflict errors, Notes, visibility, rollback, batches, the parameter limit, views.
 use crate::support::{
     MyFixture, csv_file, csv_request, json_options, json_request, my_fixtures, numbered_csv, wide,
 };

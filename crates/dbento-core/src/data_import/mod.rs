@@ -1,7 +1,8 @@
 //! Importing rows from a file into a table.
 //!
-//! The reader keeps each field's quotedness, so an empty quoted field stays text while an empty
-//! unquoted one can mean NULL.
+//! The CSV reader keeps each field's quotedness, so an empty quoted field stays text while an
+//! empty unquoted one can mean NULL. The JSON reader takes an array of objects or one object per
+//! line, and its keys name the file columns.
 
 use std::io::Read;
 use std::path::Path;
