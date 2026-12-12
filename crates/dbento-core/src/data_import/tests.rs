@@ -804,6 +804,17 @@ mod decode {
     }
 
     #[test]
+    fn a_leading_feff_after_a_decoded_mark_is_text() {
+        let (_d, path) = file_named("in.csv", &utf16("\u{feff}a,b\n1,2\n", true));
+        let p = preview_file(&path, &csv(TextEncoding::auto()), 20).unwrap();
+        assert_eq!(
+            p.columns,
+            ["\u{feff}a", "b"],
+            "only the first mark is a byte order mark"
+        );
+    }
+
+    #[test]
     fn csv_errors_keep_their_file_offsets() {
         let (_d, path) = file_named("in.csv", b"\xef\xbb\xbfa\n\xff\n");
         assert_eq!(

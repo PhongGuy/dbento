@@ -103,9 +103,10 @@ impl<R: Read> CsvRecords<R> {
     }
 
     /// The same reader with `offset` as the file offset of the input's first byte, for input
-    /// that starts past a byte order mark the opener stripped.
+    /// whose opener already applied the byte order mark rules, so a leading U+FEFF stays text.
     pub(crate) fn starting_at(mut self, offset: u64) -> Self {
         self.offset = offset;
+        self.started = true;
         self
     }
 
