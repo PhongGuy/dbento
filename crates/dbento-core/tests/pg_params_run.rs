@@ -240,3 +240,18 @@ async fn server_side_dollar_parameters_run_unchanged() {
         vec![vec![text("6"), text("10")]]
     );
 }
+
+#[tokio::test]
+async fn each_statement_of_a_bound_script_keeps_its_placeholders_as_written() {
+    let fx = pg_fixture("").await;
+    let mut s = fx.session(SessionOptions::default()).await;
+    let v = values(&[(named(":a"), Some("1"))]);
+    let r = run_with(
+        &mut s,
+        "SELECT :a::int AS x; SELECT :a::int + 1 AS y",
+        &v,
+        limits(),
+    )
+    .await;
+    assert_eq!(r[1].as_ref().unwrap().sql, "SELECT :a::int + 1 AS y");
+}
