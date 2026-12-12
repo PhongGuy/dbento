@@ -985,8 +985,9 @@ impl Shell {
             let staged = self.staged_total(cx);
             let running = running_titles(self.tabs.iter(), cx);
             let fetching = self.downloads.read(cx).running();
-            if lost > 0 || staged > 0 || !running.is_empty() || !fetching.is_empty() {
-                self.ask_close(lost, staged, &running, &fetching, window, cx);
+            let drafts = self.value_panel.read(cx).drafts_total();
+            if lost > 0 || staged > 0 || drafts > 0 || !running.is_empty() || !fetching.is_empty() {
+                self.ask_close(lost, staged, drafts, &running, &fetching, window, cx);
                 return false;
             }
         }
@@ -1043,14 +1044,16 @@ impl Shell {
         false
     }
 
-    // Asks whether closing the window may discard `staged` edits and the SQL of `lost` tabs
-    // whose drafts could not be written, and cancel the statements of the `running` tabs, in
-    // one question; Close takes the title bar's path, so the bounded shutdown runs exactly as
-    // for an unedited window.
+    // Asks whether closing the window may discard `staged` edits, `drafts` value panel drafts
+    // and the SQL of `lost` tabs whose drafts could not be written, and cancel the statements
+    // of the `running` tabs, in one question; Close takes the title bar's path, so the bounded
+    // shutdown runs exactly as for an unedited window.
+    #[allow(clippy::too_many_arguments)] // one count per kind of loss the question names
     fn ask_close(
         &mut self,
         lost: usize,
         staged: usize,
+        drafts: usize,
         running: &[String],
         downloads: &[String],
         window: &mut Window,
@@ -1063,6 +1066,7 @@ impl Shell {
                 vec!["Closing Dbento drops them.".to_owned()],
             ),
         };
+        parts.extend(draft_detail("Closing Dbento", drafts));
         parts.extend((lost > 0).then(|| lost_detail(lost)));
         parts.extend(running_detail("Closing Dbento", running));
         parts.extend(download_detail("Closing Dbento", downloads));
@@ -2997,9 +3001,9 @@ impl Shell {
         cx.notify();
     }
 
-    /// Closes tab `ix`, first asking when it has staged edits, edited SQL or a running
-    /// statement, since closing loses them; one question names every loss. An edited saved
-    /// query is offered Save, which writes the file and closes only once it is written.
+    /// Closes tab `ix`, first asking when it has staged edits, a value panel draft, edited SQL
+    /// or a running statement, since closing loses them; one question names every loss. An
+    /// edited saved query is offered Save, which writes the file and closes only once written.
     pub fn close_tab_at(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(ix) else {
             return;
@@ -3014,7 +3018,11 @@ impl Shell {
         };
         let running = running_detail("Closing", &running_titles(std::iter::once(tab), cx));
         let unsaved = edited.then(|| unsaved_detail(binding.as_ref()));
-        if staged == 0 && running.is_none() && unsaved.is_none() {
+        let drafts = draft_detail(
+            "Closing the tab",
+            self.value_panel.read(cx).drafts_for(tab.entity_id()),
+        );
+        if staged == 0 && drafts.is_none() && running.is_none() && unsaved.is_none() {
             return self.remove_tab(ix, window, cx);
         }
         let title = match staged {
@@ -3022,7 +3030,7 @@ impl Shell {
             n => discard_title(n),
         };
         let drops = (staged > 0).then(|| "Closing the tab drops them.".to_owned());
-        let detail = [drops, running, unsaved]
+        let detail = [drops, drafts, running, unsaved]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
@@ -3060,7 +3068,7 @@ impl Shell {
     }
 
     /// Closes every tab except `keep` (all with None), asking once when any closing tab holds
-    /// staged edits or unsaved SQL; Keep closes none.
+    /// staged edits, a value panel draft or unsaved SQL; Keep closes none.
     pub fn close_tabs_except(
         &mut self,
         keep: Option<usize>,
@@ -3083,20 +3091,30 @@ impl Shell {
         let edited = closing.iter().filter(|t| t.read(cx).edited(cx)).count();
         let ids: Vec<EntityId> = closing.iter().map(|t| t.entity_id()).collect();
         let keep = keep.and_then(|ix| self.tabs.get(ix)).map(|t| t.entity_id());
+        let panel = self.value_panel.read(cx);
+        let drafts: usize = ids.iter().map(|id| panel.drafts_for(*id)).sum();
+        if staged == 0 && edited == 0 && drafts == 0 {
+            return self.remove_tabs(&ids, keep, window, cx);
+        }
+        let (ask, verb) = match closing.len() {
+            1 => ("Close this tab?", "Closing the tab"),
+            _ => ("Close these tabs?", "Closing the tabs"),
+        };
+        let title = match staged {
+            0 => ask.to_owned(),
+            n => discard_title(n),
+        };
+        let drops = (staged > 0).then(|| format!("{verb} drops them."));
         let unsaved = match edited {
-            1 => "1 closing tab has SQL not saved anywhere.".to_owned(),
-            n => format!("{n} closing tabs have SQL not saved anywhere."),
+            0 => None,
+            1 => Some("1 closing tab has SQL not saved anywhere.".to_owned()),
+            n => Some(format!("{n} closing tabs have SQL not saved anywhere.")),
         };
-        let (ask, drops) = match closing.len() {
-            1 => ("Close this tab?", "Closing the tab drops them."),
-            _ => ("Close these tabs?", "Closing the tabs drops them."),
-        };
-        let (title, detail) = match (staged, edited) {
-            (0, 0) => return self.remove_tabs(&ids, keep, window, cx),
-            (0, _) => (ask.to_owned(), unsaved),
-            (n, 0) => (discard_title(n), drops.to_owned()),
-            (n, _) => (discard_title(n), format!("{drops} {unsaved}")),
-        };
+        let detail = [drops, draft_detail(verb, drafts), unsaved]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
         self.ask_once(
             title,
             detail,
@@ -3235,6 +3253,9 @@ impl Shell {
                 window.focus(&self.focus, cx);
             }
         }
+        // After the follow above, which parks a draft the closing tab still held live.
+        self.value_panel
+            .update(cx, |p, _| p.drop_tab(tab.entity_id()));
         self.save_session(cx);
         cx.notify();
     }
@@ -3245,6 +3266,7 @@ impl Shell {
         self.tab_observes.clear();
         self.tab_recency = Recent::default();
         self.active = None;
+        self.value_panel.update(cx, |p, cx| p.drop_all(cx));
         for tab in std::mem::take(&mut self.tabs) {
             let model = tab.read(cx).model().clone();
             let closing = model.update(cx, |m, cx| m.close(cx));
@@ -3402,13 +3424,15 @@ impl Shell {
         let lost = self.flush_drafts(cx);
         let staged = self.staged_total(cx);
         let running = running_titles(self.tabs.iter(), cx);
-        if staged == 0 && lost == 0 && running.is_empty() {
+        let drafts = self.value_panel.read(cx).drafts_total();
+        if staged == 0 && lost == 0 && drafts == 0 && running.is_empty() {
             return then(self, window, cx);
         }
         let (title, mut parts) = match staged {
             0 => ("Close the open tabs?".to_owned(), Vec::new()),
             n => (discard_title(n), vec![format!("{verb} drops them.")]),
         };
+        parts.extend(draft_detail(verb, drafts));
         parts.extend((lost > 0).then(|| lost_detail(lost)));
         parts.extend(running_detail(verb, &running));
         self.ask_once(title, parts.join(" "), "Keep", window, cx, then);
@@ -8828,6 +8852,15 @@ fn lost_detail(lost: usize) -> String {
     match lost {
         1 => "1 tab could not be kept as a draft.".to_owned(),
         n => format!("{n} tabs could not be kept as drafts."),
+    }
+}
+
+// The sentence naming the `n` unapplied value panel drafts that `verb` drops; None for none.
+fn draft_detail(verb: &str, n: usize) -> Option<String> {
+    match n {
+        0 => None,
+        1 => Some(format!("{verb} drops an unapplied value panel draft.")),
+        n => Some(format!("{verb} drops {n} unapplied value panel drafts.")),
     }
 }
 

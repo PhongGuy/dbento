@@ -261,8 +261,7 @@ impl ValuePanel {
     pub fn drop_all(&mut self, cx: &mut Context<Self>) {
         // Nothing parks here: the followed tab is closing too.
         self.parked.clear();
-        self.draft = None;
-        self.key = None;
+        self.forget(cx);
         cx.notify();
     }
 
