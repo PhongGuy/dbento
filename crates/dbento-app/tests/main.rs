@@ -289,6 +289,7 @@ mod tree_menu;
 mod txn;
 mod txn_runner;
 mod txn_tab;
+mod txn_toolbar;
 mod ui;
 mod update_arm;
 mod update_banner;
