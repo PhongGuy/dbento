@@ -594,7 +594,8 @@ impl SqliteDriver {
         Ok(self.on_worker(|c| c.execute_batch("BEGIN")).await?)
     }
 
-    /// Commits the open transaction. SQLite never leaves one failed, so only `NotOpen` refuses.
+    /// Commits the open transaction; `NotOpen` when none is. SQLite never leaves a transaction
+    /// failed, so the `Failed` refusal is there only to match the other engines.
     pub(crate) async fn commit(&mut self) -> Result<(), TxnError> {
         self.settle_worker().await?;
         match self.transaction_state() {

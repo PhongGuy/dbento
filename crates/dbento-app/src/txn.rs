@@ -18,8 +18,7 @@ pub const MODE_READ_ONLY: &str = "Read-only connections cannot hold a manual tra
 /// Why the mode switch is off on a table tab.
 pub const MODE_BROWSE: &str = "Table tabs save their edits in their own transaction.";
 /// Why Save of staged edits is refused while a transaction is open.
-pub const SAVE_IN_TXN: &str =
-    "A transaction is open in this tab. Commit or Roll back it before saving edits.";
+pub const SAVE_IN_TXN: &str = "Commit or roll back the transaction before saving edits.";
 /// Shown after the idle clock rolled a transaction back.
 pub const IDLE_ROLLED_BACK: &str = "The transaction was rolled back after 15 minutes idle.";
 /// Shown when the connection broke during COMMIT.

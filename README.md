@@ -63,6 +63,8 @@ Edit cells, add rows and delete rows in a browsed Postgres, SQLite, MySQL or Mar
 
 Import a CSV file (UTF-8) into a Postgres, SQLite, MySQL or MariaDB table with Import data... in the table's menu in the explorer. Choose the header, delimiter, quote and NULL marker, check the first 20 rows and which column each file column fills, and the rows go in as one transaction; the same prompt then says how many rows were added and asks you to commit or roll back. The database converts every value, and a value it refuses is reported with its record, and with its column when the database names one. An empty unquoted field is NULL and `""` is empty text, as `dbento query --format csv` writes them. On a `read_only` connection the database refuses the import, and a connection that confirms writes, such as a production one, asks before it starts.
 
+A query tab runs in Auto mode, where each statement commits on its own, or in Manual mode, where its statements share one transaction until you press Commit or Roll back, with the time it has been open and its statement count on show. `transaction_mode = "manual"` in `dbento.toml` makes Manual a connection's default. Manual mode works on Postgres and SQLite for now, and not on a read-only connection. Closing a tab or the app with a transaction open asks whether to commit or roll back first, and a transaction left idle for 15 minutes is rolled back.
+
 In a browsed table, the grid marks primary and foreign key columns, and the row inspector lists the rows a row's foreign keys point at or come from, each a link that opens that table filtered to them.
 
 ![Two staged price changes on products and the prompt: affects 2 rows, roll back or commit](assets/screenshots/editing.png)
