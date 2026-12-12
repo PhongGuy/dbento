@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Either};
-use mysql_async::consts::{ColumnFlags, ColumnType};
+use mysql_async::consts::{ColumnFlags, ColumnType, StatusFlags};
 use mysql_async::prelude::Queryable;
 use mysql_async::{
     ClientIdentity, Column, Conn, DriverError, IoError, Opts, OptsBuilder, Params, QueryResult,
@@ -37,6 +37,7 @@ use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
     Flavor, Limits, OnTruncate, Outcome, Prepared, ServerInfo, StreamItem, TruncatedBy, refused,
 };
+use crate::txn::{TxnCell, TxnState};
 use crate::value::{BatchBuilder, CellRef, ColumnInfo, ColumnSource, ResultBatch};
 use crate::workspace::{ConnectionConfig, Engine, TlsMode};
 
@@ -498,9 +499,14 @@ enum Step {
 
 /// The session's connection while no stream holds it, and what the last drain left behind.
 /// Dropped with the session, its held connection severs through `Guarded`.
-#[derive(Default)]
 struct Slot {
     held: Option<Held>,
+    /// The transaction state, published whenever the connection comes to rest.
+    txn: TxnCell,
+    /// The session is read-only, so its state is always `Idle` and never read from flags.
+    read_only: bool,
+    /// The status flags of the last OK packet seen at rest.
+    last_flags: Option<StatusFlags>,
     /// The connection has a pending result that the next request must drain first.
     unread: bool,
     /// A drain error not yet reported to the caller.
@@ -515,6 +521,59 @@ struct Slot {
     /// The value a pinned EXPLAIN still owes the session's `explain_json_format_version`;
     /// settle sets it back once nothing is unread.
     owed_json_version: Option<u32>,
+}
+
+impl Slot {
+    /// A fresh session's slot: `conn` at rest and no transaction open.
+    fn new(conn: Conn, read_only: bool) -> Slot {
+        Slot {
+            held: Some(Held::Idle(Guarded::new(conn))),
+            txn: TxnCell::new(TxnState::Idle),
+            read_only,
+            last_flags: None,
+            unread: false,
+            unreported: None,
+            settle_budget: None,
+            stop_reported: false,
+            owed_rollback: false,
+            owed_json_version: None,
+        }
+    }
+}
+
+/// Publishes the transaction state of `conn`, which is at rest, from its last OK packet's
+/// status flags; an ERR clears that packet, which leaves the state `Unknown`.
+fn publish_at_rest(shared: &Shared, conn: &mut Guarded) {
+    let flags = conn
+        .conn()
+        .ok()
+        .and_then(|c| c.last_ok_packet())
+        .map(|ok| ok.status_flags());
+    let mut slot = lock(shared);
+    if slot.read_only {
+        slot.txn.publish(TxnState::Idle);
+        return;
+    }
+    let state = match flags {
+        Some(flags) => {
+            slot.last_flags = Some(flags);
+            if flags.contains(StatusFlags::SERVER_STATUS_IN_TRANS) {
+                TxnState::Open
+            } else {
+                TxnState::Idle
+            }
+        }
+        None => TxnState::Unknown,
+    };
+    slot.txn.publish(state);
+}
+
+/// Passes `e` through, closing the transaction state first when it ends the session.
+fn closing(shared: &Shared, e: ExecuteError) -> ExecuteError {
+    if e.closes_session() {
+        lock(shared).txn.close();
+    }
+    e
 }
 
 /// Never locked across an await.
@@ -583,6 +642,13 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+impl MysqlScript {
+    /// The transaction state the connection last published at rest; no I/O.
+    pub(crate) fn transaction_state(&self) -> TxnState {
+        lock(&self.shared).txn.get()
+    }
+}
+
 impl Drop for MysqlStream {
     fn drop(&mut self) {
         let mut slot = lock(&self.shared);
@@ -600,6 +666,15 @@ impl MysqlDriver {
 
     pub(crate) fn settings_changed(&self) -> bool {
         self.settings_changed.load(Ordering::SeqCst)
+    }
+
+    /// The transaction state the connection last published at rest; no I/O.
+    #[expect(
+        dead_code,
+        reason = "the session reads it once MySQL takes manual control"
+    )]
+    pub(crate) fn transaction_state(&self) -> TxnState {
+        lock(&self.shared).txn.get()
     }
 
     /// Runs Dbento's own catalog text on the session's connection after settling it, as every
@@ -732,7 +807,9 @@ impl MysqlDriver {
         if let Some(after) = self.timeout {
             cancel.arm(g, after);
         }
-        let mut held = take_idle(&self.shared).inspect_err(|_| cancel.end())?;
+        let mut held = take_idle(&self.shared)
+            .inspect_err(|_| cancel.end())
+            .map_err(|e| closing(&self.shared, e))?;
         let mut asked = Asked {
             shared: &self.shared,
             cancel,
@@ -746,16 +823,17 @@ impl MysqlDriver {
             })),
         };
         let Some(fut) = asked.fut.as_mut() else {
-            return Err(ExecuteError::SessionClosed);
+            return Err(closing(&self.shared, ExecuteError::SessionClosed));
         };
         let answered = unless_abandoned(cancel, g, fut).await;
         // Finished or abandoned, the query is no longer the slot's to keep.
         asked.fut = None;
-        let Some((held, answer)) = answered else {
-            return Err(abandoned_error(cancel, g));
+        let Some((mut held, answer)) = answered else {
+            return Err(abandoned_error(&self.shared, cancel, g));
         };
         match answer {
             Ok(answer) => {
+                publish_at_rest(&self.shared, &mut held);
                 lock(&self.shared).held = Some(Held::Idle(held));
                 // A stop that raced a query which then finished is still its error.
                 cancel.finish(g)?;
@@ -764,6 +842,7 @@ impl MysqlDriver {
             // A server error such as a table dropped meanwhile keeps the session; a fatal one
             // drops the guard, severing the connection and leaving the slot empty.
             Err(e) if !e.is_fatal() => {
+                publish_at_rest(&self.shared, &mut held);
                 lock(&self.shared).held = Some(Held::Idle(held));
                 let err = execute_error(&e, cancel.stopped(g));
                 cancel.end();
@@ -771,7 +850,7 @@ impl MysqlDriver {
             }
             Err(_) => {
                 cancel.end();
-                Err(ExecuteError::SessionClosed)
+                Err(closing(&self.shared, ExecuteError::SessionClosed))
             }
         }
     }
@@ -921,10 +1000,7 @@ impl Driver for MysqlDriver {
             thread: c.id(),
             target: conn.display_target(),
         });
-        let shared = Arc::new(Mutex::new(Slot {
-            held: Some(Held::Idle(Guarded::new(c))),
-            ..Slot::default()
-        }));
+        let shared = Arc::new(Mutex::new(Slot::new(c, params.read_only)));
         Ok(MysqlDriver {
             shared,
             server,
@@ -989,7 +1065,7 @@ impl Driver for MysqlDriver {
             let started = Instant::now();
             if let Err(e) = prepare_check(script, &sql).await {
                 script.ended = true;
-                return Some(Err(e));
+                return Some(Err(closing(&script.shared, e)));
             }
             script.prepare_spent = started.elapsed();
         }
@@ -1020,10 +1096,12 @@ impl Driver for MysqlDriver {
         if let Some(after) = script.timeout {
             cancel.arm(g, after.saturating_sub(spent));
         }
-        let mut held = take_idle(&script.shared).inspect_err(|_| cancel.end())?;
+        let mut held = take_idle(&script.shared)
+            .inspect_err(|_| cancel.end())
+            .map_err(|e| closing(&script.shared, e))?;
         let Ok(conn) = held.conn() else {
             cancel.end();
-            return Err(ExecuteError::SessionClosed);
+            return Err(closing(&script.shared, ExecuteError::SessionClosed));
         };
         // A parked result may wait on the client for long, so the server must not time out
         // writing its next row: net_write_timeout is raised to an hour, once until a user SET.
@@ -1052,7 +1130,7 @@ impl Driver for MysqlDriver {
         match unless_abandoned(&cancel, g, sent).await {
             None => {
                 drop(held);
-                return Err(abandoned_error(&cancel, g));
+                return Err(abandoned_error(&script.shared, &cancel, g));
             }
             Some(Err(e)) => {
                 return Err(failed(&script.shared, &script.door, &cancel, g, held, &e).await);
@@ -1071,7 +1149,7 @@ impl Driver for MysqlDriver {
             let drained = tokio::time::timeout(DRAIN_CAP, drain_rest(conn));
             let Some(drained) = unless_abandoned(&cancel, g, drained).await else {
                 drop(held);
-                return Err(abandoned_error(&cancel, g));
+                return Err(abandoned_error(&script.shared, &cancel, g));
             };
             match drained {
                 Ok(Ok(extra)) => {
@@ -1080,12 +1158,19 @@ impl Driver for MysqlDriver {
                         finished,
                         end_read_only(&script.shared, &script.door, held).await,
                     ) {
-                        (Ok(()), Ok(conn)) => held = conn,
-                        (Err(stop), Ok(conn)) => {
+                        (Ok(()), Ok(mut conn)) => {
+                            publish_at_rest(&script.shared, &mut conn);
+                            held = conn;
+                        }
+                        (Err(stop), Ok(mut conn)) => {
+                            publish_at_rest(&script.shared, &mut conn);
                             lock(&script.shared).held = Some(Held::Idle(conn));
                             return Err(stop);
                         }
-                        (finished, Err(e)) => return Err(stop_or(finished, e)),
+                        (finished, Err(e)) => {
+                            lock(&script.shared).txn.close();
+                            return Err(stop_or(finished, e));
+                        }
                     }
                     Some(outcome(0, None, affected, extra))
                 }
@@ -1094,7 +1179,7 @@ impl Driver for MysqlDriver {
                 }
                 Err(_) => {
                     kill_then_sever(&script.door, Held::Idle(held)).await;
-                    return Err(ExecuteError::StoppedAtDrainCap);
+                    return Err(closing(&script.shared, ExecuteError::StoppedAtDrainCap));
                 }
             }
         } else {
@@ -1165,6 +1250,8 @@ impl Driver for MysqlDriver {
                 // Under Park a row cut keeps that row and the open result for `extend`.
                 (Some(TruncatedBy::Rows), OnTruncate::Park) => stream.peeked = Some(row),
                 (Some(_), OnTruncate::Close) => {
+                    // The cut severs the connection, so the session can report no state again.
+                    lock(&stream.shared).txn.close();
                     if let Some(held) = stream.held.take() {
                         kill_then_sever(&stream.door, held).await;
                     }
@@ -1208,6 +1295,7 @@ impl Driver for MysqlDriver {
         let settled = settle(&self.shared, &self.door, &self.cancel).await;
         let (conn, unreported) = {
             let mut slot = lock(&self.shared);
+            slot.txn.close();
             (slot.held.take(), slot.unreported.take())
         };
         // `settle` leaves the connection at rest whenever it leaves one at all.
@@ -1254,13 +1342,15 @@ impl MysqlStream {
                 .await
                 .map(|s| s.map(Step::Drained)),
             // An idle connection became a read above, so only a dropped one lands here.
-            Some(Held::Idle(_)) | None => return Err(ExecuteError::SessionClosed),
+            Some(Held::Idle(_)) | None => {
+                return Err(closing(&self.shared, ExecuteError::SessionClosed));
+            }
         };
         // Dropping the read severs its connection, which ends the statement and the session.
         let Ok(step) = step else {
             self.held = None;
             self.finished = true;
-            return Err(abandoned_error(&self.cancel, self.g));
+            return Err(abandoned_error(&self.shared, &self.cancel, self.g));
         };
         let Some(step) = step else {
             return Ok(Some(Err(self.builder.finish())));
@@ -1281,28 +1371,40 @@ impl MysqlStream {
                 self.finished = true;
                 self.cancel.end();
                 let err = execute_error(&e, self.cancel.stopped(self.g));
-                let _ = self.end_read_only().await;
+                match self.end_read_only().await {
+                    Ok(()) => self.publish_at_rest(),
+                    Err(_) => lock(&self.shared).txn.close(),
+                }
                 return Err(err);
             }
             Step::Drained((conn, Some(Ok(extra)))) => {
                 self.held = Some(Held::Idle(conn));
                 let finished = self.cancel.finish(self.g);
                 if let Err(e) = self.end_read_only().await {
+                    lock(&self.shared).txn.close();
                     return Err(stop_or(finished, e));
                 }
+                self.publish_at_rest();
                 finished?;
                 self.done = Some(outcome(self.delivered, None, None, extra));
             }
             Step::Drained((conn, None)) => {
                 kill_then_sever(&self.door, Held::Idle(conn)).await;
-                return Err(ExecuteError::StoppedAtDrainCap);
+                return Err(closing(&self.shared, ExecuteError::StoppedAtDrainCap));
             }
             // A fatal error leaves the connection unusable.
             Step::Read((_, Err(_))) | Step::Drained((_, Some(Err(_)))) => {
-                return Err(ExecuteError::SessionClosed);
+                return Err(closing(&self.shared, ExecuteError::SessionClosed));
             }
         }
         Ok(None)
+    }
+
+    /// Publishes the state of the stream's connection, which has nothing left unread.
+    fn publish_at_rest(&mut self) {
+        if let Some(Held::Idle(conn)) = self.held.as_mut() {
+            publish_at_rest(&self.shared, conn);
+        }
     }
 
     /// Ends the read-only transaction now the result is complete. The ROLLBACK is stored as
@@ -1404,7 +1506,7 @@ async fn settle(
     lent.budget = None;
     lock(shared).stop_reported = false;
     cancel.settled();
-    settled
+    settled.map_err(|e| closing(shared, e))
 }
 
 /// The body of `settle`, which owns `lent`'s bookkeeping on every return path.
@@ -1432,6 +1534,9 @@ async fn settle_lent(
                     }
                 };
                 let Some(version) = owed else {
+                    if let Some(Held::Idle(conn)) = lent.held.as_mut() {
+                        publish_at_rest(shared, conn);
+                    }
                     return Ok(());
                 };
                 // Nothing runs now, so a deadline passing cannot KILL the ROLLBACK or the SET.
@@ -1568,7 +1673,8 @@ async fn unless_abandoned<F: Future>(cancel: &MysqlCancel, g: u64, work: F) -> O
 
 /// The error of statement `g`, whose KILL could not reach the server; the caller dropped its
 /// connection, which severs it, so the statement stops and the session is closed.
-fn abandoned_error(cancel: &MysqlCancel, g: u64) -> ExecuteError {
+fn abandoned_error(shared: &Shared, cancel: &MysqlCancel, g: u64) -> ExecuteError {
+    lock(shared).txn.close();
     cancel.end();
     cancel.stopped(g).unwrap_or(Stop::Cancelled).error()
 }
@@ -1661,7 +1767,7 @@ async fn prepare_check(script: &MysqlScript, sql: &str) -> Result<(), ExecuteErr
     };
     let Some(checked) = unless_abandoned(cancel, g, checked).await else {
         drop(held);
-        return Err(abandoned_error(cancel, g));
+        return Err(abandoned_error(&script.shared, cancel, g));
     };
     let err = match checked {
         Ok(()) => None,
@@ -1736,10 +1842,17 @@ async fn failed(
 ) -> ExecuteError {
     cancel.end();
     let err = execute_error(e, cancel.stopped(g));
-    if !e.is_fatal()
-        && let Ok(conn) = end_read_only(shared, door, conn).await
-    {
-        lock(shared).held = Some(Held::Idle(conn));
+    if e.is_fatal() {
+        lock(shared).txn.close();
+        return err;
+    }
+    match end_read_only(shared, door, conn).await {
+        Ok(mut conn) => {
+            publish_at_rest(shared, &mut conn);
+            lock(shared).held = Some(Held::Idle(conn));
+        }
+        // The connection is gone, so the statement's own error is reported on a closed session.
+        Err(_) => lock(shared).txn.close(),
     }
     err
 }

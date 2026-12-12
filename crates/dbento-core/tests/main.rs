@@ -131,6 +131,7 @@ mod mysql_stream;
 mod mysql_teardown;
 mod mysql_timeout;
 mod mysql_tls;
+mod mysql_txn;
 mod mysql_values;
 mod objects_pg;
 mod objects_sqlite;

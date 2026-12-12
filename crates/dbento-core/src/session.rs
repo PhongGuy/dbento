@@ -2509,7 +2509,8 @@ impl ScriptInner {
         match self {
             ScriptInner::Postgres(s) => s.transaction_state(),
             ScriptInner::Sqlite(s) => s.transaction_state(),
-            ScriptInner::Mysql(_) | ScriptInner::Mssql(_) => TxnState::Unknown,
+            ScriptInner::Mysql(s) => s.transaction_state(),
+            ScriptInner::Mssql(_) => TxnState::Unknown,
             #[cfg(feature = "duckdb")]
             ScriptInner::Duckdb(_) => TxnState::Unknown,
             #[cfg(feature = "surrealdb")]
