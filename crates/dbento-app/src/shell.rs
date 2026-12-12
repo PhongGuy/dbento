@@ -3452,6 +3452,18 @@ impl Shell {
             }
             return;
         }
+        // Open transactions are settled first, as for a workspace switch; the request then
+        // starts over and asks the rest.
+        let open = open_txns(self.tabs.iter(), cx);
+        if !open.is_empty() {
+            return self.ask_txn(
+                open,
+                "Opening a file",
+                window,
+                cx,
+                move |shell, window, cx| shell.open_requested(canonical, window, cx),
+            );
+        }
         // No question is up, so whatever an earlier one left behind (its Keep) is stale.
         self.os_open_question = None;
         self.os_open_pending = Some(canonical);

@@ -1,7 +1,9 @@
 //! Quit, Close others, a workspace switch and Disconnect ask the transaction question for
 //! every tab they would end, and go on only once each transaction has ended, or for a quit's
 //! Roll back once the wait is capped.
-use crate::support::{click_id, files_changed, fixture, label_of, present, rewrite, wait_real};
+use crate::support::{
+    app_sqlite, click_id, files_changed, fixture, label_of, present, rewrite, wait_real,
+};
 use crate::txn_prompts::{asked, open_txn, rows, tabs};
 use dbento_app::app::{Services, start};
 use dbento_app::launch::Target;
@@ -129,6 +131,36 @@ fn a_tab_that_cannot_commit_at_the_answer_stops_the_quit_and_says_so(cx: &mut Te
     );
     assert!(!cx.update(|cx| cx.windows().is_empty()), "the window stays");
     assert!(m.read_with(cx, |m, _| m.txn().open()));
+}
+
+#[gpui_kit::test]
+fn a_file_opened_by_the_system_asks_and_cancel_keeps_the_transaction(cx: &mut TestAppContext) {
+    let o = open_txn(cx);
+    let d = tempfile::tempdir().unwrap();
+    let p = app_sqlite(d.path());
+    let request = |cx: &mut TestAppContext| {
+        let (shell, p) = (o.shell.clone(), p.clone());
+        cx.update_window(o.win, |_, w, cx| {
+            shell.update(cx, |s, cx| s.open_requested(p, w, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let file = |cx: &mut TestAppContext| {
+        o.shell
+            .read_with(cx, |s, _| s.file().map(|f| f.path.clone()))
+    };
+    request(cx);
+    assert!(asked(cx, &o).starts_with("Opening a file"));
+    click_id(cx, o.win, "txn-ask-cancel");
+    assert_eq!(file(cx), None, "nothing opened");
+    assert_eq!(tabs(cx, &o), 1);
+    assert!(o.model(cx).read_with(cx, |m, _| m.txn().open()));
+    request(cx);
+    asked(cx, &o);
+    click_id(cx, o.win, "txn-ask-rollback");
+    wait_real(cx, "the file to open", |cx| file(cx) == Some(p.clone()));
+    assert_eq!(rows(&o), 1);
 }
 
 // A TCP relay to Postgres that can go silent, dropping bytes both ways as a lost network does.
