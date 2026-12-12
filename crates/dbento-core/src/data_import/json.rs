@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::marker::PhantomData;
 use std::path::Path;
 
-use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
+use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::value::RawValue;
 
 use super::csv::RECORD_LIMIT;
@@ -439,6 +439,8 @@ fn record_of(element: &Element) -> Result<Vec<(String, Cell)>, ReadError> {
         _ => None,
     };
     if let Some(found) = found {
+        // Only well-formed JSON of the wrong type is "not an object"; `tru` or `"x` is bad JSON.
+        serde_json::from_slice::<IgnoredAny>(&element.bytes).map_err(|e| json_error(&e))?;
         return Err(ReadError::NotAnObject { found });
     }
     let entries = serde_json::from_slice::<Entries>(&element.bytes).map_err(|e| json_error(&e))?;

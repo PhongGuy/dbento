@@ -1069,6 +1069,17 @@ mod json_records {
     }
 
     #[test]
+    fn a_malformed_non_object_is_bad_json_not_a_wrong_type() {
+        for line in ["nul", "tru", "fals", "\"x", "[1", "-", "true false"] {
+            let got = records(line.as_bytes(), JsonLayout::Lines);
+            assert!(
+                matches!(got, Err(ReadError::InvalidJson { .. })),
+                "{line}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
     fn bad_json_names_its_line_and_ends_the_read() {
         let mut r = JsonRecords::new(&b"{\"a\": 1}\n\n{\"a\":\n"[..], JsonLayout::Lines, 0);
         assert!(r.next_record().unwrap().is_ok());
