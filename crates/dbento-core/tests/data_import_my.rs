@@ -1,7 +1,9 @@
 //! CSV import into MySQL and MariaDB: casts and defaults, refused columns and tables, value,
 //! conflict errors, Notes, visibility, rollback, batches, the parameter limit, views.
-use crate::support::{MyFixture, csv_file, csv_request, my_fixtures, numbered_csv, wide};
-use dbento_core::data_import::{ImportError, ImportProgress, MapError};
+use crate::support::{
+    MyFixture, csv_file, csv_request, json_options, json_request, my_fixtures, numbered_csv, wide,
+};
+use dbento_core::data_import::{ImportError, ImportProgress, JsonLayout, MapError};
 use dbento_core::{Applied, NotEditable};
 
 const SETUP: &str =
@@ -241,5 +243,116 @@ async fn read_only_and_a_join_view_are_refused_by_the_database() {
             .await
             .unwrap_err();
         assert!(matches!(err, ImportError::Database(_)), "{label}: {err:?}");
+    }
+}
+
+const JT: &str = "CREATE TABLE jt (id INT PRIMARY KEY, amount DECIMAL(30,9), doc JSON, ok BOOL, flag INT, label VARCHAR(10)) ENGINE=InnoDB;";
+/// Imports JSON `text` into `jt`, mapping each previewed column to its namesake.
+async fn import_json(
+    fx: &MyFixture,
+    text: &str,
+    columns: &[&str],
+    layout: JsonLayout,
+    missing_null: bool,
+    ignore_extra: bool,
+) -> Result<Applied, ImportError> {
+    let path = csv_file(fx.dir.path(), "in.json", text);
+    let pairs: Vec<(usize, &str)> = columns.iter().copied().enumerate().collect();
+    let req = json_request(
+        path,
+        fx.rel("jt"),
+        &pairs,
+        columns,
+        json_options(layout, missing_null, ignore_extra),
+    );
+    fx.import(req, &ImportProgress::new()).await
+}
+const VALUES: &str = r#"[{"id": 1, "amount": 12345678901234567890.123456789, "doc": {"a": [1, {"b": 2}]}, "ok": true, "flag": null, "label": false}]"#;
+const ALL: [&str; 6] = ["id", "amount", "doc", "ok", "flag", "label"];
+const MISSING: &str = "{\"id\": 1, \"label\": \"a\"}\n{\"id\": 2}\n";
+const EXTRA: &str =
+    "{\"id\": 3, \"label\": \"c\"}\r\n\r\n{\"id\": 4, \"label\": \"d\", \"zzz\": 1}\r\n";
+const MISSING_TEXT: &str = "record 2 (line 2): the record has no key \"label\"; tick \"Missing keys are NULL\" to read it as NULL";
+const EXTRA_TEXT: &str = "record 2 (line 3): the key \"zzz\" is not among the previewed columns; tick \"Ignore keys not in the preview\" to skip it";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn json_numbers_stay_exact_nest_into_json_and_bools_follow_the_column() {
+    for (label, fx) in servers("").await {
+        fx.exec(JT).await;
+        import_json(&fx, VALUES, &ALL, JsonLayout::Array, false, false)
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        assert_eq!(
+            scalar(
+                &fx,
+                "SELECT CONCAT_WS('|', amount, JSON_EXTRACT(doc, '$.a[1].b'), ok, label) FROM jt"
+            )
+            .await,
+            "12345678901234567890.123456789|2|1|false",
+            "{label}"
+        );
+        import_json(
+            &fx,
+            r#"[{"id": 2, "flag": false}]"#,
+            &["id", "flag"],
+            JsonLayout::Array,
+            false,
+            false,
+        )
+        .await
+        .unwrap()
+        .commit()
+        .await
+        .unwrap();
+        assert_eq!(
+            scalar(&fx, "SELECT CAST(flag AS CHAR) FROM jt WHERE id = 2").await,
+            "0",
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn json_missing_and_unexpected_keys_follow_their_settings() {
+    for (label, fx) in servers("").await {
+        fx.exec(JT).await;
+        let cols = ["id", "label"];
+        let err = import_json(&fx, MISSING, &cols, JsonLayout::Lines, false, false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), MISSING_TEXT, "{label}");
+        import_json(&fx, MISSING, &cols, JsonLayout::Lines, true, false)
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        assert_eq!(
+            scalar(&fx, "SELECT CONCAT_WS('|', COUNT(*), COUNT(label)) FROM jt").await,
+            "2|1",
+            "{label}"
+        );
+        let err = import_json(&fx, EXTRA, &cols, JsonLayout::Lines, false, false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), EXTRA_TEXT, "{label}");
+        import_json(&fx, EXTRA, &cols, JsonLayout::Lines, false, true)
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        assert_eq!(
+            scalar(
+                &fx,
+                "SELECT GROUP_CONCAT(label ORDER BY id SEPARATOR ',') FROM jt WHERE id > 2"
+            )
+            .await,
+            "c,d",
+            "{label}"
+        );
     }
 }

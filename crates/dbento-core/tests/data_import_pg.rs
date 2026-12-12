@@ -2,11 +2,13 @@
 //! visibility, cancel, the parameter limit and views.
 use std::time::{Duration, Instant};
 
-use crate::support::{PgFixture, csv_file, csv_request, numbered_csv, pg_fixture, wide};
+use crate::support::{
+    PgFixture, csv_file, csv_request, json_options, json_request, numbered_csv, pg_fixture, wide,
+};
 use dbento_core::RelationRef;
 use dbento_core::data_import::{
-    ColumnMapping, CsvOptions, FileFormat, ImportError, ImportProgress, ImportRequest, MapError,
-    preview_file,
+    ColumnMapping, CsvOptions, FileFormat, ImportError, ImportProgress, ImportRequest, JsonLayout,
+    MapError, preview_file,
 };
 
 const SETUP: &str = r#"
@@ -231,5 +233,107 @@ async fn keyless_tables_and_simple_views_import_and_a_join_view_is_refused() {
     assert!(
         matches!(&err, ImportError::Database(m) if m.contains("cannot insert into view")),
         "{err:?}"
+    );
+}
+
+const JT: &str = "CREATE TABLE jt(id int PRIMARY KEY, amount numeric, doc jsonb, raw json, ok bool, flag int, label text);";
+/// Imports JSON `text` into `jt`, mapping each previewed column to its namesake.
+async fn import_json(
+    fx: &PgFixture,
+    text: &str,
+    columns: &[&str],
+    layout: JsonLayout,
+    missing_null: bool,
+    ignore_extra: bool,
+) -> Result<dbento_core::Applied, ImportError> {
+    let path = csv_file(fx.dir.path(), "in.json", text);
+    let pairs: Vec<(usize, &str)> = columns.iter().copied().enumerate().collect();
+    let req = json_request(
+        path,
+        RelationRef::new("public", "jt"),
+        &pairs,
+        columns,
+        json_options(layout, missing_null, ignore_extra),
+    );
+    fx.import(req, &ImportProgress::new()).await
+}
+const VALUES: &str = r#"[{"id": 1, "amount": 12345678901234567890.123456789, "doc": {"a": [1, {"b": 2}]}, "raw": [true, null], "ok": true, "flag": null, "label": false}]"#;
+const ALL: [&str; 7] = ["id", "amount", "doc", "raw", "ok", "flag", "label"];
+const MISSING: &str = "{\"id\": 1, \"label\": \"a\"}\n{\"id\": 2}\n";
+const EXTRA: &str =
+    "{\"id\": 3, \"label\": \"c\"}\r\n\r\n{\"id\": 4, \"label\": \"d\", \"zzz\": 1}\r\n";
+const MISSING_TEXT: &str = "record 2 (line 2): the record has no key \"label\"; tick \"Missing keys are NULL\" to read it as NULL";
+const EXTRA_TEXT: &str = "record 2 (line 3): the key \"zzz\" is not among the previewed columns; tick \"Ignore keys not in the preview\" to skip it";
+
+#[tokio::test]
+async fn json_numbers_stay_exact_nest_into_json_and_bools_follow_the_column() {
+    let fx = setup("").await;
+    fx.db.admin().await.batch_execute(JT).await.unwrap();
+    import_json(&fx, VALUES, &ALL, JsonLayout::Array, false, false)
+        .await
+        .unwrap()
+        .commit()
+        .await
+        .unwrap();
+    assert_eq!(
+        scalar(
+            &fx,
+            "SELECT concat_ws('|', amount, doc->'a'->1->>'b', raw->>0, ok, label) FROM jt"
+        )
+        .await,
+        "12345678901234567890.123456789|2|true|t|false"
+    );
+    let err = import_json(
+        &fx,
+        r#"[{"id": 2, "flag": true}]"#,
+        &["id", "flag"],
+        JsonLayout::Array,
+        false,
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&err, ImportError::Value { record: 1, column: Some(c), .. } if c == "flag"),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn json_missing_and_unexpected_keys_follow_their_settings() {
+    let fx = setup("").await;
+    fx.db.admin().await.batch_execute(JT).await.unwrap();
+    let cols = ["id", "label"];
+    let err = import_json(&fx, MISSING, &cols, JsonLayout::Lines, false, false)
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), MISSING_TEXT);
+    import_json(&fx, MISSING, &cols, JsonLayout::Lines, true, false)
+        .await
+        .unwrap()
+        .commit()
+        .await
+        .unwrap();
+    assert_eq!(
+        scalar(&fx, "SELECT concat_ws('|', count(*), count(label)) FROM jt").await,
+        "2|1"
+    );
+    let err = import_json(&fx, EXTRA, &cols, JsonLayout::Lines, false, false)
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), EXTRA_TEXT);
+    import_json(&fx, EXTRA, &cols, JsonLayout::Lines, false, true)
+        .await
+        .unwrap()
+        .commit()
+        .await
+        .unwrap();
+    assert_eq!(
+        scalar(
+            &fx,
+            "SELECT string_agg(label, ',' ORDER BY id) FROM jt WHERE id > 2"
+        )
+        .await,
+        "c,d"
     );
 }
