@@ -523,7 +523,7 @@ pub(super) fn mapped(cells: Vec<Cell>, indexes: &[usize], numeric: &[bool]) -> V
     indexes
         .iter()
         .zip(&is_last)
-        .zip(numeric.iter().chain(std::iter::repeat(&false)))
+        .zip(numeric)
         .map(|((&i, &last), &numeric)| {
             let cell = if last {
                 cells.get_mut(i).and_then(Option::take)
