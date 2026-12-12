@@ -4111,9 +4111,9 @@ impl Shell {
     /// back ends each (a tab already ending the same way is waited on), and `then` runs only
     /// once every one has ended. Cancel runs nothing; a tab that refuses, fails, is already
     /// ending the other way or does not end within `TXN_END_CAP` is named in an error instead,
-    /// except that a quit's Roll back then closes anyway unless a Commit was under way. The
-    /// idle rollback waits while the question is up. Commit is offered only while every tab
-    /// can commit.
+    /// except that a quit's Roll back then closes anyway, or past a Commit under way on the
+    /// next close. The idle rollback waits while the question is up. Commit is offered only
+    /// while every tab can commit.
     fn ask_txn(
         &mut self,
         tabs: Vec<Entity<QueryTab>>,
@@ -4267,6 +4267,13 @@ impl Shell {
                         slow.join(", "),
                         TXN_END_CAP.as_secs()
                     ));
+                }
+                // A Commit under way may never answer, so a quit's Roll back lets the next close
+                // go ahead under the quit's own cap instead of asking forever.
+                if quit && commit == Some(false) && !crossed.is_empty() {
+                    parts
+                        .push("Close again to quit; that Commit's outcome will be unknown.".into());
+                    shell.txn_waived = true;
                 }
                 show_error("Transaction not ended", parts.join(" "), window, cx);
             });

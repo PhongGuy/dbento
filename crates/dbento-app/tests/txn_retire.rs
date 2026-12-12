@@ -381,3 +381,26 @@ fn the_idle_rollback_waits_while_the_transaction_question_is_up(cx: &mut TestApp
     wait_real(cx, "the tabs to close", |cx| tabs(cx, &o) == 0);
     assert_eq!(rows(&o), 2);
 }
+
+#[gpui_kit::test]
+fn a_second_close_quits_while_a_toolbar_commit_never_answers(cx: &mut TestAppContext) {
+    let p = pg_txn(cx);
+    let tab = p.shell.read_with(cx, |s, _| s.tab().unwrap().clone());
+    let m = tab.read_with(cx, |t, _| t.model().clone());
+    p.silent.store(true, Ordering::SeqCst);
+    let sent = m.update(cx, |m, cx| m.end_txn(true, cx));
+    assert!(sent.is_some(), "the toolbar Commit is sent");
+    quit(cx, &p);
+    question(cx, p.win);
+    click_id(cx, p.win, "txn-ask-rollback");
+    wait_real(cx, "the error", |cx| present(cx, p.win, "save-error-ok"));
+    let detail = label_of(cx, p.win, "confirm-detail").unwrap();
+    assert!(detail.contains("Close again to quit"), "{detail}");
+    assert!(!cx.update(|cx| cx.windows().is_empty()), "the window stays");
+    click_id(cx, p.win, "save-error-ok");
+    quit(cx, &p);
+    wait_real(cx, "the window to close", |cx| {
+        cx.executor().advance_clock(QUIT_CAP);
+        cx.update(|cx| cx.windows().is_empty())
+    });
+}
