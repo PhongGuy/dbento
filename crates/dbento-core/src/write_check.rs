@@ -58,11 +58,12 @@ pub fn write_question(
 /// The label when nothing names what runs.
 const STATEMENT: &str = "statement";
 
-/// The leading keyword upper-cased, past `engine`'s comments; an EXPLAIN names the statement
-/// it wraps, since EXPLAIN ANALYZE runs it, and a `WITH` hides what its body does, so it names
-/// nothing.
+/// The leading keyword upper-cased, past `engine`'s comments; an EXPLAIN, or MariaDB's bare
+/// ANALYZE, names the statement it wraps, since both can run it, and a `WITH` hides what its
+/// body does, so it names nothing.
 fn sql_label(engine: Engine, sql: &str) -> String {
-    let lead: fn(&str) -> &str = if engine == Engine::Mysql {
+    let mysql = engine == Engine::Mysql;
+    let lead: fn(&str) -> &str = if mysql {
         mysql_leading_keyword
     } else {
         leading_keyword
@@ -70,6 +71,11 @@ fn sql_label(engine: Engine, sql: &str) -> String {
     let keyword = lead(sql);
     let keyword = if keyword.eq_ignore_ascii_case("EXPLAIN") {
         explained(lead, after(sql, keyword)).unwrap_or(keyword)
+    } else if mysql && keyword.eq_ignore_ascii_case("ANALYZE") {
+        // ANALYZE TABLE is the statistics command, not a wrapper around the TABLE statement.
+        explained(lead, after(sql, keyword))
+            .filter(|word| !word.eq_ignore_ascii_case("TABLE"))
+            .unwrap_or(keyword)
     } else {
         keyword
     };
