@@ -708,11 +708,22 @@ pub fn edit_offer(kind: &ValueKind, cap: ViewCap, declared: &Declared) -> EditOf
     }
 }
 
-/// Binary or Image kind, or a column named bytea (by `is_bytea`) or blob, any case.
+/// Binary or Image kind, or a column named bytea (by `is_bytea`) or a binary string type in
+/// any case, with or without a length: binary, varbinary or a blob of any size.
 fn is_binary_column(kind: &ValueKind, declared: &Declared) -> bool {
+    // A NULL carries no bytes, so only the declared name tells a binary column apart.
+    const BINARY: [&str; 6] = [
+        "binary",
+        "varbinary",
+        "tinyblob",
+        "blob",
+        "mediumblob",
+        "longblob",
+    ];
+    let base = declared.name.split(['(', ' ']).next().unwrap_or_default();
     matches!(kind, ValueKind::Binary | ValueKind::Image(_))
         || declared.is_bytea()
-        || declared.name.eq_ignore_ascii_case("blob")
+        || BINARY.iter().any(|b| base.eq_ignore_ascii_case(b))
 }
 
 /// A bidi or control character other than tab, LF and CR (`object_view::hidden`).
