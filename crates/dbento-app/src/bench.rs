@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use dbento_bench::cases::{PgUrl, Targets};
 use dbento_bench::measure::vm_hwm_kib;
 use dbento_core::MemoryStore;
-use gpui_kit::{App, AppContext as _, Bounds, Entity, Window, WindowBounds, px, size};
+use gpui_kit::{App, AppContext as _, Bounds, Entity, Task, Window, WindowBounds, px, size};
 
 use crate::app::{AppPaths, Services, window_options};
 use crate::bench_driver::{
@@ -71,11 +71,16 @@ pub fn main(config: PathBuf) -> ! {
                 }
             })
             .detach();
-            if let Err(e) = open(config, services, ws_dir, Rc::clone(&code), cx) {
-                eprintln!("dbento-app bench: {e}");
-                code.set(BenchExit::Failed);
-                cx.quit();
-            }
+            let opening = open(config, services, ws_dir, Rc::clone(&code), cx);
+            let failed = Rc::clone(&code);
+            cx.spawn(async move |cx| {
+                if let Err(e) = opening.await {
+                    eprintln!("dbento-app bench: {e}");
+                    failed.set(BenchExit::Failed);
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
         });
     drop(targets);
     drop(state_dir);
@@ -104,7 +109,7 @@ fn open(
     dir: PathBuf,
     code: Rc<Cell<BenchExit>>,
     cx: &mut App,
-) -> Result<(), String> {
+) -> Task<Result<(), String>> {
     let options = gpui_kit::WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
@@ -113,7 +118,7 @@ fn open(
         ))),
         ..window_options()
     };
-    let (handle, shell) = gpui_kit::open_window(options, cx, |window, cx| {
+    let opening = gpui_kit::open_window(options, cx, move |window, cx| {
         cx.new(|cx| {
             let saved = crate::persist::load_json(&services.paths.state).value;
             Shell::new(
@@ -126,38 +131,43 @@ fn open(
                 cx,
             )
         })
-    })
-    .map_err(|e| e.to_string())?;
-    let bench = Rc::new(RefCell::new(Bench {
-        driver: Driver::new(),
-        report: BenchReport {
-            case: config.case.clone(),
-            ..BenchReport::default()
-        },
-        config,
-        shell: shell.clone(),
-        run_start: Instant::now(),
-        cancel: CancelDriver::new(Instant::now()),
-        warmup: Warmup::new(WARM_FRAMES),
-        code,
-    }));
-    handle
-        .update(cx, |_, window, cx| {
-            let name = bench.borrow().config.connection.clone();
-            let conn = match shell.read(cx).workspace() {
-                Some(ws) => bench_connection(ws, &name)?,
-                None => return Err(format!("no workspace to open {name:?} in")),
-            };
-            shell.update(cx, |s, cx| s.open_connection_named(&conn, window, cx));
-            let tab = tab(&shell, cx);
-            let sql = bench.borrow().config.sql.clone();
-            tab.update(cx, |t, cx| t.set_sql(&sql, window, cx));
-            model(&tab, cx).update(cx, |m, _| m.set_max_rows(None));
-            arm(window, Rc::clone(&bench));
-            cx.activate(true);
-            Ok(())
+    });
+    // The bench's clock starts once the window exists, so the open never counts as a frame.
+    cx.spawn(async move |cx| {
+        let (handle, shell) = opening.await.map_err(|e| e.to_string())?;
+        cx.update(|cx| {
+            let bench = Rc::new(RefCell::new(Bench {
+                driver: Driver::new(),
+                report: BenchReport {
+                    case: config.case.clone(),
+                    ..BenchReport::default()
+                },
+                config,
+                shell: shell.clone(),
+                run_start: Instant::now(),
+                cancel: CancelDriver::new(Instant::now()),
+                warmup: Warmup::new(WARM_FRAMES),
+                code,
+            }));
+            handle
+                .update(cx, |_, window, cx| {
+                    let name = bench.borrow().config.connection.clone();
+                    let conn = match shell.read(cx).workspace() {
+                        Some(ws) => bench_connection(ws, &name)?,
+                        None => return Err(format!("no workspace to open {name:?} in")),
+                    };
+                    shell.update(cx, |s, cx| s.open_connection_named(&conn, window, cx));
+                    let tab = tab(&shell, cx);
+                    let sql = bench.borrow().config.sql.clone();
+                    tab.update(cx, |t, cx| t.set_sql(&sql, window, cx));
+                    model(&tab, cx).update(cx, |m, _| m.set_max_rows(None));
+                    arm(window, Rc::clone(&bench));
+                    cx.activate(true);
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?
         })
-        .map_err(|e| e.to_string())?
+    })
 }
 
 #[allow(clippy::expect_used)] // the bench opens its connection before driving any frame

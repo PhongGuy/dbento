@@ -129,7 +129,6 @@ fn an_unreachable_recent_workspace_stays_and_is_marked_missing(cx: &mut TestAppC
     };
     save_json(&paths.state, &state).unwrap();
     let (win, _) = support::start(cx, support::services(files.path()), None).unwrap();
-    cx.run_until_parked();
     assert!(support::present(cx, win, "welcome-error"));
     let saved: SavedState = load_json(&paths.state).value;
     assert_eq!(saved.recent_workspaces, recent);

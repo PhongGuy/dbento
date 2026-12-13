@@ -142,16 +142,18 @@ fn main() {
                 // A path queued before the window existed opens at start; one that arrives
                 // while the window opens is drained when it attaches.
                 let target = os_open::launch_target(target, opens.take_latest());
-                match start(services, target, cx) {
-                    Ok((window, shell)) => {
+                let opening = start(services, target, cx);
+                cx.spawn(async move |cx| match opening.await {
+                    Ok((window, shell)) => cx.update(|cx| {
                         os_open::attach(window, &shell, cx);
                         cx.activate(true);
-                    }
+                    }),
                     Err(e) => {
                         eprintln!("dbento: {e}");
-                        cx.quit();
+                        cx.update(|cx| cx.quit());
                     }
-                }
+                })
+                .detach();
             });
         })
         .detach();

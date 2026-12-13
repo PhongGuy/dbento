@@ -40,7 +40,6 @@ fn dialog_over(cx: &mut TestAppContext, with_path: bool, seed_file: Option<&str>
     };
     let (win, view) =
         support::open_window(cx, options, |w, cx| cx.new(|cx| SettingsView::new(w, cx))).unwrap();
-    cx.run_until_parked();
     D {
         files,
         win,

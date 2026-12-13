@@ -1,7 +1,8 @@
 use crate::support;
-use dbento_app::app::{MIN_WINDOW, window_options, window_options_for};
-use gpui_kit::TestAppContext;
+use dbento_app::app::{MIN_WINDOW, start, window_options, window_options_for};
+use gpui_kit::base::Root;
 use gpui_kit::component::Theme;
+use gpui_kit::{AppContext as _, TestAppContext};
 #[gpui_kit::test]
 fn start_opens_a_themed_window_with_the_shell(cx: &mut TestAppContext) {
     support::init(cx);
@@ -50,4 +51,26 @@ fn the_window_cannot_be_resized_below_its_minimum() {
         maximized: false,
     };
     assert_eq!(window_options_for(Some(&saved)).window_min_size, min);
+}
+#[gpui_kit::test]
+fn the_start_task_resolves_to_the_open_window_and_its_shell(cx: &mut TestAppContext) {
+    support::init(cx);
+    let files = tempfile::tempdir().unwrap();
+    let (win, shell) =
+        support::resolve(cx, |cx| start(support::services(files.path()), None, cx)).unwrap();
+    assert!(
+        cx.update(|cx| cx.windows().contains(&win)),
+        "the resolved handle is an open window"
+    );
+    let content = cx
+        .update_window(win, |root, _, cx| {
+            root.downcast::<Root>()
+                .map(|r| r.read(cx).view().entity_id())
+        })
+        .unwrap();
+    assert_eq!(
+        content.ok(),
+        Some(shell.entity_id()),
+        "the window's root holds the resolved shell"
+    );
 }

@@ -46,25 +46,32 @@ pub fn services(dir: &Path) -> Services {
         ssh: dbento_app::ssh::SshContext::new(Some(env), Some(state)),
     }
 }
-/// The app's main window over `services`, opened and resolved; parks the executor first.
+/// Runs `f` in an update, parks the executor, and returns the task's output.
+pub fn resolve<T: 'static>(
+    cx: &mut TestAppContext,
+    f: impl FnOnce(&mut gpui_kit::App) -> gpui_kit::Task<T>,
+) -> T {
+    use futures_util::FutureExt as _;
+    let task = cx.update(f);
+    cx.run_until_parked();
+    task.now_or_never()
+        .expect("the task finished once the executor parked")
+}
+/// The app's main window over `services`, opened, then resolved once the executor parks.
 pub fn start(
     cx: &mut TestAppContext,
     services: Services,
     target: Option<Target>,
 ) -> gpui_kit::Result<(AnyWindowHandle, gpui_kit::Entity<dbento_app::shell::Shell>)> {
-    let r = cx.update(|cx| dbento_app::app::start(services, target, cx));
-    cx.run_until_parked();
-    r
+    resolve(cx, |cx| dbento_app::app::start(services, target, cx))
 }
-/// `gpui_kit::open_window`, opened and resolved; parks the executor first.
+/// `gpui_kit::open_window`, opened, then resolved once the executor parks.
 pub fn open_window<V: gpui_kit::Render>(
     cx: &mut TestAppContext,
     options: gpui_kit::WindowOptions,
     build: impl FnOnce(&mut gpui_kit::Window, &mut gpui_kit::App) -> gpui_kit::Entity<V> + 'static,
 ) -> gpui_kit::Result<(AnyWindowHandle, gpui_kit::Entity<V>)> {
-    let r = cx.update(|cx| gpui_kit::open_window(options, cx, build));
-    cx.run_until_parked();
-    r
+    resolve(cx, |cx| gpui_kit::open_window(options, cx, build))
 }
 /// Points the window's first save dialog at `dir`, so no test reads a user folder.
 pub fn quiet_downloads(

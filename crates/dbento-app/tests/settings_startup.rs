@@ -28,7 +28,6 @@ fn an_existing_settings_file_wins_over_the_state_file(cx: &mut TestAppContext) {
     std::fs::write(&paths.state, r#"{"appearance":"light"}"#).unwrap();
     std::fs::write(&paths.settings, r#"{"appearance":"dark"}"#).unwrap();
     support::start(cx, support::services(files.path()), None).unwrap();
-    cx.run_until_parked();
     assert_eq!(cx.update(|cx| Theme::global(cx).mode), ThemeMode::Dark);
 }
 

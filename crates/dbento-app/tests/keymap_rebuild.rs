@@ -22,7 +22,6 @@ fn started(cx: &mut TestAppContext, keymap: Option<&str>) -> (tempfile::TempDir,
         std::fs::write(files.path().join("keymap.json"), text).unwrap();
     }
     let (win, _) = support::start(cx, support::services(files.path()), None).unwrap();
-    cx.run_until_parked();
     (files, win)
 }
 

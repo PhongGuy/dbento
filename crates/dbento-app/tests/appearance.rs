@@ -22,7 +22,6 @@ fn started(cx: &mut TestAppContext, files: &Path, dir: Option<&Path>) -> AnyWind
         dir.map(|d| Target::Workspace(d.to_path_buf())),
     )
     .unwrap();
-    cx.run_until_parked();
     win
 }
 fn shortcut(cx: &mut TestAppContext, win: AnyWindowHandle) {

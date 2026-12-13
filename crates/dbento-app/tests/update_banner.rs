@@ -59,7 +59,6 @@ fn open(cx: &mut TestAppContext, stager: Option<Stager>) -> Open {
     let path = files.path().join("update-state.json");
     let updates = cx.update(|cx| updates::install(Some(path), hooks, cx));
     let (win, _) = support::start(cx, support::services(files.path()), None).unwrap();
-    cx.run_until_parked();
     Open {
         files,
         win,
@@ -198,7 +197,6 @@ fn settings_toggle_the_check_and_check_now(cx: &mut TestAppContext) {
         cx.new(|cx| SettingsView::new(w, cx))
     })
     .unwrap();
-    cx.run_until_parked();
     assert!(!present(cx, win, "settings-update-status"));
     click_id(cx, win, "settings-check-updates");
     assert!(!store.read_with(cx, |s, _| s.get().check_for_updates));
@@ -268,7 +266,6 @@ fn a_long_failure_wraps_in_settings_beside_a_default_size_button(cx: &mut TestAp
     };
     let (win, _) =
         support::open_window(cx, options, |w, cx| cx.new(|cx| SettingsView::new(w, cx))).unwrap();
-    cx.run_until_parked();
     click_id(cx, win, "settings-check-now");
     let status = bounds_of(cx, win, "settings-update-status");
     assert!(
@@ -328,7 +325,6 @@ fn open_with_notes(cx: &mut TestAppContext, notes: Notes) -> Open {
     let path = files.path().join("update-state.json");
     let updates = cx.update(|cx| updates::install(Some(path), hooks, cx));
     let (win, _) = support::start(cx, support::services(files.path()), None).unwrap();
-    cx.run_until_parked();
     Open {
         files,
         win,
