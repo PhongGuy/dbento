@@ -4,7 +4,7 @@ use crate::support::{
     MANY, Opened, fixture, here, init, init_tokio, label_of, next_event, opened, pg_spec, present,
     run_cmd, services, spec, until_event, wait_real,
 };
-use dbento_app::app::{AppPaths, SavedState, TabState, WorkspaceSession, start};
+use dbento_app::app::{AppPaths, SavedState, TabState, WorkspaceSession};
 use dbento_app::launch::Target;
 use dbento_app::persist::save_json;
 use dbento_app::runner::{Command, Event, StatementEnd, StopReason, spawn_on};
@@ -316,15 +316,12 @@ fn restored_with(cx: &mut TestAppContext, n: usize, active: usize) -> Opened {
         ..Default::default()
     });
     save_json(&AppPaths::in_dir(files.path()).state, &state).unwrap();
-    let (win, shell) = cx
-        .update(|cx| {
-            start(
-                services(files.path()),
-                Some(Target::Workspace(fx.dir.path().into())),
-                cx,
-            )
-        })
-        .unwrap();
+    let (win, shell) = crate::support::start(
+        cx,
+        services(files.path()),
+        Some(Target::Workspace(fx.dir.path().into())),
+    )
+    .unwrap();
     present(cx, win, "connection-list");
     Opened {
         fx,

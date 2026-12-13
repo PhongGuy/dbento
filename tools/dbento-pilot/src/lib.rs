@@ -17,7 +17,7 @@ use dbento_core::paths::{STATE_DIR_VAR, StatePaths};
 use dbento_core::{
     AccountRecord, MemoryStore, MemoryTokenStore, SshEnv, SshHome, TeamFile, TeamToken, TokenStore,
 };
-use gpui_kit::{App, AssetSource};
+use gpui_kit::{AnyWindowHandle, App, AssetSource, Task};
 use gpui_pilot_host::{Launch, PilotApp};
 
 /// Set to `dark`, `light` or `system` (through the launch call's `env`) to seed that
@@ -52,25 +52,34 @@ impl PilotApp for Dbento {
         dbento_app::workspace_reload::enable_watching(cx);
     }
 
-    fn open(&self, launch: &Launch, cx: &mut App) -> anyhow::Result<()> {
-        // Secrets stay in memory, so a piloted run never reaches the keychain. The state
-        // folder follows DBENTO_STATE_DIR so a QA run shares it with `dbento mcp`.
-        let dir = state_dir(&launch.data_dir, std::env::var_os(STATE_DIR_VAR));
-        // SSH reads the real home and agent, as a user's run would, unless the launch env
-        // names a stand-in home.
-        let state = StatePaths::in_dir(&dir);
-        let services = Services {
-            paths: AppPaths::in_dir(&dir),
-            store: Arc::new(MemoryStore::new()),
-            env: Arc::new(|v| std::env::var(v).ok()),
-            secrets_in_memory: false,
-            ssh: SshContext::new(ssh_env(&state, std::env::var_os(SSH_HOME_VAR)), Some(state)),
-        };
-        seed_appearance(&dir, std::env::var(THEME_VAR).ok().as_deref())?;
-        // A file argument opens that file on its own; anything else is a workspace folder.
-        let target = match file_arg(&launch.args)? {
-            Some(file) => Some(Target::File(file)),
-            None => workspace_arg(&launch.args)?.map(Target::Workspace),
+    fn open(&self, launch: Launch, cx: &mut App) -> Task<anyhow::Result<AnyWindowHandle>> {
+        // Everything that can fail before the window is built fails here, before anything is
+        // installed, so the host answers LaunchFailed.
+        let prepared = (|| -> anyhow::Result<_> {
+            // Secrets stay in memory, so a piloted run never reaches the keychain. The state
+            // folder follows DBENTO_STATE_DIR so a QA run shares it with `dbento mcp`.
+            let dir = state_dir(&launch.data_dir, std::env::var_os(STATE_DIR_VAR));
+            // SSH reads the real home and agent, as a user's run would, unless the launch env
+            // names a stand-in home.
+            let state = StatePaths::in_dir(&dir);
+            let services = Services {
+                paths: AppPaths::in_dir(&dir),
+                store: Arc::new(MemoryStore::new()),
+                env: Arc::new(|v| std::env::var(v).ok()),
+                secrets_in_memory: false,
+                ssh: SshContext::new(ssh_env(&state, std::env::var_os(SSH_HOME_VAR)), Some(state)),
+            };
+            seed_appearance(&dir, std::env::var(THEME_VAR).ok().as_deref())?;
+            // A file argument opens that file on its own; anything else is a workspace folder.
+            let target = match file_arg(&launch.args)? {
+                Some(file) => Some(Target::File(file)),
+                None => workspace_arg(&launch.args)?.map(Target::Workspace),
+            };
+            Ok((dir, services, target))
+        })();
+        let (dir, services, target) = match prepared {
+            Ok(prepared) => prepared,
+            Err(e) => return Task::ready(Err(e)),
         };
         // The updater keeps its state beside the app's; with no feed in the launch env a
         // debug build stays Disabled, so a scenario reaches the network only when it asks.
@@ -83,8 +92,9 @@ impl PilotApp for Dbento {
             team_hooks(&dir, std::env::var(TEAM_TOKEN_VAR).ok().as_deref()),
             cx,
         );
-        start(services, target, cx)?;
-        Ok(())
+        // Awaited so that a failure to open the window reaches the host as the launch result.
+        let opening = start(services, target, cx);
+        cx.spawn(async move |_| Ok(opening.await?.0))
     }
 }
 

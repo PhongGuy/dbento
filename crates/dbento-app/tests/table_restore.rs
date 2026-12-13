@@ -1,7 +1,7 @@
 //! A table tab across a restart: its title, its explorer selection and its browse state.
 use crate::support;
 use crate::support::{Opened, label_of, launched, present, wait_real};
-use dbento_app::app::{AppPaths, SavedState, start};
+use dbento_app::app::{AppPaths, SavedState};
 use dbento_app::keymap::{RUN_STATEMENT_KEYS, plus_keys};
 use dbento_app::launch::Target;
 use dbento_app::persist::{load_json, save_json};
@@ -19,15 +19,12 @@ const BROWSED: &str =
 
 /// A second start on the same files and workspace: what the next launch sees.
 fn restart(cx: &mut TestAppContext, o: &Opened) -> (AnyWindowHandle, Entity<Shell>) {
-    let (win, shell) = cx
-        .update(|cx| {
-            start(
-                support::services(o.files.path()),
-                Some(Target::Workspace(o.fx.dir.path().into())),
-                cx,
-            )
-        })
-        .unwrap();
+    let (win, shell) = support::start(
+        cx,
+        support::services(o.files.path()),
+        Some(Target::Workspace(o.fx.dir.path().into())),
+    )
+    .unwrap();
     assert!(
         present(cx, win, "connection-list"),
         "the connection list shows"

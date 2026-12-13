@@ -1,6 +1,6 @@
 use crate::support;
 use crate::support::{Started, TREE, click_id, label_of, present, started, wait_real};
-use dbento_app::app::{AppPaths, SavedState, WorkspaceSession, start};
+use dbento_app::app::{AppPaths, SavedState, WorkspaceSession};
 use dbento_app::explorer::{connection_id, folder_id, part_id};
 use dbento_app::launch::Target;
 use dbento_app::persist::{load_json, save_json};
@@ -97,15 +97,12 @@ fn saved_collapse_is_restored_on_start(cx: &mut TestAppContext) {
         ..Default::default()
     });
     save_json(&AppPaths::in_dir(files.path()).state, &state).unwrap();
-    let (win, shell) = cx
-        .update(|cx| {
-            start(
-                support::services(files.path()),
-                Some(Target::Workspace(dir.path().into())),
-                cx,
-            )
-        })
-        .unwrap();
+    let (win, shell) = support::start(
+        cx,
+        support::services(files.path()),
+        Some(Target::Workspace(dir.path().into())),
+    )
+    .unwrap();
     present(cx, win, "connection-list");
     let sb = shell.read_with(cx, |s, _| s.sidebar().cloned().unwrap());
     assert!(sb.read_with(cx, |b, _| b.is_collapsed(&path("team/sub"))));

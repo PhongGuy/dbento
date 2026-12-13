@@ -15,15 +15,12 @@ fn outside_edits_arrive_through_the_watcher(cx: &mut TestAppContext) {
     let file = fx.dir.path().join("queries/lite/a.sql");
     fs::create_dir_all(file.parent().unwrap()).unwrap();
     fs::write(&file, "SELECT 1").unwrap();
-    let (win, shell) = cx
-        .update(|cx| {
-            dbento_app::app::start(
-                services(files.path()),
-                Some(Target::Workspace(fx.dir.path().into())),
-                cx,
-            )
-        })
-        .unwrap();
+    let (win, shell) = crate::support::start(
+        cx,
+        services(files.path()),
+        Some(Target::Workspace(fx.dir.path().into())),
+    )
+    .unwrap();
     present(cx, win, "connection-list");
     crate::support::open_connection_row(cx, win, "lite");
     let e = shell.read_with(cx, |s, cx| s.tab().unwrap().read(cx).editor().clone());

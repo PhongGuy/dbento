@@ -9,10 +9,8 @@ use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Hsla, TestAppContext, p
 
 fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnectionForm>) {
     support::init(cx);
-    cx.update(|cx| {
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| ConnectionForm::new(None, Vec::new(), false, window, cx))
-        })
+    support::open_window(cx, Default::default(), |window, cx| {
+        cx.new(|cx| ConnectionForm::new(None, Vec::new(), false, window, cx))
     })
     .unwrap()
 }

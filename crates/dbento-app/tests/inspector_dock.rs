@@ -1,7 +1,7 @@
 //! The row inspector's dock: one slot shared with history, a key, a saved flag, the header.
 use crate::support;
 use crate::support::{Opened, click_id, label_of, launched, opened, present};
-use dbento_app::app::{AppPaths, SavedState, start};
+use dbento_app::app::{AppPaths, SavedState};
 use dbento_app::launch::Target;
 use dbento_app::persist::{load_json, save_json};
 use dbento_app::results_pane::ResultsPane;
@@ -64,15 +64,12 @@ fn an_open_inspector_comes_back_open(cx: &mut TestAppContext) {
         ..SavedState::default()
     };
     save_json(&AppPaths::in_dir(files.path()).state, &state).unwrap();
-    let (win, _) = cx
-        .update(|cx| {
-            start(
-                support::services(files.path()),
-                Some(Target::Workspace(fx.dir.path().into())),
-                cx,
-            )
-        })
-        .unwrap();
+    let (win, _) = support::start(
+        cx,
+        support::services(files.path()),
+        Some(Target::Workspace(fx.dir.path().into())),
+    )
+    .unwrap();
     assert!(present(cx, win, "inspector-panel"));
     assert!(present(cx, win, "inspector-empty"));
 }

@@ -1,10 +1,10 @@
 //! Children across a rename, a restart and a reload.
 use crate::derived_tabs::{PARENT, tab_conns, with_shell};
 use crate::support::{
-    click_id, init, init_tokio, label_of, present, reload, right_click, services, started,
+    self, click_id, init, init_tokio, label_of, present, reload, right_click, services, started,
     wait_real,
 };
-use dbento_app::app::{AppPaths, SavedState, TabState, WorkspaceSession, start};
+use dbento_app::app::{AppPaths, SavedState, TabState, WorkspaceSession};
 use dbento_app::explorer::connection_id;
 use dbento_app::launch::Target;
 use dbento_app::persist::save_json;
@@ -59,15 +59,12 @@ fn a_child_tab_comes_back_after_a_restart(cx: &mut TestAppContext) {
         ..Default::default()
     });
     save_json(&AppPaths::in_dir(files.path()).state, &state).unwrap();
-    let (_win, shell) = cx
-        .update(|cx| {
-            start(
-                services(files.path()),
-                Some(Target::Workspace(dir.path().into())),
-                cx,
-            )
-        })
-        .unwrap();
+    let (_win, shell) = support::start(
+        cx,
+        services(files.path()),
+        Some(Target::Workspace(dir.path().into())),
+    )
+    .unwrap();
     wait_real(cx, "the restored tab", |cx| {
         shell.read_with(cx, |sh, _| !sh.tabs().is_empty())
     });

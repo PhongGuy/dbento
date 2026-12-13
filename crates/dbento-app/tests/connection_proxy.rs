@@ -4,7 +4,6 @@ use crate::support::{
     self, click_id, fill, here, label_of, launched, next_event, pg_spec, present, run_cmd,
     wait_real,
 };
-use dbento_app::app::start;
 use dbento_app::connection_dialog::Field;
 use dbento_app::explorer::connection_id;
 use dbento_app::launch::Target;
@@ -118,9 +117,8 @@ fn an_in_app_rename_moves_the_proxy_password(cx: &mut TestAppContext) {
     let files = tempfile::tempdir().unwrap();
     let mut services = support::services(files.path());
     services.store = Arc::clone(&store);
-    let (win, shell) = cx
-        .update(|cx| start(services, Some(Target::Workspace(fx.dir.path().into())), cx))
-        .unwrap();
+    let (win, shell) =
+        support::start(cx, services, Some(Target::Workspace(fx.dir.path().into()))).unwrap();
     present(cx, win, "connection-list");
     support::gear(cx, win, "px");
     wait_real(cx, "the dialog", |cx| present(cx, win, "conn-name"));

@@ -1267,9 +1267,18 @@ impl QueryTab {
                 state
             }
         };
-        // A recolour is a label change that keeps the session, so the displayed flags ask too.
-        if self.state != ConnState::Gone {
-            let (on, prod) = (self.conn.confirms_writes(), self.conn.is_production());
+        // A recolour keeps the session, so the displayed config's flags replace the session's.
+        // While the session differs, either config asking still asks.
+        let (c, s) = (&self.conn, &self.session_conn);
+        let flags = match self.state {
+            ConnState::Gone => None,
+            ConnState::Current => Some((c.confirms_writes(), c.is_production())),
+            ConnState::Changed { .. } => Some((
+                c.confirms_writes() || s.confirms_writes(),
+                c.is_production() || s.is_production(),
+            )),
+        };
+        if let Some((on, prod)) = flags {
             self.model.update(cx, |m, _| m.set_display(on, prod));
         }
         let fence = self.state.fence();

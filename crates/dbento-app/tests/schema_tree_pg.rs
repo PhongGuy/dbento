@@ -1,7 +1,7 @@
 //! Postgres through the explorer: Chinook opens album as a SELECT, and a schema shows its objects.
 use crate::support;
 use crate::support::{label_of, wait_real};
-use dbento_app::app::{AppPaths, Services, start};
+use dbento_app::app::{AppPaths, Services};
 use dbento_app::explorer::part_id;
 use dbento_app::launch::Target;
 use dbento_app::schema_tree::RowKind;
@@ -38,9 +38,8 @@ fn chinook_expands_and_opens_album(cx: &mut TestAppContext) {
         secrets_in_memory: false,
         ssh: dbento_app::ssh::SshContext::none(),
     };
-    let (win, shell) = cx
-        .update(|cx| start(services, Some(Target::Workspace(dir.path().into())), cx))
-        .unwrap();
+    let (win, shell) =
+        support::start(cx, services, Some(Target::Workspace(dir.path().into()))).unwrap();
     assert!(support::present(cx, win, "schema-tree"));
     cx.update_window(win, |_, w, cx| {
         w.click(part_id("connection-toggle", "pg"), cx)
@@ -105,9 +104,8 @@ fn a_postgres_schema_shows_types_routines_and_table_objects(cx: &mut TestAppCont
         secrets_in_memory: false,
         ssh: dbento_app::ssh::SshContext::none(),
     };
-    let (win, shell) = cx
-        .update(|cx| start(services, Some(Target::Workspace(dir.path().into())), cx))
-        .unwrap();
+    let (win, shell) =
+        support::start(cx, services, Some(Target::Workspace(dir.path().into()))).unwrap();
     let click = |cx: &mut TestAppContext, id: gpui_kit::ElementId| {
         cx.update_window(win, |_, w, cx| w.click(id, cx)).unwrap();
         cx.run_until_parked();

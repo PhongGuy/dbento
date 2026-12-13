@@ -1,7 +1,7 @@
 //! Overlays that must not linger or hide each other: startup toasts, tooltips under a
 //! dialog, and the explorer's drag chip after a refused drop.
 use crate::support::{self, TREE, present, started};
-use dbento_app::app::{AppPaths, start};
+use dbento_app::app::AppPaths;
 use dbento_app::explorer::folder_id;
 use dbento_core::FolderPath;
 use gpui_kit::component::WindowExt as _;
@@ -19,9 +19,7 @@ fn two_corrupt_startup_files_share_one_readable_toast(cx: &mut TestAppContext) {
     let paths = AppPaths::in_dir(files.path());
     std::fs::write(&paths.settings, "{").unwrap();
     std::fs::write(&paths.keymap, "{").unwrap();
-    let (win, _) = cx
-        .update(|cx| start(support::services(files.path()), None, cx))
-        .unwrap();
+    let (win, _) = support::start(cx, support::services(files.path()), None).unwrap();
     let text = support::label_of(cx, win, "notice").unwrap_or_default();
     assert!(
         text.contains("settings.json") && text.contains("keymap.json"),

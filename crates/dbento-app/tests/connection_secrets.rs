@@ -97,11 +97,8 @@ fn the_keychain_note_names_the_environment_fallback(cx: &mut TestAppContext) {
     let files = tempfile::tempdir().unwrap();
     let mut services = support::services(files.path());
     services.secrets_in_memory = true;
-    let (win, shell) = cx
-        .update(|cx| {
-            dbento_app::app::start(services, Some(Target::Workspace(fx.dir.path().into())), cx)
-        })
-        .unwrap();
+    let (win, shell) =
+        support::start(cx, services, Some(Target::Workspace(fx.dir.path().into()))).unwrap();
     present(cx, win, "connection-list");
     click_id(cx, win, "connection-new");
     wait_real(cx, "the dialog", |cx| present(cx, win, "conn-name"));

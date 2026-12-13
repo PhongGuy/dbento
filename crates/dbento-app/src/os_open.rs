@@ -1,8 +1,8 @@
 //! Files the operating system asks the app to open, such as a double-click in Finder.
 //!
 //! The OS callback runs off any `App`, so it only decodes and queues; a wake on the UI thread
-//! then drains the newest path into the running window, and start-up reads whatever arrived
-//! before the window existed.
+//! then drains the newest path into the running window. Start-up reads whatever arrived
+//! before the window existed, and attaching drains whatever arrived while it opened.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -105,7 +105,8 @@ pub fn install(queue: OpenQueue, cx: &mut App) {
     cx.set_global(OsOpens { queue, shell: None });
 }
 
-/// Names the window and shell `drain` hands paths to, once `start` has built them.
+/// Names the window and shell `drain` hands paths to, once `start` has built them, then
+/// drains any path whose wake came while the window was still opening.
 pub fn attach(window: AnyWindowHandle, shell: &Entity<Shell>, cx: &mut App) {
     if let Some(opens) = cx.try_global::<OsOpens>() {
         let queue = opens.queue.clone();
@@ -113,6 +114,7 @@ pub fn attach(window: AnyWindowHandle, shell: &Entity<Shell>, cx: &mut App) {
             queue,
             shell: Some((window, shell.downgrade())),
         });
+        drain(cx);
     }
 }
 

@@ -2,7 +2,6 @@
 use crate::support::{
     self, MANY, Opened, click_id, exec, form, label_of, launched, opened, present, wait_real,
 };
-use dbento_app::app::start;
 use dbento_app::catalog::CatalogQuery;
 use dbento_app::connection_dialog::Field;
 use dbento_app::explorer::{connection_id, part_id};
@@ -221,9 +220,8 @@ fn a_saved_duplicate_keeps_the_ai_table_but_not_its_password(cx: &mut TestAppCon
     let files = tempfile::tempdir().unwrap();
     let mut services = support::services(files.path());
     services.store = Arc::clone(&store);
-    let (win, _shell) = cx
-        .update(|cx| start(services, Some(Target::Workspace(fx.dir.path().into())), cx))
-        .unwrap();
+    let (win, _shell) =
+        support::start(cx, services, Some(Target::Workspace(fx.dir.path().into()))).unwrap();
     present(cx, win, "connection-list");
     menu(cx, win, "pgai");
     click_id(cx, win, "menu-duplicate");
