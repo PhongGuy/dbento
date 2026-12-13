@@ -34,6 +34,7 @@ use crate::session::{
 };
 use crate::ssh::Dialer;
 use crate::ssh::stream::{DbStream, DialError, dial};
+use crate::txn::{TxnCell, TxnState};
 use crate::value::{BatchBuilder, ColumnInfo, ResultBatch};
 use crate::workspace::{Engine, HiddenColumn};
 
@@ -113,6 +114,10 @@ pub(crate) struct Rules {
     pub(crate) settings_changed: Arc<AtomicBool>,
     /// The user every AI session impersonates after the main login; `reader` is then None.
     pub(crate) ai: Option<AiSwitch>,
+    /// The session's transaction state, which the thread publishes when `publishes` is set.
+    pub(crate) txn: TxnCell,
+    /// A writable, non-AI session; a read-only fence holds a transaction the user never opened.
+    pub(crate) publishes: bool,
 }
 
 /// The database user an AI session switches to for good, its connection's `ai.user`, and the
@@ -163,6 +168,7 @@ pub(crate) async fn start(
                         let cancel = Arc::new(MssqlCancel::new(client.attention_handle()));
                         let session = Thread {
                             cancel: Arc::clone(&cancel),
+                            txn: TxnPublisher::new(rules.txn.clone(), rules.publishes),
                             refuses_writes: Cell::new(database_refuses(
                                 rules.read_only,
                                 rules.reader.is_some(),
@@ -415,6 +421,66 @@ struct Thread {
     /// The database refuses this read-only session's writes: a reader, or an `ai.user` that
     /// cannot write.
     refuses_writes: Cell<bool>,
+    txn: TxnPublisher,
+}
+
+/// `XACT_STATE() = -1` is Failed, `@@TRANCOUNT > 0` Open, 0 Idle; with no probe, a non-zero
+/// descriptor is Open and zero is Idle.
+fn txn_state(descriptor: [u8; 8], probe: Option<(i32, i16)>) -> TxnState {
+    match probe {
+        Some((_, -1)) => TxnState::Failed,
+        Some((count, _)) if count > 0 => TxnState::Open,
+        Some(_) => TxnState::Idle,
+        None if descriptor == [0; 8] => TxnState::Idle,
+        None => TxnState::Open,
+    }
+}
+
+/// The thread's side of the cell: a probe's state waits here until its response is read out,
+/// so an item read ahead never sees a state from the middle of its own batch. A disabled
+/// publisher leaves the cell as it was made.
+struct TxnPublisher {
+    cell: TxnCell,
+    enabled: bool,
+    probed: Cell<Option<TxnState>>,
+}
+
+impl TxnPublisher {
+    fn new(cell: TxnCell, enabled: bool) -> Self {
+        TxnPublisher {
+            cell,
+            enabled,
+            probed: Cell::new(None),
+        }
+    }
+
+    /// Records a probe's answer for the end of the response; publishes nothing.
+    // Only the unit tests call it until the stop probe reports its answer here.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn probed(&self, state: TxnState) {
+        if self.enabled {
+            self.probed.set(Some(state));
+        }
+    }
+
+    /// Publishes the recorded probe answer once, else the state `descriptor` implies.
+    fn response_end(&self, descriptor: [u8; 8]) {
+        if self.enabled {
+            let state = self
+                .probed
+                .take()
+                .unwrap_or_else(|| txn_state(descriptor, None));
+            self.cell.publish(state);
+        }
+    }
+
+    /// The client is gone, so the state is Unknown from now on.
+    fn lost(&self) {
+        if self.enabled {
+            self.probed.set(None);
+            self.cell.close();
+        }
+    }
 }
 
 /// Pass A's catalog on the thread's client before the switch: each statement goes through
@@ -478,6 +544,7 @@ async fn serve(client: MsClient, session: &Thread, mut requests: mpsc::Unbounded
                 if let Err(Lost(e)) = served {
                     owed.keep(e);
                     client = None;
+                    session.txn.lost();
                 }
                 // The first `Next` after the client is gone reports what no caller has read.
                 while let Some(msg) = ctl.recv().await {
@@ -498,6 +565,7 @@ async fn serve(client: MsClient, session: &Thread, mut requests: mpsc::Unbounded
             }
             Request::Close { done } => {
                 client = None;
+                session.txn.lost();
                 let _ = done.send(owed.take().map_or(Ok(()), Err));
             }
             // A catalog call leaves what is owed for the settle that owns it.
@@ -508,6 +576,9 @@ async fn serve(client: MsClient, session: &Thread, mut requests: mpsc::Unbounded
                 };
                 // An RPC response ends in DONEPROC, so only this ends the call's send.
                 session.cancel.end();
+                if let Some(c) = &client {
+                    end_or_lose(session, c, answer.is_ok());
+                }
                 let answer = answer.unwrap_or_else(|Lost(e)| {
                     client = None;
                     Err(e)
@@ -520,6 +591,9 @@ async fn serve(client: MsClient, session: &Thread, mut requests: mpsc::Unbounded
                     None => Ok(Err(ExecuteError::SessionClosed)),
                 };
                 session.cancel.end();
+                if let Some(c) = &client {
+                    end_or_lose(session, c, answer.is_ok());
+                }
                 let now = match answer {
                     Ok(Ok(rows)) => rows.into_iter().next().and_then(|r| r.into_iter().next()),
                     Ok(Err(_)) => None,
@@ -531,6 +605,15 @@ async fn serve(client: MsClient, session: &Thread, mut requests: mpsc::Unbounded
                 let _ = reply.send(now.flatten().filter(|db| *db != session.database));
             }
         }
+    }
+}
+
+/// Publishes the state a request's response left, or Unknown if that request lost the client.
+fn end_or_lose(session: &Thread, client: &MsClient, kept: bool) {
+    if kept {
+        session.txn.response_end(client.transaction_descriptor());
+    } else {
+        session.txn.lost();
     }
 }
 
@@ -981,6 +1064,8 @@ async fn serve_script(
                 if let Some(opened) = fence {
                     after = close_fence(client, guard, opened, after, owed).await?;
                 }
+                // The response is read out: publish before a carried `Next` is answered.
+                session.txn.response_end(client.transaction_descriptor());
                 match after {
                     After::Cut { .. } => return Err(Lost(ExecuteError::SessionClosed)),
                     After::Next(reply) => carried = Some(reply),
@@ -2073,5 +2158,55 @@ mod tests {
         );
         let can_write = write_level(&["INSERT".to_owned()], true).unwrap();
         assert!(!database_refuses(true, can_write));
+    }
+
+    #[test]
+    fn the_state_comes_from_the_probe_when_there_is_one() {
+        let open = [1, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(txn_state([0; 8], None), TxnState::Idle);
+        assert_eq!(txn_state(open, None), TxnState::Open);
+        assert_eq!(
+            txn_state(open, Some((0, 0))),
+            TxnState::Idle,
+            "the probe outranks"
+        );
+        assert_eq!(
+            txn_state([0; 8], Some((1, 1))),
+            TxnState::Open,
+            "an implicit transaction"
+        );
+        assert_eq!(txn_state(open, Some((2, 1))), TxnState::Open, "nested");
+        assert_eq!(txn_state(open, Some((1, -1))), TxnState::Failed, "doomed");
+    }
+
+    #[test]
+    fn a_probe_answer_waits_for_the_end_of_its_response() {
+        let cell = TxnCell::new(TxnState::Idle);
+        let txn = TxnPublisher::new(cell.clone(), true);
+        let open = [1, 0, 0, 0, 0, 0, 0, 0];
+        txn.response_end(open);
+        assert_eq!(cell.get(), TxnState::Open);
+        txn.probed(TxnState::Idle);
+        assert_eq!(cell.get(), TxnState::Open, "nothing changes mid-response");
+        txn.response_end(open);
+        assert_eq!(
+            cell.get(),
+            TxnState::Idle,
+            "the probe outranks the descriptor"
+        );
+        txn.response_end(open);
+        assert_eq!(cell.get(), TxnState::Open, "a probe answer is used once");
+        txn.lost();
+        assert_eq!(cell.get(), TxnState::Unknown);
+    }
+
+    #[test]
+    fn a_read_only_or_ai_session_never_publishes() {
+        let cell = TxnCell::new(TxnState::Idle);
+        let txn = TxnPublisher::new(cell.clone(), false);
+        txn.probed(TxnState::Open);
+        txn.response_end([1, 0, 0, 0, 0, 0, 0, 0]);
+        txn.lost();
+        assert_eq!(cell.get(), TxnState::Idle);
     }
 }

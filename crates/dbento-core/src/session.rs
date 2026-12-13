@@ -814,8 +814,7 @@ pub(crate) struct ConnectParams<'a> {
     pub(crate) mongo_dns: Option<std::net::SocketAddr>,
     /// An AI session on a connection with an `ai` table; Postgres, MySQL and SQLite read it.
     pub(crate) ai: bool,
-    /// Any AI session, read-only or not; only DuckDB reads it.
-    #[cfg_attr(not(feature = "duckdb"), allow(dead_code))]
+    /// Any AI session, read-only or not; DuckDB and SQL Server read it.
     pub(crate) ai_session: bool,
 }
 
@@ -2536,7 +2535,7 @@ impl ScriptInner {
             ScriptInner::Postgres(s) => s.transaction_state(),
             ScriptInner::Sqlite(s) => s.transaction_state(),
             ScriptInner::Mysql(s) => s.transaction_state(),
-            ScriptInner::Mssql(_) => TxnState::Unknown,
+            ScriptInner::Mssql(s) => s.transaction_state(),
             #[cfg(feature = "duckdb")]
             ScriptInner::Duckdb(s) => s.transaction_state(),
             #[cfg(feature = "surrealdb")]

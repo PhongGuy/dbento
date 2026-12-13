@@ -113,6 +113,7 @@ mod mssql_tiberius_items;
 mod mssql_tiberius_types;
 mod mssql_timeout;
 mod mssql_tls;
+mod mssql_txn;
 mod mssql_values;
 mod my_explain;
 mod my_explain_capture;

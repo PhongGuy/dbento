@@ -25,6 +25,7 @@ use crate::session::{
     CancelHandle, ConnectError, ConnectParams, Driver, ExecuteError, ExtendError, Limits,
     OnTruncate, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem,
 };
+use crate::txn::{TxnCell, TxnState};
 use crate::value::ColumnInfo;
 use crate::workspace::{ConnectionConfig, TlsMode};
 use conn::{Ctl, Event, Request};
@@ -45,11 +46,21 @@ pub(crate) struct MssqlDriver {
     reader: bool,
     /// Set once a USE or session SET is sent on this session; see `Session::settings_changed`.
     settings_changed: Arc<AtomicBool>,
+    /// The transaction state the connection thread publishes between responses.
+    txn: TxnCell,
 }
 
 /// The async handle to one script on the connection thread.
 pub(crate) struct MssqlScript {
     ctl: mpsc::UnboundedSender<Ctl>,
+    txn: TxnCell,
+}
+
+impl MssqlScript {
+    /// The state as of the last response the thread read out.
+    pub(crate) fn transaction_state(&self) -> TxnState {
+        self.txn.get()
+    }
 }
 
 /// One statement's events, plus the resume sender a parked statement waits on.
@@ -300,12 +311,15 @@ impl Driver for MssqlDriver {
             .filter(|_| params.read_only && ai.is_none())
             .map(str::to_owned);
         let settings_changed = Arc::new(AtomicBool::new(false));
+        let txn = TxnCell::new(TxnState::Idle);
         let rules = conn::Rules {
             timeout: params.timeout,
             read_only: params.read_only,
             reader,
             settings_changed: Arc::clone(&settings_changed),
             ai,
+            txn: txn.clone(),
+            publishes: !params.read_only && !params.ai_session,
         };
         let (requests, server, cancel, refuses_writes) = conn::start(
             config,
@@ -322,6 +336,7 @@ impl Driver for MssqlDriver {
             cancel,
             reader: refuses_writes,
             settings_changed,
+            txn,
         })
     }
 
@@ -332,7 +347,10 @@ impl Driver for MssqlDriver {
             sql: sql.to_owned(),
             ctl: ctl_rx,
         });
-        MssqlScript { ctl }
+        MssqlScript {
+            ctl,
+            txn: self.txn.clone(),
+        }
     }
 
     async fn prepare_next(script: &mut MssqlScript) -> Option<Result<Prepared, ExecuteError>> {
