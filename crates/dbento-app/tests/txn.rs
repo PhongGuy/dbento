@@ -361,3 +361,19 @@ fn the_mode_tip_names_why_it_is_off_else_the_mysql_lock_tables_caveat() {
         Some(MODE_READ_ONLY)
     );
 }
+
+#[test]
+fn the_sql_server_notice_names_the_batch_not_a_statement() {
+    assert_eq!(
+        ended_text(Engine::Mssql, 2),
+        "The transaction ended in the batch before statement 3; statements 3 onward did not run. Run them again to continue in a new transaction."
+    );
+    assert_eq!(
+        ended_text(Engine::Mssql, 5),
+        "The transaction ended in the batch before statement 6; statements 6 onward did not run. Run them again to continue in a new transaction."
+    );
+    assert_eq!(
+        ended_text(Engine::Postgres, 2),
+        "The transaction ended at statement 2; statements 3 onward did not run. Run them again to continue in a new transaction."
+    );
+}

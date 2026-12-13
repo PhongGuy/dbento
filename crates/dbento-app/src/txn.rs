@@ -27,6 +27,8 @@ pub const COMMIT_UNKNOWN: &str = "The connection broke during COMMIT, so whether
 pub const NOTHING_OPEN: &str = "No transaction is open, so there is nothing to commit.";
 /// Why the mode cannot change while a transaction is open.
 pub const MODE_TXN_OPEN: &str = "Commit or roll back the open transaction first.";
+/// Closes every transaction-ended notice: the statements that did not run are the user's to rerun.
+pub const RUN_AGAIN: &str = "Run them again to continue in a new transaction.";
 /// Added to the ended notice on MySQL, where DDL is the usual reason a transaction ends.
 pub const MYSQL_DDL_HINT: &str = "DDL commits on MySQL; use Auto mode for DDL scripts.";
 /// The mode switch's caveat on MySQL.
@@ -454,23 +456,26 @@ pub fn lost_text(statements: u64) -> String {
 /// What the tab says when a manual run stopped before statement `stmt` (0-based) because
 /// the transaction had ended.
 pub fn ended_text(engine: Engine, stmt: usize) -> String {
-    let base = format!(
-        "The transaction ended at statement {stmt}; statements {} onward did not run. Run them again to continue in a new transaction.",
-        stmt + 1
+    let next = stmt + 1;
+    let at_statement = format!(
+        "The transaction ended at statement {stmt}; statements {next} onward did not run. {RUN_AGAIN}"
     );
     // MySQL ends a transaction on DDL without a word, so its notice names the likely cause.
+    // SQL Server learns the state only once a batch ends, so its notice names the batch.
     match engine {
-        Engine::Mysql => format!("{base} {MYSQL_DDL_HINT}"),
+        Engine::Mysql => format!("{at_statement} {MYSQL_DDL_HINT}"),
+        Engine::Mssql => format!(
+            "The transaction ended in the batch before statement {next}; statements {next} onward did not run. {RUN_AGAIN}"
+        ),
         Engine::Postgres
         | Engine::Sqlite
         | Engine::Duckdb
         | Engine::Dynamodb
-        | Engine::Mssql
         | Engine::Mongodb
         | Engine::Surrealdb
         | Engine::Redis
         | Engine::S3
-        | Engine::Libsql => base,
+        | Engine::Libsql => at_statement,
     }
 }
 
