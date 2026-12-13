@@ -697,3 +697,47 @@ fn an_unguarded_statement_that_also_commits_keeps_both_explanations() {
     let ids: Vec<&str> = a.choices.iter().map(|c| c.id).collect();
     assert_eq!(ids, ["confirm-skip", "confirm-run"]);
 }
+
+// Hands the open tab's model a NeedsConfirm for its current run, as the runner would.
+fn needs_confirm(cx: &mut TestAppContext, o: &support::Opened, analyze: bool, commits: u64) {
+    let model = o
+        .shell
+        .read_with(cx, |s, cx| s.tab().unwrap().read(cx).model().clone());
+    model.update(cx, |m, cx| {
+        m.apply(dbento_app::runner::Event::NeedsConfirm {
+            run_id: m.run_id(),
+            stmt: 0,
+            sql: "ALTER TABLE t ADD y INT".into(),
+            kinds: Vec::new(),
+            analyze,
+            write: None,
+            commits_open: Some(commits),
+        });
+        cx.notify();
+    });
+}
+
+#[gpui_kit::test]
+fn a_statement_that_commits_the_open_transaction_asks_the_commit_question(cx: &mut TestAppContext) {
+    let o = opened(cx, T, "", 0);
+    needs_confirm(cx, &o, false, 2);
+    wait_real(cx, "the dialog", |cx| present(cx, o.win, "confirm-dialog"));
+    assert_eq!(
+        label_of(cx, o.win, "confirm-detail"),
+        Some(dbento_app::txn::commits_text(2))
+    );
+    assert!(present(cx, o.win, "confirm-run"));
+    assert!(!present(cx, o.win, "confirm-run-all"));
+}
+
+#[gpui_kit::test]
+fn an_analyze_question_wins_over_the_commit_question(cx: &mut TestAppContext) {
+    let o = opened(cx, T, "", 0);
+    needs_confirm(cx, &o, true, 2);
+    wait_real(cx, "the dialog", |cx| present(cx, o.win, "confirm-dialog"));
+    let detail = label_of(cx, o.win, "confirm-detail").unwrap();
+    assert!(
+        detail.starts_with("ANALYZE executes the statement"),
+        "{detail}"
+    );
+}
