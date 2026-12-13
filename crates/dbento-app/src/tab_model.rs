@@ -2365,14 +2365,25 @@ impl TabModel {
     }
 
     /// `with_filter` then `set_browse`; on Err stores the message as `filter_error`. A valid
-    /// filter with edits staged asks `Discard::Filter` instead. A deferred browse takes the
-    /// filter and loads now, as an explicit run. False without a browse state, on Err, or
-    /// when it asks.
+    /// filter with edits staged asks `Discard::Filter` instead. A deferred browse takes a
+    /// filter `check_filter` accepts and loads now, as an explicit run. False without a
+    /// browse state, on Err, or when it asks.
     pub fn apply_filter(&mut self, filter: &str, cx: &mut Context<Self>) -> bool {
         if self.fence.is_some() {
             return false;
         }
+        // A refused filter is caught before the table is described, so the deferred tab keeps
+        // waiting with the error under its filter bar instead of falling back to its text.
+        let conn = self.spec.workspace.connection(&self.spec.connection);
+        if self.deferred_target.is_some()
+            && let Some(Err(e)) = conn.map(|c| dbento_core::check_filter(c.engine(), filter))
+        {
+            self.filter_error = Some(e.to_string());
+            cx.notify();
+            return false;
+        }
         if let Some((rel, browse)) = self.deferred_target.take() {
+            self.filter_error = None;
             let filter = Some(filter.trim())
                 .filter(|f| !f.is_empty())
                 .map(str::to_owned);
