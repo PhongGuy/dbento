@@ -7,8 +7,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use dbento_core::{
-    AuthLevel, Color, ConnectionSpec, Databases, Engine, FieldKind, FolderPath, FormField,
-    ProxyKind, Secret, SecretSource, TlsMode, proxy_engine, secret_env_var, valid_database_name,
+    AuthLevel, Color, ConnectionSpec, Databases, Engine, FieldKind, Folder, FolderPath, FormField,
+    ProxyKind, Secret, SecretSource, TlsMode, inherited_color, proxy_engine, secret_env_var,
+    valid_database_name,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -347,6 +348,8 @@ pub struct ConnectionForm {
     secret: SecretChoice,
     tls: TlsChoice,
     read_only: bool,
+    // `confirm_writes` as it will be written: None follows the colour, so red asks.
+    confirm_writes: Option<bool>,
     // Each flag key's checkbox state, by descriptor key.
     flags: Flags,
     // The Databases choice and, under Choose, the ticked names in the order they show.
@@ -359,7 +362,7 @@ pub struct ConnectionForm {
     // line stays blank until the next refusal, so the form does not move under the pointer.
     error_room: Option<(ErrorAt, String)>,
     stale: bool,
-    folders: Vec<FolderPath>,
+    folders: Vec<Folder>,
     suggestions: Vec<FolderPath>,
     // The server's databases from the last Test that connected, kept until a field that
     // shapes the server or the login changes, and those offered under Database right now.
@@ -394,7 +397,7 @@ impl ConnectionForm {
     /// A form for a new connection (`existing` None, engine Postgres) or over `existing`'s keys as written.
     pub fn new(
         existing: Option<(String, ConnectionSpec)>,
-        folders: Vec<FolderPath>,
+        folders: Vec<Folder>,
         secrets_in_memory: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -569,6 +572,7 @@ impl ConnectionForm {
             databases_choice: shown.databases_choice,
             chosen: shown.chosen,
             color: loaded.color,
+            confirm_writes: loaded.confirm_writes,
             loaded,
             error: None,
             error_at: None,
@@ -608,7 +612,7 @@ impl ConnectionForm {
         from: &str,
         name: &str,
         spec: ConnectionSpec,
-        folders: Vec<FolderPath>,
+        folders: Vec<Folder>,
         secrets_in_memory: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -650,7 +654,7 @@ impl ConnectionForm {
     pub fn rebase(
         &mut self,
         loaded: Option<ConnectionSpec>,
-        folders: Vec<FolderPath>,
+        folders: Vec<Folder>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -742,6 +746,9 @@ impl ConnectionForm {
         if self.color == self.loaded.color {
             self.color = loaded.color;
         }
+        if self.confirm_writes == self.loaded.confirm_writes {
+            self.confirm_writes = loaded.confirm_writes;
+        }
         self.loaded = loaded;
         cx.notify();
     }
@@ -760,6 +767,7 @@ impl ConnectionForm {
         } else {
             self.folders
                 .iter()
+                .map(Folder::path)
                 .filter(|f| f.as_str().starts_with(&typed) && f.as_str() != typed)
                 .take(MAX_SUGGESTIONS)
                 .cloned()
@@ -803,6 +811,25 @@ impl ConnectionForm {
             });
         })
         .detach();
+    }
+
+    /// Whether Ask before writes shows ticked: the choice made, else whether the colour, or
+    /// the typed folder's inherited one, is red.
+    pub fn asks_before_writes(&self, cx: &App) -> bool {
+        self.confirm_writes.unwrap_or_else(|| self.red_now(cx))
+    }
+
+    // Production as the form stands; a folder that does not parse inherits nothing.
+    fn red_now(&self, cx: &App) -> bool {
+        let folder = self
+            .folder
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<FolderPath>()
+            .ok();
+        let inherited = || folder.and_then(|p| inherited_color(&self.folders, &p));
+        self.color.or_else(inherited) == Some(Color::Red)
     }
 
     /// The name the edited connection had when the form opened; None for a new one.
@@ -1437,6 +1464,7 @@ impl ConnectionForm {
         if self.color != spec.color {
             spec.color = self.color;
         }
+        spec.confirm_writes = self.confirm_writes;
         if let Some(v) = changed(Field::Folder, &shown.folder) {
             spec.folder = v
                 .map(|f| f.parse::<FolderPath>())
@@ -2637,6 +2665,26 @@ impl Render for ConnectionForm {
         let mut options = vec![Self::row("Safety", read_only, cx)];
         if let Some(says) = form.read_only_help {
             options.push(Self::help_line("conn-read-only-help".into(), says, cx));
+        }
+        // A tick that lands on the colour's own default stores nothing, so the key stays
+        // absent and a later colour change still decides; only a real override is written.
+        let asks = self.asks_before_writes(cx);
+        let confirm = Checkbox::new("conn-confirm-writes")
+            .small()
+            .label("Ask before writes")
+            .checked(asks)
+            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                let default = this.red_now(cx);
+                this.confirm_writes = (*checked != default).then_some(*checked);
+                cx.notify();
+            }));
+        options.push(Self::row("", confirm, cx));
+        let help = "On by default for red connections, including a red folder's.";
+        options.push(Self::help_line("conn-confirm-writes-help".into(), help, cx));
+        if !asks && self.red_now(cx) {
+            let says =
+                "Statements that may write run without asking on this production connection.";
+            options.push(Self::help_line("conn-confirm-writes-warn".into(), says, cx));
         }
         options.push(self.text_row("Timeout", "conn-timeout", Field::Timeout, cx));
         options.extend(self.error_line(Some(ErrorAt::Field(Field::Timeout)), cx));

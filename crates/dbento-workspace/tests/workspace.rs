@@ -316,6 +316,54 @@ fn confirm_writes_defaults_to_production_and_can_be_set_either_way() {
 }
 
 #[test]
+fn the_connection_spec_carries_confirm_writes_as_written() {
+    let lite = |extra: &str| {
+        format!("dbento = 1\n[connections.s]\nengine = \"sqlite\"\npath = \"x.db\"\n{extra}")
+    };
+    for (extra, want) in [
+        ("color = \"red\"\n", None),
+        ("color = \"red\"\nconfirm_writes = false\n", Some(false)),
+        ("confirm_writes = true\n", Some(true)),
+    ] {
+        let ws = ws_with(&lite(extra)).1.unwrap();
+        assert_eq!(
+            ws.connection_spec("s").unwrap().confirm_writes,
+            want,
+            "{extra:?}"
+        );
+    }
+}
+
+#[test]
+fn inherited_color_walks_up_to_the_nearest_coloured_folder() {
+    let ws = ws_with(&format!(
+        "{PG}folder = \"Prod/Eu\"\n[folders.\"Prod\"]\ncolor = \"red\"\n\
+         [folders.\"Prod/Eu\"]\n[folders.\"Lab\"]\ncolor = \"green\"\n"
+    ))
+    .1
+    .unwrap();
+    let at = |p: &str| {
+        dbento_workspace::inherited_color(
+            ws.folders(),
+            &p.parse::<dbento_workspace::FolderPath>().unwrap(),
+        )
+    };
+    assert_eq!(at("Prod"), Some(Color::Red));
+    assert_eq!(
+        at("Prod/Eu"),
+        Some(Color::Red),
+        "an uncoloured folder falls through"
+    );
+    assert_eq!(
+        at("Prod/New/Typed"),
+        Some(Color::Red),
+        "an undeclared path inherits"
+    );
+    assert_eq!(at("Lab/X"), Some(Color::Green));
+    assert_eq!(at("Elsewhere"), None);
+}
+
+#[test]
 fn confirm_writes_must_be_a_bool_and_stays_out_of_folders() {
     let err = open_err(&format!("{PG}confirm_writes = \"yes\"\n"));
     assert!(matches!(err, OpenError::Parse { .. }), "{err:?}");

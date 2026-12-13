@@ -535,6 +535,31 @@ fn a_hand_written_confirm_writes_survives_a_form_save() {
 }
 
 #[test]
+fn a_form_save_writes_and_clears_confirm_writes() {
+    let (_d, w) = ws(BASE);
+    let mut s = w.connection_spec("prod").unwrap();
+    s.confirm_writes = Some(false);
+    let off = put(&w, Some("prod"), "prod", s).unwrap();
+    assert_eq!(
+        off,
+        BASE.replace(
+            "color = \"red\"\n",
+            "color = \"red\"\nconfirm_writes = false\n"
+        )
+    );
+    let (_d2, w) = ws(&off);
+    let mut s = w.connection_spec("prod").unwrap();
+    s.confirm_writes = None;
+    assert_eq!(put(&w, Some("prod"), "prod", s).unwrap(), BASE);
+    let (_d3, w) = ws(BASE);
+    let mut s = w.connection_spec("lite").unwrap();
+    s.confirm_writes = Some(true);
+    let on = put(&w, Some("lite"), "lite", s).unwrap();
+    let (_d4, w) = ws(&on);
+    assert!(w.declared("lite").unwrap().confirms_writes(), "{on}");
+}
+
+#[test]
 fn a_hand_written_transaction_mode_survives_a_form_save() {
     let text = BASE.replace(
         "color = \"red\"\n",
