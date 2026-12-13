@@ -5,8 +5,8 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use dbento_core::data_import::{
-    ColumnMapping, CsvOptions, ExtraKey, FileFormat, ImportRequest, JsonLayout, JsonOptions,
-    MissingKey, NullMarker, Preview, ReadError, TextEncoding,
+    ColumnMapping, CsvOptions, ExtraKey, FileFormat, ImportError, ImportRequest, JsonLayout,
+    JsonOptions, MissingKey, NullMarker, Preview, ReadError, TextEncoding,
 };
 use dbento_core::{EditTarget, EditValue, RelationRef, display_sql};
 
@@ -323,6 +323,23 @@ fn one_line(text: &str) -> String {
     }
     shown.push_str(&display_sql(rest));
     shown
+}
+
+/// A failed import as the dialog shows it: a missing or unexpected JSON key also names the
+/// checkbox that lets the import past it.
+pub fn error_text(e: &ImportError) -> String {
+    let hint = match e {
+        ImportError::Read {
+            error: ReadError::MissingKey { .. },
+            ..
+        } => "; tick \"Missing keys are NULL\" to read it as NULL",
+        ImportError::Read {
+            error: ReadError::UnexpectedKey { .. },
+            ..
+        } => "; tick \"Ignore keys not in the preview\" to skip it",
+        _ => "",
+    };
+    format!("{e}{hint}")
 }
 
 /// "1 row" or "N rows", without digit grouping.

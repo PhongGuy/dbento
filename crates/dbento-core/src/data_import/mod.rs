@@ -214,15 +214,13 @@ pub enum ReadError {
         limit: usize,
     },
     /// A record lacks the key of a mapped column.
-    #[error("the record has no key \"{key}\"; tick \"Missing keys are NULL\" to read it as NULL")]
+    #[error("the record has no key \"{key}\"")]
     MissingKey {
         /// The missing key.
         key: String,
     },
     /// A record has a key that is not among the previewed columns.
-    #[error(
-        "the key \"{key}\" is not among the previewed columns; tick \"Ignore keys not in the preview\" to skip it"
-    )]
+    #[error("the key \"{key}\" is not among the columns found in the file's first records")]
     UnexpectedKey {
         /// The unexpected key.
         key: String,

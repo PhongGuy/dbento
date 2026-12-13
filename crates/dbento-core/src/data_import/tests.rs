@@ -1326,11 +1326,11 @@ mod json_keys {
         );
         assert_eq!(
             ReadError::UnexpectedKey { key: "x".into() }.to_string(),
-            "the key \"x\" is not among the previewed columns; tick \"Ignore keys not in the preview\" to skip it"
+            "the key \"x\" is not among the columns found in the file's first records"
         );
         assert_eq!(
             ReadError::MissingKey { key: "n".into() }.to_string(),
-            "the record has no key \"n\"; tick \"Missing keys are NULL\" to read it as NULL"
+            "the record has no key \"n\""
         );
     }
 

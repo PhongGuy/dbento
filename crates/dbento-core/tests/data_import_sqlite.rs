@@ -5,7 +5,8 @@ use crate::support::{
 };
 use dbento_core::RelationRef;
 use dbento_core::data_import::{
-    ImportError, ImportProgress, JsonLayout, MapError, ReadError, TextEncoding,
+    ColumnMapping, FileFormat, ImportError, ImportProgress, ImportRequest, JsonLayout, MapError,
+    ReadError, TextEncoding,
 };
 
 const SETUP: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, n INTEGER DEFAULT 7,
@@ -294,6 +295,31 @@ async fn a_json_array_imports_by_key_and_commits() {
 }
 
 #[tokio::test]
+async fn a_json_request_without_columns_reads_the_files_keys() {
+    let fx = sqlite_fixture(SETUP, "");
+    let path = csv_file(
+        fx.dir.path(),
+        "in.jsonl",
+        "{\"name\": \"a\", \"id\": 1}\n{\"id\": 2, \"name\": \"b\", \"n\": 4}\n",
+    );
+    // No `with_columns`: the import discovers the keys in the same order a preview shows them.
+    let mapping = ColumnMapping::new(vec![(1, "id".into()), (0, "name".into()), (2, "n".into())]);
+    let req = ImportRequest::new(
+        path,
+        FileFormat::Json(json_options(JsonLayout::Lines, true, false)),
+        rel("t"),
+        mapping,
+    );
+    let applied = fx.import(req, &ImportProgress::new()).await.unwrap();
+    assert_eq!(applied.affected(), 2);
+    applied.commit().await.unwrap();
+    assert_eq!(
+        fx.text("SELECT group_concat(id || ':' || name || ':' || coalesce(n, '-'), ' ' ORDER BY id) FROM t"),
+        "1:a:- 2:b:4"
+    );
+}
+
+#[tokio::test]
 async fn a_json_lines_error_names_record_and_line_and_rolls_back() {
     let fx = sqlite_fixture(SETUP, "");
     let path = fx.dir.path().join("in.jsonl");
@@ -382,8 +408,8 @@ const ALL: [&str; 7] = ["id", "amount", "doc", "raw", "ok", "flag", "label"];
 const MISSING: &str = "{\"id\": 1, \"label\": \"a\"}\n{\"id\": 2}\n";
 const EXTRA: &str =
     "{\"id\": 3, \"label\": \"c\"}\r\n\r\n{\"id\": 4, \"label\": \"d\", \"zzz\": 1}\r\n";
-const MISSING_TEXT: &str = "record 2 (line 2): the record has no key \"label\"; tick \"Missing keys are NULL\" to read it as NULL";
-const EXTRA_TEXT: &str = "record 2 (line 3): the key \"zzz\" is not among the previewed columns; tick \"Ignore keys not in the preview\" to skip it";
+const MISSING_TEXT: &str = "record 2 (line 2): the record has no key \"label\"";
+const EXTRA_TEXT: &str = "record 2 (line 3): the key \"zzz\" is not among the columns found in the file's first records";
 
 #[tokio::test]
 async fn json_numbers_stay_exact_nest_into_json_and_bools_follow_the_column() {

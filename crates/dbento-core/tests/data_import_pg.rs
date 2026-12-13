@@ -262,8 +262,8 @@ const ALL: [&str; 7] = ["id", "amount", "doc", "raw", "ok", "flag", "label"];
 const MISSING: &str = "{\"id\": 1, \"label\": \"a\"}\n{\"id\": 2}\n";
 const EXTRA: &str =
     "{\"id\": 3, \"label\": \"c\"}\r\n\r\n{\"id\": 4, \"label\": \"d\", \"zzz\": 1}\r\n";
-const MISSING_TEXT: &str = "record 2 (line 2): the record has no key \"label\"; tick \"Missing keys are NULL\" to read it as NULL";
-const EXTRA_TEXT: &str = "record 2 (line 3): the key \"zzz\" is not among the previewed columns; tick \"Ignore keys not in the preview\" to skip it";
+const MISSING_TEXT: &str = "record 2 (line 2): the record has no key \"label\"";
+const EXTRA_TEXT: &str = "record 2 (line 3): the key \"zzz\" is not among the columns found in the file's first records";
 
 #[tokio::test]
 async fn json_numbers_stay_exact_nest_into_json_and_bools_follow_the_column() {
