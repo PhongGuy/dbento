@@ -545,11 +545,13 @@ const ATTEMPT_LABEL: &str = "dbento.attempt";
 static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(0);
 
 /// Whether `error` reads as a network blip rather than a real failure. Rootless podman picks a
-/// host port at create time but binds it only at start, so another socket can take it; a pull
-/// or a seed can lose its connection mid-stream. Anything else must fail on the first attempt.
+/// host port at create time but binds it only at start, so another socket can take it (Docker
+/// reports the same race as "port is already allocated"); a pull or a seed can lose its connection
+/// mid-stream. Anything else must fail on the first attempt.
 fn transient(error: &str) -> bool {
-    const BLIPS: [&str; 7] = [
+    const BLIPS: [&str; 8] = [
         "address already in use",
+        "port is already allocated",
         "bytes remaining on stream",
         "connection reset",
         "connection refused",
@@ -1201,6 +1203,7 @@ mod tests {
     fn network_blips_are_transient_and_real_failures_are_not() {
         for blip in [
             "bind: address already in use",
+            "Bind for 0.0.0.0:32867 failed: port is already allocated",
             "error: bytes remaining on stream",
             "Connection reset by peer (os error 104)",
             "Connection refused (os error 111)",
