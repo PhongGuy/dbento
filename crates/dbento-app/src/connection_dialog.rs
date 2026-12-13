@@ -2662,12 +2662,8 @@ impl Render for ConnectionForm {
                 this.untested(cx);
                 cx.notify();
             }));
-        let mut options = vec![Self::row("Safety", read_only, cx)];
-        if let Some(says) = form.read_only_help {
-            options.push(Self::help_line("conn-read-only-help".into(), says, cx));
-        }
-        // A tick that lands on the colour's own default stores nothing, so the key stays
-        // absent and a later colour change still decides; only a real override is written.
+        // Ticked by default on a red connection. A tick that lands on the colour's default
+        // stores nothing, so a later colour change still decides; only an override is written.
         let asks = self.asks_before_writes(cx);
         let confirm = Checkbox::new("conn-confirm-writes")
             .small()
@@ -2678,9 +2674,11 @@ impl Render for ConnectionForm {
                 this.confirm_writes = (*checked != default).then_some(*checked);
                 cx.notify();
             }));
-        options.push(Self::row("", confirm, cx));
-        let help = "On by default for red connections, including a red folder's.";
-        options.push(Self::help_line("conn-confirm-writes-help".into(), help, cx));
+        let safety = h_flex().gap_4().child(read_only).child(confirm);
+        let mut options = vec![Self::row("Safety", safety, cx)];
+        if let Some(says) = form.read_only_help {
+            options.push(Self::help_line("conn-read-only-help".into(), says, cx));
+        }
         if !asks && self.red_now(cx) {
             let says =
                 "Statements that may write run without asking on this production connection.";
