@@ -1962,7 +1962,7 @@ fn statement_sets(
 
 /// `tls = "verify"`: the built-in webpki roots plus the certificates in `ca`, the `tls_ca` bytes
 /// bound at release, and the client identity from `tls_cert` and `tls_key` when both are set.
-/// Errors are `Tls`.
+/// Errors are `Tls`, or `TlsFile` for a TLS file that cannot be used.
 fn ssl_opts(
     conn: &ConnectionConfig,
     ca: Option<&CaPem>,

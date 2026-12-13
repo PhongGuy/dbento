@@ -277,8 +277,8 @@ pub(crate) fn client_auth(
 pub(crate) const CA_UNREAD: &str = "the connection's tls_ca file was not read for this connect";
 
 /// The certificates in `ca`, the `tls_ca` bytes bound when the secret was released; `None` when
-/// `conn` sets no `tls_ca`. A set `tls_ca` without bytes, or bytes with no certificate, is a `Tls`
-/// error.
+/// `conn` sets no `tls_ca`. A set `tls_ca` without bytes is a `Tls` error; bytes that hold no
+/// certificate, or a malformed one, are a `TlsFile` error.
 pub(crate) fn ca_certificates(
     conn: &ConnectionConfig,
     ca: Option<&CaPem>,

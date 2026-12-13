@@ -192,3 +192,25 @@ fn a_status_body_names_its_error_and_code() {
         "`message` stands in for `error`"
     );
 }
+
+#[test]
+fn a_refused_tls_ca_file_names_the_urls_host() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("ca.pem"), "").unwrap();
+    std::fs::write(
+        dir.path().join("dbento.toml"),
+        "dbento = 1\n[connections.t]\nengine = \"libsql\"\nurl = \"https://db.example.com\"\n\
+         secret = \"none\"\ntls_ca = \"ca.pem\"\n",
+    )
+    .unwrap();
+    let ws = crate::Workspace::open(dir.path()).unwrap();
+    let conn = ws.declared("t").unwrap();
+    let ca = crate::ca::read_ca(conn).unwrap();
+    match Client::new(conn, None, ca.as_ref()) {
+        Err(crate::ConnectError::TlsFile { host, setting, .. }) => {
+            assert_eq!(host, "db.example.com");
+            assert_eq!(setting, crate::TlsSetting::Ca);
+        }
+        other => panic!("{:?}", other.err()),
+    }
+}
