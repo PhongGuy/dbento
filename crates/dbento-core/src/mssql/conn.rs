@@ -1689,9 +1689,10 @@ async fn drain_stopped(client: &mut MsClient, guard: Guard<'_>) -> Result<bool, 
 const STALE_TRANSACTION: u32 = 3971;
 
 /// Asks the server for the session's transaction state. A drain can discard the ENVCHANGE of a
-/// rollback Attention caused, leaving the client naming a dead transaction: the server answers
-/// that with 3971, so the descriptor is forgotten and the probe sent once more. No answer within
-/// `ATTENTION_BOUND`, or a second 3971, loses the client.
+/// rollback Attention caused, leaving the client naming a dead transaction: the server answers that
+/// with 3971, so the descriptor is forgotten and the probe sent once more. A probe unanswered
+/// within `ATTENTION_BOUND` (so up to twice that with the 3971 retry), or a second 3971, loses the
+/// client.
 async fn probe_transaction(client: &mut MsClient) -> Result<TxnState, Lost> {
     probe_reading(client).await.map(|(_, state)| state)
 }

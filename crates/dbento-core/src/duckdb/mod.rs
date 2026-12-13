@@ -245,7 +245,7 @@ impl Driver for DuckDriver {
         } else {
             Mode::ReadWrite
         };
-        // Read-only and AI sessions never open a transaction, so they are never probed.
+        // Read-only and AI sessions get no manual transactions, so they are never probed.
         let probing = mode == Mode::ReadWrite && !read_only && !ai_session && !bounds.no_txn_probe;
         let shared = Arc::new(Shared::new(read_only, mode == Mode::ReadWrite, probing));
         let owned = Arc::clone(&shared);

@@ -116,7 +116,8 @@ impl AiLogin {
     }
 }
 
-/// SurrealDB's bounds, shortened by tests that cannot wait them out; `None` keeps the real one.
+/// Bounds that tests cannot wait out (SurrealDB, libSQL), and DuckDB's switch for its transaction
+/// probe; `None` keeps the real bound.
 #[doc(hidden)]
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default)]
