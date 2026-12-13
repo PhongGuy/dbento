@@ -143,3 +143,52 @@ fn s3_never_asks() {
         None
     );
 }
+
+fn mysql(sql: &str) -> Option<WriteQuestion> {
+    write_question(
+        Engine::Mysql,
+        sql,
+        &crate::classify::mysql_classification(sql),
+    )
+}
+
+#[test]
+fn mysql_skips_hash_comments_to_name_the_write() {
+    assert_eq!(
+        mysql("# cleanup\nDELETE FROM t WHERE id = 1"),
+        Some(WriteQuestion::new("DELETE", false))
+    );
+    assert_eq!(
+        mysql("-- why\n# and why\nupdate t set x = 1 where id = 2"),
+        Some(WriteQuestion::new("UPDATE", false))
+    );
+}
+
+#[test]
+fn an_explained_write_names_the_write_it_runs() {
+    assert_eq!(
+        pg("EXPLAIN ANALYZE DELETE FROM t WHERE id = 1"),
+        Some(WriteQuestion::new("DELETE", false))
+    );
+    assert_eq!(
+        pg("explain (analyze, format json) /* c */ update t set x = 1 where id = 2"),
+        Some(WriteQuestion::new("UPDATE", false))
+    );
+    assert_eq!(
+        mysql("# go\nEXPLAIN ANALYZE FORMAT=TREE INSERT INTO t VALUES (1)"),
+        Some(WriteQuestion::new("INSERT", false))
+    );
+    // A WITH hides what its body does, and EXPLAIN alone names nothing it wraps.
+    assert_eq!(
+        write_question(
+            Engine::Postgres,
+            "EXPLAIN ANALYZE WITH g AS (DELETE FROM t RETURNING *) SELECT * FROM g",
+            &literal(Writes::Yes)
+        ),
+        Some(WriteQuestion::new("statement", false))
+    );
+    assert_eq!(
+        write_question(Engine::Mysql, "EXPLAIN t", &literal(Writes::Unknown)),
+        Some(WriteQuestion::new("EXPLAIN", true))
+    );
+}
