@@ -1,14 +1,12 @@
 use crate::support;
-use dbento_app::app::{MIN_WINDOW, start, window_options, window_options_for};
+use dbento_app::app::{MIN_WINDOW, window_options, window_options_for};
 use gpui_kit::TestAppContext;
 use gpui_kit::component::Theme;
 #[gpui_kit::test]
 fn start_opens_a_themed_window_with_the_shell(cx: &mut TestAppContext) {
     support::init(cx);
     let files = tempfile::tempdir().unwrap();
-    let (win, shell) = cx
-        .update(|cx| start(support::services(files.path()), None, cx))
-        .unwrap();
+    let (win, shell) = support::start(cx, support::services(files.path()), None).unwrap();
     assert!(support::present(cx, win, "shell"));
     assert_eq!(
         shell.read_with(cx, |s, _| s.requested().map(|p| p.to_path_buf())),

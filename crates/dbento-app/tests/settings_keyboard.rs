@@ -1,7 +1,6 @@
 //! The Keyboard section: the file path, Open, Reload, the problem list and the command list.
 use crate::support;
 use crate::support::{click_id, label_of, present};
-use dbento_app::app::start;
 use dbento_app::keymap::{self, FileOpener};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, TestAppContext};
@@ -29,9 +28,7 @@ fn opened(
             rec.borrow_mut().push(p.to_path_buf())
         })))
     });
-    let (win, _) = cx
-        .update(|cx| start(support::services(files.path()), None, cx))
-        .unwrap();
+    let (win, _) = support::start(cx, support::services(files.path()), None).unwrap();
     cx.run_until_parked();
     // The rail shows only with a workspace open, so the key opens the dialog here.
     cx.update_window(win, |_, w, cx| {

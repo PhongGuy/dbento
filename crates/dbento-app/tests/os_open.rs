@@ -2,7 +2,7 @@
 use std::path::PathBuf;
 
 use crate::support;
-use dbento_app::app::{AppPaths, SavedState, start};
+use dbento_app::app::{AppPaths, SavedState};
 use dbento_app::launch::Target;
 use dbento_app::os_open::{self, OpenQueue, file_url_path, launch_target};
 use dbento_app::persist::save_json;
@@ -106,9 +106,7 @@ fn a_file_queued_before_start_opens_instead_of_the_last_workspace(cx: &mut TestA
     let q = OpenQueue::new();
     q.push(p.clone());
     let target = launch_target(None, q.take_latest());
-    let (_, shell) = cx
-        .update(|cx| start(support::services(files.path()), target, cx))
-        .unwrap();
+    let (_, shell) = support::start(cx, support::services(files.path()), target).unwrap();
     assert_eq!(
         shell.read_with(cx, |s, _| s.file().map(|f| f.path.clone())),
         Some(p)

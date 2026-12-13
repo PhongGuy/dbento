@@ -1,6 +1,5 @@
 use crate::support;
 use crate::support::{opened, present};
-use dbento_app::app::start;
 use dbento_app::explorer::connection_id;
 use gpui_kit::TestAppContext;
 use gpui_kit::component::ThemeMode;
@@ -60,9 +59,7 @@ fn every_m3a_id_renders_in_both_modes(cx: &mut TestAppContext) {
 fn the_welcome_view_renders_in_both_modes(cx: &mut TestAppContext) {
     support::init(cx);
     let files = tempfile::tempdir().unwrap();
-    let (win, _) = cx
-        .update(|cx| start(support::services(files.path()), None, cx))
-        .unwrap();
+    let (win, _) = support::start(cx, support::services(files.path()), None).unwrap();
     for mode in [ThemeMode::Dark, ThemeMode::Light] {
         cx.update(|cx| dbento_app::theme::set_mode(mode, None, cx));
         assert!(present(cx, win, "welcome-open"), "{mode:?}");

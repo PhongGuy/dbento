@@ -1,5 +1,5 @@
 use crate::support;
-use dbento_app::app::{AppPaths, SavedState, initial_workspace, start};
+use dbento_app::app::{AppPaths, SavedState, initial_workspace};
 use dbento_app::launch::Target;
 use dbento_app::persist::{load_json, save_json};
 use gpui_kit::TestAppContext;
@@ -9,15 +9,12 @@ use std::path::PathBuf;
 fn an_argument_opens_that_workspace_and_is_remembered(cx: &mut TestAppContext) {
     support::init(cx);
     let (fx, files) = (support::fixture("", ""), tempfile::tempdir().unwrap());
-    let (win, _) = cx
-        .update(|cx| {
-            start(
-                support::services(files.path()),
-                Some(Target::Workspace(fx.dir.path().into())),
-                cx,
-            )
-        })
-        .unwrap();
+    let (win, _) = support::start(
+        cx,
+        support::services(files.path()),
+        Some(Target::Workspace(fx.dir.path().into())),
+    )
+    .unwrap();
     assert!(support::present(cx, win, "connection-list"));
     assert!(!support::present(cx, win, "welcome-open"));
     let saved: SavedState = load_json(&AppPaths::in_dir(files.path()).state).value;
@@ -32,18 +29,14 @@ fn without_an_argument_the_last_workspace_opens(cx: &mut TestAppContext) {
         ..SavedState::default()
     };
     save_json(&AppPaths::in_dir(files.path()).state, &state).unwrap();
-    let (win, _) = cx
-        .update(|cx| start(support::services(files.path()), None, cx))
-        .unwrap();
+    let (win, _) = support::start(cx, support::services(files.path()), None).unwrap();
     assert!(support::present(cx, win, "connection-list"));
 }
 #[gpui_kit::test]
 fn with_nothing_to_open_the_welcome_view_shows(cx: &mut TestAppContext) {
     support::init(cx);
     let files = tempfile::tempdir().unwrap();
-    let (win, _) = cx
-        .update(|cx| start(support::services(files.path()), None, cx))
-        .unwrap();
+    let (win, _) = support::start(cx, support::services(files.path()), None).unwrap();
     assert!(support::present(cx, win, "welcome-open"));
     assert!(!support::present(cx, win, "welcome-error"));
 }
@@ -51,15 +44,12 @@ fn with_nothing_to_open_the_welcome_view_shows(cx: &mut TestAppContext) {
 fn a_folder_without_dbento_toml_shows_the_error(cx: &mut TestAppContext) {
     support::init(cx);
     let (empty, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let (win, shell) = cx
-        .update(|cx| {
-            start(
-                support::services(files.path()),
-                Some(Target::Workspace(empty.path().into())),
-                cx,
-            )
-        })
-        .unwrap();
+    let (win, shell) = support::start(
+        cx,
+        support::services(files.path()),
+        Some(Target::Workspace(empty.path().into())),
+    )
+    .unwrap();
     let error = support::label_of(cx, win, "welcome-error").expect("an error is shown");
     assert_eq!(
         error,
@@ -92,9 +82,7 @@ fn a_saved_workspace_that_fails_to_open_is_forgotten(cx: &mut TestAppContext) {
         ..SavedState::default()
     };
     save_json(&paths.state, &state).unwrap();
-    let (win, _) = cx
-        .update(|cx| start(support::services(files.path()), None, cx))
-        .unwrap();
+    let (win, _) = support::start(cx, support::services(files.path()), None).unwrap();
     assert!(support::present(cx, win, "welcome-error"));
     let saved: SavedState = load_json(&paths.state).value;
     assert_eq!(saved.last_workspace, None);
@@ -113,15 +101,12 @@ fn a_bad_argument_keeps_the_saved_workspace(cx: &mut TestAppContext) {
         ..SavedState::default()
     };
     save_json(&paths.state, &state).unwrap();
-    let (win, _) = cx
-        .update(|cx| {
-            start(
-                support::services(files.path()),
-                Some(Target::Workspace(empty.path().into())),
-                cx,
-            )
-        })
-        .unwrap();
+    let (win, _) = support::start(
+        cx,
+        support::services(files.path()),
+        Some(Target::Workspace(empty.path().into())),
+    )
+    .unwrap();
     assert!(support::present(cx, win, "welcome-error"));
     let saved: SavedState = load_json(&paths.state).value;
     assert_eq!(saved, state);
@@ -143,9 +128,7 @@ fn an_unreachable_recent_workspace_stays_and_is_marked_missing(cx: &mut TestAppC
         ..SavedState::default()
     };
     save_json(&paths.state, &state).unwrap();
-    let (win, _) = cx
-        .update(|cx| start(support::services(files.path()), None, cx))
-        .unwrap();
+    let (win, _) = support::start(cx, support::services(files.path()), None).unwrap();
     cx.run_until_parked();
     assert!(support::present(cx, win, "welcome-error"));
     let saved: SavedState = load_json(&paths.state).value;

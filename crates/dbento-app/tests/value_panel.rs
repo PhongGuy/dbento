@@ -4,7 +4,7 @@ use crate::support::{
     Opened, click_id, fixture, label_of, launched, opened, palette_pick, palette_rows, png,
     present, ready, value_of, wait_idle, wait_prompt, wait_real,
 };
-use dbento_app::app::{AppPaths, SavedState, start};
+use dbento_app::app::{AppPaths, SavedState};
 use dbento_app::launch::Target;
 use dbento_app::object_view::hex_line;
 use dbento_app::palette::Mode;
@@ -85,15 +85,12 @@ fn start_with(
     support::init(cx);
     let (fx, files) = (support::fixture("", ""), tempfile::tempdir().unwrap());
     save_json(&AppPaths::in_dir(files.path()).state, state).unwrap();
-    let (win, _) = cx
-        .update(|cx| {
-            start(
-                support::services(files.path()),
-                Some(Target::Workspace(fx.dir.path().into())),
-                cx,
-            )
-        })
-        .unwrap();
+    let (win, _) = support::start(
+        cx,
+        support::services(files.path()),
+        Some(Target::Workspace(fx.dir.path().into())),
+    )
+    .unwrap();
     (win, fx, files)
 }
 

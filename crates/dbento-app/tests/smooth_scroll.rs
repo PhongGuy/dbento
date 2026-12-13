@@ -63,18 +63,15 @@ fn grid(cx: &mut TestAppContext) -> Grid {
     let fx = support::fixture("", "");
     let model = cx.new(|_| TabModel::new(support::spec(&fx, "lite")));
     let m = model.clone();
-    let (win, probe) = cx
-        .update(|cx| {
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                let pane = cx.new(|cx| ResultsPane::new(m, window, cx));
-                cx.new(|_| Probe {
-                    pane,
-                    reached_cover: Rc::default(),
-                    covered: false,
-                })
-            })
+    let (win, probe) = support::open_window(cx, Default::default(), |window, cx| {
+        let pane = cx.new(|cx| ResultsPane::new(m, window, cx));
+        cx.new(|_| Probe {
+            pane,
+            reached_cover: Rc::default(),
+            covered: false,
         })
-        .unwrap();
+    })
+    .unwrap();
     model.update(cx, |m, cx| {
         m.set_max_rows(Some(1_000));
         m.run(MANY.into(), cx);

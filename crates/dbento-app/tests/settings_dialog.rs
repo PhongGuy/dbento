@@ -38,11 +38,8 @@ fn dialog_over(cx: &mut TestAppContext, with_path: bool, seed_file: Option<&str>
         ))),
         ..Default::default()
     };
-    let (win, view) = cx
-        .update(|cx| {
-            gpui_kit::open_window(options, cx, |w, cx| cx.new(|cx| SettingsView::new(w, cx)))
-        })
-        .unwrap();
+    let (win, view) =
+        support::open_window(cx, options, |w, cx| cx.new(|cx| SettingsView::new(w, cx))).unwrap();
     cx.run_until_parked();
     D {
         files,
