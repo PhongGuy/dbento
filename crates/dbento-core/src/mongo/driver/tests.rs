@@ -444,3 +444,66 @@ async fn a_proxied_srv_lookup_that_fails_says_it_was_not_resolved_at_the_proxy()
         "{message}"
     );
 }
+
+#[test]
+fn the_drivers_tls_file_refusals_name_the_setting_and_keep_the_path_apart() {
+    let ca = Path::new("/ws/certs/ca.pem");
+    let key = Path::new("/ws/certs/client.pem");
+    let tls = |message: &str| ConnectError::Tls {
+        host: "h".into(),
+        message: message.into(),
+    };
+    let cases = [
+        (
+            "Unable to parse PEM-encoded root certificate from /ws/certs/ca.pem: no such file",
+            crate::TlsSetting::MongoCaFile,
+            ca,
+            "no such file",
+        ),
+        (
+            "Unable to parse PEM-encoded client certificate from /ws/certs/client.pem: bad",
+            crate::TlsSetting::MongoCertKeyFile,
+            key,
+            "bad",
+        ),
+        (
+            "Unable to parse PEM-encoded item from /ws/certs/client.pem: no items found",
+            crate::TlsSetting::MongoCertKeyFile,
+            key,
+            "no items found",
+        ),
+        // A text that does not quote the known path gets a fixed reason, never the raw text.
+        (
+            "Unable to parse PEM-encoded root certificate from /elsewhere/ca.pem: oops",
+            crate::TlsSetting::MongoCaFile,
+            ca,
+            "cannot be parsed",
+        ),
+    ];
+    for (message, want, file, why) in cases {
+        match name_tls_file(tls(message), Some(ca), Some(key)) {
+            ConnectError::TlsFile {
+                host,
+                setting,
+                path,
+                reason,
+            } => {
+                assert_eq!(host, "h");
+                assert_eq!(setting, want, "{message}");
+                assert_eq!(path, file, "{message}");
+                assert_eq!(reason, why, "{message}");
+            }
+            other => panic!("{message}: {other:?}"),
+        }
+    }
+    // Any other TLS text, such as a handshake failure, passes through untouched.
+    let kept = name_tls_file(
+        tls("invalid peer certificate: UnknownIssuer"),
+        Some(ca),
+        None,
+    );
+    assert!(
+        matches!(&kept, ConnectError::Tls { message, .. } if message.contains("UnknownIssuer")),
+        "{kept:?}"
+    );
+}

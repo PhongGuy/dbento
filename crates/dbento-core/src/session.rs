@@ -336,6 +336,34 @@ pub struct ServerInfo {
     pub version: (u16, u16, u16),
 }
 
+/// The connection setting that names a TLS file, as [`ConnectError::TlsFile`] reports it.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsSetting {
+    /// `tls_ca`: the CA certificates to trust.
+    Ca,
+    /// `tls_cert`: the client certificate chain.
+    Cert,
+    /// `tls_key`: the client private key.
+    Key,
+    /// MongoDB's `tlsCAFile` in `uri`.
+    MongoCaFile,
+    /// MongoDB's `tlsCertificateKeyFile` in `uri`.
+    MongoCertKeyFile,
+}
+
+impl std::fmt::Display for TlsSetting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            TlsSetting::Ca => "tls_ca",
+            TlsSetting::Cert => "tls_cert",
+            TlsSetting::Key => "tls_key",
+            TlsSetting::MongoCaFile => "tlsCAFile in uri",
+            TlsSetting::MongoCertKeyFile => "tlsCertificateKeyFile in uri",
+        })
+    }
+}
+
 /// Why [`connect`] failed.
 #[non_exhaustive]
 #[derive(Debug, Clone, thiserror::Error)]
@@ -368,6 +396,19 @@ pub enum ConnectError {
         host: String,
         /// What failed.
         message: String,
+    },
+    /// A TLS file the connection names could not be used. The path is kept apart from the
+    /// reason so a caller that must not reveal local paths can word it without one.
+    #[error("TLS with {host} failed: {setting} file {}: {reason}", path.display())]
+    TlsFile {
+        /// The host as configured.
+        host: String,
+        /// The setting that names the file.
+        setting: TlsSetting,
+        /// The file as resolved for this connect.
+        path: PathBuf,
+        /// What is wrong with it; never contains the path.
+        reason: String,
     },
     /// The effective statement timeout is zero or longer than Postgres accepts.
     #[error(
