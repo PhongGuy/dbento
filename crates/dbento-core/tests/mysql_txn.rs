@@ -2,7 +2,7 @@
 //! `Session::begin`, `commit` and `rollback`.
 use crate::support::{Cell, Later, my_fixtures, my_thread_id, pending_states, run, states};
 use TxnState::{Idle, Open};
-use dbento_core::{Limits, OnTruncate, Session, SessionOptions, TxnError, TxnState};
+use dbento_core::{AiLogin, Limits, OnTruncate, Session, SessionOptions, TxnError, TxnState};
 use dbento_testkit::{MyFlavor, NUMS_SQL};
 use mysql_async::consts::StatusFlags;
 use mysql_async::prelude::Queryable;
@@ -101,6 +101,29 @@ async fn read_only_sessions_report_idle() {
             [(true, Idle), (true, Idle)],
             "{label}"
         );
+    }
+}
+
+/// An AI session may be writable, yet it gets no manual transactions: its state stays `Idle`
+/// through a typed transaction and an error inside it, and it never sends a probe.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writable_ai_session_reports_idle_and_never_probes() {
+    for (label, fx) in my_fixtures("").await {
+        fx.db.admin().await.query_drop(SETUP).await.unwrap();
+        let mut opts = SessionOptions::default();
+        opts.ai = Some(AiLogin::new(None));
+        let mut s = fx.session(opts).await;
+        let before = do_count(&mut s).await;
+        assert_eq!(
+            states(
+                &mut s,
+                "START TRANSACTION; INSERT INTO t VALUES (1, 0); INSERT INTO t VALUES (1, 0)"
+            )
+            .await,
+            [(true, Idle), (true, Idle), (false, Idle)],
+            "{label}"
+        );
+        assert_eq!(do_count(&mut s).await, before, "{label}: no probe");
     }
 }
 

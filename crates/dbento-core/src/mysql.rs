@@ -503,7 +503,8 @@ struct Slot {
     held: Option<Held>,
     /// The transaction state, published whenever the connection comes to rest.
     txn: TxnCell,
-    /// The session is read-only, so its state is always `Idle` and never read from flags.
+    /// The session is read-only or the AI's, so its state is always `Idle` and never read from
+    /// flags.
     read_only: bool,
     /// The status flags of the last OK packet seen at rest; `None` until one is seen.
     last_flags: Option<StatusFlags>,
@@ -1136,7 +1137,7 @@ impl Driver for MysqlDriver {
             thread: c.id(),
             target: conn.display_target(),
         });
-        let shared = Arc::new(Mutex::new(Slot::new(c, params.read_only)));
+        let shared = Arc::new(Mutex::new(Slot::new(c, params.read_only || params.ai_session)));
         Ok(MysqlDriver {
             shared,
             server,
