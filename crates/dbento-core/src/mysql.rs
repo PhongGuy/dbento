@@ -751,9 +751,13 @@ impl MysqlDriver {
             TxnState::Idle => return Err(TxnError::NotOpen),
             TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
         }
+        // A lost session, or a cancel that had to sever the connection mid-COMMIT (the state
+        // then reads Unknown), leaves the server's answer unread.
         match self.txn_command("COMMIT").await {
             Ok(()) => Ok(()),
-            Err(lost) if lost.closes_session() => Err(TxnError::CommitUnknown(lost)),
+            Err(lost) if lost.closes_session() || self.transaction_state() == TxnState::Unknown => {
+                Err(TxnError::CommitUnknown(lost))
+            }
             Err(other) => Err(TxnError::Session(other)),
         }
     }
@@ -770,9 +774,10 @@ impl MysqlDriver {
     }
 
     /// Runs a transaction command on the settled connection, which publishes like any
-    /// statement. No watchdog: a COMMIT its KILL QUERY cut short may still have committed.
+    /// statement. No watchdog, since a COMMIT its KILL QUERY cut short may still have
+    /// committed; and an OK answer wins over a cancel that lost the race to it.
     async fn txn_command(&mut self, sql: &str) -> Result<(), ExecuteError> {
-        self.ask_on_settled(sql.to_owned(), Vec::new(), false)
+        self.ask_on_settled(sql.to_owned(), Vec::new(), true)
             .await
             .map(drop)
     }
@@ -909,15 +914,16 @@ impl MysqlDriver {
         sql: String,
         params: Vec<Value>,
     ) -> Result<Answer, ExecuteError> {
-        self.ask_on_settled(sql, params, true).await
+        self.ask_on_settled(sql, params, false).await
     }
 
-    /// As `ask_settled`, arming the statement-timeout watchdog only when `watchdog` is set.
+    /// As `ask_settled`. A transaction `command` runs without the statement-timeout watchdog,
+    /// and its OK answer is kept even when a stop raced it.
     async fn ask_on_settled(
         &mut self,
         sql: String,
         params: Vec<Value>,
-        watchdog: bool,
+        command: bool,
     ) -> Result<Answer, ExecuteError> {
         let cancel = &self.cancel;
         let Some(g) = cancel.begin().await else {
@@ -925,7 +931,7 @@ impl MysqlDriver {
         };
         // The watchdog bounds it on both flavors: neither MySQL's max_execution_time nor
         // MariaDB's max_statement_time ends a metadata-lock wait.
-        if let Some(after) = self.timeout.filter(|_| watchdog) {
+        if let Some(after) = self.timeout.filter(|_| !command) {
             cancel.arm(g, after);
         }
         let mut held = take_idle(&self.shared)
@@ -954,8 +960,14 @@ impl MysqlDriver {
         };
         match answer {
             Ok(answer) => {
-                // A stop that raced a query which then finished is still its error.
-                let finished = cancel.finish(g);
+                // A stop that raced a query which then finished is still its error, except for a
+                // transaction command, whose OK says the server already acted on it.
+                let finished = if command {
+                    cancel.end();
+                    Ok(())
+                } else {
+                    cancel.finish(g)
+                };
                 if let Some(held) = publish_at_rest(&self.shared, &self.door, held).await {
                     lock(&self.shared).held = Some(Held::Idle(held));
                 }
@@ -1709,6 +1721,7 @@ async fn settle_lent(
         // connection severs it, and the session is closed at once.
         let Ok(step) = step else {
             lent.held = None;
+            lock(shared).txn.close();
             let reported = std::mem::take(&mut lock(shared).stop_reported);
             return Err(match cancel.running_stop() {
                 Some(stop) if !reported => stop.error(),

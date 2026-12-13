@@ -1,9 +1,9 @@
 //! MySQL and MariaDB manual transactions: the state the driver publishes, then
 //! `Session::begin`, `commit` and `rollback`.
-use crate::support::{Cell, my_fixtures, my_thread_id, pending_states, run, states};
+use crate::support::{Cell, Later, my_fixtures, my_thread_id, pending_states, run, states};
 use TxnState::{Idle, Open};
 use dbento_core::{Limits, OnTruncate, Session, SessionOptions, TxnError, TxnState};
-use dbento_testkit::MyFlavor;
+use dbento_testkit::{MyFlavor, NUMS_SQL};
 use mysql_async::consts::StatusFlags;
 use mysql_async::prelude::Queryable;
 use std::time::{Duration, Instant};
@@ -376,5 +376,77 @@ async fn a_connection_killed_before_commit_is_commit_unknown() {
         );
         assert_eq!(s.transaction_state(), TxnState::Unknown, "{label}");
         assert_eq!(count(&fx).await.as_deref(), Some("0"), "{label}");
+    }
+}
+
+/// A cancel whose KILL cannot reach the server severs a COMMIT the server may still finish,
+/// so its outcome is unknown rather than a plain cancel.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_that_severs_a_blocked_commit_is_commit_unknown() {
+    for (label, fx) in my_fixtures("").await {
+        fx.db.admin().await.query_drop(SETUP).await.unwrap();
+        let fx = fx.proxied(Later::Refuse).await;
+        let mut s = fx.session(SessionOptions::default()).await;
+        s.begin().await.unwrap();
+        exec(&mut s, "INSERT INTO t VALUES (1, 0)").await;
+        // A global read lock holds the COMMIT at the commit lock until it is released.
+        let mut held = fx.db.admin().await;
+        held.query_drop("FLUSH TABLES WITH READ LOCK")
+            .await
+            .unwrap();
+        let cancel = s.cancel_handle();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            cancel.cancel();
+        });
+        let committed = tokio::time::timeout(Duration::from_secs(20), s.commit())
+            .await
+            .expect("the cancel never ended the COMMIT");
+        t.join().unwrap();
+        held.query_drop("UNLOCK TABLES").await.unwrap();
+        assert!(
+            matches!(committed, Err(TxnError::CommitUnknown(_))),
+            "{label}: {committed:?}"
+        );
+        assert_eq!(s.transaction_state(), TxnState::Unknown, "{label}");
+    }
+}
+
+/// A settle that severs the connection, because a cancel's KILL cannot reach the server,
+/// leaves no stale open state behind, so no COMMIT is claimed as sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settle_that_severs_the_connection_reads_unknown() {
+    for (label, fx) in my_fixtures("").await {
+        let mut admin = fx.db.admin().await;
+        admin.query_drop(SETUP).await.unwrap();
+        admin.query_drop(NUMS_SQL).await.unwrap();
+        let fx = fx.proxied(Later::Refuse).await;
+        let mut s = fx.session(SessionOptions::default()).await;
+        s.begin().await.unwrap();
+        exec(&mut s, "INSERT INTO t VALUES (1, 0)").await;
+        {
+            let mut script = s.script("SELECT a.n FROM nums a, nums b, nums c");
+            let pending = script.next().await.unwrap().unwrap();
+            let mut limits = Limits::default();
+            limits.max_rows = Some(1);
+            limits.on_truncate = OnTruncate::Park;
+            let mut stream = pending.execute(limits).await.unwrap();
+            assert!(stream.next_batch().await.unwrap().is_some(), "{label}");
+        }
+        // The commit's settle drains the parked rest; the cancel lands during that drain.
+        let cancel = s.cancel_handle();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            cancel.cancel();
+        });
+        let committed = tokio::time::timeout(Duration::from_secs(20), s.commit())
+            .await
+            .expect("the settle never ended");
+        t.join().unwrap();
+        assert!(
+            matches!(committed, Err(TxnError::Session(_))),
+            "{label}: {committed:?}"
+        );
+        assert_eq!(s.transaction_state(), TxnState::Unknown, "{label}");
     }
 }
