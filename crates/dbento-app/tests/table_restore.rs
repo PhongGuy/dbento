@@ -246,6 +246,54 @@ fn enter_on_a_deferred_filter_loads_the_browse_with_it(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+fn enter_on_a_refused_deferred_filter_shows_the_error_and_runs_nothing(cx: &mut TestAppContext) {
+    let o = filtered_and_sorted(cx);
+    let (win, shell) = restart(cx, &o);
+    let input = shell.read_with(cx, |s, cx| {
+        let pane = s.tab().unwrap().read(cx).results_pane().read(cx);
+        pane.filter_input().clone()
+    });
+    for (typed, error) in [
+        (
+            "Title = 'abc",
+            "the filter leaves a comment or quoted text open",
+        ),
+        (
+            "AlbumId = 1; DELETE FROM Album",
+            "the filter must stay inside one statement",
+        ),
+    ] {
+        cx.update_window(win, |_, w, cx| {
+            input.update(cx, |s, cx| s.set_value("", w, cx));
+            input.update(cx, |s, cx| s.focus(w, cx));
+            w.input(typed, cx);
+            w.press("enter", cx);
+        })
+        .unwrap();
+        // Either outcome settles: the refusal at once, or the wrong fallback run.
+        let model = shell.read_with(cx, |s, cx| s.tab().unwrap().read(cx).model().clone());
+        wait_real(cx, "the refusal or a run", |cx| {
+            model.read_with(cx, |m, _| m.filter_error().is_some() || m.run_id() > 0)
+        });
+        model.read_with(cx, |m, _| {
+            assert_eq!(m.filter_error(), Some(error), "{typed}");
+            assert_eq!(m.run_id(), 0, "{typed}: nothing runs");
+            assert_eq!(
+                m.deferred_target(),
+                Some(&album()),
+                "{typed}: still deferred"
+            );
+        });
+        assert!(present(cx, win, "browse-filter-error"), "{typed}");
+        assert_eq!(
+            filter_text(cx, &shell),
+            typed,
+            "{typed}: the typed text stays"
+        );
+    }
+}
+
+#[gpui_kit::test]
 fn a_session_without_saved_browse_text_restores_the_plain_select(cx: &mut TestAppContext) {
     let o = launched(cx, T, "");
     write_session(
