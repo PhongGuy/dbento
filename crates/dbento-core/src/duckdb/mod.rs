@@ -28,7 +28,7 @@ use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
     Limits, OnTruncate, Prepared, StreamItem,
 };
-use crate::txn::{TxnCell, TxnState};
+use crate::txn::{TxnCell, TxnError, TxnState};
 use crate::value::ColumnInfo;
 
 /// Opens `path` read-write through the registry and lets go at once: whether a writable
@@ -110,11 +110,18 @@ impl DuckDriver {
             return Err(ExecuteError::SessionClosed.into());
         }
         let generation = self.cancel.next_generation();
-        let (cancel, timeout, read_only) = (
-            Arc::clone(&self.cancel),
-            self.timeout,
-            self.shared.read_only,
-        );
+        Ok(self.on_worker(generation, self.timeout, read).await?)
+    }
+
+    /// Sends `read` to the worker as a job of `generation`, bounded by `timeout`; the worker
+    /// publishes the transaction state before the answer comes back.
+    async fn on_worker<T: Send + 'static>(
+        &mut self,
+        generation: u64,
+        timeout: Option<Duration>,
+        read: impl FnOnce(&Connection) -> ::duckdb::Result<T> + Send + 'static,
+    ) -> Result<T, ExecuteError> {
+        let (cancel, read_only) = (Arc::clone(&self.cancel), self.shared.read_only);
         let (reply, answer) = oneshot::channel();
         let job: Job = Box::new(move |conn: Option<&Connection>| {
             let result = match conn {
@@ -125,9 +132,58 @@ impl DuckDriver {
             answer
         });
         if self.requests.send(Request::Introspect(job)).is_err() {
-            return Err(ExecuteError::SessionClosed.into());
+            return Err(ExecuteError::SessionClosed);
         }
-        Ok(answer.await.unwrap_or(Err(ExecuteError::SessionClosed))?)
+        answer.await.unwrap_or(Err(ExecuteError::SessionClosed))
+    }
+
+    /// Runs `sql` on the worker behind every earlier script as a statement of a fresh
+    /// generation, with no timeout; the worker publishes before the answer comes back.
+    async fn command(&mut self, sql: &'static str) -> Result<(), ExecuteError> {
+        let generation = self.cancel.next_generation();
+        self.on_worker(generation, None, move |c| c.execute_batch(sql))
+            .await
+    }
+
+    /// The session's transaction state as the worker last published it; no I/O.
+    pub(crate) fn transaction_state(&self) -> TxnState {
+        self.shared.txn.get()
+    }
+
+    /// Opens a transaction with `BEGIN TRANSACTION`, once the worker has settled and none is
+    /// open.
+    pub(crate) async fn begin(&mut self) -> Result<(), TxnError> {
+        self.settle_worker().await?;
+        match self.transaction_state() {
+            TxnState::Idle => {}
+            TxnState::Open | TxnState::Failed => return Err(TxnError::AlreadyOpen),
+            TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
+        }
+        Ok(self.command("BEGIN TRANSACTION").await?)
+    }
+
+    /// Commits the open transaction. A failed one is refused unsent: DuckDB would turn the
+    /// COMMIT into a rollback.
+    pub(crate) async fn commit(&mut self) -> Result<(), TxnError> {
+        self.settle_worker().await?;
+        match self.transaction_state() {
+            TxnState::Open => {}
+            TxnState::Failed => return Err(TxnError::Failed),
+            TxnState::Idle => return Err(TxnError::NotOpen),
+            TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
+        }
+        Ok(self.command("COMMIT").await?)
+    }
+
+    /// Rolls the open transaction back, failed or not.
+    pub(crate) async fn rollback(&mut self) -> Result<(), TxnError> {
+        self.settle_worker().await?;
+        match self.transaction_state() {
+            TxnState::Open | TxnState::Failed => {}
+            TxnState::Idle => return Err(TxnError::NotOpen),
+            TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
+        }
+        Ok(self.command("ROLLBACK").await?)
     }
 
     /// `current_database()` once a USE moved the session off the one it opened on.

@@ -1327,6 +1327,8 @@ enum TxnDriver<'d> {
     Postgres(&'d mut PgDriver),
     Sqlite(&'d mut SqliteDriver),
     Mysql(&'d mut MysqlDriver),
+    #[cfg(feature = "duckdb")]
+    Duckdb(&'d mut DuckDriver),
 }
 
 /// The verdict for an engine without a hidden-column check: it fails closed.
@@ -2421,6 +2423,8 @@ impl Session {
             Some(TxnDriver::Postgres(d)) => d.transaction_state(),
             Some(TxnDriver::Sqlite(d)) => d.transaction_state(),
             Some(TxnDriver::Mysql(d)) => d.transaction_state(),
+            #[cfg(feature = "duckdb")]
+            Some(TxnDriver::Duckdb(d)) => d.transaction_state(),
             None => TxnState::Unknown,
         }
     }
@@ -2437,6 +2441,8 @@ impl Session {
             TxnDriver::Postgres(d) => d.begin().await,
             TxnDriver::Sqlite(d) => d.begin().await,
             TxnDriver::Mysql(d) => d.begin().await,
+            #[cfg(feature = "duckdb")]
+            TxnDriver::Duckdb(d) => d.begin().await,
         }
     }
 
@@ -2446,6 +2452,8 @@ impl Session {
             TxnDriver::Postgres(d) => d.commit().await,
             TxnDriver::Sqlite(d) => d.commit().await,
             TxnDriver::Mysql(d) => d.commit().await,
+            #[cfg(feature = "duckdb")]
+            TxnDriver::Duckdb(d) => d.commit().await,
         }
     }
 
@@ -2455,6 +2463,8 @@ impl Session {
             TxnDriver::Postgres(d) => d.rollback().await,
             TxnDriver::Sqlite(d) => d.rollback().await,
             TxnDriver::Mysql(d) => d.rollback().await,
+            #[cfg(feature = "duckdb")]
+            TxnDriver::Duckdb(d) => d.rollback().await,
         }
     }
 
@@ -2466,7 +2476,7 @@ impl Session {
             SessionInner::Mysql(d) => Some(TxnDriver::Mysql(d)),
             SessionInner::Mssql(_) => None,
             #[cfg(feature = "duckdb")]
-            SessionInner::Duckdb(_) => None,
+            SessionInner::Duckdb(d) => Some(TxnDriver::Duckdb(d)),
             #[cfg(feature = "surrealdb")]
             SessionInner::Surreal(_) => None,
             #[cfg(feature = "mongodb")]

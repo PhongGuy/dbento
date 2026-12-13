@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::support::{collect, duckdb_fixture, run, states, text};
 use TxnState::{Failed, Idle, Open};
-use dbento_core::{Limits, Session, SessionOptions, TxnState};
+use dbento_core::{Limits, Session, SessionOptions, TxnError, TxnState};
 
 const SETUP: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY)";
 const COUNT: &str = "SELECT count(*) FROM t";
@@ -151,4 +151,85 @@ async fn a_read_only_session_reports_idle() {
     let mut s = fx.session(SessionOptions::default()).await;
     assert_eq!(states(&mut s, "SELECT 1").await, vec![(true, Idle)]);
     assert_eq!(next_state(&mut s).await, Idle);
+}
+
+#[tokio::test]
+async fn commit_shows_the_rows_to_another_session_and_rollback_leaves_none() {
+    let fx = duckdb_fixture(SETUP, "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    assert_eq!(s.transaction_state(), Idle);
+    s.begin().await.unwrap();
+    assert_eq!(s.transaction_state(), Open);
+    exec(&mut s, "INSERT INTO t VALUES (1)").await;
+    assert_eq!(fx.scalar(COUNT).await, text("0"));
+    s.commit().await.unwrap();
+    assert_eq!(s.transaction_state(), Idle);
+    assert_eq!(fx.scalar(COUNT).await, text("1"));
+    s.begin().await.unwrap();
+    exec(&mut s, "INSERT INTO t VALUES (2)").await;
+    s.rollback().await.unwrap();
+    assert_eq!(s.transaction_state(), Idle);
+    assert_eq!(fx.scalar(COUNT).await, text("1"));
+}
+
+#[tokio::test]
+async fn a_dropped_session_leaves_nothing() {
+    let fx = duckdb_fixture(SETUP, "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    s.begin().await.unwrap();
+    exec(&mut s, "INSERT INTO t VALUES (1)").await;
+    drop(s);
+    assert_eq!(fx.scalar(COUNT).await, text("0"));
+}
+
+#[tokio::test]
+async fn commands_are_gated_on_the_state() {
+    let fx = duckdb_fixture(SETUP, "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    assert!(matches!(s.commit().await, Err(TxnError::NotOpen)));
+    assert!(matches!(s.rollback().await, Err(TxnError::NotOpen)));
+    exec(&mut s, "BEGIN TRANSACTION").await;
+    assert!(matches!(s.begin().await, Err(TxnError::AlreadyOpen)));
+    s.rollback().await.unwrap();
+    assert_eq!(s.transaction_state(), Idle);
+}
+
+#[tokio::test]
+async fn a_failed_transaction_refuses_commit_and_rolls_back() {
+    let fx = duckdb_fixture(SETUP, "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    s.begin().await.unwrap();
+    exec(&mut s, "INSERT INTO t VALUES (1)").await;
+    assert!(
+        run(&mut s, "INSERT INTO t VALUES (1)", Limits::default())
+            .await
+            .remove(0)
+            .is_err()
+    );
+    assert_eq!(s.transaction_state(), Failed);
+    assert!(matches!(s.commit().await, Err(TxnError::Failed)));
+    assert_eq!(s.transaction_state(), Failed, "nothing was sent");
+    s.rollback().await.unwrap();
+    assert_eq!(s.transaction_state(), Idle);
+    assert_eq!(fx.scalar(COUNT).await, text("0"));
+}
+
+#[tokio::test]
+async fn a_catalog_read_keeps_the_state_exact() {
+    let fx = duckdb_fixture(SETUP, "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    s.begin().await.unwrap();
+    assert!(!s.schemas().await.unwrap().is_empty());
+    assert_eq!(s.transaction_state(), Open);
+    s.rollback().await.unwrap();
+    assert!(!s.schemas().await.unwrap().is_empty());
+    assert_eq!(s.transaction_state(), Idle);
+}
+
+#[tokio::test]
+async fn begin_is_refused_on_a_read_only_session() {
+    let fx = duckdb_fixture(SETUP, "read_only = true");
+    let mut s = fx.session(SessionOptions::default()).await;
+    assert!(matches!(s.begin().await, Err(TxnError::ReadOnly)));
+    assert_eq!(s.transaction_state(), Idle);
 }
