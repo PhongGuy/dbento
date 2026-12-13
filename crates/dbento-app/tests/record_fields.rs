@@ -1,8 +1,8 @@
 //! One result row as record fields: markers, shown values, display and edit text.
 use crate::support::{fixture, ready, wait_real};
 use dbento_app::record::{
-    DOCUMENT_CAP, Marker, capped_document, display_text, edit_text, parse_edit, pretty_json,
-    record_at, record_fields, record_position,
+    DOCUMENT_CAP, Marker, capped_document, display_text, edit_text, edits_as_bytes, parse_edit,
+    pretty_json, record_at, record_fields, record_position,
 };
 use dbento_app::staged::GridRow::{Inserted, Loaded};
 use dbento_core::EditValue;
@@ -114,6 +114,37 @@ fn a_browse_row_carries_markers_values_and_staged_edits(cx: &mut TestAppContext)
     assert!(m.update(cx, |m, cx| m.delete_at(Loaded(1), cx)));
     m.read_with(cx, |m, _| {
         assert!(record_fields(m, 0, 1).iter().all(|f| !f.editable))
+    });
+}
+
+#[gpui_kit::test]
+fn binary_string_and_sized_blob_columns_edit_as_bytes(cx: &mut TestAppContext) {
+    // Every value is NULL, so only the declared type can mark a field as bytes.
+    let fx = fixture(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, vb VARBINARY(16), b BINARY(4), lb LONGBLOB, \
+         tb tinyblob, note TEXT, vc VARCHAR(16)); \
+         INSERT INTO t VALUES (1, NULL, NULL, NULL, NULL, NULL, NULL);",
+        "",
+    );
+    let m = ready(cx, &fx, "t");
+    m.read_with(cx, |m, _| {
+        let fields = record_fields(m, 0, 0);
+        let bytes: Vec<(&str, bool)> = fields
+            .iter()
+            .map(|f| (f.name.as_str(), edits_as_bytes(f)))
+            .collect();
+        assert_eq!(
+            bytes,
+            [
+                ("id", false),
+                ("vb", true),
+                ("b", true),
+                ("lb", true),
+                ("tb", true),
+                ("note", false),
+                ("vc", false)
+            ]
+        );
     });
 }
 
