@@ -192,3 +192,43 @@ fn an_explained_write_names_the_write_it_runs() {
         Some(WriteQuestion::new("EXPLAIN", true))
     );
 }
+
+#[test]
+fn a_mariadb_analyze_names_the_statement_it_runs() {
+    let ask = |engine, sql| write_question(engine, sql, &literal(Writes::Yes));
+    assert_eq!(
+        ask(Engine::Mysql, "ANALYZE DELETE FROM t WHERE id = 1"),
+        Some(WriteQuestion::new("DELETE", false))
+    );
+    assert_eq!(
+        ask(
+            Engine::Mysql,
+            "# go\nanalyze update t set x = 1 where id = 2"
+        ),
+        Some(WriteQuestion::new("UPDATE", false))
+    );
+    assert_eq!(
+        ask(
+            Engine::Mysql,
+            "ANALYZE FORMAT=JSON DELETE FROM t WHERE id = 1"
+        ),
+        Some(WriteQuestion::new("DELETE", false))
+    );
+    // ANALYZE TABLE gathers statistics, and Postgres's bare ANALYZE is that command too.
+    assert_eq!(
+        ask(Engine::Mysql, "ANALYZE TABLE t"),
+        Some(WriteQuestion::new("ANALYZE", false))
+    );
+    assert_eq!(
+        ask(Engine::Mysql, "ANALYZE NO_WRITE_TO_BINLOG TABLE t"),
+        Some(WriteQuestion::new("ANALYZE", false))
+    );
+    assert_eq!(
+        ask(Engine::Postgres, "ANALYZE t"),
+        Some(WriteQuestion::new("ANALYZE", false))
+    );
+    assert_eq!(
+        ask(Engine::Postgres, "ANALYZE VERBOSE t"),
+        Some(WriteQuestion::new("ANALYZE", false))
+    );
+}
