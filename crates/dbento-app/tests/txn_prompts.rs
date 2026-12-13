@@ -172,20 +172,26 @@ fn commit_red_after(cx: &mut TestAppContext, lite_extra: &str) -> bool {
     reload(cx, o.win);
     close_tab(cx, &o);
     asked(cx, &o);
-    assert!(present(cx, o.win, "txn-ask-commit"));
+    assert!(
+        present(cx, o.win, "txn-ask-commit"),
+        "the question offers Commit"
+    );
     o.shell
         .read_with(cx, |s, cx| dbento_app::shell::txn_production(s.tabs(), cx))
 }
 
 #[gpui_kit::test]
 fn a_recolour_from_red_to_green_takes_the_red_off_commit(cx: &mut TestAppContext) {
-    assert!(!commit_red_after(cx, "color = \"green\""));
+    assert!(
+        !commit_red_after(cx, "color = \"green\""),
+        "a green connection's Commit is plain"
+    );
 }
 
 #[gpui_kit::test]
 fn a_recolour_with_a_session_change_keeps_commit_red(cx: &mut TestAppContext) {
-    assert!(commit_red_after(
-        cx,
-        "color = \"green\"\nstatement_timeout = \"5s\""
-    ));
+    assert!(
+        commit_red_after(cx, "color = \"green\"\nstatement_timeout = \"5s\""),
+        "the red session still commits on production"
+    );
 }
