@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -1837,9 +1837,16 @@ fn parse_color(s: &str) -> Option<Color> {
 /// Loopback addresses, `localhost` and unix socket directories default to no TLS.
 #[doc(hidden)]
 pub fn is_local_host(host: &str) -> bool {
+    // The fully qualified `localhost.` and a bracketed IPv6 literal name the same loopback.
+    // Each form must match whole, so `localhost.example` or `[::1].x` stays remote.
+    let name = host.strip_suffix('.').unwrap_or(host);
+    let bracketed = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
     host.starts_with('/')
-        || host.eq_ignore_ascii_case("localhost")
+        || name.eq_ignore_ascii_case("localhost")
         || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        || bracketed
+            .and_then(|h| h.parse::<Ipv6Addr>().ok())
+            .is_some_and(|ip| ip.is_loopback())
 }
 
 /// Why an `endpoint` was refused; neither case holds the text, which may hold credentials.

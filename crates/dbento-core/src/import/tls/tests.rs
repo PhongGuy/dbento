@@ -35,6 +35,24 @@ fn each_source_mode_maps_to_off_or_verify_with_its_warning() {
             Some(WarningKind::TlsStricter { from: Prefer }),
         ),
         (
+            Prefer,
+            "[::1]",
+            off,
+            Some(WarningKind::TlsWeaker { from: Prefer }),
+        ),
+        (
+            Allow,
+            "localhost.",
+            off,
+            Some(WarningKind::TlsWeaker { from: Allow }),
+        ),
+        (
+            Prefer,
+            "localhost.evil.com",
+            on,
+            Some(WarningKind::TlsStricter { from: Prefer }),
+        ),
+        (
             Require,
             "localhost",
             on,
