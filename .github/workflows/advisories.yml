@@ -41,6 +41,6 @@ jobs:
           toolchain: stable
       # cargo-deny only reads metadata, so no system libraries and no build are needed.
       - name: Install cargo-deny
-        run: cargo install --locked cargo-deny --version 0.20.2
+        run: cargo install --locked cargo-deny --version 0.22.3
       - name: Scan both lockfiles
         run: make advisories
