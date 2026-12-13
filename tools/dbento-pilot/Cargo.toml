@@ -17,14 +17,14 @@ gpui-pilot-host = { git = "https://github.com/PhongGuy/gpui-pilot", tag = "v0.15
 anyhow = "1"
 
 [dev-dependencies]
-rmcp = { version = "=3.12.0", default-features = false, features = ["client", "transport-child-process"] }
+rmcp = { version = "=3.13.0", default-features = false, features = ["client", "transport-child-process"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "sync", "time"] }
 serde_json = "1"
 toml = "1"
 tempfile = "3"
 png = "0.18"
 dbento-testkit = { path = "../../crates/dbento-testkit", features = ["duckdb", "mongodb", "redis", "dynamodb", "s3", "libsql"] }
-minisign = "=0.10.0"
+minisign = "=0.10.1"
 base64 = "0.23"
 
 # Headless frame numbers need an optimised host and app.
