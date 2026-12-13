@@ -10,6 +10,9 @@ mod registry;
 mod render;
 mod worker;
 
+#[cfg(test)]
+mod tests;
+
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc as std_mpsc};
@@ -163,7 +166,7 @@ impl DuckDriver {
     }
 
     /// Commits the open transaction. A failed one is refused unsent: DuckDB would turn the
-    /// COMMIT into a rollback.
+    /// COMMIT into a rollback. A COMMIT whose session ends before the answer is `CommitUnknown`.
     pub(crate) async fn commit(&mut self) -> Result<(), TxnError> {
         self.settle_worker().await?;
         match self.transaction_state() {
@@ -172,7 +175,11 @@ impl DuckDriver {
             TxnState::Idle => return Err(TxnError::NotOpen),
             TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
         }
-        Ok(self.command("COMMIT").await?)
+        match self.command("COMMIT").await {
+            Ok(()) => Ok(()),
+            Err(lost) if lost.closes_session() => Err(TxnError::CommitUnknown(lost)),
+            Err(other) => Err(TxnError::Session(other)),
+        }
     }
 
     /// Rolls the open transaction back, failed or not.
