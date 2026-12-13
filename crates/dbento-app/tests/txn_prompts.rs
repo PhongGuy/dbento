@@ -147,3 +147,45 @@ fn reconnect_after_read_only_offers_only_roll_back(cx: &mut TestAppContext) {
     });
     assert_eq!(rows(&o), 1);
 }
+
+// Opens a manual transaction on a red `lite` that writes without asking, rewrites it to
+// `lite_extra` and closes the tab; returns whether the question's Commit is styled as production.
+fn commit_red_after(cx: &mut TestAppContext, lite_extra: &str) -> bool {
+    let o = opened(
+        cx,
+        T,
+        "transaction_mode = \"manual\"\nconfirm_writes = false\ncolor = \"red\"",
+        0,
+    );
+    o.run(cx, "INSERT INTO t VALUES (2, 'b')");
+    let m = o.model(cx);
+    wait_real(cx, "the open transaction", |cx| {
+        m.read_with(cx, |m, _| m.txn().open() && !m.running())
+    });
+    let tab = o.shell.read_with(cx, |s, _| s.tab().unwrap().clone());
+    cx.update(|cx| tab.update(cx, |t, cx| t.mark_saved(cx)));
+    rewrite(
+        &o.fx,
+        &format!("transaction_mode = \"manual\"\nconfirm_writes = false\n{lite_extra}"),
+        "",
+    );
+    reload(cx, o.win);
+    close_tab(cx, &o);
+    asked(cx, &o);
+    assert!(present(cx, o.win, "txn-ask-commit"));
+    o.shell
+        .read_with(cx, |s, cx| dbento_app::shell::txn_production(s.tabs(), cx))
+}
+
+#[gpui_kit::test]
+fn a_recolour_from_red_to_green_takes_the_red_off_commit(cx: &mut TestAppContext) {
+    assert!(!commit_red_after(cx, "color = \"green\""));
+}
+
+#[gpui_kit::test]
+fn a_recolour_with_a_session_change_keeps_commit_red(cx: &mut TestAppContext) {
+    assert!(commit_red_after(
+        cx,
+        "color = \"green\"\nstatement_timeout = \"5s\""
+    ));
+}
