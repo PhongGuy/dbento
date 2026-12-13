@@ -3,8 +3,10 @@ use crate::support::{MANY, click_id, label_of, opened, present, wait_real};
 use dbento_app::results_pane::format_rows;
 use dbento_app::runner::Event;
 use dbento_app::status_bar::format_elapsed;
+use dbento_core::{ColumnInfo, Writes};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext, px};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[test]
@@ -196,16 +198,58 @@ fn a_pick_from_an_earlier_run_does_not_steer_the_bar(cx: &mut TestAppContext) {
     let o = opened(cx, "", "", 0);
     o.run(cx, "SELECT 1;\nSELECT 2");
     o.idle(cx);
-    click_id(cx, o.win, ("statement-result", 1usize));
+    click_id(cx, o.win, ("statement-result", 0usize));
     assert_eq!(
         label_of(cx, o.win, "status-statement").as_deref(),
-        Some("SELECT 2")
+        Some("SELECT 1;"),
+        "the bar describes the picked result"
     );
-    o.run(cx, "SELECT 3;\nSELECT 4;\nSELECT 5");
+    let model = o.model(cx);
+    let pane = o
+        .shell
+        .read_with(cx, |s, cx| s.tab().unwrap().read(cx).results_pane().clone());
+    assert_eq!(
+        pane.read_with(cx, |p, cx| p.displayed(cx)),
+        Some(0),
+        "a pick in its own run is the displayed result"
+    );
+    let columns: Arc<[ColumnInfo]> =
+        model.read_with(cx, |m, _| m.results()[0].store.columns().into());
+    // Start a new run and land both its results, then draw a frame inside the same update,
+    // before the pane's observer has synced and dropped the old pick: only the guard in
+    // `displayed` keeps the bar off the old run's index.
+    let sql = ["SELECT 3", "SELECT 4"];
+    let stale_frame = cx
+        .update_window(o.win, |_, w, cx| {
+            model.update(cx, |m, cx| {
+                m.run(sql.join(";\n"), cx);
+                for (stmt, text) in sql.iter().enumerate() {
+                    m.apply(Event::StatementStarted {
+                        run_id: m.run_id(),
+                        stmt,
+                        sql: (*text).to_owned(),
+                        columns: Arc::clone(&columns),
+                        writes: Writes::No,
+                    });
+                }
+            });
+            let displayed = pane.read(cx).displayed(cx);
+            w.render_frame(cx);
+            let label = w
+                .try_find("status-statement")
+                .and_then(|e| e.label().map(str::to_owned));
+            (displayed, label)
+        })
+        .unwrap();
+    assert_eq!(
+        stale_frame,
+        (Some(1), Some("SELECT 4".to_owned())),
+        "a frame drawn before the pane syncs ignores the old pick"
+    );
     o.idle(cx);
     assert_eq!(
         label_of(cx, o.win, "status-statement").as_deref(),
-        Some("SELECT 5"),
+        Some("SELECT 4"),
         "the new run shows its last result, not the old pick"
     );
 }
