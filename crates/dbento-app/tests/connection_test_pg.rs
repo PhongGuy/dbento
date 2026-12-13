@@ -1,6 +1,6 @@
 use crate::support;
 
-use dbento_app::app::{AppPaths, Services, start};
+use dbento_app::app::{AppPaths, Services};
 use dbento_app::connection_dialog::{DatabasesChoice, Field};
 use dbento_app::launch::Target;
 use gpui_kit::test::TestWindowExt as _;
@@ -25,9 +25,8 @@ fn test_connection_against_postgres_with_the_typed_password(cx: &mut TestAppCont
         secrets_in_memory: false,
         ssh: dbento_app::ssh::SshContext::none(),
     };
-    let (win, shell) = cx
-        .update(|cx| start(services, Some(Target::Workspace(dir.path().into())), cx))
-        .unwrap();
+    let (win, shell) =
+        support::start(cx, services, Some(Target::Workspace(dir.path().into()))).unwrap();
     support::click_id(cx, win, "connection-new");
     support::wait_real(cx, "the dialog", |cx| {
         support::present(cx, win, "conn-name")
@@ -87,9 +86,8 @@ fn a_passed_test_offers_the_servers_databases_under_database(cx: &mut TestAppCon
         secrets_in_memory: false,
         ssh: dbento_app::ssh::SshContext::none(),
     };
-    let (win, shell) = cx
-        .update(|cx| start(services, Some(Target::Workspace(dir.path().into())), cx))
-        .unwrap();
+    let (win, shell) =
+        support::start(cx, services, Some(Target::Workspace(dir.path().into()))).unwrap();
     support::click_id(cx, win, "connection-new");
     support::wait_real(cx, "the dialog", |cx| {
         support::present(cx, win, "conn-name")
@@ -178,9 +176,8 @@ fn test_a_renamed_connection_with_the_secret_stored_under_its_old_name(cx: &mut 
         secrets_in_memory: false,
         ssh: dbento_app::ssh::SshContext::none(),
     };
-    let (win, shell) = cx
-        .update(|cx| start(services, Some(Target::Workspace(dir.path().into())), cx))
-        .unwrap();
+    let (win, shell) =
+        support::start(cx, services, Some(Target::Workspace(dir.path().into()))).unwrap();
     support::present(cx, win, "connection-list");
     support::gear(cx, win, "old");
     support::wait_real(cx, "the dialog", |cx| {
@@ -221,9 +218,8 @@ fn a_test_then_all_on_the_server_saves_a_parent(cx: &mut TestAppContext) {
         secrets_in_memory: false,
         ssh: dbento_app::ssh::SshContext::none(),
     };
-    let (win, shell) = cx
-        .update(|cx| start(services, Some(Target::Workspace(dir.path().into())), cx))
-        .unwrap();
+    let (win, shell) =
+        support::start(cx, services, Some(Target::Workspace(dir.path().into()))).unwrap();
     support::click_id(cx, win, "connection-new");
     support::wait_real(cx, "the dialog", |cx| {
         support::present(cx, win, "conn-name")
@@ -285,9 +281,8 @@ fn choose_with_nothing_ticked_still_tests_and_lists(cx: &mut TestAppContext) {
         secrets_in_memory: false,
         ssh: dbento_app::ssh::SshContext::none(),
     };
-    let (win, shell) = cx
-        .update(|cx| start(services, Some(Target::Workspace(dir.path().into())), cx))
-        .unwrap();
+    let (win, shell) =
+        support::start(cx, services, Some(Target::Workspace(dir.path().into()))).unwrap();
     support::click_id(cx, win, "connection-new");
     support::wait_real(cx, "the dialog", |cx| {
         support::present(cx, win, "conn-name")

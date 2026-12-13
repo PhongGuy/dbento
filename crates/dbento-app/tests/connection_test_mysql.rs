@@ -1,7 +1,7 @@
 //! A MySQL connection made in the dialog tests, saves, and keeps its password in the keychain.
 use crate::support;
 
-use dbento_app::app::{AppPaths, Services, start};
+use dbento_app::app::{AppPaths, Services};
 use dbento_app::connection_dialog::Field;
 use dbento_app::launch::Target;
 use dbento_core::{SecretKey, SecretStore};
@@ -49,9 +49,8 @@ fn a_new_mysql_connection_tests_saves_and_keeps_its_password_in_the_keychain(
         secrets_in_memory: false,
         ssh: dbento_app::ssh::SshContext::none(),
     };
-    let (win, shell) = cx
-        .update(|cx| start(services, Some(Target::Workspace(dir.path().into())), cx))
-        .unwrap();
+    let (win, shell) =
+        support::start(cx, services, Some(Target::Workspace(dir.path().into()))).unwrap();
     support::click_id(cx, win, "connection-new");
     support::wait_real(cx, "the dialog", |cx| {
         support::present(cx, win, "conn-name")

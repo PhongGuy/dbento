@@ -566,9 +566,8 @@ fn edit_connection_shows_the_proxy_command_read_only(cx: &mut TestAppContext) {
         Some(SshEnv::new(home, state.ssh_known_hosts.clone())),
         Some(state),
     );
-    let (win, _shell) = cx
-        .update(|cx| dbento_app::app::start(svc, Some(Target::Workspace(fx.dir.path().into())), cx))
-        .unwrap();
+    let (win, _shell) =
+        support::start(cx, svc, Some(Target::Workspace(fx.dir.path().into()))).unwrap();
     present(cx, win, "connection-list");
     support::gear(cx, win, "tun");
     wait_real(cx, "the proxy row", |cx| {

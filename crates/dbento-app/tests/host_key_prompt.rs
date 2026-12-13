@@ -1,7 +1,6 @@
 //! An unknown SSH host key asks once per server; the sessions waiting on it go on after Trust
 //! or fail after Don't trust, and a changed key is refused without a question.
 use crate::support::{self, click_id, label_of, present, wait_idle, wait_prompt, wait_real};
-use dbento_app::app::start;
 use dbento_app::browse::BrowseEvent;
 use dbento_app::connection_dialog::Field;
 use dbento_app::host_keys::HostKeyAnswer;
@@ -106,9 +105,8 @@ pub(crate) fn run(cx: &mut TestAppContext, f: &SshNet, body: &str, seed: &str) -
     ];
     let mut services = support::services(files.path());
     services.env = Arc::new(move |v| vars.iter().find(|(k, _)| k == v).map(|(_, s)| s.clone()));
-    let (win, shell) = cx
-        .update(|cx| start(services, Some(Target::Workspace(dir.path().into())), cx))
-        .unwrap();
+    let (win, shell) =
+        support::start(cx, services, Some(Target::Workspace(dir.path().into()))).unwrap();
     present(cx, win, "connection-list");
     Run {
         win,

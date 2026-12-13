@@ -1,7 +1,6 @@
 //! keymap.json at startup and on Reload changes which keys run an action.
 use crate::support;
 use crate::support::{click_id, present};
-use dbento_app::app::start;
 use dbento_app::keymap::{self, OpenSettings};
 use dbento_app::launch::Target;
 use dbento_app::user_keymap::KeymapProblem;
@@ -22,9 +21,7 @@ fn started(cx: &mut TestAppContext, keymap: Option<&str>) -> (tempfile::TempDir,
     if let Some(text) = keymap {
         std::fs::write(files.path().join("keymap.json"), text).unwrap();
     }
-    let (win, _) = cx
-        .update(|cx| start(support::services(files.path()), None, cx))
-        .unwrap();
+    let (win, _) = support::start(cx, support::services(files.path()), None).unwrap();
     cx.run_until_parked();
     (files, win)
 }
@@ -57,15 +54,12 @@ fn unbinding_the_settings_key_leaves_the_rail(cx: &mut TestAppContext) {
         r#"{"app.open_settings": []}"#,
     )
     .unwrap();
-    let (win, _) = cx
-        .update(|cx| {
-            start(
-                support::services(files.path()),
-                Some(Target::Workspace(fx.dir.path().into())),
-                cx,
-            )
-        })
-        .unwrap();
+    let (win, _) = support::start(
+        cx,
+        support::services(files.path()),
+        Some(Target::Workspace(fx.dir.path().into())),
+    )
+    .unwrap();
     assert!(present(cx, win, "connection-list"));
     press(cx, win, "ctrl-,");
     assert!(!present(cx, win, "settings-dialog"));
@@ -182,9 +176,7 @@ fn an_unreadable_file_at_startup_warns_once(cx: &mut TestAppContext) {
     support::init(cx);
     let files = tempfile::tempdir().unwrap();
     std::fs::create_dir(files.path().join("keymap.json")).unwrap();
-    let (win, _) = cx
-        .update(|cx| start(support::services(files.path()), None, cx))
-        .unwrap();
+    let (win, _) = support::start(cx, support::services(files.path()), None).unwrap();
     assert_eq!(
         support::label_of(cx, win, "notice").as_deref(),
         Some("keymap.json could not be read; the default keys are in use")

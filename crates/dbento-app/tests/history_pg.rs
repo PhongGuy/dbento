@@ -1,7 +1,7 @@
 //! No secret reaches history, drafts or the state file, on Postgres with a distinctive password.
 use crate::support;
 use crate::support::{present, wait_real};
-use dbento_app::app::{AppPaths, Services, start};
+use dbento_app::app::{AppPaths, Services};
 use dbento_app::drafts::DRAFT_DEBOUNCE;
 use dbento_app::launch::Target;
 use dbento_core::{History, HistoryFilter};
@@ -53,9 +53,8 @@ fn no_secret_reaches_the_app_files(cx: &mut TestAppContext) {
         secrets_in_memory: false,
         ssh: dbento_app::ssh::SshContext::none(),
     };
-    let (win, shell) = cx
-        .update(|cx| start(services, Some(Target::Workspace(ws.path().into())), cx))
-        .unwrap();
+    let (win, shell) =
+        support::start(cx, services, Some(Target::Workspace(ws.path().into()))).unwrap();
     assert!(present(cx, win, "connection-list"));
     support::open_connection_row(cx, win, "pg");
     let tab = shell.read_with(cx, |s, _| s.tab().unwrap().clone());

@@ -17,13 +17,10 @@ fn shown(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<TabModel>) {
     let fx = support::fixture(T, "");
     let model = cx.new(|_| TabModel::new(support::spec(&fx, "lite")));
     let m = model.clone();
-    let (win, _) = cx
-        .update(|cx| {
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                cx.new(|cx| ResultsPane::new(m, window, cx))
-            })
-        })
-        .unwrap();
+    let (win, _) = support::open_window(cx, Default::default(), |window, cx| {
+        cx.new(|cx| ResultsPane::new(m, window, cx))
+    })
+    .unwrap();
     model.update(cx, |m, cx| {
         m.run("SELECT a, b FROM t ORDER BY a".into(), cx)
     });

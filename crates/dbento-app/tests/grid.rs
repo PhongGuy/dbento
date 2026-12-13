@@ -45,13 +45,10 @@ fn pane(cx: &mut TestAppContext, setup: &str, sql: &str) -> gpui_kit::AnyWindowH
     let fx = support::fixture(setup, "");
     let model = cx.new(|_| TabModel::new(support::spec(&fx, "lite")));
     let m = model.clone();
-    let (win, _) = cx
-        .update(|cx| {
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                cx.new(|cx| ResultsPane::new(m, window, cx))
-            })
-        })
-        .unwrap();
+    let (win, _) = support::open_window(cx, Default::default(), |window, cx| {
+        cx.new(|cx| ResultsPane::new(m, window, cx))
+    })
+    .unwrap();
     model.update(cx, |m, cx| m.run(sql.into(), cx));
     support::wait_real(cx, "the run", |cx| model.read_with(cx, |m, _| !m.running()));
     win
