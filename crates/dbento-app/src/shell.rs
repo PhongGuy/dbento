@@ -4237,9 +4237,7 @@ impl Shell {
         let commit = tabs
             .iter()
             .all(|t| t.read(cx).model().read(cx).can_commit());
-        let production = tabs
-            .iter()
-            .any(|t| t.read(cx).session_conn().is_production());
+        let production = txn_production(&tabs, cx);
         let titles: Vec<String> = tabs.iter().map(|t| t.read(cx).title()).collect();
         let mut choices = vec![
             Choice {
@@ -9118,6 +9116,14 @@ fn open_txns<'a>(
     cx: &App,
 ) -> Vec<Entity<QueryTab>> {
     tabs.filter(|t| txn_open(t, cx)).cloned().collect()
+}
+
+/// Whether the transaction question's Commit is styled as production for `tabs`: any one
+/// production tab makes it so. Each tab's flag follows a recolour; while its session differs
+/// from the config, either one being red keeps it red.
+pub fn txn_production(tabs: &[Entity<QueryTab>], cx: &App) -> bool {
+    tabs.iter()
+        .any(|t| t.read(cx).model().read(cx).is_production())
 }
 
 // The transaction question's title and detail for the tabs titled `titles`: both of two,
