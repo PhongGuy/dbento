@@ -25,12 +25,15 @@ impl WriteQuestion {
 }
 
 /// The question to ask before `sql` runs on `engine`, or `None` when its classification says it
-/// only reads.
+/// only reads, or only controls the transaction or the session's settings.
 pub fn write_question(
     engine: Engine,
     sql: &str,
     classification: &Classification,
 ) -> Option<WriteQuestion> {
+    if classification.session_only {
+        return None;
+    }
     let unreadable = match classification.writes {
         Writes::No => return None,
         Writes::Yes => false,

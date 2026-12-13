@@ -265,4 +265,16 @@ mod tests {
         }
         assert!(!duckdb_sets_session("SELECT 1") && !duckdb_sets_session("-- SET\nSELECT 1"));
     }
+
+    #[test]
+    fn control_through_the_postgres_parser_asks_nothing_on_production() {
+        let ask = |sql: &str| {
+            crate::write_question(crate::Engine::Duckdb, sql, &duckdb_classification(sql))
+        };
+        assert_eq!(ask("BEGIN TRANSACTION"), None);
+        assert_eq!(ask("SET threads = 4"), None);
+        assert!(ask("BEGIN; DELETE FROM t WHERE id = 1").is_some());
+        // DuckDB's own syntax falls back to keywords, which never exempt.
+        assert!(ask("SET GLOBAL threads = 4").is_some());
+    }
 }
