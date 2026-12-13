@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::support::{MsFixture, collect, ms_fixture, ms_off, run};
 use TxnState::{Idle, Open};
-use dbento_core::{Limits, Session, SessionOptions, TxnState};
+use dbento_core::{ExecuteError, Limits, Session, SessionOptions, TxnError, TxnState};
 
 const TABLE: &str = "CREATE TABLE dbo.t (id int PRIMARY KEY)";
 /// Rows other sessions can see: uncommitted rows are locked and skipped, never waited on.
@@ -39,6 +39,17 @@ async fn item_outcomes(s: &mut Session, sql: &str) -> Vec<(bool, TxnState)> {
         }
     }
     out
+}
+
+/// The errors a script's items failed with.
+async fn failures(s: &mut Session, sql: &str) -> Vec<ExecuteError> {
+    let ran = run(s, sql, Limits::default()).await;
+    ran.into_iter().filter_map(Result::err).collect()
+}
+
+/// Exactly one error, 3998: the batch ended with an uncommittable transaction, rolled back.
+fn is_3998(errors: &[ExecuteError]) -> bool {
+    matches!(errors, [ExecuteError::Database { code, .. }] if code == "3998")
 }
 
 /// The state the next batch's `Pending` reads.
@@ -207,4 +218,105 @@ async fn a_cancel_under_xact_abort_ends_the_transaction() {
     // The drain may discard the rollback's ENVCHANGE; only the probe can tell.
     assert_eq!(next_state(&mut s).await, Idle);
     assert_eq!(visible(&fx).await, "0");
+}
+
+#[tokio::test]
+async fn commit_shows_the_rows_to_another_session_and_rollback_leaves_none() {
+    dbento_testkit::skip_without_mssql!();
+    let fx = ms_off().await;
+    let mut s = fx.session(SessionOptions::default()).await;
+    exec(&mut s, TABLE).await;
+    assert_eq!(s.transaction_state(), Idle);
+    s.begin().await.unwrap();
+    assert_eq!(s.transaction_state(), Open);
+    exec(&mut s, "INSERT dbo.t VALUES (1)").await;
+    assert_eq!(visible(&fx).await, "0");
+    s.commit().await.unwrap();
+    assert_eq!(s.transaction_state(), Idle);
+    assert_eq!(visible(&fx).await, "1");
+    s.begin().await.unwrap();
+    exec(&mut s, "INSERT dbo.t VALUES (2)").await;
+    s.rollback().await.unwrap();
+    assert_eq!(s.transaction_state(), Idle);
+    assert_eq!(visible(&fx).await, "1");
+}
+
+#[tokio::test]
+async fn a_nested_begin_tran_stays_open_after_its_commit_and_commit_collapses_it() {
+    dbento_testkit::skip_without_mssql!();
+    let fx = ms_off().await;
+    let mut s = fx.session(SessionOptions::default()).await;
+    exec(&mut s, TABLE).await;
+    s.begin().await.unwrap();
+    assert_eq!(
+        item_outcomes(
+            &mut s,
+            "BEGIN TRAN\nGO\nINSERT dbo.t VALUES (1)\nGO\nCOMMIT\nGO\nSELECT 1 AS one"
+        )
+        .await,
+        vec![(true, Open), (true, Open), (true, Open), (true, Open)]
+    );
+    assert_eq!(visible(&fx).await, "0");
+    s.commit().await.unwrap();
+    assert_eq!(s.transaction_state(), Idle);
+    assert_eq!(visible(&fx).await, "1");
+}
+
+/// SQL Server rolls a doomed transaction back when its batch ends, so commit's probe never
+/// reads one; the session is Idle and commit finds nothing to commit.
+#[tokio::test]
+async fn a_batch_that_dooms_the_transaction_leaves_nothing_to_commit() {
+    dbento_testkit::skip_without_mssql!();
+    let fx = ms_off().await;
+    let mut s = fx.session(SessionOptions::default()).await;
+    exec(&mut s, TABLE).await;
+    exec(&mut s, "SET XACT_ABORT ON").await;
+    s.begin().await.unwrap();
+    let errors = failures(&mut s, "BEGIN TRY INSERT dbo.t VALUES (1); INSERT dbo.t VALUES (1); END TRY BEGIN CATCH SELECT XACT_STATE() AS x; END CATCH").await;
+    assert!(is_3998(&errors), "{errors:?}");
+    assert_eq!(s.transaction_state(), Idle);
+    assert!(matches!(s.commit().await, Err(TxnError::NotOpen)));
+    assert_eq!(visible(&fx).await, "0");
+}
+
+#[tokio::test]
+async fn commands_are_gated_on_the_state() {
+    dbento_testkit::skip_without_mssql!();
+    let fx = ms_off().await;
+    let mut s = fx.session(SessionOptions::default()).await;
+    assert!(matches!(s.commit().await, Err(TxnError::NotOpen)));
+    assert!(matches!(s.rollback().await, Err(TxnError::NotOpen)));
+    s.begin().await.unwrap();
+    assert!(matches!(s.begin().await, Err(TxnError::AlreadyOpen)));
+    s.rollback().await.unwrap();
+    assert_eq!(s.transaction_state(), Idle);
+}
+
+#[tokio::test]
+async fn begin_is_refused_on_a_read_only_session() {
+    dbento_testkit::skip_without_mssql!();
+    let fx = ms_fixture(
+        dbento_testkit::mssql_db().await,
+        "tls = \"off\"\nread_only = true",
+    );
+    let mut s = fx.session(SessionOptions::default()).await;
+    assert!(matches!(s.begin().await, Err(TxnError::ReadOnly)));
+    assert_eq!(s.transaction_state(), Idle);
+}
+
+/// Probe 6: whether an implicit transaction announces itself. Not a stop: `commit` probes, so
+/// it commits either way; the reading goes to the real stderr for the CI log.
+#[tokio::test]
+async fn probe_6_an_implicit_transaction_commits_through_the_probe() {
+    dbento_testkit::skip_without_mssql!();
+    let fx = ms_off().await;
+    let mut s = fx.session(SessionOptions::default()).await;
+    exec(&mut s, TABLE).await;
+    exec(&mut s, "SET IMPLICIT_TRANSACTIONS ON").await;
+    exec(&mut s, "INSERT dbo.t VALUES (1)").await;
+    let implicit = next_state(&mut s).await;
+    let line = format!("probe 6: an implicit transaction reads {implicit:?}\n");
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+    s.commit().await.unwrap();
+    assert_eq!(visible(&fx).await, "1");
 }

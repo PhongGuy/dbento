@@ -34,7 +34,7 @@ use crate::session::{
 };
 use crate::ssh::Dialer;
 use crate::ssh::stream::{DbStream, DialError, dial};
-use crate::txn::{TxnCell, TxnState};
+use crate::txn::{TxnCell, TxnError, TxnState};
 use crate::value::{BatchBuilder, ColumnInfo, ResultBatch};
 use crate::workspace::{Engine, HiddenColumn};
 
@@ -66,6 +66,19 @@ pub(crate) enum Request {
     Moved {
         reply: oneshot::Sender<Option<String>>,
     },
+    /// A transaction command on the settled session, answered once its state is published.
+    Txn {
+        command: TxnCommand,
+        reply: oneshot::Sender<Result<(), TxnError>>,
+    },
+}
+
+/// The transaction commands `Request::Txn` carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TxnCommand {
+    Begin,
+    Commit,
+    Rollback,
 }
 
 pub(crate) enum Ctl {
@@ -608,7 +621,110 @@ async fn serve(client: MsClient, session: &Thread, mut requests: mpsc::Unbounded
                 };
                 let _ = reply.send(now.flatten().filter(|db| *db != session.database));
             }
+            Request::Txn { command, reply } => {
+                let answer = match client.as_mut() {
+                    Some(c) => txn_command(c, session, command).await,
+                    None => Ok(Err(ExecuteError::SessionClosed.into())),
+                };
+                let answer = answer.unwrap_or_else(|lost| {
+                    client = None;
+                    session.txn.lost();
+                    Err(lost)
+                });
+                let _ = reply.send(answer);
+            }
         }
+    }
+}
+
+/// Runs `command` on the settled session and records the state it leaves before the answer.
+/// Commit asks the server first and sends nothing to a doomed or missing transaction. Each
+/// response is read under `CATALOG_BOUND`; `Err` is the answer once the client is lost.
+async fn txn_command(
+    client: &mut MsClient,
+    session: &Thread,
+    command: TxnCommand,
+) -> Result<Result<(), TxnError>, TxnError> {
+    let sql = match command {
+        TxnCommand::Begin => "BEGIN TRANSACTION",
+        TxnCommand::Rollback => "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION",
+        TxnCommand::Commit => {
+            let (read, state) = probe_reading(client)
+                .await
+                .map_err(|Lost(e)| TxnError::Session(e))?;
+            let refusal = match read {
+                Probed::Answer(count, xact) => commit_refusal((count, xact)),
+                Probed::Stale | Probed::Unreadable => Some(TxnError::Session(
+                    ExecuteError::database("probe", UNREADABLE_PROBE),
+                )),
+            };
+            if let Some(refusal) = refusal {
+                session.txn.probed(state);
+                session.txn.response_end(client.transaction_descriptor());
+                return Ok(Err(refusal));
+            }
+            "WHILE @@TRANCOUNT > 0 COMMIT TRANSACTION"
+        }
+    };
+    // Past the bound, or on a broken connection, the answer is unread, so a COMMIT's fate is
+    // unknown.
+    let lost = || match command {
+        TxnCommand::Commit => TxnError::CommitUnknown(ExecuteError::SessionClosed),
+        TxnCommand::Begin | TxnCommand::Rollback => ExecuteError::SessionClosed.into(),
+    };
+    let reader = session.refuses_writes.get();
+    let failed =
+        match tokio::time::timeout(CATALOG_BOUND, command_response(client, sql, reader)).await {
+            Ok(Ok(failed)) => failed,
+            Ok(Err(Lost(_))) | Err(_) => return Err(lost()),
+        };
+    if let Some(e) = failed {
+        // An error may have ended the transaction or left it doomed; only the server knows.
+        return match probe_transaction(client).await {
+            Ok(state) => {
+                session.txn.probed(state);
+                session.txn.response_end(client.transaction_descriptor());
+                Ok(Err(TxnError::Session(e)))
+            }
+            Err(Lost(_)) => Err(TxnError::Session(e)),
+        };
+    }
+    session.txn.response_end(client.transaction_descriptor());
+    Ok(Ok(()))
+}
+
+/// Why a commit was refused when its probe read no count and state, as under `SET NOEXEC ON`.
+const UNREADABLE_PROBE: &str = "Dbento could not read the transaction's state, so COMMIT was not \
+                                sent; roll back or run COMMIT yourself";
+
+/// Sends `sql` and reads its whole response; returns its first server error.
+async fn command_response(
+    client: &mut MsClient,
+    sql: &str,
+    reader: bool,
+) -> Result<Option<ExecuteError>, Lost> {
+    let mut stream = match client.simple_query_items(sql).await {
+        Ok(stream) => stream,
+        Err(e) => return read_error(e, reader).map(Some),
+    };
+    let mut first = None;
+    loop {
+        let e = match stream.try_next().await {
+            Ok(None) => return Ok(first),
+            Ok(Some(QueryItem::Metadata(_) | QueryItem::Row(_) | QueryItem::Done(_))) => continue,
+            Ok(Some(QueryItem::Error(e))) => database_error(&e, reader),
+            Err(e) => read_error(e, reader)?,
+        };
+        first.get_or_insert(e);
+    }
+}
+
+/// Why a commit is refused unsent: XACT_STATE -1 is `Failed`, a zero count `NotOpen`.
+fn commit_refusal(answer: (i32, i16)) -> Option<TxnError> {
+    match answer {
+        (_, -1) => Some(TxnError::Failed),
+        (0, _) => Some(TxnError::NotOpen),
+        _ => None,
     }
 }
 
@@ -1577,6 +1693,11 @@ const STALE_TRANSACTION: u32 = 3971;
 /// that with 3971, so the descriptor is forgotten and the probe sent once more. No answer within
 /// `ATTENTION_BOUND`, or a second 3971, loses the client.
 async fn probe_transaction(client: &mut MsClient) -> Result<TxnState, Lost> {
+    probe_reading(client).await.map(|(_, state)| state)
+}
+
+/// `probe_transaction` with the reading the state came from, an answer or unreadable.
+async fn probe_reading(client: &mut MsClient) -> Result<(Probed, TxnState), Lost> {
     let mut retried = false;
     loop {
         let read = tokio::time::timeout(ATTENTION_BOUND, probe_once(client))
@@ -1584,7 +1705,7 @@ async fn probe_transaction(client: &mut MsClient) -> Result<TxnState, Lost> {
             .map_err(|_| Lost(ExecuteError::SessionClosed))?
             .map_err(|_| Lost(ExecuteError::SessionClosed))?;
         match after_probe(read, retried) {
-            ProbeStep::Publish(state) => return Ok(state),
+            ProbeStep::Publish(state) => return Ok((read, state)),
             ProbeStep::Retry => {
                 client.forget_transaction();
                 retried = true;
@@ -2350,5 +2471,13 @@ mod tests {
             after_probe(Probed::Unreadable, false),
             ProbeStep::Publish(TxnState::Unknown)
         );
+    }
+
+    #[test]
+    fn commit_is_refused_unsent_on_a_doomed_or_missing_transaction() {
+        assert!(matches!(commit_refusal((1, -1)), Some(TxnError::Failed)));
+        assert!(matches!(commit_refusal((0, 0)), Some(TxnError::NotOpen)));
+        assert!(commit_refusal((1, 1)).is_none());
+        assert!(commit_refusal((3, 1)).is_none(), "nested levels all commit");
     }
 }

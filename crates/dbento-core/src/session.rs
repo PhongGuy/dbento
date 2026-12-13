@@ -1326,6 +1326,7 @@ enum TxnDriver<'d> {
     Postgres(&'d mut PgDriver),
     Sqlite(&'d mut SqliteDriver),
     Mysql(&'d mut MysqlDriver),
+    Mssql(&'d mut MssqlDriver),
     #[cfg(feature = "duckdb")]
     Duckdb(&'d mut DuckDriver),
 }
@@ -2422,6 +2423,7 @@ impl Session {
             Some(TxnDriver::Postgres(d)) => d.transaction_state(),
             Some(TxnDriver::Sqlite(d)) => d.transaction_state(),
             Some(TxnDriver::Mysql(d)) => d.transaction_state(),
+            Some(TxnDriver::Mssql(d)) => d.transaction_state(),
             #[cfg(feature = "duckdb")]
             Some(TxnDriver::Duckdb(d)) => d.transaction_state(),
             None => TxnState::Unknown,
@@ -2440,6 +2442,7 @@ impl Session {
             TxnDriver::Postgres(d) => d.begin().await,
             TxnDriver::Sqlite(d) => d.begin().await,
             TxnDriver::Mysql(d) => d.begin().await,
+            TxnDriver::Mssql(d) => d.begin().await,
             #[cfg(feature = "duckdb")]
             TxnDriver::Duckdb(d) => d.begin().await,
         }
@@ -2451,6 +2454,7 @@ impl Session {
             TxnDriver::Postgres(d) => d.commit().await,
             TxnDriver::Sqlite(d) => d.commit().await,
             TxnDriver::Mysql(d) => d.commit().await,
+            TxnDriver::Mssql(d) => d.commit().await,
             #[cfg(feature = "duckdb")]
             TxnDriver::Duckdb(d) => d.commit().await,
         }
@@ -2462,6 +2466,7 @@ impl Session {
             TxnDriver::Postgres(d) => d.rollback().await,
             TxnDriver::Sqlite(d) => d.rollback().await,
             TxnDriver::Mysql(d) => d.rollback().await,
+            TxnDriver::Mssql(d) => d.rollback().await,
             #[cfg(feature = "duckdb")]
             TxnDriver::Duckdb(d) => d.rollback().await,
         }
@@ -2473,7 +2478,7 @@ impl Session {
             SessionInner::Postgres(d) => Some(TxnDriver::Postgres(d)),
             SessionInner::Sqlite(d) => Some(TxnDriver::Sqlite(d)),
             SessionInner::Mysql(d) => Some(TxnDriver::Mysql(d)),
-            SessionInner::Mssql(_) => None,
+            SessionInner::Mssql(d) => Some(TxnDriver::Mssql(d)),
             #[cfg(feature = "duckdb")]
             SessionInner::Duckdb(d) => Some(TxnDriver::Duckdb(d)),
             #[cfg(feature = "surrealdb")]
