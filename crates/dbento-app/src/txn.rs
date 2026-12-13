@@ -30,7 +30,8 @@ pub const MODE_TXN_OPEN: &str = "Commit or roll back the open transaction first.
 /// Closes every transaction-ended notice: the statements that did not run are the user's to rerun.
 pub const RUN_AGAIN: &str = "Run them again to continue in a new transaction.";
 /// Added to the ended notice on MySQL and MariaDB, where DDL is the usual reason a transaction ends.
-pub const MYSQL_DDL_HINT: &str = "DDL commits the open transaction on MySQL and MariaDB; use Auto mode for DDL scripts.";
+pub const MYSQL_DDL_HINT: &str =
+    "DDL commits the open transaction on MySQL and MariaDB; use Auto mode for DDL scripts.";
 /// The mode switch's caveat on MySQL and MariaDB.
 pub const MYSQL_LOCK_TABLES: &str =
     "Manual mode's START TRANSACTION releases LOCK TABLES; use Auto mode with LOCK TABLES.";

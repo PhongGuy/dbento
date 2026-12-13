@@ -1131,7 +1131,10 @@ impl Driver for MysqlDriver {
             thread: c.id(),
             target: conn.display_target(),
         });
-        let shared = Arc::new(Mutex::new(Slot::new(c, params.read_only || params.ai_session)));
+        let shared = Arc::new(Mutex::new(Slot::new(
+            c,
+            params.read_only || params.ai_session,
+        )));
         Ok(MysqlDriver {
             shared,
             server,
