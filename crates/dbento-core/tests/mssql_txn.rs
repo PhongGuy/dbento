@@ -161,15 +161,16 @@ async fn an_error_under_xact_abort_ends_the_transaction() {
     assert_eq!(visible(&fx).await, "0");
 }
 
+/// A transaction doomed inside TRY...CATCH is rolled back when its batch ends, with error 3998.
 #[tokio::test]
-async fn a_doomed_transaction_caught_by_try_reads_open() {
+async fn a_doomed_transaction_is_rolled_back_when_its_batch_ends() {
     dbento_testkit::skip_without_mssql!();
     let fx = ms_off().await;
     let mut s = fx.session(SessionOptions::default()).await;
     exec(&mut s, TABLE).await;
-    exec(&mut s, "SET XACT_ABORT ON\nGO\nBEGIN TRANSACTION\nGO\nBEGIN TRY INSERT dbo.t VALUES (1); INSERT dbo.t VALUES (1); END TRY BEGIN CATCH SELECT XACT_STATE() AS x; END CATCH").await;
-    assert_eq!(next_state(&mut s).await, Open);
-    exec(&mut s, "ROLLBACK").await;
+    exec(&mut s, "SET XACT_ABORT ON\nGO\nBEGIN TRANSACTION").await;
+    let errors = failures(&mut s, "BEGIN TRY INSERT dbo.t VALUES (1); INSERT dbo.t VALUES (1); END TRY BEGIN CATCH SELECT XACT_STATE() AS x; END CATCH").await;
+    assert!(is_3998(&errors), "{errors:?}");
     assert_eq!(next_state(&mut s).await, Idle);
     assert_eq!(visible(&fx).await, "0");
 }
