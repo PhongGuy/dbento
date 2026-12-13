@@ -212,6 +212,9 @@ pub enum Event {
         analyze: bool,
         /// Set when the connection confirms writes and the statement may write.
         write: Option<WriteQuestion>,
+        /// Set when the statement commits the open transaction implicitly: the statements that
+        /// transaction holds. The question applies in Auto and Manual mode.
+        commits_open: Option<u64>,
     },
     /// An explain's answer; `elapsed` excludes the wait for a confirmation.
     Planned {
@@ -1587,7 +1590,16 @@ async fn run_script(
         } else {
             None
         };
-        if ask && (!kinds.is_empty() || (write.is_some() && !prod_ok)) {
+        // A statement that commits the open block implicitly asks whatever Run all said, since
+        // the block's earlier statements would commit with it.
+        let open = matches!(
+            pending.transaction_state(),
+            TxnState::Open | TxnState::Failed
+        );
+        let commits_open = (pending.classification().implicit_commit && open)
+            .then(|| lock(cx.txn).open_statements())
+            .filter(|n| *n > 0);
+        if ask && (!kinds.is_empty() || (write.is_some() && !prod_ok) || commits_open.is_some()) {
             cx.send(Event::NeedsConfirm {
                 run_id,
                 stmt,
@@ -1595,6 +1607,7 @@ async fn run_script(
                 kinds,
                 analyze: false,
                 write,
+                commits_open,
             })
             .await;
             match answer(cx.inbox, run_id, stmt).await {
@@ -1767,6 +1780,7 @@ async fn run_explain(
             write: confirm_writes
                 .then(|| write_question(request.engine, &request.statement, c))
                 .flatten(),
+            commits_open: None,
         })
         .await;
         match answer(cx.inbox, run_id, 0).await {

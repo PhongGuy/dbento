@@ -144,6 +144,18 @@ impl TxnTrack {
         self.refusal.take()
     }
 
+    /// Statements in the open block: the last open report's count plus those executed since;
+    /// those executed since Dbento's begin when no report shows the block yet; else 0.
+    pub fn open_statements(&self) -> u64 {
+        if self.last.open() {
+            self.last.statements + self.unreported
+        } else if self.began {
+            self.unreported
+        } else {
+            0
+        }
+    }
+
     /// The last report sent.
     pub fn last(&self) -> TxnReport {
         self.last

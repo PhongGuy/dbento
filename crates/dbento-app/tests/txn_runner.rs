@@ -1,7 +1,7 @@
 //! Manual transactions through the runner: Dbento's own BEGIN, the report after each
 //! statement, Commit and Roll back, and a declined prompt that opens nothing.
 use crate::support::{
-    MANY, fixture, here, manual_cmd, next_event, pg_spec, run_cmd, spec, until_event,
+    MANY, fixture, here, manual_cmd, my_spec, next_event, pg_spec, run_cmd, spec, until_event,
 };
 use dbento_app::runner::{AppLimits, Command, Event, StatementEnd, spawn_on};
 use dbento_core::TxnState;
@@ -501,4 +501,106 @@ async fn postgres_savepoint_and_set_transaction_first_still_run() {
         db.scalar("SELECT count(*)::text FROM t").await.as_deref(),
         Some("0")
     );
+}
+
+/// A runner per MySQL-family matrix server, on a fresh database holding `t(x INT)`.
+async fn my_runners() -> Vec<(
+    String,
+    dbento_testkit::MyDb,
+    tempfile::TempDir,
+    dbento_app::runner::Runner,
+)> {
+    let mut out = Vec::new();
+    for (label, db) in dbento_testkit::my_matrix().await {
+        let (dir, spec) = my_spec(&db, "");
+        let r = spawn_on(&here(), spec);
+        let ev = r.events();
+        r.send(run_cmd(1, "CREATE TABLE t(x INT)", None));
+        run_done(&ev, 1).await;
+        out.push((label, db, dir, r));
+    }
+    out
+}
+fn question(seen: &[Event]) -> (usize, Option<u64>) {
+    match seen.last() {
+        Some(Event::NeedsConfirm {
+            stmt, commits_open, ..
+        }) => (*stmt, *commits_open),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_mode_asks_before_ddl_commits_an_open_transaction() {
+    for (label, db, _dir, r) in my_runners().await {
+        let ev = r.events();
+        r.send(run_cmd(
+            2,
+            "START TRANSACTION; INSERT INTO t VALUES (1); ALTER TABLE t ADD COLUMN y INT",
+            None,
+        ));
+        let (seen, _) =
+            until_event(&ev, |e| matches!(e, Event::NeedsConfirm { run_id: 2, .. })).await;
+        assert_eq!(question(&seen), (2, Some(2)), "{label}");
+        r.send(Command::Skip { run_id: 2, stmt: 2 });
+        let seen = run_done(&ev, 2).await;
+        assert!(
+            seen.iter().any(|e| matches!(
+                e,
+                Event::StatementDone {
+                    stmt: 2,
+                    end: StatementEnd::Skipped,
+                    ..
+                }
+            )),
+            "{label}: {seen:?}"
+        );
+        assert_eq!(
+            db.scalar("SELECT COUNT(*) FROM t").await.as_deref(),
+            Some("0"),
+            "{label}"
+        );
+        r.send(Command::Rollback);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ddl_first_in_a_manual_run_does_not_ask() {
+    for (label, _db, _dir, r) in my_runners().await {
+        let ev = r.events();
+        r.send(manual_cmd(2, "ALTER TABLE t ADD COLUMN y INT", false));
+        let seen = run_done(&ev, 2).await;
+        assert!(
+            !seen.iter().any(|e| matches!(e, Event::NeedsConfirm { .. })),
+            "{label}: {seen:?}"
+        );
+        assert_eq!(executed(&seen), [0], "{label}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_all_does_not_silence_it_and_the_run_stops_after_the_ddl() {
+    for (label, db, _dir, r) in my_runners().await {
+        let ev = r.events();
+        r.send(manual_cmd(
+            2,
+            "INSERT INTO t VALUES (1); INSERT INTO t VALUES (2); CREATE TABLE u(x INT); INSERT INTO t VALUES (3)",
+            true,
+        ));
+        let (seen, _) =
+            until_event(&ev, |e| matches!(e, Event::NeedsConfirm { run_id: 2, .. })).await;
+        assert_eq!(question(&seen), (0, None), "{label}: the write question");
+        r.send(Command::ConfirmAll { run_id: 2, stmt: 0 });
+        let (seen, _) =
+            until_event(&ev, |e| matches!(e, Event::NeedsConfirm { run_id: 2, .. })).await;
+        assert_eq!(question(&seen), (2, Some(2)), "{label}");
+        r.send(Command::Confirm { run_id: 2, stmt: 2 });
+        let seen = run_done(&ev, 2).await;
+        assert_eq!(ended(&seen), [(2, 3)], "{label}: {seen:?}");
+        assert_eq!(
+            db.scalar("SELECT COUNT(*) FROM t").await.as_deref(),
+            Some("2"),
+            "{label}"
+        );
+    }
 }

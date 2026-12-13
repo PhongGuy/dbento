@@ -211,6 +211,8 @@ pub struct PendingConfirm {
     pub write: Option<WriteQuestion>,
     /// The connection is production; it changes the question's wording only.
     pub production: bool,
+    /// The statement commits the open transaction implicitly, which holds this many statements.
+    pub commits_open: Option<u64>,
 }
 
 /// What a discard question holds back.
@@ -1524,6 +1526,7 @@ impl TabModel {
                 kinds,
                 analyze,
                 write,
+                commits_open,
             } if run_id == self.run_id => {
                 self.mark_started(stmt);
                 let entry = self.entry(stmt);
@@ -1537,6 +1540,7 @@ impl TabModel {
                     analyze,
                     write,
                     production: self.is_production(),
+                    commits_open,
                 });
             }
             // An explain is statement 0 and sends no StatementDone when it gets an answer.

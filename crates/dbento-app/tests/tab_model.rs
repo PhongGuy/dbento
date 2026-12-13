@@ -118,6 +118,7 @@ fn stale_events_are_dropped(cx: &mut TestAppContext) {
             kinds: Vec::new(),
             analyze: false,
             write: None,
+            commits_open: None,
         });
         m.apply(Event::StatementDone {
             run_id: 0,

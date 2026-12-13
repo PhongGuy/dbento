@@ -300,3 +300,25 @@ fn the_ended_notice_names_the_ending_statement_and_the_first_not_run() {
         "The transaction ended at statement 1; statements 2 onward did not run. Run them again to continue in a new transaction."
     );
 }
+
+#[test]
+fn open_statements_count_the_open_block_and_its_unreported_statements() {
+    let mut t = TxnTrack::default();
+    assert_eq!(t.open_statements(), 0);
+    t.executing();
+    assert_eq!(t.open_statements(), 0, "no block is open");
+    t.observe(TxnState::Idle, 1, at(1));
+    t.began();
+    t.executing();
+    assert_eq!(
+        t.open_statements(),
+        1,
+        "Dbento's block before its first report"
+    );
+    t.observe(TxnState::Open, 1, at(2));
+    assert_eq!(t.open_statements(), 1);
+    t.executing();
+    assert_eq!(t.open_statements(), 2);
+    t.observe(TxnState::Idle, 1, at(3));
+    assert_eq!(t.open_statements(), 0);
+}
