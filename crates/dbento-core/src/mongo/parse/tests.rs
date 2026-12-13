@@ -503,3 +503,80 @@ fn return_document_before_sets_new_false_and_array_filters_join_the_statement() 
     assert!(statement.get_bool("upsert").unwrap());
     assert!(updated.get("arrayFilters").is_none());
 }
+
+/// The shell name each method is written as. The match is exhaustive, so a new variant does
+/// not compile until it is named here; add it to `ALL_METHODS` with it.
+fn shell_name(method: MongoMethod) -> &'static str {
+    use MongoMethod as M;
+    match method {
+        M::Find => "find",
+        M::FindOne => "findOne",
+        M::Aggregate => "aggregate",
+        M::CountDocuments => "countDocuments",
+        M::EstimatedDocumentCount => "estimatedDocumentCount",
+        M::Distinct => "distinct",
+        M::GetIndexes => "getIndexes",
+        M::GetCollectionNames => "getCollectionNames",
+        M::Stats => "stats",
+        M::InsertOne => "insertOne",
+        M::InsertMany => "insertMany",
+        M::UpdateOne => "updateOne",
+        M::UpdateMany => "updateMany",
+        M::ReplaceOne => "replaceOne",
+        M::DeleteOne => "deleteOne",
+        M::DeleteMany => "deleteMany",
+        M::FindOneAndUpdate => "findOneAndUpdate",
+        M::FindOneAndReplace => "findOneAndReplace",
+        M::FindOneAndDelete => "findOneAndDelete",
+        M::CreateIndex => "createIndex",
+        M::DropIndex => "dropIndex",
+        M::Drop => "drop",
+        M::CreateCollection => "createCollection",
+        M::DropDatabase => "dropDatabase",
+    }
+}
+
+const ALL_METHODS: [MongoMethod; 24] = {
+    use MongoMethod as M;
+    [
+        M::Find,
+        M::FindOne,
+        M::Aggregate,
+        M::CountDocuments,
+        M::EstimatedDocumentCount,
+        M::Distinct,
+        M::GetIndexes,
+        M::GetCollectionNames,
+        M::Stats,
+        M::InsertOne,
+        M::InsertMany,
+        M::UpdateOne,
+        M::UpdateMany,
+        M::ReplaceOne,
+        M::DeleteOne,
+        M::DeleteMany,
+        M::FindOneAndUpdate,
+        M::FindOneAndReplace,
+        M::FindOneAndDelete,
+        M::CreateIndex,
+        M::DropIndex,
+        M::Drop,
+        M::CreateCollection,
+        M::DropDatabase,
+    ]
+};
+
+#[test]
+fn every_method_has_exactly_one_row_under_its_shell_name() {
+    for method in ALL_METHODS {
+        let rows: Vec<_> = super::METHODS
+            .iter()
+            .filter(|r| r.method == Some(method))
+            .collect();
+        assert_eq!(rows.len(), 1, "{method:?}");
+        assert_eq!(super::method_name(method), shell_name(method), "{method:?}");
+    }
+    // Every row that names a method is one of these, so the list is the whole table.
+    let named = super::METHODS.iter().filter(|r| r.method.is_some()).count();
+    assert_eq!(named, ALL_METHODS.len());
+}

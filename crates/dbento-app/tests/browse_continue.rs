@@ -398,3 +398,25 @@ fn staged_edits_expect_what_the_store_still_holds_after_a_continuation(cx: &mut 
         }
     });
 }
+
+#[gpui_kit::test]
+fn a_continuation_on_a_red_connection_appends_without_asking(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "color = \"red\"");
+    let m = browsing(cx, &fx, "t", tuning(), "");
+    ended(cx, &m);
+    assert!(m.read_with(cx, |m, _| m.confirms_writes()));
+    assert!(m.update(cx, |m, cx| m.continue_browse(cx)));
+    // Dbento's own browse SQL never writes, so the continuation ends without a question.
+    wait_real(cx, "the continuation to end or ask", |cx| {
+        m.read_with(cx, |m, _| {
+            m.confirm().is_some() || (!m.running() && m.results()[0].store.end().is_some())
+        })
+    });
+    m.read_with(cx, |m, _| {
+        assert!(m.confirm().is_none(), "the continuation asked");
+        assert!(matches!(
+            m.results()[0].store.end(),
+            Some(StatementEnd::Truncated(o)) if o.rows == 2000
+        ));
+    });
+}
