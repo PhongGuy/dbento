@@ -16,8 +16,8 @@ struct Safeguard {
     relaxed: fn(&ConnectionConfig, &ConnectionConfig) -> bool,
 }
 
-// Report order: read_only, the production colour, TLS, then the TLS CA.
-const SAFEGUARDS: [Safeguard; 4] = [
+// Report order: read_only, the production colour, TLS, the TLS CA, then the write prompt.
+const SAFEGUARDS: [Safeguard; 5] = [
     Safeguard {
         rule: "relax_read_only",
         key: "read_only",
@@ -37,6 +37,11 @@ const SAFEGUARDS: [Safeguard; 4] = [
         rule: "change_tls_ca",
         key: "tls_ca",
         relaxed: tls_ca_added_or_changed,
+    },
+    Safeguard {
+        rule: "relax_confirm_writes",
+        key: "confirm_writes",
+        relaxed: write_prompt_dropped,
     },
 ];
 
@@ -59,8 +64,14 @@ fn tls_ca_added_or_changed(old: &ConnectionConfig, new: &ConnectionConfig) -> bo
     new.tls_ca().is_some() && old.tls_ca() != new.tls_ca()
 }
 
+// The effective setting decides, so leaving red with the prompt unwritten drops it too.
+fn write_prompt_dropped(old: &ConnectionConfig, new: &ConnectionConfig) -> bool {
+    old.confirms_writes() && !new.confirms_writes()
+}
+
 /// One finding per relaxed safeguard, in the order `relax_read_only`, `relax_color`, `relax_tls`,
-/// `change_tls_ca`, each listing the relaxed connections' keys in name order.
+/// `change_tls_ca`, `relax_confirm_writes`, each listing the relaxed connections' keys in name
+/// order.
 pub(crate) fn relaxations(old: &Workspace, new: &Workspace) -> Vec<Finding> {
     let new_by_name: BTreeMap<&str, &ConnectionConfig> =
         new.connections().iter().map(|c| (c.name(), c)).collect();
