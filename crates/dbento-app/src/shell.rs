@@ -3013,8 +3013,14 @@ impl Shell {
                     .filter(|t| *t != tab && binding_of(t, cx).as_ref() == Some(&bound))
                     .cloned()
                     .collect();
+                // An unbound tab keeps its remembered values under its own key.
                 for other in unbound {
-                    other.update(cx, |t, cx| t.unbind_file(cx));
+                    other.update(cx, |t, cx| {
+                        let old = t.param_key(cx);
+                        t.unbind_file(cx);
+                        let new = t.param_key(cx);
+                        cx.default_global::<ParamMemory>().moved(&old, new);
+                    });
                     self.number_untitled(&other, cx);
                 }
                 let shown = match &bound {
