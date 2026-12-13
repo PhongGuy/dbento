@@ -315,7 +315,9 @@ pub(crate) fn explain_connect(
         return crate::secret::with_hint(e, Some(hint));
     }
     if let ConnectError::SshPromptUnavailable { .. } = &e {
-        return anyhow::anyhow!("{e}; run it in a terminal or open the connection in the Dbento app");
+        return anyhow::anyhow!(
+            "{e}; run it in a terminal or open the connection in the Dbento app"
+        );
     }
     let hint = if supplied {
         None

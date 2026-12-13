@@ -150,7 +150,9 @@ fn file_format(args: &ImportDataArgs) -> anyhow::Result<FileFormat> {
         }
         FileFormat::Json(options) => {
             if csv_flags {
-                anyhow::bail!("--no-header, --delimiter, --quote and --null apply to CSV files only");
+                anyhow::bail!(
+                    "--no-header, --delimiter, --quote and --null apply to CSV files only"
+                );
             }
             if let Some(MissingChoice::Null) = args.missing_keys {
                 options.missing = MissingKey::Null;
@@ -179,7 +181,10 @@ pub(crate) async fn import_data(
         _ => default_schema(conn.engine(), conn),
     };
     let table = parse_table(conn.engine(), &args.table, default.as_deref()).ok_or_else(|| {
-        anyhow::anyhow!("{:?} is not a [SCHEMA.]NAME this connection can resolve", args.table)
+        anyhow::anyhow!(
+            "{:?} is not a [SCHEMA.]NAME this connection can resolve",
+            args.table
+        )
     })?;
     if !args.yes && !stdin_is_terminal() {
         eprintln!(
@@ -232,8 +237,8 @@ pub(crate) async fn import_data(
     if let Err(e) = mapping.check(&target, preview.columns.len()) {
         return Ok(failed(e.to_string()));
     }
-    let req = ImportRequest::new(args.file.clone(), format, table, mapping)
-        .with_columns(preview.columns);
+    let req =
+        ImportRequest::new(args.file.clone(), format, table, mapping).with_columns(preview.columns);
     // The first Ctrl-C cancels the import, which then rolls back and reports Cancelled.
     let progress = ImportProgress::new();
     let run = import_file(ws, conn, secret, options, req, &progress);

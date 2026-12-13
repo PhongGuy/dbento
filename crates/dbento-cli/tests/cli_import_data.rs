@@ -58,7 +58,12 @@ fn a_terminal_yes_commits_and_anything_else_rolls_back() {
     for (answer, code, want) in [("y\n", 0, "1:a:3 2:b:-"), ("n\n", 2, ""), ("", 2, "")] {
         let ws = sqlite_ws(T);
         let out = import(&ws, "in.csv", CSV, &[], Some(answer));
-        assert_eq!(out.status.code(), Some(code), "{answer:?}: {}", stderr(&out));
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "{answer:?}: {}",
+            stderr(&out)
+        );
         assert!(
             stderr(&out).contains("Imported 2 rows into main.t on 'lite'; commit? [y/N]"),
             "{}",
@@ -106,7 +111,13 @@ fn a_missing_key_fails_with_the_flag_that_relaxes_it() {
         stderr(&out)
     );
     assert_eq!(count(&ws, "select count(*) from t"), 0);
-    let out = import(&ws, "in.jsonl", text, &["--yes", "--missing-keys", "null"], None);
+    let out = import(
+        &ws,
+        "in.jsonl",
+        text,
+        &["--yes", "--missing-keys", "null"],
+        None,
+    );
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_eq!(rows(&ws), "1:a:- 2:-:-");
 }
@@ -125,7 +136,13 @@ fn an_unexpected_key_fails_with_the_flag_that_skips_it() {
         "{}",
         stderr(&out)
     );
-    let out = import(&ws, "in.jsonl", &text, &["--yes", "--extra-keys", "ignore"], None);
+    let out = import(
+        &ws,
+        "in.jsonl",
+        &text,
+        &["--yes", "--extra-keys", "ignore"],
+        None,
+    );
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_eq!(count(&ws, "select count(*) from t"), 1501);
 }

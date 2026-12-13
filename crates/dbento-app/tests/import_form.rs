@@ -130,7 +130,10 @@ fn key_errors_name_the_checkbox_that_relaxes_them() {
         error_text(&read(ReadError::UnexpectedKey { key: "z".into() })),
         "record 2 (line 3): the key \"z\" is not among the columns found in the file's first records; tick \"Ignore keys not in the preview\" to skip it"
     );
-    assert_eq!(error_text(&ImportError::NoRows), "the file has no data rows");
+    assert_eq!(
+        error_text(&ImportError::NoRows),
+        "the file has no data rows"
+    );
 }
 
 #[test]

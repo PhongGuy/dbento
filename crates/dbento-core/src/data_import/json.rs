@@ -525,7 +525,10 @@ pub(crate) fn preview(
 
 /// The columns `preview` would show: the keys of the first `DISCOVERY` records in first-seen
 /// order. A bad record ends the scan quietly, so the import reports it at its own record.
-pub(crate) fn discover_columns(path: &Path, options: &JsonOptions) -> Result<Vec<String>, ReadError> {
+pub(crate) fn discover_columns(
+    path: &Path,
+    options: &JsonOptions,
+) -> Result<Vec<String>, ReadError> {
     let text = decode::open(path, options.encoding)?;
     let mut records = JsonRecords::new(text.reader, options.layout, text.start);
     let (mut columns, mut seen) = (Vec::new(), HashSet::new());
