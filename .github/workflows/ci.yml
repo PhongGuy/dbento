@@ -59,7 +59,7 @@ jobs:
       - name: Install cargo-about
         run: cargo install --locked cargo-about --version 0.9.3 --features cli
       - name: Install cargo-deny
-        run: cargo install --locked cargo-deny --version 0.20.2
+        run: cargo install --locked cargo-deny --version 0.22.3
       # Docker Hub rate-limits anonymous pulls from shared runners; pull the test images up front.
       - name: Pull test images
         run: scripts/pull-test-images.sh

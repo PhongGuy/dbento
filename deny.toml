@@ -3,6 +3,8 @@
 # than checking a stale copy, so never pass --disable-fetch.
 [advisories]
 yanked = "deny"
+# Check every crate for unmaintained advisories; cargo-deny 0.22 narrowed the default to workspace crates.
+unmaintained = "all"
 # Unmaintained crates with no maintained replacement reachable from our pins. Each names what
 # pulls it in; drop an entry once that parent moves off the crate.
 ignore = [
