@@ -1,7 +1,7 @@
 //! The question to ask before a statement that may write runs on a connection that confirms writes.
 
 use crate::Engine;
-use crate::classify::leading_keyword;
+use crate::classify::{leading_keyword, mysql_leading_keyword};
 use crate::session::{Classification, Writes};
 
 /// What to ask before a statement that may write runs on a connection that confirms writes.
@@ -45,7 +45,7 @@ pub fn write_question(
         | Engine::Surrealdb
         | Engine::Libsql
         | Engine::Dynamodb
-        | Engine::S3 => sql_label(sql),
+        | Engine::S3 => sql_label(engine, sql),
         Engine::Redis => sql
             .split_whitespace()
             .next()
@@ -58,14 +58,82 @@ pub fn write_question(
 /// The label when nothing names what runs.
 const STATEMENT: &str = "statement";
 
-/// The leading keyword upper-cased; a `WITH` hides what its body does, so it names nothing.
-fn sql_label(sql: &str) -> String {
-    let keyword = leading_keyword(sql).to_ascii_uppercase();
+/// The leading keyword upper-cased, past `engine`'s comments; an EXPLAIN, or MariaDB's bare
+/// ANALYZE, names the statement it wraps, since both can run it, and a `WITH` hides what its
+/// body does, so it names nothing.
+fn sql_label(engine: Engine, sql: &str) -> String {
+    let mysql = engine == Engine::Mysql;
+    let lead: fn(&str) -> &str = if mysql {
+        mysql_leading_keyword
+    } else {
+        leading_keyword
+    };
+    let keyword = lead(sql);
+    let keyword = if keyword.eq_ignore_ascii_case("EXPLAIN") {
+        explained(lead, after(sql, keyword)).unwrap_or(keyword)
+    } else if mysql && keyword.eq_ignore_ascii_case("ANALYZE") {
+        // ANALYZE TABLE is the statistics command, not a wrapper around the TABLE statement.
+        explained(lead, after(sql, keyword))
+            .filter(|word| !word.eq_ignore_ascii_case("TABLE"))
+            .unwrap_or(keyword)
+    } else {
+        keyword
+    };
+    let keyword = keyword.to_ascii_uppercase();
     if keyword.is_empty() || keyword == "WITH" {
         STATEMENT.to_owned()
     } else {
         keyword
     }
+}
+
+/// Words an EXPLAIN takes before its statement on Postgres, MySQL, SQLite and DuckDB.
+const EXPLAIN_OPTIONS: &[&str] = &[
+    "ANALYZE",
+    "ANALYSE",
+    "VERBOSE",
+    "QUERY",
+    "PLAN",
+    "EXTENDED",
+    "PARTITIONS",
+    "FORMAT",
+    "TREE",
+    "JSON",
+    "TRADITIONAL",
+];
+
+/// The statements an EXPLAIN can wrap.
+const EXPLAINED: &[&str] = &[
+    "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE", "TABLE", "VALUES", "CREATE",
+    "EXECUTE", "DECLARE", "WITH",
+];
+
+/// The statement keyword after an EXPLAIN's options in `rest`: a parenthesised option list,
+/// `=` and the words of [`EXPLAIN_OPTIONS`] are skipped. None unless one of [`EXPLAINED`] follows.
+fn explained(lead: fn(&str) -> &str, mut rest: &str) -> Option<&str> {
+    loop {
+        let word = lead(rest);
+        let tail = after(rest, word);
+        if word.is_empty() {
+            rest = match tail.as_bytes().first() {
+                Some(b'(') => tail.split_once(')')?.1,
+                Some(b'=') => &tail[1..],
+                _ => return None,
+            };
+        } else if EXPLAIN_OPTIONS.iter().any(|o| word.eq_ignore_ascii_case(o)) {
+            rest = tail;
+        } else {
+            return EXPLAINED
+                .iter()
+                .any(|v| word.eq_ignore_ascii_case(v))
+                .then_some(word);
+        }
+    }
+}
+
+/// The text of `sql` after `word`, a slice of it.
+fn after<'a>(sql: &'a str, word: &str) -> &'a str {
+    &sql[word.as_ptr() as usize - sql.as_ptr() as usize + word.len()..]
 }
 
 /// The method the shell parser finds in the first statement it reads.

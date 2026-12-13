@@ -89,13 +89,10 @@ fn the_pane_puts_the_selection_on_the_clipboard(cx: &mut TestAppContext) {
     let model = cx.new(|_| TabModel::new(support::spec(&fx, "lite")));
     let m = model.clone();
     // `open_window` hands back the root view it built (gpui-kit-0.7.1 lib.rs:149-153).
-    let (_, pane) = cx
-        .update(|cx| {
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                cx.new(|cx| ResultsPane::new(m, window, cx))
-            })
-        })
-        .unwrap();
+    let (_, pane) = support::open_window(cx, Default::default(), |window, cx| {
+        cx.new(|cx| ResultsPane::new(m, window, cx))
+    })
+    .unwrap();
     model.update(cx, |m, cx| m.run("SELECT a, b FROM t".into(), cx));
     support::wait_real(cx, "the run", |cx| model.read_with(cx, |m, _| !m.running()));
     pane.update(cx, |p, cx| {
@@ -127,13 +124,10 @@ fn a_new_result_starts_with_nothing_selected(cx: &mut TestAppContext) {
     let fx = support::fixture("CREATE TABLE t(a, b); INSERT INTO t VALUES (7, 'x');", "");
     let model = cx.new(|_| TabModel::new(support::spec(&fx, "lite")));
     let m = model.clone();
-    let (_, pane) = cx
-        .update(|cx| {
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                cx.new(|cx| ResultsPane::new(m, window, cx))
-            })
-        })
-        .unwrap();
+    let (_, pane) = support::open_window(cx, Default::default(), |window, cx| {
+        cx.new(|cx| ResultsPane::new(m, window, cx))
+    })
+    .unwrap();
     model.update(cx, |m, cx| m.run("SELECT a, b FROM t".into(), cx));
     support::wait_real(cx, "the run", |cx| model.read_with(cx, |m, _| !m.running()));
     pane.update(cx, |p, cx| {
@@ -156,13 +150,10 @@ fn the_gutter_header_marks_nothing(cx: &mut TestAppContext) {
     let fx = support::fixture("CREATE TABLE t(a, b); INSERT INTO t VALUES (7, 'x');", "");
     let model = cx.new(|_| TabModel::new(support::spec(&fx, "lite")));
     let m = model.clone();
-    let (_, pane) = cx
-        .update(|cx| {
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                cx.new(|cx| ResultsPane::new(m, window, cx))
-            })
-        })
-        .unwrap();
+    let (_, pane) = support::open_window(cx, Default::default(), |window, cx| {
+        cx.new(|cx| ResultsPane::new(m, window, cx))
+    })
+    .unwrap();
     model.update(cx, |m, cx| m.run("SELECT a, b FROM t".into(), cx));
     support::wait_real(cx, "the run", |cx| model.read_with(cx, |m, _| !m.running()));
     let mirrored = |cx: &mut TestAppContext, sel| {
@@ -646,13 +637,10 @@ fn a_postgres_insert_copy_resolves_aliases_through_the_catalog(cx: &mut TestAppC
     });
     let model = cx.new(|_| TabModel::new(spec));
     let m = model.clone();
-    let (win, pane) = cx
-        .update(|cx| {
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                cx.new(|cx| ResultsPane::new(m, window, cx))
-            })
-        })
-        .unwrap();
+    let (win, pane) = support::open_window(cx, Default::default(), |window, cx| {
+        cx.new(|cx| ResultsPane::new(m, window, cx))
+    })
+    .unwrap();
     for (sql, want) in [
         (
             "SELECT a AS n, a + 1 AS b FROM t",
@@ -708,13 +696,10 @@ fn a_kept_postgres_result_keeps_its_engine_after_its_connection_turns_sqlite(
     let as_lite = "dbento = 1\n[connections.pg]\nengine = \"sqlite\"\npath = \"app.db\"\n";
     let model = cx.new(|_| TabModel::new(spec));
     let m = model.clone();
-    let (win, pane) = cx
-        .update(|cx| {
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                cx.new(|cx| ResultsPane::new(m, window, cx))
-            })
-        })
-        .unwrap();
+    let (win, pane) = support::open_window(cx, Default::default(), |window, cx| {
+        cx.new(|cx| ResultsPane::new(m, window, cx))
+    })
+    .unwrap();
     // A reconnect after an edit keeps the result, where a switch would drop it.
     let reconnect_as = |cx: &mut TestAppContext, text: &str| {
         std::fs::write(&toml, text).unwrap();
@@ -778,13 +763,10 @@ fn copy_after_repointing(
     }
     let model = cx.new(|_| TabModel::new(spec));
     let m = model.clone();
-    let (win, pane) = cx
-        .update(|cx| {
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                cx.new(|cx| ResultsPane::new(m, window, cx))
-            })
-        })
-        .unwrap();
+    let (win, pane) = support::open_window(cx, Default::default(), |window, cx| {
+        cx.new(|cx| ResultsPane::new(m, window, cx))
+    })
+    .unwrap();
     model.update(cx, |m, cx| m.run("SELECT a AS x, b FROM t".into(), cx));
     support::wait_real(cx, "the run", |cx| model.read_with(cx, |m, _| !m.running()));
     repoint(cx, &model, dir.path(), &b);

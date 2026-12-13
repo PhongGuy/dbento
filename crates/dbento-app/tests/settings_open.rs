@@ -2,7 +2,6 @@
 
 use crate::support;
 use crate::support::{click_id, label_of, launched, palette_pick, present};
-use dbento_app::app::start;
 use dbento_app::keymap::{self, OpenSettings, SETTINGS_KEYS};
 use dbento_app::palette::{Mode, PaletteCommand};
 use dbento_app::settings_dialog::FontTarget;
@@ -38,9 +37,7 @@ fn the_settings_key_and_command_are_in_the_tables(cx: &mut TestAppContext) {
 fn the_key_opens_settings_on_the_welcome_view_and_escape_closes_it(cx: &mut TestAppContext) {
     support::init(cx);
     let files = tempfile::tempdir().unwrap();
-    let (win, shell) = cx
-        .update(|cx| start(support::services(files.path()), None, cx))
-        .unwrap();
+    let (win, shell) = support::start(cx, support::services(files.path()), None).unwrap();
     cx.run_until_parked();
     press(cx, win, "ctrl-,");
     assert!(present(cx, win, "settings-dialog"));

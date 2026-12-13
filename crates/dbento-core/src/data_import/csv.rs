@@ -2,6 +2,7 @@
 
 use std::io::{BufRead, BufReader, Chain, Cursor, ErrorKind, Read};
 
+use super::decode::read_error;
 use super::{CsvOptions, NullMarker, ReadError};
 
 /// The most field bytes one record may hold.
@@ -101,6 +102,14 @@ impl<R: Read> CsvRecords<R> {
         self
     }
 
+    /// The same reader with `offset` as the file offset of the input's first byte, for input
+    /// whose opener already applied the byte order mark rules, so a leading U+FEFF stays text.
+    pub(crate) fn starting_at(mut self, offset: u64) -> Self {
+        self.offset = offset;
+        self.started = true;
+        self
+    }
+
     /// Where the record being read, or last read, starts.
     pub(crate) fn line(&self) -> u64 {
         self.line
@@ -123,7 +132,7 @@ impl<R: Read> CsvRecords<R> {
             match self.input.fill_buf() {
                 Ok(buf) => return Ok(buf.first().copied()),
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => return Err(ReadError::Io(e.to_string())),
+                Err(e) => return Err(read_error(e)),
             }
         }
     }
@@ -149,7 +158,7 @@ impl<R: Read> CsvRecords<R> {
                 Ok(0) => break,
                 Ok(_) => head.extend_from_slice(&byte),
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => return Err(ReadError::Io(e.to_string())),
+                Err(e) => return Err(read_error(e)),
             }
         }
         if head == BOM {

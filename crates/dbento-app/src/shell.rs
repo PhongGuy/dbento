@@ -2475,17 +2475,30 @@ impl Shell {
             let Some(path) = path else {
                 return;
             };
+            // The file's likely format is read off the UI thread beside the table describe; a
+            // guess that fails to run leaves the form on CSV.
+            let file = path.clone();
             let Ok(work) = this.update(cx, |_, cx| {
-                crate::tokio_bridge::spawn(cx, describe_import(spec.clone(), rel))
+                let describe = describe_import(spec.clone(), rel);
+                crate::tokio_bridge::spawn(cx, async move {
+                    let guess =
+                        tokio::task::spawn_blocking(move || data_import::guess_format(&file));
+                    let (described, guess) = tokio::join!(describe, guess);
+                    (described, guess.ok())
+                })
             }) else {
                 return;
             };
-            let described = work
-                .await
-                .unwrap_or_else(|e| Err(format!("Describing the table failed: {e}")));
+            let (described, guess) = match work.await {
+                Ok(done) => done,
+                Err(e) => (Err(format!("Describing the table failed: {e}")), None),
+            };
             let _ = this.update_in(cx, |shell, window, cx| match described {
                 Ok(target) => {
-                    let form = ImportForm::new(path, target);
+                    let form = match &guess {
+                        Some(guess) => ImportForm::guessed(path, target, guess),
+                        None => ImportForm::new(path, target),
+                    };
                     shell.import_dialog = Some(ImportDialog::open(form, spec, window, cx));
                     cx.notify();
                 }
@@ -3000,8 +3013,14 @@ impl Shell {
                     .filter(|t| *t != tab && binding_of(t, cx).as_ref() == Some(&bound))
                     .cloned()
                     .collect();
+                // An unbound tab keeps its remembered values under its own key.
                 for other in unbound {
-                    other.update(cx, |t, cx| t.unbind_file(cx));
+                    other.update(cx, |t, cx| {
+                        let old = t.param_key(cx);
+                        t.unbind_file(cx);
+                        let new = t.param_key(cx);
+                        cx.default_global::<ParamMemory>().moved(&old, new);
+                    });
                     self.number_untitled(&other, cx);
                 }
                 let shown = match &bound {
@@ -4218,9 +4237,7 @@ impl Shell {
         let commit = tabs
             .iter()
             .all(|t| t.read(cx).model().read(cx).can_commit());
-        let production = tabs
-            .iter()
-            .any(|t| t.read(cx).session_conn().is_production());
+        let production = txn_production(&tabs, cx);
         let titles: Vec<String> = tabs.iter().map(|t| t.read(cx).title()).collect();
         let mut choices = vec![
             Choice {
@@ -9099,6 +9116,14 @@ fn open_txns<'a>(
     cx: &App,
 ) -> Vec<Entity<QueryTab>> {
     tabs.filter(|t| txn_open(t, cx)).cloned().collect()
+}
+
+/// Whether the transaction question's Commit is styled as production for `tabs`: any one
+/// production tab makes it so. Each tab's flag follows a recolour; while its session differs
+/// from the config, either one being red keeps it red.
+pub fn txn_production(tabs: &[Entity<QueryTab>], cx: &App) -> bool {
+    tabs.iter()
+        .any(|t| t.read(cx).model().read(cx).is_production())
 }
 
 // The transaction question's title and detail for the tabs titled `titles`: both of two,

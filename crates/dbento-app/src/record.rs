@@ -8,6 +8,7 @@ use crate::copy::cell_copy;
 use crate::results::ResultStore;
 use crate::staged::{self, GridRow};
 use crate::tab_model::TabModel;
+use crate::value_view::is_binary_type_name;
 
 /// The key role a column plays in the browsed table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -390,11 +391,11 @@ pub fn original_text(cell: CellRef<'_>, cap: usize) -> String {
     }
 }
 
-/// A bytes value, or a `bytea` or `blob` column (any case).
+/// A bytes value, or a `bytea` or binary string column (any case, any length).
 pub fn edits_as_bytes(field: &RecordField) -> bool {
     matches!(field.value, EditValue::Bytes(_))
         || field.type_name.eq_ignore_ascii_case("bytea")
-        || field.type_name.eq_ignore_ascii_case("blob")
+        || is_binary_type_name(&field.type_name)
 }
 
 /// What editor text stages over `shown`: Ok(None) for no change. Empty text keeps a shown

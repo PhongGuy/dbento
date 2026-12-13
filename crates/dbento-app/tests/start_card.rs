@@ -1,7 +1,6 @@
 //! The no-tab start column and the welcome column.
 use crate::support;
 use crate::support::{Opened, click_id, label_of, opened, present, wait_real};
-use dbento_app::app::start;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Bounds, Pixels, TestAppContext, px, size};
 
@@ -91,9 +90,7 @@ fn history_opens_the_panel(cx: &mut TestAppContext) {
 fn the_welcome_view_sits_unboxed_in_the_same_column(cx: &mut TestAppContext) {
     support::init(cx);
     let files = tempfile::tempdir().unwrap();
-    let (win, _) = cx
-        .update(|cx| start(support::services(files.path()), None, cx))
-        .unwrap();
+    let (win, _) = support::start(cx, support::services(files.path()), None).unwrap();
     cx.simulate_window_resize(win, size(px(1600.), px(900.)));
     let (col, title, open) = cx
         .update_window(win, |_, w, cx| {

@@ -58,10 +58,7 @@ fn open(cx: &mut TestAppContext, stager: Option<Stager>) -> Open {
     }
     let path = files.path().join("update-state.json");
     let updates = cx.update(|cx| updates::install(Some(path), hooks, cx));
-    let (win, _) = cx
-        .update(|cx| dbento_app::app::start(support::services(files.path()), None, cx))
-        .unwrap();
-    cx.run_until_parked();
+    let (win, _) = support::start(cx, support::services(files.path()), None).unwrap();
     Open {
         files,
         win,
@@ -196,14 +193,10 @@ fn settings_toggle_the_check_and_check_now(cx: &mut TestAppContext) {
     let store = cx.update(|cx| settings_store::install(None, Appearance::System, cx));
     let path = files.path().join("update-state.json");
     cx.update(|cx| updates::install(Some(path), UpdateHooks::checking(checker()), cx));
-    let (win, _) = cx
-        .update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |w, cx| {
-                cx.new(|cx| SettingsView::new(w, cx))
-            })
-        })
-        .unwrap();
-    cx.run_until_parked();
+    let (win, _) = support::open_window(cx, WindowOptions::default(), |w, cx| {
+        cx.new(|cx| SettingsView::new(w, cx))
+    })
+    .unwrap();
     assert!(!present(cx, win, "settings-update-status"));
     click_id(cx, win, "settings-check-updates");
     assert!(!store.read_with(cx, |s, _| s.get().check_for_updates));
@@ -271,12 +264,8 @@ fn a_long_failure_wraps_in_settings_beside_a_default_size_button(cx: &mut TestAp
         ))),
         ..Default::default()
     };
-    let (win, _) = cx
-        .update(|cx| {
-            gpui_kit::open_window(options, cx, |w, cx| cx.new(|cx| SettingsView::new(w, cx)))
-        })
-        .unwrap();
-    cx.run_until_parked();
+    let (win, _) =
+        support::open_window(cx, options, |w, cx| cx.new(|cx| SettingsView::new(w, cx))).unwrap();
     click_id(cx, win, "settings-check-now");
     let status = bounds_of(cx, win, "settings-update-status");
     assert!(
@@ -335,10 +324,7 @@ fn open_with_notes(cx: &mut TestAppContext, notes: Notes) -> Open {
     let hooks = UpdateHooks::checking(checker()).with_notes(notes);
     let path = files.path().join("update-state.json");
     let updates = cx.update(|cx| updates::install(Some(path), hooks, cx));
-    let (win, _) = cx
-        .update(|cx| dbento_app::app::start(support::services(files.path()), None, cx))
-        .unwrap();
-    cx.run_until_parked();
+    let (win, _) = support::start(cx, support::services(files.path()), None).unwrap();
     Open {
         files,
         win,

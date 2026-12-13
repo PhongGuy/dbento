@@ -8,7 +8,7 @@ use dbento_core::SecretStore;
 use dbento_core::paths::StatePaths;
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, Bounds, Entity, TitlebarOptions, WindowBounds,
+    AnyWindowHandle, App, AppContext, Bounds, Entity, Task, TitlebarOptions, WindowBounds,
     WindowDecorations, WindowOptions, point, px, size,
 };
 use serde::{Deserialize, Serialize};
@@ -425,12 +425,13 @@ pub fn window_options_for(saved: Option<&WindowState>) -> WindowOptions {
 
 /// Opens the main window over `services`, on `target` (a workspace folder or a database
 /// file) when given, else on the last workspace opened, and on the welcome view without
-/// either. The caller has run `gpui_kit::init` and `theme::install`.
+/// either. The caller has run `gpui_kit::init` and `theme::install`. The window opens
+/// asynchronously; await or detach the returned task, which resolves to the window and shell.
 pub fn start(
     services: Services,
     target: Option<Target>,
     cx: &mut App,
-) -> gpui_kit::Result<(AnyWindowHandle, Entity<Shell>)> {
+) -> Task<gpui_kit::Result<(AnyWindowHandle, Entity<Shell>)>> {
     let saved = load_json::<SavedState>(&services.paths.state);
     if let Some(message) = &saved.recovered {
         eprintln!("dbento: {message}");
@@ -472,7 +473,7 @@ pub fn start(
             };
         }
     }
-    let opened = gpui_kit::open_window(options, cx, |window, cx| {
+    let opening = gpui_kit::open_window(options, cx, move |window, cx| {
         // X11 takes its window class only from this call, never from the options' app id.
         window.set_app_id(APP_ID);
         cx.new(|cx| {
@@ -486,22 +487,29 @@ pub fn start(
                 cx,
             )
         })
-    })?;
-    // The kit stacks toasts as overlapping cards, so the startup warnings share one toast
-    // that names every unusable file.
-    let settings_warning = store.update(cx, |s, _| s.take_startup_warning());
-    let warnings: Vec<String> = settings_warning.into_iter().chain(keymap_warning).collect();
-    if !warnings.is_empty() {
-        opened.0.update(cx, |_, window, cx| {
-            ui::notice(
-                window,
-                cx,
-                Notice {
-                    text: warnings.join("\n"),
-                    kind: NoticeKind::Warning,
-                },
-            )
+    });
+    cx.spawn(async move |cx| {
+        let opened = opening.await?;
+        // The kit stacks toasts as overlapping cards, so the startup warnings share one toast
+        // that names every unusable file.
+        cx.update(|cx| -> gpui_kit::Result<()> {
+            let settings_warning = store.update(cx, |s, _| s.take_startup_warning());
+            let warnings: Vec<String> =
+                settings_warning.into_iter().chain(keymap_warning).collect();
+            if !warnings.is_empty() {
+                opened.0.update(cx, |_, window, cx| {
+                    ui::notice(
+                        window,
+                        cx,
+                        Notice {
+                            text: warnings.join("\n"),
+                            kind: NoticeKind::Warning,
+                        },
+                    )
+                })?;
+            }
+            Ok(())
         })?;
-    }
-    Ok(opened)
+        Ok(opened)
+    })
 }

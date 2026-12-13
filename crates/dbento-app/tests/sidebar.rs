@@ -1,5 +1,4 @@
 use crate::support;
-use dbento_app::app::start;
 use dbento_app::explorer::{connection_id, folder_id, part_id};
 use dbento_app::launch::Target;
 use dbento_app::sidebar::{SidebarEvent, color_name, tag_color};
@@ -17,15 +16,12 @@ fn every_connection_is_a_row_in_name_order_and_a_double_click_opens_it(cx: &mut 
         support::fixture("", "color = \"red\""),
         tempfile::tempdir().unwrap(),
     );
-    let (win, shell) = cx
-        .update(|cx| {
-            start(
-                support::services(files.path()),
-                Some(Target::Workspace(fx.dir.path().into())),
-                cx,
-            )
-        })
-        .unwrap();
+    let (win, shell) = support::start(
+        cx,
+        support::services(files.path()),
+        Some(Target::Workspace(fx.dir.path().into())),
+    )
+    .unwrap();
     assert_eq!(
         support::label_of(cx, win, connection_id("lite")).as_deref(),
         Some("lite")
@@ -98,15 +94,12 @@ fn folders_nest_their_connections_and_a_chevron_click_collapses_one(cx: &mut Tes
         ),
         tempfile::tempdir().unwrap(),
     );
-    let (win, _shell) = cx
-        .update(|cx| {
-            start(
-                support::services(files.path()),
-                Some(Target::Workspace(fx.dir.path().into())),
-                cx,
-            )
-        })
-        .unwrap();
+    let (win, _shell) = support::start(
+        cx,
+        support::services(files.path()),
+        Some(Target::Workspace(fx.dir.path().into())),
+    )
+    .unwrap();
     assert_eq!(
         support::label_of(cx, win, folder_id(&"Prod".parse().unwrap())).as_deref(),
         Some("Prod")

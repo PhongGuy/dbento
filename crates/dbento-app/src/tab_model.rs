@@ -215,6 +215,13 @@ pub struct PendingConfirm {
     pub commits_open: Option<u64>,
 }
 
+/// The write flags a tab set with [`TabModel::set_display`].
+#[derive(Clone, Copy)]
+struct DisplayFlags {
+    confirms_writes: bool,
+    production: bool,
+}
+
 /// What a discard question holds back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Discard {
@@ -477,10 +484,9 @@ pub struct TabModel {
     /// Why a table tab on an engine that cannot edit rows runs as a plain query.
     not_editable: Option<String>,
     filter_error: Option<String>,
-    /// The displayed config's write confirmation and production flags. A recolour is a label
-    /// change that keeps the session, so the spec's config alone can lag behind the screen.
-    display_confirms: bool,
-    display_production: bool,
+    /// The write confirmation and production flags the owning tab settled on; until it sets
+    /// them, the spec's config decides. A recolour keeps the session, so the spec's can be stale.
+    display: Option<DisplayFlags>,
     /// Staged edits of the browse result, keyed by result row.
     edits: StagedEdits,
     /// Undo and redo steps of `edits`.
@@ -684,8 +690,7 @@ impl TabModel {
             target_landed: None,
             not_editable: None,
             filter_error: None,
-            display_confirms: false,
-            display_production: false,
+            display: None,
             edits: StagedEdits::default(),
             edit_history: EditHistory::default(),
             save: SaveState::Idle,
@@ -943,30 +948,36 @@ impl TabModel {
         cx.notify();
     }
 
-    /// Records the displayed config's flags; either side asking makes the tab ask.
+    /// Sets the flags this tab's writes follow from now on, in place of the spec's config.
     pub fn set_display(&mut self, confirms_writes: bool, production: bool) {
-        self.display_confirms = confirms_writes;
-        self.display_production = production;
+        self.display = Some(DisplayFlags {
+            confirms_writes,
+            production,
+        });
     }
 
-    /// Whether a write on this tab's connection asks first, from the displayed or spec config.
+    /// Whether a write on this tab's connection asks first.
     pub fn confirms_writes(&self) -> bool {
-        self.display_confirms
-            || self
+        match self.display {
+            Some(d) => d.confirms_writes,
+            None => self
                 .spec
                 .workspace
                 .connection(&self.spec.connection)
-                .is_some_and(|c| c.confirms_writes())
+                .is_some_and(|c| c.confirms_writes()),
+        }
     }
 
-    /// Whether this tab's connection is production, from the displayed or spec config.
+    /// Whether this tab's connection is production.
     pub fn is_production(&self) -> bool {
-        self.display_production
-            || self
+        match self.display {
+            Some(d) => d.production,
+            None => self
                 .spec
                 .workspace
                 .connection(&self.spec.connection)
-                .is_some_and(|c| c.is_production())
+                .is_some_and(|c| c.is_production()),
+        }
     }
 
     /// Asks the runner for one more batch of the parked result; a no-op unless `has_more`.
@@ -2362,14 +2373,25 @@ impl TabModel {
     }
 
     /// `with_filter` then `set_browse`; on Err stores the message as `filter_error`. A valid
-    /// filter with edits staged asks `Discard::Filter` instead. A deferred browse takes the
-    /// filter and loads now, as an explicit run. False without a browse state, on Err, or
-    /// when it asks.
+    /// filter with edits staged asks `Discard::Filter` instead. A deferred browse takes a
+    /// filter `check_filter` accepts and loads now, as an explicit run. False without a
+    /// browse state, on Err, or when it asks.
     pub fn apply_filter(&mut self, filter: &str, cx: &mut Context<Self>) -> bool {
         if self.fence.is_some() {
             return false;
         }
+        // A refused filter is caught before the table is described, so the deferred tab keeps
+        // waiting with the error under its filter bar instead of falling back to its text.
+        let conn = self.spec.workspace.connection(&self.spec.connection);
+        if self.deferred_target.is_some()
+            && let Some(Err(e)) = conn.map(|c| dbento_core::check_filter(c.engine(), filter))
+        {
+            self.filter_error = Some(e.to_string());
+            cx.notify();
+            return false;
+        }
         if let Some((rel, browse)) = self.deferred_target.take() {
+            self.filter_error = None;
             let filter = Some(filter.trim())
                 .filter(|f| !f.is_empty())
                 .map(str::to_owned);
@@ -2520,6 +2542,12 @@ impl TabModel {
         let (rel, browse) = self.deferred_target.take()?;
         self.load_target_browse(rel, browse, cx);
         Some(true)
+    }
+
+    /// True when the fence or a restored table decides the next run, which then needs no
+    /// text: a restored table loads its target.
+    pub fn preempt_run(&mut self, cx: &mut Context<Self>) -> bool {
+        self.run_preempted(cx).is_some()
     }
 
     /// Holds `ask` until the view answers it with `answer_params`; a run the fence or a

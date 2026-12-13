@@ -1,7 +1,7 @@
 //! A tab whose connection fails shows the failure, a fix where one is known, Retry and
 //! Edit connection in place of the empty result area.
 use crate::support::{
-    click_id, init, init_tokio, label_of, open_connection_row, present, services, wait_real,
+    self, click_id, init, init_tokio, label_of, open_connection_row, present, services, wait_real,
 };
 use dbento_app::launch::Target;
 use dbento_app::link::{ConnectCause, fix_hint};
@@ -77,9 +77,8 @@ fn opened_env(
     svc.env = Arc::new(move |v| {
         (v == "DBENTO_SECRET_TEST_RETRY_PW" && flag.load(Ordering::SeqCst)).then(|| "pw".to_owned())
     });
-    let (win, _shell) = cx
-        .update(|cx| dbento_app::app::start(svc, Some(Target::Workspace(dir.path().into())), cx))
-        .unwrap();
+    let (win, _shell) =
+        support::start(cx, svc, Some(Target::Workspace(dir.path().into()))).unwrap();
     present(cx, win, "connection-list");
     open_connection_row(cx, win, "envpg");
     (win, dir, files, set)

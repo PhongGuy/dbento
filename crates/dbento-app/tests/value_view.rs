@@ -634,6 +634,26 @@ fn a_null_offers_replace_only_on_a_binary_column() {
 }
 
 #[test]
+fn a_null_offers_replace_on_every_binary_string_type() {
+    let null = |name: &str| edit_offer(&ValueKind::Null, ViewCap::whole(0), &named(name)).replace;
+    // MySQL and MariaDB name these on the wire; SQL Server adds a length.
+    for name in [
+        "BINARY",
+        "VARBINARY",
+        "TINYBLOB",
+        "MEDIUMBLOB",
+        "LONGBLOB",
+        "VARBINARY(MAX)",
+        "BINARY(16)",
+    ] {
+        assert!(null(name), "{name}");
+    }
+    for name in ["VARCHAR", "CHAR(4)", "TEXT", "BLOBBY"] {
+        assert!(!null(name), "{name}");
+    }
+}
+
+#[test]
 fn hidden_characters_are_bidi_and_controls_but_not_line_breaks_or_tabs() {
     assert!(!has_hidden("a\r\nb\tc\n"));
     assert!(has_hidden("a\u{202e}b"));

@@ -26,6 +26,7 @@ wildcard_enum_match_arm = "allow"
 missing_assert_message = "warn"
 
 [workspace.dependencies]
+encoding_rs = "0.8.44"
 log = "0.4.34"
 roxmltree = "0.21.1"
 rust_xlsxwriter = { version = "0.105.0", default-features = false, features = ["constant_memory"] }
@@ -106,7 +107,7 @@ assert_cmd = "2.2.2"
 insta = { version = "1.49.0", features = ["json"] }
 similar = "3.2.1"
 sha2 = "0.11.0"
-gpui-kit = { version = "=0.12.0", features = ["tree-sitter", "tree-sitter-bash", "tree-sitter-javascript", "tree-sitter-sql"] }
+gpui-kit = { version = "=0.13.0", features = ["tree-sitter", "tree-sitter-bash", "tree-sitter-javascript", "tree-sitter-sql"] }
 async-channel = "2.5.0"
 rust-embed = { version = "=8.14.0", features = ["debug-embed"] }
 dirs = "7.0.0"

@@ -135,15 +135,12 @@ pub fn start_on(cx: &mut TestAppContext, dir: &Path, hooks: Option<TeamHooks>) -
         cx.update(|cx| dbento_app::team::install(hooks, cx));
     }
     let files = tempfile::tempdir().unwrap();
-    let (win, shell) = cx
-        .update(|cx| {
-            dbento_app::app::start(
-                super::services(files.path()),
-                Some(Target::Workspace(dir.into())),
-                cx,
-            )
-        })
-        .unwrap();
+    let (win, shell) = super::start(
+        cx,
+        super::services(files.path()),
+        Some(Target::Workspace(dir.into())),
+    )
+    .unwrap();
     super::present(cx, win, "connection-list");
     super::quiet_downloads(cx, &shell, files.path());
     TeamStarted { files, win, shell }

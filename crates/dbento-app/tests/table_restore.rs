@@ -1,7 +1,7 @@
 //! A table tab across a restart: its title, its explorer selection and its browse state.
 use crate::support;
 use crate::support::{Opened, label_of, launched, present, wait_real};
-use dbento_app::app::{AppPaths, SavedState, start};
+use dbento_app::app::{AppPaths, SavedState};
 use dbento_app::keymap::{RUN_STATEMENT_KEYS, plus_keys};
 use dbento_app::launch::Target;
 use dbento_app::persist::{load_json, save_json};
@@ -19,15 +19,12 @@ const BROWSED: &str =
 
 /// A second start on the same files and workspace: what the next launch sees.
 fn restart(cx: &mut TestAppContext, o: &Opened) -> (AnyWindowHandle, Entity<Shell>) {
-    let (win, shell) = cx
-        .update(|cx| {
-            start(
-                support::services(o.files.path()),
-                Some(Target::Workspace(o.fx.dir.path().into())),
-                cx,
-            )
-        })
-        .unwrap();
+    let (win, shell) = support::start(
+        cx,
+        support::services(o.files.path()),
+        Some(Target::Workspace(o.fx.dir.path().into())),
+    )
+    .unwrap();
     assert!(
         present(cx, win, "connection-list"),
         "the connection list shows"
@@ -243,6 +240,54 @@ fn enter_on_a_deferred_filter_loads_the_browse_with_it(cx: &mut TestAppContext) 
             want.into()
         ))
     );
+}
+
+#[gpui_kit::test]
+fn enter_on_a_refused_deferred_filter_shows_the_error_and_runs_nothing(cx: &mut TestAppContext) {
+    let o = filtered_and_sorted(cx);
+    let (win, shell) = restart(cx, &o);
+    let input = shell.read_with(cx, |s, cx| {
+        let pane = s.tab().unwrap().read(cx).results_pane().read(cx);
+        pane.filter_input().clone()
+    });
+    for (typed, error) in [
+        (
+            "Title = 'abc",
+            "the filter leaves a comment or quoted text open",
+        ),
+        (
+            "AlbumId = 1; DELETE FROM Album",
+            "the filter must stay inside one statement",
+        ),
+    ] {
+        cx.update_window(win, |_, w, cx| {
+            input.update(cx, |s, cx| s.set_value("", w, cx));
+            input.update(cx, |s, cx| s.focus(w, cx));
+            w.input(typed, cx);
+            w.press("enter", cx);
+        })
+        .unwrap();
+        // Either outcome settles: the refusal at once, or the wrong fallback run.
+        let model = shell.read_with(cx, |s, cx| s.tab().unwrap().read(cx).model().clone());
+        wait_real(cx, "the refusal or a run", |cx| {
+            model.read_with(cx, |m, _| m.filter_error().is_some() || m.run_id() > 0)
+        });
+        model.read_with(cx, |m, _| {
+            assert_eq!(m.filter_error(), Some(error), "{typed}");
+            assert_eq!(m.run_id(), 0, "{typed}: nothing runs");
+            assert_eq!(
+                m.deferred_target(),
+                Some(&album()),
+                "{typed}: still deferred"
+            );
+        });
+        assert!(present(cx, win, "browse-filter-error"), "{typed}");
+        assert_eq!(
+            filter_text(cx, &shell),
+            typed,
+            "{typed}: the typed text stays"
+        );
+    }
 }
 
 #[gpui_kit::test]

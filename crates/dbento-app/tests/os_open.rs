@@ -2,7 +2,7 @@
 use std::path::PathBuf;
 
 use crate::support;
-use dbento_app::app::{AppPaths, SavedState, start};
+use dbento_app::app::{AppPaths, SavedState};
 use dbento_app::launch::Target;
 use dbento_app::os_open::{self, OpenQueue, file_url_path, launch_target};
 use dbento_app::persist::save_json;
@@ -106,9 +106,7 @@ fn a_file_queued_before_start_opens_instead_of_the_last_workspace(cx: &mut TestA
     let q = OpenQueue::new();
     q.push(p.clone());
     let target = launch_target(None, q.take_latest());
-    let (_, shell) = cx
-        .update(|cx| start(support::services(files.path()), target, cx))
-        .unwrap();
+    let (_, shell) = support::start(cx, support::services(files.path()), target).unwrap();
     assert_eq!(
         shell.read_with(cx, |s, _| s.file().map(|f| f.path.clone())),
         Some(p)
@@ -146,4 +144,27 @@ fn a_drain_hands_the_newest_file_to_the_running_window(cx: &mut TestAppContext) 
         Some(p)
     );
     assert_eq!(q.take_latest(), None, "the drain took both");
+}
+
+#[gpui_kit::test]
+fn attaching_hands_over_a_file_queued_while_the_window_opened(cx: &mut TestAppContext) {
+    let o = support::launched(cx, "", "");
+    let q = OpenQueue::new();
+    cx.update(|cx| os_open::install(q.clone(), cx));
+    let d = tempfile::tempdir().unwrap();
+    let p = support::app_sqlite(d.path());
+    // The request lands after start-up read the queue but before the window is attached,
+    // so its wake finds no shell and leaves the path queued.
+    q.push(p.clone());
+    cx.update(os_open::drain);
+    let shell = o.shell.clone();
+    cx.update(|cx| os_open::attach(o.win, &shell, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        o.shell
+            .read_with(cx, |s, _| s.file().map(|f| f.path.clone())),
+        Some(p),
+        "attach must hand over a path queued before it"
+    );
+    assert_eq!(q.take_latest(), None, "attach drained the queue");
 }

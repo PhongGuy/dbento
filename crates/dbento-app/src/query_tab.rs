@@ -1312,9 +1312,18 @@ impl QueryTab {
                 state
             }
         };
-        // A recolour is a label change that keeps the session, so the displayed flags ask too.
-        if self.state != ConnState::Gone {
-            let (on, prod) = (self.conn.confirms_writes(), self.conn.is_production());
+        // A recolour keeps the session, so the displayed config's flags replace the session's.
+        // While the session differs, either config asking still asks.
+        let (c, s) = (&self.conn, &self.session_conn);
+        let flags = match self.state {
+            ConnState::Gone => None,
+            ConnState::Current => Some((c.confirms_writes(), c.is_production())),
+            ConnState::Changed { .. } => Some((
+                c.confirms_writes() || s.confirms_writes(),
+                c.is_production() || s.is_production(),
+            )),
+        };
+        if let Some((on, prod)) = flags {
             self.model.update(cx, |m, _| m.set_display(on, prod));
         }
         let fence = self.state.fence();
@@ -1410,6 +1419,8 @@ impl QueryTab {
                 };
                 self.model.update(cx, |m, cx| m.ask_params(ask, cx));
             }
+            // A restored table tab loads its target whatever its text holds.
+            Err(_) if self.model.update(cx, |m, cx| m.preempt_run(cx)) => {}
             Err(e) => {
                 self.param_warning = Some(e.to_string());
                 // The warning needs the window, which the model's observer brings.
