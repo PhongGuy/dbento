@@ -160,11 +160,13 @@ async fn a_commit_cut_off_mid_flight_is_unknown() {
     );
 }
 
-#[cfg(feature = "duckdb")]
+#[cfg(feature = "libsql")]
 #[tokio::test]
 async fn an_engine_without_the_capability_is_unsupported_and_unknown() {
-    let fx = crate::support::duckdb_fixture("", "");
-    let mut s = fx.session(SessionOptions::default()).await;
+    let fx = crate::support::lq("").await;
+    let mut s = fx
+        .session("rw", serde_json::json!({}), SessionOptions::default())
+        .await;
     assert!(matches!(s.begin().await, Err(TxnError::Unsupported)));
     assert!(matches!(s.commit().await, Err(TxnError::Unsupported)));
     assert_eq!(s.transaction_state(), TxnState::Unknown);
