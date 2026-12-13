@@ -73,6 +73,7 @@ fn classification(writes: Writes, unguarded: Vec<Unguarded>) -> Classification {
         unguarded,
         transaction_control: false,
         categories: Vec::new(),
+        session_only: false,
     }
 }
 

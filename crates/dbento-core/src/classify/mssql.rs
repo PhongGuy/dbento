@@ -1,12 +1,12 @@
 //! SQL Server batch classification over sqlparser's MsSqlDialect.
 
 use sqlparser::{
-    ast::{SetExpr, Statement},
+    ast::{Set, SetExpr, Statement},
     dialect::MsSqlDialect,
     parser::Parser,
 };
 
-use super::{body_writes, mysql_unguarded};
+use super::{body_writes, mysql_unguarded, sqlparser_transaction_only};
 use crate::{
     session::{Classification, Unguarded, Writes},
     tsql::{TsqlKind, tsql_tokens},
@@ -19,6 +19,7 @@ pub(crate) fn mssql_classification(batch: &str) -> Classification {
         unguarded: Vec::new(),
         transaction_control: transaction_control(batch),
         categories: Vec::new(),
+        session_only: false,
     };
     // A batch the parser rejects keeps `Unknown`, and its findings come from a keyword scan.
     match Parser::parse_sql(&MsSqlDialect {}, batch) {
@@ -31,10 +32,20 @@ pub(crate) fn mssql_classification(batch: &str) -> Classification {
             for statement in &statements {
                 find_unguarded(statement, &mut class);
             }
+            class.session_only = !statements.is_empty() && statements.iter().all(session_only);
         }
         Err(_) => class.unguarded = keyword_unguarded(batch),
     }
     class
+}
+
+/// Whether a parsed T-SQL statement only steers the transaction or sets a session option such
+/// as NOCOUNT; assigning a variable runs its expression, so it does not count.
+fn session_only(statement: &Statement) -> bool {
+    matches!(
+        statement,
+        Statement::Set(Set::SetSessionParam(_) | Set::SetTransaction { .. })
+    ) || sqlparser_transaction_only(statement)
 }
 
 /// Whether MsSqlDialect parses `batch` as exactly one query, the shape whose trailing items
