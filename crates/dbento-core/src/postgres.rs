@@ -1680,15 +1680,9 @@ impl PgDriver {
         Ok(self.txn_result(sent).await?)
     }
 
-    /// Settles before a transaction command, so the status byte is the last statement's. An
-    /// earlier statement's drain error is that statement's; only a lost session counts, and a
-    /// capped drain keeps its own reason.
+    /// Settles before a transaction command, so the status byte is the last statement's.
     async fn settle_for_txn(&self) -> Result<(), TxnError> {
-        match self.settle_session().await {
-            Err(ExecuteError::StoppedAtDrainCap) => Err(ExecuteError::StoppedAtDrainCap.into()),
-            Err(e) if e.closes_session() => Err(ExecuteError::SessionClosed.into()),
-            Ok(()) | Err(_) => Ok(()),
-        }
+        crate::txn::settled_for_txn(self.settle_session().await)
     }
 
     /// Whether a transaction block is open, read from the last ReadyForQuery status; `None`

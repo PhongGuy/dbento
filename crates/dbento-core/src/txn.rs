@@ -95,6 +95,17 @@ pub enum TxnError {
     Session(#[from] ExecuteError),
 }
 
+/// What a settle before a transaction command means for that command. An earlier statement's
+/// drain error is that statement's; only a lost session counts, and a capped drain keeps its
+/// own reason.
+pub(crate) fn settled_for_txn(settled: Result<(), ExecuteError>) -> Result<(), TxnError> {
+    match settled {
+        Err(ExecuteError::StoppedAtDrainCap) => Err(ExecuteError::StoppedAtDrainCap.into()),
+        Err(e) if e.closes_session() => Err(ExecuteError::SessionClosed.into()),
+        Ok(()) | Err(_) => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{TxnCell, TxnState};

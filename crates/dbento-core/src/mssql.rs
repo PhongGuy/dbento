@@ -327,15 +327,9 @@ impl MssqlDriver {
             .unwrap_or_else(|_| Err(ExecuteError::SessionClosed.into()))
     }
 
-    /// Settles before a transaction command, so the published state is the last batch's. An
-    /// earlier statement's drain error is that statement's; only a lost session counts, and a
-    /// capped drain keeps its own reason.
+    /// Settles before a transaction command, so the published state is the last batch's.
     async fn settle_for_txn(&mut self) -> Result<(), TxnError> {
-        match self.settle().await {
-            Err(ExecuteError::StoppedAtDrainCap) => Err(ExecuteError::StoppedAtDrainCap.into()),
-            Err(e) if e.closes_session() => Err(ExecuteError::SessionClosed.into()),
-            Ok(()) | Err(_) => Ok(()),
-        }
+        crate::txn::settled_for_txn(self.settle().await)
     }
 }
 

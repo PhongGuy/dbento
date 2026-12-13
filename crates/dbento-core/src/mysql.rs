@@ -784,14 +784,8 @@ impl MysqlDriver {
     }
 
     /// Settles before a transaction command, so the published state is the last statement's.
-    /// An earlier statement's drain error is that statement's; only a lost session counts, and
-    /// a capped drain keeps its own reason.
     async fn settle_for_txn(&self) -> Result<(), TxnError> {
-        match settle(&self.shared, &self.door, &self.cancel).await {
-            Err(ExecuteError::StoppedAtDrainCap) => Err(ExecuteError::StoppedAtDrainCap.into()),
-            Err(e) if e.closes_session() => Err(ExecuteError::SessionClosed.into()),
-            Ok(()) | Err(_) => Ok(()),
-        }
+        crate::txn::settled_for_txn(settle(&self.shared, &self.door, &self.cancel).await)
     }
 
     /// Runs Dbento's own catalog text on the session's connection after settling it, as every
