@@ -275,7 +275,7 @@ async fn a_batch_that_dooms_the_transaction_leaves_nothing_to_commit() {
     s.begin().await.unwrap();
     let errors = failures(&mut s, "BEGIN TRY INSERT dbo.t VALUES (1); INSERT dbo.t VALUES (1); END TRY BEGIN CATCH SELECT XACT_STATE() AS x; END CATCH").await;
     assert!(is_3998(&errors), "{errors:?}");
-    assert_eq!(s.transaction_state(), Idle);
+    assert_eq!(next_state(&mut s).await, Idle);
     assert!(matches!(s.commit().await, Err(TxnError::NotOpen)));
     assert_eq!(visible(&fx).await, "0");
 }

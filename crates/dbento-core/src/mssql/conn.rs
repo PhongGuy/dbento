@@ -695,7 +695,7 @@ async fn txn_command(
 
 /// Why a commit was refused when its probe read no count and state, as under `SET NOEXEC ON`.
 const UNREADABLE_PROBE: &str = "Dbento could not read the transaction's state, so COMMIT was not \
-                                sent; roll back or run COMMIT yourself";
+                                sent; run ROLLBACK or COMMIT yourself";
 
 /// Sends `sql` and reads its whole response; returns its first server error.
 async fn command_response(
