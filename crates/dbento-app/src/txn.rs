@@ -27,6 +27,11 @@ pub const COMMIT_UNKNOWN: &str = "The connection broke during COMMIT, so whether
 pub const NOTHING_OPEN: &str = "No transaction is open, so there is nothing to commit.";
 /// Why the mode cannot change while a transaction is open.
 pub const MODE_TXN_OPEN: &str = "Commit or roll back the open transaction first.";
+/// Added to the ended notice on MySQL, where DDL is the usual reason a transaction ends.
+pub const MYSQL_DDL_HINT: &str = "DDL commits on MySQL; use Auto mode for DDL scripts.";
+/// The mode switch's caveat on MySQL.
+pub const MYSQL_LOCK_TABLES: &str =
+    "Manual mode's START TRANSACTION releases LOCK TABLES; use Auto mode with LOCK TABLES.";
 
 /// The wall clock the idle timer reads; tests inject their own.
 pub type TxnClock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
@@ -392,6 +397,19 @@ pub fn mode_blocked(engine: Engine, read_only: bool, browses: bool) -> Option<St
     }
 }
 
+/// The mode switch's label and tooltip: why it is off, else an engine caveat, else none.
+pub fn mode_tip(engine: Engine, blocked: Option<String>) -> Option<String> {
+    blocked.or_else(|| (engine == Engine::Mysql).then(|| MYSQL_LOCK_TABLES.to_owned()))
+}
+
+/// The question's explanation for a statement that commits `statements` open statements.
+pub fn commits_text(statements: u64) -> String {
+    format!(
+        "This statement commits the open transaction ({}) and cannot be rolled back. Run it?",
+        statements_text(statements)
+    )
+}
+
 /// `m:ss`, or `h:mm:ss` from an hour.
 pub fn elapsed_text(d: Duration) -> String {
     let secs = d.as_secs();
@@ -435,12 +453,25 @@ pub fn lost_text(statements: u64) -> String {
 
 /// What the tab says when a manual run stopped before statement `stmt` (0-based) because
 /// the transaction had ended.
-pub fn ended_text(_engine: Engine, stmt: usize) -> String {
-    // Every engine shares this sentence for now; the engine is taken so one can add its own.
-    format!(
+pub fn ended_text(engine: Engine, stmt: usize) -> String {
+    let base = format!(
         "The transaction ended at statement {stmt}; statements {} onward did not run. Run them again to continue in a new transaction.",
         stmt + 1
-    )
+    );
+    // MySQL ends a transaction on DDL without a word, so its notice names the likely cause.
+    match engine {
+        Engine::Mysql => format!("{base} {MYSQL_DDL_HINT}"),
+        Engine::Postgres
+        | Engine::Sqlite
+        | Engine::Duckdb
+        | Engine::Dynamodb
+        | Engine::Mssql
+        | Engine::Mongodb
+        | Engine::Surrealdb
+        | Engine::Redis
+        | Engine::S3
+        | Engine::Libsql => base,
+    }
 }
 
 fn statements_text(n: u64) -> String {

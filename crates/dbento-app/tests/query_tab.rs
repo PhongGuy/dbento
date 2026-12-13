@@ -8,8 +8,9 @@ use dbento_app::query_tab::{
     READ_ONLY_REDIS_ACL_TOOLTIP, READ_ONLY_REDIS_BEST_EFFORT_TOOLTIP,
     READ_ONLY_REDIS_UNCONNECTED_TOOLTIP, READ_ONLY_SQLITE_TOOLTIP,
     READ_ONLY_SURREAL_BEST_EFFORT_TOOLTIP, READ_ONLY_SURREAL_UNCONNECTED_TOOLTIP,
-    READ_ONLY_SURREAL_VIEWER_TOOLTIP, confirm_explanation, confirm_title, editor_language,
-    prompt_language, read_only_badge_text, read_only_tooltip, read_only_tooltip_of, unguarded_ask,
+    READ_ONLY_SURREAL_VIEWER_TOOLTIP, commit_ask, confirm_explanation, confirm_title,
+    editor_language, prompt_language, read_only_badge_text, read_only_tooltip,
+    read_only_tooltip_of, unguarded_ask,
 };
 use dbento_app::result_body::{ErrorView, code_label};
 use dbento_core::{Engine, Unguarded};
@@ -640,4 +641,59 @@ fn cancel_on_production_runs_nothing(cx: &mut TestAppContext) {
         label_of(cx, o.win, ("statement-result", 0usize)).as_deref(),
         Some("skipped")
     );
+}
+
+#[test]
+fn the_commit_question_offers_cancel_and_run_anyway_only() {
+    let a = commit_ask(
+        2,
+        None,
+        false,
+        Engine::Mysql,
+        "my",
+        "ALTER TABLE t ADD y INT",
+    );
+    assert_eq!(
+        a.title.to_string(),
+        "This commits the open transaction on 'my'"
+    );
+    assert_eq!(
+        a.detail.as_ref().unwrap().to_string(),
+        dbento_app::txn::commits_text(2)
+    );
+    let ids: Vec<&str> = a.choices.iter().map(|c| c.id).collect();
+    assert_eq!(ids, ["confirm-skip", "confirm-run"]);
+    assert_eq!(a.choices[1].label.to_string(), "Run anyway");
+    assert!(a.choices[1].danger && !a.choices[0].danger);
+    let prod = commit_ask(1, None, true, Engine::Mysql, "my", "CREATE TABLE u (x INT)");
+    assert_eq!(
+        prod.detail.unwrap().to_string(),
+        format!(
+            "{} This runs on production.",
+            dbento_app::txn::commits_text(1)
+        )
+    );
+}
+
+#[test]
+fn an_unguarded_statement_that_also_commits_keeps_both_explanations() {
+    let a = commit_ask(
+        1,
+        Some(Unguarded::Drop),
+        false,
+        Engine::Mysql,
+        "my",
+        "DROP TABLE t",
+    );
+    assert_eq!(a.title.to_string(), confirm_title(Unguarded::Drop, "my"));
+    assert_eq!(
+        a.detail.unwrap().to_string(),
+        format!(
+            "{} {}",
+            dbento_app::txn::commits_text(1),
+            confirm_explanation(Some(Unguarded::Drop))
+        )
+    );
+    let ids: Vec<&str> = a.choices.iter().map(|c| c.id).collect();
+    assert_eq!(ids, ["confirm-skip", "confirm-run"]);
 }
