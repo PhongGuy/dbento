@@ -254,6 +254,54 @@ fn a_recolour_to_red_asks_before_the_next_write_without_a_reconnect(cx: &mut Tes
     assert_eq!(o.fx.count("SELECT count(*) FROM t WHERE x = 2"), 0);
 }
 
+/// Recolours or relabels the red `lite` to `lite_extra` while its tab stays open, runs an
+/// UPDATE, and returns whether it parked on a question before the write landed.
+fn asks_after_relabel_from_red(cx: &mut TestAppContext, lite_extra: &str) -> bool {
+    let o = opened(
+        cx,
+        "CREATE TABLE t(x); INSERT INTO t VALUES (1);",
+        "color = \"red\"",
+        0,
+    );
+    rewrite(&o.fx, lite_extra, "");
+    reload(cx, o.win);
+    assert_eq!(
+        tab_state(cx, &o),
+        ConnState::Current,
+        "a label keeps the session"
+    );
+    o.run(cx, "UPDATE t SET x = 2 WHERE x = 1");
+    let m = o.model(cx);
+    wait_real(cx, "the run or a question", |cx| {
+        present(cx, o.win, "confirm-skip") || m.read_with(cx, |m, _| !m.running())
+    });
+    let asked = present(cx, o.win, "confirm-skip");
+    if !asked {
+        assert_eq!(
+            o.fx.count("SELECT count(*) FROM t WHERE x = 2"),
+            1,
+            "the write landed"
+        );
+    }
+    asked
+}
+
+#[gpui_kit::test]
+fn a_recolour_from_red_to_green_writes_without_asking(cx: &mut TestAppContext) {
+    assert!(
+        !asks_after_relabel_from_red(cx, "color = \"green\""),
+        "a green connection does not ask"
+    );
+}
+
+#[gpui_kit::test]
+fn confirm_writes_false_on_an_open_red_tab_writes_without_asking(cx: &mut TestAppContext) {
+    assert!(
+        !asks_after_relabel_from_red(cx, "color = \"red\"\nconfirm_writes = false"),
+        "confirm_writes = false does not ask"
+    );
+}
+
 #[gpui_kit::test]
 fn a_switch_from_red_to_a_plain_connection_writes_without_asking(cx: &mut TestAppContext) {
     let o = opened(

@@ -213,6 +213,13 @@ pub struct PendingConfirm {
     pub production: bool,
 }
 
+/// The write flags a tab set with [`TabModel::set_display`].
+#[derive(Clone, Copy)]
+struct DisplayFlags {
+    confirms_writes: bool,
+    production: bool,
+}
+
 /// What a discard question holds back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Discard {
@@ -475,10 +482,9 @@ pub struct TabModel {
     /// Why a table tab on an engine that cannot edit rows runs as a plain query.
     not_editable: Option<String>,
     filter_error: Option<String>,
-    /// The displayed config's write confirmation and production flags. A recolour is a label
-    /// change that keeps the session, so the spec's config alone can lag behind the screen.
-    display_confirms: bool,
-    display_production: bool,
+    /// The write confirmation and production flags the owning tab settled on; until it sets
+    /// them, the spec's config decides. A recolour keeps the session, so the spec's can be stale.
+    display: Option<DisplayFlags>,
     /// Staged edits of the browse result, keyed by result row.
     edits: StagedEdits,
     /// Undo and redo steps of `edits`.
@@ -682,8 +688,7 @@ impl TabModel {
             target_landed: None,
             not_editable: None,
             filter_error: None,
-            display_confirms: false,
-            display_production: false,
+            display: None,
             edits: StagedEdits::default(),
             edit_history: EditHistory::default(),
             save: SaveState::Idle,
@@ -941,30 +946,36 @@ impl TabModel {
         cx.notify();
     }
 
-    /// Records the displayed config's flags; either side asking makes the tab ask.
+    /// Sets the flags this tab's writes follow from now on, in place of the spec's config.
     pub fn set_display(&mut self, confirms_writes: bool, production: bool) {
-        self.display_confirms = confirms_writes;
-        self.display_production = production;
+        self.display = Some(DisplayFlags {
+            confirms_writes,
+            production,
+        });
     }
 
-    /// Whether a write on this tab's connection asks first, from the displayed or spec config.
+    /// Whether a write on this tab's connection asks first.
     pub fn confirms_writes(&self) -> bool {
-        self.display_confirms
-            || self
+        match self.display {
+            Some(d) => d.confirms_writes,
+            None => self
                 .spec
                 .workspace
                 .connection(&self.spec.connection)
-                .is_some_and(|c| c.confirms_writes())
+                .is_some_and(|c| c.confirms_writes()),
+        }
     }
 
-    /// Whether this tab's connection is production, from the displayed or spec config.
+    /// Whether this tab's connection is production.
     pub fn is_production(&self) -> bool {
-        self.display_production
-            || self
+        match self.display {
+            Some(d) => d.production,
+            None => self
                 .spec
                 .workspace
                 .connection(&self.spec.connection)
-                .is_some_and(|c| c.is_production())
+                .is_some_and(|c| c.is_production()),
+        }
     }
 
     /// Asks the runner for one more batch of the parked result; a no-op unless `has_more`.
