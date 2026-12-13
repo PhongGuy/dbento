@@ -206,11 +206,10 @@ fn a_refused_tls_ca_file_names_the_urls_host() {
     let ws = crate::Workspace::open(dir.path()).unwrap();
     let conn = ws.declared("t").unwrap();
     let ca = crate::ca::read_ca(conn).unwrap();
-    match Client::new(conn, None, ca.as_ref()) {
-        Err(crate::ConnectError::TlsFile { host, setting, .. }) => {
-            assert_eq!(host, "db.example.com");
-            assert_eq!(setting, crate::TlsSetting::Ca);
-        }
-        other => panic!("{:?}", other.err()),
-    }
+    let e = Client::new(conn, None, ca.as_ref()).err().expect("refused");
+    let crate::ConnectError::TlsFile { host, setting, .. } = e else {
+        panic!("{e:?}");
+    };
+    assert_eq!(host, "db.example.com");
+    assert_eq!(setting, crate::TlsSetting::Ca);
 }

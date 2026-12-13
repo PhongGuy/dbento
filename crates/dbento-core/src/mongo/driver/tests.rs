@@ -481,20 +481,20 @@ fn the_drivers_tls_file_refusals_name_the_setting_and_keep_the_path_apart() {
         ),
     ];
     for (message, want, file, why) in cases {
-        match name_tls_file(tls(message), Some(ca), Some(key)) {
-            ConnectError::TlsFile {
-                host,
-                setting,
-                path,
-                reason,
-            } => {
-                assert_eq!(host, "h");
-                assert_eq!(setting, want, "{message}");
-                assert_eq!(path, file, "{message}");
-                assert_eq!(reason, why, "{message}");
-            }
-            other => panic!("{message}: {other:?}"),
-        }
+        let named = name_tls_file(tls(message), Some(ca), Some(key));
+        let ConnectError::TlsFile {
+            host,
+            setting,
+            path,
+            reason,
+        } = named
+        else {
+            panic!("{message}: {named:?}");
+        };
+        assert_eq!(host, "h");
+        assert_eq!(setting, want, "{message}");
+        assert_eq!(path, file, "{message}");
+        assert_eq!(reason, why, "{message}");
     }
     // Any other TLS text, such as a handshake failure, passes through untouched.
     let kept = name_tls_file(
