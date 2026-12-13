@@ -132,7 +132,8 @@ fn open(
             )
         })
     });
-    // The bench's clock starts once the window exists, so the open never counts as a frame.
+    // The bench is built once the window exists; the clock that counts resets when the
+    // warmup ends, so neither the open nor the warm frames are measured.
     cx.spawn(async move |cx| {
         let (handle, shell) = opening.await.map_err(|e| e.to_string())?;
         cx.update(|cx| {

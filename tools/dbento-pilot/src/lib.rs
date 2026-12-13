@@ -92,7 +92,7 @@ impl PilotApp for Dbento {
             team_hooks(&dir, std::env::var(TEAM_TOKEN_VAR).ok().as_deref()),
             cx,
         );
-        // The host holds this task until the window resolves; dropping it would cancel the open.
+        // Awaited so that a failure to open the window reaches the host as the launch result.
         let opening = start(services, target, cx);
         cx.spawn(async move |_| Ok(opening.await?.0))
     }
