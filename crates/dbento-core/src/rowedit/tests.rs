@@ -1515,3 +1515,44 @@ async fn reread_refuses_an_engine_that_cannot_edit_rows_before_connecting() {
         "{err:?}"
     );
 }
+
+#[test]
+fn check_filter_refuses_exactly_what_browse_sql_refuses_for_a_filter() {
+    let filters = [
+        "id > 1",
+        "name = 'x",
+        "id > 1) /*",
+        "id > 1 /* note",
+        "id > 1) --\n/*",
+        "id > 1 /* note */",
+        "id > 1 -- note",
+        "name = 'a''b'",
+        "name = $$x",
+        "name = $q$x$$y$q$",
+        "1=1; DELETE FROM t",
+        "1=1); DELETE FROM t; SELECT (1",
+        "id = 1;",
+        "id <> 0 OR 'a;b' = 'a;b'",
+        "",
+    ];
+    for target in [pg(), pg_locator(), lite(), my()] {
+        for filter in filters {
+            let browse = Browse::new(Some(filter.to_owned()), None);
+            assert_eq!(
+                check_filter(target.engine(), filter),
+                browse_sql(&target, &browse).map(|_| ()),
+                "{:?} {filter:?}",
+                target.engine()
+            );
+        }
+    }
+    // SQL Server's browse is refused unfiltered, so no filter is blamed for it.
+    assert!(browse_sql(&ms(), &Browse::default()).is_err());
+    for filter in filters {
+        assert_eq!(check_filter(Engine::Mssql, filter), Ok(()), "{filter:?}");
+    }
+    assert_eq!(
+        check_filter(Engine::Sqlite, "name = 'abc"),
+        Err(BrowseError::Unterminated)
+    );
+}

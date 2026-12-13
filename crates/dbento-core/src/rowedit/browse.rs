@@ -168,7 +168,24 @@ pub fn browse_sql(target: &EditTarget, browse: &Browse) -> Result<String, Browse
     if !order.is_empty() {
         sql.push_str(&format!("\nORDER BY {}", order.join(", ")));
     }
-    if statement_ranges(engine, &sql).len() != 1 {
+    one_statement(engine, &sql)?;
+    Ok(sql)
+}
+
+/// The refusal [`browse_sql`] gives `filter` on an `engine` target, checked before a table is
+/// described, against a stand-in browse. Only the filter is blamed: on an engine whose browse
+/// is refused even unfiltered, every filter passes here and the browse fails on its own.
+pub fn check_filter(engine: Engine, filter: &str) -> Result<(), BrowseError> {
+    let base = "SELECT *\nFROM t";
+    if filter.trim().is_empty() || one_statement(engine, base).is_err() {
+        return Ok(());
+    }
+    one_statement(engine, &format!("{base}\nWHERE (\n{filter}\n)"))
+}
+
+// Refuses `sql` unless the engine's splitter reads it as exactly one statement.
+fn one_statement(engine: Engine, sql: &str) -> Result<(), BrowseError> {
+    if statement_ranges(engine, sql).len() != 1 {
         return Err(BrowseError::MultipleStatements);
     }
     // A filter that leaves a comment or quote open would swallow whatever follows it, so a
@@ -176,7 +193,7 @@ pub fn browse_sql(target: &EditTarget, browse: &Browse) -> Result<String, Browse
     if statement_ranges(engine, &format!("{sql};\nSELECT 1")).len() != 2 {
         return Err(BrowseError::Unterminated);
     }
-    Ok(sql)
+    Ok(())
 }
 
 /// `col = literal AND ...` with quoted columns and untyped literals, so the server resolves
