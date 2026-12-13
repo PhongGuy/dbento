@@ -124,6 +124,11 @@ fn tls_defaults_to_off_only_for_loopback_and_sockets() {
     for (host, extra, want) in [
         ("localhost", "", TlsMode::Off),
         ("::1", "", TlsMode::Off),
+        ("[::1]", "", TlsMode::Off),
+        ("localhost.", "", TlsMode::Off),
+        ("LocalHost.", "", TlsMode::Off),
+        ("localhost.evil.com", "", TlsMode::Verify),
+        ("[::1].x", "", TlsMode::Verify),
         ("localhost", "tls = \"verify\"\n", TlsMode::Verify),
     ] {
         let toml = format!(
@@ -134,6 +139,50 @@ fn tls_defaults_to_off_only_for_loopback_and_sockets() {
             ws.unwrap().declared("l").unwrap().tls(),
             Some(want),
             "{host} {extra}"
+        );
+    }
+}
+
+#[test]
+fn only_real_loopback_spellings_count_as_local() {
+    for host in [
+        "localhost",
+        "LOCALHOST",
+        "localhost.",
+        "Localhost.",
+        "127.0.0.1",
+        "127.255.0.9",
+        "::1",
+        "[::1]",
+        "[0:0:0:0:0:0:0:1]",
+        "/var/run/postgresql",
+    ] {
+        assert!(
+            dbento_workspace::is_local_host(host),
+            "{host} should be local"
+        );
+    }
+    for host in [
+        "localhost.evil.com",
+        "evil.localhost",
+        "localhost..",
+        ".localhost",
+        "localhost:5432",
+        "[::1].x",
+        "[::1]:5432",
+        "[::1",
+        "::1]",
+        "[[::1]]",
+        "[127.0.0.1]",
+        "[::2]",
+        "128.0.0.1",
+        "127.0.0.1.",
+        "",
+        "db.example.com",
+    ] {
+        assert!(
+            !dbento_workspace::is_local_host(host),
+            "{host} must not be local"
         );
     }
 }

@@ -565,6 +565,47 @@ async fn auto_mode_asks_before_ddl_commits_an_open_transaction() {
     }
 }
 
+// A typed BEGIN skips the production write question as transaction control, but it still
+// commits the open block on MySQL, so the implicit-commit question must win.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_typed_begin_on_production_still_asks_before_committing_the_open_block() {
+    for (label, db, _dir, r) in my_runners().await {
+        let ev = r.events();
+        let mut cmd = run_cmd(
+            2,
+            "START TRANSACTION; INSERT INTO t VALUES (1); BEGIN",
+            None,
+        );
+        if let Command::Run { confirm_writes, .. } = &mut cmd {
+            *confirm_writes = true;
+        }
+        r.send(cmd);
+        let (seen, _) =
+            until_event(&ev, |e| matches!(e, Event::NeedsConfirm { run_id: 2, .. })).await;
+        assert_eq!(
+            question(&seen),
+            (1, None),
+            "{label}: only the INSERT writes"
+        );
+        r.send(Command::Confirm { run_id: 2, stmt: 1 });
+        let (seen, _) =
+            until_event(&ev, |e| matches!(e, Event::NeedsConfirm { run_id: 2, .. })).await;
+        assert_eq!(question(&seen), (2, Some(2)), "{label}");
+        assert!(
+            matches!(seen.last(), Some(Event::NeedsConfirm { write: None, .. })),
+            "{label}: BEGIN is no write: {seen:?}"
+        );
+        r.send(Command::Skip { run_id: 2, stmt: 2 });
+        run_done(&ev, 2).await;
+        assert_eq!(
+            db.scalar("SELECT COUNT(*) FROM t").await.as_deref(),
+            Some("0"),
+            "{label}"
+        );
+        r.send(Command::Rollback);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn ddl_first_in_a_manual_run_does_not_ask() {
     for (label, _db, _dir, r) in my_runners().await {

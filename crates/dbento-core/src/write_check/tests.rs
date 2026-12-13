@@ -18,6 +18,7 @@ fn literal(writes: Writes) -> Classification {
         transaction_control: false,
         categories: Vec::new(),
         implicit_commit: false,
+        session_only: false,
     }
 }
 
@@ -232,4 +233,127 @@ fn a_mariadb_analyze_names_the_statement_it_runs() {
         ask(Engine::Postgres, "ANALYZE VERBOSE t"),
         Some(WriteQuestion::new("ANALYZE", false))
     );
+}
+
+fn mssql(sql: &str) -> Option<WriteQuestion> {
+    write_question(
+        Engine::Mssql,
+        sql,
+        &crate::classify::mssql::mssql_classification(sql),
+    )
+}
+
+#[test]
+fn postgres_transaction_control_and_session_settings_ask_nothing() {
+    for sql in [
+        "BEGIN",
+        "begin isolation level serializable",
+        "START TRANSACTION READ WRITE",
+        "COMMIT",
+        "END",
+        "ROLLBACK",
+        "ABORT",
+        "SAVEPOINT s",
+        "RELEASE SAVEPOINT s",
+        "ROLLBACK TO SAVEPOINT s",
+        "-- go\nSET search_path = app, public",
+        "SET LOCAL statement_timeout = '5s'",
+        "SET TIME ZONE 'UTC'",
+        "RESET ALL",
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+        "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+        "SET ROLE app_writer",
+        "BEGIN; SET LOCAL lock_timeout = '1s'",
+    ] {
+        assert_eq!(pg(sql), None, "{sql}");
+    }
+}
+
+#[test]
+fn postgres_still_asks_when_a_control_statement_shares_a_unit_with_a_write() {
+    for sql in [
+        "BEGIN; DELETE FROM t WHERE id = 1",
+        "SET x.y = 1; UPDATE t SET a = 1 WHERE id = 2",
+        "COMMIT PREPARED 'tx'",
+        "ROLLBACK PREPARED 'tx'",
+        "PREPARE TRANSACTION 'tx'",
+        "ALTER SYSTEM SET work_mem = '64MB'",
+        "DISCARD ALL",
+        "CREATE TABLE t (id int)",
+    ] {
+        assert!(pg(sql).is_some(), "{sql}");
+    }
+}
+
+#[test]
+fn mysql_transaction_control_and_session_settings_ask_nothing() {
+    for sql in [
+        "BEGIN",
+        "START TRANSACTION",
+        "COMMIT",
+        "ROLLBACK",
+        "SAVEPOINT s",
+        "RELEASE SAVEPOINT s",
+        "ROLLBACK TO SAVEPOINT s",
+        "# go\nSET autocommit = 0",
+        "SET SESSION sql_mode = 'STRICT_ALL_TABLES'",
+        "SET @a = 1, @b = 'x'",
+        "SET NAMES utf8mb4",
+        "SET time_zone = '+00:00'",
+        "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        "SET SESSION TRANSACTION READ WRITE",
+        "SET foreign_key_checks = OFF",
+    ] {
+        assert_eq!(mysql(sql), None, "{sql}");
+    }
+}
+
+#[test]
+fn mysql_still_asks_for_server_wide_settings_and_settings_that_run_code() {
+    for sql in [
+        "SET GLOBAL max_connections = 500",
+        "SET PERSIST max_connections = 500",
+        "SET PERSIST_ONLY max_connections = 500",
+        "SET @@global.max_connections = 500",
+        "SET @@persist.max_connections = 500",
+        "SET GLOBAL TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+        "SET @a = f()",
+        "SET @a = (SELECT x FROM t)",
+        "/*!80000 SET GLOBAL max_connections = 500*/",
+        "BEGIN; DELETE FROM t WHERE id = 1",
+        "LOCK TABLES t WRITE",
+        "XA START 'x'",
+        "SET PASSWORD = 'x'",
+        "SET PASSWORD FOR app = 'x'",
+    ] {
+        assert!(mysql(sql).is_some(), "{sql}");
+    }
+}
+
+#[test]
+fn sql_server_transaction_control_and_session_settings_ask_nothing() {
+    for sql in [
+        "BEGIN TRANSACTION",
+        "BEGIN TRAN",
+        "COMMIT",
+        "COMMIT TRANSACTION",
+        "ROLLBACK",
+        "SET NOCOUNT ON",
+        "SET XACT_ABORT ON",
+        "SET TRANSACTION ISOLATION LEVEL SNAPSHOT",
+    ] {
+        assert_eq!(mssql(sql), None, "{sql}");
+    }
+}
+
+#[test]
+fn sql_server_still_asks_for_blocks_variables_and_unread_batches() {
+    for sql in [
+        "BEGIN UPDATE t SET a = 1 WHERE id = 1 END",
+        "BEGIN TRANSACTION; UPDATE t SET a = 1 WHERE id = 1",
+        "SET NOCOUNT ON; DELETE FROM t WHERE id = 1",
+        "frobnicate everything",
+    ] {
+        assert!(mssql(sql).is_some(), "{sql}");
+    }
 }

@@ -108,6 +108,7 @@ fn class(writes: Writes) -> Classification {
         transaction_control: false,
         categories: Vec::new(),
         implicit_commit: false,
+        session_only: false,
     }
 }
 

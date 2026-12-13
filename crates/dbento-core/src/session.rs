@@ -304,6 +304,9 @@ pub struct Classification {
     /// MySQL and MariaDB commit any open transaction before running the statement. Set only
     /// by the MySQL classifier; false on every other engine.
     pub implicit_commit: bool,
+    /// Every statement only controls the transaction or sets a session setting, so it changes
+    /// no data and no schema; false whenever the classifier cannot tell.
+    pub session_only: bool,
 }
 
 pub use dbento_workspace::{Capabilities, QueryLanguage, ReadOnlyEnforcement};
