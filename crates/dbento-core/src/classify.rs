@@ -62,6 +62,7 @@ pub(crate) fn mysql_counts_rows(sql: &str) -> bool {
 
 /// `leading_keyword` with MySQL's comments: `#` lines, `--` only when whitespace, a control
 /// character or the end follows, and `/* */` except `/*!` and `/*+`, which are code.
+/// The keyword is always a slice of `sql`, empty at its end when a comment runs to the end.
 pub(crate) fn mysql_leading_keyword(sql: &str) -> &str {
     let mut rest = sql;
     loop {
@@ -70,9 +71,11 @@ pub(crate) fn mysql_leading_keyword(sql: &str) -> &str {
         let line = b.first() == Some(&b'#')
             || (rest.starts_with("--") && crate::ranges::mysql_dashes_comment(b.get(2)));
         if line {
-            rest = rest.find('\n').map_or("", |i| &rest[i..]);
+            rest = rest.find('\n').map_or(&rest[rest.len()..], |i| &rest[i..]);
         } else if rest.starts_with("/*") && !matches!(b.get(2), Some(b'!' | b'+')) {
-            rest = rest[2..].find("*/").map_or("", |i| &rest[i + 4..]);
+            rest = rest[2..]
+                .find("*/")
+                .map_or(&rest[rest.len()..], |i| &rest[i + 4..]);
         } else {
             break;
         }
@@ -1641,5 +1644,31 @@ mod mysql_tests {
         );
         assert_eq!(c.writes, Writes::Unknown, "the parser must reject the text");
         assert!(c.implicit_commit, "keyword reading");
+    }
+
+    #[test]
+    fn a_comment_running_to_the_end_after_a_keyword_is_not_a_commit() {
+        for sql in [
+            "SET # c",
+            "SET /* open",
+            "CREATE OR # c",
+            "CREATE OR REPLACE /* open",
+            "CREATE -- c",
+            "DROP # c",
+            "START /* open",
+            "LOCK -- c",
+            "SET SESSION # c",
+            "SET LOCAL /* open",
+            "SET @@",
+            "SET @@session.",
+            "SET autocommit",
+            "SET autocommit =",
+            "SET autocommit = # c",
+            "/* open",
+            "# only",
+        ] {
+            let ddl = ["CREATE", "DROP"].iter().any(|w| sql.starts_with(w));
+            assert_eq!(commits(sql), ddl, "{sql}");
+        }
     }
 }
