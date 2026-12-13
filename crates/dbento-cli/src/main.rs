@@ -8,6 +8,7 @@ mod download;
 mod exec;
 mod export_sink;
 mod import;
+mod import_data;
 mod interrupt;
 mod json;
 mod mcp;
@@ -102,6 +103,9 @@ enum Command {
     /// Download one S3 object to a file, refusing to overwrite it unless `--force` is given.
     #[cfg(feature = "s3")]
     Download(download::DownloadArgs),
+    /// Import a CSV, JSON or JSON Lines file into a table in one transaction, then commit or
+    /// roll back.
+    ImportData(import_data::ImportDataArgs),
     /// Import connections and saved queries from another tool.
     Import {
         #[command(subcommand)]
@@ -536,6 +540,13 @@ async fn run(cli: Cli) -> anyhow::Result<Exit> {
                 .resolve(args.conn())
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             return download::download(&ws, &config, &args).await;
+        }
+        Command::ImportData(args) => {
+            let ws = open_workspace(cli.workspace.as_deref())?;
+            let config = ws
+                .resolve(args.conn())
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            return import_data::import_data(&ws, &config, &args).await;
         }
         Command::Import {
             source: ImportSource::Datagrip(args),

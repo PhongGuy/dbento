@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use dbento_core::export::{ExportFormatKind, InsertTarget};
 use dbento_core::{
     CancelHandle, Classification, ColumnInfo, ConnectError, ConnectionConfig, Engine, ExecuteError,
-    Limits, Outcome, ParamValues, ReadOnlyEnforcement, RelationRef, ResultBatch, Session,
+    Limits, Outcome, ParamValues, ReadOnlyEnforcement, RelationRef, ResultBatch, Secret, Session,
     SessionOptions, Workspace, connect, default_schema, proxy_password_env_var, proxy_secret_for,
     read_only_residual, release_secret, resolve_key_passphrase, result_ranges, single_source,
     ssh_secrets_for, statement_count, write_question,
@@ -246,14 +246,32 @@ impl std::error::Error for Interrupted {}
 pub(crate) async fn open(
     ws: &Workspace,
     conn: &ConnectionConfig,
-    mut options: SessionOptions,
+    options: SessionOptions,
     interrupt: &Interrupt,
 ) -> anyhow::Result<Session> {
+    let (secret, options) = connect_inputs(ws, conn, options)?;
+    let supplied = secret.is_some();
+    let connected = tokio::select! {
+        r = connect(ws, conn, secret, options) => r,
+        () = interrupt.wait() => {
+            eprintln!("interrupted");
+            return Err(Interrupted.into());
+        }
+    };
+    connected.map_err(|e| explain_connect(ws, conn, e, supplied))
+}
+
+/// The secret and session options a connect of `conn` needs: its password, TLS key
+/// passphrase, SSH and proxy secrets, from the keychain or the environment.
+pub(crate) fn connect_inputs(
+    ws: &Workspace,
+    conn: &ConnectionConfig,
+    mut options: SessionOptions,
+) -> anyhow::Result<(Option<Secret>, SessionOptions)> {
     let store = crate::secret::store();
     let targets = crate::secret::env_targets();
     let released = release_secret(ws, conn, &store, &|v| std::env::var(v).ok(), &targets)
         .map_err(crate::secret::explain)?;
-    let secret = released.secret;
     options.ca = released.ca;
     options.key_passphrase = resolve_key_passphrase(ws, conn, &store, &|v| std::env::var(v).ok())?;
     options.ssh_env = crate::ssh::ssh_env();
@@ -267,46 +285,44 @@ pub(crate) async fn open(
     }
     options.proxy_secret = proxy_secret_for(ws, conn, &store, &|v| std::env::var(v).ok(), &targets)
         .map_err(crate::secret::explain)?;
-    let supplied = secret.is_some();
-    let connected = tokio::select! {
-        r = connect(ws, conn, secret, options) => r,
-        () = interrupt.wait() => {
-            eprintln!("interrupted");
-            return Err(Interrupted.into());
-        }
+    Ok((released.secret, options))
+}
+
+/// A failed connect of `conn` with the fix the user needs, when one is known; `supplied` says
+/// whether a secret was sent, since only a missing one gets the hint on how to store it.
+pub(crate) fn explain_connect(
+    ws: &Workspace,
+    conn: &ConnectionConfig,
+    e: ConnectError,
+    supplied: bool,
+) -> anyhow::Error {
+    // An unknown host key needs trusting whatever the secrets were, so it comes first.
+    if let ConnectError::SshHostKeyUnknown { key, .. } = &e {
+        let hint = format!(
+            "check {} with the server's admin, then run `dbento ssh trust {}`",
+            key.fingerprint(),
+            conn.name()
+        );
+        return crate::secret::with_hint(e, Some(hint));
+    }
+    // A refused or missing proxy login is fixed the same way whether a password was found.
+    if let ConnectError::ProxyAuth { .. } = &e {
+        let owner = conn.secret_owner();
+        let hint = format!(
+            "store it with `dbento secret set {owner} --proxy-password` or set {}",
+            proxy_password_env_var(owner)
+        );
+        return crate::secret::with_hint(e, Some(hint));
+    }
+    if let ConnectError::SshPromptUnavailable { .. } = &e {
+        return anyhow::anyhow!("{e}; run it in a terminal or open the connection in the Dbento app");
+    }
+    let hint = if supplied {
+        None
+    } else {
+        crate::secret::connect_hint(ws, conn, &crate::secret::store())
     };
-    connected.map_err(|e| {
-        // An unknown host key needs trusting whatever the secrets were, so it comes first.
-        if let ConnectError::SshHostKeyUnknown { key, .. } = &e {
-            let hint = format!(
-                "check {} with the server's admin, then run `dbento ssh trust {}`",
-                key.fingerprint(),
-                conn.name()
-            );
-            return crate::secret::with_hint(e, Some(hint));
-        }
-        // A refused or missing proxy login is fixed the same way whether a password was found.
-        if let ConnectError::ProxyAuth { .. } = &e {
-            let owner = conn.secret_owner();
-            let hint = format!(
-                "store it with `dbento secret set {owner} --proxy-password` or set {}",
-                proxy_password_env_var(owner)
-            );
-            return crate::secret::with_hint(e, Some(hint));
-        }
-        if let ConnectError::SshPromptUnavailable { .. } = &e {
-            return anyhow::anyhow!(
-                "{e}; run it in a terminal or open the connection in the Dbento app"
-            );
-        }
-        // Only a missing secret gets the hint; a wrong one is the server's to report.
-        let hint = if supplied {
-            None
-        } else {
-            crate::secret::connect_hint(ws, conn, &store)
-        };
-        crate::secret::with_hint(e, hint)
-    })
+    crate::secret::with_hint(e, hint)
 }
 
 /// What one run executes, and on which connection.
