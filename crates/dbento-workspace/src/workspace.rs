@@ -123,6 +123,7 @@ impl Engine {
                 file: true,
                 server_cancel: true,
                 table_definition: true,
+                manual_transactions: true,
                 ..none
             },
             Engine::Mongodb => Capabilities {

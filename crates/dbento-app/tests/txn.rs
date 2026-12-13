@@ -250,10 +250,10 @@ fn the_switch_names_why_it_is_off() {
         Some(MODE_BROWSE)
     );
     assert_eq!(
-        mode_blocked(Engine::Duckdb, false, false),
+        mode_blocked(Engine::Libsql, false, false),
         Some(format!(
             "Manual transactions are not available on {} yet.",
-            Engine::Duckdb.name()
+            Engine::Libsql.name()
         ))
     );
 }
