@@ -1365,6 +1365,8 @@ impl QueryTab {
                 };
                 self.model.update(cx, |m, cx| m.ask_params(ask, cx));
             }
+            // A restored table tab loads its target whatever its text holds.
+            Err(_) if self.model.update(cx, |m, cx| m.preempt_run(cx)) => {}
             Err(e) => {
                 self.param_warning = Some(e.to_string());
                 // The warning needs the window, which the model's observer brings.

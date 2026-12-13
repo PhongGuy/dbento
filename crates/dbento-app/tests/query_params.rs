@@ -1,7 +1,7 @@
 //! The parameter prompt: one row per placeholder, Escape cancels, values bind and are remembered.
 use crate::support::{Opened, click_id, fixture, label_of, opened, present, ready, wait_real};
 use dbento_app::tab_model::Discard;
-use dbento_core::{CellRef, ParamName, ParamValue, ParamValues};
+use dbento_core::{Browse, CellRef, ParamName, ParamValue, ParamValues, RelationRef};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
 
@@ -110,6 +110,20 @@ fn a_gap_warns_and_runs_nothing(cx: &mut TestAppContext) {
         m.read_with(cx, |m, _| !m.running() && m.results().is_empty()),
         "nothing ran"
     );
+}
+
+#[gpui_kit::test]
+fn a_restored_table_tab_with_unnumbered_placeholders_loads_its_table(cx: &mut TestAppContext) {
+    let o = opened(cx, T, "", 0);
+    let m = o.model(cx);
+    let rel = RelationRef::new("main", "t");
+    m.update(cx, |m, cx| m.defer_target(rel, Browse::default(), cx));
+    o.run(cx, "SELECT * FROM t WHERE x = ?3");
+    assert!(!present(cx, o.win, "notice"), "no placeholder warning");
+    wait_real(cx, "the browse", |cx| {
+        m.read_with(cx, |m, _| m.browse().is_some() && !m.running())
+    });
+    assert!(m.read_with(cx, |m, _| m.deferred_target().is_none()));
 }
 
 #[gpui_kit::test]
