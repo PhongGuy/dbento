@@ -631,9 +631,9 @@ pub fn prompt_detail(affected: u64) -> String {
     format!("Affects {affected} {rows}. Locks are held until you choose.")
 }
 
-/// The apply prompt's note on a production connection, with its leading space.
-pub fn production_note(connection: &str) -> String {
-    format!(" Commits on production '{connection}'.")
+/// The apply prompt's title suffix on a production connection, with its leading space.
+pub fn on_production(connection: &str) -> String {
+    format!(" on production '{connection}'")
 }
 
 /// The first `PREVIEW_LINES` statements of `sql` (one per line), then a count of the rest,
