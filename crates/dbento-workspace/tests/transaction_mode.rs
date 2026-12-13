@@ -43,7 +43,6 @@ fn an_unknown_word_or_type_is_a_parse_error() {
 #[test]
 fn manual_is_invalid_on_every_engine_without_the_capability() {
     for body in [
-        "engine = \"mssql\"\nhost = \"h\"\nuser = \"u\"\n",
         "engine = \"mongodb\"\nuri = \"mongodb://app@localhost:27017/app?authSource=admin\"\n",
         "engine = \"surrealdb\"\nhost = \"h\"\nnamespace = \"n\"\ndatabase = \"d\"\n",
         "engine = \"redis\"\nsecret = \"none\"\n",
@@ -96,11 +95,11 @@ fn manual_transactions_follow_the_capability() {
         Engine::Sqlite,
         Engine::Mysql,
         Engine::Duckdb,
+        Engine::Mssql,
     ] {
         assert!(e.capabilities().manual_transactions, "{e:?}");
     }
     for e in [
-        Engine::Mssql,
         Engine::Mongodb,
         Engine::Surrealdb,
         Engine::Redis,
@@ -121,6 +120,18 @@ fn manual_opens_on_duckdb_unless_read_only() {
         TransactionMode::Manual
     );
     let err = open(&conn(&format!("{duck}read_only = true\n{MANUAL}"))).unwrap_err();
+    assert!(matches!(err, OpenError::Invalid { .. }), "{err:?}");
+}
+
+#[test]
+fn manual_opens_on_sql_server_unless_read_only() {
+    let ms = "engine = \"mssql\"\nhost = \"h\"\nuser = \"u\"\n";
+    let ws = open(&conn(&format!("{ms}{MANUAL}"))).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        ws.declared("p").unwrap().transaction_mode(),
+        TransactionMode::Manual
+    );
+    let err = open(&conn(&format!("{ms}read_only = true\n{MANUAL}"))).unwrap_err();
     assert!(matches!(err, OpenError::Invalid { .. }), "{err:?}");
 }
 

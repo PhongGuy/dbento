@@ -62,11 +62,11 @@ A connection name matches `[A-Za-z0-9_-]+`.
 
 `transaction_mode` is read only by the desktop app; the CLI and MCP ignore it. `"manual"` opens a
 transaction before a query tab's first statement, and an open transaction rolls back after 15
-minutes without a statement. A manual run never sends a statement once the transaction has ended:
-it stops there and says which statement did not run. It is accepted on Postgres, SQLite, MySQL,
-MariaDB and DuckDB: another engine, or `read_only = true` written in the file, is `invalid` at
-precedence step 6's keys for the engine (a session forced read-only at run time refuses to begin
-one instead). Databases under `databases` inherit it.
+minutes without a statement. A manual run never sends a statement once the transaction has ended: it
+stops there and says which statement did not run. It is accepted on Postgres, SQLite, MySQL,
+MariaDB, DuckDB and SQL Server: another engine, or `read_only = true` written in the file, is
+`invalid` at precedence step 6's keys for the engine (a session forced read-only at run time refuses
+to begin one instead). Databases under `databases` inherit it.
 
 On MySQL and MariaDB, DDL and a typed BEGIN commit the open transaction; when it holds earlier
 statements, the app asks before running one. Manual mode's START TRANSACTION releases LOCK TABLES;
@@ -75,6 +75,11 @@ SHOW WARNINGS or GET DIAGNOSTICS is empty; the error itself is still shown.
 
 On DuckDB, by default any error inside the transaction fails it, after which only Roll back ends
 it. The policy is DuckDB's `default_transaction_invalidation_policy` setting, which you can change.
+
+On SQL Server, the check runs between batches (the script split on `GO`): a batch's statements have
+all run before Dbento sees any of them, so a batch that commits midway runs to its end and the next
+batch stops. An error that dooms the transaction rolls it back when its batch ends (error 3998), so
+the next batch stops too.
 
 ## Keys per engine
 

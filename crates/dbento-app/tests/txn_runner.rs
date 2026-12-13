@@ -1,7 +1,8 @@
 //! Manual transactions through the runner: Dbento's own BEGIN, the report after each
 //! statement, Commit and Roll back, and a declined prompt that opens nothing.
 use crate::support::{
-    MANY, fixture, here, manual_cmd, my_spec, next_event, pg_spec, run_cmd, spec, until_event,
+    MANY, fixture, here, manual_cmd, ms_spec, my_spec, next_event, pg_spec, run_cmd, spec,
+    until_event,
 };
 use dbento_app::runner::{AppLimits, Command, Event, StatementEnd, spawn_on};
 use dbento_core::TxnState;
@@ -603,4 +604,43 @@ async fn run_all_does_not_silence_it_and_the_run_stops_after_the_ddl() {
             "{label}"
         );
     }
+}
+
+/// The stop acts between SQL Server batches: the committing batch runs to its end, the next
+/// one is never sent. Server-backed, so CI runs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn sql_server_runs_a_committing_batch_to_its_end_and_stops_at_the_next() {
+    dbento_testkit::skip_without_mssql!();
+    let db = dbento_testkit::mssql_db().await;
+    db.client()
+        .await
+        .simple_query("CREATE TABLE dbo.t (id int PRIMARY KEY)")
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+    let (_dir, spec) = ms_spec(&db, "tls = \"off\"");
+    let r = spawn_on(&here(), spec);
+    let ev = r.events();
+    r.send(manual_cmd(
+        1,
+        "INSERT dbo.t VALUES (1); COMMIT; INSERT dbo.t VALUES (2)\nGO\nINSERT dbo.t VALUES (3)",
+        false,
+    ));
+    let seen = run_done(&ev, 1).await;
+    let stops = ended(&seen);
+    assert_eq!(stops.len(), 1, "{seen:?}");
+    let (_, first_unrun) = stops[0];
+    assert!(executed(&seen).iter().all(|&s| s < first_unrun), "{seen:?}");
+    assert_eq!(
+        db.scalar("SELECT COUNT(*) FROM dbo.t").await.as_deref(),
+        Some("2")
+    );
+    assert_eq!(
+        db.scalar("SELECT COUNT(*) FROM dbo.t WHERE id = 3")
+            .await
+            .as_deref(),
+        Some("0")
+    );
 }

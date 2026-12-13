@@ -116,6 +116,7 @@ impl Engine {
                 server_cancel: true,
                 password: true,
                 tls: true,
+                manual_transactions: true,
                 ..none
             },
             Engine::Duckdb => Capabilities {
