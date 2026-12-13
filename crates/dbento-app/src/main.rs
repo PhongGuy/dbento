@@ -139,8 +139,8 @@ fn main() {
                     cx,
                 );
                 team::install(TeamHooks::new(tokens, state_paths), cx);
-                // Reading the queue and attaching share this update, so no wake falls
-                // between them: a path queued earlier opens here, a later one drains.
+                // A path queued before the window existed opens at start; one that arrives
+                // while the window opens is drained when it attaches.
                 let target = os_open::launch_target(target, opens.take_latest());
                 match start(services, target, cx) {
                     Ok((window, shell)) => {

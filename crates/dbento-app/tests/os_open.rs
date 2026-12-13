@@ -147,3 +147,26 @@ fn a_drain_hands_the_newest_file_to_the_running_window(cx: &mut TestAppContext) 
     );
     assert_eq!(q.take_latest(), None, "the drain took both");
 }
+
+#[gpui_kit::test]
+fn attaching_hands_over_a_file_queued_while_the_window_opened(cx: &mut TestAppContext) {
+    let o = support::launched(cx, "", "");
+    let q = OpenQueue::new();
+    cx.update(|cx| os_open::install(q.clone(), cx));
+    let d = tempfile::tempdir().unwrap();
+    let p = support::app_sqlite(d.path());
+    // The request lands after start-up read the queue but before the window is attached,
+    // so its wake finds no shell and leaves the path queued.
+    q.push(p.clone());
+    cx.update(os_open::drain);
+    let shell = o.shell.clone();
+    cx.update(|cx| os_open::attach(o.win, &shell, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        o.shell
+            .read_with(cx, |s, _| s.file().map(|f| f.path.clone())),
+        Some(p),
+        "attach must hand over a path queued before it"
+    );
+    assert_eq!(q.take_latest(), None, "attach drained the queue");
+}
