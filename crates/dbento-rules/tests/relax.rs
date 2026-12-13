@@ -49,7 +49,10 @@ fn moving_a_connection_off_red_relaxes() {
     ] {
         assert_eq!(
             summary(&tip(&old, &new)),
-            vec![relaxed("relax_color", "connections.prod.color")],
+            vec![
+                relaxed("relax_color", "connections.prod.color"),
+                relaxed("relax_confirm_writes", "connections.prod.confirm_writes"),
+            ],
             "{new}"
         );
     }
@@ -69,7 +72,10 @@ fn a_folder_recolour_removal_or_move_relaxes_its_connections() {
     ] {
         assert_eq!(
             summary(&tip(&old, &new)),
-            vec![relaxed("relax_color", "connections.prod.color")],
+            vec![
+                relaxed("relax_color", "connections.prod.color"),
+                relaxed("relax_confirm_writes", "connections.prod.confirm_writes"),
+            ],
             "{new}"
         );
     }
@@ -175,6 +181,11 @@ fn several_relaxations_give_one_finding_per_rule_in_name_order() {
             relaxed(
                 "relax_color",
                 "connections.a.color connections.b.color connections.c.color"
+            ),
+            relaxed(
+                "relax_confirm_writes",
+                "connections.a.confirm_writes connections.b.confirm_writes \
+                 connections.c.confirm_writes"
             ),
         ]
     );
@@ -326,6 +337,54 @@ fn tls_off_and_a_new_ca_give_two_findings_in_rule_order() {
         vec![
             relaxed("relax_tls", "connections.prod.tls"),
             relaxed("change_tls_ca", "connections.prod.tls_ca"),
+        ]
+    );
+}
+
+#[test]
+fn turning_the_write_prompt_off_relaxes() {
+    let red = "color = \"red\"\n";
+    let asked = "confirm_writes = true\n";
+    for (old, new) in [
+        (red.to_owned(), format!("{red}confirm_writes = false\n")),
+        (asked.to_owned(), "confirm_writes = false\n".to_owned()),
+        (asked.to_owned(), String::new()),
+    ] {
+        assert_eq!(
+            summary(&tip(&ws("", &[("prod", &old)]), &ws("", &[("prod", &new)]))),
+            vec![relaxed(
+                "relax_confirm_writes",
+                "connections.prod.confirm_writes"
+            )],
+            "{old} -> {new}"
+        );
+    }
+}
+
+#[test]
+fn turning_the_write_prompt_on_or_keeping_it_off_is_not_a_relaxation() {
+    let off = ws("", &[("dev", "confirm_writes = false\n")]);
+    let on = ws("", &[("dev", "confirm_writes = true\n")]);
+    let default_off = ws("", &[("dev", "")]);
+    assert!(tip(&off, &on).is_empty());
+    assert!(tip(&default_off, &off).is_empty());
+    assert!(tip(&off, &default_off).is_empty());
+}
+
+#[test]
+fn leaving_red_without_a_written_prompt_also_drops_the_prompt() {
+    let old = ws("", &[("prod", "color = \"red\"\n")]);
+    let kept = ws("", &[("prod", "confirm_writes = true\n")]);
+    let dropped = ws("", &[("prod", "")]);
+    assert_eq!(
+        summary(&tip(&old, &kept)),
+        vec![relaxed("relax_color", "connections.prod.color")]
+    );
+    assert_eq!(
+        summary(&tip(&old, &dropped)),
+        vec![
+            relaxed("relax_color", "connections.prod.color"),
+            relaxed("relax_confirm_writes", "connections.prod.confirm_writes"),
         ]
     );
 }

@@ -3044,7 +3044,7 @@ dependencies = [
 
 [[package]]
 name = "dbento-rules"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "dbento-workspace",
  "potluck-kind",

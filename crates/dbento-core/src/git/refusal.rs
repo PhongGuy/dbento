@@ -196,6 +196,7 @@ pub fn rule_text(rule: &str) -> &str {
         "relax_color" => "relaxes a connection's color tag",
         "relax_tls" => "turns TLS off on a connection",
         "change_tls_ca" => "adds or changes a connection's TLS CA",
+        "relax_confirm_writes" => "turns off the write prompt on a connection",
         "format_unsupported" => "a workspace format this server does not accept",
         "default_branch_missing" => "the workspace's default branch is missing, so push it first",
         "branch_delete" => "deletes the default branch",
