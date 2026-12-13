@@ -446,7 +446,7 @@ fn a_new_run_while_choosing_the_file_fails_an_insert_export(cx: &mut TestAppCont
 fn a_new_run_during_insert_resolution_drops_the_export(cx: &mut TestAppContext) {
     let rt = runtime(cx);
     let _enter = rt.enter();
-    let (_db, _dir, files, win, model) = pg_pane(
+    let (db, _dir, files, win, model) = pg_pane(
         cx,
         &rt,
         "CREATE TABLE t(a int); INSERT INTO t VALUES (1);",
@@ -457,12 +457,25 @@ fn a_new_run_during_insert_resolution_drops_the_export(cx: &mut TestAppContext) 
     cx.update_window(win, |_, w, cx| w.click("result-export", cx))
         .unwrap();
     cx.run_until_parked();
+    // The catalog lookup reads pg_namespace, so a lock on it in this test's own database holds
+    // the answer back until the new run has started; other databases on the server never wait.
+    let admin = rt.block_on(db.admin());
+    rt.block_on(
+        admin.batch_execute("BEGIN; LOCK TABLE pg_catalog.pg_namespace IN ACCESS EXCLUSIVE MODE"),
+    )
+    .unwrap();
     support::click_id(cx, win, "export-save");
     cx.simulate_new_path_selection(move |_| Some(target));
-    // The dialog's answer sends the alias to the catalog, whose answer crosses threads, so the
-    // new run starts before the pane reads it.
-    cx.run_until_parked();
+    let waiting = "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'dbento' \
+                   AND datname = current_database() AND wait_event_type = 'Lock'";
+    wait_real(cx, "the lookup to block", |_| {
+        rt.block_on(admin.query_one(waiting, &[]))
+            .unwrap()
+            .get::<_, i64>(0)
+            == 1
+    });
     model.update(cx, |m, cx| m.run("SELECT 2 AS z".into(), cx));
+    rt.block_on(admin.batch_execute("ROLLBACK")).unwrap();
     wait_real(cx, "the new run", |cx| {
         model.read_with(cx, |m, _| !m.running())
     });
