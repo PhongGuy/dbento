@@ -48,6 +48,7 @@ mod duckdb_engine;
 mod duckdb_exec;
 mod duckdb_limits;
 mod duckdb_read_only;
+mod duckdb_txn;
 mod dynamo_catalog;
 mod dynamo_crate;
 mod dynamo_engine;

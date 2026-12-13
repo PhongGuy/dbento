@@ -28,6 +28,7 @@ use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
     Limits, OnTruncate, Prepared, StreamItem,
 };
+use crate::txn::{TxnCell, TxnState};
 use crate::value::ColumnInfo;
 
 /// Opens `path` read-write through the registry and lets go at once: whether a writable
@@ -53,6 +54,15 @@ pub(crate) struct DuckScript {
     timeout: Option<Duration>,
     /// The prepared statement's generation, which `execute` runs it under.
     generation: u64,
+    /// The session's transaction state, as the worker last published it.
+    txn: TxnCell,
+}
+
+impl DuckScript {
+    /// The session's transaction state after the last statement that ended.
+    pub(crate) fn transaction_state(&self) -> TxnState {
+        self.txn.get()
+    }
 }
 
 /// How long `settle` and `close` wait, past `DRAIN_CAP`, for a cancelled statement to stop.
@@ -223,6 +233,7 @@ impl Driver for DuckDriver {
             cancel: Arc::clone(&self.cancel),
             timeout: self.timeout,
             generation: 0,
+            txn: self.shared.txn.clone(),
         }
     }
 

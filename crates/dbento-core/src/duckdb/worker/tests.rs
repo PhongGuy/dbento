@@ -4,7 +4,7 @@ use std::time::Duration;
 use ::duckdb::Connection;
 use tokio::sync::{mpsc, oneshot};
 
-use super::{PROBE, Shared, StatementJob, execute, txn_probe};
+use super::{Event, PROBE, Shared, StatementJob, execute, run_statement, txn_probe};
 use crate::TxnState;
 use crate::duckdb::cancel::DuckCancel;
 use crate::session::{ExecuteError, Limits};
@@ -94,4 +94,35 @@ fn a_user_macro_cannot_forge_the_probe() {
     c.execute_batch("BEGIN TRANSACTION").unwrap();
     assert_eq!(txn_probe(&c, PROBE), TxnState::Open);
     c.execute_batch("ROLLBACK").unwrap();
+}
+
+#[test]
+fn a_probe_that_fails_for_another_reason_publishes_unknown_and_closes() {
+    let conn = Connection::open_in_memory().unwrap();
+    let mut shared = Shared::new(false, true, true);
+    shared.probe = "SELECT system.main.no_such_function()";
+    let cancel = DuckCancel::start(Duration::from_secs(3600)).unwrap();
+    let generation = cancel.next_generation();
+    let (reply, mut columns) = oneshot::channel();
+    let (events, mut rx) = mpsc::channel(16);
+    let job = StatementJob {
+        text: "SELECT 1",
+        generation,
+        timeout: None,
+        limits: Limits::default(),
+        resume: None,
+    };
+    let closes = run_statement(&conn, &shared, &cancel, job, reply, &events);
+    cancel.shut();
+    assert!(closes, "the session closes");
+    assert_eq!(shared.txn.get(), TxnState::Unknown);
+    assert!(
+        columns.try_recv().unwrap().is_ok(),
+        "the statement itself ran"
+    );
+    let mut last = None;
+    while let Ok(e) = rx.try_recv() {
+        last = Some(e);
+    }
+    assert!(matches!(last, Some(Event::Done(_))), "and is reported done");
 }

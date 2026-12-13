@@ -2528,7 +2528,7 @@ impl ScriptInner {
             ScriptInner::Mysql(s) => s.transaction_state(),
             ScriptInner::Mssql(_) => TxnState::Unknown,
             #[cfg(feature = "duckdb")]
-            ScriptInner::Duckdb(_) => TxnState::Unknown,
+            ScriptInner::Duckdb(s) => s.transaction_state(),
             #[cfg(feature = "surrealdb")]
             ScriptInner::Surreal(_) => TxnState::Unknown,
             #[cfg(feature = "mongodb")]

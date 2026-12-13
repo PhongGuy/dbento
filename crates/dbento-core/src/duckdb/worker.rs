@@ -247,11 +247,12 @@ struct StatementJob<'a> {
     resume: Option<std_mpsc::Receiver<Option<u64>>>,
 }
 
-/// How one statement's row loop ended.
-#[derive(Default)]
+/// How one statement's row loop ended, with the `Done` or `Failed` event `run_statement` sends
+/// once the transaction state is published; `None` when the stream was dropped.
 struct Ending {
     truncated: bool,
     abandoned: bool,
+    event: Option<Event>,
 }
 
 /// Runs one statement under a panic guard. The columns reply lives outside the guarded
@@ -299,13 +300,24 @@ fn run_statement(
     if shared.wrapped {
         let _ = conn.execute_batch("ROLLBACK");
     }
-    if shared.probing {
-        shared.txn.publish(txn_probe(conn, shared.probe));
-    }
+    // Published before the end goes out, so whoever hears of it reads this statement's state;
+    // a probe that cannot tell closes the session rather than guess.
+    let lost = shared.probing && {
+        let state = txn_probe(conn, shared.probe);
+        if state == TxnState::Unknown {
+            shared.txn.close();
+        } else {
+            shared.txn.publish(state);
+        }
+        state == TxnState::Unknown
+    };
     let failure = match ran {
         Ok(Ok(end)) => {
+            if let Some(event) = end.event {
+                let _ = events.blocking_send(event);
+            }
             let cut = end.truncated || end.abandoned;
-            return cut && limits.on_truncate == OnTruncate::Close;
+            return lost || (cut && limits.on_truncate == OnTruncate::Close);
         }
         Ok(Err(e)) => e,
         Err(panic) => ExecuteError::database("panic", panic_text(panic.as_ref())),
@@ -314,10 +326,11 @@ fn run_statement(
         Some(r) => drop(r.send(Err(failure))),
         None => drop(events.blocking_send(Event::Failed(failure))),
     }
-    false
+    lost
 }
 
-/// Executes `text`, answers `reply` with its columns, then streams its rows.
+/// Executes `text`, answers `reply` with its columns, then streams its rows; the end event
+/// comes back in the `Ending`.
 fn execute(
     conn: &Connection,
     shared: &Shared,
@@ -373,8 +386,11 @@ fn execute(
             }
         }
         send_columns(reply, Vec::new());
-        let _ = events.blocking_send(Event::Done(outcome(0, counts.then_some(affected), None)));
-        return Ok(Ending::default());
+        return Ok(Ending {
+            truncated: false,
+            abandoned: false,
+            event: Some(Event::Done(outcome(0, counts.then_some(affected), None))),
+        });
     }
     let mut renderers = Vec::with_capacity(schema.fields().len());
     for (i, field) in schema.fields().iter().enumerate() {
@@ -419,10 +435,10 @@ fn execute(
     ))
 }
 
-/// Sends `stmt`'s rows from its executed result over the depth-1 channel, then the outcome,
-/// stopping at a row or byte cut or a dropped stream. Under `Park` a row cut waits on
-/// `resume` for more allowance. A write's leftover RETURNING rows are just discarded: DuckDB
-/// applies the write at execute.
+/// Sends `stmt`'s rows from its executed result over the depth-1 channel and returns the
+/// outcome unsent, stopping at a row or byte cut or a dropped stream. Under `Park` a row cut
+/// waits on `resume` for more allowance. A write's leftover RETURNING rows are just discarded:
+/// DuckDB applies the write at execute.
 fn stream_rows(
     stmt: &Statement<'_>,
     renderers: &[Renderer],
@@ -517,15 +533,14 @@ fn stream_rows(
     {
         abandoned = true;
     }
-    if !abandoned {
-        let _ = events.blocking_send(match failure {
-            Some(e) => Event::Failed(e),
-            None => Event::Done(outcome(seen, None, cut)),
-        });
-    }
+    let event = (!abandoned).then(|| match failure {
+        Some(e) => Event::Failed(e),
+        None => Event::Done(outcome(seen, None, cut)),
+    });
     Ending {
         truncated: cut.is_some(),
         abandoned,
+        event,
     }
 }
 
