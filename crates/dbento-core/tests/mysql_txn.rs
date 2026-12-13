@@ -2,7 +2,7 @@
 //! `Session::begin`, `commit` and `rollback`.
 use crate::support::{Cell, my_fixtures, my_thread_id, pending_states, run, states};
 use TxnState::{Idle, Open};
-use dbento_core::{Limits, Session, SessionOptions, TxnState};
+use dbento_core::{Limits, OnTruncate, Session, SessionOptions, TxnError, TxnState};
 use dbento_testkit::MyFlavor;
 use mysql_async::consts::StatusFlags;
 use mysql_async::prelude::Queryable;
@@ -241,5 +241,140 @@ async fn do_0_clears_diagnostics_on_mysql_and_keeps_them_on_mariadb() {
             (keeps, keeps),
             "{label}: {measured:?}"
         );
+    }
+}
+
+fn count(fx: &crate::support::MyFixture) -> impl std::future::Future<Output = Option<String>> + '_ {
+    fx.db.scalar("SELECT COUNT(*) FROM t")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commit_makes_the_work_visible_to_another_session() {
+    for (label, fx) in my_fixtures("").await {
+        fx.db.admin().await.query_drop(SETUP).await.unwrap();
+        let mut s = fx.session(SessionOptions::default()).await;
+        assert_eq!(s.transaction_state(), Idle, "{label}");
+        s.begin().await.unwrap();
+        assert_eq!(s.transaction_state(), Open, "{label}");
+        exec(&mut s, "INSERT INTO t VALUES (1, 0)").await;
+        assert_eq!(count(&fx).await.as_deref(), Some("0"), "{label}");
+        s.commit().await.unwrap();
+        assert_eq!(s.transaction_state(), Idle, "{label}");
+        assert_eq!(count(&fx).await.as_deref(), Some("1"), "{label}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rollback_and_a_dropped_session_leave_nothing() {
+    for (label, fx) in my_fixtures("").await {
+        fx.db.admin().await.query_drop(SETUP).await.unwrap();
+        let mut s = fx.session(SessionOptions::default()).await;
+        s.begin().await.unwrap();
+        exec(&mut s, "INSERT INTO t VALUES (1, 0)").await;
+        s.rollback().await.unwrap();
+        assert_eq!(s.transaction_state(), Idle, "{label}");
+        assert_eq!(count(&fx).await.as_deref(), Some("0"), "{label}");
+        s.begin().await.unwrap();
+        exec(&mut s, "INSERT INTO t VALUES (1, 0)").await;
+        let id = my_thread_id(&mut s).await;
+        drop(s);
+        // The server rolls back once the dropped connection closes, which frees the row.
+        // Timing-dependent: the drop severs the socket in the background, and the server rolls
+        // back only once it sees the close. Wait, bounded, for the row lock to go.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let gone = format!("SELECT COUNT(*) FROM information_schema.processlist WHERE id = {id}");
+        while fx.db.scalar(&gone).await.as_deref() != Some("0") {
+            assert!(
+                Instant::now() < deadline,
+                "{label}: the dropped session's transaction never ended"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let mut admin = fx.db.admin().await;
+        admin
+            .query_drop("INSERT INTO t VALUES (1, 0)")
+            .await
+            .unwrap();
+        assert_eq!(count(&fx).await.as_deref(), Some("1"), "{label}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn typed_control_and_the_commands_agree() {
+    for (label, fx) in my_fixtures("").await {
+        fx.db.admin().await.query_drop(SETUP).await.unwrap();
+        let mut s = fx.session(SessionOptions::default()).await;
+        exec(&mut s, "BEGIN").await;
+        assert_eq!(s.transaction_state(), Open, "{label}");
+        assert!(
+            matches!(s.begin().await, Err(TxnError::AlreadyOpen)),
+            "{label}"
+        );
+        exec(&mut s, "COMMIT").await;
+        assert!(
+            matches!(s.commit().await, Err(TxnError::NotOpen)),
+            "{label}"
+        );
+        assert!(
+            matches!(s.rollback().await, Err(TxnError::NotOpen)),
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn begin_is_refused_on_a_read_only_session() {
+    for (label, fx) in my_fixtures("read_only = true").await {
+        let mut s = fx.session(SessionOptions::default()).await;
+        assert!(
+            matches!(s.begin().await, Err(TxnError::ReadOnly)),
+            "{label}"
+        );
+        assert_eq!(s.transaction_state(), Idle, "{label}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commit_drains_a_parked_select_first() {
+    for (label, fx) in my_fixtures("").await {
+        fx.db.admin().await.query_drop(SETUP).await.unwrap();
+        let mut s = fx.session(SessionOptions::default()).await;
+        s.begin().await.unwrap();
+        exec(&mut s, "INSERT INTO t VALUES (1, 0), (2, 0), (3, 0)").await;
+        {
+            let mut script = s.script("SELECT id FROM t ORDER BY id");
+            let pending = script.next().await.unwrap().unwrap();
+            let mut limits = Limits::default();
+            limits.max_rows = Some(1);
+            limits.on_truncate = OnTruncate::Park;
+            let mut stream = pending.execute(limits).await.unwrap();
+            assert!(stream.next_batch().await.unwrap().is_some(), "{label}");
+        }
+        s.commit().await.unwrap();
+        assert_eq!(s.transaction_state(), Idle, "{label}");
+        assert_eq!(count(&fx).await.as_deref(), Some("3"), "{label}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_killed_before_commit_is_commit_unknown() {
+    for (label, fx) in my_fixtures("").await {
+        fx.db.admin().await.query_drop(SETUP).await.unwrap();
+        let mut s = fx.session(SessionOptions::default()).await;
+        s.begin().await.unwrap();
+        exec(&mut s, "INSERT INTO t VALUES (1, 0)").await;
+        let id = my_thread_id(&mut s).await;
+        fx.db
+            .admin()
+            .await
+            .query_drop(format!("KILL {id}"))
+            .await
+            .unwrap();
+        assert!(
+            matches!(s.commit().await, Err(TxnError::CommitUnknown(_))),
+            "{label}"
+        );
+        assert_eq!(s.transaction_state(), TxnState::Unknown, "{label}");
+        assert_eq!(count(&fx).await.as_deref(), Some("0"), "{label}");
     }
 }

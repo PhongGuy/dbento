@@ -37,7 +37,7 @@ use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
     Flavor, Limits, OnTruncate, Outcome, Prepared, ServerInfo, StreamItem, TruncatedBy, refused,
 };
-use crate::txn::{TxnCell, TxnState};
+use crate::txn::{TxnCell, TxnError, TxnState};
 use crate::value::{BatchBuilder, CellRef, ColumnInfo, ColumnSource, ResultBatch};
 use crate::workspace::{ConnectionConfig, Engine, TlsMode};
 
@@ -726,12 +726,66 @@ impl MysqlDriver {
     }
 
     /// The transaction state the connection last published at rest; no I/O.
-    #[expect(
-        dead_code,
-        reason = "the session reads it once MySQL takes manual control"
-    )]
     pub(crate) fn transaction_state(&self) -> TxnState {
         lock(&self.shared).txn.get()
+    }
+
+    /// Opens a transaction with `START TRANSACTION`, once the session owes nothing and none
+    /// is open.
+    pub(crate) async fn begin(&mut self) -> Result<(), TxnError> {
+        self.settle_for_txn().await?;
+        match self.transaction_state() {
+            TxnState::Idle => {}
+            TxnState::Open | TxnState::Failed => return Err(TxnError::AlreadyOpen),
+            TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
+        }
+        Ok(self.txn_command("START TRANSACTION").await?)
+    }
+
+    /// Commits the open transaction; a COMMIT whose session ends before the answer is
+    /// `CommitUnknown`.
+    pub(crate) async fn commit(&mut self) -> Result<(), TxnError> {
+        self.settle_for_txn().await?;
+        match self.transaction_state() {
+            TxnState::Open | TxnState::Failed => {}
+            TxnState::Idle => return Err(TxnError::NotOpen),
+            TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
+        }
+        match self.txn_command("COMMIT").await {
+            Ok(()) => Ok(()),
+            Err(lost) if lost.closes_session() => Err(TxnError::CommitUnknown(lost)),
+            Err(other) => Err(TxnError::Session(other)),
+        }
+    }
+
+    /// Rolls the open transaction back.
+    pub(crate) async fn rollback(&mut self) -> Result<(), TxnError> {
+        self.settle_for_txn().await?;
+        match self.transaction_state() {
+            TxnState::Open | TxnState::Failed => {}
+            TxnState::Idle => return Err(TxnError::NotOpen),
+            TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
+        }
+        Ok(self.txn_command("ROLLBACK").await?)
+    }
+
+    /// Runs a transaction command on the settled connection, which publishes like any
+    /// statement. No watchdog: a COMMIT its KILL QUERY cut short may still have committed.
+    async fn txn_command(&mut self, sql: &str) -> Result<(), ExecuteError> {
+        self.ask_on_settled(sql.to_owned(), Vec::new(), false)
+            .await
+            .map(drop)
+    }
+
+    /// Settles before a transaction command, so the published state is the last statement's.
+    /// An earlier statement's drain error is that statement's; only a lost session counts, and
+    /// a capped drain keeps its own reason.
+    async fn settle_for_txn(&self) -> Result<(), TxnError> {
+        match settle(&self.shared, &self.door, &self.cancel).await {
+            Err(ExecuteError::StoppedAtDrainCap) => Err(ExecuteError::StoppedAtDrainCap.into()),
+            Err(e) if e.closes_session() => Err(ExecuteError::SessionClosed.into()),
+            Ok(()) | Err(_) => Ok(()),
+        }
     }
 
     /// Runs Dbento's own catalog text on the session's connection after settling it, as every
@@ -855,13 +909,23 @@ impl MysqlDriver {
         sql: String,
         params: Vec<Value>,
     ) -> Result<Answer, ExecuteError> {
+        self.ask_on_settled(sql, params, true).await
+    }
+
+    /// As `ask_settled`, arming the statement-timeout watchdog only when `watchdog` is set.
+    async fn ask_on_settled(
+        &mut self,
+        sql: String,
+        params: Vec<Value>,
+        watchdog: bool,
+    ) -> Result<Answer, ExecuteError> {
         let cancel = &self.cancel;
         let Some(g) = cancel.begin().await else {
             return Err(ExecuteError::Cancelled);
         };
         // The watchdog bounds it on both flavors: neither MySQL's max_execution_time nor
         // MariaDB's max_statement_time ends a metadata-lock wait.
-        if let Some(after) = self.timeout {
+        if let Some(after) = self.timeout.filter(|_| watchdog) {
             cancel.arm(g, after);
         }
         let mut held = take_idle(&self.shared)

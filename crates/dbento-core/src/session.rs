@@ -1316,6 +1316,7 @@ pub struct Session {
 enum TxnDriver<'d> {
     Postgres(&'d mut PgDriver),
     Sqlite(&'d mut SqliteDriver),
+    Mysql(&'d mut MysqlDriver),
 }
 
 /// The verdict for an engine without a hidden-column check: it fails closed.
@@ -2409,6 +2410,7 @@ impl Session {
         match self.txn_driver() {
             Some(TxnDriver::Postgres(d)) => d.transaction_state(),
             Some(TxnDriver::Sqlite(d)) => d.transaction_state(),
+            Some(TxnDriver::Mysql(d)) => d.transaction_state(),
             None => TxnState::Unknown,
         }
     }
@@ -2424,6 +2426,7 @@ impl Session {
         match driver {
             TxnDriver::Postgres(d) => d.begin().await,
             TxnDriver::Sqlite(d) => d.begin().await,
+            TxnDriver::Mysql(d) => d.begin().await,
         }
     }
 
@@ -2432,6 +2435,7 @@ impl Session {
         match self.txn_driver().ok_or(TxnError::Unsupported)? {
             TxnDriver::Postgres(d) => d.commit().await,
             TxnDriver::Sqlite(d) => d.commit().await,
+            TxnDriver::Mysql(d) => d.commit().await,
         }
     }
 
@@ -2440,6 +2444,7 @@ impl Session {
         match self.txn_driver().ok_or(TxnError::Unsupported)? {
             TxnDriver::Postgres(d) => d.rollback().await,
             TxnDriver::Sqlite(d) => d.rollback().await,
+            TxnDriver::Mysql(d) => d.rollback().await,
         }
     }
 
@@ -2448,7 +2453,8 @@ impl Session {
         match &mut self.inner {
             SessionInner::Postgres(d) => Some(TxnDriver::Postgres(d)),
             SessionInner::Sqlite(d) => Some(TxnDriver::Sqlite(d)),
-            SessionInner::Mysql(_) | SessionInner::Mssql(_) => None,
+            SessionInner::Mysql(d) => Some(TxnDriver::Mysql(d)),
+            SessionInner::Mssql(_) => None,
             #[cfg(feature = "duckdb")]
             SessionInner::Duckdb(_) => None,
             #[cfg(feature = "surrealdb")]
