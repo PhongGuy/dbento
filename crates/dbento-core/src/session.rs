@@ -127,6 +127,8 @@ pub struct TestBounds {
     pub drain: Option<Duration>,
     /// On one RPC call.
     pub call: Option<Duration>,
+    /// Switches DuckDB's transaction-state probe off, so its cost can be measured.
+    pub no_txn_probe: bool,
 }
 
 /// What to do with the rest of a result once a row or byte bound is reached.
@@ -801,8 +803,8 @@ pub(crate) struct ConnectParams<'a> {
     pub(crate) trusted_sql: bool,
     /// See [`SessionOptions::untrusted_file`]. Only SQLite reads it.
     pub(crate) untrusted_file: bool,
-    /// See [`SessionOptions::bounds`]. Only SurrealDB and libSQL read it.
-    #[cfg(any(feature = "surrealdb", feature = "libsql"))]
+    /// See [`SessionOptions::bounds`]. Only SurrealDB, libSQL and DuckDB read it.
+    #[cfg(any(feature = "surrealdb", feature = "libsql", feature = "duckdb"))]
     pub(crate) bounds: TestBounds,
     /// The workspace folder, which relative certificate paths in a MongoDB `uri` resolve from.
     #[cfg_attr(not(feature = "mongodb"), allow(dead_code))] // only MongoDB reads it
@@ -812,6 +814,9 @@ pub(crate) struct ConnectParams<'a> {
     pub(crate) mongo_dns: Option<std::net::SocketAddr>,
     /// An AI session on a connection with an `ai` table; Postgres, MySQL and SQLite read it.
     pub(crate) ai: bool,
+    /// Any AI session, read-only or not; only DuckDB reads it.
+    #[cfg_attr(not(feature = "duckdb"), allow(dead_code))]
+    pub(crate) ai_session: bool,
 }
 
 #[cfg(all(test, feature = "dynamodb"))]
@@ -834,12 +839,13 @@ impl<'a> ConnectParams<'a> {
             #[cfg(feature = "duckdb")]
             trusted_sql: false,
             untrusted_file: false,
-            #[cfg(feature = "surrealdb")]
+            #[cfg(any(feature = "surrealdb", feature = "libsql", feature = "duckdb"))]
             bounds: TestBounds::default(),
             ws_dir,
             #[cfg(feature = "mongodb")]
             mongo_dns: None,
             ai: false,
+            ai_session: false,
         }
     }
 }
@@ -1046,12 +1052,13 @@ pub async fn connect(
         #[cfg(feature = "duckdb")]
         trusted_sql: opts.trusted_sql,
         untrusted_file: opts.untrusted_file,
-        #[cfg(any(feature = "surrealdb", feature = "libsql"))]
+        #[cfg(any(feature = "surrealdb", feature = "libsql", feature = "duckdb"))]
         bounds: opts.bounds,
         ws_dir: ws.dir(),
         #[cfg(feature = "mongodb")]
         mongo_dns: opts.mongo_dns,
         ai: ai.is_some(),
+        ai_session,
     };
     check_ca(&params)?;
     // A connection with an ssh table never connects directly: the link opens first. The workspace

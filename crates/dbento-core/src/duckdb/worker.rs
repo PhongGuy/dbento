@@ -19,6 +19,7 @@ use crate::classify::leading_keyword;
 use crate::introspect::quote_ident;
 use crate::ranges::statement_ranges;
 use crate::session::{ExecuteError, Limits, OnTruncate, Outcome, Prepared, TruncatedBy, Writes};
+use crate::txn::{TxnCell, TxnState};
 use crate::value::{BatchBuilder, CellRef, ColumnInfo, ResultBatch};
 use crate::workspace::Engine;
 
@@ -75,15 +76,48 @@ pub(crate) struct Shared {
     /// Read-only on a writable instance: each statement runs in a read-only transaction.
     pub(crate) wrapped: bool,
     pub(crate) settings_changed: AtomicBool,
+    /// The transaction state as the last probe found it; Idle until one publishes.
+    pub(crate) txn: TxnCell,
+    /// Whether statements are probed: a writable session that is not the AI's.
+    pub(crate) probing: bool,
+    /// The probe's SQL: always `PROBE` outside unit tests.
+    pub(crate) probe: &'static str,
 }
 
 impl Shared {
-    pub(crate) fn new(read_only: bool, writable: bool) -> Self {
+    pub(crate) fn new(read_only: bool, writable: bool, probing: bool) -> Self {
         Shared {
             read_only,
             wrapped: read_only && writable,
             settings_changed: AtomicBool::new(false),
+            txn: TxnCell::new(TxnState::Idle),
+            probing,
+            probe: PROBE,
         }
+    }
+}
+
+/// Qualified so a user macro of the same name in the temp or main schema cannot answer it.
+pub(crate) const PROBE: &str = "SELECT system.main.current_transaction_id()";
+
+/// Two fresh `SELECT system.main.current_transaction_id()` probes: equal ids Open, different
+/// ids Idle, an aborted-transaction error Failed, any other error Unknown.
+// The id is bound at prepare time, so in autocommit each probe gets its own transaction and
+// id while an open transaction gives both the same one. Never `prepare_cached`.
+pub(crate) fn txn_probe(conn: &Connection, sql: &str) -> TxnState {
+    let id = || conn.query_row(sql, [], |r| r.get::<_, Option<u64>>(0));
+    match (id(), id()) {
+        (Ok(Some(a)), Ok(Some(b))) => {
+            if a == b {
+                TxnState::Open
+            } else {
+                TxnState::Idle
+            }
+        }
+        (Err(e), _) | (_, Err(e)) if e.to_string().contains("Current transaction is aborted") => {
+            TxnState::Failed
+        }
+        (Ok(_) | Err(_), Ok(_) | Err(_)) => TxnState::Unknown,
     }
 }
 
@@ -264,6 +298,9 @@ fn run_statement(
     cancel.end();
     if shared.wrapped {
         let _ = conn.execute_batch("ROLLBACK");
+    }
+    if shared.probing {
+        shared.txn.publish(txn_probe(conn, shared.probe));
     }
     let failure = match ran {
         Ok(Ok(end)) => {

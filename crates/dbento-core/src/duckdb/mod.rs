@@ -154,6 +154,8 @@ impl Driver for DuckDriver {
             read_only,
             timeout,
             trusted_sql,
+            ai_session,
+            bounds,
             ..
         } = params;
         let path = conn
@@ -169,7 +171,9 @@ impl Driver for DuckDriver {
         } else {
             Mode::ReadWrite
         };
-        let shared = Arc::new(Shared::new(read_only, mode == Mode::ReadWrite));
+        // Read-only and AI sessions never open a transaction, so they are never probed.
+        let probing = mode == Mode::ReadWrite && !read_only && !ai_session && !bounds.no_txn_probe;
+        let shared = Arc::new(Shared::new(read_only, mode == Mode::ReadWrite, probing));
         let owned = Arc::clone(&shared);
         let (requests, rx) = std_mpsc::channel();
         let (opened_tx, opened_rx) = oneshot::channel();

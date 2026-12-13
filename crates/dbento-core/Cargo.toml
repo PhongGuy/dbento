@@ -212,6 +212,10 @@ name = "duckdb_stream_memory"
 path = "tests/duckdb_stream_memory.rs"
 
 [[test]]
+name = "duckdb_txn_cost"
+path = "tests/duckdb_txn_cost.rs"
+
+[[test]]
 name = "mssql_thread"
 path = "tests/mssql_thread.rs"
 
