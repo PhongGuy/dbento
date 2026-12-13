@@ -2536,6 +2536,12 @@ impl TabModel {
         Some(true)
     }
 
+    /// True when the fence or a restored table decides the next run, which then needs no
+    /// text: a restored table loads its target.
+    pub fn preempt_run(&mut self, cx: &mut Context<Self>) -> bool {
+        self.run_preempted(cx).is_some()
+    }
+
     /// Holds `ask` until the view answers it with `answer_params`; a run the fence or a
     /// restored table decides asks nothing.
     pub fn ask_params(&mut self, ask: ParamAsk, cx: &mut Context<Self>) {
