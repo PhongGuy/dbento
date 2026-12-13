@@ -1,5 +1,6 @@
 //! MySQL in the app under gpui-pilot: a read-only refusal, the tree, open data, an edit committed,
-//! a foreign key followed, and EXPLAIN analyzing a read while only planning a write.
+//! a foreign key followed, EXPLAIN analyzing a read while only planning a write, and a manual
+//! run asking before DDL commits its transaction.
 mod common;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -381,4 +382,61 @@ async fn mysql_hide_from_ai_asks_for_the_login_and_shows_the_grants() {
         "{toml}"
     );
     assert_eq!(pilot.ok("close", json!({})).await["exit_code"], json!(0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mysql_manual_mode_asks_before_ddl_then_stops_the_run() {
+    let db = dbento_testkit::mysql_db().await;
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(
+        ws.path().join("dbento.toml"),
+        format!(
+            "dbento = 1\n{}",
+            db.connection_toml("my", "transaction_mode = \"manual\"")
+        ),
+    )
+    .unwrap();
+    my_exec(
+        ws.path(),
+        db.password(),
+        "CREATE TABLE t (id INT PRIMARY KEY)",
+    )
+    .await;
+
+    let pilot = launch(ws.path(), db.password()).await;
+    common::open_connection(&pilot, "connection-my").await;
+    let tree = pilot
+        .ok("tree", json!({ "wait_for": { "id": ["txn-mode"] } }))
+        .await;
+    assert_eq!(name(&tree, "txn-mode"), Some("Manual"));
+    assert_eq!(
+        name(&tree, "txn-mode-tip"),
+        Some(dbento_app::txn::MYSQL_LOCK_TABLES)
+    );
+    pilot
+        .ok(
+            "type",
+            json!({
+                "target": { "id": ["editor"] },
+                "text": "INSERT INTO t VALUES (1); ALTER TABLE t ADD COLUMN y INT; INSERT INTO t VALUES (2)"
+            }),
+        )
+        .await;
+    click(&pilot, "run-all", json!({})).await;
+    until(&pilot, "the commit question", |t| {
+        find_node(t, "confirm-run").is_some()
+    })
+    .await;
+    click(&pilot, "confirm-run", json!({})).await;
+    let want = dbento_app::txn::ended_text(dbento_core::Engine::Mysql, 2);
+    until(&pilot, "the stop notice", |t| {
+        name(t, "status-session") == Some(want.as_str())
+    })
+    .await;
+    assert_eq!(pilot.ok("close", json!({})).await["exit_code"], json!(0));
+    pilot.assert_bus_untouched();
+    assert_eq!(
+        db.scalar("SELECT COUNT(*) FROM t").await.as_deref(),
+        Some("1")
+    );
 }

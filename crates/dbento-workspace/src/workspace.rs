@@ -108,6 +108,7 @@ impl Engine {
                 edit_rows: true,
                 explain: true,
                 table_definition: true,
+                manual_transactions: true,
                 ..none
             },
             Engine::Mssql => Capabilities {

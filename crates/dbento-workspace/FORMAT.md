@@ -62,10 +62,16 @@ A connection name matches `[A-Za-z0-9_-]+`.
 
 `transaction_mode` is read only by the desktop app; the CLI and MCP ignore it. `"manual"` opens a
 transaction before a query tab's first statement, and an open transaction rolls back after 15
-minutes without a statement. It is accepted on Postgres and SQLite only: another engine, or
-`read_only = true` written in the file, is `invalid` at precedence step 6's keys for the engine (a
-session forced read-only at run time refuses to begin one instead). Databases under `databases`
-inherit it.
+minutes without a statement. A manual run never sends a statement once the transaction has ended:
+it stops there and says which statement did not run. It is accepted on Postgres, SQLite, MySQL and
+MariaDB: another engine, or `read_only = true` written in the file, is `invalid` at precedence step
+6's keys for the engine (a session forced read-only at run time refuses to begin one instead).
+Databases under `databases` inherit it.
+
+On MySQL and MariaDB, DDL and a typed BEGIN commit the open transaction; when it holds earlier
+statements, the app asks before running one. Manual mode's START TRANSACTION releases LOCK TABLES;
+use Auto mode with LOCK TABLES. On MySQL, after an error inside an open transaction, a following
+SHOW WARNINGS or GET DIAGNOSTICS is empty; the error itself is still shown.
 
 ## Keys per engine
 
