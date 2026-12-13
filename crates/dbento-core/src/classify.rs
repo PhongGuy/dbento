@@ -14,7 +14,7 @@ use pg_query::{
 };
 use serde_json::Value;
 use sqlparser::{
-    ast::{Set, SetExpr, Statement},
+    ast::{ContextModifier, Expr, Set, SetExpr, Statement},
     dialect::MySqlDialect,
     parser::Parser as SqlParser,
 };
@@ -33,6 +33,7 @@ pub(crate) fn sqlite_classification(sql: &str, readonly: bool) -> Classification
             &["BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"],
         ),
         categories: Vec::new(),
+        session_only: false,
     }
 }
 
@@ -163,6 +164,7 @@ fn add_findings(class: &mut Classification, other: Classification) {
         }
     }
     class.transaction_control |= other.transaction_control;
+    class.session_only &= other.session_only;
 }
 
 /// `mysql_classification` of text without versioned comments.
@@ -175,6 +177,7 @@ fn mysql_text_classification(sql: &str) -> Classification {
         unguarded: Vec::new(),
         transaction_control: false,
         categories: Vec::new(),
+        session_only: false,
     };
     for mut statement in &statements {
         // EXPLAIN ANALYZE runs the statement it explains, so that statement is what counts.
@@ -202,7 +205,89 @@ fn mysql_text_classification(sql: &str) -> Classification {
                 | Statement::UnlockTables
         );
     }
+    class.session_only = !statements.is_empty()
+        && statements.iter().all(mysql_session_only)
+        && !names_server_change(sql);
     class
+}
+
+/// Whether a parsed MySQL statement only steers the transaction or sets a session setting to a
+/// plain value; a value that is an expression may call a function that writes.
+fn mysql_session_only(statement: &Statement) -> bool {
+    #[allow(
+        clippy::wildcard_enum_match_arm,
+        reason = "Statement has too many variants to list; the rest share one arm"
+    )]
+    match statement {
+        Statement::Set(set) => match set {
+            Set::SingleAssignment { scope, values, .. } => {
+                *scope != Some(ContextModifier::Global) && values.iter().all(plain_value)
+            }
+            Set::MultipleAssignments { assignments } => assignments
+                .iter()
+                .all(|a| a.scope != Some(ContextModifier::Global) && plain_value(&a.value)),
+            Set::SetTimeZone { value, .. } => plain_value(value),
+            Set::SetNames { .. }
+            | Set::SetNamesDefault {}
+            | Set::SetTransaction { .. }
+            | Set::SetRole { .. } => true,
+            Set::ParenthesizedAssignments { .. }
+            | Set::SetSessionAuthorization(_)
+            | Set::SetSessionParam(_) => false,
+        },
+        other => sqlparser_transaction_only(other),
+    }
+}
+
+/// Whether a sqlparser statement begins, ends or marks a transaction and runs nothing else: a
+/// BEGIN that opens a block of statements does not count.
+pub(crate) fn sqlparser_transaction_only(statement: &Statement) -> bool {
+    #[allow(
+        clippy::wildcard_enum_match_arm,
+        reason = "Statement has too many variants to list; the rest share one arm"
+    )]
+    match statement {
+        Statement::StartTransaction {
+            statements,
+            exception,
+            ..
+        } => statements.is_empty() && exception.is_none(),
+        Statement::Commit { .. }
+        | Statement::Rollback { .. }
+        | Statement::Savepoint { .. }
+        | Statement::ReleaseSavepoint { .. } => true,
+        _ => false,
+    }
+}
+
+/// A literal, a bare word such as ON or DEFAULT, or a signed literal.
+fn plain_value(value: &Expr) -> bool {
+    #[allow(
+        clippy::wildcard_enum_match_arm,
+        reason = "Expr has too many variants to list; every other one is an expression"
+    )]
+    match value {
+        Expr::Value(_) | Expr::Identifier(_) => true,
+        Expr::UnaryOp { expr, .. } => matches!(**expr, Expr::Value(_)),
+        _ => false,
+    }
+}
+
+/// Whether the code of `sql`, outside quotes and comments, names a change beyond the session:
+/// GLOBAL, PERSIST or PERSIST_ONLY (bare or as `@@global.` and `@@persist.`), or PASSWORD. The
+/// parser drops the scope of some forms, such as SET GLOBAL TRANSACTION, so the words decide.
+fn names_server_change(sql: &str) -> bool {
+    mysql_lexemes(sql, true).iter().any(|l| {
+        let Lexeme::Code(code) = l else {
+            return false;
+        };
+        code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+            .any(|w| {
+                ["GLOBAL", "PERSIST", "PERSIST_ONLY", "PASSWORD"]
+                    .iter()
+                    .any(|g| g.eq_ignore_ascii_case(w))
+            })
+    })
 }
 
 /// Reads are queries without DML in their body, SHOW, DESCRIBE, plain EXPLAIN and USE; the rest
@@ -320,6 +405,7 @@ fn mysql_keyword_classification(sql: &str) -> Classification {
         unguarded: unguarded.into_iter().chain(dml).collect(),
         transaction_control,
         categories: Vec::new(),
+        session_only: false,
     }
 }
 
@@ -546,6 +632,7 @@ pub(crate) fn pg_classification(sql: &str) -> PgClass {
                 unguarded: vec![],
                 transaction_control: false,
                 categories: Vec::new(),
+                session_only: false,
             },
             refusal: None,
             sets_session: false,
@@ -569,6 +656,12 @@ pub(crate) fn pg_classification(sql: &str) -> PgClass {
                 if v.name != "TRANSACTION" && v.name != "SESSION CHARACTERISTICS"
         )
     });
+    let session_only = !parsed.protobuf.stmts.is_empty()
+        && parsed
+            .protobuf
+            .stmts
+            .iter()
+            .all(|s| pg_session_only(s.stmt.as_ref().and_then(|n| n.node.as_ref())));
     let (mut unguarded, mut refusal, mut transaction_control) = (vec![], None, false);
     // pg_query's walk stops at PREPARE, so its body is queued by hand: a later EXECUTE
     // runs it without another prompt.
@@ -639,9 +732,27 @@ pub(crate) fn pg_classification(sql: &str) -> PgClass {
             unguarded,
             transaction_control,
             categories: Vec::new(),
+            session_only,
         },
         refusal,
         sets_session,
+    }
+}
+
+/// Whether one top-level statement only steers the transaction or sets a session setting.
+/// The two-phase commands stay out: they settle a prepared transaction that may hold writes.
+fn pg_session_only(node: Option<&NodeEnum>) -> bool {
+    use pg_query::protobuf::TransactionStmtKind as Kind;
+    match node {
+        Some(NodeEnum::VariableSetStmt(_)) => true,
+        Some(NodeEnum::TransactionStmt(t)) => !matches!(
+            Kind::try_from(t.kind),
+            Ok(Kind::TransStmtPrepare
+                | Kind::TransStmtCommitPrepared
+                | Kind::TransStmtRollbackPrepared)
+                | Err(_)
+        ),
+        _ => false,
     }
 }
 

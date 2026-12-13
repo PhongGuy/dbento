@@ -315,6 +315,7 @@ impl Served {
                                     unguarded: Vec::new(),
                                     transaction_control: false,
                                     categories: Vec::new(),
+                                    session_only: false,
                                 },
                             })));
                             continue;

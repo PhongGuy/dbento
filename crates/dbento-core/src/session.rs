@@ -298,6 +298,9 @@ pub struct Classification {
     pub transaction_control: bool,
     /// The server's ACL categories for the command, such as `@dangerous`; empty on other engines.
     pub categories: Vec<String>,
+    /// Every statement only controls the transaction or sets a session setting, so it changes
+    /// no data and no schema; false whenever the classifier cannot tell.
+    pub session_only: bool,
 }
 
 pub use dbento_workspace::{Capabilities, QueryLanguage, ReadOnlyEnforcement};

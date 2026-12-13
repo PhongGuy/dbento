@@ -74,6 +74,17 @@ fn reads_on_production_and_writes_elsewhere_run_unasked() {
 }
 
 #[test]
+fn transaction_control_on_production_runs_unasked() {
+    let ws = ws("color = \"red\"");
+    let (code, doc) = query_json(
+        ws.path(),
+        "begin; savepoint s; release savepoint s; commit",
+        &[],
+    );
+    assert_eq!(code, 0, "{doc}");
+}
+
+#[test]
 fn yes_runs_a_confirmed_write() {
     let ws = ws("color = \"red\"");
     let (code, doc) = query_json(
