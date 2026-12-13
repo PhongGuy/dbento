@@ -133,6 +133,10 @@ fn rule_text_and_token_redaction() {
     assert_eq!(rule_text("tag_delete"), "deletes an existing tag");
     assert_eq!(rule_text("relax_tls"), "turns TLS off on a connection");
     assert_eq!(
+        rule_text("relax_confirm_writes"),
+        "turns off the write prompt on a connection"
+    );
+    assert_eq!(
         rule_text("change_tls_ca"),
         "adds or changes a connection's TLS CA"
     );
