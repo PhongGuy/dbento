@@ -152,11 +152,8 @@ fn cancel_shows_only_while_a_download_runs_and_stops_a_stalled_connect(cx: &mut 
     let out = tempfile::tempdir().unwrap();
     let d = cx.new(|_| Downloads::new());
     let strip = d.clone();
-    let (win, _) = cx
-        .update(|cx| {
-            gpui_kit::open_window(Default::default(), cx, |_, cx| cx.new(|_| Strip(strip)))
-        })
-        .unwrap();
+    let (win, _) =
+        support::open_window(cx, Default::default(), |_, cx| cx.new(|_| Strip(strip))).unwrap();
     let id = start(
         cx,
         &d,

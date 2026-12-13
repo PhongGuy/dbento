@@ -2,7 +2,7 @@
 use crate::support;
 use crate::support::{Started, TREE, present, started};
 use dbento_app::app::WorkspaceSession;
-use dbento_app::app::{AppPaths, SavedState, start};
+use dbento_app::app::{AppPaths, SavedState};
 use dbento_app::explorer::part_id;
 use dbento_app::persist::{load_json, save_json};
 use dbento_core::seen_text;
@@ -71,9 +71,7 @@ fn opening_a_workspace_reads_the_state_file_only_in_its_one_background_write(
     support::init_tokio(cx);
     let (dir, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     std::fs::write(dir.path().join("dbento.toml"), TREE).unwrap();
-    let (win, shell) = cx
-        .update(|cx| start(support::services(files.path()), None, cx))
-        .unwrap();
+    let (win, shell) = support::start(cx, support::services(files.path()), None).unwrap();
     cx.run_until_parked();
     // A read of this file sets it aside as state.json.bad; only the background writer may.
     let path = AppPaths::in_dir(files.path()).state;

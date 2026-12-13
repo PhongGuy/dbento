@@ -374,13 +374,10 @@ fn pg_pane(
     rt.block_on(async { db.admin().await.batch_execute(setup).await.unwrap() });
     let model = cx.new(|_| TabModel::new(spec));
     let m = model.clone();
-    let (win, _) = cx
-        .update(|cx| {
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                cx.new(|cx| ResultsPane::new(m, window, cx))
-            })
-        })
-        .unwrap();
+    let (win, _) = support::open_window(cx, Default::default(), |window, cx| {
+        cx.new(|cx| ResultsPane::new(m, window, cx))
+    })
+    .unwrap();
     model.update(cx, |m, cx| m.run(sql.into(), cx));
     wait_real(cx, "the run", |cx| model.read_with(cx, |m, _| !m.running()));
     (db, dir, tempfile::tempdir().unwrap(), win, model)

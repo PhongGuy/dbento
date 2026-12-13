@@ -114,11 +114,8 @@ fn a_mysql_connection_opens_and_marks_its_configured_database(cx: &mut TestAppCo
         secrets_in_memory: false,
         ssh: dbento_app::ssh::SshContext::none(),
     };
-    let (win, _shell) = cx
-        .update(|cx| {
-            dbento_app::app::start(services, Some(Target::Workspace(dir.path().into())), cx)
-        })
-        .unwrap();
+    let (win, _shell) =
+        crate::support::start(cx, services, Some(Target::Workspace(dir.path().into()))).unwrap();
     click_id(cx, win, part_id("connection-toggle", "my"));
     let schema = format!("my.{}", db.database());
     let table = format!("{schema}.t");

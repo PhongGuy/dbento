@@ -46,6 +46,33 @@ pub fn services(dir: &Path) -> Services {
         ssh: dbento_app::ssh::SshContext::new(Some(env), Some(state)),
     }
 }
+/// Runs `f` in an update, parks the executor, and returns the task's output.
+pub fn resolve<T: 'static>(
+    cx: &mut TestAppContext,
+    f: impl FnOnce(&mut gpui_kit::App) -> gpui_kit::Task<T>,
+) -> T {
+    use futures_util::FutureExt as _;
+    let task = cx.update(f);
+    cx.run_until_parked();
+    task.now_or_never()
+        .expect("the task finished once the executor parked")
+}
+/// The app's main window over `services`, opened, then resolved once the executor parks.
+pub fn start(
+    cx: &mut TestAppContext,
+    services: Services,
+    target: Option<Target>,
+) -> gpui_kit::Result<(AnyWindowHandle, gpui_kit::Entity<dbento_app::shell::Shell>)> {
+    resolve(cx, |cx| dbento_app::app::start(services, target, cx))
+}
+/// `gpui_kit::open_window`, opened, then resolved once the executor parks.
+pub fn open_window<V: gpui_kit::Render>(
+    cx: &mut TestAppContext,
+    options: gpui_kit::WindowOptions,
+    build: impl FnOnce(&mut gpui_kit::Window, &mut gpui_kit::App) -> gpui_kit::Entity<V> + 'static,
+) -> gpui_kit::Result<(AnyWindowHandle, gpui_kit::Entity<V>)> {
+    resolve(cx, |cx| gpui_kit::open_window(options, cx, build))
+}
 /// Points the window's first save dialog at `dir`, so no test reads a user folder.
 pub fn quiet_downloads(
     cx: &mut TestAppContext,
@@ -247,15 +274,12 @@ pub fn opened(cx: &mut TestAppContext, setup: &str, extra: &str, ix: usize) -> O
     init(cx);
     init_tokio(cx);
     let (fx, files) = (fixture(setup, extra), tempfile::tempdir().unwrap());
-    let (win, shell) = cx
-        .update(|cx| {
-            dbento_app::app::start(
-                services(files.path()),
-                Some(Target::Workspace(fx.dir.path().into())),
-                cx,
-            )
-        })
-        .unwrap();
+    let (win, shell) = start(
+        cx,
+        services(files.path()),
+        Some(Target::Workspace(fx.dir.path().into())),
+    )
+    .unwrap();
     present(cx, win, "connection-list");
     quiet_downloads(cx, &shell, files.path());
     let name = fx.ws.connections()[ix].name().to_owned();
@@ -296,15 +320,12 @@ pub fn launched(cx: &mut TestAppContext, setup: &str, extra: &str) -> Opened {
     init(cx);
     init_tokio(cx);
     let (fx, files) = (fixture(setup, extra), tempfile::tempdir().unwrap());
-    let (win, shell) = cx
-        .update(|cx| {
-            dbento_app::app::start(
-                services(files.path()),
-                Some(Target::Workspace(fx.dir.path().into())),
-                cx,
-            )
-        })
-        .unwrap();
+    let (win, shell) = start(
+        cx,
+        services(files.path()),
+        Some(Target::Workspace(fx.dir.path().into())),
+    )
+    .unwrap();
     present(cx, win, "connection-list");
     quiet_downloads(cx, &shell, files.path());
     Opened {
@@ -386,11 +407,7 @@ pub fn started_custom(
     std::fs::write(dir.path().join("dbento.toml"), toml).unwrap();
     let mut services = services(files.path());
     adjust(&mut services);
-    let (win, shell) = cx
-        .update(|cx| {
-            dbento_app::app::start(services, Some(Target::Workspace(dir.path().into())), cx)
-        })
-        .unwrap();
+    let (win, shell) = start(cx, services, Some(Target::Workspace(dir.path().into()))).unwrap();
     present(cx, win, "connection-list");
     quiet_downloads(cx, &shell, files.path());
     Started {
@@ -1001,9 +1018,7 @@ pub fn file_opened_in(
 ) -> FileOpened {
     init(cx);
     init_tokio(cx);
-    let (win, shell) = cx
-        .update(|cx| dbento_app::app::start(services(files.path()), None, cx))
-        .unwrap();
+    let (win, shell) = start(cx, services(files.path()), None).unwrap();
     let o = FileOpened { files, win, shell };
     o.open(cx, path);
     o
@@ -1092,9 +1107,7 @@ pub fn restored_outside(
             .unwrap();
     }
     let target = Some(Target::Workspace(fx.dir.path().into()));
-    let (win, shell) = cx
-        .update(|cx| dbento_app::app::start(services(files.path()), target, cx))
-        .unwrap();
+    let (win, shell) = start(cx, services(files.path()), target).unwrap();
     present(cx, win, "connection-list");
     Opened {
         fx,
@@ -1141,9 +1154,7 @@ pub fn script_launch(
     init_tokio(cx);
     let files = tempfile::tempdir().unwrap();
     seed_state(files.path(), workspaces, recent, sessions);
-    let (win, shell) = cx
-        .update(|cx| dbento_app::app::start(services(files.path()), target, cx))
-        .unwrap();
+    let (win, shell) = start(cx, services(files.path()), target).unwrap();
     ScriptLaunch { files, win, shell }
 }
 /// Writes `text` to `dir/name`, creating `dir`, and returns the file's canonical path.

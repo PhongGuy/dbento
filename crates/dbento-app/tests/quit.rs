@@ -49,9 +49,7 @@ fn closed(cx: &mut TestAppContext) -> bool {
 fn closing_without_a_tab_closes_at_once(cx: &mut TestAppContext) {
     support::init(cx);
     let files = tempfile::tempdir().unwrap();
-    let (win, _) = cx
-        .update(|cx| dbento_app::app::start(support::services(files.path()), None, cx))
-        .unwrap();
+    let (win, _) = support::start(cx, support::services(files.path()), None).unwrap();
     assert!(VisualTestContext::from_window(win, cx).simulate_close());
 }
 

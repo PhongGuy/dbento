@@ -3,7 +3,7 @@ use crate::support;
 use crate::support::{
     Opened, click_id, expanded_of, label_of, launched, opened, present, wait_real,
 };
-use dbento_app::app::{AppPaths, SavedState, start};
+use dbento_app::app::{AppPaths, SavedState};
 use dbento_app::keymap::{
     self, CLOSE_WORKSPACE_KEYS, CloseWorkspace, OPEN_WORKSPACE_KEYS, OpenWorkspace, Shortcut,
 };
@@ -289,9 +289,7 @@ fn close_workspace_shows_the_welcome_view_and_the_next_start_does_too(cx: &mut T
     wait_real(cx, "the old sessions to close", |cx| {
         o.shell.read_with(cx, |s, _| s.pending_closings() == 0)
     });
-    let (win, _) = cx
-        .update(|cx| start(support::services(o.files.path()), None, cx))
-        .unwrap();
+    let (win, _) = support::start(cx, support::services(o.files.path()), None).unwrap();
     assert!(present(cx, win, "welcome-open"));
 }
 

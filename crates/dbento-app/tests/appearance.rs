@@ -1,5 +1,5 @@
 use crate::support;
-use dbento_app::app::{AppPaths, SavedState, start};
+use dbento_app::app::{AppPaths, SavedState};
 use dbento_app::launch::Target;
 use dbento_app::persist::load_json;
 use dbento_app::settings_store::SAVE_DELAY;
@@ -16,16 +16,12 @@ fn saved(files: &Path) -> SavedState {
     load_json(&AppPaths::in_dir(files).state).value
 }
 fn started(cx: &mut TestAppContext, files: &Path, dir: Option<&Path>) -> AnyWindowHandle {
-    let (win, _) = cx
-        .update(|cx| {
-            start(
-                support::services(files),
-                dir.map(|d| Target::Workspace(d.to_path_buf())),
-                cx,
-            )
-        })
-        .unwrap();
-    cx.run_until_parked();
+    let (win, _) = support::start(
+        cx,
+        support::services(files),
+        dir.map(|d| Target::Workspace(d.to_path_buf())),
+    )
+    .unwrap();
     win
 }
 fn shortcut(cx: &mut TestAppContext, win: AnyWindowHandle) {

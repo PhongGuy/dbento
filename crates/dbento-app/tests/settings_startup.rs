@@ -1,7 +1,7 @@
 use crate::support;
 use std::time::Duration;
 
-use dbento_app::app::{AppPaths, start};
+use dbento_app::app::AppPaths;
 use dbento_app::settings_store::{self, SAVE_DELAY};
 use gpui_kit::TestAppContext;
 use gpui_kit::component::{Theme, ThemeMode};
@@ -11,9 +11,7 @@ fn a_corrupt_file_warns_once_at_startup(cx: &mut TestAppContext) {
     support::init(cx);
     let files = tempfile::tempdir().unwrap();
     std::fs::write(AppPaths::in_dir(files.path()).settings, "{").unwrap();
-    let (win, _) = cx
-        .update(|cx| start(support::services(files.path()), None, cx))
-        .unwrap();
+    let (win, _) = support::start(cx, support::services(files.path()), None).unwrap();
     assert_eq!(
         support::label_of(cx, win, "notice").as_deref(),
         Some(
@@ -29,9 +27,7 @@ fn an_existing_settings_file_wins_over_the_state_file(cx: &mut TestAppContext) {
     let paths = AppPaths::in_dir(files.path());
     std::fs::write(&paths.state, r#"{"appearance":"light"}"#).unwrap();
     std::fs::write(&paths.settings, r#"{"appearance":"dark"}"#).unwrap();
-    cx.update(|cx| start(support::services(files.path()), None, cx))
-        .unwrap();
-    cx.run_until_parked();
+    support::start(cx, support::services(files.path()), None).unwrap();
     assert_eq!(cx.update(|cx| Theme::global(cx).mode), ThemeMode::Dark);
 }
 
@@ -39,9 +35,7 @@ fn an_existing_settings_file_wins_over_the_state_file(cx: &mut TestAppContext) {
 fn a_failed_save_shows_a_warning_toast(cx: &mut TestAppContext) {
     support::init(cx);
     let files = tempfile::tempdir().unwrap();
-    let (win, _) = cx
-        .update(|cx| start(support::services(files.path()), None, cx))
-        .unwrap();
+    let (win, _) = support::start(cx, support::services(files.path()), None).unwrap();
     cx.run_until_parked();
     std::fs::create_dir(AppPaths::in_dir(files.path()).settings).unwrap();
     let store = cx.update(|cx| settings_store::store(cx)).unwrap();

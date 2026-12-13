@@ -53,10 +53,8 @@ fn the_grid_sizes_data_columns_from_the_first_batch(cx: &mut TestAppContext) {
     );
     let model = cx.new(|_| TabModel::new(support::spec(&fx, "lite")));
     let m = model.clone();
-    cx.update(|cx| {
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| ResultsPane::new(m, window, cx))
-        })
+    support::open_window(cx, Default::default(), |window, cx| {
+        cx.new(|cx| ResultsPane::new(m, window, cx))
     })
     .unwrap();
     model.update(cx, |m, cx| m.run("SELECT a, b FROM t".into(), cx));

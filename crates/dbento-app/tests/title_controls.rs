@@ -38,13 +38,10 @@ fn host(cx: &mut TestAppContext) -> (AnyWindowHandle, Rc<Cell<usize>>) {
     support::init(cx);
     let closes = Rc::new(Cell::new(0));
     let c = Rc::clone(&closes);
-    let (win, _) = cx
-        .update(|cx| {
-            gpui_kit::open_window(Default::default(), cx, |_, cx| {
-                cx.new(|_| Host { closes: c })
-            })
-        })
-        .unwrap();
+    let (win, _) = support::open_window(cx, Default::default(), |_, cx| {
+        cx.new(|_| Host { closes: c })
+    })
+    .unwrap();
     (win, closes)
 }
 

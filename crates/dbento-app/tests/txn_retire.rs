@@ -5,7 +5,7 @@ use crate::support::{
     app_sqlite, click_id, files_changed, fixture, label_of, present, rewrite, wait_real,
 };
 use crate::txn_prompts::{asked, open_txn, rows, tabs};
-use dbento_app::app::{Services, start};
+use dbento_app::app::Services;
 use dbento_app::launch::Target;
 use dbento_app::shell::{QUIT_CAP, Shell, TXN_END_CAP};
 use gpui_kit::test::TestWindowExt as _;
@@ -230,7 +230,7 @@ fn pg_txn(cx: &mut TestAppContext) -> PgTxn {
         ..crate::support::services(files.path())
     };
     let target = Some(Target::Workspace(ws.path().into()));
-    let (win, shell) = cx.update(|cx| start(services, target, cx)).unwrap();
+    let (win, shell) = crate::support::start(cx, services, target).unwrap();
     assert!(present(cx, win, "connection-list"), "the workspace opens");
     crate::support::open_connection_row(cx, win, "pg");
     let tab = shell.read_with(cx, |s, _| s.tab().unwrap().clone());

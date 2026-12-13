@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use crate::support::{
     self, click_id, file_opened, hover, label_of, present, right_click_empty_in, wait_real,
 };
-use dbento_app::app::{AppPaths, RecentFile, SavedState, start};
+use dbento_app::app::{AppPaths, RecentFile, SavedState};
 use dbento_app::drafts::{Draft, Drafts};
 use dbento_app::explorer::{connection_id, part_id};
 use dbento_app::persist::{load_json, save_json};
@@ -123,9 +123,7 @@ fn the_welcome_view_offers_open_file_and_the_recent_files(cx: &mut TestAppContex
         RecentFile::new(p.clone(), FileKind::Sqlite, true),
         RecentFile::new(gone.clone(), FileKind::Sqlite, false),
     ]);
-    let (win, shell) = cx
-        .update(|cx| start(support::services(files.path()), None, cx))
-        .unwrap();
+    let (win, shell) = support::start(cx, support::services(files.path()), None).unwrap();
     assert!(present(cx, win, "welcome-open-file"));
     assert_eq!(
         label_of(cx, win, ("recent-file", 0usize)),
@@ -163,9 +161,7 @@ fn removing_a_recent_file_forgets_its_unlock_and_drafts(cx: &mut TestAppContext)
             "SELECT 1",
         ))
         .unwrap();
-    let (win, shell) = cx
-        .update(|cx| start(support::services(files.path()), None, cx))
-        .unwrap();
+    let (win, shell) = support::start(cx, support::services(files.path()), None).unwrap();
     click_id(cx, win, ("recent-file-remove", 0usize));
     assert!(
         !present(cx, win, ("recent-file", 0usize)),

@@ -1,6 +1,6 @@
 use crate::support;
 use crate::support::{expanded_of, label_of, opened, present, wait_real};
-use dbento_app::app::{AppPaths, start};
+use dbento_app::app::AppPaths;
 use dbento_app::history_panel::{
     TIME_REFRESH, one_line, outcome_label, outcome_mark, relative_time,
 };
@@ -67,15 +67,12 @@ fn started_on(cx: &mut TestAppContext, extra: &str) -> Started {
     support::init_tokio(cx);
     let (fx, files) = (support::fixture("", extra), tempfile::tempdir().unwrap());
     seed(files.path(), fx.ws.dir());
-    let (win, shell) = cx
-        .update(|cx| {
-            start(
-                support::services(files.path()),
-                Some(Target::Workspace(fx.dir.path().into())),
-                cx,
-            )
-        })
-        .unwrap();
+    let (win, shell) = support::start(
+        cx,
+        support::services(files.path()),
+        Some(Target::Workspace(fx.dir.path().into())),
+    )
+    .unwrap();
     assert!(
         present(cx, win, "connection-list"),
         "the connection list shows"

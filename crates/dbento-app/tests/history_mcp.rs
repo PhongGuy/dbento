@@ -2,7 +2,7 @@ use crate::support;
 use std::time::{Duration, SystemTime};
 
 use crate::support::{label_of, present, wait_real};
-use dbento_app::app::{AppPaths, start};
+use dbento_app::app::AppPaths;
 use dbento_app::launch::Target;
 use dbento_core::{History, HistoryEntry, HistoryOutcome, HistorySource};
 use gpui_kit::test::TestWindowExt as _;
@@ -33,15 +33,12 @@ fn mcp_rows_carry_an_mcp_tag_and_app_rows_do_not(cx: &mut TestAppContext) {
     h.append(&entry("SELECT 1")).unwrap();
     h.append(&entry("DELETE FROM t WHERE a = 1").with_source(HistorySource::Mcp))
         .unwrap();
-    let (win, _shell) = cx
-        .update(|cx| {
-            start(
-                support::services(files.path()),
-                Some(Target::Workspace(fx.dir.path().into())),
-                cx,
-            )
-        })
-        .unwrap();
+    let (win, _shell) = support::start(
+        cx,
+        support::services(files.path()),
+        Some(Target::Workspace(fx.dir.path().into())),
+    )
+    .unwrap();
     assert!(present(cx, win, "connection-list"));
     cx.update_window(win, |_, w, cx| w.press("ctrl-shift-h", cx))
         .unwrap();

@@ -1,6 +1,6 @@
 //! An outside rename carries a connection's saved keychain secrets to its new name.
 use crate::support::{self, click_id, label_of, present, wait_real};
-use dbento_app::app::{AppPaths, EnvLookup, SavedState, start};
+use dbento_app::app::{AppPaths, EnvLookup, SavedState};
 use dbento_app::launch::Target;
 use dbento_app::persist::{load_json, save_json};
 use dbento_app::rename_secret::not_moved_text;
@@ -258,9 +258,7 @@ fn app(cx: &mut TestAppContext, body: &str, store: Arc<dyn SecretStore>, env: En
     let mut services = support::services(files.path());
     services.store = Arc::clone(&store);
     services.env = env;
-    let (win, shell) = cx
-        .update(|cx| start(services, Some(Target::Workspace(dir.clone())), cx))
-        .unwrap();
+    let (win, shell) = support::start(cx, services, Some(Target::Workspace(dir.clone()))).unwrap();
     present(cx, win, "connection-list");
     let a = App {
         dir,
@@ -785,9 +783,8 @@ impl App {
     fn restart(&self, cx: &mut TestAppContext) -> AnyWindowHandle {
         let mut services = support::services(self._files.path());
         services.store = Arc::clone(&self.store);
-        let (win, _shell) = cx
-            .update(|cx| start(services, Some(Target::Workspace(self.dir.clone())), cx))
-            .unwrap();
+        let (win, _shell) =
+            support::start(cx, services, Some(Target::Workspace(self.dir.clone()))).unwrap();
         present(cx, win, "connection-list");
         win
     }

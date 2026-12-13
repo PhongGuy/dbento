@@ -1,7 +1,7 @@
 //! A password saved before pinning moves to its pinned key on the first open after the
 //! upgrade, and only on evidence a pre-upgrade app wrote.
 use crate::support::{self, fixture, label_of, present, wait_real};
-use dbento_app::app::{AppPaths, SavedState, WorkspaceSession, start};
+use dbento_app::app::{AppPaths, SavedState, WorkspaceSession};
 use dbento_app::launch::Target;
 use dbento_app::persist::{load_json, save_json};
 use dbento_core::{MemoryStore, Secret, SecretError, SecretKey, SecretStore, seen_text};
@@ -96,9 +96,8 @@ fn up(
     }
     let mut services = support::services(files.path());
     services.store = Arc::clone(&store);
-    let (win, shell) = cx
-        .update(|cx| start(services, Some(Target::Workspace(fx.dir.path().into())), cx))
-        .unwrap();
+    let (win, shell) =
+        support::start(cx, services, Some(Target::Workspace(fx.dir.path().into()))).unwrap();
     present(cx, win, "connection-list");
     Up {
         fx,

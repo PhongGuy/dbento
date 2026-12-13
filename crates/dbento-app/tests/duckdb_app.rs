@@ -40,15 +40,12 @@ fn duck(cx: &mut TestAppContext, setup: &str, extra: &str, more: &str) -> Opened
     )
     .unwrap();
     let ws = Arc::new(Workspace::open(dir.path()).unwrap());
-    let (win, shell) = cx
-        .update(|cx| {
-            dbento_app::app::start(
-                services(files.path()),
-                Some(Target::Workspace(dir.path().into())),
-                cx,
-            )
-        })
-        .unwrap();
+    let (win, shell) = support::start(
+        cx,
+        services(files.path()),
+        Some(Target::Workspace(dir.path().into())),
+    )
+    .unwrap();
     present(cx, win, "connection-list");
     Opened {
         fx: Fx { dir, ws },

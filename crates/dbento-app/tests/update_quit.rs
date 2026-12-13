@@ -133,9 +133,7 @@ fn the_install_runs_in_the_quit_hook_body_not_its_future(cx: &mut TestAppContext
 fn download_and_restart_arms_then_closes_the_window(cx: &mut TestAppContext) {
     let (r, launched) = rig(cx, Relaunch::Restart(IMAGE.into()));
     let files = tempfile::tempdir().unwrap();
-    let (win, shell) = cx
-        .update(|cx| dbento_app::app::start(support::services(files.path()), None, cx))
-        .unwrap();
+    let (win, shell) = support::start(cx, support::services(files.path()), None).unwrap();
     cx.run_until_parked();
     cx.update(|cx| {
         win.update(cx, |_, window, cx| {

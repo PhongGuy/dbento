@@ -12,10 +12,8 @@ pub(crate) fn open(
 ) -> (AnyWindowHandle, Entity<ConnectionForm>) {
     support::init(cx);
     let existing = existing.map(|(n, s)| (n.to_owned(), s));
-    cx.update(|cx| {
-        gpui_kit::open_window(Default::default(), cx, |window, cx| {
-            cx.new(|cx| ConnectionForm::new(existing, Vec::new(), false, window, cx))
-        })
+    support::open_window(cx, Default::default(), |window, cx| {
+        cx.new(|cx| ConnectionForm::new(existing, Vec::new(), false, window, cx))
     })
     .unwrap()
 }

@@ -5,7 +5,6 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::support::{Fx, fixture, init, init_tokio, label_of, present, services, wait_real};
-use dbento_app::app::start;
 use dbento_app::catalog::{CatalogQuery, CatalogReply};
 use dbento_app::explorer::{connection_id, part_id};
 use dbento_app::launch::Target;
@@ -36,15 +35,12 @@ fn started(
     init(cx);
     init_tokio(cx);
     let (fx, files) = (fixture(setup, ""), tempfile::tempdir().unwrap());
-    let (win, shell) = cx
-        .update(|cx| {
-            start(
-                services(files.path()),
-                Some(Target::Workspace(fx.dir.path().into())),
-                cx,
-            )
-        })
-        .unwrap();
+    let (win, shell) = support::start(
+        cx,
+        services(files.path()),
+        Some(Target::Workspace(fx.dir.path().into())),
+    )
+    .unwrap();
     assert!(present(cx, win, "schema-tree"), "the schema tree shows");
     assert!(
         present(cx, win, "connection-list"),
@@ -613,15 +609,12 @@ fn a_reveal_expands_the_folders_the_user_collapsed(cx: &mut TestAppContext) {
         fixture(T, "folder = \"team/core\""),
         tempfile::tempdir().unwrap(),
     );
-    let (win, shell) = cx
-        .update(|cx| {
-            start(
-                services(files.path()),
-                Some(Target::Workspace(fx.dir.path().into())),
-                cx,
-            )
-        })
-        .unwrap();
+    let (win, shell) = support::start(
+        cx,
+        services(files.path()),
+        Some(Target::Workspace(fx.dir.path().into())),
+    )
+    .unwrap();
     cx.update_window(win, |_, w, cx| {
         shell.update(cx, |s, cx| {
             s.open_relation(

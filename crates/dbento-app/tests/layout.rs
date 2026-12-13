@@ -1,6 +1,6 @@
 use crate::support;
 use crate::support::{label_of, opened, present, wait_real};
-use dbento_app::app::{AppPaths, MAX_RECENT, SavedState, WindowState, start, window_options_for};
+use dbento_app::app::{AppPaths, MAX_RECENT, SavedState, WindowState, window_options_for};
 use dbento_app::launch::Target;
 use dbento_app::persist::{load_json, save_json};
 use dbento_core::{RelationKind, RelationRef};
@@ -30,9 +30,7 @@ fn the_window_opens_at_its_saved_size(cx: &mut TestAppContext) {
         ..SavedState::default()
     };
     save_json(&AppPaths::in_dir(files.path()).state, &state).unwrap();
-    let (win, _) = cx
-        .update(|cx| start(support::services(files.path()), None, cx))
-        .unwrap();
+    let (win, _) = support::start(cx, support::services(files.path()), None).unwrap();
     let got = cx.update_window(win, |_, w, _| w.bounds().size).unwrap();
     assert_eq!(got, size(px(900.), px(700.)));
 }
@@ -41,9 +39,7 @@ fn the_window_opens_at_its_saved_size(cx: &mut TestAppContext) {
 fn closing_saves_the_window_size(cx: &mut TestAppContext) {
     support::init(cx);
     let files = tempfile::tempdir().unwrap();
-    let (win, _) = cx
-        .update(|cx| start(support::services(files.path()), None, cx))
-        .unwrap();
+    let (win, _) = support::start(cx, support::services(files.path()), None).unwrap();
     cx.simulate_window_resize(win, size(px(1000.), px(650.)));
     cx.run_until_parked();
     assert!(VisualTestContext::from_window(win, cx).simulate_close());
@@ -95,15 +91,12 @@ fn the_sidebar_width_and_editor_height_are_saved_and_restored(cx: &mut TestAppCo
     let s = saved(o.files.path());
     assert!((s.sidebar_width.unwrap() - 300.).abs() < 1., "{s:?}");
     assert!((s.editor_height.unwrap() - 200.).abs() < 1., "{s:?}");
-    let (win, shell) = cx
-        .update(|cx| {
-            start(
-                support::services(o.files.path()),
-                Some(Target::Workspace(o.fx.dir.path().into())),
-                cx,
-            )
-        })
-        .unwrap();
+    let (win, shell) = support::start(
+        cx,
+        support::services(o.files.path()),
+        Some(Target::Workspace(o.fx.dir.path().into())),
+    )
+    .unwrap();
     assert!(present(cx, win, "connection-list"));
     let width = cx
         .update_window(win, |_, w, cx| {
@@ -145,9 +138,7 @@ fn the_welcome_view_lists_recent_workspaces_and_opens_one(cx: &mut TestAppContex
         ..SavedState::default()
     };
     save_json(&AppPaths::in_dir(files.path()).state, &state).unwrap();
-    let (win, _) = cx
-        .update(|cx| start(support::services(files.path()), None, cx))
-        .unwrap();
+    let (win, _) = support::start(cx, support::services(files.path()), None).unwrap();
     let label = label_of(cx, win, ("recent-workspace", 0usize));
     assert_eq!(label.as_deref(), Some(fx.dir.path().to_str().unwrap()));
     cx.update_window(win, |_, w, cx| w.click(("recent-workspace", 0usize), cx))
@@ -168,15 +159,12 @@ fn an_open_history_panel_comes_back_open(cx: &mut TestAppContext) {
         ..SavedState::default()
     };
     save_json(&AppPaths::in_dir(files.path()).state, &state).unwrap();
-    let (win, _) = cx
-        .update(|cx| {
-            start(
-                support::services(files.path()),
-                Some(Target::Workspace(fx.dir.path().into())),
-                cx,
-            )
-        })
-        .unwrap();
+    let (win, _) = support::start(
+        cx,
+        support::services(files.path()),
+        Some(Target::Workspace(fx.dir.path().into())),
+    )
+    .unwrap();
     assert!(present(cx, win, "history-panel"));
 }
 
@@ -196,15 +184,12 @@ fn a_narrow_window_keeps_the_side_panels_inside_it(cx: &mut TestAppContext) {
         ..SavedState::default()
     };
     save_json(&AppPaths::in_dir(files.path()).state, &state).unwrap();
-    let (win, shell) = cx
-        .update(|cx| {
-            start(
-                support::services(files.path()),
-                Some(Target::Workspace(fx.dir.path().into())),
-                cx,
-            )
-        })
-        .unwrap();
+    let (win, shell) = support::start(
+        cx,
+        support::services(files.path()),
+        Some(Target::Workspace(fx.dir.path().into())),
+    )
+    .unwrap();
     let check = |cx: &mut TestAppContext| {
         assert!(present(cx, win, "history-panel"));
         let (sidebar, tabs, dock) = cx
@@ -242,15 +227,12 @@ fn a_workspace_opened_through_a_symlink_is_remembered_once_by_its_real_path(
     let link = files.path().join("link");
     std::os::unix::fs::symlink(fx.dir.path(), &link).unwrap();
     let real = std::fs::canonicalize(fx.dir.path()).unwrap();
-    let (win, shell) = cx
-        .update(|cx| {
-            start(
-                support::services(files.path()),
-                Some(Target::Workspace(link)),
-                cx,
-            )
-        })
-        .unwrap();
+    let (win, shell) = support::start(
+        cx,
+        support::services(files.path()),
+        Some(Target::Workspace(link)),
+    )
+    .unwrap();
     assert!(present(cx, win, "connection-list"));
     cx.update_window(win, |_, w, cx| {
         shell.update(cx, |s, cx| s.open_workspace(real.clone(), w, cx))
@@ -276,15 +258,12 @@ fn a_saved_editor_height_taller_than_the_window_leaves_room_for_results(cx: &mut
         ..SavedState::default()
     };
     save_json(&AppPaths::in_dir(files.path()).state, &state).unwrap();
-    let (win, shell) = cx
-        .update(|cx| {
-            start(
-                support::services(files.path()),
-                Some(Target::Workspace(fx.dir.path().into())),
-                cx,
-            )
-        })
-        .unwrap();
+    let (win, shell) = support::start(
+        cx,
+        support::services(files.path()),
+        Some(Target::Workspace(fx.dir.path().into())),
+    )
+    .unwrap();
     assert!(present(cx, win, "connection-list"));
     support::open_connection_row(cx, win, "lite");
     let split = shell.read_with(cx, |s, cx| s.tab().unwrap().read(cx).split_state().clone());
@@ -366,15 +345,12 @@ fn at_the_minimum_size_the_search_pill_leaves_the_window_controls_clear(cx: &mut
         ..SavedState::default()
     };
     save_json(&AppPaths::in_dir(files.path()).state, &state).unwrap();
-    let (win, _shell) = cx
-        .update(|cx| {
-            start(
-                support::services(files.path()),
-                Some(Target::Workspace(fx.dir.path().into())),
-                cx,
-            )
-        })
-        .unwrap();
+    let (win, _shell) = support::start(
+        cx,
+        support::services(files.path()),
+        Some(Target::Workspace(fx.dir.path().into())),
+    )
+    .unwrap();
     assert!(present(cx, win, "title-search"));
     let (pill, controls) = cx
         .update_window(win, |_, w, cx| {

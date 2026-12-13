@@ -1,7 +1,7 @@
 //! Tabs and edited SQL across a crash, a window close and a workspace switch.
 use crate::support;
 use crate::support::{Opened, label_of, opened, present, wait_real};
-use dbento_app::app::{AppPaths, SavedState, start};
+use dbento_app::app::{AppPaths, SavedState};
 use dbento_app::drafts::{DRAFT_DEBOUNCE, Draft, Drafts};
 use dbento_app::launch::Target;
 use dbento_app::persist::load_json;
@@ -31,15 +31,12 @@ fn click(cx: &mut TestAppContext, win: AnyWindowHandle, id: &'static str) {
 }
 /// A second start on the same files and workspace: what the next launch sees.
 fn restart(cx: &mut TestAppContext, o: &Opened) -> (AnyWindowHandle, Entity<Shell>) {
-    let (win, shell) = cx
-        .update(|cx| {
-            start(
-                support::services(o.files.path()),
-                Some(Target::Workspace(o.fx.dir.path().into())),
-                cx,
-            )
-        })
-        .unwrap();
+    let (win, shell) = support::start(
+        cx,
+        support::services(o.files.path()),
+        Some(Target::Workspace(o.fx.dir.path().into())),
+    )
+    .unwrap();
     assert!(
         present(cx, win, "connection-list"),
         "the connection list shows"
@@ -196,15 +193,12 @@ fn a_draft_no_session_names_is_restored_as_an_extra_tab(cx: &mut TestAppContext)
     let gone = Draft::new(&Drafts::new_id(), fx.ws.dir(), "gone", None, "SELECT gone");
     store.write(&orphan).unwrap();
     store.write(&gone).unwrap();
-    let (win, shell) = cx
-        .update(|cx| {
-            start(
-                support::services(files.path()),
-                Some(Target::Workspace(fx.dir.path().into())),
-                cx,
-            )
-        })
-        .unwrap();
+    let (win, shell) = support::start(
+        cx,
+        support::services(files.path()),
+        Some(Target::Workspace(fx.dir.path().into())),
+    )
+    .unwrap();
     assert!(present(cx, win, "connection-list"));
     assert_eq!(
         tabs(cx, &shell),
