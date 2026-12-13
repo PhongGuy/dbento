@@ -26,8 +26,10 @@ use crate::workspace::Engine;
 #[cfg(test)]
 mod tests;
 
-/// A catalog read on the session's connection; handed `None` once the lease is gone.
-pub(crate) type Job = Box<dyn FnOnce(Option<&Connection>) + Send>;
+/// A catalog read or transaction command on the session's connection; handed `None` once the
+/// lease is gone. It returns its answer unsent; the worker publishes, then sends it.
+pub(crate) type Job = Box<dyn FnOnce(Option<&Connection>) -> Reply + Send>;
+pub(crate) type Reply = Box<dyn FnOnce() + Send>;
 
 pub(crate) enum Request {
     Script {
@@ -121,8 +123,9 @@ pub(crate) fn txn_probe(conn: &Connection, sql: &str) -> TxnState {
     }
 }
 
-/// Serves requests until the session drops its sender. After `Close`, or a statement that
-/// closes the session, the lease is gone and every later script call is `SessionClosed`.
+/// Serves requests until the session drops its sender. After `Close`, or a statement or job
+/// that closes the session, the lease is gone, the cell of a probing session is closed and
+/// every later script call is `SessionClosed`.
 pub(crate) fn serve(
     lease: Lease,
     shared: &Shared,
@@ -138,6 +141,7 @@ pub(crate) fn serve(
                     .is_some_and(|l| serve_script(l.conn(), shared, cancel, &sql, &ctl))
                 {
                     lease = None;
+                    close_cell(shared);
                 }
                 ctl.iter().for_each(|msg| msg.reject());
             }
@@ -146,10 +150,43 @@ pub(crate) fn serve(
             }
             Request::Close { done } => {
                 lease = None;
+                close_cell(shared);
                 let _ = done.send(());
             }
-            Request::Introspect(job) => job(lease.as_ref().map(Lease::conn)),
+            Request::Introspect(job) => {
+                let reply = job(lease.as_ref().map(Lease::conn));
+                // Published before the answer, so the caller reads the state the job left.
+                if lease
+                    .as_ref()
+                    .is_some_and(|l| publish_probe(l.conn(), shared))
+                {
+                    lease = None;
+                }
+                reply();
+            }
         }
+    }
+}
+
+/// Probes and publishes on a probing session; a probe that cannot tell closes the cell
+/// rather than guess. Returns whether the session must close.
+fn publish_probe(conn: &Connection, shared: &Shared) -> bool {
+    if !shared.probing {
+        return false;
+    }
+    let state = txn_probe(conn, shared.probe);
+    if state == TxnState::Unknown {
+        shared.txn.close();
+    } else {
+        shared.txn.publish(state);
+    }
+    state == TxnState::Unknown
+}
+
+/// A closed probing session reads Unknown; a read-only session's cell stays Idle.
+fn close_cell(shared: &Shared) {
+    if shared.probing {
+        shared.txn.close();
     }
 }
 
@@ -300,24 +337,21 @@ fn run_statement(
     if shared.wrapped {
         let _ = conn.execute_batch("ROLLBACK");
     }
-    // Published before the end goes out, so whoever hears of it reads this statement's state;
-    // a probe that cannot tell closes the session rather than guess.
-    let lost = shared.probing && {
-        let state = txn_probe(conn, shared.probe);
-        if state == TxnState::Unknown {
-            shared.txn.close();
-        } else {
-            shared.txn.publish(state);
-        }
-        state == TxnState::Unknown
-    };
+    // Published before the end goes out, so whoever hears of it reads this statement's state.
+    let lost = publish_probe(conn, shared);
     let failure = match ran {
         Ok(Ok(end)) => {
+            // A cut that closes the session closes the cell before the end goes out, so no
+            // reader of it sees the probed state on a session that is going away.
+            let cut = end.truncated || end.abandoned;
+            let closing = lost || (cut && limits.on_truncate == OnTruncate::Close);
+            if closing {
+                close_cell(shared);
+            }
             if let Some(event) = end.event {
                 let _ = events.blocking_send(event);
             }
-            let cut = end.truncated || end.abandoned;
-            return lost || (cut && limits.on_truncate == OnTruncate::Close);
+            return closing;
         }
         Ok(Err(e)) => e,
         Err(panic) => ExecuteError::database("panic", panic_text(panic.as_ref())),

@@ -21,7 +21,7 @@ use tokio::sync::{mpsc, oneshot};
 pub(crate) use cancel::DuckCancel;
 use cancel::WorkerGuard;
 use registry::Mode;
-use worker::{Ctl, Event, Job, Request, Shared};
+use worker::{Ctl, Event, Job, Reply, Request, Shared};
 
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::session::{
@@ -121,7 +121,8 @@ impl DuckDriver {
                 Some(c) => worker::run_read(c, &cancel, generation, timeout, read_only, read),
                 None => Err(ExecuteError::SessionClosed),
             };
-            let _ = reply.send(result);
+            let answer: Reply = Box::new(move || drop(reply.send(result)));
+            answer
         });
         if self.requests.send(Request::Introspect(job)).is_err() {
             return Err(ExecuteError::SessionClosed.into());

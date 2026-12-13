@@ -5,9 +5,11 @@ use ::duckdb::Connection;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{Event, PROBE, Shared, StatementJob, execute, run_statement, txn_probe};
+use super::{Job, Reply, Request, serve};
 use crate::TxnState;
 use crate::duckdb::cancel::DuckCancel;
-use crate::session::{ExecuteError, Limits};
+use crate::duckdb::registry::{self, Mode};
+use crate::session::{ExecuteError, Limits, OnTruncate};
 
 /// Runs `sql` through `execute` with a cancel that reached it after `begin` and whose every
 /// fire was cleared by DuckDB, as when prepare and execution start swallow them all.
@@ -124,5 +126,153 @@ fn a_probe_that_fails_for_another_reason_publishes_unknown_and_closes() {
     while let Ok(e) = rx.try_recv() {
         last = Some(e);
     }
+    assert!(matches!(last, Some(Event::Done(_))), "and is reported done");
+}
+
+/// A worker serving a fresh writable file on its own thread, as a session's thread does.
+struct Worker {
+    _dir: tempfile::TempDir,
+    shared: Arc<Shared>,
+    requests: std::sync::mpsc::Sender<Request>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+fn worker(read_only: bool) -> Worker {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.duckdb");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE t(id INTEGER)")
+        .unwrap();
+    let lease = registry::open(&path, Mode::ReadWrite).unwrap();
+    let shared = Arc::new(Shared::new(read_only, true, !read_only));
+    let owned = Arc::clone(&shared);
+    let (requests, rx) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let cancel = DuckCancel::start(Duration::from_secs(3600)).unwrap();
+        serve(lease, &owned, &cancel, rx);
+        cancel.shut();
+    });
+    Worker {
+        _dir: dir,
+        shared,
+        requests,
+        thread,
+    }
+}
+
+/// A job running `sql` whose reply reports whether it ran and the state published before it.
+fn job(
+    shared: &Arc<Shared>,
+    sql: &'static str,
+) -> (Request, std::sync::mpsc::Receiver<(bool, TxnState)>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let shared = Arc::clone(shared);
+    let job: Job = Box::new(move |c: Option<&Connection>| {
+        let ok = c.is_some_and(|c| c.execute_batch(sql).is_ok());
+        let reply: Reply = Box::new(move || {
+            let _ = tx.send((ok, shared.txn.get()));
+        });
+        reply
+    });
+    (Request::Introspect(job), rx)
+}
+
+#[test]
+fn every_job_publishes_before_it_answers() {
+    let w = worker(false);
+    for (sql, want) in [
+        ("BEGIN TRANSACTION", (true, TxnState::Open)),
+        ("INSERT INTO t VALUES (1)", (true, TxnState::Open)),
+        ("SELECT * FROM missing", (false, TxnState::Failed)),
+        ("ROLLBACK", (true, TxnState::Idle)),
+    ] {
+        let (request, answer) = job(&w.shared, sql);
+        w.requests.send(request).unwrap();
+        assert_eq!(answer.recv().unwrap(), want, "{sql}");
+    }
+    let (done, closed) = tokio::sync::oneshot::channel();
+    w.requests.send(Request::Close { done }).unwrap();
+    closed.blocking_recv().unwrap();
+    assert_eq!(w.shared.txn.get(), TxnState::Unknown, "closed");
+    drop(w.requests);
+    w.thread.join().unwrap();
+}
+
+#[test]
+fn a_read_only_worker_never_publishes() {
+    let w = worker(true);
+    let (request, answer) = job(&w.shared, "BEGIN TRANSACTION");
+    w.requests.send(request).unwrap();
+    assert_eq!(answer.recv().unwrap(), (true, TxnState::Idle));
+    let (done, closed) = tokio::sync::oneshot::channel();
+    w.requests.send(Request::Close { done }).unwrap();
+    closed.blocking_recv().unwrap();
+    assert_eq!(
+        w.shared.txn.get(),
+        TxnState::Idle,
+        "a read-only cell stays Idle when closed"
+    );
+    drop(w.requests);
+    w.thread.join().unwrap();
+}
+
+/// Runs `sql` through `run_statement` on `conn` under `limits`, with a probe of `probe`;
+/// returns whether the session closes, the cell's state and the last event.
+fn statement_on(
+    conn: &Connection,
+    probe: &'static str,
+    sql: &str,
+    limits: Limits,
+) -> (bool, TxnState, Option<Event>) {
+    let mut shared = Shared::new(false, true, true);
+    shared.probe = probe;
+    let cancel = DuckCancel::start(Duration::from_secs(3600)).unwrap();
+    let generation = cancel.next_generation();
+    let (reply, _columns) = oneshot::channel();
+    let (events, mut rx) = mpsc::channel(16);
+    let job = StatementJob {
+        text: sql,
+        generation,
+        timeout: None,
+        limits,
+        resume: None,
+    };
+    let closes = run_statement(conn, &shared, &cancel, job, reply, &events);
+    cancel.shut();
+    let mut last = None;
+    while let Ok(e) = rx.try_recv() {
+        last = Some(e);
+    }
+    (closes, shared.txn.get(), last)
+}
+
+#[test]
+fn a_probe_that_fails_inside_a_transaction_publishes_unknown_and_closes() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("BEGIN TRANSACTION").unwrap();
+    let (closes, state, last) = statement_on(
+        &conn,
+        "SELECT system.main.no_such_function()",
+        "SELECT 1",
+        Limits::default(),
+    );
+    assert!(closes, "the session closes");
+    assert_eq!(state, TxnState::Unknown, "never the open state");
+    assert!(matches!(last, Some(Event::Done(_))), "and is reported done");
+}
+
+#[test]
+fn a_cut_that_closes_the_session_closes_the_cell_before_it_ends() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("BEGIN TRANSACTION").unwrap();
+    let limits = Limits {
+        max_rows: Some(1),
+        on_truncate: OnTruncate::Close,
+        ..Limits::default()
+    };
+    let (closes, state, last) = statement_on(&conn, PROBE, "SELECT range FROM range(100)", limits);
+    assert!(closes, "a cut under Close closes the session");
+    assert_eq!(state, TxnState::Unknown, "not the Open the probe found");
     assert!(matches!(last, Some(Event::Done(_))), "and is reported done");
 }
