@@ -1264,6 +1264,7 @@ async fn serve_send(
                             unguarded: Vec::new(),
                             transaction_control: false,
                             categories: Vec::new(),
+                            implicit_commit: false,
                         },
                     })));
                 }
@@ -1954,6 +1955,7 @@ mod tests {
             unguarded: Vec::new(),
             transaction_control: false,
             categories: Vec::new(),
+            implicit_commit: false,
         };
         let message = |ai| match refusal(&write, false, ai) {
             Some(ExecuteError::ReadOnlyViolation { message }) => message,

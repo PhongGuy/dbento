@@ -15,6 +15,7 @@ pub(crate) fn partiql_classification(s: &PartiqlStatement) -> Classification {
         unguarded: Vec::new(),
         transaction_control: false,
         categories: Vec::new(),
+        implicit_commit: false,
     }
 }
 

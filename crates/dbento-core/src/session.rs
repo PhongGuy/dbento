@@ -298,6 +298,9 @@ pub struct Classification {
     pub transaction_control: bool,
     /// The server's ACL categories for the command, such as `@dangerous`; empty on other engines.
     pub categories: Vec<String>,
+    /// MySQL and MariaDB commit any open transaction before running the statement. Set only
+    /// by the MySQL classifier; false on every other engine.
+    pub implicit_commit: bool,
 }
 
 pub use dbento_workspace::{Capabilities, QueryLanguage, ReadOnlyEnforcement};
