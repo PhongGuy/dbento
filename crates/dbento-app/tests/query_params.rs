@@ -113,6 +113,36 @@ fn a_gap_warns_and_runs_nothing(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn run_at_the_caret_asks_for_that_statement_only(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    let sql = "SELECT :a AS a;\nSELECT :n AS v";
+    let tab = o.shell.read_with(cx, |s, _| s.tab().unwrap().clone());
+    let e = o
+        .shell
+        .read_with(cx, |s, cx| s.tab().unwrap().read(cx).editor().clone());
+    cx.update_window(o.win, |_, w, cx| {
+        tab.update(cx, |t, cx| t.set_sql(sql, w, cx));
+        e.update(cx, |e, cx| {
+            e.focus(w, cx);
+            e.set_selected_range(sql.len()..sql.len(), cx);
+        });
+        w.press("ctrl-enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    prompt(cx, &o);
+    assert_eq!(label_of(cx, o.win, "param-field-0").as_deref(), Some(":n"));
+    assert!(
+        !present(cx, o.win, "param-field-1"),
+        "only the caret's statement asks"
+    );
+    type_text(cx, &o, "7");
+    click_id(cx, o.win, "params-run");
+    o.idle(cx);
+    assert_eq!(first(cx, &o), Some(Some("7".into())));
+}
+
+#[gpui_kit::test]
 fn a_restored_table_tab_with_unnumbered_placeholders_loads_its_table(cx: &mut TestAppContext) {
     let o = opened(cx, T, "", 0);
     let m = o.model(cx);
