@@ -8,7 +8,7 @@ mod sql;
 mod target;
 pub use apply::{Applied, ApplyError, ChangeOutcome, apply, apply_with};
 pub(crate) use apply::{begin_statement, pin_session};
-pub use browse::{Browse, BrowseError, Keyset, Sort, browse_sql, key_filter};
+pub use browse::{Browse, BrowseError, Keyset, Sort, browse_sql, check_filter, key_filter};
 pub use reread::{RereadError, reread};
 use sql::Dialect;
 pub(crate) use sql::Param;
