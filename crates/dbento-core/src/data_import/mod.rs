@@ -239,14 +239,23 @@ pub fn guess_format(path: &Path) -> FileFormat {
         .map(str::to_ascii_lowercase);
     let layout = match extension.as_deref() {
         Some("jsonl" | "ndjson") => JsonLayout::Lines,
-        Some("json") if starts_with_bracket(path) => JsonLayout::Array,
-        Some("json") => JsonLayout::Lines,
+        Some("json") => json_layout(path),
         _ => return FileFormat::Csv(CsvOptions::default()),
     };
     FileFormat::Json(JsonOptions {
         layout,
         ..JsonOptions::default()
     })
+}
+
+/// The layout a JSON file most likely has, whatever its name: an array when the first
+/// character after any byte order mark is `[`, else JSON Lines.
+pub fn json_layout(path: &Path) -> JsonLayout {
+    if starts_with_bracket(path) {
+        JsonLayout::Array
+    } else {
+        JsonLayout::Lines
+    }
 }
 
 /// Whether the first non-space character in the file's first 4 KiB of text is `[`; any read

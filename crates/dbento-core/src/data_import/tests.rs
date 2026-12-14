@@ -1138,7 +1138,7 @@ mod json_keys {
     use crate::data_import::json::{KeyIndex, numeric_bool};
     use crate::data_import::{
         Cell, CsvOptions, ExtraKey, FileFormat, JsonLayout, JsonOptions, MissingKey, ReadError,
-        guess_format, preview_file,
+        guess_format, json_layout, preview_file,
     };
     use crate::{EditValue, Engine};
 
@@ -1286,6 +1286,18 @@ mod json_keys {
             guess_format(Path::new("/nonexistent/dbento/in.json")),
             json(JsonLayout::Lines)
         );
+    }
+
+    #[test]
+    fn json_layout_reads_the_first_character_whatever_the_name() {
+        for (name, bytes, want) in [
+            ("data.txt", &b" [{}]"[..], JsonLayout::Array),
+            ("data.txt", &b"{}\n"[..], JsonLayout::Lines),
+            ("in.json", &b"{}\n"[..], JsonLayout::Lines),
+        ] {
+            let (_d, path) = file_named(name, bytes);
+            assert_eq!(json_layout(&path), want, "{name} {bytes:?}");
+        }
     }
 
     fn cols(n: &[&str]) -> Vec<String> {
