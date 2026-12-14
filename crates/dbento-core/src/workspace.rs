@@ -7,7 +7,7 @@ pub use dbento_workspace::{
     FormattedDuration, HiddenColumn, InitError, JumpSpec, MAX_QUERY_FILE_BYTES, OpenError,
     ProxyConfig, ProxyKind, QueryFileError, ResolveError, SavedQuery, SecretPin, SecretSource,
     SshAuth, SshConfig, TEMPLATE, TlsMode, TransactionMode, Workspace, format_duration,
-    is_env_secret_name, parse_duration, proxy_engine, read_text_file, valid_database_name,
-    write_text_atomic,
+    inherited_color, is_env_secret_name, parse_duration, proxy_engine, read_text_file,
+    valid_database_name, write_text_atomic,
 };
 pub(crate) use dbento_workspace::{color_word, is_local_host, timeout_in_range, valid_name};
