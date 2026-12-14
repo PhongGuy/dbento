@@ -150,6 +150,14 @@ pub enum ImportError {
     /// The file holds no data record.
     #[error("the file has no data rows")]
     NoRows,
+    /// The header line could not be read.
+    #[error("the header (line {line}): {error}")]
+    Header {
+        /// The line the header starts on.
+        line: u64,
+        /// What went wrong.
+        error: ReadError,
+    },
     /// A record could not be read.
     #[error("record {record} (line {line}): {error}")]
     Read {
@@ -430,10 +438,18 @@ impl Rows {
         }
     }
 
+    /// Whether the first record is a header rather than data.
+    fn has_header(&self) -> bool {
+        match self {
+            Self::Csv { header, .. } => *header,
+            Self::Json { .. } => false,
+        }
+    }
+
     /// The file's width given its first record, and whether that record is a header.
     fn opening(&self, first: &[Cell]) -> (usize, bool) {
         match self {
-            Self::Csv { header, .. } => (first.len(), *header),
+            Self::Csv { .. } => (first.len(), self.has_header()),
             Self::Json { width, .. } => (*width, false),
         }
     }
@@ -465,8 +481,14 @@ fn read_batches(
             let _ = tx.blocking_send(Msg::Done);
             return;
         }
-        Some(Err(e)) => {
-            let _ = tx.blocking_send(failed(1, records.line(), e));
+        Some(Err(error)) => {
+            let line = records.line();
+            let msg = if records.has_header() {
+                Msg::Failed(ImportError::Header { line, error })
+            } else {
+                failed(1, line, error)
+            };
+            let _ = tx.blocking_send(msg);
             return;
         }
         Some(Ok(cells)) => {
