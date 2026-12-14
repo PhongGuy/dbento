@@ -310,6 +310,10 @@ fn a_colon_glued_to_the_token_before_it_is_never_swapped() {
         pg("SELECT CASE WHEN true THEN:a END").is_empty(),
         "THEN$1 would lex as one identifier"
     );
+    assert!(
+        pg("SELECT CASE WHEN true THEN:a END, :b").is_empty(),
+        "the glued :a no longer parses, so the statement is left whole"
+    );
 }
 
 #[test]
