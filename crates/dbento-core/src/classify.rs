@@ -61,6 +61,41 @@ pub(crate) fn mysql_counts_rows(sql: &str) -> bool {
     COUNTING.iter().any(|w| w.eq_ignore_ascii_case(keyword))
 }
 
+/// `Some(true)` for a statement that takes table locks (LOCK TABLES, or FLUSH TABLES ... WITH
+/// READ LOCK or FOR EXPORT), `Some(false)` for UNLOCK TABLES, read as written or with every
+/// versioned comment's body as code; `None` for any other statement.
+pub(crate) fn mysql_table_locks(sql: &str) -> Option<bool> {
+    let read = |text: &str| {
+        let words: Vec<String> = mysql_lexemes(text, true)
+            .iter()
+            .filter_map(|l| match l {
+                Lexeme::Code(code) => Some(*code),
+                Lexeme::Quoted(_) | Lexeme::Comment(_) | Lexeme::Versioned(_) => None,
+            })
+            .flat_map(|code| code.split(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
+            .filter(|w| !w.is_empty())
+            .map(str::to_ascii_uppercase)
+            .collect();
+        let tables = words.get(1).is_some_and(|w| w == "TABLE" || w == "TABLES");
+        match words.first().map(String::as_str) {
+            Some("LOCK") if tables => Some(true),
+            Some("UNLOCK") if tables => Some(false),
+            Some("FLUSH")
+                if tables
+                    && words
+                        .windows(2)
+                        .any(|w| w == ["READ", "LOCK"] || w == ["FOR", "EXPORT"]) =>
+            {
+                Some(true)
+            }
+            _ => None,
+        }
+    };
+    read(sql).or_else(|| {
+        mysql_readings(&mysql_lexemes(sql, true), false).and_then(|[code, _]| read(&code))
+    })
+}
+
 /// `leading_keyword` with MySQL's comments: `#` lines, `--` only when whitespace, a control
 /// character or the end follows, and `/* */` except `/*!` and `/*+`, which are code.
 /// The keyword is always a slice of `sql`, empty at its end when a comment runs to the end.
@@ -1356,7 +1391,38 @@ mod pg_tests {
 
 #[cfg(test)]
 mod mysql_keyword_tests {
-    use super::{mysql_changes_settings, mysql_counts_rows, mysql_leading_keyword};
+    use super::{
+        mysql_changes_settings, mysql_counts_rows, mysql_leading_keyword, mysql_table_locks,
+    };
+
+    #[test]
+    fn lock_and_unlock_tables_are_told_apart_from_other_locks() {
+        for sql in [
+            "LOCK TABLES t WRITE",
+            "# c\nlock table t READ",
+            "/*!40000 LOCK TABLES `t` WRITE */",
+            "FLUSH TABLES t WITH READ LOCK",
+            "flush tables t for export",
+        ] {
+            assert_eq!(mysql_table_locks(sql), Some(true), "{sql}");
+        }
+        for sql in [
+            "UNLOCK TABLES",
+            "/* c */ unlock table",
+            "/*!40000 UNLOCK TABLES */",
+        ] {
+            assert_eq!(mysql_table_locks(sql), Some(false), "{sql}");
+        }
+        for sql in [
+            "SELECT 'LOCK TABLES'",
+            "LOCK INSTANCE FOR BACKUP",
+            "FLUSH TABLES",
+            "SELECT 1 FOR UPDATE",
+            "-- LOCK TABLES t\nSELECT 1",
+        ] {
+            assert_eq!(mysql_table_locks(sql), None, "{sql}");
+        }
+    }
 
     #[test]
     fn the_mysql_leading_keyword_skips_mysql_comments_only() {

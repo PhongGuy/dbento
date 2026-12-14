@@ -29,7 +29,9 @@ use rustls::pki_types::PrivateKeyDer;
 use self::dial::{Dialed, MyDial};
 use crate::Secret;
 use crate::ca::CaPem;
-use crate::classify::{mysql_changes_settings, mysql_classification, mysql_counts_rows};
+use crate::classify::{
+    mysql_changes_settings, mysql_classification, mysql_counts_rows, mysql_table_locks,
+};
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::postgres::{TLS_WAYS_OUT, ca_certificates, client_auth, tls_error, tls_file_error};
 use crate::rowedit::{EditValue, Param};
@@ -59,6 +61,9 @@ pub(crate) struct MysqlDriver {
     settings_changed: Arc<AtomicBool>,
     /// net_write_timeout was raised since connect or the last user SET.
     net_write_raised: Arc<AtomicBool>,
+    /// Set by LOCK TABLES and cleared by UNLOCK TABLES; a START TRANSACTION would silently
+    /// release the locks, and the server's status flags do not show them.
+    tables_locked: Arc<AtomicBool>,
     /// The effective statement timeout, enforced by the watchdog.
     timeout: Option<Duration>,
     /// Every statement runs in its own read-only transaction.
@@ -81,10 +86,15 @@ pub(crate) struct MysqlScript {
     cancel: Arc<MysqlCancel>,
     settings_changed: Arc<AtomicBool>,
     net_write_raised: Arc<AtomicBool>,
+    tables_locked: Arc<AtomicBool>,
     timeout: Option<Duration>,
     /// Time the current statement's prepare check took, taken from its execute's timeout.
     prepare_spent: Duration,
+    /// Each statement runs in its own read-only transaction.
     read_only: bool,
+    /// The session itself is read-only, so each statement also re-sets MariaDB's
+    /// max_statement_time; a writable session's export keeps the user's own value.
+    resets_timeout: bool,
     server: ServerInfo,
 }
 
@@ -732,6 +742,57 @@ impl MysqlDriver {
         lock(&self.shared).txn.get()
     }
 
+    /// Whether a LOCK TABLES ran on this session and no UNLOCK TABLES since.
+    pub(crate) fn tables_locked(&self) -> bool {
+        self.tables_locked.load(Ordering::SeqCst)
+    }
+
+    /// Starts a script whose every statement runs in its own read-only transaction behind the
+    /// session's read-only variable, as a read-only session's do, on a writable session.
+    pub(crate) fn start_read_only_script(&mut self, sql: &str) -> MysqlScript {
+        let mut script = self.start(sql, true);
+        script.resets_timeout = self.read_only;
+        script
+    }
+
+    /// The session's read-only variable, read before an export sets it.
+    pub(crate) async fn session_read_only(&mut self) -> Result<bool, ExecuteError> {
+        let sql = format!("SELECT @@SESSION.{}", read_only_var(self.server));
+        let text = first_cell(self.ask(sql, Vec::new()).await?)?;
+        Ok(text.trim() != "0")
+    }
+
+    /// Sets the session's read-only variable back to `on`.
+    pub(crate) async fn set_session_read_only(&mut self, on: bool) -> Result<(), ExecuteError> {
+        let var = read_only_var(self.server);
+        let sql = format!("SET SESSION {var} = {}", u8::from(on));
+        self.ask(sql, Vec::new()).await.map(drop)
+    }
+
+    /// A script over `sql`'s statements, each in its own read-only transaction when `read_only`.
+    fn start(&mut self, sql: &str, read_only: bool) -> MysqlScript {
+        let pieces: Vec<String> = crate::ranges::statement_ranges(Engine::Mysql, sql)
+            .into_iter()
+            .map(|r| sql[r].trim().to_owned())
+            .collect();
+        MysqlScript {
+            shared: Arc::clone(&self.shared),
+            pieces: pieces.into_iter(),
+            current: None,
+            ended: false,
+            door: Arc::clone(&self.door),
+            cancel: Arc::clone(&self.cancel),
+            settings_changed: Arc::clone(&self.settings_changed),
+            net_write_raised: Arc::clone(&self.net_write_raised),
+            tables_locked: Arc::clone(&self.tables_locked),
+            timeout: self.timeout,
+            prepare_spent: Duration::ZERO,
+            read_only,
+            resets_timeout: read_only,
+            server: self.server,
+        }
+    }
+
     /// Opens a transaction with `START TRANSACTION`, once the session owes nothing and none
     /// is open.
     pub(crate) async fn begin(&mut self) -> Result<(), TxnError> {
@@ -1143,6 +1204,7 @@ impl Driver for MysqlDriver {
             door,
             settings_changed: Arc::default(),
             net_write_raised: Arc::default(),
+            tables_locked: Arc::default(),
             timeout: params.timeout,
             read_only: params.read_only,
             fold_names,
@@ -1152,24 +1214,7 @@ impl Driver for MysqlDriver {
     }
 
     fn start_script(&mut self, sql: &str) -> MysqlScript {
-        let pieces: Vec<String> = crate::ranges::statement_ranges(Engine::Mysql, sql)
-            .into_iter()
-            .map(|r| sql[r].trim().to_owned())
-            .collect();
-        MysqlScript {
-            shared: Arc::clone(&self.shared),
-            pieces: pieces.into_iter(),
-            current: None,
-            ended: false,
-            door: Arc::clone(&self.door),
-            cancel: Arc::clone(&self.cancel),
-            settings_changed: Arc::clone(&self.settings_changed),
-            net_write_raised: Arc::clone(&self.net_write_raised),
-            timeout: self.timeout,
-            prepare_spent: Duration::ZERO,
-            read_only: self.read_only,
-            server: self.server,
-        }
+        self.start(sql, self.read_only)
     }
 
     async fn prepare_next(script: &mut MysqlScript) -> Option<Result<Prepared, ExecuteError>> {
@@ -1186,6 +1231,7 @@ impl Driver for MysqlDriver {
             return None;
         };
         let classification = mysql_classification(&sql);
+        let mut column_count = None;
         if script.read_only {
             if classification.transaction_control {
                 script.ended = true;
@@ -1198,16 +1244,19 @@ impl Driver for MysqlDriver {
             // Prepare runs nothing and rejects multi-statement text the splitter could not
             // see into, so such text never reaches the server as a script.
             let started = Instant::now();
-            if let Err(e) = prepare_check(script, &sql).await {
-                script.ended = true;
-                return Some(Err(closing(&script.shared, e)));
+            match prepare_check(script, &sql).await {
+                Ok(columns) => column_count = columns,
+                Err(e) => {
+                    script.ended = true;
+                    return Some(Err(closing(&script.shared, e)));
+                }
             }
             script.prepare_spent = started.elapsed();
         }
         script.current = Some(sql.clone());
         Some(Ok(Prepared {
             sql,
-            column_count: None,
+            column_count,
             classification,
         }))
     }
@@ -1243,7 +1292,8 @@ impl Driver for MysqlDriver {
         let raise = limits.on_truncate == OnTruncate::Park
             && limits.max_rows.is_some()
             && !script.net_write_raised.load(Ordering::SeqCst);
-        let sets = statement_sets(script.server, script.read_only, script.timeout, raise);
+        let timeout = script.timeout.filter(|_| script.resets_timeout);
+        let sets = statement_sets(script.server, script.read_only, timeout, raise);
         if let Some(sets) = sets {
             // Owed before it is sent, so any failure after this point still ends it.
             if script.read_only {
@@ -1258,6 +1308,10 @@ impl Driver for MysqlDriver {
         if mysql_changes_settings(&sql) {
             script.settings_changed.store(true, Ordering::SeqCst);
             script.net_write_raised.store(false, Ordering::SeqCst);
+        }
+        // A lock is assumed held from the moment LOCK TABLES is sent, failed or not.
+        if let Some(locks) = mysql_table_locks(&sql) {
+            script.tables_locked.store(locks, Ordering::SeqCst);
         }
         // The pending result lives in `Conn`, so the returned wrapper can go at once and
         // each later read opens a fresh one.
@@ -1946,8 +2000,9 @@ fn first_cell(answer: Answer) -> Result<String, ExecuteError> {
 /// Prepares `sql` and closes it at once, on the slot's connection at rest, as a statement of
 /// its own generation: a pending DDL can hold the prepare, so cancel and the timeout stop it.
 /// A server error is the statement's unless `prepare_refused` lets it run; a fatal one closes
-/// the session.
-async fn prepare_check(script: &MysqlScript, sql: &str) -> Result<(), ExecuteError> {
+/// the session. Returns the prepared statement's column count, `None` when it was let through
+/// unprepared.
+async fn prepare_check(script: &MysqlScript, sql: &str) -> Result<Option<usize>, ExecuteError> {
     let cancel = &script.cancel;
     let Some(g) = cancel.begin().await else {
         return Err(ExecuteError::Cancelled);
@@ -1959,25 +2014,26 @@ async fn prepare_check(script: &MysqlScript, sql: &str) -> Result<(), ExecuteErr
     let checked = async {
         let conn = held.conn()?;
         let stmt = conn.prep(sql).await?;
-        conn.close(stmt).await
+        let columns = usize::from(stmt.num_columns());
+        conn.close(stmt).await.map(|()| columns)
     };
     let Some(checked) = unless_abandoned(cancel, g, checked).await else {
         drop(held);
         return Err(abandoned_error(&script.shared, cancel, g));
     };
-    let err = match checked {
-        Ok(()) => None,
+    let (columns, err) = match checked {
+        Ok(columns) => (Some(columns), None),
         Err(e) if e.is_fatal() => {
             cancel.end();
             return Err(ExecuteError::SessionClosed);
         }
-        Err(mysql_async::Error::Server(s)) if !prepare_refused(s.code, sql) => None,
-        Err(e) => Some(execute_error(&e, cancel.stopped(g))),
+        Err(mysql_async::Error::Server(s)) if !prepare_refused(s.code, sql) => (None, None),
+        Err(e) => (None, Some(execute_error(&e, cancel.stopped(g)))),
     };
     lock(&script.shared).held = Some(Held::Idle(held));
     // A stop that raced a prepare which then finished is still its error.
     let finished = cancel.finish(g);
-    err.map_or(finished, Err)
+    err.map_or(finished, Err).map(|()| columns)
 }
 
 /// Whether a prepare error refuses `sql`: every one does, except 1792 (a parsed write, which
