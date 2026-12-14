@@ -358,7 +358,7 @@ pub fn ask_closable(spec: Ask, window: &mut Window, cx: &mut App) -> Asked {
                 .map(|(ix, c)| {
                     let tx = tx.clone();
                     let style = choice_style(&spec, ix);
-                    let button = Button::new(c.id)
+                    let button = ui::accessibility_id(Button::new(c.id), c.id)
                         .label(c.label.clone())
                         .h(px(32.))
                         .track_focus(&handles[ix]);

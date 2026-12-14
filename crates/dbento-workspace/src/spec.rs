@@ -37,6 +37,8 @@ pub struct ConnectionSpec {
     pub secret: Option<SecretSource>,
     /// `read_only`.
     pub read_only: Option<bool>,
+    /// `confirm_writes`; absent means a red connection asks before writes.
+    pub confirm_writes: Option<bool>,
     /// `color`.
     pub color: Option<Color>,
     /// `folder`.
@@ -152,6 +154,7 @@ impl ConnectionSpec {
             databases: None,
             secret: None,
             read_only: None,
+            confirm_writes: None,
             color: None,
             folder: None,
             statement_timeout: None,

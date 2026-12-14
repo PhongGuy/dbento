@@ -214,15 +214,12 @@ impl Client {
             })?;
         // `rustls_config` names `conn.host()`, which a libsql connection lacks: name the url's host.
         let tls = if origin.tls {
-            let config = rustls_config(conn, ca, None).map_err(|e| {
-                if let ConnectError::Tls { message, .. } = e {
-                    ConnectError::Tls {
-                        host: origin.host.clone(),
-                        message,
-                    }
-                } else {
-                    e
+            let config = rustls_config(conn, ca, None).map_err(|mut e| {
+                if let ConnectError::Tls { host, .. } | ConnectError::TlsFile { host, .. } = &mut e
+                {
+                    host.clone_from(&origin.host);
                 }
+                e
             })?;
             Some(Arc::new(config))
         } else {

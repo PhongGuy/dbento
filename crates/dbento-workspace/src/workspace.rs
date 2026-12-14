@@ -811,6 +811,19 @@ pub struct Workspace {
     folders: Vec<Folder>,
 }
 
+/// The colour a connection in folder `path` inherits: the nearest of `path` and its
+/// ancestors among `folders` that has its own colour. `path` need not be declared.
+pub fn inherited_color(folders: &[Folder], path: &FolderPath) -> Option<Color> {
+    nearest_color(path, |p| {
+        folders.iter().find(|f| &f.path == p).and_then(|f| f.color)
+    })
+}
+
+// The one inheritance rule: walk from `path` up to the root and take the first own colour.
+fn nearest_color(path: &FolderPath, own: impl Fn(&FolderPath) -> Option<Color>) -> Option<Color> {
+    std::iter::successors(Some(path.clone()), FolderPath::parent).find_map(|p| own(&p))
+}
+
 /// A folder in the workspace tree: declared under `[folders]` or implied by a path.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1276,10 +1289,8 @@ impl Workspace {
 
         // Every declared folder, every connection's folder and all their ancestors form
         // the tree; a colour flows down from the nearest declared ancestor that has one.
-        let inherited = |path: &FolderPath| {
-            std::iter::successors(Some(path.clone()), FolderPath::parent)
-                .find_map(|p| declared.get(&p).copied().flatten())
-        };
+        let inherited =
+            |path: &FolderPath| nearest_color(path, |p| declared.get(p).copied().flatten());
         let mut paths: BTreeSet<FolderPath> = declared.keys().cloned().collect();
         for conn in &mut connections {
             if let Some(folder) = &conn.folder {
@@ -1674,6 +1685,7 @@ impl Workspace {
             RawSecret::Word(_) => SecretSource::None,
         });
         spec.read_only = raw.read_only;
+        spec.confirm_writes = raw.confirm_writes;
         spec.color = raw.color.as_deref().and_then(parse_color);
         spec.folder = raw.folder.and_then(|f| parse_written(&f).ok());
         spec.statement_timeout = raw.statement_timeout;

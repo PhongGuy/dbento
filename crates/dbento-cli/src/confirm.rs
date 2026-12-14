@@ -162,3 +162,70 @@ pub(crate) async fn confirm(question: &str, yes: bool, interrupt: &Interrupt) ->
     let answer = line.trim().to_ascii_lowercase();
     answer == "y" || answer == "yes"
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Refusal, Why};
+    use dbento_core::{Unguarded, WriteQuestion};
+
+    fn write(label: &str, unreadable: bool, production: bool) -> Refusal {
+        Refusal::write(WriteQuestion::new(label, unreadable), "lite", production)
+    }
+
+    fn unguarded(production: Option<bool>) -> Refusal {
+        Refusal::new(
+            Why::Unguarded(Unguarded::DeleteWithoutWhere),
+            "lite",
+            production,
+        )
+    }
+
+    #[test]
+    fn the_prompt_names_the_statement_and_where_it_runs() {
+        assert_eq!(
+            write("UPDATE", false, true).prompt(),
+            "UPDATE may change data on production 'lite'; run it?"
+        );
+        assert_eq!(
+            write("UPDATE", false, false).prompt(),
+            "UPDATE may change data on 'lite'; run it?"
+        );
+        assert_eq!(
+            write("statement", true, true).prompt(),
+            "Dbento cannot read this statement, so it may write, on production 'lite'; run it?"
+        );
+        assert_eq!(
+            unguarded(Some(true)).prompt(),
+            "DELETE without WHERE on production 'lite'; run it?"
+        );
+        assert_eq!(
+            unguarded(None).prompt(),
+            "DELETE without WHERE on 'lite'; run it?"
+        );
+    }
+
+    #[test]
+    fn the_note_counts_from_one_and_keeps_the_old_wording_off_a_confirming_connection() {
+        assert_eq!(
+            write("INSERT", false, true).note(0),
+            "refused: statement 1: INSERT may change data on production 'lite'; pass --yes to run it"
+        );
+        assert_eq!(
+            write("INSERT", false, false).note(2),
+            "refused: statement 3: INSERT may change data on 'lite'; pass --yes to run it"
+        );
+        assert_eq!(
+            write("statement", true, false).note(1),
+            "refused: statement 2: Dbento cannot read it, so it may write, on 'lite'; \
+             pass --yes to run it"
+        );
+        assert_eq!(
+            unguarded(Some(false)).note(0),
+            "refused: statement 1: DELETE without WHERE on 'lite'; pass --yes to run it"
+        );
+        assert_eq!(
+            unguarded(None).note(0),
+            "refused: statement 1: DELETE without WHERE; pass --yes to run it"
+        );
+    }
+}

@@ -6073,7 +6073,7 @@ impl Shell {
             FormStart::Edit(..) => "Edit connection",
             FormStart::New | FormStart::Copy { .. } => "New connection",
         };
-        let folders = ws.folders().iter().map(|f| f.path().clone()).collect();
+        let folders = ws.folders().to_vec();
         let dir = ws.dir().to_path_buf();
         let secrets_in_memory = self.services.secrets_in_memory;
         let ssh_home = self.services.ssh.home().map(|h| h.dir().to_path_buf());
@@ -6422,7 +6422,7 @@ impl Shell {
             (Some(name), None) => Some(format!("`{name}` is no longer in dbento.toml")),
             _ => None,
         };
-        let folders = ws.folders().iter().map(|f| f.path().clone()).collect();
+        let folders = ws.folders().to_vec();
         form.update(cx, |f, cx| {
             f.rebase(loaded, folders, window, cx);
             f.set_error(error, false, cx);

@@ -1,11 +1,11 @@
-//! A write on a red connection under gpui-pilot: the production question shows Run all,
-//! Cancel leaves the row as it was.
+//! A write on a red connection under gpui-pilot, headless and in a session: the production
+//! question shows Run all, and Cancel leaves the row as it was.
 mod common;
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use common::{Pilot, find_node, launch_args, open_connection, sqlite_workspace};
+use common::{Pilot, find_node, launch_args, open_connection, session_app, sqlite_workspace};
 use serde_json::{Value, json};
 
 /// Runs `sql` on the workspace's `lite` connection through core, as editing.rs does.
@@ -74,6 +74,24 @@ async fn until(pilot: &Pilot, what: &str, done: impl Fn(&Value) -> bool) -> Valu
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_production_update_asks_and_cancel_leaves_the_row() {
+    cancel_a_production_update("headless").await;
+}
+
+/// The session backend finds the question's buttons by their AT-SPI ids.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_production_question_is_answered_by_id_in_a_session() {
+    let app = session_app();
+    assert!(
+        app.is_file(),
+        "no optimised app at {}: run `cargo build -p dbento-app --bin dbento-app --profile timing`",
+        app.display()
+    );
+    cancel_a_production_update("session").await;
+}
+
+/// Runs an update on a red connection under `mode`, answers its question with Cancel by id,
+/// and checks the row is unchanged.
+async fn cancel_a_production_update(mode: &str) {
     let ws = sqlite_workspace();
     exec(
         ws.path(),
@@ -85,7 +103,7 @@ async fn a_production_update_asks_and_cancel_leaves_the_row() {
     std::fs::write(&toml, format!("{text}color = \"red\"\n")).unwrap();
 
     let pilot = Pilot::start().await;
-    pilot.ok("launch", launch_args("headless", ws.path())).await;
+    pilot.ok("launch", launch_args(mode, ws.path())).await;
     open_connection(&pilot, "connection-lite").await;
     pilot
         .ok("tree", json!({ "wait_for": { "id": ["editor"] } }))
@@ -103,15 +121,18 @@ async fn a_production_update_asks_and_cancel_leaves_the_row() {
         find_node(t, "confirm-run-all").is_some()
     })
     .await;
-    assert_eq!(
-        name(&tree, "confirm-detail"),
-        Some("UPDATE may change data. Run it?")
-    );
+    // A session names a label by its value, so the wording is checked headless only.
+    if mode == "headless" {
+        assert_eq!(
+            name(&tree, "confirm-detail"),
+            Some("UPDATE may change data. Run it?")
+        );
+    }
     pilot
         .ok("click", json!({ "target": { "id": ["confirm-skip"] } }))
         .await;
     until(&pilot, "the question to close", |t| {
-        find_node(t, "confirm-dialog").is_none()
+        find_node(t, "confirm-run-all").is_none()
     })
     .await;
     assert_eq!(pilot.ok("close", json!({})).await["exit_code"], json!(0));

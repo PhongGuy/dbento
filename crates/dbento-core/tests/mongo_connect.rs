@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use crate::support::{forced, mg};
 use dbento_core::{
-    ConnectError, Flavor, ReadOnlyEnforcement, Secret, SessionOptions, Workspace, connect,
+    ConnectError, Flavor, ReadOnlyEnforcement, Secret, SessionOptions, TlsSetting, Workspace,
+    connect,
 };
 use dbento_testkit::MgUser::{Anonymous, Reader, Root, Writer};
 
@@ -88,9 +89,15 @@ async fn a_missing_ca_file_is_a_tls_error_named_from_the_workspace() {
     let ws = Workspace::open(dir.path()).unwrap();
     let conn = ws.declared("c").unwrap();
     match connect(&ws, conn, None, SessionOptions::default()).await {
-        Err(ConnectError::Tls { message, .. }) => {
-            let want = dir.path().join("certs/none.pem");
-            assert!(message.contains(want.to_str().unwrap()), "{message}");
+        Err(ConnectError::TlsFile {
+            setting,
+            path,
+            reason,
+            ..
+        }) => {
+            assert_eq!(setting, TlsSetting::MongoCaFile);
+            assert_eq!(path, dir.path().join("certs/none.pem"));
+            assert!(!reason.contains("none.pem"), "{reason}");
         }
         other => panic!("{:?}", other.err()),
     }

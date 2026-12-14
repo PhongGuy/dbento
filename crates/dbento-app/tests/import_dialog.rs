@@ -340,7 +340,7 @@ fn production_asks_first_and_notes_it_in_the_prompt(cx: &mut TestAppContext) {
     });
     assert_eq!(
         label_of(cx, o.win, "confirm-detail").as_deref(),
-        Some("1 row added. Locks are held until you choose. Commits on production 'lite'.")
+        Some("1 row added. Locks are held until you choose.")
     );
     click_id(cx, o.win, "apply-commit");
     notice(cx, &o, "1 row added to t");

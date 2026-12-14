@@ -9,7 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::support::{pg_fixture, run, text};
 use dbento_core::{
     ConnectError, ConnectionConfig, ExecuteError, Limits, Secret, SecretError, SessionOptions,
-    Workspace, connect, read_ca,
+    TlsSetting, Workspace, connect, read_ca,
 };
 
 async fn tls_workspace(
@@ -227,7 +227,7 @@ async fn a_tls_ca_file_without_certificates_is_a_tls_error() {
         .err()
         .expect("no certificates");
         assert!(
-            matches!(&err, ConnectError::Tls { message, .. } if message.contains("no certificates in") && message.contains(name)),
+            matches!(&err, ConnectError::TlsFile { setting: TlsSetting::Ca, path, reason, .. } if reason == "no certificates" && path.ends_with(name)),
             "{name}: {err:?}"
         );
     }

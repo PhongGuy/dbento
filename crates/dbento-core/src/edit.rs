@@ -1154,7 +1154,7 @@ fn proxy_values(proxy: &ProxySpec) -> [(&'static str, Option<Value>); 4] {
 }
 
 /// Every key in the order a new entry writes them, with its TOML value when present.
-fn values(spec: &ConnectionSpec) -> [(&'static str, Option<Value>); 28] {
+fn values(spec: &ConnectionSpec) -> [(&'static str, Option<Value>); 29] {
     let engine = spec.engine.name();
     let tls = |t: &TlsMode| match t {
         TlsMode::Verify => "verify",
@@ -1205,6 +1205,7 @@ fn values(spec: &ConnectionSpec) -> [(&'static str, Option<Value>); 28] {
                 .map(|names| Value::Array(names.iter().map(String::as_str).collect())),
         ),
         ("read_only", spec.read_only.map(Value::from)),
+        ("confirm_writes", spec.confirm_writes.map(Value::from)),
         ("color", spec.color.map(|c| Value::from(color_word(c)))),
         (
             "folder",
