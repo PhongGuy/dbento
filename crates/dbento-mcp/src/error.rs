@@ -100,6 +100,15 @@ impl ToolError {
                 "the connection's database file does not exist".to_owned(),
             ),
             ConnectError::SshHostKeyUnknown { .. } => ToolError::new("ssh_host_key", e.to_string()),
+            ConnectError::TlsFile {
+                host,
+                setting,
+                reason,
+                ..
+            } => ToolError::new(
+                "connect",
+                format!("TLS with {host} failed: the connection's {setting} file: {reason}"),
+            ),
             // The check's text names the hidden column, the path to it and its remedy, never a
             // secret; it needs no keychain hint, since the login itself is what is wrong.
             ConnectError::AiAccess { error } => ToolError::new("ai_access", error.to_string()),
@@ -835,5 +844,20 @@ mod tests {
             (auth.code(), auth.message()),
             ("proxy", "the proxy proxy.corp:3128 refused the credentials")
         );
+    }
+
+    #[test]
+    fn a_tls_file_error_names_its_setting_but_not_its_path() {
+        let e = ToolError::from_connect(&ConnectError::TlsFile {
+            host: "db.example.com".into(),
+            setting: dbento_core::TlsSetting::Ca,
+            path: "/home/someone/secret/ca.pem".into(),
+            reason: "has no certificates".into(),
+        });
+        assert_eq!(e.code(), "connect");
+        let m = e.message();
+        assert!(!m.contains("/home/someone") && !m.contains("ca.pem"), "{m}");
+        assert!(m.contains("db.example.com") && m.contains("tls_ca"), "{m}");
+        assert!(m.contains("has no certificates"), "{m}");
     }
 }

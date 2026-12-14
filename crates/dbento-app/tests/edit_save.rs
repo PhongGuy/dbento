@@ -156,10 +156,10 @@ fn a_production_apply_prompt_says_where_it_commits(cx: &mut TestAppContext) {
     wait_prompt(cx, &m);
     let prompt = m.read_with(cx, |m, _| m.apply_prompt().cloned()).unwrap();
     assert!(prompt.production);
-    assert_eq!(prompt.title, "Apply changes to main.t on production");
+    assert_eq!(prompt.title, "Apply changes to main.t on production 'lite'");
     assert_eq!(
         prompt.detail,
-        "Affects 1 row. Locks are held until you choose. Commits on production 'lite'."
+        "Affects 1 row. Locks are held until you choose."
     );
     m.update(cx, |m, cx| m.rollback(cx));
     wait_idle(cx, &m);

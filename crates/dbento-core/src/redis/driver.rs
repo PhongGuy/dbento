@@ -31,10 +31,11 @@ use crate::Secret;
 use crate::ca::CaPem;
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::mysql::key_pem;
-use crate::postgres::{TLS_WAYS_OUT, ca_certificates, client_auth, tls_error};
+use crate::postgres::{TLS_WAYS_OUT, ca_certificates, client_auth, tls_error, tls_file_error};
 use crate::session::{
     CancelHandle, Classification, ConnectError, ConnectParams, Driver, ExecuteError, ExtendError,
-    Flavor, Limits, OnTruncate, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem, Writes,
+    Flavor, Limits, OnTruncate, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem, TlsSetting,
+    Writes,
 };
 use crate::ssh::Dialer;
 use crate::ssh::stream::{DialError, dial};
@@ -501,6 +502,7 @@ impl Driver for RedisSession {
                     },
                     other @ (ConnectError::NotFound { .. }
                     | ConnectError::Tls { .. }
+                    | ConnectError::TlsFile { .. }
                     | ConnectError::InvalidTimeout { .. }
                     | ConnectError::Refused { .. }
                     | ConnectError::Unsupported { .. }
@@ -868,17 +870,16 @@ fn tls_certificates(
         conn.tls_key(),
     ) {
         (Some((chain, key)), Some(cert_path), Some(key_path)) => {
-            let fail = |path: &std::path::Path, e: String| {
-                tls_error(conn, format!("{}: {e}", path.display()))
-            };
             let mut client_cert = String::new();
             for cert in &chain {
                 client_cert.push_str(
-                    &pem::encode_string("CERTIFICATE", LineEnding::LF, cert.as_ref())
-                        .map_err(|e| fail(cert_path, e.to_string()))?,
+                    &pem::encode_string("CERTIFICATE", LineEnding::LF, cert.as_ref()).map_err(
+                        |e| tls_file_error(conn, TlsSetting::Cert, cert_path, e.to_string()),
+                    )?,
                 );
             }
-            let client_key = key_pem(&key).map_err(|e| fail(key_path, e))?;
+            let client_key =
+                key_pem(&key).map_err(|e| tls_file_error(conn, TlsSetting::Key, key_path, e))?;
             Some(ClientTlsConfig {
                 client_cert: client_cert.into_bytes(),
                 client_key: client_key.into_bytes(),
@@ -906,6 +907,16 @@ fn tls_ca(conn: &ConnectionConfig, ca: Option<&CaPem>) -> Result<Option<CaFile>,
         .map(|(certs, ca)| (ca.bytes().to_vec(), certs)))
 }
 
+/// Why the system root store failed to load, without the file it names: `SSL_CERT_FILE` can
+/// point at a user's own file.
+fn native_roots_reason(e: &rustls_native_certs::Error) -> String {
+    if let rustls_native_certs::ErrorKind::Io { inner, .. } = &e.kind {
+        format!("{}: {inner}", e.context)
+    } else {
+        e.to_string()
+    }
+}
+
 /// The rustls client config redis-rs would build for `conn` under `tls = "verify"`: the
 /// `tls_ca` certificates alone when set, else the OS roots, plus the client pair when given.
 fn tls_config(
@@ -921,7 +932,10 @@ fn tls_config(
         None => {
             let native = rustls_native_certs::load_native_certs();
             if let Some(e) = native.errors.first() {
-                return Err(fail(format!("the system root certificates: {e}")));
+                return Err(fail(format!(
+                    "the system root certificates: {}",
+                    native_roots_reason(e)
+                )));
             }
             native.certs
         }

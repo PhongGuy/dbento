@@ -31,11 +31,12 @@ use crate::Secret;
 use crate::ca::CaPem;
 use crate::classify::{mysql_changes_settings, mysql_classification, mysql_counts_rows};
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
-use crate::postgres::{TLS_WAYS_OUT, ca_certificates, client_auth, tls_error};
+use crate::postgres::{TLS_WAYS_OUT, ca_certificates, client_auth, tls_error, tls_file_error};
 use crate::rowedit::{EditValue, Param};
 use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
-    Flavor, Limits, OnTruncate, Outcome, Prepared, ServerInfo, StreamItem, TruncatedBy, refused,
+    Flavor, Limits, OnTruncate, Outcome, Prepared, ServerInfo, StreamItem, TlsSetting, TruncatedBy,
+    refused,
 };
 use crate::txn::{TxnCell, TxnError, TxnState};
 use crate::value::{BatchBuilder, CellRef, ColumnInfo, ColumnSource, ResultBatch};
@@ -2270,7 +2271,7 @@ fn statement_sets(
 
 /// `tls = "verify"`: the built-in webpki roots plus the certificates in `ca`, the `tls_ca` bytes
 /// bound at release, and the client identity from `tls_cert` and `tls_key` when both are set.
-/// Errors are `Tls`.
+/// Errors are `Tls`, or `TlsFile` for a TLS file that cannot be used.
 fn ssl_opts(
     conn: &ConnectionConfig,
     ca: Option<&CaPem>,
@@ -2285,17 +2286,16 @@ fn ssl_opts(
     if let Some((chain, key)) = client_auth(conn, passphrase)?
         && let (Some(cert_path), Some(key_path)) = (conn.tls_cert(), conn.tls_key())
     {
-        let fail =
-            |path: &std::path::Path, e: String| tls_error(conn, format!("{}: {e}", path.display()));
         let mut chain_pem = String::new();
         for cert in &chain {
             chain_pem.push_str(
-                &pem::encode_string("CERTIFICATE", LineEnding::LF, cert.as_ref())
-                    .map_err(|e| fail(cert_path, e.to_string()))?,
+                &pem::encode_string("CERTIFICATE", LineEnding::LF, cert.as_ref()).map_err(|e| {
+                    tls_file_error(conn, TlsSetting::Cert, cert_path, e.to_string())
+                })?,
             );
         }
         // PEM, never DER: mysql_async reads a non-UTF-8 key buffer as PKCS#1.
-        let key = key_pem(&key).map_err(|e| fail(key_path, e))?;
+        let key = key_pem(&key).map_err(|e| tls_file_error(conn, TlsSetting::Key, key_path, e))?;
         let identity = ClientIdentity::new(chain_pem.into_bytes().into(), key.into_bytes().into());
         ssl = ssl.with_client_identity(Some(identity));
     }

@@ -24,8 +24,9 @@ pub use workspace::{
     AiConfig, AuthLevel, Color, ConnectionConfig, Databases, DurationError, Engine, Folder,
     FormattedDuration, HiddenColumn, InitError, JumpSpec, MAX_QUERY_FILE_BYTES, OpenError,
     ProxyConfig, ProxyKind, QueryFileError, ResolveError, SavedQuery, SecretPin, SecretSource,
-    SshAuth, SshConfig, TlsMode, TransactionMode, Workspace, format_duration, is_env_secret_name,
-    parse_duration, proxy_engine, read_text_file, valid_database_name, write_text_atomic,
+    SshAuth, SshConfig, TlsMode, TransactionMode, Workspace, format_duration, inherited_color,
+    is_env_secret_name, parse_duration, proxy_engine, read_text_file, valid_database_name,
+    write_text_atomic,
 };
 
 #[cfg(unix)]
@@ -195,8 +196,8 @@ mod surreal;
 pub use session::{
     AiLogin, CancelHandle, Capabilities, Classification, ConnectError, ExecuteError, ExtendError,
     Flavor, Limits, OnTruncate, Outcome, Pending, PendingExplain, QueryLanguage,
-    ReadOnlyEnforcement, ResultStream, Script, ServerInfo, Session, SessionOptions, TruncatedBy,
-    Unguarded, Writes, connect, read_only_residual,
+    ReadOnlyEnforcement, ResultStream, Script, ServerInfo, Session, SessionOptions, TlsSetting,
+    TruncatedBy, Unguarded, Writes, connect, read_only_residual,
 };
 
 mod source;

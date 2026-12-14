@@ -5,7 +5,7 @@ use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::TlsAcceptor;
 
-use super::{client, rustls_cause, server_info, tls_wrap};
+use super::{client, native_roots_reason, rustls_cause, server_info, tls_wrap};
 use crate::Secret;
 use crate::session::{ConnectError, Flavor};
 use crate::workspace::Workspace;
@@ -197,4 +197,18 @@ fn the_client_needs_the_ca_bytes_when_tls_ca_is_set() {
         client(conn, None, None, None),
         Err(ConnectError::Tls { .. })
     ));
+}
+
+#[test]
+fn a_system_root_store_failure_names_no_path() {
+    let e = rustls_native_certs::Error {
+        context: "failed to read PEM from file",
+        kind: rustls_native_certs::ErrorKind::Io {
+            inner: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            path: "/home/someone/certs/bundle.pem".into(),
+        },
+    };
+    let said = native_roots_reason(&e);
+    assert!(!said.contains("/home/someone"), "{said}");
+    assert!(said.contains("failed to read PEM from file"), "{said}");
 }

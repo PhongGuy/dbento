@@ -616,7 +616,7 @@ pub struct ApplyPrompt {
     pub detail: String,
     /// The batch's statements, capped for the preview.
     pub sql: String,
-    /// The connection is production; the title and detail say so.
+    /// The connection is production; the title says so and names it.
     pub production: bool,
 }
 
@@ -3569,10 +3569,9 @@ impl TabModel {
                 self.prompts += 1;
                 let production = self.is_production();
                 let mut title = title;
-                let mut detail = staged::prompt_detail(applied.affected());
+                let detail = staged::prompt_detail(applied.affected());
                 if production {
-                    title.push_str(" on production");
-                    detail.push_str(&staged::production_note(&self.spec.connection));
+                    title.push_str(&staged::on_production(&self.spec.connection));
                 }
                 self.prompt = Some(ApplyPrompt {
                     id: self.prompts,
