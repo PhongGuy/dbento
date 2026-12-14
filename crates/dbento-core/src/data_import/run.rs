@@ -683,14 +683,17 @@ async fn locate(
     None
 }
 
-/// Whether an explicit cast to a sized string or bit type cut `text` where storing it would
-/// have failed: such a cast truncates or pads silently, but a store refuses anything beyond
-/// trailing spaces, so the two differ exactly when their right-trimmed texts do.
+/// Whether an explicit cast to a sized string or bit type cut or padded `text` where storing
+/// it would have failed: a store into a string type drops only trailing spaces, and one into a
+/// bit type keeps the length exactly, so the two differ when their right-trimmed texts do.
 fn cut_short(cast_type: &str, text: &str, rows: &[Vec<EditValue>]) -> bool {
-    let sized = matches!(
-        cast_type.replace('"', "").as_str(),
-        "pg_catalog.varchar" | "pg_catalog.bpchar" | "pg_catalog.bit" | "pg_catalog.varbit"
-    );
+    // Bit input may also be hex or prefixed, which casts to different digits without a cut.
+    let binary = !text.is_empty() && text.bytes().all(|b| b == b'0' || b == b'1');
+    let sized = match cast_type.replace('"', "").as_str() {
+        "pg_catalog.varchar" | "pg_catalog.bpchar" => true,
+        "pg_catalog.bit" | "pg_catalog.varbit" => binary,
+        _ => false,
+    };
     let cast = match rows.first().and_then(|row| row.first()) {
         Some(EditValue::Text(cast)) => cast.as_str(),
         _ => return false,
