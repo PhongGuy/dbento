@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use crate::support::{Cell, my_fixtures, run};
 use dbento_core::{
-    ConnectError, ConnectionConfig, ExecuteError, Limits, Secret, SessionOptions, Workspace,
-    connect, read_ca,
+    ConnectError, ConnectionConfig, ExecuteError, Limits, Secret, SessionOptions, TlsSetting,
+    Workspace, connect, read_ca,
 };
 use dbento_testkit::{CERT_USER, ClientCert, MyDb, MyFlavor, my_tls};
 use pkcs8::der::pem::LineEnding;
@@ -179,11 +179,15 @@ async fn a_tls_ca_without_certificates_is_refused_before_connecting() {
     let ws = Workspace::open(dir.path()).unwrap();
     let conn = ws.declared("c").unwrap();
     match connect(&ws, conn, None, with_ca(conn)).await {
-        Err(ConnectError::Tls { message, .. }) => {
-            assert!(
-                message.contains("no certificates") && message.contains("empty.pem"),
-                "{message}"
-            )
+        Err(ConnectError::TlsFile {
+            setting,
+            path,
+            reason,
+            ..
+        }) => {
+            assert_eq!(setting, TlsSetting::Ca);
+            assert!(path.ends_with("empty.pem"), "{}", path.display());
+            assert_eq!(reason, "no certificates");
         }
         other => panic!("{:?}", other.err()),
     }

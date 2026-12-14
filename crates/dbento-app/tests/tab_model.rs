@@ -524,3 +524,36 @@ fn the_display_config_alone_turns_the_question_on(cx: &mut TestAppContext) {
         })
     });
 }
+
+#[gpui_kit::test]
+fn an_explain_analyze_on_a_red_connection_asks_the_production_question(cx: &mut TestAppContext) {
+    init_tokio(cx);
+    let rt = cx.update(|cx| dbento_app::tokio_bridge::handle(cx));
+    let _enter = rt.enter();
+    let (db, _dir, spec) = rt.block_on(support::pg_spec("color = \"red\""));
+    rt.block_on(async {
+        db.admin()
+            .await
+            .batch_execute("CREATE TABLE t(x int); INSERT INTO t VALUES (1);")
+            .await
+            .unwrap()
+    });
+    let m = cx.new(|_| TabModel::new(spec));
+    let req = dbento_core::explain_request(
+        dbento_core::Engine::Postgres,
+        "UPDATE t SET x = 9 WHERE x = 1",
+        dbento_core::ExplainMode::Analyze,
+    )
+    .unwrap();
+    m.update(cx, |m, cx| assert!(m.request_explain(req, 0, cx)));
+    wait_real(cx, "the question", |cx| {
+        m.read_with(cx, |m, _| m.confirm().is_some())
+    });
+    m.read_with(cx, |m, _| {
+        let p = m.confirm().unwrap();
+        assert!(p.production);
+        assert_eq!(p.write, Some(WriteQuestion::new("UPDATE", false)));
+    });
+    m.update(cx, |m, cx| m.answer(false, cx));
+    wait_real(cx, "the cancel", |cx| m.read_with(cx, |m, _| !m.running()));
+}

@@ -184,10 +184,13 @@ fn texts() {
         (0, 0, true)
     );
     let prod = commit_ask(&rel, 1, Some("lite"));
-    assert_eq!(prod.title.to_string(), "Import into main.t on production");
+    assert_eq!(
+        prod.title.to_string(),
+        "Import into main.t on production 'lite'"
+    );
     assert_eq!(
         prod.detail.as_ref().map(|d| d.to_string()).as_deref(),
-        Some("1 row added. Locks are held until you choose. Commits on production 'lite'.")
+        Some("1 row added. Locks are held until you choose.")
     );
     assert!(prod.choices[1].danger);
     let ask = production_ask("lite", &rel);

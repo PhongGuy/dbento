@@ -27,7 +27,8 @@ use super::uri::driver_syntax;
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::session::{
     CancelHandle, Classification, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError,
-    ExtendError, Flavor, Limits, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem, Writes,
+    ExtendError, Flavor, Limits, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem, TlsSetting,
+    Writes,
 };
 use crate::ssh::Dialer;
 use crate::ssh::socks::SocksEndpoint;
@@ -244,6 +245,12 @@ impl Driver for MongoDriver {
             credential.password = params.secret.map(|s| s.expose().to_owned());
         }
         resolve_tls_paths(&mut options, params.ws_dir);
+        // From here on a refused TLS file is reported apart from its path.
+        let (ca_file, cert_key_file) = match &options.tls {
+            Some(Tls::Enabled(tls)) => (tls.ca_file_path.clone(), tls.cert_key_file_path.clone()),
+            Some(Tls::Disabled) | None => (None, None),
+        };
+        let fail = |e| name_tls_file(fail(e), ca_file.as_deref(), cert_key_file.as_deref());
         if let Some(ep) = &socks {
             options.socks5_proxy = Some(proxy_of(ep));
         }
@@ -789,6 +796,59 @@ pub(crate) fn enforcement_of(actions: &BTreeSet<String>) -> ReadOnlyEnforcement 
 pub(crate) fn version_of(text: &str) -> Option<(u16, u16, u16)> {
     let mut parts = text.split(['.', '-']).map(|p| p.parse::<u16>().ok());
     Some((parts.next()??, parts.next()??, parts.next()??))
+}
+
+/// `e` as a `TlsFile` error when it is the driver's refusal of the `tlsCAFile` at `ca` or the
+/// `tlsCertificateKeyFile` at `cert_key`; any other error as it is.
+pub(crate) fn name_tls_file(
+    e: ConnectError,
+    ca: Option<&Path>,
+    cert_key: Option<&Path>,
+) -> ConnectError {
+    // The prefixes are the pinned driver's wording, each followed by the path and ": ".
+    let refusals = [
+        (
+            "Unable to parse PEM-encoded root certificate from ",
+            TlsSetting::MongoCaFile,
+            ca,
+        ),
+        (
+            "Unable to parse PEM-encoded client certificate from ",
+            TlsSetting::MongoCertKeyFile,
+            cert_key,
+        ),
+        (
+            "Unable to parse PEM-encoded item from ",
+            TlsSetting::MongoCertKeyFile,
+            cert_key,
+        ),
+    ];
+    let ConnectError::Tls { host, message } = &e else {
+        return e;
+    };
+    let Some((rest, setting, path)) = refusals
+        .into_iter()
+        .find_map(|(prefix, setting, path)| Some((message.strip_prefix(prefix)?, setting, path)))
+    else {
+        return e;
+    };
+    let Some(path) = path else {
+        return ConnectError::Tls {
+            host: host.clone(),
+            message: format!("the {setting} file cannot be parsed"),
+        };
+    };
+    // A text that does not quote the known path is not trusted to be free of one.
+    let reason = rest
+        .strip_prefix(&*path.to_string_lossy())
+        .and_then(|r| r.strip_prefix(": "))
+        .map_or_else(|| "cannot be parsed".to_owned(), str::to_owned);
+    ConnectError::TlsFile {
+        host: host.clone(),
+        setting,
+        path: path.to_path_buf(),
+        reason,
+    }
 }
 
 /// Points relative certificate paths at the workspace folder; the URI text stays as written.

@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::ops::Range;
+use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -52,7 +53,7 @@ use crate::rowedit::Param;
 use crate::secrets::{is_encrypted_pem, key_passphrase_env_var};
 use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
-    Limits, OnTruncate, Outcome, Prepared, StreamItem, TruncatedBy, Writes, refused,
+    Limits, OnTruncate, Outcome, Prepared, StreamItem, TlsSetting, TruncatedBy, Writes, refused,
 };
 use crate::split::split;
 use crate::ssh::stream::{DbStream, DialError, dial};
@@ -203,6 +204,21 @@ pub(crate) fn tls_error(conn: &ConnectionConfig, message: String) -> ConnectErro
     }
 }
 
+/// A `TlsFile` error for the file `setting` names; `reason` must not contain the path.
+pub(crate) fn tls_file_error(
+    conn: &ConnectionConfig,
+    setting: TlsSetting,
+    path: &Path,
+    reason: String,
+) -> ConnectError {
+    ConnectError::TlsFile {
+        host: conn.host().unwrap_or_default().to_owned(),
+        setting,
+        path: path.to_path_buf(),
+        reason,
+    }
+}
+
 /// The client certificate chain and key from `tls_cert` and `tls_key`, when both are set.
 /// An encrypted PKCS#8 key is decrypted with `passphrase`; a missing or wrong one is an error
 /// that names the key file and where a passphrase goes, never the passphrase itself.
@@ -213,14 +229,16 @@ pub(crate) fn client_auth(
     let (Some(cert_path), Some(key_path)) = (conn.tls_cert(), conn.tls_key()) else {
         return Ok(None);
     };
-    let fail = |what: String| tls_error(conn, format!("{}: {what}", key_path.display()));
+    let fail = |what: String| tls_file_error(conn, TlsSetting::Key, key_path, what);
     let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
         .and_then(|it| it.collect())
-        .map_err(|e| tls_error(conn, format!("{}: {e}", cert_path.display())))?;
+        .map_err(|e| tls_file_error(conn, TlsSetting::Cert, cert_path, e.to_string()))?;
     if chain.is_empty() {
-        return Err(tls_error(
+        return Err(tls_file_error(
             conn,
-            format!("no certificates in {}", cert_path.display()),
+            TlsSetting::Cert,
+            cert_path,
+            "no certificates".to_owned(),
         ));
     }
     let pem = std::fs::read(key_path).map_err(|e| fail(e.to_string()))?;
@@ -260,8 +278,8 @@ pub(crate) fn client_auth(
 pub(crate) const CA_UNREAD: &str = "the connection's tls_ca file was not read for this connect";
 
 /// The certificates in `ca`, the `tls_ca` bytes bound when the secret was released; `None` when
-/// `conn` sets no `tls_ca`. A set `tls_ca` without bytes, or bytes with no certificate, is a `Tls`
-/// error.
+/// `conn` sets no `tls_ca`. A set `tls_ca` without bytes is a `Tls` error; bytes that hold no
+/// certificate, or a malformed one, are a `TlsFile` error.
 pub(crate) fn ca_certificates(
     conn: &ConnectionConfig,
     ca: Option<&CaPem>,
@@ -272,13 +290,13 @@ pub(crate) fn ca_certificates(
     let Some(ca) = ca else {
         return Err(tls_error(conn, CA_UNREAD.to_owned()));
     };
-    let path = ca.path().display();
+    let fail = |reason: String| tls_file_error(conn, TlsSetting::Ca, ca.path(), reason);
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(ca.bytes())
         .collect::<Result<_, _>>()
-        .map_err(|e| tls_error(conn, format!("{path}: {e}")))?;
+        .map_err(|e| fail(e.to_string()))?;
     // A CA file that adds no roots is a mistake the user should hear about, not ignore.
     if certs.is_empty() {
-        return Err(tls_error(conn, format!("no certificates in {path}")));
+        return Err(fail("no certificates".to_owned()));
     }
     Ok(Some(certs))
 }
@@ -2403,5 +2421,72 @@ mod tests {
         );
         assert!(says.contains("DBENTO_KEY_PASSPHRASE_LOCKED"), "{says}");
         assert!(!says.contains("locked/app"), "{says}");
+    }
+
+    /// A `verify` connection in a fresh workspace whose TLS files hold `ca`, `cert` and `key`.
+    fn tls_files(ca: &str, cert: &str, key: &str) -> (tempfile::TempDir, ConnectionConfig) {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body) in [("ca.pem", ca), ("c.crt", cert), ("c.key", key)] {
+            std::fs::write(dir.path().join(name), body).unwrap();
+        }
+        std::fs::write(
+            dir.path().join("dbento.toml"),
+            "dbento = 1\n[connections.p]\nengine = \"postgres\"\nhost = \"h\"\ndatabase = \"d\"\nuser = \"u\"\ntls = \"verify\"\ntls_ca = \"ca.pem\"\ntls_cert = \"c.crt\"\ntls_key = \"c.key\"\n",
+        )
+        .unwrap();
+        let conn = crate::Workspace::open(dir.path())
+            .unwrap()
+            .connection("p")
+            .unwrap()
+            .into_owned();
+        (dir, conn)
+    }
+
+    /// Asserts `e` is a `TlsFile` error for `setting` at `file` whose reason names no path.
+    fn assert_tls_file(e: ConnectError, setting: crate::TlsSetting, file: &str) {
+        let ConnectError::TlsFile {
+            setting: got,
+            path,
+            reason,
+            ..
+        } = e
+        else {
+            panic!("not TlsFile: {e:?}");
+        };
+        assert_eq!(got, setting);
+        assert!(path.ends_with(file), "{}", path.display());
+        assert!(!reason.contains(file) && !reason.contains('/'), "{reason}");
+    }
+
+    const PEM_CERT: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+
+    #[test]
+    fn an_empty_ca_file_is_a_tls_file_error_for_tls_ca() {
+        let (_dir, conn) = tls_files("", PEM_CERT, "");
+        let ca = crate::ca::read_ca(&conn).unwrap();
+        let e = ca_certificates(&conn, ca.as_ref()).unwrap_err();
+        assert_tls_file(e, crate::TlsSetting::Ca, "ca.pem");
+    }
+
+    #[test]
+    fn a_malformed_ca_file_is_a_tls_file_error_for_tls_ca() {
+        let (_dir, conn) = tls_files("-----BEGIN CERTIFICATE-----\n!!\n", PEM_CERT, "");
+        let ca = crate::ca::read_ca(&conn).unwrap();
+        let e = ca_certificates(&conn, ca.as_ref()).unwrap_err();
+        assert_tls_file(e, crate::TlsSetting::Ca, "ca.pem");
+    }
+
+    #[test]
+    fn an_empty_client_certificate_is_a_tls_file_error_for_tls_cert() {
+        let (_dir, conn) = tls_files("", "", "");
+        let e = client_auth(&conn, None).unwrap_err();
+        assert_tls_file(e, crate::TlsSetting::Cert, "c.crt");
+    }
+
+    #[test]
+    fn an_unreadable_client_key_is_a_tls_file_error_for_tls_key() {
+        let (_dir, conn) = tls_files("", PEM_CERT, "not a key");
+        let e = client_auth(&conn, None).unwrap_err();
+        assert_tls_file(e, crate::TlsSetting::Key, "c.key");
     }
 }
