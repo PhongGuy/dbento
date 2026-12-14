@@ -5,8 +5,8 @@ use crate::support::{
 };
 use dbento_core::RelationRef;
 use dbento_core::data_import::{
-    ColumnMapping, FileFormat, ImportError, ImportProgress, ImportRequest, JsonLayout, MapError,
-    ReadError, TextEncoding,
+    ColumnMapping, CsvOptions, FileFormat, ImportError, ImportProgress, ImportRequest, JsonLayout,
+    MapError, ReadError, TextEncoding,
 };
 
 const SETUP: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, n INTEGER DEFAULT 7,
@@ -202,6 +202,48 @@ async fn a_ragged_file_names_record_and_line_and_rolls_back() {
         "record 2 (line 3): record has 1 fields, expected 2"
     );
     assert_eq!(fx.count("SELECT count(*) FROM t"), 0);
+}
+
+#[tokio::test]
+async fn an_unreadable_header_is_named_as_the_header_not_record_1() {
+    let fx = sqlite_fixture(SETUP, "");
+    let bad = "\u{feff}\"id,name\n1,a\n";
+    let err = import(&fx, bad, "t", &ID_N).await.unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            ImportError::Header {
+                line: 1,
+                error: ReadError::UnclosedQuote
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(
+        err.to_string().starts_with("the header (line 1): "),
+        "{err}"
+    );
+    // Without a header the same first line is data record 1.
+    let mut options = CsvOptions::default();
+    options.header = false;
+    let req = ImportRequest::new(
+        csv_file(fx.dir.path(), "in.csv", bad),
+        FileFormat::Csv(options),
+        rel("t"),
+        ColumnMapping::new(vec![(0, "id".to_owned())]),
+    );
+    let err = fx.import(req, &ImportProgress::new()).await.unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            ImportError::Read {
+                record: 1,
+                line: 1,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
 }
 
 #[tokio::test]

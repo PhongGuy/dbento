@@ -680,7 +680,7 @@ impl ImportDialog {
     }
 
     // One row per file column: its escaped name, then a dropdown of skip and the table's
-    // columns that sets the column it fills.
+    // escaped column names that sets the column it fills.
     fn mapping_rows(&self, this: &WeakEntity<Self>, cx: &App) -> impl IntoElement + use<> {
         let table: Arc<[String]> = self.form.table_columns().into();
         let names = self.form.file_column_labels();
@@ -694,7 +694,10 @@ impl ImportDialog {
             .overflow_y_scroll()
             .children(names.into_iter().enumerate().map(|(i, name)| {
                 let current = mapping.get(i).cloned().flatten();
-                let shown: SharedString = current.clone().unwrap_or_else(|| "skip".into()).into();
+                let shown: SharedString = current
+                    .as_deref()
+                    .map_or_else(|| "skip".into(), ImportForm::table_column_label)
+                    .into();
                 let (this, table) = (this.clone(), Arc::clone(&table));
                 let name: SharedString = name.into();
                 h_flex()
@@ -786,7 +789,10 @@ fn map_menu(
 ) -> PopupMenu {
     let choices = std::iter::once(None).chain(table.iter().map(|c| Some(c.clone())));
     choices.enumerate().fold(menu, |menu, (n, choice)| {
-        let label: SharedString = choice.clone().unwrap_or_else(|| "skip".into()).into();
+        let label: SharedString = choice
+            .as_deref()
+            .map_or_else(|| "skip".into(), ImportForm::table_column_label)
+            .into();
         let checked = choice.as_deref() == current;
         let this = this.clone();
         let row = PopupMenuItem::element(move |_, _| {
