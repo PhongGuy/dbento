@@ -2439,7 +2439,8 @@ impl Shell {
 
     /// Asks for a file to import into table `rel` of `connection`, then describes the table on
     /// a session of its own and opens the import dialog; a cancelled pick does nothing and a
-    /// failed describe shows its text as a warning.
+    /// failed describe shows its text as a warning. An open import dialog is kept as it is, and
+    /// a workspace closed or switched while the picker was up is not used.
     pub fn import_data(
         &mut self,
         connection: &str,
@@ -2447,20 +2448,13 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(ws) = self.workspace.clone() else {
-            return;
-        };
-        if self.closing || ws.connection(connection).is_none() {
+        if self.import_open() || self.import_spec(connection, None).is_none() {
             return;
         }
-        let spec = RunnerSpec {
-            workspace: ws,
-            connection: connection.to_owned(),
-            store: Arc::clone(&self.services.store),
-            env: Arc::clone(&self.services.env),
-            ssh: self.services.ssh.clone(),
-            untrusted_file: self.file.is_some(),
+        let Some(dir) = self.workspace.as_ref().map(|ws| ws.dir().to_path_buf()) else {
+            return;
         };
+        let connection = connection.to_owned();
         let reply = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -2475,17 +2469,20 @@ impl Shell {
             let Some(path) = path else {
                 return;
             };
-            // The file's likely format is read off the UI thread beside the table describe; a
-            // guess that fails to run leaves the form on CSV.
+            // The spec comes from the workspace open now, so one closed during the pick is
+            // never used. The file's likely format is read off the UI thread beside the table
+            // describe; a guess that fails to run leaves the form on CSV.
             let file = path.clone();
-            let Ok(work) = this.update(cx, |_, cx| {
+            let Ok(Some((spec, work))) = this.update(cx, |shell, cx| {
+                let spec = shell.import_spec(&connection, Some(&dir))?;
                 let describe = describe_import(spec.clone(), rel);
-                crate::tokio_bridge::spawn(cx, async move {
+                let work = crate::tokio_bridge::spawn(cx, async move {
                     let guess =
                         tokio::task::spawn_blocking(move || data_import::guess_format(&file));
                     let (described, guess) = tokio::join!(describe, guess);
                     (described, guess.ok())
-                })
+                });
+                Some((spec, work))
             }) else {
                 return;
             };
@@ -2493,25 +2490,59 @@ impl Shell {
                 Ok(done) => done,
                 Err(e) => (Err(format!("Describing the table failed: {e}")), None),
             };
-            let _ = this.update_in(cx, |shell, window, cx| match described {
-                Ok(target) => {
-                    let form = match &guess {
-                        Some(guess) => ImportForm::guessed(path, target, guess),
-                        None => ImportForm::new(path, target),
-                    };
-                    shell.import_dialog = Some(ImportDialog::open(form, spec, window, cx));
-                    cx.notify();
+            let _ = this.update_in(cx, |shell, window, cx| {
+                // The describe ran while the window stayed live, so check again before opening.
+                if shell.import_spec(&connection, Some(&dir)).is_none() {
+                    return;
                 }
-                Err(text) => {
-                    let notice = ui::Notice {
-                        text,
-                        kind: ui::NoticeKind::Warning,
-                    };
-                    ui::notice(window, cx, notice);
+                match described {
+                    Ok(target) if !shell.import_open() => {
+                        let form = match &guess {
+                            Some(guess) => ImportForm::guessed(path, target, guess),
+                            None => ImportForm::new(path, target),
+                        };
+                        shell.import_dialog = Some(ImportDialog::open(form, spec, window, cx));
+                        cx.notify();
+                    }
+                    Ok(_) => {}
+                    Err(text) => {
+                        let notice = ui::Notice {
+                            text,
+                            kind: ui::NoticeKind::Warning,
+                        };
+                        ui::notice(window, cx, notice);
+                    }
                 }
             });
         })
         .detach();
+    }
+
+    // Whether an import dialog is open.
+    fn import_open(&self) -> bool {
+        self.import_dialog
+            .as_ref()
+            .is_some_and(|d| d.upgrade().is_some())
+    }
+
+    // The runner spec for an import on `connection` of the open workspace; None while closing,
+    // without that connection, or when the open workspace is not the one in folder `dir`.
+    fn import_spec(&self, connection: &str, dir: Option<&Path>) -> Option<RunnerSpec> {
+        let ws = self.workspace.clone()?;
+        if self.closing
+            || ws.connection(connection).is_none()
+            || dir.is_some_and(|dir| ws.dir() != dir)
+        {
+            return None;
+        }
+        Some(RunnerSpec {
+            workspace: ws,
+            connection: connection.to_owned(),
+            store: Arc::clone(&self.services.store),
+            env: Arc::clone(&self.services.env),
+            ssh: self.services.ssh.clone(),
+            untrusted_file: self.file.is_some(),
+        })
     }
 
     /// The open import dialog's form; None once that dialog has closed.
