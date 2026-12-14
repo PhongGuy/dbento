@@ -3606,17 +3606,21 @@ impl Render for ResultsPane {
                             }
                             (None, Some((v, engine)), _) => d.child(self.error_body(v, engine, cx)),
                             (None, None, Some((id, text))) => d.child(status_body(id, text)),
+                            // Before any run there are no columns, and the table would draw
+                            // only its empty header band, so the hint stands alone.
                             (None, None, None) => d
-                                .child(smooth_scroll::layer(
-                                    self.scroll_handle.clone(),
-                                    Rc::clone(&self.wheel),
-                                ))
-                                .child(
-                                    DataTable::new(&self.table)
-                                        .with_size(settings::active_metrics(cx).grid_row)
-                                        .stripe(true)
-                                        .bordered(false),
-                                )
+                                .when(!results.is_empty(), |d| {
+                                    d.child(smooth_scroll::layer(
+                                        self.scroll_handle.clone(),
+                                        Rc::clone(&self.wheel),
+                                    ))
+                                    .child(
+                                        DataTable::new(&self.table)
+                                            .with_size(settings::active_metrics(cx).grid_row)
+                                            .stripe(true)
+                                            .bordered(false),
+                                    )
+                                })
                                 .children(empty.map(|text| {
                                     self.empty_overlay(text, header_shown, clearable, cx)
                                 })),
