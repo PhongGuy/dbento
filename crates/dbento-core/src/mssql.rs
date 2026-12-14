@@ -655,6 +655,7 @@ mod tests {
                 }
                 other @ (ConnectError::NotFound { .. }
                 | ConnectError::Open { .. }
+                | ConnectError::TlsFile { .. }
                 | ConnectError::InvalidTimeout { .. }
                 | ConnectError::Refused { .. }
                 | ConnectError::Unsupported { .. }
@@ -684,6 +685,7 @@ mod tests {
             ),
             other @ (ConnectError::NotFound { .. }
             | ConnectError::Open { .. }
+            | ConnectError::TlsFile { .. }
             | ConnectError::InvalidTimeout { .. }
             | ConnectError::Refused { .. }
             | ConnectError::Unsupported { .. }
@@ -761,6 +763,7 @@ mod tests {
             ),
             other @ (ConnectError::NotFound { .. }
             | ConnectError::Tls { .. }
+            | ConnectError::TlsFile { .. }
             | ConnectError::InvalidTimeout { .. }
             | ConnectError::Refused { .. }
             | ConnectError::Unsupported { .. }

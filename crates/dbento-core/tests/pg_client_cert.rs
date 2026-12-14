@@ -6,7 +6,8 @@ use std::hash::{BuildHasher, RandomState};
 
 use crate::support::{run, text};
 use dbento_core::{
-    ConnectError, ConnectionConfig, Limits, Secret, SessionOptions, Workspace, connect, read_ca,
+    ConnectError, ConnectionConfig, Limits, Secret, SessionOptions, TlsSetting, Workspace, connect,
+    read_ca,
 };
 use dbento_testkit::{CERT_USER, ClientCert, PgDb};
 use pkcs8::der::pem::LineEnding;
@@ -127,7 +128,16 @@ async fn a_missing_cert_or_a_missing_or_wrong_passphrase_fails_clearly() {
         .await
         .err()
         .expect("locked");
-    assert!(matches!(err, ConnectError::Tls { .. }), "{err:?}");
+    assert!(
+        matches!(
+            err,
+            ConnectError::TlsFile {
+                setting: TlsSetting::Key,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
     let says = err.to_string();
     for part in [
         "locked.key",
@@ -144,7 +154,16 @@ async fn a_missing_cert_or_a_missing_or_wrong_passphrase_fails_clearly() {
         .await
         .err()
         .expect("wrong passphrase");
-    assert!(matches!(err, ConnectError::Tls { .. }), "{err:?}");
+    assert!(
+        matches!(
+            err,
+            ConnectError::TlsFile {
+                setting: TlsSetting::Key,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
     let says = err.to_string();
     assert!(
         says.contains("locked.key") && says.contains("wrong passphrase"),

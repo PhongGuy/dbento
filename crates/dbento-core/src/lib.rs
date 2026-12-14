@@ -195,8 +195,8 @@ mod surreal;
 pub use session::{
     AiLogin, CancelHandle, Capabilities, Classification, ConnectError, ExecuteError, ExtendError,
     Flavor, Limits, OnTruncate, Outcome, Pending, PendingExplain, QueryLanguage,
-    ReadOnlyEnforcement, ResultStream, Script, ServerInfo, Session, SessionOptions, TruncatedBy,
-    Unguarded, Writes, connect, read_only_residual,
+    ReadOnlyEnforcement, ResultStream, Script, ServerInfo, Session, SessionOptions, TlsSetting,
+    TruncatedBy, Unguarded, Writes, connect, read_only_residual,
 };
 
 mod source;
