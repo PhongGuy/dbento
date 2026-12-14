@@ -25,9 +25,10 @@ use crate::session::{
     CancelHandle, ConnectError, ConnectParams, Driver, ExecuteError, ExtendError, Limits,
     OnTruncate, Prepared, ReadOnlyEnforcement, ServerInfo, StreamItem,
 };
+use crate::txn::{TxnCell, TxnError, TxnState};
 use crate::value::ColumnInfo;
 use crate::workspace::{ConnectionConfig, TlsMode};
-use conn::{Ctl, Event, Request};
+use conn::{Ctl, Event, Request, TxnCommand};
 
 /// TCP, login and the version query share this bound, as MySQL's connect does.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -45,11 +46,21 @@ pub(crate) struct MssqlDriver {
     reader: bool,
     /// Set once a USE or session SET is sent on this session; see `Session::settings_changed`.
     settings_changed: Arc<AtomicBool>,
+    /// The transaction state the connection thread publishes between responses.
+    txn: TxnCell,
 }
 
 /// The async handle to one script on the connection thread.
 pub(crate) struct MssqlScript {
     ctl: mpsc::UnboundedSender<Ctl>,
+    txn: TxnCell,
+}
+
+impl MssqlScript {
+    /// The state as of the last response the thread read out.
+    pub(crate) fn transaction_state(&self) -> TxnState {
+        self.txn.get()
+    }
 }
 
 /// One statement's events, plus the resume sender a parked statement waits on.
@@ -269,6 +280,57 @@ impl MssqlDriver {
         self.requests.send(Request::Moved { reply }).ok()?;
         wait.await.ok().flatten()
     }
+
+    /// The state as of the last response the connection thread read out.
+    pub(crate) fn transaction_state(&self) -> TxnState {
+        self.txn.get()
+    }
+
+    /// Opens a transaction; refused while one is open, doomed or not.
+    pub(crate) async fn begin(&mut self) -> Result<(), TxnError> {
+        self.settle_for_txn().await?;
+        match self.transaction_state() {
+            TxnState::Idle => {}
+            TxnState::Open | TxnState::Failed => return Err(TxnError::AlreadyOpen),
+            TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
+        }
+        self.txn_command(TxnCommand::Begin).await
+    }
+
+    /// Commits every nesting level. The thread asks the server first, so an implicit
+    /// transaction the descriptor missed still commits and a doomed one is refused unsent.
+    pub(crate) async fn commit(&mut self) -> Result<(), TxnError> {
+        self.settle_for_txn().await?;
+        if self.transaction_state() == TxnState::Unknown {
+            return Err(ExecuteError::SessionClosed.into());
+        }
+        self.txn_command(TxnCommand::Commit).await
+    }
+
+    /// Rolls the open transaction back, doomed or not.
+    pub(crate) async fn rollback(&mut self) -> Result<(), TxnError> {
+        self.settle_for_txn().await?;
+        match self.transaction_state() {
+            TxnState::Open | TxnState::Failed => {}
+            TxnState::Idle => return Err(TxnError::NotOpen),
+            TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
+        }
+        self.txn_command(TxnCommand::Rollback).await
+    }
+
+    async fn txn_command(&mut self, command: TxnCommand) -> Result<(), TxnError> {
+        let (reply, wait) = oneshot::channel();
+        if self.requests.send(Request::Txn { command, reply }).is_err() {
+            return Err(ExecuteError::SessionClosed.into());
+        }
+        wait.await
+            .unwrap_or_else(|_| Err(ExecuteError::SessionClosed.into()))
+    }
+
+    /// Settles before a transaction command, so the published state is the last batch's.
+    async fn settle_for_txn(&mut self) -> Result<(), TxnError> {
+        crate::txn::settled_for_txn(self.settle().await)
+    }
 }
 
 /// A dropped session stops its send in flight; the thread reads through the acknowledgement,
@@ -300,12 +362,15 @@ impl Driver for MssqlDriver {
             .filter(|_| params.read_only && ai.is_none())
             .map(str::to_owned);
         let settings_changed = Arc::new(AtomicBool::new(false));
+        let txn = TxnCell::new(TxnState::Idle);
         let rules = conn::Rules {
             timeout: params.timeout,
             read_only: params.read_only,
             reader,
             settings_changed: Arc::clone(&settings_changed),
             ai,
+            txn: txn.clone(),
+            publishes: !params.read_only && !params.ai_session,
         };
         let (requests, server, cancel, refuses_writes) = conn::start(
             config,
@@ -322,6 +387,7 @@ impl Driver for MssqlDriver {
             cancel,
             reader: refuses_writes,
             settings_changed,
+            txn,
         })
     }
 
@@ -332,7 +398,10 @@ impl Driver for MssqlDriver {
             sql: sql.to_owned(),
             ctl: ctl_rx,
         });
-        MssqlScript { ctl }
+        MssqlScript {
+            ctl,
+            txn: self.txn.clone(),
+        }
     }
 
     async fn prepare_next(script: &mut MssqlScript) -> Option<Result<Prepared, ExecuteError>> {

@@ -200,6 +200,22 @@ impl TabModel {
         self.notice = Some(lost_text(statements));
     }
 
+    /// A manual run stopped before statement `stmt` because its transaction had ended; the
+    /// tab says which statements did not run, in the words of the run's engine.
+    pub(super) fn txn_ended(&mut self, stmt: usize) {
+        let engine = match &self.run_text {
+            Some((engine, _)) => Some(*engine),
+            None => self
+                .spec
+                .workspace
+                .connection(&self.spec.connection)
+                .map(|c| c.engine()),
+        };
+        if let Some(engine) = engine {
+            self.notice = Some(txn::ended_text(engine, stmt));
+        }
+    }
+
     /// A Commit, Rollback or begin failed; the transaction stays as it was and the tab says why.
     pub(super) fn txn_failed(&mut self, message: String) {
         self.txn.end_failed(message.clone());

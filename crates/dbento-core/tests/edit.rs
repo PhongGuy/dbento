@@ -581,11 +581,11 @@ fn a_form_save_that_makes_transaction_mode_invalid_drops_it() {
         "color = \"red\"\ntransaction_mode = \"manual\" # explicit\n",
     );
     let (_d, w) = ws(&text);
-    let mut to_mysql = w.connection_spec("prod").unwrap();
-    to_mysql.engine = Engine::Mysql;
+    let mut to_redis = w.connection_spec("prod").unwrap();
+    (to_redis.engine, to_redis.database) = (Engine::Redis, Some("0".into()));
     let mut read_only = w.connection_spec("prod").unwrap();
     read_only.read_only = Some(true);
-    for (what, spec) in [("engine", to_mysql), ("read_only", read_only)] {
+    for (what, spec) in [("engine", to_redis), ("read_only", read_only)] {
         let saved = put(&w, Some("prod"), "prod", spec).unwrap();
         assert!(!saved.contains("transaction_mode"), "{what}: {saved}");
         let (_d, reopened) = ws(&saved);

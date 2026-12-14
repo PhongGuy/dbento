@@ -108,6 +108,7 @@ impl Engine {
                 edit_rows: true,
                 explain: true,
                 table_definition: true,
+                manual_transactions: true,
                 ..none
             },
             Engine::Mssql => Capabilities {
@@ -115,6 +116,7 @@ impl Engine {
                 server_cancel: true,
                 password: true,
                 tls: true,
+                manual_transactions: true,
                 ..none
             },
             Engine::Duckdb => Capabilities {
@@ -122,6 +124,7 @@ impl Engine {
                 file: true,
                 server_cancel: true,
                 table_definition: true,
+                manual_transactions: true,
                 ..none
             },
             Engine::Mongodb => Capabilities {

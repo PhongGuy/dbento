@@ -19,14 +19,17 @@ use crate::classify::leading_keyword;
 use crate::introspect::quote_ident;
 use crate::ranges::statement_ranges;
 use crate::session::{ExecuteError, Limits, OnTruncate, Outcome, Prepared, TruncatedBy, Writes};
+use crate::txn::{TxnCell, TxnState};
 use crate::value::{BatchBuilder, CellRef, ColumnInfo, ResultBatch};
 use crate::workspace::Engine;
 
 #[cfg(test)]
 mod tests;
 
-/// A catalog read on the session's connection; handed `None` once the lease is gone.
-pub(crate) type Job = Box<dyn FnOnce(Option<&Connection>) + Send>;
+/// A catalog read or transaction command on the session's connection; handed `None` once the
+/// lease is gone. It returns its answer unsent; the worker publishes, then sends it.
+pub(crate) type Job = Box<dyn FnOnce(Option<&Connection>) -> Reply + Send>;
+pub(crate) type Reply = Box<dyn FnOnce() + Send>;
 
 pub(crate) enum Request {
     Script {
@@ -75,20 +78,54 @@ pub(crate) struct Shared {
     /// Read-only on a writable instance: each statement runs in a read-only transaction.
     pub(crate) wrapped: bool,
     pub(crate) settings_changed: AtomicBool,
+    /// The transaction state as the last probe found it; Idle until one publishes.
+    pub(crate) txn: TxnCell,
+    /// Whether statements are probed: a writable session that is not the AI's.
+    pub(crate) probing: bool,
+    /// The probe's SQL: always `PROBE` outside unit tests.
+    pub(crate) probe: &'static str,
 }
 
 impl Shared {
-    pub(crate) fn new(read_only: bool, writable: bool) -> Self {
+    pub(crate) fn new(read_only: bool, writable: bool, probing: bool) -> Self {
         Shared {
             read_only,
             wrapped: read_only && writable,
             settings_changed: AtomicBool::new(false),
+            txn: TxnCell::new(TxnState::Idle),
+            probing,
+            probe: PROBE,
         }
     }
 }
 
-/// Serves requests until the session drops its sender. After `Close`, or a statement that
-/// closes the session, the lease is gone and every later script call is `SessionClosed`.
+/// Qualified so a user macro of the same name in the temp or main schema cannot answer it.
+pub(crate) const PROBE: &str = "SELECT system.main.current_transaction_id()";
+
+/// Two fresh `SELECT system.main.current_transaction_id()` probes: equal ids Open, different
+/// ids Idle, an aborted-transaction error Failed, any other error Unknown.
+// The id is bound at prepare time, so in autocommit each probe gets its own transaction and
+// id while an open transaction gives both the same one. Never `prepare_cached`.
+pub(crate) fn txn_probe(conn: &Connection, sql: &str) -> TxnState {
+    let id = || conn.query_row(sql, [], |r| r.get::<_, Option<u64>>(0));
+    match (id(), id()) {
+        (Ok(Some(a)), Ok(Some(b))) => {
+            if a == b {
+                TxnState::Open
+            } else {
+                TxnState::Idle
+            }
+        }
+        (Err(e), _) | (_, Err(e)) if e.to_string().contains("Current transaction is aborted") => {
+            TxnState::Failed
+        }
+        (Ok(_) | Err(_), Ok(_) | Err(_)) => TxnState::Unknown,
+    }
+}
+
+/// Serves requests until the session drops its sender. After `Close`, or a statement or job
+/// that closes the session, the lease is gone, the cell of a probing session is closed and
+/// every later script call is `SessionClosed`.
 pub(crate) fn serve(
     lease: Lease,
     shared: &Shared,
@@ -104,6 +141,7 @@ pub(crate) fn serve(
                     .is_some_and(|l| serve_script(l.conn(), shared, cancel, &sql, &ctl))
                 {
                     lease = None;
+                    close_cell(shared);
                 }
                 ctl.iter().for_each(|msg| msg.reject());
             }
@@ -112,10 +150,43 @@ pub(crate) fn serve(
             }
             Request::Close { done } => {
                 lease = None;
+                close_cell(shared);
                 let _ = done.send(());
             }
-            Request::Introspect(job) => job(lease.as_ref().map(Lease::conn)),
+            Request::Introspect(job) => {
+                let reply = job(lease.as_ref().map(Lease::conn));
+                // Published before the answer, so the caller reads the state the job left.
+                if lease
+                    .as_ref()
+                    .is_some_and(|l| publish_probe(l.conn(), shared))
+                {
+                    lease = None;
+                }
+                reply();
+            }
         }
+    }
+}
+
+/// Probes and publishes on a probing session; a probe that cannot tell closes the cell
+/// rather than guess. Returns whether the session must close.
+fn publish_probe(conn: &Connection, shared: &Shared) -> bool {
+    if !shared.probing {
+        return false;
+    }
+    let state = txn_probe(conn, shared.probe);
+    if state == TxnState::Unknown {
+        shared.txn.close();
+    } else {
+        shared.txn.publish(state);
+    }
+    state == TxnState::Unknown
+}
+
+/// A closed probing session reads Unknown; a read-only session's cell stays Idle.
+fn close_cell(shared: &Shared) {
+    if shared.probing {
+        shared.txn.close();
     }
 }
 
@@ -213,11 +284,12 @@ struct StatementJob<'a> {
     resume: Option<std_mpsc::Receiver<Option<u64>>>,
 }
 
-/// How one statement's row loop ended.
-#[derive(Default)]
+/// How one statement's row loop ended, with the `Done` or `Failed` event `run_statement` sends
+/// once the transaction state is published; `None` when the stream was dropped.
 struct Ending {
     truncated: bool,
     abandoned: bool,
+    event: Option<Event>,
 }
 
 /// Runs one statement under a panic guard. The columns reply lives outside the guarded
@@ -265,10 +337,21 @@ fn run_statement(
     if shared.wrapped {
         let _ = conn.execute_batch("ROLLBACK");
     }
+    // Published before the end goes out, so whoever hears of it reads this statement's state.
+    let lost = publish_probe(conn, shared);
     let failure = match ran {
         Ok(Ok(end)) => {
+            // A cut that closes the session closes the cell before the end goes out, so no
+            // reader of it sees the probed state on a session that is going away.
             let cut = end.truncated || end.abandoned;
-            return cut && limits.on_truncate == OnTruncate::Close;
+            let closing = lost || (cut && limits.on_truncate == OnTruncate::Close);
+            if closing {
+                close_cell(shared);
+            }
+            if let Some(event) = end.event {
+                let _ = events.blocking_send(event);
+            }
+            return closing;
         }
         Ok(Err(e)) => e,
         Err(panic) => ExecuteError::database("panic", panic_text(panic.as_ref())),
@@ -277,10 +360,11 @@ fn run_statement(
         Some(r) => drop(r.send(Err(failure))),
         None => drop(events.blocking_send(Event::Failed(failure))),
     }
-    false
+    lost
 }
 
-/// Executes `text`, answers `reply` with its columns, then streams its rows.
+/// Executes `text`, answers `reply` with its columns, then streams its rows; the end event
+/// comes back in the `Ending`.
 fn execute(
     conn: &Connection,
     shared: &Shared,
@@ -336,8 +420,11 @@ fn execute(
             }
         }
         send_columns(reply, Vec::new());
-        let _ = events.blocking_send(Event::Done(outcome(0, counts.then_some(affected), None)));
-        return Ok(Ending::default());
+        return Ok(Ending {
+            truncated: false,
+            abandoned: false,
+            event: Some(Event::Done(outcome(0, counts.then_some(affected), None))),
+        });
     }
     let mut renderers = Vec::with_capacity(schema.fields().len());
     for (i, field) in schema.fields().iter().enumerate() {
@@ -382,10 +469,10 @@ fn execute(
     ))
 }
 
-/// Sends `stmt`'s rows from its executed result over the depth-1 channel, then the outcome,
-/// stopping at a row or byte cut or a dropped stream. Under `Park` a row cut waits on
-/// `resume` for more allowance. A write's leftover RETURNING rows are just discarded: DuckDB
-/// applies the write at execute.
+/// Sends `stmt`'s rows from its executed result over the depth-1 channel and returns the
+/// outcome unsent, stopping at a row or byte cut or a dropped stream. Under `Park` a row cut
+/// waits on `resume` for more allowance. A write's leftover RETURNING rows are just discarded:
+/// DuckDB applies the write at execute.
 fn stream_rows(
     stmt: &Statement<'_>,
     renderers: &[Renderer],
@@ -480,15 +567,14 @@ fn stream_rows(
     {
         abandoned = true;
     }
-    if !abandoned {
-        let _ = events.blocking_send(match failure {
-            Some(e) => Event::Failed(e),
-            None => Event::Done(outcome(seen, None, cut)),
-        });
-    }
+    let event = (!abandoned).then(|| match failure {
+        Some(e) => Event::Failed(e),
+        None => Event::Done(outcome(seen, None, cut)),
+    });
     Ending {
         truncated: cut.is_some(),
         abandoned,
+        event,
     }
 }
 

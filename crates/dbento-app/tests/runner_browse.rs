@@ -45,6 +45,7 @@ async fn target_connects_and_describes_a_table() {
         | Event::Settling { .. }
         | Event::Transaction { .. }
         | Event::TransactionLost { .. }
+        | Event::TransactionEnded { .. }
         | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }
         | Event::ExportProgress { .. }
@@ -76,6 +77,7 @@ async fn target_connects_and_describes_a_table() {
         | Event::Settling { .. }
         | Event::Transaction { .. }
         | Event::TransactionLost { .. }
+        | Event::TransactionEnded { .. }
         | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }
         | Event::ExportProgress { .. }
@@ -158,6 +160,7 @@ async fn target_carries_the_tables_foreign_keys() {
         | Event::Settling { .. }
         | Event::Transaction { .. }
         | Event::TransactionLost { .. }
+        | Event::TransactionEnded { .. }
         | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }
         | Event::ExportProgress { .. }
@@ -220,6 +223,7 @@ async fn a_failed_foreign_key_read_still_answers_the_target_without_keys() {
         | Event::Settling { .. }
         | Event::Transaction { .. }
         | Event::TransactionLost { .. }
+        | Event::TransactionEnded { .. }
         | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }
         | Event::ExportProgress { .. }

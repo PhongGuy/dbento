@@ -124,6 +124,7 @@ pub(crate) fn redis_classification(
         unguarded,
         transaction_control: TRANSACTION_CONTROL.contains(&name),
         categories: entry.map(|e| e.categories.clone()).unwrap_or_default(),
+        implicit_commit: false,
         session_only: false,
     })
 }

@@ -1,9 +1,10 @@
 //! Manual transactions through the runner: Dbento's own BEGIN, the report after each
 //! statement, Commit and Roll back, and a declined prompt that opens nothing.
 use crate::support::{
-    MANY, fixture, here, manual_cmd, next_event, pg_spec, run_cmd, spec, until_event,
+    MANY, fixture, here, manual_cmd, ms_spec, my_spec, next_event, pg_spec, run_cmd, spec,
+    until_event,
 };
-use dbento_app::runner::{AppLimits, Command, Event, spawn_on};
+use dbento_app::runner::{AppLimits, Command, Event, StatementEnd, spawn_on};
 use dbento_core::TxnState;
 
 const T: &str = "CREATE TABLE t(x);";
@@ -42,6 +43,30 @@ async fn next_report(ev: &async_channel::Receiver<Event>) -> (TxnState, u64, boo
             return (state, statements, since.is_some());
         }
     }
+}
+/// Every `TransactionEnded` in `seen`, as (run_id, stmt).
+fn ended(seen: &[Event]) -> Vec<(u64, usize)> {
+    seen.iter()
+        .filter_map(|e| {
+            if let Event::TransactionEnded { run_id, stmt } = e {
+                Some((*run_id, *stmt))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+/// The statements of `seen` that began executing, in order.
+fn executed(seen: &[Event]) -> Vec<usize> {
+    seen.iter()
+        .filter_map(|e| {
+            if let Event::Executing { stmt, .. } = e {
+                Some(*stmt)
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -343,4 +368,320 @@ async fn a_failed_transaction_refuses_commit_and_rolls_back() {
     assert_eq!(next_report(&ev).await, (TxnState::Failed, 1, true));
     r.send(Command::Rollback);
     assert_eq!(next_report(&ev).await, (TxnState::Idle, 0, false));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_mid_script_stops_before_asking_about_the_next_statement() {
+    let fx = fixture(T, "");
+    let r = spawn_on(&here(), spec(&fx, "lite"));
+    let ev = r.events();
+    // The DELETE has no WHERE, so it would ask; the stop comes first.
+    r.send(manual_cmd(
+        1,
+        "INSERT INTO t VALUES (1); COMMIT; DELETE FROM t",
+        false,
+    ));
+    let seen = run_done(&ev, 1).await;
+    assert_eq!(executed(&seen), [0, 1], "{seen:?}");
+    assert_eq!(ended(&seen), [(1, 2)], "{seen:?}");
+    assert!(
+        !seen.iter().any(|e| matches!(e, Event::NeedsConfirm { .. })),
+        "{seen:?}"
+    );
+    let n = seen.len();
+    assert!(
+        matches!(seen[n - 2], Event::TransactionEnded { .. }),
+        "{seen:?}"
+    );
+    assert_eq!(reports(&seen), [(TxnState::Open, 1), (TxnState::Idle, 0)]);
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sqlite_stops_after_a_commit_even_when_a_begin_follows() {
+    let fx = fixture(T, "");
+    let r = spawn_on(&here(), spec(&fx, "lite"));
+    let ev = r.events();
+    r.send(manual_cmd(
+        1,
+        "COMMIT; BEGIN; INSERT INTO t VALUES (1)",
+        false,
+    ));
+    let seen = run_done(&ev, 1).await;
+    assert_eq!(executed(&seen), [0], "{seen:?}");
+    assert_eq!(ended(&seen), [(1, 1)], "{seen:?}");
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_manual_run_inside_the_open_transaction_runs() {
+    let fx = fixture(T, "");
+    let r = spawn_on(&here(), spec(&fx, "lite"));
+    let ev = r.events();
+    r.send(manual_cmd(1, "INSERT INTO t VALUES (1)", false));
+    run_done(&ev, 1).await;
+    r.send(manual_cmd(2, "INSERT INTO t VALUES (2)", false));
+    let seen = run_done(&ev, 2).await;
+    assert_eq!(executed(&seen), [0], "{seen:?}");
+    assert!(ended(&seen).is_empty(), "{seen:?}");
+    assert_eq!(reports(&seen), [(TxnState::Open, 2)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_mode_never_stops_after_a_commit() {
+    let fx = fixture(T, "");
+    let r = spawn_on(&here(), spec(&fx, "lite"));
+    let ev = r.events();
+    r.send(run_cmd(
+        1,
+        "BEGIN; INSERT INTO t VALUES (1); COMMIT; INSERT INTO t VALUES (2)",
+        None,
+    ));
+    let seen = run_done(&ev, 1).await;
+    assert_eq!(executed(&seen), [0, 1, 2, 3], "{seen:?}");
+    assert!(ended(&seen).is_empty(), "{seen:?}");
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn postgres_stops_the_update_after_a_commit() {
+    let (db, _dir, spec) = pg_spec("").await;
+    let r = spawn_on(&here(), spec);
+    let ev = r.events();
+    r.send(run_cmd(1, "CREATE TABLE t(x int)", None));
+    run_done(&ev, 1).await;
+    r.send(manual_cmd(
+        2,
+        "INSERT INTO t VALUES (1); COMMIT; UPDATE t SET x = 5",
+        false,
+    ));
+    let seen = run_done(&ev, 2).await;
+    assert_eq!(executed(&seen), [0, 1], "{seen:?}");
+    assert_eq!(ended(&seen), [(2, 2)], "{seen:?}");
+    let kept = db.scalar("SELECT count(*)::text FROM t WHERE x = 1").await;
+    assert_eq!(kept.as_deref(), Some("1"));
+    let updated = db.scalar("SELECT count(*)::text FROM t WHERE x = 5").await;
+    assert_eq!(updated.as_deref(), Some("0"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn postgres_savepoint_and_set_transaction_first_still_run() {
+    let (db, _dir, spec) = pg_spec("").await;
+    let r = spawn_on(&here(), spec);
+    let ev = r.events();
+    r.send(run_cmd(1, "CREATE TABLE t(x int)", None));
+    run_done(&ev, 1).await;
+    r.send(manual_cmd(
+        2,
+        "SAVEPOINT a; INSERT INTO t VALUES (1)",
+        false,
+    ));
+    let seen = run_done(&ev, 2).await;
+    assert_eq!(executed(&seen), [0, 1], "{seen:?}");
+    assert!(ended(&seen).is_empty(), "{seen:?}");
+    assert_eq!(reports(&seen), [(TxnState::Open, 1), (TxnState::Open, 2)]);
+    r.send(Command::Rollback);
+    assert_eq!(next_report(&ev).await, (TxnState::Idle, 0, false));
+    r.send(manual_cmd(
+        3,
+        "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; SELECT current_setting('transaction_isolation')",
+        false,
+    ));
+    let seen = run_done(&ev, 3).await;
+    assert!(ended(&seen).is_empty(), "{seen:?}");
+    for stmt in [0, 1] {
+        assert!(
+            seen.iter().any(|e| matches!(
+                e,
+                Event::StatementDone { stmt: s, end: StatementEnd::Complete(_), .. } if *s == stmt
+            )),
+            "statement {stmt}: {seen:?}"
+        );
+    }
+    assert_eq!(
+        db.scalar("SELECT count(*)::text FROM t").await.as_deref(),
+        Some("0")
+    );
+}
+
+/// A runner per MySQL-family matrix server, on a fresh database holding `t(x INT)`.
+async fn my_runners() -> Vec<(
+    String,
+    dbento_testkit::MyDb,
+    tempfile::TempDir,
+    dbento_app::runner::Runner,
+)> {
+    let mut out = Vec::new();
+    for (label, db) in dbento_testkit::my_matrix().await {
+        let (dir, spec) = my_spec(&db, "");
+        let r = spawn_on(&here(), spec);
+        let ev = r.events();
+        r.send(run_cmd(1, "CREATE TABLE t(x INT)", None));
+        run_done(&ev, 1).await;
+        out.push((label, db, dir, r));
+    }
+    out
+}
+fn question(seen: &[Event]) -> (usize, Option<u64>) {
+    match seen.last() {
+        Some(Event::NeedsConfirm {
+            stmt, commits_open, ..
+        }) => (*stmt, *commits_open),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_mode_asks_before_ddl_commits_an_open_transaction() {
+    for (label, db, _dir, r) in my_runners().await {
+        let ev = r.events();
+        r.send(run_cmd(
+            2,
+            "START TRANSACTION; INSERT INTO t VALUES (1); ALTER TABLE t ADD COLUMN y INT",
+            None,
+        ));
+        let (seen, _) =
+            until_event(&ev, |e| matches!(e, Event::NeedsConfirm { run_id: 2, .. })).await;
+        assert_eq!(question(&seen), (2, Some(2)), "{label}");
+        r.send(Command::Skip { run_id: 2, stmt: 2 });
+        let seen = run_done(&ev, 2).await;
+        assert!(
+            seen.iter().any(|e| matches!(
+                e,
+                Event::StatementDone {
+                    stmt: 2,
+                    end: StatementEnd::Skipped,
+                    ..
+                }
+            )),
+            "{label}: {seen:?}"
+        );
+        assert_eq!(
+            db.scalar("SELECT COUNT(*) FROM t").await.as_deref(),
+            Some("0"),
+            "{label}"
+        );
+        r.send(Command::Rollback);
+    }
+}
+
+// A typed BEGIN skips the production write question as transaction control, but it still
+// commits the open block on MySQL, so the implicit-commit question must win.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_typed_begin_on_production_still_asks_before_committing_the_open_block() {
+    for (label, db, _dir, r) in my_runners().await {
+        let ev = r.events();
+        let mut cmd = run_cmd(
+            2,
+            "START TRANSACTION; INSERT INTO t VALUES (1); BEGIN",
+            None,
+        );
+        if let Command::Run { confirm_writes, .. } = &mut cmd {
+            *confirm_writes = true;
+        }
+        r.send(cmd);
+        let (seen, _) =
+            until_event(&ev, |e| matches!(e, Event::NeedsConfirm { run_id: 2, .. })).await;
+        assert_eq!(
+            question(&seen),
+            (1, None),
+            "{label}: only the INSERT writes"
+        );
+        r.send(Command::Confirm { run_id: 2, stmt: 1 });
+        let (seen, _) =
+            until_event(&ev, |e| matches!(e, Event::NeedsConfirm { run_id: 2, .. })).await;
+        assert_eq!(question(&seen), (2, Some(2)), "{label}");
+        assert!(
+            matches!(seen.last(), Some(Event::NeedsConfirm { write: None, .. })),
+            "{label}: BEGIN is no write: {seen:?}"
+        );
+        r.send(Command::Skip { run_id: 2, stmt: 2 });
+        run_done(&ev, 2).await;
+        assert_eq!(
+            db.scalar("SELECT COUNT(*) FROM t").await.as_deref(),
+            Some("0"),
+            "{label}"
+        );
+        r.send(Command::Rollback);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ddl_first_in_a_manual_run_does_not_ask() {
+    for (label, _db, _dir, r) in my_runners().await {
+        let ev = r.events();
+        r.send(manual_cmd(2, "ALTER TABLE t ADD COLUMN y INT", false));
+        let seen = run_done(&ev, 2).await;
+        assert!(
+            !seen.iter().any(|e| matches!(e, Event::NeedsConfirm { .. })),
+            "{label}: {seen:?}"
+        );
+        assert_eq!(executed(&seen), [0], "{label}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_all_does_not_silence_it_and_the_run_stops_after_the_ddl() {
+    for (label, db, _dir, r) in my_runners().await {
+        let ev = r.events();
+        r.send(manual_cmd(
+            2,
+            "INSERT INTO t VALUES (1); INSERT INTO t VALUES (2); CREATE TABLE u(x INT); INSERT INTO t VALUES (3)",
+            true,
+        ));
+        let (seen, _) =
+            until_event(&ev, |e| matches!(e, Event::NeedsConfirm { run_id: 2, .. })).await;
+        assert_eq!(question(&seen), (0, None), "{label}: the write question");
+        r.send(Command::ConfirmAll { run_id: 2, stmt: 0 });
+        let (seen, _) =
+            until_event(&ev, |e| matches!(e, Event::NeedsConfirm { run_id: 2, .. })).await;
+        assert_eq!(question(&seen), (2, Some(2)), "{label}");
+        r.send(Command::Confirm { run_id: 2, stmt: 2 });
+        let seen = run_done(&ev, 2).await;
+        assert_eq!(ended(&seen), [(2, 3)], "{label}: {seen:?}");
+        assert_eq!(
+            db.scalar("SELECT COUNT(*) FROM t").await.as_deref(),
+            Some("2"),
+            "{label}"
+        );
+    }
+}
+
+/// The stop acts between SQL Server batches: the committing batch runs to its end, the next
+/// one is never sent. Server-backed, so CI runs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn sql_server_runs_a_committing_batch_to_its_end_and_stops_at_the_next() {
+    dbento_testkit::skip_without_mssql!();
+    let db = dbento_testkit::mssql_db().await;
+    db.client()
+        .await
+        .simple_query("CREATE TABLE dbo.t (id int PRIMARY KEY)")
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+    let (_dir, spec) = ms_spec(&db, "tls = \"off\"");
+    let r = spawn_on(&here(), spec);
+    let ev = r.events();
+    r.send(manual_cmd(
+        1,
+        "INSERT dbo.t VALUES (1); COMMIT; INSERT dbo.t VALUES (2)\nGO\nINSERT dbo.t VALUES (3)",
+        false,
+    ));
+    let seen = run_done(&ev, 1).await;
+    let stops = ended(&seen);
+    assert_eq!(stops.len(), 1, "{seen:?}");
+    let (_, first_unrun) = stops[0];
+    assert!(executed(&seen).iter().all(|&s| s < first_unrun), "{seen:?}");
+    assert_eq!(
+        db.scalar("SELECT COUNT(*) FROM dbo.t").await.as_deref(),
+        Some("2")
+    );
+    assert_eq!(
+        db.scalar("SELECT COUNT(*) FROM dbo.t WHERE id = 3")
+            .await
+            .as_deref(),
+        Some("0")
+    );
 }
