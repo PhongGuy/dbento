@@ -98,6 +98,17 @@ fn a_json_file_maps_its_keys_by_name() {
 }
 
 #[test]
+fn a_json_lines_file_named_json_reads_with_or_without_the_format_flag() {
+    let text = "{\"id\": 1, \"name\": \"a\"}\n{\"id\": 2, \"name\": \"b\"}\n";
+    for flags in [&["--yes"][..], &["--yes", "--format", "json"]] {
+        let ws = sqlite_ws(T);
+        let out = import(&ws, "in.json", text, flags, None);
+        assert_eq!(out.status.code(), Some(0), "{flags:?}: {}", stderr(&out));
+        assert_eq!(rows(&ws), "1:a:- 2:b:-", "{flags:?}");
+    }
+}
+
+#[test]
 fn a_missing_key_fails_with_the_flag_that_relaxes_it() {
     let ws = sqlite_ws(T);
     let text = "{\"id\": 1, \"name\": \"a\"}\n{\"id\": 2}\n";

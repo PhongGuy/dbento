@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use dbento_core::data_import::{
     ColumnMapping, CsvOptions, ExtraKey, FileFormat, ImportError, ImportProgress, ImportRequest,
     JsonLayout, JsonOptions, MissingKey, NullMarker, ReadError, TextEncoding, describe,
-    guess_format, import_file, preview_file,
+    guess_format, import_file, json_layout, preview_file,
 };
 use dbento_core::{ConnectionConfig, Engine, SessionOptions, Workspace, default_schema};
 
@@ -25,7 +25,8 @@ pub(crate) struct ImportDataArgs {
     table: String,
     /// The file to read.
     file: PathBuf,
-    /// The file's format; without it the extension decides, and CSV when it does not.
+    /// The file's format; without it the extension decides, and CSV when it does not. `json`
+    /// reads an array when the file starts with `[`, else one object per line.
     #[arg(long, value_enum)]
     format: Option<DataFormat>,
     /// The file's text encoding, such as utf-8, windows-1252 or utf-16le; `auto` reads a byte
@@ -125,7 +126,11 @@ fn file_format(args: &ImportDataArgs) -> anyhow::Result<FileFormat> {
     let mut format = match args.format {
         None => guess_format(&args.file),
         Some(DataFormat::Csv) => FileFormat::Csv(CsvOptions::default()),
-        Some(DataFormat::Json) => FileFormat::Json(JsonOptions::default()),
+        Some(DataFormat::Json) => {
+            let mut options = JsonOptions::default();
+            options.layout = json_layout(&args.file);
+            FileFormat::Json(options)
+        }
         Some(DataFormat::Jsonl) => {
             let mut options = JsonOptions::default();
             options.layout = JsonLayout::Lines;
@@ -258,6 +263,12 @@ pub(crate) async fn import_data(
         }
         Err(e) => return Ok(explain(e)),
     };
+    // A press that lands as the import finishes still means stop, never commit.
+    if interrupt.stopped() {
+        let _ = applied.rollback().await;
+        eprintln!("interrupted; nothing was imported");
+        return Ok(interrupted());
+    }
     let place = if conn.is_production() {
         format!("production '{}'", conn.name())
     } else {
