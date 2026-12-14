@@ -2543,9 +2543,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<Entity<QueryTab>> {
         let tab = self.open_unnumbered(connection, window, cx)?;
-        // The new table tab gives a fifth of the query split to the editor.
-        let split = (content_size(window).height - query_chrome()).max(px(0.));
-        tab.update(cx, |t, _| t.set_editor_height(split * 0.2));
+        let height = relation_editor_height(window);
+        tab.update(cx, |t, _| t.set_editor_height(height));
         self.load_relation(self.tabs.len() - 1, rel, table, filter, window, cx);
         Some(tab)
     }
@@ -7278,7 +7277,15 @@ impl Shell {
                 let read = dbento_core::read_text_file(&path);
                 (path, read)
             });
+            // The saved height is a query tab's, so a table tab opens as it did the first time.
+            let height = restored
+                .table
+                .is_some()
+                .then(|| relation_editor_height(window));
             tab.update(cx, |t, cx| {
+                if let Some(h) = height {
+                    t.set_editor_height(h);
+                }
                 if restored.label.is_some() {
                     t.set_label(restored.label, cx);
                 }
@@ -8893,6 +8900,11 @@ fn table_state(rel: &RelationRef, tab: &QueryTab, cx: &App) -> TableState {
         name: rel.name().to_owned(),
         browse,
     }
+}
+
+// A tab opened on a relation gives a fifth of the query split to the editor.
+fn relation_editor_height(window: &Window) -> Pixels {
+    (content_size(window).height - query_chrome()).max(px(0.)) * 0.2
 }
 
 // The window height outside a tab's query split: the title bar, the tab strip, the tab's

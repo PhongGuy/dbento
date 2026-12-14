@@ -50,6 +50,7 @@ fn the_gutter_is_column_zero_and_ids_keep_data_indexes(cx: &mut TestAppContext) 
             range: None,
             editing: None,
             menu_target: Default::default(),
+            menu_cell: None,
         };
         assert_eq!(d.columns_count(cx), 3);
         let gutter = d.column(0, cx);

@@ -329,3 +329,35 @@ fn an_empty_deferred_browse_says_run_loads_its_rows() {
         Some("Run a statement")
     );
 }
+
+/// The active tab's editor height as laid out in the latest frame.
+fn laid_out_editor(cx: &mut TestAppContext, win: AnyWindowHandle, shell: &Entity<Shell>) -> f32 {
+    cx.update_window(win, |_, w, cx| w.render_frame(cx))
+        .unwrap();
+    shell
+        .read_with(cx, |s, cx| s.tab().unwrap().read(cx).editor_height(cx))
+        .unwrap()
+}
+
+#[gpui_kit::test]
+fn a_restored_table_tab_keeps_its_editor_height(cx: &mut TestAppContext) {
+    let o = filtered_and_sorted(cx);
+    let before = laid_out_editor(cx, o.win, &o.shell);
+    let (win, shell) = restart(cx, &o);
+    let after = laid_out_editor(cx, win, &shell);
+    assert!(
+        (after - before).abs() < 1.,
+        "{before} before, {after} after"
+    );
+}
+
+#[gpui_kit::test]
+fn a_deferred_browse_draws_no_empty_header_strip(cx: &mut TestAppContext) {
+    let o = filtered_and_sorted(cx);
+    let (win, _) = restart(cx, &o);
+    assert!(present(cx, win, "result-empty"), "the run hint shows");
+    assert!(
+        !present(cx, win, "table-inner"),
+        "no empty table, whose header draws a strip, under a grid without results"
+    );
+}

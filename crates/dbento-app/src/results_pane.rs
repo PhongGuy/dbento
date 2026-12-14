@@ -490,6 +490,7 @@ impl ResultsPane {
             range: None,
             editing: None,
             menu_target: Rc::clone(&menu_target),
+            menu_cell: None,
         };
         let table = cx.new(|cx| {
             TableState::new(delegate, window, cx)
@@ -529,8 +530,11 @@ impl ResultsPane {
                     };
                     // Only the select event naming the range's own corner keeps it; any other
                     // click, arrow or clear collapses the grid back to the kit's selection.
+                    // A menu opened inside the range pins the cursor to its cell, keeping the range.
+                    let pinned = table.read(cx).delegate().menu_cell;
                     let keep = matches!(*event, TableEvent::SelectCell(row, col)
-                        if this.range(cx).is_some_and(|r| r.focus() == (row, col)));
+                        if pinned == Some((row, col))
+                            || this.range(cx).is_some_and(|r| r.focus() == (row, col)));
                     this.table.update(cx, |t, cx| {
                         t.delegate_mut().selection = sel;
                         if !keep {
@@ -1872,11 +1876,26 @@ impl ResultsPane {
         });
     }
 
+    /// Ends a menu's pin inside the range: the cursor goes back to the range's moving corner,
+    /// unless a click has since moved it or dropped the range.
+    fn unpin_menu_cell(&mut self, cx: &mut Context<Self>) {
+        self.table.update(cx, |t, cx| {
+            let Some(pin) = t.delegate_mut().menu_cell.take() else {
+                return;
+            };
+            let focus = t.delegate().range.as_ref().map(GridSelection::focus);
+            if let Some((row, col)) = focus.filter(|_| t.selected_cell() == Some(pin)) {
+                t.set_selected_cell(row, col, cx);
+            }
+        });
+    }
+
     /// Drops the grid menu, handing focus back to where it came from if the menu held it.
     fn close_grid_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((menu, _, prior, _)) = self.grid_popup.take() else {
             return;
         };
+        self.unpin_menu_cell(cx);
         let focus = menu.focus_handle(cx);
         let held = focus.is_focused(window) || focus.contains_focused(window, cx);
         if let Some(prior) = prior.filter(|_| held) {
@@ -1909,6 +1928,7 @@ impl ResultsPane {
                 move |p, menu, _: &DismissEvent, window, cx| {
                     if p.grid_popup.as_ref().is_some_and(|(m, ..)| m == menu) {
                         p.grid_popup = None;
+                        p.unpin_menu_cell(cx);
                     }
                     let lost =
                         window.focused(cx).is_none() || menu.focus_handle(cx).is_focused(window);
@@ -1935,12 +1955,18 @@ impl ResultsPane {
         // The target counts every column; the kit selects by visible ones.
         match grid {
             GridTarget::Cell(row, col) => {
-                if let Some(ix) = self.table_col(col, cx)
-                    && !self.range(cx).is_some_and(|r| r.contains(row, ix))
-                {
-                    // Dropped here, not on the select event, so the menu built now sees no range.
+                // The cursor moves to the clicked cell so it alone is outlined; inside the range
+                // it is pinned there, keeping the range, until the menu closes.
+                if let Some(ix) = self.table_col(col, cx) {
+                    let inside = self.range(cx).is_some_and(|r| r.contains(row, ix));
                     self.table.update(cx, |t, cx| {
-                        t.delegate_mut().range = None;
+                        let d = t.delegate_mut();
+                        if inside {
+                            d.menu_cell = Some((row, ix));
+                        } else {
+                            // Dropped here, not on the select event, so the menu sees no range.
+                            d.range = None;
+                        }
                         t.set_selected_cell(row, ix, cx);
                     });
                 }
@@ -1968,6 +1994,7 @@ impl ResultsPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.unpin_menu_cell(cx);
         self.finish_edit(true, false, window, cx);
         if self.row_layout(cx) != target.layout {
             return;
@@ -3616,17 +3643,21 @@ impl Render for ResultsPane {
                             }
                             (None, Some((v, engine)), _) => d.child(self.error_body(v, engine, cx)),
                             (None, None, Some((id, text))) => d.child(status_body(id, text)),
+                            // Before any run there are no columns, and the table would draw
+                            // only its empty header band, so the hint stands alone.
                             (None, None, None) => d
-                                .child(smooth_scroll::layer(
-                                    self.scroll_handle.clone(),
-                                    Rc::clone(&self.wheel),
-                                ))
-                                .child(
-                                    DataTable::new(&self.table)
-                                        .with_size(settings::active_metrics(cx).grid_row)
-                                        .stripe(true)
-                                        .bordered(false),
-                                )
+                                .when(!results.is_empty(), |d| {
+                                    d.child(smooth_scroll::layer(
+                                        self.scroll_handle.clone(),
+                                        Rc::clone(&self.wheel),
+                                    ))
+                                    .child(
+                                        DataTable::new(&self.table)
+                                            .with_size(settings::active_metrics(cx).grid_row)
+                                            .stripe(true)
+                                            .bordered(false),
+                                    )
+                                })
                                 .children(empty.map(|text| {
                                     self.empty_overlay(text, header_shown, clearable, cx)
                                 })),
