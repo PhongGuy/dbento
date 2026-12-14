@@ -1,7 +1,7 @@
 //! SQLite manual transactions: the worker publishes `is_autocommit` with each statement's end.
 use std::time::Duration;
 
-use crate::support::{run, sqlite_fixture, states};
+use crate::support::{pending_states, run, sqlite_fixture, states};
 use TxnState::{Idle, Open};
 use dbento_core::{Limits, Session, SessionOptions, TxnError, TxnState};
 
@@ -116,4 +116,15 @@ async fn begin_is_refused_on_a_read_only_session() {
     let mut s = fx.session(SessionOptions::default()).await;
     assert!(matches!(s.begin().await, Err(TxnError::ReadOnly)));
     assert_eq!(s.transaction_state(), Idle);
+}
+
+#[tokio::test]
+async fn each_prepared_statement_sees_the_state_the_last_one_left() {
+    let fx = sqlite_fixture(SETUP, "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    s.begin().await.unwrap();
+    assert_eq!(
+        pending_states(&mut s, "COMMIT; BEGIN; INSERT INTO t VALUES (1); COMMIT").await,
+        [Open, Idle, Open, Open]
+    );
 }

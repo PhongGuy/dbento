@@ -543,6 +543,7 @@ async fn an_ssh_failure_leaves_out_the_database_secret_hint() {
         | Event::Settling { .. }
         | Event::Transaction { .. }
         | Event::TransactionLost { .. }
+        | Event::TransactionEnded { .. }
         | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }
         | Event::ExportProgress { .. }

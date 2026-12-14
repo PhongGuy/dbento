@@ -27,6 +27,14 @@ pub const COMMIT_UNKNOWN: &str = "The connection broke during COMMIT, so whether
 pub const NOTHING_OPEN: &str = "No transaction is open, so there is nothing to commit.";
 /// Why the mode cannot change while a transaction is open.
 pub const MODE_TXN_OPEN: &str = "Commit or roll back the open transaction first.";
+/// Closes every transaction-ended notice: the statements that did not run are the user's to rerun.
+pub const RUN_AGAIN: &str = "Run them again to continue in a new transaction.";
+/// Added to the ended notice on MySQL and MariaDB, where DDL is the usual reason a transaction ends.
+pub const MYSQL_DDL_HINT: &str =
+    "DDL commits the open transaction on MySQL and MariaDB; use Auto mode for DDL scripts.";
+/// The mode switch's caveat on MySQL and MariaDB.
+pub const MYSQL_LOCK_TABLES: &str =
+    "Manual mode's START TRANSACTION releases LOCK TABLES; use Auto mode with LOCK TABLES.";
 
 /// The wall clock the idle timer reads; tests inject their own.
 pub type TxnClock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
@@ -142,6 +150,18 @@ impl TxnTrack {
     /// Takes the armed refusal, once.
     pub fn take_refusal(&mut self) -> Option<u64> {
         self.refusal.take()
+    }
+
+    /// Statements in the open block: the last open report's count plus those executed since;
+    /// those executed since Dbento's begin when no report shows the block yet; else 0.
+    pub fn open_statements(&self) -> u64 {
+        if self.last.open() {
+            self.last.statements + self.unreported
+        } else if self.began {
+            self.unreported
+        } else {
+            0
+        }
     }
 
     /// The last report sent.
@@ -380,6 +400,19 @@ pub fn mode_blocked(engine: Engine, read_only: bool, browses: bool) -> Option<St
     }
 }
 
+/// The mode switch's label and tooltip: why it is off, else an engine caveat, else none.
+pub fn mode_tip(engine: Engine, blocked: Option<String>) -> Option<String> {
+    blocked.or_else(|| (engine == Engine::Mysql).then(|| MYSQL_LOCK_TABLES.to_owned()))
+}
+
+/// The question's explanation for a statement that commits `statements` open statements.
+pub fn commits_text(statements: u64) -> String {
+    format!(
+        "This statement commits the open transaction ({}) and cannot be rolled back. Run it?",
+        statements_text(statements)
+    )
+}
+
 /// `m:ss`, or `h:mm:ss` from an hour.
 pub fn elapsed_text(d: Duration) -> String {
     let secs = d.as_secs();
@@ -419,6 +452,32 @@ pub fn lost_text(statements: u64) -> String {
     format!(
         "Transaction lost: the connection dropped, so {rolled} and the session's settings were reset. Run again to go on."
     )
+}
+
+/// What the tab says when a manual run stopped before statement `stmt` (0-based) because
+/// the transaction had ended.
+pub fn ended_text(engine: Engine, stmt: usize) -> String {
+    let next = stmt + 1;
+    let at_statement = format!(
+        "The transaction ended at statement {stmt}; statements {next} onward did not run. {RUN_AGAIN}"
+    );
+    // MySQL ends a transaction on DDL without a word, so its notice names the likely cause.
+    // SQL Server learns the state only once a batch ends, so its notice names the batch.
+    match engine {
+        Engine::Mysql => format!("{at_statement} {MYSQL_DDL_HINT}"),
+        Engine::Mssql => format!(
+            "The transaction ended in the batch before statement {next}; statements {next} onward did not run. {RUN_AGAIN}"
+        ),
+        Engine::Postgres
+        | Engine::Sqlite
+        | Engine::Duckdb
+        | Engine::Dynamodb
+        | Engine::Mongodb
+        | Engine::Surrealdb
+        | Engine::Redis
+        | Engine::S3
+        | Engine::Libsql => at_statement,
+    }
 }
 
 fn statements_text(n: u64) -> String {

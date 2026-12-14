@@ -63,6 +63,7 @@ async fn connected(spec: RunnerSpec) -> (bool, Option<ReadOnlyEnforcement>) {
         | Event::Settling { .. }
         | Event::Transaction { .. }
         | Event::TransactionLost { .. }
+        | Event::TransactionEnded { .. }
         | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }
         | Event::ExportProgress { .. }
@@ -104,6 +105,7 @@ async fn outcome_of(spec: RunnerSpec, sql: &str) -> (Outcome, usize) {
             | Event::Settling { .. }
             | Event::Transaction { .. }
             | Event::TransactionLost { .. }
+            | Event::TransactionEnded { .. }
             | Event::TransactionFailed { .. }
             | Event::SettleFailed { .. }
             | Event::ExportProgress { .. }

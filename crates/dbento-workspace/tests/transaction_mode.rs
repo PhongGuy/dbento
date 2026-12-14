@@ -43,10 +43,6 @@ fn an_unknown_word_or_type_is_a_parse_error() {
 #[test]
 fn manual_is_invalid_on_every_engine_without_the_capability() {
     for body in [
-        "engine = \"mysql\"\nhost = \"h\"\nuser = \"u\"\n",
-        "engine = \"mariadb\"\nhost = \"h\"\nuser = \"u\"\n",
-        "engine = \"mssql\"\nhost = \"h\"\nuser = \"u\"\n",
-        "engine = \"duckdb\"\npath = \"a.duckdb\"\n",
         "engine = \"mongodb\"\nuri = \"mongodb://app@localhost:27017/app?authSource=admin\"\n",
         "engine = \"surrealdb\"\nhost = \"h\"\nnamespace = \"n\"\ndatabase = \"d\"\n",
         "engine = \"redis\"\nsecret = \"none\"\n",
@@ -93,14 +89,17 @@ fn database_children_inherit_the_mode() {
 }
 
 #[test]
-fn only_postgres_and_sqlite_have_manual_transactions() {
-    for e in [Engine::Postgres, Engine::Sqlite] {
+fn manual_transactions_follow_the_capability() {
+    for e in [
+        Engine::Postgres,
+        Engine::Sqlite,
+        Engine::Mysql,
+        Engine::Duckdb,
+        Engine::Mssql,
+    ] {
         assert!(e.capabilities().manual_transactions, "{e:?}");
     }
     for e in [
-        Engine::Mysql,
-        Engine::Mssql,
-        Engine::Duckdb,
         Engine::Mongodb,
         Engine::Surrealdb,
         Engine::Redis,
@@ -109,5 +108,44 @@ fn only_postgres_and_sqlite_have_manual_transactions() {
         Engine::Libsql,
     ] {
         assert!(!e.capabilities().manual_transactions, "{e:?}");
+    }
+}
+
+#[test]
+fn manual_opens_on_duckdb_unless_read_only() {
+    let duck = "engine = \"duckdb\"\npath = \"a.duckdb\"\n";
+    let ws = open(&conn(&format!("{duck}{MANUAL}"))).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        ws.declared("p").unwrap().transaction_mode(),
+        TransactionMode::Manual
+    );
+    let err = open(&conn(&format!("{duck}read_only = true\n{MANUAL}"))).unwrap_err();
+    assert!(matches!(err, OpenError::Invalid { .. }), "{err:?}");
+}
+
+#[test]
+fn manual_opens_on_sql_server_unless_read_only() {
+    let ms = "engine = \"mssql\"\nhost = \"h\"\nuser = \"u\"\n";
+    let ws = open(&conn(&format!("{ms}{MANUAL}"))).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        ws.declared("p").unwrap().transaction_mode(),
+        TransactionMode::Manual
+    );
+    let err = open(&conn(&format!("{ms}read_only = true\n{MANUAL}"))).unwrap_err();
+    assert!(matches!(err, OpenError::Invalid { .. }), "{err:?}");
+}
+
+#[test]
+fn manual_is_valid_on_mysql_and_mariadb() {
+    for body in [
+        "engine = \"mysql\"\nhost = \"h\"\nuser = \"u\"\n",
+        "engine = \"mariadb\"\nhost = \"h\"\nuser = \"u\"\n",
+    ] {
+        let ws = open(&conn(&format!("{body}{MANUAL}"))).unwrap_or_else(|e| panic!("{body}: {e}"));
+        assert_eq!(
+            ws.connection("p").unwrap().transaction_mode(),
+            TransactionMode::Manual,
+            "{body}"
+        );
     }
 }

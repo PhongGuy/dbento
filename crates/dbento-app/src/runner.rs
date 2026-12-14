@@ -212,6 +212,9 @@ pub enum Event {
         analyze: bool,
         /// Set when the connection confirms writes and the statement may write.
         write: Option<WriteQuestion>,
+        /// Set when the statement commits the open transaction implicitly: the statements that
+        /// transaction holds. The question applies in Auto and Manual mode.
+        commits_open: Option<u64>,
     },
     /// An explain's answer; `elapsed` excludes the wait for a confirmation.
     Planned {
@@ -302,6 +305,12 @@ pub enum Event {
     /// The session died with a transaction open; its `statements` were rolled back.
     TransactionLost {
         statements: u64,
+    },
+    /// Manual mode stopped the run before statement `stmt`: the transaction had ended, so
+    /// that statement and every later one did not run. Sent before `RunDone`.
+    TransactionEnded {
+        run_id: u64,
+        stmt: usize,
     },
     /// A Commit, Rollback or Dbento's own BEGIN failed. `unknown` marks a COMMIT whose
     /// connection broke before its answer, which also closes the session.
@@ -750,8 +759,8 @@ async fn run(
             Some(s) => {
                 // An explain settles its own block, so it leaves the session clean.
                 let (after, tail) = match &work {
-                    Work::Script(sql, limits, confirm, params, _) => {
-                        run_script(s, sql, *limits, *confirm, params, &cx).await
+                    Work::Script(sql, limits, confirm, params, manual) => {
+                        run_script(s, sql, *limits, *confirm, params, *manual, &cx).await
                     }
                     Work::Explain(request, confirm) => {
                         (run_explain(s, request, *confirm, &cx).await, Tail::Clean)
@@ -1495,6 +1504,7 @@ async fn run_script(
     limits: AppLimits,
     confirm_writes: bool,
     params: &ParamValues,
+    manual: bool,
     cx: &Ctx<'_>,
 ) -> (After, Tail) {
     // A read-only session never asks: the engine refuses the write itself.
@@ -1566,6 +1576,13 @@ async fn run_script(
             pending.skip();
             return (after, tail);
         }
+        // In Manual mode, once the script has ended the transaction, no later statement may
+        // run outside it: the run stops here, before any prompt asks about the statement.
+        if manual && pending.transaction_state() == TxnState::Idle {
+            pending.skip();
+            cx.send(Event::TransactionEnded { run_id, stmt }).await;
+            return (After::Idle, tail);
+        }
         let text = pending.sql().to_owned();
         let kinds = pending.classification().unguarded.clone();
         let write = if confirm_writes {
@@ -1573,7 +1590,16 @@ async fn run_script(
         } else {
             None
         };
-        if ask && (!kinds.is_empty() || (write.is_some() && !prod_ok)) {
+        // A statement that commits the open block implicitly asks whatever Run all said, since
+        // the block's earlier statements would commit with it.
+        let open = matches!(
+            pending.transaction_state(),
+            TxnState::Open | TxnState::Failed
+        );
+        let commits_open = (pending.classification().implicit_commit && open)
+            .then(|| lock(cx.txn).open_statements())
+            .filter(|n| *n > 0);
+        if ask && (!kinds.is_empty() || (write.is_some() && !prod_ok) || commits_open.is_some()) {
             cx.send(Event::NeedsConfirm {
                 run_id,
                 stmt,
@@ -1581,6 +1607,7 @@ async fn run_script(
                 kinds,
                 analyze: false,
                 write,
+                commits_open,
             })
             .await;
             match answer(cx.inbox, run_id, stmt).await {
@@ -1753,6 +1780,7 @@ async fn run_explain(
             write: confirm_writes
                 .then(|| write_question(request.engine, &request.statement, c))
                 .flatten(),
+            commits_open: None,
         })
         .await;
         match answer(cx.inbox, run_id, 0).await {

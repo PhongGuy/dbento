@@ -34,6 +34,7 @@ use crate::session::{
 };
 use crate::ssh::Dialer;
 use crate::ssh::stream::{DbStream, DialError, dial};
+use crate::txn::{TxnCell, TxnError, TxnState};
 use crate::value::{BatchBuilder, ColumnInfo, ResultBatch};
 use crate::workspace::{Engine, HiddenColumn};
 
@@ -65,6 +66,19 @@ pub(crate) enum Request {
     Moved {
         reply: oneshot::Sender<Option<String>>,
     },
+    /// A transaction command on the settled session, answered once its state is published.
+    Txn {
+        command: TxnCommand,
+        reply: oneshot::Sender<Result<(), TxnError>>,
+    },
+}
+
+/// The transaction commands `Request::Txn` carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TxnCommand {
+    Begin,
+    Commit,
+    Rollback,
 }
 
 pub(crate) enum Ctl {
@@ -113,6 +127,10 @@ pub(crate) struct Rules {
     pub(crate) settings_changed: Arc<AtomicBool>,
     /// The user every AI session impersonates after the main login; `reader` is then None.
     pub(crate) ai: Option<AiSwitch>,
+    /// The session's transaction state, which the thread publishes when `publishes` is set.
+    pub(crate) txn: TxnCell,
+    /// A writable, non-AI session; a read-only fence holds a transaction the user never opened.
+    pub(crate) publishes: bool,
 }
 
 /// The database user an AI session switches to for good, its connection's `ai.user`, and the
@@ -163,6 +181,7 @@ pub(crate) async fn start(
                         let cancel = Arc::new(MssqlCancel::new(client.attention_handle()));
                         let session = Thread {
                             cancel: Arc::clone(&cancel),
+                            txn: TxnPublisher::new(rules.txn.clone(), rules.publishes),
                             refuses_writes: Cell::new(database_refuses(
                                 rules.read_only,
                                 rules.reader.is_some(),
@@ -415,6 +434,70 @@ struct Thread {
     /// The database refuses this read-only session's writes: a reader, or an `ai.user` that
     /// cannot write.
     refuses_writes: Cell<bool>,
+    txn: TxnPublisher,
+}
+
+/// `XACT_STATE() = -1` is Failed, `@@TRANCOUNT > 0` Open, 0 Idle; with no probe, a non-zero
+/// descriptor is Open and zero is Idle.
+fn txn_state(descriptor: [u8; 8], probe: Option<(i32, i16)>) -> TxnState {
+    match probe {
+        Some((_, -1)) => TxnState::Failed,
+        Some((count, _)) if count > 0 => TxnState::Open,
+        Some(_) => TxnState::Idle,
+        None if descriptor == [0; 8] => TxnState::Idle,
+        None => TxnState::Open,
+    }
+}
+
+/// The thread's side of the cell: a probe's state waits here until its response is read out,
+/// so an item read ahead never sees a state from the middle of its own batch. A disabled
+/// publisher leaves the cell as it was made.
+struct TxnPublisher {
+    cell: TxnCell,
+    enabled: bool,
+    probed: Cell<Option<TxnState>>,
+}
+
+impl TxnPublisher {
+    fn new(cell: TxnCell, enabled: bool) -> Self {
+        TxnPublisher {
+            cell,
+            enabled,
+            probed: Cell::new(None),
+        }
+    }
+
+    /// Records a probe's answer for the end of the response; publishes nothing.
+    fn probed(&self, state: TxnState) {
+        if self.enabled {
+            self.probed.set(Some(state));
+        }
+    }
+
+    /// Whether the end of a failed or stopped response still needs a probe: the publisher is
+    /// on and no probe has answered for this response yet.
+    fn wants_probe(&self) -> bool {
+        self.enabled && self.probed.get().is_none()
+    }
+
+    /// Publishes the recorded probe answer once, else the state `descriptor` implies.
+    fn response_end(&self, descriptor: [u8; 8]) {
+        if self.enabled {
+            let state = self
+                .probed
+                .take()
+                .unwrap_or_else(|| txn_state(descriptor, None));
+            self.cell.publish(state);
+        }
+    }
+
+    /// The client is gone, so the state is Unknown from now on.
+    fn lost(&self) {
+        if self.enabled {
+            self.probed.set(None);
+            self.cell.close();
+        }
+    }
 }
 
 /// Pass A's catalog on the thread's client before the switch: each statement goes through
@@ -478,6 +561,7 @@ async fn serve(client: MsClient, session: &Thread, mut requests: mpsc::Unbounded
                 if let Err(Lost(e)) = served {
                     owed.keep(e);
                     client = None;
+                    session.txn.lost();
                 }
                 // The first `Next` after the client is gone reports what no caller has read.
                 while let Some(msg) = ctl.recv().await {
@@ -498,6 +582,7 @@ async fn serve(client: MsClient, session: &Thread, mut requests: mpsc::Unbounded
             }
             Request::Close { done } => {
                 client = None;
+                session.txn.lost();
                 let _ = done.send(owed.take().map_or(Ok(()), Err));
             }
             // A catalog call leaves what is owed for the settle that owns it.
@@ -508,6 +593,9 @@ async fn serve(client: MsClient, session: &Thread, mut requests: mpsc::Unbounded
                 };
                 // An RPC response ends in DONEPROC, so only this ends the call's send.
                 session.cancel.end();
+                if let Some(c) = &client {
+                    end_or_lose(session, c, answer.is_ok());
+                }
                 let answer = answer.unwrap_or_else(|Lost(e)| {
                     client = None;
                     Err(e)
@@ -520,6 +608,9 @@ async fn serve(client: MsClient, session: &Thread, mut requests: mpsc::Unbounded
                     None => Ok(Err(ExecuteError::SessionClosed)),
                 };
                 session.cancel.end();
+                if let Some(c) = &client {
+                    end_or_lose(session, c, answer.is_ok());
+                }
                 let now = match answer {
                     Ok(Ok(rows)) => rows.into_iter().next().and_then(|r| r.into_iter().next()),
                     Ok(Err(_)) => None,
@@ -530,7 +621,119 @@ async fn serve(client: MsClient, session: &Thread, mut requests: mpsc::Unbounded
                 };
                 let _ = reply.send(now.flatten().filter(|db| *db != session.database));
             }
+            Request::Txn { command, reply } => {
+                let answer = match client.as_mut() {
+                    Some(c) => txn_command(c, session, command).await,
+                    None => Ok(Err(ExecuteError::SessionClosed.into())),
+                };
+                let answer = answer.unwrap_or_else(|lost| {
+                    client = None;
+                    session.txn.lost();
+                    Err(lost)
+                });
+                let _ = reply.send(answer);
+            }
         }
+    }
+}
+
+/// Runs `command` on the settled session and records the state it leaves before the answer.
+/// Commit asks the server first and sends nothing to a doomed or missing transaction. Each
+/// response is read under `CATALOG_BOUND`; `Err` is the answer once the client is lost.
+async fn txn_command(
+    client: &mut MsClient,
+    session: &Thread,
+    command: TxnCommand,
+) -> Result<Result<(), TxnError>, TxnError> {
+    let sql = match command {
+        TxnCommand::Begin => "BEGIN TRANSACTION",
+        TxnCommand::Rollback => "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION",
+        TxnCommand::Commit => {
+            let (read, state) = probe_reading(client)
+                .await
+                .map_err(|Lost(e)| TxnError::Session(e))?;
+            let refusal = match read {
+                Probed::Answer(count, xact) => commit_refusal((count, xact)),
+                Probed::Stale | Probed::Unreadable => Some(TxnError::Session(
+                    ExecuteError::database("probe", UNREADABLE_PROBE),
+                )),
+            };
+            if let Some(refusal) = refusal {
+                session.txn.probed(state);
+                session.txn.response_end(client.transaction_descriptor());
+                return Ok(Err(refusal));
+            }
+            "WHILE @@TRANCOUNT > 0 COMMIT TRANSACTION"
+        }
+    };
+    // Past the bound, or on a broken connection, the answer is unread, so a COMMIT's fate is
+    // unknown.
+    let lost = || match command {
+        TxnCommand::Commit => TxnError::CommitUnknown(ExecuteError::SessionClosed),
+        TxnCommand::Begin | TxnCommand::Rollback => ExecuteError::SessionClosed.into(),
+    };
+    let reader = session.refuses_writes.get();
+    let failed =
+        match tokio::time::timeout(CATALOG_BOUND, command_response(client, sql, reader)).await {
+            Ok(Ok(failed)) => failed,
+            Ok(Err(Lost(_))) | Err(_) => return Err(lost()),
+        };
+    if let Some(e) = failed {
+        // An error may have ended the transaction or left it doomed; only the server knows.
+        return match probe_transaction(client).await {
+            Ok(state) => {
+                session.txn.probed(state);
+                session.txn.response_end(client.transaction_descriptor());
+                Ok(Err(TxnError::Session(e)))
+            }
+            Err(Lost(_)) => Err(TxnError::Session(e)),
+        };
+    }
+    session.txn.response_end(client.transaction_descriptor());
+    Ok(Ok(()))
+}
+
+/// Why a commit was refused when its probe read no count and state, as under `SET NOEXEC ON`.
+const UNREADABLE_PROBE: &str = "Dbento could not read the transaction's state, so COMMIT was not \
+                                sent; run ROLLBACK or COMMIT yourself";
+
+/// Sends `sql` and reads its whole response; returns its first server error.
+async fn command_response(
+    client: &mut MsClient,
+    sql: &str,
+    reader: bool,
+) -> Result<Option<ExecuteError>, Lost> {
+    let mut stream = match client.simple_query_items(sql).await {
+        Ok(stream) => stream,
+        Err(e) => return read_error(e, reader).map(Some),
+    };
+    let mut first = None;
+    loop {
+        let e = match stream.try_next().await {
+            Ok(None) => return Ok(first),
+            Ok(Some(QueryItem::Metadata(_) | QueryItem::Row(_) | QueryItem::Done(_))) => continue,
+            Ok(Some(QueryItem::Error(e))) => database_error(&e, reader),
+            Err(e) => read_error(e, reader)?,
+        };
+        first.get_or_insert(e);
+    }
+}
+
+/// Why a commit is refused unsent: XACT_STATE -1 is `Failed`, a zero count `NotOpen`.
+fn commit_refusal(answer: (i32, i16)) -> Option<TxnError> {
+    match answer {
+        (_, -1) => Some(TxnError::Failed),
+        (0, _) => Some(TxnError::NotOpen),
+        _ => None,
+    }
+}
+
+/// Publishes the state a request's response left, or Unknown if that request lost the client.
+fn end_or_lose(session: &Thread, client: &MsClient, kept: bool) {
+    if kept {
+        session.txn.response_end(client.transaction_descriptor());
+    } else {
+        session.txn.lost();
     }
 }
 
@@ -577,6 +780,7 @@ async fn catalog_in(
     let guard = Guard {
         cancel,
         g: cancel.begin(),
+        txn: &session.txn,
     };
     cancel.arm(guard.g, CATALOG_BOUND);
     let stop = pin!(cancel.until_stopped(guard.g));
@@ -959,7 +1163,11 @@ async fn serve_script(
                 if mssql_changes_settings(send.text) {
                     session.rules.settings_changed.store(true, Ordering::SeqCst);
                 }
-                let guard = Guard { cancel, g };
+                let guard = Guard {
+                    cancel,
+                    g,
+                    txn: &session.txn,
+                };
                 let mut out = Out::new(reply, &events, limits, resume, guard);
                 // A stop before the send leaves it unsent, so there is nothing to fence.
                 let fenced = session.rules.read_only && guard.stopped().is_none();
@@ -981,6 +1189,14 @@ async fn serve_script(
                 if let Some(opened) = fence {
                     after = close_fence(client, guard, opened, after, owed).await?;
                 }
+                // An error or a stop may have ended the transaction without an ENVCHANGE the
+                // descriptor saw, so the server is asked before the state is published.
+                let failed = owed.send_failed || guard.stopped().is_some();
+                if failed && session.txn.wants_probe() && !matches!(after, After::Cut { .. }) {
+                    session.txn.probed(probe_transaction(client).await?);
+                }
+                // The response is read out: publish before a carried `Next` is answered.
+                session.txn.response_end(client.transaction_descriptor());
                 match after {
                     After::Cut { .. } => return Err(Lost(ExecuteError::SessionClosed)),
                     After::Next(reply) => carried = Some(reply),
@@ -1264,6 +1480,7 @@ async fn serve_send(
                             unguarded: Vec::new(),
                             transaction_control: false,
                             categories: Vec::new(),
+                            implicit_commit: false,
                             session_only: false,
                         },
                     })));
@@ -1460,7 +1677,11 @@ async fn close_at_cut(
 /// stop the client is lost. Returns whether the response was still being stopped, not whole.
 async fn drain_stopped(client: &mut MsClient, guard: Guard<'_>) -> Result<bool, Lost> {
     match tokio::time::timeout_at(guard.deadline(), client.drain_attention()).await {
-        Ok(Ok(attended)) => resync_transaction(client).await.map(|()| attended),
+        Ok(Ok(attended)) => {
+            let state = probe_transaction(client).await?;
+            guard.txn.probed(state);
+            Ok(attended)
+        }
         _ => Err(Lost(ExecuteError::SessionClosed)),
     }
 }
@@ -1468,25 +1689,108 @@ async fn drain_stopped(client: &mut MsClient, guard: Guard<'_>) -> Result<bool, 
 /// SQL Server's answer to a request naming a transaction that no longer exists.
 const STALE_TRANSACTION: u32 = 3971;
 
-/// A drain can discard the ENVCHANGE of a rollback Attention caused, leaving the client naming a
-/// dead transaction on every request; only the server can tell, so a probe asks it.
-async fn resync_transaction(client: &mut MsClient) -> Result<(), Lost> {
-    let probe = async {
-        let mut stream = client.simple_query_items("SELECT @@TRANCOUNT").await?;
-        let mut stale = false;
-        while let Some(item) = stream.try_next().await? {
-            stale |= matches!(&item, QueryItem::Error(e) if e.code() == STALE_TRANSACTION);
-        }
-        Ok::<_, tiberius::error::Error>(stale)
-    };
-    match tokio::time::timeout(ATTENTION_BOUND, probe).await {
-        Ok(Ok(stale)) => {
-            if stale {
+/// Asks the server for the session's transaction state. A drain can discard the ENVCHANGE of a
+/// rollback Attention caused, leaving the client naming a dead transaction: the server answers that
+/// with 3971, so the descriptor is forgotten and the probe sent once more. A probe unanswered
+/// within `ATTENTION_BOUND` (so up to twice that with the 3971 retry), or a second 3971, loses the
+/// client.
+async fn probe_transaction(client: &mut MsClient) -> Result<TxnState, Lost> {
+    probe_reading(client).await.map(|(_, state)| state)
+}
+
+/// `probe_transaction` with the reading the state came from, an answer or unreadable.
+async fn probe_reading(client: &mut MsClient) -> Result<(Probed, TxnState), Lost> {
+    let mut retried = false;
+    loop {
+        let read = tokio::time::timeout(ATTENTION_BOUND, probe_once(client))
+            .await
+            .map_err(|_| Lost(ExecuteError::SessionClosed))?
+            .map_err(|_| Lost(ExecuteError::SessionClosed))?;
+        match after_probe(read, retried) {
+            ProbeStep::Publish(state) => return Ok((read, state)),
+            ProbeStep::Retry => {
                 client.forget_transaction();
+                retried = true;
             }
-            Ok(())
+            ProbeStep::Lose => return Err(Lost(ExecuteError::SessionClosed)),
         }
-        _ => Err(Lost(ExecuteError::SessionClosed)),
+    }
+}
+
+/// Sends `TXN_PROBE` once and sorts its answer; a broken connection is the error.
+async fn probe_once(client: &mut MsClient) -> Result<Probed, tiberius::error::Error> {
+    let mut stream = client.simple_query_items(TXN_PROBE).await?;
+    let (mut sets, mut columns, mut rows, mut stale) = (0, 0, Vec::new(), false);
+    while let Some(item) = stream.try_next().await? {
+        match item {
+            QueryItem::Metadata(m) => {
+                sets += 1;
+                columns = m.columns().len();
+            }
+            QueryItem::Row(row) => {
+                let mut cells = row.cells().map(|(_, cell)| cell);
+                let count = match cells.next() {
+                    Some(ColumnData::I32(n)) => *n,
+                    _ => None,
+                };
+                let xact = match cells.next() {
+                    Some(ColumnData::I16(n)) => *n,
+                    _ => None,
+                };
+                rows.push((count, xact));
+            }
+            QueryItem::Done(_) => {}
+            QueryItem::Error(e) => stale |= e.code() == STALE_TRANSACTION,
+        }
+    }
+    Ok(if stale {
+        Probed::Stale
+    } else {
+        probe_answer(sets, columns, &rows).map_or(Probed::Unreadable, |(c, x)| Probed::Answer(c, x))
+    })
+}
+
+/// The transaction probe: the nesting count, and whether the transaction is doomed.
+const TXN_PROBE: &str = "SELECT @@TRANCOUNT, XACT_STATE()";
+
+/// The answer of `SELECT @@TRANCOUNT, XACT_STATE()`: one set of two columns and one row, both
+/// cells non-NULL; each of `rows` is a row's two cells when they are an int and a smallint.
+fn probe_answer(
+    sets: u32,
+    columns: usize,
+    rows: &[(Option<i32>, Option<i16>)],
+) -> Option<(i32, i16)> {
+    match (sets, columns, rows) {
+        (1, 2, [(Some(count), Some(xact))]) => Some((*count, *xact)),
+        _ => None,
+    }
+}
+
+/// What a transaction probe read: an answer, error 3971 for a descriptor naming a dead
+/// transaction, or anything else, such as no rows under a user's `SET NOEXEC ON`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Probed {
+    Answer(i32, i16),
+    Stale,
+    Unreadable,
+}
+
+/// What the thread does with a probe's reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeStep {
+    Publish(TxnState),
+    Retry,
+    Lose,
+}
+
+/// Stale asks for `forget_transaction` and one more probe; Stale again loses the client. An
+/// unreadable answer keeps the session but its state is Unknown.
+fn after_probe(read: Probed, retried: bool) -> ProbeStep {
+    match read {
+        Probed::Answer(count, xact) => ProbeStep::Publish(txn_state([0; 8], Some((count, xact)))),
+        Probed::Unreadable => ProbeStep::Publish(TxnState::Unknown),
+        Probed::Stale if retried => ProbeStep::Lose,
+        Probed::Stale => ProbeStep::Retry,
     }
 }
 
@@ -1519,6 +1823,8 @@ async fn halted(
 struct Guard<'a> {
     cancel: &'a MssqlCancel,
     g: u64,
+    /// Where the drain's transaction probe leaves its answer.
+    txn: &'a TxnPublisher,
 }
 
 impl Guard<'_> {
@@ -1955,6 +2261,7 @@ mod tests {
             unguarded: Vec::new(),
             transaction_control: false,
             categories: Vec::new(),
+            implicit_commit: false,
             session_only: false,
         };
         let message = |ai| match refusal(&write, false, ai) {
@@ -2073,5 +2380,107 @@ mod tests {
         );
         let can_write = write_level(&["INSERT".to_owned()], true).unwrap();
         assert!(!database_refuses(true, can_write));
+    }
+
+    #[test]
+    fn the_state_comes_from_the_probe_when_there_is_one() {
+        let open = [1, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(txn_state([0; 8], None), TxnState::Idle);
+        assert_eq!(txn_state(open, None), TxnState::Open);
+        assert_eq!(
+            txn_state(open, Some((0, 0))),
+            TxnState::Idle,
+            "the probe outranks"
+        );
+        assert_eq!(
+            txn_state([0; 8], Some((1, 1))),
+            TxnState::Open,
+            "an implicit transaction"
+        );
+        assert_eq!(txn_state(open, Some((2, 1))), TxnState::Open, "nested");
+        assert_eq!(txn_state(open, Some((1, -1))), TxnState::Failed, "doomed");
+    }
+
+    #[test]
+    fn a_probe_answer_waits_for_the_end_of_its_response() {
+        let cell = TxnCell::new(TxnState::Idle);
+        let txn = TxnPublisher::new(cell.clone(), true);
+        let open = [1, 0, 0, 0, 0, 0, 0, 0];
+        txn.response_end(open);
+        assert_eq!(cell.get(), TxnState::Open);
+        txn.probed(TxnState::Idle);
+        assert_eq!(cell.get(), TxnState::Open, "nothing changes mid-response");
+        txn.response_end(open);
+        assert_eq!(
+            cell.get(),
+            TxnState::Idle,
+            "the probe outranks the descriptor"
+        );
+        txn.response_end(open);
+        assert_eq!(cell.get(), TxnState::Open, "a probe answer is used once");
+        txn.lost();
+        assert_eq!(cell.get(), TxnState::Unknown);
+    }
+
+    #[test]
+    fn a_read_only_or_ai_session_never_publishes() {
+        let cell = TxnCell::new(TxnState::Idle);
+        let txn = TxnPublisher::new(cell.clone(), false);
+        txn.probed(TxnState::Open);
+        txn.response_end([1, 0, 0, 0, 0, 0, 0, 0]);
+        txn.lost();
+        assert_eq!(cell.get(), TxnState::Idle);
+    }
+
+    #[test]
+    fn only_one_set_of_two_columns_and_one_full_row_is_a_probe_answer() {
+        assert_eq!(probe_answer(1, 2, &[(Some(1), Some(1))]), Some((1, 1)));
+        assert_eq!(probe_answer(1, 2, &[(Some(0), Some(0))]), Some((0, 0)));
+        assert_eq!(probe_answer(1, 2, &[(Some(1), Some(-1))]), Some((1, -1)));
+        for (sets, columns, rows) in [
+            (0, 0, &[][..]),
+            (1, 2, &[][..]),
+            (1, 2, &[(None, Some(0))][..]),
+            (1, 2, &[(Some(0), None)][..]),
+            (1, 1, &[(Some(0), Some(0))][..]),
+            (2, 2, &[(Some(0), Some(0))][..]),
+            (1, 2, &[(Some(0), Some(0)), (Some(0), Some(0))][..]),
+        ] {
+            assert_eq!(
+                probe_answer(sets, columns, rows),
+                None,
+                "{sets} {columns} {rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stale_descriptor_is_forgotten_and_probed_once_more() {
+        assert_eq!(after_probe(Probed::Stale, false), ProbeStep::Retry);
+        assert_eq!(after_probe(Probed::Stale, true), ProbeStep::Lose);
+        assert_eq!(
+            after_probe(Probed::Answer(0, 0), true),
+            ProbeStep::Publish(TxnState::Idle)
+        );
+        assert_eq!(
+            after_probe(Probed::Answer(1, 1), false),
+            ProbeStep::Publish(TxnState::Open)
+        );
+        assert_eq!(
+            after_probe(Probed::Answer(1, -1), false),
+            ProbeStep::Publish(TxnState::Failed)
+        );
+        assert_eq!(
+            after_probe(Probed::Unreadable, false),
+            ProbeStep::Publish(TxnState::Unknown)
+        );
+    }
+
+    #[test]
+    fn commit_is_refused_unsent_on_a_doomed_or_missing_transaction() {
+        assert!(matches!(commit_refusal((1, -1)), Some(TxnError::Failed)));
+        assert!(matches!(commit_refusal((0, 0)), Some(TxnError::NotOpen)));
+        assert!(commit_refusal((1, 1)).is_none());
+        assert!(commit_refusal((3, 1)).is_none(), "nested levels all commit");
     }
 }
