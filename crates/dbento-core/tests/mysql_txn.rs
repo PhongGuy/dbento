@@ -214,7 +214,9 @@ async fn a_deadlock_victim_reads_idle() {
             let seen = states(&mut a, "UPDATE t SET v = 2 WHERE id = 2").await;
             (a, seen)
         });
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // Generous: under the full suite, other tests' FLUSH TABLES and open transactions on
+        // the shared server can hold a's UPDATE back for seconds before it reaches the row lock.
+        let deadline = Instant::now() + Duration::from_secs(60);
         // Only a's own row: the shared test server runs other tests' transactions too.
         let waits = format!(
             "SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_state = 'LOCK WAIT' AND trx_mysql_thread_id = {a_id}"
