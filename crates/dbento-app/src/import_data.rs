@@ -328,16 +328,20 @@ fn one_line(text: &str) -> String {
 /// A failed import as the dialog shows it: a missing or unexpected JSON key also names the
 /// checkbox that lets the import past it.
 pub fn error_text(e: &ImportError) -> String {
-    let hint = match e {
-        ImportError::Read {
-            error: ReadError::MissingKey { .. },
-            ..
-        } => "; tick \"Missing keys are NULL\" to read it as NULL",
-        ImportError::Read {
-            error: ReadError::UnexpectedKey { .. },
-            ..
-        } => "; tick \"Ignore keys not in the preview\" to skip it",
-        _ => "",
+    let hint = if let ImportError::Read {
+        error: ReadError::MissingKey { .. },
+        ..
+    } = e
+    {
+        "; tick \"Missing keys are NULL\" to read it as NULL"
+    } else if let ImportError::Read {
+        error: ReadError::UnexpectedKey { .. },
+        ..
+    } = e
+    {
+        "; tick \"Ignore keys not in the preview\" to skip it"
+    } else {
+        ""
     };
     format!("{e}{hint}")
 }
