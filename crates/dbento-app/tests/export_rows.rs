@@ -20,8 +20,18 @@ fn store(sql: &str) -> ResultStore {
 fn exported(store: &ResultStore, format: ExportFormat) -> String {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("out");
-    export_rows(store, &format, &path).unwrap();
+    export_rows(store, &format, &path, false).unwrap();
     std::fs::read_to_string(&path).unwrap()
+}
+
+#[test]
+fn loaded_rows_escape_formulas_only_when_asked() {
+    let s = store("SELECT '=1+1' AS f, -5 AS n");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out");
+    export_rows(&s, &ExportFormat::Csv, &path, true).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "f,n\n'=1+1,-5\n");
+    assert_eq!(exported(&s, ExportFormat::Csv), "f,n\n=1+1,-5\n");
 }
 
 #[test]
@@ -71,7 +81,7 @@ fn an_xlsx_export_is_a_workbook() {
     let s = store("SELECT 1 AS a UNION ALL SELECT 2");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("r.xlsx");
-    let written = export_rows(&s, &ExportFormat::Xlsx, &path).unwrap();
+    let written = export_rows(&s, &ExportFormat::Xlsx, &path, false).unwrap();
     assert_eq!(
         written,
         Written {
@@ -212,15 +222,20 @@ fn a_failed_export_leaves_the_old_file_and_no_temp() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("out.csv");
     std::fs::write(&p, "old").unwrap();
-    export_rows(&s, &ExportFormat::Csv, &p).unwrap();
+    export_rows(&s, &ExportFormat::Csv, &p, false).unwrap();
     assert_eq!(std::fs::read_to_string(&p).unwrap(), "a\n1\n");
     assert_eq!(
         std::fs::read_dir(dir.path()).unwrap().count(),
         1,
         "no temp file left"
     );
-    let failed: Failed =
-        export_rows(&s, &ExportFormat::Csv, &dir.path().join("missing/out.csv")).unwrap_err();
+    let failed: Failed = export_rows(
+        &s,
+        &ExportFormat::Csv,
+        &dir.path().join("missing/out.csv"),
+        false,
+    )
+    .unwrap_err();
     assert_eq!(failed.rows, 0);
     assert!(!failed.reason.is_empty(), "the reason is named");
     let names: Vec<String> = std::fs::read_dir(dir.path())
@@ -240,7 +255,7 @@ fn a_write_that_fails_midway_leaves_the_old_file_whole() {
     std::fs::write(&p, "old").unwrap();
     // A read-only folder refuses the temp sibling, so the export fails before the rename.
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
-    let failed = export_rows(&s, &ExportFormat::Csv, &p);
+    let failed = export_rows(&s, &ExportFormat::Csv, &p, false);
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(failed.is_err(), "{failed:?}");
     assert_eq!(std::fs::read_to_string(&p).unwrap(), "old");
@@ -254,7 +269,7 @@ fn an_export_creates_a_new_file_through_the_umask() {
     let p = dir.path().join("new.csv");
     // SAFETY: umask has no memory-safety preconditions.
     let old = unsafe { libc::umask(0o027) };
-    let written = export_rows(&store("SELECT 1 AS a"), &ExportFormat::Csv, &p);
+    let written = export_rows(&store("SELECT 1 AS a"), &ExportFormat::Csv, &p, false);
     unsafe { libc::umask(old) };
     written.unwrap();
     let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
@@ -269,7 +284,7 @@ fn an_export_keeps_an_overwritten_files_mode() {
     let p = dir.path().join("out.csv");
     std::fs::write(&p, "old").unwrap();
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
-    export_rows(&store("SELECT 1 AS a"), &ExportFormat::Csv, &p).unwrap();
+    export_rows(&store("SELECT 1 AS a"), &ExportFormat::Csv, &p, false).unwrap();
     let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o640, "got {mode:o}");
 }

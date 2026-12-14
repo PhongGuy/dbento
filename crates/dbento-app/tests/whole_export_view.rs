@@ -59,6 +59,24 @@ fn a_whole_export_writes_every_row_and_cuts_the_parked_result(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+fn a_whole_export_escapes_formulas_when_asked(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "read_only = true", 0);
+    o.run(cx, "SELECT '@x' AS f, -5 AS n");
+    o.idle(cx);
+    click_id(cx, o.win, "result-export");
+    click_id(cx, o.win, "export-scope-whole");
+    click_id(cx, o.win, "export-escape-formulas");
+    let out = o.files.path().join("whole.csv");
+    let target = out.clone();
+    click_id(cx, o.win, "export-save");
+    cx.simulate_new_path_selection(move |_| Some(target));
+    wait_real(cx, "the notice", |cx| {
+        label_of(cx, o.win, "notice").as_deref() == Some("Exported 1 row to whole.csv")
+    });
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "f,n\n'@x,-5\n");
+}
+
+#[gpui_kit::test]
 fn a_write_offers_only_the_loaded_rows(cx: &mut TestAppContext) {
     let o = opened(cx, "CREATE TABLE t(id INTEGER PRIMARY KEY)", "", 0);
     o.run(cx, "INSERT INTO t VALUES (1) RETURNING id");
