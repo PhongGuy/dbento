@@ -1,6 +1,6 @@
 dbento = 1
 
 [connections.a]
-engine = "duckdb"
-path = "a.duckdb"
+engine = "libsql"
+url = "libsql://app-acme.turso.io"
 transaction_mode = "manual"

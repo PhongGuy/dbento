@@ -1,8 +1,9 @@
 //! The transaction bookkeeping shared by runner and tab: what is reported, what a lost
 //! session refuses, the idle clock, and the words the tab shows.
 use dbento_app::txn::{
-    IDLE_ROLLBACK, IDLE_WARNING, IdleClock, IdleStep, MODE_BROWSE, MODE_READ_ONLY, TabTxn,
-    TxnOutcome, TxnReport, TxnTrack, elapsed_text, indicator_text, lost_text, mode_blocked,
+    IDLE_ROLLBACK, IDLE_WARNING, IdleClock, IdleStep, MODE_BROWSE, MODE_READ_ONLY, MYSQL_DDL_HINT,
+    MYSQL_LOCK_TABLES, TabTxn, TxnOutcome, TxnReport, TxnTrack, commits_text, elapsed_text,
+    ended_text, indicator_text, lost_text, mode_blocked, mode_tip,
 };
 use dbento_core::{Engine, TransactionMode, TxnState};
 use std::time::{Duration, SystemTime};
@@ -249,10 +250,10 @@ fn the_switch_names_why_it_is_off() {
         Some(MODE_BROWSE)
     );
     assert_eq!(
-        mode_blocked(Engine::Duckdb, false, false),
+        mode_blocked(Engine::Libsql, false, false),
         Some(format!(
             "Manual transactions are not available on {} yet.",
-            Engine::Duckdb.name()
+            Engine::Libsql.name()
         ))
     );
 }
@@ -286,4 +287,93 @@ fn the_words_the_tab_shows() {
         "Transaction lost: the connection dropped, so its 2 statements were rolled back and the session's settings were reset. Run again to go on."
     );
     assert!(lost_text(1).contains("its 1 statement was rolled back"));
+}
+
+#[test]
+fn the_ended_notice_names_the_ending_statement_and_the_first_not_run() {
+    assert_eq!(
+        ended_text(Engine::Sqlite, 2),
+        "The transaction ended at statement 2; statements 3 onward did not run. Run them again to continue in a new transaction."
+    );
+    assert_eq!(
+        ended_text(Engine::Postgres, 1),
+        "The transaction ended at statement 1; statements 2 onward did not run. Run them again to continue in a new transaction."
+    );
+}
+
+#[test]
+fn open_statements_count_the_open_block_and_its_unreported_statements() {
+    let mut t = TxnTrack::default();
+    assert_eq!(t.open_statements(), 0);
+    t.executing();
+    assert_eq!(t.open_statements(), 0, "no block is open");
+    t.observe(TxnState::Idle, 1, at(1));
+    t.began();
+    t.executing();
+    assert_eq!(
+        t.open_statements(),
+        1,
+        "Dbento's block before its first report"
+    );
+    t.observe(TxnState::Open, 1, at(2));
+    assert_eq!(t.open_statements(), 1);
+    t.executing();
+    assert_eq!(t.open_statements(), 2);
+    t.observe(TxnState::Idle, 1, at(3));
+    assert_eq!(t.open_statements(), 0);
+}
+
+#[test]
+fn the_commit_question_counts_the_open_statements() {
+    assert_eq!(
+        commits_text(1),
+        "This statement commits the open transaction (1 statement) and cannot be rolled back. Run it?"
+    );
+    assert_eq!(
+        commits_text(3),
+        "This statement commits the open transaction (3 statements) and cannot be rolled back. Run it?"
+    );
+}
+
+#[test]
+fn the_ended_notice_adds_the_ddl_hint_on_mysql_only() {
+    let base = ended_text(Engine::Sqlite, 2);
+    assert_eq!(
+        ended_text(Engine::Mysql, 2),
+        format!("{base} {MYSQL_DDL_HINT}")
+    );
+    assert_eq!(ended_text(Engine::Postgres, 2), base);
+}
+
+#[test]
+fn the_mode_tip_names_why_it_is_off_else_the_mysql_lock_tables_caveat() {
+    assert_eq!(
+        mode_tip(Engine::Mysql, None).as_deref(),
+        Some(MYSQL_LOCK_TABLES)
+    );
+    assert_eq!(
+        mode_tip(Engine::Mysql, Some(MODE_READ_ONLY.to_owned())).as_deref(),
+        Some(MODE_READ_ONLY)
+    );
+    assert_eq!(mode_tip(Engine::Sqlite, None), None);
+    assert_eq!(
+        mode_tip(Engine::Postgres, Some(MODE_READ_ONLY.to_owned())).as_deref(),
+        Some(MODE_READ_ONLY)
+    );
+}
+
+#[test]
+fn the_sql_server_notice_names_the_batch_not_a_statement() {
+    assert_eq!(
+        ended_text(Engine::Mssql, 2),
+        "The transaction ended in the batch before statement 3; statements 3 onward did not run. Run them again to continue in a new transaction."
+    );
+    assert_eq!(
+        ended_text(Engine::Mssql, 5),
+        "The transaction ended in the batch before statement 6; statements 6 onward did not run. Run them again to continue in a new transaction."
+    );
+    assert_eq!(
+        ended_text(Engine::Postgres, 2),
+        "The transaction ended at statement 2; statements 3 onward did not run. Run them again to continue in a new transaction."
+    );
 }

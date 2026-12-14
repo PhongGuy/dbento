@@ -46,6 +46,7 @@ pub(crate) fn surreal_classification(text: &str) -> Classification {
             unguarded: Vec::new(),
             transaction_control: false,
             categories: Vec::new(),
+            implicit_commit: false,
             session_only: false,
         },
         None => scan(&toks),
@@ -88,6 +89,7 @@ fn scan(toks: &[Tok]) -> Classification {
         unguarded: Vec::new(),
         transaction_control: false,
         categories: Vec::new(),
+        implicit_commit: false,
         session_only: false,
     };
     let mut depth = 0usize;

@@ -211,6 +211,8 @@ pub struct PendingConfirm {
     pub write: Option<WriteQuestion>,
     /// The connection is production; it changes the question's wording only.
     pub production: bool,
+    /// The statement commits the open transaction implicitly, which holds this many statements.
+    pub commits_open: Option<u64>,
 }
 
 /// The write flags a tab set with [`TabModel::set_display`].
@@ -1401,6 +1403,9 @@ impl TabModel {
                 since,
             } => self.txn_reported(state, statements, since),
             Event::TransactionLost { statements } => self.txn_lost(statements),
+            Event::TransactionEnded { run_id, stmt } if run_id == self.run_id => {
+                self.txn_ended(stmt);
+            }
             Event::TransactionFailed { message, .. } => self.txn_failed(message),
             Event::SettleFailed { message } => {
                 // A failed commit after the run must not leave its last statement shown as Ok.
@@ -1532,6 +1537,7 @@ impl TabModel {
                 kinds,
                 analyze,
                 write,
+                commits_open,
             } if run_id == self.run_id => {
                 self.mark_started(stmt);
                 let entry = self.entry(stmt);
@@ -1545,6 +1551,7 @@ impl TabModel {
                     analyze,
                     write,
                     production: self.is_production(),
+                    commits_open,
                 });
             }
             // An explain is statement 0 and sends no StatementDone when it gets an answer.
@@ -1701,6 +1708,7 @@ impl TabModel {
             | Event::StatementDone { .. }
             | Event::RunDone { .. }
             | Event::SettingsLost { .. }
+            | Event::TransactionEnded { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
             | Event::ExportDone { .. } => {}

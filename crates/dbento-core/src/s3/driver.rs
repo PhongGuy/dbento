@@ -148,6 +148,7 @@ fn read_classification() -> Classification {
         unguarded: Vec::new(),
         transaction_control: false,
         categories: Vec::new(),
+        implicit_commit: false,
         session_only: false,
     }
 }

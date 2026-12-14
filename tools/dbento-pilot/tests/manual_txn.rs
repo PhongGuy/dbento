@@ -118,3 +118,47 @@ async fn a_manual_insert_shows_the_indicator_and_roll_back_leaves_no_row() {
         "0"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_mid_script_stops_the_run_and_the_status_bar_says_where() {
+    let ws = sqlite_workspace();
+    exec(
+        ws.path(),
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT);",
+    )
+    .await;
+    let toml = ws.path().join("dbento.toml");
+    let text = std::fs::read_to_string(&toml).unwrap();
+    std::fs::write(&toml, format!("{text}transaction_mode = \"manual\"\n")).unwrap();
+
+    let pilot = Pilot::start().await;
+    pilot.ok("launch", launch_args("headless", ws.path())).await;
+    open_connection(&pilot, "connection-lite").await;
+    pilot
+        .ok("tree", json!({ "wait_for": { "id": ["txn-mode"] } }))
+        .await;
+    pilot
+        .ok(
+            "type",
+            json!({
+                "target": { "id": ["editor"] },
+                "text": "INSERT INTO t VALUES (1, 'a'); COMMIT; INSERT INTO t VALUES (2, 'b')"
+            }),
+        )
+        .await;
+    pilot
+        .ok("click", json!({ "target": { "id": ["run-all"] } }))
+        .await;
+    let want = dbento_app::txn::ended_text(dbento_core::Engine::Sqlite, 2);
+    let tree = until(&pilot, "the stop notice", |t| {
+        name(t, "status-session") == Some(want.as_str())
+    })
+    .await;
+    assert!(find_node(&tree, "txn-indicator").is_none(), "{tree}");
+    assert_eq!(pilot.ok("close", json!({})).await["exit_code"], json!(0));
+    pilot.assert_bus_untouched();
+    assert_eq!(
+        scalar(ws.path(), "SELECT CAST(count(*) AS TEXT) FROM t").await,
+        "1"
+    );
+}

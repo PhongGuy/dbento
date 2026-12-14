@@ -116,7 +116,8 @@ impl AiLogin {
     }
 }
 
-/// SurrealDB's bounds, shortened by tests that cannot wait them out; `None` keeps the real one.
+/// Bounds that tests cannot wait out (SurrealDB, libSQL), and DuckDB's switch for its transaction
+/// probe; `None` keeps the real bound.
 #[doc(hidden)]
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default)]
@@ -127,6 +128,8 @@ pub struct TestBounds {
     pub drain: Option<Duration>,
     /// On one RPC call.
     pub call: Option<Duration>,
+    /// Switches DuckDB's transaction-state probe off, so its cost can be measured.
+    pub no_txn_probe: bool,
 }
 
 /// What to do with the rest of a result once a row or byte bound is reached.
@@ -298,6 +301,9 @@ pub struct Classification {
     pub transaction_control: bool,
     /// The server's ACL categories for the command, such as `@dangerous`; empty on other engines.
     pub categories: Vec<String>,
+    /// MySQL and MariaDB commit any open transaction before running the statement. Set only
+    /// by the MySQL classifier; false on every other engine.
+    pub implicit_commit: bool,
     /// Every statement only controls the transaction or sets a session setting, so it changes
     /// no data and no schema; false whenever the classifier cannot tell.
     pub session_only: bool,
@@ -842,8 +848,8 @@ pub(crate) struct ConnectParams<'a> {
     pub(crate) trusted_sql: bool,
     /// See [`SessionOptions::untrusted_file`]. Only SQLite reads it.
     pub(crate) untrusted_file: bool,
-    /// See [`SessionOptions::bounds`]. Only SurrealDB and libSQL read it.
-    #[cfg(any(feature = "surrealdb", feature = "libsql"))]
+    /// See [`SessionOptions::bounds`]. Only SurrealDB, libSQL and DuckDB read it.
+    #[cfg(any(feature = "surrealdb", feature = "libsql", feature = "duckdb"))]
     pub(crate) bounds: TestBounds,
     /// The workspace folder, which relative certificate paths in a MongoDB `uri` resolve from.
     #[cfg_attr(not(feature = "mongodb"), allow(dead_code))] // only MongoDB reads it
@@ -853,6 +859,8 @@ pub(crate) struct ConnectParams<'a> {
     pub(crate) mongo_dns: Option<std::net::SocketAddr>,
     /// An AI session on a connection with an `ai` table; Postgres, MySQL and SQLite read it.
     pub(crate) ai: bool,
+    /// Any AI session, read-only or not; DuckDB and SQL Server read it.
+    pub(crate) ai_session: bool,
 }
 
 #[cfg(all(test, feature = "dynamodb"))]
@@ -875,12 +883,13 @@ impl<'a> ConnectParams<'a> {
             #[cfg(feature = "duckdb")]
             trusted_sql: false,
             untrusted_file: false,
-            #[cfg(feature = "surrealdb")]
+            #[cfg(any(feature = "surrealdb", feature = "libsql", feature = "duckdb"))]
             bounds: TestBounds::default(),
             ws_dir,
             #[cfg(feature = "mongodb")]
             mongo_dns: None,
             ai: false,
+            ai_session: false,
         }
     }
 }
@@ -1087,12 +1096,13 @@ pub async fn connect(
         #[cfg(feature = "duckdb")]
         trusted_sql: opts.trusted_sql,
         untrusted_file: opts.untrusted_file,
-        #[cfg(any(feature = "surrealdb", feature = "libsql"))]
+        #[cfg(any(feature = "surrealdb", feature = "libsql", feature = "duckdb"))]
         bounds: opts.bounds,
         ws_dir: ws.dir(),
         #[cfg(feature = "mongodb")]
         mongo_dns: opts.mongo_dns,
         ai: ai.is_some(),
+        ai_session,
     };
     check_ca(&params)?;
     // A connection with an ssh table never connects directly: the link opens first. The workspace
@@ -1360,6 +1370,10 @@ pub struct Session {
 enum TxnDriver<'d> {
     Postgres(&'d mut PgDriver),
     Sqlite(&'d mut SqliteDriver),
+    Mysql(&'d mut MysqlDriver),
+    Mssql(&'d mut MssqlDriver),
+    #[cfg(feature = "duckdb")]
+    Duckdb(&'d mut DuckDriver),
 }
 
 /// The verdict for an engine without a hidden-column check: it fails closed.
@@ -2453,6 +2467,10 @@ impl Session {
         match self.txn_driver() {
             Some(TxnDriver::Postgres(d)) => d.transaction_state(),
             Some(TxnDriver::Sqlite(d)) => d.transaction_state(),
+            Some(TxnDriver::Mysql(d)) => d.transaction_state(),
+            Some(TxnDriver::Mssql(d)) => d.transaction_state(),
+            #[cfg(feature = "duckdb")]
+            Some(TxnDriver::Duckdb(d)) => d.transaction_state(),
             None => TxnState::Unknown,
         }
     }
@@ -2468,6 +2486,10 @@ impl Session {
         match driver {
             TxnDriver::Postgres(d) => d.begin().await,
             TxnDriver::Sqlite(d) => d.begin().await,
+            TxnDriver::Mysql(d) => d.begin().await,
+            TxnDriver::Mssql(d) => d.begin().await,
+            #[cfg(feature = "duckdb")]
+            TxnDriver::Duckdb(d) => d.begin().await,
         }
     }
 
@@ -2476,6 +2498,10 @@ impl Session {
         match self.txn_driver().ok_or(TxnError::Unsupported)? {
             TxnDriver::Postgres(d) => d.commit().await,
             TxnDriver::Sqlite(d) => d.commit().await,
+            TxnDriver::Mysql(d) => d.commit().await,
+            TxnDriver::Mssql(d) => d.commit().await,
+            #[cfg(feature = "duckdb")]
+            TxnDriver::Duckdb(d) => d.commit().await,
         }
     }
 
@@ -2484,6 +2510,10 @@ impl Session {
         match self.txn_driver().ok_or(TxnError::Unsupported)? {
             TxnDriver::Postgres(d) => d.rollback().await,
             TxnDriver::Sqlite(d) => d.rollback().await,
+            TxnDriver::Mysql(d) => d.rollback().await,
+            TxnDriver::Mssql(d) => d.rollback().await,
+            #[cfg(feature = "duckdb")]
+            TxnDriver::Duckdb(d) => d.rollback().await,
         }
     }
 
@@ -2492,9 +2522,10 @@ impl Session {
         match &mut self.inner {
             SessionInner::Postgres(d) => Some(TxnDriver::Postgres(d)),
             SessionInner::Sqlite(d) => Some(TxnDriver::Sqlite(d)),
-            SessionInner::Mysql(_) | SessionInner::Mssql(_) => None,
+            SessionInner::Mysql(d) => Some(TxnDriver::Mysql(d)),
+            SessionInner::Mssql(d) => Some(TxnDriver::Mssql(d)),
             #[cfg(feature = "duckdb")]
-            SessionInner::Duckdb(_) => None,
+            SessionInner::Duckdb(d) => Some(TxnDriver::Duckdb(d)),
             #[cfg(feature = "surrealdb")]
             SessionInner::Surreal(_) => None,
             #[cfg(feature = "mongodb")]
@@ -2546,16 +2577,17 @@ pub struct Script<'s> {
     _session: PhantomData<&'s mut Session>,
 }
 
-impl Script<'_> {
-    /// The session's transaction state after the statements run so far; see
-    /// [`Session::transaction_state`].
-    pub fn transaction_state(&self) -> TxnState {
-        match &self.inner {
+impl ScriptInner {
+    /// The session's transaction state as the engine reports it; engines without a tracked
+    /// state read `Unknown`.
+    fn transaction_state(&self) -> TxnState {
+        match self {
             ScriptInner::Postgres(s) => s.transaction_state(),
             ScriptInner::Sqlite(s) => s.transaction_state(),
-            ScriptInner::Mysql(_) | ScriptInner::Mssql(_) => TxnState::Unknown,
+            ScriptInner::Mysql(s) => s.transaction_state(),
+            ScriptInner::Mssql(s) => s.transaction_state(),
             #[cfg(feature = "duckdb")]
-            ScriptInner::Duckdb(_) => TxnState::Unknown,
+            ScriptInner::Duckdb(s) => s.transaction_state(),
             #[cfg(feature = "surrealdb")]
             ScriptInner::Surreal(_) => TxnState::Unknown,
             #[cfg(feature = "mongodb")]
@@ -2569,6 +2601,14 @@ impl Script<'_> {
             #[cfg(feature = "libsql")]
             ScriptInner::Libsql(_) => TxnState::Unknown,
         }
+    }
+}
+
+impl Script<'_> {
+    /// The session's transaction state after the statements run so far; see
+    /// [`Session::transaction_state`].
+    pub fn transaction_state(&self) -> TxnState {
+        self.inner.transaction_state()
     }
 
     /// Prepares the next statement; `None` once the script is done. A statement that fails
@@ -2610,6 +2650,12 @@ pub struct Pending<'a> {
 }
 
 impl<'a> Pending<'a> {
+    /// The session's transaction state before this statement runs; see
+    /// [`Session::transaction_state`]. Exact: `Script::next` settles before it prepares.
+    pub fn transaction_state(&self) -> TxnState {
+        self.script.transaction_state()
+    }
+
     /// The statement's exact text.
     pub fn sql(&self) -> &str {
         &self.prepared.sql

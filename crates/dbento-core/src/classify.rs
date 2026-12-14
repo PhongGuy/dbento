@@ -33,6 +33,7 @@ pub(crate) fn sqlite_classification(sql: &str, readonly: bool) -> Classification
             &["BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"],
         ),
         categories: Vec::new(),
+        implicit_commit: false,
         session_only: false,
     }
 }
@@ -62,6 +63,7 @@ pub(crate) fn mysql_counts_rows(sql: &str) -> bool {
 
 /// `leading_keyword` with MySQL's comments: `#` lines, `--` only when whitespace, a control
 /// character or the end follows, and `/* */` except `/*!` and `/*+`, which are code.
+/// The keyword is always a slice of `sql`, empty at its end when a comment runs to the end.
 pub(crate) fn mysql_leading_keyword(sql: &str) -> &str {
     let mut rest = sql;
     loop {
@@ -70,9 +72,11 @@ pub(crate) fn mysql_leading_keyword(sql: &str) -> &str {
         let line = b.first() == Some(&b'#')
             || (rest.starts_with("--") && crate::ranges::mysql_dashes_comment(b.get(2)));
         if line {
-            rest = rest.find('\n').map_or("", |i| &rest[i..]);
+            rest = rest.find('\n').map_or(&rest[rest.len()..], |i| &rest[i..]);
         } else if rest.starts_with("/*") && !matches!(b.get(2), Some(b'!' | b'+')) {
-            rest = rest[2..].find("*/").map_or("", |i| &rest[i + 4..]);
+            rest = rest[2..]
+                .find("*/")
+                .map_or(&rest[rest.len()..], |i| &rest[i + 4..]);
         } else {
             break;
         }
@@ -156,7 +160,8 @@ pub(crate) fn mysql_classification(sql: &str) -> Classification {
     class
 }
 
-/// Adds `other`'s unguarded kinds not already in `class`, and its transaction control.
+/// Adds `other`'s unguarded kinds not already in `class`, its transaction control and its
+/// implicit commit.
 fn add_findings(class: &mut Classification, other: Classification) {
     for u in other.unguarded {
         if !class.unguarded.contains(&u) {
@@ -164,6 +169,7 @@ fn add_findings(class: &mut Classification, other: Classification) {
         }
     }
     class.transaction_control |= other.transaction_control;
+    class.implicit_commit |= other.implicit_commit;
     class.session_only &= other.session_only;
 }
 
@@ -177,6 +183,7 @@ fn mysql_text_classification(sql: &str) -> Classification {
         unguarded: Vec::new(),
         transaction_control: false,
         categories: Vec::new(),
+        implicit_commit: mysql_commits_implicitly(sql),
         session_only: false,
     };
     for mut statement in &statements {
@@ -405,8 +412,85 @@ fn mysql_keyword_classification(sql: &str) -> Classification {
         unguarded: unguarded.into_iter().chain(dml).collect(),
         transaction_control,
         categories: Vec::new(),
+        implicit_commit: mysql_commits_implicitly(sql),
         session_only: false,
     }
+}
+
+/// Whether MySQL commits an open transaction before running `sql`, read from its leading
+/// words: DDL except on temporary tables, BEGIN, START TRANSACTION, LOCK TABLES, and SET
+/// turning autocommit on.
+fn mysql_commits_implicitly(sql: &str) -> bool {
+    let first = mysql_leading_keyword(sql);
+    let next = |word: &str| mysql_leading_keyword(after_word(sql, word));
+    let is = |word: &str, wanted: &str| word.eq_ignore_ascii_case(wanted);
+    match first.to_ascii_uppercase().as_str() {
+        "ALTER" | "RENAME" | "TRUNCATE" | "GRANT" | "REVOKE" | "BEGIN" => true,
+        "CREATE" => {
+            let word = next(first);
+            let word = if is(word, "OR") {
+                next(next(word))
+            } else {
+                word
+            };
+            !is(word, "TEMPORARY")
+        }
+        "DROP" => !is(next(first), "TEMPORARY"),
+        "START" => is(next(first), "TRANSACTION"),
+        "LOCK" => is(next(first), "TABLE") || is(next(first), "TABLES"),
+        "SET" => sets_autocommit_on(after_word(sql, first)),
+        _ => false,
+    }
+}
+
+/// The rest of `sql` after `word`, a slice of it.
+fn after_word<'a>(sql: &'a str, word: &str) -> &'a str {
+    &sql[word.as_ptr() as usize - sql.as_ptr() as usize + word.len()..]
+}
+
+/// Whether the text after SET assigns 1, ON or TRUE to `autocommit`, written bare, with SESSION
+/// or LOCAL before it, or as `@@autocommit`, `@@session.autocommit` or `@@local.autocommit`.
+fn sets_autocommit_on(rest: &str) -> bool {
+    let scope = mysql_leading_keyword(rest);
+    let rest = if is_any(scope, &["SESSION", "LOCAL"]) {
+        after_word(rest, scope)
+    } else {
+        rest
+    };
+    // The leading keyword, even an empty one, starts where comments and whitespace end.
+    let start = mysql_leading_keyword(rest);
+    let mut name = &rest[start.as_ptr() as usize - rest.as_ptr() as usize..];
+    if let Some(system) = name.strip_prefix("@@") {
+        name = system;
+        for prefix in ["session.", "local."] {
+            if name
+                .get(..prefix.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+            {
+                name = &name[prefix.len()..];
+            }
+        }
+    }
+    let Some(value) = name
+        .get(..10)
+        .filter(|n| n.eq_ignore_ascii_case("autocommit"))
+        .map(|_| name[10..].trim_start())
+    else {
+        return false;
+    };
+    let Some(value) = value.strip_prefix(":=").or_else(|| value.strip_prefix('=')) else {
+        return false;
+    };
+    let value = value.trim_start();
+    let end = value
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(value.len());
+    is_any(&value[..end], &["1", "ON", "TRUE"])
+}
+
+/// Whether `word` is one of `words`, ignoring ASCII case.
+fn is_any(word: &str, words: &[&str]) -> bool {
+    words.iter().any(|w| w.eq_ignore_ascii_case(word))
 }
 
 /// UPDATE or DELETE, also under MariaDB's executing `ANALYZE [FORMAT=x]`, with no top-level
@@ -632,6 +716,7 @@ pub(crate) fn pg_classification(sql: &str) -> PgClass {
                 unguarded: vec![],
                 transaction_control: false,
                 categories: Vec::new(),
+                implicit_commit: false,
                 session_only: false,
             },
             refusal: None,
@@ -732,6 +817,7 @@ pub(crate) fn pg_classification(sql: &str) -> PgClass {
             unguarded,
             transaction_control,
             categories: Vec::new(),
+            implicit_commit: false,
             session_only,
         },
         refusal,
@@ -1599,5 +1685,124 @@ mod mysql_tests {
             (c.writes, c.unguarded, c.transaction_control),
             (Writes::No, vec![], false)
         );
+    }
+
+    fn commits(sql: &str) -> bool {
+        mysql_classification(sql).implicit_commit
+    }
+
+    // Session-only spares the write question; the implicit commit is asked separately, so a
+    // typed BEGIN carries both while DDL and LOCK TABLES stay out of session-only.
+    #[test]
+    fn session_only_and_implicit_commit_agree() {
+        let both = |sql: &str| {
+            let c = mysql_classification(sql);
+            (c.session_only, c.implicit_commit)
+        };
+        for sql in ["BEGIN", "START TRANSACTION", "SET autocommit = 1"] {
+            assert_eq!(both(sql), (true, true), "{sql}");
+        }
+        for sql in ["COMMIT", "ROLLBACK", "SAVEPOINT a", "SET autocommit = 0"] {
+            assert_eq!(both(sql), (true, false), "{sql}");
+        }
+        for sql in [
+            "CREATE TABLE t2 (a INT)",
+            "ALTER TABLE t1 ADD COLUMN b INT",
+            "LOCK TABLES t1 WRITE",
+        ] {
+            assert_eq!(both(sql), (false, true), "{sql}");
+        }
+    }
+
+    #[test]
+    fn ddl_typed_begin_lock_tables_and_autocommit_on_commit_implicitly() {
+        for sql in [
+            "CREATE TABLE t2 (a INT)",
+            "CREATE INDEX i ON t1 (a)",
+            "CREATE OR REPLACE VIEW v AS SELECT 1",
+            "ALTER TABLE t1 ADD COLUMN b INT",
+            "DROP TABLE t1",
+            "DROP INDEX i ON t1",
+            "RENAME TABLE t1 TO t3",
+            "TRUNCATE TABLE t1",
+            "GRANT SELECT ON db.* TO u",
+            "REVOKE SELECT ON db.* FROM u",
+            "BEGIN",
+            "begin work",
+            "START TRANSACTION",
+            "START TRANSACTION READ ONLY",
+            "LOCK TABLES t1 WRITE",
+            "LOCK TABLE t1 READ",
+            "SET autocommit = 1",
+            "SET autocommit=ON",
+            "SET SESSION autocommit = TRUE",
+            "SET @@autocommit = 1",
+            "set @@session.autocommit = on",
+            "/* lead */ create table t2 (a int)",
+            "# note\nDROP TABLE t1",
+            "/*!50000 CREATE TABLE t2 (a INT) */",
+        ] {
+            assert!(commits(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn dml_reads_temporary_tables_and_autocommit_off_do_not() {
+        for sql in [
+            "SELECT 1",
+            "INSERT INTO t1 VALUES (1)",
+            "UPDATE t1 SET a = 1 WHERE id = 2",
+            "DELETE FROM t1 WHERE id = 2",
+            "COMMIT",
+            "ROLLBACK",
+            "SAVEPOINT a",
+            "SET autocommit = 0",
+            "SET autocommit = OFF",
+            "SET @@session.autocommit = false",
+            "SET @x = 1",
+            "UNLOCK TABLES",
+            "CREATE TEMPORARY TABLE tmp (a INT)",
+            "DROP TEMPORARY TABLE tmp",
+            "DROP TEMPORARY TABLE IF EXISTS tmp",
+            "SHOW TABLES",
+            "DO 0",
+        ] {
+            assert!(!commits(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn text_the_parser_rejects_still_finds_ddl() {
+        let c = mysql_classification(
+            "CREATE TABLE t2 (a INT) SOME_ENGINE_OPTION_SQLPARSER_REJECTS = 1",
+        );
+        assert_eq!(c.writes, Writes::Unknown, "the parser must reject the text");
+        assert!(c.implicit_commit, "keyword reading");
+    }
+
+    #[test]
+    fn a_comment_running_to_the_end_after_a_keyword_is_not_a_commit() {
+        for sql in [
+            "SET # c",
+            "SET /* open",
+            "CREATE OR # c",
+            "CREATE OR REPLACE /* open",
+            "CREATE -- c",
+            "DROP # c",
+            "START /* open",
+            "LOCK -- c",
+            "SET SESSION # c",
+            "SET LOCAL /* open",
+            "SET @@",
+            "SET @@session.",
+            "SET autocommit",
+            "SET autocommit =",
+            "SET autocommit = # c",
+            "/* open",
+            "# only",
+        ] {
+            let ddl = ["CREATE", "DROP"].iter().any(|w| sql.starts_with(w));
+            assert_eq!(commits(sql), ddl, "{sql}");
+        }
     }
 }

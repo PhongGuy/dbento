@@ -60,7 +60,7 @@ use crate::run_target::run_range;
 use crate::sidebar::{Sidebar, color_name, tag_color};
 use crate::status_bar::run_elapsed;
 use crate::tab_model::{Discard, Fence, ParamAsk, ROW_LIMITS, TabModel, fence_text};
-use crate::txn::{TxnReport, indicator_text};
+use crate::txn::{TxnReport, indicator_text, mode_tip};
 use crate::workspace_reload::DiskBanner;
 use crate::{staged, theme, ui, update_banner};
 
@@ -423,6 +423,51 @@ fn unguarded_detail(
             "It has no WHERE clause, so it deletes every record."
         }
         _ => confirm_explanation(kind),
+    }
+}
+
+/// Asked before a statement that commits the open transaction: Cancel (Enter and Escape)
+/// or a destructive "Run anyway"; `production` adds the production sentence.
+pub fn commit_ask(
+    statements: u64,
+    kind: Option<Unguarded>,
+    production: bool,
+    engine: Engine,
+    connection: &str,
+    sql: &str,
+) -> Ask {
+    // An unguarded statement keeps its own title, and its explanation follows the commit one.
+    let mut detail = crate::txn::commits_text(statements);
+    let title = match kind {
+        Some(kind) => {
+            detail.push(' ');
+            detail.push_str(confirm_explanation(Some(kind)));
+            confirm_title(kind, connection)
+        }
+        None => format!("This commits the open transaction on '{connection}'"),
+    };
+    if production {
+        detail.push_str(ON_PRODUCTION);
+    }
+    Ask {
+        title: title.into(),
+        detail: Some(detail.into()),
+        sql: Some(sql.to_owned().into()),
+        language: prompt_language(engine),
+        choices: vec![
+            Choice {
+                id: "confirm-skip",
+                label: "Cancel".into(),
+                danger: false,
+            },
+            Choice {
+                id: "confirm-run",
+                label: "Run anyway".into(),
+                danger: true,
+            },
+        ],
+        default: 0,
+        cancel: 0,
     }
 }
 
@@ -1548,6 +1593,7 @@ impl QueryTab {
                 p.sql.clone(),
                 p.write.clone(),
                 p.production,
+                p.commits_open,
             )
         });
         let key = pending.as_ref().map(|(key, ..)| *key);
@@ -1555,7 +1601,7 @@ impl QueryTab {
             self.asking = None;
             window.close_dialog(cx);
         }
-        let Some((key, kinds, analyze, sql, write, production)) = pending else {
+        let Some((key, kinds, analyze, sql, write, production, commits_open)) = pending else {
             return;
         };
         if self.asking == Some(key) {
@@ -1563,12 +1609,14 @@ impl QueryTab {
         }
         self.asking = Some(key);
         let connection = self.session_conn.name();
-        let spec = if analyze {
-            analyze_ask(&kinds, production, connection, &sql)
-        } else {
-            let engine = self.session_conn.engine();
-            let kind = kinds.first().copied();
-            unguarded_ask(kind, write.as_ref(), production, engine, connection, &sql)
+        let engine = self.session_conn.engine();
+        let kind = kinds.first().copied();
+        let spec = match (analyze, commits_open) {
+            (true, _) => analyze_ask(&kinds, production, connection, &sql),
+            (false, Some(n)) => commit_ask(n, kind, production, engine, connection, &sql),
+            (false, None) => {
+                unguarded_ask(kind, write.as_ref(), production, engine, connection, &sql)
+            }
         };
         let reply = ask(spec, window, cx);
         cx.spawn_in(window, async move |this, cx| {
@@ -1837,18 +1885,21 @@ struct TxnBar {
     mode: TransactionMode,
     report: TxnReport,
     blocked: Option<SharedString>,
+    tip: Option<SharedString>,
     warning: Option<std::time::Duration>,
     can_commit: bool,
     can_roll_back: bool,
 }
 
 impl TxnBar {
-    fn of(m: &TabModel) -> Self {
+    fn of(m: &TabModel, engine: Engine) -> Self {
         let txn = m.txn();
+        let blocked = m.mode_blocked();
         Self {
             mode: txn.mode(),
             report: txn.report(),
-            blocked: m.mode_blocked().map(SharedString::from),
+            tip: mode_tip(engine, blocked.clone()).map(SharedString::from),
+            blocked: blocked.map(SharedString::from),
             warning: txn.warning(),
             can_commit: m.can_commit(),
             can_roll_back: m.can_roll_back(),
@@ -1870,7 +1921,8 @@ impl TxnBar {
 }
 
 impl QueryTab {
-    // The Auto / Manual switch; while it is off, its wrapper names why, as label and tooltip.
+    // The Auto / Manual switch; its wrapper names why it is off, else the engine's caveat, as
+    // label and tooltip.
     fn txn_switch(&self, bar: &TxnBar, closed: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let text = match bar.mode {
             TransactionMode::Manual => "Manual",
@@ -1886,7 +1938,7 @@ impl QueryTab {
         div()
             .id("txn-mode-tip")
             .test_support()
-            .when_some(bar.blocked.clone(), |d, why| {
+            .when_some(bar.tip.clone(), |d, why| {
                 d.aria_label(why.clone())
                     .tooltip(move |window, cx| theme::tooltip(why.clone(), window, cx))
             })
@@ -2206,7 +2258,7 @@ impl Render for QueryTab {
             read_only_badge_text(&self.session_conn, m.read_only_level()).into();
         let production = self.conn.is_production();
         let limit = row_limit_label(m.max_rows());
-        let txn = TxnBar::of(m);
+        let txn = TxnBar::of(m, self.session_conn.engine());
         let contents = {
             let mut h = DefaultHasher::new();
             let changed = match self.state {

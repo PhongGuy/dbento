@@ -1264,3 +1264,16 @@ pub async fn run_with(
     }
     out
 }
+
+/// The transaction state each statement of `sql` sees before it runs, as the runner's
+/// Manual-mode stop reads it; every statement must succeed.
+pub async fn pending_states(session: &mut Session, sql: &str) -> Vec<dbento_core::TxnState> {
+    let mut out = Vec::new();
+    let mut script = session.script(sql);
+    while let Some(next) = script.next().await {
+        let pending = next.unwrap();
+        out.push(pending.transaction_state());
+        collect(pending, Limits::default()).await.unwrap();
+    }
+    out
+}

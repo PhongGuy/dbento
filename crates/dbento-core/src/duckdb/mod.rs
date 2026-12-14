@@ -10,6 +10,9 @@ mod registry;
 mod render;
 mod worker;
 
+#[cfg(test)]
+mod tests;
+
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc as std_mpsc};
@@ -21,13 +24,14 @@ use tokio::sync::{mpsc, oneshot};
 pub(crate) use cancel::DuckCancel;
 use cancel::WorkerGuard;
 use registry::Mode;
-use worker::{Ctl, Event, Job, Request, Shared};
+use worker::{Ctl, Event, Job, Reply, Request, Shared};
 
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
     Limits, OnTruncate, Prepared, StreamItem,
 };
+use crate::txn::{TxnCell, TxnError, TxnState};
 use crate::value::ColumnInfo;
 
 /// Opens `path` read-write through the registry and lets go at once: whether a writable
@@ -53,6 +57,15 @@ pub(crate) struct DuckScript {
     timeout: Option<Duration>,
     /// The prepared statement's generation, which `execute` runs it under.
     generation: u64,
+    /// The session's transaction state, as the worker last published it.
+    txn: TxnCell,
+}
+
+impl DuckScript {
+    /// The session's transaction state after the last statement that ended.
+    pub(crate) fn transaction_state(&self) -> TxnState {
+        self.txn.get()
+    }
 }
 
 /// How long `settle` and `close` wait, past `DRAIN_CAP`, for a cancelled statement to stop.
@@ -100,23 +113,84 @@ impl DuckDriver {
             return Err(ExecuteError::SessionClosed.into());
         }
         let generation = self.cancel.next_generation();
-        let (cancel, timeout, read_only) = (
-            Arc::clone(&self.cancel),
-            self.timeout,
-            self.shared.read_only,
-        );
+        Ok(self.on_worker(generation, self.timeout, read).await?)
+    }
+
+    /// Sends `read` to the worker as a job of `generation`, bounded by `timeout`; the worker
+    /// publishes the transaction state before the answer comes back.
+    async fn on_worker<T: Send + 'static>(
+        &mut self,
+        generation: u64,
+        timeout: Option<Duration>,
+        read: impl FnOnce(&Connection) -> ::duckdb::Result<T> + Send + 'static,
+    ) -> Result<T, ExecuteError> {
+        let (cancel, read_only) = (Arc::clone(&self.cancel), self.shared.read_only);
         let (reply, answer) = oneshot::channel();
         let job: Job = Box::new(move |conn: Option<&Connection>| {
             let result = match conn {
                 Some(c) => worker::run_read(c, &cancel, generation, timeout, read_only, read),
                 None => Err(ExecuteError::SessionClosed),
             };
-            let _ = reply.send(result);
+            let answer: Reply = Box::new(move || drop(reply.send(result)));
+            answer
         });
         if self.requests.send(Request::Introspect(job)).is_err() {
-            return Err(ExecuteError::SessionClosed.into());
+            return Err(ExecuteError::SessionClosed);
         }
-        Ok(answer.await.unwrap_or(Err(ExecuteError::SessionClosed))?)
+        answer.await.unwrap_or(Err(ExecuteError::SessionClosed))
+    }
+
+    /// Runs `sql` on the worker behind every earlier script as a statement of a fresh
+    /// generation, with no timeout; the worker publishes before the answer comes back.
+    async fn command(&mut self, sql: &'static str) -> Result<(), ExecuteError> {
+        let generation = self.cancel.next_generation();
+        self.on_worker(generation, None, move |c| c.execute_batch(sql))
+            .await
+    }
+
+    /// The session's transaction state as the worker last published it; no I/O.
+    pub(crate) fn transaction_state(&self) -> TxnState {
+        self.shared.txn.get()
+    }
+
+    /// Opens a transaction with `BEGIN TRANSACTION`, once the worker has settled and none is
+    /// open.
+    pub(crate) async fn begin(&mut self) -> Result<(), TxnError> {
+        self.settle_worker().await?;
+        match self.transaction_state() {
+            TxnState::Idle => {}
+            TxnState::Open | TxnState::Failed => return Err(TxnError::AlreadyOpen),
+            TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
+        }
+        Ok(self.command("BEGIN TRANSACTION").await?)
+    }
+
+    /// Commits the open transaction. A failed one is refused unsent: DuckDB would turn the
+    /// COMMIT into a rollback. A COMMIT whose session ends before the answer is `CommitUnknown`.
+    pub(crate) async fn commit(&mut self) -> Result<(), TxnError> {
+        self.settle_worker().await?;
+        match self.transaction_state() {
+            TxnState::Open => {}
+            TxnState::Failed => return Err(TxnError::Failed),
+            TxnState::Idle => return Err(TxnError::NotOpen),
+            TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
+        }
+        match self.command("COMMIT").await {
+            Ok(()) => Ok(()),
+            Err(lost) if lost.closes_session() => Err(TxnError::CommitUnknown(lost)),
+            Err(other) => Err(TxnError::Session(other)),
+        }
+    }
+
+    /// Rolls the open transaction back, failed or not.
+    pub(crate) async fn rollback(&mut self) -> Result<(), TxnError> {
+        self.settle_worker().await?;
+        match self.transaction_state() {
+            TxnState::Open | TxnState::Failed => {}
+            TxnState::Idle => return Err(TxnError::NotOpen),
+            TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
+        }
+        Ok(self.command("ROLLBACK").await?)
     }
 
     /// `current_database()` once a USE moved the session off the one it opened on.
@@ -154,6 +228,8 @@ impl Driver for DuckDriver {
             read_only,
             timeout,
             trusted_sql,
+            ai_session,
+            bounds,
             ..
         } = params;
         let path = conn
@@ -169,7 +245,9 @@ impl Driver for DuckDriver {
         } else {
             Mode::ReadWrite
         };
-        let shared = Arc::new(Shared::new(read_only, mode == Mode::ReadWrite));
+        // Read-only and AI sessions get no manual transactions, so they are never probed.
+        let probing = mode == Mode::ReadWrite && !read_only && !ai_session && !bounds.no_txn_probe;
+        let shared = Arc::new(Shared::new(read_only, mode == Mode::ReadWrite, probing));
         let owned = Arc::clone(&shared);
         let (requests, rx) = std_mpsc::channel();
         let (opened_tx, opened_rx) = oneshot::channel();
@@ -219,6 +297,7 @@ impl Driver for DuckDriver {
             cancel: Arc::clone(&self.cancel),
             timeout: self.timeout,
             generation: 0,
+            txn: self.shared.txn.clone(),
         }
     }
 
