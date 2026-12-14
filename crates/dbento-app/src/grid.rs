@@ -117,6 +117,9 @@ pub struct ResultsDelegate {
     pub editing: Option<(usize, usize, Entity<InputState>)>,
     /// Where the last right-click landed, shared with the pane, whose context menu reads it.
     pub menu_target: Rc<Cell<GridTarget>>,
+    /// The cell inside the range that the open grid menu acts on, which holds the kit's cursor
+    /// until the menu closes, in table indexes.
+    pub menu_cell: Option<(usize, usize)>,
 }
 
 /// The advance of one monospace character at the grid's font size.
@@ -329,7 +332,8 @@ pub fn selection_marks(sel: TableSelection, row_ix: usize, col_ix: usize) -> (bo
 }
 
 /// A range selection in visible table indexes (gutter at column 0): the rectangle between
-/// `anchor` and `focus`, plus rows added whole. The kit's selected cell always sits on `focus`.
+/// `anchor` and `focus`, plus rows added whole. The kit's selected cell sits on `focus`, except
+/// on the cell a menu opened inside the range was pinned to (`ResultsDelegate::menu_cell`).
 /// A rectangle with an end on the gutter covers whole rows, and so does a lone cell once whole
 /// rows join it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

@@ -8,8 +8,12 @@ use dbento_app::keymap::{COPY_CELLS_KEYS, DELETE_ROW_KEYS, EDIT_CELL_KEYS, chip_
 use dbento_app::results_pane::ResultView;
 use dbento_app::staged::GridRow::{Inserted, Loaded};
 use dbento_core::{Engine, RelationRef};
+use gpui_kit::component::table::TableState;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, TestAppContext};
+use gpui_kit::{
+    AppContext as _, InputEvent as _, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
+    SharedString, TestAppContext,
+};
 
 const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT NOT NULL, note TEXT); \
                  INSERT INTO t VALUES (1, 'b', 'x'), (2, 'a', NULL);";
@@ -464,4 +468,126 @@ fn the_grid_menu_is_gone_after_a_visit_to_the_record_view(cx: &mut TestAppContex
         cx.run_until_parked();
     }
     assert!(!support::present(cx, o.win, "grid-menu-copy-csv"));
+}
+
+/// Eight rows of two numbers, enough for a range with room around it.
+const EIGHT: &str = "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 8) \
+                     SELECT n, n * 2 AS m FROM c";
+
+/// The grid's table, as the active tab's results pane holds it.
+fn grid_table(
+    cx: &mut TestAppContext,
+    o: &support::Opened,
+) -> gpui_kit::Entity<TableState<dbento_app::grid::ResultsDelegate>> {
+    o.shell
+        .read_with(cx, |s, cx| s.tab().unwrap().read(cx).results_pane().clone())
+        .read_with(cx, |p, _| p.table().clone())
+}
+
+/// Presses and releases the left button over cell `id` with `modifiers` held.
+fn click_with(cx: &mut TestAppContext, o: &support::Opened, id: &str, modifiers: Modifiers) {
+    cx.update_window(o.win, |_, w, cx| {
+        w.render_frame(cx);
+        let at = w.find(SharedString::from(id.to_owned())).bounds().center();
+        let down = MouseDownEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        };
+        w.dispatch_event(down.to_platform_input(), cx);
+        let up = MouseUpEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers,
+            click_count: 1,
+        };
+        w.dispatch_event(up.to_platform_input(), cx);
+        w.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// The kit's cursor, its right-clicked cell and the grid's range corners.
+type Marks = (
+    Option<(usize, usize)>,
+    Option<(usize, usize)>,
+    Option<((usize, usize), (usize, usize))>,
+);
+
+fn marks(cx: &mut TestAppContext, o: &support::Opened) -> Marks {
+    grid_table(cx, o).read_with(cx, |t, _| {
+        let range = t.delegate().range.as_ref().map(|r| (r.anchor(), r.focus()));
+        (t.selected_cell(), t.right_clicked_cell(), range)
+    })
+}
+
+/// A run of `EIGHT` with rows 1 to 5 of both columns selected as a range, its cursor on row 5
+/// of `m`.
+fn ranged(cx: &mut TestAppContext) -> support::Opened {
+    let o = support::opened(cx, T, "", 0);
+    o.run(cx, EIGHT);
+    o.idle(cx);
+    click_with(cx, &o, "cell-0-0", Modifiers::default());
+    click_with(cx, &o, "cell-4-1", Modifiers::shift());
+    assert_eq!(marks(cx, &o), (Some((4, 2)), None, Some(((0, 1), (4, 2)))));
+    o
+}
+
+fn right_click(cx: &mut TestAppContext, o: &support::Opened, id: &'static str) {
+    cx.update_window(o.win, |_, w, cx| w.right_click(id, cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(
+        support::present(cx, o.win, "grid-menu-copy-csv"),
+        "{id} has a menu"
+    );
+}
+
+#[gpui_kit::test]
+fn a_right_click_away_from_the_cursor_outlines_only_the_clicked_cell(cx: &mut TestAppContext) {
+    let o = support::opened(cx, T, "", 0);
+    o.run(cx, "SELECT id, name FROM t ORDER BY id");
+    o.idle(cx);
+    click_with(cx, &o, "cell-0-0", Modifiers::default());
+    right_click(cx, &o, "cell-1-1");
+    assert_eq!(marks(cx, &o), (Some((1, 2)), None, None));
+}
+
+#[gpui_kit::test]
+fn a_right_click_inside_a_range_outlines_only_the_clicked_cell(cx: &mut TestAppContext) {
+    let o = ranged(cx);
+    right_click(cx, &o, "cell-2-0");
+    assert_eq!(
+        marks(cx, &o),
+        (Some((2, 1)), None, Some(((0, 1), (4, 2)))),
+        "the cursor sits on the clicked cell and the range stays"
+    );
+    let pane = o
+        .shell
+        .read_with(cx, |s, cx| s.tab().unwrap().read(cx).results_pane().clone());
+    assert_eq!(
+        pane.read_with(cx, |p, cx| p.selected_rows(cx)),
+        5,
+        "row items act on the range"
+    );
+    cx.update_window(o.win, |_, w, cx| w.press("escape", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        marks(cx, &o),
+        (Some((4, 2)), None, Some(((0, 1), (4, 2)))),
+        "closing the menu puts the cursor back on the range's corner"
+    );
+}
+
+#[gpui_kit::test]
+fn a_click_outside_a_range_menu_moves_the_cursor_there(cx: &mut TestAppContext) {
+    let o = ranged(cx);
+    // The menu opens rightwards from the click, leaving the first column clear.
+    right_click(cx, &o, "cell-2-1");
+    click_with(cx, &o, "cell-6-0", Modifiers::default());
+    assert_eq!(marks(cx, &o), (Some((6, 1)), None, None));
 }
