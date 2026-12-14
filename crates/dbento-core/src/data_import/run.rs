@@ -14,7 +14,7 @@ use super::json::{JsonRecords, KeyIndex, discover_columns, numeric_bool};
 use super::mapping::binary;
 use super::{Cell, ColumnMapping, FileFormat, MapError, NullMarker, ReadError, decode};
 use crate::introspect::IntrospectError;
-use crate::rowedit::{Applied, NotEditable, Param, begin_statement, pin_session};
+use crate::rowedit::{Applied, EditValue, NotEditable, Param, begin_statement, pin_session};
 use crate::session::{CancelHandle, ConnectError, ExecuteError, Session, SessionOptions, connect};
 use crate::workspace::{ConnectionConfig, Engine, Workspace};
 use crate::{EditTarget, RelationRef, Secret};
@@ -695,9 +695,8 @@ async fn replay(
 }
 
 /// The column of a row Postgres refused with a data exception (SQLSTATE class 22) whose
-/// message names none: each non-NULL cell is cast alone, as its INSERT placeholder casts it,
-/// under a savepoint, and the first cast that fails names the column. The cast type has no
-/// size modifier, so a length or precision overflow (22001, 22003) may report no column.
+/// message names none: each non-NULL cell is cast alone to the column's declared type, size
+/// modifier included, under a savepoint, and the first cell the column would refuse names it.
 async fn locate(
     session: &mut Session,
     target: &EditTarget,
@@ -718,11 +717,15 @@ async fn locate(
             .ok()?;
         // The outer cast keeps the answer a text column whatever the type, as Postgres
         // `query_bound` reads every column as text.
-        let probe = format!("SELECT ($1::text::{})::text", column.cast_type());
-        let refused = session
+        let probe = format!("SELECT ($1::text::{})::text", column.meta().type_name());
+        let refused = match session
             .query_bound(&probe, &[Param::Text(text.clone())])
             .await
-            .is_err();
+        {
+            Err(ExecuteError::Database { code, .. }) => code.starts_with("22"),
+            Err(_) => true,
+            Ok(rows) => cut_short(column.cast_type(), text, &rows),
+        };
         let undo = if refused {
             "ROLLBACK TO SAVEPOINT dbento_probe"
         } else {
@@ -734,6 +737,24 @@ async fn locate(
         }
     }
     None
+}
+
+/// Whether an explicit cast to a sized string or bit type cut or padded `text` where storing
+/// it would have failed: a store into a string type drops only trailing spaces, and one into a
+/// bit type keeps the length exactly, so the two differ when their right-trimmed texts do.
+fn cut_short(cast_type: &str, text: &str, rows: &[Vec<EditValue>]) -> bool {
+    // Bit input may also be hex or prefixed, which casts to different digits without a cut.
+    let binary = !text.is_empty() && text.bytes().all(|b| b == b'0' || b == b'1');
+    let sized = match cast_type.replace('"', "").as_str() {
+        "pg_catalog.varchar" | "pg_catalog.bpchar" => true,
+        "pg_catalog.bit" | "pg_catalog.varbit" => binary,
+        _ => false,
+    };
+    let cast = match rows.first().and_then(|row| row.first()) {
+        Some(EditValue::Text(cast)) => cast.as_str(),
+        _ => return false,
+    };
+    sized && cast.trim_end_matches(' ') != text.trim_end_matches(' ')
 }
 
 /// Runs one INSERT. A value refusal, a MySQL Warning or Error row, or a row count other than
