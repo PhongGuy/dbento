@@ -2,11 +2,11 @@
 use crate::support::{Fx, fixture};
 use dbento_app::import_data::{
     Delimiter, FormatChoice, ImportForm, NullChoice, PREVIEW_ROWS, PreviewCell, Quote, commit_ask,
-    done_notice, preview_cells, production_ask, progress_text,
+    done_notice, error_text, preview_cells, production_ask, progress_text,
 };
 use dbento_core::data_import::{
-    CsvOptions, ExtraKey, FileFormat, JsonLayout, MissingKey, NullMarker, TextEncoding, describe,
-    guess_format, preview_file,
+    CsvOptions, ExtraKey, FileFormat, ImportError, JsonLayout, MissingKey, NullMarker, ReadError,
+    TextEncoding, describe, guess_format, preview_file,
 };
 use dbento_core::{EditValue, RelationRef, SessionOptions};
 
@@ -112,6 +112,27 @@ async fn the_request_carries_the_edited_mapping_or_says_why_not() {
     assert_eq!(
         form.request().unwrap_err(),
         "record has 1 fields, expected 2"
+    );
+}
+
+#[test]
+fn key_errors_name_the_checkbox_that_relaxes_them() {
+    let read = |error| ImportError::Read {
+        record: 2,
+        line: 3,
+        error,
+    };
+    assert_eq!(
+        error_text(&read(ReadError::MissingKey { key: "k".into() })),
+        "record 2 (line 3): the record has no key \"k\"; tick \"Missing keys are NULL\" to read it as NULL"
+    );
+    assert_eq!(
+        error_text(&read(ReadError::UnexpectedKey { key: "z".into() })),
+        "record 2 (line 3): the key \"z\" is not among the columns found in the file's first records; tick \"Ignore keys not in the preview\" to skip it"
+    );
+    assert_eq!(
+        error_text(&ImportError::NoRows),
+        "the file has no data rows"
     );
 }
 

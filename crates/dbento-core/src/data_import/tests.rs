@@ -1161,7 +1161,7 @@ mod json_keys {
     use crate::data_import::json::{KeyIndex, numeric_bool};
     use crate::data_import::{
         Cell, CsvOptions, ExtraKey, FileFormat, JsonLayout, JsonOptions, MissingKey, ReadError,
-        guess_format, preview_file,
+        guess_format, json_layout, preview_file,
     };
     use crate::{EditValue, Engine};
 
@@ -1311,6 +1311,18 @@ mod json_keys {
         );
     }
 
+    #[test]
+    fn json_layout_reads_the_first_character_whatever_the_name() {
+        for (name, bytes, want) in [
+            ("data.txt", &b" [{}]"[..], JsonLayout::Array),
+            ("data.txt", &b"{}\n"[..], JsonLayout::Lines),
+            ("in.json", &b"{}\n"[..], JsonLayout::Lines),
+        ] {
+            let (_d, path) = file_named(name, bytes);
+            assert_eq!(json_layout(&path), want, "{name} {bytes:?}");
+        }
+    }
+
     fn cols(n: &[&str]) -> Vec<String> {
         n.iter().map(|c| (*c).to_owned()).collect()
     }
@@ -1349,11 +1361,11 @@ mod json_keys {
         );
         assert_eq!(
             ReadError::UnexpectedKey { key: "x".into() }.to_string(),
-            "the key \"x\" is not among the previewed columns; tick \"Ignore keys not in the preview\" to skip it"
+            "the key \"x\" is not among the columns found in the file's first records"
         );
         assert_eq!(
             ReadError::MissingKey { key: "n".into() }.to_string(),
-            "the record has no key \"n\"; tick \"Missing keys are NULL\" to read it as NULL"
+            "the record has no key \"n\""
         );
     }
 
