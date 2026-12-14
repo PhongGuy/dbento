@@ -532,7 +532,8 @@ fn ranged(cx: &mut TestAppContext) -> support::Opened {
     o.idle(cx);
     click_with(cx, &o, "cell-0-0", Modifiers::default());
     click_with(cx, &o, "cell-4-1", Modifiers::shift());
-    assert_eq!(marks(cx, &o), (Some((4, 2)), None, Some(((0, 1), (4, 2)))));
+    let want = (Some((4, 2)), None, Some(((0, 1), (4, 2))));
+    assert_eq!(marks(cx, &o), want, "the shift-click grew a range");
     o
 }
 
@@ -553,7 +554,12 @@ fn a_right_click_away_from_the_cursor_outlines_only_the_clicked_cell(cx: &mut Te
     o.idle(cx);
     click_with(cx, &o, "cell-0-0", Modifiers::default());
     right_click(cx, &o, "cell-1-1");
-    assert_eq!(marks(cx, &o), (Some((1, 2)), None, None));
+    let want = (Some((1, 2)), None, None);
+    assert_eq!(
+        marks(cx, &o),
+        want,
+        "the cursor alone outlines the clicked cell"
+    );
 }
 
 #[gpui_kit::test]
@@ -589,7 +595,8 @@ fn a_click_outside_a_range_menu_moves_the_cursor_there(cx: &mut TestAppContext) 
     // The menu opens rightwards from the click, leaving the first column clear.
     right_click(cx, &o, "cell-2-1");
     click_with(cx, &o, "cell-6-0", Modifiers::default());
-    assert_eq!(marks(cx, &o), (Some((6, 1)), None, None));
+    let want = (Some((6, 1)), None, None);
+    assert_eq!(marks(cx, &o), want, "the click drops the range and stays");
 }
 
 #[gpui_kit::test]
@@ -602,8 +609,10 @@ fn copy_from_a_menu_inside_a_range_copies_the_range_and_returns_the_cursor(
         .unwrap();
     cx.run_until_parked();
     let clip = cx.read_from_clipboard().and_then(|c| c.text());
-    assert_eq!(clip.as_deref(), Some("1\t2\n2\t4\n3\t6\n4\t8\n5\t10"));
-    assert_eq!(marks(cx, &o), (Some((4, 2)), None, Some(((0, 1), (4, 2)))));
+    let rows = "1\t2\n2\t4\n3\t6\n4\t8\n5\t10";
+    assert_eq!(clip.as_deref(), Some(rows), "the whole range is copied");
+    let want = (Some((4, 2)), None, Some(((0, 1), (4, 2))));
+    assert_eq!(marks(cx, &o), want, "the cursor is back on the corner");
 }
 
 #[gpui_kit::test]
