@@ -169,6 +169,12 @@ pub enum ReadError {
         /// The chosen encoding.
         chosen: &'static str,
     },
+    /// A binary column's value is not `\x` followed by pairs of hex digits.
+    #[error("column \"{column}\" is binary and takes \\x followed by hex digits")]
+    InvalidHex {
+        /// The table column.
+        column: String,
+    },
     /// A record's width differs from the first record's.
     #[error("record has {found} fields, expected {expected}")]
     FieldCount {

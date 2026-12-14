@@ -334,7 +334,7 @@ mod mapping {
             &preview(&["column1", "column2", "column3", "column4"]),
             &lite(),
         );
-        assert_eq!(pairs(&m), [(0, "id"), (1, "Name"), (2, "raw")]);
+        assert_eq!(pairs(&m), [(0, "id"), (1, "Name"), (2, "pic"), (3, "raw")]);
         assert_eq!(m.check(&lite(), 4), Ok(()));
     }
 
@@ -359,10 +359,7 @@ mod mapping {
             map(&[(0, "g")]).check(&t, 2),
             Err(MapError::NotWritable { column: s("g") })
         );
-        assert_eq!(
-            map(&[(0, "pic")]).check(&t, 2),
-            Err(MapError::Unsupported { column: s("pic") })
-        );
+        assert_eq!(map(&[(0, "pic")]).check(&t, 2), Ok(()), "a blob takes hex");
         assert_eq!(map(&[(0, "raw"), (0, "id")]).check(&t, 1), Ok(()));
         let pg = target(Engine::Postgres, vec![col_of("b", "pg_catalog.bytea")]);
         assert_eq!(map(&[(0, "b")]).check(&pg, 1), Ok(()));
@@ -372,7 +369,8 @@ mod mapping {
         );
         assert_eq!(
             map(&[(0, "b")]).check(&my, 1),
-            Err(MapError::Unsupported { column: s("b") })
+            Ok(()),
+            "varbinary takes hex"
         );
         assert_eq!(map(&[(0, "v")]).check(&my, 1), Ok(()));
         assert_eq!(
@@ -455,6 +453,31 @@ mod insert {
                 vec![text("1")]
             )
         );
+    }
+
+    #[test]
+    fn binary_columns_decode_their_hex_in_sql() {
+        let lite = target(
+            Engine::Sqlite,
+            vec![col("id", "INTEGER", true), col("pic", "BLOB", true)],
+        );
+        let ins = insert_rows(&lite, &names(&["id", "pic"]), &[vec![t("1"), t("00ff")]]);
+        assert_eq!(ins.sql, "INSERT INTO s.t (id, pic) VALUES (?1, unhex(?2))");
+        assert_eq!(ins.params, [text("1"), text("00ff")]);
+        let my = target(
+            Engine::Mysql,
+            vec![col("b", "varbinary(4)", true), col("v", "varchar(4)", true)],
+        );
+        let ins = insert_rows(
+            &my,
+            &names(&["b", "v"]),
+            &[vec![t("0a"), t("x")], vec![None, None]],
+        );
+        assert_eq!(
+            ins.sql,
+            "INSERT INTO `s`.`t` (`b`, `v`) VALUES (UNHEX(?), ?), (NULL, NULL)"
+        );
+        assert_eq!(ins.params, [text("0a"), text("x")]);
     }
 
     #[test]
@@ -1373,17 +1396,85 @@ mod json_keys {
 }
 
 mod json_run {
-    use crate::data_import::Cell;
-    use crate::data_import::run::mapped;
+    use crate::data_import::run::{Fill, mapped};
+    use crate::data_import::{Cell, ReadError};
+
+    fn s(t: &str) -> Option<String> {
+        Some(t.to_owned())
+    }
+    fn names(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("c{i}")).collect()
+    }
 
     #[test]
     fn a_bool_follows_each_target_column() {
         let cells = vec![Cell::Text("1".into()), Cell::Bool(true), Cell::Null];
-        let s = |t: &str| Some(t.to_owned());
+        let fills = [Fill::NumericBool, Fill::Text, Fill::Text, Fill::Text];
         assert_eq!(
-            mapped(cells, &[1, 0, 1, 2], &[true, false, false, false]),
-            [s("1"), s("1"), s("true"), None]
+            mapped(cells, &[1, 0, 1, 2], &fills, &names(4)),
+            Ok(vec![s("1"), s("1"), s("true"), None])
         );
-        assert_eq!(mapped(vec![Cell::Bool(false)], &[0], &[true]), [s("0")]);
+        assert_eq!(
+            mapped(
+                vec![Cell::Bool(false)],
+                &[0],
+                &[Fill::NumericBool],
+                &names(1)
+            ),
+            Ok(vec![s("0")])
+        );
+    }
+
+    #[test]
+    fn a_binary_column_takes_the_hex_digits_after_the_prefix() {
+        for (text, digits) in [
+            ("\\x00ff", "00ff"),
+            ("\\xDEADbeef", "DEADbeef"),
+            ("\\x", ""),
+        ] {
+            assert_eq!(
+                mapped(
+                    vec![Cell::Text(text.into())],
+                    &[0],
+                    &[Fill::Binary],
+                    &names(1)
+                ),
+                Ok(vec![s(digits)]),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            mapped(vec![Cell::Null], &[0], &[Fill::Binary], &names(1)),
+            Ok(vec![None]),
+            "NULL stays NULL"
+        );
+    }
+
+    #[test]
+    fn a_binary_column_refuses_anything_but_prefixed_hex() {
+        let bad = |cell: Cell| {
+            mapped(
+                vec![Cell::Text("1".into()), cell],
+                &[0, 1],
+                &[Fill::Text, Fill::Binary],
+                &["id".to_owned(), "pic".to_owned()],
+            )
+        };
+        let want = Err(ReadError::InvalidHex {
+            column: "pic".into(),
+        });
+        for text in [
+            "00ff", "\\X00", "\\x0", "\\xzz", "\\x 00", "\\x00 ", "x00", "",
+        ] {
+            assert_eq!(bad(Cell::Text(text.into())), want, "{text:?}");
+        }
+        assert_eq!(bad(Cell::Bool(true)), want, "a JSON bool");
+        assert_eq!(
+            ReadError::InvalidHex {
+                column: "pic".into()
+            }
+            .to_string(),
+            "column \"pic\" is binary and takes \\x followed by hex digits"
+        );
     }
 }

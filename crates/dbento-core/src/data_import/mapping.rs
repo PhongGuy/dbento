@@ -43,12 +43,6 @@ pub enum MapError {
         /// The table column.
         column: String,
     },
-    /// The column is binary, which a text file cannot fill yet.
-    #[error("column \"{column}\" is binary, which import cannot fill yet")]
-    Unsupported {
-        /// The table column.
-        column: String,
-    },
 }
 
 impl ColumnMapping {
@@ -74,10 +68,7 @@ impl ColumnMapping {
     /// File column i to the i-th table column an import can fill, so a headerless file
     /// starts out valid.
     pub fn by_position(preview: &Preview, target: &EditTarget) -> Self {
-        let fillable = target
-            .columns()
-            .iter()
-            .filter(|c| c.insertable() && !binary(target.engine(), c));
+        let fillable = target.columns().iter().filter(|c| c.insertable());
         let pairs = (0..preview.columns.len())
             .zip(fillable)
             .map(|(i, c)| (i, c.name().to_owned()))
@@ -96,7 +87,7 @@ impl ColumnMapping {
     }
 
     /// Whether the mapping can run against `target` for a file `file_columns` wide. Each pair
-    /// is checked in order: file column, table column, duplicate, writable, supported.
+    /// is checked in order: file column, table column, duplicate, writable.
     pub fn check(&self, target: &EditTarget, file_columns: usize) -> Result<(), MapError> {
         if self.pairs.is_empty() {
             return Err(MapError::Empty);
@@ -115,17 +106,14 @@ impl ColumnMapping {
             if !c.insertable() {
                 return Err(MapError::NotWritable { column: column() });
             }
-            if binary(target.engine(), c) {
-                return Err(MapError::Unsupported { column: column() });
-            }
         }
         Ok(())
     }
 }
 
-/// Whether a column holds bytes a text field cannot fill: MySQL's byte types, or a SQLite
-/// declared type naming BLOB. Postgres parses `bytea` from its text form.
-fn binary(engine: Engine, column: &EditColumn) -> bool {
+/// Whether a column takes bytes that the import decodes from `\x` hex in SQL: MySQL's byte
+/// types, or a SQLite declared type naming BLOB. Postgres parses `bytea` from its text form.
+pub(crate) fn binary(engine: Engine, column: &EditColumn) -> bool {
     match engine {
         Engine::Mysql => mysql_bytes(column.meta()),
         Engine::Sqlite | Engine::Libsql => column.cast_type().to_ascii_uppercase().contains("BLOB"),

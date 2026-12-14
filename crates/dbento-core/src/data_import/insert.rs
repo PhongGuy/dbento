@@ -1,5 +1,6 @@
 //! Multi-row INSERT statements, their batch size, and reading which record a refusal blames.
 
+use super::mapping::binary;
 use crate::introspect::quote_ident;
 use crate::rowedit::Param;
 use crate::{EditTarget, Engine};
@@ -18,7 +19,8 @@ pub(crate) struct Insert {
 
 /// One INSERT of `rows` into `columns` of the target. A NULL is written inline so it needs no
 /// parameter; on Postgres every value goes through text to the column's cast type, so an
-/// all-NULL column still types.
+/// all-NULL column still types. A MySQL or SQLite binary column's value is bare hex digits,
+/// already checked by the reader, which the database decodes.
 pub(crate) fn insert_rows(
     target: &EditTarget,
     columns: &[String],
@@ -31,13 +33,17 @@ pub(crate) fn insert_rows(
         .iter()
         .map(|c| target.column(c).map_or("text", |c| c.cast_type()))
         .collect();
+    let bytes: Vec<bool> = columns
+        .iter()
+        .map(|c| target.column(c).is_some_and(|c| binary(engine, c)))
+        .collect();
     let mut params = Vec::new();
     let mut tuples = Vec::with_capacity(rows.len());
     for row in rows {
         let values: Vec<String> = row
             .iter()
-            .zip(&casts)
-            .map(|(value, cast)| match value {
+            .zip(casts.iter().zip(&bytes))
+            .map(|(value, (cast, &bytes))| match value {
                 None if engine == Engine::Postgres => format!("NULL::{cast}"),
                 None => "NULL".to_owned(),
                 Some(text) => {
@@ -45,7 +51,9 @@ pub(crate) fn insert_rows(
                     let n = params.len();
                     match engine {
                         Engine::Postgres => format!("${n}::text::{cast}"),
+                        Engine::Sqlite | Engine::Libsql if bytes => format!("unhex(?{n})"),
                         Engine::Sqlite | Engine::Libsql => format!("?{n}"),
+                        Engine::Mysql if bytes => "UNHEX(?)".to_owned(),
                         Engine::Mysql
                         | Engine::Mssql
                         | Engine::Duckdb

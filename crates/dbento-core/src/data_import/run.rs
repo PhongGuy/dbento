@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 use super::csv::{CsvRecords, field_value};
 use super::insert::{BATCH_BYTES, Insert, column_named, insert_rows, row_error, rows_per_batch};
 use super::json::{JsonRecords, KeyIndex, numeric_bool};
+use super::mapping::binary;
 use super::{Cell, ColumnMapping, FileFormat, MapError, NullMarker, ReadError, decode};
 use crate::introspect::IntrospectError;
 use crate::rowedit::{Applied, NotEditable, Param, begin_statement, pin_session};
@@ -314,9 +315,13 @@ async fn run(
     let indexes: Vec<usize> = pairs.iter().map(|(i, _)| *i).collect();
     let columns: Vec<String> = pairs.iter().map(|(_, c)| c.clone()).collect();
     // An unknown column counts as text here; `check` refuses it once the width is known.
-    let numeric: Vec<bool> = columns
+    let fills: Vec<Fill> = columns
         .iter()
-        .map(|name| target.column(name).is_some_and(|c| numeric_bool(engine, c)))
+        .map(|name| match target.column(name) {
+            Some(c) if binary(engine, c) => Fill::Binary,
+            Some(c) if numeric_bool(engine, c) => Fill::NumericBool,
+            _ => Fill::Text,
+        })
         .collect();
     let per_batch = rows_per_batch(engine, columns.len());
     let rows = match req.format {
@@ -342,7 +347,10 @@ async fn run(
 
     // Two batches in flight bound the memory the reader can run ahead by.
     let (tx, mut rx) = mpsc::channel::<Msg>(2);
-    tokio::task::spawn_blocking(move || read_batches(rows, &indexes, &numeric, per_batch, &tx));
+    let names = columns.clone();
+    tokio::task::spawn_blocking(move || {
+        read_batches(rows, &indexes, &fills, &names, per_batch, &tx);
+    });
 
     match next_message(&mut rx).await? {
         Msg::Width(width) => req.mapping.check(&target, width)?,
@@ -434,7 +442,8 @@ impl Rows {
 fn read_batches(
     mut records: Rows,
     indexes: &[usize],
-    numeric: &[bool],
+    fills: &[Fill],
+    columns: &[String],
     per_batch: usize,
     tx: &mpsc::Sender<Msg>,
 ) {
@@ -485,7 +494,13 @@ fn read_batches(
             },
         };
         record += 1;
-        let row = mapped(cells, indexes, numeric);
+        let row = match mapped(cells, indexes, fills, columns) {
+            Ok(row) => row,
+            Err(e) => {
+                let _ = tx.blocking_send(failed(record, records.line(), e));
+                return;
+            }
+        };
         bytes += row.iter().flatten().map(String::len).sum::<usize>();
         rows.push(row);
         if rows.len() >= per_batch || bytes >= BATCH_BYTES {
@@ -506,9 +521,25 @@ fn read_batches(
     let _ = tx.blocking_send(Msg::Done);
 }
 
-/// The record cut to the mapped file columns in mapping order. A bool reads `1`/`0` where
-/// `numeric[k]` says the k-th target column wants it, else `true`/`false`.
-pub(super) fn mapped(cells: Vec<Cell>, indexes: &[usize], numeric: &[bool]) -> Vec<Option<String>> {
+/// How a target column takes a file cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Fill {
+    /// As text; a bool reads `true`/`false`.
+    Text,
+    /// As text; a bool reads `1`/`0`.
+    NumericBool,
+    /// As `\x` hex, passed on as its digits; anything else is refused.
+    Binary,
+}
+
+/// The record cut to the mapped file columns in mapping order, each cell taken as `fills[k]`
+/// says. Fails on the first binary value that is not `\x` hex, naming `columns[k]`.
+pub(super) fn mapped(
+    cells: Vec<Cell>,
+    indexes: &[usize],
+    fills: &[Fill],
+    columns: &[String],
+) -> Result<Vec<Option<String>>, ReadError> {
     // A file column's last use takes its cell; earlier uses clone it, so each target column
     // still sees the raw cell and spells a bool its own way.
     let mut taken = vec![false; cells.len()];
@@ -523,21 +554,35 @@ pub(super) fn mapped(cells: Vec<Cell>, indexes: &[usize], numeric: &[bool]) -> V
     indexes
         .iter()
         .zip(&is_last)
-        .zip(numeric)
-        .map(|((&i, &last), &numeric)| {
+        .zip(fills.iter().zip(columns))
+        .map(|((&i, &last), (&fill, column))| {
             let cell = if last {
                 cells.get_mut(i).and_then(Option::take)
             } else {
                 cells.get(i).cloned().flatten()
             };
-            match cell? {
-                Cell::Null => None,
-                Cell::Text(text) => Some(text),
-                Cell::Bool(b) if numeric => Some(if b { "1" } else { "0" }.to_owned()),
-                Cell::Bool(b) => Some(b.to_string()),
-            }
+            let Some(cell) = cell else { return Ok(None) };
+            let invalid = || ReadError::InvalidHex {
+                column: column.clone(),
+            };
+            Ok(Some(match (cell, fill) {
+                (Cell::Null, _) => return Ok(None),
+                (Cell::Text(text), Fill::Binary) => hex_digits(text).ok_or_else(invalid)?,
+                (Cell::Bool(_), Fill::Binary) => return Err(invalid()),
+                (Cell::Text(text), Fill::Text | Fill::NumericBool) => text,
+                (Cell::Bool(b), Fill::NumericBool) => if b { "1" } else { "0" }.to_owned(),
+                (Cell::Bool(b), Fill::Text) => b.to_string(),
+            }))
         })
         .collect()
+}
+
+/// The digits of `\x` hex text, or `None` when anything but an even run of hex digits follows
+/// the prefix. The database's own decoder turns bad hex into NULL, so this is the only guard.
+fn hex_digits(mut text: String) -> Option<String> {
+    let digits = text.strip_prefix("\\x")?;
+    let even = digits.len() % 2 == 0;
+    (even && digits.bytes().all(|b| b.is_ascii_hexdigit())).then(|| text.split_off(2))
 }
 
 /// A refusal of a batch's values, as opposed to a failure of the session. `code` is the
