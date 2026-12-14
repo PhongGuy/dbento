@@ -17,6 +17,7 @@ mod cli_formats;
 mod cli_import;
 mod cli_import_beekeeper;
 mod cli_import_beekeeper_e2e;
+mod cli_import_data;
 mod cli_import_dbeaver;
 mod cli_import_dbeaver_e2e;
 mod cli_import_e2e;

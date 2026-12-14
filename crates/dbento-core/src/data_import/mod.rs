@@ -214,15 +214,13 @@ pub enum ReadError {
         limit: usize,
     },
     /// A record lacks the key of a mapped column.
-    #[error("the record has no key \"{key}\"; tick \"Missing keys are NULL\" to read it as NULL")]
+    #[error("the record has no key \"{key}\"")]
     MissingKey {
         /// The missing key.
         key: String,
     },
     /// A record has a key that is not among the previewed columns.
-    #[error(
-        "the key \"{key}\" is not among the previewed columns; tick \"Ignore keys not in the preview\" to skip it"
-    )]
+    #[error("the key \"{key}\" is not among the columns found in the file's first records")]
     UnexpectedKey {
         /// The unexpected key.
         key: String,
@@ -241,14 +239,23 @@ pub fn guess_format(path: &Path) -> FileFormat {
         .map(str::to_ascii_lowercase);
     let layout = match extension.as_deref() {
         Some("jsonl" | "ndjson") => JsonLayout::Lines,
-        Some("json") if starts_with_bracket(path) => JsonLayout::Array,
-        Some("json") => JsonLayout::Lines,
+        Some("json") => json_layout(path),
         _ => return FileFormat::Csv(CsvOptions::default()),
     };
     FileFormat::Json(JsonOptions {
         layout,
         ..JsonOptions::default()
     })
+}
+
+/// The layout a JSON file most likely has, whatever its name: an array when the first
+/// character after any byte order mark is `[`, else JSON Lines.
+pub fn json_layout(path: &Path) -> JsonLayout {
+    if starts_with_bracket(path) {
+        JsonLayout::Array
+    } else {
+        JsonLayout::Lines
+    }
 }
 
 /// Whether the first non-space character in the file's first 4 KiB of text is `[`; any read
