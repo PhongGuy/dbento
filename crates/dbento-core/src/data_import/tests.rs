@@ -1464,7 +1464,8 @@ mod json_run {
             column: "pic".into(),
         });
         for text in [
-            "00ff", "\\X00", "\\x0", "\\xzz", "\\x 00", "\\x00 ", "x00", "",
+            "00ff", "\\X00", "\\x0", "\\xzz", "\\x 00", "\\x00 ", "x00", "", "\\xé0", "\\xéé",
+            "12.5",
         ] {
             assert_eq!(bad(Cell::Text(text.into())), want, "{text:?}");
         }
