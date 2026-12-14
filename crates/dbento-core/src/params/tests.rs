@@ -306,6 +306,10 @@ fn a_colon_glued_to_the_token_before_it_is_never_swapped() {
         pg("SELECT 1:b").is_empty(),
         "1$1 would not lex as a number and a parameter"
     );
+    assert!(
+        pg("SELECT CASE WHEN true THEN:a END").is_empty(),
+        "THEN$1 would lex as one identifier"
+    );
 }
 
 #[test]
@@ -514,4 +518,10 @@ fn sqlite_a_number_past_the_variable_limit_is_left_to_the_engine() {
         },
         "the limit itself is still numbered"
     );
+}
+
+#[test]
+fn sqlite_never_takes_a_quoted_name_after_a_sigil() {
+    assert!(lite("SELECT :\"x\"").is_empty());
+    assert!(lite("SELECT 1 WHERE 1 = :\"x\"").is_empty());
 }
