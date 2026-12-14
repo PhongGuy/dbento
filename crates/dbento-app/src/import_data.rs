@@ -12,7 +12,7 @@ use dbento_core::{EditTarget, EditValue, RelationRef, display_sql};
 
 use crate::confirm::{Ask, Choice};
 use crate::record::display_text;
-use crate::staged::production_note;
+use crate::staged::on_production;
 
 /// Data records the preview reads.
 pub const PREVIEW_ROWS: usize = 20;
@@ -338,21 +338,10 @@ pub fn progress_text(sent: u64) -> String {
 /// The prompt after the rows are in: roll back or commit the open transaction, the commit
 /// painted destructive on production.
 pub fn commit_ask(rel: &RelationRef, added: u64, production: Option<&str>) -> Ask {
-    let on = if production.is_some() {
-        " on production"
-    } else {
-        ""
-    };
-    let note = production.map(production_note).unwrap_or_default();
+    let on = production.map(on_production).unwrap_or_default();
     Ask {
         title: format!("Import into {}.{}{on}", rel.schema(), rel.name()).into(),
-        detail: Some(
-            format!(
-                "{} added. Locks are held until you choose.{note}",
-                rows(added)
-            )
-            .into(),
-        ),
+        detail: Some(format!("{} added. Locks are held until you choose.", rows(added)).into()),
         sql: None,
         language: "sql",
         choices: vec![

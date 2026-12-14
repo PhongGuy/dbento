@@ -509,3 +509,35 @@ fn source_columns_under_gone_says_to_pick_a_connection(cx: &mut TestAppContext) 
     let changed = ask(cx, cols).unwrap_or_default();
     assert!(changed.contains("Reconnect"), "Changed: {changed}");
 }
+
+#[gpui_kit::test]
+fn run_all_under_the_fence_leaves_the_question_pending(cx: &mut TestAppContext) {
+    let fx = fixture(T, "color = \"red\"");
+    let m = model(cx, &fx);
+    m.update(cx, |m, cx| {
+        m.run("UPDATE t SET x = 0 WHERE id = 1".into(), cx)
+    });
+    wait_real(cx, "the question", |cx| {
+        m.read_with(cx, |m, _| m.confirm().is_some_and(|p| p.write.is_some()))
+    });
+    fence(
+        cx,
+        &m,
+        Some(Fence::Changed {
+            now_read_only: true,
+        }),
+    );
+    m.update(cx, |m, cx| m.answer_all(cx));
+    pause(cx);
+    assert!(
+        m.read_with(cx, |m, _| m.confirm().is_some()),
+        "Run all refused, still pending"
+    );
+    m.update(cx, |m, cx| m.answer(false, cx));
+    idle(cx, &m);
+    assert_eq!(
+        fx.count("SELECT count(*) FROM t WHERE x = 0"),
+        0,
+        "nothing written"
+    );
+}
