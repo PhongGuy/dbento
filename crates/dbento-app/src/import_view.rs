@@ -345,7 +345,7 @@ pub(crate) fn failure_text(spec: &RunnerSpec, gated: Gated<ImportError>) -> Stri
         Gated::Failed(ImportError::Connect(c)) => {
             ssh::connect_message(&spec.connection, &c, &spec.ssh)
         }
-        Gated::Failed(e) => e.to_string(),
+        Gated::Failed(e) => crate::import_data::error_text(&e),
         Gated::NotTrusted { host, port, answer } => {
             ssh::not_trusted_text(&spec.connection, &host, port, answer)
         }

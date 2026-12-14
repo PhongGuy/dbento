@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 
 use super::csv::{CsvRecords, field_value};
 use super::insert::{BATCH_BYTES, Insert, column_named, insert_rows, row_error, rows_per_batch};
-use super::json::{JsonRecords, KeyIndex, numeric_bool};
+use super::json::{JsonRecords, KeyIndex, discover_columns, numeric_bool};
 use super::{Cell, ColumnMapping, FileFormat, MapError, NullMarker, ReadError, decode};
 use crate::introspect::IntrospectError;
 use crate::rowedit::{Applied, EditValue, NotEditable, Param, begin_statement, pin_session};
@@ -30,7 +30,8 @@ pub struct ImportRequest {
     pub table: RelationRef,
     /// Which file column fills which table column.
     pub mapping: ColumnMapping,
-    /// A JSON file's previewed columns, in key order; CSV ignores them.
+    /// A JSON file's previewed columns, in key order; empty finds them as a preview would.
+    /// CSV ignores them.
     pub columns: Vec<String>,
 }
 
@@ -331,11 +332,21 @@ async fn run(
             }
         }
         FileFormat::Json(options) => {
+            // A request built without a preview finds the columns the preview would have shown.
+            let columns = if req.columns.is_empty() {
+                let (path, scan) = (req.path.clone(), options.clone());
+                tokio::task::spawn_blocking(move || discover_columns(&path, &scan))
+                    .await
+                    .map_err(|e| ImportError::File(ReadError::Io(e.to_string())))?
+                    .map_err(ImportError::File)?
+            } else {
+                req.columns
+            };
             let text = decode::open(&req.path, options.encoding).map_err(ImportError::File)?;
             Rows::Json {
                 records: JsonRecords::new(text.reader, options.layout, text.start),
-                keys: KeyIndex::new(&req.columns, &indexes, options.missing, options.extra),
-                width: req.columns.len(),
+                keys: KeyIndex::new(&columns, &indexes, options.missing, options.extra),
+                width: columns.len(),
             }
         }
     };
