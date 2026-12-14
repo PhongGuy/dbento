@@ -11,8 +11,8 @@ use dbento_core::{Engine, RelationRef};
 use gpui_kit::component::table::TableState;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AppContext as _, InputEvent as _, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
-    SharedString, TestAppContext,
+    AppContext as _, Focusable as _, InputEvent as _, Modifiers, MouseButton, MouseDownEvent,
+    MouseUpEvent, SharedString, TestAppContext,
 };
 
 const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT NOT NULL, note TEXT); \
@@ -590,4 +590,37 @@ fn a_click_outside_a_range_menu_moves_the_cursor_there(cx: &mut TestAppContext) 
     right_click(cx, &o, "cell-2-1");
     click_with(cx, &o, "cell-6-0", Modifiers::default());
     assert_eq!(marks(cx, &o), (Some((6, 1)), None, None));
+}
+
+#[gpui_kit::test]
+fn copy_from_a_menu_inside_a_range_copies_the_range_and_returns_the_cursor(
+    cx: &mut TestAppContext,
+) {
+    let o = ranged(cx);
+    right_click(cx, &o, "cell-2-0");
+    cx.update_window(o.win, |_, w, cx| w.click("grid-menu-copy", cx))
+        .unwrap();
+    cx.run_until_parked();
+    let clip = cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(clip.as_deref(), Some("1\t2\n2\t4\n3\t6\n4\t8\n5\t10"));
+    assert_eq!(marks(cx, &o), (Some((4, 2)), None, Some(((0, 1), (4, 2)))));
+}
+
+#[gpui_kit::test]
+fn a_rerun_keeps_the_grid_focused(cx: &mut TestAppContext) {
+    let o = support::opened(cx, T, "", 0);
+    o.run(cx, EIGHT);
+    o.idle(cx);
+    click_with(cx, &o, "cell-0-0", Modifiers::default());
+    let table = grid_table(cx, &o);
+    let focused = |cx: &mut TestAppContext| {
+        cx.update_window(o.win, |_, w, cx| {
+            table.read(cx).focus_handle(cx).is_focused(w)
+        })
+        .unwrap()
+    };
+    assert!(focused(cx), "the click focused the grid");
+    o.model(cx).update(cx, |m, cx| m.run(EIGHT.into(), cx));
+    o.idle(cx);
+    assert!(focused(cx), "the grid keeps focus across the run");
 }
