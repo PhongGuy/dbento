@@ -158,12 +158,6 @@ async fn refusals_before_any_write() {
     let fx = sqlite_fixture(SETUP, "read_only = true");
     for (pairs, want) in [
         (vec![(1, "g")], MapError::NotWritable { column: "g".into() }),
-        (
-            vec![(2, "pic")],
-            MapError::Unsupported {
-                column: "pic".into(),
-            },
-        ),
         (vec![(5, "id")], MapError::NoSuchFileColumn { index: 5 }),
     ] {
         let err = import(&fx, "id,g,pic\n1,2,3\n", "t", &pairs)
@@ -300,6 +294,40 @@ async fn a_conflict_with_an_earlier_batch_names_its_record() {
     assert_eq!(
         err.to_string(),
         "record 600, column \"id\": UNIQUE constraint failed: t.id"
+    );
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 0, "nothing stays");
+}
+
+#[tokio::test]
+async fn a_blob_takes_hex_as_export_writes_it() {
+    let fx = sqlite_fixture(SETUP, "");
+    let pairs = [(0, "id"), (1, "pic")];
+    import(&fx, "id,pic\n1,\\x00ff10\n2,\\x\n3,\n", "t", &pairs)
+        .await
+        .unwrap()
+        .commit()
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.text("SELECT group_concat(id || ':' || typeof(pic) || ':' || hex(pic), ' ' ORDER BY id) FROM t"),
+        "1:blob:00FF10 2:blob: 3:null:"
+    );
+}
+
+#[tokio::test]
+async fn a_blob_that_is_not_hex_names_record_line_and_column() {
+    let fx = sqlite_fixture(SETUP, "");
+    let err = import(
+        &fx,
+        "id,pic\n1,\\x00\n2,\\x0g\n",
+        "t",
+        &[(0, "id"), (1, "pic")],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "record 2 (line 3): column \"pic\" is binary and takes \\x followed by hex digits"
     );
     assert_eq!(fx.count("SELECT count(*) FROM t"), 0, "nothing stays");
 }

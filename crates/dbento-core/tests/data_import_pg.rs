@@ -93,6 +93,47 @@ async fn types_round_trip_through_the_cast() {
     );
 }
 
+/// Length and precision limits live in the column's size modifier, which the insert cast lacks.
+const SIZED: &str = "CREATE TABLE sized(a text, h bit(4), s varchar(3), c char(2), b text, \
+  p numeric(5,2), bits bit(3), vb bit varying(2));";
+
+#[tokio::test]
+async fn length_and_precision_overflows_name_their_column() {
+    let fx = setup("").await;
+    fx.db.admin().await.batch_execute(SIZED).await.unwrap();
+    let names = ["a", "h", "s", "c", "b", "p", "bits", "vb"];
+    let pairs: Vec<(usize, &str)> = names.into_iter().enumerate().collect();
+    // Hex bits and excess trailing spaces both fit, so a later overflow is the one named.
+    let cases = [
+        ("x,x5,abcdefghij,ab,y,1.5,101,10", "s", "value too long"),
+        ("x,x5,ab     ,abc,y,1.5,101,10", "c", "value too long"),
+        (
+            "x,x5,abc,ab,y,12345.6,101,10",
+            "p",
+            "numeric field overflow",
+        ),
+        (
+            "x,x5,abc,ab,y,1.5,10,10",
+            "bits",
+            "does not match type bit(3)",
+        ),
+        (
+            "x,x5,abc,ab,y,1.5,101,101",
+            "vb",
+            "too long for type bit varying(2)",
+        ),
+    ];
+    for (row, column, text) in cases {
+        let csv = format!("a,h,s,c,b,p,bits,vb\nx,x5,ab,a,y,1.0,111,1\n{row}\n");
+        let err = import(&fx, &csv, "sized", &pairs).await.unwrap_err();
+        assert!(
+            matches!(&err, ImportError::Value { record: 2, column: Some(c), message }
+            if c == column && message.contains(text)),
+            "{row}: {err:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn generated_and_always_identity_columns_are_refused_at_mapping() {
     let fx = setup("").await;

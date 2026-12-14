@@ -11,9 +11,10 @@ use tokio::sync::mpsc;
 use super::csv::{CsvRecords, field_value};
 use super::insert::{BATCH_BYTES, Insert, column_named, insert_rows, row_error, rows_per_batch};
 use super::json::{JsonRecords, KeyIndex, discover_columns, numeric_bool};
+use super::mapping::binary;
 use super::{Cell, ColumnMapping, FileFormat, MapError, NullMarker, ReadError, decode};
 use crate::introspect::IntrospectError;
-use crate::rowedit::{Applied, NotEditable, Param, begin_statement, pin_session};
+use crate::rowedit::{Applied, EditValue, NotEditable, Param, begin_statement, pin_session};
 use crate::session::{CancelHandle, ConnectError, ExecuteError, Session, SessionOptions, connect};
 use crate::workspace::{ConnectionConfig, Engine, Workspace};
 use crate::{EditTarget, RelationRef, Secret};
@@ -323,9 +324,13 @@ async fn run(
     let indexes: Vec<usize> = pairs.iter().map(|(i, _)| *i).collect();
     let columns: Vec<String> = pairs.iter().map(|(_, c)| c.clone()).collect();
     // An unknown column counts as text here; `check` refuses it once the width is known.
-    let numeric: Vec<bool> = columns
+    let fills: Vec<Fill> = columns
         .iter()
-        .map(|name| target.column(name).is_some_and(|c| numeric_bool(engine, c)))
+        .map(|name| match target.column(name) {
+            Some(c) if binary(engine, c) => Fill::Binary,
+            Some(c) if numeric_bool(engine, c) => Fill::NumericBool,
+            _ => Fill::Text,
+        })
         .collect();
     let per_batch = rows_per_batch(engine, columns.len());
     let rows = match req.format {
@@ -361,7 +366,10 @@ async fn run(
 
     // Two batches in flight bound the memory the reader can run ahead by.
     let (tx, mut rx) = mpsc::channel::<Msg>(2);
-    tokio::task::spawn_blocking(move || read_batches(rows, &indexes, &numeric, per_batch, &tx));
+    let names = columns.clone();
+    tokio::task::spawn_blocking(move || {
+        read_batches(rows, &indexes, &fills, &names, per_batch, &tx);
+    });
 
     match next_message(&mut rx).await? {
         Msg::Width(width) => req.mapping.check(&target, width)?,
@@ -461,7 +469,8 @@ impl Rows {
 fn read_batches(
     mut records: Rows,
     indexes: &[usize],
-    numeric: &[bool],
+    fills: &[Fill],
+    columns: &[String],
     per_batch: usize,
     tx: &mpsc::Sender<Msg>,
 ) {
@@ -518,7 +527,13 @@ fn read_batches(
             },
         };
         record += 1;
-        let row = mapped(cells, indexes, numeric);
+        let row = match mapped(cells, indexes, fills, columns) {
+            Ok(row) => row,
+            Err(e) => {
+                let _ = tx.blocking_send(failed(record, records.line(), e));
+                return;
+            }
+        };
         bytes += row.iter().flatten().map(String::len).sum::<usize>();
         rows.push(row);
         if rows.len() >= per_batch || bytes >= BATCH_BYTES {
@@ -539,9 +554,25 @@ fn read_batches(
     let _ = tx.blocking_send(Msg::Done);
 }
 
-/// The record cut to the mapped file columns in mapping order. A bool reads `1`/`0` where
-/// `numeric[k]` says the k-th target column wants it, else `true`/`false`.
-pub(super) fn mapped(cells: Vec<Cell>, indexes: &[usize], numeric: &[bool]) -> Vec<Option<String>> {
+/// How a target column takes a file cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Fill {
+    /// As text; a bool reads `true`/`false`.
+    Text,
+    /// As text; a bool reads `1`/`0`.
+    NumericBool,
+    /// As `\x` hex, passed on as its digits; anything else is refused.
+    Binary,
+}
+
+/// The record cut to the mapped file columns in mapping order, each cell taken as `fills[k]`
+/// says. Fails on the first binary value that is not `\x` hex, naming `columns[k]`.
+pub(super) fn mapped(
+    cells: Vec<Cell>,
+    indexes: &[usize],
+    fills: &[Fill],
+    columns: &[String],
+) -> Result<Vec<Option<String>>, ReadError> {
     // A file column's last use takes its cell; earlier uses clone it, so each target column
     // still sees the raw cell and spells a bool its own way.
     let mut taken = vec![false; cells.len()];
@@ -556,21 +587,35 @@ pub(super) fn mapped(cells: Vec<Cell>, indexes: &[usize], numeric: &[bool]) -> V
     indexes
         .iter()
         .zip(&is_last)
-        .zip(numeric)
-        .map(|((&i, &last), &numeric)| {
+        .zip(fills.iter().zip(columns))
+        .map(|((&i, &last), (&fill, column))| {
             let cell = if last {
                 cells.get_mut(i).and_then(Option::take)
             } else {
                 cells.get(i).cloned().flatten()
             };
-            match cell? {
-                Cell::Null => None,
-                Cell::Text(text) => Some(text),
-                Cell::Bool(b) if numeric => Some(if b { "1" } else { "0" }.to_owned()),
-                Cell::Bool(b) => Some(b.to_string()),
-            }
+            let Some(cell) = cell else { return Ok(None) };
+            let invalid = || ReadError::InvalidHex {
+                column: column.clone(),
+            };
+            Ok(Some(match (cell, fill) {
+                (Cell::Null, _) => return Ok(None),
+                (Cell::Text(text), Fill::Binary) => hex_digits(text).ok_or_else(invalid)?,
+                (Cell::Bool(_), Fill::Binary) => return Err(invalid()),
+                (Cell::Text(text), Fill::Text | Fill::NumericBool) => text,
+                (Cell::Bool(b), Fill::NumericBool) => if b { "1" } else { "0" }.to_owned(),
+                (Cell::Bool(b), Fill::Text) => b.to_string(),
+            }))
         })
         .collect()
+}
+
+/// The digits of `\x` hex text, or `None` when anything but an even run of hex digits follows
+/// the prefix. The database's own decoder turns bad hex into NULL, so this is the only guard.
+fn hex_digits(mut text: String) -> Option<String> {
+    let digits = text.strip_prefix("\\x")?;
+    let even = digits.len() % 2 == 0;
+    (even && digits.bytes().all(|b| b.is_ascii_hexdigit())).then(|| text.split_off(2))
 }
 
 /// A refusal of a batch's values, as opposed to a failure of the session. `code` is the
@@ -672,9 +717,8 @@ async fn replay(
 }
 
 /// The column of a row Postgres refused with a data exception (SQLSTATE class 22) whose
-/// message names none: each non-NULL cell is cast alone, as its INSERT placeholder casts it,
-/// under a savepoint, and the first cast that fails names the column. The cast type has no
-/// size modifier, so a length or precision overflow (22001, 22003) may report no column.
+/// message names none: each non-NULL cell is cast alone to the column's declared type, size
+/// modifier included, under a savepoint, and the first cell the column would refuse names it.
 async fn locate(
     session: &mut Session,
     target: &EditTarget,
@@ -695,11 +739,15 @@ async fn locate(
             .ok()?;
         // The outer cast keeps the answer a text column whatever the type, as Postgres
         // `query_bound` reads every column as text.
-        let probe = format!("SELECT ($1::text::{})::text", column.cast_type());
-        let refused = session
+        let probe = format!("SELECT ($1::text::{})::text", column.meta().type_name());
+        let refused = match session
             .query_bound(&probe, &[Param::Text(text.clone())])
             .await
-            .is_err();
+        {
+            Err(ExecuteError::Database { code, .. }) => code.starts_with("22"),
+            Err(_) => true,
+            Ok(rows) => cut_short(column.cast_type(), text, &rows),
+        };
         let undo = if refused {
             "ROLLBACK TO SAVEPOINT dbento_probe"
         } else {
@@ -711,6 +759,24 @@ async fn locate(
         }
     }
     None
+}
+
+/// Whether an explicit cast to a sized string or bit type cut or padded `text` where storing
+/// it would have failed: a store into a string type drops only trailing spaces, and one into a
+/// bit type keeps the length exactly, so the two differ when their right-trimmed texts do.
+fn cut_short(cast_type: &str, text: &str, rows: &[Vec<EditValue>]) -> bool {
+    // Bit input may also be hex or prefixed, which casts to different digits without a cut.
+    let binary = !text.is_empty() && text.bytes().all(|b| b == b'0' || b == b'1');
+    let sized = match cast_type.replace('"', "").as_str() {
+        "pg_catalog.varchar" | "pg_catalog.bpchar" => true,
+        "pg_catalog.bit" | "pg_catalog.varbit" => binary,
+        _ => false,
+    };
+    let cast = match rows.first().and_then(|row| row.first()) {
+        Some(EditValue::Text(cast)) => cast.as_str(),
+        _ => return false,
+    };
+    sized && cast.trim_end_matches(' ') != text.trim_end_matches(' ')
 }
 
 /// Runs one INSERT. A value refusal, a MySQL Warning or Error row, or a row count other than

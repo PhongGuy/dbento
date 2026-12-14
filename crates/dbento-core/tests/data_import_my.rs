@@ -81,15 +81,7 @@ async fn types_round_trip_and_defaults_fill_the_rest() {
 #[tokio::test(flavor = "multi_thread")]
 async fn refused_columns_tables_and_a_keyless_table() {
     for (label, fx) in servers("").await {
-        for (pairs, want) in [
-            (
-                [(0, "pic")],
-                MapError::Unsupported {
-                    column: "pic".into(),
-                },
-            ),
-            ([(0, "g")], MapError::NotWritable { column: "g".into() }),
-        ] {
+        for (pairs, want) in [([(0, "g")], MapError::NotWritable { column: "g".into() })] {
             let err = import(&fx, "a\n1\n", "t", &pairs).await.unwrap_err();
             assert!(
                 matches!(&err, ImportError::Mapping(e) if *e == want),
@@ -160,6 +152,55 @@ async fn value_and_conflict_errors_name_the_record() {
             "{label}: {err:?}"
         );
         assert_eq!(count(&fx, "t").await, "0", "{label}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_columns_take_hex_as_export_writes_it() {
+    for (label, fx) in servers("").await {
+        fx.exec(
+            "CREATE TABLE bin (id INT PRIMARY KEY, b VARBINARY(256), bits BIT(12), \
+             shape GEOMETRY, must BLOB NOT NULL) ENGINE=InnoDB;",
+        )
+        .await;
+        // Every byte value once, a 12-bit value and a point in the server's own storage form.
+        let all: String = (0..=255u8).map(|b| format!("{b:02x}")).collect();
+        let point = scalar(&fx, "SELECT HEX(ST_GeomFromText('POINT(1 2)'))").await;
+        let text = format!("id,b,bits,shape,must\n1,\\x{all},\\x0ABC,\\x{point},\\x\n");
+        let pairs = [(0, "id"), (1, "b"), (2, "bits"), (3, "shape"), (4, "must")];
+        import(&fx, &text, "bin", &pairs)
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        assert_eq!(
+            scalar(
+                &fx,
+                "SELECT CONCAT_WS('|', LOWER(HEX(b)), bits + 0, ST_AsText(shape), LENGTH(must)) FROM bin"
+            )
+            .await,
+            format!("{all}|2748|POINT(1 2)|0"),
+            "{label}"
+        );
+        let err = import(
+            &fx,
+            "id,must\n2,\\x00\n3,zz\n",
+            "bin",
+            &[(0, "id"), (1, "must")],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, ImportError::Read { record: 2, line: 3, error }
+                if error.to_string().contains("column \"must\" is binary")),
+            "{label}: {err:?}"
+        );
+        assert_eq!(
+            count(&fx, "bin").await,
+            "1",
+            "{label}: the bad import left nothing"
+        );
     }
 }
 
