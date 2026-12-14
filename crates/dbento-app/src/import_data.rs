@@ -244,6 +244,11 @@ impl ImportForm {
             .collect()
     }
 
+    /// A table column's name as the dialog shows it, hidden characters escaped.
+    pub fn table_column_label(name: &str) -> String {
+        one_line(name)
+    }
+
     /// The table column each file column fills, None where it is skipped.
     pub fn mapping(&self) -> &[Option<String>] {
         &self.mapping
