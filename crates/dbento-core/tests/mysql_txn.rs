@@ -223,7 +223,9 @@ async fn a_deadlock_victim_reads_idle() {
         );
         while fx.db.scalar(&waits).await.as_deref() != Some("1") {
             assert!(Instant::now() < deadline, "{label}: a never waited");
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            // InnoDB refreshes innodb_trx's snapshot only once nobody has read it for 100 ms, so
+            // a faster poll keeps rereading the snapshot taken before `a` began to wait.
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
         let seen_b = states(&mut b, "UPDATE t SET v = 2 WHERE id = 1").await;
         let (_a, seen_a) = waiting.await.unwrap();
