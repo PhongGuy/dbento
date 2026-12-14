@@ -283,26 +283,50 @@ fn escaped(
 #[test]
 fn formula_escaping_prefixes_each_trigger_in_csv_and_tsv() {
     let cols = untyped(&["a"]);
-    for lead in ["=", "+", "-", "@", "\t", "\r"] {
-        let text = format!("{lead}1+1");
-        let b = batch(1, &[&[(CellRef::Text(&text), false)]]);
-        let csv = escaped(&ExportFormat::Csv, &cols, &b, true);
-        let tsv = escaped(&ExportFormat::Tsv, &cols, &b, true);
-        let quoted = |t: &str| {
-            if t.contains(['\t', '\r']) {
-                format!("\"'{t}\"")
-            } else {
-                format!("'{t}")
-            }
-        };
-        let csv_cell = if lead == "\r" {
-            quoted(&text)
-        } else {
-            format!("'{text}")
-        };
-        assert_eq!(csv, format!("a\n{csv_cell}"), "{lead:?}");
-        assert_eq!(tsv, format!("a\n{}", quoted(&text)), "{lead:?}");
+    // Each lead with its CSV and TSV field: a tab or CR still makes the field quoted after.
+    let cases = [
+        ("=1", "'=1", "'=1"),
+        ("+1", "'+1", "'+1"),
+        ("-1", "'-1", "'-1"),
+        ("@1", "'@1", "'@1"),
+        ("\t1", "'\t1", "\"'\t1\""),
+        ("\r1", "\"'\r1\"", "\"'\r1\""),
+    ];
+    for (text, csv, tsv) in cases {
+        let b = batch(1, &[&[(CellRef::Text(text), false)]]);
+        let got = escaped(&ExportFormat::Csv, &cols, &b, true);
+        assert_eq!(got, format!("a\n{csv}"), "{text:?}");
+        let got = escaped(&ExportFormat::Tsv, &cols, &b, true);
+        assert_eq!(got, format!("a\n{tsv}"), "{text:?}");
     }
+}
+
+#[test]
+fn formula_escaping_spares_numbers_in_a_numeric_column_without_the_stored_flag() {
+    let cols = vec![
+        col("i", "int4", Some(23)),
+        col("d", "numeric", Some(1700)),
+        col("t", "text", Some(25)),
+    ];
+    let b = batch(
+        3,
+        &[
+            &[
+                (CellRef::Text("-5"), false),
+                (CellRef::Text("-1.5e3"), false),
+                (CellRef::Text("-5"), false),
+            ],
+            &[
+                (CellRef::Text("-Infinity"), false),
+                (CellRef::Text("NaN"), false),
+                (CellRef::Text("=1"), false),
+            ],
+        ],
+    );
+    assert_eq!(
+        escaped(&ExportFormat::Csv, &cols, &b, true),
+        "i,d,t\n-5,-1.5e3,'-5\n'-Infinity,NaN,'=1"
+    );
 }
 
 #[test]

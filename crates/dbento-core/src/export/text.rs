@@ -103,13 +103,28 @@ fn formula_guard(text: &str) -> Cow<'_, str> {
     }
 }
 
-/// One CSV or TSV field of `cell`, guarded against formulas when `escape` holds and the cell
-/// was not stored as a number. CSV writes NULL bare and empty text as `""`, as Postgres COPY
+/// One CSV or TSV field of `cell` in `column`, guarded against formulas when `escape` holds and
+/// the cell is not a number, as JSON tells one apart, so `-5` in a numeric column stays a
+/// number for the spreadsheet. CSV writes NULL bare and empty text as `""`, as Postgres COPY
 /// CSV does, so the two read back apart.
-fn delimited_cell(csv: bool, cell: CellRef<'_>, stored_number: bool, escape: bool) -> String {
+fn delimited_cell(
+    csv: bool,
+    column: &ColumnInfo,
+    cell: CellRef<'_>,
+    stored_number: bool,
+    escape: bool,
+) -> String {
+    let number = |text| {
+        bare_number(
+            text,
+            column.type_name(),
+            column.pg_type_oid(),
+            stored_number,
+        )
+    };
     let text = match cell {
         CellRef::Text("") if csv => return "\"\"".to_owned(),
-        CellRef::Text(text) if escape && !stored_number => formula_guard(text),
+        CellRef::Text(text) if escape && !number(text) => formula_guard(text),
         CellRef::Null | CellRef::Text(_) | CellRef::Bytes(_) => Cow::Owned(cell_text(cell)),
     };
     if csv {
@@ -202,7 +217,7 @@ impl TextFormat {
 
     /// One row as its line: `cells` holds exactly one cell per column, `numbers` whether each
     /// was stored as a number (a missing flag is false). `escape` guards CSV and TSV text
-    /// against formulas, sparing cells stored as numbers.
+    /// against formulas, sparing numbers.
     pub(super) fn row(
         self,
         columns: &[ColumnInfo],
@@ -211,10 +226,14 @@ impl TextFormat {
         escape: bool,
     ) -> String {
         let delimited = |csv: bool| {
-            cells.iter().enumerate().map(move |(i, c)| {
-                let number = numbers.get(i).copied().unwrap_or(false);
-                delimited_cell(csv, *c, number, escape)
-            })
+            columns
+                .iter()
+                .zip(cells)
+                .enumerate()
+                .map(move |(i, (col, c))| {
+                    let number = numbers.get(i).copied().unwrap_or(false);
+                    delimited_cell(csv, col, *c, number, escape)
+                })
         };
         match self {
             Self::Csv => join(delimited(true), ","),
