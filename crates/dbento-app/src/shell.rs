@@ -2473,16 +2473,16 @@ impl Shell {
             // never used. The file's likely format is read off the UI thread beside the table
             // describe; a guess that fails to run leaves the form on CSV.
             let file = path.clone();
-            let Ok(Some((spec, work))) = this.update(cx, |shell, cx| {
+            let Ok(Some(work)) = this.update(cx, |shell, cx| {
                 let spec = shell.import_spec(&connection, Some(&dir))?;
-                let describe = describe_import(spec.clone(), rel);
+                let describe = describe_import(spec, rel);
                 let work = crate::tokio_bridge::spawn(cx, async move {
                     let guess =
                         tokio::task::spawn_blocking(move || data_import::guess_format(&file));
                     let (described, guess) = tokio::join!(describe, guess);
                     (described, guess.ok())
                 });
-                Some((spec, work))
+                Some(work)
             }) else {
                 return;
             };
@@ -2491,10 +2491,11 @@ impl Shell {
                 Err(e) => (Err(format!("Describing the table failed: {e}")), None),
             };
             let _ = this.update_in(cx, |shell, window, cx| {
-                // The describe ran while the window stayed live, so check again before opening.
-                if shell.import_spec(&connection, Some(&dir)).is_none() {
+                // The workspace may have closed or reloaded during the describe, so the dialog
+                // runs on a spec taken from it now.
+                let Some(spec) = shell.import_spec(&connection, Some(&dir)) else {
                     return;
-                }
+                };
                 match described {
                     Ok(target) if !shell.import_open() => {
                         let form = match &guess {
