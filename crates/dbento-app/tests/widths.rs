@@ -67,6 +67,7 @@ fn the_grid_sizes_data_columns_from_the_first_batch(cx: &mut TestAppContext) {
             range: None,
             editing: None,
             menu_target: Default::default(),
+            menu_cell: None,
         };
         assert_eq!(d.column(1, cx).width, column_width("a", "INTEGER", 1));
         let b = d.column(2, cx);
