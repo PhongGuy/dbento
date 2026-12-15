@@ -294,6 +294,49 @@ fn a_notify_without_a_cursor_move_copies_nothing(cx: &mut TestAppContext) {
     );
 }
 
+// Counts the panel's notifies from here on; a view re-renders only when notified.
+fn count_notifies(
+    cx: &mut TestAppContext,
+    o: &Opened,
+) -> (std::rc::Rc<std::cell::Cell<usize>>, gpui_kit::Subscription) {
+    let count = std::rc::Rc::new(std::cell::Cell::new(0));
+    let (p, seen) = (panel(cx, o), std::rc::Rc::clone(&count));
+    let sub = cx.update(|cx| cx.observe(&p, move |_, _| seen.set(seen.get() + 1)));
+    (count, sub)
+}
+
+#[gpui_kit::test]
+fn a_notify_without_a_change_does_not_re_render_the_panel(cx: &mut TestAppContext) {
+    let o = with_values(cx);
+    select(cx, &o, 0, 1);
+    cx.update_window(o.win, |_, w, cx| w.render_frame(cx))
+        .unwrap();
+    cx.run_until_parked();
+    let (count, _sub) = count_notifies(cx, &o);
+    // A wheel scroll notifies the table on every frame it moves.
+    let table = pane(cx, &o).read_with(cx, |p, _| p.table().clone());
+    for _ in 0..5 {
+        table.update(cx, |_, cx| cx.notify());
+    }
+    pane(cx, &o).update(cx, |_, cx| cx.notify());
+    o.model(cx).update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(
+        count.get(),
+        0,
+        "an unchanged cell must not re-render the panel"
+    );
+}
+
+#[gpui_kit::test]
+fn moving_to_another_cell_re_renders_the_panel(cx: &mut TestAppContext) {
+    let o = with_values(cx);
+    select(cx, &o, 0, 1);
+    let (count, _sub) = count_notifies(cx, &o);
+    select(cx, &o, 0, 3);
+    assert!(count.get() > 0, "a new cell must re-render the panel");
+}
+
 #[gpui_kit::test]
 fn a_late_result_for_an_old_cell_is_dropped(cx: &mut TestAppContext) {
     let o = with_values(cx);
