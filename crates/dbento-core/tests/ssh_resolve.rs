@@ -362,17 +362,64 @@ fn the_parser_refuses_tokens_in_identity_agent_and_certificate_file() {
 
 #[test]
 fn the_parser_refuses_an_identities_only_that_is_neither_yes_nor_no() {
-    let (_d, r) = resolve(JUMP, "Host jump\n  IdentitiesOnly true\n", &[]);
-    assert!(r.unwrap().identities_only, "OpenSSH's flag words");
-    let (_d, r) = resolve(JUMP, "Host jump\n  IdentitiesOnly maybe\n", &[]);
+    for (word, want) in [
+        ("yes", true),
+        ("true", true),
+        ("YES", true),
+        ("no", false),
+        ("false", false),
+        ("No", false),
+    ] {
+        let (_d, r) = resolve(JUMP, &format!("Host jump\n  IdentitiesOnly {word}\n"), &[]);
+        assert_eq!(
+            r.unwrap().identities_only,
+            want,
+            "OpenSSH's flag word {word}"
+        );
+    }
+    // An unreadable flag is a broken config, never a silent `no`.
+    let (d, r) = resolve(JUMP, "Host jump\n  IdentitiesOnly maybe\n", &[]);
     match r {
-        Err(SshResolveError::Config { message, .. }) => {
-            assert!(
-                message.contains("IdentitiesOnly") && message.contains("maybe"),
-                "{message}"
-            )
+        Err(SshResolveError::Config { path, message }) => {
+            assert_eq!(path, d.path().join(".ssh/config"), "the file is named");
+            assert!(message.contains("yes"), "the accepted words: {message}");
         }
         other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_proxy_command_on_a_parser_hop_refuses_for_that_hop() {
+    let config = "Host jump\n  ProxyJump bastion\nHost bastion\n  ProxyCommand nc %h %p\n";
+    match resolve(JUMP, config, &[]).1 {
+        Err(SshResolveError::Unsupported {
+            alias, construct, ..
+        }) => assert_eq!((alias.as_str(), construct), ("bastion", "ProxyCommand")),
+        other => panic!("{other:?}"),
+    }
+    let config = "Host jump\n  ProxyJump bastion\nHost bastion\n  ProxyCommand none\n";
+    let (_d, r) = resolve(JUMP, config, &[]);
+    assert_eq!(
+        r.unwrap().jumps.len(),
+        1,
+        "`none` switches the hop's proxy off"
+    );
+}
+
+#[test]
+fn a_match_refuses_whatever_its_criterion() {
+    for line in [
+        "Match exec \"true\"",
+        "Match bogus x",
+        "Match host",
+        "Match all extra",
+        "Match localnetwork notanetwork",
+        "Match !host other user y",
+    ] {
+        let config = format!("Host jump\n  HostName x\n{line}\n  User y\n");
+        refused_for(resolve(JUMP, &config, &[]).1, "Match");
+        let (_d, home) = home("Include conf.d/*\n", &[("conf.d/other", &config)], &[]);
+        refused_for(resolve_ssh(&conn(JUMP), Path::new("/w"), &home), "Match");
     }
 }
 
