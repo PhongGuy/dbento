@@ -168,23 +168,23 @@ fn the_surrealdb_client_crates_resolve_at_their_pins_and_no_bsl_crate_does() {
 
 #[test]
 fn the_redis_crate_resolves_once_at_its_pin() {
-    assert_eq!(named(&packages(), "redis"), ["redis v1.8.3"]);
+    assert_eq!(named(&packages(), "redis"), ["redis v1.8.4"]);
 }
 
 #[test]
 fn the_aws_crates_resolve_once_at_their_pins() {
     let packages = packages();
     for (name, want) in [
-        ("aws-sdk-dynamodb", "aws-sdk-dynamodb v1.139.0"),
-        ("aws-sdk-s3", "aws-sdk-s3 v1.159.0"),
+        ("aws-sdk-dynamodb", "aws-sdk-dynamodb v1.141.0"),
+        ("aws-sdk-s3", "aws-sdk-s3 v1.163.0"),
         ("aws-smithy-http-client", "aws-smithy-http-client v1.5.3"),
-        ("aws-smithy-runtime-api", "aws-smithy-runtime-api v1.22.0"),
-        ("aws-config", "aws-config v1.13.2"),
+        ("aws-smithy-runtime-api", "aws-smithy-runtime-api v1.22.1"),
+        ("aws-config", "aws-config v1.13.4"),
         ("aws-credential-types", "aws-credential-types v1.3.1"),
         ("aws-runtime", "aws-runtime v1.10.4"),
-        ("aws-sdk-sts", "aws-sdk-sts v1.126.0"),
-        ("aws-sdk-sso", "aws-sdk-sso v1.121.0"),
-        ("aws-sdk-ssooidc", "aws-sdk-ssooidc v1.123.0"),
+        ("aws-sdk-sts", "aws-sdk-sts v1.131.0"),
+        ("aws-sdk-sso", "aws-sdk-sso v1.123.0"),
+        ("aws-sdk-ssooidc", "aws-sdk-ssooidc v1.125.0"),
     ] {
         assert_eq!(named(&packages, name), [want], "{name}");
     }
@@ -200,8 +200,8 @@ fn the_aws_crates_resolve_once_at_their_pins() {
 fn the_libsql_client_crates_resolve_once_at_their_pins_and_no_libsql_crate_does() {
     let packages = packages();
     for (name, want) in [
-        ("hyper", "hyper v1.13.0"),
-        ("hyper-util", "hyper-util v0.1.21"),
+        ("hyper", "hyper v1.13.1"),
+        ("hyper-util", "hyper-util v0.1.22"),
         ("http-body-util", "http-body-util v0.1.5"),
         ("tokio-rustls", "tokio-rustls v0.26.6"),
         ("ring", "ring v0.17.14"),
