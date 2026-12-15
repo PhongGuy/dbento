@@ -1,5 +1,6 @@
 //! The text encoders (CSV, TSV, JSON, JSON Lines, Markdown) and the cell literal helpers they and copy share.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use crate::{CellRef, ColumnInfo, is_numeric_type};
@@ -92,12 +93,44 @@ fn csv_quote(text: &str) -> String {
     }
 }
 
-/// A CSV field as Postgres COPY CSV writes it: NULL bare and empty text as `""`, so the two
-/// read back apart.
-fn csv_cell(cell: CellRef<'_>) -> String {
-    match cell {
-        CellRef::Text("") => "\"\"".to_owned(),
-        CellRef::Null | CellRef::Text(_) | CellRef::Bytes(_) => csv_quote(&cell_text(cell)),
+/// `text` with a `'` in front when a spreadsheet would read it as a formula: it starts with
+/// `=`, `+`, `-`, `@`, or a tab or CR that a spreadsheet skips ahead of one.
+fn formula_guard(text: &str) -> Cow<'_, str> {
+    if text.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        Cow::Owned(format!("'{text}"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// One CSV or TSV field of `cell` in `column`, guarded against formulas when `escape` holds and
+/// the cell is not a number, as JSON tells one apart, so `-5` in a numeric column stays a
+/// number for the spreadsheet. CSV writes NULL bare and empty text as `""`, as Postgres COPY
+/// CSV does, so the two read back apart.
+fn delimited_cell(
+    csv: bool,
+    column: &ColumnInfo,
+    cell: CellRef<'_>,
+    stored_number: bool,
+    escape: bool,
+) -> String {
+    let number = |text| {
+        bare_number(
+            text,
+            column.type_name(),
+            column.pg_type_oid(),
+            stored_number,
+        )
+    };
+    let text = match cell {
+        CellRef::Text("") if csv => return "\"\"".to_owned(),
+        CellRef::Text(text) if escape && !number(text) => formula_guard(text),
+        CellRef::Null | CellRef::Text(_) | CellRef::Bytes(_) => Cow::Owned(cell_text(cell)),
+    };
+    if csv {
+        csv_quote(&text)
+    } else {
+        tsv_quote(&text)
     }
 }
 
@@ -146,8 +179,14 @@ pub(super) enum TextFormat {
 
 impl TextFormat {
     /// The header line, when the format has one and `headers` asks for it; Markdown's table
-    /// head (names and `---` line) is written whatever `headers` says.
-    pub(super) fn header(self, columns: &[ColumnInfo], headers: bool) -> Option<String> {
+    /// head (names and `---` line) is written whatever `headers` says. `escape` guards CSV and
+    /// TSV names against formulas.
+    pub(super) fn header(
+        self,
+        columns: &[ColumnInfo],
+        headers: bool,
+        escape: bool,
+    ) -> Option<String> {
         let sep = match self {
             Self::Csv if headers => ",",
             Self::Tsv if headers => "\t",
@@ -163,21 +202,42 @@ impl TextFormat {
         } else {
             tsv_quote
         };
-        let names: Vec<String> = columns.iter().map(|c| quote(c.name())).collect();
+        let names: Vec<String> = columns
+            .iter()
+            .map(|c| {
+                if escape {
+                    quote(&formula_guard(c.name()))
+                } else {
+                    quote(c.name())
+                }
+            })
+            .collect();
         Some(names.join(sep))
     }
 
     /// One row as its line: `cells` holds exactly one cell per column, `numbers` whether each
-    /// was stored as a number (a missing flag is false).
+    /// was stored as a number (a missing flag is false). `escape` guards CSV and TSV text
+    /// against formulas, sparing numbers.
     pub(super) fn row(
         self,
         columns: &[ColumnInfo],
         cells: &[CellRef<'_>],
         numbers: &[bool],
+        escape: bool,
     ) -> String {
+        let delimited = |csv: bool| {
+            columns
+                .iter()
+                .zip(cells)
+                .enumerate()
+                .map(move |(i, (col, c))| {
+                    let number = numbers.get(i).copied().unwrap_or(false);
+                    delimited_cell(csv, col, *c, number, escape)
+                })
+        };
         match self {
-            Self::Csv => join(cells.iter().map(|c| csv_cell(*c)), ","),
-            Self::Tsv => join(cells.iter().map(|c| tsv_quote(&cell_text(*c))), "\t"),
+            Self::Csv => join(delimited(true), ","),
+            Self::Tsv => join(delimited(false), "\t"),
             Self::Json => format!("  {}", json_object(columns, cells, numbers)),
             Self::JsonLines => json_object(columns, cells, numbers),
             Self::Markdown => markdown_line(cells.iter().map(|c| markdown_cell(*c))),

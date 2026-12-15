@@ -208,6 +208,42 @@ fn the_list_picks_the_format_unless_the_file_names_a_known_one(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+fn the_formula_option_shows_for_csv_and_tsv_and_escapes_the_loaded_rows(cx: &mut TestAppContext) {
+    let o = opened(cx, TABLE, "", 0);
+    o.run(cx, "SELECT '=1+1' AS f, -5 AS n, '-5' AS t");
+    o.idle(cx);
+    cx.update_window(o.win, |_, w, cx| w.click("result-export", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(support::present(cx, o.win, "export-escape-formulas"), "CSV");
+    support::click_id(cx, o.win, "export-format-json");
+    assert!(
+        !support::present(cx, o.win, "export-escape-formulas"),
+        "JSON"
+    );
+    support::click_id(cx, o.win, "export-format-tsv");
+    support::click_id(cx, o.win, "export-escape-formulas");
+    support::click_id(cx, o.win, "export-save");
+    cx.run_until_parked();
+    let out = o.files.path().join("f.tsv");
+    let target = out.clone();
+    cx.simulate_new_path_selection(move |_| Some(target));
+    wait_real(cx, "the tsv", |_| out.exists());
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        "f\tn\tt\n'=1+1\t-5\t'-5\n"
+    );
+    let plain = o.files.path().join("plain.csv");
+    save_as(cx, &o, plain.clone());
+    wait_real(cx, "the csv", |_| plain.exists());
+    assert_eq!(
+        std::fs::read_to_string(&plain).unwrap(),
+        "f,n,t\n=1+1,-5,-5\n",
+        "off each time the dialog opens"
+    );
+}
+
+#[gpui_kit::test]
 fn enter_exports_the_chosen_format(cx: &mut TestAppContext) {
     let o = opened(cx, TABLE, "", 0);
     o.run(cx, "SELECT id, name FROM t ORDER BY id");

@@ -186,12 +186,14 @@ fn plural(n: u64, one: &'static str, many: &'static str) -> &'static str {
     if n == 1 { one } else { many }
 }
 
-/// Options for a file export on `engine`: headers, a final newline, documents on MongoDB.
-pub fn file_options(engine: Engine) -> ExportOptions {
+/// Options for a file export on `engine`: headers, a final newline, documents on MongoDB, and
+/// CSV and TSV formula cells escaped when `escape_formulas` asks.
+pub fn file_options(engine: Engine, escape_formulas: bool) -> ExportOptions {
     ExportOptions::default()
         .with_headers(true)
         .with_trailing_newline(true)
         .with_documents(engine == Engine::Mongodb)
+        .with_escape_formulas(escape_formulas)
 }
 
 /// What the save dialog's `reply` leaves to export: the chosen path, None when it was cancelled
@@ -236,13 +238,15 @@ pub struct Failed {
     pub reason: String,
 }
 
-/// Every loaded row of `store` as `format`, through a `.dbento-export-` temp sibling renamed
+/// Every loaded row of `store` as `format`, CSV and TSV formula cells escaped when
+/// `escape_formulas` asks, through a `.dbento-export-` temp sibling renamed
 /// over `path`, so a reader never sees half a file and a failed export leaves the old one whole.
 /// A new file gets the umask's mode like `File::create`; an overwritten one keeps its mode.
 pub fn export_rows(
     store: &ResultStore,
     format: &dbento_core::export::ExportFormat,
     path: &Path,
+    escape_formulas: bool,
 ) -> Result<Written, Failed> {
     let mut rows = 0;
     let failed = |rows, e: &dyn Display| Failed {
@@ -273,6 +277,7 @@ pub fn export_rows(
     let documents = store.rows() > 0 && (0..store.rows()).all(|r| store.document(r).is_some());
     let options = ExportOptions::default()
         .with_documents(documents)
+        .with_escape_formulas(escape_formulas)
         .with_temp_dir(dir);
     let mut writer = ExportWriter::new(format, store.columns(), options, tmp.as_file())
         .map_err(|e| failed(0, &e))?;
