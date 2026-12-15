@@ -319,7 +319,7 @@ pub(crate) fn rustls_config(
     passphrase: Option<&Secret>,
 ) -> Result<rustls::ClientConfig, ConnectError> {
     let client = client_auth(conn, passphrase)?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::tls::ring_provider());
     let extra = ca_certificates(conn, ca)?.unwrap_or_default();
     let verifier = Verifier::new_with_extra_roots(extra, Arc::clone(&provider))
         .map_err(|e| tls_error(conn, e.to_string()))?;

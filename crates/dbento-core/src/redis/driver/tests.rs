@@ -95,7 +95,7 @@ fn a_rustls_error_is_found_stored_directly_or_inside_an_io_error() {
 /// A server presenting `tls`'s certificate, demanding a client certificate from its CA when
 /// `client_auth` is set.
 fn acceptor(tls: &dbento_testkit::NamedTls, client_auth: bool) -> TlsAcceptor {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::tls::ring_provider());
     let pem = |text: &str| {
         CertificateDer::pem_slice_iter(text.as_bytes())
             .collect::<Result<Vec<_>, _>>()

@@ -74,3 +74,11 @@ P5
          src/sdam/description/topology/server_selection.rs,
          src/sdam/description/topology/server_selection/test.rs
   Upstream: none filed (project rule: own issue and local workaround)
+
+P6
+  Change: make_rustls_config expects the deprecated lint on the ring
+          build (not with rustls-tls-aws-lc). rustls 0.23.48
+          deprecated ring::default_provider with no replacement, and ring
+          stays the only provider, so the lint is expected rather than fixed.
+  Files: src/runtime/tls_rustls.rs
+  Upstream: none filed (project rule: own issue and local workaround)

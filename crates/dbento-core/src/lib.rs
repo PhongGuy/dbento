@@ -173,6 +173,7 @@ mod numtext;
 mod postgres;
 mod ranges;
 mod redis;
+mod tls;
 pub use crate::redis::browse::{
     KeyBrowseError, KeyCursor, KeyEntry, KeyKind, KeyPage, KeyRead, KeyScan, KeyTtl, KeyValuePage,
     ValueCursor,
