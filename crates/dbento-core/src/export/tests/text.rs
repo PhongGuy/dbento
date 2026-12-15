@@ -266,3 +266,124 @@ fn a_writer_moves_to_a_blocking_thread() {
     fn send<T: Send>() {}
     send::<ExportWriter<Vec<u8>>>();
 }
+
+/// CSV or TSV of `b` under `cols` with formula escaping on or off, headers included.
+fn escaped(
+    format: &ExportFormat,
+    cols: &[crate::ColumnInfo],
+    b: &crate::ResultBatch,
+    on: bool,
+) -> String {
+    let o = ExportOptions::default()
+        .with_trailing_newline(false)
+        .with_escape_formulas(on);
+    String::from_utf8(render(format, cols, o, b).0).unwrap()
+}
+
+#[test]
+fn formula_escaping_prefixes_each_trigger_in_csv_and_tsv() {
+    let cols = untyped(&["a"]);
+    // Each lead with its CSV and TSV field: a tab or CR still makes the field quoted after.
+    let cases = [
+        ("=1", "'=1", "'=1"),
+        ("+1", "'+1", "'+1"),
+        ("-1", "'-1", "'-1"),
+        ("@1", "'@1", "'@1"),
+        ("\t1", "'\t1", "\"'\t1\""),
+        ("\r1", "\"'\r1\"", "\"'\r1\""),
+    ];
+    for (text, csv, tsv) in cases {
+        let b = batch(1, &[&[(CellRef::Text(text), false)]]);
+        let got = escaped(&ExportFormat::Csv, &cols, &b, true);
+        assert_eq!(got, format!("a\n{csv}"), "{text:?}");
+        let got = escaped(&ExportFormat::Tsv, &cols, &b, true);
+        assert_eq!(got, format!("a\n{tsv}"), "{text:?}");
+    }
+}
+
+#[test]
+fn formula_escaping_spares_numbers_in_a_numeric_column_without_the_stored_flag() {
+    let cols = vec![
+        col("i", "int4", Some(23)),
+        col("d", "numeric", Some(1700)),
+        col("t", "text", Some(25)),
+    ];
+    let b = batch(
+        3,
+        &[
+            &[
+                (CellRef::Text("-5"), false),
+                (CellRef::Text("-1.5e3"), false),
+                (CellRef::Text("-5"), false),
+            ],
+            &[
+                (CellRef::Text("-Infinity"), false),
+                (CellRef::Text("NaN"), false),
+                (CellRef::Text("=1"), false),
+            ],
+        ],
+    );
+    assert_eq!(
+        escaped(&ExportFormat::Csv, &cols, &b, true),
+        "i,d,t\n-5,-1.5e3,'-5\n'-Infinity,NaN,'=1"
+    );
+}
+
+#[test]
+fn formula_escaping_quotes_after_the_prefix() {
+    let cols = untyped(&["a"]);
+    let b = batch(1, &[&[(CellRef::Text("=a,b"), false)]]);
+    assert_eq!(escaped(&ExportFormat::Csv, &cols, &b, true), "a\n\"'=a,b\"");
+}
+
+#[test]
+fn formula_escaping_spares_stored_numbers_but_not_numeric_text() {
+    let cols = untyped(&["n", "t"]);
+    let b = batch(
+        2,
+        &[&[(CellRef::Text("-5"), true), (CellRef::Text("-5"), false)]],
+    );
+    assert_eq!(escaped(&ExportFormat::Csv, &cols, &b, true), "n,t\n-5,'-5");
+    assert_eq!(
+        escaped(&ExportFormat::Tsv, &cols, &b, true),
+        "n\tt\n-5\t'-5"
+    );
+}
+
+#[test]
+fn formula_escaping_covers_headers_and_leaves_null_and_empty_alone() {
+    let cols = untyped(&["=SUM(A1)", "b", "c"]);
+    let b = batch(
+        3,
+        &[&[
+            (CellRef::Null, false),
+            (CellRef::Text(""), false),
+            (CellRef::Text("ok"), false),
+        ]],
+    );
+    assert_eq!(
+        escaped(&ExportFormat::Csv, &cols, &b, true),
+        "'=SUM(A1),b,c\n,\"\",ok"
+    );
+    assert_eq!(
+        escaped(&ExportFormat::Tsv, &cols, &b, true),
+        "'=SUM(A1)\tb\tc\n\t\tok"
+    );
+}
+
+#[test]
+fn formula_escaping_is_off_by_default_and_ignored_by_other_formats() {
+    assert!(!ExportOptions::default().escape_formulas);
+    let cols = untyped(&["=h"]);
+    let b = batch(1, &[&[(CellRef::Text("=1+1"), false)]]);
+    assert_eq!(escaped(&ExportFormat::Csv, &cols, &b, false), "=h\n=1+1");
+    assert_eq!(escaped(&ExportFormat::Tsv, &cols, &b, false), "=h\n=1+1");
+    assert_eq!(
+        escaped(&ExportFormat::JsonLines, &cols, &b, true),
+        "{\"=h\": \"=1+1\"}"
+    );
+    assert_eq!(
+        escaped(&ExportFormat::Markdown, &cols, &b, true),
+        "| =h |\n| --- |\n| =1+1 |"
+    );
+}

@@ -137,6 +137,8 @@ pub struct ExportOptions {
     pub trailing_newline: bool,
     /// Whether a JSON row that carries a stored document writes it whole instead of its cells.
     pub documents: bool,
+    /// Whether a CSV or TSV field that a spreadsheet would run as a formula gets a leading `'`.
+    pub escape_formulas: bool,
     /// Where XLSX keeps its sheet's temp files; None for the system's temp folder.
     temp_dir: Option<PathBuf>,
 }
@@ -147,6 +149,7 @@ impl Default for ExportOptions {
             headers: true,
             trailing_newline: true,
             documents: false,
+            escape_formulas: false,
             temp_dir: None,
         }
     }
@@ -168,6 +171,12 @@ impl ExportOptions {
     /// These options with `documents` set to `on`.
     pub fn with_documents(mut self, on: bool) -> Self {
         self.documents = on;
+        self
+    }
+
+    /// These options with `escape_formulas` set to `on`.
+    pub fn with_escape_formulas(mut self, on: bool) -> Self {
+        self.escape_formulas = on;
         self
     }
 
@@ -378,7 +387,11 @@ impl<W: Write + Send> ExportWriter<W> {
             truncated: None,
         };
         if let Encoder::Text(text) = writer.encoder {
-            first_line = text.header(columns, writer.options.headers);
+            first_line = text.header(
+                columns,
+                writer.options.headers,
+                writer.options.escape_formulas,
+            );
         }
         if let Some(line) = first_line {
             writer.line(&line)?;
@@ -426,7 +439,12 @@ impl<W: Write + Send> ExportWriter<W> {
             Some(doc) if format == TextFormat::JsonLines => {
                 document_json(&doc.to_extended_json(false))
             }
-            Some(_) | None => format.row(&self.columns, cells, row.numbers),
+            Some(_) | None => format.row(
+                &self.columns,
+                cells,
+                row.numbers,
+                self.options.escape_formulas,
+            ),
         };
         // JSON opens its array at the first row, so an empty result can close it as `[]`.
         if format == TextFormat::Json {

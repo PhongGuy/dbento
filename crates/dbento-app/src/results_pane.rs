@@ -1655,7 +1655,11 @@ impl ResultsPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ExportChoice { kind, whole } = choice;
+        let ExportChoice {
+            kind,
+            whole,
+            escape_formulas: escape,
+        } = choice;
         let m = self.model.read(cx);
         let table = insert_table(m, stmt).map(|(_, t)| t.name().to_owned());
         let name = export_file_name(table.as_deref(), kind);
@@ -1679,9 +1683,9 @@ impl ResultsPane {
                     },
                 };
                 if whole {
-                    p.export_whole(stmt, run, path, format, window, cx);
+                    p.export_whole(stmt, run, path, format, escape, window, cx);
                 } else {
-                    p.export_loaded(stmt, run, path, format, window, cx);
+                    p.export_loaded(stmt, run, path, format, escape, window, cx);
                 }
             });
         })
@@ -1723,9 +1727,9 @@ impl ResultsPane {
                     Some(t) => {
                         let format = ExportFormat::Insert(t);
                         if whole {
-                            p.export_whole(stmt, run, path, format, window, cx);
+                            p.export_whole(stmt, run, path, format, false, window, cx);
                         } else {
-                            p.export_loaded(stmt, run, path, format, window, cx);
+                            p.export_loaded(stmt, run, path, format, false, window, cx);
                         }
                     }
                     None => warn(
@@ -1742,12 +1746,14 @@ impl ResultsPane {
     /// Starts the whole-result export of result `stmt` of run `run` to `path` as `format`; the
     /// strip then shows its progress and `sync` its notice. A result that can no longer run
     /// again (its session closed, another export started) says so instead.
+    #[allow(clippy::too_many_arguments)]
     fn export_whole(
         &mut self,
         stmt: usize,
         run: u64,
         path: PathBuf,
         format: ExportFormat,
+        escape_formulas: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1758,7 +1764,7 @@ impl ResultsPane {
         }
         let engine = m.whole_export(stmt).map(|w| w.engine);
         let started = engine.is_some_and(|engine| {
-            let options = file_options(engine);
+            let options = file_options(engine, escape_formulas);
             self.model
                 .update(cx, |m, cx| m.start_export(stmt, format, path, options, cx))
         });
@@ -1773,12 +1779,14 @@ impl ResultsPane {
     /// Writes a snapshot of result `stmt`'s loaded rows to `path` as `format` off the main
     /// thread, so a large result never stalls the window; a run that replaced the rows since
     /// `run` fails it.
+    #[allow(clippy::too_many_arguments)]
     fn export_loaded(
         &mut self,
         stmt: usize,
         run: u64,
         path: PathBuf,
         format: ExportFormat,
+        escape_formulas: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1802,7 +1810,9 @@ impl ResultsPane {
         let store = store.snapshot();
         cx.spawn_in(window, async move |this, cx| {
             let written = cx
-                .background_spawn(async move { export_rows(&store, &format, &path) })
+                .background_spawn(
+                    async move { export_rows(&store, &format, &path, escape_formulas) },
+                )
                 .await;
             let notice = match written {
                 Ok(w) => {
