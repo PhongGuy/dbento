@@ -471,17 +471,17 @@ fn mysql_keyword_classification(sql: &str) -> Classification {
 
 /// Whether MySQL commits an open transaction before running `sql`: a statement that does so
 /// itself, or a MariaDB compound statement (`BEGIN NOT ATOMIC`, IF, CASE, LOOP, WHILE, REPEAT,
-/// optionally labelled) whose body holds one.
+/// FOR, the loops and BEGIN optionally labelled) whose body holds one.
 fn mysql_commits_implicitly(sql: &str) -> bool {
-    let first = mysql_leading_keyword(sql);
+    let first = mysql_whole_keyword(sql);
     let is = |word: &str, wanted: &str| word.eq_ignore_ascii_case(wanted);
-    let compound = ["IF", "CASE", "LOOP", "WHILE", "REPEAT"];
+    let compound = ["IF", "CASE", "LOOP", "WHILE", "REPEAT", "FOR"];
     if compound.iter().any(|w| is(first, w)) {
         return compound_body_commits(after_word(sql, first));
     }
     // A labelled BEGIN can only open a block, so its body is scanned with or without NOT ATOMIC.
     if let Some(word) = mysql_labelled_keyword(sql, first) {
-        let block = ["LOOP", "WHILE", "REPEAT", "BEGIN"];
+        let block = ["LOOP", "WHILE", "REPEAT", "FOR", "BEGIN"];
         return block.iter().any(|w| is(word, w)) && compound_body_commits(after_word(sql, word));
     }
     let not = mysql_leading_keyword(after_word(sql, first));
@@ -492,8 +492,8 @@ fn mysql_commits_implicitly(sql: &str) -> bool {
     mysql_statement_commits(sql)
 }
 
-/// The keyword after a leading statement label, a plain or backquoted name and a `:` that is
-/// not `:=`, given `first`, the leading keyword of `sql`. None when `sql` has no label.
+/// The keyword after a leading statement label, a plain or backquoted name and a `:`, given
+/// `first`, the leading keyword of `sql`. None when `sql` has no label.
 fn mysql_labelled_keyword<'a>(sql: &'a str, first: &'a str) -> Option<&'a str> {
     let start = &sql[first.as_ptr() as usize - sql.as_ptr() as usize..];
     let name_len = if let Some(quoted) = start.strip_prefix('`') {
@@ -512,14 +512,25 @@ fn mysql_labelled_keyword<'a>(sql: &'a str, first: &'a str) -> Option<&'a str> {
     };
     let rest = start[name_len..].trim_start_matches(|c: char| c.is_ascii_whitespace());
     let after = rest.strip_prefix(':')?;
-    (name_len > 0 && !after.starts_with('=')).then(|| mysql_leading_keyword(after))
+    (name_len > 0).then(|| mysql_whole_keyword(after))
+}
+
+/// `mysql_leading_keyword`, but empty at the same place when the letters are only the front of
+/// a longer identifier such as `create_time`.
+fn mysql_whole_keyword(sql: &str) -> &str {
+    let word = mysql_leading_keyword(sql);
+    if after_word(sql, word).starts_with(mysql_word_char) {
+        &word[..0]
+    } else {
+        word
+    }
 }
 
 /// Whether a single statement commits an open transaction, read from its leading words: DDL
 /// except on temporary tables, BEGIN, START TRANSACTION, LOCK TABLES and SET turning autocommit
 /// on. A compound keyword is not one of these, which keeps the body scan from recursing.
 fn mysql_statement_commits(sql: &str) -> bool {
-    let first = mysql_leading_keyword(sql);
+    let first = mysql_whole_keyword(sql);
     let next = |word: &str| mysql_leading_keyword(after_word(sql, word));
     let is = |word: &str, wanted: &str| word.eq_ignore_ascii_case(wanted);
     match first.to_ascii_uppercase().as_str() {
@@ -2178,6 +2189,57 @@ mod mysql_tests {
             "SET @x := 1",
             "lbl: SELECT 1",
             "lbl: DROP TABLE t",
+        ] {
+            assert!(!commits(sql), "{sql}");
+        }
+    }
+
+    // MariaDB runs a FOR loop outside stored programs too, labelled or not.
+    #[test]
+    fn for_loops_with_a_committing_body_commit() {
+        for sql in [
+            "FOR i IN 1..3 DO CREATE TABLE t(a INT); END FOR",
+            "for rec IN (SELECT a FROM t) DO drop table t; END FOR",
+            "lbl: FOR i IN 1..3 DO LOCK TABLES t WRITE; END FOR lbl",
+            "IF 1 THEN FOR i IN 1..3 DO TRUNCATE TABLE t; END FOR; END IF",
+        ] {
+            assert!(commits(sql), "{sql}");
+        }
+        for sql in [
+            "FOR i IN 1..3 DO INSERT INTO t VALUES (i); END FOR",
+            "lbl: FOR i IN 1..3 DO SELECT a FROM t FOR UPDATE; END FOR lbl",
+        ] {
+            assert!(!commits(sql), "{sql}");
+        }
+    }
+
+    // A keyword read off the front of a longer identifier is not that keyword, as a statement,
+    // a compound opener or the word after a label.
+    #[test]
+    fn identifiers_that_start_with_a_keyword_do_not_commit() {
+        for sql in [
+            "IF 1 THEN SELECT create_time FROM t; END IF",
+            "IF 1 THEN SELECT a, drop_count FROM t; END IF",
+            "WHILE 1 DO SELECT alter_x, rename_at, truncate_flag FROM t; END WHILE",
+            "LOOP SELECT lock_x, start_y, begin_z, set_w FROM t; LEAVE; END LOOP",
+            "create_time",
+            "drop_x TABLE t",
+            "if_x THEN DROP TABLE t; END IF",
+            "loop_count DROP TABLE t",
+            "begin_x NOT ATOMIC DROP TABLE t; END",
+            "lbl: loop_x DROP TABLE t",
+        ] {
+            assert!(!commits(sql), "{sql}");
+        }
+        assert!(commits("loop_count: LOOP DROP TABLE t; END LOOP"));
+    }
+
+    // Only blocks take a label, so a labelled IF or CASE is a syntax error the server never runs.
+    #[test]
+    fn a_label_before_a_compound_that_takes_none_does_not_commit() {
+        for sql in [
+            "lbl: IF 1 THEN DROP TABLE t; END IF",
+            "lbl: CASE WHEN 1 THEN DROP TABLE t; END CASE",
         ] {
             assert!(!commits(sql), "{sql}");
         }
