@@ -138,7 +138,7 @@ pub struct ExportJob {
     expect: Option<Vec<String>>,
     params: ParamValues,
     #[cfg(test)]
-    sheet_rows: Option<u32>,
+    sheet_rows: Option<(u32, u32)>,
     #[cfg(test)]
     room: Option<u64>,
 }
@@ -179,10 +179,11 @@ impl ExportJob {
         self
     }
 
-    /// Test seam: the XLSX sheet's row count, passed to `ExportWriter::set_xlsx_sheet_rows`.
+    /// Test seam: the XLSX sheet's row count and the workbook's sheet count, passed to
+    /// `ExportWriter::set_xlsx_sheet_rows` and `set_xlsx_sheets`.
     #[cfg(test)]
-    pub(crate) fn with_sheet_rows(mut self, rows: u32) -> Self {
-        self.sheet_rows = Some(rows);
+    pub(crate) fn with_sheet_limits(mut self, rows: u32, sheets: u32) -> Self {
+        self.sheet_rows = Some((rows, sheets));
         self
     }
 
@@ -636,7 +637,7 @@ struct WriteFile {
     dest: PathBuf,
     full: Arc<AtomicBool>,
     #[cfg(test)]
-    sheet_rows: Option<u32>,
+    sheet_rows: Option<(u32, u32)>,
     #[cfg(test)]
     room: Option<u64>,
 }
@@ -655,8 +656,9 @@ impl WriteFile {
         let options = self.options.with_temp_dir(folder_of(&self.dest));
         let mut writer = ExportWriter::new(&self.format, &self.columns, options, out)?;
         #[cfg(test)]
-        if let Some(rows) = self.sheet_rows {
+        if let Some((rows, sheets)) = self.sheet_rows {
             writer.set_xlsx_sheet_rows(rows);
+            writer.set_xlsx_sheets(sheets);
         }
         while let Some(message) = rx.blocking_recv() {
             match message {

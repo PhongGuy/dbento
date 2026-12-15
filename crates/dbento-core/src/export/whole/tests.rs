@@ -304,19 +304,20 @@ fn temps(dir: &tempfile::TempDir) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn an_xlsx_export_past_its_sheet_rows_stops_the_stream_and_commits_what_fits() {
+async fn an_xlsx_export_past_its_last_sheet_stops_the_stream_and_commits_what_fits() {
     let (dir, ws) = lite("CREATE TABLE t(a)");
     let mut s = lite_session(&ws, SessionOptions::default()).await;
     let out = dir.path().join("full.xlsx");
     let options = ExportOptions::default().with_headers(true);
     // Many batches, so the pump sees the writer's Full and cancels a stream still running.
-    let job = ExportJob::new(MANY_ROWS, ExportFormat::Xlsx, &out, options).with_sheet_rows(3);
+    let job = ExportJob::new(MANY_ROWS, ExportFormat::Xlsx, &out, options).with_sheet_limits(3, 2);
     let summary = export_statement(&mut s, job, &ExportCancel::new(), &quiet)
         .await
         .unwrap();
     assert_eq!(
-        summary.rows, 2,
-        "the header takes one of the three sheet rows"
+        (summary.rows, summary.sheets),
+        (4, 2),
+        "the header takes one of the three rows on each sheet"
     );
     assert!(matches!(summary.truncated, Some(ExportCut::XlsxRowLimit)));
     assert!(std::fs::read(&out).unwrap().starts_with(b"PK"));
