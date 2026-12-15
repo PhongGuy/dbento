@@ -89,6 +89,22 @@ fn without_a_terminal_or_yes_it_refuses_before_connecting() {
 }
 
 #[test]
+fn a_preview_error_names_the_record_and_line_before_connecting() {
+    // The connection points nowhere, so the located text can only come from the preview.
+    let ws = write_tree(&[(
+        "dbento.toml",
+        "dbento = 1\n[connections.lite]\nengine = \"postgres\"\nhost = \"127.0.0.1\"\nport = 1\nuser = \"u\"\ndatabase = \"d\"\n",
+    )]);
+    let out = import(&ws, "in.csv", "id,name,n\n1,a,3\n2,b\n", &["--yes"], None);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("in.csv: record 2 (line 3): record has 2 fields, expected 3"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
 fn a_json_file_maps_its_keys_by_name() {
     let ws = sqlite_ws(T);
     let text = r#"[{"name": "a", "id": 1, "n": 3}, {"id": 2, "name": "b", "n": null}]"#;

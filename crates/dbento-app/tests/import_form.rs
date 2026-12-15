@@ -107,11 +107,11 @@ async fn the_request_carries_the_edited_mapping_or_says_why_not() {
     let (_fx, form) = opened_form("a,b\n1\n", true).await;
     assert_eq!(
         form.preview_error().as_deref(),
-        Some("record has 1 fields, expected 2")
+        Some("record 1 (line 2): record has 1 fields, expected 2")
     );
     assert_eq!(
         form.request().unwrap_err(),
-        "record has 1 fields, expected 2"
+        "record 1 (line 2): record has 1 fields, expected 2"
     );
 }
 

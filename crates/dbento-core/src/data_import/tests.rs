@@ -1,7 +1,9 @@
 mod reader {
     use crate::EditValue;
     use crate::data_import::csv::{CsvRecords, Field, field_value};
-    use crate::data_import::{CsvOptions, FileFormat, NullMarker, ReadError, preview_file};
+    use crate::data_import::{
+        CsvOptions, FileFormat, NullMarker, PreviewError, ReadError, preview_file,
+    };
 
     fn opts() -> CsvOptions {
         CsvOptions::default()
@@ -246,7 +248,7 @@ mod reader {
         let missing = std::path::Path::new("/nonexistent/dbento/in.csv");
         assert!(matches!(
             preview_file(missing, &FileFormat::Csv(opts()), 20),
-            Err(ReadError::Io(_))
+            Err(PreviewError::File(ReadError::Io(_)))
         ));
     }
 }
@@ -650,7 +652,9 @@ mod decode {
 
     use crate::EditValue;
     use crate::data_import::decode::{open_reader, read_error};
-    use crate::data_import::{CsvOptions, FileFormat, ReadError, TextEncoding, preview_file};
+    use crate::data_import::{
+        CsvOptions, FileFormat, PreviewError, ReadError, TextEncoding, preview_file,
+    };
 
     pub(super) fn enc(label: &str) -> TextEncoding {
         TextEncoding::from_label(label).unwrap()
@@ -810,7 +814,11 @@ mod decode {
         let (_d, path) = file_named("in.csv", b"id,name\n1,caf\xe9\n");
         assert_eq!(
             preview_file(&path, &csv(TextEncoding::auto()), 20),
-            Err(ReadError::InvalidUtf8 { offset: 13 })
+            Err(PreviewError::Read {
+                record: 1,
+                line: 2,
+                error: ReadError::InvalidUtf8 { offset: 13 }
+            })
         );
         let p = preview_file(&path, &csv(enc("windows-1252")), 20).unwrap();
         assert_eq!(p.rows, [vec![t("1"), t("caf\u{e9}")]]);
@@ -821,7 +829,7 @@ mod decode {
             assert_eq!(p.rows, [vec![t("1"), t("\u{e9}")]]);
             assert!(matches!(
                 preview_file(&path, &csv(enc("windows-1252")), 20),
-                Err(ReadError::BomMismatch { .. })
+                Err(PreviewError::File(ReadError::BomMismatch { .. }))
             ));
         }
     }
@@ -842,14 +850,22 @@ mod decode {
         let (_d, path) = file_named("in.csv", b"\xef\xbb\xbfa\n\xff\n");
         assert_eq!(
             preview_file(&path, &csv(TextEncoding::auto()), 20),
-            Err(ReadError::InvalidUtf8 { offset: 5 })
+            Err(PreviewError::Read {
+                record: 1,
+                line: 2,
+                error: ReadError::InvalidUtf8 { offset: 5 }
+            })
         );
         let (_d, path) = file_named("in.csv", b"\xff\xfea\0\n\0\0\xd8\n\0");
         assert_eq!(
             preview_file(&path, &csv(TextEncoding::auto()), 20),
-            Err(ReadError::InvalidEncoding {
-                encoding: "UTF-16LE",
-                offset: 6
+            Err(PreviewError::Read {
+                record: 1,
+                line: 2,
+                error: ReadError::InvalidEncoding {
+                    encoding: "UTF-16LE",
+                    offset: 6
+                }
             })
         );
     }
@@ -1160,8 +1176,8 @@ mod json_keys {
     use super::mapping::col;
     use crate::data_import::json::{KeyIndex, numeric_bool};
     use crate::data_import::{
-        Cell, CsvOptions, ExtraKey, FileFormat, JsonLayout, JsonOptions, MissingKey, ReadError,
-        guess_format, json_layout, preview_file,
+        Cell, CsvOptions, ExtraKey, FileFormat, JsonLayout, JsonOptions, MissingKey, PreviewError,
+        ReadError, guess_format, json_layout, preview_file,
     };
     use crate::{EditValue, Engine};
 
@@ -1237,16 +1253,20 @@ mod json_keys {
         let (_d, path) = file_named("in.jsonl", &wide(5, 1000));
         assert_eq!(
             preview_file(&path, &json(JsonLayout::Lines), 20),
-            Err(ReadError::TooManyKeys { limit: 4096 })
+            Err(PreviewError::File(ReadError::TooManyKeys { limit: 4096 }))
         );
         let (_d, path) = file_named("in.jsonl", b"{\"a\":1}\n[1]\n");
         assert_eq!(
             preview_file(&path, &json(JsonLayout::Lines), 20),
-            Err(ReadError::NotAnObject { found: "array" })
+            Err(PreviewError::Read {
+                record: 2,
+                line: 2,
+                error: ReadError::NotAnObject { found: "array" }
+            })
         );
         assert_eq!(
             preview_file(&path, &json(JsonLayout::Array), 20),
-            Err(ReadError::NotAnArray)
+            Err(PreviewError::File(ReadError::NotAnArray))
         );
         // Key discovery reads past the shown rows, so a bad record there still fails the preview.
         let mut late: Vec<String> = (1..=30).map(|i| format!("{{\"id\":{i}}}")).collect();
@@ -1254,7 +1274,11 @@ mod json_keys {
         let (_d, path) = file_named("in.jsonl", &lines(&late));
         assert_eq!(
             preview_file(&path, &json(JsonLayout::Lines), 20),
-            Err(ReadError::NotAnObject { found: "array" })
+            Err(PreviewError::Read {
+                record: 25,
+                line: 25,
+                error: ReadError::NotAnObject { found: "array" }
+            })
         );
         let (_d, path) = file_named("in.json", &utf16("[{\"id\": 1}]", true));
         assert_eq!(
@@ -1266,7 +1290,11 @@ mod json_keys {
         let (_d, path) = file_named("in.jsonl", b"{\"name\": \"caf\xe9\"}\n");
         assert_eq!(
             preview_file(&path, &json(JsonLayout::Lines), 20),
-            Err(ReadError::InvalidUtf8 { offset: 13 })
+            Err(PreviewError::Read {
+                record: 1,
+                line: 1,
+                error: ReadError::InvalidUtf8 { offset: 13 }
+            })
         );
         let latin = FileFormat::Json(JsonOptions {
             layout: JsonLayout::Lines,
@@ -1400,8 +1428,12 @@ mod json_keys {
         let (_d, path) = file_named("in.jsonl", b"{\"a\":1}\n{\"a\": 1,}\n");
         assert_eq!(
             preview_file(&path, &json(JsonLayout::Lines), 20),
-            Err(ReadError::InvalidJson {
-                message: "trailing comma".into()
+            Err(PreviewError::Read {
+                record: 2,
+                line: 2,
+                error: ReadError::InvalidJson {
+                    message: "trailing comma".into()
+                }
             })
         );
     }
@@ -1489,5 +1521,155 @@ mod json_run {
             .to_string(),
             "column \"pic\" is binary and takes \\x followed by hex digits"
         );
+    }
+}
+
+mod preview_location {
+    use super::decode::file_named;
+    use crate::data_import::{
+        CsvOptions, FileFormat, JsonLayout, JsonOptions, PreviewError, ReadError, preview_file,
+    };
+
+    fn csv() -> FileFormat {
+        FileFormat::Csv(CsvOptions::default())
+    }
+    fn json(layout: JsonLayout) -> FileFormat {
+        FileFormat::Json(JsonOptions {
+            layout,
+            ..JsonOptions::default()
+        })
+    }
+    fn preview(bytes: &[u8], format: &FileFormat) -> Result<(), PreviewError> {
+        let (_d, path) = file_named("in.data", bytes);
+        preview_file(&path, format, 20).map(|_| ())
+    }
+
+    #[test]
+    fn a_bad_csv_record_names_its_record_and_line() {
+        assert_eq!(
+            preview(b"id,name\n1,a\n2,b,c\n", &csv()),
+            Err(PreviewError::Read {
+                record: 2,
+                line: 3,
+                error: ReadError::FieldCount {
+                    expected: 2,
+                    found: 3
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn a_multi_line_field_moves_the_next_record_down() {
+        assert!(
+            matches!(
+                preview(b"id,name\n1,\"a\nb\nc\"\n2,x,y\n", &csv()),
+                Err(PreviewError::Read {
+                    record: 2,
+                    line: 5,
+                    ..
+                })
+            ),
+            "record 1 spans lines 2 to 4"
+        );
+    }
+
+    #[test]
+    fn an_unclosed_quote_names_the_line_its_record_starts_on() {
+        assert_eq!(
+            preview(b"id,name\n1,a\n2,\"b\nc\n", &csv()),
+            Err(PreviewError::Read {
+                record: 2,
+                line: 3,
+                error: ReadError::UnclosedQuote
+            })
+        );
+    }
+
+    #[test]
+    fn a_bad_header_is_not_a_record() {
+        assert_eq!(
+            preview(b"\"id,name\n1,2\n", &csv()),
+            Err(PreviewError::Header {
+                line: 1,
+                error: ReadError::UnclosedQuote
+            })
+        );
+    }
+
+    #[test]
+    fn json_lines_count_blank_lines_but_not_as_records() {
+        assert!(
+            matches!(
+                preview(b"{\"a\":1}\n\n{\"a\":}\n", &json(JsonLayout::Lines)),
+                Err(PreviewError::Read {
+                    record: 2,
+                    line: 3,
+                    error: ReadError::InvalidJson { .. }
+                })
+            ),
+            "the blank line 2 is no record"
+        );
+    }
+
+    #[test]
+    fn a_json_array_element_names_its_place_and_first_line() {
+        let text = b"[\n{\"a\":1},\n{\"a\":2},\n\n\n\n{\"a\":}\n]\n";
+        assert!(
+            matches!(
+                preview(text, &json(JsonLayout::Array)),
+                Err(PreviewError::Read {
+                    record: 3,
+                    line: 7,
+                    error: ReadError::InvalidJson { .. }
+                })
+            ),
+            "element 3 starts on line 7"
+        );
+    }
+
+    #[test]
+    fn whole_file_json_faults_name_no_record() {
+        assert_eq!(
+            preview(b"{\"a\":1}\n", &json(JsonLayout::Array)),
+            Err(PreviewError::File(ReadError::NotAnArray))
+        );
+        let keys: Vec<String> = (0..4097).map(|i| format!("\"k{i}\":1")).collect();
+        let wide = format!("{{{}}}\n", keys.join(","));
+        assert_eq!(
+            preview(wide.as_bytes(), &json(JsonLayout::Lines)),
+            Err(PreviewError::File(ReadError::TooManyKeys { limit: 4096 }))
+        );
+    }
+
+    #[test]
+    fn each_variant_reads_like_the_import_run() {
+        let cases = [
+            (
+                PreviewError::File(ReadError::NotAnArray),
+                "the file is not a JSON array; choose JSON Lines for one object per line",
+            ),
+            (
+                PreviewError::Header {
+                    line: 1,
+                    error: ReadError::UnclosedQuote,
+                },
+                "the header (line 1): a quoted field is not closed before the end of the file",
+            ),
+            (
+                PreviewError::Read {
+                    record: 2,
+                    line: 3,
+                    error: ReadError::FieldCount {
+                        expected: 2,
+                        found: 3,
+                    },
+                },
+                "record 2 (line 3): record has 3 fields, expected 2",
+            ),
+        ];
+        for (error, text) in cases {
+            assert_eq!(error.to_string(), text, "{error:?}");
+        }
     }
 }
