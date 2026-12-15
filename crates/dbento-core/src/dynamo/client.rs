@@ -137,6 +137,14 @@ impl DynamoClient {
         }
     }
 
+    /// The same SDK client behind the read-only allowlist; the SDK client is shared, not rebuilt.
+    pub(crate) fn read_only_view(&self) -> DynamoClient {
+        DynamoClient {
+            inner: self.inner.clone(),
+            read_only: true,
+        }
+    }
+
     fn gate<E>(&self, op: DynamoOp) -> Result<(), CallError<E>> {
         if allowed(op, self.read_only) {
             Ok(())
