@@ -619,12 +619,22 @@ fn sets_autocommit_on(rest: &str) -> bool {
                 (session, atoms) = (true, tail);
             }
         }
-        let Some((&name, tail)) = atoms.split_first() else {
+        let Some((&name, mut tail)) = atoms.split_first() else {
             return false;
+        };
+        // A backquoted name after `@@` or `@@scope.` is its own quoted atom, so join it on.
+        let mut quoted_name = || match tail.split_first() {
+            Some((&quoted, rest)) if quoted.starts_with('`') => {
+                tail = rest;
+                quoted.trim_matches('`')
+            }
+            _ => "",
         };
         let (name, this_session) = match name.strip_prefix("@@") {
             Some(system) => match system.split_once('.') {
+                Some((scope, "")) => (quoted_name(), is_any(scope, &["SESSION", "LOCAL"])),
                 Some((scope, name)) => (name, is_any(scope, &["SESSION", "LOCAL"])),
+                None if system.is_empty() => (quoted_name(), true),
                 None => (system, true),
             },
             None if name.starts_with('@') => return false,
@@ -2037,6 +2047,9 @@ mod mysql_tests {
             "SET @x=IF(a,1,2), autocommit=1",
             "SET GLOBAL a=1, SESSION autocommit=1",
             "SET @@global.a=1, autocommit=1",
+            "SET @@session.`autocommit`=1",
+            "SET @@`autocommit`=1",
+            "SET @@local.`autocommit`=1",
             "BEGIN NOT ATOMIC CREATE TABLE t(a INT); END",
             "BEGIN NOT ATOMIC IF 1 THEN DROP TABLE t; END IF; END",
             "BEGIN NOT ATOMIC SET autocommit=1; END",
@@ -2058,6 +2071,7 @@ mod mysql_tests {
             "SET GLOBAL autocommit=1",
             "SET GLOBAL a=1, autocommit=1",
             "SET @@global.autocommit=1",
+            "SET @@global.`autocommit`=1",
             "SET PERSIST autocommit=1",
             "SET @x='autocommit=1'",
             "SET @x=1, # autocommit=1",
