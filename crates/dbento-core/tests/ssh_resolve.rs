@@ -441,3 +441,20 @@ fn a_parser_hop_reads_its_own_block() {
         vec![PathBuf::from("/c/hop-cert.pub")]
     );
 }
+
+#[test]
+fn the_parser_offers_every_certificate_file_in_order() {
+    let config =
+        "Host jump\n  CertificateFile ~/.ssh/a-cert.pub\n  CertificateFile /c/b-cert.pub\n";
+    let (d, r) = resolve(JUMP, config, &[]);
+    assert_eq!(
+        r.unwrap().certificate_files,
+        vec![
+            d.path().join(".ssh/a-cert.pub"),
+            PathBuf::from("/c/b-cert.pub")
+        ]
+    );
+    let config =
+        "Host jump\n  CertificateFile /c/b-cert.pub\n  CertificateFile ~/.ssh/%h-cert.pub\n";
+    refused_for(resolve(JUMP, config, &[]).1, "a % token");
+}

@@ -7,7 +7,7 @@
 use super::jump::{build_chain, parse_entries};
 use super::{openssh, ssh_g};
 use crate::workspace::{ConnectionConfig, JumpSpec, SshAuth, SshConfig, Workspace};
-use ssh2_config::{HostParams, ParseRule, SshConfig as OpenSshConfig};
+use ssh2_config::{HostParams, ParseRule, SshConfig as OpenSshConfig, SshParserError};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufReader, ErrorKind};
@@ -282,7 +282,7 @@ pub fn resolve_ssh(
     }
     let alias = ssh.host();
     let file = home.dir.join(".ssh").join("config");
-    let config = read_config(&file, home)?;
+    let config = read_config(&file, home, alias)?;
     let unsupported = |construct| SshResolveError::Unsupported {
         alias: alias.to_owned(),
         construct,
@@ -290,27 +290,21 @@ pub fn resolve_ssh(
         by_ssh: false,
     };
 
-    // ssh2-config skips a Match block's condition, so its lines would leak into whichever Host
-    // block precedes it; any Match anywhere, included files too, refuses.
-    let has_match = config.get_hosts().iter().any(|host| {
-        host.params
-            .ignored_fields
-            .keys()
-            .any(|key| key.eq_ignore_ascii_case("match"))
-    });
-    if has_match {
+    // The parser's Match evaluation differs from OpenSSH's (no exec, no canonical pass), so any
+    // Match block anywhere, included files too, refuses before a query could apply it.
+    if config
+        .get_hosts()
+        .iter()
+        .any(|host| host.criteria.is_some())
+    {
         return Err(unsupported("Match"));
     }
     let params = config.query(alias);
-    if params
-        .unsupported_fields
-        .get("proxycommand")
-        .is_some_and(|args| !is_none(args))
-    {
+    if proxied(&params) {
         return Err(unsupported("ProxyCommand"));
     }
     let (identity_agent, identities_only, certificate_files) =
-        identity_keys(&params, home, &file, &unsupported)?;
+        identity_keys(&params, home, &unsupported)?;
 
     // A `%` token is refused only in a value actually taken; one dbento.toml overrides is unused.
     let config_user = params.user.filter(|_| ssh.user().is_none());
@@ -386,15 +380,11 @@ fn parser_hop(
         by_ssh: false,
     };
     let params = config.query(alias);
-    if params
-        .unsupported_fields
-        .get("proxycommand")
-        .is_some_and(|args| !is_none(args))
-    {
+    if proxied(&params) {
         return Err(unsupported("ProxyCommand"));
     }
     let (identity_agent, identities_only, certificate_files) =
-        identity_keys(&params, home, file, &unsupported)?;
+        identity_keys(&params, home, &unsupported)?;
     let config_user = params.user.filter(|_| entry.user().is_none());
     let config_keys = params.identity_file.unwrap_or_default();
     if tokened(
@@ -442,49 +432,33 @@ fn own_entries(alias: &str, raw: Option<&[String]>) -> Result<Vec<JumpSpec>, Ssh
     })
 }
 
-/// A host's IdentityAgent, IdentitiesOnly and CertificateFile as the parser reads them; all
-/// three are always taken, so a `%` token in either path refuses, as does a flag word OpenSSH
-/// would reject.
+/// A host's IdentityAgent, IdentitiesOnly and CertificateFiles as the parser reads them; all
+/// are always taken, so a `%` token in any path refuses. The parser already rejected a flag
+/// word OpenSSH would.
 fn identity_keys(
     params: &HostParams,
     home: &SshHome,
-    file: &Path,
     unsupported: &dyn Fn(&'static str) -> SshResolveError,
 ) -> Result<(IdentityAgent, bool, Vec<PathBuf>), SshResolveError> {
-    let identity_agent = match params.unsupported_fields.get("identityagent") {
+    let identity_agent = match params.identity_agent.as_deref() {
         None => IdentityAgent::Default,
-        Some(args) => {
-            let value = args.join(" ");
-            if value.contains('%') {
-                return Err(unsupported("a % token"));
-            }
-            identity_agent(&value, home).map_err(unsupported)?
-        }
-    };
-    let identities_only = match params.unsupported_fields.get("identitiesonly") {
-        None => false,
-        Some(args) => match args.as_slice() {
-            [word] if word.eq_ignore_ascii_case("yes") || word.eq_ignore_ascii_case("true") => true,
-            [word] if word.eq_ignore_ascii_case("no") || word.eq_ignore_ascii_case("false") => {
-                false
-            }
-            _ => {
-                return Err(SshResolveError::Config {
-                    path: file.to_owned(),
-                    message: format!("IdentitiesOnly `{}` is not yes or no", args.join(" ")),
-                });
-            }
-        },
+        Some(value) if value.contains('%') => return Err(unsupported("a % token")),
+        Some(value) => identity_agent(value, home).map_err(unsupported)?,
     };
     // ssh2-config has already expanded a leading `~`; anything still relative is the home's.
-    let certificate_files = match &params.certificate_file {
-        None => Vec::new(),
-        Some(cert) if cert.to_string_lossy().contains('%') => {
-            return Err(unsupported("a % token"));
-        }
-        Some(cert) => vec![home.dir.join(cert)],
-    };
-    Ok((identity_agent, identities_only, certificate_files))
+    let certs = params.certificate_file.as_deref().unwrap_or_default();
+    if certs
+        .iter()
+        .any(|cert| cert.to_string_lossy().contains('%'))
+    {
+        return Err(unsupported("a % token"));
+    }
+    let certificate_files = certs.iter().map(|cert| home.dir.join(cert)).collect();
+    Ok((
+        identity_agent,
+        params.identities_only.unwrap_or(false),
+        certificate_files,
+    ))
 }
 
 /// Whether a `%` token sits in a value the parser would take; it cannot expand them.
@@ -663,8 +637,9 @@ pub fn ssh_warnings(ws: &Workspace, home: &SshHome) -> Vec<String> {
         .collect()
 }
 
-/// The parsed `~/.ssh/config`, or an empty one when the file does not exist.
-fn read_config(file: &Path, home: &SshHome) -> Result<OpenSshConfig, SshResolveError> {
+/// The parsed `~/.ssh/config`, or an empty one when the file does not exist. A Match line the
+/// parser cannot read refuses for `alias` as any Match does, rather than as a broken file.
+fn read_config(file: &Path, home: &SshHome, alias: &str) -> Result<OpenSshConfig, SshResolveError> {
     let failed = |message: String| SshResolveError::Config {
         path: file.to_owned(),
         message,
@@ -676,16 +651,34 @@ fn read_config(file: &Path, home: &SshHome) -> Result<OpenSshConfig, SshResolveE
     };
     OpenSshConfig::default()
         .home_dir(&home.dir)
-        .parse(
-            &mut BufReader::new(opened),
-            ParseRule::ALLOW_UNKNOWN_FIELDS | ParseRule::ALLOW_UNSUPPORTED_FIELDS,
-        )
-        .map_err(|e| failed(e.to_string()))
+        .parse(&mut BufReader::new(opened), ParseRule::ALLOW_UNKNOWN_FIELDS)
+        .map_err(|e| {
+            let bad_match = matches!(
+                e,
+                SshParserError::MissingMatchArgument(_)
+                    | SshParserError::MatchAllNotAlone
+                    | SshParserError::UnsupportedMatchCriterion(_)
+                    | SshParserError::InvalidLocalNetwork(_)
+            );
+            if bad_match {
+                SshResolveError::Unsupported {
+                    alias: alias.to_owned(),
+                    construct: "Match",
+                    file: file.to_owned(),
+                    by_ssh: false,
+                }
+            } else {
+                failed(e.to_string())
+            }
+        })
 }
 
-/// Whether a proxy setting is the single word `none`, which switches it off.
-fn is_none(args: &[String]) -> bool {
-    matches!(args, [only] if only.eq_ignore_ascii_case("none"))
+/// Whether the host dials through a ProxyCommand; the word `none` switches it off.
+fn proxied(params: &HostParams) -> bool {
+    params
+        .proxy_command
+        .as_deref()
+        .is_some_and(|command| !command.trim().eq_ignore_ascii_case("none"))
 }
 
 /// One IdentityAgent value as OpenSSH reads it; `Err` is the refused construct. A `$NAME`

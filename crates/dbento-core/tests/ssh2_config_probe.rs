@@ -1,4 +1,4 @@
-//! ssh2-config 0.9 behaviour the resolver relies on: Include, Match and `%` tokens.
+//! ssh2-config 0.10 behaviour the resolver relies on: Include, Match and `%` tokens.
 use ssh2_config::{ParseRule, SshConfig};
 use std::fs::File;
 use std::io::BufReader;
@@ -20,10 +20,7 @@ fn parse(home: &Path) -> SshConfig {
     let mut reader = BufReader::new(File::open(home.join(".ssh/config")).unwrap());
     SshConfig::default()
         .home_dir(home)
-        .parse(
-            &mut reader,
-            ParseRule::ALLOW_UNKNOWN_FIELDS | ParseRule::ALLOW_UNSUPPORTED_FIELDS,
-        )
+        .parse(&mut reader, ParseRule::ALLOW_UNKNOWN_FIELDS)
         .unwrap()
 }
 
@@ -59,22 +56,16 @@ fn a_relative_include_resolves_under_dot_ssh() {
 }
 
 #[test]
-fn a_match_line_in_an_included_file_is_kept_as_an_ignored_field() {
-    let d = home(
-        "Include conf.d/jump\n",
-        &[(
-            "conf.d/jump",
-            "Host jump\n  HostName x\nMatch host other\n  User y\n",
-        )],
-    );
-    let config = parse(d.path());
-    let has_match = config.get_hosts().iter().any(|h| {
-        h.params
-            .ignored_fields
-            .keys()
-            .any(|k| k.eq_ignore_ascii_case("match"))
-    });
-    assert!(has_match, "{config:?}");
+fn a_match_line_becomes_a_host_with_criteria_in_the_main_and_an_included_file() {
+    let block = "Host jump\n  HostName x\nMatch host other\n  User y\n";
+    for d in [
+        home(block, &[]),
+        home("Include conf.d/jump\n", &[("conf.d/jump", block)]),
+    ] {
+        let config = parse(d.path());
+        let has_match = config.get_hosts().iter().any(|h| h.criteria.is_some());
+        assert!(has_match, "{config:?}");
+    }
 }
 
 #[test]
