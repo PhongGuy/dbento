@@ -516,10 +516,11 @@ fn mysql_labelled_keyword<'a>(sql: &'a str, first: &'a str) -> Option<&'a str> {
 }
 
 /// `mysql_leading_keyword`, but empty at the same place when the letters are only the front of
-/// a longer identifier such as `create_time`.
+/// a longer identifier such as `create_time`. `@` and `.` may follow, as in `SET@@autocommit`.
 fn mysql_whole_keyword(sql: &str) -> &str {
     let word = mysql_leading_keyword(sql);
-    if after_word(sql, word).starts_with(mysql_word_char) {
+    let identifier = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '$');
+    if after_word(sql, word).starts_with(identifier) {
         &word[..0]
     } else {
         word
@@ -2163,6 +2164,9 @@ mod mysql_tests {
             "IF 1 THEN WHILE 1 DO CREATE TABLE t(a int); END WHILE; END IF",
             "BEGIN NOT ATOMIC lbl: LOOP DROP TABLE t; END LOOP; END",
             "if 1 then repeat create table t(a int); until 1 end repeat; end if",
+            "SET@@autocommit=1",
+            "SET@@session.autocommit=1",
+            "IF 1 THEN SET@@autocommit=1; END IF",
         ] {
             assert!(commits(sql), "{sql}");
         }
