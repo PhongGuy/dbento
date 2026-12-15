@@ -12,6 +12,7 @@ mod import_data;
 mod interrupt;
 mod json;
 mod mcp;
+mod output_file;
 mod params;
 mod run;
 mod secret;

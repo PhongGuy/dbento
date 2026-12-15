@@ -1,7 +1,9 @@
 //! The `jsonl`, `markdown`, `sql` and `xlsx` output formats: each result through its own core
-//! `ExportWriter` on stdout, with notes and errors on stderr as `csv` writes them.
+//! `ExportWriter` on stdout or the `--output` file, with notes and errors on stderr as `csv`
+//! writes them.
 
-use std::io::{self, Stdout, Write};
+use std::io::{self, Write};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use dbento_core::export::{
@@ -72,7 +74,8 @@ fn identifier(text: &str, fold: bool) -> Option<(String, Option<&str>)> {
     }
 }
 
-/// Why `--format xlsx` cannot run: a terminal stdout first, then more than one statement.
+/// Why `--format xlsx` cannot run: a terminal stdout first (pass false when writing to a
+/// file), then more than one statement.
 pub(crate) fn xlsx_refusal(stdout_is_terminal: bool, statements: usize) -> Option<&'static str> {
     if stdout_is_terminal {
         Some("xlsx output is binary; redirect stdout to a file")
@@ -83,31 +86,38 @@ pub(crate) fn xlsx_refusal(stdout_is_terminal: bool, statements: usize) -> Optio
     }
 }
 
-/// Streams each result with columns as one export format on stdout; notes go to `err`.
-pub(crate) struct ExportSink<E: Write> {
+/// Streams each result with columns as one export format into `out`; notes go to `err`.
+/// `out` is a shared handle such as `&Stdout` or `&File`, copied into each result's writer.
+pub(crate) struct ExportSink<O: Write + Copy + Send, E: Write> {
     kind: ExportFormatKind,
+    out: O,
+    /// Where XLSX keeps its scratch files; the system temp folder when None.
+    temp_dir: Option<PathBuf>,
     /// The INSERT target table, the same for every result of the run.
     table: Option<RelationRef>,
     engine: Engine,
     err: E,
     /// The current result's writer, until the output refuses a row as full.
-    writer: Option<ExportWriter<Stdout>>,
+    writer: Option<ExportWriter<O>>,
     /// Results written so far, so the next Markdown table starts after a blank line.
     results: usize,
     /// The statement in progress, for the notes.
     index: usize,
 }
 
-impl<E: Write> ExportSink<E> {
-    /// A sink writing `kind`; INSERT needs `table`, the other formats ignore it.
+impl<O: Write + Copy + Send, E: Write> ExportSink<O, E> {
+    /// A sink writing `kind` into `out`; INSERT needs `table`, the other formats ignore it.
     pub(crate) fn new(
         kind: ExportFormatKind,
         table: Option<RelationRef>,
         engine: Engine,
+        out: O,
         err: E,
     ) -> Self {
         Self {
             kind,
+            out,
+            temp_dir: None,
             table,
             engine,
             err,
@@ -115,6 +125,12 @@ impl<E: Write> ExportSink<E> {
             results: 0,
             index: 0,
         }
+    }
+
+    /// This sink with XLSX's scratch files kept in `dir`.
+    pub(crate) fn with_temp_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.temp_dir = dir;
+        self
     }
 
     /// The format for a result of `columns`; INSERT maps each column to its own name.
@@ -158,7 +174,7 @@ fn output_error(e: ExportError) -> io::Error {
     }
 }
 
-impl<E: Write> Sink for ExportSink<E> {
+impl<O: Write + Copy + Send, E: Write> Sink for ExportSink<O, E> {
     fn begin(&mut self, _connection: &str) -> io::Result<()> {
         Ok(())
     }
@@ -172,12 +188,16 @@ impl<E: Write> Sink for ExportSink<E> {
             return Err(io::Error::other("no INSERT target for this result"));
         };
         if self.kind == ExportFormatKind::Markdown && self.results > 0 {
-            let mut out = io::stdout();
+            let mut out = self.out;
             out.write_all(b"\n")?;
             out.flush()?;
         }
         self.results += 1;
-        let writer = ExportWriter::new(&format, columns, ExportOptions::default(), io::stdout());
+        let mut options = ExportOptions::default();
+        if let Some(dir) = &self.temp_dir {
+            options = options.with_temp_dir(dir);
+        }
+        let writer = ExportWriter::new(&format, columns, options, self.out);
         self.writer = Some(writer.map_err(output_error)?);
         Ok(())
     }
