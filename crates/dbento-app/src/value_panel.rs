@@ -173,6 +173,7 @@ pub struct ValuePanel {
     view: Option<ValueTab>,
     generation: u64,
     copies: u64,
+    renders: u64,
     // The Text or JSON view's editor, with the generation and tab it was built for.
     editor: Option<(u64, ValueTab, Entity<EditorState>)>,
     // The Image view's preview, held until the cell changes or the panel closes.
@@ -212,6 +213,7 @@ impl ValuePanel {
             view: None,
             generation: 0,
             copies: 0,
+            renders: 0,
             editor: None,
             image: None,
             declared: None,
@@ -358,6 +360,11 @@ impl ValuePanel {
     /// Cells copied out of the store so far.
     pub fn copies(&self) -> u64 {
         self.copies
+    }
+
+    /// Times the panel has rendered so far.
+    pub fn renders(&self) -> u64 {
+        self.renders
     }
 
     /// The prepared views of the shown cell.
@@ -1109,8 +1116,9 @@ impl ValuePanel {
         }
     }
 
-    // Scrolling and fetching notify the followed tab on every frame; re-render only when
-    // something drawn from it changed since the last render.
+    // Scrolling notifies the followed tab every frame; re-render only when what is drawn from
+    // it changed. The shell caches the panel, so a tab read in render never redraws it alone:
+    // everything render draws from the tab belongs in `Outside`.
     fn notify_if_outside_changed(&mut self, cx: &mut Context<Self>) {
         if self.outside(cx) != self.drawn {
             cx.notify();
@@ -1395,6 +1403,7 @@ impl ValuePanel {
 
 impl Render for ValuePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.renders += 1;
         self.sync_draft(window, cx);
         self.sync_editor(window, cx);
         self.drawn = self.outside(cx);
