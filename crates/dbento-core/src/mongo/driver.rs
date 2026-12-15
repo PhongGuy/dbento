@@ -254,7 +254,13 @@ impl Driver for MongoDriver {
         if let Some(ep) = &socks {
             options.socks5_proxy = Some(proxy_of(ep));
         }
-        let client = Client::with_options(options).map_err(fail)?;
+        // Building the client does no network I/O; with rustls the only file it opens is the
+        // certificate key file, so an I/O error here is that file failing to open.
+        let client =
+            Client::with_options(options).map_err(|e| match (&*e.kind, &cert_key_file) {
+                (ErrorKind::Io(io), Some(path)) => cert_key_file_error(conn, path, io),
+                _ => fail(e),
+            })?;
 
         // These commands need no privileges, so an unauthenticated session gets this far and
         // its empty privilege list reads as `BestEffort`.
@@ -796,6 +802,23 @@ pub(crate) fn enforcement_of(actions: &BTreeSet<String>) -> ReadOnlyEnforcement 
 pub(crate) fn version_of(text: &str) -> Option<(u16, u16, u16)> {
     let mut parts = text.split(['.', '-']).map(|p| p.parse::<u16>().ok());
     Some((parts.next()??, parts.next()??, parts.next()??))
+}
+
+/// The `tlsCertificateKeyFile` at `path` that could not be read, with `io` as the reason; a reason
+/// that quotes the path is replaced so the path is only ever reported in its own field.
+fn cert_key_file_error(conn: &ConnectionConfig, path: &Path, io: &std::io::Error) -> ConnectError {
+    let reason = io.to_string();
+    let reason = if reason.contains(&*path.to_string_lossy()) {
+        "cannot be read".to_owned()
+    } else {
+        reason
+    };
+    ConnectError::TlsFile {
+        host: conn.display_target(),
+        setting: TlsSetting::MongoCertKeyFile,
+        path: path.to_path_buf(),
+        reason,
+    }
 }
 
 /// `e` as a `TlsFile` error when it is the driver's refusal of the `tlsCAFile` at `ca` or the

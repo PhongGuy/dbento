@@ -102,3 +102,26 @@ async fn a_missing_ca_file_is_a_tls_error_named_from_the_workspace() {
         other => panic!("{:?}", other.err()),
     }
 }
+
+#[tokio::test]
+async fn a_missing_certificate_key_file_is_a_tls_error_named_from_the_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = "mongodb://127.0.0.1:1/x?tls=true&tlsCertificateKeyFile=certs/none.pem";
+    let toml = format!("dbento = 1\n[connections.c]\nengine = \"mongodb\"\nuri = \"{uri}\"\n");
+    std::fs::write(dir.path().join("dbento.toml"), toml).unwrap();
+    let ws = Workspace::open(dir.path()).unwrap();
+    let conn = ws.declared("c").unwrap();
+    match connect(&ws, conn, None, SessionOptions::default()).await {
+        Err(ConnectError::TlsFile {
+            setting,
+            path,
+            reason,
+            ..
+        }) => {
+            assert_eq!(setting, TlsSetting::MongoCertKeyFile);
+            assert_eq!(path, dir.path().join("certs/none.pem"));
+            assert!(!reason.contains("none.pem"), "{reason}");
+        }
+        other => panic!("{:?}", other.err()),
+    }
+}
