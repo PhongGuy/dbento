@@ -257,7 +257,7 @@ host on its own:
   `<file>.pub`, the file itself, or the public section of an OpenSSH private key. The agent's
   certificates for those keys are offered too, and a failed sign-in counts the keys left out.
 - `CertificateFile` certificates are offered first, with the matching key file or a key the
-  agent holds. RSA certificate files are skipped with a key file but sign in through the agent.
+  agent holds.
   `${VAR}` in the path is not expanded. A certificate nothing could be paired with says so in a
   failed sign-in, naming where its key was looked for.
 
@@ -307,10 +307,8 @@ CA) connect through the plain-key check.
 For signing in, Dbento offers user certificates held by the SSH agent, `<identity_file>-cert.pub`
 next to a key file it opens, and each `CertificateFile` (see Agent and identities). A certificate is
 not offered when it belongs to another key, is a host certificate, or is outside its validity period,
-and a failed sign-in says why. An RSA certificate file paired with a key file is skipped, because
-this client signs it in a form that OpenSSH 8.8 and later refuses. A `CertificateFile` RSA
-certificate whose key is in the agent signs in, and loading any of them into the agent with
-`ssh-add` works too.
+and a failed sign-in says why. RSA certificates sign in with the strongest RSA signature the
+server lists, so OpenSSH 8.8 and later accept them, with a key file or the agent.
 
 ### Imported tunnels
 
