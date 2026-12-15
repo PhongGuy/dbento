@@ -180,6 +180,8 @@ pub const HISTORY_KEYS: &str = "secondary-shift-h";
 pub const INSPECTOR_KEYS: &str = "secondary-shift-d";
 /// The keys for `ToggleValuePanel`; Ctrl+Shift+V stays free for pasting on Linux.
 pub const VALUE_PANEL_KEYS: &str = "secondary-shift-j";
+/// The label `ToggleValuePanel` shows in the palette, the keymap and the results toolbar.
+pub const VALUE_PANEL_LABEL: &str = "Toggle value panel";
 /// The keys for `ReloadWorkspace`.
 pub const RELOAD_WORKSPACE_KEYS: &str = "secondary-shift-r";
 /// The keys for `NewConnection`.
@@ -484,7 +486,7 @@ pub fn bindings() -> Vec<Binding> {
             VALUE_PANEL_KEYS,
             || Box::new(ToggleValuePanel),
             None,
-            Some("Toggle value panel"),
+            Some(VALUE_PANEL_LABEL),
         ),
         row(
             "workspace.reload",
