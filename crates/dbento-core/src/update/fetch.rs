@@ -5,6 +5,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -242,6 +243,7 @@ pub(crate) fn agent(timeouts: &Timeouts, total: Duration, https_only: bool) -> A
         .tls_config(
             TlsConfig::builder()
                 .root_certs(RootCerts::PlatformVerifier)
+                .unversioned_rustls_crypto_provider(Arc::new(crate::tls::ring_provider()))
                 .build(),
         )
         .timeout_connect(Some(timeouts.connect))
@@ -309,6 +311,19 @@ mod tests {
             s.received_requests().await.unwrap().is_empty(),
             "the request was sent"
         );
+    }
+
+    // ureq picks its TLS backend at connect time, so a handshake against a socket that hangs up
+    // proves the agent carries a crypto provider: it must fail as an error, never panic.
+    #[test]
+    fn an_https_call_fails_as_an_error_when_the_peer_hangs_up() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/latest.json", listener.local_addr().unwrap());
+        let peer = std::thread::spawn(move || drop(listener.accept()));
+        let t = Timeouts::default();
+        let got = agent(&t, t.manifest, false).get(&url).call();
+        assert!(got.is_err(), "the call to a hung-up peer succeeded");
+        peer.join().unwrap();
     }
 
     // A link planted at the exact `.part` path is refused before any request, never followed.

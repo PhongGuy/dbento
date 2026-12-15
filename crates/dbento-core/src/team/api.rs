@@ -3,6 +3,7 @@
 //! server the user typed.
 
 use std::io::Read;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -139,6 +140,7 @@ impl PotluckClient {
                 .tls_config(
                     TlsConfig::builder()
                         .root_certs(RootCerts::PlatformVerifier)
+                        .unversioned_rustls_crypto_provider(Arc::new(crate::tls::ring_provider()))
                         .build(),
                 )
                 .timeout_connect(Some(Duration::from_secs(10)))
@@ -434,4 +436,25 @@ struct ErrorWire {
     code: String,
     #[serde(default)]
     message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PotluckClient;
+    use crate::team::account::ServerUrl;
+
+    // ureq picks its TLS backend at connect time, so a handshake against a socket that hangs up
+    // proves the client carries a crypto provider: it must fail as an error, never panic.
+    #[test]
+    fn an_https_call_fails_as_an_error_when_the_peer_hangs_up() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = ServerUrl::parse(&format!("https://{}", listener.local_addr().unwrap()));
+        let peer = std::thread::spawn(move || drop(listener.accept()));
+        let client = PotluckClient::new(&server.unwrap(), false).unwrap();
+        assert!(
+            client.server_info().is_err(),
+            "the call to a hung-up peer succeeded"
+        );
+        peer.join().unwrap();
+    }
 }

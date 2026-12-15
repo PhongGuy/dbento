@@ -82,3 +82,10 @@ P6
           included) decodes as UTF-8 instead of its locale's code page.
   Files: src/tds/collation.rs
   Upstream: none found (searched tiberius-rs/tiberius issues and PRs, 2026-10-30)
+
+P7
+  Change: resolve_crypto_provider carries #[expect(deprecated)]. rustls
+          0.23.48 deprecated ring::default_provider with no replacement, and
+          ring stays the fallback, so the lint is expected rather than fixed.
+  Files: src/client/tls_stream/rustls_tls_stream.rs
+  Upstream: none filed (project rule: own issue and local workaround)
