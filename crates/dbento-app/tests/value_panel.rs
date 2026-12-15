@@ -390,6 +390,25 @@ fn a_drawn_panel_follows_a_move_to_another_cell(cx: &mut TestAppContext) {
     );
 }
 
+// A save starting and ending changes only the why line, so on an unchanged cell only the
+// panel's own notify gate can redraw it.
+#[gpui_kit::test]
+fn a_save_starting_and_ending_notifies_the_panel_on_the_same_cell(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    let m = o.model(cx);
+    assert!(m.update(cx, |m, cx| m.stage_cell(1, 1, "other", cx)));
+    select(cx, &o, 0, 4);
+    assert!(drawn(cx, &o, "value-panel"), "the panel is on screen");
+    let (count, _sub) = count_notifies(cx, &o);
+    assert!(m.update(cx, |m, cx| m.save(cx)), "the save starts");
+    wait_prompt(cx, &m);
+    let started = count.get();
+    assert!(started > 0, "a save starting must notify the panel");
+    m.update(cx, |m, cx| m.rollback(cx));
+    wait_idle(cx, &m);
+    assert!(count.get() > started, "a save ending must notify the panel");
+}
+
 #[gpui_kit::test]
 fn a_drawn_panel_follows_typing_and_a_save_on_the_same_cell(cx: &mut TestAppContext) {
     let o = browsing_v(cx, "");
