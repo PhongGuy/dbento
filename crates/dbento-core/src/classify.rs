@@ -469,23 +469,61 @@ fn mysql_keyword_classification(sql: &str) -> Classification {
     }
 }
 
-/// Whether MySQL commits an open transaction before running `sql`, read from its leading
-/// words: DDL except on temporary tables, BEGIN, START TRANSACTION, LOCK TABLES, SET turning
-/// autocommit on, and a MariaDB `BEGIN NOT ATOMIC` block whose body holds one of these.
+/// Whether MySQL commits an open transaction before running `sql`: a statement that does so
+/// itself, or a MariaDB compound statement (`BEGIN NOT ATOMIC`, IF, CASE, LOOP, WHILE, REPEAT,
+/// optionally labelled) whose body holds one.
 fn mysql_commits_implicitly(sql: &str) -> bool {
+    let first = mysql_leading_keyword(sql);
+    let is = |word: &str, wanted: &str| word.eq_ignore_ascii_case(wanted);
+    let compound = ["IF", "CASE", "LOOP", "WHILE", "REPEAT"];
+    if compound.iter().any(|w| is(first, w)) {
+        return compound_body_commits(after_word(sql, first));
+    }
+    // A labelled BEGIN can only open a block, so its body is scanned with or without NOT ATOMIC.
+    if let Some(word) = mysql_labelled_keyword(sql, first) {
+        let block = ["LOOP", "WHILE", "REPEAT", "BEGIN"];
+        return block.iter().any(|w| is(word, w)) && compound_body_commits(after_word(sql, word));
+    }
+    let not = mysql_leading_keyword(after_word(sql, first));
+    let atomic = mysql_leading_keyword(after_word(sql, not));
+    if is(first, "BEGIN") && is(not, "NOT") && is(atomic, "ATOMIC") {
+        return compound_body_commits(after_word(sql, atomic));
+    }
+    mysql_statement_commits(sql)
+}
+
+/// The keyword after a leading statement label, a plain or backquoted name and a `:` that is
+/// not `:=`, given `first`, the leading keyword of `sql`. None when `sql` has no label.
+fn mysql_labelled_keyword<'a>(sql: &'a str, first: &'a str) -> Option<&'a str> {
+    let start = &sql[first.as_ptr() as usize - sql.as_ptr() as usize..];
+    let name_len = if let Some(quoted) = start.strip_prefix('`') {
+        // A doubled backquote is one inside the name, so the name ends at a lone one.
+        let mut chars = quoted.char_indices().peekable();
+        loop {
+            let (k, c) = chars.next()?;
+            if c == '`' && chars.next_if(|&(_, c)| c == '`').is_none() {
+                break k + 2;
+            }
+        }
+    } else {
+        start
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '$')))
+            .unwrap_or(start.len())
+    };
+    let rest = start[name_len..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let after = rest.strip_prefix(':')?;
+    (name_len > 0 && !after.starts_with('=')).then(|| mysql_leading_keyword(after))
+}
+
+/// Whether a single statement commits an open transaction, read from its leading words: DDL
+/// except on temporary tables, BEGIN, START TRANSACTION, LOCK TABLES and SET turning autocommit
+/// on. A compound keyword is not one of these, which keeps the body scan from recursing.
+fn mysql_statement_commits(sql: &str) -> bool {
     let first = mysql_leading_keyword(sql);
     let next = |word: &str| mysql_leading_keyword(after_word(sql, word));
     let is = |word: &str, wanted: &str| word.eq_ignore_ascii_case(wanted);
     match first.to_ascii_uppercase().as_str() {
-        "BEGIN" => {
-            let not = next(first);
-            let atomic = next(not);
-            if is(not, "NOT") && is(atomic, "ATOMIC") {
-                compound_body_commits(after_word(sql, atomic))
-            } else {
-                true
-            }
-        }
+        "BEGIN" => true,
         "ALTER" | "RENAME" | "TRUNCATE" | "GRANT" | "REVOKE" => true,
         "CREATE" => {
             let word = next(first);
@@ -515,9 +553,10 @@ fn mysql_word_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '@' | '.')
 }
 
-/// Whether the body of a `BEGIN NOT ATOMIC` block holds a committing statement. Every code word
-/// outside parentheses is read as a statement start up to the next `;`, so it errs toward
-/// flagging; a nested BEGIN only opens a block and `TRUNCATE(` is the function.
+/// Whether the body of a MariaDB compound statement holds a committing statement. Every code
+/// word outside parentheses is read as a statement start up to the next `;`, so it errs toward
+/// flagging and nested compounds need no recursion; a nested BEGIN only opens a block and
+/// `TRUNCATE(` is the function.
 fn compound_body_commits(body: &str) -> bool {
     let (mut starts, mut ends, mut depth) = (Vec::new(), Vec::new(), 0usize);
     let base = body.as_ptr() as usize;
@@ -550,7 +589,7 @@ fn compound_body_commits(body: &str) -> bool {
         let function = || after_word(text, word).trim_start().starts_with('(');
         !(word.eq_ignore_ascii_case("BEGIN")
             || (word.eq_ignore_ascii_case("TRUNCATE") && function()))
-            && mysql_commits_implicitly(text)
+            && mysql_statement_commits(text)
     })
 }
 
@@ -2087,5 +2126,76 @@ mod mysql_tests {
         ] {
             assert!(!commits(sql), "{sql}");
         }
+    }
+
+    // A MariaDB compound statement outside BEGIN NOT ATOMIC, labelled or not, commits through
+    // any body statement that does, at whatever depth it is nested.
+    #[test]
+    fn compound_statements_with_a_committing_body_commit() {
+        for sql in [
+            "IF 1 THEN CREATE TABLE t (a int); END IF",
+            "IF (1) THEN DROP TABLE t; END IF",
+            "IF 0 THEN SELECT 1; ELSEIF 1 THEN DROP TABLE t; END IF",
+            "IF 0 THEN SELECT 1; ELSE DROP TABLE t; END IF",
+            "IF 1 THEN DROP TABLE IF EXISTS t; END IF",
+            "CASE x WHEN 1 THEN ALTER TABLE t ADD b INT; END CASE",
+            "CASE WHEN @a = 1 THEN TRUNCATE TABLE t; END CASE",
+            "LOOP SET autocommit=1; LEAVE; END LOOP",
+            "WHILE 1 DO LOCK TABLES t WRITE; END WHILE",
+            "REPEAT START TRANSACTION; UNTIL 1 END REPEAT",
+            "lbl: LOOP CREATE TABLE t(a INT); LEAVE lbl; END LOOP lbl",
+            "`a b`: WHILE 1 DO DROP TABLE t; END WHILE",
+            "l1 : REPEAT DROP TABLE t; UNTIL 1 END REPEAT l1",
+            "lbl: BEGIN NOT ATOMIC CREATE TABLE t(a INT); END lbl",
+            "lbl: BEGIN CREATE TABLE t(a INT); END lbl",
+            "/* c */ lbl: LOOP DROP TABLE t; END LOOP",
+            "IF 1 THEN WHILE 1 DO CREATE TABLE t(a int); END WHILE; END IF",
+            "BEGIN NOT ATOMIC lbl: LOOP DROP TABLE t; END LOOP; END",
+            "if 1 then repeat create table t(a int); until 1 end repeat; end if",
+        ] {
+            assert!(commits(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn compound_statements_with_a_harmless_body_and_non_compounds_do_not_commit() {
+        for sql in [
+            "IF 1 THEN SELECT 1; END IF",
+            "IF 1 THEN INSERT INTO t VALUES (1); ELSE UPDATE t SET a=1 WHERE b=2; END IF",
+            "CASE x WHEN 1 THEN DELETE FROM t WHERE a=1; END CASE",
+            "CASE WHEN 1 THEN CREATE TEMPORARY TABLE t(a INT); END CASE",
+            "LOOP SELECT 'drop table t'; LEAVE; END LOOP",
+            "WHILE 1 DO SELECT TRUNCATE(1.5,0); END WHILE",
+            "REPEAT DROP TEMPORARY TABLE t; UNTIL 1 END REPEAT",
+            "lbl: LOOP SELECT 1; LEAVE lbl; END LOOP lbl",
+            "`a b`: WHILE 1 DO SELECT 1; END WHILE",
+            "lbl: BEGIN SELECT 1; END lbl",
+            "IF 1 THEN WHILE 1 DO lbl: LOOP SELECT 1; END LOOP; END WHILE; END IF",
+            "INSERT INTO t VALUES (1)",
+            "UPDATE t SET a=1 WHERE b=2",
+            "SELECT IF(1,2,3)",
+            "IF(1,2,3)",
+            "SET @x := 1",
+            "lbl: SELECT 1",
+            "lbl: DROP TABLE t",
+        ] {
+            assert!(!commits(sql), "{sql}");
+        }
+    }
+
+    // Nested compounds are scanned once as plain words, so deep nesting stays linear. The check
+    // is called alone because sqlparser's own nesting limit is not under test here.
+    #[test]
+    fn deeply_nested_harmless_compounds_do_not_commit() {
+        let depth = 2000;
+        let nested = |body: &str| {
+            format!(
+                "{}{body}{}",
+                "IF 1 THEN WHILE 1 DO ".repeat(depth),
+                " END WHILE; END IF;".repeat(depth)
+            )
+        };
+        assert!(!super::mysql_commits_implicitly(&nested("SELECT 1;")));
+        assert!(super::mysql_commits_implicitly(&nested("DROP TABLE t;")));
     }
 }
