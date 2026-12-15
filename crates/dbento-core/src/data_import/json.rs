@@ -481,9 +481,8 @@ pub(crate) fn preview(
 ) -> Result<Preview, PreviewError> {
     let text = decode::open(path, options.encoding).map_err(PreviewError::File)?;
     let mut records = JsonRecords::new(text.reader, options.layout, text.start);
-    // A missing opening bracket or too many keys is the whole file's fault, not one record's.
     let located = |error: ReadError, record: u64, line: u64| {
-        if matches!(error, ReadError::NotAnArray | ReadError::TooManyKeys { .. }) {
+        if error.is_whole_file() {
             PreviewError::File(error)
         } else {
             PreviewError::Read {
