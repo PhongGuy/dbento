@@ -501,6 +501,14 @@ fn dates_times_and_timestamps_are_typed_cells_with_a_matching_format() {
         ),
         [fmt(stamp, ms(DEC_11, 10, 30, 0, 0))]
     );
+    assert_eq!(
+        one_column("datetimeoffset", 0, &["2026-12-11 10:30:00.0000000 +00:00"]),
+        [fmt(stamp, ms(DEC_11, 10, 30, 0, 0))]
+    );
+    assert_eq!(
+        one_column("TIME_NS", 0, &["12:00:00.123000000"]),
+        [fmt("hh:mm:ss.000", ms(0, 12, 0, 0, 123))]
+    );
 }
 
 #[test]
@@ -560,6 +568,8 @@ fn a_date_excel_cannot_hold_exactly_stays_text() {
             "10:30:00.0001",
         ],
     );
+    keep("datetimeoffset", 0, &["2026-12-11 10:30:00.0000000 +02:00"]);
+    keep("TIME_NS", 0, &["12:00:00.123456789"]);
     keep("timetz", 1266, &["10:30:00+00"]);
     keep("interval", 1186, &["1 day"]);
     keep("text", 25, &["2026-12-11", "10:30:00"]);

@@ -208,9 +208,11 @@ impl XlsxSheet {
             && let Some(kind) = date_kind(type_name, column.pg_type_oid())
             && let Some(date) = excel_date(text, kind)
         {
-            let format = self.formats.of(kind, date.millis).clone();
-            self.sheet()?
-                .write_datetime_with_format(row, col_num(c), &date.cell, &format)
+            let format = self.formats.of(kind, date.millis);
+            self.book
+                .worksheet_from_index(self.sheet)
+                .map_err(xlsx_error)?
+                .write_datetime_with_format(row, col_num(c), &date.cell, format)
                 .map_err(xlsx_error)?;
             return Ok(());
         }

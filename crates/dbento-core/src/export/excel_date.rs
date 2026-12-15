@@ -24,21 +24,27 @@ pub(super) fn date_kind(type_name: &str, pg_oid: Option<u32>) -> Option<DateKind
         };
     }
     let base = type_name.split('(').next().unwrap_or(type_name).trim();
-    match base.to_ascii_lowercase().as_str() {
-        "date" => Some(DateKind::Date),
-        "time" | "time without time zone" => Some(DateKind::Time),
-        "timestamp"
-        | "timestamptz"
-        | "timestamp with time zone"
-        | "timestamp without time zone"
-        | "timestamp_s"
-        | "timestamp_ms"
-        | "timestamp_ns"
-        | "datetime"
-        | "datetime2"
-        | "smalldatetime"
-        | "datetimeoffset" => Some(DateKind::Stamp),
-        _ => None,
+    let is = |names: &[&str]| names.iter().any(|n| base.eq_ignore_ascii_case(n));
+    if is(&["date"]) {
+        Some(DateKind::Date)
+    } else if is(&["time", "time without time zone", "time_ns"]) {
+        Some(DateKind::Time)
+    } else if is(&[
+        "timestamp",
+        "timestamptz",
+        "timestamp with time zone",
+        "timestamp without time zone",
+        "timestamp_s",
+        "timestamp_ms",
+        "timestamp_ns",
+        "datetime",
+        "datetime2",
+        "smalldatetime",
+        "datetimeoffset",
+    ]) {
+        Some(DateKind::Stamp)
+    } else {
+        None
     }
 }
 
@@ -75,7 +81,8 @@ pub(super) fn excel_date(text: &str, kind: DateKind) -> Option<ExcelDate> {
         DateKind::Stamp => {
             let (day, rest) = (text.get(..10)?, text.get(10..)?);
             let rest = rest.strip_prefix([' ', 'T'])?;
-            let clock = ["Z", "+00:00", "+00"]
+            // SQL Server sets its offset off with a space.
+            let clock = ["Z", " +00:00", "+00:00", "+00"]
                 .iter()
                 .find_map(|utc| rest.strip_suffix(utc))
                 .unwrap_or(rest);
