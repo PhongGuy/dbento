@@ -156,7 +156,8 @@ fn delimiter_quote_and_null_marker_re_read_the_preview(cx: &mut TestAppContext) 
     });
     click_id(cx, o.win, "import-delim-semicolon");
     wait_real(cx, "the ragged error", |cx| {
-        label_of(cx, o.win, "import-error").as_deref() == Some("record has 3 fields, expected 2")
+        label_of(cx, o.win, "import-error").as_deref()
+            == Some("record 1 (line 2): record has 3 fields, expected 2")
     });
     click_id(cx, o.win, "import-quote-single");
     wait_real(cx, "the quoted preview", |cx| {
@@ -201,7 +202,8 @@ fn a_bad_file_shows_its_error_and_close_closes(cx: &mut TestAppContext) {
     let o = opened(cx, "");
     dialog(cx, &o, "id,name\n1\n");
     wait_real(cx, "the error", |cx| {
-        label_of(cx, o.win, "import-error").as_deref() == Some("record has 1 fields, expected 2")
+        label_of(cx, o.win, "import-error").as_deref()
+            == Some("record 1 (line 2): record has 1 fields, expected 2")
     });
     click_id(cx, o.win, "import-close");
     assert!(!present(cx, o.win, "import-dialog"));
@@ -530,7 +532,7 @@ fn choosing_an_encoding_re_reads_the_preview(cx: &mut TestAppContext) {
     dialog_on(cx, &o, "in.csv", b"id,name\n1,caf\xe9\n");
     wait_real(cx, "the UTF-8 error", |cx| {
         label_of(cx, o.win, "import-error").as_deref()
-            == Some("the file is not valid UTF-8 at byte 13")
+            == Some("record 1 (line 2): the file is not valid UTF-8 at byte 13")
     });
     assert_eq!(
         label_of(cx, o.win, "import-encoding").as_deref(),

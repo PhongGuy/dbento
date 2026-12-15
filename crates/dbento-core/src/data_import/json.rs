@@ -15,7 +15,9 @@ use serde_json::value::RawValue;
 
 use super::csv::RECORD_LIMIT;
 use super::decode::{self, read_error};
-use super::{Cell, ExtraKey, JsonLayout, JsonOptions, MissingKey, Preview, ReadError};
+use super::{
+    Cell, ExtraKey, JsonLayout, JsonOptions, MissingKey, Preview, PreviewError, ReadError,
+};
 use crate::{EditColumn, EditValue, Engine};
 
 /// The deepest nesting one record may have.
@@ -476,9 +478,21 @@ pub(crate) fn preview(
     path: &Path,
     options: &JsonOptions,
     limit: usize,
-) -> Result<Preview, ReadError> {
-    let text = decode::open(path, options.encoding)?;
+) -> Result<Preview, PreviewError> {
+    let text = decode::open(path, options.encoding).map_err(PreviewError::File)?;
     let mut records = JsonRecords::new(text.reader, options.layout, text.start);
+    // A missing opening bracket or too many keys is the whole file's fault, not one record's.
+    let located = |error: ReadError, record: u64, line: u64| {
+        if matches!(error, ReadError::NotAnArray | ReadError::TooManyKeys { .. }) {
+            PreviewError::File(error)
+        } else {
+            PreviewError::Read {
+                record,
+                line,
+                error,
+            }
+        }
+    };
     let (mut columns, mut index) = (Vec::new(), HashMap::new());
     let (mut kept, mut read) = (Vec::new(), 0);
     while read < DISCOVERY.max(limit + 1) {
@@ -486,8 +500,10 @@ pub(crate) fn preview(
             break;
         };
         read += 1;
+        let at = u64::try_from(read).unwrap_or(u64::MAX);
+        let record = record.map_err(|e| located(e, at, records.line()))?;
         let mut row = Vec::new();
-        for (key, cell) in record?.entries {
+        for (key, cell) in record.entries {
             let at = *index.entry(key).or_insert_with_key(|key| {
                 columns.push(key.clone());
                 columns.len() - 1
@@ -495,7 +511,9 @@ pub(crate) fn preview(
             row.push((at, cell));
         }
         if columns.len() > KEY_LIMIT {
-            return Err(ReadError::TooManyKeys { limit: KEY_LIMIT });
+            return Err(PreviewError::File(ReadError::TooManyKeys {
+                limit: KEY_LIMIT,
+            }));
         }
         if kept.len() < limit {
             kept.push(row);

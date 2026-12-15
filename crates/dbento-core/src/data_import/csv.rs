@@ -177,12 +177,13 @@ impl<R: Read> CsvRecords<R> {
         {
             return Some(Err(e));
         }
+        // The line moves before the first peek, so a read fault there names this record's line.
+        self.line = self.next_line;
         match self.peek() {
             Ok(None) => return None,
             Ok(Some(_)) => {}
             Err(e) => return Some(Err(e)),
         }
-        self.line = self.next_line;
         Some(self.read_fields())
     }
 
