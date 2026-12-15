@@ -470,14 +470,23 @@ fn mysql_keyword_classification(sql: &str) -> Classification {
 }
 
 /// Whether MySQL commits an open transaction before running `sql`, read from its leading
-/// words: DDL except on temporary tables, BEGIN, START TRANSACTION, LOCK TABLES, and SET
-/// turning autocommit on.
+/// words: DDL except on temporary tables, BEGIN, START TRANSACTION, LOCK TABLES, SET turning
+/// autocommit on, and a MariaDB `BEGIN NOT ATOMIC` block whose body holds one of these.
 fn mysql_commits_implicitly(sql: &str) -> bool {
     let first = mysql_leading_keyword(sql);
     let next = |word: &str| mysql_leading_keyword(after_word(sql, word));
     let is = |word: &str, wanted: &str| word.eq_ignore_ascii_case(wanted);
     match first.to_ascii_uppercase().as_str() {
-        "ALTER" | "RENAME" | "TRUNCATE" | "GRANT" | "REVOKE" | "BEGIN" => true,
+        "BEGIN" => {
+            let not = next(first);
+            let atomic = next(not);
+            if is(not, "NOT") && is(atomic, "ATOMIC") {
+                compound_body_commits(after_word(sql, atomic))
+            } else {
+                true
+            }
+        }
+        "ALTER" | "RENAME" | "TRUNCATE" | "GRANT" | "REVOKE" => true,
         "CREATE" => {
             let word = next(first);
             let word = if is(word, "OR") {
@@ -500,44 +509,142 @@ fn after_word<'a>(sql: &'a str, word: &str) -> &'a str {
     &sql[word.as_ptr() as usize - sql.as_ptr() as usize + word.len()..]
 }
 
-/// Whether the text after SET assigns 1, ON or TRUE to `autocommit`, written bare, with SESSION
-/// or LOCAL before it, or as `@@autocommit`, `@@session.autocommit` or `@@local.autocommit`.
-fn sets_autocommit_on(rest: &str) -> bool {
-    let scope = mysql_leading_keyword(rest);
-    let rest = if is_any(scope, &["SESSION", "LOCAL"]) {
-        after_word(rest, scope)
-    } else {
-        rest
-    };
-    // The leading keyword, even an empty one, starts where comments and whitespace end.
-    let start = mysql_leading_keyword(rest);
-    let mut name = &rest[start.as_ptr() as usize - rest.as_ptr() as usize..];
-    if let Some(system) = name.strip_prefix("@@") {
-        name = system;
-        for prefix in ["session.", "local."] {
-            if name
-                .get(..prefix.len())
-                .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
-            {
-                name = &name[prefix.len()..];
+/// Whether a word character of MySQL text, `@` and `.` included so `@v` and `t.drop` stay
+/// one word.
+fn mysql_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '@' | '.')
+}
+
+/// Whether the body of a `BEGIN NOT ATOMIC` block holds a committing statement. Every code word
+/// outside parentheses is read as a statement start up to the next `;`, so it errs toward
+/// flagging; a nested BEGIN only opens a block and `TRUNCATE(` is the function.
+fn compound_body_commits(body: &str) -> bool {
+    let (mut starts, mut ends, mut depth) = (Vec::new(), Vec::new(), 0usize);
+    let base = body.as_ptr() as usize;
+    for lexeme in mysql_lexemes(body, true) {
+        let Lexeme::Code(code) = lexeme else {
+            continue;
+        };
+        let offset = code.as_ptr() as usize - base;
+        let mut previous = None;
+        for (k, c) in code.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                ';' if depth == 0 => ends.push(offset + k),
+                _ if depth == 0 && mysql_word_char(c) && !previous.is_some_and(mysql_word_char) => {
+                    starts.push(offset + k);
+                }
+                _ => {}
             }
+            previous = Some(c);
         }
     }
-    let Some(value) = name
-        .get(..10)
-        .filter(|n| n.eq_ignore_ascii_case("autocommit"))
-        .map(|_| name[10..].trim_start())
-    else {
+    // Each statement end is passed once, so the scan stays linear in the number of words apart
+    // from the SET reading, which lexes up to its statement's end.
+    let mut end = ends.iter().copied().peekable();
+    starts.into_iter().any(|start| {
+        while end.next_if(|&e| e < start).is_some() {}
+        let text = &body[start..end.peek().copied().unwrap_or(body.len())];
+        let word = mysql_leading_keyword(text);
+        let function = || after_word(text, word).trim_start().starts_with('(');
+        !(word.eq_ignore_ascii_case("BEGIN")
+            || (word.eq_ignore_ascii_case("TRUNCATE") && function()))
+            && mysql_commits_implicitly(text)
+    })
+}
+
+/// Whether the text after SET has a session-scope assignment to `autocommit` whose value is not
+/// provably off. A scope keyword carries over to later assignments without one, a `@@scope.`
+/// prefix sets only its own, and a user variable `@autocommit` never counts.
+fn sets_autocommit_on(rest: &str) -> bool {
+    // Atoms are code words, single punctuation characters and whole quoted lexemes, cut into
+    // assignments at top-level commas and ending at a top-level `;`.
+    let (mut assignments, mut current, mut depth) = (Vec::new(), Vec::new(), 0usize);
+    'lexing: for lexeme in mysql_lexemes(rest, true) {
+        let code = match lexeme {
+            Lexeme::Code(code) => code,
+            Lexeme::Quoted(quoted) => {
+                current.push(quoted);
+                continue;
+            }
+            Lexeme::Comment(_) | Lexeme::Versioned(_) => continue,
+        };
+        let mut word = None;
+        for (k, c) in code.char_indices() {
+            if mysql_word_char(c) {
+                word.get_or_insert(k);
+                continue;
+            }
+            if let Some(start) = word.take() {
+                current.push(&code[start..k]);
+            }
+            match c {
+                ',' | ';' if depth == 0 => {
+                    assignments.push(std::mem::take(&mut current));
+                    if c == ';' {
+                        break 'lexing;
+                    }
+                }
+                _ if c.is_whitespace() => {}
+                _ => {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
+                    current.push(&code[k..k + c.len_utf8()]);
+                }
+            }
+        }
+        if let Some(start) = word {
+            current.push(&code[start..]);
+        }
+    }
+    assignments.push(current);
+    if assignments
+        .first()
+        .and_then(|a| a.first())
+        .is_some_and(|w| w.eq_ignore_ascii_case("STATEMENT"))
+    {
         return false;
-    };
-    let Some(value) = value.strip_prefix(":=").or_else(|| value.strip_prefix('=')) else {
-        return false;
-    };
-    let value = value.trim_start();
-    let end = value
-        .find(|c: char| !c.is_ascii_alphanumeric())
-        .unwrap_or(value.len());
-    is_any(&value[..end], &["1", "ON", "TRUE"])
+    }
+    let mut session = true;
+    assignments.iter().any(|atoms| {
+        let mut atoms = atoms.as_slice();
+        if let Some((&keyword, tail)) = atoms.split_first() {
+            if is_any(keyword, &["GLOBAL", "PERSIST", "PERSIST_ONLY"]) {
+                (session, atoms) = (false, tail);
+            } else if is_any(keyword, &["SESSION", "LOCAL"]) {
+                (session, atoms) = (true, tail);
+            }
+        }
+        let Some((&name, tail)) = atoms.split_first() else {
+            return false;
+        };
+        let (name, this_session) = match name.strip_prefix("@@") {
+            Some(system) => match system.split_once('.') {
+                Some((scope, name)) => (name, is_any(scope, &["SESSION", "LOCAL"])),
+                None => (system, true),
+            },
+            None if name.starts_with('@') => return false,
+            None => (name.trim_matches('`'), session),
+        };
+        let value = match tail {
+            [":", "=", value @ ..] | ["=", value @ ..] => value,
+            _ => return false,
+        };
+        let off = |atom: &str| {
+            let bare = atom
+                .strip_prefix(['\'', '"'])
+                .map_or(atom, |q| q.strip_suffix(['\'', '"']).unwrap_or(q));
+            is_any(bare, &["0", "OFF", "FALSE"])
+        };
+        this_session
+            && name.eq_ignore_ascii_case("autocommit")
+            && !value.is_empty()
+            && !matches!(value, [only] if off(only))
+    })
 }
 
 /// Whether `word` is one of `words`, ignoring ASCII case.
@@ -1907,6 +2014,64 @@ mod mysql_tests {
         ] {
             let ddl = ["CREATE", "DROP"].iter().any(|w| sql.starts_with(w));
             assert_eq!(commits(sql), ddl, "{sql}");
+        }
+    }
+
+    // Any session-scope autocommit assignment whose value is not provably off commits, in
+    // whichever position of the SET list it sits; compound bodies commit only through a body
+    // statement that does.
+    #[test]
+    fn every_session_autocommit_on_form_and_committing_compound_bodies_commit() {
+        for sql in [
+            "SET @x=1, autocommit=1",
+            "SET SESSION a=1, autocommit=1",
+            "SET @x = 1, SESSION autocommit = ON",
+            "SET autocommit='ON'",
+            "SET autocommit=\"1\"",
+            "SET autocommit = 'on'",
+            "SET @@autocommit=1",
+            "SET @@session.autocommit=true",
+            "SET autocommit=DEFAULT",
+            "SET autocommit=@v",
+            "SET autocommit=0+1",
+            "SET @x=IF(a,1,2), autocommit=1",
+            "SET GLOBAL a=1, SESSION autocommit=1",
+            "SET @@global.a=1, autocommit=1",
+            "BEGIN NOT ATOMIC CREATE TABLE t(a INT); END",
+            "BEGIN NOT ATOMIC IF 1 THEN DROP TABLE t; END IF; END",
+            "BEGIN NOT ATOMIC SET autocommit=1; END",
+            "BEGIN;",
+        ] {
+            assert!(commits(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn autocommit_off_other_scopes_quoted_text_and_harmless_compound_bodies_do_not_commit() {
+        for sql in [
+            "SET autocommit=0",
+            "SET autocommit='off'",
+            "SET autocommit=\"0\"",
+            "SET autocommit=FALSE",
+            "SET @autocommit=1",
+            "SET @x=1, @autocommit=1",
+            "SET GLOBAL autocommit=1",
+            "SET GLOBAL a=1, autocommit=1",
+            "SET @@global.autocommit=1",
+            "SET PERSIST autocommit=1",
+            "SET @x='autocommit=1'",
+            "SET @x=1, # autocommit=1",
+            "SET @x=1 /* , autocommit=1 */",
+            "SET a=1,",
+            "SET NAMES utf8mb4",
+            "BEGIN NOT ATOMIC SELECT 1; END",
+            "begin not atomic select 'drop table t'; end",
+            "BEGIN NOT ATOMIC BEGIN SELECT 1; END; END",
+            "BEGIN NOT ATOMIC CREATE TEMPORARY TABLE t(a INT); END",
+            "BEGIN NOT ATOMIC DROP TEMPORARY TABLE t; END",
+            "BEGIN NOT ATOMIC SELECT TRUNCATE(1.5,0); END",
+        ] {
+            assert!(!commits(sql), "{sql}");
         }
     }
 }
