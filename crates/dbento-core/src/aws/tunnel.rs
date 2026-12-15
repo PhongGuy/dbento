@@ -144,7 +144,7 @@ fn build(dial: DialFn, link: Link, extra_roots: Vec<CertificateDer<'static>>) ->
 /// The direct client's TLS, so a tunnelled request looks the same on the wire: ring, the seven
 /// AEAD suites smithy allows, native roots, and no ALPN, which keeps every request on HTTP/1.1.
 fn tls_config(extra_roots: Vec<CertificateDer<'static>>) -> rustls::ClientConfig {
-    let base = rustls::crypto::ring::default_provider();
+    let base = crate::tls::ring_provider();
     let allowed = [
         rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
         rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
