@@ -30,7 +30,8 @@ use self::dial::{Dialed, MyDial};
 use crate::Secret;
 use crate::ca::CaPem;
 use crate::classify::{
-    mysql_changes_settings, mysql_classification, mysql_counts_rows, mysql_table_locks,
+    mysql_changes_settings, mysql_classification, mysql_counts_rows, mysql_sets_next_transaction,
+    mysql_table_locks,
 };
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::postgres::{TLS_WAYS_OUT, ca_certificates, client_auth, tls_error, tls_file_error};
@@ -64,6 +65,9 @@ pub(crate) struct MysqlDriver {
     /// Set by LOCK TABLES and cleared by UNLOCK TABLES; a START TRANSACTION would silently
     /// release the locks, and the server's status flags do not show them.
     tables_locked: Arc<AtomicBool>,
+    /// Set by a scope-less SET TRANSACTION, whose characteristics wait for the next transaction;
+    /// cleared once a transaction statement succeeds.
+    next_txn_pending: Arc<AtomicBool>,
     /// The effective statement timeout, enforced by the watchdog.
     timeout: Option<Duration>,
     /// Every statement runs in its own read-only transaction.
@@ -87,6 +91,9 @@ pub(crate) struct MysqlScript {
     settings_changed: Arc<AtomicBool>,
     net_write_raised: Arc<AtomicBool>,
     tables_locked: Arc<AtomicBool>,
+    next_txn_pending: Arc<AtomicBool>,
+    /// The current statement starts or ends a transaction.
+    current_txn_control: bool,
     timeout: Option<Duration>,
     /// Time the current statement's prepare check took, taken from its execute's timeout.
     prepare_spent: Duration,
@@ -742,9 +749,14 @@ impl MysqlDriver {
         lock(&self.shared).txn.get()
     }
 
-    /// Whether a LOCK TABLES ran on this session and no UNLOCK TABLES since.
+    /// Whether a LOCK TABLES ran on this session and no UNLOCK TABLES succeeded since.
     pub(crate) fn tables_locked(&self) -> bool {
         self.tables_locked.load(Ordering::SeqCst)
+    }
+
+    /// Whether a scope-less SET TRANSACTION still waits for the session's next transaction.
+    pub(crate) fn next_transaction_pending(&self) -> bool {
+        self.next_txn_pending.load(Ordering::SeqCst)
     }
 
     /// Starts a script whose every statement runs in its own read-only transaction behind the
@@ -785,6 +797,8 @@ impl MysqlDriver {
             settings_changed: Arc::clone(&self.settings_changed),
             net_write_raised: Arc::clone(&self.net_write_raised),
             tables_locked: Arc::clone(&self.tables_locked),
+            next_txn_pending: Arc::clone(&self.next_txn_pending),
+            current_txn_control: false,
             timeout: self.timeout,
             prepare_spent: Duration::ZERO,
             read_only,
@@ -841,8 +855,9 @@ impl MysqlDriver {
     /// committed; and an OK answer wins over a cancel that lost the race to it.
     async fn txn_command(&mut self, sql: &str) -> Result<(), ExecuteError> {
         self.ask_on_settled(sql.to_owned(), Vec::new(), true)
-            .await
-            .map(drop)
+            .await?;
+        self.next_txn_pending.store(false, Ordering::SeqCst);
+        Ok(())
     }
 
     /// Settles before a transaction command, so the published state is the last statement's.
@@ -1205,6 +1220,7 @@ impl Driver for MysqlDriver {
             settings_changed: Arc::default(),
             net_write_raised: Arc::default(),
             tables_locked: Arc::default(),
+            next_txn_pending: Arc::default(),
             timeout: params.timeout,
             read_only: params.read_only,
             fold_names,
@@ -1254,6 +1270,7 @@ impl Driver for MysqlDriver {
             script.prepare_spent = started.elapsed();
         }
         script.current = Some(sql.clone());
+        script.current_txn_control = classification.transaction_control;
         Some(Ok(Prepared {
             sql,
             column_count,
@@ -1309,10 +1326,20 @@ impl Driver for MysqlDriver {
             script.settings_changed.store(true, Ordering::SeqCst);
             script.net_write_raised.store(false, Ordering::SeqCst);
         }
-        // A lock is assumed held from the moment LOCK TABLES is sent, failed or not.
-        if let Some(locks) = mysql_table_locks(&sql) {
-            script.tables_locked.store(locks, Ordering::SeqCst);
+        // A lock or next-transaction setting is assumed taken from the moment it is sent, and
+        // given up only once the server answers OK to what ends it.
+        let locks = mysql_table_locks(&sql);
+        if locks == Some(true) {
+            script.tables_locked.store(true, Ordering::SeqCst);
         }
+        let sets_next = mysql_sets_next_transaction(&sql);
+        if sets_next {
+            script.next_txn_pending.store(true, Ordering::SeqCst);
+        }
+        // Table locks and SET TRANSACTION are transaction control too, but neither is known to
+        // spend the pending settings, so only a statement that starts or ends one clears them.
+        let ends_txn =
+            std::mem::take(&mut script.current_txn_control) && locks.is_none() && !sets_next;
         // The pending result lives in `Conn`, so the returned wrapper can go at once and
         // each later read opens a fresh one.
         let sent = async { conn.query_iter(sql.as_str()).await.map(drop) };
@@ -1324,7 +1351,14 @@ impl Driver for MysqlDriver {
             Some(Err(e)) => {
                 return Err(failed(&script.shared, &script.door, &cancel, g, held, &e).await);
             }
-            Some(Ok(())) => {}
+            Some(Ok(())) => {
+                if locks == Some(false) {
+                    script.tables_locked.store(false, Ordering::SeqCst);
+                }
+                if ends_txn {
+                    script.next_txn_pending.store(false, Ordering::SeqCst);
+                }
+            }
         }
         let columns = QueryResult::<'_, '_, TextProtocol>::new(&mut *conn)
             .columns()

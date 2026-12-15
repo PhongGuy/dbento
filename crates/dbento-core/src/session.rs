@@ -1660,7 +1660,9 @@ impl Session {
             if d.tables_locked() {
                 return Err(ExportError::Refused(ExportRefusal::TablesLocked));
             }
-            if d.transaction_state() != TxnState::Idle {
+            // Settings a scope-less SET TRANSACTION left for the next transaction would be
+            // spent on the wrapper's.
+            if d.transaction_state() != TxnState::Idle || d.next_transaction_pending() {
                 return Err(ExportError::Refused(ExportRefusal::OpenTransaction));
             }
             return match d.session_read_only().await {
@@ -1682,8 +1684,9 @@ impl Session {
     }
 
     /// A one-statement script in `mode`: Postgres `PgWrapper`, `MysqlWrapper` and `DuckWrapper`
-    /// force the read-only wrapper. Postgres and SQLite always bind from `values`, so a placeholder without a value fails as
-    /// unbound and a value the statement does not take is ignored; other engines bind nothing.
+    /// force the read-only wrapper. Postgres and SQLite always bind from `values`, so a
+    /// placeholder without a value fails as unbound and a value the statement does not take is
+    /// ignored; other engines bind nothing.
     pub(crate) fn read_only_script<'s>(
         &'s mut self,
         sql: &str,

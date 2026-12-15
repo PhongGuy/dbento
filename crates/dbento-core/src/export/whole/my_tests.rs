@@ -221,3 +221,107 @@ async fn select_into_outfile_is_refused_before_it_runs() {
         }
     }
 }
+
+/// Whether an export of `t` on `s` is refused with `want`.
+async fn refused(s: &mut Session, dir: &tempfile::TempDir, want: ExportRefusal) -> bool {
+    let r = export(s, dir, "SELECT a FROM t").await;
+    matches!(r, Err(ExportError::Refused(got)) if got == want)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lock_counts_until_an_unlock_succeeds() {
+    for (label, db) in dbento_testkit::my_matrix().await {
+        setup(&db, "CREATE TABLE t (a INT); CREATE TABLE u (a INT)").await;
+        let (dir, mut s) = open(&db).await;
+        exec(&mut s, "/* c */ LOCK TABLES t WRITE").await.unwrap();
+        assert!(
+            refused(&mut s, &dir, ExportRefusal::TablesLocked).await,
+            "{label}"
+        );
+        assert!(exec(&mut s, "UNLOCK TABLES t").await.is_err(), "{label}");
+        assert!(
+            refused(&mut s, &dir, ExportRefusal::TablesLocked).await,
+            "{label}"
+        );
+        assert!(
+            exec(&mut s, "SELECT a FROM u").await.is_err(),
+            "{label}: still locked"
+        );
+        exec(&mut s, "LOCK TABLES t WRITE; UNLOCK TABLES")
+            .await
+            .unwrap();
+        assert!(
+            export(&mut s, &dir, "SELECT a FROM t").await.is_ok(),
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lock_a_transaction_released_still_refuses() {
+    for (label, db) in dbento_testkit::my_matrix().await {
+        setup(&db, "CREATE TABLE t (a INT)").await;
+        let (dir, mut s) = open(&db).await;
+        exec(&mut s, "LOCK TABLES t WRITE; START TRANSACTION; COMMIT")
+            .await
+            .unwrap();
+        assert!(
+            refused(&mut s, &dir, ExportRefusal::TablesLocked).await,
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_under_autocommit_off_is_an_open_transaction() {
+    for (label, db) in dbento_testkit::my_matrix().await {
+        setup(&db, "CREATE TABLE t (a INT)").await;
+        let (dir, mut s) = open(&db).await;
+        exec(&mut s, "SET autocommit = 0; SELECT a FROM t")
+            .await
+            .unwrap();
+        assert!(
+            refused(&mut s, &dir, ExportRefusal::OpenTransaction).await,
+            "{label}"
+        );
+        exec(&mut s, "COMMIT; SET autocommit = 1").await.unwrap();
+        assert!(
+            export(&mut s, &dir, "SELECT a FROM t").await.is_ok(),
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn next_transaction_characteristics_are_refused_and_kept() {
+    for (label, db) in dbento_testkit::my_matrix().await {
+        setup(&db, "CREATE TABLE t (a INT)").await;
+        let (dir, mut s) = open(&db).await;
+        exec(&mut s, "SET TRANSACTION READ ONLY").await.unwrap();
+        assert!(
+            refused(&mut s, &dir, ExportRefusal::OpenTransaction).await,
+            "{label}"
+        );
+        // The user's next transaction still gets the characteristics they set.
+        exec(&mut s, "START TRANSACTION").await.unwrap();
+        assert!(
+            exec(&mut s, "INSERT INTO t VALUES (1)").await.is_err(),
+            "{label}"
+        );
+        exec(&mut s, "ROLLBACK").await.unwrap();
+        assert!(
+            export(&mut s, &dir, "SELECT a FROM t").await.is_ok(),
+            "{label}"
+        );
+        exec(
+            &mut s,
+            "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        )
+        .await
+        .unwrap();
+        assert!(
+            export(&mut s, &dir, "SELECT a FROM t").await.is_ok(),
+            "{label}"
+        );
+    }
+}
