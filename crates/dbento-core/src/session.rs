@@ -1359,6 +1359,8 @@ pub(crate) enum ReadOnlyMode {
     /// A writable DuckDB session runs the statement in its own read-only transaction.
     #[cfg(feature = "duckdb")]
     DuckWrapper,
+    /// A Redis, DynamoDB or S3 session runs the statement through its driver's read-only gate.
+    Gated,
 }
 
 /// An open connection to one database.
@@ -1637,6 +1639,17 @@ impl Session {
         {
             return Err(ExportError::SessionLost(e));
         }
+        // The stores that gate every request themselves are held to that gate at every level.
+        // Redis queues a command sent inside MULTI, which would join the user's transaction.
+        if matches!(self.engine(), Engine::Redis | Engine::Dynamodb | Engine::S3) {
+            #[cfg(feature = "redis")]
+            if let SessionInner::Redis(d) = &self.inner
+                && d.in_multi()
+            {
+                return Err(ExportError::Refused(ExportRefusal::OpenTransaction));
+            }
+            return Ok(ReadOnlyMode::Gated);
+        }
         if self.read_only.is_some() {
             return Ok(ReadOnlyMode::Enforced);
         }
@@ -1684,9 +1697,9 @@ impl Session {
     }
 
     /// A one-statement script in `mode`: Postgres `PgWrapper`, `MysqlWrapper` and `DuckWrapper`
-    /// force the read-only wrapper. Postgres and SQLite always bind from `values`, so a
-    /// placeholder without a value fails as unbound and a value the statement does not take is
-    /// ignored; other engines bind nothing.
+    /// force the read-only wrapper, and `Gated` forces the Redis or DynamoDB request gate.
+    /// Postgres and SQLite always bind from `values`, so a placeholder without a value fails as
+    /// unbound and a value the statement does not take is ignored; other engines bind nothing.
     pub(crate) fn read_only_script<'s>(
         &'s mut self,
         sql: &str,
@@ -1724,6 +1737,21 @@ impl Session {
                 _session: PhantomData,
             };
         }
+        #[cfg(feature = "redis")]
+        if let (SessionInner::Redis(d), ReadOnlyMode::Gated) = (&mut self.inner, mode) {
+            return Script {
+                inner: ScriptInner::Redis(Box::new(d.start_gated_script(sql))),
+                _session: PhantomData,
+            };
+        }
+        #[cfg(feature = "dynamodb")]
+        if let (SessionInner::Dynamodb(d), ReadOnlyMode::Gated) = (&mut self.inner, mode) {
+            return Script {
+                inner: ScriptInner::Dynamodb(Box::new(d.start_gated_script(sql))),
+                _session: PhantomData,
+            };
+        }
+        // S3's client has no call that writes, so its own script is already read-only.
         self.script(sql)
     }
 

@@ -328,3 +328,36 @@ fn settings_take_the_identity_the_endpoint_and_the_addressing() {
         ("profile `dev`", 3)
     );
 }
+
+#[test]
+fn the_client_has_no_method_that_writes() {
+    // A whole-result export re-runs S3 commands on a writable session, which is sound only
+    // while every call the client can make reads; a new method must be added here knowingly.
+    let source = include_str!("../client.rs");
+    let body = source
+        .split("impl S3Client {")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("the client's impl block");
+    let methods: Vec<&str> = body
+        .lines()
+        .filter_map(|line| line.trim_start().split("fn ").nth(1))
+        .filter_map(|rest| rest.split(['(', '<']).next())
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            "new",
+            "auth_hint",
+            "list_buckets",
+            "list_objects",
+            "head_object",
+            "get_range",
+            "get_object"
+        ]
+    );
+    assert!(
+        !source.contains("pub(crate) inner"),
+        "the SDK client is private"
+    );
+}

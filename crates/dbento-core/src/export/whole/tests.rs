@@ -1,7 +1,7 @@
 //! The read-only re-run a whole-result export rests on, and which sessions are offered it.
 use super::{
-    Availability, ExportCancel, ExportJob, ExportProgress, export_statement, names_pragma,
-    whole_result_export,
+    ARG_PRAGMAS, Availability, BARE_PRAGMAS, ExportCancel, ExportJob, ExportProgress,
+    export_statement, names_pragma, pragma_admitted, whole_result_export,
 };
 use crate::export::{ExportCut, ExportError, ExportFormat, ExportOptions, ExportRefusal};
 use crate::session::ReadOnlyMode;
@@ -38,9 +38,6 @@ fn only_a_database_enforced_read_only_statement_is_offered() {
         (Engine::Mysql, db, Writes::Yes, Availability::Writes),
         (Engine::Mssql, best, Writes::No, NotEnforced),
         (Engine::Mongodb, best, Writes::No, NotEnforced),
-        (Engine::Redis, db, Writes::No, NotEnforced),
-        (Engine::Dynamodb, best, Writes::No, NotEnforced),
-        (Engine::S3, best, Writes::No, NotEnforced),
     ];
     for (engine, level, writes, want) in cases {
         assert_eq!(
@@ -48,6 +45,32 @@ fn only_a_database_enforced_read_only_statement_is_offered() {
             want,
             "{engine:?} {level:?} {writes:?}"
         );
+    }
+}
+
+#[test]
+fn a_gated_engine_offers_a_classified_read_at_every_level() {
+    // Redis, DynamoDB and S3 hold the re-run to their own request gate, so the classification
+    // alone decides: a read is offered, a write never, and an unknown command never either.
+    let levels = [
+        None,
+        Some(ReadOnlyEnforcement::BestEffort),
+        Some(ReadOnlyEnforcement::Database),
+    ];
+    for engine in [Engine::Redis, Engine::Dynamodb, Engine::S3] {
+        for level in levels {
+            for (writes, want) in [
+                (Writes::No, Availability::Offered),
+                (Writes::Yes, Availability::Writes),
+                (Writes::Unknown, Availability::NotEnforced),
+            ] {
+                assert_eq!(
+                    whole_result_export(engine, level, writes),
+                    want,
+                    "{engine:?} {level:?} {writes:?}"
+                );
+            }
+        }
     }
 }
 
@@ -341,5 +364,59 @@ fn pragma_counts_as_a_whole_word_anywhere() {
         "SELECT x_pragma, pragma$1",
     ] {
         assert!(!names_pragma(sql), "{sql:?}");
+    }
+}
+
+#[test]
+fn pragma_admits_only_allowlisted_shapes() {
+    for sql in [
+        "PRAGMA table_info(t)",
+        "pragma main.table_info('t');",
+        "  PRAGMA TABLE_XINFO ( \"t\" )  ;  ",
+        "PRAGMA index_list(t)",
+        "PRAGMA integrity_check(5)",
+        "PRAGMA table_list",
+        "PRAGMA user_version;",
+        "PRAGMA temp.page_count",
+    ] {
+        assert!(pragma_admitted(sql), "{sql:?}");
+    }
+    for sql in [
+        "PRAGMA journal_mode",
+        "PRAGMA journal_mode=WAL",
+        "PRAGMA journal_mode(WAL)",
+        "PRAGMA user_version = 3",
+        "PRAGMA user_version(3)",
+        "PRAGMA query_only",
+        "PRAGMA optimize",
+        "PRAGMA wal_checkpoint",
+        "PRAGMA incremental_vacuum",
+        "PRAGMA shrink_memory",
+        "PRAGMA cache_size(127)",
+        "/* x */ PRAGMA table_info(t)",
+        "PRAGMA table_info(t) -- x",
+        "PRAGMA table_info(t); PRAGMA table_list",
+        "PRAGMA table_list; SELECT 1",
+        "EXPLAIN PRAGMA table_info(t)",
+        "PRAGMA table_info(t, u)",
+        "PRAGMA table_info('t'')')",
+        "PRAGMA table_info(t",
+        "PRAGMA table_info()",
+        "PRAGMA a.b.table_info(t)",
+        "PRAGMA",
+        "SELECT 'pragma'",
+    ] {
+        assert!(!pragma_admitted(sql), "{sql:?}");
+    }
+}
+
+#[test]
+fn every_admitted_pragma_has_a_table_valued_function() {
+    // The bundled SQLite makes a pragma_<name> function only for pragmas that return rows and
+    // have no side effects, which is the property the allowlist claims.
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    for name in ARG_PRAGMAS.iter().chain(BARE_PRAGMAS) {
+        db.prepare(&format!("SELECT * FROM pragma_{name}"))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
     }
 }
