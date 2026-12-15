@@ -1,6 +1,6 @@
 //! The value panel under gpui-pilot: JSON folds, an image previews, the panel closes; its
-//! tabs stage nothing on a browsed table; JSON edits commit, a parked draft included; and an
-//! ignored run that measures the panel's caps.
+//! tabs stage nothing on a browsed table; JSON edits commit, a parked draft included; the
+//! results toolbar toggles it; and an ignored run that measures the panel's caps.
 mod common;
 
 use std::path::Path;
@@ -475,6 +475,41 @@ async fn a_parked_json_draft_survives_closing_the_panel_and_commits() {
         scalar(ws.path(), "SELECT j FROM v WHERE id = 1").await,
         r#"{"c": 3}"#
     );
+    assert_eq!(pilot.ok("close", json!({})).await["exit_code"], json!(0));
+    pilot.assert_bus_untouched();
+}
+
+/// The results toolbar's toggle opens the value panel and a second click closes it; its
+/// accessible name is the palette's label.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_results_toolbar_button_toggles_the_value_panel() {
+    let ws = sqlite_workspace();
+    exec(
+        ws.path(),
+        "CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);",
+    )
+    .await;
+    let pilot = Pilot::start().await;
+    pilot.ok("launch", launch_args("headless", ws.path())).await;
+    run_query(&pilot, "SELECT * FROM t", false).await;
+    let tree = until(&pilot, "the toolbar toggle", |t| {
+        find_node(t, "result-value-panel").is_some()
+    })
+    .await;
+    assert_eq!(
+        name(&tree, "result-value-panel"),
+        Some("Toggle value panel")
+    );
+    click(&pilot, "result-value-panel").await;
+    until(&pilot, "the panel", |t| {
+        find_node(t, "value-panel").is_some()
+    })
+    .await;
+    click(&pilot, "result-value-panel").await;
+    until(&pilot, "the panel closing", |t| {
+        find_node(t, "value-panel").is_none()
+    })
+    .await;
     assert_eq!(pilot.ok("close", json!({})).await["exit_code"], json!(0));
     pilot.assert_bus_untouched();
 }
