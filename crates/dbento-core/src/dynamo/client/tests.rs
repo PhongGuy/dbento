@@ -159,6 +159,32 @@ async fn a_read_only_client_refuses_writes_without_sending() {
 }
 
 #[tokio::test]
+async fn a_read_only_view_refuses_writes_while_the_writable_client_still_sends_them() {
+    let replay = Replay::new(vec![
+        Reply::ok(page(&[], None, None)),
+        Reply::ok(page(&[], None, None)),
+    ]);
+    let client = replay.client(false);
+    let view = client.read_only_view();
+    for kind in [Kind::Insert, Kind::Update, Kind::Delete, Kind::Other] {
+        match view.execute_statement(req(kind, "x")).await {
+            Err(CallError::Refused(op)) => assert_eq!(op, DynamoOp::ExecuteStatement(kind)),
+            Err(CallError::Sdk(_)) => panic!("{kind:?} reached the SDK"),
+            Ok(_) => panic!("{kind:?} was sent"),
+        }
+    }
+    assert!(replay.seen().is_empty(), "the view sent a write");
+    view.execute_statement(req(Kind::Select, "SELECT * FROM \"t\""))
+        .await
+        .unwrap();
+    client
+        .execute_statement(req(Kind::Insert, "INSERT INTO \"t\" VALUE {'pk': 'a'}"))
+        .await
+        .unwrap();
+    assert_eq!(replay.seen().len(), 2, "both clients share one SDK client");
+}
+
+#[tokio::test]
 async fn a_read_only_client_still_sends_catalog_calls_scans_and_selects() {
     let replay = Replay::new(vec![
         Reply::ok(tables(&[], None)),

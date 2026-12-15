@@ -149,6 +149,31 @@ async fn a_read_only_session_refuses_writes_and_unknown_before_sending() {
 }
 
 #[tokio::test]
+async fn a_gated_script_on_a_writable_session_refuses_writes_before_sending() {
+    let replay = Replay::new(vec![ping(), Reply::ok(page(&[], None, None))]);
+    let mut s = session(&replay, false, false).await;
+    for text in [
+        "INSERT INTO \"t\" VALUE {'pk': 'a'}",
+        "DELETE FROM \"t\" WHERE pk = 'a'",
+        "EXISTS(SELECT * FROM \"t\" WHERE pk = 'a')",
+    ] {
+        let mut script = s.start_gated_script(text);
+        DynamoSession::prepare_next(&mut script)
+            .await
+            .unwrap()
+            .unwrap();
+        match DynamoSession::execute(&mut script, Limits::default()).await {
+            Err(ExecuteError::ReadOnlyViolation { .. }) => {}
+            Err(other) => panic!("{text}: {other}"),
+            Ok(_) => panic!("{text} ran"),
+        }
+    }
+    assert_eq!(replay.seen().len(), 1, "only the ping was sent");
+    run(&mut s, "SELECT pk FROM \"t\"").await.unwrap();
+    assert!(!s.read_only, "the session stays writable");
+}
+
+#[tokio::test]
 async fn consistent_read_goes_with_table_selects_only() {
     let empty = || Reply::ok(page(&[], None, None));
     let t = json!({ "TableName": "t", "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }],

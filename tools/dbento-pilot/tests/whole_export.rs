@@ -104,3 +104,21 @@ async fn a_whole_export_shows_progress_cancels_cleanly_and_then_writes_every_row
     assert_eq!(text.lines().count(), 501, "a header and every row");
     assert!(text.starts_with("n\n1\n2\n"), "file head: {:.40}", text);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_returning_pragma_exports_its_rows() {
+    let ws = sqlite_workspace();
+    let pilot = Pilot::start().await;
+    pilot.ok("launch", launch_args("headless", ws.path())).await;
+    run_query(&pilot, "PRAGMA database_list", false).await;
+    until(&pilot, "the pragma's row", 30, |t| rows_loaded(t) == 1).await;
+    let out = ws.path().join("pragma.csv");
+    export_whole(&pilot, &out).await;
+    until(&pilot, "the done notice", 60, |t| {
+        name(t, "notice") == Some("Exported 1 row to pragma.csv")
+    })
+    .await;
+    pilot.ok("close", json!({})).await;
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert!(text.starts_with("seq,name,file\n0,main,"), "file: {text}");
+}

@@ -110,3 +110,67 @@ fn the_strip_shows_progress_and_cancel_leaves_no_file(cx: &mut TestAppContext) {
     assert!(!out.exists());
     assert!(!present(cx, o.win, "export-progress"));
 }
+
+/// Opens connection `name` in `s`'s window, runs `text` in its tab and waits for the run.
+#[cfg(any(feature = "s3", feature = "redis"))]
+fn run_in(cx: &mut TestAppContext, s: &crate::support::Started, name: &str, text: &str) {
+    use gpui_kit::AppContext as _;
+    crate::support::open_connection_row(cx, s.win, name);
+    let tab = s.shell.read_with(cx, |sh, _| sh.tab().unwrap().clone());
+    cx.update_window(s.win, |_, window, cx| {
+        tab.update(cx, |t, cx| t.set_sql(text, window, cx))
+    })
+    .unwrap();
+    click_id(cx, s.win, "run-all");
+    let m = tab.read_with(cx, |t, _| t.model().clone());
+    wait_real(cx, "the run", |cx| {
+        m.read_with(cx, |m, _| !m.running() && !m.results().is_empty())
+    });
+}
+
+#[cfg(feature = "s3")]
+#[gpui_kit::test]
+fn an_s3_listing_offers_and_writes_a_whole_export(cx: &mut TestAppContext) {
+    use dbento_testkit::{S3_SECRET, S3_SECRET_VAR, s3_moto};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _enter = rt.enter();
+    let s3 = rt.block_on(s3_moto());
+    let toml = format!("dbento = 1\n{}", s3.connection_toml("s3", ""));
+    let s = crate::support::started_custom(cx, &toml, |sv| {
+        sv.env = std::sync::Arc::new(|v| (v == S3_SECRET_VAR).then(|| S3_SECRET.to_owned()))
+    });
+    run_in(cx, &s, "s3", "ls");
+    click_id(cx, s.win, "result-export");
+    assert!(present(cx, s.win, "export-scope-whole"));
+    click_id(cx, s.win, "export-scope-whole");
+    click_id(cx, s.win, "export-format-csv");
+    let out = s.files.path().join("ls.csv");
+    let target = out.clone();
+    click_id(cx, s.win, "export-save");
+    cx.simulate_new_path_selection(move |_| Some(target));
+    wait_real(cx, "the notice", |cx| {
+        label_of(cx, s.win, "notice").is_some_and(|t| t.starts_with("Exported "))
+    });
+    assert!(std::fs::read_to_string(&out).unwrap().lines().count() > 1);
+}
+
+#[cfg(feature = "redis")]
+#[gpui_kit::test]
+fn a_redis_read_on_a_writable_session_offers_a_whole_export(cx: &mut TestAppContext) {
+    use dbento_testkit::{RD_SECRET_VAR, RdUser, redis_db};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _enter = rt.enter();
+    let db = rt.block_on(redis_db());
+    let toml = format!(
+        "dbento = 1\n{}",
+        db.connection_toml("rd", RdUser::Writer, "")
+    );
+    let password = db.password(RdUser::Writer).map(str::to_owned);
+    let s = crate::support::started_custom(cx, &toml, move |sv| {
+        sv.env =
+            std::sync::Arc::new(move |v| (v == RD_SECRET_VAR).then(|| password.clone()).flatten())
+    });
+    run_in(cx, &s, "rd", "HGETALL hash");
+    click_id(cx, s.win, "result-export");
+    assert!(present(cx, s.win, "export-scope-whole"));
+}

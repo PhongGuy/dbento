@@ -121,6 +121,15 @@ impl DynamoSession {
         })
     }
 
+    /// A script held to read-only whatever the session is: the statement gate and the client's
+    /// allowlist both refuse a write before it is sent.
+    pub(crate) fn start_gated_script(&mut self, sql: &str) -> DynamoScript {
+        let mut script = self.start_script(sql);
+        script.read_only = true;
+        script.client = Arc::new(self.client.read_only_view());
+        script
+    }
+
     /// DynamoDB has no server version to ask for, so this reports the API version.
     pub(crate) fn server(&self) -> ServerInfo {
         ServerInfo {

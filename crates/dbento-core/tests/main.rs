@@ -68,6 +68,7 @@ mod explain_my_json;
 mod explain_my_tree;
 mod explain_plan;
 mod explain_request;
+mod export_gated;
 mod export_whole;
 mod file_open;
 mod fkeys_my;

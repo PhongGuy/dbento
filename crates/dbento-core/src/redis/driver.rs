@@ -21,7 +21,7 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 use super::browse::KeyBrowseError;
-use super::classify::redis_classification;
+use super::classify::{changes_session, redis_classification};
 use super::lex::{RedisStatement, SyntaxError, parse_script};
 use super::probe::{gate, probe};
 use super::shape::{ShapeError, reply_to_rows};
@@ -413,6 +413,9 @@ pub(crate) struct RedisScript {
     src: String,
     statements: VecDeque<Result<RedisStatement, SyntaxError>>,
     current: Option<(RedisStatement, Classification)>,
+    /// Held to read-only whatever the session is: the gate runs at `BestEffort` or stricter
+    /// and a command that changes the session's state is refused.
+    gated: bool,
 }
 
 impl RedisSession {
@@ -422,6 +425,19 @@ impl RedisSession {
 
     pub(crate) fn settings_changed(&self) -> bool {
         self.shared.settings_changed.load(Ordering::Relaxed)
+    }
+
+    /// Whether a `MULTI` is open, so a command sent now would be queued into it.
+    pub(crate) fn in_multi(&self) -> bool {
+        self.shared.state().in_multi
+    }
+
+    /// A script whose every command passes the read-only gate before it is sent, even on a
+    /// writable session.
+    pub(crate) fn start_gated_script(&mut self, text: &str) -> RedisScript {
+        let mut script = self.start_script(text);
+        script.gated = true;
+        script
     }
 
     /// Resolves once the session has ended.
@@ -551,6 +567,7 @@ impl Driver for RedisSession {
             src: text.to_owned(),
             statements: parse_script(text).into(),
             current: None,
+            gated: false,
         }
     }
 
@@ -598,8 +615,17 @@ impl Driver for RedisSession {
         let shared = &script.shared;
         let entry = shared.table.entry(&statement.args);
         let unprobeable = entry.is_some_and(|e| shared.unprobeable.contains(&e.name));
-        if let Some(refusal) = gate(&classification, unprobeable, shared.enforcement) {
+        let level = match (script.gated, shared.enforcement) {
+            (true, None) => Some(ReadOnlyEnforcement::BestEffort),
+            (_, level) => level,
+        };
+        if let Some(refusal) = gate(&classification, unprobeable, level) {
             return Err(refusal);
+        }
+        if script.gated && changes_session(entry.map(|e| e.name.as_str()), &statement.args) {
+            return Err(ExecuteError::ReadOnlyViolation {
+                message: "this command changes the session's state".to_owned(),
+            });
         }
         let mut cmd = Cmd::new();
         for word in &statement.args {

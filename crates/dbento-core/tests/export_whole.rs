@@ -294,6 +294,37 @@ async fn a_pragma_table_valued_function_still_exports() {
 }
 
 #[tokio::test]
+async fn a_row_returning_pragma_exports_its_rows_as_written() {
+    let fx = sqlite_fixture(
+        "CREATE TABLE t(a); CREATE TABLE u(a INTEGER, b TEXT); PRAGMA user_version = 7",
+        "",
+    );
+    let mut s = fx.session(SessionOptions::default()).await;
+    let out = fx.dir.path().join("info.csv");
+    let sql = "PRAGMA table_info(u)";
+    let summary = export_statement(&mut s, csv(sql, &out), &ExportCancel::new(), &quiet)
+        .await
+        .unwrap();
+    assert_eq!(summary.rows, 2);
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        "cid,name,type,notnull,dflt_value,pk\n0,a,INTEGER,0,,0\n1,b,TEXT,0,,0\n"
+    );
+    let bare = export_statement(
+        &mut s,
+        csv("PRAGMA user_version;", &out),
+        &ExportCancel::new(),
+        &quiet,
+    )
+    .await
+    .unwrap();
+    assert_eq!(bare.rows, 1);
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "user_version\n7\n");
+    assert_eq!(pragma(&mut s, "query_only").await, "0");
+    writes_again(&mut s).await;
+}
+
+#[tokio::test]
 async fn an_attach_never_runs() {
     let fx = sqlite_fixture("CREATE TABLE t(a)", "");
     let mut s = fx.session(SessionOptions::default()).await;

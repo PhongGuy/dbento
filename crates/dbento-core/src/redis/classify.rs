@@ -64,6 +64,28 @@ const NO_NAMES: &[&str] = &[
     "cluster|shards",
 ];
 
+/// Commands of `NO_NAMES` that still change the connection's own state.
+const SESSION_STATE: &[&str] = &[
+    "select",
+    "multi",
+    "exec",
+    "discard",
+    "watch",
+    "unwatch",
+    "client|setname",
+    "client|setinfo",
+];
+
+/// Whether a command changes the connection's own state: `name` is its table entry's name,
+/// else the first word of `args` is used.
+pub(crate) fn changes_session(name: Option<&str>, args: &[Vec<u8>]) -> bool {
+    let first = args
+        .first()
+        .map(|w| String::from_utf8_lossy(w).to_ascii_lowercase())
+        .unwrap_or_default();
+    SESSION_STATE.contains(&name.unwrap_or(&first))
+}
+
 /// Commands that change no key yet reach other clients.
 const YES_NAMES: &[&str] = &["publish", "spublish"];
 
