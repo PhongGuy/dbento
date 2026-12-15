@@ -5,12 +5,10 @@
 //! dbento cannot honour (the proxies, host-key overrides) refuse rather than half-apply.
 
 use super::jump::{build_chain, parse_entries};
-use super::{openssh, ssh_g};
+use super::{config_read, openssh, ssh_g};
 use crate::workspace::{ConnectionConfig, JumpSpec, SshAuth, SshConfig, Workspace};
-use ssh2_config::{HostParams, ParseRule, SshConfig as OpenSshConfig, SshParserError};
+use ssh2_config::{HostParams, SshConfig as OpenSshConfig};
 use std::ffi::OsString;
-use std::fs::File;
-use std::io::{BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -219,11 +217,20 @@ pub enum SshResolveError {
         /// Whether `ssh -G` resolved the host, so the system ssh_config may hold the construct.
         by_ssh: bool,
     },
-    /// `~/.ssh/config` exists but could not be read or parsed.
-    #[error("cannot read {}: {message}", path.display())]
+    /// `~/.ssh/config`, or a file it includes, exists but could not be read or parsed.
+    #[error(
+        "cannot read {}{}{}: {message}",
+        path.display(),
+        line.map(|n| format!(":{n}")).unwrap_or_default(),
+        keyword.as_ref().map(|k| format!(" ({k})")).unwrap_or_default()
+    )]
     Config {
-        /// The main config file.
+        /// The file holding the fault: the main config, or an included file when it is there.
         path: PathBuf,
+        /// The 1-based line of the fault, when known.
+        line: Option<usize>,
+        /// The keyword on that line, when known.
+        keyword: Option<String>,
         /// The reader's or parser's reason.
         message: String,
     },
@@ -282,7 +289,7 @@ pub fn resolve_ssh(
     }
     let alias = ssh.host();
     let file = home.dir.join(".ssh").join("config");
-    let config = read_config(&file, home, alias)?;
+    let config = config_read::read(&file, &home.dir, alias)?;
     let unsupported = |construct| SshResolveError::Unsupported {
         alias: alias.to_owned(),
         construct,
@@ -635,42 +642,6 @@ pub fn ssh_warnings(ws: &Workspace, home: &SshHome) -> Vec<String> {
             })
         })
         .collect()
-}
-
-/// The parsed `~/.ssh/config`, or an empty one when the file does not exist. A Match line the
-/// parser cannot read refuses for `alias` as any Match does, rather than as a broken file.
-fn read_config(file: &Path, home: &SshHome, alias: &str) -> Result<OpenSshConfig, SshResolveError> {
-    let failed = |message: String| SshResolveError::Config {
-        path: file.to_owned(),
-        message,
-    };
-    let opened = match File::open(file) {
-        Ok(opened) => opened,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(OpenSshConfig::default()),
-        Err(e) => return Err(failed(e.to_string())),
-    };
-    OpenSshConfig::default()
-        .home_dir(&home.dir)
-        .parse(&mut BufReader::new(opened), ParseRule::ALLOW_UNKNOWN_FIELDS)
-        .map_err(|e| {
-            let bad_match = matches!(
-                e,
-                SshParserError::MissingMatchArgument(_)
-                    | SshParserError::MatchAllNotAlone
-                    | SshParserError::UnsupportedMatchCriterion(_)
-                    | SshParserError::InvalidLocalNetwork(_)
-            );
-            if bad_match {
-                SshResolveError::Unsupported {
-                    alias: alias.to_owned(),
-                    construct: "Match",
-                    file: file.to_owned(),
-                    by_ssh: false,
-                }
-            } else {
-                failed(e.to_string())
-            }
-        })
 }
 
 /// Whether the host dials through a ProxyCommand; the word `none` switches it off.

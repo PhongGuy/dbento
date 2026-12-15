@@ -2954,6 +2954,7 @@ dependencies = [
  "foldhash 0.2.0",
  "futures-util",
  "getrandom 0.4.4",
+ "glob",
  "half",
  "hex",
  "hickory-proto",
