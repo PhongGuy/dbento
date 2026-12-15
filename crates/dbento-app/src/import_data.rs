@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use dbento_core::data_import::{
     ColumnMapping, CsvOptions, ExtraKey, FileFormat, ImportError, ImportRequest, JsonLayout,
-    JsonOptions, MissingKey, NullMarker, Preview, ReadError, TextEncoding,
+    JsonOptions, MissingKey, NullMarker, Preview, PreviewError, ReadError, TextEncoding,
 };
 use dbento_core::{EditTarget, EditValue, RelationRef, display_sql};
 
@@ -93,7 +93,7 @@ pub struct ImportForm {
     pub null: NullChoice,
     path: PathBuf,
     target: EditTarget,
-    preview: Option<Result<Preview, ReadError>>,
+    preview: Option<Result<Preview, PreviewError>>,
     mapping: Vec<Option<String>>,
 }
 
@@ -191,7 +191,7 @@ impl ImportForm {
 
     /// Stores the preview and resets the mapping: by_name with a header or JSON keys, else
     /// by_position.
-    pub fn set_preview(&mut self, preview: Result<Preview, ReadError>) {
+    pub fn set_preview(&mut self, preview: Result<Preview, PreviewError>) {
         self.mapping = match &preview {
             Ok(p) => {
                 let mapping = if self.header || self.kind != FormatChoice::Csv {
