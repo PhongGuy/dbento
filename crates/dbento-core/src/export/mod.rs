@@ -300,6 +300,9 @@ pub enum ExportRefusal {
     /// A transaction is open on the session.
     #[error("commit or roll back first")]
     OpenTransaction,
+    /// The session holds table locks, which the re-run's transaction would release.
+    #[error("unlock the tables first")]
+    TablesLocked,
     /// The text holds more or fewer than one statement.
     #[error("export runs one statement")]
     NotOneStatement,

@@ -40,6 +40,16 @@ pub(crate) fn probe_read_write(path: &Path) -> Result<(), ConnectError> {
     registry::open(path, Mode::ReadWrite).map(drop)
 }
 
+/// Whether `sql` opens with a statement that changes the session's settings: SET, RESET, USE,
+/// PRAGMA, or CALL, which also runs pragmas.
+pub(crate) fn changes_session(sql: &str) -> bool {
+    let keyword = crate::classify::leading_keyword(sql);
+    classify::duckdb_sets_session(sql)
+        || ["PRAGMA", "CALL"]
+            .iter()
+            .any(|w| w.eq_ignore_ascii_case(keyword))
+}
+
 /// The async handle to the worker thread that owns one session's lease.
 pub(crate) struct DuckDriver {
     requests: std_mpsc::Sender<Request>,
@@ -151,6 +161,36 @@ impl DuckDriver {
     /// The session's transaction state as the worker last published it; no I/O.
     pub(crate) fn transaction_state(&self) -> TxnState {
         self.shared.txn.get()
+    }
+
+    /// Whether the worker probed the last statement and found no transaction open. An
+    /// unprobed session always reads Idle, so it never counts.
+    pub(crate) fn probed_idle(&self) -> bool {
+        self.shared.probing && self.transaction_state() == TxnState::Idle
+    }
+
+    /// Starts a script whose every statement runs in its own read-only transaction, rolled
+    /// back after it, as a read-only session's do.
+    pub(crate) fn start_read_only_script(&mut self, sql: &str) -> DuckScript {
+        self.start(sql, true)
+    }
+
+    /// Hands `sql` to the worker; `wrap` holds each of its statements to read-only.
+    fn start(&mut self, sql: &str, wrap: bool) -> DuckScript {
+        let (ctl, ctl_rx) = std_mpsc::channel();
+        // A dead worker drops the receiver; the first `Next` then reports the session closed.
+        let _ = self.requests.send(Request::Script {
+            sql: sql.to_owned(),
+            ctl: ctl_rx,
+            wrap,
+        });
+        DuckScript {
+            ctl,
+            cancel: Arc::clone(&self.cancel),
+            timeout: self.timeout,
+            generation: 0,
+            txn: self.shared.txn.clone(),
+        }
     }
 
     /// Opens a transaction with `BEGIN TRANSACTION`, once the worker has settled and none is
@@ -286,19 +326,7 @@ impl Driver for DuckDriver {
     }
 
     fn start_script(&mut self, sql: &str) -> DuckScript {
-        let (ctl, ctl_rx) = std_mpsc::channel();
-        // A dead worker drops the receiver; the first `Next` then reports the session closed.
-        let _ = self.requests.send(Request::Script {
-            sql: sql.to_owned(),
-            ctl: ctl_rx,
-        });
-        DuckScript {
-            ctl,
-            cancel: Arc::clone(&self.cancel),
-            timeout: self.timeout,
-            generation: 0,
-            txn: self.shared.txn.clone(),
-        }
+        self.start(sql, false)
     }
 
     async fn prepare_next(script: &mut DuckScript) -> Option<Result<Prepared, ExecuteError>> {

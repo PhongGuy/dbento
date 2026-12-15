@@ -42,15 +42,12 @@ pub fn whole_result_export(
     // own read-only mode; the key-value and object stores never re-run a result at all.
     let enforced = match engine {
         Engine::Redis | Engine::Dynamodb | Engine::S3 => false,
-        Engine::Postgres | Engine::Sqlite => {
+        Engine::Postgres | Engine::Sqlite | Engine::Mysql | Engine::Duckdb => {
             matches!(enforcement, None | Some(ReadOnlyEnforcement::Database))
         }
-        Engine::Mysql
-        | Engine::Mssql
-        | Engine::Duckdb
-        | Engine::Mongodb
-        | Engine::Surrealdb
-        | Engine::Libsql => enforcement == Some(ReadOnlyEnforcement::Database),
+        Engine::Mssql | Engine::Mongodb | Engine::Surrealdb | Engine::Libsql => {
+            enforcement == Some(ReadOnlyEnforcement::Database)
+        }
     };
     match (enforced, writes) {
         (false, Writes::No | Writes::Yes | Writes::Unknown) => Availability::NotEnforced,
@@ -216,9 +213,9 @@ pub async fn export_statement(
     let _disarm = Disarm(cancel);
     let mode = session.begin_read_only().await?;
     let pumped = pump(session, &job, &mode, cancel, &server, progress).await;
-    // Whatever the statement did, the session is made whole before the file can appear:
-    // the Postgres wrapper's ROLLBACK is owed until the settle, SQLite's query_only until
-    // the restore. A session either step loses is reopened by the caller, uncommitted.
+    // Whatever the statement did, the session is made whole before the file can appear: a
+    // wrapper's ROLLBACK is owed until the settle, SQLite's query_only and MySQL's read-only
+    // variable until the restore. A session either step loses is reopened by the caller.
     let settled = session.settle().await;
     let restored = session.end_read_only(mode).await;
     let lost = match (settled, restored) {
@@ -332,6 +329,12 @@ async fn pump(
 ) -> Result<Pumped, ExportError> {
     // SQLite applies some pragmas while preparing, before any check below could refuse one.
     if session.engine() == Engine::Sqlite && names_pragma(&job.sql) {
+        return Err(ExportError::Refused(ExportRefusal::NoColumns));
+    }
+    // DuckDB settings outlive the re-run's rolled-back transaction, so no statement that
+    // changes the session runs at all.
+    #[cfg(feature = "duckdb")]
+    if session.engine() == Engine::Duckdb && crate::duckdb::changes_session(&job.sql) {
         return Err(ExportError::Refused(ExportRefusal::NoColumns));
     }
     let binds = matches!(session.engine(), Engine::Postgres | Engine::Sqlite);
@@ -573,3 +576,10 @@ fn temp_beside(dest: &Path) -> std::io::Result<NamedTempFile> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod my_tests;
+
+#[cfg(test)]
+#[cfg(feature = "duckdb")]
+mod duck_tests;

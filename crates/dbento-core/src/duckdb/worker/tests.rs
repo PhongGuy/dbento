@@ -4,7 +4,7 @@ use std::time::Duration;
 use ::duckdb::Connection;
 use tokio::sync::{mpsc, oneshot};
 
-use super::{Event, PROBE, Shared, StatementJob, execute, run_statement, txn_probe};
+use super::{Event, Hold, PROBE, Shared, StatementJob, execute, run_statement, txn_probe};
 use super::{Job, Reply, Request, serve};
 use crate::TxnState;
 use crate::duckdb::cancel::DuckCancel;
@@ -30,7 +30,15 @@ fn execute_after_a_swallowed_cancel(sql: &str) -> Option<Result<usize, ExecuteEr
         resume: None,
     };
     let mut reply = Some(tx);
-    let ran = execute(&conn, &shared, &cancel, job, &mut reply, &events);
+    let ran = execute(
+        &conn,
+        &shared,
+        shared.read_only,
+        &cancel,
+        job,
+        &mut reply,
+        &events,
+    );
     cancel.end();
     cancel.shut();
     match (ran, reply) {
@@ -114,7 +122,15 @@ fn a_probe_that_fails_for_another_reason_publishes_unknown_and_closes() {
         limits: Limits::default(),
         resume: None,
     };
-    let closes = run_statement(&conn, &shared, &cancel, job, reply, &events);
+    let closes = run_statement(
+        &conn,
+        &shared,
+        Hold::of(&shared, false),
+        &cancel,
+        job,
+        reply,
+        &events,
+    );
     cancel.shut();
     assert!(closes, "the session closes");
     assert_eq!(shared.txn.get(), TxnState::Unknown);
@@ -238,7 +254,15 @@ fn statement_on(
         limits,
         resume: None,
     };
-    let closes = run_statement(conn, &shared, &cancel, job, reply, &events);
+    let closes = run_statement(
+        conn,
+        &shared,
+        Hold::of(&shared, false),
+        &cancel,
+        job,
+        reply,
+        &events,
+    );
     cancel.shut();
     let mut last = None;
     while let Ok(e) = rx.try_recv() {

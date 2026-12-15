@@ -35,6 +35,8 @@ pub(crate) enum Request {
     Script {
         sql: String,
         ctl: std_mpsc::Receiver<Ctl>,
+        /// Holds each statement to its own read-only transaction, as `Shared::wrapped` does.
+        wrap: bool,
     },
     /// Answered once every earlier script has let go of its statements.
     Settle { done: oneshot::Sender<()> },
@@ -135,10 +137,11 @@ pub(crate) fn serve(
     let mut lease = Some(lease);
     for request in requests {
         match request {
-            Request::Script { sql, ctl } => {
+            Request::Script { sql, ctl, wrap } => {
+                let hold = Hold::of(shared, wrap);
                 if lease
                     .as_ref()
-                    .is_some_and(|l| serve_script(l.conn(), shared, cancel, &sql, &ctl))
+                    .is_some_and(|l| serve_script(l.conn(), shared, hold, cancel, &sql, &ctl))
                 {
                     lease = None;
                     close_cell(shared);
@@ -164,6 +167,24 @@ pub(crate) fn serve(
                 }
                 reply();
             }
+        }
+    }
+}
+
+/// How one script is held to read-only: `wrapped` runs each statement in its own read-only
+/// transaction, `read_only` reports its refusals as read-only violations.
+#[derive(Clone, Copy)]
+struct Hold {
+    wrapped: bool,
+    read_only: bool,
+}
+
+impl Hold {
+    /// The session's own hold, with `wrap` adding a read-only transaction per statement.
+    fn of(shared: &Shared, wrap: bool) -> Hold {
+        Hold {
+            wrapped: shared.wrapped || wrap,
+            read_only: shared.read_only || wrap,
         }
     }
 }
@@ -207,6 +228,7 @@ impl Ctl {
 fn serve_script(
     conn: &Connection,
     shared: &Shared,
+    hold: Hold,
     cancel: &DuckCancel,
     sql: &str,
     ctl: &std_mpsc::Receiver<Ctl>,
@@ -227,7 +249,7 @@ fn serve_script(
                 let item = current.clone().map(|text| {
                     let classification = duckdb_classification(&text);
                     // Each statement already runs in its own read-only transaction.
-                    if shared.wrapped && classification.transaction_control {
+                    if hold.wrapped && classification.transaction_control {
                         return Err(ExecuteError::TransactionControl {
                             reason: "transaction control is not available in a read-only \
                                      session; each statement runs in its own read-only \
@@ -264,7 +286,7 @@ fn serve_script(
                         limits,
                         resume,
                     };
-                    if run_statement(conn, shared, cancel, job, reply, &events) {
+                    if run_statement(conn, shared, hold, cancel, job, reply, &events) {
                         return true;
                     }
                 }
@@ -298,6 +320,7 @@ struct Ending {
 fn run_statement(
     conn: &Connection,
     shared: &Shared,
+    hold: Hold,
     cancel: &DuckCancel,
     job: StatementJob<'_>,
     reply: oneshot::Sender<Result<Vec<ColumnInfo>, ExecuteError>>,
@@ -318,10 +341,10 @@ fn run_statement(
     let limits = job.limits;
     // A wrapped session's statement starts its own read-only transaction before the prepare
     // and rolls it back on every exit, the statement's stream already dropped by then.
-    if shared.wrapped
+    if hold.wrapped
         && let Err(e) = conn.execute_batch("BEGIN TRANSACTION READ ONLY")
     {
-        drop(reply.send(Err(stopped_or(cancel, &e, shared.read_only))));
+        drop(reply.send(Err(stopped_or(cancel, &e, hold.read_only))));
         cancel.end();
         // An interrupt late in the BEGIN can fail it with its transaction still open; without
         // a rollback every later wrapped BEGIN would fail. Harmless when none is open.
@@ -330,11 +353,19 @@ fn run_statement(
     }
     let mut reply = Some(reply);
     let ran = catch_unwind(AssertUnwindSafe(|| {
-        execute(conn, shared, cancel, job, &mut reply, events)
+        execute(
+            conn,
+            shared,
+            hold.read_only,
+            cancel,
+            job,
+            &mut reply,
+            events,
+        )
     }));
     // Ended before the rollback, so no late fire can interrupt it.
     cancel.end();
-    if shared.wrapped {
+    if hold.wrapped {
         let _ = conn.execute_batch("ROLLBACK");
     }
     // Published before the end goes out, so whoever hears of it reads this statement's state.
@@ -368,6 +399,7 @@ fn run_statement(
 fn execute(
     conn: &Connection,
     shared: &Shared,
+    read_only: bool,
     cancel: &DuckCancel,
     job: StatementJob<'_>,
     reply: &mut Option<oneshot::Sender<Result<Vec<ColumnInfo>, ExecuteError>>>,
@@ -379,7 +411,7 @@ fn execute(
         resume,
         ..
     } = job;
-    let fail = |e: ::duckdb::Error| stopped_or(cancel, &e, shared.read_only);
+    let fail = |e: ::duckdb::Error| stopped_or(cancel, &e, read_only);
     let writes = duckdb_classification(text).writes;
     let mut st = conn.prepare(text).map_err(fail)?;
     // Executing through `stream_arrow` fixes the schema and applies any write; a SELECT does
@@ -464,7 +496,7 @@ fn execute(
         limits,
         events,
         resume.as_ref(),
-        shared,
+        read_only,
         cancel,
     ))
 }
@@ -479,7 +511,7 @@ fn stream_rows(
     mut limits: Limits,
     events: &mpsc::Sender<Event>,
     resume: Option<&std_mpsc::Receiver<Option<u64>>>,
-    shared: &Shared,
+    read_only: bool,
     cancel: &DuckCancel,
 ) -> Ending {
     let mut builder = BatchBuilder::new(renderers.len());
@@ -490,7 +522,7 @@ fn stream_rows(
             Ok(Some(chunk)) => chunk,
             Ok(None) => break,
             Err(e) => {
-                failure = Some(stopped_or(cancel, &e, shared.read_only));
+                failure = Some(stopped_or(cancel, &e, read_only));
                 break;
             }
         };
