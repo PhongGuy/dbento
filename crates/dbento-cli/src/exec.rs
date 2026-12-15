@@ -149,6 +149,10 @@ pub(crate) async fn execute(
     // Parameters are checked against the text alone, so a bad flag never connects.
     let params = crate::params::values(conn.engine(), sql, &args.param, &args.param_null)?;
     let table = insert_table(conn, sql, args, format)?;
+    // Ctrl-C is taken over first, so a press during a slow connect abandons it cleanly and a
+    // second press or a TERM finds the temp file registered for removal.
+    let interrupt =
+        Interrupt::install().map_err(|e| anyhow::Error::new(e).context("cannot handle Ctrl-C"))?;
     // The destination is checked, and its temp file made, before anything connects.
     let file = match args
         .output
@@ -166,15 +170,17 @@ pub(crate) async fn execute(
     let mut options = SessionOptions::default();
     options.force_read_only = args.read_only;
     options.statement_timeout = args.timeout;
-    // Ctrl-C is taken over first, so a press during a slow connect abandons it cleanly.
-    let interrupt =
-        Interrupt::install().map_err(|e| anyhow::Error::new(e).context("cannot handle Ctrl-C"))?;
     let session = match open(ws, conn, options, &interrupt).await {
         Ok(session) => session,
         Err(e) if e.is::<Interrupted>() => {
             return Ok(file.map_or(Exit::Failed, |f| f.finish(Exit::Failed)));
         }
-        Err(e) => return Err(e),
+        // Printed here as main would, so the file's line can follow it.
+        Err(e) => {
+            let Some(file) = file else { return Err(e) };
+            eprintln!("error: {e:#}");
+            return Ok(file.finish(Exit::Usage));
+        }
     };
     if let Some(w) = session.server_warning() {
         eprintln!("warning: {w}");

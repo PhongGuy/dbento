@@ -199,12 +199,31 @@ fn a_max_rows_cut_still_writes_the_file() {
     assert_eq!(text.lines().count(), 3);
 }
 
+/// The permission bits of `path`.
+#[cfg(unix)]
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// The umask a child inherits from this process, as a shell reports it.
+#[cfg(unix)]
+fn umask() -> u32 {
+    let out = std::process::Command::new("sh")
+        .args(["-c", "umask"])
+        .output()
+        .unwrap();
+    u32::from_str_radix(String::from_utf8(out.stdout).unwrap().trim(), 8).unwrap()
+}
+
 #[cfg(unix)]
 #[test]
 fn a_symlink_counts_as_existing_and_force_replaces_the_link() {
     let ws = sqlite_ws(TABLE);
+    use std::os::unix::fs::PermissionsExt as _;
     let target = ws.path().join("target.csv");
     std::fs::write(&target, "old").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o604)).unwrap();
     std::os::unix::fs::symlink(&target, ws.path().join("link.csv")).unwrap();
     let (code, _, err) = query(&ws, &["select 1 as a", "-o", "link.csv"]);
     assert_eq!(code, 2, "{err}");
@@ -212,6 +231,7 @@ fn a_symlink_counts_as_existing_and_force_replaces_the_link() {
     assert_eq!(code, 0, "{err}");
     let link = ws.path().join("link.csv");
     assert!(!std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_eq!(mode(&link), 0o666 & !umask(), "not the target's mode");
     assert_eq!(std::fs::read_to_string(&link).unwrap(), "a\n1\n");
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
 }
@@ -220,13 +240,7 @@ fn a_symlink_counts_as_existing_and_force_replaces_the_link() {
 #[test]
 fn a_new_file_follows_the_umask_and_a_replaced_one_keeps_its_mode() {
     use std::os::unix::fs::PermissionsExt as _;
-    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-    // The child inherits this process's umask, which a shell reports.
-    let umask = std::process::Command::new("sh")
-        .args(["-c", "umask"])
-        .output()
-        .unwrap();
-    let umask = u32::from_str_radix(String::from_utf8(umask.stdout).unwrap().trim(), 8).unwrap();
+    let umask = umask();
     let ws = sqlite_ws(TABLE);
     let (code, _, err) = query(&ws, &["select 1 as a", "-o", "new.csv"]);
     assert_eq!(code, 0, "{err}");
@@ -237,4 +251,72 @@ fn a_new_file_follows_the_umask_and_a_replaced_one_keeps_its_mode() {
     let (code, _, err) = query(&ws, &["select 1 as a", "-o", "kept.csv", "--force"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(mode(&kept), 0o640);
+}
+
+#[test]
+fn a_failed_connect_says_the_file_was_not_written() {
+    let ws = sqlite_ws("");
+    std::fs::remove_dir_all(ws.path().join("data")).unwrap();
+    let (code, _, err) = query(&ws, &["select 1 as a", "-o", "out.csv"]);
+    assert_eq!(code, 3, "{err}");
+    assert!(
+        err.trim_end().ends_with("error: out.csv was not written"),
+        "{err}"
+    );
+    assert_eq!(
+        err.matches("error:").count(),
+        2,
+        "the connect error once: {err}"
+    );
+    assert!(!ws.path().join("out.csv").exists());
+    assert!(leftovers(ws.path()).is_empty());
+}
+
+// The temp file appears only after the signal handlers are installed, so a TERM from then on
+// must end at 143 with nothing left; the pause lets it land while the statement runs.
+#[cfg(unix)]
+#[test]
+fn sigterm_mid_run_leaves_no_file_and_no_temp_file() {
+    use std::time::{Duration, Instant};
+    let ws = sqlite_ws("");
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("dbento"))
+        .env(
+            "DBENTO_STATE_DIR",
+            dbento_testkit::fresh_state_dir(Path::new(env!("CARGO_TARGET_TMPDIR"))),
+        )
+        .env_remove("DBENTO_TEST_ASSUME_TTY")
+        .current_dir(ws.path())
+        .args(["query", "lite", crate::common::LONG, "-o", "out.csv"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while leftovers(ws.path()).is_empty() {
+        if started.elapsed() > Duration::from_secs(20) || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            panic!("the run never made its temp file");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let sent = std::process::Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success(), "kill delivers SIGTERM");
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > Duration::from_secs(30) {
+            let _ = child.kill();
+            panic!("dbento did not exit after SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(143));
+    assert!(!ws.path().join("out.csv").exists());
+    assert!(leftovers(ws.path()).is_empty());
 }

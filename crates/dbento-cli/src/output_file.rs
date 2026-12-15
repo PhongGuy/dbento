@@ -101,6 +101,7 @@ impl OutputFile {
     /// A failure to land it raises the exit to at least 1, or 2 when the path appeared meanwhile.
     pub(crate) fn finish(self, exit: Exit) -> Exit {
         let shown = self.dest.display().to_string();
+        let force = self.force;
         let exit = if exit == Exit::Ok {
             match self.commit() {
                 Ok(()) => {
@@ -112,7 +113,10 @@ impl OutputFile {
                     Exit::Refused
                 }
                 Err(e) => {
-                    eprintln!("error: cannot write {shown}: {e}{}", busy_hint(&e));
+                    eprintln!(
+                        "error: cannot write {shown}: {e}{}",
+                        persist_hint(&e, force)
+                    );
                     Exit::Failed
                 }
             }
@@ -143,6 +147,20 @@ impl OutputFile {
     }
 }
 
+/// What to try after a failed persist; empty when nothing helps.
+fn persist_hint(e: &io::Error, force: bool) -> &'static str {
+    // Refusing to overwrite needs rename-noreplace or a hard link; EPERM is how a file system
+    // without hard links, such as FAT, refuses the link.
+    let no_link =
+        e.kind() == io::ErrorKind::Unsupported || (cfg!(unix) && e.raw_os_error() == Some(1));
+    if !force && no_link {
+        "; this file system cannot create it without the risk of replacing a file, so pass \
+         --force to write it anyway"
+    } else {
+        busy_hint(e)
+    }
+}
+
 /// On Windows, a file another program holds open cannot be replaced.
 fn busy_hint(e: &io::Error) -> &'static str {
     let busy = e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32);
@@ -162,7 +180,8 @@ fn folder_of(dest: &Path) -> &Path {
 }
 
 /// A `.dbento-export-` temp file in `folder`. Its mode follows the umask as a new file's
-/// would, or copies the file it will replace, since the rename carries it over.
+/// would, or copies the regular file it will replace, since the rename carries it over; a
+/// replaced symlink lends no mode, as its target is left alone.
 fn temp_beside(dest: &Path, folder: &Path) -> io::Result<NamedTempFile> {
     let mut builder = tempfile::Builder::new();
     builder.prefix(".dbento-export-");
@@ -173,10 +192,30 @@ fn temp_beside(dest: &Path, folder: &Path) -> io::Result<NamedTempFile> {
     }
     let tmp = builder.tempfile_in(folder)?;
     #[cfg(unix)]
-    if let Ok(meta) = std::fs::metadata(dest) {
+    if let Ok(meta) = std::fs::symlink_metadata(dest)
+        && meta.is_file()
+    {
         tmp.as_file().set_permissions(meta.permissions())?;
     }
     #[cfg(not(unix))]
     let _ = dest;
     Ok(tmp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::persist_hint;
+    use std::io;
+
+    #[test]
+    fn a_no_clobber_the_file_system_cannot_do_points_at_force() {
+        let unsupported = io::Error::from(io::ErrorKind::Unsupported);
+        assert!(persist_hint(&unsupported, false).contains("--force"));
+        assert_eq!(persist_hint(&unsupported, true), "");
+        assert_eq!(persist_hint(&io::Error::other("disk"), false), "");
+        if cfg!(unix) {
+            // EPERM is how a file system without hard links refuses one.
+            assert!(persist_hint(&io::Error::from_raw_os_error(1), false).contains("--force"));
+        }
+    }
 }
