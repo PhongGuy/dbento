@@ -38,10 +38,16 @@ pub fn whole_result_export(
     enforcement: Option<ReadOnlyEnforcement>,
     writes: Writes,
 ) -> Availability {
-    // A writable session is enforced only where core can wrap one statement in the database's
-    // own read-only mode; the key-value and object stores never re-run a result at all.
+    // The key-value and object stores hold the re-run to their driver's own request gate at
+    // every level, so only the classification decides; one they cannot classify never runs.
     let enforced = match engine {
-        Engine::Redis | Engine::Dynamodb | Engine::S3 => false,
+        Engine::Redis | Engine::Dynamodb | Engine::S3 => {
+            return match writes {
+                Writes::No => Availability::Offered,
+                Writes::Yes => Availability::Writes,
+                Writes::Unknown => Availability::NotEnforced,
+            };
+        }
         Engine::Postgres | Engine::Sqlite | Engine::Mysql | Engine::Duckdb => {
             matches!(enforcement, None | Some(ReadOnlyEnforcement::Database))
         }
@@ -327,8 +333,9 @@ async fn pump(
     server: &CancelHandle,
     progress: &(dyn Fn(ExportProgress) + Send + Sync),
 ) -> Result<Pumped, ExportError> {
-    // SQLite applies some pragmas while preparing, before any check below could refuse one.
-    if session.engine() == Engine::Sqlite && names_pragma(&job.sql) {
+    // SQLite applies some pragmas while preparing, before any check below could refuse one;
+    // only a lone row-returning pragma read of the allowlist is prepared at all.
+    if session.engine() == Engine::Sqlite && names_pragma(&job.sql) && !pragma_admitted(&job.sql) {
         return Err(ExportError::Refused(ExportRefusal::NoColumns));
     }
     // DuckDB settings outlive the re-run's rolled-back transaction, so no statement that
@@ -350,6 +357,10 @@ async fn pump(
     let class = pending.classification();
     if class.writes == Writes::Yes {
         return Err(ExportError::Refused(ExportRefusal::Writes));
+    }
+    // A gated store's ACL may admit a command Dbento cannot classify; the export never runs one.
+    if class.writes == Writes::Unknown && matches!(mode, ReadOnlyMode::Gated) {
+        return Err(ExportError::Refused(ExportRefusal::NotEnforced));
     }
     // A statement without columns never runs: SQLite's query_only still lets BEGIN, ATTACH
     // and PRAGMA query_only = 0 change the user's session.
@@ -445,6 +456,152 @@ async fn pump(
 fn names_pragma(sql: &str) -> bool {
     sql.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
         .any(|word| word.eq_ignore_ascii_case("pragma"))
+}
+
+/// Pragmas admitted with one argument: `name(arg)` sets nothing for these, it only names what
+/// to read.
+pub(crate) const ARG_PRAGMAS: &[&str] = &[
+    "table_info",
+    "table_xinfo",
+    "index_info",
+    "index_xinfo",
+    "index_list",
+    "foreign_key_list",
+    "foreign_key_check",
+    "integrity_check",
+    "quick_check",
+];
+
+/// Pragmas admitted bare, as a read of their current value or list. `query_only` is left out:
+/// the export turns it on, so its value would differ from the user's.
+pub(crate) const BARE_PRAGMAS: &[&str] = &[
+    "table_list",
+    "database_list",
+    "compile_options",
+    "function_list",
+    "collation_list",
+    "module_list",
+    "pragma_list",
+    "user_version",
+    "schema_version",
+    "application_id",
+    "data_version",
+    "page_count",
+    "page_size",
+    "freelist_count",
+    "encoding",
+    "journal_mode",
+    "foreign_keys",
+    "foreign_key_check",
+    "integrity_check",
+    "quick_check",
+];
+
+/// Whether `sql` is exactly one allowlisted pragma read: `PRAGMA [schema.]name`, or an
+/// argument pragma with one identifier, number or quoted literal in parentheses, then an
+/// optional `;`. Comments, `=` and anything after the statement fail closed.
+fn pragma_admitted(sql: &str) -> bool {
+    let text = sql.trim();
+    let text = text.strip_suffix(';').unwrap_or(text).trim_end();
+    let mut p = PragmaText { rest: text };
+    let Some(keyword) = p.ident() else {
+        return false;
+    };
+    if !keyword.eq_ignore_ascii_case("pragma") || !p.space() {
+        return false;
+    }
+    let Some(mut name) = p.ident() else {
+        return false;
+    };
+    p.space();
+    if p.eat('.') {
+        p.space();
+        let Some(after) = p.ident() else {
+            return false;
+        };
+        name = after;
+        p.space();
+    }
+    let name = name.to_ascii_lowercase();
+    if p.rest.is_empty() {
+        return BARE_PRAGMAS.contains(&name.as_str());
+    }
+    if !p.eat('(') {
+        return false;
+    }
+    p.space();
+    if !p.argument() {
+        return false;
+    }
+    p.space();
+    p.eat(')') && p.rest.is_empty() && ARG_PRAGMAS.contains(&name.as_str())
+}
+
+/// A cursor over pragma text, consuming one token at a time.
+struct PragmaText<'a> {
+    rest: &'a str,
+}
+
+impl<'a> PragmaText<'a> {
+    /// Skips whitespace; whether there was any.
+    fn space(&mut self) -> bool {
+        let trimmed = self.rest.trim_start();
+        let skipped = trimmed.len() != self.rest.len();
+        self.rest = trimmed;
+        skipped
+    }
+
+    fn eat(&mut self, c: char) -> bool {
+        match self.rest.strip_prefix(c) {
+            Some(rest) => {
+                self.rest = rest;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A bare identifier: a letter or `_`, then letters, digits, `_` or `$`.
+    fn ident(&mut self) -> Option<&'a str> {
+        let first = self.rest.chars().next()?;
+        if !(first.is_ascii_alphabetic() || first == '_') {
+            return None;
+        }
+        let end = self
+            .rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+            .unwrap_or(self.rest.len());
+        let (word, rest) = self.rest.split_at(end);
+        self.rest = rest;
+        Some(word)
+    }
+
+    /// One argument: an identifier, digits, or a quoted literal holding no quote of its kind.
+    fn argument(&mut self) -> bool {
+        if self.ident().is_some() {
+            return true;
+        }
+        let digits = self
+            .rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(self.rest.len());
+        if digits > 0 {
+            self.rest = &self.rest[digits..];
+            return true;
+        }
+        for quote in ['\'', '"'] {
+            if let Some(inner) = self.rest.strip_prefix(quote) {
+                return match inner.find(quote) {
+                    Some(close) if close > 0 => {
+                        self.rest = &inner[close + 1..];
+                        true
+                    }
+                    Some(_) | None => false,
+                };
+            }
+        }
+        false
+    }
 }
 
 /// A statement's own failure, or the session lost under it.
@@ -579,6 +736,10 @@ mod tests;
 
 #[cfg(test)]
 mod my_tests;
+
+#[cfg(test)]
+#[cfg(feature = "redis")]
+mod gated_tests;
 
 #[cfg(test)]
 #[cfg(feature = "duckdb")]
