@@ -382,6 +382,7 @@ fn pragma_admits_only_allowlisted_shapes() {
         assert!(pragma_admitted(sql), "{sql:?}");
     }
     for sql in [
+        "PRAGMA journal_mode",
         "PRAGMA journal_mode=WAL",
         "PRAGMA journal_mode(WAL)",
         "PRAGMA user_version = 3",

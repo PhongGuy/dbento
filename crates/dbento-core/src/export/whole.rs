@@ -491,7 +491,6 @@ pub(crate) const BARE_PRAGMAS: &[&str] = &[
     "page_size",
     "freelist_count",
     "encoding",
-    "journal_mode",
     "foreign_keys",
     "foreign_key_check",
     "integrity_check",

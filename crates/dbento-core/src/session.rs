@@ -1697,9 +1697,9 @@ impl Session {
     }
 
     /// A one-statement script in `mode`: Postgres `PgWrapper`, `MysqlWrapper` and `DuckWrapper`
-    /// force the read-only wrapper, and `Gated` forces the Redis or DynamoDB request gate. Postgres and SQLite always bind from `values`, so a
-    /// placeholder without a value fails as unbound and a value the statement does not take is
-    /// ignored; other engines bind nothing.
+    /// force the read-only wrapper, and `Gated` forces the Redis or DynamoDB request gate.
+    /// Postgres and SQLite always bind from `values`, so a placeholder without a value fails as
+    /// unbound and a value the statement does not take is ignored; other engines bind nothing.
     pub(crate) fn read_only_script<'s>(
         &'s mut self,
         sql: &str,
