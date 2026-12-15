@@ -1575,7 +1575,10 @@ impl Shell {
         );
         for tab in &self.tabs {
             let pane = tab.read(cx).results_pane().clone();
-            pane.update(cx, |p, cx| p.set_inspector_open(inspector, cx));
+            pane.update(cx, |p, cx| {
+                p.set_inspector_open(inspector, cx);
+                p.set_value_panel_open(value, cx);
+            });
         }
         cx.notify();
     }
@@ -2042,9 +2045,12 @@ impl Shell {
                 this.save_session(cx);
             }
         });
-        let inspector = self.dock == Dock::Inspector;
+        let (inspector, value) = (self.dock == Dock::Inspector, self.dock == Dock::Value);
         let pane = tab.read(cx).results_pane().clone();
-        pane.update(cx, |p, cx| p.set_inspector_open(inspector, cx));
+        pane.update(cx, |p, cx| {
+            p.set_inspector_open(inspector, cx);
+            p.set_value_panel_open(value, cx);
+        });
         self.tab_observes.push([observe, events, browse]);
         self.tab_recency.add(tab.entity_id());
         self.tabs.push(tab.clone());

@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dbento_core::data_import::{
-    self, ImportError, ImportProgress, ImportRequest, ReadError, TextEncoding, preview_file,
+    self, ImportError, ImportProgress, ImportRequest, PreviewError, ReadError, TextEncoding,
+    preview_file,
 };
 use dbento_core::{Applied, ApplyError, ExecuteError, HostKey, RelationRef, SessionOptions};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -129,12 +130,12 @@ impl ImportDialog {
         let read = crate::tokio_bridge::spawn(cx, async move {
             tokio::task::spawn_blocking(move || preview_file(&path, &format, PREVIEW_ROWS))
                 .await
-                .unwrap_or_else(|e| Err(ReadError::Io(e.to_string())))
+                .unwrap_or_else(|e| Err(PreviewError::File(ReadError::Io(e.to_string()))))
         });
         cx.spawn(async move |this, cx| {
             let preview = read
                 .await
-                .unwrap_or_else(|e| Err(ReadError::Io(e.to_string())));
+                .unwrap_or_else(|e| Err(PreviewError::File(ReadError::Io(e.to_string()))));
             let _ = this.update(cx, |dialog, cx| {
                 if dialog.asked == asked {
                     dialog.answered = asked;

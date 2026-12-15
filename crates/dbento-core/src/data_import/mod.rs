@@ -236,6 +236,33 @@ pub enum ReadError {
     InvalidOptions(&'static str),
 }
 
+/// Why a file could not be previewed, and where in it.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PreviewError {
+    /// The file could not be opened, or the problem is the whole file's.
+    #[error("{0}")]
+    File(ReadError),
+    /// The header line could not be read.
+    #[error("the header (line {line}): {error}")]
+    Header {
+        /// The line the header starts on.
+        line: u64,
+        /// What went wrong.
+        error: ReadError,
+    },
+    /// A record could not be read.
+    #[error("record {record} (line {line}): {error}")]
+    Read {
+        /// The data record, counted from 1.
+        record: u64,
+        /// The line the record starts on.
+        line: u64,
+        /// What went wrong.
+        error: ReadError,
+    },
+}
+
 /// The format a file most likely has: JSON Lines for `.jsonl` and `.ndjson`; for `.json` an
 /// array when the first character after any byte order mark is `[`, else JSON Lines; else CSV.
 pub fn guess_format(path: &Path) -> FileFormat {
@@ -279,24 +306,41 @@ fn starts_with_bracket(path: &Path) -> bool {
 
 /// The first `limit` data records; `columns` is the header, else column1..N, or for JSON the
 /// keys of the records read.
-pub fn preview_file(path: &Path, format: &FileFormat, limit: usize) -> Result<Preview, ReadError> {
+pub fn preview_file(
+    path: &Path,
+    format: &FileFormat,
+    limit: usize,
+) -> Result<Preview, PreviewError> {
     let options = match format {
         FileFormat::Csv(options) => options,
         FileFormat::Json(options) => return json::preview(path, options, limit),
     };
-    let text = decode::open(path, options.encoding)?;
-    let mut records = csv::CsvRecords::new(text.reader, options)?.starting_at(text.start);
+    let text = decode::open(path, options.encoding).map_err(PreviewError::File)?;
+    let mut records = csv::CsvRecords::new(text.reader, options)
+        .map_err(PreviewError::File)?
+        .starting_at(text.start);
+    // A fault is placed as the import run places it: a header is not a record.
     let mut columns = Vec::new();
     if options.header
         && let Some(header) = records.next_record()
     {
-        columns = header?.fields.into_iter().map(|f| f.text).collect();
+        let header = header.map_err(|error| PreviewError::Header {
+            line: records.line(),
+            error,
+        })?;
+        columns = header.fields.into_iter().map(|f| f.text).collect();
     }
     // One record past the limit tells whether more follow.
     let mut rows = Vec::new();
     let mut more = false;
+    let mut read = 0u64;
     while let Some(record) = records.next_record() {
-        let record = record?;
+        read += 1;
+        let record = record.map_err(|error| PreviewError::Read {
+            record: read,
+            line: records.line(),
+            error,
+        })?;
         if !options.header && columns.is_empty() {
             columns = (1..=record.fields.len())
                 .map(|i| format!("column{i}"))

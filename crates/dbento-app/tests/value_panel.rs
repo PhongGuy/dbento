@@ -5,9 +5,10 @@ use crate::support::{
     present, ready, value_of, wait_idle, wait_prompt, wait_real,
 };
 use dbento_app::app::{AppPaths, SavedState};
+use dbento_app::keymap::VALUE_PANEL_LABEL;
 use dbento_app::launch::Target;
 use dbento_app::object_view::hex_line;
-use dbento_app::palette::Mode;
+use dbento_app::palette::{Mode, PaletteCommand};
 use dbento_app::persist::{load_json, save_json};
 use dbento_app::results_pane::{CursorCell, ResultView, ResultsPane};
 use dbento_app::staged::GridRow;
@@ -1613,4 +1614,72 @@ fn closing_other_tabs_keeps_the_kept_tabs_draft(cx: &mut TestAppContext) {
     assert_eq!(pinned(cx, &o), Some(AT_J0));
     assert_eq!(draft_text(cx, &o).as_deref(), Some("[2]"));
     assert_eq!(panel(cx, &o).read_with(cx, |p, _| p.drafts_total()), 1);
+}
+
+fn result_pane(cx: &mut TestAppContext, o: &Opened) -> Entity<ResultsPane> {
+    o.shell
+        .read_with(cx, |s, cx| s.tab().unwrap().read(cx).results_pane().clone())
+}
+
+#[gpui_kit::test]
+fn the_results_toolbar_toggles_the_value_panel(cx: &mut TestAppContext) {
+    let o = opened(cx, T, "", 0);
+    assert!(
+        !present(cx, o.win, "result-value-panel"),
+        "no result, no toolbar, no button"
+    );
+    o.run(cx, "SELECT * FROM b");
+    o.idle(cx);
+    assert!(present(cx, o.win, "result-export"));
+    assert!(present(cx, o.win, "result-value-panel"));
+    assert_eq!(
+        label_of(cx, o.win, "result-value-panel").as_deref(),
+        Some(VALUE_PANEL_LABEL)
+    );
+    assert!(!result_pane(cx, &o).read_with(cx, |p, _| p.value_panel_open()));
+    click_id(cx, o.win, "result-value-panel");
+    assert!(o.shell.read_with(cx, |s, _| s.value_panel_open()));
+    assert!(present(cx, o.win, "value-panel"));
+    assert!(
+        result_pane(cx, &o).read_with(cx, |p, _| p.value_panel_open()),
+        "the button shows the dock's state"
+    );
+    click_id(cx, o.win, "result-value-panel");
+    assert!(!o.shell.read_with(cx, |s, _| s.value_panel_open()));
+    assert!(!present(cx, o.win, "value-panel"));
+    assert!(!result_pane(cx, &o).read_with(cx, |p, _| p.value_panel_open()));
+}
+
+#[gpui_kit::test]
+fn the_value_panel_button_takes_the_dock_from_the_inspector(cx: &mut TestAppContext) {
+    let o = opened(cx, T, "", 0);
+    o.run(cx, "SELECT * FROM b");
+    o.idle(cx);
+    click_id(cx, o.win, "inspector-toggle");
+    let mirrors = |cx: &mut TestAppContext| {
+        result_pane(cx, &o).read_with(cx, |p, _| (p.inspector_open(), p.value_panel_open()))
+    };
+    assert_eq!(mirrors(cx), (true, false));
+    click_id(cx, o.win, "result-value-panel");
+    assert_eq!(docks(cx, &o), [false, false, false, false, true]);
+    assert_eq!(mirrors(cx), (false, true), "one dock at a time");
+}
+
+#[gpui_kit::test]
+fn a_new_tab_starts_with_the_value_panel_mirror_set(cx: &mut TestAppContext) {
+    let o = opened(cx, T, "", 0);
+    o.shell.update(cx, |s, cx| s.toggle_value_panel(cx));
+    let shell = o.shell.clone();
+    cx.update_window(o.win, |_, w, cx| shell.update(cx, |s, cx| s.new_tab(w, cx)))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(
+        result_pane(cx, &o).read_with(cx, |p, _| p.value_panel_open()),
+        "a new tab sees the open panel"
+    );
+}
+
+#[test]
+fn the_palette_and_the_button_share_the_label() {
+    assert_eq!(PaletteCommand::ToggleValuePanel.label(), VALUE_PANEL_LABEL);
 }
