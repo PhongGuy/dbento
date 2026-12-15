@@ -271,38 +271,36 @@ fn issued(net: &SshNet, dir: &Path, name: &str) -> PathBuf {
 #[tokio::test]
 async fn a_certificate_file_at_any_name_signs_in_with_its_identity_file() {
     let net = ssh_net().await;
-    let dir = tempfile::tempdir().unwrap();
-    let key = dir.path().join("id");
-    std::fs::copy(net.client_key("cert_ok"), &key).unwrap();
-    let cert = issued(&net, dir.path(), "cert_ok");
-    let ssh = format!(
-        "user = \"{SSH_CERT_USER}\"\nauth = \"key\"\nidentity_file = \"{}\"\n",
-        key.display()
-    );
-    let t = configured(
-        &net,
-        &ssh,
-        &format!("  CertificateFile {}\n", cert.display()),
-    );
-    signs_in(
-        &t,
-        &net,
-        t.env(),
-        "the certificate pairs with the opened key",
-    )
-    .await;
+    for name in ["cert_ok", "cert_rsa"] {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("id");
+        std::fs::copy(net.client_key(name), &key).unwrap();
+        let cert = issued(&net, dir.path(), name);
+        let ssh = format!(
+            "user = \"{SSH_CERT_USER}\"\nauth = \"key\"\nidentity_file = \"{}\"\n",
+            key.display()
+        );
+        let t = configured(
+            &net,
+            &ssh,
+            &format!("  CertificateFile {}\n", cert.display()),
+        );
+        signs_in(
+            &t,
+            &net,
+            t.env(),
+            "the certificate pairs with the opened key",
+        )
+        .await;
+    }
 }
 
 #[tokio::test]
-async fn a_certificate_file_that_is_missing_unsignable_or_rsa_says_why() {
+async fn a_certificate_file_that_is_missing_or_unsignable_says_why() {
     let net = ssh_net().await;
     let dir = tempfile::tempdir().unwrap();
     let cert = issued(&net, dir.path(), "cert_ok");
     let gone = dir.path().join("gone-cert.pub");
-    let rsa_dir = tempfile::tempdir().unwrap();
-    let rsa_key = rsa_dir.path().join("id");
-    std::fs::copy(net.client_key("cert_rsa"), &rsa_key).unwrap();
-    let rsa_cert = issued(&net, rsa_dir.path(), "cert_rsa");
     let stranger = net.client_key("stranger1");
     for (key, file, tail) in [
         (
@@ -311,11 +309,6 @@ async fn a_certificate_file_that_is_missing_unsignable_or_rsa_says_why() {
             "no private key for it among the identity files (the agent was not searched)",
         ),
         (&stranger, &gone, "missing"),
-        (
-            &rsa_key,
-            &rsa_cert,
-            "RSA certificates are not offered (this client signs them in a form OpenSSH 8.8 and later refuses)",
-        ),
     ] {
         let ssh = format!(
             "user = \"{SSH_CERT_USER}\"\nauth = \"key\"\nidentity_file = \"{}\"\n",

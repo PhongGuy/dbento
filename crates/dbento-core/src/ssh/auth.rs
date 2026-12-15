@@ -242,7 +242,7 @@ impl<'h, H: Handler> Tries<'h, H> {
                 continue;
             }
             let own = cert.public_key();
-            if let Some(why) = cert_unusable(&cert, own, &shown, unix_now(), false) {
+            if let Some(why) = cert_unusable(&cert, own, &shown, unix_now()) {
                 self.steps.push(format!("certificate {shown}: {why}"));
                 continue;
             }
@@ -340,7 +340,7 @@ impl<'h, H: Handler> Tries<'h, H> {
                     }
                     let src = format!("agent {}", key_id_text(certificate.key_id()));
                     let own = certificate.public_key();
-                    if let Some(why) = cert_unusable(&certificate, own, &src, unix_now(), false) {
+                    if let Some(why) = cert_unusable(&certificate, own, &src, unix_now()) {
                         self.steps.push(format!("certificate {src}: {why}"));
                         continue;
                     }
@@ -520,13 +520,15 @@ impl<'h, H: Handler> Tries<'h, H> {
             return false;
         }
         let mine = key.public_key().key_data();
-        if let Some(why) = cert_unusable(&cert, mine, key_label, unix_now(), true) {
+        if let Some(why) = cert_unusable(&cert, mine, key_label, unix_now()) {
             self.steps.push(format!("certificate {shown}: {why}"));
             return false;
         }
+        let hash = self.hash_for(key.public_key()).await;
+        let signer = PrivateKeyWithHashAlg::new(Arc::clone(key), hash);
         let result = self
             .handle
-            .authenticate_openssh_cert(login.user, Arc::clone(key), cert)
+            .authenticate_openssh_cert(login.user, signer, cert)
             .await;
         match result {
             Ok(result) => match self.outcome(result) {
@@ -828,14 +830,8 @@ impl<'h, H: Handler> Tries<'h, H> {
 }
 
 /// Why a certificate is not offered, as the tail of a `certificate <src>: ...` step; `None`
-/// offers it. RSA certificate files are refused because russh signs them as plain ssh-rsa.
-fn cert_unusable(
-    cert: &Certificate,
-    key: &KeyData,
-    key_label: &str,
-    now: u64,
-    from_file: bool,
-) -> Option<String> {
+/// offers it.
+fn cert_unusable(cert: &Certificate, key: &KeyData, key_label: &str, now: u64) -> Option<String> {
     if cert.public_key() != key {
         return Some(format!("belongs to another key than {key_label}"));
     }
@@ -853,12 +849,6 @@ fn cert_unusable(
         return Some(format!(
             "not valid until {when} (check this computer's clock); not offered"
         ));
-    }
-    if from_file && cert.public_key().algorithm().is_rsa() {
-        return Some(
-            "RSA certificates are not offered (this client signs them in a form OpenSSH 8.8 and later refuses)"
-                .to_owned(),
-        );
     }
     None
 }
@@ -1233,22 +1223,22 @@ mod tests {
         let (key, other, ca) = (seeded(1), seeded(2), seeded(9));
         let mine = key.public_key().key_data();
         let c = user_cert(&key, &ca, CertType::User, "u");
-        assert_eq!(cert_unusable(&c, mine, "/k/id", T0 + 10, true), None);
+        assert_eq!(cert_unusable(&c, mine, "/k/id", T0 + 10), None);
         assert_eq!(
-            cert_unusable(&c, other.public_key().key_data(), "/k/other", T0 + 10, true).as_deref(),
+            cert_unusable(&c, other.public_key().key_data(), "/k/other", T0 + 10).as_deref(),
             Some("belongs to another key than /k/other")
         );
         let host = user_cert(&key, &ca, CertType::Host, "h");
         assert_eq!(
-            cert_unusable(&host, mine, "/k/id", T0 + 10, false).as_deref(),
+            cert_unusable(&host, mine, "/k/id", T0 + 10).as_deref(),
             Some("is a host certificate; not offered")
         );
         assert_eq!(
-            cert_unusable(&c, mine, "/k/id", T1, false).as_deref(),
+            cert_unusable(&c, mine, "/k/id", T1).as_deref(),
             Some("expired 2000-01-02 00:00:00 UTC; not offered")
         );
         assert_eq!(
-            cert_unusable(&c, mine, "/k/id", T0 - 1, false).as_deref(),
+            cert_unusable(&c, mine, "/k/id", T0 - 1).as_deref(),
             Some(
                 "not valid until 2000-01-01 00:00:00 UTC (check this computer's clock); not offered"
             )
