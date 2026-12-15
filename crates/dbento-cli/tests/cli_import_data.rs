@@ -105,6 +105,37 @@ fn a_preview_error_names_the_record_and_line_before_connecting() {
 }
 
 #[test]
+fn a_json_file_that_is_not_an_array_is_the_whole_files_fault() {
+    // Read as UTF-16BE the leading `[{` is one other character, so the array has no bracket.
+    let ws = sqlite_ws(T);
+    let flags = ["--yes", "--format", "json", "--encoding", "utf-16be"];
+    let out = import(&ws, "in.json", "[{\"id\": 1}]\n", &flags, None);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains(
+            "in.json: the file is not a JSON array; choose JSON Lines for one object per line"
+        ),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!stderr(&out).contains("record 1"), "{}", stderr(&out));
+}
+
+#[test]
+fn a_json_element_that_is_not_an_object_names_its_record_and_line() {
+    let ws = sqlite_ws(T);
+    let out = import(&ws, "in.json", "[{\"id\": 1},\n 5]", &["--yes"], None);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out)
+            .contains("in.json: record 2 (line 2): the record is a JSON number, not an object"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(rows(&ws), "");
+}
+
+#[test]
 fn a_json_file_maps_its_keys_by_name() {
     let ws = sqlite_ws(T);
     let text = r#"[{"name": "a", "id": 1, "n": 3}, {"id": 2, "name": "b", "n": null}]"#;
