@@ -133,7 +133,7 @@ fn the_notice_says_what_was_left_out() {
     };
     assert_eq!(
         export_notice(&full, "big.xlsx"),
-        "Exported 1,048,575 rows to big.xlsx. XLSX holds no more rows; the rest was left out."
+        "Exported 1,048,575 rows to big.xlsx. XLSX holds no more sheets; the rest was left out."
     );
     let cut = Done {
         rows: 2,

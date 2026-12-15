@@ -358,7 +358,7 @@ fn whole_export_notices_say_what_happened_to_the_file() {
     );
     assert_eq!(
         whole_export_notice(&done(1_048_575, true, 2, 0)),
-        ("Exported 1,048,575 rows to out.xlsx; XLSX holds no more rows; 2 cells were cut to 32,767 characters, the XLSX limit".to_owned(), false)
+        ("Exported 1,048,575 rows to out.xlsx; XLSX holds no more sheets; 2 cells were cut to 32,767 characters, the XLSX limit".to_owned(), false)
     );
     assert_eq!(
         whole_export_notice(&done(1, false, 1, 3)).0,
