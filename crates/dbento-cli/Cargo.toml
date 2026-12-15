@@ -43,6 +43,7 @@ clap.workspace = true
 rpassword.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "signal", "sync"] }
 unicode-width.workspace = true
 
@@ -52,7 +53,7 @@ aws-smithy-types.workspace = true
 insta.workspace = true
 rmcp = { workspace = true, features = ["client", "transport-child-process"] }
 rusqlite.workspace = true
-tempfile.workspace = true
+zip.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "time", "process"] }
 wiremock.workspace = true
 minisign.workspace = true

@@ -2,6 +2,7 @@
 
 use std::io::{self, IsTerminal};
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use dbento_core::export::{ExportFormatKind, InsertTarget};
@@ -19,14 +20,21 @@ use crate::csv::CsvSink;
 use crate::export_sink::{ExportSink, parse_table, xlsx_refusal};
 use crate::interrupt::Interrupt;
 use crate::json::{JsonSink, described};
+use crate::output_file::{OutputFile, Unwritable};
 use crate::table::TableSink;
 
 /// Options shared by `query` and `run`.
 #[derive(clap::Args)]
 pub(crate) struct ExecArgs {
-    /// The output format.
-    #[arg(long, value_enum, default_value_t = Format::Table)]
-    pub format: Format,
+    /// The output format; a table unless `--output`'s extension names one.
+    #[arg(long, value_enum)]
+    pub format: Option<Format>,
+    /// Write the output to this file instead of stdout, only once the run succeeds.
+    #[arg(short, long, value_name = "PATH")]
+    pub output: Option<PathBuf>,
+    /// Replace the `--output` file when it already exists.
+    #[arg(long)]
+    pub force: bool,
     /// Stop collecting a result after N rows and mark it truncated.
     #[arg(long, value_name = "N")]
     pub max_rows: Option<u64>,
@@ -53,7 +61,7 @@ pub(crate) struct ExecArgs {
     pub param_null: Vec<String>,
 }
 
-#[derive(Clone, Copy, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum Format {
     Table,
     Json,
@@ -62,6 +70,43 @@ pub(crate) enum Format {
     Markdown,
     Sql,
     Xlsx,
+}
+
+/// The format to write: `--format` when given, else the extension of `--output`, else a
+/// table. An `Err` is a usage error: a `--format` the extension contradicts, or no way to tell.
+fn resolve_format(format: Option<Format>, output: Option<&Path>) -> anyhow::Result<Format> {
+    let Some(path) = output else {
+        return Ok(format.unwrap_or(Format::Table));
+    };
+    let shown = path.display();
+    let implied = match ExportFormatKind::from_extension(path) {
+        None => None,
+        Some(ExportFormatKind::Tsv) => {
+            anyhow::bail!("{shown}: no tsv format; use --format csv with a .csv file")
+        }
+        Some(ExportFormatKind::Csv) => Some(Format::Csv),
+        Some(ExportFormatKind::Json) => Some(Format::Json),
+        Some(ExportFormatKind::JsonLines) => Some(Format::Jsonl),
+        Some(ExportFormatKind::Markdown) => Some(Format::Markdown),
+        Some(ExportFormatKind::Insert) => Some(Format::Sql),
+        Some(ExportFormatKind::Xlsx) => Some(Format::Xlsx),
+        Some(_) => None,
+    };
+    match (format, implied) {
+        (Some(given), Some(implied)) if given != implied => anyhow::bail!(
+            "--format {} does not match the extension of {shown}",
+            format_name(given)
+        ),
+        (Some(given), _) => Ok(given),
+        (None, Some(implied)) => Ok(implied),
+        (None, None) => anyhow::bail!("cannot tell the format of {shown}; pass --format"),
+    }
+}
+
+/// The name `--format` takes for `format`.
+fn format_name(format: Format) -> String {
+    clap::ValueEnum::to_possible_value(&format)
+        .map_or_else(String::new, |v| v.get_name().to_owned())
 }
 
 /// Rows a table collects when `--max-rows` is absent, since it buffers a whole result to align it.
@@ -88,27 +133,54 @@ pub(crate) trait Sink {
     fn end(&mut self, closing: Option<&ExecuteError>) -> io::Result<()>;
 }
 
-/// Runs `sql` on `conn`, statement by statement, writing the chosen format to stdout.
-/// A parameter or connect failure is an `Err` (exit 3); a statement or output failure is exit 1.
+/// Runs `sql` on `conn`, statement by statement, writing the chosen format to stdout or to
+/// `--output`. A usage or connect failure is an `Err` (exit 3); an existing `--output` without
+/// `--force` is exit 2; a statement or output failure is exit 1.
 pub(crate) async fn execute(
     ws: &Workspace,
     conn: &ConnectionConfig,
     sql: &str,
     args: &ExecArgs,
 ) -> anyhow::Result<Exit> {
+    if args.force && args.output.is_none() {
+        anyhow::bail!("--force works only with --output");
+    }
+    let format = resolve_format(args.format, args.output.as_deref())?;
     // Parameters are checked against the text alone, so a bad flag never connects.
     let params = crate::params::values(conn.engine(), sql, &args.param, &args.param_null)?;
-    let table = insert_table(conn, sql, args)?;
+    let table = insert_table(conn, sql, args, format)?;
+    // Ctrl-C is taken over first, so a press during a slow connect abandons it cleanly and a
+    // second press or a TERM finds the temp file registered for removal.
+    let interrupt =
+        Interrupt::install().map_err(|e| anyhow::Error::new(e).context("cannot handle Ctrl-C"))?;
+    // The destination is checked, and its temp file made, before anything connects.
+    let file = match args
+        .output
+        .as_deref()
+        .map(|path| OutputFile::create(path, args.force))
+        .transpose()
+    {
+        Ok(file) => file,
+        Err(Unwritable::Usage(why)) => anyhow::bail!(why),
+        Err(Unwritable::Exists(why)) => {
+            eprintln!("error: {why}");
+            return Ok(Exit::Refused);
+        }
+    };
     let mut options = SessionOptions::default();
     options.force_read_only = args.read_only;
     options.statement_timeout = args.timeout;
-    // Ctrl-C is taken over first, so a press during a slow connect abandons it cleanly.
-    let interrupt =
-        Interrupt::install().map_err(|e| anyhow::Error::new(e).context("cannot handle Ctrl-C"))?;
     let session = match open(ws, conn, options, &interrupt).await {
         Ok(session) => session,
-        Err(e) if e.is::<Interrupted>() => return Ok(Exit::Failed),
-        Err(e) => return Err(e),
+        Err(e) if e.is::<Interrupted>() => {
+            return Ok(file.map_or(Exit::Failed, |f| f.finish(Exit::Failed)));
+        }
+        // Printed here as main would, so the file's line can follow it.
+        Err(e) => {
+            let Some(file) = file else { return Err(e) };
+            eprintln!("error: {e:#}");
+            return Ok(file.finish(Exit::Usage));
+        }
     };
     if let Some(w) = session.server_warning() {
         eprintln!("warning: {w}");
@@ -125,7 +197,7 @@ pub(crate) async fn execute(
         cancel: &cancel,
     };
     let mut limits = Limits::default();
-    limits.max_rows = args.max_rows.or(match args.format {
+    limits.max_rows = args.max_rows.or(match format {
         Format::Table => Some(TABLE_DEFAULT_ROWS),
         Format::Json
         | Format::Csv
@@ -134,11 +206,8 @@ pub(crate) async fn execute(
         | Format::Sql
         | Format::Xlsx => None,
     });
-    let out = io::BufWriter::new(io::stdout());
-    let name = conn.name();
-    let engine = conn.engine();
     let run = Run {
-        connection: name,
+        connection: conn.name(),
         sql,
         limits,
         yes: args.yes,
@@ -147,55 +216,80 @@ pub(crate) async fn execute(
         params: &params,
         stop: &stop,
     };
-    let exit = match args.format {
-        Format::Table => {
-            let mut sink =
-                TableSink::new(out, io::stderr(), engine).with_default_cap(args.max_rows.is_none());
-            run_and_close(session, &run, &mut sink).await
-        }
-        Format::Json => run_and_close(session, &run, &mut JsonSink::new(out, engine)).await,
-        Format::Csv => {
-            run_and_close(session, &run, &mut CsvSink::new(out, io::stderr(), engine)).await
-        }
-        Format::Jsonl => export(session, &run, ExportFormatKind::JsonLines, None).await,
-        Format::Markdown => export(session, &run, ExportFormatKind::Markdown, None).await,
-        Format::Sql => export(session, &run, ExportFormatKind::Insert, table).await,
-        Format::Xlsx => export(session, &run, ExportFormatKind::Xlsx, None).await,
+    let output = Output {
+        format,
+        table,
+        default_cap: args.max_rows.is_none(),
     };
-    Ok(exit)
+    let Some(file) = file else {
+        let stdout = io::stdout();
+        return Ok(emit(session, &run, output, &stdout, None).await);
+    };
+    let folder = file.folder().to_owned();
+    let exit = emit(session, &run, output, file.file(), Some(folder)).await;
+    Ok(file.finish(exit))
 }
 
-/// Runs the script into one core export writer per result on stdout.
-async fn export(
+/// How the run's results are written, whatever they are written into.
+struct Output {
+    format: Format,
+    /// The table `--format sql` inserts into.
+    table: Option<RelationRef>,
+    /// A table stops at its default row cap, since `--max-rows` was not given.
+    default_cap: bool,
+}
+
+/// Runs the script into `out` as `output.format`; XLSX keeps its scratch files in `temp_dir`.
+async fn emit<O: io::Write + Copy + Send>(
     session: Session,
     run: &Run<'_>,
-    kind: ExportFormatKind,
-    table: Option<RelationRef>,
+    output: Output,
+    out: O,
+    temp_dir: Option<PathBuf>,
 ) -> Exit {
     let engine = session.engine();
-    run_and_close(
-        session,
-        run,
-        &mut ExportSink::new(kind, table, engine, io::stderr()),
-    )
-    .await
+    let buffered = io::BufWriter::new(out);
+    let kind = match output.format {
+        Format::Table => {
+            let mut sink =
+                TableSink::new(buffered, io::stderr(), engine).with_default_cap(output.default_cap);
+            return run_and_close(session, run, &mut sink).await;
+        }
+        Format::Json => {
+            return run_and_close(session, run, &mut JsonSink::new(buffered, engine)).await;
+        }
+        Format::Csv => {
+            let mut sink = CsvSink::new(buffered, io::stderr(), engine);
+            return run_and_close(session, run, &mut sink).await;
+        }
+        Format::Jsonl => ExportFormatKind::JsonLines,
+        Format::Markdown => ExportFormatKind::Markdown,
+        Format::Sql => ExportFormatKind::Insert,
+        Format::Xlsx => ExportFormatKind::Xlsx,
+    };
+    // The core export writers buffer for themselves, so they take `out` directly.
+    let mut sink =
+        ExportSink::new(kind, output.table, engine, out, io::stderr()).with_temp_dir(temp_dir);
+    run_and_close(session, run, &mut sink).await
 }
 
 /// Checks the export formats' arguments before connecting: the table `--format sql` inserts
 /// into, from `--table` or the one table a one-statement `sql` reads, and that `--format xlsx`
-/// has a redirected stdout and one statement. An `Err` is a usage error.
+/// has one statement and a file or a redirected stdout. An `Err` is a usage error.
 fn insert_table(
     conn: &ConnectionConfig,
     sql: &str,
     args: &ExecArgs,
+    format: Format,
 ) -> anyhow::Result<Option<RelationRef>> {
     let engine = conn.engine();
-    let sql_format = matches!(args.format, Format::Sql);
+    let sql_format = format == Format::Sql;
     if args.table.is_some() && !sql_format {
         anyhow::bail!("--table works only with --format sql");
     }
-    if matches!(args.format, Format::Xlsx)
-        && let Some(why) = xlsx_refusal(io::stdout().is_terminal(), statement_count(engine, sql))
+    let terminal = args.output.is_none() && io::stdout().is_terminal();
+    if format == Format::Xlsx
+        && let Some(why) = xlsx_refusal(terminal, statement_count(engine, sql))
     {
         anyhow::bail!(why);
     }
@@ -605,6 +699,42 @@ fn best_effort_note(engine: Engine, connection: &str) -> String {
 mod tests {
     use super::*;
     use dbento_core::result_ranges;
+
+    #[test]
+    fn the_format_comes_from_the_flag_or_the_output_s_extension() {
+        let ok = |format, path: Option<&str>| resolve_format(format, path.map(Path::new)).ok();
+        assert_eq!(ok(None, None), Some(Format::Table));
+        assert_eq!(ok(Some(Format::Csv), None), Some(Format::Csv));
+        for (path, want) in [
+            ("a.csv", Format::Csv),
+            ("a.JSON", Format::Json),
+            ("a.jsonl", Format::Jsonl),
+            ("a.ndjson", Format::Jsonl),
+            ("a.md", Format::Markdown),
+            ("a.markdown", Format::Markdown),
+            ("a.sql", Format::Sql),
+            ("dir/a.xlsx", Format::Xlsx),
+        ] {
+            assert_eq!(ok(None, Some(path)), Some(want), "{path}");
+            assert_eq!(ok(Some(want), Some(path)), Some(want), "{path}");
+        }
+        assert_eq!(ok(Some(Format::Table), Some("a.txt")), Some(Format::Table));
+        assert_eq!(ok(Some(Format::Csv), Some("a")), Some(Format::Csv));
+        let err = |format, path: &str| {
+            resolve_format(format, Some(Path::new(path)))
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(err(Some(Format::Json), "a.csv").contains("a.csv"));
+        assert!(err(Some(Format::Table), "a.md").contains("--format"));
+        assert_eq!(
+            err(None, "a.txt"),
+            "cannot tell the format of a.txt; pass --format"
+        );
+        assert_eq!(err(None, "a"), "cannot tell the format of a; pass --format");
+        assert!(err(None, "a.tsv").contains("no tsv format"));
+        assert!(err(Some(Format::Csv), "a.tsv").contains("no tsv format"));
+    }
 
     #[test]
     fn a_failure_preparing_a_later_statement_of_a_unit_belongs_to_that_unit() {
