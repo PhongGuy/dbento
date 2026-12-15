@@ -2922,6 +2922,7 @@ dependencies = [
  "tokio",
  "unicode-width",
  "wiremock",
+ "zip",
 ]
 
 [[package]]

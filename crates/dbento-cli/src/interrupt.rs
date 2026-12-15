@@ -1,6 +1,6 @@
 //! Ctrl-C handling: the first press cancels the running statement, a later one exits.
 //! On Unix, SIGTERM and SIGHUP stop live ProxyCommands and exit at once with 128 plus the
-//! signal number.
+//! signal number. Both exits first remove an `--output` temp file in flight.
 
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -99,6 +99,7 @@ impl Interrupt {
                             }
                             Press::Exit => {
                                 dbento_core::stop_proxies();
+                                crate::output_file::remove_pending();
                                 std::process::exit(1)
                             }
                         }
@@ -156,6 +157,7 @@ pub(crate) fn signalled() -> Option<u8> {
 fn stop_and_exit(code: crate::Exit) -> ! {
     SIGNALLED.store(code as u8, std::sync::atomic::Ordering::SeqCst);
     dbento_core::stop_proxies();
+    crate::output_file::remove_pending();
     std::process::exit(i32::from(code as u8))
 }
 
