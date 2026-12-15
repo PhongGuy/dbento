@@ -7,7 +7,8 @@ use std::rc::Rc;
 use dbento_core::export::ExportFormatKind;
 use gpui_kit::base::Selectable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Disableable as _, WindowExt as _, v_flex};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _, v_flex};
 use gpui_kit::{
     App, FocusHandle, InteractiveElement as _, ParentElement, StatefulInteractiveElement as _,
     Styled, TestSupportExt as _, Window, div, px,
@@ -31,13 +32,21 @@ pub struct ExportAsk {
     pub whole: Option<WholeExport>,
 }
 
-/// What Export answers: the format, and whether the whole result is exported.
+/// What Export answers: the format, whether the whole result is exported, and whether CSV and
+/// TSV cells a spreadsheet would run as formulas are escaped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExportChoice {
     /// The format picked in the list.
     pub kind: ExportFormatKind,
     /// The whole result, run again, rather than the loaded rows.
     pub whole: bool,
+    /// Formula cells get a leading `'`; only ever true with CSV or TSV picked.
+    pub escape_formulas: bool,
+}
+
+/// Whether `kind` offers formula escaping: the delimited formats a spreadsheet opens as text.
+fn escapable(kind: ExportFormatKind) -> bool {
+    matches!(kind, ExportFormatKind::Csv | ExportFormatKind::Tsv)
 }
 
 /// What the Whole result scope warns about once picked: the timeout always, and the parked
@@ -76,7 +85,8 @@ const FORMATS: [(ExportFormatKind, &str, &str); 7] = [
 /// Dialog `export-dialog`: the scope (`export-scope-loaded`, and `export-scope-whole` with its
 /// `export-scope-note` when `whole` is Some), one button per format (`export-format-csv`,
 /// `-tsv`, `-json`, `-jsonl`, `-markdown`, `-insert`, `-xlsx`; INSERT disabled when `!insert`),
-/// `export-dialog-cancel` (Escape) and `export-save` (Enter). The receiver yields the choice
+/// `export-escape-formulas` while CSV or TSV is picked (off at every open), `export-dialog-cancel`
+/// (Escape) and `export-save` (Enter). The receiver yields the choice
 /// once on Export; closing it sends nothing.
 pub fn ask_export(
     spec: ExportAsk,
@@ -86,6 +96,7 @@ pub fn ask_export(
     let (tx, rx) = async_channel::bounded(1);
     let chosen = Rc::new(Cell::new(spec.initial));
     let whole = Rc::new(Cell::new(false));
+    let escape = Rc::new(Cell::new(false));
     let insert = spec.insert;
     let loaded_label = format!("Loaded rows ({})", group_digits(spec.loaded_rows));
     let note = spec.whole.as_ref().map(whole_note);
@@ -157,6 +168,17 @@ pub fn ask_export(
                         window.refresh();
                     })
             });
+            let escape_row = escapable(chosen.get()).then(|| {
+                let escape = Rc::clone(&escape);
+                Checkbox::new("export-escape-formulas")
+                    .small()
+                    .label("Prefix ' to cells a spreadsheet would run as formulas")
+                    .checked(escape.get())
+                    .on_click(move |&on: &bool, window, _| {
+                        escape.set(on);
+                        window.refresh();
+                    })
+            });
             let cancel = with_keys(
                 ui::secondary(Button::new("export-dialog-cancel"))
                     .label("Cancel")
@@ -167,10 +189,12 @@ pub fn ask_export(
             )
             .on_click(|_, window, cx| window.close_dialog(cx));
             let answer = {
-                let (chosen, whole) = (Rc::clone(&chosen), Rc::clone(&whole));
+                let (chosen, whole, escape) =
+                    (Rc::clone(&chosen), Rc::clone(&whole), Rc::clone(&escape));
                 move || ExportChoice {
                     kind: chosen.get(),
                     whole: whole.get(),
+                    escape_formulas: escape.get() && escapable(chosen.get()),
                 }
             };
             let save = {
@@ -210,6 +234,7 @@ pub fn ask_export(
                                 .pt_2()
                                 .pb_4()
                                 .child(v_flex().children(rows))
+                                .children(escape_row)
                                 .child(div().text_sm().text_color(theme::dim(cx)).child(
                                     "A file name ending in a known extension picks its own format.",
                                 ))

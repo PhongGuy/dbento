@@ -40,7 +40,7 @@ fn exporting_huge(
             0,
             ExportFormat::Csv,
             to,
-            file_options(Engine::Sqlite),
+            file_options(Engine::Sqlite, false),
             cx
         )),
         "the export starts"
@@ -125,7 +125,7 @@ fn a_reconnect_leaves_the_old_result_without_a_whole_export(cx: &mut TestAppCont
             0,
             ExportFormat::Csv,
             out.clone(),
-            file_options(Engine::Sqlite),
+            file_options(Engine::Sqlite, false),
             cx
         )),
         "a stale result does not export"
@@ -145,7 +145,7 @@ fn a_whole_export_writes_the_file_and_ends_done(cx: &mut TestAppContext) {
             0,
             ExportFormat::Csv,
             to,
-            file_options(Engine::Sqlite),
+            file_options(Engine::Sqlite, false),
             cx
         )),
         "the export starts"
@@ -247,7 +247,7 @@ fn an_insert_export_refuses_a_result_whose_columns_changed(cx: &mut TestAppConte
             0,
             ExportFormat::Insert(target),
             to,
-            file_options(Engine::Sqlite),
+            file_options(Engine::Sqlite, false),
             cx
         )),
         "the export starts"
@@ -288,7 +288,7 @@ fn a_fenced_tab_offers_no_whole_export(cx: &mut TestAppContext) {
             0,
             ExportFormat::Csv,
             out.clone(),
-            file_options(Engine::Sqlite),
+            file_options(Engine::Sqlite, false),
             cx
         )),
         "a fenced tab does not export"
@@ -414,7 +414,7 @@ fn a_whole_export_binds_the_values_of_the_run_that_produced_it(cx: &mut TestAppC
                 stmt,
                 ExportFormat::Csv,
                 to,
-                file_options(Engine::Sqlite),
+                file_options(Engine::Sqlite, false),
                 cx
             )),
             "export {stmt} starts"
