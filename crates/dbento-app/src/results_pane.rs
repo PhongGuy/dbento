@@ -49,8 +49,8 @@ use crate::grid_menu::{
 use crate::keymap::{
     CancelCellEdit, CommitCellEdit, CommitCellEditRight, DeleteRow, EditCell, ExtendDown,
     ExtendEnd, ExtendHome, ExtendLeft, ExtendPageDown, ExtendPageUp, ExtendRight, ExtendUp,
-    RedoEdit, RunStatement, SaveEdits, SaveQuery, ToggleRowInspector, UndoEdit, chip_keys,
-    keys_for,
+    RedoEdit, RunStatement, SaveEdits, SaveQuery, ToggleRowInspector, ToggleValuePanel, UndoEdit,
+    VALUE_PANEL_LABEL, chip_keys, keys_for,
 };
 use crate::link::ConnectFailure;
 use crate::plan_view::PlanView;
@@ -459,6 +459,8 @@ pub struct ResultsPane {
     plan: Option<(PlanKey, Entity<PlanView>)>,
     // The shell's dock state, mirrored so the footer's inspector toggle can show it.
     inspector_open: bool,
+    // Likewise for the value panel, drawn by the toolbar's toggle.
+    value_panel_open: bool,
     // The run id current when a hop asked for a landed row to be selected, and which row.
     select_single: Option<(u64, Option<usize>)>,
     /// The record view's form; it keeps its row while the grid shows.
@@ -591,6 +593,7 @@ impl ResultsPane {
             view: ResultView::Grid,
             plan: None,
             inspector_open: false,
+            value_panel_open: false,
             select_single: None,
             record,
             attached: Vec::new(),
@@ -630,6 +633,19 @@ impl ResultsPane {
     pub fn set_inspector_open(&mut self, open: bool, cx: &mut Context<Self>) {
         if self.inspector_open != open {
             self.inspector_open = open;
+            cx.notify();
+        }
+    }
+
+    /// Whether the shell's value panel shows, as the toolbar toggle draws it.
+    pub fn value_panel_open(&self) -> bool {
+        self.value_panel_open
+    }
+
+    /// Records the shell's value panel state for the toolbar toggle.
+    pub fn set_value_panel_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.value_panel_open != open {
+            self.value_panel_open = open;
             cx.notify();
         }
     }
@@ -2847,6 +2863,29 @@ impl ResultsPane {
             .into_any_element()
     }
 
+    /// The strip's value panel toggle: it dispatches the shortcut's action, so the two never
+    /// disagree, and its keyed tooltip sits on a wrapper because the kit button takes only text.
+    fn value_panel_button(&self) -> AnyElement {
+        div()
+            .id("result-value-panel-tip")
+            .tooltip(|window, cx| {
+                let keys = keys_for(&ToggleValuePanel, cx);
+                theme::tooltip_keys(VALUE_PANEL_LABEL, keys, window, cx)
+            })
+            .child(
+                Button::new("result-value-panel")
+                    .ghost()
+                    .xsmall()
+                    .icon(ui::Icons::FileCode)
+                    .accessibility_label(VALUE_PANEL_LABEL)
+                    .toggled(self.value_panel_open)
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(ToggleValuePanel), cx)
+                    }),
+            )
+            .into_any_element()
+    }
+
     /// The record view's footer group: its position, then previous and next; None without
     /// a row to show.
     fn record_nav(&self, cx: &Context<Self>) -> Option<AnyElement> {
@@ -3124,6 +3163,7 @@ impl Render for ResultsPane {
         let (edit_strip, banner) = (self.edit_strip(cx), self.edit_banner(cx));
         let kept = self.kept_band(cx);
         let export = self.export_button(cx);
+        let value_panel = self.value_panel_button();
         let progress = self.export_progress(cx);
         let readonly = self.readonly_note(cx);
         let m = self.model.read(cx);
@@ -3613,6 +3653,7 @@ impl Render for ResultsPane {
                         // A plan has no rows to export, so the button goes with the grid.
                         .children(progress)
                         .when(plan_shown.is_none(), |d| d.child(export))
+                        .child(value_panel)
                         .children(edit_strip),
                 )
             })

@@ -299,7 +299,7 @@ impl PaletteCommand {
             Self::TeamSignOut => "Sign out of team server",
             Self::ToggleHistory => "Toggle history",
             Self::ToggleRowInspector => "Toggle row inspector",
-            Self::ToggleValuePanel => "Toggle value panel",
+            Self::ToggleValuePanel => crate::keymap::VALUE_PANEL_LABEL,
             Self::CycleAppearance => "Toggle appearance",
             Self::OpenSettings => "Open settings",
             Self::CheckForUpdates => "Check for updates",
