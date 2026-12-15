@@ -103,6 +103,17 @@ async fn each_host_certificate_variant_is_what_its_name_says() {
         HostCert::Sha1,
     ] {
         let net = ssh_net_with_host_cert(variant).await;
+        if variant == HostCert::UserType {
+            // russh refuses a non-host certificate during the key exchange.
+            let refused =
+                client::connect(config(true), ("127.0.0.1", net.ssh_port()), Seen::default()).await;
+            assert!(
+                matches!(refused, Err(russh::Error::UnknownKey)),
+                "{variant:?}: {:?}",
+                refused.err()
+            );
+            continue;
+        }
         let (_h, seen) = raw_connect(net.ssh_port(), true).await;
         let cert = seen.unwrap_or_else(|| panic!("{variant:?}: a plain key came back"));
         assert_eq!(cert.key_id(), variant.key_id());
@@ -133,7 +144,7 @@ async fn each_host_certificate_variant_is_what_its_name_says() {
             }
             HostCert::Expired => assert_eq!(cert.valid_before(), 946_771_200),
             HostCert::NotYetValid => assert_eq!(cert.valid_after(), 4_102_444_800),
-            HostCert::UserType => assert_eq!(cert.cert_type(), CertType::User),
+            HostCert::UserType => unreachable!("refused in the key exchange above"),
             HostCert::Sha1 => {
                 assert_eq!(cert.signature().algorithm(), Algorithm::Rsa { hash: None });
             }
@@ -350,7 +361,6 @@ async fn each_broken_host_certificate_is_refused_with_its_problem_never_asked() 
             false,
             HostKeyProblem::CertNotYetValid,
         ),
-        (HostCert::UserType, false, HostKeyProblem::CertNotHost),
         (HostCert::Sha1, true, HostKeyProblem::CertSha1Signature),
         (HostCert::Valid, true, HostKeyProblem::CertUntrustedCa),
     ] {
@@ -380,6 +390,25 @@ async fn each_broken_host_certificate_is_refused_with_its_problem_never_asked() 
             other => panic!("{variant:?}: {:?}", other.err()),
         }
     }
+    // russh refuses a host offering a user certificate in the key exchange, before any trust
+    // check, so it fails to connect without asking and leaves known_hosts as it was.
+    let net = ssh_net_with_host_cert(HostCert::UserType).await;
+    let t = tunnel(&net, &password_login(), "tls = \"off\"");
+    let written = format!(
+        "# fleet CA\n@cert-authority [127.0.0.1]:* {}\n",
+        net.host_ca()
+    );
+    known(&t, &written);
+    let result = t.connect(&net, t.env(), password(SSH_PASSWORD)).await;
+    assert!(
+        matches!(result, Err(ConnectError::SshConnect { .. })),
+        "UserType: {:?}",
+        result.err()
+    );
+    assert_eq!(
+        std::fs::read_to_string(t.paths().ssh_known_hosts).unwrap(),
+        written
+    );
 }
 
 #[tokio::test]
@@ -512,6 +541,19 @@ async fn a_certificate_beside_its_key_signs_in() {
     assert_eq!(scalar(&mut s, "SELECT 1").await, "1");
 }
 
+/// An RSA certificate file signs in through OpenSSH 8.8 and later, which refuse plain ssh-rsa.
+#[tokio::test]
+async fn a_file_rsa_certificate_beside_its_key_signs_in() {
+    let net = ssh_net().await;
+    let t = tunnel(&net, &cert_login(&net, "cert_rsa"), "tls = \"off\"");
+    t.trust(&net);
+    let mut s = t
+        .connect(&net, t.env(), SshSecrets::default())
+        .await
+        .unwrap();
+    assert_eq!(scalar(&mut s, "SELECT 1").await, "1");
+}
+
 #[tokio::test]
 async fn unusable_certificate_files_are_skipped_or_rejected_with_their_reason() {
     let net = ssh_net().await;
@@ -525,10 +567,6 @@ async fn unusable_certificate_files_are_skipped_or_rejected_with_their_reason() 
             "not valid until 2100-01-01 00:00:00 UTC (check this computer's clock); not offered",
         ),
         ("cert_host", "is a host certificate; not offered"),
-        (
-            "cert_rsa",
-            "RSA certificates are not offered (this client signs them in a form OpenSSH 8.8 and later refuses)",
-        ),
         ("cert_wrong", "rejected"),
     ] {
         let t = tunnel(&net, &cert_login(&net, name), "tls = \"off\"");
