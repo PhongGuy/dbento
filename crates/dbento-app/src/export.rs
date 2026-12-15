@@ -33,7 +33,7 @@ pub struct Done {
     pub rest: Rest,
     /// Whether the Export dialog offers this result's Whole result scope.
     pub whole: bool,
-    /// Whether the XLSX sheet filled up before the last row.
+    /// Whether the XLSX workbook filled its last sheet before the last row.
     pub sheet_full: bool,
     /// Cells cut to the XLSX cell limit.
     pub cells_cut: u64,
@@ -62,7 +62,7 @@ pub fn export_notice(done: &Done, file: &str) -> String {
     };
     let mut extra = Vec::new();
     if done.sheet_full {
-        extra.push("XLSX holds no more rows; the rest was left out.".to_owned());
+        extra.push("XLSX holds no more sheets; the rest was left out.".to_owned());
     }
     if done.cells_cut > 0 {
         let n = group_digits(done.cells_cut);
@@ -99,7 +99,7 @@ pub enum ExportEnd {
         file: String,
         /// Rows in the file.
         rows: u64,
-        /// The XLSX sheet filled before the last row.
+        /// The XLSX workbook filled its last sheet before the last row.
         full: bool,
         /// Cells cut to the XLSX cell limit.
         cells_cut: u64,
@@ -140,7 +140,7 @@ pub fn whole_export_notice(end: &ExportEnd) -> (String, bool) {
         } => {
             let mut parts = vec![format!("Exported {} to {file}", format_rows(*rows))];
             if *full {
-                parts.push("XLSX holds no more rows".to_owned());
+                parts.push("XLSX holds no more sheets".to_owned());
             }
             if *cells_cut > 0 {
                 let (n, verb) = (
@@ -223,7 +223,7 @@ pub fn export_file_name(table: Option<&str>, kind: ExportFormatKind) -> String {
 pub struct Written {
     /// Rows in the file.
     pub rows: u64,
-    /// Whether the XLSX sheet filled up and the rows after it were left out.
+    /// Whether the XLSX workbook filled its last sheet and the rows after it were left out.
     pub sheet_full: bool,
     /// Cells cut to the XLSX cell limit.
     pub cells_cut: u64,

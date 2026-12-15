@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::{CellRef, ColumnInfo, DocumentRef, ExecuteError, ResultBatch};
 
+mod excel_date;
 mod insert;
 mod text;
 mod whole;
@@ -246,13 +247,16 @@ pub struct ExportSummary {
     pub skipped_rows: u64,
     /// Result sets after the exported one, reported rather than written; 0 from a writer.
     pub extra_results: u32,
+    /// XLSX sheets the rows went across, the first sheet counted even when empty; 0 for a
+    /// text format.
+    pub sheets: u32,
 }
 
 /// Why an export stopped before the result's last row.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportCut {
-    /// The XLSX sheet ran out of rows.
+    /// The XLSX workbook filled its last sheet; rows spill into a new sheet until then.
     XlsxRowLimit,
 }
 
@@ -422,7 +426,7 @@ impl<W: Write + Send> ExportWriter<W> {
                 return Ok(RowWritten::Written);
             }
             Encoder::Xlsx(sheet) => {
-                if !sheet.has_room() {
+                if !sheet.make_room(&self.columns)? {
                     self.truncated = Some(ExportCut::XlsxRowLimit);
                     return Ok(RowWritten::Full);
                 }
@@ -482,7 +486,7 @@ impl<W: Write + Send> ExportWriter<W> {
 
     /// Closes the format, flushes the output and says what was written.
     pub fn finish(mut self) -> Result<ExportSummary, ExportError> {
-        let mut cells_cut = 0;
+        let (mut cells_cut, mut sheets) = (0, 0);
         match self.encoder {
             Encoder::Text(TextFormat::Json) => {
                 self.line(if self.rows == 0 { "[]" } else { "]" })?;
@@ -491,7 +495,7 @@ impl<W: Write + Send> ExportWriter<W> {
                 TextFormat::Csv | TextFormat::Tsv | TextFormat::JsonLines | TextFormat::Markdown,
             )
             | Encoder::Insert(_) => {}
-            Encoder::Xlsx(sheet) => cells_cut = sheet.finish(&mut self.out)?,
+            Encoder::Xlsx(sheet) => (cells_cut, sheets) = sheet.finish(&mut self.out)?,
         }
         if self.wrote && self.options.trailing_newline {
             self.out.write_all(b"\n")?;
@@ -503,6 +507,7 @@ impl<W: Write + Send> ExportWriter<W> {
             truncated: self.truncated,
             skipped_rows: self.skipped_rows,
             extra_results: 0,
+            sheets,
         })
     }
 
@@ -511,6 +516,23 @@ impl<W: Write + Send> ExportWriter<W> {
     pub(crate) fn set_xlsx_sheet_rows(&mut self, rows: u32) {
         if let Encoder::Xlsx(sheet) = &mut self.encoder {
             sheet.sheet_rows = rows;
+        }
+    }
+
+    /// Lowers the workbook's sheet count, so a test can fill it.
+    #[cfg(test)]
+    pub(crate) fn set_xlsx_sheets(&mut self, sheets: u32) {
+        if let Encoder::Xlsx(sheet) = &mut self.encoder {
+            sheet.max_sheets = sheets;
+        }
+    }
+
+    /// The sheets an XLSX workbook holds; None for another format.
+    #[cfg(test)]
+    pub(crate) fn xlsx_sheets(&self) -> Option<u32> {
+        match &self.encoder {
+            Encoder::Xlsx(sheet) => Some(sheet.max_sheets),
+            Encoder::Text(_) | Encoder::Insert(_) => None,
         }
     }
 

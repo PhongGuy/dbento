@@ -135,7 +135,7 @@ fn the_notice_says_what_was_left_out() {
         "Exported the 1 loaded row to orders.tsv; the result has more."
     );
     let full = Done {
-        rows: 1_048_575,
+        rows: 268_435_200,
         rest: Rest::None,
         whole: false,
         sheet_full: true,
@@ -143,7 +143,7 @@ fn the_notice_says_what_was_left_out() {
     };
     assert_eq!(
         export_notice(&full, "big.xlsx"),
-        "Exported 1,048,575 rows to big.xlsx. XLSX holds no more rows; the rest was left out."
+        "Exported 268,435,200 rows to big.xlsx. XLSX holds no more sheets; the rest was left out."
     );
     let cut = Done {
         rows: 2,

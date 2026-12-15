@@ -1,17 +1,23 @@
-//! The XLSX encoder: one constant-memory sheet whose cells keep their kind (number, boolean,
-//! text) and are only ever written as values, so no cell becomes a formula or a link.
+//! The XLSX encoder: constant-memory sheets, a new one opened each time the last fills, whose
+//! cells keep their kind (number, boolean, text) and are only ever written as values, so no
+//! cell becomes a formula or a link.
 
 use std::io::Write;
 use std::path::Path;
 
-use rust_xlsxwriter::{ColNum, RowNum, Workbook, XlsxError};
+use rust_xlsxwriter::{ColNum, Format, RowNum, Workbook, XlsxError};
 
 use super::ExportError;
+use super::excel_date::{DateKind, date_kind, excel_date};
 use super::text::{bare_number, cell_text};
 use crate::{CellRef, ColumnInfo};
 
 /// Rows an Excel sheet holds, the header row included.
 pub(super) const SHEET_ROWS: u32 = 1_048_576;
+
+/// Sheets a workbook takes before the export stops: each holds an open temp file until the
+/// save, so the count stays far below the process's file limit.
+pub(super) const BOOK_SHEETS: u32 = 256;
 
 /// Columns an Excel sheet holds.
 pub(super) const SHEET_COLUMNS: usize = 16_384;
@@ -22,14 +28,55 @@ const CELL_UNITS: usize = 32_767;
 /// Digits a double keeps exactly; a longer number stays text so no digit is lost.
 const DOUBLE_DIGITS: usize = 15;
 
-/// One sheet being written row by row; constant memory flushes a row once the next starts.
+/// The workbook being written row by row into its last sheet; constant memory flushes a row
+/// once the next starts.
 pub(super) struct XlsxSheet {
     book: Workbook,
+    /// The index of the sheet rows go to.
+    sheet: usize,
     /// The sheet row the next data row goes to.
     next_row: RowNum,
-    /// Rows the sheet holds; lowered only by tests.
+    /// Rows a sheet holds; lowered only by tests.
     pub(super) sheet_rows: RowNum,
+    /// Sheets the workbook takes; lowered only by tests.
+    pub(super) max_sheets: u32,
+    /// Whether each sheet starts with the header row.
+    headers: bool,
+    /// Number formats for typed date cells, made once for the whole workbook.
+    formats: DateFormats,
     pub(super) cells_cut: u64,
+}
+
+/// A date cell's number format by kind, with a millisecond variant for times that carry them.
+struct DateFormats {
+    date: Format,
+    time: Format,
+    time_ms: Format,
+    stamp: Format,
+    stamp_ms: Format,
+}
+
+impl DateFormats {
+    fn new() -> Self {
+        let format = |code: &str| Format::new().set_num_format(code);
+        Self {
+            date: format("yyyy-mm-dd"),
+            time: format("hh:mm:ss"),
+            time_ms: format("hh:mm:ss.000"),
+            stamp: format("yyyy-mm-dd hh:mm:ss"),
+            stamp_ms: format("yyyy-mm-dd hh:mm:ss.000"),
+        }
+    }
+
+    fn of(&self, kind: DateKind, millis: bool) -> &Format {
+        match (kind, millis) {
+            (DateKind::Date, _) => &self.date,
+            (DateKind::Time, false) => &self.time,
+            (DateKind::Time, true) => &self.time_ms,
+            (DateKind::Stamp, false) => &self.stamp,
+            (DateKind::Stamp, true) => &self.stamp_ms,
+        }
+    }
 }
 
 impl XlsxSheet {
@@ -55,22 +102,50 @@ impl XlsxSheet {
             .map_err(xlsx_error)?;
         let mut sheet = Self {
             book,
+            sheet: 0,
             next_row: 0,
             sheet_rows: SHEET_ROWS,
+            max_sheets: BOOK_SHEETS,
+            headers,
+            formats: DateFormats::new(),
             cells_cut: 0,
         };
-        if headers {
-            for (c, column) in columns.iter().enumerate() {
-                sheet.text(0, c, column.name())?;
-            }
-            sheet.next_row = 1;
-        }
+        sheet.header(columns)?;
         Ok(sheet)
     }
 
-    /// Whether another row fits.
-    pub(super) fn has_room(&self) -> bool {
-        self.next_row < self.sheet_rows
+    /// Whether another row fits, opening the next sheet (its header first) when the current
+    /// one is full. A sheet opens only for a row, so an exactly full sheet leaves no empty one.
+    pub(super) fn make_room(&mut self, columns: &[ColumnInfo]) -> Result<bool, ExportError> {
+        if self.next_row < self.sheet_rows {
+            return Ok(true);
+        }
+        if self.sheets() >= self.max_sheets {
+            return Ok(false);
+        }
+        self.book
+            .add_worksheet_with_constant_memory()
+            .map_err(xlsx_error)?;
+        self.sheet += 1;
+        self.next_row = 0;
+        self.header(columns)?;
+        Ok(self.next_row < self.sheet_rows)
+    }
+
+    /// Sheets the workbook holds so far.
+    fn sheets(&self) -> u32 {
+        u32::try_from(self.sheet + 1).unwrap_or(u32::MAX)
+    }
+
+    /// Writes the header row on the current sheet when the export asks for one.
+    fn header(&mut self, columns: &[ColumnInfo]) -> Result<(), ExportError> {
+        if self.headers {
+            for (c, column) in columns.iter().enumerate() {
+                self.text(0, c, column.name())?;
+            }
+            self.next_row = 1;
+        }
+        Ok(())
     }
 
     /// Writes one row of exactly one cell per column; NULL leaves its cell empty.
@@ -95,14 +170,17 @@ impl XlsxSheet {
         Ok(())
     }
 
-    /// Writes the workbook to `out`; the sheet's temp files go with the workbook.
-    pub(super) fn finish(mut self, out: impl Write + Send) -> Result<u64, ExportError> {
+    /// Writes the workbook to `out` and returns the cells cut and the sheets written; the
+    /// sheets' temp files go with the workbook.
+    pub(super) fn finish(mut self, out: impl Write + Send) -> Result<(u64, u32), ExportError> {
+        let sheets = self.sheets();
         self.book.save_to_writer(out).map_err(xlsx_error)?;
-        Ok(self.cells_cut)
+        Ok((self.cells_cut, sheets))
     }
 
-    /// A boolean column's t/true/f/false is a boolean, and a number a double holds exactly is
-    /// a number; everything else is text.
+    /// A boolean column's t/true/f/false is a boolean, a date column's value Excel holds
+    /// exactly is a formatted date, and a number a double holds exactly is a number;
+    /// everything else is text.
     fn value(
         &mut self,
         row: RowNum,
@@ -124,6 +202,19 @@ impl XlsxSheet {
                     .map_err(xlsx_error)?;
                 return Ok(());
             }
+        }
+        // A stored number in a date column (SQLite's epoch seconds) stays the number it is.
+        if !stored_number
+            && let Some(kind) = date_kind(type_name, column.pg_type_oid())
+            && let Some(date) = excel_date(text, kind)
+        {
+            let format = self.formats.of(kind, date.millis);
+            self.book
+                .worksheet_from_index(self.sheet)
+                .map_err(xlsx_error)?
+                .write_datetime_with_format(row, col_num(c), &date.cell, format)
+                .map_err(xlsx_error)?;
+            return Ok(());
         }
         if bare_number(text, type_name, column.pg_type_oid(), stored_number)
             && significant_digits(text) <= DOUBLE_DIGITS
@@ -154,7 +245,9 @@ impl XlsxSheet {
     }
 
     fn sheet(&mut self) -> Result<&mut rust_xlsxwriter::Worksheet, ExportError> {
-        self.book.worksheet_from_index(0).map_err(xlsx_error)
+        self.book
+            .worksheet_from_index(self.sheet)
+            .map_err(xlsx_error)
     }
 }
 

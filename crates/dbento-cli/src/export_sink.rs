@@ -136,7 +136,7 @@ impl<E: Write> ExportSink<E> {
         if summary.truncated == Some(ExportCut::XlsxRowLimit) {
             writeln!(
                 self.err,
-                "statement {n}: XLSX holds no more rows; the rest was left out"
+                "statement {n}: XLSX holds no more sheets; the rest was left out"
             )?;
         }
         if summary.cells_cut > 0 {
@@ -186,7 +186,7 @@ impl<E: Write> Sink for ExportSink<E> {
         let Some(writer) = &mut self.writer else {
             return Ok(());
         };
-        // A full sheet takes no more rows, so the rest of the result is drained unwritten.
+        // A full workbook takes no more rows, so the rest of the result is drained unwritten.
         if writer.write_batch(batch).map_err(output_error)? == RowWritten::Full {
             self.close()?;
         }
