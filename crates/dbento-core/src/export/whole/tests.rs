@@ -12,6 +12,8 @@ use crate::{
 
 #[test]
 fn only_a_database_enforced_read_only_statement_is_offered() {
+    // A writable session is offered where core wraps the statement: Postgres, SQLite, MySQL,
+    // MariaDB and DuckDB.
     use Availability::{NotEnforced, Offered};
     let db = Some(ReadOnlyEnforcement::Database);
     let best = Some(ReadOnlyEnforcement::BestEffort);
@@ -19,9 +21,12 @@ fn only_a_database_enforced_read_only_statement_is_offered() {
         (Engine::Postgres, None, Writes::No, Offered),
         (Engine::Sqlite, None, Writes::Unknown, Offered),
         (Engine::Postgres, None, Writes::Yes, Availability::Writes),
-        (Engine::Mysql, None, Writes::No, NotEnforced),
-        (Engine::Duckdb, None, Writes::No, NotEnforced),
-        (Engine::Mysql, None, Writes::Yes, NotEnforced),
+        (Engine::Mysql, None, Writes::No, Offered),
+        (Engine::Duckdb, None, Writes::Unknown, Offered),
+        (Engine::Mysql, None, Writes::Yes, Availability::Writes),
+        (Engine::Duckdb, None, Writes::Yes, Availability::Writes),
+        (Engine::Mysql, best, Writes::No, NotEnforced),
+        (Engine::Duckdb, best, Writes::No, NotEnforced),
         (Engine::Libsql, None, Writes::No, NotEnforced),
         (Engine::Mssql, None, Writes::No, NotEnforced),
         (Engine::Mongodb, None, Writes::No, NotEnforced),

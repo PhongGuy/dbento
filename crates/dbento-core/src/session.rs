@@ -1353,6 +1353,12 @@ pub(crate) enum ReadOnlyMode {
     PgWrapper,
     /// A writable SQLite session has `query_only` on; `saved` is its value before.
     SqliteQueryOnly { saved: bool },
+    /// A writable MySQL or MariaDB session runs the statement in a read-only transaction behind
+    /// its read-only variable; `saved` is that variable's value before.
+    MysqlWrapper { saved: bool },
+    /// A writable DuckDB session runs the statement in its own read-only transaction.
+    #[cfg(feature = "duckdb")]
+    DuckWrapper,
 }
 
 /// An open connection to one database.
@@ -1634,8 +1640,8 @@ impl Session {
         if self.read_only.is_some() {
             return Ok(ReadOnlyMode::Enforced);
         }
-        // A writable session is offered only on Postgres and SQLite. Postgres cannot wrap a
-        // statement inside the user's own open (or aborted) block, so that is refused.
+        // A writable session is offered only where core can wrap the statement. None of them can
+        // wrap it inside the user's own open (or aborted) block, so that is refused.
         if let SessionInner::Postgres(d) = &mut self.inner {
             return match d.open_transaction() {
                 Some(false) => Ok(ReadOnlyMode::PgWrapper),
@@ -1649,12 +1655,38 @@ impl Session {
                 Err(e) => Err(ExportError::Execute(e)),
             };
         }
+        // MySQL's START TRANSACTION would commit an open transaction and release table locks.
+        if let SessionInner::Mysql(d) = &mut self.inner {
+            if d.tables_locked() {
+                return Err(ExportError::Refused(ExportRefusal::TablesLocked));
+            }
+            // Settings a scope-less SET TRANSACTION left for the next transaction would be
+            // spent on the wrapper's.
+            if d.transaction_state() != TxnState::Idle || d.next_transaction_pending() {
+                return Err(ExportError::Refused(ExportRefusal::OpenTransaction));
+            }
+            return match d.session_read_only().await {
+                Ok(saved) => Ok(ReadOnlyMode::MysqlWrapper { saved }),
+                Err(e) if e.closes_session() => Err(ExportError::SessionLost(e)),
+                Err(e) => Err(ExportError::Execute(e)),
+            };
+        }
+        // A failed DuckDB BEGIN rolls back blindly, so only a probed idle session is wrapped.
+        #[cfg(feature = "duckdb")]
+        if let SessionInner::Duckdb(d) = &mut self.inner {
+            return if d.probed_idle() {
+                Ok(ReadOnlyMode::DuckWrapper)
+            } else {
+                Err(ExportError::Refused(ExportRefusal::OpenTransaction))
+            };
+        }
         Err(ExportError::Refused(ExportRefusal::NotEnforced))
     }
 
-    /// A one-statement script in `mode`: Postgres `PgWrapper` forces the read-only wrapper.
-    /// Postgres and SQLite always bind from `values`, so a placeholder without a value fails as
-    /// unbound and a value the statement does not take is ignored; other engines bind nothing.
+    /// A one-statement script in `mode`: Postgres `PgWrapper`, `MysqlWrapper` and `DuckWrapper`
+    /// force the read-only wrapper. Postgres and SQLite always bind from `values`, so a
+    /// placeholder without a value fails as unbound and a value the statement does not take is
+    /// ignored; other engines bind nothing.
     pub(crate) fn read_only_script<'s>(
         &'s mut self,
         sql: &str,
@@ -1678,15 +1710,34 @@ impl Session {
                 _session: PhantomData,
             };
         }
+        if let (SessionInner::Mysql(d), ReadOnlyMode::MysqlWrapper { .. }) = (&mut self.inner, mode)
+        {
+            return Script {
+                inner: ScriptInner::Mysql(d.start_read_only_script(sql)),
+                _session: PhantomData,
+            };
+        }
+        #[cfg(feature = "duckdb")]
+        if let (SessionInner::Duckdb(d), ReadOnlyMode::DuckWrapper) = (&mut self.inner, mode) {
+            return Script {
+                inner: ScriptInner::Duckdb(d.start_read_only_script(sql)),
+                _session: PhantomData,
+            };
+        }
         self.script(sql)
     }
 
-    /// Restores what `begin_read_only` changed (SQLite's saved `query_only`); a no-op otherwise.
+    /// Restores what `begin_read_only` changed (SQLite's saved `query_only`, MySQL's saved
+    /// read-only variable); a no-op otherwise. A failed restore leaves the session read-only.
     pub(crate) async fn end_read_only(&mut self, mode: ReadOnlyMode) -> Result<(), ExecuteError> {
-        if let (SessionInner::Sqlite(d), ReadOnlyMode::SqliteQueryOnly { saved }) =
-            (&mut self.inner, mode)
-        {
-            d.query_only(Some(saved)).await?;
+        match (&mut self.inner, mode) {
+            (SessionInner::Sqlite(d), ReadOnlyMode::SqliteQueryOnly { saved }) => {
+                d.query_only(Some(saved)).await?;
+            }
+            (SessionInner::Mysql(d), ReadOnlyMode::MysqlWrapper { saved }) => {
+                d.set_session_read_only(saved).await?;
+            }
+            _ => {}
         }
         Ok(())
     }
