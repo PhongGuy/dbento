@@ -1,9 +1,11 @@
 //! Wheel scrolling over the results grid, recorded with gpui-pilot's frame recorder in
 //! headless and session mode, and judged against the spec's 144 Hz budget. A recording starts
 //! only once the machine is quiet; a machine that stays loaded fails as too loaded to measure.
+//! The value panel is open on a cell throughout, so its cost while following counts too.
 mod common;
 
-use common::{Pilot, bounds, launch_args, rows_loaded, run_query, sqlite_workspace};
+use common::dialog::{name, until};
+use common::{Pilot, bounds, find_node, launch_args, rows_loaded, run_query, sqlite_workspace};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -135,6 +137,23 @@ fn centre(tree: &Value) -> Value {
     json!({ "x": grid.x + grid.w / 2.0, "y": grid.y + grid.h / 2.0 })
 }
 
+/// Opens the value panel on a label cell, so every scroll frame also runs the panel's
+/// follow path, and waits until the panel shows that value.
+async fn open_value_panel(pilot: &Pilot) {
+    pilot.ok("key", json!({ "keys": "ctrl-shift-j" })).await;
+    until(pilot, "the value panel", |t| {
+        find_node(t, "value-panel-empty").is_some()
+    })
+    .await;
+    let cell = bounds(&pilot.ok("tree", json!({})).await, "cell-0-2");
+    let at = json!({ "x": cell.x + 12.0, "y": cell.y + cell.h / 2.0 });
+    pilot.ok("click", json!({ "target": at })).await;
+    until(pilot, "the panel's value", |t| {
+        name(t, "value-panel-count").is_some()
+    })
+    .await;
+}
+
 /// Records the wheel-scroll script in `mode` and returns the `frames stop` report. Prints
 /// the unedited report, the rows loaded around it and the close reply for the research note.
 async fn record(mode: &str) -> Value {
@@ -147,6 +166,7 @@ async fn record(mode: &str) -> Value {
         "{launched}"
     );
     run_query(&pilot, MILLION, true).await;
+    open_value_panel(&pilot).await;
     let at = centre(&pilot.ok("tree", json!({})).await);
     // Prime to about row 1,660, short of the first fetch boundary (2,048 rows at the first
     // park, pulled within 200 rows of the end), so the recording crosses one early.
