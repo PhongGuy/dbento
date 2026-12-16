@@ -2813,6 +2813,7 @@ dependencies = [
  "hex",
  "hmac 0.13.0",
  "http-body-util",
+ "httpdate",
  "hyper",
  "hyper-rustls",
  "hyper-util",
