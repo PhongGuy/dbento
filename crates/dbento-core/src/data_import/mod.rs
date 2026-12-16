@@ -236,6 +236,14 @@ pub enum ReadError {
     InvalidOptions(&'static str),
 }
 
+impl ReadError {
+    /// Whether the fault is the whole file's rather than one record's: a missing opening
+    /// bracket or too many keys. The preview and the run both place errors by this.
+    pub(crate) fn is_whole_file(&self) -> bool {
+        matches!(self, Self::NotAnArray | Self::TooManyKeys { .. })
+    }
+}
+
 /// Why a file could not be previewed, and where in it.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

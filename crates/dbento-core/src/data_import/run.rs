@@ -145,7 +145,7 @@ pub enum ImportError {
     /// The mapping does not fit the file or the table.
     #[error(transparent)]
     Mapping(#[from] MapError),
-    /// The file could not be opened, or the options cannot read it.
+    /// The file could not be opened, the options cannot read it, or the problem is the whole file's.
     #[error("{0}")]
     File(ReadError),
     /// The file holds no data record.
@@ -475,11 +475,16 @@ fn read_batches(
     tx: &mpsc::Sender<Msg>,
 ) {
     let mut record = 0u64;
+    // A whole-file fault is reported as the preview reports it, without a record or line.
     let failed = |record: u64, line: u64, error: ReadError| {
-        Msg::Failed(ImportError::Read {
-            record,
-            line,
-            error,
+        Msg::Failed(if error.is_whole_file() {
+            ImportError::File(error)
+        } else {
+            ImportError::Read {
+                record,
+                line,
+                error,
+            }
         })
     };
     // The header, or the first data record, gives the width; a header is not a record.
