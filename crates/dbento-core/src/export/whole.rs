@@ -220,22 +220,9 @@ pub async fn export_statement(
     let _disarm = Disarm(cancel);
     let mode = session.begin_read_only().await?;
     let pumped = pump(session, &job, &mode, cancel, &server, progress).await;
-    // Whatever the statement did, the session is made whole before the file can appear: a
-    // wrapper's ROLLBACK is owed until the settle, SQLite's query_only and MySQL's read-only
-    // variable until the restore. A session either step loses is reopened by the caller.
-    let settled = session.settle().await;
-    let restored = session.end_read_only(mode).await;
-    let lost = match (settled, restored) {
-        (Err(e), _) if e.closes_session() => Some(e),
-        (_, Err(e)) => Some(e),
-        (Ok(()) | Err(_), Ok(())) => None,
-    };
-    let Pumped {
-        tx,
-        writer,
-        rows,
-        end,
-    } = match (pumped, lost) {
+    // The session is made whole before the file can appear.
+    let lost = restore(session, mode).await;
+    let Pumped { sink, rows, end } = match (pumped, lost) {
         (Ok(pumped), None) => pumped,
         (Ok(pumped), Some(e)) => {
             pumped.discard().await;
@@ -244,6 +231,7 @@ pub async fn export_statement(
         (Err(_), Some(e)) => return Err(ExportError::SessionLost(e)),
         (Err(e), None) => return Err(e),
     };
+    let Sink::File { tx, writer, .. } = sink;
     let extra_results = match end {
         End::Finished { extra_results } => extra_results,
         End::Full => 0,
@@ -275,7 +263,20 @@ pub async fn export_statement(
     Ok(summary)
 }
 
-/// How the pump stopped feeding the writer.
+/// Settles `session` and undoes its read-only `mode`, returning the error that lost the
+/// session, if either step lost it. A wrapper's ROLLBACK is owed until the settle, SQLite's
+/// query_only and MySQL's read-only variable until the restore; the caller reopens a lost one.
+async fn restore(session: &mut Session, mode: ReadOnlyMode) -> Option<ExecuteError> {
+    let settled = session.settle().await;
+    let restored = session.end_read_only(mode).await;
+    match (settled, restored) {
+        (Err(e), _) if e.closes_session() => Some(e),
+        (_, Err(e)) => Some(e),
+        (Ok(()) | Err(_), Ok(())) => None,
+    }
+}
+
+/// How the pump stopped feeding its sink.
 enum End {
     /// The statement's last row was sent.
     Finished { extra_results: u32 },
@@ -289,17 +290,45 @@ enum End {
     Failed(ExecuteError),
 }
 
-/// A pumped statement: the writer still holds its temp file, awaiting `Commit` or a hang-up.
+/// Where the pump's batches go.
+enum Sink {
+    /// A writer streaming to a temp file, which it holds until `Commit` or a hang-up; `full`
+    /// is raised once its sheet takes no more rows.
+    File {
+        tx: mpsc::Sender<ToWriter>,
+        writer: JoinHandle<Result<ExportSummary, ExportError>>,
+        full: Arc<AtomicBool>,
+    },
+}
+
+impl Sink {
+    /// Whether the sink takes no more rows, so what it has is the answer.
+    fn is_full(&self) -> bool {
+        match self {
+            Sink::File { full, .. } => full.load(Ordering::SeqCst),
+        }
+    }
+
+    /// Hands `batch` on; false when the sink has gone away.
+    async fn feed(&self, batch: ResultBatch) -> bool {
+        match self {
+            Sink::File { tx, .. } => tx.send(ToWriter::Rows(Box::new(batch))).await.is_ok(),
+        }
+    }
+}
+
+/// A pumped statement and the sink that still holds what it was fed.
 struct Pumped {
-    tx: mpsc::Sender<ToWriter>,
-    writer: JoinHandle<Result<ExportSummary, ExportError>>,
+    sink: Sink,
     rows: u64,
     end: End,
 }
 
 impl Pumped {
     async fn discard(self) {
-        discard(self.tx, self.writer).await;
+        match self.sink {
+            Sink::File { tx, writer, .. } => discard(tx, writer).await,
+        }
     }
 }
 
@@ -324,7 +353,7 @@ async fn written(
     }
 }
 
-/// Runs the statement in `mode` and feeds its batches to a new writer. Everything that would
+/// Runs the statement in `mode` and feeds its batches to a new sink. Everything that would
 /// refuse the statement is checked before it runs; the script is dropped before returning.
 async fn pump(
     session: &mut Session,
@@ -410,19 +439,20 @@ async fn pump(
         };
         tokio::task::spawn_blocking(move || file.run(rx))
     };
+    let sink = Sink::File { tx, writer, full };
     let mut rows = 0u64;
     let mut reported: Option<Instant> = None;
     let end = loop {
         if cancel.is_cancelled() {
             break End::Cancelled;
         }
-        if full.load(Ordering::SeqCst) {
+        if sink.is_full() {
             break End::Full;
         }
         match stream.next_batch().await {
             Ok(Some(batch)) => {
                 let n = batch.len() as u64;
-                if tx.send(ToWriter::Rows(Box::new(batch))).await.is_err() {
+                if !sink.feed(batch).await {
                     break End::WriterGone;
                 }
                 rows += n;
@@ -442,12 +472,7 @@ async fn pump(
     if !matches!(end, End::Finished { .. }) {
         server.cancel();
     }
-    Ok(Pumped {
-        tx,
-        writer,
-        rows,
-        end,
-    })
+    Ok(Pumped { sink, rows, end })
 }
 
 /// Whether `sql` holds the word PRAGMA anywhere: any statement of the script is prepared
