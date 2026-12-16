@@ -563,7 +563,7 @@ fn a_match_the_parser_would_misread_still_refuses() {
 
 #[test]
 fn every_option_dbento_reads_survives_any_case_and_the_equals_form() {
-    let config = "host jump\n  hostname=10.0.0.5\n  PORT 2200\n  user = ops\n  identityfile ~/.ssh/k\n  connecttimeout 7\n  identityagent none\n  identitiesonly yes\n  certificatefile /c/x.pub\n  proxyjump bastion\nHOST bastion\n  HOSTNAME 10.0.0.9\n  proxycommand=none\ninclude conf.d/*\n";
+    let config = "host jump\n  hostname=10.0.0.5\n  PORT 2200\n  user = ops\n  identityfile ~/.ssh/k\n  IDENTITYFILE2 ~/.ssh/k2\n  connecttimeout 7\n  identityagent none\n  identitiesonly yes\n  certificatefile /c/x.pub\n  proxyjump bastion\nHOST bastion\n  HOSTNAME 10.0.0.9\n  proxycommand=none\ninclude conf.d/*\n";
     let (d, home) = home(
         config,
         &[("conf.d/late", "Host bastion\n  User hopper\n")],
@@ -571,7 +571,11 @@ fn every_option_dbento_reads_survives_any_case_and_the_equals_form() {
     );
     let r = resolve_ssh(&conn(JUMP), Path::new("/w"), &home).unwrap();
     assert_eq!(r.login(), "ops@10.0.0.5:2200");
-    assert_eq!(r.identity_files, vec![d.path().join(".ssh/k")]);
+    assert_eq!(
+        r.identity_files,
+        vec![d.path().join(".ssh/k"), d.path().join(".ssh/k2")],
+        "IdentityFile2 is an IdentityFile"
+    );
     assert_eq!(r.connect_timeout, Duration::from_secs(7));
     assert_eq!(r.identity_agent, IdentityAgent::Off);
     assert!(r.identities_only);
@@ -581,4 +585,17 @@ fn every_option_dbento_reads_survives_any_case_and_the_equals_form() {
         resolve(JUMP, "host jump\n  proxycommand nc %h %p\n", &[]).1,
         "ProxyCommand",
     );
+}
+
+#[test]
+fn a_match_behind_a_quoted_include_path_with_a_space_refuses() {
+    let (d, home) = home("Include \"dir with space/*\"\n", &[], &[]);
+    let dir = d.path().join(".ssh/dir with space");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("hosts"),
+        "Host jump\n  HostName x\n\x0cMatch host x\n  User y\n",
+    )
+    .unwrap();
+    refused_for(resolve_ssh(&conn(JUMP), Path::new("/w"), &home), "Match");
 }

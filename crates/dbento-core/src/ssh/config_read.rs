@@ -11,14 +11,16 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
 
-/// The options the resolver reads, plus the two that shape blocks; every other line is blanked.
-const KEPT: [&str; 12] = [
+/// The options the resolver reads (with the crate's aliases for them), plus the two that shape
+/// blocks; every other line is blanked.
+const KEPT: [&str; 13] = [
     "host",
     "include",
     "hostname",
     "user",
     "port",
     "identityfile",
+    "identityfile2",
     "identityagent",
     "identitiesonly",
     "certificatefile",
@@ -211,9 +213,9 @@ fn included(line: &str, home: &Path) -> Vec<PathBuf> {
         .trim_start()
         .trim_start_matches('=');
     let escaped = PathBuf::from(glob::Pattern::escape(&home.display().to_string()));
-    rest.split_whitespace()
-        .take_while(|arg| !arg.starts_with('#'))
-        .map(|arg| arg.trim_matches('"'))
+    arguments(rest)
+        .iter()
+        .map(String::as_str)
         .map(|arg| {
             if arg.starts_with(std::path::MAIN_SEPARATOR) {
                 PathBuf::from(arg)
@@ -230,6 +232,59 @@ fn included(line: &str, home: &Path) -> Vec<PathBuf> {
         .filter_map(|pattern| glob::glob(&pattern.to_string_lossy()).ok())
         .flat_map(|paths| paths.filter_map(Result::ok))
         .collect()
+}
+
+/// An option's arguments split as the crate splits them: whitespace inside double quotes stays,
+/// `#` outside them ends the line, and a fully quoted argument loses its quotes and escapes.
+fn arguments(rest: &str) -> Vec<String> {
+    let mut raw: Vec<String> = Vec::new();
+    let mut current: Option<String> = None;
+    let mut quoted = false;
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        if quoted {
+            let token = current.get_or_insert_with(String::new);
+            token.push(c);
+            match c {
+                '\\' => token.extend(chars.next()),
+                '"' => quoted = false,
+                _ => {}
+            }
+        } else if c == '#' {
+            break;
+        } else if c.is_whitespace() {
+            raw.extend(current.take());
+        } else {
+            quoted = c == '"';
+            current.get_or_insert_with(String::new).push(c);
+        }
+    }
+    raw.extend(current);
+    raw.into_iter()
+        .map(|arg| {
+            let unquoted = arg
+                .strip_prefix('"')
+                .and_then(|a| a.strip_suffix('"'))
+                .map(unescape);
+            unquoted.unwrap_or(arg)
+        })
+        .collect()
+}
+
+/// The crate's unescaping inside quotes: `\"`, `\\` and `\'` lose their backslash.
+fn unescape(inner: &str) -> String {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('\\', Some(&next @ ('"' | '\\' | '\''))) => {
+                out.push(next);
+                chars.next();
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn canonical(path: &Path) -> PathBuf {
