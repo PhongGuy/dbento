@@ -2954,6 +2954,7 @@ dependencies = [
  "foldhash 0.2.0",
  "futures-util",
  "getrandom 0.4.4",
+ "glob",
  "half",
  "hex",
  "hickory-proto",
@@ -3383,6 +3384,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab8ecd87370524b461f8557c119c405552c396ed91fc0a8eec68679eab26f94a"
 dependencies = [
  "libloading",
+]
+
+[[package]]
+name = "dns-lookup"
+version = "4.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "263c0ccfc6b3b6a93e959edad4f985779e76c0b36dbb2e13e3d27c690974adf1"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "socket2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -10986,16 +10999,19 @@ dependencies = [
 
 [[package]]
 name = "ssh2-config"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f8aade2961db6d07192035b809806be8fc32ca8875f9395e9e97239eeb2ed10"
+checksum = "8f42a5c44e2272cd56501308c587043b6c74cf35e67f60e1f631f8fd8f501c95"
 dependencies = [
  "bitflags 2.13.2",
  "dirs 7.0.0",
+ "dns-lookup",
  "glob",
+ "libc",
  "log",
  "thiserror 2.0.21",
  "wildmatch",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
