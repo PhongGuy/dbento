@@ -4,7 +4,7 @@
 //! The value panel is open on a cell throughout, so its cost while following counts too.
 mod common;
 
-use common::dialog::{name, until};
+use common::dialog::until;
 use common::{Pilot, bounds, find_node, launch_args, rows_loaded, run_query, sqlite_workspace};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -137,19 +137,18 @@ fn centre(tree: &Value) -> Value {
     json!({ "x": grid.x + grid.w / 2.0, "y": grid.y + grid.h / 2.0 })
 }
 
-/// Opens the value panel on a label cell, so every scroll frame also runs the panel's
-/// follow path, and waits until the panel shows that value.
+/// Opens the value panel on the grid's centre cell, so every scroll frame also runs the
+/// panel's follow path, and waits until it shows that value. Session mode lists only nodes
+/// with an accessibility id, so the waits use the panel's close and Save to file buttons.
 async fn open_value_panel(pilot: &Pilot) {
     pilot.ok("key", json!({ "keys": "ctrl-shift-j" })).await;
-    until(pilot, "the value panel", |t| {
-        find_node(t, "value-panel-empty").is_some()
+    let tree = until(pilot, "the value panel", |t| {
+        find_node(t, "value-panel-close").is_some()
     })
     .await;
-    let cell = bounds(&pilot.ok("tree", json!({})).await, "cell-0-2");
-    let at = json!({ "x": cell.x + 12.0, "y": cell.y + cell.h / 2.0 });
-    pilot.ok("click", json!({ "target": at })).await;
+    pilot.ok("click", json!({ "target": centre(&tree) })).await;
     until(pilot, "the panel's value", |t| {
-        name(t, "value-panel-count").is_some()
+        find_node(t, "value-panel-save-file").is_some()
     })
     .await;
 }
