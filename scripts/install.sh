@@ -35,7 +35,9 @@ if [ -n "${CARGO_INSTALL_ROOT:-}" ]; then
 else
     cargo_bin=${CARGO_HOME:-$HOME/.cargo}/bin
 fi
-cargo_bin_real=$(cd "$cargo_bin" 2> /dev/null && pwd -P) || cargo_bin_real=$cargo_bin
+# A folder with its symlinks resolved, or the path as given while it does not exist.
+real_dir() { (cd "$1" 2> /dev/null && pwd -P) || printf '%s\n' "$1"; }
+cargo_bin_real=$(real_dir "$cargo_bin")
 
 # Exec quoted per the desktop entry spec. The string escape doubles each backslash that
 # quoting adds, so a backslash becomes four and " ` $ get two in front; % is doubled.
@@ -62,7 +64,7 @@ refresh_caches() {
 }
 
 sha256() {
-    if command -v sha256sum > /dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -c1-64
+    if command -v sha256sum > /dev/null; then sha256sum < "$1"; else shasum -a 256 < "$1"; fi | cut -c1-64
 }
 
 # The manifest holds one "<sha256> <path>" line per binary this script placed.
@@ -121,11 +123,8 @@ esac
 
 # shellcheck disable=SC2088
 path_hint() {
-    local entry file
-    local IFS=:
-    for entry in $PATH; do
-        [ "${entry%/}" = "$bin" ] && return 0
-    done
+    local file
+    case ":$PATH:" in *":$bin:"* | *":$bin/:"*) return 0 ;; esac
     case $(basename "${SHELL:-sh}") in
     fish)
         echo "$show_bin is not on your PATH. Add it once by running this in fish:"
@@ -146,45 +145,24 @@ path_hint() {
     echo "Then open a new shell, or run that line and hash -r in this one."
 }
 
-# Builds both packages into a staging folder beside the target, then renames each binary into
-# place, so a failed build changes nothing and a symlink at the target is replaced, not followed.
-install_binaries() {
-    local i n t refused=
-    listing=$("$cargo" install --list 2> /dev/null || true)
-    for i in "${!names[@]}"; do
-        n=${names[$i]}
-        t=$bin/$n
-        if [ -L "$t" ]; then
-            links_to_cargo_copy "$t" "$n" && movable "${packages[$i]}" && continue
-            echo "$t is a symlink to $(readlink "$t"), which make install does not overwrite." >&2
-            echo "Remove it and run make install again: rm \"$t\"" >&2
-            refused=1
-        elif [ -e "$t" ] && [ ! -f "$t" ]; then
-            echo "$t is not a regular file; remove it and run make install again: rm -r \"$t\"" >&2
-            refused=1
-        fi
-    done
-    [ -z "$refused" ] || exit 1
+# Refuses a target that is a symlink, other than one to a cargo copy this install moves, or
+# anything but a regular file, so the rename below never follows a link or lands in a folder.
+check_target() {
+    local t=$bin/${names[$1]}
+    if [ -L "$t" ]; then
+        links_to_cargo_copy "$t" "${names[$1]}" && movable "${packages[$1]}" && return 0
+        echo "$t is a symlink to $(readlink "$t"), which make install does not overwrite." >&2
+        echo "Remove it and run make install again: rm \"$t\"" >&2
+        return 1
+    elif [ -e "$t" ] && [ ! -f "$t" ]; then
+        echo "$t is not a regular file. Move it aside and run make install again: mv \"$t\" \"$t.old\"" >&2
+        return 1
+    fi
+}
 
-    mkdir -p "$bin"
-    stage=$(mktemp -d "$bin/.dbento-install.XXXXXX")
-    trap 'command rm -rf "$stage"' EXIT
-    for p in "${packages[@]}"; do
-        CARGO_BUILD_JOBS=${JOBS:-4} "$cargo" install --locked --root "$stage" --path "$root/crates/$p"
-    done
-    add_lines=
-    for n in "${names[@]}"; do
-        t=$bin/$n
-        if [ -f "$t" ] && [ ! -L "$t" ] && [ "$(recorded_hash "$t")" != "$(sha256 "$t")" ]; then
-            echo "Replacing $t, which make install did not place."
-        fi
-        mv -f "$stage/bin/$n" "$t"
-        add_lines+="$(sha256 "$t") $t"$'\n'
-    done
-    rewrite_manifest "${names[@]/#/$bin/}"
-    command rm -rf "$stage"
-    trap - EXIT
-
+# Removes the local cargo copies that the new binaries replace, or warns about the others.
+retire_cargo_copies() {
+    local i p
     for i in "${!packages[@]}"; do
         p=${packages[$i]}
         is_listed "$p" || continue
@@ -197,11 +175,52 @@ install_binaries() {
     done
 }
 
+# Builds both packages into a staging folder beside the target, then renames each binary into
+# place, so a failed build changes nothing and a symlink at the target is replaced, not followed.
+install_binaries() {
+    local i n t h same_dir='' refused=''
+    listing=$("$cargo" install --list 2> /dev/null || true)
+    for i in "${!names[@]}"; do
+        check_target "$i" || refused=1
+    done
+    [ -z "$refused" ] || exit 1
+
+    mkdir -p "$bin"
+    cargo_bin_real=$(real_dir "$cargo_bin")
+    [ "$(real_dir "$bin")" != "$cargo_bin_real" ] || same_dir=1
+    stage=$(mktemp -d "$bin/.dbento-install.XXXXXX")
+    trap 'command rm -rf "$stage"' EXIT
+    # The staging folder goes on PATH only to quiet cargo's warning that it is missing there.
+    for p in "${packages[@]}"; do
+        PATH="$stage/bin:$PATH" CARGO_BUILD_JOBS=${JOBS:-4} \
+            "$cargo" install --locked --root "$stage" --path "$root/crates/$p"
+    done
+    # When cargo's own folder is the target, its uninstall would delete the new binaries, so the
+    # old copies go before the rename instead of after it.
+    if [ -n "$same_dir" ]; then retire_cargo_copies; fi
+    for i in "${!names[@]}"; do
+        n=${names[$i]}
+        t=$bin/$n
+        check_target "$i" || exit 1
+        if [ -f "$t" ] && [ ! -L "$t" ] && [ "$(recorded_hash "$t")" != "$(sha256 "$t")" ]; then
+            echo "Replacing $t, which make install did not place."
+        fi
+        h=$(sha256 "$stage/bin/$n")
+        mv -f "$stage/bin/$n" "$t"
+        add_lines="$h $t"$'\n'
+        rewrite_manifest "$t"
+    done
+    command rm -rf "$stage"
+    trap - EXIT
+    if [ -z "$same_dir" ]; then retire_cargo_copies; fi
+}
+
 # Removes each binary only while it matches the hash recorded at install, and a link only when
 # it points at the local cargo copy that is removed with it.
 uninstall_binaries() {
-    local i n t want drop=()
+    local i n t want same_dir='' drop=()
     listing=$("$cargo" install --list 2> /dev/null || true)
+    [ "$(real_dir "$bin")" != "$(real_dir "$cargo_bin")" ] || same_dir=1
     for i in "${!names[@]}"; do
         n=${names[$i]}
         t=$bin/$n
@@ -228,9 +247,13 @@ uninstall_binaries() {
     done
     add_lines=
     rewrite_manifest ${drop[@]+"${drop[@]}"}
-    for p in "${packages[@]}"; do
+    for i in "${!packages[@]}"; do
+        p=${packages[$i]}
+        t=$bin/${names[$i]}
         is_listed "$p" || continue
-        if movable "$p"; then
+        if [ -n "$same_dir" ] && { [ -e "$t" ] || [ -L "$t" ]; }; then
+            echo "Skipped cargo uninstall $p: cargo's folder is $bin, so it would delete the kept $t."
+        elif movable "$p"; then
             "$cargo" uninstall "$p"
         else
             echo "Kept the $p copy in $cargo_bin, which cargo installed; remove it with: cargo uninstall $p"

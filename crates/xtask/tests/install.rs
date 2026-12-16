@@ -174,24 +174,28 @@ fn an_exported_prefix_does_not_move_the_install() {
     );
 }
 
-/// A fake `cargo`: `install --path P` writes `<root>/bin/<name>`, the root being `--root`, else
-/// `$CARGO_HOME` as real cargo does; `install --list` prints
-/// `$FAKE_CARGO_LIST`, `uninstall` deletes the copy in `$CARGO_HOME/bin`, and every call is
-/// logged to `$FAKE_CARGO_LOG`. `FAKE_CARGO_FAIL` makes a build fail.
+/// A fake `cargo` whose root is `--root`, else `$CARGO_INSTALL_ROOT`, else `$CARGO_HOME`, as
+/// real cargo does: `install --path P` writes `<root>/bin/<name>`, `install --list` prints
+/// `$FAKE_CARGO_LIST`, `uninstall` deletes `<root>/bin/<name>`, and every call is logged to
+/// `$FAKE_CARGO_LOG`. `FAKE_CARGO_FAIL` fails every build, `FAKE_CARGO_FAIL_PKG` only that
+/// package's, and `FAKE_CARGO_MKDIR` names a folder each build creates.
 const FAKE_CARGO: &str = r#"#!/bin/sh
 echo "$*" >> "$FAKE_CARGO_LOG"
+root=${CARGO_INSTALL_ROOT:-$CARGO_HOME}
 case "$1" in
 install)
     if [ "$2" = --list ]; then
         if [ -f "$FAKE_CARGO_LIST" ]; then cat "$FAKE_CARGO_LIST"; fi
         exit 0
     fi
-    if [ -n "$FAKE_CARGO_FAIL" ]; then exit 1; fi
-    root=${CARGO_INSTALL_ROOT:-$CARGO_HOME}; path=
+    path=
     while [ $# -gt 0 ]; do
         case "$1" in --root) root=$2; shift ;; --path) path=$2; shift ;; esac
         shift
     done
+    if [ -n "$FAKE_CARGO_FAIL" ]; then exit 1; fi
+    if [ "$(basename "$path")" = "$FAKE_CARGO_FAIL_PKG" ]; then exit 1; fi
+    if [ -n "$FAKE_CARGO_MKDIR" ]; then mkdir -p "$FAKE_CARGO_MKDIR"; fi
     case $(basename "$path") in dbento-cli) n=dbento ;; *) n=dbento-app ;; esac
     mkdir -p "$root/bin"
     echo "new $n" > "$root/bin/$n"
@@ -199,8 +203,8 @@ install)
 uninstall)
     for a in "$@"; do
         case "$a" in
-        dbento-cli) rm -f "$CARGO_HOME/bin/dbento" ;;
-        dbento-app) rm -f "$CARGO_HOME/bin/dbento-app" ;;
+        dbento-cli) rm -f "$root/bin/dbento" ;;
+        dbento-app) rm -f "$root/bin/dbento-app" ;;
         esac
     done
     ;;
@@ -285,6 +289,16 @@ impl Sandbox {
         std::fs::read_to_string(self.root.join("cargo.log")).unwrap()
     }
 
+    /// Staging folders the install left in `~/.local/bin`.
+    fn staged(&self) -> Vec<String> {
+        let Ok(dir) = std::fs::read_dir(self.bin()) else {
+            return Vec::new();
+        };
+        dir.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".dbento-install."))
+            .collect()
+    }
+
     fn uninstalls(&self) -> Vec<String> {
         self.log()
             .lines()
@@ -335,6 +349,7 @@ fn install_places_both_binaries_in_local_bin_and_records_them() {
     let entry = entry(&sb.root);
     assert!(entry.lines().any(|l| l == exec), "{exec}:\n{entry}");
     assert!(sb.uninstalls().is_empty(), "{}", sb.log());
+    assert!(sb.staged().is_empty(), "{:?}", sb.staged());
 
     // A reinstall updates the lines for the same paths instead of adding more.
     let out = sb.run("install");
@@ -398,6 +413,7 @@ fn the_zsh_hint_follows_zdotdir() {
         .env("ZDOTDIR", "/cfg/zsh")
         .output()
         .unwrap();
+    assert!(out.status.success(), "{out:?}");
     assert!(text(&out).contains("/cfg/zsh/.zshrc"), "{}", text(&out));
 }
 
@@ -534,6 +550,10 @@ fn install_refuses_a_link_to_a_cargo_copy_it_does_not_move() {
     let out = sb.run("install");
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(!sb.log().contains("--path"), "{}", sb.log());
+    assert_eq!(
+        std::fs::read_link(sb.bin().join("dbento")).unwrap(),
+        sb.cargo_bin().join("dbento")
+    );
 }
 
 #[test]
@@ -572,6 +592,107 @@ fn a_failed_build_leaves_the_cargo_copy() {
     assert!(sb.cargo_bin().join("dbento").exists());
     assert!(!sb.bin().join("dbento").exists());
     assert!(!sb.manifest().exists());
+    assert!(sb.staged().is_empty(), "{:?}", sb.staged());
+}
+
+#[test]
+fn a_failed_app_build_keeps_both_cargo_copies() {
+    let sb = Sandbox::new();
+    sb.list(LOCAL_LIST);
+    sb.seed_cargo_copies();
+    let out = sb
+        .cmd("install")
+        .env("FAKE_CARGO_FAIL_PKG", "dbento-app")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(sb.log().contains("crates/dbento-cli"), "{}", sb.log());
+    assert!(sb.uninstalls().is_empty(), "{}", sb.log());
+    for n in ["dbento", "dbento-app"] {
+        assert!(sb.cargo_bin().join(n).exists(), "{n}");
+        assert!(!sb.bin().join(n).exists(), "{n}");
+    }
+    assert!(!sb.manifest().exists());
+    assert!(sb.staged().is_empty(), "{:?}", sb.staged());
+}
+
+#[test]
+fn a_folder_that_appears_during_the_build_is_not_moved_into() {
+    let sb = Sandbox::new();
+    let target = sb.bin().join("dbento-app");
+    let out = sb
+        .cmd("install")
+        .env("FAKE_CARGO_MKDIR", &target)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(target.is_dir());
+    assert_eq!(
+        std::fs::read_dir(&target).unwrap().count(),
+        0,
+        "binary moved into the folder"
+    );
+    assert!(text(&out).contains("mv "), "{}", text(&out));
+    assert!(sb.staged().is_empty(), "{:?}", sb.staged());
+}
+
+#[test]
+fn install_keeps_the_new_binaries_when_cargo_root_is_the_target() {
+    let sb = Sandbox::new();
+    sb.list(LOCAL_LIST);
+    std::fs::create_dir_all(sb.bin()).unwrap();
+    for n in ["dbento", "dbento-app"] {
+        std::fs::write(sb.bin().join(n), "old").unwrap();
+    }
+    let out = sb
+        .cmd("install")
+        .env("CARGO_INSTALL_ROOT", sb.home().join(".local"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        sb.uninstalls(),
+        ["uninstall dbento-cli", "uninstall dbento-app"],
+        "{}",
+        sb.log()
+    );
+    let manifest = std::fs::read_to_string(sb.manifest()).unwrap();
+    for n in ["dbento", "dbento-app"] {
+        let path = sb.bin().join(n);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("new {n}\n"),
+            "{n}"
+        );
+        let want = format!("{} {}", sha256(&path), path.display());
+        assert!(manifest.lines().any(|l| l == want), "{want}:\n{manifest}");
+    }
+}
+
+#[test]
+fn uninstall_keeps_a_changed_file_when_cargo_root_is_the_target() {
+    let sb = Sandbox::new();
+    let root = sb.home().join(".local");
+    let out = sb
+        .cmd("install")
+        .env("CARGO_INSTALL_ROOT", &root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    std::fs::write(sb.bin().join("dbento-app"), "edited").unwrap();
+    sb.list(LOCAL_LIST);
+    let out = sb
+        .cmd("uninstall")
+        .env("CARGO_INSTALL_ROOT", &root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(!sb.bin().join("dbento").exists());
+    assert_eq!(
+        std::fs::read_to_string(sb.bin().join("dbento-app")).unwrap(),
+        "edited"
+    );
+    assert_eq!(sb.uninstalls(), ["uninstall dbento-cli"], "{}", sb.log());
 }
 
 #[test]
