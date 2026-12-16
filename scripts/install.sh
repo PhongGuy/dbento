@@ -178,16 +178,23 @@ retire_cargo_copies() {
 # Builds both packages into a staging folder beside the target, then renames each binary into
 # place, so a failed build changes nothing and a symlink at the target is replaced, not followed.
 install_binaries() {
-    local i n t h same_dir='' refused=''
+    local i n t h src same_dir='' refused=''
     listing=$("$cargo" install --list 2> /dev/null || true)
+    [ "$(real_dir "$bin")" != "$(real_dir "$cargo_bin")" ] || same_dir=1
     for i in "${!names[@]}"; do
         check_target "$i" || refused=1
+        # In cargo's own folder a copy cargo will not give up would be overwritten in place.
+        if [ -n "$same_dir" ] && is_listed "${packages[$i]}" && ! movable "${packages[$i]}"; then
+            src=$(source_of "${packages[$i]}")
+            echo "$bin/${names[$i]} was installed by cargo from ${src:-crates.io}, and cargo's folder is $bin." >&2
+            echo "Run cargo uninstall ${packages[$i]} first, or install elsewhere with make PREFIX=<dir>." >&2
+            refused=1
+        fi
     done
     [ -z "$refused" ] || exit 1
 
     mkdir -p "$bin"
     cargo_bin_real=$(real_dir "$cargo_bin")
-    [ "$(real_dir "$bin")" != "$cargo_bin_real" ] || same_dir=1
     stage=$(mktemp -d "$bin/.dbento-install.XXXXXX")
     trap 'command rm -rf "$stage"' EXIT
     # The staging folder goes on PATH only to quiet cargo's warning that it is missing there.

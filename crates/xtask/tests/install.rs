@@ -670,6 +670,29 @@ fn install_keeps_the_new_binaries_when_cargo_root_is_the_target() {
 }
 
 #[test]
+fn install_refuses_a_registry_copy_in_cargo_root_when_it_is_the_target() {
+    let sb = Sandbox::new();
+    sb.list("dbento-cli v0.9.0:\n    dbento\n");
+    std::fs::create_dir_all(sb.bin()).unwrap();
+    std::fs::write(sb.bin().join("dbento"), "registry").unwrap();
+    let out = sb
+        .cmd("install")
+        .env("CARGO_INSTALL_ROOT", sb.home().join(".local"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(
+        std::fs::read_to_string(sb.bin().join("dbento")).unwrap(),
+        "registry"
+    );
+    assert!(!sb.log().contains("--path"), "{}", sb.log());
+    let text = text(&out);
+    assert!(text.contains("cargo uninstall dbento-cli"), "{text}");
+    assert!(text.contains("PREFIX"), "{text}");
+    assert!(!text.contains("Kept"), "{text}");
+}
+
+#[test]
 fn uninstall_keeps_a_changed_file_when_cargo_root_is_the_target() {
     let sb = Sandbox::new();
     let root = sb.home().join(".local");
