@@ -85,6 +85,15 @@ const RESULT_CHANGED: &str = "The result changed while choosing the file";
 /// Why a parked draft did not come back.
 const DROPPED: &str = "Unapplied draft dropped: the cell changed";
 
+// What the panel draws from the followed tab beyond its cell key: the why line's block and
+// whether staging and Set NULL are offered. A notify that leaves it unchanged draws nothing new.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Outside {
+    block: Option<&'static str>,
+    stage: bool,
+    null: bool,
+}
+
 // A cell the panel may stage on: its position, the run it belongs to and, on an inserted row,
 // the row's id, so a late file read finds the row again or stages nothing.
 #[derive(Debug, Clone, Copy)]
@@ -164,6 +173,7 @@ pub struct ValuePanel {
     view: Option<ValueTab>,
     generation: u64,
     copies: u64,
+    renders: u64,
     // The Text or JSON view's editor, with the generation and tab it was built for.
     editor: Option<(u64, ValueTab, Entity<EditorState>)>,
     // The Image view's preview, held until the cell changes or the panel closes.
@@ -183,6 +193,8 @@ pub struct ValuePanel {
     format_error: Option<String>,
     // Why the last Save or Replace from file failed; it does not stop Apply either.
     file_error: Option<String>,
+    // The outside state as last rendered.
+    drawn: Outside,
     _prepare: Option<Task<()>>,
     _follows: Vec<Subscription>,
 }
@@ -201,6 +213,7 @@ impl ValuePanel {
             view: None,
             generation: 0,
             copies: 0,
+            renders: 0,
             editor: None,
             image: None,
             declared: None,
@@ -211,6 +224,7 @@ impl ValuePanel {
             action_error: None,
             format_error: None,
             file_error: None,
+            drawn: Outside::default(),
             _prepare: None,
             _follows: Vec::new(),
         }
@@ -346,6 +360,11 @@ impl ValuePanel {
     /// Cells copied out of the store so far.
     pub fn copies(&self) -> u64 {
         self.copies
+    }
+
+    /// Times the panel has rendered so far.
+    pub fn renders(&self) -> u64 {
+        self.renders
     }
 
     /// The prepared views of the shown cell.
@@ -752,7 +771,7 @@ impl ValuePanel {
             && d.dirty
             && self.followed_model(cx).map(|m| m.read(cx).run_id()) == Some(d.run)
         {
-            return cx.notify();
+            return self.notify_if_outside_changed(cx);
         }
         let unparked = self.unpark(cx);
         // A restored draft's cell stands in for the cursor's, so later notifies hold on it.
@@ -774,7 +793,7 @@ impl ValuePanel {
         });
         // The why line follows a save starting or ending even when the cell is the same.
         if key == self.key && matches!(unparked, Unparked::Nothing) {
-            return cx.notify();
+            return self.notify_if_outside_changed(cx);
         }
         self.key = key;
         self.generation += 1;
@@ -1082,6 +1101,30 @@ impl ValuePanel {
             })
     }
 
+    fn outside(&self, cx: &App) -> Outside {
+        let block = match &self.draft {
+            Some(_) => self.draft_block(cx),
+            None => self
+                .showing
+                .zip(self.followed_model(cx))
+                .and_then(|(at, model)| model_block(model.read(cx), &at)),
+        };
+        Outside {
+            block,
+            stage: self.stage_target(cx).is_some(),
+            null: self.null_target(cx).is_some(),
+        }
+    }
+
+    // Scrolling notifies the followed tab every frame; re-render only when what is drawn from
+    // it changed. The shell caches the panel, so a tab read in render never redraws it alone:
+    // everything render draws from the tab belongs in `Outside`.
+    fn notify_if_outside_changed(&mut self, cx: &mut Context<Self>) {
+        if self.outside(cx) != self.drawn {
+            cx.notify();
+        }
+    }
+
     // Why the draft cannot be applied now: its run or row is gone, or the model refuses it.
     fn draft_block(&self, cx: &App) -> Option<&'static str> {
         let d = self.draft.as_ref()?;
@@ -1360,8 +1403,10 @@ impl ValuePanel {
 
 impl Render for ValuePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.renders += 1;
         self.sync_draft(window, cx);
         self.sync_editor(window, cx);
+        self.drawn = self.outside(cx);
         let dirty = self.pinned().map(|_| {
             div()
                 .id("value-panel-dirty")
