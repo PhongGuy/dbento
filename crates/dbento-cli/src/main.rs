@@ -127,7 +127,8 @@ enum Command {
     /// Serve the workspace's databases to an AI client over stdio (MCP); writes need approval in the app.
     Mcp(mcp::McpArgs),
     /// Check for a newer dbento and install it when this copy is a standalone download.
-    SelfUpdate(self_update::SelfUpdateArgs),
+    #[command(alias = "self-update")]
+    Update(self_update::UpdateArgs),
     /// Open a file or folder in the desktop app; `dbento <path>` does the same.
     Open {
         /// The file or folder; put `--` before a path that starts with `-`.
@@ -504,16 +505,26 @@ fn connections(ws: &Workspace, format: ListFormat) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The subcommands shown in help, the only names a mistyped word is matched against;
+/// hidden aliases such as `self-update` are left out.
+fn visible_subcommand_names() -> Vec<String> {
+    Cli::command()
+        .get_subcommands()
+        .filter(|c| !c.is_hide_set())
+        .map(|c| c.get_name().to_owned())
+        .collect()
+}
+
 async fn run(cli: Cli) -> anyhow::Result<Exit> {
     match cli.command {
         Command::Open { path } => open::open_path(path.as_os_str(), cli.workspace.is_some())?,
         Command::External(words) => {
-            let cli_command = Cli::command();
-            let names = cli_command
-                .get_subcommands()
-                .filter(|c| !c.is_hide_set())
-                .map(clap::Command::get_name);
-            open::open_word(&words, cli.workspace.is_some(), names)?;
+            let names = visible_subcommand_names();
+            open::open_word(
+                &words,
+                cli.workspace.is_some(),
+                names.iter().map(String::as_str),
+            )?;
         }
         Command::Init => {
             let dir = match &cli.workspace {
@@ -587,7 +598,7 @@ async fn run(cli: Cli) -> anyhow::Result<Exit> {
             };
         }
         Command::Mcp(args) => return mcp::serve(cli.workspace.as_deref(), &args).await,
-        Command::SelfUpdate(args) => return Ok(self_update::run(&args).await),
+        Command::Update(args) => return Ok(self_update::run(&args).await),
         #[cfg(feature = "team")]
         Command::Team { action } => return Ok(team::run(cli.workspace.as_deref(), action)),
         Command::Secret { action } => {
@@ -989,6 +1000,26 @@ mod tests {
             .expect("an open subcommand");
         assert!(!open.is_hide_set());
         assert!(open.get_about().is_some());
+    }
+
+    #[test]
+    fn update_and_its_old_name_parse_as_update() {
+        // A file of the same name can never change this: parsing never looks at the disk.
+        for name in ["update", "self-update"] {
+            assert!(
+                matches!(parse(&[name]).map(|c| c.command), Ok(Command::Update(_))),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_typo_suggests_update_and_never_the_hidden_alias() {
+        let names = visible_subcommand_names();
+        assert!(names.iter().any(|n| n == "update"));
+        assert!(!names.iter().any(|n| n == "self-update"));
+        let suggested = open::suggest("updte".as_ref(), names.iter().map(String::as_str));
+        assert_eq!(suggested.as_deref(), Some("update"));
     }
 
     #[cfg(unix)]
