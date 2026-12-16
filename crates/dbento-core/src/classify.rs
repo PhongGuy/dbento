@@ -16,10 +16,12 @@ use serde_json::Value;
 use sqlparser::{
     ast::{ContextModifier, Expr, Set, SetExpr, Statement},
     dialect::MySqlDialect,
-    parser::Parser as SqlParser,
 };
 
-use crate::session::{Classification, Unguarded, Writes};
+use crate::{
+    parse_stack::{on_parse_stack, parse_sql},
+    session::{Classification, Unguarded, Writes},
+};
 
 pub(crate) mod mssql;
 
@@ -176,7 +178,16 @@ pub fn leading_keyword(sql: &str) -> &str {
 /// leading keywords still find DROP, TRUNCATE, transaction control and DML without WHERE.
 /// Text with versioned comments counts both with their bodies as code and with them skipped.
 /// Text with a backslash in a string also counts as NO_BACKSLASH_ESCAPES would read it.
+/// When the parse thread cannot run, only the keyword scan of the raw text counts, without
+/// those readings, which stays safe as `Unknown`.
 pub(crate) fn mysql_classification(sql: &str) -> Classification {
+    // Deep nesting needs more stack than the caller may have; the keyword scan needs none.
+    on_parse_stack(|| mysql_parsed_classification(sql))
+        .unwrap_or_else(|| mysql_keyword_classification(sql))
+}
+
+/// `mysql_classification` on whatever stack runs it.
+fn mysql_parsed_classification(sql: &str) -> Classification {
     let lexemes = mysql_lexemes(sql, true);
     // The server runs a `/*!` or `/*M!` body only from the version it names, so either may run.
     let mut class = match mysql_readings(&lexemes, false) {
@@ -227,7 +238,7 @@ fn add_findings(class: &mut Classification, other: Classification) {
 
 /// `mysql_classification` of text without versioned comments.
 fn mysql_text_classification(sql: &str) -> Classification {
-    let Ok(statements) = SqlParser::parse_sql(&MySqlDialect {}, sql) else {
+    let Ok(statements) = parse_sql(&MySqlDialect {}, sql) else {
         return mysql_keyword_classification(sql);
     };
     let mut class = Classification {
@@ -2263,5 +2274,68 @@ mod mysql_tests {
         };
         assert!(!super::mysql_commits_implicitly(&nested("SELECT 1;")));
         assert!(super::mysql_commits_implicitly(&nested("DROP TABLE t;")));
+    }
+}
+
+#[cfg(test)]
+mod mysql_depth_tests {
+    use super::mysql_classification;
+    use crate::{
+        parse_stack::nesting::{PARSES, SHARED, Shape, nest, on_small_stack},
+        session::{Unguarded, Writes},
+    };
+
+    const IF: Shape = ("", "IF 1 THEN ", "SELECT 1; ", "END IF; ");
+
+    #[test]
+    fn deep_nesting_is_unknown_rather_than_a_stack_overflow() {
+        // A parsed IF block counts as a write, so only the plain reads must stay reads.
+        mysql_classification(&nest(IF, 40));
+        for shape in PARSES {
+            let parsed = nest(shape, 15);
+            assert_eq!(mysql_classification(&parsed).writes, Writes::No, "{parsed}");
+        }
+        for shape in SHARED {
+            let within = nest(shape, 40);
+            assert_ne!(
+                mysql_classification(&within).writes,
+                Writes::Yes,
+                "{within}"
+            );
+        }
+        for shape in SHARED.into_iter().chain([IF]) {
+            let past = nest(shape, 2000);
+            assert_eq!(
+                mysql_classification(&past).writes,
+                Writes::Unknown,
+                "{shape:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_callers_stack_size_does_not_matter() {
+        on_small_stack(|| {
+            for shape in [SHARED[2], IF] {
+                assert_eq!(
+                    mysql_classification(&nest(shape, 2000)).writes,
+                    Writes::Unknown
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn deep_nesting_keeps_the_no_where_findings() {
+        let past = format!("DELETE FROM t; {}", nest(SHARED[1], 2000));
+        assert!(
+            mysql_classification(&past)
+                .unguarded
+                .contains(&Unguarded::DeleteWithoutWhere)
+        );
+        let within = nest(("UPDATE t SET a = ", "(SELECT ", "1", ")"), 10);
+        let class = mysql_classification(&within);
+        assert_eq!(class.writes, Writes::Yes);
+        assert_eq!(class.unguarded, [Unguarded::UpdateWithoutWhere]);
     }
 }
