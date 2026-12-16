@@ -29,7 +29,8 @@ else
 fi
 case $bin in /*) ;; *) bin=$PWD/$bin ;; esac
 
-# Where an earlier `cargo install` put its copies, in cargo's own order of precedence.
+# Where an earlier `cargo install` put its copies: CARGO_INSTALL_ROOT, then CARGO_HOME. Cargo's
+# `install.root` config key also sets it, but this script does not read that key yet.
 if [ -n "${CARGO_INSTALL_ROOT:-}" ]; then
     cargo_bin=$CARGO_INSTALL_ROOT/bin
 else
@@ -187,7 +188,11 @@ install_binaries() {
         if [ -n "$same_dir" ] && is_listed "${packages[$i]}" && ! movable "${packages[$i]}"; then
             src=$(source_of "${packages[$i]}")
             echo "$bin/${names[$i]} was installed by cargo from ${src:-crates.io}, and cargo's folder is $bin." >&2
-            echo "Run cargo uninstall ${packages[$i]} first, or install elsewhere with make PREFIX=<dir>." >&2
+            if [ -n "$prefixed" ]; then
+                echo "Run cargo uninstall ${packages[$i]} first, or pick a PREFIX other than cargo's install root." >&2
+            else
+                echo "Run cargo uninstall ${packages[$i]} first, or install elsewhere with make PREFIX=<dir>." >&2
+            fi
             refused=1
         fi
     done
@@ -201,6 +206,10 @@ install_binaries() {
     for p in "${packages[@]}"; do
         PATH="$stage/bin:$PATH" CARGO_BUILD_JOBS=${JOBS:-4} \
             "$cargo" install --locked --root "$stage" --path "$root/crates/$p"
+    done
+    # Every target is checked again after the long build, before anything is removed or renamed.
+    for i in "${!names[@]}"; do
+        check_target "$i" || exit 1
     done
     # When cargo's own folder is the target, its uninstall would delete the new binaries, so the
     # old copies go before the rename instead of after it.
@@ -222,10 +231,17 @@ install_binaries() {
     if [ -z "$same_dir" ]; then retire_cargo_copies; fi
 }
 
+in_list() {
+    local x=$1 y
+    shift
+    for y in "$@"; do [ "$y" = "$x" ] && return 0; done
+    return 1
+}
+
 # Removes each binary only while it matches the hash recorded at install, and a link only when
 # it points at the local cargo copy that is removed with it.
 uninstall_binaries() {
-    local i n t want same_dir='' drop=()
+    local i n t want same_dir='' drop=() to_cargo=()
     listing=$("$cargo" install --list 2> /dev/null || true)
     [ "$(real_dir "$bin")" != "$(real_dir "$cargo_bin")" ] || same_dir=1
     for i in "${!names[@]}"; do
@@ -241,7 +257,13 @@ uninstall_binaries() {
         elif [ -f "$t" ]; then
             want=$(recorded_hash "$t")
             if [ -n "$want" ] && [ "$want" = "$(sha256 "$t")" ]; then
-                command rm -f "$t"
+                # In cargo's own folder a tracked binary is left for cargo uninstall, which fails
+                # on a tracked file that is already gone.
+                if [ -n "$same_dir" ] && is_listed "${packages[$i]}" && movable "${packages[$i]}"; then
+                    to_cargo+=("$t")
+                else
+                    command rm -f "$t"
+                fi
                 drop+=("$t")
             elif [ -n "$want" ]; then
                 echo "Kept $t, which changed after make install placed it."
@@ -258,7 +280,7 @@ uninstall_binaries() {
         p=${packages[$i]}
         t=$bin/${names[$i]}
         is_listed "$p" || continue
-        if [ -n "$same_dir" ] && { [ -e "$t" ] || [ -L "$t" ]; }; then
+        if [ -n "$same_dir" ] && { [ -e "$t" ] || [ -L "$t" ]; } && ! in_list "$t" ${to_cargo[@]+"${to_cargo[@]}"}; then
             echo "Skipped cargo uninstall $p: cargo's folder is $bin, so it would delete the kept $t."
         elif movable "$p"; then
             "$cargo" uninstall "$p"

@@ -176,8 +176,8 @@ fn an_exported_prefix_does_not_move_the_install() {
 
 /// A fake `cargo` whose root is `--root`, else `$CARGO_INSTALL_ROOT`, else `$CARGO_HOME`, as
 /// real cargo does: `install --path P` writes `<root>/bin/<name>`, `install --list` prints
-/// `$FAKE_CARGO_LIST`, `uninstall` deletes `<root>/bin/<name>`, and every call is logged to
-/// `$FAKE_CARGO_LOG`. `FAKE_CARGO_FAIL` fails every build, `FAKE_CARGO_FAIL_PKG` only that
+/// `$FAKE_CARGO_LIST`, `uninstall` deletes `<root>/bin/<name>` and fails when it is missing,
+/// and every call is logged to `$FAKE_CARGO_LOG`. `FAKE_CARGO_FAIL` fails every build, `FAKE_CARGO_FAIL_PKG` only that
 /// package's, and `FAKE_CARGO_MKDIR` names a folder each build creates.
 const FAKE_CARGO: &str = r#"#!/bin/sh
 echo "$*" >> "$FAKE_CARGO_LOG"
@@ -202,10 +202,12 @@ install)
     ;;
 uninstall)
     for a in "$@"; do
-        case "$a" in
-        dbento-cli) rm -f "$root/bin/dbento" ;;
-        dbento-app) rm -f "$root/bin/dbento-app" ;;
-        esac
+        case "$a" in dbento-cli) n=dbento ;; dbento-app) n=dbento-app ;; *) continue ;; esac
+        if [ ! -e "$root/bin/$n" ]; then
+            echo "error: corrupt metadata, $root/bin/$n does not exist when it should" >&2
+            exit 101
+        fi
+        rm -f "$root/bin/$n"
     done
     ;;
 esac
@@ -690,6 +692,54 @@ fn install_refuses_a_registry_copy_in_cargo_root_when_it_is_the_target() {
     assert!(text.contains("cargo uninstall dbento-cli"), "{text}");
     assert!(text.contains("PREFIX"), "{text}");
     assert!(!text.contains("Kept"), "{text}");
+}
+
+#[test]
+fn a_folder_from_the_build_in_cargo_root_keeps_the_old_cargo_copy() {
+    let sb = Sandbox::new();
+    sb.list(LOCAL_LIST);
+    std::fs::create_dir_all(sb.bin()).unwrap();
+    std::fs::write(sb.bin().join("dbento"), "old").unwrap();
+    let target = sb.bin().join("dbento-app");
+    let out = sb
+        .cmd("install")
+        .env("CARGO_INSTALL_ROOT", sb.home().join(".local"))
+        .env("FAKE_CARGO_MKDIR", &target)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(sb.uninstalls().is_empty(), "{}", sb.log());
+    assert_eq!(
+        std::fs::read_to_string(sb.bin().join("dbento")).unwrap(),
+        "old"
+    );
+    assert!(target.is_dir());
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+    let text = text(&out);
+    assert!(text.contains("mv "), "{text}");
+    assert!(!text.contains("rm:"), "{text}");
+    assert!(sb.staged().is_empty(), "{:?}", sb.staged());
+}
+
+#[test]
+fn a_prefix_that_is_cargo_root_gets_its_own_refusal() {
+    let sb = Sandbox::new();
+    sb.list("dbento-cli v0.9.0:\n    dbento\n");
+    std::fs::create_dir_all(sb.bin()).unwrap();
+    std::fs::write(sb.bin().join("dbento"), "registry").unwrap();
+    let root = sb.home().join(".local");
+    let out = sb
+        .cmd("install")
+        .env("CARGO_INSTALL_ROOT", &root)
+        .env("DBENTO_PREFIX", &root)
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(!sb.log().contains("--path"), "{}", sb.log());
+    let text = text(&out);
+    assert!(text.contains("cargo uninstall dbento-cli"), "{text}");
+    assert!(!text.contains("PREFIX=<dir>"), "{text}");
+    assert!(text.contains("PREFIX"), "{text}");
 }
 
 #[test]
