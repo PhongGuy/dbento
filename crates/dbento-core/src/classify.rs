@@ -469,15 +469,74 @@ fn mysql_keyword_classification(sql: &str) -> Classification {
     }
 }
 
-/// Whether MySQL commits an open transaction before running `sql`, read from its leading
-/// words: DDL except on temporary tables, BEGIN, START TRANSACTION, LOCK TABLES, and SET
-/// turning autocommit on.
+/// Whether MySQL commits an open transaction before running `sql`: a statement that does so
+/// itself, or a MariaDB compound statement (`BEGIN NOT ATOMIC`, IF, CASE, LOOP, WHILE, REPEAT,
+/// FOR, the loops and BEGIN optionally labelled) whose body holds one.
 fn mysql_commits_implicitly(sql: &str) -> bool {
-    let first = mysql_leading_keyword(sql);
+    let first = mysql_whole_keyword(sql);
+    let is = |word: &str, wanted: &str| word.eq_ignore_ascii_case(wanted);
+    let compound = ["IF", "CASE", "LOOP", "WHILE", "REPEAT", "FOR"];
+    if compound.iter().any(|w| is(first, w)) {
+        return compound_body_commits(after_word(sql, first));
+    }
+    // A labelled BEGIN can only open a block, so its body is scanned with or without NOT ATOMIC.
+    if let Some(word) = mysql_labelled_keyword(sql, first) {
+        let block = ["LOOP", "WHILE", "REPEAT", "FOR", "BEGIN"];
+        return block.iter().any(|w| is(word, w)) && compound_body_commits(after_word(sql, word));
+    }
+    let not = mysql_leading_keyword(after_word(sql, first));
+    let atomic = mysql_leading_keyword(after_word(sql, not));
+    if is(first, "BEGIN") && is(not, "NOT") && is(atomic, "ATOMIC") {
+        return compound_body_commits(after_word(sql, atomic));
+    }
+    mysql_statement_commits(sql)
+}
+
+/// The keyword after a leading statement label, a plain or backquoted name and a `:`, given
+/// `first`, the leading keyword of `sql`. None when `sql` has no label.
+fn mysql_labelled_keyword<'a>(sql: &'a str, first: &'a str) -> Option<&'a str> {
+    let start = &sql[first.as_ptr() as usize - sql.as_ptr() as usize..];
+    let name_len = if let Some(quoted) = start.strip_prefix('`') {
+        // A doubled backquote is one inside the name, so the name ends at a lone one.
+        let mut chars = quoted.char_indices().peekable();
+        loop {
+            let (k, c) = chars.next()?;
+            if c == '`' && chars.next_if(|&(_, c)| c == '`').is_none() {
+                break k + 2;
+            }
+        }
+    } else {
+        start
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '$')))
+            .unwrap_or(start.len())
+    };
+    let rest = start[name_len..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let after = rest.strip_prefix(':')?;
+    (name_len > 0).then(|| mysql_whole_keyword(after))
+}
+
+/// `mysql_leading_keyword`, but empty at the same place when the letters are only the front of
+/// a longer identifier such as `create_time`. `@` and `.` may follow, as in `SET@@autocommit`.
+fn mysql_whole_keyword(sql: &str) -> &str {
+    let word = mysql_leading_keyword(sql);
+    let identifier = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '$');
+    if after_word(sql, word).starts_with(identifier) {
+        &word[..0]
+    } else {
+        word
+    }
+}
+
+/// Whether a single statement commits an open transaction, read from its leading words: DDL
+/// except on temporary tables, BEGIN, START TRANSACTION, LOCK TABLES and SET turning autocommit
+/// on. A compound keyword is not one of these, which keeps the body scan from recursing.
+fn mysql_statement_commits(sql: &str) -> bool {
+    let first = mysql_whole_keyword(sql);
     let next = |word: &str| mysql_leading_keyword(after_word(sql, word));
     let is = |word: &str, wanted: &str| word.eq_ignore_ascii_case(wanted);
     match first.to_ascii_uppercase().as_str() {
-        "ALTER" | "RENAME" | "TRUNCATE" | "GRANT" | "REVOKE" | "BEGIN" => true,
+        "BEGIN" => true,
+        "ALTER" | "RENAME" | "TRUNCATE" | "GRANT" | "REVOKE" => true,
         "CREATE" => {
             let word = next(first);
             let word = if is(word, "OR") {
@@ -500,44 +559,153 @@ fn after_word<'a>(sql: &'a str, word: &str) -> &'a str {
     &sql[word.as_ptr() as usize - sql.as_ptr() as usize + word.len()..]
 }
 
-/// Whether the text after SET assigns 1, ON or TRUE to `autocommit`, written bare, with SESSION
-/// or LOCAL before it, or as `@@autocommit`, `@@session.autocommit` or `@@local.autocommit`.
-fn sets_autocommit_on(rest: &str) -> bool {
-    let scope = mysql_leading_keyword(rest);
-    let rest = if is_any(scope, &["SESSION", "LOCAL"]) {
-        after_word(rest, scope)
-    } else {
-        rest
-    };
-    // The leading keyword, even an empty one, starts where comments and whitespace end.
-    let start = mysql_leading_keyword(rest);
-    let mut name = &rest[start.as_ptr() as usize - rest.as_ptr() as usize..];
-    if let Some(system) = name.strip_prefix("@@") {
-        name = system;
-        for prefix in ["session.", "local."] {
-            if name
-                .get(..prefix.len())
-                .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
-            {
-                name = &name[prefix.len()..];
+/// Whether a word character of MySQL text, `@` and `.` included so `@v` and `t.drop` stay
+/// one word.
+fn mysql_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '@' | '.')
+}
+
+/// Whether the body of a MariaDB compound statement holds a committing statement. Every code
+/// word outside parentheses is read as a statement start up to the next `;`, so it errs toward
+/// flagging and nested compounds need no recursion; a nested BEGIN only opens a block and
+/// `TRUNCATE(` is the function.
+fn compound_body_commits(body: &str) -> bool {
+    let (mut starts, mut ends, mut depth) = (Vec::new(), Vec::new(), 0usize);
+    let base = body.as_ptr() as usize;
+    for lexeme in mysql_lexemes(body, true) {
+        let Lexeme::Code(code) = lexeme else {
+            continue;
+        };
+        let offset = code.as_ptr() as usize - base;
+        let mut previous = None;
+        for (k, c) in code.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                ';' if depth == 0 => ends.push(offset + k),
+                _ if depth == 0 && mysql_word_char(c) && !previous.is_some_and(mysql_word_char) => {
+                    starts.push(offset + k);
+                }
+                _ => {}
             }
+            previous = Some(c);
         }
     }
-    let Some(value) = name
-        .get(..10)
-        .filter(|n| n.eq_ignore_ascii_case("autocommit"))
-        .map(|_| name[10..].trim_start())
-    else {
+    // Each statement end is passed once, so the scan stays linear in the number of words apart
+    // from the SET reading, which lexes up to its statement's end.
+    let mut end = ends.iter().copied().peekable();
+    starts.into_iter().any(|start| {
+        while end.next_if(|&e| e < start).is_some() {}
+        let text = &body[start..end.peek().copied().unwrap_or(body.len())];
+        let word = mysql_leading_keyword(text);
+        let function = || after_word(text, word).trim_start().starts_with('(');
+        !(word.eq_ignore_ascii_case("BEGIN")
+            || (word.eq_ignore_ascii_case("TRUNCATE") && function()))
+            && mysql_statement_commits(text)
+    })
+}
+
+/// Whether the text after SET has a session-scope assignment to `autocommit` whose value is not
+/// provably off. A scope keyword carries over to later assignments without one, a `@@scope.`
+/// prefix sets only its own, and a user variable `@autocommit` never counts.
+fn sets_autocommit_on(rest: &str) -> bool {
+    // Atoms are code words, single punctuation characters and whole quoted lexemes, cut into
+    // assignments at top-level commas and ending at a top-level `;`.
+    let (mut assignments, mut current, mut depth) = (Vec::new(), Vec::new(), 0usize);
+    'lexing: for lexeme in mysql_lexemes(rest, true) {
+        let code = match lexeme {
+            Lexeme::Code(code) => code,
+            Lexeme::Quoted(quoted) => {
+                current.push(quoted);
+                continue;
+            }
+            Lexeme::Comment(_) | Lexeme::Versioned(_) => continue,
+        };
+        let mut word = None;
+        for (k, c) in code.char_indices() {
+            if mysql_word_char(c) {
+                word.get_or_insert(k);
+                continue;
+            }
+            if let Some(start) = word.take() {
+                current.push(&code[start..k]);
+            }
+            match c {
+                ',' | ';' if depth == 0 => {
+                    assignments.push(std::mem::take(&mut current));
+                    if c == ';' {
+                        break 'lexing;
+                    }
+                }
+                _ if c.is_whitespace() => {}
+                _ => {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
+                    current.push(&code[k..k + c.len_utf8()]);
+                }
+            }
+        }
+        if let Some(start) = word {
+            current.push(&code[start..]);
+        }
+    }
+    assignments.push(current);
+    if assignments
+        .first()
+        .and_then(|a| a.first())
+        .is_some_and(|w| w.eq_ignore_ascii_case("STATEMENT"))
+    {
         return false;
-    };
-    let Some(value) = value.strip_prefix(":=").or_else(|| value.strip_prefix('=')) else {
-        return false;
-    };
-    let value = value.trim_start();
-    let end = value
-        .find(|c: char| !c.is_ascii_alphanumeric())
-        .unwrap_or(value.len());
-    is_any(&value[..end], &["1", "ON", "TRUE"])
+    }
+    let mut session = true;
+    assignments.iter().any(|atoms| {
+        let mut atoms = atoms.as_slice();
+        if let Some((&keyword, tail)) = atoms.split_first() {
+            if is_any(keyword, &["GLOBAL", "PERSIST", "PERSIST_ONLY"]) {
+                (session, atoms) = (false, tail);
+            } else if is_any(keyword, &["SESSION", "LOCAL"]) {
+                (session, atoms) = (true, tail);
+            }
+        }
+        let Some((&name, mut tail)) = atoms.split_first() else {
+            return false;
+        };
+        // A backquoted name after `@@` or `@@scope.` is its own quoted atom, so join it on.
+        let mut quoted_name = || match tail.split_first() {
+            Some((&quoted, rest)) if quoted.starts_with('`') => {
+                tail = rest;
+                quoted.trim_matches('`')
+            }
+            _ => "",
+        };
+        let (name, this_session) = match name.strip_prefix("@@") {
+            Some(system) => match system.split_once('.') {
+                Some((scope, "")) => (quoted_name(), is_any(scope, &["SESSION", "LOCAL"])),
+                Some((scope, name)) => (name, is_any(scope, &["SESSION", "LOCAL"])),
+                None if system.is_empty() => (quoted_name(), true),
+                None => (system, true),
+            },
+            None if name.starts_with('@') => return false,
+            None => (name.trim_matches('`'), session),
+        };
+        let value = match tail {
+            [":", "=", value @ ..] | ["=", value @ ..] => value,
+            _ => return false,
+        };
+        let off = |atom: &str| {
+            let bare = atom
+                .strip_prefix(['\'', '"'])
+                .map_or(atom, |q| q.strip_suffix(['\'', '"']).unwrap_or(q));
+            is_any(bare, &["0", "OFF", "FALSE"])
+        };
+        this_session
+            && name.eq_ignore_ascii_case("autocommit")
+            && !value.is_empty()
+            && !matches!(value, [only] if off(only))
+    })
 }
 
 /// Whether `word` is one of `words`, ignoring ASCII case.
@@ -1908,5 +2076,192 @@ mod mysql_tests {
             let ddl = ["CREATE", "DROP"].iter().any(|w| sql.starts_with(w));
             assert_eq!(commits(sql), ddl, "{sql}");
         }
+    }
+
+    // Any session-scope autocommit assignment whose value is not provably off commits, in
+    // whichever position of the SET list it sits; compound bodies commit only through a body
+    // statement that does.
+    #[test]
+    fn every_session_autocommit_on_form_and_committing_compound_bodies_commit() {
+        for sql in [
+            "SET @x=1, autocommit=1",
+            "SET SESSION a=1, autocommit=1",
+            "SET @x = 1, SESSION autocommit = ON",
+            "SET autocommit='ON'",
+            "SET autocommit=\"1\"",
+            "SET autocommit = 'on'",
+            "SET @@autocommit=1",
+            "SET @@session.autocommit=true",
+            "SET autocommit=DEFAULT",
+            "SET autocommit=@v",
+            "SET autocommit=0+1",
+            "SET @x=IF(a,1,2), autocommit=1",
+            "SET GLOBAL a=1, SESSION autocommit=1",
+            "SET @@global.a=1, autocommit=1",
+            "SET @@session.`autocommit`=1",
+            "SET @@`autocommit`=1",
+            "SET @@local.`autocommit`=1",
+            "BEGIN NOT ATOMIC CREATE TABLE t(a INT); END",
+            "BEGIN NOT ATOMIC IF 1 THEN DROP TABLE t; END IF; END",
+            "BEGIN NOT ATOMIC SET autocommit=1; END",
+            "BEGIN;",
+        ] {
+            assert!(commits(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn autocommit_off_other_scopes_quoted_text_and_harmless_compound_bodies_do_not_commit() {
+        for sql in [
+            "SET autocommit=0",
+            "SET autocommit='off'",
+            "SET autocommit=\"0\"",
+            "SET autocommit=FALSE",
+            "SET @autocommit=1",
+            "SET @x=1, @autocommit=1",
+            "SET GLOBAL autocommit=1",
+            "SET GLOBAL a=1, autocommit=1",
+            "SET @@global.autocommit=1",
+            "SET @@global.`autocommit`=1",
+            "SET PERSIST autocommit=1",
+            "SET @x='autocommit=1'",
+            "SET @x=1, # autocommit=1",
+            "SET @x=1 /* , autocommit=1 */",
+            "SET a=1,",
+            "SET NAMES utf8mb4",
+            "BEGIN NOT ATOMIC SELECT 1; END",
+            "begin not atomic select 'drop table t'; end",
+            "BEGIN NOT ATOMIC BEGIN SELECT 1; END; END",
+            "BEGIN NOT ATOMIC CREATE TEMPORARY TABLE t(a INT); END",
+            "BEGIN NOT ATOMIC DROP TEMPORARY TABLE t; END",
+            "BEGIN NOT ATOMIC SELECT TRUNCATE(1.5,0); END",
+        ] {
+            assert!(!commits(sql), "{sql}");
+        }
+    }
+
+    // A MariaDB compound statement outside BEGIN NOT ATOMIC, labelled or not, commits through
+    // any body statement that does, at whatever depth it is nested.
+    #[test]
+    fn compound_statements_with_a_committing_body_commit() {
+        for sql in [
+            "IF 1 THEN CREATE TABLE t (a int); END IF",
+            "IF (1) THEN DROP TABLE t; END IF",
+            "IF 0 THEN SELECT 1; ELSEIF 1 THEN DROP TABLE t; END IF",
+            "IF 0 THEN SELECT 1; ELSE DROP TABLE t; END IF",
+            "IF 1 THEN DROP TABLE IF EXISTS t; END IF",
+            "CASE x WHEN 1 THEN ALTER TABLE t ADD b INT; END CASE",
+            "CASE WHEN @a = 1 THEN TRUNCATE TABLE t; END CASE",
+            "LOOP SET autocommit=1; LEAVE; END LOOP",
+            "WHILE 1 DO LOCK TABLES t WRITE; END WHILE",
+            "REPEAT START TRANSACTION; UNTIL 1 END REPEAT",
+            "lbl: LOOP CREATE TABLE t(a INT); LEAVE lbl; END LOOP lbl",
+            "`a b`: WHILE 1 DO DROP TABLE t; END WHILE",
+            "l1 : REPEAT DROP TABLE t; UNTIL 1 END REPEAT l1",
+            "lbl: BEGIN NOT ATOMIC CREATE TABLE t(a INT); END lbl",
+            "lbl: BEGIN CREATE TABLE t(a INT); END lbl",
+            "/* c */ lbl: LOOP DROP TABLE t; END LOOP",
+            "IF 1 THEN WHILE 1 DO CREATE TABLE t(a int); END WHILE; END IF",
+            "BEGIN NOT ATOMIC lbl: LOOP DROP TABLE t; END LOOP; END",
+            "if 1 then repeat create table t(a int); until 1 end repeat; end if",
+            "SET@@autocommit=1",
+            "SET@@session.autocommit=1",
+            "IF 1 THEN SET@@autocommit=1; END IF",
+        ] {
+            assert!(commits(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn compound_statements_with_a_harmless_body_and_non_compounds_do_not_commit() {
+        for sql in [
+            "IF 1 THEN SELECT 1; END IF",
+            "IF 1 THEN INSERT INTO t VALUES (1); ELSE UPDATE t SET a=1 WHERE b=2; END IF",
+            "CASE x WHEN 1 THEN DELETE FROM t WHERE a=1; END CASE",
+            "CASE WHEN 1 THEN CREATE TEMPORARY TABLE t(a INT); END CASE",
+            "LOOP SELECT 'drop table t'; LEAVE; END LOOP",
+            "WHILE 1 DO SELECT TRUNCATE(1.5,0); END WHILE",
+            "REPEAT DROP TEMPORARY TABLE t; UNTIL 1 END REPEAT",
+            "lbl: LOOP SELECT 1; LEAVE lbl; END LOOP lbl",
+            "`a b`: WHILE 1 DO SELECT 1; END WHILE",
+            "lbl: BEGIN SELECT 1; END lbl",
+            "IF 1 THEN WHILE 1 DO lbl: LOOP SELECT 1; END LOOP; END WHILE; END IF",
+            "INSERT INTO t VALUES (1)",
+            "UPDATE t SET a=1 WHERE b=2",
+            "SELECT IF(1,2,3)",
+            "IF(1,2,3)",
+            "SET @x := 1",
+            "lbl: SELECT 1",
+            "lbl: DROP TABLE t",
+        ] {
+            assert!(!commits(sql), "{sql}");
+        }
+    }
+
+    // MariaDB runs a FOR loop outside stored programs too, labelled or not.
+    #[test]
+    fn for_loops_with_a_committing_body_commit() {
+        for sql in [
+            "FOR i IN 1..3 DO CREATE TABLE t(a INT); END FOR",
+            "for rec IN (SELECT a FROM t) DO drop table t; END FOR",
+            "lbl: FOR i IN 1..3 DO LOCK TABLES t WRITE; END FOR lbl",
+            "IF 1 THEN FOR i IN 1..3 DO TRUNCATE TABLE t; END FOR; END IF",
+        ] {
+            assert!(commits(sql), "{sql}");
+        }
+        for sql in [
+            "FOR i IN 1..3 DO INSERT INTO t VALUES (i); END FOR",
+            "lbl: FOR i IN 1..3 DO SELECT a FROM t FOR UPDATE; END FOR lbl",
+        ] {
+            assert!(!commits(sql), "{sql}");
+        }
+    }
+
+    // A keyword read off the front of a longer identifier is not that keyword, as a statement,
+    // a compound opener or the word after a label.
+    #[test]
+    fn identifiers_that_start_with_a_keyword_do_not_commit() {
+        for sql in [
+            "IF 1 THEN SELECT create_time FROM t; END IF",
+            "IF 1 THEN SELECT a, drop_count FROM t; END IF",
+            "WHILE 1 DO SELECT alter_x, rename_at, truncate_flag FROM t; END WHILE",
+            "LOOP SELECT lock_x, start_y, begin_z, set_w FROM t; LEAVE; END LOOP",
+            "create_time",
+            "drop_x TABLE t",
+            "if_x THEN DROP TABLE t; END IF",
+            "loop_count DROP TABLE t",
+            "begin_x NOT ATOMIC DROP TABLE t; END",
+            "lbl: loop_x DROP TABLE t",
+        ] {
+            assert!(!commits(sql), "{sql}");
+        }
+        assert!(commits("loop_count: LOOP DROP TABLE t; END LOOP"));
+    }
+
+    // Only blocks take a label, so a labelled IF or CASE is a syntax error the server never runs.
+    #[test]
+    fn a_label_before_a_compound_that_takes_none_does_not_commit() {
+        for sql in [
+            "lbl: IF 1 THEN DROP TABLE t; END IF",
+            "lbl: CASE WHEN 1 THEN DROP TABLE t; END CASE",
+        ] {
+            assert!(!commits(sql), "{sql}");
+        }
+    }
+
+    // Nested compounds are scanned once as plain words, so deep nesting stays linear. The check
+    // is called alone because sqlparser's own nesting limit is not under test here.
+    #[test]
+    fn deeply_nested_harmless_compounds_do_not_commit() {
+        let depth = 2000;
+        let nested = |body: &str| {
+            format!(
+                "{}{body}{}",
+                "IF 1 THEN WHILE 1 DO ".repeat(depth),
+                " END WHILE; END IF;".repeat(depth)
+            )
+        };
+        assert!(!super::mysql_commits_implicitly(&nested("SELECT 1;")));
+        assert!(super::mysql_commits_implicitly(&nested("DROP TABLE t;")));
     }
 }

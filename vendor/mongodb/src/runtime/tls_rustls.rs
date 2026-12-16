@@ -67,6 +67,9 @@ pub(crate) async fn tls_connect<T: AsyncRead + AsyncWrite + Unpin>(
 }
 
 /// Converts `TlsOptions` into a rustls::ClientConfig.
+// rustls 0.23.48 deprecated the ring constructor without a replacement; ring stays the
+// only provider, so both calls are kept.
+#[cfg_attr(not(feature = "rustls-tls-aws-lc"), expect(deprecated))]
 fn make_rustls_config(cfg: TlsOptions) -> Result<rustls::ClientConfig> {
     let mut store = RootCertStore::empty();
     if let Some(path) = cfg.ca_file_path {

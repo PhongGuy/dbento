@@ -971,12 +971,11 @@ fn tls_config(
             .add(cert)
             .map_err(|e| fail(format!("a trusted root certificate: {e}")))?;
     }
-    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| fail(e.to_string()))?
-    .with_root_certificates(roots);
+    let builder =
+        rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| fail(e.to_string()))?
+            .with_root_certificates(roots);
     match client_auth(conn, passphrase)? {
         Some((chain, key)) => builder
             .with_client_auth_cert(chain, key)

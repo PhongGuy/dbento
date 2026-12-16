@@ -452,6 +452,43 @@ async fn a_bom_that_disagrees_with_the_chosen_encoding_stops_the_import() {
     assert_eq!(fx.count("SELECT count(*) FROM t"), 0);
 }
 
+#[tokio::test]
+async fn a_json_file_that_is_not_an_array_fails_the_run_as_the_preview_does() {
+    let fx = sqlite_fixture(SETUP, "");
+    let path = csv_file(fx.dir.path(), "in.json", "{\"id\": 1, \"n\": 1}\n");
+    let options = json_options(JsonLayout::Array, false, false);
+    let shown =
+        dbento_core::data_import::preview_file(&path, &FileFormat::Json(options.clone()), 10)
+            .unwrap_err();
+    let req = json_request(path, rel("t"), &ID_N, &["id", "n"], options);
+    let err = fx.import(req, &ImportProgress::new()).await.unwrap_err();
+    assert!(
+        matches!(err, ImportError::File(ReadError::NotAnArray)),
+        "{err:?}"
+    );
+    assert_eq!(err.to_string(), shown.to_string());
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 0);
+}
+
+#[tokio::test]
+async fn a_json_array_element_that_is_not_an_object_names_its_record_and_line() {
+    let fx = sqlite_fixture(SETUP, "");
+    let path = csv_file(fx.dir.path(), "in.json", "[{\"id\": 1, \"n\": 1},\n 5]");
+    let req = json_request(
+        path,
+        rel("t"),
+        &ID_N,
+        &["id", "n"],
+        json_options(JsonLayout::Array, false, false),
+    );
+    let err = fx.import(req, &ImportProgress::new()).await.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "record 2 (line 2): the record is a JSON number, not an object"
+    );
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 0);
+}
+
 const JT: &str = "CREATE TABLE jt(id INTEGER PRIMARY KEY, amount TEXT, doc TEXT, raw TEXT, ok BOOLEAN, flag INTEGER, label TEXT);";
 /// Imports JSON `text` into `jt`, mapping each previewed column to its namesake.
 async fn import_json(

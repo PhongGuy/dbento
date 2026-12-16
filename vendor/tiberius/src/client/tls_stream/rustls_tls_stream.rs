@@ -268,6 +268,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> AsyncWrite for TlsStream<S> {
 /// Resolve the rustls `CryptoProvider`: honour a process-installed default
 /// (`CryptoProvider::install_default`) if present, otherwise fall back to
 /// ring.
+// rustls 0.23.48 deprecated the ring constructor without a replacement; ring stays the
+// fallback provider, so the call is kept.
+#[expect(deprecated)]
 fn resolve_crypto_provider(installed: Option<Arc<CryptoProvider>>) -> Arc<CryptoProvider> {
     match installed {
         Some(provider) => {

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use russh::keys::signature::Signer;
-use russh::keys::ssh_encoding::{Decode, Encode};
+use russh::keys::ssh_encoding::{Decode, Decoder, Encode};
 use russh::keys::ssh_key::{HashAlg, PrivateKey, Signature, private::KeypairData};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -130,7 +130,8 @@ fn identities(items: &[Held]) -> Option<Vec<u8>> {
 
 /// SIGN_RESPONSE for the item whose blob is exactly the one asked for. RSA honours the flags as
 /// OpenSSH's agent does: 0 is plain ssh-rsa (SHA-1), 2 rsa-sha2-256, 4 rsa-sha2-512.
-fn sign(items: &[Held], mut body: &[u8]) -> Option<Vec<u8>> {
+fn sign(items: &[Held], body: &[u8]) -> Option<Vec<u8>> {
+    let mut body = Decoder::new(body).ok()?;
     let blob = Vec::<u8>::decode(&mut body).ok()?;
     let data = Vec::<u8>::decode(&mut body).ok()?;
     let flags = u32::decode(&mut body).ok()?;
