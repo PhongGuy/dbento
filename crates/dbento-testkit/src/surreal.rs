@@ -24,6 +24,12 @@ use super::{
 /// The gate image's tag.
 pub const SURREAL_TAG: &str = "v3.3.5";
 
+/// A release older than the oldest supported one, for the refusal tests.
+pub const SURREAL_OLD_TAG: &str = "v3.2.6";
+
+/// A beta of the next major, for the newer-server warning tests.
+pub const SURREAL_BETA_TAG: &str = "v4.0.0-beta.1";
+
 /// The nine logins of the protocol and fence probes, as (user, auth_level, role).
 pub const SR_LOGINS: [(&str, &str, &str); 9] = [
     ("ro", "root", "OWNER"),
