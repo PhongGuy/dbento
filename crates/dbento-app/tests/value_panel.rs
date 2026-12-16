@@ -294,6 +294,152 @@ fn a_notify_without_a_cursor_move_copies_nothing(cx: &mut TestAppContext) {
     );
 }
 
+// Counts the panel's notifies from here on; a cached panel re-renders only after one.
+fn count_notifies(
+    cx: &mut TestAppContext,
+    o: &Opened,
+) -> (std::rc::Rc<std::cell::Cell<usize>>, gpui_kit::Subscription) {
+    let count = std::rc::Rc::new(std::cell::Cell::new(0));
+    let (p, seen) = (panel(cx, o), std::rc::Rc::clone(&count));
+    let sub = cx.update(|cx| cx.observe(&p, move |_, _| seen.set(seen.get() + 1)));
+    (count, sub)
+}
+
+#[gpui_kit::test]
+fn a_notify_without_a_change_does_not_re_render_the_panel(cx: &mut TestAppContext) {
+    let o = with_values(cx);
+    select(cx, &o, 0, 1);
+    cx.update_window(o.win, |_, w, cx| w.render_frame(cx))
+        .unwrap();
+    cx.run_until_parked();
+    let (count, _sub) = count_notifies(cx, &o);
+    // A wheel scroll notifies the table on every frame it moves.
+    let table = pane(cx, &o).read_with(cx, |p, _| p.table().clone());
+    for _ in 0..5 {
+        table.update(cx, |_, cx| cx.notify());
+    }
+    pane(cx, &o).update(cx, |_, cx| cx.notify());
+    o.model(cx).update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(
+        count.get(),
+        0,
+        "an unchanged cell must not re-render the panel"
+    );
+}
+
+#[gpui_kit::test]
+fn moving_to_another_cell_re_renders_the_panel(cx: &mut TestAppContext) {
+    let o = with_values(cx);
+    select(cx, &o, 0, 1);
+    let (count, _sub) = count_notifies(cx, &o);
+    select(cx, &o, 0, 3);
+    assert!(count.get() > 0, "a new cell must re-render the panel");
+}
+
+// Draws a frame without the refresh that bypasses view caches, as the app's own frames do,
+// and reads `id`'s label from it.
+fn drawn_label(cx: &mut TestAppContext, o: &Opened, id: &'static str) -> Option<String> {
+    cx.run_until_parked();
+    cx.update_window(o.win, |_, w, cx| {
+        w.draw(cx).clear(cx);
+        w.try_find(id).and_then(|e| e.label().map(str::to_owned))
+    })
+    .unwrap()
+}
+fn drawn(cx: &mut TestAppContext, o: &Opened, id: &'static str) -> bool {
+    cx.run_until_parked();
+    cx.update_window(o.win, |_, w, cx| {
+        w.draw(cx).clear(cx);
+        w.try_find(id).is_some()
+    })
+    .unwrap()
+}
+fn renders(cx: &mut TestAppContext, o: &Opened) -> u64 {
+    panel(cx, o).read_with(cx, |p, _| p.renders())
+}
+
+#[gpui_kit::test]
+fn scrolling_the_grid_does_not_re_render_the_panel(cx: &mut TestAppContext) {
+    let o = with_values(cx);
+    select(cx, &o, 0, 1);
+    drawn(cx, &o, "value-panel");
+    let before = renders(cx, &o);
+    let table = pane(cx, &o).read_with(cx, |p, _| p.table().clone());
+    for _ in 0..5 {
+        table.update(cx, |_, cx| cx.notify());
+        assert!(drawn(cx, &o, "value-panel"), "the panel stays on screen");
+    }
+    assert_eq!(
+        renders(cx, &o),
+        before,
+        "a table notify must not re-render the panel"
+    );
+}
+
+#[gpui_kit::test]
+fn a_drawn_panel_follows_a_move_to_another_cell(cx: &mut TestAppContext) {
+    let o = with_values(cx);
+    select(cx, &o, 0, 1);
+    drawn(cx, &o, "value-panel");
+    select(cx, &o, 0, 3);
+    assert_eq!(
+        drawn_label(cx, &o, "value-panel-count").as_deref(),
+        Some("5 chars \u{b7} 5 bytes"),
+        "the drawn count is the new cell's"
+    );
+}
+
+// A save starting and ending changes only the why line, so on an unchanged cell only the
+// panel's own notify gate can redraw it.
+#[gpui_kit::test]
+fn a_save_starting_and_ending_notifies_the_panel_on_the_same_cell(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    let m = o.model(cx);
+    assert!(m.update(cx, |m, cx| m.stage_cell(1, 1, "other", cx)));
+    select(cx, &o, 0, 4);
+    assert!(drawn(cx, &o, "value-panel"), "the panel is on screen");
+    let (count, _sub) = count_notifies(cx, &o);
+    assert!(m.update(cx, |m, cx| m.save(cx)), "the save starts");
+    wait_prompt(cx, &m);
+    let started = count.get();
+    assert!(started > 0, "a save starting must notify the panel");
+    m.update(cx, |m, cx| m.rollback(cx));
+    wait_idle(cx, &m);
+    assert!(count.get() > started, "a save ending must notify the panel");
+}
+
+#[gpui_kit::test]
+fn a_drawn_panel_follows_typing_and_a_save_on_the_same_cell(cx: &mut TestAppContext) {
+    let o = browsing_v(cx, "");
+    let m = o.model(cx);
+    assert!(m.update(cx, |m, cx| m.stage_cell(1, 1, "other", cx)));
+    select(cx, &o, 0, 4);
+    assert!(!drawn(cx, &o, "value-panel-dirty"), "no draft yet");
+    type_draft(cx, &o, "[6]");
+    assert!(drawn(cx, &o, "value-panel-dirty"), "typing shows the draft");
+    assert!(drawn(cx, &o, "value-panel-apply"), "typing offers Apply");
+    assert_eq!(
+        drawn_label(cx, &o, "value-panel-why"),
+        None,
+        "nothing blocks yet"
+    );
+    assert!(m.update(cx, |m, cx| m.save(cx)), "the save starts");
+    wait_prompt(cx, &m);
+    assert_eq!(
+        drawn_label(cx, &o, "value-panel-why").as_deref(),
+        Some("Saving changes: the draft is kept but cannot be applied"),
+        "the drawn why line follows the save starting"
+    );
+    m.update(cx, |m, cx| m.rollback(cx));
+    wait_idle(cx, &m);
+    assert_eq!(
+        drawn_label(cx, &o, "value-panel-why"),
+        None,
+        "the drawn why line clears when the save ends"
+    );
+}
+
 #[gpui_kit::test]
 fn a_late_result_for_an_old_cell_is_dropped(cx: &mut TestAppContext) {
     let o = with_values(cx);
