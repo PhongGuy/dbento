@@ -12,6 +12,7 @@ mod import_data;
 mod interrupt;
 mod json;
 mod mcp;
+mod open;
 mod output_file;
 mod params;
 mod run;
@@ -25,12 +26,13 @@ mod team;
 #[cfg(feature = "team")]
 mod team_folder;
 
+use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::Context;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use dbento_core::{Color, ConnectionConfig, Databases, Workspace};
 use serde::Serialize;
 
@@ -126,12 +128,20 @@ enum Command {
     Mcp(mcp::McpArgs),
     /// Check for a newer dbento and install it when this copy is a standalone download.
     SelfUpdate(self_update::SelfUpdateArgs),
+    /// Open a file or folder in the desktop app; `dbento <path>` does the same.
+    Open {
+        /// The file or folder; put `--` before a path that starts with `-`.
+        path: PathBuf,
+    },
     /// Sync a workspace with a Potluck team server.
     #[cfg(feature = "team")]
     Team {
         #[command(subcommand)]
         action: team::TeamCommand,
     },
+    /// A path in place of a subcommand, opened in the desktop app like `dbento open`.
+    #[command(external_subcommand)]
+    External(Vec<OsString>),
 }
 
 #[derive(Subcommand)]
@@ -496,6 +506,15 @@ fn connections(ws: &Workspace, format: ListFormat) -> anyhow::Result<()> {
 
 async fn run(cli: Cli) -> anyhow::Result<Exit> {
     match cli.command {
+        Command::Open { path } => open::open_path(path.as_os_str(), cli.workspace.is_some())?,
+        Command::External(words) => {
+            let cli_command = Cli::command();
+            let names = cli_command
+                .get_subcommands()
+                .filter(|c| !c.is_hide_set())
+                .map(clap::Command::get_name);
+            open::open_word(&words, cli.workspace.is_some(), names)?;
+        }
         Command::Init => {
             let dir = match &cli.workspace {
                 Some(dir) => dir.clone(),
@@ -806,14 +825,32 @@ fn secret_bearing_subcommand(args: impl Iterator<Item = String>) -> Option<&'sta
     None
 }
 
+/// clap needs a subcommand's name to be UTF-8, so a first word that is not is taken as the
+/// path of `dbento <path>` here, as clap takes a UTF-8 one.
+fn parse_args(args: Vec<OsString>) -> Result<Cli, clap::Error> {
+    if let Some(rest) = args.get(1..)
+        && rest.first().is_some_and(|word| word.to_str().is_none())
+    {
+        return Ok(Cli {
+            workspace: None,
+            command: Command::External(rest.to_vec()),
+        });
+    }
+    Cli::try_parse_from(args)
+}
+
 fn main() -> ExitCode {
     // clap exits 2 on a usage error; that code is reserved here, so every parse error is 3.
-    let cli = match Cli::try_parse() {
+    let cli = match parse_args(std::env::args_os().collect()) {
         Ok(cli) => cli,
         Err(e) => {
             // A clap message quotes the offending argument, which could be a secret.
             if e.use_stderr()
-                && let Some(name) = secret_bearing_subcommand(std::env::args().skip(1))
+                && let Some(name) = secret_bearing_subcommand(
+                    std::env::args_os()
+                        .skip(1)
+                        .map(|a| a.to_string_lossy().into_owned()),
+                )
             {
                 eprintln!(
                     "error: invalid arguments for `dbento {name}`; see `dbento {name} --help`"
@@ -854,5 +891,115 @@ fn main() -> ExitCode {
             eprintln!("error: {e:#}");
             ExitCode::from(Exit::Usage as u8)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        parse_args(
+            std::iter::once("dbento")
+                .chain(args.iter().copied())
+                .map(OsString::from)
+                .collect(),
+        )
+    }
+
+    fn external(args: &[&str]) -> Vec<OsString> {
+        match parse(args).map(|cli| cli.command) {
+            Ok(Command::External(words)) => words,
+            Ok(_) => panic!("{args:?} parsed as another subcommand"),
+            Err(e) => panic!("{args:?} did not parse: {e}"),
+        }
+    }
+
+    #[test]
+    fn a_bare_path_is_an_external_subcommand() {
+        assert_eq!(
+            external(&["notes/q.sql"]),
+            vec![OsString::from("notes/q.sql")]
+        );
+    }
+
+    #[test]
+    fn a_subcommand_wins_over_a_same_named_file() {
+        assert!(matches!(
+            parse(&["init"]).map(|c| c.command),
+            Ok(Command::Init)
+        ));
+        let Ok(Command::Open { path }) = parse(&["open", "run"]).map(|c| c.command) else {
+            panic!("`open run` did not parse as open");
+        };
+        assert_eq!(path, PathBuf::from("run"));
+        assert_eq!(external(&["./run"]), vec![OsString::from("./run")]);
+    }
+
+    #[test]
+    fn words_after_the_path_reach_the_open_step_to_be_refused() {
+        // Once a word is taken as a path, clap passes everything after it on untouched, so
+        // `--help` and `--workspace` there are extra arguments, not flags.
+        assert_eq!(external(&["q.sql", "more.sql"]).len(), 2);
+        assert_eq!(
+            external(&["q.sql", "--help"]),
+            vec![OsString::from("q.sql"), "--help".into()]
+        );
+        assert_eq!(external(&["q.sql", "--workspace", "w"]).len(), 3);
+    }
+
+    #[test]
+    fn workspace_before_the_path_parses_and_is_refused_later() {
+        let cli = parse(&["--workspace", "w", "q.sql"]).unwrap();
+        assert_eq!(cli.workspace, Some(PathBuf::from("w")));
+        assert!(matches!(cli.command, Command::External(_)));
+    }
+
+    #[test]
+    fn a_double_dash_lets_a_path_start_with_a_hyphen() {
+        let Ok(Command::Open { path }) = parse(&["open", "--", "-x.sql"]).map(|c| c.command) else {
+            panic!("`open -- -x.sql` did not parse");
+        };
+        assert_eq!(path, PathBuf::from("-x.sql"));
+        assert_eq!(external(&["--", "-x.sql"]), vec![OsString::from("-x.sql")]);
+    }
+
+    #[test]
+    fn an_unknown_flag_is_still_a_usage_error() {
+        assert!(parse(&["--frobnicate"]).is_err());
+    }
+
+    #[test]
+    fn no_arguments_still_prints_help() {
+        let Err(e) = parse(&[]) else {
+            panic!("no arguments parsed");
+        };
+        assert_eq!(
+            e.kind(),
+            clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+        );
+    }
+
+    #[test]
+    fn open_is_listed_in_help() {
+        let help = Cli::command().render_help().to_string();
+        assert!(help.contains("open"), "{help}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_path_parses() {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::OsStr::from_bytes(b"caf\xe9.sql");
+        // clap needs an external subcommand's name to be UTF-8, so this goes around it.
+        assert!(Cli::try_parse_from([OsString::from("dbento"), name.to_owned()]).is_err());
+        let cli = parse_args(vec!["dbento".into(), name.to_owned(), "more".into()]).unwrap();
+        let Command::External(words) = cli.command else {
+            panic!("a non-UTF-8 path did not parse as a path");
+        };
+        assert_eq!(words, vec![name.to_owned(), "more".into()]);
+        let cli = Cli::try_parse_from([OsString::from("dbento"), "open".into(), name.to_owned()])
+            .unwrap();
+        assert!(matches!(cli.command, Command::Open { path } if path.as_os_str() == name));
     }
 }

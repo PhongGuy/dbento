@@ -378,6 +378,8 @@ dbento run report.sql --conn app-dev --format csv > report.csv
 dbento run report.sql --conn app-dev -o report.xlsx
 ```
 
+To open the file in the desktop app instead of running it, pass just the path: `dbento queries/app-dev/recent-orders.sql` (see [The desktop app](#the-desktop-app)).
+
 On a MongoDB, SurrealDB, Redis, DynamoDB or S3 connection, `dbento query` takes that engine's language instead of SQL (`dbento query assets "ls s3://app-assets/images/"`), and `dbento run` refuses a file whose extension belongs to another language.
 
 Both commands take `--format table|json|csv|jsonl|markdown|sql|xlsx`, `--max-rows N`, `--read-only`, `--timeout 30s`, `--param NAME=VALUE` and `--param-null NAME` (see Parameters below), and `--yes` to run an `UPDATE` or `DELETE` without `WHERE`, a `DROP`, a `TRUNCATE`, or a write on a connection that confirms writes, without asking. `--format sql` writes one `INSERT` per row into `--table [SCHEMA.]NAME`, or into the one table a single `SELECT` reads; SQL Server always needs `--table SCHEMA.NAME`. `--output <file>` (`-o`) writes the output to a file instead of stdout, and only once the run succeeds: after a failed statement, a refusal or Ctrl-C nothing is written, so any file already there stays as it was. An existing file is replaced only with `--force`. The extension picks the format (`.csv`, `.json`, `.jsonl`, `.md`, `.sql` or `.xlsx`) unless `--format` is given; any other extension needs `--format`, and a `--format` the extension contradicts is refused. `--format xlsx` needs one statement and `--output` or stdout redirected to a file; pick it over `csv` for spreadsheets, since its cells are never run as formulas. `dbento download <conn> s3://bucket/key -o <file>` saves one S3 object; it refuses to replace an existing file without `--force`, and an object larger than `--max-size` (1GiB by default).
@@ -415,6 +417,16 @@ dbento-app ~/Downloads/chinook.sqlite
 Dbento tells SQLite from DuckDB by the file's header, not its extension. An empty file opens as a new SQLite database only when its name ends in `.sqlite`, `.sqlite3` or `.db`. The file opens read-only, enforced by the database engine, and the status bar says **Read-only**. Click **Unlock** there to write to it. The unlock is remembered in the app's recent files list, which the welcome view shows next to **Open file…**. Remove a file from that list to forget its unlock. Dbento writes nothing of its own next to the file; tabs and drafts live in the app's state folder. A file opened this way has no `dbento.toml`, so the AI client (`dbento mcp`) never sees it, and its connection cannot be edited. **Save** (Ctrl+S) on a tab not yet saved asks for a `.sql` file to save its query to, and refuses the open database, its `-wal`, `-shm` or `-journal` files, another database and a read-only file. **Add to workspace** next to the badge writes the connection into a workspace you pick, by a path relative to the workspace when the file is inside it and an absolute path otherwise, read-only unless you unlocked it.
 
 A `.sql` script opens the same way, with `dbento-app script.sql` or **Open file…**. Dbento shows its first lines and asks which connection to open it on: the SQL connections of your recent workspaces, your recent database files, or a database file you choose. The script never runs on open. Its tab is bound to the script, so **Save** writes back to that file.
+
+From the command line, `dbento <path>` opens a workspace folder, a database file or a `.sql` script in the app, the same as `dbento-app <path>`:
+
+```sh
+dbento ~/my-databases
+dbento open run.sql    # the same, for a path named like a dbento command
+dbento open -- -x.sql  # a path that starts with a hyphen
+```
+
+It takes one path and returns at once, leaving the app running. A subcommand of the same name wins, so a file called `run` opens with `dbento open run` or `dbento ./run`. Dbento looks for the app beside the `dbento` command, then on your `PATH`.
 
 Double-clicking a SQLite (`.sqlite`, `.sqlite3`, `.db`, `.db3`), DuckDB (`.duckdb`) or `.sql` file in Finder, Explorer or a Linux file manager opens it this way. Dbento registers as one of the apps that can open these files and never takes over `.db` or `.sql` from another app. On Windows, `.duckdb` is not registered, since the Windows build has no DuckDB. On Linux the `.deb` registers all of them and `make install` registers SQLite files and `.sql` scripts; the AppImage carries the same entry, but the association takes effect only once an AppImage integrator installs it.
 
