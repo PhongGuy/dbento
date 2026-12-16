@@ -178,7 +178,8 @@ fn an_exported_prefix_does_not_move_the_install() {
 /// real cargo does: `install --path P` writes `<root>/bin/<name>`, `install --list` prints
 /// `$FAKE_CARGO_LIST`, `uninstall` deletes `<root>/bin/<name>` and fails when it is missing,
 /// and every call is logged to `$FAKE_CARGO_LOG`. `FAKE_CARGO_FAIL` fails every build, `FAKE_CARGO_FAIL_PKG` only that
-/// package's, and `FAKE_CARGO_MKDIR` names a folder each build creates.
+/// package's, `FAKE_CARGO_MKDIR` names a folder each build creates, and
+/// `FAKE_CARGO_UNINSTALL_FAIL` fails every uninstall.
 const FAKE_CARGO: &str = r#"#!/bin/sh
 echo "$*" >> "$FAKE_CARGO_LOG"
 root=${CARGO_INSTALL_ROOT:-$CARGO_HOME}
@@ -201,6 +202,10 @@ install)
     echo "new $n" > "$root/bin/$n"
     ;;
 uninstall)
+    if [ -n "$FAKE_CARGO_UNINSTALL_FAIL" ]; then
+        echo "error: failed to remove file" >&2
+        exit 101
+    fi
     for a in "$@"; do
         case "$a" in dbento-cli) n=dbento ;; dbento-app) n=dbento-app ;; *) continue ;; esac
         if [ ! -e "$root/bin/$n" ]; then
@@ -740,6 +745,54 @@ fn a_prefix_that_is_cargo_root_gets_its_own_refusal() {
     assert!(text.contains("cargo uninstall dbento-cli"), "{text}");
     assert!(!text.contains("PREFIX=<dir>"), "{text}");
     assert!(text.contains("PREFIX"), "{text}");
+}
+
+#[test]
+fn a_failed_cargo_uninstall_in_cargo_root_keeps_the_manifest() {
+    let sb = Sandbox::new();
+    let root = sb.home().join(".local");
+    let out = sb
+        .cmd("install")
+        .env("CARGO_INSTALL_ROOT", &root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    sb.list(LOCAL_LIST);
+    for run in 1..=2 {
+        let out = sb
+            .cmd("uninstall")
+            .env("CARGO_INSTALL_ROOT", &root)
+            .env("FAKE_CARGO_UNINSTALL_FAIL", "1")
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "run {run}: {out:?}");
+        let text = text(&out);
+        assert!(!text.contains("did not place"), "run {run}: {text}");
+        assert!(!text.contains("Uninstalled"), "run {run}: {text}");
+        assert!(!text.contains("Skipped"), "run {run}: {text}");
+        let manifest = std::fs::read_to_string(sb.manifest()).unwrap();
+        for n in ["dbento", "dbento-app"] {
+            let path = sb.bin().join(n);
+            assert!(path.exists(), "run {run}: {n}");
+            assert!(
+                manifest.contains(&format!(" {}\n", path.display())),
+                "run {run}: {manifest}"
+            );
+        }
+    }
+    // Both packages are tried on each run, not only the first.
+    assert_eq!(sb.uninstalls().len(), 4, "{}", sb.log());
+
+    let out = sb
+        .cmd("uninstall")
+        .env("CARGO_INSTALL_ROOT", &root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    for n in ["dbento", "dbento-app"] {
+        assert!(!sb.bin().join(n).exists(), "{n}");
+    }
+    assert!(!sb.manifest().exists());
 }
 
 #[test]

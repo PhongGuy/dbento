@@ -212,7 +212,8 @@ install_binaries() {
         check_target "$i" || exit 1
     done
     # When cargo's own folder is the target, its uninstall would delete the new binaries, so the
-    # old copies go before the rename instead of after it.
+    # old copies go before the rename instead of after it; a target that changes while they go
+    # is still caught by the check before its rename.
     if [ -n "$same_dir" ]; then retire_cargo_copies; fi
     for i in "${!names[@]}"; do
         n=${names[$i]}
@@ -241,7 +242,7 @@ in_list() {
 # Removes each binary only while it matches the hash recorded at install, and a link only when
 # it points at the local cargo copy that is removed with it.
 uninstall_binaries() {
-    local i n t want same_dir='' drop=() to_cargo=()
+    local i n t want same_dir='' drop=() to_cargo=() failed=()
     listing=$("$cargo" install --list 2> /dev/null || true)
     [ "$(real_dir "$bin")" != "$(real_dir "$cargo_bin")" ] || same_dir=1
     for i in "${!names[@]}"; do
@@ -263,8 +264,8 @@ uninstall_binaries() {
                     to_cargo+=("$t")
                 else
                     command rm -f "$t"
+                    drop+=("$t")
                 fi
-                drop+=("$t")
             elif [ -n "$want" ]; then
                 echo "Kept $t, which changed after make install placed it."
             else
@@ -282,12 +283,22 @@ uninstall_binaries() {
         is_listed "$p" || continue
         if [ -n "$same_dir" ] && { [ -e "$t" ] || [ -L "$t" ]; } && ! in_list "$t" ${to_cargo[@]+"${to_cargo[@]}"}; then
             echo "Skipped cargo uninstall $p: cargo's folder is $bin, so it would delete the kept $t."
-        elif movable "$p"; then
-            "$cargo" uninstall "$p"
-        else
+        elif ! movable "$p"; then
             echo "Kept the $p copy in $cargo_bin, which cargo installed; remove it with: cargo uninstall $p"
+        elif "$cargo" uninstall "$p"; then
+            # A binary left for cargo leaves the manifest only once cargo has removed it.
+            if in_list "$t" ${to_cargo[@]+"${to_cargo[@]}"}; then
+                add_lines=
+                rewrite_manifest "$t"
+            fi
+        else
+            failed+=("$p")
         fi
     done
+    if [ ${#failed[@]} -gt 0 ]; then
+        echo "cargo uninstall failed for ${failed[*]}; their files in $bin are still recorded. Fix the error above and run make uninstall again." >&2
+        exit 1
+    fi
 }
 
 if [ "$action" = install ]; then
