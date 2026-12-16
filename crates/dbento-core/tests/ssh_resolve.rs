@@ -244,8 +244,9 @@ fn unknown_and_unsupported_options_are_ignored() {
 fn a_broken_config_names_the_file() {
     let (d, r) = resolve(JUMP, "Host jump\n  Port notaport\n", &[]);
     match r {
-        Err(SshResolveError::Config { path, .. }) => {
+        Err(SshResolveError::Config { path, line, .. }) => {
             assert_eq!(path, d.path().join(".ssh/config"), "the file is named");
+            assert_eq!(line, Some(2), "the line is named");
         }
         other => panic!("{other:?}"),
     }
@@ -362,17 +363,64 @@ fn the_parser_refuses_tokens_in_identity_agent_and_certificate_file() {
 
 #[test]
 fn the_parser_refuses_an_identities_only_that_is_neither_yes_nor_no() {
-    let (_d, r) = resolve(JUMP, "Host jump\n  IdentitiesOnly true\n", &[]);
-    assert!(r.unwrap().identities_only, "OpenSSH's flag words");
-    let (_d, r) = resolve(JUMP, "Host jump\n  IdentitiesOnly maybe\n", &[]);
+    for (word, want) in [
+        ("yes", true),
+        ("true", true),
+        ("YES", true),
+        ("no", false),
+        ("false", false),
+        ("No", false),
+    ] {
+        let (_d, r) = resolve(JUMP, &format!("Host jump\n  IdentitiesOnly {word}\n"), &[]);
+        assert_eq!(
+            r.unwrap().identities_only,
+            want,
+            "OpenSSH's flag word {word}"
+        );
+    }
+    // An unreadable flag is a broken config, never a silent `no`.
+    let (d, r) = resolve(JUMP, "Host jump\n  IdentitiesOnly maybe\n", &[]);
     match r {
-        Err(SshResolveError::Config { message, .. }) => {
-            assert!(
-                message.contains("IdentitiesOnly") && message.contains("maybe"),
-                "{message}"
-            )
+        Err(SshResolveError::Config { path, message, .. }) => {
+            assert_eq!(path, d.path().join(".ssh/config"), "the file is named");
+            assert!(message.contains("yes"), "the accepted words: {message}");
         }
         other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_proxy_command_on_a_parser_hop_refuses_for_that_hop() {
+    let config = "Host jump\n  ProxyJump bastion\nHost bastion\n  ProxyCommand nc %h %p\n";
+    match resolve(JUMP, config, &[]).1 {
+        Err(SshResolveError::Unsupported {
+            alias, construct, ..
+        }) => assert_eq!((alias.as_str(), construct), ("bastion", "ProxyCommand")),
+        other => panic!("{other:?}"),
+    }
+    let config = "Host jump\n  ProxyJump bastion\nHost bastion\n  ProxyCommand none\n";
+    let (_d, r) = resolve(JUMP, config, &[]);
+    assert_eq!(
+        r.unwrap().jumps.len(),
+        1,
+        "`none` switches the hop's proxy off"
+    );
+}
+
+#[test]
+fn a_match_refuses_whatever_its_criterion() {
+    for line in [
+        "Match exec \"true\"",
+        "Match bogus x",
+        "Match host",
+        "Match all extra",
+        "Match localnetwork notanetwork",
+        "Match !host other user y",
+    ] {
+        let config = format!("Host jump\n  HostName x\n{line}\n  User y\n");
+        refused_for(resolve(JUMP, &config, &[]).1, "Match");
+        let (_d, home) = home("Include conf.d/*\n", &[("conf.d/other", &config)], &[]);
+        refused_for(resolve_ssh(&conn(JUMP), Path::new("/w"), &home), "Match");
     }
 }
 
@@ -393,4 +441,161 @@ fn a_parser_hop_reads_its_own_block() {
         hop.certificate_files,
         vec![PathBuf::from("/c/hop-cert.pub")]
     );
+}
+
+#[test]
+fn the_parser_offers_every_certificate_file_in_order() {
+    let config =
+        "Host jump\n  CertificateFile ~/.ssh/a-cert.pub\n  CertificateFile /c/b-cert.pub\n";
+    let (d, r) = resolve(JUMP, config, &[]);
+    assert_eq!(
+        r.unwrap().certificate_files,
+        vec![
+            d.path().join(".ssh/a-cert.pub"),
+            PathBuf::from("/c/b-cert.pub")
+        ]
+    );
+    let config =
+        "Host jump\n  CertificateFile /c/b-cert.pub\n  CertificateFile ~/.ssh/%h-cert.pub\n";
+    refused_for(resolve(JUMP, config, &[]).1, "a % token");
+}
+
+/// The file, line and keyword of a Config error, else a panic naming what came back.
+fn broken_at(r: Result<ResolvedSsh, SshResolveError>) -> (PathBuf, Option<usize>, Option<String>) {
+    match r {
+        Err(e @ SshResolveError::Config { .. }) => {
+            let shown = e.to_string();
+            let SshResolveError::Config {
+                path,
+                line,
+                keyword,
+                ..
+            } = e
+            else {
+                unreachable!()
+            };
+            if let Some(line) = line {
+                let at = format!("{}:{line}", path.display());
+                assert!(shown.contains(&at), "the error names {at}: {shown}");
+            }
+            (path, line, keyword)
+        }
+        other => panic!("expected a Config error: {other:?}"),
+    }
+}
+
+#[test]
+fn a_bad_value_on_an_option_dbento_never_reads_is_ignored() {
+    for bad in [
+        "ForwardX11Timeout banana",
+        "ServerAliveInterval x",
+        "ForwardX11Timeout=banana",
+        "\tConnectionAttempts = lots",
+    ] {
+        let config = format!("{bad}\nHost jump\n  HostName 10.0.0.5\n  {bad}\n  Port 2200\n");
+        let (_d, r) = resolve(JUMP, &config, &[]);
+        assert_eq!(r.unwrap().login(), "tester@10.0.0.5:2200", "{bad}");
+    }
+}
+
+#[test]
+fn a_bad_value_dbento_reads_names_its_line_and_keyword() {
+    let (d, r) = resolve(JUMP, "Host jump\n  HostName x\n\n  Port banana\n", &[]);
+    assert_eq!(
+        broken_at(r),
+        (
+            d.path().join(".ssh/config"),
+            Some(4),
+            Some("Port".to_owned())
+        )
+    );
+}
+
+#[test]
+fn a_bad_value_in_an_included_file_names_that_file_and_line() {
+    let (d, home) = home(
+        "Host other\n  Port 1\nInclude conf.d/*\n",
+        &[(
+            "conf.d/jump",
+            "Host jump\n  HostName x\n  ServerAliveInterval x\n",
+        )],
+        &[],
+    );
+    let r = resolve_ssh(&conn(JUMP), Path::new("/w"), &home);
+    assert_eq!(
+        broken_at(r),
+        (
+            d.path().join(".ssh/conf.d/jump"),
+            Some(3),
+            Some("ServerAliveInterval".to_owned())
+        )
+    );
+}
+
+#[test]
+fn an_include_cycle_names_the_include_line() {
+    let (d, r) = resolve(JUMP, "Host jump\n  HostName x\nInclude config\n", &[]);
+    assert_eq!(
+        broken_at(r),
+        (
+            d.path().join(".ssh/config"),
+            Some(3),
+            Some("Include".to_owned())
+        )
+    );
+}
+
+#[test]
+fn a_match_the_parser_would_misread_still_refuses() {
+    for line in ["Match", "Match # note", "\x0cMatch host x", "match all"] {
+        let config = format!("Host jump\n  HostName x\n{line}\n  User y\n");
+        refused_for(resolve(JUMP, &config, &[]).1, "Match");
+        let (_d, home) = home("Include conf.d/*\n", &[("conf.d/other", &config)], &[]);
+        refused_for(resolve_ssh(&conn(JUMP), Path::new("/w"), &home), "Match");
+    }
+    let (_d, home) = home(
+        "Match host x\n  User y\nInclude conf.d/*\n",
+        &[("conf.d/broken", "Host jump\n  Port banana\n")],
+        &[],
+    );
+    refused_for(resolve_ssh(&conn(JUMP), Path::new("/w"), &home), "Match");
+}
+
+#[test]
+fn every_option_dbento_reads_survives_any_case_and_the_equals_form() {
+    let config = "host jump\n  hostname=10.0.0.5\n  PORT 2200\n  user = ops\n  identityfile ~/.ssh/k\n  IDENTITYFILE2 ~/.ssh/k2\n  connecttimeout 7\n  identityagent none\n  identitiesonly yes\n  certificatefile /c/x.pub\n  proxyjump bastion\nHOST bastion\n  HOSTNAME 10.0.0.9\n  proxycommand=none\ninclude conf.d/*\n";
+    let (d, home) = home(
+        config,
+        &[("conf.d/late", "Host bastion\n  User hopper\n")],
+        &[],
+    );
+    let r = resolve_ssh(&conn(JUMP), Path::new("/w"), &home).unwrap();
+    assert_eq!(r.login(), "ops@10.0.0.5:2200");
+    assert_eq!(
+        r.identity_files,
+        vec![d.path().join(".ssh/k"), d.path().join(".ssh/k2")],
+        "IdentityFile2 is an IdentityFile"
+    );
+    assert_eq!(r.connect_timeout, Duration::from_secs(7));
+    assert_eq!(r.identity_agent, IdentityAgent::Off);
+    assert!(r.identities_only);
+    assert_eq!(r.certificate_files, vec![PathBuf::from("/c/x.pub")]);
+    assert_eq!(r.jumps[0].login(), "hopper@10.0.0.9:22");
+    refused_for(
+        resolve(JUMP, "host jump\n  proxycommand nc %h %p\n", &[]).1,
+        "ProxyCommand",
+    );
+}
+
+#[test]
+fn a_match_behind_a_quoted_include_path_with_a_space_refuses() {
+    let (d, home) = home("Include \"dir with space/*\"\n", &[], &[]);
+    let dir = d.path().join(".ssh/dir with space");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("hosts"),
+        "Host jump\n  HostName x\n\x0cMatch host x\n  User y\n",
+    )
+    .unwrap();
+    refused_for(resolve_ssh(&conn(JUMP), Path::new("/w"), &home), "Match");
 }
