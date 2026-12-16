@@ -250,6 +250,7 @@ mod settings_apply;
 mod settings_density;
 mod settings_dialog;
 mod settings_file;
+mod settings_index;
 mod settings_keyboard;
 mod settings_open;
 mod settings_startup;
