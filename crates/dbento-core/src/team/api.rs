@@ -4,7 +4,7 @@
 
 use std::io::Read;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -51,7 +51,7 @@ pub enum ApiError {
     /// Too many requests (429), with the server's wait in seconds when it gave one.
     #[error("the team server asks to slow down")]
     RateLimited {
-        /// The `Retry-After` header as whole seconds.
+        /// The `Retry-After` header as whole seconds, from either delta-seconds or an HTTP-date.
         retry_after_secs: Option<u64>,
     },
     /// The server could not be reached or did not answer in time.
@@ -319,7 +319,7 @@ fn status_error(response: Response<Body>) -> ApiError {
         .headers()
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok());
+        .and_then(|v| retry_after_secs(v, SystemTime::now()));
     // An unreadable or oversized error body still reports the status.
     let body = read_capped(response).unwrap_or_default();
     let envelope = serde_json::from_slice::<EnvelopeWire>(&body)
@@ -336,6 +336,18 @@ fn status_error(response: Response<Body>) -> ApiError {
         StatusCode::TOO_MANY_REQUESTS => ApiError::RateLimited { retry_after_secs },
         _ => ApiError::Server { code, message },
     }
+}
+
+/// A `Retry-After` value as whole seconds from `now`: delta-seconds, saturating when huge, or
+/// an HTTP-date, rounded up and zero once past. Anything else is `None`.
+fn retry_after_secs(value: &str, now: SystemTime) -> Option<u64> {
+    let value = value.trim();
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(value.parse().unwrap_or(u64::MAX));
+    }
+    let at = httpdate::parse_http_date(value).ok()?;
+    let left = at.duration_since(now).unwrap_or_default();
+    Some(left.as_secs() + u64::from(left.subsec_nanos() > 0))
 }
 
 /// A send or body error means the server could not be reached, a time limit included.
@@ -456,5 +468,69 @@ mod tests {
             "the call to a hung-up peer succeeded"
         );
         peer.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod retry_after_tests {
+    use super::retry_after_secs;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    // Sun, 06 Nov 1994 08:49:37 GMT, the example date of RFC 9110.
+    fn now() -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(784_111_777)
+    }
+
+    #[test]
+    fn delta_seconds_parse_trimmed_and_saturate() {
+        assert_eq!(retry_after_secs("5", now()), Some(5));
+        assert_eq!(retry_after_secs(" 5 ", now()), Some(5));
+        assert_eq!(
+            retry_after_secs("99999999999999999999999999", now()),
+            Some(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn garbage_and_signed_or_fractional_numbers_are_none() {
+        for value in [
+            "5.5",
+            "-1",
+            "+5",
+            "",
+            "   ",
+            "soon",
+            "Sun, 99 Nov 1994 08:49:37 GMT",
+        ] {
+            assert_eq!(retry_after_secs(value, now()), None, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn every_http_date_form_counts_down_from_now() {
+        for value in [
+            "Sun, 06 Nov 1994 08:49:42 GMT",
+            "Sunday, 06-Nov-94 08:49:42 GMT",
+            "Sun Nov  6 08:49:42 1994",
+        ] {
+            assert_eq!(retry_after_secs(value, now()), Some(5), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_fractional_remainder_rounds_up_and_a_past_date_is_zero() {
+        let later = now() + Duration::from_millis(500);
+        assert_eq!(
+            retry_after_secs("Sun, 06 Nov 1994 08:49:42 GMT", later),
+            Some(5)
+        );
+        assert_eq!(
+            retry_after_secs("Sun, 06 Nov 1994 08:49:37 GMT", now()),
+            Some(0)
+        );
+        assert_eq!(
+            retry_after_secs("Sun, 06 Nov 1994 08:49:30 GMT", now()),
+            Some(0)
+        );
     }
 }

@@ -77,6 +77,7 @@ cbor4ii = { workspace = true, optional = true }
 half = { workspace = true, optional = true }
 keyring-core = { workspace = true, optional = true }
 ureq = { workspace = true, optional = true }
+httpdate = { workspace = true, optional = true }
 minisign-verify = { workspace = true, optional = true }
 semver = { workspace = true, optional = true }
 tar = { workspace = true, optional = true }
@@ -164,7 +165,7 @@ update = [
 # The workspace folder watcher: debounced notify events turned into a reload signal.
 watch = ["dep:notify-debouncer-full"]
 # Team mode: a workspace synced with a Potluck server through the git CLI.
-team = ["keychain", "dep:ureq"]
+team = ["keychain", "dep:ureq", "dep:httpdate"]
 
 # No build script uses these. They give the host crates under the libduckdb-sys and pg_query
 # build scripts the features a workspace build gives them, so `-p dbento-core` reuses those build
