@@ -32,7 +32,9 @@ From a checkout, run:
 
     make
 
-This builds with 4 jobs (`make JOBS=8` for more) and installs `dbento` (the command line) and `dbento-app` (the desktop app) with `cargo install`. On Linux it also adds a desktop entry and the icon under `~/.local/share`. `make PREFIX=/some/dir` installs the binaries under `/some/dir/bin` instead, and `make uninstall` removes everything again. On macOS only the binaries are installed. On Windows, or to install without `make`, run the two installs by hand:
+This builds with 4 jobs (`make JOBS=8` for more) and installs `dbento` (the command line) and `dbento-app` (the desktop app) in `~/.local/bin`. On Linux it also adds a desktop entry and the icon under `~/.local/share`. `make PREFIX=/some/dir` installs the binaries under `/some/dir/bin` instead. When that folder is not on your `PATH`, the install prints the line to add for your shell.
+
+Earlier versions installed into `~/.cargo/bin` with `cargo install`. The first `make` after that removes the old copy there with `cargo uninstall` once the new build succeeds; a copy cargo installed from crates.io or git is left alone, with a warning that the two will drift. A symlink in the way is never overwritten: the install stops and prints the `rm` command that clears it. Each installed binary's hash is recorded under `~/.local/share/dbento`, so `make uninstall` removes only files it installed and that have not changed since, then the desktop entry and icons. On macOS only the binaries are installed. On Windows, or to install without `make`, run the two installs by hand:
 
     cargo install --locked --path crates/dbento-cli
     cargo install --locked --path crates/dbento-app
