@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use crate::support::{run, sr_root, text};
 use dbento_core::Session;
 use dbento_core::{ExecuteError, Limits, OnTruncate, SessionOptions};
-use dbento_testkit::{SURREAL_TAG, surreal_db, surreal_server};
+use dbento_testkit::{SURREAL_BETA_TAG, SURREAL_TAG, surreal_db, surreal_server};
 
 fn parked(max_rows: u64) -> Limits {
     let mut limits = Limits::default();
@@ -198,7 +198,7 @@ async fn a_stalled_stream_past_the_send_timeout_expires_when_resumed() {
 #[tokio::test]
 #[ignore = "slow: waits out the server's 30 s send timeout"]
 async fn a_stalled_stream_on_a_v4_beta_loses_the_session() {
-    let db = surreal_server("v4.0.0-beta.1", &[]).await;
+    let db = surreal_server(SURREAL_BETA_TAG, &[]).await;
     db.admin(HEAVY).await;
     let mut s = sr_root(&db, "", SessionOptions::default()).await;
     let failed = stalled(&mut s).await.unwrap();
