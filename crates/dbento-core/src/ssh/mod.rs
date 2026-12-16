@@ -7,6 +7,7 @@ use crate::{
 
 mod agent_target;
 mod auth;
+mod config_read;
 mod jump;
 mod kbd;
 mod known_hosts;
