@@ -1,4 +1,4 @@
-//! `dbento self-update` against a loopback feed: exit codes, `--check`, an unconfigured build
+//! `dbento update` against a loopback feed: exit codes, `--check`, an unconfigured build
 //! and the refusal to replace a build from source. The test binary never replaces itself.
 use crate::common::dbento;
 use base64::Engine as _;
@@ -52,13 +52,23 @@ async fn feed(key: &Key, version: &str) -> MockServer {
     server
 }
 
-/// Runs `dbento self-update <args>` off the runtime thread, so the loopback server keeps answering.
-async fn self_update(server: Option<&MockServer>, key: Option<&Key>, args: &[&str]) -> Output {
+/// Runs `dbento update <args>` off the runtime thread, so the loopback server keeps answering.
+async fn update(server: Option<&MockServer>, key: Option<&Key>, args: &[&str]) -> Output {
+    run_as("update", server, key, args).await
+}
+
+/// Runs `dbento <name> <args>`, so the old `self-update` spelling can be held to `update`.
+async fn run_as(
+    name: &str,
+    server: Option<&MockServer>,
+    key: Option<&Key>,
+    args: &[&str],
+) -> Output {
     let mut cmd = dbento();
     cmd.env_remove("DBENTO_UPDATE_MANIFEST_URL")
         .env_remove("DBENTO_TEST_UPDATE_KEYS")
         .env("DBENTO_TEST_NO_KEYCHAIN", "1")
-        .arg("self-update")
+        .arg(name)
         .args(args);
     if let Some(s) = server {
         cmd.env(
@@ -85,9 +95,32 @@ async fn artifact_requests(s: &MockServer) -> usize {
 
 #[tokio::test]
 async fn a_build_without_a_feed_fails_with_code_1() {
-    let out = self_update(None, None, &[]).await;
+    let out = update(None, None, &[]).await;
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(text(&out.stderr).contains("not configured"), "{out:?}");
+}
+
+#[tokio::test]
+async fn the_old_self_update_name_behaves_like_update() {
+    let new = update(None, None, &["--check"]).await;
+    let old = run_as("self-update", None, None, &["--check"]).await;
+    assert_eq!(old.status.code(), Some(1), "{old:?}");
+    assert_eq!(
+        (old.status.code(), text(&old.stdout), text(&old.stderr)),
+        (new.status.code(), text(&new.stdout), text(&new.stderr))
+    );
+}
+
+#[test]
+fn help_lists_update_and_hides_the_old_name() {
+    let out = dbento().arg("--help").output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let help = text(&out.stdout);
+    assert!(
+        help.lines().any(|l| l.trim_start().starts_with("update ")),
+        "{help}"
+    );
+    assert!(!help.contains("self-update"), "{help}");
 }
 
 #[tokio::test]
@@ -95,7 +128,7 @@ async fn an_older_release_is_up_to_date() {
     let key = Key::generate();
     let s = feed(&key, "0.0.1").await;
     for args in [&[][..], &["--check"][..]] {
-        let out = self_update(Some(&s), Some(&key), args).await;
+        let out = update(Some(&s), Some(&key), args).await;
         assert_eq!(out.status.code(), Some(0), "{args:?}: {out:?}");
         let up = format!("dbento {} is up to date", env!("CARGO_PKG_VERSION"));
         assert!(text(&out.stdout).contains(&up), "{out:?}");
@@ -111,7 +144,7 @@ async fn a_release_without_a_manifest_is_up_to_date() {
         .mount(&s)
         .await;
     for args in [&[][..], &["--check"][..]] {
-        let out = self_update(Some(&s), Some(&Key::generate()), args).await;
+        let out = update(Some(&s), Some(&Key::generate()), args).await;
         assert_eq!(out.status.code(), Some(0), "{args:?}: {out:?}");
         assert!(text(&out.stdout).contains("is up to date"), "{out:?}");
     }
@@ -121,7 +154,7 @@ async fn a_release_without_a_manifest_is_up_to_date() {
 async fn check_reports_a_newer_release_with_code_2() {
     let key = Key::generate();
     let s = feed(&key, "99.0.0").await;
-    let out = self_update(Some(&s), Some(&key), &["--check"]).await;
+    let out = update(Some(&s), Some(&key), &["--check"]).await;
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     let stdout = text(&out.stdout);
     assert!(stdout.contains("dbento 99.0.0 is available"), "{stdout}");
@@ -136,7 +169,7 @@ async fn a_build_from_source_is_never_replaced() {
     let bin = assert_cmd::cargo::cargo_bin("dbento");
     let before = std::fs::metadata(&bin).unwrap().modified().unwrap();
     for args in [&[][..], &["--yes"][..]] {
-        let out = self_update(Some(&s), Some(&key), args).await;
+        let out = update(Some(&s), Some(&key), args).await;
         assert_eq!(out.status.code(), Some(0), "{args:?}: {out:?}");
         let stdout = text(&out.stdout);
         assert!(stdout.contains("built from source"), "{stdout}");
@@ -150,7 +183,7 @@ async fn a_build_from_source_is_never_replaced() {
 async fn a_manifest_signed_by_another_key_fails_with_code_1() {
     let (signer, trusted) = (Key::generate(), Key::generate());
     let s = feed(&signer, "99.0.0").await;
-    let out = self_update(Some(&s), Some(&trusted), &["--check"]).await;
+    let out = update(Some(&s), Some(&trusted), &["--check"]).await;
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(text(&out.stderr).contains("unknown key"), "{out:?}");
 }
@@ -209,7 +242,7 @@ async fn notes_requests(s: &MockServer) -> usize {
 async fn the_notes_print_grouped_before_the_install_step() {
     let key = Key::generate();
     let s = feed_with_notes(&key, NOTES, listed(sha_hex(NOTES.as_bytes()))).await;
-    let out = self_update(Some(&s), Some(&key), &[]).await;
+    let out = update(Some(&s), Some(&key), &[]).await;
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(!out.stdout.contains(&0x1b), "an ESC reached stdout");
     let stdout = text(&out.stdout);
@@ -230,7 +263,7 @@ async fn the_notes_print_grouped_before_the_install_step() {
 async fn check_prints_no_notes_and_fetches_none() {
     let key = Key::generate();
     let s = feed_with_notes(&key, NOTES, listed(sha_hex(NOTES.as_bytes()))).await;
-    let out = self_update(Some(&s), Some(&key), &["--check"]).await;
+    let out = update(Some(&s), Some(&key), &["--check"]).await;
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     assert!(!text(&out.stdout).contains("What's new"));
     assert_eq!(notes_requests(&s).await, 0);
@@ -240,7 +273,7 @@ async fn check_prints_no_notes_and_fetches_none() {
 async fn notes_that_fail_their_hash_still_leave_the_offer() {
     let key = Key::generate();
     let s = feed_with_notes(&key, NOTES, listed("0".repeat(64))).await;
-    let out = self_update(Some(&s), Some(&key), &[]).await;
+    let out = update(Some(&s), Some(&key), &[]).await;
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let stdout = text(&out.stdout);
     assert!(stdout.contains("dbento 99.0.0 is available"), "{stdout}");
@@ -258,7 +291,7 @@ async fn an_invalid_notes_asset_prints_no_escape() {
         r#"{"url":"ftp://\u001b[31mx","size":1,"sha256":"ab"}"#.to_owned()
     })
     .await;
-    let out = self_update(Some(&s), Some(&key), &[]).await;
+    let out = update(Some(&s), Some(&key), &[]).await;
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(
         !out.stdout.contains(&0x1b),
