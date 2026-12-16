@@ -3,7 +3,7 @@
 CARGO ?= cargo
 # Build jobs for install and demo, low enough to leave room for other work on the machine.
 JOBS ?= 4
-# Install root for cargo, taken only from `make PREFIX=...`, never from the environment.
+# Install root (binaries in PREFIX/bin), taken only from `make PREFIX=...`, never from the environment.
 PREFIX :=
 # Extra cargo flags for the lint and test targets; CI passes `LOCKED=--locked` so a stale
 # Cargo.lock fails the gate, while a local `make check` may still refresh the lock.

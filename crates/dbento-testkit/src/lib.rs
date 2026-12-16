@@ -1102,6 +1102,8 @@ mod tests {
             format!("docker.io/valkey/valkey:{VALKEY_TAG}"),
             format!("docker.io/motoserver/moto:{MOTO_TAG}"),
             format!("docker.io/surrealdb/surrealdb:{SURREAL_TAG}"),
+            format!("docker.io/surrealdb/surrealdb:{SURREAL_OLD_TAG}"),
+            format!("docker.io/surrealdb/surrealdb:{SURREAL_BETA_TAG}"),
             SSHD_BASE.to_owned(),
         ]
         .into_iter()

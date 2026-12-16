@@ -129,7 +129,7 @@ This hides a column's values in place, and nothing else. It does not cover:
 - Shortcuts can be rebound in a `keymap.json`, which Settings (Ctrl+,) opens and reloads.
 - `dbento import datagrip`, `dbento import dbeaver` and `dbento import beekeeper` bring over connections and saved queries from DataGrip, DBeaver and Beekeeper Studio. SSH tunnels and their jump hosts come across too. Passwords and SSH secrets saved in DBeaver or Beekeeper Studio go to the keychain (`--no-secrets` skips them); DataGrip's are not imported, so store them with `dbento secret set`, and a DataGrip tunnel's SSH password with `dbento secret set <name> --ssh-password`. The report lists every secret still to set.
 - The app checks for a new release at most once a day, and Settings has a switch to turn that off and a Check now button (also Ctrl+K U, or "Check for updates" in the palette). A banner offers the release or lets you skip it, and its What's new button shows the notes of every release newer than yours; the download is verified against a signed manifest and installed when you quit. This works for the AppImage, the macOS `.app` and the Windows installer. The `.deb` and anything else under `/usr`, builds from source, and a copy running from the mounted disk image are left to you.
-- `dbento self-update` checks for a newer release and replaces a standalone `dbento` download in place; `--yes` skips the question, and `--check` only reports (it exits 2 when a release is available). The CLI that ships with the app updates with the app.
+- `dbento update` checks for a newer release and replaces a standalone `dbento` download in place; `--yes` skips the question, and `--check` only reports (it exits 2 when a release is available). The CLI that ships with the app updates with the app.
 - Try it from a checkout without a database server: `make demo` (see [Try the demo](#try-the-demo)).
 
 ## How it works
@@ -340,7 +340,7 @@ The release also holds files that only the updater downloads. It checks them aga
 
 ## Build from source
 
-You need Rust 1.100 or newer, a C and C++ compiler and libclang, and on Linux the system libraries listed in [CONTRIBUTING.md](CONTRIBUTING.md#requirements). From a checkout, `make` builds and installs `dbento` and `dbento-app`, and on Linux adds a desktop entry and the icon under `~/.local/share` (`make uninstall` removes them again). On Windows, or without `make`:
+You need Rust 1.100 or newer, a C and C++ compiler and libclang, and on Linux the system libraries listed in [CONTRIBUTING.md](CONTRIBUTING.md#requirements). From a checkout, `make` builds `dbento` and `dbento-app` and puts them in `~/.local/bin`, and on Linux adds a desktop entry and the icon under `~/.local/share`. If `~/.local/bin` is not on your `PATH`, it prints the line to add to your shell's startup file. A copy that an older `make` left in `~/.cargo/bin` is moved over once. It never overwrites a symlink, and `make uninstall` removes only the files `make` put there. On Windows, or without `make`:
 
     cargo install --locked --path crates/dbento-cli
     cargo install --locked --path crates/dbento-app

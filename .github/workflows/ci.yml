@@ -160,12 +160,12 @@ jobs:
         run: |
           ls /usr/share/vulkan/icd.d/
           test -n "$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -n 1)"
-      # gpui-pilot v0.15.8 (gpui-kit 0.13.0), pinned to the tag's commit; rust-cache keeps ~/.cargo/bin.
+      # gpui-pilot v0.15.13 (gpui-kit 0.13.0), pinned to the tag's commit; rust-cache keeps ~/.cargo/bin.
       - name: Install gpui-pilot
         run: >-
           cargo install --locked gpui-pilot
           --git https://github.com/PhongGuy/gpui-pilot
-          --rev dc63f22521d5439e9ca11eae79f7cbcfed2328b6
+          --rev 72d3addadfea962d46fe1d25303546f7183eacc2
       # Docker Hub rate-limits anonymous pulls from shared runners; pull the test images up front.
       - name: Pull test images
         run: scripts/pull-test-images.sh
@@ -208,10 +208,10 @@ jobs:
           update:: update_check:: update_config:: update_download::
           update_install:: update_install_kind:: update_manifest:: update_signature:: ssh_openssh_real:: ssh::agent_target:: outside:: job::
       # The CLI and app test builds take the test kit's DuckDB, so libduckdb compiles here under cl.exe.
-      - name: CLI self-update tests
+      - name: CLI update tests
         run: >-
           cargo test --locked -p dbento-cli --no-default-features --features dbento-core/keychain
-          --test integration -- cli_self_update::
+          --test integration -- cli_update::
       - name: App update, add-to-workspace and script-save tests
         run: >-
           cargo test --locked -p dbento-app --no-default-features --features dbento-core/keychain
