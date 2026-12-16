@@ -275,13 +275,22 @@ pub(crate) fn api_failed(e: &ApiError) -> Exit {
             Exit::SignedOut
         }
         ApiError::RateLimited { retry_after_secs } => {
-            match retry_after_secs {
-                Some(secs) => eprintln!("error: too many attempts; try again in {secs} s"),
-                None => eprintln!("error: too many attempts; try again later"),
-            }
+            eprintln!("error: {}", rate_limit_message(*retry_after_secs));
             Exit::Failed
         }
         _ => failed(e),
+    }
+}
+
+/// The longest server wait worth naming; a zero or longer one reads as "later".
+const NAMED_WAIT_MAX_SECS: u64 = 3600;
+
+fn rate_limit_message(retry_after_secs: Option<u64>) -> String {
+    match retry_after_secs {
+        Some(secs @ 1..=NAMED_WAIT_MAX_SECS) => {
+            format!("too many attempts; try again in {secs} s")
+        }
+        _ => "too many attempts; try again later".to_owned(),
     }
 }
 
@@ -354,4 +363,25 @@ pub(crate) fn token_store(paths: &StatePaths) -> Arc<dyn TokenStore> {
         return Arc::new(store);
     }
     Arc::new(LazyTokenKeychain::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rate_limit_message;
+
+    #[test]
+    fn a_usable_wait_is_named_and_a_zero_or_absurd_one_says_later() {
+        let later = "too many attempts; try again later";
+        assert_eq!(
+            rate_limit_message(Some(30)),
+            "too many attempts; try again in 30 s"
+        );
+        assert_eq!(
+            rate_limit_message(Some(3600)),
+            "too many attempts; try again in 3600 s"
+        );
+        for secs in [None, Some(0), Some(3601), Some(u64::MAX)] {
+            assert_eq!(rate_limit_message(secs), later, "{secs:?}");
+        }
+    }
 }
