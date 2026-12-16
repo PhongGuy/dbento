@@ -32,7 +32,9 @@ From a checkout, run:
 
     make
 
-This builds with 4 jobs (`make JOBS=8` for more) and installs `dbento` (the command line) and `dbento-app` (the desktop app) with `cargo install`. On Linux it also adds a desktop entry and the icon under `~/.local/share`. `make PREFIX=/some/dir` installs the binaries under `/some/dir/bin` instead, and `make uninstall` removes everything again. On macOS only the binaries are installed. On Windows, or to install without `make`, run the two installs by hand:
+This builds with 4 jobs (`make JOBS=8` for more) and installs `dbento` (the command line) and `dbento-app` (the desktop app) in `~/.local/bin`. On Linux it also adds a desktop entry and the icon under `~/.local/share`. `make PREFIX=/some/dir` installs the binaries under `/some/dir/bin` instead. When that folder is not on your `PATH`, the install prints the line to add for your shell.
+
+Earlier versions installed into `~/.cargo/bin` with `cargo install`. The first `make` after that removes the old copy there with `cargo uninstall` once the new build succeeds; a copy cargo installed from crates.io or git is left alone, with a warning that the two will drift. A symlink in the way is never overwritten: the install stops and prints the `rm` command that clears it. Each installed binary's hash is recorded under `~/.local/share/dbento`, so `make uninstall` removes only files it installed and that have not changed since, then the desktop entry and icons. On macOS only the binaries are installed. On Windows, or to install without `make`, run the two installs by hand:
 
     cargo install --locked --path crates/dbento-cli
     cargo install --locked --path crates/dbento-app
@@ -136,10 +138,10 @@ Open an issue with one of the templates: bug report, feature request, looks wron
 
 ## Pilot QA
 
-The pilot crate (`tools/dbento-pilot`) runs the app under [gpui-pilot](https://github.com/PhongGuy/gpui-pilot) v0.15.8. `make pilot-check` and `make screenshots` need the `gpui-pilot` server on your `PATH`, or `GPUI_PILOT_BIN` naming it. Install it with:
+The pilot crate (`tools/dbento-pilot`) runs the app under [gpui-pilot](https://github.com/PhongGuy/gpui-pilot) v0.15.13. `make pilot-check` and `make screenshots` need the `gpui-pilot` server on your `PATH`, or `GPUI_PILOT_BIN` naming it. Install it with:
 
 ```sh
-cargo install --locked --git https://github.com/PhongGuy/gpui-pilot --tag v0.15.8 gpui-pilot
+cargo install --locked --git https://github.com/PhongGuy/gpui-pilot --tag v0.15.13 gpui-pilot
 ```
 
 `gpui-pilot.toml` tells the pilot how to build and launch Dbento. Headless mode runs `tools/dbento-pilot` against a fresh data directory, with an optional workspace folder as the launch argument; `DBENTO_PILOT_THEME` (`dark`, `light` or `system`, through the launch's `env`) seeds the theme, and `light` is the only way to a light shot, since the headless host reports a dark system. Session mode runs the optimised `dbento-app` from the `timing` profile in a private KDE KWin session.
