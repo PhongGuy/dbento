@@ -1,7 +1,7 @@
 //! SurrealDB through `dbento query` and `dbento run`: units, the rolled-back note, the level
 //! and residual on stderr, the server warning and a saved `.surql` file.
 use crate::common::{dbento, write_tree};
-use dbento_testkit::{SrDb, surreal_db, surreal_server};
+use dbento_testkit::{SURREAL_BETA_TAG, SrDb, surreal_db, surreal_server};
 use serde_json::{Value, json};
 
 const SECRET: &str = "DBENTO_SECRET_TEST_SR";
@@ -121,7 +121,7 @@ async fn a_saved_surql_file_runs_its_let_unit() {
 
 #[tokio::test]
 async fn a_newer_server_prints_its_warning() {
-    let beta = surreal_server("v4.0.0-beta.1", &[]).await;
+    let beta = surreal_server(SURREAL_BETA_TAG, &[]).await;
     let ws = workspace(&beta, &[]);
     let (code, _, err) = dbento_in(&beta, &ws, &["query", "sr", "RETURN 1"]);
     assert_eq!(code, 0, "{err}");

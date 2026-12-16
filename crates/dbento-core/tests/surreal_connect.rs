@@ -2,7 +2,7 @@
 
 use crate::support::{sr_root, sr_try};
 use dbento_core::{ConnectError, Engine, Flavor, Session, SessionOptions};
-use dbento_testkit::{surreal_db, surreal_server, surreal_tls};
+use dbento_testkit::{SURREAL_BETA_TAG, SURREAL_OLD_TAG, surreal_db, surreal_server, surreal_tls};
 
 fn open_message(e: Result<Session, ConnectError>) -> String {
     match e {
@@ -49,7 +49,7 @@ async fn a_bad_password_names_what_to_check() {
 
 #[tokio::test]
 async fn a_server_below_the_floor_is_refused_by_version() {
-    let old = surreal_server("v3.2.6", &[]).await;
+    let old = surreal_server(SURREAL_OLD_TAG, &[]).await;
     let message =
         open_message(sr_try(&old, Some(("root", "root")), "", SessionOptions::default()).await);
     assert!(message.contains("3.2.6"), "{message}");
@@ -58,7 +58,7 @@ async fn a_server_below_the_floor_is_refused_by_version() {
 
 #[tokio::test]
 async fn a_beta_of_a_higher_major_connects_with_a_warning() {
-    let beta = surreal_server("v4.0.0-beta.1", &[]).await;
+    let beta = surreal_server(SURREAL_BETA_TAG, &[]).await;
     let s = sr_root(&beta, "", SessionOptions::default()).await;
     assert_eq!(s.server().unwrap().version, (4, 0, 0));
     let warning = s.server_warning().unwrap();
