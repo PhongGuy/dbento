@@ -42,8 +42,9 @@ use gpui_kit::{
     ClipboardItem, Context, Decorations, DismissEvent, Div, ElementId, Entity, EntityId,
     FocusHandle, Focusable as _, FontWeight, InteractiveElement, IntoElement,
     ModifiersChangedEvent, MouseButton, ParentElement, PathPromptOptions, Pixels, Render, Role,
-    ScrollHandle, SharedString, Size, Stateful, StatefulInteractiveElement, Styled, Subscription,
-    Task, TestSupportExt, WeakEntity, Window, div, img, px, transparent_black,
+    ScrollHandle, SharedString, Size, Stateful, StatefulInteractiveElement, StyleRefinement,
+    Styled, Subscription, Task, TestSupportExt, WeakEntity, Window, div, img, px,
+    transparent_black,
 };
 
 use crate::ai_check::{AiCheck, ai_check_ask, ask_ai_password, check_ai_access};
@@ -8305,6 +8306,15 @@ impl Render for Shell {
         }
         self.dock_width = shown;
         let dock = docked.map(|panel| {
+            // The value panel is cached so a grid scroll, which re-renders the shell, reuses
+            // its last frame. A reused frame drops accessibility nodes, so not while a11y is on.
+            let panel = if matches!(self.dock, Dock::Value) && !window.is_a11y_active() {
+                panel
+                    .cached(StyleRefinement::default().size_full())
+                    .into_any_element()
+            } else {
+                panel.into_any_element()
+            };
             resizable_panel()
                 .size(dock_width + GUTTER)
                 .size_range(PANEL_MIN..side_max)
