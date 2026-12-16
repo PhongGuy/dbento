@@ -410,26 +410,29 @@ mod reader_tests {
         stub.reply("GET", EVENTS, rate_limited(Some("1")));
         let (_stop, stop_rx) = mpsc::channel();
         let (_handle, rx) = reader_with(&stub, stop_rx, Duration::from_millis(1500));
+        until("first attempt", || stub.hits("GET", EVENTS) == 1);
+        // Plain 429s then grow the base to 640 ms, so only a reset makes the last reopen fast.
+        stub.reply("GET", EVENTS, rate_limited(None));
         until("second attempt", || stub.hits("GET", EVENTS) == 2);
         assert!(
             gap(&stub, 0) >= Duration::from_millis(950),
             "{:?}",
             gap(&stub, 0)
         );
+        until("sixth attempt", || stub.hits("GET", EVENTS) == 6);
         stub.reply("GET", EVENTS, Reply::Stream);
-        assert_eq!(next(&rx), Notice::Down);
-        assert_eq!(next(&rx), Notice::Down);
+        for _ in 0..6 {
+            assert_eq!(next(&rx), Notice::Down);
+        }
         assert_eq!(next(&rx), Notice::Connected);
-        until("first stream", || stub.hits("GET", EVENTS) == 3);
+        until("first stream", || stub.hits("GET", EVENTS) == 7);
+        let closed = Instant::now();
         stub.close_streams();
         assert_eq!(next(&rx), Notice::Down);
         assert_eq!(next(&rx), Notice::Connected);
-        until("second stream", || stub.hits("GET", EVENTS) == 4);
-        assert!(
-            gap(&stub, 2) < Duration::from_millis(500),
-            "{:?}",
-            gap(&stub, 2)
-        );
+        until("second stream", || stub.hits("GET", EVENTS) == 8);
+        let reopened = stub.hit_times("GET", EVENTS)[7] - closed;
+        assert!(reopened < Duration::from_millis(300), "{reopened:?}");
     }
 
     #[test]
