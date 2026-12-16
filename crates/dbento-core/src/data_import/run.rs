@@ -145,7 +145,7 @@ pub enum ImportError {
     /// The mapping does not fit the file or the table.
     #[error(transparent)]
     Mapping(#[from] MapError),
-    /// The file could not be opened, or the options cannot read it.
+    /// The file could not be opened, the options cannot read it, or the problem is the whole file's.
     #[error("{0}")]
     File(ReadError),
     /// The file holds no data record.
