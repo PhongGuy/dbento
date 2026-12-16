@@ -107,6 +107,7 @@ fn the_dialog_theme_switches_the_window_and_keeps_the_fonts(cx: &mut TestAppCont
 fn escape_in_the_font_picker_closes_only_the_list(cx: &mut TestAppContext) {
     let o = launched(cx, "", "");
     click_id(cx, o.win, "rail-settings");
+    click_id(cx, o.win, "settings-nav-fonts");
     click_id(cx, o.win, "settings-ui-font-family");
     assert!(present(cx, o.win, "settings-ui-font-search"));
     press(cx, o.win, "escape");
@@ -143,6 +144,7 @@ fn settings_wait_while_another_dialog_is_open(cx: &mut TestAppContext) {
 fn enter_in_a_size_field_clamps_in_place_and_keeps_the_dialog(cx: &mut TestAppContext) {
     let o = launched(cx, "", "");
     click_id(cx, o.win, "rail-settings");
+    click_id(cx, o.win, "settings-nav-fonts");
     let view = o
         .shell
         .read_with(cx, |s, _| s.settings_view().unwrap().clone());
