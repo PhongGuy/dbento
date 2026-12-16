@@ -982,8 +982,13 @@ mod tests {
 
     #[test]
     fn open_is_listed_in_help() {
-        let help = Cli::command().render_help().to_string();
-        assert!(help.contains("open"), "{help}");
+        let cli = Cli::command();
+        let open = cli
+            .get_subcommands()
+            .find(|c| c.get_name() == "open")
+            .expect("an open subcommand");
+        assert!(!open.is_hide_set());
+        assert!(open.get_about().is_some());
     }
 
     #[cfg(unix)]

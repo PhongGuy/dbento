@@ -422,7 +422,7 @@ From the command line, `dbento <path>` opens a workspace folder, a database file
 
 ```sh
 dbento ~/my-databases
-dbento open run.sql    # the same, for a path named like a dbento command
+dbento open run        # a file named like a dbento command
 dbento open -- -x.sql  # a path that starts with a hyphen
 ```
 

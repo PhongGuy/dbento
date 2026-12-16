@@ -29,11 +29,38 @@ fn a_second_path_is_refused() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
-    assert!(
-        stderr(&out).contains("exactly one path"),
-        "{}",
-        stderr(&out)
-    );
+    let err = stderr(&out);
+    assert!(err.contains("exactly one path, got 1 more"), "{err}");
+    assert!(!err.contains("b.sql"), "{err}");
+}
+
+#[test]
+fn a_mistyped_subcommand_keeps_the_hint_and_never_echoes_later_words() {
+    let dir = write_tree(&[]);
+    let out = dbento()
+        .current_dir(dir.path())
+        .args(["qurey", "app", "select 1"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("did you mean 'query'?"), "{err}");
+    assert!(!err.contains("app"), "{err}");
+    assert!(!err.contains("select 1"), "{err}");
+}
+
+#[test]
+fn a_mistyped_secret_command_does_not_print_the_secret() {
+    let dir = write_tree(&[]);
+    let out = dbento()
+        .current_dir(dir.path())
+        .args(["secrte", "set", "app", "hunter2"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("did you mean 'secret'?"), "{err}");
+    assert!(!err.contains("hunter2"), "{err}");
 }
 
 #[test]

@@ -39,7 +39,7 @@ pub(crate) struct LaunchPlan {
 #[derive(Debug)]
 pub(crate) enum OpenError {
     WorkspaceFlag,
-    ExtraArguments(Vec<OsString>),
+    ExtraArguments(usize),
     NoSuchFileOrCommand {
         arg: OsString,
         suggestion: Option<String>,
@@ -58,14 +58,11 @@ impl std::fmt::Display for OpenError {
                 f,
                 "--workspace does not go with a path to open; the app finds the workspace itself"
             ),
-            OpenError::ExtraArguments(rest) => {
-                let rest: Vec<_> = rest.iter().map(|a| a.to_string_lossy()).collect();
-                write!(
-                    f,
-                    "`dbento <path>` takes exactly one path, not also {}; see `dbento --help`",
-                    rest.join(" ")
-                )
-            }
+            // Later words are counted, never quoted: they may hold a pasted secret.
+            OpenError::ExtraArguments(more) => write!(
+                f,
+                "`dbento <path>` takes exactly one path, got {more} more; see `dbento --help`"
+            ),
             OpenError::NoSuchFileOrCommand { arg, suggestion } => {
                 write!(f, "no such file or command '{}'", arg.to_string_lossy())?;
                 match suggestion {
@@ -196,6 +193,7 @@ pub(crate) fn plan_launch(
     // process; APPIMAGE alone may be left over from a parent that was one.
     let set = |name| env(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     if let (Some(image), Some(dir)) = (set("APPIMAGE"), set("APPDIR"))
+        && image.is_absolute()
         && dir.is_absolute()
         && exe.starts_with(&dir)
     {
@@ -288,10 +286,8 @@ pub(crate) fn open_word<'a>(
     let [word, rest @ ..] = words else {
         return Err(OpenError::NotFound(PathBuf::new()));
     };
-    if !rest.is_empty() {
-        return Err(OpenError::ExtraArguments(rest.to_vec()));
-    }
-    // The word may have been meant as a subcommand, so a missing path says both.
+    // The word may have been meant as a subcommand, so a missing path says both, whatever
+    // follows it; extra words are refused only once the first is known to be a path.
     let target = resolve_target(word).map_err(|e| match e {
         OpenError::NotFound(_) => OpenError::NoSuchFileOrCommand {
             arg: word.clone(),
@@ -299,6 +295,9 @@ pub(crate) fn open_word<'a>(
         },
         other => other,
     })?;
+    if !rest.is_empty() {
+        return Err(OpenError::ExtraArguments(rest.len()));
+    }
     launch(&target)
 }
 
@@ -398,6 +397,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plan.program, sibling);
+    }
+
+    #[test]
+    fn a_relative_appimage_is_ignored() {
+        let exe = abs("tmp/.mount_x/usr/bin/dbento");
+        let env = env_of(&[
+            ("APPIMAGE", "Dbento.AppImage".into()),
+            ("APPDIR", abs("tmp/.mount_x").into()),
+        ]);
+        let sibling = abs("tmp/.mount_x/usr/bin/dbento-app");
+        let plan = plan_launch(
+            &exe,
+            &target(),
+            env,
+            Os::Linux,
+            exes(std::slice::from_ref(&sibling)),
+        )
+        .unwrap();
+        assert_eq!(plan.program, sibling);
+    }
+
+    #[test]
+    fn extra_words_are_counted_and_never_quoted() {
+        let message = OpenError::ExtraArguments(2).to_string();
+        assert!(
+            message.contains("exactly one path, got 2 more"),
+            "{message}"
+        );
     }
 
     #[test]
