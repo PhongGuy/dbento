@@ -458,3 +458,107 @@ fn the_sidebar_narrows_in_a_small_window(cx: &mut TestAppContext) {
     cx.simulate_window_resize(d.win, size(px(1000.), px(1000.)));
     assert!((width_of(cx, &d, "settings-sidebar") - 184.).abs() < 0.5);
 }
+
+fn query(cx: &mut TestAppContext, d: &D) -> String {
+    d.view.read_with(cx, |v, cx| v.query(cx))
+}
+fn set_query(cx: &mut TestAppContext, d: &D, text: &str) {
+    let view = d.view.clone();
+    cx.update_window(d.win, |_, w, cx| {
+        view.update(cx, |v, cx| v.set_query(text, w, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_query_shows_the_matching_live_rows_across_pages(cx: &mut TestAppContext) {
+    let d = dialog(cx);
+    set_query(cx, &d, "font");
+    for key in ["ui-font", "editor-font", "grid-font"] {
+        assert!(present(cx, d.win, format!("settings-row-{key}")), "{key}");
+    }
+    assert!(!present(cx, d.win, "settings-row-theme"));
+    assert!(
+        !present(cx, d.win, "settings-page-appearance"),
+        "results replace the page"
+    );
+    assert_eq!(
+        label_of(cx, d.win, "settings-nav-fonts-count").as_deref(),
+        Some("3")
+    );
+    assert!(!present(cx, d.win, "settings-nav-appearance-count"));
+    click_id(cx, d.win, "settings-ui-font-family");
+    assert_eq!(
+        d.view.read_with(cx, |v, _| v.open_picker()),
+        Some(FontTarget::Ui)
+    );
+}
+
+#[gpui_kit::test]
+fn a_value_changes_from_the_results(cx: &mut TestAppContext) {
+    let d = dialog(cx);
+    set_query(cx, &d, "density");
+    click_id(cx, d.win, "settings-density-compact");
+    assert_eq!(get(cx, &d).density, Density::Compact);
+}
+
+#[gpui_kit::test]
+fn a_keyboard_command_is_found_by_name(cx: &mut TestAppContext) {
+    let d = dialog(cx);
+    let n = cx
+        .update(|cx| dbento_app::keymap::commands(cx))
+        .iter()
+        .position(|(id, _, _)| *id == "app.open_settings")
+        .expect("the command exists");
+    set_query(cx, &d, "open settings");
+    assert!(present(cx, d.win, "settings-page-keyboard"));
+    assert!(present(cx, d.win, format!("settings-keymap-command-{n}")));
+}
+
+#[gpui_kit::test]
+fn no_match_says_so_and_clear_search_brings_the_page_back(cx: &mut TestAppContext) {
+    let d = dialog(cx);
+    set_query(cx, &d, "zzqqxx");
+    assert!(present(cx, d.win, "settings-search-empty"));
+    click_id(cx, d.win, "settings-search-empty-clear");
+    assert_eq!(query(cx, &d), "");
+    assert!(present(cx, d.win, "settings-page-appearance"));
+}
+
+#[gpui_kit::test]
+fn the_clear_button_and_a_page_click_end_the_search(cx: &mut TestAppContext) {
+    let d = dialog(cx);
+    assert!(
+        !present(cx, d.win, "settings-search-clear"),
+        "no text, no clear button"
+    );
+    set_query(cx, &d, "theme");
+    click_id(cx, d.win, "settings-search-clear");
+    assert_eq!(query(cx, &d), "");
+    set_query(cx, &d, "font");
+    click_id(cx, d.win, "settings-nav-updates");
+    assert_eq!(query(cx, &d), "");
+    assert_eq!(d.view.read_with(cx, |v, _| v.page()), SettingsPage::Updates);
+    assert!(present(cx, d.win, "settings-row-check-now"));
+}
+
+#[gpui_kit::test]
+fn escape_clears_the_query_and_the_font_list_keeps_it(cx: &mut TestAppContext) {
+    let d = dialog(cx);
+    cx.update_window(d.win, |_, w, cx| {
+        d.view.update(cx, |v, cx| v.focus_search(w, cx))
+    })
+    .unwrap();
+    type_text(cx, &d, "theme");
+    assert_eq!(query(cx, &d), "theme");
+    press(cx, &d, "enter");
+    assert_eq!(query(cx, &d), "theme", "Enter does nothing here");
+    press(cx, &d, "escape");
+    assert_eq!(query(cx, &d), "");
+    set_query(cx, &d, "font");
+    click_id(cx, d.win, "settings-ui-font-family");
+    press(cx, &d, "escape");
+    assert_eq!(d.view.read_with(cx, |v, _| v.open_picker()), None);
+    assert_eq!(query(cx, &d), "font", "the list's Escape leaves the query");
+}
