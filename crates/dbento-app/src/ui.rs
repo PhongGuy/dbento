@@ -509,8 +509,9 @@ pub fn shows_focus_ring(group_focused: bool, last_input_was_keyboard: bool) -> b
 
 /// A row of options; option `ix` has element id `ix`, role Tab, its label as aria label and
 /// `aria_selected(ix == selected)`; a click calls `on_select(&ix, ..)`. The row is one tab
-/// stop whose ring, after keyboard use, is the selected option's edge; while focused, Left/Up and Right/Down step the choice
-/// without wrapping and Home/End jump to the ends, each through `on_select`.
+/// stop whose ring, after keyboard use, is the selected option's edge; while focused, Left/Up
+/// and Right/Down step the choice without wrapping and Home/End jump to the ends, each through
+/// `on_select`.
 pub fn segmented(
     id: impl Into<ElementId>,
     labels: &[&'static str],
