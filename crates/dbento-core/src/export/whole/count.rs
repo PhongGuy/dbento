@@ -2,10 +2,11 @@
 //! streams past and then dropped.
 
 use super::{
-    Availability, Disarm, End, ExportCancel, ExportProgress, Pumped, Want, failed, pump, restore,
-    whole_result_export,
+    Availability, Disarm, End, ExportCancel, ExportProgress, Pumped, Scalar, Sink, Want, failed,
+    pump, restore, whole_result_export,
 };
 use crate::export::{ExportError, ExportRefusal};
+use crate::rowedit::{Browse, BrowseError, EditTarget, browse_count_sql};
 use crate::{Engine, ExecuteError, ParamValues, ReadOnlyEnforcement, Session, Writes};
 
 /// Whether a result count may re-run a statement: as `whole_result_export`, but never on
@@ -36,6 +37,8 @@ fn never_counts(engine: Engine) -> bool {
 pub struct CountJob {
     sql: String,
     params: ParamValues,
+    /// The statement returns the count itself as its one cell.
+    scalar: bool,
 }
 
 impl CountJob {
@@ -44,6 +47,25 @@ impl CountJob {
         Self {
             sql: sql.into(),
             params: ParamValues::default(),
+            scalar: false,
+        }
+    }
+
+    /// Counts `browse` on `target` with one `count(*)`; fails as `browse_count_sql` does.
+    pub fn browse(target: &EditTarget, browse: &Browse) -> Result<Self, BrowseError> {
+        browse_count_sql(target, browse).map(Self::scalar_sql)
+    }
+
+    /// Reads the count from `sql`'s one cell, so a test can feed the scalar path any shape.
+    #[cfg(test)]
+    pub(crate) fn scalar(sql: impl Into<String>) -> Self {
+        Self::scalar_sql(sql.into())
+    }
+
+    fn scalar_sql(sql: String) -> Self {
+        Self {
+            scalar: true,
+            ..Self::new(sql)
         }
     }
 
@@ -86,6 +108,9 @@ pub enum CountError {
     /// The statement failed.
     #[error("{0}")]
     Execute(ExecuteError),
+    /// A browse count's one cell was not a non-negative whole number.
+    #[error("the count was not a whole number")]
+    NotACount,
     /// The connection went away mid-count.
     #[error("the session was lost: {0}")]
     SessionLost(ExecuteError),
@@ -141,7 +166,7 @@ pub async fn count_statement(
         session,
         &job.sql,
         &job.params,
-        Want::Count,
+        Want::Count { scalar: job.scalar },
         &mode,
         cancel,
         &server,
@@ -152,12 +177,21 @@ pub async fn count_statement(
     if let Some(e) = restore(session, mode).await {
         return Err(CountError::SessionLost(e));
     }
-    let Pumped { rows, end, .. } = pumped.map_err(|e| counted(e, 0))?;
+    let Pumped { sink, rows, end } = pumped.map_err(|e| counted(e, 0))?;
     match end {
-        End::Finished { extra_results } if !cancel.is_cancelled() => Ok(CountSummary {
-            rows,
-            extra_results,
-        }),
+        End::Finished { extra_results } if !cancel.is_cancelled() => {
+            let rows = match sink {
+                Sink::Scalar(Scalar::Value(n)) => n,
+                Sink::Scalar(Scalar::Empty | Scalar::NotACount) => {
+                    return Err(CountError::NotACount);
+                }
+                Sink::Count | Sink::File { .. } => rows,
+            };
+            Ok(CountSummary {
+                rows,
+                extra_results,
+            })
+        }
         End::Finished { .. } | End::Cancelled | End::Full | End::WriterGone => {
             Err(CountError::Cancelled { rows })
         }

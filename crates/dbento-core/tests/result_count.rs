@@ -7,6 +7,7 @@ use crate::support::{Cell, MANY, my_fixtures, pg_fixture, run, sqlite_fixture};
 use dbento_core::export::{
     CountError, CountJob, CountRefusal, CountSummary, ExportCancel, ExportProgress, count_statement,
 };
+use dbento_core::{Browse, BrowseError, Sort};
 use dbento_core::{
     ExecuteError, Limits, ParamName, ParamValue, ParamValues, Session, SessionOptions,
 };
@@ -295,4 +296,59 @@ async fn a_redis_session_is_refused_before_its_read_only_setup() {
     crate::support::read(&mut s, "MULTI").await;
     let r = count(&mut s, CountJob::new("GET str")).await;
     assert_eq!(refusal(&r), Some(CountRefusal::Engine), "{r:?}");
+}
+
+#[tokio::test]
+async fn a_sqlite_browse_count_is_one_scalar_of_the_filtered_rows() {
+    let fx = sqlite_fixture(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT); \
+         WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 2500) \
+         INSERT INTO t SELECT x, 'n' || x FROM r",
+        "",
+    );
+    let target = fx.target("t").await;
+    let browse = Browse::new(
+        Some("id > 100 -- trailing".to_owned()),
+        Some(Sort::new("name", true)),
+    );
+    let mut s = fx.session(SessionOptions::default()).await;
+    let summary = count(&mut s, CountJob::browse(&target, &browse).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(summary.rows, 2400);
+    let hostile = Browse::new(Some("1=1; DELETE FROM t".to_owned()), None);
+    assert_eq!(
+        CountJob::browse(&target, &hostile).err(),
+        Some(BrowseError::MultipleStatements)
+    );
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 2500);
+}
+
+#[tokio::test]
+async fn a_postgres_browse_count_of_a_parent_counts_only_its_own_rows() {
+    let fx = pg_fixture("").await;
+    let setup = "CREATE TABLE par(a int); CREATE TABLE kid() INHERITS (par); \
+        INSERT INTO par VALUES (1), (2); INSERT INTO kid VALUES (3)";
+    fx.db.admin().await.batch_execute(setup).await.unwrap();
+    let par = fx.target("public", "par").await;
+    assert!(par.only());
+    let mut s = fx.session(SessionOptions::default()).await;
+    let all = count(&mut s, CountJob::browse(&par, &Browse::default()).unwrap()).await;
+    assert_eq!(all.unwrap().rows, 2);
+    let filtered = Browse::new(Some("a > 1".to_owned()), None);
+    let some = count(&mut s, CountJob::browse(&par, &filtered).unwrap()).await;
+    assert_eq!(some.unwrap().rows, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mysql_browse_count_reads_its_scalar_on_every_matrix_server() {
+    for (label, fx) in my_fixtures("").await {
+        fx.exec("CREATE TABLE t (a INT PRIMARY KEY); INSERT INTO t VALUES (1), (2), (3)")
+            .await;
+        let target = fx.target("t").await;
+        let mut s = fx.session(SessionOptions::default()).await;
+        let browse = Browse::new(Some("`a` > 1".to_owned()), None);
+        let r = count(&mut s, CountJob::browse(&target, &browse).unwrap()).await;
+        assert_eq!(r.as_ref().map(|c| c.rows).ok(), Some(2), "{label}: {r:?}");
+    }
 }

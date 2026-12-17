@@ -15,8 +15,8 @@ use super::RowWritten;
 use super::{ExportError, ExportFormat, ExportOptions, ExportRefusal, ExportSummary, ExportWriter};
 use crate::session::ReadOnlyMode;
 use crate::{
-    CancelHandle, ColumnInfo, Engine, ExecuteError, Limits, ParamValues, ReadOnlyEnforcement,
-    ResultBatch, Session, Writes,
+    CancelHandle, CellRef, ColumnInfo, Engine, ExecuteError, Limits, ParamValues,
+    ReadOnlyEnforcement, ResultBatch, Session, Writes,
 };
 
 mod count;
@@ -317,6 +317,33 @@ enum Sink {
     },
     /// A counter: the loop's row tally is the answer, so each batch is dropped as it arrives.
     Count,
+    /// A scalar count: the statement's one cell is the answer.
+    Scalar(Scalar),
+}
+
+/// What a scalar count has read so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scalar {
+    /// No row yet.
+    Empty,
+    /// The sole cell of the sole row, a non-negative whole number.
+    Value(u64),
+    /// Anything else: another row, another column, or a cell that is no count.
+    NotACount,
+}
+
+impl Scalar {
+    /// The state after `batch`: only one row of one column holding a `u64` is a count.
+    fn read(self, batch: &ResultBatch) -> Self {
+        match (self, batch.len()) {
+            (state, 0) => state,
+            (Scalar::Empty, 1) if batch.column_count() == 1 => match batch.cell(0, 0) {
+                CellRef::Text(t) => t.parse().map_or(Scalar::NotACount, Scalar::Value),
+                CellRef::Null | CellRef::Bytes(_) => Scalar::NotACount,
+            },
+            _ => Scalar::NotACount,
+        }
+    }
 }
 
 impl Sink {
@@ -324,15 +351,19 @@ impl Sink {
     fn is_full(&self) -> bool {
         match self {
             Sink::File { full, .. } => full.load(Ordering::SeqCst),
-            Sink::Count => false,
+            Sink::Count | Sink::Scalar(_) => false,
         }
     }
 
     /// Hands `batch` on; false when the sink has gone away.
-    async fn feed(&self, batch: ResultBatch) -> bool {
+    async fn feed(&mut self, batch: ResultBatch) -> bool {
         match self {
             Sink::File { tx, .. } => tx.send(ToWriter::Rows(Box::new(batch))).await.is_ok(),
             Sink::Count => true,
+            Sink::Scalar(state) => {
+                *state = state.read(&batch);
+                true
+            }
         }
     }
 }
@@ -348,7 +379,7 @@ impl Pumped {
     async fn discard(self) {
         match self.sink {
             Sink::File { tx, writer, .. } => discard(tx, writer).await,
-            Sink::Count => {}
+            Sink::Count | Sink::Scalar(_) => {}
         }
     }
 }
@@ -378,8 +409,9 @@ async fn written(
 enum Want<'a> {
     /// Write every row to the job's file.
     File(&'a ExportJob),
-    /// Count the rows and keep none of them.
-    Count,
+    /// Count the rows and keep none of them, or with `scalar` read the count from the
+    /// statement's one cell.
+    Count { scalar: bool },
 }
 
 /// Runs `sql` with `params` in `mode` and feeds its batches to the sink `want` asks for.
@@ -447,7 +479,7 @@ async fn pump(
     if columns.is_empty() {
         return Err(ExportError::Refused(ExportRefusal::NoColumns));
     }
-    let sink = match want {
+    let mut sink = match want {
         Want::File(job) => {
             if let (ExportFormat::Insert(_), Some(expect)) = (&job.format, &job.expect)
                 && !columns
@@ -474,8 +506,11 @@ async fn pump(
             let writer = tokio::task::spawn_blocking(move || file.run(rx));
             Sink::File { tx, writer, full }
         }
-        Want::Count => Sink::Count,
+        Want::Count { scalar: false } => Sink::Count,
+        Want::Count { scalar: true } => Sink::Scalar(Scalar::Empty),
     };
+    // A scalar count's tally is one row, so it has no progress worth reporting.
+    let reports = !matches!(sink, Sink::Scalar(_));
     let mut rows = 0u64;
     let mut reported: Option<Instant> = None;
     let end = loop {
@@ -492,7 +527,7 @@ async fn pump(
                     break End::WriterGone;
                 }
                 rows += n;
-                if reported.is_none_or(|at| at.elapsed() >= PROGRESS_EVERY) {
+                if reports && reported.is_none_or(|at| at.elapsed() >= PROGRESS_EVERY) {
                     progress(ExportProgress { rows });
                     reported = Some(Instant::now());
                 }

@@ -1,7 +1,10 @@
 //! The read-only re-run a whole-result export rests on, and which sessions are offered it.
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::{
-    ARG_PRAGMAS, Availability, BARE_PRAGMAS, ExportCancel, ExportJob, ExportProgress,
-    export_statement, names_pragma, pragma_admitted, result_count, whole_result_export,
+    ARG_PRAGMAS, Availability, BARE_PRAGMAS, CountError, CountJob, ExportCancel, ExportJob,
+    ExportProgress, count_statement, export_statement, names_pragma, pragma_admitted, result_count,
+    whole_result_export,
 };
 use crate::export::{ExportCut, ExportError, ExportFormat, ExportOptions, ExportRefusal};
 use crate::session::ReadOnlyMode;
@@ -460,5 +463,39 @@ fn a_count_is_offered_where_an_export_is_except_on_document_and_key_value_stores
                 );
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn a_scalar_count_reads_one_whole_number_and_nothing_else() {
+    let (_dir, ws) = lite("CREATE TABLE t(a)");
+    let mut s = lite_session(&ws, SessionOptions::default()).await;
+    let seen = AtomicU64::new(0);
+    let tick = |p: ExportProgress| {
+        seen.fetch_max(p.rows, Ordering::SeqCst);
+    };
+    let r = count_statement(
+        &mut s,
+        CountJob::scalar("SELECT 2400"),
+        &ExportCancel::new(),
+        &tick,
+    )
+    .await;
+    assert_eq!(r.unwrap().rows, 2400);
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        0,
+        "a scalar count reports no progress"
+    );
+    for sql in [
+        "SELECT 'x'",
+        "SELECT -1",
+        "SELECT NULL",
+        "SELECT 1, 2",
+        "SELECT 5 UNION ALL SELECT 6",
+        "SELECT 1 WHERE 0",
+    ] {
+        let r = count_statement(&mut s, CountJob::scalar(sql), &ExportCancel::new(), &quiet).await;
+        assert!(matches!(r, Err(CountError::NotACount)), "{sql}: {r:?}");
     }
 }

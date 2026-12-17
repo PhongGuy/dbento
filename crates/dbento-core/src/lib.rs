@@ -227,7 +227,7 @@ mod rowedit;
 pub use rowedit::{
     Applied, ApplyError, BatchError, Browse, BrowseError, Change, ChangeOutcome, EditBatch,
     EditColumn, EditTarget, EditValue, Keyset, NotEditable, RereadError, RowKey, Sort, apply,
-    apply_with, browse_sql, check_filter, key_filter, render_sql, reread,
+    apply_with, browse_count_sql, browse_sql, check_filter, key_filter, render_sql, reread,
 };
 
 pub mod import;
