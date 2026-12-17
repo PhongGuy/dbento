@@ -1,7 +1,8 @@
-//! The Settings dialog's view: a sidebar of pages beside the selected page. The pages hold
-//! the theme and density segments, a family picker and size field for each of the UI, editor
-//! and grid fonts, the keymap file with its problems and commands, and the update check.
-//! Every settings change goes straight to the settings store.
+//! The Settings dialog's view: a search field and a sidebar of pages beside the selected page.
+//! The pages hold the theme and density segments, a family picker and size field for each of
+//! the UI, editor and grid fonts, the keymap file with its problems and commands, and the
+//! update check. A query replaces the page with every matching setting and command, grouped
+//! by page and live. Every settings change goes straight to the settings store.
 
 use std::ops::RangeInclusive;
 
@@ -152,6 +153,8 @@ const COMMAND_ID_WIDTH: f32 = 220.;
 // Below this window width the sidebar narrows and each row stacks its control under its label.
 const NARROW_BELOW: f32 = 720.;
 const CONTROL_MAX: f32 = 300.;
+// One row of `keymap::commands`: its id, its name and its effective keys.
+type Command = (&'static str, &'static str, Vec<SharedString>);
 
 /// The Settings dialog's content, over the installed settings store.
 pub struct SettingsView {
@@ -287,7 +290,7 @@ impl SettingsView {
     // An open family list stays only while its row is still on screen.
     fn query_changed(&mut self, cx: &mut Context<Self>) {
         if let Some(t) = self.picker {
-            let shown = match self.results(cx) {
+            let shown = match self.results(&keymap::commands(cx), cx) {
                 None => self.page == SettingsPage::Fonts,
                 Some(pages) => pages
                     .iter()
@@ -301,9 +304,8 @@ impl SettingsView {
         cx.notify();
     }
 
-    // The search over every setting and command, or None while the query is blank.
-    fn results(&self, cx: &App) -> Option<Vec<PageHits>> {
-        let commands = keymap::commands(cx);
+    // The search over every setting and `commands`, or None while the query is blank.
+    fn results(&self, commands: &[Command], cx: &App) -> Option<Vec<PageHits>> {
         let infos: Vec<CommandInfo<'_>> = commands
             .iter()
             .map(|(id, label, keys)| CommandInfo { id, label, keys })
@@ -1102,6 +1104,7 @@ impl SettingsView {
     fn results_view(
         &self,
         results: &[PageHits],
+        commands: &[Command],
         narrow: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1131,7 +1134,6 @@ impl SettingsView {
                 )
                 .into_any_element();
         }
-        let commands = keymap::commands(cx);
         let sections: Vec<AnyElement> = groups
             .into_iter()
             .map(|group| {
@@ -1213,10 +1215,11 @@ impl Render for SettingsView {
                 .text_color(theme::dim(cx))
                 .child(says)
         });
-        let results = self.results(cx);
+        let commands = keymap::commands(cx);
+        let results = self.results(&commands, cx);
         let sidebar = self.sidebar(narrow, results.as_deref(), window, cx);
         let page = match &results {
-            Some(r) => self.results_view(r, narrow, window, cx),
+            Some(r) => self.results_view(r, &commands, narrow, window, cx),
             None => self.page_view(narrow, window, cx),
         };
         let footer = confirm::footer(cx)
