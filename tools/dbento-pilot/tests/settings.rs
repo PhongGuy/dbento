@@ -66,6 +66,7 @@ async fn settings_apply_live_and_come_back_after_a_restart() {
     until(&pilot, "compact rows", |t| height_is(t, "row-0", 24.)).await;
     shot(&pilot, "settings-compact.png").await;
     // Grid 12 -> 14: ceil(17.5) + 8 = 26 beats the compact base, and differs from every default.
+    click(&pilot, "settings-nav-fonts").await;
     increment(&pilot, "settings-grid-font-size", 2).await;
     until(&pilot, "the font-driven row", |t| {
         height_is(t, "row-0", 26.)
@@ -77,6 +78,7 @@ async fn settings_apply_live_and_come_back_after_a_restart() {
     })
     .await;
     shot(&pilot, "settings-ui16.png").await;
+    click(&pilot, "settings-nav-appearance").await;
     click(&pilot, "settings-theme-light").await;
     pilot.ok("wait", json!({ "ms": 200 })).await;
     shot(&pilot, "settings-light.png").await;
@@ -146,6 +148,8 @@ async fn stepping_a_size_and_clicking_into_it_keeps_the_field_working() {
     })
     .await;
     let field = "settings-grid-font-size";
+    click(&pilot, "settings-nav-fonts").await;
+    until(&pilot, "the Fonts page", |t| find_node(t, field).is_some()).await;
     increment(&pilot, field, 1).await;
     click(&pilot, field).await;
     until(&pilot, "the stepped size", |t| {
@@ -181,6 +185,17 @@ async fn a_stepped_and_clicked_size_field_is_the_one_focused_node() {
         .ok("tree", json!({ "wait_for": { "id": ["title-search"] } }))
         .await;
     key(&pilot, "ctrl-,").await;
+    // The session tree carries few ids, so the Fonts page is picked by its tab's role and name;
+    // AT-SPI names a Tab role PageTab.
+    let fonts = json!({ "role": "PageTab", "name": "Fonts" });
+    until(&pilot, "the Fonts tab", |t| {
+        t["nodes"].as_array().is_some_and(|n| {
+            n.iter()
+                .any(|n| n["role"] == fonts["role"] && n["name"] == fonts["name"])
+        })
+    })
+    .await;
+    pilot.ok("click", json!({ "target": fonts })).await;
     let spin = |n: &Value| n["role"] == json!("SpinButton") && n["name"] == json!("Grid font size");
     let tree = until(&pilot, "the size field", |t| {
         t["nodes"].as_array().is_some_and(|n| n.iter().any(spin))
@@ -266,6 +281,11 @@ async fn the_family_list_keeps_full_height_rows_and_scrolls() {
         pilot.ok("launch", args).await;
         key(&pilot, "ctrl-,").await;
         until(&pilot, "the dialog", |t| {
+            find_node(t, "settings-nav-fonts").is_some()
+        })
+        .await;
+        click(&pilot, "settings-nav-fonts").await;
+        until(&pilot, "the Fonts page", |t| {
             find_node(t, "settings-ui-font-family").is_some()
         })
         .await;
@@ -327,5 +347,82 @@ async fn the_family_list_keeps_full_height_rows_and_scrolls() {
         }
         pilot.ok("close", json!({})).await;
         pilot.assert_bus_untouched();
+    }
+}
+
+/// Whether the element `id` is the selected option of its group.
+fn selected(tree: &Value, id: &str) -> bool {
+    find_node(tree, id).is_some_and(|n| n["selected"] == json!(true))
+}
+
+// Typing straight after Ctrl+, searches every page; the shots cover the wide and narrow layouts.
+#[tokio::test(flavor = "multi_thread")]
+async fn search_shows_matches_from_every_page_and_clears() {
+    for (width, height) in [(1280., 800.), (700., 600.)] {
+        let (ws, state) = (sqlite_workspace(), tempfile::tempdir().unwrap());
+        let pilot = Pilot::start().await;
+        let mut args = launch_args("headless", ws.path());
+        args["width"] = json!(width);
+        args["height"] = json!(height);
+        args["env"] = json!({ "DBENTO_STATE_DIR": state.path() });
+        pilot.ok("launch", args).await;
+        key(&pilot, "ctrl-,").await;
+        until(&pilot, "the dialog", |t| {
+            find_node(t, "settings-nav-appearance").is_some()
+        })
+        .await;
+        shot(&pilot, &format!("settings-appearance-{width}x{height}.png")).await;
+        pilot.ok("type", json!({ "text": "font" })).await;
+        let tree = until(&pilot, "font results", |t| {
+            find_node(t, "settings-row-ui-font").is_some()
+                && find_node(t, "settings-row-theme").is_none()
+        })
+        .await;
+        assert!(find_node(&tree, "settings-nav-fonts-count").is_some());
+        let dialog = bounds(&tree, "settings-dialog");
+        assert!(
+            dialog.x >= 0. && dialog.x + dialog.w <= width + 0.5,
+            "{dialog:?}"
+        );
+        shot(
+            &pilot,
+            &format!("settings-search-font-{width}x{height}.png"),
+        )
+        .await;
+        key(&pilot, "escape").await;
+        until(&pilot, "the page again", |t| {
+            find_node(t, "settings-row-theme").is_some()
+        })
+        .await;
+
+        // Keyboard only: Tab from the search field until Right moves the Theme row off System,
+        // which leaves the ring on the newly selected segment. The headless tree reports no
+        // focus, so each stop is probed with Right; a stop on the page list is stepped back.
+        if width == 1280. {
+            let mut tabs = 0;
+            loop {
+                tabs += 1;
+                assert!(tabs <= 20, "Tab never reached the Theme row");
+                key(&pilot, "tab").await;
+                key(&pilot, "right").await;
+                let tree = pilot.ok("tree", json!({})).await;
+                if selected(&tree, "settings-theme-dark") {
+                    break;
+                }
+                if !selected(&tree, "settings-nav-appearance") {
+                    key(&pilot, "left").await;
+                }
+            }
+            pilot.ok("wait", json!({ "ms": 200 })).await;
+            shot(&pilot, "settings-theme-keyboard-ring-1280x800.png").await;
+        }
+
+        click(&pilot, "settings-nav-keyboard").await;
+        until(&pilot, "keyboard page", |t| {
+            find_node(t, "settings-row-keymap-file").is_some()
+        })
+        .await;
+        shot(&pilot, &format!("settings-keyboard-{width}x{height}.png")).await;
+        assert_eq!(pilot.ok("close", json!({})).await["exit_code"], json!(0));
     }
 }

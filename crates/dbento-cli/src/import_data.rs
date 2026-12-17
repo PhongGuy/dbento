@@ -24,6 +24,7 @@ pub(crate) struct ImportDataArgs {
     /// The table to fill, as SCHEMA.NAME or a NAME in the connection's default schema.
     table: String,
     /// The file to read.
+    #[arg(value_hint = clap::ValueHint::FilePath)]
     file: PathBuf,
     /// The file's format; without it the extension decides, and CSV when it does not. `json`
     /// reads an array when the file starts with `[`, else one object per line.

@@ -11,7 +11,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, Size, ThemeStyled as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Icon, Sizable as _, Size, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -481,15 +481,15 @@ pub struct SegmentColors {
     pub text: Hsla,
 }
 
-/// The selected option sits on the selected-row fill with a `primary` edge, which reaches 3:1
-/// on the dialog's `popover` in both modes; the rest are bare muted labels.
+/// The selected option is a `primary` fill under `primary_foreground` text, its edge the
+/// same colour so only the fill marks it; the rest are bare muted labels.
 pub fn segment_colors(selected: bool, cx: &App) -> SegmentColors {
     let theme = cx.theme();
     if selected {
         SegmentColors {
-            fill: theme.list_active,
+            fill: theme.primary,
             border: theme.primary,
-            text: theme.foreground,
+            text: theme.primary_foreground,
         }
     } else {
         let clear = gpui_kit::transparent_black();
@@ -501,10 +501,17 @@ pub fn segment_colors(selected: bool, cx: &App) -> SegmentColors {
     }
 }
 
+/// Whether a picker shows its focus ring: only while it holds focus and the last input
+/// came from the keyboard, so a click marks the choice by fill alone.
+pub fn shows_focus_ring(group_focused: bool, last_input_was_keyboard: bool) -> bool {
+    group_focused && last_input_was_keyboard
+}
+
 /// A row of options; option `ix` has element id `ix`, role Tab, its label as aria label and
 /// `aria_selected(ix == selected)`; a click calls `on_select(&ix, ..)`. The row is one tab
-/// stop with the kit's focus ring; while focused, Left/Up and Right/Down step the choice
-/// without wrapping and Home/End jump to the ends, each through `on_select`.
+/// stop whose ring, after keyboard use, is the selected option's edge; while focused, Left/Up
+/// and Right/Down step the choice without wrapping and Home/End jump to the ends, each through
+/// `on_select`.
 pub fn segmented(
     id: impl Into<ElementId>,
     labels: &[&'static str],
@@ -605,7 +612,7 @@ pub struct Card {
 
 /// Cards `columns` per row; card `ix` has element id `ix`, role Tab, `label` as aria label
 /// and `aria_selected(ix == selected)`; click and keys (via `grid_step`) call `on_select`.
-/// Like [`segmented`] the grid is one tab stop with the kit's focus ring, and it fills its
+/// Like [`segmented`] the grid is one tab stop ringed on its selected card, and it fills its
 /// parent's width with equal columns.
 pub fn card_grid(
     id: impl Into<ElementId>,
@@ -619,7 +626,7 @@ pub fn card_grid(
     let id = id.into();
     let columns = columns.max(1);
     let focus = tab_stop(&id, window, cx);
-    let focused = focus.is_focused(window);
+    let ring = shows_focus_ring(focus.is_focused(window), window.last_input_was_keyboard());
     let theme = cx.theme();
     let (mono, dim) = (theme.mono_font_family.clone(), theme::dim(cx));
     let on_select = Rc::new(on_select);
@@ -628,7 +635,14 @@ pub fn card_grid(
         let colors = segment_colors(on, cx);
         let on_select = Rc::clone(&on_select);
         let (border, icon_color) = if on {
-            (colors.border, theme.primary)
+            (
+                if ring {
+                    theme.foreground
+                } else {
+                    colors.border
+                },
+                colors.text,
+            )
         } else {
             (theme.border, theme.muted_foreground)
         };
@@ -662,7 +676,7 @@ pub fn card_grid(
                     .flex_none()
                     .text_xs()
                     .font_family(mono.clone())
-                    .text_color(dim)
+                    .text_color(if on { colors.text } else { dim })
                     .child(card.hint),
             )
             .role(Role::Tab)
@@ -702,7 +716,6 @@ pub fn card_grid(
         .gap(px(CARD_GAP))
         .rounded(theme.radius)
         .children(rows)
-        .when(focused, |grid| grid.focus_ring_style(window, cx))
 }
 
 fn segmented_row(
@@ -714,12 +727,18 @@ fn segmented_row(
     cx: &mut App,
 ) -> ObservedElement<Stateful<Div>> {
     let focus = tab_stop(&id, window, cx);
-    let focused = focus.is_focused(window);
+    // The ring is the selected option's existing 1 px edge, so showing it never moves a pixel.
+    let ring = shows_focus_ring(focus.is_focused(window), window.last_input_was_keyboard());
     let theme = cx.theme();
     let on_select = Rc::new(on_select);
     let len = labels.len();
     let options = labels.into_iter().enumerate().map(|(ix, (option, label))| {
         let colors = segment_colors(ix == selected, cx);
+        let border = if ring && ix == selected {
+            theme.foreground
+        } else {
+            colors.border
+        };
         let on_select = Rc::clone(&on_select);
         div()
             .id(option)
@@ -729,7 +748,7 @@ fn segmented_row(
             .px_2p5()
             .rounded(theme.radius)
             .border_1()
-            .border_color(colors.border)
+            .border_color(border)
             .bg(colors.fill)
             .text_sm()
             .text_color(colors.text)
@@ -761,7 +780,6 @@ fn segmented_row(
         .border_1()
         .border_color(theme.border)
         .children(options)
-        .when(focused, |row| row.focus_ring_style(window, cx))
 }
 
 /// A section heading: SemiBold 11 px, uppercased, in dim.

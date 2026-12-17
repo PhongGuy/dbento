@@ -224,6 +224,7 @@ async fn the_banner_skip_and_the_settings_toggle() {
         find_node(t, "settings-dialog").is_some()
     })
     .await;
+    click(&pilot, "settings-nav-updates").await;
     click(&pilot, "settings-check-updates").await;
     wait_file(&state.path().join("settings.json"), "the toggle", |s| {
         s["check_for_updates"] == json!(false)
@@ -301,6 +302,7 @@ async fn check_now_in_settings_reports_once() {
         find_node(t, "settings-dialog").is_some()
     })
     .await;
+    click(&pilot, "settings-nav-updates").await;
     click(&pilot, "settings-check-now").await;
     until(&pilot, "the manual report", |t| {
         name(t, "settings-update-status")

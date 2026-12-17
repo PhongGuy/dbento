@@ -1,0 +1,240 @@
+//! The settings pages, a table of every setting on them, and the search over that table
+//! and the keyboard commands. Pure data and matching: no `App`, so the dialog and its tests
+//! share one source of truth for what a query finds.
+
+use gpui_kit::SharedString;
+use gpui_kit::assets::IconName;
+
+use crate::keymap::plus_keys;
+use crate::ui::Icons;
+
+/// One page of the settings sidebar.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingsPage {
+    /// Theme and density.
+    Appearance,
+    /// The interface, editor and grid fonts.
+    Fonts,
+    /// The keymap file and every command.
+    Keyboard,
+    /// The update checks.
+    Updates,
+}
+
+impl SettingsPage {
+    /// Every page, in sidebar order.
+    pub const ALL: [SettingsPage; 4] = [
+        SettingsPage::Appearance,
+        SettingsPage::Fonts,
+        SettingsPage::Keyboard,
+        SettingsPage::Updates,
+    ];
+
+    /// The page's id fragment, as in `settings-nav-{slug}`.
+    pub fn slug(self) -> &'static str {
+        match self {
+            SettingsPage::Appearance => "appearance",
+            SettingsPage::Fonts => "fonts",
+            SettingsPage::Keyboard => "keyboard",
+            SettingsPage::Updates => "updates",
+        }
+    }
+
+    /// The page's name in the sidebar and its header.
+    pub fn title(self) -> &'static str {
+        match self {
+            SettingsPage::Appearance => "Appearance",
+            SettingsPage::Fonts => "Fonts",
+            SettingsPage::Keyboard => "Keyboard",
+            SettingsPage::Updates => "Updates",
+        }
+    }
+
+    /// One line under the page header.
+    pub fn description(self) -> &'static str {
+        match self {
+            SettingsPage::Appearance => "How Dbento looks: theme and density.",
+            SettingsPage::Fonts => "Typefaces and sizes for the interface, editor and grids.",
+            SettingsPage::Keyboard => "Every command and the keys bound to it.",
+            SettingsPage::Updates => "How Dbento finds new versions.",
+        }
+    }
+
+    /// The sidebar icon.
+    pub fn icon(self) -> IconName {
+        match self {
+            SettingsPage::Appearance => Icons::SunMoon,
+            SettingsPage::Fonts => Icons::FileText,
+            SettingsPage::Keyboard => Icons::Key,
+            SettingsPage::Updates => Icons::Download,
+        }
+    }
+}
+
+/// One searchable setting row.
+#[non_exhaustive]
+#[derive(Debug, PartialEq, Eq)]
+pub struct SettingEntry {
+    /// The stable id fragment, unique across the table.
+    pub key: &'static str,
+    /// The page the row lives on.
+    pub page: SettingsPage,
+    /// The row's name.
+    pub label: &'static str,
+    /// One line under the name.
+    pub description: &'static str,
+    /// Extra words that find the row but are not shown.
+    pub keywords: &'static [&'static str],
+}
+
+/// Every setting row, in the order its page shows them.
+pub const ENTRIES: &[SettingEntry] = &[
+    SettingEntry {
+        key: "theme",
+        page: SettingsPage::Appearance,
+        label: "Theme",
+        description: "Follow the system, or always use dark or light.",
+        keywords: &["appearance", "dark", "light", "system", "mode", "color"],
+    },
+    SettingEntry {
+        key: "density",
+        page: SettingsPage::Appearance,
+        label: "Density",
+        description: "Row height and spacing in lists and grids.",
+        keywords: &["compact", "spacing", "rows", "padding"],
+    },
+    SettingEntry {
+        key: "ui-font",
+        page: SettingsPage::Fonts,
+        label: "Interface font",
+        description: "Used by menus, panels and dialogs.",
+        keywords: &["ui", "family", "size", "typeface"],
+    },
+    SettingEntry {
+        key: "editor-font",
+        page: SettingsPage::Fonts,
+        label: "Editor font",
+        description: "Used by the SQL editor.",
+        keywords: &["sql", "monospace", "family", "size", "code"],
+    },
+    SettingEntry {
+        key: "grid-font",
+        page: SettingsPage::Fonts,
+        label: "Grid font",
+        description: "Used by result grids.",
+        keywords: &["results", "table", "cells", "family", "size"],
+    },
+    SettingEntry {
+        key: "keymap-file",
+        page: SettingsPage::Keyboard,
+        label: "Keymap file",
+        description: "Change keys in this JSON file, then reload it.",
+        keywords: &["shortcuts", "keybindings", "json", "open", "reload", "path"],
+    },
+    SettingEntry {
+        key: "keymap-problems",
+        page: SettingsPage::Keyboard,
+        label: "Problems",
+        description: "What was wrong with the keymap file when it was last read.",
+        keywords: &["errors", "warnings", "keymap", "invalid"],
+    },
+    SettingEntry {
+        key: "check-updates",
+        page: SettingsPage::Updates,
+        label: "Check automatically",
+        description: "Look for a new version when Dbento starts.",
+        keywords: &["updates", "version", "release", "auto"],
+    },
+    SettingEntry {
+        key: "check-now",
+        page: SettingsPage::Updates,
+        label: "Check now",
+        description: "Look for a new version right away.",
+        keywords: &["updates", "version", "manual"],
+    },
+];
+
+/// The row in [`ENTRIES`] with this key.
+pub fn entry(key: &str) -> Option<&'static SettingEntry> {
+    ENTRIES.iter().find(|e| e.key == key)
+}
+
+/// A keyboard command as the search sees it.
+#[derive(Debug, Clone, Copy)]
+pub struct CommandInfo<'a> {
+    /// The command id, as in the keymap file.
+    pub id: &'a str,
+    /// The command's name.
+    pub label: &'a str,
+    /// The bound keys, in stored form.
+    pub keys: &'a [SharedString],
+}
+
+/// One search result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hit {
+    /// A setting row.
+    Setting(&'static SettingEntry),
+    /// An index into the commands slice given to [`search`].
+    Command(usize),
+}
+
+/// The results on one page.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PageHits {
+    /// The page.
+    pub page: SettingsPage,
+    /// Its matches, settings first.
+    pub hits: Vec<Hit>,
+}
+
+/// None for a blank query; otherwise one [`PageHits`] per page in [`SettingsPage::ALL`]
+/// order (hits may be empty), settings in [`ENTRIES`] order before commands in slice order.
+/// Every whitespace-separated term must be a case-insensitive substring of the haystack.
+/// Commands belong to [`SettingsPage::Keyboard`].
+pub fn search(query: &str, commands: &[CommandInfo<'_>]) -> Option<Vec<PageHits>> {
+    let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    if terms.is_empty() {
+        return None;
+    }
+    let matches = |haystack: &str| terms.iter().all(|t| haystack.contains(t.as_str()));
+
+    // Each haystack joins its fields with newlines, so a term never matches across two.
+    let mut pages: Vec<PageHits> = SettingsPage::ALL
+        .iter()
+        .map(|&page| PageHits {
+            page,
+            hits: Vec::new(),
+        })
+        .collect();
+    for page in &mut pages {
+        for e in ENTRIES.iter().filter(|e| e.page == page.page) {
+            let mut hay = [e.label, e.description, page.page.title()].join("\n");
+            for k in e.keywords {
+                hay.push('\n');
+                hay.push_str(k);
+            }
+            if matches(&hay.to_lowercase()) {
+                page.hits.push(Hit::Setting(e));
+            }
+        }
+        if page.page == SettingsPage::Keyboard {
+            for (i, c) in commands.iter().enumerate() {
+                // Keys match as stored, as the chip shows them, and spelled with "+", since
+                // the chip draws some keys as glyphs ("Ctrl+⏎") that nobody types.
+                let mut hay = [c.label, c.id].join("\n");
+                for k in c.keys {
+                    for form in [k.to_string(), plus_keys(k), k.replace('-', "+")] {
+                        hay.push('\n');
+                        hay.push_str(&form);
+                    }
+                }
+                if matches(&hay.to_lowercase()) {
+                    page.hits.push(Hit::Command(i));
+                }
+            }
+        }
+    }
+    Some(pages)
+}

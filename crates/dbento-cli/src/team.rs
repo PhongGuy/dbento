@@ -62,6 +62,7 @@ pub(crate) enum TeamCommand {
         /// The workspace as `team/slug`.
         name: String,
         /// The folder to clone into; it must be missing or empty.
+        #[arg(value_hint = clap::ValueHint::DirPath)]
         dir: PathBuf,
         /// The account, when several are signed in to the server.
         #[arg(long)]

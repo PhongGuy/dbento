@@ -1,27 +1,31 @@
-//! The Settings dialog's view: theme and density segments, a family picker and size field for
-//! each of the UI, editor and grid fonts, the update check, and the keymap file with its
-//! problems and commands.
-//! Every settings change goes straight to the settings store.
+//! The Settings dialog's view: a search field and a sidebar of pages beside the selected page.
+//! The pages hold the theme and density segments, a family picker and size field for each of
+//! the UI, editor and grid fonts, the keymap file with its problems and commands, and the
+//! update check. A query replaces the page with every matching setting and command, grouped
+//! by page and live. Every settings change goes straight to the settings store.
 
 use std::ops::RangeInclusive;
 
 use gpui_kit::base::actions::{Cancel, Confirm};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputEvent, InputState, NumberInput};
+use gpui_kit::component::input::{Escape, Input, InputEvent, InputState, NumberInput};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, Role,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
-    Window, div, px,
+    Focusable, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
+    Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    TestSupportExt as _, Window, div, px, relative,
 };
 
 use crate::confirm;
 use crate::keymap::{self, chip_keys};
 use crate::settings::{Density, EDITOR_SIZES, FontChoice, GRID_SIZES, Settings, UI_SIZES};
+use crate::settings_index::{
+    self, CommandInfo, ENTRIES, Hit, PageHits, SettingEntry, SettingsPage,
+};
 use crate::settings_store::{self, SettingsStore};
 use crate::theme::{self, Appearance};
 use crate::ui::{self, Icons, Notice, NoticeKind};
@@ -83,6 +87,15 @@ impl FontTarget {
         }
     }
 
+    // The key of this font's row in the settings table.
+    fn entry_key(self) -> &'static str {
+        match self {
+            FontTarget::Ui => "ui-font",
+            FontTarget::Editor => "editor-font",
+            FontTarget::Grid => "grid-font",
+        }
+    }
+
     fn id(self, part: &str) -> SharedString {
         format!("settings-{}-{part}", self.slug()).into()
     }
@@ -134,8 +147,12 @@ pub enum SettingsViewEvent {
 
 // The open list shows at most this many matches, so a large font catalogue stays cheap.
 const MAX_OPTIONS: usize = 50;
-const LABEL_WIDTH: f32 = 96.;
 const COMMAND_ID_WIDTH: f32 = 220.;
+// Below this window width the sidebar narrows and each row stacks its control under its label.
+const NARROW_BELOW: f32 = 720.;
+const CONTROL_MAX: f32 = 300.;
+// One row of `keymap::commands`: its id, its name and its effective keys.
+type Command = (&'static str, &'static str, Vec<SharedString>);
 
 /// The Settings dialog's content, over the installed settings store.
 pub struct SettingsView {
@@ -145,7 +162,10 @@ pub struct SettingsView {
     families: Vec<String>,
     sizes: [Entity<InputState>; 3],
     search: Entity<InputState>,
+    query: Entity<InputState>,
     picker: Option<FontTarget>,
+    page: SettingsPage,
+    nav_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -175,6 +195,7 @@ impl SettingsView {
             })
         });
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
         let mut subscriptions: Vec<Subscription> = FontTarget::ALL
             .iter()
             .map(|&t| {
@@ -186,6 +207,11 @@ impl SettingsView {
         subscriptions.push(cx.subscribe(&search, |_, _, e: &InputEvent, cx| {
             if matches!(e, InputEvent::Change) {
                 cx.notify();
+            }
+        }));
+        subscriptions.push(cx.subscribe(&query, |this, _, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change) {
+                this.query_changed(cx);
             }
         }));
         subscriptions.push(cx.observe_in(&store, window, |this, _, window, cx| {
@@ -203,7 +229,10 @@ impl SettingsView {
             installed,
             sizes,
             search,
+            query,
             picker: None,
+            page: SettingsPage::Appearance,
+            nav_focus: cx.focus_handle().tab_stop(true),
             _subscriptions: subscriptions,
         }
     }
@@ -216,6 +245,75 @@ impl SettingsView {
     /// The target whose family list is open, if any.
     pub fn open_picker(&self) -> Option<FontTarget> {
         self.picker
+    }
+
+    /// The page the sidebar has selected.
+    pub fn page(&self) -> SettingsPage {
+        self.page
+    }
+
+    /// Shows `page`; an open family list closes with the page it was on.
+    pub fn set_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
+        if self.page != page {
+            self.page = page;
+            self.picker = None;
+            cx.notify();
+        }
+    }
+
+    /// The settings search text.
+    pub fn query(&self, cx: &App) -> String {
+        self.query.read(cx).value().to_string()
+    }
+
+    /// Replaces the settings search text; a blank query shows the selected page again.
+    pub fn set_query(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.query
+            .update(cx, |s, cx| s.set_value(text.to_owned(), window, cx));
+        // `set_value` emits no change, so the view catches up here.
+        self.query_changed(cx);
+    }
+
+    /// Moves focus to the settings search field.
+    pub fn focus_search(&self, window: &mut Window, cx: &mut App) {
+        self.query.update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    fn clear_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.query.read(cx).value().is_empty() {
+            self.set_query("", window, cx);
+        }
+    }
+
+    // An open family list stays only while its row is still on screen.
+    fn query_changed(&mut self, cx: &mut Context<Self>) {
+        if let Some(t) = self.picker {
+            let shown = match self.results(&keymap::commands(cx), cx) {
+                None => self.page == SettingsPage::Fonts,
+                Some(pages) => pages
+                    .iter()
+                    .flat_map(|p| &p.hits)
+                    .any(|h| matches!(h, Hit::Setting(e) if e.key == t.entry_key())),
+            };
+            if !shown {
+                self.picker = None;
+            }
+        }
+        cx.notify();
+    }
+
+    // The search over every setting and `commands`, or None while the query is blank.
+    fn results(&self, commands: &[Command], cx: &App) -> Option<Vec<PageHits>> {
+        let infos: Vec<CommandInfo<'_>> = commands
+            .iter()
+            .map(|(id, label, keys)| CommandInfo { id, label, keys })
+            .collect();
+        settings_index::search(&self.query.read(cx).value(), &infos)
+    }
+
+    /// Moves focus to the page list, where Up, Down, Home and End switch pages.
+    pub fn focus_nav(&self, window: &mut Window, cx: &mut App) {
+        self.nav_focus.focus(window, cx);
     }
 
     // A typed or stepped value applies at once, clamped; Enter and blur then show the
@@ -299,23 +397,126 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn row(label: &'static str, control: impl IntoElement, cx: &App) -> AnyElement {
-        h_flex()
-            .gap_3()
-            .min_h(px(32.))
+    // Every setting is drawn by this one builder: its name and description on the left, the
+    // control right-aligned in at most CONTROL_MAX; a narrow window stacks the two.
+    fn row(entry: &SettingEntry, control: impl IntoElement, narrow: bool, cx: &App) -> AnyElement {
+        let text = v_flex()
+            .gap_0p5()
+            .min_w_0()
+            .child(div().text_size(px(13.)).child(entry.label))
             .child(
                 div()
-                    .w(px(LABEL_WIDTH))
-                    .flex_none()
-                    .text_sm()
+                    .text_xs()
                     .text_color(theme::dim(cx))
-                    .child(label),
-            )
-            .child(div().flex_1().min_w_0().child(control))
-            .into_any_element()
+                    .child(entry.description),
+            );
+        let row = div()
+            .id(SharedString::from(format!("settings-row-{}", entry.key)))
+            .role(Role::Group)
+            .aria_label(entry.label)
+            .test_support()
+            .flex()
+            .min_h(px(48.))
+            .py(px(10.))
+            .gap_4()
+            .border_b_1()
+            .border_color(cx.theme().border.opacity(0.6));
+        if narrow {
+            row.flex_col()
+                .gap_2()
+                .child(text)
+                .child(h_flex().w_full().min_w_0().child(control))
+                .into_any_element()
+        } else {
+            row.items_center()
+                .child(text.flex_1())
+                .child(
+                    // Half the row at most, so a narrow dialog still leaves the label room.
+                    h_flex()
+                        .flex_none()
+                        .min_w_0()
+                        .w(relative(0.5))
+                        .max_w(px(CONTROL_MAX))
+                        .justify_end()
+                        .child(control),
+                )
+                .into_any_element()
+        }
     }
 
-    fn font_rows(&self, t: FontTarget, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    // The row for `entry` with its control; a font row's open family list sits under it.
+    fn setting_row(
+        &self,
+        entry: &SettingEntry,
+        narrow: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if let Some(t) = FontTarget::ALL
+            .into_iter()
+            .find(|t| t.entry_key() == entry.key)
+        {
+            let row = Self::row(entry, self.font_line(t, cx), narrow, cx);
+            if self.picker != Some(t) {
+                return row;
+            }
+            return v_flex()
+                .child(row)
+                .child(self.picker_list(t, cx))
+                .into_any_element();
+        }
+        let control = match entry.key {
+            "theme" => self.theme_control(window, cx).into_any_element(),
+            "density" => self.density_control(window, cx).into_any_element(),
+            "keymap-file" => self.keymap_file_control(cx),
+            "keymap-problems" => Self::keymap_problems_control(cx),
+            "check-updates" => self.check_updates_control(cx),
+            "check-now" => Self::check_now_control(cx),
+            _ => div().into_any_element(),
+        };
+        Self::row(entry, control, narrow, cx)
+    }
+
+    fn theme_control(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let store = self.store.clone();
+        let current = self.store.read(cx).get().appearance;
+        ui::segmented_ids(
+            "settings-theme",
+            &[
+                ("settings-theme-system", "System"),
+                ("settings-theme-dark", "Dark"),
+                ("settings-theme-light", "Light"),
+            ],
+            current as usize,
+            move |ix, _, cx| {
+                let to = [Appearance::System, Appearance::Dark, Appearance::Light][*ix];
+                store.update(cx, |s, cx| s.change(cx, |v| v.appearance = to));
+            },
+            window,
+            cx,
+        )
+    }
+
+    fn density_control(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let store = self.store.clone();
+        let current = self.store.read(cx).get().density;
+        ui::segmented_ids(
+            "settings-density",
+            &[
+                ("settings-density-default", "Default"),
+                ("settings-density-compact", "Compact"),
+            ],
+            usize::from(current == Density::Compact),
+            move |ix, _, cx| {
+                let to = [Density::Default, Density::Compact][*ix];
+                store.update(cx, |s, cx| s.change(cx, |v| v.density = to));
+            },
+            window,
+            cx,
+        )
+    }
+
+    fn font_line(&self, t: FontTarget, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (border, radius, fill) = (theme.border, theme.radius, theme::editor_fill(cx));
         let family = t.choice(self.store.read(cx).get()).family.clone();
@@ -377,16 +578,14 @@ impl SettingsView {
                 .text_color(cx.theme().warning)
                 .child("not installed")
         });
-        let line = h_flex()
+        h_flex()
+            .w_full()
+            .min_w_0()
             .gap_2()
             .child(trigger)
             .children(missing)
-            .child(size);
-        let mut rows = vec![Self::row(t.label(), line, cx)];
-        if open {
-            rows.push(self.picker_list(t, cx));
-        }
-        rows
+            .child(size)
+            .into_any_element()
     }
 
     // The open list sits under its trigger: a search field, then the matching families.
@@ -436,8 +635,10 @@ impl SettingsView {
                     .bg(theme::editor_fill(cx)),
             );
         div()
-            .pl(px(LABEL_WIDTH + 12.))
+            .pb_2()
             .key_context("SettingsFontPicker")
+            // The field's own Escape closes the list too, so it works outside a dialog as well.
+            .on_action(cx.listener(|this, _: &Escape, window, cx| this.close_picker(window, cx)))
             .on_action(cx.listener(|this, _: &Cancel, window, cx| this.close_picker(window, cx)))
             .child(
                 v_flex()
@@ -462,11 +663,11 @@ impl SettingsView {
             .into_any_element()
     }
 
-    // The keymap file is edited outside the app; this section opens it, reloads it, lists what
-    // was wrong with it and every command id with its effective keys (read-only).
-    fn keyboard_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    // The keymap file is edited outside the app: its path with a copy button, then the buttons
+    // that open and reload it.
+    fn keymap_file_control(&self, cx: &mut Context<Self>) -> AnyElement {
         let path = keymap::keymap_path(cx);
-        let (mono, warning) = (cx.theme().mono_font_family.clone(), cx.theme().warning);
+        let mono = cx.theme().mono_font_family.clone();
         let shown: SharedString = match &path {
             Some(p) => p.to_string_lossy().into_owned().into(),
             None => "not saved: no config folder".into(),
@@ -512,9 +713,16 @@ impl SettingsView {
                     cx.write_to_clipboard(ClipboardItem::new_string(shown.to_string()))
                 })
         });
-        let file = h_flex().min_w_0().gap_1().child(file).children(copy);
+        let file = h_flex()
+            .w_full()
+            .min_w_0()
+            .gap_1()
+            .justify_end()
+            .child(file)
+            .children(copy);
         let buttons = h_flex()
             .gap_2()
+            .justify_end()
             .child(
                 ui::secondary(Button::new("settings-keymap-open"))
                     .h(px(32.))
@@ -533,6 +741,19 @@ impl SettingsView {
                         cx.notify();
                     })),
             );
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .items_end()
+            .child(file)
+            .child(buttons)
+            .into_any_element()
+    }
+
+    // What was wrong with the keymap file when it was last read, or that nothing was.
+    fn keymap_problems_control(cx: &App) -> AnyElement {
+        let warning = cx.theme().warning;
         let problems = keymap::problems(cx);
         let status = if problems.is_empty() {
             vec![
@@ -562,89 +783,103 @@ impl SettingsView {
                 })
                 .collect()
         };
-        let commands =
-            keymap::commands(cx)
-                .into_iter()
-                .enumerate()
-                .map(|(n, (id, label, keys))| {
-                    let said = if keys.is_empty() {
-                        format!("{id}: unbound")
-                    } else {
-                        format!("{id}: {}", keys.join(", "))
-                    };
-                    h_flex()
-                        .id(SharedString::from(format!("settings-keymap-command-{n}")))
-                        .role(Role::Label)
-                        .aria_label(SharedString::from(said))
-                        .test_support()
-                        .min_h(px(24.))
-                        .gap_3()
-                        .child(
-                            div()
-                                .w(px(COMMAND_ID_WIDTH))
-                                .flex_none()
-                                .truncate()
-                                .font_family(mono.clone())
-                                .child(id),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "settings-keymap-command-{n}-label"
-                                )))
-                                .test_support()
-                                .flex_grow(1.)
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .text_color(theme::dim(cx))
-                                .child(label),
-                        )
-                        // The label never shrinks; an id with several chords wraps them
-                        // onto further lines instead of squeezing the label.
-                        .child(
-                            ui::key_chips(keys.iter().map(|k| chip_keys(k)), cx)
-                                .flex_shrink(1.)
-                                .min_w_0()
-                                .flex_wrap()
-                                .justify_end()
-                                .when(keys.is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "settings-keymap-command-{n}-unbound"
-                                            )))
-                                            .test_support()
-                                            .text_color(theme::dim(cx))
-                                            .child("unbound"),
-                                    )
-                                }),
-                        )
-                        .into_any_element()
-                });
+        v_flex()
+            .gap_1()
+            .items_end()
+            .children(status)
+            .into_any_element()
+    }
+
+    // Every command id with its effective keys (read-only), under a subheading.
+    fn command_rows(cx: &App) -> Vec<AnyElement> {
         let mut rows = vec![
-            Self::row("File", file, cx),
-            Self::row("", buttons, cx),
-            Self::row("Problems", v_flex().gap_1().children(status), cx),
-            div()
-                .pt_1()
-                .text_color(theme::dim(cx))
-                .child("Commands")
+            ui::section_label("Commands", cx)
+                .pt_4()
+                .pb_1()
                 .into_any_element(),
         ];
-        rows.extend(commands);
+        rows.extend(
+            keymap::commands(cx)
+                .iter()
+                .enumerate()
+                .map(|(n, (id, label, keys))| Self::command_row(n, id, label, keys, cx)),
+        );
         rows
     }
 
-    // The automatic check's switch, a manual check, and the last manual check's report.
-    fn update_rows(&self, enabled: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    // Command `n` of `keymap::commands`: its id, its name and its key chips.
+    fn command_row(n: usize, id: &str, label: &str, keys: &[SharedString], cx: &App) -> AnyElement {
+        let mono = cx.theme().mono_font_family.clone();
+        let said = if keys.is_empty() {
+            format!("{id}: unbound")
+        } else {
+            format!("{id}: {}", keys.join(", "))
+        };
+        h_flex()
+            .id(SharedString::from(format!("settings-keymap-command-{n}")))
+            .role(Role::Label)
+            .aria_label(SharedString::from(said))
+            .test_support()
+            .min_h(px(24.))
+            .gap_3()
+            .child(
+                div()
+                    .w(px(COMMAND_ID_WIDTH))
+                    .flex_none()
+                    .truncate()
+                    .font_family(mono)
+                    .child(id.to_owned()),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "settings-keymap-command-{n}-label"
+                    )))
+                    .test_support()
+                    .flex_grow(1.)
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_color(theme::dim(cx))
+                    .child(label.to_owned()),
+            )
+            // The label never shrinks; an id with several chords wraps them onto further
+            // lines instead of squeezing the label.
+            .child(
+                ui::key_chips(keys.iter().map(|k| chip_keys(k)), cx)
+                    .flex_shrink(1.)
+                    .min_w_0()
+                    .flex_wrap()
+                    .justify_end()
+                    .when(keys.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "settings-keymap-command-{n}-unbound"
+                                )))
+                                .test_support()
+                                .text_color(theme::dim(cx))
+                                .child("unbound"),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    // The automatic check's switch; the row beside it names what it does.
+    fn check_updates_control(&self, cx: &mut Context<Self>) -> AnyElement {
         let store = self.store.clone();
-        let toggle = Checkbox::new("settings-check-updates")
-            .label("Check for updates")
-            .checked(enabled)
+        Checkbox::new("settings-check-updates")
+            .accessibility_label("Check for updates")
+            .checked(self.store.read(cx).get().check_for_updates)
             .on_click(move |checked: &bool, _, cx| {
                 let on = *checked;
                 store.update(cx, |s, cx| s.change(cx, |v| v.check_for_updates = on));
-            });
+            })
+            .into_any_element()
+    }
+
+    // A manual check and the last manual check's report.
+    fn check_now_control(cx: &App) -> AnyElement {
         let check_now = ui::secondary(Button::new("settings-check-now"))
             .h(px(32.))
             .flex_none()
@@ -665,11 +900,13 @@ impl SettingsView {
                     .child(says)
             });
         // A long failure wraps beside the button instead of running past the dialog.
-        let manual = h_flex().gap_3().child(check_now).children(report);
-        vec![
-            Self::row("Automatic", toggle, cx),
-            Self::row("", manual, cx),
-        ]
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .gap_3()
+            .child(check_now)
+            .children(report)
+            .into_any_element()
     }
 
     // Opening never blocks the dialog: a failure (no folder, a write error) is a toast naming
@@ -691,76 +928,308 @@ impl SettingsView {
     }
 }
 
+impl SettingsView {
+    // The search field over the page list. The list is one tab stop: Up, Down, Home and End
+    // move the selection without wrapping, a click selects and focuses it, and either ends a
+    // search. While searching, each page shows its match count or dims when it has none.
+    fn sidebar(
+        &self,
+        narrow: bool,
+        results: Option<&[PageHits]>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let (active, accent, hover, radius) = (
+            theme.list_active,
+            theme.primary,
+            theme.list_hover,
+            theme.radius,
+        );
+        let selected = SettingsPage::ALL
+            .iter()
+            .position(|&p| p == self.page)
+            .unwrap_or(0);
+        let searching = results.is_some();
+        // Like a segmented control, the list's ring is the selected page's 1 px edge, shown
+        // only after keyboard use; every item carries a clear edge so nothing shifts.
+        let ring = ui::shows_focus_ring(
+            self.nav_focus.is_focused(window),
+            window.last_input_was_keyboard(),
+        )
+        .then_some(cx.theme().ring);
+        let items = SettingsPage::ALL.into_iter().map(|page| {
+            let on = page == self.page;
+            let hits = results
+                .and_then(|r| r.iter().find(|p| p.page == page))
+                .map_or(0, |p| p.hits.len());
+            let count = (hits > 0).then(|| {
+                let n = SharedString::from(hits.to_string());
+                div()
+                    .id(SharedString::from(format!(
+                        "settings-nav-{}-count",
+                        page.slug()
+                    )))
+                    .role(Role::Label)
+                    .aria_label(n.clone())
+                    .test_support()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(theme::dim(cx))
+                    .child(n)
+            });
+            let highlighted = on && !searching;
+            h_flex()
+                .id(SharedString::from(format!("settings-nav-{}", page.slug())))
+                .role(Role::Tab)
+                .aria_label(page.title())
+                .aria_selected(on)
+                .test_support()
+                .relative()
+                .h(px(28.))
+                .px_2()
+                .gap_2()
+                .rounded(radius)
+                .border_1()
+                .border_color(
+                    ring.filter(|_| on)
+                        .unwrap_or_else(gpui_kit::transparent_black),
+                )
+                .cursor_pointer()
+                .text_color(if highlighted {
+                    cx.theme().foreground
+                } else {
+                    cx.theme().muted_foreground
+                })
+                .when(searching && hits == 0, |item| item.opacity(0.45))
+                .when(highlighted, |item| {
+                    item.bg(active).child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(6.))
+                            .bottom(px(6.))
+                            .w(px(2.))
+                            .rounded(px(1.))
+                            .bg(accent),
+                    )
+                })
+                .when(!highlighted, |item| item.hover(move |s| s.bg(hover)))
+                .child(ui::icon(page.icon(), px(14.), theme::dim(cx)).flex_none())
+                .child(div().flex_1().min_w_0().truncate().child(page.title()))
+                .children(count)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.nav_focus.focus(window, cx);
+                    this.clear_query(window, cx);
+                    this.set_page(page, cx);
+                }))
+        });
+        let len = SettingsPage::ALL.len();
+        let nav = v_flex()
+            .id("settings-nav")
+            .role(Role::TabList)
+            .aria_label("Settings pages")
+            .test_support()
+            .track_focus(&self.nav_focus)
+            .gap_0p5()
+            .rounded(radius)
+            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
+                let Some(to) = ui::grid_step(e.keystroke.key.as_str(), selected, len, 1) else {
+                    return;
+                };
+                cx.stop_propagation();
+                this.clear_query(window, cx);
+                if let Some(&page) = SettingsPage::ALL.get(to) {
+                    this.set_page(page, cx);
+                }
+            }))
+            .children(items);
+        v_flex()
+            .id("settings-sidebar")
+            .test_support()
+            .flex_none()
+            .w(px(if narrow { 148. } else { 184. }))
+            .min_h_0()
+            .p(px(8.))
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().sidebar)
+            .child(self.search_field(cx))
+            .child(nav)
+            .into_any_element()
+    }
+
+    // A 28 px field with a magnifier, and a clear button once it holds text. Escape clears
+    // a query and goes no further; with nothing to clear it reaches the dialog. Enter does
+    // nothing here, so it never confirms the dialog.
+    fn search_field(&self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let clear = (!self.query.read(cx).value().is_empty()).then(|| {
+            ui::accessibility_id(
+                Button::new("settings-search-clear"),
+                "settings-search-clear",
+            )
+            .ghost()
+            .xsmall()
+            .child(ui::icon(Icons::X, px(12.), muted))
+            .tooltip("Clear search")
+            .accessibility_label("Clear search")
+            .tab_stop(false)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.clear_query(window, cx);
+                this.focus_search(window, cx);
+            }))
+        });
+        div()
+            .id("settings-search")
+            .role(Role::SearchInput)
+            .aria_label("Search settings")
+            .test_support()
+            .flex_none()
+            .pb_2()
+            .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                if this.query.read(cx).value().is_empty() {
+                    cx.propagate();
+                    return;
+                }
+                this.clear_query(window, cx);
+            }))
+            .on_action(cx.listener(|_, _: &Confirm, _, _| {}))
+            .child(
+                Input::new(&self.query)
+                    .xsmall()
+                    .min_h(px(28.))
+                    .px_2()
+                    .bg(theme::editor_fill(cx))
+                    .prefix(ui::icon(Icons::Search, px(14.), muted))
+                    .when_some(clear, |input, clear| input.suffix(clear)),
+            )
+            .into_any_element()
+    }
+
+    // Search results in place of the page: one group per page with matches, each row drawn
+    // by the page's own builders, or a note that nothing matched.
+    fn results_view(
+        &self,
+        results: &[PageHits],
+        commands: &[Command],
+        narrow: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let groups: Vec<&PageHits> = results.iter().filter(|p| !p.hits.is_empty()).collect();
+        if groups.is_empty() {
+            let says = SharedString::from(format!(
+                "No settings match '{}'",
+                self.query.read(cx).value().trim()
+            ));
+            return v_flex()
+                .id("settings-search-empty")
+                .role(Role::Label)
+                .aria_label(says.clone())
+                .test_support()
+                .items_center()
+                .gap_3()
+                .pt(px(48.))
+                .child(div().text_color(theme::dim(cx)).child(says))
+                .child(
+                    ui::secondary(Button::new("settings-search-empty-clear"))
+                        .h(px(32.))
+                        .label("Clear search")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.clear_query(window, cx);
+                        })),
+                )
+                .into_any_element();
+        }
+        let sections: Vec<AnyElement> = groups
+            .into_iter()
+            .map(|group| {
+                let rows: Vec<AnyElement> = group
+                    .hits
+                    .iter()
+                    .filter_map(|hit| match *hit {
+                        Hit::Setting(e) => Some(self.setting_row(e, narrow, window, cx)),
+                        Hit::Command(n) => commands
+                            .get(n)
+                            .map(|(id, label, keys)| Self::command_row(n, id, label, keys, cx)),
+                    })
+                    .collect();
+                v_flex()
+                    .id(SharedString::from(format!(
+                        "settings-page-{}",
+                        group.page.slug()
+                    )))
+                    .role(Role::Group)
+                    .aria_label(group.page.title())
+                    .test_support()
+                    .child(ui::section_label(group.page.title(), cx).pb_1())
+                    .children(rows)
+                    .into_any_element()
+            })
+            .collect();
+        v_flex().gap(px(20.)).children(sections).into_any_element()
+    }
+
+    // The selected page: its title and description, then its rows in table order.
+    fn page_view(&self, narrow: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let page = self.page;
+        let header = v_flex()
+            .gap_1()
+            .pb_2()
+            .child(
+                div()
+                    .text_size(px(18.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(page.title()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::dim(cx))
+                    .child(page.description()),
+            );
+        let mut rows: Vec<AnyElement> = ENTRIES
+            .iter()
+            .filter(|e| e.page == page)
+            .map(|e| self.setting_row(e, narrow, window, cx))
+            .collect();
+        if page == SettingsPage::Keyboard {
+            rows.extend(Self::command_rows(cx));
+        }
+        v_flex()
+            .id(SharedString::from(format!("settings-page-{}", page.slug())))
+            .role(Role::TabPanel)
+            .aria_label(page.title())
+            .test_support()
+            .gap(px(16.))
+            .child(header)
+            .child(v_flex().children(rows))
+            .into_any_element()
+    }
+}
+
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let current = self.store.read(cx).get().clone();
-        let store = self.store.clone();
-        let appearance = ui::segmented_ids(
-            "settings-theme",
-            &[
-                ("settings-theme-system", "System"),
-                ("settings-theme-dark", "Dark"),
-                ("settings-theme-light", "Light"),
-            ],
-            current.appearance as usize,
-            move |ix, _, cx| {
-                let to = [Appearance::System, Appearance::Dark, Appearance::Light][*ix];
-                store.update(cx, |s, cx| s.change(cx, |v| v.appearance = to));
-            },
-            window,
-            cx,
-        );
-        let store = self.store.clone();
-        let density = ui::segmented_ids(
-            "settings-density",
-            &[
-                ("settings-density-default", "Default"),
-                ("settings-density-compact", "Compact"),
-            ],
-            usize::from(current.density == Density::Compact),
-            move |ix, _, cx| {
-                let to = [Density::Default, Density::Compact][*ix];
-                store.update(cx, |s, cx| s.change(cx, |v| v.density = to));
-            },
-            window,
-            cx,
-        );
-        let look = vec![
-            Self::row("Theme", h_flex().child(appearance), cx),
-            Self::row("Density", h_flex().child(density), cx),
-        ];
-        let fonts: Vec<AnyElement> = FontTarget::ALL
-            .into_iter()
-            .flat_map(|t| self.font_rows(t, cx))
-            .collect();
+        let narrow = f32::from(window.viewport_size().width) < NARROW_BELOW;
         let not_saved = self.store.read(cx).not_saved().map(|says| {
             div()
                 .id("settings-not-saved")
                 .role(Role::Label)
                 .aria_label(says)
                 .test_support()
+                .pt_3()
                 .text_sm()
                 .text_color(theme::dim(cx))
                 .child(says)
         });
-        let border = cx.theme().border;
-        let keyboard = self.keyboard_rows(cx);
-        let updates = self.update_rows(current.check_for_updates, cx);
-        let sections = [
-            ("Appearance", look),
-            ("Fonts", fonts),
-            ("Updates", updates),
-            ("Keyboard", keyboard),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(ix, (label, rows))| {
-            v_flex()
-                .gap_1p5()
-                .when(ix > 0, |el| el.pt_3().border_t_1().border_color(border))
-                .child(ui::section_label(label, cx).pb_0p5())
-                .children(rows)
-        });
+        let commands = keymap::commands(cx);
+        let results = self.results(&commands, cx);
+        let sidebar = self.sidebar(narrow, results.as_deref(), window, cx);
+        let page = match &results {
+            Some(r) => self.results_view(r, &commands, narrow, window, cx),
+            None => self.page_view(narrow, window, cx),
+        };
         let footer = confirm::footer(cx)
             .child(
                 ui::secondary(Button::new("settings-reset"))
@@ -790,17 +1259,25 @@ impl Render for SettingsView {
             .min_h_0()
             .text_sm()
             .child(
-                v_flex()
-                    .id("settings-body")
+                h_flex()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .gap_3()
-                    .px_4()
-                    .pt_3()
-                    .pb_4()
-                    .children(sections)
-                    .children(not_saved),
+                    .items_stretch()
+                    .child(sidebar)
+                    .child(
+                        v_flex()
+                            .id("settings-body")
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px(px(24.))
+                            .pt_4()
+                            .pb_4()
+                            .child(page)
+                            .children(not_saved),
+                    ),
             )
             .child(footer)
     }

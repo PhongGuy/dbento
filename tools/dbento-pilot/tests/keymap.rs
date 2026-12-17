@@ -34,19 +34,9 @@ async fn shot(pilot: &Pilot, name: &str) {
             .await;
     }
 }
-/// The settings body's visible area: the body has no tree node of its own, so it runs from the
-/// dialog's top down to the footer's Close button.
+/// The settings body's visible area: the scrolling page beside the sidebar.
 fn body(tree: &Value) -> Rect {
-    let (dialog, close) = (
-        bounds(tree, "settings-dialog"),
-        bounds(tree, "settings-close"),
-    );
-    Rect {
-        x: dialog.x,
-        y: dialog.y,
-        w: dialog.w,
-        h: close.y - dialog.y,
-    }
+    bounds(tree, "settings-body")
 }
 /// Whether `id` lies wholly inside the settings body's visible area.
 fn in_view(tree: &Value, id: &str) -> bool {
@@ -143,6 +133,7 @@ async fn the_keymap_file_moves_keys_lists_problems_and_reloads() {
     })
     .await;
     shot(&pilot, "settings-top-dark.png").await;
+    click(&pilot, "settings-nav-keyboard").await;
     until(&pilot, "two problems", |t| {
         find_node(t, "settings-keymap-problem-1").is_some()
             && find_node(t, "settings-keymap-ok").is_none()
@@ -161,7 +152,9 @@ async fn the_keymap_file_moves_keys_lists_problems_and_reloads() {
         find_node(t, "settings-keymap-ok").is_some()
     })
     .await;
+    click(&pilot, "settings-nav-appearance").await;
     click(&pilot, "settings-theme-light").await;
+    click(&pilot, "settings-nav-keyboard").await;
     scroll_into_view(&pilot, &["settings-keymap-path", "settings-keymap-ok"]).await;
     pilot.ok("wait", json!({ "ms": 200 })).await;
     shot(&pilot, "keyboard-ok-light.png").await;
@@ -185,12 +178,12 @@ async fn open_hands_the_keymap_file_to_xdg_open() {
     };
     key(&pilot, "ctrl-alt-s").await;
     until(&pilot, "the dialog on the new keys", settings).await;
-    pilot
-        .ok(
-            "click",
-            json!({ "target": { "role": "Button", "name": "Open keymap file" } }),
-        )
-        .await;
+    for target in [
+        json!({ "role": "PageTab", "name": "Keyboard" }),
+        json!({ "role": "Button", "name": "Open keymap file" }),
+    ] {
+        pilot.ok("click", json!({ "target": target })).await;
+    }
 
     // The shell's redirect creates the marker before printf fills it, so wait for the content.
     let deadline = Instant::now() + Duration::from_secs(10);

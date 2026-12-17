@@ -19,7 +19,7 @@ use dbento_core::{
     RowKey, Sort, Unguarded, Workspace, WriteQuestion, Writes, browse_sql, render_sql,
     result_ranges, statement_count,
 };
-use gpui_kit::{Context, Entity, EventEmitter, Pixels, Task};
+use gpui_kit::{App, Context, Entity, EventEmitter, Pixels, Task};
 
 use crate::browse::{self, BrowseEvent, BrowseState, EditBlock};
 use crate::catalog::catalog_options;
@@ -4308,19 +4308,9 @@ impl TabModel {
         shown
     }
 
-    /// Sets data column `data` to `fit_width_at` the grid font size over its name, type and
-    /// `max_chars`.
+    /// Sets data column `data` to its `fit_width`.
     pub fn fit_column(&mut self, stmt: usize, data: usize, cx: &mut Context<Self>) -> bool {
-        let size = settings::grid_font(cx).1;
-        let Some(width) = self.results.get(stmt).and_then(|r| {
-            let info = r.store.columns().get(data)?;
-            Some(fit_width_at(
-                info.name(),
-                info.type_name(),
-                r.store.max_chars(data),
-                size,
-            ))
-        }) else {
+        let Some(width) = self.fit_width(stmt, data, cx) else {
             return false;
         };
         if let Some(view) = self.column_view_mut(stmt) {
@@ -4328,6 +4318,19 @@ impl TabModel {
         }
         cx.notify();
         true
+    }
+
+    /// The width "Fit width" gives data column `data` of result `stmt`, padding included:
+    /// its header or widest loaded cell at the grid font. None when there is no such column.
+    pub fn fit_width(&self, stmt: usize, data: usize, cx: &App) -> Option<Pixels> {
+        let r = self.results.get(stmt)?;
+        let info = r.store.columns().get(data)?;
+        Some(fit_width_at(
+            info.name(),
+            info.type_name(),
+            r.store.max_chars(data),
+            settings::grid_font(cx).1,
+        ))
     }
 
     /// Records user-resized widths, given as (data column, width).
