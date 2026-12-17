@@ -539,3 +539,82 @@ fn a_sorted_browse_never_continues_by_itself(cx: &mut TestAppContext) {
         assert_eq!(m.scroll_load(0), None);
     });
 }
+
+#[gpui_kit::test]
+fn an_expired_continuation_waits_for_the_next_scroll(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    let m = browsing(cx, &fx, "t", tuning(), "");
+    ended(cx, &m);
+    assert!(m.update(cx, |m, cx| m.load_on_scroll_at(0, -800.0, cx)));
+    ended(cx, &m);
+    m.update(cx, |m, cx| {
+        assert_eq!(m.scroll_load(0), Some(ScrollLoad::Continue));
+        assert!(
+            !m.load_on_scroll_at(0, -800.0, cx),
+            "the expiry alone continues nothing"
+        );
+        assert!(m.load_on_scroll_at(0, -1600.0, cx));
+    });
+}
+
+#[gpui_kit::test]
+fn a_failed_continuation_never_continues_by_itself(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    let m = browsing(cx, &fx, "t", tuning(), "");
+    ended(cx, &m);
+    exec(&fx, "ALTER TABLE t RENAME TO gone");
+    assert!(m.update(cx, |m, cx| m.load_on_scroll(0, cx)));
+    ended(cx, &m);
+    exec(&fx, "ALTER TABLE gone RENAME TO t");
+    let failed_run = m.read_with(cx, |m, _| m.run_id());
+    m.update(cx, |m, cx| {
+        assert_eq!(
+            m.continuation(),
+            Some(Continuation::Keyset),
+            "the button retries"
+        );
+        assert_eq!(m.scroll_load(0), None);
+        assert!(!m.load_on_scroll(0, cx));
+        assert_eq!(m.run_id(), failed_run, "no second run");
+        assert!(m.continue_browse(cx), "an explicit click clears the latch");
+    });
+    ended(cx, &m);
+    m.read_with(cx, |m, _| {
+        assert_eq!(m.results()[0].store.rows(), 2000);
+        assert_eq!(m.scroll_load(0), Some(ScrollLoad::Continue));
+    });
+}
+
+#[gpui_kit::test]
+fn a_stopped_continuation_never_continues_by_itself(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    let m = browsing(cx, &fx, "t", tuning(), "");
+    ended(cx, &m);
+    m.update(cx, |m, cx| {
+        assert!(m.load_on_scroll(0, cx));
+        m.cancel();
+    });
+    ended(cx, &m);
+    m.read_with(cx, |m, _| assert_eq!(m.scroll_load(0), None));
+    let sql = browse_sql_of(cx, &m);
+    m.update(cx, |m, cx| m.run(sql, cx));
+    ended(cx, &m);
+    m.read_with(cx, |m, _| {
+        assert_eq!(
+            m.scroll_load(0),
+            Some(ScrollLoad::Continue),
+            "a new run clears the latch"
+        )
+    });
+}
+
+#[gpui_kit::test]
+fn an_idle_stop_leaves_auto_load_alone(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    let m = browsing(cx, &fx, "t", tuning(), "");
+    ended(cx, &m);
+    m.update(cx, |m, _| m.cancel());
+    m.read_with(cx, |m, _| {
+        assert_eq!(m.scroll_load(0), Some(ScrollLoad::Continue))
+    });
+}

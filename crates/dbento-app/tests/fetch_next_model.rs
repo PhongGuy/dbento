@@ -332,3 +332,29 @@ fn an_expired_query_never_loads_by_itself(cx: &mut TestAppContext) {
     ended(cx, &m);
     m.read_with(cx, |m, _| assert_eq!(m.scroll_load(0), None));
 }
+
+#[gpui_kit::test]
+fn a_parked_result_fetches_once_per_scrolled_offset(cx: &mut TestAppContext) {
+    let (fx, dir) = (fixture("", ""), tempfile::tempdir().unwrap());
+    let (m, _) = capped(cx, &fx, dir.path(), LONG_PARK);
+    park(cx, &m);
+    m.update(cx, |m, cx| {
+        assert_eq!(
+            m.scroll_load_at(0, 0.0),
+            None,
+            "the top is where the run began"
+        );
+        assert!(!m.load_on_scroll_at(0, 0.0, cx));
+        assert!(m.load_on_scroll_at(0, -500.0, cx));
+    });
+    wait_real(cx, "the second park", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    m.update(cx, |m, cx| {
+        assert!(
+            !m.load_on_scroll_at(0, -500.0, cx),
+            "a re-render at the same offset"
+        );
+        assert!(m.load_on_scroll_at(0, -900.0, cx));
+    });
+}
