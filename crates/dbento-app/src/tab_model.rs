@@ -3981,7 +3981,7 @@ impl TabModel {
 
     /// How result 0 would continue; None unless this tab browses a stable-key target, result 0
     /// ended `Truncated` by a park expiry, the run had a row cap, nothing runs or saves, and
-    /// (for Keyset) the last loaded row's key has no NULL.
+    /// (for Keyset) the last loaded row's key has no NULL and result 0 has memory budget left.
     pub fn continuation(&self) -> Option<Continuation> {
         let state = self.browse.as_ref()?;
         let ready = !self.closed
@@ -4004,7 +4004,17 @@ impl TabModel {
             .values()
             .iter()
             .all(|(_, v)| !matches!(v, EditValue::Null));
-        keyed.then_some(Continuation::Keyset)
+        (keyed && self.keyset_budget() > 0).then_some(Continuation::Keyset)
+    }
+
+    /// The memory budget a Keyset continuation's run gets: what result 0 already holds counts
+    /// against the run's budget, since the continuation's rows append to it.
+    fn keyset_budget(&self) -> u64 {
+        let held = self
+            .results
+            .first()
+            .map_or(0, |r| r.store.heap_bytes() as u64);
+        self.limits.max_result_bytes.saturating_sub(held)
     }
 
     /// Starts that continuation as a new run whose rows append to result 0, up to the run's own
@@ -4025,7 +4035,7 @@ impl TabModel {
             return false;
         };
         // Unsorted resumes after the last key; sorted re-runs as is and drops what it repeats.
-        let (sql, max_rows, skip) = match how {
+        let (sql, max_rows, skip, max_result_bytes) = match how {
             Continuation::Keyset => {
                 let last = self.results[0].store.rows() - 1;
                 let Some(key) = self.row_key(last) else {
@@ -4033,11 +4043,17 @@ impl TabModel {
                 };
                 let after = state.browse().clone().with_after(Keyset::new(key));
                 match browse_sql(state.target(), &after) {
-                    Ok(sql) => (sql, limit, 0),
+                    Ok(sql) => (sql, limit, 0, self.keyset_budget()),
                     Err(_) => return false,
                 }
             }
-            Continuation::Skip(n) => (state.sql().to_owned(), n.saturating_add(limit), n),
+            // A Skip re-reads the rows it drops, so its run keeps the whole budget.
+            Continuation::Skip(n) => (
+                state.sql().to_owned(),
+                n.saturating_add(limit),
+                n,
+                self.limits.max_result_bytes,
+            ),
         };
         self.append = Some(Append {
             skip,
@@ -4066,7 +4082,7 @@ impl TabModel {
                 sql,
                 limits: AppLimits {
                     max_rows: Some(max_rows),
-                    ..self.limits
+                    max_result_bytes,
                 },
                 confirm_writes: self.confirms_writes(),
                 // The continuation's text is Dbento's own browse SQL, with no placeholders.

@@ -420,3 +420,68 @@ fn a_continuation_on_a_red_connection_appends_without_asking(cx: &mut TestAppCon
         ));
     });
 }
+
+/// Result 0's held heap after the first page of an expired browse of `t`.
+fn first_page_heap(cx: &mut TestAppContext, fx: &support::Fx) -> u64 {
+    let m = browsing(cx, fx, "t", tuning(), "");
+    ended(cx, &m);
+    m.read_with(cx, |m, _| {
+        assert_eq!(
+            m.results()[0].store.rows(),
+            1000,
+            "the first page is 1,000 rows"
+        );
+        m.results()[0].store.heap_bytes() as u64
+    })
+}
+/// An expired 1,000-row browse of `t` whose run had a memory budget of `bytes`.
+fn budgeted(cx: &mut TestAppContext, fx: &support::Fx, bytes: u64) -> Entity<TabModel> {
+    let m = browsing(cx, fx, "t", tuning(), "");
+    m.update(cx, |m, _| m.set_max_result_bytes(bytes));
+    ended(cx, &m);
+    m.read_with(cx, |m, _| {
+        assert_eq!(
+            m.run_limits().max_result_bytes,
+            bytes,
+            "the run took the budget"
+        );
+        assert_eq!(
+            m.results()[0].store.rows(),
+            1000,
+            "the budget admits the first page"
+        );
+    });
+    m
+}
+
+#[gpui_kit::test]
+fn a_keyset_continuation_counts_the_heap_already_held(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    let h = first_page_heap(cx, &fx);
+    let m = budgeted(cx, &fx, h + h / 2);
+    assert_eq!(
+        m.read_with(cx, |m, _| m.continuation()),
+        Some(Continuation::Keyset)
+    );
+    assert!(m.update(cx, |m, cx| m.continue_browse(cx)));
+    ended(cx, &m);
+    m.read_with(cx, |m, _| {
+        assert_eq!(
+            m.results()[0].store.rows(),
+            1000,
+            "the next page would pass the budget"
+        );
+        assert!(m.results()[0].store.heap_bytes() as u64 <= h + h / 2);
+    });
+}
+
+#[gpui_kit::test]
+fn a_keyset_browse_with_no_budget_left_offers_no_continuation(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    let h = first_page_heap(cx, &fx);
+    let m = budgeted(cx, &fx, h);
+    let before = m.read_with(cx, |m, _| m.run_id());
+    assert_eq!(m.read_with(cx, |m, _| m.continuation()), None);
+    assert!(!m.update(cx, |m, cx| m.continue_browse(cx)));
+    assert_eq!(m.read_with(cx, |m, _| m.run_id()), before);
+}
