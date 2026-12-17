@@ -547,7 +547,9 @@ async fn an_ssh_failure_leaves_out_the_database_secret_hint() {
         | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }
         | Event::ExportProgress { .. }
-        | Event::ExportDone { .. }) => panic!("{other:?}"),
+        | Event::ExportDone { .. }
+        | Event::CountProgress { .. }
+        | Event::CountDone { .. }) => panic!("{other:?}"),
     }
 }
 

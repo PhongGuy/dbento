@@ -176,6 +176,7 @@ mod redis_session;
 mod redis_state;
 mod redis_values;
 mod rename_secret;
+mod result_count;
 mod rowedit_browse;
 mod rowedit_guard_my;
 mod rowedit_guard_pg;

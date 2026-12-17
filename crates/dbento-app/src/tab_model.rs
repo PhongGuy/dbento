@@ -47,7 +47,12 @@ use crate::tokio_bridge;
 use crate::txn::{self, TabTxn, TxnClock};
 use dbento_core::TransactionMode;
 
+mod tab_count;
 mod tab_txn;
+
+pub use tab_count::{
+    COUNT_IN_TXN, COUNT_NOT_ENFORCED, COUNT_SESSION_REOPENED, COUNT_WRITES, CountState,
+};
 
 /// The row limits the `row-limit` button cycles through; None leaves only the memory budget.
 pub const ROW_LIMITS: [Option<u64>; 5] = [
@@ -125,6 +130,8 @@ pub struct StatementResult {
     pub writes: Option<Writes>,
     /// The generation of the session it ran on, so a re-run can tell it is the same session.
     pub session_gen: u64,
+    /// Where its result count stands.
+    pub count: CountState,
 }
 
 /// What a whole-result export of one shown result re-runs, and on which session.
@@ -562,6 +569,9 @@ pub struct TabModel {
     export_ids: u64,
     /// How the last export ended, until the view takes it.
     export_end: Option<ExportEnd>,
+    count_ids: u64,
+    /// The running count reads a browse's one `count(*)`, whose tally is no partial count.
+    count_scalar: bool,
 }
 
 /// The conflicting rows as a reload read them, by loaded row.
@@ -584,7 +594,7 @@ pub struct KeptRow {
 pub enum SaveState {
     /// No save in flight.
     Idle,
-    /// A parked stream is being stopped before the apply starts.
+    /// A parked stream is being stopped, or a running count cancelled, before the apply starts.
     Stopping,
     /// The batch runs on its own session.
     Applying,
@@ -732,6 +742,8 @@ impl TabModel {
             export: None,
             export_ids: 0,
             export_end: None,
+            count_ids: 0,
+            count_scalar: false,
         }
     }
 
@@ -1128,7 +1140,7 @@ impl TabModel {
         if self.browses() {
             return Err(SwitchBlocked::Browse);
         }
-        if self.running() || self.export.is_some() {
+        if self.running() || self.session_held() {
             return Err(SwitchBlocked::Running);
         }
         let closing = self.retire_runner(cx);
@@ -1157,41 +1169,17 @@ impl TabModel {
     }
 
     /// Some when result `stmt` came from the tab's SQL in this connection epoch on the open,
-    /// unfenced session, `whole_result_export` offers it, and no export is running.
+    /// unfenced session, `whole_result_export` offers it, and no export or count is running.
     pub fn whole_export(&self, stmt: usize) -> Option<WholeExport> {
-        let r = self.results.get(stmt)?;
-        let columns = r.store.columns();
-        // Only a plain result of the editor's text re-runs: a browse, a key, object or stream
-        // view, an explain and a continuation each show something other than their SQL's rows.
-        let plain = !columns.is_empty()
-            && r.plan.is_none()
-            && !self.browses()
-            && self.key_view.is_none()
-            && self.object_view.is_none()
-            && self.message_view.is_none()
-            && self.append.is_none();
-        let same_session =
-            r.epoch == self.epoch && self.connected && r.session_gen == self.session_gen;
-        let free = !self.closed && self.fence.is_none() && self.export.is_none();
-        if !plain || !same_session || !free {
-            return None;
-        }
-        let engine = r.engine?;
+        // A browse shows its table, not its SQL's rows, so it never re-runs as an export.
+        let (r, engine) = self.rerunnable(stmt).filter(|_| !self.browses())?;
         let writes = r.writes.unwrap_or(Writes::Unknown);
         if whole_result_export(engine, self.read_only_level, writes) != Availability::Offered {
             return None;
         }
-        let parked = matches!(self.cap_view(r.stmt), Some(CapView::Parked { .. }))
-            || self.paused == Some(r.stmt);
-        // SQLite reports a bound statement's text with NULL for each placeholder, so a run with
-        // values re-runs its own slice of the run text, placeholders and all.
-        let sql = match &self.run_text {
-            Some((engine, text)) if !self.run_params.is_empty() => text
-                [result_ranges(*engine, text).get(r.stmt)?.clone()]
-            .trim()
-            .to_owned(),
-            Some(_) | None => r.sql.clone(),
-        };
+        let columns = r.store.columns();
+        let parked = self.parked_result(r.stmt);
+        let sql = self.rerun_sql(r)?;
         Some(WholeExport {
             sql,
             columns: columns.iter().map(|c| c.name().to_owned()).collect(),
@@ -1256,10 +1244,15 @@ impl TabModel {
         self.export_end.take()
     }
 
-    // A run or an export holds the session: the runner drops a target, column, key, stream or
-    // object read that meets either, so none is sent until it ends.
+    // A run, an export or a count holds the session: the runner drops a target, column, key,
+    // stream or object read that meets one, so none is sent until it ends.
     fn session_busy(&self) -> bool {
-        self.running || self.export.is_some()
+        self.running || self.session_held()
+    }
+
+    // An export or a count re-runs a result on the session, which holds it as a run does.
+    fn session_held(&self) -> bool {
+        self.export.is_some() || self.counting().is_some()
     }
 
     // Ends the running export, if any, as `end` words it from its file name and rows so far.
@@ -1302,6 +1295,7 @@ impl TabModel {
         self.finish_unfinished(StopReason::Closed);
         // Its Close cancels the export, which deletes the temp file.
         self.end_export(|file, rows| ExportEnd::Cancelled { file, rows });
+        self.end_count(|at_least| CountState::Cancelled { at_least });
         self.append = None;
         self.ticking = None;
         self.executing = None;
@@ -1382,6 +1376,7 @@ impl TabModel {
                     rows,
                     reason: message.clone(),
                 });
+                self.end_count(|_| CountState::Failed(message.clone()));
                 self.error = Some(message);
                 self.failure = None;
                 // No statement of a dead runner ends by itself, so none may stay "running".
@@ -1696,6 +1691,8 @@ impl TabModel {
                     },
                 });
             }
+            Event::CountProgress { count_id, rows } => self.count_progress(count_id, rows),
+            Event::CountDone { count_id, result } => self.count_done(count_id, result),
             Event::Executing { .. }
             | Event::StatementStarted { .. }
             | Event::NeedsConfirm { .. }
@@ -1735,6 +1732,9 @@ impl TabModel {
         }
         if self.export.is_some() {
             return Err("wait for the export to finish".to_owned());
+        }
+        if self.counting().is_some() {
+            return Err("wait for the count to finish".to_owned());
         }
         if self.runner.is_none() {
             self.start_runner(cx);
@@ -1903,6 +1903,7 @@ impl TabModel {
                 plan: None,
                 writes: None,
                 session_gen: 0,
+                count: CountState::Idle,
             });
         }
         let store = &mut self.results[0].store;
@@ -2224,6 +2225,7 @@ impl TabModel {
                 plan: None,
                 writes: None,
                 session_gen: 0,
+                count: CountState::Idle,
             });
             self.message_run = self.run_id;
         }
@@ -2268,6 +2270,7 @@ impl TabModel {
             self.stop_run();
         }
         self.cancel_export();
+        self.cancel_count();
         if self.runner.is_none() {
             // The new target replaces any pending one, so a new runner need not ask for both.
             self.target_pending = None;
@@ -3104,7 +3107,7 @@ impl TabModel {
 
     /// Applies the staged edits in one transaction on a fresh session, then holds it open
     /// behind `apply_prompt`; a rejected batch sets the banner and row marks. A parked stream
-    /// is stopped first (`Stopping`). False when `can_save` is not.
+    /// is stopped and a running count cancelled first (`Stopping`). False when `can_save` is not.
     pub fn save(&mut self, cx: &mut Context<Self>) -> bool {
         if self.fence.is_some() || !self.can_save() || self.save_refused_in_txn(cx) {
             return false;
@@ -3113,10 +3116,16 @@ impl TabModel {
         self.clear_conflicts();
         self.edits.clear_marks();
         self.edit_history.clear_marks();
+        // A parked stream's or a running count's read lock would fail the COMMIT; `flush_save`
+        // applies once the stream's RunDone and the count's CountDone have landed.
+        let counting = self.counting().is_some();
+        if counting {
+            self.cancel_count();
+        }
         if self.running {
-            // The parked stream's read lock would fail the COMMIT; `flush_save` applies once
-            // its RunDone lands.
             self.stop_run();
+        }
+        if self.running || counting {
             self.save = SaveState::Stopping;
         } else {
             self.start_apply(cx);
@@ -3125,9 +3134,9 @@ impl TabModel {
         true
     }
 
-    /// Starts the apply once a stopped stream's RunDone has landed; the pump calls it.
+    /// Starts the apply once a stopped stream and a cancelled count have ended; the pump calls it.
     pub fn flush_save(&mut self, cx: &mut Context<Self>) {
-        if self.save == SaveState::Stopping && !self.running {
+        if self.save == SaveState::Stopping && !self.running && self.counting().is_none() {
             self.start_apply(cx);
             cx.notify();
         }
@@ -4211,7 +4220,7 @@ impl TabModel {
                     .iter()
                     .any(|r| r.stmt == stmt && r.elapsed.is_none())
         });
-        (self.ticking.is_some() && self.running) || unreported
+        (self.ticking.is_some() && self.running) || unreported || self.counting().is_some()
     }
 
     // A continuation's runner times only itself; result 0 shows the whole browse's time.
@@ -4542,6 +4551,7 @@ impl TabModel {
                     plan,
                     writes: None,
                     session_gen: 0,
+                    count: CountState::Idle,
                 });
                 self.results.len() - 1
             }
@@ -4578,7 +4588,7 @@ impl TabModel {
             }
             // The runner ended without saying so: a run left waiting would never finish.
             let _ = this.update(cx, |m, cx| {
-                let waiting = m.running || m.export.is_some() || m.target_pending.is_some();
+                let waiting = m.running || m.session_held() || m.target_pending.is_some();
                 if waiting || m.paused().is_some() {
                     m.apply(Event::Stopped {
                         message: "session stopped".into(),

@@ -16,7 +16,8 @@ pub use insert::{InsertTarget, sql_literal};
 use text::TextFormat;
 pub use text::{cell_text, document_json, json_literal};
 pub use whole::{
-    Availability, ExportCancel, ExportJob, ExportProgress, export_statement, whole_result_export,
+    Availability, CountError, CountJob, CountRefusal, CountSummary, ExportCancel, ExportJob,
+    ExportProgress, count_statement, export_statement, result_count, whole_result_export,
 };
 use xlsx::XlsxSheet;
 
