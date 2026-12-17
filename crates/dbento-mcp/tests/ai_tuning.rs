@@ -547,3 +547,12 @@ async fn the_server_never_writes_the_policy_file() {
     t.server.ok("query", q("SELECT 1")).await;
     assert_eq!(read(), before, "bytes and mtime unchanged");
 }
+
+#[tokio::test]
+async fn the_instructions_name_both_tools_and_the_users_bounds() {
+    let t = Tuning::start("").await;
+    let text = t.server.instructions().expect("instructions");
+    for word in ["get_limits", "set_limits", "opt", "ceiling"] {
+        assert!(text.contains(word), "{word}: {text}");
+    }
+}

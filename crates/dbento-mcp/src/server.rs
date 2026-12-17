@@ -53,7 +53,12 @@ named `<parent>/<database>`. \
 `execute` runs one write or DDL statement only after the user approves that exact call in the \
 Dbento app, and answers `approval_required` until then, or `connection_changed` with a new \
 request when the connection's target or session settings changed since the approval; a denial \
-may carry the user's `reason`.";
+may carry the user's `reason`. \
+`get_limits` shows the row, size, cell and timeout limits in force. `set_limits` changes them \
+for this session only if the user opted this workspace in, and only within the user's ceiling \
+for each limit; a locked limit cannot change, and the timeout and production connections can \
+only be tightened. \
+A refusal from `set_limits` is final: do not retry it, ask the user instead.";
 
 /// How long `list_databases` waits for the open and the listing together.
 const LIST_DATABASES_CAP: Duration = Duration::from_secs(5);
