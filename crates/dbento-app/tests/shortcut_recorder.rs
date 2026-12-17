@@ -165,6 +165,11 @@ fn a_rejected_stroke_keeps_recording_and_types_nothing(cx: &mut TestAppContext) 
 #[gpui_kit::test]
 fn a_modifier_alone_captures_nothing_and_shows_as_held(cx: &mut TestAppContext) {
     let r = rec(cx);
+    let seen = Rc::new(RefCell::new(Vec::<String>::new()));
+    let s = Rc::clone(&seen);
+    let _observe = cx.update(|cx| {
+        cx.observe_keystrokes(move |e, _, _| s.borrow_mut().push(e.keystroke.key.clone()))
+    });
     start(cx, &r, "tabs.new", RecordSlot::Add);
     cx.update_window(r.o.win, |_, w, cx| {
         w.dispatch_event(
@@ -184,6 +189,11 @@ fn a_modifier_alone_captures_nothing_and_shows_as_held(cx: &mut TestAppContext) 
     });
     assert_eq!(cap, None);
     assert_eq!(held, Modifiers::control());
+    assert_eq!(
+        *seen.borrow(),
+        ["control"],
+        "the modifier stroke passed through to keystroke observers"
+    );
 }
 
 #[gpui_kit::test]
@@ -193,12 +203,26 @@ fn a_stroke_in_another_window_cancels_the_recording(cx: &mut TestAppContext) {
         cx.new(|_| gpui_kit::EmptyView)
     })
     .unwrap();
+    let seen = Rc::new(RefCell::new(Vec::<String>::new()));
+    let s = Rc::clone(&seen);
+    let _observe = cx.update(|cx| {
+        cx.observe_keystrokes(move |e, w, _| {
+            if w.window_handle() == other {
+                s.borrow_mut().push(e.keystroke.key.clone());
+            }
+        })
+    });
     start(cx, &r, "tabs.new", RecordSlot::Add);
     cx.update_window(other, |_, w, cx| w.press("f9", cx))
         .unwrap();
     cx.run_until_parked();
     assert_eq!(recording_id(cx, &r), None);
     assert!(file(&r).is_none());
+    assert_eq!(
+        *seen.borrow(),
+        ["f9"],
+        "F9 passed through to the other window"
+    );
 }
 
 fn search(cx: &mut TestAppContext, r: &R, text: &str) {
