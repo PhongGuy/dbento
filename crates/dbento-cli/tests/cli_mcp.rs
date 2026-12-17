@@ -43,7 +43,7 @@ async fn calls(
 }
 
 /// The JSON inside a result's single fenced text block.
-fn structured(r: &CallToolResult) -> Value {
+fn body(r: &CallToolResult) -> Value {
     let [block] = r.content.as_slice() else {
         panic!("one content block: {r:?}")
     };
@@ -68,8 +68,8 @@ async fn serves_a_query_over_stdio_and_records_it_in_the_state_dir() {
         ],
     )
     .await;
-    assert_eq!(structured(&r[0])["connections"][0]["name"], "lite");
-    assert_eq!(structured(&r[1])["rows"], json!([["1"], ["2"]]));
+    assert_eq!(body(&r[0])["connections"][0]["name"], "lite");
+    assert_eq!(body(&r[1])["rows"], json!([["1"], ["2"]]));
     let history =
         std::fs::read_to_string(state.path().join("history.jsonl")).expect("history written");
     assert_eq!(history.lines().count(), 1, "{history}");
@@ -90,7 +90,7 @@ async fn execute_files_its_request_in_the_state_dirs_approvals_folder() {
         )],
     )
     .await;
-    let body = structured(&r[0]);
+    let body = body(&r[0]);
     let e = &body["error"];
     assert_eq!(e["code"], "approval_required", "{e}");
     let id = e["request_id"].as_str().expect("request_id");
@@ -133,7 +133,7 @@ async fn workspace_and_connection_flags_restrict_what_is_served() {
         ],
     )
     .await;
-    let list = structured(&r[0]);
+    let list = body(&r[0]);
     let names: Vec<&Value> = list["connections"]
         .as_array()
         .unwrap()
@@ -142,7 +142,7 @@ async fn workspace_and_connection_flags_restrict_what_is_served() {
         .collect();
     assert_eq!(names, vec![&json!("lite")]);
     assert_eq!(r[1].is_error, Some(true));
-    assert_eq!(structured(&r[1])["error"]["code"], "no_connection");
+    assert_eq!(body(&r[1])["error"]["code"], "no_connection");
 }
 
 #[test]
@@ -216,7 +216,7 @@ async fn set_limits_reads_the_policy_and_audits_in_the_state_dir() {
     )
     .await;
     assert_ne!(r[0].is_error, Some(true), "{:?}", r[0]);
-    assert_eq!(structured(&r[1])["default_rows"]["value"], 7);
+    assert_eq!(body(&r[1])["default_rows"]["value"], 7);
     let audit =
         std::fs::read_to_string(state.path().join("ai_tuning.jsonl")).expect("audit written");
     assert_eq!(audit.lines().count(), 1, "{audit}");

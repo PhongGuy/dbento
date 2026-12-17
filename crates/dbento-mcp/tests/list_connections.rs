@@ -88,7 +88,16 @@ async fn the_text_block_is_the_json_inside_a_fresh_nonce_fence() {
     let second = server.call("list_connections", json!({})).await;
     let (n1, body) = unfence(&text(&first));
     let (n2, _) = unfence(&text(&second));
-    assert_eq!(Some(body), first.structured_content);
+    assert!(
+        first.structured_content.is_none(),
+        "no structured copy: {first:?}"
+    );
+    assert_eq!(first.content.len(), 1, "exactly one content block");
+    assert_eq!(
+        body,
+        server.ok("list_connections", json!({})).await,
+        "body is the connection list"
+    );
     assert_eq!(n1.len(), 32, "{n1}");
     assert!(
         n1.chars()
