@@ -8,14 +8,15 @@ use std::ops::RangeInclusive;
 use std::rc::Rc;
 
 use dbento_core::{CellRef, ColumnInfo, EditValue, Engine, FkDirection, display_key};
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::table::{Column, TableDelegate, TableSelection, TableState};
+use gpui_kit::component::{ActiveTheme as _, Size};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, Div, Edges, Entity, Focusable as _, FontWeight, InteractiveElement,
-    IntoElement, Modifiers, MouseButton, MouseDownEvent, ParentElement, Pixels, SharedString,
-    StatefulInteractiveElement, Styled, TestSupportExt, Window, div, px,
+    AnyElement, App, Bounds, Context, Div, Edges, Entity, Focusable as _, FontWeight,
+    InteractiveElement, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, TestSupportExt,
+    Window, canvas, div, fill, point, px, size,
 };
 
 use crate::grid_menu::GridTarget;
@@ -125,6 +126,8 @@ pub struct ResultsDelegate {
     /// The cell inside the range that the open grid menu acts on, which holds the kit's cursor
     /// until the menu closes, in table indexes.
     pub menu_cell: Option<(usize, usize)>,
+    /// The data column whose header divider the pointer is on, painted in the hover colour.
+    pub divider_hover: Rc<Cell<Option<usize>>>,
 }
 
 /// The advance of one monospace character at the grid's font size.
@@ -473,7 +476,68 @@ fn modifier_click(
     cx.notify();
 }
 
+/// How far either side of a header boundary the divider takes the hover colour, matching
+/// the kit's resize band.
+const DIVIDER_REACH: Pixels = px(4.);
+
 impl ResultsDelegate {
+    /// The divider on data column `data`'s header edge. It is placed against the cell's right
+    /// edge, past the kit's own and our cell padding, and draws one pixel just inside the
+    /// kit's resize hairline. A window-level move listener lights it while the pointer is
+    /// within the resize band, since the band itself sits above the header and takes no styling.
+    fn divider(&self, data: usize, cx: &App) -> impl IntoElement + use<> {
+        let kit_pad = Size::from(settings::active_metrics(cx).grid_row)
+            .table_cell_padding()
+            .right;
+        let offset = CELL_PADDING.right + (kit_pad - CELL_PADDING.right).max(px(0.));
+        let (idle, lit) = (theme::header_divider(cx), theme::header_divider_hover(cx));
+        let hovered = Rc::clone(&self.divider_hover);
+        let paint = move |bounds: Bounds<Pixels>, (), window: &mut Window, _: &mut App| {
+            let color = if hovered.get() == Some(data) {
+                lit
+            } else {
+                idle
+            };
+            let line = Bounds::new(bounds.origin, size(px(1.), bounds.size.height));
+            window.paint_quad(fill(line, color));
+            // The cell clips to itself, so the mask ends at the edge when the edge is in view;
+            // only then does the band reach past it, into the next column's half.
+            let (edge, mask) = (bounds.right(), window.content_mask().bounds);
+            let reach = if mask.right() >= edge - px(0.5) {
+                edge + DIVIDER_REACH
+            } else {
+                mask.right()
+            };
+            let band = Bounds::from_corners(
+                point((edge - DIVIDER_REACH).max(mask.left()), mask.top()),
+                point(reach, mask.bottom()),
+            );
+            // A resize drag keeps the colour even when the pointer outruns the boundary.
+            window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                if !phase.bubble() {
+                    return;
+                }
+                let (inside, lit_now) = (band.contains(&e.position), hovered.get() == Some(data));
+                if inside && !lit_now {
+                    hovered.set(Some(data));
+                    window.refresh();
+                } else if !inside && lit_now && !cx.has_active_drag() {
+                    hovered.set(None);
+                    window.refresh();
+                }
+            });
+        };
+        div()
+            .id(("result-col-divider", data))
+            .test_support()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right(-offset)
+            .w(px(2.))
+            .child(canvas(|_, _, _| {}, paint).size_full())
+    }
+
     fn store<'a>(&self, cx: &'a App) -> Option<&'a ResultStore> {
         self.model
             .read(cx)
@@ -726,7 +790,10 @@ impl TableDelegate for ResultsDelegate {
         let model = self.model.clone();
         let column = name.clone();
         let menu_target = Rc::clone(&self.menu_target);
+        let divider = self.divider(data, cx);
         head.id(("result-col", data))
+            .relative()
+            .child(divider)
             // A right-click on the header aims the pane's menu at the whole column.
             .on_mouse_down(MouseButton::Right, move |_, _, _| {
                 menu_target.set(GridTarget::Header(data + 1));

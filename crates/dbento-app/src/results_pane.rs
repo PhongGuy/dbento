@@ -493,6 +493,7 @@ impl ResultsPane {
             editing: None,
             menu_target: Rc::clone(&menu_target),
             menu_cell: None,
+            divider_hover: Default::default(),
         };
         let table = cx.new(|cx| {
             TableState::new(delegate, window, cx)
