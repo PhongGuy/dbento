@@ -19,7 +19,7 @@ pub(crate) struct DownloadArgs {
     /// The object, as `s3://bucket/key`.
     url: String,
     /// The file to write.
-    #[arg(short, long, value_name = "PATH")]
+    #[arg(short, long, value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
     output: PathBuf,
     /// Replace the file when it already exists.
     #[arg(long)]

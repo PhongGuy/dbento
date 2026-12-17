@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::Context;
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum, ValueHint};
 use dbento_core::{Color, ConnectionConfig, Databases, Workspace};
 use serde::Serialize;
 
@@ -66,7 +66,7 @@ pub(crate) enum Exit {
 #[command(name = "dbento", version, about)]
 struct Cli {
     /// The workspace directory; without it the nearest dbento.toml above the working directory.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, value_hint = ValueHint::DirPath)]
     workspace: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
@@ -96,6 +96,7 @@ enum Command {
     Run {
         /// The query file (.sql, .js, .surql, .redis, .partiql (DynamoDB) or .s3 (S3), matching
         /// the connection's language).
+        #[arg(value_hint = ValueHint::FilePath)]
         file: PathBuf,
         /// The connection to run on.
         #[arg(long)]
@@ -133,6 +134,18 @@ enum Command {
     Open {
         /// The file or folder; put `--` before a path that starts with `-`.
         path: PathBuf,
+    },
+    /// Print a shell completion script to stdout.
+    #[command(after_help = "Install (elvish and powershell source the output):\n  \
+        dbento completions bash > ~/.local/share/bash-completion/completions/dbento\n  \
+        dbento completions zsh > ~/.zfunc/_dbento   (~/.zfunc on fpath)\n  \
+        dbento completions fish > ~/.config/fish/completions/dbento.fish\n  \
+        dbento completions elvish >> ~/.config/elvish/rc.elv\n  \
+        dbento completions powershell >> $PROFILE")]
+    Completions {
+        /// The shell to generate the script for.
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
     },
     /// Sync a workspace with a Potluck team server.
     #[cfg(feature = "team")]
@@ -515,8 +528,22 @@ fn visible_subcommand_names() -> Vec<String> {
         .collect()
 }
 
+/// The completion script for `shell`, built in memory because clap_complete panics on a
+/// failed write; the caller reports a closed stdout as an ordinary error instead.
+fn completion_script(shell: clap_complete::Shell) -> Vec<u8> {
+    let mut script = Vec::new();
+    clap_complete::generate(shell, &mut Cli::command(), "dbento", &mut script);
+    script
+}
+
 async fn run(cli: Cli) -> anyhow::Result<Exit> {
     match cli.command {
+        Command::Completions { shell } => {
+            use std::io::Write;
+            std::io::stdout()
+                .lock()
+                .write_all(&completion_script(shell))?;
+        }
         Command::Open { path } => open::open_path(path.as_os_str(), cli.workspace.is_some())?,
         Command::External(words) => {
             let names = visible_subcommand_names();
@@ -1020,6 +1047,30 @@ mod tests {
         assert!(!names.iter().any(|n| n == "self-update"));
         let suggested = open::suggest("updte".as_ref(), names.iter().map(String::as_str));
         assert_eq!(suggested.as_deref(), Some("update"));
+    }
+
+    /// Every visible subcommand at every depth, so a new one is checked without editing a list.
+    fn visible_names(cmd: &clap::Command, names: &mut Vec<String>) {
+        for sub in cmd.get_subcommands().filter(|s| !s.is_hide_set()) {
+            names.push(sub.get_name().to_owned());
+            visible_names(sub, names);
+        }
+    }
+
+    #[test]
+    fn every_completion_script_names_every_visible_subcommand() {
+        let mut names = Vec::new();
+        visible_names(&Cli::command(), &mut names);
+        assert!(names.iter().any(|n| n == "completions"));
+        for shell in clap_complete::Shell::value_variants() {
+            let script = String::from_utf8(completion_script(*shell)).unwrap();
+            for name in &names {
+                assert!(
+                    script.contains(name.as_str()),
+                    "{shell} script lacks `{name}`"
+                );
+            }
+        }
     }
 
     #[cfg(unix)]
