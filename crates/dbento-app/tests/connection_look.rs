@@ -5,7 +5,7 @@ use dbento_app::ui::segment_colors;
 use dbento_core::{Engine, connection_form};
 use gpui_kit::component::{ActiveTheme as _, ThemeMode};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Hsla, TestAppContext, px};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, px};
 
 fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnectionForm>) {
     support::init(cx);
@@ -14,22 +14,6 @@ fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnectionForm>) {
     })
     .unwrap()
 }
-fn contrast(a: Hsla, b: Hsla) -> f32 {
-    let lum = |c: Hsla| {
-        let c = c.to_rgb();
-        let ch = |v: f32| {
-            if v <= 0.04045 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b)
-    };
-    let (x, y) = (lum(a), lum(b));
-    (x.max(y) + 0.05) / (x.min(y) + 0.05)
-}
-
 #[gpui_kit::test]
 fn the_selected_segment_reads_on_its_fill_and_stands_out_from_the_dialog(cx: &mut TestAppContext) {
     support::init(cx);
@@ -43,8 +27,11 @@ fn the_selected_segment_reads_on_its_fill_and_stands_out_from_the_dialog(cx: &mu
                 (t.foreground, t.list_active),
                 "{mode:?}"
             );
-            assert!(contrast(on.text, on.fill) >= 4.5, "{mode:?} text");
-            assert!(contrast(on.border, t.popover) >= 3.0, "{mode:?} border");
+            assert!(support::contrast(on.text, on.fill) >= 4.5, "{mode:?} text");
+            assert!(
+                support::contrast(on.border, t.popover) >= 3.0,
+                "{mode:?} border"
+            );
             assert_eq!(off.text, t.muted_foreground, "{mode:?}");
             assert_ne!(on.fill, off.fill, "{mode:?}");
         });
