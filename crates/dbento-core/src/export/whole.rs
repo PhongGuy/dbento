@@ -219,7 +219,18 @@ pub async fn export_statement(
     cancel.arm(server.clone());
     let _disarm = Disarm(cancel);
     let mode = session.begin_read_only().await?;
-    let pumped = pump(session, &job, &mode, cancel, &server, progress).await;
+    let want = Want::File(&job);
+    let pumped = pump(
+        session,
+        &job.sql,
+        &job.params,
+        want,
+        &mode,
+        cancel,
+        &server,
+        progress,
+    )
+    .await;
     // The session is made whole before the file can appear.
     let lost = restore(session, mode).await;
     let Pumped { sink, rows, end } = match (pumped, lost) {
@@ -353,11 +364,21 @@ async fn written(
     }
 }
 
-/// Runs the statement in `mode` and feeds its batches to a new sink. Everything that would
-/// refuse the statement is checked before it runs; the script is dropped before returning.
+/// What a re-run wants done with its rows, turned into a `Sink` once its columns are known.
+enum Want<'a> {
+    /// Write every row to the job's file.
+    File(&'a ExportJob),
+}
+
+/// Runs `sql` with `params` in `mode` and feeds its batches to the sink `want` asks for.
+/// Everything that would refuse the statement is checked before it runs; the script is
+/// dropped before returning.
+#[allow(clippy::too_many_arguments)] // the re-run's text and binds are shared by every want
 async fn pump(
     session: &mut Session,
-    job: &ExportJob,
+    sql: &str,
+    params: &ParamValues,
+    want: Want<'_>,
     mode: &ReadOnlyMode,
     cancel: &ExportCancel,
     server: &CancelHandle,
@@ -365,17 +386,17 @@ async fn pump(
 ) -> Result<Pumped, ExportError> {
     // SQLite applies some pragmas while preparing, before any check below could refuse one;
     // only a lone row-returning pragma read of the allowlist is prepared at all.
-    if session.engine() == Engine::Sqlite && names_pragma(&job.sql) && !pragma_admitted(&job.sql) {
+    if session.engine() == Engine::Sqlite && names_pragma(sql) && !pragma_admitted(sql) {
         return Err(ExportError::Refused(ExportRefusal::NoColumns));
     }
     // DuckDB settings outlive the re-run's rolled-back transaction, so no statement that
     // changes the session runs at all.
     #[cfg(feature = "duckdb")]
-    if session.engine() == Engine::Duckdb && crate::duckdb::changes_session(&job.sql) {
+    if session.engine() == Engine::Duckdb && crate::duckdb::changes_session(sql) {
         return Err(ExportError::Refused(ExportRefusal::NoColumns));
     }
     let binds = matches!(session.engine(), Engine::Postgres | Engine::Sqlite);
-    let mut script = session.read_only_script(&job.sql, mode, &job.params);
+    let mut script = session.read_only_script(sql, mode, params);
     let mut pending = match script.next().await {
         None => return Err(ExportError::Refused(ExportRefusal::NotOneStatement)),
         Some(Err(e)) => return Err(execute_error(e)),
@@ -398,7 +419,7 @@ async fn pump(
         return Err(ExportError::Refused(ExportRefusal::NoColumns));
     }
     // Values the engine would silently drop would export other rows than the result showed.
-    if !binds && !job.params.is_empty() {
+    if !binds && !params.is_empty() {
         return Err(ExportError::Refused(ExportRefusal::ParamsUnsupported));
     }
     if cancel.is_cancelled() {
@@ -414,32 +435,34 @@ async fn pump(
     if columns.is_empty() {
         return Err(ExportError::Refused(ExportRefusal::NoColumns));
     }
-    if let (ExportFormat::Insert(_), Some(expect)) = (&job.format, &job.expect)
-        && !columns
-            .iter()
-            .map(ColumnInfo::name)
-            .eq(expect.iter().map(String::as_str))
-    {
-        server.cancel();
-        return Err(ExportError::Refused(ExportRefusal::ColumnsChanged));
-    }
-    let full = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::channel(2);
-    let writer = {
-        let file = WriteFile {
-            format: job.format.clone(),
-            columns,
-            options: job.options.clone(),
-            dest: job.path.clone(),
-            full: Arc::clone(&full),
-            #[cfg(test)]
-            sheet_rows: job.sheet_rows,
-            #[cfg(test)]
-            room: job.room,
-        };
-        tokio::task::spawn_blocking(move || file.run(rx))
+    let sink = match want {
+        Want::File(job) => {
+            if let (ExportFormat::Insert(_), Some(expect)) = (&job.format, &job.expect)
+                && !columns
+                    .iter()
+                    .map(ColumnInfo::name)
+                    .eq(expect.iter().map(String::as_str))
+            {
+                server.cancel();
+                return Err(ExportError::Refused(ExportRefusal::ColumnsChanged));
+            }
+            let full = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = mpsc::channel(2);
+            let file = WriteFile {
+                format: job.format.clone(),
+                columns,
+                options: job.options.clone(),
+                dest: job.path.clone(),
+                full: Arc::clone(&full),
+                #[cfg(test)]
+                sheet_rows: job.sheet_rows,
+                #[cfg(test)]
+                room: job.room,
+            };
+            let writer = tokio::task::spawn_blocking(move || file.run(rx));
+            Sink::File { tx, writer, full }
+        }
     };
-    let sink = Sink::File { tx, writer, full };
     let mut rows = 0u64;
     let mut reported: Option<Instant> = None;
     let end = loop {
