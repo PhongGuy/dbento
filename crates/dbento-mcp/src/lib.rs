@@ -39,6 +39,7 @@ pub struct McpOptions {
     env_lookup: EnvLookup,
     ssh_env: Option<SshEnv>,
     env_targets: Option<Arc<dyn EnvTargets>>,
+    ai_policy: Option<PathBuf>,
 }
 
 impl McpOptions {
@@ -54,6 +55,7 @@ impl McpOptions {
             env_lookup: Arc::new(|name| std::env::var(name).ok()),
             ssh_env: None,
             env_targets: None,
+            ai_policy: None,
         }
     }
 
@@ -102,6 +104,12 @@ impl McpOptions {
     /// `StatePaths::from_env()`.
     pub fn env_targets(mut self, targets: Arc<dyn EnvTargets>) -> Self {
         self.env_targets = Some(targets);
+        self
+    }
+
+    /// Read the user's AI tuning policy from `path` on every call; unset, tuning is off.
+    pub fn ai_policy(mut self, path: impl Into<PathBuf>) -> Self {
+        self.ai_policy = Some(path.into());
         self
     }
 }

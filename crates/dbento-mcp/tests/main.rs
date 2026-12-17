@@ -7,6 +7,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod ai_hidden;
+mod ai_tuning;
 mod cancel;
 mod common;
 mod derived;
