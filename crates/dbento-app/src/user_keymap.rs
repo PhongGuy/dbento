@@ -7,7 +7,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use gpui_kit::{Action, Keystroke, OperatingSystem, SharedString};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::keymap;
 
@@ -330,4 +330,94 @@ fn move_aside(path: &Path) -> String {
         }
         Err(_) => format!("{name} could not be read; the default keys are in use"),
     }
+}
+
+/// One change the recorder makes to keymap.json.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeymapEdit {
+    /// Gives `id` exactly `keys` (empty unbinds), in place or appended.
+    Set {
+        /// The command id.
+        id: String,
+        /// The full new key list.
+        keys: Vec<String>,
+    },
+    /// Removes `id`'s entry so its defaults apply.
+    Reset {
+        /// The command id.
+        id: String,
+    },
+}
+
+/// Why keymap.json was not written; messages name the file, never its content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeymapWriteError {
+    /// The file is not JSON.
+    Unparseable {
+        /// The parser's message (line and column).
+        reason: String,
+    },
+    /// The file is JSON but not an object.
+    NotAnObject,
+    /// Reading, resolving or writing failed; the message names the path.
+    Io(String),
+}
+
+impl std::fmt::Display for KeymapWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unparseable { reason } => {
+                write!(
+                    f,
+                    "keymap.json is not valid JSON ({reason}); nothing was written"
+                )
+            }
+            Self::NotAnObject => {
+                f.write_str("keymap.json is not a JSON object; nothing was written")
+            }
+            Self::Io(message) => f.write_str(message),
+        }
+    }
+}
+
+/// Applies `edit` to the file at `path` as it is on disk now; nothing is written on error.
+pub fn edit_file(path: &Path, edit: &KeymapEdit) -> Result<(), KeymapWriteError> {
+    let io = |at: &Path, e: std::io::Error| {
+        KeymapWriteError::Io(format!("{} could not be written: {e}", at.display()))
+    };
+    // Write through a link to the real file so a dotfiles symlink stays a link, and keep that
+    // file's permissions; a missing file starts empty and gets the private default.
+    let (target, mut map, permissions) = match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => (path.to_path_buf(), Map::new(), None),
+        Err(e) => return Err(io(path, e)),
+        Ok(_) => {
+            let real = dunce::canonicalize(path).map_err(|e| io(path, e))?;
+            let permissions = std::fs::metadata(&real)
+                .map_err(|e| io(&real, e))?
+                .permissions();
+            let text = std::fs::read_to_string(&real).map_err(|e| io(&real, e))?;
+            let map = match serde_json::from_str::<Value>(&text) {
+                Ok(Value::Object(map)) => map,
+                Ok(_) => return Err(KeymapWriteError::NotAnObject),
+                Err(e) => {
+                    return Err(KeymapWriteError::Unparseable {
+                        reason: e.to_string(),
+                    });
+                }
+            };
+            (real, map, Some(permissions))
+        }
+    };
+    // `insert` keeps an existing key's place and `shift_remove` closes the gap in order, so the
+    // user's layout of the file survives.
+    match edit {
+        KeymapEdit::Set { id, keys } => {
+            map.insert(id.clone(), Value::from(keys.clone()));
+        }
+        KeymapEdit::Reset { id } => {
+            map.shift_remove(id);
+        }
+    }
+    crate::persist::save_json_with(&target, &Value::Object(map), permissions)
+        .map_err(|e| io(&target, e))
 }

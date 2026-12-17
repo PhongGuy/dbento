@@ -57,6 +57,16 @@ pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> Loaded<T> {
 /// goes to a temporary sibling that is synced and renamed over `path`, so a reader
 /// sees either the old file or the new one.
 pub fn save_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    save_json_with(path, value, None)
+}
+
+/// As `save_json`, giving the new file `permissions` before it replaces `path` (None keeps the
+/// temp file's own, 0600 on Unix).
+pub fn save_json_with<T: Serialize>(
+    path: &Path,
+    value: &T,
+    permissions: Option<std::fs::Permissions>,
+) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -65,6 +75,9 @@ pub fn save_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     serde_json::to_writer_pretty(&mut file, value)?;
     file.write_all(b"\n")?;
+    if let Some(permissions) = permissions {
+        file.as_file().set_permissions(permissions)?;
+    }
     file.as_file().sync_all()?;
     file.persist(path).map_err(|e| e.error)?;
     Ok(())
