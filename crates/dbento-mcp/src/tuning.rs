@@ -2,9 +2,13 @@
 //! workspace's policy.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use dbento_core::ai_policy::{Limit, WorkspacePolicy};
+use dbento_core::ConnectionConfig;
+use dbento_core::ai_policy::{
+    AuditOutcome, Limit, TuningAudit, WorkspacePolicy, append_tuning_audit,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -272,17 +276,83 @@ fn refusal(code: &'static str, reason: String) -> ToolError {
     )
 }
 
-/// Checks every requested value against the policy and, only when all pass, stores them in
-/// one step and answers with the limits now in force. A refused call changes nothing.
+/// Checks every requested value against the policy, audits the attempt, and only when the
+/// checks pass and the audit line is written stores the values in one step, answering with
+/// the limits now in force. A refused or unaudited call changes nothing.
 pub(crate) async fn set(
     server: &DbentoServer,
     args: SetLimitsArgs,
 ) -> Result<LimitsView, ToolError> {
+    let requested = args.requested();
+    let checked = check(server, &args, &requested).await;
+    let at_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let entry = |outcome| {
+        TuningAudit::new(
+            at_ms,
+            server.root(),
+            args.connection.as_deref(),
+            requested.clone(),
+            outcome,
+        )
+    };
+    let conn = match checked {
+        Ok(conn) => conn,
+        Err(e) => {
+            // A refusal is logged on a best-effort basis; the AI sees the refusal either way.
+            let code = e.code().to_owned();
+            audit(server, entry(AuditOutcome::Refused { code })).await;
+            return Err(e);
+        }
+    };
+    // The applied line goes first, so a change that cannot be recorded never takes effect.
+    if !audit(server, entry(AuditOutcome::Applied)).await {
+        return Err(refusal(
+            "audit_unavailable",
+            "the AI tuning audit log cannot be written, so no limit was changed".to_owned(),
+        ));
+    }
+    {
+        let mut tuned = server.tuned();
+        let scope = match &conn {
+            Some(c) => tuned.connection_mut(c.name()),
+            None => &mut tuned.session,
+        };
+        for &(limit, value) in &requested {
+            scope.set(limit, value, at_ms);
+        }
+    }
+    get(
+        server,
+        LimitsArgs {
+            connection: args.connection,
+        },
+    )
+    .await
+}
+
+/// Appends `entry` to the audit log off the async runtime; false when no log is set or the
+/// write failed.
+async fn audit(server: &DbentoServer, entry: TuningAudit) -> bool {
+    let Some(path) = server.ai_tuning_log().map(Path::to_path_buf) else {
+        return false;
+    };
+    tokio::task::spawn_blocking(move || append_tuning_audit(&path, &entry))
+        .await
+        .is_ok_and(|written| written.is_ok())
+}
+
+/// Runs the checks in order and returns the named connection, or the first refusal.
+async fn check(
+    server: &DbentoServer,
+    args: &SetLimitsArgs,
+    requested: &[(Limit, u64)],
+) -> Result<Option<ConnectionConfig>, ToolError> {
     let conn = match &args.connection {
         Some(name) => Some(server.find(name).await?.conn),
         None => None,
     };
-    let requested = args.requested();
     if requested.is_empty() {
         return Err(ToolError::new(
             "invalid_value",
@@ -309,7 +379,7 @@ pub(crate) async fn set(
             format!("the user locked {}", limit.request_key()),
         ));
     }
-    for &(limit, value) in &requested {
+    for &(limit, value) in requested {
         if let Some(ceiling) = policy.ceiling(limit).filter(|&c| value > c) {
             return Err(refusal(
                 "above_ceiling",
@@ -352,26 +422,7 @@ pub(crate) async fn set(
             ),
         ));
     }
-    let at_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-    {
-        let mut tuned = server.tuned();
-        let scope = match &conn {
-            Some(c) => tuned.connection_mut(c.name()),
-            None => &mut tuned.session,
-        };
-        for &(limit, value) in &requested {
-            scope.set(limit, value, at_ms);
-        }
-    }
-    get(
-        server,
-        LimitsArgs {
-            connection: args.connection,
-        },
-    )
-    .await
+    Ok(conn)
 }
 
 #[cfg(test)]

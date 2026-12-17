@@ -40,6 +40,7 @@ pub struct McpOptions {
     ssh_env: Option<SshEnv>,
     env_targets: Option<Arc<dyn EnvTargets>>,
     ai_policy: Option<PathBuf>,
+    ai_tuning_log: Option<PathBuf>,
 }
 
 impl McpOptions {
@@ -56,6 +57,7 @@ impl McpOptions {
             ssh_env: None,
             env_targets: None,
             ai_policy: None,
+            ai_tuning_log: None,
         }
     }
 
@@ -110,6 +112,13 @@ impl McpOptions {
     /// Read the user's AI tuning policy from `path` on every call; unset, tuning is off.
     pub fn ai_policy(mut self, path: impl Into<PathBuf>) -> Self {
         self.ai_policy = Some(path.into());
+        self
+    }
+
+    /// Append every `set_limits` attempt to the audit log at `path`; unset, `set_limits`
+    /// answers `audit_unavailable` and changes nothing.
+    pub fn ai_tuning_log(mut self, path: impl Into<PathBuf>) -> Self {
+        self.ai_tuning_log = Some(path.into());
         self
     }
 }

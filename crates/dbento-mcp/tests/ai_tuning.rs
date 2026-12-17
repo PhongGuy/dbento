@@ -6,7 +6,7 @@ use dbento_mcp::McpOptions;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::common::TestServer;
+use crate::common::{TestServer, text};
 
 /// One row whose `note` is 2,000 characters: 1,999 zeros and a 7.
 const SETUP: &str = "CREATE TABLE t(note TEXT); INSERT INTO t VALUES (printf('%02000d', 7));";
@@ -35,7 +35,10 @@ impl Tuning {
     }
 
     async fn start(extra_toml: &str) -> Tuning {
-        Tuning::start_with(extra_toml, |o, _| o).await
+        Tuning::start_with(extra_toml, |o, state| {
+            o.ai_tuning_log(state.join("ai_tuning.jsonl"))
+        })
+        .await
     }
 
     fn policy_path(&self) -> PathBuf {
@@ -395,4 +398,152 @@ async fn checks_run_in_order_and_refuse_the_whole_call() {
         (json!(100), json!(false)),
         "nothing of a refused call applies: {v}"
     );
+}
+
+impl Tuning {
+    fn audit_path(&self) -> PathBuf {
+        self.state.path().join("ai_tuning.jsonl")
+    }
+
+    /// The audit log's lines as JSON; empty when the file does not exist.
+    fn audit_lines(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.audit_path())
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("an audit line is JSON"))
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn every_attempt_is_audited_and_an_applied_one_before_it_takes_effect() {
+    let t = Tuning::start("").await;
+    t.server.err("set_limits", json!({"max_rows": 10})).await;
+    t.policy(json!({"enabled": true, "limits": {"max_rows": {"ceiling": 2000}, "cell_cut": {"locked": true}}}));
+    t.server.err("set_limits", json!({"cell_cut": 512})).await;
+    t.server
+        .ok(
+            "set_limits",
+            json!({"connection": "lite", "max_rows": 1500, "timeout_ms": 2000}),
+        )
+        .await;
+    let lines = t.audit_lines();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    for line in &lines {
+        assert!(line["at"].is_u64(), "{line}");
+        assert_eq!(line["workspace"], t.workspace_key(), "{line}");
+    }
+    assert_eq!(
+        lines[0],
+        json!({"at": lines[0]["at"], "workspace": t.workspace_key(), "connection": null,
+               "requested": {"max_rows": 10}, "outcome": "refused", "code": "tuning_off"})
+    );
+    assert_eq!(
+        (lines[1]["outcome"].clone(), lines[1]["code"].clone()),
+        (json!("refused"), json!("locked"))
+    );
+    assert_eq!(
+        (
+            lines[2]["outcome"].clone(),
+            lines[2]["connection"].clone(),
+            lines[2]["requested"].clone(),
+            lines[2]["code"].clone()
+        ),
+        (
+            json!("applied"),
+            json!("lite"),
+            json!({"max_rows": 1500, "timeout_ms": 2000}),
+            Value::Null
+        )
+    );
+}
+
+#[tokio::test]
+async fn safety_settings_and_unknown_fields_are_protocol_errors() {
+    let t = Tuning::start("").await;
+    t.enabled();
+    for args in [
+        json!({"read_only": false}),
+        json!({"hidden": []}),
+        json!({"user": "admin"}),
+        json!({"max_rows": 10, "approve": true}),
+        json!({"max_rows": -1}),
+        json!({"max_rows": "10"}),
+    ] {
+        // rmcp answers an argument that fails to deserialize with an isError result of its
+        // own, before the tool runs; a refusal from the tool always carries an `error` object.
+        let result = t
+            .server
+            .call_raw("set_limits", args.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{args}: {e}"));
+        assert_eq!(result.is_error, Some(true), "{args}: {result:?}");
+        assert!(result.structured_content.is_none(), "{args}: {result:?}");
+        assert!(
+            text(&result).starts_with("failed to deserialize parameters"),
+            "{args}: {result:?}"
+        );
+    }
+    assert!(
+        t.audit_lines().is_empty(),
+        "a call that never reached the tool is not audited"
+    );
+    assert_eq!(
+        t.server.ok("get_limits", json!({})).await["max_rows"]["tuned"],
+        false
+    );
+}
+
+#[tokio::test]
+async fn without_a_writable_audit_log_nothing_is_applied() {
+    let unlogged = Tuning::start_with("", |o, _| o).await;
+    unlogged.enabled();
+    let e = unlogged
+        .server
+        .err("set_limits", json!({"default_rows": 3}))
+        .await;
+    assert_eq!(e["code"], "audit_unavailable", "{e}");
+    assert!(message(&e).ends_with(SUFFIX), "{e}");
+    assert_eq!(unlogged.server.ok("query", q(MANY)).await["row_count"], 100);
+    let blocked = Tuning::start("").await;
+    blocked.enabled();
+    std::fs::create_dir(blocked.audit_path()).expect("a folder where the log goes");
+    let e = blocked
+        .server
+        .err("set_limits", json!({"default_rows": 3}))
+        .await;
+    assert_eq!(e["code"], "audit_unavailable", "{e}");
+    assert_eq!(blocked.server.ok("query", q(MANY)).await["row_count"], 100);
+    assert_eq!(
+        blocked.server.ok("get_limits", json!({})).await["default_rows"]["tuned"],
+        false
+    );
+}
+
+#[tokio::test]
+async fn the_server_never_writes_the_policy_file() {
+    let t = Tuning::start("").await;
+    t.server.ok("get_limits", json!({})).await;
+    t.server.err("set_limits", json!({"max_rows": 10})).await;
+    t.server.ok("query", q("SELECT 1")).await;
+    assert!(
+        !t.policy_path().exists(),
+        "a missing policy file is not created"
+    );
+    t.enabled();
+    let read = || {
+        let path = t.policy_path();
+        (
+            std::fs::read(&path).unwrap(),
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+        )
+    };
+    let before = read();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    t.server.ok("set_limits", json!({"max_rows": 10})).await;
+    t.server
+        .ok("get_limits", json!({"connection": "lite"}))
+        .await;
+    t.server.ok("query", q("SELECT 1")).await;
+    assert_eq!(read(), before, "bytes and mtime unchanged");
 }

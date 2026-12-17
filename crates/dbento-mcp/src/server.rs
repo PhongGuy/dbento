@@ -430,6 +430,11 @@ impl DbentoServer {
         self.options.history_file.as_deref()
     }
 
+    /// The AI tuning audit log, when `set_limits` may change anything at all.
+    pub(crate) fn ai_tuning_log(&self) -> Option<&std::path::Path> {
+        self.options.ai_tuning_log.as_deref()
+    }
+
     /// The approvals folder, when the server may file requests at all.
     pub(crate) fn approvals(&self) -> Option<&std::path::Path> {
         self.options.approvals_dir.as_deref()
