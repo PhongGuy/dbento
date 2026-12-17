@@ -1711,7 +1711,9 @@ impl TabModel {
             | Event::TransactionEnded { .. }
             | Event::Target { .. }
             | Event::Settling { .. }
-            | Event::ExportDone { .. } => {}
+            | Event::ExportDone { .. }
+            | Event::CountProgress { .. }
+            | Event::CountDone { .. } => {}
         }
     }
 

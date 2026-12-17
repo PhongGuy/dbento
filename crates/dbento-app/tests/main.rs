@@ -222,6 +222,7 @@ mod run_split;
 mod run_target;
 mod runner;
 mod runner_browse;
+mod runner_count;
 mod runner_explain;
 mod runner_export;
 mod runner_lifecycle;

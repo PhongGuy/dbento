@@ -191,7 +191,9 @@ async fn a_held_batch_past_the_budget_parks_and_stops_on_the_pull() {
         | Event::TransactionFailed { .. }
         | Event::SettleFailed { .. }
         | Event::ExportProgress { .. }
-        | Event::ExportDone { .. }) => {
+        | Event::ExportDone { .. }
+        | Event::CountProgress { .. }
+        | Event::CountDone { .. }) => {
             panic!("the held batch was sent or not weighed: {other:?}")
         }
     }

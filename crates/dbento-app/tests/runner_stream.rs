@@ -390,7 +390,9 @@ fn done_elapsed(seen: &[Event]) -> Duration {
             | Event::TransactionFailed { .. }
             | Event::SettleFailed { .. }
             | Event::ExportProgress { .. }
-            | Event::ExportDone { .. } => None,
+            | Event::ExportDone { .. }
+            | Event::CountProgress { .. }
+            | Event::CountDone { .. } => None,
         })
         .unwrap()
 }
