@@ -35,7 +35,8 @@ fn pixel(png_path: &Path, x: f64, y: f64) -> [u8; 3] {
     let mut buf = vec![0; reader.output_buffer_size().unwrap()];
     let frame = reader.next_frame(&mut buf).unwrap();
     let step = frame.line_size / frame.width as usize;
-    let at = y as usize * frame.line_size + x as usize * step;
+    let (x, y) = (x.round() as usize, y.round() as usize);
+    let at = y * frame.line_size + x * step;
     [buf[at], buf[at + 1], buf[at + 2]]
 }
 
@@ -76,13 +77,23 @@ async fn data_columns_draw_a_divider_on_their_right_edge() {
     let shots = tempfile::tempdir().unwrap();
     let cell = bounds(&tree, "col-header-1");
     let (edge, y) = (right(cell), cell.y + cell.h / 2.);
+    // The fill sample sits midway in the padding between a's content and its divider.
+    let (content, line) = (
+        bounds(&tree, "result-col-0"),
+        bounds(&tree, &format!("{DIVIDER}0")),
+    );
+    assert!(
+        line.x - right(content) >= 2.,
+        "a padding gap holds only the header fill"
+    );
+    let fill_x = (right(content) + line.x) / 2.;
     let driver = &pilot;
     let line_at = |name: &str| {
         let shot = shots.path().join(name);
         async move {
             driver.ok("wait", json!({ "ms": 50 })).await;
             driver.ok("screenshot", json!({ "save_to": &shot })).await;
-            (pixel(&shot, edge - 2., y), pixel(&shot, edge - 6., y))
+            (pixel(&shot, line.x, y), pixel(&shot, fill_x, y))
         }
     };
     let (idle, fill) = line_at("idle.png").await;

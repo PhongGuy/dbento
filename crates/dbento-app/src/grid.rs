@@ -14,9 +14,9 @@ use gpui_kit::component::{ActiveTheme as _, Size};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Bounds, Context, Div, Edges, Entity, Focusable as _, FontWeight,
-    InteractiveElement, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, TestSupportExt,
-    Window, canvas, div, fill, point, px, size,
+    InteractiveElement, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseExitEvent,
+    MouseMoveEvent, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled,
+    TestSupportExt, Window, canvas, div, fill, point, px, size,
 };
 
 use crate::grid_menu::GridTarget;
@@ -512,17 +512,23 @@ impl ResultsDelegate {
                 point((edge - DIVIDER_REACH).max(mask.left()), mask.top()),
                 point(reach, mask.bottom()),
             );
-            // A resize drag keeps the colour even when the pointer outruns the boundary.
+            // A resize drag keeps its own divider lit, even when the pointer outruns the
+            // boundary or crosses another column's band.
+            let exit_hovered = Rc::clone(&hovered);
             window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
-                if !phase.bubble() {
+                if !phase.bubble() || cx.has_active_drag() {
                     return;
                 }
                 let (inside, lit_now) = (band.contains(&e.position), hovered.get() == Some(data));
-                if inside && !lit_now {
-                    hovered.set(Some(data));
+                if inside != lit_now {
+                    hovered.set(inside.then_some(data));
                     window.refresh();
-                } else if !inside && lit_now && !cx.has_active_drag() {
-                    hovered.set(None);
+                }
+            });
+            // Leaving the window sends no move, so the exit itself puts the divider out.
+            window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
+                if phase.bubble() && !cx.has_active_drag() && exit_hovered.get() == Some(data) {
+                    exit_hovered.set(None);
                     window.refresh();
                 }
             });
