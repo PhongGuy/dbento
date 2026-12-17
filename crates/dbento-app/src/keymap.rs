@@ -1107,6 +1107,13 @@ pub fn keymap_path(cx: &App) -> Option<PathBuf> {
     cx.try_global::<ActiveKeymap>().and_then(|k| k.path.clone())
 }
 
+/// The active overrides; empty before a user keymap is installed.
+pub fn overrides(cx: &App) -> Overrides {
+    cx.try_global::<ActiveKeymap>()
+        .map(|k| k.overrides.clone())
+        .unwrap_or_default()
+}
+
 /// What a [`FileOpener`] calls with the file to open.
 pub type OpenFile = dyn Fn(&Path, &App);
 

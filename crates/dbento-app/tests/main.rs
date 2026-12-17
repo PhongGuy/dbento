@@ -261,6 +261,7 @@ mod settings_keyboard;
 mod settings_open;
 mod settings_startup;
 mod settings_store;
+mod shortcut_recorder;
 mod sidebar;
 mod smooth_scroll;
 mod sort_after_edit;
