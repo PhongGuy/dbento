@@ -391,6 +391,17 @@ pub enum ScrollLoad {
 /// wide rows; see the load-on-scroll ceiling research note.
 pub const AUTO_LOAD_ROWS: u64 = 500_000;
 
+/// Why reaching the end of the loaded rows loads nothing by itself though more could load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoPause {
+    /// The result holds the auto-load row ceiling or more.
+    Rows(u64),
+    /// The result holds half the run's memory budget or more.
+    Memory,
+    /// The loaded rows are sorted locally, so the end is not where new rows land.
+    LocalSort,
+}
+
 /// A continuation in flight: its rows append to result 0 instead of replacing it.
 struct Append {
     /// Rows a sorted re-run repeats from its start, dropped as they arrive.
@@ -521,6 +532,8 @@ pub struct TabModel {
     /// A Fetch or continuation failed or was stopped, so nothing loads by itself until the
     /// user asks for more or runs again.
     auto_blocked: bool,
+    /// Rows past which nothing loads by itself; `AUTO_LOAD_ROWS` unless set.
+    auto_load_rows: u64,
     /// The apply or the commit/rollback in flight; dropping it aborts the work.
     save_task: Option<Task<()>>,
     /// The open transaction waiting on the prompt's answer.
@@ -729,6 +742,7 @@ impl TabModel {
             load_on_scroll: true,
             last_auto_y: 0.0,
             auto_blocked: false,
+            auto_load_rows: AUTO_LOAD_ROWS,
             save_task: None,
             applied: None,
             prompt: None,
@@ -4084,9 +4098,40 @@ impl TabModel {
 
     /// What reaching the end of result `ix`'s loaded rows would load by itself, if anything.
     /// None while the switch is off, a load failed or was stopped, the tab is closed, fenced,
-    /// stopping or saving, or a load is already in flight; an expired query and a sorted
-    /// browse never load by themselves.
+    /// stopping or saving, a load is already in flight, or `auto_load_paused(ix)` is Some; an
+    /// expired query and a sorted browse never load by themselves.
     pub fn scroll_load(&self, ix: usize) -> Option<ScrollLoad> {
+        let load = self.scroll_candidate(ix)?;
+        self.auto_pause(ix).is_none().then_some(load)
+    }
+
+    /// Why `scroll_load(ix)` is None when it would otherwise name a load; None when nothing
+    /// would load anyway. A local sort wins over the row ceiling, which wins over memory.
+    pub fn auto_load_paused(&self, ix: usize) -> Option<AutoPause> {
+        self.scroll_candidate(ix)?;
+        self.auto_pause(ix)
+    }
+
+    /// Sets the row ceiling past which nothing loads by itself.
+    pub fn set_auto_load_rows(&mut self, rows: u64) {
+        self.auto_load_rows = rows;
+    }
+
+    fn auto_pause(&self, ix: usize) -> Option<AutoPause> {
+        let store = &self.results.get(ix)?.store;
+        if store.local_sort().is_some() {
+            Some(AutoPause::LocalSort)
+        } else if store.rows() >= self.auto_load_rows {
+            Some(AutoPause::Rows(self.auto_load_rows))
+        } else if (store.heap_bytes() as u64).saturating_mul(2) >= self.limits.max_result_bytes {
+            Some(AutoPause::Memory)
+        } else {
+            None
+        }
+    }
+
+    // `scroll_load` before the pauses: what would load if no ceiling or sort held it back.
+    fn scroll_candidate(&self, ix: usize) -> Option<ScrollLoad> {
         let idle = self.load_on_scroll
             && !self.auto_blocked
             && self.fence.is_none()

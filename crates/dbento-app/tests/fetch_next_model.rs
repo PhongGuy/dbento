@@ -3,7 +3,7 @@ use crate::support;
 use crate::support::{MANY, fixture, init_tokio, spec, wait_real};
 use dbento_app::history::HistoryLog;
 use dbento_app::runner::{Event, RunnerTuning, StatementEnd, StopReason};
-use dbento_app::tab_model::{CapView, Expiry, ScrollLoad, TabModel};
+use dbento_app::tab_model::{AutoPause, CapView, Expiry, ScrollLoad, TabModel};
 use dbento_core::{History, HistoryEntry, HistoryFilter, HistoryOutcome};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use std::path::{Path, PathBuf};
@@ -356,5 +356,57 @@ fn a_parked_result_fetches_once_per_scrolled_offset(cx: &mut TestAppContext) {
             "a re-render at the same offset"
         );
         assert!(m.load_on_scroll_at(0, -900.0, cx));
+    });
+}
+
+#[gpui_kit::test]
+fn auto_load_pauses_at_the_row_ceiling_but_fetch_next_works(cx: &mut TestAppContext) {
+    let (fx, dir) = (fixture("", ""), tempfile::tempdir().unwrap());
+    let (m, _) = capped(cx, &fx, dir.path(), LONG_PARK);
+    m.update(cx, |m, _| m.set_auto_load_rows(1_000));
+    park(cx, &m);
+    m.update(cx, |m, _| {
+        assert_eq!(m.auto_load_paused(0), Some(AutoPause::Rows(1_000)));
+        assert_eq!(m.scroll_load(0), None);
+        m.fetch_next();
+        assert_eq!(m.cap_view(0), Some(CapView::Fetching));
+    });
+}
+
+#[gpui_kit::test]
+fn auto_load_pauses_at_half_the_memory_budget(cx: &mut TestAppContext) {
+    let fx = fixture("", "");
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let (probe, _) = capped(cx, &fx, dirs[0].path(), LONG_PARK);
+    park(cx, &probe);
+    let h = probe.read_with(cx, |m, _| m.results()[0].store.heap_bytes() as u64);
+    let (at_half, _) = capped(cx, &fx, dirs[1].path(), LONG_PARK);
+    at_half.update(cx, |m, _| m.set_max_result_bytes(2 * h));
+    park(cx, &at_half);
+    at_half.read_with(cx, |m, _| {
+        assert_eq!(m.auto_load_paused(0), Some(AutoPause::Memory));
+        assert_eq!(m.scroll_load(0), None);
+    });
+    let (under, _) = capped(cx, &fx, dirs[2].path(), LONG_PARK);
+    under.update(cx, |m, _| m.set_max_result_bytes(2 * h + 2));
+    park(cx, &under);
+    under.read_with(cx, |m, _| {
+        assert_eq!(m.auto_load_paused(0), None);
+        assert_eq!(m.scroll_load(0), Some(ScrollLoad::Fetch));
+    });
+}
+
+#[gpui_kit::test]
+fn auto_load_pauses_while_sorted_locally(cx: &mut TestAppContext) {
+    let (fx, dir) = (fixture("", ""), tempfile::tempdir().unwrap());
+    let (m, _) = capped(cx, &fx, dir.path(), LONG_PARK);
+    park(cx, &m);
+    m.update(cx, |m, cx| {
+        assert!(m.sort_loaded(0, 0, Some(true), cx));
+        assert_eq!(m.auto_load_paused(0), Some(AutoPause::LocalSort));
+        assert_eq!(m.scroll_load(0), None);
+        assert!(m.sort_loaded(0, 0, None, cx));
+        assert_eq!(m.auto_load_paused(0), None);
+        assert_eq!(m.scroll_load(0), Some(ScrollLoad::Fetch));
     });
 }
