@@ -459,7 +459,7 @@ async fn every_attempt_is_audited_and_an_applied_one_before_it_takes_effect() {
 }
 
 #[tokio::test]
-async fn safety_settings_and_unknown_fields_are_protocol_errors() {
+async fn safety_settings_and_unknown_fields_never_reach_the_tool() {
     let t = Tuning::start("").await;
     t.enabled();
     for args in [

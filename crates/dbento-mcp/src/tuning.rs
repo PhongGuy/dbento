@@ -134,8 +134,8 @@ pub(crate) fn resolve_timeout(
 /// `get_limits` input: one connection, or none for the session-wide view.
 #[derive(Deserialize, JsonSchema)]
 pub(crate) struct LimitsArgs {
-    /// The connection's name, as `list_connections` gives it; omit it for the limits that
-    /// hold where no connection has its own tuned value.
+    /// The connection's name, as `list_connections` gives it; omit it for the session-wide
+    /// view, which a connection's production tag or its own statement timeout can tighten.
     connection: Option<String>,
 }
 
@@ -549,6 +549,20 @@ mod tests {
         );
         p.set_reset_at(301);
         assert_eq!(resolve(&p, &t, Some("lite"), false).max_rows, MAX_ROWS);
+    }
+
+    #[test]
+    fn a_stale_connection_value_falls_back_to_the_live_session_value() {
+        let mut t = Tuned::default();
+        t.connection_mut("lite").set(Limit::MaxRows, 1200, 100);
+        t.session.set(Limit::MaxRows, 1500, 300);
+        let mut p = on();
+        p.set_reset_at(200);
+        assert_eq!(
+            resolve(&p, &t, Some("lite"), false).max_rows,
+            1500,
+            "the void connection value does not shadow the session"
+        );
     }
 
     #[test]

@@ -306,7 +306,8 @@ impl TestServer {
             .unwrap_or_else(|e| panic!("{tool}: {e}"))
     }
 
-    /// Call `tool` and return the JSON-RPC outcome as is, protocol errors included.
+    /// Call `tool` and return the outcome without unwrapping: an `isError` result or a
+    /// transport failure.
     pub async fn call_raw(
         &self,
         tool: &str,

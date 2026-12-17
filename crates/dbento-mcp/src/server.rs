@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use dbento_core::ai_policy::{AiTuningPolicy, WorkspacePolicy};
-
 use dbento_core::{
     ColumnMeta, ConnectionConfig, Databases, Engine, EnvTargets, FileEnvTargets, HintAudience,
     RelationKind, RelationRef, SecretStore, SessionOptions, SshEnv, SshSecrets, StatePaths,
@@ -58,7 +57,8 @@ may carry the user's `reason`. \
 for this session only if the user opted this workspace in, and only within the user's ceiling \
 for each limit; a locked limit cannot change, and the timeout and production connections can \
 only be tightened. \
-A refusal from `set_limits` is final: do not retry it, ask the user instead.";
+A policy refusal from `set_limits` is final: do not retry it, ask the user instead; \
+`invalid_value` and `no_connection` are input errors to fix and send again.";
 
 /// How long `list_databases` waits for the open and the listing together.
 const LIST_DATABASES_CAP: Duration = Duration::from_secs(5);
@@ -609,12 +609,12 @@ impl DbentoServer {
     #[tool(
         description = "Run exactly one statement in the connection's query language (on SQL \
                        Server one batch) in a read-only session and return its rows as text \
-                       cells: null, a string, or {\"hex\"} \
-                       for bytes; a cell longer than the cell cut is cut and marked \"cut\". \
-                       At most max_rows rows (default `default_rows`, capped at `max_rows`) and \
-                       about the byte budget are returned; `get_limits` shows each of these \
-                       limits. `truncated_by` names the bound that cut the result. Only the first result \
-                       is returned; `extra_results` counts the later ones. Writes and DDL are \
+                       cells: null, a string, or {\"hex\"} for bytes; a cell longer than the \
+                       cell cut is cut and marked \"cut\". At most max_rows rows (default \
+                       `default_rows`, capped at `max_rows`) and about the byte budget are \
+                       returned; `get_limits` shows each of these limits. `truncated_by` names \
+                       the bound that cut the result. Only the first result is returned; \
+                       `extra_results` counts the later ones. Writes and DDL are \
                        refused. On SurrealDB one statement, so a LET or BEGIN script is \
                        refused; `rolled_back` marks a result whose changes did not persist. On \
                        MongoDB `documents` holds each row's stored document as relaxed Extended \

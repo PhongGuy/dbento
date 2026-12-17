@@ -16,9 +16,8 @@ pub const MAX_ROWS: u64 = 1000;
 pub const BYTE_BUDGET: u64 = 64 << 10;
 /// The bytes of one cell shown untuned before it is cut.
 pub const CELL_CUT: u64 = 4 << 10;
-// The largest values whose worst result stays within about ten times a typical MCP client's
-// default output cap; no ceiling may exceed them.
-/// The most rows any ceiling allows, for both row limits.
+/// The most rows any ceiling allows, for both row limits. The hard maxima keep a worst-case
+/// result within about ten times a typical MCP client's default output cap.
 pub const HARD_MAX_ROWS: u64 = 5000;
 /// The largest byte budget any ceiling allows.
 pub const HARD_MAX_BYTE_BUDGET: u64 = 128 << 10;
