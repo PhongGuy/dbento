@@ -116,24 +116,18 @@ pub fn browse_sql(target: &EditTarget, browse: &Browse) -> Result<String, Browse
         .as_ref()
         .map(|k| keyset_condition(target, browse, k))
         .transpose()?;
-    let rel = target.relation();
-    let only = if target.only() { "ONLY " } else { "" };
     let mut sql = String::from("SELECT ");
     for locator in target.locators() {
         sql.push_str(&ident(locator));
         sql.push_str(", ");
     }
-    let qualified = format!("{}.{}", ident(rel.schema()), ident(rel.name()));
     // MySQL reads a bare `*` after other select items as a syntax error, so it qualifies it.
     if engine == Engine::Mysql && !target.locators().is_empty() {
-        sql.push_str(&format!("{qualified}."));
+        sql.push_str(&format!("{}.", qualified(target)));
     }
-    sql.push_str(&format!("*\nFROM {only}{qualified}"));
-    // The filter goes in untrimmed on its own lines so a trailing `--` comment ends before `)`.
-    let filter = browse.filter.as_deref().filter(|f| !f.trim().is_empty());
-    if let Some(filter) = filter {
-        sql.push_str(&format!("\nWHERE (\n{filter}\n)"));
-    }
+    sql.push_str("*\n");
+    sql.push_str(&from_where(target, browse));
+    let filter = filter(browse);
     if let Some(keyset) = keyset {
         let joiner = if filter.is_some() { "AND" } else { "WHERE" };
         sql.push_str(&format!("\n{joiner} {keyset}"));
@@ -170,6 +164,41 @@ pub fn browse_sql(target: &EditTarget, browse: &Browse) -> Result<String, Browse
     }
     one_statement(engine, &sql)?;
     Ok(sql)
+}
+
+/// `SELECT count(*)` over the rows [`browse_sql`] would show, with its filter checked the same
+/// way; locators, sort and keyset change no count, so they are left out.
+pub fn browse_count_sql(target: &EditTarget, browse: &Browse) -> Result<String, BrowseError> {
+    let sql = format!("SELECT count(*)\n{}", from_where(target, browse));
+    one_statement(target.engine(), &sql)?;
+    Ok(sql)
+}
+
+/// The browse's filter, unless it is blank.
+fn filter(browse: &Browse) -> Option<&str> {
+    browse.filter.as_deref().filter(|f| !f.trim().is_empty())
+}
+
+/// The target's quoted `schema.name`.
+fn qualified(target: &EditTarget) -> String {
+    let rel = target.relation();
+    let engine = target.engine();
+    format!(
+        "{}.{}",
+        quote_ident(engine, rel.schema()),
+        quote_ident(engine, rel.name())
+    )
+}
+
+/// `FROM [ONLY ]<target>` and the browse's filter as a `WHERE`. The filter goes in untrimmed
+/// on its own lines so a trailing `--` comment ends before `)`.
+fn from_where(target: &EditTarget, browse: &Browse) -> String {
+    let only = if target.only() { "ONLY " } else { "" };
+    let mut sql = format!("FROM {only}{}", qualified(target));
+    if let Some(filter) = filter(browse) {
+        sql.push_str(&format!("\nWHERE (\n{filter}\n)"));
+    }
+    sql
 }
 
 /// The refusal [`browse_sql`] gives `filter` on an `engine` target, checked before a table is

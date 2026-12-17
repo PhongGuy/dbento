@@ -2,7 +2,7 @@ use dbento_app::results::ResultStore;
 use dbento_app::results_pane::displayed;
 use dbento_app::runner::StatementEnd;
 use dbento_app::status_bar::statement_text;
-use dbento_app::tab_model::StatementResult;
+use dbento_app::tab_model::{CountState, StatementResult};
 use dbento_core::{ColumnInfo, ExecuteError};
 use std::sync::Arc;
 
@@ -18,6 +18,7 @@ fn result(sql: &str) -> StatementResult {
         plan: None,
         writes: None,
         session_gen: 0,
+        count: CountState::Idle,
     }
 }
 #[test]

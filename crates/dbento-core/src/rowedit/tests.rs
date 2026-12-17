@@ -1556,3 +1556,50 @@ fn check_filter_refuses_exactly_what_browse_sql_refuses_for_a_filter() {
         Err(BrowseError::Unterminated)
     );
 }
+
+#[test]
+fn a_browse_count_keeps_the_filter_and_drops_locators_sort_and_keyset() {
+    let filtered = Browse::new(
+        Some("id > 1 -- trailing".to_owned()),
+        Some(Sort::new("nope", true)),
+    )
+    .with_after(Keyset::new(key(&[("id", t("5"))])));
+    assert_eq!(
+        browse_count_sql(&pg(), &filtered).unwrap(),
+        "SELECT count(*)\nFROM app.\"My T\"\nWHERE (\nid > 1 -- trailing\n)"
+    );
+    assert_eq!(
+        browse_count_sql(&pg_locator(), &Browse::default()).unwrap(),
+        "SELECT count(*)\nFROM ONLY public.t"
+    );
+    assert_eq!(
+        browse_count_sql(&my_full(), &Browse::new(Some("   ".to_owned()), None)).unwrap(),
+        "SELECT count(*)\nFROM `shop`.`t``x`"
+    );
+    assert_eq!(
+        browse_count_sql(&lite(), &Browse::default()).unwrap(),
+        "SELECT count(*)\nFROM main.\"order items\""
+    );
+}
+
+#[test]
+fn a_browse_count_refuses_a_filter_that_adds_a_statement_or_leaves_a_quote_open() {
+    for (filter, want) in [
+        ("1=1; DELETE FROM t", BrowseError::MultipleStatements),
+        (
+            "1=1); DELETE FROM t; SELECT (1",
+            BrowseError::MultipleStatements,
+        ),
+        ("name = 'x", BrowseError::Unterminated),
+        ("id > 1 /* note", BrowseError::Unterminated),
+    ] {
+        for target in [pg(), lite()] {
+            assert_eq!(
+                browse_count_sql(&target, &Browse::new(Some(filter.to_owned()), None)),
+                Err(want.clone()),
+                "{filter} {:?}",
+                target.engine()
+            );
+        }
+    }
+}
