@@ -13,6 +13,7 @@ mod query;
 mod saved;
 mod server;
 mod session;
+mod tuning;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
