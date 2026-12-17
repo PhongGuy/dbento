@@ -136,3 +136,17 @@ async fn every_tool_answers_with_one_fenced_text_block() {
         let _ = unfence(&block);
     }
 }
+
+// The instructions tell the client what every result looks like before it sees one.
+#[tokio::test]
+async fn instructions_describe_the_result_shape() {
+    let server = TestServer::sqlite("CREATE TABLE t(a INTEGER);", "").await;
+    let instructions = server.instructions().unwrap_or_default();
+    assert!(
+        instructions.contains(
+            "Each tool result is one text block: a notice line, then the result as JSON between \
+             `<untrusted-data-…>` tags carrying a per-call nonce."
+        ),
+        "{instructions}"
+    );
+}

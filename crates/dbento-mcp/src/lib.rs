@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod client_log;
 mod error;
 mod execute;
 mod explain;
@@ -141,6 +142,13 @@ pub async fn serve_stdio(server: DbentoServer) -> Result<(), McpError> {
         .serve(rmcp::transport::stdio())
         .await
         .map_err(|e| McpError::Transport(e.to_string()))?;
+    // Name the client on stderr only; stdout carries the protocol.
+    if let Some(info) = running.peer().peer_info() {
+        eprintln!(
+            "{}",
+            client_log::client_line(&info.client_info.name, &info.client_info.version)
+        );
+    }
     running
         .waiting()
         .await
