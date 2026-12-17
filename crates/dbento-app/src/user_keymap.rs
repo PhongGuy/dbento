@@ -255,6 +255,61 @@ pub fn conflicts(rows: &[Row], overrides: &Overrides) -> Vec<KeymapProblem> {
     found
 }
 
+/// A command that would share the recorded keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Clash {
+    /// Its command id.
+    pub id: &'static str,
+    /// Its first labelled row's label, else the id.
+    pub label: &'static str,
+    /// The context of its row with those keys; None binds everywhere.
+    pub context: Option<&'static str>,
+}
+
+/// The commands that would share `captured` with `id` if `id` got `keys`: the conflicts of
+/// `effective(overrides + (id, keys))` whose keys parse to `captured`'s strokes, minus `id`,
+/// sorted by id.
+pub fn clashes(overrides: &Overrides, id: &str, keys: &[String], captured: &str) -> Vec<Clash> {
+    let Ok(strokes) = parse_keys(captured) else {
+        return Vec::new();
+    };
+    let mut planned = overrides.clone();
+    planned.0.retain(|(i, _)| i != id);
+    planned.0.push((id.to_owned(), keys.to_vec()));
+    let rows = effective(&planned);
+    let table = keymap::bindings();
+    let mut found: Vec<Clash> = Vec::new();
+    for problem in conflicts(&rows, &planned) {
+        let KeymapProblem::Conflict { keys, ids } = problem else {
+            continue;
+        };
+        if !ids.iter().any(|i| i == id) || parse_keys(&keys).ok().as_ref() != Some(&strokes) {
+            continue;
+        }
+        // Each other command is named by the first of its rows that carries the captured keys.
+        for row in &rows {
+            let shares = ids.iter().any(|i| i == row.id)
+                && row.id != id
+                && parse_keys(&row.keys).ok().as_ref() == Some(&strokes);
+            if !shares || found.iter().any(|c| c.id == row.id) {
+                continue;
+            }
+            let label = table
+                .iter()
+                .find_map(|b| (b.id == row.id).then_some(b.label).flatten())
+                .unwrap_or(row.id);
+            found.push(Clash {
+                id: row.id,
+                label,
+                context: row.context,
+            });
+        }
+    }
+    found.sort_by_key(|c| c.id);
+    found
+}
+
 /// What reading the keymap file produced.
 #[derive(Debug)]
 pub struct FileLoad {

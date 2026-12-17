@@ -1,7 +1,8 @@
 //! Recording a command's shortcut in Settings: the recording state, the keystroke interceptor
 //! that captures every stroke before any binding sees it, and the keys area of a command row.
 
-use gpui_kit::component::{ActiveTheme as _, h_flex};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, Keystroke, Modifiers,
@@ -13,7 +14,7 @@ use super::SettingsView;
 use crate::key_record::{self, Rejection, Verdict};
 use crate::keymap::{self, chip_keys};
 use crate::ui::{Notice, NoticeKind};
-use crate::user_keymap::{self, KeymapEdit};
+use crate::user_keymap::{self, Clash, KeymapEdit};
 use crate::{theme, ui};
 
 /// Where a recorded key goes in the command's key list.
@@ -33,6 +34,8 @@ pub struct Recording {
     captured: Option<String>,
     held: Modifiers,
     rejected: Option<Rejection>,
+    clashes: Vec<Clash>,
+    kit_clash: bool,
     _intercept: Subscription,
     _blur: Subscription,
 }
@@ -56,6 +59,20 @@ impl Recording {
     /// Why the last stroke was refused, until a stroke is taken.
     pub fn rejected(&self) -> Option<Rejection> {
         self.rejected
+    }
+
+    /// The app commands the capture collides with.
+    pub fn clashes(&self) -> &[Clash] {
+        &self.clashes
+    }
+
+    /// Whether a kit binding uses the capture.
+    pub fn kit_clash(&self) -> bool {
+        self.kit_clash
+    }
+
+    fn conflicted(&self) -> bool {
+        !self.clashes.is_empty() || self.kit_clash
     }
 
     /// The modifiers held now, from the recorder's modifiers-changed events.
@@ -139,6 +156,8 @@ impl SettingsView {
             captured: None,
             held: Modifiers::default(),
             rejected: None,
+            clashes: Vec::new(),
+            kit_clash: false,
             _intercept: intercept,
             _blur: blur,
         });
@@ -168,7 +187,16 @@ impl SettingsView {
             Verdict::Save if rec.captured.is_none() => return,
             Verdict::Save => self.save(window, cx),
             Verdict::Reject(why) => rec.rejected = Some(why),
-            Verdict::Take => rec.take(stroke),
+            Verdict::Take => {
+                rec.take(stroke);
+                // Judged against the key list a save would write, so the preview matches it.
+                if let Some(captured) = rec.captured.clone() {
+                    let keys = planned_keys(rec.id, rec.slot, &captured, cx);
+                    rec.clashes =
+                        user_keymap::clashes(&keymap::overrides(cx), rec.id, &keys, &captured);
+                    rec.kit_clash = keymap::kit_uses(&rec.strokes, cx);
+                }
+            }
         }
         cx.notify();
     }
@@ -182,20 +210,9 @@ impl SettingsView {
         let (Some(captured), Some(path)) = (rec.captured, keymap::keymap_path(cx)) else {
             return;
         };
-        let mut keys: Vec<String> = keymap::commands(cx)
-            .into_iter()
-            .find(|(c, _, _)| *c == rec.id)
-            .map(|(_, _, keys)| keys.iter().map(ToString::to_string).collect())
-            .unwrap_or_default();
-        match rec.slot {
-            RecordSlot::Replace(k) if k < keys.len() => keys[k] = captured,
-            RecordSlot::Replace(_) | RecordSlot::Add => keys.push(captured),
-        }
-        let mut seen = std::collections::HashSet::new();
-        keys.retain(|k| seen.insert(k.clone()));
         let edit = KeymapEdit::Set {
             id: rec.id.to_owned(),
-            keys,
+            keys: planned_keys(rec.id, rec.slot, &captured, cx),
         };
         match user_keymap::edit_file(&path, &edit) {
             Ok(()) => {
@@ -256,6 +273,12 @@ impl SettingsView {
             Some(keys) => chip_keys(keys).into(),
             None => "Press keys…".into(),
         };
+        let conflicted = rec.conflicted();
+        let border = if conflicted {
+            cx.theme().warning
+        } else {
+            cx.theme().ring
+        };
         let recorder = div()
             .id(SharedString::from(format!("settings-key-{id}-recorder")))
             .role(Role::Label)
@@ -271,9 +294,85 @@ impl SettingsView {
             .px_2()
             .min_h(px(22.))
             .border_1()
-            .border_color(cx.theme().ring)
+            .border_color(border)
             .rounded(px(4.))
             .child(says);
-        area.child(recorder).into_any_element()
+        let conflict = conflicted.then(|| self.conflict_line(id, rec, cx));
+        area.gap_2()
+            .children(conflict)
+            .child(recorder)
+            .into_any_element()
     }
+
+    // Names who else uses the capture, with the choice to save over them or give up.
+    fn conflict_line(&self, id: &str, rec: &Recording, cx: &mut Context<Self>) -> AnyElement {
+        let mut users: Vec<String> = rec
+            .clashes
+            .iter()
+            .map(|c| match c.context {
+                Some(context) => format!("{} ({context})", c.label),
+                None => c.label.to_owned(),
+            })
+            .collect();
+        if rec.kit_clash {
+            users.push("text fields and lists".to_owned());
+        }
+        let hint: SharedString = format!("Also used by {}", users.join(", ")).into();
+        h_flex()
+            .id(SharedString::from(format!("settings-key-{id}-conflict")))
+            .role(Role::Group)
+            .test_support()
+            .gap_2()
+            .min_w_0()
+            .child(
+                div()
+                    .id(SharedString::from(format!("settings-key-{id}-hint")))
+                    .role(Role::Label)
+                    .aria_label(hint.clone())
+                    .test_support()
+                    .min_w_0()
+                    .text_color(cx.theme().warning)
+                    .child(hint),
+            )
+            .child(
+                ui::secondary(Button::new(SharedString::from(format!(
+                    "settings-key-{id}-save-anyway"
+                ))))
+                .xsmall()
+                .label("Save anyway")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.save(window, cx);
+                    cx.notify();
+                })),
+            )
+            .child(
+                ui::secondary(Button::new(SharedString::from(format!(
+                    "settings-key-{id}-cancel"
+                ))))
+                .xsmall()
+                .label("Cancel")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.end_to_search(window, cx);
+                    cx.notify();
+                })),
+            )
+            .into_any_element()
+    }
+}
+
+// The key list a save would write: the command's effective keys with the capture in its slot,
+// each key once and in effective order.
+fn planned_keys(id: &str, slot: RecordSlot, captured: &str, cx: &gpui_kit::App) -> Vec<String> {
+    let mut keys: Vec<String> = keymap::commands(cx)
+        .into_iter()
+        .find(|(c, _, _)| *c == id)
+        .map(|(_, _, keys)| keys.iter().map(ToString::to_string).collect())
+        .unwrap_or_default();
+    match slot {
+        RecordSlot::Replace(k) if k < keys.len() => keys[k] = captured.to_owned(),
+        RecordSlot::Replace(_) | RecordSlot::Add => keys.push(captured.to_owned()),
+    }
+    let mut seen = std::collections::HashSet::new();
+    keys.retain(|k| seen.insert(k.clone()));
+    keys
 }

@@ -302,3 +302,69 @@ fn closing_mid_recording_leaves_the_settings_key_working(cx: &mut TestAppContext
     );
     assert!(file(&r).is_none());
 }
+
+#[gpui_kit::test]
+fn a_key_in_use_shows_the_conflict_before_anything_is_written(cx: &mut TestAppContext) {
+    let r = rec(cx);
+    search(cx, &r, "tabs.new");
+    start(cx, &r, "tabs.new", RecordSlot::Add);
+    press(cx, &r.o, "ctrl-w");
+    assert!(present(cx, r.o.win, "settings-key-tabs.new-conflict"));
+    let hint = label_of(cx, r.o.win, "settings-key-tabs.new-hint").unwrap();
+    assert!(hint.contains("Close tab"), "{hint}");
+    assert!(file(&r).is_none());
+    click_id(cx, r.o.win, "settings-key-tabs.new-cancel");
+    assert_eq!(recording_id(cx, &r), None);
+    assert!(file(&r).is_none());
+    start(cx, &r, "tabs.new", RecordSlot::Add);
+    press(cx, &r.o, "ctrl-w");
+    click_id(cx, r.o.win, "settings-key-tabs.new-save-anyway");
+    assert_eq!(
+        json_of(&r),
+        json!({"tabs.new": ["secondary-t", "secondary-w"]})
+    );
+}
+
+#[gpui_kit::test]
+fn enter_on_a_conflict_saves_anyway(cx: &mut TestAppContext) {
+    let r = rec(cx);
+    search(cx, &r, "tabs.new");
+    start(cx, &r, "tabs.new", RecordSlot::Add);
+    press(cx, &r.o, "ctrl-w");
+    press(cx, &r.o, "enter");
+    assert_eq!(
+        json_of(&r),
+        json!({"tabs.new": ["secondary-t", "secondary-w"]})
+    );
+}
+
+#[gpui_kit::test]
+fn an_unused_key_for_save_query_shows_no_conflict(cx: &mut TestAppContext) {
+    let r = rec(cx);
+    search(cx, &r, "query.save");
+    start(cx, &r, "query.save", RecordSlot::Add);
+    press(cx, &r.o, "ctrl-alt-9");
+    assert_eq!(captured(cx, &r).as_deref(), Some("secondary-alt-9"));
+    assert!(!present(cx, r.o.win, "settings-key-query.save-conflict"));
+    let quiet = r.view.read_with(cx, |v, _| {
+        let rec = v.recording().unwrap();
+        rec.clashes().is_empty() && !rec.kit_clash()
+    });
+    assert!(quiet);
+}
+
+// The kit binds Ctrl+A (select all) in text fields; the app does not.
+#[cfg(not(target_os = "macos"))]
+#[gpui_kit::test]
+fn a_kit_key_names_text_fields_and_lists(cx: &mut TestAppContext) {
+    let r = rec(cx);
+    search(cx, &r, "tabs.new");
+    start(cx, &r, "tabs.new", RecordSlot::Add);
+    press(cx, &r.o, "ctrl-a");
+    assert!(
+        r.view
+            .read_with(cx, |v, _| v.recording().unwrap().kit_clash())
+    );
+    let hint = label_of(cx, r.o.win, "settings-key-tabs.new-hint").unwrap();
+    assert!(hint.contains("text fields and lists"), "{hint}");
+}
