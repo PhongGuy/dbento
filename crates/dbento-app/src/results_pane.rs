@@ -2941,12 +2941,11 @@ impl ResultsPane {
             }
             CountState::Done { .. } => div().flex().flex_none().children(total),
             CountState::Idle | CountState::Failed(_) | CountState::Cancelled { .. } => {
-                let offer = m.count_offer(ix);
+                let offer = m.count_offer_state(ix);
                 if offer.is_none() && total.is_none() {
                     return None;
                 }
-                let parked = matches!(m.cap_view(r.stmt), Some(CapView::Parked { .. }))
-                    || m.paused() == Some(r.stmt);
+                let parked = m.parked_result(r.stmt);
                 let button = offer.map(|offer| {
                     let (tip, disabled) = match offer {
                         Ok(_) => (count_tooltip(parked), false),

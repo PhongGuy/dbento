@@ -8,6 +8,7 @@ use dbento_core::{Engine, Writes};
 use gpui_kit::Context;
 
 use super::{CapView, StatementResult, TabModel};
+use crate::browse::BrowseState;
 use crate::results_pane::format_rows;
 use crate::runner::{Command, CountFailed, StatementEnd};
 
@@ -54,6 +55,15 @@ pub const COUNT_SESSION_REOPENED: &str =
 impl TabModel {
     /// None hides Count; Err(reason) shows it off with the reason as its tooltip.
     pub fn count_offer(&self, stmt: usize) -> Option<Result<CountJob, &'static str>> {
+        match self.count_offer_state(stmt)? {
+            Ok(()) => self.count_job(stmt).map(Ok),
+            Err(reason) => Some(Err(reason)),
+        }
+    }
+
+    /// `count_offer` without building the job, so a render can ask it without allocating.
+    /// A shown browse already ran its filter, so its count(*) builds too.
+    pub fn count_offer_state(&self, stmt: usize) -> Option<Result<(), &'static str>> {
         let (r, engine) = self.rerunnable(stmt)?;
         if matches!(
             r.store.end(),
@@ -64,16 +74,11 @@ impl TabModel {
         ) {
             return None;
         }
-        // A browse counts its table with one count(*); any other result re-runs its own text.
-        let (job, writes) = if self.browses() {
-            let state = self.browse.as_ref().filter(|_| {
-                stmt == 0 && self.target_pending.is_none() && self.deferred_target.is_none()
-            })?;
-            let job = CountJob::browse(state.target(), state.browse()).ok()?;
-            (job, Writes::No)
+        let writes = if self.browses() {
+            self.counted_browse(stmt)?;
+            Writes::No
         } else {
-            let job = CountJob::new(self.rerun_sql(r)?).with_params(self.run_params.clone());
-            (job, r.writes.unwrap_or(Writes::Unknown))
+            r.writes.unwrap_or(Writes::Unknown)
         };
         // Any refusal but a write is one the session cannot enforce.
         let availability = result_count(engine, self.read_only_level, writes);
@@ -84,7 +89,25 @@ impl TabModel {
         } else if self.txn.open() {
             Err(COUNT_IN_TXN)
         } else {
-            Ok(job)
+            Ok(())
+        })
+    }
+
+    // A browse counts its table with one count(*); any other result re-runs its own text.
+    fn count_job(&self, stmt: usize) -> Option<CountJob> {
+        if self.browses() {
+            let state = self.counted_browse(stmt)?;
+            return CountJob::browse(state.target(), state.browse()).ok();
+        }
+        let r = self.results.get(stmt)?;
+        Some(CountJob::new(self.rerun_sql(r)?).with_params(self.run_params.clone()))
+    }
+
+    // The browse a count of result `stmt` would count: only the first result, once its
+    // target has settled.
+    fn counted_browse(&self, stmt: usize) -> Option<&BrowseState> {
+        self.browse.as_ref().filter(|_| {
+            stmt == 0 && self.target_pending.is_none() && self.deferred_target.is_none()
         })
     }
 
@@ -166,7 +189,7 @@ impl TabModel {
     }
 
     /// Whether `stmt` is parked, so a re-run of it also stops its fetch.
-    pub(super) fn parked_result(&self, stmt: usize) -> bool {
+    pub(crate) fn parked_result(&self, stmt: usize) -> bool {
         matches!(self.cap_view(stmt), Some(CapView::Parked { .. })) || self.paused == Some(stmt)
     }
 
