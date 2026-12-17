@@ -398,6 +398,20 @@ Values are sent to the database as bound parameters, never spliced into the SQL,
 
 In the app, Run on a Postgres or SQLite statement with placeholders first asks you for a value for each one, with a NULL checkbox beside it. Dbento remembers the values per saved file (or per unsaved tab) until you quit, so the next run fills them in; they are never written to disk or to the query history. One exception on both the CLI and the app: a database error message can repeat a value you typed, for example one that is not a valid number, and the app keeps that message in the query history like any other error.
 
+### Shell completions
+
+`dbento completions <shell>` prints a completion script for bash, zsh, fish, PowerShell or Elvish, covering every subcommand and flag. Save it where your shell looks:
+
+```sh
+dbento completions bash > ~/.local/share/bash-completion/completions/dbento
+dbento completions zsh > ~/.zfunc/_dbento   # with ~/.zfunc on your fpath
+dbento completions fish > ~/.config/fish/completions/dbento.fish
+dbento completions elvish >> ~/.config/elvish/rc.elv
+dbento completions powershell >> $PROFILE
+```
+
+Run it again after an update, since the script lists the commands of the version that wrote it.
+
 ### The desktop app
 
 Open the app on a workspace by passing its folder:

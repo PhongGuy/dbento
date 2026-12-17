@@ -41,6 +41,7 @@ enum ReportFormat {
 #[derive(clap::Args)]
 pub(crate) struct DataGripArgs {
     /// The project folder or its `.idea` folder.
+    #[arg(value_hint = clap::ValueHint::DirPath)]
     folder: PathBuf,
     /// Report what would happen and write nothing.
     #[arg(long)]
@@ -52,7 +53,7 @@ pub(crate) struct DataGripArgs {
     #[arg(long, value_enum, default_value_t = ReportFormat::Table)]
     format: ReportFormat,
     /// A JetBrains config root to read consoles from, such as `~/.config/JetBrains`.
-    #[arg(long = "jetbrains-config")]
+    #[arg(long = "jetbrains-config", value_hint = clap::ValueHint::DirPath)]
     jetbrains_config: Vec<PathBuf>,
     /// Do not import JetBrains consoles.
     #[arg(long)]
@@ -65,6 +66,7 @@ pub(crate) struct DataGripArgs {
 #[derive(clap::Args)]
 pub(crate) struct DBeaverArgs {
     /// The project folder or its `.dbeaver` folder.
+    #[arg(value_hint = clap::ValueHint::DirPath)]
     folder: PathBuf,
     /// Report what would happen and write nothing.
     #[arg(long)]
