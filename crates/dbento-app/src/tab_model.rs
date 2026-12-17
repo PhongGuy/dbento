@@ -1654,7 +1654,8 @@ impl TabModel {
                 }
                 self.stopping = false;
                 let end = self.as_user_stop(stmt, end);
-                // Judged on the raw end, before a continuation's is rewritten to Truncated.
+                // Judged on the raw end, before a continuation's is rewritten to Truncated. A
+                // memory-budget stop latches too, harmlessly: that result is final either way.
                 let failed = matches!(end, StatementEnd::Failed(_) | StatementEnd::Stopped { .. });
                 let drifted = self.append.as_ref().is_some_and(|a| a.drifted);
                 if (fetching || self.append.is_some()) && (failed || drifted) {
@@ -1689,8 +1690,8 @@ impl TabModel {
                 }
             }
             Event::RunDone { run_id } if run_id == self.run_id => {
-                // A continuation stopped before its statement began reports no end, so result 0
-                // ends here as it stood, ready to try again.
+                // A continuation stopped or refused before its statement began reports no end,
+                // so result 0 ends here as it stood. It loaded nothing, so only a click retries.
                 if self.append.is_some()
                     && self
                         .results
@@ -1699,6 +1700,7 @@ impl TabModel {
                 {
                     self.finish_unfinished(StopReason::User);
                     self.ticking = None;
+                    self.auto_blocked = true;
                 }
                 self.running = false;
                 self.kept_check.clear();

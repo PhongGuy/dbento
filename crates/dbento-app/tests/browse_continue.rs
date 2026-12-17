@@ -618,3 +618,31 @@ fn an_idle_stop_leaves_auto_load_alone(cx: &mut TestAppContext) {
         assert_eq!(m.scroll_load(0), Some(ScrollLoad::Continue))
     });
 }
+
+#[gpui_kit::test]
+fn a_continuation_the_runner_refuses_never_continues_by_itself(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    let m = browsing(cx, &fx, "t", tuning(), "");
+    ended(cx, &m);
+    m.update(cx, |m, cx| {
+        assert!(m.load_on_scroll(0, cx));
+        // The runner refuses a run after losing a session switch, before any statement.
+        let run_id = m.run_id();
+        m.apply(Event::SettingsLost { run_id });
+        m.apply(Event::RunDone { run_id });
+        assert!(
+            m.results()[0].store.end().is_some(),
+            "result 0 ends as it stood"
+        );
+        assert_eq!(
+            m.continuation(),
+            Some(Continuation::Keyset),
+            "the button retries"
+        );
+        assert_eq!(
+            m.scroll_load(0),
+            None,
+            "a refused load is never retried by itself"
+        );
+    });
+}
