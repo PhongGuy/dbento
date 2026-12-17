@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use gpui_kit::{Action, Keystroke, SharedString};
+use gpui_kit::{Action, Keystroke, OperatingSystem, SharedString};
 use serde_json::Value;
 
 use crate::keymap;
@@ -81,12 +81,18 @@ pub struct Parsed {
     pub problems: Vec<KeymapProblem>,
 }
 
-/// Parses one key (a space-separated chord of strokes) the way GPUI will bind it. A stroke
-/// GPUI accepts with an empty key (`"ctrl-shift-"`) is rejected here, since it never fires.
+/// Parses one key (a space-separated chord of strokes) the way GPUI will bind it on the host.
 fn parse_keys(keys: &str) -> Result<Vec<Keystroke>, String> {
+    parse_keys_with(keys, crate::keymap::HOST_OS)
+}
+
+/// Parses one key (space-separated strokes) for `os`, as the loader does for the host; Err
+/// names the stroke that does not parse or has no key. A stroke GPUI accepts with an empty key
+/// (`"ctrl-shift-"`) is rejected here, since it never fires.
+pub fn parse_keys_with(keys: &str, os: OperatingSystem) -> Result<Vec<Keystroke>, String> {
     let mut strokes = Vec::new();
     for stroke in keys.split_whitespace() {
-        let parsed = Keystroke::parse_with_os(stroke, crate::keymap::HOST_OS)
+        let parsed = Keystroke::parse_with_os(stroke, os)
             .map_err(|_| format!("\"{stroke}\" does not parse"))?;
         if parsed.key.is_empty() {
             return Err(format!("\"{stroke}\" has no key"));

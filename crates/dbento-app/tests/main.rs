@@ -141,6 +141,7 @@ mod inspector_look;
 mod inspector_refs;
 mod inspector_view;
 mod kept_rows;
+mod key_record;
 mod key_tree;
 mod key_view;
 mod key_window;
