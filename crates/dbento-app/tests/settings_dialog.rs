@@ -5,6 +5,7 @@ use dbento_app::settings::{Density, Settings};
 use dbento_app::settings_dialog::{
     FontTarget, SettingsView, SettingsViewEvent, family_list, filter_families, is_installed,
 };
+use dbento_app::settings_index::{ENTRIES, SettingsPage};
 use dbento_app::settings_store::{self, SAVE_DELAY, SettingsStore};
 use dbento_app::theme::Appearance;
 use gpui_kit::test::TestWindowExt as _;
@@ -93,14 +94,34 @@ fn the_bundled_families_come_first_and_search_ignores_case() {
 #[gpui_kit::test]
 fn every_control_carries_its_id_role_and_label(cx: &mut TestAppContext) {
     let d = dialog(cx);
-    click_id(cx, d.win, "settings-ui-font-family");
-    let ids = [
+    let role_of = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(d.win, |_, w, cx| {
+            w.render_frame(cx);
+            w.try_find(id).unwrap_or_else(|| panic!("no {id}")).role()
+        })
+        .unwrap()
+    };
+    let appearance_ids = [
         "settings-dialog",
         "settings-theme-system",
         "settings-theme-dark",
         "settings-theme-light",
         "settings-density-default",
         "settings-density-compact",
+        "settings-reset",
+        "settings-close",
+    ];
+    for id in appearance_ids {
+        let role = role_of(cx, id);
+        assert!(
+            role.is_some_and(|r| r != Role::GenericContainer),
+            "{id}: {role:?}"
+        );
+    }
+    click_id(cx, d.win, "settings-nav-fonts");
+    click_id(cx, d.win, "settings-ui-font-family");
+    let ids = [
+        "settings-dialog",
         "settings-ui-font-family",
         "settings-editor-font-family",
         "settings-grid-font-family",
@@ -113,12 +134,7 @@ fn every_control_carries_its_id_role_and_label(cx: &mut TestAppContext) {
         "settings-close",
     ];
     for id in ids {
-        let role = cx
-            .update_window(d.win, |_, w, cx| {
-                w.render_frame(cx);
-                w.try_find(id).unwrap_or_else(|| panic!("no {id}")).role()
-            })
-            .unwrap();
+        let role = role_of(cx, id);
         assert!(
             role.is_some_and(|r| r != Role::GenericContainer),
             "{id}: {role:?}"
@@ -169,6 +185,7 @@ fn theme_and_density_segments_change_the_store_and_the_file(cx: &mut TestAppCont
 #[gpui_kit::test]
 fn the_family_picker_searches_and_picks(cx: &mut TestAppContext) {
     let d = dialog(cx);
+    click_id(cx, d.win, "settings-nav-fonts");
     click_id(cx, d.win, "settings-ui-font-family");
     assert_eq!(
         d.view.read_with(cx, |v, _| v.open_picker()),
@@ -199,6 +216,7 @@ fn the_family_picker_searches_and_picks(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_typed_size_out_of_range_is_clamped(cx: &mut TestAppContext) {
     let d = dialog(cx);
+    click_id(cx, d.win, "settings-nav-fonts");
     focus_size(cx, &d, FontTarget::Ui);
     press(cx, &d, "ctrl-a");
     type_text(cx, &d, "40");
@@ -220,6 +238,7 @@ fn a_typed_size_out_of_range_is_clamped(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_step_buttons_change_a_size_within_its_range(cx: &mut TestAppContext) {
     let d = dialog(cx);
+    click_id(cx, d.win, "settings-nav-fonts");
     let step = |cx: &mut TestAppContext, field: &'static str, button: &'static str| {
         cx.update_window(d.win, |_, w, cx| {
             w.render_frame(cx);
@@ -252,6 +271,7 @@ fn the_step_buttons_change_a_size_within_its_range(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn up_and_down_step_a_focused_size(cx: &mut TestAppContext) {
     let d = dialog(cx);
+    click_id(cx, d.win, "settings-nav-fonts");
     focus_size(cx, &d, FontTarget::Grid);
     press(cx, &d, "up");
     assert_eq!(get(cx, &d).grid_font.size, 13);
@@ -269,6 +289,7 @@ fn up_and_down_step_a_focused_size(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn up_and_down_stop_at_the_ends_of_the_range(cx: &mut TestAppContext) {
     let d = dialog(cx);
+    click_id(cx, d.win, "settings-nav-fonts");
     focus_size(cx, &d, FontTarget::Ui);
     for _ in 0..6 {
         press(cx, &d, "up");
@@ -291,6 +312,7 @@ fn up_and_down_stop_at_the_ends_of_the_range(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn typing_a_size_applies_and_is_not_rewritten_midway(cx: &mut TestAppContext) {
     let d = dialog(cx);
+    click_id(cx, d.win, "settings-nav-fonts");
     focus_size(cx, &d, FontTarget::Ui);
     press(cx, &d, "ctrl-a");
     type_text(cx, &d, "1");
@@ -309,6 +331,7 @@ fn typing_a_size_applies_and_is_not_rewritten_midway(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn an_outside_change_shows_in_the_dialog(cx: &mut TestAppContext) {
     let d = dialog(cx);
+    click_id(cx, d.win, "settings-nav-fonts");
     d.store.update(cx, |s, cx| {
         s.change(cx, |v| {
             v.grid_font.size = 18;
@@ -331,6 +354,7 @@ fn reset_and_close(cx: &mut TestAppContext) {
         true,
         Some(r#"{"future":1,"density":"compact","grid_font":{"size":16}}"#),
     );
+    click_id(cx, d.win, "settings-nav-fonts");
     let closes = std::rc::Rc::new(std::cell::Cell::new(0));
     let seen = Rc::clone(&closes);
     cx.update(|cx| {
@@ -355,4 +379,186 @@ fn an_unsaved_session_says_so(cx: &mut TestAppContext) {
         label_of(cx, d.win, "settings-not-saved").as_deref(),
         Some("not saved: no config folder")
     );
+}
+
+fn selected_of(cx: &mut TestAppContext, d: &D, id: &'static str) -> Option<bool> {
+    cx.run_until_parked();
+    cx.update_window(d.win, |_, w, cx| {
+        w.render_frame(cx);
+        w.try_find(id).and_then(|e| e.selected())
+    })
+    .unwrap()
+}
+fn width_of(cx: &mut TestAppContext, d: &D, id: &'static str) -> f32 {
+    cx.run_until_parked();
+    cx.update_window(d.win, |_, w, cx| {
+        w.render_frame(cx);
+        f32::from(w.find(id).bounds().size.width)
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn the_dialog_opens_on_appearance_and_the_sidebar_switches_pages(cx: &mut TestAppContext) {
+    let d = dialog(cx);
+    assert_eq!(selected_of(cx, &d, "settings-nav-appearance"), Some(true));
+    assert!(present(cx, d.win, "settings-page-appearance"));
+    assert!(present(cx, d.win, "settings-row-theme"));
+    assert!(
+        !present(cx, d.win, "settings-row-ui-font"),
+        "one page at a time"
+    );
+    click_id(cx, d.win, "settings-nav-fonts");
+    assert_eq!(d.view.read_with(cx, |v, _| v.page()), SettingsPage::Fonts);
+    assert_eq!(selected_of(cx, &d, "settings-nav-fonts"), Some(true));
+    assert_eq!(selected_of(cx, &d, "settings-nav-appearance"), Some(false));
+    assert!(present(cx, d.win, "settings-row-ui-font"));
+    assert!(!present(cx, d.win, "settings-row-theme"));
+    assert!(present(cx, d.win, "settings-reset") && present(cx, d.win, "settings-close"));
+}
+
+#[gpui_kit::test]
+fn every_table_row_renders_on_its_page(cx: &mut TestAppContext) {
+    let d = dialog(cx);
+    for page in SettingsPage::ALL {
+        d.view.update(cx, |v, cx| v.set_page(page, cx));
+        assert!(present(cx, d.win, format!("settings-page-{}", page.slug())));
+        for e in ENTRIES.iter().filter(|e| e.page == page) {
+            assert!(
+                present(cx, d.win, format!("settings-row-{}", e.key)),
+                "{}",
+                e.key
+            );
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn arrow_keys_move_through_the_page_list(cx: &mut TestAppContext) {
+    let d = dialog(cx);
+    cx.update_window(d.win, |_, w, cx| {
+        d.view.update(cx, |v, cx| v.focus_nav(w, cx))
+    })
+    .unwrap();
+    let page = |cx: &mut TestAppContext| d.view.read_with(cx, |v, _| v.page());
+    press(cx, &d, "down");
+    assert_eq!(page(cx), SettingsPage::Fonts);
+    press(cx, &d, "end");
+    assert_eq!(page(cx), SettingsPage::Updates);
+    press(cx, &d, "down");
+    assert_eq!(page(cx), SettingsPage::Updates, "no wrap");
+    press(cx, &d, "home");
+    assert_eq!(page(cx), SettingsPage::Appearance);
+}
+
+#[gpui_kit::test]
+fn the_sidebar_narrows_in_a_small_window(cx: &mut TestAppContext) {
+    let d = dialog(cx); // 640 px wide
+    assert!((width_of(cx, &d, "settings-sidebar") - 148.).abs() < 0.5);
+    cx.simulate_window_resize(d.win, size(px(1000.), px(1000.)));
+    assert!((width_of(cx, &d, "settings-sidebar") - 184.).abs() < 0.5);
+}
+
+fn query(cx: &mut TestAppContext, d: &D) -> String {
+    d.view.read_with(cx, |v, cx| v.query(cx))
+}
+fn set_query(cx: &mut TestAppContext, d: &D, text: &str) {
+    let view = d.view.clone();
+    cx.update_window(d.win, |_, w, cx| {
+        view.update(cx, |v, cx| v.set_query(text, w, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_query_shows_the_matching_live_rows_across_pages(cx: &mut TestAppContext) {
+    let d = dialog(cx);
+    set_query(cx, &d, "font");
+    for key in ["ui-font", "editor-font", "grid-font"] {
+        assert!(present(cx, d.win, format!("settings-row-{key}")), "{key}");
+    }
+    assert!(!present(cx, d.win, "settings-row-theme"));
+    assert!(
+        !present(cx, d.win, "settings-page-appearance"),
+        "results replace the page"
+    );
+    assert_eq!(
+        label_of(cx, d.win, "settings-nav-fonts-count").as_deref(),
+        Some("3")
+    );
+    assert!(!present(cx, d.win, "settings-nav-appearance-count"));
+    click_id(cx, d.win, "settings-ui-font-family");
+    assert_eq!(
+        d.view.read_with(cx, |v, _| v.open_picker()),
+        Some(FontTarget::Ui)
+    );
+}
+
+#[gpui_kit::test]
+fn a_value_changes_from_the_results(cx: &mut TestAppContext) {
+    let d = dialog(cx);
+    set_query(cx, &d, "density");
+    click_id(cx, d.win, "settings-density-compact");
+    assert_eq!(get(cx, &d).density, Density::Compact);
+}
+
+#[gpui_kit::test]
+fn a_keyboard_command_is_found_by_name(cx: &mut TestAppContext) {
+    let d = dialog(cx);
+    let n = cx
+        .update(|cx| dbento_app::keymap::commands(cx))
+        .iter()
+        .position(|(id, _, _)| *id == "app.open_settings")
+        .expect("the command exists");
+    set_query(cx, &d, "open settings");
+    assert!(present(cx, d.win, "settings-page-keyboard"));
+    assert!(present(cx, d.win, format!("settings-keymap-command-{n}")));
+}
+
+#[gpui_kit::test]
+fn no_match_says_so_and_clear_search_brings_the_page_back(cx: &mut TestAppContext) {
+    let d = dialog(cx);
+    set_query(cx, &d, "zzqqxx");
+    assert!(present(cx, d.win, "settings-search-empty"));
+    click_id(cx, d.win, "settings-search-empty-clear");
+    assert_eq!(query(cx, &d), "");
+    assert!(present(cx, d.win, "settings-page-appearance"));
+}
+
+#[gpui_kit::test]
+fn the_clear_button_and_a_page_click_end_the_search(cx: &mut TestAppContext) {
+    let d = dialog(cx);
+    assert!(
+        !present(cx, d.win, "settings-search-clear"),
+        "no text, no clear button"
+    );
+    set_query(cx, &d, "theme");
+    click_id(cx, d.win, "settings-search-clear");
+    assert_eq!(query(cx, &d), "");
+    set_query(cx, &d, "font");
+    click_id(cx, d.win, "settings-nav-updates");
+    assert_eq!(query(cx, &d), "");
+    assert_eq!(d.view.read_with(cx, |v, _| v.page()), SettingsPage::Updates);
+    assert!(present(cx, d.win, "settings-row-check-now"));
+}
+
+#[gpui_kit::test]
+fn escape_clears_the_query_and_the_font_list_keeps_it(cx: &mut TestAppContext) {
+    let d = dialog(cx);
+    cx.update_window(d.win, |_, w, cx| {
+        d.view.update(cx, |v, cx| v.focus_search(w, cx))
+    })
+    .unwrap();
+    type_text(cx, &d, "theme");
+    assert_eq!(query(cx, &d), "theme");
+    press(cx, &d, "enter");
+    assert_eq!(query(cx, &d), "theme", "Enter does nothing here");
+    press(cx, &d, "escape");
+    assert_eq!(query(cx, &d), "");
+    set_query(cx, &d, "font");
+    click_id(cx, d.win, "settings-ui-font-family");
+    press(cx, &d, "escape");
+    assert_eq!(d.view.read_with(cx, |v, _| v.open_picker()), None);
+    assert_eq!(query(cx, &d), "font", "the list's Escape leaves the query");
 }

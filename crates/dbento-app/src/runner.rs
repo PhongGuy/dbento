@@ -10,8 +10,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use async_channel::{Receiver, Sender, TryRecvError};
 use dbento_core::export::{
-    ExportCancel, ExportError, ExportFormat, ExportJob, ExportOptions, ExportProgress,
-    ExportSummary, export_statement,
+    CountError, CountJob, CountSummary, ExportCancel, ExportError, ExportFormat, ExportJob,
+    ExportOptions, ExportProgress, ExportSummary, count_statement, export_statement,
 };
 use dbento_core::message::{
     GroupInfo, MessageError, MessagePage, MessageRead, Position, SourceRef,
@@ -166,6 +166,15 @@ pub enum Command {
     },
     /// Cancel export `export_id`; ignored when it is not running.
     CancelExport { export_id: u64 },
+    /// Re-run the job read-only and count its rows; never connects. Ends with `CountDone`.
+    Count {
+        count_id: u64,
+        /// The generation of the session that produced the result; another one refuses it.
+        session_gen: u64,
+        job: CountJob,
+    },
+    /// Cancel count `count_id`; ignored when it is not running.
+    CancelCount { count_id: u64 },
 }
 
 /// What the runner reports, in order. Every `Run` ends with `RunDone`; `Stopped` means the
@@ -328,12 +337,30 @@ pub enum Event {
         export_id: u64,
         result: Result<ExportSummary, ExportFailed>,
     },
+    /// Rows count `count_id` has seen so far; dropped when the view lags.
+    CountProgress {
+        count_id: u64,
+        rows: u64,
+    },
+    /// How count `count_id` ended.
+    CountDone {
+        count_id: u64,
+        result: Result<CountSummary, CountFailed>,
+    },
 }
 
 /// Why a whole-result export wrote no file.
 #[derive(Debug)]
 pub enum ExportFailed {
     Export(ExportError),
+    /// The result came from a session this runner no longer holds.
+    SessionReopened,
+}
+
+/// Why a result count gave no total.
+#[derive(Debug)]
+pub enum CountFailed {
+    Count(CountError),
     /// The result came from a session this runner no longer holds.
     SessionReopened,
 }
@@ -555,6 +582,28 @@ async fn run(
             };
             continue;
         }
+        if let Command::Count {
+            count_id,
+            session_gen: wanted,
+            job,
+        } = command
+        {
+            // A count re-runs a shown result, so like an export it never connects.
+            let after = if wanted == session_gen && session.is_some() {
+                let cx = (&inbox, &events);
+                whole_count(&mut session, &mut lost_settings, &txn, count_id, job, cx).await
+            } else {
+                let result = Err(CountFailed::SessionReopened);
+                let _ = events.send(Event::CountDone { count_id, result }).await;
+                After::Idle
+            };
+            next = match after {
+                After::Idle => idle(&inbox, &mut session, &mut lost_settings, &txn, &events).await,
+                After::Next(command) => Some(command),
+                After::Hangup => None,
+            };
+            continue;
+        }
         if let Command::Target { rel } = command {
             // Every Target is answered, so a failed connect still ends the tab's wait.
             ensure_open(&spec, &mut session, &mut session_gen, &events).await;
@@ -686,7 +735,9 @@ async fn run(
             | Command::Commit
             | Command::Rollback
             | Command::Export { .. }
-            | Command::CancelExport { .. } => {
+            | Command::CancelExport { .. }
+            | Command::Count { .. }
+            | Command::CancelCount { .. } => {
                 next = idle(&inbox, &mut session, &mut lost_settings, &txn, &events).await; // a Confirm, Skip, Pull or Fetch nobody waits for
                 continue;
             }
@@ -770,8 +821,12 @@ async fn run(
                 // A Close or a hangup closes the session next anyway, and core's close
                 // drains a write's rows itself so its commit is kept.
                 if keeps_session(&after) {
-                    // An export runs next on this session, so a read-only cut keeps it open.
-                    let keep = matches!(after, After::Next(Command::Export { .. }));
+                    // An export or a count runs next on this session, so a read-only cut keeps
+                    // it open.
+                    let keep = matches!(
+                        after,
+                        After::Next(Command::Export { .. } | Command::Count { .. })
+                    );
                     finish(
                         &mut session,
                         &mut lost_settings,
@@ -846,37 +901,11 @@ async fn whole_export(
         let rows = p.rows;
         let _ = events.try_send(Event::ExportProgress { export_id, rows });
     };
-    let mut after = After::Idle;
-    let result = {
-        // Boxed so `run`'s own future stays small.
-        let mut export = Box::pin(export_statement(s, job, &cancel, &progress));
-        loop {
-            // Receiving is cancel-safe, so losing the race to the export drops no command.
-            match select(export.as_mut(), std::pin::pin!(inbox.recv())).await {
-                Either::Left((result, _)) => break result,
-                Either::Right((command, _)) => {
-                    after = match command {
-                        Ok(Command::CancelExport { export_id: id }) if id == export_id => {
-                            cancel.cancel();
-                            continue;
-                        }
-                        Ok(
-                            c @ (Command::Run { .. }
-                            | Command::Explain { .. }
-                            | Command::Export { .. }
-                            | Command::Close
-                            | Command::Commit
-                            | Command::Rollback),
-                        ) => After::Next(c),
-                        Err(_) => After::Hangup,
-                        Ok(_) => continue,
-                    };
-                    cancel.cancel();
-                    break export.await;
-                }
-            }
-        }
-    };
+    // Boxed so `run`'s own future stays small.
+    let export = Box::pin(export_statement(s, job, &cancel, &progress));
+    let own =
+        |c: &Command| matches!(c, Command::CancelExport { export_id: id } if *id == export_id);
+    let (result, after) = watch_inbox(export, &cancel, own, inbox).await;
     let tail = match &result {
         Err(ExportError::SessionLost(_)) => Tail::Lost,
         Ok(_) | Err(_) => Tail::Clean,
@@ -886,6 +915,76 @@ async fn whole_export(
     let result = result.map_err(ExportFailed::Export);
     let _ = events.send(Event::ExportDone { export_id, result }).await;
     after
+}
+
+/// Counts `job`'s rows on the open session while watching the inbox, then settles the
+/// session as a run would and reports `CountDone`; cancelled and resumed as an export is.
+async fn whole_count(
+    session: &mut Option<Session>,
+    lost: &mut bool,
+    txn: &Mutex<TxnTrack>,
+    count_id: u64,
+    job: CountJob,
+    (inbox, events): (&Receiver<Command>, &Sender<Event>),
+) -> After {
+    let Some(s) = session.as_mut() else {
+        let result = Err(CountFailed::SessionReopened);
+        let _ = events.send(Event::CountDone { count_id, result }).await;
+        return After::Idle;
+    };
+    let cancel = ExportCancel::new();
+    let progress = |p: ExportProgress| {
+        let rows = p.rows;
+        let _ = events.try_send(Event::CountProgress { count_id, rows });
+    };
+    let count = Box::pin(count_statement(s, job, &cancel, &progress));
+    let own = |c: &Command| matches!(c, Command::CancelCount { count_id: id } if *id == count_id);
+    let (result, after) = watch_inbox(count, &cancel, own, inbox).await;
+    let tail = match &result {
+        Err(CountError::SessionLost(_)) => Tail::Lost,
+        Ok(_) | Err(_) => Tail::Clean,
+    };
+    finish(session, lost, txn, tail, false, 0, events).await;
+    let result = result.map_err(CountFailed::Count);
+    let _ = events.send(Event::CountDone { count_id, result }).await;
+    after
+}
+
+/// Awaits `job` while reading the inbox. Its own Cancel (`own`) cancels it; a command that
+/// needs the session cancels it too and is returned to run next. The job is always awaited.
+async fn watch_inbox<F: Future + Unpin>(
+    mut job: F,
+    cancel: &ExportCancel,
+    own: impl Fn(&Command) -> bool,
+    inbox: &Receiver<Command>,
+) -> (F::Output, After) {
+    loop {
+        // Receiving is cancel-safe, so losing the race to the job drops no command.
+        match select(&mut job, std::pin::pin!(inbox.recv())).await {
+            Either::Left((result, _)) => return (result, After::Idle),
+            Either::Right((command, _)) => {
+                let after = match command {
+                    Ok(c) if own(&c) => {
+                        cancel.cancel();
+                        continue;
+                    }
+                    Ok(
+                        c @ (Command::Run { .. }
+                        | Command::Explain { .. }
+                        | Command::Export { .. }
+                        | Command::Count { .. }
+                        | Command::Close
+                        | Command::Commit
+                        | Command::Rollback),
+                    ) => After::Next(c),
+                    Err(_) => After::Hangup,
+                    Ok(_) => continue,
+                };
+                cancel.cancel();
+                return (job.await, after);
+            }
+        }
+    }
 }
 
 /// The object's HEAD, then its first `PREVIEW_BYTES`, errors as the app shows them.
@@ -939,6 +1038,7 @@ fn keeps_session(after: &After) -> bool {
                 Command::Run { .. }
                     | Command::Explain { .. }
                     | Command::Export { .. }
+                    | Command::Count { .. }
                     | Command::Commit
                     | Command::Rollback
             )
@@ -1437,6 +1537,7 @@ impl Ctx<'_> {
                 command @ (Command::Run { .. }
                 | Command::Explain { .. }
                 | Command::Export { .. }
+                | Command::Count { .. }
                 | Command::Close
                 | Command::Commit
                 | Command::Rollback),
@@ -1467,6 +1568,7 @@ impl Ctx<'_> {
                 Command::Run { .. }
                 | Command::Explain { .. }
                 | Command::Export { .. }
+                | Command::Count { .. }
                 | Command::Close
                 | Command::Commit
                 | Command::Rollback => return Some(c),
@@ -1488,7 +1590,8 @@ impl Ctx<'_> {
                 | Command::ReadKey { .. }
                 | Command::Messages { .. }
                 | Command::ReadObject { .. }
-                | Command::CancelExport { .. } => {}
+                | Command::CancelExport { .. }
+                | Command::CancelCount { .. } => {}
             }
         }
     }
@@ -1859,9 +1962,10 @@ enum Flow {
 /// How `command` cuts a stream of run `run_id`, if it does.
 fn cut_by(command: Command, run_id: u64) -> Option<Flow> {
     match command {
-        Command::Run { .. } | Command::Explain { .. } | Command::Export { .. } => {
-            Some(Flow::Cut(StopReason::NewRun, Some(command)))
-        }
+        Command::Run { .. }
+        | Command::Explain { .. }
+        | Command::Export { .. }
+        | Command::Count { .. } => Some(Flow::Cut(StopReason::NewRun, Some(command))),
         Command::Close => Some(Flow::Cut(StopReason::Closed, Some(command))),
         // Ending the transaction is the user's own stop; it runs once the stream settled.
         Command::Commit | Command::Rollback => Some(Flow::Cut(StopReason::User, Some(command))),
@@ -1878,7 +1982,8 @@ fn cut_by(command: Command, run_id: u64) -> Option<Flow> {
         | Command::ReadKey { .. }
         | Command::Messages { .. }
         | Command::ReadObject { .. }
-        | Command::CancelExport { .. } => None,
+        | Command::CancelExport { .. }
+        | Command::CancelCount { .. } => None,
     }
 }
 
@@ -2103,8 +2208,8 @@ async fn at_cap(
                 ExecuteError::SessionClosed,
             ))),
         },
-        // wait_fetch returns only this run's Stop, a Run, Explain, Export, Commit, Rollback or
-        // Close besides a Fetch.
+        // wait_fetch returns only this run's Stop, a Run, Explain, Export, Count, Commit,
+        // Rollback or Close besides a Fetch.
         c @ (Command::Run { .. }
         | Command::Explain { .. }
         | Command::Confirm { .. }
@@ -2122,7 +2227,9 @@ async fn at_cap(
         | Command::Commit
         | Command::Rollback
         | Command::Export { .. }
-        | Command::CancelExport { .. }) => AtCap::End(cut_by(c, cx.run_id).unwrap_or(Flow::Hangup)),
+        | Command::CancelExport { .. }
+        | Command::Count { .. }
+        | Command::CancelCount { .. }) => AtCap::End(cut_by(c, cx.run_id).unwrap_or(Flow::Hangup)),
     }
 }
 
@@ -2238,6 +2345,7 @@ async fn answer(inbox: &Receiver<Command>, run_id: u64, stmt: usize) -> Answer {
                 command @ (Command::Run { .. }
                 | Command::Explain { .. }
                 | Command::Export { .. }
+                | Command::Count { .. }
                 | Command::Close
                 | Command::Commit
                 | Command::Rollback),

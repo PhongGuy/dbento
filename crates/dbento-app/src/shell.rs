@@ -6283,12 +6283,13 @@ impl Shell {
                 let _ = shell.update(cx, |s, _| s.settings_view = None);
                 return;
             }
-            let focus = view.focus_handle(cx);
+            let opened = view.clone();
             window.open_dialog(cx, move |dialog, window, cx| {
                 let shell = shell.clone();
                 let muted = cx.theme().muted_foreground;
-                confirm::frame(dialog, px(560.), None, cx)
-                    .margin_top((content_size(window).height / 10.).max(px(64.)))
+                let (width, body_h, top) = settings_geometry(content_size(window));
+                confirm::frame(dialog, width, None, cx)
+                    .margin_top(top)
                     .on_close(move |_, _, cx| {
                         let _ = shell.update(cx, |s, _| s.settings_view = None);
                     })
@@ -6304,13 +6305,18 @@ impl Shell {
                                         "Settings",
                                         cx,
                                     ))
-                                    .child(view.clone()),
+                                    .child(
+                                        v_flex()
+                                            .flex_none()
+                                            .h(body_h + SETTINGS_FOOTER_H)
+                                            .child(view.clone()),
+                                    ),
                             )
                         }
                     })
             });
-            // Focus inside the view so Escape reaches the dialog and the picker's own handler.
-            focus.focus(window, cx);
+            // Typing right after opening searches; Escape still reaches the dialog through it.
+            opened.update(cx, |v, cx| v.focus_search(window, cx));
         });
     }
 
@@ -8257,6 +8263,21 @@ pub fn usable_size(
         width: viewport.width - shadowed(tiling.left, tiling.right),
         height: viewport.height - shadowed(tiling.top, tiling.bottom),
     }
+}
+
+// The Settings view's own footer height, under the fixed-height body.
+const SETTINGS_FOOTER_H: Pixels = px(48.);
+
+// The Settings modal's width, body height and top margin for a window of `size`: wide on a
+// big window, never wider than the window, and short enough that its footer stays on screen.
+fn settings_geometry(size: Size<Pixels>) -> (Pixels, Pixels, Pixels) {
+    let (w, h) = (f32::from(size.width), f32::from(size.height));
+    let width = (w - 48.).clamp(560., 880.).min(w - 16.);
+    let body = (h - 140.).clamp(120., 640.);
+    // The title row, the footer and the borders around the body.
+    let dialog = body + 86.;
+    let top = (h / 10.).max(64.).min(((h - dialog) / 2.).max(16.));
+    (px(width), px(body), px(top))
 }
 
 /// The window's content size: its viewport less the client-decoration shadow.

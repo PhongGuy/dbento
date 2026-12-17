@@ -75,6 +75,7 @@ pub mod runner;
 pub mod schema_tree;
 pub mod settings;
 pub mod settings_dialog;
+pub mod settings_index;
 pub mod settings_store;
 pub mod shell;
 pub mod sidebar;

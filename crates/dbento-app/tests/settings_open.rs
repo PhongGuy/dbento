@@ -7,7 +7,10 @@ use dbento_app::palette::{Mode, PaletteCommand};
 use dbento_app::settings_dialog::FontTarget;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, AppContext as _, Focusable as _, Role, TestAppContext, px};
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Bounds, Focusable as _, Pixels, Role, TestAppContext, px,
+    size,
+};
 
 fn press(cx: &mut TestAppContext, win: AnyWindowHandle, key: &str) {
     cx.update_window(win, |_, w, cx| {
@@ -107,6 +110,7 @@ fn the_dialog_theme_switches_the_window_and_keeps_the_fonts(cx: &mut TestAppCont
 fn escape_in_the_font_picker_closes_only_the_list(cx: &mut TestAppContext) {
     let o = launched(cx, "", "");
     click_id(cx, o.win, "rail-settings");
+    click_id(cx, o.win, "settings-nav-fonts");
     click_id(cx, o.win, "settings-ui-font-family");
     assert!(present(cx, o.win, "settings-ui-font-search"));
     press(cx, o.win, "escape");
@@ -143,6 +147,7 @@ fn settings_wait_while_another_dialog_is_open(cx: &mut TestAppContext) {
 fn enter_in_a_size_field_clamps_in_place_and_keeps_the_dialog(cx: &mut TestAppContext) {
     let o = launched(cx, "", "");
     click_id(cx, o.win, "rail-settings");
+    click_id(cx, o.win, "settings-nav-fonts");
     let view = o
         .shell
         .read_with(cx, |s, _| s.settings_view().unwrap().clone());
@@ -162,5 +167,78 @@ fn enter_in_a_size_field_clamps_in_place_and_keeps_the_dialog(cx: &mut TestAppCo
         .unwrap();
     cx.run_until_parked();
     press(cx, o.win, "enter");
+    assert!(!present(cx, o.win, "settings-dialog"));
+}
+
+fn bounds_of(cx: &mut TestAppContext, win: AnyWindowHandle, id: &str) -> Bounds<Pixels> {
+    cx.run_until_parked();
+    cx.update_window(win, |_, w, cx| {
+        w.render_frame(cx);
+        w.find(gpui_kit::SharedString::from(id.to_owned())).bounds()
+    })
+    .unwrap()
+}
+
+fn resize(cx: &mut TestAppContext, win: AnyWindowHandle, w: f32, h: f32) {
+    cx.simulate_window_resize(win, size(px(w), px(h)));
+    for _ in 0..3 {
+        cx.update_window(win, |_, w, cx| w.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+}
+
+#[gpui_kit::test]
+fn the_dialog_fits_the_window_and_holds_its_height(cx: &mut TestAppContext) {
+    let o = launched(cx, "", "");
+    for (w, h, min_w, max_w) in [
+        (1280., 800., 860., 880.),
+        (700., 600., 620., 652.),
+        (480., 320., 400., 464.),
+    ] {
+        resize(cx, o.win, w, h);
+        if !present(cx, o.win, "settings-dialog") {
+            click_id(cx, o.win, "rail-settings");
+        }
+        resize(cx, o.win, w, h);
+        let dialog = bounds_of(cx, o.win, "settings-dialog");
+        let width = f32::from(dialog.size.width);
+        assert!((min_w..=max_w).contains(&width), "{w}x{h}: width {width}");
+        let close = bounds_of(cx, o.win, "settings-close");
+        assert!(
+            f32::from(close.bottom()) <= h,
+            "{w}x{h}: Close at {close:?}"
+        );
+        assert!(f32::from(dialog.top()) >= 0., "{w}x{h}: top {dialog:?}");
+        let body = f32::from(bounds_of(cx, o.win, "settings-body").size.height);
+        click_id(cx, o.win, "settings-nav-keyboard");
+        let keyboard = f32::from(bounds_of(cx, o.win, "settings-body").size.height);
+        assert!(
+            (body - keyboard).abs() < 0.5,
+            "{w}x{h}: {body} vs {keyboard}"
+        );
+        click_id(cx, o.win, "settings-nav-appearance");
+    }
+}
+
+#[gpui_kit::test]
+fn typing_after_open_searches_and_escape_clears_then_closes(cx: &mut TestAppContext) {
+    let o = launched(cx, "", "");
+    press(cx, o.win, "ctrl-,");
+    cx.update_window(o.win, |_, w, cx| w.input("density", cx))
+        .unwrap();
+    cx.run_until_parked();
+    let view = o
+        .shell
+        .read_with(cx, |s, _| s.settings_view().unwrap().clone());
+    assert_eq!(view.read_with(cx, |v, cx| v.query(cx)), "density");
+    assert!(!present(cx, o.win, "settings-row-theme"));
+    press(cx, o.win, "escape");
+    assert_eq!(view.read_with(cx, |v, cx| v.query(cx)), "");
+    assert!(
+        present(cx, o.win, "settings-dialog"),
+        "the first Escape only clears"
+    );
+    press(cx, o.win, "escape");
     assert!(!present(cx, o.win, "settings-dialog"));
 }

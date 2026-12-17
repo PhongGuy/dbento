@@ -1,0 +1,307 @@
+//! The tab tracks one result count: which results offer it, why one is off, its progress,
+//! how it ended, and the late end a re-run drops.
+use crate::support::{fixture, init_tokio, ready, spec, wait_real};
+use dbento_app::export::file_options;
+use dbento_app::runner::{CountFailed, Event};
+use dbento_app::tab_model::{COUNT_IN_TXN, COUNT_WRITES, CountState, SaveState, TabModel};
+use dbento_core::export::ExportFormat;
+use dbento_core::{Engine, TransactionMode};
+use gpui_kit::{AppContext as _, Entity, TestAppContext};
+
+const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, x); INSERT INTO t(x) VALUES (1),(2),(3);";
+const BIG: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, x); \
+    WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 2500) INSERT INTO t(x) SELECT n FROM r;";
+const FIVE_K: &str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 5000) SELECT x FROM r";
+const HUGE: &str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 3000000) SELECT x FROM r";
+
+fn model(cx: &mut TestAppContext, fx: &crate::support::Fx) -> Entity<TabModel> {
+    init_tokio(cx);
+    cx.new(|_| TabModel::new(spec(fx, "lite")))
+}
+
+fn run_to_end(cx: &mut TestAppContext, m: &Entity<TabModel>, sql: &str) {
+    m.update(cx, |m, cx| m.run(sql.into(), cx));
+    wait_real(cx, "the run", |cx| m.read_with(cx, |m, _| !m.running()));
+}
+
+/// Runs `sql` at a `cap`-row limit and waits for it to park there.
+fn parked(cx: &mut TestAppContext, m: &Entity<TabModel>, sql: &str, cap: u64) {
+    m.update(cx, |m, _| m.set_max_rows(Some(cap)));
+    m.update(cx, |m, cx| m.run(sql.into(), cx));
+    wait_real(cx, "the park", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+}
+
+fn state(cx: &mut TestAppContext, m: &Entity<TabModel>) -> CountState {
+    m.read_with(cx, |m, _| m.results()[0].count.clone())
+}
+
+fn wait_state(
+    cx: &mut TestAppContext,
+    m: &Entity<TabModel>,
+    what: &str,
+    done: impl Fn(&CountState) -> bool,
+) {
+    wait_real(cx, what, |cx| {
+        m.read_with(cx, |m, _| done(&m.results()[0].count))
+    });
+}
+
+#[gpui_kit::test]
+fn a_capped_read_offers_a_count_and_a_complete_one_hides_it(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let m = model(cx, &fx);
+    run_to_end(cx, &m, "SELECT x FROM t");
+    m.read_with(cx, |m, _| {
+        assert!(
+            m.count_offer(0).is_none(),
+            "a complete result already has its count"
+        )
+    });
+    parked(cx, &m, "SELECT x FROM t", 2);
+    m.read_with(cx, |m, _| assert!(matches!(m.count_offer(0), Some(Ok(_)))));
+}
+
+#[gpui_kit::test]
+fn a_write_and_an_open_transaction_turn_the_count_off_with_a_reason(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let m = model(cx, &fx);
+    m.update(cx, |m, _| m.set_max_rows(Some(2)));
+    run_to_end(cx, &m, "INSERT INTO t(x) SELECT x FROM t RETURNING x");
+    m.read_with(cx, |m, _| {
+        let end = format!("{:?}", m.results()[0].store.end());
+        assert!(matches!(m.count_offer(0), Some(Err(COUNT_WRITES))), "{end}");
+    });
+    let manual = cx.new(|_| TabModel::new(spec(&fx, "lite")));
+    assert!(manual.update(cx, |m, cx| m.set_txn_mode(TransactionMode::Manual, cx)));
+    run_to_end(cx, &manual, "INSERT INTO t(x) VALUES (9)");
+    assert!(
+        manual.read_with(cx, |m, _| m.txn().open()),
+        "the insert left the transaction open"
+    );
+    parked(cx, &manual, "SELECT x FROM t", 2);
+    manual.read_with(cx, |m, _| {
+        assert!(matches!(m.count_offer(0), Some(Err(COUNT_IN_TXN))))
+    });
+}
+
+#[gpui_kit::test]
+fn a_count_shows_progress_and_cancel_leaves_at_least(cx: &mut TestAppContext) {
+    // Read-only, so the count's cut of the parked result settles instead of draining.
+    let fx = fixture("", "read_only = true");
+    let m = model(cx, &fx);
+    parked(cx, &m, HUGE, 1_000);
+    assert!(
+        m.update(cx, |m, cx| m.start_count(0, cx)),
+        "the count starts"
+    );
+    wait_state(
+        cx,
+        &m,
+        "progress",
+        |s| matches!(s, CountState::Counting { rows, .. } if *rows > 0),
+    );
+    m.read_with(cx, |m, _| {
+        assert!(m.ticking(), "the elapsed time moves");
+        assert_eq!(m.counting(), Some(0));
+    });
+    m.update(cx, |m, _| m.cancel_count());
+    wait_state(
+        cx,
+        &m,
+        "the cancel",
+        |s| matches!(s, CountState::Cancelled { at_least } if *at_least > 0),
+    );
+    m.read_with(cx, |m, _| {
+        assert_eq!(m.results()[0].store.rows(), 1_000, "the loaded rows stay");
+        assert!(m.counting().is_none() && !m.ticking());
+    });
+}
+
+#[gpui_kit::test]
+fn a_count_ends_with_the_exact_total(cx: &mut TestAppContext) {
+    let fx = fixture("", "read_only = true");
+    let m = model(cx, &fx);
+    parked(cx, &m, FIVE_K, 1_000);
+    assert!(m.update(cx, |m, cx| m.start_count(0, cx)));
+    wait_state(cx, &m, "the total", |s| {
+        !matches!(s, CountState::Idle | CountState::Counting { .. })
+    });
+    assert_eq!(
+        state(cx, &m),
+        CountState::Done {
+            rows: 5_000,
+            extra_results: 0
+        }
+    );
+}
+
+#[gpui_kit::test]
+fn a_rerun_drops_the_late_end_of_its_count(cx: &mut TestAppContext) {
+    let fx = fixture("", "read_only = true");
+    let m = model(cx, &fx);
+    parked(cx, &m, HUGE, 1_000);
+    assert!(m.update(cx, |m, cx| m.start_count(0, cx)));
+    wait_state(
+        cx,
+        &m,
+        "progress",
+        |s| matches!(s, CountState::Counting { rows, .. } if *rows > 0),
+    );
+    let CountState::Counting { id, .. } = state(cx, &m) else {
+        panic!("counting")
+    };
+    // Another count's events never touch this one.
+    m.update(cx, |m, _| {
+        m.apply(Event::CountProgress {
+            count_id: id + 1,
+            rows: 7,
+        });
+        m.apply(Event::CountDone {
+            count_id: id + 1,
+            result: Err(CountFailed::SessionReopened),
+        });
+    });
+    assert!(
+        matches!(state(cx, &m), CountState::Counting { id: got, rows, .. } if got == id && rows != 7)
+    );
+    // The old count's end, delivered after the re-run built new results, is dropped by its id.
+    run_to_end(cx, &m, "SELECT 1");
+    m.update(cx, |m, _| {
+        m.apply(Event::CountProgress {
+            count_id: id,
+            rows: 9,
+        });
+        m.apply(Event::CountDone {
+            count_id: id,
+            result: Err(CountFailed::SessionReopened),
+        });
+    });
+    assert_eq!(
+        state(cx, &m),
+        CountState::Idle,
+        "the new result never takes the old count's end"
+    );
+}
+
+#[gpui_kit::test]
+fn export_and_count_exclude_each_other(cx: &mut TestAppContext) {
+    let fx = fixture("", "read_only = true");
+    let m = model(cx, &fx);
+    parked(cx, &m, HUGE, 1_000);
+    assert!(m.update(cx, |m, cx| m.start_count(0, cx)));
+    let out = fx.dir.path().join("x.csv");
+    m.read_with(cx, |m, _| {
+        assert!(m.whole_export(0).is_none(), "no export while counting");
+        assert!(m.count_offer(0).is_none(), "one count at a time");
+    });
+    let to = out.clone();
+    let started = m.update(cx, |m, cx| {
+        m.start_export(
+            0,
+            ExportFormat::Csv,
+            to,
+            file_options(Engine::Sqlite, false),
+            cx,
+        )
+    });
+    assert!(!started, "an export waits for the count");
+    m.update(cx, |m, _| m.cancel_count());
+    wait_state(cx, &m, "the cancel", |s| {
+        matches!(s, CountState::Cancelled { .. })
+    });
+    let to = out.clone();
+    assert!(m.update(cx, |m, cx| m.start_export(
+        0,
+        ExportFormat::Csv,
+        to,
+        file_options(Engine::Sqlite, false),
+        cx
+    )));
+    m.read_with(cx, |m, _| {
+        assert!(m.count_offer(0).is_none(), "no count while exporting")
+    });
+    assert!(!m.update(cx, |m, cx| m.start_count(0, cx)));
+    m.update(cx, |m, _| m.cancel_export());
+    wait_real(cx, "the export's end", |cx| {
+        m.read_with(cx, |m, _| m.export_end().is_some())
+    });
+}
+
+#[gpui_kit::test]
+fn a_staged_browse_counts_the_committed_rows(cx: &mut TestAppContext) {
+    let fx = fixture(BIG, "");
+    let m = ready(cx, &fx, "t");
+    assert!(
+        m.read_with(cx, |m, _| matches!(m.count_offer(0), Some(Ok(_)))),
+        "a capped browse offers a count"
+    );
+    assert!(m.update(cx, |m, cx| m.stage_cell(0, 1, "z", cx)));
+    assert!(m.update(cx, |m, cx| m.start_count(0, cx)));
+    wait_state(cx, &m, "the total", |s| {
+        !matches!(s, CountState::Idle | CountState::Counting { .. })
+    });
+    assert_eq!(
+        state(cx, &m),
+        CountState::Done {
+            rows: 2_500,
+            extra_results: 0
+        }
+    );
+    assert!(
+        !m.read_with(cx, |m, _| m.edits().is_empty()),
+        "the staged edit stays"
+    );
+}
+
+/// A browse of `t` whose filter is cheap for the first rows and slow past them, so a count of
+/// it runs long after the capped browse has parked.
+fn slow_count_browse(cx: &mut TestAppContext, fx: &crate::support::Fx) -> Entity<TabModel> {
+    let m = model(cx, fx);
+    cx.update(|cx| {
+        cx.subscribe(&m, |m, e: &dbento_app::browse::BrowseEvent, cx| {
+            if let dbento_app::browse::BrowseEvent::Run(sql) = e {
+                let sql = sql.clone();
+                m.update(cx, |m, cx| m.run(sql, cx));
+            }
+        })
+        .detach();
+    });
+    let filter = "id <= 1100 OR length(hex(zeroblob(500000 + id))) > 0";
+    m.update(cx, |m, cx| {
+        m.load_target_filtered(
+            dbento_core::RelationRef::new("main", "t"),
+            Some(filter.into()),
+            cx,
+        )
+    });
+    wait_real(cx, "an editable browse", |cx| {
+        m.read_with(cx, |m, _| m.editable() && !m.running())
+    });
+    m
+}
+
+#[gpui_kit::test]
+fn a_save_cancels_a_running_count_and_applies_once_it_ends(cx: &mut TestAppContext) {
+    let fx = fixture(BIG, "");
+    let m = slow_count_browse(cx, &fx);
+    assert!(m.update(cx, |m, cx| m.stage_cell(0, 1, "z", cx)));
+    assert!(m.update(cx, |m, cx| m.start_count(0, cx)));
+    assert!(m.update(cx, |m, cx| m.save(cx)), "the save starts");
+    // The count's open read would fail the save's COMMIT, so no apply may start beside it.
+    let mut overlapped = false;
+    wait_real(cx, "the save's prompt", |cx| {
+        m.read_with(cx, |m, _| {
+            let applying = !matches!(m.save_state(), SaveState::Idle | SaveState::Stopping);
+            overlapped |= applying && m.counting().is_some();
+            m.apply_prompt().is_some()
+        })
+    });
+    assert!(!overlapped, "the apply started while the count still ran");
+    assert!(
+        matches!(state(cx, &m), CountState::Cancelled { .. }),
+        "the save cancelled the count: {:?}",
+        state(cx, &m)
+    );
+}

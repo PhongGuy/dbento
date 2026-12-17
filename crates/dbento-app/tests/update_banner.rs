@@ -161,6 +161,7 @@ fn check_now_in_open_settings_reports_only_under_the_button(cx: &mut TestAppCont
         present(cx, o.win, "settings-dialog"),
         "Settings did not open"
     );
+    click_id(cx, o.win, "settings-nav-updates");
     click_id(cx, o.win, "settings-check-now");
     assert_eq!(
         label_of(cx, o.win, "settings-update-status").as_deref(),
@@ -197,6 +198,7 @@ fn settings_toggle_the_check_and_check_now(cx: &mut TestAppContext) {
         cx.new(|cx| SettingsView::new(w, cx))
     })
     .unwrap();
+    click_id(cx, win, "settings-nav-updates");
     assert!(!present(cx, win, "settings-update-status"));
     click_id(cx, win, "settings-check-updates");
     assert!(!store.read_with(cx, |s, _| s.get().check_for_updates));
@@ -247,8 +249,8 @@ fn bounds_of(cx: &mut TestAppContext, win: AnyWindowHandle, id: &'static str) ->
     .unwrap()
 }
 
-// A long failure wraps inside the 640 px dialog, and Check now matches the section's
-// default-size buttons, such as Open keymap file.
+// A long failure wraps inside the 640 px dialog, and Check now matches the dialog's
+// default-size buttons, such as Reset to defaults.
 #[gpui_kit::test]
 fn a_long_failure_wraps_in_settings_beside_a_default_size_button(cx: &mut TestAppContext) {
     support::init(cx);
@@ -266,6 +268,7 @@ fn a_long_failure_wraps_in_settings_beside_a_default_size_button(cx: &mut TestAp
     };
     let (win, _) =
         support::open_window(cx, options, |w, cx| cx.new(|cx| SettingsView::new(w, cx))).unwrap();
+    click_id(cx, win, "settings-nav-updates");
     click_id(cx, win, "settings-check-now");
     let status = bounds_of(cx, win, "settings-update-status");
     assert!(
@@ -277,10 +280,10 @@ fn a_long_failure_wraps_in_settings_beside_a_default_size_button(cx: &mut TestAp
         status.size.height > check.size.height,
         "the failure did not wrap: {status:?}"
     );
-    let keymap = bounds_of(cx, win, "settings-keymap-open");
+    let reset = bounds_of(cx, win, "settings-reset");
     assert_eq!(
-        check.size.height, keymap.size.height,
-        "Check now is not the section's size"
+        check.size.height, reset.size.height,
+        "Check now is not the dialog's button size"
     );
 }
 

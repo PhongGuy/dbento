@@ -15,9 +15,12 @@ use super::RowWritten;
 use super::{ExportError, ExportFormat, ExportOptions, ExportRefusal, ExportSummary, ExportWriter};
 use crate::session::ReadOnlyMode;
 use crate::{
-    CancelHandle, ColumnInfo, Engine, ExecuteError, Limits, ParamValues, ReadOnlyEnforcement,
-    ResultBatch, Session, Writes,
+    CancelHandle, CellRef, ColumnInfo, Engine, ExecuteError, Limits, ParamValues,
+    ReadOnlyEnforcement, ResultBatch, Session, Writes,
 };
+
+mod count;
+pub use count::{CountError, CountJob, CountRefusal, CountSummary, count_statement, result_count};
 
 /// Whether a whole-result export may re-run a statement.
 #[non_exhaustive]
@@ -219,23 +222,21 @@ pub async fn export_statement(
     cancel.arm(server.clone());
     let _disarm = Disarm(cancel);
     let mode = session.begin_read_only().await?;
-    let pumped = pump(session, &job, &mode, cancel, &server, progress).await;
-    // Whatever the statement did, the session is made whole before the file can appear: a
-    // wrapper's ROLLBACK is owed until the settle, SQLite's query_only and MySQL's read-only
-    // variable until the restore. A session either step loses is reopened by the caller.
-    let settled = session.settle().await;
-    let restored = session.end_read_only(mode).await;
-    let lost = match (settled, restored) {
-        (Err(e), _) if e.closes_session() => Some(e),
-        (_, Err(e)) => Some(e),
-        (Ok(()) | Err(_), Ok(())) => None,
-    };
-    let Pumped {
-        tx,
-        writer,
-        rows,
-        end,
-    } = match (pumped, lost) {
+    let want = Want::File(&job);
+    let pumped = pump(
+        session,
+        &job.sql,
+        &job.params,
+        want,
+        &mode,
+        cancel,
+        &server,
+        progress,
+    )
+    .await;
+    // The session is made whole before the file can appear.
+    let lost = restore(session, mode).await;
+    let Pumped { sink, rows, end } = match (pumped, lost) {
         (Ok(pumped), None) => pumped,
         (Ok(pumped), Some(e)) => {
             pumped.discard().await;
@@ -243,6 +244,9 @@ pub async fn export_statement(
         }
         (Err(_), Some(e)) => return Err(ExportError::SessionLost(e)),
         (Err(e), None) => return Err(e),
+    };
+    let Sink::File { tx, writer, .. } = sink else {
+        return Err(ExportError::Cancelled { rows });
     };
     let extra_results = match end {
         End::Finished { extra_results } => extra_results,
@@ -275,7 +279,20 @@ pub async fn export_statement(
     Ok(summary)
 }
 
-/// How the pump stopped feeding the writer.
+/// Settles `session` and undoes its read-only `mode`, returning the error that lost the
+/// session, if either step lost it. A wrapper's ROLLBACK is owed until the settle, SQLite's
+/// query_only and MySQL's read-only variable until the restore; the caller reopens a lost one.
+async fn restore(session: &mut Session, mode: ReadOnlyMode) -> Option<ExecuteError> {
+    let settled = session.settle().await;
+    let restored = session.end_read_only(mode).await;
+    match (settled, restored) {
+        (Err(e), _) if e.closes_session() => Some(e),
+        (_, Err(e)) => Some(e),
+        (Ok(()) | Err(_), Ok(())) => None,
+    }
+}
+
+/// How the pump stopped feeding its sink.
 enum End {
     /// The statement's last row was sent.
     Finished { extra_results: u32 },
@@ -289,17 +306,81 @@ enum End {
     Failed(ExecuteError),
 }
 
-/// A pumped statement: the writer still holds its temp file, awaiting `Commit` or a hang-up.
+/// Where the pump's batches go.
+enum Sink {
+    /// A writer streaming to a temp file, which it holds until `Commit` or a hang-up; `full`
+    /// is raised once its sheet takes no more rows.
+    File {
+        tx: mpsc::Sender<ToWriter>,
+        writer: JoinHandle<Result<ExportSummary, ExportError>>,
+        full: Arc<AtomicBool>,
+    },
+    /// A counter: the loop's row tally is the answer, so each batch is dropped as it arrives.
+    Count,
+    /// A scalar count: the statement's one cell is the answer.
+    Scalar(Scalar),
+}
+
+/// What a scalar count has read so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scalar {
+    /// No row yet.
+    Empty,
+    /// The sole cell of the sole row, a non-negative whole number.
+    Value(u64),
+    /// Anything else: another row, another column, or a cell that is no count.
+    NotACount,
+}
+
+impl Scalar {
+    /// The state after `batch`: only one row of one column holding a `u64` is a count.
+    fn read(self, batch: &ResultBatch) -> Self {
+        match (self, batch.len()) {
+            (state, 0) => state,
+            (Scalar::Empty, 1) if batch.column_count() == 1 => match batch.cell(0, 0) {
+                CellRef::Text(t) => t.parse().map_or(Scalar::NotACount, Scalar::Value),
+                CellRef::Null | CellRef::Bytes(_) => Scalar::NotACount,
+            },
+            _ => Scalar::NotACount,
+        }
+    }
+}
+
+impl Sink {
+    /// Whether the sink takes no more rows, so what it has is the answer.
+    fn is_full(&self) -> bool {
+        match self {
+            Sink::File { full, .. } => full.load(Ordering::SeqCst),
+            Sink::Count | Sink::Scalar(_) => false,
+        }
+    }
+
+    /// Hands `batch` on; false when the sink has gone away.
+    async fn feed(&mut self, batch: ResultBatch) -> bool {
+        match self {
+            Sink::File { tx, .. } => tx.send(ToWriter::Rows(Box::new(batch))).await.is_ok(),
+            Sink::Count => true,
+            Sink::Scalar(state) => {
+                *state = state.read(&batch);
+                true
+            }
+        }
+    }
+}
+
+/// A pumped statement and the sink that still holds what it was fed.
 struct Pumped {
-    tx: mpsc::Sender<ToWriter>,
-    writer: JoinHandle<Result<ExportSummary, ExportError>>,
+    sink: Sink,
     rows: u64,
     end: End,
 }
 
 impl Pumped {
     async fn discard(self) {
-        discard(self.tx, self.writer).await;
+        match self.sink {
+            Sink::File { tx, writer, .. } => discard(tx, writer).await,
+            Sink::Count | Sink::Scalar(_) => {}
+        }
     }
 }
 
@@ -324,11 +405,24 @@ async fn written(
     }
 }
 
-/// Runs the statement in `mode` and feeds its batches to a new writer. Everything that would
-/// refuse the statement is checked before it runs; the script is dropped before returning.
+/// What a re-run wants done with its rows, turned into a `Sink` once its columns are known.
+enum Want<'a> {
+    /// Write every row to the job's file.
+    File(&'a ExportJob),
+    /// Count the rows and keep none of them, or with `scalar` read the count from the
+    /// statement's one cell.
+    Count { scalar: bool },
+}
+
+/// Runs `sql` with `params` in `mode` and feeds its batches to the sink `want` asks for.
+/// Everything that would refuse the statement is checked before it runs; the script is
+/// dropped before returning.
+#[allow(clippy::too_many_arguments)] // the re-run's text and binds are shared by every want
 async fn pump(
     session: &mut Session,
-    job: &ExportJob,
+    sql: &str,
+    params: &ParamValues,
+    want: Want<'_>,
     mode: &ReadOnlyMode,
     cancel: &ExportCancel,
     server: &CancelHandle,
@@ -336,17 +430,17 @@ async fn pump(
 ) -> Result<Pumped, ExportError> {
     // SQLite applies some pragmas while preparing, before any check below could refuse one;
     // only a lone row-returning pragma read of the allowlist is prepared at all.
-    if session.engine() == Engine::Sqlite && names_pragma(&job.sql) && !pragma_admitted(&job.sql) {
+    if session.engine() == Engine::Sqlite && names_pragma(sql) && !pragma_admitted(sql) {
         return Err(ExportError::Refused(ExportRefusal::NoColumns));
     }
     // DuckDB settings outlive the re-run's rolled-back transaction, so no statement that
     // changes the session runs at all.
     #[cfg(feature = "duckdb")]
-    if session.engine() == Engine::Duckdb && crate::duckdb::changes_session(&job.sql) {
+    if session.engine() == Engine::Duckdb && crate::duckdb::changes_session(sql) {
         return Err(ExportError::Refused(ExportRefusal::NoColumns));
     }
     let binds = matches!(session.engine(), Engine::Postgres | Engine::Sqlite);
-    let mut script = session.read_only_script(&job.sql, mode, &job.params);
+    let mut script = session.read_only_script(sql, mode, params);
     let mut pending = match script.next().await {
         None => return Err(ExportError::Refused(ExportRefusal::NotOneStatement)),
         Some(Err(e)) => return Err(execute_error(e)),
@@ -369,7 +463,7 @@ async fn pump(
         return Err(ExportError::Refused(ExportRefusal::NoColumns));
     }
     // Values the engine would silently drop would export other rows than the result showed.
-    if !binds && !job.params.is_empty() {
+    if !binds && !params.is_empty() {
         return Err(ExportError::Refused(ExportRefusal::ParamsUnsupported));
     }
     if cancel.is_cancelled() {
@@ -385,48 +479,55 @@ async fn pump(
     if columns.is_empty() {
         return Err(ExportError::Refused(ExportRefusal::NoColumns));
     }
-    if let (ExportFormat::Insert(_), Some(expect)) = (&job.format, &job.expect)
-        && !columns
-            .iter()
-            .map(ColumnInfo::name)
-            .eq(expect.iter().map(String::as_str))
-    {
-        server.cancel();
-        return Err(ExportError::Refused(ExportRefusal::ColumnsChanged));
-    }
-    let full = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::channel(2);
-    let writer = {
-        let file = WriteFile {
-            format: job.format.clone(),
-            columns,
-            options: job.options.clone(),
-            dest: job.path.clone(),
-            full: Arc::clone(&full),
-            #[cfg(test)]
-            sheet_rows: job.sheet_rows,
-            #[cfg(test)]
-            room: job.room,
-        };
-        tokio::task::spawn_blocking(move || file.run(rx))
+    let mut sink = match want {
+        Want::File(job) => {
+            if let (ExportFormat::Insert(_), Some(expect)) = (&job.format, &job.expect)
+                && !columns
+                    .iter()
+                    .map(ColumnInfo::name)
+                    .eq(expect.iter().map(String::as_str))
+            {
+                server.cancel();
+                return Err(ExportError::Refused(ExportRefusal::ColumnsChanged));
+            }
+            let full = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = mpsc::channel(2);
+            let file = WriteFile {
+                format: job.format.clone(),
+                columns,
+                options: job.options.clone(),
+                dest: job.path.clone(),
+                full: Arc::clone(&full),
+                #[cfg(test)]
+                sheet_rows: job.sheet_rows,
+                #[cfg(test)]
+                room: job.room,
+            };
+            let writer = tokio::task::spawn_blocking(move || file.run(rx));
+            Sink::File { tx, writer, full }
+        }
+        Want::Count { scalar: false } => Sink::Count,
+        Want::Count { scalar: true } => Sink::Scalar(Scalar::Empty),
     };
+    // A scalar count's tally is one row, so it has no progress worth reporting.
+    let reports = !matches!(sink, Sink::Scalar(_));
     let mut rows = 0u64;
     let mut reported: Option<Instant> = None;
     let end = loop {
         if cancel.is_cancelled() {
             break End::Cancelled;
         }
-        if full.load(Ordering::SeqCst) {
+        if sink.is_full() {
             break End::Full;
         }
         match stream.next_batch().await {
             Ok(Some(batch)) => {
                 let n = batch.len() as u64;
-                if tx.send(ToWriter::Rows(Box::new(batch))).await.is_err() {
+                if !sink.feed(batch).await {
                     break End::WriterGone;
                 }
                 rows += n;
-                if reported.is_none_or(|at| at.elapsed() >= PROGRESS_EVERY) {
+                if reports && reported.is_none_or(|at| at.elapsed() >= PROGRESS_EVERY) {
                     progress(ExportProgress { rows });
                     reported = Some(Instant::now());
                 }
@@ -442,12 +543,7 @@ async fn pump(
     if !matches!(end, End::Finished { .. }) {
         server.cancel();
     }
-    Ok(Pumped {
-        tx,
-        writer,
-        rows,
-        end,
-    })
+    Ok(Pumped { sink, rows, end })
 }
 
 /// Whether `sql` holds the word PRAGMA anywhere: any statement of the script is prepared

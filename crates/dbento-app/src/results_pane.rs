@@ -67,7 +67,7 @@ use crate::smooth_scroll::{self, Animator};
 use crate::staged::{self, GridRow, pending_label};
 use crate::status_bar::{format_elapsed, statement_label};
 use crate::tab_model::{
-    CapView, CopyKind, Expiry, SaveState, StatementResult, TabModel, raise_target,
+    CapView, CopyKind, CountState, Expiry, SaveState, StatementResult, TabModel, raise_target,
 };
 use crate::{settings, theme, ui};
 
@@ -83,6 +83,56 @@ pub fn format_rows(n: u64) -> String {
         group_digits(n),
         if n == 1 { "row" } else { "rows" }
     )
+}
+
+/// "Counting: 1,204,332 rows · 4 s"; a browse's scalar count has no row figure: "Counting · 4 s".
+pub fn count_progress_label(rows: Option<u64>, elapsed: Duration) -> String {
+    let secs = elapsed.as_secs();
+    match rows {
+        Some(n) => format!("Counting: {} \u{b7} {secs} s", format_rows(n)),
+        None => format!("Counting \u{b7} {secs} s"),
+    }
+}
+
+/// The total line for a finished count; None while idle or counting. `staged` is a browse with
+/// unsaved edits.
+pub fn count_total_label(state: &CountState, staged: bool) -> Option<String> {
+    Some(match state {
+        CountState::Idle | CountState::Counting { .. } => return None,
+        CountState::Done { rows, .. } if staged => {
+            format!(
+                "{} in the table (unsaved changes not counted)",
+                format_rows(*rows)
+            )
+        }
+        CountState::Done {
+            rows,
+            extra_results: 0,
+        } => format!("{} total", format_rows(*rows)),
+        CountState::Done {
+            rows,
+            extra_results,
+        } => format!(
+            "{} total and {extra_results} more result {}",
+            format_rows(*rows),
+            if *extra_results == 1 { "set" } else { "sets" }
+        ),
+        // A browse's one count(*) has no partial figure to report.
+        CountState::Cancelled { at_least: 0 } => "cancelled".to_owned(),
+        CountState::Cancelled { at_least } => {
+            format!("at least {} (cancelled)", format_rows(*at_least))
+        }
+        CountState::Failed(why) => why.clone(),
+    })
+}
+
+/// The Count button's tooltip; a parked result adds that it stops fetching.
+pub fn count_tooltip(parked: bool) -> &'static str {
+    if parked {
+        "Count every row, read-only; the loaded result stops fetching"
+    } else {
+        "Count every row, read-only"
+    }
 }
 
 /// A statement's tab and footer text before its first rows: "Running… 3.2 s".
@@ -2843,6 +2893,89 @@ impl ResultsPane {
         )
     }
 
+    /// The footer's Count for result `ix`: the button while a count can start, the running
+    /// count with Cancel, and the total once one ends.
+    fn count_strip(&self, ix: usize, cx: &Context<Self>) -> Option<AnyElement> {
+        let m = self.model.read(cx);
+        let r = m.results().get(ix)?;
+        let (dim, danger) = (theme::dim(cx), cx.theme().danger);
+        let total = count_total_label(&r.count, m.browses() && !m.edits().is_empty()).map(|t| {
+            let color = if matches!(r.count, CountState::Failed(_)) {
+                danger
+            } else {
+                dim
+            };
+            div()
+                .id("result-count-total")
+                .aria_label(t.clone())
+                .test_support()
+                .flex_none()
+                .text_color(color)
+                .child(t)
+        });
+        let model = self.model.clone();
+        let body = match &r.count {
+            CountState::Counting { rows, started, .. } => {
+                // A browse's one count(*) moves no row figure until it ends.
+                let rows = (!m.browses()).then_some(*rows);
+                let text = count_progress_label(rows, started.elapsed());
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("result-count-progress")
+                            .aria_label(text.clone())
+                            .test_support()
+                            .text_color(dim)
+                            .child(text),
+                    )
+                    .child(
+                        Button::new("result-count-cancel")
+                            .ghost()
+                            .xsmall()
+                            .label("Cancel")
+                            .on_click(move |_, _, cx| model.update(cx, |m, _| m.cancel_count())),
+                    )
+            }
+            CountState::Done { .. } => div().flex().flex_none().children(total),
+            CountState::Idle | CountState::Failed(_) | CountState::Cancelled { .. } => {
+                let offer = m.count_offer_state(ix);
+                if offer.is_none() && total.is_none() {
+                    return None;
+                }
+                let parked = m.parked_result(r.stmt);
+                let button = offer.map(|offer| {
+                    let (tip, disabled) = match offer {
+                        Ok(_) => (count_tooltip(parked), false),
+                        Err(reason) => (reason, true),
+                    };
+                    Button::new("result-count")
+                        .ghost()
+                        .xsmall()
+                        .label("Count")
+                        .tooltip(tip)
+                        .disabled(disabled)
+                        .on_click(move |_, _, cx| {
+                            model.update(cx, |m, cx| {
+                                m.start_count(ix, cx);
+                            })
+                        })
+                });
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .children(total)
+                    .children(button)
+            }
+        };
+        Some(body.into_any_element())
+    }
+
     /// The strip's Export button over the displayed result; disabled, like the menu's Export,
     /// while it has no rows.
     fn export_button(&self, cx: &Context<Self>) -> AnyElement {
@@ -3430,6 +3563,7 @@ impl Render for ResultsPane {
                             })
                         })
                 });
+            let count = self.count_strip(ix, cx);
             let record_nav = (self.view() == ResultView::Record)
                 .then(|| self.record_nav(cx))
                 .flatten();
@@ -3542,6 +3676,7 @@ impl Render for ResultsPane {
                         .children(fetch)
                         .children(resume)
                         .children(raise)
+                        .children(count)
                         .children(read_only),
                 )
                 .children(record_nav)
