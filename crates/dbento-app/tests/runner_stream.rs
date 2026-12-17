@@ -3,7 +3,7 @@ use crate::support::{MANY, fixture, here, next_event, quiet, run_cmd, spec, unti
 use dbento_app::results::ResultStore;
 use dbento_app::results_pane::summary;
 use dbento_app::runner::{Command, Event, RunnerTuning, StatementEnd, StopReason, spawn_tuned};
-use dbento_app::tab_model::StatementResult;
+use dbento_app::tab_model::{CountState, StatementResult};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -243,6 +243,7 @@ fn a_stopped_statement_says_so() {
             plan: None,
             writes: None,
             session_gen: 0,
+            count: CountState::Idle,
         })
     };
     assert_eq!(

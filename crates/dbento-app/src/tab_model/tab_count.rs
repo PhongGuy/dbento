@@ -1,0 +1,235 @@
+//! The result count: which shown result offers Count, why one is off, the running count and
+//! how it ended. A child module, so it reads `TabModel`'s private state.
+
+use std::time::Instant;
+
+use dbento_core::export::{Availability, CountError, CountJob, CountSummary, result_count};
+use dbento_core::{Engine, Writes};
+use gpui_kit::Context;
+
+use super::{CapView, StatementResult, TabModel};
+use crate::results_pane::format_rows;
+use crate::runner::{Command, CountFailed, StatementEnd};
+
+/// Where one result's count stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CountState {
+    /// No count has run on this result.
+    Idle,
+    /// Count `id` runs.
+    Counting {
+        /// The count's id, which its events carry.
+        id: u64,
+        /// Rows seen so far; stays 0 for a browse.
+        rows: u64,
+        /// When it was sent, for the elapsed time.
+        started: Instant,
+    },
+    /// The exact total.
+    Done {
+        /// Rows in the counted result.
+        rows: u64,
+        /// Result sets after the counted one.
+        extra_results: u32,
+    },
+    /// Why it gave no total; a timeout reads "timed out: at least N rows".
+    Failed(String),
+    /// Cancelled; 0 for a browse, whose one `count(*)` has no partial figure.
+    Cancelled {
+        /// Rows seen before the cancel.
+        at_least: u64,
+    },
+}
+
+/// Count's tooltip on a session that cannot hold the re-run to read-only.
+pub const COUNT_NOT_ENFORCED: &str = "this session cannot count read-only";
+/// Count's tooltip on a statement that writes.
+pub const COUNT_WRITES: &str = "the statement writes";
+/// Count's tooltip while the tab's transaction is open.
+pub const COUNT_IN_TXN: &str = "commit or roll back first";
+/// A count's end when the session that produced the result has gone.
+pub const COUNT_SESSION_REOPENED: &str =
+    "the session that produced this result has closed; run the statement again, then count";
+
+impl TabModel {
+    /// None hides Count; Err(reason) shows it off with the reason as its tooltip.
+    pub fn count_offer(&self, stmt: usize) -> Option<Result<CountJob, &'static str>> {
+        let (r, engine) = self.rerunnable(stmt)?;
+        if matches!(
+            r.store.end(),
+            Some(StatementEnd::Complete(_) | StatementEnd::Failed(_))
+        ) || matches!(
+            engine,
+            Engine::Mongodb | Engine::Redis | Engine::Dynamodb | Engine::S3
+        ) {
+            return None;
+        }
+        // A browse counts its table with one count(*); any other result re-runs its own text.
+        let (job, writes) = if self.browses() {
+            let state = self.browse.as_ref().filter(|_| {
+                stmt == 0 && self.target_pending.is_none() && self.deferred_target.is_none()
+            })?;
+            let job = CountJob::browse(state.target(), state.browse()).ok()?;
+            (job, Writes::No)
+        } else {
+            let job = CountJob::new(self.rerun_sql(r)?).with_params(self.run_params.clone());
+            (job, r.writes.unwrap_or(Writes::Unknown))
+        };
+        // Any refusal but a write is one the session cannot enforce.
+        let availability = result_count(engine, self.read_only_level, writes);
+        Some(if availability == Availability::Writes {
+            Err(COUNT_WRITES)
+        } else if availability != Availability::Offered {
+            Err(COUNT_NOT_ENFORCED)
+        } else if self.txn.open() {
+            Err(COUNT_IN_TXN)
+        } else {
+            Ok(job)
+        })
+    }
+
+    /// Sends Command::Count for result `stmt`; false unless count_offer(stmt) is Some(Ok).
+    pub fn start_count(&mut self, stmt: usize, cx: &mut Context<Self>) -> bool {
+        let (Some(Ok(job)), Some(runner)) = (self.count_offer(stmt), &self.runner) else {
+            return false;
+        };
+        let Some(result) = self.results.get_mut(stmt) else {
+            return false;
+        };
+        self.count_ids += 1;
+        let id = self.count_ids;
+        runner.send(Command::Count {
+            count_id: id,
+            session_gen: result.session_gen,
+            job,
+        });
+        result.count = CountState::Counting {
+            id,
+            rows: 0,
+            started: Instant::now(),
+        };
+        self.count_scalar = self.browses();
+        cx.notify();
+        true
+    }
+
+    /// Asks the runner to cancel the running count; its `CountDone` then ends it.
+    pub fn cancel_count(&mut self) {
+        let id = self.results.iter().find_map(|r| {
+            if let CountState::Counting { id, .. } = r.count {
+                Some(id)
+            } else {
+                None
+            }
+        });
+        if let (Some(count_id), Some(r)) = (id, &self.runner) {
+            r.send(Command::CancelCount { count_id });
+        }
+    }
+
+    /// The index of the result whose count is running.
+    pub fn counting(&self) -> Option<usize> {
+        self.results
+            .iter()
+            .position(|r| matches!(r.count, CountState::Counting { .. }))
+    }
+
+    // Shared gate of `whole_export` and `count_offer`: result `stmt` shows its statement's own
+    // rows, came from the open, unfenced session of this epoch, and nothing else holds it.
+    pub(super) fn rerunnable(&self, stmt: usize) -> Option<(&StatementResult, Engine)> {
+        let r = self.results.get(stmt)?;
+        let plain = !r.store.columns().is_empty()
+            && r.plan.is_none()
+            && self.key_view.is_none()
+            && self.object_view.is_none()
+            && self.message_view.is_none()
+            && self.append.is_none();
+        let same_session =
+            r.epoch == self.epoch && self.connected && r.session_gen == self.session_gen;
+        let free = !self.closed
+            && self.fence.is_none()
+            && self.export.is_none()
+            && self.counting().is_none();
+        (plain && same_session && free).then_some((r, r.engine?))
+    }
+
+    // SQLite reports a bound statement's text with NULL for each placeholder, so a run with
+    // values re-runs its own slice of the run text, placeholders and all.
+    pub(super) fn rerun_sql(&self, r: &StatementResult) -> Option<String> {
+        Some(match &self.run_text {
+            Some((engine, text)) if !self.run_params.is_empty() => text
+                [super::result_ranges(*engine, text).get(r.stmt)?.clone()]
+            .trim()
+            .to_owned(),
+            Some(_) | None => r.sql.clone(),
+        })
+    }
+
+    /// Whether `stmt` is parked, so a re-run of it also stops its fetch.
+    pub(super) fn parked_result(&self, stmt: usize) -> bool {
+        matches!(self.cap_view(stmt), Some(CapView::Parked { .. })) || self.paused == Some(stmt)
+    }
+
+    // The running count `id`'s result, while it still belongs to this epoch and session; a
+    // re-run's new results never match, so a late event is dropped.
+    fn counted(&mut self, id: u64) -> Option<&mut CountState> {
+        let (epoch, session_gen) = (self.epoch, self.session_gen);
+        self.results
+            .iter_mut()
+            .find(|r| {
+                r.epoch == epoch
+                    && r.session_gen == session_gen
+                    && matches!(r.count, CountState::Counting { id: got, .. } if got == id)
+            })
+            .map(|r| &mut r.count)
+    }
+
+    pub(super) fn count_progress(&mut self, id: u64, seen: u64) {
+        // A browse's tally is its one scalar row, not a partial count.
+        let scalar = self.count_scalar;
+        if let Some(CountState::Counting { rows, .. }) = self.counted(id)
+            && !scalar
+        {
+            *rows = seen;
+        }
+    }
+
+    pub(super) fn count_done(&mut self, id: u64, result: Result<CountSummary, CountFailed>) {
+        let scalar = self.count_scalar;
+        let Some(state) = self.counted(id) else {
+            return;
+        };
+        *state = match result {
+            Ok(s) => CountState::Done {
+                rows: s.rows,
+                extra_results: s.extra_results,
+            },
+            Err(CountFailed::Count(CountError::Cancelled { rows })) => CountState::Cancelled {
+                at_least: if scalar { 0 } else { rows },
+            },
+            Err(CountFailed::Count(CountError::TimedOut { .. })) if scalar => {
+                CountState::Failed("timed out".to_owned())
+            }
+            Err(CountFailed::Count(CountError::TimedOut { rows })) => {
+                CountState::Failed(format!("timed out: at least {}", format_rows(rows)))
+            }
+            Err(CountFailed::SessionReopened) => {
+                CountState::Failed(COUNT_SESSION_REOPENED.to_owned())
+            }
+            Err(CountFailed::Count(e)) => CountState::Failed(e.to_string()),
+        };
+    }
+
+    // Ends a running count that will hear nothing more from its runner, as `end` words it from
+    // the rows seen so far.
+    pub(super) fn end_count(&mut self, end: impl FnOnce(u64) -> CountState) {
+        if let Some(r) = self
+            .results
+            .iter_mut()
+            .find(|r| matches!(r.count, CountState::Counting { .. }))
+            && let CountState::Counting { rows, .. } = r.count
+        {
+            r.count = end(rows);
+        }
+    }
+}

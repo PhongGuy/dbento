@@ -8,7 +8,7 @@ use dbento_app::result_body::{
 };
 use dbento_app::results::ResultStore;
 use dbento_app::runner::StatementEnd;
-use dbento_app::tab_model::{StatementResult, TabModel, statement_source};
+use dbento_app::tab_model::{CountState, StatementResult, TabModel, statement_source};
 use dbento_core::{Engine, ExecuteError, ParamValues};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
@@ -252,6 +252,7 @@ fn an_empty_database_code_shows_no_code() {
         plan: None,
         writes: None,
         session_gen: 0,
+        count: CountState::Idle,
     };
     let v = error_view(&r).unwrap();
     assert_eq!((v.message.as_str(), v.code.as_deref()), ("x", None));
@@ -275,6 +276,7 @@ fn a_timeout_names_the_configured_statement_timeout() {
             plan: None,
             writes: None,
             session_gen: 0,
+            count: CountState::Idle,
         }
     };
     let message = |engine, limit| error_view_timed(&timed_out(engine), limit).unwrap().message;

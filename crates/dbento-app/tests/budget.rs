@@ -7,7 +7,7 @@ use dbento_app::runner::{
     AppLimits, Command, DEFAULT_MAX_RESULT_BYTES, Event, RunnerTuning, StatementEnd, StopReason,
     WIDE_1M_HEAP_BYTES, spawn_tuned,
 };
-use dbento_app::tab_model::StatementResult;
+use dbento_app::tab_model::{CountState, StatementResult};
 use gpui_kit::TestAppContext;
 use std::time::Duration;
 
@@ -116,6 +116,7 @@ fn a_budget_stop_reads_as_such() {
         plan: None,
         writes: None,
         session_gen: 0,
+        count: CountState::Idle,
     };
     assert_eq!(summary(&r), "2,048 rows (memory budget)");
     let end = StatementEnd::Stopped {

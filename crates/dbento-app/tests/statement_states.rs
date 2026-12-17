@@ -5,7 +5,7 @@ use dbento_app::results::ResultStore;
 use dbento_app::results_pane::{ResultMark, displayed, result_mark, summary};
 use dbento_app::runner::{StatementEnd, StopReason};
 use dbento_app::status_bar::{StatusMark, status_mark};
-use dbento_app::tab_model::{PlanResult, StatementResult};
+use dbento_app::tab_model::{CountState, PlanResult, StatementResult};
 use dbento_core::{ColumnInfo, Engine, ExecuteError, ExplainMode};
 use gpui_kit::TestAppContext;
 use std::sync::Arc;
@@ -34,6 +34,7 @@ fn ended(stmt: usize, sql: &str, end: Option<StatementEnd>) -> StatementResult {
         plan: None,
         writes: None,
         session_gen: 0,
+        count: CountState::Idle,
     };
     if let Some(end) = end {
         r.store.finish(end);
