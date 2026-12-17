@@ -387,6 +387,115 @@ impl From<&WorkspacePolicy> for RawWorkspace {
     }
 }
 
+/// How a tuning attempt ended.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuditOutcome {
+    /// The change took effect.
+    Applied,
+    /// The change was refused with this error code.
+    Refused {
+        /// The refusal's error code, as the AI saw it.
+        code: String,
+    },
+}
+
+/// One tuning attempt, as `ai_tuning.jsonl` records it.
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub struct TuningAudit {
+    /// Unix milliseconds of the attempt.
+    pub at_ms: u64,
+    /// The workspace the attempt was made in.
+    pub workspace: PathBuf,
+    /// The connection it targeted; `None` for a session-wide change.
+    pub connection: Option<String>,
+    /// The limits and values asked for; the timeout in milliseconds.
+    pub requested: Vec<(Limit, u64)>,
+    /// Whether it took effect.
+    pub outcome: AuditOutcome,
+}
+
+impl TuningAudit {
+    /// An entry for one attempt.
+    pub fn new(
+        at_ms: u64,
+        workspace: &Path,
+        connection: Option<&str>,
+        requested: Vec<(Limit, u64)>,
+        outcome: AuditOutcome,
+    ) -> TuningAudit {
+        TuningAudit {
+            at_ms,
+            workspace: workspace.to_path_buf(),
+            connection: connection.map(str::to_owned),
+            requested,
+            outcome,
+        }
+    }
+
+    /// The entry as one JSON line, newline included.
+    fn to_line(&self) -> String {
+        let requested: serde_json::Map<String, serde_json::Value> = self
+            .requested
+            .iter()
+            .map(|(limit, value)| (limit.request_key().to_owned(), (*value).into()))
+            .collect();
+        let (outcome, code) = match &self.outcome {
+            AuditOutcome::Applied => ("applied", None),
+            AuditOutcome::Refused { code } => ("refused", Some(code.as_str())),
+        };
+        let mut line = serde_json::json!({
+            "at": self.at_ms,
+            "workspace": self.workspace.to_string_lossy(),
+            "connection": self.connection,
+            "requested": requested,
+            "outcome": outcome,
+            "code": code,
+        })
+        .to_string();
+        line.push('\n');
+        line
+    }
+}
+
+/// Appending to the tuning audit failed.
+#[non_exhaustive]
+#[derive(Debug, thiserror::Error)]
+pub enum AppendAuditError {
+    /// The folder or the file could not be made, opened or written.
+    #[error("cannot write the AI tuning audit {}: {source}", path.display())]
+    Io {
+        /// The audit log being written.
+        path: PathBuf,
+        /// What went wrong.
+        source: std::io::Error,
+    },
+}
+
+/// Appends one line to the audit log at `path`, creating its folder first when needed.
+pub fn append_tuning_audit(path: &Path, entry: &TuningAudit) -> Result<(), AppendAuditError> {
+    let io = |source: std::io::Error| AppendAuditError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    if let Some(folder) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(folder).map_err(io)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    // One write of the whole line in append mode keeps lines whole when two servers interleave.
+    options
+        .open(path)
+        .and_then(|mut file| file.write_all(entry.to_line().as_bytes()))
+        .map_err(io)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -628,6 +737,59 @@ mod tests {
             .expect_err("a file is in the way");
         assert!(
             matches!(&e, SavePolicyError::Io { path: p, .. } if p == &path),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn each_audit_entry_is_one_json_line_appended_in_a_new_folder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("data/dbento/ai_tuning.jsonl");
+        let applied = TuningAudit::new(
+            5,
+            Path::new(WS),
+            Some("lite"),
+            vec![(Limit::MaxRows, 1500), (Limit::Timeout, 2000)],
+            AuditOutcome::Applied,
+        );
+        let refused = TuningAudit::new(
+            6,
+            Path::new(WS),
+            None,
+            vec![(Limit::CellCut, 9)],
+            AuditOutcome::Refused {
+                code: "locked".to_owned(),
+            },
+        );
+        append_tuning_audit(&path, &applied).expect("append");
+        append_tuning_audit(&path, &refused).expect("append");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.ends_with('\n'), "{text}");
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("a JSON line"))
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                json!({"at": 5, "workspace": WS, "connection": "lite",
+                       "requested": {"max_rows": 1500, "timeout_ms": 2000},
+                       "outcome": "applied", "code": null}),
+                json!({"at": 6, "workspace": WS, "connection": null,
+                       "requested": {"cell_cut": 9}, "outcome": "refused", "code": "locked"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_audit_log_that_cannot_be_opened_names_its_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("log");
+        std::fs::create_dir(&path).unwrap();
+        let entry = TuningAudit::new(1, Path::new(WS), None, vec![], AuditOutcome::Applied);
+        let e = append_tuning_audit(&path, &entry).expect_err("a folder is in the way");
+        assert!(
+            matches!(&e, AppendAuditError::Io { path: p, .. } if p == &path),
             "{e:?}"
         );
     }
