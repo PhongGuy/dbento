@@ -1,6 +1,7 @@
 //! Recording a command's shortcut in Settings: the recording state, the keystroke interceptor
 //! that captures every stroke before any binding sees it, and the keys area of a command row.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
@@ -9,17 +10,17 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex};
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, Context, Hsla, InteractiveElement as _, IntoElement,
-    Keystroke, Modifiers, ModifiersChangedEvent, ParentElement as _, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
-    pulsating_between, px,
+    Animation, AnimationExt as _, AnyElement, App, Context, Hsla, InteractiveElement as _,
+    IntoElement, Keystroke, Modifiers, ModifiersChangedEvent, ParentElement as _, Role,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
+    Window, div, pulsating_between, px,
 };
 
 use super::SettingsView;
 use crate::key_record::{self, Rejection, Verdict};
 use crate::keymap::{self, CHORD_OR, chip_keys};
 use crate::ui::{Icons, Notice, NoticeKind};
-use crate::user_keymap::{self, Clash, KeymapEdit};
+use crate::user_keymap::{self, Clash, KeymapEdit, Overrides};
 use crate::{theme, ui};
 
 /// Where a recorded key goes in the command's key list.
@@ -103,6 +104,29 @@ impl Recording {
             Err(why) => self.rejected = Some(why),
         }
     }
+}
+
+/// What every command row reads from the keymap, gathered once per render.
+pub(super) struct RowFacts {
+    overrides: Overrides,
+    split: BTreeSet<&'static str>,
+    has_path: bool,
+}
+
+impl RowFacts {
+    pub(super) fn gather(cx: &App) -> Self {
+        Self {
+            overrides: keymap::overrides(cx),
+            split: key_record::context_split_ids(),
+            has_path: keymap::keymap_path(cx).is_some(),
+        }
+    }
+}
+
+/// A command row's keys area, and the line its row shows underneath, if any.
+pub(super) struct KeysArea {
+    pub(super) keys: AnyElement,
+    pub(super) note: Option<AnyElement>,
 }
 
 impl SettingsView {
@@ -212,26 +236,41 @@ impl SettingsView {
         let Some(rec) = self.end_to_search(window, cx) else {
             return;
         };
-        let (Some(captured), Some(path)) = (rec.captured, keymap::keymap_path(cx)) else {
+        let Some(captured) = rec.captured else {
             return;
         };
         let edit = KeymapEdit::Set {
             id: rec.id.to_owned(),
             keys: planned_keys(rec.id, rec.slot, &captured, cx),
         };
-        match user_keymap::edit_file(&path, &edit) {
+        if self.write(&edit, window, cx) {
+            self.saved = Some(rec.id);
+        }
+    }
+
+    // One edit of keymap.json: rebound on success, toasted on failure; false when nothing
+    // was written.
+    fn write(&mut self, edit: &KeymapEdit, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(path) = keymap::keymap_path(cx) else {
+            return false;
+        };
+        match user_keymap::edit_file(&path, edit) {
             Ok(()) => {
-                self.saved = Some(rec.id);
                 keymap::reload(cx);
+                true
             }
-            Err(err) => ui::notice(
-                window,
-                cx,
-                Notice {
-                    text: err.to_string(),
-                    kind: NoticeKind::Warning,
-                },
-            ),
+            Err(err) => {
+                let text = err.to_string();
+                ui::notice(
+                    window,
+                    cx,
+                    Notice {
+                        text,
+                        kind: NoticeKind::Warning,
+                    },
+                );
+                false
+            }
         }
     }
 
@@ -243,14 +282,16 @@ impl SettingsView {
         rec
     }
 
-    // A command row's keys: its chips, or the recorder while this row records.
+    // A command row's keys: its chips, or the recorder while this row records; any hint or
+    // conflict goes on its own line under the row.
     pub(super) fn keys_area(
         &self,
         id: &'static str,
         keys: &[SharedString],
         unbound_id: SharedString,
+        facts: &RowFacts,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> KeysArea {
         let area = h_flex()
             .id(SharedString::from(format!("settings-key-{id}")))
             .test_support()
@@ -259,25 +300,33 @@ impl SettingsView {
             .gap_2()
             .justify_end();
         match self.recording.as_ref().filter(|r| r.id == id) {
-            Some(rec) => area.child(self.recorder(id, rec, cx)),
-            None => area.child(self.idle_keys(id, keys, unbound_id, cx)),
+            Some(rec) => KeysArea {
+                keys: area.child(self.recorder(id, rec, cx)).into_any_element(),
+                note: self.note(id, rec, cx),
+            },
+            None => KeysArea {
+                keys: area
+                    .child(self.idle_keys(id, keys, unbound_id, facts, cx))
+                    .into_any_element(),
+                note: None,
+            },
         }
-        .into_any_element()
     }
 
-    // The idle row: a chip per key, then add, reset and remove. A row the recorder may not
-    // change (no config folder, or keys that differ by focus) shows its chips only.
+    // The idle row: a chip per key, then reset, add and remove in fixed slots so they line up
+    // across rows. A row the recorder may not change shows its chips only.
     fn idle_keys(
         &self,
         id: &'static str,
         keys: &[SharedString],
         unbound_id: SharedString,
+        facts: &RowFacts,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let overridden = keymap::overrides(cx).get(id).is_some();
-        let locked: Option<SharedString> = if keymap::keymap_path(cx).is_none() {
+        let overridden = facts.overrides.get(id).is_some();
+        let locked: Option<SharedString> = if !facts.has_path {
             Some("No config folder".into())
-        } else if key_record::context_split(id) && !overridden {
+        } else if facts.split.contains(id) && !overridden {
             Some("These keys depend on where focus is; edit keymap.json to change them".into())
         } else {
             None
@@ -290,13 +339,10 @@ impl SettingsView {
             .justify_end()
             .gap_1();
         for (k, key) in keys.iter().enumerate() {
-            if k > 0 {
-                chips = chips.child(div().px_0p5().text_xs().text_color(dim).child(CHORD_OR));
-            }
             let text: SharedString = chip_keys(key).into();
             let chip_id = SharedString::from(format!("settings-key-{id}-chip-{k}"));
             let chip = ui::key_chip(text.clone(), cx);
-            chips = chips.child(match &locked {
+            let chip = match &locked {
                 Some(tip) => {
                     let tip = tip.clone();
                     div()
@@ -321,7 +367,10 @@ impl SettingsView {
                     },
                 )
                 .into_any_element(),
-            });
+            };
+            // "or" leads the chip it introduces and the two never part, so no line ends in it.
+            let or = (k > 0).then(|| div().px_0p5().text_xs().text_color(dim).child(CHORD_OR));
+            chips = chips.child(h_flex().flex_none().gap_1().children(or).child(chip));
         }
         if keys.is_empty() {
             chips = chips.child(
@@ -356,41 +405,38 @@ impl SettingsView {
                     this.write_edit(KeymapEdit::Reset { id: id.to_owned() }, window, cx);
                 })
             });
+            let add = icon_button(id, "add", Icons::Plus, "Add shortcut");
+            let add = activate(add, cx, move |this, window, cx| {
+                this.start_recording(id, RecordSlot::Add, window, cx);
+            });
             let remove = (!keys.is_empty()).then(|| {
                 let button = icon_button(id, "remove", Icons::X, "Remove shortcut");
                 activate(button, cx, move |this, window, cx| {
                     let keys = Vec::new();
-                    this.write_edit(
-                        KeymapEdit::Set {
-                            id: id.to_owned(),
-                            keys,
-                        },
-                        window,
-                        cx,
-                    );
+                    let edit = KeymapEdit::Set {
+                        id: id.to_owned(),
+                        keys,
+                    };
+                    this.write_edit(edit, window, cx);
                 })
             });
-            let add = icon_button(id, "add", Icons::Plus, "Add shortcut");
             row = row
-                .child(activate(add, cx, move |this, window, cx| {
-                    this.start_recording(id, RecordSlot::Add, window, cx);
-                }))
-                .children(reset)
-                .children(remove);
+                .child(slot(reset))
+                .child(slot(Some(add)))
+                .child(slot(remove));
         }
         row.into_any_element()
     }
 
-    // The recording box: a pulsing dot and the prompt, the held modifiers or captured strokes,
-    // and what Enter and Esc do; a refused stroke or a clash shows on a line before it.
+    // The recording box: a pulsing dot and the prompt or the captured strokes, the modifiers
+    // held now, and what Enter and Esc do.
     fn recorder(&self, id: &'static str, rec: &Recording, cx: &mut Context<Self>) -> AnyElement {
         let says: SharedString = match rec.captured() {
             Some(keys) => chip_keys(keys).into(),
             None => "Press keys…".into(),
         };
         let (dim, accent) = (theme::dim(cx), cx.theme().ring);
-        let conflicted = rec.conflicted();
-        let border = if conflicted {
+        let border = if rec.conflicted() {
             cx.theme().warning
         } else {
             accent
@@ -407,26 +453,24 @@ impl SettingsView {
                     .with_easing(pulsating_between(0.3, 1.)),
                 |dot, delta| dot.opacity(delta),
             );
-        let body = match rec.captured() {
-            Some(keys) => h_flex()
-                .gap_2()
-                .children(
-                    keys.split_whitespace()
-                        .map(|stroke| ui::key_chip(chip_keys(stroke), cx)),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(dim)
-                        .child("Enter save · Esc cancel"),
-                ),
-            None => h_flex()
-                .gap_2()
-                .child("Press keys…")
-                .children(held_chip(rec.held()).map(|held| ui::key_chip(held, cx)))
-                .child(div().text_xs().text_color(dim).child("Esc cancel")),
+        let held = held_chip(rec.held()).map(|held| {
+            div()
+                .id(SharedString::from(format!("settings-key-{id}-held")))
+                .role(Role::Label)
+                .aria_label(SharedString::from(held.clone()))
+                .test_support()
+                .child(ui::key_chip(held, cx))
+        });
+        let (prompt, what): (Vec<AnyElement>, &str) = match rec.captured() {
+            Some(keys) => (
+                keys.split_whitespace()
+                    .map(|stroke| ui::key_chip(chip_keys(stroke), cx).into_any_element())
+                    .collect(),
+                "Enter save · Esc cancel",
+            ),
+            None => (vec!["Press keys…".into_any_element()], "Esc cancel"),
         };
-        let recorder = h_flex()
+        h_flex()
             .id(SharedString::from(format!("settings-key-{id}-recorder")))
             .role(Role::Label)
             .aria_label(says)
@@ -438,6 +482,7 @@ impl SettingsView {
                     cx.notify();
                 }
             }))
+            .flex_none()
             .gap_2()
             .px_2()
             .min_h(px(22.))
@@ -445,44 +490,37 @@ impl SettingsView {
             .border_color(border)
             .rounded(px(4.))
             .child(dot)
-            .child(body);
-        let note = if conflicted {
-            Some(self.conflict_line(id, rec, cx))
-        } else {
-            rec.rejected().map(|why| {
-                hint_line(id, why.message(keymap::HOST_OS).into(), cx.theme().warning)
-                    .into_any_element()
-            })
-        };
-        h_flex()
-            .min_w_0()
-            .gap_2()
-            .justify_end()
-            .children(note)
-            .child(recorder)
+            .children(prompt)
+            .children(held)
+            .child(div().text_xs().text_color(dim).child(what))
             .into_any_element()
     }
 
-    // Reset or remove: written at once, rebound on success, toasted on failure.
+    // The line under a recording row: who else uses the capture, or why a stroke was refused.
+    fn note(
+        &self,
+        id: &'static str,
+        rec: &Recording,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if rec.conflicted() {
+            return Some(self.conflict_line(id, rec, cx));
+        }
+        rec.rejected().map(|why| {
+            let hint = hint_line(id, why.message(keymap::HOST_OS).into(), cx.theme().warning);
+            h_flex()
+                .w_full()
+                .justify_end()
+                .child(hint)
+                .into_any_element()
+        })
+    }
+
+    // Reset or remove: written at once, ending any recording and the last "Saved".
     fn write_edit(&mut self, edit: KeymapEdit, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_recording(cx);
         self.saved = None;
-        let Some(path) = keymap::keymap_path(cx) else {
-            return;
-        };
-        match user_keymap::edit_file(&path, &edit) {
-            Ok(()) => {
-                keymap::reload(cx);
-            }
-            Err(err) => ui::notice(
-                window,
-                cx,
-                Notice {
-                    text: err.to_string(),
-                    kind: NoticeKind::Warning,
-                },
-            ),
-        }
+        self.write(&edit, window, cx);
         cx.notify();
     }
 
@@ -507,13 +545,15 @@ impl SettingsView {
             .id(SharedString::from(format!("settings-key-{id}-conflict")))
             .role(Role::Group)
             .test_support()
+            .w_full()
             .gap_2()
-            .min_w_0()
+            .justify_end()
             .child(hint_line(id, hint, cx.theme().warning))
             .child(
                 ui::secondary(Button::new(SharedString::from(format!(
                     "settings-key-{id}-save-anyway"
                 ))))
+                .flex_none()
                 .xsmall()
                 .label("Save anyway")
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -525,6 +565,7 @@ impl SettingsView {
                 ui::secondary(Button::new(SharedString::from(format!(
                     "settings-key-{id}-cancel"
                 ))))
+                .flex_none()
                 .xsmall()
                 .label("Cancel")
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -546,14 +587,26 @@ fn icon_button(id: &str, part: &str, icon: IconName, name: &'static str) -> Butt
         .accessibility_label(name)
 }
 
-// The line beside the recorder saying why a stroke was refused or who else uses it.
+// One fixed-width place for a row's icon button, kept when the button is absent so the
+// buttons line up from row to row.
+fn slot(button: Option<Button>) -> impl IntoElement {
+    h_flex()
+        .flex_none()
+        .w(px(22.))
+        .justify_center()
+        .children(button)
+}
+
+// Why a stroke was refused or who else uses it, wrapping as text does under the row.
 fn hint_line(id: &str, text: SharedString, color: Hsla) -> impl IntoElement {
     div()
         .id(SharedString::from(format!("settings-key-{id}-hint")))
         .role(Role::Label)
         .aria_label(text.clone())
         .test_support()
+        .flex_shrink(1.)
         .min_w_0()
+        .text_right()
         .text_xs()
         .text_color(color)
         .child(text)
@@ -593,7 +646,18 @@ fn planned_keys(id: &str, slot: RecordSlot, captured: &str, cx: &gpui_kit::App) 
         RecordSlot::Replace(k) if k < keys.len() => keys[k] = captured.to_owned(),
         RecordSlot::Replace(_) | RecordSlot::Add => keys.push(captured.to_owned()),
     }
-    let mut seen = std::collections::HashSet::new();
-    keys.retain(|k| seen.insert(k.clone()));
+    // Two spellings of one key ("ctrl-s" and "secondary-s" off macOS) count as the same key.
+    let mut seen = Vec::new();
+    keys.retain(|k| {
+        let strokes = user_keymap::parse_keys_with(k, keymap::HOST_OS)
+            .map(|strokes| {
+                let pairs: Vec<_> = strokes.into_iter().map(|s| (s.modifiers, s.key)).collect();
+                pairs
+            })
+            .map_err(|_| k.clone());
+        let fresh = !seen.contains(&strokes);
+        seen.push(strokes);
+        fresh
+    });
     keys
 }

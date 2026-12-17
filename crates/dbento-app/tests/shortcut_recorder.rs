@@ -607,3 +607,132 @@ fn enter_on_the_focused_add_button_records_an_extra_key(cx: &mut TestAppContext)
         .read_with(cx, |v, _| v.recording().map(|rec| (rec.id(), rec.slot())));
     assert_eq!(slot, Some(("tabs.new", RecordSlot::Add)));
 }
+
+fn bounds_of(
+    cx: &mut TestAppContext,
+    r: &R,
+    id: impl Into<gpui_kit::ElementId>,
+) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+    let id = id.into();
+    cx.run_until_parked();
+    cx.update_window(r.o.win, |_, w, cx| {
+        w.render_frame(cx);
+        w.find(id).bounds()
+    })
+    .unwrap()
+}
+fn command_ix(id: &str) -> usize {
+    keymap::command_ids()
+        .iter()
+        .position(|c| *c == id)
+        .expect("a known command")
+}
+
+#[gpui_kit::test]
+fn a_conflict_sits_on_its_own_line_under_the_row(cx: &mut TestAppContext) {
+    let r = rec(cx);
+    cx.simulate_window_resize(r.o.win, size(px(1280.), px(800.)));
+    start(cx, &r, "tabs.new", RecordSlot::Add);
+    press(cx, &r.o, "ctrl-w");
+    let id = |part: &str| format!("settings-key-tabs.new-{part}");
+    let recorder = bounds_of(cx, &r, id("recorder"));
+    let hint = bounds_of(cx, &r, id("hint"));
+    let save = bounds_of(cx, &r, id("save-anyway"));
+    assert!(
+        hint.top() >= recorder.bottom(),
+        "{hint:?} under {recorder:?}"
+    );
+    assert!(
+        save.top() >= recorder.bottom(),
+        "{save:?} under {recorder:?}"
+    );
+    assert!(
+        hint.size.height < px(40.),
+        "the hint wraps normally: {hint:?}"
+    );
+    assert!(hint.size.width > px(100.), "the hint has room: {hint:?}");
+}
+
+#[gpui_kit::test]
+fn a_narrow_window_stacks_the_keys_under_the_label(cx: &mut TestAppContext) {
+    let r = rec(cx);
+    cx.simulate_window_resize(r.o.win, size(px(700.), px(600.)));
+    let n = command_ix("tabs.new");
+    let label = bounds_of(cx, &r, format!("settings-keymap-command-{n}-label"));
+    let keys = bounds_of(cx, &r, "settings-key-tabs.new");
+    assert!(keys.top() >= label.bottom(), "{keys:?} under {label:?}");
+    for part in ["chip-0", "add", "remove"] {
+        assert!(
+            present(cx, r.o.win, format!("settings-key-tabs.new-{part}")),
+            "{part}"
+        );
+    }
+    start(cx, &r, "tabs.new", RecordSlot::Add);
+    press(cx, &r.o, "a");
+    let recorder = bounds_of(cx, &r, "settings-key-tabs.new-recorder");
+    let hint = bounds_of(cx, &r, "settings-key-tabs.new-hint");
+    assert!(
+        hint.top() >= recorder.bottom(),
+        "{hint:?} under {recorder:?}"
+    );
+    assert!(hint.size.height < px(24.), "one line: {hint:?}");
+}
+
+#[gpui_kit::test]
+fn add_and_remove_line_up_whether_or_not_the_row_is_reset(cx: &mut TestAppContext) {
+    let r = rec(cx);
+    std::fs::write(path(&r), r#"{"tabs.new": ["f9"]}"#).unwrap();
+    cx.update(|cx| {
+        keymap::reload(cx);
+    });
+    assert!(present(cx, r.o.win, "settings-key-tabs.new-reset"));
+    assert!(!present(cx, r.o.win, "settings-key-tabs.close-reset"));
+    for part in ["add", "remove"] {
+        let a = bounds_of(cx, &r, format!("settings-key-tabs.new-{part}"));
+        let b = bounds_of(cx, &r, format!("settings-key-tabs.close-{part}"));
+        assert_eq!(a.left(), b.left(), "{part}");
+    }
+}
+
+#[gpui_kit::test]
+fn held_modifiers_show_while_the_second_stroke_is_held(cx: &mut TestAppContext) {
+    let r = rec(cx);
+    start(cx, &r, "tabs.new", RecordSlot::Add);
+    press(cx, &r.o, "ctrl-alt-1");
+    cx.update_window(r.o.win, |_, w, cx| {
+        w.dispatch_event(
+            PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                modifiers: Modifiers::control(),
+                capslock: Capslock { on: false },
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(captured(cx, &r).as_deref(), Some("secondary-alt-1"));
+    assert_eq!(
+        label_of(cx, r.o.win, "settings-key-tabs.new-held").as_deref(),
+        Some("Ctrl")
+    );
+}
+
+#[gpui_kit::test]
+fn a_key_already_listed_in_other_words_is_not_added_twice(cx: &mut TestAppContext) {
+    let r = rec(cx);
+    let primary = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    let mine = format!("{primary}-alt-s");
+    std::fs::write(path(&r), json!({ "tabs.new": [mine.clone()] }).to_string()).unwrap();
+    cx.update(|cx| {
+        keymap::reload(cx);
+    });
+    start(cx, &r, "tabs.new", RecordSlot::Add);
+    press(cx, &r.o, &format!("{primary}-alt-s"));
+    assert_eq!(captured(cx, &r).as_deref(), Some("secondary-alt-s"));
+    press(cx, &r.o, "enter");
+    assert_eq!(json_of(&r), json!({ "tabs.new": [mine] }));
+}

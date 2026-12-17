@@ -121,13 +121,31 @@ pub fn key_string(strokes: &[Keystroke], os: OperatingSystem) -> Result<String, 
     }
 }
 
+/// Every command id whose default rows bind different key sets in different contexts, in
+/// one pass over the binding table.
+pub fn context_split_ids() -> BTreeSet<&'static str> {
+    type ByContext = BTreeMap<Option<&'static str>, BTreeSet<&'static str>>;
+    let mut by_id: BTreeMap<&'static str, ByContext> = BTreeMap::new();
+    for row in keymap::bindings() {
+        by_id
+            .entry(row.id)
+            .or_default()
+            .entry(row.context)
+            .or_default()
+            .insert(row.keys);
+    }
+    by_id
+        .into_iter()
+        .filter(|(_, by_context)| {
+            let mut sets = by_context.values();
+            let first = sets.next();
+            by_context.len() >= 2 && sets.any(|set| Some(set) != first)
+        })
+        .map(|(id, _)| id)
+        .collect()
+}
+
 /// Whether `id`'s default rows bind different key sets in different contexts.
 pub fn context_split(id: &str) -> bool {
-    let mut by_context: BTreeMap<Option<&'static str>, BTreeSet<&'static str>> = BTreeMap::new();
-    for row in keymap::bindings().into_iter().filter(|row| row.id == id) {
-        by_context.entry(row.context).or_default().insert(row.keys);
-    }
-    let mut sets = by_context.values();
-    let first = sets.next();
-    by_context.len() >= 2 && sets.any(|set| Some(set) != first)
+    context_split_ids().contains(id)
 }

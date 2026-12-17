@@ -1,5 +1,7 @@
 //! The recorder's pure key rules: which strokes record, and the string each is stored as.
-use dbento_app::key_record::{Rejection, Verdict, context_split, key_string, verdict};
+use dbento_app::key_record::{
+    Rejection, Verdict, context_split, context_split_ids, key_string, verdict,
+};
 use dbento_app::{keymap, user_keymap};
 use gpui_kit::{Keystroke, Modifiers, OperatingSystem};
 
@@ -168,4 +170,12 @@ fn only_record_commit_field_binds_different_keys_per_context() {
     assert_eq!(split, ["record.commit_field"]);
     assert!(!context_split("query.format"));
     assert!(!context_split("nope.x"));
+}
+
+#[test]
+fn the_split_set_agrees_with_the_per_id_check() {
+    let all = context_split_ids();
+    for id in keymap::command_ids() {
+        assert_eq!(all.contains(id), context_split(id), "{id}");
+    }
 }
