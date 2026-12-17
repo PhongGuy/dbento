@@ -306,6 +306,21 @@ impl TestServer {
             .unwrap_or_else(|e| panic!("{tool}: {e}"))
     }
 
+    /// Call `tool` and return the outcome without unwrapping: an `isError` result or a
+    /// transport failure.
+    pub async fn call_raw(
+        &self,
+        tool: &str,
+        args: Value,
+    ) -> Result<CallToolResult, rmcp::ServiceError> {
+        let Value::Object(args) = args else {
+            panic!("tool arguments must be a JSON object")
+        };
+        self.client
+            .call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(args))
+            .await
+    }
+
     /// Call `tool`, require success, and return its structured content.
     pub async fn ok(&self, tool: &str, args: Value) -> Value {
         let result = self.call(tool, args).await;

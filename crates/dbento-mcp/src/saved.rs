@@ -9,12 +9,12 @@
 use std::io::ErrorKind;
 use std::path::Path;
 
+use dbento_core::ai_policy::BYTE_BUDGET;
 use dbento_core::{QueryFileError, Workspace};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ToolError;
-use crate::query::BYTE_BUDGET;
 use crate::server::DbentoServer;
 
 /// The most saved queries one listing returns.

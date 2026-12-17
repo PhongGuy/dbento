@@ -183,3 +183,35 @@ fn mcp_help_lists_its_flags() {
         "{help}"
     );
 }
+
+#[tokio::test]
+async fn set_limits_reads_the_policy_and_audits_in_the_state_dir() {
+    let ws = sqlite_ws("CREATE TABLE t(a INTEGER);");
+    let state = tempfile::TempDir::new().unwrap();
+    let key = std::fs::canonicalize(ws.path())
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    std::fs::write(
+        state.path().join("ai_policy.json"),
+        json!({"v": 1, "workspaces": {key: {"enabled": true}}}).to_string(),
+    )
+    .unwrap();
+    let r = calls(
+        ws.path(),
+        state.path(),
+        &["mcp"],
+        &[
+            ("set_limits", json!({"default_rows": 7})),
+            ("get_limits", json!({})),
+        ],
+    )
+    .await;
+    assert_ne!(r[0].is_error, Some(true), "{:?}", r[0]);
+    assert_eq!(structured(&r[1])["default_rows"]["value"], 7);
+    let audit =
+        std::fs::read_to_string(state.path().join("ai_tuning.jsonl")).expect("audit written");
+    assert_eq!(audit.lines().count(), 1, "{audit}");
+    assert!(audit.contains("\"outcome\":\"applied\""), "{audit}");
+}

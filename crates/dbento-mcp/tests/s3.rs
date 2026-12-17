@@ -289,13 +289,15 @@ async fn the_listing_and_the_tools_speak_of_s3() {
             "describe_table",
             "execute",
             "explain",
+            "get_limits",
             "list_connections",
             "list_databases",
             "list_saved_queries",
             "list_schemas",
             "list_tables",
             "query",
-            "read_saved_query"
+            "read_saved_query",
+            "set_limits"
         ],
         "no tool downloads or reaches the disk"
     );

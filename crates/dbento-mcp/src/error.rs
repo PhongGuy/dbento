@@ -1,5 +1,7 @@
 //! Tool failures as an AI client sees them: an `isError` result with a fixed code.
 
+use std::num::NonZeroU32;
+
 use dbento_core::{
     ConnectError, Engine, ExecuteError, HostKeyProblem, IntrospectError, OpenError, SecretError,
 };
@@ -23,6 +25,7 @@ pub(crate) struct ToolError {
     request_id: Option<Box<str>>,
     reason: Option<String>,
     hint: Option<Box<str>>,
+    ceiling: Option<NonZeroU32>,
 }
 
 impl ToolError {
@@ -38,6 +41,7 @@ impl ToolError {
             request_id: None,
             reason: None,
             hint: None,
+            ceiling: None,
         }
     }
 
@@ -224,6 +228,7 @@ impl ToolError {
                     request_id: None,
                     reason: None,
                     hint: hint.as_deref().map(Box::from),
+                    ceiling: None,
                 };
             }
             ExecuteError::ReadOnlyViolation { .. } => {
@@ -284,6 +289,13 @@ impl ToolError {
         self.sqlstate.as_deref()
     }
 
+    /// Attaches the user's ceiling to an `above_ceiling` refusal; a value that does not fit is
+    /// left off.
+    pub(crate) fn with_ceiling(mut self, ceiling: u64) -> Self {
+        self.ceiling = u32::try_from(ceiling).ok().and_then(NonZeroU32::new);
+        self
+    }
+
     /// The same failure naming the approval request it concerns.
     pub(crate) fn with_request_id(mut self, id: &str) -> Self {
         self.request_id = Some(id.into());
@@ -333,6 +345,9 @@ impl ToolError {
         if let Some(hint) = &self.hint {
             error.insert("hint".into(), json!(hint));
         }
+        if let Some(ceiling) = self.ceiling {
+            error.insert("ceiling".into(), json!(ceiling.get()));
+        }
         json!({ "error": error })
     }
 }
@@ -351,6 +366,16 @@ impl IntoCallToolResult for ToolError {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn a_ceiling_rides_on_the_error_only_when_set() {
+        let v = ToolError::new("above_ceiling", "x".to_owned())
+            .with_ceiling(2000)
+            .to_value();
+        assert_eq!(v["error"]["ceiling"], 2000, "{v}");
+        let v = ToolError::new("locked", "x".to_owned()).to_value();
+        assert!(v["error"].get("ceiling").is_none(), "{v}");
+    }
 
     #[test]
     fn a_secret_sent_elsewhere_has_its_own_code_and_the_pin_fix() {
