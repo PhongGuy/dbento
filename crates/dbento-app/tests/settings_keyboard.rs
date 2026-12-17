@@ -41,6 +41,7 @@ fn opened(
         present(cx, win, "settings-dialog"),
         "the settings dialog opens"
     );
+    click_id(cx, win, "settings-nav-keyboard");
     (files, win, seen)
 }
 
