@@ -21,7 +21,7 @@ pub(crate) struct ExplainArgs {
 }
 
 /// `explain` output: the statement that ran and the plan rows it returned.
-#[derive(Serialize, JsonSchema)]
+#[derive(Serialize)]
 pub(crate) struct ExplainResult {
     /// The text sent to the database: `EXPLAIN <sql>`, or `EXPLAIN QUERY PLAN <sql>` on SQLite.
     sql: String,

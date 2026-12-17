@@ -32,7 +32,7 @@ pub(crate) struct QueryArgs {
 }
 
 /// `query` output: the columns, the rows as cells, and how the result ended.
-#[derive(Serialize, JsonSchema)]
+#[derive(Serialize)]
 pub(crate) struct QueryResult {
     columns: Vec<ResultColumn>,
     /// Each cell is a string, null, `{"hex"}` for bytes, or `{"text"|"hex", "cut": true}`
@@ -62,7 +62,7 @@ pub(crate) struct QueryResult {
 }
 
 /// One result column.
-#[derive(Serialize, JsonSchema)]
+#[derive(Serialize)]
 struct ResultColumn {
     name: String,
     /// The type as the engine names it; empty when SQLite declares none.
@@ -71,7 +71,7 @@ struct ResultColumn {
 }
 
 /// The bound that cut a result short.
-#[derive(Serialize, JsonSchema)]
+#[derive(Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Bound {
     /// `max_rows` was reached.

@@ -119,16 +119,16 @@ async fn instructions_say_results_are_untrusted() {
 }
 
 #[tokio::test]
-async fn every_tool_declares_an_object_output_schema_and_honest_hints() {
+async fn every_tool_declares_no_output_schema_and_honest_hints() {
     let server = TestServer::start(THREE).await;
     let tools = server.tools().await;
     assert!(tools.iter().any(|t| t.name == "execute"));
     for tool in tools {
-        let schema = tool
-            .output_schema
-            .as_ref()
-            .unwrap_or_else(|| panic!("{} has no outputSchema", tool.name));
-        assert_eq!(schema.get("type"), Some(&json!("object")), "{}", tool.name);
+        assert!(
+            tool.output_schema.is_none(),
+            "{} declares an output schema",
+            tool.name
+        );
         let hints = tool.annotations.as_ref().expect("annotations");
         if tool.name == "execute" {
             assert_eq!(hints.read_only_hint, Some(false));
