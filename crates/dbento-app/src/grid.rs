@@ -15,8 +15,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Bounds, Context, Div, Edges, Entity, Focusable as _, FontWeight,
     InteractiveElement, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseExitEvent,
-    MouseMoveEvent, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled,
-    TestSupportExt, Window, canvas, div, fill, point, px, size,
+    MouseMoveEvent, ParentElement, Pixels, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, TestSupportExt, Window, canvas, div, fill, point, px, size,
 };
 
 use crate::grid_menu::GridTarget;
@@ -128,6 +128,8 @@ pub struct ResultsDelegate {
     pub menu_cell: Option<(usize, usize)>,
     /// The data column whose header divider the pointer is on, painted in the hover colour.
     pub divider_hover: Rc<Cell<Option<usize>>>,
+    /// A clone of the table's vertical scroll handle, read where the kit has the table leased.
+    pub scroll: ScrollHandle,
 }
 
 /// The advance of one monospace character at the grid's font size.
@@ -1043,11 +1045,11 @@ impl TableDelegate for ResultsDelegate {
         layered(target, under, value, overlay, edge).into_any_element()
     }
 
-    // The kit asks from prepaint whenever the visible end nears the last row; only the shown
-    // result that is parked has more, and `pull` lets one request through at a time.
+    // The kit asks from prepaint whenever the visible end nears the last row. The model decides
+    // what may load; the offset lets it tell a real scroll from a re-render at the same spot.
     fn has_more(&self, cx: &App) -> bool {
-        let m = self.model.read(cx);
-        m.has_more() && m.results().get(self.stmt).map(|r| r.stmt) == m.paused()
+        let y = f32::from(self.scroll.offset().y);
+        self.model.read(cx).scroll_load_at(self.stmt, y).is_some()
     }
 
     fn load_more_threshold(&self) -> usize {
@@ -1055,7 +1057,9 @@ impl TableDelegate for ResultsDelegate {
     }
 
     fn load_more(&mut self, _window: &mut Window, cx: &mut Context<TableState<Self>>) {
-        self.model.update(cx, |m, _| m.pull());
+        let (stmt, y) = (self.stmt, f32::from(self.scroll.offset().y));
+        self.model
+            .update(cx, |m, cx| m.load_on_scroll_at(stmt, y, cx));
     }
 
     fn cell_text(&self, row_ix: usize, col_ix: usize, cx: &App) -> String {

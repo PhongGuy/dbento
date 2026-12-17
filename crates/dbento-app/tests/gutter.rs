@@ -4,6 +4,7 @@ use dbento_app::results_pane::ResultsPane;
 use dbento_app::tab_model::TabModel;
 use dbento_app::theme;
 use dbento_core::CellRef;
+use gpui_kit::ScrollHandle;
 use gpui_kit::component::table::{ColumnFixed, TableDelegate as _};
 use gpui_kit::component::{ActiveTheme as _, Colorize as _, ThemeMode};
 use gpui_kit::test::TestWindowExt as _;
@@ -52,6 +53,7 @@ fn the_gutter_is_column_zero_and_ids_keep_data_indexes(cx: &mut TestAppContext) 
             menu_target: Default::default(),
             menu_cell: None,
             divider_hover: Default::default(),
+            scroll: ScrollHandle::new(),
         };
         assert_eq!(d.columns_count(cx), 3);
         let gutter = d.column(0, cx);

@@ -376,6 +376,32 @@ pub enum Continuation {
     Skip(u64),
 }
 
+/// What reaching the end of a result's loaded rows loads by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollLoad {
+    /// Pull the next batch of a first-rows pause.
+    Pull,
+    /// Fetch the run's row limit more of a stream parked at its cap.
+    Fetch,
+    /// Continue an expired unsorted browse after its last loaded key.
+    Continue,
+}
+
+/// Rows past which auto-load pauses. Set where frame time and memory stay in budget at 500k
+/// wide rows; see the load-on-scroll ceiling research note.
+pub const AUTO_LOAD_ROWS: u64 = 500_000;
+
+/// Why reaching the end of the loaded rows loads nothing by itself though more could load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoPause {
+    /// The result holds the auto-load row ceiling or more.
+    Rows(u64),
+    /// The result holds half the run's memory budget or more.
+    Memory,
+    /// The loaded rows are sorted locally, so the end is not where new rows land.
+    LocalSort,
+}
+
 /// A continuation in flight: its rows append to result 0 instead of replacing it.
 struct Append {
     /// Rows a sorted re-run repeats from its start, dropped as they arrive.
@@ -499,6 +525,15 @@ pub struct TabModel {
     /// Undo and redo steps of `edits`.
     edit_history: EditHistory,
     save: SaveState,
+    /// Whether reaching the end of the loaded rows loads more by itself.
+    load_on_scroll: bool,
+    /// The grid's vertical offset at the last automatic Fetch or continuation; 0.0 is the top.
+    last_auto_y: f32,
+    /// A Fetch or continuation failed or was stopped, so nothing loads by itself until the
+    /// user asks for more or runs again.
+    auto_blocked: bool,
+    /// Rows past which nothing loads by itself; `AUTO_LOAD_ROWS` unless set.
+    auto_load_rows: u64,
     /// The apply or the commit/rollback in flight; dropping it aborts the work.
     save_task: Option<Task<()>>,
     /// The open transaction waiting on the prompt's answer.
@@ -704,6 +739,10 @@ impl TabModel {
             edits: StagedEdits::default(),
             edit_history: EditHistory::default(),
             save: SaveState::Idle,
+            load_on_scroll: true,
+            last_auto_y: 0.0,
+            auto_blocked: false,
+            auto_load_rows: AUTO_LOAD_ROWS,
             save_task: None,
             applied: None,
             prompt: None,
@@ -881,6 +920,8 @@ impl TabModel {
         self.run_id += 1;
         self.running = true;
         self.append = None;
+        self.last_auto_y = 0.0;
+        self.auto_blocked = false;
         self.ticking = None;
         self.executing = None;
         self.results.clear();
@@ -1011,6 +1052,11 @@ impl TabModel {
     /// A table still being described stops loading instead: its catalog read is interrupted
     /// and its answer dropped. With nothing executing, draining or loading, it does nothing.
     pub fn cancel(&mut self) {
+        // Stopping a load in flight is the user's no to more rows; an idle Stop says nothing.
+        if (self.running && self.append.is_some()) || self.cap.as_ref().is_some_and(|c| c.fetching)
+        {
+            self.auto_blocked = true;
+        }
         if self.target_pending.take().is_some() {
             // A target held behind a run has no read yet; the run is already being stopped.
             if !std::mem::take(&mut self.target_queued) {
@@ -1612,12 +1658,23 @@ impl TabModel {
                 self.pulling = false;
                 self.paused = None;
                 self.filling = false;
+                let fetching = self
+                    .cap
+                    .as_ref()
+                    .is_some_and(|c| c.stmt == stmt && c.fetching);
                 if let Some(cap) = self.cap.as_mut().filter(|c| c.stmt == stmt) {
                     cap.ended = true;
                     cap.fetching = false;
                 }
                 self.stopping = false;
                 let end = self.as_user_stop(stmt, end);
+                // Judged on the raw end, before a continuation's is rewritten to Truncated. A
+                // memory-budget stop latches too, harmlessly: that result is final either way.
+                let failed = matches!(end, StatementEnd::Failed(_) | StatementEnd::Stopped { .. });
+                let drifted = self.append.as_ref().is_some_and(|a| a.drifted);
+                if (fetching || self.append.is_some()) && (failed || drifted) {
+                    self.auto_blocked = true;
+                }
                 let end = match self.append.is_some() {
                     true => self.appended_end(stmt, end),
                     false => {
@@ -1647,6 +1704,18 @@ impl TabModel {
                 }
             }
             Event::RunDone { run_id } if run_id == self.run_id => {
+                // A continuation stopped or refused before its statement began reports no end,
+                // so result 0 ends here as it stood. It loaded nothing, so only a click retries.
+                if self.append.is_some()
+                    && self
+                        .results
+                        .first()
+                        .is_some_and(|r| r.store.end().is_none())
+                {
+                    self.finish_unfinished(StopReason::User);
+                    self.ticking = None;
+                    self.auto_blocked = true;
+                }
                 self.running = false;
                 self.kept_check.clear();
                 self.confirm = None;
@@ -3932,6 +4001,7 @@ impl TabModel {
     /// Continues the parked statement by the run's own row limit; at a first-rows pause it
     /// pulls on to the cap or the end instead. A no-op unless parked.
     pub fn fetch_next(&mut self) {
+        self.auto_blocked = false;
         if self.has_more() {
             self.filling = true;
             self.pull();
@@ -3943,6 +4013,7 @@ impl TabModel {
     /// Continues the parked statement to its end or the memory budget; a first-rows pause
     /// stops at the cap first. A no-op unless parked.
     pub fn fetch_all(&mut self) {
+        self.auto_blocked = false;
         if self.has_more() {
             self.filling = true;
             self.pull();
@@ -3981,7 +4052,7 @@ impl TabModel {
 
     /// How result 0 would continue; None unless this tab browses a stable-key target, result 0
     /// ended `Truncated` by a park expiry, the run had a row cap, nothing runs or saves, and
-    /// (for Keyset) the last loaded row's key has no NULL.
+    /// (for Keyset) the last loaded row's key has no NULL and result 0 has memory budget left.
     pub fn continuation(&self) -> Option<Continuation> {
         let state = self.browse.as_ref()?;
         let ready = !self.closed
@@ -4004,13 +4075,120 @@ impl TabModel {
             .values()
             .iter()
             .all(|(_, v)| !matches!(v, EditValue::Null));
-        keyed.then_some(Continuation::Keyset)
+        (keyed && self.keyset_budget() > 0).then_some(Continuation::Keyset)
+    }
+
+    /// The memory budget a Keyset continuation's run gets: what result 0 already holds counts
+    /// against the run's budget, since the continuation's rows append to it.
+    fn keyset_budget(&self) -> u64 {
+        let held = self
+            .results
+            .first()
+            .map_or(0, |r| r.store.heap_bytes() as u64);
+        self.limits.max_result_bytes.saturating_sub(held)
     }
 
     /// Starts that continuation as a new run whose rows append to result 0, up to the run's own
     /// row limit more; result 0's SQL, source, staged edits and undo steps stay. A Skip emits
     /// `BrowseEvent::Skipped { rows: n }`. False when `continuation()` is None.
     pub fn continue_browse(&mut self, cx: &mut Context<Self>) -> bool {
+        self.auto_blocked = false;
+        self.start_continuation(cx)
+    }
+
+    /// What reaching the end of result `ix`'s loaded rows would load by itself, if anything.
+    /// None while the switch is off, a load failed or was stopped, the tab is closed, fenced,
+    /// stopping or saving, a load is already in flight, or `auto_load_paused(ix)` is Some; an
+    /// expired query and a sorted browse never load by themselves.
+    pub fn scroll_load(&self, ix: usize) -> Option<ScrollLoad> {
+        let load = self.scroll_candidate(ix)?;
+        self.auto_pause(ix).is_none().then_some(load)
+    }
+
+    /// Why `scroll_load(ix)` is None when it would otherwise name a load; None when nothing
+    /// would load anyway. A local sort wins over the row ceiling, which wins over memory.
+    pub fn auto_load_paused(&self, ix: usize) -> Option<AutoPause> {
+        self.scroll_candidate(ix)?;
+        self.auto_pause(ix)
+    }
+
+    /// Sets the row ceiling past which nothing loads by itself.
+    pub fn set_auto_load_rows(&mut self, rows: u64) {
+        self.auto_load_rows = rows;
+    }
+
+    fn auto_pause(&self, ix: usize) -> Option<AutoPause> {
+        let store = &self.results.get(ix)?.store;
+        if store.local_sort().is_some() {
+            Some(AutoPause::LocalSort)
+        } else if store.rows() >= self.auto_load_rows {
+            Some(AutoPause::Rows(self.auto_load_rows))
+        } else if (store.heap_bytes() as u64).saturating_mul(2) >= self.limits.max_result_bytes {
+            Some(AutoPause::Memory)
+        } else {
+            None
+        }
+    }
+
+    // `scroll_load` before the pauses: what would load if no ceiling or sort held it back.
+    fn scroll_candidate(&self, ix: usize) -> Option<ScrollLoad> {
+        let idle = self.load_on_scroll
+            && !self.auto_blocked
+            && self.fence.is_none()
+            && !self.closed
+            && !self.stopping
+            && self.save == SaveState::Idle;
+        let stmt = self.results.get(ix).filter(|_| idle)?.stmt;
+        if self.paused == Some(stmt) && !self.pulling {
+            Some(ScrollLoad::Pull)
+        } else if self.parked_at_cap() == Some(stmt) && self.limits.max_rows.is_some() {
+            Some(ScrollLoad::Fetch)
+        } else if ix == 0 && self.continuation() == Some(Continuation::Keyset) {
+            Some(ScrollLoad::Continue)
+        } else {
+            None
+        }
+    }
+
+    /// Starts what `scroll_load(ix)` names; false when it names nothing. Each load marks
+    /// itself in flight before returning, so a second call loads nothing until it lands.
+    pub fn load_on_scroll(&mut self, ix: usize, cx: &mut Context<Self>) -> bool {
+        match self.scroll_load(ix) {
+            Some(ScrollLoad::Pull) => self.pull(),
+            Some(ScrollLoad::Fetch) => self.fetch(self.limits.max_rows),
+            Some(ScrollLoad::Continue) => return self.start_continuation(cx),
+            None => return false,
+        }
+        cx.notify();
+        true
+    }
+
+    /// `scroll_load(ix)` as seen from the grid's vertical offset `y`. A Fetch or continuation
+    /// waits for the grid to scroll off the offset the last one started at, so a re-render or a
+    /// park expiry alone never starts one; a Pull goes at any offset.
+    pub fn scroll_load_at(&self, ix: usize, y: f32) -> Option<ScrollLoad> {
+        let load = self.scroll_load(ix)?;
+        let scrolled = (y - self.last_auto_y).abs() > 0.5;
+        (load == ScrollLoad::Pull || scrolled).then_some(load)
+    }
+
+    /// Starts what `scroll_load_at(ix, y)` names, remembering `y` for a Fetch or continuation.
+    pub fn load_on_scroll_at(&mut self, ix: usize, y: f32, cx: &mut Context<Self>) -> bool {
+        match self.scroll_load_at(ix, y) {
+            None => return false,
+            Some(ScrollLoad::Pull) => {}
+            Some(_) => self.last_auto_y = y,
+        }
+        self.load_on_scroll(ix, cx)
+    }
+
+    /// Turns loading on reaching the end of the loaded rows on or off; on by default.
+    pub fn set_load_on_scroll(&mut self, on: bool) {
+        self.load_on_scroll = on;
+    }
+
+    // The body of `continue_browse`, shared with the continuation a scroll starts.
+    fn start_continuation(&mut self, cx: &mut Context<Self>) -> bool {
         if self.fence.is_some() {
             return false;
         }
@@ -4025,7 +4203,7 @@ impl TabModel {
             return false;
         };
         // Unsorted resumes after the last key; sorted re-runs as is and drops what it repeats.
-        let (sql, max_rows, skip) = match how {
+        let (sql, max_rows, skip, max_result_bytes) = match how {
             Continuation::Keyset => {
                 let last = self.results[0].store.rows() - 1;
                 let Some(key) = self.row_key(last) else {
@@ -4033,11 +4211,17 @@ impl TabModel {
                 };
                 let after = state.browse().clone().with_after(Keyset::new(key));
                 match browse_sql(state.target(), &after) {
-                    Ok(sql) => (sql, limit, 0),
+                    Ok(sql) => (sql, limit, 0, self.keyset_budget()),
                     Err(_) => return false,
                 }
             }
-            Continuation::Skip(n) => (state.sql().to_owned(), n.saturating_add(limit), n),
+            // A Skip re-reads the rows it drops, so its run keeps the whole budget.
+            Continuation::Skip(n) => (
+                state.sql().to_owned(),
+                n.saturating_add(limit),
+                n,
+                self.limits.max_result_bytes,
+            ),
         };
         self.append = Some(Append {
             skip,
@@ -4066,7 +4250,7 @@ impl TabModel {
                 sql,
                 limits: AppLimits {
                     max_rows: Some(max_rows),
-                    ..self.limits
+                    max_result_bytes,
                 },
                 confirm_writes: self.confirms_writes(),
                 // The continuation's text is Dbento's own browse SQL, with no placeholders.
@@ -4120,7 +4304,8 @@ impl TabModel {
     }
 
     // A continuation's end counts result 0's rows. One that fails or is stopped ends Truncated
-    // as before, with the earlier expiry, so it can be tried again; a failure says why.
+    // as before, with the earlier expiry, so it can be tried again; a failure says why. A
+    // memory-budget stop is final.
     fn appended_end(&mut self, stmt: usize, end: StatementEnd) -> StatementEnd {
         let rows = self.entry(stmt).store.rows();
         // A drifted continuation landed nothing however it ended; result 0 stands as before it.
@@ -4140,6 +4325,14 @@ impl TabModel {
                 o.rows = rows;
                 StatementEnd::Truncated(o)
             }
+            // Result 0 is full: another try would hit the same budget, so the browse ends here.
+            StatementEnd::Stopped {
+                reason: StopReason::MemoryBudget,
+                ..
+            } => StatementEnd::Stopped {
+                rows,
+                reason: StopReason::MemoryBudget,
+            },
             other @ (StatementEnd::Skipped
             | StatementEnd::Failed(_)
             | StatementEnd::Stopped { .. }

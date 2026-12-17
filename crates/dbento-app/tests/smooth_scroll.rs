@@ -56,7 +56,8 @@ struct Grid {
     _fx: support::Fx,
 }
 
-/// A 1,000-row result parked at its cap (nothing streams), drawn under a probe.
+/// A 1,000-row result parked at its cap (nothing streams), drawn under a probe. Loading on
+/// scroll is off, so the end stays where it is when the grid reaches it.
 fn grid(cx: &mut TestAppContext) -> Grid {
     support::init(cx);
     support::init_tokio(cx);
@@ -74,6 +75,7 @@ fn grid(cx: &mut TestAppContext) -> Grid {
     .unwrap();
     model.update(cx, |m, cx| {
         m.set_max_rows(Some(1_000));
+        m.set_load_on_scroll(false);
         m.run(MANY.into(), cx);
     });
     support::wait_real(cx, "the park at the cap", |cx| {

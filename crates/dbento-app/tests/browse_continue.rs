@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 use crate::support::{MANY, browsing, exec, fixture, init_tokio, spec, wait_real};
 use dbento_app::browse::BrowseEvent;
 use dbento_app::history::HistoryLog;
-use dbento_app::results_pane::skip_notice;
-use dbento_app::runner::{Event, RunnerSpec, RunnerTuning, StatementEnd};
+use dbento_app::results_pane::{skip_notice, summary};
+use dbento_app::runner::{Event, RunnerSpec, RunnerTuning, StatementEnd, StopReason};
 use dbento_app::staged::{GridRow, edit_value};
-use dbento_app::tab_model::{CapView, Continuation, Expiry, TabModel};
+use dbento_app::tab_model::{CapView, Continuation, Expiry, ScrollLoad, TabModel};
 use dbento_core::{CellRef, Change, EditValue, History, HistoryEntry, HistoryFilter, RelationRef};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
@@ -418,5 +418,231 @@ fn a_continuation_on_a_red_connection_appends_without_asking(cx: &mut TestAppCon
             m.results()[0].store.end(),
             Some(StatementEnd::Truncated(o)) if o.rows == 2000
         ));
+    });
+}
+
+/// Result 0's held heap after the first page of an expired browse of `t`.
+fn first_page_heap(cx: &mut TestAppContext, fx: &support::Fx) -> u64 {
+    let m = browsing(cx, fx, "t", tuning(), "");
+    ended(cx, &m);
+    m.read_with(cx, |m, _| {
+        assert_eq!(
+            m.results()[0].store.rows(),
+            1000,
+            "the first page is 1,000 rows"
+        );
+        m.results()[0].store.heap_bytes() as u64
+    })
+}
+/// An expired 1,000-row browse of `t` whose run had a memory budget of `bytes`.
+fn budgeted(cx: &mut TestAppContext, fx: &support::Fx, bytes: u64) -> Entity<TabModel> {
+    let m = browsing(cx, fx, "t", tuning(), "");
+    m.update(cx, |m, _| m.set_max_result_bytes(bytes));
+    ended(cx, &m);
+    m.read_with(cx, |m, _| {
+        assert_eq!(
+            m.run_limits().max_result_bytes,
+            bytes,
+            "the run took the budget"
+        );
+        assert_eq!(
+            m.results()[0].store.rows(),
+            1000,
+            "the budget admits the first page"
+        );
+    });
+    m
+}
+
+#[gpui_kit::test]
+fn a_keyset_continuation_counts_the_heap_already_held(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    let h = first_page_heap(cx, &fx);
+    let m = budgeted(cx, &fx, h + h / 2);
+    assert_eq!(
+        m.read_with(cx, |m, _| m.continuation()),
+        Some(Continuation::Keyset)
+    );
+    assert!(m.update(cx, |m, cx| m.continue_browse(cx)));
+    ended(cx, &m);
+    m.read_with(cx, |m, _| {
+        assert_eq!(
+            m.results()[0].store.rows(),
+            1000,
+            "the next page would pass the budget"
+        );
+        assert!(m.results()[0].store.heap_bytes() as u64 <= h + h / 2);
+    });
+}
+
+#[gpui_kit::test]
+fn a_keyset_browse_with_no_budget_left_offers_no_continuation(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    let h = first_page_heap(cx, &fx);
+    let m = budgeted(cx, &fx, h);
+    let before = m.read_with(cx, |m, _| m.run_id());
+    assert_eq!(m.read_with(cx, |m, _| m.continuation()), None);
+    assert!(!m.update(cx, |m, cx| m.continue_browse(cx)));
+    assert_eq!(m.read_with(cx, |m, _| m.run_id()), before);
+}
+
+#[gpui_kit::test]
+fn a_continuation_stopped_by_the_memory_budget_ends_the_browse(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    let h = first_page_heap(cx, &fx);
+    let m = budgeted(cx, &fx, h + h / 2);
+    assert!(m.update(cx, |m, cx| m.continue_browse(cx)));
+    ended(cx, &m);
+    m.read_with(cx, |m, _| {
+        let r = &m.results()[0];
+        assert!(
+            matches!(
+                r.store.end(),
+                Some(StatementEnd::Stopped {
+                    rows: 1000,
+                    reason: StopReason::MemoryBudget
+                })
+            ),
+            "{:?}",
+            r.store.end()
+        );
+        assert_eq!(summary(r), "1,000 rows (memory budget)");
+        assert_eq!(m.continuation(), None, "continuing is over");
+    });
+}
+
+#[gpui_kit::test]
+fn an_unsorted_browse_continues_on_scroll(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    let m = browsing(cx, &fx, "t", tuning(), "");
+    ended(cx, &m);
+    let before = m.read_with(cx, |m, _| m.run_id());
+    m.update(cx, |m, cx| {
+        assert_eq!(m.scroll_load(0), Some(ScrollLoad::Continue));
+        assert!(m.load_on_scroll(0, cx));
+        assert_eq!(m.run_id(), before + 1);
+        assert_eq!(m.scroll_load(0), None, "the continuation is running");
+    });
+    ended(cx, &m);
+    m.read_with(cx, |m, _| assert_eq!(m.results()[0].store.rows(), 2000));
+}
+
+#[gpui_kit::test]
+fn a_sorted_browse_never_continues_by_itself(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    let m = browsing(cx, &fx, "t", tuning(), "");
+    ended(cx, &m);
+    assert!(m.update(cx, |m, cx| m.cycle_sort("g", cx)));
+    ended(cx, &m);
+    m.read_with(cx, |m, _| {
+        assert_eq!(m.continuation(), Some(Continuation::Skip(1000)));
+        assert_eq!(m.scroll_load(0), None);
+    });
+}
+
+#[gpui_kit::test]
+fn an_expired_continuation_waits_for_the_next_scroll(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    let m = browsing(cx, &fx, "t", tuning(), "");
+    ended(cx, &m);
+    assert!(m.update(cx, |m, cx| m.load_on_scroll_at(0, -800.0, cx)));
+    ended(cx, &m);
+    m.update(cx, |m, cx| {
+        assert_eq!(m.scroll_load(0), Some(ScrollLoad::Continue));
+        assert!(
+            !m.load_on_scroll_at(0, -800.0, cx),
+            "the expiry alone continues nothing"
+        );
+        assert!(m.load_on_scroll_at(0, -1600.0, cx));
+    });
+}
+
+#[gpui_kit::test]
+fn a_failed_continuation_never_continues_by_itself(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    let m = browsing(cx, &fx, "t", tuning(), "");
+    ended(cx, &m);
+    exec(&fx, "ALTER TABLE t RENAME TO gone");
+    assert!(m.update(cx, |m, cx| m.load_on_scroll(0, cx)));
+    ended(cx, &m);
+    exec(&fx, "ALTER TABLE gone RENAME TO t");
+    let failed_run = m.read_with(cx, |m, _| m.run_id());
+    m.update(cx, |m, cx| {
+        assert_eq!(
+            m.continuation(),
+            Some(Continuation::Keyset),
+            "the button retries"
+        );
+        assert_eq!(m.scroll_load(0), None);
+        assert!(!m.load_on_scroll(0, cx));
+        assert_eq!(m.run_id(), failed_run, "no second run");
+        assert!(m.continue_browse(cx), "an explicit click clears the latch");
+    });
+    ended(cx, &m);
+    m.read_with(cx, |m, _| {
+        assert_eq!(m.results()[0].store.rows(), 2000);
+        assert_eq!(m.scroll_load(0), Some(ScrollLoad::Continue));
+    });
+}
+
+#[gpui_kit::test]
+fn a_stopped_continuation_never_continues_by_itself(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    let m = browsing(cx, &fx, "t", tuning(), "");
+    ended(cx, &m);
+    m.update(cx, |m, cx| {
+        assert!(m.load_on_scroll(0, cx));
+        m.cancel();
+    });
+    ended(cx, &m);
+    m.read_with(cx, |m, _| assert_eq!(m.scroll_load(0), None));
+    let sql = browse_sql_of(cx, &m);
+    m.update(cx, |m, cx| m.run(sql, cx));
+    ended(cx, &m);
+    m.read_with(cx, |m, _| {
+        assert_eq!(
+            m.scroll_load(0),
+            Some(ScrollLoad::Continue),
+            "a new run clears the latch"
+        )
+    });
+}
+
+#[gpui_kit::test]
+fn an_idle_stop_leaves_auto_load_alone(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    let m = browsing(cx, &fx, "t", tuning(), "");
+    ended(cx, &m);
+    m.update(cx, |m, _| m.cancel());
+    m.read_with(cx, |m, _| {
+        assert_eq!(m.scroll_load(0), Some(ScrollLoad::Continue))
+    });
+}
+
+#[gpui_kit::test]
+fn a_continuation_the_runner_refuses_never_continues_by_itself(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    let m = browsing(cx, &fx, "t", tuning(), "");
+    ended(cx, &m);
+    m.update(cx, |m, cx| {
+        assert!(m.load_on_scroll(0, cx));
+        // The runner refuses a run after losing a session switch, before any statement.
+        let run_id = m.run_id();
+        m.apply(Event::SettingsLost { run_id });
+        m.apply(Event::RunDone { run_id });
+        assert!(
+            m.results()[0].store.end().is_some(),
+            "result 0 ends as it stood"
+        );
+        assert_eq!(
+            m.continuation(),
+            Some(Continuation::Keyset),
+            "the button retries"
+        );
+        assert_eq!(
+            m.scroll_load(0),
+            None,
+            "a refused load is never retried by itself"
+        );
     });
 }

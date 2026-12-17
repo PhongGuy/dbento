@@ -1,6 +1,6 @@
 //! The footer of an expired browse offers to continue in place, and a sorted continuation
 //! says rows may have moved.
-use crate::support::{Opened, label_of, launched, present, wait_real};
+use crate::support::{Opened, grid_offset, grid_table, label_of, launched, present, wait_real};
 use dbento_app::results_pane::{MORE_ROWS_RELEASED, fetch_next_label, skip_notice};
 use dbento_app::runner::Event;
 use dbento_core::RelationKind;
@@ -95,4 +95,43 @@ fn a_sorted_continuation_says_rows_may_move(cx: &mut TestAppContext) {
     wait_real(cx, "the notice", |cx| {
         label_of(cx, o.win, "notice").as_deref() == Some(want.as_str())
     });
+}
+
+fn scroll_to_end(cx: &mut TestAppContext, o: &Opened) {
+    grid_table(cx, o).update(cx, |t, cx| t.scroll_to_row(999, cx));
+    assert!(present(cx, o.win, "result-grid"), "the grid renders");
+    assert_ne!(grid_offset(cx, o), 0.0, "the grid did not scroll");
+}
+
+#[gpui_kit::test]
+fn scrolling_to_the_end_continues_an_expired_browse(cx: &mut TestAppContext) {
+    let o = expired_big(cx, None);
+    let m = o.model(cx);
+    let before = m.read_with(cx, |m, _| m.run_id());
+    scroll_to_end(cx, &o);
+    wait_real(cx, "the second thousand", |cx| {
+        label_of(cx, o.win, "footer-rows").as_deref() == Some("2,000+ rows")
+    });
+    assert!(
+        m.read_with(cx, |m, _| m.run_id()) > before,
+        "a keyset continuation ran"
+    );
+}
+
+// A guard: it passes on unchanged code too, and must keep passing once scrolling loads.
+#[gpui_kit::test]
+fn scrolling_never_continues_a_sorted_browse(cx: &mut TestAppContext) {
+    let o = expired_big(cx, Some("v"));
+    let m = o.model(cx);
+    let before = m.read_with(cx, |m, _| m.run_id());
+    scroll_to_end(cx, &o);
+    for _ in 0..5 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(present(cx, o.win, "result-grid"));
+    }
+    assert_eq!(m.read_with(cx, |m, _| m.run_id()), before);
+    assert_eq!(
+        label_of(cx, o.win, "footer-rows").as_deref(),
+        Some("1,000+ rows")
+    );
 }
