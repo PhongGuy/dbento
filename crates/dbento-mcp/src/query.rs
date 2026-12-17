@@ -16,15 +16,7 @@ use serde_json::{Value, json};
 use crate::error::ToolError;
 use crate::server::{DbentoServer, Found};
 use crate::session::{enforcement_name, record, until_cancelled};
-
-/// Rows returned when the client names no `max_rows`.
-pub(crate) const DEFAULT_ROWS: u64 = 100;
-/// The most rows one call returns, whatever the client asks for.
-pub(crate) const MAX_ROWS: u64 = 1000;
-/// Cell bytes after which no further row is collected.
-pub(crate) const BYTE_BUDGET: u64 = 64 << 10;
-/// The longest cell, in bytes of text or characters of hex, returned whole.
-pub(crate) const CELL_CUT: usize = 4 << 10;
+use crate::tuning::resolve;
 
 /// `query` input.
 #[derive(Deserialize, JsonSchema)]
@@ -34,7 +26,8 @@ pub(crate) struct QueryArgs {
     /// Exactly one statement in the connection's query language (`language` in
     /// list_connections); it runs in a read-only session.
     sql: String,
-    /// default 100, at most 1000
+    /// Rows to return; defaults to the `default_rows` limit and is capped at `max_rows`;
+    /// `get_limits` shows both.
     max_rows: Option<u64>,
 }
 
@@ -43,7 +36,8 @@ pub(crate) struct QueryArgs {
 pub(crate) struct QueryResult {
     columns: Vec<ResultColumn>,
     /// Each cell is a string, null, `{"hex"}` for bytes, or `{"text"|"hex", "cut": true}`
-    /// when it was longer than 4 KiB. An S3 `cat`'s text content is whole up to 64 KiB.
+    /// when it was longer than the cell cut (`get_limits`). An S3 `cat`'s text content is
+    /// whole up to the byte budget.
     rows: Vec<Vec<Value>>,
     /// Each returned row's stored document as text, cut like a cell: relaxed Extended JSON on
     /// MongoDB, plain JSON on DynamoDB; absent on engines whose rows carry none.
@@ -82,7 +76,7 @@ struct ResultColumn {
 enum Bound {
     /// `max_rows` was reached.
     Rows,
-    /// The 64 KiB byte budget was reached.
+    /// The byte budget (`get_limits`) was reached.
     Bytes,
 }
 
@@ -109,19 +103,31 @@ pub(crate) async fn run_read(
     max_rows: Option<u64>,
     context: &RequestContext<RoleServer>,
 ) -> Result<QueryResult, ToolError> {
+    // Resolved once per call from the policy as it is now; the guard drops with the statement.
+    let policy = server.policy().await;
+    let resolved = resolve(
+        &policy,
+        &server.tuned(),
+        Some(found.conn.name()),
+        found.conn.is_production(),
+    );
     let mut opened = server.open(found).await?;
     let limits = {
         let mut l = Limits::default();
-        l.max_rows = Some(max_rows.unwrap_or(DEFAULT_ROWS).min(MAX_ROWS));
-        l.max_bytes = Some(BYTE_BUDGET);
+        l.max_rows = Some(resolved.rows(max_rows));
+        l.max_bytes = Some(resolved.byte_budget);
         l.on_truncate = OnTruncate::Close;
         l
+    };
+    let cuts = Cuts {
+        cell: usize::try_from(resolved.cell_cut).unwrap_or(usize::MAX),
+        budget: usize::try_from(resolved.byte_budget).unwrap_or(usize::MAX),
     };
     let started_at = SystemTime::now();
     let started = Instant::now();
     let engine = opened.session.engine();
     let cancel = opened.session.cancel_handle();
-    let work = collect(&mut opened.session, sql, limits);
+    let work = collect(&mut opened.session, sql, limits, cuts);
     let collected = until_cancelled(context, &cancel, engine, work).await;
     let elapsed = started.elapsed();
     let enforcement = opened.session.read_only_enforcement();
@@ -199,6 +205,7 @@ async fn collect(
     session: &mut dbento_core::Session,
     sql: &str,
     limits: Limits,
+    cuts: Cuts,
 ) -> Result<Collected, ToolError> {
     let engine = session.engine();
     let enforcement = session.read_only_enforcement();
@@ -234,7 +241,7 @@ async fn collect(
             // Whether rows carry documents is the engine's, so the first row decides for all.
             let document = batch
                 .document(r)
-                .map(|d| cell(CellRef::Text(&d.to_extended_json(false))))
+                .map(|d| cell(CellRef::Text(&d.to_extended_json(false)), cuts.cell))
                 .transpose()?;
             match (&mut documents, document) {
                 (Some(docs), Some(d)) => docs.push(d),
@@ -244,8 +251,8 @@ async fn collect(
             rows.push(
                 (0..batch.column_count())
                     .map(|c| match c {
-                        0 if cat => whole_cell(batch.cell(r, c)),
-                        _ => cell(batch.cell(r, c)),
+                        0 if cat => whole_cell(batch.cell(r, c), cuts.budget, cuts.cell),
+                        _ => cell(batch.cell(r, c), cuts.cell),
                     })
                     .collect::<Result<_, _>>()?,
             );
@@ -262,6 +269,13 @@ async fn collect(
         outcome.extra_results = outcome.extra_results.saturating_add(extra);
     }
     Ok((columns, rows, documents, outcome))
+}
+
+/// Where one call cuts its cells: `cell` for any cell, `budget` for an S3 `cat`'s text.
+#[derive(Clone, Copy)]
+struct Cuts {
+    cell: usize,
+    budget: usize,
 }
 
 /// A collected result: its columns, rows, documents (on engines with them) and outcome.
@@ -349,25 +363,26 @@ pub(crate) fn is_s3_cat(engine: Engine, names: &[&str]) -> bool {
     engine == Engine::S3 && names == ["content", "size", "truncated"]
 }
 
-/// A string, null, {"hex"}, or {"text"|"hex", "cut": true} past CELL_CUT.
-pub(crate) fn cell(c: CellRef<'_>) -> Result<Value, ToolError> {
-    cut_cell(c, CELL_CUT)
+/// A string, null, {"hex"}, or {"text"|"hex", "cut": true} past `cut` bytes of text or
+/// characters of hex.
+pub(crate) fn cell(c: CellRef<'_>, cut: usize) -> Result<Value, ToolError> {
+    cut_cell(c, cut, cut)
 }
 
-/// As `cell`, but text stays whole up to `BYTE_BUDGET` bytes; bytes are cut as any cell.
-pub(crate) fn whole_cell(c: CellRef<'_>) -> Result<Value, ToolError> {
-    cut_cell(c, usize::try_from(BYTE_BUDGET).unwrap_or(usize::MAX))
+/// As `cell`, but text stays whole up to `budget` bytes; bytes are cut at `cut` as any cell.
+pub(crate) fn whole_cell(c: CellRef<'_>, budget: usize, cut: usize) -> Result<Value, ToolError> {
+    cut_cell(c, budget, cut)
 }
 
-/// A cell with text cut at `text_cut` bytes on a char boundary and bytes at CELL_CUT hex.
-fn cut_cell(c: CellRef<'_>, text_cut: usize) -> Result<Value, ToolError> {
+/// A cell with text cut at `text_cut` bytes on a char boundary and bytes at `hex_cut` hex.
+fn cut_cell(c: CellRef<'_>, text_cut: usize, hex_cut: usize) -> Result<Value, ToolError> {
     Ok(match c {
         CellRef::Null => Value::Null,
         CellRef::Text(t) if t.len() <= text_cut => json!(t),
         CellRef::Text(t) => json!({"text": &t[..t.floor_char_boundary(text_cut)], "cut": true}),
         // Two hex characters per byte, so only the bytes that fit are encoded.
-        CellRef::Bytes(b) if b.len() * 2 <= CELL_CUT => json!({"hex": hex(b)}),
-        CellRef::Bytes(b) => json!({"hex": hex(&b[..CELL_CUT / 2]), "cut": true}),
+        CellRef::Bytes(b) if b.len() * 2 <= hex_cut => json!({"hex": hex(b)}),
+        CellRef::Bytes(b) => json!({"hex": hex(&b[..hex_cut / 2]), "cut": true}),
         // Never null for a kind this server does not know; the call fails and still closes.
         _ => {
             return Err(ToolError::new(
@@ -390,30 +405,60 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dbento_core::ai_policy::{BYTE_BUDGET, CELL_CUT};
     use serde_json::json;
+
+    fn cut() -> usize {
+        usize::try_from(CELL_CUT).unwrap()
+    }
+
+    #[test]
+    fn the_cut_follows_the_resolved_cell_cut_for_text_and_hex() {
+        assert_eq!(
+            cell(CellRef::Text(&"a".repeat(300)), 256).unwrap(),
+            json!({"text": "a".repeat(256), "cut": true})
+        );
+        assert_eq!(
+            cell(CellRef::Bytes(&[0xab; 200]), 256).unwrap(),
+            json!({"hex": "ab".repeat(128), "cut": true})
+        );
+        assert_eq!(
+            whole_cell(CellRef::Text(&"b".repeat(2000)), 1024, 256).unwrap(),
+            json!({"text": "b".repeat(1024), "cut": true})
+        );
+        assert_eq!(
+            whole_cell(CellRef::Bytes(&[1; 200]), 1024, 256).unwrap(),
+            cell(CellRef::Bytes(&[1; 200]), 256).unwrap(),
+            "bytes cut as any cell"
+        );
+    }
 
     #[test]
     fn a_whole_cell_keeps_text_to_the_byte_budget_but_cuts_bytes_like_any_cell() {
-        let long = "a".repeat(CELL_CUT * 4);
+        let budget = usize::try_from(BYTE_BUDGET).unwrap();
+        let long = "a".repeat(cut() * 4);
         assert_eq!(
-            whole_cell(CellRef::Text(&long)).unwrap(),
+            whole_cell(CellRef::Text(&long), budget, cut()).unwrap(),
             json!(long),
             "whole"
         );
-        let budget = usize::try_from(BYTE_BUDGET).unwrap();
         let over = "b".repeat(budget + 10);
         assert_eq!(
-            whole_cell(CellRef::Text(&over)).unwrap(),
+            whole_cell(CellRef::Text(&over), budget, cut()).unwrap(),
             json!({"text": "b".repeat(budget), "cut": true}),
             "cut at the budget"
         );
-        let blob = vec![0xab; CELL_CUT];
+        let blob = vec![0xab; cut()];
         assert_eq!(
-            whole_cell(CellRef::Bytes(&blob)).unwrap(),
-            cell(CellRef::Bytes(&blob)).unwrap(),
+            whole_cell(CellRef::Bytes(&blob), budget, cut()).unwrap(),
+            cell(CellRef::Bytes(&blob), cut()).unwrap(),
             "bytes cut as any cell"
         );
-        assert_eq!(whole_cell(CellRef::Null).unwrap(), json!(null), "null");
+        assert_eq!(
+            whole_cell(CellRef::Null, budget, cut()).unwrap(),
+            json!(null),
+            "null"
+        );
     }
 
     #[test]
@@ -436,23 +481,23 @@ mod tests {
 
     #[test]
     fn cells_are_strings_null_hex_or_cut_on_a_char_boundary() {
-        assert_eq!(cell(CellRef::Null).unwrap(), json!(null));
-        assert_eq!(cell(CellRef::Text("a")).unwrap(), json!("a"));
+        assert_eq!(cell(CellRef::Null, cut()).unwrap(), json!(null));
+        assert_eq!(cell(CellRef::Text("a"), cut()).unwrap(), json!("a"));
         assert_eq!(
-            cell(CellRef::Bytes(&[0, 255])).unwrap(),
+            cell(CellRef::Bytes(&[0, 255]), cut()).unwrap(),
             json!({"hex": "00ff"})
         );
-        let exact = "z".repeat(CELL_CUT);
-        assert_eq!(cell(CellRef::Text(&exact)).unwrap(), json!(exact));
-        let straddling = format!("{}é", "a".repeat(CELL_CUT - 1));
+        let exact = "z".repeat(cut());
+        assert_eq!(cell(CellRef::Text(&exact), cut()).unwrap(), json!(exact));
+        let straddling = format!("{}é", "a".repeat(cut() - 1));
         assert_eq!(
-            cell(CellRef::Text(&straddling)).unwrap(),
-            json!({"text": "a".repeat(CELL_CUT - 1), "cut": true})
+            cell(CellRef::Text(&straddling), cut()).unwrap(),
+            json!({"text": "a".repeat(cut() - 1), "cut": true})
         );
-        let blob = vec![0xab; CELL_CUT];
+        let blob = vec![0xab; cut()];
         assert_eq!(
-            cell(CellRef::Bytes(&blob)).unwrap(),
-            json!({"hex": "ab".repeat(CELL_CUT / 2), "cut": true})
+            cell(CellRef::Bytes(&blob), cut()).unwrap(),
+            json!({"hex": "ab".repeat(cut() / 2), "cut": true})
         );
     }
 

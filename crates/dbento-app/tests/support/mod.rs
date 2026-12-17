@@ -1233,3 +1233,20 @@ pub fn png(w: u32, h: u32) -> Vec<u8> {
         .unwrap();
     out.into_inner()
 }
+
+/// The WCAG contrast ratio between two colours, from 1.0 (identical) to 21.0.
+pub fn contrast(a: gpui_kit::Hsla, b: gpui_kit::Hsla) -> f32 {
+    let lum = |c: gpui_kit::Hsla| {
+        let c = c.to_rgb();
+        let ch = |v: f32| {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b)
+    };
+    let (x, y) = (lum(a), lum(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}

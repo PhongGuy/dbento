@@ -73,6 +73,12 @@ pub use env_targets::{
 pub mod paths;
 pub use paths::StatePaths;
 
+pub mod ai_policy;
+pub use ai_policy::{
+    AiTuningPolicy, AppendAuditError, AuditOutcome, Limit, SavePolicyError, TuningAudit,
+    WorkspacePolicy, append_tuning_audit,
+};
+
 mod legacy_secret;
 pub use legacy_secret::{
     LegacyMigration, adopt_legacy_password, adoption_sources, migrate_legacy_passwords,

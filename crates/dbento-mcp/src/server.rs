@@ -2,9 +2,10 @@
 
 use std::borrow::Cow;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use dbento_core::ai_policy::{AiTuningPolicy, WorkspacePolicy};
 use dbento_core::{
     ColumnMeta, ConnectionConfig, Databases, Engine, EnvTargets, FileEnvTargets, HintAudience,
     RelationKind, RelationRef, SecretStore, SessionOptions, SshEnv, SshSecrets, StatePaths,
@@ -27,6 +28,7 @@ use crate::fence::{Fenced, caught};
 use crate::query::{QueryArgs, QueryResult};
 use crate::saved::{ReadArgs, SavedList, SavedText};
 use crate::session::{Opened, effective_timeout, listed_level, until_cancelled};
+use crate::tuning::{LimitsArgs, LimitsView, SetLimitsArgs, Tuned, resolve_timeout};
 use crate::{McpError, McpOptions};
 
 /// What the client is told at the handshake, before it calls any tool.
@@ -50,7 +52,13 @@ named `<parent>/<database>`. \
 `execute` runs one write or DDL statement only after the user approves that exact call in the \
 Dbento app, and answers `approval_required` until then, or `connection_changed` with a new \
 request when the connection's target or session settings changed since the approval; a denial \
-may carry the user's `reason`.";
+may carry the user's `reason`. \
+`get_limits` shows the row, size, cell and timeout limits in force. `set_limits` changes them \
+for this session only if the user opted this workspace in, and only within the user's ceiling \
+for each limit; a locked limit cannot change, and the timeout and production connections can \
+only be tightened. \
+A policy refusal from `set_limits` is final: do not retry it, ask the user instead; \
+`invalid_value` and `no_connection` are input errors to fix and send again.";
 
 /// How long `list_databases` waits for the open and the listing together.
 const LIST_DATABASES_CAP: Duration = Duration::from_secs(5);
@@ -84,6 +92,8 @@ pub struct DbentoServer {
     root: PathBuf,
     options: McpOptions,
     store: Arc<dyn SecretStore>,
+    /// What the AI tuned in this session; shared by every clone serving the same client.
+    tuned: Arc<Mutex<Tuned>>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -268,6 +278,7 @@ impl DbentoServer {
             root,
             options,
             store,
+            tuned: Arc::default(),
             tool_router: Self::tool_router(),
         })
     }
@@ -314,6 +325,14 @@ impl DbentoServer {
     }
 
     async fn open_with(&self, found: &Found, force_read_only: bool) -> Result<Opened, ToolError> {
+        // The policy is read before the lock, so no guard lives across an await.
+        let policy = self.policy().await;
+        let timeout = resolve_timeout(
+            &policy,
+            &self.tuned(),
+            Some(found.conn.name()),
+            self.base_timeout(Some(&found.conn)),
+        );
         // A keychain lookup blocks, up to its timeout. MCP never prompts: an SSH secret comes
         // from the store or the environment, or connect reports what is missing.
         let (ws, conn) = (Arc::clone(&found.ws), found.conn.clone());
@@ -369,10 +388,7 @@ impl DbentoServer {
         options.force_read_only = force_read_only;
         options.ai = Some(secrets.login);
         options.ca = secrets.ca;
-        options.statement_timeout = Some(effective_timeout(
-            self.options.timeout,
-            found.conn.statement_timeout(),
-        ));
+        options.statement_timeout = Some(timeout);
         let session = connect(&found.ws, &found.conn, secrets.main, options)
             .await
             .map_err(|e| ToolError::from_connect(&e).with_hint(hint))?;
@@ -383,6 +399,32 @@ impl DbentoServer {
         })
     }
 
+    /// This workspace's AI tuning policy as the file says now; off when no policy path is
+    /// set or the file cannot be read, so it never fails a call.
+    pub(crate) async fn policy(&self) -> WorkspacePolicy {
+        let Some(path) = self.options.ai_policy.clone() else {
+            return WorkspacePolicy::default();
+        };
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || AiTuningPolicy::load(&path).workspace(&root))
+            .await
+            .unwrap_or_default()
+    }
+
+    /// The session's tuned values. Never hold the guard across an await.
+    pub(crate) fn tuned(&self) -> MutexGuard<'_, Tuned> {
+        self.tuned.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The statement timeout before tuning: the server's flag, or the connection's own
+    /// timeout when that is shorter.
+    pub(crate) fn base_timeout(&self, conn: Option<&ConnectionConfig>) -> Duration {
+        match conn {
+            None => self.options.timeout,
+            Some(c) => effective_timeout(self.options.timeout, c.statement_timeout()),
+        }
+    }
+
     /// The canonical workspace folder.
     pub(crate) fn root(&self) -> &std::path::Path {
         &self.root
@@ -391,6 +433,11 @@ impl DbentoServer {
     /// Where queries are recorded, when anywhere.
     pub(crate) fn history_file(&self) -> Option<&std::path::Path> {
         self.options.history_file.as_deref()
+    }
+
+    /// The AI tuning audit log, when `set_limits` may change anything at all.
+    pub(crate) fn ai_tuning_log(&self) -> Option<&std::path::Path> {
+        self.options.ai_tuning_log.as_deref()
     }
 
     /// The approvals folder, when the server may file requests at all.
@@ -562,11 +609,12 @@ impl DbentoServer {
     #[tool(
         description = "Run exactly one statement in the connection's query language (on SQL \
                        Server one batch) in a read-only session and return its rows as text \
-                       cells: null, a string, or {\"hex\"} \
-                       for bytes; a cell over 4 KiB is cut and marked \"cut\". At most max_rows \
-                       rows (default 100, at most 1000) and about 64 KiB are returned; \
-                       `truncated_by` names the bound that cut the result. Only the first result \
-                       is returned; `extra_results` counts the later ones. Writes and DDL are \
+                       cells: null, a string, or {\"hex\"} for bytes; a cell longer than the \
+                       cell cut is cut and marked \"cut\". At most max_rows rows (default \
+                       `default_rows`, capped at `max_rows`) and about the byte budget are \
+                       returned; `get_limits` shows each of these limits. `truncated_by` names \
+                       the bound that cut the result. Only the first result is returned; \
+                       `extra_results` counts the later ones. Writes and DDL are \
                        refused. On SurrealDB one statement, so a LET or BEGIN script is \
                        refused; `rolled_back` marks a result whose changes did not persist. On \
                        MongoDB `documents` holds each row's stored document as relaxed Extended \
@@ -579,8 +627,8 @@ impl DbentoServer {
                        `ls 's3://bucket/prefix'` (one level), `ls -r 's3://bucket/prefix'` \
                        (every key below, no delimiter), `stat 's3://bucket/key'` or \
                        `cat 's3://bucket/key'`; quote keys in single quotes, doubling a quote as \
-                       `''`. `cat` returns `content` (text whole up to about 64 KiB, bytes as \
-                       {\"hex\"} cut at 2 KiB and marked \"cut\"), `size` (the whole object's) \
+                       `''`. `cat` returns `content` (text whole up to the byte budget, bytes as \
+                       {\"hex\"} cut at the cell cut and marked \"cut\"), `size` (the whole object's) \
                        and `truncated` (\"true\" when the object is longer than what was read).",
         output_schema = schema_for_output::<QueryResult>(),
         annotations(read_only_hint = true, open_world_hint = false)
@@ -591,6 +639,48 @@ impl DbentoServer {
         context: RequestContext<RoleServer>,
     ) -> Result<Fenced<QueryResult>, ToolError> {
         crate::query::run(self, args, &context).await.map(Fenced)
+    }
+
+    #[tool(
+        description = "Show the limits a `query` runs under now: `default_rows`, `max_rows`, \
+                       `byte_budget`, `cell_cut` and `timeout_ms`, each with whether it is \
+                       locked and whether a tuned value is in force, and for the first four \
+                       the default and the user's ceiling. It answers whether or not the user \
+                       enabled tuning (`enabled`). Name a `connection` for its limits and \
+                       whether it is tagged `production`; omit it for the session-wide ones.",
+        output_schema = schema_for_output::<LimitsView>(),
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn get_limits(
+        &self,
+        Parameters(args): Parameters<LimitsArgs>,
+    ) -> Result<Fenced<LimitsView>, ToolError> {
+        crate::tuning::get(self, args).await.map(Fenced)
+    }
+
+    #[tool(
+        description = "Change the limits a `query` runs under, for this session only: \
+                       `default_rows`, `max_rows`, `byte_budget`, `cell_cut` and `timeout_ms`. \
+                       Tuning is off unless the user enabled it, and stays within what the \
+                       user allows: no value above its ceiling, no change to a locked limit, \
+                       only tightening on a connection tagged production, and a timeout that \
+                       can only be shortened. Name a `connection` to change only its limits. \
+                       Every value is checked first; a refused call changes nothing. A refusal \
+                       other than `invalid_value` or `no_connection` is the user's setting: do \
+                       not retry it. Answers like `get_limits`.",
+        output_schema = schema_for_output::<LimitsView>(),
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn set_limits(
+        &self,
+        Parameters(args): Parameters<SetLimitsArgs>,
+    ) -> Result<Fenced<LimitsView>, ToolError> {
+        crate::tuning::set(self, args).await.map(Fenced)
     }
 
     #[tool(

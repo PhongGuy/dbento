@@ -96,6 +96,12 @@ fn server(workspace: Option<&Path>, args: &McpArgs) -> anyhow::Result<DbentoServ
     if let Some(path) = dbento_core::paths::approvals_dir() {
         options = options.approvals_dir(path);
     }
+    // The policy is the user's, written by the app; the audit log sits beside the history.
+    if let Some(paths) = dbento_core::StatePaths::from_env() {
+        options = options
+            .ai_policy(paths.ai_policy)
+            .ai_tuning_log(paths.ai_tuning);
+    }
     if let Some(env) = crate::ssh::ssh_env() {
         options = options.ssh_env(env);
     }

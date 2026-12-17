@@ -204,6 +204,18 @@ pub fn faint(cx: &App) -> Hsla {
         .unwrap_or_else(|| dim(cx))
 }
 
+/// The result header's column divider at rest: `muted_foreground` mixed 35% onto the header
+/// fill, so the line shows in either mode without competing with the column names.
+pub fn header_divider(cx: &App) -> Hsla {
+    let theme = Theme::global(cx);
+    affordance(cx).mix(theme.table_head, 0.35)
+}
+
+/// The divider under the pointer or a resize drag: the accent, as other active marks use.
+pub fn header_divider_hover(cx: &App) -> Hsla {
+    Theme::global(cx).primary
+}
+
 // The edit tints are derived, not theme keys: the kit's theme schema drops unknown keys.
 const EDIT_TINT: f32 = 0.15;
 

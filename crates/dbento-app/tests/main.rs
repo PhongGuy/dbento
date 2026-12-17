@@ -126,6 +126,7 @@ mod grid_range;
 mod grid_step;
 mod gutter;
 mod harness;
+mod header_divider;
 mod header_menu;
 mod history_log;
 mod history_mcp;
