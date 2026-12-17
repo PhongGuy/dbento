@@ -594,7 +594,7 @@ pub struct KeptRow {
 pub enum SaveState {
     /// No save in flight.
     Idle,
-    /// A parked stream is being stopped before the apply starts.
+    /// A parked stream is being stopped, or a running count cancelled, before the apply starts.
     Stopping,
     /// The batch runs on its own session.
     Applying,
@@ -3107,7 +3107,7 @@ impl TabModel {
 
     /// Applies the staged edits in one transaction on a fresh session, then holds it open
     /// behind `apply_prompt`; a rejected batch sets the banner and row marks. A parked stream
-    /// is stopped first (`Stopping`). False when `can_save` is not.
+    /// is stopped and a running count cancelled first (`Stopping`). False when `can_save` is not.
     pub fn save(&mut self, cx: &mut Context<Self>) -> bool {
         if self.fence.is_some() || !self.can_save() || self.save_refused_in_txn(cx) {
             return false;
@@ -3116,10 +3116,16 @@ impl TabModel {
         self.clear_conflicts();
         self.edits.clear_marks();
         self.edit_history.clear_marks();
+        // A parked stream's or a running count's read lock would fail the COMMIT; `flush_save`
+        // applies once the stream's RunDone and the count's CountDone have landed.
+        let counting = self.counting().is_some();
+        if counting {
+            self.cancel_count();
+        }
         if self.running {
-            // The parked stream's read lock would fail the COMMIT; `flush_save` applies once
-            // its RunDone lands.
             self.stop_run();
+        }
+        if self.running || counting {
             self.save = SaveState::Stopping;
         } else {
             self.start_apply(cx);
@@ -3128,9 +3134,9 @@ impl TabModel {
         true
     }
 
-    /// Starts the apply once a stopped stream's RunDone has landed; the pump calls it.
+    /// Starts the apply once a stopped stream and a cancelled count have ended; the pump calls it.
     pub fn flush_save(&mut self, cx: &mut Context<Self>) {
-        if self.save == SaveState::Stopping && !self.running {
+        if self.save == SaveState::Stopping && !self.running && self.counting().is_none() {
             self.start_apply(cx);
             cx.notify();
         }

@@ -3,7 +3,7 @@
 use crate::support::{fixture, init_tokio, ready, spec, wait_real};
 use dbento_app::export::file_options;
 use dbento_app::runner::{CountFailed, Event};
-use dbento_app::tab_model::{COUNT_IN_TXN, COUNT_WRITES, CountState, TabModel};
+use dbento_app::tab_model::{COUNT_IN_TXN, COUNT_WRITES, CountState, SaveState, TabModel};
 use dbento_core::export::ExportFormat;
 use dbento_core::{Engine, TransactionMode};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
@@ -252,5 +252,56 @@ fn a_staged_browse_counts_the_committed_rows(cx: &mut TestAppContext) {
     assert!(
         !m.read_with(cx, |m, _| m.edits().is_empty()),
         "the staged edit stays"
+    );
+}
+
+/// A browse of `t` whose filter is cheap for the first rows and slow past them, so a count of
+/// it runs long after the capped browse has parked.
+fn slow_count_browse(cx: &mut TestAppContext, fx: &crate::support::Fx) -> Entity<TabModel> {
+    let m = model(cx, fx);
+    cx.update(|cx| {
+        cx.subscribe(&m, |m, e: &dbento_app::browse::BrowseEvent, cx| {
+            if let dbento_app::browse::BrowseEvent::Run(sql) = e {
+                let sql = sql.clone();
+                m.update(cx, |m, cx| m.run(sql, cx));
+            }
+        })
+        .detach();
+    });
+    let filter = "id <= 1100 OR length(hex(zeroblob(500000 + id))) > 0";
+    m.update(cx, |m, cx| {
+        m.load_target_filtered(
+            dbento_core::RelationRef::new("main", "t"),
+            Some(filter.into()),
+            cx,
+        )
+    });
+    wait_real(cx, "an editable browse", |cx| {
+        m.read_with(cx, |m, _| m.editable() && !m.running())
+    });
+    m
+}
+
+#[gpui_kit::test]
+fn a_save_cancels_a_running_count_and_applies_once_it_ends(cx: &mut TestAppContext) {
+    let fx = fixture(BIG, "");
+    let m = slow_count_browse(cx, &fx);
+    assert!(m.update(cx, |m, cx| m.stage_cell(0, 1, "z", cx)));
+    assert!(m.update(cx, |m, cx| m.start_count(0, cx)));
+    assert!(m.update(cx, |m, cx| m.save(cx)), "the save starts");
+    // The count's open read would fail the save's COMMIT, so no apply may start beside it.
+    let mut overlapped = false;
+    wait_real(cx, "the save's prompt", |cx| {
+        m.read_with(cx, |m, _| {
+            let applying = !matches!(m.save_state(), SaveState::Idle | SaveState::Stopping);
+            overlapped |= applying && m.counting().is_some();
+            m.apply_prompt().is_some()
+        })
+    });
+    assert!(!overlapped, "the apply started while the count still ran");
+    assert!(
+        matches!(state(cx, &m), CountState::Cancelled { .. }),
+        "the save cancelled the count: {:?}",
+        state(cx, &m)
     );
 }
