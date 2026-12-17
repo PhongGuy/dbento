@@ -12,6 +12,8 @@ use gpui_kit::{
 use super::SettingsView;
 use crate::key_record::{self, Rejection, Verdict};
 use crate::keymap::{self, chip_keys};
+use crate::ui::{Notice, NoticeKind};
+use crate::user_keymap::{self, KeymapEdit};
 use crate::{theme, ui};
 
 /// Where a recorded key goes in the command's key list.
@@ -23,7 +25,7 @@ pub enum RecordSlot {
     Add,
 }
 
-/// One row's recording in progress; dropping it drops its interceptor.
+/// One row's recording in progress; dropping it drops its interceptor and blur listener.
 pub struct Recording {
     id: &'static str,
     slot: RecordSlot,
@@ -32,6 +34,7 @@ pub struct Recording {
     held: Modifiers,
     rejected: Option<Rejection>,
     _intercept: Subscription,
+    _blur: Subscription,
 }
 
 impl Recording {
@@ -86,6 +89,12 @@ impl SettingsView {
         self.recording.as_ref()
     }
 
+    /// The command whose row shows "Saved": the last successful recorder write, until another
+    /// recording starts.
+    pub fn saved(&self) -> Option<&'static str> {
+        self.saved
+    }
+
     /// Ends any recording, then records for `id`. Does nothing without a keymap path, for an id
     /// not in `keymap::commands`, or for a context-split id the file does not override.
     pub fn start_recording(
@@ -96,6 +105,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         self.cancel_recording(cx);
+        self.saved = None;
         let known = keymap::commands(cx).iter().any(|(c, _, _)| *c == id);
         let split_unowned =
             key_record::context_split(id) && keymap::overrides(cx).get(id).is_none();
@@ -119,6 +129,9 @@ impl SettingsView {
             let stroke = event.keystroke.clone();
             view.update(cx, |v, cx| v.take_stroke(stroke, window, cx));
         });
+        let blur = cx.on_blur(&self.recorder_focus, window, |this, _, cx| {
+            this.cancel_recording(cx);
+        });
         self.recording = Some(Recording {
             id,
             slot,
@@ -127,6 +140,7 @@ impl SettingsView {
             held: Modifiers::default(),
             rejected: None,
             _intercept: intercept,
+            _blur: blur,
         });
         // The recorder must be in the next frame before it takes focus, so notify first.
         cx.notify();
@@ -148,18 +162,63 @@ impl SettingsView {
         };
         match key_record::verdict(&stroke) {
             Verdict::Ignore => return,
-            Verdict::Cancel => self.end_to_search(window, cx),
+            Verdict::Cancel => {
+                self.end_to_search(window, cx);
+            }
             Verdict::Save if rec.captured.is_none() => return,
-            Verdict::Save => self.end_to_search(window, cx),
+            Verdict::Save => self.save(window, cx),
             Verdict::Reject(why) => rec.rejected = Some(why),
             Verdict::Take => rec.take(stroke),
         }
         cx.notify();
     }
 
-    fn end_to_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.recording = None;
+    // Writes the capture into the command's effective keys, then rebinds at once so the new
+    // key works on the next stroke. A refused write is toasted and the file is left as it was.
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rec) = self.end_to_search(window, cx) else {
+            return;
+        };
+        let (Some(captured), Some(path)) = (rec.captured, keymap::keymap_path(cx)) else {
+            return;
+        };
+        let mut keys: Vec<String> = keymap::commands(cx)
+            .into_iter()
+            .find(|(c, _, _)| *c == rec.id)
+            .map(|(_, _, keys)| keys.iter().map(ToString::to_string).collect())
+            .unwrap_or_default();
+        match rec.slot {
+            RecordSlot::Replace(k) if k < keys.len() => keys[k] = captured,
+            RecordSlot::Replace(_) | RecordSlot::Add => keys.push(captured),
+        }
+        let mut seen = std::collections::HashSet::new();
+        keys.retain(|k| seen.insert(k.clone()));
+        let edit = KeymapEdit::Set {
+            id: rec.id.to_owned(),
+            keys,
+        };
+        match user_keymap::edit_file(&path, &edit) {
+            Ok(()) => {
+                self.saved = Some(rec.id);
+                keymap::reload(cx);
+            }
+            Err(err) => ui::notice(
+                window,
+                cx,
+                Notice {
+                    text: err.to_string(),
+                    kind: NoticeKind::Warning,
+                },
+            ),
+        }
+    }
+
+    // Ends the recording before the search field takes focus, so the blur listener finds
+    // nothing left to cancel.
+    fn end_to_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Recording> {
+        let rec = self.recording.take();
         self.focus_search(window, cx);
+        rec
     }
 
     // A command row's keys: its chips, or the recorder while this row records.

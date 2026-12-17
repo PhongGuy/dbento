@@ -171,6 +171,7 @@ pub struct SettingsView {
     nav_focus: FocusHandle,
     recording: Option<Recording>,
     recorder_focus: FocusHandle,
+    saved: Option<&'static str>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -240,6 +241,7 @@ impl SettingsView {
             nav_focus: cx.focus_handle().tab_stop(true),
             recording: None,
             recorder_focus: cx.focus_handle(),
+            saved: None,
             _subscriptions: subscriptions,
         }
     }
@@ -261,6 +263,7 @@ impl SettingsView {
 
     /// Shows `page`; an open family list closes with the page it was on.
     pub fn set_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
+        self.cancel_recording(cx);
         if self.page != page {
             self.page = page;
             self.picker = None;
@@ -294,6 +297,7 @@ impl SettingsView {
 
     // An open family list stays only while its row is still on screen.
     fn query_changed(&mut self, cx: &mut Context<Self>) {
+        self.cancel_recording(cx);
         if let Some(t) = self.picker {
             let shown = match self.results(&keymap::commands(cx), cx) {
                 None => self.page == SettingsPage::Fonts,
@@ -1244,7 +1248,10 @@ impl Render for SettingsView {
                     .h(px(32.))
                     .primary()
                     .label("Close")
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsViewEvent::Close))),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.cancel_recording(cx);
+                        cx.emit(SettingsViewEvent::Close);
+                    })),
             );
         v_flex()
             .id("settings-dialog")

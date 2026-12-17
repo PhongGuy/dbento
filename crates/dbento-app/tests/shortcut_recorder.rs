@@ -1,14 +1,18 @@
 //! The shortcut recorder: capture through the keystroke interceptor, Escape and Enter,
 //! chords, rejections, and writing keymap.json.
+use crate::support::label_of;
 use crate::support::{self, Opened, click_id, opened, present};
 use dbento_app::key_record::Rejection;
+use dbento_app::keymap;
 use dbento_app::keymap::CloseTab;
 use dbento_app::settings_dialog::{RecordSlot, SettingsView};
+use dbento_app::settings_index::SettingsPage;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AppContext as _, Capslock, Entity, Modifiers, ModifiersChangedEvent, PlatformInput,
     TestAppContext,
 };
+use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -194,5 +198,107 @@ fn a_stroke_in_another_window_cancels_the_recording(cx: &mut TestAppContext) {
         .unwrap();
     cx.run_until_parked();
     assert_eq!(recording_id(cx, &r), None);
+    assert!(file(&r).is_none());
+}
+
+fn search(cx: &mut TestAppContext, r: &R, text: &str) {
+    let view = r.view.clone();
+    cx.update_window(r.o.win, |_, w, cx| {
+        view.update(cx, |v, cx| v.set_query(text, w, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+fn json_of(r: &R) -> Value {
+    serde_json::from_str(&file(r).expect("keymap.json was written")).unwrap()
+}
+
+#[gpui_kit::test]
+fn enter_writes_the_entry_and_the_new_key_works(cx: &mut TestAppContext) {
+    let r = rec(cx);
+    let before = tabs(cx, &r);
+    start(cx, &r, "tabs.new", RecordSlot::Add);
+    press(cx, &r.o, "f9");
+    press(cx, &r.o, "enter");
+    assert_eq!(json_of(&r), json!({"tabs.new": ["secondary-t", "f9"]}));
+    assert_eq!(recording_id(cx, &r), None);
+    assert_eq!(r.view.read_with(cx, |v, _| v.saved()), Some("tabs.new"));
+    let keys = cx
+        .update(|cx| keymap::commands(cx))
+        .into_iter()
+        .find(|(id, _, _)| *id == "tabs.new")
+        .unwrap()
+        .2;
+    assert!(keys.iter().any(|k| k == "f9"), "{keys:?}");
+    click_id(cx, r.o.win, "settings-close");
+    press(cx, &r.o, "f9");
+    assert_eq!(tabs(cx, &r), before + 1, "F9 now opens a tab");
+}
+
+#[gpui_kit::test]
+fn a_replaced_chip_takes_the_new_key_in_its_place(cx: &mut TestAppContext) {
+    let r = rec(cx);
+    start(cx, &r, "tabs.close", RecordSlot::Replace(0));
+    press(cx, &r.o, "ctrl-alt-w");
+    press(cx, &r.o, "enter");
+    assert_eq!(json_of(&r), json!({"tabs.close": ["secondary-alt-w"]}));
+}
+
+#[gpui_kit::test]
+fn a_save_keeps_hand_edits_made_since_the_last_reload(cx: &mut TestAppContext) {
+    let r = rec(cx);
+    std::fs::write(path(&r), r#"{"nope.z": ["f1"]}"#).unwrap();
+    start(cx, &r, "tabs.new", RecordSlot::Add);
+    press(cx, &r.o, "f9");
+    press(cx, &r.o, "enter");
+    assert_eq!(
+        json_of(&r),
+        json!({"nope.z": ["f1"], "tabs.new": ["secondary-t", "f9"]})
+    );
+}
+
+#[gpui_kit::test]
+fn a_broken_file_is_refused_with_a_toast_and_kept(cx: &mut TestAppContext) {
+    let r = rec(cx);
+    // Written after startup, which would have moved a broken file aside.
+    std::fs::write(path(&r), "{nope").unwrap();
+    start(cx, &r, "tabs.new", RecordSlot::Add);
+    press(cx, &r.o, "f9");
+    press(cx, &r.o, "enter");
+    assert_eq!(std::fs::read(path(&r)).unwrap(), b"{nope");
+    assert_eq!(recording_id(cx, &r), None);
+    assert_eq!(r.view.read_with(cx, |v, _| v.saved()), None);
+    let says = label_of(cx, r.o.win, "notice").expect("a warning toast");
+    assert!(
+        says.contains("keymap.json") && !says.contains("nope"),
+        "{says}"
+    );
+}
+
+#[gpui_kit::test]
+fn a_page_or_query_change_cancels_the_recording(cx: &mut TestAppContext) {
+    let r = rec(cx);
+    start(cx, &r, "tabs.new", RecordSlot::Add);
+    search(cx, &r, "tabs");
+    assert_eq!(recording_id(cx, &r), None);
+    search(cx, &r, "");
+    start(cx, &r, "tabs.new", RecordSlot::Add);
+    let view = r.view.clone();
+    cx.update(|cx| view.update(cx, |v, cx| v.set_page(SettingsPage::Updates, cx)));
+    assert_eq!(recording_id(cx, &r), None);
+}
+
+#[gpui_kit::test]
+fn closing_mid_recording_leaves_the_settings_key_working(cx: &mut TestAppContext) {
+    let r = rec(cx);
+    start(cx, &r, "tabs.new", RecordSlot::Add);
+    click_id(cx, r.o.win, "settings-close");
+    assert!(!present(cx, r.o.win, "settings-dialog"));
+    assert_eq!(recording_id(cx, &r), None, "Close cancelled the recording");
+    press(cx, &r.o, "ctrl-,");
+    assert!(
+        present(cx, r.o.win, "settings-dialog"),
+        "Ctrl+, opens Settings again"
+    );
     assert!(file(&r).is_none());
 }

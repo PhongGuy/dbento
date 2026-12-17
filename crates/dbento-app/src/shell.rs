@@ -6290,8 +6290,12 @@ impl Shell {
                 let (width, body_h, top) = settings_geometry(content_size(window));
                 confirm::frame(dialog, width, None, cx)
                     .margin_top(top)
-                    .on_close(move |_, _, cx| {
-                        let _ = shell.update(cx, |s, _| s.settings_view = None);
+                    .on_close({
+                        let view = view.clone();
+                        move |_, _, cx| {
+                            view.update(cx, |v, cx| v.cancel_recording(cx));
+                            let _ = shell.update(cx, |s, _| s.settings_view = None);
+                        }
                     })
                     .content({
                         let view = view.clone();
