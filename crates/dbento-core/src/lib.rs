@@ -147,6 +147,7 @@ pub use introspect::{
 };
 
 mod classify;
+mod parse_stack;
 pub use classify::leading_keyword;
 mod write_check;
 pub use write_check::{WriteQuestion, write_question};

@@ -1,4 +1,4 @@
-//! `dbento self-update`: checks the signed release feed and, when this copy is a standalone
+//! `dbento update`: checks the signed release feed and, when this copy is a standalone
 //! download, replaces it in place. Every other install is pointed at the download page.
 
 use std::path::PathBuf;
@@ -12,9 +12,9 @@ use crate::Exit;
 use crate::confirm::confirm;
 use crate::interrupt::Interrupt;
 
-/// The `self-update` arguments.
+/// The `update` arguments.
 #[derive(clap::Args)]
-pub(crate) struct SelfUpdateArgs {
+pub(crate) struct UpdateArgs {
     /// Only report whether a newer release exists; exit 2 when one does.
     #[arg(long)]
     check: bool,
@@ -25,7 +25,7 @@ pub(crate) struct SelfUpdateArgs {
 
 /// Checks for a newer release and installs it when this copy owns its install. Every failure
 /// is reported here and maps to [`Exit::Failed`]; "available" under `--check` is [`Exit::Refused`].
-pub(crate) async fn run(args: &SelfUpdateArgs) -> Exit {
+pub(crate) async fn run(args: &UpdateArgs) -> Exit {
     let current = env!("CARGO_PKG_VERSION");
     println!("dbento {current}");
     let checked = match update::build_config(Product::Cli) {

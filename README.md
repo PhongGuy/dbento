@@ -129,7 +129,7 @@ This hides a column's values in place, and nothing else. It does not cover:
 - Shortcuts can be rebound in a `keymap.json`, which Settings (Ctrl+,) opens and reloads.
 - `dbento import datagrip`, `dbento import dbeaver` and `dbento import beekeeper` bring over connections and saved queries from DataGrip, DBeaver and Beekeeper Studio. SSH tunnels and their jump hosts come across too. Passwords and SSH secrets saved in DBeaver or Beekeeper Studio go to the keychain (`--no-secrets` skips them); DataGrip's are not imported, so store them with `dbento secret set`, and a DataGrip tunnel's SSH password with `dbento secret set <name> --ssh-password`. The report lists every secret still to set.
 - The app checks for a new release at most once a day, and Settings has a switch to turn that off and a Check now button (also Ctrl+K U, or "Check for updates" in the palette). A banner offers the release or lets you skip it, and its What's new button shows the notes of every release newer than yours; the download is verified against a signed manifest and installed when you quit. This works for the AppImage, the macOS `.app` and the Windows installer. The `.deb` and anything else under `/usr`, builds from source, and a copy running from the mounted disk image are left to you.
-- `dbento self-update` checks for a newer release and replaces a standalone `dbento` download in place; `--yes` skips the question, and `--check` only reports (it exits 2 when a release is available). The CLI that ships with the app updates with the app.
+- `dbento update` checks for a newer release and replaces a standalone `dbento` download in place; `--yes` skips the question, and `--check` only reports (it exits 2 when a release is available). The CLI that ships with the app updates with the app.
 - Try it from a checkout without a database server: `make demo` (see [Try the demo](#try-the-demo)).
 
 ## How it works
@@ -397,6 +397,20 @@ dbento query app-dev "select * from orders where customer_id = :id" --param id=4
 Values are sent to the database as bound parameters, never spliced into the SQL, and nothing is ever bound NULL unless you ask with `--param-null`. NAME is the placeholder as written (`:id`, `$1`), a bare name for a `:name`, or a bare number for a numbered placeholder (`$1`, `?` or `?1`). `$1` and `?1` mean parameter 1 in every statement of the run. A missing, unknown or repeated value, or numbering with a gap, is refused before anything connects (exit 3). Values show up in `ps` and in your shell history, so do not pass secrets this way. Inside `ARRAY[...]`, a `:name` is found only right after the `[` or a `,`: write `ARRAY[:a]`, not `ARRAY[lower(:a)]`. Two more forms are not placeholders and are left to the database as written, where they fail as a syntax error: on Postgres, a `:name` glued to the word or number before it, such as `THEN:a` (write `THEN :a`), which also means no prompt for any other placeholder in that statement; on SQLite, a quoted name such as `:"x"` (write `:x`).
 
 In the app, Run on a Postgres or SQLite statement with placeholders first asks you for a value for each one, with a NULL checkbox beside it. Dbento remembers the values per saved file (or per unsaved tab) until you quit, so the next run fills them in; they are never written to disk or to the query history. One exception on both the CLI and the app: a database error message can repeat a value you typed, for example one that is not a valid number, and the app keeps that message in the query history like any other error.
+
+### Shell completions
+
+`dbento completions <shell>` prints a completion script for bash, zsh, fish, PowerShell or Elvish, covering every subcommand and flag. Save it where your shell looks:
+
+```sh
+dbento completions bash > ~/.local/share/bash-completion/completions/dbento
+dbento completions zsh > ~/.zfunc/_dbento   # with ~/.zfunc on your fpath
+dbento completions fish > ~/.config/fish/completions/dbento.fish
+dbento completions elvish >> ~/.config/elvish/rc.elv
+dbento completions powershell >> $PROFILE
+```
+
+Run it again after an update, since the script lists the commands of the version that wrote it.
 
 ### The desktop app
 
