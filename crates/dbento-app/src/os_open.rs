@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gpui_kit::{AnyWindowHandle, App, Entity, Global, WeakEntity};
 
-use crate::launch::Target;
+use crate::launch::{self, Target};
 use crate::shell::Shell;
 
 /// The absolute local path a `file://` URL names (host empty or `localhost`, percent-decoded
@@ -87,10 +87,18 @@ impl OpenQueue {
     }
 }
 
-/// What the window opens on at start: a queued file wins over the command line and the last
-/// workspace.
+/// What the window opens on at start: a queued path wins over the command line and the last
+/// workspace, a folder as a workspace and a file as a file. One the command line would refuse
+/// is logged and skipped.
 pub fn launch_target(cli: Option<Target>, queued: Option<PathBuf>) -> Option<Target> {
-    queued.map(Target::File).or(cli)
+    queued.and_then(classify).or(cli)
+}
+
+// The command line's own classification, so both routes agree on what a path opens as.
+fn classify(path: PathBuf) -> Option<Target> {
+    launch::target(path)
+        .inspect_err(|e| eprintln!("dbento: ignored open request: {e}"))
+        .ok()
 }
 
 /// The app's queue and, once start-up built them, the window and shell it feeds.
@@ -118,8 +126,9 @@ pub fn attach(window: AnyWindowHandle, shell: &Entity<Shell>, cx: &mut App) {
     }
 }
 
-/// Hands the newest queued path to the attached shell's `open_requested` and activates its
-/// window; before `attach` the queue is left for start-up.
+/// Hands the newest queued path to the attached shell and activates its window: a folder
+/// switches the workspace, a file goes to `open_requested`, and a refused path is dropped.
+/// Before `attach` the queue is left for start-up.
 pub fn drain(cx: &mut App) {
     let Some(opens) = cx.try_global::<OsOpens>() else {
         return;
@@ -131,11 +140,14 @@ pub fn drain(cx: &mut App) {
     let Some(shell) = shell.upgrade() else {
         return;
     };
-    let Some(path) = opens.queue.take_latest() else {
+    let Some(target) = opens.queue.take_latest().and_then(classify) else {
         return;
     };
     let _ = window.update(cx, |_, window, cx| {
-        shell.update(cx, |s, cx| s.open_requested(path, window, cx));
+        shell.update(cx, |s, cx| match target {
+            Target::Workspace(dir) => s.switch_workspace(dir, window, cx),
+            Target::File(path) => s.open_requested(path, window, cx),
+        });
         window.activate_window();
     });
 }
