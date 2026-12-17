@@ -481,15 +481,15 @@ pub struct SegmentColors {
     pub text: Hsla,
 }
 
-/// The selected option sits on the selected-row fill, its edge the same colour so only the
-/// fill marks it; the rest are bare muted labels.
+/// The selected option is a `primary` fill under `primary_foreground` text, its edge the
+/// same colour so only the fill marks it; the rest are bare muted labels.
 pub fn segment_colors(selected: bool, cx: &App) -> SegmentColors {
     let theme = cx.theme();
     if selected {
         SegmentColors {
-            fill: theme.list_active,
-            border: theme.list_active,
-            text: theme.foreground,
+            fill: theme.primary,
+            border: theme.primary,
+            text: theme.primary_foreground,
         }
     } else {
         let clear = gpui_kit::transparent_black();
@@ -634,7 +634,14 @@ pub fn card_grid(
         let colors = segment_colors(on, cx);
         let on_select = Rc::clone(&on_select);
         let (border, icon_color) = if on {
-            (if ring { theme.ring } else { colors.border }, theme.primary)
+            (
+                if ring {
+                    theme.foreground
+                } else {
+                    colors.border
+                },
+                colors.text,
+            )
         } else {
             (theme.border, theme.muted_foreground)
         };
@@ -668,7 +675,7 @@ pub fn card_grid(
                     .flex_none()
                     .text_xs()
                     .font_family(mono.clone())
-                    .text_color(dim)
+                    .text_color(if on { colors.text } else { dim })
                     .child(card.hint),
             )
             .role(Role::Tab)
@@ -727,7 +734,7 @@ fn segmented_row(
     let options = labels.into_iter().enumerate().map(|(ix, (option, label))| {
         let colors = segment_colors(ix == selected, cx);
         let border = if ring && ix == selected {
-            theme.ring
+            theme.foreground
         } else {
             colors.border
         };

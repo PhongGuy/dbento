@@ -40,10 +40,11 @@ fn the_selected_segment_reads_on_its_fill_and_stands_out_from_the_dialog(cx: &mu
             let (on, off) = (segment_colors(true, cx), segment_colors(false, cx));
             assert_eq!(
                 (on.text, on.fill),
-                (t.foreground, t.list_active),
+                (t.primary_foreground, t.primary),
                 "{mode:?}"
             );
             assert!(contrast(on.text, on.fill) >= 4.5, "{mode:?} text");
+            assert!(contrast(on.fill, t.popover) >= 3.0, "{mode:?} fill");
             assert_eq!(on.border, on.fill, "{mode:?} the fill alone marks it");
             assert_eq!(off.text, t.muted_foreground, "{mode:?}");
             assert_ne!(on.fill, off.fill, "{mode:?}");
