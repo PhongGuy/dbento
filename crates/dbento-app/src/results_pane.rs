@@ -554,6 +554,7 @@ impl ResultsPane {
             menu_target: Rc::clone(&menu_target),
             menu_cell: None,
             divider_hover: Default::default(),
+            scroll: ScrollHandle::new(),
         };
         let table = cx.new(|cx| {
             TableState::new(delegate, window, cx)
@@ -635,6 +636,7 @@ impl ResultsPane {
             .borrow()
             .base_handle
             .clone();
+        table.update(cx, |t, _| t.delegate_mut().scroll = scroll_handle.clone());
         let record = cx.new(|cx| RecordForm::new(model.clone(), window, cx));
         let mut pane = ResultsPane {
             model,
