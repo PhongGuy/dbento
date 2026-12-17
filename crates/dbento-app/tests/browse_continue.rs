@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use crate::support::{MANY, browsing, exec, fixture, init_tokio, spec, wait_real};
 use dbento_app::browse::BrowseEvent;
 use dbento_app::history::HistoryLog;
-use dbento_app::results_pane::skip_notice;
-use dbento_app::runner::{Event, RunnerSpec, RunnerTuning, StatementEnd};
+use dbento_app::results_pane::{skip_notice, summary};
+use dbento_app::runner::{Event, RunnerSpec, RunnerTuning, StatementEnd, StopReason};
 use dbento_app::staged::{GridRow, edit_value};
 use dbento_app::tab_model::{CapView, Continuation, Expiry, TabModel};
 use dbento_core::{CellRef, Change, EditValue, History, HistoryEntry, HistoryFilter, RelationRef};
@@ -484,4 +484,29 @@ fn a_keyset_browse_with_no_budget_left_offers_no_continuation(cx: &mut TestAppCo
     assert_eq!(m.read_with(cx, |m, _| m.continuation()), None);
     assert!(!m.update(cx, |m, cx| m.continue_browse(cx)));
     assert_eq!(m.read_with(cx, |m, _| m.run_id()), before);
+}
+
+#[gpui_kit::test]
+fn a_continuation_stopped_by_the_memory_budget_ends_the_browse(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    let h = first_page_heap(cx, &fx);
+    let m = budgeted(cx, &fx, h + h / 2);
+    assert!(m.update(cx, |m, cx| m.continue_browse(cx)));
+    ended(cx, &m);
+    m.read_with(cx, |m, _| {
+        let r = &m.results()[0];
+        assert!(
+            matches!(
+                r.store.end(),
+                Some(StatementEnd::Stopped {
+                    rows: 1000,
+                    reason: StopReason::MemoryBudget
+                })
+            ),
+            "{:?}",
+            r.store.end()
+        );
+        assert_eq!(summary(r), "1,000 rows (memory budget)");
+        assert_eq!(m.continuation(), None, "continuing is over");
+    });
 }

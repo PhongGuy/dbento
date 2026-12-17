@@ -4136,7 +4136,8 @@ impl TabModel {
     }
 
     // A continuation's end counts result 0's rows. One that fails or is stopped ends Truncated
-    // as before, with the earlier expiry, so it can be tried again; a failure says why.
+    // as before, with the earlier expiry, so it can be tried again; a failure says why. A
+    // memory-budget stop is final.
     fn appended_end(&mut self, stmt: usize, end: StatementEnd) -> StatementEnd {
         let rows = self.entry(stmt).store.rows();
         // A drifted continuation landed nothing however it ended; result 0 stands as before it.
@@ -4156,6 +4157,14 @@ impl TabModel {
                 o.rows = rows;
                 StatementEnd::Truncated(o)
             }
+            // Result 0 is full: another try would hit the same budget, so the browse ends here.
+            StatementEnd::Stopped {
+                reason: StopReason::MemoryBudget,
+                ..
+            } => StatementEnd::Stopped {
+                rows,
+                reason: StopReason::MemoryBudget,
+            },
             other @ (StatementEnd::Skipped
             | StatementEnd::Failed(_)
             | StatementEnd::Stopped { .. }
