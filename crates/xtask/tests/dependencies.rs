@@ -3,20 +3,38 @@
 use std::collections::BTreeSet;
 use std::process::Command;
 
+/// The triples releases ship for, as about.toml lists them.
+const RELEASE_TARGETS: [&str; 5] = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+];
+
 /// Every `name vX.Y.Z [(path)]` line `cargo tree` resolves for the workspace, on every target,
 /// over normal, build and dev edges. Not `--offline`: a cold CI cache lacks the
 /// platform-only crates `--target all` resolves, so cargo may fetch them here.
 fn packages() -> BTreeSet<String> {
+    packages_on(&["all"])
+}
+
+/// As `packages`, on the given target triples only.
+fn packages_on(targets: &[&str]) -> BTreeSet<String> {
+    let mut args = vec![
+        "tree",
+        // Plain text whatever CARGO_TERM_COLOR says, so the duplicate marker parses.
+        "--color",
+        "never",
+        "--workspace",
+        "--locked",
+    ];
+    for target in targets {
+        args.extend(["--target", target]);
+    }
     let out = Command::new(env!("CARGO"))
+        .args(args)
         .args([
-            "tree",
-            // Plain text whatever CARGO_TERM_COLOR says, so the duplicate marker parses.
-            "--color",
-            "never",
-            "--workspace",
-            "--locked",
-            "--target",
-            "all",
             "-e",
             "normal,build,dev",
             "--prefix",
@@ -217,8 +235,14 @@ fn the_libsql_client_crates_resolve_once_at_their_pins_and_no_libsql_crate_does(
             || name == "turso"
             || name.starts_with("turso-")
             || name.starts_with("turso_")
-            || name == "reqwest"
     };
+    // The kit's assets fetch through reqwest on wasm alone, so the ban covers what ships.
+    let shipped = packages_on(&RELEASE_TARGETS);
+    assert!(
+        named(&shipped, "reqwest").is_empty(),
+        "{:?}",
+        named(&shipped, "reqwest")
+    );
     let banned: Vec<&String> = packages
         .iter()
         .filter(|p| banned_name(p.split(' ').next().unwrap_or_default()))
