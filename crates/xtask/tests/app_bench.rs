@@ -1,5 +1,7 @@
 use std::path::Path;
-use xtask::app_bench::{AppReport, CASES, Verdict, evaluate, kwin_args, parse_core_median};
+use xtask::app_bench::{
+    AppReport, CASES, Verdict, ceiling_line, evaluate, kwin_args, parse_core_median,
+};
 
 fn report(case: &str) -> AppReport {
     serde_json::from_str(&format!(r#"{{"case":"{case}","rows":1000000,"heap_bytes":0,"hwm_before_kib":0,"hwm_loaded_kib":0,"hwm_end_kib":0,"first_paint_ms":null,"cancel_ms":null,"end":"Complete"}}"#)).unwrap()
@@ -143,6 +145,47 @@ fn every_case_is_listed_once_with_its_mode_and_connection() {
             ("load_wide_pg", "load", "pg"),
             ("load_wide_sqlite", "load", "lite"),
             ("cancel_pg", "cancel", "pg"),
+            ("ceiling_wide_50k", "load", "pg"),
+            ("ceiling_wide_100k", "load", "pg"),
+            ("ceiling_wide_250k", "load", "pg"),
+            ("ceiling_wide_500k", "load", "pg"),
         ]
+    );
+}
+#[test]
+fn the_ceiling_cases_load_n_wide_rows() {
+    for (name, n) in [
+        ("ceiling_wide_50k", 50_000),
+        ("ceiling_wide_100k", 100_000),
+        ("ceiling_wide_250k", 250_000),
+        ("ceiling_wide_500k", 500_000),
+    ] {
+        let c = CASES
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(c.sql, format!("SELECT * FROM wide LIMIT {n}"));
+    }
+}
+#[test]
+fn a_ceiling_case_is_judged_only_on_completion() {
+    let mut r = report("ceiling_wide_50k");
+    r.rows = 50_000;
+    let v = evaluate(&[r.clone()], &CORE).unwrap();
+    assert_eq!(measures(&v), [("ceiling_wide_50k", "complete")]);
+    assert!(v[0].ok, "{v:?}");
+    r.end = "Stopped".into();
+    assert!(!evaluate(&[r], &CORE).unwrap()[0].ok);
+}
+#[test]
+fn a_ceiling_line_reports_heap_and_peak_growth() {
+    let mut r = report("ceiling_wide_100k");
+    r.rows = 100_000;
+    r.heap_bytes = 56 << 20;
+    r.hwm_before_kib = 200 * 1024;
+    r.hwm_end_kib = 330 * 1024;
+    assert_eq!(
+        ceiling_line(&r),
+        "ceiling_wide_100k    rows 100000 heap 56.0 MiB hwm_growth 130.0 MiB"
     );
 }

@@ -20,7 +20,7 @@ const BIG: &str = "SELECT * FROM big WHERE id <= 1000000";
 const WIDE: &str = "SELECT * FROM wide";
 
 /// Every case, in the order they run.
-pub const CASES: [Case; 5] = [
+pub const CASES: [Case; 9] = [
     Case {
         name: "load_big_pg",
         mode: "load",
@@ -51,7 +51,22 @@ pub const CASES: [Case; 5] = [
         connection: "pg",
         sql: "SELECT pg_sleep(60)",
     },
+    ceiling("ceiling_wide_50k", "SELECT * FROM wide LIMIT 50000"),
+    ceiling("ceiling_wide_100k", "SELECT * FROM wide LIMIT 100000"),
+    ceiling("ceiling_wide_250k", "SELECT * FROM wide LIMIT 250000"),
+    ceiling("ceiling_wide_500k", "SELECT * FROM wide LIMIT 500000"),
 ];
+
+// A ceiling case loads the first N rows of wide on Postgres to measure what N rows cost;
+// the LIMIT is the bench's own statement, never user SQL.
+const fn ceiling(name: &'static str, sql: &'static str) -> Case {
+    Case {
+        name,
+        mode: "load",
+        connection: "pg",
+        sql,
+    }
+}
 
 /// The app's `BenchReport` as read back; the field names are the wire contract.
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -115,8 +130,8 @@ pub fn parse_core_median(stdout: &str, case: &str) -> Option<f64> {
 }
 
 /// Judges each report: every load must complete, big loads paint first within 100 ms,
-/// wide loads grow at most 1.10 x the core median, and cancel lands within 1 s. Err when a
-/// wide case lacks its core figure.
+/// wide loads grow at most 1.10 x the core median, and cancel lands within 1 s. A ceiling
+/// case is judged on completion only. Err when a wide case lacks its core figure.
 pub fn evaluate(reports: &[AppReport], core: &[(&str, f64)]) -> Result<Vec<Verdict>> {
     let mut verdicts = Vec::new();
     for r in reports {
@@ -132,7 +147,7 @@ pub fn evaluate(reports: &[AppReport], core: &[(&str, f64)]) -> Result<Vec<Verdi
         };
         let at_most = |v: f64, l: f64| v <= l;
         let under = |v: f64, l: f64| v < l;
-        if r.case.starts_with("load_") {
+        if r.case.starts_with("load_") || r.case.starts_with("ceiling_") {
             let complete = if r.end == "Complete" { 1.0 } else { 0.0 };
             judge("complete", complete, 1.0, |v, l| v >= l);
         }
@@ -164,6 +179,16 @@ pub fn evaluate(reports: &[AppReport], core: &[(&str, f64)]) -> Result<Vec<Verdi
         }
     }
     Ok(verdicts)
+}
+
+/// One ceiling case's figures: rows loaded, the store's heap and the raw VmHWM growth in MiB.
+pub fn ceiling_line(r: &AppReport) -> String {
+    let heap_mib = r.heap_bytes as f64 / f64::from(1u32 << 20);
+    let growth_mib = r.hwm_end_kib.saturating_sub(r.hwm_before_kib) as f64 / 1024.0;
+    format!(
+        "{:<20} rows {} heap {:.1} MiB hwm_growth {:.1} MiB",
+        r.case, r.rows, heap_mib, growth_mib
+    )
 }
 
 // VmHWM growth over the run in MiB, scaled to a million rows like the core figure.
@@ -226,6 +251,9 @@ pub fn run(cases: &[String]) -> Result<i32> {
             "{:<20} {:<15} {:>10.2} limit {:>9.2} {status}",
             v.case, v.measure, v.value, v.limit
         );
+    }
+    for r in reports.iter().filter(|r| r.case.starts_with("ceiling_")) {
+        println!("{}", ceiling_line(r));
     }
     let met = verdicts.iter().filter(|v| v.ok).count();
     println!("{met} of {} targets met", verdicts.len());
