@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::actions::Confirm;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex};
@@ -301,22 +302,25 @@ impl SettingsView {
                     div()
                         .id(chip_id)
                         .role(Role::Label)
-                        .aria_label(text)
+                        .aria_label(SharedString::from(format!("{text}: {tip}")))
                         .test_support()
                         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                         .child(chip)
                         .into_any_element()
                 }
-                None => Button::new(chip_id)
-                    .ghost()
-                    .xsmall()
-                    .accessibility_label(text)
-                    .tooltip("Record a new shortcut")
-                    .child(chip)
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                None => activate(
+                    Button::new(chip_id)
+                        .ghost()
+                        .xsmall()
+                        .accessibility_label(text)
+                        .tooltip("Record a new shortcut")
+                        .child(chip),
+                    cx,
+                    move |this, window, cx| {
                         this.start_recording(id, RecordSlot::Replace(k), window, cx);
-                    }))
-                    .into_any_element(),
+                    },
+                )
+                .into_any_element(),
             });
         }
         if keys.is_empty() {
@@ -347,35 +351,30 @@ impl SettingsView {
             .child(chips);
         if locked.is_none() {
             let reset = overridden.then(|| {
-                icon_button(id, "reset", Icons::RotateCcw, "Reset to default").on_click(
-                    cx.listener(move |this, _, window, cx| {
-                        this.write_edit(KeymapEdit::Reset { id: id.to_owned() }, window, cx);
-                    }),
-                )
+                let button = icon_button(id, "reset", Icons::RotateCcw, "Reset to default");
+                activate(button, cx, move |this, window, cx| {
+                    this.write_edit(KeymapEdit::Reset { id: id.to_owned() }, window, cx);
+                })
             });
             let remove = (!keys.is_empty()).then(|| {
-                icon_button(id, "remove", Icons::X, "Remove shortcut").on_click(cx.listener(
-                    move |this, _, window, cx| {
-                        let keys = Vec::new();
-                        this.write_edit(
-                            KeymapEdit::Set {
-                                id: id.to_owned(),
-                                keys,
-                            },
-                            window,
-                            cx,
-                        );
-                    },
-                ))
-            });
-            row = row
-                .child(
-                    icon_button(id, "add", Icons::Plus, "Add shortcut").on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            this.start_recording(id, RecordSlot::Add, window, cx);
+                let button = icon_button(id, "remove", Icons::X, "Remove shortcut");
+                activate(button, cx, move |this, window, cx| {
+                    let keys = Vec::new();
+                    this.write_edit(
+                        KeymapEdit::Set {
+                            id: id.to_owned(),
+                            keys,
                         },
-                    )),
-                )
+                        window,
+                        cx,
+                    );
+                })
+            });
+            let add = icon_button(id, "add", Icons::Plus, "Add shortcut");
+            row = row
+                .child(activate(add, cx, move |this, window, cx| {
+                    this.start_recording(id, RecordSlot::Add, window, cx);
+                }))
                 .children(reset)
                 .children(remove);
         }
@@ -411,7 +410,10 @@ impl SettingsView {
         let body = match rec.captured() {
             Some(keys) => h_flex()
                 .gap_2()
-                .child(ui::key_chip(chip_keys(keys), cx))
+                .children(
+                    keys.split_whitespace()
+                        .map(|stroke| ui::key_chip(chip_keys(stroke), cx)),
+                )
                 .child(
                     div()
                         .text_xs()
@@ -557,23 +559,26 @@ fn hint_line(id: &str, text: SharedString, color: Hsla) -> impl IntoElement {
         .child(text)
 }
 
-// Chip text for the modifiers held so far; None when none is.
+// Chip text for the modifiers held so far, named as key chips name them; None when none is.
 fn held_chip(m: Modifiers) -> Option<String> {
-    let platform = if cfg!(target_os = "macos") {
-        "\u{2318}"
-    } else {
-        "Super"
-    };
-    let names: Vec<&str> = [
-        (m.control, "Ctrl"),
-        (m.alt, "Alt"),
-        (m.shift, "Shift"),
-        (m.platform, platform),
-    ]
-    .into_iter()
-    .filter_map(|(on, name)| on.then_some(name))
-    .collect();
-    (!names.is_empty()).then(|| names.join(" "))
+    let mut stroke = Keystroke::parse("a").ok()?;
+    stroke.modifiers = m;
+    let mut parts = keymap::key_hint(&stroke.unparse(keymap::HOST_OS));
+    parts.pop();
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+// `button` running `act` on a click, and on Enter while focused: the dialog binds Enter to
+// Confirm, which would otherwise win over the button's own activation and close Settings.
+fn activate(
+    button: Button,
+    cx: &mut Context<SettingsView>,
+    act: impl Fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>) + Clone + 'static,
+) -> Button {
+    let on_enter = act.clone();
+    button
+        .on_click(cx.listener(move |this, _, window, cx| act(this, window, cx)))
+        .on_action(cx.listener(move |this, _: &Confirm, window, cx| on_enter(this, window, cx)))
 }
 
 // The key list a save would write: the command's effective keys with the capture in its slot,

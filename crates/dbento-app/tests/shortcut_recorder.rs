@@ -568,3 +568,42 @@ fn moving_focus_away_cancels_the_recording(cx: &mut TestAppContext) {
     assert!(!present(cx, r.o.win, "settings-key-tabs.new-recorder"));
     assert!(file(&r).is_none(), "a blur writes nothing");
 }
+
+// Enter on a focused button of the keys area activates it rather than the dialog's Confirm.
+fn tab_to_keys_and_press_enter(cx: &mut TestAppContext, r: &R, tabs: usize) {
+    cx.update_window(r.o.win, |_, w, _| w.activate_window())
+        .unwrap();
+    search(cx, r, "tabs.new");
+    for _ in 0..tabs {
+        press(cx, &r.o, "tab");
+    }
+    press(cx, &r.o, "enter");
+}
+
+#[gpui_kit::test]
+fn enter_on_a_focused_chip_records_its_replacement(cx: &mut TestAppContext) {
+    let r = rec(cx);
+    tab_to_keys_and_press_enter(cx, &r, 1);
+    assert!(
+        present(cx, r.o.win, "settings-dialog"),
+        "Enter kept Settings open"
+    );
+    let slot = r
+        .view
+        .read_with(cx, |v, _| v.recording().map(|rec| (rec.id(), rec.slot())));
+    assert_eq!(slot, Some(("tabs.new", RecordSlot::Replace(0))));
+}
+
+#[gpui_kit::test]
+fn enter_on_the_focused_add_button_records_an_extra_key(cx: &mut TestAppContext) {
+    let r = rec(cx);
+    tab_to_keys_and_press_enter(cx, &r, 2);
+    assert!(
+        present(cx, r.o.win, "settings-dialog"),
+        "Enter kept Settings open"
+    );
+    let slot = r
+        .view
+        .read_with(cx, |v, _| v.recording().map(|rec| (rec.id(), rec.slot())));
+    assert_eq!(slot, Some(("tabs.new", RecordSlot::Add)));
+}
