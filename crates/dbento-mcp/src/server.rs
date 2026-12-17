@@ -29,7 +29,7 @@ use crate::fence::{Fenced, caught};
 use crate::query::{QueryArgs, QueryResult};
 use crate::saved::{ReadArgs, SavedList, SavedText};
 use crate::session::{Opened, effective_timeout, listed_level, until_cancelled};
-use crate::tuning::{Tuned, resolve_timeout};
+use crate::tuning::{LimitsArgs, LimitsView, Tuned, resolve_timeout};
 use crate::{McpError, McpOptions};
 
 /// What the client is told at the handshake, before it calls any tool.
@@ -629,6 +629,23 @@ impl DbentoServer {
         context: RequestContext<RoleServer>,
     ) -> Result<Fenced<QueryResult>, ToolError> {
         crate::query::run(self, args, &context).await.map(Fenced)
+    }
+
+    #[tool(
+        description = "Show the limits a `query` runs under now: `default_rows`, `max_rows`, \
+                       `byte_budget`, `cell_cut` and `timeout_ms`, each with whether it is \
+                       locked and whether a tuned value is in force, and for the first four \
+                       the default and the user's ceiling. It answers whether or not the user \
+                       enabled tuning (`enabled`). Name a `connection` for its limits and \
+                       whether it is tagged `production`; omit it for the session-wide ones.",
+        output_schema = schema_for_output::<LimitsView>(),
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn get_limits(
+        &self,
+        Parameters(args): Parameters<LimitsArgs>,
+    ) -> Result<Fenced<LimitsView>, ToolError> {
+        crate::tuning::get(self, args).await.map(Fenced)
     }
 
     #[tool(

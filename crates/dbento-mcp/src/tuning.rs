@@ -7,6 +7,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use dbento_core::ai_policy::{Limit, WorkspacePolicy};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::error::ToolError;
+use crate::server::DbentoServer;
 
 /// A tuned value and the Unix millisecond it was set at.
 #[derive(Debug, Clone, Copy)]
@@ -122,6 +127,103 @@ pub(crate) fn resolve_timeout(
 ) -> Duration {
     in_force(p, t, connection, Limit::Timeout)
         .map_or(base, |ms| Duration::from_millis(ms).min(base))
+}
+
+/// `get_limits` input: one connection, or none for the session-wide view.
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct LimitsArgs {
+    /// The connection's name, as `list_connections` gives it; omit it for the limits that
+    /// hold where no connection has its own tuned value.
+    connection: Option<String>,
+}
+
+/// `get_limits` output: the limits a `query` runs under now.
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct LimitsView {
+    /// The user let the AI tune its limits in this workspace.
+    enabled: bool,
+    /// The connection is tagged production, where tuning can only tighten; only present
+    /// when a connection was named.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    production: Option<bool>,
+    /// Rows a `query` returns when it passes no `max_rows`.
+    default_rows: LimitView,
+    /// The most rows a `query` returns, whatever it asks for.
+    max_rows: LimitView,
+    /// About how many bytes of cells a result holds before it is cut.
+    byte_budget: LimitView,
+    /// The length a single cell is cut at.
+    cell_cut: LimitView,
+    /// The statement timeout in milliseconds.
+    timeout_ms: TimeoutView,
+}
+
+/// One row, byte or cell limit.
+#[derive(Serialize, JsonSchema)]
+struct LimitView {
+    /// The value in force.
+    value: u64,
+    /// The value without tuning.
+    default: u64,
+    /// The highest value the user allows.
+    ceiling: u64,
+    /// The user fixed this limit at its default.
+    locked: bool,
+    /// A value the AI set is in force.
+    tuned: bool,
+}
+
+/// The statement timeout, which tuning can only shorten.
+#[derive(Serialize, JsonSchema)]
+struct TimeoutView {
+    /// The timeout in force, in milliseconds.
+    value: u64,
+    /// The user fixed the timeout.
+    locked: bool,
+    /// A value the AI set is in force.
+    tuned: bool,
+}
+
+/// The view for the named connection (`no_connection` when it is not exposed), else the
+/// session-wide one.
+pub(crate) async fn get(server: &DbentoServer, args: LimitsArgs) -> Result<LimitsView, ToolError> {
+    let conn = match &args.connection {
+        Some(name) => Some(server.find(name).await?.conn),
+        None => None,
+    };
+    let policy = server.policy().await;
+    let name = conn.as_ref().map(|c| c.name());
+    let production = conn.as_ref().is_some_and(|c| c.is_production());
+    let base = server.base_timeout(conn.as_ref());
+    // Everything is computed under one short lock, dropped before the view is returned.
+    let tuned = server.tuned();
+    let resolved = resolve(&policy, &tuned, name, production);
+    let timeout = resolve_timeout(&policy, &tuned, name, base);
+    let view = |limit: Limit, value: u64| {
+        let default = limit.default_value().unwrap_or(0);
+        LimitView {
+            value,
+            default,
+            ceiling: policy.ceiling(limit).unwrap_or(default),
+            locked: policy.locked(limit),
+            tuned: in_force(&policy, &tuned, name, limit).is_some(),
+        }
+    };
+    let limits = LimitsView {
+        enabled: policy.enabled(),
+        production: conn.as_ref().map(|_| production),
+        default_rows: view(Limit::DefaultRows, resolved.default_rows),
+        max_rows: view(Limit::MaxRows, resolved.max_rows),
+        byte_budget: view(Limit::ByteBudget, resolved.byte_budget),
+        cell_cut: view(Limit::CellCut, resolved.cell_cut),
+        timeout_ms: TimeoutView {
+            value: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            locked: policy.locked(Limit::Timeout),
+            tuned: in_force(&policy, &tuned, name, Limit::Timeout).is_some(),
+        },
+    };
+    drop(tuned);
+    Ok(limits)
 }
 
 #[cfg(test)]

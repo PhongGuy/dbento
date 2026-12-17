@@ -128,3 +128,69 @@ async fn the_query_docs_point_at_get_limits_instead_of_fixed_numbers() {
         }
     }
 }
+
+#[tokio::test]
+async fn get_limits_is_always_listed() {
+    let t = Tuning::start("").await;
+    let tools = t.server.tools().await;
+    assert!(
+        tools.iter().any(|tool| tool.name == "get_limits"),
+        "get_limits is listed"
+    );
+}
+
+#[tokio::test]
+async fn get_limits_answers_with_tuning_off() {
+    let t = Tuning::start("").await;
+    let v = t.server.ok("get_limits", json!({})).await;
+    assert_eq!(v["enabled"], false);
+    assert!(v.get("production").is_none(), "{v}");
+    assert_eq!(
+        v["max_rows"],
+        json!({"value": 1000, "default": 1000, "ceiling": 1000, "locked": false, "tuned": false})
+    );
+    assert_eq!(
+        (
+            v["default_rows"]["value"].clone(),
+            v["byte_budget"]["value"].clone(),
+            v["cell_cut"]["value"].clone()
+        ),
+        (json!(100), json!(65_536), json!(4096))
+    );
+    assert_eq!(
+        v["timeout_ms"],
+        json!({"value": 30_000, "locked": false, "tuned": false})
+    );
+    assert_eq!(
+        t.server
+            .ok("get_limits", json!({"connection": "lite"}))
+            .await["production"],
+        false
+    );
+    assert_eq!(
+        t.server
+            .err("get_limits", json!({"connection": "nope"}))
+            .await["code"],
+        "no_connection"
+    );
+}
+
+#[tokio::test]
+async fn get_limits_shows_the_policys_ceilings_and_locks() {
+    let t = Tuning::start("").await;
+    t.policy(json!({"enabled": true, "limits": {
+        "max_rows": {"ceiling": 2000, "locked": true}, "timeout": {"locked": true}}}));
+    let v = t
+        .server
+        .ok("get_limits", json!({"connection": "lite"}))
+        .await;
+    assert_eq!(v["enabled"], true);
+    assert_eq!(
+        v["max_rows"],
+        json!({"value": 1000, "default": 1000, "ceiling": 2000, "locked": true, "tuned": false})
+    );
+    assert_eq!(
+        v["timeout_ms"],
+        json!({"value": 30_000, "locked": true, "tuned": false})
+    );
+}
