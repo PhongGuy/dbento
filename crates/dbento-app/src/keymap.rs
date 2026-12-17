@@ -436,7 +436,7 @@ pub fn bindings() -> Vec<Binding> {
             SAVE_QUERY_KEYS,
             || Box::new(SaveQuery),
             None,
-            None,
+            Some("Save query"),
         ),
         row(
             "query.save",

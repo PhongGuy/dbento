@@ -79,7 +79,7 @@ use crate::keymap::{
     GoToTab5, GoToTab6, GoToTab7, GoToTab8, MoveTabLeft, MoveTabRight, NavBack, NavForward,
     NewConnection, NewTab, OpenCommands, OpenPalette, OpenQuery, OpenSettings, OpenWorkspace,
     RecentTabBack, RecentTabForward, ReloadWorkspace, SaveQuery, ToggleHistory, ToggleRowInspector,
-    ToggleValuePanel, chip_keys, keys_for,
+    ToggleValuePanel, all_keys_for, chip_keys, keys_for,
 };
 use crate::launch::Target;
 use crate::link::{ConnectFailure, LinkState, pin_retarget, secret_failure};
@@ -9132,7 +9132,7 @@ fn tab_menu(menu: PopupMenu, weak: &WeakEntity<Shell>, cx: &mut App) -> PopupMen
                 "tab-menu-save",
                 Some(Icons::Save),
                 "Save as query",
-                keys_for(&SaveQuery, cx),
+                all_keys_for(&SaveQuery, cx).into_iter().next(),
             )
             .on_click(act(Shell::save_tab)),
         )
