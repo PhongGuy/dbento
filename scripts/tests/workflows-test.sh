@@ -162,8 +162,8 @@ test_ci_windows_runs_on_every_push_and_pr() {
     grep -qE "^        run: cargo test --locked -p dbento-core --no-default-features --features keychain,update --lib --test integration -- (.* )?$m( |$)" <<<"$job" \
       || fail "the windows job does not run the core $m tests"
   done
-  grep -qxF "        run: cargo test --locked -p dbento-cli $features --test integration -- cli_self_update::" <<<"$job" \
-    || fail "the windows job does not run the CLI self-update tests"
+  grep -qxF "        run: cargo test --locked -p dbento-cli $features --test integration -- cli_update::" <<<"$job" \
+    || fail "the windows job does not run the CLI update tests"
   for m in update_arm:: update_banner:: update_quit:: updates:: add_to_workspace:: script_save::; do
     grep -qE "^        run: cargo test --locked -p dbento-app $features --test integration -- (.* )?$m( |$)" <<<"$job" \
       || fail "the windows job does not run the app $m tests"
