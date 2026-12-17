@@ -160,12 +160,12 @@ jobs:
         run: |
           ls /usr/share/vulkan/icd.d/
           test -n "$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -n 1)"
-      # gpui-pilot v0.15.13 (gpui-kit 0.13.0), pinned to the tag's commit; rust-cache keeps ~/.cargo/bin.
+      # gpui-pilot on gpui-kit 1.0.0, pinned to the commit tools/dbento-pilot uses; rust-cache keeps ~/.cargo/bin.
       - name: Install gpui-pilot
         run: >-
           cargo install --locked gpui-pilot
           --git https://github.com/PhongGuy/gpui-pilot
-          --rev 72d3addadfea962d46fe1d25303546f7183eacc2
+          --rev 3fdc4bda92288a69145863220f2a2bf6464f7905
       # Docker Hub rate-limits anonymous pulls from shared runners; pull the test images up front.
       - name: Pull test images
         run: scripts/pull-test-images.sh
