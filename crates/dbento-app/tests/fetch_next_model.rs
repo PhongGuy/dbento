@@ -3,7 +3,7 @@ use crate::support;
 use crate::support::{MANY, fixture, init_tokio, spec, wait_real};
 use dbento_app::history::HistoryLog;
 use dbento_app::runner::{Event, RunnerTuning, StatementEnd, StopReason};
-use dbento_app::tab_model::{CapView, Expiry, TabModel};
+use dbento_app::tab_model::{CapView, Expiry, ScrollLoad, TabModel};
 use dbento_core::{History, HistoryEntry, HistoryFilter, HistoryOutcome};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use std::path::{Path, PathBuf};
@@ -273,4 +273,62 @@ fn a_fetch_in_flight_keeps_its_time_ticking(cx: &mut TestAppContext) {
         let ticking = m.elapsed_at(0, later).unwrap();
         assert!(ticking > at_park + Duration::from_secs(4), "{ticking:?}");
     });
+}
+
+#[gpui_kit::test]
+fn a_parked_result_fetches_on_scroll_one_load_at_a_time(cx: &mut TestAppContext) {
+    let (fx, dir) = (fixture("", ""), tempfile::tempdir().unwrap());
+    let (m, _) = capped(cx, &fx, dir.path(), LONG_PARK);
+    park(cx, &m);
+    m.update(cx, |m, cx| {
+        assert_eq!(m.scroll_load(0), Some(ScrollLoad::Fetch));
+        assert!(m.load_on_scroll(0, cx));
+        assert_eq!(m.cap_view(0), Some(CapView::Fetching));
+        assert_eq!(m.scroll_load(0), None, "one load at a time");
+        assert!(!m.load_on_scroll(0, cx));
+    });
+    wait_real(cx, "the second park", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    m.read_with(cx, |m, _| assert_eq!(m.results()[0].store.rows(), 2000));
+}
+
+#[gpui_kit::test]
+fn a_first_rows_pause_pulls_on_scroll(cx: &mut TestAppContext) {
+    init_tokio(cx);
+    let fx = fixture("", "");
+    let m = cx.new(|_| TabModel::with_tuning(spec(&fx, "lite"), RunnerTuning::default()));
+    m.update(cx, |m, cx| {
+        m.set_max_rows(Some(10_000));
+        m.run(MANY.into(), cx)
+    });
+    wait_real(cx, "the pause", |cx| m.read_with(cx, |m, _| m.has_more()));
+    m.update(cx, |m, cx| {
+        assert_eq!(m.scroll_load(0), Some(ScrollLoad::Pull));
+        assert!(m.load_on_scroll(0, cx));
+        assert_eq!(m.scroll_load(0), None, "the pull is in flight");
+    });
+}
+
+#[gpui_kit::test]
+fn the_switch_off_loads_nothing_by_itself_but_fetch_next_works(cx: &mut TestAppContext) {
+    let (fx, dir) = (fixture("", ""), tempfile::tempdir().unwrap());
+    let (m, _) = capped(cx, &fx, dir.path(), LONG_PARK);
+    park(cx, &m);
+    m.update(cx, |m, cx| {
+        m.set_load_on_scroll(false);
+        assert_eq!(m.scroll_load(0), None);
+        assert!(!m.load_on_scroll(0, cx));
+        m.fetch_next();
+        assert_eq!(m.cap_view(0), Some(CapView::Fetching));
+    });
+}
+
+#[gpui_kit::test]
+fn an_expired_query_never_loads_by_itself(cx: &mut TestAppContext) {
+    let (fx, dir) = (fixture("", ""), tempfile::tempdir().unwrap());
+    let (m, _) = capped(cx, &fx, dir.path(), Duration::from_millis(300));
+    m.update(cx, |m, cx| m.run(MANY.into(), cx));
+    ended(cx, &m);
+    m.read_with(cx, |m, _| assert_eq!(m.scroll_load(0), None));
 }

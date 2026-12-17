@@ -376,6 +376,21 @@ pub enum Continuation {
     Skip(u64),
 }
 
+/// What reaching the end of a result's loaded rows loads by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollLoad {
+    /// Pull the next batch of a first-rows pause.
+    Pull,
+    /// Fetch the run's row limit more of a stream parked at its cap.
+    Fetch,
+    /// Continue an expired unsorted browse after its last loaded key.
+    Continue,
+}
+
+/// Rows past which auto-load pauses. Set where frame time and memory stay in budget at 500k
+/// wide rows; see the load-on-scroll ceiling research note.
+pub const AUTO_LOAD_ROWS: u64 = 500_000;
+
 /// A continuation in flight: its rows append to result 0 instead of replacing it.
 struct Append {
     /// Rows a sorted re-run repeats from its start, dropped as they arrive.
@@ -499,6 +514,8 @@ pub struct TabModel {
     /// Undo and redo steps of `edits`.
     edit_history: EditHistory,
     save: SaveState,
+    /// Whether reaching the end of the loaded rows loads more by itself.
+    load_on_scroll: bool,
     /// The apply or the commit/rollback in flight; dropping it aborts the work.
     save_task: Option<Task<()>>,
     /// The open transaction waiting on the prompt's answer.
@@ -704,6 +721,7 @@ impl TabModel {
             edits: StagedEdits::default(),
             edit_history: EditHistory::default(),
             save: SaveState::Idle,
+            load_on_scroll: true,
             save_task: None,
             applied: None,
             prompt: None,
@@ -4021,6 +4039,50 @@ impl TabModel {
     /// row limit more; result 0's SQL, source, staged edits and undo steps stay. A Skip emits
     /// `BrowseEvent::Skipped { rows: n }`. False when `continuation()` is None.
     pub fn continue_browse(&mut self, cx: &mut Context<Self>) -> bool {
+        self.start_continuation(cx)
+    }
+
+    /// What reaching the end of result `ix`'s loaded rows would load by itself, if anything.
+    /// None while the switch is off, the tab is closed, fenced, stopping or saving, or a load
+    /// is already in flight; an expired query and a sorted browse never load by themselves.
+    pub fn scroll_load(&self, ix: usize) -> Option<ScrollLoad> {
+        let idle = self.load_on_scroll
+            && self.fence.is_none()
+            && !self.closed
+            && !self.stopping
+            && self.save == SaveState::Idle;
+        let stmt = self.results.get(ix).filter(|_| idle)?.stmt;
+        if self.paused == Some(stmt) && !self.pulling {
+            Some(ScrollLoad::Pull)
+        } else if self.parked_at_cap() == Some(stmt) && self.limits.max_rows.is_some() {
+            Some(ScrollLoad::Fetch)
+        } else if ix == 0 && self.continuation() == Some(Continuation::Keyset) {
+            Some(ScrollLoad::Continue)
+        } else {
+            None
+        }
+    }
+
+    /// Starts what `scroll_load(ix)` names; false when it names nothing. Each load marks
+    /// itself in flight before returning, so a second call loads nothing until it lands.
+    pub fn load_on_scroll(&mut self, ix: usize, cx: &mut Context<Self>) -> bool {
+        match self.scroll_load(ix) {
+            Some(ScrollLoad::Pull) => self.pull(),
+            Some(ScrollLoad::Fetch) => self.fetch(self.limits.max_rows),
+            Some(ScrollLoad::Continue) => return self.start_continuation(cx),
+            None => return false,
+        }
+        cx.notify();
+        true
+    }
+
+    /// Turns loading on reaching the end of the loaded rows on or off; on by default.
+    pub fn set_load_on_scroll(&mut self, on: bool) {
+        self.load_on_scroll = on;
+    }
+
+    // The body of `continue_browse`, shared with the continuation a scroll starts.
+    fn start_continuation(&mut self, cx: &mut Context<Self>) -> bool {
         if self.fence.is_some() {
             return false;
         }

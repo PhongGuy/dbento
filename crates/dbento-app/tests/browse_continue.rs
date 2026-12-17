@@ -12,7 +12,7 @@ use dbento_app::history::HistoryLog;
 use dbento_app::results_pane::{skip_notice, summary};
 use dbento_app::runner::{Event, RunnerSpec, RunnerTuning, StatementEnd, StopReason};
 use dbento_app::staged::{GridRow, edit_value};
-use dbento_app::tab_model::{CapView, Continuation, Expiry, TabModel};
+use dbento_app::tab_model::{CapView, Continuation, Expiry, ScrollLoad, TabModel};
 use dbento_core::{CellRef, Change, EditValue, History, HistoryEntry, HistoryFilter, RelationRef};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
@@ -508,5 +508,34 @@ fn a_continuation_stopped_by_the_memory_budget_ends_the_browse(cx: &mut TestAppC
         );
         assert_eq!(summary(r), "1,000 rows (memory budget)");
         assert_eq!(m.continuation(), None, "continuing is over");
+    });
+}
+
+#[gpui_kit::test]
+fn an_unsorted_browse_continues_on_scroll(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    let m = browsing(cx, &fx, "t", tuning(), "");
+    ended(cx, &m);
+    let before = m.read_with(cx, |m, _| m.run_id());
+    m.update(cx, |m, cx| {
+        assert_eq!(m.scroll_load(0), Some(ScrollLoad::Continue));
+        assert!(m.load_on_scroll(0, cx));
+        assert_eq!(m.run_id(), before + 1);
+        assert_eq!(m.scroll_load(0), None, "the continuation is running");
+    });
+    ended(cx, &m);
+    m.read_with(cx, |m, _| assert_eq!(m.results()[0].store.rows(), 2000));
+}
+
+#[gpui_kit::test]
+fn a_sorted_browse_never_continues_by_itself(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    let m = browsing(cx, &fx, "t", tuning(), "");
+    ended(cx, &m);
+    assert!(m.update(cx, |m, cx| m.cycle_sort("g", cx)));
+    ended(cx, &m);
+    m.read_with(cx, |m, _| {
+        assert_eq!(m.continuation(), Some(Continuation::Skip(1000)));
+        assert_eq!(m.scroll_load(0), None);
     });
 }
