@@ -211,6 +211,7 @@ mod reload;
 mod rename_secret;
 mod restore;
 mod result_count_model;
+mod result_count_view;
 mod result_error;
 mod result_marks;
 mod result_states;
