@@ -11,9 +11,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState, NumberInput};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, ThemeStyled as _, h_flex, v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
@@ -953,6 +951,13 @@ impl SettingsView {
             .position(|&p| p == self.page)
             .unwrap_or(0);
         let searching = results.is_some();
+        // Like a segmented control, the list's ring is the selected page's 1 px edge, shown
+        // only after keyboard use; every item carries a clear edge so nothing shifts.
+        let ring = ui::shows_focus_ring(
+            self.nav_focus.is_focused(window),
+            window.last_input_was_keyboard(),
+        )
+        .then_some(cx.theme().ring);
         let items = SettingsPage::ALL.into_iter().map(|page| {
             let on = page == self.page;
             let hits = results
@@ -985,6 +990,11 @@ impl SettingsView {
                 .px_2()
                 .gap_2()
                 .rounded(radius)
+                .border_1()
+                .border_color(
+                    ring.filter(|_| on)
+                        .unwrap_or_else(gpui_kit::transparent_black),
+                )
                 .cursor_pointer()
                 .text_color(if highlighted {
                     cx.theme().foreground
@@ -1015,7 +1025,6 @@ impl SettingsView {
                 }))
         });
         let len = SettingsPage::ALL.len();
-        let focused = self.nav_focus.is_focused(window);
         let nav = v_flex()
             .id("settings-nav")
             .role(Role::TabList)
@@ -1034,8 +1043,7 @@ impl SettingsView {
                     this.set_page(page, cx);
                 }
             }))
-            .children(items)
-            .when(focused, |nav| nav.focus_ring_style(window, cx));
+            .children(items);
         v_flex()
             .id("settings-sidebar")
             .test_support()

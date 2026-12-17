@@ -244,6 +244,7 @@ mod script_open;
 mod script_save;
 mod script_targets;
 mod segmented_keys;
+mod segmented_look;
 mod session;
 mod session_count;
 mod settings_apply;

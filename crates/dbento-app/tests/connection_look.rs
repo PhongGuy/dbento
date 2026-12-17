@@ -44,7 +44,7 @@ fn the_selected_segment_reads_on_its_fill_and_stands_out_from_the_dialog(cx: &mu
                 "{mode:?}"
             );
             assert!(contrast(on.text, on.fill) >= 4.5, "{mode:?} text");
-            assert!(contrast(on.border, t.popover) >= 3.0, "{mode:?} border");
+            assert_eq!(on.border, on.fill, "{mode:?} the fill alone marks it");
             assert_eq!(off.text, t.muted_foreground, "{mode:?}");
             assert_ne!(on.fill, off.fill, "{mode:?}");
         });
