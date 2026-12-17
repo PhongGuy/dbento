@@ -28,7 +28,7 @@ pub(crate) struct ExecuteArgs {
 }
 
 /// `execute` output.
-#[derive(Serialize, JsonSchema)]
+#[derive(Serialize)]
 pub(crate) struct ExecuteResult {
     /// Rows the statement changed, or null when the engine does not say.
     rows_affected: Option<u64>,

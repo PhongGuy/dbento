@@ -31,6 +31,7 @@ mod duck;
 mod dynamo;
 #[cfg(feature = "libsql")]
 mod libsql;
+mod mcp_fence;
 #[cfg(feature = "mongodb")]
 mod mongo;
 #[cfg(feature = "mongodb")]
@@ -60,6 +61,7 @@ pub use duck::duckdb_file;
 pub use dynamo::*;
 #[cfg(feature = "libsql")]
 pub use libsql::*;
+pub use mcp_fence::unfence;
 #[cfg(feature = "mongodb")]
 pub use mongo::*;
 #[cfg(feature = "mongodb")]

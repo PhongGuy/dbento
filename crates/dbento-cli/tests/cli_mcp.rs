@@ -42,8 +42,13 @@ async fn calls(
         .expect("the stdio exchange finishes within 30 s")
 }
 
-fn structured(r: &CallToolResult) -> &Value {
-    r.structured_content.as_ref().expect("structured content")
+/// The JSON inside a result's single fenced text block.
+fn body(r: &CallToolResult) -> Value {
+    let [block] = r.content.as_slice() else {
+        panic!("one content block: {r:?}")
+    };
+    let text = block.as_text().expect("a text block");
+    dbento_testkit::unfence(&text.text).1
 }
 
 #[tokio::test]
@@ -63,8 +68,8 @@ async fn serves_a_query_over_stdio_and_records_it_in_the_state_dir() {
         ],
     )
     .await;
-    assert_eq!(structured(&r[0])["connections"][0]["name"], "lite");
-    assert_eq!(structured(&r[1])["rows"], json!([["1"], ["2"]]));
+    assert_eq!(body(&r[0])["connections"][0]["name"], "lite");
+    assert_eq!(body(&r[1])["rows"], json!([["1"], ["2"]]));
     let history =
         std::fs::read_to_string(state.path().join("history.jsonl")).expect("history written");
     assert_eq!(history.lines().count(), 1, "{history}");
@@ -85,7 +90,8 @@ async fn execute_files_its_request_in_the_state_dirs_approvals_folder() {
         )],
     )
     .await;
-    let e = &structured(&r[0])["error"];
+    let body = body(&r[0]);
+    let e = &body["error"];
     assert_eq!(e["code"], "approval_required", "{e}");
     let id = e["request_id"].as_str().expect("request_id");
     assert!(
@@ -127,7 +133,8 @@ async fn workspace_and_connection_flags_restrict_what_is_served() {
         ],
     )
     .await;
-    let names: Vec<&Value> = structured(&r[0])["connections"]
+    let list = body(&r[0]);
+    let names: Vec<&Value> = list["connections"]
         .as_array()
         .unwrap()
         .iter()
@@ -135,7 +142,7 @@ async fn workspace_and_connection_flags_restrict_what_is_served() {
         .collect();
     assert_eq!(names, vec![&json!("lite")]);
     assert_eq!(r[1].is_error, Some(true));
-    assert_eq!(structured(&r[1])["error"]["code"], "no_connection");
+    assert_eq!(body(&r[1])["error"]["code"], "no_connection");
 }
 
 #[test]
@@ -209,9 +216,124 @@ async fn set_limits_reads_the_policy_and_audits_in_the_state_dir() {
     )
     .await;
     assert_ne!(r[0].is_error, Some(true), "{:?}", r[0]);
-    assert_eq!(structured(&r[1])["default_rows"]["value"], 7);
+    assert_eq!(body(&r[1])["default_rows"]["value"], 7);
     let audit =
         std::fs::read_to_string(state.path().join("ai_tuning.jsonl")).expect("audit written");
     assert_eq!(audit.lines().count(), 1, "{audit}");
     assert!(audit.contains("\"outcome\":\"applied\""), "{audit}");
+}
+
+/// Kills the child when dropped, so a failed assertion never leaves `dbento mcp` running.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn the_wire_carries_only_fenced_text_and_no_schemas() {
+    use std::io::{BufRead, Read, Write};
+    use std::process::Stdio;
+    use std::sync::mpsc;
+
+    let ws = sqlite_ws("CREATE TABLE t(a INTEGER);");
+    let state = tempfile::TempDir::new().unwrap();
+    let mut child = KillOnDrop(
+        std::process::Command::new(env!("CARGO_BIN_EXE_dbento"))
+            .arg("mcp")
+            .current_dir(ws.path())
+            .env("DBENTO_STATE_DIR", state.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawns"),
+    );
+
+    // Readers run on threads and feed channels, so every wait below can carry a deadline.
+    let (out_tx, out_rx) = mpsc::channel::<String>();
+    let stdout = child.0.stdout.take().expect("stdout");
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if out_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let (err_tx, err_rx) = mpsc::channel::<String>();
+    let mut stderr = child.0.stderr.take().expect("stderr");
+    std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stderr.read_to_string(&mut s);
+        let _ = err_tx.send(s);
+    });
+
+    let mut stdin = child.0.stdin.take().expect("stdin");
+    let messages = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"wire-test","version":"9.9"}}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"query","arguments":{"connection":"lite","sql":"SELECT 1 AS a"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"query","arguments":{"connection":"nope","sql":"SELECT 1 AS a"}}}),
+    ];
+    for m in &messages {
+        writeln!(stdin, "{m}").expect("writes a request");
+    }
+    stdin.flush().expect("flushes");
+
+    // Collect the responses to ids 2 to 4, skipping notifications and the initialize reply.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut responses = std::collections::BTreeMap::new();
+    while responses.len() < 3 {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let line = out_rx
+            .recv_timeout(left)
+            .unwrap_or_else(|e| panic!("responses within 30 s ({e}); got {responses:?}"));
+        let v: Value = serde_json::from_str(&line).expect("each stdout line is JSON");
+        if let Some(id @ 2..=4) = v["id"].as_i64() {
+            responses.insert(id, v);
+        }
+    }
+
+    let tools = responses[&2]["result"]["tools"]
+        .as_array()
+        .expect("a tools array");
+    assert_eq!(tools.len(), 12, "{tools:?}");
+    for t in tools {
+        assert!(t.get("outputSchema").is_none(), "an output schema: {t}");
+    }
+
+    // Each call result is exactly one fenced text block and nothing structured beside it.
+    let fenced = |id: i64| {
+        let r = &responses[&id]["result"];
+        assert!(r.get("structuredContent").is_none(), "structured: {r}");
+        let content = r["content"].as_array().expect("a content array");
+        assert_eq!(content.len(), 1, "one block: {r}");
+        assert_eq!(content[0]["type"], "text", "a text block: {r}");
+        dbento_testkit::unfence(content[0]["text"].as_str().expect("text"))
+    };
+    let (ok_nonce, ok_body) = fenced(3);
+    let ok = &responses[&3]["result"];
+    assert_ne!(ok.get("isError"), Some(&json!(true)), "{ok}");
+    assert_eq!(ok_body["rows"], json!([["1"]]), "{ok_body}");
+    let (err_nonce, err_body) = fenced(4);
+    assert_eq!(responses[&4]["result"]["isError"], true, "{err_body}");
+    assert!(err_body["error"]["code"].is_string(), "{err_body}");
+    assert_ne!(ok_nonce, err_nonce, "each result gets a fresh nonce");
+
+    // End of input is a client hang-up: the server exits, closing stderr.
+    drop(stdin);
+    let stderr = err_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the server exits within 30 s of end of input");
+    assert!(
+        stderr.contains("dbento mcp: client wire-test 9.9"),
+        "{stderr}"
+    );
 }
