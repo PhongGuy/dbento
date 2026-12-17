@@ -3,41 +3,53 @@
 use sqlparser::{
     ast::{Set, SetExpr, Statement},
     dialect::MsSqlDialect,
-    parser::Parser,
 };
 
 use super::{body_writes, mysql_unguarded, sqlparser_transaction_only};
 use crate::{
+    parse_stack::{on_parse_stack, parse_sql},
     session::{Classification, Unguarded, Writes},
     tsql::{TsqlKind, tsql_tokens},
 };
 
 /// Classifies one T-SQL batch (the text between GO lines) with sqlparser's MsSqlDialect.
 pub(crate) fn mssql_classification(batch: &str) -> Classification {
+    on_parse_stack(|| parsed_classification(batch)).unwrap_or_else(|| unparsed(batch))
+}
+
+/// `mssql_classification` on whatever stack runs it.
+fn parsed_classification(batch: &str) -> Classification {
+    let Ok(statements) = parse_sql(&MsSqlDialect {}, batch) else {
+        return unparsed(batch);
+    };
     let mut class = Classification {
-        writes: Writes::Unknown,
+        writes: if statements.iter().any(writes) {
+            Writes::Yes
+        } else {
+            Writes::No
+        },
         unguarded: Vec::new(),
         transaction_control: transaction_control(batch),
         categories: Vec::new(),
         implicit_commit: false,
-        session_only: false,
+        session_only: !statements.is_empty() && statements.iter().all(session_only),
     };
-    // A batch the parser rejects keeps `Unknown`, and its findings come from a keyword scan.
-    match Parser::parse_sql(&MsSqlDialect {}, batch) {
-        Ok(statements) => {
-            class.writes = if statements.iter().any(writes) {
-                Writes::Yes
-            } else {
-                Writes::No
-            };
-            for statement in &statements {
-                find_unguarded(statement, &mut class);
-            }
-            class.session_only = !statements.is_empty() && statements.iter().all(session_only);
-        }
-        Err(_) => class.unguarded = keyword_unguarded(batch),
+    for statement in &statements {
+        find_unguarded(statement, &mut class);
     }
     class
+}
+
+/// A batch the parser rejects keeps `Unknown`, and its findings come from a keyword scan.
+fn unparsed(batch: &str) -> Classification {
+    Classification {
+        writes: Writes::Unknown,
+        unguarded: keyword_unguarded(batch),
+        transaction_control: transaction_control(batch),
+        categories: Vec::new(),
+        implicit_commit: false,
+        session_only: false,
+    }
 }
 
 /// Whether a parsed T-SQL statement only steers the transaction or sets a session option such
@@ -52,10 +64,13 @@ fn session_only(statement: &Statement) -> bool {
 /// Whether MsSqlDialect parses `batch` as exactly one query, the shape whose trailing items
 /// (such as a profile set) are drained rather than handed out as results.
 pub(crate) fn mssql_single_query(batch: &str) -> bool {
-    matches!(
-        Parser::parse_sql(&MsSqlDialect {}, batch).as_deref(),
-        Ok([Statement::Query(_)])
-    )
+    on_parse_stack(|| {
+        matches!(
+            parse_sql(&MsSqlDialect {}, batch).as_deref(),
+            Ok([Statement::Query(_)])
+        )
+    })
+    .unwrap_or(false)
 }
 
 /// Words that start a new statement, so an UPDATE or DELETE without `;` ends before them.
