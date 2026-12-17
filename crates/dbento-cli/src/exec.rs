@@ -30,7 +30,7 @@ pub(crate) struct ExecArgs {
     #[arg(long, value_enum)]
     pub format: Option<Format>,
     /// Write the output to this file instead of stdout, only once the run succeeds.
-    #[arg(short, long, value_name = "PATH")]
+    #[arg(short, long, value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
     pub output: Option<PathBuf>,
     /// Replace the `--output` file when it already exists.
     #[arg(long)]
