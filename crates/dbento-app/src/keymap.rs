@@ -436,7 +436,7 @@ pub fn bindings() -> Vec<Binding> {
             SAVE_QUERY_KEYS,
             || Box::new(SaveQuery),
             None,
-            None,
+            Some("Save query"),
         ),
         row(
             "query.save",
@@ -1095,6 +1095,20 @@ pub const HOST_OS: OperatingSystem = if cfg!(target_os = "macos") {
     OperatingSystem::Linux
 };
 
+/// Whether a kit binding (the snapshot the first rebuild took) has exactly `strokes`,
+/// compared on modifiers and key. False before any rebuild.
+pub fn kit_uses(strokes: &[Keystroke], cx: &App) -> bool {
+    let same = |b: &KeyBinding| {
+        b.keystrokes().len() == strokes.len()
+            && b.keystrokes().iter().zip(strokes).all(|(k, s)| {
+                let k = k.inner();
+                k.modifiers == s.modifiers && k.key == s.key
+            })
+    };
+    cx.try_global::<KitBindings>()
+        .is_some_and(|kit| kit.0.iter().any(same))
+}
+
 /// The keymap file's current problems; empty before a user keymap is installed.
 pub fn problems(cx: &App) -> Vec<KeymapProblem> {
     cx.try_global::<ActiveKeymap>()
@@ -1105,6 +1119,13 @@ pub fn problems(cx: &App) -> Vec<KeymapProblem> {
 /// The keymap file's path; None without a config folder or before `install_user`.
 pub fn keymap_path(cx: &App) -> Option<PathBuf> {
     cx.try_global::<ActiveKeymap>().and_then(|k| k.path.clone())
+}
+
+/// The active overrides; empty before a user keymap is installed.
+pub fn overrides(cx: &App) -> Overrides {
+    cx.try_global::<ActiveKeymap>()
+        .map(|k| k.overrides.clone())
+        .unwrap_or_default()
 }
 
 /// What a [`FileOpener`] calls with the file to open.

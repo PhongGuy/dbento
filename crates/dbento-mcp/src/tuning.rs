@@ -140,7 +140,7 @@ pub(crate) struct LimitsArgs {
 }
 
 /// `get_limits` output: the limits a `query` runs under now.
-#[derive(Serialize, JsonSchema)]
+#[derive(Serialize)]
 pub(crate) struct LimitsView {
     /// The user let the AI tune its limits in this workspace.
     enabled: bool,
@@ -161,7 +161,7 @@ pub(crate) struct LimitsView {
 }
 
 /// One row, byte or cell limit.
-#[derive(Serialize, JsonSchema)]
+#[derive(Serialize)]
 struct LimitView {
     /// The value in force.
     value: u64,
@@ -176,7 +176,7 @@ struct LimitView {
 }
 
 /// The statement timeout, which tuning can only shorten.
-#[derive(Serialize, JsonSchema)]
+#[derive(Serialize)]
 struct TimeoutView {
     /// The timeout in force, in milliseconds.
     value: u64,

@@ -47,7 +47,7 @@ percent-encoding.workspace = true
 futures-util.workspace = true
 serde.workspace = true
 libc.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
 # Same version gpui links, so `RgbaImage` is the type `WindowOptions.icon` takes.
 image = { version = "=0.25.10", default-features = false, features = ["png", "gif", "jpeg", "webp", "bmp"] }
 tempfile.workspace = true

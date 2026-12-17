@@ -21,7 +21,7 @@ use gpui_kit::{
 };
 
 use crate::confirm;
-use crate::keymap::{self, chip_keys};
+use crate::keymap;
 use crate::settings::{Density, EDITOR_SIZES, FontChoice, GRID_SIZES, Settings, UI_SIZES};
 use crate::settings_index::{
     self, CommandInfo, ENTRIES, Hit, PageHits, SettingEntry, SettingsPage,
@@ -30,6 +30,10 @@ use crate::settings_store::{self, SettingsStore};
 use crate::theme::{self, Appearance};
 use crate::ui::{self, Icons, Notice, NoticeKind};
 use crate::updates;
+
+mod recorder;
+use recorder::RowFacts;
+pub use recorder::{RecordSlot, Recording};
 
 /// Which of the three fonts a control edits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +170,9 @@ pub struct SettingsView {
     picker: Option<FontTarget>,
     page: SettingsPage,
     nav_focus: FocusHandle,
+    recording: Option<Recording>,
+    recorder_focus: FocusHandle,
+    saved: Option<&'static str>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -233,6 +240,9 @@ impl SettingsView {
             picker: None,
             page: SettingsPage::Appearance,
             nav_focus: cx.focus_handle().tab_stop(true),
+            recording: None,
+            recorder_focus: cx.focus_handle(),
+            saved: None,
             _subscriptions: subscriptions,
         }
     }
@@ -254,6 +264,7 @@ impl SettingsView {
 
     /// Shows `page`; an open family list closes with the page it was on.
     pub fn set_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
+        self.cancel_recording(cx);
         if self.page != page {
             self.page = page;
             self.picker = None;
@@ -287,6 +298,7 @@ impl SettingsView {
 
     // An open family list stays only while its row is still on screen.
     fn query_changed(&mut self, cx: &mut Context<Self>) {
+        self.cancel_recording(cx);
         if let Some(t) = self.picker {
             let shown = match self.results(&keymap::commands(cx), cx) {
                 None => self.page == SettingsPage::Fonts,
@@ -790,78 +802,102 @@ impl SettingsView {
             .into_any_element()
     }
 
-    // Every command id with its effective keys (read-only), under a subheading.
-    fn command_rows(cx: &App) -> Vec<AnyElement> {
+    // Every command id with its keys and their recorder, under a subheading and a note that
+    // the OS may take a key before the app ever sees it.
+    fn command_rows(&self, narrow: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let os_hint =
+            "Some keys are taken by the system or window manager before Dbento sees them.";
         let mut rows = vec![
             ui::section_label("Commands", cx)
                 .pt_4()
                 .pb_1()
                 .into_any_element(),
+            div()
+                .id("settings-keymap-os-hint")
+                .role(Role::Label)
+                .aria_label(os_hint)
+                .test_support()
+                .pb_1()
+                .text_xs()
+                .text_color(theme::dim(cx))
+                .child(os_hint)
+                .into_any_element(),
         ];
-        rows.extend(
-            keymap::commands(cx)
-                .iter()
-                .enumerate()
-                .map(|(n, (id, label, keys))| Self::command_row(n, id, label, keys, cx)),
-        );
+        let facts = RowFacts::gather(cx);
+        for (n, (id, label, keys)) in keymap::commands(cx).iter().enumerate() {
+            rows.push(self.command_row(n, id, label, keys, &facts, narrow, cx));
+        }
         rows
     }
 
-    // Command `n` of `keymap::commands`: its id, its name and its key chips.
-    fn command_row(n: usize, id: &str, label: &str, keys: &[SharedString], cx: &App) -> AnyElement {
+    // Command `n` of `keymap::commands`: its id, its name and its keys, with any recorder hint
+    // on a full-width line underneath. A narrow window puts the keys under the name.
+    #[allow(clippy::too_many_arguments)]
+    fn command_row(
+        &self,
+        n: usize,
+        id: &'static str,
+        label: &str,
+        keys: &[SharedString],
+        facts: &RowFacts,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mono = cx.theme().mono_font_family.clone();
         let said = if keys.is_empty() {
             format!("{id}: unbound")
         } else {
             format!("{id}: {}", keys.join(", "))
         };
-        h_flex()
+        let name = div()
+            .w(px(COMMAND_ID_WIDTH))
+            .flex_none()
+            .truncate()
+            .font_family(mono)
+            .child(id.to_owned());
+        let label = div()
+            .id(SharedString::from(format!(
+                "settings-keymap-command-{n}-label"
+            )))
+            .test_support()
+            .flex_grow(1.)
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .text_color(theme::dim(cx))
+            .child(label.to_owned());
+        let area = self.keys_area(
+            id,
+            keys,
+            format!("settings-keymap-command-{n}-unbound").into(),
+            facts,
+            cx,
+        );
+        // The label never shrinks; an id with several chords wraps them onto further lines
+        // instead of squeezing the label.
+        let head = if narrow {
+            v_flex()
+                .gap_1()
+                .child(h_flex().gap_3().child(name).child(label))
+                .child(h_flex().w_full().justify_end().child(area.keys))
+        } else {
+            h_flex()
+                .min_h(px(24.))
+                .gap_3()
+                .child(name)
+                .child(label)
+                .child(area.keys)
+        };
+        v_flex()
             .id(SharedString::from(format!("settings-keymap-command-{n}")))
             .role(Role::Label)
             .aria_label(SharedString::from(said))
             .test_support()
+            .w_full()
             .min_h(px(24.))
-            .gap_3()
-            .child(
-                div()
-                    .w(px(COMMAND_ID_WIDTH))
-                    .flex_none()
-                    .truncate()
-                    .font_family(mono)
-                    .child(id.to_owned()),
-            )
-            .child(
-                div()
-                    .id(SharedString::from(format!(
-                        "settings-keymap-command-{n}-label"
-                    )))
-                    .test_support()
-                    .flex_grow(1.)
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .text_color(theme::dim(cx))
-                    .child(label.to_owned()),
-            )
-            // The label never shrinks; an id with several chords wraps them onto further
-            // lines instead of squeezing the label.
-            .child(
-                ui::key_chips(keys.iter().map(|k| chip_keys(k)), cx)
-                    .flex_shrink(1.)
-                    .min_w_0()
-                    .flex_wrap()
-                    .justify_end()
-                    .when(keys.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "settings-keymap-command-{n}-unbound"
-                                )))
-                                .test_support()
-                                .text_color(theme::dim(cx))
-                                .child("unbound"),
-                        )
-                    }),
-            )
+            .gap_1()
+            .when(narrow, |d| d.py_1())
+            .child(head)
+            .children(area.note)
             .into_any_element()
     }
 
@@ -1142,6 +1178,7 @@ impl SettingsView {
                 )
                 .into_any_element();
         }
+        let facts = RowFacts::gather(cx);
         let sections: Vec<AnyElement> = groups
             .into_iter()
             .map(|group| {
@@ -1150,9 +1187,9 @@ impl SettingsView {
                     .iter()
                     .filter_map(|hit| match *hit {
                         Hit::Setting(e) => Some(self.setting_row(e, narrow, window, cx)),
-                        Hit::Command(n) => commands
-                            .get(n)
-                            .map(|(id, label, keys)| Self::command_row(n, id, label, keys, cx)),
+                        Hit::Command(n) => commands.get(n).map(|(id, label, keys)| {
+                            self.command_row(n, id, label, keys, &facts, narrow, cx)
+                        }),
                     })
                     .collect();
                 v_flex()
@@ -1195,7 +1232,7 @@ impl SettingsView {
             .map(|e| self.setting_row(e, narrow, window, cx))
             .collect();
         if page == SettingsPage::Keyboard {
-            rows.extend(Self::command_rows(cx));
+            rows.extend(self.command_rows(narrow, cx));
         }
         v_flex()
             .id(SharedString::from(format!("settings-page-{}", page.slug())))
@@ -1245,7 +1282,10 @@ impl Render for SettingsView {
                     .h(px(32.))
                     .primary()
                     .label("Close")
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsViewEvent::Close))),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.cancel_recording(cx);
+                        cx.emit(SettingsViewEvent::Close);
+                    })),
             );
         v_flex()
             .id("settings-dialog")

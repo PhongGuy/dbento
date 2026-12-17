@@ -105,24 +105,12 @@ async fn the_query_docs_point_at_get_limits_instead_of_fixed_numbers() {
         .find(|tool| tool.name == "query")
         .expect("query is listed");
     let input = Value::Object(query.input_schema.as_ref().clone()).to_string();
-    let output = Value::Object(
-        query
-            .output_schema
-            .as_deref()
-            .expect("output schema")
-            .clone(),
-    )
-    .to_string();
     let description = query
         .description
         .as_deref()
         .expect("description")
         .to_owned();
-    for (name, text) in [
-        ("input", &input),
-        ("output", &output),
-        ("description", &description),
-    ] {
+    for (name, text) in [("input", &input), ("description", &description)] {
         assert!(text.contains("get_limits"), "{name}: {text}");
         for fixed in ["KiB", "at most 1000", "default 100"] {
             assert!(

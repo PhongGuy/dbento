@@ -37,6 +37,7 @@ pub mod identity;
 pub mod import_data;
 pub mod import_view;
 pub mod inspector;
+pub mod key_record;
 pub mod key_view;
 pub mod keymap;
 pub mod keys;
