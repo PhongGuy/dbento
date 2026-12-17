@@ -157,10 +157,13 @@ fn the_shortcut_list_names_each_chord_once(cx: &mut TestAppContext) {
         assert!(list.contains(&want), "missing {want:?}");
     }
     assert!(list.iter().all(|s| !s.label.is_empty()));
-    // Ctrl+S has three rows (SaveQuery, SaveConnection, SaveEdits); only SaveEdits is listed.
-    let ctrl_s: Vec<_> = list.iter().filter(|s| s.keys == SAVE_QUERY_KEYS).collect();
-    assert_eq!(ctrl_s.len(), 1, "{ctrl_s:?}");
-    assert_eq!(ctrl_s[0].label, "Save staged edits, else the query");
+    // Ctrl+S has three rows; Save query and Save staged edits both list it.
+    let ctrl_s: Vec<_> = list
+        .iter()
+        .filter(|s| s.keys == SAVE_QUERY_KEYS)
+        .map(|s| s.label)
+        .collect();
+    assert_eq!(ctrl_s, ["Save query", "Save staged edits, else the query"]);
 }
 
 #[cfg(not(target_os = "macos"))]

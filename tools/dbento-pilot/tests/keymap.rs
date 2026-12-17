@@ -1,5 +1,6 @@
 //! keymap.json in the running app: an override moves Settings to Ctrl+Alt+S, problems are
-//! listed, Reload applies an edit, and (in a session) Open hands the file to xdg-open.
+//! listed, Reload applies an edit, recording a key in Settings writes the file, and (in a
+//! session) Open hands the file to xdg-open.
 //! Set DBENTO_SHOTS_DIR to keep shots of the Keyboard section in dark and light.
 mod common;
 
@@ -158,6 +159,64 @@ async fn the_keymap_file_moves_keys_lists_problems_and_reloads() {
     scroll_into_view(&pilot, &["settings-keymap-path", "settings-keymap-ok"]).await;
     pilot.ok("wait", json!({ "ms": 200 })).await;
     shot(&pilot, "keyboard-ok-light.png").await;
+    assert_eq!(pilot.ok("close", json!({})).await["exit_code"], json!(0));
+    pilot.assert_bus_untouched();
+}
+
+/// Recording from search results: a bound key is captured and Escape cancels without a write;
+/// F9 then Enter writes keymap.json and the row says Saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn recording_a_shortcut_writes_keymap_json() {
+    let ws = sqlite_workspace();
+    let state = ws.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let keymap = state.join("keymap.json");
+    let pilot = Pilot::start().await;
+    let mut args = launch_args("headless", ws.path());
+    args["env"] = json!({ "DBENTO_STATE_DIR": state });
+    pilot.ok("launch", args).await;
+
+    key(&pilot, "ctrl-,").await;
+    until(&pilot, "the dialog", |t| {
+        find_node(t, "settings-dialog").is_some()
+    })
+    .await;
+    pilot.ok("type", json!({ "text": "tabs.new" })).await;
+    until(&pilot, "the row in the results", |t| {
+        find_node(t, "settings-key-tabs.new-add").is_some()
+    })
+    .await;
+
+    click(&pilot, "settings-key-tabs.new-add").await;
+    until(&pilot, "recording", |t| {
+        find_node(t, "settings-key-tabs.new-recorder").is_some()
+    })
+    .await;
+    key(&pilot, "ctrl-w").await;
+    key(&pilot, "escape").await;
+    let tree = until(&pilot, "the recording cancelled", |t| {
+        find_node(t, "settings-key-tabs.new-recorder").is_none()
+    })
+    .await;
+    assert!(
+        find_node(&tree, "settings-dialog").is_some(),
+        "Escape only cancelled"
+    );
+    assert!(!keymap.exists(), "a cancelled recording writes nothing");
+
+    click(&pilot, "settings-key-tabs.new-add").await;
+    until(&pilot, "recording again", |t| {
+        find_node(t, "settings-key-tabs.new-recorder").is_some()
+    })
+    .await;
+    key(&pilot, "f9").await;
+    key(&pilot, "enter").await;
+    until(&pilot, "saved", |t| {
+        find_node(t, "settings-key-tabs.new-saved").is_some()
+    })
+    .await;
+    let written: Value = serde_json::from_str(&std::fs::read_to_string(&keymap).unwrap()).unwrap();
+    assert_eq!(written, json!({ "tabs.new": ["secondary-t", "f9"] }));
     assert_eq!(pilot.ok("close", json!({})).await["exit_code"], json!(0));
     pilot.assert_bus_untouched();
 }

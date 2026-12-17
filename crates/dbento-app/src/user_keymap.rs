@@ -6,8 +6,8 @@ use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use gpui_kit::{Action, Keystroke, SharedString};
-use serde_json::Value;
+use gpui_kit::{Action, Keystroke, OperatingSystem, SharedString};
+use serde_json::{Map, Value};
 
 use crate::keymap;
 
@@ -81,12 +81,18 @@ pub struct Parsed {
     pub problems: Vec<KeymapProblem>,
 }
 
-/// Parses one key (a space-separated chord of strokes) the way GPUI will bind it. A stroke
-/// GPUI accepts with an empty key (`"ctrl-shift-"`) is rejected here, since it never fires.
+/// Parses one key (a space-separated chord of strokes) the way GPUI will bind it on the host.
 fn parse_keys(keys: &str) -> Result<Vec<Keystroke>, String> {
+    parse_keys_with(keys, crate::keymap::HOST_OS)
+}
+
+/// Parses one key (space-separated strokes) for `os`, as the loader does for the host; Err
+/// names the stroke that does not parse or has no key. A stroke GPUI accepts with an empty key
+/// (`"ctrl-shift-"`) is rejected here, since it never fires.
+pub fn parse_keys_with(keys: &str, os: OperatingSystem) -> Result<Vec<Keystroke>, String> {
     let mut strokes = Vec::new();
     for stroke in keys.split_whitespace() {
-        let parsed = Keystroke::parse_with_os(stroke, crate::keymap::HOST_OS)
+        let parsed = Keystroke::parse_with_os(stroke, os)
             .map_err(|_| format!("\"{stroke}\" does not parse"))?;
         if parsed.key.is_empty() {
             return Err(format!("\"{stroke}\" has no key"));
@@ -249,6 +255,61 @@ pub fn conflicts(rows: &[Row], overrides: &Overrides) -> Vec<KeymapProblem> {
     found
 }
 
+/// A command that would share the recorded keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Clash {
+    /// Its command id.
+    pub id: &'static str,
+    /// Its first labelled row's label, else the id.
+    pub label: &'static str,
+    /// The context of its row with those keys; None binds everywhere.
+    pub context: Option<&'static str>,
+}
+
+/// The commands that would share `captured` with `id` if `id` got `keys`: the conflicts of
+/// `effective(overrides + (id, keys))` whose keys parse to `captured`'s strokes, minus `id`,
+/// sorted by id.
+pub fn clashes(overrides: &Overrides, id: &str, keys: &[String], captured: &str) -> Vec<Clash> {
+    let Ok(strokes) = parse_keys(captured) else {
+        return Vec::new();
+    };
+    let mut planned = overrides.clone();
+    planned.0.retain(|(i, _)| i != id);
+    planned.0.push((id.to_owned(), keys.to_vec()));
+    let rows = effective(&planned);
+    let table = keymap::bindings();
+    let mut found: Vec<Clash> = Vec::new();
+    for problem in conflicts(&rows, &planned) {
+        let KeymapProblem::Conflict { keys, ids } = problem else {
+            continue;
+        };
+        if !ids.iter().any(|i| i == id) || parse_keys(&keys).ok().as_ref() != Some(&strokes) {
+            continue;
+        }
+        // Each other command is named by the first of its rows that carries the captured keys.
+        for row in &rows {
+            let shares = ids.iter().any(|i| i == row.id)
+                && row.id != id
+                && parse_keys(&row.keys).ok().as_ref() == Some(&strokes);
+            if !shares || found.iter().any(|c| c.id == row.id) {
+                continue;
+            }
+            let label = table
+                .iter()
+                .find_map(|b| (b.id == row.id).then_some(b.label).flatten())
+                .unwrap_or(row.id);
+            found.push(Clash {
+                id: row.id,
+                label,
+                context: row.context,
+            });
+        }
+    }
+    found.sort_by_key(|c| c.id);
+    found
+}
+
 /// What reading the keymap file produced.
 #[derive(Debug)]
 pub struct FileLoad {
@@ -324,4 +385,94 @@ fn move_aside(path: &Path) -> String {
         }
         Err(_) => format!("{name} could not be read; the default keys are in use"),
     }
+}
+
+/// One change the recorder makes to keymap.json.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeymapEdit {
+    /// Gives `id` exactly `keys` (empty unbinds), in place or appended.
+    Set {
+        /// The command id.
+        id: String,
+        /// The full new key list.
+        keys: Vec<String>,
+    },
+    /// Removes `id`'s entry so its defaults apply.
+    Reset {
+        /// The command id.
+        id: String,
+    },
+}
+
+/// Why keymap.json was not written; messages name the file, never its content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeymapWriteError {
+    /// The file is not JSON.
+    Unparseable {
+        /// The parser's message (line and column).
+        reason: String,
+    },
+    /// The file is JSON but not an object.
+    NotAnObject,
+    /// Reading, resolving or writing failed; the message names the path.
+    Io(String),
+}
+
+impl std::fmt::Display for KeymapWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unparseable { reason } => {
+                write!(
+                    f,
+                    "keymap.json is not valid JSON ({reason}); nothing was written"
+                )
+            }
+            Self::NotAnObject => {
+                f.write_str("keymap.json is not a JSON object; nothing was written")
+            }
+            Self::Io(message) => f.write_str(message),
+        }
+    }
+}
+
+/// Applies `edit` to the file at `path` as it is on disk now; nothing is written on error.
+pub fn edit_file(path: &Path, edit: &KeymapEdit) -> Result<(), KeymapWriteError> {
+    let io = |at: &Path, e: std::io::Error| {
+        KeymapWriteError::Io(format!("{} could not be written: {e}", at.display()))
+    };
+    // Write through a link to the real file so a dotfiles symlink stays a link, and keep that
+    // file's permissions; a missing file starts empty and gets the private default.
+    let (target, mut map, permissions) = match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => (path.to_path_buf(), Map::new(), None),
+        Err(e) => return Err(io(path, e)),
+        Ok(_) => {
+            let real = dunce::canonicalize(path).map_err(|e| io(path, e))?;
+            let permissions = std::fs::metadata(&real)
+                .map_err(|e| io(&real, e))?
+                .permissions();
+            let text = std::fs::read_to_string(&real).map_err(|e| io(&real, e))?;
+            let map = match serde_json::from_str::<Value>(&text) {
+                Ok(Value::Object(map)) => map,
+                Ok(_) => return Err(KeymapWriteError::NotAnObject),
+                Err(e) => {
+                    return Err(KeymapWriteError::Unparseable {
+                        reason: e.to_string(),
+                    });
+                }
+            };
+            (real, map, Some(permissions))
+        }
+    };
+    // `insert` keeps an existing key's place and `shift_remove` closes the gap in order, so the
+    // user's layout of the file survives.
+    match edit {
+        KeymapEdit::Set { id, keys } => {
+            map.insert(id.clone(), Value::from(keys.clone()));
+        }
+        KeymapEdit::Reset { id } => {
+            map.shift_remove(id);
+        }
+    }
+    crate::persist::save_json_with(&target, &Value::Object(map), permissions)
+        .map_err(|e| io(&target, e))
 }

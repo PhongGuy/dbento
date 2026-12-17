@@ -1,6 +1,8 @@
 //! keymap.json: overrides, unbinds, per-entry problems, conflicts and the broken-file paths.
 use dbento_app::keymap::{self, NEW_TAB_KEYS};
-use dbento_app::user_keymap::{KeymapProblem, Overrides, conflicts, effective, load, parse};
+use dbento_app::user_keymap::{
+    KeymapProblem, Overrides, clashes, conflicts, effective, load, parse,
+};
 
 fn ov(entries: &[(&str, &[&str])]) -> Overrides {
     Overrides(
@@ -208,4 +210,26 @@ fn load_lists_entry_problems_then_conflicts() {
         l.problems.as_slice(),
         [KeymapProblem::UnknownId(_), KeymapProblem::Conflict { .. }]
     ));
+}
+
+#[test]
+fn a_recorded_key_clashes_only_with_commands_using_those_keys() {
+    let none = Overrides::default();
+    let keys = |k: &[&str]| k.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let c = clashes(
+        &none,
+        "tabs.new",
+        &keys(&["secondary-t", "secondary-w"]),
+        "secondary-w",
+    );
+    let got: Vec<_> = c.iter().map(|c| (c.id, c.label, c.context)).collect();
+    assert_eq!(got, [("tabs.close", "Close tab", None)]);
+    // Save query keeps its default Ctrl+S overlap; an unused key shows none of it.
+    let save = keys(&["secondary-s", "secondary-shift-s", "ctrl-alt-9"]);
+    assert!(clashes(&none, "query.save", &save, "ctrl-alt-9").is_empty());
+    let c = clashes(&none, "tabs.new", &keys(&["secondary-s"]), "secondary-s");
+    let ids: Vec<_> = c.iter().map(|c| c.id).collect();
+    assert_eq!(ids, ["connection.save", "edits.save", "query.save"]);
+    let form = c.iter().find(|c| c.id == "connection.save").unwrap();
+    assert_eq!(form.context, Some("ConnectionForm"));
 }
