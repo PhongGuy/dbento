@@ -107,3 +107,48 @@ fn widths_scale_with_the_grid_font_size() {
         "fit caps at FIT_MAX_WIDTH"
     );
 }
+
+#[gpui_kit::test]
+fn a_border_double_click_fits_like_fit_width_and_records_it(cx: &mut TestAppContext) {
+    support::init(cx);
+    support::init_tokio(cx);
+    // A 100-char cell starts capped at MAX_COL_WIDTH, so fitting must widen it.
+    let fx = support::fixture(
+        &format!(
+            "CREATE TABLE t(a INTEGER, b TEXT); INSERT INTO t VALUES (7, '{}');",
+            "x".repeat(100)
+        ),
+        "",
+    );
+    let model = cx.new(|_| TabModel::new(support::spec(&fx, "lite")));
+    let m = model.clone();
+    let (win, pane) = support::open_window(cx, Default::default(), |window, cx| {
+        cx.new(|cx| ResultsPane::new(m, window, cx))
+    })
+    .unwrap();
+    model.update(cx, |m, cx| m.run("SELECT a, b FROM t".into(), cx));
+    support::wait_real(cx, "the run", |cx| model.read_with(cx, |m, _| !m.running()));
+    cx.run_until_parked();
+    let table = pane.read_with(cx, |p, _| p.table().clone());
+    let size = cx.update(|cx| dbento_app::settings::grid_font(cx).1);
+    let fit = fit_width_at("b", "TEXT", 100, size);
+    let gutter = table.read_with(cx, |t, _| t.col_width(0));
+    assert_ne!(table.read_with(cx, |t, _| t.col_width(2)), Some(fit));
+
+    cx.update_window(win, |_, window, cx| {
+        table.update(cx, |t, cx| {
+            assert_eq!(t.delegate_mut().fit_column(0, window, cx), None, "gutter");
+            assert!(t.fit_col(2, window, cx));
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(table.read_with(cx, |t, _| t.col_width(2)), Some(fit));
+    assert_eq!(table.read_with(cx, |t, _| t.col_width(0)), gutter);
+    assert_eq!(
+        model.read_with(cx, |m, _| m.column_view(0).and_then(|v| v.width(1))),
+        Some(fit),
+        "the fitted width is recorded like a dragged one"
+    );
+}

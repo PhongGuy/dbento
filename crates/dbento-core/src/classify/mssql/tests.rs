@@ -496,3 +496,36 @@ fn a_variable_assignment_a_clause_set_or_set_as_text_does_not_change_settings() 
         assert!(!mssql_changes_settings(sql), "{sql}");
     }
 }
+
+#[test]
+fn deep_nesting_is_unknown_rather_than_a_stack_overflow() {
+    use super::mssql_single_query;
+    use crate::parse_stack::nesting::{PARSES, SHARED, Shape, nest, on_small_stack};
+
+    const BEGIN: Shape = ("", "BEGIN ", "SELECT 1; ", "END ");
+    for shape in PARSES {
+        let parsed = nest(shape, 15);
+        assert_eq!(writes(&parsed), Writes::No, "{parsed}");
+        assert!(mssql_single_query(&parsed), "{parsed}");
+    }
+    for shape in SHARED.into_iter().chain([BEGIN]) {
+        let within = nest(shape, 40);
+        assert_ne!(writes(&within), Writes::Yes, "{within}");
+        mssql_single_query(&within);
+        let past = nest(shape, 2000);
+        assert_eq!(writes(&past), Writes::Unknown, "{shape:?}");
+        assert!(!mssql_single_query(&past), "{shape:?}");
+    }
+    on_small_stack(|| {
+        for shape in [SHARED[2], BEGIN] {
+            assert_eq!(writes(&nest(shape, 2000)), Writes::Unknown);
+            assert!(!mssql_single_query(&nest(shape, 2000)));
+        }
+    });
+
+    let past = format!("DELETE FROM t; {}", nest(SHARED[1], 2000));
+    assert!(unguarded(&past).contains(&Unguarded::DeleteWithoutWhere));
+    let within = nest(("UPDATE t SET a = ", "(SELECT ", "1", ")"), 10);
+    assert_eq!(writes(&within), Writes::Yes);
+    assert_eq!(unguarded(&within), [Unguarded::UpdateWithoutWhere]);
+}

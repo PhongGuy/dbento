@@ -13,12 +13,12 @@ use sqlparser::{
     ast::{Ident, SetExpr, Statement, TableFactor},
     dialect::{Dialect, MsSqlDialect, MySqlDialect},
     keywords::Keyword,
-    parser::Parser as SqlParser,
     tokenizer::{Token, Tokenizer as SqlTokenizer},
 };
 
 use crate::{
     Engine, RelationRef,
+    parse_stack::{on_parse_stack, parse_sql},
     tsql::{TsqlKind, tsql_tokens},
 };
 
@@ -169,8 +169,14 @@ fn ms_source(sql: &str, default_schema: Option<&str>) -> Option<RelationRef> {
 
 /// The name parts of the one table `sql` selects from, when it parses in `dialect` as a single
 /// SELECT with no CTE, INTO, FOR clause, join or table function.
-fn plain_table(dialect: &dyn Dialect, sql: &str) -> Option<Vec<Ident>> {
-    let statements = SqlParser::parse_sql(dialect, sql).ok()?;
+/// None too when the parse thread cannot start or panics.
+fn plain_table(dialect: &(dyn Dialect + Sync), sql: &str) -> Option<Vec<Ident>> {
+    on_parse_stack(|| parsed_table(dialect, sql)).flatten()
+}
+
+/// `plain_table` on whatever stack runs it.
+fn parsed_table(dialect: &dyn Dialect, sql: &str) -> Option<Vec<Ident>> {
+    let statements = parse_sql(dialect, sql).ok()?;
     let [Statement::Query(query)] = statements.as_slice() else {
         return None;
     };
@@ -220,5 +226,25 @@ pub(crate) fn unquote(name: &Name) -> String {
             chars.as_str().replace(&doubled, &open.to_string())
         }
         _ => text.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::single_source;
+    use crate::{
+        Engine,
+        parse_stack::nesting::{SHARED, nest, on_small_stack},
+    };
+
+    #[test]
+    fn deep_nesting_has_no_source_rather_than_a_stack_overflow() {
+        on_small_stack(|| {
+            for engine in [Engine::Mysql, Engine::Mssql] {
+                for shape in [SHARED[2], SHARED[4]] {
+                    assert_eq!(single_source(engine, &nest(shape, 2000), Some("d")), None);
+                }
+            }
+        });
     }
 }
