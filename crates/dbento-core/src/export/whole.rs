@@ -19,6 +19,9 @@ use crate::{
     ResultBatch, Session, Writes,
 };
 
+mod count;
+pub use count::{CountError, CountJob, CountRefusal, CountSummary, count_statement, result_count};
+
 /// Whether a whole-result export may re-run a statement.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,7 +245,9 @@ pub async fn export_statement(
         (Err(_), Some(e)) => return Err(ExportError::SessionLost(e)),
         (Err(e), None) => return Err(e),
     };
-    let Sink::File { tx, writer, .. } = sink;
+    let Sink::File { tx, writer, .. } = sink else {
+        return Err(ExportError::Cancelled { rows });
+    };
     let extra_results = match end {
         End::Finished { extra_results } => extra_results,
         End::Full => 0,
@@ -310,6 +315,8 @@ enum Sink {
         writer: JoinHandle<Result<ExportSummary, ExportError>>,
         full: Arc<AtomicBool>,
     },
+    /// A counter: the loop's row tally is the answer, so each batch is dropped as it arrives.
+    Count,
 }
 
 impl Sink {
@@ -317,6 +324,7 @@ impl Sink {
     fn is_full(&self) -> bool {
         match self {
             Sink::File { full, .. } => full.load(Ordering::SeqCst),
+            Sink::Count => false,
         }
     }
 
@@ -324,6 +332,7 @@ impl Sink {
     async fn feed(&self, batch: ResultBatch) -> bool {
         match self {
             Sink::File { tx, .. } => tx.send(ToWriter::Rows(Box::new(batch))).await.is_ok(),
+            Sink::Count => true,
         }
     }
 }
@@ -339,6 +348,7 @@ impl Pumped {
     async fn discard(self) {
         match self.sink {
             Sink::File { tx, writer, .. } => discard(tx, writer).await,
+            Sink::Count => {}
         }
     }
 }
@@ -368,6 +378,8 @@ async fn written(
 enum Want<'a> {
     /// Write every row to the job's file.
     File(&'a ExportJob),
+    /// Count the rows and keep none of them.
+    Count,
 }
 
 /// Runs `sql` with `params` in `mode` and feeds its batches to the sink `want` asks for.
@@ -462,6 +474,7 @@ async fn pump(
             let writer = tokio::task::spawn_blocking(move || file.run(rx));
             Sink::File { tx, writer, full }
         }
+        Want::Count => Sink::Count,
     };
     let mut rows = 0u64;
     let mut reported: Option<Instant> = None;

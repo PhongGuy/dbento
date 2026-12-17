@@ -1,7 +1,7 @@
 //! The read-only re-run a whole-result export rests on, and which sessions are offered it.
 use super::{
     ARG_PRAGMAS, Availability, BARE_PRAGMAS, ExportCancel, ExportJob, ExportProgress,
-    export_statement, names_pragma, pragma_admitted, whole_result_export,
+    export_statement, names_pragma, pragma_admitted, result_count, whole_result_export,
 };
 use crate::export::{ExportCut, ExportError, ExportFormat, ExportOptions, ExportRefusal};
 use crate::session::ReadOnlyMode;
@@ -418,5 +418,47 @@ fn every_admitted_pragma_has_a_table_valued_function() {
     for name in ARG_PRAGMAS.iter().chain(BARE_PRAGMAS) {
         db.prepare(&format!("SELECT * FROM pragma_{name}"))
             .unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+}
+
+#[test]
+fn a_count_is_offered_where_an_export_is_except_on_document_and_key_value_stores() {
+    let levels = [
+        None,
+        Some(ReadOnlyEnforcement::BestEffort),
+        Some(ReadOnlyEnforcement::Database),
+    ];
+    let engines = [
+        Engine::Postgres,
+        Engine::Sqlite,
+        Engine::Mysql,
+        Engine::Duckdb,
+        Engine::Mssql,
+        Engine::Surrealdb,
+        Engine::Libsql,
+        Engine::Mongodb,
+        Engine::Redis,
+        Engine::Dynamodb,
+        Engine::S3,
+    ];
+    for engine in engines {
+        for level in levels {
+            for writes in [Writes::No, Writes::Yes, Writes::Unknown] {
+                let none = matches!(
+                    engine,
+                    Engine::Mongodb | Engine::Redis | Engine::Dynamodb | Engine::S3
+                );
+                let want = if none {
+                    Availability::NotEnforced
+                } else {
+                    whole_result_export(engine, level, writes)
+                };
+                assert_eq!(
+                    result_count(engine, level, writes),
+                    want,
+                    "{engine:?} {level:?} {writes:?}"
+                );
+            }
+        }
     }
 }
