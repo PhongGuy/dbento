@@ -34,6 +34,11 @@ const CELL_PADDING: Edges<Pixels> = Edges {
     left: px(8.),
 };
 
+/// The content width that makes a column `width` wide once the kit adds `CELL_PADDING`.
+fn without_cell_padding(width: Pixels) -> Pixels {
+    width - CELL_PADDING.left - CELL_PADDING.right
+}
+
 const MAX_TEXT_CHARS: usize = 256;
 const MAX_HEX_BYTES: usize = 32;
 
@@ -629,6 +634,19 @@ impl TableDelegate for ResultsDelegate {
             .paddings(CELL_PADDING)
             .width(width)
             .when(numeric_column(info), Column::text_right)
+    }
+
+    // A double-click on a header border fits the column like "Fit width"; the kit adds the
+    // cell padding back and reports the width as it does a drag, so it is recorded the same way.
+    fn fit_column(
+        &mut self,
+        col_ix: usize,
+        _window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Option<Pixels> {
+        let data = self.data(col_ix, cx)?;
+        let width = self.model.read(cx).fit_width(self.stmt, data, cx)?;
+        Some(without_cell_padding(width))
     }
 
     fn render_th(
