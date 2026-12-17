@@ -42,8 +42,13 @@ async fn calls(
         .expect("the stdio exchange finishes within 30 s")
 }
 
-fn structured(r: &CallToolResult) -> &Value {
-    r.structured_content.as_ref().expect("structured content")
+/// The JSON inside a result's single fenced text block.
+fn structured(r: &CallToolResult) -> Value {
+    let [block] = r.content.as_slice() else {
+        panic!("one content block: {r:?}")
+    };
+    let text = block.as_text().expect("a text block");
+    dbento_testkit::unfence(&text.text).1
 }
 
 #[tokio::test]
@@ -85,7 +90,8 @@ async fn execute_files_its_request_in_the_state_dirs_approvals_folder() {
         )],
     )
     .await;
-    let e = &structured(&r[0])["error"];
+    let body = structured(&r[0]);
+    let e = &body["error"];
     assert_eq!(e["code"], "approval_required", "{e}");
     let id = e["request_id"].as_str().expect("request_id");
     assert!(
@@ -127,7 +133,8 @@ async fn workspace_and_connection_flags_restrict_what_is_served() {
         ],
     )
     .await;
-    let names: Vec<&Value> = structured(&r[0])["connections"]
+    let list = structured(&r[0]);
+    let names: Vec<&Value> = list["connections"]
         .as_array()
         .unwrap()
         .iter()

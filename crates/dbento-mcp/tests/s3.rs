@@ -153,7 +153,7 @@ async fn hostile_keys_reach_the_text_block_escaped_and_round_trip_into_cat() {
             q(&format!("ls -r 's3://{}/hostile/'", s3.bucket())),
         )
         .await;
-    let structured = result.structured_content.clone().expect("structured");
+    let structured = unfence(&text(&result)).1;
     let block = text(&result);
     for raw in ['\u{202e}', '\u{85}', '\u{1b}'] {
         assert!(!block.contains(raw), "{raw:?} reached the text block raw");

@@ -66,7 +66,7 @@ async fn reads_a_saved_query_as_fenced_untrusted_text() {
     let result = server
         .call("read_saved_query", read("queries/lite/report.sql"))
         .await;
-    let r = result.structured_content.clone().expect("structured");
+    let r = unfence(&text(&result)).1;
     assert_eq!(
         r,
         json!({"path": "queries/lite/report.sql", "connection": "lite", "sql": sql, "truncated": false})

@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use dbento_core::MemoryStore;
 use dbento_mcp::{DbentoServer, McpOptions};
+pub use dbento_testkit::unfence;
 #[cfg(feature = "dynamodb")]
 use dbento_testkit::{DY_SECRET, DY_SECRET_VAR, DynamoDb};
 #[cfg(feature = "libsql")]
@@ -321,7 +322,7 @@ impl TestServer {
             .await
     }
 
-    /// Call `tool`, require success, and return its structured content.
+    /// Call `tool`, require success, and return the JSON inside its fenced text.
     pub async fn ok(&self, tool: &str, args: Value) -> Value {
         let result = self.call(tool, args).await;
         assert_ne!(
@@ -330,7 +331,7 @@ impl TestServer {
             "{tool} failed: {}",
             text(&result)
         );
-        result.structured_content.expect("structured content")
+        unfence(&text(&result)).1
     }
 
     /// Call `tool`, require an `isError` result, and return its `error` object.
@@ -342,7 +343,7 @@ impl TestServer {
             "{tool} succeeded: {}",
             text(&result)
         );
-        result.structured_content.expect("structured content")["error"].clone()
+        unfence(&text(&result)).1["error"].clone()
     }
 
     /// Start a call to `tool` without waiting for its result, so a test can cancel it.
@@ -369,28 +370,4 @@ pub fn text(result: &CallToolResult) -> String {
         .filter_map(|c| c.as_text().map(|t| t.text.clone()))
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-/// The nonce and the JSON inside a fenced text block; panics when the block is not fenced.
-pub fn unfence(text: &str) -> (String, Value) {
-    let mut lines = text.lines();
-    let warning = lines.next().expect("a warning line");
-    assert!(warning.contains("untrusted"), "{warning}");
-    let open = lines.next().expect("an opening tag");
-    let nonce = open
-        .strip_prefix("<untrusted-data-")
-        .and_then(|s| s.strip_suffix('>'))
-        .unwrap_or_else(|| panic!("not an opening tag: {open}"))
-        .to_owned();
-    let rest: Vec<&str> = lines.collect();
-    let (close, body) = rest.split_last().expect("a closing tag");
-    assert_eq!(
-        *close,
-        format!("</untrusted-data-{nonce}>"),
-        "the closing tag carries the opening nonce"
-    );
-    (
-        nonce,
-        serde_json::from_str(&body.join("\n")).expect("JSON inside the fence"),
-    )
 }
