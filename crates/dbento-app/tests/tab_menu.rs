@@ -2,6 +2,7 @@
 use std::path::PathBuf;
 
 use crate::support::{Opened, click_id, label_of, launched, opened, present, wait_real};
+use dbento_app::keymap::{SAVE_QUERY_KEYS, chip_keys};
 use dbento_core::RelationKind;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
@@ -214,5 +215,15 @@ fn a_script_tab_is_not_renamed(cx: &mut TestAppContext) {
     assert_eq!(
         label_of(cx, o.win, ("tab", 0usize)).as_deref(),
         Some("q.sql")
+    );
+}
+
+#[gpui_kit::test]
+fn save_as_query_shows_the_first_save_key(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    tab_menu(cx, &o, 0);
+    assert_eq!(
+        label_of(cx, o.win, "tab-menu-save-keys"),
+        Some(chip_keys(SAVE_QUERY_KEYS))
     );
 }
