@@ -14,21 +14,19 @@ use serde::Serialize;
 
 use crate::error::ToolError;
 
-/// A successful tool result: `T` as structured content plus the same JSON in a fenced text block.
+/// A successful tool result: `T` as JSON in one fenced text block, with no structured content.
 pub(crate) struct Fenced<T>(pub T);
 
 impl<T: Serialize> IntoCallToolResult for Fenced<T> {
     fn into_call_tool_result(self) -> Result<CallToolResponse, ErrorData> {
-        let value = match serde_json::to_value(&self.0) {
-            Ok(value) => value,
+        let json = match serde_json::to_string(&self.0) {
+            Ok(json) => json,
             Err(e) => {
                 return ToolError::new("internal", format!("result not serializable: {e}"))
                     .into_call_tool_result();
             }
         };
-        let mut result = CallToolResult::structured(value.clone());
-        result.content = vec![ContentBlock::text(fence(&value.to_string()))];
-        Ok(result.into())
+        Ok(CallToolResult::success(vec![ContentBlock::text(fence(&json))]).into())
     }
 }
 
@@ -150,7 +148,15 @@ mod tests {
             panic!("a complete result")
         };
         assert_eq!(result.is_error, Some(true));
-        let error = &result.structured_content.expect("structured")["error"];
+        assert!(result.structured_content.is_none(), "no structured copy");
+        let [block] = result.content.as_slice() else {
+            panic!("exactly one content block: {result:?}")
+        };
+        let fenced = &block.as_text().expect("a text block").text;
+        let lines: Vec<&str> = fenced.lines().collect();
+        let body: serde_json::Value =
+            serde_json::from_str(&lines[2..lines.len() - 1].join("\n")).expect("fenced JSON");
+        let error = &body["error"];
         assert_eq!(error["code"], "internal");
         assert!(
             !error["message"].as_str().unwrap().contains("payload"),

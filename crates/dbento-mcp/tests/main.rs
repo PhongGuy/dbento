@@ -13,6 +13,7 @@ mod common;
 mod derived;
 mod duckdb;
 mod dynamo;
+mod envelope;
 mod execute;
 mod execute_grant;
 mod execute_pg;

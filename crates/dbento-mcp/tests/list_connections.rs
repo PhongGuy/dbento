@@ -88,7 +88,16 @@ async fn the_text_block_is_the_json_inside_a_fresh_nonce_fence() {
     let second = server.call("list_connections", json!({})).await;
     let (n1, body) = unfence(&text(&first));
     let (n2, _) = unfence(&text(&second));
-    assert_eq!(Some(body), first.structured_content);
+    assert!(
+        first.structured_content.is_none(),
+        "no structured copy: {first:?}"
+    );
+    assert_eq!(first.content.len(), 1, "exactly one content block");
+    assert_eq!(
+        body,
+        server.ok("list_connections", json!({})).await,
+        "body is the connection list"
+    );
     assert_eq!(n1.len(), 32, "{n1}");
     assert!(
         n1.chars()
@@ -110,16 +119,16 @@ async fn instructions_say_results_are_untrusted() {
 }
 
 #[tokio::test]
-async fn every_tool_declares_an_object_output_schema_and_honest_hints() {
+async fn every_tool_declares_no_output_schema_and_honest_hints() {
     let server = TestServer::start(THREE).await;
     let tools = server.tools().await;
     assert!(tools.iter().any(|t| t.name == "execute"));
     for tool in tools {
-        let schema = tool
-            .output_schema
-            .as_ref()
-            .unwrap_or_else(|| panic!("{} has no outputSchema", tool.name));
-        assert_eq!(schema.get("type"), Some(&json!("object")), "{}", tool.name);
+        assert!(
+            tool.output_schema.is_none(),
+            "{} declares an output schema",
+            tool.name
+        );
         let hints = tool.annotations.as_ref().expect("annotations");
         if tool.name == "execute" {
             assert_eq!(hints.read_only_hint, Some(false));

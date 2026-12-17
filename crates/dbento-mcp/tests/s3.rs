@@ -153,7 +153,7 @@ async fn hostile_keys_reach_the_text_block_escaped_and_round_trip_into_cat() {
             q(&format!("ls -r 's3://{}/hostile/'", s3.bucket())),
         )
         .await;
-    let structured = result.structured_content.clone().expect("structured");
+    assert!(result.structured_content.is_none(), "no structured copy");
     let block = text(&result);
     for raw in ['\u{202e}', '\u{85}', '\u{1b}'] {
         assert!(!block.contains(raw), "{raw:?} reached the text block raw");
@@ -163,15 +163,19 @@ async fn hostile_keys_reach_the_text_block_escaped_and_round_trip_into_cat() {
         "{block}"
     );
     let (_, parsed) = unfence(&block);
-    assert_eq!(parsed, structured, "the escapes decode to the exact keys");
     let bidi = "hostile/bidi\u{202e}txt.exe";
-    let keys: Vec<&str> = structured["rows"]
+    let keys: Vec<&str> = parsed["rows"]
         .as_array()
         .unwrap()
         .iter()
         .map(|r| r[1].as_str().unwrap())
         .collect();
-    assert!(keys.contains(&bidi), "{keys:?}");
+    for key in dbento_testkit::HOSTILE_KEYS {
+        assert!(
+            keys.contains(&key),
+            "the escapes decode to the exact key {key:?}: {keys:?}"
+        );
+    }
     let quoted = dbento_core::quote_literal(
         dbento_core::Engine::S3,
         &format!("s3://{}/{bidi}", s3.bucket()),

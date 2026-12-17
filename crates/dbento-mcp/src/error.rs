@@ -354,11 +354,9 @@ impl ToolError {
 
 impl IntoCallToolResult for ToolError {
     fn into_call_tool_result(self) -> Result<CallToolResponse, ErrorData> {
-        // A message can quote database text, so the readable copy is fenced like any result.
-        let value = self.to_value();
-        let mut result = CallToolResult::structured_error(value.clone());
-        result.content = vec![ContentBlock::text(fence(&value.to_string()))];
-        Ok(result.into())
+        // A message can quote database text, so the error is one fenced text block like any result.
+        let text = fence(&self.to_value().to_string());
+        Ok(CallToolResult::error(vec![ContentBlock::text(text)]).into())
     }
 }
 

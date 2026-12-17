@@ -28,7 +28,7 @@ pub(crate) struct ReadArgs {
 }
 
 /// `list_saved_queries` output.
-#[derive(Serialize, JsonSchema)]
+#[derive(Serialize)]
 pub(crate) struct SavedList {
     /// The saved queries sorted by path.
     queries: Vec<SavedEntry>,
@@ -37,7 +37,7 @@ pub(crate) struct SavedList {
 }
 
 /// One saved query file.
-#[derive(Serialize, JsonSchema)]
+#[derive(Serialize)]
 struct SavedEntry {
     /// The path relative to the workspace folder, starting with `queries/`.
     path: String,
@@ -47,7 +47,7 @@ struct SavedEntry {
 }
 
 /// `read_saved_query` output.
-#[derive(Serialize, JsonSchema)]
+#[derive(Serialize)]
 pub(crate) struct SavedText {
     /// The path as asked for.
     path: String,
