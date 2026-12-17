@@ -1,12 +1,13 @@
 //! Files the operating system asks the app to open: URL decoding, the queue and its drain.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::support;
 use dbento_app::app::{AppPaths, SavedState};
 use dbento_app::launch::Target;
 use dbento_app::os_open::{self, OpenQueue, file_url_path, launch_target};
 use dbento_app::persist::save_json;
-use gpui_kit::TestAppContext;
+use dbento_app::shell::Shell;
+use gpui_kit::{Entity, TestAppContext};
 
 #[cfg(unix)]
 #[test]
@@ -75,7 +76,8 @@ fn a_callback_with_nothing_usable_queues_nothing() {
 
 #[test]
 fn a_queued_file_wins_over_the_command_line_and_the_last_workspace() {
-    let (p, w) = (PathBuf::from("/q/app.sqlite"), PathBuf::from("/w"));
+    let d = tempfile::tempdir().unwrap();
+    let (p, w) = (support::app_sqlite(d.path()), PathBuf::from("/w"));
     assert_eq!(
         launch_target(None, Some(p.clone())),
         Some(Target::File(p.clone()))
@@ -89,6 +91,98 @@ fn a_queued_file_wins_over_the_command_line_and_the_last_workspace() {
         Some(Target::Workspace(w))
     );
     assert_eq!(launch_target(None, None), None);
+}
+
+#[test]
+fn a_queued_folder_opens_as_a_workspace() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().to_path_buf();
+    assert_eq!(
+        launch_target(None, Some(dir.clone())),
+        Some(Target::Workspace(dir.clone()))
+    );
+    let file = Target::File(PathBuf::from("/cli/app.sqlite"));
+    assert_eq!(
+        launch_target(Some(file), Some(dir.clone())),
+        Some(Target::Workspace(dir))
+    );
+}
+
+#[test]
+fn a_queued_path_that_is_gone_is_refused_for_the_command_line() {
+    let d = tempfile::tempdir().unwrap();
+    let gone = d.path().join("gone.sqlite");
+    let w = Target::Workspace(PathBuf::from("/w"));
+    assert_eq!(launch_target(Some(w.clone()), Some(gone.clone())), Some(w));
+    assert_eq!(launch_target(None, Some(gone)), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_queued_path_that_is_neither_file_nor_folder_is_refused() {
+    let d = tempfile::tempdir().unwrap();
+    let socket = d.path().join("s.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let w = Target::Workspace(PathBuf::from("/w"));
+    assert_eq!(launch_target(Some(w.clone()), Some(socket)), Some(w));
+}
+
+#[gpui_kit::test]
+fn a_folder_queued_before_start_opens_as_the_workspace(cx: &mut TestAppContext) {
+    support::init(cx);
+    support::init_tokio(cx);
+    let (fx, files) = (support::fixture("", ""), tempfile::tempdir().unwrap());
+    let q = OpenQueue::new();
+    q.push(fx.dir.path().into());
+    let target = launch_target(None, q.take_latest());
+    let (_, shell) = support::start(cx, support::services(files.path()), target).unwrap();
+    assert_eq!(workspace_dir(cx, &shell), Some(real(fx.dir.path())));
+    assert!(shell.read_with(cx, |s, _| s.file().is_none()));
+}
+
+#[gpui_kit::test]
+fn a_drain_opens_a_folder_as_the_running_window_s_workspace(cx: &mut TestAppContext) {
+    let o = support::launched(cx, "", "");
+    let other = support::fixture("", "");
+    let q = OpenQueue::new();
+    let shell = o.shell.clone();
+    cx.update(|cx| {
+        os_open::install(q.clone(), cx);
+        os_open::attach(o.win, &shell, cx);
+    });
+    q.push(other.dir.path().into());
+    cx.update(os_open::drain);
+    cx.run_until_parked();
+    assert_eq!(workspace_dir(cx, &o.shell), Some(real(other.dir.path())));
+    assert!(o.shell.read_with(cx, |s, _| s.file().is_none()));
+}
+
+#[gpui_kit::test]
+fn a_drain_refuses_a_path_that_is_gone(cx: &mut TestAppContext) {
+    let o = support::launched(cx, "", "");
+    let q = OpenQueue::new();
+    let shell = o.shell.clone();
+    cx.update(|cx| {
+        os_open::install(q.clone(), cx);
+        os_open::attach(o.win, &shell, cx);
+    });
+    q.push(o.fx.dir.path().join("gone.sqlite"));
+    cx.update(os_open::drain);
+    cx.run_until_parked();
+    assert_eq!(workspace_dir(cx, &o.shell), Some(real(o.fx.dir.path())));
+    assert!(o.shell.read_with(cx, |s, _| s.file().is_none()));
+    assert!(
+        !support::present(cx, o.win, "confirm-dialog"),
+        "refused without a question"
+    );
+}
+
+fn workspace_dir(cx: &mut TestAppContext, shell: &Entity<Shell>) -> Option<PathBuf> {
+    shell.read_with(cx, |s, _| s.workspace().map(|w| w.dir().to_path_buf()))
+}
+
+fn real(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap()
 }
 
 #[gpui_kit::test]

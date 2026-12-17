@@ -83,7 +83,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Launch, LaunchE
 
 /// Tells a folder from a file and makes the path absolute now, before anything can change
 /// the working directory. It is not canonicalized, so a symlink keeps the name it was given.
-fn target(path: PathBuf) -> Result<Target, LaunchError> {
+/// A path that is gone, or is neither a regular file nor a folder, is refused.
+pub fn target(path: PathBuf) -> Result<Target, LaunchError> {
     let abs = std::path::absolute(&path)
         .map_err(|e| LaunchError::Unresolvable(path.clone(), e.to_string()))?;
     match std::fs::metadata(&abs) {
