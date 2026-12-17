@@ -124,6 +124,10 @@ async fn every_tool_declares_an_object_output_schema_and_honest_hints() {
         if tool.name == "execute" {
             assert_eq!(hints.read_only_hint, Some(false));
             assert_eq!(hints.destructive_hint, Some(true));
+        } else if tool.name == "set_limits" {
+            assert_eq!(hints.read_only_hint, Some(false));
+            assert_eq!(hints.destructive_hint, Some(false));
+            assert_eq!(hints.idempotent_hint, Some(true));
         } else {
             assert_eq!(hints.read_only_hint, Some(true), "{}", tool.name);
         }

@@ -29,7 +29,7 @@ use crate::fence::{Fenced, caught};
 use crate::query::{QueryArgs, QueryResult};
 use crate::saved::{ReadArgs, SavedList, SavedText};
 use crate::session::{Opened, effective_timeout, listed_level, until_cancelled};
-use crate::tuning::{LimitsArgs, LimitsView, Tuned, resolve_timeout};
+use crate::tuning::{LimitsArgs, LimitsView, SetLimitsArgs, Tuned, resolve_timeout};
 use crate::{McpError, McpOptions};
 
 /// What the client is told at the handshake, before it calls any tool.
@@ -646,6 +646,31 @@ impl DbentoServer {
         Parameters(args): Parameters<LimitsArgs>,
     ) -> Result<Fenced<LimitsView>, ToolError> {
         crate::tuning::get(self, args).await.map(Fenced)
+    }
+
+    #[tool(
+        description = "Change the limits a `query` runs under, for this session only: \
+                       `default_rows`, `max_rows`, `byte_budget`, `cell_cut` and `timeout_ms`. \
+                       Tuning is off unless the user enabled it, and stays within what the \
+                       user allows: no value above its ceiling, no change to a locked limit, \
+                       only tightening on a connection tagged production, and a timeout that \
+                       can only be shortened. Name a `connection` to change only its limits. \
+                       Every value is checked first; a refused call changes nothing. A refusal \
+                       other than `invalid_value` or `no_connection` is the user's setting: do \
+                       not retry it. Answers like `get_limits`.",
+        output_schema = schema_for_output::<LimitsView>(),
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn set_limits(
+        &self,
+        Parameters(args): Parameters<SetLimitsArgs>,
+    ) -> Result<Fenced<LimitsView>, ToolError> {
+        crate::tuning::set(self, args).await.map(Fenced)
     }
 
     #[tool(

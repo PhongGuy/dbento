@@ -1,10 +1,8 @@
 //! Values an AI tuned for its own session, and the limits they resolve to under the
 //! workspace's policy.
 
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::collections::{BTreeMap, HashMap};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dbento_core::ai_policy::{Limit, WorkspacePolicy};
 use schemars::JsonSchema;
@@ -224,6 +222,156 @@ pub(crate) async fn get(server: &DbentoServer, args: LimitsArgs) -> Result<Limit
     };
     drop(tuned);
     Ok(limits)
+}
+
+/// `set_limits` input: the limits to change and, optionally, the one connection they apply to.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SetLimitsArgs {
+    /// The connection's name, as `list_connections` gives it; omit it to change the limits
+    /// for every connection that has no tuned value of its own.
+    connection: Option<String>,
+    /// Rows a `query` returns when it passes no `max_rows`.
+    default_rows: Option<u64>,
+    /// The most rows a `query` returns, whatever it asks for.
+    max_rows: Option<u64>,
+    /// About how many bytes of cells a result holds before it is cut.
+    byte_budget: Option<u64>,
+    /// The length a single cell is cut at.
+    cell_cut: Option<u64>,
+    /// The statement timeout in milliseconds; it can only be shortened.
+    timeout_ms: Option<u64>,
+}
+
+impl SetLimitsArgs {
+    /// The values asked for, in `Limit::ALL` order, so a refusal names the same limit first
+    /// every time.
+    fn requested(&self) -> Vec<(Limit, u64)> {
+        Limit::ALL
+            .into_iter()
+            .filter_map(|limit| {
+                let value = match limit {
+                    Limit::DefaultRows => self.default_rows,
+                    Limit::MaxRows => self.max_rows,
+                    Limit::ByteBudget => self.byte_budget,
+                    Limit::CellCut => self.cell_cut,
+                    Limit::Timeout => self.timeout_ms,
+                    _ => None,
+                };
+                value.map(|v| (limit, v))
+            })
+            .collect()
+    }
+}
+
+/// A refusal only the user can lift, worded so the AI does not try again.
+fn refusal(code: &'static str, reason: String) -> ToolError {
+    ToolError::new(
+        code,
+        format!("{reason}; do not retry; ask the user to change it in Dbento's AI settings."),
+    )
+}
+
+/// Checks every requested value against the policy and, only when all pass, stores them in
+/// one step and answers with the limits now in force. A refused call changes nothing.
+pub(crate) async fn set(
+    server: &DbentoServer,
+    args: SetLimitsArgs,
+) -> Result<LimitsView, ToolError> {
+    let conn = match &args.connection {
+        Some(name) => Some(server.find(name).await?.conn),
+        None => None,
+    };
+    let requested = args.requested();
+    if requested.is_empty() {
+        return Err(ToolError::new(
+            "invalid_value",
+            "name at least one of default_rows, max_rows, byte_budget, cell_cut or timeout_ms"
+                .to_owned(),
+        ));
+    }
+    if let Some(&(limit, _)) = requested.iter().find(|&&(l, v)| v < l.floor()) {
+        return Err(ToolError::new(
+            "invalid_value",
+            format!("{} must be at least {}", limit.request_key(), limit.floor()),
+        ));
+    }
+    let policy = server.policy().await;
+    if !policy.enabled() {
+        return Err(refusal(
+            "tuning_off",
+            "the user has not let the AI tune its query limits in this workspace".to_owned(),
+        ));
+    }
+    if let Some(&(limit, _)) = requested.iter().find(|&&(l, _)| policy.locked(l)) {
+        return Err(refusal(
+            "locked",
+            format!("the user locked {}", limit.request_key()),
+        ));
+    }
+    for &(limit, value) in &requested {
+        if let Some(ceiling) = policy.ceiling(limit).filter(|&c| value > c) {
+            return Err(refusal(
+                "above_ceiling",
+                format!(
+                    "{} {value} is above the user's ceiling of {ceiling}",
+                    limit.request_key()
+                ),
+            )
+            .with_ceiling(ceiling));
+        }
+    }
+    if let Some(c) = conn.as_ref().filter(|c| c.is_production()) {
+        let loosened = requested.iter().find_map(|&(limit, value)| {
+            limit
+                .default_value()
+                .filter(|&today| value > today)
+                .map(|today| (limit, today))
+        });
+        if let Some((limit, today)) = loosened {
+            return Err(refusal(
+                "loosen_on_production",
+                format!(
+                    "connection {:?} is tagged production, where {} can only be tightened, \
+                     to at most {today}",
+                    c.name(),
+                    limit.request_key()
+                ),
+            ));
+        }
+    }
+    let base = u64::try_from(server.base_timeout(conn.as_ref()).as_millis()).unwrap_or(u64::MAX);
+    if let Some(&(_, value)) = requested
+        .iter()
+        .find(|&&(l, v)| l == Limit::Timeout && v > base)
+    {
+        return Err(refusal(
+            "timeout_tighten_only",
+            format!(
+                "timeout_ms {value} is above the statement timeout of {base} ms, which can only be shortened"
+            ),
+        ));
+    }
+    let at_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    {
+        let mut tuned = server.tuned();
+        let scope = match &conn {
+            Some(c) => tuned.connection_mut(c.name()),
+            None => &mut tuned.session,
+        };
+        for &(limit, value) in &requested {
+            scope.set(limit, value, at_ms);
+        }
+    }
+    get(
+        server,
+        LimitsArgs {
+            connection: args.connection,
+        },
+    )
+    .await
 }
 
 #[cfg(test)]
