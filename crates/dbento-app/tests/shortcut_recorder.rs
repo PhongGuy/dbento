@@ -5,13 +5,17 @@ use crate::support::{self, Opened, click_id, opened, present};
 use dbento_app::key_record::Rejection;
 use dbento_app::keymap;
 use dbento_app::keymap::CloseTab;
+use dbento_app::keymap::{NEW_TAB_KEYS, chip_keys};
 use dbento_app::settings_dialog::{RecordSlot, SettingsView};
 use dbento_app::settings_index::SettingsPage;
+use dbento_app::settings_store;
+use dbento_app::theme::Appearance;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AppContext as _, Capslock, Entity, Modifiers, ModifiersChangedEvent, PlatformInput,
     TestAppContext,
 };
+use gpui_kit::{Bounds, WindowBounds, WindowOptions, point, px, size};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -391,4 +395,176 @@ fn a_kit_key_names_text_fields_and_lists(cx: &mut TestAppContext) {
     );
     let hint = label_of(cx, r.o.win, "settings-key-tabs.new-hint").unwrap();
     assert!(hint.contains("text fields and lists"), "{hint}");
+}
+
+#[gpui_kit::test]
+fn an_idle_row_shows_chips_add_and_remove_but_no_reset(cx: &mut TestAppContext) {
+    let r = rec(cx);
+    search(cx, &r, "tabs.new");
+    let id = |part: &str| format!("settings-key-tabs.new-{part}");
+    assert_eq!(
+        label_of(cx, r.o.win, id("chip-0")),
+        Some(chip_keys(NEW_TAB_KEYS))
+    );
+    assert!(!present(cx, r.o.win, id("chip-1")));
+    assert!(present(cx, r.o.win, id("add")));
+    assert!(present(cx, r.o.win, id("remove")));
+    assert!(!present(cx, r.o.win, id("reset")));
+    assert!(!present(cx, r.o.win, id("recorder")));
+}
+
+#[gpui_kit::test]
+fn clicking_a_chip_in_the_results_records_its_replacement(cx: &mut TestAppContext) {
+    let r = rec(cx);
+    search(cx, &r, "tabs.new");
+    let id = |part: &str| format!("settings-key-tabs.new-{part}");
+    click_id(cx, r.o.win, id("chip-0"));
+    assert_eq!(recording_id(cx, &r), Some("tabs.new"));
+    assert!(present(cx, r.o.win, id("recorder")));
+    assert!(!present(cx, r.o.win, id("chip-0")));
+    press(cx, &r.o, "a");
+    assert_eq!(
+        label_of(cx, r.o.win, id("hint")).as_deref(),
+        Some("Add Ctrl or Alt")
+    );
+    press(cx, &r.o, "ctrl-alt-t");
+    press(cx, &r.o, "enter");
+    assert_eq!(json_of(&r), json!({"tabs.new": ["secondary-alt-t"]}));
+    assert_eq!(
+        label_of(cx, r.o.win, id("chip-0")),
+        Some(chip_keys("secondary-alt-t"))
+    );
+    assert!(present(cx, r.o.win, id("saved")));
+    assert!(present(cx, r.o.win, id("reset")));
+    click_id(cx, r.o.win, id("add"));
+    assert!(
+        !present(cx, r.o.win, id("saved")),
+        "starting a recording clears Saved"
+    );
+}
+
+#[gpui_kit::test]
+fn reset_removes_the_entry_and_remove_unbinds(cx: &mut TestAppContext) {
+    let r = rec(cx);
+    std::fs::write(path(&r), r#"{"nope.z": ["f1"], "tabs.new": ["f9"]}"#).unwrap();
+    cx.update(|cx| {
+        keymap::reload(cx);
+    });
+    search(cx, &r, "tabs.new");
+    let id = |part: &str| format!("settings-key-tabs.new-{part}");
+    click_id(cx, r.o.win, id("reset"));
+    assert_eq!(json_of(&r), json!({"nope.z": ["f1"]}));
+    assert_eq!(
+        label_of(cx, r.o.win, id("chip-0")),
+        Some(chip_keys(NEW_TAB_KEYS))
+    );
+    assert!(!present(cx, r.o.win, id("reset")));
+    click_id(cx, r.o.win, id("remove"));
+    assert_eq!(json_of(&r), json!({"nope.z": ["f1"], "tabs.new": []}));
+    assert!(!present(cx, r.o.win, id("chip-0")));
+    assert!(!present(cx, r.o.win, id("remove")));
+    assert!(present(cx, r.o.win, id("add")));
+    let n = keymap::command_ids()
+        .iter()
+        .position(|c| *c == "tabs.new")
+        .unwrap();
+    assert!(present(
+        cx,
+        r.o.win,
+        format!("settings-keymap-command-{n}-unbound")
+    ));
+}
+
+#[gpui_kit::test]
+fn a_context_split_row_is_read_only_until_overridden(cx: &mut TestAppContext) {
+    let r = rec(cx);
+    search(cx, &r, "record.commit_field");
+    let id = |part: &str| format!("settings-key-record.commit_field-{part}");
+    assert!(present(cx, r.o.win, id("chip-0")));
+    assert!(!present(cx, r.o.win, id("add")));
+    assert!(!present(cx, r.o.win, id("remove")));
+    click_id(cx, r.o.win, id("chip-0"));
+    assert_eq!(recording_id(cx, &r), None);
+    // Once the file overrides the id its keys are uniform, so the row records.
+    std::fs::write(path(&r), r#"{"record.commit_field": ["secondary-enter"]}"#).unwrap();
+    cx.update(|cx| {
+        keymap::reload(cx);
+    });
+    assert!(present(cx, r.o.win, id("add")));
+    start(cx, &r, "record.commit_field", RecordSlot::Add);
+    assert_eq!(recording_id(cx, &r), Some("record.commit_field"));
+}
+
+#[gpui_kit::test]
+fn without_a_config_folder_the_keys_are_read_only(cx: &mut TestAppContext) {
+    support::init(cx);
+    let _store = cx.update(|cx| settings_store::install(None, Appearance::System, cx));
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(0.), px(0.)),
+            size(px(640.), px(1000.)),
+        ))),
+        ..Default::default()
+    };
+    let (win, view) =
+        support::open_window(cx, options, |w, cx| cx.new(|cx| SettingsView::new(w, cx))).unwrap();
+    cx.update_window(win, |_, w, cx| {
+        view.update(cx, |v, cx| v.set_query("tabs.new", w, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(present(cx, win, "settings-key-tabs.new-chip-0"));
+    for part in ["add", "remove", "reset"] {
+        assert!(
+            !present(cx, win, format!("settings-key-tabs.new-{part}")),
+            "{part}"
+        );
+    }
+    cx.update_window(win, |_, w, cx| {
+        view.update(cx, |v, cx| {
+            v.start_recording("tabs.new", RecordSlot::Add, w, cx)
+        })
+    })
+    .unwrap();
+    assert!(view.read_with(cx, |v, _| v.recording().is_none()));
+}
+
+#[gpui_kit::test]
+fn the_keyboard_page_says_some_keys_never_reach_the_app(cx: &mut TestAppContext) {
+    let r = rec(cx);
+    click_id(cx, r.o.win, "settings-nav-keyboard");
+    assert_eq!(
+        label_of(cx, r.o.win, "settings-keymap-os-hint").as_deref(),
+        Some("Some keys are taken by the system or window manager before Dbento sees them.")
+    );
+}
+
+#[gpui_kit::test]
+fn moving_focus_away_cancels_the_recording(cx: &mut TestAppContext) {
+    let r = rec(cx);
+    // GPUI reports no blur in an inactive window, and test windows open inactive.
+    cx.update_window(r.o.win, |_, w, _| w.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    assert!(
+        cx.update_window(r.o.win, |_, w, _| w.is_window_active())
+            .unwrap()
+    );
+    start(cx, &r, "tabs.new", RecordSlot::Add);
+    press(cx, &r.o, "ctrl-alt-9");
+    assert_eq!(captured(cx, &r).as_deref(), Some("secondary-alt-9"));
+    let view = r.view.clone();
+    cx.update_window(r.o.win, |_, w, cx| {
+        view.update(cx, |v, cx| v.focus_search(w, cx));
+        w.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        recording_id(cx, &r),
+        None,
+        "the blur cancelled the recording"
+    );
+    assert!(!present(cx, r.o.win, "settings-key-tabs.new-recorder"));
+    assert!(file(&r).is_none(), "a blur writes nothing");
 }

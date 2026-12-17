@@ -801,12 +801,25 @@ impl SettingsView {
             .into_any_element()
     }
 
-    // Every command id with its effective keys (read-only), under a subheading.
+    // Every command id with its keys and their recorder, under a subheading and a note that
+    // the OS may take a key before the app ever sees it.
     fn command_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let os_hint =
+            "Some keys are taken by the system or window manager before Dbento sees them.";
         let mut rows = vec![
             ui::section_label("Commands", cx)
                 .pt_4()
                 .pb_1()
+                .into_any_element(),
+            div()
+                .id("settings-keymap-os-hint")
+                .role(Role::Label)
+                .aria_label(os_hint)
+                .test_support()
+                .pb_1()
+                .text_xs()
+                .text_color(theme::dim(cx))
+                .child(os_hint)
                 .into_any_element(),
         ];
         for (n, (id, label, keys)) in keymap::commands(cx).iter().enumerate() {
@@ -819,7 +832,7 @@ impl SettingsView {
     fn command_row(
         &self,
         n: usize,
-        id: &str,
+        id: &'static str,
         label: &str,
         keys: &[SharedString],
         cx: &mut Context<Self>,
