@@ -4,6 +4,7 @@
 use dbento_core::EditValue;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, RopeExt as _, Textarea, TextareaState};
+use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -17,6 +18,7 @@ use crate::record::{
     DOCUMENT_CAP, Marker, RecordField, Was, capped_document, display_text, edit_text,
     edits_as_bytes, more_fields_text, parse_edit, record_at, record_fields,
 };
+use crate::scroll::ScrollArea as _;
 use crate::staged::{self, GridRow};
 use crate::tab_model::{SaveState, TabModel};
 use crate::{theme, ui};
@@ -677,12 +679,12 @@ impl Render for RecordForm {
                     .test_support()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
                     .px_3()
                     .py(px(6.))
                     .font_family(mono)
                     .text_size(mono_size)
-                    .child(text),
+                    .child(text)
+                    .scrolls(ScrollbarAxis::Vertical),
             );
         }
         let lines: Vec<_> = fields.into_iter().map(|f| self.field(f, cx)).collect();
@@ -758,10 +760,10 @@ impl Render for RecordForm {
                     .id(self.id("fields"))
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
                     .when(deleted, |d| d.bg(theme::edit_deleted(cx)).line_through())
                     .children(lines)
-                    .children(more),
+                    .children(more)
+                    .scrolls(ScrollbarAxis::Vertical),
             )
     }
 }

@@ -7,6 +7,7 @@ use std::time::SystemTime;
 
 use dbento_core::{ApprovalRequest, Decision, GrantState, display_sql};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     ClipboardItem, Context, ElementId, EventEmitter, InteractiveElement, IntoElement,
@@ -15,6 +16,7 @@ use gpui_kit::{
 };
 
 use crate::approvals::{CliPath, Countdown, cli_hint, connect_command, countdown};
+use crate::scroll::ScrollArea as _;
 use crate::status_bar::first_line;
 use crate::{theme, ui};
 
@@ -287,7 +289,6 @@ impl Render for ApprovalsPanel {
             .min_h_0()
             .flex()
             .flex_col()
-            .overflow_y_scroll()
             .child(section("Waiting for you"))
             .children(pending)
             .children(no_pending)
@@ -295,7 +296,8 @@ impl Render for ApprovalsPanel {
             .children(decided)
             .children(no_decided)
             .child(section("Connect an AI client"))
-            .children(connect);
+            .children(connect)
+            .scrolls(ScrollbarAxis::Vertical);
         div()
             .id("approvals-panel")
             .test_support()

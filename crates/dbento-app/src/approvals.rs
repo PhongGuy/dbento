@@ -11,6 +11,7 @@ use dbento_core::{
 };
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Placement, WindowExt, h_flex, v_flex,
 };
@@ -20,6 +21,7 @@ use gpui_kit::{
 };
 
 use crate::confirm::{DIALOG_WIDTH, dialog_top, footer, frame, title_row};
+use crate::scroll::ScrollArea as _;
 use crate::sidebar::tag_color;
 use crate::ui::{Notice, NoticeKind};
 use crate::{theme, ui};
@@ -631,7 +633,6 @@ pub fn ask_approval(
                                         .id("approval-sql-scroll")
                                         .test_support()
                                         .max_h(px(240.))
-                                        .overflow_y_scroll()
                                         .mt_1()
                                         .p_2()
                                         .rounded(radius)
@@ -644,7 +645,8 @@ pub fn ask_approval(
                                                 .text_color(cx.theme().foreground)
                                                 .font_family(mono)
                                                 .text_size(mono_size),
-                                        ),
+                                        )
+                                        .scrolls(ScrollbarAxis::Vertical),
                                 )
                                 .child(text("approval-sql-lines", lines.clone()).text_color(dim))
                                 // Enter here reaches the dialog's on_ok, which answers nothing.

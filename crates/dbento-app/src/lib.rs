@@ -74,6 +74,7 @@ pub mod run_target;
 #[allow(missing_docs)]
 pub mod runner;
 pub mod schema_tree;
+pub mod scroll;
 pub mod settings;
 pub mod settings_dialog;
 pub mod settings_index;

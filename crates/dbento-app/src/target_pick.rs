@@ -2,6 +2,7 @@
 //! through the dialog's last button.
 
 use gpui_kit::component::button::Button;
+use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -10,6 +11,7 @@ use gpui_kit::{
 };
 
 use crate::confirm::{DIALOG_WIDTH, dialog_top, footer, frame, sql_box, sql_preview, title_row};
+use crate::scroll::ScrollArea as _;
 use crate::ui;
 
 /// One headed group of target rows.
@@ -153,8 +155,8 @@ pub fn pick_target(
                                         .id("target-list")
                                         .gap_2()
                                         .max_h(px(240.))
-                                        .overflow_y_scroll()
-                                        .children(groups),
+                                        .children(groups)
+                                        .scrolls(ScrollbarAxis::Vertical),
                                 ),
                         )
                         .child(footer(cx).child(div().flex_1()).child(choose).child(cancel)),

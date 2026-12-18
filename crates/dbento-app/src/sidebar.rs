@@ -51,6 +51,7 @@ use crate::schema_tree::{
     group_title, index_select_sql, insert_sql, node_connection, object_group_title,
     offers_definition, qualified_name, select_text,
 };
+use crate::scroll::scroll_list;
 use crate::ui::{self, Icons, Notice, NoticeKind};
 use crate::{settings, theme, tokio_bridge};
 
@@ -2594,9 +2595,8 @@ impl Render for Sidebar {
             self.rows.len(),
             cx.processor(|this, range: Range<usize>, _, cx| this.render_rows(range, cx)),
         )
-        .track_scroll(&self.scroll)
-        .test_support()
         .size_full();
+        let list = scroll_list(list, &self.scroll);
         // Rows take a drag first, so the body only sees drops in gaps and below the rows.
         let body = div()
             .id("explorer-body")

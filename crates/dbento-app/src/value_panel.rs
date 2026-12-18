@@ -12,12 +12,14 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, EntityId, EventEmitter, Hsla, ImageSource,
     InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, PathPromptOptions, Render,
     RenderImage, Role, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    Subscription, Task, TestSupportExt as _, Window, div, img, px, uniform_list,
+    Subscription, Task, TestSupportExt as _, UniformListScrollHandle, Window, div, img, px,
+    uniform_list,
 };
 
 use crate::objects::size_words;
 use crate::query_tab::QueryTab;
 use crate::results_pane::CursorCell;
+use crate::scroll::scroll_list;
 use crate::shell::panel_box;
 use crate::staged::{GridRow, cell_of};
 use crate::tab_model::{SaveState, TabModel};
@@ -195,6 +197,7 @@ pub struct ValuePanel {
     file_error: Option<String>,
     // The outside state as last rendered.
     drawn: Outside,
+    hex_scroll: UniformListScrollHandle,
     _prepare: Option<Task<()>>,
     _follows: Vec<Subscription>,
 }
@@ -225,6 +228,7 @@ impl ValuePanel {
             format_error: None,
             file_error: None,
             drawn: Outside::default(),
+            hex_scroll: UniformListScrollHandle::new(),
             _prepare: None,
             _follows: Vec::new(),
         }
@@ -1340,14 +1344,16 @@ impl ValuePanel {
                         .h_full(),
                 )
                 .into_any_element(),
-            (Some(ValueTab::Hex), _) => uniform_list(
-                "value-panel-hex",
-                hex_row_count(p.bytes.as_ref().map_or(0, Vec::len)),
-                cx.processor(|this, range: Range<usize>, _, cx| this.hex_rows(range, cx)),
+            (Some(ValueTab::Hex), _) => scroll_list(
+                uniform_list(
+                    "value-panel-hex",
+                    hex_row_count(p.bytes.as_ref().map_or(0, Vec::len)),
+                    cx.processor(|this, range: Range<usize>, _, cx| this.hex_rows(range, cx)),
+                )
+                .flex_1()
+                .min_h_0(),
+                &self.hex_scroll,
             )
-            .test_support()
-            .flex_1()
-            .min_h_0()
             .into_any_element(),
             (Some(ValueTab::Image), _) => self.image_view(p, cx),
             (Some(ValueTab::Text | ValueTab::Json) | None, _) => {
