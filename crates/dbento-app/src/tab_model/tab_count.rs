@@ -1,7 +1,7 @@
 //! The result count: which shown result offers Count, why one is off, the running count and
 //! how it ended. A child module, so it reads `TabModel`'s private state.
 
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use dbento_core::export::{Availability, CountError, CountJob, CountSummary, result_count};
 use dbento_core::{Engine, Writes};
@@ -32,8 +32,12 @@ pub enum CountState {
         rows: u64,
         /// Result sets after the counted one.
         extra_results: u32,
+        /// When the count ended.
+        at: SystemTime,
+        /// Counted before a commit this tab made since.
+        stale: bool,
     },
-    /// Why it gave no total; a timeout reads "timed out: at least N rows".
+    /// Why it gave no total; a timeout reads "timed out after N rows".
     Failed(String),
     /// Cancelled; 0 for a browse, whose one `count(*)` has no partial figure.
     Cancelled {
@@ -259,6 +263,8 @@ impl TabModel {
             Ok(s) => CountState::Done {
                 rows: s.rows,
                 extra_results: s.extra_results,
+                at: SystemTime::now(),
+                stale: false,
             },
             Err(CountFailed::Count(CountError::Cancelled { rows })) => CountState::Cancelled {
                 at_least: if scalar { 0 } else { rows },
@@ -267,7 +273,7 @@ impl TabModel {
                 CountState::Failed("timed out".to_owned())
             }
             Err(CountFailed::Count(CountError::TimedOut { rows })) => {
-                CountState::Failed(format!("timed out: at least {}", format_rows(rows)))
+                CountState::Failed(format!("timed out after {}", format_rows(rows)))
             }
             Err(CountFailed::SessionReopened) => {
                 CountState::Failed(COUNT_SESSION_REOPENED.to_owned())

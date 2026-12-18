@@ -560,6 +560,10 @@ pub struct TabModel {
     append: Option<Append>,
     /// Committed updates waiting for the commit's re-run to start.
     kept_next: Vec<KeptRow>,
+    /// The first result's count before a commit, waiting for the commit's re-run to start.
+    count_next: Option<CountState>,
+    /// That count, taken by the commit's re-run for its first result.
+    count_carry: Option<CountState>,
     /// The tab's manual transaction: mode, last report and idle clock.
     txn: TabTxn,
     /// The wall clock the idle rollback reads.
@@ -763,6 +767,8 @@ impl TabModel {
             discards: 0,
             append: None,
             kept_next: Vec::new(),
+            count_next: None,
+            count_carry: None,
             txn: TabTxn::new(mode),
             clock: txn::system_clock(),
             txn_ticker: None,
@@ -937,6 +943,8 @@ impl TabModel {
         // Only the commit's own re-run checks its candidates; any other run drops them.
         self.kept.clear();
         self.kept_check = std::mem::take(&mut self.kept_next);
+        // Likewise only the commit's browse re-run keeps the count it had, marked stale.
+        self.count_carry = self.count_next.take().filter(|_| self.browse.is_some());
         self.confirm = None;
         self.paused = None;
         self.pulling = false;
@@ -2475,6 +2483,7 @@ impl TabModel {
         self.edit_history.clear();
         self.stale = false;
         self.announce_fresh = false;
+        self.count_next = None;
         if browsed {
             cx.emit(BrowseEvent::Cleared);
         }
@@ -3762,6 +3771,23 @@ impl TabModel {
                             && let Some(state) = m.browse.clone()
                         {
                             m.kept_next = kept;
+                            m.count_next = m.results.first().and_then(|r| match r.count {
+                                CountState::Done {
+                                    rows,
+                                    extra_results,
+                                    at,
+                                    ..
+                                } => Some(CountState::Done {
+                                    rows,
+                                    extra_results,
+                                    at,
+                                    stale: true,
+                                }),
+                                CountState::Idle
+                                | CountState::Counting { .. }
+                                | CountState::Failed(_)
+                                | CountState::Cancelled { .. } => None,
+                            });
                             m.set_browse(state, cx);
                         }
                     }
@@ -4792,7 +4818,11 @@ impl TabModel {
                     plan,
                     writes: None,
                     session_gen: 0,
-                    count: CountState::Idle,
+                    count: if stmt == 0 {
+                        self.count_carry.take().unwrap_or(CountState::Idle)
+                    } else {
+                        CountState::Idle
+                    },
                 });
                 self.results.len() - 1
             }

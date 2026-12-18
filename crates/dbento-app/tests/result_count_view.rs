@@ -23,7 +23,9 @@ fn the_count_labels_read_as_the_footer_shows_them() {
         total(
             CountState::Done {
                 rows: 1_204_332,
-                extra_results: 0
+                extra_results: 0,
+                at: std::time::SystemTime::UNIX_EPOCH,
+                stale: false
             },
             false
         )
@@ -34,7 +36,9 @@ fn the_count_labels_read_as_the_footer_shows_them() {
         total(
             CountState::Done {
                 rows: 1,
-                extra_results: 0
+                extra_results: 0,
+                at: std::time::SystemTime::UNIX_EPOCH,
+                stale: false
             },
             false
         )
@@ -45,7 +49,9 @@ fn the_count_labels_read_as_the_footer_shows_them() {
         total(
             CountState::Done {
                 rows: 10,
-                extra_results: 1
+                extra_results: 1,
+                at: std::time::SystemTime::UNIX_EPOCH,
+                stale: false
             },
             false
         )
@@ -56,7 +62,9 @@ fn the_count_labels_read_as_the_footer_shows_them() {
         total(
             CountState::Done {
                 rows: 10,
-                extra_results: 2
+                extra_results: 2,
+                at: std::time::SystemTime::UNIX_EPOCH,
+                stale: false
             },
             false
         )
@@ -67,7 +75,9 @@ fn the_count_labels_read_as_the_footer_shows_them() {
         total(
             CountState::Done {
                 rows: 2_500,
-                extra_results: 0
+                extra_results: 0,
+                at: std::time::SystemTime::UNIX_EPOCH,
+                stale: false
             },
             true
         )
@@ -85,12 +95,8 @@ fn the_count_labels_read_as_the_footer_shows_them() {
         Some("at least 1,204,332 rows (cancelled)")
     );
     assert_eq!(
-        total(
-            CountState::Failed("timed out: at least 3 rows".into()),
-            false
-        )
-        .as_deref(),
-        Some("timed out: at least 3 rows")
+        total(CountState::Failed("timed out after 3 rows".into()), false).as_deref(),
+        Some("timed out after 3 rows")
     );
     assert_eq!(total(CountState::Idle, false), None);
     assert_eq!(count_tooltip(false), "Count every row, read-only");

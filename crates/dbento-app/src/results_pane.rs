@@ -109,10 +109,12 @@ pub fn count_total_label(state: &CountState, staged: bool) -> Option<String> {
         CountState::Done {
             rows,
             extra_results: 0,
+            ..
         } => format!("{} total", format_rows(*rows)),
         CountState::Done {
             rows,
             extra_results,
+            ..
         } => format!(
             "{} total and {extra_results} more result {}",
             format_rows(*rows),
