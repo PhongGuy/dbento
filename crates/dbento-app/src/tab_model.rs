@@ -51,8 +51,9 @@ mod tab_count;
 mod tab_txn;
 
 pub use tab_count::{
-    COUNT_BUSY, COUNT_IN_TXN, COUNT_LOADING, COUNT_NOT_ENFORCED, COUNT_REFUSED,
-    COUNT_SESSION_REOPENED, COUNT_WRITES, CountState,
+    COUNT_ALL_LOADED, COUNT_BUSY, COUNT_IN_TXN, COUNT_LOADING, COUNT_NO_RESULT, COUNT_NOT_ENFORCED,
+    COUNT_NOTHING, COUNT_REFUSED, COUNT_SESSION_REOPENED, COUNT_UNSUPPORTED, COUNT_WRITES,
+    CountState, CountTool,
 };
 
 /// The row limits the `row-limit` button cycles through; None leaves only the memory budget.

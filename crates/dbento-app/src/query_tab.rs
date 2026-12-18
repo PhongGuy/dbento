@@ -8,6 +8,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use dbento_core::{
     ConnectionConfig, Engine, EnvUse, ExplainError, ExplainMode, ObjectKey, ParamValues,
@@ -54,12 +55,12 @@ use crate::param_memory::{MemoryKey, ParamMemory};
 use crate::params_dialog::{ParamRow, ask_params};
 use crate::pick_row::{ConnectionPick, pick_row, pickable_connections};
 use crate::results_pane::{
-    EditConnection, OpenTable, ResultsPane, RetargetEnv, RetryConnect, skip_notice,
+    EditConnection, OpenTable, ResultsPane, RetargetEnv, RetryConnect, format_rows, skip_notice,
 };
 use crate::run_target::run_range;
 use crate::sidebar::{Sidebar, color_name, tag_color};
 use crate::status_bar::run_elapsed;
-use crate::tab_model::{Discard, Fence, ParamAsk, ROW_LIMITS, TabModel, fence_text};
+use crate::tab_model::{CountTool, Discard, Fence, ParamAsk, ROW_LIMITS, TabModel, fence_text};
 use crate::txn::{TxnReport, indicator_text, mode_tip};
 use crate::workspace_reload::DiskBanner;
 use crate::{staged, theme, ui, update_banner};
@@ -113,6 +114,44 @@ pub fn row_limit_label(cap: Option<u64>) -> String {
 pub fn next_row_limit(cap: Option<u64>) -> Option<u64> {
     let at = ROW_LIMITS.iter().position(|&l| l == cap);
     ROW_LIMITS[at.map_or(0, |i| (i + 1) % ROW_LIMITS.len())]
+}
+
+/// The toolbar Count's tooltip: what a click does. `results` names a result only when the run
+/// has several; `clock` words when an earlier total was taken.
+pub fn count_tool_tip(
+    tool: &CountTool,
+    results: usize,
+    elapsed: Duration,
+    clock: impl Fn(SystemTime) -> String,
+) -> String {
+    let named = |ix: usize| (results > 1).then(|| format!("Result {}", ix + 1));
+    match tool {
+        CountTool::Ready { ix, closes, done } => {
+            let mut tip = match done {
+                Some((rows, at)) => {
+                    format!("Count again ({} at {})", format_rows(*rows), clock(*at))
+                }
+                None => match named(*ix) {
+                    Some(name) => format!("Count every row of {name}, read-only"),
+                    None => "Count every row, read-only".to_owned(),
+                },
+            };
+            match closes {
+                Some(c) if c == ix => tip.push_str("; closes this result's open stream"),
+                Some(c) => tip.push_str(&format!("; closes the open stream of Result {}", c + 1)),
+                None => {}
+            }
+            tip
+        }
+        CountTool::Counting { ix } => {
+            let secs = elapsed.as_secs();
+            match named(*ix) {
+                Some(name) => format!("Counting {name} \u{b7} {secs} s \u{b7} click to cancel"),
+                None => format!("Counting \u{b7} {secs} s \u{b7} click to cancel"),
+            }
+        }
+        CountTool::Off(reason) => format!("Count rows: {reason}"),
+    }
 }
 
 /// The read-only badge's tooltip on a Postgres connection.

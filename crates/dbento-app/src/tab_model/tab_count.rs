@@ -62,6 +62,36 @@ pub const COUNT_SESSION_REOPENED: &str =
     "the session that produced this result has closed; run the statement again, then count";
 /// The notice when the runner refused a count because the result was still running or loading.
 pub const COUNT_REFUSED: &str = "Count did not start: the result is still running or loading";
+/// Count's tooltip on a result that already holds every row.
+pub const COUNT_ALL_LOADED: &str = "every row is loaded";
+/// Count's tooltip with no result shown.
+pub const COUNT_NO_RESULT: &str = "run a query first";
+/// Count's tooltip on an engine whose results cannot be counted.
+pub const COUNT_UNSUPPORTED: &str = "this connection cannot count rows";
+/// Count's tooltip on a result without rows: a write, DDL or a failure.
+pub const COUNT_NOTHING: &str = "this result has no rows to count";
+
+/// The toolbar Count's state for the shown result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CountTool {
+    /// A count may start on result `ix`; `closes` is the result whose open stream it closes;
+    /// `done` is the earlier total and when it was taken.
+    Ready {
+        /// The result a click counts.
+        ix: usize,
+        /// The result whose parked stream the count closes.
+        closes: Option<usize>,
+        /// The earlier total and when it ended.
+        done: Option<(u64, SystemTime)>,
+    },
+    /// A count runs on result `ix`; a click cancels it.
+    Counting {
+        /// The counted result.
+        ix: usize,
+    },
+    /// Off, with why.
+    Off(&'static str),
+}
 
 impl TabModel {
     /// None hides Count; Err(reason) shows it off with the reason as its tooltip.
@@ -69,6 +99,59 @@ impl TabModel {
         match self.count_offer_state(stmt)? {
             Ok(()) => self.count_job(stmt).map(Ok),
             Err(reason) => Some(Err(reason)),
+        }
+    }
+
+    /// The toolbar Count's state for result `shown`. A running count wins wherever it runs, so
+    /// a click can always cancel it; otherwise an offer is Ready and a refusal says why.
+    pub fn count_tool(&self, shown: Option<usize>) -> CountTool {
+        if let Some(ix) = self.counting() {
+            return CountTool::Counting { ix };
+        }
+        let Some((ix, r)) = shown.and_then(|ix| Some((ix, self.results.get(ix)?))) else {
+            return CountTool::Off(COUNT_NO_RESULT);
+        };
+        match self.count_offer_state(ix) {
+            Some(Ok(())) => CountTool::Ready {
+                ix,
+                closes: self
+                    .parked_at_cap()
+                    .and_then(|stmt| self.results.iter().position(|r| r.stmt == stmt)),
+                done: if let CountState::Done { rows, at, .. } = r.count {
+                    Some((rows, at))
+                } else {
+                    None
+                },
+            },
+            Some(Err(reason)) => CountTool::Off(reason),
+            // A write's result also ends Complete, so its missing columns speak first.
+            None if r.store.columns().is_empty() => CountTool::Off(COUNT_NOTHING),
+            None if matches!(r.store.end(), Some(StatementEnd::Complete(_))) => {
+                CountTool::Off(COUNT_ALL_LOADED)
+            }
+            None if matches!(
+                r.engine,
+                Some(Engine::Mongodb | Engine::Redis | Engine::Dynamodb | Engine::S3)
+            ) =>
+            {
+                CountTool::Off(COUNT_UNSUPPORTED)
+            }
+            None => CountTool::Off(COUNT_NOTHING),
+        }
+    }
+
+    /// A finished, current total of result `ix`: Done, not stale, and not below the rows
+    /// the result already holds.
+    pub fn known_total(&self, ix: usize) -> Option<u64> {
+        let r = self.results.get(ix)?;
+        if let CountState::Done {
+            rows, stale: false, ..
+        } = r.count
+            && rows >= r.store.rows()
+        {
+            Some(rows)
+        } else {
+            None
         }
     }
 
