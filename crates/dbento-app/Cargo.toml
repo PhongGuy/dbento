@@ -53,6 +53,8 @@ image = { version = "=0.25.10", default-features = false, features = ["png", "gi
 tempfile.workspace = true
 # Line diffs for comparing a saved query with its changed file.
 similar.workspace = true
+# Wall-clock times in the local zone, which std cannot name.
+jiff.workspace = true
 # The save dialog for downloads opens in the user's downloads folder.
 dirs = { workspace = true }
 # Strips the Windows verbatim prefix from canonical paths a user sees or a workspace stores.

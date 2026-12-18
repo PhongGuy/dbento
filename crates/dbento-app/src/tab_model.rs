@@ -349,8 +349,10 @@ pub enum Expiry {
     StatementTimeout,
     /// A commit to the same SQLite file asked the park to let go of its lock.
     Released,
-    /// A Count or an Export on the same session closed the park.
+    /// An Export on the same session closed the park.
     Superseded,
+    /// A Count on the same session closed the park.
+    Counted,
 }
 
 /// Where a statement stands once it has parked at its row cap.
@@ -1696,6 +1698,7 @@ impl TabModel {
                 // A live park cut while a Count or Export holds the session was closed for it,
                 // unless the user stopped it first or it was fetching; only this end marks it.
                 let superseded = self.session_held();
+                let counted = self.counting().is_some();
                 if let Some(cap) = self.cap.as_mut().filter(|c| c.stmt == stmt) {
                     if superseded
                         && !cap.ended
@@ -1703,7 +1706,10 @@ impl TabModel {
                         && !cap.stopped
                         && cap.expired.is_none()
                     {
-                        cap.expired = Some(Expiry::Superseded);
+                        cap.expired = Some(match counted {
+                            true => Expiry::Counted,
+                            false => Expiry::Superseded,
+                        });
                     }
                     cap.ended = true;
                     cap.fetching = false;

@@ -54,6 +54,7 @@ mod connection_steady;
 mod connection_test_mysql;
 mod connection_test_pg;
 mod copy;
+mod count_footer;
 mod definition_dock;
 mod definition_panel;
 mod definition_probe;

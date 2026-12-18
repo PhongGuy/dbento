@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use dbento_core::export::{ExportFormat, ExportFormatKind, InsertTarget};
 use dbento_core::{
@@ -127,6 +127,119 @@ pub fn count_total_label(state: &CountState, staged: bool) -> Option<String> {
         }
         CountState::Failed(why) => why.clone(),
     })
+}
+
+/// What the footer knows about the shown result when it words its rows and count.
+pub struct CountFacts<'a> {
+    /// Rows the result holds.
+    pub loaded: u64,
+    /// More rows exist past those loaded.
+    pub more: bool,
+    /// The result's count.
+    pub count: &'a CountState,
+    /// A running count's time so far.
+    pub elapsed: Duration,
+    /// A finished count's end, as `clock_hm` words it.
+    pub clock: &'a str,
+    /// A browse's `count(*)`, which has no partial figure.
+    pub scalar: bool,
+    /// A browse with unsaved edits.
+    pub staged: bool,
+}
+
+/// The footer's row and count texts for one result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CountFooter {
+    /// The `footer-rows` text.
+    pub rows: String,
+    /// The `result-count-progress` text while a count runs.
+    pub progress: Option<String>,
+    /// The `result-count-total` text once a count ends.
+    pub total: Option<String>,
+    /// `total` reports a failure and renders in the danger colour.
+    pub failed: bool,
+}
+
+/// Words the loaded rows beside the count. A total the loaded rows agree with folds into the
+/// row text ("1,000 of 25,000 rows"); one they contradict is flagged out of date instead.
+pub fn count_footer(f: &CountFacts) -> CountFooter {
+    let mut out = CountFooter {
+        rows: row_count(f.loaded, f.more),
+        progress: None,
+        total: None,
+        failed: false,
+    };
+    match f.count {
+        CountState::Idle => {}
+        CountState::Counting { rows, .. } => {
+            let secs = f.elapsed.as_secs();
+            out.progress = Some(match f.scalar {
+                true => format!("counting \u{b7} {secs} s"),
+                false => format!("counting {} \u{b7} {secs} s", format_rows(*rows)),
+            });
+        }
+        CountState::Done {
+            rows,
+            extra_results,
+            stale,
+            ..
+        } => {
+            let (total, loaded) = (*rows, f.loaded);
+            if loaded > total || (!f.more && loaded != total) {
+                out.total = Some(format!(
+                    "count of {} ({}) is out of date",
+                    group_digits(total),
+                    f.clock
+                ));
+            } else if !f.more {
+                out.rows = format_rows(total);
+            } else {
+                if loaded < total {
+                    out.rows = format!("{} of {}", group_digits(loaded), format_rows(total));
+                }
+                let mut stamp = format!("counted {}", f.clock);
+                if *stale {
+                    stamp.push_str(", before your commit");
+                }
+                if *extra_results > 0 {
+                    let noun = if *extra_results == 1 { "set" } else { "sets" };
+                    stamp.push_str(&format!(" \u{b7} {extra_results} more result {noun}"));
+                }
+                if f.staged {
+                    stamp.push_str(" \u{b7} unsaved changes not counted");
+                }
+                out.total = Some(stamp);
+            }
+        }
+        CountState::Cancelled { at_least: 0 } => out.total = Some("count cancelled".into()),
+        CountState::Cancelled { at_least } => {
+            out.total = Some(format!(
+                "count cancelled at {}+ rows",
+                group_digits(*at_least)
+            ));
+        }
+        CountState::Failed(why) => {
+            out.total = Some(format!("count failed: {why}"));
+            out.failed = true;
+        }
+    }
+    out
+}
+
+/// `at` as hours and minutes in `tz`: "14:02"; a time jiff cannot hold reads "--:--".
+pub fn clock_hm_in(at: SystemTime, tz: &jiff::tz::TimeZone) -> String {
+    match jiff::Timestamp::try_from(at) {
+        Ok(ts) => ts
+            .to_zoned_datetime(tz.clone())
+            .strftime("%H:%M")
+            .to_string(),
+        Err(_) => "--:--".into(),
+    }
+}
+
+/// `at` as hours and minutes on the local clock.
+pub fn clock_hm(at: SystemTime) -> String {
+    clock_hm_in(at, &jiff::tz::TimeZone::system())
 }
 
 /// The Count button's tooltip; a parked result adds that it stops fetching.
@@ -254,7 +367,8 @@ pub fn expiry_note(by: Expiry) -> String {
         Expiry::Idle => format!("Stream closed after {} s", PARK_AT_CAP.as_secs()),
         Expiry::StatementTimeout => "Stream closed: statement timeout".into(),
         Expiry::Released => "Stream closed so another tab could commit".into(),
-        Expiry::Superseded => "Stream closed for Count/Export".into(),
+        Expiry::Superseded => "Stream closed for the export".into(),
+        Expiry::Counted => "Stream closed for the count".into(),
     }
 }
 

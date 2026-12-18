@@ -522,7 +522,7 @@ fn a_browse_whose_target_is_settling_hides_count_even_while_loading(cx: &mut Tes
 }
 
 #[gpui_kit::test]
-fn a_count_marks_the_park_it_closed_superseded(cx: &mut TestAppContext) {
+fn a_count_marks_the_park_it_closed_as_counted(cx: &mut TestAppContext) {
     let fx = fixture("", "read_only = true");
     let m = model(cx, &fx);
     parked(cx, &m, FIVE_K, 1_000);
@@ -534,7 +534,7 @@ fn a_count_marks_the_park_it_closed_superseded(cx: &mut TestAppContext) {
         assert_eq!(
             m.cap_view(0),
             Some(CapView::Ended {
-                expired: Some(Expiry::Superseded)
+                expired: Some(Expiry::Counted)
             })
         )
     });

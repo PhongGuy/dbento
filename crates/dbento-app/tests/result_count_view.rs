@@ -191,7 +191,7 @@ fn a_count_closes_the_parked_stream_and_says_so(cx: &mut TestAppContext) {
     });
     assert_eq!(
         label_of(cx, o.win, "footer-note").as_deref(),
-        Some("Stream closed for Count/Export")
+        Some("Stream closed for the count")
     );
     assert!(
         !present(cx, o.win, "fetch-next"),
@@ -233,7 +233,7 @@ fn a_count_on_a_writable_parked_query_offers_run_again(cx: &mut TestAppContext) 
     let o = counted_park(cx, "", false);
     assert_eq!(
         label_of(cx, o.win, "footer-note").as_deref(),
-        Some("Stream closed for Count/Export")
+        Some("Stream closed for the count")
     );
     assert!(!present(cx, o.win, "fetch-next"));
     assert_eq!(
@@ -247,7 +247,7 @@ fn a_count_on_a_locally_sorted_parked_query_offers_run_again(cx: &mut TestAppCon
     let o = counted_park(cx, "", true);
     assert_eq!(
         label_of(cx, o.win, "footer-note").as_deref(),
-        Some("Stream closed for Count/Export")
+        Some("Stream closed for the count")
     );
     assert!(!present(cx, o.win, "fetch-next"));
     assert_eq!(

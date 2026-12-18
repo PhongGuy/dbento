@@ -2791,6 +2791,7 @@ dependencies = [
  "futures-util",
  "gpui-kit",
  "image",
+ "jiff 1.0.2",
  "libc",
  "log",
  "lsp-types",

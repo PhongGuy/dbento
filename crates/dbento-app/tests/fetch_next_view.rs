@@ -68,7 +68,7 @@ fn labels_read_as_the_spec_says() {
     );
     assert_eq!(
         expiry_note(Expiry::Superseded),
-        "Stream closed for Count/Export"
+        "Stream closed for the export"
     );
     let more = Some("More rows available");
     assert_eq!(
