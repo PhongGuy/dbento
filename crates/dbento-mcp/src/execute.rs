@@ -182,7 +182,7 @@ pub(crate) async fn run_granted(
         Ok(opened) => opened,
         Err(e) => {
             record_run(server, ticket, RunOutcome::NotRun).await;
-            return Err(not_run(&id, &e));
+            return Err(e.into_not_run(&id));
         }
     };
     let started_at = SystemTime::now();
@@ -232,19 +232,6 @@ pub(crate) async fn run_granted(
         rows_affected: ran.rows_affected,
         duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
     })
-}
-
-/// The `not_run` answer: the read-write session for granted request `id` never opened.
-fn not_run(id: &str, open: &ToolError) -> ToolError {
-    ToolError::new(
-        "not_run",
-        format!(
-            "nothing reached the database and approval request {id} is spent; retry the \
-             identical call to ask the user again; {}",
-            open.message()
-        ),
-    )
-    .with_request_id(id)
 }
 
 /// Stores how a granted run ended, off the async runtime. Bookkeeping only: a failure goes

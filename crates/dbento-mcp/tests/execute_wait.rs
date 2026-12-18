@@ -176,6 +176,10 @@ async fn an_approval_that_cannot_connect_reads_not_run_and_says_it_is_spent() {
     assert_eq!(e["request_id"], request.id(), "{e}");
     let message = e["message"].as_str().unwrap_or_default();
     assert!(message.contains("is spent"), "{e}");
+    assert!(
+        message.contains("database file does not exist"),
+        "the open error's own words stay: {e}"
+    );
     assert_eq!(
         server.approvals().grant_state(request.id()),
         GrantState::NotRun

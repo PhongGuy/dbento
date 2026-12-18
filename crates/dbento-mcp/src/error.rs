@@ -217,11 +217,11 @@ impl ToolError {
     /// and SQL Server, which has none, reports its number there with `class` and `state`.
     pub(crate) fn from_execute(e: &ExecuteError) -> Self {
         let mut error = ToolError::describe_execute(e);
-        // Only a refusal of the statement itself proves the write left nothing behind.
+        // A refusal before the statement is sent proves nothing was written, on any engine;
+        // a database error says so only on the engines `from_execute_on` names.
         if matches!(
             e,
-            ExecuteError::Database { .. }
-                | ExecuteError::Syntax { .. }
+            ExecuteError::Syntax { .. }
                 | ExecuteError::TransactionControl { .. }
                 | ExecuteError::Unsupported { .. }
                 | ExecuteError::UnboundParameters { .. }
@@ -294,6 +294,13 @@ impl ToolError {
     /// As `from_execute`, with `engine`'s own words for a stop, which say what the stop kept.
     pub(crate) fn from_execute_on(e: &ExecuteError, engine: Engine) -> Self {
         let mut error = ToolError::from_execute(e);
+        // Only these engines roll the whole statement back on an error; elsewhere, and on any
+        // engine added later, a database error can follow a write that landed.
+        if matches!(e, ExecuteError::Database { .. })
+            && matches!(engine, Engine::Postgres | Engine::Sqlite | Engine::Duckdb)
+        {
+            error.run_class = Some(RunClass::Failed);
+        }
         if matches!(
             e,
             ExecuteError::StoppedAtDrainCap | ExecuteError::Timeout | ExecuteError::Cancelled
@@ -341,6 +348,18 @@ impl ToolError {
     /// What this failure proves about a statement that was sent, when it proves anything.
     pub(crate) fn run_class(&self) -> Option<RunClass> {
         self.run_class
+    }
+
+    /// This failure to open a granted call's session, as the `not_run` answer for request
+    /// `id`: every field it carried stays, and the message first says the grant is spent.
+    pub(crate) fn into_not_run(mut self, id: &str) -> Self {
+        self.code = "not_run";
+        self.message = format!(
+            "nothing reached the database and approval request {id} is spent; retry the \
+             identical call to ask the user again; {}",
+            self.message
+        );
+        self.with_request_id(id)
     }
 
     /// The same failure with `note` appended to its message.
@@ -753,6 +772,51 @@ mod tests {
         assert!(v["error"].get("error_number").is_none(), "{v}");
         let v = ToolError::from_execute(&ExecuteError::Timeout).to_value();
         assert!(v["error"].get("error_number").is_none(), "{v}");
+    }
+
+    #[test]
+    fn a_database_error_proves_a_failed_write_only_on_engines_that_roll_back() {
+        let db = ExecuteError::database("23505", "duplicate key");
+        for engine in [Engine::Postgres, Engine::Sqlite, Engine::Duckdb] {
+            let e = ToolError::from_execute_on(&db, engine);
+            assert_eq!(e.run_class(), Some(RunClass::Failed), "{engine:?}");
+        }
+        for engine in [
+            Engine::Mongodb,
+            Engine::Mysql,
+            Engine::Mssql,
+            Engine::Libsql,
+        ] {
+            assert_eq!(
+                ToolError::from_execute_on(&db, engine).run_class(),
+                None,
+                "{engine:?}"
+            );
+        }
+        assert_eq!(ToolError::from_execute(&db).run_class(), None);
+        let closed = ToolError::from_execute_on(&ExecuteError::SessionClosed, Engine::Postgres);
+        assert_eq!(closed.run_class(), None);
+        let unbound = ExecuteError::UnboundParameters {
+            names: vec!["$1".into()],
+        };
+        assert_eq!(
+            ToolError::from_execute_on(&unbound, Engine::Mongodb).run_class(),
+            Some(RunClass::Failed)
+        );
+    }
+
+    #[test]
+    fn a_session_that_never_opened_answers_not_run_and_keeps_its_hint() {
+        let v = ToolError::new("connect", "refused".to_owned())
+            .with_hint(Some("set DBENTO_PG_PASSWORD".to_owned()))
+            .into_not_run("abc")
+            .to_value();
+        assert_eq!(v["error"]["code"], "not_run", "{v}");
+        assert_eq!(v["error"]["hint"], "set DBENTO_PG_PASSWORD", "{v}");
+        assert_eq!(v["error"]["request_id"], "abc", "{v}");
+        let message = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("request abc is spent"), "{v}");
+        assert!(message.ends_with("; refused"), "{v}");
     }
 
     #[test]
