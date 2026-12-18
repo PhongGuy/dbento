@@ -381,11 +381,16 @@ pub fn countdown_line(c: &Countdown) -> String {
     }
 }
 
-/// Whether `id` still waits for an answer under `dir`; None when the folder cannot be opened.
-/// Blocking: call it off the main thread.
-pub fn still_pending(dir: &Path, id: &str) -> Option<bool> {
+/// Whether this filing of the request (its id and its time) still waits under `dir`;
+/// None when the folder cannot be opened. Blocking: call it off the main thread.
+pub fn still_pending(dir: &Path, request: &ApprovalRequest) -> Option<bool> {
     let store = ApprovalStore::open(dir).ok()?;
-    Some(store.pending().iter().any(|r| r.id() == id))
+    Some(
+        store
+            .pending()
+            .iter()
+            .any(|r| r.id() == request.id() && r.time() == request.time()),
+    )
 }
 
 /// The recorded answer to `request` under `dir`, Unknown when none can be read.

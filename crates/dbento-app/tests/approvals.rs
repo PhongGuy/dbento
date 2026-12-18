@@ -11,7 +11,7 @@ use dbento_app::approvals::{
 use dbento_app::confirm::DIALOG_TOP;
 use dbento_app::ui::NoticeKind;
 use dbento_core::{
-    ApprovalRequest, ApprovalStore, Claim, Color, Decision, Unguarded, Verdict, Writes,
+    ApprovalRequest, ApprovalStore, Claim, Color, Decision, Unguarded, Verdict, Withdraw, Writes,
 };
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
@@ -1019,4 +1019,90 @@ fn a_withdrawn_request_says_the_ai_stopped_waiting() {
     assert_eq!(n.kind, NoticeKind::Info);
     assert_eq!(too_late_notice().text, TOO_LATE);
     assert_eq!(too_late_notice().kind, NoticeKind::Info);
+}
+
+const SQL1: &str = "INSERT INTO t VALUES (1)";
+
+#[gpui_kit::test]
+fn a_dialog_closes_with_a_notice_when_the_ai_stops_waiting(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = file(&s, "calm", SQL1, vec![], 1);
+    tick(cx);
+    assert!(present(cx, s.win, "approval-dialog"));
+    assert_eq!(
+        store(&s).withdraw(r.id(), r.time()).unwrap(),
+        Withdraw::Withdrawn
+    );
+    wait_real(cx, "the dialog to close on the withdrawal", |cx| {
+        tick(cx);
+        !present(cx, s.win, "approval-dialog")
+            && label_of(cx, s.win, "notice").as_deref() == Some(WITHDRAWN)
+    });
+    click_id(cx, s.win, "rail-approvals");
+    assert_eq!(
+        label_of(cx, s.win, ("approvals-decided", 0usize)).as_deref(),
+        Some("calm \u{B7} c.db \u{B7} INSERT INTO t VALUES (1) \u{B7} no response")
+    );
+}
+
+#[gpui_kit::test]
+fn a_click_after_the_ai_stopped_waiting_says_too_late(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = file(&s, "calm", SQL1, vec![], 1);
+    tick(cx);
+    store(&s).withdraw(r.id(), r.time()).unwrap();
+    click_id(cx, s.win, "approval-approve");
+    wait_real(cx, "the too-late notice", |cx| {
+        label_of(cx, s.win, "notice").as_deref() == Some(TOO_LATE)
+    });
+    assert_eq!(
+        store(&s).claim(r.id()).unwrap(),
+        Claim::None,
+        "nothing was granted"
+    );
+}
+
+#[gpui_kit::test]
+fn an_answer_binds_to_the_filing_on_screen(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let shown = file(&s, "calm", SQL1, vec![], 10);
+    tick(cx);
+    assert!(present(cx, s.win, "approval-dialog"));
+    store(&s).withdraw(shown.id(), shown.time()).unwrap();
+    let refiled = file(&s, "calm", SQL1, vec![], 0);
+    click_id(cx, s.win, "approval-approve");
+    wait_real(cx, "the too-late notice", |cx| {
+        label_of(cx, s.win, "notice").as_deref() == Some(TOO_LATE)
+    });
+    assert_eq!(
+        store(&s).claim(shown.id()).unwrap(),
+        Claim::None,
+        "the newer filing was not approved"
+    );
+    let pending = store(&s).pending();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].time(), refiled.time());
+}
+
+#[gpui_kit::test]
+fn a_refiling_within_one_poll_replaces_the_dialog(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let shown = file(&s, "calm", SQL1, vec![], 10);
+    tick(cx);
+    store(&s).withdraw(shown.id(), shown.time()).unwrap();
+    file(&s, "calm", SQL1, vec![], 0);
+    wait_real(cx, "the old dialog to close", |cx| {
+        tick(cx);
+        label_of(cx, s.win, "notice").as_deref() == Some(WITHDRAWN)
+    });
+    wait_real(cx, "the new filing's dialog", |cx| {
+        tick(cx);
+        present(cx, s.win, "approval-dialog")
+    });
+    click_id(cx, s.win, "approval-approve");
+    assert_eq!(
+        store(&s).claim(shown.id()).unwrap(),
+        Claim::Granted,
+        "the new filing was approved"
+    );
 }
