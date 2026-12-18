@@ -13,7 +13,7 @@ mod whole;
 mod xlsx;
 use insert::InsertRows;
 pub use insert::{InsertTarget, sql_literal};
-use text::TextFormat;
+use text::{TextFormat, escape_hidden_json, holds_hidden_cell_char};
 pub use text::{cell_text, document_json, json_literal};
 pub use whole::{
     Availability, CountError, CountJob, CountRefusal, CountSummary, ExportCancel, ExportJob,
@@ -141,8 +141,14 @@ pub struct ExportOptions {
     pub documents: bool,
     /// Whether a CSV or TSV field that a spreadsheet would run as a formula gets a leading `'`.
     pub escape_formulas: bool,
+    /// Whether JSON and JSON Lines write each hidden character as a `\uXXXX` escape.
+    pub escape_hidden: bool,
     /// Where XLSX keeps its sheet's temp files; None for the system's temp folder.
     temp_dir: Option<PathBuf>,
+    /// The most rows to write; one line-per-row text formats only.
+    max_rows: Option<u64>,
+    /// The most bytes the output may take, final newline included; same formats only.
+    max_bytes: Option<u64>,
 }
 
 impl Default for ExportOptions {
@@ -152,7 +158,10 @@ impl Default for ExportOptions {
             trailing_newline: true,
             documents: false,
             escape_formulas: false,
+            escape_hidden: false,
             temp_dir: None,
+            max_rows: None,
+            max_bytes: None,
         }
     }
 }
@@ -179,6 +188,26 @@ impl ExportOptions {
     /// These options with `escape_formulas` set to `on`.
     pub fn with_escape_formulas(mut self, on: bool) -> Self {
         self.escape_formulas = on;
+        self
+    }
+
+    /// These options with `escape_hidden` set to `on`.
+    pub fn with_escape_hidden(mut self, on: bool) -> Self {
+        self.escape_hidden = on;
+        self
+    }
+
+    /// These options capped at `rows` rows and `bytes` bytes, each cut at a row boundary.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "only tests set caps until the export job takes them"
+        )
+    )]
+    pub(crate) fn with_caps(mut self, rows: Option<u64>, bytes: Option<u64>) -> Self {
+        self.max_rows = rows;
+        self.max_bytes = bytes;
         self
     }
 
@@ -251,6 +280,10 @@ pub struct ExportSummary {
     /// XLSX sheets the rows went across, the first sheet counted even when empty; 0 for a
     /// text format.
     pub sheets: u32,
+    /// CSV only: written cells holding a hidden character other than tab, CR and LF.
+    pub hidden_char_cells: u64,
+    /// The result's columns.
+    pub columns: Vec<ColumnInfo>,
 }
 
 /// Why an export stopped before the result's last row.
@@ -259,6 +292,10 @@ pub struct ExportSummary {
 pub enum ExportCut {
     /// The XLSX workbook filled its last sheet; rows spill into a new sheet until then.
     XlsxRowLimit,
+    /// The row cap was reached and another row followed.
+    Rows,
+    /// The next row would have taken the output past the byte cap.
+    Bytes,
 }
 
 /// Why an export failed.
@@ -344,6 +381,11 @@ pub struct ExportWriter<W: Write + Send> {
     rows: u64,
     skipped_rows: u64,
     truncated: Option<ExportCut>,
+    /// Bytes gone out so far, the newlines between lines included.
+    bytes: u64,
+    /// The header alone overran the byte cap, so no row can follow it.
+    header_cut: bool,
+    hidden_char_cells: u64,
 }
 
 /// A text format writes lines as rows come, INSERT a statement per row; XLSX builds its sheet
@@ -362,6 +404,22 @@ impl<W: Write + Send> ExportWriter<W> {
         options: ExportOptions,
         out: W,
     ) -> Result<Self, ExportError> {
+        // Caps cut at a line, so a format without one line per row would ignore them silently.
+        let capped = options.max_rows.is_some() || options.max_bytes.is_some();
+        let one_line_per_row = matches!(
+            format,
+            ExportFormat::Csv
+                | ExportFormat::Tsv
+                | ExportFormat::JsonLines
+                | ExportFormat::Markdown
+        );
+        if capped && !one_line_per_row {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "row and byte caps need a format with one line per row",
+            )
+            .into());
+        }
         // INSERT's comment naming the columns its table does not take depends only on them.
         let mut first_line = None;
         let encoder = match format {
@@ -390,6 +448,9 @@ impl<W: Write + Send> ExportWriter<W> {
             rows: 0,
             skipped_rows: 0,
             truncated: None,
+            bytes: 0,
+            header_cut: false,
+            hidden_char_cells: 0,
         };
         if let Encoder::Text(text) = writer.encoder {
             first_line = text.header(
@@ -399,7 +460,11 @@ impl<W: Write + Send> ExportWriter<W> {
             );
         }
         if let Some(line) = first_line {
-            writer.line(&line)?;
+            if writer.fits(&line) {
+                writer.line(&line)?;
+            } else {
+                writer.header_cut = true;
+            }
         }
         Ok(writer)
     }
@@ -436,6 +501,15 @@ impl<W: Write + Send> ExportWriter<W> {
                 return Ok(RowWritten::Written);
             }
         };
+        // Once cut, every later row is refused unwritten. The row cap is checked before encoding;
+        // the byte cap after escaping, so it counts the bytes that would really go out.
+        if self.truncated.is_some() {
+            return Ok(RowWritten::Full);
+        }
+        if self.options.max_rows.is_some_and(|max| self.rows >= max) {
+            self.truncated = Some(ExportCut::Rows);
+            return Ok(RowWritten::Full);
+        }
         // A stored document is the row whole, since the cells are only a flat view of it.
         let line = match row.document.filter(|_| self.options.documents) {
             Some(doc) if format == TextFormat::Json => {
@@ -451,12 +525,30 @@ impl<W: Write + Send> ExportWriter<W> {
                 self.options.escape_formulas,
             ),
         };
+        let json = matches!(format, TextFormat::Json | TextFormat::JsonLines);
+        let line = if json && self.options.escape_hidden {
+            escape_hidden_json(&line).into_owned()
+        } else {
+            line
+        };
+        if self.header_cut || !self.fits(&line) {
+            self.truncated = Some(ExportCut::Bytes);
+            return Ok(RowWritten::Full);
+        }
+        if format == TextFormat::Csv {
+            let hidden = cells
+                .iter()
+                .filter(|c| matches!(c, CellRef::Text(t) if holds_hidden_cell_char(t)))
+                .count();
+            self.hidden_char_cells += hidden as u64;
+        }
         // JSON opens its array at the first row, so an empty result can close it as `[]`.
         if format == TextFormat::Json {
             if self.rows == 0 {
                 self.line("[")?;
             } else {
                 self.out.write_all(b",")?;
+                self.bytes += 1;
             }
         }
         self.line(&line)?;
@@ -509,6 +601,8 @@ impl<W: Write + Send> ExportWriter<W> {
             skipped_rows: self.skipped_rows,
             extra_results: 0,
             sheets,
+            hidden_char_cells: self.hidden_char_cells,
+            columns: self.columns,
         })
     }
 
@@ -552,7 +646,17 @@ impl<W: Write + Send> ExportWriter<W> {
             self.out.write_all(b"\n")?;
         }
         self.out.write_all(text.as_bytes())?;
+        self.bytes += u64::from(self.wrote) + text.len() as u64;
         self.wrote = true;
         Ok(())
+    }
+
+    /// Whether `text` as the next line, with the final newline it would bring, stays within the
+    /// byte cap; always true without one.
+    fn fits(&self, text: &str) -> bool {
+        self.options.max_bytes.is_none_or(|cap| {
+            let newlines = u64::from(self.wrote) + u64::from(self.options.trailing_newline);
+            self.bytes + newlines + text.len() as u64 <= cap
+        })
     }
 }

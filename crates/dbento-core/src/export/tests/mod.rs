@@ -3,6 +3,7 @@
 
 mod insert;
 mod lines;
+mod opt_ins;
 mod text;
 mod xlsx;
 
