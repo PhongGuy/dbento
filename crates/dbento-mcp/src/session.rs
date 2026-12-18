@@ -177,12 +177,25 @@ pub(crate) async fn until_cancelled<T>(
 ) -> Result<T, ToolError> {
     // rmcp keeps the handler running after a client cancel, so the statement is stopped in
     // the database here; dropping the work alone would leave it running server side.
-    tokio::select! {
-        r = work => r,
-        () = context.ct.cancelled() => {
+    match first_cancel(context.ct.cancelled(), work).await {
+        Some(r) => r,
+        None => {
             cancel.cancel();
             Err(cancelled(engine))
         }
+    }
+}
+
+/// `work`'s output, or None once `cancelled` resolves; a cancel already fired wins without
+/// `work` ever being polled.
+pub(crate) async fn first_cancel<T>(
+    cancelled: impl Future<Output = ()>,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = cancelled => None,
+        r = work => Some(r),
     }
 }
 
@@ -237,6 +250,28 @@ mod tests {
             Duration::from_millis(300)
         );
         assert_eq!(effective_timeout(s(1), Some(s(10))), s(1));
+    }
+
+    #[tokio::test]
+    async fn a_cancel_already_fired_wins_without_polling_the_work() {
+        // An unbiased select picks a ready branch at random, so many rounds catch it.
+        for _ in 0..64 {
+            let polled = std::cell::Cell::new(false);
+            let work = async {
+                polled.set(true);
+                1
+            };
+            assert_eq!(first_cancel(std::future::ready(()), work).await, None);
+            assert!(!polled.get(), "the work was polled after the cancel");
+        }
+    }
+
+    #[tokio::test]
+    async fn work_that_ends_first_is_returned() {
+        assert_eq!(
+            first_cancel(std::future::pending(), async { 7 }).await,
+            Some(7)
+        );
     }
 
     #[test]

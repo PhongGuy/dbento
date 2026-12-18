@@ -1,6 +1,7 @@
 //! The MCP server: one `DbentoServer` per client, shared by every tool call.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -50,9 +51,13 @@ with `SCAN 0 MATCH <pattern> COUNT 100` and `TYPE <key>`. \
 A parent connection's databases are listed by `list_databases`, and each is a connection \
 named `<parent>/<database>`. \
 `execute` runs one write or DDL statement only after the user approves that exact call in the \
-Dbento app, and answers `approval_required` until then, or `connection_changed` with a new \
-request when the connection's target or session settings changed since the approval; a denial \
-may carry the user's `reason`. \
+Dbento app. It files a request and waits up to the server's `--approval-wait` (40 s by \
+default, at most 600) for the answer: approved runs it once, denied answers `denied` with the \
+user's `reason` if any, and no answer answers `no_response` and closes the request. \
+`no_response` is not a denial: tell the user, then retry the identical call for a new request. \
+With `--approval-wait 0` it answers `approval_required` with a `request_id` at once instead. \
+Cancelling a waiting call runs nothing. It answers `connection_changed` with a new request when \
+the connection's target or session settings changed since the approval. \
 `get_limits` shows the row, size, cell and timeout limits in force. `set_limits` changes them \
 for this session only if the user opted this workspace in, and only within the user's ceiling \
 for each limit; a locked limit cannot change, and the timeout and production connections can \
@@ -96,6 +101,8 @@ pub struct DbentoServer {
     store: Arc<dyn SecretStore>,
     /// What the AI tuned in this session; shared by every clone serving the same client.
     tuned: Arc<Mutex<Tuned>>,
+    /// Unanswered waits in a row per request id, shared like `tuned`.
+    no_response: Arc<Mutex<HashMap<String, u32>>>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -281,6 +288,7 @@ impl DbentoServer {
             options,
             store,
             tuned: Arc::default(),
+            no_response: Arc::default(),
             tool_router: Self::tool_router(),
         })
     }
@@ -418,6 +426,25 @@ impl DbentoServer {
         self.tuned.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Counts one more unanswered wait for request `id` and returns the count so far.
+    pub(crate) fn count_no_response(&self, id: &str) -> u32 {
+        let mut counts = self
+            .no_response
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let n = counts.entry(id.to_owned()).or_default();
+        *n = n.saturating_add(1);
+        *n
+    }
+
+    /// Forgets the unanswered waits of request `id`, once the user answered it.
+    pub(crate) fn reset_no_response(&self, id: &str) {
+        self.no_response
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
+    }
+
     /// The statement timeout before tuning: the server's flag, or the connection's own
     /// timeout when that is shorter.
     pub(crate) fn base_timeout(&self, conn: Option<&ConnectionConfig>) -> Duration {
@@ -445,6 +472,21 @@ impl DbentoServer {
     /// The approvals folder, when the server may file requests at all.
     pub(crate) fn approvals(&self) -> Option<&std::path::Path> {
         self.options.approvals_dir.as_deref()
+    }
+
+    /// How long `execute` waits for the user's answer.
+    pub(crate) fn approval_wait(&self) -> Duration {
+        self.options.approval_wait
+    }
+
+    /// How often a waiting `execute` looks for the answer.
+    pub(crate) fn approval_poll(&self) -> Duration {
+        self.options.approval_poll
+    }
+
+    /// How often a waiting `execute` reports progress.
+    pub(crate) fn approval_progress(&self) -> Duration {
+        self.options.approval_progress
     }
 
     /// Whether `name` is visible to the client; an unexposed connection looks nonexistent.
@@ -785,10 +827,17 @@ impl DbentoServer {
 
     #[tool(
         description = "Run exactly one write or DDL statement, once the user has approved \
-                       this exact call in the Dbento app. The first call files a request and \
-                       answers `approval_required` with a `request_id`; ask the user to approve \
-                       it, then retry the identical call. It answers `connection_changed` \
-                       with a new request when the connection's target or session settings \
+                       this exact call in the Dbento app. The call files a request and waits \
+                       up to the server's `--approval-wait` (40 s by default, at most 600) for \
+                       the user's answer. Approved runs the statement once; denied answers \
+                       `denied` with the user's `reason`, if any. No answer in time answers \
+                       `no_response` and closes the request; that is not a denial: tell the \
+                       user, then retry the identical call for a new request. A server started \
+                       with `--approval-wait 0` answers `approval_required` with a \
+                       `request_id` at once; ask the user to approve it, then retry the \
+                       identical call. Cancelling the call while it waits runs nothing and \
+                       closes the request unless another call still waits on it. It \
+                       answers `connection_changed` with a new request when the connection's target or session settings \
                        changed since the approval. Reads go through `query`; \
                        transaction control and read-only connections are refused. A call \
                        cancelled after its statement committed still answers `cancelled`, \

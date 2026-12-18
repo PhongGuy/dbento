@@ -15,6 +15,7 @@ mod saved;
 mod server;
 mod session;
 mod tuning;
+mod wait;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -25,6 +26,9 @@ use dbento_core::{EnvTargets, SshEnv};
 use rmcp::ServiceExt;
 
 pub use server::DbentoServer;
+
+/// The default `--approval-wait`, in seconds; the CLI's default is this constant.
+pub const DEFAULT_APPROVAL_WAIT_SECS: u64 = 40;
 
 /// Looks up an environment variable by name; tests answer it without touching the process.
 type EnvLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -42,6 +46,9 @@ pub struct McpOptions {
     env_targets: Option<Arc<dyn EnvTargets>>,
     ai_policy: Option<PathBuf>,
     ai_tuning_log: Option<PathBuf>,
+    approval_wait: Duration,
+    approval_poll: Duration,
+    approval_progress: Duration,
 }
 
 impl McpOptions {
@@ -59,6 +66,9 @@ impl McpOptions {
             env_targets: None,
             ai_policy: None,
             ai_tuning_log: None,
+            approval_wait: Duration::from_secs(DEFAULT_APPROVAL_WAIT_SECS),
+            approval_poll: Duration::from_millis(500),
+            approval_progress: Duration::from_secs(10),
         }
     }
 
@@ -120,6 +130,27 @@ impl McpOptions {
     /// answers `audit_unavailable` and changes nothing.
     pub fn ai_tuning_log(mut self, path: impl Into<PathBuf>) -> Self {
         self.ai_tuning_log = Some(path.into());
+        self
+    }
+
+    /// How long `execute` waits for the user's answer to an approval request before it
+    /// answers; zero answers `approval_required` at once. Default 40 seconds.
+    pub fn approval_wait(mut self, wait: Duration) -> Self {
+        self.approval_wait = wait;
+        self
+    }
+
+    /// How often a waiting `execute` looks for the answer; default 500 ms.
+    #[doc(hidden)]
+    pub fn approval_poll(mut self, every: Duration) -> Self {
+        self.approval_poll = every;
+        self
+    }
+
+    /// How often a waiting `execute` reports progress; default 10 seconds.
+    #[doc(hidden)]
+    pub fn approval_progress(mut self, every: Duration) -> Self {
+        self.approval_progress = every;
         self
     }
 }

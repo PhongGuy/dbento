@@ -20,6 +20,10 @@ pub(crate) struct McpArgs {
     /// The statement timeout for every call, in seconds; a connection's shorter timeout wins.
     #[arg(long, value_name = "SECS", default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
     pub timeout: u64,
+    /// How long `execute` waits for the user's answer in the app, in seconds (0 answers at once).
+    #[arg(long, value_name = "SECS", default_value_t = dbento_mcp::DEFAULT_APPROVAL_WAIT_SECS,
+          value_parser = clap::value_parser!(u64).range(0..=600))]
+    pub approval_wait: u64,
 }
 
 /// Exit 0 when the client disconnects, 2 when no workspace opens (message on stderr), 1 on a
@@ -85,7 +89,9 @@ fn signalled() -> impl std::future::Future<Output = Exit> {
 /// state directory.
 fn server(workspace: Option<&Path>, args: &McpArgs) -> anyhow::Result<DbentoServer> {
     let ws = open_workspace(workspace)?;
-    let mut options = McpOptions::new(ws.dir()).timeout(Duration::from_secs(args.timeout));
+    let mut options = McpOptions::new(ws.dir())
+        .timeout(Duration::from_secs(args.timeout))
+        .approval_wait(Duration::from_secs(args.approval_wait));
     // Without the flag nothing is filtered; an empty expose set would hide every connection.
     if !args.connections.is_empty() {
         options = options.expose(args.connections.iter().cloned());

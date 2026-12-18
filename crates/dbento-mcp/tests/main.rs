@@ -18,6 +18,7 @@ mod execute;
 mod execute_grant;
 mod execute_pg;
 mod execute_target;
+mod execute_wait;
 mod explain;
 mod history;
 mod introspect;
