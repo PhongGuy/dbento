@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use dbento_core::data_import::{self, ImportError};
 use dbento_core::{
@@ -16,13 +16,14 @@ use dbento_core::{
     Decision, Edit, EditError, EditPlan, EditTarget, Engine, EnvUse, FileKind, FileOpenError,
     FolderPath, GrantState, HiddenColumn, HostKey, LogoutError, ObjectKey, ObjectRef, OpenError,
     ProxyFollow, QueryLanguage, RelationKind, RelationRef, RenameMatch, SavedQuery, Secret,
-    SecretError, SecretKey, ServerUrl, SessionOptions, Sort, SyncState, WatchEvent, Workspace,
-    WorkspaceItem, WorkspaceWatcher, WriteError, ai_follow, ai_guidance, apply_ai_follow,
-    apply_proxy_follow, bind_ca, bind_key_from_disk, connect, display_key, file_session_dir,
-    file_workspace, migrate_legacy_passwords, move_secret, plan_edit, probe_writable, proxy_follow,
-    proxy_secret_for, read_ca, read_text_file, resolve_key_passphrase, resolve_secret,
-    secret_env_var, secret_renames, seen_text, seen_workspace, sniff, suggested_file_name,
-    team_logout, tls_key_is_encrypted, trust_host_key, write_text_atomic,
+    SecretError, SecretKey, ServerUrl, SessionOptions, Sort, SyncState, Verdict, WatchEvent,
+    Workspace, WorkspaceItem, WorkspaceWatcher, WriteError, ai_follow, ai_guidance,
+    apply_ai_follow, apply_proxy_follow, bind_ca, bind_key_from_disk, connect, display_key,
+    file_session_dir, file_workspace, migrate_legacy_passwords, move_secret, plan_edit,
+    probe_writable, proxy_follow, proxy_secret_for, read_ca, read_text_file,
+    resolve_key_passphrase, resolve_secret, secret_env_var, secret_renames, seen_text,
+    seen_workspace, sniff, suggested_file_name, team_logout, tls_key_is_encrypted, trust_host_key,
+    write_text_atomic,
 };
 use futures_util::FutureExt as _;
 use futures_util::future::{BoxFuture, Either, Shared, join, join_all, select};
@@ -54,7 +55,7 @@ use crate::app::{
 };
 use crate::approvals::{
     APPROVAL_POLL, Answer, answered_elsewhere_notice, approved_notice, ask_approval, denied_notice,
-    next_pending, pending_requests, still_pending, verdict_of,
+    next_pending, pending_requests, still_pending, too_late_notice, verdict_of, waiting_until,
 };
 use crate::approvals_panel::{ApprovalsPanel, ApprovalsPanelEvent, Decided, Outcome};
 use crate::browse::BrowseEvent;
@@ -212,9 +213,9 @@ fn plan_and_write(ws: &Workspace, edit: &Edit) -> Result<EditPlan, (String, bool
     Ok(plan)
 }
 
-// Every APPROVAL_POLL, starting at once, refreshes the pending list and this session's grant
-// readings. The refresh has its own task so the list and the rail badge stay live while
-// `ask_approvals` waits on an open dialog.
+// Every APPROVAL_POLL, starting at once, refreshes the pending list, the deadlines of the
+// calls waiting on them and this session's grant readings. The refresh has its own task so
+// the list and the rail badge stay live while `ask_approvals` waits on an open dialog.
 fn poll_approvals(dir: PathBuf, window: &mut Window, cx: &mut Context<Shell>) -> Task<()> {
     cx.spawn_in(window, async move |this, cx| {
         loop {
@@ -222,7 +223,7 @@ fn poll_approvals(dir: PathBuf, window: &mut Window, cx: &mut Context<Shell>) ->
                 return;
             };
             let read = dir.clone();
-            let (pending, states) = cx
+            let (pending, deadlines, states) = cx
                 .background_executor()
                 .spawn(async move {
                     let states: Vec<(usize, GrantState)> = ApprovalStore::open(&read)
@@ -233,10 +234,21 @@ fn poll_approvals(dir: PathBuf, window: &mut Window, cx: &mut Context<Shell>) ->
                                 .collect()
                         })
                         .unwrap_or_default();
-                    (pending_requests(&read), states)
+                    let pending = pending_requests(&read);
+                    // Keyed by filing, so a deadline never lands on another row of the list.
+                    let deadlines = pending
+                        .iter()
+                        .filter_map(|r| {
+                            let until = waiting_until(&read, r.id())?;
+                            Some(((r.id().to_owned(), r.time()), until))
+                        })
+                        .collect();
+                    (pending, deadlines, states)
                 })
                 .await;
-            let read = this.update(cx, |shell, cx| shell.approvals_read(pending, states, cx));
+            let read = this.update(cx, |shell, cx| {
+                shell.approvals_read(pending, deadlines, states, cx)
+            });
             if read.is_err() {
                 return;
             }
@@ -269,6 +281,8 @@ fn ask_approvals(dir: PathBuf, window: &mut Window, cx: &mut Context<Shell>) -> 
                     // Another dialog may have opened during the read; then the next poll asks.
                     if let (Some(shown), Ok(true)) = (shown, free(cx)) {
                         let request = shown.request.clone();
+                        let deadline = Rc::new(Cell::new(None));
+                        let shown_deadline = Rc::clone(&deadline);
                         // The count reads the same list as the rail badge, so the two agree.
                         let Ok(asked) = this.update_in(cx, |_, window, cx| {
                             let shell = cx.weak_entity();
@@ -277,23 +291,27 @@ fn ask_approvals(dir: PathBuf, window: &mut Window, cx: &mut Context<Shell>) -> 
                                     .upgrade()
                                     .map_or(0, |s| s.read(cx).approvals_pending())
                             };
-                            ask_approval(shown, queued, window, cx)
+                            ask_approval(shown, queued, shown_deadline, window, cx)
                         }) else {
                             return;
                         };
                         let bg = cx.background_executor().clone();
                         let answer = std::pin::pin!(asked.answer.recv());
-                        let gone = std::pin::pin!(answered_elsewhere(
+                        let gone = std::pin::pin!(watch_shown(
                             dir.clone(),
-                            request.id().to_owned(),
-                            bg.clone()
+                            request.clone(),
+                            deadline,
+                            cx.clone()
                         ));
                         let answered = match select(answer, gone).await {
                             Either::Left((answer, _)) => answer.ok(),
                             Either::Right(_) => {
                                 let verdict = read_verdict(&dir, &request, &bg).await;
-                                let _ = this.update_in(cx, |_, window, cx| {
+                                let _ = this.update_in(cx, |shell, window, cx| {
                                     asked.close(window, cx);
+                                    if verdict == Verdict::Withdrawn {
+                                        shell.approvals_no_response(request.clone(), cx);
+                                    }
                                     ui::notice(window, cx, answered_elsewhere_notice(verdict));
                                 });
                                 None
@@ -381,8 +399,9 @@ fn serve_ssh_prompts(ssh: &SshContext, window: &mut Window, cx: &mut Context<She
     })
 }
 
-// Records this window's answer. A recorded answer joins the list and only Approve asks for a
-// retry; one that lost to another window shows the winner; any other failure goes to stderr.
+// Records this window's answer to the filing on screen. A recorded answer joins the list;
+// one that lost to another window shows the winner, and one that lost to the AI giving up
+// says it came too late and joins the list unanswered; any other failure goes to stderr.
 async fn record_answer(
     this: &WeakEntity<Shell>,
     dir: &Path,
@@ -391,13 +410,13 @@ async fn record_answer(
     cx: &mut gpui_kit::AsyncWindowContext,
 ) {
     let bg = cx.background_executor().clone();
-    let (store_dir, id) = (dir.to_path_buf(), request.id().to_owned());
+    let (store_dir, shown) = (dir.to_path_buf(), request.clone());
     let Answer { decision, reason } = answered;
     let reason_given = reason.is_some();
     let recorded = bg
         .spawn(async move {
             ApprovalStore::open(&store_dir)
-                .and_then(|s| s.decide_with_reason(&id, decision, reason.as_deref()))
+                .and_then(|s| s.decide_request(&shown, decision, reason.as_deref()))
         })
         .await;
     match recorded {
@@ -414,22 +433,48 @@ async fn record_answer(
         // The first answer stands; this window shows it instead of its own.
         Err(ApprovalError::NotPending { .. }) => {
             let verdict = read_verdict(dir, &request, &bg).await;
-            let _ = this.update_in(cx, |_, window, cx| {
-                ui::notice(window, cx, answered_elsewhere_notice(verdict));
+            let _ = this.update_in(cx, |shell, window, cx| {
+                if verdict == Verdict::Withdrawn {
+                    shell.approvals_no_response(request, cx);
+                    ui::notice(window, cx, too_late_notice());
+                } else {
+                    ui::notice(window, cx, answered_elsewhere_notice(verdict));
+                }
             });
         }
         Err(e) => eprintln!("dbento: cannot record an approval: {e}"),
     }
 }
 
-// Resolves once a poll finds `id` no longer pending; an unreadable folder keeps waiting.
-async fn answered_elsewhere(dir: PathBuf, id: String, bg: BackgroundExecutor) {
+// Watches the filing on screen each APPROVAL_POLL. It resolves once the filing is no longer
+// pending, even when a newer filing of the same call took its place; an unreadable folder keeps
+// waiting. Each reading of a waiting call's deadline replaces the dialog's, while a reading of
+// none keeps the last one, so a passed deadline stays closing rather than freeing the answers.
+async fn watch_shown(
+    dir: PathBuf,
+    request: ApprovalRequest,
+    deadline: Rc<Cell<Option<SystemTime>>>,
+    mut cx: gpui_kit::AsyncWindowContext,
+) {
+    let bg = cx.background_executor().clone();
     loop {
         bg.timer(APPROVAL_POLL).await;
-        let (dir, id) = (dir.clone(), id.clone());
-        let pending = bg.spawn(async move { still_pending(&dir, &id) }).await;
+        let (dir, request) = (dir.clone(), request.clone());
+        let (pending, until) = bg
+            .spawn(async move {
+                let until = waiting_until(&dir, request.id());
+                (still_pending(&dir, &request), until)
+            })
+            .await;
         if pending == Some(false) {
             return;
+        }
+        if until.is_some() {
+            deadline.set(until);
+        }
+        // The countdown is painted from the clock, so it moves only when the window redraws.
+        if deadline.get().is_some() {
+            let _ = cx.update(|window, _| window.refresh());
         }
     }
 }
@@ -703,6 +748,8 @@ pub struct Shell {
     connection_test: Option<Task<()>>,
     // MCP requests waiting for an answer, as the approvals poll last read them.
     approvals_waiting: Vec<ApprovalRequest>,
+    // When the AI calls waiting on those requests give up, keyed by filing (id and time).
+    approvals_deadlines: HashMap<(String, SystemTime), SystemTime>,
     // This session's recorded answers, newest first, and the dock panel that lists both.
     approvals_decided: Vec<SessionDecision>,
     approvals_panel: Entity<ApprovalsPanel>,
@@ -962,6 +1009,7 @@ impl Shell {
             form_base: None,
             connection_test: None,
             approvals_waiting: Vec::new(),
+            approvals_deadlines: HashMap::new(),
             approvals_decided: Vec::new(),
             approvals_panel,
             _approvals_panel_events: approvals_events,
@@ -8763,6 +8811,7 @@ impl Shell {
     fn approvals_read(
         &mut self,
         pending: Vec<ApprovalRequest>,
+        deadlines: HashMap<(String, SystemTime), SystemTime>,
         states: Vec<(usize, GrantState)>,
         cx: &mut Context<Self>,
     ) {
@@ -8770,6 +8819,7 @@ impl Shell {
             cx.notify();
         }
         self.approvals_waiting = pending;
+        self.approvals_deadlines = deadlines;
         for (ix, state) in states {
             let Some(d) = self.approvals_decided.get_mut(ix) else {
                 continue;
@@ -8806,6 +8856,20 @@ impl Shell {
         cx.notify();
     }
 
+    // Records a request closed because the AI stopped waiting, newest first.
+    fn approvals_no_response(&mut self, request: ApprovalRequest, cx: &mut Context<Self>) {
+        // Only this filing leaves the list; a newer filing of the same call still waits.
+        self.approvals_waiting
+            .retain(|r| r.id() != request.id() || r.time() != request.time());
+        let decided = SessionDecision {
+            decided: Decided::new(request, Outcome::NoResponse),
+            tentative: false,
+        };
+        self.approvals_decided.insert(0, decided);
+        self.show_approvals(cx);
+        cx.notify();
+    }
+
     // Hands the panel the current lists and the workspace its connect command names.
     fn show_approvals(&self, cx: &mut Context<Self>) {
         let pending = self.approvals_waiting.clone();
@@ -8815,8 +8879,11 @@ impl Shell {
             .map(|d| d.decided.clone())
             .collect();
         let dir = self.workspace.as_ref().map(|ws| ws.dir().to_path_buf());
-        self.approvals_panel
-            .update(cx, |p, cx| p.set(pending, decided, dir, cx));
+        let deadlines = self.approvals_deadlines.clone();
+        self.approvals_panel.update(cx, |p, cx| {
+            p.set(pending, decided, dir, cx);
+            p.set_deadlines(deadlines, cx);
+        });
     }
 
     // The Explorer button's action: the sidebar always shows, so it moves focus to the filter.

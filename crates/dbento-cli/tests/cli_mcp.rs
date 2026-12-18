@@ -83,7 +83,7 @@ async fn execute_files_its_request_in_the_state_dirs_approvals_folder() {
     let r = calls(
         ws.path(),
         state.path(),
-        &["mcp"],
+        &["mcp", "--approval-wait", "0"],
         &[(
             "execute",
             json!({"connection": "lite", "sql": "INSERT INTO t VALUES (1)"}),
@@ -186,7 +186,9 @@ fn mcp_help_lists_its_flags() {
     assert_eq!(out.status.code(), Some(0));
     let help = String::from_utf8_lossy(&out.stdout);
     assert!(
-        help.contains("--connection") && help.contains("--timeout"),
+        help.contains("--connection")
+            && help.contains("--timeout")
+            && help.contains("--approval-wait"),
         "{help}"
     );
 }

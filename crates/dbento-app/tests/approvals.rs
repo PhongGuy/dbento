@@ -1,16 +1,17 @@
 //! The approvals dialog: what it shows, what its buttons write, and that no key answers it.
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::support::{Started, click_id, label_of, present, started, wait_real};
 use dbento_app::app::AppPaths;
 use dbento_app::approvals::{
-    APPROVAL_POLL, CHANGED_NOTE, answered_elsewhere_notice, approve_is_danger, approved_notice,
-    class_label, denied_notice, headline, next_pending, pending_count,
+    APPROVAL_POLL, CHANGED_NOTE, Countdown, answered_elsewhere_notice, approve_is_danger,
+    approved_notice, class_label, countdown, countdown_line, denied_notice, headline, next_pending,
+    pending_count, too_late_notice,
 };
 use dbento_app::confirm::DIALOG_TOP;
 use dbento_app::ui::NoticeKind;
 use dbento_core::{
-    ApprovalRequest, ApprovalStore, Claim, Color, Decision, Unguarded, Verdict, Writes,
+    ApprovalRequest, ApprovalStore, Claim, Color, Decision, Unguarded, Verdict, Withdraw, Writes,
 };
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
@@ -283,7 +284,7 @@ fn approve_is_red_only_for_production_or_unguarded_writes() {
 fn the_approved_notice_says_what_to_do_next() {
     assert_eq!(
         approved_notice().text.to_string(),
-        "Approved. Ask your AI to retry the same call."
+        "Approved. A waiting AI call runs it now; otherwise ask your AI to retry the same call."
     );
 }
 
@@ -296,7 +297,9 @@ fn approving_shows_what_to_do_next(cx: &mut TestAppContext) {
     click_id(cx, s.win, "approval-approve");
     wait_real(cx, "the approved notice", |cx| {
         label_of(cx, s.win, "notice").as_deref()
-            == Some("Approved. Ask your AI to retry the same call.")
+            == Some(
+                "Approved. A waiting AI call runs it now; otherwise ask your AI to retry the same call.",
+            )
     });
 }
 
@@ -304,11 +307,11 @@ fn approving_shows_what_to_do_next(cx: &mut TestAppContext) {
 fn the_denied_notice_says_what_the_ai_will_see() {
     assert_eq!(
         denied_notice(true).text.to_string(),
-        "Denied. Your AI sees your reason on its next try."
+        "Denied. Your AI gets your reason now, or on its next try."
     );
     assert_eq!(
         denied_notice(false).text.to_string(),
-        "Denied. Your AI is told no on its next try."
+        "Denied. Your AI is told no now, or on its next try."
     );
     assert_eq!(denied_notice(true).kind, NoticeKind::Info);
     assert_eq!(denied_notice(false).kind, NoticeKind::Info);
@@ -323,7 +326,7 @@ fn denying_without_a_reason_says_the_ai_is_told_no(cx: &mut TestAppContext) {
     click_id(cx, s.win, "approval-deny");
     wait_real(cx, "the denied notice", |cx| {
         label_of(cx, s.win, "notice").as_deref()
-            == Some("Denied. Your AI is told no on its next try.")
+            == Some("Denied. Your AI is told no now, or on its next try.")
     });
     assert_eq!(store(&s).claim(r.id()).unwrap(), Claim::Denied);
 }
@@ -340,7 +343,7 @@ fn denying_with_a_reason_says_the_ai_sees_it(cx: &mut TestAppContext) {
     click_id(cx, s.win, "approval-deny");
     wait_real(cx, "the denied notice", |cx| {
         label_of(cx, s.win, "notice").as_deref()
-            == Some("Denied. Your AI sees your reason on its next try.")
+            == Some("Denied. Your AI gets your reason now, or on its next try.")
     });
 }
 
@@ -356,7 +359,7 @@ fn a_blank_reason_counts_as_none_in_the_denied_notice(cx: &mut TestAppContext) {
     click_id(cx, s.win, "approval-deny");
     wait_real(cx, "the denied notice", |cx| {
         label_of(cx, s.win, "notice").as_deref()
-            == Some("Denied. Your AI is told no on its next try.")
+            == Some("Denied. Your AI is told no now, or on its next try.")
     });
 }
 
@@ -608,8 +611,7 @@ fn the_rail_badge_caps_at_99_plus_and_widens_to_fit(cx: &mut TestAppContext) {
     assert!(pill > round, "the 99+ pill is {pill} px wide");
 }
 
-const APPROVED_ELSEWHERE: &str =
-    "Already approved in another window. Ask your AI to retry the same call.";
+const APPROVED_ELSEWHERE: &str = "Already approved in another window. A waiting AI call runs it now; otherwise ask your AI to retry the same call.";
 const DENIED_ELSEWHERE: &str = "Already denied in another window.";
 const ANSWERED_ELSEWHERE: &str = "Already answered in another window.";
 
@@ -978,5 +980,199 @@ fn a_hidden_character_in_a_shell_method_shows_escaped_in_the_headline(cx: &mut T
     assert_eq!(
         label_of(cx, s.win, "approval-connection").as_deref(),
         Some("calm \u{B7} delete\\u{1160}Many")
+    );
+}
+
+const WITHDRAWN: &str =
+    "The AI stopped waiting, so the request closed. If it asks again, a new request appears.";
+const TOO_LATE: &str = "Too late: the AI stopped waiting and the request closed.";
+
+#[test]
+fn the_countdown_rounds_up_to_whole_seconds_and_ends_at_zero() {
+    let now = UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let left = |ms| countdown(now + Duration::from_millis(ms), now);
+    assert_eq!(left(32_000), Countdown::Left("0:32".into()));
+    assert_eq!(left(31_200), Countdown::Left("0:32".into()));
+    assert_eq!(left(400), Countdown::Left("0:01".into()));
+    assert_eq!(left(65_000), Countdown::Left("1:05".into()));
+    assert_eq!(left(600_000), Countdown::Left("10:00".into()));
+    assert_eq!(left(0), Countdown::Done);
+    assert_eq!(
+        countdown(now - Duration::from_secs(3), now),
+        Countdown::Done
+    );
+}
+
+#[test]
+fn the_countdown_line_reads_as_the_dialog_shows_it() {
+    assert_eq!(
+        countdown_line(&Countdown::Left("0:32".into())),
+        "The AI is waiting for your answer: 0:32"
+    );
+    assert_eq!(countdown_line(&Countdown::Done), "Closing...");
+}
+
+#[test]
+fn a_withdrawn_request_says_the_ai_stopped_waiting() {
+    let n = answered_elsewhere_notice(Verdict::Withdrawn);
+    assert_eq!(n.text, WITHDRAWN);
+    assert_eq!(n.kind, NoticeKind::Info);
+    assert_eq!(too_late_notice().text, TOO_LATE);
+    assert_eq!(too_late_notice().kind, NoticeKind::Info);
+}
+
+const SQL1: &str = "INSERT INTO t VALUES (1)";
+
+#[gpui_kit::test]
+fn a_dialog_closes_with_a_notice_when_the_ai_stops_waiting(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = file(&s, "calm", SQL1, vec![], 1);
+    tick(cx);
+    assert!(present(cx, s.win, "approval-dialog"));
+    assert_eq!(
+        store(&s).withdraw(r.id(), r.time()).unwrap(),
+        Withdraw::Withdrawn
+    );
+    wait_real(cx, "the dialog to close on the withdrawal", |cx| {
+        tick(cx);
+        !present(cx, s.win, "approval-dialog")
+            && label_of(cx, s.win, "notice").as_deref() == Some(WITHDRAWN)
+    });
+    click_id(cx, s.win, "rail-approvals");
+    assert_eq!(
+        label_of(cx, s.win, ("approvals-decided", 0usize)).as_deref(),
+        Some("calm \u{B7} c.db \u{B7} INSERT INTO t VALUES (1) \u{B7} no response")
+    );
+}
+
+#[gpui_kit::test]
+fn a_click_after_the_ai_stopped_waiting_says_too_late(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = file(&s, "calm", SQL1, vec![], 1);
+    tick(cx);
+    store(&s).withdraw(r.id(), r.time()).unwrap();
+    click_id(cx, s.win, "approval-approve");
+    wait_real(cx, "the too-late notice", |cx| {
+        label_of(cx, s.win, "notice").as_deref() == Some(TOO_LATE)
+    });
+    assert_eq!(
+        store(&s).claim(r.id()).unwrap(),
+        Claim::None,
+        "nothing was granted"
+    );
+}
+
+#[gpui_kit::test]
+fn an_answer_binds_to_the_filing_on_screen(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let shown = file(&s, "calm", SQL1, vec![], 10);
+    tick(cx);
+    assert!(present(cx, s.win, "approval-dialog"));
+    store(&s).withdraw(shown.id(), shown.time()).unwrap();
+    let refiled = file(&s, "calm", SQL1, vec![], 0);
+    click_id(cx, s.win, "approval-approve");
+    wait_real(cx, "the too-late notice", |cx| {
+        label_of(cx, s.win, "notice").as_deref() == Some(TOO_LATE)
+    });
+    assert_eq!(
+        store(&s).claim(shown.id()).unwrap(),
+        Claim::None,
+        "the newer filing was not approved"
+    );
+    let pending = store(&s).pending();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].time(), refiled.time());
+}
+
+#[gpui_kit::test]
+fn a_refiling_within_one_poll_replaces_the_dialog(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let shown = file(&s, "calm", SQL1, vec![], 10);
+    tick(cx);
+    store(&s).withdraw(shown.id(), shown.time()).unwrap();
+    file(&s, "calm", SQL1, vec![], 0);
+    wait_real(cx, "the old dialog to close", |cx| {
+        tick(cx);
+        label_of(cx, s.win, "notice").as_deref() == Some(WITHDRAWN)
+    });
+    wait_real(cx, "the new filing's dialog", |cx| {
+        tick(cx);
+        present(cx, s.win, "approval-dialog")
+    });
+    click_id(cx, s.win, "approval-approve");
+    assert_eq!(
+        store(&s).claim(shown.id()).unwrap(),
+        Claim::Granted,
+        "the new filing was approved"
+    );
+}
+
+const PREFIX: &str = "The AI is waiting for your answer: ";
+
+#[gpui_kit::test]
+fn a_waiting_call_shows_how_long_it_still_waits(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = file(&s, "calm", SQL1, vec![], 1);
+    let _guard = store(&s)
+        .wait_start(r.id(), SystemTime::now() + Duration::from_secs(120))
+        .unwrap();
+    tick(cx);
+    tick(cx);
+    let line = label_of(cx, s.win, "approval-countdown").expect("the countdown shows");
+    let left = line
+        .strip_prefix(PREFIX)
+        .unwrap_or_else(|| panic!("{line}"));
+    assert!(left == "2:00" || left == "1:59", "{line}");
+    assert!(!present(cx, s.win, "approval-countdown-done"));
+}
+
+#[gpui_kit::test]
+fn without_a_waiting_call_no_countdown_shows(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    file(&s, "calm", SQL1, vec![], 1);
+    tick(cx);
+    tick(cx);
+    assert!(present(cx, s.win, "approval-dialog"));
+    assert!(!present(cx, s.win, "approval-countdown"));
+    assert!(!present(cx, s.win, "approval-countdown-done"));
+}
+
+#[gpui_kit::test]
+fn at_zero_the_answers_wait_and_a_later_deadline_frees_them(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = file(&s, "calm", SQL1, vec![], 1);
+    let soon = store(&s)
+        // Far enough out that the watcher reads the marker live before it passes.
+        .wait_start(r.id(), SystemTime::now() + Duration::from_secs(3))
+        .unwrap();
+    tick(cx);
+    tick(cx);
+    wait_real(cx, "the countdown to reach zero", |cx| {
+        label_of(cx, s.win, "approval-countdown-done").as_deref() == Some("Closing...")
+    });
+    tick(cx);
+    assert!(
+        present(cx, s.win, "approval-countdown-done"),
+        "a passed marker keeps the line"
+    );
+    click_id(cx, s.win, "approval-approve");
+    assert!(
+        present(cx, s.win, "approval-dialog"),
+        "a click at zero answers nothing"
+    );
+    assert!(!store(&s).answered(r.id()).unwrap(), "no grant at zero");
+    drop(soon);
+    let _later = store(&s)
+        .wait_start(r.id(), SystemTime::now() + Duration::from_secs(120))
+        .unwrap();
+    tick(cx);
+    assert!(
+        present(cx, s.win, "approval-countdown"),
+        "a later deadline shows again"
+    );
+    click_id(cx, s.win, "approval-approve");
+    assert!(
+        store(&s).answered(r.id()).unwrap(),
+        "the answers work again"
     );
 }
