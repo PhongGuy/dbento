@@ -364,12 +364,11 @@ async fn a_close_cancels_the_export_answers_it_and_ends_the_runner() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_second_export_cancels_the_first_then_runs() {
+async fn a_second_export_is_refused_and_the_first_runs_on() {
     let fx = fixture("", "");
     let r = spawn_on(&here(), spec(&fx, "lite"));
     let ev = r.events();
     let session_gen = connect(&r).await;
-    let before = names(fx.dir.path());
     let (huge, all) = (
         fx.dir.path().join("huge.csv"),
         fx.dir.path().join("all.csv"),
@@ -381,33 +380,25 @@ async fn a_second_export_cancels_the_first_then_runs() {
     .await;
     r.send(export(2, session_gen, MANY, &all));
     let (seen, _) = until_event(&ev, |e| matches!(e, Event::ExportDone { export_id: 2, .. })).await;
-    let first = seen
-        .iter()
-        .position(|e| matches!(e, Event::ExportDone { export_id: 1, .. }))
-        .expect("ExportDone 1");
-    assert!(first < seen.len() - 1, "{seen:?}");
+    assert!(
+        matches!(done_with(&seen, 2), Some(Err(ExportFailed::Busy))),
+        "{seen:?}"
+    );
+    assert!(
+        done_with(&seen, 1).is_none(),
+        "the first still runs: {seen:?}"
+    );
+    // Only its own Cancel ends the first, which shows the second never cut it.
+    r.send(Command::CancelExport { export_id: 1 });
+    let (rest, _) = until_event(&ev, |e| matches!(e, Event::ExportDone { export_id: 1, .. })).await;
     assert!(
         matches!(
-            done_with(&seen, 1),
+            done_with(&rest, 1),
             Some(Err(ExportFailed::Export(ExportError::Cancelled { .. })))
         ),
-        "{seen:?}"
+        "{rest:?}"
     );
-    assert_eq!(
-        done_with(&seen, 2)
-            .and_then(|r| r.as_ref().ok())
-            .map(|s| s.rows),
-        Some(5000),
-        "{seen:?}"
-    );
-    let mut want = before;
-    want.push("all.csv".into());
-    want.sort();
-    assert_eq!(
-        names(fx.dir.path()),
-        want,
-        "only the second export's file appears"
-    );
+    assert!(!all.exists(), "the refused export wrote no file");
 }
 
 #[tokio::test(flavor = "multi_thread")]
