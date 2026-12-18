@@ -7,7 +7,7 @@ use dbento_app::palette::PaletteCommand;
 use dbento_app::query_tab::count_tool_tip;
 use dbento_app::tab_model::{
     COUNT_ALL_LOADED, COUNT_BUSY, COUNT_EXPORTING, COUNT_FENCED, COUNT_LOADING, COUNT_NO_RESULT,
-    COUNT_NOTHING, COUNT_RERUN, CountState, CountTool, Fence, TabModel,
+    COUNT_NOTHING, COUNT_RERUN, CountState, CountTool, EarlierCount, Fence, TabModel,
 };
 use dbento_core::export::ExportFormat;
 use dbento_core::{Engine, RelationKind};
@@ -36,6 +36,26 @@ fn tool(cx: &mut TestAppContext, m: &Entity<TabModel>, shown: Option<usize>) -> 
 fn clock(_: SystemTime) -> String {
     "14:02".to_owned()
 }
+fn earlier(rows: u64, stale: bool) -> EarlierCount {
+    EarlierCount {
+        rows,
+        at: SystemTime::UNIX_EPOCH,
+        stale,
+    }
+}
+
+#[test]
+fn a_total_from_before_a_commit_says_so_as_the_footer_does() {
+    let t = CountTool::Ready {
+        ix: 0,
+        closes: None,
+        done: Some(earlier(2_500, true)),
+    };
+    assert_eq!(
+        count_tool_tip(&t, 1, Duration::ZERO, clock),
+        "Count again (2,500 rows at 14:02, before your commit)"
+    );
+}
 
 #[test]
 fn the_tooltip_says_what_a_click_does() {
@@ -55,7 +75,7 @@ fn the_tooltip_says_what_a_click_does() {
         "Count every row of Result 1, read-only; closes the open stream of Result 3"
     );
     assert_eq!(
-        tip(&ready(0, None, Some((25_000, SystemTime::UNIX_EPOCH))), 1),
+        tip(&ready(0, None, Some(earlier(25_000, false))), 1),
         "Count again (25,000 rows at 14:02)"
     );
     assert_eq!(
@@ -114,7 +134,11 @@ fn a_park_is_ready_and_says_it_closes_the_stream_then_counting_then_ready_again(
             CountTool::Ready {
                 ix: 0,
                 closes: None,
-                done: Some((5_000, _))
+                done: Some(EarlierCount {
+                    rows: 5_000,
+                    stale: false,
+                    ..
+                })
             }
         ),
         "a finished count can be taken again: {t:?}"

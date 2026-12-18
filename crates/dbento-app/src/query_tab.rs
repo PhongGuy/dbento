@@ -131,8 +131,13 @@ pub fn count_tool_tip(
     match tool {
         CountTool::Ready { ix, closes, done } => {
             let mut tip = match done {
-                Some((rows, at)) => {
-                    format!("Count again ({} at {})", format_rows(*rows), clock(*at))
+                Some(e) => {
+                    let before = if e.stale { ", before your commit" } else { "" };
+                    format!(
+                        "Count again ({} at {}{before})",
+                        format_rows(e.rows),
+                        clock(e.at)
+                    )
                 }
                 None => match named(*ix) {
                     Some(name) => format!("Count every row of {name}, read-only"),
@@ -793,7 +798,7 @@ pub struct QueryTab {
     _browse: Subscription,
     _open_table: Subscription,
     _catalog: Option<Subscription>,
-    _connect_error: [Subscription; 4],
+    _results_events: [Subscription; 4],
 }
 
 // What one Format SQL or comment toggle replaced: the text and selection before it, and the
@@ -897,7 +902,7 @@ impl QueryTab {
                     }
                 })
             });
-        let connect_error = [
+        let results_events = [
             cx.subscribe(&results, |_, _, _: &RetryConnect, cx| {
                 cx.emit(QueryTabEvent::Retry)
             }),
@@ -951,7 +956,7 @@ impl QueryTab {
             _browse: browse,
             _open_table: open_table,
             _catalog: catalog,
-            _connect_error: connect_error,
+            _results_events: results_events,
         }
     }
 

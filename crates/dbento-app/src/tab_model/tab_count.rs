@@ -79,6 +79,17 @@ pub const COUNT_RERUN: &str = "run the statement again first";
 /// Count's tooltip on a result whose statement failed partway.
 pub const COUNT_FAILED: &str = "the statement failed";
 
+/// A finished total a new count would replace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EarlierCount {
+    /// The rows it counted.
+    pub rows: u64,
+    /// When it ended.
+    pub at: SystemTime,
+    /// Counted before a commit this tab made since.
+    pub stale: bool,
+}
+
 /// The toolbar Count's state for the shown result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CountTool {
@@ -90,7 +101,7 @@ pub enum CountTool {
         /// The result whose parked stream the count closes.
         closes: Option<usize>,
         /// The earlier total and when it ended.
-        done: Option<(u64, SystemTime)>,
+        done: Option<EarlierCount>,
     },
     /// A count runs on result `ix`; a click cancels it.
     Counting {
@@ -102,7 +113,8 @@ pub enum CountTool {
 }
 
 impl TabModel {
-    /// None hides Count; Err(reason) shows it off with the reason as its tooltip.
+    /// The count job for result `stmt`, or the reason it is refused; None when the result has
+    /// no count to offer, and `count_tool` then words why from the result itself.
     pub fn count_offer(&self, stmt: usize) -> Option<Result<CountJob, &'static str>> {
         match self.count_offer_state(stmt)? {
             Ok(()) => self.count_job(stmt).map(Ok),
@@ -125,8 +137,11 @@ impl TabModel {
                 closes: self
                     .parked_at_cap()
                     .and_then(|stmt| self.results.iter().position(|r| r.stmt == stmt)),
-                done: if let CountState::Done { rows, at, .. } = r.count {
-                    Some((rows, at))
+                done: if let CountState::Done {
+                    rows, at, stale, ..
+                } = r.count
+                {
+                    Some(EarlierCount { rows, at, stale })
                 } else {
                     None
                 },

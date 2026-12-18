@@ -5,7 +5,7 @@ use dbento_app::export::file_options;
 use dbento_app::runner::{CountFailed, Event, RunnerTuning, StatementEnd};
 use dbento_app::tab_model::{
     COUNT_BUSY, COUNT_IN_TXN, COUNT_LOADING, COUNT_REFUSED, COUNT_WRITES, CapView, CountState,
-    Expiry, SaveState, ScrollLoad, TabModel,
+    CountTool, EarlierCount, Expiry, SaveState, ScrollLoad, TabModel,
 };
 use dbento_core::export::{CountError, ExportFormat};
 use dbento_core::{Engine, TransactionMode};
@@ -681,6 +681,17 @@ fn a_commit_keeps_the_count_and_marks_it_from_before(cx: &mut TestAppContext) {
             }
         ),
         "the count survives the re-run, marked from before the commit: {s:?}"
+    );
+    let t = m.read_with(cx, |m, _| m.count_tool(Some(0)));
+    assert!(
+        matches!(
+            t,
+            CountTool::Ready {
+                done: Some(EarlierCount { stale: true, .. }),
+                ..
+            }
+        ),
+        "the toolbar knows the total is from before the commit: {t:?}"
     );
 }
 
