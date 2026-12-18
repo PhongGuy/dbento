@@ -20,6 +20,7 @@ mod execute_pg;
 mod execute_target;
 mod execute_wait;
 mod explain;
+mod export;
 mod history;
 mod introspect;
 mod libsql;

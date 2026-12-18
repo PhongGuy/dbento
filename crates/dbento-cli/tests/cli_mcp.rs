@@ -306,7 +306,7 @@ fn the_wire_carries_only_fenced_text_and_no_schemas() {
     let tools = responses[&2]["result"]["tools"]
         .as_array()
         .expect("a tools array");
-    assert_eq!(tools.len(), 12, "{tools:?}");
+    assert_eq!(tools.len(), 13, "{tools:?}");
     for t in tools {
         assert!(t.get("outputSchema").is_none(), "an output schema: {t}");
     }

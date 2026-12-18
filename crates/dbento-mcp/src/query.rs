@@ -189,7 +189,8 @@ pub(crate) async fn run_read(
 
 // Server categories `query` refuses even in a read-only session: they scan the whole keyspace,
 // read server state, run scripts or hold the connection open waiting.
-const REFUSED_CATEGORIES: [&str; 4] = ["@dangerous", "@blocking", "@scripting", "@pubsub"];
+pub(crate) const REFUSED_CATEGORIES: [&str; 4] =
+    ["@dangerous", "@blocking", "@scripting", "@pubsub"];
 
 /// The first of the refused categories the statement's command belongs to, if any.
 pub(crate) fn refused_category(c: &Classification) -> Option<&'static str> {
