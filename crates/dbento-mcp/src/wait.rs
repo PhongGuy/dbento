@@ -9,6 +9,7 @@ use dbento_core::{
     Withdraw,
 };
 use rmcp::RoleServer;
+use rmcp::model::{ProgressNotificationParam, ProgressToken};
 use rmcp::service::RequestContext;
 
 use crate::error::ToolError;
@@ -71,6 +72,11 @@ pub(crate) async fn wait_for_answer(
         Ok((guard, at))
     })
     .await?;
+    // Progress goes only to a client that sent a token, and only from this loop, so nothing
+    // is reported once the wait has ended.
+    let token = context.meta.get_progress_token();
+    let every = server.approval_progress();
+    let mut next_note = arrival + every;
     let exit = loop {
         let now = Instant::now();
         if now >= deadline {
@@ -79,6 +85,15 @@ pub(crate) async fn wait_for_answer(
         let nap = tokio::time::sleep(poll.min(deadline - now));
         if first_cancel(context.ct.cancelled(), nap).await.is_none() {
             break Exit::Cancelled;
+        }
+        let now = Instant::now();
+        if let Some(token) = token.as_ref().filter(|_| now >= next_note) {
+            note_progress(context, token.clone(), arrival, wait, &id).await;
+            // A late wake keeps the cadence rather than sending a burst to catch up.
+            next_note += every;
+            if next_note <= now {
+                next_note = now + every;
+            }
         }
         let (answered, filed) = match look(&dir, &id).await {
             Ok(seen) => seen,
@@ -117,6 +132,23 @@ pub(crate) async fn wait_for_answer(
         server, args, context, &dir, &request, guard, filed_at, exit, late_bound,
     )
     .await
+}
+
+/// Tells the client how long the call has waited so far, out of `wait`; a failed send is
+/// ignored, since progress is only a courtesy.
+async fn note_progress(
+    context: &RequestContext<RoleServer>,
+    token: ProgressToken,
+    arrival: Instant,
+    wait: Duration,
+    id: &str,
+) {
+    let note = ProgressNotificationParam::new(token, arrival.elapsed().as_secs_f64())
+        .with_total(wait.as_secs_f64())
+        .with_message(format!(
+            "waiting for approval of request {id} in the Dbento app"
+        ));
+    let _ = context.peer.notify_progress(note).await;
 }
 
 /// Reads whether `id` has an answer and when its live filing was made; claims nothing.

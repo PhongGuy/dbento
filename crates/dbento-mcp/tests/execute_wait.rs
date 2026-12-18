@@ -1,15 +1,19 @@
 //! `execute` waits for the user's answer: approved runs once, denied answers `denied`, no
 //! answer closes the request as `no_response`, a cancel runs nothing.
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::common::TestServer;
 use crate::common::{text, unfence};
-use dbento_core::{ApprovalRequest, Claim, Decision, Verdict};
-use rmcp::RoleClient;
-use rmcp::model::{CallToolResult, ServerResult};
-use rmcp::service::RequestHandle;
+use dbento_core::{ApprovalRequest, ApprovalStore, Claim, Decision, MemoryStore, Verdict};
+use dbento_mcp::{DbentoServer, McpOptions};
+use rmcp::model::{CallToolRequestParams, CallToolResult, ProgressNotificationParam, ServerResult};
+use rmcp::service::{NotificationContext, RequestHandle};
+use rmcp::{ClientHandler, RoleClient, ServiceExt};
 use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
 const SETUP: &str = "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES (1), (2);";
 const DELETE: &str = "DELETE FROM t WHERE a = 1";
@@ -373,4 +377,139 @@ async fn a_second_no_response_asks_the_ai_to_stop_and_an_answer_resets_the_count
         after["message"].as_str().unwrap().contains("so it closed"),
         "the answer reset the count: {after}"
     );
+}
+
+/// Records every progress notification the server sends.
+#[derive(Clone, Default)]
+struct Recorder(Arc<Mutex<Vec<ProgressNotificationParam>>>);
+
+impl ClientHandler for Recorder {
+    async fn on_progress(
+        &self,
+        params: ProgressNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        self.0.lock().unwrap().push(params);
+    }
+}
+
+/// A server on a fresh `lite` workspace waiting 10 s, polling every 20 ms with progress every
+/// 50 ms; returns the workspace, the state folder and the client's end of the pipe.
+async fn served() -> (TempDir, TempDir, DuplexStream) {
+    let ws = TempDir::new().unwrap();
+    std::fs::create_dir(ws.path().join("data")).unwrap();
+    rusqlite::Connection::open(ws.path().join("data/app.db"))
+        .unwrap()
+        .execute_batch(SETUP)
+        .unwrap();
+    std::fs::write(
+        ws.path().join("dbento.toml"),
+        "dbento = 1\n[connections.lite]\nengine = \"sqlite\"\npath = \"data/app.db\"\n",
+    )
+    .unwrap();
+    let state = TempDir::new().unwrap();
+    let options = McpOptions::new(ws.path())
+        .approvals_dir(state.path().join("approvals"))
+        .env_targets(Arc::new(dbento_core::MemoryEnvTargets::new()))
+        .approval_wait(Duration::from_secs(10))
+        .approval_poll(Duration::from_millis(20))
+        .approval_progress(Duration::from_millis(50));
+    let server = DbentoServer::new(options, Arc::new(MemoryStore::new())).unwrap();
+    let (server_io, client_io) = tokio::io::duplex(1 << 20);
+    tokio::spawn(async move {
+        if let Ok(running) = server.serve(server_io).await {
+            let _ = running.waiting().await;
+        }
+    });
+    (ws, state, client_io)
+}
+
+async fn filed_in(store: &ApprovalStore) -> String {
+    until("the request to be filed", || store.pending().len() == 1).await;
+    store.pending()[0].id().to_owned()
+}
+
+#[tokio::test]
+async fn progress_reports_the_wait_to_a_client_that_asked_and_stops_at_the_answer() {
+    let (_ws, state, io) = served().await;
+    let recorder = Recorder::default();
+    let client = recorder.clone().serve(io).await.expect("client connects");
+    let peer = client.peer().clone();
+    let Value::Object(args) = call("INSERT INTO t VALUES (9)") else {
+        unreachable!()
+    };
+    let pending = tokio::spawn(async move {
+        peer.call_tool(CallToolRequestParams::new("execute".to_owned()).with_arguments(args))
+            .await
+    });
+    let store = ApprovalStore::open(&state.path().join("approvals")).unwrap();
+    let id = filed_in(&store).await;
+    until("three progress notes", || {
+        recorder.0.lock().unwrap().len() >= 3
+    })
+    .await;
+    store.decide(&id, Decision::Approve).unwrap();
+    let result = pending.await.unwrap().expect("tools/call");
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let settled = recorder.0.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut notes = recorder.0.lock().unwrap().clone();
+    assert_eq!(notes.len(), settled, "progress after the answer");
+    // rmcp runs each notification handler in its own task, so arrival order is not send order.
+    notes.sort_by(|a, b| a.progress.total_cmp(&b.progress));
+    let message = format!("waiting for approval of request {id} in the Dbento app");
+    for pair in notes.windows(2) {
+        assert!(
+            pair[1].progress > pair[0].progress,
+            "{} then {}",
+            pair[0].progress,
+            pair[1].progress
+        );
+    }
+    for n in &notes {
+        assert_eq!(
+            n.progress_token, notes[0].progress_token,
+            "one call, one token"
+        );
+        assert_eq!(n.total, Some(10.0), "total is the wait in seconds");
+        assert_eq!(n.message.as_deref(), Some(message.as_str()));
+    }
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn no_progress_is_sent_without_a_token() {
+    let (_ws, state, io) = served().await;
+    let (read, mut write) = tokio::io::split(io);
+    let mut lines = BufReader::new(read).lines();
+    let messages = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"execute","arguments":{"connection":"lite","sql":"INSERT INTO t VALUES (9)"}}}),
+    ];
+    for m in &messages {
+        write.write_all(format!("{m}\n").as_bytes()).await.unwrap();
+    }
+    let store = ApprovalStore::open(&state.path().join("approvals")).unwrap();
+    let id = filed_in(&store).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    store.decide(&id, Decision::Approve).unwrap();
+    let mut progress = 0;
+    loop {
+        let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+            .await
+            .expect("a line within 10 s")
+            .unwrap()
+            .expect("the pipe stays open");
+        let v: Value = serde_json::from_str(&line).unwrap();
+        if v["method"] == "notifications/progress" {
+            progress += 1;
+        }
+        if v["id"] == 2 {
+            assert_ne!(v["result"]["isError"], true, "{v}");
+            break;
+        }
+    }
+    assert_eq!(progress, 0, "progress without a token");
 }

@@ -481,7 +481,6 @@ impl DbentoServer {
     }
 
     /// How often a waiting `execute` reports progress.
-    #[expect(dead_code, reason = "read by the wait loop, which is not built yet")]
     pub(crate) fn approval_progress(&self) -> Duration {
         self.options.approval_progress
     }
