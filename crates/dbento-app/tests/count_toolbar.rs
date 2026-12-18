@@ -1,7 +1,7 @@
 //! The toolbar's Count: which state it shows for the shown result and what its tooltip says.
 use crate::support::{
-    Opened, browsing, click_id, fixture, init_tokio, label_of, launched, opened, present, spec,
-    wait_real,
+    Opened, browsing, click_id, fixture, hover, init_tokio, label_of, launched, opened, present,
+    spec, wait_real,
 };
 use dbento_app::export::file_options;
 use dbento_app::palette::PaletteCommand;
@@ -14,7 +14,7 @@ use dbento_app::tab_model::{
 use dbento_core::export::ExportFormat;
 use dbento_core::{Engine, RelationKind};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, Entity, TestAppContext};
+use gpui_kit::{AppContext as _, Entity, TestAppContext, px};
 use std::time::{Duration, SystemTime};
 
 const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, x); INSERT INTO t(x) VALUES (1),(2),(3);";
@@ -273,6 +273,31 @@ fn parked_tab(cx: &mut TestAppContext, sql: &str) -> Opened {
         m.read_with(cx, |m, _| m.parked_at_cap().is_some())
     });
     o
+}
+
+// The parked Count tooltip carries the longest warning beside its key chip; the chip stays
+// whole inside the tooltip's frame, the text wrapping instead.
+#[gpui_kit::test]
+fn a_stream_warning_leaves_the_key_chip_inside_the_tooltip(cx: &mut TestAppContext) {
+    let o = parked_tab(cx, FIVE_K);
+    hover(cx, o.win, "count-tip");
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    let (row, chip, text) = cx
+        .update_window(o.win, |_, w, cx| {
+            w.render_frame(cx);
+            (
+                w.find("tooltip-keys").bounds(),
+                w.find("tooltip-keys-chip").bounds(),
+                w.find("tooltip-keys-text").bounds(),
+            )
+        })
+        .unwrap();
+    // The kit clips its content at 344 px, 360 less its side padding.
+    assert!(
+        row.size.width <= px(344.) && chip.right() <= row.right() && text.right() <= chip.left(),
+        "the chip {chip:?} sits whole inside {row:?}, right of the text {text:?}"
+    );
 }
 
 #[gpui_kit::test]
