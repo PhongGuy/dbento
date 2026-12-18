@@ -1,13 +1,12 @@
 //! The tab tracks one whole-result export: which results offer it, its progress, and how it ended.
 use crate::support::{fixture, init_tokio, ready, spec, wait_real};
 use dbento_app::export::{ExportEnd, SESSION_REOPENED, file_options, whole_export_notice};
-use dbento_app::runner::Event;
 use dbento_app::tab_model::{
     CapView, Expiry, Fence, SWITCH_WHILE_RUNNING, SwitchBlocked, TabModel,
 };
 use dbento_core::export::{ExportFormat, ExportRefusal, InsertTarget};
 use dbento_core::{
-    Engine, ExplainMode, Outcome, ParamName, ParamValue, ParamValues, RelationRef, explain_request,
+    Engine, ExplainMode, ParamName, ParamValue, ParamValues, RelationRef, explain_request,
 };
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
@@ -453,9 +452,7 @@ fn an_export_of_a_parked_query_closes_its_stream_as_superseded(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
-fn an_export_sent_while_fetching_stays_superseded_when_the_fetch_parks_late(
-    cx: &mut TestAppContext,
-) {
+fn an_export_while_fetching_is_refused_and_the_fetch_parks_unmarked(cx: &mut TestAppContext) {
     let fx = fixture(T, "");
     let m = model(cx, &fx);
     m.update(cx, |m, _| m.set_max_rows(Some(1_000)));
@@ -468,38 +465,26 @@ fn an_export_sent_while_fetching_stays_superseded_when_the_fetch_parks_late(
         m.fetch_next();
         assert_eq!(m.cap_view(0), Some(CapView::Fetching));
         assert!(
-            m.start_export(
+            m.whole_export(0).is_none(),
+            "no whole export while fetching"
+        );
+        assert!(
+            !m.start_export(
                 0,
                 ExportFormat::Csv,
-                out,
+                out.clone(),
                 file_options(Engine::Sqlite, false),
                 cx
             ),
-            "a fetching result exports"
+            "a fetching result starts no export"
         );
-        // The Fetch reached the cap before the runner read the Export.
-        m.apply(Event::ParkedAtCap {
-            run_id: m.run_id(),
-            stmt: 0,
-            outcome: Outcome::complete(2_000),
-            elapsed: std::time::Duration::from_millis(1),
-        });
     });
-    wait_real(cx, "the run", |cx| m.read_with(cx, |m, _| !m.running()));
-    m.update(cx, |m, _| m.cancel_export());
-    wait_real(cx, "the export's end", |cx| {
-        m.read_with(cx, |m, _| m.exporting().is_none())
+    wait_real(cx, "the fetch's park", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
     });
     m.read_with(cx, |m, _| {
-        assert_eq!(
-            m.cap_view(0),
-            Some(CapView::Ended {
-                expired: Some(Expiry::Superseded)
-            })
-        );
-        assert!(
-            m.can_run_again(),
-            "the export closed the stream, not the user"
-        );
+        assert_eq!(m.cap_view(0), Some(CapView::Parked { rows: 2_000 }));
+        assert!(m.exporting().is_none() && !out.exists(), "no export ran");
+        assert!(m.whole_export(0).is_some(), "the park offers the export");
     });
 }

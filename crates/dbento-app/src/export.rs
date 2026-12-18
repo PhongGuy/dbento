@@ -128,6 +128,9 @@ pub enum ExportEnd {
 pub const SESSION_REOPENED: &str =
     "the session that produced this result has closed; run the statement again, then export";
 
+/// Why an export the runner refused, while the result still ran or loaded, wrote nothing.
+pub const EXPORT_REFUSED: &str = "the result is still running or loading; nothing was exported";
+
 /// The notice text and whether it is a plain success (else a warning).
 pub fn whole_export_notice(end: &ExportEnd) -> (String, bool) {
     match end {

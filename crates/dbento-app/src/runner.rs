@@ -355,6 +355,8 @@ pub enum ExportFailed {
     Export(ExportError),
     /// The result came from a session this runner no longer holds.
     SessionReopened,
+    /// The session was still running or loading a result, so the export never started.
+    Busy,
 }
 
 /// Why a result count gave no total.
@@ -363,6 +365,8 @@ pub enum CountFailed {
     Count(CountError),
     /// The result came from a session this runner no longer holds.
     SessionReopened,
+    /// The session was still running or loading a result, so the count never started.
+    Busy,
 }
 
 /// Session generations, drawn once per successful open by every runner in the process.
@@ -905,7 +909,7 @@ async fn whole_export(
     let export = Box::pin(export_statement(s, job, &cancel, &progress));
     let own =
         |c: &Command| matches!(c, Command::CancelExport { export_id: id } if *id == export_id);
-    let (result, after) = watch_inbox(export, &cancel, own, inbox).await;
+    let (result, after) = watch_inbox(export, &cancel, own, inbox, events).await;
     let tail = match &result {
         Err(ExportError::SessionLost(_)) => Tail::Lost,
         Ok(_) | Err(_) => Tail::Clean,
@@ -939,7 +943,7 @@ async fn whole_count(
     };
     let count = Box::pin(count_statement(s, job, &cancel, &progress));
     let own = |c: &Command| matches!(c, Command::CancelCount { count_id: id } if *id == count_id);
-    let (result, after) = watch_inbox(count, &cancel, own, inbox).await;
+    let (result, after) = watch_inbox(count, &cancel, own, inbox, events).await;
     let tail = match &result {
         Err(CountError::SessionLost(_)) => Tail::Lost,
         Ok(_) | Err(_) => Tail::Clean,
@@ -951,12 +955,14 @@ async fn whole_count(
 }
 
 /// Awaits `job` while reading the inbox. Its own Cancel (`own`) cancels it; a command that
-/// needs the session cancels it too and is returned to run next. The job is always awaited.
+/// needs the session cancels it too and is returned to run next, except a Count or Export,
+/// which is refused while the job runs on. The job is always awaited.
 async fn watch_inbox<F: Future + Unpin>(
     mut job: F,
     cancel: &ExportCancel,
     own: impl Fn(&Command) -> bool,
     inbox: &Receiver<Command>,
+    events: &Sender<Event>,
 ) -> (F::Output, After) {
     loop {
         // Receiving is cancel-safe, so losing the race to the job drops no command.
@@ -968,11 +974,13 @@ async fn watch_inbox<F: Future + Unpin>(
                         cancel.cancel();
                         continue;
                     }
+                    Ok(c @ (Command::Export { .. } | Command::Count { .. })) => {
+                        refuse_busy(c, events).await;
+                        continue;
+                    }
                     Ok(
                         c @ (Command::Run { .. }
                         | Command::Explain { .. }
-                        | Command::Export { .. }
-                        | Command::Count { .. }
                         | Command::Close
                         | Command::Commit
                         | Command::Rollback),
@@ -1528,23 +1536,28 @@ impl Ctx<'_> {
         }
     }
 
-    /// Reads one queued command without waiting. A new Run or Explain, a Commit or Rollback, a
+    /// Reads the queued commands without waiting. A new Run or Explain, a Commit or Rollback, a
     /// Close or this run's Stop, read after a prepare as before one, abandons the prepared
-    /// statement unsent; the tab has already recorded it as replaced. A closed inbox hangs up; other commands are dropped.
-    fn interrupted(&self) -> Option<After> {
-        match self.inbox.try_recv() {
-            Ok(
-                command @ (Command::Run { .. }
-                | Command::Explain { .. }
-                | Command::Export { .. }
-                | Command::Count { .. }
-                | Command::Close
-                | Command::Commit
-                | Command::Rollback),
-            ) => Some(After::Next(command)),
-            Ok(Command::Stop { run_id }) if run_id == self.run_id => Some(After::Idle),
-            Err(TryRecvError::Closed) => Some(After::Hangup),
-            Ok(_) | Err(TryRecvError::Empty) => None,
+    /// statement unsent; the tab has already recorded it as replaced. A Count or Export is
+    /// refused, a closed inbox hangs up, and other commands are dropped.
+    async fn interrupted(&self) -> Option<After> {
+        loop {
+            match self.inbox.try_recv() {
+                Ok(
+                    command @ (Command::Run { .. }
+                    | Command::Explain { .. }
+                    | Command::Close
+                    | Command::Commit
+                    | Command::Rollback),
+                ) => return Some(After::Next(command)),
+                Ok(Command::Stop { run_id }) if run_id == self.run_id => return Some(After::Idle),
+                Ok(command @ (Command::Export { .. } | Command::Count { .. })) => {
+                    refuse_busy(command, self.events).await;
+                }
+                Err(TryRecvError::Closed) => return Some(After::Hangup),
+                Err(TryRecvError::Empty) => return None,
+                Ok(_) => {}
+            }
         }
     }
 
@@ -1560,7 +1573,8 @@ impl Ctx<'_> {
     }
 
     /// Waits for a command of this run that `wanted` accepts or a `Stop` of it, or for any
-    /// `Run`, `Explain`, `Commit`, `Rollback` or `Close`; every other command is dropped.
+    /// `Run`, `Explain`, `Export`, `Count`, `Commit`, `Rollback` or `Close`; every other
+    /// command is dropped.
     async fn wait_for(&self, wanted: impl Fn(&Command) -> bool) -> Option<Command> {
         loop {
             let c = self.inbox.recv().await.ok()?;
@@ -1649,7 +1663,7 @@ async fn run_script(
     loop {
         // A new Run or Explain, a Close or this run's Stop sent mid-script abandons the
         // statements not yet begun.
-        if let Some(after) = cx.interrupted() {
+        if let Some(after) = cx.interrupted().await {
             return (after, tail);
         }
         // Core drains a cut leftover in its next prepare, so the drain is announced first and,
@@ -1675,7 +1689,7 @@ async fn run_script(
         };
         // The prepare's settle may spend a Stop's cancel; its Stop is already queued, so it is
         // read here, before the statement asks or executes.
-        if let Some(after) = cx.interrupted() {
+        if let Some(after) = cx.interrupted().await {
             pending.skip();
             return (after, tail);
         }
@@ -1713,7 +1727,7 @@ async fn run_script(
                 commits_open,
             })
             .await;
-            match answer(cx.inbox, run_id, stmt).await {
+            match answer(cx.inbox, cx.events, run_id, stmt).await {
                 Answer::Run => {}
                 Answer::RunAll => prod_ok = true,
                 Answer::Skip => {
@@ -1886,7 +1900,7 @@ async fn run_explain(
             commits_open: None,
         })
         .await;
-        match answer(cx.inbox, run_id, 0).await {
+        match answer(cx.inbox, cx.events, run_id, 0).await {
             Answer::Run | Answer::RunAll => {}
             Answer::Skip | Answer::Stop => {
                 cx.send(Event::StatementDone {
@@ -1920,7 +1934,7 @@ async fn run_explain(
     // The prepare's settle may spend a Stop's cancel; its Stop is already queued, so it is
     // read here. A stopped explain ends skipped, as one stopped at its confirm does. As a
     // script's statement, a prepared explain yields to a newer run.
-    match cx.interrupted() {
+    match cx.interrupted().await {
         None => {}
         Some(After::Idle) => {
             drop(pending);
@@ -1959,13 +1973,13 @@ enum Flow {
     Hangup,
 }
 
-/// How `command` cuts a stream of run `run_id`, if it does.
+/// How `command` cuts a stream of run `run_id`, if it does. A Count or Export never cuts a
+/// live stream: the caller refuses it, and only a stream parked at its cap yields to one.
 fn cut_by(command: Command, run_id: u64) -> Option<Flow> {
     match command {
-        Command::Run { .. }
-        | Command::Explain { .. }
-        | Command::Export { .. }
-        | Command::Count { .. } => Some(Flow::Cut(StopReason::NewRun, Some(command))),
+        Command::Run { .. } | Command::Explain { .. } => {
+            Some(Flow::Cut(StopReason::NewRun, Some(command)))
+        }
         Command::Close => Some(Flow::Cut(StopReason::Closed, Some(command))),
         // Ending the transaction is the user's own stop; it runs once the stream settled.
         Command::Commit | Command::Rollback => Some(Flow::Cut(StopReason::User, Some(command))),
@@ -1982,9 +1996,30 @@ fn cut_by(command: Command, run_id: u64) -> Option<Flow> {
         | Command::ReadKey { .. }
         | Command::Messages { .. }
         | Command::ReadObject { .. }
+        | Command::Export { .. }
         | Command::CancelExport { .. }
+        | Command::Count { .. }
         | Command::CancelCount { .. } => None,
     }
+}
+
+/// Answers a Count or Export that arrived while the session was busy: it never starts, and its
+/// end is sent losslessly so the tab never waits on it. Any other command is left alone.
+async fn refuse_busy(command: Command, events: &Sender<Event>) {
+    let refused = if let Command::Count { count_id, .. } = command {
+        Event::CountDone {
+            count_id,
+            result: Err(CountFailed::Busy),
+        }
+    } else if let Command::Export { export_id, .. } = command {
+        Event::ExportDone {
+            export_id,
+            result: Err(ExportFailed::Busy),
+        }
+    } else {
+        return;
+    };
+    let _ = events.send(refused).await;
 }
 
 /// What `pump` knows of its statement before streaming it.
@@ -2033,13 +2068,16 @@ async fn pump(stream: &mut ResultStream<'_>, cx: &Ctx<'_>, plan: &Plan, tally: &
     let mut held: Option<ResultBatch> = None;
     let mut heap: u64 = 0;
     loop {
-        // Between batches a new Run, a Close or this run's Stop cuts the stream; any other
-        // command is dropped.
+        // Between batches a new Run, a Close or this run's Stop cuts the stream; a Count or
+        // Export is refused and any other command is dropped.
         loop {
             match cx.inbox.try_recv() {
                 // A Pull that beat the park is kept as its credit, so it is never lost.
                 Ok(Command::Pull { run_id }) if run_id == cx.run_id && credit == Some(0) => {
                     credit = Some(1)
+                }
+                Ok(c @ (Command::Export { .. } | Command::Count { .. })) => {
+                    refuse_busy(c, cx.events).await;
                 }
                 Ok(c) => {
                     if let Some(flow) = cut_by(c, cx.run_id) {
@@ -2064,7 +2102,7 @@ async fn pump(stream: &mut ResultStream<'_>, cx: &Ctx<'_>, plan: &Plan, tally: &
                         }
                         AtCap::End(flow) => return flow,
                     },
-                    Err(e) => return failed(e, cx),
+                    Err(e) => return failed(e, cx).await,
                 }
             }
             if !paused_sent {
@@ -2090,6 +2128,10 @@ async fn pump(stream: &mut ResultStream<'_>, cx: &Ctx<'_>, plan: &Plan, tally: &
             match pulled {
                 None | Some(Err(_)) => parks = false,
                 Some(Ok(Some(Command::Pull { .. }))) => credit = Some(1),
+                Some(Ok(Some(c @ (Command::Export { .. } | Command::Count { .. })))) => {
+                    refuse_busy(c, cx.events).await;
+                    continue; // park again
+                }
                 Some(Ok(Some(c))) => match cut_by(c, cx.run_id) {
                     Some(flow) => return flow,
                     None => continue, // park again
@@ -2131,7 +2173,7 @@ async fn pump(stream: &mut ResultStream<'_>, cx: &Ctx<'_>, plan: &Plan, tally: &
                 AtCap::Resume => parks = false,
                 AtCap::End(flow) => return flow,
             },
-            Err(e) => return failed(e, cx),
+            Err(e) => return failed(e, cx).await,
         }
     }
 }
@@ -2208,8 +2250,12 @@ async fn at_cap(
                 ExecuteError::SessionClosed,
             ))),
         },
-        // wait_fetch returns only this run's Stop, a Run, Explain, Export, Count, Commit,
-        // Rollback or Close besides a Fetch.
+        // The one place a Count or Export cuts: the stream is parked, not live.
+        c @ (Command::Export { .. } | Command::Count { .. }) => {
+            AtCap::End(Flow::Cut(StopReason::NewRun, Some(c)))
+        }
+        // wait_fetch returns only this run's Stop, a Run, Explain, Commit, Rollback or Close
+        // besides a Fetch.
         c @ (Command::Run { .. }
         | Command::Explain { .. }
         | Command::Confirm { .. }
@@ -2226,9 +2272,7 @@ async fn at_cap(
         | Command::ReadObject { .. }
         | Command::Commit
         | Command::Rollback
-        | Command::Export { .. }
         | Command::CancelExport { .. }
-        | Command::Count { .. }
         | Command::CancelCount { .. }) => AtCap::End(cut_by(c, cx.run_id).unwrap_or(Flow::Hangup)),
     }
 }
@@ -2246,11 +2290,13 @@ async fn unless_released<T>(parked: Option<&Parked>, wait: impl Future<Output = 
 }
 
 /// How a failed read ends the stream. A Stop sent with a cancel makes the read fail, so a
-/// cancelled read yields to a cut waiting in the inbox.
-fn failed(e: ExecuteError, cx: &Ctx<'_>) -> Flow {
+/// cancelled read yields to a cut waiting in the inbox; a Count or Export there is refused.
+async fn failed(e: ExecuteError, cx: &Ctx<'_>) -> Flow {
     if matches!(e, ExecuteError::Cancelled) {
         while let Ok(command) = cx.inbox.try_recv() {
-            if let Some(flow) = cut_by(command, cx.run_id) {
+            if matches!(command, Command::Export { .. } | Command::Count { .. }) {
+                refuse_busy(command, cx.events).await;
+            } else if let Some(flow) = cut_by(command, cx.run_id) {
                 return flow;
             }
         }
@@ -2325,9 +2371,14 @@ enum Answer {
 }
 
 /// Waits for the answer to statement `stmt` of run `run_id`; this run's Stop ends the script,
-/// a new Run, a Commit, a Rollback or a Close abandons it, and answers meant for anything
-/// else are ignored.
-async fn answer(inbox: &Receiver<Command>, run_id: u64, stmt: usize) -> Answer {
+/// a new Run, a Commit, a Rollback or a Close abandons it, a Count or Export is refused, and
+/// answers meant for anything else are ignored.
+async fn answer(
+    inbox: &Receiver<Command>,
+    events: &Sender<Event>,
+    run_id: u64,
+    stmt: usize,
+) -> Answer {
     loop {
         match inbox.recv().await {
             Err(_) => return Answer::Hangup,
@@ -2341,11 +2392,12 @@ async fn answer(inbox: &Receiver<Command>, run_id: u64, stmt: usize) -> Answer {
                 return Answer::Skip;
             }
             Ok(Command::Stop { run_id: r }) if r == run_id => return Answer::Stop,
+            Ok(command @ (Command::Export { .. } | Command::Count { .. })) => {
+                refuse_busy(command, events).await;
+            }
             Ok(
                 command @ (Command::Run { .. }
                 | Command::Explain { .. }
-                | Command::Export { .. }
-                | Command::Count { .. }
                 | Command::Close
                 | Command::Commit
                 | Command::Rollback),
