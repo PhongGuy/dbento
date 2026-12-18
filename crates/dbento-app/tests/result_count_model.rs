@@ -812,7 +812,13 @@ fn a_carry_whose_rerun_was_refused_never_reaches_the_next_browse_run(cx: &mut Te
 #[gpui_kit::test]
 fn run_again_after_a_count_loads_every_counted_row(cx: &mut TestAppContext) {
     let fx = fixture("", "read_only = true");
-    let m = model(cx, &fx);
+    init_tokio(cx);
+    // A short idle complete reads the re-run past its first-rows pause with no click.
+    let tuning = RunnerTuning {
+        idle_complete: std::time::Duration::from_millis(50),
+        ..RunnerTuning::default()
+    };
+    let m = cx.new(|_| TabModel::with_tuning(spec(&fx, "lite"), tuning));
     parked(cx, &m, FIVE_K, 100);
     assert!(m.update(cx, |m, cx| m.start_count(0, cx)));
     wait_state(cx, &m, "the total", |s| {
@@ -828,11 +834,6 @@ fn run_again_after_a_count_loads_every_counted_row(cx: &mut TestAppContext) {
         Some(10_000),
         "the step that holds 5,000, not 1,000"
     );
-    // The re-run stops at the first-rows pause like any run; filling on reaches its limit.
-    wait_real(cx, "the first rows", |cx| {
-        m.read_with(cx, |m, _| m.run_id() > run && !m.running())
-    });
-    m.update(cx, |m, _| m.fetch_next());
     wait_real(cx, "every row", |cx| {
         m.read_with(cx, |m, _| {
             m.run_id() > run
