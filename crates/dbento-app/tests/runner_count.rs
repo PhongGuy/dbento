@@ -202,7 +202,7 @@ async fn a_run_cancels_the_count_then_runs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_export_during_a_count_is_refused_and_the_count_finishes() {
+async fn an_export_during_a_count_is_refused_and_the_count_runs_on() {
     // HUGE outlives the refusal, so the count is provably live when the export lands; its own
     // Cancel then ends it, which shows the refused export never cut it.
     let fx = fixture("", "");
@@ -234,7 +234,7 @@ async fn an_export_during_a_count_is_refused_and_the_count_finishes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_count_during_an_export_is_refused_and_the_export_finishes() {
+async fn a_count_during_an_export_is_refused_and_the_export_runs_on() {
     // HUGE outlives the refusal, so the export is provably live when the count lands; its own
     // Cancel then ends it, which shows the refused count never cut it.
     let fx = fixture("", "");

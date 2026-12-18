@@ -81,15 +81,15 @@ impl TabModel {
         ) {
             return None;
         }
-        if let Some(reason) = self.busy() {
-            return Some(Err(reason));
-        }
         let writes = if self.browses() {
             self.counted_browse(stmt)?;
             Writes::No
         } else {
             r.writes.unwrap_or(Writes::Unknown)
         };
+        if let Some(reason) = self.busy() {
+            return Some(Err(reason));
+        }
         // Any refusal but a write is one the session cannot enforce.
         let availability = result_count(engine, self.read_only_level, writes);
         Some(if availability == Availability::Writes {

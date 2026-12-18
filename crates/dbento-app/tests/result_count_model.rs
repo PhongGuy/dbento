@@ -461,3 +461,25 @@ fn count_is_off_at_the_first_rows_pause(cx: &mut TestAppContext) {
         );
     });
 }
+
+#[gpui_kit::test]
+fn a_browse_whose_target_is_settling_hides_count_even_while_loading(cx: &mut TestAppContext) {
+    let fx = fixture(BIG, "");
+    let m = ready(cx, &fx, "t");
+    assert!(
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some()),
+        "the browse parks at its cap"
+    );
+    m.update(cx, |m, _| m.fetch_all());
+    let rel = dbento_core::RelationRef::new("main", "t");
+    m.update(cx, |m, cx| {
+        m.defer_target(rel, dbento_core::Browse::default(), cx)
+    });
+    m.read_with(cx, |m, _| {
+        assert_eq!(
+            m.count_offer_state(0),
+            None,
+            "a browse with no settled target has no Count, busy or not"
+        )
+    });
+}
