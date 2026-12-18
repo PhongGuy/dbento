@@ -250,6 +250,7 @@ mod schema_tree_view;
 mod script_open;
 mod script_save;
 mod script_targets;
+mod scroll_areas;
 mod scroll_layout;
 mod scroll_servers;
 mod segmented_keys;
