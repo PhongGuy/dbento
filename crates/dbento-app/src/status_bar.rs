@@ -13,7 +13,7 @@ use gpui_kit::{
 
 use crate::link::LinkState;
 use crate::query_tab::QueryTab;
-use crate::results_pane::{MORE_ROWS, MORE_ROWS_RELEASED, format_rows, row_count};
+use crate::results_pane::{MORE_ROWS, MORE_ROWS_RELEASED, format_rows, row_count, stopped};
 use crate::runner::{StatementEnd, StopReason};
 use crate::sidebar::{color_name, tag_color};
 use crate::tab_model::{CapView, StatementResult, TabModel};
@@ -256,7 +256,7 @@ pub fn status_bar(
         if !r.store.columns().is_empty() {
             let rows = match model.awaiting_rows(r.stmt) {
                 Some(_) => "Running\u{2026}".to_owned(),
-                None => row_count(r.store.rows(), model.more_rows(r.stmt)),
+                None => row_count(r.store.rows(), model.more_rows(r.stmt) || stopped(r)),
             };
             last = last.child(figure("status-rows", rows));
         }
