@@ -1106,3 +1106,73 @@ fn a_refiling_within_one_poll_replaces_the_dialog(cx: &mut TestAppContext) {
         "the new filing was approved"
     );
 }
+
+const PREFIX: &str = "The AI is waiting for your answer: ";
+
+#[gpui_kit::test]
+fn a_waiting_call_shows_how_long_it_still_waits(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = file(&s, "calm", SQL1, vec![], 1);
+    let _guard = store(&s)
+        .wait_start(r.id(), SystemTime::now() + Duration::from_secs(120))
+        .unwrap();
+    tick(cx);
+    tick(cx);
+    let line = label_of(cx, s.win, "approval-countdown").expect("the countdown shows");
+    let left = line
+        .strip_prefix(PREFIX)
+        .unwrap_or_else(|| panic!("{line}"));
+    assert!(left == "2:00" || left == "1:59", "{line}");
+    assert!(!present(cx, s.win, "approval-countdown-done"));
+}
+
+#[gpui_kit::test]
+fn without_a_waiting_call_no_countdown_shows(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    file(&s, "calm", SQL1, vec![], 1);
+    tick(cx);
+    tick(cx);
+    assert!(present(cx, s.win, "approval-dialog"));
+    assert!(!present(cx, s.win, "approval-countdown"));
+    assert!(!present(cx, s.win, "approval-countdown-done"));
+}
+
+#[gpui_kit::test]
+fn at_zero_the_answers_wait_and_a_later_deadline_frees_them(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = file(&s, "calm", SQL1, vec![], 1);
+    let soon = store(&s)
+        // Far enough out that the watcher reads the marker live before it passes.
+        .wait_start(r.id(), SystemTime::now() + Duration::from_secs(3))
+        .unwrap();
+    tick(cx);
+    tick(cx);
+    wait_real(cx, "the countdown to reach zero", |cx| {
+        label_of(cx, s.win, "approval-countdown-done").as_deref() == Some("Closing...")
+    });
+    tick(cx);
+    assert!(
+        present(cx, s.win, "approval-countdown-done"),
+        "a passed marker keeps the line"
+    );
+    click_id(cx, s.win, "approval-approve");
+    assert!(
+        present(cx, s.win, "approval-dialog"),
+        "a click at zero answers nothing"
+    );
+    assert!(!store(&s).answered(r.id()).unwrap(), "no grant at zero");
+    drop(soon);
+    let _later = store(&s)
+        .wait_start(r.id(), SystemTime::now() + Duration::from_secs(120))
+        .unwrap();
+    tick(cx);
+    assert!(
+        present(cx, s.win, "approval-countdown"),
+        "a later deadline shows again"
+    );
+    click_id(cx, s.win, "approval-approve");
+    assert!(
+        store(&s).answered(r.id()).unwrap(),
+        "the answers work again"
+    );
+}

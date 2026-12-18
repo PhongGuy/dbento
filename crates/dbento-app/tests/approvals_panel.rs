@@ -582,3 +582,55 @@ fn a_request_closed_for_no_response_reads_no_response(cx: &mut TestAppContext) {
         Some("calm \u{B7} x.db \u{B7} INSERT INTO t VALUES (1) \u{B7} no response")
     );
 }
+
+#[gpui_kit::test]
+fn a_waiting_row_shows_the_time_left(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    click_id(cx, s.win, "rail-approvals");
+    let r = file(&s, 1);
+    let _guard = store(&s)
+        .wait_start(r.id(), SystemTime::now() + Duration::from_secs(120))
+        .unwrap();
+    tick(cx);
+    let row = label_of(cx, s.win, ("approvals-pending", 0usize)).expect("a pending row");
+    let left = row
+        .strip_prefix("calm \u{B7} c.db \u{B7} INSERT INTO t VALUES (1) \u{B7} AI waiting ")
+        .unwrap_or_else(|| panic!("{row}"));
+    assert!(left == "2:00" || left == "1:59", "{row}");
+}
+
+#[gpui_kit::test]
+fn a_row_keeps_its_own_deadline_when_another_row_goes(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    click_id(cx, s.win, "rail-approvals");
+    let waits = file(&s, 2);
+    let plain = ApprovalRequest::new(
+        s.dir.path(),
+        "calm",
+        crate::support::approval_target(s.dir.path(), "calm"),
+        "INSERT INTO t VALUES (2)",
+        Writes::Yes,
+        vec![],
+    )
+    .with_time(SystemTime::now() - Duration::from_secs(1));
+    store(&s).request(&plain).unwrap();
+    let _guard = store(&s)
+        .wait_start(waits.id(), SystemTime::now() + Duration::from_secs(120))
+        .unwrap();
+    tick(cx);
+    let rows: Vec<String> = (0..2usize)
+        .map(|i| label_of(cx, s.win, ("approvals-pending", i)).expect("two rows"))
+        .collect();
+    let waiting = rows
+        .iter()
+        .filter(|r| r.contains(" \u{B7} AI waiting "))
+        .count();
+    assert_eq!(waiting, 1, "{rows:?}");
+    store(&s).decide(waits.id(), Decision::Approve).unwrap();
+    tick(cx);
+    assert_eq!(
+        label_of(cx, s.win, ("approvals-pending", 0usize)).as_deref(),
+        Some("calm \u{B7} c.db \u{B7} INSERT INTO t VALUES (2)"),
+        "the remaining row shows no deadline of the row that went"
+    );
+}

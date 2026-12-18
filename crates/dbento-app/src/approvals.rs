@@ -11,7 +11,9 @@ use dbento_core::{
 };
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{ActiveTheme as _, Placement, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Placement, WindowExt, h_flex, v_flex,
+};
 use gpui_kit::{
     App, AppContext as _, FocusHandle, InteractiveElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, TestSupportExt, Window, div, px,
@@ -393,6 +395,12 @@ pub fn still_pending(dir: &Path, request: &ApprovalRequest) -> Option<bool> {
     )
 }
 
+/// `ApprovalStore::waiting_until` under `dir`; None when the folder cannot be opened.
+/// Blocking: call it off the main thread.
+pub fn waiting_until(dir: &Path, id: &str) -> Option<SystemTime> {
+    ApprovalStore::open(dir).ok()?.waiting_until(id)
+}
+
 /// The recorded answer to `request` under `dir`, Unknown when none can be read.
 /// Blocking: call it off the main thread.
 pub fn verdict_of(dir: &Path, request: &ApprovalRequest) -> Verdict {
@@ -426,10 +434,13 @@ impl Asked {
 }
 
 /// Opens the modal; `answer` yields the user's decision once. `queued` counts the pending
-/// requests, this one included, and is read on every frame so "1 of N" stays live.
+/// requests, this one included, and is read on every frame so "1 of N" stays live. `deadline`
+/// holds when a waiting AI call gives up; it is read at every paint for the countdown, and once
+/// that reads done the answers are disabled.
 pub fn ask_approval(
     shown: Shown,
     queued: impl Fn(&App) -> usize + 'static,
+    deadline: Rc<Cell<Option<SystemTime>>>,
     window: &mut Window,
     cx: &mut App,
 ) -> Asked {
@@ -468,13 +479,28 @@ pub fn ask_approval(
             if !focused.replace(true) {
                 window.focus(&focus, cx);
             }
-            // Only a denial carries the typed reason; an approval needs none.
+            let left = deadline
+                .get()
+                .map(|until| countdown(until, SystemTime::now()));
+            let done = left == Some(Countdown::Done);
+            // Only a denial carries the typed reason; an approval needs none. Past the waiting
+            // call's deadline the answers are disabled, and a click the kit still delivers to a
+            // disabled button rechecks the deadline and answers nothing.
             let answer = |id: &'static str, decision: Decision| {
-                let (tx, input) = (tx.clone(), reason_input.clone());
+                let (tx, input, deadline) =
+                    (tx.clone(), reason_input.clone(), Rc::clone(&deadline));
                 Button::new(id)
                     .accessibility_id(id)
                     .h(px(32.))
+                    .disabled(done)
                     .on_click(move |_, window, cx| {
+                        let now = SystemTime::now();
+                        if deadline
+                            .get()
+                            .is_some_and(|u| countdown(u, now) == Countdown::Done)
+                        {
+                            return;
+                        }
                         let typed = input.read(cx).value().trim().to_owned();
                         let reason =
                             (decision == Decision::Deny && !typed.is_empty()).then_some(typed);
@@ -563,6 +589,14 @@ pub fn ask_approval(
                                 // The target wraps rather than truncates: it is what will run.
                                 .child(text("approval-target", target.clone()))
                                 .children(class.clone().map(|c| text("approval-class", c)))
+                                // Muted like the lines around it: a deadline, not an alarm.
+                                .children(left.map(|left| {
+                                    let id = match left {
+                                        Countdown::Done => "approval-countdown-done",
+                                        Countdown::Left(_) => "approval-countdown",
+                                    };
+                                    text(id, countdown_line(&left).into())
+                                }))
                                 // A plain-looking kit button, for the one tooltip that can sit
                                 // beside its line: below it the path would cover the SQL. Its
                                 // hover area reaches down into the gap so the tooltip sits lower.

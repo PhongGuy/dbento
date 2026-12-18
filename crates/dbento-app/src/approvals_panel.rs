@@ -1,7 +1,9 @@
 //! The approvals panel: MCP requests waiting for an answer, this session's decisions with what
 //! became of them, and the command that connects an AI client to the workspace.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use dbento_core::{ApprovalRequest, Decision, GrantState, display_sql};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -12,7 +14,7 @@ use gpui_kit::{
     Window, div,
 };
 
-use crate::approvals::{CliPath, cli_hint, connect_command};
+use crate::approvals::{CliPath, Countdown, cli_hint, connect_command, countdown};
 use crate::status_bar::first_line;
 use crate::{theme, ui};
 
@@ -71,6 +73,8 @@ impl Decided {
 /// The approvals dock: a view of what its owner last set.
 pub struct ApprovalsPanel {
     pending: Vec<ApprovalRequest>,
+    // When the AI call waiting on a pending filing (id and time) gives up.
+    deadlines: HashMap<(String, SystemTime), SystemTime>,
     decided: Vec<Decided>,
     workspace: Option<PathBuf>,
     cli: CliPath,
@@ -86,6 +90,7 @@ impl ApprovalsPanel {
     pub fn with_cli(cli: CliPath, _cx: &mut Context<Self>) -> Self {
         ApprovalsPanel {
             pending: Vec::new(),
+            deadlines: HashMap::new(),
             decided: Vec::new(),
             workspace: None,
             cli,
@@ -106,6 +111,32 @@ impl ApprovalsPanel {
         }
         (self.pending, self.decided, self.workspace) = (pending, decided, workspace);
         cx.notify();
+    }
+
+    /// Deadlines keyed by filing (`r.id()`, `r.time()`), so a row never shows another row's
+    /// time when `set` and this arrive at different polls; redraws while any is set.
+    pub fn set_deadlines(
+        &mut self,
+        deadlines: HashMap<(String, SystemTime), SystemTime>,
+        cx: &mut Context<Self>,
+    ) {
+        // The time left is painted from the clock, so a set deadline repaints every poll.
+        let changed = self.deadlines != deadlines;
+        self.deadlines = deadlines;
+        if changed || !self.deadlines.is_empty() {
+            cx.notify();
+        }
+    }
+
+    // A pending row's text: its summary, plus the time its waiting AI call has left.
+    fn pending_label(&self, r: &ApprovalRequest, now: SystemTime) -> String {
+        let text = summary(r);
+        let key = (r.id().to_owned(), r.time());
+        match self.deadlines.get(&key).map(|until| countdown(*until, now)) {
+            Some(Countdown::Left(left)) => format!("{text} \u{b7} AI waiting {left}"),
+            Some(Countdown::Done) => format!("{text} \u{b7} closing"),
+            None => text,
+        }
     }
 }
 
@@ -154,11 +185,14 @@ impl Render for ApprovalsPanel {
                 .child(label)
         };
         let empty = |text: &'static str| div().px_3().py_1().text_sm().text_color(dim).child(text);
+        let now = SystemTime::now();
         let pending: Vec<_> = self
             .pending
             .iter()
             .enumerate()
-            .map(|(i, r)| row(("approvals-pending", i).into(), summary(r)).into_any_element())
+            .map(|(i, r)| {
+                row(("approvals-pending", i).into(), self.pending_label(r, now)).into_any_element()
+            })
             .collect();
         let decided: Vec<_> = self
             .decided
