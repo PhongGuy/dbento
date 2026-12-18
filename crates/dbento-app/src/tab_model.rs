@@ -427,7 +427,7 @@ struct Cap {
     fetching: bool,
     ended: bool,
     expired: Option<Expiry>,
-    /// The user stopped this cap, so nothing that ends it later reads as an expiry.
+    /// The user stopped this cap, so a later Count or Export does not mark it Superseded.
     stopped: bool,
 }
 
@@ -4072,8 +4072,9 @@ impl TabModel {
     }
 
     /// How result 0 would continue; None unless this tab browses a stable-key target, result 0
-    /// ended `Truncated` by a park expiry, the run had a row cap, nothing runs or saves, and
-    /// (for Keyset) the last loaded row's key has no NULL and result 0 has memory budget left.
+    /// ended `Truncated` by a park expiry, the run had a row cap, nothing runs or saves, no
+    /// Count or Export holds the session, and (for Keyset) the last loaded row's key has no
+    /// NULL and result 0 has memory budget left.
     pub fn continuation(&self) -> Option<Continuation> {
         let state = self.browse.as_ref()?;
         let ready = !self.closed
@@ -4293,8 +4294,8 @@ impl TabModel {
     }
 
     /// Not a browse tab, the last result ended `Truncated` by a park expiry, the run text is
-    /// one statement (`statement_count`, so a SurrealDB unit of several never re-runs), and the
-    /// row limit has a next step.
+    /// one statement (`statement_count`, so a SurrealDB unit of several never re-runs), the
+    /// row limit has a next step, and no Count or Export holds the session.
     pub fn can_run_again(&self) -> bool {
         // Only read-only statements park, so an expired result needs no write check here.
         let Some(last) = self.results.last() else {

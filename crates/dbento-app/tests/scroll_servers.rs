@@ -111,7 +111,7 @@ fn browse_across_writes(
     assert_eq!(scroll_to_end(cx, m), 2, "two keyset pages reach the end");
     // The first page stays as loaded, row 10 included. Later pages see the writes, except the
     // row inserted below the last loaded key, which keyset paging never reaches.
-    let expected = range((1..=2500).filter(|&i| i <= 1000 || i != 1500).chain([9999]));
+    let expected = range((1..=2500).filter(|&i| i != 1500).chain([9999]));
     let got = ids(cx, m);
     assert_eq!(got, expected, "every page as keyset paging sees it");
 }
@@ -165,6 +165,7 @@ fn a_sqlite_browse_scrolls_to_its_end_by_key_across_writes(cx: &mut TestAppConte
 }
 
 const LONG: Duration = Duration::from_secs(30);
+const WRITE_CAP: Duration = Duration::from_secs(10);
 const PG_W: &str = "CREATE TABLE w(id int PRIMARY KEY, pad text); \
     INSERT INTO w SELECT x, repeat('x', 200) FROM generate_series(1, 200000) x;";
 const MY_W: [&str; 3] = [
@@ -177,6 +178,13 @@ const W_WRITES: [&str; 2] = [
     "DELETE FROM w WHERE id = 1500",
     "UPDATE w SET pad = 'changed' WHERE id = 1600",
 ];
+
+/// Runs a write made while the query is parked; a parked read must never block it, so a write
+/// that waits fails the test well before the park's own expiry would free it.
+fn unblocked<T>(rt: &tokio::runtime::Handle, write: impl std::future::Future<Output = T>) -> T {
+    rt.block_on(tokio::time::timeout(WRITE_CAP, write))
+        .expect("a write waited on the parked read")
+}
 
 /// Parks `SELECT id, pad FROM w ORDER BY id` at 1,000 rows, writes, then fetches two more
 /// pages on scroll; the pages show `w` as the statement first saw it.
@@ -230,7 +238,7 @@ fn a_parked_postgres_query_fetches_its_own_snapshot_on_scroll(cx: &mut TestAppCo
     let (db, _dir, spec) = rt.block_on(support::pg_spec(""));
     rt.block_on(async { db.admin().await.batch_execute(PG_W).await.unwrap() });
     fetch_across_writes(cx, spec, &mut |sql: &str| {
-        rt.block_on(db.scalar(sql));
+        unblocked(&rt, db.scalar(sql));
     });
 }
 
@@ -244,6 +252,6 @@ fn a_parked_mysql_query_fetches_its_own_snapshot_on_scroll(cx: &mut TestAppConte
     }
     let (_dir, spec) = support::my_spec(&db, "");
     fetch_across_writes(cx, spec, &mut |sql: &str| {
-        rt.block_on(db.scalar(sql));
+        unblocked(&rt, db.scalar(sql));
     });
 }

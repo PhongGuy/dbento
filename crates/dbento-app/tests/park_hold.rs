@@ -138,6 +138,10 @@ fn my_gate(cx: &mut TestAppContext, rt: &tokio::runtime::Handle, db: MyDb) {
         Ok(()),
         "a row write never waits on a parked read"
     );
+    assert!(
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some()),
+        "the write ran while the read was still parked"
+    );
     println!(
         "my ddl while parked: {:?}",
         my_try(cx, &spec, "ALTER TABLE probe_t ADD COLUMN z0 INT")
@@ -169,6 +173,10 @@ fn a_parked_postgres_read_lets_row_writes_through_and_lets_go_by_the_next_statem
         )),
         Ok(()),
         "a row write never waits on a parked read"
+    );
+    assert!(
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some()),
+        "the write ran while the read was still parked"
     );
     println!(
         "pg ddl while parked: {:?}",
