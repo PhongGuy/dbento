@@ -23,7 +23,7 @@ use gpui_kit::{App, Context, Entity, EventEmitter, Pixels, Task};
 
 use crate::browse::{self, BrowseEvent, BrowseState, EditBlock};
 use crate::catalog::catalog_options;
-use crate::export::{ExportEnd, SESSION_REOPENED};
+use crate::export::{EXPORT_REFUSED, ExportEnd, SESSION_REOPENED};
 use crate::grid::{ColumnView, cell_display, fit_width_at};
 use crate::history::{HistoryLog, history_outcome};
 use crate::host_keys::{Gated, with_trust};
@@ -51,7 +51,8 @@ mod tab_count;
 mod tab_txn;
 
 pub use tab_count::{
-    COUNT_IN_TXN, COUNT_NOT_ENFORCED, COUNT_SESSION_REOPENED, COUNT_WRITES, CountState,
+    COUNT_BUSY, COUNT_IN_TXN, COUNT_LOADING, COUNT_NOT_ENFORCED, COUNT_REFUSED,
+    COUNT_SESSION_REOPENED, COUNT_WRITES, CountState,
 };
 
 /// The row limits the `row-limit` button cycles through; None leaves only the memory budget.
@@ -611,6 +612,8 @@ pub struct TabModel {
     count_ids: u64,
     /// The running count reads a browse's one `count(*)`, whose tally is no partial count.
     count_scalar: bool,
+    /// The running count's id and its result's count before it, restored if the runner refuses it.
+    count_before: Option<(u64, CountState)>,
 }
 
 /// The conflicting rows as a reload read them, by loaded row.
@@ -787,6 +790,7 @@ impl TabModel {
             export_end: None,
             count_ids: 0,
             count_scalar: false,
+            count_before: None,
         }
     }
 
@@ -929,6 +933,7 @@ impl TabModel {
         self.ticking = None;
         self.executing = None;
         self.results.clear();
+        self.count_before = None;
         // Only the commit's own re-run checks its candidates; any other run drops them.
         self.kept.clear();
         self.kept_check = std::mem::take(&mut self.kept_next);
@@ -1224,6 +1229,11 @@ impl TabModel {
     /// Some when result `stmt` came from the tab's SQL in this connection epoch on the open,
     /// unfenced session, `whole_result_export` offers it, and no export or count is running.
     pub fn whole_export(&self, stmt: usize) -> Option<WholeExport> {
+        // A continuation's rows are not its SQL's own, and a busy session would be cut by an
+        // export, so neither offers one.
+        if self.append.is_some() || self.busy().is_some() {
+            return None;
+        }
         // A browse shows its table, not its SQL's rows, so it never re-runs as an export.
         let (r, engine) = self.rerunnable(stmt).filter(|_| !self.browses())?;
         let writes = r.writes.unwrap_or(Writes::Unknown);
@@ -1781,6 +1791,11 @@ impl TabModel {
                         file,
                         rows: 0,
                         reason: SESSION_REOPENED.to_owned(),
+                    },
+                    Err(ExportFailed::Busy) => ExportEnd::Failed {
+                        file,
+                        rows: 0,
+                        reason: EXPORT_REFUSED.to_owned(),
                     },
                 });
             }

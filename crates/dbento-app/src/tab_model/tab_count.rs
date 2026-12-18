@@ -46,11 +46,18 @@ pub enum CountState {
 pub const COUNT_NOT_ENFORCED: &str = "this session cannot count read-only";
 /// Count's tooltip on a statement that writes.
 pub const COUNT_WRITES: &str = "the statement writes";
+/// Count's tooltip while a statement of the run is still executing.
+pub const COUNT_BUSY: &str = "wait for the run to finish";
+/// Count's tooltip while the result's rows still stream in: a pause, a fill, a fetch or a
+/// continuation.
+pub const COUNT_LOADING: &str = "rows are still loading";
 /// Count's tooltip while the tab's transaction is open.
 pub const COUNT_IN_TXN: &str = "commit or roll back first";
 /// A count's end when the session that produced the result has gone.
 pub const COUNT_SESSION_REOPENED: &str =
     "the session that produced this result has closed; run the statement again, then count";
+/// The notice when the runner refused a count because the result was still running or loading.
+pub const COUNT_REFUSED: &str = "Count did not start: the result is still running or loading";
 
 impl TabModel {
     /// None hides Count; Err(reason) shows it off with the reason as its tooltip.
@@ -80,6 +87,9 @@ impl TabModel {
         } else {
             r.writes.unwrap_or(Writes::Unknown)
         };
+        if let Some(reason) = self.busy() {
+            return Some(Err(reason));
+        }
         // Any refusal but a write is one the session cannot enforce.
         let availability = result_count(engine, self.read_only_level, writes);
         Some(if availability == Availability::Writes {
@@ -126,6 +136,7 @@ impl TabModel {
             session_gen: result.session_gen,
             job,
         });
+        self.count_before = Some((id, result.count.clone()));
         result.count = CountState::Counting {
             id,
             rows: 0,
@@ -165,8 +176,7 @@ impl TabModel {
             && r.plan.is_none()
             && self.key_view.is_none()
             && self.object_view.is_none()
-            && self.message_view.is_none()
-            && self.append.is_none();
+            && self.message_view.is_none();
         let same_session =
             r.epoch == self.epoch && self.connected && r.session_gen == self.session_gen;
         let free = !self.closed
@@ -174,6 +184,23 @@ impl TabModel {
             && self.export.is_none()
             && self.counting().is_none();
         (plain && same_session && free).then_some((r, r.engine?))
+    }
+
+    // Why the session cannot take a count or export now: rows still streaming in come first,
+    // since `running()` is also true while a fetch or continuation streams. `append` outlives
+    // its continuation, so only a running one is loading.
+    pub(super) fn busy(&self) -> Option<&'static str> {
+        let loading = self.paused().is_some()
+            || self.filling()
+            || self.cap.as_ref().is_some_and(|c| c.fetching)
+            || (self.running && self.append.is_some());
+        if loading {
+            Some(COUNT_LOADING)
+        } else if self.running() {
+            Some(COUNT_BUSY)
+        } else {
+            None
+        }
     }
 
     // SQLite reports a bound statement's text with NULL for each placeholder, so a run with
@@ -219,10 +246,16 @@ impl TabModel {
 
     pub(super) fn count_done(&mut self, id: u64, result: Result<CountSummary, CountFailed>) {
         let scalar = self.count_scalar;
-        let Some(state) = self.counted(id) else {
-            return;
+        // Only this count's own end takes its earlier state; another id's late end leaves it.
+        let before = match self.count_before.take() {
+            Some((was, earlier)) if was == id => Some(earlier),
+            other => {
+                self.count_before = other;
+                None
+            }
         };
-        *state = match result {
+        let busy = matches!(result, Err(CountFailed::Busy));
+        let end = match result {
             Ok(s) => CountState::Done {
                 rows: s.rows,
                 extra_results: s.extra_results,
@@ -240,12 +273,22 @@ impl TabModel {
                 CountState::Failed(COUNT_SESSION_REOPENED.to_owned())
             }
             Err(CountFailed::Count(e)) => CountState::Failed(e.to_string()),
+            // A refused count never ran, so the result keeps the count it showed before.
+            Err(CountFailed::Busy) => before.unwrap_or(CountState::Idle),
         };
+        let Some(state) = self.counted(id) else {
+            return;
+        };
+        *state = end;
+        if busy {
+            self.notice = Some(COUNT_REFUSED.into());
+        }
     }
 
     // Ends a running count that will hear nothing more from its runner, as `end` words it from
     // the rows seen so far.
     pub(super) fn end_count(&mut self, end: impl FnOnce(u64) -> CountState) {
+        self.count_before = None;
         if let Some(r) = self
             .results
             .iter_mut()

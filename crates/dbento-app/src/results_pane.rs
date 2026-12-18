@@ -280,6 +280,8 @@ pub enum ResultMark {
     More(u64),
     /// The statement never ran: its run stopped at its confirmation.
     Skipped,
+    /// Stopped before its end: these rows are loaded and the rest were never read.
+    Stopped(u64),
 }
 
 /// The mark for `r`, given the statement waiting on its question and whether more rows
@@ -291,6 +293,8 @@ pub fn result_mark(r: &StatementResult, asking: Option<usize>, more: bool) -> Re
         ResultMark::Failed
     } else if matches!(r.store.end(), Some(StatementEnd::Skipped)) {
         ResultMark::Skipped
+    } else if stopped(r) {
+        ResultMark::Stopped(r.store.rows())
     } else if more {
         ResultMark::More(r.store.rows())
     } else if let Some(StatementEnd::Complete(o)) = r.store.end()
@@ -300,6 +304,11 @@ pub fn result_mark(r: &StatementResult, asking: Option<usize>, more: bool) -> Re
     } else {
         ResultMark::Rows(r.store.rows())
     }
+}
+
+/// Whether `r` ended before its last row, so its loaded rows are never its whole count.
+pub fn stopped(r: &StatementResult) -> bool {
+    matches!(r.store.end(), Some(StatementEnd::Stopped { .. }))
 }
 
 /// The footer note for a completed `sql`: its count as [`changed_rows`] words it, "any changes
@@ -3332,7 +3341,8 @@ impl Render for ResultsPane {
                 ResultMark::Rows(_)
                 | ResultMark::Changed(_)
                 | ResultMark::Failed
-                | ResultMark::Skipped => summary(r),
+                | ResultMark::Skipped
+                | ResultMark::Stopped(_) => summary(r),
             });
             let sql = statement_label(&r.sql, r.engine);
             let tip: SharedString = match sql.is_empty() {
@@ -3360,7 +3370,7 @@ impl Render for ResultsPane {
                 }
                 ResultMark::Waiting => word("waiting".into()).into_any_element(),
                 ResultMark::Skipped => word("skipped".into()).into_any_element(),
-                ResultMark::More(n) => count(n, true).into_any_element(),
+                ResultMark::More(n) | ResultMark::Stopped(n) => count(n, true).into_any_element(),
             };
             div()
                 .id(("statement-result", ix))
@@ -3457,10 +3467,7 @@ impl Render for ResultsPane {
                 }
                 Some(StatementEnd::Complete(o)) => outcome_note(&r.sql, o).map(|n| (n, dim)),
                 Some(StatementEnd::Failed(e)) => Some((e.to_string(), danger)),
-                Some(StatementEnd::Stopped {
-                    reason: StopReason::User,
-                    ..
-                }) => Some(("stopped".to_owned(), dim)),
+                Some(StatementEnd::Stopped { .. }) => Some(("stopped".to_owned(), dim)),
                 _ => None,
             };
             let auto_paused = m.auto_load_paused(ix).map(|p| {
@@ -3493,7 +3500,7 @@ impl Render for ResultsPane {
             let running = m.awaiting_rows(r.stmt).map(running_label);
             let rows = match &running {
                 Some(text) => text.clone(),
-                None => row_count(r.store.rows(), m.more_rows(r.stmt)),
+                None => row_count(r.store.rows(), m.more_rows(r.stmt) || stopped(r)),
             };
             let model = self.model.clone();
             // A first-rows pause fills on to the cap, so Fetch next names the rows left to it.
