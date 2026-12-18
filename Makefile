@@ -109,7 +109,7 @@ XWIN_ENV := env 'CFLAGS_$(XWIN_TARGET)=-Wno-error=incompatible-pointer-types' \
 xwin-check:
 	$(XWIN_ENV) $(CARGO) xwin check $(XWIN_ARGS)
 
-# Release-style build with the xwin-release profile (runtime shaders, see Cargo.toml); not for shipping.
+# Release-style build with the xwin-release profile (placeholder shaders, see Cargo.toml); not for shipping.
 xwin-build:
 	$(XWIN_ENV) $(CARGO) xwin build --profile xwin-release $(XWIN_ARGS)
 
