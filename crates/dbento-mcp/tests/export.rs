@@ -461,3 +461,135 @@ async fn the_sweep_and_the_quota_see_only_their_own_workspace() {
     assert!(fresh.exists() && notes.exists());
     assert_eq!(state.names(b.root()).len(), 2, "b's files are its own");
 }
+
+/// Rows until a cancel, the timeout or the row cap: about a minute of streaming in debug.
+const LONG: &str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 1000000000) SELECT x FROM r";
+
+fn roomy() -> Value {
+    json!({"max_rows": 10_000_000, "max_bytes": 1_073_741_824u64, "quota_bytes": 10_737_418_240u64})
+}
+
+fn temp_count(state: &ExportState, root: &Path) -> usize {
+    state
+        .names(root)
+        .iter()
+        .filter(|n| n.starts_with(".dbento-export-"))
+        .count()
+}
+
+async fn until(secs: u64, check: impl Fn() -> bool) -> bool {
+    for _ in 0..secs * 10 {
+        if check() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn one_export_runs_at_a_time_and_a_cancel_frees_the_slot_once_its_file_is_gone() {
+    use dbento_core::{History, HistoryFilter, HistoryOutcome};
+    let state = ExportState::new();
+    let server = serve(&state, "", "").await;
+    let root = server.root().to_path_buf();
+    state.enable(&root, roomy());
+    let handle = server.start_call("export", ex("lite", LONG)).await;
+    assert!(
+        until(10, || temp_count(&state, &root) == 1).await,
+        "the export never started writing"
+    );
+    assert_eq!(
+        server.err("export", ex("lite", "SELECT 1 AS a")).await["code"],
+        "export_busy"
+    );
+    handle.cancel(None).await.expect("cancel sent");
+    let mut accepted = false;
+    for _ in 0..100 {
+        let r = server.call("export", ex("lite", "SELECT 1 AS a")).await;
+        if r.is_error != Some(true) {
+            accepted = true;
+            break;
+        }
+        assert_eq!(
+            crate::common::unfence(&text(&r)).1["error"]["code"],
+            "export_busy",
+            "{}",
+            text(&r)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(accepted, "the slot never came free");
+    assert_eq!(temp_count(&state, &root), 0, "{:?}", state.names(&root));
+    let files: Vec<String> = state
+        .names(&root)
+        .into_iter()
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    assert_eq!(files.len(), 1, "only the accepted export's file: {files:?}");
+    let entries = History::open(&server.history_file())
+        .unwrap()
+        .recent(&HistoryFilter::default(), 10);
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.sql() == LONG && *e.outcome() == HistoryOutcome::Cancelled),
+        "no Cancelled entry"
+    );
+}
+
+#[tokio::test]
+async fn the_timeout_discards_the_export_and_frees_the_slot() {
+    let state = ExportState::new();
+    let server =
+        TestServer::sqlite_with("", "", |o| state.options(o).timeout(Duration::from_secs(1))).await;
+    state.enable(server.root(), roomy());
+    let started = std::time::Instant::now();
+    let e = server.err("export", ex("lite", LONG)).await;
+    assert_eq!(e["code"], "timeout", "{e}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        state.names(server.root()).is_empty(),
+        "{:?}",
+        state.names(server.root())
+    );
+    server.ok("export", ex("lite", "SELECT 1 AS a")).await;
+}
+
+#[tokio::test]
+async fn an_export_that_opened_a_session_is_in_the_history() {
+    let state = ExportState::new();
+    let server = serve(&state, "", "").await;
+    server.err("export", ex("lite", "SELECT 1 AS off")).await;
+    state.enable(server.root(), json!({}));
+    server.ok("export", ex("lite", "SELECT 2 AS a")).await;
+    let history = std::fs::read_to_string(server.history_file()).unwrap();
+    assert!(!history.contains("SELECT 1 AS off"), "{history}");
+    assert!(
+        history.contains("SELECT 2 AS a") && history.contains("\"source\":\"mcp\""),
+        "{history}"
+    );
+}
+
+#[tokio::test]
+async fn the_server_sweeps_old_exports_when_it_starts() {
+    let state = ExportState::new();
+    let server = serve(&state, "", "").await;
+    state.enable(server.root(), json!({}));
+    server.ok("export", ex("lite", "SELECT 1 AS a")).await;
+    let old = state
+        .folder(server.root())
+        .join("20250101T000000Z-lite-0123456789abcdef.jsonl");
+    std::fs::write(&old, "{}\n").unwrap();
+    age(&old, 48);
+    let again = dbento_mcp::DbentoServer::new(
+        state.options(McpOptions::new(server.root())),
+        std::sync::Arc::new(dbento_core::MemoryStore::new()),
+    );
+    assert!(again.is_ok());
+    assert!(!old.exists(), "swept at start");
+}

@@ -104,6 +104,8 @@ pub struct DbentoServer {
     tuned: Arc<Mutex<Tuned>>,
     /// Unanswered waits in a row per request id, shared like `tuned`.
     no_response: Arc<Mutex<HashMap<String, u32>>>,
+    /// The one export running at a time, shared like `tuned`.
+    export_slot: crate::export::ExportSlot,
     tool_router: ToolRouter<Self>,
 }
 
@@ -284,12 +286,14 @@ impl DbentoServer {
     /// Opens the workspace once to fail early; every tool call re-opens it.
     pub fn new(options: McpOptions, store: Arc<dyn SecretStore>) -> Result<DbentoServer, McpError> {
         let root = Workspace::open(&options.workspace)?.dir().to_path_buf();
+        crate::export::sweep_at_start(&options, &root);
         Ok(DbentoServer {
             root,
             options,
             store,
             tuned: Arc::default(),
             no_response: Arc::default(),
+            export_slot: crate::export::ExportSlot::default(),
             tool_router: Self::tool_router(),
         })
     }
@@ -493,6 +497,11 @@ impl DbentoServer {
     /// The base folder for the per-workspace export folders, when `export` may write at all.
     pub(crate) fn export_dir(&self) -> Option<&std::path::Path> {
         self.options.export_dir.as_deref()
+    }
+
+    /// The slot an export holds while it runs.
+    pub(crate) fn export_slot(&self) -> &crate::export::ExportSlot {
+        &self.export_slot
     }
 
     /// Whether `name` is visible to the client; an unexposed connection looks nonexistent.

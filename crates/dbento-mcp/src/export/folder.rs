@@ -73,10 +73,6 @@ pub(crate) fn prepare(
 
 /// The default folder only when both levels exist and pass the checks; it creates no folder,
 /// though each check writes and removes an owner probe file.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the startup sweep uses it next")
-)]
 pub(crate) fn existing_default(base: &Path, root: &Path) -> Option<PathBuf> {
     let folder = base.join(mcp_export_key(root));
     (check_level(base).is_ok() && check_level(&folder).is_ok()).then_some(folder)

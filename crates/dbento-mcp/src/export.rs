@@ -3,22 +3,29 @@
 mod folder;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use dbento_core::ai_policy::{AiTuningPolicy, WorkspacePolicy};
 use dbento_core::export::{
     ExportCancel, ExportCut, ExportError, ExportFormat, ExportJob, ExportOptions, ExportRefusal,
     ExportSummary, export_statement,
 };
-use dbento_core::{Engine, statement_count};
+use dbento_core::{
+    Engine, ExecuteError, HistoryEntry, HistoryOutcome, HistorySource, statement_count,
+};
 use rmcp::RoleServer;
 use rmcp::service::RequestContext;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::McpOptions;
 use crate::error::ToolError;
 use crate::query::{REFUSED_CATEGORIES, one_statement};
 use crate::server::DbentoServer;
-use crate::session::enforcement_name;
+use crate::session::{enforcement_name, record};
+use crate::tuning::resolve_timeout;
 use folder::Place;
 
 /// What every answer says about the file it names.
@@ -113,18 +120,51 @@ struct AnswerColumn {
     type_name: String,
 }
 
+/// The one export a server runs at a time, shared by every clone of the server.
+#[derive(Clone, Default)]
+pub(crate) struct ExportSlot(Arc<AtomicBool>);
+
+/// Holds the slot taken; dropping it frees the slot.
+pub(crate) struct SlotGuard(Arc<AtomicBool>);
+
+impl ExportSlot {
+    /// The slot, or None while another export holds it.
+    pub(crate) fn try_take(&self) -> Option<SlotGuard> {
+        self.0
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| SlotGuard(Arc::clone(&self.0)))
+    }
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// What stopped an export before it ended on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stop {
+    /// The client cancelled the request.
+    Client,
+    /// The whole export ran past the statement timeout.
+    Deadline,
+}
+
 /// Checks that the user allows the export, then streams the statement's result to a new file
 /// in the export folder. Every refusal comes before anything is written.
 pub(crate) async fn run(
     server: &DbentoServer,
     args: ExportArgs,
-    _context: &RequestContext<RoleServer>,
+    context: &RequestContext<RoleServer>,
 ) -> Result<ExportAnswer, ToolError> {
     let found = server.find(&args.connection).await?;
     if statement_count(found.conn.engine(), &args.sql) != 1 {
         return Err(one_statement("export"));
     }
-    let policy = server.policy().await.export().clone();
+    let workspace_policy = server.policy().await;
+    let policy = workspace_policy.export().clone();
     if !policy.enabled() {
         return Err(ToolError::new(
             "export_off",
@@ -141,6 +181,19 @@ pub(crate) async fn run(
                 .to_owned(),
         ));
     }
+    // Held until the call answers, so a cancelled export frees it only once its temp is gone.
+    let Some(_slot) = server.export_slot().try_take() else {
+        return Err(ToolError::new(
+            "export_busy",
+            "another export is running on this server; retry once it has answered".to_owned(),
+        ));
+    };
+    let timeout = resolve_timeout(
+        &workspace_policy,
+        &server.tuned(),
+        Some(found.conn.name()),
+        server.base_timeout(Some(&found.conn)),
+    );
     let format = args.format.unwrap_or(Format::Jsonl);
     let (base, root) = (
         server.export_dir().map(Path::to_path_buf),
@@ -185,12 +238,7 @@ pub(crate) async fn run(
         .unwrap_or(policy.max_rows())
         .clamp(1, policy.max_rows());
     let (kind, options) = format.writer();
-    let command = args
-        .sql
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_uppercase();
+    let sql = args.sql.clone();
     let job = ExportJob::new(args.sql, kind, &path, options)
         .no_clobber()
         .private()
@@ -198,14 +246,42 @@ pub(crate) async fn run(
         .cut_to(&cut)
         .refuse_categories(&REFUSED_CATEGORIES)
         .refuse_object_reads();
-    let started = Instant::now();
-    let exported = export_statement(&mut opened.session, job, &ExportCancel::new(), &|_| {}).await;
+    let (started_at, started) = (SystemTime::now(), Instant::now());
+    let cancel = ExportCancel::new();
+    let work = export_statement(&mut opened.session, job, &cancel, &|_| {});
+    let (exported, stop) = until_done(work, &cancel, context, timeout).await;
     let elapsed = started.elapsed();
     let enforcement = opened.session.read_only_enforcement();
     // Core runs only on a database-enforced or gated session and settles it before the file
     // commits, so nothing the close reports can change what was exported.
     let _ = opened.session.close().await;
-    let summary = exported.map_err(|e| export_failure(&e, found.conn.engine(), &command))?;
+    let exported =
+        exported.map_err(|e| export_failure(e, stop, found.conn.engine(), &sql, timeout));
+    // Once a session opened, the statement is recorded however it ended.
+    if let Some(file) = server.history_file() {
+        let outcome = match &exported {
+            Ok(s) => HistoryOutcome::Ok {
+                rows: s.rows,
+                truncated: s.truncated.is_some(),
+                rows_affected: None,
+            },
+            Err(e) if e.code() == "cancelled" => HistoryOutcome::Cancelled,
+            Err(e) => HistoryOutcome::Failed {
+                message: e.message().to_owned(),
+            },
+        };
+        let entry = HistoryEntry::new(
+            started_at,
+            &opened.dir,
+            opened.conn.name(),
+            &sql,
+            elapsed,
+            outcome,
+        )
+        .with_source(HistorySource::Mcp);
+        record(file, entry).await;
+    }
+    let summary = exported?;
     let written = if summary.truncated.is_some() {
         cut
     } else {
@@ -296,11 +372,96 @@ async fn blocking<T: Send + 'static>(
         .map_err(|_| ToolError::new("internal", "the export folder work failed".to_owned()))?
 }
 
-/// The tool error for a failed export, worded for `engine` where the engine changes the advice;
-/// `command` is the statement's first word, upper-cased.
-fn export_failure(e: &ExportError, engine: Engine, command: &str) -> ToolError {
-    match e {
-        ExportError::Refused(refusal) => refused(*refusal, engine, command),
+/// Runs `work` to its end; a client cancel or the deadline fires `cancel` once and keeps
+/// waiting, so the temp file is gone before the call answers.
+async fn until_done<F>(
+    work: F,
+    cancel: &ExportCancel,
+    context: &RequestContext<RoleServer>,
+    deadline: Duration,
+) -> (Result<ExportSummary, ExportError>, Option<Stop>)
+where
+    F: Future<Output = Result<ExportSummary, ExportError>>,
+{
+    tokio::pin!(work);
+    let timer = tokio::time::sleep(deadline);
+    tokio::pin!(timer);
+    let mut stop = None;
+    // Biased like the shared cancel helper: a stop already due wins over one more poll of the
+    // work, and each stop arm fires once, then only the work is awaited.
+    loop {
+        tokio::select! {
+            biased;
+            () = context.ct.cancelled(), if stop.is_none() => {
+                cancel.cancel();
+                stop = Some(Stop::Client);
+            }
+            () = &mut timer, if stop.is_none() => {
+                cancel.cancel();
+                stop = Some(Stop::Deadline);
+            }
+            r = &mut work => return (r, stop),
+        }
+    }
+}
+
+/// Sweeps the default export folder of `root` as the server starts, when it already exists and
+/// passes the folder checks; creates nothing and never fails.
+pub(crate) fn sweep_at_start(options: &McpOptions, root: &Path) {
+    let Some(base) = options.export_dir.as_deref() else {
+        return;
+    };
+    let policy = options
+        .ai_policy
+        .as_deref()
+        .map_or_else(WorkspacePolicy::default, |path| {
+            AiTuningPolicy::load(path).workspace(root)
+        });
+    let export = policy.export();
+    if export.dir().is_some() {
+        return;
+    }
+    if let Some(folder) = folder::existing_default(base, root) {
+        let keep = Duration::from_secs(export.keep_hours().saturating_mul(3600));
+        folder::sweep(&folder, keep, SystemTime::now());
+    }
+}
+
+/// The tool error for a failed export, worded for `engine` where the engine changes the advice.
+/// A `stop` names why core cancelled: the deadline answers `timeout`, the client `cancelled`.
+pub(crate) fn export_failure(
+    e: ExportError,
+    stop: Option<Stop>,
+    engine: Engine,
+    sql: &str,
+    timeout: Duration,
+) -> ToolError {
+    match (&e, stop) {
+        (
+            ExportError::Cancelled { .. } | ExportError::Execute(ExecuteError::Timeout),
+            Some(Stop::Deadline),
+        ) => {
+            return ToolError::new(
+                "timeout",
+                format!(
+                    "the export ran past the {} ms timeout and was discarded; no file was \
+                     written",
+                    timeout.as_millis()
+                ),
+            );
+        }
+        (ExportError::Cancelled { .. }, Some(Stop::Client)) => {
+            return ToolError::from_execute_on(&ExecuteError::Cancelled, engine);
+        }
+        _ => {}
+    }
+    let command = sql
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_uppercase();
+    match &e {
+        ExportError::Refused(refusal) => refused(*refusal, engine, &command),
         ExportError::Execute(e) | ExportError::SessionLost(e) => {
             ToolError::from_execute_on(e, engine)
         }
@@ -347,5 +508,49 @@ fn refused(refusal: ExportRefusal, engine: Engine, command: &str) -> ToolError {
             ),
         ),
         _ => ToolError::new("internal", refusal.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stop_names_its_cause_and_a_write_error_names_the_folder() {
+        let t = Duration::from_millis(1500);
+        let e = export_failure(
+            ExportError::Cancelled { rows: 5 },
+            Some(Stop::Deadline),
+            Engine::Sqlite,
+            "SELECT 1",
+            t,
+        );
+        assert_eq!(e.code(), "timeout");
+        assert!(e.message().contains("1500 ms"), "{}", e.message());
+        let e = export_failure(
+            ExportError::Cancelled { rows: 5 },
+            Some(Stop::Client),
+            Engine::Sqlite,
+            "SELECT 1",
+            t,
+        );
+        assert_eq!(e.code(), "cancelled");
+        let full = ExportError::Io {
+            source: std::io::ErrorKind::StorageFull.into(),
+        };
+        assert_eq!(
+            export_failure(full, None, Engine::Sqlite, "SELECT 1", t).code(),
+            "export_unavailable"
+        );
+    }
+
+    #[test]
+    fn the_slot_is_held_until_its_guard_drops() {
+        let slot = ExportSlot::default();
+        let shared = slot.clone();
+        let guard = slot.try_take().expect("free");
+        assert!(shared.try_take().is_none(), "a clone sees it taken");
+        drop(guard);
+        assert!(shared.try_take().is_some());
     }
 }
