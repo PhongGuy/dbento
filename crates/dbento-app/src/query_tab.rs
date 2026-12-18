@@ -21,6 +21,7 @@ use gpui_kit::component::input::{
     Editor, EditorState, Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp,
 };
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, ResizableState, Sizable as _, WindowExt as _, h_flex,
     resizable_panel, v_resizable,
@@ -29,8 +30,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EntityId, EventEmitter, Hsla,
     InteractiveElement, IntoElement, ParentElement, Pixels, Render, Role, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, TestSupportExt, WeakEntity, Window,
-    div, px, uniform_list,
+    StatefulInteractiveElement, Styled, Subscription, Task, TestSupportExt,
+    UniformListScrollHandle, WeakEntity, Window, div, px, uniform_list,
 };
 
 use crate::browse::{BrowseEvent, unavailable_text};
@@ -57,6 +58,7 @@ use crate::results_pane::{
     EditConnection, OpenTable, ResultsPane, RetargetEnv, RetryConnect, skip_notice,
 };
 use crate::run_target::run_range;
+use crate::scroll::{ScrollArea as _, scroll_list};
 use crate::sidebar::{Sidebar, color_name, tag_color};
 use crate::status_bar::run_elapsed;
 use crate::tab_model::{Discard, Fence, ParamAsk, ROW_LIMITS, TabModel, fence_text};
@@ -735,6 +737,7 @@ pub struct QueryTab {
     key_title: Option<String>,
     // The object preview's read-only editor and the mode whose text it holds.
     object_editor: Option<(PreviewMode, Entity<EditorState>)>,
+    object_hex_scroll: UniformListScrollHandle,
     // The toolbar's collapse level, the widths each lower level needed, and the contents
     // they were measured with: new contents measure again from the top.
     toolbar_level: usize,
@@ -896,6 +899,7 @@ impl QueryTab {
             label: None,
             key_title: None,
             object_editor: None,
+            object_hex_scroll: UniformListScrollHandle::new(),
             toolbar_level: 0,
             toolbar_needed: [None; TOOLBAR_LEVELS],
             toolbar_contents: 0,
@@ -2601,7 +2605,15 @@ impl Render for QueryTab {
             .children(self.disk_row(cx))
             .when_some(object, |d, pane| {
                 let editor = self.object_editor.as_ref().map(|(_, e)| e.clone());
-                d.child(object_pane(pane, self.model.clone(), editor, window, cx))
+                let hex_scroll = &self.object_hex_scroll;
+                d.child(object_pane(
+                    pane,
+                    self.model.clone(),
+                    editor,
+                    hex_scroll,
+                    window,
+                    cx,
+                ))
             })
             .when_some(key, |d, (header, error, more)| {
                 d.child(key_pane(
@@ -2738,6 +2750,7 @@ fn object_pane(
     pane: ObjectPane,
     model: Entity<TabModel>,
     editor: Option<Entity<EditorState>>,
+    hex_scroll: &UniformListScrollHandle,
     window: &mut Window,
     cx: &mut Context<QueryTab>,
 ) -> impl IntoElement + use<> {
@@ -2840,14 +2853,16 @@ fn object_pane(
         .children(switch)
         .children(note.map(|n| line("object-note", n).text_color(dim)));
     let body = match mode {
-        Some(PreviewMode::Hex) => uniform_list(
-            "object-hex",
-            hex_rows,
-            cx.processor(|this, range: Range<usize>, _, cx| this.hex_rows(range, cx)),
+        Some(PreviewMode::Hex) => scroll_list(
+            uniform_list(
+                "object-hex",
+                hex_rows,
+                cx.processor(|this, range: Range<usize>, _, cx| this.hex_rows(range, cx)),
+            )
+            .flex_1()
+            .min_h_0(),
+            hex_scroll,
         )
-        .test_support()
-        .flex_1()
-        .min_h_0()
         .into_any_element(),
         Some(PreviewMode::Text | PreviewMode::Json) => match editor {
             Some(editor) => div()
@@ -3169,13 +3184,13 @@ fn groups_panel(
         .id("message-groups-panel")
         .flex_none()
         .max_h(px(160.))
-        .overflow_y_scroll()
         .py_0p5()
         .border_b_1()
         .border_color(border)
         .font_family(mono)
         .text_size(mono_size)
         .children(rows)
+        .scrolls(ScrollbarAxis::Vertical)
 }
 
 // A group's pending entries, indented under its row; a failed read shows its error instead.

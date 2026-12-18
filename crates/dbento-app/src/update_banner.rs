@@ -6,6 +6,7 @@ use dbento_core::update::{
     RELEASES_URL, ReleaseEntry, ReleaseNotes, plain_text, release_notes_url,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
@@ -16,6 +17,7 @@ use gpui_kit::{
 };
 
 use crate::confirm::{DIALOG_WIDTH, dialog_top, footer, frame, title_row};
+use crate::scroll::ScrollArea as _;
 use crate::shell::Shell;
 use crate::theme;
 use crate::ui;
@@ -183,13 +185,13 @@ fn whats_new_dialog(updates: Entity<Updates>, window: &mut Window, cx: &mut App)
                                 .id("update-notes-scroll")
                                 .test_support()
                                 .max_h(px(360.))
-                                .overflow_y_scroll()
                                 .gap_2()
                                 .px_4()
                                 .pt_2()
                                 .pb_4()
                                 .text_sm()
-                                .children(body),
+                                .children(body)
+                                .scrolls(ScrollbarAxis::Vertical),
                         )
                         .child(
                             footer(cx)
