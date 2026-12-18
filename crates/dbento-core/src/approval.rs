@@ -261,10 +261,47 @@ pub enum Claim {
 pub enum GrantState {
     /// The grant is live and waits for the AI's call to pick it up.
     Waiting,
-    /// The call claimed the grant and ran.
+    /// The call claimed the grant and has not reported how the run ended.
+    Started,
+    /// The call claimed the grant and the statement ran.
     Ran,
+    /// The call claimed the grant and the statement failed.
+    Failed,
+    /// The call claimed the grant but stopped before running the statement.
+    NotRun,
     /// No live grant or claim marker: denied, stale, unknown or never approved.
     Expired,
+}
+
+/// How an approved call's run ended, as `record_run` stores it.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOutcome {
+    /// The statement ran.
+    Ran,
+    /// The statement was sent and failed.
+    Failed,
+    /// The call stopped before sending the statement.
+    NotRun,
+}
+
+impl RunOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            RunOutcome::Ran => "ran",
+            RunOutcome::Failed => "failed",
+            RunOutcome::NotRun => "not_run",
+        }
+    }
+}
+
+/// Proof of one claim of a grant, handed to `record_run`; a later claim of the same call
+/// gets a new ticket, so an older one cannot record over it.
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub struct RunTicket {
+    id: String,
+    nonce: String,
 }
 
 /// The stored answer to a request, as `verdict` reads it.
@@ -573,36 +610,75 @@ impl ApprovalStore {
 
     /// As `claim`, with the reason the user gave for a denial, if any.
     pub fn claim_with_reason(&self, id: &str) -> Result<(Claim, Option<String>), ApprovalError> {
+        self.claim_run(id).map(|(claim, reason, _)| (claim, reason))
+    }
+
+    /// As `claim_with_reason`, plus a ticket on a grant for reporting the run to `record_run`.
+    pub fn claim_run(
+        &self,
+        id: &str,
+    ) -> Result<(Claim, Option<String>, Option<RunTicket>), ApprovalError> {
         check_id(id)?;
         if let Some(denial) = self.take(DENIED, id)? {
             // A denial wins durably: a grant racing beside it must not serve a later call.
             remove_quietly(&self.file(GRANTS, id));
-            return Ok((Claim::Denied, denial.reason));
+            return Ok((Claim::Denied, denial.reason, None));
         }
         if self.take(GRANTS, id)?.is_some() {
+            let ticket = RunTicket {
+                id: id.to_owned(),
+                nonce: marker_nonce(),
+            };
+            let mut marker = RawDecision::now(id);
+            marker.claim = Some(ticket.nonce.clone());
             // Bookkeeping only: a failed marker must never block a write the user approved.
-            let _ = self.write(USED, &RawDecision::now(id), &self.file(USED, id), true);
-            return Ok((Claim::Granted, None));
+            let _ = self.write(USED, &marker, &self.file(USED, id), true);
+            return Ok((Claim::Granted, None, Some(ticket)));
         }
-        Ok((Claim::None, None))
+        Ok((Claim::None, None, None))
     }
 
-    /// Waiting for a live `grants/<id>.json`, Ran for a live `used/<id>.json`, else Expired;
-    /// a malformed id reads Expired without touching the disk. Never fails.
+    /// Stores how the run of `ticket`'s claim ended on its live `used/<id>.json`. Writes
+    /// nothing when the marker is gone, expired or belongs to a later claim; fails only
+    /// when the rewrite itself fails.
+    pub fn record_run(&self, ticket: &RunTicket, outcome: RunOutcome) -> Result<(), ApprovalError> {
+        let path = self.file(USED, &ticket.id);
+        let Some(mut marker) = read_raw_decision(&path, &ticket.id) else {
+            return Ok(());
+        };
+        let live = !expired(SystemTime::now(), to_time(marker.at_ms), DECISION_TTL);
+        if !live || marker.claim.as_deref() != Some(ticket.nonce.as_str()) {
+            return Ok(());
+        }
+        // The marker keeps its claim time, so recording never extends how long it lives.
+        marker.outcome = Some(outcome.as_str().to_owned());
+        self.write(USED, &marker, &path, true)
+            .map_err(|e| unavailable(&path, e))
+    }
+
+    /// Waiting for a live `grants/<id>.json`; for a live `used/<id>.json`, the recorded
+    /// outcome (Ran, Failed or NotRun) or Started when none is readable; else Expired.
+    /// A malformed id reads Expired without touching the disk. Never fails.
     pub fn grant_state(&self, id: &str) -> GrantState {
         if !valid_id(id) {
             return GrantState::Expired;
         }
         let now = SystemTime::now();
         let live = |sub| {
-            read_decision(&self.file(sub, id), id).is_some_and(|at| !expired(now, at, DECISION_TTL))
+            read_raw_decision(&self.file(sub, id), id)
+                .filter(|raw| !expired(now, to_time(raw.at_ms), DECISION_TTL))
         };
-        if live(GRANTS) {
-            GrantState::Waiting
-        } else if live(USED) {
-            GrantState::Ran
-        } else {
-            GrantState::Expired
+        if live(GRANTS).is_some() {
+            return GrantState::Waiting;
+        }
+        match live(USED).map(|raw| raw.outcome) {
+            None => GrantState::Expired,
+            Some(outcome) => match outcome.as_deref() {
+                Some("ran") => GrantState::Ran,
+                Some("failed") => GrantState::Failed,
+                Some("not_run") => GrantState::NotRun,
+                _ => GrantState::Started,
+            },
         }
     }
 
@@ -937,6 +1013,12 @@ struct RawDecision {
     /// The call an approval answered, target left out; absent on denials and markers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     call: Option<String>,
+    /// The nonce of the claim a used marker records; absent elsewhere and on older markers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claim: Option<String>,
+    /// How the claimed run ended (`ran`, `failed`, `not_run`); absent until it reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outcome: Option<String>,
 }
 
 impl RawDecision {
@@ -947,6 +1029,8 @@ impl RawDecision {
             at_ms: millis(SystemTime::now()),
             reason: None,
             call: None,
+            claim: None,
+            outcome: None,
         }
     }
 }
