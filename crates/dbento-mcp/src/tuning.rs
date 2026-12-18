@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dbento_core::ConnectionConfig;
 use dbento_core::ai_policy::{
-    AuditOutcome, Limit, TuningAudit, WorkspacePolicy, append_tuning_audit,
+    AuditOutcome, ExportPolicy, Limit, TuningAudit, WorkspacePolicy, append_tuning_audit,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -158,6 +158,8 @@ pub(crate) struct LimitsView {
     cell_cut: LimitView,
     /// The statement timeout in milliseconds.
     timeout_ms: TimeoutView,
+    /// The user's export settings.
+    export: ExportView,
 }
 
 /// One row, byte or cell limit.
@@ -184,6 +186,43 @@ struct TimeoutView {
     locked: bool,
     /// A value the AI set is in force.
     tuned: bool,
+}
+
+/// The user's export settings; a folder the user chose shows only that it exists.
+#[derive(Serialize)]
+struct ExportView {
+    /// The user lets the AI export results in this workspace.
+    enabled: bool,
+    /// Exports may also run on connections tagged production.
+    production: bool,
+    /// The most rows one export writes.
+    max_rows: u64,
+    /// The most bytes one export writes.
+    max_bytes: u64,
+    /// The most bytes the export folder holds.
+    quota_bytes: u64,
+    /// Hours an export file is kept before it is removed.
+    keep_hours: u64,
+    /// The user chose the folder, which is never cleaned.
+    user_folder: bool,
+    /// How the statement timeout bounds an export.
+    note: &'static str,
+}
+
+impl ExportView {
+    fn of(p: &ExportPolicy) -> ExportView {
+        ExportView {
+            enabled: p.enabled(),
+            production: p.production(),
+            max_rows: p.max_rows(),
+            max_bytes: p.max_bytes(),
+            quota_bytes: p.quota_bytes(),
+            keep_hours: p.keep_hours(),
+            user_folder: p.dir().is_some(),
+            note: "The statement timeout bounds the whole export: one that cannot finish in it \
+                   is discarded.",
+        }
+    }
 }
 
 /// The view for the named connection (`no_connection` when it is not exposed), else the
@@ -223,6 +262,7 @@ pub(crate) async fn get(server: &DbentoServer, args: LimitsArgs) -> Result<Limit
             locked: policy.locked(Limit::Timeout),
             tuned: in_force(&policy, &tuned, name, Limit::Timeout).is_some(),
         },
+        export: ExportView::of(policy.export()),
     };
     drop(tuned);
     Ok(limits)

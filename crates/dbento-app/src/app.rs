@@ -425,7 +425,7 @@ pub fn window_options_for(saved: Option<&WindowState>) -> WindowOptions {
 
 /// Opens the main window over `services`, on `target` (a workspace folder or a database
 /// file) when given, else on the last workspace opened, and on the welcome view without
-/// either. The caller has run `gpui_kit::init` and `theme::install`. The window opens
+/// either. The caller has run `theme::init_kit` and `theme::install`. The window opens
 /// asynchronously; await or detach the returned task, which resolves to the window and shell.
 pub fn start(
     services: Services,

@@ -45,7 +45,7 @@ impl PilotApp for Dbento {
     }
 
     fn init(&self, cx: &mut App) {
-        gpui_kit::init(cx);
+        dbento_app::theme::init_kit(cx);
         dbento_app::theme::install(cx);
         dbento_app::tokio_bridge::init(cx);
         // Like the real binary, a piloted run follows outside edits to its workspace.

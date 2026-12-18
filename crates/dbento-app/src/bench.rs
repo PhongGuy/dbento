@@ -62,7 +62,7 @@ pub fn main(config: PathBuf) -> ! {
     gpui_kit::application()
         .with_assets(crate::ui::AppAssets)
         .run(move |cx| {
-            gpui_kit::init(cx);
+            theme::init_kit(cx);
             theme::install(cx);
             crate::tokio_bridge::init(cx);
             cx.on_window_closed(|cx, _| {

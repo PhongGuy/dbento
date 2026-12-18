@@ -14,6 +14,7 @@ use dbento_core::{Applied, ApplyError, ExecuteError, HostKey, RelationRef, Sessi
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
@@ -29,6 +30,7 @@ use crate::import_data::{
     done_notice, preview_cells, production_ask, progress_text,
 };
 use crate::runner::{self, RunnerSpec};
+use crate::scroll::ScrollArea as _;
 use crate::{parks, settings, ssh, staged, theme, tokio_bridge, ui};
 
 /// The dialog's width: wider than an ask, so a preview row and a mapping row fit.
@@ -676,8 +678,8 @@ impl ImportDialog {
         div()
             .id("import-preview")
             .max_h(px(160.))
-            .overflow_scroll()
             .child(v_flex().text_sm().child(head).children(body))
+            .scrolls(ScrollbarAxis::Both)
     }
 
     // One row per file column: its escaped name, then a dropdown of skip and the table's
@@ -692,7 +694,6 @@ impl ImportDialog {
             .id("import-mapping")
             .gap_1()
             .max_h(px(200.))
-            .overflow_y_scroll()
             .children(names.into_iter().enumerate().map(|(i, name)| {
                 let current = mapping.get(i).cloned().flatten();
                 let shown: SharedString = current
@@ -730,6 +731,7 @@ impl ImportDialog {
                         }),
                     )
             }))
+            .scrolls(ScrollbarAxis::Vertical)
     }
 }
 

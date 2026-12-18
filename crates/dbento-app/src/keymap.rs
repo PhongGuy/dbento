@@ -964,7 +964,7 @@ struct ActiveKeymap {
 
 impl Global for ActiveKeymap {}
 
-/// Binds the table with no overrides; must run after `gpui_kit::init`. The first rebuild
+/// Binds the table with no overrides; must run after `theme::init_kit`. The first rebuild
 /// snapshots the kit's bindings so every later one can put them back ahead of ours.
 pub fn bind(cx: &mut App) {
     let overrides = Overrides::default();
