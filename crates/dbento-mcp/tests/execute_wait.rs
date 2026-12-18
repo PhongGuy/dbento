@@ -513,3 +513,31 @@ async fn no_progress_is_sent_without_a_token() {
     }
     assert_eq!(progress, 0, "progress without a token");
 }
+
+#[tokio::test]
+async fn the_tool_and_the_instructions_say_execute_waits() {
+    let server = TestServer::sqlite(SETUP, "").await;
+    let tools = server.tools().await;
+    let about = tools
+        .iter()
+        .find(|t| t.name == "execute")
+        .and_then(|t| t.description.as_deref())
+        .expect("execute's description")
+        .to_owned();
+    let says = server.instructions().expect("instructions");
+    for text in [&about, &says] {
+        for word in [
+            "--approval-wait",
+            "`no_response`",
+            "not a denial",
+            "`approval_required`",
+            "`denied`",
+            "`connection_changed`",
+            "runs nothing",
+        ] {
+            assert!(text.contains(word), "{word}: {text}");
+        }
+    }
+    assert!(about.contains("still answers `cancelled`"), "{about}");
+    assert!(about.contains("`not_a_write`"), "{about}");
+}

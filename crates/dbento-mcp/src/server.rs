@@ -51,9 +51,13 @@ with `SCAN 0 MATCH <pattern> COUNT 100` and `TYPE <key>`. \
 A parent connection's databases are listed by `list_databases`, and each is a connection \
 named `<parent>/<database>`. \
 `execute` runs one write or DDL statement only after the user approves that exact call in the \
-Dbento app, and answers `approval_required` until then, or `connection_changed` with a new \
-request when the connection's target or session settings changed since the approval; a denial \
-may carry the user's `reason`. \
+Dbento app. It files a request and waits up to the server's `--approval-wait` (40 s by \
+default, at most 600) for the answer: approved runs it once, denied answers `denied` with the \
+user's `reason` if any, and no answer answers `no_response` and closes the request. \
+`no_response` is not a denial: tell the user, then retry the identical call for a new request. \
+With `--approval-wait 0` it answers `approval_required` with a `request_id` at once instead. \
+Cancelling a waiting call runs nothing. It answers `connection_changed` with a new request when \
+the connection's target or session settings changed since the approval. \
 `get_limits` shows the row, size, cell and timeout limits in force. `set_limits` changes them \
 for this session only if the user opted this workspace in, and only within the user's ceiling \
 for each limit; a locked limit cannot change, and the timeout and production connections can \
@@ -823,9 +827,16 @@ impl DbentoServer {
 
     #[tool(
         description = "Run exactly one write or DDL statement, once the user has approved \
-                       this exact call in the Dbento app. The first call files a request and \
-                       answers `approval_required` with a `request_id`; ask the user to approve \
-                       it, then retry the identical call. It answers `connection_changed` \
+                       this exact call in the Dbento app. The call files a request and waits \
+                       up to the server's `--approval-wait` (40 s by default, at most 600) for \
+                       the user's answer. Approved runs the statement once; denied answers \
+                       `denied` with the user's `reason`, if any. No answer in time answers \
+                       `no_response` and closes the request; that is not a denial: tell the \
+                       user, then retry the identical call for a new request. A server started \
+                       with `--approval-wait 0` answers `approval_required` with a \
+                       `request_id` at once; ask the user to approve it, then retry the \
+                       identical call. Cancelling the call while it waits runs nothing and \
+                       closes the request. It answers `connection_changed` \
                        with a new request when the connection's target or session settings \
                        changed since the approval. Reads go through `query`; \
                        transaction control and read-only connections are refused. A call \
