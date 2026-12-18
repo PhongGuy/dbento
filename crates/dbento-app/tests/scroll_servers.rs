@@ -163,3 +163,87 @@ fn a_sqlite_browse_scrolls_to_its_end_by_key_across_writes(cx: &mut TestAppConte
     let m = support::browsing(cx, &fx, "t", tuning(QUICK), "");
     browse_across_writes(cx, &m, &mut |sql: &str| exec(&fx, sql));
 }
+
+const LONG: Duration = Duration::from_secs(30);
+const PG_W: &str = "CREATE TABLE w(id int PRIMARY KEY, pad text); \
+    INSERT INTO w SELECT x, repeat('x', 200) FROM generate_series(1, 200000) x;";
+const MY_W: [&str; 3] = [
+    dbento_testkit::NUMS_SQL,
+    "CREATE TABLE w (id INT PRIMARY KEY, pad VARCHAR(200))",
+    "INSERT INTO w SELECT a.n * 1000 + b.n + 1, REPEAT('x', 200) FROM nums a, nums b WHERE a.n < 200",
+];
+/// Written while the query is parked at 1,000 rows: rows it has not read yet.
+const W_WRITES: [&str; 2] = [
+    "DELETE FROM w WHERE id = 1500",
+    "UPDATE w SET pad = 'changed' WHERE id = 1600",
+];
+
+/// Parks `SELECT id, pad FROM w ORDER BY id` at 1,000 rows, writes, then fetches two more
+/// pages on scroll; the pages show `w` as the statement first saw it.
+fn fetch_across_writes(cx: &mut TestAppContext, spec: RunnerSpec, write: &mut dyn FnMut(&str)) {
+    let m = cx.new(|_| TabModel::with_tuning(spec, tuning(LONG)));
+    m.update(cx, |m, _| m.set_max_rows(Some(1_000)));
+    m.update(cx, |m, cx| {
+        m.run("SELECT id, pad FROM w ORDER BY id".into(), cx)
+    });
+    wait_real(cx, "the first park", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    for sql in W_WRITES {
+        write(sql);
+    }
+    for rows in [2_000, 3_000] {
+        m.update(cx, |m, cx| {
+            assert_eq!(
+                m.scroll_load(0),
+                Some(ScrollLoad::Fetch),
+                "a parked query fetches"
+            );
+            assert!(m.load_on_scroll(0, cx), "the scroll sends a Fetch");
+        });
+        wait_real(cx, "the next park", |cx| {
+            m.read_with(cx, |m, _| {
+                m.parked_at_cap().is_some() && m.results()[0].store.rows() == rows
+            })
+        });
+    }
+    assert_eq!(
+        ids(cx, &m),
+        range(1..=3000),
+        "row 1500 deleted meanwhile is still read"
+    );
+    let pad = m.read_with(cx, |m, _| match m.results()[0].store.cell(1599, 1) {
+        Some(CellRef::Text(t)) => t.to_owned(),
+        other => panic!("a pad, got {other:?}"),
+    });
+    assert_eq!(
+        pad,
+        "x".repeat(200),
+        "row 1600 updated meanwhile keeps its old value"
+    );
+}
+
+#[gpui_kit::test]
+fn a_parked_postgres_query_fetches_its_own_snapshot_on_scroll(cx: &mut TestAppContext) {
+    let rt = runtime(cx);
+    let _enter = rt.enter();
+    let (db, _dir, spec) = rt.block_on(support::pg_spec(""));
+    rt.block_on(async { db.admin().await.batch_execute(PG_W).await.unwrap() });
+    fetch_across_writes(cx, spec, &mut |sql: &str| {
+        rt.block_on(db.scalar(sql));
+    });
+}
+
+#[gpui_kit::test]
+fn a_parked_mysql_query_fetches_its_own_snapshot_on_scroll(cx: &mut TestAppContext) {
+    let rt = runtime(cx);
+    let _enter = rt.enter();
+    let db = rt.block_on(dbento_testkit::mysql_db());
+    for sql in MY_W {
+        rt.block_on(db.scalar(sql));
+    }
+    let (_dir, spec) = support::my_spec(&db, "");
+    fetch_across_writes(cx, spec, &mut |sql: &str| {
+        rt.block_on(db.scalar(sql));
+    });
+}
