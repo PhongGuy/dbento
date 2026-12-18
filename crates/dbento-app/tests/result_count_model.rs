@@ -2,10 +2,12 @@
 //! how it ended, and the late end a re-run drops.
 use crate::support::{fixture, init_tokio, ready, spec, wait_real};
 use dbento_app::export::file_options;
-use dbento_app::runner::{CountFailed, Event};
-use dbento_app::tab_model::{COUNT_IN_TXN, COUNT_WRITES, CountState, SaveState, TabModel};
+use dbento_app::runner::{CountFailed, Event, StatementEnd};
+use dbento_app::tab_model::{
+    COUNT_IN_TXN, COUNT_WRITES, CapView, CountState, Expiry, SaveState, ScrollLoad, TabModel,
+};
 use dbento_core::export::ExportFormat;
-use dbento_core::{Engine, TransactionMode};
+use dbento_core::{Engine, Outcome, TransactionMode};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
 const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, x); INSERT INTO t(x) VALUES (1),(2),(3);";
@@ -304,4 +306,110 @@ fn a_save_cancels_a_running_count_and_applies_once_it_ends(cx: &mut TestAppConte
         "the save cancelled the count: {:?}",
         state(cx, &m)
     );
+}
+
+#[gpui_kit::test]
+fn a_count_on_a_parked_query_offers_run_again(cx: &mut TestAppContext) {
+    let fx = fixture("", "read_only = true");
+    let m = model(cx, &fx);
+    parked(cx, &m, FIVE_K, 1_000);
+    assert!(m.update(cx, |m, cx| m.start_count(0, cx)));
+    wait_state(cx, &m, "the total", |s| {
+        matches!(s, CountState::Done { .. })
+    });
+    wait_real(cx, "the run", |cx| m.read_with(cx, |m, _| !m.running()));
+    m.read_with(cx, |m, _| {
+        assert!(
+            matches!(m.results()[0].store.end(), Some(StatementEnd::Truncated(o)) if o.rows == 1_000)
+        );
+        assert!(m.can_run_again(), "a closed stream re-runs with the next limit");
+        assert_eq!(m.scroll_load(0), None, "a query never re-runs by itself");
+    });
+}
+
+#[gpui_kit::test]
+fn a_count_marks_the_park_it_closed_superseded(cx: &mut TestAppContext) {
+    let fx = fixture("", "read_only = true");
+    let m = model(cx, &fx);
+    parked(cx, &m, FIVE_K, 1_000);
+    assert!(m.update(cx, |m, cx| m.start_count(0, cx)));
+    wait_state(cx, &m, "the total", |s| {
+        matches!(s, CountState::Done { .. })
+    });
+    m.read_with(cx, |m, _| {
+        assert_eq!(
+            m.cap_view(0),
+            Some(CapView::Ended {
+                expired: Some(Expiry::Superseded)
+            })
+        )
+    });
+}
+
+#[gpui_kit::test]
+fn a_refused_count_leaves_no_superseded_mark(cx: &mut TestAppContext) {
+    let fx = fixture("", "read_only = true");
+    let m = model(cx, &fx);
+    parked(cx, &m, FIVE_K, 1_000);
+    m.update(cx, |m, cx| {
+        assert!(m.start_count(0, cx));
+        let CountState::Counting { id, .. } = m.results()[0].count else {
+            panic!("counting")
+        };
+        // The runner answers a Count it will not run with a failed CountDone and no cut.
+        m.apply(Event::CountDone {
+            count_id: id,
+            result: Err(CountFailed::SessionReopened),
+        });
+        assert_eq!(m.cap_view(0), Some(CapView::Parked { rows: 1_000 }));
+        assert_eq!(
+            m.scroll_load(0),
+            Some(ScrollLoad::Fetch),
+            "the park still fetches"
+        );
+    });
+    // This runner predates the refusal and cuts the park anyway; that end is no Count's.
+    wait_real(cx, "the run", |cx| {
+        m.read_with(cx, |m, _| {
+            !m.running() && m.results()[0].store.end().is_some()
+        })
+    });
+    m.read_with(cx, |m, _| {
+        assert_eq!(m.cap_view(0), Some(CapView::Ended { expired: None }))
+    });
+}
+
+#[gpui_kit::test]
+fn a_count_sent_while_fetching_stays_superseded_when_the_fetch_parks_late(cx: &mut TestAppContext) {
+    let fx = fixture("", "read_only = true");
+    let m = model(cx, &fx);
+    parked(cx, &m, FIVE_K, 1_000);
+    m.update(cx, |m, cx| {
+        m.fetch_next();
+        assert_eq!(m.cap_view(0), Some(CapView::Fetching));
+        assert!(m.start_count(0, cx), "a fetching result counts");
+        // The Fetch reached the cap before the runner read the Count.
+        m.apply(Event::ParkedAtCap {
+            run_id: m.run_id(),
+            stmt: 0,
+            outcome: Outcome::complete(2_000),
+            elapsed: std::time::Duration::from_millis(1),
+        });
+    });
+    wait_state(cx, &m, "the total", |s| {
+        matches!(s, CountState::Done { .. })
+    });
+    wait_real(cx, "the run", |cx| m.read_with(cx, |m, _| !m.running()));
+    m.read_with(cx, |m, _| {
+        assert_eq!(
+            m.cap_view(0),
+            Some(CapView::Ended {
+                expired: Some(Expiry::Superseded)
+            })
+        );
+        assert!(
+            m.can_run_again(),
+            "the count closed the stream, not the user"
+        );
+    });
 }

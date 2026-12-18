@@ -168,3 +168,92 @@ fn a_complete_result_has_no_count(cx: &mut TestAppContext) {
     o.idle(cx);
     assert!(!present(cx, o.win, "result-count"));
 }
+
+#[gpui_kit::test]
+fn a_count_closes_the_parked_stream_and_says_so(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "read_only = true", 0);
+    let m = o.model(cx);
+    m.update(cx, |m, _| m.set_max_rows(Some(1_000)));
+    o.run(cx, FIVE_K);
+    wait_real(cx, "the park", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    assert!(present(cx, o.win, "fetch-next"), "a parked stream fetches");
+    click_id(cx, o.win, "result-count");
+    wait_real(cx, "the total", |cx| {
+        label_of(cx, o.win, "result-count-total").as_deref() == Some("5,000 rows total")
+    });
+    assert_eq!(
+        label_of(cx, o.win, "footer-note").as_deref(),
+        Some("Stream closed for Count/Export")
+    );
+    assert!(
+        !present(cx, o.win, "fetch-next"),
+        "a closed stream offers no fetch"
+    );
+    assert_eq!(
+        label_of(cx, o.win, "run-again").as_deref(),
+        Some("Run again with 10,000")
+    );
+}
+
+/// Opens `lite` (writable unless `extra` says otherwise), parks `FIVE_K` at 1,000, sorts the
+/// loaded rows locally when `sorted`, counts to the total, and returns the window.
+fn counted_park(cx: &mut TestAppContext, extra: &str, sorted: bool) -> crate::support::Opened {
+    let o = opened(cx, "", extra, 0);
+    let m = o.model(cx);
+    m.update(cx, |m, _| m.set_max_rows(Some(1_000)));
+    o.run(cx, FIVE_K);
+    wait_real(cx, "the park", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    if sorted {
+        m.update(cx, |m, cx| {
+            assert!(m.sort_loaded(0, 0, Some(true), cx), "the loaded rows sort")
+        });
+    }
+    click_id(cx, o.win, "result-count");
+    wait_real(cx, "the total", |cx| {
+        label_of(cx, o.win, "result-count-total").as_deref() == Some("5,000 rows total")
+    });
+    wait_real(cx, "the closed stream", |cx| {
+        m.read_with(cx, |m, _| !m.running() && m.parked_at_cap().is_none())
+    });
+    o
+}
+
+#[gpui_kit::test]
+fn a_count_on_a_writable_parked_query_offers_run_again(cx: &mut TestAppContext) {
+    let o = counted_park(cx, "", false);
+    assert_eq!(
+        label_of(cx, o.win, "footer-note").as_deref(),
+        Some("Stream closed for Count/Export")
+    );
+    assert!(!present(cx, o.win, "fetch-next"));
+    assert_eq!(
+        label_of(cx, o.win, "run-again").as_deref(),
+        Some("Run again with 10,000")
+    );
+}
+
+#[gpui_kit::test]
+fn a_count_on_a_locally_sorted_parked_query_offers_run_again(cx: &mut TestAppContext) {
+    let o = counted_park(cx, "", true);
+    assert_eq!(
+        label_of(cx, o.win, "footer-note").as_deref(),
+        Some("Stream closed for Count/Export")
+    );
+    assert!(!present(cx, o.win, "fetch-next"));
+    assert_eq!(
+        label_of(cx, o.win, "run-again").as_deref(),
+        Some("Run again with 10,000")
+    );
+    let m = o.model(cx);
+    let run = m.read_with(cx, |m, _| m.run_id());
+    click_id(cx, o.win, "run-again");
+    wait_real(cx, "the second run", |cx| {
+        m.read_with(cx, |m, _| {
+            m.run_id() > run && m.results().first().is_some_and(|r| r.store.rows() > 1_000)
+        })
+    });
+}

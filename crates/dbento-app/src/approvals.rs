@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use dbento_core::{
     ApprovalRequest, ApprovalStore, ApprovalTarget, Color, Decision, Unguarded, Verdict, Workspace,
@@ -11,7 +11,9 @@ use dbento_core::{
 };
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{ActiveTheme as _, Placement, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Placement, WindowExt, h_flex, v_flex,
+};
 use gpui_kit::{
     App, AppContext as _, FocusHandle, InteractiveElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, TestSupportExt, Window, div, px,
@@ -297,20 +299,23 @@ pub fn approve_is_danger(production: bool, unguarded: &[Unguarded]) -> bool {
     production || !unguarded.is_empty()
 }
 
-/// The notice shown once an Approve is recorded: the AI must retry the call to run it.
+/// The notice shown once an Approve is recorded: a waiting call runs it, otherwise the AI retries.
 pub fn approved_notice() -> Notice {
     Notice {
-        text: "Approved. Ask your AI to retry the same call.".to_owned(),
+        text:
+            "Approved. A waiting AI call runs it now; otherwise ask your AI to retry the same call."
+                .to_owned(),
         kind: NoticeKind::Success,
     }
 }
 
-/// The notice shown once a Deny is recorded: the AI learns of it, and of any reason, on its next call.
+/// The notice shown once a Deny is recorded: a waiting call learns of it, and of any reason, at
+/// once; otherwise the AI does on its next call.
 pub fn denied_notice(reason_given: bool) -> Notice {
     let text = if reason_given {
-        "Denied. Your AI sees your reason on its next try."
+        "Denied. Your AI gets your reason now, or on its next try."
     } else {
-        "Denied. Your AI is told no on its next try."
+        "Denied. Your AI is told no now, or on its next try."
     };
     Notice {
         text: text.to_owned(),
@@ -323,10 +328,14 @@ pub fn denied_notice(reason_given: bool) -> Notice {
 pub fn answered_elsewhere_notice(verdict: Verdict) -> Notice {
     let (text, kind) = match verdict {
         Verdict::Approved => (
-            "Already approved in another window. Ask your AI to retry the same call.",
+            "Already approved in another window. A waiting AI call runs it now; otherwise ask your AI to retry the same call.",
             NoticeKind::Success,
         ),
         Verdict::Denied => ("Already denied in another window.", NoticeKind::Info),
+        Verdict::Withdrawn => (
+            "The AI stopped waiting, so the request closed. If it asks again, a new request appears.",
+            NoticeKind::Info,
+        ),
         Verdict::Unknown | _ => ("Already answered in another window.", NoticeKind::Info),
     };
     Notice {
@@ -335,11 +344,61 @@ pub fn answered_elsewhere_notice(verdict: Verdict) -> Notice {
     }
 }
 
-/// Whether `id` still waits for an answer under `dir`; None when the folder cannot be opened.
-/// Blocking: call it off the main thread.
-pub fn still_pending(dir: &Path, id: &str) -> Option<bool> {
+/// The notice for an answer that lost to the AI giving up: the request had already closed.
+pub fn too_late_notice() -> Notice {
+    Notice {
+        text: "Too late: the AI stopped waiting and the request closed.".to_owned(),
+        kind: NoticeKind::Info,
+    }
+}
+
+/// What the countdown reads once the waiting call's deadline has passed.
+pub const CLOSING: &str = "Closing...";
+
+/// How long a waiting AI call has left, as the dialog and panel show it.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Countdown {
+    /// Time left as `m:ss`, rounded up so a call never reads 0:00 while it still waits.
+    Left(String),
+    /// The deadline has passed; the request closes on the AI's side.
+    Done,
+}
+
+/// The time left from `now` until `until`; a deadline at or before `now` is `Done`.
+pub fn countdown(until: SystemTime, now: SystemTime) -> Countdown {
+    let left = until.duration_since(now).unwrap_or_default();
+    if left.is_zero() {
+        return Countdown::Done;
+    }
+    let secs = left.as_millis().div_ceil(1000);
+    Countdown::Left(format!("{}:{:02}", secs / 60, secs % 60))
+}
+
+/// "The AI is waiting for your answer: m:ss", or `CLOSING` once done.
+pub fn countdown_line(c: &Countdown) -> String {
+    match c {
+        Countdown::Left(left) => format!("The AI is waiting for your answer: {left}"),
+        Countdown::Done => CLOSING.to_owned(),
+    }
+}
+
+/// Whether this filing of the request (its id and its time) still waits under `dir`;
+/// None when the folder cannot be opened. Blocking: call it off the main thread.
+pub fn still_pending(dir: &Path, request: &ApprovalRequest) -> Option<bool> {
     let store = ApprovalStore::open(dir).ok()?;
-    Some(store.pending().iter().any(|r| r.id() == id))
+    Some(
+        store
+            .pending()
+            .iter()
+            .any(|r| r.id() == request.id() && r.time() == request.time()),
+    )
+}
+
+/// `ApprovalStore::waiting_until` under `dir`; None when the folder cannot be opened.
+/// Blocking: call it off the main thread.
+pub fn waiting_until(dir: &Path, id: &str) -> Option<SystemTime> {
+    ApprovalStore::open(dir).ok()?.waiting_until(id)
 }
 
 /// The recorded answer to `request` under `dir`, Unknown when none can be read.
@@ -375,10 +434,13 @@ impl Asked {
 }
 
 /// Opens the modal; `answer` yields the user's decision once. `queued` counts the pending
-/// requests, this one included, and is read on every frame so "1 of N" stays live.
+/// requests, this one included, and is read on every frame so "1 of N" stays live. `deadline`
+/// holds when a waiting AI call gives up; it is read at every paint for the countdown, and once
+/// that reads done the answers are disabled.
 pub fn ask_approval(
     shown: Shown,
     queued: impl Fn(&App) -> usize + 'static,
+    deadline: Rc<Cell<Option<SystemTime>>>,
     window: &mut Window,
     cx: &mut App,
 ) -> Asked {
@@ -417,13 +479,28 @@ pub fn ask_approval(
             if !focused.replace(true) {
                 window.focus(&focus, cx);
             }
-            // Only a denial carries the typed reason; an approval needs none.
+            let left = deadline
+                .get()
+                .map(|until| countdown(until, SystemTime::now()));
+            let done = left == Some(Countdown::Done);
+            // Only a denial carries the typed reason; an approval needs none. Past the waiting
+            // call's deadline the answers are disabled, and a click the kit still delivers to a
+            // disabled button rechecks the deadline and answers nothing.
             let answer = |id: &'static str, decision: Decision| {
-                let (tx, input) = (tx.clone(), reason_input.clone());
+                let (tx, input, deadline) =
+                    (tx.clone(), reason_input.clone(), Rc::clone(&deadline));
                 Button::new(id)
                     .accessibility_id(id)
                     .h(px(32.))
+                    .disabled(done)
                     .on_click(move |_, window, cx| {
+                        let now = SystemTime::now();
+                        if deadline
+                            .get()
+                            .is_some_and(|u| countdown(u, now) == Countdown::Done)
+                        {
+                            return;
+                        }
                         let typed = input.read(cx).value().trim().to_owned();
                         let reason =
                             (decision == Decision::Deny && !typed.is_empty()).then_some(typed);
@@ -512,6 +589,14 @@ pub fn ask_approval(
                                 // The target wraps rather than truncates: it is what will run.
                                 .child(text("approval-target", target.clone()))
                                 .children(class.clone().map(|c| text("approval-class", c)))
+                                // Muted like the lines around it: a deadline, not an alarm.
+                                .children(left.map(|left| {
+                                    let id = match left {
+                                        Countdown::Done => "approval-countdown-done",
+                                        Countdown::Left(_) => "approval-countdown",
+                                    };
+                                    text(id, countdown_line(&left).into())
+                                }))
                                 // A plain-looking kit button, for the one tooltip that can sit
                                 // beside its line: below it the path would cover the SQL. Its
                                 // hover area reaches down into the gap so the tooltip sits lower.

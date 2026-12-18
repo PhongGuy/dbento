@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use dbento_core::MemoryStore;
 use dbento_mcp::{DbentoServer, McpOptions};
@@ -218,6 +219,7 @@ impl TestServer {
         let state = TempDir::new().expect("tempdir");
         let options = configure(
             McpOptions::new(dir.path())
+                .approval_wait(Duration::ZERO)
                 .history_file(state.path().join("history.jsonl"))
                 .approvals_dir(state.path().join("approvals"))
                 .env_targets(Arc::new(dbento_core::MemoryEnvTargets::new())),

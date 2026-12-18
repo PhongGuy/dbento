@@ -82,6 +82,8 @@ async fn settings_apply_live_and_come_back_after_a_restart() {
     click(&pilot, "settings-theme-light").await;
     pilot.ok("wait", json!({ "ms": 200 })).await;
     shot(&pilot, "settings-light.png").await;
+    click(&pilot, "settings-nav-results").await;
+    click(&pilot, "settings-load-on-scroll").await;
 
     // The save is debounced, so poll until the file holds every change rather than guess a delay.
     let file = state.path().join("settings.json");
@@ -90,6 +92,7 @@ async fn settings_apply_live_and_come_back_after_a_restart() {
             && s["grid_font"]["size"] == json!(14)
             && s["ui_font"]["size"] == json!(16)
             && s["appearance"] == json!("light")
+            && s["load_on_scroll"] == json!(false)
     };
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
