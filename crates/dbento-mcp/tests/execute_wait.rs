@@ -257,3 +257,30 @@ async fn two_identical_waiting_calls_and_one_approval_write_once() {
     assert_eq!(server.count("SELECT count(*) FROM t WHERE a = 9"), 1);
     assert_eq!(server.approvals().claim(request.id()).unwrap(), Claim::None);
 }
+
+#[tokio::test]
+async fn a_denial_on_a_changed_target_says_denied_and_files_nothing() {
+    let server = waiting(Duration::from_secs(10)).await;
+    rusqlite::Connection::open(server.root().join("data/other.db"))
+        .unwrap()
+        .execute_batch(SETUP)
+        .unwrap();
+    let handle = server.start_call("execute", call(DELETE)).await;
+    let request = filed(&server).await;
+    edit_toml(&server, APP, "path = \"data/other.db\"");
+    server
+        .approvals()
+        .decide(request.id(), Decision::Deny)
+        .unwrap();
+    let e = error_of(&finish(handle).await);
+    assert_eq!(e["code"], "connection_changed", "{e}");
+    let message = e["message"].as_str().unwrap();
+    assert!(!message.contains("approved"), "{message}");
+    assert!(message.contains("denied"), "{message}");
+    assert!(
+        server.approvals().pending().is_empty(),
+        "no new request was filed"
+    );
+    assert_eq!(server.count("SELECT count(*) FROM t"), 2);
+    assert_eq!(markers(&server), 0);
+}

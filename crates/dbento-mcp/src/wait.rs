@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use dbento_core::{
-    ApprovalError, ApprovalRequest, ApprovalStore, ApprovalTarget, Claim, WaitGuard, Withdraw,
+    ApprovalError, ApprovalRequest, ApprovalStore, ApprovalTarget, Claim, Verdict, WaitGuard,
+    Withdraw,
 };
 use rmcp::RoleServer;
 use rmcp::service::RequestContext;
@@ -156,8 +157,8 @@ async fn settle(
     if found.conn.read_only() {
         return Err(Exit::Failed(read_only_connection(name)));
     }
-    // An answer given for another target is never claimed; the call as it would run now
-    // is filed for the user instead, and nobody waits on it.
+    // An answer given for another target is never claimed, and a request refiled for the
+    // target the connection shows now is not waited on.
     let target = ApprovalTarget::of(&found.conn);
     if target != *request.target() {
         let display = target.display().to_owned();
@@ -170,15 +171,23 @@ async fn settle(
             request.unguarded().to_vec(),
         );
         let new_id = new.id().to_owned();
-        blocking(dir, move |store| store.request(&new))
-            .await
-            .map_err(Exit::Failed)?;
-        return Err(Exit::Failed(connection_changed(
-            name,
-            request.id(),
-            &display,
-            &new_id,
-        )));
+        // A denial is never turned into a fresh request to approve: only an approval given
+        // for the old target is refiled. The verdict is read, so nothing is claimed.
+        let asked = request.clone();
+        let refused = blocking(dir, move |store| {
+            if store.verdict(&asked) == Verdict::Denied {
+                return Ok(true);
+            }
+            store.request(&new).map(|()| false)
+        })
+        .await
+        .map_err(Exit::Failed)?;
+        let answer = if refused {
+            denied_then_changed(name, request.id(), &display)
+        } else {
+            connection_changed(name, request.id(), &display, &new_id)
+        };
+        return Err(Exit::Failed(answer));
     }
     // The bound and the cancel are checked in the same hop as the claim, as late as they
     // can be, so nothing is claimed after either.
@@ -200,7 +209,11 @@ async fn settle(
         Taken::Cancelled => Err(Exit::Cancelled),
         Taken::Claimed(Claim::Granted, _) => Ok(Answer::Run(Box::new(found))),
         Taken::Claimed(Claim::Denied, reason) => Ok(Answer::Denied(denied(request.id(), reason))),
-        Taken::Claimed(..) => Err(Exit::Closed),
+        Taken::Claimed(Claim::None, _) => Err(Exit::Closed),
+        // A claim this build does not know must not read as "nobody answered".
+        Taken::Claimed(..) => Err(Exit::Failed(unavailable(
+            "the approval store answered an unknown claim",
+        ))),
     }
 }
 
@@ -302,6 +315,18 @@ fn no_response(id: &str, wait: Duration, nth: u32) -> ToolError {
             .to_owned()
     };
     ToolError::new("no_response", message).with_request_id(id)
+}
+
+/// The answer when the user denied request `old` and its connection has since changed.
+fn denied_then_changed(name: &str, old: &str, display: &str) -> ToolError {
+    ToolError::new(
+        "connection_changed",
+        format!(
+            "the user denied request {old} for connection {name:?}, and the connection has \
+             since changed (it now points at {display}); nothing ran. Do not retry it unchanged."
+        ),
+    )
+    .with_request_id(old)
 }
 
 /// The answer when the client cancelled the call while it waited.
