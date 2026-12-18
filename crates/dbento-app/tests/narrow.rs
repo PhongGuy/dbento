@@ -353,6 +353,57 @@ fn the_results_footer_stays_one_line_in_the_smallest_window(cx: &mut TestAppCont
     assert_eq!(sort, sort_wide, "the sort note stays collapsed");
 }
 
+// Where `ids` sit in the frame the window last drew by itself, without drawing another.
+fn as_drawn(
+    cx: &mut TestAppContext,
+    win: AnyWindowHandle,
+    ids: &[&'static str],
+) -> Vec<Option<Bounds<Pixels>>> {
+    cx.update_window(win, |_, w, _| {
+        ids.iter()
+            .map(|id| w.try_find(*id).map(|e| e.bounds()))
+            .collect()
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn the_footer_and_toolbar_settle_after_a_resize_without_further_input(cx: &mut TestAppContext) {
+    // A parked, locally sorted result fills both the toolbar and the footer.
+    let o = opened(cx, "", "read_only = true", 0);
+    let m = o.model(cx);
+    m.update(cx, |m, _| m.set_max_rows(Some(1_000)));
+    o.run(cx, FIVE_K);
+    wait_real(cx, "the park", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    m.update(cx, |m, cx| assert!(m.sort_loaded(0, 0, Some(true), cx)));
+    resize(cx, o.win, 1440., 900.);
+    const WATCHED: [&str; 7] = [
+        "footer-left",
+        "local-sort",
+        "fetch-next",
+        "inspector-toggle",
+        "run-split",
+        "count-tip",
+        "row-limit",
+    ];
+    // Only the resize itself, then whatever frames the window asks for on its own.
+    cx.simulate_window_resize(o.win, size(px(480.), px(800.)));
+    cx.run_until_parked();
+    let settled = as_drawn(cx, o.win, &WATCHED);
+    for _ in 0..4 {
+        cx.update_window(o.win, |_, w, cx| w.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        settled,
+        as_drawn(cx, o.win, &WATCHED),
+        "the footer and toolbar kept changing after the resize had settled"
+    );
+}
+
 // Parks `sql` at a 1,000-row cap, then ends the park as its idle expiry would.
 fn expired(cx: &mut TestAppContext, o: &support::Opened, sql: &str) {
     let m = o.model(cx);

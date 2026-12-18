@@ -105,6 +105,14 @@ pub fn toolbar_level<const N: usize>(
     level
 }
 
+/// Re-renders `entity` once the frame being drawn is done. A notify from prepaint marks no
+/// window dirty, so a level decided there would otherwise wait for the next input.
+pub(crate) fn notify_after_frame<T: 'static>(entity: WeakEntity<T>, cx: &mut App) {
+    cx.defer(move |cx| {
+        let _ = entity.update(cx, |_, cx| cx.notify());
+    });
+}
+
 /// The `row-limit` button's text for `cap`.
 pub fn row_limit_label(cap: Option<u64>) -> String {
     match cap {
@@ -2634,7 +2642,7 @@ impl Render for QueryTab {
                     let next = toolbar_level(level, &mut t.toolbar_needed, row, bounds.size.width);
                     if next != t.toolbar_level {
                         t.toolbar_level = next;
-                        cx.notify();
+                        notify_after_frame(cx.entity().downgrade(), cx);
                     }
                 });
             });

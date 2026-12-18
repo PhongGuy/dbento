@@ -56,7 +56,7 @@ use crate::keymap::{
 };
 use crate::link::ConnectFailure;
 use crate::plan_view::PlanView;
-use crate::query_tab::toolbar_level;
+use crate::query_tab::{notify_after_frame, toolbar_level};
 use crate::record::{record_at, record_position};
 use crate::record_form::RecordForm;
 use crate::result_body::{
@@ -3984,7 +3984,7 @@ impl Render for ResultsPane {
                             toolbar_level(level, &mut p.footer_needed, row, bounds.size.width);
                         if next != p.footer_level {
                             p.footer_level = next;
-                            cx.notify();
+                            notify_after_frame(cx.entity().downgrade(), cx);
                         }
                     });
                 })
