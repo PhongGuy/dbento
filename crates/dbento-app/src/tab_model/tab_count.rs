@@ -70,6 +70,14 @@ pub const COUNT_NO_RESULT: &str = "run a query first";
 pub const COUNT_UNSUPPORTED: &str = "this connection cannot count rows";
 /// Count's tooltip on a result without rows: a write, DDL or a failure.
 pub const COUNT_NOTHING: &str = "this result has no rows to count";
+/// Count's tooltip while a whole-result export holds the session.
+pub const COUNT_EXPORTING: &str = "wait for the export to finish";
+/// Count's tooltip while the tab's connection no longer matches the workspace.
+pub const COUNT_FENCED: &str = "the connection changed in the workspace";
+/// Count's tooltip on a result from a session that has since closed or been replaced.
+pub const COUNT_RERUN: &str = "run the statement again first";
+/// Count's tooltip on a result whose statement failed partway.
+pub const COUNT_FAILED: &str = "the statement failed";
 
 /// The toolbar Count's state for the shown result.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,7 +144,32 @@ impl TabModel {
             {
                 CountTool::Off(COUNT_UNSUPPORTED)
             }
-            None => CountTool::Off(COUNT_NOTHING),
+            None => CountTool::Off(self.count_refusal(r)),
+        }
+    }
+
+    // Why `rerunnable` or a settling browse refused a result that has rows: work holding the
+    // session, a fenced or replaced session, or a failure. Anything else has no rows to count.
+    fn count_refusal(&self, r: &StatementResult) -> &'static str {
+        if matches!(r.store.end(), Some(StatementEnd::Failed(_))) {
+            COUNT_FAILED
+        } else if self.export.is_some() {
+            COUNT_EXPORTING
+        } else if self.fence.is_some() {
+            COUNT_FENCED
+        } else if self.closed
+            || !self.connected
+            || r.epoch != self.epoch
+            || r.session_gen != self.session_gen
+        {
+            COUNT_RERUN
+        } else if self.browses()
+            && r.stmt == 0
+            && (self.target_pending.is_some() || self.deferred_target.is_some())
+        {
+            COUNT_LOADING
+        } else {
+            COUNT_NOTHING
         }
     }
 

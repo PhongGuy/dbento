@@ -1,10 +1,13 @@
 //! The toolbar's Count: which state it shows for the shown result and what its tooltip says.
 use crate::support::{fixture, init_tokio, spec, wait_real};
+use dbento_app::export::file_options;
 use dbento_app::query_tab::count_tool_tip;
 use dbento_app::tab_model::{
-    COUNT_ALL_LOADED, COUNT_BUSY, COUNT_LOADING, COUNT_NO_RESULT, COUNT_NOTHING, CountState,
-    CountTool, TabModel,
+    COUNT_ALL_LOADED, COUNT_BUSY, COUNT_EXPORTING, COUNT_FENCED, COUNT_LOADING, COUNT_NO_RESULT,
+    COUNT_NOTHING, COUNT_RERUN, CountState, CountTool, Fence, TabModel,
 };
+use dbento_core::Engine;
+use dbento_core::export::ExportFormat;
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use std::time::{Duration, SystemTime};
 
@@ -135,4 +138,35 @@ fn loading_and_a_busy_run_are_off_with_why(cx: &mut TestAppContext) {
         })
     });
     assert_eq!(tool(cx, &m, Some(0)), CountTool::Off(COUNT_BUSY));
+}
+
+#[gpui_kit::test]
+fn an_export_on_a_parked_result_says_to_wait_for_it(cx: &mut TestAppContext) {
+    let fx = fixture("", "read_only = true");
+    let m = model(cx, &fx);
+    parked(cx, &m, FIVE_K, 1_000);
+    let out = fx.dir.path().join("out.csv");
+    assert!(
+        m.update(cx, |m, cx| m.start_export(
+            0,
+            ExportFormat::Csv,
+            out,
+            file_options(Engine::Sqlite, false),
+            cx
+        )),
+        "the export starts"
+    );
+    assert_eq!(tool(cx, &m, Some(0)), CountTool::Off(COUNT_EXPORTING));
+}
+
+#[gpui_kit::test]
+fn a_fenced_or_disconnected_result_names_why_not_no_rows(cx: &mut TestAppContext) {
+    let fx = fixture("", "read_only = true");
+    let m = model(cx, &fx);
+    parked(cx, &m, FIVE_K, 1_000);
+    m.update(cx, |m, cx| m.set_fence(Some(Fence::Gone), cx));
+    assert_eq!(tool(cx, &m, Some(0)), CountTool::Off(COUNT_FENCED));
+    m.update(cx, |m, cx| m.set_fence(None, cx));
+    drop(m.update(cx, |m, cx| m.disconnect(cx)));
+    assert_eq!(tool(cx, &m, Some(0)), CountTool::Off(COUNT_RERUN));
 }
