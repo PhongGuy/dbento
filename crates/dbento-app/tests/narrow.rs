@@ -1,4 +1,5 @@
 use crate::support;
+use crate::support::wait_real;
 use crate::support::{opened, present, reload, rewrite};
 use dbento_app::query_tab::{TOOLBAR_LEVELS, toolbar_level};
 use gpui_kit::test::TestWindowExt as _;
@@ -237,4 +238,111 @@ fn the_start_panel_fits_the_tab_area_and_drops_its_chips_only_when_they_do_not_f
     // Widening the window brings the chips back.
     resize(cx, o.win, 1600., 900.);
     assert!(bounds(cx, o.win, ("start-keys", 2usize)).is_some());
+}
+
+const FIVE_K: &str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 5000) SELECT x FROM r";
+// The footer's left-hand items, left to right.
+const FOOTER: [&str; 6] = [
+    "footer-rows",
+    "result-count-total",
+    "local-sort",
+    "auto-load-paused",
+    "fetch-next",
+    "fetch-all",
+];
+
+#[gpui_kit::test]
+fn the_results_footer_stays_one_line_in_the_smallest_window(cx: &mut TestAppContext) {
+    // A parked, locally sorted result: the busiest footer the toolbar Count leaves behind.
+    let o = opened(cx, "", "read_only = true", 0);
+    let m = o.model(cx);
+    m.update(cx, |m, _| m.set_max_rows(Some(1_000)));
+    o.run(cx, FIVE_K);
+    wait_real(cx, "the park", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    m.update(cx, |m, cx| assert!(m.sort_loaded(0, 0, Some(true), cx)));
+    resize(cx, o.win, 1440., 900.);
+    let rows_wide = bounds(cx, o.win, "footer-rows").unwrap().size.width;
+    let sort_wide = bounds(cx, o.win, "local-sort").unwrap().size.width;
+    let (min_w, min_h) = dbento_app::app::MIN_WINDOW;
+    // Down to a mid-sized window every item stays whole, apart and on the footer's line.
+    for (w, h) in [(1440., 900.), (900., 600.), (700., 600.)] {
+        resize(cx, o.win, w, h);
+        let footer = bounds(cx, o.win, "result-footer").unwrap();
+        assert_eq!(footer.size.height, px(28.), "at {w}x{h}");
+        // `inspector-toggle-tip` has no test_support; the kit button inside it does.
+        let end = bounds(cx, o.win, "inspector-toggle").unwrap();
+        let shown: Vec<_> = FOOTER
+            .iter()
+            .filter_map(|id| bounds(cx, o.win, *id).map(|b| (*id, b)))
+            .filter(|(_, b)| b.size.width > px(0.5))
+            .collect();
+        for (id, b) in &shown {
+            assert!(
+                b.right() <= end.left() + px(0.5),
+                "at {w}x{h} {id} {b:?} runs into {end:?}"
+            );
+            assert!(
+                b.top() >= footer.top() - px(0.5) && b.bottom() <= footer.bottom() + px(0.5),
+                "at {w}x{h} {id} {b:?} leaves the footer line {footer:?}"
+            );
+        }
+        for pair in shown.windows(2) {
+            let ((a, ab), (b, bb)) = (pair[0], pair[1]);
+            assert!(
+                bb.left() >= ab.right() - px(0.5),
+                "at {w}x{h} {b} {bb:?} overlaps {a} {ab:?}"
+            );
+        }
+        let rows = bounds(cx, o.win, "footer-rows").unwrap().size.width;
+        assert_eq!(rows, rows_wide, "at {w}x{h} the row count is cut");
+        for id in ["fetch-next", "fetch-all"] {
+            assert!(
+                shown.iter().any(|(s, _)| *s == id),
+                "at {w}x{h} {id} is gone"
+            );
+        }
+    }
+    // The mid-sized window has collapsed the sort note to its icon.
+    let sort = bounds(cx, o.win, "local-sort").unwrap().size.width;
+    assert!(
+        sort <= px(14.),
+        "at 700 the sort note is still {sort:?} wide"
+    );
+    // At the smallest window the left-hand group clips: the row count stays whole and
+    // nothing it shows reaches the right-hand buttons.
+    resize(cx, o.win, min_w, min_h);
+    let footer = bounds(cx, o.win, "result-footer").unwrap();
+    assert_eq!(footer.size.height, px(28.), "at the smallest window");
+    let end = bounds(cx, o.win, "inspector-toggle").unwrap();
+    let left = bounds(cx, o.win, "footer-left").unwrap();
+    assert!(
+        left.right() <= end.left() + px(0.5),
+        "{left:?} runs into {end:?}"
+    );
+    let rows = bounds(cx, o.win, "footer-rows").unwrap();
+    assert_eq!(rows.size.width, rows_wide, "the row count is cut");
+    assert!(
+        rows.right() <= left.right() + px(0.5),
+        "the row count {rows:?} is clipped by {left:?}"
+    );
+    for id in FOOTER {
+        let Some(b) = bounds(cx, o.win, id) else {
+            continue;
+        };
+        let visible = b.intersect(&left);
+        assert!(
+            visible.size.width <= px(0.5) || visible.right() <= end.left() + px(0.5),
+            "{id} {visible:?} shows under {end:?}"
+        );
+        assert!(
+            b.top() >= footer.top() - px(0.5) && b.bottom() <= footer.bottom() + px(0.5),
+            "{id} {b:?} leaves the footer line {footer:?}"
+        );
+    }
+    // A wide window brings the full words back.
+    resize(cx, o.win, 1440., 900.);
+    let sort = bounds(cx, o.win, "local-sort").unwrap().size.width;
+    assert_eq!(sort, sort_wide, "the sort note stays collapsed");
 }
