@@ -137,6 +137,26 @@ async fn every_tool_declares_no_output_schema_and_honest_hints() {
             assert_eq!(hints.read_only_hint, Some(false));
             assert_eq!(hints.destructive_hint, Some(false));
             assert_eq!(hints.idempotent_hint, Some(true));
+        } else if tool.name == "export" {
+            let flags = (
+                hints.read_only_hint,
+                hints.destructive_hint,
+                hints.open_world_hint,
+            );
+            assert_eq!(flags, (Some(false), Some(false), Some(false)));
+            let about = tool.description.as_deref().unwrap_or_default();
+            for word in [
+                "ai_policy.json",
+                "untrusted",
+                "timeout",
+                "jsonl",
+                "csv",
+                "get_limits",
+                "cat",
+                "export_busy",
+            ] {
+                assert!(about.contains(word), "{word}: {about}");
+            }
         } else {
             assert_eq!(hints.read_only_hint, Some(true), "{}", tool.name);
         }

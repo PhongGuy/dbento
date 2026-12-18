@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use crate::{CellRef, ColumnInfo, is_numeric_type};
+use crate::{CellRef, ColumnInfo, is_hidden_char, is_numeric_type};
 
 /// The whole value: NULL is empty, text unclipped, bytes as `\x` and every byte in hex.
 pub fn cell_text(cell: CellRef<'_>) -> String {
@@ -243,6 +243,32 @@ impl TextFormat {
             Self::Markdown => markdown_line(cells.iter().map(|c| markdown_cell(*c))),
         }
     }
+}
+
+/// JSON text with each hidden character (see `is_hidden_char`) written as a `\uXXXX` escape, one
+/// per UTF-16 unit, so the file shows nothing a reader cannot see yet parses to the same value.
+/// Sound only on encoder output, where every such character sits inside a string.
+pub(super) fn escape_hidden_json(line: &str) -> Cow<'_, str> {
+    if !line.chars().any(is_hidden_char) {
+        return Cow::Borrowed(line);
+    }
+    let mut escaped = String::with_capacity(line.len() + 16);
+    for c in line.chars() {
+        if is_hidden_char(c) {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                let _ = write!(escaped, "\\u{unit:04x}");
+            }
+        } else {
+            escaped.push(c);
+        }
+    }
+    Cow::Owned(escaped)
+}
+
+/// Whether `text` holds a hidden character other than the tab and line breaks CSV data carries.
+pub(super) fn holds_hidden_cell_char(text: &str) -> bool {
+    text.chars()
+        .any(|c| is_hidden_char(c) && !matches!(c, '\t' | '\n' | '\r'))
 }
 
 fn join(fields: impl Iterator<Item = String>, sep: &str) -> String {
