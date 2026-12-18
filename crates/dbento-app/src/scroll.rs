@@ -129,8 +129,8 @@ fn take_outer_layout(style: &mut StyleRefinement, axis: ScrollbarAxis) -> StyleR
         align_self: style.align_self.take(),
         ..Default::default()
     };
-    // A flex item keeps its content size as a floor unless it clips or sets a minimum. The
-    // frame must not clip, or it would cut the area's own shadow, so it takes a zero minimum.
+    // A flex item keeps its content size as a floor unless it clips or sets a minimum. A zero
+    // minimum lets the frame shrink as the scroll container did, without clipping what it holds.
     let zero = || Some(Length::from(px(0.)));
     if axis.has_vertical() && outer.min_size.height.is_none() {
         outer.min_size.height = zero();
