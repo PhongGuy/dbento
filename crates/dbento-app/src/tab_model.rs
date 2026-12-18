@@ -4209,6 +4209,11 @@ impl TabModel {
         self.load_on_scroll = on;
     }
 
+    /// Whether reaching the end of the loaded rows loads more, as `set_load_on_scroll` left it.
+    pub fn load_on_scroll_enabled(&self) -> bool {
+        self.load_on_scroll
+    }
+
     // The body of `continue_browse`, shared with the continuation a scroll starts.
     fn start_continuation(&mut self, cx: &mut Context<Self>) -> bool {
         if self.fence.is_some() {
