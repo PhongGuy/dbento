@@ -13,7 +13,7 @@ publish = false
 dbento-app = { path = "../../crates/dbento-app" }
 dbento-core = { path = "../../crates/dbento-core", features = ["team"] }
 gpui-kit = "=1.0.0"
-gpui-pilot-host = { git = "https://github.com/PhongGuy/gpui-pilot", rev = "3fdc4bda92288a69145863220f2a2bf6464f7905" }
+gpui-pilot-host = { git = "https://github.com/PhongGuy/gpui-pilot", tag = "v0.16.0" }
 anyhow = "1"
 
 [dev-dependencies]

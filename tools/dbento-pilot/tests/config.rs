@@ -80,8 +80,8 @@ fn the_pilot_workspace_pins_its_host_tag_and_optimises_its_dependencies() {
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap();
     let manifest: toml::Table = toml::from_str(&text).unwrap();
     assert_eq!(
-        manifest["dependencies"]["gpui-pilot-host"]["rev"].as_str(),
-        Some("3fdc4bda92288a69145863220f2a2bf6464f7905")
+        manifest["dependencies"]["gpui-pilot-host"]["tag"].as_str(),
+        Some("v0.16.0")
     );
     assert_eq!(
         manifest["profile"]["dev"]["package"]["*"]["opt-level"].as_integer(),
