@@ -21,7 +21,7 @@ use gpui_kit::{
 use crate::keymap::{
     TreeCollapse, TreeExpand, TreeSelectFirst, TreeSelectLast, TreeSelectNext, TreeSelectPrev,
 };
-use crate::scroll::ScrollArea as _;
+use crate::scroll::{ScrollArea as _, scroll_list};
 use crate::settings;
 use crate::sidebar::{LEAD, Sidebar};
 use crate::tab_model::PlanResult;
@@ -489,10 +489,9 @@ impl PlanView {
             count,
             cx.processor(|this, range: Range<usize>, _, cx| this.render_rows(range, cx)),
         )
-        .track_scroll(&self.scroll)
-        .test_support()
         .flex_1()
         .min_h_0();
+        let list = scroll_list(list, &self.scroll);
         // The explorer's tree keys bind in "PlanView", which only the shown tree carries, so
         // Raw's editor keeps its arrows and a hidden tree never moves.
         div()

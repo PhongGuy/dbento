@@ -20,15 +20,6 @@ const UNWRAPPED: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// Areas still waiting for the wrapper: file, element id. Each conversion removes its own.
-const NOT_YET: &[(&str, &str)] = &[
-    ("sidebar.rs", "connection-list"),
-    ("plan_view.rs", "plan-tree"),
-    ("history_panel.rs", "history-list"),
-    ("query_tab.rs", "object-hex"),
-    ("value_panel.rs", "value-panel-hex"),
-];
-
 /// Every source file of the app: its file name and text.
 fn sources() -> Vec<(String, String)> {
     fn scan(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -80,7 +71,6 @@ fn id_after(lines: &[&str], at: usize) -> String {
 
 fn listed(file: &str, id: &str) -> bool {
     UNWRAPPED.iter().any(|(f, i, _)| *f == file && *i == id)
-        || NOT_YET.iter().any(|(f, i)| *f == file && *i == id)
 }
 
 #[test]
@@ -113,11 +103,8 @@ fn every_scroll_area_has_a_scrollbar() {
                 seen.push((file.clone(), id));
             }
             if line.contains("uniform_list(") {
-                let id = id_after(&lines, n);
-                if !NOT_YET.iter().any(|(f, i)| *f == file && *i == id) {
-                    lists += 1;
-                }
-                seen.push((file.clone(), id));
+                lists += 1;
+                seen.push((file.clone(), id_after(&lines, n)));
             }
             if line.contains("scroll_list(") {
                 wrapped += 1;
@@ -135,11 +122,7 @@ fn every_scroll_area_has_a_scrollbar() {
             ));
         }
     }
-    let entries = NOT_YET
-        .iter()
-        .copied()
-        .chain(UNWRAPPED.iter().map(|(f, i, _)| (*f, *i)));
-    for (file, id) in entries {
+    for (file, id, _) in UNWRAPPED {
         if !seen.iter().any(|(f, i)| f == file && i == id) {
             problems.push(format!(
                 "{file}: `{id}` is listed but no longer scrolls on its own"
