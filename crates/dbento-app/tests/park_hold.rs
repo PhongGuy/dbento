@@ -1,9 +1,9 @@
 //! What a stream parked at its row cap holds on the server while it waits, and that it lets
 //! go once the park has expired and the tab has sent its next statement.
 use crate::support::{self, wait_real};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use dbento_app::runner::{RunnerSpec, RunnerTuning, StatementEnd};
+use dbento_app::runner::{PARK_AT_CAP, RunnerSpec, RunnerTuning, StatementEnd};
 use dbento_app::tab_model::{CapView, TabModel};
 use dbento_testkit::{MyDb, PgDb};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
@@ -202,4 +202,107 @@ fn a_parked_mariadb_read_lets_row_writes_through_and_lets_go_by_the_next_stateme
     let _enter = rt.enter();
     let db = rt.block_on(dbento_testkit::mariadb_db());
     my_gate(cx, &rt, db);
+}
+
+/// Keeps the app running for `d`, so the tab applies its runner's events meanwhile.
+fn idle_for(cx: &mut TestAppContext, d: Duration) {
+    let until = Instant::now() + d;
+    while Instant::now() < until {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Parks `SELECT * FROM <table>` for a whole default park and prints `probe` at 0, 15, 30, 45
+/// and 58 s, after the expiry, `after_expiry` seconds past it, and after the tab's next statement.
+fn sample_full_park(
+    cx: &mut TestAppContext,
+    spec: RunnerSpec,
+    label: &str,
+    table: &str,
+    after_expiry: &[u64],
+    probe: &mut dyn FnMut(&mut TestAppContext, usize) -> String,
+) {
+    let m = parked(cx, spec, table, PARK_AT_CAP);
+    let at = Instant::now();
+    let mut n = 0;
+    let mut sample = |cx: &mut TestAppContext, when: &str, n: usize| {
+        let line = probe(cx, n);
+        println!(
+            "{label} {table} {when} t={}s {line}",
+            at.elapsed().as_secs()
+        );
+    };
+    for s in [0, 15, 30, 45, 58] {
+        idle_for(cx, Duration::from_secs(s).saturating_sub(at.elapsed()));
+        n += 1;
+        sample(cx, "parked", n);
+    }
+    idle_for(
+        cx,
+        (PARK_AT_CAP + Duration::from_secs(2)).saturating_sub(at.elapsed()),
+    );
+    let cap = m.read_with(cx, |m, _| m.cap_view(0));
+    n += 1;
+    sample(cx, &format!("cap={cap:?}"), n);
+    for s in after_expiry {
+        idle_for(
+            cx,
+            (PARK_AT_CAP + Duration::from_secs(*s)).saturating_sub(at.elapsed()),
+        );
+        n += 1;
+        sample(cx, &format!("expired+{s}s"), n);
+    }
+    println!("{label} {table} next statement: {}", next_statement(cx, &m));
+    n += 1;
+    sample(cx, "after the next statement", n);
+}
+
+#[gpui_kit::test]
+#[ignore = "measurement for the parked stream locks note"]
+fn measure_what_a_full_park_holds(cx: &mut TestAppContext) {
+    let rt = runtime(cx);
+    let _enter = rt.enter();
+    let (pg, _pg_dir, pg_spec) = rt.block_on(support::pg_spec(""));
+    rt.block_on(async { pg.admin().await.batch_execute(PG_PROBE).await.unwrap() });
+    for table in ["probe_small", "probe_t"] {
+        let mut probe = |_: &mut TestAppContext, n: usize| {
+            let hold = rt.block_on(pg_hold(&pg, table));
+            let write = rt.block_on(pg_try(
+                &pg,
+                &format!("UPDATE {table} SET pad = 'y' WHERE id = 2500"),
+            ));
+            let ddl = rt.block_on(pg_try(
+                &pg,
+                &format!("ALTER TABLE {table} ADD COLUMN m{n} int"),
+            ));
+            format!("{hold} write={write:?} ddl={ddl:?}")
+        };
+        sample_full_park(cx, pg_spec.clone(), "pg", table, &[30], &mut probe);
+    }
+    for (label, db) in [
+        ("mysql", rt.block_on(dbento_testkit::mysql_db())),
+        ("mariadb", rt.block_on(dbento_testkit::mariadb_db())),
+    ] {
+        for sql in MY_PROBE {
+            rt.block_on(db.scalar(sql));
+        }
+        println!(
+            "{label} net_write_timeout={:?}",
+            rt.block_on(db.scalar("SELECT @@net_write_timeout"))
+        );
+        let (_dir, spec) = support::my_spec(&db, "");
+        let writer = spec.clone();
+        let mut probe = |cx: &mut TestAppContext, n: usize| {
+            let hold = rt.block_on(my_hold(&db));
+            let write = my_try(cx, &writer, "UPDATE probe_t SET pad = 'y' WHERE id = 2500");
+            let ddl = my_try(
+                cx,
+                &writer,
+                &format!("ALTER TABLE probe_t ADD COLUMN m{n} INT"),
+            );
+            format!("{hold} write={write:?} ddl={ddl:?}")
+        };
+        sample_full_park(cx, spec, label, "probe_t", &[30, 65], &mut probe);
+    }
 }
