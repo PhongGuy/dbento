@@ -15,6 +15,7 @@ mod saved;
 mod server;
 mod session;
 mod tuning;
+mod wait;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;

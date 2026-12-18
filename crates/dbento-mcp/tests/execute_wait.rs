@@ -1,8 +1,14 @@
 //! `execute` waits for the user's answer: approved runs once, denied answers `denied`, no
 //! answer closes the request as `no_response`, a cancel runs nothing.
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use crate::common::TestServer;
+use crate::common::{text, unfence};
+use dbento_core::{ApprovalRequest, Claim, Decision, Verdict};
+use rmcp::RoleClient;
+use rmcp::model::{CallToolResult, ServerResult};
+use rmcp::service::RequestHandle;
 use serde_json::{Value, json};
 
 const SETUP: &str = "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES (1), (2);";
@@ -62,4 +68,192 @@ async fn wait_zero_answers_at_once_and_leaves_no_marker_or_flag() {
     let raw: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     assert!(raw.get("waits").is_none(), "{raw}");
     assert_eq!(markers(&server), 0);
+}
+
+const APP: &str = "path = \"data/app.db\"";
+
+/// A SQLite server whose `execute` waits up to `wait`, polling every 20 ms, progress every 100 ms.
+async fn waiting(wait: Duration) -> TestServer {
+    TestServer::sqlite_with(SETUP, "", move |o| {
+        o.approval_wait(wait)
+            .approval_poll(Duration::from_millis(20))
+            .approval_progress(Duration::from_millis(100))
+    })
+    .await
+}
+
+/// Polls `check` every 10 ms for up to 10 s.
+async fn until(what: &str, mut check: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !check() {
+        assert!(Instant::now() < deadline, "{what} never happened");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// The one pending request, once a waiting call has filed it.
+async fn filed(server: &TestServer) -> ApprovalRequest {
+    until("the request to be filed", || {
+        server.approvals().pending().len() == 1
+    })
+    .await;
+    server.approvals().pending().remove(0)
+}
+
+async fn finish(handle: RequestHandle<RoleClient>) -> CallToolResult {
+    match handle.await_response().await.expect("a response") {
+        ServerResult::CallToolResult(r) => r,
+        _ => panic!("not a tool result"),
+    }
+}
+
+fn error_of(r: &CallToolResult) -> Value {
+    assert_eq!(r.is_error, Some(true), "succeeded: {}", text(r));
+    unfence(&text(r)).1["error"].clone()
+}
+
+fn body_of(r: &CallToolResult) -> Value {
+    assert_ne!(r.is_error, Some(true), "failed: {}", text(r));
+    unfence(&text(r)).1
+}
+
+fn edit_toml(server: &TestServer, from: &str, to: &str) {
+    let toml = server.root().join("dbento.toml");
+    let text = std::fs::read_to_string(&toml).unwrap();
+    assert!(text.contains(from), "{text}");
+    std::fs::write(&toml, text.replace(from, to)).unwrap();
+}
+
+#[tokio::test]
+async fn an_approval_mid_wait_runs_the_call_once_and_returns_its_result() {
+    let server = waiting(Duration::from_secs(10)).await;
+    let handle = server.start_call("execute", call(DELETE)).await;
+    let request = filed(&server).await;
+    assert!(request.waits(), "a waiting call flags its request");
+    until("the marker", || markers(&server) == 1).await;
+    server
+        .approvals()
+        .decide(request.id(), Decision::Approve)
+        .unwrap();
+    let out = body_of(&finish(handle).await);
+    assert_eq!(out["rows_affected"], 1, "{out}");
+    assert_eq!(server.count("SELECT count(*) FROM t"), 1);
+    assert_eq!(markers(&server), 0, "the marker is gone");
+}
+
+#[tokio::test]
+async fn a_denial_mid_wait_answers_denied_with_the_reason() {
+    let server = waiting(Duration::from_secs(10)).await;
+    let handle = server.start_call("execute", call(DELETE)).await;
+    let request = filed(&server).await;
+    server
+        .approvals()
+        .decide_with_reason(request.id(), Decision::Deny, Some("use staging"))
+        .unwrap();
+    let e = error_of(&finish(handle).await);
+    assert_eq!(e["code"], "denied", "{e}");
+    assert_eq!(e["reason"], "use staging", "{e}");
+    assert_eq!(e["request_id"], request.id(), "{e}");
+    assert_eq!(server.count("SELECT count(*) FROM t"), 2);
+    assert_eq!(markers(&server), 0);
+}
+
+#[tokio::test]
+async fn no_answer_closes_the_request_and_answers_no_response() {
+    let server = waiting(Duration::from_millis(300)).await;
+    let handle = server.start_call("execute", call(DELETE)).await;
+    let request = filed(&server).await;
+    let e = error_of(&finish(handle).await);
+    assert_eq!(e["code"], "no_response", "{e}");
+    assert_eq!(e["request_id"], request.id(), "{e}");
+    let message = e["message"].as_str().unwrap();
+    assert!(
+        message.contains("so it closed. This is not a denial."),
+        "{message}"
+    );
+    let store = server.approvals();
+    assert!(store.pending().is_empty(), "the request closed");
+    assert_eq!(store.verdict(&request), Verdict::Withdrawn);
+    let denial = server
+        .approvals_dir()
+        .join("denied")
+        .join(format!("{}.json", request.id()));
+    assert!(!denial.exists(), "closing is not a denial");
+    assert_eq!(markers(&server), 0);
+    let handle = server.start_call("execute", call(DELETE)).await;
+    let again = filed(&server).await;
+    assert_eq!(again.id(), request.id());
+    assert!(
+        again.time() > request.time(),
+        "an identical retry files a fresh request"
+    );
+    assert_eq!(error_of(&finish(handle).await)["code"], "no_response");
+    assert_eq!(server.count("SELECT count(*) FROM t"), 2);
+}
+
+#[tokio::test]
+async fn a_target_changed_mid_wait_files_a_new_request_and_runs_nothing() {
+    let server = waiting(Duration::from_secs(10)).await;
+    rusqlite::Connection::open(server.root().join("data/other.db"))
+        .unwrap()
+        .execute_batch(SETUP)
+        .unwrap();
+    let handle = server.start_call("execute", call(DELETE)).await;
+    let request = filed(&server).await;
+    edit_toml(&server, APP, "path = \"data/other.db\"");
+    server
+        .approvals()
+        .decide(request.id(), Decision::Approve)
+        .unwrap();
+    let e = error_of(&finish(handle).await);
+    assert_eq!(e["code"], "connection_changed", "{e}");
+    let new = e["request_id"].as_str().unwrap().to_owned();
+    assert_ne!(new, request.id());
+    assert_eq!(server.count("SELECT count(*) FROM t"), 2);
+    let pending = server.approvals().pending();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id(), new);
+    assert!(!pending[0].waits(), "the new request is not waited on");
+    let old = server
+        .approvals_dir()
+        .join("grants")
+        .join(format!("{}.json", request.id()));
+    assert!(old.exists(), "the old grant was not claimed");
+}
+
+#[tokio::test]
+async fn a_connection_made_read_only_mid_wait_runs_nothing() {
+    let server = waiting(Duration::from_secs(10)).await;
+    let handle = server.start_call("execute", call(DELETE)).await;
+    let request = filed(&server).await;
+    edit_toml(&server, APP, &format!("{APP}\nread_only = true"));
+    server
+        .approvals()
+        .decide(request.id(), Decision::Approve)
+        .unwrap();
+    let e = error_of(&finish(handle).await);
+    assert_eq!(e["code"], "read_only_connection", "{e}");
+    assert_eq!(server.count("SELECT count(*) FROM t"), 2);
+    assert_eq!(markers(&server), 0);
+}
+
+#[tokio::test]
+async fn two_identical_waiting_calls_and_one_approval_write_once() {
+    let server = waiting(Duration::from_secs(10)).await;
+    let insert = "INSERT INTO t VALUES (9)";
+    let first = server.start_call("execute", call(insert)).await;
+    let request = filed(&server).await;
+    let second = server.start_call("execute", call(insert)).await;
+    until("both markers", || markers(&server) == 2).await;
+    server
+        .approvals()
+        .decide(request.id(), Decision::Approve)
+        .unwrap();
+    let (a, b) = tokio::join!(finish(first), finish(second));
+    let ran = [&a, &b].iter().filter(|r| r.is_error != Some(true)).count();
+    assert_eq!(ran, 1, "a: {} b: {}", text(&a), text(&b));
+    let other = if a.is_error == Some(true) { &a } else { &b };
+    assert_eq!(error_of(other)["code"], "no_response");
+    assert_eq!(server.count("SELECT count(*) FROM t WHERE a = 9"), 1);
+    assert_eq!(server.approvals().claim(request.id()).unwrap(), Claim::None);
 }

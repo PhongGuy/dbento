@@ -448,13 +448,11 @@ impl DbentoServer {
     }
 
     /// How long `execute` waits for the user's answer.
-    #[expect(dead_code, reason = "read by the wait loop, which is not built yet")]
     pub(crate) fn approval_wait(&self) -> Duration {
         self.options.approval_wait
     }
 
     /// How often a waiting `execute` looks for the answer.
-    #[expect(dead_code, reason = "read by the wait loop, which is not built yet")]
     pub(crate) fn approval_poll(&self) -> Duration {
         self.options.approval_poll
     }
