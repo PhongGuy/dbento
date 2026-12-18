@@ -28,17 +28,24 @@ fn markers(server: &TestServer) -> usize {
 
 #[test]
 fn the_mcp_sources_never_answer_a_request() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    for entry in std::fs::read_dir(&src).unwrap().flatten() {
-        let text = std::fs::read_to_string(entry.path()).unwrap();
-        for call in [".decide(", "decide_with_reason", "decide_request"] {
-            assert!(
-                !text.contains(call),
-                "{} calls {call}",
-                entry.path().display()
-            );
+    // Walk every folder under src/ so a source in a submodule is checked too.
+    let mut pending = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    let mut files = 0;
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            files += 1;
+            let text = std::fs::read_to_string(&path).unwrap();
+            for call in [".decide(", "decide_with_reason", "decide_request"] {
+                assert!(!text.contains(call), "{} calls {call}", path.display());
+            }
         }
     }
+    assert!(files > 0, "found no MCP sources");
 }
 
 #[tokio::test]

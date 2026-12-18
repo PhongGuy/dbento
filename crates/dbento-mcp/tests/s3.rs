@@ -293,6 +293,7 @@ async fn the_listing_and_the_tools_speak_of_s3() {
             "describe_table",
             "execute",
             "explain",
+            "export",
             "get_limits",
             "list_connections",
             "list_databases",
@@ -303,8 +304,10 @@ async fn the_listing_and_the_tools_speak_of_s3() {
             "read_saved_query",
             "set_limits"
         ],
-        "no tool downloads or reaches the disk"
+        "no tool downloads an object"
     );
+    // `export` writes files but refuses `cat`; export_engines'
+    // s3_cat_is_refused_before_any_request_and_a_listing_exports holds that.
     let about = |name: &str| {
         let t = tools.iter().find(|t| t.name == name).unwrap();
         t.description.as_deref().unwrap().to_owned()
