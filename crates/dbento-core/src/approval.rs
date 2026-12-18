@@ -140,6 +140,7 @@ pub struct ApprovalRequest {
     sql: String,
     writes: Writes,
     unguarded: Vec<Unguarded>,
+    waits: bool,
 }
 
 impl ApprovalRequest {
@@ -161,6 +162,7 @@ impl ApprovalRequest {
             sql: sql.to_owned(),
             writes,
             unguarded,
+            waits: false,
         }
     }
 
@@ -168,6 +170,17 @@ impl ApprovalRequest {
     pub fn with_time(mut self, at: SystemTime) -> Self {
         self.at = to_time(millis(at));
         self
+    }
+
+    /// The same request marked as one an AI call waits on; the id is unchanged.
+    pub fn waiting(mut self) -> Self {
+        self.waits = true;
+        self
+    }
+
+    /// Whether an AI call waits on this request's answer.
+    pub fn waits(&self) -> bool {
+        self.waits
     }
 
     /// The id binding workspace, connection, SQL and target.
@@ -237,7 +250,7 @@ pub enum Claim {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrantState {
-    /// The grant is live and waits for the AI to retry the call.
+    /// The grant is live and waits for the AI's call to pick it up.
     Waiting,
     /// The call claimed the grant and ran.
     Ran,
@@ -253,8 +266,22 @@ pub enum Verdict {
     Approved,
     /// Someone refused the call.
     Denied,
+    /// The waiting call gave up and closed the request unanswered.
+    Withdrawn,
     /// No answer to this request can be read: undecided, expired, or not yet written.
     Unknown,
+}
+
+/// What `withdraw` found for a filing.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Withdraw {
+    /// The named filing was closed unanswered.
+    Withdrawn,
+    /// No filing was left to take: it was answered, withdrawn or never filed.
+    Lost,
+    /// A newer filing of the same call is live; it was left in place.
+    Gone,
 }
 
 /// A failure of the approval store.
@@ -319,20 +346,115 @@ impl ApprovalStore {
     /// Writes `inbox/<id>.json` atomically. A live request for the id is kept as is; an
     /// expired or unreadable one is replaced, so a retry is never pruned for its old time.
     pub fn request(&self, request: &ApprovalRequest) -> Result<(), ApprovalError> {
+        self.file_request(request).map(|_| ())
+    }
+
+    /// As `request`, returning the filing time of the live request: the kept one's, or
+    /// `request`'s own when it was written.
+    pub fn file_request(&self, request: &ApprovalRequest) -> Result<SystemTime, ApprovalError> {
         let raw = RawRequest::from(request);
         let target = self.file(INBOX, &request.id);
         match self.write(INBOX, &raw, &target, false) {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 let live = read_request(&target, &request.id)
-                    .is_some_and(|r| !expired(SystemTime::now(), r.at, REQUEST_TTL));
-                if live {
-                    return Ok(());
+                    .filter(|r| !expired(SystemTime::now(), r.at, REQUEST_TTL));
+                if let Some(live) = live {
+                    return Ok(live.at);
                 }
                 self.write(INBOX, &raw, &target, true)
+                    .map(|()| request.at)
                     .map_err(|e| unavailable(&target, e))
             }
-            r => r.map_err(|e| unavailable(&target, e)),
+            r => r.map(|()| request.at).map_err(|e| unavailable(&target, e)),
         }
+    }
+
+    /// The filing time of the live request for `id`, else None. Read-only and never fails.
+    pub fn filed_at(&self, id: &str) -> Option<SystemTime> {
+        if !valid_id(id) {
+            return None;
+        }
+        read_request(&self.file(INBOX, id), id)
+            .filter(|r| !expired(SystemTime::now(), r.at, REQUEST_TTL))
+            .map(|r| r.at)
+    }
+
+    /// Whether a live grant or denial for `id` waits to be claimed. Only reads: nothing is
+    /// taken or pruned, so a later `claim` still finds it.
+    pub fn answered(&self, id: &str) -> Result<bool, ApprovalError> {
+        check_id(id)?;
+        let now = SystemTime::now();
+        for sub in [GRANTS, DENIED] {
+            let path = self.file(sub, id);
+            // A missing file is no answer; any other read failure means the store is unusable.
+            if let Err(e) = std::fs::metadata(&path) {
+                if e.kind() == ErrorKind::NotFound {
+                    continue;
+                }
+                return Err(unavailable(&path, e));
+            }
+            let live = read_raw_decision(&path, id)
+                .is_some_and(|raw| !expired(now, to_time(raw.at_ms), DECISION_TTL));
+            if live {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Closes the filing of `id` made at `filed_at` unanswered and records a Withdrawn
+    /// verdict. An answered or missing request gives Lost; a newer filing is left live and
+    /// gives Gone. Grants, denials and used markers are never touched.
+    pub fn withdraw(&self, id: &str, filed_at: SystemTime) -> Result<Withdraw, ApprovalError> {
+        self.withdraw_at(id, filed_at, SystemTime::now())
+    }
+
+    fn withdraw_at(
+        &self,
+        id: &str,
+        filed_at: SystemTime,
+        now: SystemTime,
+    ) -> Result<Withdraw, ApprovalError> {
+        check_id(id)?;
+        // Renaming the request away is the same race `decide` runs, so exactly one of a
+        // withdraw and a decide takes any one filing.
+        let request = self.file(INBOX, id);
+        let taken = self.unique(INBOX, id, "withdraw");
+        match std::fs::rename(&request, &taken) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Withdraw::Lost),
+            Err(e) => return Err(unavailable(&request, e)),
+        }
+        let Some(took) = read_request(&taken, id) else {
+            remove_quietly(&taken);
+            return Ok(Withdraw::Lost);
+        };
+        if millis(took.at) != millis(filed_at) {
+            self.put_back(&taken, &request)?;
+            return Ok(Withdraw::Gone);
+        }
+        let raw = RawVerdict {
+            v: VERSION,
+            id: id.to_owned(),
+            at_ms: millis(now),
+            verdict: RawVerdictKind::Withdrawn,
+        };
+        // Bookkeeping only: the request is closed whether or not the app can read why.
+        let _ = self.write(DECIDED, &raw, &self.file(DECIDED, id), true);
+        remove_quietly(&taken);
+        Ok(Withdraw::Withdrawn)
+    }
+
+    /// Returns a taken filing that was not the one asked for. A hard link never replaces a
+    /// filing made meanwhile, which is newer and wins.
+    fn put_back(&self, taken: &Path, request: &Path) -> Result<(), ApprovalError> {
+        match std::fs::hard_link(taken, request) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(unavailable(request, e)),
+        }
+        remove_quietly(taken);
+        Ok(())
     }
 
     /// Takes a denial, else a grant, by renaming it away; expired ones are deleted, not used.
@@ -413,6 +535,28 @@ impl ApprovalStore {
         decision: Decision,
         reason: Option<&str>,
     ) -> Result<(), ApprovalError> {
+        self.decide_filing(id, None, decision, reason)
+    }
+
+    /// As `decide_with_reason`, answering only the filing `shown` was read from: a newer
+    /// filing of the same call is left pending and the answer fails with `NotPending`.
+    pub fn decide_request(
+        &self,
+        shown: &ApprovalRequest,
+        decision: Decision,
+        reason: Option<&str>,
+    ) -> Result<(), ApprovalError> {
+        self.decide_filing(&shown.id, Some(millis(shown.at)), decision, reason)
+    }
+
+    /// The decide body; `shown_ms`, when given, is the filing time the answer is bound to.
+    fn decide_filing(
+        &self,
+        id: &str,
+        shown_ms: Option<u64>,
+        decision: Decision,
+        reason: Option<&str>,
+    ) -> Result<(), ApprovalError> {
         check_id(id)?;
         let (sub, opposite, kind) = match decision {
             Decision::Approve => (GRANTS, DENIED, RawVerdictKind::Approved),
@@ -458,8 +602,12 @@ impl ApprovalStore {
             Err(e) => return Err(unavailable(&request, e)),
         }
         // Only a file that reads as this id's request is one the user can have been shown.
-        if read_request(&taken, id).is_none() {
+        let Some(took) = read_request(&taken, id) else {
             remove_quietly(&taken);
+            return Err(ApprovalError::NotPending { id: id.to_owned() });
+        };
+        if shown_ms.is_some_and(|ms| ms != millis(took.at)) {
+            self.put_back(&taken, &request)?;
             return Err(ApprovalError::NotPending { id: id.to_owned() });
         }
         // Bookkeeping only: without it a losing window says "answered" without saying how.
@@ -616,6 +764,13 @@ struct RawRequest {
     unguarded: Vec<RawUnguarded>,
     target: String,
     target_display: String,
+    /// Set only when an AI call waits on the answer; absent otherwise.
+    #[serde(default, skip_serializing_if = "is_false")]
+    waits: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Serialize, Deserialize)]
@@ -656,6 +811,7 @@ struct RawVerdict {
 enum RawVerdictKind {
     Approved,
     Denied,
+    Withdrawn,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -692,6 +848,7 @@ impl From<&ApprovalRequest> for RawRequest {
             sql: r.sql.clone(),
             target: r.target.fingerprint.clone(),
             target_display: r.target.display.clone(),
+            waits: r.waits,
             writes: match r.writes {
                 Writes::Yes => RawWrites::Yes,
                 Writes::No => RawWrites::No,
@@ -756,6 +913,7 @@ fn read_request(path: &Path, id: &str) -> Option<ApprovalRequest> {
                 RawUnguarded::Unknown => None,
             })
             .collect(),
+        waits: raw.waits,
     })
 }
 
@@ -776,6 +934,7 @@ fn read_verdict(path: &Path, id: &str) -> Option<(SystemTime, Verdict)> {
     let verdict = match raw.verdict {
         RawVerdictKind::Approved => Verdict::Approved,
         RawVerdictKind::Denied => Verdict::Denied,
+        RawVerdictKind::Withdrawn => Verdict::Withdrawn,
     };
     (raw.v == VERSION && raw.id == id).then(|| (to_time(raw.at_ms), verdict))
 }

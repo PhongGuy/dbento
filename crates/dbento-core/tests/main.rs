@@ -23,6 +23,7 @@ mod ai_follow;
 mod ai_hide;
 mod ai_secrets;
 mod approval;
+mod approval_wait;
 mod beekeeper_read;
 mod browse_keyset;
 mod byte_limit;
