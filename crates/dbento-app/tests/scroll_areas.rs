@@ -22,13 +22,6 @@ const UNWRAPPED: &[(&str, &str, &str)] = &[
 
 /// Areas still waiting for the wrapper: file, element id. Each conversion removes its own.
 const NOT_YET: &[(&str, &str)] = &[
-    ("approvals_panel.rs", "approvals-body"),
-    ("inspector.rs", "inspector-references-list"),
-    ("record_form.rs", "document"),
-    ("record_form.rs", "fields"),
-    ("plan_view.rs", "plan-detail"),
-    ("query_tab.rs", "message-groups-panel"),
-    ("completion_popup.rs", "completion-popup"),
     ("sidebar.rs", "connection-list"),
     ("plan_view.rs", "plan-tree"),
     ("history_panel.rs", "history-list"),

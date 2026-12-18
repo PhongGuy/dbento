@@ -7,6 +7,7 @@ use std::ops::Range;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{EditorState, RopeExt as _};
+use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::{
     AnyElement, App, Context, Entity, Focusable as _, HighlightStyle, InteractiveElement as _,
     IntoElement, ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
@@ -16,6 +17,7 @@ use gpui_kit::{
 use lsp_types::{CompletionItem, CompletionTextEdit, TextEdit};
 
 use crate::completion::{Candidate, CandidateKind, Completion};
+use crate::scroll::ScrollArea as _;
 use crate::theme;
 use crate::ui::{self, Icons};
 
@@ -257,8 +259,6 @@ impl Render for CompletionPopup {
                         .min_w(MIN_WIDTH)
                         .max_w(MAX_WIDTH)
                         .max_h(MAX_HEIGHT)
-                        .overflow_y_scroll()
-                        .track_scroll(&self.scroll)
                         .p_1()
                         .bg(theme.popover)
                         .border_1()
@@ -269,7 +269,8 @@ impl Render for CompletionPopup {
                         .text_size(theme.mono_font_size)
                         .children(rows)
                         .on_mouse_down_out(cx.listener(|p, _, _, cx| p.close(cx)))
-                        .test_support(),
+                        .test_support()
+                        .scrolls_with(ScrollbarAxis::Vertical, &self.scroll),
                 ),
         )
         .with_priority(1)

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use dbento_core::{Engine, ExplainMode, ExplainOutput, Plan};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -20,6 +21,7 @@ use gpui_kit::{
 use crate::keymap::{
     TreeCollapse, TreeExpand, TreeSelectFirst, TreeSelectLast, TreeSelectNext, TreeSelectPrev,
 };
+use crate::scroll::ScrollArea as _;
 use crate::settings;
 use crate::sidebar::{LEAD, Sidebar};
 use crate::tab_model::PlanResult;
@@ -515,7 +517,6 @@ impl PlanView {
                     .test_support()
                     .flex_none()
                     .max_h(px(96.))
-                    .overflow_y_scroll()
                     .px_3()
                     .py_1()
                     .border_t_1()
@@ -526,7 +527,8 @@ impl PlanView {
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .child(title),
                     )
-                    .child(div().text_color(dim).child(line)),
+                    .child(div().text_color(dim).child(line))
+                    .scrolls(ScrollbarAxis::Vertical),
             )
             .into_any_element()
     }

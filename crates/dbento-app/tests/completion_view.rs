@@ -329,3 +329,35 @@ fn an_open_answer_fills_in_when_the_catalog_it_wanted_lands(cx: &mut TestAppCont
     cx.run_until_parked();
     assert_eq!(menu(cx, &o), ["Album", "Artist"]);
 }
+
+#[gpui_kit::test]
+fn the_keyboard_selection_scrolls_into_view_past_the_cap(cx: &mut TestAppContext) {
+    // Thirty relations overflow the popup's height cap, so the last one starts out of view.
+    let schema: String = (0..30)
+        .map(|i| format!("CREATE TABLE Tab{i:02}(Id INTEGER);"))
+        .collect();
+    let o = opened(cx, &schema, "", 0);
+    place(cx, &o, "SELECT * FROM ", 14);
+    typed(cx, &o, "T");
+    wait_real(cx, "main's relations", |cx| {
+        cached(cx, &o, |t| t.relations("lite", "main").is_some())
+    });
+    place(cx, &o, "SELECT * FROM ", 14);
+    typed(cx, &o, "T");
+    assert_eq!(menu(cx, &o).len(), 30, "every relation is offered");
+    // Up from the first row wraps to the last, which the popup must scroll to.
+    press(cx, &o, "up");
+    let (area, row) = cx
+        .update_window(o.win, |_, w, cx| {
+            w.render_frame(cx);
+            (
+                w.find("completion-popup").bounds(),
+                w.find(("completion-row", 29usize)).bounds(),
+            )
+        })
+        .unwrap();
+    assert!(
+        row.top() >= area.top() && row.bottom() <= area.bottom(),
+        "the selected last row {row:?} lies inside the popup {area:?}"
+    );
+}

@@ -21,6 +21,7 @@ use gpui_kit::component::input::{
     Editor, EditorState, Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp,
 };
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, ResizableState, Sizable as _, WindowExt as _, h_flex,
     resizable_panel, v_resizable,
@@ -57,6 +58,7 @@ use crate::results_pane::{
     EditConnection, OpenTable, ResultsPane, RetargetEnv, RetryConnect, skip_notice,
 };
 use crate::run_target::run_range;
+use crate::scroll::ScrollArea as _;
 use crate::sidebar::{Sidebar, color_name, tag_color};
 use crate::status_bar::run_elapsed;
 use crate::tab_model::{Discard, Fence, ParamAsk, ROW_LIMITS, TabModel, fence_text};
@@ -3169,13 +3171,13 @@ fn groups_panel(
         .id("message-groups-panel")
         .flex_none()
         .max_h(px(160.))
-        .overflow_y_scroll()
         .py_0p5()
         .border_b_1()
         .border_color(border)
         .font_family(mono)
         .text_size(mono_size)
         .children(rows)
+        .scrolls(ScrollbarAxis::Vertical)
 }
 
 // A group's pending entries, indented under its row; a failed read shows its error instead.
