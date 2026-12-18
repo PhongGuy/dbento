@@ -7,7 +7,7 @@ use dbento_app::tab_model::{
     COUNT_IN_TXN, COUNT_WRITES, CapView, CountState, Expiry, SaveState, TabModel,
 };
 use dbento_core::export::ExportFormat;
-use dbento_core::{Engine, TransactionMode};
+use dbento_core::{Engine, Outcome, TransactionMode};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
 const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, x); INSERT INTO t(x) VALUES (1),(2),(3);";
@@ -343,5 +343,40 @@ fn a_count_marks_the_park_it_closed_superseded(cx: &mut TestAppContext) {
                 expired: Some(Expiry::Superseded)
             })
         )
+    });
+}
+
+#[gpui_kit::test]
+fn a_count_sent_while_fetching_stays_superseded_when_the_fetch_parks_late(cx: &mut TestAppContext) {
+    let fx = fixture("", "read_only = true");
+    let m = model(cx, &fx);
+    parked(cx, &m, FIVE_K, 1_000);
+    m.update(cx, |m, cx| {
+        m.fetch_next();
+        assert_eq!(m.cap_view(0), Some(CapView::Fetching));
+        assert!(m.start_count(0, cx), "a fetching result counts");
+        // The Fetch reached the cap before the runner read the Count.
+        m.apply(Event::ParkedAtCap {
+            run_id: m.run_id(),
+            stmt: 0,
+            outcome: Outcome::complete(2_000),
+            elapsed: std::time::Duration::from_millis(1),
+        });
+    });
+    wait_state(cx, &m, "the total", |s| {
+        matches!(s, CountState::Done { .. })
+    });
+    wait_real(cx, "the run", |cx| m.read_with(cx, |m, _| !m.running()));
+    m.read_with(cx, |m, _| {
+        assert_eq!(
+            m.cap_view(0),
+            Some(CapView::Ended {
+                expired: Some(Expiry::Superseded)
+            })
+        );
+        assert!(
+            m.can_run_again(),
+            "the count closed the stream, not the user"
+        );
     });
 }

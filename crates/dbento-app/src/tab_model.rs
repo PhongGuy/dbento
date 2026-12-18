@@ -1516,13 +1516,20 @@ impl TabModel {
                     outcome.rows = self.results.first().map_or(0, |r| r.store.rows());
                     append.outcome = outcome.clone();
                 }
+                // A Fetch that parks after a Count, Export or Stop was sent keeps that close's
+                // reading: the held session cuts this park as it would have cut the last.
+                let stopped = self
+                    .cap
+                    .as_ref()
+                    .is_some_and(|c| c.stmt == stmt && !c.ended && c.stopped);
+                let expired = (self.session_held() && !stopped).then_some(Expiry::Superseded);
                 self.cap = Some(Cap {
                     stmt,
                     outcome,
                     fetching: false,
                     ended: false,
-                    expired: None,
-                    stopped: false,
+                    expired,
+                    stopped,
                 });
                 self.ticking = None;
                 let elapsed = self.browse_elapsed(elapsed);

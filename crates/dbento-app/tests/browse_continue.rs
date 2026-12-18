@@ -689,3 +689,36 @@ fn a_count_on_a_parked_browse_leaves_it_continuable(cx: &mut TestAppContext) {
         })
     });
 }
+
+#[gpui_kit::test]
+fn a_browse_closed_by_a_count_continues_with_load_on_scroll_off(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    let parked = RunnerTuning {
+        park_at_cap: Duration::from_secs(30),
+        ..tuning()
+    };
+    let m = browsing(cx, &fx, "t", parked, "");
+    wait_real(cx, "the park", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    m.update(cx, |m, _| m.set_load_on_scroll(false));
+    assert!(m.update(cx, |m, cx| m.start_count(0, cx)));
+    wait_real(cx, "the count", |cx| {
+        m.read_with(cx, |m, _| {
+            matches!(m.results()[0].count, CountState::Done { .. })
+        })
+    });
+    ended(cx, &m);
+    m.read_with(cx, |m, _| {
+        assert_eq!(
+            m.continuation(),
+            Some(Continuation::Keyset),
+            "the switch only stops loading by itself"
+        );
+        assert_eq!(m.scroll_load(0), None, "the switch is off");
+    });
+    assert!(
+        m.update(cx, |m, cx| m.continue_browse(cx)),
+        "the button continues"
+    );
+}
