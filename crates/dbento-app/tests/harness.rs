@@ -4,8 +4,8 @@ use std::fs;
 use std::path::Path;
 
 // A test that inits gpui-kit or opens a window by itself would run wall-clock animations,
-// so scan the test sources: `gpui_kit::init` lives only in support, and a file that opens a
-// window must call `support::init`.
+// so scan the test sources: the kit starts only through support's `theme::init_kit`, and a
+// file that opens a window must call `support::init`.
 #[test]
 fn every_test_window_goes_through_support_init() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");

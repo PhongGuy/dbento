@@ -152,6 +152,7 @@ mod keymap_rebuild;
 mod keymap_table;
 mod launch_args;
 mod layout;
+mod layout_direction;
 mod legacy_secrets;
 mod libsql_form;
 mod libsql_labels;
