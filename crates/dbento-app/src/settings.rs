@@ -37,6 +37,8 @@ pub struct Settings {
     pub density: Density,
     /// Whether the app checks for a newer release once a day.
     pub check_for_updates: bool,
+    /// Whether reaching the end of a result's loaded rows loads more by itself.
+    pub load_on_scroll: bool,
     #[serde(flatten)]
     extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -50,6 +52,7 @@ impl Default for Settings {
             grid_font: FontChoice::new(MONO_FAMILY, 12),
             density: Density::Default,
             check_for_updates: true,
+            load_on_scroll: true,
             extra: serde_json::Map::new(),
         }
     }
@@ -133,6 +136,7 @@ struct RawSettings {
     grid_font: Option<RawFont>,
     density: Option<Density>,
     check_for_updates: Option<bool>,
+    load_on_scroll: Option<bool>,
     #[serde(flatten)]
     extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -174,6 +178,7 @@ impl From<RawSettings> for Settings {
             grid_font: font(raw.grid_font, d.grid_font),
             density: raw.density.unwrap_or(d.density),
             check_for_updates: raw.check_for_updates.unwrap_or(d.check_for_updates),
+            load_on_scroll: raw.load_on_scroll.unwrap_or(d.load_on_scroll),
             extra: raw.extra,
         }
     }

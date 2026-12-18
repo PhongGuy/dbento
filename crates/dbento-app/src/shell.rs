@@ -807,6 +807,21 @@ impl Shell {
                     theme::apply(appearance, window.appearance(), window, cx);
                     cx.notify();
                 }
+                // Every open tab follows the switch; a notify makes its grid re-ask `has_more`.
+                let on = store.read(cx).get().load_on_scroll;
+                let models: Vec<_> = this
+                    .tabs
+                    .iter()
+                    .map(|t| t.read(cx).model().clone())
+                    .collect();
+                for model in models {
+                    model.update(cx, |m, cx| {
+                        if m.load_on_scroll_enabled() != on {
+                            m.set_load_on_scroll(on);
+                            cx.notify();
+                        }
+                    });
+                }
             }),
             cx.subscribe_in(&settings, window, |_, _, event, window, cx| match event {
                 SettingsEvent::SaveFailed(error) => ui::notice(
@@ -2027,9 +2042,12 @@ impl Shell {
             untrusted_file: self.file.is_some(),
         };
         let log = self.history_log.clone();
+        let load_on_scroll =
+            settings_store::store(cx).is_none_or(|s| s.read(cx).get().load_on_scroll);
         let model = cx.new(|_| {
             let mut model = TabModel::new(spec);
             model.set_history(log);
+            model.set_load_on_scroll(load_on_scroll);
             model
         });
         let sidebar = self.sidebar.as_ref().map(Entity::downgrade);

@@ -16,6 +16,8 @@ pub enum SettingsPage {
     Appearance,
     /// The interface, editor and grid fonts.
     Fonts,
+    /// How result grids load their rows.
+    Results,
     /// The keymap file and every command.
     Keyboard,
     /// The update checks.
@@ -24,9 +26,10 @@ pub enum SettingsPage {
 
 impl SettingsPage {
     /// Every page, in sidebar order.
-    pub const ALL: [SettingsPage; 4] = [
+    pub const ALL: [SettingsPage; 5] = [
         SettingsPage::Appearance,
         SettingsPage::Fonts,
+        SettingsPage::Results,
         SettingsPage::Keyboard,
         SettingsPage::Updates,
     ];
@@ -36,6 +39,7 @@ impl SettingsPage {
         match self {
             SettingsPage::Appearance => "appearance",
             SettingsPage::Fonts => "fonts",
+            SettingsPage::Results => "results",
             SettingsPage::Keyboard => "keyboard",
             SettingsPage::Updates => "updates",
         }
@@ -46,6 +50,7 @@ impl SettingsPage {
         match self {
             SettingsPage::Appearance => "Appearance",
             SettingsPage::Fonts => "Fonts",
+            SettingsPage::Results => "Results",
             SettingsPage::Keyboard => "Keyboard",
             SettingsPage::Updates => "Updates",
         }
@@ -56,6 +61,7 @@ impl SettingsPage {
         match self {
             SettingsPage::Appearance => "How Dbento looks: theme and density.",
             SettingsPage::Fonts => "Typefaces and sizes for the interface, editor and grids.",
+            SettingsPage::Results => "How result grids load their rows.",
             SettingsPage::Keyboard => "Every command and the keys bound to it.",
             SettingsPage::Updates => "How Dbento finds new versions.",
         }
@@ -66,6 +72,7 @@ impl SettingsPage {
         match self {
             SettingsPage::Appearance => Icons::SunMoon,
             SettingsPage::Fonts => Icons::FileText,
+            SettingsPage::Results => Icons::Rows3,
             SettingsPage::Keyboard => Icons::Key,
             SettingsPage::Updates => Icons::Download,
         }
@@ -124,6 +131,15 @@ pub const ENTRIES: &[SettingEntry] = &[
         label: "Grid font",
         description: "Used by result grids.",
         keywords: &["results", "table", "cells", "family", "size"],
+    },
+    SettingEntry {
+        key: "load-on-scroll",
+        page: SettingsPage::Results,
+        label: "Load rows on scroll",
+        description: "Scrolling to the end of a result loads more rows. Off: only the Fetch buttons load more, and the first rows no longer load on scroll either.",
+        keywords: &[
+            "infinite", "fetch", "more", "page", "grid", "results", "auto",
+        ],
     },
     SettingEntry {
         key: "keymap-file",
