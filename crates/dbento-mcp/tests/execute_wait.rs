@@ -284,3 +284,93 @@ async fn a_denial_on_a_changed_target_says_denied_and_files_nothing() {
     assert_eq!(server.count("SELECT count(*) FROM t"), 2);
     assert_eq!(markers(&server), 0);
 }
+
+#[tokio::test]
+async fn a_cancel_mid_wait_closes_the_request_and_runs_nothing() {
+    let server = waiting(Duration::from_secs(10)).await;
+    let handle = server.start_call("execute", call(DELETE)).await;
+    let request = filed(&server).await;
+    until("the marker", || markers(&server) == 1).await;
+    handle.cancel(None).await.expect("cancel sent");
+    until("the request to close", || {
+        server.approvals().verdict(&request) == Verdict::Withdrawn
+    })
+    .await;
+    assert_eq!(markers(&server), 0);
+    assert!(server.approvals().pending().is_empty());
+    assert_eq!(server.approvals().claim(request.id()).unwrap(), Claim::None);
+    assert_eq!(server.count("SELECT count(*) FROM t"), 2);
+}
+
+#[tokio::test]
+async fn one_of_two_waiters_cancelling_leaves_the_request_to_the_other() {
+    let server = waiting(Duration::from_millis(800)).await;
+    let first = server.start_call("execute", call(DELETE)).await;
+    let request = filed(&server).await;
+    let second = server.start_call("execute", call(DELETE)).await;
+    until("both markers", || markers(&server) == 2).await;
+    first.cancel(None).await.expect("cancel sent");
+    until("the first marker to go", || markers(&server) == 1).await;
+    assert_eq!(
+        server.approvals().pending().len(),
+        1,
+        "the other call still waits on it"
+    );
+    assert_eq!(error_of(&finish(second).await)["code"], "no_response");
+    assert!(server.approvals().pending().is_empty());
+    assert_eq!(server.approvals().verdict(&request), Verdict::Withdrawn);
+}
+
+#[tokio::test]
+async fn a_deadline_while_another_call_waits_says_so_and_leaves_it_open() {
+    let server = waiting(Duration::from_millis(600)).await;
+    let first = server.start_call("execute", call(DELETE)).await;
+    let request = filed(&server).await;
+    let second = server.start_call("execute", call(DELETE)).await;
+    until("both markers", || markers(&server) == 2).await;
+    let e = error_of(&finish(first).await);
+    assert_eq!(e["code"], "no_response", "{e}");
+    assert!(
+        e["message"]
+            .as_str()
+            .unwrap()
+            .contains("another call is still waiting on it"),
+        "{e}"
+    );
+    assert_eq!(error_of(&finish(second).await)["code"], "no_response");
+    assert!(server.approvals().pending().is_empty());
+    assert_eq!(server.approvals().verdict(&request), Verdict::Withdrawn);
+}
+
+#[tokio::test]
+async fn a_second_no_response_asks_the_ai_to_stop_and_an_answer_resets_the_count() {
+    let server = waiting(Duration::from_millis(200)).await;
+    let insert = "INSERT INTO t VALUES (9)";
+    let handle = server.start_call("execute", call(insert)).await;
+    let request = filed(&server).await;
+    let first = error_of(&finish(handle).await);
+    assert!(
+        first["message"].as_str().unwrap().contains("so it closed"),
+        "{first}"
+    );
+    let again = server.err("execute", call(insert)).await;
+    assert_eq!(again["code"], "no_response", "{again}");
+    assert!(
+        again["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("The user did not answer again. Do not retry on your own"),
+        "{again}"
+    );
+    let store = server.approvals();
+    store
+        .request(&request.clone().with_time(std::time::SystemTime::now()))
+        .unwrap();
+    store.decide(request.id(), Decision::Approve).unwrap();
+    assert_eq!(server.ok("execute", call(insert)).await["rows_affected"], 1);
+    let after = server.err("execute", call(insert)).await;
+    assert!(
+        after["message"].as_str().unwrap().contains("so it closed"),
+        "the answer reset the count: {after}"
+    );
+}

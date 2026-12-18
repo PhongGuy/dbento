@@ -102,6 +102,9 @@ pub(crate) async fn run(
     .map_err(|_| unavailable("reading the approvals folder failed"))?
     .map_err(|e| unavailable(&e.to_string()))?;
     let name = &args.connection;
+    if claim != Claim::None || changed.is_some() {
+        server.reset_no_response(&id);
+    }
     match (claim, changed) {
         // The grant is spent before connecting, so a connect or secret failure burns it.
         (Claim::Granted, _) => run_granted(server, &found, &args, context).await,

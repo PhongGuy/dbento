@@ -182,6 +182,7 @@ async fn settle(
         })
         .await
         .map_err(Exit::Failed)?;
+        server.reset_no_response(request.id());
         let answer = if refused {
             denied_then_changed(name, request.id(), &display)
         } else {
@@ -207,8 +208,14 @@ async fn settle(
     match taken {
         Taken::Late => Err(Exit::Deadline),
         Taken::Cancelled => Err(Exit::Cancelled),
-        Taken::Claimed(Claim::Granted, _) => Ok(Answer::Run(Box::new(found))),
-        Taken::Claimed(Claim::Denied, reason) => Ok(Answer::Denied(denied(request.id(), reason))),
+        Taken::Claimed(Claim::Granted, _) => {
+            server.reset_no_response(request.id());
+            Ok(Answer::Run(Box::new(found)))
+        }
+        Taken::Claimed(Claim::Denied, reason) => {
+            server.reset_no_response(request.id());
+            Ok(Answer::Denied(denied(request.id(), reason)))
+        }
         Taken::Claimed(Claim::None, _) => Err(Exit::Closed),
         // A claim this build does not know must not read as "nobody answered".
         Taken::Claimed(..) => Err(Exit::Failed(unavailable(
@@ -230,9 +237,9 @@ async fn respond(
     }
 }
 
-/// Closes the request on the way out, then answers for `exit`. Only a deadline or a closed
-/// filing may still claim an answer that landed as the wait ended, and only before
-/// `late_bound`; an error exit never claims what the loop refused.
+/// Closes the request on the way out unless another call still waits on it, then answers
+/// for `exit`. Only a deadline or a closed filing may still claim an answer that landed as
+/// the wait ended, and only before `late_bound`; an error or a cancel never claims.
 #[expect(
     clippy::too_many_arguments,
     reason = "one exit path shared by every wait"
@@ -250,13 +257,36 @@ async fn leave(
 ) -> Result<ExecuteResult, ToolError> {
     let id = request.id();
     release(guard).await;
-    let withdrawn = match exit {
-        Exit::Cancelled => return Err(cancelled_while_waiting(id)),
-        Exit::Failed(e) => {
+    // The request is left open while another call still waits on it; that call closes it.
+    let others = {
+        let id = id.to_owned();
+        blocking(dir, move |store| Ok(store.live_waiters(&id))).await
+    };
+    let others = match (others, exit) {
+        (Ok(n), exit) => (n, exit),
+        (Err(_), Exit::Failed(e)) | (Err(e), _) => return Err(e),
+    };
+    let withdrawn = match others {
+        (0, Exit::Cancelled) => {
+            let _ = withdraw(dir, id, filed_at).await;
+            return Err(cancelled_while_waiting(id));
+        }
+        (_, Exit::Cancelled) => return Err(cancelled_while_waiting(id)),
+        (0, Exit::Failed(e)) => {
             let _ = withdraw(dir, id, filed_at).await;
             return Err(e);
         }
-        Exit::Deadline | Exit::Closed => withdraw(dir, id, filed_at).await?,
+        (_, Exit::Failed(e)) => return Err(e),
+        (0, Exit::Deadline | Exit::Closed) => withdraw(dir, id, filed_at).await?,
+        (_, Exit::Deadline) => {
+            server.count_no_response(id);
+            return Err(no_response_while_another_waits(id, server.approval_wait()));
+        }
+        // The filing already closed, and the call still waiting will see that itself.
+        (_, Exit::Closed) => {
+            let nth = server.count_no_response(id);
+            return Err(no_response(id, server.approval_wait(), nth));
+        }
     };
     if withdrawn == Withdraw::Lost {
         match peek(dir, id, server.approval_poll()).await? {
@@ -273,7 +303,8 @@ async fn leave(
             Peeked::Nothing => {}
         }
     }
-    Err(no_response(id, server.approval_wait(), 1))
+    let nth = server.count_no_response(id);
+    Err(no_response(id, server.approval_wait(), nth))
 }
 
 /// Closes the filing of `id` made at `filed_at`, if it is still unanswered.
@@ -315,6 +346,19 @@ fn no_response(id: &str, wait: Duration, nth: u32) -> ToolError {
             .to_owned()
     };
     ToolError::new("no_response", message).with_request_id(id)
+}
+
+/// The answer when the wait ended unanswered while another call still waits on `id`.
+fn no_response_while_another_waits(id: &str, wait: Duration) -> ToolError {
+    ToolError::new(
+        "no_response",
+        format!(
+            "The user did not answer request {id} within {} s; another call is still waiting \
+             on it. This is not a denial.",
+            wait.as_secs()
+        ),
+    )
+    .with_request_id(id)
 }
 
 /// The answer when the user denied request `old` and its connection has since changed.
@@ -361,6 +405,30 @@ mod tests {
         assert_eq!(
             e.message(),
             "The user did not answer again. Do not retry on your own: tell the user, and retry the identical call only when they say they are ready to answer it in the app."
+        );
+    }
+
+    #[test]
+    fn a_no_response_beside_another_waiter_says_so() {
+        let e = no_response_while_another_waits(ID, Duration::from_secs(40));
+        assert_eq!(e.code(), "no_response");
+        assert_eq!(
+            e.message(),
+            format!(
+                "The user did not answer request {ID} within 40 s; another call is still waiting on it. This is not a denial."
+            )
+        );
+    }
+
+    #[test]
+    fn a_cancel_while_waiting_says_nothing_ran() {
+        let e = cancelled_while_waiting(ID);
+        assert_eq!(e.code(), "cancelled");
+        assert_eq!(
+            e.message(),
+            format!(
+                "cancelled while waiting for approval of request {ID}; nothing ran and the request closed"
+            )
         );
     }
 }

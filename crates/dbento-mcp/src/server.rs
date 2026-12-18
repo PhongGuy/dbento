@@ -1,6 +1,7 @@
 //! The MCP server: one `DbentoServer` per client, shared by every tool call.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -96,6 +97,8 @@ pub struct DbentoServer {
     store: Arc<dyn SecretStore>,
     /// What the AI tuned in this session; shared by every clone serving the same client.
     tuned: Arc<Mutex<Tuned>>,
+    /// Unanswered waits in a row per request id, shared like `tuned`.
+    no_response: Arc<Mutex<HashMap<String, u32>>>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -281,6 +284,7 @@ impl DbentoServer {
             options,
             store,
             tuned: Arc::default(),
+            no_response: Arc::default(),
             tool_router: Self::tool_router(),
         })
     }
@@ -416,6 +420,25 @@ impl DbentoServer {
     /// The session's tuned values. Never hold the guard across an await.
     pub(crate) fn tuned(&self) -> MutexGuard<'_, Tuned> {
         self.tuned.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Counts one more unanswered wait for request `id` and returns the count so far.
+    pub(crate) fn count_no_response(&self, id: &str) -> u32 {
+        let mut counts = self
+            .no_response
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let n = counts.entry(id.to_owned()).or_default();
+        *n = n.saturating_add(1);
+        *n
+    }
+
+    /// Forgets the unanswered waits of request `id`, once the user answered it.
+    pub(crate) fn reset_no_response(&self, id: &str) {
+        self.no_response
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
     }
 
     /// The statement timeout before tuning: the server's flag, or the connection's own
