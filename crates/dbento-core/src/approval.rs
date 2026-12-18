@@ -643,6 +643,8 @@ impl ApprovalStore {
     /// when the rewrite itself fails.
     pub fn record_run(&self, ticket: &RunTicket, outcome: RunOutcome) -> Result<(), ApprovalError> {
         let path = self.file(USED, &ticket.id);
+        // A decide or newer claim landing between this read and the rename can be overwritten;
+        // both writers only keep books, so the race is accepted rather than locked.
         let Some(mut marker) = read_raw_decision(&path, &ticket.id) else {
             return Ok(());
         };
