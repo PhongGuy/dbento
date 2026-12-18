@@ -2,10 +2,12 @@
 //!
 //! The caller's element stays the scrolling container, keeping its id, role, handle and
 //! children. A frame around it takes the element's outer layout and carries the kit's overlay
-//! bar, which takes no room, so nothing shifts when the bar shows.
+//! bar, which takes no room, so nothing shifts when the bar shows. As in the grid, a wheel goes
+//! to the innermost area that can still scroll its way and only then on to the areas around it.
 
 use std::mem;
 
+use gpui_kit::base::ScrollBounce;
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::component::scroll::{ScrollableElement as _, ScrollbarAxis};
 use gpui_kit::{
@@ -70,6 +72,7 @@ impl<E: ScrollArea> RenderOnce for Scrolled<E> {
             ScrollbarAxis::Horizontal => area.overflow_x_scroll(),
             ScrollbarAxis::Both => area.overflow_scroll(),
         };
+        let area = ScrollBounce::new((id.clone(), "scroll-bounce"), &handle, area);
         frame(id, &outer, axis).child(area).scrollbar(&handle, axis)
     }
 }
@@ -87,8 +90,9 @@ impl<E: ScrollArea> IntoElement for Scrolled<E> {
 pub fn scroll_list(mut list: UniformList, handle: &UniformListScrollHandle) -> Stateful<Div> {
     let id = area_id(&mut list);
     let outer = take_outer_layout(list.style(), ScrollbarAxis::Vertical);
-    frame(id, &outer, ScrollbarAxis::Vertical)
-        .child(list.size_full().track_scroll(handle).test_support())
+    let list = list.size_full().track_scroll(handle).test_support();
+    frame(id.clone(), &outer, ScrollbarAxis::Vertical)
+        .child(ScrollBounce::new((id, "scroll-bounce"), handle, list))
         .vertical_scrollbar(handle)
 }
 
@@ -101,9 +105,20 @@ fn area_id(area: &mut impl InteractiveElement) -> ElementId {
 }
 
 // The frame sits in the parent where the element did: it takes the element's size, limits,
-// margin and flex item settings, and the element fills the frame instead.
+// margin and flex item settings, and the element fills the frame instead. The wheel layer
+// clips to the element's bounds, so the frame also draws the element's outer shadow, with
+// the element's corners, beneath it.
 fn take_outer_layout(style: &mut StyleRefinement, axis: ScrollbarAxis) -> StyleRefinement {
+    let (inset, drop): (Vec<_>, Vec<_>) = style
+        .box_shadow
+        .take()
+        .unwrap_or_default()
+        .into_iter()
+        .partition(|shadow| shadow.inset);
+    style.box_shadow = (!inset.is_empty()).then_some(inset);
     let mut outer = StyleRefinement {
+        box_shadow: (!drop.is_empty()).then_some(drop),
+        corner_radii: style.corner_radii.clone(),
         size: mem::take(&mut style.size),
         min_size: mem::take(&mut style.min_size),
         max_size: mem::take(&mut style.max_size),
@@ -135,5 +150,19 @@ fn frame(id: ElementId, outer: &StyleRefinement, axis: ScrollbarAxis) -> Statefu
     match axis {
         ScrollbarAxis::Horizontal => frame.flex_row(),
         ScrollbarAxis::Vertical | ScrollbarAxis::Both => frame.flex_col(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_frame_draws_the_areas_outer_shadow() {
+        let mut area = div().rounded(px(6.)).shadow_md();
+        let outer = take_outer_layout(area.style(), ScrollbarAxis::Vertical);
+        assert!(area.style().box_shadow.is_none(), "the area's shadow moves");
+        assert!(outer.box_shadow.as_ref().is_some_and(|s| !s.is_empty()));
+        assert_eq!(outer.corner_radii, area.style().corner_radii);
     }
 }

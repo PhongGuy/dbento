@@ -8,8 +8,8 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Div, ElementId,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, ScrollDelta,
-    ScrollHandle, Styled as _, TestAppContext, TestSupportExt as _, UniformListScrollHandle,
-    Window, div, point, px, uniform_list,
+    ScrollHandle, StatefulInteractiveElement as _, Styled as _, TestAppContext,
+    TestSupportExt as _, UniformListScrollHandle, Window, div, point, px, uniform_list,
 };
 use std::ops::Range;
 
@@ -334,4 +334,74 @@ fn scroll_list_keeps_the_list_in_place_and_scrolling(cx: &mut TestAppContext) {
     assert_eq!(item - list.top(), px(40.));
     wheel(cx, win, "list", 0., -10.);
     assert_eq!(bounds(cx, win, ("item", 2usize)).top() - item, px(-10.));
+}
+
+/// An outer area of 100 px holding a 60 px inner area, each with 240 px more to scroll.
+/// `wrap` makes each an area that scrolls through its handle.
+fn nested(
+    outer: &ScrollHandle,
+    inner: &ScrollHandle,
+    wrap: fn(Div, &'static str, &ScrollHandle) -> AnyElement,
+) -> AnyElement {
+    let inner_area = v_flex()
+        .w_full()
+        .h(px(60.))
+        .flex_shrink_0()
+        .children((0..6).map(|_| plain(50.)));
+    let outer_area = v_flex()
+        .w(px(100.))
+        .h(px(100.))
+        .child(plain(30.))
+        .child(wrap(inner_area, "inner", inner))
+        .child(plain(250.));
+    wrap(outer_area, "outer", outer)
+}
+
+#[gpui_kit::test]
+fn a_wheel_over_an_inner_area_leaves_the_outer_one_still(cx: &mut TestAppContext) {
+    let (outer, inner) = (ScrollHandle::new(), ScrollHandle::new());
+    let (o, i) = (outer.clone(), inner.clone());
+    let win = open(cx, move || {
+        nested(&o, &i, |area, id, handle| {
+            area.id(id)
+                .test_support()
+                .scrolls_with(ScrollbarAxis::Vertical, handle)
+                .into_any_element()
+        })
+    });
+    wheel(cx, win, "inner", 0., -40.);
+    assert_eq!(inner.offset().y, px(-40.), "the inner area scrolls");
+    assert_eq!(outer.offset().y, px(0.), "the outer area stays");
+    wheel(cx, win, "inner", 0., -1000.);
+    assert_eq!(
+        inner.offset().y,
+        px(-240.),
+        "the inner area reaches its end"
+    );
+    wheel(cx, win, "inner", 0., -40.);
+    assert_eq!(
+        outer.offset().y,
+        px(-40.),
+        "at its end the wheel goes on to the outer area"
+    );
+}
+
+// Plain GPUI scroll containers hand every wheel event to each one under the pointer: this pins
+// the behaviour the wrapper improves on, so a GPUI that changes it shows up here.
+#[gpui_kit::test]
+fn plain_nested_scroll_containers_both_take_the_wheel(cx: &mut TestAppContext) {
+    let (outer, inner) = (ScrollHandle::new(), ScrollHandle::new());
+    let (o, i) = (outer.clone(), inner.clone());
+    let win = open(cx, move || {
+        nested(&o, &i, |area, id, handle| {
+            area.id(id)
+                .test_support()
+                .track_scroll(handle)
+                .overflow_y_scroll()
+                .into_any_element()
+        })
+    });
+    wheel(cx, win, "inner", 0., -40.);
+    assert_eq!(inner.offset().y, px(-40.));
+    assert_eq!(outer.offset().y, px(-40.));
 }
