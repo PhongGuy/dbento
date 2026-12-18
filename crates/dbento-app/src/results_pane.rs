@@ -86,49 +86,6 @@ pub fn format_rows(n: u64) -> String {
     )
 }
 
-/// "Counting: 1,204,332 rows · 4 s"; a browse's scalar count has no row figure: "Counting · 4 s".
-pub fn count_progress_label(rows: Option<u64>, elapsed: Duration) -> String {
-    let secs = elapsed.as_secs();
-    match rows {
-        Some(n) => format!("Counting: {} \u{b7} {secs} s", format_rows(n)),
-        None => format!("Counting \u{b7} {secs} s"),
-    }
-}
-
-/// The total line for a finished count; None while idle or counting. `staged` is a browse with
-/// unsaved edits.
-pub fn count_total_label(state: &CountState, staged: bool) -> Option<String> {
-    Some(match state {
-        CountState::Idle | CountState::Counting { .. } => return None,
-        CountState::Done { rows, .. } if staged => {
-            format!(
-                "{} in the table (unsaved changes not counted)",
-                format_rows(*rows)
-            )
-        }
-        CountState::Done {
-            rows,
-            extra_results: 0,
-            ..
-        } => format!("{} total", format_rows(*rows)),
-        CountState::Done {
-            rows,
-            extra_results,
-            ..
-        } => format!(
-            "{} total and {extra_results} more result {}",
-            format_rows(*rows),
-            if *extra_results == 1 { "set" } else { "sets" }
-        ),
-        // A browse's one count(*) has no partial figure to report.
-        CountState::Cancelled { at_least: 0 } => "cancelled".to_owned(),
-        CountState::Cancelled { at_least } => {
-            format!("at least {} (cancelled)", format_rows(*at_least))
-        }
-        CountState::Failed(why) => why.clone(),
-    })
-}
-
 /// What the footer knows about the shown result when it words its rows and count.
 pub struct CountFacts<'a> {
     /// Rows the result holds.
@@ -240,15 +197,6 @@ pub fn clock_hm_in(at: SystemTime, tz: &jiff::tz::TimeZone) -> String {
 /// `at` as hours and minutes on the local clock.
 pub fn clock_hm(at: SystemTime) -> String {
     clock_hm_in(at, &jiff::tz::TimeZone::system())
-}
-
-/// The Count button's tooltip; a parked result adds that it stops fetching.
-pub fn count_tooltip(parked: bool) -> &'static str {
-    if parked {
-        "Count every row, read-only; the loaded result stops fetching"
-    } else {
-        "Count every row, read-only"
-    }
 }
 
 /// A statement's tab and footer text before its first rows: "Running… 3.2 s".
@@ -3035,32 +2983,31 @@ impl ResultsPane {
         )
     }
 
-    /// The footer's Count for result `ix`: the button while a count can start, the running
-    /// count with Cancel, and the total once one ends.
-    fn count_strip(&self, ix: usize, cx: &Context<Self>) -> Option<AnyElement> {
+    /// The footer's row text and count piece for result `ix`: the running count with Cancel,
+    /// or the total once one ends. None when the result is gone.
+    fn count_strip(&self, ix: usize, cx: &Context<Self>) -> Option<(String, Option<AnyElement>)> {
         let m = self.model.read(cx);
         let r = m.results().get(ix)?;
-        let (dim, danger) = (theme::dim(cx), cx.theme().danger);
-        let total = count_total_label(&r.count, m.browses() && !m.edits().is_empty()).map(|t| {
-            let color = if matches!(r.count, CountState::Failed(_)) {
-                danger
-            } else {
-                dim
-            };
-            div()
-                .id("result-count-total")
-                .aria_label(t.clone())
-                .test_support()
-                .flex_none()
-                .text_color(color)
-                .child(t)
+        let (elapsed, clock) = match &r.count {
+            CountState::Counting { started, .. } => (started.elapsed(), String::new()),
+            CountState::Done { at, .. } => (Duration::ZERO, clock_hm(*at)),
+            CountState::Idle | CountState::Cancelled { .. } | CountState::Failed(_) => {
+                (Duration::ZERO, String::new())
+            }
+        };
+        let words = count_footer(&CountFacts {
+            loaded: r.store.rows(),
+            more: m.more_rows(r.stmt) || stopped(r),
+            count: &r.count,
+            elapsed,
+            clock: &clock,
+            scalar: m.browses(),
+            staged: m.browses() && !m.edits().is_empty(),
         });
-        let model = self.model.clone();
-        let body = match &r.count {
-            CountState::Counting { rows, started, .. } => {
-                // A browse's one count(*) moves no row figure until it ends.
-                let rows = (!m.browses()).then_some(*rows);
-                let text = count_progress_label(rows, started.elapsed());
+        let dim = theme::dim(cx);
+        let piece = if let Some(text) = words.progress {
+            let model = self.model.clone();
+            Some(
                 div()
                     .flex()
                     .flex_none()
@@ -3081,41 +3028,22 @@ impl ResultsPane {
                             .label("Cancel")
                             .on_click(move |_, _, cx| model.update(cx, |m, _| m.cancel_count())),
                     )
-            }
-            CountState::Done { .. } => div().flex().flex_none().children(total),
-            CountState::Idle | CountState::Failed(_) | CountState::Cancelled { .. } => {
-                let offer = m.count_offer_state(ix);
-                if offer.is_none() && total.is_none() {
-                    return None;
-                }
-                let parked = m.parked_result(r.stmt);
-                let button = offer.map(|offer| {
-                    let (tip, disabled) = match offer {
-                        Ok(_) => (count_tooltip(parked), false),
-                        Err(reason) => (reason, true),
-                    };
-                    Button::new("result-count")
-                        .ghost()
-                        .xsmall()
-                        .label("Count")
-                        .tooltip(tip)
-                        .disabled(disabled)
-                        .on_click(move |_, _, cx| {
-                            model.update(cx, |m, cx| {
-                                m.start_count(ix, cx);
-                            })
-                        })
-                });
+                    .into_any_element(),
+            )
+        } else {
+            words.total.map(|t| {
+                let color = if words.failed { cx.theme().danger } else { dim };
                 div()
-                    .flex()
+                    .id("result-count-total")
+                    .aria_label(t.clone())
+                    .test_support()
                     .flex_none()
-                    .items_center()
-                    .gap_1()
-                    .children(total)
-                    .children(button)
-            }
+                    .text_color(color)
+                    .child(t)
+                    .into_any_element()
+            })
         };
-        Some(body.into_any_element())
+        Some((words.rows, piece))
     }
 
     /// The strip's Export button over the displayed result; disabled, like the menu's Export,
@@ -3579,9 +3507,14 @@ impl Render for ResultsPane {
                 .and(m.run_limits().max_rows);
             let note = match r.store.end() {
                 _ if continuing.is_some() => Some((MORE_ROWS_RELEASED.to_owned(), dim)),
-                Some(StatementEnd::Truncated(_)) if expired.is_some() => {
-                    expired.map(|by| (expiry_note(by), warning))
-                }
+                // A stream the user closed for their own count or export is no warning.
+                Some(StatementEnd::Truncated(_)) if expired.is_some() => expired.map(|by| {
+                    let color = match by {
+                        Expiry::Counted | Expiry::Superseded => dim,
+                        Expiry::Idle | Expiry::StatementTimeout | Expiry::Released => warning,
+                    };
+                    (expiry_note(by), color)
+                }),
                 Some(StatementEnd::Truncated(o)) => {
                     Some((format!("truncated at {}", format_rows(o.rows)), warning))
                 }
@@ -3618,10 +3551,8 @@ impl Render for ResultsPane {
                 _ => None,
             };
             let running = m.awaiting_rows(r.stmt).map(running_label);
-            let rows = match &running {
-                Some(text) => text.clone(),
-                None => row_count(r.store.rows(), m.more_rows(r.stmt) || stopped(r)),
-            };
+            let (counted_rows, count) = self.count_strip(ix, cx).unwrap_or_default();
+            let rows = running.clone().unwrap_or(counted_rows);
             let model = self.model.clone();
             // A first-rows pause fills on to the cap, so Fetch next names the rows left to it.
             let fill = (m.paused() == Some(r.stmt)).then(|| {
@@ -3713,7 +3644,6 @@ impl Render for ResultsPane {
                             })
                         })
                 });
-            let count = self.count_strip(ix, cx);
             let record_nav = (self.view() == ResultView::Record)
                 .then(|| self.record_nav(cx))
                 .flatten();
@@ -3802,6 +3732,7 @@ impl Render for ResultsPane {
                                     ),
                             )
                         })
+                        .children(count)
                         .children(local_sort)
                         .children(pending.map(|text| {
                             div()
@@ -3827,7 +3758,6 @@ impl Render for ResultsPane {
                         .children(fetch)
                         .children(resume)
                         .children(raise)
-                        .children(count)
                         .children(read_only),
                 )
                 .children(record_nav)

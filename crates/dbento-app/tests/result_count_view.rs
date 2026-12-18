@@ -1,194 +1,110 @@
-//! The results footer's Count: its button, the running count with Cancel, and the total.
+//! The results footer's count: the running count with Cancel, the total beside the loaded
+//! rows, and the note when a count closed the open stream. Count itself is in the toolbar.
 use crate::support::{click_id, label_of, opened, present, wait_real};
-use dbento_app::results_pane::{count_progress_label, count_tooltip, count_total_label};
-use dbento_app::tab_model::CountState;
-use gpui_kit::TestAppContext;
-use std::time::Duration;
+use dbento_app::results_pane::clock_hm;
+use dbento_app::tab_model::{CountState, CountTool, TabModel};
+use gpui_kit::{Entity, TestAppContext};
 
 const FIVE_K: &str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 5000) SELECT x FROM r";
 const HUGE: &str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 20000000) SELECT x FROM r";
 
-#[test]
-fn the_count_labels_read_as_the_footer_shows_them() {
-    assert_eq!(
-        count_progress_label(Some(1_204_332), Duration::from_millis(4_300)),
-        "Counting: 1,204,332 rows \u{b7} 4 s"
-    );
-    assert_eq!(
-        count_progress_label(None, Duration::from_secs(12)),
-        "Counting \u{b7} 12 s"
-    );
-    let total = |s: CountState, staged| count_total_label(&s, staged);
-    assert_eq!(
-        total(
-            CountState::Done {
-                rows: 1_204_332,
-                extra_results: 0,
-                at: std::time::SystemTime::UNIX_EPOCH,
-                stale: false
-            },
-            false
-        )
-        .as_deref(),
-        Some("1,204,332 rows total")
-    );
-    assert_eq!(
-        total(
-            CountState::Done {
-                rows: 1,
-                extra_results: 0,
-                at: std::time::SystemTime::UNIX_EPOCH,
-                stale: false
-            },
-            false
-        )
-        .as_deref(),
-        Some("1 row total")
-    );
-    assert_eq!(
-        total(
-            CountState::Done {
-                rows: 10,
-                extra_results: 1,
-                at: std::time::SystemTime::UNIX_EPOCH,
-                stale: false
-            },
-            false
-        )
-        .as_deref(),
-        Some("10 rows total and 1 more result set")
-    );
-    assert_eq!(
-        total(
-            CountState::Done {
-                rows: 10,
-                extra_results: 2,
-                at: std::time::SystemTime::UNIX_EPOCH,
-                stale: false
-            },
-            false
-        )
-        .as_deref(),
-        Some("10 rows total and 2 more result sets")
-    );
-    assert_eq!(
-        total(
-            CountState::Done {
-                rows: 2_500,
-                extra_results: 0,
-                at: std::time::SystemTime::UNIX_EPOCH,
-                stale: false
-            },
-            true
-        )
-        .as_deref(),
-        Some("2,500 rows in the table (unsaved changes not counted)")
-    );
-    assert_eq!(
-        total(
-            CountState::Cancelled {
-                at_least: 1_204_332
-            },
-            false
-        )
-        .as_deref(),
-        Some("at least 1,204,332 rows (cancelled)")
-    );
-    assert_eq!(
-        total(CountState::Failed("timed out after 3 rows".into()), false).as_deref(),
-        Some("timed out after 3 rows")
-    );
-    assert_eq!(total(CountState::Idle, false), None);
-    assert_eq!(count_tooltip(false), "Count every row, read-only");
-    assert_eq!(
-        count_tooltip(true),
-        "Count every row, read-only; the loaded result stops fetching"
-    );
-}
-
-#[test]
-fn a_cancelled_browse_count_has_no_figure() {
-    // A browse's one count(*) has no partial figure, so its cancel carries 0.
-    assert_eq!(
-        count_total_label(&CountState::Cancelled { at_least: 0 }, true).as_deref(),
-        Some("cancelled")
-    );
-}
-
-#[gpui_kit::test]
-fn the_footer_counts_a_parked_result_to_its_exact_total(cx: &mut TestAppContext) {
-    // Read-only, so the count's cut of the parked result settles instead of draining.
-    let o = opened(cx, "", "read_only = true", 0);
+fn parked(cx: &mut TestAppContext, extra: &str, sql: &str) -> crate::support::Opened {
+    let o = opened(cx, "", extra, 0);
     let m = o.model(cx);
     m.update(cx, |m, _| m.set_max_rows(Some(1_000)));
-    o.run(cx, FIVE_K);
+    o.run(cx, sql);
     wait_real(cx, "the park", |cx| {
         m.read_with(cx, |m, _| m.parked_at_cap().is_some())
     });
-    assert_eq!(
-        label_of(cx, o.win, "result-count").as_deref(),
-        Some("Count")
-    );
-    click_id(cx, o.win, "result-count");
+    o
+}
+// The footer's "counted HH:MM", from the model's own time so a minute boundary cannot split them.
+fn counted_text(cx: &mut TestAppContext, m: &Entity<TabModel>) -> String {
+    m.read_with(cx, |m, _| {
+        let count = &m.results()[0].count;
+        let CountState::Done { at, .. } = count else {
+            panic!("not counted: {count:?}")
+        };
+        format!("counted {}", clock_hm(*at))
+    })
+}
+
+#[gpui_kit::test]
+fn a_count_reads_loaded_of_total_beside_the_rows(cx: &mut TestAppContext) {
+    let o = parked(cx, "read_only = true", FIVE_K);
+    let m = o.model(cx);
+    assert!(!present(cx, o.win, "result-count"), "Count left the footer");
+    click_id(cx, o.win, "count");
     wait_real(cx, "the total", |cx| {
-        label_of(cx, o.win, "result-count-total").as_deref() == Some("5,000 rows total")
+        label_of(cx, o.win, "footer-rows").as_deref() == Some("1,000 of 5,000 rows")
     });
-    assert!(
-        !present(cx, o.win, "result-count"),
-        "a finished count offers no second one"
-    );
+    let want = counted_text(cx, &m);
+    assert_eq!(label_of(cx, o.win, "result-count-total"), Some(want));
     m.read_with(cx, |m, _| {
         assert_eq!(m.results()[0].store.rows(), 1_000, "the loaded rows stay")
     });
 }
 
 #[gpui_kit::test]
-fn a_running_count_shows_its_rows_and_cancel_leaves_at_least(cx: &mut TestAppContext) {
-    let o = opened(cx, "", "read_only = true", 0);
+fn a_running_count_shows_its_rows_and_cancel_says_how_far_it_got(cx: &mut TestAppContext) {
+    let o = parked(cx, "read_only = true", HUGE);
     let m = o.model(cx);
-    m.update(cx, |m, _| m.set_max_rows(Some(1_000)));
-    o.run(cx, HUGE);
-    wait_real(cx, "the park", |cx| {
-        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
-    });
-    click_id(cx, o.win, "result-count");
+    click_id(cx, o.win, "count");
     wait_real(cx, "progress", |cx| {
         label_of(cx, o.win, "result-count-progress")
-            .is_some_and(|l| l.starts_with("Counting: ") && !l.starts_with("Counting: 0 rows"))
+            .is_some_and(|l| l.starts_with("counting ") && !l.starts_with("counting 0 rows"))
     });
+    assert_eq!(
+        label_of(cx, o.win, "footer-rows").as_deref(),
+        Some("1,000+ rows")
+    );
     click_id(cx, o.win, "result-count-cancel");
     wait_real(cx, "the cancel", |cx| {
         label_of(cx, o.win, "result-count-total")
-            .is_some_and(|l| l.starts_with("at least ") && l.ends_with(" rows (cancelled)"))
+            .is_some_and(|l| l.starts_with("count cancelled at ") && l.ends_with("+ rows"))
     });
+    assert!(!present(cx, o.win, "result-count-progress"));
+    let t = m.read_with(cx, |m, _| m.count_tool(Some(0)));
     assert!(
-        present(cx, o.win, "result-count"),
-        "a cancelled count can run again"
+        matches!(t, CountTool::Ready { ix: 0, .. }),
+        "a cancelled count can run again: {t:?}"
     );
 }
 
 #[gpui_kit::test]
-fn a_complete_result_has_no_count(cx: &mut TestAppContext) {
+fn a_complete_result_shows_no_count_text(cx: &mut TestAppContext) {
     let o = opened(cx, "", "", 0);
     o.run(cx, "SELECT 1");
     o.idle(cx);
-    assert!(!present(cx, o.win, "result-count"));
+    assert_eq!(label_of(cx, o.win, "footer-rows").as_deref(), Some("1 row"));
+    assert!(!present(cx, o.win, "result-count-total"));
+    assert!(!present(cx, o.win, "result-count-progress"));
+}
+
+/// Parks `FIVE_K` at 1,000 (sorted locally when `sorted`), counts it from the toolbar and
+/// waits for the closed stream.
+fn counted_park(cx: &mut TestAppContext, extra: &str, sorted: bool) -> crate::support::Opened {
+    let o = parked(cx, extra, FIVE_K);
+    let m = o.model(cx);
+    if sorted {
+        m.update(cx, |m, cx| {
+            assert!(m.sort_loaded(0, 0, Some(true), cx), "the loaded rows sort")
+        });
+    }
+    assert!(present(cx, o.win, "fetch-next"), "a parked stream fetches");
+    click_id(cx, o.win, "count");
+    wait_real(cx, "the total", |cx| {
+        label_of(cx, o.win, "footer-rows").as_deref() == Some("1,000 of 5,000 rows")
+    });
+    wait_real(cx, "the closed stream", |cx| {
+        m.read_with(cx, |m, _| !m.running() && m.parked_at_cap().is_none())
+    });
+    o
 }
 
 #[gpui_kit::test]
 fn a_count_closes_the_parked_stream_and_says_so(cx: &mut TestAppContext) {
-    let o = opened(cx, "", "read_only = true", 0);
-    let m = o.model(cx);
-    m.update(cx, |m, _| m.set_max_rows(Some(1_000)));
-    o.run(cx, FIVE_K);
-    wait_real(cx, "the park", |cx| {
-        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
-    });
-    assert!(present(cx, o.win, "fetch-next"), "a parked stream fetches");
-    click_id(cx, o.win, "result-count");
-    wait_real(cx, "the total", |cx| {
-        label_of(cx, o.win, "result-count-total").as_deref() == Some("5,000 rows total")
-    });
+    let o = counted_park(cx, "read_only = true", false);
     assert_eq!(
         label_of(cx, o.win, "footer-note").as_deref(),
         Some("Stream closed for the count")
@@ -201,31 +117,6 @@ fn a_count_closes_the_parked_stream_and_says_so(cx: &mut TestAppContext) {
         label_of(cx, o.win, "run-again").as_deref(),
         Some("Run again with 10,000")
     );
-}
-
-/// Opens `lite` (writable unless `extra` says otherwise), parks `FIVE_K` at 1,000, sorts the
-/// loaded rows locally when `sorted`, counts to the total, and returns the window.
-fn counted_park(cx: &mut TestAppContext, extra: &str, sorted: bool) -> crate::support::Opened {
-    let o = opened(cx, "", extra, 0);
-    let m = o.model(cx);
-    m.update(cx, |m, _| m.set_max_rows(Some(1_000)));
-    o.run(cx, FIVE_K);
-    wait_real(cx, "the park", |cx| {
-        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
-    });
-    if sorted {
-        m.update(cx, |m, cx| {
-            assert!(m.sort_loaded(0, 0, Some(true), cx), "the loaded rows sort")
-        });
-    }
-    click_id(cx, o.win, "result-count");
-    wait_real(cx, "the total", |cx| {
-        label_of(cx, o.win, "result-count-total").as_deref() == Some("5,000 rows total")
-    });
-    wait_real(cx, "the closed stream", |cx| {
-        m.read_with(cx, |m, _| !m.running() && m.parked_at_cap().is_none())
-    });
-    o
 }
 
 #[gpui_kit::test]
