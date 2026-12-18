@@ -704,6 +704,8 @@ impl DbentoServer {
         description = "Export one statement's whole result to a new file and answer with its \
                        `path` and a summary (columns, `row_count`, `bytes`, `truncated_by`), \
                        never the rows. It runs in the same read-only session as `query`. \
+                       Files go to a private per-workspace folder in the user's cache folder \
+                       and are deleted after `keep_hours` (default 24). \
                        `format` is `jsonl` (the default; one object per row, hidden characters \
                        as `\\u` escapes) or `csv` (a header line, a field a spreadsheet would \
                        run as a formula starts with `'`, and `hidden_char_cells` counts cells \

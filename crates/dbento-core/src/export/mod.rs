@@ -273,7 +273,8 @@ pub struct ExportSummary {
     /// XLSX sheets the rows went across, the first sheet counted even when empty; 0 for a
     /// text format.
     pub sheets: u32,
-    /// CSV only: written cells holding a hidden character other than tab, CR and LF.
+    /// CSV only: written data cells holding a hidden character other than tab, CR and LF;
+    /// column names in the header are written as they are and not counted.
     pub hidden_char_cells: u64,
     /// The result's columns.
     pub columns: Vec<ColumnInfo>,

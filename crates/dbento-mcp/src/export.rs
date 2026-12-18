@@ -100,7 +100,8 @@ pub(crate) struct ExportAnswer {
     truncated_by: Option<&'static str>,
     extra_results: u32,
     read_only_enforcement: &'static str,
-    /// CSV only: cells holding a hidden character other than tab, CR and LF.
+    /// CSV only: data cells holding a hidden character other than tab, CR and LF; column
+    /// names are written as they are and not counted.
     #[serde(skip_serializing_if = "Option::is_none")]
     hidden_char_cells: Option<u64>,
     /// CSV only: a field a spreadsheet would run as a formula starts with `'`.
@@ -255,12 +256,17 @@ pub(crate) async fn run(
     // Core runs only on a database-enforced or gated session and settles it before the file
     // commits, so nothing the close reports can change what was exported.
     let _ = opened.session.close().await;
-    let exported =
-        exported.map_err(|e| export_failure(e, stop, found.conn.engine(), &sql, timeout));
+    let exported = exported
+        .map(|s| {
+            let written = if s.truncated.is_some() { cut } else { path };
+            (s, written)
+        })
+        .map_err(|e| export_failure(e, stop, found.conn.engine(), &sql, timeout));
+    let exported = discard_if_cancelled(exported, stop, found.conn.engine());
     // Once a session opened, the statement is recorded however it ended.
     if let Some(file) = server.history_file() {
         let outcome = match &exported {
-            Ok(s) => HistoryOutcome::Ok {
+            Ok((s, _)) => HistoryOutcome::Ok {
                 rows: s.rows,
                 truncated: s.truncated.is_some(),
                 rows_affected: None,
@@ -281,12 +287,7 @@ pub(crate) async fn run(
         .with_source(HistorySource::Mcp);
         record(file, entry).await;
     }
-    let summary = exported?;
-    let written = if summary.truncated.is_some() {
-        cut
-    } else {
-        path
-    };
+    let (summary, written) = exported?;
     answer(
         summary,
         written,
@@ -402,6 +403,24 @@ where
             }
             r = &mut work => return (r, stop),
         }
+    }
+}
+
+/// Settles an export a client cancel raced: rmcp drops the answer to a cancelled request, so a
+/// file committed anyway is removed and the call answers `cancelled`. A deadline's late commit
+/// stands, since that answer still reaches the AI.
+fn discard_if_cancelled<T>(
+    exported: Result<(T, PathBuf), ToolError>,
+    stop: Option<Stop>,
+    engine: Engine,
+) -> Result<(T, PathBuf), ToolError> {
+    match exported {
+        Ok((_, written)) if stop == Some(Stop::Client) => {
+            // A removal that fails leaves the file to the sweep; the answer is lost either way.
+            let _ = std::fs::remove_file(&written);
+            Err(ToolError::from_execute_on(&ExecuteError::Cancelled, engine))
+        }
+        other => other,
     }
 }
 
@@ -547,6 +566,37 @@ mod tests {
         assert_eq!(
             export_failure(full, None, Engine::Sqlite, "SELECT 1", t).code(),
             "export_unavailable"
+        );
+    }
+
+    #[test]
+    fn a_client_cancel_that_lost_the_race_to_a_commit_removes_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("late.jsonl");
+        std::fs::write(&file, "{}\n").unwrap();
+        let kept =
+            discard_if_cancelled(Ok(((), file.clone())), Some(Stop::Deadline), Engine::Sqlite);
+        assert!(kept.is_ok(), "a deadline's late commit is answered");
+        assert!(file.exists(), "a deadline's late commit stands");
+        let kept = discard_if_cancelled(Ok(((), file.clone())), None, Engine::Sqlite);
+        assert!(
+            kept.is_ok() && file.exists(),
+            "an export nobody stopped stands"
+        );
+        let gone = discard_if_cancelled(Ok(((), file.clone())), Some(Stop::Client), Engine::Sqlite);
+        assert_eq!(
+            gone.err().map(|e| e.code().to_owned()).as_deref(),
+            Some("cancelled")
+        );
+        assert!(!file.exists(), "the file the AI never hears of is removed");
+        let failed = discard_if_cancelled::<()>(
+            Err(ToolError::new("timeout", "late".to_owned())),
+            Some(Stop::Client),
+            Engine::Sqlite,
+        );
+        assert_eq!(
+            failed.err().map(|e| e.code().to_owned()).as_deref(),
+            Some("timeout")
         );
     }
 
