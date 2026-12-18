@@ -273,3 +273,211 @@ fn decide_request_refuses_a_filing_newer_than_the_one_shown() {
         (Claim::Denied, Some("not now".to_owned()))
     );
 }
+
+use dbento_core::{APPROVAL_WAIT_GRACE, WaitGuard};
+
+fn markers(store: &ApprovalStore) -> Vec<PathBuf> {
+    std::fs::read_dir(store.dir().join("waiting"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect()
+}
+
+fn hold(store: &ApprovalStore, id: &str, until: SystemTime) -> WaitGuard {
+    store.wait_start(id, until).unwrap()
+}
+
+#[cfg(unix)]
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[cfg(unix)]
+#[test]
+fn open_creates_a_private_waiting_folder() {
+    let (_d, store) = store();
+    assert_eq!(mode(&store.dir().join("waiting")), 0o700);
+}
+
+#[test]
+fn a_marker_is_a_private_file_removed_when_its_guard_drops() {
+    let (_d, store) = store();
+    let r = call(1).waiting();
+    store.file_request(&r).unwrap();
+    let until = SystemTime::now() + Duration::from_secs(30);
+    let guard = hold(&store, r.id(), until);
+    let files = markers(&store);
+    assert_eq!(files.len(), 1, "{files:?}");
+    let name = files[0].file_name().unwrap().to_str().unwrap().to_owned();
+    let nonce = name
+        .strip_prefix(&format!("{}.", r.id()))
+        .and_then(|n| n.strip_suffix(".json"))
+        .unwrap_or_else(|| panic!("{name}"));
+    assert!(
+        nonce.len() == 16
+            && nonce
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "{name}"
+    );
+    assert_eq!(
+        read_json(&files[0]),
+        json!({"v": 2, "id": r.id(), "until_ms": ms(until)})
+    );
+    #[cfg(unix)]
+    assert_eq!(mode(&files[0]), 0o600);
+    assert_eq!(store.live_waiters(r.id()), 1);
+    drop(guard);
+    assert!(markers(&store).is_empty());
+    assert_eq!(store.live_waiters(r.id()), 0);
+}
+
+#[test]
+fn two_guards_write_two_files_and_release_removes_only_its_own() {
+    let (_d, store) = store();
+    let r = call(1).waiting();
+    store.file_request(&r).unwrap();
+    let now = SystemTime::now();
+    let a = hold(&store, r.id(), now + Duration::from_secs(10));
+    let b = hold(&store, r.id(), now + Duration::from_secs(20));
+    assert_eq!(markers(&store).len(), 2);
+    assert_eq!(store.live_waiters(r.id()), 2);
+    a.release();
+    assert_eq!(markers(&store).len(), 1);
+    assert_eq!(
+        store.waiting_until(r.id()).map(ms),
+        Some(ms(now + Duration::from_secs(20)))
+    );
+    drop(b);
+    assert!(markers(&store).is_empty());
+}
+
+#[test]
+fn waiting_until_is_the_latest_live_marker_of_a_pending_request() {
+    let (_d, store) = store();
+    let now = SystemTime::now();
+    let r = call(1).waiting();
+    let _early = hold(&store, r.id(), now + Duration::from_secs(10));
+    let _late = hold(&store, r.id(), now + Duration::from_secs(40));
+    assert_eq!(store.waiting_until(r.id()), None, "no request filed yet");
+    store.file_request(&r).unwrap();
+    let late = Some(ms(now + Duration::from_secs(40)));
+    assert_eq!(store.waiting_until_at(r.id(), now).map(ms), late);
+    assert_eq!(
+        store
+            .waiting_until_at(r.id(), now + Duration::from_secs(20))
+            .map(ms),
+        late
+    );
+    assert_eq!(
+        store.live_waiters_at(r.id(), now + Duration::from_secs(20)),
+        1
+    );
+    assert_eq!(
+        store.waiting_until_at(r.id(), now + Duration::from_secs(41)),
+        None,
+        "all passed"
+    );
+}
+
+#[test]
+fn a_far_marker_is_clamped_to_the_longest_wait_plus_skew() {
+    let (_d, store) = store();
+    let now = SystemTime::now();
+    let r = call(1).waiting();
+    store.file_request(&r).unwrap();
+    let _far = hold(&store, r.id(), now + Duration::from_secs(86_400));
+    let shown = store.waiting_until_at(r.id(), now).unwrap();
+    assert_eq!(ms(shown), ms(now + Duration::from_secs(605)));
+}
+
+#[test]
+fn a_marker_naming_another_id_or_malformed_is_ignored_and_pruned() {
+    let (_d, store) = store();
+    let now = SystemTime::now();
+    let r = call(1).waiting();
+    store.file_request(&r).unwrap();
+    let waiting = store.dir().join("waiting");
+    let other = call(2);
+    let until = ms(now + Duration::from_secs(30));
+    std::fs::write(
+        waiting.join(format!("{}.0123456789abcdef.json", r.id())),
+        json!({"v": 2, "id": other.id(), "until_ms": until}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        waiting.join(format!("{}.fedcba9876543210.json", r.id())),
+        "not json",
+    )
+    .unwrap();
+    assert_eq!(store.waiting_until_at(r.id(), now), None);
+    assert_eq!(store.live_waiters_at(r.id(), now), 0);
+    store.pending_at(now);
+    assert!(markers(&store).is_empty(), "{:?}", markers(&store));
+}
+
+#[test]
+fn pending_prunes_passed_and_stale_markers_and_keeps_live_ones() {
+    let (_d, store) = store();
+    let now = SystemTime::now();
+    let r = call(1).waiting();
+    store.file_request(&r).unwrap();
+    let passed = hold(&store, r.id(), now + Duration::from_secs(1));
+    let live = hold(&store, r.id(), now + Duration::from_secs(60));
+    let stale = hold(&store, r.id(), now + Duration::from_secs(36_000));
+    let stale_path = markers(&store)
+        .into_iter()
+        .find(|p| read_json(p)["until_ms"] == ms(now + Duration::from_secs(36_000)))
+        .unwrap();
+    let file = std::fs::File::options()
+        .write(true)
+        .open(&stale_path)
+        .unwrap();
+    file.set_modified(now - Duration::from_secs(2 * 3600))
+        .unwrap();
+    store.pending_at(now + Duration::from_secs(2));
+    assert_eq!(markers(&store).len(), 1, "{:?}", markers(&store));
+    assert_eq!(
+        store.live_waiters_at(r.id(), now + Duration::from_secs(2)),
+        1
+    );
+    drop((passed, stale));
+    assert_eq!(markers(&store).len(), 1, "dropping a pruned guard is quiet");
+    drop(live);
+    assert!(markers(&store).is_empty());
+}
+
+#[test]
+fn a_waiting_request_with_no_live_marker_expires_after_the_grace() {
+    let (_d, store) = store();
+    let now = SystemTime::now();
+    let waiting = call(1).waiting().with_time(now);
+    let plain = call(2).with_time(now);
+    store.file_request(&waiting).unwrap();
+    store.file_request(&plain).unwrap();
+    assert_eq!(
+        store.pending_at(now + Duration::from_secs(4)).len(),
+        2,
+        "within the grace"
+    );
+    let guard = hold(&store, waiting.id(), now + Duration::from_secs(10));
+    assert_eq!(
+        store.pending_at(now + Duration::from_secs(9)).len(),
+        2,
+        "a live marker keeps it"
+    );
+    let later = now + Duration::from_secs(10) + APPROVAL_WAIT_GRACE + Duration::from_secs(1);
+    let left = store.pending_at(later);
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id(), plain.id());
+    assert!(!inbox(&store, waiting.id()).exists());
+    assert_eq!(store.verdict(&waiting), Verdict::Withdrawn);
+    assert_eq!(
+        store.pending_at(now + Duration::from_secs(23 * 3600)).len(),
+        1,
+        "24 h TTL"
+    );
+    drop(guard);
+}

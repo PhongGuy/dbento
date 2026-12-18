@@ -10,6 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::hash::BuildHasher;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,6 +40,14 @@ const DENIED: &str = "denied";
 const USED: &str = "used";
 /// The winning answer to each request, kept after the claim for any window that lost.
 const DECIDED: &str = "decided";
+/// Markers of calls waiting on an answer, one file per waiter, for the app's countdown.
+const WAITING: &str = "waiting";
+
+/// How long a request an AI call waits on survives with no live waiter marker, so a waiter
+/// that files and then writes its marker is never expired in between.
+pub const APPROVAL_WAIT_GRACE: Duration = Duration::from_secs(5);
+/// The longest a call may wait on an answer; a marker further out is shown clamped to it.
+pub const MAX_APPROVAL_WAIT: Duration = Duration::from_secs(600);
 
 /// Lowercase hex SHA-256 of the compact JSON
 /// `{"v":2,"workspace":..,"connection":..,"sql":..,"target":<fingerprint>}`.
@@ -310,6 +319,25 @@ pub enum ApprovalError {
     },
 }
 
+/// A waiting call's marker; dropping or releasing it removes the file.
+#[must_use]
+#[derive(Debug)]
+pub struct WaitGuard {
+    path: PathBuf,
+}
+
+impl WaitGuard {
+    /// Removes the marker now.
+    pub fn release(self) {}
+}
+
+impl Drop for WaitGuard {
+    fn drop(&mut self) {
+        // The marker may already be pruned; its absence is the goal either way.
+        remove_quietly(&self.path);
+    }
+}
+
 /// The approvals folder shared by the MCP server and the app.
 #[derive(Debug, Clone)]
 pub struct ApprovalStore {
@@ -317,8 +345,8 @@ pub struct ApprovalStore {
 }
 
 impl ApprovalStore {
-    /// Creates `dir`, `inbox/`, `grants/`, `denied/`, `used/`, `decided/` as needed and sets
-    /// each to 0700.
+    /// Creates `dir`, `inbox/`, `grants/`, `denied/`, `used/`, `decided/`, `waiting/` as
+    /// needed and sets each to 0700.
     pub fn open(dir: &Path) -> Result<ApprovalStore, ApprovalError> {
         if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|e| unavailable(parent, e))?;
@@ -330,6 +358,7 @@ impl ApprovalStore {
             dir.join(DENIED),
             dir.join(USED),
             dir.join(DECIDED),
+            dir.join(WAITING),
         ] {
             private_dir(&folder).map_err(|e| unavailable(&folder, e))?;
         }
@@ -371,12 +400,92 @@ impl ApprovalStore {
 
     /// The filing time of the live request for `id`, else None. Read-only and never fails.
     pub fn filed_at(&self, id: &str) -> Option<SystemTime> {
+        self.filed_at_at(id, SystemTime::now())
+    }
+
+    fn filed_at_at(&self, id: &str, now: SystemTime) -> Option<SystemTime> {
         if !valid_id(id) {
             return None;
         }
         read_request(&self.file(INBOX, id), id)
-            .filter(|r| !expired(SystemTime::now(), r.at, REQUEST_TTL))
+            .filter(|r| !expired(now, r.at, REQUEST_TTL))
             .map(|r| r.at)
+    }
+
+    /// Writes a private marker saying a call waits on `id` until `until`, one file per
+    /// waiter, so two waiters on one call never share or remove each other's marker.
+    pub fn wait_start(&self, id: &str, until: SystemTime) -> Result<WaitGuard, ApprovalError> {
+        check_id(id)?;
+        let raw = RawMarker {
+            v: VERSION,
+            id: id.to_owned(),
+            until_ms: millis(until),
+        };
+        let folder = self.dir.join(WAITING);
+        let mut tmp = self
+            .staged(WAITING, &raw)
+            .map_err(|e| unavailable(&folder, e))?;
+        // A nonce collision is next to impossible; a few fresh tries settle it anyway.
+        let mut last = None;
+        for _ in 0..3 {
+            let path = folder.join(format!("{id}.{}.json", marker_nonce()));
+            match tmp.persist_noclobber(&path) {
+                Ok(_) => return Ok(WaitGuard { path }),
+                Err(e) if e.error.kind() == ErrorKind::AlreadyExists => {
+                    tmp = e.file;
+                    last = Some(e.error);
+                }
+                Err(e) => return Err(unavailable(&path, e.error)),
+            }
+        }
+        Err(unavailable(
+            &folder,
+            last.map_or_else(|| "no free marker name".to_owned(), |e| e.to_string()),
+        ))
+    }
+
+    /// When the last live waiter on the pending request `id` gives up, else None.
+    pub fn waiting_until(&self, id: &str) -> Option<SystemTime> {
+        self.waiting_until_at(id, SystemTime::now())
+    }
+
+    /// How many live waiter markers name `id`.
+    pub fn live_waiters(&self, id: &str) -> usize {
+        self.live_waiters_at(id, SystemTime::now())
+    }
+
+    /// As `waiting_until`, read at `now`; the answer is clamped to the longest wait plus
+    /// the grace, so a far or hand-edited marker cannot show an endless countdown.
+    #[doc(hidden)]
+    pub fn waiting_until_at(&self, id: &str, now: SystemTime) -> Option<SystemTime> {
+        self.filed_at_at(id, now)?;
+        let latest = self.live_markers(id, now).into_iter().max()?;
+        Some(latest.min(now + MAX_APPROVAL_WAIT + APPROVAL_WAIT_GRACE))
+    }
+
+    /// As `live_waiters`, read at `now`.
+    #[doc(hidden)]
+    pub fn live_waiters_at(&self, id: &str, now: SystemTime) -> usize {
+        self.live_markers(id, now).len()
+    }
+
+    /// The `until` of each well-formed marker for `id` that has not yet passed at `now`.
+    fn live_markers(&self, id: &str, now: SystemTime) -> Vec<SystemTime> {
+        if !valid_id(id) {
+            return Vec::new();
+        }
+        let Ok(entries) = std::fs::read_dir(self.dir.join(WAITING)) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let named = marker_id(name.to_str()?)?;
+                (named == id).then(|| read_marker(&entry.path(), named))?
+            })
+            .filter(|until| *until > now)
+            .collect()
     }
 
     /// Whether a live grant or denial for `id` waits to be claimed. Only reads: nothing is
@@ -500,7 +609,14 @@ impl ApprovalStore {
     /// Pending requests, oldest first (ties by id). Prunes expired and invalid requests,
     /// expired decisions, and stray files older than an hour; it never fails.
     pub fn pending(&self) -> Vec<ApprovalRequest> {
-        let now = SystemTime::now();
+        self.pending_at(SystemTime::now())
+    }
+
+    /// As `pending`, read at `now`. Also prunes malformed, passed and hour-old waiter
+    /// markers, and withdraws each waited-on request no live waiter holds past the grace.
+    #[doc(hidden)]
+    pub fn pending_at(&self, now: SystemTime) -> Vec<ApprovalRequest> {
+        self.prune_markers(now);
         for sub in [GRANTS, DENIED, USED] {
             self.prune(sub, now, |path, id| {
                 read_decision(path, id).is_some_and(|at| !expired(now, at, DECISION_TTL))
@@ -510,13 +626,27 @@ impl ApprovalStore {
             read_verdict(path, id).is_some_and(|(at, _)| !expired(now, at, DECISION_TTL))
         });
         let mut out = Vec::new();
+        let mut abandoned = Vec::new();
         self.prune(INBOX, now, |path, id| match read_request(path, id) {
             Some(r) if !expired(now, r.at, REQUEST_TTL) => {
-                out.push(r);
+                // An abandoned request is kept here and withdrawn after the pass, so it
+                // leaves a Withdrawn verdict instead of vanishing unexplained.
+                let past_grace = now
+                    .duration_since(r.at)
+                    .is_ok_and(|age| age > APPROVAL_WAIT_GRACE);
+                if r.waits && past_grace && self.live_waiters_at(id, now) == 0 {
+                    abandoned.push(r);
+                } else {
+                    out.push(r);
+                }
                 true
             }
             _ => false,
         });
+        for r in abandoned {
+            // A failed withdraw leaves the request for the next pass; it is not shown.
+            let _ = self.withdraw_at(&r.id, r.at, now);
+        }
         out.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.id.cmp(&b.id)));
         out
     }
@@ -666,6 +796,29 @@ impl ApprovalStore {
             .map(|(_, id)| id)
     }
 
+    /// Deletes waiter markers that are malformed, passed at `now` or older than an hour. A
+    /// file not named like a marker, such as a marker still being staged, waits the hour.
+    fn prune_markers(&self, now: SystemTime) {
+        let Ok(entries) = std::fs::read_dir(self.dir.join(WAITING)) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let stale = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|m| expired(now, m, DECISION_TTL));
+            let drop = match name.to_str().and_then(marker_id) {
+                Some(id) => stale || read_marker(&path, id).is_none_or(|until| until <= now),
+                None => stale,
+            };
+            if drop {
+                remove_quietly(&path);
+            }
+        }
+    }
+
     fn file(&self, sub: &str, id: &str) -> PathBuf {
         self.dir.join(sub).join(format!("{id}.json"))
     }
@@ -796,6 +949,38 @@ impl RawDecision {
             call: None,
         }
     }
+}
+
+#[derive(Serialize, Deserialize)]
+struct RawMarker {
+    v: u32,
+    id: String,
+    until_ms: u64,
+}
+
+/// The id a marker file name `<id>.<16 lowercase hex>.json` names, else None.
+fn marker_id(name: &str) -> Option<&str> {
+    let (id, nonce) = name.strip_suffix(".json")?.split_once('.')?;
+    let hex = |s: &str| s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    (valid_id(id) && nonce.len() == 16 && hex(nonce)).then_some(id)
+}
+
+/// The `until` of a valid marker for `id`; a marker whose `id` field differs is invalid.
+fn read_marker(path: &Path, id: &str) -> Option<SystemTime> {
+    let raw: RawMarker = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    (raw.v == VERSION && raw.id == id).then(|| to_time(raw.until_ms))
+}
+
+/// 16 lowercase hex chars unique enough to tell waiters on one call apart; std's randomly
+/// keyed hasher over process, counter and time stands in for a random source.
+fn marker_nonce() -> String {
+    static NONCES: AtomicU64 = AtomicU64::new(0);
+    let n = NONCES.fetch_add(1, Ordering::Relaxed);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let hash = std::hash::RandomState::new().hash_one((std::process::id(), n, now));
+    format!("{hash:016x}")
 }
 
 #[derive(Serialize, Deserialize)]
