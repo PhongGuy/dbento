@@ -275,6 +275,19 @@ pub fn run_again_label(limit: u64) -> String {
     format!("Run again with {}", group_digits(limit))
 }
 
+/// The `run-again` button's text when the counted `total` fits its limit: "Run again for all 25,000".
+pub fn run_again_all_label(total: u64) -> String {
+    format!("Run again for all {}", group_digits(total))
+}
+
+/// The at-cap `fetch-all` button's text, naming a known total: "Fetch all 25,000".
+pub fn fetch_all_label(total: Option<u64>) -> String {
+    match total {
+        Some(t) => format!("Fetch all {}", group_digits(t)),
+        None => "Fetch all".to_owned(),
+    }
+}
+
 /// The notice a sorted continuation shows: it re-ran the browse and dropped `rows` loaded rows.
 pub fn skip_notice(rows: u64) -> String {
     format!(
@@ -3586,7 +3599,7 @@ impl Render for ResultsPane {
                 let all = fetch_button(
                     "fetch-all",
                     ui::Icons::Rows3,
-                    "Fetch all".into(),
+                    fetch_all_label(m.known_total(ix)),
                     link,
                     fetching,
                 )
@@ -3615,18 +3628,24 @@ impl Render for ResultsPane {
                     },
                 )
             });
-            // A single expired query re-runs with the next limit; a script only raises it.
+            // A single expired query re-runs with the next limit, or the one holding a counted
+            // total, which the label then names; a script only raises it.
             let run_again = m.can_run_again();
+            let total = m.known_total(ix);
             let raise = expired
                 .filter(|_| continuing.is_none())
                 .and_then(|_| raise_target(m.max_rows()))
                 .filter(|_| matches!(r.store.end(), Some(StatementEnd::Truncated(_))))
                 .map(|t| {
                     if run_again {
+                        let label = match (m.run_again_target(), total) {
+                            (Some(limit), Some(all)) if limit >= all => run_again_all_label(all),
+                            (limit, _) => run_again_label(limit.unwrap_or(t)),
+                        };
                         return Button::new("run-again")
                             .ghost()
                             .xsmall()
-                            .label(run_again_label(t))
+                            .label(label)
                             .on_click(move |_, _, cx| {
                                 model.update(cx, |m, cx| {
                                     m.run_again(cx);

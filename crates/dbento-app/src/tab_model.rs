@@ -74,6 +74,15 @@ pub fn raise_target(cap: Option<u64>) -> Option<u64> {
         .find(|&l| cap.is_some_and(|c| l > c))
 }
 
+/// The limit Run again uses: the smallest ROW_LIMITS step at or above a known `total` up to
+/// the largest step, else `raise_target(cap)`. A total at or below `cap` is out of date.
+pub fn run_again_limit(cap: Option<u64>, total: Option<u64>) -> Option<u64> {
+    let holds = total
+        .filter(|&t| cap.is_some_and(|c| t > c))
+        .and_then(|t| ROW_LIMITS.iter().flatten().copied().find(|&l| l >= t));
+    holds.or_else(|| raise_target(cap))
+}
+
 /// At most `max_rows` rows of `sql`'s one statement, read on `session`.
 async fn read_rows(
     session: &mut dbento_core::Session,
@@ -4371,18 +4380,29 @@ impl TabModel {
                 self.cap_view(last.stmt),
                 Some(CapView::Ended { expired: Some(_) })
             )
-            && raise_target(self.max_rows).is_some()
+            && self.run_again_target().is_some()
             && !self.session_held()
     }
 
-    /// Sets the limit to the next `ROW_LIMITS` step and re-runs the run text with `run_at`
+    /// The limit `run_again` re-runs with: the step holding the last result's counted total
+    /// when one is known, else the next step.
+    pub fn run_again_target(&self) -> Option<u64> {
+        let total = self
+            .results
+            .len()
+            .checked_sub(1)
+            .and_then(|ix| self.known_total(ix));
+        run_again_limit(self.max_rows, total)
+    }
+
+    /// Sets the limit to `run_again_target` and re-runs the run text with `run_at`
     /// from the editor offset it started at. False unless `can_run_again`.
     pub fn run_again(&mut self, cx: &mut Context<Self>) -> bool {
         let ready = self.can_run_again() && self.fence.is_none() && !self.commit_holds_edits();
         let Some((_, text)) = self.run_text.clone().filter(|_| ready) else {
             return false;
         };
-        self.max_rows = raise_target(self.max_rows);
+        self.max_rows = self.run_again_target();
         let start = self.run_start;
         let params = self.run_params.clone();
         self.run_at(text, start, params, cx);

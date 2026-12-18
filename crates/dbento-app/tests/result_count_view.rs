@@ -115,7 +115,7 @@ fn a_count_closes_the_parked_stream_and_says_so(cx: &mut TestAppContext) {
     );
     assert_eq!(
         label_of(cx, o.win, "run-again").as_deref(),
-        Some("Run again with 10,000")
+        Some("Run again for all 5,000")
     );
 }
 
@@ -129,7 +129,7 @@ fn a_count_on_a_writable_parked_query_offers_run_again(cx: &mut TestAppContext) 
     assert!(!present(cx, o.win, "fetch-next"));
     assert_eq!(
         label_of(cx, o.win, "run-again").as_deref(),
-        Some("Run again with 10,000")
+        Some("Run again for all 5,000")
     );
 }
 
@@ -143,7 +143,7 @@ fn a_count_on_a_locally_sorted_parked_query_offers_run_again(cx: &mut TestAppCon
     assert!(!present(cx, o.win, "fetch-next"));
     assert_eq!(
         label_of(cx, o.win, "run-again").as_deref(),
-        Some("Run again with 10,000")
+        Some("Run again for all 5,000")
     );
     let m = o.model(cx);
     let run = m.read_with(cx, |m, _| m.run_id());

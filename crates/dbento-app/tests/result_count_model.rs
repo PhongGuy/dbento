@@ -808,3 +808,36 @@ fn a_carry_whose_rerun_was_refused_never_reaches_the_next_browse_run(cx: &mut Te
         "a filter change after a refused re-run inherits no count"
     );
 }
+
+#[gpui_kit::test]
+fn run_again_after_a_count_loads_every_counted_row(cx: &mut TestAppContext) {
+    let fx = fixture("", "read_only = true");
+    let m = model(cx, &fx);
+    parked(cx, &m, FIVE_K, 100);
+    assert!(m.update(cx, |m, cx| m.start_count(0, cx)));
+    wait_state(cx, &m, "the total", |s| {
+        matches!(s, CountState::Done { .. })
+    });
+    wait_real(cx, "the closed stream", |cx| {
+        m.read_with(cx, |m, _| !m.running() && m.can_run_again())
+    });
+    let run = m.read_with(cx, |m, _| m.run_id());
+    assert!(m.update(cx, |m, cx| m.run_again(cx)));
+    assert_eq!(
+        m.read_with(cx, |m, _| m.max_rows()),
+        Some(10_000),
+        "the step that holds 5,000, not 1,000"
+    );
+    // The re-run stops at the first-rows pause like any run; filling on reaches its limit.
+    wait_real(cx, "the first rows", |cx| {
+        m.read_with(cx, |m, _| m.run_id() > run && !m.running())
+    });
+    m.update(cx, |m, _| m.fetch_next());
+    wait_real(cx, "every row", |cx| {
+        m.read_with(cx, |m, _| {
+            m.run_id() > run
+                && !m.running()
+                && m.results().first().is_some_and(|r| r.store.rows() == 5_000)
+        })
+    });
+}
