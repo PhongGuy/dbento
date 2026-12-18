@@ -3,7 +3,9 @@
 use crate::support::{fixture, init_tokio, ready, spec, wait_real};
 use dbento_app::export::file_options;
 use dbento_app::runner::{CountFailed, Event};
-use dbento_app::tab_model::{COUNT_IN_TXN, COUNT_WRITES, CountState, SaveState, TabModel};
+use dbento_app::tab_model::{
+    COUNT_IN_TXN, COUNT_REFUSED, COUNT_WRITES, CountState, SaveState, TabModel,
+};
 use dbento_core::export::ExportFormat;
 use dbento_core::{Engine, TransactionMode};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
@@ -182,6 +184,49 @@ fn a_rerun_drops_the_late_end_of_its_count(cx: &mut TestAppContext) {
         state(cx, &m),
         CountState::Idle,
         "the new result never takes the old count's end"
+    );
+}
+
+/// Starts a count of result 0 and answers it Busy at once, as a runner that refused it does.
+fn refused_count(cx: &mut TestAppContext, m: &Entity<TabModel>) {
+    m.update(cx, |m, cx| {
+        assert!(m.start_count(0, cx), "the count starts");
+        let CountState::Counting { id, .. } = m.results()[0].count else {
+            panic!("counting")
+        };
+        m.apply(Event::CountDone {
+            count_id: id,
+            result: Err(CountFailed::Busy),
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn a_refused_count_restores_the_earlier_count_and_says_why(cx: &mut TestAppContext) {
+    let fx = fixture("", "read_only = true");
+    let fresh = model(cx, &fx);
+    parked(cx, &fresh, FIVE_K, 1_000);
+    refused_count(cx, &fresh);
+    assert_eq!(state(cx, &fresh), CountState::Idle, "no count had run");
+    assert_eq!(
+        fresh.read_with(cx, |m, _| m.notice().map(str::to_owned)),
+        Some(COUNT_REFUSED.to_owned()),
+        "the refusal says why"
+    );
+    let counted = model(cx, &fx);
+    parked(cx, &counted, FIVE_K, 1_000);
+    assert!(counted.update(cx, |m, cx| m.start_count(0, cx)));
+    wait_state(cx, &counted, "the total", |s| {
+        !matches!(s, CountState::Idle | CountState::Counting { .. })
+    });
+    refused_count(cx, &counted);
+    assert_eq!(
+        state(cx, &counted),
+        CountState::Done {
+            rows: 5_000,
+            extra_results: 0
+        },
+        "the earlier total stays"
     );
 }
 

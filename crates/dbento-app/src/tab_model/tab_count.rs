@@ -51,6 +51,8 @@ pub const COUNT_IN_TXN: &str = "commit or roll back first";
 /// A count's end when the session that produced the result has gone.
 pub const COUNT_SESSION_REOPENED: &str =
     "the session that produced this result has closed; run the statement again, then count";
+/// The notice when the runner refused a count because the result was still running or loading.
+pub const COUNT_REFUSED: &str = "Count did not start: the result is still running or loading";
 
 impl TabModel {
     /// None hides Count; Err(reason) shows it off with the reason as its tooltip.
@@ -126,6 +128,7 @@ impl TabModel {
             session_gen: result.session_gen,
             job,
         });
+        self.count_before = Some((id, result.count.clone()));
         result.count = CountState::Counting {
             id,
             rows: 0,
@@ -219,10 +222,16 @@ impl TabModel {
 
     pub(super) fn count_done(&mut self, id: u64, result: Result<CountSummary, CountFailed>) {
         let scalar = self.count_scalar;
-        let Some(state) = self.counted(id) else {
-            return;
+        // Only this count's own end takes its earlier state; another id's late end leaves it.
+        let before = match self.count_before.take() {
+            Some((was, earlier)) if was == id => Some(earlier),
+            other => {
+                self.count_before = other;
+                None
+            }
         };
-        *state = match result {
+        let busy = matches!(result, Err(CountFailed::Busy));
+        let end = match result {
             Ok(s) => CountState::Done {
                 rows: s.rows,
                 extra_results: s.extra_results,
@@ -240,12 +249,22 @@ impl TabModel {
                 CountState::Failed(COUNT_SESSION_REOPENED.to_owned())
             }
             Err(CountFailed::Count(e)) => CountState::Failed(e.to_string()),
+            // A refused count never ran, so the result keeps the count it showed before.
+            Err(CountFailed::Busy) => before.unwrap_or(CountState::Idle),
         };
+        let Some(state) = self.counted(id) else {
+            return;
+        };
+        *state = end;
+        if busy {
+            self.notice = Some(COUNT_REFUSED.into());
+        }
     }
 
     // Ends a running count that will hear nothing more from its runner, as `end` words it from
     // the rows seen so far.
     pub(super) fn end_count(&mut self, end: impl FnOnce(u64) -> CountState) {
+        self.count_before = None;
         if let Some(r) = self
             .results
             .iter_mut()
