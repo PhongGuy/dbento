@@ -593,3 +593,62 @@ async fn the_server_sweeps_old_exports_when_it_starts() {
     assert!(again.is_ok());
     assert!(!old.exists(), "swept at start");
 }
+
+#[tokio::test]
+async fn get_limits_shows_the_export_settings_but_not_the_users_folder() {
+    let state = ExportState::new();
+    let server = serve(&state, "", "").await;
+    let v = server.ok("get_limits", json!({})).await;
+    let e = &v["export"];
+    assert_eq!(
+        (
+            &e["enabled"],
+            &e["production"],
+            &e["max_rows"],
+            &e["max_bytes"],
+            &e["quota_bytes"],
+            &e["keep_hours"],
+            &e["user_folder"]
+        ),
+        (
+            &json!(false),
+            &json!(false),
+            &json!(1_000_000),
+            &json!(268_435_456),
+            &json!(1_073_741_824u64),
+            &json!(24),
+            &json!(false)
+        )
+    );
+    assert!(e["note"].as_str().unwrap().contains("timeout"), "{e}");
+    state.enable(
+        server.root(),
+        json!({"max_rows": 5, "dir": "/nowhere-dbento-test"}),
+    );
+    let v = server.ok("get_limits", json!({"connection": "lite"})).await;
+    assert_eq!(
+        (
+            &v["export"]["enabled"],
+            &v["export"]["max_rows"],
+            &v["export"]["user_folder"]
+        ),
+        (&json!(true), &json!(5), &json!(true))
+    );
+    assert!(!v.to_string().contains("nowhere-dbento-test"), "{v}");
+}
+
+#[tokio::test]
+async fn the_instructions_say_export_is_the_users_switch_and_the_file_is_unfenced() {
+    let state = ExportState::new();
+    let server = serve(&state, "", "").await;
+    let says = server.instructions().expect("instructions");
+    for word in [
+        "`export`",
+        "ai_policy.json",
+        "untrusted-data tags",
+        "timeout",
+        "export_off",
+    ] {
+        assert!(says.contains(word), "{word}: {says}");
+    }
+}

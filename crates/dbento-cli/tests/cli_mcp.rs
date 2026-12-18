@@ -339,3 +339,34 @@ fn the_wire_carries_only_fenced_text_and_no_schemas() {
         "{stderr}"
     );
 }
+
+#[tokio::test]
+async fn export_writes_under_the_state_dirs_export_folder() {
+    let ws = sqlite_ws("CREATE TABLE t(a INTEGER); INSERT INTO t VALUES (1);");
+    let state = tempfile::TempDir::new().unwrap();
+    let key = std::fs::canonicalize(ws.path())
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let policy = json!({"v": 1, "workspaces": {key: {"export": {"enabled": true}}}});
+    std::fs::write(state.path().join("ai_policy.json"), policy.to_string()).unwrap();
+    let r = calls(
+        ws.path(),
+        state.path(),
+        &["mcp"],
+        &[(
+            "export",
+            json!({"connection": "lite", "sql": "SELECT a FROM t"}),
+        )],
+    )
+    .await;
+    let b = body(&r[0]);
+    let path = std::path::PathBuf::from(b["path"].as_str().expect("a path"));
+    assert_eq!(
+        path.parent().and_then(Path::parent),
+        Some(state.path().join("mcp-exports").as_path()),
+        "{b}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"a\": 1}\n");
+}
