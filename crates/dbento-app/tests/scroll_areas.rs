@@ -1,6 +1,11 @@
 //! Every scroll area outside the result grid draws the grid's scrollbar: a source check finds
 //! an area that scrolls without the shared wrapper.
 
+use crate::scroll_layout::{bounds, click_at, wheel};
+use crate::support::{click_id, form, launched, opened};
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AnyWindowHandle, AppContext as _, Pixels, TestAppContext, px, size};
+
 /// Areas that scroll without the wrapper on purpose: file, element id, why.
 const UNWRAPPED: &[(&str, &str, &str)] = &[
     (
@@ -17,12 +22,6 @@ const UNWRAPPED: &[(&str, &str, &str)] = &[
 
 /// Areas still waiting for the wrapper: file, element id. Each conversion removes its own.
 const NOT_YET: &[(&str, &str)] = &[
-    ("settings_dialog.rs", "settings-body"),
-    ("settings_dialog.rs", "font-list"),
-    ("connection_dialog.rs", "conn-body"),
-    ("connection_dialog.rs", "conn-test-line"),
-    ("connection_dialog.rs", "conn-databases-items"),
-    ("connection_dialog.rs", "{id}s"),
     ("approvals.rs", "approval-sql-scroll"),
     ("confirm.rs", "pick-connection-list"),
     ("target_pick.rs", "target-list"),
@@ -161,4 +160,64 @@ fn every_scroll_area_has_a_scrollbar() {
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// Wheels `area` up 40 px, then clicks low on its right edge, where the bar's track lies.
+/// Returns how far `content` moved for each.
+fn wheel_then_click_the_track(
+    cx: &mut TestAppContext,
+    win: AnyWindowHandle,
+    area: &'static str,
+    content: &'static str,
+) -> (Pixels, Pixels) {
+    let body = bounds(cx, win, area);
+    let start = bounds(cx, win, content).top();
+    wheel(cx, win, area, 0., -40.);
+    let wheeled = bounds(cx, win, content).top();
+    assert_eq!(bounds(cx, win, area), body, "the bar takes no room");
+    click_at(
+        cx,
+        win,
+        area,
+        body.size.width - px(6.),
+        body.size.height - px(6.),
+    );
+    let clicked = bounds(cx, win, content).top();
+    (wheeled - start, clicked - wheeled)
+}
+
+#[gpui_kit::test]
+fn the_settings_body_draws_the_grids_bar(cx: &mut TestAppContext) {
+    let o = launched(cx, "", "");
+    click_id(cx, o.win, "rail-settings");
+    click_id(cx, o.win, "settings-nav-keyboard");
+    let body = bounds(cx, o.win, "settings-body");
+    let page = bounds(cx, o.win, "settings-page-keyboard");
+    assert!(
+        page.bottom() > body.bottom() + px(300.),
+        "the Keyboard page overflows: {page:?} in {body:?}"
+    );
+    let (wheeled, clicked) =
+        wheel_then_click_the_track(cx, o.win, "settings-body", "settings-page-keyboard");
+    assert_eq!(wheeled, px(-40.));
+    assert!(
+        clicked < px(-100.),
+        "a click on the track moved the page {clicked:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn the_connection_body_draws_the_grids_bar(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    cx.simulate_window_resize(o.win, size(px(900.), px(480.)));
+    cx.update_window(o.win, |_, w, cx| w.press("ctrl-shift-n", cx))
+        .unwrap();
+    cx.run_until_parked();
+    let _form = form(cx, &o);
+    let (wheeled, clicked) = wheel_then_click_the_track(cx, o.win, "conn-body", "conn-name");
+    assert_eq!(wheeled, px(-40.));
+    assert!(
+        clicked < px(-100.),
+        "a click on the track moved the form {clicked:?}"
+    );
 }

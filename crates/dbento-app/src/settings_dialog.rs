@@ -10,6 +10,7 @@ use gpui_kit::base::actions::{Cancel, Confirm};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState, NumberInput};
+use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -22,6 +23,7 @@ use gpui_kit::{
 
 use crate::confirm;
 use crate::keymap;
+use crate::scroll::ScrollArea as _;
 use crate::settings::{Density, EDITOR_SIZES, FontChoice, GRID_SIZES, Settings, UI_SIZES};
 use crate::settings_index::{
     self, CommandInfo, ENTRIES, Hit, PageHits, SettingEntry, SettingsPage,
@@ -669,8 +671,8 @@ impl SettingsView {
                             .aria_label(SharedString::from(format!("{} font families", t.label())))
                             .test_support()
                             .max_h(px(220.))
-                            .overflow_y_scroll()
-                            .children(rows),
+                            .children(rows)
+                            .scrolls(ScrollbarAxis::Vertical),
                     ),
             )
             .into_any_element()
@@ -1325,12 +1327,12 @@ impl Render for SettingsView {
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
-                            .overflow_y_scroll()
                             .px(px(24.))
                             .pt_4()
                             .pb_4()
                             .child(page)
-                            .children(not_saved),
+                            .children(not_saved)
+                            .scrolls(ScrollbarAxis::Vertical),
                     ),
             )
             .child(footer)
