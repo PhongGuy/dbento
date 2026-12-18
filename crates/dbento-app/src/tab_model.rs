@@ -1271,21 +1271,8 @@ impl TabModel {
         });
         self.export = Some(RunningExport { id, path, rows: 0 });
         self.export_end = None;
-        self.supersede_park();
         cx.notify();
         true
-    }
-
-    // A Count or Export sent over a live park closes its stream, which leaves the result as
-    // continuable as an expiry would. A user Stop sent first keeps it a Stop.
-    fn supersede_park(&mut self) {
-        if let Some(cap) = self
-            .cap
-            .as_mut()
-            .filter(|c| !c.ended && c.expired.is_none() && !c.stopped)
-        {
-            cap.expired = Some(Expiry::Superseded);
-        }
     }
 
     /// Asks the runner to cancel the running export; its `ExportDone` then ends it.
@@ -1516,19 +1503,17 @@ impl TabModel {
                     outcome.rows = self.results.first().map_or(0, |r| r.store.rows());
                     append.outcome = outcome.clone();
                 }
-                // A Fetch that parks after a Count, Export or Stop was sent keeps that close's
-                // reading: the held session cuts this park as it would have cut the last.
+                // A Fetch that parks after a Stop was sent keeps the Stop for the cut to come.
                 let stopped = self
                     .cap
                     .as_ref()
                     .is_some_and(|c| c.stmt == stmt && !c.ended && c.stopped);
-                let expired = (self.session_held() && !stopped).then_some(Expiry::Superseded);
                 self.cap = Some(Cap {
                     stmt,
                     outcome,
                     fetching: false,
                     ended: false,
-                    expired,
+                    expired: None,
                     stopped,
                 });
                 self.ticking = None;
@@ -1690,7 +1675,18 @@ impl TabModel {
                     .cap
                     .as_ref()
                     .is_some_and(|c| c.stmt == stmt && c.fetching);
+                // A live park cut while a Count or Export holds the session was closed for it,
+                // unless the user stopped it first or it was fetching; only this end marks it.
+                let superseded = self.session_held();
                 if let Some(cap) = self.cap.as_mut().filter(|c| c.stmt == stmt) {
+                    if superseded
+                        && !cap.ended
+                        && !cap.fetching
+                        && !cap.stopped
+                        && cap.expired.is_none()
+                    {
+                        cap.expired = Some(Expiry::Superseded);
+                    }
                     cap.ended = true;
                     cap.fetching = false;
                 }
