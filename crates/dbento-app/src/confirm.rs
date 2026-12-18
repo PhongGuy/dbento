@@ -12,6 +12,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::Dialog;
 use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
+use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{ActiveTheme as _, Size, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -21,6 +22,7 @@ use gpui_kit::{
 };
 
 use crate::pick_row::{ConnectionPick, pick_row};
+use crate::scroll::ScrollArea as _;
 use crate::staged::PREVIEW_LINES;
 use crate::{theme, ui};
 
@@ -517,8 +519,8 @@ pub fn pick(spec: PickAsk, window: &mut Window, cx: &mut App) -> async_channel::
                                     v_flex()
                                         .id("pick-connection-list")
                                         .max_h(px(240.))
-                                        .overflow_y_scroll()
-                                        .children(rows),
+                                        .children(rows)
+                                        .scrolls(ScrollbarAxis::Vertical),
                                 ),
                         )
                         .child(footer(cx).child(div().flex_1()).child(cancel)),

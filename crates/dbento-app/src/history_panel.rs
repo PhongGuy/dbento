@@ -18,12 +18,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, EventEmitter, Hsla, InteractiveElement,
     IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Task, TestSupportExt, WeakEntity, Window, div, px, uniform_list,
+    Subscription, Task, TestSupportExt, UniformListScrollHandle, WeakEntity, Window, div, px,
+    uniform_list,
 };
 
 use crate::history::HistoryLog;
 use crate::pick_row::{ConnectionPick, dot_slot, pick_row, pickable_connections};
 use crate::results_pane::format_rows;
+use crate::scroll::scroll_list;
 use crate::sidebar::{Sidebar, color_name, tag_color};
 use crate::status_bar::{first_line, format_elapsed};
 use crate::theme;
@@ -66,6 +68,7 @@ pub struct HistoryPanel {
     search: Entity<InputState>,
     connection: Option<String>,
     rows: Vec<HistoryEntry>,
+    scroll: UniformListScrollHandle,
     reads: u64,
     // One read at a time: a change while one runs, or while hidden, only marks the rows
     // stale, and they are read once when that read ends or the panel shows.
@@ -104,6 +107,7 @@ impl HistoryPanel {
             search,
             connection: None,
             rows: Vec::new(),
+            scroll: UniformListScrollHandle::new(),
             reads: 0,
             visible: false,
             loading: false,
@@ -525,14 +529,16 @@ impl Render for HistoryPanel {
                 })
                 .into_any_element()
         } else {
-            uniform_list(
-                "history-list",
-                self.rows.len(),
-                cx.processor(|this, range: Range<usize>, _, cx| this.render_rows(range, cx)),
+            scroll_list(
+                uniform_list(
+                    "history-list",
+                    self.rows.len(),
+                    cx.processor(|this, range: Range<usize>, _, cx| this.render_rows(range, cx)),
+                )
+                .flex_1()
+                .min_h_0(),
+                &self.scroll,
             )
-            .test_support()
-            .flex_1()
-            .min_h_0()
             .into_any_element()
         };
         div()
