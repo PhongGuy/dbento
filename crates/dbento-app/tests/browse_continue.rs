@@ -690,6 +690,107 @@ fn a_count_on_a_parked_browse_leaves_it_continuable(cx: &mut TestAppContext) {
     });
 }
 
+/// A browse of `t` on a 30 s park, so a Count can be sent over the live stream.
+fn parked_browse(cx: &mut TestAppContext, fx: &support::Fx) -> Entity<TabModel> {
+    let parked = RunnerTuning {
+        park_at_cap: Duration::from_secs(30),
+        ..tuning()
+    };
+    let m = browsing(cx, fx, "t", parked, "");
+    wait_real(cx, "the park", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    m
+}
+/// Counts result 0 to its total over the park and waits for the closed stream to settle.
+fn count_to_done(cx: &mut TestAppContext, m: &Entity<TabModel>) {
+    assert!(
+        m.update(cx, |m, cx| m.start_count(0, cx)),
+        "a parked browse counts"
+    );
+    wait_real(cx, "the count", |cx| {
+        m.read_with(cx, |m, _| {
+            matches!(m.results()[0].count, CountState::Done { rows: 2500, .. })
+        })
+    });
+    ended(cx, m);
+}
+/// Presses Fetch next as the footer wires it (a continuation once the stream is closed, a
+/// fetch over a live park) until result 0 ends Complete; returns how many continued by key.
+fn fetch_next_to_the_end(cx: &mut TestAppContext, m: &Entity<TabModel>) -> usize {
+    let mut keyset = 0;
+    for _ in 0..10 {
+        wait_real(cx, "a park or an end", |cx| {
+            m.read_with(cx, |m, _| {
+                !m.running()
+                    && (m.parked_at_cap().is_some() || m.results()[0].store.end().is_some())
+            })
+        });
+        let (complete, how, parked) = m.read_with(cx, |m, _| {
+            (
+                matches!(m.results()[0].store.end(), Some(StatementEnd::Complete(_))),
+                m.continuation(),
+                m.parked_at_cap().is_some(),
+            )
+        });
+        if complete {
+            return keyset;
+        }
+        match how {
+            Some(Continuation::Keyset) => {
+                keyset += 1;
+                assert!(
+                    m.update(cx, |m, cx| m.continue_browse(cx)),
+                    "the browse continues"
+                );
+            }
+            other => {
+                assert!(
+                    parked,
+                    "a dead end: no continuation ({other:?}) and no park"
+                );
+                m.update(cx, |m, _| m.fetch_next());
+            }
+        }
+    }
+    panic!("the browse never completed");
+}
+/// Result 0 holds every id of `t` exactly once, in key order.
+fn every_row_once(cx: &mut TestAppContext, m: &Entity<TabModel>) {
+    let want: Vec<String> = (1..=2500).map(|i| i.to_string()).collect();
+    assert_eq!(ids(cx, m), want, "every row once, in key order");
+}
+
+#[gpui_kit::test]
+fn a_counted_parked_browse_fetches_next_to_every_row_once(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    let m = parked_browse(cx, &fx);
+    count_to_done(cx, &m);
+    assert!(
+        fetch_next_to_the_end(cx, &m) >= 1,
+        "the closed stream continues by key"
+    );
+    every_row_once(cx, &m);
+}
+
+#[gpui_kit::test]
+fn a_browse_fetched_to_two_thousand_then_counted_reaches_every_row_once(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    let m = parked_browse(cx, &fx);
+    m.update(cx, |m, _| m.fetch_next());
+    wait_real(cx, "the second park", |cx| {
+        m.read_with(cx, |m, _| {
+            m.parked_at_cap().is_some() && m.results()[0].store.rows() == 2000
+        })
+    });
+    count_to_done(cx, &m);
+    assert!(
+        fetch_next_to_the_end(cx, &m) >= 1,
+        "the closed stream continues by key"
+    );
+    every_row_once(cx, &m);
+}
+
 #[gpui_kit::test]
 fn a_browse_closed_by_a_count_continues_with_load_on_scroll_off(cx: &mut TestAppContext) {
     let fx = fixture(LITE, "");

@@ -77,6 +77,34 @@ fn fetch_next_continues_an_expired_browse_in_place(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_count_on_a_parked_browse_leaves_fetch_next_that_loads_more(cx: &mut TestAppContext) {
+    let o = launched(cx, BIG, "");
+    o.open_relation(cx, "big", RelationKind::Table);
+    let m = o.model(cx);
+    wait_real(cx, "the park at the cap", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    cx.update_window(o.win, |_, w, cx| w.click("result-count", cx))
+        .unwrap();
+    wait_real(cx, "the total", |cx| {
+        label_of(cx, o.win, "result-count-total").as_deref() == Some("5,000 rows total")
+    });
+    wait_real(cx, "the continue offer", |cx| {
+        label_of(cx, o.win, "footer-note").as_deref() == Some(MORE_ROWS_RELEASED)
+    });
+    assert_eq!(
+        label_of(cx, o.win, "fetch-next").as_deref(),
+        Some(fetch_next_label(1_000).as_str())
+    );
+    assert!(!present(cx, o.win, "run-again"));
+    cx.update_window(o.win, |_, w, cx| w.click("fetch-next", cx))
+        .unwrap();
+    wait_real(cx, "the second thousand", |cx| {
+        label_of(cx, o.win, "footer-rows").as_deref() == Some("2,000+ rows")
+    });
+}
+
+#[gpui_kit::test]
 fn the_status_bar_says_paused_for_a_browse_that_can_continue(cx: &mut TestAppContext) {
     let o = expired_big(cx, None);
     assert_eq!(
