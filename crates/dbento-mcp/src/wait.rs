@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use dbento_core::{
-    ApprovalError, ApprovalRequest, ApprovalStore, ApprovalTarget, Claim, Verdict, WaitGuard,
-    Withdraw,
+    ApprovalError, ApprovalRequest, ApprovalStore, ApprovalTarget, Claim, RunTicket, Verdict,
+    WaitGuard, Withdraw,
 };
 use rmcp::RoleServer;
 use rmcp::model::{ProgressNotificationParam, ProgressToken};
@@ -14,8 +14,8 @@ use rmcp::service::RequestContext;
 
 use crate::error::ToolError;
 use crate::execute::{
-    ExecuteArgs, ExecuteResult, connection_changed, denied, read_only_connection, run_granted,
-    unavailable,
+    ExecuteArgs, ExecuteResult, Grant, connection_changed, denied, read_only_connection,
+    run_granted, unavailable,
 };
 use crate::server::{DbentoServer, Found};
 use crate::session::first_cancel;
@@ -30,7 +30,7 @@ enum Exit {
 
 /// A usable answer, claimed: run the statement, or tell the AI it was denied.
 enum Answer {
-    Run(Box<Found>),
+    Run(Box<Found>, Grant),
     Denied(ToolError),
 }
 
@@ -45,7 +45,7 @@ enum Peeked {
 enum Taken {
     Late,
     Cancelled,
-    Claimed(Claim, Option<String>),
+    Claimed(Claim, Option<String>, Option<RunTicket>),
 }
 
 /// Files `request` as waited on and waits up to the server's approval wait for the user's
@@ -232,23 +232,24 @@ async fn settle(
         if ct.is_cancelled() {
             return Ok(Taken::Cancelled);
         }
-        let (claim, reason) = store.claim_with_reason(&id)?;
-        Ok(Taken::Claimed(claim, reason))
+        let (claim, reason, ticket) = store.claim_run(&id)?;
+        Ok(Taken::Claimed(claim, reason, ticket))
     })
     .await
     .map_err(Exit::Failed)?;
     match taken {
         Taken::Late => Err(Exit::Deadline),
         Taken::Cancelled => Err(Exit::Cancelled),
-        Taken::Claimed(Claim::Granted, _) => {
+        Taken::Claimed(Claim::Granted, _, ticket) => {
             server.reset_no_response(request.id());
-            Ok(Answer::Run(Box::new(found)))
+            let id = request.id().to_owned();
+            Ok(Answer::Run(Box::new(found), Grant { id, ticket }))
         }
-        Taken::Claimed(Claim::Denied, reason) => {
+        Taken::Claimed(Claim::Denied, reason, _) => {
             server.reset_no_response(request.id());
             Ok(Answer::Denied(denied(request.id(), reason)))
         }
-        Taken::Claimed(Claim::None, _) => Err(Exit::Closed),
+        Taken::Claimed(Claim::None, ..) => Err(Exit::Closed),
         // A claim this build does not know must not read as "nobody answered".
         Taken::Claimed(..) => Err(Exit::Failed(unavailable(
             "the approval store answered an unknown claim",
@@ -264,7 +265,7 @@ async fn respond(
     answer: Answer,
 ) -> Result<ExecuteResult, ToolError> {
     match answer {
-        Answer::Run(found) => run_granted(server, &found, args, context).await,
+        Answer::Run(found, grant) => run_granted(server, &found, args, context, grant).await,
         Answer::Denied(e) => Err(e),
     }
 }

@@ -18,14 +18,23 @@ pub(crate) struct ToolError {
     code: &'static str,
     message: String,
     sqlstate: Option<String>,
-    error_number: Option<String>,
+    // Boxed, as are the other rare fields, so the error stays under the workspace's
+    // large-error threshold.
+    error_number: Option<Box<str>>,
     class: Option<u8>,
     state: Option<u8>,
-    // Boxed so the error stays under the workspace's large-error threshold.
     request_id: Option<Box<str>>,
     reason: Option<String>,
     hint: Option<Box<str>>,
     ceiling: Option<NonZeroU32>,
+    run_class: Option<RunClass>,
+}
+
+/// What a failed statement proves about its write; no class means it is unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunClass {
+    /// The database refused the statement, so nothing it wrote stays.
+    Failed,
 }
 
 impl ToolError {
@@ -42,6 +51,7 @@ impl ToolError {
             reason: None,
             hint: None,
             ceiling: None,
+            run_class: None,
         }
     }
 
@@ -206,6 +216,24 @@ impl ToolError {
     /// engine with its own SQLSTATE (MySQL) also reports its native code as `error_number`,
     /// and SQL Server, which has none, reports its number there with `class` and `state`.
     pub(crate) fn from_execute(e: &ExecuteError) -> Self {
+        let mut error = ToolError::describe_execute(e);
+        // Only a refusal of the statement itself proves the write left nothing behind.
+        if matches!(
+            e,
+            ExecuteError::Database { .. }
+                | ExecuteError::Syntax { .. }
+                | ExecuteError::TransactionControl { .. }
+                | ExecuteError::Unsupported { .. }
+                | ExecuteError::UnboundParameters { .. }
+                | ExecuteError::ReadOnlyViolation { .. }
+        ) {
+            error.run_class = Some(RunClass::Failed);
+        }
+        error
+    }
+
+    /// The code and wording of `from_execute`, with no run class.
+    fn describe_execute(e: &ExecuteError) -> Self {
         let code = match e {
             ExecuteError::Database {
                 code,
@@ -222,13 +250,15 @@ impl ToolError {
                     sqlstate: sqlstate
                         .clone()
                         .or_else(|| class.is_none().then(|| code.clone())),
-                    error_number: (sqlstate.is_some() || class.is_some()).then(|| code.clone()),
+                    error_number: (sqlstate.is_some() || class.is_some())
+                        .then(|| code.as_str().into()),
                     class: *class,
                     state: *state,
                     request_id: None,
                     reason: None,
                     hint: hint.as_deref().map(Box::from),
                     ceiling: None,
+                    run_class: None,
                 };
             }
             ExecuteError::ReadOnlyViolation { .. } => {
@@ -305,6 +335,17 @@ impl ToolError {
     /// The same denial carrying the reason the user typed, when there is one.
     pub(crate) fn with_reason(mut self, reason: Option<String>) -> Self {
         self.reason = reason;
+        self
+    }
+
+    /// What this failure proves about a statement that was sent, when it proves anything.
+    pub(crate) fn run_class(&self) -> Option<RunClass> {
+        self.run_class
+    }
+
+    /// The same failure with `note` appended to its message.
+    pub(crate) fn with_note(mut self, note: &str) -> Self {
+        self.message.push_str(note);
         self
     }
 

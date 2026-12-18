@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use crate::common::TestServer;
 use crate::common::{text, unfence};
-use dbento_core::{ApprovalRequest, ApprovalStore, Claim, Decision, MemoryStore, Verdict};
+use dbento_core::{
+    ApprovalRequest, ApprovalStore, Claim, Decision, GrantState, MemoryStore, Verdict,
+};
 use dbento_mcp::{DbentoServer, McpOptions};
 use rmcp::model::{CallToolRequestParams, CallToolResult, ProgressNotificationParam, ServerResult};
 use rmcp::service::{NotificationContext, RequestHandle};
@@ -43,6 +45,12 @@ fn the_mcp_sources_never_answer_a_request() {
             for call in [".decide(", "decide_with_reason", "decide_request"] {
                 assert!(!text.contains(call), "{} calls {call}", path.display());
             }
+            // Only the store's own calls may touch the grants folder.
+            assert!(
+                !text.contains("\"grants\""),
+                "{} names the grants folder",
+                path.display()
+            );
         }
     }
     assert!(files > 0, "found no MCP sources");
@@ -150,6 +158,28 @@ async fn an_approval_mid_wait_runs_the_call_once_and_returns_its_result() {
     assert_eq!(out["rows_affected"], 1, "{out}");
     assert_eq!(server.count("SELECT count(*) FROM t"), 1);
     assert_eq!(markers(&server), 0, "the marker is gone");
+}
+
+#[tokio::test]
+async fn an_approval_that_cannot_connect_reads_not_run_and_says_it_is_spent() {
+    let server = waiting(Duration::from_secs(10)).await;
+    let handle = server.start_call("execute", call(DELETE)).await;
+    let request = filed(&server).await;
+    // The database goes away after the classification, so only the run's connect fails.
+    std::fs::remove_file(server.root().join("data/app.db")).unwrap();
+    server
+        .approvals()
+        .decide(request.id(), Decision::Approve)
+        .unwrap();
+    let e = error_of(&finish(handle).await);
+    assert_eq!(e["code"], "not_run", "{e}");
+    assert_eq!(e["request_id"], request.id(), "{e}");
+    let message = e["message"].as_str().unwrap_or_default();
+    assert!(message.contains("is spent"), "{e}");
+    assert_eq!(
+        server.approvals().grant_state(request.id()),
+        GrantState::NotRun
+    );
 }
 
 #[tokio::test]

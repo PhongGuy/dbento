@@ -5,14 +5,15 @@ use std::time::{Instant, SystemTime};
 
 use dbento_core::{
     ApprovalRequest, ApprovalStore, ApprovalTarget, Claim, Classification, ExecuteError,
-    HistoryEntry, HistorySource, Limits, Outcome, Session, Writes, statement_count,
+    HistoryEntry, HistorySource, Limits, Outcome, RunOutcome, RunTicket, Session, Writes,
+    statement_count,
 };
 use rmcp::RoleServer;
 use rmcp::service::RequestContext;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::error::ToolError;
+use crate::error::{RunClass, ToolError};
 use crate::query::{history_outcome, one_statement};
 use crate::server::{DbentoServer, Found};
 use crate::session::{record, until_cancelled};
@@ -26,6 +27,12 @@ pub(crate) struct ExecuteArgs {
     /// Exactly one write or DDL statement in the connection's query language; an approval
     /// covers this exact text only.
     pub(crate) sql: String,
+}
+
+/// A claimed grant: the request it answered and the ticket its run's outcome is recorded with.
+pub(crate) struct Grant {
+    pub(crate) id: String,
+    pub(crate) ticket: Option<RunTicket>,
 }
 
 /// `execute` output.
@@ -86,9 +93,9 @@ pub(crate) async fn run(
     // elsewhere, so the AI learns why it must ask again; only that call and one that will
     // not wait file the request here, unflagged, since a waiting call files its own.
     let (first, folder) = (request.clone(), dir.clone());
-    let ((claim, reason), changed) = tokio::task::spawn_blocking(move || {
+    let ((claim, reason, ticket), changed) = tokio::task::spawn_blocking(move || {
         let store = ApprovalStore::open(&folder)?;
-        let claimed = store.claim_with_reason(first.id())?;
+        let claimed = store.claim_run(first.id())?;
         let mut changed = None;
         if claimed.0 == Claim::None {
             changed = store.changed_grant(&first);
@@ -106,8 +113,10 @@ pub(crate) async fn run(
         server.reset_no_response(&id);
     }
     match (claim, changed) {
-        // The grant is spent before connecting, so a connect or secret failure burns it.
-        (Claim::Granted, _) => run_granted(server, &found, &args, context).await,
+        (Claim::Granted, _) => {
+            let grant = Grant { id, ticket };
+            run_granted(server, &found, &args, context, grant).await
+        }
         (Claim::Denied, _) => Err(denied(&id, reason)),
         (Claim::None, Some(old)) => Err(connection_changed(name, &old, &display, &id)),
         (Claim::None, None) if wait.is_zero() => Err(ToolError::new(
@@ -159,14 +168,23 @@ pub(crate) fn denied(id: &str, reason: Option<String>) -> ToolError {
     .with_reason(reason)
 }
 
-/// Runs the approved statement in a read-write session and records it as MCP history.
+/// Runs the approved statement in a read-write session, records how the run ended on the
+/// grant, and records it as MCP history. A failure says whether the grant is spent.
 pub(crate) async fn run_granted(
     server: &DbentoServer,
     found: &Found,
     args: &ExecuteArgs,
     context: &RequestContext<RoleServer>,
+    grant: Grant,
 ) -> Result<ExecuteResult, ToolError> {
-    let mut opened = server.open_writable(found).await?;
+    let Grant { id, ticket } = grant;
+    let mut opened = match server.open_writable(found).await {
+        Ok(opened) => opened,
+        Err(e) => {
+            record_run(server, ticket, RunOutcome::NotRun).await;
+            return Err(not_run(&id, &e));
+        }
+    };
     let started_at = SystemTime::now();
     let started = Instant::now();
     let engine = opened.session.engine();
@@ -180,6 +198,15 @@ pub(crate) async fn run_granted(
         (Ok(_), Err(e)) => Err(ToolError::from_execute_on(&e, engine)),
         (ran, _) => ran,
     };
+    // A stop or a lost session may have committed, so only a definite end is recorded.
+    let outcome = match &ran {
+        Ok(_) => Some(RunOutcome::Ran),
+        Err(e) if e.run_class() == Some(RunClass::Failed) => Some(RunOutcome::Failed),
+        Err(_) => None,
+    };
+    if let Some(outcome) = outcome {
+        record_run(server, ticket, outcome).await;
+    }
     if let Some(path) = server.history_file() {
         let entry = HistoryEntry::new(
             started_at,
@@ -192,10 +219,49 @@ pub(crate) async fn run_granted(
         .with_source(HistorySource::Mcp);
         record(path, entry).await;
     }
+    let ran = ran.map_err(|e| {
+        let note = match outcome {
+            Some(_) => format!("; approval request {id} is spent"),
+            None => {
+                "; the write may or may not have committed, so check before retrying".to_owned()
+            }
+        };
+        e.with_note(&note).with_request_id(&id)
+    })?;
     Ok(ExecuteResult {
-        rows_affected: ran?.rows_affected,
+        rows_affected: ran.rows_affected,
         duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
     })
+}
+
+/// The `not_run` answer: the read-write session for granted request `id` never opened.
+fn not_run(id: &str, open: &ToolError) -> ToolError {
+    ToolError::new(
+        "not_run",
+        format!(
+            "nothing reached the database and approval request {id} is spent; retry the \
+             identical call to ask the user again; {}",
+            open.message()
+        ),
+    )
+    .with_request_id(id)
+}
+
+/// Stores how a granted run ended, off the async runtime. Bookkeeping only: a failure goes
+/// to stderr and never changes the answer.
+async fn record_run(server: &DbentoServer, ticket: Option<RunTicket>, outcome: RunOutcome) {
+    let (Some(ticket), Some(dir)) = (ticket, server.approvals().map(PathBuf::from)) else {
+        return;
+    };
+    let recorded = tokio::task::spawn_blocking(move || {
+        ApprovalStore::open(&dir)?.record_run(&ticket, outcome)
+    })
+    .await;
+    match recorded {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("dbento mcp: recording an approved call's outcome failed: {e}"),
+        Err(_) => eprintln!("dbento mcp: recording an approved call's outcome failed"),
+    }
 }
 
 /// Executes the script's only statement, dropping any rows it returns.
