@@ -101,6 +101,8 @@ gpui_kit::actions!(
         TreeCollapse,
         /// Cancels the active tab's run.
         CancelQuery,
+        /// Counts the shown result's rows, or cancels the running count.
+        CountRows,
         /// Steps the active tab back to its previous reference hop.
         NavBack,
         /// Steps the active tab forward to its next reference hop.
@@ -172,6 +174,8 @@ pub const SAVE_QUERY_ALWAYS_KEYS: &str = "secondary-shift-s";
 pub const COPY_CELLS_KEYS: &str = "secondary-c";
 /// The keys for `CancelQuery`.
 pub const CANCEL_QUERY_KEYS: &str = "secondary-.";
+/// The keys for `CountRows`.
+pub const COUNT_ROWS_KEYS: &str = "secondary-shift-c";
 /// The keys for `OpenQuery`.
 pub const OPEN_QUERY_KEYS: &str = "secondary-o";
 /// The keys for `ToggleHistory`; the kit's `Input` takes `ctrl-h` for Replace.
@@ -459,6 +463,13 @@ pub fn bindings() -> Vec<Binding> {
             || Box::new(CancelQuery),
             qti,
             Some("Cancel query"),
+        ),
+        row(
+            "query.count",
+            COUNT_ROWS_KEYS,
+            || Box::new(CountRows),
+            qt,
+            Some("Count rows"),
         ),
         row(
             "query.open_saved",

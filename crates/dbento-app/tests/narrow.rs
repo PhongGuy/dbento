@@ -8,11 +8,12 @@ use gpui_kit::{
 
 const T: &str = "CREATE TABLE t(x); INSERT INTO t VALUES (1),(2),(3);";
 // The query toolbar's items, left to right.
-const TOOLBAR: [&str; 11] = [
+const TOOLBAR: [&str; 12] = [
     "query-connection",
     "read-only-badge",
     "production-band",
     "run-split",
+    "count-tip",
     "format-tip",
     "explain-tip",
     "cancel-idle",

@@ -501,6 +501,9 @@ pub struct OpenTable(pub RelationRef);
 /// A request from the connect error to open the tab's session again.
 pub struct RetryConnect;
 
+/// The pane switched which result it shows, so the toolbar's Count re-reads its target.
+pub struct ShownChanged;
+
 /// A request from the connect error to edit the tab's connection.
 pub struct EditConnection;
 
@@ -2414,6 +2417,7 @@ impl ResultsPane {
     fn select(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = Some(ix);
         self.sync(window, cx);
+        cx.emit(ShownChanged);
     }
 
     /// Closes the record form's field editor unstaged: after rows shift or a new result
@@ -4003,6 +4007,7 @@ impl Render for ResultsPane {
 
 impl EventEmitter<OpenTable> for ResultsPane {}
 impl EventEmitter<RetryConnect> for ResultsPane {}
+impl EventEmitter<ShownChanged> for ResultsPane {}
 impl EventEmitter<EditConnection> for ResultsPane {}
 impl EventEmitter<RetargetEnv> for ResultsPane {}
 

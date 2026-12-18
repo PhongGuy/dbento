@@ -199,6 +199,21 @@ fn the_shortcut_list_names_the_explorer_tree_keys(cx: &mut TestAppContext) {
     }
 }
 
+#[gpui_kit::test]
+fn count_rows_has_its_keys_and_a_shortcut_row(cx: &mut TestAppContext) {
+    support::init(cx);
+    let keys = cx
+        .update(|cx| keymap::keys_for(&keymap::CountRows, cx))
+        .map(|k| k.to_string());
+    assert_eq!(keys.as_deref(), Some(keymap::COUNT_ROWS_KEYS));
+    let list = cx.update(|cx| keymap::shortcuts(cx));
+    let want = Shortcut {
+        label: "Count rows",
+        keys: keymap::COUNT_ROWS_KEYS.into(),
+    };
+    assert!(list.contains(&want), "missing {want:?}");
+}
+
 #[test]
 fn chips_spell_the_vertical_arrows_and_home_and_end() {
     assert_eq!(keymap::chip_keys("up"), "\u{2191}");
@@ -207,7 +222,7 @@ fn chips_spell_the_vertical_arrows_and_home_and_end() {
     assert_eq!(keymap::chip_keys("end"), "End");
 }
 
-const IDS: [&str; 65] = [
+const IDS: [&str; 66] = [
     "view.cycle_appearance",
     "app.open_settings",
     "app.check_for_updates",
@@ -222,6 +237,7 @@ const IDS: [&str; 65] = [
     "tabs.close",
     "query.save",
     "query.cancel",
+    "query.count",
     "query.open_saved",
     "view.toggle_history",
     "view.toggle_row_inspector",

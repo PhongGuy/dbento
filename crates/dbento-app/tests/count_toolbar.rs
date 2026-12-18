@@ -1,13 +1,17 @@
 //! The toolbar's Count: which state it shows for the shown result and what its tooltip says.
-use crate::support::{fixture, init_tokio, spec, wait_real};
+use crate::support::{
+    Opened, click_id, fixture, init_tokio, label_of, launched, opened, present, spec, wait_real,
+};
 use dbento_app::export::file_options;
+use dbento_app::palette::PaletteCommand;
 use dbento_app::query_tab::count_tool_tip;
 use dbento_app::tab_model::{
     COUNT_ALL_LOADED, COUNT_BUSY, COUNT_EXPORTING, COUNT_FENCED, COUNT_LOADING, COUNT_NO_RESULT,
     COUNT_NOTHING, COUNT_RERUN, CountState, CountTool, Fence, TabModel,
 };
-use dbento_core::Engine;
 use dbento_core::export::ExportFormat;
+use dbento_core::{Engine, RelationKind};
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use std::time::{Duration, SystemTime};
 
@@ -169,4 +173,81 @@ fn a_fenced_or_disconnected_result_names_why_not_no_rows(cx: &mut TestAppContext
     m.update(cx, |m, cx| m.set_fence(None, cx));
     drop(m.update(cx, |m, cx| m.disconnect(cx)));
     assert_eq!(tool(cx, &m, Some(0)), CountTool::Off(COUNT_RERUN));
+}
+
+fn parked_tab(cx: &mut TestAppContext, sql: &str) -> Opened {
+    let o = opened(cx, "", "read_only = true", 0);
+    let m = o.model(cx);
+    m.update(cx, |m, _| m.set_max_rows(Some(1_000)));
+    o.run(cx, sql);
+    wait_real(cx, "the park", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    o
+}
+
+#[gpui_kit::test]
+fn count_sits_beside_run_in_a_query_tab(cx: &mut TestAppContext) {
+    let o = opened(cx, T, "", 0);
+    assert!(present(cx, o.win, "count-tip") && present(cx, o.win, "run-split"));
+    assert_eq!(label_of(cx, o.win, "count").as_deref(), Some("Count rows"));
+}
+
+#[gpui_kit::test]
+fn a_browse_tab_counts_from_the_same_toolbar(cx: &mut TestAppContext) {
+    let b = launched(cx, T, "");
+    b.open_relation(cx, "t", RelationKind::Table);
+    assert!(present(cx, b.win, "count"));
+}
+
+#[gpui_kit::test]
+fn a_click_counts_the_shown_result_and_a_second_click_cancels(cx: &mut TestAppContext) {
+    const HUGE: &str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 20000000) SELECT x FROM r";
+    let o = parked_tab(cx, HUGE);
+    let m = o.model(cx);
+    click_id(cx, o.win, "count");
+    assert_eq!(tool(cx, &m, Some(0)), CountTool::Counting { ix: 0 });
+    click_id(cx, o.win, "count");
+    wait_real(cx, "the cancel", |cx| {
+        m.read_with(cx, |m, _| {
+            matches!(m.results()[0].count, CountState::Cancelled { .. })
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn the_keys_count_from_the_editor(cx: &mut TestAppContext) {
+    let o = parked_tab(cx, FIVE_K);
+    let m = o.model(cx);
+    let editor = o
+        .shell
+        .read_with(cx, |s, cx| s.tab().unwrap().read(cx).editor().clone());
+    cx.update_window(o.win, |_, w, cx| editor.update(cx, |e, cx| e.focus(w, cx)))
+        .unwrap();
+    cx.update_window(o.win, |_, w, cx| w.press("ctrl-shift-c", cx))
+        .unwrap();
+    cx.run_until_parked();
+    wait_real(cx, "the count", |cx| {
+        m.read_with(cx, |m, _| !matches!(m.results()[0].count, CountState::Idle))
+    });
+}
+
+#[gpui_kit::test]
+fn the_palette_counts_rows(cx: &mut TestAppContext) {
+    assert!(PaletteCommand::ALL.contains(&PaletteCommand::CountRows));
+    assert_eq!(PaletteCommand::CountRows.label(), "Count rows");
+    let o = parked_tab(cx, FIVE_K);
+    let m = o.model(cx);
+    let shell = o.shell.clone();
+    cx.update_window(o.win, |_, w, cx| {
+        shell.update(cx, |s, cx| {
+            s.run_palette_command(PaletteCommand::CountRows, w, cx)
+        })
+    })
+    .unwrap();
+    wait_real(cx, "the total", |cx| {
+        m.read_with(cx, |m, _| {
+            matches!(m.results()[0].count, CountState::Done { .. })
+        })
+    });
 }

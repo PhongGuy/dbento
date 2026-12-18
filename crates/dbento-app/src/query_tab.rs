@@ -44,8 +44,8 @@ use crate::format::format_edit;
 use crate::grid_menu::MenuEntry;
 use crate::key_view::KeyView;
 use crate::keymap::{
-    CancelQuery, Explain, ExplainAnalyze, FormatSql, RunAll, RunStatement, SaveEdits, SaveQuery,
-    ToggleComment, all_keys_for, chip_keys, chord_list, keys_for, plus_keys,
+    CancelQuery, CountRows, Explain, ExplainAnalyze, FormatSql, RunAll, RunStatement, SaveEdits,
+    SaveQuery, ToggleComment, all_keys_for, chip_keys, chord_list, keys_for, plus_keys,
 };
 use crate::message_view::{Follow, GroupRow, MessageView, Panel, dropped_text};
 use crate::nav::NavHistory;
@@ -55,12 +55,15 @@ use crate::param_memory::{MemoryKey, ParamMemory};
 use crate::params_dialog::{ParamRow, ask_params};
 use crate::pick_row::{ConnectionPick, pick_row, pickable_connections};
 use crate::results_pane::{
-    EditConnection, OpenTable, ResultsPane, RetargetEnv, RetryConnect, format_rows, skip_notice,
+    EditConnection, OpenTable, ResultsPane, RetargetEnv, RetryConnect, ShownChanged, clock_hm,
+    format_rows, skip_notice,
 };
 use crate::run_target::run_range;
 use crate::sidebar::{Sidebar, color_name, tag_color};
 use crate::status_bar::run_elapsed;
-use crate::tab_model::{CountTool, Discard, Fence, ParamAsk, ROW_LIMITS, TabModel, fence_text};
+use crate::tab_model::{
+    CountState, CountTool, Discard, Fence, ParamAsk, ROW_LIMITS, TabModel, fence_text,
+};
 use crate::txn::{TxnReport, indicator_text, mode_tip};
 use crate::workspace_reload::DiskBanner;
 use crate::{staged, theme, ui, update_banner};
@@ -790,7 +793,7 @@ pub struct QueryTab {
     _browse: Subscription,
     _open_table: Subscription,
     _catalog: Option<Subscription>,
-    _connect_error: [Subscription; 3],
+    _connect_error: [Subscription; 4],
 }
 
 // What one Format SQL or comment toggle replaced: the text and selection before it, and the
@@ -904,6 +907,8 @@ impl QueryTab {
             cx.subscribe(&results, |_, _, e: &RetargetEnv, cx| {
                 cx.emit(QueryTabEvent::Retarget(e.0.clone()))
             }),
+            // The model does not notify when another result is picked; Count follows the pick.
+            cx.subscribe(&results, |_, _, _: &ShownChanged, cx| cx.notify()),
         ];
         let workspace = Arc::clone(&model.read(cx).spec().workspace);
         QueryTab {
@@ -1621,6 +1626,19 @@ impl QueryTab {
         });
     }
 
+    /// Counts the shown result's rows, or cancels the running count; does nothing while
+    /// Count is off.
+    pub fn count_rows(&mut self, cx: &mut Context<Self>) {
+        let shown = self.results.read(cx).displayed(cx);
+        match self.model.read(cx).count_tool(shown) {
+            CountTool::Counting { .. } => self.model.update(cx, |m, _| m.cancel_count()),
+            CountTool::Ready { ix, .. } => {
+                self.model.update(cx, |m, cx| m.start_count(ix, cx));
+            }
+            CountTool::Off(_) => {}
+        }
+    }
+
     /// Opens the dialog for a newly pending statement, and closes one whose question went
     /// away unanswered (cancelled, replaced by a new run, or the runner stopped).
     fn sync_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2207,6 +2225,27 @@ impl QueryTab {
     }
 }
 
+// The toolbar Count's tooltip for the result the pane shows at this moment.
+fn count_tip_now(model: &Entity<TabModel>, results: &Entity<ResultsPane>, cx: &App) -> String {
+    let m = model.read(cx);
+    let tool = m.count_tool(results.read(cx).displayed(cx));
+    let running = |ix: usize| match m.results().get(ix).map(|r| &r.count) {
+        Some(CountState::Counting { started, .. }) => Some(started.elapsed()),
+        Some(
+            CountState::Idle
+            | CountState::Done { .. }
+            | CountState::Failed(_)
+            | CountState::Cancelled { .. },
+        )
+        | None => None,
+    };
+    let elapsed = match &tool {
+        CountTool::Counting { ix } => running(*ix).unwrap_or_default(),
+        CountTool::Ready { .. } | CountTool::Off(_) => Duration::ZERO,
+    };
+    count_tool_tip(&tool, m.results().len(), elapsed, clock_hm)
+}
+
 // A 28 px square ghost toolbar button holding a 16 px `glyph` in `muted`, named `label`;
 // it matches the split Run's height.
 fn tool_button(
@@ -2274,6 +2313,9 @@ impl Render for QueryTab {
         let format = formats(self.session_conn.engine());
         let staged = m.edits().len();
         let key_mode = self.key_title.is_some();
+        let count_tool = m.count_tool(self.results.read(cx).displayed(cx));
+        let counting = matches!(count_tool, CountTool::Counting { .. });
+        let count_off = matches!(count_tool, CountTool::Off(_));
         // A key tab shows its value's header, last error and whether pages remain; a stream's
         // tab pages through its message bar instead of Load more.
         let messages = m.message_view().map(MessageBar::of);
@@ -2443,6 +2485,26 @@ impl Render for QueryTab {
                                 .tooltip_with_action("Run all", &RunAll, Some("QueryTab"))
                                 .disabled(no_run)
                                 .on_click(cx.listener(|this, _, _, cx| this.run_all(cx))),
+                        ),
+                )
+                // Count reads the shown result at hover, so its tooltip says what a click
+                // does now; the wrapper also explains a disabled button.
+                .child(
+                    div()
+                        .id("count-tip")
+                        .test_support()
+                        .tooltip({
+                            let (model, results) = (self.model.clone(), self.results.clone());
+                            move |window, cx| {
+                                let tip = count_tip_now(&model, &results, cx);
+                                theme::tooltip_keys(tip, keys_for(&CountRows, cx), window, cx)
+                            }
+                        })
+                        .child(
+                            tool_button("count", ui::Icons::Hash, "Count rows", muted)
+                                .toggled(counting)
+                                .disabled(count_off)
+                                .on_click(cx.listener(|this, _, _, cx| this.count_rows(cx))),
                         ),
                 )
             })
@@ -2623,6 +2685,7 @@ impl Render for QueryTab {
                 this.explain(ExplainMode::Analyze, window, cx)
             }))
             .on_action(cx.listener(|this, _: &CancelQuery, _, cx| this.cancel(cx)))
+            .on_action(cx.listener(|this, _: &CountRows, _, cx| this.count_rows(cx)))
             // Ctrl+S from anywhere in the tab stages open editors, then saves staged edits;
             // with none it falls through to the SaveQuery binding of the same keys.
             .on_action(cx.listener(|this, _: &SaveEdits, window, cx| {
