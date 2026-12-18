@@ -1,10 +1,13 @@
 //! Result count under gpui-pilot: a running count shows its rows and Cancel leaves "at
-//! least", then a parked result is counted to its exact total while the grid keeps its rows.
+//! least", then a parked result is counted to its exact total while the grid keeps its rows;
+//! a capped result's Count stays offered but disabled while a later statement of its run works.
 mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{Pilot, find_node, launch_args, rows_loaded, run_query, sqlite_workspace};
+use common::{
+    Pilot, find_node, launch_args, open_connection, rows_loaded, run_query, sqlite_workspace,
+};
 use serde_json::{Value, json};
 
 /// Thirty million rows: still counting when the test presses Cancel.
@@ -27,6 +30,10 @@ async fn until(pilot: &Pilot, what: &str, secs: u64, done: impl Fn(&Value) -> bo
     }
 }
 
+/// A connection `lite` the session holds read-only, as Count asks of SQLite.
+const READ_ONLY_LITE: &str =
+    "dbento = 1\n\n[connections.lite]\nengine = \"sqlite\"\npath = \"app.db\"\nread_only = true\n";
+
 async fn click(pilot: &Pilot, id: &str) {
     pilot.ok("click", json!({ "target": { "id": [id] } })).await;
 }
@@ -35,11 +42,7 @@ async fn click(pilot: &Pilot, id: &str) {
 async fn a_count_shows_its_rows_cancels_to_at_least_then_counts_a_parked_result_exactly() {
     let ws = sqlite_workspace();
     // Read-only, so the count's cut of the parked result settles instead of draining.
-    std::fs::write(
-        ws.path().join("dbento.toml"),
-        "dbento = 1\n\n[connections.lite]\nengine = \"sqlite\"\npath = \"app.db\"\nread_only = true\n",
-    )
-    .unwrap();
+    std::fs::write(ws.path().join("dbento.toml"), READ_ONLY_LITE).unwrap();
     let pilot = Pilot::start().await;
     pilot.ok("launch", launch_args("headless", ws.path())).await;
     run_query(&pilot, HUGE, false).await;
@@ -81,5 +84,55 @@ async fn a_count_shows_its_rows_cancels_to_at_least_then_counts_a_parked_result_
     })
     .await;
     assert_eq!(rows_loaded(&tree), 1000, "the grid keeps its loaded rows");
+    pilot.ok("close", json!({})).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_capped_results_count_waits_for_the_rest_of_its_run() {
+    let ws = sqlite_workspace();
+    std::fs::write(ws.path().join("dbento.toml"), READ_ONLY_LITE).unwrap();
+    let pilot = Pilot::start().await;
+    pilot.ok("launch", launch_args("headless", ws.path())).await;
+    open_connection(&pilot, "connection-lite").await;
+    pilot
+        .ok("tree", json!({ "wait_for": { "id": ["editor"] } }))
+        .await;
+    // The first statement stops at the 1,000-row cap; the second takes seconds to reach its
+    // one row, so the run is still busy while Result 1 is shown.
+    let script = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5000) SELECT n FROM r;\n\
+        WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 100000000) SELECT count(*) FROM r";
+    pilot
+        .ok(
+            "type",
+            json!({ "target": { "id": ["editor"] }, "text": script }),
+        )
+        .await;
+    click(&pilot, "run-all").await;
+    until(&pilot, "the second statement running", 30, |t| {
+        name(t, "statement-result-1").is_some_and(|l| l.starts_with("Running"))
+    })
+    .await;
+    click(&pilot, "statement-result-0").await;
+    let tree = until(&pilot, "Result 1's Count", 30, |t| {
+        find_node(t, "result-count").is_some()
+    })
+    .await;
+    assert!(
+        name(&tree, "statement-result-1").is_some_and(|l| l.starts_with("Running")),
+        "the second statement still runs when Count is checked: {tree}"
+    );
+    let count = &find_node(&tree, "result-count").unwrap()["disabled"];
+    assert_eq!(count, &json!(true), "Count waits for the run: {tree}");
+
+    until(&pilot, "the run's end", 300, |t| {
+        name(t, "statement-result-1") == Some("1 row")
+    })
+    .await;
+    click(&pilot, "statement-result-0").await;
+    let tree = until(&pilot, "Count offered", 30, |t| {
+        find_node(t, "result-count").is_some_and(|n| n["disabled"] != json!(true))
+    })
+    .await;
+    assert_eq!(name(&tree, "result-count"), Some("Count"), "{tree}");
     pilot.ok("close", json!({})).await;
 }
