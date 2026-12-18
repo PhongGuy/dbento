@@ -12,7 +12,7 @@ use dbento_app::history::HistoryLog;
 use dbento_app::results_pane::{skip_notice, summary};
 use dbento_app::runner::{Event, RunnerSpec, RunnerTuning, StatementEnd, StopReason};
 use dbento_app::staged::{GridRow, edit_value};
-use dbento_app::tab_model::{CapView, Continuation, Expiry, ScrollLoad, TabModel};
+use dbento_app::tab_model::{CapView, Continuation, CountState, Expiry, ScrollLoad, TabModel};
 use dbento_core::{CellRef, Change, EditValue, History, HistoryEntry, HistoryFilter, RelationRef};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
@@ -644,5 +644,48 @@ fn a_continuation_the_runner_refuses_never_continues_by_itself(cx: &mut TestAppC
             None,
             "a refused load is never retried by itself"
         );
+    });
+}
+
+#[gpui_kit::test]
+fn a_count_on_a_parked_browse_leaves_it_continuable(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    let parked = RunnerTuning {
+        park_at_cap: Duration::from_secs(30),
+        ..tuning()
+    };
+    let m = browsing(cx, &fx, "t", parked, "");
+    wait_real(cx, "the park", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    assert!(
+        m.update(cx, |m, cx| m.start_count(0, cx)),
+        "a parked browse counts"
+    );
+    assert_eq!(
+        m.read_with(cx, |m, _| m.continuation()),
+        None,
+        "nothing continues beside the count"
+    );
+    wait_real(cx, "the count", |cx| {
+        m.read_with(cx, |m, _| {
+            matches!(m.results()[0].count, CountState::Done { .. })
+        })
+    });
+    ended(cx, &m);
+    m.read_with(cx, |m, _| {
+        assert_eq!(
+            m.continuation(),
+            Some(Continuation::Keyset),
+            "the count closed the stream, so the browse continues by key"
+        );
+        assert_eq!(m.scroll_load(0), Some(ScrollLoad::Continue));
+    });
+    assert!(m.update(cx, |m, cx| m.load_on_scroll(0, cx)));
+    // The continuation runs on this tab's 30 s park, so it re-parks at 2,000 rather than ending.
+    wait_real(cx, "the continuation's park", |cx| {
+        m.read_with(cx, |m, _| {
+            m.parked_at_cap().is_some() && m.results()[0].store.rows() == 2000
+        })
     });
 }

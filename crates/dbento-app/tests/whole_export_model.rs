@@ -1,7 +1,9 @@
 //! The tab tracks one whole-result export: which results offer it, its progress, and how it ended.
 use crate::support::{fixture, init_tokio, ready, spec, wait_real};
 use dbento_app::export::{ExportEnd, SESSION_REOPENED, file_options, whole_export_notice};
-use dbento_app::tab_model::{Fence, SWITCH_WHILE_RUNNING, SwitchBlocked, TabModel};
+use dbento_app::tab_model::{
+    CapView, Expiry, Fence, SWITCH_WHILE_RUNNING, SwitchBlocked, TabModel,
+};
 use dbento_core::export::{ExportFormat, ExportRefusal, InsertTarget};
 use dbento_core::{
     Engine, ExplainMode, ParamName, ParamValue, ParamValues, RelationRef, explain_request,
@@ -426,4 +428,25 @@ fn a_whole_export_binds_the_values_of_the_run_that_produced_it(cx: &mut TestAppC
         assert!(matches!(end, ExportEnd::Done { .. }), "{end:?}");
         assert_eq!(std::fs::read_to_string(&out).unwrap(), want, "{name}");
     }
+}
+
+#[gpui_kit::test]
+fn an_export_of_a_parked_query_closes_its_stream_as_superseded(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let m = model(cx, &fx);
+    let _out = exporting_huge(cx, &m, &fx, "huge.csv");
+    m.read_with(cx, |m, _| {
+        assert_eq!(
+            m.cap_view(0),
+            Some(CapView::Ended {
+                expired: Some(Expiry::Superseded)
+            })
+        );
+        assert!(!m.can_run_again(), "nothing re-runs beside the export");
+    });
+    m.update(cx, |m, _| m.cancel_export());
+    wait_real(cx, "the export's end", |cx| {
+        m.read_with(cx, |m, _| m.exporting().is_none())
+    });
+    m.read_with(cx, |m, _| assert!(m.can_run_again()));
 }

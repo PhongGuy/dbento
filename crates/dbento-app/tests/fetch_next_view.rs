@@ -66,6 +66,10 @@ fn labels_read_as_the_spec_says() {
         expiry_note(Expiry::Released),
         "Stream closed so another tab could commit"
     );
+    assert_eq!(
+        expiry_note(Expiry::Superseded),
+        "Stream closed for Count/Export"
+    );
     let more = Some("More rows available");
     assert_eq!(
         truncation_text(None, Some(CapView::Parked { rows: 1000 })).as_deref(),

@@ -132,6 +132,7 @@ impl TabModel {
             started: Instant::now(),
         };
         self.count_scalar = self.browses();
+        self.supersede_park();
         cx.notify();
         true
     }

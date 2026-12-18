@@ -348,6 +348,8 @@ pub enum Expiry {
     StatementTimeout,
     /// A commit to the same SQLite file asked the park to let go of its lock.
     Released,
+    /// A Count or an Export on the same session closed the park.
+    Superseded,
 }
 
 /// Where a statement stands once it has parked at its row cap.
@@ -425,6 +427,8 @@ struct Cap {
     fetching: bool,
     ended: bool,
     expired: Option<Expiry>,
+    /// The user stopped this cap, so nothing that ends it later reads as an expiry.
+    stopped: bool,
 }
 
 /// The model behind one query tab. It owns the runner and the pump that applies the
@@ -1052,6 +1056,9 @@ impl TabModel {
     /// A table still being described stops loading instead: its catalog read is interrupted
     /// and its answer dropped. With nothing executing, draining or loading, it does nothing.
     pub fn cancel(&mut self) {
+        if let Some(cap) = self.cap.as_mut().filter(|c| !c.ended) {
+            cap.stopped = true;
+        }
         // Stopping a load in flight is the user's no to more rows; an idle Stop says nothing.
         if (self.running && self.append.is_some()) || self.cap.as_ref().is_some_and(|c| c.fetching)
         {
@@ -1264,8 +1271,21 @@ impl TabModel {
         });
         self.export = Some(RunningExport { id, path, rows: 0 });
         self.export_end = None;
+        self.supersede_park();
         cx.notify();
         true
+    }
+
+    // A Count or Export sent over a live park closes its stream, which leaves the result as
+    // continuable as an expiry would. A user Stop sent first keeps it a Stop.
+    fn supersede_park(&mut self) {
+        if let Some(cap) = self
+            .cap
+            .as_mut()
+            .filter(|c| !c.ended && c.expired.is_none() && !c.stopped)
+        {
+            cap.expired = Some(Expiry::Superseded);
+        }
     }
 
     /// Asks the runner to cancel the running export; its `ExportDone` then ends it.
@@ -1502,6 +1522,7 @@ impl TabModel {
                     fetching: false,
                     ended: false,
                     expired: None,
+                    stopped: false,
                 });
                 self.ticking = None;
                 let elapsed = self.browse_elapsed(elapsed);
@@ -4062,7 +4083,8 @@ impl TabModel {
             && !self.stale
             && state.target().stable_key()
             && self.browse_result()
-            && matches!(self.cap_view(0), Some(CapView::Ended { expired: Some(_) }));
+            && matches!(self.cap_view(0), Some(CapView::Ended { expired: Some(_) }))
+            && !self.session_held();
         let store = &self.results.first()?.store;
         if !ready || !matches!(store.end(), Some(StatementEnd::Truncated(_))) {
             return None;
@@ -4287,6 +4309,7 @@ impl TabModel {
                 Some(CapView::Ended { expired: Some(_) })
             )
             && raise_target(self.max_rows).is_some()
+            && !self.session_held()
     }
 
     /// Sets the limit to the next `ROW_LIMITS` step and re-runs the run text with `run_at`
@@ -4359,6 +4382,7 @@ impl TabModel {
             fetching: false,
             ended: true,
             expired: Some(append.expired),
+            stopped: false,
         }
     }
 
