@@ -198,13 +198,6 @@ impl ExportOptions {
     }
 
     /// These options capped at `rows` rows and `bytes` bytes, each cut at a row boundary.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "only tests set caps until the export job takes them"
-        )
-    )]
     pub(crate) fn with_caps(mut self, rows: Option<u64>, bytes: Option<u64>) -> Self {
         self.max_rows = rows;
         self.max_bytes = bytes;
@@ -366,6 +359,12 @@ pub enum ExportRefusal {
     /// The run bound parameter values, which this engine cannot bind.
     #[error("this engine cannot bind the run's parameters")]
     ParamsUnsupported,
+    /// The command carries a server ACL category the job refuses.
+    #[error("the command is in the server's {0} category")]
+    Category(&'static str),
+    /// The script reads an object's content, which the job refuses.
+    #[error("an object's content is not exported")]
+    ObjectRead,
 }
 
 /// Streams rows of one result to `W` as one format. Rows go out as they arrive, through a
@@ -472,6 +471,10 @@ impl<W: Write + Send> ExportWriter<W> {
     /// Writes `row`'s first cell per column. A row short of cells is left out and counted.
     pub fn write_row(&mut self, row: RowView<'_>) -> Result<RowWritten, ExportError> {
         let Some(cells) = row.cells.get(..self.columns.len()) else {
+            // A short row after the cut is refused like any other, not counted as skipped.
+            if self.truncated.is_some() {
+                return Ok(RowWritten::Full);
+            }
             self.skipped_rows += 1;
             return Ok(RowWritten::Written);
         };
