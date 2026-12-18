@@ -46,6 +46,11 @@ pub enum CountState {
 pub const COUNT_NOT_ENFORCED: &str = "this session cannot count read-only";
 /// Count's tooltip on a statement that writes.
 pub const COUNT_WRITES: &str = "the statement writes";
+/// Count's tooltip while a statement of the run is still executing.
+pub const COUNT_BUSY: &str = "wait for the run to finish";
+/// Count's tooltip while the result's rows still stream in: a pause, a fill, a fetch or a
+/// continuation.
+pub const COUNT_LOADING: &str = "rows are still loading";
 /// Count's tooltip while the tab's transaction is open.
 pub const COUNT_IN_TXN: &str = "commit or roll back first";
 /// A count's end when the session that produced the result has gone.
@@ -75,6 +80,9 @@ impl TabModel {
             Engine::Mongodb | Engine::Redis | Engine::Dynamodb | Engine::S3
         ) {
             return None;
+        }
+        if let Some(reason) = self.busy() {
+            return Some(Err(reason));
         }
         let writes = if self.browses() {
             self.counted_browse(stmt)?;
@@ -168,8 +176,7 @@ impl TabModel {
             && r.plan.is_none()
             && self.key_view.is_none()
             && self.object_view.is_none()
-            && self.message_view.is_none()
-            && self.append.is_none();
+            && self.message_view.is_none();
         let same_session =
             r.epoch == self.epoch && self.connected && r.session_gen == self.session_gen;
         let free = !self.closed
@@ -177,6 +184,23 @@ impl TabModel {
             && self.export.is_none()
             && self.counting().is_none();
         (plain && same_session && free).then_some((r, r.engine?))
+    }
+
+    // Why the session cannot take a count or export now: rows still streaming in come first,
+    // since `running()` is also true while a fetch or continuation streams. `append` outlives
+    // its continuation, so only a running one is loading.
+    pub(super) fn busy(&self) -> Option<&'static str> {
+        let loading = self.paused().is_some()
+            || self.filling()
+            || self.cap.as_ref().is_some_and(|c| c.fetching)
+            || (self.running && self.append.is_some());
+        if loading {
+            Some(COUNT_LOADING)
+        } else if self.running() {
+            Some(COUNT_BUSY)
+        } else {
+            None
+        }
     }
 
     // SQLite reports a bound statement's text with NULL for each placeholder, so a run with

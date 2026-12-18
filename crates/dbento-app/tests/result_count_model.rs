@@ -2,9 +2,10 @@
 //! how it ended, and the late end a re-run drops.
 use crate::support::{fixture, init_tokio, ready, spec, wait_real};
 use dbento_app::export::file_options;
-use dbento_app::runner::{CountFailed, Event};
+use dbento_app::runner::{CountFailed, Event, RunnerTuning, StatementEnd};
 use dbento_app::tab_model::{
-    COUNT_IN_TXN, COUNT_REFUSED, COUNT_WRITES, CountState, SaveState, TabModel,
+    COUNT_BUSY, COUNT_IN_TXN, COUNT_LOADING, COUNT_REFUSED, COUNT_WRITES, CountState, SaveState,
+    TabModel,
 };
 use dbento_core::export::ExportFormat;
 use dbento_core::{Engine, TransactionMode};
@@ -15,6 +16,8 @@ const BIG: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, x); \
     WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 2500) INSERT INTO t(x) SELECT n FROM r;";
 const FIVE_K: &str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 5000) SELECT x FROM r";
 const HUGE: &str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 3000000) SELECT x FROM r";
+/// One row that takes a second or more to compute, so the statement before it ends first.
+const SLOW_ONE_ROW: &str = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 2000000) SELECT count(*) FROM r";
 
 fn model(cx: &mut TestAppContext, fx: &crate::support::Fx) -> Entity<TabModel> {
     init_tokio(cx);
@@ -349,4 +352,112 @@ fn a_save_cancels_a_running_count_and_applies_once_it_ends(cx: &mut TestAppConte
         "the save cancelled the count: {:?}",
         state(cx, &m)
     );
+}
+
+#[gpui_kit::test]
+fn count_is_off_while_a_later_statement_runs(cx: &mut TestAppContext) {
+    let fx = fixture(BIG, "read_only = true");
+    let m = model(cx, &fx);
+    m.update(cx, |m, _| m.set_max_rows(Some(1_000)));
+    let sql = format!("SELECT x FROM t; {SLOW_ONE_ROW}");
+    m.update(cx, |m, cx| m.run(sql, cx));
+    wait_real(cx, "result 0 truncated while the next runs", |cx| {
+        m.read_with(cx, |m, _| {
+            let first = m.results().first().map(|r| r.store.end());
+            let second_open = m.results().get(1).is_none_or(|r| r.store.end().is_none());
+            matches!(first, Some(Some(StatementEnd::Truncated(_)))) && m.running() && second_open
+        })
+    });
+    m.read_with(cx, |m, _| {
+        assert_eq!(
+            m.count_offer_state(0),
+            Some(Err(COUNT_BUSY)),
+            "Count waits for the run"
+        );
+        assert!(
+            m.whole_export(0).is_none(),
+            "no whole export while the run goes on"
+        );
+    });
+    assert!(
+        !m.update(cx, |m, cx| m.start_count(0, cx)),
+        "a busy run starts no count"
+    );
+    wait_real(cx, "the run", |cx| m.read_with(cx, |m, _| !m.running()));
+    m.read_with(cx, |m, _| {
+        let second = &m.results()[1];
+        assert!(
+            matches!(second.store.end(), Some(StatementEnd::Complete(_))),
+            "the later statement ran to its end: {:?}",
+            second.store.end()
+        );
+        assert_eq!(second.store.rows(), 1, "the later statement's one row");
+        assert_eq!(
+            m.count_offer_state(0),
+            Some(Ok(())),
+            "Count is offered once the run ends"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn count_is_off_while_fetch_all_loads(cx: &mut TestAppContext) {
+    let fx = fixture("", "read_only = true");
+    let m = model(cx, &fx);
+    parked(cx, &m, FIVE_K, 100);
+    m.update(cx, |m, _| m.fetch_all());
+    m.read_with(cx, |m, _| {
+        assert_eq!(
+            m.count_offer_state(0),
+            Some(Err(COUNT_LOADING)),
+            "the fetch still loads"
+        );
+    });
+    assert!(
+        !m.update(cx, |m, cx| m.start_count(0, cx)),
+        "a loading fetch starts no count"
+    );
+    wait_real(cx, "the fetch's end", |cx| {
+        m.read_with(cx, |m, _| m.results()[0].store.end().is_some())
+    });
+    m.read_with(cx, |m, _| {
+        let r = &m.results()[0];
+        assert!(
+            matches!(r.store.end(), Some(StatementEnd::Complete(_))),
+            "the fetch ran to the end: {:?}",
+            r.store.end()
+        );
+        assert_eq!(r.store.rows(), 5_000, "every row loaded");
+        assert!(
+            m.count_offer_state(0).is_none(),
+            "a complete result hides Count"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn count_is_off_at_the_first_rows_pause(cx: &mut TestAppContext) {
+    let fx = fixture("", "read_only = true");
+    init_tokio(cx);
+    let tuning = RunnerTuning {
+        first_rows: 10,
+        ..RunnerTuning::default()
+    };
+    let m = cx.new(|_| TabModel::with_tuning(spec(&fx, "lite"), tuning));
+    m.update(cx, |m, _| m.set_max_rows(None));
+    m.update(cx, |m, cx| m.run(FIVE_K.into(), cx));
+    wait_real(cx, "the first-rows pause", |cx| {
+        m.read_with(cx, |m, _| m.paused().is_some())
+    });
+    m.read_with(cx, |m, _| {
+        assert_eq!(
+            m.count_offer_state(0),
+            Some(Err(COUNT_LOADING)),
+            "rows still load"
+        );
+        assert!(
+            m.whole_export(0).is_none(),
+            "no whole export while rows load"
+        );
+    });
 }

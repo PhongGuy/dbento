@@ -51,8 +51,8 @@ mod tab_count;
 mod tab_txn;
 
 pub use tab_count::{
-    COUNT_IN_TXN, COUNT_NOT_ENFORCED, COUNT_REFUSED, COUNT_SESSION_REOPENED, COUNT_WRITES,
-    CountState,
+    COUNT_BUSY, COUNT_IN_TXN, COUNT_LOADING, COUNT_NOT_ENFORCED, COUNT_REFUSED,
+    COUNT_SESSION_REOPENED, COUNT_WRITES, CountState,
 };
 
 /// The row limits the `row-limit` button cycles through; None leaves only the memory budget.
@@ -1222,6 +1222,11 @@ impl TabModel {
     /// Some when result `stmt` came from the tab's SQL in this connection epoch on the open,
     /// unfenced session, `whole_result_export` offers it, and no export or count is running.
     pub fn whole_export(&self, stmt: usize) -> Option<WholeExport> {
+        // A continuation's rows are not its SQL's own, and a busy session would be cut by an
+        // export, so neither offers one.
+        if self.append.is_some() || self.busy().is_some() {
+            return None;
+        }
         // A browse shows its table, not its SQL's rows, so it never re-runs as an export.
         let (r, engine) = self.rerunnable(stmt).filter(|_| !self.browses())?;
         let writes = r.writes.unwrap_or(Writes::Unknown);
