@@ -249,6 +249,7 @@ mod schema_tree_view;
 mod script_open;
 mod script_save;
 mod script_targets;
+mod scroll_servers;
 mod segmented_keys;
 mod segmented_look;
 mod session;
