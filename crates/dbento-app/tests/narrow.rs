@@ -352,3 +352,54 @@ fn the_results_footer_stays_one_line_in_the_smallest_window(cx: &mut TestAppCont
     let sort = bounds(cx, o.win, "local-sort").unwrap().size.width;
     assert_eq!(sort, sort_wide, "the sort note stays collapsed");
 }
+
+// Parks `sql` at a 1,000-row cap, then ends the park as its idle expiry would.
+fn expired(cx: &mut TestAppContext, o: &support::Opened, sql: &str) {
+    let m = o.model(cx);
+    m.update(cx, |m, _| m.set_max_rows(Some(1_000)));
+    o.run(cx, sql);
+    wait_real(cx, "the park", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    m.update(cx, |m, cx| {
+        let run_id = m.run_id();
+        m.apply(dbento_app::runner::Event::ParkExpired {
+            run_id,
+            statement_timeout: false,
+        });
+        m.cancel();
+        cx.notify();
+    });
+    wait_real(cx, "the end", |cx| {
+        m.read_with(cx, |m, _| {
+            !m.running() && m.results().last().is_some_and(|r| r.store.end().is_some())
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn the_footer_text_buttons_become_whole_icons_in_the_smallest_window(cx: &mut TestAppContext) {
+    let (min_w, _) = dbento_app::app::MIN_WINDOW;
+    for (id, sql, label) in [
+        ("run-again", FIVE_K.to_owned(), "Run again with 10,000"),
+        (
+            "raise-limit",
+            format!("SELECT 1;\n{FIVE_K}"),
+            "Raise limit to 10,000",
+        ),
+    ] {
+        let o = opened(cx, "", "read_only = true", 0);
+        expired(cx, &o, &sql);
+        resize(cx, o.win, min_w, 800.);
+        let left = bounds(cx, o.win, "footer-left").unwrap();
+        let b = bounds(cx, o.win, id).unwrap();
+        assert!(
+            b.size.width <= px(28.) && b.right() <= left.right() + px(0.5),
+            "{id} {b:?} is not a whole icon inside {left:?}"
+        );
+        assert_eq!(label_of(cx, o.win, id).as_deref(), Some(label), "{id}");
+        // Widening the window brings the words back.
+        resize(cx, o.win, 1440., 900.);
+        assert!(bounds(cx, o.win, id).unwrap().size.width > px(60.), "{id}");
+    }
+}

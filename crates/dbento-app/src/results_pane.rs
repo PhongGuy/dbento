@@ -336,6 +336,24 @@ fn fetch_button(
     }
 }
 
+/// A ghost footer button reading `label`; at the last footer level (`icon_only`) only `icon`
+/// shows, with `label` as its tooltip and accessible name.
+fn footer_text_button(
+    id: &'static str,
+    icon: gpui_kit::assets::IconName,
+    label: String,
+    icon_only: bool,
+) -> Button {
+    let button = Button::new(id)
+        .ghost()
+        .xsmall()
+        .accessibility_label(label.clone());
+    match icon_only {
+        false => button.label(label),
+        true => button.icon(icon).tooltip(label),
+    }
+}
+
 /// A footer note shrunk to a 12 px icon from the second footer level, keeping its id and
 /// carrying `text` as label and tooltip.
 fn footer_glyph(
@@ -3774,20 +3792,14 @@ impl Render for ResultsPane {
                             (Some(limit), Some(all)) if limit >= all => run_again_all_label(all),
                             (limit, _) => run_again_label(limit.unwrap_or(t)),
                         };
-                        return Button::new("run-again")
-                            .ghost()
-                            .xsmall()
-                            .label(label)
+                        return footer_text_button("run-again", ui::Icons::RotateCw, label, last)
                             .on_click(move |_, _, cx| {
                                 model.update(cx, |m, cx| {
                                     m.run_again(cx);
                                 })
                             });
                     }
-                    Button::new("raise-limit")
-                        .ghost()
-                        .xsmall()
-                        .label(raise_label(t))
+                    footer_text_button("raise-limit", ui::Icons::ArrowUp, raise_label(t), last)
                         .on_click(move |_, _, cx| {
                             model.update(cx, |m, cx| {
                                 m.set_max_rows(Some(t));
