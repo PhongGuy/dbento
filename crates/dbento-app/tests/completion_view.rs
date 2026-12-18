@@ -357,6 +357,10 @@ fn the_keyboard_selection_scrolls_into_view_past_the_cap(cx: &mut TestAppContext
         })
         .unwrap();
     assert!(
+        area.size.height <= px(240.),
+        "the popup {area:?} stays within its height cap, so the last row needs a scroll"
+    );
+    assert!(
         row.top() >= area.top() && row.bottom() <= area.bottom(),
         "the selected last row {row:?} lies inside the popup {area:?}"
     );
