@@ -911,6 +911,9 @@ impl TabModel {
             self.edit_history.clear();
             self.banner = None;
             self.clear_conflicts();
+            // Not a refusal: the run after the describe is still this commit's re-run.
+            self.kept_next = kept_next;
+            self.count_next = count_next;
             self.fresh_load(cx);
             return false;
         }
