@@ -23,7 +23,10 @@ fn the_table_has_unique_keys_and_every_page_has_a_row() {
         assert!(ENTRIES.iter().any(|e| e.page == page), "{page:?} has a row");
     }
     let slugs: Vec<_> = SettingsPage::ALL.iter().map(|p| p.slug()).collect();
-    assert_eq!(slugs, ["appearance", "fonts", "keyboard", "updates"]);
+    assert_eq!(
+        slugs,
+        ["appearance", "fonts", "results", "keyboard", "updates"]
+    );
 }
 
 #[test]
@@ -35,7 +38,7 @@ fn a_blank_query_is_not_a_search() {
 #[test]
 fn matching_ignores_case_and_lists_every_page() {
     let all = search("THEME", &[]).expect("searches");
-    assert_eq!(all.len(), 4, "every page is listed");
+    assert_eq!(all.len(), 5, "every page is listed");
     assert_eq!(
         hits("THEME", &[], SettingsPage::Appearance),
         [setting("theme")]
@@ -116,4 +119,19 @@ fn settings_come_before_commands_and_counts_add_up() {
 fn no_match_gives_empty_pages() {
     let all = search("zzqqxx", &[]).expect("searches");
     assert!(all.iter().all(|p| p.hits.is_empty()));
+}
+
+#[test]
+fn scrolling_words_find_the_load_on_scroll_row() {
+    for q in ["scroll", "load more", "fetch", "infinite", "results"] {
+        assert_eq!(
+            hits(q, &[], SettingsPage::Results),
+            [setting("load-on-scroll")],
+            "{q}"
+        );
+    }
+    let e = entry("load-on-scroll").expect("a row");
+    assert_eq!(e.label, "Load rows on scroll");
+    assert!(e.description.contains("first rows"), "{}", e.description);
+    assert_eq!(SettingsPage::Results.title(), "Results");
 }
