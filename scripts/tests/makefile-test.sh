@@ -47,7 +47,7 @@ test_xwin_recipes_build_duckdb_statically_for_msvc() {
   done
 }
 
-# Only the release-style cross-build uses the runtime-shader profile; the shipping release
+# Only the release-style cross-build uses the placeholder-shader profile; the shipping release
 # profile never sees the override.
 test_xwin_build_uses_its_own_profile() {
   local got
@@ -55,10 +55,10 @@ test_xwin_build_uses_its_own_profile() {
   [[ $got == *"cargo xwin build --profile xwin-release "* ]] || fail "xwin-build: $got"
   got=$(make -s -n -C "$ROOT" xwin-check CARGO=cargo 2>&1) || true
   [[ $got == *"cargo xwin check "* && $got != *"--profile"* ]] || fail "xwin-check: $got"
-  awk '/^\[profile\.release(\.|\])/,/^$/' "$ROOT/Cargo.toml" | grep -q gpui-pre-windows \
-    && fail "the shipping release profile overrides gpui-pre-windows"
-  grep -q '^\[profile\.xwin-release\.package\.gpui-pre-windows\]' "$ROOT/Cargo.toml" \
-    || fail "no xwin-release override for gpui-pre-windows"
+  awk '/^\[profile\.release(\.|\])/,/^$/' "$ROOT/Cargo.toml" | grep -q gpui_renderer_d3d11 \
+    && fail "the shipping release profile overrides gpui_renderer_d3d11"
+  grep -q '^\[profile\.xwin-release\.package\.gpui_renderer_d3d11\]' "$ROOT/Cargo.toml" \
+    || fail "no xwin-release override for gpui_renderer_d3d11"
 }
 
 for t in $(declare -F | awk '{print $3}' | grep '^test_'); do "$t"; done

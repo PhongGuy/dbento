@@ -38,7 +38,7 @@ fn walked(cx: &mut TestAppContext) -> Opened {
     follow(cx, &o, "b", "a_id = '1'", B_A1);
     o
 }
-// gpui-pre 0.3.8 writes no accesskit disabled flag for the kit's Button, so the button is
+// GPUI 0.3.0 writes no accesskit disabled flag for the kit's Button, so the button is
 // found shown and its state read from the inspector that draws it.
 fn disabled(cx: &mut TestAppContext, o: &Opened, id: &'static str) -> bool {
     cx.run_until_parked();

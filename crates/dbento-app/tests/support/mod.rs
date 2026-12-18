@@ -894,7 +894,7 @@ impl Opened {
             && pane.read_with(cx, |p, cx| p.strip_actions(cx).enabled(id)) == Some(true)
     }
     /// Asserts strip button `id` is shown, disabled by `strip_actions`, and that a click on
-    /// it changes no staged edit, history step or save state. gpui-pre 0.3.8 writes no
+    /// it changes no staged edit, history step or save state. GPUI 0.3.0 writes no
     /// accesskit disabled flag, so the click stands in for `ElementSnapshot::disabled()`.
     pub fn assert_inert(&self, cx: &mut TestAppContext, id: &'static str) {
         assert!(present(cx, self.win, id), "{id} is shown");
