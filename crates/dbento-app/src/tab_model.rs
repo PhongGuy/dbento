@@ -891,6 +891,9 @@ impl TabModel {
     /// in progress. False when the run may not start (closed, a commit holding edits, or a
     /// stale browse that reloads its table instead).
     fn begin_run(&mut self, text: &str, start: usize, cx: &mut Context<Self>) -> bool {
+        // A commit's carries belong to the very next run; one refused here drops them.
+        let kept_next = std::mem::take(&mut self.kept_next);
+        let count_next = self.count_next.take();
         if self.closed || self.fence.is_some() || self.commit_holds_edits() {
             return false;
         }
@@ -944,9 +947,9 @@ impl TabModel {
         self.count_before = None;
         // Only the commit's own re-run checks its candidates; any other run drops them.
         self.kept.clear();
-        self.kept_check = std::mem::take(&mut self.kept_next);
+        self.kept_check = kept_next;
         // Likewise only the commit's browse re-run keeps the count it had, marked stale.
-        self.count_carry = self.count_next.take().filter(|_| self.browse.is_some());
+        self.count_carry = count_next.filter(|_| self.browse.is_some());
         self.confirm = None;
         self.paused = None;
         self.pulling = false;

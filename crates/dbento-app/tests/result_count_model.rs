@@ -745,3 +745,66 @@ fn a_pending_commit_carry_never_reaches_a_plain_run(cx: &mut TestAppContext) {
         "a plain run inherits no count"
     );
 }
+
+#[gpui_kit::test]
+fn a_carry_whose_rerun_was_refused_never_reaches_the_next_browse_run(cx: &mut TestAppContext) {
+    use dbento_app::browse::BrowseEvent;
+    use dbento_app::tab_model::Fence;
+    use std::{cell::Cell, rc::Rc};
+    let fx = fixture(BIG, "");
+    let m = model(cx, &fx);
+    // Armed, the subscriber fences the tab around the commit's re-run, so begin_run refuses it.
+    let refuse = Rc::new(Cell::new(false));
+    let armed = Rc::clone(&refuse);
+    cx.update(|cx| {
+        cx.subscribe(&m, move |m, e: &BrowseEvent, cx| {
+            if let BrowseEvent::Run(sql) = e {
+                let sql = sql.clone();
+                let fenced = armed.replace(false);
+                m.update(cx, |m, cx| {
+                    if fenced {
+                        m.set_fence(Some(Fence::Gone), cx);
+                    }
+                    m.run(sql, cx);
+                    if fenced {
+                        m.set_fence(None, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    });
+    m.update(cx, |m, cx| {
+        m.load_target(dbento_core::RelationRef::new("main", "t"), cx)
+    });
+    wait_real(cx, "an editable browse", |cx| {
+        m.read_with(cx, |m, _| m.editable() && !m.running())
+    });
+    assert!(m.update(cx, |m, cx| m.start_count(0, cx)));
+    wait_state(cx, &m, "the total", |s| {
+        matches!(s, CountState::Done { .. })
+    });
+    assert!(m.update(cx, |m, cx| m.stage_cell(0, 1, "z", cx)));
+    assert!(m.update(cx, |m, cx| m.save(cx)));
+    wait_prompt(cx, &m);
+    refuse.set(true);
+    let run = m.read_with(cx, |m, _| m.run_id());
+    m.update(cx, |m, cx| m.commit(cx));
+    wait_real(cx, "the refused re-run", |cx| {
+        m.read_with(cx, |m, _| m.edits().is_empty() && !refuse.get())
+    });
+    assert_eq!(
+        m.read_with(cx, |m, _| m.run_id()),
+        run,
+        "the fenced re-run never started"
+    );
+    assert!(m.update(cx, |m, cx| m.apply_filter("id > 10", cx)));
+    wait_real(cx, "the filtered run", |cx| {
+        m.read_with(cx, |m, _| m.run_id() > run && !m.results().is_empty())
+    });
+    assert_eq!(
+        state(cx, &m),
+        CountState::Idle,
+        "a filter change after a refused re-run inherits no count"
+    );
+}
