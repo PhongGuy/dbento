@@ -71,7 +71,8 @@ pub(crate) fn prepare(
     })
 }
 
-/// The default folder only when both levels exist and pass the checks; creates nothing.
+/// The default folder only when both levels exist and pass the checks; it creates no folder,
+/// though each check writes and removes an owner probe file.
 pub(crate) fn existing_default(base: &Path, root: &Path) -> Option<PathBuf> {
     let folder = base.join(mcp_export_key(root));
     (check_level(base).is_ok() && check_level(&folder).is_ok()).then_some(folder)
@@ -207,9 +208,14 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Creates one private level, leaving an existing one as it is for `check_level` to judge.
 fn make_private(level: &Path) -> Result<(), String> {
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    let builder = {
+        let mut b = fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b
+    };
+    #[cfg(not(unix))]
+    let builder = fs::DirBuilder::new();
     match builder.create(level) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
