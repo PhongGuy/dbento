@@ -192,6 +192,14 @@ pub(crate) async fn run_read(
 pub(crate) const REFUSED_CATEGORIES: [&str; 4] =
     ["@dangerous", "@blocking", "@scripting", "@pubsub"];
 
+/// A statement's first word upper-cased, the command a refusal names.
+pub(crate) fn command_word(sql: &str) -> String {
+    sql.split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_uppercase()
+}
+
 /// The first of the refused categories the statement's command belongs to, if any.
 pub(crate) fn refused_category(c: &Classification) -> Option<&'static str> {
     REFUSED_CATEGORIES
@@ -217,12 +225,7 @@ async fn collect(
         Some(p) => p.map_err(failed)?,
     };
     if let Some(category) = refused_category(pending.classification()) {
-        let command = pending
-            .sql()
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .to_uppercase();
+        let command = command_word(pending.sql());
         pending.skip();
         return Err(ToolError::new(
             "refused_category",

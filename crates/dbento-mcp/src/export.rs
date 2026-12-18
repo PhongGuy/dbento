@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::McpOptions;
 use crate::error::ToolError;
-use crate::query::{REFUSED_CATEGORIES, one_statement};
+use crate::query::{REFUSED_CATEGORIES, command_word, one_statement};
 use crate::server::DbentoServer;
 use crate::session::{enforcement_name, record};
 use crate::tuning::resolve_timeout;
@@ -455,13 +455,8 @@ pub(crate) fn export_failure(
         }
         _ => {}
     }
-    let command = sql
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_uppercase();
     match &e {
-        ExportError::Refused(refusal) => refused(*refusal, engine, &command),
+        ExportError::Refused(refusal) => refused(*refusal, engine, sql),
         ExportError::Execute(e) | ExportError::SessionLost(e) => {
             ToolError::from_execute_on(e, engine)
         }
@@ -472,7 +467,7 @@ pub(crate) fn export_failure(
 }
 
 /// The tool error for a statement core would not export.
-fn refused(refusal: ExportRefusal, engine: Engine, command: &str) -> ToolError {
+fn refused(refusal: ExportRefusal, engine: Engine, sql: &str) -> ToolError {
     match refusal {
         ExportRefusal::Writes => ToolError::new(
             "read_only",
@@ -481,17 +476,27 @@ fn refused(refusal: ExportRefusal, engine: Engine, command: &str) -> ToolError {
                 .to_owned(),
         ),
         ExportRefusal::NotEnforced => {
-            let why = if matches!(engine, Engine::Redis | Engine::Dynamodb | Engine::S3) {
-                "the command could not be classified as a read, so it never runs"
-            } else {
-                "this connection's read-only session is best effort, so an export never runs \
-                 on it; the user can set `read_only_user` on the connection"
+            let why = match engine {
+                Engine::Redis | Engine::Dynamodb | Engine::S3 => {
+                    "the command could not be classified as a read, so it never runs"
+                }
+                Engine::Mssql => {
+                    "this connection's read-only session is best effort, so an export never \
+                     runs on it; the user can set `read_only_user` on the connection"
+                }
+                _ => {
+                    "this connection's read-only session is best effort, so an export never \
+                     runs on it; the user can connect with a login, role or token that cannot \
+                     write"
+                }
             };
             ToolError::new("not_enforced", why.to_owned())
         }
         ExportRefusal::NoColumns => ToolError::new(
             "not_exportable",
-            "the statement returns no rows to export".to_owned(),
+            "the statement returns no columns (such as BEGIN or a PRAGMA that sets \
+             something), so there is nothing to export; a SELECT with no rows does export"
+                .to_owned(),
         ),
         ExportRefusal::ObjectRead => ToolError::new(
             "not_exportable",
@@ -503,8 +508,9 @@ fn refused(refusal: ExportRefusal, engine: Engine, command: &str) -> ToolError {
         ExportRefusal::Category(category) => ToolError::new(
             "refused_category",
             format!(
-                "`{command}` is in the server's {category} category, which `export` refuses; \
-                 walk keys with `SCAN 0 MATCH <pattern> COUNT 100` and `TYPE <key>`"
+                "`{}` is in the server's {category} category, which `export` refuses; \
+                 walk keys with `SCAN 0 MATCH <pattern> COUNT 100` and `TYPE <key>`",
+                command_word(sql)
             ),
         ),
         _ => ToolError::new("internal", refusal.to_string()),

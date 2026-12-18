@@ -139,8 +139,7 @@ pub(crate) fn sweep(folder: &Path, keep: Duration, now: SystemTime) {
 pub(crate) fn used_bytes(folder: &Path) -> u64 {
     regular_files(folder)
         .filter(|(_, name, _)| is_export_name(name) || name.starts_with(TEMP_PREFIX))
-        .map(|(_, _, meta)| meta.len())
-        .sum()
+        .fold(0u64, |total, (_, _, meta)| total.saturating_add(meta.len()))
 }
 
 /// `<stamp>-<slug>-<hex>.<ext>` and its `-truncated` twin.
