@@ -497,7 +497,7 @@ async fn pump(
     let mut script = session.read_only_script(sql, mode, params);
     let mut pending = match script.next().await {
         None => return Err(ExportError::Refused(ExportRefusal::NotOneStatement)),
-        Some(Err(e)) => return Err(execute_error(e)),
+        Some(Err(e)) => return Err(failed(e, cancel, 0)),
         Some(Ok(pending)) => pending,
     };
     if !pending.is_last().await {
