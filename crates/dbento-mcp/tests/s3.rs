@@ -17,7 +17,7 @@ fn q(text: &str) -> Value {
 }
 
 /// `[connections.ob]` on `endpoint`, signed with the harness keys, read-only, then `extra`.
-fn stub_toml(endpoint: &str, extra: &str) -> String {
+pub(crate) fn stub_toml(endpoint: &str, extra: &str) -> String {
     format!(
         "dbento = 1\n[connections.ob]\nengine = \"s3\"\nregion = \"us-east-1\"\n\
          endpoint = \"{endpoint}\"\naccess_key_id = \"{S3_ACCESS_KEY}\"\n\
@@ -26,9 +26,9 @@ fn stub_toml(endpoint: &str, extra: &str) -> String {
 }
 
 /// A loopback endpoint and how many requests it has read.
-struct Stub {
-    endpoint: String,
-    seen: Arc<AtomicUsize>,
+pub(crate) struct Stub {
+    pub(crate) endpoint: String,
+    pub(crate) seen: Arc<AtomicUsize>,
 }
 
 const DENIED: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -36,7 +36,7 @@ const DENIED: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
 
 /// An HTTP server on loopback that answers its first `answered` requests with S3's
 /// `AccessDenied` and holds every later one open without a reply.
-async fn stub(answered: usize) -> Stub {
+pub(crate) async fn stub(answered: usize) -> Stub {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let seen = Arc::new(AtomicUsize::new(0));
@@ -293,6 +293,7 @@ async fn the_listing_and_the_tools_speak_of_s3() {
             "describe_table",
             "execute",
             "explain",
+            "export",
             "get_limits",
             "list_connections",
             "list_databases",
@@ -303,8 +304,10 @@ async fn the_listing_and_the_tools_speak_of_s3() {
             "read_saved_query",
             "set_limits"
         ],
-        "no tool downloads or reaches the disk"
+        "no tool downloads an object"
     );
+    // `export` writes files but refuses `cat`; export_engines'
+    // s3_cat_is_refused_before_any_request_and_a_listing_exports holds that.
     let about = |name: &str| {
         let t = tools.iter().find(|t| t.name == name).unwrap();
         t.description.as_deref().unwrap().to_owned()

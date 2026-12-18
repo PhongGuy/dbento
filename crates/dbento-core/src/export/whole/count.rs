@@ -226,5 +226,7 @@ fn refusal(r: ExportRefusal) -> CountRefusal {
         ExportRefusal::NotOneStatement => CountRefusal::NotOneStatement,
         ExportRefusal::NoColumns | ExportRefusal::ColumnsChanged => CountRefusal::NoColumns,
         ExportRefusal::ParamsUnsupported => CountRefusal::ParamsUnsupported,
+        // Only a file export opts into these; a count never sets them.
+        ExportRefusal::Category(_) | ExportRefusal::ObjectRead => CountRefusal::NotEnforced,
     }
 }

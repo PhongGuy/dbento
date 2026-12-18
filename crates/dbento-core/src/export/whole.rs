@@ -15,7 +15,7 @@ use super::RowWritten;
 use super::{ExportError, ExportFormat, ExportOptions, ExportRefusal, ExportSummary, ExportWriter};
 use crate::session::ReadOnlyMode;
 use crate::{
-    CancelHandle, CellRef, ColumnInfo, Engine, ExecuteError, Limits, ParamValues,
+    CancelHandle, CellRef, Classification, ColumnInfo, Engine, ExecuteError, Limits, ParamValues,
     ReadOnlyEnforcement, ResultBatch, Session, Writes,
 };
 
@@ -140,6 +140,11 @@ pub struct ExportJob {
     options: ExportOptions,
     expect: Option<Vec<String>>,
     params: ParamValues,
+    no_clobber: bool,
+    private: bool,
+    cut: Option<PathBuf>,
+    refuse_categories: &'static [&'static str],
+    refuse_object_reads: bool,
     #[cfg(test)]
     sheet_rows: Option<(u32, u32)>,
     #[cfg(test)]
@@ -161,6 +166,11 @@ impl ExportJob {
             options,
             expect: None,
             params: ParamValues::default(),
+            no_clobber: false,
+            private: false,
+            cut: None,
+            refuse_categories: &[],
+            refuse_object_reads: false,
             #[cfg(test)]
             sheet_rows: None,
             #[cfg(test)]
@@ -179,6 +189,42 @@ impl ExportJob {
     /// ignores the rest. Empty binds nothing.
     pub fn with_params(mut self, params: ParamValues) -> Self {
         self.params = params;
+        self
+    }
+
+    /// Never replaces an existing file: a destination already taken is `Io(AlreadyExists)`.
+    pub fn no_clobber(mut self) -> Self {
+        self.no_clobber = true;
+        self
+    }
+
+    /// The file is created owner-only (0600 on Unix), never taking an existing file's mode.
+    pub fn private(mut self) -> Self {
+        self.private = true;
+        self
+    }
+
+    /// Stops after `rows` rows or `bytes` bytes, each cut at a row boundary.
+    pub fn with_caps(mut self, rows: u64, bytes: u64) -> Self {
+        self.options = self.options.with_caps(Some(rows), Some(bytes));
+        self
+    }
+
+    /// A result cut by a cap commits to `path` instead of the job's own path.
+    pub fn cut_to(mut self, path: impl Into<PathBuf>) -> Self {
+        self.cut = Some(path.into());
+        self
+    }
+
+    /// Refuses a command whose server ACL categories include any of `categories`.
+    pub fn refuse_categories(mut self, categories: &'static [&'static str]) -> Self {
+        self.refuse_categories = categories;
+        self
+    }
+
+    /// Refuses an S3 script that reads an object's content (`cat`), before any request.
+    pub fn refuse_object_reads(mut self) -> Self {
+        self.refuse_object_reads = true;
         self
     }
 
@@ -433,6 +479,14 @@ async fn pump(
     if session.engine() == Engine::Sqlite && names_pragma(sql) && !pragma_admitted(sql) {
         return Err(ExportError::Refused(ExportRefusal::NoColumns));
     }
+    // An object's content is refused from the text alone, so no request reaches the store.
+    if let Want::File(job) = &want
+        && job.refuse_object_reads
+        && session.engine() == Engine::S3
+        && names_object_read(sql)
+    {
+        return Err(ExportError::Refused(ExportRefusal::ObjectRead));
+    }
     // DuckDB settings outlive the re-run's rolled-back transaction, so no statement that
     // changes the session runs at all.
     #[cfg(feature = "duckdb")]
@@ -443,13 +497,18 @@ async fn pump(
     let mut script = session.read_only_script(sql, mode, params);
     let mut pending = match script.next().await {
         None => return Err(ExportError::Refused(ExportRefusal::NotOneStatement)),
-        Some(Err(e)) => return Err(execute_error(e)),
+        Some(Err(e)) => return Err(failed(e, cancel, 0)),
         Some(Ok(pending)) => pending,
     };
     if !pending.is_last().await {
         return Err(ExportError::Refused(ExportRefusal::NotOneStatement));
     }
     let class = pending.classification();
+    if let Want::File(job) = &want
+        && let Some(category) = refused_category(class, job.refuse_categories)
+    {
+        return Err(ExportError::Refused(ExportRefusal::Category(category)));
+    }
     if class.writes == Writes::Yes {
         return Err(ExportError::Refused(ExportRefusal::Writes));
     }
@@ -497,6 +556,9 @@ async fn pump(
                 columns,
                 options: job.options.clone(),
                 dest: job.path.clone(),
+                cut: job.cut.clone(),
+                no_clobber: job.no_clobber,
+                private: job.private,
                 full: Arc::clone(&full),
                 #[cfg(test)]
                 sheet_rows: job.sheet_rows,
@@ -730,6 +792,10 @@ struct WriteFile {
     columns: Vec<ColumnInfo>,
     options: ExportOptions,
     dest: PathBuf,
+    /// Where a result cut by a cap commits instead of `dest`.
+    cut: Option<PathBuf>,
+    no_clobber: bool,
+    private: bool,
     full: Arc<AtomicBool>,
     #[cfg(test)]
     sheet_rows: Option<(u32, u32)>,
@@ -741,7 +807,7 @@ impl WriteFile {
     /// Encodes batches into a temp file beside the destination and renames it over the
     /// destination on `Commit`; a hang-up without `Commit` deletes the temp file.
     fn run(self, mut rx: mpsc::Receiver<ToWriter>) -> Result<ExportSummary, ExportError> {
-        let tmp = temp_beside(&self.dest)?;
+        let tmp = temp_beside(&self.dest, self.private)?;
         let out = TempOut {
             file: tmp.as_file().try_clone()?,
             #[cfg(test)]
@@ -767,7 +833,16 @@ impl WriteFile {
                 ToWriter::Commit => {
                     let summary = writer.finish()?;
                     tmp.as_file().sync_all()?;
-                    tmp.persist(&self.dest).map_err(|e| e.error)?;
+                    let target = match (&self.cut, summary.truncated) {
+                        (Some(cut), Some(_)) => cut,
+                        _ => &self.dest,
+                    };
+                    // A failed persist hands the temp back, which deletes it as it drops.
+                    if self.no_clobber {
+                        tmp.persist_noclobber(target).map_err(|e| e.error)?;
+                    } else {
+                        tmp.persist(target).map_err(|e| e.error)?;
+                    }
                     return Ok(summary);
                 }
             }
@@ -811,21 +886,48 @@ fn folder_of(dest: &Path) -> &Path {
 }
 
 /// A `.dbento-export-` temp file beside `dest`. Its mode follows the umask as a new file's
-/// would, or copies the file it will replace, since the rename carries it over.
-fn temp_beside(dest: &Path) -> std::io::Result<NamedTempFile> {
+/// would, or copies the file it will replace, since the rename carries it over; a `private`
+/// one is owner-only and copies nothing.
+fn temp_beside(dest: &Path, private: bool) -> std::io::Result<NamedTempFile> {
     let mut builder = tempfile::Builder::new();
     builder.prefix(".dbento-export-");
+    // Off Unix there is no mode to set: the file takes its folder's access list.
+    #[cfg(not(unix))]
+    let _ = private;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        builder.permissions(std::fs::Permissions::from_mode(0o666));
+        let mode = if private { 0o600 } else { 0o666 };
+        builder.permissions(std::fs::Permissions::from_mode(mode));
     }
     let tmp = builder.tempfile_in(folder_of(dest))?;
     #[cfg(unix)]
-    if let Ok(meta) = std::fs::metadata(dest) {
+    if !private && let Ok(meta) = std::fs::metadata(dest) {
         tmp.as_file().set_permissions(meta.permissions())?;
     }
     Ok(tmp)
+}
+
+/// The first of `refuse` among the command's server ACL categories.
+pub(crate) fn refused_category(
+    class: &Classification,
+    refuse: &[&'static str],
+) -> Option<&'static str> {
+    refuse
+        .iter()
+        .copied()
+        .find(|r| class.categories.iter().any(|c| c == r))
+}
+
+/// Whether any statement of an S3 script, as the driver's own lexer reads it, is `cat`.
+/// A statement that does not lex is never run, so it reads nothing.
+pub(crate) fn names_object_read(sql: &str) -> bool {
+    crate::s3::lex::parse_script(sql).iter().any(|s| {
+        s.as_ref()
+            .ok()
+            .and_then(|s| s.words.first())
+            .is_some_and(|w| w.eq_ignore_ascii_case("cat"))
+    })
 }
 
 #[cfg(test)]
@@ -833,6 +935,9 @@ mod tests;
 
 #[cfg(test)]
 mod my_tests;
+
+#[cfg(test)]
+mod opt_in_tests;
 
 #[cfg(test)]
 #[cfg(feature = "redis")]

@@ -53,8 +53,8 @@ async fn no_tool_declares_an_output_schema() {
     let tools = server.tools().await;
     assert_eq!(
         tools.len(),
-        12,
-        "twelve tools: {:?}",
+        13,
+        "thirteen tools: {:?}",
         tools.iter().map(|t| &t.name).collect::<Vec<_>>()
     );
     for tool in &tools {
@@ -103,6 +103,10 @@ async fn every_tool_answers_with_one_fenced_text_block() {
         ),
         ("get_limits", json!({})),
         ("set_limits", json!({"max_rows": 5})),
+        (
+            "export",
+            json!({"connection": "lite", "sql": "SELECT a FROM t"}),
+        ),
     ];
     let mut listed: Vec<String> = server
         .tools()
