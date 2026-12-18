@@ -67,7 +67,8 @@ use crate::smooth_scroll::{self, Animator};
 use crate::staged::{self, GridRow, pending_label};
 use crate::status_bar::{format_elapsed, statement_label};
 use crate::tab_model::{
-    CapView, CopyKind, CountState, Expiry, SaveState, StatementResult, TabModel, raise_target,
+    AutoPause, CapView, CopyKind, CountState, Expiry, SaveState, StatementResult, TabModel,
+    raise_target,
 };
 use crate::{settings, theme, ui};
 
@@ -251,6 +252,15 @@ pub fn expiry_note(by: Expiry) -> String {
         Expiry::Idle => format!("Stream closed after {} s", PARK_AT_CAP.as_secs()),
         Expiry::StatementTimeout => "Stream closed: statement timeout".into(),
         Expiry::Released => "Stream closed so another tab could commit".into(),
+    }
+}
+
+/// The footer's `auto-load-paused` text: why reaching the end loads nothing by itself.
+pub fn auto_pause_text(p: AutoPause) -> String {
+    match p {
+        AutoPause::Rows(n) => format!("Auto-load paused at {} rows", group_digits(n)),
+        AutoPause::Memory => "Auto-load paused at half the memory budget".into(),
+        AutoPause::LocalSort => "Auto-load paused while sorted locally".into(),
     }
 }
 
@@ -544,6 +554,7 @@ impl ResultsPane {
             menu_target: Rc::clone(&menu_target),
             menu_cell: None,
             divider_hover: Default::default(),
+            scroll: ScrollHandle::new(),
         };
         let table = cx.new(|cx| {
             TableState::new(delegate, window, cx)
@@ -625,6 +636,7 @@ impl ResultsPane {
             .borrow()
             .base_handle
             .clone();
+        table.update(cx, |t, _| t.delegate_mut().scroll = scroll_handle.clone());
         let record = cx.new(|cx| RecordForm::new(model.clone(), window, cx));
         let mut pane = ResultsPane {
             model,
@@ -3450,6 +3462,16 @@ impl Render for ResultsPane {
                 }) => Some(("stopped".to_owned(), dim)),
                 _ => None,
             };
+            let auto_paused = m.auto_load_paused(ix).map(|p| {
+                let text = auto_pause_text(p);
+                div()
+                    .id("auto-load-paused")
+                    .aria_label(text.clone())
+                    .test_support()
+                    .flex_none()
+                    .text_color(dim)
+                    .child(text)
+            });
             let read_only = (m.read_only() == Some(true)).then(|| {
                 div()
                     .flex()
@@ -3672,6 +3694,7 @@ impl Render for ResultsPane {
                                 .text_color(color)
                                 .child(text)
                         }))
+                        .children(auto_paused)
                         .children(fill)
                         .children(fetch)
                         .children(resume)

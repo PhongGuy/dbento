@@ -1,11 +1,12 @@
 //! The results footer and status bar at the row cap: Fetch next, Fetch all, expiry and raise limit.
 use crate::support::{MANY, Opened, label_of, opened, present, wait_real};
 use dbento_app::results_pane::{
-    expiry_note, fetch_next_label, group_digits, raise_label, row_count, run_again_label,
+    auto_pause_text, expiry_note, fetch_next_label, group_digits, raise_label, row_count,
+    run_again_label,
 };
 use dbento_app::runner::{Event, StatementEnd, StopReason};
 use dbento_app::status_bar::truncation_text;
-use dbento_app::tab_model::{CapView, Expiry, raise_target};
+use dbento_app::tab_model::{AutoPause, CapView, Expiry, raise_target};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
 
@@ -242,4 +243,33 @@ fn an_expired_single_select_runs_again_with_the_next_limit(cx: &mut TestAppConte
         "the same SQL, not rewritten"
     );
     assert!(!present(cx, o.win, "run-again"));
+}
+
+#[test]
+fn auto_pause_texts_read_as_the_spec_says() {
+    assert_eq!(
+        auto_pause_text(AutoPause::Rows(100_000)),
+        "Auto-load paused at 100,000 rows"
+    );
+    assert_eq!(
+        auto_pause_text(AutoPause::Memory),
+        "Auto-load paused at half the memory budget"
+    );
+    assert_eq!(
+        auto_pause_text(AutoPause::LocalSort),
+        "Auto-load paused while sorted locally"
+    );
+}
+
+#[gpui_kit::test]
+fn the_footer_says_auto_load_is_paused_while_sorted_locally(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    parked(cx, &o);
+    assert!(!present(cx, o.win, "auto-load-paused"));
+    o.model(cx)
+        .update(cx, |m, cx| assert!(m.sort_loaded(0, 0, Some(true), cx)));
+    assert_eq!(
+        label_of(cx, o.win, "auto-load-paused").as_deref(),
+        Some("Auto-load paused while sorted locally")
+    );
 }

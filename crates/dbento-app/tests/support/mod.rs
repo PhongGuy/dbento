@@ -1250,3 +1250,26 @@ pub fn contrast(a: gpui_kit::Hsla, b: gpui_kit::Hsla) -> f32 {
     let (x, y) = (lum(a), lum(b));
     (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
+
+/// The active tab's result grid.
+pub fn grid_table(
+    cx: &mut TestAppContext,
+    o: &Opened,
+) -> gpui_kit::Entity<gpui_kit::component::table::TableState<dbento_app::grid::ResultsDelegate>> {
+    o.shell.read_with(cx, |s, cx| {
+        s.tab()
+            .unwrap()
+            .read(cx)
+            .results_pane()
+            .read(cx)
+            .table()
+            .clone()
+    })
+}
+/// The grid's vertical offset as last laid out; 0.0 at the top.
+pub fn grid_offset(cx: &mut TestAppContext, o: &Opened) -> f32 {
+    let t = grid_table(cx, o);
+    t.read_with(cx, |t, _| {
+        f32::from(t.vertical_scroll_handle.0.borrow().base_handle.offset().y)
+    })
+}

@@ -1,6 +1,6 @@
 //! Scrolling pulls rows; Cancel stops a parked stream; the status bar shows the session.
 use crate::support;
-use crate::support::{LONG, MANY, label_of, opened, present, wait_real};
+use crate::support::{LONG, MANY, grid_offset, grid_table, label_of, opened, present, wait_real};
 use dbento_app::results_pane::summary;
 use dbento_app::runner::{Event, StatementEnd, StopReason};
 use gpui_kit::TestAppContext;
@@ -358,4 +358,41 @@ fn a_read_parked_at_its_cap_is_not_running_and_stop_ends_it_truncated(cx: &mut T
         );
         assert_eq!(m.parked_at_cap(), None);
     });
+}
+
+#[gpui_kit::test]
+fn a_capped_result_fetches_on_a_scroll_not_on_a_render(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    let m = o.model(cx);
+    m.update(cx, |m, _| m.set_max_rows(Some(100)));
+    o.run(cx, MANY);
+    wait_real(cx, "the park at the cap", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    for _ in 0..5 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(present(cx, o.win, "result-grid"));
+    }
+    assert_eq!(
+        rows(cx, &o),
+        100,
+        "the end is in reach at the top, but nothing scrolled"
+    );
+    grid_table(cx, &o).update(cx, |t, cx| t.scroll_to_row(99, cx));
+    assert!(present(cx, o.win, "result-grid"));
+    assert_ne!(
+        grid_offset(cx, &o),
+        0.0,
+        "the grid did not scroll: is the window taller than 100 rows?"
+    );
+    wait_real(cx, "the next page", |cx| {
+        present(cx, o.win, "result-grid")
+            && rows(cx, &o) == 200
+            && m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    for _ in 0..5 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(present(cx, o.win, "result-grid"));
+    }
+    assert_eq!(rows(cx, &o), 200, "no second page without a second scroll");
 }
