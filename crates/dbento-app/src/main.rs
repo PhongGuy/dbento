@@ -71,7 +71,7 @@ fn main() {
         }
     });
     app.run(move |cx| {
-        gpui_kit::init(cx);
+        dbento_app::theme::init_kit(cx);
         dbento_app::theme::install(cx);
         dbento_app::tokio_bridge::init(cx);
         os_open::install(opens.clone(), cx);

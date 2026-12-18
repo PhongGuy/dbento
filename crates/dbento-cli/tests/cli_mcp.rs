@@ -306,7 +306,7 @@ fn the_wire_carries_only_fenced_text_and_no_schemas() {
     let tools = responses[&2]["result"]["tools"]
         .as_array()
         .expect("a tools array");
-    assert_eq!(tools.len(), 12, "{tools:?}");
+    assert_eq!(tools.len(), 13, "{tools:?}");
     for t in tools {
         assert!(t.get("outputSchema").is_none(), "an output schema: {t}");
     }
@@ -338,4 +338,35 @@ fn the_wire_carries_only_fenced_text_and_no_schemas() {
         stderr.contains("dbento mcp: client wire-test 9.9"),
         "{stderr}"
     );
+}
+
+#[tokio::test]
+async fn export_writes_under_the_state_dirs_export_folder() {
+    let ws = sqlite_ws("CREATE TABLE t(a INTEGER); INSERT INTO t VALUES (1);");
+    let state = tempfile::TempDir::new().unwrap();
+    let key = std::fs::canonicalize(ws.path())
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let policy = json!({"v": 1, "workspaces": {key: {"export": {"enabled": true}}}});
+    std::fs::write(state.path().join("ai_policy.json"), policy.to_string()).unwrap();
+    let r = calls(
+        ws.path(),
+        state.path(),
+        &["mcp"],
+        &[(
+            "export",
+            json!({"connection": "lite", "sql": "SELECT a FROM t"}),
+        )],
+    )
+    .await;
+    let b = body(&r[0]);
+    let path = std::path::PathBuf::from(b["path"].as_str().expect("a path"));
+    assert_eq!(
+        path.parent().and_then(Path::parent),
+        Some(state.path().join("mcp-exports").as_path()),
+        "{b}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"a\": 1}\n");
 }

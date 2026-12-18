@@ -16,7 +16,7 @@ pub fn init(cx: &mut TestAppContext) {
 /// [`init`], then `then` in the same update, for tests of what happens before any effect runs.
 pub fn init_then(cx: &mut TestAppContext, then: impl FnOnce(&mut gpui_kit::App)) {
     cx.update(|cx| {
-        gpui_kit::init(cx);
+        dbento_app::theme::init_kit(cx);
         dbento_app::theme::install(cx);
         cx.set_reduce_motion(true);
         then(cx);
@@ -25,7 +25,7 @@ pub fn init_then(cx: &mut TestAppContext, then: impl FnOnce(&mut gpui_kit::App))
 /// gpui-kit alone, without the theme or the keymap table, for tests of what runs before
 /// `keymap::bind`; such a test opens no window.
 pub fn init_kit_only(cx: &mut TestAppContext) {
-    cx.update(gpui_kit::init);
+    cx.update(dbento_app::theme::init_kit);
 }
 /// The tokio bridge, for tests whose runners touch real databases.
 pub fn init_tokio(cx: &mut TestAppContext) {

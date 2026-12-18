@@ -103,12 +103,19 @@ impl Global for KeymapBound {}
 struct RegistryWatched;
 impl Global for RegistryWatched {}
 
+/// Initializes gpui-kit with the layout pinned left to right. Dbento lays out left to right
+/// only, so the direction is set before the kit would read it from the system locale.
+pub fn init_kit(cx: &mut App) {
+    gpui_kit::base::LayoutDirection::Ltr.set_global(cx);
+    gpui_kit::init(cx);
+}
+
 /// Registers the bundled fonts and themes, makes the themes the kit's light and dark themes,
 /// reloads the current mode and binds the whole keymap table once per app; calling it again
 /// binds nothing more. Fonts or a theme that fail to load leave the system fonts or the kit
 /// default and log to stderr.
 pub fn install(cx: &mut App) {
-    // After gpui_kit::init, so the run keys win over the editor's own Ctrl+Enter; the table
+    // After init_kit, so the run keys win over the editor's own Ctrl+Enter; the table
     // holds the appearance and copy keys too.
     if !cx.has_global::<KeymapBound>() {
         crate::keymap::bind(cx);

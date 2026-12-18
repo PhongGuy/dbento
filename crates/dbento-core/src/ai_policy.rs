@@ -8,6 +8,11 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod export;
+pub use export::*;
+#[cfg(test)]
+mod export_tests;
+
 /// Rows a query returns when the AI names no row limit.
 pub const DEFAULT_ROWS: u64 = 100;
 /// The most rows one query may return untuned.
@@ -142,6 +147,9 @@ pub struct WorkspacePolicy {
     /// Indexed by [`Limit::slot`]; the timeout has no entry.
     ceilings: [u64; 4],
     locked: [bool; 5],
+    /// The `export` section exactly as the file held it, written back unchanged on save.
+    export_raw: Option<serde_json::Value>,
+    export: ExportPolicy,
 }
 
 impl Default for WorkspacePolicy {
@@ -151,6 +159,8 @@ impl Default for WorkspacePolicy {
             reset_at: 0,
             ceilings: [DEFAULT_ROWS, MAX_ROWS, BYTE_BUDGET, CELL_CUT],
             locked: [false; 5],
+            export_raw: None,
+            export: ExportPolicy::default(),
         }
     }
 }
@@ -201,6 +211,11 @@ impl WorkspacePolicy {
         if let Some(slot) = self.locked.get_mut(limit.slot()) {
             *slot = locked;
         }
+    }
+
+    /// The workspace's export settings; nothing here changes them, only the user's file does.
+    pub fn export(&self) -> &ExportPolicy {
+        &self.export
     }
 }
 
@@ -319,6 +334,9 @@ struct RawWorkspace {
     reset_at: u64,
     #[serde(default)]
     limits: RawLimits,
+    // Kept raw so a malformed section only turns export off, never the whole workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    export: Option<serde_json::Value>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -355,6 +373,12 @@ impl From<RawWorkspace> for WorkspacePolicy {
         let mut w = WorkspacePolicy {
             enabled: raw.enabled,
             reset_at: raw.reset_at,
+            export: raw
+                .export
+                .as_ref()
+                .map(ExportPolicy::parse)
+                .unwrap_or_default(),
+            export_raw: raw.export.take(),
             ..WorkspacePolicy::default()
         };
         for limit in Limit::ALL {
@@ -382,6 +406,7 @@ impl From<&WorkspacePolicy> for RawWorkspace {
             enabled: w.enabled,
             reset_at: w.reset_at,
             limits,
+            export: w.export_raw.clone(),
         }
     }
 }
