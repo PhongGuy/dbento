@@ -9,6 +9,7 @@ mod client_log;
 mod error;
 mod execute;
 mod explain;
+mod export;
 mod fence;
 mod query;
 mod saved;
@@ -49,6 +50,7 @@ pub struct McpOptions {
     approval_wait: Duration,
     approval_poll: Duration,
     approval_progress: Duration,
+    export_dir: Option<PathBuf>,
 }
 
 impl McpOptions {
@@ -69,6 +71,7 @@ impl McpOptions {
             approval_wait: Duration::from_secs(DEFAULT_APPROVAL_WAIT_SECS),
             approval_poll: Duration::from_millis(500),
             approval_progress: Duration::from_secs(10),
+            export_dir: None,
         }
     }
 
@@ -151,6 +154,13 @@ impl McpOptions {
     #[doc(hidden)]
     pub fn approval_progress(mut self, every: Duration) -> Self {
         self.approval_progress = every;
+        self
+    }
+
+    /// Write `export` files under `<dir>/<workspace key>`; unset, `export` answers
+    /// `export_unavailable`.
+    pub fn export_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.export_dir = Some(dir.into());
         self
     }
 }

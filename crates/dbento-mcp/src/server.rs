@@ -489,6 +489,12 @@ impl DbentoServer {
         self.options.approval_progress
     }
 
+    /// The base folder for the per-workspace export folders, when `export` may write at all.
+    #[expect(dead_code, reason = "the export tool uses it next")]
+    pub(crate) fn export_dir(&self) -> Option<&std::path::Path> {
+        self.options.export_dir.as_deref()
+    }
+
     /// Whether `name` is visible to the client; an unexposed connection looks nonexistent.
     /// Exposing a parent exposes each of its children `parent/database`, not the reverse.
     pub(crate) fn exposed(&self, name: &str) -> bool {
