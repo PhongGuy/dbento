@@ -891,6 +891,9 @@ fn folder_of(dest: &Path) -> &Path {
 fn temp_beside(dest: &Path, private: bool) -> std::io::Result<NamedTempFile> {
     let mut builder = tempfile::Builder::new();
     builder.prefix(".dbento-export-");
+    // Off Unix there is no mode to set: the file takes its folder's access list.
+    #[cfg(not(unix))]
+    let _ = private;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
