@@ -10,7 +10,7 @@ use dbento_app::runner::{
 };
 use dbento_core::ParamValues;
 use dbento_core::export::{
-    CountError, CountJob, CountSummary, ExportFormat, ExportOptions, ExportSummary,
+    CountError, CountJob, CountSummary, ExportError, ExportFormat, ExportOptions, ExportSummary,
 };
 
 /// 3,000,000 rows: a count of it is still streaming when a test cancels it.
@@ -203,57 +203,73 @@ async fn a_run_cancels_the_count_then_runs() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_export_during_a_count_is_refused_and_the_count_finishes() {
+    // HUGE outlives the refusal, so the count is provably live when the export lands; its own
+    // Cancel then ends it, which shows the refused export never cut it.
     let fx = fixture("", "");
     let r = spawn_on(&here(), spec(&fx, "lite"));
+    let ev = r.events();
     let session_gen = connect(&r).await;
-    r.send(count(1, session_gen, MID));
+    r.send(count(1, session_gen, HUGE));
     progressed(&r, 1).await;
     let out = fx.dir.path().join("all.csv");
     r.send(export(2, session_gen, MANY, &out));
-    let (seen, _) = until_event(&r.events(), |e| {
-        matches!(e, Event::CountDone { count_id: 1, .. })
-    })
-    .await;
+    let (refused, _) =
+        until_event(&ev, |e| matches!(e, Event::ExportDone { export_id: 2, .. })).await;
     assert!(
-        matches!(export_done_with(&seen, 2), Some(Err(ExportFailed::Busy))),
-        "{seen:?}"
+        matches!(export_done_with(&refused, 2), Some(Err(ExportFailed::Busy))),
+        "{refused:?}"
     );
-    assert_eq!(
-        done_with(&seen, 1)
-            .and_then(|r| r.as_ref().ok())
-            .map(|s| s.rows),
-        Some(300_000),
-        "{seen:?}"
+    assert!(
+        done_with(&refused, 1).is_none(),
+        "the count was still running when the export was refused: {refused:?}"
+    );
+    progressed(&r, 1).await;
+    r.send(Command::CancelCount { count_id: 1 });
+    let (seen, _) = until_event(&ev, |e| matches!(e, Event::CountDone { count_id: 1, .. })).await;
+    assert!(
+        cancelled(done_with(&seen, 1)),
+        "only its own Cancel ended the count: {seen:?}"
     );
     assert!(!out.exists(), "the refused export wrote no file");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_count_during_an_export_is_refused_and_the_export_finishes() {
+    // HUGE outlives the refusal, so the export is provably live when the count lands; its own
+    // Cancel then ends it, which shows the refused count never cut it.
     let fx = fixture("", "");
     let r = spawn_on(&here(), spec(&fx, "lite"));
+    let ev = r.events();
     let session_gen = connect(&r).await;
-    let out = fx.dir.path().join("mid.csv");
-    r.send(export(1, session_gen, MID, &out));
-    until_event(&r.events(), |e| {
+    let out = fx.dir.path().join("huge.csv");
+    r.send(export(1, session_gen, HUGE, &out));
+    until_event(&ev, |e| {
         matches!(e, Event::ExportProgress { export_id: 1, .. })
     })
     .await;
     r.send(count(2, session_gen, "SELECT 1"));
-    let (seen, _) = until_event(&r.events(), |e| {
-        matches!(e, Event::ExportDone { export_id: 1, .. })
+    let (refused, _) =
+        until_event(&ev, |e| matches!(e, Event::CountDone { count_id: 2, .. })).await;
+    assert!(
+        matches!(done_with(&refused, 2), Some(Err(CountFailed::Busy))),
+        "{refused:?}"
+    );
+    assert!(
+        export_done_with(&refused, 1).is_none(),
+        "the export was still running when the count was refused: {refused:?}"
+    );
+    until_event(&ev, |e| {
+        matches!(e, Event::ExportProgress { export_id: 1, .. })
     })
     .await;
+    r.send(Command::CancelExport { export_id: 1 });
+    let (seen, _) = until_event(&ev, |e| matches!(e, Event::ExportDone { export_id: 1, .. })).await;
     assert!(
-        matches!(done_with(&seen, 2), Some(Err(CountFailed::Busy))),
-        "{seen:?}"
-    );
-    assert_eq!(
-        export_done_with(&seen, 1)
-            .and_then(|r| r.as_ref().ok())
-            .map(|s| s.rows),
-        Some(300_000),
-        "{seen:?}"
+        matches!(
+            export_done_with(&seen, 1),
+            Some(Err(ExportFailed::Export(ExportError::Cancelled { rows }))) if *rows > 0
+        ),
+        "only its own Cancel ended the export: {seen:?}"
     );
 }
 
