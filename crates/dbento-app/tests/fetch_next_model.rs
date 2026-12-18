@@ -410,3 +410,39 @@ fn auto_load_pauses_while_sorted_locally(cx: &mut TestAppContext) {
         assert_eq!(m.scroll_load(0), Some(ScrollLoad::Fetch));
     });
 }
+
+#[gpui_kit::test]
+fn a_user_stop_at_the_cap_never_reads_as_superseded(cx: &mut TestAppContext) {
+    let (fx, dir) = (fixture("", ""), tempfile::tempdir().unwrap());
+    let (m, _) = capped(cx, &fx, dir.path(), LONG_PARK);
+    park(cx, &m);
+    m.update(cx, |m, _| m.cancel());
+    ended(cx, &m);
+    wait_real(cx, "the run's end", |cx| {
+        m.read_with(cx, |m, _| !m.running())
+    });
+    m.read_with(cx, |m, _| {
+        assert_eq!(m.cap_view(0), Some(CapView::Ended { expired: None }));
+        assert!(!m.can_run_again(), "a Stop is the user's no to more rows");
+    });
+}
+
+#[gpui_kit::test]
+fn a_stop_then_count_at_the_cap_stays_a_user_stop(cx: &mut TestAppContext) {
+    // Read-only: the Stop fires the cancel at once and never sets `stopping`.
+    let (fx, dir) = (
+        fixture("", "read_only = true"),
+        tempfile::tempdir().unwrap(),
+    );
+    let (m, _) = capped(cx, &fx, dir.path(), LONG_PARK);
+    park(cx, &m);
+    m.update(cx, |m, cx| {
+        m.cancel();
+        // Whether or not the count is offered now, the Stop was first.
+        let _ = m.start_count(0, cx);
+    });
+    ended(cx, &m);
+    m.read_with(cx, |m, _| {
+        assert_eq!(m.cap_view(0), Some(CapView::Ended { expired: None }))
+    });
+}

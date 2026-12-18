@@ -252,6 +252,7 @@ pub fn expiry_note(by: Expiry) -> String {
         Expiry::Idle => format!("Stream closed after {} s", PARK_AT_CAP.as_secs()),
         Expiry::StatementTimeout => "Stream closed: statement timeout".into(),
         Expiry::Released => "Stream closed so another tab could commit".into(),
+        Expiry::Superseded => "Stream closed for Count/Export".into(),
     }
 }
 

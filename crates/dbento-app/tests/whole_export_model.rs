@@ -1,10 +1,13 @@
 //! The tab tracks one whole-result export: which results offer it, its progress, and how it ended.
 use crate::support::{fixture, init_tokio, ready, spec, wait_real};
 use dbento_app::export::{ExportEnd, SESSION_REOPENED, file_options, whole_export_notice};
-use dbento_app::tab_model::{Fence, SWITCH_WHILE_RUNNING, SwitchBlocked, TabModel};
+use dbento_app::runner::Event;
+use dbento_app::tab_model::{
+    CapView, Expiry, Fence, SWITCH_WHILE_RUNNING, SwitchBlocked, TabModel,
+};
 use dbento_core::export::{ExportFormat, ExportRefusal, InsertTarget};
 use dbento_core::{
-    Engine, ExplainMode, ParamName, ParamValue, ParamValues, RelationRef, explain_request,
+    Engine, ExplainMode, Outcome, ParamName, ParamValue, ParamValues, RelationRef, explain_request,
 };
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
@@ -426,4 +429,77 @@ fn a_whole_export_binds_the_values_of_the_run_that_produced_it(cx: &mut TestAppC
         assert!(matches!(end, ExportEnd::Done { .. }), "{end:?}");
         assert_eq!(std::fs::read_to_string(&out).unwrap(), want, "{name}");
     }
+}
+
+#[gpui_kit::test]
+fn an_export_of_a_parked_query_closes_its_stream_as_superseded(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let m = model(cx, &fx);
+    let _out = exporting_huge(cx, &m, &fx, "huge.csv");
+    m.read_with(cx, |m, _| {
+        assert_eq!(
+            m.cap_view(0),
+            Some(CapView::Ended {
+                expired: Some(Expiry::Superseded)
+            })
+        );
+        assert!(!m.can_run_again(), "nothing re-runs beside the export");
+    });
+    m.update(cx, |m, _| m.cancel_export());
+    wait_real(cx, "the export's end", |cx| {
+        m.read_with(cx, |m, _| m.exporting().is_none())
+    });
+    m.read_with(cx, |m, _| assert!(m.can_run_again()));
+}
+
+#[gpui_kit::test]
+fn an_export_sent_while_fetching_stays_superseded_when_the_fetch_parks_late(
+    cx: &mut TestAppContext,
+) {
+    let fx = fixture(T, "");
+    let m = model(cx, &fx);
+    m.update(cx, |m, _| m.set_max_rows(Some(1_000)));
+    m.update(cx, |m, cx| m.run(HUGE.into(), cx));
+    wait_real(cx, "the park", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    let out = fx.dir.path().join("late.csv");
+    m.update(cx, |m, cx| {
+        m.fetch_next();
+        assert_eq!(m.cap_view(0), Some(CapView::Fetching));
+        assert!(
+            m.start_export(
+                0,
+                ExportFormat::Csv,
+                out,
+                file_options(Engine::Sqlite, false),
+                cx
+            ),
+            "a fetching result exports"
+        );
+        // The Fetch reached the cap before the runner read the Export.
+        m.apply(Event::ParkedAtCap {
+            run_id: m.run_id(),
+            stmt: 0,
+            outcome: Outcome::complete(2_000),
+            elapsed: std::time::Duration::from_millis(1),
+        });
+    });
+    wait_real(cx, "the run", |cx| m.read_with(cx, |m, _| !m.running()));
+    m.update(cx, |m, _| m.cancel_export());
+    wait_real(cx, "the export's end", |cx| {
+        m.read_with(cx, |m, _| m.exporting().is_none())
+    });
+    m.read_with(cx, |m, _| {
+        assert_eq!(
+            m.cap_view(0),
+            Some(CapView::Ended {
+                expired: Some(Expiry::Superseded)
+            })
+        );
+        assert!(
+            m.can_run_again(),
+            "the export closed the stream, not the user"
+        );
+    });
 }

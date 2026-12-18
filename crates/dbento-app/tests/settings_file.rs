@@ -23,6 +23,7 @@ fn the_defaults_are_the_bundled_fonts_and_system() {
     assert_eq!(s.editor_font, font("JetBrains Mono", 12));
     assert_eq!(s.grid_font, font("JetBrains Mono", 12));
     assert_eq!(s.density, Density::Default);
+    assert!(s.load_on_scroll);
     assert!(s.extra().is_empty());
     assert_eq!(
         serde_json::to_value(&s).unwrap(),
@@ -32,7 +33,8 @@ fn the_defaults_are_the_bundled_fonts_and_system() {
             "editor_font": { "family": "JetBrains Mono", "size": 12 },
             "grid_font": { "family": "JetBrains Mono", "size": 12 },
             "density": "default",
-            "check_for_updates": true
+            "check_for_updates": true,
+            "load_on_scroll": true
         })
     );
 }
@@ -159,4 +161,24 @@ fn an_unreadable_file_is_left_alone_and_not_writable() {
     assert!(l.recovered.is_some());
     assert!(!l.writable);
     assert!(path.is_dir(), "the unreadable entry stays where it is");
+}
+
+#[test]
+fn load_on_scroll_defaults_on_and_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let partial = load(
+        &file(dir.path(), r#"{"density":"compact"}"#),
+        Appearance::System,
+    );
+    assert!(partial.settings.load_on_scroll);
+    let off = load(
+        &file(dir.path(), r#"{"load_on_scroll":false}"#),
+        Appearance::System,
+    )
+    .settings;
+    assert!(!off.load_on_scroll);
+    assert_eq!(
+        serde_json::to_value(&off).unwrap()["load_on_scroll"],
+        json!(false)
+    );
 }
