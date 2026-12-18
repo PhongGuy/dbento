@@ -14,6 +14,7 @@ use dbento_core::{
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -30,6 +31,7 @@ use crate::proxy_form::{
     PROXY_NOTE, PROXY_PASSWORD_AGAIN, PROXY_SSH_NOTE, PROXY_USER_NEEDED, ProxyField, ProxyTyped,
     password_again, proxy_shown, proxy_spec,
 };
+use crate::scroll::ScrollArea as _;
 use crate::sidebar::{color_name, engine_icon, tag_color};
 use crate::ssh_form::{
     SSH_PLAINTEXT_NOTE, SshAuthChoice, SshField, SshTyped, identity_warning, shows_passphrase,
@@ -2156,8 +2158,8 @@ impl ConnectionForm {
                         .border_color(border)
                         .rounded(radius)
                         .max_h(px(SUGGESTION_HEIGHT * MAX_SUGGESTIONS as f32 + 4.))
-                        .overflow_y_scroll()
-                        .children(checks),
+                        .children(checks)
+                        .scrolls(ScrollbarAxis::Vertical),
                 )
                 .into_any_element(),
         );
@@ -2299,8 +2301,8 @@ impl ConnectionForm {
                 .rounded(radius)
                 .bg(bg)
                 .max_h(px(SUGGESTION_HEIGHT * MAX_SUGGESTIONS as f32 + 4.))
-                .overflow_y_scroll()
-                .children(rows),
+                .children(rows)
+                .scrolls(ScrollbarAxis::Vertical),
         )
     }
 
@@ -2725,9 +2727,9 @@ impl Render for ConnectionForm {
             .flex_none()
             .h(px(TEST_LINE_HEIGHT))
             .px_4()
-            .overflow_y_scroll()
             .children(error)
-            .children(result);
+            .children(result)
+            .scrolls(ScrollbarAxis::Vertical);
         let delete = self.previous.is_some().then(|| {
             Button::new("conn-delete")
                 .h(px(32.))
@@ -2796,12 +2798,12 @@ impl Render for ConnectionForm {
                     .test_support()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
                     .gap_3()
                     .px_4()
                     .pt_3()
                     .pb_4()
-                    .children(sections),
+                    .children(sections)
+                    .scrolls(ScrollbarAxis::Vertical),
             )
             .child(result)
             .child(footer)

@@ -5,6 +5,7 @@
 
 use dbento_core::{FkDirection, RelationRef};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -19,6 +20,7 @@ use crate::keymap::{
 use crate::query_tab::QueryTab;
 use crate::record::{key_text, record_at, record_fields, references};
 use crate::record_form::RecordForm;
+use crate::scroll::ScrollArea as _;
 use crate::shell::panel_box;
 use crate::staged::{GridRow, edit_value};
 use crate::tab_model::SaveState;
@@ -531,10 +533,10 @@ impl Render for Inspector {
                         .flex_col()
                         .flex_1()
                         .min_h_0()
-                        .overflow_y_scroll()
                         .px_3()
                         .gap_1()
-                        .children(rows),
+                        .children(rows)
+                        .scrolls(ScrollbarAxis::Vertical),
                 )
         });
         let button = |id: &'static str, icon, label: &'static str, act: Act| {
