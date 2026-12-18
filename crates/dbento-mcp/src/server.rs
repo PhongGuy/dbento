@@ -836,8 +836,8 @@ impl DbentoServer {
                        with `--approval-wait 0` answers `approval_required` with a \
                        `request_id` at once; ask the user to approve it, then retry the \
                        identical call. Cancelling the call while it waits runs nothing and \
-                       closes the request. It answers `connection_changed` \
-                       with a new request when the connection's target or session settings \
+                       closes the request unless another call still waits on it. It \
+                       answers `connection_changed` with a new request when the connection's target or session settings \
                        changed since the approval. Reads go through `query`; \
                        transaction control and read-only connections are refused. A call \
                        cancelled after its statement committed still answers `cancelled`, \

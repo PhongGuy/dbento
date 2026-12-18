@@ -409,7 +409,7 @@ fn denied_then_changed(name: &str, old: &str, display: &str) -> ToolError {
 fn cancelled_while_waiting(id: &str) -> ToolError {
     ToolError::new(
         "cancelled",
-        format!("cancelled while waiting for approval of request {id}; nothing ran and the request closed"),
+        format!("cancelled while waiting for approval of request {id}; nothing ran, and the request closes unless another call still waits on it"),
     )
     .with_request_id(id)
 }
@@ -459,7 +459,7 @@ mod tests {
         assert_eq!(
             e.message(),
             format!(
-                "cancelled while waiting for approval of request {ID}; nothing ran and the request closed"
+                "cancelled while waiting for approval of request {ID}; nothing ran, and the request closes unless another call still waits on it"
             )
         );
     }
