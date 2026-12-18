@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use dbento_core::{
     ApprovalRequest, ApprovalStore, ApprovalTarget, Color, Decision, Unguarded, Verdict, Workspace,
@@ -297,20 +297,23 @@ pub fn approve_is_danger(production: bool, unguarded: &[Unguarded]) -> bool {
     production || !unguarded.is_empty()
 }
 
-/// The notice shown once an Approve is recorded: the AI must retry the call to run it.
+/// The notice shown once an Approve is recorded: a waiting call runs it, otherwise the AI retries.
 pub fn approved_notice() -> Notice {
     Notice {
-        text: "Approved. Ask your AI to retry the same call.".to_owned(),
+        text:
+            "Approved. A waiting AI call runs it now; otherwise ask your AI to retry the same call."
+                .to_owned(),
         kind: NoticeKind::Success,
     }
 }
 
-/// The notice shown once a Deny is recorded: the AI learns of it, and of any reason, on its next call.
+/// The notice shown once a Deny is recorded: a waiting call learns of it, and of any reason, at
+/// once; otherwise the AI does on its next call.
 pub fn denied_notice(reason_given: bool) -> Notice {
     let text = if reason_given {
-        "Denied. Your AI sees your reason on its next try."
+        "Denied. Your AI gets your reason now, or on its next try."
     } else {
-        "Denied. Your AI is told no on its next try."
+        "Denied. Your AI is told no now, or on its next try."
     };
     Notice {
         text: text.to_owned(),
@@ -323,15 +326,58 @@ pub fn denied_notice(reason_given: bool) -> Notice {
 pub fn answered_elsewhere_notice(verdict: Verdict) -> Notice {
     let (text, kind) = match verdict {
         Verdict::Approved => (
-            "Already approved in another window. Ask your AI to retry the same call.",
+            "Already approved in another window. A waiting AI call runs it now; otherwise ask your AI to retry the same call.",
             NoticeKind::Success,
         ),
         Verdict::Denied => ("Already denied in another window.", NoticeKind::Info),
+        Verdict::Withdrawn => (
+            "The AI stopped waiting, so the request closed. If it asks again, a new request appears.",
+            NoticeKind::Info,
+        ),
         Verdict::Unknown | _ => ("Already answered in another window.", NoticeKind::Info),
     };
     Notice {
         text: text.to_owned(),
         kind,
+    }
+}
+
+/// The notice for an answer that lost to the AI giving up: the request had already closed.
+pub fn too_late_notice() -> Notice {
+    Notice {
+        text: "Too late: the AI stopped waiting and the request closed.".to_owned(),
+        kind: NoticeKind::Info,
+    }
+}
+
+/// What the countdown reads once the waiting call's deadline has passed.
+pub const CLOSING: &str = "Closing...";
+
+/// How long a waiting AI call has left, as the dialog and panel show it.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Countdown {
+    /// Time left as `m:ss`, rounded up so a call never reads 0:00 while it still waits.
+    Left(String),
+    /// The deadline has passed; the request closes on the AI's side.
+    Done,
+}
+
+/// The time left from `now` until `until`; a deadline at or before `now` is `Done`.
+pub fn countdown(until: SystemTime, now: SystemTime) -> Countdown {
+    let left = until.duration_since(now).unwrap_or_default();
+    if left.is_zero() {
+        return Countdown::Done;
+    }
+    let secs = left.as_millis().div_ceil(1000);
+    Countdown::Left(format!("{}:{:02}", secs / 60, secs % 60))
+}
+
+/// "The AI is waiting for your answer: m:ss", or `CLOSING` once done.
+pub fn countdown_line(c: &Countdown) -> String {
+    match c {
+        Countdown::Left(left) => format!("The AI is waiting for your answer: {left}"),
+        Countdown::Done => CLOSING.to_owned(),
     }
 }
 

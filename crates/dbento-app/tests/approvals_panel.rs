@@ -306,7 +306,7 @@ fn an_approval_waits_then_reads_ran_once_the_ai_retries(cx: &mut TestAppContext)
     assert!(!present(cx, s.win, ("approvals-pending", 0usize)));
     assert_eq!(
         decided(cx, &s).as_deref(),
-        Some("calm \u{B7} c.db \u{B7} INSERT INTO t VALUES (1) \u{B7} waiting for retry")
+        Some("calm \u{B7} c.db \u{B7} INSERT INTO t VALUES (1) \u{B7} waiting for the AI")
     );
     assert_eq!(store(&s).claim(r.id()).unwrap(), Claim::Granted);
     tick(cx);
@@ -357,7 +357,7 @@ fn an_expired_reading_waits_one_tick_for_the_marker(cx: &mut TestAppContext) {
     tick(cx);
     assert_eq!(
         decided(cx, &s).as_deref(),
-        Some("calm \u{B7} c.db \u{B7} INSERT INTO t VALUES (1) \u{B7} waiting for retry")
+        Some("calm \u{B7} c.db \u{B7} INSERT INTO t VALUES (1) \u{B7} waiting for the AI")
     );
     let ms = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -553,5 +553,32 @@ fn a_pending_row_shows_hidden_characters_in_its_target_as_escapes(cx: &mut TestA
     assert_eq!(
         label_of(cx, s.win, ("approvals-pending", 0usize)).as_deref(),
         Some("calm \u{B7} c\\u{202e}.db \u{B7} INSERT INTO t VALUES (1)")
+    );
+}
+
+#[gpui_kit::test]
+fn a_request_closed_for_no_response_reads_no_response(cx: &mut TestAppContext) {
+    support::init(cx);
+    let win = cx.add_window(|_, cx| ApprovalsPanel::with_cli(CliPath::Bare, cx));
+    let r = ApprovalRequest::new(
+        Path::new("/w"),
+        "calm",
+        crate::support::approval_target(Path::new("/w"), "calm"),
+        SQL,
+        Writes::Yes,
+        vec![],
+    );
+    win.update(cx, |p, _, cx| {
+        p.set(
+            Vec::new(),
+            vec![Decided::new(r.clone(), Outcome::NoResponse)],
+            None,
+            cx,
+        )
+    })
+    .unwrap();
+    assert_eq!(
+        label_of(cx, win.into(), ("approvals-decided", 0usize)).as_deref(),
+        Some("calm \u{B7} x.db \u{B7} INSERT INTO t VALUES (1) \u{B7} no response")
     );
 }

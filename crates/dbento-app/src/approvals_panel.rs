@@ -34,6 +34,8 @@ pub enum Outcome {
     Denied,
     /// The user approved it; the grant's last reading.
     Granted(GrantState),
+    /// The AI stopped waiting before an answer landed, so the request closed.
+    NoResponse,
 }
 
 impl Outcome {
@@ -111,7 +113,8 @@ impl ApprovalsPanel {
 fn outcome_word(o: Outcome) -> &'static str {
     match o {
         Outcome::Denied => "denied",
-        Outcome::Granted(GrantState::Waiting) => "waiting for retry",
+        Outcome::NoResponse => "no response",
+        Outcome::Granted(GrantState::Waiting) => "waiting for the AI",
         Outcome::Granted(GrantState::Ran) => "ran",
         Outcome::Granted(_) => "expired",
     }
