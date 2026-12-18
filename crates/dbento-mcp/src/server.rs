@@ -447,6 +447,24 @@ impl DbentoServer {
         self.options.approvals_dir.as_deref()
     }
 
+    /// How long `execute` waits for the user's answer.
+    #[expect(dead_code, reason = "read by the wait loop, which is not built yet")]
+    pub(crate) fn approval_wait(&self) -> Duration {
+        self.options.approval_wait
+    }
+
+    /// How often a waiting `execute` looks for the answer.
+    #[expect(dead_code, reason = "read by the wait loop, which is not built yet")]
+    pub(crate) fn approval_poll(&self) -> Duration {
+        self.options.approval_poll
+    }
+
+    /// How often a waiting `execute` reports progress.
+    #[expect(dead_code, reason = "read by the wait loop, which is not built yet")]
+    pub(crate) fn approval_progress(&self) -> Duration {
+        self.options.approval_progress
+    }
+
     /// Whether `name` is visible to the client; an unexposed connection looks nonexistent.
     /// Exposing a parent exposes each of its children `parent/database`, not the reverse.
     pub(crate) fn exposed(&self, name: &str) -> bool {
