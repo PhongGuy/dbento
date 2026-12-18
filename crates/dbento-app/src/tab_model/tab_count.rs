@@ -323,12 +323,13 @@ impl TabModel {
 
     // Why the session cannot take a count or export now: rows still streaming in come first,
     // since `running()` is also true while a fetch or continuation streams. `append` outlives
-    // its continuation, so only a running one is loading.
+    // its continuation, and a continuation parked at its cap is idle, so only one `running()`
+    // still streams is loading.
     pub(super) fn busy(&self) -> Option<&'static str> {
         let loading = self.paused().is_some()
             || self.filling()
             || self.cap.as_ref().is_some_and(|c| c.fetching)
-            || (self.running && self.append.is_some());
+            || (self.running() && self.append.is_some());
         if loading {
             Some(COUNT_LOADING)
         } else if self.running() {

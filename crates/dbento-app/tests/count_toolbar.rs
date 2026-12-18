@@ -1,10 +1,12 @@
 //! The toolbar's Count: which state it shows for the shown result and what its tooltip says.
 use crate::support::{
-    Opened, click_id, fixture, init_tokio, label_of, launched, opened, present, spec, wait_real,
+    Opened, browsing, click_id, fixture, init_tokio, label_of, launched, opened, present, spec,
+    wait_real,
 };
 use dbento_app::export::file_options;
 use dbento_app::palette::PaletteCommand;
 use dbento_app::query_tab::count_tool_tip;
+use dbento_app::runner::RunnerTuning;
 use dbento_app::tab_model::{
     COUNT_ALL_LOADED, COUNT_BUSY, COUNT_EXPORTING, COUNT_FENCED, COUNT_LOADING, COUNT_NO_RESULT,
     COUNT_NOTHING, COUNT_RERUN, CountState, CountTool, EarlierCount, Fence, TabModel,
@@ -166,6 +168,69 @@ fn loading_and_a_busy_run_are_off_with_why(cx: &mut TestAppContext) {
         })
     });
     assert_eq!(tool(cx, &m, Some(0)), CountTool::Off(COUNT_BUSY));
+}
+
+#[gpui_kit::test]
+fn a_browse_continued_by_key_and_parked_again_counts_again(cx: &mut TestAppContext) {
+    const KEYED: &str = "CREATE TABLE k(id INTEGER PRIMARY KEY); \
+        WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 2500) \
+        INSERT INTO k SELECT x FROM r;";
+    let fx = fixture(KEYED, "");
+    let tuning = RunnerTuning {
+        first_rows: 100_000,
+        park_at_cap: Duration::from_secs(30),
+        ..RunnerTuning::default()
+    };
+    let m = browsing(cx, &fx, "k", tuning, "");
+    wait_real(cx, "the park", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    assert!(
+        m.update(cx, |m, cx| m.start_count(0, cx)),
+        "the park counts"
+    );
+    wait_real(cx, "the count and the closed stream", |cx| {
+        m.read_with(cx, |m, _| {
+            matches!(m.results()[0].count, CountState::Done { .. })
+                && !m.running()
+                && m.continuation().is_some()
+        })
+    });
+    assert!(
+        m.update(cx, |m, cx| m.continue_browse(cx)),
+        "Fetch next continues by key"
+    );
+    wait_real(cx, "the continuation's park", |cx| {
+        m.read_with(cx, |m, _| {
+            m.parked_at_cap().is_some() && m.results()[0].store.rows() == 2_000
+        })
+    });
+    assert!(
+        matches!(
+            tool(cx, &m, Some(0)),
+            CountTool::Ready {
+                ix: 0,
+                closes: Some(0),
+                done: Some(EarlierCount { rows: 2_500, .. })
+            }
+        ),
+        "an idle parked continuation counts again and says it closes the stream: {:?}",
+        tool(cx, &m, Some(0))
+    );
+    // The tooltip's warning holds: the second count closes the continuation's stream too.
+    assert!(
+        m.update(cx, |m, cx| m.start_count(0, cx)),
+        "the count starts"
+    );
+    wait_real(cx, "the second count and the closed stream", |cx| {
+        m.read_with(cx, |m, _| {
+            matches!(m.results()[0].count, CountState::Done { rows: 2_500, .. })
+                && !m.running()
+                && m.parked_at_cap().is_none()
+                && m.continuation().is_some()
+        })
+    });
+    assert_eq!(m.read_with(cx, |m, _| m.results()[0].store.rows()), 2_000);
 }
 
 #[gpui_kit::test]
