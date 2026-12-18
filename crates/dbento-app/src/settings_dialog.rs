@@ -482,6 +482,7 @@ impl SettingsView {
             "density" => self.density_control(window, cx).into_any_element(),
             "keymap-file" => self.keymap_file_control(cx),
             "keymap-problems" => Self::keymap_problems_control(cx),
+            "load-on-scroll" => self.load_on_scroll_control(cx),
             "check-updates" => self.check_updates_control(cx),
             "check-now" => Self::check_now_control(cx),
             _ => div().into_any_element(),
@@ -898,6 +899,19 @@ impl SettingsView {
             .when(narrow, |d| d.py_1())
             .child(head)
             .children(area.note)
+            .into_any_element()
+    }
+
+    // The switch for loading more rows when a grid is scrolled to its end.
+    fn load_on_scroll_control(&self, cx: &mut Context<Self>) -> AnyElement {
+        let store = self.store.clone();
+        Checkbox::new("settings-load-on-scroll")
+            .accessibility_label("Load rows on scroll")
+            .checked(self.store.read(cx).get().load_on_scroll)
+            .on_click(move |checked: &bool, _, cx| {
+                let on = *checked;
+                store.update(cx, |s, cx| s.change(cx, |v| v.load_on_scroll = on));
+            })
             .into_any_element()
     }
 

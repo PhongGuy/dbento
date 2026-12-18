@@ -562,3 +562,27 @@ fn escape_clears_the_query_and_the_font_list_keeps_it(cx: &mut TestAppContext) {
     assert_eq!(d.view.read_with(cx, |v, _| v.open_picker()), None);
     assert_eq!(query(cx, &d), "font", "the list's Escape leaves the query");
 }
+
+#[gpui_kit::test]
+fn the_results_page_turns_load_on_scroll_off_and_on(cx: &mut TestAppContext) {
+    let d = dialog(cx);
+    click_id(cx, d.win, "settings-nav-results");
+    assert_eq!(d.view.read_with(cx, |v, _| v.page()), SettingsPage::Results);
+    assert!(present(cx, d.win, "settings-row-load-on-scroll"));
+    assert!(get(cx, &d).load_on_scroll, "on by default");
+    click_id(cx, d.win, "settings-load-on-scroll");
+    assert!(!get(cx, &d).load_on_scroll);
+    click_id(cx, d.win, "settings-load-on-scroll");
+    assert!(get(cx, &d).load_on_scroll);
+}
+
+#[gpui_kit::test]
+fn search_finds_load_on_scroll(cx: &mut TestAppContext) {
+    let d = dialog(cx);
+    set_query(cx, &d, "scroll");
+    assert!(present(cx, d.win, "settings-row-load-on-scroll"));
+    assert_eq!(
+        label_of(cx, d.win, "settings-nav-results-count").as_deref(),
+        Some("1")
+    );
+}
