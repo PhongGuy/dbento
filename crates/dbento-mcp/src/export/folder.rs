@@ -73,6 +73,10 @@ pub(crate) fn prepare(
 
 /// The default folder only when both levels exist and pass the checks; it creates no folder,
 /// though each check writes and removes an owner probe file.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the startup sweep uses it next")
+)]
 pub(crate) fn existing_default(base: &Path, root: &Path) -> Option<PathBuf> {
     let folder = base.join(mcp_export_key(root));
     (check_level(base).is_ok() && check_level(&folder).is_ok()).then_some(folder)
@@ -242,9 +246,11 @@ fn check_level(level: &Path) -> Result<(), String> {
         use std::os::unix::fs::MetadataExt as _;
         if meta.mode() & 0o077 != 0 {
             return Err(format!(
-                "the export folder {} is open to other users (mode {:o}); it must be 0700",
+                "the export folder {} is open to other users (mode {:o}); the user can run \
+                 `chmod 700 {}` to close it",
                 level.display(),
-                meta.mode() & 0o777
+                meta.mode() & 0o777,
+                level.display()
             ));
         }
         check_owner(level, meta.uid())?;

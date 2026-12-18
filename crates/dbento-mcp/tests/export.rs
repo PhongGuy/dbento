@@ -1,12 +1,12 @@
 //! The `export` tool on SQLite, without a container.
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dbento_mcp::McpOptions;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::common::TestServer;
+use crate::common::{TestServer, text};
 
 /// The state folder a test's servers read their AI policy from and export into.
 pub(crate) struct ExportState {
@@ -70,6 +70,9 @@ fn canonical(p: &Path) -> PathBuf {
 pub(crate) fn ex(connection: &str, sql: &str) -> Value {
     json!({"connection": connection, "sql": sql})
 }
+
+/// Five thousand one-column rows.
+const MANY: &str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 5000) SELECT x FROM r";
 
 fn now_ms() -> u64 {
     u64::try_from(
@@ -181,4 +184,280 @@ async fn csv_guards_formulas_and_counts_hidden_cells_while_jsonl_escapes_them() 
         serde_json::from_str::<Value>(&line).unwrap()["h"],
         "\u{202e}x"
     );
+}
+
+/// Sets `path`'s mtime `hours` ago.
+pub(crate) fn age(path: &Path, hours: u64) {
+    let f = std::fs::File::options()
+        .write(true)
+        .open(path)
+        .expect("open");
+    f.set_modified(SystemTime::now() - Duration::from_secs(hours * 3600))
+        .expect("mtime");
+}
+
+#[tokio::test]
+async fn the_checks_before_the_session_come_in_order_and_write_nothing() {
+    let state = ExportState::new();
+    let prod = "[connections.prod]\nengine = \"sqlite\"\npath = \"data/app.db\"\ncolor = \"red\"";
+    let server = serve(&state, "", prod).await;
+    let root = server.root().to_path_buf();
+    let code = |e: &Value| e["code"].as_str().unwrap_or_default().to_owned();
+    assert_eq!(
+        code(&server.err("export", ex("nope", "SELECT 1")).await),
+        "no_connection"
+    );
+    assert_eq!(
+        code(&server.err("export", ex("lite", "SELECT 1; SELECT 2")).await),
+        "one_statement"
+    );
+    let off = server.err("export", ex("lite", "SELECT 1")).await;
+    assert_eq!(code(&off), "export_off");
+    assert!(
+        off["message"].as_str().unwrap().contains("ai_policy.json"),
+        "{off}"
+    );
+    assert!(
+        !state.exports().exists(),
+        "no folder before the policy allows an export"
+    );
+    state.enable(&root, json!({}));
+    assert_eq!(
+        code(&server.err("export", ex("prod", "SELECT 1")).await),
+        "export_production"
+    );
+    let raw = server
+        .call_raw(
+            "export",
+            json!({"connection": "lite", "sql": "SELECT 1", "path": "/tmp/x"}),
+        )
+        .await
+        .expect("a result");
+    assert_eq!(raw.is_error, Some(true));
+    assert!(
+        text(&raw).starts_with("failed to deserialize parameters"),
+        "{raw:?}"
+    );
+    assert!(state.names(&root).is_empty(), "{:?}", state.names(&root));
+    state.enable(&root, json!({"production": true}));
+    server.ok("export", ex("prod", "SELECT 1 AS a")).await;
+    let bare = ExportState::new();
+    let unset = TestServer::sqlite_with("", "", |o| o.ai_policy(bare.policy_path())).await;
+    bare.enable(unset.root(), json!({}));
+    assert_eq!(
+        code(&unset.err("export", ex("lite", "SELECT 1")).await),
+        "export_unavailable"
+    );
+}
+
+#[tokio::test]
+async fn no_call_changes_the_policy_and_a_malformed_section_only_turns_export_off() {
+    let state = ExportState::new();
+    let server = serve(&state, "", "").await;
+    state.policy(
+        server.root(),
+        json!({"enabled": true, "export": {"enabled": "yes"}}),
+    );
+    assert_eq!(
+        server.err("export", ex("lite", "SELECT 1")).await["code"],
+        "export_off"
+    );
+    assert_eq!(
+        server.ok("get_limits", json!({})).await["enabled"],
+        true,
+        "tuning still reads"
+    );
+    let raw = server
+        .call_raw("set_limits", json!({"export": {"enabled": true}}))
+        .await
+        .expect("a result");
+    assert!(
+        text(&raw).starts_with("failed to deserialize parameters"),
+        "{raw:?}"
+    );
+    state.enable(server.root(), json!({}));
+    let snapshot = || {
+        let p = state.policy_path();
+        (
+            std::fs::read(&p).unwrap(),
+            std::fs::metadata(&p).unwrap().modified().unwrap(),
+        )
+    };
+    let before = snapshot();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    server.ok("export", ex("lite", "SELECT 1 AS a")).await;
+    server.err("export", ex("lite", "SELECT 1; SELECT 2")).await;
+    assert_eq!(snapshot(), before, "bytes and mtime unchanged");
+}
+
+#[tokio::test]
+async fn a_write_or_a_statement_without_columns_is_refused_before_any_file() {
+    let state = ExportState::new();
+    let server = serve(&state, "CREATE TABLE t(a)", "").await;
+    state.enable(server.root(), json!({}));
+    let w = server
+        .err("export", ex("lite", "INSERT INTO t VALUES (1)"))
+        .await;
+    assert_eq!(w["code"], "read_only", "{w}");
+    assert!(w["message"].as_str().unwrap().contains("execute"), "{w}");
+    assert_eq!(
+        server.err("export", ex("lite", "BEGIN")).await["code"],
+        "not_exportable"
+    );
+    assert_eq!(server.count("SELECT count(*) FROM t"), 0);
+    assert!(
+        state.names(server.root()).is_empty(),
+        "{:?}",
+        state.names(server.root())
+    );
+}
+
+#[tokio::test]
+async fn a_hidden_column_stays_hidden_from_an_export() {
+    let state = ExportState::new();
+    let setup = "CREATE TABLE t(id INT, email TEXT); INSERT INTO t VALUES (1, 'a@x.com');";
+    let server = serve(
+        &state,
+        setup,
+        "[connections.lite.ai]\nhidden = [\"t.email\"]",
+    )
+    .await;
+    state.enable(server.root(), json!({}));
+    let e = server
+        .err("export", ex("lite", "SELECT email FROM t"))
+        .await;
+    assert!(
+        e["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("prohibited"),
+        "{e}"
+    );
+    assert!(
+        state.names(server.root()).is_empty(),
+        "{:?}",
+        state.names(server.root())
+    );
+    assert_eq!(
+        read(&server.ok("export", ex("lite", "SELECT id FROM t")).await),
+        "{\"id\": 1}\n"
+    );
+}
+
+#[tokio::test]
+async fn a_cut_file_says_so_in_its_name_and_the_answer() {
+    let state = ExportState::new();
+    let server = serve(&state, "", "").await;
+    state.enable(server.root(), json!({"max_rows": 3}));
+    for (asked, want) in [(None, 3), (Some(2), 2), (Some(10), 3)] {
+        let mut args = ex("lite", MANY);
+        if let Some(n) = asked {
+            args["max_rows"] = json!(n);
+        }
+        let r = server.ok("export", args).await;
+        assert_eq!(
+            (&r["row_count"], &r["truncated"], &r["truncated_by"]),
+            (&json!(want), &json!(true), &json!("rows")),
+            "{asked:?}"
+        );
+        assert!(
+            r["path"].as_str().unwrap().ends_with("-truncated.jsonl"),
+            "{r}"
+        );
+        assert_eq!(read(&r).lines().count(), want);
+    }
+    state.enable(server.root(), json!({"max_bytes": 1048576}));
+    let wide = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 5000) SELECT x, printf('%0500d', x) AS pad FROM r";
+    let r = server
+        .ok(
+            "export",
+            json!({"connection": "lite", "sql": wide, "format": "csv"}),
+        )
+        .await;
+    assert_eq!(
+        (&r["truncated"], &r["truncated_by"]),
+        (&json!(true), &json!("bytes"))
+    );
+    let body = read(&r);
+    assert!(body.len() <= 1 << 20 && r["bytes"] == json!(body.len()) && body.ends_with('\n'));
+    assert_eq!(
+        body.lines().count() as u64,
+        r["row_count"].as_u64().unwrap() + 1,
+        "header and whole rows"
+    );
+}
+
+#[tokio::test]
+async fn a_user_folder_must_be_absolute_and_exist_and_is_never_swept() {
+    let state = ExportState::new();
+    let server = serve(&state, "", "").await;
+    let missing = state.exports().join("missing");
+    for dir in [json!("exports"), json!(missing.to_str().unwrap())] {
+        state.enable(server.root(), json!({"dir": dir}));
+        assert_eq!(
+            server.err("export", ex("lite", "SELECT 1")).await["code"],
+            "export_unavailable",
+            "{dir}"
+        );
+    }
+    let mine = TempDir::new().unwrap();
+    // A user folder passes the same mode check as the default, and a temp dir may be 0755.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(mine.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let old = mine
+        .path()
+        .join("20250101T000000Z-lite-0123456789abcdef.jsonl");
+    std::fs::write(&old, "{}\n").unwrap();
+    age(&old, 24 * 30);
+    state.enable(server.root(), json!({"dir": mine.path().to_str().unwrap()}));
+    let r = server.ok("export", ex("lite", "SELECT 1 AS a")).await;
+    assert_eq!(
+        Path::new(r["path"].as_str().unwrap()).parent(),
+        Some(mine.path())
+    );
+    assert_eq!(r["delete_after"], Value::Null);
+    assert!(old.exists(), "a user folder is never swept");
+}
+
+#[tokio::test]
+async fn the_sweep_and_the_quota_see_only_their_own_workspace() {
+    let state = ExportState::new();
+    let (a, b) = (serve(&state, "", "").await, serve(&state, "", "").await);
+    let caps = json!({"max_bytes": 1048576, "quota_bytes": 1048576});
+    state.enable(a.root(), caps.clone());
+    state.enable(b.root(), caps);
+    a.ok("export", ex("lite", "SELECT 1 AS a")).await;
+    b.ok("export", ex("lite", "SELECT 1 AS a")).await;
+    let fa = state.folder(a.root());
+    assert_ne!(fa, state.folder(b.root()));
+    let big = fa.join("20250101T000000Z-lite-0123456789abcdef.csv");
+    std::fs::File::create(&big)
+        .unwrap()
+        .set_len(1 << 20)
+        .unwrap();
+    assert_eq!(
+        a.err("export", ex("lite", "SELECT 1")).await["code"],
+        "export_quota"
+    );
+    b.ok("export", ex("lite", "SELECT 1 AS a")).await;
+    age(&big, 48);
+    let stale = fa.join(".dbento-export-stale");
+    std::fs::write(&stale, "x").unwrap();
+    age(&stale, 48);
+    let fresh = fa.join(".dbento-export-fresh");
+    std::fs::write(&fresh, "x").unwrap();
+    let notes = fa.join("notes.txt");
+    std::fs::write(&notes, "keep").unwrap();
+    age(&notes, 48);
+    a.ok("export", ex("lite", "SELECT 1 AS a")).await;
+    assert!(
+        !big.exists() && !stale.exists(),
+        "{:?}",
+        state.names(a.root())
+    );
+    assert!(fresh.exists() && notes.exists());
+    assert_eq!(state.names(b.root()).len(), 2, "b's files are its own");
 }

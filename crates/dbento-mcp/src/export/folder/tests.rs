@@ -113,7 +113,8 @@ fn an_unsafe_folder_is_refused_and_never_repaired() {
     let open = state.path().join("open");
     std::fs::create_dir(&open).unwrap();
     std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(prepare(Some(open.as_path()), None, Path::new("/tmp/ws")).is_err());
+    let refused = prepare(Some(open.as_path()), None, Path::new("/tmp/ws")).unwrap_err();
+    assert!(refused.contains("chmod 700"), "{refused}");
     assert_eq!(
         std::fs::metadata(&open).unwrap().permissions().mode() & 0o777,
         0o755

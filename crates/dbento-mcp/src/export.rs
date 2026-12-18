@@ -1,22 +1,15 @@
 //! The `export` tool: one read-only statement's whole result streamed to a server-named file.
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the user's folder, sweep and quota use the rest next"
-    )
-)]
 mod folder;
 
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dbento_core::export::{
-    ExportCancel, ExportCut, ExportError, ExportFormat, ExportJob, ExportOptions, ExportSummary,
-    export_statement,
+    ExportCancel, ExportCut, ExportError, ExportFormat, ExportJob, ExportOptions, ExportRefusal,
+    ExportSummary, export_statement,
 };
-use dbento_core::statement_count;
+use dbento_core::{Engine, statement_count};
 use rmcp::RoleServer;
 use rmcp::service::RequestContext;
 use schemars::JsonSchema;
@@ -26,6 +19,7 @@ use crate::error::ToolError;
 use crate::query::{REFUSED_CATEGORIES, one_statement};
 use crate::server::DbentoServer;
 use crate::session::enforcement_name;
+use folder::Place;
 
 /// What every answer says about the file it names.
 const NOTE: &str = "The file holds untrusted data from the user's databases with no \
@@ -153,19 +147,36 @@ pub(crate) async fn run(
         server.root().to_path_buf(),
     );
     let name = found.conn.name().to_owned();
-    let (path, cut) = blocking(move || {
-        let folder = folder::prepare(base.as_deref(), None, &root)
+    let user = policy.dir().map(Path::to_path_buf);
+    let (keep_hours, quota) = (policy.keep_hours(), policy.quota_bytes());
+    // The sweep runs before the quota is read, so expired files never count against it.
+    let (path, cut, place, room) = blocking(move || {
+        let folder = folder::prepare(base.as_deref(), user.as_deref(), &root)
             .map_err(|reason| ToolError::new("export_unavailable", reason))?;
+        let now = SystemTime::now();
+        if folder.place == Place::Default {
+            folder::sweep(
+                &folder.path,
+                Duration::from_secs(keep_hours.saturating_mul(3600)),
+                now,
+            );
+        }
+        let used = folder::used_bytes(&folder.path);
+        if used >= quota {
+            return Err(ToolError::new(
+                "export_quota",
+                format!(
+                    "the export folder holds {used} bytes, at or over the user's quota of \
+                     {quota} bytes; files age out after {keep_hours} hours; do not retry, \
+                     ask the user"
+                ),
+            ));
+        }
         let mut random = [0u8; 8];
         getrandom::fill(&mut random)
             .map_err(|e| ToolError::new("internal", format!("cannot name the export file: {e}")))?;
-        Ok(folder::file_names(
-            &folder.path,
-            &name,
-            format.name(),
-            SystemTime::now(),
-            random,
-        ))
+        let (path, cut) = folder::file_names(&folder.path, &name, format.name(), now, random);
+        Ok((path, cut, folder.place, quota - used))
     })
     .await?;
     let mut opened = server.open(&found).await?;
@@ -174,10 +185,16 @@ pub(crate) async fn run(
         .unwrap_or(policy.max_rows())
         .clamp(1, policy.max_rows());
     let (kind, options) = format.writer();
+    let command = args
+        .sql
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_uppercase();
     let job = ExportJob::new(args.sql, kind, &path, options)
         .no_clobber()
         .private()
-        .with_caps(rows, policy.max_bytes())
+        .with_caps(rows, policy.max_bytes().min(room))
         .cut_to(&cut)
         .refuse_categories(&REFUSED_CATEGORIES)
         .refuse_object_reads();
@@ -185,8 +202,10 @@ pub(crate) async fn run(
     let exported = export_statement(&mut opened.session, job, &ExportCancel::new(), &|_| {}).await;
     let elapsed = started.elapsed();
     let enforcement = opened.session.read_only_enforcement();
+    // Core runs only on a database-enforced or gated session and settles it before the file
+    // commits, so nothing the close reports can change what was exported.
     let _ = opened.session.close().await;
-    let summary = exported.map_err(|e| export_failure(&e))?;
+    let summary = exported.map_err(|e| export_failure(&e, found.conn.engine(), &command))?;
     let written = if summary.truncated.is_some() {
         cut
     } else {
@@ -196,7 +215,7 @@ pub(crate) async fn run(
         summary,
         written,
         format,
-        policy.keep_hours(),
+        (place == Place::Default).then_some(keep_hours),
         enforcement.map_or("unknown", enforcement_name),
         elapsed.as_millis(),
     )
@@ -208,7 +227,7 @@ async fn answer(
     summary: ExportSummary,
     written: PathBuf,
     format: Format,
-    keep_hours: u64,
+    keep_hours: Option<u64>,
     read_only_enforcement: &'static str,
     elapsed_ms: u128,
 ) -> Result<ExportAnswer, ToolError> {
@@ -233,13 +252,15 @@ async fn answer(
         })
     })
     .await?;
-    // The keep is counted from the file's own mtime, the clock the sweep judges it by.
-    let delete_after = meta
-        .modified()
-        .ok()
-        .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
-        .and_then(|since| u64::try_from(since.as_millis()).ok())
-        .map(|ms| ms.saturating_add(keep_hours.saturating_mul(3_600_000)));
+    // The keep is counted from the file's own mtime, the clock the sweep judges it by; a
+    // user's folder is never swept, so its files carry no deadline.
+    let delete_after = keep_hours.and_then(|keep| {
+        meta.modified()
+            .ok()
+            .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+            .and_then(|since| u64::try_from(since.as_millis()).ok())
+            .map(|ms| ms.saturating_add(keep.saturating_mul(3_600_000)))
+    });
     let csv = matches!(format, Format::Csv);
     Ok(ExportAnswer {
         path: written.to_string_lossy().into_owned(),
@@ -275,10 +296,56 @@ async fn blocking<T: Send + 'static>(
         .map_err(|_| ToolError::new("internal", "the export folder work failed".to_owned()))?
 }
 
-/// The tool error for a failed export.
-fn export_failure(e: &ExportError) -> ToolError {
+/// The tool error for a failed export, worded for `engine` where the engine changes the advice;
+/// `command` is the statement's first word, upper-cased.
+fn export_failure(e: &ExportError, engine: Engine, command: &str) -> ToolError {
     match e {
+        ExportError::Refused(refusal) => refused(*refusal, engine, command),
+        ExportError::Execute(e) | ExportError::SessionLost(e) => {
+            ToolError::from_execute_on(e, engine)
+        }
+        ExportError::Cancelled { .. } => ToolError::new("cancelled", e.to_string()),
         ExportError::Io { .. } => ToolError::new("export_unavailable", e.to_string()),
         _ => ToolError::new("internal", e.to_string()),
+    }
+}
+
+/// The tool error for a statement core would not export.
+fn refused(refusal: ExportRefusal, engine: Engine, command: &str) -> ToolError {
+    match refusal {
+        ExportRefusal::Writes => ToolError::new(
+            "read_only",
+            "the statement writes, which `export` never runs; writes and DDL go through the \
+             `execute` tool"
+                .to_owned(),
+        ),
+        ExportRefusal::NotEnforced => {
+            let why = if matches!(engine, Engine::Redis | Engine::Dynamodb | Engine::S3) {
+                "the command could not be classified as a read, so it never runs"
+            } else {
+                "this connection's read-only session is best effort, so an export never runs \
+                 on it; the user can set `read_only_user` on the connection"
+            };
+            ToolError::new("not_enforced", why.to_owned())
+        }
+        ExportRefusal::NoColumns => ToolError::new(
+            "not_exportable",
+            "the statement returns no rows to export".to_owned(),
+        ),
+        ExportRefusal::ObjectRead => ToolError::new(
+            "not_exportable",
+            "`ls` and `stat` export, but `cat` does not: an object's content is never \
+             exported"
+                .to_owned(),
+        ),
+        ExportRefusal::NotOneStatement => one_statement("export"),
+        ExportRefusal::Category(category) => ToolError::new(
+            "refused_category",
+            format!(
+                "`{command}` is in the server's {category} category, which `export` refuses; \
+                 walk keys with `SCAN 0 MATCH <pattern> COUNT 100` and `TYPE <key>`"
+            ),
+        ),
+        _ => ToolError::new("internal", refusal.to_string()),
     }
 }
