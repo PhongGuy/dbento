@@ -3644,8 +3644,11 @@ impl Render for ResultsPane {
                     .into_any_element()
             });
             let read_only = (m.read_only() == Some(true)).then(|| {
+                // The label keeps the safety word readable when only the lock shows.
                 let lock = div()
                     .id("footer-read-only")
+                    .aria_label("read-only")
+                    .test_support()
                     .flex()
                     .flex_none()
                     .items_center()

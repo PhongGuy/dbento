@@ -1,6 +1,6 @@
 use crate::support;
 use crate::support::wait_real;
-use crate::support::{opened, present, reload, rewrite};
+use crate::support::{label_of, opened, present, reload, rewrite};
 use dbento_app::query_tab::{TOOLBAR_LEVELS, toolbar_level};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -341,6 +341,12 @@ fn the_results_footer_stays_one_line_in_the_smallest_window(cx: &mut TestAppCont
             "{id} {b:?} leaves the footer line {footer:?}"
         );
     }
+    // The read-only lock shown as an icon still says so to assistive tech.
+    assert_eq!(
+        label_of(cx, o.win, "footer-read-only").as_deref(),
+        Some("read-only"),
+        "the footer's read-only icon lost its label"
+    );
     // A wide window brings the full words back.
     resize(cx, o.win, 1440., 900.);
     let sort = bounds(cx, o.win, "local-sort").unwrap().size.width;
