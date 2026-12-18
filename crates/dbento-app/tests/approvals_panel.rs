@@ -366,7 +366,7 @@ fn a_claim_with_no_outcome_reads_started_then_its_outcome(cx: &mut TestAppContex
     let r = approved(cx, &s);
     let ticket = claim(&s, &r);
     tick(cx);
-    reads(cx, &s, "started, outcome not recorded");
+    reads(cx, &s, "started, no outcome yet");
     store(&s).record_run(&ticket, RunOutcome::Failed).unwrap();
     tick(cx);
     reads(cx, &s, "failed");
@@ -378,12 +378,12 @@ fn a_started_row_stays_started_once_its_marker_is_gone(cx: &mut TestAppContext) 
     let r = approved(cx, &s);
     claim(&s, &r);
     tick(cx);
-    reads(cx, &s, "started, outcome not recorded");
+    reads(cx, &s, "started, no outcome yet");
     let dir = AppPaths::in_dir(s.files.path()).approvals;
     std::fs::remove_file(dir.join("used").join(format!("{}.json", r.id()))).unwrap();
     tick(cx);
     tick(cx);
-    reads(cx, &s, "started, outcome not recorded");
+    reads(cx, &s, "started, no outcome yet");
 }
 
 #[gpui_kit::test]

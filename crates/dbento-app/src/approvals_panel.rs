@@ -148,7 +148,7 @@ fn outcome_word(o: Outcome) -> &'static str {
         Outcome::Denied => "denied",
         Outcome::NoResponse => "no response",
         Outcome::Granted(GrantState::Waiting) => "waiting for the AI",
-        Outcome::Granted(GrantState::Started) => "started, outcome not recorded",
+        Outcome::Granted(GrantState::Started) => "started, no outcome yet",
         Outcome::Granted(GrantState::Ran) => "ran",
         Outcome::Granted(GrantState::Failed) => "failed",
         Outcome::Granted(GrantState::NotRun) => "not run (approval spent)",

@@ -220,18 +220,24 @@ pub(crate) async fn run_granted(
         record(path, entry).await;
     }
     let ran = ran.map_err(|e| {
-        let note = match outcome {
-            Some(_) => format!("; approval request {id} is spent"),
-            None => {
-                "; the write may or may not have committed, so check before retrying".to_owned()
-            }
-        };
-        e.with_note(&note).with_request_id(&id)
+        e.with_note(&spent_note(&id, outcome.is_some()))
+            .with_request_id(&id)
     })?;
     Ok(ExecuteResult {
         rows_affected: ran.rows_affected,
         duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
     })
+}
+
+/// What a failed granted run adds to its answer: the grant is spent either way, and an
+/// unknown outcome also asks the AI to check what landed before retrying.
+fn spent_note(id: &str, known: bool) -> String {
+    let spent = format!("; approval request {id} is spent");
+    if known {
+        spent
+    } else {
+        format!("{spent}; the write may or may not have committed, so check before retrying")
+    }
 }
 
 /// Stores how a granted run ended, off the async runtime. Bookkeeping only: a failure goes
@@ -304,4 +310,20 @@ pub(crate) fn unavailable(detail: &str) -> ToolError {
         "approvals_unavailable",
         "approvals are unavailable; the Dbento state folder cannot be used".to_owned(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spent_note;
+
+    #[test]
+    fn every_failed_granted_run_says_the_approval_is_spent() {
+        assert_eq!(spent_note("abc", true), "; approval request abc is spent");
+        let unknown = spent_note("abc", false);
+        assert!(
+            unknown.starts_with("; approval request abc is spent; "),
+            "{unknown}"
+        );
+        assert!(unknown.contains("check before retrying"), "{unknown}");
+    }
 }
