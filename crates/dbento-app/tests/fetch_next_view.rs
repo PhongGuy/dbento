@@ -1,14 +1,15 @@
 //! The results footer and status bar at the row cap: Fetch next, Fetch all, expiry and raise limit.
 use crate::support::{MANY, Opened, label_of, opened, present, wait_real};
 use dbento_app::results_pane::{
-    auto_pause_text, expiry_note, fetch_all_label, fetch_next_label, group_digits, raise_label,
-    row_count, run_again_all_label, run_again_label,
+    auto_pause_text, expiry_note, expiry_tip, expiry_warns, fetch_all_label, fetch_next_label,
+    group_digits, raise_label, row_count, run_again_all_label, run_again_label,
 };
-use dbento_app::runner::{Event, StatementEnd, StopReason};
+use dbento_app::runner::{Event, ParkEnd, StatementEnd, StopReason};
 use dbento_app::status_bar::truncation_text;
 use dbento_app::tab_model::{AutoPause, CapView, Expiry, raise_target, run_again_limit};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
+use std::time::Duration;
 
 fn parked(cx: &mut TestAppContext, o: &Opened) {
     parked_with(cx, o, MANY);
@@ -22,13 +23,14 @@ fn parked_with(cx: &mut TestAppContext, o: &Opened, sql: &str) {
     });
 }
 fn expire(cx: &mut TestAppContext, o: &Opened) {
+    expire_by(cx, o, ParkEnd::Idle);
+}
+
+fn expire_by(cx: &mut TestAppContext, o: &Opened, by: ParkEnd) {
     let m = o.model(cx);
     m.update(cx, |m, cx| {
         let run_id = m.run_id();
-        m.apply(Event::ParkExpired {
-            run_id,
-            statement_timeout: false,
-        });
+        m.apply(Event::ParkExpired { run_id, by });
         m.cancel();
         cx.notify();
     });
@@ -299,4 +301,63 @@ fn a_known_total_names_every_row() {
     );
     assert_eq!(run_again_limit(Some(1_000_000), Some(5_000_000)), None);
     assert_eq!(run_again_limit(None, Some(5)), None);
+}
+
+#[test]
+fn a_lifetime_close_names_how_long_the_stream_was_open() {
+    let min = |m: u64| Expiry::Lifetime(Duration::from_secs(60 * m));
+    assert_eq!(expiry_note(min(5)), "Stream closed after 5 min open");
+    assert_eq!(expiry_note(min(1)), "Stream closed after 1 min open");
+    assert_eq!(
+        expiry_note(Expiry::Lifetime(Duration::from_secs(90))),
+        "Stream closed after 1 min open",
+        "whole minutes"
+    );
+    assert_eq!(
+        expiry_note(Expiry::Lifetime(Duration::from_millis(1_500))),
+        "Stream closed after 1 s open",
+        "under a minute it counts seconds"
+    );
+    assert_eq!(
+        expiry_tip(min(5)).as_deref(),
+        Some(
+            "Paused results close after 5 min so they do not hold the database open. \
+             Run again to start over."
+        )
+    );
+    assert_eq!(expiry_tip(Expiry::Idle), None);
+    for by in [
+        min(5),
+        Expiry::Idle,
+        Expiry::StatementTimeout,
+        Expiry::Released,
+    ] {
+        assert!(expiry_warns(by), "{by:?} is a warning");
+    }
+    for by in [Expiry::Counted, Expiry::Superseded] {
+        assert!(!expiry_warns(by), "{by:?} is the user's own doing");
+    }
+}
+
+#[gpui_kit::test]
+fn a_lifetime_close_shows_its_note_and_offers_run_again(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    parked(cx, &o);
+    let life = Duration::from_secs(300);
+    expire_by(cx, &o, ParkEnd::Lifetime(life));
+    let m = o.model(cx);
+    assert_eq!(
+        m.read_with(cx, |m, _| m.cap_view(0)),
+        Some(CapView::Ended {
+            expired: Some(Expiry::Lifetime(life))
+        })
+    );
+    assert_eq!(
+        label_of(cx, o.win, "footer-note").as_deref(),
+        Some("Stream closed after 5 min open")
+    );
+    assert_eq!(
+        label_of(cx, o.win, "run-again").as_deref(),
+        Some("Run again with 10,000")
+    );
 }
