@@ -51,8 +51,9 @@ mod tab_count;
 mod tab_txn;
 
 pub use tab_count::{
-    COUNT_BUSY, COUNT_IN_TXN, COUNT_LOADING, COUNT_NOT_ENFORCED, COUNT_REFUSED,
-    COUNT_SESSION_REOPENED, COUNT_WRITES, CountState,
+    COUNT_ALL_LOADED, COUNT_BUSY, COUNT_EXPORTING, COUNT_FAILED, COUNT_FENCED, COUNT_IN_TXN,
+    COUNT_LOADING, COUNT_NO_RESULT, COUNT_NOT_ENFORCED, COUNT_NOTHING, COUNT_REFUSED, COUNT_RERUN,
+    COUNT_SESSION_REOPENED, COUNT_UNSUPPORTED, COUNT_WRITES, CountState, CountTool, EarlierCount,
 };
 
 /// The row limits the `row-limit` button cycles through; None leaves only the memory budget.
@@ -71,6 +72,15 @@ pub fn raise_target(cap: Option<u64>) -> Option<u64> {
         .flatten()
         .copied()
         .find(|&l| cap.is_some_and(|c| l > c))
+}
+
+/// The limit Run again uses: the smallest ROW_LIMITS step at or above a known `total` up to
+/// the largest step, else `raise_target(cap)`. A total at or below `cap` is out of date.
+pub fn run_again_limit(cap: Option<u64>, total: Option<u64>) -> Option<u64> {
+    let holds = total
+        .filter(|&t| cap.is_some_and(|c| t > c))
+        .and_then(|t| ROW_LIMITS.iter().flatten().copied().find(|&l| l >= t));
+    holds.or_else(|| raise_target(cap))
 }
 
 /// At most `max_rows` rows of `sql`'s one statement, read on `session`.
@@ -349,8 +359,10 @@ pub enum Expiry {
     StatementTimeout,
     /// A commit to the same SQLite file asked the park to let go of its lock.
     Released,
-    /// A Count or an Export on the same session closed the park.
+    /// An Export on the same session closed the park.
     Superseded,
+    /// A Count on the same session closed the park.
+    Counted,
 }
 
 /// Where a statement stands once it has parked at its row cap.
@@ -560,6 +572,10 @@ pub struct TabModel {
     append: Option<Append>,
     /// Committed updates waiting for the commit's re-run to start.
     kept_next: Vec<KeptRow>,
+    /// The first result's count before a commit, waiting for the commit's re-run to start.
+    count_next: Option<CountState>,
+    /// That count, taken by the commit's re-run for its first result.
+    count_carry: Option<CountState>,
     /// The tab's manual transaction: mode, last report and idle clock.
     txn: TabTxn,
     /// The wall clock the idle rollback reads.
@@ -763,6 +779,8 @@ impl TabModel {
             discards: 0,
             append: None,
             kept_next: Vec::new(),
+            count_next: None,
+            count_carry: None,
             txn: TabTxn::new(mode),
             clock: txn::system_clock(),
             txn_ticker: None,
@@ -883,6 +901,9 @@ impl TabModel {
     /// in progress. False when the run may not start (closed, a commit holding edits, or a
     /// stale browse that reloads its table instead).
     fn begin_run(&mut self, text: &str, start: usize, cx: &mut Context<Self>) -> bool {
+        // A commit's carries belong to the very next run; one refused here drops them.
+        let kept_next = std::mem::take(&mut self.kept_next);
+        let count_next = self.count_next.take();
         if self.closed || self.fence.is_some() || self.commit_holds_edits() {
             return false;
         }
@@ -900,6 +921,9 @@ impl TabModel {
             self.edit_history.clear();
             self.banner = None;
             self.clear_conflicts();
+            // Not a refusal: the run after the describe is still this commit's re-run.
+            self.kept_next = kept_next;
+            self.count_next = count_next;
             self.fresh_load(cx);
             return false;
         }
@@ -936,7 +960,9 @@ impl TabModel {
         self.count_before = None;
         // Only the commit's own re-run checks its candidates; any other run drops them.
         self.kept.clear();
-        self.kept_check = std::mem::take(&mut self.kept_next);
+        self.kept_check = kept_next;
+        // Likewise only the commit's browse re-run keeps the count it had, marked stale.
+        self.count_carry = count_next.filter(|_| self.browse.is_some());
         self.confirm = None;
         self.paused = None;
         self.pulling = false;
@@ -1688,6 +1714,7 @@ impl TabModel {
                 // A live park cut while a Count or Export holds the session was closed for it,
                 // unless the user stopped it first or it was fetching; only this end marks it.
                 let superseded = self.session_held();
+                let counted = self.counting().is_some();
                 if let Some(cap) = self.cap.as_mut().filter(|c| c.stmt == stmt) {
                     if superseded
                         && !cap.ended
@@ -1695,7 +1722,10 @@ impl TabModel {
                         && !cap.stopped
                         && cap.expired.is_none()
                     {
-                        cap.expired = Some(Expiry::Superseded);
+                        cap.expired = Some(match counted {
+                            true => Expiry::Counted,
+                            false => Expiry::Superseded,
+                        });
                     }
                     cap.ended = true;
                     cap.fetching = false;
@@ -2475,6 +2505,7 @@ impl TabModel {
         self.edit_history.clear();
         self.stale = false;
         self.announce_fresh = false;
+        self.count_next = None;
         if browsed {
             cx.emit(BrowseEvent::Cleared);
         }
@@ -3762,6 +3793,23 @@ impl TabModel {
                             && let Some(state) = m.browse.clone()
                         {
                             m.kept_next = kept;
+                            m.count_next = m.results.first().and_then(|r| match r.count {
+                                CountState::Done {
+                                    rows,
+                                    extra_results,
+                                    at,
+                                    ..
+                                } => Some(CountState::Done {
+                                    rows,
+                                    extra_results,
+                                    at,
+                                    stale: true,
+                                }),
+                                CountState::Idle
+                                | CountState::Counting { .. }
+                                | CountState::Failed(_)
+                                | CountState::Cancelled { .. } => None,
+                            });
                             m.set_browse(state, cx);
                         }
                     }
@@ -4332,18 +4380,29 @@ impl TabModel {
                 self.cap_view(last.stmt),
                 Some(CapView::Ended { expired: Some(_) })
             )
-            && raise_target(self.max_rows).is_some()
+            && self.run_again_target().is_some()
             && !self.session_held()
     }
 
-    /// Sets the limit to the next `ROW_LIMITS` step and re-runs the run text with `run_at`
+    /// The limit `run_again` re-runs with: the step holding the last result's counted total
+    /// when one is known, else the next step.
+    pub fn run_again_target(&self) -> Option<u64> {
+        let total = self
+            .results
+            .len()
+            .checked_sub(1)
+            .and_then(|ix| self.known_total(ix));
+        run_again_limit(self.max_rows, total)
+    }
+
+    /// Sets the limit to `run_again_target` and re-runs the run text with `run_at`
     /// from the editor offset it started at. False unless `can_run_again`.
     pub fn run_again(&mut self, cx: &mut Context<Self>) -> bool {
         let ready = self.can_run_again() && self.fence.is_none() && !self.commit_holds_edits();
         let Some((_, text)) = self.run_text.clone().filter(|_| ready) else {
             return false;
         };
-        self.max_rows = raise_target(self.max_rows);
+        self.max_rows = self.run_again_target();
         let start = self.run_start;
         let params = self.run_params.clone();
         self.run_at(text, start, params, cx);
@@ -4792,7 +4851,11 @@ impl TabModel {
                     plan,
                     writes: None,
                     session_gen: 0,
-                    count: CountState::Idle,
+                    count: if stmt == 0 {
+                        self.count_carry.take().unwrap_or(CountState::Idle)
+                    } else {
+                        CountState::Idle
+                    },
                 });
                 self.results.len() - 1
             }

@@ -1,15 +1,16 @@
 //! The tab tracks one result count: which results offer it, why one is off, its progress,
 //! how it ended, and the late end a re-run drops.
-use crate::support::{fixture, init_tokio, ready, spec, wait_real};
+use crate::support::{fixture, init_tokio, ready, spec, wait_prompt, wait_real};
 use dbento_app::export::file_options;
 use dbento_app::runner::{CountFailed, Event, RunnerTuning, StatementEnd};
 use dbento_app::tab_model::{
     COUNT_BUSY, COUNT_IN_TXN, COUNT_LOADING, COUNT_REFUSED, COUNT_WRITES, CapView, CountState,
-    Expiry, SaveState, ScrollLoad, TabModel,
+    CountTool, EarlierCount, Expiry, SaveState, ScrollLoad, TabModel,
 };
-use dbento_core::export::ExportFormat;
+use dbento_core::export::{CountError, ExportFormat};
 use dbento_core::{Engine, TransactionMode};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
+use std::time::SystemTime;
 
 const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, x); INSERT INTO t(x) VALUES (1),(2),(3);";
 const BIG: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, x); \
@@ -133,12 +134,18 @@ fn a_count_ends_with_the_exact_total(cx: &mut TestAppContext) {
     wait_state(cx, &m, "the total", |s| {
         !matches!(s, CountState::Idle | CountState::Counting { .. })
     });
-    assert_eq!(
-        state(cx, &m),
-        CountState::Done {
-            rows: 5_000,
-            extra_results: 0
-        }
+    let s = state(cx, &m);
+    assert!(
+        matches!(
+            s,
+            CountState::Done {
+                rows: 5_000,
+                extra_results: 0,
+                stale: false,
+                ..
+            }
+        ),
+        "{s:?}"
     );
 }
 
@@ -223,13 +230,18 @@ fn a_refused_count_restores_the_earlier_count_and_says_why(cx: &mut TestAppConte
         !matches!(s, CountState::Idle | CountState::Counting { .. })
     });
     refused_count(cx, &counted);
-    assert_eq!(
-        state(cx, &counted),
-        CountState::Done {
-            rows: 5_000,
-            extra_results: 0
-        },
-        "the earlier total stays"
+    let s = state(cx, &counted);
+    assert!(
+        matches!(
+            s,
+            CountState::Done {
+                rows: 5_000,
+                extra_results: 0,
+                stale: false,
+                ..
+            }
+        ),
+        "the earlier total stays: {s:?}"
     );
 }
 
@@ -290,12 +302,18 @@ fn a_staged_browse_counts_the_committed_rows(cx: &mut TestAppContext) {
     wait_state(cx, &m, "the total", |s| {
         !matches!(s, CountState::Idle | CountState::Counting { .. })
     });
-    assert_eq!(
-        state(cx, &m),
-        CountState::Done {
-            rows: 2_500,
-            extra_results: 0
-        }
+    let s = state(cx, &m);
+    assert!(
+        matches!(
+            s,
+            CountState::Done {
+                rows: 2_500,
+                extra_results: 0,
+                stale: false,
+                ..
+            }
+        ),
+        "{s:?}"
     );
     assert!(
         !m.read_with(cx, |m, _| m.edits().is_empty()),
@@ -504,7 +522,7 @@ fn a_browse_whose_target_is_settling_hides_count_even_while_loading(cx: &mut Tes
 }
 
 #[gpui_kit::test]
-fn a_count_marks_the_park_it_closed_superseded(cx: &mut TestAppContext) {
+fn a_count_marks_the_park_it_closed_as_counted(cx: &mut TestAppContext) {
     let fx = fixture("", "read_only = true");
     let m = model(cx, &fx);
     parked(cx, &m, FIVE_K, 1_000);
@@ -516,7 +534,7 @@ fn a_count_marks_the_park_it_closed_superseded(cx: &mut TestAppContext) {
         assert_eq!(
             m.cap_view(0),
             Some(CapView::Ended {
-                expired: Some(Expiry::Superseded)
+                expired: Some(Expiry::Counted)
             })
         )
     });
@@ -586,5 +604,252 @@ fn a_count_while_fetching_is_refused_and_the_fetch_parks_unmarked(cx: &mut TestA
             Some(Ok(())),
             "the park offers Count"
         );
+    });
+}
+
+#[gpui_kit::test]
+fn a_count_records_when_it_ended(cx: &mut TestAppContext) {
+    let fx = fixture("", "read_only = true");
+    let m = model(cx, &fx);
+    parked(cx, &m, FIVE_K, 1_000);
+    let before = SystemTime::now();
+    assert!(m.update(cx, |m, cx| m.start_count(0, cx)));
+    wait_state(cx, &m, "the total", |s| {
+        matches!(s, CountState::Done { .. })
+    });
+    let CountState::Done {
+        rows,
+        extra_results,
+        at,
+        stale,
+    } = state(cx, &m)
+    else {
+        panic!("done")
+    };
+    assert_eq!((rows, extra_results, stale), (5_000, 0, false));
+    assert!(
+        at >= before && at <= SystemTime::now(),
+        "{at:?} not between {before:?} and now"
+    );
+}
+
+#[gpui_kit::test]
+fn a_timed_out_count_says_after_how_many_rows(cx: &mut TestAppContext) {
+    let fx = fixture("", "read_only = true");
+    let m = model(cx, &fx);
+    parked(cx, &m, FIVE_K, 1_000);
+    m.update(cx, |m, cx| {
+        assert!(m.start_count(0, cx));
+        let CountState::Counting { id, .. } = m.results()[0].count else {
+            panic!("counting")
+        };
+        m.apply(Event::CountDone {
+            count_id: id,
+            result: Err(CountFailed::Count(CountError::TimedOut { rows: 8_192 })),
+        });
+    });
+    assert_eq!(
+        state(cx, &m),
+        CountState::Failed("timed out after 8,192 rows".into())
+    );
+}
+
+#[gpui_kit::test]
+fn a_commit_keeps_the_count_and_marks_it_from_before(cx: &mut TestAppContext) {
+    let fx = fixture(BIG, "");
+    let m = ready(cx, &fx, "t");
+    assert!(m.update(cx, |m, cx| m.start_count(0, cx)));
+    wait_state(cx, &m, "the total", |s| {
+        matches!(s, CountState::Done { .. })
+    });
+    let run = m.read_with(cx, |m, _| m.run_id());
+    assert!(m.update(cx, |m, cx| m.stage_cell(0, 1, "z", cx)));
+    assert!(m.update(cx, |m, cx| m.save(cx)), "the save starts");
+    wait_prompt(cx, &m);
+    m.update(cx, |m, cx| m.commit(cx));
+    wait_real(cx, "the commit's re-run", |cx| {
+        m.read_with(cx, |m, _| m.run_id() > run && m.parked_at_cap().is_some())
+    });
+    let s = state(cx, &m);
+    assert!(
+        matches!(
+            s,
+            CountState::Done {
+                rows: 2_500,
+                stale: true,
+                ..
+            }
+        ),
+        "the count survives the re-run, marked from before the commit: {s:?}"
+    );
+    let t = m.read_with(cx, |m, _| m.count_tool(Some(0)));
+    assert!(
+        matches!(
+            t,
+            CountTool::Ready {
+                done: Some(EarlierCount { stale: true, .. }),
+                ..
+            }
+        ),
+        "the toolbar knows the total is from before the commit: {t:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn a_filter_change_drops_the_count(cx: &mut TestAppContext) {
+    let fx = fixture(BIG, "");
+    let m = ready(cx, &fx, "t");
+    assert!(m.update(cx, |m, cx| m.start_count(0, cx)));
+    wait_state(cx, &m, "the total", |s| {
+        matches!(s, CountState::Done { .. })
+    });
+    let run = m.read_with(cx, |m, _| m.run_id());
+    assert!(m.update(cx, |m, cx| m.apply_filter("id > 10", cx)));
+    wait_real(cx, "the filtered run", |cx| {
+        m.read_with(cx, |m, _| m.run_id() > run && !m.results().is_empty())
+    });
+    assert_eq!(state(cx, &m), CountState::Idle);
+}
+
+#[gpui_kit::test]
+fn a_pending_commit_carry_never_reaches_a_plain_run(cx: &mut TestAppContext) {
+    use std::{cell::Cell, rc::Rc};
+    let fx = fixture(BIG, "");
+    let m = model(cx, &fx);
+    // The subscriber stops running browse SQL before the commit, so its carry stays pending.
+    let follow = Rc::new(Cell::new(true));
+    let gate = Rc::clone(&follow);
+    cx.update(|cx| {
+        cx.subscribe(&m, move |m, e: &dbento_app::browse::BrowseEvent, cx| {
+            if let dbento_app::browse::BrowseEvent::Run(sql) = e
+                && gate.get()
+            {
+                let sql = sql.clone();
+                m.update(cx, |m, cx| m.run(sql, cx));
+            }
+        })
+        .detach();
+    });
+    m.update(cx, |m, cx| {
+        m.load_target(dbento_core::RelationRef::new("main", "t"), cx)
+    });
+    wait_real(cx, "an editable browse", |cx| {
+        m.read_with(cx, |m, _| m.editable() && !m.running())
+    });
+    assert!(m.update(cx, |m, cx| m.start_count(0, cx)));
+    wait_state(cx, &m, "the total", |s| {
+        matches!(s, CountState::Done { .. })
+    });
+    assert!(m.update(cx, |m, cx| m.stage_cell(0, 1, "z", cx)));
+    assert!(m.update(cx, |m, cx| m.save(cx)));
+    wait_prompt(cx, &m);
+    follow.set(false);
+    m.update(cx, |m, cx| m.commit(cx));
+    wait_real(cx, "the commit", |cx| {
+        m.read_with(cx, |m, _| m.edits().is_empty())
+    });
+    m.update(cx, |m, cx| m.clear_browse(cx));
+    run_to_end(cx, &m, "SELECT x FROM t");
+    assert_eq!(
+        state(cx, &m),
+        CountState::Idle,
+        "a plain run inherits no count"
+    );
+}
+
+#[gpui_kit::test]
+fn a_carry_whose_rerun_was_refused_never_reaches_the_next_browse_run(cx: &mut TestAppContext) {
+    use dbento_app::browse::BrowseEvent;
+    use dbento_app::tab_model::Fence;
+    use std::{cell::Cell, rc::Rc};
+    let fx = fixture(BIG, "");
+    let m = model(cx, &fx);
+    // Armed, the subscriber fences the tab around the commit's re-run, so begin_run refuses it.
+    let refuse = Rc::new(Cell::new(false));
+    let armed = Rc::clone(&refuse);
+    cx.update(|cx| {
+        cx.subscribe(&m, move |m, e: &BrowseEvent, cx| {
+            if let BrowseEvent::Run(sql) = e {
+                let sql = sql.clone();
+                let fenced = armed.replace(false);
+                m.update(cx, |m, cx| {
+                    if fenced {
+                        m.set_fence(Some(Fence::Gone), cx);
+                    }
+                    m.run(sql, cx);
+                    if fenced {
+                        m.set_fence(None, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    });
+    m.update(cx, |m, cx| {
+        m.load_target(dbento_core::RelationRef::new("main", "t"), cx)
+    });
+    wait_real(cx, "an editable browse", |cx| {
+        m.read_with(cx, |m, _| m.editable() && !m.running())
+    });
+    assert!(m.update(cx, |m, cx| m.start_count(0, cx)));
+    wait_state(cx, &m, "the total", |s| {
+        matches!(s, CountState::Done { .. })
+    });
+    assert!(m.update(cx, |m, cx| m.stage_cell(0, 1, "z", cx)));
+    assert!(m.update(cx, |m, cx| m.save(cx)));
+    wait_prompt(cx, &m);
+    refuse.set(true);
+    let run = m.read_with(cx, |m, _| m.run_id());
+    m.update(cx, |m, cx| m.commit(cx));
+    wait_real(cx, "the refused re-run", |cx| {
+        m.read_with(cx, |m, _| m.edits().is_empty() && !refuse.get())
+    });
+    assert_eq!(
+        m.read_with(cx, |m, _| m.run_id()),
+        run,
+        "the fenced re-run never started"
+    );
+    assert!(m.update(cx, |m, cx| m.apply_filter("id > 10", cx)));
+    wait_real(cx, "the filtered run", |cx| {
+        m.read_with(cx, |m, _| m.run_id() > run && !m.results().is_empty())
+    });
+    assert_eq!(
+        state(cx, &m),
+        CountState::Idle,
+        "a filter change after a refused re-run inherits no count"
+    );
+}
+
+#[gpui_kit::test]
+fn run_again_after_a_count_loads_every_counted_row(cx: &mut TestAppContext) {
+    let fx = fixture("", "read_only = true");
+    init_tokio(cx);
+    // A short idle complete reads the re-run past its first-rows pause with no click.
+    let tuning = RunnerTuning {
+        idle_complete: std::time::Duration::from_millis(50),
+        ..RunnerTuning::default()
+    };
+    let m = cx.new(|_| TabModel::with_tuning(spec(&fx, "lite"), tuning));
+    parked(cx, &m, FIVE_K, 100);
+    assert!(m.update(cx, |m, cx| m.start_count(0, cx)));
+    wait_state(cx, &m, "the total", |s| {
+        matches!(s, CountState::Done { .. })
+    });
+    wait_real(cx, "the closed stream", |cx| {
+        m.read_with(cx, |m, _| !m.running() && m.can_run_again())
+    });
+    let run = m.read_with(cx, |m, _| m.run_id());
+    assert!(m.update(cx, |m, cx| m.run_again(cx)));
+    assert_eq!(
+        m.read_with(cx, |m, _| m.max_rows()),
+        Some(10_000),
+        "the step that holds 5,000, not 1,000"
+    );
+    wait_real(cx, "every row", |cx| {
+        m.read_with(cx, |m, _| {
+            m.run_id() > run
+                && !m.running()
+                && m.results().first().is_some_and(|r| r.store.rows() == 5_000)
+        })
     });
 }

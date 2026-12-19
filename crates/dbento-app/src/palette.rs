@@ -222,6 +222,8 @@ pub enum PaletteCommand {
     ToggleComment,
     /// Cancels the active run.
     CancelQuery,
+    /// Counts the shown result's rows, or cancels the running count.
+    CountRows,
     /// Opens the new connection dialog.
     NewConnection,
     /// Re-reads `dbento.toml`.
@@ -252,7 +254,7 @@ pub enum PaletteCommand {
 
 impl PaletteCommand {
     /// Every command, in the order the Commands group lists them.
-    pub const ALL: [PaletteCommand; 23] = [
+    pub const ALL: [PaletteCommand; 24] = [
         Self::NewTab,
         Self::CloseTab,
         Self::SaveQuery,
@@ -263,6 +265,7 @@ impl PaletteCommand {
         Self::ExplainAnalyze,
         Self::ToggleComment,
         Self::CancelQuery,
+        Self::CountRows,
         Self::NewConnection,
         Self::ReloadWorkspace,
         Self::OpenWorkspace,
@@ -291,6 +294,7 @@ impl PaletteCommand {
             Self::ExplainAnalyze => "Explain analyze",
             Self::ToggleComment => "Toggle line comment",
             Self::CancelQuery => "Cancel query",
+            Self::CountRows => "Count rows",
             Self::NewConnection => "New connection",
             Self::ReloadWorkspace => "Reload dbento.toml",
             Self::OpenWorkspace => "Open workspace\u{2026}",
@@ -320,6 +324,7 @@ impl PaletteCommand {
             Self::ExplainAnalyze => Box::new(keymap::ExplainAnalyze),
             Self::ToggleComment => Box::new(keymap::ToggleComment),
             Self::CancelQuery => Box::new(keymap::CancelQuery),
+            Self::CountRows => Box::new(keymap::CountRows),
             Self::NewConnection => Box::new(keymap::NewConnection),
             Self::ReloadWorkspace => Box::new(keymap::ReloadWorkspace),
             Self::OpenWorkspace => Box::new(keymap::OpenWorkspace),
