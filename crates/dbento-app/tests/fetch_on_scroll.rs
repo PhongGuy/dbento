@@ -3,7 +3,7 @@ use crate::support;
 use crate::support::{LONG, MANY, grid_offset, grid_table, label_of, opened, present, wait_real};
 use dbento_app::results_pane::summary;
 use dbento_app::runner::{Event, StatementEnd, StopReason};
-use gpui_kit::TestAppContext;
+use gpui_kit::{AppContext as _, TestAppContext};
 
 fn rows(cx: &mut TestAppContext, o: &support::Opened) -> u64 {
     o.model(cx)
@@ -427,4 +427,161 @@ fn a_run_again_from_a_scrolled_grid_loads_one_page(cx: &mut TestAppContext) {
     );
     assert_eq!(rows(cx, &o), 100, "a new run loads one page");
     assert_eq!(grid_offset(cx, &o), 0.0, "a new run starts at the top");
+}
+
+// Ninety rows end within the cap, so result 0 scrolls without loading; MANY then parks at it.
+const SHORT_THEN_MANY: &str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 90) SELECT x FROM r; WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 5000) SELECT x FROM r";
+
+fn rows_of(cx: &mut TestAppContext, o: &support::Opened, ix: usize) -> u64 {
+    o.model(cx)
+        .read_with(cx, |m, _| m.results().get(ix).map_or(0, |r| r.store.rows()))
+}
+
+/// Renders a few frames over real time, so the kit gets every chance to ask for more rows.
+fn frames(cx: &mut TestAppContext, o: &support::Opened) {
+    for _ in 0..5 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(present(cx, o.win, "result-grid"), "the grid is drawn");
+    }
+}
+
+/// Runs SHORT_THEN_MANY at a cap of 100 and waits for statement 1 to park there.
+fn short_then_parked(cx: &mut TestAppContext) -> support::Opened {
+    let o = opened(cx, "", "", 0);
+    let m = o.model(cx);
+    m.update(cx, |m, _| m.set_max_rows(Some(100)));
+    o.run(cx, SHORT_THEN_MANY);
+    wait_real(cx, "the park at the cap", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap() == Some(1))
+    });
+    o
+}
+
+fn view(cx: &mut TestAppContext, o: &support::Opened, v: dbento_app::results_pane::ResultView) {
+    let p = o
+        .shell
+        .read_with(cx, |s, cx| s.tab().unwrap().read(cx).results_pane().clone());
+    cx.update_window(o.win, |_, w, cx| p.update(cx, |p, cx| p.set_view(v, w, cx)))
+        .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn switching_to_a_capped_result_from_a_scrolled_one_loads_nothing(cx: &mut TestAppContext) {
+    let o = short_then_parked(cx);
+    support::click_id(cx, o.win, ("statement-result", 0usize));
+    grid_table(cx, &o).update(cx, |t, cx| t.scroll_to_row(89, cx));
+    assert!(present(cx, o.win, "result-grid"));
+    assert_ne!(grid_offset(cx, &o), 0.0, "the grid did not scroll");
+    support::click_id(cx, o.win, ("statement-result", 1usize));
+    frames(cx, &o);
+    assert_eq!(rows_of(cx, &o, 1), 100, "a switch is not a scroll");
+    assert_eq!(o.model(cx).read_with(cx, |m, _| m.parked_at_cap()), Some(1));
+}
+
+#[gpui_kit::test]
+fn switching_back_to_a_scrolled_capped_result_loads_nothing(cx: &mut TestAppContext) {
+    let o = short_then_parked(cx);
+    let m = o.model(cx);
+    support::click_id(cx, o.win, ("statement-result", 1usize));
+    grid_table(cx, &o).update(cx, |t, cx| t.scroll_to_row(99, cx));
+    wait_real(cx, "the scrolled page", |cx| {
+        present(cx, o.win, "result-grid")
+            && rows_of(cx, &o, 1) == 200
+            && m.read_with(cx, |m, _| m.parked_at_cap() == Some(1))
+    });
+    assert_ne!(grid_offset(cx, &o), 0.0, "the grid did not scroll");
+    support::click_id(cx, o.win, ("statement-result", 0usize));
+    grid_table(cx, &o).update(cx, |t, cx| t.scroll_to_row(0, cx));
+    assert!(present(cx, o.win, "result-grid"));
+    support::click_id(cx, o.win, ("statement-result", 1usize));
+    frames(cx, &o);
+    assert_eq!(rows_of(cx, &o, 1), 200, "a switch is not a scroll");
+    assert_eq!(m.read_with(cx, |m, _| m.parked_at_cap()), Some(1));
+}
+
+#[gpui_kit::test]
+fn switching_query_tabs_loads_nothing(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    let model = |cx: &mut TestAppContext, ix: usize| {
+        o.shell
+            .read_with(cx, |s, cx| s.tabs()[ix].read(cx).model().clone())
+    };
+    // Each tab parks MANY at 100 and scrolls once, which loads its second page.
+    for ix in 0..2 {
+        if ix == 1 {
+            support::click_id(cx, o.win, "tab-new");
+        }
+        let m = model(cx, ix);
+        m.update(cx, |m, _| m.set_max_rows(Some(100)));
+        o.run(cx, MANY);
+        wait_real(cx, "the park at the cap", |cx| {
+            m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+        });
+        grid_table(cx, &o).update(cx, |t, cx| t.scroll_to_row(99, cx));
+        wait_real(cx, "the scrolled page", |cx| {
+            present(cx, o.win, "result-grid")
+                && rows(cx, &o) == 200
+                && m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+        });
+        assert_ne!(grid_offset(cx, &o), 0.0, "the grid did not scroll");
+    }
+    for ix in [0usize, 1, 0] {
+        support::click_id(cx, o.win, ("tab", ix));
+        frames(cx, &o);
+    }
+    for ix in 0..2 {
+        let m = model(cx, ix);
+        let rows = m.read_with(cx, |m, _| m.results()[0].store.rows());
+        assert_eq!(rows, 200, "tab {ix}: a tab switch is not a scroll");
+        assert!(m.read_with(cx, |m, _| m.parked_at_cap().is_some()));
+    }
+}
+
+#[gpui_kit::test]
+fn the_record_view_round_trip_loads_nothing(cx: &mut TestAppContext) {
+    use dbento_app::results_pane::ResultView;
+    let o = opened(cx, "", "", 0);
+    let m = o.model(cx);
+    m.update(cx, |m, _| m.set_max_rows(Some(100)));
+    o.run(cx, MANY);
+    wait_real(cx, "the park at the cap", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    grid_table(cx, &o).update(cx, |t, cx| t.scroll_to_row(99, cx));
+    wait_real(cx, "the scrolled page", |cx| {
+        present(cx, o.win, "result-grid")
+            && rows(cx, &o) == 200
+            && m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    let y = grid_offset(cx, &o);
+    assert_ne!(y, 0.0, "the grid did not scroll");
+    // A row already on screen, so the return to the grid has nowhere to move.
+    grid_table(cx, &o).update(cx, |t, cx| t.set_selected_row(95, cx));
+    assert!(present(cx, o.win, "result-grid"));
+    view(cx, &o, ResultView::Record);
+    view(cx, &o, ResultView::Grid);
+    frames(cx, &o);
+    assert_eq!(grid_offset(cx, &o), y, "the grid did not move");
+    assert_eq!(rows(cx, &o), 200, "a view toggle is not a scroll");
+    assert!(m.read_with(cx, |m, _| m.parked_at_cap().is_some()));
+}
+
+#[gpui_kit::test]
+fn a_result_switch_in_the_record_view_loads_nothing_back_in_the_grid(cx: &mut TestAppContext) {
+    use dbento_app::results_pane::ResultView;
+    let o = short_then_parked(cx);
+    support::click_id(cx, o.win, ("statement-result", 0usize));
+    grid_table(cx, &o).update(cx, |t, cx| t.scroll_to_row(89, cx));
+    assert!(present(cx, o.win, "result-grid"));
+    let y = grid_offset(cx, &o);
+    assert_ne!(y, 0.0, "the grid did not scroll");
+    grid_table(cx, &o).update(cx, |t, cx| t.set_selected_row(85, cx));
+    view(cx, &o, ResultView::Record);
+    support::click_id(cx, o.win, ("statement-result", 1usize));
+    view(cx, &o, ResultView::Grid);
+    frames(cx, &o);
+    assert_eq!(grid_offset(cx, &o), y, "the record's row was on screen");
+    assert_eq!(rows_of(cx, &o, 1), 100, "a switch is not a scroll");
+    assert_eq!(o.model(cx).read_with(cx, |m, _| m.parked_at_cap()), Some(1));
 }
