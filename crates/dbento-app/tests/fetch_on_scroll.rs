@@ -439,8 +439,8 @@ fn rows_of(cx: &mut TestAppContext, o: &support::Opened, ix: usize) -> u64 {
 
 /// Renders a few frames over real time, so the kit gets every chance to ask for more rows.
 fn frames(cx: &mut TestAppContext, o: &support::Opened) {
-    for _ in 0..5 {
-        std::thread::sleep(std::time::Duration::from_millis(100));
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
         assert!(present(cx, o.win, "result-grid"), "the grid is drawn");
     }
 }
@@ -494,6 +494,7 @@ fn switching_back_to_a_scrolled_capped_result_loads_nothing(cx: &mut TestAppCont
     support::click_id(cx, o.win, ("statement-result", 0usize));
     grid_table(cx, &o).update(cx, |t, cx| t.scroll_to_row(0, cx));
     assert!(present(cx, o.win, "result-grid"));
+    assert_eq!(grid_offset(cx, &o), 0.0, "result 0 scrolled to its top");
     support::click_id(cx, o.win, ("statement-result", 1usize));
     frames(cx, &o);
     assert_eq!(rows_of(cx, &o, 1), 200, "a switch is not a scroll");
@@ -584,4 +585,41 @@ fn a_result_switch_in_the_record_view_loads_nothing_back_in_the_grid(cx: &mut Te
     assert_eq!(grid_offset(cx, &o), y, "the record's row was on screen");
     assert_eq!(rows_of(cx, &o, 1), 100, "a switch is not a scroll");
     assert_eq!(o.model(cx).read_with(cx, |m, _| m.parked_at_cap()), Some(1));
+}
+
+// Only a run's last statement parks, so the 250 rows end cut at the cap of 100 and MANY parks.
+const LONGER_THEN_MANY: &str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 250) SELECT x FROM r; WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 5000) SELECT x FROM r";
+
+// A parked result is never shorter than an earlier result of its run, so a switch from the
+// deepest offset there is lands without the grid clamping it, and the offset still holds.
+#[gpui_kit::test]
+fn switching_from_a_cut_result_at_its_end_keeps_the_offset_and_loads_nothing(
+    cx: &mut TestAppContext,
+) {
+    let o = opened(cx, "", "", 0);
+    let m = o.model(cx);
+    m.update(cx, |m, _| m.set_max_rows(Some(100)));
+    o.run(cx, LONGER_THEN_MANY);
+    wait_real(cx, "the park at the cap", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap() == Some(1))
+    });
+    let cut = m.read_with(cx, |m, _| {
+        matches!(m.results()[0].store.end(), Some(StatementEnd::Truncated(_)))
+    });
+    assert!(cut, "statement 0 ended cut at the cap");
+    assert_eq!(rows_of(cx, &o, 0), 100);
+    support::click_id(cx, o.win, ("statement-result", 0usize));
+    grid_table(cx, &o).update(cx, |t, cx| t.scroll_to_row(99, cx));
+    assert!(present(cx, o.win, "result-grid"));
+    let y = grid_offset(cx, &o);
+    assert_ne!(y, 0.0, "the grid did not scroll");
+    support::click_id(cx, o.win, ("statement-result", 1usize));
+    frames(cx, &o);
+    assert_eq!(
+        grid_offset(cx, &o),
+        y,
+        "the switch kept the offset unclamped"
+    );
+    assert_eq!(rows_of(cx, &o, 1), 100, "a switch is not a scroll");
+    assert_eq!(m.read_with(cx, |m, _| m.parked_at_cap()), Some(1));
 }
