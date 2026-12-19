@@ -118,7 +118,7 @@ async fn torture_names_internal_tables_and_generated_columns() {
                 .unwrap()
         ),
         [
-            col("id", "INTEGER", true, Some(1), None),
+            col("id", "INTEGER", false, Some(1), None),
             col("v", "TEXT", true, None, Some("'x'"))
         ]
     );
@@ -151,6 +151,48 @@ async fn torture_names_internal_tables_and_generated_columns() {
             ran.unwrap_or_else(|e| panic!("{sql}: {e}"));
         }
     }
+    s.close().await.unwrap();
+}
+
+const KEYS: &str = "
+CREATE TABLE alias (id INTEGER PRIMARY KEY);
+CREATE TABLE desc_col (id INTEGER PRIMARY KEY DESC);
+CREATE TABLE desc_constraint (id INTEGER, PRIMARY KEY (id DESC));
+CREATE TABLE int_pk (id INT PRIMARY KEY);
+CREATE TABLE no_rowid (id TEXT PRIMARY KEY) WITHOUT ROWID;
+CREATE TABLE composite (a INTEGER NOT NULL, b INTEGER, PRIMARY KEY (a, b));
+";
+
+#[tokio::test]
+async fn only_a_rowid_alias_key_reads_as_not_null() {
+    let fx = sqlite_fixture(KEYS, "");
+    let mut s = fx.session(read_only()).await;
+    let mut nullable = Vec::new();
+    for table in [
+        "alias",
+        "desc_col",
+        "desc_constraint",
+        "int_pk",
+        "no_rowid",
+        "composite",
+    ] {
+        for c in s.columns(&RelationRef::new("main", table)).await.unwrap() {
+            nullable.push((format!("{table}.{}", c.name()), c.nullable()));
+        }
+    }
+    let want: Vec<(String, bool)> = [
+        ("alias.id", false),
+        ("desc_col.id", true),
+        ("desc_constraint.id", false),
+        ("int_pk.id", true),
+        ("no_rowid.id", false),
+        ("composite.a", false),
+        ("composite.b", true),
+    ]
+    .iter()
+    .map(|(n, b)| ((*n).to_owned(), *b))
+    .collect();
+    assert_eq!(nullable, want);
     s.close().await.unwrap();
 }
 

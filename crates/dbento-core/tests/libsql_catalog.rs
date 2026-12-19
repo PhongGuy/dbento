@@ -66,7 +66,7 @@ async fn schemas_relations_and_columns_read_as_sqlite_does_for_either_token() {
         assert_eq!(
             shape,
             [
-                ("id", "INTEGER", true, Some(1), None),
+                ("id", "INTEGER", false, Some(1), None),
                 ("name", "TEXT", false, None, Some("'x'")),
                 ("note", "", true, None, None),
             ]
