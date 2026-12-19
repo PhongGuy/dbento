@@ -985,6 +985,7 @@ impl TabModel {
         self.limits = AppLimits {
             max_rows: self.max_rows,
             max_result_bytes: self.max_result_bytes,
+            ..AppLimits::default()
         };
         self.run_text = self
             .spec
@@ -4345,6 +4346,7 @@ impl TabModel {
                 limits: AppLimits {
                     max_rows: Some(max_rows),
                     max_result_bytes,
+                    ..self.limits
                 },
                 confirm_writes: self.confirms_writes(),
                 // The continuation's text is Dbento's own browse SQL, with no placeholders.

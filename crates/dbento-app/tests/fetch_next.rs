@@ -282,6 +282,7 @@ async fn the_memory_budget_still_ends_a_fetch_all() {
         limits: AppLimits {
             max_rows: Some(1000),
             max_result_bytes: 1 << 20,
+            ..AppLimits::default()
         },
         confirm_writes: false,
         params: dbento_core::ParamValues::default(),

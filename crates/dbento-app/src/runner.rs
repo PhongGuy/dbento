@@ -420,6 +420,9 @@ pub const WIDE_1M_HEAP_BYTES: u64 = 561_065_127;
 /// multiple of 64 MiB (704 MiB).
 pub const DEFAULT_MAX_RESULT_BYTES: u64 = 11 * (64 << 20);
 
+/// How long a paused stream stays open by default, counted from its first pause.
+pub const DEFAULT_STREAM_LIFE: Duration = Duration::from_secs(300);
+
 /// The app's per-statement limits; the default caps a result at 100,000 rows and at
 /// [`DEFAULT_MAX_RESULT_BYTES`] of batch heap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -427,6 +430,8 @@ pub struct AppLimits {
     pub max_rows: Option<u64>,
     /// The batch heap a result may hold; the batch that would pass it ends the run.
     pub max_result_bytes: u64,
+    /// How long a paused stream may stay open from its first pause; None: no limit.
+    pub stream_life: Option<Duration>,
 }
 
 impl Default for AppLimits {
@@ -434,6 +439,7 @@ impl Default for AppLimits {
         AppLimits {
             max_rows: Some(1_000),
             max_result_bytes: DEFAULT_MAX_RESULT_BYTES,
+            stream_life: Some(DEFAULT_STREAM_LIFE),
         }
     }
 }
@@ -1802,6 +1808,7 @@ async fn run_script(
             last,
             park,
             budget: limits.max_result_bytes,
+            life: limits.stream_life,
             started,
         };
         let mut tally = Tally::default();
@@ -2042,6 +2049,8 @@ struct Plan {
     park: bool,
     /// The batch heap the result may hold.
     budget: u64,
+    /// How long the stream may stay open from its first pause; None: no limit.
+    life: Option<Duration>,
     started: Instant,
 }
 
@@ -2059,6 +2068,24 @@ struct Tally {
     parked: Duration,
     /// The outcome of the latest park at the row cap; None until the first.
     capped: Option<Outcome>,
+    /// When the stream must close; set at its first pause.
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl Tally {
+    // The clock starts at the stream's first pause; later pauses keep it running.
+    fn pause(&mut self, life: Option<Duration>) {
+        if self.deadline.is_none() {
+            self.deadline = life.map(|l| tokio::time::Instant::now() + l);
+        }
+    }
+
+    // Checked before each wait: a wait polls its command first, so a queued Fetch would
+    // otherwise outrun a deadline that has already passed.
+    fn life_over(&self) -> bool {
+        self.deadline
+            .is_some_and(|d| tokio::time::Instant::now() >= d)
+    }
 }
 
 /// Streams `stream` to the view. The last statement sends `first_rows` and one more batch,
@@ -2129,13 +2156,18 @@ async fn pump(stream: &mut ResultStream<'_>, cx: &Ctx<'_>, plan: &Plan, tally: &
                 }
                 paused_sent = true;
             }
+            tally.pause(plan.life);
+            // A spent lifetime ends the pause as an idle wait would; the held batch goes next.
+            if tally.life_over() {
+                parks = false;
+                continue;
+            }
             // Each park waits afresh, so idle complete counts from the last batch sent.
             let since = Instant::now();
-            let pulled = unless_released(
-                parked,
-                tokio::time::timeout(cx.tuning.idle_complete, cx.wait_pull()),
-            )
-            .await;
+            let idle_at = tokio::time::Instant::now() + cx.tuning.idle_complete;
+            let until = tally.deadline.map_or(idle_at, |d| d.min(idle_at));
+            let pulled =
+                unless_released(parked, tokio::time::timeout_at(until, cx.wait_pull())).await;
             tally.parked += since.elapsed();
             match pulled {
                 None | Some(Err(_)) => parks = false,
@@ -2226,13 +2258,22 @@ async fn at_cap(
     if !cx.send(reached).await {
         return AtCap::End(Flow::Hangup);
     }
-    // One timer per park: a Fetch that re-parks starts a fresh one.
+    // One idle timer per park, as a Fetch that re-parks starts a fresh one; the lifetime
+    // ends the park instead when it runs out first.
+    tally.pause(plan.life);
     let since = Instant::now();
-    let fetched = unless_released(
-        parked,
-        tokio::time::timeout(cx.tuning.park_at_cap, cx.wait_fetch()),
-    )
-    .await;
+    let park_until = tokio::time::Instant::now() + cx.tuning.park_at_cap;
+    let (until, by) = match (tally.deadline, plan.life) {
+        (Some(d), Some(life)) if d <= park_until => (d, ParkEnd::Lifetime(life)),
+        _ => (park_until, ParkEnd::Idle),
+    };
+    let fetched = if tally.life_over() {
+        Some(Err(()))
+    } else {
+        unless_released(parked, tokio::time::timeout_at(until, cx.wait_fetch()))
+            .await
+            .map(|r| r.map_err(|_| ()))
+    };
     tally.parked += since.elapsed();
     let command = match fetched {
         None => {
@@ -2242,10 +2283,10 @@ async fn at_cap(
             }
             return AtCap::End(Flow::Ended(StatementEnd::Truncated(outcome)));
         }
-        Some(Err(_)) => {
+        Some(Err(())) => {
             let expired = Event::ParkExpired {
                 run_id: cx.run_id,
-                by: ParkEnd::Idle,
+                by,
             };
             if !cx.send(expired).await {
                 return AtCap::End(Flow::Hangup);
