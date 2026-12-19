@@ -27,6 +27,7 @@ mod approval_wait;
 mod beekeeper_read;
 mod browse_keyset;
 mod browse_sorted;
+mod browse_sorted_my;
 mod byte_limit;
 mod client_cert;
 mod column_source;
