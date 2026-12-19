@@ -76,8 +76,8 @@ pub use paths::StatePaths;
 
 pub mod ai_policy;
 pub use ai_policy::{
-    AiTuningPolicy, AppendAuditError, AuditOutcome, Limit, SavePolicyError, TuningAudit,
-    WorkspacePolicy, append_tuning_audit,
+    AiTuningPolicy, AppendAuditError, AuditOutcome, Limit, ReadPolicyError, SavePolicyError,
+    TuningAudit, WorkspacePolicy, append_tuning_audit,
 };
 
 mod legacy_secret;
