@@ -148,11 +148,11 @@ pub enum BrowseError {
     /// not name the identity columns with plain values.
     #[error("a keyset continuation needs an unsorted browse keyed by its primary key or rowid")]
     Keyset,
-    /// The sort column's values cannot be compared exactly in SQL, so the browse cannot
-    /// continue after one.
+    /// A sort or key column's value cannot be written exactly into SQL, so the browse cannot
+    /// continue after it.
     #[error("column {column} cannot continue by key")]
     Unkeyable {
-        /// The sort column.
+        /// The sort or key column whose value was refused.
         column: String,
     },
 }

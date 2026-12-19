@@ -2,10 +2,10 @@
 //! broken by the key in the sort's direction, with NULLs placed where the engine sorts them.
 
 use super::{BrowseError, Sort};
-use crate::Engine;
 use crate::introspect::{quote_ident, quote_literal};
 use crate::rowedit::EditTarget;
 use crate::rowedit::sql::pg_hex;
+use crate::{CellRef, Engine};
 
 /// One sort or key cell of the last row loaded, as the grid holds it.
 #[non_exhaustive]
@@ -19,6 +19,50 @@ pub enum SortValue {
     Number(String),
     /// Raw bytes.
     Bytes(Vec<u8>),
+}
+
+impl SortValue {
+    /// The value of a delivered cell: Number when the engine stored it as a number.
+    /// None for a cell kind with no lossless text.
+    pub fn from_cell(cell: CellRef<'_>, number: bool) -> Option<SortValue> {
+        Some(match cell {
+            CellRef::Null => SortValue::Null,
+            CellRef::Text(t) if number => SortValue::Number(t.to_owned()),
+            CellRef::Text(t) => SortValue::Text(t.to_owned()),
+            CellRef::Bytes(b) => SortValue::Bytes(b.to_vec()),
+        })
+    }
+}
+
+/// The longest literal a cursor writes into SQL; a longer value cannot continue by key.
+const MAX_LITERAL: usize = 8192;
+
+/// Whether `text` is a plain decimal number, `-?digits(.digits)?([eE][+-]?digits)?`, so it can
+/// be written into SQL verbatim; `inf`, `NaN` and anything else are refused.
+pub(crate) fn number_ok(text: &str) -> bool {
+    // Consumes a run of ASCII digits and says whether there was at least one.
+    fn digits(c: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+        let mut any = false;
+        while c.next_if(char::is_ascii_digit).is_some() {
+            any = true;
+        }
+        any
+    }
+    let mut c = text.chars().peekable();
+    c.next_if_eq(&'-');
+    if !digits(&mut c) {
+        return false;
+    }
+    if c.next_if_eq(&'.').is_some() && !digits(&mut c) {
+        return false;
+    }
+    if c.next_if(|x| matches!(x, 'e' | 'E')).is_some() {
+        c.next_if(|x| matches!(x, '+' | '-'));
+        if !digits(&mut c) {
+            return false;
+        }
+    }
+    c.next().is_none()
 }
 
 /// How a multi-column comparison is written.
@@ -69,17 +113,20 @@ fn expanded(columns: &[String], values: &[String], op: &str) -> String {
 }
 
 /// The condition that keeps rows after `value` in the sort column and `key` among its ties,
-/// refused unless the target has a stable key and a NULL value can be placed.
+/// refused (`Keyset`) unless the engine's NULL placement is known, the target has a stable key,
+/// `key` names its identity columns in order with values, and a NULL value can be placed.
 pub(crate) fn sorted_condition(
     target: &EditTarget,
     sort: &Sort,
     value: &SortValue,
     key: &[(String, SortValue)],
 ) -> Result<String, BrowseError> {
-    if !target.stable_key() {
+    // Only these engines' NULL placement is known; elsewhere a NULL run could be skipped.
+    let engine = target.engine();
+    let placed = matches!(engine, Engine::Postgres | Engine::Sqlite | Engine::Mysql);
+    if !target.stable_key() || !placed {
         return Err(BrowseError::Keyset);
     }
-    let engine = target.engine();
     let not_null = match target.column(&sort.column) {
         Some(column) => !column.meta().nullable(),
         None if target.locators().contains(&sort.column) => true,
@@ -96,13 +143,23 @@ pub(crate) fn sorted_condition(
     } else {
         TupleForm::Row
     };
+    // The key must name the identity columns in order, each with a value, the sort column aside.
+    let unsorted = |c: &&String| **c != sort.column;
+    let named = key
+        .iter()
+        .map(|(c, _)| c)
+        .filter(unsorted)
+        .eq(target.identity().iter().filter(unsorted));
+    if !named || key.iter().any(|(_, v)| *v == SortValue::Null) {
+        return Err(BrowseError::Keyset);
+    }
     let (mut cols, mut vals) = (Vec::new(), Vec::new());
     for (column, v) in key.iter().filter(|(c, _)| *c != sort.column) {
         cols.push(quote_ident(engine, column));
-        vals.push(sort_literal(engine, v).ok_or(BrowseError::Keyset)?);
+        vals.push(sort_literal(engine, v, column)?.ok_or(BrowseError::Keyset)?);
     }
     // A NULL cursor has no place to resume from unless key columns order the NULL run.
-    let x = match sort_literal(engine, value) {
+    let x = match sort_literal(engine, value, &sort.column)? {
         None if cols.is_empty() || not_null => return Err(BrowseError::Keyset),
         x => x,
     };
@@ -130,14 +187,26 @@ pub(crate) fn sorted_condition(
     })
 }
 
-/// The literal a sort cursor writes for `value`; None for Null, and for bytes on SQL Server.
-fn sort_literal(engine: Engine, value: &SortValue) -> Option<String> {
-    Some(match (value, engine) {
-        (SortValue::Null, _) => return None,
+/// The literal a sort cursor writes for `value`, None for Null; a value with no exact literal
+/// on `engine` is `Unkeyable` on `column`.
+fn sort_literal(
+    engine: Engine,
+    value: &SortValue,
+    column: &str,
+) -> Result<Option<String>, BrowseError> {
+    let unkeyable = || BrowseError::Unkeyable {
+        column: column.to_owned(),
+    };
+    let literal = match (value, engine) {
+        (SortValue::Null, _) => return Ok(None),
         (SortValue::Text(t), _) => quote_literal(engine, t),
-        (SortValue::Number(n), _) => n.clone(),
+        (SortValue::Number(n), _) if number_ok(n) => n.clone(),
         (SortValue::Bytes(b), Engine::Sqlite | Engine::Mysql) => format!("X'{}'", &pg_hex(b)[2..]),
-        (SortValue::Bytes(_), Engine::Mssql) => return None,
-        (SortValue::Bytes(b), _) => quote_literal(engine, &pg_hex(b)),
-    })
+        (SortValue::Bytes(b), Engine::Postgres) => quote_literal(engine, &pg_hex(b)),
+        _ => return Err(unkeyable()),
+    };
+    if literal.len() > MAX_LITERAL {
+        return Err(unkeyable());
+    }
+    Ok(Some(literal))
 }

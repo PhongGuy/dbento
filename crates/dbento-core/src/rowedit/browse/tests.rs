@@ -1,8 +1,10 @@
 //! The SQL a sorted continuation adds: one predicate per NULL placement, a tiebreak that
 //! follows the sort, and cursors that do not fit the browse refused.
-use super::sorted::{MYSQL_TUPLES, TupleForm, tuple_cmp};
+use super::sorted::{MYSQL_TUPLES, TupleForm, number_ok, tuple_cmp};
 use super::{Browse, BrowseError, Keyset, Sort, SortValue, browse_sql};
+use crate::CellRef;
 use crate::rowedit::{EditColumn, EditTarget};
+use crate::rowedit::{EditValue, RowKey};
 use crate::{ColumnMeta, Engine, RelationRef};
 
 fn col(name: &str, ty: &str, nullable: bool) -> EditColumn {
@@ -291,5 +293,161 @@ fn tuples_render_as_a_row_value_or_an_expanded_or() {
     assert_eq!(
         tuple_cmp(TupleForm::Expanded, &s(&["a"]), &s(&["1"]), "<"),
         "(a < 1)"
+    );
+}
+
+fn pg_ctid() -> EditTarget {
+    target(
+        Engine::Postgres,
+        "public",
+        vec![col("a", "pg_catalog.int4", true)],
+        &["ctid", "xmin"],
+        &["ctid", "xmin"],
+    )
+}
+
+#[test]
+fn the_cursor_follows_the_filter_and_unsorted_browses_keep_their_keyset() {
+    let t = pg();
+    let filtered =
+        Browse::new(Some("qty > 1".to_owned()), Some(Sort::new("title", false))).with_after(
+            Keyset::sorted(txt("bob"), vec![("id".to_owned(), txt("7"))]),
+        );
+    assert_eq!(
+        sql(&t, &filtered),
+        "SELECT *\nFROM public.t\nWHERE (\nqty > 1\n)\nAND ((title, id) > ('bob', '7') OR title IS NULL)\nORDER BY title ASC, id ASC"
+    );
+    let key = RowKey::new(vec![("id".to_owned(), EditValue::Text("7".to_owned()))]);
+    assert_eq!(
+        sql(&t, &Browse::default().with_after(Keyset::new(key))),
+        "SELECT *\nFROM public.t\nWHERE (id) > ('7')\nORDER BY id ASC"
+    );
+    assert_eq!(
+        sql(&t, &Browse::default()),
+        "SELECT *\nFROM public.t\nORDER BY id ASC"
+    );
+}
+
+#[test]
+fn a_cursor_that_does_not_fit_the_browse_is_malformed() {
+    let t = pg();
+    let unsorted = Keyset::new(RowKey::new(vec![(
+        "id".to_owned(),
+        EditValue::Text("7".to_owned()),
+    )]));
+    let cases = [
+        Browse::new(None, Some(Sort::new("title", false))).with_after(unsorted),
+        Browse::default().with_after(Keyset::sorted(
+            txt("bob"),
+            vec![("id".to_owned(), txt("7"))],
+        )),
+        after("title", false, txt("bob"), &[("title", txt("7"))]),
+        after("title", false, txt("bob"), &[]),
+        after("title", false, txt("bob"), &[("id", SortValue::Null)]),
+    ];
+    for b in cases {
+        assert_eq!(browse_sql(&t, &b), Err(BrowseError::Keyset), "{b:?}");
+    }
+    let ctid = [("ctid", txt("(0,1)")), ("xmin", txt("5"))];
+    assert_eq!(
+        browse_sql(&pg_ctid(), &after("a", false, txt("1"), &ctid)),
+        Err(BrowseError::Keyset)
+    );
+}
+
+#[test]
+fn sort_values_are_quoted_and_numbers_must_be_numbers() {
+    let t = pg();
+    let id = [("id", txt("7"))];
+    assert_eq!(
+        sql(&t, &after("title", true, txt("x'); DROP TABLE t; --"), &id)),
+        "SELECT *\nFROM public.t\nWHERE ((title, id) < ('x''); DROP TABLE t; --', '7'))\nORDER BY title DESC, id DESC"
+    );
+    assert_eq!(
+        sql(&t, &after("title", true, txt("a\\b"), &id)),
+        "SELECT *\nFROM public.t\nWHERE ((title, id) < (E'a\\\\b', '7'))\nORDER BY title DESC, id DESC"
+    );
+    let l = lite();
+    for bad in [
+        "inf", "NaN", "-inf", "1 OR 1=1", "0x10", "", "+1", "1.", ".5", "1e", "1e+", "--1", "1)",
+    ] {
+        assert_eq!(
+            browse_sql(&l, &after("loose", false, num(bad), &[("id", num("7"))])),
+            Err(BrowseError::Unkeyable {
+                column: "loose".into()
+            }),
+            "{bad:?}"
+        );
+        assert_eq!(
+            browse_sql(&l, &after("title", false, txt("t"), &[("id", num(bad))])),
+            Err(BrowseError::Unkeyable {
+                column: "id".into()
+            }),
+            "{bad:?}"
+        );
+    }
+    for good in [
+        "0",
+        "-12",
+        "3.5",
+        "1e300",
+        "1E-7",
+        "-0.0",
+        "2.5e+3",
+        "18446744073709551615",
+    ] {
+        assert!(number_ok(good), "{good}");
+    }
+    assert_eq!(
+        browse_sql(&t, &after("title", false, txt(&"a".repeat(8_193)), &id)),
+        Err(BrowseError::Unkeyable {
+            column: "title".into()
+        })
+    );
+    assert!(browse_sql(&t, &after("title", false, txt(&"a".repeat(8_000)), &id)).is_ok());
+}
+
+#[test]
+fn a_cell_becomes_a_sort_value_typed_as_stored() {
+    assert_eq!(
+        SortValue::from_cell(CellRef::Text("5"), true),
+        Some(num("5"))
+    );
+    assert_eq!(
+        SortValue::from_cell(CellRef::Text("5"), false),
+        Some(txt("5"))
+    );
+    assert_eq!(
+        SortValue::from_cell(CellRef::Null, true),
+        Some(SortValue::Null)
+    );
+    assert_eq!(
+        SortValue::from_cell(CellRef::Bytes(&[1, 2]), false),
+        Some(SortValue::Bytes(vec![1, 2]))
+    );
+}
+
+#[test]
+fn a_key_out_of_identity_order_is_malformed() {
+    let key = [("b", txt("1")), ("a", txt("x"))];
+    assert_eq!(
+        browse_sql(&pg_pair(), &after("n", false, txt("p"), &key)),
+        Err(BrowseError::Keyset)
+    );
+}
+
+#[test]
+fn an_engine_whose_null_placement_is_unknown_refuses_the_sorted_cursor() {
+    let t = target(
+        Engine::Duckdb,
+        "main",
+        vec![col("id", "INTEGER", false), col("title", "VARCHAR", true)],
+        &["id"],
+        &[],
+    );
+    assert!(browse_sql(&t, &Browse::new(None, Some(Sort::new("title", false)))).is_ok());
+    assert_eq!(
+        browse_sql(&t, &after("title", false, txt("bob"), &[("id", num("7"))])),
+        Err(BrowseError::Keyset)
     );
 }
