@@ -232,3 +232,11 @@ async fn the_refusal_names_only_the_statements_the_engine_can_explain() {
         assert!(!message.contains("MERGE"), "{engine}: {e}");
     }
 }
+
+#[tokio::test]
+async fn a_plan_names_its_row_bound_and_is_never_capped() {
+    let server = TestServer::sqlite(T, "").await;
+    let r = server.ok("explain", lite("SELECT * FROM t")).await;
+    assert_eq!(r["max_rows_capped"], json!(false), "{r}");
+    assert!(r["row_limit"].is_u64(), "{r}");
+}

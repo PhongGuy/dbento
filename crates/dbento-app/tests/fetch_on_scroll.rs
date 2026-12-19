@@ -396,3 +396,35 @@ fn a_capped_result_fetches_on_a_scroll_not_on_a_render(cx: &mut TestAppContext) 
     }
     assert_eq!(rows(cx, &o), 200, "no second page without a second scroll");
 }
+
+#[gpui_kit::test]
+fn a_run_again_from_a_scrolled_grid_loads_one_page(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    let m = o.model(cx);
+    m.update(cx, |m, _| m.set_max_rows(Some(100)));
+    o.run(cx, MANY);
+    wait_real(cx, "the park at the cap", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    grid_table(cx, &o).update(cx, |t, cx| t.scroll_to_row(99, cx));
+    wait_real(cx, "the scrolled page", |cx| {
+        present(cx, o.win, "result-grid")
+            && rows(cx, &o) == 200
+            && m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    assert_ne!(grid_offset(cx, &o), 0.0, "the grid did not scroll");
+    o.run(cx, MANY);
+    wait_real(cx, "the re-run's park at the cap", |cx| {
+        present(cx, o.win, "result-grid") && m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    for _ in 0..5 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(present(cx, o.win, "result-grid"));
+    }
+    assert!(
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some()),
+        "no fetch started by itself"
+    );
+    assert_eq!(rows(cx, &o), 100, "a new run loads one page");
+    assert_eq!(grid_offset(cx, &o), 0.0, "a new run starts at the top");
+}

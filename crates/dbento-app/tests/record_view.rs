@@ -99,6 +99,25 @@ fn the_record_view_starts_on_the_selection_and_steps_within_the_result(cx: &mut 
 }
 
 #[gpui_kit::test]
+fn a_rerun_puts_the_record_view_back_on_the_first_row(cx: &mut TestAppContext) {
+    let o = opened(cx, T, "", 0);
+    o.run(cx, "SELECT 1 AS n UNION ALL SELECT 2");
+    o.idle(cx);
+    click(cx, &o, "row-view-expand");
+    click(cx, &o, "record-next");
+    assert_eq!(
+        label(cx, &o, "record-position").as_deref(),
+        Some("Row 2 of 2")
+    );
+    o.run(cx, "SELECT 1 AS n UNION ALL SELECT 2");
+    o.idle(cx);
+    assert_eq!(
+        label(cx, &o, "record-position").as_deref(),
+        Some("Row 1 of 2")
+    );
+}
+
+#[gpui_kit::test]
 fn the_record_view_shows_a_free_result_and_clamps_on_a_rerun(cx: &mut TestAppContext) {
     let o = opened(cx, T, "", 0);
     o.run(cx, "SELECT 1 AS n UNION ALL SELECT 2");

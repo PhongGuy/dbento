@@ -652,3 +652,33 @@ async fn the_instructions_say_export_is_the_users_switch_and_the_file_is_unfence
         assert!(says.contains(word), "{word}: {says}");
     }
 }
+
+#[tokio::test]
+async fn the_answer_names_the_row_bound_and_max_rows_zero_is_refused() {
+    let state = ExportState::new();
+    let server = serve(&state, "", "").await;
+    state.enable(server.root(), json!({"max_rows": 3}));
+    for (asked, want) in [
+        (None, (json!(3), json!(false))),
+        (Some(2), (json!(2), json!(false))),
+        (Some(3), (json!(3), json!(false))),
+        (Some(10), (json!(3), json!(true))),
+    ] {
+        let mut args = ex("lite", MANY);
+        if let Some(n) = asked {
+            args["max_rows"] = json!(n);
+        }
+        let r = server.ok("export", args).await;
+        assert_eq!(
+            (r["row_limit"].clone(), r["max_rows_capped"].clone()),
+            want,
+            "{asked:?}: {r}"
+        );
+    }
+    let before = state.names(server.root());
+    let mut args = ex("lite", MANY);
+    args["max_rows"] = json!(0);
+    let e = server.err("export", args).await;
+    assert_eq!(e["code"], "invalid_value", "{e}");
+    assert_eq!(state.names(server.root()), before, "nothing written");
+}
