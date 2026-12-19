@@ -144,9 +144,10 @@ pub enum BrowseError {
         /// The requested column.
         column: String,
     },
-    /// The keyset is on a sorted browse, a target without a stable key, or a key that does
-    /// not name the identity columns with plain values.
-    #[error("a keyset continuation needs an unsorted browse keyed by its primary key or rowid")]
+    /// The cursor does not fit the browse: the wrong kind for its sort, a key that does not
+    /// name the identity columns in order, a NULL key part, a target without a stable key, or
+    /// an engine whose NULL placement is unknown.
+    #[error("the browse cannot continue from this cursor by key")]
     Keyset,
     /// A sort or key column's value cannot be written exactly into SQL, so the browse cannot
     /// continue after it.

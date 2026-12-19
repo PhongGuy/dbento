@@ -369,7 +369,23 @@ fn sort_values_are_quoted_and_numbers_must_be_numbers() {
     );
     let l = lite();
     for bad in [
-        "inf", "NaN", "-inf", "1 OR 1=1", "0x10", "", "+1", "1.", ".5", "1e", "1e+", "--1", "1)",
+        "inf",
+        "NaN",
+        "-inf",
+        "1 OR 1=1",
+        "0x10",
+        "",
+        "+1",
+        "1.",
+        ".5",
+        "1e",
+        "1e+",
+        "--1",
+        "1)",
+        "-",
+        "  1",
+        "1;DROP",
+        "\u{0661}\u{0662}",
     ] {
         assert_eq!(
             browse_sql(&l, &after("loose", false, num(bad), &[("id", num("7"))])),
@@ -394,6 +410,7 @@ fn sort_values_are_quoted_and_numbers_must_be_numbers() {
         "1E-7",
         "-0.0",
         "2.5e+3",
+        "1e+5",
         "18446744073709551615",
     ] {
         assert!(number_ok(good), "{good}");
