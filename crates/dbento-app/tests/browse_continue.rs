@@ -14,7 +14,9 @@ use dbento_app::results_pane::{skip_notice, summary};
 use dbento_app::runner::{Event, RunnerSpec, RunnerTuning, StatementEnd, StopReason};
 use dbento_app::staged::{GridRow, edit_value};
 use dbento_app::tab_model::{CapView, Continuation, CountState, Expiry, ScrollLoad, TabModel};
-use dbento_core::{CellRef, Change, EditValue, History, HistoryEntry, HistoryFilter, RelationRef};
+use dbento_core::{
+    CellRef, Change, EditValue, History, HistoryEntry, HistoryFilter, RelationRef, Sort,
+};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
 const LITE: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, g INTEGER, v TEXT); \
@@ -22,7 +24,10 @@ const LITE: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, g INTEGER, v TEXT); \
     INSERT INTO t SELECT x, x % 7, 'v' || x FROM r; \
     CREATE TABLE bt(id INTEGER PRIMARY KEY, g INTEGER, v TEXT, b BLOB); \
     WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 2500) \
-    INSERT INTO bt SELECT x, x % 7, 'v' || x, CAST(x % 7 AS BLOB) FROM r;";
+    INSERT INTO bt SELECT x, x % 7, 'v' || x, CAST(x % 7 AS BLOB) FROM r; \
+    CREATE TABLE lt(id INTEGER PRIMARY KEY, loose); \
+    WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 2500) \
+    INSERT INTO lt SELECT x, CASE WHEN x < 1000 THEN x ELSE CAST(x AS BLOB) END FROM r;";
 const PG: &str = "CREATE TABLE t(id int PRIMARY KEY, g int, v text); \
     INSERT INTO t SELECT x, x % 7, 'v' || x FROM generate_series(1, 2500) x; \
     CREATE TABLE heap(a int); INSERT INTO heap SELECT x FROM generate_series(1, 2500) x;";
@@ -309,10 +314,7 @@ fn postgres_continuations_match_one_uncapped_run(cx: &mut TestAppContext) {
     let sql = browse_sql_of(cx, &m);
     assert_eq!(rows_of(cx, &m), uncapped(cx, spec.clone(), &sql));
     assert!(m.update(cx, |m, cx| m.cycle_sort("g", cx)));
-    assert_eq!(
-        drain(cx, &m),
-        [Continuation::Skip(1000), Continuation::Skip(2000)]
-    );
+    assert_eq!(drain(cx, &m), [Continuation::Keyset, Continuation::Keyset]);
     let sql = browse_sql_of(cx, &m);
     assert!(sql.ends_with("ORDER BY g ASC, id ASC"), "{sql}");
     assert_eq!(rows_of(cx, &m), uncapped(cx, spec, &sql));
@@ -826,4 +828,135 @@ fn a_browse_closed_by_a_count_continues_with_load_on_scroll_off(cx: &mut TestApp
         m.update(cx, |m, cx| m.continue_browse(cx)),
         "the button continues"
     );
+}
+
+#[gpui_kit::test]
+fn a_sorted_browse_continues_by_key_and_matches_one_uncapped_run(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    let m = browsing(cx, &fx, "t", tuning(), "");
+    let skipped = skips(cx, &m);
+    ended(cx, &m);
+    assert!(m.update(cx, |m, cx| m.cycle_sort("g", cx)));
+    assert_eq!(drain(cx, &m), [Continuation::Keyset, Continuation::Keyset]);
+    assert!(
+        skipped.borrow().is_empty(),
+        "a keyed continuation skips nothing"
+    );
+    let sql = browse_sql_of(cx, &m);
+    assert!(sql.ends_with("ORDER BY g ASC, id ASC"), "{sql}");
+    assert_eq!(rows_of(cx, &m), uncapped(cx, spec(&fx, "lite"), &sql));
+}
+
+#[gpui_kit::test]
+fn a_descending_sort_with_nulls_continues_by_key(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    exec(&fx, "UPDATE t SET g = NULL WHERE id % 3 = 0");
+    let m = browsing(cx, &fx, "t", tuning(), "");
+    ended(cx, &m);
+    assert!(m.update(cx, |m, cx| m.set_sort(Some(Sort::new("g", true)), cx)));
+    assert_eq!(drain(cx, &m), [Continuation::Keyset, Continuation::Keyset]);
+    let sql = browse_sql_of(cx, &m);
+    assert!(sql.ends_with("ORDER BY g DESC, id DESC"), "{sql}");
+    assert_eq!(rows_of(cx, &m), uncapped(cx, spec(&fx, "lite"), &sql));
+}
+
+#[gpui_kit::test]
+fn a_keyed_sorted_browse_continues_on_scroll(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    let m = browsing(cx, &fx, "t", tuning(), "");
+    ended(cx, &m);
+    assert!(m.update(cx, |m, cx| m.cycle_sort("g", cx)));
+    ended(cx, &m);
+    let before = m.read_with(cx, |m, _| m.run_id());
+    m.update(cx, |m, cx| {
+        assert_eq!(m.continuation(), Some(Continuation::Keyset));
+        assert_eq!(m.scroll_load(0), Some(ScrollLoad::Continue));
+        assert!(m.load_on_scroll(0, cx));
+        assert_eq!(m.run_id(), before + 1);
+    });
+    ended(cx, &m);
+    m.read_with(cx, |m, _| assert_eq!(m.results()[0].store.rows(), 2000));
+}
+
+#[gpui_kit::test]
+fn a_staged_edit_on_the_last_row_leaves_the_cursor_on_the_loaded_value(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    let m = browsing(cx, &fx, "t", tuning(), "");
+    ended(cx, &m);
+    assert!(m.update(cx, |m, cx| m.cycle_sort("g", cx)));
+    ended(cx, &m);
+    assert!(m.update(cx, |m, cx| m.stage_cell(999, 1, "99", cx)));
+    assert!(m.update(cx, |m, cx| m.continue_browse(cx)));
+    ended(cx, &m);
+    let ids = ids(cx, &m);
+    let mut unique = ids.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(
+        (ids.len(), unique.len()),
+        (2000, 2000),
+        "no row twice, none skipped"
+    );
+}
+
+/// Result 0's held heap after the first page of an expired browse of `t` sorted on `g`.
+fn sorted_first_page_heap(cx: &mut TestAppContext, fx: &support::Fx) -> u64 {
+    let m = browsing(cx, fx, "t", tuning(), "");
+    ended(cx, &m);
+    assert!(
+        m.update(cx, |m, cx| m.cycle_sort("g", cx)),
+        "the sort cycles"
+    );
+    ended(cx, &m);
+    m.read_with(cx, |m, _| {
+        assert_eq!(
+            m.results()[0].store.rows(),
+            1000,
+            "the sorted first page is 1,000 rows"
+        );
+        m.results()[0].store.heap_bytes() as u64
+    })
+}
+
+#[gpui_kit::test]
+fn a_sorted_browse_with_no_budget_left_falls_back_to_skip(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    let h = sorted_first_page_heap(cx, &fx);
+    let m = browsing(cx, &fx, "t", tuning(), "");
+    m.update(cx, |m, _| m.set_max_result_bytes(h));
+    ended(cx, &m);
+    assert!(m.update(cx, |m, cx| m.cycle_sort("g", cx)));
+    ended(cx, &m);
+    m.read_with(cx, |m, _| {
+        assert_eq!(
+            m.run_limits().max_result_bytes,
+            h,
+            "the sorted run took the budget"
+        );
+        assert_eq!(
+            m.results()[0].store.rows(),
+            1000,
+            "the budget admits the sorted page"
+        );
+        assert_eq!(m.continuation(), Some(Continuation::Skip(1000)));
+    });
+}
+
+#[gpui_kit::test]
+fn a_sorted_browse_whose_last_value_cannot_page_by_key_falls_back_to_skip(cx: &mut TestAppContext) {
+    let fx = fixture(LITE, "");
+    // SQLite orders BLOBs after numbers, so the 1,000th row in `loose` order is the BLOB '1000'.
+    let m = browsing(cx, &fx, "lt", tuning(), "");
+    let skipped = skips(cx, &m);
+    ended(cx, &m);
+    assert!(m.update(cx, |m, cx| m.cycle_sort("loose", cx)));
+    ended(cx, &m);
+    m.read_with(cx, |m, _| {
+        assert_eq!(m.continuation(), Some(Continuation::Skip(1000)));
+        assert_eq!(m.scroll_load(0), None, "a Skip never loads by itself");
+    });
+    assert!(m.update(cx, |m, cx| m.continue_browse(cx)));
+    ended(cx, &m);
+    assert_eq!(*skipped.borrow(), [1000]);
+    m.read_with(cx, |m, _| assert_eq!(m.results()[0].store.rows(), 2000));
 }

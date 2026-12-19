@@ -138,6 +138,20 @@ fn a_refused_sort_continuation_says_why(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui_kit::test]
+fn a_keyed_sorted_continuation_shows_no_notice(cx: &mut TestAppContext) {
+    let o = expired_big(cx, Some("v"));
+    cx.update_window(o.win, |_, w, cx| w.click("fetch-next", cx))
+        .unwrap();
+    wait_real(cx, "the second thousand", |cx| {
+        label_of(cx, o.win, "footer-rows").as_deref() == Some("2,000+ rows")
+    });
+    assert!(
+        !present(cx, o.win, "notice"),
+        "a keyed continuation says nothing"
+    );
+}
+
 fn scroll_to_end(cx: &mut TestAppContext, o: &Opened) {
     grid_table(cx, o).update(cx, |t, cx| t.scroll_to_row(999, cx));
     assert!(present(cx, o.win, "result-grid"), "the grid renders");
@@ -156,6 +170,21 @@ fn scrolling_to_the_end_continues_an_expired_browse(cx: &mut TestAppContext) {
     assert!(
         m.read_with(cx, |m, _| m.run_id()) > before,
         "a keyset continuation ran"
+    );
+}
+
+#[gpui_kit::test]
+fn scrolling_continues_a_keyed_sorted_browse(cx: &mut TestAppContext) {
+    let o = expired_big(cx, Some("v"));
+    let m = o.model(cx);
+    let before = m.read_with(cx, |m, _| m.run_id());
+    scroll_to_end(cx, &o);
+    wait_real(cx, "the second thousand", |cx| {
+        label_of(cx, o.win, "footer-rows").as_deref() == Some("2,000+ rows")
+    });
+    assert!(
+        m.read_with(cx, |m, _| m.run_id()) > before,
+        "a keyed continuation ran"
     );
 }
 
