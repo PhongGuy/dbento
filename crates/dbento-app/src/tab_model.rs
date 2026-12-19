@@ -38,7 +38,8 @@ use crate::parks;
 use crate::results::ResultStore;
 use crate::runner::{
     self, AppLimits, Command, Event, ExportFailed, KeyValueAnswer, MessageAnswer, MessageCall,
-    MessageReply, Runner, RunnerSpec, RunnerTuning, SourceColumns, StatementEnd, StopReason,
+    MessageReply, ParkEnd, Runner, RunnerSpec, RunnerTuning, SourceColumns, StatementEnd,
+    StopReason,
 };
 use crate::settings;
 use crate::ssh::{connect_message, failure_text, not_trusted_text, unknown_key};
@@ -363,6 +364,8 @@ pub enum Expiry {
     Superseded,
     /// A Count on the same session closed the park.
     Counted,
+    /// The stream stayed open past its lifetime, the duration it carries.
+    Lifetime(Duration),
 }
 
 /// Where a statement stands once it has parked at its row cap.
@@ -1556,15 +1559,12 @@ impl TabModel {
                 let elapsed = self.browse_elapsed(elapsed);
                 self.entry(stmt).elapsed = Some(elapsed);
             }
-            Event::ParkExpired {
-                run_id,
-                statement_timeout,
-            } if run_id == self.run_id => {
+            Event::ParkExpired { run_id, by } if run_id == self.run_id => {
                 if let Some(cap) = &mut self.cap {
-                    cap.expired = Some(if statement_timeout {
-                        Expiry::StatementTimeout
-                    } else {
-                        Expiry::Idle
+                    cap.expired = Some(match by {
+                        ParkEnd::Idle => Expiry::Idle,
+                        ParkEnd::StatementTimeout => Expiry::StatementTimeout,
+                        ParkEnd::Lifetime(d) => Expiry::Lifetime(d),
                     });
                 }
             }

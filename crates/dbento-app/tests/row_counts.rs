@@ -5,7 +5,7 @@ use crate::support::{
 };
 use dbento_app::history::HistoryLog;
 use dbento_app::results_pane::row_count;
-use dbento_app::runner::Event;
+use dbento_app::runner::{Event, ParkEnd};
 use dbento_app::status_bar::statement_label;
 use dbento_app::tab_model::TabModel;
 use dbento_core::{Engine, History, HistoryFilter};
@@ -39,7 +39,7 @@ fn expire(cx: &mut TestAppContext, o: &Opened) {
         let run_id = m.run_id();
         m.apply(Event::ParkExpired {
             run_id,
-            statement_timeout: false,
+            by: ParkEnd::Idle,
         });
         m.cancel();
         cx.notify();

@@ -249,11 +249,10 @@ pub enum Event {
         outcome: Outcome,
         elapsed: Duration,
     },
-    /// The park ended without a Fetch (`statement_timeout` false) or the statement timeout
-    /// fired after it (true); a `Truncated` StatementDone follows.
+    /// The park ended for the reason `by` gives; a `Truncated` StatementDone follows.
     ParkExpired {
         run_id: u64,
-        statement_timeout: bool,
+        by: ParkEnd,
     },
     /// The park at the cap ended so a commit to the same SQLite file could take its lock; a
     /// `Truncated` StatementDone follows.
@@ -386,6 +385,17 @@ pub enum StatementEnd {
     },
     /// An explain that ended with output; its plan result holds it.
     Planned,
+}
+
+/// Why a paused stream was closed without the user asking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParkEnd {
+    /// No Fetch arrived within the park's wait.
+    Idle,
+    /// The statement timeout fired once reading resumed.
+    StatementTimeout,
+    /// The stream outlived the lifetime it carries, counted from its first pause.
+    Lifetime(Duration),
 }
 
 /// Why a statement's stream was cut short.
@@ -1824,10 +1834,12 @@ async fn run_script(
                 t.rows = tally.rows;
                 match after_park(&e) {
                     kind @ (AfterPark::Expired | AfterPark::Idle) => {
-                        let expired = Event::ParkExpired {
-                            run_id,
-                            statement_timeout: kind == AfterPark::Expired,
+                        let by = if kind == AfterPark::Expired {
+                            ParkEnd::StatementTimeout
+                        } else {
+                            ParkEnd::Idle
                         };
+                        let expired = Event::ParkExpired { run_id, by };
                         if !cx.send(expired).await {
                             return (After::Hangup, Tail::Cut);
                         }
@@ -2233,7 +2245,7 @@ async fn at_cap(
         Some(Err(_)) => {
             let expired = Event::ParkExpired {
                 run_id: cx.run_id,
-                statement_timeout: false,
+                by: ParkEnd::Idle,
             };
             if !cx.send(expired).await {
                 return AtCap::End(Flow::Hangup);
