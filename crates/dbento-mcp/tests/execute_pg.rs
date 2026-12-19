@@ -2,7 +2,7 @@
 use std::time::Duration;
 
 use crate::common::TestServer;
-use dbento_core::{Decision, History, HistoryFilter, HistoryOutcome};
+use dbento_core::{Decision, GrantState, History, HistoryFilter, HistoryOutcome};
 use dbento_testkit::{PgDb, pg_db};
 use serde_json::json;
 
@@ -84,7 +84,7 @@ async fn a_client_cancel_stops_an_approved_statement_in_the_database() {
         .unwrap();
     let server = TestServer::postgres(&db, "").await;
     let sql = "UPDATE t SET a = (SELECT 2 FROM pg_sleep(60))";
-    server.decided("pg", sql, Decision::Approve).await;
+    let id = server.decided("pg", sql, Decision::Approve).await;
     let backends = format!(
         "SELECT count(*) FROM pg_stat_activity WHERE query = '{}' AND datname = '{}'",
         sql.replace('\'', "''"),
@@ -131,4 +131,6 @@ async fn a_client_cancel_stops_an_approved_statement_in_the_database() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(recorded, "no Cancelled history entry");
+    // A cancelled write may or may not have committed, so its outcome stays unrecorded.
+    assert_eq!(server.approvals().grant_state(&id), GrantState::Started);
 }

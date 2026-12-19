@@ -190,9 +190,6 @@ fn save_state(file: &ChangeQueue<SavedState>) {
     }
 }
 
-// The space the connection dialog keeps under itself: the kit's window margin and the frame.
-const FORM_FOOT_GAP: f32 = 32.;
-
 // A name no connection in `ws` has, for testing a connection not yet named.
 fn unused_name(ws: &Workspace) -> String {
     let mut name = "unnamed".to_owned();
@@ -6249,11 +6246,8 @@ impl Shell {
                 let muted = cx.theme().muted_foreground;
                 // The form never grows past the window's foot, so the kit keeps the top edge
                 // where it is instead of sliding the dialog up as fields come and go.
-                let viewport = content_size(window).height;
-                let top = (viewport / 10.).max(px(64.));
-                let tallest = (viewport - top - px(FORM_FOOT_GAP)).max(px(0.));
-                confirm::frame(dialog, FORM_WIDTH, None, cx)
-                    .margin_top(top)
+                let top = (content_size(window).height / 10.).max(px(64.));
+                let dialog = confirm::frame(dialog, FORM_WIDTH, None, cx)
                     .overlay_closable(false)
                     .on_cancel({
                         let shell = shell.clone();
@@ -6265,29 +6259,16 @@ impl Shell {
                     })
                     .on_close(move |_, window, cx| {
                         let _ = shell.update(cx, |s, cx| s.drop_connection_form(window, cx));
-                    })
-                    // Built as the kit's unscrolled content, so the height cap reaches the
-                    // form and only its body scrolls between a fixed title and footer.
-                    .content({
-                        let form = form.clone();
-                        move |content, _, cx| {
-                            content.min_h_0().child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .max_h(tallest)
-                                    .child(
-                                        confirm::title_row(
-                                            Some((Icons::Database, muted)),
-                                            title,
-                                            cx,
-                                        )
-                                        .flex_none(),
-                                    )
-                                    .child(form.clone()),
-                            )
-                        }
-                    })
+                    });
+                let form = form.clone();
+                confirm::capped(dialog, top, window, move |column, _, cx| {
+                    column
+                        .child(
+                            confirm::title_row(Some((Icons::Database, muted)), title, cx)
+                                .flex_none(),
+                        )
+                        .child(form.clone())
+                })
             });
             // The kit focuses its own host on open; moving focus into the form keeps
             // Escape and Enter on the dialog and lets Ctrl+S reach SaveConnection.
@@ -8795,20 +8776,25 @@ impl Shell {
     }
 
     // This session's approvals whose grant may still change, with their index: those still
-    // waiting, and those held back after a first Expired reading.
+    // waiting, those started with no outcome yet, and those held back after a first Expired.
     fn grants_to_recheck(&self) -> Vec<(usize, String)> {
         self.approvals_decided
             .iter()
             .enumerate()
             .filter(|(_, d)| {
-                d.tentative || d.decided.outcome == Outcome::Granted(GrantState::Waiting)
+                d.tentative
+                    || matches!(
+                        d.decided.outcome,
+                        Outcome::Granted(GrantState::Waiting | GrantState::Started)
+                    )
             })
             .map(|(ix, d)| (ix, d.decided.request.id().to_owned()))
             .collect()
     }
 
     // Takes one poll's readings. A first Expired keeps the previous word for a tick, since
-    // `claim` takes the grant before it writes the marker; a second one stands.
+    // `claim` takes the grant before it writes the marker; a second one stands. Expired after
+    // Started only means the marker aged out, so the row stays Started.
     fn approvals_read(
         &mut self,
         pending: Vec<ApprovalRequest>,
@@ -8825,7 +8811,9 @@ impl Shell {
             let Some(d) = self.approvals_decided.get_mut(ix) else {
                 continue;
             };
+            let was_started = d.decided.outcome == Outcome::Granted(GrantState::Started);
             match state {
+                GrantState::Expired if was_started => {}
                 GrantState::Expired if !d.tentative => d.tentative = true,
                 state @ (GrantState::Waiting | GrantState::Ran | GrantState::Expired | _) => {
                     d.decided.outcome = Outcome::Granted(state);
