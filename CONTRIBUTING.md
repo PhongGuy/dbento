@@ -85,10 +85,13 @@ All of the logic lives in `dbento-core`, a library with no UI: the workspace for
 | `make script-test` | The bash suites under `scripts/tests`. |
 | `make workflows-lint` | actionlint over `.github/workflows`. |
 | `make icons-check`, `make notices-check`, `make windows-check` | The icon exports, the third-party notices (needs `cargo-about` 0.9.3: `cargo install --locked cargo-about --version 0.9.3 --features cli`), and a Windows type-check through mingw. |
-| `make xwin-check`, `make xwin-build` | An msvc check and release-style build from Linux through cargo-xwin; `xwin-build` compiles shaders at runtime, so it is not for shipping. |
+| `make xwin-check` | What CI's Windows job compiles and lints, on the msvc target from Linux through cargo-xwin; see below. |
+| `make xwin-build` | A release-style msvc build of the CLI, the app and xtask through cargo-xwin, linked with lld-link. It compiles shaders at runtime, so it is not for shipping. |
 | `make package` | The Linux CLI archive, `.deb` and AppImage, verified, in `target/dist/linux`. |
 | `make screenshots` | Regenerates the README screenshots in `assets/screenshots` from the demo workspace under gpui-pilot. |
 | `make demo` | Opens the app on the demo workspace. |
+
+When I touch Windows-only code, I run `make xwin-check` before pushing instead of waiting on CI's Windows job. It runs the same core clippy with warnings as errors, checks the CLI and the app with the features the release ships, and checks the test binaries that job runs. It needs cargo-xwin (`cargo install --locked cargo-xwin`) and clang-cl. It does not cover everything the job does: it runs no test, since those need Windows; it does not see cl.exe's own C and C++ warnings or the cl.exe build of DuckDB; and real MSVC link quirks stay hidden, since `xwin-build` links with lld-link.
 
 A change to the results grid, its scrolling or rendering merges only once `make timing-guard` passes: run `make pilot-timing` on a quiet machine on the commit you merge. The paths it watches are listed in `scripts/timing-guard.sh`.
 
