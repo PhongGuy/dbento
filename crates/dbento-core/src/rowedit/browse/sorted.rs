@@ -5,6 +5,7 @@ use super::{BrowseError, Sort};
 use crate::introspect::{quote_ident, quote_literal};
 use crate::rowedit::EditTarget;
 use crate::rowedit::sql::pg_hex;
+use crate::rowedit::target::mysql_bytes;
 use crate::{CellRef, Engine};
 
 /// One sort or key cell of the last row loaded, as the grid holds it.
@@ -84,6 +85,100 @@ pub(crate) enum TupleForm {
 /// MySQL's row value comparison uses the composite index, so it keeps the row form.
 pub(crate) const MYSQL_TUPLES: TupleForm = TupleForm::Row;
 
+/// Whether MySQL's text for CONVERT literals (text holding a backslash) round-trips exactly.
+pub(crate) const MYSQL_CONVERT_KEYABLE: bool = false;
+/// Whether MySQL renders DOUBLE as text that parses back to the same value.
+pub(crate) const MYSQL_DOUBLE_KEYABLE: bool = true;
+/// Whether Postgres types outside `pg_catalog` round-trip through their text output.
+pub(crate) const PG_USER_TYPES_KEYABLE: bool = true;
+
+/// The MySQL binary string types, whose bytes compare as written in an `X'..'` literal.
+const MYSQL_BINARY: [&str; 6] = [
+    "binary",
+    "varbinary",
+    "tinyblob",
+    "blob",
+    "mediumblob",
+    "longblob",
+];
+
+/// Whether a browse of `target` sorted on `column` can continue by key at all, judged by type,
+/// so the app decides once per browse. Keyset on a target without a stable key; UnknownSort
+/// for a name that is neither a column nor a locator; Unkeyable naming the first of the sort
+/// column and the identity columns whose type cannot be compared losslessly; else None.
+pub fn keyset_refusal(target: &EditTarget, column: &str) -> Option<BrowseError> {
+    // Only these engines' NULL placement is known; elsewhere a NULL run could be skipped.
+    let placed = matches!(
+        target.engine(),
+        Engine::Postgres | Engine::Sqlite | Engine::Mysql
+    );
+    if !target.stable_key() || !placed {
+        return Some(BrowseError::Keyset);
+    }
+    let locator = |c: &str| target.locators().iter().any(|l| l == c);
+    if target.column(column).is_none() && !locator(column) {
+        return Some(BrowseError::UnknownSort {
+            column: column.to_owned(),
+        });
+    }
+    std::iter::once(column)
+        .chain(target.identity().iter().map(String::as_str))
+        .find(|c| !type_keyable(target, c))
+        .map(|c| BrowseError::Unkeyable {
+            column: c.to_owned(),
+        })
+}
+
+// A locator (rowid) is never refused; a column is refused when its values would not come back
+// from their literal as the engine compares them.
+fn type_keyable(target: &EditTarget, name: &str) -> bool {
+    let Some(column) = target.column(name) else {
+        return true;
+    };
+    match target.engine() {
+        Engine::Mysql => {
+            let base = mysql_base(column.meta().type_name()).to_ascii_lowercase();
+            match base.as_str() {
+                "float" | "json" | "enum" | "set" => false,
+                "double" | "real" => MYSQL_DOUBLE_KEYABLE,
+                b => !mysql_bytes(column.meta()) || MYSQL_BINARY.contains(&b),
+            }
+        }
+        Engine::Sqlite => !column
+            .meta()
+            .type_name()
+            .to_ascii_uppercase()
+            .contains("BLOB"),
+        Engine::Postgres => {
+            let cast = column.cast_type();
+            let float = ["float4", "float8", "_float4", "_float8"]
+                .iter()
+                .any(|f| cast.strip_prefix("pg_catalog.") == Some(*f));
+            if float {
+                // Below one extra digit the text form rounds, so the cursor would miss rows.
+                target.pins().iter().any(|(k, v)| {
+                    k == "extra_float_digits" && v.trim().parse::<i32>().is_ok_and(|d| d >= 1)
+                })
+            } else {
+                cast.starts_with("pg_catalog.") || PG_USER_TYPES_KEYABLE
+            }
+        }
+        // keyset_refusal stops these engines before any column is judged.
+        Engine::Mssql
+        | Engine::Duckdb
+        | Engine::Mongodb
+        | Engine::Surrealdb
+        | Engine::Redis
+        | Engine::Dynamodb
+        | Engine::S3
+        | Engine::Libsql => true,
+    }
+}
+
+fn mysql_base(type_name: &str) -> &str {
+    type_name.split(['(', ' ']).next().unwrap_or_default()
+}
+
 /// `columns op values` as one comparison of tuples, in `form`.
 pub(crate) fn tuple_cmp(
     form: TupleForm,
@@ -121,21 +216,14 @@ pub(crate) fn sorted_condition(
     value: &SortValue,
     key: &[(String, SortValue)],
 ) -> Result<String, BrowseError> {
-    // Only these engines' NULL placement is known; elsewhere a NULL run could be skipped.
-    let engine = target.engine();
-    let placed = matches!(engine, Engine::Postgres | Engine::Sqlite | Engine::Mysql);
-    if !target.stable_key() || !placed {
-        return Err(BrowseError::Keyset);
+    if let Some(refusal) = keyset_refusal(target, &sort.column) {
+        return Err(refusal);
     }
-    let not_null = match target.column(&sort.column) {
-        Some(column) => !column.meta().nullable(),
-        None if target.locators().contains(&sort.column) => true,
-        None => {
-            return Err(BrowseError::UnknownSort {
-                column: sort.column.clone(),
-            });
-        }
-    };
+    let engine = target.engine();
+    // keyset_refusal has ruled out a name that is neither a column nor a locator.
+    let not_null = target
+        .column(&sort.column)
+        .is_none_or(|column| !column.meta().nullable());
     let a = quote_ident(engine, &sort.column);
     let op = if sort.descending { "<" } else { ">" };
     let form = if engine == Engine::Mysql {
@@ -156,10 +244,10 @@ pub(crate) fn sorted_condition(
     let (mut cols, mut vals) = (Vec::new(), Vec::new());
     for (column, v) in key.iter().filter(|(c, _)| *c != sort.column) {
         cols.push(quote_ident(engine, column));
-        vals.push(sort_literal(engine, v, column)?.ok_or(BrowseError::Keyset)?);
+        vals.push(sort_literal(target, v, column)?.ok_or(BrowseError::Keyset)?);
     }
     // A NULL cursor has no place to resume from unless key columns order the NULL run.
-    let x = match sort_literal(engine, value, &sort.column)? {
+    let x = match sort_literal(target, value, &sort.column)? {
         None if cols.is_empty() || not_null => return Err(BrowseError::Keyset),
         x => x,
     };
@@ -190,18 +278,37 @@ pub(crate) fn sorted_condition(
 /// The literal a sort cursor writes for `value`, None for Null; a value with no exact literal
 /// on `engine` is `Unkeyable` on `column`.
 fn sort_literal(
-    engine: Engine,
+    target: &EditTarget,
     value: &SortValue,
     column: &str,
 ) -> Result<Option<String>, BrowseError> {
+    let engine = target.engine();
     let unkeyable = || BrowseError::Unkeyable {
         column: column.to_owned(),
     };
+    // On MySQL only a binary string column compares bytes the way the X'..' literal reads.
+    let binary = || {
+        target.column(column).is_some_and(|c| {
+            MYSQL_BINARY.contains(
+                &mysql_base(c.meta().type_name())
+                    .to_ascii_lowercase()
+                    .as_str(),
+            )
+        })
+    };
     let literal = match (value, engine) {
         (SortValue::Null, _) => return Ok(None),
+        // A TIMESTAMP at a DST fold renders two instants alike; that rare tie is accepted.
+        (SortValue::Text(t), Engine::Mysql) => {
+            let literal = quote_literal(engine, t);
+            if literal.starts_with("CONVERT(") && !MYSQL_CONVERT_KEYABLE {
+                return Err(unkeyable());
+            }
+            literal
+        }
         (SortValue::Text(t), _) => quote_literal(engine, t),
         (SortValue::Number(n), _) if number_ok(n) => n.clone(),
-        (SortValue::Bytes(b), Engine::Sqlite | Engine::Mysql) => format!("X'{}'", &pg_hex(b)[2..]),
+        (SortValue::Bytes(b), Engine::Mysql) if binary() => format!("X'{}'", &pg_hex(b)[2..]),
         (SortValue::Bytes(b), Engine::Postgres) => quote_literal(engine, &pg_hex(b)),
         _ => return Err(unkeyable()),
     };

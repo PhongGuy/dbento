@@ -1,7 +1,12 @@
 //! The SQL a sorted continuation adds: one predicate per NULL placement, a tiebreak that
 //! follows the sort, and cursors that do not fit the browse refused.
-use super::sorted::{MYSQL_TUPLES, TupleForm, number_ok, tuple_cmp};
-use super::{Browse, BrowseError, Keyset, Sort, SortValue, browse_sql};
+use super::sorted::{
+    MYSQL_CONVERT_KEYABLE, MYSQL_DOUBLE_KEYABLE, MYSQL_TUPLES, PG_USER_TYPES_KEYABLE, TupleForm,
+    number_ok, tuple_cmp,
+};
+use super::{
+    Browse, BrowseError, Keyset, Sort, SortValue, browse_sql, keyset_fits, keyset_refusal,
+};
 use crate::CellRef;
 use crate::rowedit::{EditColumn, EditTarget};
 use crate::rowedit::{EditValue, RowKey};
@@ -466,5 +471,175 @@ fn an_engine_whose_null_placement_is_unknown_refuses_the_sorted_cursor() {
     assert_eq!(
         browse_sql(&t, &after("title", false, txt("bob"), &[("id", num("7"))])),
         Err(BrowseError::Keyset)
+    );
+}
+
+fn lite_blob_key() -> EditTarget {
+    target(
+        Engine::Sqlite,
+        "main",
+        vec![col("k", "BLOB", false), col("v", "TEXT", true)],
+        &["k"],
+        &[],
+    )
+}
+
+fn unkeyable(column: &str) -> BrowseError {
+    BrowseError::Unkeyable {
+        column: column.to_owned(),
+    }
+}
+
+#[test]
+fn keyset_refusal_names_the_column_that_cannot_page_by_key() {
+    let t = pg();
+    assert_eq!(keyset_refusal(&t, "title"), None);
+    assert_eq!(
+        keyset_refusal(&t, "score"),
+        Some(unkeyable("score")),
+        "no pinned float digits"
+    );
+    assert_eq!(
+        keyset_refusal(
+            &t.clone().with_pins(&[("extra_float_digits", "1")]),
+            "score"
+        ),
+        None
+    );
+    assert_eq!(
+        keyset_refusal(
+            &t.clone().with_pins(&[("extra_float_digits", "0")]),
+            "score"
+        ),
+        Some(unkeyable("score"))
+    );
+    let mood = if PG_USER_TYPES_KEYABLE {
+        None
+    } else {
+        Some(unkeyable("mood"))
+    };
+    assert_eq!(keyset_refusal(&t, "mood"), mood);
+    assert_eq!(
+        keyset_refusal(&t, "nope"),
+        Some(BrowseError::UnknownSort {
+            column: "nope".into()
+        })
+    );
+    assert_eq!(keyset_refusal(&pg_ctid(), "a"), Some(BrowseError::Keyset));
+    assert_eq!(keyset_refusal(&lite(), "pic"), Some(unkeyable("pic")));
+    assert_eq!(keyset_refusal(&lite(), "loose"), None);
+    assert_eq!(keyset_refusal(&lite_plain(), "rowid"), None);
+    assert_eq!(
+        keyset_refusal(&lite_blob_key(), "v"),
+        Some(unkeyable("k")),
+        "a key part is compared like the sort value"
+    );
+    let m = my();
+    for c in ["f", "e", "j", "s", "bits", "g"] {
+        assert_eq!(keyset_refusal(&m, c), Some(unkeyable(c)), "{c}");
+    }
+    for c in ["id", "title", "vb", "dec", "c"] {
+        assert_eq!(keyset_refusal(&m, c), None, "{c}");
+    }
+    let d = if MYSQL_DOUBLE_KEYABLE {
+        None
+    } else {
+        Some(unkeyable("d"))
+    };
+    assert_eq!(keyset_refusal(&m, "d"), d);
+}
+
+#[test]
+fn keyset_fits_agrees_with_browse_sql() {
+    let (t, l) = (pg(), lite());
+    let cases = [
+        (
+            t.clone(),
+            after("title", false, txt("bob"), &[("id", txt("7"))]),
+        ),
+        (
+            t.clone(),
+            after("title", false, txt("bob"), &[("id", SortValue::Null)]),
+        ),
+        (
+            t.clone(),
+            after("score", false, txt("0.1"), &[("id", txt("7"))]),
+        ),
+        (
+            l.clone(),
+            after("loose", false, num("inf"), &[("id", num("7"))]),
+        ),
+        (
+            l.clone(),
+            after(
+                "loose",
+                false,
+                SortValue::Bytes(vec![0]),
+                &[("id", num("7"))],
+            ),
+        ),
+        (l.clone(), after("id", true, num("7"), &[("id", num("7"))])),
+        (t.clone(), Browse::default()),
+    ];
+    for (target, b) in cases {
+        assert_eq!(
+            keyset_fits(&target, &b),
+            browse_sql(&target, &b).map(drop),
+            "{b:?}"
+        );
+    }
+}
+
+#[test]
+fn values_the_engine_would_compare_differently_are_refused() {
+    let l = lite();
+    let lid = [("id", num("7"))];
+    assert_eq!(
+        browse_sql(
+            &l,
+            &after("loose", false, SortValue::Bytes(vec![0xff]), &lid)
+        ),
+        Err(unkeyable("loose"))
+    );
+    assert_eq!(
+        browse_sql(&l, &after("pic", false, SortValue::Bytes(vec![1]), &lid)),
+        Err(unkeyable("pic"))
+    );
+    let m = my();
+    let id = [("id", num("7"))];
+    assert_eq!(
+        browse_sql(
+            &m,
+            &after("title", false, SortValue::Bytes(vec![0xff]), &id)
+        ),
+        Err(unkeyable("title"))
+    );
+    let vb = match MYSQL_TUPLES {
+        TupleForm::Row => "((`vb`, `id`) > (X'00ff', 7))",
+        TupleForm::Expanded => "((`vb` > X'00ff' OR (`vb` = X'00ff' AND `id` > 7)))",
+    };
+    assert_eq!(
+        sql(
+            &m,
+            &after("vb", false, SortValue::Bytes(vec![0x00, 0xff]), &id)
+        ),
+        format!("SELECT *\nFROM `shop`.`t`\nWHERE {vb}\nORDER BY `vb` ASC, `id` ASC")
+    );
+    let slash = browse_sql(&m, &after("title", false, txt("a\\b"), &id));
+    if MYSQL_CONVERT_KEYABLE {
+        assert!(slash.unwrap().contains("CONVERT(X'615c62' USING utf8mb4)"));
+    } else {
+        assert_eq!(slash, Err(unkeyable("title")));
+    }
+    assert_eq!(
+        browse_sql(&m, &after("f", false, num("1.5"), &id)),
+        Err(unkeyable("f"))
+    );
+    assert_eq!(
+        browse_sql(
+            &pg(),
+            &after("score", false, txt("0.1"), &[("id", txt("7"))])
+        ),
+        Err(unkeyable("score"))
     );
 }

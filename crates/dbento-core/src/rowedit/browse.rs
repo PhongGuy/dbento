@@ -11,7 +11,7 @@ mod sorted;
 #[cfg(test)]
 mod tests;
 
-pub use sorted::SortValue;
+pub use sorted::{SortValue, keyset_refusal};
 
 /// How a target is browsed: an optional WHERE filter and an optional sort.
 #[non_exhaustive]
@@ -296,6 +296,16 @@ pub fn key_filter(engine: Engine, pairs: &[(String, EditValue)]) -> Option<Strin
         terms.push(format!("{} = {literal}", quote_ident(engine, column)));
     }
     Some(terms.join(" AND "))
+}
+
+/// What `browse_sql` would answer about `browse`'s cursor, without building the statement or
+/// running the engine splitter: Ok when there is no cursor or it fits, else the same error.
+/// Cheap enough to call on every frame.
+pub fn keyset_fits(target: &EditTarget, browse: &Browse) -> Result<(), BrowseError> {
+    match &browse.after {
+        Some(keyset) => keyset_condition(target, browse, keyset).map(drop),
+        None => Ok(()),
+    }
 }
 
 /// The condition past the keyset: a sorted cursor on a sorted browse goes to
