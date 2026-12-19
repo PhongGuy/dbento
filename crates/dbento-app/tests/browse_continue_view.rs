@@ -84,10 +84,10 @@ fn a_count_on_a_parked_browse_leaves_fetch_next_that_loads_more(cx: &mut TestApp
     wait_real(cx, "the park at the cap", |cx| {
         m.read_with(cx, |m, _| m.parked_at_cap().is_some())
     });
-    cx.update_window(o.win, |_, w, cx| w.click("result-count", cx))
+    cx.update_window(o.win, |_, w, cx| w.click("count", cx))
         .unwrap();
     wait_real(cx, "the total", |cx| {
-        label_of(cx, o.win, "result-count-total").as_deref() == Some("5,000 rows total")
+        label_of(cx, o.win, "footer-rows").as_deref() == Some("1,000 of 5,000 rows")
     });
     wait_real(cx, "the continue offer", |cx| {
         label_of(cx, o.win, "footer-note").as_deref() == Some(MORE_ROWS_RELEASED)
@@ -100,8 +100,15 @@ fn a_count_on_a_parked_browse_leaves_fetch_next_that_loads_more(cx: &mut TestApp
     cx.update_window(o.win, |_, w, cx| w.click("fetch-next", cx))
         .unwrap();
     wait_real(cx, "the second thousand", |cx| {
-        label_of(cx, o.win, "footer-rows").as_deref() == Some("2,000+ rows")
+        label_of(cx, o.win, "footer-rows").as_deref() == Some("2,000 of 5,000 rows")
     });
+    wait_real(cx, "the second park", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    assert_eq!(
+        label_of(cx, o.win, "fetch-all").as_deref(),
+        Some("Fetch all 5,000")
+    );
 }
 
 #[gpui_kit::test]

@@ -1,12 +1,12 @@
 //! The results footer and status bar at the row cap: Fetch next, Fetch all, expiry and raise limit.
 use crate::support::{MANY, Opened, label_of, opened, present, wait_real};
 use dbento_app::results_pane::{
-    auto_pause_text, expiry_note, fetch_next_label, group_digits, raise_label, row_count,
-    run_again_label,
+    auto_pause_text, expiry_note, fetch_all_label, fetch_next_label, group_digits, raise_label,
+    row_count, run_again_all_label, run_again_label,
 };
 use dbento_app::runner::{Event, StatementEnd, StopReason};
 use dbento_app::status_bar::truncation_text;
-use dbento_app::tab_model::{AutoPause, CapView, Expiry, raise_target};
+use dbento_app::tab_model::{AutoPause, CapView, Expiry, raise_target, run_again_limit};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
 
@@ -68,7 +68,7 @@ fn labels_read_as_the_spec_says() {
     );
     assert_eq!(
         expiry_note(Expiry::Superseded),
-        "Stream closed for Count/Export"
+        "Stream closed for the export"
     );
     let more = Some("More rows available");
     assert_eq!(
@@ -276,4 +276,27 @@ fn the_footer_says_auto_load_is_paused_while_sorted_locally(cx: &mut TestAppCont
         label_of(cx, o.win, "auto-load-paused").as_deref(),
         Some("Auto-load paused while sorted locally")
     );
+}
+
+#[test]
+fn a_known_total_names_every_row() {
+    assert_eq!(fetch_all_label(None), "Fetch all");
+    assert_eq!(fetch_all_label(Some(25_000)), "Fetch all 25,000");
+    assert_eq!(run_again_all_label(25_000), "Run again for all 25,000");
+    assert_eq!(run_again_limit(Some(1_000), None), Some(10_000));
+    assert_eq!(run_again_limit(Some(1_000), Some(25_000)), Some(100_000));
+    assert_eq!(run_again_limit(Some(1_000), Some(10_000)), Some(10_000));
+    assert_eq!(run_again_limit(Some(100), Some(5_000)), Some(10_000));
+    assert_eq!(
+        run_again_limit(Some(1_000), Some(900)),
+        Some(10_000),
+        "a total under the cap is stale"
+    );
+    assert_eq!(
+        run_again_limit(Some(1_000), Some(2_000_000)),
+        Some(10_000),
+        "past the largest step"
+    );
+    assert_eq!(run_again_limit(Some(1_000_000), Some(5_000_000)), None);
+    assert_eq!(run_again_limit(None, Some(5)), None);
 }
