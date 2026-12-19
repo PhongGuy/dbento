@@ -244,7 +244,7 @@ impl SettingsView {
         if let Some(updates) = updates::global(cx) {
             subscriptions.push(cx.observe(&updates, |_, _, cx| cx.notify()));
         }
-        SettingsView {
+        let mut view = SettingsView {
             store,
             focus: cx.focus_handle(),
             families: family_list(&installed),
@@ -261,7 +261,9 @@ impl SettingsView {
             saved: None,
             ai: AiPage::new(ai),
             _subscriptions: subscriptions,
-        }
+        };
+        view.ai_load(window, cx);
+        view
     }
 
     /// The size field of `target`.
@@ -521,7 +523,7 @@ impl SettingsView {
             "stream-lifetime" => self.stream_lifetime_control(window, cx),
             "check-updates" => self.check_updates_control(cx),
             "check-now" => Self::check_now_control(cx),
-            key if key.starts_with("ai-") => return Self::ai_row(entry, narrow, cx),
+            key if key.starts_with("ai-") => return self.ai_row(entry, narrow, cx),
             _ => div().into_any_element(),
         };
         Self::row(entry, control, narrow, cx)

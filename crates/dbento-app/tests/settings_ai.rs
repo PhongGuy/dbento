@@ -5,6 +5,7 @@ use dbento_app::settings_dialog::SettingsView;
 use dbento_app::settings_index::SettingsPage;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Role, TestAppContext};
+use serde_json::{Value, json};
 use std::path::PathBuf;
 
 const TOML: &str = "dbento = 1\n\
@@ -143,4 +144,97 @@ fn the_safety_lines_sit_inside_their_row(cx: &mut TestAppContext) {
             "{line:?} lies inside {row:?}"
         );
     }
+}
+
+fn key(s: &Started) -> String {
+    std::fs::canonicalize(s.dir.path())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+fn mine(s: &Started) -> Value {
+    let raw: Value = serde_json::from_slice(&std::fs::read(policy(s)).expect("written")).unwrap();
+    raw["workspaces"][key(s).as_str()].clone()
+}
+fn disabled(cx: &mut TestAppContext, win: AnyWindowHandle, id: &'static str) -> Option<bool> {
+    cx.run_until_parked();
+    cx.update_window(win, |_, w, cx| {
+        w.render_frame(cx);
+        w.try_find(id).and_then(|e| e.disabled())
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn the_switch_turns_tuning_on_and_off(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    open_ai(cx, &s);
+    assert!(!policy(&s).exists(), "loading writes nothing");
+    assert_ne!(disabled(cx, s.win, "settings-ai-enabled"), Some(true));
+    click_id(cx, s.win, "settings-ai-enabled");
+    assert_eq!(mine(&s)["enabled"], true);
+    click_id(cx, s.win, "settings-ai-enabled");
+    assert_eq!(mine(&s)["enabled"], false);
+    assert!(!present(cx, s.win, "settings-ai-error"));
+}
+
+#[gpui_kit::test]
+fn the_switch_works_from_search_results(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let view = open_settings(cx, s.win, &s.shell);
+    set_query(cx, s.win, &view, "mcp");
+    click_id(cx, s.win, "settings-ai-enabled");
+    assert_eq!(mine(&s)["enabled"], true);
+}
+
+#[gpui_kit::test]
+fn an_edit_keeps_hand_edits_made_after_the_page_opened(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    std::fs::write(
+        policy(&s),
+        json!({"v": 1, "workspaces": {"/other": {"enabled": true}}}).to_string(),
+    )
+    .unwrap();
+    open_ai(cx, &s);
+    let hand = json!({"v": 1, "workspaces": {
+        "/other": {"enabled": true},
+        "/later": {"enabled": true},
+        key(&s): {"limits": {"cell_cut": {"locked": true}}}}});
+    std::fs::write(policy(&s), hand.to_string()).unwrap();
+    click_id(cx, s.win, "settings-ai-enabled");
+    let raw: Value = serde_json::from_slice(&std::fs::read(policy(&s)).unwrap()).unwrap();
+    assert_eq!(raw["workspaces"]["/other"]["enabled"], true);
+    assert_eq!(raw["workspaces"]["/later"]["enabled"], true);
+    assert_eq!(mine(&s)["enabled"], true);
+    assert_eq!(mine(&s)["limits"]["cell_cut"]["locked"], true);
+}
+
+#[gpui_kit::test]
+fn an_unreadable_policy_disables_the_page_and_is_never_written(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    std::fs::write(policy(&s), "{\"v\":1,").unwrap();
+    open_ai(cx, &s);
+    assert!(
+        label_of(cx, s.win, "settings-ai-unreadable").is_some_and(|l| l.contains("ai_policy.json"))
+    );
+    assert_eq!(disabled(cx, s.win, "settings-ai-enabled"), Some(true));
+    click_id(cx, s.win, "settings-ai-enabled");
+    assert_eq!(std::fs::read(policy(&s)).unwrap(), b"{\"v\":1,");
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_failed_save_shows_an_error_and_keeps_the_file(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let s = started(cx, TOML);
+    let text = json!({"v": 1, "workspaces": {}}).to_string();
+    std::fs::write(policy(&s), &text).unwrap();
+    open_ai(cx, &s);
+    let folder = s.files.path().to_path_buf();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+    click_id(cx, s.win, "settings-ai-enabled");
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(label_of(cx, s.win, "settings-ai-error").is_some_and(|l| l.contains("ai_policy.json")));
+    assert_eq!(std::fs::read(policy(&s)).unwrap(), text.as_bytes());
+    assert!(present(cx, s.win, "settings-dialog"));
 }
