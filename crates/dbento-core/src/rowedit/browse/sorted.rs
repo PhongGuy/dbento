@@ -3,9 +3,9 @@
 
 use super::{BrowseError, Sort};
 use crate::introspect::{quote_ident, quote_literal};
-use crate::rowedit::EditTarget;
 use crate::rowedit::sql::pg_hex;
 use crate::rowedit::target::mysql_bytes;
+use crate::rowedit::{EditColumn, EditTarget};
 use crate::{CellRef, Engine};
 
 /// One sort or key cell of the last row loaded, as the grid holds it.
@@ -24,14 +24,13 @@ pub enum SortValue {
 
 impl SortValue {
     /// The value of a delivered cell: Number when the engine stored it as a number.
-    /// None for a cell kind with no lossless text.
-    pub fn from_cell(cell: CellRef<'_>, number: bool) -> Option<SortValue> {
-        Some(match cell {
+    pub fn from_cell(cell: CellRef<'_>, number: bool) -> SortValue {
+        match cell {
             CellRef::Null => SortValue::Null,
             CellRef::Text(t) if number => SortValue::Number(t.to_owned()),
             CellRef::Text(t) => SortValue::Text(t.to_owned()),
             CellRef::Bytes(b) => SortValue::Bytes(b.to_vec()),
-        })
+        }
     }
 }
 
@@ -141,7 +140,7 @@ fn type_keyable(target: &EditTarget, name: &str) -> bool {
             match base.as_str() {
                 "float" | "json" | "enum" | "set" => false,
                 "double" | "real" => MYSQL_DOUBLE_KEYABLE,
-                b => !mysql_bytes(column.meta()) || MYSQL_BINARY.contains(&b),
+                _ => !mysql_bytes(column.meta()) || mysql_binary(column),
             }
         }
         Engine::Sqlite => !column
@@ -177,6 +176,12 @@ fn type_keyable(target: &EditTarget, name: &str) -> bool {
 
 fn mysql_base(type_name: &str) -> &str {
     type_name.split(['(', ' ']).next().unwrap_or_default()
+}
+
+/// Whether a MySQL column is a binary string type, whose bytes compare as an `X'..'` reads.
+fn mysql_binary(column: &EditColumn) -> bool {
+    let base = mysql_base(column.meta().type_name()).to_ascii_lowercase();
+    MYSQL_BINARY.contains(&base.as_str())
 }
 
 /// `columns op values` as one comparison of tuples, in `form`.
@@ -244,7 +249,8 @@ pub(crate) fn sorted_condition(
     let (mut cols, mut vals) = (Vec::new(), Vec::new());
     for (column, v) in key.iter().filter(|(c, _)| *c != sort.column) {
         cols.push(quote_ident(engine, column));
-        vals.push(sort_literal(target, v, column)?.ok_or(BrowseError::Keyset)?);
+        // A NULL key part was refused above, so every key part has a literal.
+        vals.extend(sort_literal(target, v, column)?);
     }
     // A NULL cursor has no place to resume from unless key columns order the NULL run.
     let x = match sort_literal(target, value, &sort.column)? {
@@ -287,15 +293,7 @@ fn sort_literal(
         column: column.to_owned(),
     };
     // On MySQL only a binary string column compares bytes the way the X'..' literal reads.
-    let binary = || {
-        target.column(column).is_some_and(|c| {
-            MYSQL_BINARY.contains(
-                &mysql_base(c.meta().type_name())
-                    .to_ascii_lowercase()
-                    .as_str(),
-            )
-        })
-    };
+    let binary = || target.column(column).is_some_and(mysql_binary);
     let literal = match (value, engine) {
         (SortValue::Null, _) => return Ok(None),
         // A TIMESTAMP at a DST fold renders two instants alike; that rare tie is accepted.

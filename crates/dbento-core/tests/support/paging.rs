@@ -64,7 +64,7 @@ pub fn cursor(target: &EditTarget, row: &[Typed], column: &str) -> Option<Keyset
             Cell::Text(s) => CellRef::Text(s),
             Cell::Bytes(b) => CellRef::Bytes(b),
         };
-        SortValue::from_cell(cell, t.number)
+        Some(SortValue::from_cell(cell, t.number))
     };
     let key = target
         .identity()

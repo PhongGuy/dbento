@@ -405,6 +405,13 @@ pub enum ScrollLoad {
     Continue,
 }
 
+// Who started a continuation: only one the user asked for may fall back to a Skip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Asked,
+    Scroll,
+}
+
 /// Rows past which auto-load pauses. Set where frame time and memory stay in budget at 500k
 /// wide rows; see the load-on-scroll ceiling research note.
 pub const AUTO_LOAD_ROWS: u64 = 500_000;
@@ -4230,7 +4237,10 @@ impl TabModel {
         };
         let value = |name: &str| {
             let ix = store.columns().iter().position(|c| c.name() == name)?;
-            SortValue::from_cell(store.cell(last, ix)?, store.is_number(last, ix))
+            Some(SortValue::from_cell(
+                store.cell(last, ix)?,
+                store.is_number(last, ix),
+            ))
         };
         let key = state
             .target()
@@ -4256,7 +4266,7 @@ impl TabModel {
     /// `BrowseEvent::Skipped { rows: n }`. False when `continuation()` is None.
     pub fn continue_browse(&mut self, cx: &mut Context<Self>) -> bool {
         self.auto_blocked = false;
-        self.start_continuation(cx)
+        self.start_continuation(Origin::Asked, cx)
     }
 
     /// What reaching the end of result `ix`'s loaded rows would load by itself, if anything.
@@ -4319,7 +4329,7 @@ impl TabModel {
         match self.scroll_load(ix) {
             Some(ScrollLoad::Pull) => self.pull(),
             Some(ScrollLoad::Fetch) => self.fetch(self.limits.max_rows),
-            Some(ScrollLoad::Continue) => return self.start_continuation(cx),
+            Some(ScrollLoad::Continue) => return self.start_continuation(Origin::Scroll, cx),
             None => return false,
         }
         cx.notify();
@@ -4366,7 +4376,7 @@ impl TabModel {
     }
 
     // The body of `continue_browse`, shared with the continuation a scroll starts.
-    fn start_continuation(&mut self, cx: &mut Context<Self>) -> bool {
+    fn start_continuation(&mut self, origin: Origin, cx: &mut Context<Self>) -> bool {
         if self.fence.is_some() {
             return false;
         }
@@ -4381,7 +4391,8 @@ impl TabModel {
             return false;
         };
         // Keyset resumes after the last row's cursor. Skip re-runs as is and drops what it
-        // repeats; a sorted cursor `browse_sql` still refuses falls back to it too.
+        // repeats; a sorted cursor `browse_sql` still refuses falls back to it only when asked,
+        // so a scroll never starts a Skip.
         let keyed = match how {
             Continuation::Keyset => Some(self.next_keyset().and_then(|after| {
                 browse_sql(state.target(), &state.browse().clone().with_after(after)).ok()
@@ -4390,7 +4401,9 @@ impl TabModel {
         };
         let (how, sql, max_rows, skip, max_result_bytes) = match keyed {
             Some(Some(sql)) => (how, sql, limit, 0, self.keyset_budget()),
-            Some(None) if state.browse().sort.is_none() => return false,
+            Some(None) if state.browse().sort.is_none() || origin == Origin::Scroll => {
+                return false;
+            }
             // A Skip re-reads the rows it drops, so its run keeps the whole budget.
             _ => {
                 let n = self.results[0].store.rows();

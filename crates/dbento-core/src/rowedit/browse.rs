@@ -92,14 +92,6 @@ impl Keyset {
             Cursor::Key(_) => None,
         }
     }
-
-    /// The identity columns and values that break sort ties; None on an unsorted cursor.
-    pub fn sorted_key(&self) -> Option<&[(String, SortValue)]> {
-        match &self.cursor {
-            Cursor::Sorted { key, .. } => Some(key),
-            Cursor::Key(_) => None,
-        }
-    }
 }
 
 /// One sort column and its direction.

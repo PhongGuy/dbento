@@ -431,21 +431,12 @@ fn sort_values_are_quoted_and_numbers_must_be_numbers() {
 
 #[test]
 fn a_cell_becomes_a_sort_value_typed_as_stored() {
-    assert_eq!(
-        SortValue::from_cell(CellRef::Text("5"), true),
-        Some(num("5"))
-    );
-    assert_eq!(
-        SortValue::from_cell(CellRef::Text("5"), false),
-        Some(txt("5"))
-    );
-    assert_eq!(
-        SortValue::from_cell(CellRef::Null, true),
-        Some(SortValue::Null)
-    );
+    assert_eq!(SortValue::from_cell(CellRef::Text("5"), true), num("5"));
+    assert_eq!(SortValue::from_cell(CellRef::Text("5"), false), txt("5"));
+    assert_eq!(SortValue::from_cell(CellRef::Null, true), SortValue::Null);
     assert_eq!(
         SortValue::from_cell(CellRef::Bytes(&[1, 2]), false),
-        Some(SortValue::Bytes(vec![1, 2]))
+        SortValue::Bytes(vec![1, 2])
     );
 }
 
