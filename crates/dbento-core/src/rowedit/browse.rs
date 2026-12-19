@@ -7,6 +7,12 @@ use crate::Engine;
 use crate::introspect::{quote_ident, quote_literal};
 use crate::ranges::statement_ranges;
 
+mod sorted;
+#[cfg(test)]
+mod tests;
+
+pub use sorted::SortValue;
+
 /// How a target is browsed: an optional WHERE filter and an optional sort.
 #[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -38,22 +44,61 @@ impl Browse {
     }
 }
 
-/// The key of the last row already loaded; an unsorted browse resumes after it.
+/// Where the last row already loaded stands: its key on an unsorted browse, its sort value
+/// and key on a sorted one. The browse resumes after it.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Keyset {
-    key: RowKey,
+    cursor: Cursor,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Cursor {
+    Key(RowKey),
+    Sorted {
+        value: SortValue,
+        key: Vec<(String, SortValue)>,
+    },
 }
 
 impl Keyset {
-    /// A continuation after the row keyed `key`.
+    /// A continuation of an unsorted browse after the row keyed `key`.
     pub fn new(key: RowKey) -> Self {
-        Self { key }
+        Self {
+            cursor: Cursor::Key(key),
+        }
     }
 
-    /// The key rows must follow.
-    pub fn key(&self) -> &RowKey {
-        &self.key
+    /// A continuation of a sorted browse after the row whose sort cell holds `value` and
+    /// whose identity columns hold `key`.
+    pub fn sorted(value: SortValue, key: Vec<(String, SortValue)>) -> Self {
+        Self {
+            cursor: Cursor::Sorted { value, key },
+        }
+    }
+
+    /// The key rows must follow; None on a sorted cursor.
+    pub fn key(&self) -> Option<&RowKey> {
+        match &self.cursor {
+            Cursor::Key(key) => Some(key),
+            Cursor::Sorted { .. } => None,
+        }
+    }
+
+    /// The sort value rows must follow; None on an unsorted cursor.
+    pub fn value(&self) -> Option<&SortValue> {
+        match &self.cursor {
+            Cursor::Sorted { value, .. } => Some(value),
+            Cursor::Key(_) => None,
+        }
+    }
+
+    /// The identity columns and values that break sort ties; None on an unsorted cursor.
+    pub fn sorted_key(&self) -> Option<&[(String, SortValue)]> {
+        match &self.cursor {
+            Cursor::Sorted { key, .. } => Some(key),
+            Cursor::Key(_) => None,
+        }
     }
 }
 
@@ -103,6 +148,13 @@ pub enum BrowseError {
     /// not name the identity columns with plain values.
     #[error("a keyset continuation needs an unsorted browse keyed by its primary key or rowid")]
     Keyset,
+    /// The sort column's values cannot be compared exactly in SQL, so the browse cannot
+    /// continue after one.
+    #[error("column {column} cannot continue by key")]
+    Unkeyable {
+        /// The sort column.
+        column: String,
+    },
 }
 
 /// The SELECT that browses `target`, one clause per line, refusing a filter that would make
@@ -245,17 +297,24 @@ pub fn key_filter(engine: Engine, pairs: &[(String, EditValue)]) -> Option<Strin
     Some(terms.join(" AND "))
 }
 
-/// `(k1, k2) > (l1, l2)` after the keyset's key, refused unless the browse is unsorted, the
-/// target has a stable key, and the key names its identity columns in order with plain values.
+/// The condition past the keyset: a sorted cursor on a sorted browse goes to
+/// [`sorted::sorted_condition`]; an unsorted one gives `(k1, k2) > (l1, l2)`, refused unless
+/// the target has a stable key and the key names its identity columns in order with plain values.
 fn keyset_condition(
     target: &EditTarget,
     browse: &Browse,
     keyset: &Keyset,
 ) -> Result<String, BrowseError> {
     let engine = target.engine();
-    let pairs = keyset.key().values();
+    let pairs = match (&keyset.cursor, &browse.sort) {
+        (Cursor::Sorted { value, key }, Some(sort)) => {
+            return sorted::sorted_condition(target, sort, value, key);
+        }
+        (Cursor::Key(key), None) => key.values(),
+        _ => return Err(BrowseError::Keyset),
+    };
     let named = pairs.iter().map(|(c, _)| c).eq(target.identity());
-    if browse.sort.is_some() || !target.stable_key() || !named {
+    if !target.stable_key() || !named {
         return Err(BrowseError::Keyset);
     }
     let literals = pairs
