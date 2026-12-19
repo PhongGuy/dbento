@@ -2,7 +2,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::common::TestServer;
-use dbento_core::{Decision, History, HistoryFilter, HistoryOutcome, HistorySource};
+use dbento_core::{Decision, GrantState, History, HistoryFilter, HistoryOutcome, HistorySource};
 use serde_json::{Value, json};
 
 const SETUP: &str = "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES (1), (2);";
@@ -14,7 +14,7 @@ fn call(sql: &str) -> Value {
 #[tokio::test]
 async fn an_approved_call_runs_once_in_a_read_write_session() {
     let server = TestServer::sqlite(SETUP, "").await;
-    server
+    let id = server
         .decided("lite", "DELETE FROM t WHERE a = 1", Decision::Approve)
         .await;
     let out = server
@@ -23,6 +23,7 @@ async fn an_approved_call_runs_once_in_a_read_write_session() {
     assert_eq!(out["rows_affected"], 1, "{out}");
     assert!(out["duration_ms"].is_u64(), "{out}");
     assert_eq!(server.count("SELECT count(*) FROM t"), 1);
+    assert_eq!(server.approvals().grant_state(&id), GrantState::Ran);
     let e = server
         .err("execute", call("DELETE FROM t WHERE a = 1"))
         .await;
@@ -160,6 +161,32 @@ async fn executed_calls_are_recorded_as_mcp_and_refusals_are_not() {
         entries[0].outcome(),
         HistoryOutcome::Failed { .. }
     ));
+}
+
+#[tokio::test]
+async fn an_approved_write_that_fails_is_not_shown_as_ran() {
+    // The approved INSERT breaks the primary key, so the database rejects it at run
+    // time; the app must not then report the write as having run.
+    let server = TestServer::sqlite(
+        "CREATE TABLE t(a INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);",
+        "",
+    )
+    .await;
+    let sql = "INSERT INTO t VALUES (1)";
+    let id = server.decided("lite", sql, Decision::Approve).await;
+    let e = server.err("execute", call(sql)).await;
+    assert_eq!(
+        e["code"], "database",
+        "the statement reached the database: {e}"
+    );
+    let message = e["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("spent"),
+        "the AI learns the grant is used up: {e}"
+    );
+    assert_eq!(e["request_id"], id.as_str(), "{e}");
+    assert_eq!(server.count("SELECT count(*) FROM t"), 1);
+    assert_eq!(server.approvals().grant_state(&id), GrantState::Failed);
 }
 
 #[tokio::test]
