@@ -48,6 +48,10 @@ pub(crate) struct QueryResult {
     truncated: bool,
     /// The bound that cut the result, or null when it is whole.
     truncated_by: Option<Bound>,
+    /// The row bound this call ran under; `truncated_by: "rows"` means it was reached.
+    row_limit: u64,
+    /// The asked `max_rows` was above the maximum and was lowered to `row_limit`.
+    max_rows_capped: bool,
     /// Results after the first that ran to their end and are not returned; 0 after a cut, which
     /// stops the batch.
     extra_results: u32,
@@ -65,7 +69,8 @@ pub(crate) struct QueryResult {
 #[derive(Serialize)]
 struct ResultColumn {
     name: String,
-    /// The type as the engine names it; empty when SQLite declares none.
+    /// The type as the engine names it; empty when the engine reports none, as for a SQLite
+    /// expression.
     #[serde(rename = "type")]
     type_name: String,
 }
@@ -111,10 +116,12 @@ pub(crate) async fn run_read(
         Some(found.conn.name()),
         found.conn.is_production(),
     );
+    let row_limit = resolved.rows(max_rows);
+    let max_rows_capped = max_rows.is_some_and(|asked| asked > resolved.max_rows);
     let mut opened = server.open(found).await?;
     let limits = {
         let mut l = Limits::default();
-        l.max_rows = Some(resolved.rows(max_rows));
+        l.max_rows = Some(row_limit);
         l.max_bytes = Some(resolved.byte_budget);
         l.on_truncate = OnTruncate::Close;
         l
@@ -179,6 +186,8 @@ pub(crate) async fn run_read(
         row_count: outcome.rows,
         truncated: outcome.truncated,
         truncated_by,
+        row_limit,
+        max_rows_capped,
         extra_results: outcome.extra_results,
         rolled_back: outcome.rolled_back,
         read_only_enforcement: enforcement.map_or("unknown", enforcement_name),

@@ -1,8 +1,11 @@
 //! The footer of an expired browse offers to continue in place, and a sorted continuation
 //! says rows may have moved.
-use crate::support::{Opened, grid_offset, grid_table, label_of, launched, present, wait_real};
+use crate::support::{
+    Opened, grid_offset, grid_table, label_of, launched, present, wait_idle, wait_prompt, wait_real,
+};
 use dbento_app::results_pane::{MORE_ROWS_RELEASED, fetch_next_label, skip_notice};
 use dbento_app::runner::Event;
+use dbento_app::staged::GridRow;
 use dbento_core::RelationKind;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
@@ -169,4 +172,162 @@ fn scrolling_never_continues_a_sorted_browse(cx: &mut TestAppContext) {
         label_of(cx, o.win, "footer-rows").as_deref(),
         Some("1,000+ rows")
     );
+}
+
+fn loaded(cx: &mut TestAppContext, o: &Opened) -> u64 {
+    o.model(cx)
+        .read_with(cx, |m, _| m.results().first().map_or(0, |r| r.store.rows()))
+}
+
+/// A parked browse scrolled to its end, which loads a second page and parks again.
+fn scrolled_to_a_second_page(cx: &mut TestAppContext, o: &Opened) {
+    let m = o.model(cx);
+    wait_real(cx, "the park at the cap", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    scroll_to_end(cx, o);
+    wait_real(cx, "the scrolled page", |cx| {
+        present(cx, o.win, "result-grid")
+            && loaded(cx, o) == 2_000
+            && m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+}
+
+/// Waits for a fresh browse run to park, then checks no second page follows by itself.
+fn one_page_at_the_top(
+    cx: &mut TestAppContext,
+    o: &Opened,
+    sql_has: &str,
+    sql_lacks: Option<&str>,
+) {
+    let m = o.model(cx);
+    wait_real(cx, "the fresh park", |cx| {
+        present(cx, o.win, "result-grid")
+            && m.read_with(cx, |m, _| {
+                m.parked_at_cap().is_some()
+                    && m.results()[0].sql.contains(sql_has)
+                    && !sql_lacks.is_some_and(|s| m.results()[0].sql.contains(s))
+            })
+    });
+    for _ in 0..5 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(present(cx, o.win, "result-grid"), "the grid renders");
+    }
+    assert!(
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some()),
+        "no fetch started by itself"
+    );
+    assert_eq!(loaded(cx, o), 1_000, "a fresh browse loads one page");
+    assert_eq!(grid_offset(cx, o), 0.0, "a fresh browse starts at the top");
+}
+
+#[gpui_kit::test]
+fn a_filter_applied_from_a_scrolled_browse_loads_one_page(cx: &mut TestAppContext) {
+    let o = launched(cx, BIG, "");
+    o.open_relation(cx, "big", RelationKind::Table);
+    scrolled_to_a_second_page(cx, &o);
+    let m = o.model(cx);
+    assert!(m.update(cx, |m, cx| m.apply_filter("id > 0", cx)));
+    one_page_at_the_top(cx, &o, "id > 0", None);
+}
+
+#[gpui_kit::test]
+fn a_filter_cleared_from_a_scrolled_browse_loads_one_page(cx: &mut TestAppContext) {
+    let o = launched(cx, BIG, "");
+    o.open_relation(cx, "big", RelationKind::Table);
+    let m = o.model(cx);
+    assert!(m.update(cx, |m, cx| m.apply_filter("id > 0", cx)));
+    one_page_at_the_top(cx, &o, "id > 0", None);
+    scrolled_to_a_second_page(cx, &o);
+    assert!(m.update(cx, |m, cx| m.apply_filter("", cx)));
+    one_page_at_the_top(cx, &o, "big", Some("id > 0"));
+}
+
+/// A parked browse scrolled to the middle of its first page, and that offset.
+fn mid_page(cx: &mut TestAppContext) -> (Opened, f32) {
+    let o = launched(cx, BIG, "");
+    o.open_relation(cx, "big", RelationKind::Table);
+    let m = o.model(cx);
+    wait_real(cx, "the park at the cap", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    grid_table(cx, &o).update(cx, |t, cx| t.scroll_to_row(500, cx));
+    assert!(present(cx, o.win, "result-grid"), "the grid renders");
+    let y = grid_offset(cx, &o);
+    assert_ne!(y, 0.0, "the grid did not scroll");
+    (o, y)
+}
+
+/// Saves and commits the staged edits, then waits for the browse re-run to park again.
+fn committed(cx: &mut TestAppContext, o: &Opened) {
+    let m = o.model(cx);
+    assert!(m.update(cx, |m, cx| m.save(cx)), "the save starts");
+    wait_prompt(cx, &m);
+    m.update(cx, |m, cx| m.commit(cx));
+    wait_idle(cx, &m);
+    wait_real(cx, "the re-run's park", |cx| {
+        present(cx, o.win, "result-grid") && m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    for _ in 0..5 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(present(cx, o.win, "result-grid"), "the grid renders");
+    }
+    assert!(
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some()),
+        "no fetch started by itself"
+    );
+    assert_eq!(loaded(cx, o), 1_000, "the re-run loads one page");
+}
+
+#[gpui_kit::test]
+fn a_commit_from_mid_page_keeps_the_offset(cx: &mut TestAppContext) {
+    let (o, y) = mid_page(cx);
+    let m = o.model(cx);
+    assert!(m.update(cx, |m, cx| m.stage_cell(500, 1, "w", cx)));
+    committed(cx, &o);
+    assert_eq!(
+        grid_offset(cx, &o),
+        y,
+        "the commit's re-run keeps its place"
+    );
+}
+
+// A delete leaves no kept rows and nothing was counted, so no other carry marks the re-run.
+#[gpui_kit::test]
+fn a_delete_commit_from_mid_page_keeps_the_offset(cx: &mut TestAppContext) {
+    let (o, y) = mid_page(cx);
+    let m = o.model(cx);
+    assert!(m.update(cx, |m, cx| m.delete_rows(&[GridRow::Loaded(500)], cx)));
+    committed(cx, &o);
+    assert_eq!(
+        grid_offset(cx, &o),
+        y,
+        "the commit's re-run keeps its place"
+    );
+}
+
+#[gpui_kit::test]
+fn a_filter_after_a_kept_commit_starts_at_the_top(cx: &mut TestAppContext) {
+    let (o, _) = mid_page(cx);
+    let m = o.model(cx);
+    assert!(m.update(cx, |m, cx| m.stage_cell(500, 1, "w", cx)));
+    committed(cx, &o);
+    scrolled_to_a_second_page(cx, &o);
+    assert!(m.update(cx, |m, cx| m.apply_filter("id > 0", cx)));
+    one_page_at_the_top(cx, &o, "id > 0", None);
+}
+
+// A guard: a continuation appends below the rows in view, so the grid keeps its offset.
+#[gpui_kit::test]
+fn a_scrolled_continuation_keeps_the_offset(cx: &mut TestAppContext) {
+    let o = expired_big(cx, None);
+    scroll_to_end(cx, &o);
+    wait_real(cx, "the second thousand", |cx| {
+        label_of(cx, o.win, "footer-rows").as_deref() == Some("2,000+ rows")
+    });
+    for _ in 0..3 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(present(cx, o.win, "result-grid"));
+    }
+    assert_ne!(grid_offset(cx, &o), 0.0, "a continuation keeps the scroll");
 }

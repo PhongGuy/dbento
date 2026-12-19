@@ -222,3 +222,73 @@ async fn the_wide_stress_table_stops_at_the_byte_budget() {
         r["row_count"]
     );
 }
+
+/// The row bound a call ran under and whether the asked `max_rows` was lowered to reach it.
+fn row_limit(r: &Value) -> (Value, Value) {
+    (r["row_limit"].clone(), r["max_rows_capped"].clone())
+}
+
+#[tokio::test]
+async fn the_answer_names_the_row_bound_and_whether_max_rows_was_lowered() {
+    let server = TestServer::sqlite("", "").await;
+    let asked = |n: u64| json!({"connection": "lite", "sql": MANY, "max_rows": n});
+    let r = server.ok("query", asked(5000)).await;
+    assert_eq!(row_limit(&r), (json!(1000), json!(true)), "{r}");
+    let r = server.ok("query", asked(1000)).await;
+    assert_eq!(row_limit(&r), (json!(1000), json!(false)), "at the maximum");
+    let r = server.ok("query", asked(3)).await;
+    assert_eq!(row_limit(&r), (json!(3), json!(false)));
+    let r = server.ok("query", q(MANY)).await;
+    assert_eq!(row_limit(&r), (json!(100), json!(false)), "the default");
+}
+
+#[tokio::test]
+async fn an_expression_column_has_an_empty_type() {
+    let server = TestServer::sqlite(T, "").await;
+    let r = server.ok("query", q("SELECT count(*) AS n FROM t")).await;
+    assert_eq!(r["columns"], json!([{"name": "n", "type": ""}]), "{r}");
+}
+
+#[tokio::test]
+async fn a_session_setting_does_not_carry_over_and_attach_is_refused() {
+    let server = TestServer::sqlite(T, "").await;
+    // Whether the pragma itself answers is SQLite's; what matters is the next call.
+    let _ = server.call("query", q("PRAGMA query_only = 0")).await;
+    let e = server
+        .err("query", q("INSERT INTO t VALUES (3, 'c', NULL)"))
+        .await;
+    assert_eq!(e["code"], "read_only", "{e}");
+    assert_eq!(server.count("SELECT count(*) FROM t"), 2);
+    let other = server.root().join("other.db");
+    let attach = format!("ATTACH DATABASE '{}' AS o", other.display());
+    let e = server.err("query", q(&attach)).await;
+    assert!(e["code"].is_string(), "{e}");
+    assert!(!other.exists(), "nothing was created");
+}
+
+#[tokio::test]
+async fn the_descriptions_explain_the_row_bound_types_and_sessions() {
+    let server = TestServer::sqlite("", "").await;
+    let tools = server.tools().await;
+    let about = |name: &str| {
+        tools
+            .iter()
+            .find(|t| t.name == name)
+            .and_then(|t| t.description.as_deref())
+            .expect("a description")
+            .to_owned()
+    };
+    for name in ["query", "export"] {
+        let says = about(name);
+        for word in ["`row_limit`", "`max_rows_capped`", "`type` is empty"] {
+            assert!(says.contains(word), "{name} {word}: {says}");
+        }
+    }
+    let new_session = "its own new read-only session";
+    assert!(about("query").contains(new_session), "{}", about("query"));
+    let says = server.instructions().expect("instructions");
+    assert!(says.contains(new_session), "{says}");
+    let explain = about("explain");
+    assert!(!explain.contains("echoes"), "{explain}");
+    assert!(explain.contains("EXPLAIN QUERY PLAN"), "{explain}");
+}
