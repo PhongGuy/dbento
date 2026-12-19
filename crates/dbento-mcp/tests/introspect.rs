@@ -38,6 +38,19 @@ async fn sqlite_schemas_tables_and_columns() {
 }
 
 #[tokio::test]
+async fn a_sqlite_rowid_alias_key_is_not_nullable() {
+    let server = TestServer::sqlite("CREATE TABLE r(id INTEGER PRIMARY KEY, n INT);", "").await;
+    let cols = server
+        .ok(
+            "describe_table",
+            json!({"connection": "lite", "schema": "main", "table": "r"}),
+        )
+        .await;
+    assert_eq!(cols["columns"][0]["nullable"], false, "{cols}");
+    assert_eq!(cols["columns"][1]["nullable"], true, "{cols}");
+}
+
+#[tokio::test]
 async fn an_unknown_schema_has_no_tables_and_an_unknown_table_no_columns() {
     let server = TestServer::sqlite(SETUP, "").await;
     assert_eq!(
