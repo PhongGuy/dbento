@@ -105,6 +105,7 @@ use crate::restore::plan_restore;
 use crate::results_pane::ResultView;
 use crate::runner::{self, Event, RunnerSpec};
 use crate::schema_tree::{NodeKey, select_text};
+use crate::settings::Settings;
 use crate::settings_dialog::{SettingsView, SettingsViewEvent};
 use crate::settings_store::{self, SettingsEvent, SettingsStore};
 use crate::sidebar::{Sidebar, SidebarEvent, color_name, tag_color};
@@ -807,7 +808,9 @@ impl Shell {
                     cx.notify();
                 }
                 // Every open tab follows the switch; a notify makes its grid re-ask `has_more`.
+                // The lifetime only shapes the next run, so it needs no notify.
                 let on = store.read(cx).get().load_on_scroll;
+                let life = store.read(cx).get().stream_life();
                 let models: Vec<_> = this
                     .tabs
                     .iter()
@@ -815,6 +818,7 @@ impl Shell {
                     .collect();
                 for model in models {
                     model.update(cx, |m, cx| {
+                        m.set_stream_lifetime(life);
                         if m.load_on_scroll_enabled() != on {
                             m.set_load_on_scroll(on);
                             cx.notify();
@@ -2043,10 +2047,15 @@ impl Shell {
         let log = self.history_log.clone();
         let load_on_scroll =
             settings_store::store(cx).is_none_or(|s| s.read(cx).get().load_on_scroll);
+        let stream_life = settings_store::store(cx).map_or_else(
+            || Settings::default().stream_life(),
+            |s| s.read(cx).get().stream_life(),
+        );
         let model = cx.new(|_| {
             let mut model = TabModel::new(spec);
             model.set_history(log);
             model.set_load_on_scroll(load_on_scroll);
+            model.set_stream_lifetime(stream_life);
             model
         });
         let sidebar = self.sidebar.as_ref().map(Entity::downgrade);

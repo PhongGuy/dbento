@@ -386,6 +386,41 @@ pub fn expiry_note(by: Expiry) -> String {
         Expiry::Released => "Stream closed so another tab could commit".into(),
         Expiry::Superseded => "Stream closed for the export".into(),
         Expiry::Counted => "Stream closed for the count".into(),
+        Expiry::Lifetime(d) => format!("Stream closed after {} open", lifetime_text(d)),
+    }
+}
+
+/// The `footer-note` tooltip for a close that needs explaining; only a lifetime close has one.
+pub fn expiry_tip(by: Expiry) -> Option<String> {
+    match by {
+        Expiry::Lifetime(d) => Some(format!(
+            "Paused results close after {} so they do not hold the database open. \
+             Run again to start over.",
+            lifetime_text(d)
+        )),
+        Expiry::Idle
+        | Expiry::StatementTimeout
+        | Expiry::Released
+        | Expiry::Superseded
+        | Expiry::Counted => None,
+    }
+}
+
+/// Whether a close is shown as a warning; one the user caused with a count or export is not.
+pub fn expiry_warns(by: Expiry) -> bool {
+    match by {
+        Expiry::Counted | Expiry::Superseded => false,
+        Expiry::Idle | Expiry::StatementTimeout | Expiry::Released | Expiry::Lifetime(_) => true,
+    }
+}
+
+/// A lifetime in whole minutes, or in seconds when it is under one.
+fn lifetime_text(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs >= 60 {
+        format!("{} min", secs / 60)
+    } else {
+        format!("{secs} s")
     }
 }
 
@@ -3646,21 +3681,19 @@ impl Render for ResultsPane {
                 .flatten()
                 .and(m.run_limits().max_rows);
             let note = match r.store.end() {
-                _ if continuing.is_some() => Some((MORE_ROWS_RELEASED.to_owned(), dim)),
-                // A stream the user closed for their own count or export is no warning.
+                _ if continuing.is_some() => Some((MORE_ROWS_RELEASED.to_owned(), dim, None)),
                 Some(StatementEnd::Truncated(_)) if expired.is_some() => expired.map(|by| {
-                    let color = match by {
-                        Expiry::Counted | Expiry::Superseded => dim,
-                        Expiry::Idle | Expiry::StatementTimeout | Expiry::Released => warning,
-                    };
-                    (expiry_note(by), color)
+                    let color = if expiry_warns(by) { warning } else { dim };
+                    (expiry_note(by), color, expiry_tip(by))
                 }),
-                Some(StatementEnd::Truncated(o)) => {
-                    Some((format!("truncated at {}", format_rows(o.rows)), warning))
-                }
-                Some(StatementEnd::Complete(o)) => outcome_note(&r.sql, o).map(|n| (n, dim)),
-                Some(StatementEnd::Failed(e)) => Some((e.to_string(), danger)),
-                Some(StatementEnd::Stopped { .. }) => Some(("stopped".to_owned(), dim)),
+                Some(StatementEnd::Truncated(o)) => Some((
+                    format!("truncated at {}", format_rows(o.rows)),
+                    warning,
+                    None,
+                )),
+                Some(StatementEnd::Complete(o)) => outcome_note(&r.sql, o).map(|n| (n, dim, None)),
+                Some(StatementEnd::Failed(e)) => Some((e.to_string(), danger, None)),
+                Some(StatementEnd::Stopped { .. }) => Some(("stopped".to_owned(), dim, None)),
                 _ => None,
             };
             let auto_paused = m.auto_load_paused(ix).map(|p| {
@@ -3962,7 +3995,7 @@ impl Render for ResultsPane {
                                 .text_color(pending_text)
                                 .child(text)
                         }))
-                        .children(note.map(|(text, color)| {
+                        .children(note.map(|(text, color, tip)| {
                             div()
                                 .id("footer-note")
                                 .aria_label(text.clone())
@@ -3970,6 +4003,11 @@ impl Render for ResultsPane {
                                 .min_w_0()
                                 .truncate()
                                 .text_color(color)
+                                .when_some(tip, |d, tip| {
+                                    d.tooltip(move |window, cx| {
+                                        theme::tooltip(tip.clone(), window, cx)
+                                    })
+                                })
                                 .child(text)
                         }))
                         .children(auto_paused)

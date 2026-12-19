@@ -26,6 +26,7 @@ fn run(run_id: u64, sql: String, budget: u64) -> Command {
         limits: AppLimits {
             max_rows: None,
             max_result_bytes: budget,
+            ..AppLimits::default()
         },
         confirm_writes: false,
         params: dbento_core::ParamValues::default(),
