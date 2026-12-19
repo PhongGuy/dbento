@@ -14,6 +14,10 @@ pub use export::*;
 mod export_tests;
 #[cfg(test)]
 mod read_tests;
+mod tuning_log;
+pub use tuning_log::*;
+#[cfg(test)]
+mod tuning_log_tests;
 
 /// Rows a query returns when the AI names no row limit.
 pub const DEFAULT_ROWS: u64 = 100;
