@@ -5,6 +5,7 @@ use crate::support::{
 };
 use dbento_app::results_pane::{MORE_ROWS_RELEASED, fetch_next_label, skip_notice};
 use dbento_app::runner::Event;
+use dbento_app::staged::GridRow;
 use dbento_core::RelationKind;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
@@ -242,18 +243,78 @@ fn a_filter_cleared_from_a_scrolled_browse_loads_one_page(cx: &mut TestAppContex
     one_page_at_the_top(cx, &o, "big", Some("id > 0"));
 }
 
-#[gpui_kit::test]
-fn a_commit_from_a_scrolled_browse_reloads_one_page_at_the_top(cx: &mut TestAppContext) {
+/// A parked browse scrolled to the middle of its first page, and that offset.
+fn mid_page(cx: &mut TestAppContext) -> (Opened, f32) {
     let o = launched(cx, BIG, "");
     o.open_relation(cx, "big", RelationKind::Table);
-    scrolled_to_a_second_page(cx, &o);
     let m = o.model(cx);
-    assert!(m.update(cx, |m, cx| m.stage_cell(0, 1, "w", cx)));
-    assert!(m.update(cx, |m, cx| m.save(cx)));
+    wait_real(cx, "the park at the cap", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    grid_table(cx, &o).update(cx, |t, cx| t.scroll_to_row(500, cx));
+    assert!(present(cx, o.win, "result-grid"), "the grid renders");
+    let y = grid_offset(cx, &o);
+    assert_ne!(y, 0.0, "the grid did not scroll");
+    (o, y)
+}
+
+/// Saves and commits the staged edits, then waits for the browse re-run to park again.
+fn committed(cx: &mut TestAppContext, o: &Opened) {
+    let m = o.model(cx);
+    assert!(m.update(cx, |m, cx| m.save(cx)), "the save starts");
     wait_prompt(cx, &m);
     m.update(cx, |m, cx| m.commit(cx));
     wait_idle(cx, &m);
-    one_page_at_the_top(cx, &o, "big", None);
+    wait_real(cx, "the re-run's park", |cx| {
+        present(cx, o.win, "result-grid") && m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    for _ in 0..5 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(present(cx, o.win, "result-grid"), "the grid renders");
+    }
+    assert!(
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some()),
+        "no fetch started by itself"
+    );
+    assert_eq!(loaded(cx, o), 1_000, "the re-run loads one page");
+}
+
+#[gpui_kit::test]
+fn a_commit_from_mid_page_keeps_the_offset(cx: &mut TestAppContext) {
+    let (o, y) = mid_page(cx);
+    let m = o.model(cx);
+    assert!(m.update(cx, |m, cx| m.stage_cell(500, 1, "w", cx)));
+    committed(cx, &o);
+    assert_eq!(
+        grid_offset(cx, &o),
+        y,
+        "the commit's re-run keeps its place"
+    );
+}
+
+// A delete leaves no kept rows and nothing was counted, so no other carry marks the re-run.
+#[gpui_kit::test]
+fn a_delete_commit_from_mid_page_keeps_the_offset(cx: &mut TestAppContext) {
+    let (o, y) = mid_page(cx);
+    let m = o.model(cx);
+    assert!(m.update(cx, |m, cx| m.delete_rows(&[GridRow::Loaded(500)], cx)));
+    committed(cx, &o);
+    assert_eq!(
+        grid_offset(cx, &o),
+        y,
+        "the commit's re-run keeps its place"
+    );
+}
+
+#[gpui_kit::test]
+fn a_filter_after_a_kept_commit_starts_at_the_top(cx: &mut TestAppContext) {
+    let (o, _) = mid_page(cx);
+    let m = o.model(cx);
+    assert!(m.update(cx, |m, cx| m.stage_cell(500, 1, "w", cx)));
+    committed(cx, &o);
+    scrolled_to_a_second_page(cx, &o);
+    assert!(m.update(cx, |m, cx| m.apply_filter("id > 0", cx)));
+    one_page_at_the_top(cx, &o, "id > 0", None);
 }
 
 // A guard: a continuation appends below the rows in view, so the grid keeps its offset.

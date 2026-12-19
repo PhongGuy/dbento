@@ -643,7 +643,7 @@ pub struct ResultsPane {
     built_view: Option<ColumnView>,
     /// The shown result's local sort when the grid last drew it.
     built_sort: Option<(usize, bool)>,
-    /// The model's count of fresh runs when the grid last started over at the top.
+    /// The model's count of fresh runs when the grid last placed itself for one.
     built_fresh: u64,
     /// The table's vertical scroll handle, which the wheel layer eases notches into.
     scroll_handle: ScrollHandle,
@@ -791,7 +791,7 @@ impl ResultsPane {
             .clone();
         table.update(cx, |t, _| t.delegate_mut().scroll = scroll_handle.clone());
         let record = cx.new(|cx| RecordForm::new(model.clone(), window, cx));
-        let built_fresh = model.read(cx).fresh_runs();
+        let (built_fresh, _) = model.read(cx).fresh_run();
         let mut pane = ResultsPane {
             model,
             table,
@@ -2488,15 +2488,19 @@ impl ResultsPane {
             });
         }
         // A fresh run starts at the top: left at the old offset, its first page would read as
-        // scrolled to the end and load a second. Stopping the ease first ends any motion toward
-        // the old offset.
-        let fresh = self.model.read(cx).fresh_runs();
-        let restarted = fresh != self.built_fresh;
-        if restarted {
+        // scrolled to the end and load a second. A commit's re-run keeps its place instead, and
+        // marks that offset as already loaded from. Stopping the ease ends motion either way.
+        let (fresh, keeps) = self.model.read(cx).fresh_run();
+        let restarted = fresh != self.built_fresh && !keeps;
+        if fresh != self.built_fresh {
             self.built_fresh = fresh;
             self.wheel.borrow_mut().cancel();
-            let x = self.scroll_handle.offset().x;
-            self.scroll_handle.set_offset(Point { x, y: px(0.) });
+            let Point { x, y } = self.scroll_handle.offset();
+            if keeps {
+                self.model.update(cx, |m, _| m.set_auto_y(f32::from(y)));
+            } else {
+                self.scroll_handle.set_offset(Point { x, y: px(0.) });
+            }
         }
         let m = self.model.read(cx);
         // A pick belongs to the run it was made in; a new run falls back to `shown`.
