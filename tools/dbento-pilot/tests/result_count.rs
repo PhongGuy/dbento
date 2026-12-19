@@ -1,6 +1,7 @@
-//! Result count under gpui-pilot: a running count shows its rows and Cancel leaves "at
+//! Count in the toolbar under gpui-pilot: a running count shows its rows and Cancel leaves "at
 //! least", then a parked result is counted to its exact total while the grid keeps its rows;
-//! a capped result's Count stays offered but disabled while a later statement of its run works.
+//! a capped result's Count stays offered but disabled while a later statement of its run works,
+//! and the button follows the shown result tab.
 mod common;
 
 use std::time::{Duration, Instant};
@@ -47,19 +48,19 @@ async fn a_count_shows_its_rows_cancels_to_at_least_then_counts_a_parked_result_
     pilot.ok("launch", launch_args("headless", ws.path())).await;
     run_query(&pilot, HUGE, false).await;
     until(&pilot, "the cap park", 30, |t| {
-        find_node(t, "result-count").is_some()
+        find_node(t, "count").is_some_and(|n| n["disabled"] != json!(true))
+            && rows_loaded(t) == 1000
     })
     .await;
-    click(&pilot, "result-count").await;
+    click(&pilot, "count").await;
     until(&pilot, "count progress", 60, |t| {
         name(t, "result-count-progress")
-            .is_some_and(|l| l.starts_with("Counting: ") && !l.starts_with("Counting: 0 rows"))
+            .is_some_and(|l| l.starts_with("counting ") && !l.starts_with("counting 0 rows"))
     })
     .await;
     click(&pilot, "result-count-cancel").await;
     until(&pilot, "the cancelled total", 30, |t| {
-        name(t, "result-count-total")
-            .is_some_and(|l| l.starts_with("at least ") && l.ends_with(" rows (cancelled)"))
+        name(t, "result-count-total").is_some_and(|l| l.starts_with("count cancelled at "))
     })
     .await;
 
@@ -73,17 +74,19 @@ async fn a_count_shows_its_rows_cancels_to_at_least_then_counts_a_parked_result_
     click(&pilot, "run-all").await;
     // The cancelled total belongs to the old result, so its absence marks the new one.
     until(&pilot, "the second park", 30, |t| {
-        find_node(t, "result-count-total").is_none()
-            && find_node(t, "result-count").is_some()
-            && rows_loaded(t) == 1000
+        find_node(t, "result-count-total").is_none() && rows_loaded(t) == 1000
     })
     .await;
-    click(&pilot, "result-count").await;
+    click(&pilot, "count").await;
     let tree = until(&pilot, "the exact total", 60, |t| {
-        name(t, "result-count-total") == Some("5,000 rows total")
+        name(t, "footer-rows") == Some("1,000 of 5,000 rows")
     })
     .await;
     assert_eq!(rows_loaded(&tree), 1000, "the grid keeps its loaded rows");
+    assert!(
+        find_node(&tree, "result-count").is_none(),
+        "the footer has no Count button: {tree}"
+    );
     pilot.ok("close", json!({})).await;
 }
 
@@ -114,14 +117,14 @@ async fn a_capped_results_count_waits_for_the_rest_of_its_run() {
     .await;
     click(&pilot, "statement-result-0").await;
     let tree = until(&pilot, "Result 1's Count", 30, |t| {
-        find_node(t, "result-count").is_some()
+        find_node(t, "count").is_some()
     })
     .await;
     assert!(
         name(&tree, "statement-result-1").is_some_and(|l| l.starts_with("Running")),
         "the second statement still runs when Count is checked: {tree}"
     );
-    let count = &find_node(&tree, "result-count").unwrap()["disabled"];
+    let count = &find_node(&tree, "count").unwrap()["disabled"];
     assert_eq!(count, &json!(true), "Count waits for the run: {tree}");
 
     until(&pilot, "the run's end", 300, |t| {
@@ -130,9 +133,21 @@ async fn a_capped_results_count_waits_for_the_rest_of_its_run() {
     .await;
     click(&pilot, "statement-result-0").await;
     let tree = until(&pilot, "Count offered", 30, |t| {
-        find_node(t, "result-count").is_some_and(|n| n["disabled"] != json!(true))
+        find_node(t, "count").is_some_and(|n| n["disabled"] != json!(true))
     })
     .await;
-    assert_eq!(name(&tree, "result-count"), Some("Count"), "{tree}");
+    assert_eq!(name(&tree, "count"), Some("Count rows"), "{tree}");
+    // Switching the shown result refreshes the toolbar with no model change: Result 2's one
+    // row is all loaded, so its Count is off, and Result 1's is offered again.
+    click(&pilot, "statement-result-1").await;
+    until(&pilot, "Result 2's Count off", 30, |t| {
+        find_node(t, "count").is_some_and(|n| n["disabled"] == json!(true))
+    })
+    .await;
+    click(&pilot, "statement-result-0").await;
+    until(&pilot, "Result 1's Count back", 30, |t| {
+        find_node(t, "count").is_some_and(|n| n["disabled"] != json!(true))
+    })
+    .await;
     pilot.ok("close", json!({})).await;
 }

@@ -293,12 +293,27 @@ pub fn tooltip_keys(
     let (text, chip) = (text.into(), SharedString::from(chip_keys(&keys)));
     framed(
         move |_, cx| {
+            // The cap holds text and chip together, so long text wraps beside the chip
+            // instead of pushing it past the frame.
             div()
+                .id("tooltip-keys")
+                .test_support()
                 .flex()
                 .items_center()
                 .gap_3()
-                .child(div().max_w(px(344.)).child(text.clone()))
-                .child(ui::key_chip(chip.clone(), cx))
+                .max_w(px(344.))
+                .child(
+                    div()
+                        .id("tooltip-keys-text")
+                        .test_support()
+                        .min_w_0()
+                        .child(text.clone()),
+                )
+                .child(
+                    ui::key_chip(chip.clone(), cx)
+                        .id("tooltip-keys-chip")
+                        .test_support(),
+                )
         },
         window,
         cx,
