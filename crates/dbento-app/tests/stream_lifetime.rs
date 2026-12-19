@@ -59,20 +59,26 @@ async fn fetching_again_and_again_still_closes_at_the_lifetime() {
     let ev = r.events();
     r.send(run_life(1, ENDLESS, Some(1000), Some(life)));
     let (mut parks, mut first) = (0, None);
-    let (by, at) = loop {
-        let e = next_event(&ev).await;
-        if parked_at(&e) {
-            parks += 1;
-            first.get_or_insert_with(Instant::now);
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            r.send(Command::Fetch {
-                run_id: 1,
-                more: Some(1000),
-            });
-        } else if let Some(by) = expired_by(&e) {
-            break (by, Instant::now());
+    // Bounded, so a stream the Fetches keep open fails the test instead of hanging it.
+    let closed = async {
+        loop {
+            let e = next_event(&ev).await;
+            if parked_at(&e) {
+                parks += 1;
+                first.get_or_insert_with(Instant::now);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                r.send(Command::Fetch {
+                    run_id: 1,
+                    more: Some(1000),
+                });
+            } else if let Some(by) = expired_by(&e) {
+                break (by, Instant::now());
+            }
         }
     };
+    let (by, at) = tokio::time::timeout(Duration::from_secs(10), closed)
+        .await
+        .expect("the lifetime closes the stream within 10 s");
     assert_eq!(by, ParkEnd::Lifetime(life));
     assert!(parks >= 3, "the Fetches kept it open first: {parks} parks");
     let open = at - first.unwrap();

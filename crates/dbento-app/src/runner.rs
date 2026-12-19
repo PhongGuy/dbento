@@ -2267,13 +2267,17 @@ async fn at_cap(
         (Some(d), Some(life)) if d <= park_until => (d, ParkEnd::Lifetime(life)),
         _ => (park_until, ParkEnd::Idle),
     };
-    let fetched = if tally.life_over() {
-        Some(Err(()))
-    } else {
-        unless_released(parked, tokio::time::timeout_at(until, cx.wait_fetch()))
+    // The spent-lifetime check sits inside the released race, so a commit's release still wins.
+    let over = tally.life_over();
+    let wait = async {
+        if over {
+            return Err(());
+        }
+        tokio::time::timeout_at(until, cx.wait_fetch())
             .await
-            .map(|r| r.map_err(|_| ()))
+            .map_err(|_| ())
     };
+    let fetched = unless_released(parked, wait).await;
     tally.parked += since.elapsed();
     let command = match fetched {
         None => {
