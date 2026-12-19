@@ -19,11 +19,12 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, Wind
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, ElementId, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
-    TestSupportExt as _, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
+    ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Task, TestSupportExt as _, WeakEntity, Window, div, point,
+    prelude::FluentBuilder as _, px,
 };
 
-use crate::confirm::{ask, dialog_top, footer, frame, title_row};
+use crate::confirm::{ask, capped, capped_top, footer, frame, title_row};
 use crate::host_keys::{Gated, HostKeyPrompt, with_trust};
 use crate::import_data::{
     Delimiter, FormatChoice, ImportForm, NullChoice, PREVIEW_ROWS, PreviewCell, Quote, commit_ask,
@@ -57,6 +58,8 @@ pub struct ImportDialog {
     failed: Option<String>,
     // Redraws the progress while the import runs.
     ticker: Option<Task<()>>,
+    // The preview's offset, which the header above it follows sideways.
+    preview_scroll: ScrollHandle,
 }
 
 // Closing the dialog mid-run stops the import, which then rolls back.
@@ -86,6 +89,7 @@ impl ImportDialog {
                 progress: None,
                 failed: None,
                 ticker: None,
+                preview_scroll: ScrollHandle::new(),
             };
             dialog.reread(cx);
             dialog
@@ -93,9 +97,13 @@ impl ImportDialog {
         let weak = view.downgrade();
         window.defer(cx, move |window, cx| {
             window.open_dialog(cx, move |dialog, window, cx| {
-                frame(dialog, px(WIDTH), None, cx)
-                    .margin_top(dialog_top(window))
-                    .child(view.clone())
+                let view = view.clone();
+                capped(
+                    frame(dialog, px(WIDTH), None, cx),
+                    capped_top(window),
+                    window,
+                    move |column, _, _| column.child(view.clone()),
+                )
             });
         });
         weak
@@ -127,6 +135,7 @@ impl ImportDialog {
     // answer matching the newest number lands in the form.
     fn reread(&mut self, cx: &mut Context<Self>) {
         self.asked += 1;
+        self.preview_scroll.set_offset(point(px(0.), px(0.)));
         let asked = self.asked;
         let (path, format) = (self.form.path().to_owned(), self.form.format());
         let read = crate::tokio_bridge::spawn(cx, async move {
@@ -409,9 +418,15 @@ impl Render for ImportDialog {
             .id("import-dialog")
             .aria_label(title.clone())
             .test_support()
-            .child(title_row(None, title, cx))
+            .flex_1()
+            .min_h_0()
+            .child(title_row(None, title, cx).flex_none())
             .child(
                 v_flex()
+                    .id("import-body")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
                     .gap_3()
                     .px_4()
                     .pt_2()
@@ -427,7 +442,10 @@ impl Render for ImportDialog {
                             .text_sm()
                             .text_color(danger)
                             .child(text)
-                    })),
+                    }))
+                    // Otherwise gpui turns a sideways wheel into a vertical one here.
+                    .restrict_scroll_to_axis()
+                    .scrolls(ScrollbarAxis::Vertical),
             )
             .child(
                 footer(cx)
@@ -626,12 +644,21 @@ impl ImportDialog {
 
     // The preview as a small table: the file's column names over one row per record, every
     // column one fixed width so cells line up. A real NULL is dimmed and italic, as in the grid.
+    // Only the rows scroll; the header sits above them and is shifted by their sideways offset.
+    // Both get the table's full width, since a scroll area measures its child's bounds.
     fn preview_rows(&self, cx: &App) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let (fg, muted, border) = (theme.foreground, theme.muted_foreground, theme.border);
         let dim = theme::dim(cx);
         let (mono, mono_size) = settings::grid_font(cx);
         let rows = self.form.preview().map_or(&[][..], |p| p.rows.as_slice());
+        let labels = self.form.file_column_labels();
+        // A ragged file can have rows longer than its header.
+        let cols = rows
+            .iter()
+            .map(|row| row.len())
+            .fold(labels.len(), usize::max);
+        let width = px(PREVIEW_CELL * cols as f32);
         let cell = |id: ElementId, label: SharedString| {
             div()
                 .id(id)
@@ -645,14 +672,13 @@ impl ImportDialog {
         };
         let head = h_flex()
             .flex_none()
-            .border_b_1()
-            .border_color(border)
+            .w(width)
+            .ml(self.preview_scroll.offset().x)
             .text_xs()
             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
             .text_color(muted)
             .children(
-                self.form
-                    .file_column_labels()
+                labels
                     .into_iter()
                     .enumerate()
                     .map(|(c, name)| cell(("import-preview-head", c).into(), name.into())),
@@ -675,11 +701,23 @@ impl ImportDialog {
                 .text_size(mono_size)
                 .children(cells)
         });
-        div()
+        let rows = div()
             .id("import-preview")
+            .test_support()
             .max_h(px(160.))
-            .child(v_flex().text_sm().child(head).children(body))
-            .scrolls(ScrollbarAxis::Both)
+            .child(v_flex().w(width).children(body))
+            .scrolls_with(ScrollbarAxis::Both, &self.preview_scroll);
+        v_flex()
+            .text_sm()
+            .child(
+                div()
+                    .flex_none()
+                    .overflow_hidden()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(head),
+            )
+            .child(rows)
     }
 
     // One row per file column: its escaped name, then a dropdown of skip and the table's
