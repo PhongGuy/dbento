@@ -1,7 +1,7 @@
 //! The result count: which shown result offers Count, why one is off, the running count and
 //! how it ended. A child module, so it reads `TabModel`'s private state.
 
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use dbento_core::export::{Availability, CountError, CountJob, CountSummary, result_count};
 use dbento_core::{Engine, Writes};
@@ -32,8 +32,12 @@ pub enum CountState {
         rows: u64,
         /// Result sets after the counted one.
         extra_results: u32,
+        /// When the count ended.
+        at: SystemTime,
+        /// Counted before a commit this tab made since.
+        stale: bool,
     },
-    /// Why it gave no total; a timeout reads "timed out: at least N rows".
+    /// Why it gave no total; a timeout reads "timed out after N rows".
     Failed(String),
     /// Cancelled; 0 for a browse, whose one `count(*)` has no partial figure.
     Cancelled {
@@ -58,13 +62,144 @@ pub const COUNT_SESSION_REOPENED: &str =
     "the session that produced this result has closed; run the statement again, then count";
 /// The notice when the runner refused a count because the result was still running or loading.
 pub const COUNT_REFUSED: &str = "Count did not start: the result is still running or loading";
+/// Count's tooltip on a result that already holds every row.
+pub const COUNT_ALL_LOADED: &str = "every row is loaded";
+/// Count's tooltip with no result shown.
+pub const COUNT_NO_RESULT: &str = "run a query first";
+/// Count's tooltip on an engine whose results cannot be counted.
+pub const COUNT_UNSUPPORTED: &str = "this connection cannot count rows";
+/// Count's tooltip on a result without rows: a write, DDL or a failure.
+pub const COUNT_NOTHING: &str = "this result has no rows to count";
+/// Count's tooltip while a whole-result export holds the session.
+pub const COUNT_EXPORTING: &str = "wait for the export to finish";
+/// Count's tooltip while the tab's connection no longer matches the workspace.
+pub const COUNT_FENCED: &str = "the connection changed in the workspace";
+/// Count's tooltip on a result from a session that has since closed or been replaced.
+pub const COUNT_RERUN: &str = "run the statement again first";
+/// Count's tooltip on a result whose statement failed partway.
+pub const COUNT_FAILED: &str = "the statement failed";
+
+/// A finished total a new count would replace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EarlierCount {
+    /// The rows it counted.
+    pub rows: u64,
+    /// When it ended.
+    pub at: SystemTime,
+    /// Counted before a commit this tab made since.
+    pub stale: bool,
+}
+
+/// The toolbar Count's state for the shown result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CountTool {
+    /// A count may start on result `ix`; `closes` is the result whose open stream it closes;
+    /// `done` is the earlier total and when it was taken.
+    Ready {
+        /// The result a click counts.
+        ix: usize,
+        /// The result whose parked stream the count closes.
+        closes: Option<usize>,
+        /// The earlier total and when it ended.
+        done: Option<EarlierCount>,
+    },
+    /// A count runs on result `ix`; a click cancels it.
+    Counting {
+        /// The counted result.
+        ix: usize,
+    },
+    /// Off, with why.
+    Off(&'static str),
+}
 
 impl TabModel {
-    /// None hides Count; Err(reason) shows it off with the reason as its tooltip.
+    /// The count job for result `stmt`, or the reason it is refused; None when the result has
+    /// no count to offer, and `count_tool` then words why from the result itself.
     pub fn count_offer(&self, stmt: usize) -> Option<Result<CountJob, &'static str>> {
         match self.count_offer_state(stmt)? {
             Ok(()) => self.count_job(stmt).map(Ok),
             Err(reason) => Some(Err(reason)),
+        }
+    }
+
+    /// The toolbar Count's state for result `shown`. A running count wins wherever it runs, so
+    /// a click can always cancel it; otherwise an offer is Ready and a refusal says why.
+    pub fn count_tool(&self, shown: Option<usize>) -> CountTool {
+        if let Some(ix) = self.counting() {
+            return CountTool::Counting { ix };
+        }
+        let Some((ix, r)) = shown.and_then(|ix| Some((ix, self.results.get(ix)?))) else {
+            return CountTool::Off(COUNT_NO_RESULT);
+        };
+        match self.count_offer_state(ix) {
+            Some(Ok(())) => CountTool::Ready {
+                ix,
+                closes: self
+                    .parked_at_cap()
+                    .and_then(|stmt| self.results.iter().position(|r| r.stmt == stmt)),
+                done: if let CountState::Done {
+                    rows, at, stale, ..
+                } = r.count
+                {
+                    Some(EarlierCount { rows, at, stale })
+                } else {
+                    None
+                },
+            },
+            Some(Err(reason)) => CountTool::Off(reason),
+            // A write's result also ends Complete, so its missing columns speak first.
+            None if r.store.columns().is_empty() => CountTool::Off(COUNT_NOTHING),
+            None if matches!(r.store.end(), Some(StatementEnd::Complete(_))) => {
+                CountTool::Off(COUNT_ALL_LOADED)
+            }
+            None if matches!(
+                r.engine,
+                Some(Engine::Mongodb | Engine::Redis | Engine::Dynamodb | Engine::S3)
+            ) =>
+            {
+                CountTool::Off(COUNT_UNSUPPORTED)
+            }
+            None => CountTool::Off(self.count_refusal(r)),
+        }
+    }
+
+    // Why `rerunnable` or a settling browse refused a result that has rows: work holding the
+    // session, a fenced or replaced session, or a failure. Anything else has no rows to count.
+    fn count_refusal(&self, r: &StatementResult) -> &'static str {
+        if matches!(r.store.end(), Some(StatementEnd::Failed(_))) {
+            COUNT_FAILED
+        } else if self.export.is_some() {
+            COUNT_EXPORTING
+        } else if self.fence.is_some() {
+            COUNT_FENCED
+        } else if self.closed
+            || !self.connected
+            || r.epoch != self.epoch
+            || r.session_gen != self.session_gen
+        {
+            COUNT_RERUN
+        } else if self.browses()
+            && r.stmt == 0
+            && (self.target_pending.is_some() || self.deferred_target.is_some())
+        {
+            COUNT_LOADING
+        } else {
+            COUNT_NOTHING
+        }
+    }
+
+    /// A finished, current total of result `ix`: Done, not stale, and not below the rows
+    /// the result already holds.
+    pub fn known_total(&self, ix: usize) -> Option<u64> {
+        let r = self.results.get(ix)?;
+        if let CountState::Done {
+            rows, stale: false, ..
+        } = r.count
+            && rows >= r.store.rows()
+        {
+            Some(rows)
+        } else {
+            None
         }
     }
 
@@ -188,12 +323,13 @@ impl TabModel {
 
     // Why the session cannot take a count or export now: rows still streaming in come first,
     // since `running()` is also true while a fetch or continuation streams. `append` outlives
-    // its continuation, so only a running one is loading.
+    // its continuation, and a continuation parked at its cap is idle, so only one `running()`
+    // still streams is loading.
     pub(super) fn busy(&self) -> Option<&'static str> {
         let loading = self.paused().is_some()
             || self.filling()
             || self.cap.as_ref().is_some_and(|c| c.fetching)
-            || (self.running && self.append.is_some());
+            || (self.running() && self.append.is_some());
         if loading {
             Some(COUNT_LOADING)
         } else if self.running() {
@@ -259,6 +395,8 @@ impl TabModel {
             Ok(s) => CountState::Done {
                 rows: s.rows,
                 extra_results: s.extra_results,
+                at: SystemTime::now(),
+                stale: false,
             },
             Err(CountFailed::Count(CountError::Cancelled { rows })) => CountState::Cancelled {
                 at_least: if scalar { 0 } else { rows },
@@ -267,7 +405,7 @@ impl TabModel {
                 CountState::Failed("timed out".to_owned())
             }
             Err(CountFailed::Count(CountError::TimedOut { rows })) => {
-                CountState::Failed(format!("timed out: at least {}", format_rows(rows)))
+                CountState::Failed(format!("timed out after {}", format_rows(rows)))
             }
             Err(CountFailed::SessionReopened) => {
                 CountState::Failed(COUNT_SESSION_REOPENED.to_owned())

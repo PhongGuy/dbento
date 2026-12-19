@@ -2,10 +2,11 @@
 //! default the last with columns), its footer, and the tab's connection or session error.
 
 use std::cell::{Cell, RefCell};
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use dbento_core::export::{ExportFormat, ExportFormatKind, InsertTarget};
 use dbento_core::{
@@ -14,6 +15,7 @@ use dbento_core::{
 };
 use gpui_kit::ClipboardItem;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{EditorState, Input, InputEvent, InputState};
 use gpui_kit::component::menu::PopupMenu;
@@ -54,6 +56,7 @@ use crate::keymap::{
 };
 use crate::link::ConnectFailure;
 use crate::plan_view::PlanView;
+use crate::query_tab::{notify_after_frame, toolbar_level};
 use crate::record::{record_at, record_position};
 use crate::record_form::RecordForm;
 use crate::result_body::{
@@ -86,54 +89,117 @@ pub fn format_rows(n: u64) -> String {
     )
 }
 
-/// "Counting: 1,204,332 rows · 4 s"; a browse's scalar count has no row figure: "Counting · 4 s".
-pub fn count_progress_label(rows: Option<u64>, elapsed: Duration) -> String {
-    let secs = elapsed.as_secs();
-    match rows {
-        Some(n) => format!("Counting: {} \u{b7} {secs} s", format_rows(n)),
-        None => format!("Counting \u{b7} {secs} s"),
-    }
+/// What the footer knows about the shown result when it words its rows and count.
+pub struct CountFacts<'a> {
+    /// Rows the result holds.
+    pub loaded: u64,
+    /// More rows exist past those loaded.
+    pub more: bool,
+    /// The result's count.
+    pub count: &'a CountState,
+    /// A running count's time so far.
+    pub elapsed: Duration,
+    /// A finished count's end, as `clock_hm` words it.
+    pub clock: &'a str,
+    /// A browse's `count(*)`, which has no partial figure.
+    pub scalar: bool,
+    /// A browse with unsaved edits.
+    pub staged: bool,
 }
 
-/// The total line for a finished count; None while idle or counting. `staged` is a browse with
-/// unsaved edits.
-pub fn count_total_label(state: &CountState, staged: bool) -> Option<String> {
-    Some(match state {
-        CountState::Idle | CountState::Counting { .. } => return None,
-        CountState::Done { rows, .. } if staged => {
-            format!(
-                "{} in the table (unsaved changes not counted)",
-                format_rows(*rows)
-            )
+/// The footer's row and count texts for one result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CountFooter {
+    /// The `footer-rows` text.
+    pub rows: String,
+    /// The `result-count-progress` text while a count runs.
+    pub progress: Option<String>,
+    /// The `result-count-total` text once a count ends.
+    pub total: Option<String>,
+    /// `total` reports a failure and renders in the danger colour.
+    pub failed: bool,
+}
+
+/// Words the loaded rows beside the count. A total the loaded rows agree with folds into the
+/// row text ("1,000 of 25,000 rows"); one they contradict is flagged out of date instead.
+pub fn count_footer(f: &CountFacts) -> CountFooter {
+    let mut out = CountFooter {
+        rows: row_count(f.loaded, f.more),
+        progress: None,
+        total: None,
+        failed: false,
+    };
+    match f.count {
+        CountState::Idle => {}
+        CountState::Counting { rows, .. } => {
+            let secs = f.elapsed.as_secs();
+            out.progress = Some(match f.scalar {
+                true => format!("counting \u{b7} {secs} s"),
+                false => format!("counting {} \u{b7} {secs} s", format_rows(*rows)),
+            });
         }
-        CountState::Done {
-            rows,
-            extra_results: 0,
-        } => format!("{} total", format_rows(*rows)),
         CountState::Done {
             rows,
             extra_results,
-        } => format!(
-            "{} total and {extra_results} more result {}",
-            format_rows(*rows),
-            if *extra_results == 1 { "set" } else { "sets" }
-        ),
-        // A browse's one count(*) has no partial figure to report.
-        CountState::Cancelled { at_least: 0 } => "cancelled".to_owned(),
-        CountState::Cancelled { at_least } => {
-            format!("at least {} (cancelled)", format_rows(*at_least))
+            stale,
+            ..
+        } => {
+            let (total, loaded) = (*rows, f.loaded);
+            if loaded > total || (!f.more && loaded != total) {
+                out.total = Some(format!(
+                    "count of {} ({}) is out of date",
+                    group_digits(total),
+                    f.clock
+                ));
+            } else if !f.more {
+                out.rows = format_rows(total);
+            } else {
+                if loaded < total {
+                    out.rows = format!("{} of {}", group_digits(loaded), format_rows(total));
+                }
+                let mut stamp = format!("counted {}", f.clock);
+                if *stale {
+                    stamp.push_str(", before your commit");
+                }
+                if *extra_results > 0 {
+                    let noun = if *extra_results == 1 { "set" } else { "sets" };
+                    stamp.push_str(&format!(" \u{b7} {extra_results} more result {noun}"));
+                }
+                if f.staged {
+                    stamp.push_str(" \u{b7} unsaved changes not counted");
+                }
+                out.total = Some(stamp);
+            }
         }
-        CountState::Failed(why) => why.clone(),
-    })
+        CountState::Cancelled { at_least: 0 } => out.total = Some("count cancelled".into()),
+        CountState::Cancelled { at_least } => {
+            out.total = Some(format!(
+                "count cancelled at {}+ rows",
+                group_digits(*at_least)
+            ));
+        }
+        CountState::Failed(why) => {
+            out.total = Some(format!("count failed: {why}"));
+            out.failed = true;
+        }
+    }
+    out
 }
 
-/// The Count button's tooltip; a parked result adds that it stops fetching.
-pub fn count_tooltip(parked: bool) -> &'static str {
-    if parked {
-        "Count every row, read-only; the loaded result stops fetching"
-    } else {
-        "Count every row, read-only"
+/// `at` as hours and minutes in `tz`: "14:02"; a time jiff cannot hold reads "--:--".
+pub fn clock_hm_in(at: SystemTime, tz: &jiff::tz::TimeZone) -> String {
+    match jiff::Timestamp::try_from(at) {
+        Ok(ts) => ts
+            .to_zoned_datetime(tz.clone())
+            .strftime("%H:%M")
+            .to_string(),
+        Err(_) => "--:--".into(),
     }
+}
+
+/// `at` as hours and minutes on the local clock.
+pub fn clock_hm(at: SystemTime) -> String {
+    clock_hm_in(at, &jiff::tz::TimeZone::system())
 }
 
 /// A statement's tab and footer text before its first rows: "Running… 3.2 s".
@@ -185,6 +251,15 @@ pub fn more_label(rows: u64) -> String {
     format!("{} \u{b7} {MORE_ROWS}", row_count(rows, true))
 }
 
+/// How far the results footer has collapsed to fit: shorter words, then icons with their
+/// text in tooltips, then the time leaves the line and the left-hand group clips.
+pub const FOOTER_LEVELS: usize = 3;
+
+/// The `fetch-next` button's shorter text from the first footer level: "Next 1,000".
+pub fn fetch_next_short(limit: u64) -> String {
+    format!("Next {}", group_digits(limit))
+}
+
 /// The `fetch-next` button's text for the run's row limit: "Fetch next 1,000".
 pub fn fetch_next_label(limit: u64) -> String {
     format!("Fetch next {}", group_digits(limit))
@@ -212,6 +287,19 @@ pub fn run_again_label(limit: u64) -> String {
     format!("Run again with {}", group_digits(limit))
 }
 
+/// The `run-again` button's text when the counted `total` fits its limit: "Run again for all 25,000".
+pub fn run_again_all_label(total: u64) -> String {
+    format!("Run again for all {}", group_digits(total))
+}
+
+/// The at-cap `fetch-all` button's text, naming a known total: "Fetch all 25,000".
+pub fn fetch_all_label(total: Option<u64>) -> String {
+    match total {
+        Some(t) => format!("Fetch all {}", group_digits(t)),
+        None => "Fetch all".to_owned(),
+    }
+}
+
 /// The notice a sorted continuation shows: it re-ran the browse and dropped `rows` loaded rows.
 pub fn skip_notice(rows: u64) -> String {
     format!(
@@ -222,23 +310,67 @@ pub fn skip_notice(rows: u64) -> String {
 
 /// A footer fetch button in the kit's link style, so it reads as clickable, with a leading
 /// 14 px icon in the link colour `link`. The kit sizes a button's own icon to the button, so
-/// icon and text go in as children; a disabled button keeps the kit's dimmed text.
+/// icon and text go in as children; a disabled button keeps the kit's dimmed text. From the
+/// first footer level it shows `short`, from the second only its icon with `label` as tooltip.
 fn fetch_button(
     id: &'static str,
     icon: gpui_kit::assets::IconName,
     label: String,
+    short: String,
     link: gpui_kit::Hsla,
     disabled: bool,
+    level: usize,
 ) -> Button {
     let color = if disabled { link.opacity(0.5) } else { link };
-    Button::new(id)
+    let button = Button::new(id)
         .link()
         .xsmall()
         .gap_1()
         .disabled(disabled)
         .accessibility_label(label.clone())
-        .child(ui::icon(icon, px(14.), color))
-        .child(label)
+        .child(ui::icon(icon, px(14.), color));
+    match level {
+        0 => button.child(label),
+        1 => button.child(short),
+        _ => button.tooltip(label),
+    }
+}
+
+/// A ghost footer button reading `label`; at the last footer level (`icon_only`) only `icon`
+/// shows, with `label` as its tooltip and accessible name.
+fn footer_text_button(
+    id: &'static str,
+    icon: gpui_kit::assets::IconName,
+    label: String,
+    icon_only: bool,
+) -> Button {
+    let button = Button::new(id)
+        .ghost()
+        .xsmall()
+        .accessibility_label(label.clone());
+    match icon_only {
+        false => button.label(label),
+        true => button.icon(icon).tooltip(label),
+    }
+}
+
+/// A footer note shrunk to a 12 px icon from the second footer level, keeping its id and
+/// carrying `text` as label and tooltip.
+fn footer_glyph(
+    id: &'static str,
+    icon: gpui_kit::assets::IconName,
+    text: String,
+    color: gpui_kit::Hsla,
+) -> AnyElement {
+    let tip = text.clone();
+    div()
+        .id(id)
+        .aria_label(text)
+        .test_support()
+        .flex_none()
+        .child(ui::icon(icon, px(12.), color))
+        .tooltip(move |window, cx| theme::tooltip(tip.clone(), window, cx))
+        .into_any_element()
 }
 
 /// The `raise-limit` button's text for the limit it raises to: "Raise limit to 10,000".
@@ -252,7 +384,8 @@ pub fn expiry_note(by: Expiry) -> String {
         Expiry::Idle => format!("Stream closed after {} s", PARK_AT_CAP.as_secs()),
         Expiry::StatementTimeout => "Stream closed: statement timeout".into(),
         Expiry::Released => "Stream closed so another tab could commit".into(),
-        Expiry::Superseded => "Stream closed for Count/Export".into(),
+        Expiry::Superseded => "Stream closed for the export".into(),
+        Expiry::Counted => "Stream closed for the count".into(),
     }
 }
 
@@ -384,6 +517,9 @@ pub struct OpenTable(pub RelationRef);
 
 /// A request from the connect error to open the tab's session again.
 pub struct RetryConnect;
+
+/// The pane switched which result it shows, so the toolbar's Count re-reads its target.
+pub struct ShownChanged;
 
 /// A request from the connect error to edit the tab's connection.
 pub struct EditConnection;
@@ -546,6 +682,11 @@ pub struct ResultsPane {
     editor: Option<(WeakEntity<EditorState>, Subscription)>,
     /// Repaints the footer's time while a Fetch or continuation is loading.
     tick: Option<Task<()>>,
+    // The footer's collapse level, the widths that made it collapse, and the contents they
+    // were measured with: a new shown result or footer shape measures again from the top.
+    footer_level: usize,
+    footer_needed: [Option<Pixels>; FOOTER_LEVELS],
+    footer_contents: u64,
     _observe: Subscription,
     _mirror: Subscription,
     _filter: [Subscription; 2],
@@ -674,6 +815,9 @@ impl ResultsPane {
             catalog: None,
             editor: None,
             tick: None,
+            footer_level: 0,
+            footer_needed: [None; FOOTER_LEVELS],
+            footer_contents: 0,
             _observe: observe,
             _mirror: mirror,
             _filter: [enter, applied],
@@ -2298,6 +2442,7 @@ impl ResultsPane {
     fn select(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = Some(ix);
         self.sync(window, cx);
+        cx.emit(ShownChanged);
     }
 
     /// Closes the record form's field editor unstaged: after rows shift or a new result
@@ -2915,87 +3060,87 @@ impl ResultsPane {
         )
     }
 
-    /// The footer's Count for result `ix`: the button while a count can start, the running
-    /// count with Cancel, and the total once one ends.
-    fn count_strip(&self, ix: usize, cx: &Context<Self>) -> Option<AnyElement> {
+    /// The footer's row text and count piece for result `ix`: the running count with Cancel,
+    /// or the total once one ends. None when the result is gone. At the last footer `level`
+    /// the piece is an icon whose tooltip carries its words.
+    fn count_strip(
+        &self,
+        ix: usize,
+        level: usize,
+        cx: &Context<Self>,
+    ) -> Option<(String, Option<AnyElement>)> {
         let m = self.model.read(cx);
         let r = m.results().get(ix)?;
-        let (dim, danger) = (theme::dim(cx), cx.theme().danger);
-        let total = count_total_label(&r.count, m.browses() && !m.edits().is_empty()).map(|t| {
-            let color = if matches!(r.count, CountState::Failed(_)) {
-                danger
-            } else {
-                dim
-            };
-            div()
-                .id("result-count-total")
-                .aria_label(t.clone())
-                .test_support()
-                .flex_none()
-                .text_color(color)
-                .child(t)
-        });
-        let model = self.model.clone();
-        let body = match &r.count {
-            CountState::Counting { rows, started, .. } => {
-                // A browse's one count(*) moves no row figure until it ends.
-                let rows = (!m.browses()).then_some(*rows);
-                let text = count_progress_label(rows, started.elapsed());
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .id("result-count-progress")
-                            .aria_label(text.clone())
-                            .test_support()
-                            .text_color(dim)
-                            .child(text),
-                    )
-                    .child(
-                        Button::new("result-count-cancel")
-                            .ghost()
-                            .xsmall()
-                            .label("Cancel")
-                            .on_click(move |_, _, cx| model.update(cx, |m, _| m.cancel_count())),
-                    )
-            }
-            CountState::Done { .. } => div().flex().flex_none().children(total),
-            CountState::Idle | CountState::Failed(_) | CountState::Cancelled { .. } => {
-                let offer = m.count_offer_state(ix);
-                if offer.is_none() && total.is_none() {
-                    return None;
-                }
-                let parked = m.parked_result(r.stmt);
-                let button = offer.map(|offer| {
-                    let (tip, disabled) = match offer {
-                        Ok(_) => (count_tooltip(parked), false),
-                        Err(reason) => (reason, true),
-                    };
-                    Button::new("result-count")
-                        .ghost()
-                        .xsmall()
-                        .label("Count")
-                        .tooltip(tip)
-                        .disabled(disabled)
-                        .on_click(move |_, _, cx| {
-                            model.update(cx, |m, cx| {
-                                m.start_count(ix, cx);
-                            })
-                        })
-                });
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_1()
-                    .children(total)
-                    .children(button)
+        let (elapsed, clock) = match &r.count {
+            CountState::Counting { started, .. } => (started.elapsed(), String::new()),
+            CountState::Done { at, .. } => (Duration::ZERO, clock_hm(*at)),
+            CountState::Idle | CountState::Cancelled { .. } | CountState::Failed(_) => {
+                (Duration::ZERO, String::new())
             }
         };
-        Some(body.into_any_element())
+        let words = count_footer(&CountFacts {
+            loaded: r.store.rows(),
+            more: m.more_rows(r.stmt) || stopped(r),
+            count: &r.count,
+            elapsed,
+            clock: &clock,
+            scalar: m.browses(),
+            staged: m.browses() && !m.edits().is_empty(),
+        });
+        let dim = theme::dim(cx);
+        let last = level >= FOOTER_LEVELS;
+        let piece = if let Some(text) = words.progress {
+            let model = self.model.clone();
+            let progress = match last {
+                true => footer_glyph("result-count-progress", ui::Icons::Hash, text, dim),
+                false => div()
+                    .id("result-count-progress")
+                    .aria_label(text.clone())
+                    .test_support()
+                    .text_color(dim)
+                    .child(text)
+                    .into_any_element(),
+            };
+            let cancel = Button::new("result-count-cancel").ghost().xsmall();
+            let cancel = match last {
+                true => cancel
+                    .icon(ui::Icons::X)
+                    .accessibility_label("Cancel")
+                    .tooltip("Cancel"),
+                false => cancel.label("Cancel"),
+            };
+            Some(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .child(progress)
+                    .child(
+                        cancel.on_click(move |_, _, cx| model.update(cx, |m, _| m.cancel_count())),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            words.total.map(|t| {
+                let color = if words.failed { cx.theme().danger } else { dim };
+                if last {
+                    return footer_glyph("result-count-total", ui::Icons::Hash, t, color);
+                }
+                div()
+                    .id("result-count-total")
+                    .aria_label(t.clone())
+                    .test_support()
+                    .text_color(color)
+                    .map(|d| match level {
+                        0 | 1 => d.flex_none(),
+                        _ => d.min_w_0().truncate(),
+                    })
+                    .child(t)
+                    .into_any_element()
+            })
+        };
+        Some((words.rows, piece))
     }
 
     /// The strip's Export button over the displayed result; disabled, like the menu's Export,
@@ -3445,6 +3590,29 @@ impl Render for ResultsPane {
         let error = body_subject(results, self.selected)
             .filter(|_| failed)
             .and_then(|ix| Some((error_view_timed(&results[ix], timeout)?, results[ix].engine)));
+        // The footer's level holds while its shape does; a new shape measures from the top.
+        let footer_contents = body_subject(results, self.selected).map_or(0, |ix| {
+            let r = &results[ix];
+            let mut h = DefaultHasher::new();
+            (
+                ix,
+                r.stmt,
+                std::mem::discriminant(&r.count),
+                r.store.local_sort(),
+            )
+                .hash(&mut h);
+            format!("{:?}{:?}", m.auto_load_paused(ix), m.cap_view(r.stmt)).hash(&mut h);
+            (self.view == ResultView::Record, plan_shown.is_some()).hash(&mut h);
+            h.finish()
+        });
+        if footer_contents != self.footer_contents {
+            self.footer_contents = footer_contents;
+            self.footer_level = 0;
+            self.footer_needed = [None; FOOTER_LEVELS];
+        }
+        let level = self.footer_level;
+        let last = level >= FOOTER_LEVELS;
+        let pane = cx.entity().downgrade();
         let footer = body_subject(results, self.selected).map(|ix| {
             let r = &results[ix];
             let cap = m.cap_view(r.stmt);
@@ -3459,9 +3627,14 @@ impl Render for ResultsPane {
                 .and(m.run_limits().max_rows);
             let note = match r.store.end() {
                 _ if continuing.is_some() => Some((MORE_ROWS_RELEASED.to_owned(), dim)),
-                Some(StatementEnd::Truncated(_)) if expired.is_some() => {
-                    expired.map(|by| (expiry_note(by), warning))
-                }
+                // A stream the user closed for their own count or export is no warning.
+                Some(StatementEnd::Truncated(_)) if expired.is_some() => expired.map(|by| {
+                    let color = match by {
+                        Expiry::Counted | Expiry::Superseded => dim,
+                        Expiry::Idle | Expiry::StatementTimeout | Expiry::Released => warning,
+                    };
+                    (expiry_note(by), color)
+                }),
                 Some(StatementEnd::Truncated(o)) => {
                     Some((format!("truncated at {}", format_rows(o.rows)), warning))
                 }
@@ -3472,23 +3645,38 @@ impl Render for ResultsPane {
             };
             let auto_paused = m.auto_load_paused(ix).map(|p| {
                 let text = auto_pause_text(p);
+                if level >= 2 {
+                    return footer_glyph("auto-load-paused", ui::Icons::CircleStop, text, dim);
+                }
+                let shown = match level {
+                    0 => text.clone(),
+                    _ => "auto-load paused".to_owned(),
+                };
                 div()
                     .id("auto-load-paused")
-                    .aria_label(text.clone())
+                    .aria_label(text)
                     .test_support()
                     .flex_none()
                     .text_color(dim)
-                    .child(text)
+                    .child(shown)
+                    .into_any_element()
             });
             let read_only = (m.read_only() == Some(true)).then(|| {
-                div()
+                // The label keeps the safety word readable when only the lock shows.
+                let lock = div()
+                    .id("footer-read-only")
+                    .aria_label("read-only")
+                    .test_support()
                     .flex()
                     .flex_none()
                     .items_center()
                     .gap_1()
                     .text_color(dim)
-                    .child(ui::icon(ui::Icons::Lock, px(12.), dim))
-                    .child("read-only")
+                    .child(ui::icon(ui::Icons::Lock, px(12.), dim));
+                match last {
+                    true => lock.tooltip(|window, cx| theme::tooltip("read-only", window, cx)),
+                    false => lock.child("read-only"),
+                }
             });
             // At the cap Fetch next and Fetch all continue the stream; a park that expired
             // offers the next row limit for a later run.
@@ -3498,46 +3686,65 @@ impl Render for ResultsPane {
                 _ => None,
             };
             let running = m.awaiting_rows(r.stmt).map(running_label);
-            let rows = match &running {
-                Some(text) => text.clone(),
-                None => row_count(r.store.rows(), m.more_rows(r.stmt) || stopped(r)),
-            };
+            let (counted_rows, count) = self.count_strip(ix, level, cx).unwrap_or_default();
+            let rows = running.clone().unwrap_or(counted_rows);
             let model = self.model.clone();
             // A first-rows pause fills on to the cap, so Fetch next names the rows left to it.
             let fill = (m.paused() == Some(r.stmt)).then(|| {
-                let label = match m.run_limits().max_rows {
-                    Some(limit) => fetch_next_label(limit.saturating_sub(r.store.rows())),
-                    None => "Fetch all".to_owned(),
+                let (label, short) = match m.run_limits().max_rows {
+                    Some(limit) => {
+                        let left = limit.saturating_sub(r.store.rows());
+                        (fetch_next_label(left), fetch_next_short(left))
+                    }
+                    None => ("Fetch all".to_owned(), "All".to_owned()),
                 };
                 let model = model.clone();
-                fetch_button("fetch-next", ui::Icons::ArrowDown, label, link, m.filling()).on_click(
-                    move |_, _, cx| {
-                        model.update(cx, |m, cx| {
-                            m.fetch_next();
-                            cx.notify();
-                        })
-                    },
+                let filling = m.filling();
+                fetch_button(
+                    "fetch-next",
+                    ui::Icons::ArrowDown,
+                    label,
+                    short,
+                    link,
+                    filling,
+                    level,
                 )
+                .on_click(move |_, _, cx| {
+                    model.update(cx, |m, cx| {
+                        m.fetch_next();
+                        cx.notify();
+                    })
+                })
             });
             let fetch = at_cap.map(|fetching| {
                 let next = m.run_limits().max_rows.map(|limit| {
                     let model = model.clone();
-                    let label = fetch_next_label(limit);
-                    fetch_button("fetch-next", ui::Icons::ArrowDown, label, link, fetching)
-                        .on_click(move |_, _, cx| {
-                            model.update(cx, |m, cx| {
-                                m.fetch_next();
-                                cx.notify();
-                            })
+                    let (label, short) = (fetch_next_label(limit), fetch_next_short(limit));
+                    fetch_button(
+                        "fetch-next",
+                        ui::Icons::ArrowDown,
+                        label,
+                        short,
+                        link,
+                        fetching,
+                        level,
+                    )
+                    .on_click(move |_, _, cx| {
+                        model.update(cx, |m, cx| {
+                            m.fetch_next();
+                            cx.notify();
                         })
+                    })
                 });
                 let model = model.clone();
                 let all = fetch_button(
                     "fetch-all",
                     ui::Icons::Rows3,
-                    "Fetch all".into(),
+                    fetch_all_label(m.known_total(ix)),
+                    "All".to_owned(),
                     link,
                     fetching,
+                    level,
                 )
                 .on_click(move |_, _, cx| {
                     model.update(cx, |m, cx| {
@@ -3555,37 +3762,44 @@ impl Render for ResultsPane {
             });
             let resume = continuing.map(|limit| {
                 let model = model.clone();
-                let label = fetch_next_label(limit);
-                fetch_button("fetch-next", ui::Icons::ArrowDown, label, link, false).on_click(
-                    move |_, _, cx| {
-                        model.update(cx, |m, cx| {
-                            m.continue_browse(cx);
-                        })
-                    },
+                let (label, short) = (fetch_next_label(limit), fetch_next_short(limit));
+                fetch_button(
+                    "fetch-next",
+                    ui::Icons::ArrowDown,
+                    label,
+                    short,
+                    link,
+                    false,
+                    level,
                 )
+                .on_click(move |_, _, cx| {
+                    model.update(cx, |m, cx| {
+                        m.continue_browse(cx);
+                    })
+                })
             });
-            // A single expired query re-runs with the next limit; a script only raises it.
+            // A single expired query re-runs with the next limit, or the one holding a counted
+            // total, which the label then names; a script only raises it.
             let run_again = m.can_run_again();
+            let total = m.known_total(ix);
             let raise = expired
                 .filter(|_| continuing.is_none())
                 .and_then(|_| raise_target(m.max_rows()))
                 .filter(|_| matches!(r.store.end(), Some(StatementEnd::Truncated(_))))
                 .map(|t| {
                     if run_again {
-                        return Button::new("run-again")
-                            .ghost()
-                            .xsmall()
-                            .label(run_again_label(t))
+                        let label = match (m.run_again_target(), total) {
+                            (Some(limit), Some(all)) if limit >= all => run_again_all_label(all),
+                            (limit, _) => run_again_label(limit.unwrap_or(t)),
+                        };
+                        return footer_text_button("run-again", ui::Icons::RotateCw, label, last)
                             .on_click(move |_, _, cx| {
                                 model.update(cx, |m, cx| {
                                     m.run_again(cx);
                                 })
                             });
                     }
-                    Button::new("raise-limit")
-                        .ghost()
-                        .xsmall()
-                        .label(raise_label(t))
+                    footer_text_button("raise-limit", ui::Icons::ArrowUp, raise_label(t), last)
                         .on_click(move |_, _, cx| {
                             model.update(cx, |m, cx| {
                                 m.set_max_rows(Some(t));
@@ -3593,7 +3807,6 @@ impl Render for ResultsPane {
                             })
                         })
                 });
-            let count = self.count_strip(ix, cx);
             let record_nav = (self.view() == ResultView::Record)
                 .then(|| self.record_nav(cx))
                 .flatten();
@@ -3605,18 +3818,44 @@ impl Render for ResultsPane {
                     "ascending"
                 };
                 let text = format!("Loaded rows sorted by {name} {way}");
+                let (arrow, icon) = match descending {
+                    true => ("\u{2193}", ui::Icons::ArrowDown),
+                    false => ("\u{2191}", ui::Icons::ArrowUp),
+                };
+                if level >= 2 {
+                    return Some(footer_glyph("local-sort", icon, text, dim));
+                }
+                let shown = match level {
+                    0 => text.clone(),
+                    _ => format!("sorted by {name} {arrow}"),
+                };
                 Some(
                     div()
                         .id("local-sort")
                         .role(Role::Status)
-                        .aria_label(text.clone())
+                        .aria_label(text)
                         .test_support()
                         .flex_none()
                         .text_color(dim)
-                        .child(text),
+                        .child(shown)
+                        .into_any_element(),
                 )
             });
-            let capacity = capacity_text(r.store.end()).map(|t| {
+            // At the last level the time and capacity leave the line for the row count's tooltip.
+            let capacity_words = capacity_text(r.store.end());
+            let elapsed_words =
+                elapsed_text(m, r.stmt, Instant::now()).filter(|_| running.is_none());
+            let rows_tip = last
+                .then(|| {
+                    let words: Vec<_> = elapsed_words
+                        .iter()
+                        .chain(&capacity_words)
+                        .cloned()
+                        .collect();
+                    (!words.is_empty()).then(|| SharedString::from(words.join("\n")))
+                })
+                .flatten();
+            let capacity = capacity_words.filter(|_| !last).map(|t| {
                 div()
                     .id("footer-capacity")
                     .aria_label(t.clone())
@@ -3628,38 +3867,42 @@ impl Render for ResultsPane {
                     .child(t)
             });
             // The running text already carries the time.
-            let elapsed = elapsed_text(m, r.stmt, Instant::now())
-                .filter(|_| running.is_none())
-                .map(|t| {
-                    div()
-                        .id("footer-elapsed")
-                        .aria_label(t.clone())
-                        .test_support()
-                        .flex_none()
-                        .font_family(mono.clone())
-                        .text_size(mono_size)
-                        .text_color(dim)
-                        .child(t)
-                });
-            div()
-                .id("result-footer")
-                .test_support()
+            let elapsed = elapsed_words.filter(|_| !last).map(|t| {
+                div()
+                    .id("footer-elapsed")
+                    .aria_label(t.clone())
+                    .test_support()
+                    .flex_none()
+                    .font_family(mono.clone())
+                    .text_size(mono_size)
+                    .text_color(dim)
+                    .child(t)
+            });
+            // The row keeps its natural width until the last level, so an overflow shows how
+            // much room this level needs; at the last level the left-hand group clips instead.
+            let fits = Rc::new(Cell::new(None));
+            let measured = Rc::clone(&fits);
+            let row = div()
                 .flex()
-                .flex_none()
                 .items_center()
                 .gap_3()
-                .h(px(28.))
+                .h_full()
                 .px_3()
-                .border_t_1()
-                .border_color(border)
-                .text_xs()
+                .map(|d| match last {
+                    false => d.flex_grow(1.).flex_shrink_0(),
+                    true => d.flex_1().min_w_0(),
+                })
                 .child(
                     div()
+                        .id("footer-left")
+                        .test_support()
                         .flex()
-                        .flex_1()
-                        .min_w_0()
                         .items_center()
                         .gap_3()
+                        .map(|d| match last {
+                            false => d.flex_grow(1.).flex_shrink_0(),
+                            true => d.flex_1().min_w_0().overflow_hidden(),
+                        })
                         // A failure, a write or a statement that never ran has no rows to count.
                         .when(!failed && status.is_none() && plan_shown.is_none(), |d| {
                             d.child(
@@ -3678,10 +3921,17 @@ impl Render for ResultsPane {
                                             .aria_value(rows.clone())
                                             .aria_label(rows.clone())
                                             .test_support()
+                                            .whitespace_nowrap()
+                                            .when_some(rows_tip, |d, tip| {
+                                                d.tooltip(move |window, cx| {
+                                                    theme::tooltip(tip.clone(), window, cx)
+                                                })
+                                            })
                                             .child(rows),
                                     ),
                             )
                         })
+                        .children(count)
                         .children(local_sort)
                         .children(pending.map(|text| {
                             div()
@@ -3707,13 +3957,37 @@ impl Render for ResultsPane {
                         .children(fetch)
                         .children(resume)
                         .children(raise)
-                        .children(count)
                         .children(read_only),
                 )
                 .children(record_nav)
                 .when(plan_shown.is_none(), |d| d.child(self.row_view_buttons(cx)))
                 .children(capacity)
                 .children(elapsed)
+                .on_prepaint(move |bounds, _, _| measured.set(Some(bounds.size.width)));
+            let pane = pane.clone();
+            div()
+                .id("result-footer")
+                .test_support()
+                .flex()
+                .flex_none()
+                .h(px(28.))
+                .overflow_hidden()
+                .border_t_1()
+                .border_color(border)
+                .text_xs()
+                .child(row)
+                // The row prepaints first, so its width is known when the footer's is.
+                .on_prepaint(move |bounds, _, cx| {
+                    let Some(row) = fits.get() else { return };
+                    let _ = pane.update(cx, |p, cx| {
+                        let next =
+                            toolbar_level(level, &mut p.footer_needed, row, bounds.size.width);
+                        if next != p.footer_level {
+                            p.footer_level = next;
+                            notify_after_frame(cx.entity().downgrade(), cx);
+                        }
+                    });
+                })
         });
         // A session that never opened fills the empty body with why and how to get past it;
         // the line above the results is left for a session lost under them.
@@ -3887,6 +4161,7 @@ impl Render for ResultsPane {
 
 impl EventEmitter<OpenTable> for ResultsPane {}
 impl EventEmitter<RetryConnect> for ResultsPane {}
+impl EventEmitter<ShownChanged> for ResultsPane {}
 impl EventEmitter<EditConnection> for ResultsPane {}
 impl EventEmitter<RetargetEnv> for ResultsPane {}
 
