@@ -25,7 +25,14 @@ fn the_table_has_unique_keys_and_every_page_has_a_row() {
     let slugs: Vec<_> = SettingsPage::ALL.iter().map(|p| p.slug()).collect();
     assert_eq!(
         slugs,
-        ["appearance", "fonts", "results", "keyboard", "updates"]
+        [
+            "appearance",
+            "fonts",
+            "results",
+            "keyboard",
+            "ai",
+            "updates"
+        ]
     );
 }
 
@@ -38,7 +45,7 @@ fn a_blank_query_is_not_a_search() {
 #[test]
 fn matching_ignores_case_and_lists_every_page() {
     let all = search("THEME", &[]).expect("searches");
-    assert_eq!(all.len(), 5, "every page is listed");
+    assert_eq!(all.len(), 6, "every page is listed");
     assert_eq!(
         hits("THEME", &[], SettingsPage::Appearance),
         [setting("theme")]

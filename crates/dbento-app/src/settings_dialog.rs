@@ -21,6 +21,7 @@ use gpui_kit::{
     Styled as _, Subscription, TestSupportExt as _, Window, div, px, relative,
 };
 
+use crate::ai_settings::AiPageContext;
 use crate::confirm;
 use crate::keymap;
 use crate::scroll::ScrollArea as _;
@@ -36,7 +37,9 @@ use crate::theme::{self, Appearance};
 use crate::ui::{self, Icons, Notice, NoticeKind};
 use crate::updates;
 
+mod ai_page;
 mod recorder;
+use ai_page::AiPage;
 use recorder::RowFacts;
 pub use recorder::{RecordSlot, Recording};
 
@@ -179,6 +182,7 @@ pub struct SettingsView {
     recording: Option<Recording>,
     recorder_focus: FocusHandle,
     saved: Option<&'static str>,
+    ai: AiPage,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -194,6 +198,11 @@ impl SettingsView {
     /// Over `settings_store::ensure(Appearance::System, cx)`; lists
     /// `cx.text_system().all_font_names()`.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_ai(None, window, cx)
+    }
+
+    /// As [`SettingsView::new`], with the AI page working on `ai`'s workspace when one is open.
+    pub fn with_ai(ai: Option<AiPageContext>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = settings_store::ensure(Appearance::System, cx);
         let installed = cx.text_system().all_font_names();
         let current = store.read(cx).get().clone();
@@ -250,6 +259,7 @@ impl SettingsView {
             recording: None,
             recorder_focus: cx.focus_handle(),
             saved: None,
+            ai: AiPage::new(ai),
             _subscriptions: subscriptions,
         }
     }
@@ -498,6 +508,7 @@ impl SettingsView {
             "stream-lifetime" => self.stream_lifetime_control(window, cx),
             "check-updates" => self.check_updates_control(cx),
             "check-now" => Self::check_now_control(cx),
+            key if key.starts_with("ai-") => return self.ai_row(entry, narrow, cx),
             _ => div().into_any_element(),
         };
         Self::row(entry, control, narrow, cx)
@@ -1297,6 +1308,9 @@ impl SettingsView {
             .collect();
         if page == SettingsPage::Keyboard {
             rows.extend(self.command_rows(narrow, cx));
+        }
+        if page == SettingsPage::Ai {
+            rows.splice(0..0, self.ai_page_note(cx));
         }
         v_flex()
             .id(SharedString::from(format!("settings-page-{}", page.slug())))

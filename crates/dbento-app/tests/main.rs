@@ -261,6 +261,7 @@ mod segmented_keys;
 mod segmented_look;
 mod session;
 mod session_count;
+mod settings_ai;
 mod settings_apply;
 mod settings_density;
 mod settings_dialog;
