@@ -122,3 +122,25 @@ fn with_no_workspace_the_page_says_so_and_keeps_the_safety_rows(cx: &mut TestApp
     assert!(!present(cx, win, "settings-ai-enabled"));
     assert!(!files.path().join("ai_policy.json").exists());
 }
+
+#[gpui_kit::test]
+fn the_safety_lines_sit_inside_their_row(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    open_ai(cx, &s);
+    cx.run_until_parked();
+    let (row, lines) = cx
+        .update_window(s.win, |_, w, cx| {
+            w.render_frame(cx);
+            let row = w.find("settings-row-ai-safety").bounds();
+            let lines = ["readonly", "approval", "hidden", "login"]
+                .map(|p| w.find(format!("settings-ai-safety-{p}")).bounds());
+            (row, lines)
+        })
+        .unwrap();
+    for line in lines {
+        assert!(
+            line.top() >= row.top() && line.bottom() <= row.bottom(),
+            "{line:?} lies inside {row:?}"
+        );
+    }
+}

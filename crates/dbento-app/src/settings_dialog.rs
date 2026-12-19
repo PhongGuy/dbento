@@ -434,6 +434,18 @@ impl SettingsView {
     // Every setting is drawn by this one builder: its name and description on the left, the
     // control right-aligned in at most CONTROL_MAX; a narrow window stacks the two.
     fn row(entry: &SettingEntry, control: impl IntoElement, narrow: bool, cx: &App) -> AnyElement {
+        Self::row_with(entry, control, None, narrow, cx)
+    }
+
+    // As `row`, with `below` drawn full width under the label and control, inside the row's
+    // group and above its border, so sub-lines belong to their setting.
+    fn row_with(
+        entry: &SettingEntry,
+        control: impl IntoElement,
+        below: Option<AnyElement>,
+        narrow: bool,
+        cx: &App,
+    ) -> AnyElement {
         let text = v_flex()
             .gap_0p5()
             .min_w_0()
@@ -444,38 +456,39 @@ impl SettingsView {
                     .text_color(theme::dim(cx))
                     .child(entry.description),
             );
-        let row = div()
+        let line = if narrow {
+            v_flex()
+                .gap_2()
+                .child(text)
+                .child(h_flex().w_full().min_w_0().child(control))
+        } else {
+            h_flex().gap_4().child(text.flex_1()).child(
+                // Half the row at most, so a narrow dialog still leaves the label room.
+                h_flex()
+                    .flex_none()
+                    .min_w_0()
+                    .w(relative(0.5))
+                    .max_w(px(CONTROL_MAX))
+                    .justify_end()
+                    .child(control),
+            )
+        };
+        div()
             .id(SharedString::from(format!("settings-row-{}", entry.key)))
             .role(Role::Group)
             .aria_label(entry.label)
             .test_support()
             .flex()
+            .flex_col()
+            .justify_center()
             .min_h(px(48.))
             .py(px(10.))
-            .gap_4()
+            .gap_2()
             .border_b_1()
-            .border_color(cx.theme().border.opacity(0.6));
-        if narrow {
-            row.flex_col()
-                .gap_2()
-                .child(text)
-                .child(h_flex().w_full().min_w_0().child(control))
-                .into_any_element()
-        } else {
-            row.items_center()
-                .child(text.flex_1())
-                .child(
-                    // Half the row at most, so a narrow dialog still leaves the label room.
-                    h_flex()
-                        .flex_none()
-                        .min_w_0()
-                        .w(relative(0.5))
-                        .max_w(px(CONTROL_MAX))
-                        .justify_end()
-                        .child(control),
-                )
-                .into_any_element()
-        }
+            .border_color(cx.theme().border.opacity(0.6))
+            .child(line)
+            .children(below)
+            .into_any_element()
     }
 
     // The row for `entry` with its control; a font row's open family list sits under it.
@@ -508,7 +521,7 @@ impl SettingsView {
             "stream-lifetime" => self.stream_lifetime_control(window, cx),
             "check-updates" => self.check_updates_control(cx),
             "check-now" => Self::check_now_control(cx),
-            key if key.starts_with("ai-") => return self.ai_row(entry, narrow, cx),
+            key if key.starts_with("ai-") => return Self::ai_row(entry, narrow, cx),
             _ => div().into_any_element(),
         };
         Self::row(entry, control, narrow, cx)

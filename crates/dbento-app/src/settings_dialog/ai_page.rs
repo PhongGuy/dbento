@@ -18,7 +18,7 @@ use crate::ui::{self, Icons};
 const SAFETY: [(&str, &str); 4] = [
     (
         "readonly",
-        "AI queries always run in a read-only session. Always on.",
+        "AI queries run in a read-only session. Always on.",
     ),
     (
         "approval",
@@ -51,20 +51,18 @@ impl AiPage {
 }
 
 impl SettingsView {
-    // An `ai-*` row: its label and description, with the safeguards listed under the safety row.
-    pub(super) fn ai_row(&self, entry: &SettingEntry, narrow: bool, cx: &App) -> AnyElement {
-        let row = Self::row(entry, div(), narrow, cx);
-        if entry.key != "ai-safety" {
-            return row;
-        }
-        v_flex()
-            .child(row)
-            .children(
-                SAFETY
-                    .iter()
-                    .map(|(part, says)| safety_line(part, says, cx)),
-            )
-            .into_any_element()
+    // An `ai-*` row: its label and description, with the safeguards listed inside the safety row.
+    pub(super) fn ai_row(entry: &SettingEntry, narrow: bool, cx: &App) -> AnyElement {
+        let below = (entry.key == "ai-safety").then(|| {
+            v_flex()
+                .children(
+                    SAFETY
+                        .iter()
+                        .map(|(part, says)| safety_line(part, says, cx)),
+                )
+                .into_any_element()
+        });
+        Self::row_with(entry, div(), below, narrow, cx)
     }
 
     // The note above the AI rows when no workspace is open, so the empty rows explain themselves.
