@@ -6,6 +6,7 @@
 
 use std::ops::RangeInclusive;
 
+use dbento_core::Limit;
 use gpui_kit::base::actions::{Cancel, Confirm};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -244,6 +245,8 @@ impl SettingsView {
         if let Some(updates) = updates::global(cx) {
             subscriptions.push(cx.observe(&updates, |_, _, cx| cx.notify()));
         }
+        let ai = AiPage::new(ai, window, cx);
+        subscriptions.extend(ai.subscribe(window, cx));
         let mut view = SettingsView {
             store,
             focus: cx.focus_handle(),
@@ -259,7 +262,7 @@ impl SettingsView {
             recording: None,
             recorder_focus: cx.focus_handle(),
             saved: None,
-            ai: AiPage::new(ai),
+            ai,
             _subscriptions: subscriptions,
         };
         view.ai_load(window, cx);
@@ -269,6 +272,12 @@ impl SettingsView {
     /// The size field of `target`.
     pub fn size_input(&self, target: FontTarget) -> &Entity<InputState> {
         &self.sizes[target.index()]
+    }
+
+    /// The AI page's ceiling field for `limit`; `None` for the timeout, which has no ceiling,
+    /// and when no workspace is open.
+    pub fn ai_ceiling_input(&self, limit: Limit) -> Option<Entity<InputState>> {
+        self.ai.ceiling_input(limit)
     }
 
     /// The target whose family list is open, if any.

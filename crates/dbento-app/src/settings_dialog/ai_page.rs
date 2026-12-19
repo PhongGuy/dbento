@@ -2,13 +2,15 @@
 //! workspace. Its rows come from the settings table like every page's; the page draws inside
 //! the dialog's scrolling body and never scrolls on its own.
 
-use dbento_core::WorkspacePolicy;
+use dbento_core::{Limit, WorkspacePolicy};
+use gpui_kit::base::actions::Confirm;
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, v_flex};
+use gpui_kit::component::input::{InputEvent, InputState, NumberInput};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, InteractiveElement as _, IntoElement as _,
-    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
-    TestSupportExt as _, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement as _,
+    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, TestSupportExt as _, Window, div, px,
 };
 
 use super::SettingsView;
@@ -37,6 +39,14 @@ const SAFETY: [(&str, &str); 4] = [
     ),
 ];
 
+// The limits with a ceiling, in `Limit::ALL` order, and the name each one's row shows.
+const CEILINGS: [(Limit, &str); 4] = [
+    (Limit::DefaultRows, "Default rows"),
+    (Limit::MaxRows, "Max rows"),
+    (Limit::ByteBudget, "Byte budget"),
+    (Limit::CellCut, "Cell cut"),
+];
+
 /// Where the workspace's saved entry stands; only `Ready` lets a control write.
 enum PolicyState {
     Loading,
@@ -53,17 +63,72 @@ pub(super) struct AiPage {
     /// The disk-order stamp of the newest result shown; an older one arriving later is stale.
     applied: u64,
     load: Option<Task<()>>,
+    /// One field per entry of `CEILINGS`; empty with no workspace open.
+    ceilings: Vec<Entity<InputState>>,
+    /// The production connections as the page names them, fixed when the dialog opened.
+    production: String,
 }
 
 impl AiPage {
-    pub(super) fn new(context: Option<AiPageContext>) -> AiPage {
+    pub(super) fn new(
+        context: Option<AiPageContext>,
+        window: &mut Window,
+        cx: &mut Context<SettingsView>,
+    ) -> AiPage {
+        let has_workspace = context.as_ref().and_then(AiPageContext::dir).is_some();
+        // No min or max: the core clamps a ceiling, and the field echoes what it saved.
+        let ceilings = if has_workspace {
+            CEILINGS
+                .iter()
+                .map(|_| cx.new(|cx| InputState::new(window, cx)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let production = ai_settings::production_text(
+            &context
+                .as_ref()
+                .map_or_else(Vec::new, AiPageContext::production),
+        );
         AiPage {
             context,
             state: PolicyState::Loading,
             error: None,
             applied: 0,
             load: None,
+            ceilings,
+            production,
         }
+    }
+
+    // A ceiling field commits on Enter or blur only, so a half-typed value is never saved.
+    pub(super) fn subscribe(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<SettingsView>,
+    ) -> Vec<Subscription> {
+        CEILINGS
+            .iter()
+            .zip(&self.ceilings)
+            .map(|(&(limit, _), input)| {
+                cx.subscribe_in(input, window, move |this, _, e: &InputEvent, window, cx| {
+                    if matches!(e, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                        this.ai_commit_ceiling(limit, window, cx);
+                    }
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn ceiling_input(&self, limit: Limit) -> Option<Entity<InputState>> {
+        CEILINGS
+            .iter()
+            .position(|&(l, _)| l == limit)
+            .and_then(|ix| self.ceilings.get(ix).cloned())
+    }
+
+    fn ready(&self) -> bool {
+        matches!(self.state, PolicyState::Ready(_))
     }
 
     // A page over no workspace has nothing to tune; only the fixed safeguards show.
@@ -96,7 +161,7 @@ impl SettingsView {
         let job = cx.background_spawn(async move { ai_settings::read_stamped(&paths, &dir) });
         self.ai.load = Some(cx.spawn_in(window, async move |this, cx| {
             let got = job.await;
-            let _ = this.update(cx, |v, cx| {
+            let _ = this.update_in(cx, |v, window, cx| {
                 if !v.ai.newest(got.stamp) {
                     return;
                 }
@@ -104,6 +169,7 @@ impl SettingsView {
                     Ok(entry) => PolicyState::Ready(entry),
                     Err(e) => PolicyState::Unreadable(ai_settings::clip_error(&e.to_string())),
                 };
+                v.ai_show_ceilings(window, cx);
                 cx.notify();
             });
         }));
@@ -138,6 +204,7 @@ impl SettingsView {
                     Ok(entry) if newest => {
                         v.ai.state = PolicyState::Ready(entry);
                         v.ai.error = None;
+                        v.ai_show_ceilings(window, cx);
                     }
                     Ok(_) => return,
                     Err(e) => {
@@ -167,6 +234,39 @@ impl SettingsView {
         .detach();
     }
 
+    // A typed ceiling is saved only when it parses and differs from the saved one; otherwise
+    // the field goes back to the saved value.
+    fn ai_commit_ceiling(&mut self, limit: Limit, window: &mut Window, cx: &mut Context<Self>) {
+        let (PolicyState::Ready(entry), Some(input)) =
+            (&self.ai.state, self.ai.ceiling_input(limit))
+        else {
+            return;
+        };
+        let typed = ai_settings::parse_ceiling(limit, &input.read(cx).value());
+        match typed {
+            Some(value) if Some(value) != entry.ceiling(limit) => {
+                self.ai_edit(move |e| e.set_ceiling(limit, value), window, cx);
+            }
+            _ => self.ai_show_ceilings(window, cx),
+        }
+    }
+
+    // Each ceiling field shows the saved value; `set_value` emits no change, so this cannot loop.
+    fn ai_show_ceilings(&self, window: &mut Window, cx: &mut App) {
+        let PolicyState::Ready(entry) = &self.ai.state else {
+            return;
+        };
+        for (&(limit, _), input) in CEILINGS.iter().zip(&self.ai.ceilings) {
+            let Some(saved) = entry.ceiling(limit) else {
+                continue;
+            };
+            let shown = ai_settings::show_ceiling(limit, saved);
+            if *input.read(cx).value() != *shown {
+                input.update(cx, |s, cx| s.set_value(shown, window, cx));
+            }
+        }
+    }
+
     // An `ai-*` row: its label and description, with the row's control or sub-lines; rows that
     // edit the policy are empty with no workspace open.
     pub(super) fn ai_row(
@@ -190,6 +290,30 @@ impl SettingsView {
                 let below = self.ai_status(cx);
                 Self::row_with(entry, self.ai_switch(cx), below, narrow, cx)
             }
+            "ai-ceilings" if self.ai.has_workspace() => {
+                let below =
+                    v_flex()
+                        .children(CEILINGS.iter().zip(&self.ai.ceilings).map(
+                            |(&(limit, name), input)| self.ceiling_line(limit, name, input, cx),
+                        ))
+                        .into_any_element();
+                Self::row_with(entry, div(), Some(below), narrow, cx)
+            }
+            "ai-locks" if self.ai.has_workspace() => {
+                let locks = CEILINGS
+                    .iter()
+                    .map(|&(limit, name)| (limit, format!("Lock {}", name.to_lowercase())))
+                    .chain([(
+                        Limit::Timeout,
+                        "Lock the timeout (the AI may only shorten it)".to_owned(),
+                    )]);
+                let below = v_flex()
+                    .gap_2()
+                    .children(locks.map(|(limit, label)| self.lock_box(limit, label, cx)))
+                    .child(production_line(&self.ai.production, cx))
+                    .into_any_element();
+                Self::row_with(entry, div(), Some(below), narrow, cx)
+            }
             _ => Self::row_with(entry, div(), None, narrow, cx),
         }
     }
@@ -212,6 +336,76 @@ impl SettingsView {
                 });
             })
             .into_any_element()
+    }
+
+    // One ceiling: its name, the field, and the range it may take. Enter stays in the field
+    // rather than reaching the dialog's Confirm, which would close Settings.
+    fn ceiling_line(
+        &self,
+        limit: Limit,
+        name: &'static str,
+        input: &Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = limit.policy_key();
+        let hint = ai_settings::ceiling_hint(limit);
+        let field = h_flex()
+            .id(SharedString::from(format!("settings-ai-ceiling-{key}")))
+            .role(Role::Group)
+            .aria_label(name)
+            .test_support()
+            .on_action(cx.listener(|_, _: &Confirm, _, _| {}))
+            .flex_none()
+            .w(px(112.))
+            .child(
+                NumberInput::new(input)
+                    .accessibility_label(name)
+                    .stepper(false)
+                    .disabled(!self.ai.ready())
+                    .small()
+                    .h(px(32.)),
+            );
+        h_flex()
+            .gap_3()
+            .py(px(4.))
+            .child(div().w(px(112.)).flex_none().text_sm().child(name))
+            .child(field)
+            .child(
+                div()
+                    .id(SharedString::from(format!("settings-ai-hint-{key}")))
+                    .role(Role::Label)
+                    .aria_label(SharedString::from(hint.clone()))
+                    .test_support()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(theme::dim(cx))
+                    .child(hint),
+            )
+            .into_any_element()
+    }
+
+    // A lock: the AI may not change `limit` at all while it is checked.
+    fn lock_box(&self, limit: Limit, label: String, cx: &mut Context<Self>) -> AnyElement {
+        let (on, ready) = match &self.ai.state {
+            PolicyState::Ready(entry) => (entry.locked(limit), true),
+            PolicyState::Loading | PolicyState::Unreadable(_) => (false, false),
+        };
+        let view = cx.entity();
+        Checkbox::new(SharedString::from(format!(
+            "settings-ai-lock-{}",
+            limit.policy_key()
+        )))
+        .label(label.clone())
+        .accessibility_label(label)
+        .checked(on)
+        .disabled(!ready)
+        .on_click(move |checked: &bool, window, cx| {
+            let on = *checked;
+            view.update(cx, |v, cx| {
+                v.ai_edit(move |e| e.set_locked(limit, on), window, cx)
+            });
+        })
+        .into_any_element()
     }
 
     // Why the page cannot save, or why the last save failed, under the switch.
@@ -265,6 +459,20 @@ fn safety_line(part: &str, says: &'static str, cx: &App) -> AnyElement {
         .text_color(dim)
         .child(ui::icon(Icons::Lock, px(12.), dim))
         .child(div().min_w_0().child(says))
+        .into_any_element()
+}
+
+// The production connections, which the AI may only tighten whatever the locks say.
+fn production_line(names: &str, cx: &App) -> AnyElement {
+    let says = format!("Tighten only: {names}. Their databases are tighten-only too.");
+    div()
+        .id("settings-ai-production")
+        .role(Role::Label)
+        .aria_label(SharedString::from(says.clone()))
+        .test_support()
+        .text_sm()
+        .text_color(theme::dim(cx))
+        .child(says)
         .into_any_element()
 }
 

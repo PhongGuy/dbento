@@ -3,8 +3,11 @@
 use crate::support::{self, Started, click_id, label_of, present, started};
 use dbento_app::settings_dialog::SettingsView;
 use dbento_app::settings_index::SettingsPage;
+use dbento_core::Limit;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, Role, TestAppContext};
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Entity, Role, ScrollDelta, TestAppContext, point, px,
+};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
@@ -80,6 +83,16 @@ fn the_ai_page_is_in_the_nav_before_updates_and_opening_writes_nothing(cx: &mut 
 fn the_safety_rows_are_text_with_no_control(cx: &mut TestAppContext) {
     let s = started(cx, TOML);
     open_ai(cx, &s);
+    // The safety row ends the page; bring it into view so its lines can be clicked.
+    cx.update_window(s.win, |_, w, cx| {
+        w.render_frame(cx);
+        w.scroll(
+            "settings-body",
+            ScrollDelta::Pixels(point(px(0.), px(-4000.))),
+            cx,
+        )
+    })
+    .unwrap();
     for part in ["readonly", "approval", "hidden", "login"] {
         let id = format!("settings-ai-safety-{part}");
         assert_eq!(role_of(cx, s.win, id.clone()), Some(Role::Label), "{id}");
@@ -253,4 +266,174 @@ fn a_long_policy_error_is_cut_short(cx: &mut TestAppContext) {
         "{} chars",
         shown.chars().count()
     );
+}
+
+fn commit(
+    cx: &mut TestAppContext,
+    s: &Started,
+    view: &Entity<SettingsView>,
+    limit: Limit,
+    text: &str,
+) {
+    let input = view.read_with(cx, |v, _| v.ai_ceiling_input(limit).expect("a field"));
+    cx.update_window(s.win, |_, w, cx| input.update(cx, |st, cx| st.focus(w, cx)))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(s.win, |_, w, cx| w.press("ctrl-a", cx))
+        .unwrap();
+    cx.update_window(s.win, |_, w, cx| w.input(text, cx))
+        .unwrap();
+    cx.update_window(s.win, |_, w, cx| w.press("enter", cx))
+        .unwrap();
+    cx.run_until_parked();
+}
+fn field(cx: &mut TestAppContext, view: &Entity<SettingsView>, limit: Limit) -> String {
+    view.read_with(cx, |v, cx| {
+        v.ai_ceiling_input(limit)
+            .unwrap()
+            .read(cx)
+            .value()
+            .to_string()
+    })
+}
+
+#[gpui_kit::test]
+fn ceilings_show_today_and_echo_the_clamped_saved_value(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let view = open_ai(cx, &s);
+    assert_eq!(field(cx, &view, Limit::MaxRows), "1000");
+    assert_eq!(field(cx, &view, Limit::ByteBudget), "64");
+    assert_eq!(
+        label_of(cx, s.win, "settings-ai-hint-max_rows").as_deref(),
+        Some("1000 to 5000 rows")
+    );
+    assert_eq!(
+        label_of(cx, s.win, "settings-ai-hint-cell_cut").as_deref(),
+        Some("4 to 64 KiB")
+    );
+    assert!(view.read_with(cx, |v, _| v.ai_ceiling_input(Limit::Timeout).is_none()));
+    commit(cx, &s, &view, Limit::MaxRows, "99999");
+    assert_eq!(mine(&s)["limits"]["max_rows"]["ceiling"], 5000);
+    assert_eq!(field(cx, &view, Limit::MaxRows), "5000");
+    commit(cx, &s, &view, Limit::ByteBudget, "96");
+    assert_eq!(mine(&s)["limits"]["byte_budget"]["ceiling"], 96 * 1024);
+    assert_eq!(field(cx, &view, Limit::ByteBudget), "96");
+    commit(cx, &s, &view, Limit::CellCut, "1");
+    assert_eq!(
+        mine(&s)["limits"]["cell_cut"]["ceiling"],
+        4096,
+        "raised to today's value"
+    );
+    assert_eq!(field(cx, &view, Limit::CellCut), "4");
+    assert_eq!(
+        mine(&s)["enabled"],
+        false,
+        "ceilings are set while tuning is off"
+    );
+}
+
+#[gpui_kit::test]
+fn tabbing_through_a_field_writes_nothing(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let view = open_ai(cx, &s);
+    let (a, b) = view.read_with(cx, |v, _| {
+        (
+            v.ai_ceiling_input(Limit::MaxRows).unwrap(),
+            v.ai_ceiling_input(Limit::CellCut).unwrap(),
+        )
+    });
+    cx.update_window(s.win, |_, w, cx| a.update(cx, |st, cx| st.focus(w, cx)))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(s.win, |_, w, cx| b.update(cx, |st, cx| st.focus(w, cx)))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(
+        !policy(&s).exists(),
+        "a blur with the saved value is not an edit"
+    );
+    commit(cx, &s, &view, Limit::DefaultRows, "100");
+    assert!(
+        !policy(&s).exists(),
+        "Enter on the saved value is not an edit"
+    );
+}
+
+#[gpui_kit::test]
+fn unparseable_text_goes_back_to_the_saved_value(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let view = open_ai(cx, &s);
+    commit(cx, &s, &view, Limit::DefaultRows, "lots");
+    assert_eq!(field(cx, &view, Limit::DefaultRows), "100");
+    assert!(!policy(&s).exists(), "nothing to save");
+}
+
+#[gpui_kit::test]
+fn enter_in_a_ceiling_keeps_the_dialog_open(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let view = open_ai(cx, &s);
+    commit(cx, &s, &view, Limit::MaxRows, "1500");
+    assert!(present(cx, s.win, "settings-dialog"));
+    assert_eq!(mine(&s)["limits"]["max_rows"]["ceiling"], 1500);
+}
+
+#[gpui_kit::test]
+fn locks_write_each_limit_and_the_timeout(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    open_ai(cx, &s);
+    for key in [
+        "default_rows",
+        "max_rows",
+        "byte_budget",
+        "cell_cut",
+        "timeout",
+    ] {
+        click_id(cx, s.win, format!("settings-ai-lock-{key}"));
+        assert_eq!(mine(&s)["limits"][key]["locked"], true, "{key}");
+    }
+    click_id(cx, s.win, "settings-ai-lock-timeout");
+    assert_eq!(mine(&s)["limits"]["timeout"]["locked"], false);
+    assert!(label_of(cx, s.win, "settings-ai-lock-timeout").is_some_and(|l| l.contains("shorten")));
+}
+
+#[gpui_kit::test]
+fn two_edits_in_one_frame_both_land(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    open_ai(cx, &s);
+    cx.update_window(s.win, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("settings-ai-enabled", cx);
+        w.click("settings-ai-lock-max_rows", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(mine(&s)["enabled"], true);
+    assert_eq!(mine(&s)["limits"]["max_rows"]["locked"], true);
+    click_id(cx, s.win, "settings-ai-enabled");
+    assert_eq!(
+        mine(&s)["enabled"],
+        false,
+        "the switch shows what is on disk"
+    );
+    assert_eq!(mine(&s)["limits"]["max_rows"]["locked"], true);
+}
+
+#[gpui_kit::test]
+fn the_production_row_names_the_red_connections(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    open_ai(cx, &s);
+    let says = label_of(cx, s.win, "settings-ai-production").unwrap();
+    assert!(says.contains("pg, shop"), "{says}");
+    assert!(says.contains("databases"), "{says}");
+    assert!(!says.contains("lite"), "{says}");
+}
+
+#[gpui_kit::test]
+fn an_unreadable_policy_disables_the_ceilings_and_locks(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    std::fs::write(policy(&s), "not json").unwrap();
+    open_ai(cx, &s);
+    assert_eq!(disabled(cx, s.win, "settings-ai-lock-max_rows"), Some(true));
+    click_id(cx, s.win, "settings-ai-lock-timeout");
+    assert_eq!(std::fs::read(policy(&s)).unwrap(), b"not json");
 }
