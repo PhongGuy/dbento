@@ -452,6 +452,8 @@ pub struct TabModel {
     pump: Option<Task<()>>,
     cancel: Option<CancelHandle>,
     run_id: u64,
+    /// Counts runs that replace the results; a continuation appends and leaves it alone.
+    fresh_runs: u64,
     /// Bumped whenever the spec's connection or workspace is replaced, so a result can tell
     /// whether the session now open still reaches the database it ran on.
     epoch: u64,
@@ -711,6 +713,7 @@ impl TabModel {
             pump: None,
             cancel: None,
             run_id: 0,
+            fresh_runs: 0,
             epoch: 0,
             running: false,
             read_only: None,
@@ -950,6 +953,7 @@ impl TabModel {
         self.flush_history(cx);
         self.started.clear();
         self.run_id += 1;
+        self.fresh_runs += 1;
         self.running = true;
         self.append = None;
         self.last_auto_y = 0.0;
@@ -4026,6 +4030,11 @@ impl TabModel {
     /// The current run's id; 0 before the first run.
     pub fn run_id(&self) -> u64 {
         self.run_id
+    }
+
+    /// How many runs have replaced the results, so the grid knows to start over at the top.
+    pub fn fresh_runs(&self) -> u64 {
+        self.fresh_runs
     }
 
     /// Whether a run is in progress and not parked on its last result or at its row cap. A
