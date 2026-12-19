@@ -1045,6 +1045,7 @@ impl SettingsView {
                 .aria_selected(on)
                 .test_support()
                 .relative()
+                .flex_none()
                 .h(px(28.))
                 .px_2()
                 .gap_2()

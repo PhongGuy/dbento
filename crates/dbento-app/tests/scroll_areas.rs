@@ -358,7 +358,18 @@ fn the_settings_page_list_scrolls_in_a_small_window(cx: &mut TestAppContext) {
     let win = small_settings(cx);
     let search = bounds(cx, win, "settings-search");
     let last = "settings-nav-updates";
+    // The list keeps its rows at full height rather than squeezing them to fit.
+    for page in dbento_app::settings_index::SettingsPage::ALL {
+        let id = format!("settings-nav-{}", page.slug());
+        let item = bounds(cx, win, gpui_kit::SharedString::from(id.clone()));
+        assert_eq!(item.size.height, px(28.), "`{id}` is squeezed");
+    }
+    let before = bounds(cx, win, last).top();
     wheel(cx, win, "settings-nav", 0., -1000.);
+    assert!(
+        bounds(cx, win, last).top() < before,
+        "the wheel moved the list"
+    );
     assert_eq!(
         bounds(cx, win, "settings-search"),
         search,
