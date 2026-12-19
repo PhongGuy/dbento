@@ -124,6 +124,12 @@ This hides a column's values in place, and nothing else. It does not cover:
 - On MariaDB servers before 10.11.16, 11.4.10 or 12.2.2, `INSERT ... RETURNING` returns columns the login cannot select, if you grant the AI login `INSERT` on the table.
 - On MariaDB, a login whose only grant on the database was the `REFERENCES` marker you revoked gets a connection error (access denied to the database), not the message about the missing marker.
 
+**Where the MCP protections stop.** The read-only session, the approval in the app, the limits, the hidden columns and the untrusted-data fence cover what goes through `dbento mcp`, and nothing else. An AI client that can also run commands on your machine can run the `dbento` command line, `psql` or any other database client, and those act as you: `dbento query` and `dbento run` log in with the connection's own login rather than `ai.user`, return every column, apply none of the MCP limits and never ask the app to approve a write. The command line still asks before an `UPDATE` or `DELETE` without `WHERE`, a `DROP` or a `TRUNCATE`, and before any write on a connection that confirms writes, but `--yes` answers for it, and it does not try to tell an AI from you. The keychain cannot tell them apart either: a command the AI runs as you reads the same entries and `DBENTO_SECRET_*` variables you do. What still holds:
+
+- A `read_only` connection is read-only in every Dbento session, on the command line as well as over MCP, and the database enforces it as described below.
+- The database's own permissions hold for every client. For a connection that matters, use a login granted only what you would let the AI do.
+- Do not give an agent both a shell and credentials you would not hand it directly. Deny the `dbento` command and other database clients in the AI client's command permissions, or run the agent where your keychain and secret variables are out of reach.
+
 ![The app asking whether to approve an AI's UPDATE on the shop connection](assets/screenshots/approval.png)
 
 ### Safety the database enforces
