@@ -15,16 +15,19 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
-    Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, TestSupportExt as _, Window, div, px, relative,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, ElementId, Entity, EventEmitter,
+    FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
+    ParentElement as _, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, TestSupportExt as _, Window, div, px, relative,
 };
 
 use crate::confirm;
 use crate::keymap;
 use crate::scroll::ScrollArea as _;
-use crate::settings::{Density, EDITOR_SIZES, FontChoice, GRID_SIZES, Settings, UI_SIZES};
+use crate::settings::{
+    Density, EDITOR_SIZES, FontChoice, GRID_SIZES, Settings, UI_SIZES, stream_lifetime_choices,
+    stream_lifetime_label,
+};
 use crate::settings_index::{
     self, CommandInfo, ENTRIES, Hit, PageHits, SettingEntry, SettingsPage,
 };
@@ -492,6 +495,7 @@ impl SettingsView {
             "keymap-file" => self.keymap_file_control(cx),
             "keymap-problems" => Self::keymap_problems_control(cx),
             "load-on-scroll" => self.load_on_scroll_control(cx),
+            "stream-lifetime" => self.stream_lifetime_control(window, cx),
             "check-updates" => self.check_updates_control(cx),
             "check-now" => Self::check_now_control(cx),
             _ => div().into_any_element(),
@@ -922,6 +926,39 @@ impl SettingsView {
                 store.update(cx, |s, cx| s.change(cx, |v| v.load_on_scroll = on));
             })
             .into_any_element()
+    }
+
+    // The paused-result lifetime; a hand-edited value shows as its own choice until another is picked.
+    fn stream_lifetime_control(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let store = self.store.clone();
+        let current = self.store.read(cx).get().stream_lifetime_minutes;
+        let choices = stream_lifetime_choices(current);
+        let options = choices
+            .iter()
+            .map(|&m| {
+                let id = match m {
+                    0 => SharedString::from("settings-stream-lifetime-never"),
+                    n => SharedString::from(format!("settings-stream-lifetime-{n}")),
+                };
+                (
+                    ElementId::from(id),
+                    SharedString::from(stream_lifetime_label(m)),
+                )
+            })
+            .collect();
+        let selected = choices.iter().position(|&m| m == current).unwrap_or(0);
+        ui::segmented_owned(
+            "settings-stream-lifetime",
+            options,
+            selected,
+            move |ix, _, cx| {
+                let to = choices[*ix];
+                store.update(cx, |s, cx| s.change(cx, |v| v.stream_lifetime_minutes = to));
+            },
+            window,
+            cx,
+        )
+        .into_any_element()
     }
 
     // The automatic check's switch; the row beside it names what it does.
