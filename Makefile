@@ -94,24 +94,35 @@ icons-check:
 windows-check:
 	$(CARGO) xtask check-windows $(if $(filter-out false False FALSE 0 no,$(strip $(CI))),--require)
 
-# Local msvc cross-build from Linux through cargo-xwin, for the CLI, the app and xtask.
-# Not in CI or `make check`; a Windows host builds the shipping binaries.
+# Local msvc cross-checks from Linux through cargo-xwin. Not in `make check`; a Windows host
+# builds the shipping binaries.
 XWIN_TARGET := x86_64-pc-windows-msvc
-XWIN_ARGS := --locked --target $(XWIN_TARGET) -p dbento-cli -p dbento-app -p xtask
-# clang-cl 23 errors where cl.exe warns in pg_query 6.2.1's generic-msvc.h; the hyphenated
-# name reaches only msvc C builds. Drop it once pg_query's vendored header builds under clang-cl.
+XWIN := $(CARGO) xwin
+XWIN_LOCKED := --locked --target $(XWIN_TARGET)
+XWIN_SHELL_FEATURES := --no-default-features --features dbento-core/keychain
+XWIN_CORE := -p dbento-core --no-default-features --features keychain,update
+# PostgreSQL's msvc VA_ARGS_NARGS needs cl.exe's traditional preprocessor, so clang-cl gets a
+# forced-in portable definition, and pg_query's generic-msvc.h pointer mismatches stay warnings
+# as under cl.exe. The hyphenated name reaches only msvc C builds.
 # libduckdb-sys builds with DUCKDB_BUILD_LIBRARY, so DUCKDB_API is dllexport; the static-build
-# define empties it for this static link. libduckdb v2.0.0 compiles without it, but no link without
-# it has been tried, so keep it until one has.
-XWIN_ENV := env 'CFLAGS_$(XWIN_TARGET)=-Wno-error=incompatible-pointer-types' \
+# define empties it for this static link.
+XWIN_ENV = $(if $(filter-out 1,$(words $(CURDIR))),$(error xwin needs a checkout path without a space, since cc splits CFLAGS on whitespace: $(CURDIR))) \
+	env 'CFLAGS_$(XWIN_TARGET)=/FI$(CURDIR)/scripts/xwin/pg-query-clang-cl.h -Wno-error=incompatible-pointer-types' \
 	'CXXFLAGS_$(XWIN_TARGET)=-DDUCKDB_STATIC_BUILD'
 
+# What CI's Windows job compiles and lints: the core clippy, the shipped CLI and app, and the
+# test binaries it runs, one package per test build as CI does. Running the tests needs Windows.
 xwin-check:
-	$(XWIN_ENV) $(CARGO) xwin check $(XWIN_ARGS)
+	$(XWIN_ENV) $(XWIN) clippy $(XWIN_LOCKED) $(XWIN_CORE) --lib --tests -- -Dwarnings
+	$(XWIN_ENV) $(XWIN) check $(XWIN_LOCKED) -p dbento-cli -p dbento-app $(XWIN_SHELL_FEATURES)
+	$(XWIN_ENV) $(XWIN) check $(XWIN_LOCKED) $(XWIN_CORE) --lib --test integration
+	$(XWIN_ENV) $(XWIN) check $(XWIN_LOCKED) -p dbento-cli $(XWIN_SHELL_FEATURES) --test integration
+	$(XWIN_ENV) $(XWIN) check $(XWIN_LOCKED) -p dbento-app $(XWIN_SHELL_FEATURES) --test integration
+	$(XWIN_ENV) $(XWIN) check $(XWIN_LOCKED) -p dbento-workspace --test integration
 
 # Release-style build with the xwin-release profile (placeholder shaders, see Cargo.toml); not for shipping.
 xwin-build:
-	$(XWIN_ENV) $(CARGO) xwin build --profile xwin-release $(XWIN_ARGS)
+	$(XWIN_ENV) $(XWIN) build --profile xwin-release $(XWIN_LOCKED) -p dbento-cli -p dbento-app -p xtask
 
 # cargo-about runs --offline, so fetch first: a fresh CI checkout has no crate sources yet.
 notices-check:
