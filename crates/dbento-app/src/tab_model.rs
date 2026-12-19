@@ -466,6 +466,10 @@ pub struct TabModel {
     pump: Option<Task<()>>,
     cancel: Option<CancelHandle>,
     run_id: u64,
+    /// Counts runs that replace the results; a continuation appends and leaves it alone.
+    fresh_runs: u64,
+    /// Whether the latest of those runs is a commit's re-run, which keeps the grid's place.
+    fresh_keeps: bool,
     /// Bumped whenever the spec's connection or workspace is replaced, so a result can tell
     /// whether the session now open still reaches the database it ran on.
     epoch: u64,
@@ -590,6 +594,8 @@ pub struct TabModel {
     kept_next: Vec<KeptRow>,
     /// The first result's count before a commit, waiting for the commit's re-run to start.
     count_next: Option<CountState>,
+    /// A commit's re-run is waiting to start, and its grid stays where it is.
+    keep_next: bool,
     /// That count, taken by the commit's re-run for its first result.
     count_carry: Option<CountState>,
     /// The tab's manual transaction: mode, last report and idle clock.
@@ -727,6 +733,8 @@ impl TabModel {
             pump: None,
             cancel: None,
             run_id: 0,
+            fresh_runs: 0,
+            fresh_keeps: false,
             epoch: 0,
             running: false,
             read_only: None,
@@ -797,6 +805,7 @@ impl TabModel {
             append: None,
             kept_next: Vec::new(),
             count_next: None,
+            keep_next: false,
             count_carry: None,
             txn: TabTxn::new(mode),
             clock: txn::system_clock(),
@@ -921,6 +930,7 @@ impl TabModel {
         // A commit's carries belong to the very next run; one refused here drops them.
         let kept_next = std::mem::take(&mut self.kept_next);
         let count_next = self.count_next.take();
+        let keep_next = std::mem::take(&mut self.keep_next);
         if self.closed || self.fence.is_some() || self.commit_holds_edits() {
             return false;
         }
@@ -941,6 +951,7 @@ impl TabModel {
             // Not a refusal: the run after the describe is still this commit's re-run.
             self.kept_next = kept_next;
             self.count_next = count_next;
+            self.keep_next = keep_next;
             self.fresh_load(cx);
             return false;
         }
@@ -967,6 +978,8 @@ impl TabModel {
         self.flush_history(cx);
         self.started.clear();
         self.run_id += 1;
+        self.fresh_runs += 1;
+        self.fresh_keeps = keep_next;
         self.running = true;
         self.append = None;
         self.last_auto_y = 0.0;
@@ -2521,6 +2534,7 @@ impl TabModel {
         self.stale = false;
         self.announce_fresh = false;
         self.count_next = None;
+        self.keep_next = false;
         if browsed {
             cx.emit(BrowseEvent::Cleared);
         }
@@ -3808,6 +3822,7 @@ impl TabModel {
                             && let Some(state) = m.browse.clone()
                         {
                             m.kept_next = kept;
+                            m.keep_next = true;
                             m.count_next = m.results.first().and_then(|r| match r.count {
                                 CountState::Done {
                                     rows,
@@ -4041,6 +4056,18 @@ impl TabModel {
     /// The current run's id; 0 before the first run.
     pub fn run_id(&self) -> u64 {
         self.run_id
+    }
+
+    /// How many runs have replaced the results, and whether the latest keeps the grid's place
+    /// (a commit's re-run) rather than starting over at the top.
+    pub fn fresh_run(&self) -> (u64, bool) {
+        (self.fresh_runs, self.fresh_keeps)
+    }
+
+    /// Records `y` as the offset the last automatic load started at, so a first page drawn at
+    /// a kept offset loads nothing until the grid scrolls off it.
+    pub fn set_auto_y(&mut self, y: f32) {
+        self.last_auto_y = y;
     }
 
     /// Whether a run is in progress and not parked on its last result or at its row cap. A

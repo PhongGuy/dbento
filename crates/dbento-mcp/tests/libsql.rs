@@ -84,6 +84,7 @@ async fn a_read_only_token_is_enforced_by_the_database_and_still_introspects() {
         )
         .await;
     assert_eq!(cols["columns"][0]["name"], "id", "{cols}");
+    assert_eq!(cols["columns"][0]["nullable"], false, "{cols}");
     let plan = mcp.ok("explain", lq("SELECT * FROM mcp_ro")).await;
     let text: String = plan["rows"]
         .as_array()

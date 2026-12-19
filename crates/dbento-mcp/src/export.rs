@@ -43,7 +43,7 @@ pub(crate) struct ExportArgs {
     sql: String,
     /// `jsonl` (the default) or `csv`.
     format: Option<Format>,
-    /// Rows to write at most; only lowers the user's export row cap (`get_limits`).
+    /// Rows to write at most, at least 1; only lowers the user's export row cap (`get_limits`).
     max_rows: Option<u64>,
 }
 
@@ -98,6 +98,10 @@ pub(crate) struct ExportAnswer {
     truncated: bool,
     /// `"rows"` or `"bytes"`, the cap that cut the result, or null when it is whole.
     truncated_by: Option<&'static str>,
+    /// The row cap this export ran under; `truncated_by: "rows"` means it was reached.
+    row_limit: u64,
+    /// The asked `max_rows` was above the user's row cap and was lowered to `row_limit`.
+    max_rows_capped: bool,
     extra_results: u32,
     read_only_enforcement: &'static str,
     /// CSV only: data cells holding a hidden character other than tab, CR and LF; column
@@ -111,6 +115,13 @@ pub(crate) struct ExportAnswer {
     delete_after: Option<u64>,
     duration_ms: u64,
     note: &'static str,
+}
+
+/// The row cap an export ran under and whether the asked `max_rows` was lowered to it.
+#[derive(Clone, Copy)]
+struct RowBound {
+    limit: u64,
+    capped: bool,
 }
 
 /// One result column.
@@ -163,6 +174,12 @@ pub(crate) async fn run(
     let found = server.find(&args.connection).await?;
     if statement_count(found.conn.engine(), &args.sql) != 1 {
         return Err(one_statement("export"));
+    }
+    if args.max_rows == Some(0) {
+        return Err(ToolError::new(
+            "invalid_value",
+            "`max_rows` must be at least 1".to_owned(),
+        ));
     }
     let workspace_policy = server.policy().await;
     let policy = workspace_policy.export().clone();
@@ -237,7 +254,11 @@ pub(crate) async fn run(
     let rows = args
         .max_rows
         .unwrap_or(policy.max_rows())
-        .clamp(1, policy.max_rows());
+        .min(policy.max_rows());
+    let bound = RowBound {
+        limit: rows,
+        capped: args.max_rows.is_some_and(|asked| asked > policy.max_rows()),
+    };
     let (kind, options) = format.writer();
     let sql = args.sql.clone();
     let job = ExportJob::new(args.sql, kind, &path, options)
@@ -292,6 +313,7 @@ pub(crate) async fn run(
         summary,
         written,
         format,
+        bound,
         (place == Place::Default).then_some(keep_hours),
         enforcement.map_or("unknown", enforcement_name),
         elapsed.as_millis(),
@@ -304,6 +326,7 @@ async fn answer(
     summary: ExportSummary,
     written: PathBuf,
     format: Format,
+    bound: RowBound,
     keep_hours: Option<u64>,
     read_only_enforcement: &'static str,
     elapsed_ms: u128,
@@ -354,6 +377,8 @@ async fn answer(
         bytes: meta.len(),
         truncated: summary.truncated.is_some(),
         truncated_by,
+        row_limit: bound.limit,
+        max_rows_capped: bound.capped,
         extra_results: summary.extra_results,
         read_only_enforcement,
         hidden_char_cells: csv.then_some(summary.hidden_char_cells),

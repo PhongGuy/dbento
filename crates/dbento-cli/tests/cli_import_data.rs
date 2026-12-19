@@ -285,15 +285,25 @@ fn an_engine_without_row_edits_is_refused() {
     );
 }
 
+/// Kills `child` and fails the test with `why` and the stderr seen so far.
+#[cfg(unix)]
+fn give_up(child: &mut std::process::Child, why: &str, seen: &str) -> ! {
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("{why}; stderr so far:\n{seen}");
+}
+
 /// Ctrl-C while rows are already in the open transaction: the import rolls back and exits 130.
 /// The file is a FIFO, so the test decides when the import has rows in and when the file ends.
 #[cfg(unix)]
 #[test]
 fn ctrl_c_during_the_import_rolls_back_and_exits_130() {
-    use std::io::Write;
+    use std::io::{BufRead, Write};
     use std::process::{Command, Stdio};
+    use std::sync::mpsc::{self, RecvTimeoutError};
     use std::time::{Duration, Instant};
 
+    const DEADLINE: Duration = Duration::from_secs(30);
     let ws = sqlite_ws(T);
     let fifo = ws.path().join("in.csv");
     assert!(
@@ -303,6 +313,13 @@ fn ctrl_c_during_the_import_rolls_back_and_exits_130() {
             .unwrap()
             .success()
     );
+    // One read-write end is the only writer for the whole test. On Linux it opens without
+    // waiting, every open by dbento joins this same pipe, and the file ends only when it closes.
+    let mut pipe = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo)
+        .unwrap();
     let mut child = Command::new(assert_cmd::cargo::cargo_bin("dbento"))
         .env(
             "DBENTO_STATE_DIR",
@@ -316,23 +333,52 @@ fn ctrl_c_during_the_import_rolls_back_and_exits_130() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    // The preview and then the import each open the file. A write far larger than the pipe
-    // buffer can only finish against the import, since the preview stops after two records
-    // and its close breaks the pipe; so the write is retried until it lands. The import then
-    // has a full SQLite batch in its transaction and waits for the file to end.
-    let rows: String = (1..=50_000).map(|i| format!("{i},x,{i}\n")).collect();
-    let data = format!("id,name,n\n{rows}");
-    let mut tries = 0;
-    let writer = loop {
-        tries += 1;
-        assert!(tries <= 5, "the import never opened the file");
-        let mut writer = std::fs::File::create(&fifo).unwrap();
-        match writer.write_all(data.as_bytes()) {
-            Ok(()) => break writer,
-            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
-            Err(e) => panic!("{e}"),
+    // Stderr arrives line by line on a channel, so no wait on it can outlast its deadline.
+    let (tx, lines) = mpsc::channel();
+    let err = child.stderr.take().unwrap();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
         }
-    };
+    });
+    let mut seen = String::new();
+
+    // The preview reads the header and two records, so this one write is all it consumes. The
+    // extra column draws a warning printed after the preview closed and before the import opens.
+    pipe.write_all(b"id,name,n,skip\n1,x,1,s\n2,x,2,s\n")
+        .unwrap();
+    let started = Instant::now();
+    while !seen.contains("matches no column of main.t") {
+        match lines.recv_timeout(Duration::from_millis(100)) {
+            Ok(line) => seen.push_str(&format!("{line}\n")),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => give_up(
+                &mut child,
+                "dbento exited before the preview finished",
+                &seen,
+            ),
+        }
+        if started.elapsed() > DEADLINE {
+            give_up(&mut child, "the preview never finished", &seen);
+        }
+    }
+
+    // The import reads the whole file from the start: a full SQLite batch lands in its
+    // transaction, and it then waits for the file to end.
+    let rows: String = (1..=50_000).map(|i| format!("{i},x,{i},s\n")).collect();
+    let data = format!("id,name,n,skip\n{rows}");
+    let writer = std::thread::spawn(move || pipe.write_all(data.as_bytes()).map(|()| pipe));
+    let started = Instant::now();
+    while !writer.is_finished() {
+        if started.elapsed() > DEADLINE {
+            give_up(&mut child, "the import never read the file", &seen);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let pipe = writer.join().unwrap().unwrap();
+
     std::thread::sleep(Duration::from_millis(500));
     assert!(
         Command::new("kill")
@@ -342,22 +388,31 @@ fn ctrl_c_during_the_import_rolls_back_and_exits_130() {
             .success()
     );
     std::thread::sleep(Duration::from_millis(200));
-    drop(writer);
+    drop(pipe);
     let started = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
         }
-        if started.elapsed() > Duration::from_secs(10) {
-            let _ = child.kill();
-            panic!("dbento did not exit after Ctrl-C");
+        if started.elapsed() > DEADLINE {
+            give_up(&mut child, "dbento did not exit after Ctrl-C", &seen);
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let mut err = String::new();
-    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut err).unwrap();
-    assert_eq!(status.code(), Some(130), "{err}");
-    assert!(err.contains("nothing was imported"), "{err}");
+    // The reader thread ends once dbento's stderr closes; a grandchild holding it open would not.
+    let started = Instant::now();
+    loop {
+        match lines.recv_timeout(Duration::from_millis(100)) {
+            Ok(line) => seen.push_str(&format!("{line}\n")),
+            Err(RecvTimeoutError::Timeout) if started.elapsed() > DEADLINE => {
+                panic!("dbento's stderr never closed; seen so far:\n{seen}")
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    assert_eq!(status.code(), Some(130), "{seen}");
+    assert!(seen.contains("nothing was imported"), "{seen}");
     assert_eq!(count(&ws, "select count(*) from t"), 0);
 }
 
