@@ -161,6 +161,7 @@ CREATE TABLE desc_constraint (id INTEGER, PRIMARY KEY (id DESC));
 CREATE TABLE int_pk (id INT PRIMARY KEY);
 CREATE TABLE no_rowid (id TEXT PRIMARY KEY) WITHOUT ROWID;
 CREATE TABLE composite (a INTEGER NOT NULL, b INTEGER, PRIMARY KEY (a, b));
+CREATE VIRTUAL TABLE spatial USING rtree(id, x0, x1);
 ";
 
 #[tokio::test]
@@ -175,6 +176,7 @@ async fn only_a_rowid_alias_key_reads_as_not_null() {
         "int_pk",
         "no_rowid",
         "composite",
+        "spatial",
     ] {
         for c in s.columns(&RelationRef::new("main", table)).await.unwrap() {
             nullable.push((format!("{table}.{}", c.name()), c.nullable()));
@@ -188,6 +190,9 @@ async fn only_a_rowid_alias_key_reads_as_not_null() {
         ("no_rowid.id", false),
         ("composite.a", false),
         ("composite.b", true),
+        ("spatial.id", true),
+        ("spatial.x0", true),
+        ("spatial.x1", true),
     ]
     .iter()
     .map(|(n, b)| ((*n).to_owned(), *b))
