@@ -142,6 +142,15 @@ pub const ENTRIES: &[SettingEntry] = &[
         ],
     },
     SettingEntry {
+        key: "stream-lifetime",
+        page: SettingsPage::Results,
+        label: "Close paused results after",
+        description: "A paused result keeps its query alive on the server, so it closes after this long. On production connections it closes after 1 min at most.",
+        keywords: &[
+            "stream", "pause", "paused", "scroll", "lock", "snapshot", "lifetime",
+        ],
+    },
+    SettingEntry {
         key: "keymap-file",
         page: SettingsPage::Keyboard,
         label: "Keymap file",

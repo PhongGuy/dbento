@@ -523,7 +523,7 @@ pub fn segmented(
     let options = labels
         .iter()
         .enumerate()
-        .map(|(ix, &label)| (ElementId::from(ix), label))
+        .map(|(ix, &label)| (ElementId::from(ix), SharedString::from(label)))
         .collect();
     segmented_row(id.into(), options, selected, on_select, window, cx)
 }
@@ -539,8 +539,20 @@ pub fn segmented_ids(
 ) -> ObservedElement<Stateful<Div>> {
     let options = options
         .iter()
-        .map(|&(option, label)| (ElementId::from(option), label))
+        .map(|&(option, label)| (ElementId::from(option), SharedString::from(label)))
         .collect();
+    segmented_row(id.into(), options, selected, on_select, window, cx)
+}
+
+/// `segmented_ids` with labels built at run time, for choices that are not fixed.
+pub fn segmented_owned(
+    id: impl Into<ElementId>,
+    options: Vec<(ElementId, SharedString)>,
+    selected: usize,
+    on_select: impl Fn(&usize, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) -> ObservedElement<Stateful<Div>> {
     segmented_row(id.into(), options, selected, on_select, window, cx)
 }
 
@@ -720,7 +732,7 @@ pub fn card_grid(
 
 fn segmented_row(
     id: ElementId,
-    labels: Vec<(ElementId, &'static str)>,
+    labels: Vec<(ElementId, SharedString)>,
     selected: usize,
     on_select: impl Fn(&usize, &mut Window, &mut App) + 'static,
     window: &mut Window,
@@ -757,7 +769,7 @@ fn segmented_row(
                 o.hover(|s| s.text_color(theme.foreground))
             })
             .role(Role::Tab)
-            .aria_label(label)
+            .aria_label(label.clone())
             .aria_selected(ix == selected)
             .on_click(move |_, window, cx| on_select(&ix, window, cx))
             .test_support()

@@ -4,7 +4,7 @@ use crate::support::{self, wait_real};
 use std::time::{Duration, Instant};
 
 use dbento_app::runner::{PARK_AT_CAP, RunnerSpec, RunnerTuning, StatementEnd};
-use dbento_app::tab_model::{CapView, TabModel};
+use dbento_app::tab_model::{CapView, Expiry, TabModel};
 use dbento_testkit::{MyDb, PgDb};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
@@ -313,4 +313,123 @@ fn measure_what_a_full_park_holds(cx: &mut TestAppContext) {
         };
         sample_full_park(cx, spec, label, "probe_t", &[30, 65], &mut probe);
     }
+}
+
+// Wide margins: the DDL probe (up to 1 s, more through a MySQL tab) ends far inside LIFE,
+// and LIFE_PARK outlasts it, so a loaded podman host cannot turn the close into an idle one.
+const LIFE: Duration = Duration::from_secs(10);
+const LIFE_PARK: Duration = Duration::from_secs(6);
+
+/// Fetches the tab's parked stream every 200 ms for `d`, so it never sits idle at its cap.
+fn fetch_for(cx: &mut TestAppContext, m: &Entity<TabModel>, d: Duration) {
+    let until = Instant::now() + d;
+    while Instant::now() < until {
+        m.update(cx, |m, _| {
+            if m.parked_at_cap().is_some() {
+                m.fetch_next();
+            }
+        });
+        idle_for(cx, Duration::from_millis(200));
+    }
+}
+
+/// Keeps Fetching a parked `SELECT * FROM probe_t` until its lifetime closes it. `ddl` runs a
+/// schema change under a one-second lock wait: it must wait while the stream is open, and
+/// pass once the lifetime has closed it, with no next statement on the tab.
+fn life_gate(
+    cx: &mut TestAppContext,
+    spec: RunnerSpec,
+    label: &str,
+    ddl: &mut dyn FnMut(&mut TestAppContext, &str) -> Result<(), String>,
+) {
+    let tuning = RunnerTuning {
+        first_rows: 100_000,
+        park_at_cap: LIFE_PARK,
+        ..RunnerTuning::default()
+    };
+    let m = cx.new(|_| TabModel::with_tuning(spec, tuning));
+    m.update(cx, |m, _| {
+        m.set_max_rows(Some(1_000));
+        m.set_stream_lifetime(Some(LIFE));
+    });
+    m.update(cx, |m, cx| m.run("SELECT * FROM probe_t".into(), cx));
+    wait_real(cx, "the park", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    let at = Instant::now();
+    fetch_for(cx, &m, Duration::from_secs(2));
+    let blocked = ddl(cx, "ALTER TABLE probe_t ADD COLUMN l0 INT");
+    assert!(
+        blocked.is_err() && at.elapsed() < LIFE,
+        "{label}: DDL waits while the stream is open: {blocked:?} at {:?}",
+        at.elapsed()
+    );
+    let ended = |cx: &mut TestAppContext| {
+        m.read_with(cx, |m, _| {
+            matches!(m.cap_view(0), Some(CapView::Ended { .. }))
+        })
+    };
+    while !ended(cx) {
+        assert!(
+            at.elapsed() < LIFE + Duration::from_secs(15),
+            "{label}: the lifetime closes the stream"
+        );
+        fetch_for(cx, &m, Duration::from_millis(100));
+    }
+    let closed = at.elapsed();
+    assert_eq!(
+        m.read_with(cx, |m, _| m.cap_view(0)),
+        Some(CapView::Ended {
+            expired: Some(Expiry::Lifetime(LIFE))
+        }),
+        "{label}"
+    );
+    assert!(
+        closed + Duration::from_secs(1) >= LIFE,
+        "{label}: not closed before its lifetime: {closed:?}"
+    );
+    let t = Instant::now();
+    assert_eq!(
+        ddl(cx, "ALTER TABLE probe_t ADD COLUMN l1 INT"),
+        Ok(()),
+        "{label}: nothing is held once the lifetime has closed the stream"
+    );
+    println!(
+        "{label} lifetime closed at {closed:?}; DDL passed {:?} later",
+        t.elapsed()
+    );
+}
+
+#[gpui_kit::test]
+fn a_postgres_stream_kept_fetching_lets_go_at_its_lifetime(cx: &mut TestAppContext) {
+    let rt = runtime(cx);
+    let _enter = rt.enter();
+    let (db, _dir, spec) = rt.block_on(support::pg_spec(""));
+    rt.block_on(async { db.admin().await.batch_execute(PG_PROBE).await.unwrap() });
+    life_gate(cx, spec, "pg", &mut |_, sql| rt.block_on(pg_try(&db, sql)));
+}
+
+fn my_life_gate(cx: &mut TestAppContext, rt: &tokio::runtime::Handle, db: MyDb, label: &str) {
+    for sql in MY_PROBE {
+        rt.block_on(db.scalar(sql));
+    }
+    let (_dir, spec) = support::my_spec(&db, "");
+    let writer = spec.clone();
+    life_gate(cx, spec, label, &mut |cx, sql| my_try(cx, &writer, sql));
+}
+
+#[gpui_kit::test]
+fn a_mysql_stream_kept_fetching_lets_go_at_its_lifetime(cx: &mut TestAppContext) {
+    let rt = runtime(cx);
+    let _enter = rt.enter();
+    let db = rt.block_on(dbento_testkit::mysql_db());
+    my_life_gate(cx, &rt, db, "mysql");
+}
+
+#[gpui_kit::test]
+fn a_mariadb_stream_kept_fetching_lets_go_at_its_lifetime(cx: &mut TestAppContext) {
+    let rt = runtime(cx);
+    let _enter = rt.enter();
+    let db = rt.block_on(dbento_testkit::mariadb_db());
+    my_life_gate(cx, &rt, db, "mariadb");
 }

@@ -1,7 +1,7 @@
 //! The runner parks the last read at its row cap and continues it on `Fetch`.
 use crate::support::{MANY, fixture, here, next_event, pg_spec, quiet, run_cmd, spec, until_event};
 use dbento_app::runner::{
-    AppLimits, Command, Event, RunnerTuning, StatementEnd, StopReason, spawn_tuned,
+    AppLimits, Command, Event, ParkEnd, RunnerTuning, StatementEnd, StopReason, spawn_tuned,
 };
 use dbento_core::ExecuteError;
 use std::time::Duration;
@@ -151,7 +151,7 @@ async fn park_expiry_settles_a_read_write_session() {
             e,
             Event::ParkExpired {
                 run_id: 1,
-                statement_timeout: false
+                by: ParkEnd::Idle
             }
         )
     });
@@ -282,6 +282,7 @@ async fn the_memory_budget_still_ends_a_fetch_all() {
         limits: AppLimits {
             max_rows: Some(1000),
             max_result_bytes: 1 << 20,
+            ..AppLimits::default()
         },
         confirm_writes: false,
         params: dbento_core::ParamValues::default(),
@@ -370,7 +371,7 @@ async fn a_statement_timeout_after_the_park_reads_as_expiry() {
             e,
             Event::ParkExpired {
                 run_id: 1,
-                statement_timeout: true
+                by: ParkEnd::StatementTimeout
             }
         )
     });

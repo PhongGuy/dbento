@@ -123,7 +123,7 @@ fn no_match_gives_empty_pages() {
 
 #[test]
 fn scrolling_words_find_the_load_on_scroll_row() {
-    for q in ["scroll", "load more", "fetch", "infinite", "results"] {
+    for q in ["load more", "fetch", "infinite"] {
         assert_eq!(
             hits(q, &[], SettingsPage::Results),
             [setting("load-on-scroll")],
@@ -134,4 +134,33 @@ fn scrolling_words_find_the_load_on_scroll_row() {
     assert_eq!(e.label, "Load rows on scroll");
     assert!(e.description.contains("first rows"), "{}", e.description);
     assert_eq!(SettingsPage::Results.title(), "Results");
+}
+
+#[test]
+fn pause_and_lock_words_find_the_stream_lifetime_row() {
+    for q in [
+        "pause",
+        "paused",
+        "lock",
+        "snapshot",
+        "lifetime",
+        "stream",
+        "close paused",
+    ] {
+        assert_eq!(
+            hits(q, &[], SettingsPage::Results),
+            [setting("stream-lifetime")],
+            "{q}"
+        );
+    }
+    for q in ["scroll", "results"] {
+        assert_eq!(
+            hits(q, &[], SettingsPage::Results),
+            [setting("load-on-scroll"), setting("stream-lifetime")],
+            "{q}"
+        );
+    }
+    let e = entry("stream-lifetime").expect("a row");
+    assert_eq!(e.label, "Close paused results after");
+    assert!(e.description.contains("1 min"), "{}", e.description);
 }

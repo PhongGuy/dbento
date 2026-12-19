@@ -416,7 +416,7 @@ fn expired(cx: &mut TestAppContext, o: &support::Opened, sql: &str) {
         let run_id = m.run_id();
         m.apply(dbento_app::runner::Event::ParkExpired {
             run_id,
-            statement_timeout: false,
+            by: dbento_app::runner::ParkEnd::Idle,
         });
         m.cancel();
         cx.notify();
