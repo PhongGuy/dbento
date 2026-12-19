@@ -437,3 +437,143 @@ fn an_unreadable_policy_disables_the_ceilings_and_locks(cx: &mut TestAppContext)
     click_id(cx, s.win, "settings-ai-lock-timeout");
     assert_eq!(std::fs::read(policy(&s)).unwrap(), b"not json");
 }
+
+fn tuning(s: &Started) -> PathBuf {
+    s.files.path().join("ai_tuning.jsonl")
+}
+fn audit(s: &Started, at: u64, conn: Option<&str>, outcome: dbento_core::AuditOutcome) {
+    let dir = std::fs::canonicalize(s.dir.path()).unwrap();
+    let entry =
+        dbento_core::TuningAudit::new(at, &dir, conn, vec![(Limit::MaxRows, 1500)], outcome);
+    dbento_core::append_tuning_audit(&tuning(s), &entry).unwrap();
+}
+fn refused(code: &str) -> dbento_core::AuditOutcome {
+    dbento_core::AuditOutcome::Refused {
+        code: code.to_owned(),
+    }
+}
+
+#[gpui_kit::test]
+fn the_log_lists_this_workspace_newest_first_and_classifies_names(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    audit(&s, 1_000, Some("lite"), dbento_core::AuditOutcome::Applied);
+    audit(&s, 2_000, Some("pg/app"), refused("locked"));
+    audit(&s, 3_000, Some("made-up"), refused("no_connection"));
+    let other = dbento_core::TuningAudit::new(
+        4_000,
+        std::path::Path::new("/elsewhere"),
+        Some("x"),
+        vec![],
+        dbento_core::AuditOutcome::Applied,
+    );
+    dbento_core::append_tuning_audit(&tuning(&s), &other).unwrap();
+    open_ai(cx, &s);
+    let row = |cx: &mut TestAppContext, i: usize| {
+        label_of(cx, s.win, format!("settings-ai-log-{i}")).unwrap()
+    };
+    let r0 = row(cx, 0);
+    assert!(
+        r0.contains("made-up (unknown)") && r0.contains("refused: no_connection"),
+        "{r0}"
+    );
+    let r1 = row(cx, 1);
+    assert!(
+        r1.contains("pg/app (production)") && r1.contains("refused: locked"),
+        "{r1}"
+    );
+    let r2 = row(cx, 2);
+    assert!(
+        r2.contains("lite") && !r2.contains("(unknown)") && r2.contains("max_rows 1500 · applied"),
+        "{r2}"
+    );
+    assert!(
+        !present(cx, s.win, "settings-ai-log-3"),
+        "another workspace's line"
+    );
+    assert!(!policy(&s).exists(), "reading the log writes nothing");
+}
+
+#[gpui_kit::test]
+fn a_hostile_log_is_shown_as_text_and_never_written(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let dir = std::fs::canonicalize(s.dir.path()).unwrap();
+    let line = json!({"at": 7, "workspace": dir.to_string_lossy(), "connection": "\u{202e}evil\u{2066}",
+        "requested": {"enabled": true, "max_rows": 9}, "outcome": "applied", "code": null});
+    std::fs::write(tuning(&s), format!("{line}\n")).unwrap();
+    open_ai(cx, &s);
+    click_id(cx, s.win, "settings-ai-log-refresh");
+    let row = label_of(cx, s.win, "settings-ai-log-0").unwrap();
+    assert!(
+        row.contains("evil (unknown)") && row.contains("max_rows 9"),
+        "{row}"
+    );
+    assert!(
+        !row.contains('\u{202e}') && !row.contains('\u{2066}') && !row.contains("enabled"),
+        "{row}"
+    );
+    assert!(!policy(&s).exists(), "the log never reaches the writer");
+}
+
+#[gpui_kit::test]
+fn an_empty_log_says_so_and_refresh_picks_up_new_lines(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    open_ai(cx, &s);
+    assert!(present(cx, s.win, "settings-ai-log-empty"));
+    audit(&s, 5_000, Some("shop"), dbento_core::AuditOutcome::Applied);
+    assert!(!present(cx, s.win, "settings-ai-log-0"), "no file watching");
+    click_id(cx, s.win, "settings-ai-log-refresh");
+    assert!(
+        label_of(cx, s.win, "settings-ai-log-0").is_some_and(|l| l.contains("shop (production)"))
+    );
+    assert!(!policy(&s).exists(), "Refresh writes nothing");
+}
+
+#[gpui_kit::test]
+fn a_broken_log_shows_in_the_log_area_only(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    std::fs::create_dir(tuning(&s)).unwrap();
+    open_ai(cx, &s);
+    assert!(present(cx, s.win, "settings-ai-log-error"));
+    assert!(!present(cx, s.win, "settings-ai-error"));
+    assert_ne!(disabled(cx, s.win, "settings-ai-enabled"), Some(true));
+    click_id(cx, s.win, "settings-ai-enabled");
+    assert_eq!(mine(&s)["enabled"], true);
+}
+
+#[gpui_kit::test]
+fn reset_voids_tuned_values_now_and_says_when(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    open_ai(cx, &s);
+    assert_eq!(
+        label_of(cx, s.win, "settings-ai-reset-at").as_deref(),
+        Some("Never reset")
+    );
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    // Reset sits below the fold; bring it into view so it can be clicked.
+    cx.update_window(s.win, |_, w, cx| {
+        w.render_frame(cx);
+        w.scroll(
+            "settings-body",
+            ScrollDelta::Pixels(point(px(0.), px(-4000.))),
+            cx,
+        )
+    })
+    .unwrap();
+    let before = now();
+    click_id(cx, s.win, "settings-ai-reset");
+    let after = now();
+    let at = mine(&s)["reset_at"].as_u64().unwrap();
+    assert!(
+        (before..=after).contains(&at),
+        "{before} <= {at} <= {after}"
+    );
+    assert!(
+        label_of(cx, s.win, "settings-ai-reset-at").is_some_and(|l| l.starts_with("Last reset "))
+    );
+    assert!(present(cx, s.win, "settings-dialog"), "no confirmation");
+}

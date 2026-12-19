@@ -2,8 +2,9 @@
 //! workspace. Its rows come from the settings table like every page's; the page draws inside
 //! the dialog's scrolling body and never scrolls on its own.
 
-use dbento_core::{Limit, WorkspacePolicy};
+use dbento_core::{Limit, TuningLogEntry, WorkspacePolicy};
 use gpui_kit::base::actions::Confirm;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{InputEvent, InputState, NumberInput};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
@@ -54,6 +55,13 @@ enum PolicyState {
     Unreadable(String),
 }
 
+/// The change log as last read; it never feeds the policy, only the page's text.
+enum LogState {
+    Loading,
+    Read(Vec<TuningLogEntry>),
+    Failed(String),
+}
+
 /// The AI page's state: the workspace it works on, if one is open, and its saved entry.
 pub(super) struct AiPage {
     context: Option<AiPageContext>,
@@ -67,6 +75,11 @@ pub(super) struct AiPage {
     ceilings: Vec<Entity<InputState>>,
     /// The production connections as the page names them, fixed when the dialog opened.
     production: String,
+    log: LogState,
+    /// The log read in flight; a newer read replaces and so cancels it.
+    log_load: Option<Task<()>>,
+    /// The zone log times and the last reset are shown in, read once when the dialog opened.
+    tz: jiff::tz::TimeZone,
 }
 
 impl AiPage {
@@ -98,6 +111,9 @@ impl AiPage {
             load: None,
             ceilings,
             production,
+            log: LogState::Loading,
+            log_load: None,
+            tz: jiff::tz::TimeZone::system(),
         }
     }
 
@@ -170,6 +186,28 @@ impl SettingsView {
                     Err(e) => PolicyState::Unreadable(ai_settings::clip_error(&e.to_string())),
                 };
                 v.ai_show_ceilings(window, cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Reads this workspace's part of the change log off the UI thread. A failure shows in the
+    /// log area only; the policy state is never touched.
+    pub(super) fn ai_load_log(&mut self, cx: &mut Context<Self>) {
+        let Some((path, dir)) = self.ai.context.as_ref().and_then(|c| {
+            c.dir()
+                .map(|d| (c.paths().ai_tuning.clone(), d.to_path_buf()))
+        }) else {
+            return;
+        };
+        let job = cx.background_spawn(async move { dbento_core::read_tuning_log(&path, &dir) });
+        self.ai.log_load = Some(cx.spawn(async move |this, cx| {
+            let got = job.await;
+            let _ = this.update(cx, |v, cx| {
+                v.ai.log = match got {
+                    Ok(entries) => LogState::Read(entries),
+                    Err(e) => LogState::Failed(ai_settings::clip_error(&e.to_string())),
+                };
                 cx.notify();
             });
         }));
@@ -314,8 +352,116 @@ impl SettingsView {
                     .into_any_element();
                 Self::row_with(entry, div(), Some(below), narrow, cx)
             }
+            "ai-log" if self.ai.has_workspace() => {
+                let view = cx.entity();
+                let refresh = ui::secondary(Button::new("settings-ai-log-refresh"))
+                    .h(px(32.))
+                    .flex_none()
+                    .label("Refresh")
+                    .on_click(move |_, _, cx| view.update(cx, |v, cx| v.ai_load_log(cx)));
+                let below = self.ai_log(cx);
+                Self::row_with(entry, refresh, Some(below), narrow, cx)
+            }
+            "ai-reset" if self.ai.has_workspace() => {
+                let view = cx.entity();
+                let reset = ui::secondary(Button::new("settings-ai-reset"))
+                    .h(px(32.))
+                    .flex_none()
+                    .label("Reset tuned values")
+                    .disabled(!self.ai.ready())
+                    .on_click(move |_, window, cx| {
+                        let now = jiff::Timestamp::now().as_millisecond();
+                        let now = u64::try_from(now).unwrap_or_default();
+                        view.update(cx, |v, cx| {
+                            v.ai_edit(move |e| e.set_reset_at(now), window, cx)
+                        });
+                    });
+                let below = self.reset_line(cx);
+                Self::row_with(entry, reset, below, narrow, cx)
+            }
             _ => Self::row_with(entry, div(), None, narrow, cx),
         }
+    }
+
+    // The log as plain rows, newest first; a row from before the last reset is dimmed because
+    // it no longer counts. Rendered from parsed entries only, never from the file's text.
+    fn ai_log(&self, cx: &App) -> AnyElement {
+        let list = v_flex()
+            .id("settings-ai-log")
+            .role(Role::Group)
+            .aria_label("Change log")
+            .test_support()
+            .gap_1();
+        let list = match &self.ai.log {
+            LogState::Loading => list,
+            LogState::Failed(e) => list.child(status_line(
+                "settings-ai-log-error",
+                format!("The change log could not be read: {e}"),
+                cx,
+            )),
+            LogState::Read(entries) if entries.is_empty() => {
+                let says = "No tuning attempts yet.";
+                list.child(
+                    div()
+                        .id("settings-ai-log-empty")
+                        .role(Role::Label)
+                        .aria_label(says)
+                        .test_support()
+                        .text_sm()
+                        .text_color(theme::dim(cx))
+                        .child(says),
+                )
+            }
+            LogState::Read(entries) => {
+                let (Some(ctx), reset_at) = (self.ai.context.as_ref(), self.ai_reset_at()) else {
+                    return list.into_any_element();
+                };
+                list.children(entries.iter().enumerate().map(|(i, entry)| {
+                    let row = ai_settings::log_row(ctx, entry, reset_at.unwrap_or(0), &self.ai.tz);
+                    let line = div()
+                        .id(SharedString::from(format!("settings-ai-log-{i}")))
+                        .role(Role::Label)
+                        .aria_label(SharedString::from(row.text.clone()))
+                        .test_support()
+                        .min_w_0()
+                        .text_sm();
+                    let line = if row.dimmed {
+                        line.text_color(theme::dim(cx))
+                    } else {
+                        line
+                    };
+                    line.child(row.text)
+                }))
+            }
+        };
+        list.into_any_element()
+    }
+
+    // The saved entry's last reset, once the entry is read.
+    fn ai_reset_at(&self) -> Option<u64> {
+        match &self.ai.state {
+            PolicyState::Ready(entry) => Some(entry.reset_at()),
+            PolicyState::Loading | PolicyState::Unreadable(_) => None,
+        }
+    }
+
+    // When the tuned values were last voided, under the Reset button.
+    fn reset_line(&self, cx: &App) -> Option<AnyElement> {
+        let says = match self.ai_reset_at()? {
+            0 => "Never reset".to_owned(),
+            at => format!("Last reset {}", ai_settings::log_time_in(at, &self.ai.tz)),
+        };
+        Some(
+            div()
+                .id("settings-ai-reset-at")
+                .role(Role::Label)
+                .aria_label(SharedString::from(says.clone()))
+                .test_support()
+                .text_sm()
+                .text_color(theme::dim(cx))
+                .child(says)
+                .into_any_element(),
+        )
     }
 
     // The tuning switch, checked from the saved entry and inert until that entry is read.

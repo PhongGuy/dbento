@@ -266,6 +266,7 @@ impl SettingsView {
             _subscriptions: subscriptions,
         };
         view.ai_load(window, cx);
+        view.ai_load_log(cx);
         view
     }
 
@@ -302,6 +303,10 @@ impl SettingsView {
             self.page = page;
             self.picker = None;
             cx.notify();
+        }
+        // The log has no watcher, so choosing the AI page reads it afresh.
+        if page == SettingsPage::Ai {
+            self.ai_load_log(cx);
         }
     }
 
