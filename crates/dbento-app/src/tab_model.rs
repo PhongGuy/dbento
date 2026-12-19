@@ -409,6 +409,17 @@ pub enum ScrollLoad {
 /// wide rows; see the load-on-scroll ceiling research note.
 pub const AUTO_LOAD_ROWS: u64 = 500_000;
 
+/// The longest a paused result may hold a production session open, whatever the setting says.
+pub const PRODUCTION_STREAM_LIFE: Duration = Duration::from_secs(60);
+
+/// The lifetime a run uses: the setting, and on production at most one minute (also when Never).
+pub fn effective_stream_life(setting: Option<Duration>, production: bool) -> Option<Duration> {
+    if !production {
+        return setting;
+    }
+    Some(setting.map_or(PRODUCTION_STREAM_LIFE, |d| d.min(PRODUCTION_STREAM_LIFE)))
+}
+
 /// Why reaching the end of the loaded rows loads nothing by itself though more could load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoPause {
@@ -547,6 +558,8 @@ pub struct TabModel {
     save: SaveState,
     /// Whether reaching the end of the loaded rows loads more by itself.
     load_on_scroll: bool,
+    /// How long a paused result of the next run may stay open, before the production cap.
+    stream_lifetime: Option<Duration>,
     /// The grid's vertical offset at the last automatic Fetch or continuation; 0.0 is the top.
     last_auto_y: f32,
     /// A Fetch or continuation failed or was stopped, so nothing loads by itself until the
@@ -766,6 +779,7 @@ impl TabModel {
             edit_history: EditHistory::default(),
             save: SaveState::Idle,
             load_on_scroll: true,
+            stream_lifetime: Some(runner::DEFAULT_STREAM_LIFE),
             last_auto_y: 0.0,
             auto_blocked: false,
             auto_load_rows: AUTO_LOAD_ROWS,
@@ -985,7 +999,7 @@ impl TabModel {
         self.limits = AppLimits {
             max_rows: self.max_rows,
             max_result_bytes: self.max_result_bytes,
-            ..AppLimits::default()
+            stream_life: effective_stream_life(self.stream_lifetime, self.is_production()),
         };
         self.run_text = self
             .spec
@@ -4280,6 +4294,16 @@ impl TabModel {
     /// Whether reaching the end of the loaded rows loads more, as `set_load_on_scroll` left it.
     pub fn load_on_scroll_enabled(&self) -> bool {
         self.load_on_scroll
+    }
+
+    /// Sets how long the next run's paused results may stay open; None never closes them.
+    pub fn set_stream_lifetime(&mut self, life: Option<Duration>) {
+        self.stream_lifetime = life;
+    }
+
+    /// The stream lifetime setting this tab holds, before the production cap.
+    pub fn stream_lifetime(&self) -> Option<Duration> {
+        self.stream_lifetime
     }
 
     // The body of `continue_browse`, shared with the continuation a scroll starts.
