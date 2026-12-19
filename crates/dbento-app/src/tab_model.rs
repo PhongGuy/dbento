@@ -38,7 +38,8 @@ use crate::parks;
 use crate::results::ResultStore;
 use crate::runner::{
     self, AppLimits, Command, Event, ExportFailed, KeyValueAnswer, MessageAnswer, MessageCall,
-    MessageReply, Runner, RunnerSpec, RunnerTuning, SourceColumns, StatementEnd, StopReason,
+    MessageReply, ParkEnd, Runner, RunnerSpec, RunnerTuning, SourceColumns, StatementEnd,
+    StopReason,
 };
 use crate::settings;
 use crate::ssh::{connect_message, failure_text, not_trusted_text, unknown_key};
@@ -363,6 +364,8 @@ pub enum Expiry {
     Superseded,
     /// A Count on the same session closed the park.
     Counted,
+    /// The stream stayed open past its lifetime, the duration it carries.
+    Lifetime(Duration),
 }
 
 /// Where a statement stands once it has parked at its row cap.
@@ -405,6 +408,17 @@ pub enum ScrollLoad {
 /// Rows past which auto-load pauses. Set where frame time and memory stay in budget at 500k
 /// wide rows; see the load-on-scroll ceiling research note.
 pub const AUTO_LOAD_ROWS: u64 = 500_000;
+
+/// The longest a paused result may hold a production session open, whatever the setting says.
+pub const PRODUCTION_STREAM_LIFE: Duration = Duration::from_secs(60);
+
+/// The lifetime a run uses: the setting, and on production at most one minute (also when Never).
+pub fn effective_stream_life(setting: Option<Duration>, production: bool) -> Option<Duration> {
+    if !production {
+        return setting;
+    }
+    Some(setting.map_or(PRODUCTION_STREAM_LIFE, |d| d.min(PRODUCTION_STREAM_LIFE)))
+}
 
 /// Why reaching the end of the loaded rows loads nothing by itself though more could load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -548,6 +562,8 @@ pub struct TabModel {
     save: SaveState,
     /// Whether reaching the end of the loaded rows loads more by itself.
     load_on_scroll: bool,
+    /// How long a paused result of the next run may stay open, before the production cap.
+    stream_lifetime: Option<Duration>,
     /// The grid's vertical offset at the last automatic Fetch or continuation; 0.0 is the top.
     last_auto_y: f32,
     /// A Fetch or continuation failed or was stopped, so nothing loads by itself until the
@@ -771,6 +787,7 @@ impl TabModel {
             edit_history: EditHistory::default(),
             save: SaveState::Idle,
             load_on_scroll: true,
+            stream_lifetime: Some(runner::DEFAULT_STREAM_LIFE),
             last_auto_y: 0.0,
             auto_blocked: false,
             auto_load_rows: AUTO_LOAD_ROWS,
@@ -995,6 +1012,7 @@ impl TabModel {
         self.limits = AppLimits {
             max_rows: self.max_rows,
             max_result_bytes: self.max_result_bytes,
+            stream_life: effective_stream_life(self.stream_lifetime, self.is_production()),
         };
         self.run_text = self
             .spec
@@ -1569,15 +1587,12 @@ impl TabModel {
                 let elapsed = self.browse_elapsed(elapsed);
                 self.entry(stmt).elapsed = Some(elapsed);
             }
-            Event::ParkExpired {
-                run_id,
-                statement_timeout,
-            } if run_id == self.run_id => {
+            Event::ParkExpired { run_id, by } if run_id == self.run_id => {
                 if let Some(cap) = &mut self.cap {
-                    cap.expired = Some(if statement_timeout {
-                        Expiry::StatementTimeout
-                    } else {
-                        Expiry::Idle
+                    cap.expired = Some(match by {
+                        ParkEnd::Idle => Expiry::Idle,
+                        ParkEnd::StatementTimeout => Expiry::StatementTimeout,
+                        ParkEnd::Lifetime(d) => Expiry::Lifetime(d),
                     });
                 }
             }
@@ -4308,6 +4323,16 @@ impl TabModel {
         self.load_on_scroll
     }
 
+    /// Sets how long the next run's paused results may stay open; None never closes them.
+    pub fn set_stream_lifetime(&mut self, life: Option<Duration>) {
+        self.stream_lifetime = life;
+    }
+
+    /// The stream lifetime setting this tab holds, before the production cap.
+    pub fn stream_lifetime(&self) -> Option<Duration> {
+        self.stream_lifetime
+    }
+
     // The body of `continue_browse`, shared with the continuation a scroll starts.
     fn start_continuation(&mut self, cx: &mut Context<Self>) -> bool {
         if self.fence.is_some() {
@@ -4372,6 +4397,7 @@ impl TabModel {
                 limits: AppLimits {
                     max_rows: Some(max_rows),
                     max_result_bytes,
+                    ..self.limits
                 },
                 confirm_writes: self.confirms_writes(),
                 // The continuation's text is Dbento's own browse SQL, with no placeholders.

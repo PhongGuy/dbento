@@ -4,11 +4,12 @@ use crate::support::{
     Opened, grid_offset, grid_table, label_of, launched, present, wait_idle, wait_prompt, wait_real,
 };
 use dbento_app::results_pane::{MORE_ROWS_RELEASED, fetch_next_label, skip_notice};
-use dbento_app::runner::Event;
+use dbento_app::runner::{Event, ParkEnd};
 use dbento_app::staged::GridRow;
 use dbento_core::RelationKind;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
+use std::time::Duration;
 
 const BIG: &str = "CREATE TABLE big(id INTEGER PRIMARY KEY, v TEXT); \
     WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 5000) \
@@ -16,6 +17,11 @@ const BIG: &str = "CREATE TABLE big(id INTEGER PRIMARY KEY, v TEXT); \
 
 /// `big` opened as the explorer does, parked at the default 1,000-row cap, then expired.
 fn expired_big(cx: &mut TestAppContext, sort: Option<&str>) -> Opened {
+    expired_big_by(cx, sort, ParkEnd::Idle)
+}
+
+/// As `expired_big`, with the park ended for the reason `by` gives.
+fn expired_big_by(cx: &mut TestAppContext, sort: Option<&str>, by: ParkEnd) -> Opened {
     let o = launched(cx, BIG, "");
     o.open_relation(cx, "big", RelationKind::Table);
     let m = o.model(cx);
@@ -38,10 +44,7 @@ fn expired_big(cx: &mut TestAppContext, sort: Option<&str>) -> Opened {
     }
     m.update(cx, |m, cx| {
         let run_id = m.run_id();
-        m.apply(Event::ParkExpired {
-            run_id,
-            statement_timeout: false,
-        });
+        m.apply(Event::ParkExpired { run_id, by });
         m.cancel();
         cx.notify();
     });
@@ -172,6 +175,21 @@ fn scrolling_never_continues_a_sorted_browse(cx: &mut TestAppContext) {
         label_of(cx, o.win, "footer-rows").as_deref(),
         Some("1,000+ rows")
     );
+}
+
+#[gpui_kit::test]
+fn a_browse_closed_by_its_lifetime_continues_in_place(cx: &mut TestAppContext) {
+    let o = expired_big_by(cx, None, ParkEnd::Lifetime(Duration::from_secs(300)));
+    assert_eq!(
+        label_of(cx, o.win, "footer-note").as_deref(),
+        Some(MORE_ROWS_RELEASED)
+    );
+    assert!(!present(cx, o.win, "run-again"));
+    cx.update_window(o.win, |_, w, cx| w.click("fetch-next", cx))
+        .unwrap();
+    wait_real(cx, "the second thousand", |cx| {
+        label_of(cx, o.win, "footer-rows").as_deref() == Some("2,000+ rows")
+    });
 }
 
 fn loaded(cx: &mut TestAppContext, o: &Opened) -> u64 {
