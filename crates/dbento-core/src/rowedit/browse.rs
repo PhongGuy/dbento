@@ -149,14 +149,20 @@ pub fn browse_sql(target: &EditTarget, browse: &Browse) -> Result<String, Browse
         let dir = if sort.descending { "DESC" } else { "ASC" };
         order.push(format!("{} {dir}", ident(&sort.column)));
     }
+    // The key tiebreak runs in the sort's direction, so (sort, key) is one tuple a sorted
+    // cursor can compare against with a single direction.
     if target.stable_key() {
         let sorted = browse.sort.as_ref().map(|s| s.column.as_str());
+        let dir = match &browse.sort {
+            Some(sort) if sort.descending => "DESC",
+            _ => "ASC",
+        };
         for key in target
             .identity()
             .iter()
             .filter(|k| Some(k.as_str()) != sorted)
         {
-            order.push(format!("{} ASC", ident(key)));
+            order.push(format!("{} {dir}", ident(key)));
         }
     }
     if !order.is_empty() {
