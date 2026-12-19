@@ -273,3 +273,56 @@ fn the_target_picker_keeps_its_footer_in_a_small_window(cx: &mut TestAppContext)
         px(-40.)
     );
 }
+
+/// The import dialog on a 30-column file of 20 rows, in a window tall enough to show the
+/// whole preview without scrolling the dialog's body.
+fn wide_preview(cx: &mut TestAppContext) -> AnyWindowHandle {
+    let o = crate::import_dialog::opened(cx, "");
+    cx.simulate_window_resize(o.win, size(px(900.), px(900.)));
+    let line = |f: &dyn Fn(usize) -> String| (0..30).map(f).collect::<Vec<_>>().join(",");
+    let mut text = line(&|c| format!("c{c}")) + "\n";
+    for r in 0..20 {
+        text += &(line(&|c| format!("v{r}x{c}")) + "\n");
+    }
+    crate::import_dialog::dialog(cx, &o, &text);
+    crate::support::wait_real(cx, "the preview", |cx| {
+        crate::support::present(cx, o.win, "import-preview-cell-0-0")
+    });
+    o.win
+}
+
+#[gpui_kit::test]
+fn the_import_preview_scrolls_sideways_under_its_header(cx: &mut TestAppContext) {
+    let win = wide_preview(cx);
+    let cell = "import-preview-cell-0-0";
+    let start = bounds(cx, win, cell).left();
+    wheel(cx, win, "import-preview", -400., 0.);
+    let moved = bounds(cx, win, cell).left() - start;
+    assert!(moved < px(0.), "a sideways wheel moved the cells {moved:?}");
+    assert_eq!(
+        bounds(cx, win, ("import-preview-head", 0usize)).left(),
+        bounds(cx, win, cell).left(),
+        "the header follows the cells sideways"
+    );
+}
+
+#[gpui_kit::test]
+fn the_import_preview_header_stays_put_vertically(cx: &mut TestAppContext) {
+    let win = wide_preview(cx);
+    let head = ("import-preview-head", 0usize);
+    let (head_top, row_top) = (
+        bounds(cx, win, head).top(),
+        bounds(cx, win, "import-preview-cell-0-0").top(),
+    );
+    wheel(cx, win, "import-preview", 0., -40.);
+    assert_eq!(
+        bounds(cx, win, head).top(),
+        head_top,
+        "the header stayed put"
+    );
+    assert_eq!(
+        bounds(cx, win, "import-preview-cell-0-0").top() - row_top,
+        px(-40.),
+        "a vertical wheel moved the rows"
+    );
+}
