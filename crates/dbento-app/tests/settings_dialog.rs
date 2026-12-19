@@ -587,3 +587,61 @@ fn search_finds_load_on_scroll(cx: &mut TestAppContext) {
         Some("2")
     );
 }
+
+#[gpui_kit::test]
+fn the_results_page_sets_how_long_paused_results_stay_open(cx: &mut TestAppContext) {
+    let d = dialog(cx);
+    click_id(cx, d.win, "settings-nav-results");
+    assert!(present(cx, d.win, "settings-row-stream-lifetime"));
+    for id in [
+        "settings-stream-lifetime-1",
+        "settings-stream-lifetime-2",
+        "settings-stream-lifetime-5",
+        "settings-stream-lifetime-10",
+        "settings-stream-lifetime-30",
+        "settings-stream-lifetime-never",
+    ] {
+        assert!(present(cx, d.win, id), "{id}");
+    }
+    assert_eq!(
+        selected_of(cx, &d, "settings-stream-lifetime-2"),
+        Some(true),
+        "2 min by default"
+    );
+    assert_eq!(
+        label_of(cx, d.win, "settings-stream-lifetime-never").as_deref(),
+        Some("Never")
+    );
+    click_id(cx, d.win, "settings-stream-lifetime-5");
+    assert_eq!(get(cx, &d).stream_lifetime_minutes, 5);
+    click_id(cx, d.win, "settings-stream-lifetime-never");
+    assert_eq!(get(cx, &d).stream_lifetime_minutes, 0);
+}
+
+#[gpui_kit::test]
+fn a_hand_edited_lifetime_shows_as_its_own_choice(cx: &mut TestAppContext) {
+    let d = dialog_over(cx, true, Some(r#"{"stream_lifetime_minutes":7}"#));
+    click_id(cx, d.win, "settings-nav-results");
+    assert_eq!(
+        label_of(cx, d.win, "settings-stream-lifetime-7").as_deref(),
+        Some("7 min")
+    );
+    assert_eq!(
+        selected_of(cx, &d, "settings-stream-lifetime-7"),
+        Some(true)
+    );
+    click_id(cx, d.win, "settings-stream-lifetime-5");
+    assert_eq!(get(cx, &d).stream_lifetime_minutes, 5);
+    assert!(
+        !present(cx, d.win, "settings-stream-lifetime-7"),
+        "the extra choice goes once another is picked"
+    );
+}
+
+#[gpui_kit::test]
+fn search_finds_the_stream_lifetime_by_its_lock_words(cx: &mut TestAppContext) {
+    let d = dialog(cx);
+    set_query(cx, &d, "snapshot");
+    assert!(present(cx, d.win, "settings-row-stream-lifetime"));
+    assert!(!present(cx, d.win, "settings-row-load-on-scroll"));
+}
