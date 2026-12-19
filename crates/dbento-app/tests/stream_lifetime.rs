@@ -46,8 +46,8 @@ fn run_done(e: &Event) -> bool {
 }
 
 #[test]
-fn the_default_lifetime_is_five_minutes() {
-    assert_eq!(DEFAULT_STREAM_LIFE, Duration::from_secs(300));
+fn the_default_lifetime_is_two_minutes() {
+    assert_eq!(DEFAULT_STREAM_LIFE, Duration::from_secs(120));
     assert_eq!(AppLimits::default().stream_life, Some(DEFAULT_STREAM_LIFE));
 }
 

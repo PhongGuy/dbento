@@ -60,7 +60,7 @@ impl Default for Settings {
             density: Density::Default,
             check_for_updates: true,
             load_on_scroll: true,
-            stream_lifetime_minutes: 5,
+            stream_lifetime_minutes: 2,
             extra: serde_json::Map::new(),
         }
     }

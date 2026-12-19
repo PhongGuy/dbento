@@ -421,7 +421,7 @@ pub const WIDE_1M_HEAP_BYTES: u64 = 561_065_127;
 pub const DEFAULT_MAX_RESULT_BYTES: u64 = 11 * (64 << 20);
 
 /// How long a paused stream stays open by default, counted from its first pause.
-pub const DEFAULT_STREAM_LIFE: Duration = Duration::from_secs(300);
+pub const DEFAULT_STREAM_LIFE: Duration = Duration::from_secs(120);
 
 /// The app's per-statement limits; the default caps a result at 100,000 rows and at
 /// [`DEFAULT_MAX_RESULT_BYTES`] of batch heap.

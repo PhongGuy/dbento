@@ -38,7 +38,7 @@ fn the_defaults_are_the_bundled_fonts_and_system() {
             "density": "default",
             "check_for_updates": true,
             "load_on_scroll": true,
-            "stream_lifetime_minutes": 5
+            "stream_lifetime_minutes": 2
         })
     );
 }
@@ -188,9 +188,9 @@ fn load_on_scroll_defaults_on_and_round_trips() {
 }
 
 #[test]
-fn the_stream_lifetime_defaults_to_five_minutes_and_clamps_on_load() {
+fn the_stream_lifetime_defaults_to_two_minutes_and_clamps_on_load() {
     let s = Settings::default();
-    assert_eq!(s.stream_lifetime_minutes, 5);
+    assert_eq!(s.stream_lifetime_minutes, 2);
     assert_eq!(
         s.stream_life(),
         Some(DEFAULT_STREAM_LIFE),
@@ -202,12 +202,12 @@ fn the_stream_lifetime_defaults_to_five_minutes_and_clamps_on_load() {
         assert_eq!(l.recovered, None, "{text} is not an error");
         l.settings.stream_lifetime_minutes
     };
-    assert_eq!(minutes("{}"), 5, "missing takes the default");
+    assert_eq!(minutes("{}"), 2, "missing takes the default");
     assert_eq!(minutes(r#"{"stream_lifetime_minutes":7}"#), 7);
     assert_eq!(minutes(r#"{"stream_lifetime_minutes":0}"#), 0);
     assert_eq!(minutes(r#"{"stream_lifetime_minutes":500}"#), 60);
     assert_eq!(minutes(r#"{"stream_lifetime_minutes":-3}"#), 0);
-    assert_eq!(minutes(r#"{"stream_lifetime_minutes":2.4}"#), 2);
+    assert_eq!(minutes(r#"{"stream_lifetime_minutes":9.6}"#), 10);
     let mut never = Settings::default();
     never.stream_lifetime_minutes = 0;
     assert_eq!(never.stream_life(), None);
