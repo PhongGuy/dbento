@@ -238,3 +238,19 @@ fn a_failed_save_shows_an_error_and_keeps_the_file(cx: &mut TestAppContext) {
     assert_eq!(std::fs::read(policy(&s)).unwrap(), text.as_bytes());
     assert!(present(cx, s.win, "settings-dialog"));
 }
+
+#[gpui_kit::test]
+fn a_long_policy_error_is_cut_short(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let quoted = "x".repeat(5000);
+    let text = json!({"v": 1, "workspaces": {"/w": {"enabled": quoted}}}).to_string();
+    std::fs::write(policy(&s), &text).unwrap();
+    open_ai(cx, &s);
+    let shown = label_of(cx, s.win, "settings-ai-unreadable").expect("shown");
+    assert!(shown.contains("ai_policy.json"), "{shown}");
+    assert!(
+        shown.chars().count() < 400,
+        "{} chars",
+        shown.chars().count()
+    );
+}

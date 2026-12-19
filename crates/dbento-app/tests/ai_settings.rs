@@ -1,7 +1,7 @@
 //! The AI page's model: paths, the workspace snapshot, the serialized writer and the text helpers.
 use dbento_app::ai_settings::{
-    AiEditError, AiPageContext, LogConnection, ceiling_hint, edit, log_row, log_time_in,
-    parse_ceiling, production_text, show_ceiling,
+    AiEditError, AiPageContext, LogConnection, ceiling_hint, clip_error, edit, edit_stamped,
+    log_row, log_time_in, parse_ceiling, production_text, read_stamped, show_ceiling,
 };
 use dbento_app::app::AppPaths;
 use dbento_core::{
@@ -166,6 +166,55 @@ fn concurrent_edits_lose_nothing() {
     for limit in limits {
         assert!(saved.locked(limit), "{limit:?}");
     }
+}
+
+#[test]
+fn stamps_follow_the_order_edits_reached_the_disk() {
+    let f = fx();
+    let (go, wait) = std::sync::mpsc::channel();
+    let (first, second) = std::thread::scope(|s| {
+        // The edit issued second takes the lock first: it lets the other start only while it
+        // holds the lock, so the other runs strictly after it.
+        let (paths, dir) = (f.ctx.paths().clone(), f.dir.clone());
+        let second = s.spawn(move || {
+            edit_stamped(&paths, &dir, move |w| {
+                w.set_locked(Limit::CellCut, true);
+                go.send(()).unwrap();
+            })
+        });
+        let (paths, dir) = (f.ctx.paths().clone(), f.dir.clone());
+        let first = s.spawn(move || {
+            wait.recv().unwrap();
+            edit_stamped(&paths, &dir, |w| w.set_enabled(true))
+        });
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    assert!(
+        first.stamp > second.stamp,
+        "the later write has the later stamp"
+    );
+    let newest = first.result.expect("saved");
+    let read = read_stamped(f.ctx.paths(), &f.dir);
+    assert!(
+        read.stamp > first.stamp,
+        "a read takes its place in the same order"
+    );
+    assert_eq!(
+        read.result.expect("reads"),
+        newest,
+        "the newest stamp is what is on disk"
+    );
+    assert!(newest.enabled() && newest.locked(Limit::CellCut));
+}
+
+#[test]
+fn a_shown_error_is_one_short_plain_line() {
+    assert_eq!(clip_error("bad file"), "bad file");
+    assert_eq!(clip_error("a\nb\u{7}c"), "a b c");
+    let long = "é".repeat(1000);
+    let clipped = clip_error(&long);
+    assert_eq!(clipped.chars().count(), 200);
+    assert!(clipped.ends_with('…'));
 }
 
 #[test]

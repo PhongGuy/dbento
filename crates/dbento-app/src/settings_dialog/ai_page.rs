@@ -2,7 +2,7 @@
 //! workspace. Its rows come from the settings table like every page's; the page draws inside
 //! the dialog's scrolling body and never scrolls on its own.
 
-use dbento_core::{AiTuningPolicy, WorkspacePolicy};
+use dbento_core::WorkspacePolicy;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, v_flex};
 use gpui_kit::{
@@ -50,9 +50,7 @@ pub(super) struct AiPage {
     state: PolicyState,
     /// The last failed save, kept until an edit succeeds.
     error: Option<String>,
-    /// Numbers every load and edit in issue order, so a result older than one already shown
-    /// is dropped instead of showing a stale entry.
-    issued: u64,
+    /// The disk-order stamp of the newest result shown; an older one arriving later is stale.
     applied: u64,
     load: Option<Task<()>>,
 }
@@ -63,7 +61,6 @@ impl AiPage {
             context,
             state: PolicyState::Loading,
             error: None,
-            issued: 0,
             applied: 0,
             load: None,
         }
@@ -73,35 +70,39 @@ impl AiPage {
     fn has_workspace(&self) -> bool {
         self.context.as_ref().and_then(AiPageContext::dir).is_some()
     }
+
+    // Takes `stamp` as the newest result shown, or says it is older than one already shown.
+    fn newest(&mut self, stamp: u64) -> bool {
+        let newer = stamp > self.applied;
+        if newer {
+            self.applied = stamp;
+        }
+        newer
+    }
 }
 
 impl SettingsView {
     /// Reads the workspace's saved entry off the UI thread; a file that cannot be read leaves
     /// the page disabled. Without a workspace there is nothing to read.
     pub(super) fn ai_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((path, dir)) = self.ai.context.as_ref().and_then(|c| {
-            c.dir()
-                .map(|d| (c.paths().ai_policy.clone(), d.to_path_buf()))
-        }) else {
+        let Some((paths, dir)) = self
+            .ai
+            .context
+            .as_ref()
+            .and_then(|c| c.dir().map(|d| (c.paths().clone(), d.to_path_buf())))
+        else {
             return;
         };
-        self.ai.issued += 1;
-        let n = self.ai.issued;
-        let job = cx.background_spawn(async move {
-            AiTuningPolicy::read(&path)
-                .map(|p| p.workspace(&dir))
-                .map_err(|e| e.to_string())
-        });
+        let job = cx.background_spawn(async move { ai_settings::read_stamped(&paths, &dir) });
         self.ai.load = Some(cx.spawn_in(window, async move |this, cx| {
             let got = job.await;
             let _ = this.update(cx, |v, cx| {
-                if n < v.ai.applied {
+                if !v.ai.newest(got.stamp) {
                     return;
                 }
-                v.ai.applied = n;
-                v.ai.state = match got {
+                v.ai.state = match got.result {
                     Ok(entry) => PolicyState::Ready(entry),
-                    Err(e) => PolicyState::Unreadable(e),
+                    Err(e) => PolicyState::Unreadable(ai_settings::clip_error(&e.to_string())),
                 };
                 cx.notify();
             });
@@ -109,7 +110,8 @@ impl SettingsView {
     }
 
     /// Applies `f` to the workspace's entry as a delta of the file on disk, on the background
-    /// executor. A failure shows inline and as a toast, then re-reads what the file holds.
+    /// executor. Results apply in the order they reached the disk. A failure shows inline and
+    /// as a toast, then re-reads what the file holds.
     pub(super) fn ai_edit(
         &mut self,
         f: impl FnOnce(&mut WorkspacePolicy) + Send + 'static,
@@ -127,37 +129,39 @@ impl SettingsView {
         else {
             return;
         };
-        self.ai.issued += 1;
-        let n = self.ai.issued;
-        let job = cx.background_spawn(async move {
-            ai_settings::edit(&paths, &dir, f).map_err(|e| e.to_string())
-        });
+        let job = cx.background_spawn(async move { ai_settings::edit_stamped(&paths, &dir, f) });
         cx.spawn_in(window, async move |this, cx| {
             let got = job.await;
-            let _ = this.update_in(cx, |v, window, cx| match got {
-                Ok(entry) => {
-                    if n < v.ai.applied {
-                        return;
+            let _ = this.update_in(cx, |v, window, cx| {
+                let newest = v.ai.newest(got.stamp);
+                match got.result {
+                    Ok(entry) if newest => {
+                        v.ai.state = PolicyState::Ready(entry);
+                        v.ai.error = None;
                     }
-                    v.ai.applied = n;
-                    v.ai.state = PolicyState::Ready(entry);
-                    v.ai.error = None;
-                    cx.notify();
+                    Ok(_) => return,
+                    Err(e) => {
+                        let text = format!(
+                            "The AI settings were not saved: {}",
+                            ai_settings::clip_error(&e.to_string())
+                        );
+                        // A failure older than a shown success still toasts, but the newer
+                        // entry stands and needs no re-read.
+                        if newest {
+                            v.ai.error = Some(text.clone());
+                            v.ai_load(window, cx);
+                        }
+                        ui::notice(
+                            window,
+                            cx,
+                            Notice {
+                                text,
+                                kind: NoticeKind::Warning,
+                            },
+                        );
+                    }
                 }
-                Err(e) => {
-                    let text = format!("The AI settings were not saved: {e}");
-                    v.ai.error = Some(text.clone());
-                    ui::notice(
-                        window,
-                        cx,
-                        Notice {
-                            text,
-                            kind: NoticeKind::Warning,
-                        },
-                    );
-                    v.ai_load(window, cx);
-                    cx.notify();
-                }
+                cx.notify();
             });
         })
         .detach();

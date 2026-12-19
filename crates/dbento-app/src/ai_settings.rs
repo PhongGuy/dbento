@@ -100,8 +100,55 @@ impl std::error::Error for AiEditError {
 }
 
 // Serializes read-modify-write within the app, so two quick edits cannot both start from the
-// same file and the later save drop the earlier change.
-static EDIT_LOCK: Mutex<()> = Mutex::new(());
+// same file and the later save drop the earlier change. It holds the count of policy reads and
+// writes, so a stamp taken under it is the order they touched the disk.
+static EDIT_LOCK: Mutex<u64> = Mutex::new(0);
+
+/// A result with its place in the order this app read and wrote the policy: a higher stamp
+/// saw the file later.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Stamped<T> {
+    /// The place in disk order, from 1.
+    pub stamp: u64,
+    /// What the read or edit produced.
+    pub result: T,
+}
+
+/// As [`edit`], with the result's place in disk order.
+pub fn edit_stamped(
+    paths: &AppPaths,
+    dir: &Path,
+    f: impl FnOnce(&mut WorkspacePolicy),
+) -> Stamped<Result<WorkspacePolicy, AiEditError>> {
+    let mut count = EDIT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    *count += 1;
+    let result = (|| {
+        let mut policy = AiTuningPolicy::read(&paths.ai_policy).map_err(AiEditError::Read)?;
+        let mut entry = policy.workspace(dir);
+        f(&mut entry);
+        policy.set_workspace(dir, entry);
+        policy.save(&paths.ai_policy).map_err(AiEditError::Save)?;
+        Ok(policy.workspace(dir))
+    })();
+    Stamped {
+        stamp: *count,
+        result,
+    }
+}
+
+/// Reads `dir`'s entry strictly, stamped in the same order as edits. Blocking.
+pub fn read_stamped(
+    paths: &AppPaths,
+    dir: &Path,
+) -> Stamped<Result<WorkspacePolicy, ReadPolicyError>> {
+    let mut count = EDIT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    *count += 1;
+    Stamped {
+        stamp: *count,
+        result: AiTuningPolicy::read(&paths.ai_policy).map(|p| p.workspace(dir)),
+    }
+}
 
 /// Reads the policy strictly, applies `f` to `dir`'s entry, saves, and returns the saved entry.
 /// One process-wide lock serializes every call. Blocking: run it on the background executor.
@@ -110,13 +157,20 @@ pub fn edit(
     dir: &Path,
     f: impl FnOnce(&mut WorkspacePolicy),
 ) -> Result<WorkspacePolicy, AiEditError> {
-    let _guard = EDIT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut policy = AiTuningPolicy::read(&paths.ai_policy).map_err(AiEditError::Read)?;
-    let mut entry = policy.workspace(dir);
-    f(&mut entry);
-    policy.set_workspace(dir, entry);
-    policy.save(&paths.ai_policy).map_err(AiEditError::Save)?;
-    Ok(policy.workspace(dir))
+    edit_stamped(paths, dir, f).result
+}
+
+/// The most characters of an error the page shows.
+const ERROR_SHOWN: usize = 200;
+
+/// `text` as one plain line: control characters become spaces and anything past 200
+/// characters is cut to 199 and an ellipsis, since a parse error can quote the whole file.
+pub fn clip_error(text: &str) -> String {
+    let plain = text.chars().map(|c| if c.is_control() { ' ' } else { c });
+    if text.chars().count() <= ERROR_SHOWN {
+        return plain.collect();
+    }
+    plain.take(ERROR_SHOWN - 1).chain(['…']).collect()
 }
 
 /// Whether `limit` is a size, shown and typed in KiB.
