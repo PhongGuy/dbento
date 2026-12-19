@@ -198,14 +198,20 @@ fn window_bottom(cx: &mut TestAppContext, win: AnyWindowHandle) -> Pixels {
         .unwrap()
 }
 
-/// Asserts each of `buttons` ends inside the window.
+/// Asserts each of `buttons` ends inside both the window and the dialog's surface.
 fn reachable(cx: &mut TestAppContext, win: AnyWindowHandle, buttons: &[&'static str]) {
     let bottom = window_bottom(cx, win);
+    let surface = bounds(cx, win, "surface").bottom();
     for id in buttons {
         let button = bounds(cx, win, *id);
         assert!(
             button.bottom() <= bottom,
             "`{id}` ends at {:?}, below the window's {bottom:?}",
+            button.bottom()
+        );
+        assert!(
+            button.bottom() <= surface,
+            "`{id}` ends at {:?}, below the surface's {surface:?}",
             button.bottom()
         );
     }
@@ -229,10 +235,7 @@ fn the_import_dialog_keeps_its_footer_in_a_small_window(cx: &mut TestAppContext)
     cx.simulate_window_resize(o.win, size(px(480.), px(320.)));
     crate::import_dialog::dialog(cx, &o, "id,name\n1,a\n2,b\n");
     reachable(cx, o.win, &["import-close", "import-run"]);
-    assert_eq!(
-        wheeled(cx, o.win, "import-body", ("import-map", 0usize)),
-        px(-40.)
-    );
+    assert_eq!(wheeled(cx, o.win, "import-body", "import-format"), px(-40.));
 }
 
 #[gpui_kit::test]
@@ -268,10 +271,7 @@ fn the_target_picker_keeps_its_footer_in_a_small_window(cx: &mut TestAppContext)
     reachable(cx, o.win, &["target-choose", "target-cancel"]);
     // The list takes the wheel first; once at its end, the next wheel moves the body.
     wheel(cx, o.win, "target-list", 0., -1000.);
-    assert_eq!(
-        wheeled(cx, o.win, "target-list", ("target-group", 0usize)),
-        px(-40.)
-    );
+    assert_eq!(wheeled(cx, o.win, "target-list", "target-list"), px(-40.));
 }
 
 /// The import dialog on a 30-column file of 20 rows, in a window tall enough to show the
@@ -303,6 +303,13 @@ fn the_import_preview_scrolls_sideways_under_its_header(cx: &mut TestAppContext)
         bounds(cx, win, ("import-preview-head", 0usize)).left(),
         bounds(cx, win, cell).left(),
         "the header follows the cells sideways"
+    );
+    // Past the end the offset clamps, and the last column still lines up with its header.
+    wheel(cx, win, "import-preview", -10000., 0.);
+    assert_eq!(
+        bounds(cx, win, ("import-preview-head", 29usize)).left(),
+        bounds(cx, win, "import-preview-cell-0-29").left(),
+        "the header follows the cells to their end"
     );
 }
 

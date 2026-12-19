@@ -655,9 +655,7 @@ impl ImportDialog {
         let cols = rows
             .iter()
             .map(|row| row.len())
-            .chain([labels.len()])
-            .max()
-            .unwrap_or(0);
+            .fold(labels.len(), usize::max);
         let width = px(PREVIEW_CELL * cols as f32);
         let cell = |id: ElementId, label: SharedString| {
             div()
@@ -674,8 +672,6 @@ impl ImportDialog {
             .flex_none()
             .w(width)
             .ml(self.preview_scroll.offset().x)
-            .border_b_1()
-            .border_color(border)
             .text_xs()
             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
             .text_color(muted)
@@ -711,7 +707,14 @@ impl ImportDialog {
             .scrolls_with(ScrollbarAxis::Both, &self.preview_scroll);
         v_flex()
             .text_sm()
-            .child(div().flex_none().overflow_hidden().child(head))
+            .child(
+                div()
+                    .flex_none()
+                    .overflow_hidden()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(head),
+            )
             .child(rows)
     }
 
