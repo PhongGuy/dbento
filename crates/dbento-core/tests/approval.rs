@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dbento_core::{
     ApprovalError, ApprovalRequest, ApprovalStore, ApprovalTarget, Claim, ConnectionConfig,
-    Decision, GrantState, MAX_DENY_REASON_CHARS, Unguarded, Verdict, Workspace, Writes,
+    Decision, GrantState, MAX_DENY_REASON_CHARS, RunOutcome, Unguarded, Verdict, Workspace, Writes,
     approval_id,
 };
 use serde_json::json;
@@ -288,6 +288,19 @@ fn approve_grants_one_claim_and_removes_the_request() {
     assert!(store.pending().is_empty());
     assert_eq!(store.claim(r.id()).unwrap(), Claim::Granted);
     assert_eq!(store.claim(r.id()).unwrap(), Claim::None);
+}
+
+#[test]
+fn a_claimed_grant_with_no_outcome_does_not_read_ran() {
+    // Taking a grant is not running it: a process that dies right after the claim
+    // has run nothing, so the session panel must not say the write ran.
+    let (_d, store) = store();
+    let r = insert();
+    store.request(&r).unwrap();
+    store.decide(r.id(), Decision::Approve).unwrap();
+    assert_eq!(store.claim(r.id()).unwrap(), Claim::Granted);
+    assert_ne!(store.grant_state(r.id()), GrantState::Ran);
+    assert_eq!(store.grant_state(r.id()), GrantState::Started);
 }
 
 #[test]
@@ -620,7 +633,7 @@ fn a_grant_waits_until_claimed_then_reads_ran() {
     store.decide(r.id(), Decision::Approve).unwrap();
     assert_eq!(store.grant_state(r.id()), GrantState::Waiting);
     assert_eq!(store.claim(r.id()).unwrap(), Claim::Granted);
-    assert_eq!(store.grant_state(r.id()), GrantState::Ran);
+    assert_eq!(store.grant_state(r.id()), GrantState::Started);
     assert!(
         store
             .dir()
@@ -628,6 +641,75 @@ fn a_grant_waits_until_claimed_then_reads_ran() {
             .join(format!("{}.json", r.id()))
             .is_file()
     );
+    store.request(&r).unwrap();
+    store.decide(r.id(), Decision::Approve).unwrap();
+    let (claim, _, ticket) = store.claim_run(r.id()).unwrap();
+    assert_eq!(claim, Claim::Granted);
+    store.record_run(&ticket.unwrap(), RunOutcome::Ran).unwrap();
+    assert_eq!(store.grant_state(r.id()), GrantState::Ran);
+}
+
+/// A grant claimed through `claim_run`, with the ticket for its outcome.
+fn claimed(store: &ApprovalStore, r: &ApprovalRequest) -> dbento_core::RunTicket {
+    store.request(r).unwrap();
+    store.decide(r.id(), Decision::Approve).unwrap();
+    let (claim, _, ticket) = store.claim_run(r.id()).unwrap();
+    assert_eq!(claim, Claim::Granted, "an approved call claims a grant");
+    ticket.expect("a grant hands out a ticket")
+}
+
+#[test]
+fn a_failed_run_reads_failed() {
+    let (_dir, store) = store();
+    let r = insert();
+    let t = claimed(&store, &r);
+    store.record_run(&t, RunOutcome::Failed).unwrap();
+    assert_eq!(store.grant_state(r.id()), GrantState::Failed);
+}
+
+#[test]
+fn a_run_that_never_started_reads_not_run() {
+    let (_dir, store) = store();
+    let r = insert();
+    let t = claimed(&store, &r);
+    store.record_run(&t, RunOutcome::NotRun).unwrap();
+    assert_eq!(store.grant_state(r.id()), GrantState::NotRun);
+}
+
+#[test]
+fn a_stale_ticket_does_not_record_over_a_newer_claim() {
+    let (_dir, store) = store();
+    let r = insert();
+    let t1 = claimed(&store, &r);
+    let t2 = claimed(&store, &r);
+    store.record_run(&t1, RunOutcome::Ran).unwrap();
+    assert_eq!(store.grant_state(r.id()), GrantState::Started);
+    store.record_run(&t2, RunOutcome::Failed).unwrap();
+    assert_eq!(store.grant_state(r.id()), GrantState::Failed);
+}
+
+#[test]
+fn a_used_marker_from_before_outcomes_reads_started() {
+    let (_dir, store) = store();
+    let r = insert();
+    std::fs::write(
+        store.dir().join("used").join(format!("{}.json", r.id())),
+        json!({"v": 2, "id": r.id(), "at_ms": ms(SystemTime::now())}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(store.grant_state(r.id()), GrantState::Started);
+}
+
+#[test]
+fn recording_a_run_without_a_marker_writes_nothing() {
+    let (_dir, store) = store();
+    let r = insert();
+    let t = claimed(&store, &r);
+    let used = store.dir().join("used").join(format!("{}.json", r.id()));
+    std::fs::remove_file(&used).unwrap();
+    store.record_run(&t, RunOutcome::Ran).unwrap();
+    assert!(!used.exists());
+    assert_eq!(store.grant_state(r.id()), GrantState::Expired);
 }
 
 #[test]

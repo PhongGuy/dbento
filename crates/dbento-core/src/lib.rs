@@ -55,8 +55,8 @@ pub use edit::{
 mod approval;
 pub use approval::{
     APPROVAL_WAIT_GRACE, ApprovalError, ApprovalRequest, ApprovalStore, ApprovalTarget, Claim,
-    Decision, GrantState, MAX_APPROVAL_WAIT, MAX_DENY_REASON_CHARS, Verdict, WaitGuard, Withdraw,
-    approval_id,
+    Decision, GrantState, MAX_APPROVAL_WAIT, MAX_DENY_REASON_CHARS, RunOutcome, RunTicket, Verdict,
+    WaitGuard, Withdraw, approval_id,
 };
 
 mod history;

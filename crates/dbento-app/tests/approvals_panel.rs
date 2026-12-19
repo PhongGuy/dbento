@@ -11,7 +11,9 @@ use dbento_app::approvals::{
     APPIMAGE_HINT, APPROVAL_POLL, CliPath, Quoting, cli_hint, connect_command, connect_command_with,
 };
 use dbento_app::approvals_panel::{ApprovalsPanel, Decided, Outcome};
-use dbento_core::{ApprovalRequest, ApprovalStore, Claim, Decision, GrantState, Writes};
+use dbento_core::{
+    ApprovalRequest, ApprovalStore, Claim, Decision, GrantState, RunOutcome, RunTicket, Writes,
+};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, ScrollDelta, TestAppContext, point, px};
 
@@ -308,12 +310,80 @@ fn an_approval_waits_then_reads_ran_once_the_ai_retries(cx: &mut TestAppContext)
         decided(cx, &s).as_deref(),
         Some("calm \u{B7} c.db \u{B7} INSERT INTO t VALUES (1) \u{B7} waiting for the AI")
     );
-    assert_eq!(store(&s).claim(r.id()).unwrap(), Claim::Granted);
+    let ticket = claim(&s, &r);
+    store(&s).record_run(&ticket, RunOutcome::Ran).unwrap();
     tick(cx);
     assert_eq!(
         decided(cx, &s).as_deref(),
         Some("calm \u{B7} c.db \u{B7} INSERT INTO t VALUES (1) \u{B7} ran")
     );
+}
+
+// Files a request, approves it in the panel and returns it, its grant still waiting.
+fn approved(cx: &mut TestAppContext, s: &Started) -> ApprovalRequest {
+    click_id(cx, s.win, "rail-approvals");
+    let r = file(s, 1);
+    tick(cx);
+    click_id(cx, s.win, "approval-approve");
+    tick(cx);
+    r
+}
+
+// Takes the grant as the MCP server does, returning the ticket that records its outcome.
+fn claim(s: &Started, r: &ApprovalRequest) -> RunTicket {
+    let (claim, _, ticket) = store(s).claim_run(r.id()).unwrap();
+    assert_eq!(
+        claim,
+        Claim::Granted,
+        "the approved grant is there to claim"
+    );
+    ticket.expect("a granted claim carries a ticket")
+}
+
+fn reads(cx: &mut TestAppContext, s: &Started, word: &str) {
+    let want = format!("calm \u{B7} c.db \u{B7} INSERT INTO t VALUES (1) \u{B7} {word}");
+    assert_eq!(decided(cx, s), Some(want), "the decided row's outcome word");
+}
+
+#[gpui_kit::test]
+fn each_recorded_outcome_has_its_own_word(cx: &mut TestAppContext) {
+    for (outcome, word) in [
+        (RunOutcome::Ran, "ran"),
+        (RunOutcome::Failed, "failed"),
+        (RunOutcome::NotRun, "not run (approval spent)"),
+    ] {
+        let s = started(cx, TOML);
+        let r = approved(cx, &s);
+        store(&s).record_run(&claim(&s, &r), outcome).unwrap();
+        tick(cx);
+        reads(cx, &s, word);
+    }
+}
+
+#[gpui_kit::test]
+fn a_claim_with_no_outcome_reads_started_then_its_outcome(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = approved(cx, &s);
+    let ticket = claim(&s, &r);
+    tick(cx);
+    reads(cx, &s, "started, no outcome yet");
+    store(&s).record_run(&ticket, RunOutcome::Failed).unwrap();
+    tick(cx);
+    reads(cx, &s, "failed");
+}
+
+#[gpui_kit::test]
+fn a_started_row_stays_started_once_its_marker_is_gone(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let r = approved(cx, &s);
+    claim(&s, &r);
+    tick(cx);
+    reads(cx, &s, "started, no outcome yet");
+    let dir = AppPaths::in_dir(s.files.path()).approvals;
+    std::fs::remove_file(dir.join("used").join(format!("{}.json", r.id()))).unwrap();
+    tick(cx);
+    tick(cx);
+    reads(cx, &s, "started, no outcome yet");
 }
 
 #[gpui_kit::test]
@@ -363,7 +433,10 @@ fn an_expired_reading_waits_one_tick_for_the_marker(cx: &mut TestAppContext) {
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap()
         .as_millis();
-    let marker = format!(r#"{{"v":2,"id":"{}","at_ms":{ms}}}"#, r.id());
+    let marker = format!(
+        r#"{{"v":2,"id":"{}","at_ms":{ms},"outcome":"ran"}}"#,
+        r.id()
+    );
     std::fs::write(dir.join("used").join(format!("{}.json", r.id())), marker).unwrap();
     tick(cx);
     assert_eq!(

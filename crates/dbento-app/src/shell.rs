@@ -8795,20 +8795,25 @@ impl Shell {
     }
 
     // This session's approvals whose grant may still change, with their index: those still
-    // waiting, and those held back after a first Expired reading.
+    // waiting, those started with no outcome yet, and those held back after a first Expired.
     fn grants_to_recheck(&self) -> Vec<(usize, String)> {
         self.approvals_decided
             .iter()
             .enumerate()
             .filter(|(_, d)| {
-                d.tentative || d.decided.outcome == Outcome::Granted(GrantState::Waiting)
+                d.tentative
+                    || matches!(
+                        d.decided.outcome,
+                        Outcome::Granted(GrantState::Waiting | GrantState::Started)
+                    )
             })
             .map(|(ix, d)| (ix, d.decided.request.id().to_owned()))
             .collect()
     }
 
     // Takes one poll's readings. A first Expired keeps the previous word for a tick, since
-    // `claim` takes the grant before it writes the marker; a second one stands.
+    // `claim` takes the grant before it writes the marker; a second one stands. Expired after
+    // Started only means the marker aged out, so the row stays Started.
     fn approvals_read(
         &mut self,
         pending: Vec<ApprovalRequest>,
@@ -8825,7 +8830,9 @@ impl Shell {
             let Some(d) = self.approvals_decided.get_mut(ix) else {
                 continue;
             };
+            let was_started = d.decided.outcome == Outcome::Granted(GrantState::Started);
             match state {
+                GrantState::Expired if was_started => {}
                 GrantState::Expired if !d.tentative => d.tentative = true,
                 state @ (GrantState::Waiting | GrantState::Ran | GrantState::Expired | _) => {
                     d.decided.outcome = Outcome::Granted(state);
