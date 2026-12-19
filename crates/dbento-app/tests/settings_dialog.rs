@@ -581,8 +581,9 @@ fn search_finds_load_on_scroll(cx: &mut TestAppContext) {
     let d = dialog(cx);
     set_query(cx, &d, "scroll");
     assert!(present(cx, d.win, "settings-row-load-on-scroll"));
+    assert!(present(cx, d.win, "settings-row-stream-lifetime"));
     assert_eq!(
         label_of(cx, d.win, "settings-nav-results-count").as_deref(),
-        Some("1")
+        Some("2")
     );
 }

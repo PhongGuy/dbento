@@ -3,6 +3,7 @@
 
 use std::ops::RangeInclusive;
 use std::path::Path;
+use std::time::Duration;
 
 use gpui_kit::component::Theme;
 use gpui_kit::{App, Global, Pixels, SharedString, px};
@@ -17,6 +18,10 @@ pub const UI_SIZES: RangeInclusive<u8> = 12..=16;
 pub const EDITOR_SIZES: RangeInclusive<u8> = 10..=24;
 /// The sizes the grid font may take, in pixels.
 pub const GRID_SIZES: RangeInclusive<u8> = 10..=20;
+/// The minutes a paused result may stay open; 0 means never close it.
+pub const STREAM_LIFETIMES: RangeInclusive<u32> = 0..=60;
+/// The lifetimes the settings control offers, in minutes; Never (0) comes last.
+pub const STREAM_LIFETIME_CHOICES: [u32; 6] = [1, 2, 5, 10, 30, 0];
 
 const UI_FAMILY: &str = "Inter";
 const MONO_FAMILY: &str = "JetBrains Mono";
@@ -39,6 +44,8 @@ pub struct Settings {
     pub check_for_updates: bool,
     /// Whether reaching the end of a result's loaded rows loads more by itself.
     pub load_on_scroll: bool,
+    /// Minutes a paused result stays open before it closes; 0 means never.
+    pub stream_lifetime_minutes: u32,
     #[serde(flatten)]
     extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -53,6 +60,7 @@ impl Default for Settings {
             density: Density::Default,
             check_for_updates: true,
             load_on_scroll: true,
+            stream_lifetime_minutes: 5,
             extra: serde_json::Map::new(),
         }
     }
@@ -65,7 +73,16 @@ impl Settings {
         self.ui_font.size = clamp(self.ui_font.size, UI_SIZES);
         self.editor_font.size = clamp(self.editor_font.size, EDITOR_SIZES);
         self.grid_font.size = clamp(self.grid_font.size, GRID_SIZES);
+        self.stream_lifetime_minutes = self
+            .stream_lifetime_minutes
+            .clamp(*STREAM_LIFETIMES.start(), *STREAM_LIFETIMES.end());
         self
+    }
+
+    /// How long a paused result stays open, or `None` when it never closes.
+    pub fn stream_life(&self) -> Option<Duration> {
+        (self.stream_lifetime_minutes > 0)
+            .then(|| Duration::from_secs(u64::from(self.stream_lifetime_minutes) * 60))
     }
 
     /// Row heights for this density: the density's base, raised so the font still fits.
@@ -93,6 +110,27 @@ impl Settings {
     /// The unknown top-level fields, written back unchanged.
     pub fn extra(&self) -> &serde_json::Map<String, serde_json::Value> {
         &self.extra
+    }
+}
+
+/// The control's lifetimes: the fixed choices, plus a hand-edited `current` in order before Never.
+pub fn stream_lifetime_choices(current: u32) -> Vec<u32> {
+    let mut choices = STREAM_LIFETIME_CHOICES.to_vec();
+    if !choices.contains(&current) {
+        let at = choices
+            .iter()
+            .position(|&m| m == 0 || m > current)
+            .unwrap_or(choices.len());
+        choices.insert(at, current);
+    }
+    choices
+}
+
+/// A lifetime as the control shows it: "Never" or "{n} min".
+pub fn stream_lifetime_label(minutes: u32) -> String {
+    match minutes {
+        0 => "Never".into(),
+        n => format!("{n} min"),
     }
 }
 
@@ -137,6 +175,7 @@ struct RawSettings {
     density: Option<Density>,
     check_for_updates: Option<bool>,
     load_on_scroll: Option<bool>,
+    stream_lifetime_minutes: Option<Minutes>,
     #[serde(flatten)]
     extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -167,6 +206,16 @@ impl<'de> Deserialize<'de> for Size {
     }
 }
 
+// Any JSON number, rounded to whole minutes; `as` saturates negatives to 0 and clamping
+// bounds the rest.
+struct Minutes(u32);
+
+impl<'de> Deserialize<'de> for Minutes {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Minutes, D::Error> {
+        Ok(Minutes(f64::deserialize(d)?.round() as u32))
+    }
+}
+
 impl From<RawSettings> for Settings {
     fn from(raw: RawSettings) -> Settings {
         let d = Settings::default();
@@ -179,6 +228,9 @@ impl From<RawSettings> for Settings {
             density: raw.density.unwrap_or(d.density),
             check_for_updates: raw.check_for_updates.unwrap_or(d.check_for_updates),
             load_on_scroll: raw.load_on_scroll.unwrap_or(d.load_on_scroll),
+            stream_lifetime_minutes: raw
+                .stream_lifetime_minutes
+                .map_or(d.stream_lifetime_minutes, |m| m.0),
             extra: raw.extra,
         }
     }

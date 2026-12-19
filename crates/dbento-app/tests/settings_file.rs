@@ -1,4 +1,7 @@
-use dbento_app::settings::{Density, FontChoice, Settings, load};
+use dbento_app::runner::DEFAULT_STREAM_LIFE;
+use dbento_app::settings::{
+    Density, FontChoice, Settings, load, stream_lifetime_choices, stream_lifetime_label,
+};
 use dbento_app::theme::Appearance;
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -34,7 +37,8 @@ fn the_defaults_are_the_bundled_fonts_and_system() {
             "grid_font": { "family": "JetBrains Mono", "size": 12 },
             "density": "default",
             "check_for_updates": true,
-            "load_on_scroll": true
+            "load_on_scroll": true,
+            "stream_lifetime_minutes": 5
         })
     );
 }
@@ -181,4 +185,44 @@ fn load_on_scroll_defaults_on_and_round_trips() {
         serde_json::to_value(&off).unwrap()["load_on_scroll"],
         json!(false)
     );
+}
+
+#[test]
+fn the_stream_lifetime_defaults_to_five_minutes_and_clamps_on_load() {
+    let s = Settings::default();
+    assert_eq!(s.stream_lifetime_minutes, 5);
+    assert_eq!(
+        s.stream_life(),
+        Some(DEFAULT_STREAM_LIFE),
+        "the setting and the runner agree"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let minutes = |text: &str| {
+        let l = load(&file(dir.path(), text), Appearance::System);
+        assert_eq!(l.recovered, None, "{text} is not an error");
+        l.settings.stream_lifetime_minutes
+    };
+    assert_eq!(minutes("{}"), 5, "missing takes the default");
+    assert_eq!(minutes(r#"{"stream_lifetime_minutes":7}"#), 7);
+    assert_eq!(minutes(r#"{"stream_lifetime_minutes":0}"#), 0);
+    assert_eq!(minutes(r#"{"stream_lifetime_minutes":500}"#), 60);
+    assert_eq!(minutes(r#"{"stream_lifetime_minutes":-3}"#), 0);
+    assert_eq!(minutes(r#"{"stream_lifetime_minutes":2.4}"#), 2);
+    let mut never = Settings::default();
+    never.stream_lifetime_minutes = 0;
+    assert_eq!(never.stream_life(), None);
+    let mut s = Settings::default();
+    s.stream_lifetime_minutes = 61;
+    assert_eq!(s.clamped().stream_lifetime_minutes, 60);
+}
+
+#[test]
+fn the_lifetime_choices_add_a_hand_edited_value() {
+    assert_eq!(stream_lifetime_choices(5), [1, 2, 5, 10, 30, 0]);
+    assert_eq!(stream_lifetime_choices(0), [1, 2, 5, 10, 30, 0]);
+    assert_eq!(stream_lifetime_choices(7), [1, 2, 5, 7, 10, 30, 0]);
+    assert_eq!(stream_lifetime_choices(60), [1, 2, 5, 10, 30, 60, 0]);
+    assert_eq!(stream_lifetime_label(0), "Never");
+    assert_eq!(stream_lifetime_label(1), "1 min");
+    assert_eq!(stream_lifetime_label(7), "7 min");
 }
