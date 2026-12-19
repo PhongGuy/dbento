@@ -1,5 +1,5 @@
-//! The footer of an expired browse offers to continue in place, and a sorted continuation
-//! says rows may have moved.
+//! The footer of an expired browse offers to continue in place, and a continuation that cannot
+//! page by key says why.
 use crate::support::{
     Opened, grid_offset, grid_table, label_of, launched, present, wait_idle, wait_prompt, wait_real,
 };
@@ -11,9 +11,9 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
 use std::time::Duration;
 
-const BIG: &str = "CREATE TABLE big(id INTEGER PRIMARY KEY, v TEXT); \
+const BIG: &str = "CREATE TABLE big(id INTEGER PRIMARY KEY, v TEXT, b BLOB); \
     WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 5000) \
-    INSERT INTO big SELECT x, 'v' FROM r;";
+    INSERT INTO big SELECT x, 'v', x'00' FROM r;";
 
 /// `big` opened as the explorer does, parked at the default 1,000-row cap, then expired.
 fn expired_big(cx: &mut TestAppContext, sort: Option<&str>) -> Opened {
@@ -128,8 +128,8 @@ fn the_status_bar_says_paused_for_a_browse_that_can_continue(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
-fn a_sorted_continuation_says_rows_may_move(cx: &mut TestAppContext) {
-    let o = expired_big(cx, Some("v"));
+fn a_refused_sort_continuation_says_why(cx: &mut TestAppContext) {
+    let o = expired_big(cx, Some("b"));
     cx.update_window(o.win, |_, w, cx| w.click("fetch-next", cx))
         .unwrap();
     let want = skip_notice(1_000);
@@ -161,8 +161,8 @@ fn scrolling_to_the_end_continues_an_expired_browse(cx: &mut TestAppContext) {
 
 // A guard: it passes on unchanged code too, and must keep passing once scrolling loads.
 #[gpui_kit::test]
-fn scrolling_never_continues_a_sorted_browse(cx: &mut TestAppContext) {
-    let o = expired_big(cx, Some("v"));
+fn scrolling_never_continues_a_refused_sort(cx: &mut TestAppContext) {
+    let o = expired_big(cx, Some("b"));
     let m = o.model(cx);
     let before = m.read_with(cx, |m, _| m.run_id());
     scroll_to_end(cx, &o);

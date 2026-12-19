@@ -1,5 +1,6 @@
-//! An expired browse result continues past its loaded rows: by keyset when unsorted, by
-//! re-running and skipping when sorted; both end with exactly the rows of one uncapped run.
+//! An expired browse result continues past its loaded rows: by keyset, unsorted or sorted, and
+//! by re-running and skipping when the sort cannot page by key; each ends with exactly the rows
+//! of one uncapped run.
 use crate::support;
 use std::cell::RefCell;
 use std::path::Path;
@@ -18,7 +19,10 @@ use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
 const LITE: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, g INTEGER, v TEXT); \
     WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 2500) \
-    INSERT INTO t SELECT x, x % 7, 'v' || x FROM r;";
+    INSERT INTO t SELECT x, x % 7, 'v' || x FROM r; \
+    CREATE TABLE bt(id INTEGER PRIMARY KEY, g INTEGER, v TEXT, b BLOB); \
+    WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 2500) \
+    INSERT INTO bt SELECT x, x % 7, 'v' || x, CAST(x % 7 AS BLOB) FROM r;";
 const PG: &str = "CREATE TABLE t(id int PRIMARY KEY, g int, v text); \
     INSERT INTO t SELECT x, x % 7, 'v' || x FROM generate_series(1, 2500) x; \
     CREATE TABLE heap(a int); INSERT INTO heap SELECT x FROM generate_series(1, 2500) x;";
@@ -162,7 +166,7 @@ fn pg_browse(
 fn the_skip_notice_reads_as_the_spec_says() {
     assert_eq!(
         skip_notice(1_000),
-        "Re-ran the sorted table and skipped the 1,000 rows already loaded; rows changed since may have moved."
+        "This sort cannot continue by key, so Dbento re-read the table from the start and skipped the 1,000 rows already loaded; rows changed since may repeat or be missed."
     );
 }
 
@@ -204,19 +208,19 @@ fn an_unsorted_browse_continues_by_keyset_and_matches_one_uncapped_run(cx: &mut 
 }
 
 #[gpui_kit::test]
-fn a_sorted_browse_continues_by_skipping_and_says_so(cx: &mut TestAppContext) {
+fn a_refused_sort_continues_by_skipping_and_says_so(cx: &mut TestAppContext) {
     let fx = fixture(LITE, "");
-    let m = browsing(cx, &fx, "t", tuning(), "");
+    let m = browsing(cx, &fx, "bt", tuning(), "");
     let skipped = skips(cx, &m);
     ended(cx, &m);
-    assert!(m.update(cx, |m, cx| m.cycle_sort("g", cx)));
+    assert!(m.update(cx, |m, cx| m.cycle_sort("b", cx)));
     assert_eq!(
         drain(cx, &m),
         [Continuation::Skip(1000), Continuation::Skip(2000)]
     );
     assert_eq!(*skipped.borrow(), [1000, 2000]);
     let sql = browse_sql_of(cx, &m);
-    assert!(sql.ends_with("ORDER BY g ASC, id ASC"), "{sql}");
+    assert!(sql.ends_with("ORDER BY b ASC, id ASC"), "{sql}");
     assert_eq!(rows_of(cx, &m), uncapped(cx, spec(&fx, "lite"), &sql));
 }
 
@@ -528,11 +532,11 @@ fn an_unsorted_browse_continues_on_scroll(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_sorted_browse_never_continues_by_itself(cx: &mut TestAppContext) {
+fn a_refused_sort_never_continues_by_itself(cx: &mut TestAppContext) {
     let fx = fixture(LITE, "");
-    let m = browsing(cx, &fx, "t", tuning(), "");
+    let m = browsing(cx, &fx, "bt", tuning(), "");
     ended(cx, &m);
-    assert!(m.update(cx, |m, cx| m.cycle_sort("g", cx)));
+    assert!(m.update(cx, |m, cx| m.cycle_sort("b", cx)));
     ended(cx, &m);
     m.read_with(cx, |m, _| {
         assert_eq!(m.continuation(), Some(Continuation::Skip(1000)));
