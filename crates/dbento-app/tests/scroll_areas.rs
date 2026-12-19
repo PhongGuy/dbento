@@ -191,3 +191,85 @@ fn the_connection_body_draws_the_grids_bar(cx: &mut TestAppContext) {
         "a click on the track moved the form {clicked:?}"
     );
 }
+
+/// The window's height: no part of a dialog may end below it.
+fn window_bottom(cx: &mut TestAppContext, win: AnyWindowHandle) -> Pixels {
+    cx.update_window(win, |_, w, _| w.viewport_size().height)
+        .unwrap()
+}
+
+/// Asserts each of `buttons` ends inside the window.
+fn reachable(cx: &mut TestAppContext, win: AnyWindowHandle, buttons: &[&'static str]) {
+    let bottom = window_bottom(cx, win);
+    for id in buttons {
+        let button = bounds(cx, win, *id);
+        assert!(
+            button.bottom() <= bottom,
+            "`{id}` ends at {:?}, below the window's {bottom:?}",
+            button.bottom()
+        );
+    }
+}
+
+/// Wheels `area` up 40 px and returns how far `content` moved.
+fn wheeled(
+    cx: &mut TestAppContext,
+    win: AnyWindowHandle,
+    area: &'static str,
+    content: impl Into<gpui_kit::ElementId> + Clone,
+) -> Pixels {
+    let start = bounds(cx, win, content.clone()).top();
+    wheel(cx, win, area, 0., -40.);
+    bounds(cx, win, content).top() - start
+}
+
+#[gpui_kit::test]
+fn the_import_dialog_keeps_its_footer_in_a_small_window(cx: &mut TestAppContext) {
+    let o = crate::import_dialog::opened(cx, "");
+    cx.simulate_window_resize(o.win, size(px(480.), px(320.)));
+    crate::import_dialog::dialog(cx, &o, "id,name\n1,a\n2,b\n");
+    reachable(cx, o.win, &["import-close", "import-run"]);
+    assert_eq!(
+        wheeled(cx, o.win, "import-body", ("import-map", 0usize)),
+        px(-40.)
+    );
+}
+
+#[gpui_kit::test]
+fn the_import_dialog_keeps_its_top_in_a_roomy_window(cx: &mut TestAppContext) {
+    let o = crate::import_dialog::opened(cx, "");
+    cx.simulate_window_resize(o.win, size(px(900.), px(480.)));
+    crate::import_dialog::dialog(cx, &o, "id,name\n1,a\n");
+    assert_eq!(
+        bounds(cx, o.win, "surface").top(),
+        dbento_app::confirm::DIALOG_TOP
+    );
+}
+
+#[gpui_kit::test]
+fn the_target_picker_keeps_its_footer_in_a_small_window(cx: &mut TestAppContext) {
+    use dbento_app::target_pick::{PickGroup, TargetAsk, pick_target};
+    let o = opened(cx, "", "", 0);
+    cx.simulate_window_resize(o.win, size(px(480.), px(320.)));
+    let group = |heading: &str| PickGroup {
+        heading: heading.to_owned().into(),
+        rows: (0..8).map(|n| format!("{heading} {n}").into()).collect(),
+    };
+    let spec = TargetAsk {
+        title: "Open in".into(),
+        preview: None,
+        groups: vec![group("Recent"), group("Workspace")],
+        choose: "Choose database file...".into(),
+    };
+    let _rx = cx
+        .update_window(o.win, |_, w, cx| pick_target(spec, w, cx))
+        .unwrap();
+    cx.run_until_parked();
+    reachable(cx, o.win, &["target-choose", "target-cancel"]);
+    // The list takes the wheel first; once at its end, the next wheel moves the body.
+    wheel(cx, o.win, "target-list", 0., -1000.);
+    assert_eq!(
+        wheeled(cx, o.win, "target-list", ("target-group", 0usize)),
+        px(-40.)
+    );
+}

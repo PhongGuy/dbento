@@ -23,7 +23,7 @@ use gpui_kit::{
     TestSupportExt as _, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 
-use crate::confirm::{ask, dialog_top, footer, frame, title_row};
+use crate::confirm::{ask, capped, capped_top, footer, frame, title_row};
 use crate::host_keys::{Gated, HostKeyPrompt, with_trust};
 use crate::import_data::{
     Delimiter, FormatChoice, ImportForm, NullChoice, PREVIEW_ROWS, PreviewCell, Quote, commit_ask,
@@ -93,9 +93,13 @@ impl ImportDialog {
         let weak = view.downgrade();
         window.defer(cx, move |window, cx| {
             window.open_dialog(cx, move |dialog, window, cx| {
-                frame(dialog, px(WIDTH), None, cx)
-                    .margin_top(dialog_top(window))
-                    .child(view.clone())
+                let view = view.clone();
+                capped(
+                    frame(dialog, px(WIDTH), None, cx),
+                    capped_top(window),
+                    window,
+                    move |column, _, _| column.child(view.clone()),
+                )
             });
         });
         weak
@@ -409,9 +413,15 @@ impl Render for ImportDialog {
             .id("import-dialog")
             .aria_label(title.clone())
             .test_support()
-            .child(title_row(None, title, cx))
+            .flex_1()
+            .min_h_0()
+            .child(title_row(None, title, cx).flex_none())
             .child(
                 v_flex()
+                    .id("import-body")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
                     .gap_3()
                     .px_4()
                     .pt_2()
@@ -427,7 +437,8 @@ impl Render for ImportDialog {
                             .text_sm()
                             .text_color(danger)
                             .child(text)
-                    })),
+                    }))
+                    .scrolls(ScrollbarAxis::Vertical),
             )
             .child(
                 footer(cx)
