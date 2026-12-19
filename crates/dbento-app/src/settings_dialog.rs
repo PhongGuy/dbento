@@ -17,8 +17,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
     Focusable, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
-    Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    TestSupportExt as _, Window, div, px, relative,
+    Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, TestSupportExt as _, Window, div, px, relative,
 };
 
 use crate::confirm;
@@ -172,6 +172,7 @@ pub struct SettingsView {
     picker: Option<FontTarget>,
     page: SettingsPage,
     nav_focus: FocusHandle,
+    nav_scroll: ScrollHandle,
     recording: Option<Recording>,
     recorder_focus: FocusHandle,
     saved: Option<&'static str>,
@@ -242,6 +243,7 @@ impl SettingsView {
             picker: None,
             page: SettingsPage::Appearance,
             nav_focus: cx.focus_handle().tab_stop(true),
+            nav_scroll: ScrollHandle::new(),
             recording: None,
             recorder_focus: cx.focus_handle(),
             saved: None,
@@ -264,9 +266,14 @@ impl SettingsView {
         self.page
     }
 
-    /// Shows `page`; an open family list closes with the page it was on.
+    /// Shows `page` and scrolls its sidebar item into view; an open family list closes with
+    /// the page it was on.
     pub fn set_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
         self.cancel_recording(cx);
+        // The items are the list's direct children in `ALL` order, so the index is the child.
+        if let Some(ix) = SettingsPage::ALL.iter().position(|&p| p == page) {
+            self.nav_scroll.scroll_to_item(ix);
+        }
         if self.page != page {
             self.page = page;
             self.picker = None;
@@ -1083,6 +1090,8 @@ impl SettingsView {
             .aria_label("Settings pages")
             .test_support()
             .track_focus(&self.nav_focus)
+            .flex_1()
+            .min_h_0()
             .gap_0p5()
             .rounded(radius)
             .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
@@ -1095,7 +1104,8 @@ impl SettingsView {
                     this.set_page(page, cx);
                 }
             }))
-            .children(items);
+            .children(items)
+            .scrolls_with(ScrollbarAxis::Vertical, &self.nav_scroll);
         v_flex()
             .id("settings-sidebar")
             .test_support()

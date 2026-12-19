@@ -333,3 +333,51 @@ fn the_import_preview_header_stays_put_vertically(cx: &mut TestAppContext) {
         "a vertical wheel moved the rows"
     );
 }
+
+/// Settings open in the smallest window the app allows.
+fn small_settings(cx: &mut TestAppContext) -> AnyWindowHandle {
+    let o = launched(cx, "", "");
+    cx.simulate_window_resize(o.win, size(px(480.), px(320.)));
+    click_id(cx, o.win, "rail-settings");
+    o.win
+}
+
+/// Asserts the nav item `id` lies wholly inside the page list and the window.
+fn shown_in_nav(cx: &mut TestAppContext, win: AnyWindowHandle, id: &'static str) {
+    let nav = bounds(cx, win, "settings-nav");
+    let item = bounds(cx, win, id);
+    let bottom = window_bottom(cx, win).min(bounds(cx, win, "settings-sidebar").bottom());
+    assert!(
+        item.top() >= nav.top() && item.bottom() <= nav.bottom() && item.bottom() <= bottom,
+        "`{id}` at {item:?} is outside the list {nav:?} or below {bottom:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn the_settings_page_list_scrolls_in_a_small_window(cx: &mut TestAppContext) {
+    let win = small_settings(cx);
+    let search = bounds(cx, win, "settings-search");
+    let last = "settings-nav-updates";
+    wheel(cx, win, "settings-nav", 0., -1000.);
+    assert_eq!(
+        bounds(cx, win, "settings-search"),
+        search,
+        "the search stays put"
+    );
+    shown_in_nav(cx, win, last);
+    click_id(cx, win, last);
+    assert!(crate::support::present(cx, win, "settings-page-updates"));
+}
+
+#[gpui_kit::test]
+fn the_settings_arrow_keys_reveal_the_page_they_select(cx: &mut TestAppContext) {
+    let win = small_settings(cx);
+    click_id(cx, win, "settings-nav-appearance");
+    for _ in 1..dbento_app::settings_index::SettingsPage::ALL.len() {
+        cx.update_window(win, |_, w, cx| w.press("down", cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+    assert!(crate::support::present(cx, win, "settings-page-updates"));
+    shown_in_nav(cx, win, "settings-nav-updates");
+}
