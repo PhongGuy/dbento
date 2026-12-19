@@ -443,6 +443,8 @@ impl Render for ImportDialog {
                             .text_color(danger)
                             .child(text)
                     }))
+                    // Otherwise gpui turns a sideways wheel into a vertical one here.
+                    .restrict_scroll_to_axis()
                     .scrolls(ScrollbarAxis::Vertical),
             )
             .child(

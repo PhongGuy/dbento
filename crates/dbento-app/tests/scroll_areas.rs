@@ -392,3 +392,33 @@ fn the_settings_arrow_keys_reveal_the_page_they_select(cx: &mut TestAppContext) 
     assert!(crate::support::present(cx, win, "settings-page-updates"));
     shown_in_nav(cx, win, "settings-nav-updates");
 }
+
+#[gpui_kit::test]
+fn a_sideways_wheel_over_the_preview_leaves_the_body_alone(cx: &mut TestAppContext) {
+    let win = wide_preview(cx);
+    let cell = "import-preview-cell-0-0";
+    let (body_top, start) = (
+        bounds(cx, win, "import-format").top(),
+        bounds(cx, win, cell).left(),
+    );
+    // Past the end, so a sideways delta the preview cannot take has to stop there too.
+    wheel(cx, win, cell, -10000., 0.);
+    assert!(bounds(cx, win, cell).left() < start, "the cells moved left");
+    assert_eq!(
+        bounds(cx, win, "import-format").top(),
+        body_top,
+        "the body did not scroll"
+    );
+}
+
+#[gpui_kit::test]
+fn a_sideways_wheel_over_the_preview_header_leaves_the_body_alone(cx: &mut TestAppContext) {
+    let win = wide_preview(cx);
+    let body_top = bounds(cx, win, "import-format").top();
+    wheel(cx, win, ("import-preview-head", 0usize), -400., 0.);
+    assert_eq!(
+        bounds(cx, win, "import-format").top(),
+        body_top,
+        "the body did not scroll"
+    );
+}
