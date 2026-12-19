@@ -12,7 +12,7 @@ use gpui_kit::{AppContext as _, ElementId, SharedString, TestAppContext};
 const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT DEFAULT 'none');";
 
 /// The app on `T` with `extra` in `lite`'s table, open down to table `t` at tree row 2.
-fn opened(cx: &mut TestAppContext, extra: &str) -> Opened {
+pub(crate) fn opened(cx: &mut TestAppContext, extra: &str) -> Opened {
     opened_on(cx, T, extra)
 }
 /// [`opened`] on the setup SQL `setup`.
@@ -91,7 +91,7 @@ fn a_read_only_connection_greys_the_item_out(cx: &mut TestAppContext) {
 }
 
 /// Opens the dialog on `text` through the menu and the picker, and waits for its first preview.
-fn dialog(cx: &mut TestAppContext, o: &Opened, text: &str) {
+pub(crate) fn dialog(cx: &mut TestAppContext, o: &Opened, text: &str) {
     let path = csv(o, text);
     menu(cx, o);
     cx.simulate_path_prompt_response(move |_| Some(vec![path.clone()]));

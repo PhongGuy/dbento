@@ -186,6 +186,40 @@ pub fn dialog_top(window: &Window) -> Pixels {
     (crate::shell::content_size(window).height / 10.).max(DIALOG_TOP)
 }
 
+/// The space a capped dialog keeps under itself: the kit's window margin and the frame.
+const FOOT_GAP: Pixels = px(32.);
+/// The surface a capped dialog keeps above its foot gap on a short window: a title, a few
+/// body rows and the footer.
+const CAPPED_ROOM: Pixels = px(224.);
+/// The highest a capped dialog's surface ever climbs, clear of the title bar.
+const CAPPED_HIGHEST: Pixels = px(64.);
+
+/// Where a [`capped`] dialog's surface starts: [`dialog_top`], raised on a short window so
+/// [`CAPPED_ROOM`] of surface still fits, but never above [`CAPPED_HIGHEST`].
+pub fn capped_top(window: &Window) -> Pixels {
+    let viewport = crate::shell::content_size(window).height;
+    dialog_top(window)
+        .min(viewport - FOOT_GAP - CAPPED_ROOM)
+        .max(CAPPED_HIGHEST)
+}
+
+/// Places `dialog` at `top` and fills it with the column `build` returns, capped to end above
+/// the window's foot. The column is the kit's unscrolled content, so the cap reaches it: a
+/// view gives its title and footer `flex_none` and its body `flex_1().min_h_0()` and a scroll.
+pub fn capped(
+    dialog: Dialog,
+    top: Pixels,
+    window: &Window,
+    build: impl Fn(Div, &mut Window, &mut App) -> Div + 'static,
+) -> Dialog {
+    let viewport = crate::shell::content_size(window).height;
+    let tallest = (viewport - top - FOOT_GAP).max(px(0.));
+    dialog.margin_top(top).content(move |content, window, cx| {
+        let column = v_flex().flex_1().min_h_0().max_h(tallest);
+        content.min_h_0().child(build(column, window, cx))
+    })
+}
+
 /// A read-only SQL editor holding `sql`: highlighted, no line numbers, folding or soft wrap.
 pub fn sql_preview(sql: &str, window: &mut Window, cx: &mut App) -> Entity<EditorState> {
     preview_editor(sql, "sql", false, window, cx)

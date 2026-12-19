@@ -190,9 +190,6 @@ fn save_state(file: &ChangeQueue<SavedState>) {
     }
 }
 
-// The space the connection dialog keeps under itself: the kit's window margin and the frame.
-const FORM_FOOT_GAP: f32 = 32.;
-
 // A name no connection in `ws` has, for testing a connection not yet named.
 fn unused_name(ws: &Workspace) -> String {
     let mut name = "unnamed".to_owned();
@@ -6249,11 +6246,8 @@ impl Shell {
                 let muted = cx.theme().muted_foreground;
                 // The form never grows past the window's foot, so the kit keeps the top edge
                 // where it is instead of sliding the dialog up as fields come and go.
-                let viewport = content_size(window).height;
-                let top = (viewport / 10.).max(px(64.));
-                let tallest = (viewport - top - px(FORM_FOOT_GAP)).max(px(0.));
-                confirm::frame(dialog, FORM_WIDTH, None, cx)
-                    .margin_top(top)
+                let top = (content_size(window).height / 10.).max(px(64.));
+                let dialog = confirm::frame(dialog, FORM_WIDTH, None, cx)
                     .overlay_closable(false)
                     .on_cancel({
                         let shell = shell.clone();
@@ -6265,29 +6259,16 @@ impl Shell {
                     })
                     .on_close(move |_, window, cx| {
                         let _ = shell.update(cx, |s, cx| s.drop_connection_form(window, cx));
-                    })
-                    // Built as the kit's unscrolled content, so the height cap reaches the
-                    // form and only its body scrolls between a fixed title and footer.
-                    .content({
-                        let form = form.clone();
-                        move |content, _, cx| {
-                            content.min_h_0().child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .max_h(tallest)
-                                    .child(
-                                        confirm::title_row(
-                                            Some((Icons::Database, muted)),
-                                            title,
-                                            cx,
-                                        )
-                                        .flex_none(),
-                                    )
-                                    .child(form.clone()),
-                            )
-                        }
-                    })
+                    });
+                let form = form.clone();
+                confirm::capped(dialog, top, window, move |column, _, cx| {
+                    column
+                        .child(
+                            confirm::title_row(Some((Icons::Database, muted)), title, cx)
+                                .flex_none(),
+                        )
+                        .child(form.clone())
+                })
             });
             // The kit focuses its own host on open; moving focus into the form keeps
             // Escape and Enter on the dialog and lets Ctrl+S reach SaveConnection.
