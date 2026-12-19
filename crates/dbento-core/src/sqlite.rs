@@ -437,8 +437,14 @@ pub(crate) fn relations_sql(schema: &str) -> String {
 }
 
 /// The columns of table `?1` in schema `?2`. Hidden virtual-table columns (`hidden = 1`) stay
-/// out; generated ones (2, 3) stay in.
-pub(crate) const COLUMNS_SQL: &str = "SELECT name, type, \"notnull\", dflt_value, pk \
+/// out; generated ones (2, 3) stay in. In an ordinary table a key column with no `pk` index
+/// is the rowid alias, which never holds NULL although `notnull` says 0; every other key
+/// accepts NULL unless `notnull` is set. A virtual table's module decides, so it never counts.
+pub(crate) const COLUMNS_SQL: &str = "SELECT name, type, \
+     \"notnull\" OR (pk > 0 \
+       AND EXISTS (SELECT 1 FROM pragma_table_list(?1) WHERE schema = ?2 AND type = 'table') \
+       AND NOT EXISTS (SELECT 1 FROM pragma_index_list(?1, ?2) WHERE origin = 'pk')), \
+     dflt_value, pk \
      FROM pragma_table_xinfo(?1, ?2) WHERE hidden <> 1 ORDER BY cid";
 
 impl SqliteDriver {
