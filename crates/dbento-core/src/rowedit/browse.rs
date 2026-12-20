@@ -322,7 +322,7 @@ fn keyset_condition(
     }
     let literals = pairs
         .iter()
-        .map(|(_, v)| literal(engine, v))
+        .map(|(c, v)| key_literal(target, c, v))
         .collect::<Option<Vec<_>>>()
         .ok_or(BrowseError::Keyset)?;
     let columns: Vec<String> = pairs.iter().map(|(c, _)| quote_ident(engine, c)).collect();
@@ -331,6 +331,22 @@ fn keyset_condition(
         columns.join(", "),
         literals.join(", ")
     ))
+}
+
+/// The literal an unsorted cursor writes for key part `column`: [`literal`], except that a
+/// MySQL integer or decimal key part takes a bare number, and None for any other value there.
+fn key_literal(target: &EditTarget, column: &str, value: &EditValue) -> Option<String> {
+    let exact = target.engine() == Engine::Mysql
+        && target
+            .column(column)
+            .is_some_and(sorted::mysql_exact_number);
+    if !exact {
+        return literal(target.engine(), value);
+    }
+    let EditValue::Text(t) = value else {
+        return None;
+    };
+    (sorted::exact_number_ok(t) && t.len() <= sorted::MAX_LITERAL).then(|| t.clone())
 }
 
 /// An untyped literal for `value`, so the server resolves it against the column's type; None

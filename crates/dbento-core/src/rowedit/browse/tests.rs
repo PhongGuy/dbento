@@ -634,3 +634,136 @@ fn values_the_engine_would_compare_differently_are_refused() {
         Err(unkeyable("score"))
     );
 }
+
+/// A target on `engine` keyed by every one of `keys`, each a column of the paired type.
+fn keyed(engine: Engine, schema: &str, keys: &[(&str, &str)]) -> EditTarget {
+    let columns = keys.iter().map(|(n, ty)| col(n, ty, false)).collect();
+    let names: Vec<&str> = keys.iter().map(|(n, _)| *n).collect();
+    target(engine, schema, columns, &names, &[])
+}
+/// The unsorted browse of `t` continued after the key `values`, paired with its identity.
+fn unsorted_after(t: &EditTarget, values: &[&str]) -> Result<String, BrowseError> {
+    let key = t
+        .identity()
+        .iter()
+        .zip(values)
+        .map(|(c, v)| (c.clone(), EditValue::Text((*v).to_owned())))
+        .collect();
+    browse_sql(
+        t,
+        &Browse::default().with_after(Keyset::new(RowKey::new(key))),
+    )
+}
+
+#[test]
+fn mysql_exact_number_keys_continue_unquoted() {
+    let bp = keyed(Engine::Mysql, "shop", &[("a", "bigint"), ("b", "bigint")]);
+    assert_eq!(
+        unsorted_after(&bp, &["9007199254740993", "-9223372036854775808"]).unwrap(),
+        "SELECT *\nFROM `shop`.`t`\nWHERE (`a`, `b`) > (9007199254740993, -9223372036854775808)\nORDER BY `a` ASC, `b` ASC"
+    );
+    let vb = keyed(
+        Engine::Mysql,
+        "shop",
+        &[("a", "varchar(5)"), ("b", "bigint")],
+    );
+    assert!(
+        unsorted_after(&vb, &["y", "9007199254740994"])
+            .unwrap()
+            .contains("WHERE (`a`, `b`) > ('y', 9007199254740994)\n")
+    );
+    let cases = [
+        ("decimal(30,0)", "99999999999999999999999999998"),
+        ("DECIMAL(10,2)", "-12.50"),
+        ("numeric(8,3)", "0.125"),
+        ("bigint unsigned", "18446744073709551614"),
+        ("int(10) unsigned zerofill", "0000000042"),
+        ("tinyint(1)", "1"),
+        ("smallint", "-3"),
+        ("mediumint unsigned", "7"),
+        ("integer", "8"),
+    ];
+    for (ty, v) in cases {
+        let t = keyed(Engine::Mysql, "shop", &[("id", ty)]);
+        assert!(
+            unsorted_after(&t, &[v])
+                .unwrap()
+                .contains(&format!("WHERE (`id`) > ({v})\n")),
+            "{ty}"
+        );
+    }
+}
+
+#[test]
+fn other_keys_and_engines_keep_quoted_literals() {
+    let mixed = keyed(
+        Engine::Mysql,
+        "shop",
+        &[
+            ("f", "float"),
+            ("d", "double"),
+            ("bits", "bit(8)"),
+            ("y", "year"),
+            ("v", "varchar(9)"),
+        ],
+    );
+    assert!(
+        unsorted_after(&mixed, &["1", "2", "3", "2024", "1 OR 1=1"])
+            .unwrap()
+            .contains("> ('1', '2', '3', '2024', '1 OR 1=1')\n")
+    );
+    let pg = keyed(
+        Engine::Postgres,
+        "public",
+        &[("a", "pg_catalog.int8"), ("b", "pg_catalog.numeric")],
+    );
+    assert!(
+        unsorted_after(&pg, &["9007199254740993", "1.5"])
+            .unwrap()
+            .contains("WHERE (a, b) > ('9007199254740993', '1.5')\n")
+    );
+    let lite = keyed(Engine::Sqlite, "main", &[("id", "INTEGER")]);
+    assert!(
+        unsorted_after(&lite, &["9007199254740993"])
+            .unwrap()
+            .contains("WHERE (id) > ('9007199254740993')\n")
+    );
+    let duck = keyed(Engine::Duckdb, "main", &[("id", "BIGINT")]);
+    assert!(
+        unsorted_after(&duck, &["9007199254740993"])
+            .unwrap()
+            .contains("> ('9007199254740993')\n")
+    );
+}
+
+#[test]
+fn a_mysql_number_key_that_is_not_a_plain_number_cannot_continue() {
+    let t = keyed(
+        Engine::Mysql,
+        "shop",
+        &[("s", "varchar(9)"), ("id", "bigint")],
+    );
+    let long = "9".repeat(8193);
+    let hostile = [
+        "1 OR 1=1", "1;", "0x1", "1e3", "", "-", "1.", ".5", "\u{0663}", "\u{ff11}", "+1", " 1",
+        "1 ", "1\n", "--1", "1.2.3", &long,
+    ];
+    for v in hostile {
+        assert_eq!(
+            unsorted_after(&t, &["a", v]),
+            Err(BrowseError::Keyset),
+            "{v:?}"
+        );
+        assert_eq!(
+            keyset_fits(
+                &t,
+                &Browse::default().with_after(Keyset::new(RowKey::new(vec![
+                    ("s".to_owned(), EditValue::Text("a".to_owned())),
+                    ("id".to_owned(), EditValue::Text(v.to_owned())),
+                ])))
+            ),
+            Err(BrowseError::Keyset),
+            "{v:?}"
+        );
+    }
+}
