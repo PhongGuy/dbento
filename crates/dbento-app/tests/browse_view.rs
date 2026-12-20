@@ -147,7 +147,7 @@ fn clicking_a_header_cycles_sort_and_shows_the_arrow(cx: &mut TestAppContext) {
     click(cx, &o, ("result-col", 1usize));
     o.wait_browse(
         cx,
-        "SELECT *\nFROM main.Album\nORDER BY Title DESC, AlbumId ASC",
+        "SELECT *\nFROM main.Album\nORDER BY Title DESC, AlbumId DESC",
     );
     assert_eq!(
         label_of(cx, o.win, ("result-sort", 1usize)).as_deref(),

@@ -161,7 +161,7 @@ fn filter_and_sort_update_the_state_and_ask_to_run(cx: &mut TestAppContext) {
             "run:SELECT *\nFROM main.t\nORDER BY id ASC",
             "run:SELECT *\nFROM main.t\nWHERE (\nid > 1\n)\nORDER BY id ASC",
             "run:SELECT *\nFROM main.t\nWHERE (\nid > 1\n)\nORDER BY name ASC, id ASC",
-            "run:SELECT *\nFROM main.t\nWHERE (\nid > 1\n)\nORDER BY name DESC, id ASC",
+            "run:SELECT *\nFROM main.t\nWHERE (\nid > 1\n)\nORDER BY name DESC, id DESC",
         ]
     );
     // A rejected filter runs nothing and keeps the state it had.

@@ -7,6 +7,12 @@ use crate::Engine;
 use crate::introspect::{quote_ident, quote_literal};
 use crate::ranges::statement_ranges;
 
+mod sorted;
+#[cfg(test)]
+mod tests;
+
+pub use sorted::{SortValue, keyset_refusal};
+
 /// How a target is browsed: an optional WHERE filter and an optional sort.
 #[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -38,22 +44,53 @@ impl Browse {
     }
 }
 
-/// The key of the last row already loaded; an unsorted browse resumes after it.
+/// Where the last row already loaded stands: its key on an unsorted browse, its sort value
+/// and key on a sorted one. The browse resumes after it.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Keyset {
-    key: RowKey,
+    cursor: Cursor,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Cursor {
+    Key(RowKey),
+    Sorted {
+        value: SortValue,
+        key: Vec<(String, SortValue)>,
+    },
 }
 
 impl Keyset {
-    /// A continuation after the row keyed `key`.
+    /// A continuation of an unsorted browse after the row keyed `key`.
     pub fn new(key: RowKey) -> Self {
-        Self { key }
+        Self {
+            cursor: Cursor::Key(key),
+        }
     }
 
-    /// The key rows must follow.
-    pub fn key(&self) -> &RowKey {
-        &self.key
+    /// A continuation of a sorted browse after the row whose sort cell holds `value` and
+    /// whose identity columns hold `key`.
+    pub fn sorted(value: SortValue, key: Vec<(String, SortValue)>) -> Self {
+        Self {
+            cursor: Cursor::Sorted { value, key },
+        }
+    }
+
+    /// The key rows must follow; None on a sorted cursor.
+    pub fn key(&self) -> Option<&RowKey> {
+        match &self.cursor {
+            Cursor::Key(key) => Some(key),
+            Cursor::Sorted { .. } => None,
+        }
+    }
+
+    /// The sort value rows must follow; None on an unsorted cursor.
+    pub fn value(&self) -> Option<&SortValue> {
+        match &self.cursor {
+            Cursor::Sorted { value, .. } => Some(value),
+            Cursor::Key(_) => None,
+        }
     }
 }
 
@@ -99,10 +136,18 @@ pub enum BrowseError {
         /// The requested column.
         column: String,
     },
-    /// The keyset is on a sorted browse, a target without a stable key, or a key that does
-    /// not name the identity columns with plain values.
-    #[error("a keyset continuation needs an unsorted browse keyed by its primary key or rowid")]
+    /// The cursor does not fit the browse: the wrong kind for its sort, a key that does not
+    /// name the identity columns in order, a NULL key part, a target without a stable key, or
+    /// an engine whose NULL placement is unknown.
+    #[error("the browse cannot continue from this cursor by key")]
     Keyset,
+    /// A sort or key column's value cannot be written exactly into SQL, so the browse cannot
+    /// continue after it.
+    #[error("column {column} cannot continue by key")]
+    Unkeyable {
+        /// The sort or key column whose value was refused.
+        column: String,
+    },
 }
 
 /// The SELECT that browses `target`, one clause per line, refusing a filter that would make
@@ -149,14 +194,20 @@ pub fn browse_sql(target: &EditTarget, browse: &Browse) -> Result<String, Browse
         let dir = if sort.descending { "DESC" } else { "ASC" };
         order.push(format!("{} {dir}", ident(&sort.column)));
     }
+    // The key tiebreak runs in the sort's direction, so (sort, key) is one tuple a sorted
+    // cursor can compare against with a single direction.
     if target.stable_key() {
         let sorted = browse.sort.as_ref().map(|s| s.column.as_str());
+        let dir = match &browse.sort {
+            Some(sort) if sort.descending => "DESC",
+            _ => "ASC",
+        };
         for key in target
             .identity()
             .iter()
             .filter(|k| Some(k.as_str()) != sorted)
         {
-            order.push(format!("{} ASC", ident(key)));
+            order.push(format!("{} {dir}", ident(key)));
         }
     }
     if !order.is_empty() {
@@ -239,17 +290,34 @@ pub fn key_filter(engine: Engine, pairs: &[(String, EditValue)]) -> Option<Strin
     Some(terms.join(" AND "))
 }
 
-/// `(k1, k2) > (l1, l2)` after the keyset's key, refused unless the browse is unsorted, the
-/// target has a stable key, and the key names its identity columns in order with plain values.
+/// What `browse_sql` would answer about `browse`'s cursor, without building the statement or
+/// running the engine splitter: Ok when there is no cursor or it fits, else the same error.
+/// Cheap enough to call on every frame.
+pub fn keyset_fits(target: &EditTarget, browse: &Browse) -> Result<(), BrowseError> {
+    match &browse.after {
+        Some(keyset) => keyset_condition(target, browse, keyset).map(drop),
+        None => Ok(()),
+    }
+}
+
+/// The condition past the keyset: a sorted cursor on a sorted browse goes to
+/// [`sorted::sorted_condition`]; an unsorted one gives `(k1, k2) > (l1, l2)`, refused unless
+/// the target has a stable key and the key names its identity columns in order with plain values.
 fn keyset_condition(
     target: &EditTarget,
     browse: &Browse,
     keyset: &Keyset,
 ) -> Result<String, BrowseError> {
     let engine = target.engine();
-    let pairs = keyset.key().values();
+    let pairs = match (&keyset.cursor, &browse.sort) {
+        (Cursor::Sorted { value, key }, Some(sort)) => {
+            return sorted::sorted_condition(target, sort, value, key);
+        }
+        (Cursor::Key(key), None) => key.values(),
+        _ => return Err(BrowseError::Keyset),
+    };
     let named = pairs.iter().map(|(c, _)| c).eq(target.identity());
-    if browse.sort.is_some() || !target.stable_key() || !named {
+    if !target.stable_key() || !named {
         return Err(BrowseError::Keyset);
     }
     let literals = pairs

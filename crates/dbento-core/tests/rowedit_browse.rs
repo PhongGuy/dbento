@@ -49,7 +49,7 @@ async fn postgres_browse_sql_has_locators_only_filter_and_sort() {
             &browse(Some("id > 1 -- trailing"), Some(("Sort Me", true)))
         )
         .unwrap(),
-        "SELECT *\nFROM public.t\nWHERE (\nid > 1 -- trailing\n)\nORDER BY \"Sort Me\" DESC, id ASC"
+        "SELECT *\nFROM public.t\nWHERE (\nid > 1 -- trailing\n)\nORDER BY \"Sort Me\" DESC, id DESC"
     );
     assert_eq!(
         browse_sql(&par, &Browse::default()).unwrap(),

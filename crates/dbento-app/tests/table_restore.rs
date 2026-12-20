@@ -15,7 +15,7 @@ use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 const T: &str = "CREATE TABLE Album(AlbumId INTEGER PRIMARY KEY, Title TEXT NOT NULL); \
                  INSERT INTO Album(Title) VALUES ('a'), ('b'), ('c');";
 const BROWSED: &str =
-    "SELECT *\nFROM main.Album\nWHERE (\nAlbumId > 1\n)\nORDER BY Title DESC, AlbumId ASC";
+    "SELECT *\nFROM main.Album\nWHERE (\nAlbumId > 1\n)\nORDER BY Title DESC, AlbumId DESC";
 
 /// A second start on the same files and workspace: what the next launch sees.
 fn restart(cx: &mut TestAppContext, o: &Opened) -> (AnyWindowHandle, Entity<Shell>) {
@@ -231,7 +231,7 @@ fn enter_on_a_deferred_filter_loads_the_browse_with_it(cx: &mut TestAppContext) 
     .unwrap();
     wait_real(cx, "the filtered browse", |cx| browse(cx, &shell).is_some());
     let want =
-        "SELECT *\nFROM main.Album\nWHERE (\nAlbumId > 2\n)\nORDER BY Title DESC, AlbumId ASC";
+        "SELECT *\nFROM main.Album\nWHERE (\nAlbumId > 2\n)\nORDER BY Title DESC, AlbumId DESC";
     assert_eq!(
         browse(cx, &shell),
         Some((
