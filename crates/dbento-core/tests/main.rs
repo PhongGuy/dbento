@@ -25,6 +25,7 @@ mod ai_secrets;
 mod approval;
 mod approval_wait;
 mod beekeeper_read;
+mod browse_bigint_my;
 mod browse_keyset;
 mod browse_sorted;
 mod browse_sorted_my;
