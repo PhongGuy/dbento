@@ -304,10 +304,20 @@ impl SettingsView {
     }
 
     // Each ceiling field shows the saved value, except a focused one being typed in; `echo`, the
-    // field just committed, takes it anyway. `set_value` emits no change, so this cannot loop.
+    // field just committed, takes it anyway. An unreadable file has no saved values, so every
+    // field empties. `set_value` emits no change, so this cannot loop.
     fn ai_show_ceilings(&self, echo: Option<Limit>, window: &mut Window, cx: &mut App) {
-        let PolicyState::Ready(entry) = &self.ai.state else {
-            return;
+        let entry = match &self.ai.state {
+            PolicyState::Ready(entry) => entry,
+            PolicyState::Unreadable(_) => {
+                for input in &self.ai.ceilings {
+                    if !input.read(cx).value().is_empty() {
+                        input.update(cx, |s, cx| s.set_value("", window, cx));
+                    }
+                }
+                return;
+            }
+            PolicyState::Loading => return,
         };
         for (&(limit, _), input) in CEILINGS.iter().zip(&self.ai.ceilings) {
             let Some(saved) = entry.ceiling(limit) else {
@@ -348,12 +358,11 @@ impl SettingsView {
                 Self::row_with(entry, self.ai_switch(cx), below, narrow, cx)
             }
             "ai-ceilings" if self.ai.has_workspace() => {
-                let below =
-                    v_flex()
-                        .children(CEILINGS.iter().zip(&self.ai.ceilings).map(
-                            |(&(limit, name), input)| self.ceiling_line(limit, name, input, cx),
-                        ))
-                        .into_any_element();
+                let below = v_flex()
+                    .children(CEILINGS.iter().zip(&self.ai.ceilings).map(
+                        |(&(limit, name), input)| self.ceiling_line(limit, name, input, narrow, cx),
+                    ))
+                    .into_any_element();
                 Self::row_with(entry, div(), Some(below), narrow, cx)
             }
             "ai-locks" if self.ai.has_workspace() => {
@@ -503,13 +512,15 @@ impl SettingsView {
             .into_any_element()
     }
 
-    // One ceiling: its name, the field, and the range it may take. Enter stays in the field
-    // rather than reaching the dialog's Confirm, which would close Settings.
+    // One ceiling: its name, the field, and the range it may take; a narrow window puts the
+    // range under the field so it wraps by words. Enter stays in the field rather than
+    // reaching the dialog's Confirm, which would close Settings.
     fn ceiling_line(
         &self,
         limit: Limit,
         name: &'static str,
         input: &Entity<InputState>,
+        narrow: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key = limit.policy_key();
@@ -536,23 +547,29 @@ impl SettingsView {
                     .rounded(radius)
                     .bg(fill),
             );
-        h_flex()
+        let hint = div()
+            .id(SharedString::from(format!("settings-ai-hint-{key}")))
+            .role(Role::Label)
+            .aria_label(SharedString::from(hint.clone()))
+            .test_support()
+            .min_w_0()
+            .text_xs()
+            .text_color(theme::dim(cx))
+            .child(hint);
+        let head = h_flex()
             .gap_3()
-            .py(px(4.))
             .child(div().w(px(112.)).flex_none().text_sm().child(name))
-            .child(field)
-            .child(
-                div()
-                    .id(SharedString::from(format!("settings-ai-hint-{key}")))
-                    .role(Role::Label)
-                    .aria_label(SharedString::from(hint.clone()))
-                    .test_support()
-                    .min_w_0()
-                    .text_xs()
-                    .text_color(theme::dim(cx))
-                    .child(hint),
-            )
-            .into_any_element()
+            .child(field);
+        if narrow {
+            v_flex()
+                .gap_1()
+                .py(px(4.))
+                .child(head)
+                .child(hint)
+                .into_any_element()
+        } else {
+            head.py(px(4.)).child(hint).into_any_element()
+        }
     }
 
     // A lock: the AI may not change `limit` at all while it is checked.
@@ -579,22 +596,23 @@ impl SettingsView {
         .into_any_element()
     }
 
-    // Why the page cannot save, or why the last save failed, under the switch.
+    // Why the page cannot save, or else why the last save failed, under the switch. An
+    // unreadable file already explains a failed save, so only one of the two shows.
     fn ai_status(&self, cx: &App) -> Option<AnyElement> {
-        let unreadable = match &self.ai.state {
-            PolicyState::Unreadable(e) => Some(format!(
-                "ai_policy.json could not be read: {e}. Fix or delete the file; nothing is saved until then."
+        match &self.ai.state {
+            PolicyState::Unreadable(e) => Some(status_line(
+                "settings-ai-unreadable",
+                format!(
+                    "ai_policy.json could not be read: {e}. Fix or delete the file; nothing is saved until then."
+                ),
+                cx,
             )),
-            PolicyState::Loading | PolicyState::Ready(_) => None,
-        };
-        let lines: Vec<AnyElement> = [
-            ("settings-ai-unreadable", unreadable),
-            ("settings-ai-error", self.ai.error.clone()),
-        ]
-        .into_iter()
-        .filter_map(|(id, says)| says.map(|says| status_line(id, says, cx)))
-        .collect();
-        (!lines.is_empty()).then(|| v_flex().gap_1().children(lines).into_any_element())
+            PolicyState::Loading | PolicyState::Ready(_) => self
+                .ai
+                .error
+                .clone()
+                .map(|says| status_line("settings-ai-error", says, cx)),
+        }
     }
 
     // The note above the AI rows when no workspace is open, so the empty rows explain themselves.

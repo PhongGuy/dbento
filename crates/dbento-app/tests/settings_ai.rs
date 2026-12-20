@@ -490,6 +490,69 @@ fn an_unreadable_policy_leaves_the_ceiling_fields_inert(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
+fn a_policy_that_breaks_under_the_open_page_says_so_once_and_empties_the_fields(
+    cx: &mut TestAppContext,
+) {
+    let s = started(cx, TOML);
+    let view = open_ai(cx, &s);
+    commit(cx, &s, &view, Limit::MaxRows, "1500");
+    assert_eq!(field(cx, &view, Limit::MaxRows), "1500");
+    std::fs::write(policy(&s), "not json").unwrap();
+    click_id(cx, s.win, "settings-ai-enabled");
+    cx.run_until_parked();
+    assert!(present(cx, s.win, "settings-ai-unreadable"));
+    assert!(
+        !present(cx, s.win, "settings-ai-error"),
+        "the unreadable file is the one message"
+    );
+    for limit in [
+        Limit::DefaultRows,
+        Limit::MaxRows,
+        Limit::ByteBudget,
+        Limit::CellCut,
+    ] {
+        assert_eq!(
+            field(cx, &view, limit),
+            "",
+            "{limit:?} shows no stale value"
+        );
+    }
+    assert_eq!(std::fs::read(policy(&s)).unwrap(), b"not json");
+}
+
+#[gpui_kit::test]
+fn a_narrow_window_keeps_the_ceiling_hints_on_one_line(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    open_ai(cx, &s);
+    cx.simulate_window_resize(s.win, gpui_kit::size(px(480.), px(320.)));
+    cx.run_until_parked();
+    for key in ["default_rows", "max_rows", "byte_budget", "cell_cut"] {
+        let id = format!("settings-ai-hint-{key}");
+        // Only what is painted is observed, so scroll the short body until the hint shows.
+        let hint = (0..40)
+            .find_map(|_| {
+                cx.update_window(s.win, |_, w, cx| {
+                    w.render_frame(cx);
+                    let found = w.try_find(id.clone()).map(|e| e.bounds());
+                    if found.is_none() {
+                        w.scroll(
+                            "settings-body",
+                            ScrollDelta::Pixels(point(px(0.), px(-60.))),
+                            cx,
+                        );
+                    }
+                    found
+                })
+                .unwrap()
+            })
+            .unwrap_or_else(|| panic!("{id} never shows"));
+        // One line of the extra-small text, and wide enough for whole words.
+        assert!(f32::from(hint.size.width) > 60., "{id}: {hint:?}");
+        assert!(f32::from(hint.size.height) < 24., "{id}: {hint:?}");
+    }
+}
+
+#[gpui_kit::test]
 fn an_edit_landing_leaves_the_field_being_typed_in_alone(cx: &mut TestAppContext) {
     let s = started(cx, TOML);
     let view = open_ai(cx, &s);
