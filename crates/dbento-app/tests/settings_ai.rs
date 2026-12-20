@@ -438,6 +438,52 @@ fn an_unreadable_policy_disables_the_ceilings_and_locks(cx: &mut TestAppContext)
     assert_eq!(std::fs::read(policy(&s)).unwrap(), b"not json");
 }
 
+#[gpui_kit::test]
+fn an_unreadable_policy_leaves_the_ceiling_fields_inert(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    std::fs::write(policy(&s), "not json").unwrap();
+    let view = open_ai(cx, &s);
+    commit(cx, &s, &view, Limit::MaxRows, "1500");
+    assert_eq!(
+        field(cx, &view, Limit::MaxRows),
+        "",
+        "a disabled field takes no text"
+    );
+    assert_eq!(std::fs::read(policy(&s)).unwrap(), b"not json");
+}
+
+#[gpui_kit::test]
+fn an_edit_landing_leaves_the_field_being_typed_in_alone(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let view = open_ai(cx, &s);
+    let input = view.read_with(cx, |v, _| v.ai_ceiling_input(Limit::MaxRows).unwrap());
+    // The switch's save is still on its way when the field takes focus and new text.
+    cx.update_window(s.win, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("settings-ai-enabled", cx);
+        input.update(cx, |st, cx| {
+            st.focus(w, cx);
+            st.set_value("12", w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(mine(&s)["enabled"], true);
+    assert_eq!(field(cx, &view, Limit::MaxRows), "12", "the typing stays");
+}
+
+#[gpui_kit::test]
+fn with_no_production_connections_the_line_says_only_that(cx: &mut TestAppContext) {
+    let s = started(
+        cx,
+        "dbento = 1\n[connections.lite]\nengine = \"sqlite\"\npath = \"app.db\"\n",
+    );
+    open_ai(cx, &s);
+    let says = label_of(cx, s.win, "settings-ai-production").unwrap();
+    assert!(says.contains("No production connections"), "{says}");
+    assert!(!says.contains("databases"), "{says}");
+}
+
 fn tuning(s: &Started) -> PathBuf {
     s.files.path().join("ai_tuning.jsonl")
 }

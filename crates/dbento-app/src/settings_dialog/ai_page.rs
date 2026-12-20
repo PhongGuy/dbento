@@ -9,9 +9,9 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{InputEvent, InputState, NumberInput};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement as _,
-    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, TestSupportExt as _, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement as _, ParentElement as _, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, TestSupportExt as _, Window, div, px,
 };
 
 use super::SettingsView;
@@ -73,8 +73,10 @@ pub(super) struct AiPage {
     load: Option<Task<()>>,
     /// One field per entry of `CEILINGS`; empty with no workspace open.
     ceilings: Vec<Entity<InputState>>,
-    /// The production connections as the page names them, fixed when the dialog opened.
+    /// The sentence naming the production connections, fixed when the dialog opened.
     production: String,
+    /// The ceiling whose commit is in flight: its field takes the saved value even with focus.
+    echo: Option<Limit>,
     log: LogState,
     /// The log read in flight; a newer read replaces and so cancels it.
     log_load: Option<Task<()>>,
@@ -98,11 +100,18 @@ impl AiPage {
         } else {
             Vec::new()
         };
-        let production = ai_settings::production_text(
-            &context
-                .as_ref()
-                .map_or_else(Vec::new, AiPageContext::production),
-        );
+        let names = context
+            .as_ref()
+            .map_or_else(Vec::new, AiPageContext::production);
+        // With no production connections there are no databases to speak of either.
+        let production = if names.is_empty() {
+            format!("{}.", ai_settings::production_text(&names))
+        } else {
+            format!(
+                "Tighten only: {}. Their databases are tighten-only too.",
+                ai_settings::production_text(&names)
+            )
+        };
         AiPage {
             context,
             state: PolicyState::Loading,
@@ -111,6 +120,7 @@ impl AiPage {
             load: None,
             ceilings,
             production,
+            echo: None,
             log: LogState::Loading,
             log_load: None,
             tz: jiff::tz::TimeZone::system(),
@@ -185,7 +195,8 @@ impl SettingsView {
                     Ok(entry) => PolicyState::Ready(entry),
                     Err(e) => PolicyState::Unreadable(ai_settings::clip_error(&e.to_string())),
                 };
-                v.ai_show_ceilings(window, cx);
+                let echo = v.ai.echo.take();
+                v.ai_show_ceilings(echo, window, cx);
                 cx.notify();
             });
         }));
@@ -242,7 +253,8 @@ impl SettingsView {
                     Ok(entry) if newest => {
                         v.ai.state = PolicyState::Ready(entry);
                         v.ai.error = None;
-                        v.ai_show_ceilings(window, cx);
+                        let echo = v.ai.echo.take();
+                        v.ai_show_ceilings(echo, window, cx);
                     }
                     Ok(_) => return,
                     Err(e) => {
@@ -283,14 +295,16 @@ impl SettingsView {
         let typed = ai_settings::parse_ceiling(limit, &input.read(cx).value());
         match typed {
             Some(value) if Some(value) != entry.ceiling(limit) => {
+                self.ai.echo = Some(limit);
                 self.ai_edit(move |e| e.set_ceiling(limit, value), window, cx);
             }
-            _ => self.ai_show_ceilings(window, cx),
+            _ => self.ai_show_ceilings(Some(limit), window, cx),
         }
     }
 
-    // Each ceiling field shows the saved value; `set_value` emits no change, so this cannot loop.
-    fn ai_show_ceilings(&self, window: &mut Window, cx: &mut App) {
+    // Each ceiling field shows the saved value, except a focused one being typed in; `echo`, the
+    // field just committed, takes it anyway. `set_value` emits no change, so this cannot loop.
+    fn ai_show_ceilings(&self, echo: Option<Limit>, window: &mut Window, cx: &mut App) {
         let PolicyState::Ready(entry) = &self.ai.state else {
             return;
         };
@@ -298,6 +312,10 @@ impl SettingsView {
             let Some(saved) = entry.ceiling(limit) else {
                 continue;
             };
+            let typing = input.focus_handle(cx).is_focused(window);
+            if typing && echo != Some(limit) {
+                continue;
+            }
             let shown = ai_settings::show_ceiling(limit, saved);
             if *input.read(cx).value() != *shown {
                 input.update(cx, |s, cx| s.set_value(shown, window, cx));
@@ -495,6 +513,9 @@ impl SettingsView {
     ) -> AnyElement {
         let key = limit.policy_key();
         let hint = ai_settings::ceiling_hint(limit);
+        // Drawn like the font-size field, so the dialog's number fields match.
+        let theme = cx.theme();
+        let (border, radius, fill) = (theme.border, theme.radius, theme::editor_fill(cx));
         let field = h_flex()
             .id(SharedString::from(format!("settings-ai-ceiling-{key}")))
             .role(Role::Group)
@@ -509,7 +530,10 @@ impl SettingsView {
                     .stepper(false)
                     .disabled(!self.ai.ready())
                     .small()
-                    .h(px(32.)),
+                    .h(px(32.))
+                    .border_color(border)
+                    .rounded(radius)
+                    .bg(fill),
             );
         h_flex()
             .gap_3()
@@ -609,8 +633,8 @@ fn safety_line(part: &str, says: &'static str, cx: &App) -> AnyElement {
 }
 
 // The production connections, which the AI may only tighten whatever the locks say.
-fn production_line(names: &str, cx: &App) -> AnyElement {
-    let says = format!("Tighten only: {names}. Their databases are tighten-only too.");
+fn production_line(says: &str, cx: &App) -> AnyElement {
+    let says = says.to_owned();
     div()
         .id("settings-ai-production")
         .role(Role::Label)
