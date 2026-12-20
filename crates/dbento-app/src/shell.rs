@@ -3487,9 +3487,9 @@ impl Shell {
         self.value_panel
             .update(cx, |p, _| p.drop_tab(tab.entity_id()));
         self.save_session(cx);
-        // The closed model is still held in locals here; its bytes leave the ledger when it
-        // drops at the end of this update. The deferred reseat runs after that release and
-        // before the woken tabs' observes, so none of them sees the close as a fresh fall.
+        // Reseated once this update drops the closed model, so the woken tabs' observes see no fresh
+        // fall. The last drawn frame may hold a shown tab's model past that; the old total stored
+        // then only makes the next model event wake the paused tabs once more.
         let shell = cx.weak_entity();
         cx.defer(move |cx| {
             shell

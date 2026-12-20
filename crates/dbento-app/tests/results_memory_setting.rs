@@ -3,6 +3,7 @@ use crate::support::{MANY, Opened, opened, wait_real};
 use dbento_app::settings::{DEFAULT_RESULTS_MEMORY_GIB, Settings};
 use dbento_app::settings_store;
 use dbento_app::tab_model::{AutoPause, TabModel};
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use std::cell::Cell;
 use std::rc::Rc;
@@ -46,6 +47,23 @@ fn held(cx: &mut TestAppContext, m: &Entity<TabModel>) -> u64 {
 }
 fn ledger(cx: &mut TestAppContext, o: &Opened) -> u64 {
     o.shell.read_with(cx, |s, _| s.result_ledger().total())
+}
+/// The label of `id` in the frame as last drawn. Unlike `label_of` it forces no fresh frame,
+/// which would hide a footer nothing redrew.
+fn drawn_label(cx: &mut TestAppContext, o: &Opened, id: &'static str) -> Option<String> {
+    cx.run_until_parked();
+    cx.update_window(o.win, |_, w, _| {
+        w.try_find(id).and_then(|e| e.label().map(str::to_owned))
+    })
+    .unwrap()
+}
+fn cap_all(cx: &mut TestAppContext, ms: &[Entity<TabModel>], cap: u64) {
+    for m in ms {
+        m.update(cx, |m, cx| {
+            m.set_total_cap(Some(cap));
+            cx.notify();
+        });
+    }
 }
 fn gib(n: u64) -> Option<u64> {
     Some(n << 30)
@@ -207,4 +225,70 @@ fn closing_a_tab_wakes_the_tab_the_total_paused(cx: &mut TestAppContext) {
         "the close lifts the pause"
     );
     assert!(paused.get() > 0, "the paused tab re-reads the total");
+}
+
+#[gpui_kit::test]
+fn closing_the_shown_tab_clears_the_next_tabs_paused_footer(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    new_tab(cx, &o);
+    {
+        let ms = models(cx, &o);
+        park(cx, &ms[0]);
+        park(cx, &ms[1]);
+        // Both tabs are paused, so a frame left over from the closed tab still says so.
+        let total = ledger(cx, &o);
+        cap_all(cx, &ms, total);
+        assert!(
+            matches!(
+                ms[0].read_with(cx, |m, _| m.auto_load_paused(0)),
+                Some(AutoPause::Total { .. })
+            ),
+            "the next tab is held back by the total"
+        );
+    }
+    let before = drawn_label(cx, &o, "auto-load-paused");
+    assert!(before.is_some(), "the shown tab says it is paused");
+    cx.update_window(o.win, |_, w, cx| {
+        o.shell.update(cx, |s, cx| s.close_tab_at(1, w, cx))
+    })
+    .unwrap();
+    assert_eq!(
+        drawn_label(cx, &o, "auto-load-paused"),
+        None,
+        "the close lifts the pause the next tab shows"
+    );
+    assert!(
+        drawn_label(cx, &o, "fetch-next").is_some(),
+        "the next tab's footer is drawn"
+    );
+}
+
+#[gpui_kit::test]
+fn a_background_fetch_past_the_cap_pauses_the_shown_footer(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    new_tab(cx, &o);
+    let ms = models(cx, &o);
+    park(cx, &ms[0]);
+    park(cx, &ms[1]);
+    let cap = ledger(cx, &o) + 1;
+    cap_all(cx, &ms, cap);
+    assert_eq!(
+        drawn_label(cx, &o, "auto-load-paused"),
+        None,
+        "below the cap"
+    );
+    ms[0].update(cx, |m, cx| {
+        m.fetch_next();
+        cx.notify();
+    });
+    wait_real(cx, "the background fetch", |cx| {
+        ms[0].read_with(cx, |m, _| m.results()[0].store.rows() >= 2_000)
+    });
+    let shown = drawn_label(cx, &o, "auto-load-paused");
+    assert!(
+        shown
+            .as_deref()
+            .is_some_and(|s| s.contains("limit for all results")),
+        "the shown tab says the total paused it: {shown:?}"
+    );
 }
