@@ -1,6 +1,7 @@
 //! The shell command's job and dialog, on a temp home and a temp bundle.
 use crate::scroll_layout::wheel;
 use crate::support::{self, Started, click_id, label_of, present, started, wait_real};
+use dbento_app::palette::{Mode, PaletteCommand};
 use dbento_app::shell_link::{self, ShellLinkAction, ShellLinkPaths};
 use dbento_core::shell_link::{PATH_LINE, link_path};
 use gpui_kit::test::TestWindowExt as _;
@@ -282,5 +283,62 @@ fn close_holds_the_first_focus_and_enter_and_escape_close(cx: &mut TestAppContex
         assert_eq!(focused, Some(true), "before {key}");
         cx.update_window(win, |_, w, cx| w.press(key, cx)).unwrap();
         assert!(!present(cx, win, "shell-link-dialog"), "{key} left it open");
+    }
+}
+
+fn open_commands(cx: &mut TestAppContext, s: &Started, text: &str) {
+    let shell = s.shell.clone();
+    cx.update_window(s.win, |_, w, cx| {
+        shell.update(cx, |sh, cx| sh.open_palette(Mode::Commands, w, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(s.win, |_, w, cx| w.input(text, cx))
+        .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn the_palette_installs_and_removes(cx: &mut TestAppContext) {
+    let l = linkable(cx);
+    let link = link_path(&l.home());
+    open_commands(cx, &l.s, "shell command");
+    support::palette_pick(cx, l.s.win, "Install dbento shell command");
+    wait_real(cx, "the link", |cx| {
+        present(cx, l.s.win, "shell-link-dialog")
+    });
+    assert_eq!(std::fs::read_link(&link).unwrap(), l.cli());
+    close(cx, l.s.win);
+    open_commands(cx, &l.s, "shell command");
+    support::palette_pick(cx, l.s.win, "Remove dbento shell command");
+    wait_real(cx, "the removal", |cx| {
+        present(cx, l.s.win, "shell-link-dialog")
+    });
+    assert!(link.symlink_metadata().is_err());
+}
+
+#[gpui_kit::test]
+fn an_app_without_the_paths_offers_and_runs_nothing(cx: &mut TestAppContext) {
+    let s = started(cx, support::TREE);
+    open_commands(cx, &s, "shell command");
+    let rows = support::palette_rows(cx, s.win);
+    assert!(
+        rows.iter().all(|r| !r.contains("shell command")),
+        "{rows:?}"
+    );
+    cx.update_window(s.win, |_, w, cx| w.press("escape", cx))
+        .unwrap();
+    cx.run_until_parked();
+    let shell = s.shell.clone();
+    for cmd in [
+        PaletteCommand::InstallShellCommand,
+        PaletteCommand::RemoveShellCommand,
+    ] {
+        cx.update_window(s.win, |_, w, cx| {
+            shell.update(cx, |sh, cx| sh.run_palette_command(cmd, w, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(!present(cx, s.win, "shell-link-dialog"), "{cmd:?}");
     }
 }
