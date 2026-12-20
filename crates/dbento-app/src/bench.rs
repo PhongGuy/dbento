@@ -16,10 +16,11 @@ use crate::app::{AppPaths, Services, window_options};
 use crate::bench_driver::{
     BenchConfig, BenchExit, BenchMode, BenchReport, CancelDriver, CancelStep, Driver, STDERR_LOG,
     Step, TabsDriver, TabsSample, TabsStep, WARM_FRAMES, Warmup, bench_connection, closing,
-    end_label,
+    end_label, tab_failure, tab_state,
 };
 use crate::query_tab::QueryTab;
 use crate::results_pane::shown;
+use crate::runner::StatementEnd;
 use crate::shell::Shell;
 use crate::tab_model::TabModel;
 use crate::theme::{self, Appearance};
@@ -319,16 +320,19 @@ fn tabs_frame(
     let shell = b.shell.clone();
     let tabs: Vec<Entity<QueryTab>> = shell.read(cx).tabs().to_vec();
     let models: Vec<Entity<TabModel>> = tabs.iter().map(|t| model(t, cx)).collect();
+    // A tab that failed holds too little, so its samples would mislead; the case ends here.
+    for (t, m) in tabs.iter().zip(&models) {
+        let m = m.read(cx);
+        if let Some(why) = tab_failure(m.error(), first_end(m)) {
+            return Err(format!("tab {:?}: {why}", t.read(cx).title()));
+        }
+    }
     let idle = models.iter().all(|m| tab_idle(m.read(cx)));
     match b.tabs.on_frame(tabs.len(), idle) {
         TabsStep::Wait => {}
         TabsStep::Pump => {
             for m in &models {
-                m.update(cx, |m, cx| {
-                    if m.scroll_load(0).is_some() {
-                        m.load_on_scroll(0, cx);
-                    }
-                });
+                m.update(cx, |m, cx| m.load_on_scroll(0, cx));
             }
         }
         TabsStep::Sample(phase) => {
@@ -339,6 +343,14 @@ fn tabs_frame(
                 open: tabs.len(),
                 rss_anon_kib,
                 ledger_bytes,
+                tabs: models
+                    .iter()
+                    .map(|m| {
+                        let m = m.read(cx);
+                        let rows = m.results().first().map_or(0, |r| r.store.rows());
+                        tab_state(rows, first_end(m))
+                    })
+                    .collect(),
             });
         }
         TabsStep::Open => {
@@ -376,12 +388,14 @@ fn tabs_frame(
     Ok(false)
 }
 
-// Nothing more loads by itself: the tab failed, its first result ended, or a gate paused it.
-// A tab with no result yet is still starting.
+fn first_end(m: &TabModel) -> Option<&StatementEnd> {
+    m.results().first()?.store.end()
+}
+
+// Nothing more loads by itself: the first result ended or a gate paused it. A result ends before
+// its session settles, and closing a tab still running would ask, so the run must be over too.
 fn tab_idle(m: &TabModel) -> bool {
-    m.error().is_some()
-        || m.results().first().is_some_and(|r| r.store.end().is_some())
-        || m.auto_load_paused(0).is_some()
+    !m.running() && (first_end(m).is_some() || m.auto_load_paused(0).is_some())
 }
 
 fn ms(d: Duration) -> f64 {

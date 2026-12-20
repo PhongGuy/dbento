@@ -329,6 +329,24 @@ pub struct TabsSample {
     pub rss_anon_kib: u64,
     /// The result ledger's bytes.
     pub ledger_bytes: u64,
+    /// What each open tab holds, in tab order, as [`tab_state`] words it.
+    #[serde(default)]
+    pub tabs: Vec<String>,
+}
+
+/// Why a tab did not load as asked: its session error, or a first result that failed or was
+/// stopped. `None` while it loads, waits at a gate or ended well.
+pub fn tab_failure(error: Option<&str>, end: Option<&StatementEnd>) -> Option<String> {
+    error.map(str::to_owned).or_else(|| {
+        end.filter(|e| matches!(e, StatementEnd::Failed(_) | StatementEnd::Stopped { .. }))
+            .map(end_label)
+    })
+}
+
+/// A settled tab's rows and how it ended: "N rows Complete", or "N rows paused" without an end.
+pub fn tab_state(rows: u64, end: Option<&StatementEnd>) -> String {
+    let end = end.map_or_else(|| "paused".to_owned(), end_label);
+    format!("{rows} rows {end}")
 }
 
 /// What a bench run measures.
@@ -362,7 +380,7 @@ pub struct BenchConfig {
     /// Tabs mode: how many close-half and reopen cycles to run.
     #[serde(default)]
     pub cycles: usize,
-    /// Tabs mode: the total results cap to set, or none for no cap.
+    /// Tabs mode: the total results cap to set; `None` keeps the app's default cap.
     #[serde(default)]
     pub total_cap_bytes: Option<u64>,
 }

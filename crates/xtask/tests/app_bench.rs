@@ -237,3 +237,15 @@ fn a_tabs_report_prints_one_line_per_sample() {
         "samples default to none"
     );
 }
+#[test]
+fn a_tabs_line_shows_what_each_open_tab_holds() {
+    let mut r = report("tabs_wide_pg_2");
+    let sample = r#"{"phase":"fill","open":2,"rss_anon_kib":1024,"ledger_bytes":1048576,"tabs":["100000 rows Complete","42 rows paused"]}"#;
+    r.samples = vec![serde_json::from_str(sample).unwrap()];
+    assert_eq!(
+        tabs_lines(&r),
+        [
+            "tabs_wide_pg_2 fill open 2 rss_anon 1.0 MiB ledger 1.0 MiB tabs [100000 rows Complete, 42 rows paused]"
+        ]
+    );
+}

@@ -150,6 +150,8 @@ pub struct TabsRow {
     pub open: usize,
     pub rss_anon_kib: u64,
     pub ledger_bytes: u64,
+    #[serde(default)]
+    pub tabs: Vec<String>,
 }
 
 /// One measure of one case against its limit.
@@ -261,15 +263,21 @@ pub fn ceiling_line(r: &AppReport) -> String {
     )
 }
 
-/// One line per tabs sample: the phase, tabs open, RssAnon and the results ledger in MiB.
+/// One line per tabs sample: the phase, tabs open, RssAnon and the results ledger in MiB, then
+/// each open tab's rows and end.
 pub fn tabs_lines(r: &AppReport) -> Vec<String> {
     r.samples
         .iter()
         .map(|s| {
             let rss = s.rss_anon_kib as f64 / 1024.0;
             let ledger = s.ledger_bytes as f64 / f64::from(1u32 << 20);
+            let tabs = if s.tabs.is_empty() {
+                String::new()
+            } else {
+                format!(" tabs [{}]", s.tabs.join(", "))
+            };
             format!(
-                "{} {} open {} rss_anon {rss:.1} MiB ledger {ledger:.1} MiB",
+                "{} {} open {} rss_anon {rss:.1} MiB ledger {ledger:.1} MiB{tabs}",
                 r.case, s.phase, s.open
             )
         })

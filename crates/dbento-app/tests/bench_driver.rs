@@ -1,6 +1,7 @@
 use dbento_app::bench_driver::{
     BenchConfig, BenchMode, BenchReport, CancelDriver, CancelStep, Driver, SETTLE_FRAMES, Step,
     TabsDriver, TabsSample, TabsStep, WARM_FRAMES, Warmup, bench_connection, closing, end_label,
+    tab_failure, tab_state,
 };
 use dbento_app::runner::{StatementEnd, StopReason};
 use std::time::{Duration, Instant};
@@ -366,9 +367,39 @@ fn a_tabs_job_parses_and_old_jobs_still_do() {
             open: 2,
             rss_anon_kib: 4096,
             ledger_bytes: 1 << 20,
+            tabs: vec!["100000 rows Complete".into()],
         }],
         ..BenchReport::default()
     };
     let back: BenchReport = serde_json::from_slice(&serde_json::to_vec(&r).unwrap()).unwrap();
     assert_eq!(back.samples, r.samples);
+}
+
+#[test]
+fn a_tab_fails_on_a_session_error_a_failed_statement_or_a_stop() {
+    let failed = StatementEnd::Failed(dbento_core::ExecuteError::database("42P01", "no wide"));
+    let lost = StatementEnd::Stopped {
+        rows: 3,
+        reason: StopReason::Lost,
+    };
+    assert_eq!(
+        tab_failure(Some("refused"), None).as_deref(),
+        Some("refused")
+    );
+    assert_eq!(
+        tab_failure(None, Some(&failed)).as_deref(),
+        Some("Failed: no wide (42P01)")
+    );
+    assert_eq!(
+        tab_failure(None, Some(&lost)).as_deref(),
+        Some("Stopped: lost")
+    );
+    assert_eq!(tab_failure(None, None), None, "still loading or paused");
+    assert_eq!(tab_failure(None, Some(&StatementEnd::Skipped)), None);
+}
+
+#[test]
+fn a_tab_state_names_its_rows_and_end() {
+    assert_eq!(tab_state(42, None), "42 rows paused");
+    assert_eq!(tab_state(0, Some(&StatementEnd::Skipped)), "0 rows Skipped");
 }
