@@ -7,6 +7,7 @@ use pg_query::NodeEnum;
 use pg_query::protobuf::{KeywordKind, ScanToken, Token};
 
 use super::{ParamError, ParamName, Placeholder, gaps};
+use crate::parse_stack::with_pg_tree;
 
 /// The most parameters one Bind message can carry; a larger `$n` is left to the server.
 const MAX_PARAMS: u32 = u16::MAX as u32;
@@ -234,9 +235,11 @@ fn joins_dollar(t: &ScanToken) -> bool {
 /// Only queries and DML take parameters: one statement that is a SELECT (VALUES, TABLE and
 /// WITH included), INSERT, UPDATE, DELETE or MERGE, or an EXPLAIN of one.
 fn takes_params(sent: &str) -> bool {
-    let Ok(parsed) = pg_query::parse(sent, pg_query::ParserOptions::DEFAULT) else {
-        return false;
-    };
+    with_pg_tree(sent, tree_takes_params).unwrap_or(false)
+}
+
+/// `takes_params` of a parsed script.
+fn tree_takes_params(parsed: &pg_query::ParseResult) -> bool {
     let [stmt] = parsed.protobuf.stmts.as_slice() else {
         return false;
     };

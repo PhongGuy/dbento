@@ -18,7 +18,7 @@ use sqlparser::{
 
 use crate::{
     Engine, RelationRef,
-    parse_stack::{on_parse_stack, parse_sql},
+    parse_stack::{on_parse_stack, parse_sql, with_pg_tree},
     tsql::{TsqlKind, tsql_tokens},
 };
 
@@ -51,7 +51,11 @@ pub fn single_source(
 /// Postgres: the top-level SelectStmt must have one RangeVar in FROM, and the whole tree
 /// must hold no subquery, function or join; the parser has already folded unquoted names.
 fn pg_source(sql: &str) -> Option<RelationRef> {
-    let parsed = pg_query::parse(sql, pg_query::ParserOptions::DEFAULT).ok()?;
+    with_pg_tree(sql, pg_tree_source).flatten()
+}
+
+/// `pg_source` of a parsed script.
+fn pg_tree_source(parsed: &pg_query::ParseResult) -> Option<RelationRef> {
     let [raw] = parsed.protobuf.stmts.as_slice() else {
         return None;
     };
