@@ -12,6 +12,12 @@ mod export;
 pub use export::*;
 #[cfg(test)]
 mod export_tests;
+#[cfg(test)]
+mod read_tests;
+mod tuning_log;
+pub use tuning_log::*;
+#[cfg(test)]
+mod tuning_log_tests;
 
 /// Rows a query returns when the AI names no row limit.
 pub const DEFAULT_ROWS: u64 = 100;
@@ -241,11 +247,100 @@ pub enum SavePolicyError {
     },
 }
 
+/// Reading the policy strictly failed.
+#[non_exhaustive]
+#[derive(Debug, thiserror::Error)]
+pub enum ReadPolicyError {
+    /// Opening or reading the file failed for a reason other than its absence.
+    #[error("cannot read the AI policy {}: {source}", path.display())]
+    Io {
+        /// The policy file being read.
+        path: PathBuf,
+        /// What went wrong.
+        source: std::io::Error,
+    },
+    /// The path names something other than a regular file, such as a folder or a FIFO.
+    #[error("the AI policy {} is not a regular file", path.display())]
+    NotAFile {
+        /// The policy file being read.
+        path: PathBuf,
+    },
+    /// The file is larger than any policy this build writes.
+    #[error("the AI policy {} is too large to read", path.display())]
+    TooLarge {
+        /// The policy file being read.
+        path: PathBuf,
+    },
+    /// The file is not JSON, lacks its version, or holds a field of the wrong type.
+    #[error("the AI policy {} is malformed: {message}", path.display())]
+    Malformed {
+        /// The policy file being read.
+        path: PathBuf,
+        /// The parser's description of the problem.
+        message: String,
+    },
+    /// The file is a version this build does not read.
+    #[error("the AI policy {} is version {found}, not {VERSION}", path.display())]
+    Version {
+        /// The policy file being read.
+        path: PathBuf,
+        /// The version the file declares.
+        found: u64,
+    },
+}
+
 impl AiTuningPolicy {
+    /// Reads the policy at `path`, following a symlink. A missing file is the empty policy;
+    /// any other file that is not a usable version 1 policy is an error. Unknown fields are
+    /// ignored.
+    pub fn read(path: &Path) -> Result<AiTuningPolicy, ReadPolicyError> {
+        let io = |source: std::io::Error| ReadPolicyError::Io {
+            path: path.to_path_buf(),
+            source,
+        };
+        let file = match open_no_block(path, true) {
+            Ok(Some(file)) => file,
+            Ok(None) => return Ok(AiTuningPolicy::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+                return Err(ReadPolicyError::NotAFile {
+                    path: path.to_path_buf(),
+                });
+            }
+            Err(e) => return Err(io(e)),
+        };
+        let mut bytes = Vec::new();
+        file.take(MAX_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(io)?;
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            return Err(ReadPolicyError::TooLarge {
+                path: path.to_path_buf(),
+            });
+        }
+        let raw: RawFile =
+            serde_json::from_slice(&bytes).map_err(|e| ReadPolicyError::Malformed {
+                path: path.to_path_buf(),
+                message: e.to_string(),
+            })?;
+        if raw.v != VERSION {
+            return Err(ReadPolicyError::Version {
+                path: path.to_path_buf(),
+                found: raw.v,
+            });
+        }
+        Ok(AiTuningPolicy {
+            workspaces: raw
+                .workspaces
+                .into_iter()
+                .map(|(dir, w)| (dir, WorkspacePolicy::from(w)))
+                .collect(),
+        })
+    }
+
     /// Reads the policy at `path`. A missing, unreadable, oversized, malformed or other-version
     /// file is the empty policy, so every workspace is off; unknown fields are ignored.
     pub fn load(path: &Path) -> AiTuningPolicy {
-        read_file(path).unwrap_or_default()
+        AiTuningPolicy::read(path).unwrap_or_default()
     }
 
     /// The settings for the workspace at `dir` (callers pass the canonical path).
@@ -295,25 +390,34 @@ impl AiTuningPolicy {
     }
 }
 
-/// Reads and checks the file; `None` for anything that is not a usable version 1 policy.
-fn read_file(path: &Path) -> Option<AiTuningPolicy> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(MAX_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return None;
+/// Opens `path` read-only, `None` when it does not exist. A handle that is not a regular file
+/// is an `InvalidInput` error. O_NONBLOCK keeps a FIFO from stalling the open before that check
+/// rejects it; `follow: false` also refuses a symlink.
+pub(crate) fn open_no_block(path: &Path, follow: bool) -> std::io::Result<Option<std::fs::File>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let nofollow = if follow { 0 } else { libc::O_NOFOLLOW };
+        options.custom_flags(libc::O_NONBLOCK | nofollow);
     }
-    let raw: RawFile = serde_json::from_slice(&bytes).ok()?;
-    (raw.v == VERSION).then(|| AiTuningPolicy {
-        workspaces: raw
-            .workspaces
-            .into_iter()
-            .map(|(dir, w)| (dir, WorkspacePolicy::from(w)))
-            .collect(),
-    })
+    let not_a_file = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file");
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // Windows refuses to open a folder at all, so classify it before reporting the error.
+        #[cfg(not(unix))]
+        Err(_) if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) => {
+            let _ = follow;
+            return Err(not_a_file());
+        }
+        Err(e) => return Err(e),
+    };
+    if !file.metadata()?.file_type().is_file() {
+        return Err(not_a_file());
+    }
+    Ok(Some(file))
 }
 
 // The file's shape. Every field but `v` may be missing, and unknown fields are ignored, so a

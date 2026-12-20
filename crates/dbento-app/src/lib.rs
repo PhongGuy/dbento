@@ -5,6 +5,7 @@
 #![warn(clippy::wildcard_enum_match_arm)]
 
 pub mod ai_check;
+pub mod ai_settings;
 pub mod app;
 pub mod approvals;
 pub mod approvals_panel;

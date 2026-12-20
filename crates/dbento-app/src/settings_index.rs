@@ -20,17 +20,20 @@ pub enum SettingsPage {
     Results,
     /// The keymap file and every command.
     Keyboard,
+    /// What an AI client may tune about its own MCP limits.
+    Ai,
     /// The update checks.
     Updates,
 }
 
 impl SettingsPage {
     /// Every page, in sidebar order.
-    pub const ALL: [SettingsPage; 5] = [
+    pub const ALL: [SettingsPage; 6] = [
         SettingsPage::Appearance,
         SettingsPage::Fonts,
         SettingsPage::Results,
         SettingsPage::Keyboard,
+        SettingsPage::Ai,
         SettingsPage::Updates,
     ];
 
@@ -41,6 +44,7 @@ impl SettingsPage {
             SettingsPage::Fonts => "fonts",
             SettingsPage::Results => "results",
             SettingsPage::Keyboard => "keyboard",
+            SettingsPage::Ai => "ai",
             SettingsPage::Updates => "updates",
         }
     }
@@ -52,6 +56,7 @@ impl SettingsPage {
             SettingsPage::Fonts => "Fonts",
             SettingsPage::Results => "Results",
             SettingsPage::Keyboard => "Keyboard",
+            SettingsPage::Ai => "AI",
             SettingsPage::Updates => "Updates",
         }
     }
@@ -63,6 +68,9 @@ impl SettingsPage {
             SettingsPage::Fonts => "Typefaces and sizes for the interface, editor and grids.",
             SettingsPage::Results => "How result grids load their rows.",
             SettingsPage::Keyboard => "Every command and the keys bound to it.",
+            SettingsPage::Ai => {
+                "What an AI client may change about its own MCP limits in this workspace."
+            }
             SettingsPage::Updates => "How Dbento finds new versions.",
         }
     }
@@ -74,6 +82,7 @@ impl SettingsPage {
             SettingsPage::Fonts => Icons::FileText,
             SettingsPage::Results => Icons::Rows3,
             SettingsPage::Keyboard => Icons::Key,
+            SettingsPage::Ai => Icons::Bot,
             SettingsPage::Updates => Icons::Download,
         }
     }
@@ -163,6 +172,58 @@ pub const ENTRIES: &[SettingEntry] = &[
         label: "Problems",
         description: "What was wrong with the keymap file when it was last read.",
         keywords: &["errors", "warnings", "keymap", "invalid"],
+    },
+    SettingEntry {
+        key: "ai-tuning",
+        page: SettingsPage::Ai,
+        label: "Let the AI tune its limits",
+        description: "Within your ceilings, an AI client may change its own query limits for its session.",
+        keywords: &["mcp", "ai", "tune", "limits", "set_limits", "enable"],
+    },
+    SettingEntry {
+        key: "ai-ceilings",
+        page: SettingsPage::Ai,
+        label: "Ceilings",
+        description: "How far the AI may raise each limit.",
+        keywords: &[
+            "mcp", "limits", "rows", "bytes", "budget", "cell", "max", "ceiling",
+        ],
+    },
+    SettingEntry {
+        key: "ai-locks",
+        page: SettingsPage::Ai,
+        label: "Locks",
+        description: "A locked limit stays as it is. The timeout and production connections can only be tightened.",
+        keywords: &["mcp", "lock", "timeout", "production", "red", "tighten"],
+    },
+    SettingEntry {
+        key: "ai-log",
+        page: SettingsPage::Ai,
+        label: "Change log",
+        description: "What the AI tried to change, newest first.",
+        keywords: &["mcp", "audit", "history", "tuning", "log"],
+    },
+    SettingEntry {
+        key: "ai-reset",
+        page: SettingsPage::Ai,
+        label: "Reset tuned values",
+        description: "Voids every value the AI has tuned in this workspace.",
+        keywords: &["mcp", "reset", "limits", "clear"],
+    },
+    SettingEntry {
+        key: "ai-safety",
+        page: SettingsPage::Ai,
+        label: "Always enforced",
+        description: "Read-only sessions, write approval, hidden columns and the AI login cannot be tuned.",
+        keywords: &[
+            "mcp",
+            "safety",
+            "read-only",
+            "approval",
+            "hidden",
+            "login",
+            "locked",
+        ],
     },
     SettingEntry {
         key: "check-updates",

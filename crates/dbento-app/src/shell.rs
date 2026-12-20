@@ -49,6 +49,7 @@ use gpui_kit::{
 };
 
 use crate::ai_check::{AiCheck, ai_check_ask, ask_ai_password, check_ai_access};
+use crate::ai_settings::AiPageContext;
 use crate::app::{
     BrowseSaved, PIN_EPOCH, RecentFile, SavedState, Services, SortSaved, TabState, TableState,
     WindowState, WorkspaceSession, recent_status,
@@ -6326,7 +6327,8 @@ impl Shell {
         if self.closing || self.settings_view.is_some() || window.has_active_dialog(cx) {
             return;
         }
-        let view = cx.new(|cx| SettingsView::new(window, cx));
+        let ai = AiPageContext::new(self.services.paths.clone(), self.workspace.clone());
+        let view = cx.new(|cx| SettingsView::with_ai(Some(ai), window, cx));
         let events = cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
             SettingsViewEvent::Close => {
                 if this.settings_view.take().is_some() {
