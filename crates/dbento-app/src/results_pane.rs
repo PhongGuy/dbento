@@ -300,11 +300,11 @@ pub fn fetch_all_label(total: Option<u64>) -> String {
     }
 }
 
-/// The notice a continuation whose sort cannot page by key shows: it re-read the browse from
+/// The notice a continuation that cannot page by key shows: it re-read the browse from
 /// the start and dropped the `rows` already loaded.
 pub fn skip_notice(rows: u64) -> String {
     format!(
-        "This sort cannot continue by key, so Dbento re-read the table from the start and skipped the {} rows already loaded; rows changed since may repeat or be missed.",
+        "This browse cannot continue by key, so Dbento re-read the table from the start and skipped the {} rows already loaded; rows changed since may repeat or be missed.",
         group_digits(rows)
     )
 }

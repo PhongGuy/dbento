@@ -182,7 +182,7 @@ fn pg_browse(
 fn the_skip_notice_reads_as_the_spec_says() {
     assert_eq!(
         skip_notice(1_000),
-        "This sort cannot continue by key, so Dbento re-read the table from the start and skipped the 1,000 rows already loaded; rows changed since may repeat or be missed."
+        "This browse cannot continue by key, so Dbento re-read the table from the start and skipped the 1,000 rows already loaded; rows changed since may repeat or be missed."
     );
 }
 
