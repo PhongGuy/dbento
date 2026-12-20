@@ -1,4 +1,4 @@
-//! Pages a sorted browse by key as the grid does, so a test can compare it with one full run.
+//! Pages a browse by key as the grid does, so a test can compare it with one full run.
 use super::Cell;
 use dbento_core::{
     Browse, BrowseError, CellRef, EditTarget, Keyset, Limits, Session, SortValue, browse_sql,
@@ -48,9 +48,9 @@ pub async fn typed_rows(s: &mut Session, sql: &str, cap: Option<u64>) -> Vec<Vec
     out
 }
 
-/// The cursor after `row` of a browse of `target` sorted on `column`: the row's sort value and
-/// identity parts, typed as delivered. The browse selects the locators, then the columns.
-pub fn cursor(target: &EditTarget, row: &[Typed], column: &str) -> Option<Keyset> {
+/// The cursor after `row` of a browse of `target`: the row's identity parts and, sorted on
+/// `column`, its sort value, typed as delivered. The browse selects the locators, then the columns.
+pub fn cursor(target: &EditTarget, row: &[Typed], column: Option<&str>) -> Option<Keyset> {
     let names: Vec<&str> = target
         .locators()
         .iter()
@@ -71,7 +71,10 @@ pub fn cursor(target: &EditTarget, row: &[Typed], column: &str) -> Option<Keyset
         .iter()
         .map(|k| Some((k.clone(), typed(k)?)))
         .collect::<Option<Vec<_>>>()?;
-    Some(Keyset::sorted(typed(column)?, key))
+    Some(match column {
+        Some(column) => Keyset::sorted(typed(column)?, key),
+        None => Keyset::new(key),
+    })
 }
 
 /// `browse` read `cap` rows at a time, each page after the cursor of the previous page's last row.
@@ -81,12 +84,7 @@ pub async fn paged(
     browse: &Browse,
     cap: u64,
 ) -> Result<Paged, BrowseError> {
-    let column = browse
-        .sort
-        .as_ref()
-        .expect("a sorted browse")
-        .column
-        .clone();
+    let column = browse.sort.as_ref().map(|s| s.column.as_str());
     let mut rows: Vec<Vec<Typed>> = Vec::new();
     let mut null_cursors = 0;
     let mut next = browse.clone();
@@ -98,7 +96,7 @@ pub async fn paged(
             return Ok(Paged { rows, null_cursors });
         }
         let last = rows.last().expect("a full page has rows");
-        let after = cursor(target, last, &column).expect("the last row gives a cursor");
+        let after = cursor(target, last, column).expect("the last row gives a cursor");
         if after.value() == Some(&SortValue::Null) {
             null_cursors += 1;
         }

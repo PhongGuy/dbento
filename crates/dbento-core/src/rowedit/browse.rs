@@ -2,7 +2,7 @@
 //! one sort column and, past a parked page, a keyset continuation.
 
 use super::sql::pg_hex;
-use super::{EditTarget, EditValue, RowKey};
+use super::{EditTarget, EditValue};
 use crate::Engine;
 use crate::introspect::{quote_ident, quote_literal};
 use crate::ranges::statement_ranges;
@@ -45,7 +45,8 @@ impl Browse {
 }
 
 /// Where the last row already loaded stands: its key on an unsorted browse, its sort value
-/// and key on a sorted one. The browse resumes after it.
+/// and key on a sorted one. Each value keeps the storage class it was delivered with, since
+/// SQLite orders a number and the same digits as text apart. The browse resumes after it.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Keyset {
@@ -54,7 +55,7 @@ pub struct Keyset {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Cursor {
-    Key(RowKey),
+    Key(Vec<(String, SortValue)>),
     Sorted {
         value: SortValue,
         key: Vec<(String, SortValue)>,
@@ -62,8 +63,8 @@ enum Cursor {
 }
 
 impl Keyset {
-    /// A continuation of an unsorted browse after the row keyed `key`.
-    pub fn new(key: RowKey) -> Self {
+    /// A continuation of an unsorted browse after the row whose identity columns hold `key`.
+    pub fn new(key: Vec<(String, SortValue)>) -> Self {
         Self {
             cursor: Cursor::Key(key),
         }
@@ -78,7 +79,7 @@ impl Keyset {
     }
 
     /// The key rows must follow; None on a sorted cursor.
-    pub fn key(&self) -> Option<&RowKey> {
+    pub fn key(&self) -> Option<&[(String, SortValue)]> {
         match &self.cursor {
             Cursor::Key(key) => Some(key),
             Cursor::Sorted { .. } => None,
@@ -137,8 +138,9 @@ pub enum BrowseError {
         column: String,
     },
     /// The cursor does not fit the browse: the wrong kind for its sort, a key that does not
-    /// name the identity columns in order, a NULL key part, a target without a stable key, or
-    /// an engine whose NULL placement is unknown.
+    /// name the identity columns in order, a NULL key part, a target without a stable key, an
+    /// engine whose NULL placement is unknown, or, unsorted on an engine other than SQLite, a
+    /// key part with no literal.
     #[error("the browse cannot continue from this cursor by key")]
     Keyset,
     /// A sort or key column's value cannot be written exactly into SQL, so the browse cannot
@@ -302,7 +304,8 @@ pub fn keyset_fits(target: &EditTarget, browse: &Browse) -> Result<(), BrowseErr
 
 /// The condition past the keyset: a sorted cursor on a sorted browse goes to
 /// [`sorted::sorted_condition`]; an unsorted one gives `(k1, k2) > (l1, l2)`, refused unless
-/// the target has a stable key and the key names its identity columns in order with plain values.
+/// the target has a stable key and the key names its identity columns in order, each with a
+/// value [`key_literal`] can write.
 fn keyset_condition(
     target: &EditTarget,
     browse: &Browse,
@@ -313,7 +316,7 @@ fn keyset_condition(
         (Cursor::Sorted { value, key }, Some(sort)) => {
             return sorted::sorted_condition(target, sort, value, key);
         }
-        (Cursor::Key(key), None) => key.values(),
+        (Cursor::Key(key), None) => key,
         _ => return Err(BrowseError::Keyset),
     };
     let named = pairs.iter().map(|(c, _)| c).eq(target.identity());
@@ -323,8 +326,7 @@ fn keyset_condition(
     let literals = pairs
         .iter()
         .map(|(c, v)| key_literal(target, c, v))
-        .collect::<Option<Vec<_>>>()
-        .ok_or(BrowseError::Keyset)?;
+        .collect::<Result<Vec<_>, _>>()?;
     let columns: Vec<String> = pairs.iter().map(|(c, _)| quote_ident(engine, c)).collect();
     Ok(format!(
         "({}) > ({})",
@@ -333,20 +335,31 @@ fn keyset_condition(
     ))
 }
 
-/// The literal an unsorted cursor writes for key part `column`: [`literal`], except that a
-/// MySQL integer or decimal key part takes a bare number, and None for any other value there.
-fn key_literal(target: &EditTarget, column: &str, value: &EditValue) -> Option<String> {
-    let exact = target.engine() == Engine::Mysql
+/// The literal an unsorted cursor writes for key part `column`. SQLite takes the sorted
+/// cursor's literal, which keeps the storage class; elsewhere the column's type decides, so a
+/// number and its text are written alike: quoted, or bare on a MySQL integer or decimal.
+fn key_literal(
+    target: &EditTarget,
+    column: &str,
+    value: &SortValue,
+) -> Result<String, BrowseError> {
+    let engine = target.engine();
+    if engine == Engine::Sqlite {
+        return sorted::sort_literal(target, value, column)?.ok_or(BrowseError::Keyset);
+    }
+    let exact = engine == Engine::Mysql
         && target
             .column(column)
             .is_some_and(sorted::mysql_exact_number);
-    if !exact {
-        return literal(target.engine(), value);
-    }
-    let EditValue::Text(t) = value else {
-        return None;
+    let written = match value {
+        SortValue::Number(t) | SortValue::Text(t) if exact => {
+            (sorted::exact_number_ok(t) && t.len() <= sorted::MAX_LITERAL).then(|| t.clone())
+        }
+        SortValue::Number(t) | SortValue::Text(t) => Some(quote_literal(engine, t)),
+        SortValue::Bytes(b) if !exact => literal(engine, &EditValue::Bytes(b.clone())),
+        SortValue::Bytes(_) | SortValue::Null => None,
     };
-    (sorted::exact_number_ok(t) && t.len() <= sorted::MAX_LITERAL).then(|| t.clone())
+    written.ok_or(BrowseError::Keyset)
 }
 
 /// An untyped literal for `value`, so the server resolves it against the column's type; None

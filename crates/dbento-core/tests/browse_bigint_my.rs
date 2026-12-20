@@ -1,10 +1,11 @@
 //! Integer and decimal keys beyond 2^53 on MySQL and MariaDB: a browse continued by key, a key
 //! filter and a staged edit each reach exactly the rows of that key, never a neighbour that
 //! compares equal to it as a double.
-use crate::support::paging::{Typed, page_all, typed_rows};
+use crate::support::paging::{Typed, cursor, page_all, typed_rows};
 use crate::support::{Cell, MyFixture, my_fixtures, row_key, val};
 use dbento_core::{
-    Browse, Change, EditTarget, EditValue, Engine, Keyset, SessionOptions, browse_sql, key_filter,
+    Browse, Change, EditTarget, EditValue, Engine, Keyset, SessionOptions, SortValue, browse_sql,
+    key_filter,
 };
 
 /// Keys clustered just above 2^53, where neighbours share one double, and at the type's ends.
@@ -153,14 +154,8 @@ async fn unsorted_mismatch(
         if n < cap || read.len() > expected * 2 {
             break;
         }
-        let last = read.last().unwrap();
-        let pairs: Vec<(&str, EditValue)> = target
-            .identity()
-            .iter()
-            .map(String::as_str)
-            .zip(last.iter().map(|v| val(v)))
-            .collect();
-        next = Browse::default().with_after(Keyset::new(row_key(&pairs)));
+        let after = cursor(target, page.last().unwrap(), None).expect("a key cursor");
+        next = Browse::default().with_after(after);
     }
     (read != full).then(|| format!("{label}: paged {read:?}\n  full {full:?}"))
 }
@@ -230,10 +225,11 @@ async fn mysql_a_composite_bigint_continuation_walks_the_primary_key_in_order() 
     for (label, fx) in my_fixtures("").await {
         setup(&fx).await;
         let t = fx.target("bp").await;
-        let key = row_key(&[
-            ("a", val("9007199254740993")),
-            ("b", val("9007199254740993")),
-        ]);
+        let part = |c: &str| {
+            let v = "9007199254740993".to_owned();
+            (c.to_owned(), SortValue::Number(v))
+        };
+        let key = vec![part("a"), part("b")];
         let sql = browse_sql(&t, &Browse::default().with_after(Keyset::new(key))).unwrap();
         let plan = fx
             .db

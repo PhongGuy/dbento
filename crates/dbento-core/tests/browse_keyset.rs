@@ -1,9 +1,9 @@
 //! Browse order ends with the row key; a keyset continues an unsorted browse after its
 //! last key; a batch drops its first rows.
 
-use crate::support::{Cell, pg_fixture, row_key, run, sqlite_fixture, text, val};
+use crate::support::{Cell, pg_fixture, run, sqlite_fixture, text};
 use dbento_core::{
-    Browse, BrowseError, EditValue, Keyset, Limits, SessionOptions, Sort, browse_sql,
+    Browse, BrowseError, Keyset, Limits, SessionOptions, Sort, SortValue, browse_sql,
 };
 
 const LITE: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, g INTEGER, v TEXT); \
@@ -25,8 +25,15 @@ const PG: &str = "CREATE TABLE t(id int PRIMARY KEY, g int, v text); \
 fn sorted(column: &str, descending: bool) -> Browse {
     Browse::new(None, Some(Sort::new(column, descending)))
 }
-fn after(p: &[(&str, EditValue)]) -> Keyset {
-    Keyset::new(row_key(p))
+fn after(p: &[(&str, SortValue)]) -> Keyset {
+    Keyset::new(
+        p.iter()
+            .map(|(c, v)| ((*c).to_owned(), v.clone()))
+            .collect(),
+    )
+}
+fn val(s: &str) -> SortValue {
+    SortValue::Text(s.to_owned())
 }
 fn firsts(rows: &[Vec<Cell>]) -> Vec<Cell> {
     rows.iter().map(|r| r[0].clone()).collect()
@@ -107,7 +114,7 @@ async fn a_keyset_continues_an_unsorted_browse_after_its_last_key() {
     for refused in [
         sorted("g", false).with_after(k.clone()),
         Browse::default().with_after(after(&[("g", val("1"))])),
-        Browse::default().with_after(after(&[("id", EditValue::Null)])),
+        Browse::default().with_after(after(&[("id", SortValue::Null)])),
     ] {
         assert_eq!(
             browse_sql(&t, &refused),
