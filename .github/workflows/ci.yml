@@ -1,9 +1,10 @@
-# The gate on every push to master and every pull request. The Linux job runs what
-# `make check` runs locally, with a locked Cargo.lock, and also cross-checks Windows and checks
-# icons, notices and the release scripts. macOS runs clippy and the core tests that need no
-# container. A third job checks each engine feature of the core and its shells on its own, and
-# a fourth drives the app through the headless gpui-pilot scenarios. A fifth builds on Windows and runs
-# the updater tests there, the only place its Windows code runs.
+# The gate on every push to master and every pull request. The Linux job runs what `make check`
+# runs locally, with a locked Cargo.lock, and also cross-checks Windows and checks icons,
+# notices and the release scripts. macOS runs clippy and the core's ProxyCommand and shell
+# command tests, which need no container. A third job checks each engine feature of the core
+# and its shells on its own, and a fourth drives the app through the headless gpui-pilot
+# scenarios. A fifth builds on Windows and runs the updater tests there, the only place its
+# Windows code runs.
 name: CI
 
 on:
