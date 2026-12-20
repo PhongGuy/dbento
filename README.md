@@ -351,7 +351,7 @@ A release holds these files, where `<v>` is the version. Each one also has a cop
 xattr -dr com.apple.quarantine /Applications/Dbento.app
 ```
 
-The app carries the `dbento` command. "Install dbento shell command" in the command palette (Cmd+P) links it to `~/.local/bin/dbento` and shows the line to add to your shell's startup file if that folder is not on your `PATH`. It refuses to replace anything Dbento did not put there. "Remove dbento shell command" takes the link away. Updates to the app update the command too.
+The app carries the `dbento` command. "Install dbento shell command" in the command palette (Cmd+P) links it to `~/.local/bin/dbento` and shows the line to add to your shell's startup file if that folder is not on your `PATH`. It replaces only a link the app made, so a `dbento` from `make install` or anywhere else is left alone. "Remove dbento shell command" takes the link away. Updates to the app update the command too.
 
 **Windows:** the installer and `dbento.exe` are not code-signed, so SmartScreen warns about an unknown publisher; choose "More info", then "Run anyway". The Windows build includes Postgres, SQLite, MySQL and MariaDB, and SQL Server; DuckDB, libSQL, MongoDB, SurrealDB, Redis, DynamoDB and S3 are Linux and macOS only for now.
 

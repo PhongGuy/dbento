@@ -79,8 +79,8 @@ pub enum InstallLinkError {
         .0.display()
     )]
     WritableByOthers(PathBuf),
-    /// Something Dbento did not create has the link's name.
-    #[error("{}{} was not created by Dbento, so it was left alone", .path.display(), links_to(.target.as_deref()))]
+    /// Something other than a link the app made has the link's name.
+    #[error("{}{} is not a link the Dbento app made, so it was left alone", .path.display(), links_to(.target.as_deref()))]
     Foreign {
         /// The link's path.
         path: PathBuf,
@@ -104,8 +104,8 @@ pub enum RemoveLinkError {
     /// The home folder is unknown or not an absolute path.
     #[error("no home folder was found")]
     NoHome,
-    /// Something Dbento did not create has the link's name.
-    #[error("{}{} was not created by Dbento, so it was left alone", .path.display(), links_to(.target.as_deref()))]
+    /// Something other than a link the app made has the link's name.
+    #[error("{}{} is not a link the Dbento app made, so it was left alone", .path.display(), links_to(.target.as_deref()))]
     Foreign {
         /// The link's path.
         path: PathBuf,

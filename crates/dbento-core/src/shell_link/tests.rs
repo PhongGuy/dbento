@@ -160,7 +160,7 @@ fn a_refusal_names_the_path_and_where_it_links() {
     assert_eq!(
         install(&exe, &fx.home).unwrap_err().to_string(),
         format!(
-            "{} (it links to /usr/bin/true) was not created by Dbento, so it was left alone",
+            "{} (it links to /usr/bin/true) is not a link the Dbento app made, so it was left alone",
             link.display()
         )
     );
