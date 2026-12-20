@@ -366,6 +366,8 @@ pub enum Expiry {
     Counted,
     /// The stream stayed open past its lifetime, the duration it carries.
     Lifetime(Duration),
+    /// Open results reached the total memory cap while the rest loaded by itself.
+    Memory,
 }
 
 /// Where a statement stands once it has parked at its row cap.
@@ -1610,6 +1612,7 @@ impl TabModel {
                         ParkEnd::Idle => Expiry::Idle,
                         ParkEnd::StatementTimeout => Expiry::StatementTimeout,
                         ParkEnd::Lifetime(d) => Expiry::Lifetime(d),
+                        ParkEnd::Memory => Expiry::Memory,
                     });
                 }
             }

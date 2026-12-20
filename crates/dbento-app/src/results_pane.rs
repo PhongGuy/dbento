@@ -389,10 +389,11 @@ pub fn expiry_note(by: Expiry) -> String {
         Expiry::Superseded => "Stream closed for the export".into(),
         Expiry::Counted => "Stream closed for the count".into(),
         Expiry::Lifetime(d) => format!("Stream closed after {} open", lifetime_text(d)),
+        Expiry::Memory => "Loading stopped: open results reached the memory limit".into(),
     }
 }
 
-/// The `footer-note` tooltip for a close that needs explaining; only a lifetime close has one.
+/// The `footer-note` tooltip for a close that needs explaining: one by lifetime or by memory.
 pub fn expiry_tip(by: Expiry) -> Option<String> {
     match by {
         Expiry::Lifetime(d) => Some(format!(
@@ -400,6 +401,7 @@ pub fn expiry_tip(by: Expiry) -> Option<String> {
              Run again to start over.",
             lifetime_text(d)
         )),
+        Expiry::Memory => Some("Close other results or raise the limit, then run again.".into()),
         Expiry::Idle
         | Expiry::StatementTimeout
         | Expiry::Released
@@ -412,7 +414,11 @@ pub fn expiry_tip(by: Expiry) -> Option<String> {
 pub fn expiry_warns(by: Expiry) -> bool {
     match by {
         Expiry::Counted | Expiry::Superseded => false,
-        Expiry::Idle | Expiry::StatementTimeout | Expiry::Released | Expiry::Lifetime(_) => true,
+        Expiry::Idle
+        | Expiry::StatementTimeout
+        | Expiry::Released
+        | Expiry::Lifetime(_)
+        | Expiry::Memory => true,
     }
 }
 
