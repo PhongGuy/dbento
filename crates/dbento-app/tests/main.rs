@@ -273,6 +273,8 @@ mod settings_open;
 mod settings_scroll;
 mod settings_startup;
 mod settings_store;
+#[cfg(unix)]
+mod shell_link;
 mod shortcut_recorder;
 mod sidebar;
 mod smooth_scroll;
