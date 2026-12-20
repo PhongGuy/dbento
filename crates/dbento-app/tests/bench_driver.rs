@@ -1,6 +1,6 @@
 use dbento_app::bench_driver::{
-    BenchConfig, BenchMode, BenchReport, CancelDriver, CancelStep, Driver, Step, WARM_FRAMES,
-    Warmup, bench_connection, end_label,
+    BenchConfig, BenchMode, BenchReport, CancelDriver, CancelStep, Driver, SETTLE_FRAMES, Step,
+    TabsDriver, TabsSample, TabsStep, WARM_FRAMES, Warmup, bench_connection, closing, end_label,
 };
 use dbento_app::runner::{StatementEnd, StopReason};
 use std::time::{Duration, Instant};
@@ -274,4 +274,101 @@ fn a_bench_names_a_declared_or_child_connection() {
     assert!(missing.contains("target variable"), "{missing}");
     let unlisted = bench_connection(&ws, "pg/other").unwrap_err();
     assert!(unlisted.contains("databases"), "{unlisted}");
+}
+
+#[test]
+fn the_tabs_driver_fills_samples_closes_half_and_reopens() {
+    let mut d = TabsDriver::new(2, 1);
+    assert_eq!(
+        d.on_frame(0, true),
+        TabsStep::Sample("fill"),
+        "the baseline"
+    );
+    assert_eq!(d.on_frame(0, true), TabsStep::Open);
+    assert_eq!(d.on_frame(1, false), TabsStep::Pump);
+    assert_eq!(d.on_frame(1, true), TabsStep::Sample("fill"));
+    assert_eq!(d.on_frame(1, true), TabsStep::Open);
+    assert_eq!(d.on_frame(2, false), TabsStep::Pump);
+    assert_eq!(d.on_frame(2, true), TabsStep::Sample("fill"));
+    assert_eq!(d.on_frame(2, true), TabsStep::CloseHalf);
+    for _ in 1..SETTLE_FRAMES {
+        assert_eq!(d.on_frame(1, true), TabsStep::Wait);
+    }
+    assert_eq!(d.on_frame(1, true), TabsStep::Sample("closed"));
+    assert_eq!(d.on_frame(1, true), TabsStep::Open);
+    assert_eq!(d.on_frame(2, false), TabsStep::Pump);
+    assert_eq!(d.on_frame(2, true), TabsStep::Sample("reopen"));
+    assert_eq!(d.on_frame(2, true), TabsStep::Finish);
+    assert_eq!(d.on_frame(2, true), TabsStep::Finish);
+}
+
+#[test]
+fn the_tabs_driver_runs_eight_tabs_through_three_cycles() {
+    let mut d = TabsDriver::new(8, 3);
+    let (mut open, mut loading, mut frames) = (0usize, false, 0);
+    let mut samples = Vec::new();
+    loop {
+        frames += 1;
+        assert!(frames < 100_000, "the driver never finished");
+        match d.on_frame(open, !loading) {
+            TabsStep::Open => {
+                open += 1;
+                loading = true;
+            }
+            TabsStep::Pump => loading = false,
+            TabsStep::Sample(phase) => samples.push((phase, open)),
+            TabsStep::CloseHalf => open -= closing(open).len(),
+            TabsStep::Wait => {}
+            TabsStep::Finish => break,
+        }
+    }
+    let mut want: Vec<(&str, usize)> = (0..=8).map(|n| ("fill", n)).collect();
+    for _ in 0..3 {
+        want.push(("closed", 4));
+        want.extend((5..=8).map(|n| ("reopen", n)));
+    }
+    assert_eq!(samples, want);
+    assert_eq!(d.on_frame(open, true), TabsStep::Finish);
+}
+
+#[test]
+fn the_tabs_driver_with_no_cycles_finishes_once_full() {
+    let mut d = TabsDriver::new(1, 0);
+    assert_eq!(d.on_frame(0, true), TabsStep::Sample("fill"));
+    assert_eq!(d.on_frame(0, true), TabsStep::Open);
+    assert_eq!(d.on_frame(1, true), TabsStep::Sample("fill"));
+    assert_eq!(d.on_frame(1, true), TabsStep::Finish);
+}
+
+#[test]
+fn close_half_takes_the_newest_half() {
+    assert_eq!(closing(8), 4..8);
+    assert_eq!(closing(3), 2..3);
+    assert_eq!(closing(1), 1..1);
+    assert_eq!(closing(0), 0..0);
+}
+
+#[test]
+fn a_tabs_job_parses_and_old_jobs_still_do() {
+    let job = r#"{"case":"t","mode":"tabs","connection":"pg","sql":"SELECT 1","out":"/tmp/t.json","tabs":8,"cycles":3,"total_cap_bytes":134217728}"#;
+    let c: BenchConfig = serde_json::from_str(job).unwrap();
+    assert_eq!(
+        (c.mode, c.tabs, c.cycles, c.total_cap_bytes),
+        (BenchMode::Tabs, 8, 3, Some(128 << 20))
+    );
+    let old =
+        r#"{"case":"c","mode":"load","connection":"pg","sql":"SELECT 1","out":"/tmp/c.json"}"#;
+    let c: BenchConfig = serde_json::from_str(old).unwrap();
+    assert_eq!((c.tabs, c.cycles, c.total_cap_bytes), (0, 0, None));
+    let r = BenchReport {
+        samples: vec![TabsSample {
+            phase: "fill".into(),
+            open: 2,
+            rss_anon_kib: 4096,
+            ledger_bytes: 1 << 20,
+        }],
+        ..BenchReport::default()
+    };
+    let back: BenchReport = serde_json::from_slice(&serde_json::to_vec(&r).unwrap()).unwrap();
+    assert_eq!(back.samples, r.samples);
 }

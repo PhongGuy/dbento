@@ -217,6 +217,120 @@ impl CancelDriver {
     }
 }
 
+/// Frames the tabs bench waits after closing tabs, so freed memory is returned before sampling.
+pub const SETTLE_FRAMES: usize = 30;
+
+/// What the tabs loop does this frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabsStep {
+    /// Open one more tab and run the statement in it.
+    Open,
+    /// Let the open tabs keep loading.
+    Pump,
+    /// Nothing to do; closed tabs are settling.
+    Wait,
+    /// Take a memory sample tagged with this phase: "fill", "closed" or "reopen".
+    Sample(&'static str),
+    /// Close the newest half of the open tabs, as [`closing`] names them.
+    CloseHalf,
+    /// Write the report and quit.
+    Finish,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabsPhase {
+    Fill,
+    Closed,
+}
+
+/// Fills `tabs` tabs one at a time, sampling each once it settles, then closes half and
+/// reopens to full `cycles` times, sampling after each close.
+#[derive(Debug)]
+pub struct TabsDriver {
+    tabs: usize,
+    cycles: usize,
+    phase: TabsPhase,
+    sampled: bool,
+    finished_cycles: usize,
+    settle: usize,
+    done: bool,
+}
+
+impl TabsDriver {
+    /// A driver at the start of a run, with no tabs open.
+    pub fn new(tabs: usize, cycles: usize) -> TabsDriver {
+        TabsDriver {
+            tabs,
+            cycles,
+            phase: TabsPhase::Fill,
+            sampled: false,
+            finished_cycles: 0,
+            settle: 0,
+            done: false,
+        }
+    }
+
+    /// One frame: `open` tabs are open, and `idle` when none will load more by itself.
+    pub fn on_frame(&mut self, open: usize, idle: bool) -> TabsStep {
+        if self.done {
+            return TabsStep::Finish;
+        }
+        match self.phase {
+            TabsPhase::Closed => {
+                self.settle += 1;
+                if self.settle < SETTLE_FRAMES {
+                    return TabsStep::Wait;
+                }
+                // The cycle counts once its closed sample is taken.
+                self.finished_cycles += 1;
+                self.sampled = true;
+                self.phase = TabsPhase::Fill;
+                TabsStep::Sample("closed")
+            }
+            TabsPhase::Fill if !idle => TabsStep::Pump,
+            TabsPhase::Fill if !self.sampled => {
+                self.sampled = true;
+                TabsStep::Sample(if self.finished_cycles == 0 {
+                    "fill"
+                } else {
+                    "reopen"
+                })
+            }
+            TabsPhase::Fill if open < self.tabs => {
+                self.sampled = false;
+                TabsStep::Open
+            }
+            TabsPhase::Fill if self.finished_cycles == self.cycles => {
+                self.done = true;
+                TabsStep::Finish
+            }
+            TabsPhase::Fill => {
+                self.phase = TabsPhase::Closed;
+                self.settle = 0;
+                TabsStep::CloseHalf
+            }
+        }
+    }
+}
+
+/// The tab indices CloseHalf closes: the newest `open / 2`.
+pub fn closing(open: usize) -> std::ops::Range<usize> {
+    open - open / 2..open
+}
+
+/// One memory sample of the tabs bench.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TabsSample {
+    /// "fill", "closed" or "reopen".
+    pub phase: String,
+    /// Tabs open when sampled.
+    pub open: usize,
+    /// The process's anonymous resident pages, in KiB.
+    pub rss_anon_kib: u64,
+    /// The result ledger's bytes.
+    pub ledger_bytes: u64,
+}
+
 /// What a bench run measures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -225,6 +339,8 @@ pub enum BenchMode {
     Load,
     /// Start a statement and time its cancel.
     Cancel,
+    /// Open, close and reopen tabs, sampling memory against the result ledger.
+    Tabs,
 }
 
 /// The job `xtask app-bench` hands the app, as JSON at the path in `DBENTO_APP_BENCH`.
@@ -240,6 +356,15 @@ pub struct BenchConfig {
     pub sql: String,
     /// Where to write the [`BenchReport`].
     pub out: PathBuf,
+    /// Tabs mode: how many tabs to fill.
+    #[serde(default)]
+    pub tabs: usize,
+    /// Tabs mode: how many close-half and reopen cycles to run.
+    #[serde(default)]
+    pub cycles: usize,
+    /// Tabs mode: the total results cap to set, or none for no cap.
+    #[serde(default)]
+    pub total_cap_bytes: Option<u64>,
 }
 
 /// One case's measurements. Its JSON field names are the contract with `xtask app-bench`.
@@ -263,6 +388,9 @@ pub struct BenchReport {
     pub cancel_ms: Option<f64>,
     /// How the statement ended, as [`end_label`] reads it.
     pub end: String,
+    /// Tabs mode: the memory samples in the order taken.
+    #[serde(default)]
+    pub samples: Vec<TabsSample>,
 }
 
 /// "Complete", "Truncated", "Skipped", "Planned", "Failed: <error>", or "Stopped: " plus user,

@@ -19,10 +19,7 @@ pub struct MemReading {
 impl MemReading {
     /// Parses a status text; `None` when a needed line is missing or malformed.
     pub fn parse(status: &str) -> Option<MemReading> {
-        let kib = |key: &str| -> Option<u64> {
-            let rest = status.lines().find_map(|l| l.strip_prefix(key))?;
-            rest.trim().strip_suffix("kB")?.trim().parse().ok()
-        };
+        let kib = |key: &str| status_kib(status, key);
         Some(MemReading {
             hwm_kib: kib("VmHWM:")?,
             file_kib: kib("RssFile:")? + kib("RssShmem:")?,
@@ -47,6 +44,25 @@ impl MemReading {
 /// The peak resident set of this process so far, in KiB (Linux only).
 pub fn vm_hwm_kib() -> Result<u64> {
     Ok(MemReading::now()?.hwm_kib)
+}
+
+/// The KiB value of the status line starting with `key`, such as `"VmHWM:"`.
+fn status_kib(status: &str, key: &str) -> Option<u64> {
+    let rest = status.lines().find_map(|l| l.strip_prefix(key))?;
+    rest.trim().strip_suffix("kB")?.trim().parse().ok()
+}
+
+/// The anonymous resident pages (`RssAnon`) in a status text, in KiB; `None` when missing or malformed.
+pub fn parse_rss_anon_kib(status: &str) -> Option<u64> {
+    status_kib(status, "RssAnon:")
+}
+
+/// This process's anonymous resident pages now, in KiB (Linux only). Unlike VmHWM it falls
+/// when memory is returned, so it shows what closing tabs gave back.
+pub fn rss_anon_kib() -> Result<u64> {
+    let status =
+        std::fs::read_to_string("/proc/self/status").context("reading /proc/self/status")?;
+    parse_rss_anon_kib(&status).ok_or_else(|| anyhow!("no RssAnon line in /proc/self/status"))
 }
 
 /// The median of `samples`; an even count averages the middle pair. Panics on empty input.
@@ -151,6 +167,14 @@ pub fn run_child(exe: &Path, args: &[String], envs: &[(&str, &str)]) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rss_anon_is_read_from_its_own_line() {
+        let status = "VmHWM:\t 4812 kB\nRssAnon:\t 1000 kB\nRssFile:\t 3600 kB\n";
+        assert_eq!(parse_rss_anon_kib(status), Some(1000));
+        assert_eq!(parse_rss_anon_kib("VmHWM:\t9 kB\n"), None);
+        assert_eq!(parse_rss_anon_kib("RssAnon:\tlots kB\n"), None);
+    }
 
     #[test]
     fn a_reading_takes_the_peak_and_the_file_backed_pages() {
