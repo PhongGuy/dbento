@@ -440,7 +440,7 @@ pub enum AutoPause {
 
 /// A continuation in flight: its rows append to result 0 instead of replacing it.
 struct Append {
-    /// Rows a sorted re-run repeats from its start, dropped as they arrive.
+    /// Rows a Skip re-run repeats from its start, dropped as they arrive.
     skip: u64,
     dropped: u64,
     /// Result 0's latest cap outcome and the expiry that closed it, restored when the
@@ -1711,7 +1711,7 @@ impl TabModel {
                 self.pulling = false;
                 let mut batch = batch;
                 if let Some(append) = &mut self.append {
-                    // A sorted re-run repeats the loaded rows first; only those past them land.
+                    // A Skip re-run repeats the loaded rows first; only those past them land.
                     let left = append.skip - append.dropped;
                     let len = batch.len() as u64;
                     append.dropped += left.min(len);
