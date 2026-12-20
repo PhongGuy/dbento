@@ -333,6 +333,43 @@ fn ceilings_show_today_and_echo_the_clamped_saved_value(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
+fn a_second_commit_before_the_first_lands_keeps_its_own_value(cx: &mut TestAppContext) {
+    let s = started(cx, TOML);
+    let view = open_ai(cx, &s);
+    // Both Enters go in before either save returns: each result echoes only its own field.
+    for (limit, text) in [(Limit::MaxRows, "1500"), (Limit::CellCut, "8")] {
+        let input = view.read_with(cx, |v, _| v.ai_ceiling_input(limit).expect("a field"));
+        cx.update_window(s.win, |_, w, cx| {
+            input.update(cx, |st, cx| {
+                st.focus(w, cx);
+                st.set_value(text, w, cx);
+            });
+            w.render_frame(cx);
+            w.press("enter", cx);
+        })
+        .unwrap();
+    }
+    cx.run_until_parked();
+    assert_eq!(mine(&s)["limits"]["max_rows"]["ceiling"], 1500);
+    assert_eq!(mine(&s)["limits"]["cell_cut"]["ceiling"], 8 * 1024);
+    assert_eq!(field(cx, &view, Limit::MaxRows), "1500");
+    assert_eq!(
+        field(cx, &view, Limit::CellCut),
+        "8",
+        "the later field keeps its value"
+    );
+    let other = view.read_with(cx, |v, _| v.ai_ceiling_input(Limit::MaxRows).unwrap());
+    cx.update_window(s.win, |_, w, cx| other.update(cx, |st, cx| st.focus(w, cx)))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        mine(&s)["limits"]["cell_cut"]["ceiling"],
+        8 * 1024,
+        "leaving the field does not revert it"
+    );
+}
+
+#[gpui_kit::test]
 fn tabbing_through_a_field_writes_nothing(cx: &mut TestAppContext) {
     let s = started(cx, TOML);
     let view = open_ai(cx, &s);

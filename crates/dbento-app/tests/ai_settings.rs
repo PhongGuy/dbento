@@ -211,6 +211,7 @@ fn stamps_follow_the_order_edits_reached_the_disk() {
 fn a_shown_error_is_one_short_plain_line() {
     assert_eq!(clip_error("bad file"), "bad file");
     assert_eq!(clip_error("a\nb\u{7}c"), "a b c");
+    assert_eq!(clip_error("a\u{202E}b\u{200B}c\u{2028}d"), "a b c d");
     let long = "é".repeat(1000);
     let clipped = clip_error(&long);
     assert_eq!(clipped.chars().count(), 200);

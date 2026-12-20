@@ -75,8 +75,6 @@ pub(super) struct AiPage {
     ceilings: Vec<Entity<InputState>>,
     /// The sentence naming the production connections, fixed when the dialog opened.
     production: String,
-    /// The ceiling whose commit is in flight: its field takes the saved value even with focus.
-    echo: Option<Limit>,
     log: LogState,
     /// The log read in flight; a newer read replaces and so cancels it.
     log_load: Option<Task<()>>,
@@ -120,7 +118,6 @@ impl AiPage {
             load: None,
             ceilings,
             production,
-            echo: None,
             log: LogState::Loading,
             log_load: None,
             tz: jiff::tz::TimeZone::system(),
@@ -195,8 +192,7 @@ impl SettingsView {
                     Ok(entry) => PolicyState::Ready(entry),
                     Err(e) => PolicyState::Unreadable(ai_settings::clip_error(&e.to_string())),
                 };
-                let echo = v.ai.echo.take();
-                v.ai_show_ceilings(echo, window, cx);
+                v.ai_show_ceilings(None, window, cx);
                 cx.notify();
             });
         }));
@@ -226,9 +222,11 @@ impl SettingsView {
 
     /// Applies `f` to the workspace's entry as a delta of the file on disk, on the background
     /// executor. Results apply in the order they reached the disk. A failure shows inline and
-    /// as a toast, then re-reads what the file holds.
+    /// as a toast, then re-reads what the file holds. `echo` names the ceiling field this edit
+    /// commits: its saved value replaces the text even while it has focus.
     pub(super) fn ai_edit(
         &mut self,
+        echo: Option<Limit>,
         f: impl FnOnce(&mut WorkspacePolicy) + Send + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -253,7 +251,6 @@ impl SettingsView {
                     Ok(entry) if newest => {
                         v.ai.state = PolicyState::Ready(entry);
                         v.ai.error = None;
-                        let echo = v.ai.echo.take();
                         v.ai_show_ceilings(echo, window, cx);
                     }
                     Ok(_) => return,
@@ -295,8 +292,12 @@ impl SettingsView {
         let typed = ai_settings::parse_ceiling(limit, &input.read(cx).value());
         match typed {
             Some(value) if Some(value) != entry.ceiling(limit) => {
-                self.ai.echo = Some(limit);
-                self.ai_edit(move |e| e.set_ceiling(limit, value), window, cx);
+                self.ai_edit(
+                    Some(limit),
+                    move |e| e.set_ceiling(limit, value),
+                    window,
+                    cx,
+                );
             }
             _ => self.ai_show_ceilings(Some(limit), window, cx),
         }
@@ -391,7 +392,7 @@ impl SettingsView {
                         let now = jiff::Timestamp::now().as_millisecond();
                         let now = u64::try_from(now).unwrap_or_default();
                         view.update(cx, |v, cx| {
-                            v.ai_edit(move |e| e.set_reset_at(now), window, cx)
+                            v.ai_edit(None, move |e| e.set_reset_at(now), window, cx)
                         });
                     });
                 let below = self.reset_line(cx);
@@ -496,7 +497,7 @@ impl SettingsView {
             .on_click(move |checked: &bool, window, cx| {
                 let on = *checked;
                 view.update(cx, |v, cx| {
-                    v.ai_edit(move |e| e.set_enabled(on), window, cx)
+                    v.ai_edit(None, move |e| e.set_enabled(on), window, cx)
                 });
             })
             .into_any_element()
@@ -572,7 +573,7 @@ impl SettingsView {
         .on_click(move |checked: &bool, window, cx| {
             let on = *checked;
             view.update(cx, |v, cx| {
-                v.ai_edit(move |e| e.set_locked(limit, on), window, cx)
+                v.ai_edit(None, move |e| e.set_locked(limit, on), window, cx)
             });
         })
         .into_any_element()

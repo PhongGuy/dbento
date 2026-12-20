@@ -115,7 +115,8 @@ pub struct Stamped<T> {
     pub result: T,
 }
 
-/// As [`edit`], with the result's place in disk order.
+/// As [`edit`], with the result's place in disk order. `f` runs under the edit lock: it must
+/// not call `edit` or `read_stamped`.
 pub fn edit_stamped(
     paths: &AppPaths,
     dir: &Path,
@@ -152,6 +153,7 @@ pub fn read_stamped(
 
 /// Reads the policy strictly, applies `f` to `dir`'s entry, saves, and returns the saved entry.
 /// One process-wide lock serializes every call. Blocking: run it on the background executor.
+/// `f` runs under the edit lock: it must not call `edit` or `read_stamped`.
 pub fn edit(
     paths: &AppPaths,
     dir: &Path,
@@ -163,10 +165,17 @@ pub fn edit(
 /// The most characters of an error the page shows.
 const ERROR_SHOWN: usize = 200;
 
-/// `text` as one plain line: control characters become spaces and anything past 200
-/// characters is cut to 199 and an ellipsis, since a parse error can quote the whole file.
+/// `text` as one plain line: hidden characters (controls, format, line separators) become
+/// spaces and anything past 200 characters is cut to 199 and an ellipsis, since a parse error
+/// can quote the whole file.
 pub fn clip_error(text: &str) -> String {
-    let plain = text.chars().map(|c| if c.is_control() { ' ' } else { c });
+    let plain = text.chars().map(|c| {
+        if dbento_core::is_hidden_char(c) {
+            ' '
+        } else {
+            c
+        }
+    });
     if text.chars().count() <= ERROR_SHOWN {
         return plain.collect();
     }
