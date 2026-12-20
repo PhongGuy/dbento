@@ -51,7 +51,7 @@ pub fn single_source(
 /// Postgres: the top-level SelectStmt must have one RangeVar in FROM, and the whole tree
 /// must hold no subquery, function or join; the parser has already folded unquoted names.
 fn pg_source(sql: &str) -> Option<RelationRef> {
-    with_pg_tree(sql, pg_tree_source).flatten()
+    with_pg_tree(sql, pg_tree_source).ok().flatten()
 }
 
 /// `pg_source` of a parsed script.

@@ -8,7 +8,9 @@ use sqlparser::{
 
 mod pg;
 
-pub(crate) use pg::with_pg_tree;
+#[cfg(test)]
+pub(crate) use pg::tests::fail_next_reads;
+pub(crate) use pg::{NoTree, UNCHECKED, with_pg_tree};
 
 /// How deep sqlparser may nest before it gives up with an error instead of recursing further.
 const RECURSION_LIMIT: usize = 50;

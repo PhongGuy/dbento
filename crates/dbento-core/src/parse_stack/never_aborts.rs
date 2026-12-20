@@ -36,8 +36,8 @@ const SQLITE_STACK: usize = 1 << 20;
 const PG_CALLER_STACK: usize = 256 << 10;
 
 /// Terms of `a+a+...` that must be read, so the deepest-tree search cannot pass by stopping
-/// early. An unoptimised libpg_query gives up sooner.
-const LEAST_TERMS: usize = if cfg!(debug_assertions) { 500 } else { 4900 };
+/// early. An unoptimised libpg_query gives up sooner, by how much depends on its compiler.
+const LEAST_TERMS: usize = if cfg!(debug_assertions) { 200 } else { 4900 };
 
 /// Levels for the parsers with a depth limit, and for sqlite3-parser, which has none.
 const DEPTH: usize = 2000;

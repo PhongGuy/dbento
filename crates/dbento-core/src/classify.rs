@@ -19,7 +19,7 @@ use sqlparser::{
 };
 
 use crate::{
-    parse_stack::{on_parse_stack, parse_sql, with_pg_tree},
+    parse_stack::{NoTree, UNCHECKED, on_parse_stack, parse_sql, with_pg_tree},
     session::{Classification, Unguarded, Writes},
 };
 
@@ -936,22 +936,38 @@ pub(crate) struct PgClass {
     pub(crate) sets_session: bool,
 }
 
-/// Classifies one Postgres script with the server's own parser; a parse failure is
+impl PgClass {
+    /// What is known of a text without its tree: nothing, beyond whether it is refused.
+    fn unknown(refusal: Option<&'static str>) -> Self {
+        Self {
+            classification: Classification {
+                writes: Writes::Unknown,
+                unguarded: vec![],
+                transaction_control: false,
+                categories: Vec::new(),
+                implicit_commit: false,
+                session_only: false,
+            },
+            refusal,
+            sets_session: false,
+        }
+    }
+}
+
+/// Classifies one Postgres script with the server's own parser. Text it rejects is
 /// `Writes::Unknown` and never a refusal. COPY to or from the client and changes to
-/// `client_encoding` are refused because the driver cannot honour them.
+/// `client_encoding` are refused because the driver cannot honour them, and so is text whose
+/// tree could not be read, since it may hold either.
 pub(crate) fn pg_classification(sql: &str) -> PgClass {
-    with_pg_tree(sql, pg_tree_classification).unwrap_or_else(|| PgClass {
-        classification: Classification {
-            writes: Writes::Unknown,
-            unguarded: vec![],
-            transaction_control: false,
-            categories: Vec::new(),
-            implicit_commit: false,
-            session_only: false,
-        },
-        refusal: None,
-        sets_session: false,
-    })
+    pg_class_or_unread(sql).unwrap_or_else(|_| PgClass::unknown(Some(UNCHECKED)))
+}
+
+/// `pg_classification` without its refusal of unread text: Err is only ever `Unread`.
+pub(crate) fn pg_class_or_unread(sql: &str) -> Result<PgClass, NoTree> {
+    match with_pg_tree(sql, pg_tree_classification) {
+        Err(NoTree::Unparsable) => Ok(PgClass::unknown(None)),
+        read => read,
+    }
 }
 
 /// `pg_classification` of a parsed script.
@@ -1091,7 +1107,7 @@ pub(crate) struct PgReach {
 /// Collects every function, operator, relation, type and attribute name `sql` reaches, or
 /// `None` when it does not parse or names one in a form the check cannot look up.
 pub(crate) fn pg_reach(sql: &str) -> Option<PgReach> {
-    with_pg_tree(sql, pg_tree_reach).flatten()
+    with_pg_tree(sql, pg_tree_reach).ok().flatten()
 }
 
 /// `pg_reach` of a parsed script.
