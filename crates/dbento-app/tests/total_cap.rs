@@ -1,7 +1,7 @@
 //! The total memory cap: two tab models on one ledger; auto-load pauses in the one asking for more.
 use crate::support;
 use crate::support::{MANY, browsing, fixture, init_tokio, spec, wait_real};
-use dbento_app::results::ResultLedger;
+use dbento_app::results::{ResultLedger, ResultStore};
 use dbento_app::runner::RunnerTuning;
 use dbento_app::tab_model::{AutoPause, CapView, Continuation, ScrollLoad, TabModel};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
@@ -34,6 +34,27 @@ fn held(cx: &mut TestAppContext, m: &Entity<TabModel>) -> u64 {
             .map(|r| r.store.heap_bytes() as u64)
             .sum()
     })
+}
+
+#[test]
+fn a_ledger_is_full_at_its_cap_and_never_without_one() {
+    let ledger = ResultLedger::new();
+    assert_eq!(ledger.cap(), None, "off by default");
+    assert!(!ledger.is_full(), "no cap is never full");
+    let shared = ledger.clone();
+    shared.set_cap(Some(1));
+    assert_eq!(ledger.cap(), Some(1), "a clone shares the cap");
+    assert!(!ledger.is_full(), "nothing is held");
+    let (columns, batches) = support::batches("SELECT 1");
+    let mut store = ResultStore::with_ledger(columns, &ledger);
+    batches.into_iter().for_each(|b| store.push(b));
+    assert!(ledger.is_full(), "over the cap");
+    shared.set_cap(Some(ledger.total()));
+    assert!(ledger.is_full(), "at the cap counts as full");
+    shared.set_cap(Some(ledger.total() + 1));
+    assert!(!ledger.is_full(), "below the cap");
+    shared.set_cap(None);
+    assert!(!ledger.is_full(), "the cap is off again");
 }
 
 #[gpui_kit::test]
@@ -88,8 +109,16 @@ fn b_pauses_at_the_total_while_a_holds_it_and_fetch_next_still_runs(cx: &mut Tes
         );
     });
     a.read_with(cx, |m, _| {
-        assert_eq!(m.auto_load_paused(0), None, "a has no cap");
-        assert_eq!(m.scroll_load(0), Some(ScrollLoad::Fetch));
+        assert_eq!(
+            m.total_cap(),
+            Some(cap),
+            "one cap for every tab on the ledger"
+        );
+        assert_eq!(
+            m.auto_load_paused(0),
+            Some(AutoPause::Total { held: total, cap })
+        );
+        assert_eq!(m.scroll_load(0), None);
     });
 }
 

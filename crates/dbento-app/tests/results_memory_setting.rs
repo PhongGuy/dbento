@@ -107,6 +107,26 @@ fn the_setting_reaches_open_and_new_tabs_and_wakes_them(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
+fn a_changed_cap_wakes_every_open_tab(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    new_tab(cx, &o);
+    let hits: Vec<_> = models(cx, &o)
+        .iter()
+        .map(|m| {
+            let hits = Rc::new(Cell::new(0));
+            let seen = Rc::clone(&hits);
+            cx.update(|cx| cx.observe(m, move |_, _| seen.set(seen.get() + 1)))
+                .detach();
+            hits
+        })
+        .collect();
+    set(cx, |s| s.results_memory_gib = 4);
+    for (ix, h) in hits.iter().enumerate() {
+        assert!(h.get() > 0, "tab {ix} re-renders");
+    }
+}
+
+#[gpui_kit::test]
 fn closing_a_tab_releases_its_bytes(cx: &mut TestAppContext) {
     let o = opened(cx, "", "", 0);
     new_tab(cx, &o);
@@ -153,17 +173,21 @@ fn a_rerun_that_frees_bytes_wakes_the_other_tabs(cx: &mut TestAppContext) {
     assert!(hits.get() > 0, "the other tab re-reads the total");
 }
 
-/// Three parked tabs: the second paused by a total cap the first's bytes reach, the third
-/// under no cap. Returns the three models and a notify counter on each of the last two.
+/// Three tabs: the first two parked and paused by the total cap, the third with a finished
+/// result that has nothing left to load. Returns the three models and a notify counter on each of the last two.
 fn paused_trio(cx: &mut TestAppContext, o: &Opened) -> (Vec<Entity<TabModel>>, [Rc<Cell<u32>>; 2]) {
     new_tab(cx, o);
     new_tab(cx, o);
     let ms = models(cx, o);
     assert_eq!(ms.len(), 3, "three tabs open");
-    ms[2].update(cx, |m, _| m.set_total_cap(None));
-    for m in &ms {
-        park(cx, m);
-    }
+    park(cx, &ms[0]);
+    park(cx, &ms[1]);
+    ms[2].update(cx, |m, cx| m.run("SELECT 1".into(), cx));
+    wait_real(cx, "the third tab's end", |cx| {
+        ms[2].read_with(cx, |m, _| {
+            !m.running() && m.results().first().is_some_and(|r| r.store.end().is_some())
+        })
+    });
     let total = ledger(cx, o);
     ms[1].update(cx, |m, _| m.set_total_cap(Some(total)));
     assert!(
@@ -176,7 +200,7 @@ fn paused_trio(cx: &mut TestAppContext, o: &Opened) -> (Vec<Entity<TabModel>>, [
     assert_eq!(
         ms[2].read_with(cx, |m, _| m.auto_load_paused(0)),
         None,
-        "the third tab is under no cap"
+        "the third tab has nothing left to load"
     );
     cx.run_until_parked();
     let hits = [Rc::new(Cell::new(0)), Rc::new(Cell::new(0))];

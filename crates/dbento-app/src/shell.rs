@@ -821,6 +821,10 @@ impl Shell {
                 let on = store.read(cx).get().load_on_scroll;
                 let life = store.read(cx).get().stream_life();
                 let cap = store.read(cx).get().results_memory_cap();
+                // Compared before it is set: the tabs share the ledger's cap, so once it is
+                // stored none of them could tell that it changed.
+                let cap_changed = this.ledger.cap() != cap;
+                this.ledger.set_cap(cap);
                 let models: Vec<_> = this
                     .tabs
                     .iter()
@@ -829,8 +833,7 @@ impl Shell {
                 for model in models {
                     model.update(cx, |m, cx| {
                         m.set_stream_lifetime(life);
-                        let mut changed = m.total_cap() != cap;
-                        m.set_total_cap(cap);
+                        let mut changed = cap_changed;
                         if m.load_on_scroll_enabled() != on {
                             m.set_load_on_scroll(on);
                             changed = true;

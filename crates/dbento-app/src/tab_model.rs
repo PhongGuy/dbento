@@ -587,8 +587,6 @@ pub struct TabModel {
     auto_load_rows: u64,
     /// The ledger every store this model builds is charged to; shared across tabs by the shell.
     ledger: ResultLedger,
-    /// Bytes all results on `ledger` may hold before auto-load pauses; None never pauses.
-    total_cap: Option<u64>,
     /// The apply or the commit/rollback in flight; dropping it aborts the work.
     save_task: Option<Task<()>>,
     /// The open transaction waiting on the prompt's answer.
@@ -810,7 +808,6 @@ impl TabModel {
             auto_blocked: false,
             auto_load_rows: AUTO_LOAD_ROWS,
             ledger: ResultLedger::new(),
-            total_cap: None,
             save_task: None,
             applied: None,
             prompt: None,
@@ -4309,15 +4306,15 @@ impl TabModel {
         self.ledger = ledger;
     }
 
-    /// Sets the bytes all results may hold before auto-load pauses; None turns the cap off.
-    /// Lowering it drops nothing already loaded.
+    /// Sets the bytes all results may hold before auto-load pauses, for every tab on this
+    /// tab's ledger; None turns the cap off. Lowering it drops nothing already loaded.
     pub fn set_total_cap(&mut self, cap: Option<u64>) {
-        self.total_cap = cap;
+        self.ledger.set_cap(cap);
     }
 
-    /// The total cap this tab holds; None when off.
+    /// The total cap on this tab's ledger; None when off.
     pub fn total_cap(&self) -> Option<u64> {
-        self.total_cap
+        self.ledger.cap()
     }
 
     /// The ledger this tab's stores are charged to.
@@ -4335,7 +4332,7 @@ impl TabModel {
             Some(AutoPause::Rows(self.auto_load_rows))
         } else if (store.heap_bytes() as u64).saturating_mul(2) >= self.limits.max_result_bytes {
             Some(AutoPause::Memory)
-        } else if let Some(cap) = self.total_cap
+        } else if let Some(cap) = self.ledger.cap()
             && held >= cap
         {
             Some(AutoPause::Total { held, cap })
