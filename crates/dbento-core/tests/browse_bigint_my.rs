@@ -112,10 +112,10 @@ async fn setup(fx: &MyFixture) {
 }
 
 fn text_of(t: &Typed) -> String {
-    match &t.cell {
-        Cell::Text(s) => s.clone(),
-        other => panic!("a key cell reads as text, not {other:?}"),
-    }
+    let Cell::Text(s) = &t.cell else {
+        panic!("a key cell reads as text, not {:?}", t.cell);
+    };
+    s.clone()
 }
 
 /// Each row's identity, in the order the browse delivered it.
@@ -223,6 +223,32 @@ async fn mysql_unsorted_composite_bigint_pages_read_every_row_once() {
         s.close().await.unwrap();
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mysql_a_composite_bigint_continuation_walks_the_primary_key_in_order() {
+    for (label, fx) in my_fixtures("").await {
+        setup(&fx).await;
+        let t = fx.target("bp").await;
+        let key = row_key(&[
+            ("a", val("9007199254740993")),
+            ("b", val("9007199254740993")),
+        ]);
+        let sql = browse_sql(&t, &Browse::default().with_after(Keyset::new(key))).unwrap();
+        let plan = fx
+            .db
+            .scalar(&format!("EXPLAIN FORMAT=JSON {sql}"))
+            .await
+            .unwrap_or_default();
+        let plan: String = plan.split_whitespace().collect();
+        // The row comparison reads PRIMARY in key order (an index scan, not a range) either way
+        // its literals are written; a filesort would mean the key no longer orders the pages.
+        let sorts = plan.contains(r#""using_filesort":true"#) || plan.contains(r#""filesort":"#);
+        assert!(
+            plan.contains(r#""key":"PRIMARY""#) && !sorts,
+            "{label}: {sql}\n{plan}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
