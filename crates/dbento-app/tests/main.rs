@@ -223,6 +223,7 @@ mod result_error;
 mod result_marks;
 mod result_states;
 mod results;
+mod results_memory_setting;
 mod row_counts;
 mod row_limit;
 mod row_view;

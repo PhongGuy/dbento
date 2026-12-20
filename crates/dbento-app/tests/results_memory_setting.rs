@@ -1,0 +1,133 @@
+//! The shell charges every tab to one ledger, applies the memory setting, and wakes tabs on a free.
+use crate::support::{MANY, Opened, opened, wait_real};
+use dbento_app::settings::{DEFAULT_RESULTS_MEMORY_GIB, Settings};
+use dbento_app::settings_store;
+use dbento_app::tab_model::TabModel;
+use gpui_kit::{AppContext as _, Entity, TestAppContext};
+use std::cell::Cell;
+use std::rc::Rc;
+
+fn set(cx: &mut TestAppContext, f: impl FnOnce(&mut Settings)) {
+    let store = cx.update(|cx| settings_store::store(cx)).unwrap();
+    store.update(cx, |s, cx| s.change(cx, f));
+    cx.run_until_parked();
+}
+fn models(cx: &mut TestAppContext, o: &Opened) -> Vec<Entity<TabModel>> {
+    o.shell.read_with(cx, |s, cx| {
+        s.tabs()
+            .iter()
+            .map(|t| t.read(cx).model().clone())
+            .collect()
+    })
+}
+fn new_tab(cx: &mut TestAppContext, o: &Opened) {
+    cx.update_window(o.win, |_, w, cx| {
+        o.shell.update(cx, |s, cx| s.new_tab(w, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+fn park(cx: &mut TestAppContext, m: &Entity<TabModel>) {
+    m.update(cx, |m, cx| {
+        m.set_max_rows(Some(1_000));
+        m.run(MANY.into(), cx)
+    });
+    wait_real(cx, "the park", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+}
+fn held(cx: &mut TestAppContext, m: &Entity<TabModel>) -> u64 {
+    m.read_with(cx, |m, _| {
+        m.results()
+            .iter()
+            .map(|r| r.store.heap_bytes() as u64)
+            .sum()
+    })
+}
+fn ledger(cx: &mut TestAppContext, o: &Opened) -> u64 {
+    o.shell.read_with(cx, |s, _| s.result_ledger().total())
+}
+fn gib(n: u64) -> Option<u64> {
+    Some(n << 30)
+}
+
+#[gpui_kit::test]
+fn every_tab_charges_the_shells_one_ledger(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    new_tab(cx, &o);
+    let ms = models(cx, &o);
+    assert_eq!(ms.len(), 2);
+    park(cx, &ms[0]);
+    park(cx, &ms[1]);
+    let (a, b) = (held(cx, &ms[0]), held(cx, &ms[1]));
+    assert!(a > 0 && b > 0);
+    assert_eq!(ledger(cx, &o), a + b);
+}
+
+#[gpui_kit::test]
+fn the_setting_reaches_open_and_new_tabs_and_wakes_them(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    let m = o.model(cx);
+    let want = gib(u64::from(DEFAULT_RESULTS_MEMORY_GIB));
+    assert_eq!(m.read_with(cx, |m, _| m.total_cap()), want, "the default");
+    let hits = Rc::new(Cell::new(0));
+    let _watch = cx.update(|cx| {
+        let hits = Rc::clone(&hits);
+        cx.observe(&m, move |_, _| hits.set(hits.get() + 1))
+    });
+    set(cx, |s| s.results_memory_gib = 4);
+    assert_eq!(m.read_with(cx, |m, _| m.total_cap()), gib(4));
+    assert!(hits.get() > 0, "a changed cap re-renders the tab");
+    set(cx, |s| s.results_memory_gib = 0);
+    assert_eq!(m.read_with(cx, |m, _| m.total_cap()), None, "Off");
+    new_tab(cx, &o);
+    assert_eq!(
+        o.model(cx).read_with(cx, |m, _| m.total_cap()),
+        None,
+        "a new tab takes the setting"
+    );
+}
+
+#[gpui_kit::test]
+fn closing_a_tab_releases_its_bytes(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    new_tab(cx, &o);
+    {
+        let ms = models(cx, &o);
+        park(cx, &ms[0]);
+        park(cx, &ms[1]);
+    }
+    cx.update_window(o.win, |_, w, cx| {
+        o.shell.update(cx, |s, cx| s.close_tab_at(0, w, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let left = models(cx, &o);
+    assert_eq!(left.len(), 1, "closing asked nothing");
+    assert_eq!(ledger(cx, &o), held(cx, &left[0]));
+}
+
+#[gpui_kit::test]
+fn a_rerun_that_frees_bytes_wakes_the_other_tabs(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    new_tab(cx, &o);
+    let ms = models(cx, &o);
+    park(cx, &ms[0]);
+    park(cx, &ms[1]);
+    cx.run_until_parked();
+    let hits = Rc::new(Cell::new(0));
+    let _watch = cx.update(|cx| {
+        let hits = Rc::clone(&hits);
+        cx.observe(&ms[1], move |_, _| hits.set(hits.get() + 1))
+    });
+    let before = ledger(cx, &o);
+    ms[0].update(cx, |m, cx| m.run("SELECT 1".into(), cx));
+    wait_real(cx, "the re-run", |cx| {
+        ms[0].read_with(cx, |m, _| {
+            !m.running() && m.results().first().is_some_and(|r| r.store.end().is_some())
+        })
+    });
+    cx.run_until_parked();
+    assert!(ledger(cx, &o) < before);
+    assert!(hits.get() > 0, "the other tab re-reads the total");
+}
