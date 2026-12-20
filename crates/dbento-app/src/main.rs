@@ -90,6 +90,14 @@ fn main() {
         .detach();
         // The real app follows outside edits to its workspace; test processes never ask to.
         dbento_app::workspace_reload::enable_watching(cx);
+        // Only macOS hides the CLI in a bundle, so only there does the palette offer to link it.
+        #[cfg(target_os = "macos")]
+        if let Ok(exe) = std::env::current_exe().and_then(std::fs::canonicalize) {
+            cx.set_global(dbento_app::shell_link::ShellLinkPaths {
+                exe,
+                home: dirs::home_dir(),
+            });
+        }
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();

@@ -32,6 +32,7 @@ fn src() -> Sources {
         shortcuts: Vec::new(),
         searched: Vec::new(),
         lone_schemas: Default::default(),
+        shell_link: false,
     }
 }
 /// [`src`] with the table's shortcut list, which needs an app to read.
@@ -47,9 +48,14 @@ fn titles(s: &[Section]) -> Vec<&'static str> {
 fn commands() -> Vec<Entry> {
     PaletteCommand::ALL
         .iter()
+        .filter(|c| !SHELL_LINK.contains(c))
         .map(|c| Entry::Command(*c))
         .collect()
 }
+const SHELL_LINK: [PaletteCommand; 2] = [
+    PaletteCommand::InstallShellCommand,
+    PaletteCommand::RemoveShellCommand,
+];
 
 #[test]
 fn an_empty_query_shows_every_group_in_order() {
@@ -373,4 +379,34 @@ fn the_footer_lists_each_prefix_only_without_one() {
     assert!(prefix_hints("> ").is_empty());
     assert!(prefix_hints("#").is_empty());
     assert!(prefix_hints("? x").is_empty());
+}
+
+#[test]
+fn the_shell_command_rows_show_only_where_the_app_may_manage_it() {
+    let hidden = sections(&src(), "> shell command");
+    assert!(
+        hidden.iter().all(|s| s.entries.is_empty()),
+        "shown without the paths"
+    );
+    let with = Sources {
+        shell_link: true,
+        ..src()
+    };
+    assert_eq!(
+        sections(&with, "> ")[0].entries,
+        PaletteCommand::ALL.map(Entry::Command)
+    );
+    // Equal matches rank the shorter label first.
+    assert_eq!(
+        sections(&with, "> shell command")[0].entries,
+        [
+            Entry::Command(PaletteCommand::RemoveShellCommand),
+            Entry::Command(PaletteCommand::InstallShellCommand)
+        ]
+    );
+    // A row after the hidden ones still stands for its own command.
+    assert_eq!(
+        sections(&src(), "> keyboard shortcuts")[0].entries,
+        [Entry::Command(PaletteCommand::KeyboardShortcuts)]
+    );
 }

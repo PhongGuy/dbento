@@ -81,6 +81,7 @@ pub mod settings_dialog;
 pub mod settings_index;
 pub mod settings_store;
 pub mod shell;
+pub mod shell_link;
 pub mod sidebar;
 pub mod smooth_scroll;
 pub mod ssh;
