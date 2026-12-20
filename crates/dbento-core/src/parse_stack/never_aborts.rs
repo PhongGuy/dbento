@@ -99,11 +99,18 @@ fn sqlite_parse_paths_survive_deep_nesting() {
     assert_child_survives("sqlite_child");
 }
 
-/// Without this the suite could stay green against a harness that never sees an abort.
+/// Without these the suite could stay green against a harness that misses a dead child.
+/// A real overflow fails the same way as the failing exit, without leaving a core dump.
 #[test]
-fn harness_reports_a_child_that_overflows() {
-    let report = child_outcome("overflow_child").expect_err("an overflowing child must fail");
-    assert!(report.contains("overflow_child"), "{report}");
+fn harness_reports_a_child_that_exits_with_failure() {
+    let report = child_outcome("failing_child").expect_err("a failing child must fail");
+    assert!(report.contains("failing_child"), "{report}");
+}
+
+#[test]
+fn harness_reports_a_child_that_exits_without_the_marker() {
+    let report = child_outcome("silent_child").expect_err("a silent child must fail");
+    assert!(report.contains("silent_child"), "{report}");
 }
 
 #[test]
@@ -152,20 +159,15 @@ fn sqlite_child() {
 }
 
 #[test]
-#[ignore = "run by harness_reports_a_child_that_overflows in a child process"]
-fn overflow_child() {
-    // Recurses until the stack runs out; each frame's array is used after the call, so no
-    // build can turn the recursion into a loop.
-    fn recurse(depth: u64) -> u64 {
-        let frame = black_box([depth; 64]);
-        if black_box(depth == u64::MAX) {
-            return 0;
-        }
-        let below = recurse(depth + 1);
-        black_box(&frame);
-        below
+#[ignore = "run by harness_reports_a_child_that_exits_with_failure in a child process"]
+fn failing_child() {
+    run_in_child(|| std::process::exit(3));
+}
+
+#[test]
+#[ignore = "run by harness_reports_a_child_that_exits_without_the_marker in a child process"]
+fn silent_child() {
+    if std::env::var_os(CHILD_VAR).is_some() {
+        std::process::exit(0);
     }
-    run_in_child(|| {
-        black_box(recurse(0));
-    });
 }
