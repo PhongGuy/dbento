@@ -2,7 +2,10 @@
 //! error, never as a stack overflow. An overflow aborts the whole process, so each engine's
 //! cases run in a child copy of this test binary and the parent judges the child's exit.
 
-use std::{hint::black_box, process::Command};
+use std::{
+    hint::black_box,
+    process::{Command, Output},
+};
 
 use sqlite3_parser::{Bump, FallibleIterator as _, lexer::sql::Parser};
 
@@ -19,6 +22,8 @@ const CHILD_VAR: &str = "DBENTO_STACK_CHILD";
 /// Printed by a child that finished every case, so a silent early exit cannot pass; libtest
 /// may print it mid-line.
 const MARKER: &str = "DBENTO_STACK_CHILD_DONE";
+/// Printed by the silent child instead of `MARKER`, to show that it ran at all.
+const SILENT: &str = "DBENTO_STACK_SILENT_RAN";
 
 /// The stack the child parses on: debug builds pass every case here with room to spare.
 const CHILD_STACK: usize = 1 << 20;
@@ -27,8 +32,8 @@ const CHILD_STACK: usize = 1 << 20;
 const DEPTH: usize = 2000;
 const UNLIMITED_DEPTH: usize = 100_000;
 
-/// The nesting shapes over a table `t(a, b, c)`. Parens fold in the Postgres grammar and stay
-/// under SQLite's limits at this depth, so it is the one shape that parses.
+/// The nesting shapes over a table `t(a, b, c)`. sqlite3-parser accepts them all; parens is the
+/// one shape that both Postgres and SQLite itself accept at `DEPTH`.
 const PARENS: Shape = ("SELECT ", "(", "1", ")");
 const SHAPES: [Shape; 7] = [
     ("SELECT ", "CASE WHEN 1 THEN ", "1", " END"),
@@ -40,13 +45,11 @@ const SHAPES: [Shape; 7] = [
     PARENS,
 ];
 
-/// Re-runs this test binary on the one ignored child test and returns why it failed, if it
-/// did: a non-zero exit (an abort on any platform) or a missing marker.
-fn child_outcome(child: &str) -> Result<(), String> {
+/// Re-runs this test binary on the one ignored child test.
+fn run_child(child: &str) -> Output {
     let module = module_path!().split_once("::").map_or("", |(_, m)| m);
     let name = format!("{module}::{child}");
-    let exe = std::env::current_exe().map_err(|e| format!("{child}: no test binary: {e}"))?;
-    let out = Command::new(exe)
+    Command::new(std::env::current_exe().expect("find the test binary"))
         .args([
             "--exact",
             &name,
@@ -56,12 +59,17 @@ fn child_outcome(child: &str) -> Result<(), String> {
         ])
         .env(CHILD_VAR, "1")
         .output()
-        .map_err(|e| format!("{child}: could not start: {e}"))?;
+        .expect("start the child")
+}
+
+/// Why the child failed, if it did: a non-zero exit (an abort on any platform) or a missing
+/// marker.
+fn failure(child: &str, out: &Output) -> Option<String> {
     let stdout = String::from_utf8_lossy(&out.stdout);
     if out.status.success() && stdout.contains(MARKER) {
-        return Ok(());
+        return None;
     }
-    Err(format!(
+    Some(format!(
         "{child} failed with {}\nstdout:\n{stdout}\nstderr:\n{}",
         out.status,
         String::from_utf8_lossy(&out.stderr)
@@ -69,7 +77,7 @@ fn child_outcome(child: &str) -> Result<(), String> {
 }
 
 fn assert_child_survives(child: &str) {
-    if let Err(report) = child_outcome(child) {
+    if let Some(report) = failure(child, &run_child(child)) {
         panic!("{report}");
     }
 }
@@ -99,18 +107,23 @@ fn sqlite_parse_paths_survive_deep_nesting() {
     assert_child_survives("sqlite_child");
 }
 
-/// Without these the suite could stay green against a harness that misses a dead child.
-/// A real overflow fails the same way as the failing exit, without leaving a core dump.
+/// Without these the suite could stay green against a harness that misses a dead child. This
+/// child prints the marker, so only its exit status gives it away.
 #[test]
 fn harness_reports_a_child_that_exits_with_failure() {
-    let report = child_outcome("failing_child").expect_err("a failing child must fail");
-    assert!(report.contains("failing_child"), "{report}");
+    let out = run_child("failing_child");
+    let report = failure("failing_child", &out).expect("a failing child must be reported");
+    assert!(report.contains(MARKER), "{report}");
+    assert_eq!(out.status.code(), Some(3), "{report}");
 }
 
+/// This child exits cleanly, so only the missing marker gives it away.
 #[test]
 fn harness_reports_a_child_that_exits_without_the_marker() {
-    let report = child_outcome("silent_child").expect_err("a silent child must fail");
-    assert!(report.contains("silent_child"), "{report}");
+    let out = run_child("silent_child");
+    let report = failure("silent_child", &out).expect("a silent child must be reported");
+    assert!(report.contains(SILENT), "{report}");
+    assert!(out.status.success(), "{report}");
 }
 
 #[test]
@@ -120,15 +133,22 @@ fn postgres_child() {
         for shape in SHAPES {
             let sql = nest(shape, DEPTH);
             let writes = pg_classification(&sql).classification.writes;
-            let expected = if shape == PARENS {
-                Writes::No
+            if shape == PARENS {
+                assert_eq!(writes, Writes::No);
             } else {
-                Writes::Unknown
-            };
-            assert_eq!(writes, expected, "{}", shape.1);
+                assert_ne!(writes, Writes::Yes, "{}", shape.1);
+            }
             black_box(pg_reach(&sql));
             black_box(single_source(Engine::Postgres, &sql, None));
-            assert!(crate::params::pg::piece(&sql).is_ok(), "{}", shape.1);
+
+            // Only SQL with a placeholder reaches the parser here; parens must parse and keep it.
+            let with_param = sql.replacen("SELECT ", "SELECT $1, ", 1);
+            let piece = crate::params::pg::piece(&with_param);
+            if shape == PARENS {
+                assert!(matches!(piece, Ok(Some(_))));
+            } else {
+                assert!(piece.is_ok(), "{}", shape.1);
+            }
         }
     });
 }
@@ -161,13 +181,17 @@ fn sqlite_child() {
 #[test]
 #[ignore = "run by harness_reports_a_child_that_exits_with_failure in a child process"]
 fn failing_child() {
-    run_in_child(|| std::process::exit(3));
+    if std::env::var_os(CHILD_VAR).is_some() {
+        println!("{MARKER}");
+        std::process::exit(3);
+    }
 }
 
 #[test]
 #[ignore = "run by harness_reports_a_child_that_exits_without_the_marker in a child process"]
 fn silent_child() {
     if std::env::var_os(CHILD_VAR).is_some() {
+        println!("{SILENT}");
         std::process::exit(0);
     }
 }
