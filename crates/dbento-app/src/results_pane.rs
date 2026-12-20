@@ -3936,7 +3936,8 @@ impl Render for ResultsPane {
                     .child(t)
             });
             // The row keeps its natural width until the last level, so an overflow shows how
-            // much room this level needs; at the last level the left-hand group clips instead.
+            // much room this level needs; at the last level the left-hand group's texts clip
+            // instead, while the action and the lock after them stay whole.
             let fits = Rc::new(Cell::new(None));
             let measured = Rc::clone(&fits);
             let row = div()
@@ -3958,66 +3959,76 @@ impl Render for ResultsPane {
                         .gap_3()
                         .map(|d| match last {
                             false => d.flex_grow(1.).flex_shrink_0(),
-                            true => d.flex_1().min_w_0().overflow_hidden(),
+                            true => d.flex_1().min_w_0(),
                         })
-                        // A failure, a write or a statement that never ran has no rows to count.
-                        .when(!failed && status.is_none() && plan_shown.is_none(), |d| {
-                            d.child(
-                                div()
-                                    .flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(ui::icon(ui::Icons::Rows3, px(12.), dim))
-                                    .child(
-                                        div()
-                                            .id("footer-rows")
-                                            .role(Role::Label)
-                                            .accessibility_id("footer-rows")
-                                            // AT-SPI names a Label by its value, not its label.
-                                            .aria_value(rows.clone())
-                                            .aria_label(rows.clone())
-                                            .test_support()
-                                            .whitespace_nowrap()
-                                            .when_some(rows_tip, |d, tip| {
-                                                d.tooltip(move |window, cx| {
-                                                    theme::tooltip(tip.clone(), window, cx)
-                                                })
-                                            })
-                                            .child(rows),
-                                    ),
-                            )
-                        })
-                        .children(count)
-                        .children(local_sort)
-                        .children(pending.map(|text| {
+                        .child(
                             div()
-                                .id("footer-pending")
-                                .aria_label(text.clone())
-                                .test_support()
-                                .flex_none()
-                                .text_color(pending_text)
-                                .child(text)
-                        }))
-                        .children(note.map(|(text, color, tip)| {
-                            div()
-                                .id("footer-note")
-                                .aria_label(text.clone())
-                                .test_support()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(color)
-                                .when_some(tip, |d, tip| {
-                                    d.tooltip(move |window, cx| {
-                                        theme::tooltip(tip.clone(), window, cx)
-                                    })
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .map(|d| match last {
+                                    false => d.flex_none(),
+                                    true => d.flex_initial().min_w_0().overflow_hidden(),
                                 })
-                                .child(text)
-                        }))
-                        .children(auto_paused)
-                        .children(fill)
-                        .children(fetch)
-                        .children(resume)
+                                // A failure, a write or a statement that never ran has no rows to count.
+                                .when(!failed && status.is_none() && plan_shown.is_none(), |d| {
+                                    d.child(
+                                        div()
+                                            .flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(ui::icon(ui::Icons::Rows3, px(12.), dim))
+                                            .child(
+                                                div()
+                                                    .id("footer-rows")
+                                                    .role(Role::Label)
+                                                    .accessibility_id("footer-rows")
+                                                    // AT-SPI names a Label by its value, not its label.
+                                                    .aria_value(rows.clone())
+                                                    .aria_label(rows.clone())
+                                                    .test_support()
+                                                    .whitespace_nowrap()
+                                                    .when_some(rows_tip, |d, tip| {
+                                                        d.tooltip(move |window, cx| {
+                                                            theme::tooltip(tip.clone(), window, cx)
+                                                        })
+                                                    })
+                                                    .child(rows),
+                                            ),
+                                    )
+                                })
+                                .children(count)
+                                .children(local_sort)
+                                .children(pending.map(|text| {
+                                    div()
+                                        .id("footer-pending")
+                                        .aria_label(text.clone())
+                                        .test_support()
+                                        .flex_none()
+                                        .text_color(pending_text)
+                                        .child(text)
+                                }))
+                                .children(note.map(|(text, color, tip)| {
+                                    div()
+                                        .id("footer-note")
+                                        .aria_label(text.clone())
+                                        .test_support()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(color)
+                                        .when_some(tip, |d, tip| {
+                                            d.tooltip(move |window, cx| {
+                                                theme::tooltip(tip.clone(), window, cx)
+                                            })
+                                        })
+                                        .child(text)
+                                }))
+                                .children(auto_paused)
+                                .children(fill)
+                                .children(fetch)
+                                .children(resume),
+                        )
                         .children(raise)
                         .children(read_only),
                 )

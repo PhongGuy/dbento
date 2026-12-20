@@ -495,3 +495,61 @@ fn the_footer_text_buttons_become_whole_icons_in_the_smallest_window(cx: &mut Te
         assert!(bounds(cx, o.win, id).unwrap().size.width > px(60.), "{id}");
     }
 }
+
+#[gpui_kit::test]
+fn run_again_stays_whole_beside_a_count_in_the_smallest_window(cx: &mut TestAppContext) {
+    // A counted, locally sorted, read-only park: the count text crowds the left-hand group.
+    let o = opened(cx, "", "read_only = true", 0);
+    let m = o.model(cx);
+    m.update(cx, |m, _| m.set_max_rows(Some(1_000)));
+    o.run(cx, FIVE_K);
+    wait_real(cx, "the park", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    m.update(cx, |m, cx| assert!(m.sort_loaded(0, 0, Some(true), cx)));
+    support::click_id(cx, o.win, "count");
+    wait_real(cx, "the closed stream", |cx| {
+        m.read_with(cx, |m, _| !m.running() && m.parked_at_cap().is_none())
+    });
+    wait_real(cx, "run again", |cx| present(cx, o.win, "run-again"));
+    let (min_w, min_h) = dbento_app::app::MIN_WINDOW;
+    for (w, h) in [
+        (1440., 900.),
+        (900., 600.),
+        (700., 600.),
+        (min_w, 800.),
+        (min_w, min_h),
+    ] {
+        resize(cx, o.win, w, h);
+        let footer = bounds(cx, o.win, "result-footer").unwrap();
+        let left = bounds(cx, o.win, "footer-left").unwrap();
+        let end = bounds(cx, o.win, "inspector-toggle").unwrap();
+        let b = bounds(cx, o.win, "run-again").unwrap();
+        // The left-hand group clips what it cannot fit: whatever it lays out past its edge
+        // lands under the row view buttons unseen. Run again must show inside the group or
+        // in the room between it and those buttons.
+        let shown = b.right() <= left.right() + px(0.5)
+            || (b.left() >= left.right() - px(0.5) && b.right() <= end.left() + px(0.5));
+        assert!(
+            shown,
+            "at {w}x{h} run-again {b:?} is clipped by footer-left {left:?} under {end:?}"
+        );
+        assert!(
+            within(b, footer),
+            "at {w}x{h} run-again {b:?} leaves {footer:?}"
+        );
+        assert!(
+            b.size.width > px(10.),
+            "at {w}x{h} run-again {b:?} is squashed"
+        );
+    }
+    let b = bounds(cx, o.win, "run-again").unwrap();
+    assert!(
+        b.size.width <= px(28.),
+        "at the smallest window run-again {b:?} is not an icon"
+    );
+    assert_eq!(
+        label_of(cx, o.win, "footer-read-only").as_deref(),
+        Some("read-only")
+    );
+}
