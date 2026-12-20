@@ -361,3 +361,15 @@ fn a_lifetime_close_shows_its_note_and_offers_run_again(cx: &mut TestAppContext)
         Some("Run again with 10,000")
     );
 }
+
+#[test]
+fn the_total_pause_names_what_is_held_and_the_limit() {
+    assert_eq!(
+        auto_pause_text(AutoPause::Total {
+            held: 3 << 29,
+            cap: 2 << 30
+        }),
+        "Auto-load paused: open results hold 1.5 GiB of the 2.0 GiB limit for all results. \
+         Close other results or raise the limit."
+    );
+}

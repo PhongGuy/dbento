@@ -430,6 +430,12 @@ pub fn auto_pause_text(p: AutoPause) -> String {
         AutoPause::Rows(n) => format!("Auto-load paused at {} rows", group_digits(n)),
         AutoPause::Memory => "Auto-load paused at half the memory budget".into(),
         AutoPause::LocalSort => "Auto-load paused while sorted locally".into(),
+        AutoPause::Total { held, cap } => format!(
+            "Auto-load paused: open results hold {} of the {} limit for all results. \
+             Close other results or raise the limit.",
+            crate::objects::size_words(held),
+            crate::objects::size_words(cap)
+        ),
     }
 }
 

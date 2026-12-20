@@ -306,6 +306,7 @@ mod team_session;
 mod team_sign_out;
 mod theme;
 mod title_controls;
+mod total_cap;
 mod tree_affordances;
 mod tree_menu;
 mod txn;
