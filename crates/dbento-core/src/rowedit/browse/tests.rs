@@ -767,3 +767,44 @@ fn a_mysql_number_key_that_is_not_a_plain_number_cannot_continue() {
         );
     }
 }
+
+#[test]
+fn a_sorted_sqlite_cursor_writes_only_bytes_that_must_be_a_blob() {
+    let l = lite();
+    let id = [("id", num("7"))];
+    let loose = |v| browse_sql(&l, &after("loose", false, v, &id));
+    for (bytes, hex) in [(&b"a'b"[..], "612762"), (&[0], "00"), (&[], "")] {
+        assert!(
+            loose(SortValue::Bytes(bytes.to_vec()))
+                .unwrap()
+                .contains(&format!("((loose, id) > (X'{hex}', 7))")),
+            "{bytes:?}"
+        );
+    }
+    // Text that is not UTF-8 also arrives as bytes, so these could be either class.
+    for bytes in [&[0xff][..], &[b'a', 0xc3], &[0xed, 0xa0, 0x80]] {
+        assert_eq!(
+            loose(SortValue::Bytes(bytes.to_vec())),
+            Err(unkeyable("loose")),
+            "{bytes:?}"
+        );
+    }
+    assert_eq!(
+        loose(SortValue::Bytes(vec![b'a'; 4_100])),
+        Err(unkeyable("loose")),
+        "longer than a literal may be"
+    );
+}
+
+#[test]
+fn sqlite_text_holding_a_nul_is_refused() {
+    let l = lite();
+    assert_eq!(
+        browse_sql(&l, &after("title", false, txt("a\0b"), &[("id", num("7"))])),
+        Err(unkeyable("title"))
+    );
+    assert_eq!(
+        browse_sql(&l, &after("title", false, txt("a"), &[("id", txt("\0"))])),
+        Err(unkeyable("id"))
+    );
+}

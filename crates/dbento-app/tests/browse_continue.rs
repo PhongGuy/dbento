@@ -27,7 +27,7 @@ const LITE: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, g INTEGER, v TEXT); \
     INSERT INTO bt SELECT x, x % 7, 'v' || x, CAST(x % 7 AS BLOB) FROM r; \
     CREATE TABLE lt(id INTEGER PRIMARY KEY, loose); \
     WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 2500) \
-    INSERT INTO lt SELECT x, CASE WHEN x < 1000 THEN x ELSE CAST(x AS BLOB) END FROM r;";
+    INSERT INTO lt SELECT x, CASE WHEN x < 1000 THEN x ELSE CAST(x || CAST(X'ff' AS TEXT) AS BLOB) END FROM r;";
 const PG: &str = "CREATE TABLE t(id int PRIMARY KEY, g int, v text); \
     INSERT INTO t SELECT x, x % 7, 'v' || x FROM generate_series(1, 2500) x; \
     CREATE TABLE heap(a int); INSERT INTO heap SELECT x FROM generate_series(1, 2500) x;";
@@ -945,7 +945,8 @@ fn a_sorted_browse_with_no_budget_left_falls_back_to_skip(cx: &mut TestAppContex
 #[gpui_kit::test]
 fn a_sorted_browse_whose_last_value_cannot_page_by_key_falls_back_to_skip(cx: &mut TestAppContext) {
     let fx = fixture(LITE, "");
-    // SQLite orders BLOBs after numbers, so the 1,000th row in `loose` order is the BLOB '1000'.
+    // SQLite orders BLOBs after numbers, so the 1,000th row in `loose` order is a BLOB
+    // of '1000' and a byte that is not UTF-8.
     let m = browsing(cx, &fx, "lt", tuning(), "");
     let skipped = skips(cx, &m);
     ended(cx, &m);
