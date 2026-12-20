@@ -22,8 +22,9 @@ pub const GRID_SIZES: RangeInclusive<u8> = 10..=20;
 pub const STREAM_LIFETIMES: RangeInclusive<u32> = 0..=60;
 /// The lifetimes the settings control offers, in minutes; Never (0) comes last.
 pub const STREAM_LIFETIME_CHOICES: [u32; 6] = [1, 2, 5, 10, 30, 0];
-/// The total result memory in GiB before auto-load pauses; provisional until measured.
-pub const DEFAULT_RESULTS_MEMORY_GIB: u32 = 2;
+/// The total result memory in GiB before auto-load pauses. Measured across many tabs: after closes
+/// and reopens the process can hold near 3 bytes per counted byte, so 1 GiB stays under 4 GiB.
+pub const DEFAULT_RESULTS_MEMORY_GIB: u32 = 1;
 /// The GiB the results memory setting may take; 0 means Off.
 pub const RESULTS_MEMORY_GIB: RangeInclusive<u32> = 0..=64;
 /// The totals the settings control offers, in GiB; Off (0) comes last.

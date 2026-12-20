@@ -662,9 +662,9 @@ fn the_results_page_sets_the_memory_for_all_results(cx: &mut TestAppContext) {
         assert!(present(cx, d.win, id), "{id}");
     }
     assert_eq!(
-        selected_of(cx, &d, "settings-results-memory-2"),
+        selected_of(cx, &d, "settings-results-memory-1"),
         Some(true),
-        "2 GiB by default"
+        "1 GiB by default"
     );
     assert_eq!(
         label_of(cx, d.win, "settings-results-memory-off").as_deref(),
