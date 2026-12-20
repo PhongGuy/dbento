@@ -109,6 +109,7 @@ use crate::schema_tree::{NodeKey, select_text};
 use crate::settings::Settings;
 use crate::settings_dialog::{SettingsView, SettingsViewEvent};
 use crate::settings_store::{self, SettingsEvent, SettingsStore};
+use crate::shell_link::{self, ShellLinkAction};
 use crate::sidebar::{Sidebar, SidebarEvent, color_name, tag_color};
 use crate::ssh::{SshContext, TypedHop, apply_follow, ssh_follow, ssh_route};
 use crate::staged::discard_title;
@@ -2768,6 +2769,8 @@ impl Shell {
             C::JoinTeamWorkspace => self.open_team_dialog(TeamDialogMode::Join, window, cx),
             C::TeamSignOut => self.team_sign_out(window, cx),
             C::CheckForUpdates => updates::check_now(cx),
+            C::InstallShellCommand => shell_link::run(ShellLinkAction::Install, window, cx),
+            C::RemoveShellCommand => shell_link::run(ShellLinkAction::Remove, window, cx),
             // Like the `query-save` button: focus the editor so the action reaches the tab's
             // own handlers, whatever the dialog refocused on close.
             C::RunStatement

@@ -112,6 +112,11 @@ mod keychain;
 #[cfg(feature = "keychain")]
 pub use keychain::KeychainStore;
 
+#[cfg(any(unix, feature = "update"))]
+mod bundle_path;
+#[cfg(unix)]
+pub mod shell_link;
+
 #[cfg(feature = "update")]
 pub mod update;
 
