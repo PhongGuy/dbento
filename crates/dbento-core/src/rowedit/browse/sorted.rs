@@ -35,34 +35,52 @@ impl SortValue {
 }
 
 /// The longest literal a cursor writes into SQL; a longer value cannot continue by key.
-const MAX_LITERAL: usize = 8192;
+pub(crate) const MAX_LITERAL: usize = 8192;
 
 /// Whether `text` is a plain decimal number, `-?digits(.digits)?([eE][+-]?digits)?`, so it can
 /// be written into SQL verbatim; `inf`, `NaN` and anything else are refused.
 pub(crate) fn number_ok(text: &str) -> bool {
-    // Consumes a run of ASCII digits and says whether there was at least one.
-    fn digits(c: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool {
-        let mut any = false;
-        while c.next_if(char::is_ascii_digit).is_some() {
-            any = true;
+    match text.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => {
+            let exponent = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+            exact_number_ok(mantissa) && ascii_digits(exponent)
         }
-        any
+        None => exact_number_ok(text),
     }
-    let mut c = text.chars().peekable();
-    c.next_if_eq(&'-');
-    if !digits(&mut c) {
-        return false;
+}
+
+/// Whether `text` is `-?digits(.digits)?`, an exact integer or decimal literal; with an exponent
+/// MySQL would read it as a DOUBLE, so none is allowed.
+pub(crate) fn exact_number_ok(text: &str) -> bool {
+    let unsigned = text.strip_prefix('-').unwrap_or(text);
+    match unsigned.split_once('.') {
+        Some((whole, fraction)) => ascii_digits(whole) && ascii_digits(fraction),
+        None => ascii_digits(unsigned),
     }
-    if c.next_if_eq(&'.').is_some() && !digits(&mut c) {
-        return false;
-    }
-    if c.next_if(|x| matches!(x, 'e' | 'E')).is_some() {
-        c.next_if(|x| matches!(x, '+' | '-'));
-        if !digits(&mut c) {
-            return false;
-        }
-    }
-    c.next().is_none()
+}
+
+// At least one character, every one an ASCII digit.
+fn ascii_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Whether a MySQL column holds exact integers or decimals, which compare exactly only against
+/// a bare number literal: a quoted one makes a row comparison compare as doubles.
+pub(crate) fn mysql_exact_number(column: &EditColumn) -> bool {
+    let base = mysql_base(column.meta().type_name()).to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "tinyint"
+            | "smallint"
+            | "mediumint"
+            | "int"
+            | "integer"
+            | "bigint"
+            | "decimal"
+            | "dec"
+            | "numeric"
+            | "fixed"
+    )
 }
 
 /// How a multi-column comparison is written.
