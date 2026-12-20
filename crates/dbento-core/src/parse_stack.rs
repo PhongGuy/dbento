@@ -72,6 +72,9 @@ pub(crate) mod nesting {
 }
 
 #[cfg(test)]
+mod never_aborts;
+
+#[cfg(test)]
 mod tests {
     use super::on_parse_stack;
 
