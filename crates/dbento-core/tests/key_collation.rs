@@ -1,9 +1,10 @@
 //! A key column whose collation is looser than its primary key: two keys the column calls equal
 //! are still two rows, so paging shows both.
 use crate::support::paging::{assert_pages_match, typed_rows};
-use crate::support::{Cell, Fixture, run, sqlite_fixture};
+use crate::support::{Cell, Fixture, pairs, rejected, row_key, run, sqlite_fixture, val};
 use dbento_core::{
-    Browse, EditTarget, Limits, RelationRef, Session, SessionOptions, Sort, browse_sql,
+    Browse, Change, ChangeOutcome, EditTarget, Limits, RelationRef, Session, SessionOptions, Sort,
+    browse_sql,
 };
 
 /// Keys NOCASE or RTRIM would merge, in an order neither key nor rowid gives.
@@ -182,5 +183,70 @@ async fn a_key_no_looser_than_its_index_keeps_its_sql() {
             "SELECT *\nFROM main.t\nORDER BY k ASC",
             "{column:?} {key:?}"
         );
+    }
+}
+
+const LEFT: &str = "SELECT group_concat(k || v, ' ' ORDER BY k COLLATE BINARY) FROM t";
+
+/// An update of `v` to 9 and a delete, each of the row keyed 'a' and loaded with v = 1.
+fn edits(guarded: bool) -> [Change; 2] {
+    let expected = || {
+        if guarded {
+            pairs(&[("v", val("1"))])
+        } else {
+            vec![]
+        }
+    };
+    let key = || row_key(&[("k", val("a"))]);
+    [
+        Change::Update {
+            key: key(),
+            set: pairs(&[("v", val("9"))]),
+            expected: expected(),
+        },
+        Change::Delete {
+            key: key(),
+            expected: expected(),
+        },
+    ]
+}
+
+fn two_cases(ty: &str, rows: &str) -> Fixture {
+    sqlite_fixture(
+        &format!(
+            "CREATE TABLE t(k {ty} COLLATE NOCASE, v INTEGER, PRIMARY KEY (k COLLATE BINARY)); \
+             INSERT INTO t VALUES {rows};"
+        ),
+        "",
+    )
+}
+
+#[tokio::test]
+async fn an_edit_reaches_only_the_row_with_that_exact_key() {
+    for ty in ["TEXT", ""] {
+        for guarded in [false, true] {
+            for (change, left) in edits(guarded).into_iter().zip(["A1 a9", "A1"]) {
+                let fx = two_cases(ty, "('a', 1), ('A', 1)");
+                let t = fx.target("t").await;
+                let applied = fx.apply_changes(&t, vec![change]).await.unwrap();
+                applied.commit().await.unwrap();
+                assert_eq!(fx.text(LEFT), left, "{ty:?} guarded {guarded}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_edit_of_a_deleted_row_never_lands_on_its_other_case() {
+    for ty in ["TEXT", ""] {
+        for guarded in [false, true] {
+            for change in edits(guarded) {
+                let fx = two_cases(ty, "('A', 1)");
+                let t = fx.target("t").await;
+                let got = rejected(fx.apply_changes(&t, vec![change]).await);
+                assert_eq!(got, [ChangeOutcome::Conflict], "{ty:?} guarded {guarded}");
+                assert_eq!(fx.text(LEFT), "A1");
+            }
+        }
     }
 }
