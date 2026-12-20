@@ -7,13 +7,17 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-/// One bench case: the app's mode, the workspace connection and the statement.
+/// One bench case: the app's mode, the workspace connection and the statement, plus the
+/// tabs mode's tab count, close-half cycles and total results cap (zero and none elsewhere).
 #[derive(Debug, Clone, Copy)]
 pub struct Case {
     pub name: &'static str,
     pub mode: &'static str,
     pub connection: &'static str,
     pub sql: &'static str,
+    pub tabs: usize,
+    pub cycles: usize,
+    pub cap_mib: Option<u64>,
 }
 
 const BIG: &str = "SELECT * FROM big WHERE id <= 1000000";
@@ -26,30 +30,45 @@ pub const CASES: [Case; 9] = [
         mode: "load",
         connection: "pg",
         sql: BIG,
+        tabs: 0,
+        cycles: 0,
+        cap_mib: None,
     },
     Case {
         name: "load_big_sqlite",
         mode: "load",
         connection: "lite",
         sql: BIG,
+        tabs: 0,
+        cycles: 0,
+        cap_mib: None,
     },
     Case {
         name: "load_wide_pg",
         mode: "load",
         connection: "pg",
         sql: WIDE,
+        tabs: 0,
+        cycles: 0,
+        cap_mib: None,
     },
     Case {
         name: "load_wide_sqlite",
         mode: "load",
         connection: "lite",
         sql: WIDE,
+        tabs: 0,
+        cycles: 0,
+        cap_mib: None,
     },
     Case {
         name: "cancel_pg",
         mode: "cancel",
         connection: "pg",
         sql: "SELECT pg_sleep(60)",
+        tabs: 0,
+        cycles: 0,
+        cap_mib: None,
     },
     ceiling("ceiling_wide_50k", "SELECT * FROM wide LIMIT 50000"),
     ceiling("ceiling_wide_100k", "SELECT * FROM wide LIMIT 100000"),
@@ -65,6 +84,46 @@ const fn ceiling(name: &'static str, sql: &'static str) -> Case {
         mode: "load",
         connection: "pg",
         sql,
+        tabs: 0,
+        cycles: 0,
+        cap_mib: None,
+    }
+}
+
+const TABS_WIDE: &str = "SELECT * FROM wide LIMIT 100000";
+const TABS_BIG: &str = "SELECT * FROM big WHERE id <= 500000";
+
+/// The tabs mode's cases, run only when named: each fills N tabs and closes half three times;
+/// `tabs_cap_wide_pg` fills 8 tabs once under a 128 MiB total cap.
+pub const TABS_CASES: [Case; 13] = [
+    tabs("tabs_wide_pg_2", "pg", TABS_WIDE, 2),
+    tabs("tabs_wide_pg_4", "pg", TABS_WIDE, 4),
+    tabs("tabs_wide_pg_8", "pg", TABS_WIDE, 8),
+    tabs("tabs_wide_sqlite_2", "lite", TABS_WIDE, 2),
+    tabs("tabs_wide_sqlite_4", "lite", TABS_WIDE, 4),
+    tabs("tabs_wide_sqlite_8", "lite", TABS_WIDE, 8),
+    tabs("tabs_big_pg_2", "pg", TABS_BIG, 2),
+    tabs("tabs_big_pg_4", "pg", TABS_BIG, 4),
+    tabs("tabs_big_pg_8", "pg", TABS_BIG, 8),
+    tabs("tabs_big_sqlite_2", "lite", TABS_BIG, 2),
+    tabs("tabs_big_sqlite_4", "lite", TABS_BIG, 4),
+    tabs("tabs_big_sqlite_8", "lite", TABS_BIG, 8),
+    Case {
+        cycles: 0,
+        cap_mib: Some(128),
+        ..tabs("tabs_cap_wide_pg", "pg", TABS_WIDE, 8)
+    },
+];
+
+const fn tabs(name: &'static str, connection: &'static str, sql: &'static str, n: usize) -> Case {
+    Case {
+        name,
+        mode: "tabs",
+        connection,
+        sql,
+        tabs: n,
+        cycles: 3,
+        cap_mib: None,
     }
 }
 
@@ -80,6 +139,17 @@ pub struct AppReport {
     pub first_paint_ms: Option<f64>,
     pub cancel_ms: Option<f64>,
     pub end: String,
+    #[serde(default)]
+    pub samples: Vec<TabsRow>,
+}
+
+/// One tabs-mode memory sample as the app reports it.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct TabsRow {
+    pub phase: String,
+    pub open: usize,
+    pub rss_anon_kib: u64,
+    pub ledger_bytes: u64,
 }
 
 /// One measure of one case against its limit.
@@ -191,6 +261,21 @@ pub fn ceiling_line(r: &AppReport) -> String {
     )
 }
 
+/// One line per tabs sample: the phase, tabs open, RssAnon and the results ledger in MiB.
+pub fn tabs_lines(r: &AppReport) -> Vec<String> {
+    r.samples
+        .iter()
+        .map(|s| {
+            let rss = s.rss_anon_kib as f64 / 1024.0;
+            let ledger = s.ledger_bytes as f64 / f64::from(1u32 << 20);
+            format!(
+                "{} {} open {} rss_anon {rss:.1} MiB ledger {ledger:.1} MiB",
+                r.case, s.phase, s.open
+            )
+        })
+        .collect()
+}
+
 // VmHWM growth over the run in MiB, scaled to a million rows like the core figure.
 fn growth_mib(r: &AppReport) -> f64 {
     if r.rows == 0 {
@@ -255,27 +340,28 @@ pub fn run(cases: &[String]) -> Result<i32> {
     for r in reports.iter().filter(|r| r.case.starts_with("ceiling_")) {
         println!("{}", ceiling_line(r));
     }
+    for line in reports.iter().flat_map(tabs_lines) {
+        println!("{line}");
+    }
     let met = verdicts.iter().filter(|v| v.ok).count();
     println!("{met} of {} targets met", verdicts.len());
     Ok(if met == verdicts.len() { 0 } else { 1 })
 }
 
-// The named cases, in the order named; an unknown name is an error listing them all.
+// The named cases, in the order named, from the default list or the tabs list; an unknown
+// name is an error listing both. No names runs the default list only.
 fn select(names: &[String]) -> Result<Vec<Case>> {
     if names.is_empty() {
         return Ok(CASES.to_vec());
     }
+    let known = || CASES.iter().chain(TABS_CASES.iter());
     names
         .iter()
         .map(|n| {
-            CASES
-                .iter()
-                .find(|c| c.name == n)
-                .copied()
-                .with_context(|| {
-                    let all: Vec<_> = CASES.iter().map(|c| c.name).collect();
-                    format!("unknown case {n:?}; the cases are {}", all.join(", "))
-                })
+            known().find(|c| c.name == n).copied().with_context(|| {
+                let all: Vec<_> = known().map(|c| c.name).collect();
+                format!("unknown case {n:?}; the cases are {}", all.join(", "))
+            })
         })
         .collect()
 }
@@ -346,6 +432,9 @@ fn run_case(case: &Case, app: &Path, out_dir: &Path) -> Result<AppReport> {
         "mode": case.mode,
         "connection": case.connection,
         "sql": case.sql,
+        "tabs": case.tabs,
+        "cycles": case.cycles,
+        "total_cap_bytes": case.cap_mib.map(|m| m << 20),
         "out": out,
     });
     std::fs::write(&config, serde_json::to_vec_pretty(&job)?)?;

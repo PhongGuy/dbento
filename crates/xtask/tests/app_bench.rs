@@ -1,6 +1,7 @@
 use std::path::Path;
 use xtask::app_bench::{
-    AppReport, CASES, Verdict, ceiling_line, evaluate, kwin_args, parse_core_median,
+    AppReport, CASES, TABS_CASES, Verdict, ceiling_line, evaluate, kwin_args, parse_core_median,
+    tabs_lines,
 };
 
 fn report(case: &str) -> AppReport {
@@ -187,5 +188,52 @@ fn a_ceiling_line_reports_heap_and_peak_growth() {
     assert_eq!(
         ceiling_line(&r),
         "ceiling_wide_100k    rows 100000 heap 56.0 MiB hwm_growth 130.0 MiB"
+    );
+}
+#[test]
+fn the_tabs_cases_are_named_only_and_cover_both_engines() {
+    assert!(
+        CASES.iter().all(|c| c.mode != "tabs"),
+        "the default run is unchanged"
+    );
+    let names: Vec<_> = TABS_CASES
+        .iter()
+        .map(|c| (c.name, c.connection, c.tabs))
+        .collect();
+    for (shape, n) in [
+        ("wide", 2),
+        ("wide", 4),
+        ("wide", 8),
+        ("big", 2),
+        ("big", 4),
+        ("big", 8),
+    ] {
+        for (engine, conn) in [("pg", "pg"), ("sqlite", "lite")] {
+            let name = format!("tabs_{shape}_{engine}_{n}");
+            assert!(
+                names
+                    .iter()
+                    .any(|(c, k, t)| *c == name && *k == conn && *t == n),
+                "{name}"
+            );
+        }
+    }
+    let cap = TABS_CASES
+        .iter()
+        .find(|c| c.name == "tabs_cap_wide_pg")
+        .unwrap();
+    assert_eq!((cap.tabs, cap.cycles, cap.cap_mib), (8, 0, Some(128)));
+    assert!(TABS_CASES.iter().all(|c| c.mode == "tabs"));
+}
+#[test]
+fn a_tabs_report_prints_one_line_per_sample() {
+    let r: AppReport = serde_json::from_str(r#"{"case":"tabs_wide_pg_2","rows":0,"heap_bytes":0,"hwm_before_kib":0,"hwm_loaded_kib":0,"hwm_end_kib":0,"first_paint_ms":null,"cancel_ms":null,"end":"Complete","samples":[{"phase":"fill","open":1,"rss_anon_kib":204800,"ledger_bytes":52428800}]}"#).unwrap();
+    assert_eq!(
+        tabs_lines(&r),
+        ["tabs_wide_pg_2 fill open 1 rss_anon 200.0 MiB ledger 50.0 MiB"]
+    );
+    assert!(
+        tabs_lines(&report("load_wide_pg")).is_empty(),
+        "samples default to none"
     );
 }
