@@ -21,6 +21,7 @@ use crate::confirm::frame;
 use crate::keymap::{self, chip_keys};
 use crate::link::LinkState;
 use crate::schema_tree::{NodeKey, lone_schema};
+use crate::shell_link;
 use crate::sidebar::Sidebar;
 use crate::theme::{self, CycleAppearance};
 use crate::ui::{self, Icons};
@@ -197,6 +198,8 @@ pub struct Sources {
     pub searched: Vec<String>,
     /// Each connection with exactly one schema, and that schema: its rows drop the prefix.
     pub lone_schemas: BTreeMap<String, String>,
+    /// Whether the app may manage the shell command, as [`shell_link::available`] says.
+    pub shell_link: bool,
 }
 
 /// A command the palette runs.
@@ -248,13 +251,17 @@ pub enum PaletteCommand {
     OpenSettings,
     /// Checks for a newer release now.
     CheckForUpdates,
+    /// Links the bundled CLI into `~/.local/bin`.
+    InstallShellCommand,
+    /// Takes that link away.
+    RemoveShellCommand,
     /// Switches the palette to the shortcut list.
     KeyboardShortcuts,
 }
 
 impl PaletteCommand {
     /// Every command, in the order the Commands group lists them.
-    pub const ALL: [PaletteCommand; 24] = [
+    pub const ALL: [PaletteCommand; 26] = [
         Self::NewTab,
         Self::CloseTab,
         Self::SaveQuery,
@@ -278,8 +285,15 @@ impl PaletteCommand {
         Self::CycleAppearance,
         Self::OpenSettings,
         Self::CheckForUpdates,
+        Self::InstallShellCommand,
+        Self::RemoveShellCommand,
         Self::KeyboardShortcuts,
     ];
+
+    /// Whether it needs an app that may manage the shell command.
+    fn manages_shell_link(self) -> bool {
+        matches!(self, Self::InstallShellCommand | Self::RemoveShellCommand)
+    }
 
     /// The row's label.
     pub fn label(self) -> &'static str {
@@ -307,11 +321,14 @@ impl PaletteCommand {
             Self::CycleAppearance => "Toggle appearance",
             Self::OpenSettings => "Open settings",
             Self::CheckForUpdates => "Check for updates",
+            Self::InstallShellCommand => "Install dbento shell command",
+            Self::RemoveShellCommand => "Remove dbento shell command",
             Self::KeyboardShortcuts => "Keyboard shortcuts",
         }
     }
 
-    /// The keymap action it stands for; None for `KeyboardShortcuts` and the team commands.
+    /// The keymap action it stands for; None for `KeyboardShortcuts`, the team commands
+    /// and the two shell command ones.
     pub fn action(self) -> Option<Box<dyn Action>> {
         Some(match self {
             Self::NewTab => Box::new(keymap::NewTab),
@@ -335,7 +352,11 @@ impl PaletteCommand {
             Self::CycleAppearance => Box::new(CycleAppearance),
             Self::OpenSettings => Box::new(keymap::OpenSettings),
             Self::CheckForUpdates => Box::new(keymap::CheckForUpdates),
-            Self::KeyboardShortcuts | Self::JoinTeamWorkspace | Self::TeamSignOut => return None,
+            Self::KeyboardShortcuts
+            | Self::JoinTeamWorkspace
+            | Self::TeamSignOut
+            | Self::InstallShellCommand
+            | Self::RemoveShellCommand => return None,
         })
     }
 
@@ -467,6 +488,7 @@ const RECENT_CAP: usize = 20;
 /// unranked status row per connection not Ready). `#`: "Saved queries" only, `>`:
 /// "Commands" only, `?`: "Keyboard shortcuts" only, each uncapped. Tables and recent rank by
 /// "schema.name", queries by path, connections by name, commands and shortcuts by label.
+/// The shell command's two commands show only with [`Sources::shell_link`].
 pub fn sections(src: &Sources, raw: &str) -> Vec<Section> {
     let (mode, query) = parse_query(raw);
     // Rank one group's texts and map the surviving indices back to rows, at most `cap` of them.
@@ -501,13 +523,13 @@ pub fn sections(src: &Sources, raw: &str) -> Vec<Section> {
         })
     };
     let commands = || {
-        let texts = PaletteCommand::ALL
-            .iter()
-            .map(|c| c.label().to_owned())
+        // Filtered once: a ranked index only means its command in this very list.
+        let list: Vec<PaletteCommand> = PaletteCommand::ALL
+            .into_iter()
+            .filter(|c| src.shell_link || !c.manages_shell_link())
             .collect();
-        group("Commands", texts, usize::MAX, &|i| {
-            Entry::Command(PaletteCommand::ALL[i])
-        })
+        let texts = list.iter().map(|c| c.label().to_owned()).collect();
+        group("Commands", texts, usize::MAX, &|i| Entry::Command(list[i]))
     };
     let shortcuts = || {
         // One row per label, so a command bound to several chords shows them side by side.
@@ -698,6 +720,7 @@ impl Palette {
             shortcuts: keymap::shortcuts(cx),
             searched: self.searched.clone(),
             lone_schemas,
+            shell_link: shell_link::available(cx),
         }
     }
 

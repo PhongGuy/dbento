@@ -300,8 +300,8 @@ pub(crate) fn sorted_condition(
 }
 
 /// The literal a sort cursor writes for `value`, None for Null; a value with no exact literal
-/// on `engine` is `Unkeyable` on `column`.
-fn sort_literal(
+/// on `engine` is `Unkeyable` on `column`. An unsorted SQLite cursor writes its key with it too.
+pub(super) fn sort_literal(
     target: &EditTarget,
     value: &SortValue,
     column: &str,
@@ -322,9 +322,16 @@ fn sort_literal(
             }
             literal
         }
+        // SQLite reads a statement only up to its first NUL.
+        (SortValue::Text(t), Engine::Sqlite) if t.contains('\0') => return Err(unkeyable()),
         (SortValue::Text(t), _) => quote_literal(engine, t),
         (SortValue::Number(n), _) if number_ok(n) => n.clone(),
         (SortValue::Bytes(b), Engine::Mysql) if binary() => format!("X'{}'", &pg_hex(b)[2..]),
+        // Text that is UTF-8 is delivered as Text, so these bytes are a blob; any others may be
+        // either, and SQLite orders the two apart.
+        (SortValue::Bytes(b), Engine::Sqlite) if std::str::from_utf8(b).is_ok() => {
+            format!("X'{}'", &pg_hex(b)[2..])
+        }
         (SortValue::Bytes(b), Engine::Postgres) => quote_literal(engine, &pg_hex(b)),
         _ => return Err(unkeyable()),
     };

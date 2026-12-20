@@ -114,13 +114,13 @@ test_every_cache_restore_drops_the_duckdb_sources() {
   done
 }
 
-# Most tests need containers, so macOS runs clippy and the core tests whose outcome is its own.
+# Most tests need containers, so macOS runs clippy and the core tests named here.
 test_ci_macos_runs_locked_clippy() {
   grep -qxF '    runs-on: macos-latest' "$CI" || fail "no macos-latest job"
   grep -qxF '        run: cargo clippy --workspace --all-targets --all-features --locked -- -Dwarnings' "$CI" \
     || fail "macOS clippy line"
-  grep -qE "^        run: cargo test --locked -p dbento-core --no-default-features --lib -- (.* )?'?parse_stack::'?( |$)" <<<"$(job_runs "$CI" macos-clippy)" \
-    || fail "the macOS job does not run the core parse_stack:: tests"
+  grep -qxF "        run: cargo test --locked -p dbento-core --no-default-features --lib -- 'ssh::proxy::' 'shell_link::' 'parse_stack::'" "$CI" \
+    || fail "macOS core tests line"
 }
 
 # Each engine feature builds on its own, so a cfg gap under reduced features fails CI; the

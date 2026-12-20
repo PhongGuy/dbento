@@ -83,6 +83,19 @@ async fn sqlite_sorted_pages_join_up_to_one_full_run() {
 }
 
 #[tokio::test]
+async fn sqlite_pages_past_blobs_that_hold_utf8() {
+    let fx = sqlite_fixture(
+        "CREATE TABLE m(id INTEGER PRIMARY KEY, loose); \
+         INSERT INTO m(loose) VALUES (X'61'), ('a'), (X''), (5), ('5'), (X'35'), (X'61'), (NULL), \
+           (X'c3a9'), (X'00'), (0.5);",
+        "",
+    );
+    let mut s = fx.session(SessionOptions::default()).await;
+    let m = fx.target("m").await;
+    page_all(&mut s, &m, &["loose"], "id <> 4", 2, "sqlite blobs").await;
+}
+
+#[tokio::test]
 async fn sqlite_refuses_blob_sorts_and_values_it_cannot_compare() {
     let fx = sqlite_fixture(LITE, "");
     let tt = fx.target("tt").await;
