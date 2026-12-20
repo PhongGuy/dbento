@@ -1,4 +1,5 @@
 //! The shell command's job and dialog, on a temp home and a temp bundle.
+use crate::scroll_layout::wheel;
 use crate::support::{self, Started, click_id, label_of, present, started, wait_real};
 use dbento_app::shell_link::{self, ShellLinkAction, ShellLinkPaths};
 use dbento_core::shell_link::{PATH_LINE, link_path};
@@ -23,8 +24,12 @@ impl Link {
 }
 /// The app with the shell command available, on a bundle and a home of its own.
 pub fn linkable(cx: &mut TestAppContext) -> Link {
+    linkable_in(cx, "")
+}
+/// [`linkable`] with the bundle and the home under `folder`.
+fn linkable_in(cx: &mut TestAppContext, folder: &str) -> Link {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().canonicalize().unwrap().join(folder);
     let macos = root.join("Dbento.app/Contents/MacOS");
     std::fs::create_dir_all(&macos).unwrap();
     std::fs::create_dir(root.join("home")).unwrap();
@@ -64,6 +69,9 @@ fn bounds_of(cx: &mut TestAppContext, win: AnyWindowHandle, id: &str) -> Bounds<
         w.find(SharedString::from(id.to_owned())).bounds()
     })
     .unwrap()
+}
+fn copied(cx: &mut TestAppContext) -> Option<String> {
+    cx.read_from_clipboard().and_then(|c| c.text())
 }
 fn shown(path: &Path) -> String {
     path.display().to_string()
@@ -215,6 +223,48 @@ fn the_dialog_fits_a_small_window(cx: &mut TestAppContext) {
         );
         close(cx, win);
     }
+}
+
+#[gpui_kit::test]
+fn a_long_path_in_a_small_window_scrolls_to_the_path_line(cx: &mut TestAppContext) {
+    let l = linkable_in(cx, &"long-folder-name-".repeat(12));
+    let win = l.s.win;
+    cx.simulate_window_resize(win, size(px(480.), px(320.)));
+    cx.run_until_parked();
+    run(cx, win, ShellLinkAction::Install);
+    wheel(cx, win, "shell-link-body", 0., -5000.);
+    let body = bounds_of(cx, win, "shell-link-body");
+    let line = bounds_of(cx, win, "shell-link-path");
+    assert!(
+        line.top() >= body.top() && line.bottom() <= body.bottom(),
+        "{line:?} outside {body:?}"
+    );
+    click_id(cx, win, "shell-link-copy");
+    assert_eq!(copied(cx).as_deref(), Some(PATH_LINE));
+}
+
+#[gpui_kit::test]
+fn enter_on_copy_copies_and_keeps_the_dialog(cx: &mut TestAppContext) {
+    let l = linkable(cx);
+    let win = l.s.win;
+    run(cx, win, ShellLinkAction::Install);
+    let focused = cx
+        .update_window(win, |_, w, cx| {
+            w.render_frame(cx);
+            w.press("tab", cx);
+            w.render_frame(cx);
+            w.find("shell-link-copy").focused()
+        })
+        .unwrap();
+    assert_eq!(focused, Some(true), "Tab did not reach Copy");
+    cx.update_window(win, |_, w, cx| w.press("enter", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(copied(cx).as_deref(), Some(PATH_LINE));
+    assert!(
+        present(cx, win, "shell-link-dialog"),
+        "Enter on Copy closed the dialog"
+    );
 }
 
 #[gpui_kit::test]

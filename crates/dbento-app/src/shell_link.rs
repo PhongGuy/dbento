@@ -49,6 +49,7 @@ mod unix {
         InstallLinkError, Installed, PATH_LINE, RemoveLinkError, Removed, install, link_path,
         remove,
     };
+    use gpui_kit::base::actions::Confirm;
     use gpui_kit::component::button::{Button, ButtonVariants as _};
     use gpui_kit::component::scroll::ScrollbarAxis;
     use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
@@ -173,10 +174,13 @@ mod unix {
             let (report, close_focus) = (report.clone(), close_focus.clone());
             capped(frame, capped_top(window), window, move |column, _, cx| {
                 let close = with_keys(
-                    ui::secondary(Button::new("shell-link-close"))
-                        .label("Close")
-                        .h(px(32.))
-                        .track_focus(&close_focus),
+                    ui::secondary(ui::accessibility_id(
+                        Button::new("shell-link-close"),
+                        "shell-link-close",
+                    ))
+                    .label("Close")
+                    .h(px(32.))
+                    .track_focus(&close_focus),
                     Some("Esc"),
                     ChoiceStyle::Neutral,
                     cx,
@@ -227,6 +231,10 @@ mod unix {
         });
     }
 
+    fn copy_path_line(cx: &mut App) {
+        cx.write_to_clipboard(ClipboardItem::new_string(PATH_LINE.to_owned()));
+    }
+
     /// The boxed PATH line over a button that copies it.
     fn path_line(cx: &App) -> impl IntoElement + use<> {
         let theme = cx.theme();
@@ -249,13 +257,13 @@ mod unix {
             )
             .child(
                 h_flex().child(div().flex_1()).child(
-                    Button::new("shell-link-copy")
+                    ui::accessibility_id(Button::new("shell-link-copy"), "shell-link-copy")
                         .ghost()
                         .xsmall()
                         .label("Copy")
-                        .on_click(|_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(PATH_LINE.to_owned()));
-                        }),
+                        .on_click(|_, _, cx| copy_path_line(cx))
+                        // The dialog binds Enter to Confirm, which would close it instead.
+                        .on_action(|_: &Confirm, _, cx| copy_path_line(cx)),
                 ),
             )
     }
