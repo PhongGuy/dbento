@@ -404,6 +404,47 @@ fn the_footer_and_toolbar_settle_after_a_resize_without_further_input(cx: &mut T
     );
 }
 
+// Whether each Start row's chip is in the frame the window last drew by itself.
+fn start_chips_as_drawn(cx: &mut TestAppContext, win: AnyWindowHandle) -> Vec<bool> {
+    cx.update_window(win, |_, w, _| {
+        (0..4usize)
+            .map(|ix| w.try_find(("start-keys", ix)).is_some())
+            .collect()
+    })
+    .unwrap()
+}
+
+// A window resize always gets a second frame from the split settling, so the dock is what
+// narrows the Start panel here: it moves the tab area's width without resizing the split.
+#[gpui_kit::test]
+fn the_start_panel_chips_settle_when_the_dock_opens_or_closes_without_further_input(
+    cx: &mut TestAppContext,
+) {
+    let o = opened(cx, "", "", 0);
+    cx.update_window(o.win, |_, w, cx| w.press("ctrl-w", cx))
+        .unwrap();
+    cx.run_until_parked();
+    // Wide enough for every chip until the dock takes its share of the tab area.
+    resize(cx, o.win, 800., 800.);
+    assert_eq!(start_chips_as_drawn(cx, o.win), [true; 4]);
+    for open in [true, false] {
+        o.shell.update(cx, |s, cx| s.toggle_history(cx));
+        cx.run_until_parked();
+        let settled = start_chips_as_drawn(cx, o.win);
+        assert_eq!(settled, [!open; 4], "with the dock open: {open}");
+        for _ in 0..4 {
+            cx.update_window(o.win, |_, w, cx| w.render_frame(cx))
+                .unwrap();
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            settled,
+            start_chips_as_drawn(cx, o.win),
+            "with the dock open: {open}, the chips kept changing after the toggle had settled"
+        );
+    }
+}
+
 // Parks `sql` at a 1,000-row cap, then ends the park as its idle expiry would.
 fn expired(cx: &mut TestAppContext, o: &support::Opened, sql: &str) {
     let m = o.model(cx);
@@ -453,4 +494,62 @@ fn the_footer_text_buttons_become_whole_icons_in_the_smallest_window(cx: &mut Te
         resize(cx, o.win, 1440., 900.);
         assert!(bounds(cx, o.win, id).unwrap().size.width > px(60.), "{id}");
     }
+}
+
+#[gpui_kit::test]
+fn run_again_stays_whole_beside_a_count_in_the_smallest_window(cx: &mut TestAppContext) {
+    // A counted, locally sorted, read-only park: the count text crowds the left-hand group.
+    let o = opened(cx, "", "read_only = true", 0);
+    let m = o.model(cx);
+    m.update(cx, |m, _| m.set_max_rows(Some(1_000)));
+    o.run(cx, FIVE_K);
+    wait_real(cx, "the park", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    m.update(cx, |m, cx| assert!(m.sort_loaded(0, 0, Some(true), cx)));
+    support::click_id(cx, o.win, "count");
+    wait_real(cx, "the closed stream", |cx| {
+        m.read_with(cx, |m, _| !m.running() && m.parked_at_cap().is_none())
+    });
+    wait_real(cx, "run again", |cx| present(cx, o.win, "run-again"));
+    let (min_w, min_h) = dbento_app::app::MIN_WINDOW;
+    for (w, h) in [
+        (1440., 900.),
+        (900., 600.),
+        (700., 600.),
+        (min_w, 800.),
+        (min_w, min_h),
+    ] {
+        resize(cx, o.win, w, h);
+        let footer = bounds(cx, o.win, "result-footer").unwrap();
+        let left = bounds(cx, o.win, "footer-left").unwrap();
+        let end = bounds(cx, o.win, "inspector-toggle").unwrap();
+        let b = bounds(cx, o.win, "run-again").unwrap();
+        // The left-hand group clips what it cannot fit: whatever it lays out past its edge
+        // lands under the row view buttons unseen. Run again must show inside the group or
+        // in the room between it and those buttons.
+        let shown = b.right() <= left.right() + px(0.5)
+            || (b.left() >= left.right() - px(0.5) && b.right() <= end.left() + px(0.5));
+        assert!(
+            shown,
+            "at {w}x{h} run-again {b:?} is clipped by footer-left {left:?} under {end:?}"
+        );
+        assert!(
+            within(b, footer),
+            "at {w}x{h} run-again {b:?} leaves {footer:?}"
+        );
+        assert!(
+            b.size.width > px(10.),
+            "at {w}x{h} run-again {b:?} is squashed"
+        );
+    }
+    let b = bounds(cx, o.win, "run-again").unwrap();
+    assert!(
+        b.size.width <= px(28.),
+        "at the smallest window run-again {b:?} is not an icon"
+    );
+    assert_eq!(
+        label_of(cx, o.win, "footer-read-only").as_deref(),
+        Some("read-only")
+    );
 }

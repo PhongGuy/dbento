@@ -94,7 +94,9 @@ use crate::password_follow::{
 use crate::persist::ChangeQueue;
 use crate::pick_row::ConnectionPick;
 use crate::query_files::{ask_name, name_problem, not_a_script, query_rel, save_target};
-use crate::query_tab::{FileBinding, QueryTab, QueryTabEvent, TOOLBAR_HEIGHT, toolbar_level};
+use crate::query_tab::{
+    FileBinding, QueryTab, QueryTabEvent, TOOLBAR_HEIGHT, notify_after_frame, toolbar_level,
+};
 use crate::recent_tabs::Recent;
 use crate::rename_secret::{
     adopt_held, bind_rename_keys, env_lines, env_notice, move_ask, not_moved_text, probe,
@@ -8042,7 +8044,7 @@ impl Shell {
                         toolbar_level(level, &mut s.start_needed, widest.get(), bounds.size.width);
                     if next != s.start_level {
                         s.start_level = next;
-                        cx.notify();
+                        notify_after_frame(cx.entity().downgrade(), cx);
                     }
                 });
             })
