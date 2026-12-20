@@ -186,6 +186,7 @@ syn = { version = "2.0.119", features = ["extra-traits", "fold", "full", "visit"
 
 [dev-dependencies]
 tempfile.workspace = true
+rusqlite = { workspace = true, features = ["collation"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "test-util", "time"] }
 aws-smithy-types.workspace = true
 aws-smithy-runtime-api = { workspace = true, features = ["test-util"] }

@@ -83,6 +83,7 @@ mod format_sql;
 mod future_sizes;
 mod history;
 mod key_browse_other_engines;
+mod key_collation;
 mod legacy_secret;
 mod libsql_catalog;
 mod libsql_connect;

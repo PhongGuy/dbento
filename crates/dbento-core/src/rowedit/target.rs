@@ -17,6 +17,7 @@ pub struct EditColumn {
     cast_type: String,
     editable: bool,
     insertable: bool,
+    key_binary: bool,
 }
 
 impl EditColumn {
@@ -26,7 +27,14 @@ impl EditColumn {
             cast_type,
             editable,
             insertable: editable,
+            key_binary: false,
         }
+    }
+
+    /// The column with [`Self::key_binary`] set to `on`.
+    pub(crate) fn with_key_binary(mut self, on: bool) -> Self {
+        self.key_binary = on;
+        self
     }
 
     /// The column as `Session::columns` describes it.
@@ -54,6 +62,12 @@ impl EditColumn {
     /// MySQL relation refused for editing keeps its columns insertable.
     pub fn insertable(&self) -> bool {
         self.insertable
+    }
+
+    /// Whether the column's collation may equate values its primary key keeps apart, so a key
+    /// comparison must name `COLLATE BINARY`. Only ever true on SQLite.
+    pub(crate) fn key_binary(&self) -> bool {
+        self.key_binary
     }
 }
 
@@ -180,6 +194,23 @@ impl EditTarget {
     /// The columns identifying a row, in key order; empty when rows cannot be edited.
     pub fn identity(&self) -> &[String] {
         &self.identity
+    }
+
+    /// Key column `name` as key comparisons and the key order write it: quoted, and compared by
+    /// its bytes when its own collation could merge two keys.
+    pub(crate) fn key_term(&self, name: &str) -> String {
+        let quoted = quote_ident(self.engine, name);
+        if self.column(name).is_some_and(EditColumn::key_binary) {
+            format!("{quoted} COLLATE BINARY")
+        } else {
+            quoted
+        }
+    }
+
+    /// Whether key column `key` still separates rows tied on `sort`: every other column does,
+    /// and the sort column itself only when its collation could merge two keys.
+    pub(crate) fn breaks_ties(&self, key: &str, sort: &str) -> bool {
+        key != sort || self.column(key).is_some_and(EditColumn::key_binary)
     }
 
     /// Whether rows can be identified, and so edited.
@@ -360,10 +391,15 @@ pub(crate) async fn sqlite_edit_target(
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(Some((kind, name, writable)))
+            let loose = if kind == "table" {
+                loose_key_columns(c, &schema, &name)?
+            } else {
+                Vec::new()
+            };
+            Ok(Some((kind, name, writable, loose)))
         })
         .await?;
-    let Some((kind, name, writable)) = found else {
+    let Some((kind, name, writable, loose)) = found else {
         return Err(missing(rel));
     };
     let rel = &RelationRef::new(rel.schema(), name);
@@ -378,7 +414,13 @@ pub(crate) async fn sqlite_edit_target(
             (n, declared.to_owned(), w)
         })
         .collect();
-    let columns = zip_columns(metas, extra)?;
+    let columns: Vec<EditColumn> = zip_columns(metas, extra)?
+        .into_iter()
+        .map(|c| {
+            let on = loose.iter().any(|n| n == c.name());
+            c.with_key_binary(on)
+        })
+        .collect();
 
     // A keyless table is addressed by the first rowid alias no column shadows.
     let mut identity = Vec::new();
@@ -403,6 +445,37 @@ pub(crate) async fn sqlite_edit_target(
         locators,
         false,
     ))
+}
+
+/// The primary key columns of a SQLite table whose own collation may equate values the key keeps
+/// apart: not BINARY, and some key part on the column has another collation. A rowid alias has
+/// no key index, so it is never listed.
+fn loose_key_columns(
+    c: &rusqlite::Connection,
+    schema: &str,
+    table: &str,
+) -> rusqlite::Result<Vec<String>> {
+    let parts = c
+        .prepare(
+            "SELECT part.name, part.coll FROM pragma_index_list(?1, ?2) AS list \
+             JOIN pragma_index_xinfo(list.name, ?2) AS part \
+             WHERE list.origin = 'pk' AND part.key = 1",
+        )?
+        .query_map([table, schema], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut loose = Vec::new();
+    for (column, key_collation) in parts {
+        let (_, collation, ..) = c.column_metadata(Some(schema), table, &column)?;
+        let collation = collation.as_deref().unwrap_or(c"BINARY").to_bytes();
+        if !collation.eq_ignore_ascii_case(b"BINARY")
+            && !collation.eq_ignore_ascii_case(key_collation.as_bytes())
+        {
+            loose.push(column);
+        }
+    }
+    Ok(loose)
 }
 
 /// Joins `Driver::columns` with the per-column `(name, cast type, editable)` read alongside
