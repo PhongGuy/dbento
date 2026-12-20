@@ -28,6 +28,17 @@ const LITE: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, g INTEGER, v TEXT); \
     CREATE TABLE lt(id INTEGER PRIMARY KEY, loose); \
     WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 2500) \
     INSERT INTO lt SELECT x, CASE WHEN x < 1000 THEN x ELSE CAST(x || CAST(X'ff' AS TEXT) AS BLOB) END FROM r;";
+/// Keys without a declared type: numbers, text that is not UTF-8 from the 1,000th row on, and
+/// a pair whose second part is NULL in every 1,000th row.
+const UNTYPED: &str = "CREATE TABLE n(k PRIMARY KEY, v); \
+    WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 2500) \
+    INSERT INTO n SELECT x, 'v' || x FROM r; \
+    CREATE TABLE raw(k PRIMARY KEY, v); \
+    WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 2500) \
+    INSERT INTO raw SELECT CASE WHEN x < 1000 THEN x ELSE x || CAST(X'ff' AS TEXT) END, x FROM r; \
+    CREATE TABLE gap(a, b, PRIMARY KEY (a, b)); \
+    WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 2500) \
+    INSERT INTO gap SELECT x, CASE WHEN x % 1000 = 0 THEN NULL ELSE x END FROM r;";
 const PG: &str = "CREATE TABLE t(id int PRIMARY KEY, g int, v text); \
     INSERT INTO t SELECT x, x % 7, 'v' || x FROM generate_series(1, 2500) x; \
     CREATE TABLE heap(a int); INSERT INTO heap SELECT x FROM generate_series(1, 2500) x;";
@@ -960,4 +971,50 @@ fn a_sorted_browse_whose_last_value_cannot_page_by_key_falls_back_to_skip(cx: &m
     ended(cx, &m);
     assert_eq!(*skipped.borrow(), [1000]);
     m.read_with(cx, |m, _| assert_eq!(m.results()[0].store.rows(), 2000));
+}
+
+#[gpui_kit::test]
+fn an_untyped_number_key_continues_by_key(cx: &mut TestAppContext) {
+    let fx = fixture(UNTYPED, "");
+    let m = browsing(cx, &fx, "n", tuning(), "");
+    let skipped = skips(cx, &m);
+    assert_eq!(drain(cx, &m), [Continuation::Keyset, Continuation::Keyset]);
+    assert!(skipped.borrow().is_empty());
+    let sql = browse_sql_of(cx, &m);
+    assert_eq!(rows_of(cx, &m), uncapped(cx, spec(&fx, "lite"), &sql));
+}
+
+/// An unsorted browse of `table` whose every last key has no cursor: no scroll continues it,
+/// and asking re-reads it by skipping to exactly the rows of one uncapped run.
+fn skips_only_when_asked(cx: &mut TestAppContext, table: &str) {
+    let fx = fixture(UNTYPED, "");
+    let m = browsing(cx, &fx, table, tuning(), "");
+    let skipped = skips(cx, &m);
+    ended(cx, &m);
+    m.update(cx, |m, cx| {
+        let run = m.run_id();
+        assert_eq!(m.continuation(), Some(Continuation::Skip(1000)), "{table}");
+        assert_eq!(m.scroll_load(0), None, "a Skip never loads by itself");
+        assert!(!m.load_on_scroll(0, cx), "a scroll never starts a Skip");
+        assert_eq!(m.run_id(), run, "the scroll ran nothing");
+    });
+    assert_eq!(
+        drain(cx, &m),
+        [Continuation::Skip(1000), Continuation::Skip(2000)],
+        "{table}"
+    );
+    assert_eq!(*skipped.borrow(), [1000, 2000], "each Skip says so");
+    let sql = browse_sql_of(cx, &m);
+    let full = uncapped(cx, spec(&fx, "lite"), &sql);
+    assert_eq!(rows_of(cx, &m), full, "{table} equals one uncapped run");
+}
+
+#[gpui_kit::test]
+fn a_last_key_that_is_not_utf8_skips_only_when_asked(cx: &mut TestAppContext) {
+    skips_only_when_asked(cx, "raw");
+}
+
+#[gpui_kit::test]
+fn a_last_key_holding_null_skips_only_when_asked(cx: &mut TestAppContext) {
+    skips_only_when_asked(cx, "gap");
 }

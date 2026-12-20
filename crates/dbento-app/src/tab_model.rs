@@ -390,7 +390,7 @@ pub enum CapView {
 pub enum Continuation {
     /// The browse re-runs after the last loaded row's key, or its sort value and key when sorted.
     Keyset,
-    /// A sort that cannot page by key re-runs and drops the first `n` rows.
+    /// A browse that cannot page by key re-runs and drops the first `n` rows.
     Skip(u64),
 }
 
@@ -4188,9 +4188,10 @@ impl TabModel {
 
     /// How result 0 would continue; None unless this tab browses a stable-key target, result 0
     /// ended `Truncated` by a park expiry, the run had a row cap, nothing runs or saves, no
-    /// Count or Export holds the session. Keyset also needs memory budget left and, unsorted, a
-    /// last key with no NULL or, sorted, a keyable sort whose cursor `keyset_fits`; a sorted
-    /// browse that misses those says Skip. Cheap: it never builds the browse SQL.
+    /// Count or Export holds the session. Keyset also needs memory budget left, a cursor
+    /// that `keyset_fits` and, sorted, a keyable sort; a browse that misses those says Skip,
+    /// except an unsorted one with no budget left, which says None. Cheap: it never builds the
+    /// browse SQL.
     pub fn continuation(&self) -> Option<Continuation> {
         let state = self.browse.as_ref()?;
         let ready = !self.closed
@@ -4206,24 +4207,22 @@ impl TabModel {
         if !ready || !matches!(store.end(), Some(StatementEnd::Truncated(_))) {
             return None;
         }
-        if let Some(sort) = &state.browse().sort {
-            let keyed = keyset_refusal(state.target(), &sort.column).is_none()
-                && self.keyset_budget() > 0
-                && self.next_keyset().is_some_and(|after| {
-                    keyset_fits(state.target(), &state.browse().clone().with_after(after)).is_ok()
-                });
-            return Some(if keyed {
-                Continuation::Keyset
-            } else {
-                Continuation::Skip(store.rows())
+        let budget = self.keyset_budget() > 0;
+        let keyable = match &state.browse().sort {
+            Some(sort) => keyset_refusal(state.target(), &sort.column).is_none(),
+            None if !budget => return None,
+            None => true,
+        };
+        let keyed = keyable
+            && budget
+            && self.next_keyset().is_some_and(|after| {
+                keyset_fits(state.target(), &state.browse().clone().with_after(after)).is_ok()
             });
-        }
-        let key = self.row_key(store.rows().checked_sub(1)?)?;
-        let keyed = key
-            .values()
-            .iter()
-            .all(|(_, v)| !matches!(v, EditValue::Null));
-        (keyed && self.keyset_budget() > 0).then_some(Continuation::Keyset)
+        Some(if keyed {
+            Continuation::Keyset
+        } else {
+            Continuation::Skip(store.rows())
+        })
     }
 
     /// The cursor after result 0's last row, read from its loaded cells so a staged edit never
@@ -4391,7 +4390,7 @@ impl TabModel {
             return false;
         };
         // Keyset resumes after the last row's cursor. Skip re-runs as is and drops what it
-        // repeats; a sorted cursor `browse_sql` still refuses falls back to it only when asked,
+        // repeats; a cursor `browse_sql` still refuses falls back to it only when asked,
         // so a scroll never starts a Skip.
         let keyed = match how {
             Continuation::Keyset => Some(self.next_keyset().and_then(|after| {
@@ -4401,9 +4400,7 @@ impl TabModel {
         };
         let (how, sql, max_rows, skip, max_result_bytes) = match keyed {
             Some(Some(sql)) => (how, sql, limit, 0, self.keyset_budget()),
-            Some(None) if state.browse().sort.is_none() || origin == Origin::Scroll => {
-                return false;
-            }
+            Some(None) if origin == Origin::Scroll => return false,
             // A Skip re-reads the rows it drops, so its run keeps the whole budget.
             _ => {
                 let n = self.results[0].store.rows();

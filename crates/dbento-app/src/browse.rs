@@ -207,7 +207,7 @@ pub enum BrowseEvent {
         /// The table they landed in.
         relation: RelationRef,
     },
-    /// A sorted continuation re-ran the browse and dropped the `rows` already loaded.
+    /// A continuation re-ran the browse and dropped the `rows` already loaded.
     Skipped {
         /// The rows already loaded, dropped from the re-run's start.
         rows: u64,
