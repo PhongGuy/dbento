@@ -1,8 +1,10 @@
 //! A key column whose collation is looser than its primary key: two keys the column calls equal
 //! are still two rows, so paging shows both.
 use crate::support::paging::{assert_pages_match, typed_rows};
-use crate::support::{Cell, Fixture, sqlite_fixture};
-use dbento_core::{Browse, SessionOptions, Sort, browse_sql};
+use crate::support::{Cell, Fixture, run, sqlite_fixture};
+use dbento_core::{
+    Browse, EditTarget, Limits, RelationRef, Session, SessionOptions, Sort, browse_sql,
+};
 
 /// Keys NOCASE or RTRIM would merge, in an order neither key nor rowid gives.
 const KEYS: &str = "('b', 1), ('a ', 1), ('A', 1), ('B', 2), ('a', 1), ('A ', 2), ('c', 2)";
@@ -18,10 +20,15 @@ fn keyed(column: &str, key: &str, options: &str) -> Fixture {
     )
 }
 
-/// Pages `table` by one and by two rows, unsorted and sorted on each of `columns` both ways.
+/// Pages `table` of `main` as [`page_target`] does, in a session of its own.
 async fn page_every_way(fx: &Fixture, table: &str, columns: &[&str]) {
     let t = fx.target(table).await;
     let mut s = fx.session(SessionOptions::default()).await;
+    page_target(&mut s, &t, columns).await;
+}
+
+/// Pages `t` by one and by two rows, unsorted and sorted on each of `columns` both ways.
+async fn page_target(s: &mut Session, t: &EditTarget, columns: &[&str]) {
     let mut browses = vec![Browse::default()];
     for column in columns {
         for descending in [false, true] {
@@ -30,12 +37,11 @@ async fn page_every_way(fx: &Fixture, table: &str, columns: &[&str]) {
     }
     for browse in &browses {
         for cap in [1, 2] {
-            assert_pages_match(&mut s, &t, browse, cap).await;
+            assert_pages_match(s, t, browse, cap).await;
         }
     }
 }
 
-// 1
 #[tokio::test]
 async fn keys_the_column_calls_equal_are_all_paged() {
     for (column, key) in [
@@ -54,7 +60,6 @@ async fn keys_the_column_calls_equal_are_all_paged() {
     }
 }
 
-// 2
 #[tokio::test]
 async fn one_looser_part_of_a_composite_key_is_paged() {
     let fx = sqlite_fixture(
@@ -69,7 +74,6 @@ async fn one_looser_part_of_a_composite_key_is_paged() {
     page_every_way(&fx, "twice", &["k", "v"]).await;
 }
 
-// 3
 #[tokio::test]
 async fn names_that_need_quotes_are_paged() {
     let fx = sqlite_fixture(
@@ -81,7 +85,31 @@ async fn names_that_need_quotes_are_paged() {
     page_every_way(&fx, "My \"t", &["a key", "v"]).await;
 }
 
-// 4
+/// `main` holds a table of the same name whose column and key collations are the other way
+/// round, so reading either from the wrong schema would leave the key unflagged and lose rows.
+#[tokio::test]
+async fn a_looser_key_in_an_attached_schema_is_paged() {
+    let fx = keyed("", "COLLATE NOCASE", "");
+    let aux = fx.dir.path().join("data/aux.db");
+    rusqlite::Connection::open(&aux)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TABLE t(k TEXT COLLATE NOCASE, v INTEGER, PRIMARY KEY (k COLLATE BINARY)); \
+             INSERT INTO t VALUES {KEYS};"
+        ))
+        .unwrap();
+    let mut s = fx.session(SessionOptions::default()).await;
+    let attach = format!("ATTACH '{}' AS \"aux \"\"schema\"", aux.display());
+    for r in run(&mut s, &attach, Limits::default()).await {
+        r.unwrap();
+    }
+    let t = s
+        .edit_target(&RelationRef::new("aux \"schema", "t"))
+        .await
+        .unwrap();
+    page_target(&mut s, &t, &["k", "v"]).await;
+}
+
 #[tokio::test]
 async fn a_key_collation_the_connection_lacks_still_pages() {
     let fx = sqlite_fixture("SELECT 1;", "");
