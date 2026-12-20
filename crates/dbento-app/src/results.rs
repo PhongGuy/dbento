@@ -2,11 +2,42 @@
 
 use std::cmp::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use dbento_core::{CellRef, ColumnInfo, DocumentRef, ResultBatch};
 
 use crate::grid::{cell_display, is_numeric};
 use crate::runner::StatementEnd;
+
+/// Process-wide sum of the heap bytes held by every result store charged to it.
+#[derive(Clone, Default)]
+pub struct ResultLedger(Arc<AtomicU64>);
+
+impl ResultLedger {
+    /// A ledger holding nothing.
+    pub fn new() -> ResultLedger {
+        ResultLedger::default()
+    }
+
+    /// The bytes charged now by every live store on this ledger.
+    pub fn total(&self) -> u64 {
+        self.0.load(AtomicOrdering::Relaxed)
+    }
+
+    // Relaxed suffices: the counter orders nothing else, and a release saturates at zero so a
+    // miscount can never wrap to a huge total.
+    fn add(&self, bytes: u64) {
+        self.0.fetch_add(bytes, AtomicOrdering::Relaxed);
+    }
+
+    fn release(&self, bytes: u64) {
+        let _ = self
+            .0
+            .try_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |t| {
+                Some(t.saturating_sub(bytes))
+            });
+    }
+}
 
 /// One statement's columns and rows. Batches are kept exactly as they arrive, so nothing is
 /// converted on receipt; a cell is located by binary search over the batch start rows. They
@@ -23,6 +54,9 @@ pub struct ResultStore {
     end: Option<StatementEnd>,
     /// While locally sorted: the data column, descending, and the loaded row each shown row reads.
     local: Option<LocalSort>,
+    ledger: ResultLedger,
+    /// What this store has charged to `ledger`; `settle` moves it to `heap_bytes()`.
+    charged: usize,
 }
 
 /// A batch's shown rows: its first `len` in order, or its last `len` newest first when
@@ -47,8 +81,13 @@ struct LocalSort {
 }
 
 impl ResultStore {
-    /// An empty store for a result with `columns`.
+    /// An empty store for a result with `columns`, on a ledger of its own.
     pub fn new(columns: Arc<[ColumnInfo]>) -> Self {
+        ResultStore::with_ledger(columns, &ResultLedger::new())
+    }
+
+    /// An empty store for a result with `columns` whose bytes are charged to `ledger`.
+    pub fn with_ledger(columns: Arc<[ColumnInfo]>, ledger: &ResultLedger) -> Self {
         ResultStore {
             columns,
             batches: Vec::new(),
@@ -59,7 +98,26 @@ impl ResultStore {
             sample_chars: Vec::new(),
             end: None,
             local: None,
+            ledger: ledger.clone(),
+            charged: 0,
         }
+    }
+
+    /// The total of the ledger this store is charged to.
+    pub fn ledger_total(&self) -> u64 {
+        self.ledger.total()
+    }
+
+    /// Moves the ledger by however much `heap_bytes()` changed since the last charge; every
+    /// mutator that can change it ends here.
+    fn settle(&mut self) {
+        let now = self.heap_bytes();
+        if now > self.charged {
+            self.ledger.add((now - self.charged) as u64);
+        } else {
+            self.ledger.release((self.charged - now) as u64);
+        }
+        self.charged = now;
     }
 
     /// Appends `batch`; an empty batch is ignored so every kept batch owns at least one row.
@@ -100,6 +158,7 @@ impl ResultStore {
             local.order = merged;
             self.local = Some(local);
         }
+        self.settle();
     }
 
     /// Puts `batch`, whose rows run oldest first, above every shown row, newest on top.
@@ -121,6 +180,7 @@ impl ResultStore {
         );
         self.batches.insert(0, Arc::new(batch));
         self.restart();
+        self.settle();
     }
 
     /// Drops shown rows from the bottom until at most `max_rows` remain and the kept batch
@@ -152,6 +212,7 @@ impl ResultStore {
         if dropped > 0 {
             self.local = None;
         }
+        self.settle();
         dropped
     }
 
@@ -207,11 +268,13 @@ impl ResultStore {
             descending,
             order,
         });
+        self.settle();
     }
 
     /// Restores loaded order.
     pub fn clear_local_sort(&mut self) {
         self.local = None;
+        self.settle();
     }
 
     /// (data column, descending) while sorted.
@@ -351,9 +414,10 @@ impl ResultStore {
 
     /// The rows loaded so far, in the current local order, as a store another thread may own;
     /// it shares the batches, and later pushes or sorts leave it as it was. How the statement
-    /// ended is not carried over.
+    /// ended is not carried over. It is charged to a fresh ledger of its own, so it never
+    /// counts against the shared total.
     pub fn snapshot(&self) -> ResultStore {
-        ResultStore {
+        let mut copy = ResultStore {
             columns: Arc::clone(&self.columns),
             batches: self.batches.clone(),
             windows: self.windows.clone(),
@@ -367,7 +431,11 @@ impl ResultStore {
                 descending: l.descending,
                 order: l.order.clone(),
             }),
-        }
+            ledger: ResultLedger::new(),
+            charged: 0,
+        };
+        copy.settle();
+        copy
     }
 
     /// Records how the statement ended.
@@ -383,6 +451,13 @@ impl ResultStore {
     /// How the statement ended, once it has.
     pub fn end(&self) -> Option<&StatementEnd> {
         self.end.as_ref()
+    }
+}
+
+impl Drop for ResultStore {
+    /// Releases whatever this store still has charged.
+    fn drop(&mut self) {
+        self.ledger.release(self.charged as u64);
     }
 }
 
