@@ -1,7 +1,7 @@
 //! `dbento update`: checks the signed release feed and, when this copy is a standalone
 //! download, replaces it in place. Every other install is pointed at the download page.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use dbento_core::update::{
     self, Available, CheckError, InstallKind, NotesError, Os, Product, Reason, UpdateConfig,
@@ -143,28 +143,59 @@ async fn install(cfg: &UpdateConfig, available: &Available, kind: &InstallKind, 
     }
 }
 
-// The install this binary runs from, classified over its canonical path; a debug build is
-// always a source build, so a test binary never replaces itself.
+// The install this binary runs from; a debug build is always a source build, so a test binary
+// never replaces itself.
 fn local_kind() -> InstallKind {
-    let exe = std::env::current_exe().and_then(std::fs::canonicalize);
-    let (Some(os), Ok(exe)) = (Os::current(), exe) else {
+    let (Some(os), Ok(exe)) = (Os::current(), std::env::current_exe()) else {
         return InstallKind::NotOwned(Reason::Unrecognised);
     };
     let appimage = std::env::var_os("APPIMAGE")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
+    kind_at(&exe, os, update::RELEASE_BUILD, appimage.as_deref())
+}
+
+// Classifies the install `exe` leads to, through any link.
+fn kind_at(exe: &Path, os: Os, release_build: bool, appimage: Option<&Path>) -> InstallKind {
+    let Ok(exe) = exe.canonicalize() else {
+        return InstallKind::NotOwned(Reason::Unrecognised);
+    };
     let app = if cfg!(windows) {
         "dbento-app.exe"
     } else {
         "dbento-app"
     };
     let sibling = exe.with_file_name(app).exists();
-    update::install_kind(
-        Product::Cli,
-        os,
-        update::RELEASE_BUILD,
-        &exe,
-        appimage.as_deref(),
-        sibling,
-    )
+    update::install_kind(Product::Cli, os, release_build, &exe, appimage, sibling)
+}
+
+#[cfg(all(test, unix))]
+mod link_tests {
+    use super::*;
+
+    // The app's shell command is a link into its bundle; replacing what it leads to would
+    // break the app's signature.
+    #[test]
+    fn a_link_into_the_app_bundle_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let macos = dir.path().join("Dbento.app/Contents/MacOS");
+        let bin = dir.path().join("home/.local/bin");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        // No dbento-app beside it, so the bundle path alone must be what refuses.
+        std::fs::write(macos.join("dbento"), b"cli").unwrap();
+        let link = bin.join("dbento");
+        std::os::unix::fs::symlink(macos.join("dbento"), &link).unwrap();
+        assert_eq!(
+            kind_at(&link, Os::Macos, true, None),
+            InstallKind::NotOwned(Reason::ShippedWithApp)
+        );
+        // The same file outside a bundle is one the updater may replace.
+        let plain = bin.join("plain");
+        std::fs::write(&plain, b"cli").unwrap();
+        assert_eq!(
+            kind_at(&plain, Os::Macos, true, None),
+            InstallKind::Standalone(plain.canonicalize().unwrap())
+        );
+    }
 }

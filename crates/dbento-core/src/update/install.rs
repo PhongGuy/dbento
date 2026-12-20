@@ -1,9 +1,9 @@
 //! Which installs the updater may replace.
 
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use super::{Format, Os, Product};
+use crate::bundle_path::mac_bundle;
 
 /// Whether this build came from the release workflow, which alone sets `DBENTO_RELEASE_BUILD`
 /// at compile time. Callers pass it to [`install_kind`].
@@ -146,14 +146,4 @@ fn inside_app_bundle(exe: &Path) -> bool {
                 .ends_with(".app")
         })
     })
-}
-
-/// The `X.app` directory when `exe` sits at `X.app/Contents/MacOS/<exe>`.
-fn mac_bundle(exe: &Path) -> Option<PathBuf> {
-    let named = |dir: &&Path, name: &str| dir.file_name() == Some(OsStr::new(name));
-    let macos = exe.parent().filter(|d| named(d, "MacOS"))?;
-    let contents = macos.parent().filter(|d| named(d, "Contents"))?;
-    let app = contents.parent()?;
-    let is_app = app.file_name()?.to_string_lossy().ends_with(".app");
-    is_app.then(|| app.to_path_buf())
 }
