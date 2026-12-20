@@ -1,9 +1,9 @@
 //! The total memory cap: two tab models on one ledger; auto-load pauses in the one asking for more.
 use crate::support;
-use crate::support::{MANY, fixture, init_tokio, spec, wait_real};
+use crate::support::{MANY, browsing, fixture, init_tokio, spec, wait_real};
 use dbento_app::results::ResultLedger;
 use dbento_app::runner::RunnerTuning;
-use dbento_app::tab_model::{AutoPause, CapView, ScrollLoad, TabModel};
+use dbento_app::tab_model::{AutoPause, CapView, Continuation, ScrollLoad, TabModel};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use std::time::Duration;
 
@@ -169,4 +169,81 @@ fn off_never_pauses_and_a_lowered_cap_drops_nothing(cx: &mut TestAppContext) {
         assert_eq!(m.scroll_load(0), Some(ScrollLoad::Fetch));
     });
     assert_eq!(ledger.total(), before);
+}
+
+/// A typed key, a key without a declared type, and a key whose 1,000th row holds a NULL.
+const BROWSED: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, g INTEGER); \
+    WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 2500) \
+    INSERT INTO t SELECT x, x % 7 FROM r; \
+    CREATE TABLE n(k PRIMARY KEY, v); INSERT INTO n SELECT id, g FROM t; \
+    CREATE TABLE gap(a, b, PRIMARY KEY (a, b)); \
+    INSERT INTO gap SELECT id, CASE WHEN id % 1000 = 0 THEN NULL ELSE id END FROM t;";
+
+fn ended(cx: &mut TestAppContext, m: &Entity<TabModel>) {
+    wait_real(cx, "result 0 to end", |cx| {
+        m.read_with(cx, |m, _| {
+            !m.running() && m.results().first().is_some_and(|r| r.store.end().is_some())
+        })
+    });
+}
+
+/// An expired browse of `table`, sorted on `sort` when given, with its first 1,000 rows loaded.
+fn expired(
+    cx: &mut TestAppContext,
+    fx: &support::Fx,
+    table: &str,
+    sort: Option<&str>,
+) -> Entity<TabModel> {
+    let tuning = RunnerTuning {
+        first_rows: 100_000,
+        park_at_cap: Duration::from_millis(300),
+        ..RunnerTuning::default()
+    };
+    let m = browsing(cx, fx, table, tuning, "");
+    ended(cx, &m);
+    if let Some(column) = sort {
+        assert!(
+            m.update(cx, |m, cx| m.cycle_sort(column, cx)),
+            "the sort cycles"
+        );
+        ended(cx, &m);
+    }
+    m
+}
+
+#[gpui_kit::test]
+fn the_total_holds_a_keyset_continuation_until_asked(cx: &mut TestAppContext) {
+    let fx = fixture(BROWSED, "");
+    for (table, sort) in [("t", None), ("t", Some("g")), ("n", None)] {
+        let m = expired(cx, &fx, table, sort);
+        m.update(cx, |m, cx| {
+            assert_eq!(m.continuation(), Some(Continuation::Keyset), "{table}");
+            assert_eq!(m.scroll_load(0), Some(ScrollLoad::Continue), "{table}");
+            m.set_total_cap(Some(1));
+            assert!(
+                matches!(m.auto_load_paused(0), Some(AutoPause::Total { cap: 1, .. })),
+                "{table} {sort:?}"
+            );
+            let run = m.run_id();
+            assert!(!m.load_on_scroll(0, cx), "{table} {sort:?} scrolls on");
+            assert_eq!(m.run_id(), run, "the scroll ran nothing");
+            assert!(m.continue_browse(cx), "asking still continues");
+        });
+        ended(cx, &m);
+        m.read_with(cx, |m, _| assert_eq!(m.results()[0].store.rows(), 2_000));
+    }
+}
+
+#[gpui_kit::test]
+fn a_skip_re_run_at_the_total_runs_only_when_asked(cx: &mut TestAppContext) {
+    let fx = fixture(BROWSED, "");
+    let m = expired(cx, &fx, "gap", None);
+    m.update(cx, |m, cx| {
+        m.set_total_cap(Some(1));
+        assert_eq!(m.continuation(), Some(Continuation::Skip(1_000)));
+        assert!(!m.load_on_scroll(0, cx), "a scroll never starts a Skip");
+        assert!(m.continue_browse(cx), "asking still continues");
+    });
+    ended(cx, &m);
+    m.read_with(cx, |m, _| assert_eq!(m.results()[0].store.rows(), 2_000));
 }
