@@ -1,10 +1,11 @@
 //! The results footer and status bar at the row cap: Fetch next, Fetch all, expiry and raise limit.
-use crate::support::{MANY, Opened, label_of, opened, present, wait_real};
+use crate::support::{MANY, Opened, click_id, label_of, opened, present, wait_real};
 use dbento_app::results_pane::{
     auto_pause_text, expiry_note, expiry_tip, expiry_warns, fetch_all_label, fetch_next_label,
     group_digits, raise_label, row_count, run_again_all_label, run_again_label,
 };
 use dbento_app::runner::{Event, ParkEnd, StatementEnd, StopReason};
+use dbento_app::settings_index::SettingsPage;
 use dbento_app::status_bar::truncation_text;
 use dbento_app::tab_model::{AutoPause, CapView, Expiry, raise_target, run_again_limit};
 use gpui_kit::test::TestWindowExt as _;
@@ -372,4 +373,47 @@ fn the_total_pause_names_what_is_held_and_the_limit() {
         "Auto-load paused: open results hold 1.5 GiB of the 2.0 GiB limit for all results. \
          Close other results or raise the limit."
     );
+}
+
+#[gpui_kit::test]
+fn the_total_pause_offers_raise_limit_which_opens_the_results_settings(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    parked(cx, &o);
+    assert!(!present(cx, o.win, "auto-pause-raise-limit"));
+    o.model(cx).update(cx, |m, cx| {
+        m.set_total_cap(Some(1));
+        cx.notify();
+    });
+    let label = label_of(cx, o.win, "auto-load-paused").unwrap_or_default();
+    assert!(
+        label.starts_with("Auto-load paused: open results hold "),
+        "{label}"
+    );
+    assert!(
+        label.ends_with(
+            " of the 1 byte limit for all results. Close other results or raise the limit."
+        ),
+        "{label}"
+    );
+    assert_eq!(
+        label_of(cx, o.win, "auto-pause-raise-limit").as_deref(),
+        Some("Raise limit")
+    );
+    click_id(cx, o.win, "auto-pause-raise-limit");
+    assert!(present(cx, o.win, "settings-dialog"));
+    let page = o
+        .shell
+        .read_with(cx, |s, cx| s.settings_view().map(|v| v.read(cx).page()));
+    assert_eq!(page, Some(SettingsPage::Results));
+    assert!(present(cx, o.win, "settings-row-results-memory"));
+}
+
+#[gpui_kit::test]
+fn only_the_total_pause_offers_raise_limit(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    parked(cx, &o);
+    o.model(cx)
+        .update(cx, |m, cx| assert!(m.sort_loaded(0, 0, Some(true), cx)));
+    assert!(present(cx, o.win, "auto-load-paused"));
+    assert!(!present(cx, o.win, "auto-pause-raise-limit"));
 }

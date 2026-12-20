@@ -103,11 +103,12 @@ use crate::rename_secret::{
 };
 use crate::restore::plan_restore;
 use crate::results::ResultLedger;
-use crate::results_pane::ResultView;
+use crate::results_pane::{OpenResultsSettings, ResultView};
 use crate::runner::{self, Event, RunnerSpec};
 use crate::schema_tree::{NodeKey, select_text};
 use crate::settings::Settings;
 use crate::settings_dialog::{SettingsView, SettingsViewEvent};
+use crate::settings_index::SettingsPage;
 use crate::settings_store::{self, SettingsEvent, SettingsStore};
 use crate::sidebar::{Sidebar, SidebarEvent, color_name, tag_color};
 use crate::ssh::{SshContext, TypedHop, apply_follow, ssh_follow, ssh_route};
@@ -6377,6 +6378,19 @@ impl Shell {
         .detach();
     }
 
+    /// Opens the Settings dialog on `page`; an already open dialog only switches page.
+    pub fn open_settings_on(
+        &mut self,
+        page: SettingsPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings(window, cx);
+        if let Some(view) = self.settings_view() {
+            view.update(cx, |v, cx| v.set_page(page, cx));
+        }
+    }
+
     /// Opens the Settings dialog; does nothing while it or any other dialog is open.
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.closing || self.settings_view.is_some() || window.has_active_dialog(cx) {
@@ -8500,6 +8514,9 @@ impl Render for Shell {
             .on_action(
                 cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &OpenResultsSettings, window, cx| {
+                this.open_settings_on(SettingsPage::Results, window, cx)
+            }))
             .on_action(cx.listener(|_, _: &CheckForUpdates, _, cx| updates::check_now(cx)))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| this.new_tab(window, cx)))
             .on_action(

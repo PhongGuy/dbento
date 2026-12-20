@@ -14,6 +14,7 @@ use dbento_core::{
     named_source_columns, quote_ident,
 };
 use gpui_kit::ClipboardItem;
+use gpui_kit::actions;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -423,6 +424,14 @@ fn lifetime_text(d: Duration) -> String {
         format!("{secs} s")
     }
 }
+
+actions!(
+    dbento,
+    [
+        /// Opens Settings on the Results page.
+        OpenResultsSettings
+    ]
+);
 
 /// The footer's `auto-load-paused` text: why reaching the end loads nothing by itself.
 pub fn auto_pause_text(p: AutoPause) -> String {
@@ -3706,7 +3715,18 @@ impl Render for ResultsPane {
                 Some(StatementEnd::Stopped { .. }) => Some(("stopped".to_owned(), dim, None)),
                 _ => None,
             };
-            let auto_paused = m.auto_load_paused(ix).map(|p| {
+            let pause = m.auto_load_paused(ix);
+            // Only the total cap is the user's own setting to raise; the other pauses are not.
+            let raise_total = matches!(pause, Some(AutoPause::Total { .. })).then(|| {
+                footer_text_button(
+                    "auto-pause-raise-limit",
+                    ui::Icons::Settings,
+                    "Raise limit".to_owned(),
+                    last,
+                )
+                .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenResultsSettings), cx))
+            });
+            let auto_paused = pause.map(|p| {
                 let text = auto_pause_text(p);
                 if level >= 2 {
                     return footer_glyph("auto-load-paused", ui::Icons::CircleStop, text, dim);
@@ -4031,6 +4051,7 @@ impl Render for ResultsPane {
                                         .child(text)
                                 }))
                                 .children(auto_paused)
+                                .children(raise_total)
                                 .children(fill)
                                 .children(fetch)
                                 .children(resume),
