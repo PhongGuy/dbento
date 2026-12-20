@@ -153,14 +153,33 @@ fn pause_and_lock_words_find_the_stream_lifetime_row() {
             "{q}"
         );
     }
-    for q in ["scroll", "results"] {
-        assert_eq!(
-            hits(q, &[], SettingsPage::Results),
-            [setting("load-on-scroll"), setting("stream-lifetime")],
-            "{q}"
-        );
-    }
+    assert_eq!(
+        hits("scroll", &[], SettingsPage::Results),
+        [setting("load-on-scroll"), setting("stream-lifetime")]
+    );
+    assert_eq!(
+        hits("results", &[], SettingsPage::Results),
+        [
+            setting("load-on-scroll"),
+            setting("stream-lifetime"),
+            setting("results-memory")
+        ]
+    );
     let e = entry("stream-lifetime").expect("a row");
     assert_eq!(e.label, "Close paused results after");
     assert!(e.description.contains("1 min"), "{}", e.description);
+}
+
+#[test]
+fn memory_words_find_the_results_memory_row() {
+    for q in ["memory", "limit", "total", "ram", "gib"] {
+        assert_eq!(
+            hits(q, &[], SettingsPage::Results),
+            [setting("results-memory")],
+            "{q}"
+        );
+    }
+    let e = entry("results-memory").expect("a row");
+    assert_eq!(e.label, "Memory for all results");
+    assert_eq!(e.page, SettingsPage::Results);
 }

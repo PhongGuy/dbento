@@ -645,3 +645,33 @@ fn search_finds_the_stream_lifetime_by_its_lock_words(cx: &mut TestAppContext) {
     assert!(present(cx, d.win, "settings-row-stream-lifetime"));
     assert!(!present(cx, d.win, "settings-row-load-on-scroll"));
 }
+
+#[gpui_kit::test]
+fn the_results_page_sets_the_memory_for_all_results(cx: &mut TestAppContext) {
+    let d = dialog(cx);
+    click_id(cx, d.win, "settings-nav-results");
+    assert!(present(cx, d.win, "settings-row-results-memory"));
+    for id in [
+        "settings-results-memory-1",
+        "settings-results-memory-2",
+        "settings-results-memory-4",
+        "settings-results-memory-8",
+        "settings-results-memory-16",
+        "settings-results-memory-off",
+    ] {
+        assert!(present(cx, d.win, id), "{id}");
+    }
+    assert_eq!(
+        selected_of(cx, &d, "settings-results-memory-2"),
+        Some(true),
+        "2 GiB by default"
+    );
+    assert_eq!(
+        label_of(cx, d.win, "settings-results-memory-off").as_deref(),
+        Some("Off")
+    );
+    click_id(cx, d.win, "settings-results-memory-8");
+    assert_eq!(get(cx, &d).results_memory_gib, 8);
+    click_id(cx, d.win, "settings-results-memory-off");
+    assert_eq!(get(cx, &d).results_memory_gib, 0);
+}
