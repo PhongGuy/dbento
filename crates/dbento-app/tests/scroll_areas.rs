@@ -422,3 +422,34 @@ fn a_sideways_wheel_over_the_preview_header_leaves_the_body_alone(cx: &mut TestA
         "the body did not scroll"
     );
 }
+
+#[gpui_kit::test]
+fn the_ai_page_scrolls_in_the_settings_body_of_a_small_window(cx: &mut TestAppContext) {
+    let win = small_settings(cx);
+    // The page list is cut short too; reveal its later items before choosing the AI page.
+    wheel(cx, win, "settings-nav", 0., -1000.);
+    click_id(cx, win, "settings-nav-ai");
+    // Bring the log into the body's view, then wheel over it: the body moves, so the log is
+    // a plain list and not a scroller of its own.
+    for _ in 0..50 {
+        if bounds(cx, win, "settings-ai-log").top()
+            < bounds(cx, win, "settings-body").bottom() - px(24.)
+        {
+            break;
+        }
+        wheel(cx, win, "settings-body", 0., -40.);
+    }
+    assert!(
+        wheeled(cx, win, "settings-ai-log", "settings-page-ai") < px(0.),
+        "a wheel over the log scrolls the body"
+    );
+    wheel(cx, win, "settings-body", 0., -5000.);
+    let (last, body) = (
+        bounds(cx, win, "settings-ai-safety-login"),
+        bounds(cx, win, "settings-body"),
+    );
+    assert!(
+        last.top() >= body.top() && last.bottom() <= window_bottom(cx, win),
+        "{last:?} in {body:?}"
+    );
+}

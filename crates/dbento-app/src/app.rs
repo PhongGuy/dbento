@@ -43,6 +43,10 @@ pub struct AppPaths {
     pub keymap: PathBuf,
     /// When updates were last checked and which release was skipped, as JSON.
     pub update_state: PathBuf,
+    /// Each workspace's AI tuning switch, ceilings and locks, as JSON.
+    pub ai_policy: PathBuf,
+    /// The log of AI tuning attempts, one JSON object per line.
+    pub ai_tuning: PathBuf,
 }
 
 impl AppPaths {
@@ -74,6 +78,8 @@ impl From<StatePaths> for AppPaths {
             approvals: p.approvals,
             settings: p.settings,
             keymap: p.keymap,
+            ai_policy: p.ai_policy,
+            ai_tuning: p.ai_tuning,
         }
     }
 }

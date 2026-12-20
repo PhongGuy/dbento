@@ -6,6 +6,7 @@
 
 use std::ops::RangeInclusive;
 
+use dbento_core::Limit;
 use gpui_kit::base::actions::{Cancel, Confirm};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -21,6 +22,7 @@ use gpui_kit::{
     Styled as _, Subscription, TestSupportExt as _, Window, div, px, relative,
 };
 
+use crate::ai_settings::AiPageContext;
 use crate::confirm;
 use crate::keymap;
 use crate::scroll::ScrollArea as _;
@@ -36,7 +38,9 @@ use crate::theme::{self, Appearance};
 use crate::ui::{self, Icons, Notice, NoticeKind};
 use crate::updates;
 
+mod ai_page;
 mod recorder;
+use ai_page::AiPage;
 use recorder::RowFacts;
 pub use recorder::{RecordSlot, Recording};
 
@@ -179,6 +183,7 @@ pub struct SettingsView {
     recording: Option<Recording>,
     recorder_focus: FocusHandle,
     saved: Option<&'static str>,
+    ai: AiPage,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -194,6 +199,11 @@ impl SettingsView {
     /// Over `settings_store::ensure(Appearance::System, cx)`; lists
     /// `cx.text_system().all_font_names()`.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_ai(None, window, cx)
+    }
+
+    /// As [`SettingsView::new`], with the AI page working on `ai`'s workspace when one is open.
+    pub fn with_ai(ai: Option<AiPageContext>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = settings_store::ensure(Appearance::System, cx);
         let installed = cx.text_system().all_font_names();
         let current = store.read(cx).get().clone();
@@ -235,7 +245,9 @@ impl SettingsView {
         if let Some(updates) = updates::global(cx) {
             subscriptions.push(cx.observe(&updates, |_, _, cx| cx.notify()));
         }
-        SettingsView {
+        let ai = AiPage::new(ai, window, cx);
+        subscriptions.extend(ai.subscribe(window, cx));
+        let mut view = SettingsView {
             store,
             focus: cx.focus_handle(),
             families: family_list(&installed),
@@ -250,13 +262,23 @@ impl SettingsView {
             recording: None,
             recorder_focus: cx.focus_handle(),
             saved: None,
+            ai,
             _subscriptions: subscriptions,
-        }
+        };
+        view.ai_load(window, cx);
+        view.ai_load_log(cx);
+        view
     }
 
     /// The size field of `target`.
     pub fn size_input(&self, target: FontTarget) -> &Entity<InputState> {
         &self.sizes[target.index()]
+    }
+
+    /// The AI page's ceiling field for `limit`; `None` for the timeout, which has no ceiling,
+    /// and when no workspace is open.
+    pub fn ai_ceiling_input(&self, limit: Limit) -> Option<Entity<InputState>> {
+        self.ai.ceiling_input(limit)
     }
 
     /// The target whose family list is open, if any.
@@ -281,6 +303,10 @@ impl SettingsView {
             self.page = page;
             self.picker = None;
             cx.notify();
+        }
+        // The log has no watcher, so choosing the AI page reads it afresh.
+        if page == SettingsPage::Ai {
+            self.ai_load_log(cx);
         }
     }
 
@@ -424,6 +450,18 @@ impl SettingsView {
     // Every setting is drawn by this one builder: its name and description on the left, the
     // control right-aligned in at most CONTROL_MAX; a narrow window stacks the two.
     fn row(entry: &SettingEntry, control: impl IntoElement, narrow: bool, cx: &App) -> AnyElement {
+        Self::row_with(entry, control, None, narrow, cx)
+    }
+
+    // As `row`, with `below` drawn full width under the label and control, inside the row's
+    // group and above its border, so sub-lines belong to their setting.
+    fn row_with(
+        entry: &SettingEntry,
+        control: impl IntoElement,
+        below: Option<AnyElement>,
+        narrow: bool,
+        cx: &App,
+    ) -> AnyElement {
         let text = v_flex()
             .gap_0p5()
             .min_w_0()
@@ -434,38 +472,39 @@ impl SettingsView {
                     .text_color(theme::dim(cx))
                     .child(entry.description),
             );
-        let row = div()
+        let line = if narrow {
+            v_flex()
+                .gap_2()
+                .child(text)
+                .child(h_flex().w_full().min_w_0().child(control))
+        } else {
+            h_flex().gap_4().child(text.flex_1()).child(
+                // Half the row at most, so a narrow dialog still leaves the label room.
+                h_flex()
+                    .flex_none()
+                    .min_w_0()
+                    .w(relative(0.5))
+                    .max_w(px(CONTROL_MAX))
+                    .justify_end()
+                    .child(control),
+            )
+        };
+        div()
             .id(SharedString::from(format!("settings-row-{}", entry.key)))
             .role(Role::Group)
             .aria_label(entry.label)
             .test_support()
             .flex()
+            .flex_col()
+            .justify_center()
             .min_h(px(48.))
             .py(px(10.))
-            .gap_4()
+            .gap_2()
             .border_b_1()
-            .border_color(cx.theme().border.opacity(0.6));
-        if narrow {
-            row.flex_col()
-                .gap_2()
-                .child(text)
-                .child(h_flex().w_full().min_w_0().child(control))
-                .into_any_element()
-        } else {
-            row.items_center()
-                .child(text.flex_1())
-                .child(
-                    // Half the row at most, so a narrow dialog still leaves the label room.
-                    h_flex()
-                        .flex_none()
-                        .min_w_0()
-                        .w(relative(0.5))
-                        .max_w(px(CONTROL_MAX))
-                        .justify_end()
-                        .child(control),
-                )
-                .into_any_element()
-        }
+            .border_color(cx.theme().border.opacity(0.6))
+            .child(line)
+            .children(below)
+            .into_any_element()
     }
 
     // The row for `entry` with its control; a font row's open family list sits under it.
@@ -498,6 +537,7 @@ impl SettingsView {
             "stream-lifetime" => self.stream_lifetime_control(window, cx),
             "check-updates" => self.check_updates_control(cx),
             "check-now" => Self::check_now_control(cx),
+            key if key.starts_with("ai-") => return self.ai_row(entry, narrow, cx),
             _ => div().into_any_element(),
         };
         Self::row(entry, control, narrow, cx)
@@ -1297,6 +1337,9 @@ impl SettingsView {
             .collect();
         if page == SettingsPage::Keyboard {
             rows.extend(self.command_rows(narrow, cx));
+        }
+        if page == SettingsPage::Ai {
+            rows.splice(0..0, self.ai_page_note(cx));
         }
         v_flex()
             .id(SharedString::from(format!("settings-page-{}", page.slug())))
