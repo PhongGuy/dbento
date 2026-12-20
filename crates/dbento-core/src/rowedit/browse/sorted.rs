@@ -300,8 +300,8 @@ pub(crate) fn sorted_condition(
 }
 
 /// The literal a sort cursor writes for `value`, None for Null; a value with no exact literal
-/// on `engine` is `Unkeyable` on `column`.
-fn sort_literal(
+/// on `engine` is `Unkeyable` on `column`. An unsorted SQLite cursor writes its key with it too.
+pub(super) fn sort_literal(
     target: &EditTarget,
     value: &SortValue,
     column: &str,

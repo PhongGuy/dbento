@@ -9,7 +9,6 @@ use super::{
 };
 use crate::CellRef;
 use crate::rowedit::{EditColumn, EditTarget};
-use crate::rowedit::{EditValue, RowKey};
 use crate::{ColumnMeta, Engine, RelationRef};
 
 fn col(name: &str, ty: &str, nullable: bool) -> EditColumn {
@@ -322,7 +321,7 @@ fn the_cursor_follows_the_filter_and_unsorted_browses_keep_their_keyset() {
         sql(&t, &filtered),
         "SELECT *\nFROM public.t\nWHERE (\nqty > 1\n)\nAND ((title, id) > ('bob', '7') OR title IS NULL)\nORDER BY title ASC, id ASC"
     );
-    let key = RowKey::new(vec![("id".to_owned(), EditValue::Text("7".to_owned()))]);
+    let key = vec![("id".to_owned(), txt("7"))];
     assert_eq!(
         sql(&t, &Browse::default().with_after(Keyset::new(key))),
         "SELECT *\nFROM public.t\nWHERE (id) > ('7')\nORDER BY id ASC"
@@ -336,10 +335,7 @@ fn the_cursor_follows_the_filter_and_unsorted_browses_keep_their_keyset() {
 #[test]
 fn a_cursor_that_does_not_fit_the_browse_is_malformed() {
     let t = pg();
-    let unsorted = Keyset::new(RowKey::new(vec![(
-        "id".to_owned(),
-        EditValue::Text("7".to_owned()),
-    )]));
+    let unsorted = Keyset::new(vec![("id".to_owned(), txt("7"))]);
     let cases = [
         Browse::new(None, Some(Sort::new("title", false))).with_after(unsorted),
         Browse::default().with_after(Keyset::sorted(
@@ -641,18 +637,20 @@ fn keyed(engine: Engine, schema: &str, keys: &[(&str, &str)]) -> EditTarget {
     let names: Vec<&str> = keys.iter().map(|(n, _)| *n).collect();
     target(engine, schema, columns, &names, &[])
 }
-/// The unsorted browse of `t` continued after the key `values`, paired with its identity.
-fn unsorted_after(t: &EditTarget, values: &[&str]) -> Result<String, BrowseError> {
+/// The unsorted browse of `t` past the key `values`, paired with its identity.
+fn unsorted(t: &EditTarget, values: &[SortValue]) -> Browse {
     let key = t
         .identity()
         .iter()
-        .zip(values)
-        .map(|(c, v)| (c.clone(), EditValue::Text((*v).to_owned())))
+        .cloned()
+        .zip(values.iter().cloned())
         .collect();
-    browse_sql(
-        t,
-        &Browse::default().with_after(Keyset::new(RowKey::new(key))),
-    )
+    Browse::default().with_after(Keyset::new(key))
+}
+/// Its SQL, every value delivered as text.
+fn unsorted_after(t: &EditTarget, values: &[&str]) -> Result<String, BrowseError> {
+    let values: Vec<SortValue> = values.iter().map(|v| txt(v)).collect();
+    browse_sql(t, &unsorted(t, &values))
 }
 
 #[test]
@@ -755,13 +753,7 @@ fn a_mysql_number_key_that_is_not_a_plain_number_cannot_continue() {
             "{v:?}"
         );
         assert_eq!(
-            keyset_fits(
-                &t,
-                &Browse::default().with_after(Keyset::new(RowKey::new(vec![
-                    ("s".to_owned(), EditValue::Text("a".to_owned())),
-                    ("id".to_owned(), EditValue::Text(v.to_owned())),
-                ])))
-            ),
+            keyset_fits(&t, &unsorted(&t, &[txt("a"), txt(v)])),
             Err(BrowseError::Keyset),
             "{v:?}"
         );
@@ -807,4 +799,87 @@ fn sqlite_text_holding_a_nul_is_refused() {
         browse_sql(&l, &after("title", false, txt("a"), &[("id", txt("\0"))])),
         Err(unkeyable("id"))
     );
+}
+
+#[test]
+fn an_unsorted_sqlite_cursor_writes_each_part_as_stored() {
+    let t = keyed(Engine::Sqlite, "main", &[("a", ""), ("b", "BLOB")]);
+    assert_eq!(
+        browse_sql(&t, &unsorted(&t, &[num("5"), txt("5")])).unwrap(),
+        "SELECT *\nFROM main.t\nWHERE (a, b) > (5, '5')\nORDER BY a ASC, b ASC"
+    );
+    for (value, literal) in [
+        (num("-9223372036854775808"), "-9223372036854775808"),
+        (num("0.30000000000000004"), "0.30000000000000004"),
+        (num("1e300"), "1e300"),
+        (txt("it's"), "'it''s'"),
+        (txt(""), "''"),
+        (SortValue::Bytes(b"a1".to_vec()), "X'6131'"),
+    ] {
+        assert!(
+            browse_sql(&t, &unsorted(&t, &[value.clone(), num("1")]))
+                .unwrap()
+                .contains(&format!("(a, b) > ({literal}, 1)\n")),
+            "{value:?}"
+        );
+    }
+}
+
+#[test]
+fn keyset_fits_agrees_with_browse_sql_on_unsorted_sqlite_cursors() {
+    let t = keyed(Engine::Sqlite, "main", &[("a", ""), ("b", "BLOB")]);
+    let cases = [
+        (num("5"), Ok(())),
+        (SortValue::Bytes(vec![1]), Ok(())),
+        (SortValue::Bytes(vec![0xff, 1]), Err(unkeyable("b"))),
+        (num("inf"), Err(unkeyable("b"))),
+        (num("-inf"), Err(unkeyable("b"))),
+        (num("1 OR 1=1"), Err(unkeyable("b"))),
+        (txt("a\0b"), Err(unkeyable("b"))),
+        (txt(&"a".repeat(8_193)), Err(unkeyable("b"))),
+        (SortValue::Null, Err(BrowseError::Keyset)),
+    ];
+    for (value, want) in cases {
+        let b = unsorted(&t, &[num("1"), value.clone()]);
+        assert_eq!(keyset_fits(&t, &b), want, "{value:?}");
+        assert_eq!(browse_sql(&t, &b).map(drop), want, "{value:?}");
+    }
+}
+
+#[test]
+fn a_number_and_its_text_give_the_same_unsorted_sql_off_sqlite() {
+    let pg = keyed(
+        Engine::Postgres,
+        "public",
+        &[("a", "pg_catalog.int8"), ("b", "pg_catalog.text")],
+    );
+    let my = keyed(Engine::Mysql, "shop", &[("a", "bigint"), ("b", "double")]);
+    for (t, want) in [
+        (pg, "(a, b) > ('7', '1.5')"),
+        (my, "(`a`, `b`) > (7, '1.5')"),
+    ] {
+        let text = browse_sql(&t, &unsorted(&t, &[txt("7"), txt("1.5")])).unwrap();
+        assert!(text.contains(&format!("WHERE {want}\n")), "{text}");
+        assert_eq!(
+            browse_sql(&t, &unsorted(&t, &[num("7"), num("1.5")])).unwrap(),
+            text
+        );
+        assert_eq!(
+            browse_sql(&t, &unsorted(&t, &[num("7"), SortValue::Null])),
+            Err(BrowseError::Keyset)
+        );
+    }
+}
+
+#[test]
+fn sql_server_refuses_every_unsorted_continuation() {
+    for keys in [&[("a", "bigint")][..], &[("a", "bigint"), ("b", "bigint")]] {
+        let t = keyed(Engine::Mssql, "dbo", keys);
+        let values = vec![num("1"); keys.len()];
+        assert_eq!(
+            browse_sql(&t, &unsorted(&t, &values)),
+            Err(BrowseError::Unterminated),
+            "{keys:?}"
+        );
+    }
 }

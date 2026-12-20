@@ -1563,7 +1563,10 @@ fn a_browse_count_keeps_the_filter_and_drops_locators_sort_and_keyset() {
         Some("id > 1 -- trailing".to_owned()),
         Some(Sort::new("nope", true)),
     )
-    .with_after(Keyset::new(key(&[("id", t("5"))])));
+    .with_after(Keyset::new(vec![(
+        "id".to_owned(),
+        SortValue::Text("5".to_owned()),
+    )]));
     assert_eq!(
         browse_count_sql(&pg(), &filtered).unwrap(),
         "SELECT count(*)\nFROM app.\"My T\"\nWHERE (\nid > 1 -- trailing\n)"

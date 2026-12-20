@@ -4227,14 +4227,11 @@ impl TabModel {
     }
 
     /// The cursor after result 0's last row, read from its loaded cells so a staged edit never
-    /// moves it: the row's key, or when sorted its sort value and each identity part.
+    /// moves it: each identity part and, when sorted, the sort value, typed as stored.
     fn next_keyset(&self) -> Option<Keyset> {
         let store = &self.results.first()?.store;
         let last = store.rows().checked_sub(1)?;
         let state = self.browse.as_ref()?;
-        let Some(sort) = &state.browse().sort else {
-            return self.row_key(last).map(Keyset::new);
-        };
         let value = |name: &str| {
             let ix = store.columns().iter().position(|c| c.name() == name)?;
             Some(SortValue::from_cell(
@@ -4248,7 +4245,10 @@ impl TabModel {
             .iter()
             .map(|name| Some((name.clone(), value(name)?)))
             .collect::<Option<Vec<_>>>()?;
-        Some(Keyset::sorted(value(&sort.column)?, key))
+        Some(match &state.browse().sort {
+            Some(sort) => Keyset::sorted(value(&sort.column)?, key),
+            None => Keyset::new(key),
+        })
     }
 
     /// The memory budget a Keyset continuation's run gets: what result 0 already holds counts
