@@ -316,3 +316,28 @@ fn a_bundle_path_that_is_not_utf8_links_byte_for_byte() {
     );
     assert_eq!(install(&exe, &fx.home).unwrap(), Installed::AlreadyLinked);
 }
+
+#[test]
+fn a_folder_the_user_cannot_write_is_an_io_error_not_anothers() {
+    let fx = fx();
+    let exe = fx.bundle("Dbento.app");
+    let bin = fx.bin();
+    let set_mode = |mode| fs::set_permissions(&bin, fs::Permissions::from_mode(mode)).unwrap();
+    set_mode(0o555);
+    // Root writes whatever the mode says, so there is no refusal to see.
+    if fs::write(bin.join("probe"), b"").is_ok() {
+        return set_mode(0o755);
+    }
+    let done = install(&exe, &fx.home);
+    let names = fx.names();
+    // Restored before any assertion, so a failure still lets the temp folder be deleted.
+    set_mode(0o755);
+    match done {
+        Err(InstallLinkError::Io { path, source }) => {
+            assert_eq!(path, bin);
+            assert_eq!(source.kind(), ErrorKind::PermissionDenied);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(names.is_empty(), "left behind: {names:?}");
+}
