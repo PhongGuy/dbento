@@ -16,8 +16,8 @@ use dbento_core::{
     ConnectError, EditBatch, EditTarget, EditValue, Engine, ExecuteError, ExplainMode,
     ExplainOutput, ExplainRequest, ForeignKey, HistoryEntry, HistoryOutcome, KeyKind, Keyset,
     Outcome, ParamValues, Placeholder, ReadOnlyEnforcement, RelationRef, RereadError, ResultBatch,
-    RowKey, Sort, Unguarded, Workspace, WriteQuestion, Writes, browse_sql, render_sql,
-    result_ranges, statement_count,
+    RowKey, Sort, SortValue, Unguarded, Workspace, WriteQuestion, Writes, browse_sql, keyset_fits,
+    keyset_refusal, render_sql, result_ranges, statement_count,
 };
 use gpui_kit::{App, Context, Entity, EventEmitter, Pixels, Task};
 
@@ -388,9 +388,9 @@ pub enum CapView {
 /// How an expired browse result continues past its loaded rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Continuation {
-    /// Unsorted: the browse re-runs after the last loaded row's key.
+    /// The browse re-runs after the last loaded row's key, or its sort value and key when sorted.
     Keyset,
-    /// Sorted: the same browse SQL re-runs and its first `n` rows, those already loaded, are dropped.
+    /// A browse that cannot page by key re-runs and drops the first `n` rows.
     Skip(u64),
 }
 
@@ -401,8 +401,15 @@ pub enum ScrollLoad {
     Pull,
     /// Fetch the run's row limit more of a stream parked at its cap.
     Fetch,
-    /// Continue an expired unsorted browse after its last loaded key.
+    /// Continue an expired browse by key after its last loaded row.
     Continue,
+}
+
+// Who started a continuation: only one the user asked for may fall back to a Skip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Asked,
+    Scroll,
 }
 
 /// Rows past which auto-load pauses. Set where frame time and memory stay in budget at 500k
@@ -440,7 +447,7 @@ pub enum AutoPause {
 
 /// A continuation in flight: its rows append to result 0 instead of replacing it.
 struct Append {
-    /// Rows a sorted re-run repeats from its start, dropped as they arrive.
+    /// Rows a Skip re-run repeats from its start, dropped as they arrive.
     skip: u64,
     dropped: u64,
     /// Result 0's latest cap outcome and the expiry that closed it, restored when the
@@ -1719,7 +1726,7 @@ impl TabModel {
                 self.pulling = false;
                 let mut batch = batch;
                 if let Some(append) = &mut self.append {
-                    // A sorted re-run repeats the loaded rows first; only those past them land.
+                    // A Skip re-run repeats the loaded rows first; only those past them land.
                     let left = append.skip - append.dropped;
                     let len = batch.len() as u64;
                     append.dropped += left.min(len);
@@ -4196,8 +4203,10 @@ impl TabModel {
 
     /// How result 0 would continue; None unless this tab browses a stable-key target, result 0
     /// ended `Truncated` by a park expiry, the run had a row cap, nothing runs or saves, no
-    /// Count or Export holds the session, and (for Keyset) the last loaded row's key has no
-    /// NULL and result 0 has memory budget left.
+    /// Count or Export holds the session. Keyset also needs memory budget left, a cursor
+    /// that `keyset_fits` and, sorted, a keyable sort; a browse that misses those says Skip,
+    /// except an unsorted one with no budget left, which says None. Cheap: it never builds the
+    /// browse SQL.
     pub fn continuation(&self) -> Option<Continuation> {
         let state = self.browse.as_ref()?;
         let ready = !self.closed
@@ -4213,15 +4222,47 @@ impl TabModel {
         if !ready || !matches!(store.end(), Some(StatementEnd::Truncated(_))) {
             return None;
         }
-        if state.browse().sort.is_some() {
-            return Some(Continuation::Skip(store.rows()));
-        }
-        let key = self.row_key(store.rows().checked_sub(1)?)?;
-        let keyed = key
-            .values()
+        let budget = self.keyset_budget() > 0;
+        let keyable = match &state.browse().sort {
+            Some(sort) => keyset_refusal(state.target(), &sort.column).is_none(),
+            None if !budget => return None,
+            None => true,
+        };
+        let keyed = keyable
+            && budget
+            && self.next_keyset().is_some_and(|after| {
+                keyset_fits(state.target(), &state.browse().clone().with_after(after)).is_ok()
+            });
+        Some(if keyed {
+            Continuation::Keyset
+        } else {
+            Continuation::Skip(store.rows())
+        })
+    }
+
+    /// The cursor after result 0's last row, read from its loaded cells so a staged edit never
+    /// moves it: each identity part and, when sorted, the sort value, typed as stored.
+    fn next_keyset(&self) -> Option<Keyset> {
+        let store = &self.results.first()?.store;
+        let last = store.rows().checked_sub(1)?;
+        let state = self.browse.as_ref()?;
+        let value = |name: &str| {
+            let ix = store.columns().iter().position(|c| c.name() == name)?;
+            Some(SortValue::from_cell(
+                store.cell(last, ix)?,
+                store.is_number(last, ix),
+            ))
+        };
+        let key = state
+            .target()
+            .identity()
             .iter()
-            .all(|(_, v)| !matches!(v, EditValue::Null));
-        (keyed && self.keyset_budget() > 0).then_some(Continuation::Keyset)
+            .map(|name| Some((name.clone(), value(name)?)))
+            .collect::<Option<Vec<_>>>()?;
+        Some(match &state.browse().sort {
+            Some(sort) => Keyset::sorted(value(&sort.column)?, key),
+            None => Keyset::new(key),
+        })
     }
 
     /// The memory budget a Keyset continuation's run gets: what result 0 already holds counts
@@ -4239,13 +4280,13 @@ impl TabModel {
     /// `BrowseEvent::Skipped { rows: n }`. False when `continuation()` is None.
     pub fn continue_browse(&mut self, cx: &mut Context<Self>) -> bool {
         self.auto_blocked = false;
-        self.start_continuation(cx)
+        self.start_continuation(Origin::Asked, cx)
     }
 
     /// What reaching the end of result `ix`'s loaded rows would load by itself, if anything.
     /// None while the switch is off, a load failed or was stopped, the tab is closed, fenced,
     /// stopping or saving, a load is already in flight, or `auto_load_paused(ix)` is Some; an
-    /// expired query and a sorted browse never load by themselves.
+    /// expired query and a browse that continues by skipping never load by themselves.
     pub fn scroll_load(&self, ix: usize) -> Option<ScrollLoad> {
         let load = self.scroll_candidate(ix)?;
         self.auto_pause(ix).is_none().then_some(load)
@@ -4329,7 +4370,7 @@ impl TabModel {
         match self.scroll_load(ix) {
             Some(ScrollLoad::Pull) => self.pull(),
             Some(ScrollLoad::Fetch) => self.fetch(self.limits.max_rows),
-            Some(ScrollLoad::Continue) => return self.start_continuation(cx),
+            Some(ScrollLoad::Continue) => return self.start_continuation(Origin::Scroll, cx),
             None => return false,
         }
         cx.notify();
@@ -4376,7 +4417,7 @@ impl TabModel {
     }
 
     // The body of `continue_browse`, shared with the continuation a scroll starts.
-    fn start_continuation(&mut self, cx: &mut Context<Self>) -> bool {
+    fn start_continuation(&mut self, origin: Origin, cx: &mut Context<Self>) -> bool {
         if self.fence.is_some() {
             return false;
         }
@@ -4390,26 +4431,29 @@ impl TabModel {
         ) else {
             return false;
         };
-        // Unsorted resumes after the last key; sorted re-runs as is and drops what it repeats.
-        let (sql, max_rows, skip, max_result_bytes) = match how {
-            Continuation::Keyset => {
-                let last = self.results[0].store.rows() - 1;
-                let Some(key) = self.row_key(last) else {
-                    return false;
-                };
-                let after = state.browse().clone().with_after(Keyset::new(key));
-                match browse_sql(state.target(), &after) {
-                    Ok(sql) => (sql, limit, 0, self.keyset_budget()),
-                    Err(_) => return false,
-                }
-            }
+        // Keyset resumes after the last row's cursor. Skip re-runs as is and drops what it
+        // repeats; a cursor `browse_sql` still refuses falls back to it only when asked,
+        // so a scroll never starts a Skip.
+        let keyed = match how {
+            Continuation::Keyset => Some(self.next_keyset().and_then(|after| {
+                browse_sql(state.target(), &state.browse().clone().with_after(after)).ok()
+            })),
+            Continuation::Skip(_) => None,
+        };
+        let (how, sql, max_rows, skip, max_result_bytes) = match keyed {
+            Some(Some(sql)) => (how, sql, limit, 0, self.keyset_budget()),
+            Some(None) if origin == Origin::Scroll => return false,
             // A Skip re-reads the rows it drops, so its run keeps the whole budget.
-            Continuation::Skip(n) => (
-                state.sql().to_owned(),
-                n.saturating_add(limit),
-                n,
-                self.limits.max_result_bytes,
-            ),
+            _ => {
+                let n = self.results[0].store.rows();
+                (
+                    Continuation::Skip(n),
+                    state.sql().to_owned(),
+                    n.saturating_add(limit),
+                    n,
+                    self.limits.max_result_bytes,
+                )
+            }
         };
         self.append = Some(Append {
             skip,

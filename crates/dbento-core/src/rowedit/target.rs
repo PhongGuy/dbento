@@ -147,6 +147,16 @@ impl EditTarget {
         &self.pins
     }
 
+    /// The target as a session with these output settings would describe it.
+    #[cfg(test)]
+    pub(crate) fn with_pins(mut self, pins: &[(&str, &str)]) -> Self {
+        self.pins = pins
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        self
+    }
+
     /// The relation edited.
     pub fn relation(&self) -> &RelationRef {
         &self.relation

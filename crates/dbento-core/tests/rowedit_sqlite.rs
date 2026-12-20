@@ -292,6 +292,63 @@ async fn untyped_keys_match_numbers_by_value() {
     assert_eq!(fx.count("SELECT count(*) FROM ku WHERE v = '1'"), 4);
 }
 
+/// Updates and deletes the row of each key of `table` in turn, as the grid would stage it.
+async fn edit_each_key(table_sql: &str, values: &str) -> Vec<String> {
+    let setup = format!("CREATE TABLE ku{table_sql}; INSERT INTO ku(k) VALUES {values};");
+    let keys = sqlite_fixture(&setup, "")
+        .rows("SELECT k FROM ku ORDER BY k")
+        .await;
+    let mut seen = Vec::new();
+    for row in &keys {
+        let fx = sqlite_fixture(&setup, "");
+        let target = fx.target("ku").await;
+        let key = RowKey::new(vec![("k".to_owned(), edit_value(&row[0]))]);
+        for change in [
+            Change::Update {
+                key: key.clone(),
+                set: pairs(&[("v", val("1"))]),
+                expected: vec![],
+            },
+            Change::Delete {
+                key: key.clone(),
+                expected: vec![],
+            },
+        ] {
+            seen.push(match fx.apply_changes(&target, vec![change]).await {
+                Ok(applied) => {
+                    let n = applied.affected();
+                    applied.commit().await.unwrap();
+                    format!("applied {n}")
+                }
+                Err(ApplyError::Rejected { outcomes }) => format!("{outcomes:?}"),
+                Err(e) => format!("{e:?}"),
+            });
+        }
+        let left = fx.count("SELECT count(*) FROM ku");
+        seen.push(format!("{left} left"));
+    }
+    seen
+}
+
+#[tokio::test]
+async fn untyped_keys_update_and_delete_exactly_one_row() {
+    let seen = edit_each_key(
+        "(k PRIMARY KEY, v)",
+        "(5), (9007199254740993), (0.30000000000000004), (1e300), ('abc'), ('1e3')",
+    )
+    .await;
+    let want = ["applied 1", "applied 1", "5 left"].repeat(6);
+    assert_eq!(seen, want);
+}
+
+#[tokio::test]
+async fn an_untyped_number_beside_the_same_text_is_ambiguous_and_rolls_back() {
+    let seen = edit_each_key("(k PRIMARY KEY, v)", "(5), ('5')").await;
+    // The number's text matches both rows; the text row's key is the same text.
+    let want = ["[Ambiguous(2)]", "[Ambiguous(2)]", "2 left"].repeat(2);
+    assert_eq!(seen, want);
+}
+
 const TORTURE: &str = "
 CREATE TABLE lt(id INTEGER PRIMARY KEY, r REAL, big INTEGER, flag BOOLEAN, at DATETIME,
   name VARCHAR(10), fp FLOATING POINT, raw, b BLOB);

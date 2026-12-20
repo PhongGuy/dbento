@@ -76,8 +76,9 @@ pub use paths::StatePaths;
 
 pub mod ai_policy;
 pub use ai_policy::{
-    AiTuningPolicy, AppendAuditError, AuditOutcome, Limit, SavePolicyError, TuningAudit,
-    WorkspacePolicy, append_tuning_audit,
+    AiTuningPolicy, AppendAuditError, AuditOutcome, Limit, LogOutcome, ReadLogError,
+    ReadPolicyError, SavePolicyError, TuningAudit, TuningLogEntry, WorkspacePolicy,
+    append_tuning_audit, read_tuning_log,
 };
 
 mod legacy_secret;
@@ -234,8 +235,9 @@ mod sqlite;
 mod rowedit;
 pub use rowedit::{
     Applied, ApplyError, BatchError, Browse, BrowseError, Change, ChangeOutcome, EditBatch,
-    EditColumn, EditTarget, EditValue, Keyset, NotEditable, RereadError, RowKey, Sort, apply,
-    apply_with, browse_count_sql, browse_sql, check_filter, key_filter, render_sql, reread,
+    EditColumn, EditTarget, EditValue, Keyset, NotEditable, RereadError, RowKey, Sort, SortValue,
+    apply, apply_with, browse_count_sql, browse_sql, check_filter, key_filter, keyset_fits,
+    keyset_refusal, render_sql, reread,
 };
 
 pub mod import;
