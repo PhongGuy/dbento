@@ -883,3 +883,68 @@ fn sql_server_refuses_every_unsorted_continuation() {
         );
     }
 }
+
+/// A table keyed by `k`, whose collation is looser than the key's.
+fn lite_flagged() -> EditTarget {
+    target(
+        Engine::Sqlite,
+        "main",
+        vec![
+            col("k", "TEXT", true).with_key_binary(true),
+            col("v", "INTEGER", true),
+        ],
+        &["k"],
+        &[],
+    )
+}
+
+#[test]
+fn an_unsorted_browse_orders_and_continues_a_flagged_key_by_its_bytes() {
+    let t = lite_flagged();
+    assert_eq!(
+        sql(&t, &Browse::default()),
+        "SELECT *\nFROM main.t\nORDER BY k COLLATE BINARY ASC"
+    );
+    assert_eq!(
+        sql(&t, &unsorted(&t, &[txt("A")])),
+        "SELECT *\nFROM main.t\nWHERE (k COLLATE BINARY) > ('A')\nORDER BY k COLLATE BINARY ASC"
+    );
+}
+
+#[test]
+fn a_flagged_key_breaks_the_ties_of_another_column_by_its_bytes() {
+    let t = lite_flagged();
+    let key = [("k", txt("a"))];
+    assert_eq!(
+        sql(&t, &after("v", false, num("1"), &key)),
+        "SELECT *\nFROM main.t\nWHERE ((v, k COLLATE BINARY) > (1, 'a'))\nORDER BY v ASC, k COLLATE BINARY ASC"
+    );
+    assert_eq!(
+        sql(&t, &after("v", true, num("1"), &key)),
+        "SELECT *\nFROM main.t\nWHERE ((v, k COLLATE BINARY) < (1, 'a') OR v IS NULL)\nORDER BY v DESC, k COLLATE BINARY DESC"
+    );
+}
+
+#[test]
+fn a_sort_on_a_flagged_key_repeats_it_as_the_tiebreak() {
+    let t = lite_flagged();
+    let key = [("k", txt("a"))];
+    assert_eq!(
+        sql(&t, &after("k", false, txt("a"), &key)),
+        "SELECT *\nFROM main.t\nWHERE ((k, k COLLATE BINARY) > ('a', 'a'))\nORDER BY k ASC, k COLLATE BINARY ASC"
+    );
+    assert_eq!(
+        sql(&t, &after("k", true, txt("a"), &key)),
+        "SELECT *\nFROM main.t\nWHERE ((k, k COLLATE BINARY) < ('a', 'a') OR k IS NULL)\nORDER BY k DESC, k COLLATE BINARY DESC"
+    );
+}
+
+#[test]
+fn a_sort_on_a_flagged_key_needs_that_key_in_its_cursor() {
+    let t = lite_flagged();
+    for key in [&[][..], &[("v", num("1"))][..]] {
+        let b = after("k", false, txt("a"), key);
+        assert_eq!(browse_sql(&t, &b), Err(BrowseError::Keyset), "{key:?}");
+        assert_eq!(keyset_fits(&t, &b), Err(BrowseError::Keyset), "{key:?}");
+    }
+}
