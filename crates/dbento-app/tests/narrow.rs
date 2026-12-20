@@ -404,6 +404,47 @@ fn the_footer_and_toolbar_settle_after_a_resize_without_further_input(cx: &mut T
     );
 }
 
+// Whether each Start row's chip is in the frame the window last drew by itself.
+fn start_chips_as_drawn(cx: &mut TestAppContext, win: AnyWindowHandle) -> Vec<bool> {
+    cx.update_window(win, |_, w, _| {
+        (0..4usize)
+            .map(|ix| w.try_find(("start-keys", ix)).is_some())
+            .collect()
+    })
+    .unwrap()
+}
+
+// A window resize always gets a second frame from the split settling, so the dock is what
+// narrows the Start panel here: it moves the tab area's width without resizing the split.
+#[gpui_kit::test]
+fn the_start_panel_chips_settle_when_the_dock_opens_or_closes_without_further_input(
+    cx: &mut TestAppContext,
+) {
+    let o = opened(cx, "", "", 0);
+    cx.update_window(o.win, |_, w, cx| w.press("ctrl-w", cx))
+        .unwrap();
+    cx.run_until_parked();
+    // Wide enough for every chip until the dock takes its share of the tab area.
+    resize(cx, o.win, 800., 800.);
+    assert_eq!(start_chips_as_drawn(cx, o.win), [true; 4]);
+    for open in [true, false] {
+        o.shell.update(cx, |s, cx| s.toggle_history(cx));
+        cx.run_until_parked();
+        let settled = start_chips_as_drawn(cx, o.win);
+        assert_eq!(settled, [!open; 4], "with the dock open: {open}");
+        for _ in 0..4 {
+            cx.update_window(o.win, |_, w, cx| w.render_frame(cx))
+                .unwrap();
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            settled,
+            start_chips_as_drawn(cx, o.win),
+            "with the dock open: {open}, the chips kept changing after the toggle had settled"
+        );
+    }
+}
+
 // Parks `sql` at a 1,000-row cap, then ends the park as its idle expiry would.
 fn expired(cx: &mut TestAppContext, o: &support::Opened, sql: &str) {
     let m = o.model(cx);

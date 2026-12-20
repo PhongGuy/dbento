@@ -65,6 +65,8 @@ jobs:
         run: scripts/pull-test-images.sh
         timeout-minutes: 20
       - name: Gate
+        # Below the job limit, so a hung test fails this step with its log instead of the job being cancelled.
+        timeout-minutes: 100
         run: make LOCKED=--locked workflows-lint script-test check icons-check windows-check notices-check
 
   macos-clippy:
@@ -106,7 +108,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libclang-dev
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-hack
       - name: Each feature alone

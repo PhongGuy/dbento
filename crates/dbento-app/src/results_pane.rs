@@ -2551,6 +2551,10 @@ impl ResultsPane {
         let result = |k: Option<(u64, usize, usize, bool)>| k.map(|(run, ix, ..)| (run, ix));
         if result(key) != result(self.built) {
             self.close_grid_menu(window, cx);
+            // Results share one scroll offset, so a switched-to result has not scrolled: mark
+            // the offset it lands on as loaded from.
+            let y = f32::from(self.scroll_handle.offset().y);
+            self.model.update(cx, |m, _| m.set_auto_y(y));
         }
         if key != self.built {
             self.built = key;
