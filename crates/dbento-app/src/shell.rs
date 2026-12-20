@@ -113,7 +113,7 @@ use crate::sidebar::{Sidebar, SidebarEvent, color_name, tag_color};
 use crate::ssh::{SshContext, TypedHop, apply_follow, ssh_follow, ssh_route};
 use crate::staged::discard_title;
 use crate::status_bar::{STATUS_HEIGHT, status_bar};
-use crate::tab_model::{Closing, SWITCH_WHILE_RUNNING, SwitchBlocked, TabModel};
+use crate::tab_model::{AutoPause, Closing, SWITCH_WHILE_RUNNING, SwitchBlocked, TabModel};
 use crate::target_pick::{PickGroup, Picked, TargetAsk, pick_target};
 use crate::team::{self, TeamEvent, TeamSession, TeamView};
 use crate::team_dialog::{TeamDialog, TeamDialogEvent, TeamDialogMode, TeamField};
@@ -2106,7 +2106,7 @@ impl Shell {
             // this observe with the total unchanged, so it cannot loop.
             let total = this.ledger.total();
             if total < this.ledger_seen {
-                this.wake_tabs(model.entity_id(), cx);
+                this.wake_tabs(model.entity_id(), this.ledger_seen, cx);
             }
             this.ledger_seen = total;
             if !model.read(cx).edits().is_empty()
@@ -3486,16 +3486,24 @@ impl Shell {
             .update(cx, |p, _| p.drop_tab(tab.entity_id()));
         self.save_session(cx);
         // The closed model is still held in locals here; its bytes leave the ledger when it
-        // drops at the end of this update, before the woken tabs next render.
-        self.wake_tabs(model.entity_id(), cx);
+        // drops at the end of this update. The deferred reseat runs after that release and
+        // before the woken tabs' observes, so none of them sees the close as a fresh fall.
+        let shell = cx.weak_entity();
+        cx.defer(move |cx| {
+            shell
+                .update(cx, |this, _| this.ledger_seen = this.ledger.total())
+                .ok();
+        });
+        self.wake_tabs(model.entity_id(), self.ledger.total(), cx);
         cx.notify();
     }
 
-    // Notifies every open tab but `except`, so a footer paused at the total cap re-reads it.
-    fn wake_tabs(&self, except: EntityId, cx: &mut Context<Self>) {
+    // Notifies the open tabs but `except` that the total cap held when the ledger stood at
+    // `before`, so their footers re-read the total; any other tab is left alone.
+    fn wake_tabs(&self, except: EntityId, before: u64, cx: &mut Context<Self>) {
         for tab in &self.tabs {
             let model = tab.read(cx).model().clone();
-            if model.entity_id() != except {
+            if model.entity_id() != except && paused_by_total(model.read(cx), before) {
                 model.update(cx, |_, cx| cx.notify());
             }
         }
@@ -9759,6 +9767,16 @@ fn ai_guidance_ask(
         default: 0,
         cancel: 0,
     })
+}
+
+// Whether the total cap held `m` when the ledger stood at `before`: its cap was reached then,
+// and a result would auto-load now or is still paused by the total alone.
+fn paused_by_total(m: &TabModel, before: u64) -> bool {
+    m.total_cap().is_some_and(|cap| before >= cap)
+        && (0..m.results().len()).any(|ix| {
+            m.scroll_load(ix).is_some()
+                || matches!(m.auto_load_paused(ix), Some(AutoPause::Total { .. }))
+        })
 }
 
 #[cfg(test)]

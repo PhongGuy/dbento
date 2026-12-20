@@ -2,7 +2,7 @@
 use crate::support::{MANY, Opened, opened, wait_real};
 use dbento_app::settings::{DEFAULT_RESULTS_MEMORY_GIB, Settings};
 use dbento_app::settings_store;
-use dbento_app::tab_model::TabModel;
+use dbento_app::tab_model::{AutoPause, TabModel};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use std::cell::Cell;
 use std::rc::Rc;
@@ -114,6 +114,9 @@ fn a_rerun_that_frees_bytes_wakes_the_other_tabs(cx: &mut TestAppContext) {
     let ms = models(cx, &o);
     park(cx, &ms[0]);
     park(cx, &ms[1]);
+    // The other tab is held back by the total, so the free below is one it must hear.
+    let total = ledger(cx, &o);
+    ms[1].update(cx, |m, _| m.set_total_cap(Some(total)));
     cx.run_until_parked();
     let hits = Rc::new(Cell::new(0));
     let _watch = cx.update(|cx| {
@@ -130,4 +133,78 @@ fn a_rerun_that_frees_bytes_wakes_the_other_tabs(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(ledger(cx, &o) < before);
     assert!(hits.get() > 0, "the other tab re-reads the total");
+}
+
+/// Three parked tabs: the second paused by a total cap the first's bytes reach, the third
+/// under no cap. Returns the three models and a notify counter on each of the last two.
+fn paused_trio(cx: &mut TestAppContext, o: &Opened) -> (Vec<Entity<TabModel>>, [Rc<Cell<u32>>; 2]) {
+    new_tab(cx, o);
+    new_tab(cx, o);
+    let ms = models(cx, o);
+    assert_eq!(ms.len(), 3, "three tabs open");
+    ms[2].update(cx, |m, _| m.set_total_cap(None));
+    for m in &ms {
+        park(cx, m);
+    }
+    let total = ledger(cx, o);
+    ms[1].update(cx, |m, _| m.set_total_cap(Some(total)));
+    assert!(
+        matches!(
+            ms[1].read_with(cx, |m, _| m.auto_load_paused(0)),
+            Some(AutoPause::Total { .. })
+        ),
+        "the second tab is held back by the total"
+    );
+    assert_eq!(
+        ms[2].read_with(cx, |m, _| m.auto_load_paused(0)),
+        None,
+        "the third tab is under no cap"
+    );
+    cx.run_until_parked();
+    let hits = [Rc::new(Cell::new(0)), Rc::new(Cell::new(0))];
+    for (m, h) in ms[1..].iter().zip(&hits) {
+        let h = Rc::clone(h);
+        cx.update(|cx| cx.observe(m, move |_, _| h.set(h.get() + 1)))
+            .detach();
+    }
+    (ms, hits)
+}
+
+#[gpui_kit::test]
+fn a_free_wakes_only_the_tabs_the_total_paused(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    let (ms, [paused, free]) = paused_trio(cx, &o);
+    ms[0].update(cx, |m, cx| m.run("SELECT 1".into(), cx));
+    wait_real(cx, "the re-run", |cx| {
+        ms[0].read_with(cx, |m, _| {
+            !m.running() && m.results().first().is_some_and(|r| r.store.end().is_some())
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        ms[1].read_with(cx, |m, _| m.auto_load_paused(0)),
+        None,
+        "the free lifts the pause"
+    );
+    assert!(paused.get() > 0, "the paused tab re-reads the total");
+    assert_eq!(free.get(), 0, "a tab the total never paused is left alone");
+}
+
+#[gpui_kit::test]
+fn closing_a_tab_wakes_the_tab_the_total_paused(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    let (ms, [paused, _]) = paused_trio(cx, &o);
+    let held_one = ms[1].clone();
+    drop(ms);
+    cx.update_window(o.win, |_, w, cx| {
+        o.shell.update(cx, |s, cx| s.close_tab_at(0, w, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        held_one.read_with(cx, |m, _| m.auto_load_paused(0)),
+        None,
+        "the close lifts the pause"
+    );
+    assert!(paused.get() > 0, "the paused tab re-reads the total");
 }
