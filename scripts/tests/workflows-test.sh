@@ -119,7 +119,7 @@ test_ci_macos_runs_locked_clippy() {
   grep -qxF '    runs-on: macos-latest' "$CI" || fail "no macos-latest job"
   grep -qxF '        run: cargo clippy --workspace --all-targets --all-features --locked -- -Dwarnings' "$CI" \
     || fail "macOS clippy line"
-  grep -qxF "        run: cargo test --locked -p dbento-core --no-default-features --lib -- 'ssh::proxy::' 'shell_link::'" "$CI" \
+  grep -qxF "        run: cargo test --locked -p dbento-core --no-default-features --lib -- 'ssh::proxy::' 'shell_link::' 'parse_stack::'" "$CI" \
     || fail "macOS core tests line"
 }
 
@@ -160,7 +160,7 @@ test_ci_windows_runs_on_every_push_and_pr() {
     || fail "the windows job does not build the CLI and app with the release's features ($features)"
   local m
   for m in update:: update_check:: update_config:: update_download:: update_install:: update_install_kind:: \
-    update_manifest:: update_signature::; do
+    update_manifest:: update_signature:: parse_stack::; do
     grep -qE "^        run: cargo test --locked -p dbento-core --no-default-features --features keychain,update --lib --test integration -- (.* )?$m( |$)" <<<"$job" \
       || fail "the windows job does not run the core $m tests"
   done

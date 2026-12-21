@@ -4,11 +4,12 @@ use std::time::Duration;
 use ::duckdb::Connection;
 use tokio::sync::{mpsc, oneshot};
 
+use super::{Ctl, Job, Reply, Request, serve, serve_script};
 use super::{Event, Hold, PROBE, Shared, StatementJob, execute, run_statement, txn_probe};
-use super::{Job, Reply, Request, serve};
 use crate::TxnState;
 use crate::duckdb::cancel::DuckCancel;
 use crate::duckdb::registry::{self, Mode};
+use crate::parse_stack::{UNCHECKED, fail_next_reads};
 use crate::session::{ExecuteError, Limits, OnTruncate};
 
 /// Runs `sql` through `execute` with a cancel that reached it after `begin` and whose every
@@ -299,4 +300,61 @@ fn a_cut_that_closes_the_session_closes_the_cell_before_it_ends() {
     assert!(closes, "a cut under Close closes the session");
     assert_eq!(state, TxnState::Unknown, "not the Open the probe found");
     assert!(matches!(last, Some(Event::Done(_))), "and is reported done");
+}
+
+#[test]
+fn a_statement_that_could_not_be_checked_never_runs_and_ends_the_script() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE t(a INTEGER)").unwrap();
+    let cancel = DuckCancel::start(Duration::from_secs(3600)).unwrap();
+    // The read-only wrap would refuse BEGIN only if its tree were read.
+    for (wrapped, sql) in [
+        (false, "INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)"),
+        (false, "EXPLAIN ANALYZE DELETE FROM t; SELECT 1"),
+        (true, "BEGIN; SELECT 1"),
+    ] {
+        let shared = Shared::new(wrapped, true, false);
+        let (ctl, requests) = std::sync::mpsc::channel();
+        let (first, mut refused) = oneshot::channel();
+        let (run, mut ran) = oneshot::channel();
+        let (second, mut after) = oneshot::channel();
+        let (events, _keep) = mpsc::channel(16);
+        ctl.send(Ctl::Next { reply: first }).unwrap();
+        ctl.send(Ctl::Execute {
+            reply: run,
+            events,
+            limits: Limits::default(),
+            resume: None,
+            generation: cancel.next_generation(),
+            timeout: None,
+        })
+        .unwrap();
+        ctl.send(Ctl::Next { reply: second }).unwrap();
+        drop(ctl);
+
+        fail_next_reads(1);
+        serve_script(
+            &conn,
+            &shared,
+            Hold::of(&shared, false),
+            &cancel,
+            sql,
+            &requests,
+        );
+        fail_next_reads(0);
+
+        let refused = refused.try_recv().unwrap();
+        assert!(
+            matches!(&refused, Some(Err(ExecuteError::Unsupported { reason })) if reason == UNCHECKED),
+            "{sql}: {:?}",
+            refused.map(|r| r.map(|p| p.sql))
+        );
+        assert!(ran.try_recv().unwrap().is_err(), "{sql}");
+        assert!(after.try_recv().unwrap().is_none(), "{sql}");
+    }
+    cancel.shut();
+    let rows: i64 = conn
+        .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 0);
 }

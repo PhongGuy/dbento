@@ -18,6 +18,8 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "proce
 tokio-postgres.workspace = true
 bytes.workspace = true
 pg_query.workspace = true
+# Only turns on the feature that lets pg_query decode deep trees; no code names this crate.
+prost.workspace = true
 sqlparser.workspace = true
 tiberius.workspace = true
 tokio-util.workspace = true

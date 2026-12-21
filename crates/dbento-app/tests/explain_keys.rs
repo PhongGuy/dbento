@@ -2,7 +2,7 @@
 use crate::support::{Opened, label_of, open_connection_row, opened, present, started, wait_real};
 use dbento_app::palette::PaletteCommand;
 use dbento_app::query_tab::{analyze_ask, explain_warning};
-use dbento_core::{Engine, ExplainMode, Unguarded, explain_request};
+use dbento_core::{Engine, ExplainError, ExplainMode, Unguarded, explain_request};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
 
@@ -84,6 +84,10 @@ fn explain_warnings_are_sentences_that_list_only_the_engines_statements() {
         };
         explain_warning(&err, engine, title)
     };
+    assert_eq!(
+        explain_warning(&ExplainError::Unchecked, Engine::Postgres, "PostgreSQL"),
+        "Dbento could not check this statement, so it was not run."
+    );
     assert_eq!(
         warn(Engine::Postgres, "VACUUM"),
         "Only SELECT, WITH, VALUES, TABLE, INSERT, UPDATE, DELETE or MERGE can be explained \

@@ -61,7 +61,7 @@ use crate::ssh::{Dialer, SshLink, tunnel_target};
 use crate::txn::{TxnError, TxnState};
 use crate::value::{BatchBuilder, CellRef, ColumnInfo, ColumnSource};
 use crate::workspace::{ConnectionConfig, TlsMode};
-use crate::{Engine, ParamValue, ParamValues, Secret};
+use crate::{Engine, ParamError, ParamValue, ParamValues, Secret};
 
 /// Startup options: UTF-8 text in the forms the grid expects, then the connection's settings,
 /// then the statement timeout. Values escape whitespace and `\` so one setting is one option.
@@ -1179,6 +1179,13 @@ impl Driver for PgDriver {
                         return Some(Err(e));
                     }
                 },
+                // Running it as written could send a placeholder unbound.
+                Err(e @ ParamError::Unchecked) => {
+                    script.ended = true;
+                    return Some(Err(ExecuteError::Unsupported {
+                        reason: e.to_string(),
+                    }));
+                }
                 // `check_params` already refused a Gap; no placeholders runs as written.
                 Ok(None) | Err(_) => None,
             },
@@ -2285,6 +2292,9 @@ fn execute_error(e: tokio_postgres::Error, cancel: &PgCancel, sql: Option<&str>)
         None => ExecuteError::SessionClosed,
     }
 }
+
+#[cfg(test)]
+mod unread_tests;
 
 #[cfg(test)]
 mod tests {
