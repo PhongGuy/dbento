@@ -10,7 +10,7 @@ PREFIX :=
 LOCKED :=
 
 .DEFAULT_GOAL := install
-.PHONY: install uninstall demo advisories check fmt fmt-check lint test pilot-check pilot-timing timing-guard icons-check windows-check xwin-check xwin-build notices-check script-test workspace-deps host-features each-feature package clean workflows-lint screenshots
+.PHONY: install uninstall demo advisories licenses check fmt fmt-check lint test pilot-check pilot-timing timing-guard icons-check windows-check xwin-check xwin-build notices-check script-test workspace-deps host-features each-feature package clean workflows-lint screenshots
 
 install:
 	CARGO="$(CARGO)" JOBS="$(JOBS)" DBENTO_PREFIX="$(PREFIX)" scripts/install.sh install
@@ -21,13 +21,21 @@ uninstall:
 demo:
 	CARGO="$(CARGO)" CARGO_BUILD_JOBS="$(JOBS)" scripts/demo.sh
 
-check: advisories fmt-check lint test workspace-deps host-features
+check: advisories licenses fmt-check lint test workspace-deps host-features
 
 # RustSec advisories and yanked crates in both lockfiles, policy in deny.toml. It fetches the
 # advisory database each run, so it needs the network and fails loudly when the fetch fails.
 advisories:
 	$(CARGO) deny check advisories
 	$(CARGO) deny $(PILOT) check advisories
+
+# Crate licences in both lockfiles against the policy in deny.toml. The check itself runs offline
+# on the fetched crates, so only the fetch touches the network.
+licenses:
+	$(CARGO) fetch $(LOCKED)
+	$(CARGO) fetch $(LOCKED) $(PILOT)
+	$(CARGO) deny --offline $(LOCKED) --all-features check licenses
+	$(CARGO) deny --offline $(LOCKED) --all-features $(PILOT) check licenses
 
 fmt:
 	$(CARGO) fmt

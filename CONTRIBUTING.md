@@ -73,7 +73,7 @@ All of the logic lives in `dbento-core`, a library with no UI: the workspace for
 
 ## Checks and tests
 
-`make check` is the merge gate: a RustSec advisory scan with `cargo deny` (it needs the network), `cargo fmt --check`, clippy with warnings as errors, the full test suite, and the dependency check on `dbento-workspace` and `dbento-rules`. `make fmt` formats the workspace. Before you open a pull request, run `make check`, and `make pilot-check` for a change to the app.
+`make check` is the merge gate: a RustSec advisory scan with `cargo deny` (it needs the network), an offline `cargo deny` licence check of both lockfiles against `deny.toml`, `cargo fmt --check`, clippy with warnings as errors, the full test suite, and the dependency check on `dbento-workspace` and `dbento-rules`. A dependency under a licence other than the permissive few in `deny.toml` needs a per-crate exception there, with its reason, and the same licence in `about.toml`, which renders the notices; `make script-test` checks that the two lists match. `make fmt` formats the workspace. Before you open a pull request, run `make check`, and `make pilot-check` for a change to the app.
 
 | Target | What it does |
 | --- | --- |
