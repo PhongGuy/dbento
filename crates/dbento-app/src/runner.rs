@@ -1874,7 +1874,7 @@ async fn run_script(
                 return (command.map_or(After::Idle, After::Next), Tail::Cut);
             }
             // Returned at once like a cut: the script is not asked for another statement.
-            Flow::Memory(outcome) => {
+            Flow::Held(outcome) => {
                 let end = StatementEnd::Truncated(outcome);
                 done(stmt, end, plan.ran(&tally)).await;
                 return (After::Idle, Tail::Cut);
@@ -2041,7 +2041,7 @@ enum Flow {
     Cut(StopReason, Option<Command>),
     /// Ended at its own auto-load limit or the total memory cap with this outcome, already
     /// reported as a closed park.
-    Memory(Outcome),
+    Held(Outcome),
     Hangup,
 }
 
@@ -2471,7 +2471,7 @@ async fn held_end(cx: &Ctx<'_>, plan: &Plan, tally: &Tally, by: ParkEnd) -> Flow
     };
     let expired = Event::ParkExpired { run_id, by };
     if cx.send(reached).await && cx.send(expired).await {
-        Flow::Memory(outcome)
+        Flow::Held(outcome)
     } else {
         Flow::Hangup
     }
