@@ -187,6 +187,19 @@ try {
     Assert-Path (New-State 'C:\Seed\One;X') 'after uninstall'
   }
 
+  # As Path entries, a ';' would split into two and a '%' would expand, so neither is added.
+  foreach ($odd in 'a%b', 'a;b') {
+    Scenario "an install folder holding '$odd' is refused" {
+      $dir = Join-Path (New-InstallDir) $odd
+      Set-PathState (New-State $Seed)
+      Install $dir '/S', '/ADDTOPATH'
+      Assert-Path (New-State $Seed) 'after /ADDTOPATH'
+      Assert-Marker $null 'after /ADDTOPATH'
+      Uninstall $dir
+      Assert-Path (New-State $Seed) 'after uninstall'
+    }
+  }
+
   Scenario 'an entry already there in another case with a trailing \ is left alone' {
     $dir = New-InstallDir
     $before = New-State "C:\Seed\One;$($dir.ToUpperInvariant())\"
