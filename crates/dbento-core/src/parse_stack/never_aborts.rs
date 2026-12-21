@@ -9,10 +9,14 @@ use std::{
 
 use sqlite3_parser::{Bump, FallibleIterator as _, lexer::sql::Parser};
 
-use super::nesting::{Shape, nest};
+use super::{
+    nesting::{Shape, nest},
+    pg::tests::{PLUS, SHAPES as PG_SHAPES, refused_by_c},
+};
 use crate::{
     Engine,
     classify::{pg_classification, pg_reach, sqlite_classification},
+    params,
     session::Writes,
     single_source,
 };
@@ -25,8 +29,15 @@ const MARKER: &str = "DBENTO_STACK_CHILD_DONE";
 /// Printed by the silent child instead of `MARKER`, to show that it ran at all.
 const SILENT: &str = "DBENTO_STACK_SILENT_RAN";
 
-/// The stack the child parses on: debug builds pass every case here with room to spare.
-const CHILD_STACK: usize = 1 << 20;
+/// The SQLite child parses on its own stack: debug builds pass every case with room to spare.
+const SQLITE_STACK: usize = 1 << 20;
+
+/// The Postgres child's callers only lex, so a stack far below any real thread's is enough.
+const PG_CALLER_STACK: usize = 256 << 10;
+
+/// Terms of `a+a+...` that must be read, so the deepest-tree search cannot pass by stopping
+/// early. An unoptimised libpg_query gives up sooner, by how much depends on its compiler.
+const LEAST_TERMS: usize = if cfg!(debug_assertions) { 200 } else { 4900 };
 
 /// Levels for the parsers with a depth limit, and for sqlite3-parser, which has none.
 const DEPTH: usize = 2000;
@@ -82,14 +93,14 @@ fn assert_child_survives(child: &str) {
     }
 }
 
-/// The child half: runs `cases` on a `CHILD_STACK` thread, then prints the marker. A panic
-/// fails the child normally; an overflow kills it before the marker.
-fn run_in_child(cases: impl FnOnce() + Send + 'static) {
+/// The child half: runs `cases` on a thread with a `stack`-byte stack, then prints the marker.
+/// A panic fails the child normally; an overflow kills it before the marker.
+fn run_in_child(stack: usize, cases: impl FnOnce() + Send + 'static) {
     if std::env::var_os(CHILD_VAR).is_none() {
         return;
     }
     std::thread::Builder::new()
-        .stack_size(CHILD_STACK)
+        .stack_size(stack)
         .spawn(cases)
         .expect("spawn the child's parse thread")
         .join()
@@ -129,7 +140,7 @@ fn harness_reports_a_child_that_exits_without_the_marker() {
 #[test]
 #[ignore = "run by postgres_parse_paths_survive_deep_nesting in a child process"]
 fn postgres_child() {
-    run_in_child(|| {
+    run_in_child(PG_CALLER_STACK, || {
         for shape in SHAPES {
             let sql = nest(shape, DEPTH);
             let writes = pg_classification(&sql).classification.writes;
@@ -138,25 +149,59 @@ fn postgres_child() {
             } else {
                 assert_ne!(writes, Writes::Yes, "{}", shape.1);
             }
-            black_box(pg_reach(&sql));
-            black_box(single_source(Engine::Postgres, &sql, None));
+            run_every_pg_path(&sql, !refused_by_c(&sql));
 
-            // Only SQL with a placeholder reaches the parser here; parens must parse and keep it.
-            let with_param = sql.replacen("SELECT ", "SELECT $1, ", 1);
-            let piece = crate::params::pg::piece(&with_param);
+            // Parens add no tree level, so they must parse and keep the placeholder.
             if shape == PARENS {
+                let piece = params::pg::piece(&nest(("SELECT $1, ", "(", "1", ")"), DEPTH));
                 assert!(matches!(piece, Ok(Some(_))));
-            } else {
-                assert!(piece.is_ok(), "{}", shape.1);
             }
         }
+        for shape in PG_SHAPES {
+            let deepest = deepest_accepted(shape);
+            println!("{} {deepest}", nest(shape, 1));
+            if shape == PLUS {
+                assert!(deepest >= LEAST_TERMS, "only {deepest} terms");
+            }
+            run_every_pg_path(&nest(shape, deepest), true);
+            run_every_pg_path(&nest(shape, deepest + 1), false);
+        }
     });
+}
+
+/// The most levels of `shape` that libpg_query hands over, by bisection.
+fn deepest_accepted(shape: Shape) -> usize {
+    let (mut accepted, mut refused) = (1, 20_000);
+    assert!(!refused_by_c(&nest(shape, accepted)), "{}", shape.1);
+    assert!(refused_by_c(&nest(shape, refused)), "{}", shape.1);
+    while refused - accepted > 1 {
+        let middle = usize::midpoint(accepted, refused);
+        if refused_by_c(&nest(shape, middle)) {
+            refused = middle;
+        } else {
+            accepted = middle;
+        }
+    }
+    accepted
+}
+
+/// Runs all four Postgres tree readers on the read `sql`; `parses` says whether they must get a
+/// tree or report the parse failure.
+fn run_every_pg_path(sql: &str, parses: bool) {
+    let start = &sql[..sql.len().min(40)];
+    let want = if parses { Writes::No } else { Writes::Unknown };
+    let writes = pg_classification(sql).classification.writes;
+    assert_eq!(writes, want, "{start}");
+    assert_eq!(pg_reach(sql).is_some(), parses, "{start}");
+    black_box(single_source(Engine::Postgres, sql, None));
+    let with_param = sql.replacen("SELECT ", "SELECT $1, ", 1);
+    assert!(params::pg::piece(&with_param).is_ok(), "{start}");
 }
 
 #[test]
 #[ignore = "run by sqlite_parse_paths_survive_deep_nesting in a child process"]
 fn sqlite_child() {
-    run_in_child(|| {
+    run_in_child(SQLITE_STACK, || {
         let conn = rusqlite::Connection::open_in_memory().expect("open in-memory SQLite");
         conn.execute_batch("CREATE TABLE t(a, b, c)")
             .expect("create t");

@@ -17,6 +17,7 @@ use super::registry::Lease;
 use super::render::Renderer;
 use crate::classify::leading_keyword;
 use crate::introspect::quote_ident;
+use crate::parse_stack::UNCHECKED;
 use crate::ranges::statement_ranges;
 use crate::session::{ExecuteError, Limits, OnTruncate, Outcome, Prepared, TruncatedBy, Writes};
 use crate::txn::{TxnCell, TxnState};
@@ -247,7 +248,10 @@ fn serve_script(
                     .map(|r| sql[r.clone()].trim().to_owned());
                 handed += usize::from(current.is_some());
                 let item = current.clone().map(|text| {
-                    let classification = duckdb_classification(&text);
+                    let classification =
+                        duckdb_classification(&text).map_err(|_| ExecuteError::Unsupported {
+                            reason: UNCHECKED.to_owned(),
+                        })?;
                     // Each statement already runs in its own read-only transaction.
                     if hold.wrapped && classification.transaction_control {
                         return Err(ExecuteError::TransactionControl {
@@ -412,7 +416,8 @@ fn execute(
         ..
     } = job;
     let fail = |e: ::duckdb::Error| stopped_or(cancel, &e, read_only);
-    let writes = duckdb_classification(text).writes;
+    // `Next` already refused text it could not check, so a failure here only loses detail.
+    let writes = duckdb_classification(text).map_or(Writes::Unknown, |c| c.writes);
     let mut st = conn.prepare(text).map_err(fail)?;
     // Executing through `stream_arrow` fixes the schema and applies any write; a SELECT does
     // its work in `step`, so its runtime errors arrive there. Its start clears earlier

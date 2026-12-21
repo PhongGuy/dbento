@@ -7,7 +7,8 @@ mod plan;
 pub use plan::*;
 
 use crate::Engine;
-use crate::classify::{leading_keyword, mysql_classification, pg_classification};
+use crate::classify::{leading_keyword, mysql_classification, pg_class_or_unread};
+use crate::parse_stack::UNCHECKED;
 use crate::ranges::statement_ranges;
 use crate::session::{Classification, Writes};
 
@@ -100,6 +101,9 @@ pub enum ExplainError {
         /// The engine whose list refused it.
         engine: Engine,
     },
+    /// Dbento could not read the statement, so it cannot say what ANALYZE would run.
+    #[error("{UNCHECKED}")]
+    Unchecked,
 }
 
 /// Checks `statement` and builds its JSON EXPLAIN on Postgres, its JSON or ANALYZE tree
@@ -155,9 +159,11 @@ pub fn explain_request(
     // ANALYZE runs the statement, so the caller needs to know what it writes. The classifier
     // reads a top-level EXPLAIN as a read, so it sees only the inner statement.
     let classification = match engine {
-        Engine::Postgres => {
-            (mode == ExplainMode::Analyze).then(|| pg_classification(inner).classification)
+        Engine::Postgres if mode == ExplainMode::Analyze => {
+            let class = pg_class_or_unread(inner).map_err(|_| ExplainError::Unchecked)?;
+            Some(class.classification)
         }
+        Engine::Postgres => None,
         Engine::Mysql => mysql_class,
         Engine::Sqlite
         | Engine::Libsql

@@ -278,3 +278,50 @@ fn the_pilot_workspace_patches_every_crate_the_root_does() {
     let missing: Vec<_> = root_patches.difference(&pilot_patches).collect();
     assert!(missing.is_empty(), "the pilot does not patch {missing:?}");
 }
+
+// The core lifts prost 0.13's depth limit so pg_query can decode deep SQL on its large stack.
+// Cargo lifts it for every user of that version, so nothing that decodes network data may be one.
+#[test]
+fn only_pg_query_decodes_with_the_prost_that_has_no_depth_limit() {
+    let root = xtask::workspace_root();
+    for lock in ["Cargo.lock", "tools/dbento-pilot/Cargo.lock"] {
+        let text = std::fs::read_to_string(root.join(lock)).expect("read lock");
+        let doc: toml::Table = text.parse().expect("parse lock");
+        let packages = doc["package"].as_array().expect("packages");
+        let version = |name: &str| -> Vec<&str> {
+            packages
+                .iter()
+                .filter(|p| p["name"].as_str() == Some(name))
+                .filter_map(|p| p["version"].as_str())
+                .filter(|v| v.starts_with("0.13."))
+                .collect()
+        };
+        // A dependency is listed as its bare name when the lock holds one version of it.
+        let dependents = |name: &str, version: &str| -> Vec<&str> {
+            let full = format!("{name} {version}");
+            packages
+                .iter()
+                .filter(|p| {
+                    let deps = p.get("dependencies").and_then(|d| d.as_array());
+                    deps.into_iter()
+                        .flatten()
+                        .filter_map(|d| d.as_str())
+                        .any(|d| d == name || d == full)
+                })
+                .filter_map(|p| p["name"].as_str())
+                .collect()
+        };
+        let [prost] = version("prost")[..] else {
+            panic!("{lock}: prost {:?}", version("prost"));
+        };
+        assert_eq!(
+            dependents("prost", prost),
+            ["dbento-core", "pg_query", "prost-build", "prost-types"],
+            "{lock}"
+        );
+        let [types] = version("prost-types")[..] else {
+            panic!("{lock}: prost-types {:?}", version("prost-types"));
+        };
+        assert_eq!(dependents("prost-types", types), ["prost-build"], "{lock}");
+    }
+}

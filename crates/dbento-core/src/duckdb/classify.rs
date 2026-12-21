@@ -2,22 +2,24 @@
 
 use pg_query::protobuf::Token;
 
-use crate::classify::{leading_keyword, pg_classification};
+use crate::classify::{leading_keyword, pg_class_or_unread};
+use crate::parse_stack::NoTree;
 use crate::session::{Classification, Unguarded, Writes};
 
-/// pg_query when it parses the text; else the leading-keyword rules. Never a refusal.
-pub(crate) fn duckdb_classification(sql: &str) -> Classification {
+/// pg_query when it parses the text; else the leading-keyword rules. Err only when the tree of
+/// the text was never read, so that nothing can be said about it.
+pub(crate) fn duckdb_classification(sql: &str) -> Result<Classification, NoTree> {
     let keyword = leading_keyword(sql);
     let is = |words: &[&str]| words.iter().any(|w| w.eq_ignore_ascii_case(keyword));
-    // pg_classification answers Unknown only when the parser fails; DuckDB syntax lands there.
-    let mut class = pg_classification(sql).classification;
+    // Unknown means the parser rejects the text; DuckDB's own syntax lands there.
+    let mut class = pg_class_or_unread(sql)?.classification;
     if class.writes != Writes::Unknown {
         class.transaction_control |= is(&["BEGIN", "COMMIT", "END", "ROLLBACK", "ABORT"]);
-        return class;
+        return Ok(class);
     }
     // The fallback reads lexer tokens, so a keyword inside a string or comment never counts.
     let Ok(scanned) = pg_query::scan(sql) else {
-        return class;
+        return Ok(class);
     };
     let has = |wanted: &[Token]| {
         scanned
@@ -80,7 +82,7 @@ pub(crate) fn duckdb_classification(sql: &str) -> Classification {
     } else if let Some(found) = dml_without_where(&scanned.tokens, is(&["WITH"])) {
         class.unguarded.push(found);
     }
-    class
+    Ok(class)
 }
 
 /// The main UPDATE or DELETE with no WHERE after it at paren depth 0: the first code token,
@@ -143,7 +145,7 @@ mod tests {
     use crate::session::{Unguarded, Writes};
 
     fn writes(sql: &str) -> Writes {
-        duckdb_classification(sql).writes
+        duckdb_classification(sql).unwrap().writes
     }
 
     #[test]
@@ -207,7 +209,7 @@ mod tests {
             "EXPLAIN ANALYZE FROM t",
             "frobnicate",
         ] {
-            let c = duckdb_classification(sql);
+            let c = duckdb_classification(sql).unwrap();
             assert_eq!(c.writes, Writes::Unknown, "{sql}");
             assert!(c.unguarded.is_empty() && !c.transaction_control, "{sql}");
         }
@@ -215,7 +217,7 @@ mod tests {
 
     #[test]
     fn unguarded_statements_are_found_on_both_paths() {
-        let unguarded = |sql: &str| duckdb_classification(sql).unguarded;
+        let unguarded = |sql: &str| duckdb_classification(sql).unwrap().unguarded;
         assert_eq!(
             unguarded("UPDATE t SET a = 1"),
             [Unguarded::UpdateWithoutWhere]
@@ -252,9 +254,16 @@ mod tests {
             "ROLLBACK",
             "ABORT",
         ] {
-            assert!(duckdb_classification(sql).transaction_control, "{sql}");
+            assert!(
+                duckdb_classification(sql).unwrap().transaction_control,
+                "{sql}"
+            );
         }
-        assert!(!duckdb_classification("SELECT 1").transaction_control);
+        assert!(
+            !duckdb_classification("SELECT 1")
+                .unwrap()
+                .transaction_control
+        );
         for sql in [
             "SET threads = 2",
             "RESET threads",
@@ -269,7 +278,11 @@ mod tests {
     #[test]
     fn control_through_the_postgres_parser_asks_nothing_on_production() {
         let ask = |sql: &str| {
-            crate::write_question(crate::Engine::Duckdb, sql, &duckdb_classification(sql))
+            crate::write_question(
+                crate::Engine::Duckdb,
+                sql,
+                &duckdb_classification(sql).unwrap(),
+            )
         };
         assert_eq!(ask("BEGIN TRANSACTION"), None);
         assert_eq!(ask("SET threads = 4"), None);

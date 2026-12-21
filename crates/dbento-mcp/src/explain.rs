@@ -46,6 +46,7 @@ pub(crate) async fn run(
             ),
         ),
         ExplainError::NotExplainable { engine } => not_explainable(engine),
+        ExplainError::Unchecked => ToolError::new("unsupported", e.to_string()),
         // A nested EXPLAIN, or any later refusal, lists what this connection can plan.
         _ => not_explainable(found.conn.engine()),
     })?;

@@ -4,3 +4,7 @@ large-error-threshold = 160
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 avoid-breaking-exported-api = false
+
+[[disallowed-methods]]
+path = "pg_query::parse"
+reason = "decodes the tree on the caller's stack, where deep SQL overflows; use parse_stack::with_pg_tree"

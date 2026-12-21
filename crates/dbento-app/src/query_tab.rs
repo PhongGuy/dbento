@@ -367,7 +367,7 @@ pub fn explain_warning(err: &ExplainError, _engine: Engine, title: &str) -> Stri
             "Only {} can be explained on {title}, and not after a block comment.",
             explainable_list(*refused)
         ),
-        other => format!("{other}."),
+        ExplainError::Unchecked | _ => format!("{err}."),
     }
 }
 

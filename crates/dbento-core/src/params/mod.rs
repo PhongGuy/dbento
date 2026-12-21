@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::Engine;
+use crate::parse_stack::UNCHECKED;
 
 pub(crate) mod pg;
 pub(crate) mod sqlite;
@@ -135,6 +136,9 @@ pub enum ParamError {
         /// The indexes nothing takes, ascending.
         missing: Vec<u32>,
     },
+    /// Dbento could not read the statement, so it cannot say what parameters it takes.
+    #[error("{UNCHECKED}")]
+    Unchecked,
 }
 
 fn sigil(by: &str) -> &str {
@@ -164,7 +168,8 @@ pub(crate) fn gaps(taken: impl IntoIterator<Item = u32>, max: u32) -> Vec<u32> {
 
 /// The placeholders `sql` takes on `engine`, unique by name in order of first appearance
 /// across its statements. Empty for other engines, for text the lexer rejects, and for
-/// statements outside queries and DML; `Gap` when a statement's numbering skips an index.
+/// statements outside queries and DML; `Gap` when a statement's numbering skips an index, and
+/// `Unchecked` when a Postgres statement could not be read.
 pub fn placeholders(engine: Engine, sql: &str) -> Result<Vec<Placeholder>, ParamError> {
     if engine == Engine::Sqlite {
         return sqlite::placeholders(sql);
