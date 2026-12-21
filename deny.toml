@@ -16,3 +16,59 @@ ignore = [
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: zbus 5, used by the Linux keychain (secret-service, zbus-secret-service-keyring-store) and GPUI's Linux platform (ashpd 0.13, notify-rust, atspi)" },
     { id = "RUSTSEC-2026-0543", reason = "chrono: arrow 60 depends on it directly" },
 ]
+
+# Licence gate for both lockfiles: every crate must resolve to a licence that lets the MIT OR
+# Apache-2.0 binaries ship. Only plain permissive licences are allowed for everyone; any other
+# licence is granted to one named crate, with the reason beside it.
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+]
+exceptions = [
+    # Unicode-3.0, a permissive data licence: ICU4X (GPUI's text segmentation, idna's normalization) and unicode-ident.
+    { crate = "icu_collections", allow = ["Unicode-3.0"] },
+    { crate = "icu_locale_core", allow = ["Unicode-3.0"] },
+    { crate = "icu_locale_fallback", allow = ["Unicode-3.0"] },
+    { crate = "icu_locale_fallback_data", allow = ["Unicode-3.0"] },
+    { crate = "icu_normalizer", allow = ["Unicode-3.0"] },
+    { crate = "icu_normalizer_data", allow = ["Unicode-3.0"] },
+    { crate = "icu_properties", allow = ["Unicode-3.0"] },
+    { crate = "icu_properties_data", allow = ["Unicode-3.0"] },
+    { crate = "icu_provider", allow = ["Unicode-3.0"] },
+    { crate = "icu_segmenter", allow = ["Unicode-3.0"] },
+    { crate = "icu_segmenter_data", allow = ["Unicode-3.0"] },
+    { crate = "litemap", allow = ["Unicode-3.0"] },
+    { crate = "potential_utf", allow = ["Unicode-3.0"] },
+    { crate = "tinystr", allow = ["Unicode-3.0"] },
+    { crate = "unicode-ident", allow = ["Unicode-3.0"] },
+    { crate = "writeable", allow = ["Unicode-3.0"] },
+    { crate = "yoke", allow = ["Unicode-3.0"] },
+    { crate = "yoke-derive", allow = ["Unicode-3.0"] },
+    { crate = "zerofrom", allow = ["Unicode-3.0"] },
+    { crate = "zerofrom-derive", allow = ["Unicode-3.0"] },
+    { crate = "zerotrie", allow = ["Unicode-3.0"] },
+    { crate = "zerovec", allow = ["Unicode-3.0"] },
+    { crate = "zerovec-derive", allow = ["Unicode-3.0"] },
+    # MPL-2.0 is file-level copyleft: shipping the unmodified crate inside a larger work is allowed,
+    # and the notices page names it. Never patch or vendor these without publishing the changes.
+    # cbindgen: build-time header generator for GPUI's Apple platform; nothing of it ships.
+    { crate = "cbindgen", allow = ["MPL-2.0"] },
+    # dwrote: DirectWrite font loading for GPUI on Windows, via zed-font-kit.
+    { crate = "dwrote", allow = ["MPL-2.0"] },
+    # option-ext: a small helper of dirs-sys (config and data directories).
+    { crate = "option-ext", allow = ["MPL-2.0"] },
+    # CDLA-Permissive-2.0 covers the Mozilla root certificate data these two embed.
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+    { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
+    # CC0-1.0, a public-domain dedication: notify (file watching) and tiny-keccak (ahash's const-random).
+    { crate = "notify", allow = ["CC0-1.0"] },
+    { crate = "tiny-keccak", allow = ["CC0-1.0"] },
+    # BSL-1.0 is the Boost licence, not the Business Source License: xxhash-rust, under notify and redis.
+    { crate = "xxhash-rust", allow = ["BSL-1.0"] },
+]
