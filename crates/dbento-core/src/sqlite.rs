@@ -1260,6 +1260,7 @@ fn bound_value(param: &Param) -> Value {
             .parse::<i64>()
             .map(Value::Integer)
             .or_else(|_| n.parse::<f64>().map(Value::Real))
+            // Unreachable for a rendered cell; as text it can only ever match text.
             .unwrap_or_else(|_| Value::Text(n.clone())),
     }
 }
@@ -1357,6 +1358,22 @@ mod cancel_tests {
         };
         cancel.cancel();
         assert!(cancel.hits(5));
+    }
+}
+
+#[cfg(test)]
+mod bound_value_tests {
+    use super::*;
+
+    #[test]
+    fn a_number_binds_as_an_integer_when_it_parses_as_one_else_as_a_real() {
+        let bound = |n: &str| bound_value(&Param::Number(n.to_owned()));
+        assert_eq!(bound("5"), Value::Integer(5));
+        assert_eq!(bound("-9223372036854775808"), Value::Integer(i64::MIN));
+        assert_eq!(bound("5.0"), Value::Real(5.0));
+        assert_eq!(bound("1e16"), Value::Real(1e16));
+        assert_eq!(bound("inf"), Value::Real(f64::INFINITY));
+        assert_eq!(bound("-inf"), Value::Real(f64::NEG_INFINITY));
     }
 }
 

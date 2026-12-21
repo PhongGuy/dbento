@@ -503,8 +503,8 @@ impl<'a> Gen<'a> {
             return bare;
         }
         match (param, self.dialect()) {
-            // `inf` overflows to infinity from a literal too large for a double.
             (Param::Number(n), _) if number_ok(n) => n.clone(),
+            // `inf` overflows to infinity from a literal too large for a double.
             (Param::Number(n), _) if n == "inf" => "9e999".to_owned(),
             (Param::Number(n), _) if n == "-inf" => "-9e999".to_owned(),
             (Param::Number(n) | Param::Text(n), Dialect::Sqlite) => {
