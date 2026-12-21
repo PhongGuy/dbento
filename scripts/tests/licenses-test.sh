@@ -24,7 +24,7 @@ test_check_runs_licenses() {
 # Both workspaces, every feature, and offline: the licence data comes from the fetched crates.
 test_licenses_covers_both_lockfiles_offline() {
   local got
-  got=$(make -s -n -C "$ROOT" licenses CARGO=cargo 2>&1) || { fail "make -n licenses: $got"; return 0; }
+  got=$(make -s -n -C "$ROOT" licenses CARGO=cargo LOCKED= 2>&1) || { fail "make -n licenses: $got"; return 0; }
   grep -qxE 'cargo deny --offline +--all-features check licenses' <<<"$got" || fail "no root licence run: $got"
   grep -qxE 'cargo deny --offline +--all-features --manifest-path tools/dbento-pilot/Cargo.toml check licenses' <<<"$got" \
     || fail "no pilot licence run: $got"
