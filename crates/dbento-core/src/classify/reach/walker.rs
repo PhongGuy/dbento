@@ -623,16 +623,16 @@ impl SerializeMap for NodeFields {
     }
 }
 
-/// Reads one wanted field as `Field`. Lists are only counted and objects never opened, so a
-/// pick stays one level deep however nested the value is.
+/// Reads one wanted field as `Field`. A list's items are read only along `NAME_PATH` and
+/// objects are never opened, so a pick stays shallow however nested the value is.
 struct FieldPick;
 
 impl Serializer for FieldPick {
     type Ok = Field;
     type Error = Unreadable;
-    type SerializeSeq = Count;
-    type SerializeTuple = Count;
-    type SerializeTupleStruct = Count;
+    type SerializeSeq = Names;
+    type SerializeTuple = Names;
+    type SerializeTupleStruct = Names;
     type SerializeTupleVariant = Skip<Field>;
     type SerializeMap = Skip<Field>;
     type SerializeStruct = Skip<Field>;
@@ -726,14 +726,14 @@ impl Serializer for FieldPick {
     ) -> Result<Field, Unreadable> {
         Ok(Field::Other)
     }
-    fn serialize_seq(self, _: Option<usize>) -> Result<Count, Unreadable> {
-        Ok(Count(0))
+    fn serialize_seq(self, _: Option<usize>) -> Result<Names, Unreadable> {
+        Ok(Names::default())
     }
-    fn serialize_tuple(self, _: usize) -> Result<Count, Unreadable> {
-        Ok(Count(0))
+    fn serialize_tuple(self, _: usize) -> Result<Names, Unreadable> {
+        Ok(Names::default())
     }
-    fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Count, Unreadable> {
-        Ok(Count(0))
+    fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Names, Unreadable> {
+        Ok(Names::default())
     }
     fn serialize_tuple_variant(
         self,
@@ -761,21 +761,206 @@ impl Serializer for FieldPick {
     }
 }
 
-/// Counts a list's items without serializing them.
-struct Count(usize);
+/// Where a list item holds its name: an item names something only as
+/// `{node: {String: {sval: <str>}}}`.
+const NAME_PATH: [&str; 3] = ["node", "String", "sval"];
 
-impl Count {
-    fn list(self) -> Field {
-        Field::List {
-            len: self.0,
-            strings: Vec::new(),
+/// A list read by `FieldPick`: its length, and the items that read as names.
+#[derive(Default)]
+struct Names {
+    len: usize,
+    strings: Vec<String>,
+}
+
+parts!(elements [] Names => Field; |this, v| {
+        this.len += 1;
+        this.strings.extend(pick(v, PathPick { path: &NAME_PATH })?);
+        Ok(())
+    };
+    |this| Ok(Field::List { len: this.len, strings: this.strings });
+    SerializeSeq::serialize_element, SerializeTuple::serialize_element,
+    SerializeTupleStruct::serialize_field);
+
+/// Reads the string at `path` inside a value, as `value[p0][p1]...as_str()` does on its JSON
+/// copy. Only the entry or variant on the path is serialized, so a non-matching variant's
+/// payload is never walked and nested lists of names stay linear.
+struct PathPick {
+    path: &'static [&'static str],
+}
+
+impl PathPick {
+    /// A struct or tuple variant reads as `{variant: ...}`; one on the path would need reading
+    /// inside it, which the walk does not mirror.
+    fn variant(self, variant: &str) -> Result<Skip<Option<String>>, Unreadable> {
+        if self.path.first() == Some(&variant) {
+            return Err(Unreadable);
+        }
+        Ok(Skip(None))
+    }
+
+    fn fields(self) -> PathFields {
+        PathFields {
+            path: self.path,
+            found: None,
+            key: None,
         }
     }
 }
 
-parts!(elements [] Count => Field; |this, _| { this.0 += 1; Ok(()) }; |this| Ok(this.list());
-    SerializeSeq::serialize_element, SerializeTuple::serialize_element,
-    SerializeTupleStruct::serialize_field);
+impl Serializer for PathPick {
+    type Ok = Option<String>;
+    type Error = Unreadable;
+    type SerializeSeq = Skip<Option<String>>;
+    type SerializeTuple = Skip<Option<String>>;
+    type SerializeTupleStruct = Skip<Option<String>>;
+    type SerializeTupleVariant = Skip<Option<String>>;
+    type SerializeMap = PathFields;
+    type SerializeStruct = PathFields;
+    type SerializeStructVariant = Skip<Option<String>>;
+
+    same_scalars!(@each None; serialize_bool: bool, serialize_i8: i8, serialize_i16: i16,
+        serialize_i32: i32, serialize_i64: i64, serialize_u8: u8, serialize_u16: u16,
+        serialize_u32: u32, serialize_u64: u64, serialize_f32: f32, serialize_f64: f64,
+        serialize_bytes: &[u8], serialize_unit_struct: &'static str);
+    fn serialize_i128(self, v: i128) -> Result<Option<String>, Unreadable> {
+        Field::int(v)?;
+        Ok(None)
+    }
+    fn serialize_u128(self, v: u128) -> Result<Option<String>, Unreadable> {
+        Field::uint(v)?;
+        Ok(None)
+    }
+    fn serialize_char(self, v: char) -> Result<Option<String>, Unreadable> {
+        Ok(self.path.is_empty().then(|| v.to_string()))
+    }
+    fn serialize_str(self, v: &str) -> Result<Option<String>, Unreadable> {
+        Ok(self.path.is_empty().then(|| v.to_owned()))
+    }
+    fn serialize_none(self) -> Result<Option<String>, Unreadable> {
+        Ok(None)
+    }
+    fn serialize_unit(self) -> Result<Option<String>, Unreadable> {
+        Ok(None)
+    }
+    // serde_json holds a unit variant as its name, a string.
+    fn serialize_unit_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        variant: &'static str,
+    ) -> Result<Option<String>, Unreadable> {
+        Ok(self.path.is_empty().then(|| variant.to_owned()))
+    }
+    fn serialize_some<T: Serialize + ?Sized>(self, v: &T) -> Result<Option<String>, Unreadable> {
+        v.serialize(self)
+    }
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(
+        self,
+        _: &'static str,
+        v: &T,
+    ) -> Result<Option<String>, Unreadable> {
+        v.serialize(self)
+    }
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        _: &'static str,
+        _: u32,
+        variant: &'static str,
+        v: &T,
+    ) -> Result<Option<String>, Unreadable> {
+        match self.path.split_first() {
+            Some((head, rest)) if *head == variant => pick(v, PathPick { path: rest }),
+            _ => Ok(None),
+        }
+    }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Skip<Option<String>>, Unreadable> {
+        Ok(Skip(None))
+    }
+    fn serialize_tuple(self, _: usize) -> Result<Skip<Option<String>>, Unreadable> {
+        Ok(Skip(None))
+    }
+    fn serialize_tuple_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Skip<Option<String>>, Unreadable> {
+        Ok(Skip(None))
+    }
+    fn serialize_tuple_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        variant: &'static str,
+        _: usize,
+    ) -> Result<Skip<Option<String>>, Unreadable> {
+        self.variant(variant)
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<PathFields, Unreadable> {
+        Ok(self.fields())
+    }
+    fn serialize_struct(self, _: &'static str, _: usize) -> Result<PathFields, Unreadable> {
+        Ok(self.fields())
+    }
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        variant: &'static str,
+        _: usize,
+    ) -> Result<Skip<Option<String>>, Unreadable> {
+        self.variant(variant)
+    }
+}
+
+/// The entries of an object on a path; only the one keyed by the path's head is serialized,
+/// and a repeated key replaces the earlier find, as in a JSON object.
+struct PathFields {
+    path: &'static [&'static str],
+    found: Option<String>,
+    key: Option<String>,
+}
+
+impl PathFields {
+    fn take<T: Serialize + ?Sized>(&mut self, key: &str, v: &T) -> Result<(), Unreadable> {
+        if let Some((head, rest)) = self.path.split_first()
+            && *head == key
+        {
+            self.found = pick(v, PathPick { path: rest })?;
+        }
+        Ok(())
+    }
+}
+
+impl SerializeStruct for PathFields {
+    type Ok = Option<String>;
+    type Error = Unreadable;
+    fn serialize_field<T: Serialize + ?Sized>(
+        &mut self,
+        key: &'static str,
+        v: &T,
+    ) -> Result<(), Unreadable> {
+        self.take(key, v)
+    }
+    fn end(self) -> Result<Option<String>, Unreadable> {
+        Ok(self.found)
+    }
+}
+
+impl SerializeMap for PathFields {
+    type Ok = Option<String>;
+    type Error = Unreadable;
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), Unreadable> {
+        self.key = Some(map_key(key)?);
+        Ok(())
+    }
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, v: &T) -> Result<(), Unreadable> {
+        let key = self.key.take().ok_or(Unreadable)?;
+        self.take(&key, v)
+    }
+    fn end(self) -> Result<Option<String>, Unreadable> {
+        Ok(self.found)
+    }
+}
 
 /// A compound value a picker does not open: its parts are never serialized, and it ends as
 /// the value fixed when it began.

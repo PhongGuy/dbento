@@ -181,10 +181,116 @@ fn odd_serde_shapes_read_like_their_json_copies() {
 fn a_pick_opens_only_the_fields_its_rule_reads() {
     use super::walker::probe;
     probe::reset();
-    // JoinExpr picks itself and its using_clause, which is counted, not opened; the walk
-    // then meets the CaseExpr inside and picks it, whose arg is missing.
+    // JoinExpr picks itself and its using_clause, whose one item is read only as far as its
+    // first key off the name path; the walk then meets the CaseExpr inside and picks it,
+    // whose arg is missing.
     let tree = json!({"JoinExpr": {"using_clause": [{"CaseExpr": {}}], "quals": {"x": 1}}});
     assert_eq!(ops(same(&tree)), [pair("", "=")]);
-    assert_eq!(probe::picks(), 3);
+    assert_eq!(probe::picks(), 4);
     assert!(probe::lowest() < usize::MAX);
+}
+
+use serde_json::Value;
+
+fn name(s: &str) -> Value {
+    json!({"node": {"String": {"sval": s}}})
+}
+
+#[test]
+fn rules_with_names_read_like_the_json_walk() {
+    let star = || json!({"node": {"AStar": {}}});
+    assert!(same(&json!({"FuncCall": {"funcname": [name("s"), name("f")]}})).is_some());
+    assert_eq!(
+        same(&json!({"FuncCall": {"funcname": [name("f"), star()]}})),
+        None
+    );
+    assert_eq!(
+        same(&json!({"FuncCall": {"funcname": [name("a"), name("b"), name("c"), name("d")]}})),
+        None
+    );
+    assert_eq!(
+        ops(same(&json!({"AExpr": {"name": [name("BETWEEN")]}}))),
+        [pair("", ">="), pair("", "<=")]
+    );
+    assert_eq!(
+        ops(same(
+            &json!({"SubLink": {"oper_name": [name("s"), name("<")]}})
+        )),
+        [pair("s", "<")]
+    );
+    assert_eq!(
+        ops(same(&json!({"SortBy": {"use_op": [name("<")]}}))),
+        [pair("", "<")]
+    );
+    let typed = same(
+        &json!({"a": {"type_name": [name("x")]}, "TypeName": {"names": [name("s"), name("t")]}}),
+    );
+    assert_eq!(typed.expect("readable").0.types, [pair("s", "t")]);
+    let attrs = same(
+        &json!({"ColumnRef": {"fields": [name("t"), name("a"), star()]}, "AIndirection": {"indirection": [star(), name("h")]}}),
+    );
+    assert_eq!(attrs.expect("readable").0.attrs, ["a", "h"]);
+    let odd_items = json!({"FuncCall": {"funcname": [{"node": {"String": {"sval": 1}}}, {"node": {"String": null}}, {"x": 1}]}});
+    assert_eq!(same(&odd_items), None);
+}
+
+#[test]
+fn rule_order_and_nesting_match_the_json_walk() {
+    let tree = json!([
+        {"RangeVar": {"schemaname": "", "relname": "b"}},
+        {"FuncCall": {"funcname": [name("f")], "args": [{"node": {"FuncCall": {"funcname": [name("g")]}}}]},
+         "RangeVar": {"schemaname": "s", "relname": "a"}},
+        {"x": {"y": [{"AExpr": {"name": [name("<")], "lexpr": {"AExpr": {"name": [name(">")]}}}}]}}
+    ]);
+    let (reach, _) = same(&tree).expect("readable");
+    assert_eq!(reach.funcs, [pair("", "f"), pair("", "g")]);
+    assert_eq!(reach.rels, [pair("", "b"), pair("s", "a")]);
+    assert_eq!(reach.ops, [pair("", "<"), pair("", ">")]);
+}
+
+#[test]
+fn protobuf_names_read_like_their_json_copies() {
+    let node = |n: N| pb::Node { node: Some(n) };
+    let names = |parts: &[&str]| {
+        parts
+            .iter()
+            .map(|p| {
+                node(N::String(pb::String {
+                    sval: (*p).to_owned(),
+                }))
+            })
+            .collect::<Vec<_>>()
+    };
+    let cast = node(N::TypeCast(Box::new(pb::TypeCast {
+        type_name: Some(pb::TypeName {
+            names: names(&["c", "s", "t"]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })));
+    assert_eq!(same(&cast).expect("readable").0.types, [pair("s", "t")]);
+}
+
+/// Prints the streaming walk's stack bytes per nesting level; run by hand in debug and release.
+#[test]
+#[ignore = "measurement: stack per nesting level of the streaming walk"]
+fn streaming_walk_stack_per_level() {
+    use crate::parse_stack::{PG_SHAPES, nesting::nest, refused_by_c, with_pg_tree};
+    fn used(parsed: &pg_query::ParseResult) -> usize {
+        let base = 0u8;
+        let top = std::ptr::addr_of!(base) as usize;
+        super::walker::probe::reset();
+        std::hint::black_box(reach_of(&parsed.protobuf));
+        top - super::walker::probe::lowest()
+    }
+    for shape in PG_SHAPES {
+        let (low, high) = (nest(shape, 40), nest(shape, 120));
+        if refused_by_c(&high) {
+            println!("{:>24} refused at 120", shape.1);
+            continue;
+        }
+        let a = with_pg_tree(&low, used).expect("read");
+        let b = with_pg_tree(&high, used).expect("read");
+        println!("{:>24} {} B/level", shape.1, b.saturating_sub(a) / 80);
+    }
 }

@@ -10,6 +10,8 @@ mod pg;
 
 #[cfg(test)]
 pub(crate) use pg::tests::fail_next_reads;
+#[cfg(test)]
+pub(crate) use pg::tests::{SHAPES as PG_SHAPES, refused_by_c};
 pub(crate) use pg::{NoTree, UNCHECKED, with_pg_tree};
 
 /// How deep sqlparser may nest before it gives up with an error instead of recursing further.
