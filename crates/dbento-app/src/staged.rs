@@ -516,13 +516,8 @@ pub fn row_key(identity: &[String], row: &[(&str, CellRef<'_>, bool)]) -> Option
 
 /// A loaded cell as a key part, a Number when `number`; None for a kind the editor does not know.
 pub fn key_part(cell: CellRef<'_>, number: bool) -> Option<SortValue> {
-    match cell {
-        CellRef::Null => Some(SortValue::Null),
-        CellRef::Text(t) if number => Some(SortValue::Number(t.to_owned())),
-        CellRef::Text(t) => Some(SortValue::Text(t.to_owned())),
-        CellRef::Bytes(b) => Some(SortValue::Bytes(b.to_vec())),
-        _ => None,
-    }
+    edit_value(cell)?;
+    Some(SortValue::from_cell(cell, number))
 }
 
 /// The row mark for an outcome; None when the change went through or was not sent.
