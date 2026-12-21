@@ -10,7 +10,7 @@ use crate::{CellRef, Engine};
 
 /// One sort or key cell of the last row loaded, as the grid holds it.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SortValue {
     /// SQL NULL.
     Null,

@@ -38,7 +38,7 @@ use crate::redis::catalog::CommandDoc;
 #[cfg(feature = "redis")]
 use crate::redis::driver::{NO_TABLES, RedisCancel, RedisSession};
 use crate::rowedit::{
-    EditTarget, EditValue, Param, mysql_edit_target, pg_edit_target, sqlite_edit_target,
+    EditTarget, EditValue, Param, SortValue, mysql_edit_target, pg_edit_target, sqlite_edit_target,
 };
 #[cfg(feature = "s3")]
 use crate::s3::driver::{NO_TABLES as S3_NO_TABLES, S3Session};
@@ -2512,6 +2512,32 @@ impl Session {
             #[cfg(feature = "libsql")]
             SessionInner::Libsql(_) => Err(bound_unsupported()),
         }
+    }
+
+    /// Runs a bound statement like `query_bound`, keeping each value's storage class where the
+    /// engine records one: SQLite gives numbers as Number; every other engine gives text.
+    pub(crate) async fn query_bound_classed(
+        &mut self,
+        sql: &str,
+        params: &[Param],
+    ) -> Result<Vec<Vec<SortValue>>, ExecuteError> {
+        if let SessionInner::Sqlite(d) = &mut self.inner {
+            return d.query_bound_classed(sql, params).await;
+        }
+        let rows = self.query_bound(sql, params).await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|v| match v {
+                        EditValue::Null => SortValue::Null,
+                        EditValue::Text(t) => SortValue::Text(t),
+                        EditValue::Bytes(b) => SortValue::Bytes(b),
+                        EditValue::Default => unreachable!("a result row never holds DEFAULT"),
+                    })
+                    .collect()
+            })
+            .collect())
     }
 
     /// The `(Level, Message)` rows of `SHOW WARNINGS` after the last bound statement on MySQL;

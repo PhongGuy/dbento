@@ -52,7 +52,7 @@ fn links_follow_both_directions(cx: &mut TestAppContext) {
     click(cx, &o, ("ref-out", 0usize));
     o.wait_browse(
         cx,
-        "SELECT *\nFROM main.a\nWHERE (\nid = '1'\n)\nORDER BY id ASC",
+        "SELECT *\nFROM main.a\nWHERE (\nid = 1\n)\nORDER BY id ASC",
     );
     rows(cx, &o, 1);
     select(cx, &o, 0);
@@ -64,7 +64,7 @@ fn links_follow_both_directions(cx: &mut TestAppContext) {
     assert_eq!(o.shell.read_with(cx, |s, _| s.tabs().len()), 2);
     o.wait_browse(
         cx,
-        "SELECT *\nFROM main.b\nWHERE (\na_id = '1'\n)\nORDER BY id ASC",
+        "SELECT *\nFROM main.b\nWHERE (\na_id = 1\n)\nORDER BY id ASC",
     );
     rows(cx, &o, 2);
 }
@@ -128,7 +128,7 @@ fn links_use_loaded_not_staged_values(cx: &mut TestAppContext) {
     click(cx, &o, ("ref-out", 0usize));
     o.wait_browse(
         cx,
-        "SELECT *\nFROM main.a\nWHERE (\nid = '1'\n)\nORDER BY id ASC",
+        "SELECT *\nFROM main.a\nWHERE (\nid = 1\n)\nORDER BY id ASC",
     );
 }
 
@@ -181,7 +181,7 @@ fn following_a_self_reference_keeps_the_origins_edits(cx: &mut TestAppContext) {
     });
     o.wait_browse(
         cx,
-        "SELECT *\nFROM main.e\nWHERE (\nid = '1'\n)\nORDER BY id ASC",
+        "SELECT *\nFROM main.e\nWHERE (\nid = 1\n)\nORDER BY id ASC",
     );
 }
 

@@ -4,7 +4,7 @@
 use std::fmt;
 
 use super::sql::{Param, bound};
-use super::{EditBatch, EditValue, RowKey};
+use super::{EditBatch, EditValue, RowKey, SortValue};
 use crate::Secret;
 use crate::introspect::quote_literal;
 use crate::session::{ConnectError, ExecuteError, Session, SessionOptions, connect};
@@ -184,7 +184,7 @@ pub async fn apply_with(
     let mut failed = false;
     let identity = batch.target().identity();
     let as_key =
-        |values: Vec<EditValue>| RowKey::new(identity.iter().cloned().zip(values).collect());
+        |values: Vec<SortValue>| RowKey::typed(identity.iter().cloned().zip(values).collect());
     for statement in bound(&batch) {
         if failed {
             outcomes.push(ChangeOutcome::NotAttempted);
@@ -221,7 +221,7 @@ pub async fn apply_with(
         // A statement that returns the identity counts its rows; the one row is the key.
         let ran = if statement.returning {
             session
-                .query_bound(&statement.sql, &statement.params)
+                .query_bound_classed(&statement.sql, &statement.params)
                 .await
                 .map(|rows| (rows.len() as u64, rows.into_iter().next()))
         } else {
@@ -248,7 +248,10 @@ pub async fn apply_with(
         };
         let outcome = match (outcome, statement.reread.as_deref()) {
             (ChangeOutcome::Applied(1), Some(reread)) => {
-                match session.query_bound(&reread.sql, &reread.params).await {
+                match session
+                    .query_bound_classed(&reread.sql, &reread.params)
+                    .await
+                {
                     Ok(mut rows) => {
                         if rows.len() == 1 {
                             key = rows.pop().map(as_key);

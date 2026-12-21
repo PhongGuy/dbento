@@ -1,7 +1,8 @@
 //! MySQL browse tabs: a table that cannot be edited says why on its chip and keeps its keys.
 use crate::support::{self, wait_real};
+use dbento_app::staged::RowEdit;
 use dbento_app::tab_model::TabModel;
-use dbento_core::RelationRef;
+use dbento_core::{EditValue, RelationRef, RowKey};
 use gpui_kit::{AppContext, Entity, TestAppContext};
 
 /// Opens `rel` as a browse tab and waits until its own browse result has landed.
@@ -62,6 +63,18 @@ fn a_mysql_table_that_cannot_be_edited_names_why_and_keeps_its_links(cx: &mut Te
             m.browse().unwrap().foreign_keys().len(),
             1,
             "the incoming key from c"
+        );
+    });
+    // MySQL marks the INT cell a number, yet its key stays text as every non-SQLite key does.
+    assert!(m.update(cx, |m, cx| m.stage_cell(0, 0, "3", cx)));
+    m.read_with(cx, |m, _| {
+        let Some(RowEdit::Update { key, .. }) = m.edits().row(0) else {
+            panic!("the row is staged as an update");
+        };
+        assert!(m.results()[0].store.is_number(0, 0));
+        assert_eq!(
+            *key,
+            RowKey::new(vec![("id".into(), EditValue::Text("1".into()))])
         );
     });
 }

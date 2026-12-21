@@ -3453,7 +3453,7 @@ impl TabModel {
         let filter = keys
             .iter()
             .map(|(_, key)| {
-                dbento_core::key_filter(target.engine(), key.values()).map(|f| format!("({f})"))
+                dbento_core::key_filter(target.engine(), &key.parts()).map(|f| format!("({f})"))
             })
             .collect::<Option<Vec<_>>>()
             .map(|terms| terms.join("\nOR "));
@@ -3879,16 +3879,22 @@ impl TabModel {
         }));
     }
 
-    /// The row's identity read from its loaded cells; None outside an editable result.
+    /// The row's identity read from its loaded cells; None outside an editable result. Only
+    /// SQLite keys a part by its stored class; other engines' keys stay all-text.
     fn row_key(&self, row: u64) -> Option<RowKey> {
         let store = &self.results.first()?.store;
+        let target = self.browse.as_ref()?.target();
+        let classed = target.engine() == Engine::Sqlite;
         let cells = store
             .columns()
             .iter()
             .enumerate()
-            .map(|(c, info)| Some((info.name(), store.cell(row, c)?)))
+            .map(|(c, info)| {
+                let number = classed && store.is_number(row, c);
+                Some((info.name(), store.cell(row, c)?, number))
+            })
             .collect::<Option<Vec<_>>>()?;
-        staged::row_key(self.browse.as_ref()?.target().identity(), &cells)
+        staged::row_key(target.identity(), &cells)
     }
 
     /// Row operations need an editable result and no save in flight.
