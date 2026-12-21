@@ -144,3 +144,42 @@ pub async fn page_all(
     }
     nulls
 }
+
+/// The rows a paged browse read and every cursor refusal that sent it back to a re-read.
+pub struct Reread {
+    pub rows: Vec<Vec<Typed>>,
+    pub refusals: Vec<BrowseError>,
+}
+
+/// `browse` read `cap` rows at a time as the grid does: each page continues after the previous
+/// page's last row while `browse_sql` takes that cursor; otherwise the browse is read again
+/// without one and the rows already loaded are dropped.
+pub async fn paged_or_reread(
+    s: &mut Session,
+    target: &EditTarget,
+    browse: &Browse,
+    cap: u64,
+) -> Reread {
+    let column = browse.sort.as_ref().map(|s| s.column.as_str());
+    let whole = browse_sql(target, browse).expect("the browse without a cursor builds");
+    let mut rows: Vec<Vec<Typed>> = typed_rows(s, &whole, Some(cap)).await;
+    let mut refusals = Vec::new();
+    let mut full = rows.len() as u64 == cap;
+    while full {
+        let last = rows.last().expect("a full page has rows");
+        let after = cursor(target, last, column).expect("the last row gives a cursor");
+        let page = match browse_sql(target, &browse.clone().with_after(after)) {
+            Ok(sql) => typed_rows(s, &sql, Some(cap)).await,
+            Err(e) => {
+                refusals.push(e);
+                let loaded = rows.len();
+                let again = typed_rows(s, &whole, Some(loaded as u64 + cap)).await;
+                again.into_iter().skip(loaded).collect()
+            }
+        };
+        full = page.len() as u64 == cap;
+        rows.extend(page);
+        assert!(rows.len() < 10_000, "paging never ended: {browse:?}");
+    }
+    Reread { rows, refusals }
+}
