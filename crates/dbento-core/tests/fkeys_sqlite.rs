@@ -201,12 +201,12 @@ fn key_filter_quotes_columns_and_writes_untyped_literals() {
 async fn a_key_filter_browses_the_matching_rows() {
     let fx = sqlite_fixture(SETUP, "");
     let target = fx.target("Album").await;
-    let filter = key_filter(
-        Engine::Sqlite,
-        &[("artist_id".to_owned(), SortValue::Number("1".into()))],
-    );
-    let sql = browse_sql(&target, &Browse::new(filter, None)).unwrap();
-    assert_eq!(fx.rows(&sql).await.len(), 2);
+    // A typed column converts a quoted text as it converted the stored value, so both match.
+    for value in [SortValue::Number("1".into()), SortValue::Text("1".into())] {
+        let filter = key_filter(Engine::Sqlite, &[("artist_id".to_owned(), value.clone())]);
+        let sql = browse_sql(&target, &Browse::new(filter, None)).unwrap();
+        assert_eq!(fx.rows(&sql).await.len(), 2, "{value:?}");
+    }
 }
 
 // Parents whose key keeps the class it was stored in: no affinity, BLOB, and STRICT ANY.
