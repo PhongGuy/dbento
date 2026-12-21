@@ -35,7 +35,7 @@ use crate::message_view::{
 };
 use crate::object_view::{ObjectView, PreviewMode};
 use crate::parks;
-use crate::results::{ResultLedger, ResultStore};
+use crate::results::{OwnLimit, ResultLedger, ResultStore, own_pause};
 use crate::runner::{
     self, AppLimits, Command, Event, ExportFailed, KeyValueAnswer, MessageAnswer, MessageCall,
     MessageReply, ParkEnd, Runner, RunnerSpec, RunnerTuning, SourceColumns, StatementEnd,
@@ -368,6 +368,8 @@ pub enum Expiry {
     Lifetime(Duration),
     /// Open results reached the total memory cap while the rest loaded by itself.
     Memory,
+    /// The result reached one of its own auto-load limits while it loaded by itself.
+    AutoLoad(OwnLimit),
 }
 
 /// Where a statement stands once it has parked at its row cap.
@@ -414,9 +416,7 @@ enum Origin {
     Scroll,
 }
 
-/// Rows past which auto-load pauses. Set where frame time and memory stay in budget at 500k
-/// wide rows; see the load-on-scroll ceiling research note.
-pub const AUTO_LOAD_ROWS: u64 = 500_000;
+pub use crate::results::AUTO_LOAD_ROWS;
 
 /// The longest a paused result may hold a production session open, whatever the setting says.
 pub const PRODUCTION_STREAM_LIFE: Duration = Duration::from_secs(60);
@@ -1032,6 +1032,9 @@ impl TabModel {
             max_rows: self.max_rows,
             max_result_bytes: self.max_result_bytes,
             stream_life: effective_stream_life(self.stream_lifetime, self.is_production()),
+            auto_load_rows: self.auto_load_rows,
+            base_rows: 0,
+            base_bytes: 0,
         };
         self.run_text = self
             .spec
@@ -1613,6 +1616,7 @@ impl TabModel {
                         ParkEnd::StatementTimeout => Expiry::StatementTimeout,
                         ParkEnd::Lifetime(d) => Expiry::Lifetime(d),
                         ParkEnd::Memory => Expiry::Memory,
+                        ParkEnd::AutoLoad(limit) => Expiry::AutoLoad(limit),
                     });
                 }
             }
@@ -4337,10 +4341,16 @@ impl TabModel {
         let held = self.ledger.total();
         if store.local_sort().is_some() {
             Some(AutoPause::LocalSort)
-        } else if store.rows() >= self.auto_load_rows {
-            Some(AutoPause::Rows(self.auto_load_rows))
-        } else if (store.heap_bytes() as u64).saturating_mul(2) >= self.limits.max_result_bytes {
-            Some(AutoPause::Memory)
+        } else if let Some(own) = own_pause(
+            store.rows(),
+            store.heap_bytes() as u64,
+            self.auto_load_rows,
+            self.limits.max_result_bytes,
+        ) {
+            Some(match own {
+                OwnLimit::Rows(n) => AutoPause::Rows(n),
+                OwnLimit::Memory => AutoPause::Memory,
+            })
         } else if let Some(cap) = self.ledger.cap()
             && held >= cap
         {
@@ -4446,8 +4456,17 @@ impl TabModel {
             })),
             Continuation::Skip(_) => None,
         };
-        let (how, sql, max_rows, skip, max_result_bytes) = match keyed {
-            Some(Some(sql)) => (how, sql, limit, 0, self.keyset_budget()),
+        // A Keyset run appends to what result 0 holds, so its own limits count from there.
+        let (how, sql, max_rows, skip, max_result_bytes, base_rows, base_bytes) = match keyed {
+            Some(Some(sql)) => (
+                how,
+                sql,
+                limit,
+                0,
+                self.keyset_budget(),
+                self.results[0].store.rows(),
+                self.results[0].store.heap_bytes() as u64,
+            ),
             Some(None) if origin == Origin::Scroll => return false,
             // A Skip re-reads the rows it drops, so its run keeps the whole budget.
             _ => {
@@ -4458,6 +4477,8 @@ impl TabModel {
                     n.saturating_add(limit),
                     n,
                     self.limits.max_result_bytes,
+                    0,
+                    0,
                 )
             }
         };
@@ -4489,6 +4510,9 @@ impl TabModel {
                 limits: AppLimits {
                     max_rows: Some(max_rows),
                     max_result_bytes,
+                    auto_load_rows: self.auto_load_rows,
+                    base_rows,
+                    base_bytes,
                     ..self.limits
                 },
                 confirm_writes: self.confirms_writes(),

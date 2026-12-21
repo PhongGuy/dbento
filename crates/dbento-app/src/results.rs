@@ -9,6 +9,32 @@ use dbento_core::{CellRef, ColumnInfo, DocumentRef, ResultBatch};
 use crate::grid::{cell_display, is_numeric};
 use crate::runner::StatementEnd;
 
+/// Rows past which auto-load pauses. Set where frame time and memory stay in budget at 500k
+/// wide rows; see the load-on-scroll ceiling research note.
+pub const AUTO_LOAD_ROWS: u64 = 500_000;
+
+/// Which of a result's own auto-load limits holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnLimit {
+    /// The result holds the auto-load row ceiling it carries, or more.
+    Rows(u64),
+    /// The result holds half its memory budget, or more.
+    Memory,
+}
+
+/// The limit of its own that stops a result of `rows` rows and `heap` batch bytes from loading
+/// by itself, given the row `auto_load_rows` ceiling and the result's memory `budget`; the
+/// ceiling is checked first.
+pub fn own_pause(rows: u64, heap: u64, auto_load_rows: u64, budget: u64) -> Option<OwnLimit> {
+    if rows >= auto_load_rows {
+        Some(OwnLimit::Rows(auto_load_rows))
+    } else if heap.saturating_mul(2) >= budget {
+        Some(OwnLimit::Memory)
+    } else {
+        None
+    }
+}
+
 /// Process-wide sum of the heap bytes held by every result store charged to it, and the cap
 /// that sum is held to. Clones share both.
 #[derive(Clone)]
