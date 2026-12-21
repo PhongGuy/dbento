@@ -1476,11 +1476,30 @@ mod bound_value_tests {
 
     #[test]
     fn a_number_is_canonical_only_when_it_renders_back_to_itself() {
-        for t in ["6", "-6", "6.5", "6.0", "0", "-0.5", "9223372036854775807"] {
+        for t in [
+            "6",
+            "-6",
+            "6.5",
+            "6.0",
+            "0",
+            "-0.5",
+            "9223372036854775807",
+            "1e20",
+            "2e20",
+            "5e-324",
+            "1e-7",
+            "-1.5e-10",
+            "1.7976931348623157e308",
+        ] {
             assert!(canonical_number(t), "{t:?} is canonical");
         }
         for t in [
             "1e3",
+            "1E20",
+            "1e+20",
+            "1.0e20",
+            "1e020",
+            "10e19",
             " 6",
             "6 ",
             "0x10",

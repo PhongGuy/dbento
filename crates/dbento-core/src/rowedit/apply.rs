@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use super::sql::{Param, bound};
+use super::sql::{Dialect, Param, bound};
 use super::{EditBatch, RowKey, SortValue};
 use crate::Secret;
 use crate::introspect::quote_literal;
@@ -194,7 +194,7 @@ pub async fn apply_with(
         // reported without sending the write, and the run goes on to the next change.
         if let Some(guard) = statement.guard.as_deref() {
             let checked = match session.query_bound_classed(&guard.sql, &guard.params).await {
-                Ok(rows) => guard_outcome(&rows, &statement.expected),
+                Ok(rows) => guard_outcome(&rows, &statement.expected, batch.dialect()),
                 Err(e) => Some(ChangeOutcome::Failed(failure_message(e))),
             };
             if let Some(outcome) = checked {
@@ -211,9 +211,8 @@ pub async fn apply_with(
                 .query_bound_classed(&statement.sql, &statement.params)
                 .await
             {
-                Ok(rows) => {
-                    guard_outcome(&rows, &statement.expected).unwrap_or(ChangeOutcome::Applied(1))
-                }
+                Ok(rows) => guard_outcome(&rows, &statement.expected, batch.dialect())
+                    .unwrap_or(ChangeOutcome::Applied(1)),
                 Err(e) => ChangeOutcome::Failed(failure_message(e)),
             };
             failed = matches!(outcome, ChangeOutcome::Failed(_));
@@ -402,16 +401,21 @@ pub(crate) fn change_outcome(matched: u64, warnings: &[(String, String)]) -> Cha
 }
 
 /// None means the row still held its expected values; otherwise the change's outcome. No row
-/// is a Conflict, several are Ambiguous, and one row is a Conflict unless every value is the same.
+/// is a Conflict, several are Ambiguous, and one row is a Conflict unless every value is the same
+/// in `dialect`.
 pub(crate) fn guard_outcome(
     rows: &[Vec<SortValue>],
     expected: &[SortValue],
+    dialect: Dialect,
 ) -> Option<ChangeOutcome> {
     match rows {
         [] => Some(ChangeOutcome::Conflict),
         [row] => {
             let held = row.len() == expected.len()
-                && row.iter().zip(expected).all(|(a, b)| same_value(a, b));
+                && row
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| same_value(a, b, dialect));
             (!held).then_some(ChangeOutcome::Conflict)
         }
         many => Some(ChangeOutcome::Ambiguous(many.len() as u64)),
@@ -419,9 +423,10 @@ pub(crate) fn guard_outcome(
 }
 
 /// Both NULL, two numbers rendered alike, or two non-numbers with equal bytes: a number never
-/// matches text, so a SQLite cell rewritten in the other storage class is a conflict, while a
-/// value loaded as bytes still matches the same value read back as text.
-fn same_value(a: &SortValue, b: &SortValue) -> bool {
+/// matches text, so a SQLite cell rewritten in the other storage class is a conflict. On
+/// SQLite a blob never matches text either; elsewhere a value loaded as bytes still matches
+/// the same value read back as text.
+fn same_value(a: &SortValue, b: &SortValue, dialect: Dialect) -> bool {
     fn bytes(v: &SortValue) -> Option<&[u8]> {
         match v {
             SortValue::Text(s) | SortValue::Number(s) => Some(s.as_bytes()),
@@ -432,6 +437,11 @@ fn same_value(a: &SortValue, b: &SortValue) -> bool {
     match (a, b) {
         (SortValue::Number(x), SortValue::Number(y)) => x == y,
         (SortValue::Number(_), _) | (_, SortValue::Number(_)) => false,
+        (SortValue::Bytes(_), SortValue::Text(_)) | (SortValue::Text(_), SortValue::Bytes(_))
+            if dialect == Dialect::Sqlite =>
+        {
+            false
+        }
         _ => match (bytes(a), bytes(b)) {
             (Some(x), Some(y)) => x == y,
             (None, None) => true,
