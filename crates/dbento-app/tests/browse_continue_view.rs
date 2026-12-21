@@ -3,6 +3,7 @@
 use crate::support::{
     Opened, grid_offset, grid_table, label_of, launched, present, wait_idle, wait_prompt, wait_real,
 };
+use dbento_app::results::OwnLimit;
 use dbento_app::results_pane::{MORE_ROWS_RELEASED, fetch_next_label, skip_notice};
 use dbento_app::runner::{Event, ParkEnd};
 use dbento_app::staged::GridRow;
@@ -377,6 +378,21 @@ fn a_scrolled_continuation_keeps_the_offset(cx: &mut TestAppContext) {
         assert!(present(cx, o.win, "result-grid"));
     }
     assert_ne!(grid_offset(cx, &o), 0.0, "a continuation keeps the scroll");
+}
+
+#[gpui_kit::test]
+fn a_browse_ended_at_its_auto_load_limit_says_so_and_still_continues(cx: &mut TestAppContext) {
+    let o = expired_big_by(cx, None, ParkEnd::AutoLoad(OwnLimit::Rows(500_000)));
+    assert_eq!(
+        label_of(cx, o.win, "footer-note").as_deref(),
+        Some("Loading stopped at the auto-load limit of 500,000 rows")
+    );
+    assert!(!present(cx, o.win, "auto-pause-raise-limit"));
+    cx.update_window(o.win, |_, w, cx| w.click("fetch-next", cx))
+        .unwrap();
+    wait_real(cx, "the second thousand", |cx| {
+        label_of(cx, o.win, "footer-rows").as_deref() == Some("2,000+ rows")
+    });
 }
 
 #[gpui_kit::test]

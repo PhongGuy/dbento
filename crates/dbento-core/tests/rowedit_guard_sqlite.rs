@@ -1,6 +1,6 @@
 //! Guarded edits on SQLite: an Update or Delete applies only while the row holds the loaded values.
-use crate::support::{Fixture, loaded, pairs, rejected, row_key, sqlite_fixture, val};
-use dbento_core::{Change, ChangeOutcome, EditValue};
+use crate::support::{Fixture, as_expected, loaded, pairs, rejected, row_key, sqlite_fixture, val};
+use dbento_core::{Change, ChangeOutcome, EditValue, SortValue};
 
 pub(crate) const SETUP: &str = "
 CREATE TABLE audit_log(at TEXT, detail TEXT);
@@ -25,7 +25,7 @@ fn update(rowid: &str, detail: &str, was: &str) -> Change {
     Change::Update {
         key: row_key(&[("rowid", val(rowid))]),
         set: pairs(&[("detail", val(detail))]),
-        expected: pairs(&[("detail", val(was))]),
+        expected: as_expected(&pairs(&[("detail", val(was))])),
     }
 }
 
@@ -85,7 +85,10 @@ async fn a_guarded_delete_conflicts_on_a_change_to_any_column() {
             &target,
             vec![Change::Delete {
                 key: row_key(&[("rowid", val("1"))]),
-                expected: pairs(&[("at", val("2024-01-01")), ("detail", val("orig"))]),
+                expected: as_expected(&pairs(&[
+                    ("at", val("2024-01-01")),
+                    ("detail", val("orig")),
+                ])),
             }],
         )
         .await;
@@ -105,18 +108,26 @@ async fn real_untyped_and_non_utf8_values_guard_without_a_false_conflict() {
         "non-UTF-8 text loads as bytes"
     );
     let set = row[1..].to_vec();
+    // The grid guards each value in the class SQLite stored it in.
+    let classed = vec![
+        ("id".to_owned(), SortValue::Number("1".to_owned())),
+        ("r".to_owned(), SortValue::Number("0.1".to_owned())),
+        ("u".to_owned(), SortValue::Number("7".to_owned())),
+        ("b".to_owned(), SortValue::Bytes(vec![0xff, 0x00])),
+        ("bl".to_owned(), SortValue::Bytes(vec![0x00, 0xff])),
+    ];
     let applied = fx
         .apply_changes(
             &target,
             vec![
                 Change::Update {
                     key: row_key(&[("id", val("1"))]),
-                    set: set.clone(),
-                    expected: set,
+                    set,
+                    expected: classed[1..].to_vec(),
                 },
                 Change::Delete {
                     key: row_key(&[("id", val("1"))]),
-                    expected: row,
+                    expected: classed,
                 },
             ],
         )

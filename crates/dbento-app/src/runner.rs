@@ -34,7 +34,7 @@ use crate::link::{self, ConnectCause, ConnectFailure, fix_hint};
 use crate::object_view::{PREVIEW_BYTES, Preview};
 use crate::objects::{ObjectItem, object_error_text};
 use crate::parks::{self, Parked};
-use crate::results::ResultLedger;
+use crate::results::{AUTO_LOAD_ROWS, OwnLimit, ResultLedger, own_pause};
 use crate::ssh::{self, not_trusted, ssh_hint, unknown_key};
 use crate::txn::{COMMIT_UNKNOWN, NOTHING_OPEN, TxnTrack};
 
@@ -399,6 +399,8 @@ pub enum ParkEnd {
     Lifetime(Duration),
     /// Open results reached the total memory cap while nobody asked for more rows.
     Memory,
+    /// The result reached one of its own auto-load limits while nobody asked for more rows.
+    AutoLoad(OwnLimit),
 }
 
 /// Why a statement's stream was cut short.
@@ -435,6 +437,12 @@ pub struct AppLimits {
     pub max_result_bytes: u64,
     /// How long a paused stream may stay open from its first pause; None: no limit.
     pub stream_life: Option<Duration>,
+    /// Rows past which the result no longer loads by itself.
+    pub auto_load_rows: u64,
+    /// Rows the result already holds before this run's rows append to it.
+    pub base_rows: u64,
+    /// Batch heap the result already holds before this run's rows append to it.
+    pub base_bytes: u64,
 }
 
 impl Default for AppLimits {
@@ -443,6 +451,9 @@ impl Default for AppLimits {
             max_rows: Some(1_000),
             max_result_bytes: DEFAULT_MAX_RESULT_BYTES,
             stream_life: Some(DEFAULT_STREAM_LIFE),
+            auto_load_rows: AUTO_LOAD_ROWS,
+            base_rows: 0,
+            base_bytes: 0,
         }
     }
 }
@@ -1810,6 +1821,8 @@ async fn run_script(
         })
         .await;
         cx.executing();
+        // Declared before the stream so it drops after it on every exit.
+        let parked = cx.file.clone().filter(|_| park).map(Parked::hold);
         let mut stream = match pending.execute(core_limits).await {
             Ok(s) => s,
             Err(e) => {
@@ -1833,12 +1846,15 @@ async fn run_script(
             last,
             park,
             budget: limits.max_result_bytes,
+            auto_load_rows: limits.auto_load_rows,
+            base_rows: limits.base_rows,
+            base_bytes: limits.base_bytes,
             life: limits.stream_life,
             gated: writes == Writes::No && !open,
             started,
         };
         let mut tally = Tally::default();
-        let end = match pump(&mut stream, cx, &plan, &mut tally).await {
+        let end = match pump(&mut stream, cx, &plan, parked.as_ref(), &mut tally).await {
             Flow::Ended(end) => end,
             // A cut stream still ends its statement, then the command that cut it runs. Once
             // parked at its cap, a user's cut ends it truncated with every row sent.
@@ -1858,7 +1874,7 @@ async fn run_script(
                 return (command.map_or(After::Idle, After::Next), Tail::Cut);
             }
             // Returned at once like a cut: the script is not asked for another statement.
-            Flow::Memory(outcome) => {
+            Flow::Held(outcome) => {
                 let end = StatementEnd::Truncated(outcome);
                 done(stmt, end, plan.ran(&tally)).await;
                 return (After::Idle, Tail::Cut);
@@ -1903,8 +1919,10 @@ async fn run_script(
         // so the run's end reports it.
         let ended = failed || matches!(end, StatementEnd::Complete(_));
         done(stmt, end, plan.ran(&tally)).await;
-        // The stream borrows the script, whose state is read next.
+        // The stream borrows the script, whose state is read next. Its lock is gone with it, so
+        // a commit's release stops waiting on this read before the report goes out.
         drop(stream);
+        drop(parked);
         if ended {
             cx.report(script.transaction_state()).await;
         }
@@ -2021,8 +2039,9 @@ enum Flow {
     Ended(StatementEnd),
     /// Cut short; the `Run` or `Close` that cut it runs next, a `Stop` leaves None.
     Cut(StopReason, Option<Command>),
-    /// Ended at the total memory cap with this outcome, already reported as a closed park.
-    Memory(Outcome),
+    /// Ended at its own auto-load limit or the total memory cap with this outcome, already
+    /// reported as a closed park.
+    Held(Outcome),
     Hangup,
 }
 
@@ -2083,10 +2102,15 @@ struct Plan {
     park: bool,
     /// The batch heap the result may hold.
     budget: u64,
+    /// The rows past which the result loads only when asked for.
+    auto_load_rows: u64,
+    /// Rows and batch heap the result held before this run's rows append to it.
+    base_rows: u64,
+    base_bytes: u64,
     /// How long the stream may stay open from its first pause; None: no limit.
     life: Option<Duration>,
-    /// A full ledger may end the stream. False for a write or inside an open transaction,
-    /// whose rows complete whatever is held.
+    /// A hold (own auto-load limit or a full ledger) may end the stream. False for a write or
+    /// inside an open transaction, whose rows complete whatever is held.
     gated: bool,
     started: Instant,
 }
@@ -2102,6 +2126,8 @@ impl Plan {
 #[derive(Default)]
 struct Tally {
     rows: u64,
+    /// The batch heap sent so far.
+    heap: u64,
     parked: Duration,
     /// The outcome of the latest park at the row cap; None until the first.
     capped: Option<Outcome>,
@@ -2123,6 +2149,19 @@ impl Tally {
         self.deadline
             .is_some_and(|d| tokio::time::Instant::now() >= d)
     }
+
+    // The view's pause rule, whole result counted: its own auto-load limit comes first, then
+    // a full ledger. Only a stream reading on by itself is held for either.
+    fn hold_reason(&self, plan: &Plan, ledger: &ResultLedger) -> Option<ParkEnd> {
+        let own = own_pause(
+            plan.base_rows.saturating_add(self.rows),
+            plan.base_bytes.saturating_add(self.heap),
+            plan.auto_load_rows,
+            plan.base_bytes.saturating_add(plan.budget),
+        );
+        own.map(ParkEnd::AutoLoad)
+            .or_else(|| ledger.is_full().then_some(ParkEnd::Memory))
+    }
 }
 
 /// Streams `stream` to the view. The last statement sends `first_rows` and one more batch,
@@ -2132,12 +2171,17 @@ impl Tally {
 /// heap past the budget is dropped unsent and cuts the stream. At a parking row cap it waits
 /// for a Fetch (see [`at_cap`]). A commit's release ends both waits: a paused stream reads
 /// on to its end or cap, and a park at the cap ends there. A stream that reads on though
-/// nobody asked ends instead while the ledger is full (see [`memory_end`]).
-async fn pump(stream: &mut ResultStream<'_>, cx: &Ctx<'_>, plan: &Plan, tally: &mut Tally) -> Flow {
+/// nobody asked ends instead at its own auto-load limit or while the ledger is full (see
+/// [`held_end`]). `parked` is the read's registration for a commit's release, owned by the
+/// caller so it outlives the stream.
+async fn pump(
+    stream: &mut ResultStream<'_>,
+    cx: &Ctx<'_>,
+    plan: &Plan,
+    parked: Option<&Parked>,
+    tally: &mut Tally,
+) -> Flow {
     let stmt = plan.stmt;
-    // Registered for the stream's whole life, so a commit waits out a release in progress.
-    let parked = (cx.file.clone()).filter(|_| plan.park).map(Parked::hold);
-    let parked = parked.as_ref();
     // Batches the stream may still send before it parks; None until first_rows have gone out.
     let mut credit: Option<u32> = None;
     let mut parks = plan.last;
@@ -2146,20 +2190,19 @@ async fn pump(stream: &mut ResultStream<'_>, cx: &Ctx<'_>, plan: &Plan, tally: &
     let mut automatic = false;
     let mut paused_sent = false;
     let mut held: Option<ResultBatch> = None;
-    let mut heap: u64 = 0;
     loop {
         // Between batches a new Run, a Close or this run's Stop cuts the stream; a Count or
         // Export is refused and any other command is dropped.
         loop {
             match cx.inbox.try_recv() {
-                // At a full ledger a Pull turns an automatic completion back into a park, so
+                // On a held stream a Pull turns an automatic completion back into a park, so
                 // Fetch next fills on; one released or past its lifetime may not wait again.
                 Ok(Command::Pull { run_id })
                     if run_id == cx.run_id
                         && credit == Some(0)
                         && automatic
                         && plan.gated
-                        && cx.ledger.is_full() =>
+                        && tally.hold_reason(plan, cx.ledger).is_some() =>
                 {
                     if !parked.is_some_and(Parked::is_released) && !tally.life_over() {
                         (parks, automatic) = (true, false);
@@ -2186,10 +2229,12 @@ async fn pump(stream: &mut ResultStream<'_>, cx: &Ctx<'_>, plan: &Plan, tally: &
         if parks && parked.is_some_and(Parked::is_released) {
             (parks, automatic) = (false, true);
         }
-        let full = automatic && plan.gated && cx.ledger.is_full();
-        // Both a park and an end for memory read one batch ahead, so a stream that is already
-        // over ends normally.
-        if (parks || full) && credit == Some(0) {
+        let reason = (automatic && plan.gated)
+            .then(|| tally.hold_reason(plan, cx.ledger))
+            .flatten();
+        // Both a park and a held end read one batch ahead, so a stream that is already over
+        // ends normally.
+        if (parks || reason.is_some()) && credit == Some(0) {
             if held.is_none() {
                 match stream.next_batch().await {
                     Ok(Some(batch)) => held = Some(batch),
@@ -2202,14 +2247,14 @@ async fn pump(stream: &mut ResultStream<'_>, cx: &Ctx<'_>, plan: &Plan, tally: &
                     },
                     Err(e) => return failed(e, cx).await,
                 }
-                // The inbox is read again before a memory end, so a Pull sent during the read
+                // The inbox is read again before a held end, so a Pull sent during the read
                 // parks the stream again, as a park's own wait would keep it.
-                if full {
+                if reason.is_some() {
                     continue;
                 }
             }
-            if full {
-                return memory_end(cx, plan, tally).await;
+            if let Some(by) = reason {
+                return held_end(cx, plan, tally, by).await;
             }
             if !paused_sent {
                 if !cx
@@ -2224,7 +2269,7 @@ async fn pump(stream: &mut ResultStream<'_>, cx: &Ctx<'_>, plan: &Plan, tally: &
                 paused_sent = true;
             }
             tally.pause(plan.life);
-            // A spent lifetime ends the pause as an idle wait would; unless the ledger is full,
+            // A spent lifetime ends the pause as an idle wait would; unless the stream is held,
             // the held batch goes next.
             if tally.life_over() {
                 (parks, automatic) = (false, true);
@@ -2238,7 +2283,7 @@ async fn pump(stream: &mut ResultStream<'_>, cx: &Ctx<'_>, plan: &Plan, tally: &
                 unless_released(parked, tokio::time::timeout_at(until, cx.wait_pull())).await;
             tally.parked += since.elapsed();
             match pulled {
-                // Back to the top, where a full ledger ends the stream before the held batch.
+                // Back to the top, where a hold ends the stream before the held batch.
                 None | Some(Err(_)) => {
                     (parks, automatic) = (false, true);
                     continue;
@@ -2263,8 +2308,8 @@ async fn pump(stream: &mut ResultStream<'_>, cx: &Ctx<'_>, plan: &Plan, tally: &
         match next {
             Ok(Some(batch)) => {
                 // Only a sent batch counts, so a held one is weighed as it goes out.
-                heap = heap.saturating_add(batch.heap_bytes() as u64);
-                if heap > plan.budget {
+                tally.heap = tally.heap.saturating_add(batch.heap_bytes() as u64);
+                if tally.heap > plan.budget {
                     return Flow::Cut(StopReason::MemoryBudget, None);
                 }
                 tally.rows += batch.len() as u64;
@@ -2406,25 +2451,27 @@ async fn at_cap(
     }
 }
 
-/// Ends a stream at the total memory cap: reports it parked and expired, so the view offers
-/// what it offers for any closed park, and counts only the rows sent.
-async fn memory_end(cx: &Ctx<'_>, plan: &Plan, tally: &Tally) -> Flow {
+/// Ends a held stream, at its own auto-load limit or the total memory cap as `by` says:
+/// reports it parked and expired, so the view offers what it offers for any closed park, and
+/// counts only the rows sent. A row ceiling truncates by rows, a memory hold by bytes.
+async fn held_end(cx: &Ctx<'_>, plan: &Plan, tally: &Tally, by: ParkEnd) -> Flow {
     let run_id = cx.run_id;
     let mut outcome = Outcome::complete(tally.rows);
     outcome.truncated = true;
-    outcome.truncated_by = Some(TruncatedBy::Bytes);
+    outcome.truncated_by = Some(if matches!(by, ParkEnd::AutoLoad(OwnLimit::Rows(_))) {
+        TruncatedBy::Rows
+    } else {
+        TruncatedBy::Bytes
+    });
     let reached = Event::ParkedAtCap {
         run_id,
         stmt: plan.stmt,
         outcome: outcome.clone(),
         elapsed: plan.ran(tally),
     };
-    let expired = Event::ParkExpired {
-        run_id,
-        by: ParkEnd::Memory,
-    };
+    let expired = Event::ParkExpired { run_id, by };
     if cx.send(reached).await && cx.send(expired).await {
-        Flow::Memory(outcome)
+        Flow::Held(outcome)
     } else {
         Flow::Hangup
     }
@@ -2562,8 +2609,135 @@ async fn answer(
 
 #[cfg(test)]
 mod tests {
-    use super::{AfterPark, after_park, lost_connection};
+    use super::{
+        AfterPark, AppLimits, Command, Event, RunnerSpec, RunnerTuning, after_park,
+        lost_connection, spawn_gated, spawn_tuned, sqlite_file,
+    };
+    use crate::parks;
+    use crate::results::ResultLedger;
     use dbento_core::ExecuteError;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const MANY: &str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r \
+                        WHERE x < 5000) SELECT x FROM r";
+
+    /// A workspace with one SQLite connection `lite` over `data/app.db`.
+    fn lite() -> (tempfile::TempDir, RunnerSpec) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("data")).unwrap();
+        rusqlite::Connection::open(dir.path().join("data/app.db")).unwrap();
+        std::fs::write(
+            dir.path().join("dbento.toml"),
+            "dbento = 1\n[connections.lite]\nengine = \"sqlite\"\npath = \"data/app.db\"\n",
+        )
+        .unwrap();
+        let spec = RunnerSpec {
+            workspace: Arc::new(dbento_core::Workspace::open(dir.path()).unwrap()),
+            connection: "lite".into(),
+            store: Arc::new(dbento_core::MemoryStore::new()),
+            env: Arc::new(|_| None),
+            ssh: crate::ssh::SshContext::none(),
+            untrusted_file: false,
+        };
+        (dir, spec)
+    }
+
+    /// One event slot, so the runner blocks on every send the test has not read yet.
+    fn one_slot(idle_ms: u64) -> RunnerTuning {
+        RunnerTuning {
+            first_rows: 200,
+            idle_complete: Duration::from_millis(idle_ms),
+            events_capacity: 1,
+            park_at_cap: Duration::from_secs(30),
+        }
+    }
+
+    fn run(max_rows: u64) -> Command {
+        Command::Run {
+            run_id: 1,
+            sql: MANY.into(),
+            limits: AppLimits {
+                max_rows: Some(max_rows),
+                ..AppLimits::default()
+            },
+            confirm_writes: false,
+            params: dbento_core::ParamValues::default(),
+            manual: false,
+        }
+    }
+
+    async fn until(ev: &async_channel::Receiver<Event>, stop: impl Fn(&Event) -> bool) {
+        loop {
+            let e = tokio::time::timeout(Duration::from_secs(20), ev.recv())
+                .await
+                .expect("an event within 20 s")
+                .expect("the runner is alive");
+            if stop(&e) {
+                return;
+            }
+        }
+    }
+
+    /// Waits until the closing event fills the one slot, so the runner is blocked sending
+    /// `StatementDone` with its stream still open, then checks the read is still registered.
+    async fn still_registered_while_blocked(
+        ev: &async_channel::Receiver<Event>,
+        file: &std::path::Path,
+    ) {
+        let filled = async {
+            while !ev.is_full() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), filled)
+            .await
+            .expect("the closing event fills the slot within 20 s");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            parks::holding(file),
+            1,
+            "registered until the stream is dropped"
+        );
+        until(ev, |e| matches!(e, Event::RunDone { run_id: 1 })).await;
+        assert_eq!(parks::holding(file), 0, "and not leaked after it");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_memory_end_stays_registered_until_its_stream_is_dropped() {
+        let (_dir, spec) = lite();
+        let file = sqlite_file(&spec).unwrap();
+        let ledger = ResultLedger::new();
+        ledger.set_cap(Some(0)); // full though it holds nothing
+        let r = spawn_gated(
+            &tokio::runtime::Handle::current(),
+            spec,
+            one_slot(200),
+            ledger,
+        );
+        let ev = r.events();
+        r.send(run(10_000));
+        until(&ev, |e| matches!(e, Event::ParkedAtCap { run_id: 1, .. })).await;
+        // Next comes ParkExpired { by: Memory } into the slot, then the blocked StatementDone.
+        still_registered_while_blocked(&ev, &file).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_release_at_the_cap_stays_registered_until_its_stream_is_dropped() {
+        let (_dir, spec) = lite();
+        let file = sqlite_file(&spec).unwrap();
+        let r = spawn_tuned(&tokio::runtime::Handle::current(), spec, one_slot(60_000));
+        let ev = r.events();
+        r.send(run(1_000));
+        until(&ev, |e| matches!(e, Event::ParkedAtCap { run_id: 1, .. })).await;
+        assert_eq!(
+            parks::release(&file, Duration::ZERO).await,
+            1,
+            "the park was registered"
+        );
+        // Next comes ParkReleased into the slot, then the blocked StatementDone.
+        still_registered_while_blocked(&ev, &file).await;
+    }
 
     #[test]
     fn lost_connections_read_from_postgres_codes_and_mysql_sqlstates_and_numbers() {

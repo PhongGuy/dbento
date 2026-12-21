@@ -71,17 +71,21 @@ impl Drop for Parked {
     }
 }
 
+/// How many reads are registered on `file`, a key from [`file_key`].
+pub(crate) fn holding(file: &Path) -> usize {
+    parks().get(file).map_or(0, Vec::len)
+}
+
 /// Asks every read registered on `file` to let go, then waits up to `wait` for them all to
 /// end. Returns how many still hold on.
 pub(crate) async fn release(file: &Path, wait: Duration) -> usize {
-    let holding = || parks().get(file).map_or(0, Vec::len);
     for signal in parks().get(file).into_iter().flatten() {
         signal.released.store(true, Ordering::SeqCst);
         signal.wake.notify_one();
     }
     let deadline = tokio::time::Instant::now() + wait;
-    while holding() > 0 && tokio::time::Instant::now() < deadline {
+    while holding(file) > 0 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    holding()
+    holding(file)
 }

@@ -13,7 +13,7 @@ use dbento_core::data_import::{
 use dbento_core::{
     Applied, ApplyError, CellRef, Change, ChangeOutcome, ConnectError, ConnectionConfig, EditBatch,
     EditTarget, EditValue, ExecuteError, Limits, Outcome, Pending, RelationRef, RowKey, Secret,
-    Session, SessionOptions, Workspace, apply, connect,
+    Session, SessionOptions, SortValue, Workspace, apply, connect,
 };
 #[cfg(feature = "mongodb")]
 use dbento_testkit::{MgDb, MgUser};
@@ -245,6 +245,22 @@ pub fn val(s: &str) -> EditValue {
 pub fn pairs(p: &[(&str, EditValue)]) -> Vec<(String, EditValue)> {
     p.iter()
         .map(|(c, v)| ((*c).to_owned(), v.clone()))
+        .collect()
+}
+
+/// Loaded `(column, value)` pairs as a guard's expected values, each in the text class only:
+/// it never yields a Number, so a SQLite number cell needs an explicit `SortValue::Number`.
+pub fn as_expected(p: &[(String, EditValue)]) -> Vec<(String, SortValue)> {
+    p.iter()
+        .map(|(c, v)| {
+            let v = match v {
+                EditValue::Null => SortValue::Null,
+                EditValue::Text(t) => SortValue::Text(t.clone()),
+                EditValue::Bytes(b) => SortValue::Bytes(b.clone()),
+                EditValue::Default | _ => panic!("no row holds {v:?}"),
+            };
+            (c.clone(), v)
+        })
         .collect()
 }
 

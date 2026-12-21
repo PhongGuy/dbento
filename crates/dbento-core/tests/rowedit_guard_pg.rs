@@ -2,7 +2,7 @@
 use std::time::{Duration, Instant};
 
 use crate::rowedit_pg_torture::TORTURE;
-use crate::support::{PgFixture, loaded, pairs, pg_fixture, rejected, row_key, val};
+use crate::support::{PgFixture, as_expected, loaded, pairs, pg_fixture, rejected, row_key, val};
 use dbento_core::{Change, ChangeOutcome};
 
 const SETUP: &str = "
@@ -32,7 +32,7 @@ fn update_v(id: &str, v: &str, was: &str) -> Change {
     Change::Update {
         key: row_key(&[("id", val(id))]),
         set: pairs(&[("v", val(v))]),
-        expected: pairs(&[("v", val(was))]),
+        expected: as_expected(&pairs(&[("v", val(was))])),
     }
 }
 
@@ -75,7 +75,7 @@ async fn the_type_torture_row_guards_against_its_own_loaded_text() {
             vec![Change::Update {
                 key: row_key(&[("id", val("1"))]),
                 set: rest.clone(),
-                expected: rest,
+                expected: as_expected(&rest),
             }],
         )
         .await
@@ -118,7 +118,7 @@ async fn an_all_null_composite_guards_as_its_text_not_as_null() {
         .map(|row| Change::Update {
             key: row_key(&[("id", row[0].1.clone())]),
             set: row[1..].to_vec(),
-            expected: row[1..].to_vec(),
+            expected: as_expected(&row[1..]),
         })
         .collect();
     let applied = fx.apply_changes(&target, changes).await.unwrap();
@@ -137,7 +137,7 @@ async fn a_keyless_table_guards_through_its_ctid_locator() {
             vec![Change::Update {
                 key: row_key(&[("ctid", val(&ctid)), ("xmin", val(&xmin))]),
                 set: pairs(&[("b", val("z"))]),
-                expected: pairs(&[("a", val("1")), ("b", val("x"))]),
+                expected: as_expected(&pairs(&[("a", val("1")), ("b", val("x"))])),
             }],
         )
         .await
@@ -193,7 +193,11 @@ async fn a_repeatable_read_default_still_reports_a_race_as_a_conflict() {
 fn delete_t1(was_n: &str) -> Change {
     Change::Delete {
         key: row_key(&[("id", val("1"))]),
-        expected: pairs(&[("id", val("1")), ("v", val("a")), ("n", val(was_n))]),
+        expected: as_expected(&pairs(&[
+            ("id", val("1")),
+            ("v", val("a")),
+            ("n", val(was_n)),
+        ])),
     }
 }
 
@@ -226,7 +230,7 @@ async fn the_type_torture_row_deletes_against_its_loaded_text() {
             &target,
             vec![Change::Delete {
                 key: row_key(&[("id", val("1"))]),
-                expected: row,
+                expected: as_expected(&row),
             }],
         )
         .await
@@ -248,7 +252,7 @@ async fn an_all_null_composite_deletes_against_its_text() {
         .into_iter()
         .map(|row| Change::Delete {
             key: row_key(&[("id", row[0].1.clone())]),
-            expected: row,
+            expected: as_expected(&row),
         })
         .collect();
     let applied = fx.apply_changes(&target, changes).await.unwrap();

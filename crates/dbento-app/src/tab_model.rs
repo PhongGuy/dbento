@@ -35,7 +35,7 @@ use crate::message_view::{
 };
 use crate::object_view::{ObjectView, PreviewMode};
 use crate::parks;
-use crate::results::{ResultLedger, ResultStore};
+use crate::results::{OwnLimit, ResultLedger, ResultStore, own_pause};
 use crate::runner::{
     self, AppLimits, Command, Event, ExportFailed, KeyValueAnswer, MessageAnswer, MessageCall,
     MessageReply, ParkEnd, Runner, RunnerSpec, RunnerTuning, SourceColumns, StatementEnd,
@@ -368,6 +368,8 @@ pub enum Expiry {
     Lifetime(Duration),
     /// Open results reached the total memory cap while the rest loaded by itself.
     Memory,
+    /// The result reached one of its own auto-load limits while it loaded by itself.
+    AutoLoad(OwnLimit),
 }
 
 /// Where a statement stands once it has parked at its row cap.
@@ -414,9 +416,7 @@ enum Origin {
     Scroll,
 }
 
-/// Rows past which auto-load pauses. Set where frame time and memory stay in budget at 500k
-/// wide rows; see the load-on-scroll ceiling research note.
-pub const AUTO_LOAD_ROWS: u64 = 500_000;
+pub use crate::results::AUTO_LOAD_ROWS;
 
 /// The longest a paused result may hold a production session open, whatever the setting says.
 pub const PRODUCTION_STREAM_LIFE: Duration = Duration::from_secs(60);
@@ -675,7 +675,7 @@ pub struct TabModel {
 /// The conflicting rows as a reload read them, by loaded row.
 struct FreshRows {
     /// Loaded row to its target columns now; None when no row has its key any more.
-    rows: HashMap<u64, Option<Vec<(String, EditValue)>>>,
+    rows: HashMap<u64, Option<Vec<(String, SortValue)>>>,
 }
 
 /// A committed updated row the post-commit re-run no longer loads, and the band's text for it.
@@ -1032,6 +1032,9 @@ impl TabModel {
             max_rows: self.max_rows,
             max_result_bytes: self.max_result_bytes,
             stream_life: effective_stream_life(self.stream_lifetime, self.is_production()),
+            auto_load_rows: self.auto_load_rows,
+            base_rows: 0,
+            base_bytes: 0,
         };
         self.run_text = self
             .spec
@@ -1613,6 +1616,7 @@ impl TabModel {
                         ParkEnd::StatementTimeout => Expiry::StatementTimeout,
                         ParkEnd::Lifetime(d) => Expiry::Lifetime(d),
                         ParkEnd::Memory => Expiry::Memory,
+                        ParkEnd::AutoLoad(limit) => Expiry::AutoLoad(limit),
                     });
                 }
             }
@@ -2965,7 +2969,7 @@ impl TabModel {
         } else {
             match (&cell.shown, &cell.loaded) {
                 (EditValue::Null | EditValue::Default, _) => cell.shown.clone(),
-                (_, Some((_, EditValue::Null))) => EditValue::Null,
+                (_, Some((_, SortValue::Null))) => EditValue::Null,
                 _ => EditValue::Text(String::new()),
             }
         };
@@ -3079,10 +3083,10 @@ impl TabModel {
         deleted
     }
 
-    /// The loaded value of every result column the edit target knows, in result order, so a
-    /// staged delete can be refused when the row changed since it loaded. Every browse cell
-    /// is Text, Null or Bytes today, so none is left out as unconvertible.
-    fn loaded_target_values(&self, row: u64) -> Vec<(String, EditValue)> {
+    /// The loaded value of every result column the edit target knows, in result order and
+    /// in its stored class, so a staged delete can be refused when the row changed since it
+    /// loaded. Every browse cell is Text, Null or Bytes today, so none is left out.
+    fn loaded_target_values(&self, row: u64) -> Vec<(String, SortValue)> {
         let (Some(browse), Some(result)) = (self.browse.as_ref(), self.results.first()) else {
             return Vec::new();
         };
@@ -3094,7 +3098,8 @@ impl TabModel {
             .enumerate()
             .filter(|(_, info)| target.column(info.name()).is_some())
             .filter_map(|(col, info)| {
-                let value = staged::edit_value(result.store.cell(row, col)?)?;
+                let cell = result.store.cell(row, col)?;
+                let value = staged::key_part(cell, self.stored_number(row, col))?;
                 Some((info.name().to_owned(), value))
             })
             .collect()
@@ -3571,7 +3576,7 @@ impl TabModel {
         // The reread names its columns; a loaded column it lacks, such as a rowid, has no value.
         let name = self.results.first()?.store.columns().get(col)?.name();
         let (_, value) = values.iter().find(|(n, _)| n == name)?;
-        staged::cell_of(value).map(staged::Fresh::Value)
+        staged::sort_cell(value).map(staged::Fresh::Value)
     }
 
     /// Whether the last reload found no row with `at`'s staged key.
@@ -3582,7 +3587,7 @@ impl TabModel {
 
     // Each reread row becomes its loaded row's baseline, so the next save guards against what
     // the database holds now; a baseline is not an undo step.
-    fn reloaded(&mut self, found: Vec<Option<Vec<(String, EditValue)>>>, keys: &[(u64, RowKey)]) {
+    fn reloaded(&mut self, found: Vec<Option<Vec<(String, SortValue)>>>, keys: &[(u64, RowKey)]) {
         let rows = keys
             .iter()
             .zip(found)
@@ -3879,20 +3884,25 @@ impl TabModel {
         }));
     }
 
-    /// The row's identity read from its loaded cells; None outside an editable result. Only
-    /// SQLite keys a part by its stored class; other engines' keys stay all-text.
+    /// Whether a loaded cell is sent back as a number: only SQLite keeps a value's stored
+    /// class, so on every other engine keys and guards stay all-text.
+    fn stored_number(&self, row: u64, col: usize) -> bool {
+        let (Some(browse), Some(result)) = (self.browse.as_ref(), self.results.first()) else {
+            return false;
+        };
+        browse.target().engine() == Engine::Sqlite && result.store.is_number(row, col)
+    }
+
+    /// The row's identity read from its loaded cells, each in its stored class; None outside
+    /// an editable result.
     fn row_key(&self, row: u64) -> Option<RowKey> {
         let store = &self.results.first()?.store;
         let target = self.browse.as_ref()?.target();
-        let classed = target.engine() == Engine::Sqlite;
         let cells = store
             .columns()
             .iter()
             .enumerate()
-            .map(|(c, info)| {
-                let number = classed && store.is_number(row, c);
-                Some((info.name(), store.cell(row, c)?, number))
-            })
+            .map(|(c, info)| Some((info.name(), store.cell(row, c)?, self.stored_number(row, c))))
             .collect::<Option<Vec<_>>>()?;
         staged::row_key(target.identity(), &cells)
     }
@@ -3908,8 +3918,10 @@ impl TabModel {
         let (column, key) = self.settable_guard(at, col)?;
         let (loaded, shown) = match (at, key) {
             (GridRow::Loaded(row), Some(key)) => {
-                let original = staged::edit_value(self.results[0].store.cell(row, col)?)?;
-                let shown = self.edits.cell(row, col).unwrap_or(&original).clone();
+                let cell = self.results[0].store.cell(row, col)?;
+                let loaded = staged::edit_value(cell)?;
+                let shown = self.edits.cell(row, col).unwrap_or(&loaded).clone();
+                let original = staged::key_part(cell, self.stored_number(row, col))?;
                 (Some((key, original)), shown)
             }
             (GridRow::Inserted(ix), _) => {
@@ -4337,10 +4349,16 @@ impl TabModel {
         let held = self.ledger.total();
         if store.local_sort().is_some() {
             Some(AutoPause::LocalSort)
-        } else if store.rows() >= self.auto_load_rows {
-            Some(AutoPause::Rows(self.auto_load_rows))
-        } else if (store.heap_bytes() as u64).saturating_mul(2) >= self.limits.max_result_bytes {
-            Some(AutoPause::Memory)
+        } else if let Some(own) = own_pause(
+            store.rows(),
+            store.heap_bytes() as u64,
+            self.auto_load_rows,
+            self.limits.max_result_bytes,
+        ) {
+            Some(match own {
+                OwnLimit::Rows(n) => AutoPause::Rows(n),
+                OwnLimit::Memory => AutoPause::Memory,
+            })
         } else if let Some(cap) = self.ledger.cap()
             && held >= cap
         {
@@ -4446,8 +4464,17 @@ impl TabModel {
             })),
             Continuation::Skip(_) => None,
         };
-        let (how, sql, max_rows, skip, max_result_bytes) = match keyed {
-            Some(Some(sql)) => (how, sql, limit, 0, self.keyset_budget()),
+        // A Keyset run appends to what result 0 holds, so its own limits count from there.
+        let (how, sql, max_rows, skip, max_result_bytes, base_rows, base_bytes) = match keyed {
+            Some(Some(sql)) => (
+                how,
+                sql,
+                limit,
+                0,
+                self.keyset_budget(),
+                self.results[0].store.rows(),
+                self.results[0].store.heap_bytes() as u64,
+            ),
             Some(None) if origin == Origin::Scroll => return false,
             // A Skip re-reads the rows it drops, so its run keeps the whole budget.
             _ => {
@@ -4458,6 +4485,8 @@ impl TabModel {
                     n.saturating_add(limit),
                     n,
                     self.limits.max_result_bytes,
+                    0,
+                    0,
                 )
             }
         };
@@ -4489,6 +4518,9 @@ impl TabModel {
                 limits: AppLimits {
                     max_rows: Some(max_rows),
                     max_result_bytes,
+                    auto_load_rows: self.auto_load_rows,
+                    base_rows,
+                    base_bytes,
                     ..self.limits
                 },
                 confirm_writes: self.confirms_writes(),
@@ -5079,8 +5111,8 @@ fn failed_or_skipped(end: &StatementEnd) -> bool {
 /// A cell `TabModel::settable` allows, with what staging it needs.
 struct SettableCell {
     column: String,
-    /// A loaded row's key and loaded value; None for an inserted row.
-    loaded: Option<(RowKey, EditValue)>,
+    /// A loaded row's key and loaded value in its stored class; None for an inserted row.
+    loaded: Option<(RowKey, SortValue)>,
     shown: EditValue,
 }
 

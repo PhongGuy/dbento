@@ -1,5 +1,5 @@
 //! Guarded edits on MySQL and MariaDB: CAST text compare, case and pad-space changes, triggers, privileges.
-use crate::support::{MyFixture, loaded, my_fixtures, pairs, rejected, row_key, val};
+use crate::support::{MyFixture, as_expected, loaded, my_fixtures, pairs, rejected, row_key, val};
 use dbento_core::{Change, ChangeOutcome};
 
 const SETUP: &str = "CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(10) COLLATE utf8mb4_general_ci, n INT) ENGINE=InnoDB;
@@ -13,7 +13,7 @@ fn update_v(id: &str, v: &str, was: &str) -> Change {
     Change::Update {
         key: row_key(&[("id", val(id))]),
         set: pairs(&[("v", val(v))]),
-        expected: pairs(&[("v", val(was))]),
+        expected: as_expected(&pairs(&[("v", val(was))])),
     }
 }
 
@@ -81,7 +81,7 @@ async fn float_json_bit_geometry_decimal_and_timestamp_guard_without_a_false_con
                 vec![Change::Update {
                     key: key(),
                     set: rest.clone(),
-                    expected: rest,
+                    expected: as_expected(&rest),
                 }],
             )
             .await
@@ -92,7 +92,7 @@ async fn float_json_bit_geometry_decimal_and_timestamp_guard_without_a_false_con
                 &target,
                 vec![Change::Delete {
                     key: key(),
-                    expected: row,
+                    expected: as_expected(&row),
                 }],
             )
             .await
@@ -124,7 +124,7 @@ async fn an_on_update_timestamp_is_guarded_and_a_fresh_browse_applies() {
                 vec![Change::Update {
                     key: key(),
                     set: pairs(&[("v", val("b"))]),
-                    expected: pairs(&[("v", val("a"))]),
+                    expected: as_expected(&pairs(&[("v", val("a"))])),
                 }],
             )
             .await
@@ -138,7 +138,7 @@ async fn an_on_update_timestamp_is_guarded_and_a_fresh_browse_applies() {
                 &target,
                 vec![Change::Delete {
                     key: key(),
-                    expected: stale_row,
+                    expected: as_expected(&stale_row),
                 }],
             )
             .await;
@@ -153,7 +153,7 @@ async fn an_on_update_timestamp_is_guarded_and_a_fresh_browse_applies() {
                 &target,
                 vec![Change::Delete {
                     key: key(),
-                    expected: fresh,
+                    expected: as_expected(&fresh),
                 }],
             )
             .await
@@ -186,7 +186,11 @@ async fn a_user_with_select_and_delete_but_no_update_deletes_a_guarded_row() {
                 &target,
                 vec![Change::Delete {
                     key: row_key(&[("id", val("1"))]),
-                    expected: pairs(&[("id", val("1")), ("v", val("abc")), ("n", val("10"))]),
+                    expected: as_expected(&pairs(&[
+                        ("id", val("1")),
+                        ("v", val("abc")),
+                        ("n", val("10")),
+                    ])),
                 }],
             )
             .await;
