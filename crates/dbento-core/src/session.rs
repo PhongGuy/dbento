@@ -2404,14 +2404,8 @@ impl Session {
         if !crate::classify::leading_keyword(&request.sql).eq_ignore_ascii_case("EXPLAIN") {
             return Err(unsupported("an explain request must hold an EXPLAIN"));
         }
-        // A placeholder would reach the server unbound, so explain refuses it with the reason.
-        if matches!(request.engine, Engine::Postgres | Engine::Sqlite)
-            && crate::placeholders(request.engine, &request.statement)
-                .map_or(true, |found| !found.is_empty())
-        {
-            return Err(unsupported(
-                "Explain does not take parameters yet; run the statement instead",
-            ));
+        if let Some(reason) = explain_param_refusal(request.engine, &request.statement) {
+            return Err(ExecuteError::Unsupported { reason });
         }
         let (sql, form) = match (&self.inner, request.engine) {
             (SessionInner::Postgres(_), Engine::Postgres)
@@ -3215,9 +3209,42 @@ fn another_engine() -> ExecuteError {
     }
 }
 
+/// Why explain refuses `statement` on `engine` for its placeholders, or `None` to go on.
+fn explain_param_refusal(engine: Engine, statement: &str) -> Option<String> {
+    if !matches!(engine, Engine::Postgres | Engine::Sqlite) {
+        return None;
+    }
+    // A placeholder would reach the server unbound, so explain refuses it with the reason. An
+    // unread statement may hold one too, and is refused with the words a run of it gives.
+    match crate::placeholders(engine, statement) {
+        Ok(found) if found.is_empty() => None,
+        Err(e @ crate::ParamError::Unchecked) => Some(e.to_string()),
+        Ok(_) | Err(_) => {
+            Some("Explain does not take parameters yet; run the statement instead".to_owned())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explain_refuses_an_unread_statement_as_unchecked_not_as_parameterized() {
+        let params = "Explain does not take parameters yet; run the statement instead";
+        let refusal = |sql| explain_param_refusal(Engine::Postgres, sql);
+        assert_eq!(refusal("SELECT $1").as_deref(), Some(params));
+        assert_eq!(refusal("SELECT 1"), None);
+        assert_eq!(
+            explain_param_refusal(Engine::Sqlite, "SELECT ?").as_deref(),
+            Some(params)
+        );
+
+        crate::parse_stack::fail_next_reads(u32::MAX);
+        let unread = refusal("SELECT $1");
+        crate::parse_stack::fail_next_reads(0);
+        assert_eq!(unread.as_deref(), Some(crate::parse_stack::UNCHECKED));
+    }
 
     #[test]
     fn a_host_key_refusal_names_the_fingerprint_first_and_ends_refusing() {
