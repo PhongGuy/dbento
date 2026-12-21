@@ -739,8 +739,68 @@ async fn an_update_of_the_key_reports_the_key_as_stored() {
         update("2", &[("n", val("7"))]),
     ];
     let applied = fx.apply_changes(&target, changes).await.unwrap();
-    assert_eq!(applied.written_key(0), Some(&row_key(&[("id", val("10"))])));
+    assert_eq!(
+        applied.written_key(0),
+        Some(&RowKey::typed(vec![(
+            "id".to_owned(),
+            SortValue::Number("10".to_owned())
+        )]))
+    );
     assert_eq!(applied.written_key(1), None, "the key was not written");
     applied.rollback().await.unwrap();
     assert_eq!(fx.text(SNAP), ORIGINAL);
+}
+
+/// Sets `ku`'s single key row from `from` to the text '2', commits, and gives the written key
+/// beside the key the reloaded row delivers.
+async fn rewrite_key(setup: &str, from: SortValue) -> (RowKey, RowKey) {
+    let fx = sqlite_fixture(setup, "");
+    let target = fx.target("ku").await;
+    let applied = fx
+        .apply_changes(
+            &target,
+            vec![Change::Update {
+                key: RowKey::typed(vec![("k".to_owned(), from)]),
+                set: pairs(&[("k", val("2"))]),
+                expected: vec![],
+            }],
+        )
+        .await
+        .unwrap();
+    let written = applied
+        .written_key(0)
+        .cloned()
+        .expect("the key was written");
+    applied.commit().await.unwrap();
+    let mut reloaded = loaded_keys(&fx, &["k"]).await;
+    assert_eq!(reloaded.len(), 1, "one row holds the key: {reloaded:?}");
+    (written, reloaded.remove(0).0)
+}
+
+#[tokio::test]
+async fn a_written_integer_primary_key_comes_back_as_a_number() {
+    let (written, reloaded) = rewrite_key(
+        "CREATE TABLE ku(k INTEGER PRIMARY KEY, v); INSERT INTO ku VALUES (1, 0);",
+        SortValue::Number("1".to_owned()),
+    )
+    .await;
+    assert_eq!(
+        written.parts(),
+        [("k".to_owned(), SortValue::Number("2".to_owned()))]
+    );
+    assert_eq!(written, reloaded);
+}
+
+#[tokio::test]
+async fn a_written_untyped_key_comes_back_as_the_text_it_was_set_to() {
+    let (written, reloaded) = rewrite_key(
+        "CREATE TABLE ku(k PRIMARY KEY, v); INSERT INTO ku VALUES (1, 0);",
+        SortValue::Number("1".to_owned()),
+    )
+    .await;
+    assert_eq!(
+        written.parts(),
+        [("k".to_owned(), SortValue::Text("2".to_owned()))]
+    );
+    assert_eq!(written, reloaded);
 }

@@ -23,7 +23,7 @@ use crate::introspect::{
     SchemaInfo, capped, quote_ident,
 };
 use crate::ranges::statement_ranges;
-use crate::rowedit::{EditValue, Param};
+use crate::rowedit::{EditValue, Param, SortValue};
 use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
     Limits, OnTruncate, Outcome, Prepared, StreamItem, TruncatedBy,
@@ -543,6 +543,36 @@ impl SqliteDriver {
             while let Some(row) = rows.next()? {
                 let values = (0..width)
                     .map(|i| Ok(owned(rendered(row.get_ref(i)?, &mut scratch))))
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                out.push(values);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Runs a bound statement like `query_bound`, keeping each value's storage class: an
+    /// integer or real comes back as a Number of its rendered digits.
+    pub(crate) async fn query_bound_classed(
+        &mut self,
+        sql: &str,
+        params: &[Param],
+    ) -> Result<Vec<Vec<SortValue>>, ExecuteError> {
+        let sql = sql.to_owned();
+        let values: Vec<Value> = params.iter().map(bound_value).collect();
+        self.on_worker(move |c| {
+            let mut statement = c.prepare(&sql)?;
+            let width = statement.column_count();
+            let mut rows = statement.query(params_from_iter(values))?;
+            let mut out = Vec::new();
+            let mut scratch = String::new();
+            while let Some(row) = rows.next()? {
+                let values = (0..width)
+                    .map(|i| {
+                        let value = row.get_ref(i)?;
+                        let number = matches!(value, ValueRef::Integer(_) | ValueRef::Real(_));
+                        Ok(SortValue::from_cell(rendered(value, &mut scratch), number))
+                    })
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 out.push(values);
             }
