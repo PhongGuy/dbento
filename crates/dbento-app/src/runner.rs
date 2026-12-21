@@ -1810,6 +1810,8 @@ async fn run_script(
         })
         .await;
         cx.executing();
+        // Declared before the stream so it drops after it on every exit.
+        let parked = cx.file.clone().filter(|_| park).map(Parked::hold);
         let mut stream = match pending.execute(core_limits).await {
             Ok(s) => s,
             Err(e) => {
@@ -1838,7 +1840,7 @@ async fn run_script(
             started,
         };
         let mut tally = Tally::default();
-        let end = match pump(&mut stream, cx, &plan, &mut tally).await {
+        let end = match pump(&mut stream, cx, &plan, parked.as_ref(), &mut tally).await {
             Flow::Ended(end) => end,
             // A cut stream still ends its statement, then the command that cut it runs. Once
             // parked at its cap, a user's cut ends it truncated with every row sent.
@@ -2132,12 +2134,16 @@ impl Tally {
 /// heap past the budget is dropped unsent and cuts the stream. At a parking row cap it waits
 /// for a Fetch (see [`at_cap`]). A commit's release ends both waits: a paused stream reads
 /// on to its end or cap, and a park at the cap ends there. A stream that reads on though
-/// nobody asked ends instead while the ledger is full (see [`memory_end`]).
-async fn pump(stream: &mut ResultStream<'_>, cx: &Ctx<'_>, plan: &Plan, tally: &mut Tally) -> Flow {
+/// nobody asked ends instead while the ledger is full (see [`memory_end`]). `parked` is the
+/// read's registration for a commit's release, owned by the caller so it outlives the stream.
+async fn pump(
+    stream: &mut ResultStream<'_>,
+    cx: &Ctx<'_>,
+    plan: &Plan,
+    parked: Option<&Parked>,
+    tally: &mut Tally,
+) -> Flow {
     let stmt = plan.stmt;
-    // Registered for the stream's whole life, so a commit waits out a release in progress.
-    let parked = (cx.file.clone()).filter(|_| plan.park).map(Parked::hold);
-    let parked = parked.as_ref();
     // Batches the stream may still send before it parks; None until first_rows have gone out.
     let mut credit: Option<u32> = None;
     let mut parks = plan.last;
@@ -2562,8 +2568,130 @@ async fn answer(
 
 #[cfg(test)]
 mod tests {
-    use super::{AfterPark, after_park, lost_connection};
+    use super::{
+        AfterPark, AppLimits, Command, Event, RunnerSpec, RunnerTuning, after_park,
+        lost_connection, spawn_gated, spawn_tuned, sqlite_file,
+    };
+    use crate::parks;
+    use crate::results::ResultLedger;
     use dbento_core::ExecuteError;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const MANY: &str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r \
+                        WHERE x < 5000) SELECT x FROM r";
+
+    /// A workspace with one SQLite connection `lite` over `data/app.db`.
+    fn lite() -> (tempfile::TempDir, RunnerSpec) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("data")).unwrap();
+        rusqlite::Connection::open(dir.path().join("data/app.db")).unwrap();
+        std::fs::write(
+            dir.path().join("dbento.toml"),
+            "dbento = 1\n[connections.lite]\nengine = \"sqlite\"\npath = \"data/app.db\"\n",
+        )
+        .unwrap();
+        let spec = RunnerSpec {
+            workspace: Arc::new(dbento_core::Workspace::open(dir.path()).unwrap()),
+            connection: "lite".into(),
+            store: Arc::new(dbento_core::MemoryStore::new()),
+            env: Arc::new(|_| None),
+            ssh: crate::ssh::SshContext::none(),
+            untrusted_file: false,
+        };
+        (dir, spec)
+    }
+
+    /// One event slot, so the runner blocks on every send the test has not read yet.
+    fn one_slot(idle_ms: u64) -> RunnerTuning {
+        RunnerTuning {
+            first_rows: 200,
+            idle_complete: Duration::from_millis(idle_ms),
+            events_capacity: 1,
+            park_at_cap: Duration::from_secs(30),
+        }
+    }
+
+    fn run(max_rows: u64) -> Command {
+        Command::Run {
+            run_id: 1,
+            sql: MANY.into(),
+            limits: AppLimits {
+                max_rows: Some(max_rows),
+                ..AppLimits::default()
+            },
+            confirm_writes: false,
+            params: dbento_core::ParamValues::default(),
+            manual: false,
+        }
+    }
+
+    async fn until(ev: &async_channel::Receiver<Event>, stop: impl Fn(&Event) -> bool) {
+        loop {
+            let e = tokio::time::timeout(Duration::from_secs(20), ev.recv())
+                .await
+                .expect("an event within 20 s")
+                .expect("the runner is alive");
+            if stop(&e) {
+                return;
+            }
+        }
+    }
+
+    /// Waits until the closing event fills the one slot, so the runner is blocked sending
+    /// `StatementDone` with its stream still open, then checks the read is still registered.
+    async fn still_registered_while_blocked(
+        ev: &async_channel::Receiver<Event>,
+        file: &std::path::Path,
+    ) {
+        while !ev.is_full() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            parks::holding(file),
+            1,
+            "registered until the stream is dropped"
+        );
+        until(ev, |e| matches!(e, Event::RunDone { run_id: 1 })).await;
+        assert_eq!(parks::holding(file), 0, "and not leaked after it");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_memory_end_stays_registered_until_its_stream_is_dropped() {
+        let (_dir, spec) = lite();
+        let file = sqlite_file(&spec).unwrap();
+        let ledger = ResultLedger::new();
+        ledger.set_cap(Some(0)); // full though it holds nothing
+        let r = spawn_gated(
+            &tokio::runtime::Handle::current(),
+            spec,
+            one_slot(200),
+            ledger,
+        );
+        let ev = r.events();
+        r.send(run(10_000));
+        until(&ev, |e| matches!(e, Event::ParkedAtCap { run_id: 1, .. })).await;
+        // Next comes ParkExpired { by: Memory } into the slot, then the blocked StatementDone.
+        still_registered_while_blocked(&ev, &file).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_release_at_the_cap_stays_registered_until_its_stream_is_dropped() {
+        let (_dir, spec) = lite();
+        let file = sqlite_file(&spec).unwrap();
+        let r = spawn_tuned(&tokio::runtime::Handle::current(), spec, one_slot(60_000));
+        let ev = r.events();
+        r.send(run(1_000));
+        until(&ev, |e| matches!(e, Event::ParkedAtCap { run_id: 1, .. })).await;
+        assert_eq!(
+            parks::release(&file, Duration::ZERO).await,
+            1,
+            "the park was registered"
+        );
+        // Next comes ParkReleased into the slot, then the blocked StatementDone.
+        still_registered_while_blocked(&ev, &file).await;
+    }
 
     #[test]
     fn lost_connections_read_from_postgres_codes_and_mysql_sqlstates_and_numbers() {

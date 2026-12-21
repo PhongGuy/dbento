@@ -181,3 +181,45 @@ fn a_commit_ends_another_tab_paused_at_the_memory_limit(cx: &mut TestAppContext)
         assert_eq!(m.results()[0].store.rows(), 2048, "only its first rows");
     });
 }
+
+fn quick_idle() -> RunnerTuning {
+    RunnerTuning {
+        idle_complete: Duration::from_millis(200),
+        ..RunnerTuning::default()
+    }
+}
+
+#[gpui_kit::test]
+fn a_commit_after_another_tab_ended_for_memory_goes_straight_through(cx: &mut TestAppContext) {
+    let fx = fixture(
+        &format!(
+            "{TABLES} CREATE TABLE huge(id INTEGER PRIMARY KEY, v TEXT); \
+             WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 50000) \
+             INSERT INTO huge SELECT x, 'v' FROM r;"
+        ),
+        "",
+    );
+    let reader = browsing(cx, &fx, "huge", quick_idle(), "");
+    reader.update(cx, |m, _| {
+        m.set_max_rows(Some(100_000));
+        m.set_total_cap(Some(1));
+    });
+    wait_real(cx, "the memory end", |cx| {
+        reader.read_with(cx, |m, _| {
+            m.cap_view(0)
+                == Some(CapView::Ended {
+                    expired: Some(Expiry::Memory),
+                })
+        })
+    });
+    let writer = second(cx, &fx, "t");
+    let started = std::time::Instant::now();
+    assert_eq!(commit_one(cx, &writer), None);
+    let took = started.elapsed();
+    // Well under the 5 s busy timeout a lock still held would cost.
+    assert!(
+        took < Duration::from_millis(2_500),
+        "the commit took {took:?}"
+    );
+    assert_eq!(value_of(&fx, "t", "name", 1), "z");
+}
