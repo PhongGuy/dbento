@@ -45,25 +45,48 @@ fn the_whole_fragment_is_for_per_user_installs_only() {
 
 #[test]
 fn the_environment_is_written_only_as_the_users_expandable_path() {
+    let probe = "advapi32::RegOpenKeyExW(p -2147483647, w \"Environment\"";
     for line in instructions() {
         assert!(!line.contains("HKLM"), "{line}");
         assert!(!line.contains("SHCTX"), "{line}");
-        if line.contains(r#""Environment""#) && !line.contains("SendMessageTimeout") {
-            let allowed = [
-                r#"ReadRegStr $DbentoPath HKCU "Environment" "Path""#,
-                r#"WriteRegExpandStr HKCU "Environment" "Path" $DbentoPath"#,
-                r#"DeleteRegValue HKCU "Environment" "Path""#,
-                r#"EnumRegValue $1 HKCU "Environment" $0"#,
-            ];
-            assert!(allowed.contains(&line.as_str()), "unexpected: {line}");
+        if !line.contains(r#""Environment""#) {
+            continue;
         }
-        assert!(
-            !(line.starts_with("WriteRegStr") && line.contains("Environment")),
-            "{line}"
-        );
+        let shape_ok = line.starts_with("ReadRegStr ") && line.contains(r#" HKCU "Environment" "#)
+            || line.starts_with(r#"WriteRegExpandStr HKCU "Environment" "Path" "#)
+            || line == r#"DeleteRegValue HKCU "Environment" "Path""#
+            || line.starts_with("System::Call ")
+                && (line.contains(probe) || line.contains("SendMessageTimeoutW("));
+        assert!(shape_ok, "unexpected: {line}");
     }
     let text = packaging("windows-path.nsh");
     assert!(text.contains(r#"WriteRegExpandStr HKCU "Environment" "Path""#));
+}
+
+#[test]
+fn an_unreadable_path_is_told_from_an_absent_one_by_asking_the_registry() {
+    let lines = instructions();
+    assert!(
+        lines.iter().any(|l| l
+            .starts_with("System::Call 'advapi32::RegOpenKeyExW(p -2147483647, w \"Environment\"")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(
+            |l| l.starts_with("System::Call 'advapi32::RegQueryValueExW(")
+                && l.contains(r#"w "Path""#)
+        ),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("System::Call 'advapi32::RegCloseKey("))
+    );
+    assert!(
+        !lines.iter().any(|l| l.starts_with("EnumRegValue")),
+        "an empty name from EnumRegValue does not mean absent"
+    );
 }
 
 #[test]
@@ -121,11 +144,29 @@ fn the_marker_lives_under_the_product_key() {
     let lines = instructions();
     for want in [
         r#"ReadRegStr $DbentoPathMarker HKCU "${MANUPRODUCTKEY}" "PathEntry""#,
-        r#"WriteRegStr HKCU "${MANUPRODUCTKEY}" "PathEntry" $INSTDIR"#,
+        r#"WriteRegStr HKCU "${MANUPRODUCTKEY}" "PathEntry" $DbentoPathAdded"#,
         r#"DeleteRegValue HKCU "${MANUPRODUCTKEY}" "PathEntry""#,
     ] {
         assert!(lines.iter().any(|l| l == want), "missing: {want}");
     }
+}
+
+#[test]
+fn the_marker_records_a_separator_it_added() {
+    // The marker is the exact text appended, so uninstall knows whether the ";" was ours.
+    let lines = instructions();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l == r#"StrCpy $DbentoPathAdded "$2$INSTDIR""#),
+        "{lines:?}"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.starts_with("WriteRegStr") && l.ends_with("$INSTDIR")),
+        "the marker is not the bare folder"
+    );
 }
 
 #[test]

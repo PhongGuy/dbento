@@ -10,13 +10,16 @@
 !define PATH_ASK "Add Dbento to your PATH so the dbento command works in new terminals? This adds $INSTDIR to your user PATH; uninstalling removes it."
 !define PATH_ODD_FOLDER "Dbento's folder was not added to your PATH because its name contains a semicolon, a percent sign or a quote: $INSTDIR"
 !define PATH_CANNOT_ADD "Your user PATH is too long or unreadable to change safely, so it was left alone. To run dbento from a terminal, add this folder to it by hand: $INSTDIR"
-!define PATH_CANNOT_REMOVE "Your user PATH is too long or unreadable to change safely, so it was left alone. Remove this folder from it by hand: $DbentoPathMarker"
+!define PATH_CANNOT_REMOVE "Your user PATH is too long or unreadable to change safely, so it was left alone. Remove this folder from it by hand: $DbentoPathMarkerDir"
 
 Var DbentoPath
 Var DbentoPathOk
 Var DbentoPathAt
 Var DbentoPathLen
 Var DbentoPathMarker
+Var DbentoPathMarkerDir
+Var DbentoPathSepOurs
+Var DbentoPathAdded
 
 ; The helpers both sides share, defined once per side since an uninstaller may call only
 ; un. functions.
@@ -37,18 +40,18 @@ Function ${UN}DbentoPathRead
     StrCpy $DbentoPathOk 1
     Goto done
   ${EndIf}
-  ; A failed read is either no Path at all or one NSIS cannot hold; only the value names tell.
-  ; EnumRegValue returns an empty name at the end of the list, with the error flag set.
+  ; A failed read is either no Path at all or one NSIS cannot hold, so the registry is asked
+  ; directly: only ERROR_FILE_NOT_FOUND (2) from the open or the query means absent.
+  ; -2147483647 is HKEY_CURRENT_USER, sign-extended as Windows defines it; 0x20019 is KEY_READ.
   StrCpy $DbentoPath ""
-  StrCpy $0 0
-  next_name:
-    EnumRegValue $1 HKCU "Environment" $0
-    StrCmp $1 "" absent
-    StrCmp $1 "Path" done
-    IntOp $0 $0 + 1
-    Goto next_name
-  absent:
+  System::Call 'advapi32::RegOpenKeyExW(p -2147483647, w "Environment", i 0, i 0x20019, *p .r1) i .r0'
+  ${If} $0 = 0
+    System::Call 'advapi32::RegQueryValueExW(p r1, w "Path", p 0, p 0, p 0, p 0) i .r0'
+    System::Call 'advapi32::RegCloseKey(p r1)'
+  ${EndIf}
+  ${If} $0 = 2
     StrCpy $DbentoPathOk 1
+  ${EndIf}
   done:
   ClearErrors
   Pop $1
@@ -131,8 +134,9 @@ Function ${UN}DbentoPathFind
   Pop $0
 FunctionEnd
 
-; Cuts the entry Find located out of $DbentoPath with one separator beside it, the following
-; one when there is one, and leaves every other byte as it was.
+; Cuts the entry Find located out of $DbentoPath with the separator after it, or, at the end,
+; with the one before it only if $DbentoPathSepOurs says install added it. Every other byte
+; stays as it was.
 Function ${UN}DbentoPathCut
   Push $0
   Push $1
@@ -143,6 +147,7 @@ Function ${UN}DbentoPathCut
   ${If} $0 < $2
     IntOp $0 $0 + 1
   ${ElseIf} $1 > 0
+  ${AndIf} $DbentoPathSepOurs = 1
     IntOp $1 $1 - 1
   ${EndIf}
   ${If} $1 > 0
@@ -154,6 +159,23 @@ Function ${UN}DbentoPathCut
   StrCpy $DbentoPath "$2$1"
   Pop $2
   Pop $1
+  Pop $0
+FunctionEnd
+
+; Reads the marker, the exact text install appended, into $DbentoPathMarker and splits off a
+; leading separator: $DbentoPathMarkerDir is the folder, $DbentoPathSepOurs 1 if ";" was ours.
+Function ${UN}DbentoPathReadMarker
+  Push $0
+  ClearErrors
+  ReadRegStr $DbentoPathMarker HKCU "${MANUPRODUCTKEY}" "PathEntry"
+  StrCpy $DbentoPathMarkerDir $DbentoPathMarker
+  StrCpy $DbentoPathSepOurs 0
+  StrCpy $0 $DbentoPathMarker 1
+  ${If} $0 == ";"
+    StrCpy $DbentoPathMarkerDir $DbentoPathMarker "" 1
+    StrCpy $DbentoPathSepOurs 1
+  ${EndIf}
+  ClearErrors
   Pop $0
 FunctionEnd
 
@@ -218,7 +240,8 @@ Function DbentoPathCheckFolder
 FunctionEnd
 
 ; Appends the install folder to $DbentoPath, with a separator unless the Path is empty or
-; already ends in one. Sets $DbentoPathOk to 0, changing nothing, if the result would not fit.
+; already ends in one, and keeps the appended text in $DbentoPathAdded. Sets $DbentoPathOk to
+; 0, changing nothing, if the result would not fit.
 Function DbentoPathAppend
   Push $0
   Push $1
@@ -237,7 +260,8 @@ Function DbentoPathAppend
   ${If} $0 > ${PATH_MAX_CHARS}
     StrCpy $DbentoPathOk 0
   ${Else}
-    StrCpy $DbentoPath "$DbentoPath$2$INSTDIR"
+    StrCpy $DbentoPathAdded "$2$INSTDIR"
+    StrCpy $DbentoPath "$DbentoPath$DbentoPathAdded"
     StrCpy $DbentoPathOk 1
   ${EndIf}
   Pop $2
@@ -253,7 +277,7 @@ Section "-AddToPath"
   ; $0 becomes 1 for the switch, -1 for an unattended install without it, 0 to ask.
   StrCpy $0 0
   ClearErrors
-  ${GetOptions} $CMDLINE "/ADDTOPATH" $DbentoPathMarker
+  ${GetOptions} $CMDLINE "/ADDTOPATH" $DbentoPathAdded
   IfErrors +2
     StrCpy $0 1
   ${If} $0 = 0
@@ -286,10 +310,9 @@ Section "-AddToPath"
   IntCmp $DbentoPathAt -1 0 0 done
 
   ; A marker whose entry is gone was removed by hand, so it is forgotten.
-  ClearErrors
-  ReadRegStr $DbentoPathMarker HKCU "${MANUPRODUCTKEY}" "PathEntry"
+  Call DbentoPathReadMarker
   ${If} $DbentoPathMarker != ""
-    Push $DbentoPathMarker
+    Push $DbentoPathMarkerDir
     Call DbentoPathFind
     ${If} $DbentoPathAt = -1
       DeleteRegValue HKCU "${MANUPRODUCTKEY}" "PathEntry"
@@ -305,7 +328,7 @@ Section "-AddToPath"
   add:
   ; A moved install drops the old folder it added first, so at most one entry is ours.
   ${If} $DbentoPathMarker != ""
-    Push $DbentoPathMarker
+    Push $DbentoPathMarkerDir
     Call DbentoPathFind
     Call DbentoPathCut
   ${EndIf}
@@ -316,7 +339,7 @@ Section "-AddToPath"
     Goto done
   ${EndIf}
   WriteRegExpandStr HKCU "Environment" "Path" $DbentoPath
-  WriteRegStr HKCU "${MANUPRODUCTKEY}" "PathEntry" $INSTDIR
+  WriteRegStr HKCU "${MANUPRODUCTKEY}" "PathEntry" $DbentoPathAdded
   Call DbentoPathBroadcast
 
   done:
@@ -326,8 +349,7 @@ SectionEnd
 ; Removes only the entry the marker names, keeping the rest of the Path byte for byte; an
 ; emptied Path is deleted. The marker goes in every case.
 Section "un.AddToPath"
-  ClearErrors
-  ReadRegStr $DbentoPathMarker HKCU "${MANUPRODUCTKEY}" "PathEntry"
+  Call un.DbentoPathReadMarker
   StrCmp $DbentoPathMarker "" done
 
   Call un.DbentoPathRead
@@ -337,7 +359,7 @@ Section "un.AddToPath"
     Goto forget
   ${EndIf}
 
-  Push $DbentoPathMarker
+  Push $DbentoPathMarkerDir
   Call un.DbentoPathFind
   IntCmp $DbentoPathAt -1 forget
 
