@@ -17,7 +17,7 @@ use dbento_core::{
     ExplainOutput, ExplainRequest, ForeignKey, HistoryEntry, HistoryOutcome, KeyKind, Keyset,
     Outcome, ParamValues, Placeholder, ReadOnlyEnforcement, RelationRef, RereadError, ResultBatch,
     RowKey, Sort, SortValue, Unguarded, Workspace, WriteQuestion, Writes, browse_sql, keyset_fits,
-    keyset_refusal, render_sql, result_ranges, statement_count,
+    keyset_refusal, render_sql, render_sql_loaded, result_ranges, statement_count,
 };
 use gpui_kit::{App, Context, Entity, EventEmitter, Pixels, Task};
 
@@ -3158,7 +3158,7 @@ impl TabModel {
     /// is a target column, with its shown value; Update sets the same, keyed by the loaded
     /// row's identity; Delete keyed by it. None outside a browse result, for Update or Delete
     /// on an inserted row or without an identity, for a value of an unsupported kind, or when
-    /// `EditBatch::new` refuses the change.
+    /// `EditBatch::new` refuses the change. A loaded row renders with its loaded classes.
     pub fn copy_query(&self, at: GridRow, kind: CopyKind) -> Option<String> {
         if !self.browse_result() {
             return None;
@@ -3206,7 +3206,11 @@ impl TabModel {
             },
         };
         let batch = EditBatch::new(target.clone(), vec![change]).ok()?;
-        Some(render_sql(&batch))
+        let loaded = match at {
+            GridRow::Loaded(row) => self.loaded_target_values(row),
+            GridRow::Inserted(_) => Vec::new(),
+        };
+        Some(render_sql_loaded(&batch, &loaded))
     }
 
     /// `cell_text_at(GridRow::Loaded(row), col)`.
