@@ -81,6 +81,8 @@ pub(crate) mod nesting {
 
 #[cfg(test)]
 mod never_aborts;
+#[cfg(test)]
+pub(crate) use never_aborts::{DEPTH as NEST_DEPTH, SHAPES as NEST_SHAPES, deepest_accepted};
 
 #[cfg(test)]
 mod tests {

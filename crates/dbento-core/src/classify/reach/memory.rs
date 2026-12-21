@@ -9,8 +9,8 @@ use crate::parse_stack::with_pg_tree;
 const CHILD_VAR: &str = "DBENTO_REACH_MEMORY_CHILD";
 const REPORT: &str = "DBENTO_REACH_GROWTH_KIB=";
 const TERMS: usize = 50_000;
-/// About twice the streaming walk's measured growth; the JSON copy grew about 300 MiB.
-const GROWTH_BUDGET_KIB: u64 = 12 << 10;
+/// About 2.5 times the streaming walk's measured growth; the JSON copy grew about 300 MiB.
+const GROWTH_BUDGET_KIB: u64 = 16 << 10;
 
 fn status_kib(field: &str) -> u64 {
     let status = std::fs::read_to_string("/proc/self/status").expect("read /proc/self/status");

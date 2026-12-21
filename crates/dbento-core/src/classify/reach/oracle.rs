@@ -7,10 +7,6 @@ use serde_json::Value;
 use super::{PgReach, drop_ctes};
 
 /// The JSON walk's `pg_tree_reach`: copies the tree to a `Value`, then walks it.
-#[expect(
-    dead_code,
-    reason = "the shadow checks against pg_tree_reach come next"
-)]
 pub(super) fn json_tree_reach(parsed: &pg_query::ParseResult) -> Option<PgReach> {
     let tree = serde_json::to_value(&parsed.protobuf).ok()?;
     let (reach, ctes) = json_reach_of(&tree)?;

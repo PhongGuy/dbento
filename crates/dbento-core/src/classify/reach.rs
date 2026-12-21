@@ -1,5 +1,7 @@
 //! What a Postgres read reaches by name, for the volatility check.
 
+#[cfg(test)]
+use crate::parse_stack::NoTree;
 use crate::parse_stack::with_pg_tree;
 
 mod walker;
@@ -26,8 +28,45 @@ pub(crate) struct PgReach {
 
 /// Collects every function, operator, relation, type and attribute name `sql` reaches, or
 /// `None` when it does not parse or names one in a form the check cannot look up.
+#[cfg(not(test))]
 pub(crate) fn pg_reach(sql: &str) -> Option<PgReach> {
     with_pg_tree(sql, pg_tree_reach).ok().flatten()
+}
+
+/// Under test, every read also runs the JSON walk and must reach exactly what the streaming
+/// walk does. An unread tree stays `None`, since tests inject that failure on purpose.
+#[cfg(test)]
+pub(crate) fn pg_reach(sql: &str) -> Option<PgReach> {
+    let (new, old) = with_pg_tree(sql, both_reaches).ok()?;
+    assert_eq!(new, old, "{}", start_of(sql));
+    new
+}
+
+/// `pg_reach` for the differential tests, except that a tree read that panicked fails the
+/// test, so a panicking walk cannot pass as `None` matching `None`.
+#[cfg(test)]
+pub(super) fn assert_same_reach(sql: &str) -> Option<PgReach> {
+    let start = start_of(sql);
+    match with_pg_tree(sql, both_reaches) {
+        Ok((new, old)) => {
+            assert_eq!(new, old, "{start}");
+            new
+        }
+        Err(NoTree::Unread) => panic!("the tree read panicked: {start}"),
+        Err(NoTree::Unparsable) => None,
+    }
+}
+
+/// The reach of one parsed tree under the streaming walk, then under the JSON walk.
+#[cfg(test)]
+fn both_reaches(parsed: &pg_query::ParseResult) -> (Option<PgReach>, Option<PgReach>) {
+    (pg_tree_reach(parsed), oracle::json_tree_reach(parsed))
+}
+
+/// The first 80 characters of `sql`, to name a failing statement without splitting a char.
+#[cfg(test)]
+fn start_of(sql: &str) -> String {
+    sql.chars().take(80).collect()
 }
 
 /// `pg_reach` of a parsed script.
@@ -49,3 +88,6 @@ fn drop_ctes(mut reach: PgReach, ctes: &[String]) -> PgReach {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod corpus;
