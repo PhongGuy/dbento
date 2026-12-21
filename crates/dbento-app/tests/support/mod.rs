@@ -44,6 +44,7 @@ pub fn services(dir: &Path) -> Services {
         env: Arc::new(|_| None),
         secrets_in_memory: false,
         ssh: dbento_app::ssh::SshContext::new(Some(env), Some(state)),
+        release_memory: None,
     }
 }
 /// Runs `f` in an update, parks the executor, and returns the task's output.
@@ -271,15 +272,22 @@ pub fn open_connection_row(cx: &mut TestAppContext, win: AnyWindowHandle, name: 
 }
 /// The app on a fixture workspace with connection `ix` opened from its explorer row.
 pub fn opened(cx: &mut TestAppContext, setup: &str, extra: &str, ix: usize) -> Opened {
+    opened_with(cx, setup, extra, ix, |_| {})
+}
+/// As `opened`, with `adjust` applied to the services first.
+pub fn opened_with(
+    cx: &mut TestAppContext,
+    setup: &str,
+    extra: &str,
+    ix: usize,
+    adjust: impl FnOnce(&mut Services),
+) -> Opened {
     init(cx);
     init_tokio(cx);
     let (fx, files) = (fixture(setup, extra), tempfile::tempdir().unwrap());
-    let (win, shell) = start(
-        cx,
-        services(files.path()),
-        Some(Target::Workspace(fx.dir.path().into())),
-    )
-    .unwrap();
+    let mut services = services(files.path());
+    adjust(&mut services);
+    let (win, shell) = start(cx, services, Some(Target::Workspace(fx.dir.path().into()))).unwrap();
     present(cx, win, "connection-list");
     quiet_downloads(cx, &shell, files.path());
     let name = fx.ws.connections()[ix].name().to_owned();

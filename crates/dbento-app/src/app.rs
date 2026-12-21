@@ -97,6 +97,9 @@ pub struct Services {
     pub secrets_in_memory: bool,
     /// The SSH environment, state folder and host-key gate every connect carries.
     pub ssh: crate::ssh::SshContext,
+    /// Hands freed heap pages back to the OS once results let go of enough memory; called on
+    /// a background thread, one call at a time. None where the allocator offers no such call.
+    pub release_memory: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// What the app remembers between runs, kept at [`AppPaths::state`].

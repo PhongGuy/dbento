@@ -4,7 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dbento_bench::cases::{PgUrl, Targets};
@@ -25,9 +25,9 @@ use crate::shell::Shell;
 use crate::tab_model::TabModel;
 use crate::theme::{self, Appearance};
 
-/// Runs the bench described by the JSON file at `config`. Exits 0 after writing the
-/// report, 2 on any error.
-pub fn main(config: PathBuf) -> ! {
+/// Runs the bench described by the JSON file at `config`, releasing freed memory through
+/// `release_memory` as the app would. Exits 0 after writing the report, 2 on any error.
+pub fn main(config: PathBuf, release_memory: Option<Arc<dyn Fn() + Send + Sync>>) -> ! {
     let _ = log::set_logger(&STDERR_LOG).map(|()| log::set_max_level(log::LevelFilter::Warn));
     let fail = |e: String| -> ! {
         eprintln!("dbento-app bench: {e}");
@@ -45,6 +45,7 @@ pub fn main(config: PathBuf) -> ! {
     let sqlite = std::env::var_os("DBENTO_STRESS_SQLITE").map(PathBuf::from);
     let targets = Targets::new(pg, sqlite).unwrap_or_else(|e| fail(e.to_string()));
     let state_dir = tempfile::tempdir().unwrap_or_else(|e| fail(e.to_string()));
+    let trims = Arc::new(Mutex::new(Vec::new()));
     let services = Services {
         paths: AppPaths::in_dir(state_dir.path()),
         store: Arc::new(MemoryStore::new()),
@@ -55,6 +56,7 @@ pub fn main(config: PathBuf) -> ! {
         }),
         secrets_in_memory: false,
         ssh: crate::ssh::SshContext::none(),
+        release_memory: release_memory.map(|release| timed(release, Arc::clone(&trims))),
     };
     let ws_dir = targets.dir().to_path_buf();
     // Stays Unreported unless the report is written or an error is printed, so a window
@@ -73,7 +75,14 @@ pub fn main(config: PathBuf) -> ! {
                 }
             })
             .detach();
-            let opening = open(config, services, ws_dir, Rc::clone(&code), cx);
+            let opening = open(
+                config,
+                services,
+                ws_dir,
+                Rc::clone(&code),
+                Arc::clone(&trims),
+                cx,
+            );
             let failed = Rc::clone(&code);
             cx.spawn(async move |cx| {
                 if let Err(e) = opening.await {
@@ -106,6 +115,8 @@ struct Bench {
     cancel: CancelDriver,
     warmup: Warmup,
     code: Rc<Cell<BenchExit>>,
+    // Each memory release's duration in ms, written from the thread that ran it.
+    trims: Arc<Mutex<Vec<f64>>>,
 }
 
 fn open(
@@ -113,6 +124,7 @@ fn open(
     services: Services,
     dir: PathBuf,
     code: Rc<Cell<BenchExit>>,
+    trims: Arc<Mutex<Vec<f64>>>,
     cx: &mut App,
 ) -> Task<Result<(), String>> {
     let options = gpui_kit::WindowOptions {
@@ -156,6 +168,7 @@ fn open(
                 cancel: CancelDriver::new(Instant::now()),
                 warmup: Warmup::new(WARM_FRAMES),
                 code,
+                trims,
             }));
             handle
                 .update(cx, |_, window, cx| {
@@ -328,6 +341,7 @@ fn tabs_frame(
         }
     }
     let idle = models.iter().all(|m| tab_idle(m.read(cx)));
+    b.tabs.set_trim_pending(!shell.read(cx).memory_trim_idle());
     match b.tabs.on_frame(tabs.len(), idle) {
         TabsStep::Wait => {}
         TabsStep::Pump => {
@@ -382,6 +396,7 @@ fn tabs_frame(
         }
         TabsStep::Finish => {
             b.report.end = "Complete".into();
+            b.report.trim_ms = b.trims.lock().map(|t| t.clone()).unwrap_or_default();
             return Ok(true);
         }
     }
@@ -396,6 +411,22 @@ fn first_end(m: &TabModel) -> Option<&StatementEnd> {
 // its session settles, and closing a tab still running would ask, so the run must be over too.
 fn tab_idle(m: &TabModel) -> bool {
     !m.running() && (first_end(m).is_some() || m.auto_load_paused(0).is_some())
+}
+
+// Wraps `release` to log how long each call takes and record it in `trims`.
+fn timed(
+    release: Arc<dyn Fn() + Send + Sync>,
+    trims: Arc<Mutex<Vec<f64>>>,
+) -> Arc<dyn Fn() + Send + Sync> {
+    Arc::new(move || {
+        let start = Instant::now();
+        release();
+        let took = ms(start.elapsed());
+        eprintln!("dbento-app bench: memory release took {took:.1} ms");
+        if let Ok(mut t) = trims.lock() {
+            t.push(took);
+        }
+    })
 }
 
 fn ms(d: Duration) -> f64 {

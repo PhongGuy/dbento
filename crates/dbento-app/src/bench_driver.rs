@@ -253,6 +253,7 @@ pub struct TabsDriver {
     sampled: bool,
     finished_cycles: usize,
     settle: usize,
+    trim_pending: bool,
     done: bool,
 }
 
@@ -266,8 +267,14 @@ impl TabsDriver {
             sampled: false,
             finished_cycles: 0,
             settle: 0,
+            trim_pending: false,
             done: false,
         }
+    }
+
+    /// Whether a release of freed memory is pending or running; the closed sample waits for it.
+    pub fn set_trim_pending(&mut self, pending: bool) {
+        self.trim_pending = pending;
     }
 
     /// One frame: `open` tabs are open, and `idle` when none will load more by itself.
@@ -278,7 +285,8 @@ impl TabsDriver {
         match self.phase {
             TabsPhase::Closed => {
                 self.settle += 1;
-                if self.settle < SETTLE_FRAMES {
+                // A pending trim would leave the freed pages in the sample.
+                if self.settle < SETTLE_FRAMES || self.trim_pending {
                     return TabsStep::Wait;
                 }
                 // The cycle counts once its closed sample is taken.
@@ -409,6 +417,9 @@ pub struct BenchReport {
     /// Tabs mode: the memory samples in the order taken.
     #[serde(default)]
     pub samples: Vec<TabsSample>,
+    /// How long each release of freed memory took, in ms, in the order run.
+    #[serde(default)]
+    pub trim_ms: Vec<f64>,
 }
 
 /// "Complete", "Truncated", "Skipped", "Planned", "Failed: <error>", or "Stopped: " plus user,

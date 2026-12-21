@@ -5,6 +5,7 @@
 // writes are silently dropped unless the launcher redirected them.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![warn(clippy::wildcard_enum_match_arm)]
+#![deny(unsafe_code)]
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -46,7 +47,7 @@ fn main() {
     // `xtask app-bench` hands the app a job file; the bench then owns the whole process.
     #[cfg(feature = "bench")]
     if let Some(config) = std::env::var_os("DBENTO_APP_BENCH") {
-        dbento_app::bench::main(config.into());
+        dbento_app::bench::main(config.into(), release_memory());
     }
     // A panic that ends the app, or a signal, must not leave a ProxyCommand behind. A
     // signal asks GPUI to quit, so the quit hooks flush settings and stop the proxies.
@@ -138,6 +139,7 @@ fn main() {
                 env: Arc::new(|v| std::env::var(v).ok()),
                 secrets_in_memory,
                 ssh: SshContext::new(SshEnv::from_env(&state_paths), Some(state_paths.clone())),
+                release_memory: release_memory(),
             };
             cx.update(|cx| {
                 // The schedule's first tick waits for `start` to install the settings store.
@@ -169,4 +171,23 @@ fn main() {
     if let Some(code) = dbento_app::exit::signalled() {
         std::process::exit(code);
     }
+}
+
+// glibc keeps freed heap pages in its arenas; trimming hands them back once results close.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn release_memory() -> Option<Arc<dyn Fn() + Send + Sync>> {
+    #[allow(unsafe_code)]
+    fn trim() {
+        // SAFETY: malloc_trim takes only a pad size and has no preconditions.
+        unsafe {
+            libc::malloc_trim(0);
+        }
+    }
+    Some(Arc::new(trim))
+}
+
+// Other allocators give no such call, so there is nothing to release.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn release_memory() -> Option<Arc<dyn Fn() + Send + Sync>> {
+    None
 }
