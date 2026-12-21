@@ -89,8 +89,12 @@ macos_dmg() {
   adhoc_sign "$app" || return 1
   mkdir -p "$update" || return 1
   "${TAR:-tar}" -C "$out" -czf "$update/Dbento_${version}_${arch}.app.tar.gz" Dbento.app || return 1
-  "${HDIUTIL:-hdiutil}" create -volname Dbento -srcfolder "$app" -ov -format UDZO \
-    "$out/Dbento_${version}_${arch}.dmg" || return 1
+  # hdiutil's own estimate from -srcfolder came out too small for the arm64 app, so give the
+  # volume the app's size plus a quarter and 50 MB; UDZO compresses the free space away.
+  local kb
+  kb=$(du -sk "$app" | cut -f1) || return 1
+  "${HDIUTIL:-hdiutil}" create -volname Dbento -srcfolder "$app" -size "$((kb * 5 / 4 / 1024 + 50))m" \
+    -ov -format UDZO "$out/Dbento_${version}_${arch}.dmg" || return 1
   rm -rf "$app"
 }
 

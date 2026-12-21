@@ -306,7 +306,7 @@ test_macos_dmg_ad_hoc_signs_then_wraps_the_app() {
   CODESIGN=$WORK/codesign HDIUTIL=$WORK/hdiutil macos_dmg "$out" 1.2.3 aarch64 "$update" || fail "macos_dmg failed"
   local want="codesign --force --deep --sign - $out/Dbento.app
 codesign --verify --deep --strict $out/Dbento.app
-hdiutil create -volname Dbento -srcfolder $out/Dbento.app -ov -format UDZO $out/Dbento_1.2.3_aarch64.dmg"
+hdiutil create -volname Dbento -srcfolder $out/Dbento.app -size 50m -ov -format UDZO $out/Dbento_1.2.3_aarch64.dmg"
   [[ $(cat "$WORK/mac.log") == "$want" ]] || fail "macOS commands: $(cat "$WORK/mac.log")"
   [[ $(ls "$out") == Dbento_1.2.3_aarch64.dmg ]] || fail "want only the dmg, got: $(ls "$out")"
   # The update payload is the signed bundle as the single top-level entry, outside dist.
