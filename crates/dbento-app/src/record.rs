@@ -2,7 +2,9 @@
 //! shown value (staged over loaded), and the display, edit and parse rules of a field.
 //! GPUI-free apart from reading a `TabModel`.
 
-use dbento_core::{CellRef, ColumnInfo, EditValue, FkDirection, RelationRef, key_filter};
+use dbento_core::{
+    CellRef, ColumnInfo, EditValue, FkDirection, RelationRef, SortValue, key_filter,
+};
 
 use crate::copy::cell_copy;
 use crate::results::ResultStore;
@@ -257,7 +259,11 @@ pub fn references(m: &TabModel, at: GridRow) -> Vec<RefLink> {
                     (far.clone(), value)
                 })
                 .collect();
-            let filter = known.then(|| key_filter(engine, &key)).flatten();
+            let parts: Vec<(String, SortValue)> = key
+                .iter()
+                .map(|(column, value)| (column.clone(), sort_value(value)))
+                .collect();
+            let filter = known.then(|| key_filter(engine, &parts)).flatten();
             RefLink {
                 direction: fk.direction(),
                 relation: fk.other().clone(),
@@ -266,6 +272,15 @@ pub fn references(m: &TabModel, at: GridRow) -> Vec<RefLink> {
             }
         })
         .collect()
+}
+
+// A loaded value as a filter part; a loaded row never holds Default, so it would match nothing.
+fn sort_value(value: &EditValue) -> SortValue {
+    match value {
+        EditValue::Text(t) => SortValue::Text(t.clone()),
+        EditValue::Bytes(b) => SortValue::Bytes(b.clone()),
+        EditValue::Null | EditValue::Default | _ => SortValue::Null,
+    }
 }
 
 /// "id = 1, b = x": each value as `display_text` writes it with no type ("NULL", `\x` hex).

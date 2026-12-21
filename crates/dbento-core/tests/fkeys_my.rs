@@ -2,7 +2,7 @@
 //! load for a table that cannot be edited.
 use crate::support::{my_fixtures, run, text};
 use dbento_core::{
-    Browse, EditValue, Engine, FkDirection, Limits, NotEditable, SessionOptions, browse_sql,
+    Browse, Engine, FkDirection, Limits, NotEditable, SessionOptions, SortValue, browse_sql,
     key_filter,
 };
 
@@ -47,7 +47,7 @@ async fn bit_and_float_keys_are_dropped_and_a_keyless_table_still_links() {
         );
         let filter = key_filter(
             Engine::Mysql,
-            &[("id".to_owned(), EditValue::Text("1".to_owned()))],
+            &[("id".to_owned(), SortValue::Text("1".to_owned()))],
         );
         let sql = browse_sql(&bp, &Browse::new(filter, None)).unwrap();
         let ran = run(&mut s, &sql, Limits::default())

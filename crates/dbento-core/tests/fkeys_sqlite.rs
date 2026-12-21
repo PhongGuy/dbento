@@ -1,7 +1,7 @@
 //! Foreign keys in both directions on SQLite, and the filter a reference link browses with.
-use crate::support::{Fixture, sqlite_fixture};
+use crate::support::{Cell, Fixture, sqlite_fixture};
 use dbento_core::{
-    Browse, EditValue, Engine, FkDirection, ForeignKey, RelationRef, SessionOptions, browse_sql,
+    Browse, Engine, FkDirection, ForeignKey, RelationRef, SessionOptions, SortValue, browse_sql,
     key_filter,
 };
 
@@ -161,10 +161,10 @@ async fn no_keys_for_a_plain_table_or_an_unknown_relation() {
 
 #[test]
 fn key_filter_quotes_columns_and_writes_untyped_literals() {
-    let t = |s: &str| EditValue::Text(s.into());
+    let t = |s: &str| SortValue::Text(s.into());
     let sqlite = vec![
         ("AlbumId".to_owned(), t("it's")),
-        ("b".to_owned(), EditValue::Bytes(vec![1, 0xab])),
+        ("b".to_owned(), SortValue::Bytes(vec![1, 0xab])),
     ];
     assert_eq!(
         key_filter(Engine::Sqlite, &sqlite).as_deref(),
@@ -172,7 +172,7 @@ fn key_filter_quotes_columns_and_writes_untyped_literals() {
     );
     let pg = vec![
         ("AlbumId".to_owned(), t("a\\b")),
-        ("n".to_owned(), EditValue::Bytes(vec![1])),
+        ("n".to_owned(), SortValue::Bytes(vec![1])),
     ];
     assert_eq!(
         key_filter(Engine::Postgres, &pg).as_deref(),
@@ -180,7 +180,7 @@ fn key_filter_quotes_columns_and_writes_untyped_literals() {
     );
     let my = vec![
         ("AlbumId".to_owned(), t("a\\b")),
-        ("b".to_owned(), EditValue::Bytes(vec![1, 0xab])),
+        ("b".to_owned(), SortValue::Bytes(vec![1, 0xab])),
     ];
     assert_eq!(
         key_filter(Engine::Mysql, &my).as_deref(),
@@ -192,11 +192,7 @@ fn key_filter_quotes_columns_and_writes_untyped_literals() {
     );
     assert_eq!(key_filter(Engine::Sqlite, &[]), None);
     assert_eq!(
-        key_filter(Engine::Sqlite, &[("id".to_owned(), EditValue::Null)]),
-        None
-    );
-    assert_eq!(
-        key_filter(Engine::Sqlite, &[("id".to_owned(), EditValue::Default)]),
+        key_filter(Engine::Sqlite, &[("id".to_owned(), SortValue::Null)]),
         None
     );
 }
@@ -207,8 +203,77 @@ async fn a_key_filter_browses_the_matching_rows() {
     let target = fx.target("Album").await;
     let filter = key_filter(
         Engine::Sqlite,
-        &[("artist_id".to_owned(), EditValue::Text("1".into()))],
+        &[("artist_id".to_owned(), SortValue::Number("1".into()))],
     );
     let sql = browse_sql(&target, &Browse::new(filter, None)).unwrap();
     assert_eq!(fx.rows(&sql).await.len(), 2);
+}
+
+// Parents whose key keeps the class it was stored in: no affinity, BLOB, and STRICT ANY.
+const CLASSED: &str = "
+CREATE TABLE p_none(id PRIMARY KEY, tag TEXT);
+CREATE TABLE p_blob(id BLOB PRIMARY KEY, tag TEXT);
+CREATE TABLE p_any(id ANY PRIMARY KEY, tag TEXT) STRICT;
+INSERT INTO p_none VALUES (5, 'num'), ('5', 'text'), (0.1, 'real');
+INSERT INTO p_blob VALUES (5, 'num'), ('5', 'text');
+INSERT INTO p_any VALUES (5, 'num'), ('5', 'text');
+";
+
+/// The `tag` of every row a browse of `table` filtered on `id = value` reads.
+async fn tags(fx: &Fixture, table: &str, value: SortValue) -> Vec<String> {
+    let target = fx.target(table).await;
+    let filter = key_filter(Engine::Sqlite, &[("id".to_owned(), value)]);
+    assert!(filter.is_some(), "{table}: a filter");
+    let sql = browse_sql(&target, &Browse::new(filter, None)).unwrap();
+    let tag = |row: Vec<Cell>| match row.last() {
+        Some(Cell::Text(t)) => t.clone(),
+        other => panic!("{table}: a tag, got {other:?}"),
+    };
+    fx.rows(&sql).await.into_iter().map(tag).collect()
+}
+
+#[tokio::test]
+async fn a_number_finds_its_untyped_parent_and_a_text_only_its_text() {
+    let fx = sqlite_fixture(CLASSED, "");
+    for table in ["p_none", "p_blob", "p_any"] {
+        let number = tags(&fx, table, SortValue::Number("5".into())).await;
+        assert_eq!(number, ["num"], "{table}: a stored 5");
+        let text = tags(&fx, table, SortValue::Text("5".into())).await;
+        assert_eq!(text, ["text"], "{table}: a stored '5'");
+    }
+    let real = tags(&fx, "p_none", SortValue::Number("0.1".into())).await;
+    assert_eq!(real, ["real"]);
+}
+
+#[test]
+fn a_sqlite_key_filter_writes_numbers_bare_and_refuses_what_it_cannot_write() {
+    let one = |v: SortValue| key_filter(Engine::Sqlite, &[("id".to_owned(), v)]);
+    assert_eq!(
+        one(SortValue::Number("5".into())).as_deref(),
+        Some("id = 5")
+    );
+    assert_eq!(
+        one(SortValue::Number("-1.5e-7".into())).as_deref(),
+        Some("id = -1.5e-7")
+    );
+    assert_eq!(
+        one(SortValue::Text("5".into())).as_deref(),
+        Some("id = '5'")
+    );
+    assert_eq!(one(SortValue::Number("inf".into())), None);
+    assert_eq!(one(SortValue::Number("1 OR 1".into())), None);
+    assert_eq!(one(SortValue::Number("9".repeat(8193))), None);
+    assert_eq!(one(SortValue::Text("a\0b".into())), None);
+}
+
+#[test]
+fn other_engines_write_a_number_exactly_as_its_text() {
+    for engine in [Engine::Postgres, Engine::Mysql, Engine::Mssql] {
+        for digits in ["5", "0.1", "inf", "it's"] {
+            let with = |v: SortValue| key_filter(engine, &[("id".to_owned(), v)]);
+            let number = with(SortValue::Number(digits.into()));
+            assert!(number.is_some(), "{engine:?} {digits}");
+            assert_eq!(number, with(SortValue::Text(digits.into())), "{engine:?}");
+        }
+    }
 }

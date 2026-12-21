@@ -4,8 +4,7 @@
 use crate::support::paging::{Typed, cursor, page_all, typed_rows};
 use crate::support::{Cell, MyFixture, my_fixtures, row_key, val};
 use dbento_core::{
-    Browse, Change, EditTarget, EditValue, Engine, Keyset, SessionOptions, SortValue, browse_sql,
-    key_filter,
+    Browse, Change, EditTarget, Engine, Keyset, SessionOptions, SortValue, browse_sql, key_filter,
 };
 
 /// Keys clustered just above 2^53, where neighbours share one double, and at the type's ends.
@@ -166,9 +165,9 @@ async fn filtered(
     target: &EditTarget,
     pairs: &[(&str, &str)],
 ) -> Vec<Vec<String>> {
-    let pairs: Vec<(String, EditValue)> = pairs
+    let pairs: Vec<(String, SortValue)> = pairs
         .iter()
-        .map(|(c, v)| ((*c).to_owned(), val(v)))
+        .map(|(c, v)| ((*c).to_owned(), SortValue::Text((*v).to_owned())))
         .collect();
     let filter = key_filter(Engine::Mysql, &pairs).expect("a key filter");
     let rows = typed_rows(

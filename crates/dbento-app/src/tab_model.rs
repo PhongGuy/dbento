@@ -3438,7 +3438,7 @@ impl TabModel {
         let filter = keys
             .iter()
             .map(|(_, key)| {
-                dbento_core::key_filter(target.engine(), key.values()).map(|f| format!("({f})"))
+                dbento_core::key_filter(target.engine(), &key.parts()).map(|f| format!("({f})"))
             })
             .collect::<Option<Vec<_>>>()
             .map(|terms| terms.join("\nOR "));

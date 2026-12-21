@@ -1291,6 +1291,8 @@ fn bound_value(param: &Param) -> Value {
             .map(Value::Integer)
             .or_else(|_| n.parse::<f64>().map(Value::Real))
             // Unreachable for a rendered cell; as text it can only ever match text.
+            // Past inf, `rendered` never writes what f64 accepts but `number_ok` rejects
+            // (NaN, "+5", "infinity").
             .unwrap_or_else(|_| Value::Text(n.clone())),
     }
 }

@@ -1,7 +1,7 @@
 //! The SQL Server engine as the workspace, capability and dialect layers see it, before any server.
 use dbento_core::{
-    ConnectionSpec, Edit, EditValue, Engine, ExecuteError, ExplainError, ExplainMode, Flavor,
-    FormatOptions, MemoryStore, OpenError, SecretSource, TlsMode, Workspace, default_schema,
+    ConnectionSpec, Edit, Engine, ExecuteError, ExplainError, ExplainMode, Flavor, FormatOptions,
+    MemoryStore, OpenError, SecretSource, SortValue, TlsMode, Workspace, default_schema,
     explain_request, explain_text, format_sql, key_filter, line_comment_starts, plan_edit,
     quote_ident, quote_literal, secret_hint, single_source, splits_token, statement_ranges,
 };
@@ -72,7 +72,7 @@ fn names_and_literals_are_t_sql() {
     assert_eq!(quote_ident(Engine::Mssql, "a]b"), "[a]]b]");
     assert_eq!(quote_literal(Engine::Mssql, "it's"), "N'it''s'");
     assert_eq!(quote_literal(Engine::Mssql, "a\\b é"), "N'a\\b é'");
-    let bytes_key = [("k".to_owned(), EditValue::Bytes(vec![1, 2]))];
+    let bytes_key = [("k".to_owned(), SortValue::Bytes(vec![1, 2]))];
     assert_eq!(key_filter(Engine::Mssql, &bytes_key), None);
     let (_dir, ws) = ws_with(MS);
     let ws = ws.unwrap();
