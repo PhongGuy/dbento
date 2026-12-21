@@ -22,6 +22,14 @@ pub const GRID_SIZES: RangeInclusive<u8> = 10..=20;
 pub const STREAM_LIFETIMES: RangeInclusive<u32> = 0..=60;
 /// The lifetimes the settings control offers, in minutes; Never (0) comes last.
 pub const STREAM_LIFETIME_CHOICES: [u32; 6] = [1, 2, 5, 10, 30, 0];
+/// The total result memory in GiB before auto-load pauses. Across many tabs the process grew by up
+/// to about 2 bytes per counted byte at the peak, and Fetch all can pass the cap by one result's
+/// own budget, so 1 GiB keeps the process under 4 GiB.
+pub const DEFAULT_RESULTS_MEMORY_GIB: u32 = 1;
+/// The GiB the results memory setting may take; 0 means Off.
+pub const RESULTS_MEMORY_GIB: RangeInclusive<u32> = 0..=64;
+/// The totals the settings control offers, in GiB; Off (0) comes last.
+pub const RESULTS_MEMORY_CHOICES: [u32; 6] = [1, 2, 4, 8, 16, 0];
 
 const UI_FAMILY: &str = "Inter";
 const MONO_FAMILY: &str = "JetBrains Mono";
@@ -46,6 +54,8 @@ pub struct Settings {
     pub load_on_scroll: bool,
     /// Minutes a paused result stays open before it closes; 0 means never.
     pub stream_lifetime_minutes: u32,
+    /// GiB all open results may hold before auto-load pauses; 0 means Off.
+    pub results_memory_gib: u32,
     #[serde(flatten)]
     extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -61,6 +71,7 @@ impl Default for Settings {
             check_for_updates: true,
             load_on_scroll: true,
             stream_lifetime_minutes: 2,
+            results_memory_gib: DEFAULT_RESULTS_MEMORY_GIB,
             extra: serde_json::Map::new(),
         }
     }
@@ -76,7 +87,15 @@ impl Settings {
         self.stream_lifetime_minutes = self
             .stream_lifetime_minutes
             .clamp(*STREAM_LIFETIMES.start(), *STREAM_LIFETIMES.end());
+        self.results_memory_gib = self
+            .results_memory_gib
+            .clamp(*RESULTS_MEMORY_GIB.start(), *RESULTS_MEMORY_GIB.end());
         self
+    }
+
+    /// The total result bytes before auto-load pauses, or `None` when Off.
+    pub fn results_memory_cap(&self) -> Option<u64> {
+        (self.results_memory_gib > 0).then(|| u64::from(self.results_memory_gib) << 30)
     }
 
     /// How long a paused result stays open, or `None` when it never closes.
@@ -115,7 +134,17 @@ impl Settings {
 
 /// The control's lifetimes: the fixed choices, plus a hand-edited `current` in order before Never.
 pub fn stream_lifetime_choices(current: u32) -> Vec<u32> {
-    let mut choices = STREAM_LIFETIME_CHOICES.to_vec();
+    with_current(&STREAM_LIFETIME_CHOICES, current)
+}
+
+/// The control's totals: the fixed choices, plus a hand-edited `current` in order before Off.
+pub fn results_memory_choices(current: u32) -> Vec<u32> {
+    with_current(&RESULTS_MEMORY_CHOICES, current)
+}
+
+// The fixed choices end in 0; a value not among them goes before the first larger one or the 0.
+fn with_current(fixed: &[u32], current: u32) -> Vec<u32> {
+    let mut choices = fixed.to_vec();
     if !choices.contains(&current) {
         let at = choices
             .iter()
@@ -131,6 +160,14 @@ pub fn stream_lifetime_label(minutes: u32) -> String {
     match minutes {
         0 => "Never".into(),
         n => format!("{n} min"),
+    }
+}
+
+/// A total as the control shows it: "Off" or "{n} GiB".
+pub fn results_memory_label(gib: u32) -> String {
+    match gib {
+        0 => "Off".into(),
+        n => format!("{n} GiB"),
     }
 }
 
@@ -175,7 +212,8 @@ struct RawSettings {
     density: Option<Density>,
     check_for_updates: Option<bool>,
     load_on_scroll: Option<bool>,
-    stream_lifetime_minutes: Option<Minutes>,
+    stream_lifetime_minutes: Option<Whole>,
+    results_memory_gib: Option<Whole>,
     #[serde(flatten)]
     extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -206,13 +244,13 @@ impl<'de> Deserialize<'de> for Size {
     }
 }
 
-// Any JSON number, rounded to whole minutes; `as` saturates negatives to 0 and clamping
+// Any JSON number, rounded to a whole u32; `as` saturates negatives to 0 and clamping
 // bounds the rest.
-struct Minutes(u32);
+struct Whole(u32);
 
-impl<'de> Deserialize<'de> for Minutes {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Minutes, D::Error> {
-        Ok(Minutes(f64::deserialize(d)?.round() as u32))
+impl<'de> Deserialize<'de> for Whole {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Whole, D::Error> {
+        Ok(Whole(f64::deserialize(d)?.round() as u32))
     }
 }
 
@@ -231,6 +269,7 @@ impl From<RawSettings> for Settings {
             stream_lifetime_minutes: raw
                 .stream_lifetime_minutes
                 .map_or(d.stream_lifetime_minutes, |m| m.0),
+            results_memory_gib: raw.results_memory_gib.map_or(d.results_memory_gib, |g| g.0),
             extra: raw.extra,
         }
     }

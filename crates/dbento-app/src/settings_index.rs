@@ -160,6 +160,13 @@ pub const ENTRIES: &[SettingEntry] = &[
         ],
     },
     SettingEntry {
+        key: "results-memory",
+        page: SettingsPage::Results,
+        label: "Memory for all results",
+        description: "When the rows loaded in all tabs together hold this much, rows stop loading by themselves. This counts loaded rows only; the app as a whole uses memory beyond it. Off: no total limit; each result keeps its own budget.",
+        keywords: &["memory", "limit", "total", "ram", "gib", "budget", "cap"],
+    },
+    SettingEntry {
         key: "keymap-file",
         page: SettingsPage::Keyboard,
         label: "Keymap file",

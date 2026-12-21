@@ -1,6 +1,6 @@
 use crate::support;
 use crate::support::{click_id, label_of, opened, present};
-use dbento_app::results::ResultStore;
+use dbento_app::results::{ResultLedger, ResultStore};
 use dbento_app::results_pane::displayed;
 use dbento_app::runner::StatementEnd;
 use dbento_core::CellRef;
@@ -186,4 +186,104 @@ fn selecting_a_write_statement_shows_an_empty_grid_and_its_footer(cx: &mut TestA
         label_of(cx, o.win, ("result-col", 0usize)).as_deref(),
         Some("x")
     );
+}
+
+fn charged(sql: &str, ledger: &ResultLedger) -> ResultStore {
+    let (columns, batches) = support::batches(sql);
+    let mut s = ResultStore::with_ledger(columns, ledger);
+    for b in batches {
+        s.push(b);
+    }
+    s
+}
+
+#[test]
+fn the_ledger_follows_push_sort_and_drop() {
+    let ledger = ResultLedger::new();
+    assert_eq!(ledger.total(), 0);
+    let mut s = charged(support::MANY, &ledger);
+    assert!(s.heap_bytes() > 0);
+    assert_eq!(ledger.total(), s.heap_bytes() as u64);
+    assert_eq!(s.ledger_total(), ledger.total());
+    let unsorted = ledger.total();
+    s.sort_local(0, true);
+    assert!(ledger.total() > unsorted, "the sort order is charged");
+    assert_eq!(ledger.total(), s.heap_bytes() as u64);
+    // A push into a sorted store grows the order as well as the batches.
+    let (_, more) = support::batches("SELECT 1 AS x");
+    s.push(more.into_iter().next().unwrap());
+    assert_eq!(s.rows(), 5001);
+    assert_eq!(ledger.total(), s.heap_bytes() as u64);
+    s.clear_local_sort();
+    assert_eq!(ledger.total(), s.heap_bytes() as u64);
+    drop(s);
+    assert_eq!(ledger.total(), 0);
+}
+
+#[test]
+fn the_ledger_follows_push_newest_and_trim() {
+    let ledger = ResultLedger::new();
+    let (columns, batches) = support::batches(support::MANY);
+    let mut s = ResultStore::with_ledger(columns, &ledger);
+    for b in batches {
+        s.push_newest(b);
+    }
+    assert_eq!(ledger.total(), s.heap_bytes() as u64);
+    let full = ledger.total();
+    assert!(s.trim_oldest(1_500, usize::MAX) > 0);
+    assert_eq!(ledger.total(), s.heap_bytes() as u64);
+    assert!(ledger.total() < full, "whole batches went");
+    s.trim_oldest(u64::MAX, 0);
+    assert_eq!(ledger.total(), s.heap_bytes() as u64);
+}
+
+#[test]
+fn two_stores_on_one_ledger_sum_and_a_private_store_stays_apart() {
+    let ledger = ResultLedger::new();
+    let a = charged(support::MANY, &ledger);
+    let b = charged("SELECT 1 AS a", &ledger);
+    let both = (a.heap_bytes() + b.heap_bytes()) as u64;
+    assert_eq!(ledger.total(), both);
+    assert_eq!(b.ledger_total(), both, "every store reads the shared total");
+    let (columns, batches) = support::batches(support::MANY);
+    let mut own = ResultStore::new(columns);
+    for x in batches {
+        own.push(x);
+    }
+    assert_eq!(own.ledger_total(), own.heap_bytes() as u64);
+    assert_eq!(
+        ledger.total(),
+        both,
+        "a private store charges nothing shared"
+    );
+    drop(a);
+    assert_eq!(ledger.total(), b.heap_bytes() as u64);
+}
+
+#[test]
+fn a_snapshot_charges_its_own_ledger_not_the_shared_one() {
+    let ledger = ResultLedger::new();
+    let mut s = charged(support::MANY, &ledger);
+    s.sort_local(0, false);
+    let before = ledger.total();
+    let snap = s.snapshot();
+    assert_eq!(ledger.total(), before);
+    assert_eq!(snap.ledger_total(), snap.heap_bytes() as u64);
+    drop(s);
+    assert_eq!(ledger.total(), 0);
+    assert_eq!(
+        snap.ledger_total(),
+        snap.heap_bytes() as u64,
+        "its charge outlives the store"
+    );
+    drop(snap);
+    assert_eq!(ledger.total(), 0);
+}
+
+#[test]
+fn a_cloned_ledger_reads_the_same_total() {
+    let ledger = ResultLedger::default();
+    let other = ledger.clone();
+    let s = charged("SELECT 1 AS a", &other);
+    assert_eq!(ledger.total(), s.heap_bytes() as u64);
 }

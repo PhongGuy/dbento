@@ -1,6 +1,7 @@
 use dbento_app::runner::DEFAULT_STREAM_LIFE;
 use dbento_app::settings::{
-    Density, FontChoice, Settings, load, stream_lifetime_choices, stream_lifetime_label,
+    DEFAULT_RESULTS_MEMORY_GIB, Density, FontChoice, Settings, load, results_memory_choices,
+    results_memory_label, stream_lifetime_choices, stream_lifetime_label,
 };
 use dbento_app::theme::Appearance;
 use serde_json::json;
@@ -38,7 +39,8 @@ fn the_defaults_are_the_bundled_fonts_and_system() {
             "density": "default",
             "check_for_updates": true,
             "load_on_scroll": true,
-            "stream_lifetime_minutes": 2
+            "stream_lifetime_minutes": 2,
+            "results_memory_gib": DEFAULT_RESULTS_MEMORY_GIB
         })
     );
 }
@@ -225,4 +227,49 @@ fn the_lifetime_choices_add_a_hand_edited_value() {
     assert_eq!(stream_lifetime_label(0), "Never");
     assert_eq!(stream_lifetime_label(1), "1 min");
     assert_eq!(stream_lifetime_label(7), "7 min");
+}
+
+#[test]
+fn the_results_memory_defaults_and_clamps_on_load() {
+    let s = Settings::default();
+    assert_eq!(s.results_memory_gib, DEFAULT_RESULTS_MEMORY_GIB);
+    assert_eq!(
+        s.results_memory_cap(),
+        Some(u64::from(DEFAULT_RESULTS_MEMORY_GIB) << 30)
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let gib = |text: &str| {
+        let l = load(&file(dir.path(), text), Appearance::System);
+        assert_eq!(l.recovered, None, "{text} is not an error");
+        l.settings.results_memory_gib
+    };
+    assert_eq!(
+        gib("{}"),
+        DEFAULT_RESULTS_MEMORY_GIB,
+        "missing takes the default"
+    );
+    assert_eq!(gib(r#"{"results_memory_gib":4}"#), 4);
+    assert_eq!(gib(r#"{"results_memory_gib":0}"#), 0);
+    assert_eq!(gib(r#"{"results_memory_gib":500}"#), 64);
+    assert_eq!(gib(r#"{"results_memory_gib":-3}"#), 0);
+    assert_eq!(gib(r#"{"results_memory_gib":5.6}"#), 6);
+    let mut off = Settings::default();
+    off.results_memory_gib = 0;
+    assert_eq!(off.results_memory_cap(), None);
+    off.results_memory_gib = 65;
+    assert_eq!(off.clamped().results_memory_gib, 64);
+    let mut four = Settings::default();
+    four.results_memory_gib = 4;
+    let back: Settings = serde_json::from_value(serde_json::to_value(&four).unwrap()).unwrap();
+    assert_eq!(back.results_memory_gib, 4);
+}
+
+#[test]
+fn the_results_memory_choices_add_a_hand_edited_value() {
+    assert_eq!(results_memory_choices(2), [1, 2, 4, 8, 16, 0]);
+    assert_eq!(results_memory_choices(0), [1, 2, 4, 8, 16, 0]);
+    assert_eq!(results_memory_choices(3), [1, 2, 3, 4, 8, 16, 0]);
+    assert_eq!(results_memory_choices(64), [1, 2, 4, 8, 16, 64, 0]);
+    assert_eq!(results_memory_label(0), "Off");
+    assert_eq!(results_memory_label(2), "2 GiB");
 }
