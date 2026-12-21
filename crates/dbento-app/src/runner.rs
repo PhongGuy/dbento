@@ -34,7 +34,7 @@ use crate::link::{self, ConnectCause, ConnectFailure, fix_hint};
 use crate::object_view::{PREVIEW_BYTES, Preview};
 use crate::objects::{ObjectItem, object_error_text};
 use crate::parks::{self, Parked};
-use crate::results::{AUTO_LOAD_ROWS, OwnLimit, ResultLedger};
+use crate::results::{AUTO_LOAD_ROWS, OwnLimit, ResultLedger, own_pause};
 use crate::ssh::{self, not_trusted, ssh_hint, unknown_key};
 use crate::txn::{COMMIT_UNKNOWN, NOTHING_OPEN, TxnTrack};
 
@@ -1846,6 +1846,9 @@ async fn run_script(
             last,
             park,
             budget: limits.max_result_bytes,
+            auto_load_rows: limits.auto_load_rows,
+            base_rows: limits.base_rows,
+            base_bytes: limits.base_bytes,
             life: limits.stream_life,
             gated: writes == Writes::No && !open,
             started,
@@ -2036,7 +2039,8 @@ enum Flow {
     Ended(StatementEnd),
     /// Cut short; the `Run` or `Close` that cut it runs next, a `Stop` leaves None.
     Cut(StopReason, Option<Command>),
-    /// Ended at the total memory cap with this outcome, already reported as a closed park.
+    /// Ended at its own auto-load limit or the total memory cap with this outcome, already
+    /// reported as a closed park.
     Memory(Outcome),
     Hangup,
 }
@@ -2098,10 +2102,15 @@ struct Plan {
     park: bool,
     /// The batch heap the result may hold.
     budget: u64,
+    /// The rows past which the result loads only when asked for.
+    auto_load_rows: u64,
+    /// Rows and batch heap the result held before this run's rows append to it.
+    base_rows: u64,
+    base_bytes: u64,
     /// How long the stream may stay open from its first pause; None: no limit.
     life: Option<Duration>,
-    /// A full ledger may end the stream. False for a write or inside an open transaction,
-    /// whose rows complete whatever is held.
+    /// A hold (own auto-load limit or a full ledger) may end the stream. False for a write or
+    /// inside an open transaction, whose rows complete whatever is held.
     gated: bool,
     started: Instant,
 }
@@ -2117,6 +2126,8 @@ impl Plan {
 #[derive(Default)]
 struct Tally {
     rows: u64,
+    /// The batch heap sent so far.
+    heap: u64,
     parked: Duration,
     /// The outcome of the latest park at the row cap; None until the first.
     capped: Option<Outcome>,
@@ -2138,6 +2149,19 @@ impl Tally {
         self.deadline
             .is_some_and(|d| tokio::time::Instant::now() >= d)
     }
+
+    // The view's pause rule, whole result counted: its own auto-load limit comes first, then
+    // a full ledger. Only a stream reading on by itself is held for either.
+    fn hold_reason(&self, plan: &Plan, ledger: &ResultLedger) -> Option<ParkEnd> {
+        let own = own_pause(
+            plan.base_rows.saturating_add(self.rows),
+            plan.base_bytes.saturating_add(self.heap),
+            plan.auto_load_rows,
+            plan.base_bytes.saturating_add(plan.budget),
+        );
+        own.map(ParkEnd::AutoLoad)
+            .or_else(|| ledger.is_full().then_some(ParkEnd::Memory))
+    }
 }
 
 /// Streams `stream` to the view. The last statement sends `first_rows` and one more batch,
@@ -2147,8 +2171,9 @@ impl Tally {
 /// heap past the budget is dropped unsent and cuts the stream. At a parking row cap it waits
 /// for a Fetch (see [`at_cap`]). A commit's release ends both waits: a paused stream reads
 /// on to its end or cap, and a park at the cap ends there. A stream that reads on though
-/// nobody asked ends instead while the ledger is full (see [`memory_end`]). `parked` is the
-/// read's registration for a commit's release, owned by the caller so it outlives the stream.
+/// nobody asked ends instead at its own auto-load limit or while the ledger is full (see
+/// [`held_end`]). `parked` is the read's registration for a commit's release, owned by the
+/// caller so it outlives the stream.
 async fn pump(
     stream: &mut ResultStream<'_>,
     cx: &Ctx<'_>,
@@ -2165,20 +2190,19 @@ async fn pump(
     let mut automatic = false;
     let mut paused_sent = false;
     let mut held: Option<ResultBatch> = None;
-    let mut heap: u64 = 0;
     loop {
         // Between batches a new Run, a Close or this run's Stop cuts the stream; a Count or
         // Export is refused and any other command is dropped.
         loop {
             match cx.inbox.try_recv() {
-                // At a full ledger a Pull turns an automatic completion back into a park, so
+                // On a held stream a Pull turns an automatic completion back into a park, so
                 // Fetch next fills on; one released or past its lifetime may not wait again.
                 Ok(Command::Pull { run_id })
                     if run_id == cx.run_id
                         && credit == Some(0)
                         && automatic
                         && plan.gated
-                        && cx.ledger.is_full() =>
+                        && tally.hold_reason(plan, cx.ledger).is_some() =>
                 {
                     if !parked.is_some_and(Parked::is_released) && !tally.life_over() {
                         (parks, automatic) = (true, false);
@@ -2205,10 +2229,12 @@ async fn pump(
         if parks && parked.is_some_and(Parked::is_released) {
             (parks, automatic) = (false, true);
         }
-        let full = automatic && plan.gated && cx.ledger.is_full();
-        // Both a park and an end for memory read one batch ahead, so a stream that is already
-        // over ends normally.
-        if (parks || full) && credit == Some(0) {
+        let reason = (automatic && plan.gated)
+            .then(|| tally.hold_reason(plan, cx.ledger))
+            .flatten();
+        // Both a park and a held end read one batch ahead, so a stream that is already over
+        // ends normally.
+        if (parks || reason.is_some()) && credit == Some(0) {
             if held.is_none() {
                 match stream.next_batch().await {
                     Ok(Some(batch)) => held = Some(batch),
@@ -2221,14 +2247,14 @@ async fn pump(
                     },
                     Err(e) => return failed(e, cx).await,
                 }
-                // The inbox is read again before a memory end, so a Pull sent during the read
+                // The inbox is read again before a held end, so a Pull sent during the read
                 // parks the stream again, as a park's own wait would keep it.
-                if full {
+                if reason.is_some() {
                     continue;
                 }
             }
-            if full {
-                return memory_end(cx, plan, tally).await;
+            if let Some(by) = reason {
+                return held_end(cx, plan, tally, by).await;
             }
             if !paused_sent {
                 if !cx
@@ -2243,7 +2269,7 @@ async fn pump(
                 paused_sent = true;
             }
             tally.pause(plan.life);
-            // A spent lifetime ends the pause as an idle wait would; unless the ledger is full,
+            // A spent lifetime ends the pause as an idle wait would; unless the stream is held,
             // the held batch goes next.
             if tally.life_over() {
                 (parks, automatic) = (false, true);
@@ -2257,7 +2283,7 @@ async fn pump(
                 unless_released(parked, tokio::time::timeout_at(until, cx.wait_pull())).await;
             tally.parked += since.elapsed();
             match pulled {
-                // Back to the top, where a full ledger ends the stream before the held batch.
+                // Back to the top, where a hold ends the stream before the held batch.
                 None | Some(Err(_)) => {
                     (parks, automatic) = (false, true);
                     continue;
@@ -2282,8 +2308,8 @@ async fn pump(
         match next {
             Ok(Some(batch)) => {
                 // Only a sent batch counts, so a held one is weighed as it goes out.
-                heap = heap.saturating_add(batch.heap_bytes() as u64);
-                if heap > plan.budget {
+                tally.heap = tally.heap.saturating_add(batch.heap_bytes() as u64);
+                if tally.heap > plan.budget {
                     return Flow::Cut(StopReason::MemoryBudget, None);
                 }
                 tally.rows += batch.len() as u64;
@@ -2425,23 +2451,25 @@ async fn at_cap(
     }
 }
 
-/// Ends a stream at the total memory cap: reports it parked and expired, so the view offers
-/// what it offers for any closed park, and counts only the rows sent.
-async fn memory_end(cx: &Ctx<'_>, plan: &Plan, tally: &Tally) -> Flow {
+/// Ends a held stream, at its own auto-load limit or the total memory cap as `by` says:
+/// reports it parked and expired, so the view offers what it offers for any closed park, and
+/// counts only the rows sent. A row ceiling truncates by rows, a memory hold by bytes.
+async fn held_end(cx: &Ctx<'_>, plan: &Plan, tally: &Tally, by: ParkEnd) -> Flow {
     let run_id = cx.run_id;
     let mut outcome = Outcome::complete(tally.rows);
     outcome.truncated = true;
-    outcome.truncated_by = Some(TruncatedBy::Bytes);
+    outcome.truncated_by = Some(if matches!(by, ParkEnd::AutoLoad(OwnLimit::Rows(_))) {
+        TruncatedBy::Rows
+    } else {
+        TruncatedBy::Bytes
+    });
     let reached = Event::ParkedAtCap {
         run_id,
         stmt: plan.stmt,
         outcome: outcome.clone(),
         elapsed: plan.ran(tally),
     };
-    let expired = Event::ParkExpired {
-        run_id,
-        by: ParkEnd::Memory,
-    };
+    let expired = Event::ParkExpired { run_id, by };
     if cx.send(reached).await && cx.send(expired).await {
         Flow::Memory(outcome)
     } else {

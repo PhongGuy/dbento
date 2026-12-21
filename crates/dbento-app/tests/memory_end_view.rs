@@ -1,9 +1,10 @@
 //! The results footer at the total memory cap: its words at every width, and after a memory end.
-use crate::support::{MANY, Opened, hover, label_of, opened, present, wait_real};
+use crate::support::{MANY, Opened, hover, label_of, launched, opened, present, wait_real};
 use dbento_app::results::{OwnLimit, own_pause};
 use dbento_app::results_pane::{auto_pause_short, expiry_note, expiry_tip, expiry_warns};
 use dbento_app::runner::{Event, ParkEnd};
 use dbento_app::tab_model::{AutoPause, Expiry};
+use dbento_core::RelationKind;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext, px, size};
 use std::time::Duration;
@@ -195,4 +196,41 @@ fn a_query_ended_at_its_auto_load_limit_names_it_and_offers_more_rows(cx: &mut T
         "no setting to raise"
     );
     assert!(has_tip(cx, &o, "footer-note"));
+}
+
+#[gpui_kit::test]
+fn a_browse_ended_at_its_row_ceiling_shows_the_end_not_the_pause(cx: &mut TestAppContext) {
+    let big = "CREATE TABLE big(id INTEGER PRIMARY KEY, v TEXT); \
+        WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 5000) \
+        INSERT INTO big SELECT x, 'v' FROM r;";
+    let o = launched(cx, big, "");
+    o.open_relation(cx, "big", RelationKind::Table);
+    let m = o.model(cx);
+    wait_real(cx, "the park at the cap", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    // The 1,000 rows parked at the cap are at the ceiling, so it ends there as the runner would.
+    m.update(cx, |m, cx| {
+        m.set_auto_load_rows(1_000);
+        let run_id = m.run_id();
+        m.apply(Event::ParkExpired {
+            run_id,
+            by: ParkEnd::AutoLoad(OwnLimit::Rows(1_000)),
+        });
+        m.cancel();
+        cx.notify();
+    });
+    wait_real(cx, "the end", |cx| {
+        m.read_with(cx, |m, _| m.continuation().is_some())
+    });
+    assert_eq!(
+        m.read_with(cx, |m, _| m.auto_load_paused(0)),
+        Some(AutoPause::Rows(1_000)),
+        "the ceiling still pauses it"
+    );
+    assert_eq!(
+        label_of(cx, o.win, "footer-note").as_deref(),
+        Some("Loading stopped at the auto-load limit of 1,000 rows")
+    );
+    assert!(!present(cx, o.win, "auto-load-paused"), "one reason, once");
 }

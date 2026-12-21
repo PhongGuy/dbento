@@ -3751,10 +3751,19 @@ impl Render for ResultsPane {
                 Some(StatementEnd::Stopped { .. }) => Some(("stopped".to_owned(), dim, None)),
                 _ => None,
             };
-            // A total pause after a memory end would repeat the note's reason, so only the note shows.
-            let pause = m
-                .auto_load_paused(ix)
-                .filter(|p| !(memory && matches!(p, AutoPause::Total { .. })));
+            // A pause for the reason the end already names would repeat the note, so only the
+            // note shows: a total pause after a memory end, or an own pause after its auto-load end.
+            let pause = m.auto_load_paused(ix).filter(|p| {
+                !matches!(
+                    (expired, p),
+                    (Some(Expiry::Memory), AutoPause::Total { .. })
+                        | (
+                            Some(Expiry::AutoLoad(OwnLimit::Rows(_))),
+                            AutoPause::Rows(_)
+                        )
+                        | (Some(Expiry::AutoLoad(OwnLimit::Memory)), AutoPause::Memory)
+                )
+            });
             // Only the total cap is the user's own setting to raise; the other pauses are not.
             let raise_total =
                 (memory || matches!(pause, Some(AutoPause::Total { .. }))).then(|| {

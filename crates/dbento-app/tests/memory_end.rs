@@ -1,11 +1,13 @@
 //! While the ledger is full, a result that would read on by itself ends there for memory.
 use crate::support::{
-    MANY, fixture, here, manual_cmd, next_event, pg_spec, run_cmd, spec, until_event,
+    MANY, fixture, here, manual_cmd, next_event, pg_spec, quiet, run_cmd, spec, until_event,
 };
-use dbento_app::results::ResultLedger;
+use dbento_app::results::{OwnLimit, ResultLedger};
 use dbento_app::runner::{
-    AppLimits, Command, Event, ParkEnd, Runner, RunnerTuning, StatementEnd, spawn_gated, spawn_on,
+    AppLimits, Command, DEFAULT_MAX_RESULT_BYTES, Event, ParkEnd, Runner, RunnerSpec, RunnerTuning,
+    StatementEnd, spawn_gated, spawn_on,
 };
+use dbento_app::tab_model::AUTO_LOAD_ROWS;
 use dbento_core::{TruncatedBy, TxnState};
 use std::time::Duration;
 
@@ -52,29 +54,26 @@ fn completed(seen: &[Event], rows: u64) -> bool {
         matches!(e, Event::StatementDone { end: StatementEnd::Complete(o), .. } if o.rows == rows)
     })
 }
-/// Asserts `seen` holds one memory end at `rows`, its three events in order, and that no
+/// Asserts `seen` holds one held end at `rows` for `by`, its three events in order, and that no
 /// statement is reported after it.
 #[track_caller]
-fn ended_for_memory(seen: &[Event], rows: u64) {
+fn ended_held(seen: &[Event], rows: u64, by: ParkEnd, truncated_by: TruncatedBy) {
     let at = (seen.iter().position(capped)).unwrap_or_else(|| panic!("no memory end: {seen:?}"));
     assert!(
         matches!(&seen[at], Event::ParkedAtCap { outcome: o, .. }
-            if o.rows == rows && o.truncated && o.truncated_by == Some(TruncatedBy::Bytes)),
+            if o.rows == rows && o.truncated && o.truncated_by == Some(truncated_by)),
         "{seen:?}"
     );
     assert!(
         matches!(
             seen[at + 1],
-            Event::ParkExpired {
-                run_id: 1,
-                by: ParkEnd::Memory
-            }
+            Event::ParkExpired { run_id: 1, by: b } if b == by
         ),
         "{seen:?}"
     );
     assert!(
         matches!(&seen[at + 2], Event::StatementDone { stmt: 0, end: StatementEnd::Truncated(o), .. }
-            if o.rows == rows && o.truncated_by == Some(TruncatedBy::Bytes)),
+            if o.rows == rows && o.truncated_by == Some(truncated_by)),
         "{seen:?}"
     );
     assert!(
@@ -84,6 +83,46 @@ fn ended_for_memory(seen: &[Event], rows: u64) {
         )),
         "the run ended with it: {seen:?}"
     );
+}
+
+#[track_caller]
+fn ended_for_memory(seen: &[Event], rows: u64) {
+    ended_held(seen, rows, ParkEnd::Memory, TruncatedBy::Bytes);
+}
+fn own(max_rows: Option<u64>, auto_load_rows: u64, max_result_bytes: u64) -> AppLimits {
+    AppLimits {
+        max_rows,
+        auto_load_rows,
+        max_result_bytes,
+        ..AppLimits::default()
+    }
+}
+fn run_with(sql: &str, limits: AppLimits, manual: bool) -> Command {
+    Command::Run {
+        run_id: 1,
+        sql: sql.into(),
+        limits,
+        confirm_writes: false,
+        params: dbento_core::ParamValues::default(),
+        manual,
+    }
+}
+/// Rows and heap of all batches in `seen`, then of the last one.
+fn sent(seen: &[Event]) -> (u64, u64, u64, u64) {
+    let mut out = (0, 0, 0, 0);
+    for e in seen {
+        if let Event::Batch { batch, .. } = e {
+            let (r, h) = (batch.len() as u64, batch.heap_bytes() as u64);
+            out = (out.0 + r, out.1 + h, r, h);
+        }
+    }
+    out
+}
+/// The `lite` fixture with an empty table `t`; keep the `Fx` alive for the test.
+fn lite_t() -> (crate::support::Fx, RunnerSpec) {
+    let fx = fixture("CREATE TABLE t(x);", "");
+    let spec = spec(&fx, "lite");
+    (fx, spec)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -393,4 +432,217 @@ async fn a_pull_during_the_read_ahead_at_a_full_ledger_parks_again() {
         "the Pull parks it again and gets its batch: {seen:?}"
     );
     ended_for_memory(&seen, (3000 + rows) as u64);
+}
+
+async fn row_ceiling_ends(spec: RunnerSpec, exact: bool) {
+    let r = spawn_gated(&here(), spec, tuned(200, 64), ResultLedger::new());
+    let ev = r.events();
+    r.send(run_with(
+        MANY,
+        own(Some(10_000), 3_000, DEFAULT_MAX_RESULT_BYTES),
+        false,
+    ));
+    let (mut seen, _) = until_event(&ev, paused).await;
+    seen.extend(until_event(&ev, run_done).await.0);
+    let (rows, _, last, _) = sent(&seen);
+    assert!(
+        rows >= 3_000 && rows - last < 3_000,
+        "ends at the batch reaching it: {rows}"
+    );
+    if exact {
+        assert_eq!(rows, 3072, "three batches of 1,024");
+    }
+    ended_held(
+        &seen,
+        rows,
+        ParkEnd::AutoLoad(OwnLimit::Rows(3_000)),
+        TruncatedBy::Rows,
+    );
+}
+
+async fn half_budget_ends(spec: RunnerSpec, exact: bool) {
+    // A first run weighs the whole result; the second's budget is that weight, so half of
+    // it falls past the first rows (at most two batches of 1,024) and before the end.
+    let probe = spawn_gated(&here(), spec.clone(), tuned(200, 64), ResultLedger::new());
+    let pev = probe.events();
+    probe.send(run_cmd(1, MANY, None));
+    let budget = sent(&until_event(&pev, run_done).await.0).1;
+    let r = spawn_gated(&here(), spec, tuned(200, 64), ResultLedger::new());
+    let ev = r.events();
+    r.send(run_with(
+        MANY,
+        own(Some(10_000), AUTO_LOAD_ROWS, budget),
+        false,
+    ));
+    let (mut seen, _) = until_event(&ev, paused).await;
+    seen.extend(until_event(&ev, run_done).await.0);
+    let (rows, heap, _, last) = sent(&seen);
+    assert!(
+        heap * 2 >= budget && rows < 5000,
+        "held at half: {heap} of {budget}"
+    );
+    if exact {
+        assert!((heap - last) * 2 < budget, "at the first batch reaching it");
+        assert_eq!(rows, 3072, "three batches of 1,024");
+    }
+    ended_held(
+        &seen,
+        rows,
+        ParkEnd::AutoLoad(OwnLimit::Memory),
+        TruncatedBy::Bytes,
+    );
+}
+
+async fn exempt_complete_past_the_ceiling(spec: RunnerSpec) {
+    let typed = format!("BEGIN; {MANY}");
+    for (sql, manual) in [(INSERT, false), (typed.as_str(), false), (MANY, true)] {
+        let r = spawn_gated(&here(), spec.clone(), tuned(100, 64), ResultLedger::new());
+        let ev = r.events();
+        r.send(run_with(
+            sql,
+            own(Some(10_000), 1_000, DEFAULT_MAX_RESULT_BYTES),
+            manual,
+        ));
+        let (seen, rows) = until_event(&ev, run_done).await;
+        assert!(seen.iter().any(paused), "{sql} paused first");
+        assert_eq!(rows, 5000, "{sql}");
+        assert!(completed(&seen, 5000), "{sql}: {seen:?}");
+        assert_eq!(expired(&seen), None, "{sql}");
+    }
+}
+
+async fn at_its_end_completes(spec: RunnerSpec) {
+    let r = spawn_gated(&here(), spec, tuned(50, 64), ResultLedger::new());
+    let ev = r.events();
+    let sql = MANY.replace("5000", "4000");
+    r.send(run_with(
+        &sql,
+        own(Some(10_000), 4_000, DEFAULT_MAX_RESULT_BYTES),
+        false,
+    ));
+    let (seen, _) = until_event(&ev, run_done).await;
+    assert!(
+        completed(&seen, 4000),
+        "the read ahead found the end: {seen:?}"
+    );
+    assert_eq!(expired(&seen), None, "no hold before the end");
+}
+
+async fn pg_t() -> (dbento_testkit::PgDb, tempfile::TempDir, RunnerSpec) {
+    let (db, dir, spec) = pg_spec("").await;
+    db.admin()
+        .await
+        .batch_execute("CREATE TABLE t(x int)")
+        .await
+        .unwrap();
+    (db, dir, spec)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_at_the_row_ceiling_ends_the_result_lite() {
+    let (_fx, spec) = lite_t();
+    row_ceiling_ends(spec, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_at_the_row_ceiling_ends_the_result_pg() {
+    let (_db, _dir, spec) = pg_t().await;
+    row_ceiling_ends(spec, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_at_half_the_budget_ends_the_result_lite() {
+    let (_fx, spec) = lite_t();
+    half_budget_ends(spec, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_at_half_the_budget_ends_the_result_pg() {
+    let (_db, _dir, spec) = pg_t().await;
+    half_budget_ends(spec, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_and_an_open_transaction_complete_past_the_ceiling_lite() {
+    let (_fx, spec) = lite_t();
+    exempt_complete_past_the_ceiling(spec).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_and_an_open_transaction_complete_past_the_ceiling_pg() {
+    let (_db, _dir, spec) = pg_t().await;
+    exempt_complete_past_the_ceiling(spec).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_at_its_end_completes_at_the_ceiling_lite() {
+    let (_fx, spec) = lite_t();
+    at_its_end_completes(spec).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_at_its_end_completes_at_the_ceiling_pg() {
+    let (_db, _dir, spec) = pg_t().await;
+    at_its_end_completes(spec).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_at_the_row_ceiling_parks_again() {
+    let fx = fixture("", "");
+    let r = spawn_gated(
+        &here(),
+        spec(&fx, "lite"),
+        tuned(1_000, 1),
+        ResultLedger::new(),
+    );
+    let ev = r.events();
+    r.send(run_with(
+        ENDLESS,
+        own(None, 4_096, DEFAULT_MAX_RESULT_BYTES),
+        false,
+    ));
+    until_event(&ev, paused).await;
+    blocked(&ev).await;
+    r.send(Command::Pull { run_id: 1 });
+    batch(&ev).await; // in the channel: 3,072 rows
+    batch(&ev).await; // being sent: 4,096, the ceiling
+    batch(&ev).await; // the Pull's
+    assert!(quiet(&ev).await, "parked again, not ended");
+    r.send(Command::Pull { run_id: 1 });
+    batch(&ev).await;
+    let (seen, rows) = until_event(&ev, run_done).await;
+    assert_eq!(rows, 0, "left alone, it ends after its idle wait");
+    ended_held(
+        &seen,
+        6 * 1024,
+        ParkEnd::AutoLoad(OwnLimit::Rows(4_096)),
+        TruncatedBy::Rows,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ceiling_at_the_row_cap_parks_there_and_fetch_all_runs_past_it() {
+    let fx = fixture("", "");
+    let r = spawn_gated(
+        &here(),
+        spec(&fx, "lite"),
+        tuned(50, 64),
+        ResultLedger::new(),
+    );
+    let ev = r.events();
+    r.send(run_with(
+        MANY,
+        own(Some(3_000), 3_000, DEFAULT_MAX_RESULT_BYTES),
+        false,
+    ));
+    let (_, rows) = until_event(&ev, capped).await;
+    assert_eq!(rows, 3000, "the read ahead met the cap, so it parks there");
+    assert!(quiet(&ev).await, "waiting for a Fetch, not ended");
+    r.send(Command::Fetch {
+        run_id: 1,
+        more: None,
+    });
+    let (seen, _) = until_event(&ev, run_done).await;
+    assert!(completed(&seen, 5000), "{seen:?}");
+    assert_eq!(expired(&seen), None);
 }
