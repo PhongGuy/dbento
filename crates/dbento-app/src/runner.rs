@@ -1905,8 +1905,10 @@ async fn run_script(
         // so the run's end reports it.
         let ended = failed || matches!(end, StatementEnd::Complete(_));
         done(stmt, end, plan.ran(&tally)).await;
-        // The stream borrows the script, whose state is read next.
+        // The stream borrows the script, whose state is read next. Its lock is gone with it, so
+        // a commit's release stops waiting on this read before the report goes out.
         drop(stream);
+        drop(parked);
         if ended {
             cx.report(script.transaction_state()).await;
         }
@@ -2644,9 +2646,14 @@ mod tests {
         ev: &async_channel::Receiver<Event>,
         file: &std::path::Path,
     ) {
-        while !ev.is_full() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let filled = async {
+            while !ev.is_full() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), filled)
+            .await
+            .expect("the closing event fills the slot within 20 s");
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(
             parks::holding(file),
