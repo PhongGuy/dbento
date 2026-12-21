@@ -468,3 +468,34 @@ fn reloading_a_postgres_conflict_rebaselines_it_so_the_next_save_applies(cx: &mu
     });
     assert_eq!((name.as_str(), left), ("mine", 0));
 }
+
+// `name` is untyped, so 5 stays a number; row 2 lets `wait_unlocked` write.
+const LOOSE: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name); \
+                     INSERT INTO t VALUES (1, 5), (2, 'x');";
+
+#[gpui_kit::test]
+fn a_reloaded_untyped_number_saves_as_a_number_without_a_second_conflict(cx: &mut TestAppContext) {
+    let fx = fixture(LOOSE, "");
+    let m = ready(cx, &fx, "t");
+    assert!(m.update(cx, |m, cx| m.stage_cell(0, 1, "6", cx)));
+    exec(&fx, "UPDATE t SET name = 7 WHERE id = 1");
+    assert!(m.update(cx, |m, cx| m.save(cx)));
+    wait_idle(cx, &m);
+    assert_eq!(
+        m.read_with(cx, |m, _| m.conflicts().to_vec()),
+        [GridRow::Loaded(0)]
+    );
+    wait_unlocked(cx, &fx);
+    reload(cx, &m);
+    m.read_with(cx, |m, _| {
+        assert_eq!(
+            m.fresh_at(GridRow::Loaded(0), 1),
+            Some(Fresh::Value(CellRef::Text("7")))
+        );
+    });
+    save_and_commit(cx, &m);
+    assert_eq!(
+        value_of(&fx, "t", "typeof(name) || ':' || name", 1),
+        "integer:6"
+    );
+}

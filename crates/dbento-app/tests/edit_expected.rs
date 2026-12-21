@@ -1,7 +1,10 @@
 //! A grid save sends the loaded values it staged against, so a row changed elsewhere since
 //! it loaded is refused instead of overwritten.
-use crate::support::{exec, fixture, ready, value_of, wait_idle, wait_unlocked};
+use crate::support::{
+    exec, fixture, ready, value_of, wait_idle, wait_prompt, wait_real, wait_unlocked,
+};
 use dbento_app::staged::GridRow;
+use dbento_app::tab_model::{SaveState, TabModel};
 use dbento_core::{Change, EditValue, RowKey, SortValue};
 use gpui_kit::TestAppContext;
 
@@ -135,4 +138,64 @@ fn a_deleted_untyped_row_expects_each_column_in_its_loaded_class(cx: &mut TestAp
             ],
         }]
     );
+}
+
+/// Waits until the save either settled or stopped at the commit prompt.
+fn settled(cx: &mut TestAppContext, m: &gpui_kit::Entity<TabModel>) {
+    wait_real(cx, "the save to settle or prompt", |cx| {
+        m.read_with(cx, |m, _| {
+            matches!(m.save_state(), SaveState::Idle | SaveState::Prompt)
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn an_untyped_number_edited_in_the_grid_is_saved_as_a_number(cx: &mut TestAppContext) {
+    let fx = fixture(U, "");
+    let m = ready(cx, &fx, "t");
+    assert!(m.update(cx, |m, cx| m.stage_cell(0, 1, "6", cx)));
+    assert!(m.update(cx, |m, cx| m.stage_cell(1, 1, "6", cx)));
+    assert!(m.update(cx, |m, cx| m.save(cx)));
+    wait_prompt(cx, &m);
+    m.update(cx, |m, cx| m.commit(cx));
+    wait_idle(cx, &m);
+    assert_eq!(
+        value_of(&fx, "t", "typeof(name) || ':' || name", 1),
+        "integer:6"
+    );
+    assert_eq!(
+        value_of(&fx, "t", "typeof(name) || ':' || name", 2),
+        "text:6"
+    );
+}
+
+#[gpui_kit::test]
+fn an_untyped_number_rewritten_elsewhere_as_text_conflicts(cx: &mut TestAppContext) {
+    let fx = fixture(U, "");
+    let m = ready(cx, &fx, "t");
+    assert!(m.update(cx, |m, cx| m.stage_cell(0, 1, "6", cx)));
+    exec(&fx, "UPDATE t SET name = '5' WHERE id = 1");
+    assert!(m.update(cx, |m, cx| m.save(cx)));
+    settled(cx, &m);
+    assert_eq!(
+        m.read_with(cx, |m, _| m.conflicts().to_vec()),
+        [GridRow::Loaded(0)]
+    );
+    wait_unlocked(cx, &fx);
+    assert_eq!(
+        value_of(&fx, "t", "typeof(name) || ':' || name", 1),
+        "text:5"
+    );
+}
+
+#[gpui_kit::test]
+fn a_delete_on_an_integer_keyed_table_commits_without_a_false_conflict(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let m = ready(cx, &fx, "t");
+    assert!(m.update(cx, |m, cx| m.delete_row(0, cx)));
+    assert!(m.update(cx, |m, cx| m.save(cx)));
+    wait_prompt(cx, &m);
+    m.update(cx, |m, cx| m.commit(cx));
+    wait_idle(cx, &m);
+    assert_eq!(fx.count("SELECT count(*) FROM t WHERE id = 1"), 0);
 }
