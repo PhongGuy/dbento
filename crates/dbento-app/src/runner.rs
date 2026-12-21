@@ -1834,6 +1834,7 @@ async fn run_script(
             park,
             budget: limits.max_result_bytes,
             life: limits.stream_life,
+            gated: writes == Writes::No && !open,
             started,
         };
         let mut tally = Tally::default();
@@ -2084,6 +2085,9 @@ struct Plan {
     budget: u64,
     /// How long the stream may stay open from its first pause; None: no limit.
     life: Option<Duration>,
+    /// A full ledger may end the stream. False for a write or inside an open transaction,
+    /// whose rows complete whatever is held.
+    gated: bool,
     started: Instant,
 }
 
@@ -2148,6 +2152,20 @@ async fn pump(stream: &mut ResultStream<'_>, cx: &Ctx<'_>, plan: &Plan, tally: &
         // Export is refused and any other command is dropped.
         loop {
             match cx.inbox.try_recv() {
+                // At a full ledger a Pull turns an automatic completion back into a park, so
+                // Fetch next fills on; one released or past its lifetime may not wait again.
+                Ok(Command::Pull { run_id })
+                    if run_id == cx.run_id
+                        && credit == Some(0)
+                        && automatic
+                        && plan.gated
+                        && cx.ledger.is_full() =>
+                {
+                    if !parked.is_some_and(Parked::is_released) && !tally.life_over() {
+                        (parks, automatic) = (true, false);
+                        credit = Some(1);
+                    }
+                }
                 // A Pull that beat the park is kept as its credit, so it is never lost.
                 Ok(Command::Pull { run_id }) if run_id == cx.run_id && credit == Some(0) => {
                     credit = Some(1)
@@ -2168,7 +2186,7 @@ async fn pump(stream: &mut ResultStream<'_>, cx: &Ctx<'_>, plan: &Plan, tally: &
         if parks && parked.is_some_and(Parked::is_released) {
             (parks, automatic) = (false, true);
         }
-        let full = automatic && cx.ledger.is_full();
+        let full = automatic && plan.gated && cx.ledger.is_full();
         // Both a park and an end for memory read one batch ahead, so a stream that is already
         // over ends normally.
         if (parks || full) && credit == Some(0) {
