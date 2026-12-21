@@ -140,11 +140,11 @@ pub enum BrowseError {
     /// The cursor does not fit the browse: the wrong kind for its sort, a key that does not
     /// name the identity columns in order, a NULL key part, a target without a stable key, an
     /// engine whose NULL placement is unknown, or, unsorted on an engine other than SQLite, a
-    /// key part with no literal.
+    /// key part with no literal. A key type that compares unlike its literal is `Unkeyable`.
     #[error("the browse cannot continue from this cursor by key")]
     Keyset,
-    /// A sort or key column's value cannot be written exactly into SQL, so the browse cannot
-    /// continue after it.
+    /// A sort or key column's value cannot be written exactly into SQL, or its type does not
+    /// compare like its literal, so the browse cannot continue after it.
     #[error("column {column} cannot continue by key")]
     Unkeyable {
         /// The sort or key column whose value was refused.
@@ -304,8 +304,8 @@ pub fn keyset_fits(target: &EditTarget, browse: &Browse) -> Result<(), BrowseErr
 
 /// The condition past the keyset: a sorted cursor on a sorted browse goes to
 /// [`sorted::sorted_condition`]; an unsorted one gives `(k1, k2) > (l1, l2)`, refused unless
-/// the target has a stable key and the key names its identity columns in order, each with a
-/// value [`key_literal`] can write.
+/// the target has a stable key and the key names its identity columns in order, each of a type
+/// that compares like its literal (off SQLite) and with a value [`key_literal`] can write.
 fn keyset_condition(
     target: &EditTarget,
     browse: &Browse,
@@ -321,6 +321,19 @@ fn keyset_condition(
     let named = pairs.iter().map(|(c, _)| c).eq(target.identity());
     if !target.stable_key() || !named {
         return Err(BrowseError::Keyset);
+    }
+    // A key whose order differs from how its literal compares (an ENUM sorts by position, a
+    // float's text rounds) would skip or repeat rows at the page break. SQLite judges each
+    // value by its stored class in `key_literal` instead, where a declared BLOB pages fine.
+    if target.engine() != Engine::Sqlite
+        && let Some(column) = target
+            .identity()
+            .iter()
+            .find(|k| !sorted::type_keyable(target, k))
+    {
+        return Err(BrowseError::Unkeyable {
+            column: column.clone(),
+        });
     }
     let literals = pairs
         .iter()

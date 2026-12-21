@@ -148,7 +148,7 @@ pub fn keyset_refusal(target: &EditTarget, column: &str) -> Option<BrowseError> 
 
 // A locator (rowid) is never refused; a column is refused when its values would not come back
 // from their literal as the engine compares them.
-fn type_keyable(target: &EditTarget, name: &str) -> bool {
+pub(super) fn type_keyable(target: &EditTarget, name: &str) -> bool {
     let Some(column) = target.column(name) else {
         return true;
     };
@@ -180,7 +180,8 @@ fn type_keyable(target: &EditTarget, name: &str) -> bool {
                 cast.starts_with("pg_catalog.") || PG_USER_TYPES_KEYABLE
             }
         }
-        // keyset_refusal stops these engines before any column is judged.
+        // keyset_refusal stops these engines before a sorted cursor; their unsorted keys
+        // compare like their literals.
         Engine::Mssql
         | Engine::Duckdb
         | Engine::Mongodb
