@@ -303,6 +303,7 @@ mod tab_menu;
 mod tab_model;
 mod tab_switch;
 mod tab_titles;
+mod table_release;
 mod table_restore;
 mod tabs;
 mod team_chip;

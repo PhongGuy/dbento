@@ -1,0 +1,103 @@
+//! A kit table that has been drawn is freed once its last handle goes, and the vendored
+//! gpui-component that makes it so stays in force until a kit release carries the fix.
+use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
+    TestAppContext, Window, div,
+};
+
+struct Rows;
+impl TableDelegate for Rows {
+    fn columns_count(&self, _: &App) -> usize {
+        1
+    }
+    fn rows_count(&self, _: &App) -> usize {
+        3
+    }
+    fn column(&self, _: usize, _: &App) -> Column {
+        Column::new("value", "Value")
+    }
+    fn render_td(
+        &mut self,
+        row: usize,
+        _: usize,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        div().child(row.to_string())
+    }
+}
+
+/// Draws its table while it holds one.
+struct Host {
+    table: Option<Entity<TableState<Rows>>>,
+}
+impl Render for Host {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .children(self.table.as_ref().map(DataTable::new))
+    }
+}
+
+#[gpui_kit::test]
+fn a_drawn_table_is_freed_once_its_host_lets_go(cx: &mut TestAppContext) {
+    crate::support::init(cx);
+    let (win, host) = crate::support::open_window(cx, Default::default(), |window, cx| {
+        let table = cx.new(|cx| TableState::new(Rows, window, cx).cell_selectable(true));
+        cx.new(|_| Host { table: Some(table) })
+    })
+    .unwrap();
+    cx.update_window(win, |_, w, cx| w.render_frame(cx))
+        .unwrap();
+    let weak = host.read_with(cx, |h, _| h.table.as_ref().map(Entity::downgrade).unwrap());
+    host.update(cx, |h, cx| {
+        h.table = None;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.update_window(win, |_, w, cx| {
+        w.refresh();
+        w.render_frame(cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        weak.upgrade().is_none(),
+        "the drawn table outlived its host"
+    );
+}
+
+/// The resolved gpui-component's version and whether it comes from a registry.
+fn locked_gpui_component() -> (String, bool) {
+    let lock = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"))
+        .expect("the workspace lock file");
+    let block = lock
+        .split("[[package]]")
+        .find(|b| b.lines().any(|l| l == "name = \"gpui-component\""))
+        .expect("gpui-component is locked");
+    let version = block
+        .lines()
+        .find_map(|l| l.strip_prefix("version = \""))
+        .and_then(|v| v.strip_suffix('"'))
+        .expect("a version line")
+        .to_owned();
+    let registry = block.lines().any(|l| l.starts_with("source = "));
+    (version, registry)
+}
+
+// Kit 1.1.0's own gpui-component never frees a drawn table; the vendored copy fixes that.
+#[test]
+fn the_vendored_gpui_component_is_still_the_one_resolved() {
+    let (version, registry) = locked_gpui_component();
+    let parts: Vec<u64> = version.split('.').map(|p| p.parse().unwrap()).collect();
+    assert!(
+        parts <= vec![1, 1, 0],
+        "gpui-component {version} is locked: re-check the kit fix and drop vendor/gpui-component"
+    );
+    assert!(
+        !(version == "1.1.0" && registry),
+        "vendor patch not applied: gpui-component 1.1.0 resolves from the registry"
+    );
+}
