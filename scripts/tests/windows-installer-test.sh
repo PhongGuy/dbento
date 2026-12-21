@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # What Linux can check of the Windows installer scripts, which only run on a Windows runner:
-# the build script parses, packages NSIS alone, from hostname.exe stubs under both binary names.
+# the build script parses, packages NSIS alone, from hostname.exe stubs under both binary names,
+# and the update scenario runs the installer with the in-app updater's switches.
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 BUILD=$ROOT/scripts/windows-installer-build.sh
@@ -23,6 +24,18 @@ test_build_script_packages_nsis_only() {
 
 test_path_test_exists() {
   [[ -f $TEST ]] || fail "no scripts/windows-installer-path-test.ps1"
+}
+
+# The update scenario must run the installer the way the in-app updater does, so its switches
+# are read from hand_off_installer and must match the scenario's, in order.
+test_update_scenario_uses_the_updaters_switches() {
+  local apply=$ROOT/crates/dbento-core/src/update/apply.rs want got
+  want=$(sed -n '/fn hand_off_installer/,/^}/{/let args = vec!\[/p}' "$apply" | { grep -oE 'OsString::from\("[^"]*"\)' || true; } \
+    | sed -E 's/OsString::from\("([^"]*)"\)/\1/' | tr '\n' ' ')
+  [[ -n $want ]] || { fail "no installer switches found in hand_off_installer"; return 0; }
+  [[ -f $TEST ]] || return 0
+  got=$(sed -n 's/^\$UpdaterArgs = @(\(.*\))$/\1/p' "$TEST" | { grep -oE "'[^']*'" || true; } | tr -d "'" | tr '\n' ' ')
+  [[ $got == "$want" ]] || fail "the update scenario's switches ($got) differ from hand_off_installer's ($want)"
 }
 
 for t in $(declare -F | awk '{print $3}' | grep '^test_'); do "$t"; done

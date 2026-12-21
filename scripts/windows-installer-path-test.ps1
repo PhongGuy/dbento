@@ -16,6 +16,9 @@ $MarkerName = 'PathEntry'
 $Root = Join-Path ($env:RUNNER_TEMP ?? [IO.Path]::GetTempPath()) 'dbento-path'
 if ($Root -match '[\s;%"]') { throw "the scenario folder $Root has a space, ';', '%' or a quote" }
 $Seed = 'C:\Seed\One;%SystemRoot%\x'
+# The switches hand_off_installer in crates/dbento-core/src/update/apply.rs runs the new
+# installer with; scripts/tests/windows-installer-test.sh keeps the two in step.
+$UpdaterArgs = @('/P', '/R')
 
 function New-State($Value, [Microsoft.Win32.RegistryValueKind]$Kind = 'ExpandString') {
   [pscustomobject]@{ Value = $Value; Kind = $Kind }
@@ -267,6 +270,19 @@ try {
     Install $dir '/P', '/ADDTOPATH'
     Assert-Path $after 'after the passive install'
     Assert-Marker ";$dir" 'after the passive install'
+  }
+
+  # The updater's passive install skips the reinstall page, so the old uninstaller never runs.
+  Scenario 'an in-app update keeps the PATH entry and the marker' {
+    $dir = New-InstallDir
+    Set-PathState (New-State 'C:\Seed\One')
+    Install $dir '/S', '/ADDTOPATH'
+    $after = Get-PathState
+    Invoke-Setup $Installer ((@($UpdaterArgs) + "/D=$dir") -join ' ')
+    Assert-Path $after 'after the update'
+    Assert-Marker ";$dir" 'after the update'
+    Uninstall $dir
+    Assert-Path (New-State 'C:\Seed\One') 'after uninstall'
   }
 
   Scenario 'installing to A and then to B leaves only B' {
