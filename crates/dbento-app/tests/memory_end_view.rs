@@ -1,5 +1,6 @@
 //! The results footer at the total memory cap: its words at every width, and after a memory end.
 use crate::support::{MANY, Opened, hover, label_of, opened, present, wait_real};
+use dbento_app::results::{OwnLimit, own_pause};
 use dbento_app::results_pane::{auto_pause_short, expiry_note, expiry_tip, expiry_warns};
 use dbento_app::runner::{Event, ParkEnd};
 use dbento_app::tab_model::{AutoPause, Expiry};
@@ -8,6 +9,9 @@ use gpui_kit::{AppContext as _, TestAppContext, px, size};
 use std::time::Duration;
 
 const NOTE: &str = "Loading stopped: open results reached the memory limit";
+const ROWS_NOTE: &str = "Loading stopped at the auto-load limit of 500,000 rows";
+const HALF_NOTE: &str = "Loading stopped at half the memory budget";
+const OWN_TIP: &str = "Past this limit, rows load only when asked for before the result goes idle.";
 
 fn parked(cx: &mut TestAppContext) -> Opened {
     let o = opened(cx, "", "", 0);
@@ -130,4 +134,65 @@ fn a_per_result_pause_has_a_tooltip_at_the_middle_level(cx: &mut TestAppContext)
     });
     to_the_middle_level(cx, &o);
     assert!(has_tip(cx, &o, "auto-load-paused"));
+}
+
+#[test]
+fn the_own_pause_names_the_ceiling_before_half_the_budget() {
+    assert_eq!(own_pause(999, 0, 1_000, 100), None);
+    assert_eq!(own_pause(1_000, 0, 1_000, 100), Some(OwnLimit::Rows(1_000)));
+    assert_eq!(
+        own_pause(1_000, 50, 1_000, 100),
+        Some(OwnLimit::Rows(1_000))
+    );
+    assert_eq!(own_pause(0, 49, 1_000, 100), None);
+    assert_eq!(own_pause(0, 50, 1_000, 100), Some(OwnLimit::Memory));
+    assert_eq!(
+        own_pause(0, u64::MAX, 1_000, u64::MAX),
+        Some(OwnLimit::Memory)
+    );
+}
+
+#[test]
+fn the_auto_load_texts_name_the_limit() {
+    let rows = Expiry::AutoLoad(OwnLimit::Rows(500_000));
+    let half = Expiry::AutoLoad(OwnLimit::Memory);
+    assert_eq!(expiry_note(rows), ROWS_NOTE);
+    assert_eq!(expiry_note(half), HALF_NOTE);
+    for by in [rows, half] {
+        assert_eq!(expiry_tip(by).as_deref(), Some(OWN_TIP));
+        assert!(expiry_warns(by));
+    }
+}
+
+#[gpui_kit::test]
+fn a_query_ended_at_its_auto_load_limit_names_it_and_offers_more_rows(cx: &mut TestAppContext) {
+    let o = parked(cx);
+    let m = o.model(cx);
+    m.update(cx, |m, cx| {
+        let run_id = m.run_id();
+        m.apply(Event::ParkExpired {
+            run_id,
+            by: ParkEnd::AutoLoad(OwnLimit::Rows(500_000)),
+        });
+        m.cancel();
+        cx.notify();
+    });
+    wait_real(cx, "the end", |cx| {
+        m.read_with(cx, |m, _| {
+            !m.running() && m.results()[0].store.end().is_some()
+        })
+    });
+    assert_eq!(
+        label_of(cx, o.win, "footer-note").as_deref(),
+        Some(ROWS_NOTE)
+    );
+    assert!(
+        present(cx, o.win, "run-again"),
+        "a later run may load past it"
+    );
+    assert!(
+        !present(cx, o.win, "auto-pause-raise-limit"),
+        "no setting to raise"
+    );
+    assert!(has_tip(cx, &o, "footer-note"));
 }

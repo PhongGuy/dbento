@@ -64,7 +64,7 @@ use crate::result_body::{
     ErrorView, ResultBody, body_subject, changed_rows, code_label, dml_text, empty_text,
     error_copy_text, error_view_timed, jump_target, result_body,
 };
-use crate::results::ResultStore;
+use crate::results::{OwnLimit, ResultStore};
 use crate::runner::{PARK_AT_CAP, StatementEnd, StopReason};
 use crate::sidebar::Sidebar;
 use crate::smooth_scroll::{self, Animator};
@@ -390,10 +390,16 @@ pub fn expiry_note(by: Expiry) -> String {
         Expiry::Counted => "Stream closed for the count".into(),
         Expiry::Lifetime(d) => format!("Stream closed after {} open", lifetime_text(d)),
         Expiry::Memory => "Loading stopped: open results reached the memory limit".into(),
+        Expiry::AutoLoad(OwnLimit::Rows(n)) => format!(
+            "Loading stopped at the auto-load limit of {} rows",
+            group_digits(n)
+        ),
+        Expiry::AutoLoad(OwnLimit::Memory) => "Loading stopped at half the memory budget".into(),
     }
 }
 
-/// The `footer-note` tooltip for a close that needs explaining: one by lifetime or by memory.
+/// The `footer-note` tooltip for a close that needs explaining: one by lifetime, by memory or
+/// at an auto-load limit.
 pub fn expiry_tip(by: Expiry) -> Option<String> {
     match by {
         Expiry::Lifetime(d) => Some(format!(
@@ -402,6 +408,9 @@ pub fn expiry_tip(by: Expiry) -> Option<String> {
             lifetime_text(d)
         )),
         Expiry::Memory => Some("Close other results or raise the limit, then run again.".into()),
+        Expiry::AutoLoad(_) => Some(
+            "Past this limit, rows load only when asked for before the result goes idle.".into(),
+        ),
         Expiry::Idle
         | Expiry::StatementTimeout
         | Expiry::Released
@@ -418,7 +427,8 @@ pub fn expiry_warns(by: Expiry) -> bool {
         | Expiry::StatementTimeout
         | Expiry::Released
         | Expiry::Lifetime(_)
-        | Expiry::Memory => true,
+        | Expiry::Memory
+        | Expiry::AutoLoad(_) => true,
     }
 }
 
@@ -3713,22 +3723,20 @@ impl Render for ResultsPane {
                 _ => None,
             };
             // A memory end names its cause even on a browse that continues, and its remedy is
-            // the memory limit, never more rows.
+            // the memory limit, never more rows. An auto-load end names its limit the same way,
+            // but keeps the usual remedies, as there is no setting of its own to raise.
             let memory = matches!(expired, Some(Expiry::Memory));
+            let named = expired.filter(|by| matches!(by, Expiry::Memory | Expiry::AutoLoad(_)));
             // An expired browse continues in place, so its footer offers that instead of a note.
             let continuing = (ix == 0)
                 .then(|| m.continuation())
                 .flatten()
                 .and(m.run_limits().max_rows);
             let note = match r.store.end() {
-                _ if continuing.is_some() && !memory => {
+                _ if continuing.is_some() && named.is_none() => {
                     Some((MORE_ROWS_RELEASED.to_owned(), dim, None))
                 }
-                _ if memory => Some((
-                    expiry_note(Expiry::Memory),
-                    warning,
-                    expiry_tip(Expiry::Memory),
-                )),
+                _ if named.is_some() => named.map(|by| (expiry_note(by), warning, expiry_tip(by))),
                 Some(StatementEnd::Truncated(_)) if expired.is_some() => expired.map(|by| {
                     let color = if expiry_warns(by) { warning } else { dim };
                     (expiry_note(by), color, expiry_tip(by))

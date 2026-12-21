@@ -34,7 +34,7 @@ use crate::link::{self, ConnectCause, ConnectFailure, fix_hint};
 use crate::object_view::{PREVIEW_BYTES, Preview};
 use crate::objects::{ObjectItem, object_error_text};
 use crate::parks::{self, Parked};
-use crate::results::ResultLedger;
+use crate::results::{AUTO_LOAD_ROWS, OwnLimit, ResultLedger};
 use crate::ssh::{self, not_trusted, ssh_hint, unknown_key};
 use crate::txn::{COMMIT_UNKNOWN, NOTHING_OPEN, TxnTrack};
 
@@ -399,6 +399,8 @@ pub enum ParkEnd {
     Lifetime(Duration),
     /// Open results reached the total memory cap while nobody asked for more rows.
     Memory,
+    /// The result reached one of its own auto-load limits while nobody asked for more rows.
+    AutoLoad(OwnLimit),
 }
 
 /// Why a statement's stream was cut short.
@@ -435,6 +437,12 @@ pub struct AppLimits {
     pub max_result_bytes: u64,
     /// How long a paused stream may stay open from its first pause; None: no limit.
     pub stream_life: Option<Duration>,
+    /// Rows past which the result no longer loads by itself.
+    pub auto_load_rows: u64,
+    /// Rows the result already holds before this run's rows append to it.
+    pub base_rows: u64,
+    /// Batch heap the result already holds before this run's rows append to it.
+    pub base_bytes: u64,
 }
 
 impl Default for AppLimits {
@@ -443,6 +451,9 @@ impl Default for AppLimits {
             max_rows: Some(1_000),
             max_result_bytes: DEFAULT_MAX_RESULT_BYTES,
             stream_life: Some(DEFAULT_STREAM_LIFE),
+            auto_load_rows: AUTO_LOAD_ROWS,
+            base_rows: 0,
+            base_bytes: 0,
         }
     }
 }
