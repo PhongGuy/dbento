@@ -68,7 +68,7 @@ fn lite() -> EditTarget {
         Engine::Sqlite,
         "main",
         vec![
-            col("id", "INTEGER", true),
+            col("id", "INTEGER", false),
             col("title", "TEXT", true),
             col("pic", "BLOB", true),
             col("loose", "", true),
@@ -921,7 +921,7 @@ fn a_flagged_key_breaks_the_ties_of_another_column_by_its_bytes() {
     );
     assert_eq!(
         sql(&t, &after("v", true, num("1"), &key)),
-        "SELECT *\nFROM main.t\nWHERE ((v, k COLLATE BINARY) < (1, 'a') OR v IS NULL)\nORDER BY v DESC, k COLLATE BINARY DESC"
+        "SELECT *\nFROM main.t\nWHERE ((v, k COLLATE BINARY) < (1, 'a') OR v IS NULL)\nORDER BY v DESC, k COLLATE BINARY DESC NULLS FIRST"
     );
 }
 
@@ -935,7 +935,7 @@ fn a_sort_on_a_flagged_key_repeats_it_as_the_tiebreak() {
     );
     assert_eq!(
         sql(&t, &after("k", true, txt("a"), &key)),
-        "SELECT *\nFROM main.t\nWHERE ((k, k COLLATE BINARY) < ('a', 'a') OR k IS NULL)\nORDER BY k DESC, k COLLATE BINARY DESC"
+        "SELECT *\nFROM main.t\nWHERE ((k, k COLLATE BINARY) < ('a', 'a') OR k IS NULL)\nORDER BY k DESC, k COLLATE BINARY DESC NULLS FIRST"
     );
 }
 
@@ -947,4 +947,103 @@ fn a_sort_on_a_flagged_key_needs_that_key_in_its_cursor() {
         assert_eq!(browse_sql(&t, &b), Err(BrowseError::Keyset), "{key:?}");
         assert_eq!(keyset_fits(&t, &b), Err(BrowseError::Keyset), "{key:?}");
     }
+}
+
+/// A SQLite table keyed by `keys`, each `(name, nullable)`, with an unkeyed column `v`.
+fn lite_keyed(keys: &[(&str, bool)]) -> EditTarget {
+    let mut columns: Vec<EditColumn> = keys.iter().map(|(n, null)| col(n, "TEXT", *null)).collect();
+    columns.push(col("v", "INTEGER", true));
+    let names: Vec<&str> = keys.iter().map(|(n, _)| *n).collect();
+    target(Engine::Sqlite, "main", columns, &names, &[])
+}
+fn order_of(t: &EditTarget, b: &Browse) -> String {
+    let sql = sql(t, b);
+    sql.rsplit_once("ORDER BY ").expect("an order").1.to_owned()
+}
+fn sorted_on(column: &str, descending: bool) -> Browse {
+    Browse::new(None, Some(Sort::new(column, descending)))
+}
+
+#[test]
+fn a_descending_sqlite_tiebreak_puts_null_keys_first() {
+    let t = lite_keyed(&[("k", true)]);
+    assert_eq!(
+        order_of(&t, &sorted_on("v", true)),
+        "v DESC, k DESC NULLS FIRST"
+    );
+    assert_eq!(
+        sql(&t, &after("v", true, num("1"), &[("k", txt("a"))])),
+        "SELECT *\nFROM main.t\nWHERE ((v, k) < (1, 'a') OR v IS NULL)\nORDER BY v DESC, k DESC NULLS FIRST"
+    );
+    assert_eq!(order_of(&t, &sorted_on("v", false)), "v ASC, k ASC");
+    assert_eq!(order_of(&t, &Browse::default()), "k ASC");
+    assert_eq!(order_of(&t, &sorted_on("k", true)), "k DESC");
+}
+
+#[test]
+fn only_the_nullable_part_of_a_composite_key_puts_nulls_first() {
+    let t = lite_keyed(&[("a", false), ("b", true)]);
+    assert_eq!(
+        order_of(&t, &sorted_on("v", true)),
+        "v DESC, a DESC, b DESC NULLS FIRST"
+    );
+    assert_eq!(
+        order_of(&t, &sorted_on("a", true)),
+        "a DESC, b DESC NULLS FIRST"
+    );
+    assert_eq!(order_of(&t, &sorted_on("v", false)), "v ASC, a ASC, b ASC");
+}
+
+#[test]
+fn keys_that_cannot_be_null_keep_their_plain_descending_term() {
+    let t = lite_keyed(&[("k", false)]);
+    assert_eq!(order_of(&t, &sorted_on("v", true)), "v DESC, k DESC");
+    assert_eq!(
+        order_of(&lite_plain(), &sorted_on("a", true)),
+        "a DESC, rowid DESC"
+    );
+}
+
+#[test]
+fn a_nullable_flagged_key_orders_by_its_bytes_with_nulls_first() {
+    let t = lite_flagged();
+    assert_eq!(
+        order_of(&t, &sorted_on("v", true)),
+        "v DESC, k COLLATE BINARY DESC NULLS FIRST"
+    );
+    assert_eq!(
+        order_of(&t, &sorted_on("k", true)),
+        "k DESC, k COLLATE BINARY DESC NULLS FIRST"
+    );
+}
+
+#[test]
+fn other_engines_never_write_nulls_first() {
+    for engine in [Engine::Postgres, Engine::Mysql] {
+        let t = target(
+            engine,
+            "s",
+            vec![col("k", "text", true), col("v", "int", true)],
+            &["k"],
+            &[],
+        );
+        assert!(
+            !order_of(&t, &sorted_on("v", true)).contains("NULLS"),
+            "{engine:?}"
+        );
+    }
+}
+
+#[test]
+fn a_descending_sort_on_a_nullable_only_key_continues_into_its_nulls() {
+    let t = lite_keyed(&[("k", true)]);
+    let key = [("k", txt("a"))];
+    assert_eq!(
+        sql(&t, &after("k", true, txt("a"), &key)),
+        "SELECT *\nFROM main.t\nWHERE (k < 'a' OR k IS NULL)\nORDER BY k DESC"
+    );
+    assert_eq!(
+        sql(&t, &after("k", false, txt("a"), &key)),
+        "SELECT *\nFROM main.t\nWHERE (k > 'a')\nORDER BY k ASC"
+    );
 }

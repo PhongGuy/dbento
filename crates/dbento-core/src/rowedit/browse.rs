@@ -210,7 +210,7 @@ pub fn browse_sql(target: &EditTarget, browse: &Browse) -> Result<String, Browse
             .iter()
             .filter(|k| sorted.is_none_or(|s| target.breaks_ties(k, s)))
         {
-            order.push(format!("{} {dir}", target.key_term(key)));
+            order.push(target.key_order(key, dir));
         }
     }
     if !order.is_empty() {

@@ -66,7 +66,7 @@ async fn sqlite_browses_end_their_order_with_the_key() {
     );
     assert_eq!(
         browse_sql(&pair, &sorted("b", true)).unwrap(),
-        "SELECT *\nFROM main.pair\nORDER BY b DESC, a DESC"
+        "SELECT *\nFROM main.pair\nORDER BY b DESC, a DESC NULLS FIRST"
     );
     assert_eq!(
         browse_sql(&plain, &Browse::default()).unwrap(),

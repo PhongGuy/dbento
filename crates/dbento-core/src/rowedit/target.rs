@@ -207,6 +207,18 @@ impl EditTarget {
         }
     }
 
+    /// Key column `name` as a tiebreak of the browse order, in `dir` (`ASC` or `DESC`). SQLite
+    /// sorts NULL smallest, so a descending tiebreak on a key that may hold NULL puts NULLs first,
+    /// as ascending does, and the continuation past a non-NULL key cannot skip them.
+    pub(crate) fn key_order(&self, name: &str, dir: &str) -> String {
+        let nullable = self.column(name).is_some_and(|c| c.meta().nullable());
+        if self.engine == Engine::Sqlite && dir == "DESC" && nullable {
+            format!("{} {dir} NULLS FIRST", self.key_term(name))
+        } else {
+            format!("{} {dir}", self.key_term(name))
+        }
+    }
+
     /// Whether key column `key` still separates rows tied on `sort`: every other column does,
     /// and the sort column itself only when its collation could merge two keys.
     pub(crate) fn breaks_ties(&self, key: &str, sort: &str) -> bool {
