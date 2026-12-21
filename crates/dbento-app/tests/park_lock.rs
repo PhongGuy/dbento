@@ -113,6 +113,28 @@ fn a_commit_lets_another_tab_paused_on_its_first_rows_load_to_its_end(cx: &mut T
 }
 
 #[gpui_kit::test]
+fn a_commit_lets_another_tab_paused_with_no_row_cap_load_to_its_end(cx: &mut TestAppContext) {
+    let fx = fixture(TABLES, "");
+    let reader = browsing(cx, &fx, "big", slow_idle(), "");
+    reader.update(cx, |m, _| m.set_max_rows(None));
+    wait_real(cx, "the other tab paused", |cx| {
+        reader.read_with(cx, |m, _| m.paused().is_some())
+    });
+    let writer = second(cx, &fx, "t");
+    assert_eq!(commit_one(cx, &writer), None);
+    assert_eq!(value_of(&fx, "t", "name", 1), "z");
+    wait_real(cx, "the other tab's rows", |cx| {
+        reader.read_with(cx, |m, _| {
+            matches!(m.results()[0].store.end(), Some(StatementEnd::Complete(_)))
+        })
+    });
+    assert_eq!(
+        reader.read_with(cx, |m, _| m.results()[0].store.rows()),
+        5000
+    );
+}
+
+#[gpui_kit::test]
 fn a_commit_leaves_a_park_on_another_file_alone(cx: &mut TestAppContext) {
     let other = fixture(TABLES, "");
     let reader = browsing(cx, &other, "big", slow_idle(), "");
