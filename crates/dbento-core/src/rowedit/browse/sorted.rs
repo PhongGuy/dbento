@@ -277,13 +277,19 @@ pub(crate) fn sorted_condition(
         None if cols.is_empty() || not_null => return Err(BrowseError::Keyset),
         x => x,
     };
+    // Postgres sorts NULLs as the largest value, SQLite and MySQL as the smallest.
+    let nulls_after = (engine == Engine::Postgres) != sort.descending;
+    // A sort on the only key column still owes the NULL keys sorted after the cursor; a cursor
+    // on one of those is refused above, so the page past it never skips the rest.
     if cols.is_empty()
         && let Some(x) = &x
     {
-        return Ok(format!("({a} {op} {x})"));
+        return Ok(if nulls_after && !not_null {
+            format!("({a} {op} {x} OR {a} IS NULL)")
+        } else {
+            format!("({a} {op} {x})")
+        });
     }
-    // Postgres sorts NULLs as the largest value, SQLite and MySQL as the smallest.
-    let nulls_after = (engine == Engine::Postgres) != sort.descending;
     let t = |c: &[String], v: &[String]| tuple_cmp(form, c, v, op);
     Ok(match x {
         Some(x) => {
