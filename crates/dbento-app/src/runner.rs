@@ -1814,8 +1814,8 @@ async fn run_script(
         };
         let writes = pending.classification().writes;
         let gated = writes == Writes::No && !open;
-        // A last read that may pause registers for a commit's release, capped or not; a read
-        // inside an open transaction does not, since the transaction holds the lock anyway.
+        // A last read that may pause registers for a commit's release, capped or not; an
+        // unlimited read inside an open transaction does not, since the transaction holds the lock.
         let registers = last && writes == Writes::No && (park || gated);
         let started = Instant::now(); // the wait for an answer is not statement time
         cx.send(Event::Executing {
