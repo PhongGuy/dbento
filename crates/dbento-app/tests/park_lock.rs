@@ -144,3 +144,40 @@ fn a_lock_held_outside_the_app_fails_the_commit_and_says_who_may_hold_it(cx: &mu
     drop(rows);
     assert_eq!(value_of(&fx, "t", "name", 1), "b");
 }
+
+#[gpui_kit::test]
+fn a_commit_ends_another_tab_paused_at_the_memory_limit(cx: &mut TestAppContext) {
+    // Too long for the reader's worker to reach the end while it reads ahead, so its statement
+    // still holds the file's shared lock when it is ended for memory.
+    let fx = fixture(
+        &format!(
+            "{TABLES} CREATE TABLE huge(id INTEGER PRIMARY KEY, v TEXT); \
+             WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 50000) \
+             INSERT INTO huge SELECT x, 'v' FROM r;"
+        ),
+        "",
+    );
+    let reader = browsing(cx, &fx, "huge", slow_idle(), "");
+    reader.update(cx, |m, _| {
+        m.set_max_rows(Some(100_000));
+        m.set_total_cap(Some(1));
+    });
+    wait_real(cx, "the other tab paused", |cx| {
+        reader.read_with(cx, |m, _| m.paused().is_some())
+    });
+    let writer = second(cx, &fx, "t");
+    assert_eq!(commit_one(cx, &writer), None);
+    assert_eq!(value_of(&fx, "t", "name", 1), "z");
+    wait_real(cx, "the other tab's end", |cx| {
+        reader.read_with(cx, |m, _| m.continuation().is_some())
+    });
+    reader.read_with(cx, |m, _| {
+        assert_eq!(
+            m.cap_view(0),
+            Some(CapView::Ended {
+                expired: Some(Expiry::Memory)
+            })
+        );
+        assert_eq!(m.results()[0].store.rows(), 2048, "only its first rows");
+    });
+}

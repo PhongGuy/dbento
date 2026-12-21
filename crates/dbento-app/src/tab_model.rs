@@ -5005,7 +5005,12 @@ impl TabModel {
     /// Spawns a runner and the pump that feeds its events back. Storing the pump means a
     /// replaced runner's pump is dropped with it and never touches a later run.
     fn start_runner(&mut self, cx: &mut Context<Self>) {
-        let runner = runner::spawn_tuned(&tokio_bridge::handle(cx), self.spec.clone(), self.tuning);
+        let runner = runner::spawn_gated(
+            &tokio_bridge::handle(cx),
+            self.spec.clone(),
+            self.tuning,
+            self.ledger.clone(),
+        );
         let events = runner.events();
         self.pump = Some(cx.spawn(async move |this, cx| {
             // Apply everything queued in one update so a burst of batches renders once.

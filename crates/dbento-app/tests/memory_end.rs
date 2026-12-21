@@ -1,10 +1,10 @@
 //! While the ledger is full, a result that would read on by itself ends there for memory.
-use crate::support::{MANY, fixture, here, next_event, run_cmd, spec, until_event};
+use crate::support::{MANY, fixture, here, manual_cmd, next_event, run_cmd, spec, until_event};
 use dbento_app::results::ResultLedger;
 use dbento_app::runner::{
-    AppLimits, Command, Event, ParkEnd, RunnerTuning, StatementEnd, spawn_gated,
+    AppLimits, Command, Event, ParkEnd, Runner, RunnerTuning, StatementEnd, spawn_gated, spawn_on,
 };
-use dbento_core::TruncatedBy;
+use dbento_core::{TruncatedBy, TxnState};
 use std::time::Duration;
 
 fn tuned(idle_ms: u64, events_capacity: usize) -> RunnerTuning {
@@ -277,4 +277,71 @@ async fn a_pull_past_the_lifetime_does_not_park_a_full_result_again() {
     let (seen, rows) = until_event(&ev, run_done).await;
     assert_eq!(rows, 2048);
     ended_for_memory(&seen, 4096);
+}
+
+/// A second session on `fx`'s file that writes a row and asks to commit it, which asks every
+/// parked read of that file to let go.
+async fn committing(fx: &crate::support::Fx) -> Runner {
+    let w = spawn_on(&here(), spec(fx, "lite"));
+    let ev = w.events();
+    w.send(manual_cmd(9, "INSERT INTO t VALUES (1)", false));
+    until_event(&ev, |e| matches!(e, Event::RunDone { run_id: 9 })).await;
+    w.send(Command::Commit);
+    w
+}
+
+/// Asserts the commit `committing` asked for went through.
+async fn committed(w: &Runner) {
+    let (seen, _) = until_event(&w.events(), |e| {
+        matches!(
+            e,
+            Event::Transaction {
+                state: TxnState::Idle,
+                ..
+            } | Event::TransactionFailed { .. }
+        )
+    })
+    .await;
+    assert!(
+        matches!(seen.last(), Some(Event::Transaction { .. })),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_early_release_still_delivers_the_first_rows() {
+    let fx = fixture("CREATE TABLE t(x);", "");
+    let r = spawn_gated(&here(), spec(&fx, "lite"), tuned(60_000, 1), full());
+    let ev = r.events();
+    r.send(run_cmd(1, MANY, Some(10_000)));
+    until_event(&ev, |e| matches!(e, Event::StatementStarted { .. })).await;
+    // Blocked on its second batch, so it is released before it could park.
+    blocked(&ev).await;
+    let w = committing(&fx).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (seen, rows) = until_event(&ev, run_done).await;
+    assert_eq!(rows, 2048);
+    ended_for_memory(&seen, 2048);
+    committed(&w).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_never_cuts_a_running_fetch_all() {
+    let fx = fixture("CREATE TABLE t(x);", "");
+    let r = spawn_gated(&here(), spec(&fx, "lite"), tuned(60_000, 1), full());
+    let ev = r.events();
+    r.send(run_cmd(1, MANY, Some(1_000)));
+    until_event(&ev, capped).await;
+    r.send(Command::Fetch {
+        run_id: 1,
+        more: None,
+    });
+    blocked(&ev).await;
+    let w = committing(&fx).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (seen, rows) = until_event(&ev, run_done).await;
+    assert_eq!(rows, 4000);
+    assert!(completed(&seen, 5000), "{seen:?}");
+    assert_eq!(expired(&seen), None);
+    committed(&w).await;
 }
