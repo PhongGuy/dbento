@@ -1,5 +1,7 @@
 //! While the ledger is full, a result that would read on by itself ends there for memory.
-use crate::support::{MANY, fixture, here, manual_cmd, next_event, run_cmd, spec, until_event};
+use crate::support::{
+    MANY, fixture, here, manual_cmd, next_event, pg_spec, run_cmd, spec, until_event,
+};
 use dbento_app::results::ResultLedger;
 use dbento_app::runner::{
     AppLimits, Command, Event, ParkEnd, Runner, RunnerTuning, StatementEnd, spawn_gated, spawn_on,
@@ -344,4 +346,51 @@ async fn a_release_never_cuts_a_running_fetch_all() {
     assert!(completed(&seen, 5000), "{seen:?}");
     assert_eq!(expired(&seen), None);
     committed(&w).await;
+}
+
+/// 5,000 rows that stop before rows 3,000 and 3,001 until the test frees advisory lock x. The
+/// notice flushes the rows before the stop, so the runner has them all while it waits.
+const GATED: &str = "CREATE FUNCTION gate(x int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN \
+    IF x IN (3000, 3001) THEN RAISE NOTICE 'gate %', x; PERFORM pg_advisory_lock(x); END IF; \
+    RETURN x; END $$; CREATE VIEW gated AS SELECT gate(x) AS x FROM generate_series(1, 5000) x";
+
+/// Reads events until `want` rows in all have come, and asserts no more did.
+async fn rows_reach(ev: &async_channel::Receiver<Event>, got: &mut usize, want: usize) {
+    while *got < want {
+        if let Event::Batch { batch, .. } = next_event(ev).await {
+            *got += batch.len();
+        }
+    }
+    assert_eq!(*got, want, "the stream stops at exactly row {want}");
+}
+
+// A current-thread runtime moves the runner only while the test awaits, and each of its turns
+// runs on until it waits: once a batch is seen, the runner already waits on its next read.
+#[tokio::test]
+async fn a_pull_during_the_read_ahead_at_a_full_ledger_parks_again() {
+    let (db, _dir, spec) = pg_spec("").await;
+    let holder = db.admin().await;
+    holder.batch_execute(GATED).await.unwrap();
+    let lock = "SELECT pg_advisory_lock(3000), pg_advisory_lock(3001)";
+    holder.batch_execute(lock).await.unwrap();
+    let ledger = ResultLedger::new();
+    let r = spawn_gated(&here(), spec, tuned(50, 1024), ledger.clone());
+    let ev = r.events();
+    r.send(run_cmd(1, "SELECT x FROM gated", None));
+    // Past the idle wait the completion sends all 2,999 rows, then waits on row 3,000.
+    let mut got = 0;
+    rows_reach(&ev, &mut got, 2999).await;
+    ledger.set_cap(Some(0));
+    let free = |x: u32| format!("SELECT pg_advisory_unlock({x})");
+    holder.batch_execute(&free(3000)).await.unwrap();
+    // Row 3,000 goes out alone; the read ahead before a memory end now waits on row 3,001.
+    rows_reach(&ev, &mut got, 3000).await;
+    r.send(Command::Pull { run_id: 1 });
+    holder.batch_execute(&free(3001)).await.unwrap();
+    let (seen, rows) = until_event(&ev, run_done).await;
+    assert!(
+        rows > 0,
+        "the Pull parks it again and gets its batch: {seen:?}"
+    );
+    ended_for_memory(&seen, (3000 + rows) as u64);
 }

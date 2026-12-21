@@ -2202,6 +2202,11 @@ async fn pump(stream: &mut ResultStream<'_>, cx: &Ctx<'_>, plan: &Plan, tally: &
                     },
                     Err(e) => return failed(e, cx).await,
                 }
+                // The inbox is read again before a memory end, so a Pull sent during the read
+                // parks the stream again, as a park's own wait would keep it.
+                if full {
+                    continue;
+                }
             }
             if full {
                 return memory_end(cx, plan, tally).await;
