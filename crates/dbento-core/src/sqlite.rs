@@ -503,13 +503,7 @@ impl SqliteDriver {
         params: &[Param],
     ) -> Result<u64, ExecuteError> {
         let sql = sql.to_owned();
-        let values: Vec<Value> = params
-            .iter()
-            .map(|p| match p {
-                Param::Text(t) => Value::Text(t.clone()),
-                Param::Bytes(b) => Value::Blob(b.clone()),
-            })
-            .collect();
+        let values: Vec<Value> = params.iter().map(bound_value).collect();
         let changed = self
             .on_worker(move |c| c.execute(&sql, params_from_iter(values)))
             .await?;
@@ -539,13 +533,7 @@ impl SqliteDriver {
         params: &[Param],
     ) -> Result<Vec<Vec<EditValue>>, ExecuteError> {
         let sql = sql.to_owned();
-        let values: Vec<Value> = params
-            .iter()
-            .map(|p| match p {
-                Param::Text(t) => Value::Text(t.clone()),
-                Param::Bytes(b) => Value::Blob(b.clone()),
-            })
-            .collect();
+        let values: Vec<Value> = params.iter().map(bound_value).collect();
         self.on_worker(move |c| {
             let mut statement = c.prepare(&sql)?;
             let width = statement.column_count();
@@ -1260,6 +1248,20 @@ fn push_rendered(
         })
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(b.push_typed_row(&cells, |i| numbers[i]))
+}
+
+/// A bound parameter as the value SQLite receives. A number is bound in the class `rendered`
+/// read it from: an integer when it parses as one, else a real (which reads `inf` too).
+fn bound_value(param: &Param) -> Value {
+    match param {
+        Param::Text(t) => Value::Text(t.clone()),
+        Param::Bytes(b) => Value::Blob(b.clone()),
+        Param::Number(n) => n
+            .parse::<i64>()
+            .map(Value::Integer)
+            .or_else(|_| n.parse::<f64>().map(Value::Real))
+            .unwrap_or_else(|_| Value::Text(n.clone())),
+    }
 }
 
 /// `value` as a browse cell: numbers rendered into `s`, Real in Rust's shortest round-trip

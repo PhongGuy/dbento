@@ -11,6 +11,7 @@ mod sorted;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use sorted::number_ok;
 pub use sorted::{SortValue, keyset_refusal};
 
 /// How a target is browsed: an optional WHERE filter and an optional sort.

@@ -1118,6 +1118,9 @@ impl MysqlDriver {
             .map(|p| match p {
                 Param::Text(t) => Value::Bytes(t.as_bytes().to_vec()),
                 Param::Bytes(b) => Value::Bytes(b.clone()),
+                Param::Number(_) => {
+                    unreachable!("bound() keeps a number key part as text off SQLite")
+                }
             })
             .collect();
         let answer = self.ask(sql.to_owned(), values).await?;

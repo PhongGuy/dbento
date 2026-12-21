@@ -35,22 +35,61 @@ pub enum EditValue {
     Bytes(Vec<u8>),
 }
 
-/// The identity values of one row, named in the target's identity order.
+/// The identity values of one row, named in the target's identity order. Each part also
+/// records whether it was stored as a number, which takes part in equality and hashing.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RowKey {
     values: Vec<(String, EditValue)>,
+    numbers: Vec<bool>,
 }
 
 impl RowKey {
-    /// A key from `(column, value)` pairs in identity order.
+    /// A key from `(column, value)` pairs in identity order; every Text part counts as text.
     pub fn new(values: Vec<(String, EditValue)>) -> Self {
-        Self { values }
+        let numbers = vec![false; values.len()];
+        Self { values, numbers }
     }
 
-    /// The `(column, value)` pairs.
+    /// A key from `(column, value)` pairs in identity order that keep the class each part was
+    /// stored in; a Number part is matched as a number where the engine tells them apart.
+    pub fn typed(parts: Vec<(String, SortValue)>) -> Self {
+        let (values, numbers) = parts
+            .into_iter()
+            .map(|(column, value)| {
+                let (value, number) = match value {
+                    SortValue::Null => (EditValue::Null, false),
+                    SortValue::Text(t) => (EditValue::Text(t), false),
+                    SortValue::Number(n) => (EditValue::Text(n), true),
+                    SortValue::Bytes(b) => (EditValue::Bytes(b), false),
+                };
+                ((column, value), number)
+            })
+            .unzip();
+        Self { values, numbers }
+    }
+
+    /// The `(column, value)` pairs, a Number part as the Text of its digits.
     pub fn values(&self) -> &[(String, EditValue)] {
         &self.values
+    }
+
+    /// The `(column, value)` pairs with their stored class. A DEFAULT part, which no valid
+    /// key holds, reads as Null.
+    pub fn parts(&self) -> Vec<(String, SortValue)> {
+        self.values
+            .iter()
+            .zip(&self.numbers)
+            .map(|((column, value), number)| {
+                let value = match value {
+                    EditValue::Null | EditValue::Default => SortValue::Null,
+                    EditValue::Text(t) if *number => SortValue::Number(t.clone()),
+                    EditValue::Text(t) => SortValue::Text(t.clone()),
+                    EditValue::Bytes(b) => SortValue::Bytes(b.clone()),
+                };
+                (column.clone(), value)
+            })
+            .collect()
     }
 }
 

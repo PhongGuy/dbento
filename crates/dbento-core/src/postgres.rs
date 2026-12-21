@@ -2013,6 +2013,7 @@ fn bound_texts(params: &[Param]) -> Vec<&str> {
         .map(|p| match p {
             Param::Text(t) => t.as_str(),
             Param::Bytes(_) => unreachable!("bound() hex-encodes bytes for Postgres"),
+            Param::Number(_) => unreachable!("bound() keeps a number key part as text off SQLite"),
         })
         .collect()
 }
