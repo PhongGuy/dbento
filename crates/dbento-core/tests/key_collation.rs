@@ -1,12 +1,10 @@
 //! A key column whose collation is looser than its primary key: two keys the column calls equal
 //! are still two rows, so paging shows both.
 use crate::support::paging::{assert_pages_match, typed_rows};
-use crate::support::{
-    Cell, Fixture, as_expected, pairs, rejected, row_key, run, sqlite_fixture, val,
-};
+use crate::support::{Cell, Fixture, pairs, rejected, row_key, run, sqlite_fixture, val};
 use dbento_core::{
     Browse, Change, ChangeOutcome, EditTarget, Limits, RelationRef, Session, SessionOptions, Sort,
-    browse_sql,
+    SortValue, browse_sql,
 };
 
 /// Keys NOCASE or RTRIM would merge, in an order neither key nor rowid gives.
@@ -194,7 +192,7 @@ const LEFT: &str = "SELECT group_concat(k || v, ' ' ORDER BY k COLLATE BINARY) F
 fn edits(guarded: bool) -> [Change; 2] {
     let expected = || {
         if guarded {
-            as_expected(&pairs(&[("v", val("1"))]))
+            vec![("v".to_owned(), SortValue::Number("1".to_owned()))]
         } else {
             vec![]
         }

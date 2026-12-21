@@ -920,3 +920,82 @@ async fn an_integer_column_stores_what_the_text_would_have_stored() {
         assert_eq!(got, [stored, stored], "{to:?}");
     }
 }
+
+/// A write through a separate connection, as another client makes it.
+fn outside(fx: &Fixture, sql: &str) {
+    rusqlite::Connection::open(fx.db_path())
+        .unwrap()
+        .execute_batch(sql)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_value_rewritten_elsewhere_in_the_other_class_is_a_conflict() {
+    for (table, column) in CLASSLESS {
+        let fx = sqlite_fixture(LOOSE, "");
+        let target = fx.target(table).await;
+        // Row 1 loaded the number 5 and row 2 the text '5'; another client swaps each class.
+        outside(
+            &fx,
+            &format!(
+                "UPDATE {table} SET {column} = '5' WHERE id = 1; \
+                 UPDATE {table} SET {column} = 5 WHERE id = 2;"
+            ),
+        );
+        let r = fx
+            .apply_changes(
+                &target,
+                vec![
+                    guarded_set("1", column, "6", SortValue::Number("5".to_owned())),
+                    guarded_set("2", column, "6", SortValue::Text("5".to_owned())),
+                ],
+            )
+            .await;
+        assert_eq!(
+            rejected(r),
+            vec![ChangeOutcome::Conflict, ChangeOutcome::Conflict],
+            "{table}.{column}"
+        );
+        assert_eq!(
+            fx.text(&classes(table, column)),
+            "text:5,integer:5",
+            "{table}.{column}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_untouched_number_or_text_guards_a_delete_without_a_false_conflict() {
+    for (table, column) in CLASSLESS {
+        let fx = sqlite_fixture(LOOSE, "");
+        let target = fx.target(table).await;
+        let applied = fx
+            .apply_changes(
+                &target,
+                vec![
+                    Change::Delete {
+                        key: id_key("1"),
+                        expected: vec![
+                            ("id".to_owned(), SortValue::Number("1".to_owned())),
+                            (column.to_owned(), SortValue::Number("5".to_owned())),
+                        ],
+                    },
+                    Change::Delete {
+                        key: id_key("2"),
+                        expected: vec![
+                            ("id".to_owned(), SortValue::Number("2".to_owned())),
+                            (column.to_owned(), SortValue::Text("5".to_owned())),
+                        ],
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        applied.commit().await.unwrap();
+        assert_eq!(
+            fx.count(&format!("SELECT count(*) FROM {table}")),
+            0,
+            "{table}"
+        );
+    }
+}

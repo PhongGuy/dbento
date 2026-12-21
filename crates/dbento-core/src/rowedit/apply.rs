@@ -418,8 +418,9 @@ pub(crate) fn guard_outcome(
     }
 }
 
-/// Both NULL, or both non-null with equal bytes: text and numbers compare as their UTF-8
-/// bytes, so a value loaded as bytes still matches the same value read back as text.
+/// Both NULL, two numbers rendered alike, or two non-numbers with equal bytes: a number never
+/// matches text, so a SQLite cell rewritten in the other storage class is a conflict, while a
+/// value loaded as bytes still matches the same value read back as text.
 fn same_value(a: &SortValue, b: &SortValue) -> bool {
     fn bytes(v: &SortValue) -> Option<&[u8]> {
         match v {
@@ -428,10 +429,14 @@ fn same_value(a: &SortValue, b: &SortValue) -> bool {
             SortValue::Null => None,
         }
     }
-    match (bytes(a), bytes(b)) {
-        (Some(x), Some(y)) => x == y,
-        (None, None) => true,
-        (Some(_), None) | (None, Some(_)) => false,
+    match (a, b) {
+        (SortValue::Number(x), SortValue::Number(y)) => x == y,
+        (SortValue::Number(_), _) | (_, SortValue::Number(_)) => false,
+        _ => match (bytes(a), bytes(b)) {
+            (Some(x), Some(y)) => x == y,
+            (None, None) => true,
+            (Some(_), None) | (None, Some(_)) => false,
+        },
     }
 }
 

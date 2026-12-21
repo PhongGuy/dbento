@@ -1927,3 +1927,57 @@ fn a_number_expected_never_changes_a_postgres_or_mysql_set() {
         assert_eq!(render_sql(&number), render_sql(&plain), "{engine:?}");
     }
 }
+
+#[test]
+fn a_guard_matches_a_number_only_with_the_same_number() {
+    use super::apply::guard_outcome;
+    let row = |v: &SortValue| vec![vec![v.clone()]];
+    assert_eq!(guard_outcome(&row(&num("5")), &[num("5")]), None);
+    for (read, loaded) in [
+        (text("5"), num("5")),
+        (num("5"), text("5")),
+        (num("5.0"), num("5")),
+        (num("-0.0"), num("0.0")),
+        (SortValue::Bytes(b"5".to_vec()), num("5")),
+        (num("5"), SortValue::Bytes(b"5".to_vec())),
+        (SortValue::Null, num("5")),
+    ] {
+        assert_eq!(
+            guard_outcome(&row(&read), std::slice::from_ref(&loaded)),
+            Some(ChangeOutcome::Conflict),
+            "read {read:?}, loaded {loaded:?}"
+        );
+    }
+    assert_eq!(
+        guard_outcome(&row(&SortValue::Bytes(b"a".to_vec())), &[text("a")]),
+        None,
+        "text still matches its bytes"
+    );
+}
+
+#[test]
+fn a_number_expected_on_postgres_or_mysql_is_guarded_as_text() {
+    for target in [pg(), my()] {
+        let with = |was: SortValue| {
+            batch(
+                target.clone(),
+                vec![
+                    Change::Update {
+                        key: key(&[("id", t("5"))]),
+                        set: pairs(&[("id", t("6"))]),
+                        expected: ex(&[("id", was.clone())]),
+                    },
+                    Change::Delete {
+                        key: key(&[("id", t("5"))]),
+                        expected: ex(&[("id", was)]),
+                    },
+                ],
+            )
+        };
+        let as_number = with(num("5"));
+        let as_text = with(text("5"));
+        let engine = target.engine();
+        assert_eq!(bound(&as_number), bound(&as_text), "{engine:?}");
+        assert_eq!(render_sql(&as_number), render_sql(&as_text), "{engine:?}");
+    }
+}

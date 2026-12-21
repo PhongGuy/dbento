@@ -113,7 +113,7 @@ pub(crate) fn bound(batch: &EditBatch) -> Vec<BoundStatement> {
                         Dialect::Sqlite => "",
                     };
                     let guard = Gen::new(batch, true).guard(key, expected, lock);
-                    let values = expected.iter().map(|(_, v)| v.clone()).collect();
+                    let values = guarded_values(batch.dialect(), expected);
                     (Some(Box::new(guard)), values)
                 }
                 // A MySQL Delete locks the row it reads, as an Update does; SQLite already
@@ -126,7 +126,7 @@ pub(crate) fn bound(batch: &EditBatch) -> Vec<BoundStatement> {
                         Dialect::Sqlite | Dialect::Postgres => "",
                     };
                     let guard = Gen::new(batch, true).guard(key, expected, lock);
-                    let values = expected.iter().map(|(_, v)| v.clone()).collect();
+                    let values = guarded_values(batch.dialect(), expected);
                     (Some(Box::new(guard)), values)
                 }
                 // A Postgres Delete reads its guarded columns back as it deletes, so a row
@@ -135,7 +135,7 @@ pub(crate) fn bound(batch: &EditBatch) -> Vec<BoundStatement> {
                     if batch.dialect() == Dialect::Postgres && !expected.is_empty() =>
                 {
                     sql.push_str(&g.returning_read(expected));
-                    let values = expected.iter().map(|(_, v)| v.clone()).collect();
+                    let values = guarded_values(batch.dialect(), expected);
                     (None, values)
                 }
                 Change::Update { .. } | Change::Insert { .. } | Change::Delete { .. } => {
@@ -150,6 +150,21 @@ pub(crate) fn bound(batch: &EditBatch) -> Vec<BoundStatement> {
                 guard,
                 expected,
             }
+        })
+        .collect()
+}
+
+/// The values a guard compares against. Only SQLite reads numbers back in their own class, so
+/// elsewhere a number expected compares as its text.
+fn guarded_values(dialect: Dialect, expected: &[(String, SortValue)]) -> Vec<SortValue> {
+    expected
+        .iter()
+        .map(|(_, v)| match v {
+            SortValue::Number(n) if dialect != Dialect::Sqlite => SortValue::Text(n.clone()),
+            other @ (SortValue::Number(_)
+            | SortValue::Null
+            | SortValue::Text(_)
+            | SortValue::Bytes(_)) => other.clone(),
         })
         .collect()
 }
