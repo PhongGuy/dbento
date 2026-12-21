@@ -16,9 +16,9 @@ use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{ActiveTheme as _, Size, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    App, AppContext as _, Div, Entity, FocusHandle, FontWeight, Hsla, InteractiveElement,
-    IntoElement, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled,
-    TestSupportExt, Window, div, px,
+    App, AppContext as _, ClickEvent, Div, Entity, FocusHandle, FontWeight, Hsla,
+    InteractiveElement, IntoElement, KeyboardButton, ParentElement, Pixels, SharedString,
+    StatefulInteractiveElement, Styled, TestSupportExt, Window, div, px,
 };
 
 use crate::pick_row::{ConnectionPick, pick_row};
@@ -170,6 +170,15 @@ pub fn chip_colours(style: ChoiceStyle, cx: &App) -> (Hsla, Hsla) {
         ChoiceStyle::Danger => cx.theme().danger_foreground,
     };
     (fg, fg.opacity(0.4))
+}
+
+/// The choice Enter answers with `focused` holding focus: the focused button where the
+/// default is the first focus, else the default.
+fn enter_answer(default: usize, focused: Option<usize>) -> usize {
+    match focused {
+        Some(ix) if default == 0 => ix,
+        _ => default,
+    }
 }
 
 /// Gives a dialog button its key chip, each key boxed in [`chip_colours`] for `style`.
@@ -375,15 +384,12 @@ pub fn ask_closable(spec: Ask, window: &mut Window, cx: &mut App) -> Asked {
             // Where the default is the first focus, Enter answers whichever button holds focus,
             // so the ring is always on what Enter presses. A later default keeps Enter on
             // itself while the first choice holds focus.
+            let default = spec.default;
             let ok = {
-                let (tx, handles, default) = (tx.clone(), Rc::clone(&handles), spec.default);
+                let (tx, handles) = (tx.clone(), Rc::clone(&handles));
                 move |_: &_, window: &mut Window, _: &mut App| {
                     let focused = handles.iter().position(|h| h.is_focused(window));
-                    let ix = match focused {
-                        Some(ix) if default == 0 => ix,
-                        _ => default,
-                    };
-                    let _ = tx.try_send(ix);
+                    let _ = tx.try_send(enter_answer(default, focused));
                     true
                 }
             };
@@ -403,9 +409,20 @@ pub fn ask_closable(spec: Ask, window: &mut Window, cx: &mut App) -> Asked {
                         ChoiceStyle::Primary => button.primary(),
                         ChoiceStyle::Danger => button.danger(),
                     };
+                    // A focused button keeps Enter for itself, so its Enter click answers by
+                    // the dialog's Enter rule; Space and the pointer answer the button.
                     with_keys(button, choice_keys(&spec, ix), style, cx).on_click(
-                        move |_, window, cx| {
-                            let _ = tx.try_send(ix);
+                        move |event, window, cx| {
+                            let enter = matches!(
+                                event,
+                                ClickEvent::Keyboard(k) if k.button == KeyboardButton::Enter
+                            );
+                            let answer = if enter {
+                                enter_answer(default, Some(ix))
+                            } else {
+                                ix
+                            };
+                            let _ = tx.try_send(answer);
                             window.close_dialog(cx);
                         },
                     )
