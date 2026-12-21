@@ -5,8 +5,8 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 use xtask::packager_config::{
-    MACOS_IDENTITY_VAR, NSIS_FRAGMENT, Signing, WINDOWS_SIGN_COMMAND_VAR, packager_config,
-    write_private,
+    MACOS_IDENTITY_VAR, NSIS_FRAGMENT_DIR, NSIS_FRAGMENTS, Signing, WINDOWS_SIGN_COMMAND_VAR,
+    nsis_preinstall_section, packager_config, write_private,
 };
 
 const NOTICES: &str = "/n/THIRD-PARTY-NOTICES.html";
@@ -280,11 +280,10 @@ fn the_command_writes_a_private_absolute_config() {
         c["resources"].as_array().unwrap().last().unwrap(),
         notices.to_str().unwrap()
     );
-    let fragment = std::fs::read_to_string(
-        xtask::workspace_root().join(xtask::packager_config::NSIS_FRAGMENT),
-    )
-    .unwrap();
-    assert_eq!(c["nsis"]["preinstallSection"], fragment.as_str());
+    assert_eq!(
+        c["nsis"]["preinstallSection"],
+        nsis_preinstall_section().unwrap().as_str()
+    );
 }
 
 #[test]
@@ -360,6 +359,23 @@ fn the_nsis_fragment_becomes_the_preinstall_section() {
 }
 
 #[test]
+fn the_preinstall_section_joins_the_fragments_file_associations_first() {
+    assert_eq!(
+        NSIS_FRAGMENTS,
+        [
+            "crates/dbento-app/packaging/windows-file-associations.nsh",
+            "crates/dbento-app/packaging/windows-path.nsh",
+        ]
+    );
+    for fragment in NSIS_FRAGMENTS {
+        assert!(fragment.starts_with(NSIS_FRAGMENT_DIR), "{fragment}");
+    }
+    let read = |path: &str| std::fs::read_to_string(xtask::workspace_root().join(path)).unwrap();
+    let want = format!("{}\n{}", read(NSIS_FRAGMENTS[0]), read(NSIS_FRAGMENTS[1]));
+    assert_eq!(nsis_preinstall_section().unwrap(), want);
+}
+
+#[test]
 fn without_a_fragment_no_nsis_section_appears() {
     assert!(unsigned(&metadata(base()), None).get("nsis").is_none());
 }
@@ -375,7 +391,7 @@ fn a_committed_preinstall_section_is_refused() {
         committed["nsis"] = json!({ key: "Section X\nSectionEnd" });
         let err = config(&metadata(committed), None, &Signing::default()).unwrap_err();
         assert!(err.to_string().contains(key), "{err}");
-        assert!(err.to_string().contains(NSIS_FRAGMENT), "{err}");
+        assert!(err.to_string().contains(NSIS_FRAGMENT_DIR), "{err}");
     }
 }
 
