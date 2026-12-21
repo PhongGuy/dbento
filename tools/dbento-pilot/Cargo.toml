@@ -36,3 +36,5 @@ opt-level = 3
 tiberius = { path = "../../vendor/tiberius" }
 mongodb = { path = "../../vendor/mongodb" }
 tokio-postgres = { path = "../../vendor/tokio-postgres" }
+# Until a gpui-kit release resolves a gpui-component whose row-menu builder holds the table weakly.
+gpui-component = { path = "../../vendor/gpui-component" }

@@ -2,7 +2,7 @@
 members = ["crates/dbento-core", "crates/dbento-workspace", "crates/dbento-rules", "crates/dbento-cli", "crates/dbento-mcp", "crates/dbento-app", "crates/dbento-testkit", "crates/dbento-bench", "crates/xtask"]
 resolver = "3"
 # A path dependency under the root would otherwise become a workspace member.
-exclude = ["vendor/tiberius", "vendor/mongodb", "vendor/tokio-postgres"]
+exclude = ["vendor/tiberius", "vendor/mongodb", "vendor/tokio-postgres", "vendor/gpui-component"]
 
 [workspace.package]
 version = "0.5.0"
@@ -169,3 +169,5 @@ lto = "thin"
 tiberius = { path = "vendor/tiberius" }
 mongodb = { path = "vendor/mongodb" }
 tokio-postgres = { path = "vendor/tokio-postgres" }
+# Until a gpui-kit release resolves a gpui-component whose row-menu builder holds the table weakly.
+gpui-component = { path = "vendor/gpui-component" }
