@@ -51,7 +51,7 @@ use pg_query::protobuf::{self as pb, node::Node as N};
 use serde::Serialize;
 use serde_json::json;
 
-use super::{json_reach_of, walker::reach_of};
+use super::{oracle::json_reach_of, walker::reach_of};
 
 /// The streaming walk of `value` against the JSON walk of its `to_value` copy.
 fn same<T: Serialize + ?Sized>(value: &T) -> Option<(PgReach, Vec<String>)> {

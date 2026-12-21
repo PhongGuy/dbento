@@ -1,7 +1,3 @@
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into pg_tree_reach later")
-)]
 //! The reach walk streamed over a tree's derived `Serialize`, with no `serde_json::Value`
 //! copy. It sees the keys `serde_json::to_value` would produce, in the same order, and
 //! applies the same rules as the JSON walk; any shape it cannot mirror fails closed.
