@@ -11,8 +11,8 @@ use std::fmt;
 use pg_query::protobuf::SubLinkType;
 use serde::Serialize;
 use serde::ser::{
-    self, Impossible, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant,
-    SerializeTuple, SerializeTupleStruct, SerializeTupleVariant, Serializer,
+    self, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple,
+    SerializeTupleStruct, SerializeTupleVariant, Serializer,
 };
 
 use super::PgReach;
@@ -292,6 +292,95 @@ impl Walker {
     }
 }
 
+/// The scalar methods of a serializer that reads every scalar alike: each ends as `$done`,
+/// 128-bit integers serde_json cannot hold fail closed, and Some and newtype structs are
+/// transparent, as in `serde_json::to_value`.
+macro_rules! same_scalars {
+    ($done:expr) => {
+        same_scalars!(@each $done; serialize_bool: bool, serialize_i8: i8, serialize_i16: i16,
+            serialize_i32: i32, serialize_i64: i64, serialize_u8: u8, serialize_u16: u16,
+            serialize_u32: u32, serialize_u64: u64, serialize_f32: f32, serialize_f64: f64,
+            serialize_char: char, serialize_str: &str, serialize_bytes: &[u8],
+            serialize_unit_struct: &'static str);
+        fn serialize_i128(self, v: i128) -> Result<Self::Ok, Unreadable> {
+            Field::int(v)?;
+            Ok($done)
+        }
+        fn serialize_u128(self, v: u128) -> Result<Self::Ok, Unreadable> {
+            Field::uint(v)?;
+            Ok($done)
+        }
+        fn serialize_none(self) -> Result<Self::Ok, Unreadable> {
+            Ok($done)
+        }
+        fn serialize_unit(self) -> Result<Self::Ok, Unreadable> {
+            Ok($done)
+        }
+        fn serialize_unit_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+        ) -> Result<Self::Ok, Unreadable> {
+            Ok($done)
+        }
+        fn serialize_some<T: Serialize + ?Sized>(self, v: &T) -> Result<Self::Ok, Unreadable> {
+            v.serialize(self)
+        }
+        fn serialize_newtype_struct<T: Serialize + ?Sized>(
+            self,
+            _: &'static str,
+            v: &T,
+        ) -> Result<Self::Ok, Unreadable> {
+            v.serialize(self)
+        }
+    };
+    (@each $done:expr; $($name:ident: $ty:ty),*) => {
+        $(fn $name(self, _: $ty) -> Result<Self::Ok, Unreadable> {
+            Ok($done)
+        })*
+    };
+}
+
+/// The part-by-part traits of a compound state, one body shared across the listed traits:
+/// `elements` for positional parts, `fields` for named ones. `$this` binds the state,
+/// `$v` the part (and `$k` its name), `$fin` the state at `end`.
+macro_rules! parts {
+    (elements $g:tt $ty:ty => $ok:ty; |$this:pat_param, $v:pat_param| $body:expr;
+     |$fin:pat_param| $end:expr; $($tr:ident :: $m:ident),*) => {
+        $(parts!(@one $g $ty => $ok; $tr; {
+            fn $m<V: Serialize + ?Sized>(&mut self, $v: &V) -> Result<(), Unreadable> {
+                let $this = self;
+                $body
+            }
+            } |$fin| $end);)*
+    };
+    (fields $g:tt $ty:ty => $ok:ty; |$this:pat_param, $k:pat_param, $v:pat_param| $body:expr;
+     |$fin:pat_param| $end:expr; $($tr:ident),*) => {
+        $(parts!(@one $g $ty => $ok; $tr; {
+            fn serialize_field<V: Serialize + ?Sized>(
+                &mut self,
+                $k: &'static str,
+                $v: &V,
+            ) -> Result<(), Unreadable> {
+                let $this = self;
+                $body
+            }
+            } |$fin| $end);)*
+    };
+    (@one [$($g:tt)*] $ty:ty => $ok:ty; $tr:ident; { $($part:tt)* } |$fin:pat_param| $end:expr) => {
+        impl<$($g)*> $tr for $ty {
+            type Ok = $ok;
+            type Error = Unreadable;
+            $($part)*
+            fn end(self) -> Result<$ok, Unreadable> {
+                let $fin = self;
+                $end
+            }
+        }
+    };
+}
+
 /// The walk over every value: scalars end it, lists walk each item, and objects hand each
 /// key to `on_key`.
 impl<'a> Serializer for &'a mut Walker {
@@ -305,81 +394,7 @@ impl<'a> Serializer for &'a mut Walker {
     type SerializeStruct = Self;
     type SerializeStructVariant = Self;
 
-    fn serialize_bool(self, _: bool) -> Result<(), Unreadable> {
-        Ok(())
-    }
-    fn serialize_i8(self, _: i8) -> Result<(), Unreadable> {
-        Ok(())
-    }
-    fn serialize_i16(self, _: i16) -> Result<(), Unreadable> {
-        Ok(())
-    }
-    fn serialize_i32(self, _: i32) -> Result<(), Unreadable> {
-        Ok(())
-    }
-    fn serialize_i64(self, _: i64) -> Result<(), Unreadable> {
-        Ok(())
-    }
-    fn serialize_i128(self, v: i128) -> Result<(), Unreadable> {
-        Field::int(v).map(drop)
-    }
-    fn serialize_u8(self, _: u8) -> Result<(), Unreadable> {
-        Ok(())
-    }
-    fn serialize_u16(self, _: u16) -> Result<(), Unreadable> {
-        Ok(())
-    }
-    fn serialize_u32(self, _: u32) -> Result<(), Unreadable> {
-        Ok(())
-    }
-    fn serialize_u64(self, _: u64) -> Result<(), Unreadable> {
-        Ok(())
-    }
-    fn serialize_u128(self, v: u128) -> Result<(), Unreadable> {
-        Field::uint(v).map(drop)
-    }
-    fn serialize_f32(self, _: f32) -> Result<(), Unreadable> {
-        Ok(())
-    }
-    fn serialize_f64(self, _: f64) -> Result<(), Unreadable> {
-        Ok(())
-    }
-    fn serialize_char(self, _: char) -> Result<(), Unreadable> {
-        Ok(())
-    }
-    fn serialize_str(self, _: &str) -> Result<(), Unreadable> {
-        Ok(())
-    }
-    fn serialize_bytes(self, _: &[u8]) -> Result<(), Unreadable> {
-        Ok(())
-    }
-    fn serialize_none(self) -> Result<(), Unreadable> {
-        Ok(())
-    }
-    fn serialize_some<T: Serialize + ?Sized>(self, v: &T) -> Result<(), Unreadable> {
-        v.serialize(self)
-    }
-    fn serialize_unit(self) -> Result<(), Unreadable> {
-        Ok(())
-    }
-    fn serialize_unit_struct(self, _: &'static str) -> Result<(), Unreadable> {
-        Ok(())
-    }
-    fn serialize_unit_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-    ) -> Result<(), Unreadable> {
-        Ok(())
-    }
-    fn serialize_newtype_struct<T: Serialize + ?Sized>(
-        self,
-        _: &'static str,
-        v: &T,
-    ) -> Result<(), Unreadable> {
-        v.serialize(self)
-    }
+    same_scalars!(());
     fn serialize_newtype_variant<T: Serialize + ?Sized>(
         self,
         _: &'static str,
@@ -398,8 +413,8 @@ impl<'a> Serializer for &'a mut Walker {
     fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self, Unreadable> {
         Ok(self)
     }
-    // A rule named by a struct or tuple variant would need its fields picked from inside
-    // the variant; no pg_query type has one, so it fails closed.
+    // A rule named by a struct or tuple variant fails closed by choice: the JSON walk would
+    // read every field of it as Null. No pg_query type has one.
     fn serialize_tuple_variant(
         self,
         _: &'static str,
@@ -435,79 +450,11 @@ impl<'a> Serializer for &'a mut Walker {
     }
 }
 
-impl SerializeSeq for &mut Walker {
-    type Ok = ();
-    type Error = Unreadable;
-    fn serialize_element<T: Serialize + ?Sized>(&mut self, v: &T) -> Result<(), Unreadable> {
-        v.serialize(&mut **self)
-    }
-    fn end(self) -> Result<(), Unreadable> {
-        Ok(())
-    }
-}
-
-impl SerializeTuple for &mut Walker {
-    type Ok = ();
-    type Error = Unreadable;
-    fn serialize_element<T: Serialize + ?Sized>(&mut self, v: &T) -> Result<(), Unreadable> {
-        v.serialize(&mut **self)
-    }
-    fn end(self) -> Result<(), Unreadable> {
-        Ok(())
-    }
-}
-
-impl SerializeTupleStruct for &mut Walker {
-    type Ok = ();
-    type Error = Unreadable;
-    fn serialize_field<T: Serialize + ?Sized>(&mut self, v: &T) -> Result<(), Unreadable> {
-        v.serialize(&mut **self)
-    }
-    fn end(self) -> Result<(), Unreadable> {
-        Ok(())
-    }
-}
-
-impl SerializeTupleVariant for &mut Walker {
-    type Ok = ();
-    type Error = Unreadable;
-    fn serialize_field<T: Serialize + ?Sized>(&mut self, v: &T) -> Result<(), Unreadable> {
-        v.serialize(&mut **self)
-    }
-    fn end(self) -> Result<(), Unreadable> {
-        Ok(())
-    }
-}
-
-impl SerializeStruct for &mut Walker {
-    type Ok = ();
-    type Error = Unreadable;
-    fn serialize_field<T: Serialize + ?Sized>(
-        &mut self,
-        key: &'static str,
-        v: &T,
-    ) -> Result<(), Unreadable> {
-        self.on_key(key, v)
-    }
-    fn end(self) -> Result<(), Unreadable> {
-        Ok(())
-    }
-}
-
-impl SerializeStructVariant for &mut Walker {
-    type Ok = ();
-    type Error = Unreadable;
-    fn serialize_field<T: Serialize + ?Sized>(
-        &mut self,
-        key: &'static str,
-        v: &T,
-    ) -> Result<(), Unreadable> {
-        self.on_key(key, v)
-    }
-    fn end(self) -> Result<(), Unreadable> {
-        Ok(())
-    }
-}
+parts!(elements [] &mut Walker => (); |this, v| v.serialize(&mut **this); |_| Ok(());
+    SerializeSeq::serialize_element, SerializeTuple::serialize_element,
+    SerializeTupleStruct::serialize_field, SerializeTupleVariant::serialize_field);
+parts!(fields [] &mut Walker => (); |this, key, v| this.on_key(key, v); |_| Ok(());
+    SerializeStruct, SerializeStructVariant);
 
 /// serde's default `serialize_entry` calls `serialize_key` then `serialize_value`, so the key
 /// waits here. `serde_json::Value` and `BTreeMap` inputs come through this path.
@@ -520,7 +467,7 @@ impl SerializeMap for MapWalk<'_> {
     type Ok = ();
     type Error = Unreadable;
     fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), Unreadable> {
-        self.key = Some(key.serialize(KeyName)?);
+        self.key = Some(map_key(key)?);
         Ok(())
     }
     fn serialize_value<T: Serialize + ?Sized>(&mut self, v: &T) -> Result<(), Unreadable> {
@@ -532,139 +479,14 @@ impl SerializeMap for MapWalk<'_> {
     }
 }
 
-/// Reads a map key, which must be a str: serde_json would stringify other keys, and the walk
-/// fails closed on them instead.
-struct KeyName;
-
-impl Serializer for KeyName {
-    type Ok = String;
-    type Error = Unreadable;
-    type SerializeSeq = Impossible<String, Unreadable>;
-    type SerializeTuple = Impossible<String, Unreadable>;
-    type SerializeTupleStruct = Impossible<String, Unreadable>;
-    type SerializeTupleVariant = Impossible<String, Unreadable>;
-    type SerializeMap = Impossible<String, Unreadable>;
-    type SerializeStruct = Impossible<String, Unreadable>;
-    type SerializeStructVariant = Impossible<String, Unreadable>;
-
-    fn serialize_str(self, v: &str) -> Result<String, Unreadable> {
-        Ok(v.to_owned())
-    }
-    fn serialize_bool(self, _: bool) -> Result<String, Unreadable> {
-        Err(Unreadable)
-    }
-    fn serialize_i8(self, _: i8) -> Result<String, Unreadable> {
-        Err(Unreadable)
-    }
-    fn serialize_i16(self, _: i16) -> Result<String, Unreadable> {
-        Err(Unreadable)
-    }
-    fn serialize_i32(self, _: i32) -> Result<String, Unreadable> {
-        Err(Unreadable)
-    }
-    fn serialize_i64(self, _: i64) -> Result<String, Unreadable> {
-        Err(Unreadable)
-    }
-    fn serialize_u8(self, _: u8) -> Result<String, Unreadable> {
-        Err(Unreadable)
-    }
-    fn serialize_u16(self, _: u16) -> Result<String, Unreadable> {
-        Err(Unreadable)
-    }
-    fn serialize_u32(self, _: u32) -> Result<String, Unreadable> {
-        Err(Unreadable)
-    }
-    fn serialize_u64(self, _: u64) -> Result<String, Unreadable> {
-        Err(Unreadable)
-    }
-    fn serialize_f32(self, _: f32) -> Result<String, Unreadable> {
-        Err(Unreadable)
-    }
-    fn serialize_f64(self, _: f64) -> Result<String, Unreadable> {
-        Err(Unreadable)
-    }
-    fn serialize_char(self, _: char) -> Result<String, Unreadable> {
-        Err(Unreadable)
-    }
-    fn serialize_bytes(self, _: &[u8]) -> Result<String, Unreadable> {
-        Err(Unreadable)
-    }
-    fn serialize_none(self) -> Result<String, Unreadable> {
-        Err(Unreadable)
-    }
-    fn serialize_some<T: Serialize + ?Sized>(self, _: &T) -> Result<String, Unreadable> {
-        Err(Unreadable)
-    }
-    fn serialize_unit(self) -> Result<String, Unreadable> {
-        Err(Unreadable)
-    }
-    fn serialize_unit_struct(self, _: &'static str) -> Result<String, Unreadable> {
-        Err(Unreadable)
-    }
-    fn serialize_unit_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-    ) -> Result<String, Unreadable> {
-        Err(Unreadable)
-    }
-    fn serialize_newtype_struct<T: Serialize + ?Sized>(
-        self,
-        _: &'static str,
-        _: &T,
-    ) -> Result<String, Unreadable> {
-        Err(Unreadable)
-    }
-    fn serialize_newtype_variant<T: Serialize + ?Sized>(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        _: &T,
-    ) -> Result<String, Unreadable> {
-        Err(Unreadable)
-    }
-    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Unreadable> {
-        Err(Unreadable)
-    }
-    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Unreadable> {
-        Err(Unreadable)
-    }
-    fn serialize_tuple_struct(
-        self,
-        _: &'static str,
-        _: usize,
-    ) -> Result<Self::SerializeTupleStruct, Unreadable> {
-        Err(Unreadable)
-    }
-    fn serialize_tuple_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        _: usize,
-    ) -> Result<Self::SerializeTupleVariant, Unreadable> {
-        Err(Unreadable)
-    }
-    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Unreadable> {
-        Err(Unreadable)
-    }
-    fn serialize_struct(
-        self,
-        _: &'static str,
-        _: usize,
-    ) -> Result<Self::SerializeStruct, Unreadable> {
-        Err(Unreadable)
-    }
-    fn serialize_struct_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        _: usize,
-    ) -> Result<Self::SerializeStructVariant, Unreadable> {
-        Err(Unreadable)
+/// Reads a map key as serde_json holds it, as a string; any key that does not read as one
+/// fails closed.
+fn map_key<T: Serialize + ?Sized>(key: &T) -> Result<String, Unreadable> {
+    match key.serialize(FieldPick)? {
+        Field::Str(s) => Ok(s),
+        Field::Null | Field::Bool(_) | Field::Int(_) | Field::List { .. } | Field::Other => {
+            Err(Unreadable)
+        }
     }
 }
 
@@ -672,12 +494,6 @@ impl Serializer for KeyName {
 /// through `FieldPick`. Nothing else under the node is serialized.
 struct NodePick {
     wanted: &'static [&'static str],
-}
-
-impl NodePick {
-    fn scalar(self) -> Result<Picked, Unreadable> {
-        Ok(Picked::default())
-    }
 }
 
 impl Serializer for NodePick {
@@ -691,83 +507,7 @@ impl Serializer for NodePick {
     type SerializeStruct = NodeFields;
     type SerializeStructVariant = Skip<Picked>;
 
-    fn serialize_bool(self, _: bool) -> Result<Picked, Unreadable> {
-        self.scalar()
-    }
-    fn serialize_i8(self, _: i8) -> Result<Picked, Unreadable> {
-        self.scalar()
-    }
-    fn serialize_i16(self, _: i16) -> Result<Picked, Unreadable> {
-        self.scalar()
-    }
-    fn serialize_i32(self, _: i32) -> Result<Picked, Unreadable> {
-        self.scalar()
-    }
-    fn serialize_i64(self, _: i64) -> Result<Picked, Unreadable> {
-        self.scalar()
-    }
-    fn serialize_i128(self, v: i128) -> Result<Picked, Unreadable> {
-        Field::int(v)?;
-        self.scalar()
-    }
-    fn serialize_u8(self, _: u8) -> Result<Picked, Unreadable> {
-        self.scalar()
-    }
-    fn serialize_u16(self, _: u16) -> Result<Picked, Unreadable> {
-        self.scalar()
-    }
-    fn serialize_u32(self, _: u32) -> Result<Picked, Unreadable> {
-        self.scalar()
-    }
-    fn serialize_u64(self, _: u64) -> Result<Picked, Unreadable> {
-        self.scalar()
-    }
-    fn serialize_u128(self, v: u128) -> Result<Picked, Unreadable> {
-        Field::uint(v)?;
-        self.scalar()
-    }
-    fn serialize_f32(self, _: f32) -> Result<Picked, Unreadable> {
-        self.scalar()
-    }
-    fn serialize_f64(self, _: f64) -> Result<Picked, Unreadable> {
-        self.scalar()
-    }
-    fn serialize_char(self, _: char) -> Result<Picked, Unreadable> {
-        self.scalar()
-    }
-    fn serialize_str(self, _: &str) -> Result<Picked, Unreadable> {
-        self.scalar()
-    }
-    fn serialize_bytes(self, _: &[u8]) -> Result<Picked, Unreadable> {
-        self.scalar()
-    }
-    fn serialize_none(self) -> Result<Picked, Unreadable> {
-        self.scalar()
-    }
-    fn serialize_some<T: Serialize + ?Sized>(self, v: &T) -> Result<Picked, Unreadable> {
-        v.serialize(self)
-    }
-    fn serialize_unit(self) -> Result<Picked, Unreadable> {
-        self.scalar()
-    }
-    fn serialize_unit_struct(self, _: &'static str) -> Result<Picked, Unreadable> {
-        self.scalar()
-    }
-    fn serialize_unit_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-    ) -> Result<Picked, Unreadable> {
-        self.scalar()
-    }
-    fn serialize_newtype_struct<T: Serialize + ?Sized>(
-        self,
-        _: &'static str,
-        v: &T,
-    ) -> Result<Picked, Unreadable> {
-        v.serialize(self)
-    }
+    same_scalars!(Picked::default());
     // As JSON this is `{variant: v}`: an object with one key.
     fn serialize_newtype_variant<T: Serialize + ?Sized>(
         self,
@@ -871,7 +611,7 @@ impl SerializeMap for NodeFields {
     type Ok = Picked;
     type Error = Unreadable;
     fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), Unreadable> {
-        self.key = Some(key.serialize(KeyName)?);
+        self.key = Some(map_key(key)?);
         Ok(())
     }
     fn serialize_value<T: Serialize + ?Sized>(&mut self, v: &T) -> Result<(), Unreadable> {
@@ -1033,89 +773,19 @@ impl Count {
     }
 }
 
-impl SerializeSeq for Count {
-    type Ok = Field;
-    type Error = Unreadable;
-    fn serialize_element<T: Serialize + ?Sized>(&mut self, _: &T) -> Result<(), Unreadable> {
-        self.0 += 1;
-        Ok(())
-    }
-    fn end(self) -> Result<Field, Unreadable> {
-        Ok(self.list())
-    }
-}
-
-impl SerializeTuple for Count {
-    type Ok = Field;
-    type Error = Unreadable;
-    fn serialize_element<T: Serialize + ?Sized>(&mut self, _: &T) -> Result<(), Unreadable> {
-        self.0 += 1;
-        Ok(())
-    }
-    fn end(self) -> Result<Field, Unreadable> {
-        Ok(self.list())
-    }
-}
-
-impl SerializeTupleStruct for Count {
-    type Ok = Field;
-    type Error = Unreadable;
-    fn serialize_field<T: Serialize + ?Sized>(&mut self, _: &T) -> Result<(), Unreadable> {
-        self.0 += 1;
-        Ok(())
-    }
-    fn end(self) -> Result<Field, Unreadable> {
-        Ok(self.list())
-    }
-}
+parts!(elements [] Count => Field; |this, _| { this.0 += 1; Ok(()) }; |this| Ok(this.list());
+    SerializeSeq::serialize_element, SerializeTuple::serialize_element,
+    SerializeTupleStruct::serialize_field);
 
 /// A compound value a picker does not open: its parts are never serialized, and it ends as
 /// the value fixed when it began.
 struct Skip<T>(T);
 
-impl<T> SerializeSeq for Skip<T> {
-    type Ok = T;
-    type Error = Unreadable;
-    fn serialize_element<V: Serialize + ?Sized>(&mut self, _: &V) -> Result<(), Unreadable> {
-        Ok(())
-    }
-    fn end(self) -> Result<T, Unreadable> {
-        Ok(self.0)
-    }
-}
-
-impl<T> SerializeTuple for Skip<T> {
-    type Ok = T;
-    type Error = Unreadable;
-    fn serialize_element<V: Serialize + ?Sized>(&mut self, _: &V) -> Result<(), Unreadable> {
-        Ok(())
-    }
-    fn end(self) -> Result<T, Unreadable> {
-        Ok(self.0)
-    }
-}
-
-impl<T> SerializeTupleStruct for Skip<T> {
-    type Ok = T;
-    type Error = Unreadable;
-    fn serialize_field<V: Serialize + ?Sized>(&mut self, _: &V) -> Result<(), Unreadable> {
-        Ok(())
-    }
-    fn end(self) -> Result<T, Unreadable> {
-        Ok(self.0)
-    }
-}
-
-impl<T> SerializeTupleVariant for Skip<T> {
-    type Ok = T;
-    type Error = Unreadable;
-    fn serialize_field<V: Serialize + ?Sized>(&mut self, _: &V) -> Result<(), Unreadable> {
-        Ok(())
-    }
-    fn end(self) -> Result<T, Unreadable> {
-        Ok(self.0)
-    }
-}
+parts!(elements [T] Skip<T> => T; |_, _| Ok(()); |this| Ok(this.0);
+    SerializeSeq::serialize_element, SerializeTuple::serialize_element,
+    SerializeTupleStruct::serialize_field, SerializeTupleVariant::serialize_field);
+parts!(fields [T] Skip<T> => T; |_, _, _| Ok(()); |this| Ok(this.0);
+    SerializeStruct, SerializeStructVariant);
 
 impl<T> SerializeMap for Skip<T> {
     type Ok = T;
@@ -1124,36 +794,6 @@ impl<T> SerializeMap for Skip<T> {
         Ok(())
     }
     fn serialize_value<V: Serialize + ?Sized>(&mut self, _: &V) -> Result<(), Unreadable> {
-        Ok(())
-    }
-    fn end(self) -> Result<T, Unreadable> {
-        Ok(self.0)
-    }
-}
-
-impl<T> SerializeStruct for Skip<T> {
-    type Ok = T;
-    type Error = Unreadable;
-    fn serialize_field<V: Serialize + ?Sized>(
-        &mut self,
-        _: &'static str,
-        _: &V,
-    ) -> Result<(), Unreadable> {
-        Ok(())
-    }
-    fn end(self) -> Result<T, Unreadable> {
-        Ok(self.0)
-    }
-}
-
-impl<T> SerializeStructVariant for Skip<T> {
-    type Ok = T;
-    type Error = Unreadable;
-    fn serialize_field<V: Serialize + ?Sized>(
-        &mut self,
-        _: &'static str,
-        _: &V,
-    ) -> Result<(), Unreadable> {
         Ok(())
     }
     fn end(self) -> Result<T, Unreadable> {
