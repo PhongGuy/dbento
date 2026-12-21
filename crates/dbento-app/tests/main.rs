@@ -165,6 +165,7 @@ mod lone_schema;
 mod look;
 mod memory_end;
 mod memory_end_model;
+mod memory_end_view;
 mod menu_rows;
 mod message_ring;
 mod message_runner;
