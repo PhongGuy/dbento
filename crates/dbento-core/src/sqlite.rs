@@ -6,7 +6,7 @@
 
 use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
@@ -71,6 +71,8 @@ enum Ctl {
         generation: u64,
         /// Present under `OnTruncate::Park`: the worker waits on it at a row cut.
         resume: Option<std_mpsc::Receiver<Option<u64>>>,
+        /// Set when the statement's stream is dropped.
+        dropped: Arc<AtomicBool>,
     },
 }
 
@@ -94,11 +96,19 @@ pub(crate) enum Event {
 }
 
 /// One statement's events, plus the resume sender a parked worker waits on. Dropping the
-/// stream drops the sender, which wakes a parked worker so it finishes a write or resets a read.
+/// stream drops the sender, which wakes a parked worker so it finishes a write or resets a read,
+/// and raises `dropped`, which stops a read's step that is under way.
 pub(crate) struct SqliteStream {
     events: mpsc::Receiver<Event>,
     resume: Option<std_mpsc::Sender<Option<u64>>>,
     parked: bool,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Drop for SqliteStream {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+    }
 }
 
 /// Cancellation shared by the session's handles and its worker. Each prepared statement takes
@@ -126,9 +136,28 @@ impl SqliteCancel {
 /// A dropped write's failed commit that no caller has reported; `settle` or `close` does.
 type Unreported = Arc<Mutex<Option<ExecuteError>>>;
 
-/// The running statement's generation and deadline, which the connection's one progress
-/// handler polls. Empty between statements, so nothing else is ever interrupted.
-type Armed = Arc<Mutex<Option<(u64, Option<Instant>)>>>;
+/// What stops the running statement, which the connection's one progress handler polls.
+/// Empty between statements, so nothing else is ever interrupted.
+type Armed = Arc<Mutex<Option<Arming>>>;
+
+/// The running statement's stop conditions: a cancel of its generation, its deadline, and
+/// for a read only, its dropped stream. A write is never stopped by a drop.
+struct Arming {
+    generation: u64,
+    deadline: Option<Instant>,
+    dropped: Option<Arc<AtomicBool>>,
+}
+
+impl Arming {
+    fn stops(&self, cancel: &SqliteCancel) -> bool {
+        cancel.hits(self.generation)
+            || self.deadline.is_some_and(|d| Instant::now() >= d)
+            || self
+                .dropped
+                .as_ref()
+                .is_some_and(|d| d.load(Ordering::SeqCst))
+    }
+}
 
 /// Takes the dropped write's failed commit no caller has reported yet.
 fn take_unreported(unreported: &Unreported) -> Option<ExecuteError> {
@@ -283,6 +312,7 @@ impl Driver for SqliteDriver {
     ) -> Result<(Vec<ColumnInfo>, Self::Stream), ExecuteError> {
         let (reply, wait) = oneshot::channel();
         let (events, rx) = mpsc::channel(1);
+        let dropped = Arc::new(AtomicBool::new(false));
         let generation = script.generation;
         let (resume, resume_rx) = match limits.on_truncate {
             OnTruncate::Park => {
@@ -300,6 +330,7 @@ impl Driver for SqliteDriver {
                 timeout: script.timeout,
                 generation,
                 resume: resume_rx,
+                dropped: Arc::clone(&dropped),
             })
             .is_err()
         {
@@ -310,6 +341,7 @@ impl Driver for SqliteDriver {
             events: rx,
             resume,
             parked: false,
+            dropped,
         };
         Ok((columns, stream))
     }
@@ -713,9 +745,8 @@ fn worker(
         Some(move || {
             slot.lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .is_some_and(|(generation, deadline)| {
-                    stop_cancel.hits(generation) || deadline.is_some_and(|d| Instant::now() >= d)
-                })
+                .as_ref()
+                .is_some_and(|arming| arming.stops(&stop_cancel))
         }),
     );
     let mut conn = Some(conn);
@@ -836,6 +867,7 @@ fn serve_script(
                 timeout,
                 generation,
                 resume,
+                dropped,
             } => match current.take() {
                 Some((mut stmt, counts)) => {
                     let control = Control {
@@ -847,6 +879,7 @@ fn serve_script(
                         unreported: Arc::clone(unreported),
                         status: status.clone(),
                         armed: Arc::clone(armed),
+                        dropped,
                     };
                     if run_statement(conn, &mut stmt, limits, control, reply, &events, counts) {
                         return true;
@@ -1000,6 +1033,8 @@ struct Control {
     status: TxnCell,
     /// The slot the connection's progress handler polls for this statement's stop condition.
     armed: Armed,
+    /// Raised when the statement's stream is dropped.
+    dropped: Arc<AtomicBool>,
 }
 
 impl Control {
@@ -1038,7 +1073,12 @@ fn run_statement(
         return false;
     }
     let arm = |value| *control.armed.lock().unwrap_or_else(PoisonError::into_inner) = value;
-    arm(Some((control.generation, control.deadline)));
+    // Only a read may be stopped by its dropped stream; a write steps on to its commit.
+    arm(Some(Arming {
+        generation: control.generation,
+        deadline: control.deadline,
+        dropped: stmt.readonly().then(|| Arc::clone(&control.dropped)),
+    }));
     let Streamed {
         truncated,
         abandoned,
@@ -1105,6 +1145,15 @@ fn stream_rows(
                 }
             }
             match step {
+                // A read interrupted because its stream is gone was abandoned, not failed.
+                Err(e)
+                    if !writes
+                        && control.dropped.load(Ordering::SeqCst)
+                        && e.sqlite_error_code() == Some(ErrorCode::OperationInterrupted) =>
+                {
+                    abandoned = true;
+                    break;
+                }
                 Err(e) => {
                     failure = Some(control.map_error(e));
                     break;
