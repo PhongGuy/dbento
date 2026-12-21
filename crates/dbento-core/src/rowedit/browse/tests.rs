@@ -697,18 +697,12 @@ fn other_keys_and_engines_keep_quoted_literals() {
     let mixed = keyed(
         Engine::Mysql,
         "shop",
-        &[
-            ("f", "float"),
-            ("d", "double"),
-            ("bits", "bit(8)"),
-            ("y", "year"),
-            ("v", "varchar(9)"),
-        ],
+        &[("d", "double"), ("y", "year"), ("v", "varchar(9)")],
     );
     assert!(
-        unsorted_after(&mixed, &["1", "2", "3", "2024", "1 OR 1=1"])
+        unsorted_after(&mixed, &["2", "2024", "1 OR 1=1"])
             .unwrap()
-            .contains("> ('1', '2', '3', '2024', '1 OR 1=1')\n")
+            .contains("> ('2', '2024', '1 OR 1=1')\n")
     );
     let pg = keyed(
         Engine::Postgres,
@@ -947,4 +941,50 @@ fn a_sort_on_a_flagged_key_needs_that_key_in_its_cursor() {
         assert_eq!(browse_sql(&t, &b), Err(BrowseError::Keyset), "{key:?}");
         assert_eq!(keyset_fits(&t, &b), Err(BrowseError::Keyset), "{key:?}");
     }
+}
+
+#[test]
+fn an_unsorted_mysql_key_unlike_its_literal_cannot_continue() {
+    for ty in ["enum('b','a')", "set('b','a')", "float", "json", "bit(8)"] {
+        let t = keyed(Engine::Mysql, "shop", &[("id", "bigint"), ("k", ty)]);
+        let b = unsorted(&t, &[num("1"), txt("b")]);
+        assert_eq!(browse_sql(&t, &b), Err(unkeyable("k")), "{ty}");
+        assert_eq!(keyset_fits(&t, &b), Err(unkeyable("k")), "{ty}");
+    }
+    let first = keyed(Engine::Mysql, "shop", &[("a", "float"), ("b", "enum('x')")]);
+    assert_eq!(
+        browse_sql(&first, &unsorted(&first, &[num("0.1"), txt("x")])),
+        Err(unkeyable("a"))
+    );
+}
+
+#[test]
+fn an_unsorted_postgres_float_key_continues_only_under_the_digits_pin() {
+    let t = keyed(Engine::Postgres, "public", &[("f", "pg_catalog.float8")]);
+    let b = unsorted(&t, &[num("0.1")]);
+    assert_eq!(browse_sql(&t, &b), Err(unkeyable("f")));
+    assert_eq!(keyset_fits(&t, &b), Err(unkeyable("f")));
+    let pinned = t.with_pins(&[("extra_float_digits", "3")]);
+    assert!(
+        browse_sql(&pinned, &b)
+            .unwrap()
+            .contains("WHERE (f) > ('0.1')\n")
+    );
+    assert_eq!(keyset_fits(&pinned, &b), Ok(()));
+}
+
+#[test]
+fn unsorted_duckdb_and_sqlite_blob_keys_still_continue() {
+    let duck = keyed(Engine::Duckdb, "main", &[("f", "DOUBLE")]);
+    let b = unsorted(&duck, &[num("0.1")]);
+    assert!(browse_sql(&duck, &b).unwrap().contains("> ('0.1')\n"));
+    assert_eq!(keyset_fits(&duck, &b), Ok(()));
+    let lite = lite_blob_key();
+    let b = unsorted(&lite, &[SortValue::Bytes(vec![1, 2])]);
+    assert!(
+        browse_sql(&lite, &b)
+            .unwrap()
+            .contains("WHERE (k) > (X'0102')\n")
+    );
+    assert_eq!(keyset_fits(&lite, &b), Ok(()));
 }
