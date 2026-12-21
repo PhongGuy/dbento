@@ -23,7 +23,7 @@ use crate::introspect::{
     SchemaInfo, capped, quote_ident,
 };
 use crate::ranges::statement_ranges;
-use crate::rowedit::{EditValue, Param};
+use crate::rowedit::{EditValue, Param, SortValue};
 use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
     Limits, OnTruncate, Outcome, Prepared, StreamItem, TruncatedBy,
@@ -503,13 +503,7 @@ impl SqliteDriver {
         params: &[Param],
     ) -> Result<u64, ExecuteError> {
         let sql = sql.to_owned();
-        let values: Vec<Value> = params
-            .iter()
-            .map(|p| match p {
-                Param::Text(t) => Value::Text(t.clone()),
-                Param::Bytes(b) => Value::Blob(b.clone()),
-            })
-            .collect();
+        let values: Vec<Value> = params.iter().map(bound_value).collect();
         let changed = self
             .on_worker(move |c| c.execute(&sql, params_from_iter(values)))
             .await?;
@@ -538,14 +532,36 @@ impl SqliteDriver {
         sql: &str,
         params: &[Param],
     ) -> Result<Vec<Vec<EditValue>>, ExecuteError> {
+        self.query_rows(sql, params, |value, scratch| {
+            owned(rendered(value, scratch))
+        })
+        .await
+    }
+
+    /// Runs a bound statement like `query_bound`, keeping each value's storage class: an
+    /// integer or real comes back as a Number of its rendered digits.
+    pub(crate) async fn query_bound_classed(
+        &mut self,
+        sql: &str,
+        params: &[Param],
+    ) -> Result<Vec<Vec<SortValue>>, ExecuteError> {
+        self.query_rows(sql, params, |value, scratch| {
+            let number = matches!(value, ValueRef::Integer(_) | ValueRef::Real(_));
+            SortValue::from_cell(rendered(value, scratch), number)
+        })
+        .await
+    }
+
+    /// Runs a bound statement and maps each value of its rows with `cell`, which may render
+    /// into the shared scratch buffer.
+    async fn query_rows<T: Send + 'static>(
+        &mut self,
+        sql: &str,
+        params: &[Param],
+        cell: fn(ValueRef<'_>, &mut String) -> T,
+    ) -> Result<Vec<Vec<T>>, ExecuteError> {
         let sql = sql.to_owned();
-        let values: Vec<Value> = params
-            .iter()
-            .map(|p| match p {
-                Param::Text(t) => Value::Text(t.clone()),
-                Param::Bytes(b) => Value::Blob(b.clone()),
-            })
-            .collect();
+        let values: Vec<Value> = params.iter().map(bound_value).collect();
         self.on_worker(move |c| {
             let mut statement = c.prepare(&sql)?;
             let width = statement.column_count();
@@ -554,7 +570,7 @@ impl SqliteDriver {
             let mut scratch = String::new();
             while let Some(row) = rows.next()? {
                 let values = (0..width)
-                    .map(|i| Ok(owned(rendered(row.get_ref(i)?, &mut scratch))))
+                    .map(|i| Ok(cell(row.get_ref(i)?, &mut scratch)))
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 out.push(values);
             }
@@ -1262,6 +1278,23 @@ fn push_rendered(
     Ok(b.push_typed_row(&cells, |i| numbers[i]))
 }
 
+/// A bound parameter as the value SQLite receives. A number is bound in the class `rendered`
+/// read it from: an integer when it parses as one, else a real (which reads `inf` too).
+fn bound_value(param: &Param) -> Value {
+    match param {
+        Param::Text(t) => Value::Text(t.clone()),
+        Param::Bytes(b) => Value::Blob(b.clone()),
+        Param::Number(n) => n
+            .parse::<i64>()
+            .map(Value::Integer)
+            .or_else(|_| n.parse::<f64>().map(Value::Real))
+            // Unreachable for a rendered cell; as text it can only ever match text.
+            // Past inf, `rendered` never writes what f64 accepts but `number_ok` rejects
+            // (NaN, "+5", "infinity").
+            .unwrap_or_else(|_| Value::Text(n.clone())),
+    }
+}
+
 /// `value` as a browse cell: numbers rendered into `s`, Real in Rust's shortest round-trip
 /// form, and text that is not UTF-8 as bytes.
 fn rendered<'a>(value: ValueRef<'a>, s: &'a mut String) -> CellRef<'a> {
@@ -1355,6 +1388,22 @@ mod cancel_tests {
         };
         cancel.cancel();
         assert!(cancel.hits(5));
+    }
+}
+
+#[cfg(test)]
+mod bound_value_tests {
+    use super::*;
+
+    #[test]
+    fn a_number_binds_as_an_integer_when_it_parses_as_one_else_as_a_real() {
+        let bound = |n: &str| bound_value(&Param::Number(n.to_owned()));
+        assert_eq!(bound("5"), Value::Integer(5));
+        assert_eq!(bound("-9223372036854775808"), Value::Integer(i64::MIN));
+        assert_eq!(bound("5.0"), Value::Real(5.0));
+        assert_eq!(bound("1e16"), Value::Real(1e16));
+        assert_eq!(bound("inf"), Value::Real(f64::INFINITY));
+        assert_eq!(bound("-inf"), Value::Real(f64::NEG_INFINITY));
     }
 }
 

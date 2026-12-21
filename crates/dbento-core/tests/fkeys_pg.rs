@@ -1,7 +1,7 @@
 //! Foreign keys in both directions on Postgres, partitions included.
 use crate::support::{PgFixture, pg_fixture, text};
 use dbento_core::{
-    Browse, EditValue, Engine, FkDirection, ForeignKey, RelationRef, SessionOptions, browse_sql,
+    Browse, Engine, FkDirection, ForeignKey, RelationRef, SessionOptions, SortValue, browse_sql,
     key_filter,
 };
 
@@ -190,14 +190,14 @@ async fn key_filters_match_quoted_columns_bytes_and_backslashes() {
     let album = fx.target("Other", "Album").await;
     let f = key_filter(
         Engine::Postgres,
-        &[("AlbumId".to_owned(), EditValue::Text("7".into()))],
+        &[("AlbumId".to_owned(), SortValue::Text("7".into()))],
     );
     let sql = browse_sql(&album, &Browse::new(f, None)).unwrap();
     assert_eq!(fx.row(&count(sql)).await[0], text("1"));
     let blobs = fx.target("public", "blobs").await;
     let pairs = [
-        ("k".to_owned(), EditValue::Bytes(vec![1, 0xab])),
-        ("s".to_owned(), EditValue::Text("a\\b".into())),
+        ("k".to_owned(), SortValue::Bytes(vec![1, 0xab])),
+        ("s".to_owned(), SortValue::Text("a\\b".into())),
     ];
     let sql = browse_sql(
         &blobs,
@@ -213,7 +213,7 @@ async fn key_filters_match_a_quote_beside_a_backslash() {
     let blobs = fx.target("public", "blobs").await;
     let f = key_filter(
         Engine::Postgres,
-        &[("s".to_owned(), EditValue::Text("it's\\".into()))],
+        &[("s".to_owned(), SortValue::Text("it's\\".into()))],
     );
     let sql = browse_sql(&blobs, &Browse::new(f, None)).unwrap();
     let sql = format!("SELECT encode(k, 'hex') FROM ({sql}) AS s");

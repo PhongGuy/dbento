@@ -1,5 +1,5 @@
 //! Reference links of one browse row: the far table, its key and the filter that browses it.
-use crate::support::{fixture, ready, wait_real};
+use crate::support::{fixture, init_tokio, pg_ready, ready, wait_real};
 use dbento_app::record::{RefLink, key_text, references};
 use dbento_app::staged::GridRow::{Inserted, Loaded};
 use dbento_core::{EditValue, FkDirection, RelationRef};
@@ -37,7 +37,7 @@ fn an_outgoing_link_keys_the_referenced_table_by_the_loaded_value(cx: &mut TestA
                 direction: FkDirection::Outgoing,
                 relation: RelationRef::new("main", "a"),
                 key: vec![("id".to_owned(), text("1"))],
-                filter: Some("id = '1'".to_owned()),
+                filter: Some("id = 1".to_owned()),
             }]
         );
         let null = references(m, Loaded(1));
@@ -48,7 +48,7 @@ fn an_outgoing_link_keys_the_referenced_table_by_the_loaded_value(cx: &mut TestA
     m.read_with(cx, |m, _| {
         assert_eq!(
             references(m, Loaded(0))[0].filter.as_deref(),
-            Some("id = '1'")
+            Some("id = 1")
         );
     });
     assert_eq!(m.update(cx, |m, cx| m.add_row(cx)), Some(0));
@@ -66,7 +66,7 @@ fn an_incoming_link_keys_the_referencing_table_by_this_rows_key(cx: &mut TestApp
                 direction: FkDirection::Incoming,
                 relation: RelationRef::new("main", "b"),
                 key: vec![("a_id".to_owned(), text("1"))],
-                filter: Some("a_id = '1'".to_owned()),
+                filter: Some("a_id = 1".to_owned()),
             }]
         );
     });
@@ -99,12 +99,54 @@ fn a_composite_key_pairs_columns_in_key_order(cx: &mut TestAppContext) {
     c.read_with(cx, |m, _| {
         let out = &references(m, Loaded(0))[0];
         assert_eq!(out.relation, RelationRef::new("main", "p"));
-        assert_eq!(out.filter.as_deref(), Some("y = '2' AND x = '1'"));
+        assert_eq!(out.filter.as_deref(), Some("y = 2 AND x = 1"));
     });
     let p = ready(cx, &fx, "p");
     p.read_with(cx, |m, _| {
         let inc = &references(m, Loaded(0))[0];
         assert_eq!(inc.relation, RelationRef::new("main", "c"));
-        assert_eq!(inc.filter.as_deref(), Some("a = '2' AND b = '1'"));
+        assert_eq!(inc.filter.as_deref(), Some("a = 2 AND b = 1"));
+    });
+}
+
+// A parent key with no affinity holds 5 and '5' apart, so each child follows the class it holds.
+#[gpui_kit::test]
+fn a_sqlite_link_writes_a_stored_number_bare_and_a_stored_text_quoted(cx: &mut TestAppContext) {
+    let fx = fixture(
+        "CREATE TABLE p(id PRIMARY KEY); \
+         CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id)); \
+         INSERT INTO p VALUES (5), ('5'); INSERT INTO c VALUES (1, 5), (2, '5');",
+        "",
+    );
+    let m = ready(cx, &fx, "c");
+    m.read_with(cx, |m, _| {
+        let number = &references(m, Loaded(0))[0];
+        assert_eq!(number.filter.as_deref(), Some("id = 5"));
+        assert_eq!(number.key, vec![("id".to_owned(), text("5"))]);
+        assert_eq!(
+            references(m, Loaded(1))[0].filter.as_deref(),
+            Some("id = '5'")
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn a_postgres_link_quotes_a_number_as_before(cx: &mut TestAppContext) {
+    init_tokio(cx);
+    let rt = cx.update(|cx| dbento_app::tokio_bridge::handle(cx));
+    let _enter = rt.enter();
+    let (_db, _dir, m) = pg_ready(
+        cx,
+        &rt,
+        "CREATE TABLE a(id int PRIMARY KEY); \
+         CREATE TABLE b(id int PRIMARY KEY, a_id int REFERENCES a(id)); \
+         INSERT INTO a VALUES (5); INSERT INTO b VALUES (1, 5);",
+        "b",
+    );
+    m.read_with(cx, |m, _| {
+        assert_eq!(
+            references(m, Loaded(0))[0].filter.as_deref(),
+            Some("id = '5'")
+        );
     });
 }

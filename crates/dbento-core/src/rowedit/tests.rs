@@ -375,7 +375,7 @@ fn null_keys_match_with_is_null() {
 }
 
 #[test]
-fn sqlite_untyped_keys_also_match_stored_numbers() {
+fn sqlite_untyped_keys_match_only_their_stored_class() {
     let np = EditTarget::new(
         RelationRef::new("main", "np"),
         Engine::Sqlite,
@@ -399,13 +399,13 @@ fn sqlite_untyped_keys_also_match_stored_numbers() {
     assert_eq!(
         bound(&b),
         vec![stmt(
-            "UPDATE main.np SET x = ?1 WHERE (id = ?2 OR (typeof(id) IN ('integer','real') AND CAST(id AS NUMERIC) = ?2)) AND (tag = ?3 OR (typeof(tag) IN ('integer','real') AND CAST(tag AS NUMERIC) = ?3))",
+            "UPDATE main.np SET x = ?1 WHERE id = ?2 AND tag = ?3",
             vec![p("y"), p("5"), p("abc")],
         )]
     );
     assert_eq!(
         render_sql(&b),
-        "UPDATE main.np SET x = 'y' WHERE (id = '5' OR (typeof(id) IN ('integer','real') AND CAST(id AS NUMERIC) = '5')) AND (tag = 'abc' OR (typeof(tag) IN ('integer','real') AND CAST(tag AS NUMERIC) = 'abc'));"
+        "UPDATE main.np SET x = 'y' WHERE id = '5' AND tag = 'abc';"
     );
     let b = batch(
         np,
@@ -1644,17 +1644,191 @@ fn a_flagged_sqlite_key_is_matched_by_its_bytes() {
     let got = bound(&b);
     assert_eq!(
         got[0].sql,
-        "UPDATE main.fk SET v = ?1 WHERE k COLLATE BINARY = ?2 AND (u COLLATE BINARY = ?3 OR (typeof(u) IN ('integer','real') AND CAST(u AS NUMERIC) = ?3))"
+        "UPDATE main.fk SET v = ?1 WHERE k COLLATE BINARY = ?2 AND u COLLATE BINARY = ?3"
     );
     assert_eq!(got[0].params, [p("9"), p("a"), p("b")]);
     assert_eq!(
         got[0].guard.as_ref().unwrap().sql,
-        "SELECT v FROM main.fk WHERE k COLLATE BINARY = ?1 AND (u COLLATE BINARY = ?2 OR (typeof(u) IN ('integer','real') AND CAST(u AS NUMERIC) = ?2))"
+        "SELECT v FROM main.fk WHERE k COLLATE BINARY = ?1 AND u COLLATE BINARY = ?2"
     );
     assert_eq!(
         render_sql(&b),
-        "UPDATE main.fk SET v = 9 WHERE k COLLATE BINARY = 'a' AND (u COLLATE BINARY = 'b' OR (typeof(u) IN ('integer','real') AND CAST(u AS NUMERIC) = 'b'));\n\
-         DELETE FROM main.fk WHERE k COLLATE BINARY = 'a' AND (u COLLATE BINARY = 'b' OR (typeof(u) IN ('integer','real') AND CAST(u AS NUMERIC) = 'b'));\n\
+        "UPDATE main.fk SET v = 9 WHERE k COLLATE BINARY = 'a' AND u COLLATE BINARY = 'b';\n\
+         DELETE FROM main.fk WHERE k COLLATE BINARY = 'a' AND u COLLATE BINARY = 'b';\n\
          DELETE FROM main.fk WHERE k COLLATE BINARY = X'0a' AND u IS NULL;"
+    );
+}
+
+fn typed(p: &[(&str, SortValue)]) -> RowKey {
+    RowKey::typed(
+        p.iter()
+            .map(|(c, v)| ((*c).to_owned(), v.clone()))
+            .collect(),
+    )
+}
+
+fn num(s: &str) -> SortValue {
+    SortValue::Number(s.to_owned())
+}
+
+fn text(s: &str) -> SortValue {
+    SortValue::Text(s.to_owned())
+}
+
+fn untyped_lite() -> EditTarget {
+    EditTarget::new(
+        RelationRef::new("main", "np"),
+        Engine::Sqlite,
+        vec![
+            col("id", "", true, None),
+            col("tag", "ANY", true, None),
+            col("u", "", true, None).with_key_binary(true),
+            col("x", "TEXT", true, None),
+        ],
+        strings(&["id", "tag", "u"]),
+        vec![],
+        false,
+    )
+}
+
+fn update_x(target: EditTarget, key: RowKey) -> EditBatch {
+    batch(
+        target,
+        vec![Change::Update {
+            key,
+            set: pairs(&[("x", t("y"))]),
+            expected: vec![],
+        }],
+    )
+}
+
+#[test]
+fn a_sqlite_key_part_is_matched_in_the_class_it_was_stored_in() {
+    let b = update_x(
+        untyped_lite(),
+        typed(&[("id", num("5")), ("tag", text("5")), ("u", num("-2.5"))]),
+    );
+    assert_eq!(
+        bound(&b),
+        vec![stmt(
+            "UPDATE main.np SET x = ?1 WHERE id = ?2 AND tag = ?3 AND u COLLATE BINARY = ?4",
+            vec![
+                p("y"),
+                Param::Number("5".to_owned()),
+                p("5"),
+                Param::Number("-2.5".to_owned()),
+            ],
+        )]
+    );
+    assert_eq!(
+        render_sql(&b),
+        "UPDATE main.np SET x = 'y' WHERE id = 5 AND tag = '5' AND u COLLATE BINARY = -2.5;"
+    );
+}
+
+#[test]
+fn a_sqlite_number_part_previews_bare_whatever_the_column_type() {
+    // A REAL stored in an INTEGER column is not an integer literal, yet still a number.
+    let b = batch(
+        lite(),
+        vec![Change::Delete {
+            key: typed(&[("id", num("1.5"))]),
+            expected: vec![],
+        }],
+    );
+    assert_eq!(
+        render_sql(&b),
+        "DELETE FROM main.\"order items\" WHERE id = 1.5;"
+    );
+    assert_eq!(bound(&b)[0].params, [Param::Number("1.5".to_owned())]);
+}
+
+#[test]
+fn an_infinite_sqlite_number_part_previews_as_an_overflowing_literal() {
+    let b = update_x(
+        untyped_lite(),
+        typed(&[("id", num("inf")), ("tag", num("-inf")), ("u", text("a"))]),
+    );
+    assert_eq!(
+        render_sql(&b),
+        "UPDATE main.np SET x = 'y' WHERE id = 9e999 AND tag = -9e999 AND u COLLATE BINARY = 'a';"
+    );
+    assert_eq!(
+        bound(&b)[0].params[1..3],
+        [
+            Param::Number("inf".to_owned()),
+            Param::Number("-inf".to_owned())
+        ]
+    );
+}
+
+#[test]
+fn number_parts_on_postgres_and_mysql_bind_and_render_as_text() {
+    for target in [pg(), my()] {
+        let as_number = update_like(target.clone(), typed(&[("id", num("5"))]));
+        let as_text = update_like(target.clone(), key(&[("id", t("5"))]));
+        assert_eq!(bound(&as_number), bound(&as_text), "{:?}", target.engine());
+        assert_eq!(
+            render_sql(&as_number),
+            render_sql(&as_text),
+            "{:?}",
+            target.engine()
+        );
+        assert!(
+            bound(&as_number)
+                .iter()
+                .flat_map(|s| &s.params)
+                .all(|p| !matches!(p, Param::Number(_)))
+        );
+    }
+}
+
+// An Update that also deletes, so each statement form that writes a key is compared.
+fn update_like(target: EditTarget, key: RowKey) -> EditBatch {
+    let set = if target.engine() == Engine::Postgres {
+        pairs(&[("title", t("x"))])
+    } else {
+        pairs(&[("id", t("6"))])
+    };
+    batch(
+        target,
+        vec![
+            Change::Update {
+                key: key.clone(),
+                set,
+                expected: pairs(&[("id", t("5"))]),
+            },
+            Change::Delete {
+                key,
+                expected: pairs(&[("id", t("5"))]),
+            },
+        ],
+    )
+}
+
+#[test]
+fn a_row_key_compares_by_class_as_well_as_value() {
+    use std::collections::HashSet;
+    let number = typed(&[("id", num("5"))]);
+    let typed_text = typed(&[("id", text("5"))]);
+    let plain = key(&[("id", t("5"))]);
+    assert_ne!(number, plain);
+    assert_eq!(typed_text, plain);
+    let set: HashSet<RowKey> = [number.clone(), typed_text, plain].into_iter().collect();
+    assert_eq!(set.len(), 2);
+    assert_eq!(number.values(), pairs(&[("id", t("5"))]).as_slice());
+    assert_eq!(number.parts(), vec![("id".to_owned(), num("5"))]);
+    let mixed = key(&[
+        ("a", EditValue::Null),
+        ("b", EditValue::Bytes(vec![1])),
+        ("c", t("x")),
+    ]);
+    assert_eq!(
+        mixed.parts(),
+        vec![
+            ("a".to_owned(), SortValue::Null),
+            ("b".to_owned(), SortValue::Bytes(vec![1])),
+            ("c".to_owned(), text("x")),
+        ]
     );
 }

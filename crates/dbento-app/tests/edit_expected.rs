@@ -2,7 +2,7 @@
 //! it loaded is refused instead of overwritten.
 use crate::support::{exec, fixture, ready, value_of, wait_idle, wait_unlocked};
 use dbento_app::staged::GridRow;
-use dbento_core::{Change, EditValue, RowKey};
+use dbento_core::{Change, EditValue, RowKey, SortValue};
 use gpui_kit::TestAppContext;
 
 const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, note TEXT, \
@@ -12,8 +12,9 @@ const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, note TEXT, \
 fn text(s: &str) -> EditValue {
     EditValue::Text(s.into())
 }
+// An INTEGER PRIMARY KEY loads as a number, so the staged key keeps that class.
 fn key(id: &str) -> RowKey {
-    RowKey::new(vec![("id".into(), text(id))])
+    RowKey::typed(vec![("id".into(), SortValue::Number(id.into()))])
 }
 
 #[gpui_kit::test]

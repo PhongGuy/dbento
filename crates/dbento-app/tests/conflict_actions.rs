@@ -7,7 +7,7 @@ use crate::support::{
 use dbento_app::results_pane::ResultsPane;
 use dbento_app::staged::{Fresh, GridRow, fresh_text, was_fresh_text};
 use dbento_app::tab_model::TabModel;
-use dbento_core::{CellRef, Change, EditValue, RelationKind, RowKey};
+use dbento_core::{CellRef, Change, EditValue, RelationKind, RowKey, SortValue};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, ElementId, Entity, Focusable as _, TestAppContext};
 
@@ -387,7 +387,7 @@ fn a_cell_reverted_and_staged_again_after_a_reload_keeps_the_reloaded_baseline(
     assert_eq!(
         m.read_with(cx, |m, _| m.edits().changes().0),
         vec![Change::Update {
-            key: RowKey::new(vec![("id".into(), EditValue::Text("1".into()))]),
+            key: RowKey::typed(vec![("id".into(), SortValue::Number("1".into()))]),
             set: vec![("name".into(), EditValue::Text("mine2".into()))],
             expected: vec![("name".into(), EditValue::Text("theirs".into()))],
         }]

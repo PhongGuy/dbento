@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use crate::support::{Cell, Fixture, edit_value, pairs, rejected, row_key, sqlite_fixture, val};
 use dbento_core::{
-    ApplyError, Change, ChangeOutcome, EditBatch, EditValue, RowKey, apply, render_sql,
+    ApplyError, Change, ChangeOutcome, EditBatch, EditValue, RowKey, SortValue, apply, render_sql,
 };
 
 const SETUP: &str = "
@@ -268,20 +268,136 @@ async fn render_sql_run_directly_matches_apply_on_sqlite() {
     );
 }
 
+/// The value of a loaded cell, Number when SQLite stored it as a number.
+fn sort_value(cell: &Cell, number: bool) -> SortValue {
+    match cell {
+        Cell::Null => SortValue::Null,
+        Cell::Text(t) if number => SortValue::Number(t.clone()),
+        Cell::Text(t) => SortValue::Text(t.clone()),
+        Cell::Bytes(b) => SortValue::Bytes(b.clone()),
+    }
+}
+
+/// `columns` of a row as one text naming each stored value with its class, as `quote` writes it.
+fn identity(columns: &[&str]) -> String {
+    columns
+        .iter()
+        .map(|c| format!("quote({c})"))
+        .collect::<Vec<_>>()
+        .join(" || ',' || ")
+}
+
+/// The keys over `columns` of each row of `ku` as a browse delivers them: the rendered cells,
+/// typed by the class each was stored in, beside the row's identity.
+async fn loaded_keys(fx: &Fixture, columns: &[&str]) -> Vec<(RowKey, String)> {
+    let n = columns.len();
+    let classes: Vec<String> = columns.iter().map(|c| format!("typeof({c})")).collect();
+    let sql = format!(
+        "SELECT {}, {}, {} FROM ku",
+        columns.join(", "),
+        classes.join(", "),
+        identity(columns)
+    );
+    fx.rows(&sql)
+        .await
+        .into_iter()
+        .map(|row| {
+            let parts = columns
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let number =
+                        matches!(&row[n + i], Cell::Text(t) if t == "integer" || t == "real");
+                    ((*c).to_owned(), sort_value(&row[i], number))
+                })
+                .collect();
+            let Cell::Text(id) = &row[2 * n] else {
+                panic!("quote gives text: {row:?}")
+            };
+            (RowKey::typed(parts), id.clone())
+        })
+        .collect()
+}
+
+/// Applies `change` alone and commits it, giving the rows it touched or what rejected it.
+async fn apply_one(fx: &Fixture, change: Change) -> String {
+    let target = fx.target("ku").await;
+    match fx.apply_changes(&target, vec![change]).await {
+        Ok(applied) => {
+            let n = applied.affected();
+            applied.commit().await.unwrap();
+            format!("applied {n}")
+        }
+        Err(ApplyError::Rejected { outcomes }) => format!("{outcomes:?}"),
+        Err(e) => format!("{e:?}"),
+    }
+}
+
+/// Updates and then deletes the row of each key of `ku` over `columns` in turn, each on a fresh
+/// database built by `setup`, checking that each edit touched exactly that row. Gives the
+/// identity of every row edited.
+async fn edit_each_key(setup: &str, columns: &[&str]) -> Vec<String> {
+    let id = identity(columns);
+    let all = format!("SELECT group_concat({id}, ' ' ORDER BY {id}) FROM ku");
+    let keys = loaded_keys(&sqlite_fixture(setup, ""), columns).await;
+    let mut edited = Vec::new();
+    for (key, row) in keys {
+        let fx = sqlite_fixture(setup, "");
+        let before = fx.text(&all);
+        let updated = apply_one(
+            &fx,
+            Change::Update {
+                key: key.clone(),
+                set: pairs(&[("v", val("1"))]),
+                expected: vec![],
+            },
+        )
+        .await;
+        assert_eq!(updated, "applied 1", "update of {row}");
+        assert_eq!(
+            fx.text(&format!(
+                "SELECT coalesce(group_concat({id}, ' '), '') FROM ku WHERE v IS NOT NULL"
+            )),
+            row,
+            "the update of {row} changed exactly its row"
+        );
+        let deleted = apply_one(
+            &fx,
+            Change::Delete {
+                key,
+                expected: vec![],
+            },
+        )
+        .await;
+        assert_eq!(deleted, "applied 1", "delete of {row}");
+        let left: Vec<&str> = before.split(' ').filter(|r| *r != row).collect();
+        let after = fx.text(&format!(
+            "SELECT coalesce(group_concat({id}, ' ' ORDER BY {id}), '') FROM ku"
+        ));
+        assert_eq!(
+            after,
+            left.join(" "),
+            "the delete of {row} removed exactly its row"
+        );
+        edited.push(row);
+    }
+    edited.sort();
+    edited
+}
+
 #[tokio::test]
-async fn untyped_keys_match_numbers_by_value() {
+async fn untyped_keys_match_each_stored_class_exactly() {
     let fx = sqlite_fixture(
         "CREATE TABLE ku(k PRIMARY KEY, v); \
          INSERT INTO ku VALUES (5, 0), (0.30000000000000004, 0), ('abc', 0), (X'0a', 0);",
         "",
     );
     let target = fx.target("ku").await;
-    let changes = fx
-        .rows("SELECT k FROM ku")
+    let changes = loaded_keys(&fx, &["k"])
         .await
-        .iter()
-        .map(|r| Change::Update {
-            key: RowKey::new(vec![("k".to_owned(), edit_value(&r[0]))]),
+        .into_iter()
+        .map(|(key, _)| Change::Update {
+            key,
             set: pairs(&[("v", val("1"))]),
             expected: vec![],
         })
@@ -292,61 +408,154 @@ async fn untyped_keys_match_numbers_by_value() {
     assert_eq!(fx.count("SELECT count(*) FROM ku WHERE v = '1'"), 4);
 }
 
-/// Updates and deletes the row of each key of `table` in turn, as the grid would stage it.
-async fn edit_each_key(table_sql: &str, values: &str) -> Vec<String> {
-    let setup = format!("CREATE TABLE ku{table_sql}; INSERT INTO ku(k) VALUES {values};");
-    let keys = sqlite_fixture(&setup, "")
-        .rows("SELECT k FROM ku ORDER BY k")
-        .await;
-    let mut seen = Vec::new();
-    for row in &keys {
-        let fx = sqlite_fixture(&setup, "");
-        let target = fx.target("ku").await;
-        let key = RowKey::new(vec![("k".to_owned(), edit_value(&row[0]))]);
-        for change in [
-            Change::Update {
-                key: key.clone(),
-                set: pairs(&[("v", val("1"))]),
-                expected: vec![],
-            },
-            Change::Delete {
-                key: key.clone(),
-                expected: vec![],
-            },
-        ] {
-            seen.push(match fx.apply_changes(&target, vec![change]).await {
-                Ok(applied) => {
-                    let n = applied.affected();
-                    applied.commit().await.unwrap();
-                    format!("applied {n}")
-                }
-                Err(ApplyError::Rejected { outcomes }) => format!("{outcomes:?}"),
-                Err(e) => format!("{e:?}"),
-            });
-        }
-        let left = fx.count("SELECT count(*) FROM ku");
-        seen.push(format!("{left} left"));
-    }
-    seen
-}
-
 #[tokio::test]
 async fn untyped_keys_update_and_delete_exactly_one_row() {
-    let seen = edit_each_key(
-        "(k PRIMARY KEY, v)",
-        "(5), (9007199254740993), (0.30000000000000004), (1e300), ('abc'), ('1e3')",
+    let edited = edit_each_key(
+        "CREATE TABLE ku(k PRIMARY KEY, v); INSERT INTO ku(k) VALUES (5), (9007199254740993), \
+         (0.30000000000000004), (1e300), ('abc'), ('1e3');",
+        &["k"],
     )
     .await;
-    let want = ["applied 1", "applied 1", "5 left"].repeat(6);
-    assert_eq!(seen, want);
+    assert_eq!(edited.len(), 6, "{edited:?}");
 }
 
 #[tokio::test]
-async fn an_untyped_number_beside_the_same_text_is_ambiguous_and_rolls_back() {
-    let seen = edit_each_key("(k PRIMARY KEY, v)", "(5), ('5')").await;
-    // The number's text matches both rows; the text row's key is the same text.
-    let want = ["[Ambiguous(2)]", "[Ambiguous(2)]", "2 left"].repeat(2);
-    assert_eq!(seen, want);
+async fn an_untyped_number_beside_the_same_text_edits_only_its_own_row() {
+    let edited = edit_each_key(
+        "CREATE TABLE ku(k PRIMARY KEY, v); INSERT INTO ku(k) VALUES (5), ('5');",
+        &["k"],
+    )
+    .await;
+    assert_eq!(edited, ["'5'", "5"]);
+}
+
+#[tokio::test]
+async fn a_loaded_text_key_whose_row_went_is_a_conflict_not_the_same_number() {
+    let fx = sqlite_fixture(
+        "CREATE TABLE ku(k PRIMARY KEY, v); INSERT INTO ku VALUES ('1', 0), (1, 0);",
+        "",
+    );
+    let (key, _) = loaded_keys(&fx, &["k"])
+        .await
+        .into_iter()
+        .find(|(_, row)| row == "'1'")
+        .unwrap();
+    rusqlite::Connection::open(fx.db_path())
+        .unwrap()
+        .execute("DELETE FROM ku WHERE typeof(k) = 'text'", [])
+        .unwrap();
+    let target = fx.target("ku").await;
+    let outcomes = rejected(
+        fx.apply_changes(
+            &target,
+            vec![Change::Update {
+                key,
+                set: pairs(&[("v", val("9"))]),
+                expected: vec![],
+            }],
+        )
+        .await,
+    );
+    assert_eq!(outcomes, vec![ChangeOutcome::Conflict]);
+    assert_eq!(
+        fx.text("SELECT group_concat(quote(k) || '=' || quote(v), ' ') FROM ku"),
+        "1=0"
+    );
+}
+
+#[tokio::test]
+async fn a_strict_any_key_matches_each_stored_class_exactly() {
+    let edited = edit_each_key(
+        "CREATE TABLE ku(k ANY PRIMARY KEY, v ANY) STRICT; INSERT INTO ku(k) VALUES (5), ('5');",
+        &["k"],
+    )
+    .await;
+    assert_eq!(edited, ["'5'", "5"]);
+}
+
+#[tokio::test]
+async fn a_blob_key_and_a_without_rowid_key_match_each_stored_class_exactly() {
+    for table in [
+        "ku(k BLOB PRIMARY KEY, v)",
+        "ku(k PRIMARY KEY, v) WITHOUT ROWID",
+    ] {
+        let edited = edit_each_key(
+            &format!("CREATE TABLE {table}; INSERT INTO ku(k) VALUES (5), ('5');"),
+            &["k"],
+        )
+        .await;
+        assert_eq!(edited, ["'5'", "5"], "{table}");
+    }
+}
+
+#[tokio::test]
+async fn a_composite_untyped_key_matches_each_part_by_its_class() {
+    let edited = edit_each_key(
+        "CREATE TABLE ku(a, b, v, PRIMARY KEY(a, b)); INSERT INTO ku(a, b) VALUES (1, '1'), ('1', 1);",
+        &["a", "b"],
+    )
+    .await;
+    assert_eq!(edited, ["'1',1", "1,'1'"]);
+}
+
+#[tokio::test]
+async fn untyped_real_keys_round_trip_through_their_rendered_cells() {
+    let edited = edit_each_key(
+        "CREATE TABLE ku(k PRIMARY KEY, v); INSERT INTO ku(k) VALUES (1.5), (0.1), (1e20);",
+        &["k"],
+    )
+    .await;
+    assert_eq!(edited, ["0.1", "1.0e+20", "1.5"]);
+}
+
+#[tokio::test]
+async fn number_keys_edit_rowid_tables_and_integer_primary_keys() {
+    let fx = setup();
+    let number = |column: &str, n: &str| {
+        RowKey::typed(vec![(column.to_owned(), SortValue::Number(n.to_owned()))])
+    };
+    let target = fx.target("t").await;
+    let applied = fx
+        .apply_changes(
+            &target,
+            vec![
+                Change::Update {
+                    key: number("id", "1"),
+                    set: pairs(&[("name", val("one"))]),
+                    expected: vec![],
+                },
+                Change::Delete {
+                    key: number("id", "2"),
+                    expected: vec![],
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(applied.affected(), 2);
+    applied.commit().await.unwrap();
+    assert_eq!(fx.text(SNAP), "1:one:10:-:20 3:c:30:-:60");
+    for (table, column) in [("plain", "rowid"), ("shadow", "_rowid_")] {
+        let target = fx.target(table).await;
+        let applied = fx
+            .apply_changes(
+                &target,
+                vec![Change::Update {
+                    key: number(column, "1"),
+                    set: pairs(&[("b", val("z"))]),
+                    expected: vec![],
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(applied.affected(), 1, "{table}");
+        applied.commit().await.unwrap();
+    }
+    assert_eq!(
+        fx.text("SELECT group_concat(b, ',' ORDER BY a) FROM plain"),
+        "z,q"
+    );
+    assert_eq!(fx.text("SELECT RowId || '/' || b FROM shadow"), "r/z");
 }
 
 const TORTURE: &str = "
@@ -530,8 +739,68 @@ async fn an_update_of_the_key_reports_the_key_as_stored() {
         update("2", &[("n", val("7"))]),
     ];
     let applied = fx.apply_changes(&target, changes).await.unwrap();
-    assert_eq!(applied.written_key(0), Some(&row_key(&[("id", val("10"))])));
+    assert_eq!(
+        applied.written_key(0),
+        Some(&RowKey::typed(vec![(
+            "id".to_owned(),
+            SortValue::Number("10".to_owned())
+        )]))
+    );
     assert_eq!(applied.written_key(1), None, "the key was not written");
     applied.rollback().await.unwrap();
     assert_eq!(fx.text(SNAP), ORIGINAL);
+}
+
+/// Sets `ku`'s single key row from `from` to the text '2', commits, and gives the written key
+/// beside the key the reloaded row delivers.
+async fn rewrite_key(setup: &str, from: SortValue) -> (RowKey, RowKey) {
+    let fx = sqlite_fixture(setup, "");
+    let target = fx.target("ku").await;
+    let applied = fx
+        .apply_changes(
+            &target,
+            vec![Change::Update {
+                key: RowKey::typed(vec![("k".to_owned(), from)]),
+                set: pairs(&[("k", val("2"))]),
+                expected: vec![],
+            }],
+        )
+        .await
+        .unwrap();
+    let written = applied
+        .written_key(0)
+        .cloned()
+        .expect("the key was written");
+    applied.commit().await.unwrap();
+    let mut reloaded = loaded_keys(&fx, &["k"]).await;
+    assert_eq!(reloaded.len(), 1, "one row holds the key: {reloaded:?}");
+    (written, reloaded.remove(0).0)
+}
+
+#[tokio::test]
+async fn a_written_integer_primary_key_comes_back_as_a_number() {
+    let (written, reloaded) = rewrite_key(
+        "CREATE TABLE ku(k INTEGER PRIMARY KEY, v); INSERT INTO ku VALUES (1, 0);",
+        SortValue::Number("1".to_owned()),
+    )
+    .await;
+    assert_eq!(
+        written.parts(),
+        [("k".to_owned(), SortValue::Number("2".to_owned()))]
+    );
+    assert_eq!(written, reloaded);
+}
+
+#[tokio::test]
+async fn a_written_untyped_key_comes_back_as_the_text_it_was_set_to() {
+    let (written, reloaded) = rewrite_key(
+        "CREATE TABLE ku(k PRIMARY KEY, v); INSERT INTO ku VALUES (1, 0);",
+        SortValue::Number("1".to_owned()),
+    )
+    .await;
+    assert_eq!(
+        written.parts(),
+        [("k".to_owned(), SortValue::Text("2".to_owned()))]
+    );
+    assert_eq!(written, reloaded);
 }

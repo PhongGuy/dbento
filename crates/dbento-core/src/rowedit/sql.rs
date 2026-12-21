@@ -3,8 +3,9 @@
 
 use std::fmt::Write as _;
 
+use super::browse::number_ok;
 use super::target::mysql_bytes;
-use super::{Change, EditBatch, EditTarget, EditValue, RowKey};
+use super::{Change, EditBatch, EditTarget, EditValue, RowKey, SortValue};
 use crate::introspect::{quote_ident, quote_literal};
 use crate::workspace::Engine;
 
@@ -44,11 +45,14 @@ impl Dialect {
     }
 }
 
-/// One bound parameter: Postgres and MySQL receive every value as text, SQLite text or a blob.
+/// One bound parameter: Postgres and MySQL receive every value as text, SQLite text, a blob
+/// or a number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Param {
     Text(String),
     Bytes(Vec<u8>),
+    /// A SQLite key part stored as a number, in the text form a browse delivered it in.
+    Number(String),
 }
 
 /// One statement with its parameters in placeholder order.
@@ -401,45 +405,30 @@ impl<'a> Gen<'a> {
     }
 
     /// The condition that names the row at `key`. Each `=` takes the target's key term, so a key
-    /// never matches a row its column's collation merely calls equal.
+    /// never matches a row its column's collation merely calls equal. On SQLite a part matches
+    /// only the class it was stored in, which holds under every affinity; elsewhere a Number
+    /// part is plain text.
     fn key(&mut self, key: &RowKey) -> String {
-        key.values()
-            .iter()
+        let sqlite = self.dialect() == Dialect::Sqlite;
+        key.parts()
+            .into_iter()
             .map(|(c, v)| {
-                let k = self.ident(c);
-                let term = self.batch.target().key_term(c);
+                let term = self.batch.target().key_term(&c);
                 match v {
-                    EditValue::Null => format!("{k} IS NULL"),
-                    EditValue::Text(_) if self.untyped(c) => {
-                        // An untyped SQLite column compares a stored number with text
-                        // without converting it, so a text key also matches it numerically.
-                        let v = self.value(c, v);
-                        format!(
-                            "({term} = {v} OR (typeof({k}) IN ('integer','real') AND CAST({k} AS NUMERIC) = {v}))"
-                        )
+                    SortValue::Null => format!("{} IS NULL", self.ident(&c)),
+                    SortValue::Number(n) if sqlite => {
+                        format!("{term} = {}", self.param(&c, Param::Number(n)))
                     }
-                    EditValue::Default | EditValue::Text(_) | EditValue::Bytes(_) => format!("{term} = {}", self.value(c, v)),
+                    SortValue::Number(t) | SortValue::Text(t) => {
+                        format!("{term} = {}", self.value(&c, &EditValue::Text(t)))
+                    }
+                    SortValue::Bytes(b) => {
+                        format!("{term} = {}", self.value(&c, &EditValue::Bytes(b)))
+                    }
                 }
             })
             .collect::<Vec<_>>()
             .join(" AND ")
-    }
-
-    /// Whether `column` is a SQLite column without type affinity: no declared type, or a
-    /// BLOB-like one that no INT or text rule claims first.
-    fn untyped(&self, column: &str) -> bool {
-        if self.dialect() != Dialect::Sqlite {
-            return false;
-        }
-        let Some(col) = self.batch.target().column(column) else {
-            return false;
-        };
-        let t = col.meta().type_name().to_ascii_uppercase();
-        t.trim().is_empty()
-            || (t.contains("BLOB")
-                && !["INT", "CHAR", "CLOB", "TEXT"]
-                    .iter()
-                    .any(|s| t.contains(s)))
     }
 
     /// The Postgres type a value of `column` is cast to; locators have fixed system types.
@@ -514,13 +503,19 @@ impl<'a> Gen<'a> {
             return bare;
         }
         match (param, self.dialect()) {
+            (Param::Number(n), _) if number_ok(n) => n.clone(),
+            // `inf` overflows to infinity from a literal too large for a double.
+            (Param::Number(n), _) if n == "inf" => "9e999".to_owned(),
+            (Param::Number(n), _) if n == "-inf" => "-9e999".to_owned(),
+            (Param::Number(n) | Param::Text(n), Dialect::Sqlite) => {
+                format!("'{}'", n.replace('\'', "''"))
+            }
             (Param::Bytes(b), _) => {
                 let hex = pg_hex(b);
                 format!("X'{}'", &hex[2..])
             }
-            (Param::Text(s), Dialect::Sqlite) => format!("'{}'", s.replace('\'', "''")),
-            (Param::Text(s), Dialect::Mysql) => quote_literal(Engine::Mysql, s),
-            (Param::Text(s), Dialect::Postgres) => {
+            (Param::Text(s) | Param::Number(s), Dialect::Mysql) => quote_literal(Engine::Mysql, s),
+            (Param::Text(s) | Param::Number(s), Dialect::Postgres) => {
                 let cast = self.cast_type(column);
                 let quoted = s.replace('\'', "''");
                 if s.contains('\\') {

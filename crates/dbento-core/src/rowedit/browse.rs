@@ -11,6 +11,7 @@ mod sorted;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use sorted::number_ok;
 pub use sorted::{SortValue, keyset_refusal};
 
 /// How a target is browsed: an optional WHERE filter and an optional sort.
@@ -278,15 +279,26 @@ fn one_statement(engine: Engine, sql: &str) -> Result<(), BrowseError> {
     Ok(())
 }
 
-/// `col = literal AND ...` with quoted columns and untyped literals, so the server resolves
-/// each column's type. None when `pairs` is empty or holds a Null or Default.
-pub fn key_filter(engine: Engine, pairs: &[(String, EditValue)]) -> Option<String> {
+/// `col = literal AND ...` with quoted columns. On SQLite each literal keeps its value's
+/// storage class (a Number bare, a Text quoted), so an untyped column matches exactly what it
+/// holds; elsewhere a Number is quoted like a Text and the server resolves the column's type.
+/// None when `pairs` is empty or holds a Null, or a value SQLite cannot write as its class.
+pub fn key_filter(engine: Engine, pairs: &[(String, SortValue)]) -> Option<String> {
     if pairs.is_empty() {
         return None;
     }
     let mut terms = Vec::with_capacity(pairs.len());
     for (column, value) in pairs {
-        let literal = literal(engine, value)?;
+        let literal = match (value, engine) {
+            (SortValue::Number(n), Engine::Sqlite) => {
+                (sorted::number_ok(n) && n.len() <= sorted::MAX_LITERAL).then(|| n.clone())?
+            }
+            // SQLite stops reading SQL text at a NUL, so no literal can hold one.
+            (SortValue::Text(t), Engine::Sqlite) if t.contains('\0') => return None,
+            (SortValue::Number(t) | SortValue::Text(t), _) => quote_literal(engine, t),
+            (SortValue::Bytes(b), _) => literal(engine, &EditValue::Bytes(b.clone()))?,
+            (SortValue::Null, _) => return None,
+        };
         terms.push(format!("{} = {literal}", quote_ident(engine, column)));
     }
     Some(terms.join(" AND "))
