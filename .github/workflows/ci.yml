@@ -4,7 +4,8 @@
 # command tests, which need no container. A third job checks each engine feature of the core
 # and its shells on its own, and a fourth drives the app through the headless gpui-pilot
 # scenarios. A fifth builds on Windows and runs the updater tests there, the only place its
-# Windows code runs.
+# Windows code runs. A sixth builds the Windows installer around stub binaries and runs its
+# Add to PATH scenarios against a real user registry.
 name: CI
 
 on:
@@ -224,3 +225,31 @@ jobs:
       - name: Workspace text file tests
         run: >-
           cargo test --locked -p dbento-workspace --test integration -- text_files::
+
+  # The installer's PATH step is NSIS that runs only on Windows, so the installer is built from
+  # stub binaries with the release's cargo-packager and its scenarios run on a real HKCU.
+  windows-installer:
+    runs-on: windows-latest
+    # An estimate until measured: the stubs skip the app build, leaving xtask and cargo-packager.
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # rust-cache keeps this tree's folders but strips its files, which breaks a libduckdb-sys rerun.
+      - name: Drop the cached DuckDB sources
+        run: rm -rf target/duckdb-sources
+      - name: Install cargo-packager
+        run: cargo install --locked cargo-packager --version 0.11.8
+      - name: Build the installer from stub binaries
+        run: scripts/windows-installer-build.sh "$RUNNER_TEMP/dbento-installer"
+      - name: PATH scenarios
+        shell: pwsh
+        run: ./scripts/windows-installer-path-test.ps1 -InstallerDir "$env:RUNNER_TEMP\dbento-installer"

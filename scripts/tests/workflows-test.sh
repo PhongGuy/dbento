@@ -96,7 +96,7 @@ test_ci_installs_the_cross_and_notices_tools() {
 }
 
 test_ci_gate_timeout_and_pins() {
-  [[ $(job_timeouts "$CI") == "each-feature=60 gate=120 macos-clippy=60 pilot=120 windows=80 " ]] || fail "ci timeouts: $(job_timeouts "$CI")"
+  [[ $(job_timeouts "$CI") == "each-feature=60 gate=120 macos-clippy=60 pilot=120 windows-installer=30 windows=80 " ]] || fail "ci timeouts: $(job_timeouts "$CI")"
   pinned_uses_only "$CI"
 }
 
@@ -188,6 +188,27 @@ test_ci_windows_runs_clippy() {
   clippy=$(grep -nxF '      - name: Core clippy' <<<"$job" | cut -d: -f1) || true
   [[ -n $build && -n $clippy && $clippy -gt $build ]] \
     || fail "Core clippy (line $clippy) does not follow the build step (line $build)"
+}
+
+# The installer's PATH step runs only on Windows, so a runner builds the real installer on
+# every push and pull request with the release's cargo-packager and runs the PATH scenarios.
+test_ci_windows_installer_runs_the_path_scenarios() {
+  local job packager
+  job=$(job_body "$CI" windows-installer)
+  [[ -n $job ]] || { fail "ci has no windows-installer job"; return 0; }
+  if grep -qE '^    if:' <<<"$job"; then fail "the windows-installer job has an if: condition"; fi
+  grep -qxF '    runs-on: windows-latest' <<<"$job" || fail "the windows-installer job does not run on windows-latest"
+  grep -qxF '          persist-credentials: false' <<<"$job" || fail "the windows-installer checkout persists credentials"
+  packager=$(sed -n 's/^ *run: cargo install --locked cargo-packager --version \([0-9.]*\)$/\1/p' "$RELEASE")
+  [[ -n $packager ]] || { fail "release.yml installs no cargo-packager"; return 0; }
+  grep -qxF "        run: cargo install --locked cargo-packager --version $packager" <<<"$job" \
+    || fail "the windows-installer job does not install release.yml's cargo-packager $packager"
+  grep -qE '^        run: scripts/windows-installer-build\.sh( |$)' <<<"$job" \
+    || fail "the windows-installer job does not run scripts/windows-installer-build.sh"
+  grep -qE '^        run: (\./)?scripts/windows-installer-path-test\.ps1( |$)' <<<"$job" \
+    || fail "the windows-installer job does not run scripts/windows-installer-path-test.ps1"
+  grep -qxF '        shell: pwsh' <<<"$(step_body "$CI" windows-installer 'PATH scenarios')" \
+    || fail "the windows-installer PATH scenarios step does not run in pwsh"
 }
 
 # Beta clippy plus a check after cargo update, unlocked on purpose, read-only and pinned.

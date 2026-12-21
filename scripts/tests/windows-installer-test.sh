@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# What Linux can check of the Windows installer scripts, which only run on a Windows runner:
+# the build script parses, packages NSIS alone, from hostname.exe stubs under both binary names.
+set -euo pipefail
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+BUILD=$ROOT/scripts/windows-installer-build.sh
+TEST=$ROOT/scripts/windows-installer-path-test.ps1
+FAILS=0
+fail() { echo "FAIL: $*" >&2; FAILS=$((FAILS + 1)); }
+
+test_build_script_parses() {
+  [[ -f $BUILD ]] || { fail "no scripts/windows-installer-build.sh"; return 0; }
+  [[ -x $BUILD ]] || fail "scripts/windows-installer-build.sh is not executable"
+  bash -n "$BUILD" || fail "scripts/windows-installer-build.sh does not parse"
+}
+
+test_build_script_packages_nsis_only() {
+  [[ -f $BUILD ]] || return 0
+  grep -qE 'cargo packager --config .* --formats nsis$' "$BUILD" || fail "the build script does not package nsis alone"
+  grep -qF 'System32/hostname.exe' "$BUILD" || fail "the stubs are not copies of hostname.exe"
+  grep -qF 'dbento-app.exe' "$BUILD" && grep -qF 'dbento.exe' "$BUILD" || fail "the stubs lack a binary name"
+}
+
+test_path_test_exists() {
+  [[ -f $TEST ]] || fail "no scripts/windows-installer-path-test.ps1"
+}
+
+for t in $(declare -F | awk '{print $3}' | grep '^test_'); do "$t"; done
+if ((FAILS > 0)); then echo "$FAILS failure(s)" >&2; exit 1; fi
+echo "windows installer script tests passed"
