@@ -1038,8 +1038,8 @@ struct Control {
 }
 
 impl Control {
-    /// Only the progress handler interrupts, so an interrupt is a cancel of this generation
-    /// or else the deadline.
+    /// Only the progress handler interrupts, so an interrupt here is a cancel of this
+    /// generation or else the deadline; one from a dropped stream is handled before this.
     fn map_error(&self, e: rusqlite::Error) -> ExecuteError {
         match e.sqlite_error_code() {
             Some(ErrorCode::OperationInterrupted) if self.cancel.hits(self.generation) => {
@@ -1095,8 +1095,9 @@ struct Streamed {
 
 /// The first step answers `Execute`; rows then go out in batches over the depth-1 channel,
 /// followed by the outcome or the failure. Stepping stops at a reached row or byte bound or
-/// when the stream is dropped (a failed send). Under
-/// `OnTruncate::Park` a row cut instead parks and continues on the stream's extend.
+/// when the stream is dropped: at a failed send, or for a read mid-step through the progress
+/// handler's interrupt. Under `OnTruncate::Park` a row cut instead parks and continues on the
+/// stream's extend.
 fn stream_rows(
     conn: &Connection,
     stmt: &mut Statement<'_>,
