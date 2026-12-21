@@ -12,6 +12,9 @@ const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, note TEXT, \
 fn text(s: &str) -> EditValue {
     EditValue::Text(s.into())
 }
+fn was(s: &str) -> SortValue {
+    SortValue::Text(s.into())
+}
 // An INTEGER PRIMARY KEY loads as a number, so the staged key keeps that class.
 fn key(id: &str) -> RowKey {
     RowKey::typed(vec![("id".into(), SortValue::Number(id.into()))])
@@ -28,7 +31,7 @@ fn a_staged_cell_expects_its_loaded_value(cx: &mut TestAppContext) {
         vec![Change::Update {
             key: key("1"),
             set: vec![("name".into(), text("mine")), ("note".into(), text("n"))],
-            expected: vec![("name".into(), text("b")), ("note".into(), EditValue::Null)],
+            expected: vec![("name".into(), was("b")), ("note".into(), SortValue::Null)],
         }]
     );
 }
@@ -44,10 +47,10 @@ fn a_deleted_row_expects_every_loaded_column_of_the_target(cx: &mut TestAppConte
         vec![Change::Delete {
             key: key("2"),
             expected: vec![
-                ("id".into(), text("2")),
-                ("name".into(), text("a")),
-                ("note".into(), text("y")),
-                ("twice".into(), text("aa")),
+                ("id".into(), was("2")),
+                ("name".into(), was("a")),
+                ("note".into(), was("y")),
+                ("twice".into(), was("aa")),
             ],
         }]
     );

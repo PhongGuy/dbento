@@ -1,5 +1,5 @@
 //! Guarded edits on SQLite: an Update or Delete applies only while the row holds the loaded values.
-use crate::support::{Fixture, loaded, pairs, rejected, row_key, sqlite_fixture, val};
+use crate::support::{Fixture, as_expected, loaded, pairs, rejected, row_key, sqlite_fixture, val};
 use dbento_core::{Change, ChangeOutcome, EditValue};
 
 pub(crate) const SETUP: &str = "
@@ -25,7 +25,7 @@ fn update(rowid: &str, detail: &str, was: &str) -> Change {
     Change::Update {
         key: row_key(&[("rowid", val(rowid))]),
         set: pairs(&[("detail", val(detail))]),
-        expected: pairs(&[("detail", val(was))]),
+        expected: as_expected(&pairs(&[("detail", val(was))])),
     }
 }
 
@@ -85,7 +85,10 @@ async fn a_guarded_delete_conflicts_on_a_change_to_any_column() {
             &target,
             vec![Change::Delete {
                 key: row_key(&[("rowid", val("1"))]),
-                expected: pairs(&[("at", val("2024-01-01")), ("detail", val("orig"))]),
+                expected: as_expected(&pairs(&[
+                    ("at", val("2024-01-01")),
+                    ("detail", val("orig")),
+                ])),
             }],
         )
         .await;
@@ -112,11 +115,11 @@ async fn real_untyped_and_non_utf8_values_guard_without_a_false_conflict() {
                 Change::Update {
                     key: row_key(&[("id", val("1"))]),
                     set: set.clone(),
-                    expected: set,
+                    expected: as_expected(&set),
                 },
                 Change::Delete {
                     key: row_key(&[("id", val("1"))]),
-                    expected: row,
+                    expected: as_expected(&row),
                 },
             ],
         )

@@ -675,7 +675,7 @@ pub struct TabModel {
 /// The conflicting rows as a reload read them, by loaded row.
 struct FreshRows {
     /// Loaded row to its target columns now; None when no row has its key any more.
-    rows: HashMap<u64, Option<Vec<(String, EditValue)>>>,
+    rows: HashMap<u64, Option<Vec<(String, SortValue)>>>,
 }
 
 /// A committed updated row the post-commit re-run no longer loads, and the band's text for it.
@@ -2965,7 +2965,7 @@ impl TabModel {
         } else {
             match (&cell.shown, &cell.loaded) {
                 (EditValue::Null | EditValue::Default, _) => cell.shown.clone(),
-                (_, Some((_, EditValue::Null))) => EditValue::Null,
+                (_, Some((_, SortValue::Null))) => EditValue::Null,
                 _ => EditValue::Text(String::new()),
             }
         };
@@ -3082,7 +3082,7 @@ impl TabModel {
     /// The loaded value of every result column the edit target knows, in result order, so a
     /// staged delete can be refused when the row changed since it loaded. Every browse cell
     /// is Text, Null or Bytes today, so none is left out as unconvertible.
-    fn loaded_target_values(&self, row: u64) -> Vec<(String, EditValue)> {
+    fn loaded_target_values(&self, row: u64) -> Vec<(String, SortValue)> {
         let (Some(browse), Some(result)) = (self.browse.as_ref(), self.results.first()) else {
             return Vec::new();
         };
@@ -3094,7 +3094,7 @@ impl TabModel {
             .enumerate()
             .filter(|(_, info)| target.column(info.name()).is_some())
             .filter_map(|(col, info)| {
-                let value = staged::edit_value(result.store.cell(row, col)?)?;
+                let value = staged::key_part(result.store.cell(row, col)?, false)?;
                 Some((info.name().to_owned(), value))
             })
             .collect()
@@ -3571,7 +3571,7 @@ impl TabModel {
         // The reread names its columns; a loaded column it lacks, such as a rowid, has no value.
         let name = self.results.first()?.store.columns().get(col)?.name();
         let (_, value) = values.iter().find(|(n, _)| n == name)?;
-        staged::cell_of(value).map(staged::Fresh::Value)
+        staged::sort_cell(value).map(staged::Fresh::Value)
     }
 
     /// Whether the last reload found no row with `at`'s staged key.
@@ -3582,7 +3582,7 @@ impl TabModel {
 
     // Each reread row becomes its loaded row's baseline, so the next save guards against what
     // the database holds now; a baseline is not an undo step.
-    fn reloaded(&mut self, found: Vec<Option<Vec<(String, EditValue)>>>, keys: &[(u64, RowKey)]) {
+    fn reloaded(&mut self, found: Vec<Option<Vec<(String, SortValue)>>>, keys: &[(u64, RowKey)]) {
         let rows = keys
             .iter()
             .zip(found)
@@ -3908,9 +3908,10 @@ impl TabModel {
         let (column, key) = self.settable_guard(at, col)?;
         let (loaded, shown) = match (at, key) {
             (GridRow::Loaded(row), Some(key)) => {
-                let original = staged::edit_value(self.results[0].store.cell(row, col)?)?;
-                let shown = self.edits.cell(row, col).unwrap_or(&original).clone();
-                (Some((key, original)), shown)
+                let cell = self.results[0].store.cell(row, col)?;
+                let loaded = staged::edit_value(cell)?;
+                let shown = self.edits.cell(row, col).unwrap_or(&loaded).clone();
+                (Some((key, staged::key_part(cell, false)?)), shown)
             }
             (GridRow::Inserted(ix), _) => {
                 let shown = self.edits.new_cell(ix, col).cloned();
@@ -5079,8 +5080,8 @@ fn failed_or_skipped(end: &StatementEnd) -> bool {
 /// A cell `TabModel::settable` allows, with what staging it needs.
 struct SettableCell {
     column: String,
-    /// A loaded row's key and loaded value; None for an inserted row.
-    loaded: Option<(RowKey, EditValue)>,
+    /// A loaded row's key and loaded value in its stored class; None for an inserted row.
+    loaded: Option<(RowKey, SortValue)>,
     shown: EditValue,
 }
 

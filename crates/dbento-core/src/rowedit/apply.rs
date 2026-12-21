@@ -4,7 +4,7 @@
 use std::fmt;
 
 use super::sql::{Param, bound};
-use super::{EditBatch, EditValue, RowKey, SortValue};
+use super::{EditBatch, RowKey, SortValue};
 use crate::Secret;
 use crate::introspect::quote_literal;
 use crate::session::{ConnectError, ExecuteError, Session, SessionOptions, connect};
@@ -193,7 +193,7 @@ pub async fn apply_with(
         // The guard reads the row first; a row that no longer holds the loaded values is
         // reported without sending the write, and the run goes on to the next change.
         if let Some(guard) = statement.guard.as_deref() {
-            let checked = match session.query_bound(&guard.sql, &guard.params).await {
+            let checked = match session.query_bound_classed(&guard.sql, &guard.params).await {
                 Ok(rows) => guard_outcome(&rows, &statement.expected),
                 Err(e) => Some(ChangeOutcome::Failed(failure_message(e))),
             };
@@ -207,7 +207,10 @@ pub async fn apply_with(
         // A write with expected values but no guard returns the row it changed, which must
         // still hold them; a mismatch is reported and the batch rolls the write back.
         if statement.guard.is_none() && !statement.expected.is_empty() {
-            let outcome = match session.query_bound(&statement.sql, &statement.params).await {
+            let outcome = match session
+                .query_bound_classed(&statement.sql, &statement.params)
+                .await
+            {
                 Ok(rows) => {
                     guard_outcome(&rows, &statement.expected).unwrap_or(ChangeOutcome::Applied(1))
                 }
@@ -401,8 +404,8 @@ pub(crate) fn change_outcome(matched: u64, warnings: &[(String, String)]) -> Cha
 /// None means the row still held its expected values; otherwise the change's outcome. No row
 /// is a Conflict, several are Ambiguous, and one row is a Conflict unless every value is the same.
 pub(crate) fn guard_outcome(
-    rows: &[Vec<EditValue>],
-    expected: &[EditValue],
+    rows: &[Vec<SortValue>],
+    expected: &[SortValue],
 ) -> Option<ChangeOutcome> {
     match rows {
         [] => Some(ChangeOutcome::Conflict),
@@ -415,19 +418,19 @@ pub(crate) fn guard_outcome(
     }
 }
 
-/// Both NULL, or both non-null with equal bytes: text compares as its UTF-8 bytes, so a
-/// value loaded as bytes still matches the same value read back as text.
-fn same_value(a: &EditValue, b: &EditValue) -> bool {
-    fn bytes(v: &EditValue) -> Option<&[u8]> {
+/// Both NULL, or both non-null with equal bytes: text and numbers compare as their UTF-8
+/// bytes, so a value loaded as bytes still matches the same value read back as text.
+fn same_value(a: &SortValue, b: &SortValue) -> bool {
+    fn bytes(v: &SortValue) -> Option<&[u8]> {
         match v {
-            EditValue::Text(s) => Some(s.as_bytes()),
-            EditValue::Bytes(b) => Some(b),
-            EditValue::Null | EditValue::Default => None,
+            SortValue::Text(s) | SortValue::Number(s) => Some(s.as_bytes()),
+            SortValue::Bytes(b) => Some(b),
+            SortValue::Null => None,
         }
     }
     match (bytes(a), bytes(b)) {
         (Some(x), Some(y)) => x == y,
-        (None, None) => *a == EditValue::Null && *b == EditValue::Null,
+        (None, None) => true,
         (Some(_), None) | (None, Some(_)) => false,
     }
 }

@@ -12,7 +12,7 @@ use dbento_app::browse::BrowseEvent;
 use dbento_app::history::HistoryLog;
 use dbento_app::results_pane::{skip_notice, summary};
 use dbento_app::runner::{Event, RunnerSpec, RunnerTuning, StatementEnd, StopReason};
-use dbento_app::staged::{GridRow, edit_value};
+use dbento_app::staged::{GridRow, sort_cell};
 use dbento_app::tab_model::{CapView, Continuation, CountState, Expiry, ScrollLoad, TabModel};
 use dbento_core::{
     CellRef, Change, EditValue, History, HistoryEntry, HistoryFilter, RelationRef, Sort,
@@ -410,7 +410,7 @@ fn staged_edits_expect_what_the_store_still_holds_after_a_continuation(cx: &mut 
                     .iter()
                     .position(|c| c.name() == name)
                     .unwrap();
-                assert_eq!(edit_value(store.cell(row, col).unwrap()), Some(value));
+                assert_eq!(store.cell(row, col), sort_cell(&value));
             }
         }
     });

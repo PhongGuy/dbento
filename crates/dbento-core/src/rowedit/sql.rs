@@ -67,7 +67,7 @@ pub(crate) struct BoundStatement {
     /// The read run before the write; None when `expected` is empty or the write reads itself.
     pub(crate) guard: Option<Box<BoundStatement>>,
     /// The expected values in the order the guard returns its columns.
-    pub(crate) expected: Vec<EditValue>,
+    pub(crate) expected: Vec<SortValue>,
 }
 
 /// One bound statement per change, in batch order. An Update that writes an identity
@@ -301,12 +301,12 @@ impl<'a> Gen<'a> {
     }
 
     /// ` RETURNING` the `expected` columns, in that order, in the form a guard reads them.
-    fn returning_read(&self, expected: &[(String, EditValue)]) -> String {
+    fn returning_read(&self, expected: &[(String, SortValue)]) -> String {
         format!(" RETURNING {}", self.read_list(expected))
     }
 
     /// The `expected` columns, in that order, each in its read form.
-    fn read_list(&self, expected: &[(String, EditValue)]) -> String {
+    fn read_list(&self, expected: &[(String, SortValue)]) -> String {
         expected
             .iter()
             .map(|(c, _)| self.read_form(c))
@@ -362,7 +362,7 @@ impl<'a> Gen<'a> {
     fn guard(
         mut self,
         key: &RowKey,
-        expected: &[(String, EditValue)],
+        expected: &[(String, SortValue)],
         lock: &str,
     ) -> BoundStatement {
         let cols = self.read_list(expected);

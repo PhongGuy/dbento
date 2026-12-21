@@ -3,7 +3,9 @@ use crate::rowedit_guard_my::TYPES;
 use crate::rowedit_guard_pg::COMPOSITE;
 use crate::rowedit_guard_sqlite::SETUP;
 use crate::rowedit_pg_torture::TORTURE;
-use crate::support::{loaded, my_fixtures, pairs, pg_fixture, row_key, sqlite_fixture, val};
+use crate::support::{
+    as_expected, loaded, my_fixtures, pairs, pg_fixture, row_key, sqlite_fixture, val,
+};
 use dbento_core::{Change, SessionOptions, reread};
 
 #[tokio::test]
@@ -27,7 +29,7 @@ async fn sqlite_reread_returns_the_browse_values_on_a_read_only_connection() {
     )
     .await
     .unwrap();
-    assert_eq!(got, vec![Some(browsed), None, None]);
+    assert_eq!(got, vec![Some(as_expected(&browsed)), None, None]);
 }
 
 #[tokio::test]
@@ -61,14 +63,14 @@ async fn postgres_reread_and_the_guard_read_under_the_browse_sessions_time_zone(
     )
     .await
     .unwrap();
-    assert_eq!(got, vec![Some(browsed.clone())]);
+    assert_eq!(got, vec![Some(as_expected(&browsed))]);
     let applied = fx
         .apply_changes(
             &target,
             vec![Change::Update {
                 key,
                 set: pairs(&[("v", val("b"))]),
-                expected: browsed[1..].to_vec(),
+                expected: as_expected(&browsed[1..]),
             }],
         )
         .await
@@ -83,10 +85,10 @@ async fn postgres_reread_on_a_read_only_connection_reads_an_all_null_composite_a
     let target = fx.target("public", "cn").await;
     let mut browsed = Vec::new();
     for id in ["1", "2"] {
-        browsed.push(Some(loaded(
+        browsed.push(Some(as_expected(&loaded(
             &target,
             &fx.row(&format!("SELECT * FROM cn WHERE id = {id}")).await,
-        )));
+        ))));
     }
     let keys = [row_key(&[("id", val("1"))]), row_key(&[("id", val("2"))])];
     let got = reread(
@@ -118,7 +120,7 @@ async fn postgres_reread_of_the_type_torture_row_equals_its_browse() {
     )
     .await
     .unwrap();
-    assert_eq!(got, vec![Some(browsed)]);
+    assert_eq!(got, vec![Some(as_expected(&browsed))]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -138,6 +140,6 @@ async fn mysql_reread_of_every_guarded_type_equals_its_browse() {
         )
         .await
         .unwrap_or_else(|e| panic!("{label}: {e:?}"));
-        assert_eq!(got, vec![Some(browsed), None], "{label}");
+        assert_eq!(got, vec![Some(as_expected(&browsed)), None], "{label}");
     }
 }

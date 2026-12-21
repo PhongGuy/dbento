@@ -3,7 +3,7 @@
 
 use super::apply::pin_session;
 use super::sql::{Dialect, read_row};
-use super::{EditTarget, EditValue, RowKey, check_key};
+use super::{EditTarget, EditValue, RowKey, SortValue, check_key};
 use crate::Secret;
 use crate::session::{ConnectError, ExecuteError, Session, SessionOptions, connect};
 use crate::workspace::{ConnectionConfig, Workspace};
@@ -37,7 +37,7 @@ pub async fn reread(
     options: SessionOptions,
     target: &EditTarget,
     keys: &[RowKey],
-) -> Result<Vec<Option<Vec<(String, EditValue)>>>, RereadError> {
+) -> Result<Vec<Option<Vec<(String, SortValue)>>>, RereadError> {
     let engine = target.engine();
     let Some(dialect) = Dialect::of(engine).filter(|_| engine.capabilities().edit_rows) else {
         return Err(RereadError::UnsupportedEngine { engine });
@@ -60,7 +60,7 @@ async fn read_rows(
     dialect: Dialect,
     target: &EditTarget,
     keys: &[RowKey],
-) -> Result<Vec<Option<Vec<(String, EditValue)>>>, ExecuteError> {
+) -> Result<Vec<Option<Vec<(String, SortValue)>>>, ExecuteError> {
     pin_session(session, conn.engine(), target.pins()).await?;
     let names: Vec<String> = target
         .columns()
@@ -75,12 +75,22 @@ async fn read_rows(
         }
         let read = read_row(target, dialect, key);
         let found = session.query_bound(&read.sql, &read.params).await?;
-        rows.push(
-            found
-                .into_iter()
-                .next()
-                .map(|values| names.iter().cloned().zip(values).collect()),
-        );
+        rows.push(found.into_iter().next().map(|values| {
+            names
+                .iter()
+                .cloned()
+                .zip(values.into_iter().map(text_class))
+                .collect()
+        }));
     }
     Ok(rows)
+}
+
+/// A value read back in the text class: a re-read never yields a Number.
+fn text_class(value: EditValue) -> SortValue {
+    match value {
+        EditValue::Null | EditValue::Default => SortValue::Null,
+        EditValue::Text(t) => SortValue::Text(t),
+        EditValue::Bytes(b) => SortValue::Bytes(b),
+    }
 }
