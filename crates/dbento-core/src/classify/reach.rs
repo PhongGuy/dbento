@@ -5,6 +5,8 @@ use serde_json::Value;
 
 use crate::parse_stack::with_pg_tree;
 
+mod walker;
+
 /// The catalog objects a read can reach by name, for the volatility check; see
 /// `postgres::READ_CHECK_SQL`. Each name is a (schema, name) pair, the schema empty when
 /// unqualified. `attrs` are qualified column names past the first part, which Postgres may
@@ -29,14 +31,25 @@ fn pg_tree_reach(parsed: &pg_query::ParseResult) -> Option<PgReach> {
     // pg_query's own walker skips some expression nodes, such as ARRAY[...], so the whole
     // tree is walked in its serialized form instead.
     let tree = serde_json::to_value(&parsed.protobuf).ok()?;
+    let (reach, ctes) = json_reach_of(&tree)?;
+    Some(drop_ctes(reach, &ctes))
+}
+
+/// The reach of a serialized tree and the CTE names it defines, before CTE filtering.
+fn json_reach_of(tree: &Value) -> Option<(PgReach, Vec<String>)> {
     let mut reach = PgReach::default();
     let mut ctes = Vec::new();
-    reach_walk(&tree, &mut reach, &mut ctes)?;
-    // A CTE's name in FROM is no catalog relation.
+    reach_walk(tree, &mut reach, &mut ctes)?;
+    Some((reach, ctes))
+}
+
+/// Drops the unqualified relations that name one of `ctes`: a CTE's name in FROM is no
+/// catalog relation.
+fn drop_ctes(mut reach: PgReach, ctes: &[String]) -> PgReach {
     reach
         .rels
         .retain(|(schema, name)| !(schema.is_empty() && ctes.contains(name)));
-    Some(reach)
+    reach
 }
 
 /// Adds what one serialized node names to `reach`, then walks every child.
