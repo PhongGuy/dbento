@@ -1813,6 +1813,10 @@ async fn run_script(
             OnTruncate::Drain
         };
         let writes = pending.classification().writes;
+        let gated = writes == Writes::No && !open;
+        // A last read that may pause registers for a commit's release, capped or not; an
+        // unlimited read inside an open transaction does not, since the transaction holds the lock.
+        let registers = last && writes == Writes::No && (park || gated);
         let started = Instant::now(); // the wait for an answer is not statement time
         cx.send(Event::Executing {
             run_id,
@@ -1822,7 +1826,7 @@ async fn run_script(
         .await;
         cx.executing();
         // Declared before the stream so it drops after it on every exit.
-        let parked = cx.file.clone().filter(|_| park).map(Parked::hold);
+        let parked = cx.file.clone().filter(|_| registers).map(Parked::hold);
         let mut stream = match pending.execute(core_limits).await {
             Ok(s) => s,
             Err(e) => {
@@ -1850,7 +1854,7 @@ async fn run_script(
             base_rows: limits.base_rows,
             base_bytes: limits.base_bytes,
             life: limits.stream_life,
-            gated: writes == Writes::No && !open,
+            gated,
             started,
         };
         let mut tally = Tally::default();
@@ -2610,7 +2614,7 @@ async fn answer(
 #[cfg(test)]
 mod tests {
     use super::{
-        AfterPark, AppLimits, Command, Event, RunnerSpec, RunnerTuning, after_park,
+        AfterPark, AppLimits, Command, Event, RunnerSpec, RunnerTuning, StatementEnd, after_park,
         lost_connection, spawn_gated, spawn_tuned, sqlite_file,
     };
     use crate::parks;
@@ -2737,6 +2741,51 @@ mod tests {
         );
         // Next comes ParkReleased into the slot, then the blocked StatementDone.
         still_registered_while_blocked(&ev, &file).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unlimited_paused_read_registers_and_a_release_reads_it_to_its_end() {
+        let (_dir, spec) = lite();
+        let file = sqlite_file(&spec).unwrap();
+        let r = spawn_tuned(&tokio::runtime::Handle::current(), spec, one_slot(60_000));
+        let ev = r.events();
+        r.send(Command::Run {
+            run_id: 1,
+            sql: MANY.into(),
+            limits: AppLimits {
+                max_rows: None,
+                ..AppLimits::default()
+            },
+            confirm_writes: false,
+            params: dbento_core::ParamValues::default(),
+            manual: false,
+        });
+        until(&ev, |e| matches!(e, Event::Paused { run_id: 1, .. })).await;
+        assert_eq!(parks::holding(&file), 1, "the paused read is registered");
+        // The released read sends its remaining batches through the one slot, so the events
+        // are read while the release waits for it to let go.
+        let release = tokio::spawn({
+            let file = file.clone();
+            async move { parks::release(&file, Duration::from_secs(20)).await }
+        });
+        let mut ended = None;
+        loop {
+            let e = tokio::time::timeout(Duration::from_secs(20), ev.recv())
+                .await
+                .expect("an event within 20 s")
+                .expect("the runner is alive");
+            if let Event::StatementDone { end, .. } = e {
+                ended = Some(end);
+            } else if matches!(e, Event::RunDone { run_id: 1 }) {
+                break;
+            }
+        }
+        assert_eq!(release.await.unwrap(), 0, "the read let go");
+        let Some(StatementEnd::Complete(o)) = &ended else {
+            panic!("expected the read to complete, got {ended:?}");
+        };
+        assert_eq!(o.rows, 5000);
+        assert_eq!(parks::holding(&file), 0);
     }
 
     #[test]
