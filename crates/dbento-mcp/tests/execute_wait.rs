@@ -10,8 +10,11 @@ use dbento_core::{
     ApprovalRequest, ApprovalStore, Claim, Decision, GrantState, MemoryStore, Verdict,
 };
 use dbento_mcp::{DbentoServer, McpOptions};
-use rmcp::model::{CallToolRequestParams, CallToolResult, ProgressNotificationParam, ServerResult};
-use rmcp::service::{NotificationContext, RequestHandle};
+use rmcp::model::{
+    CallToolRequest, CallToolRequestParams, CallToolResult, ClientRequest,
+    ProgressNotificationParam, ServerResult,
+};
+use rmcp::service::{NotificationContext, PeerRequestOptions, RequestHandle, RunningService};
 use rmcp::{ClientHandler, RoleClient, ServiceExt};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -205,7 +208,8 @@ async fn a_denial_mid_wait_answers_denied_with_the_reason() {
 
 #[tokio::test]
 async fn no_answer_closes_the_request_and_answers_no_response() {
-    let server = waiting(Duration::from_millis(300)).await;
+    // Long enough that `filed` sees the request before the deadline closes it on a loaded runner.
+    let server = waiting(Duration::from_secs(2)).await;
     let handle = server.start_call("execute", call(DELETE)).await;
     let request = filed(&server).await;
     let e = error_of(&finish(handle).await);
@@ -349,7 +353,8 @@ async fn a_cancel_mid_wait_closes_the_request_and_runs_nothing() {
 
 #[tokio::test]
 async fn one_of_two_waiters_cancelling_leaves_the_request_to_the_other() {
-    let server = waiting(Duration::from_millis(800)).await;
+    // Both calls wait far longer than the test runs, so only the cancel and the denial end them.
+    let server = waiting(Duration::from_secs(10)).await;
     let first = server.start_call("execute", call(DELETE)).await;
     let request = filed(&server).await;
     let second = server.start_call("execute", call(DELETE)).await;
@@ -361,19 +366,28 @@ async fn one_of_two_waiters_cancelling_leaves_the_request_to_the_other() {
         1,
         "the other call still waits on it"
     );
-    assert_eq!(error_of(&finish(second).await)["code"], "no_response");
-    assert!(server.approvals().pending().is_empty());
-    assert_eq!(server.approvals().verdict(&request), Verdict::Withdrawn);
+    server
+        .approvals()
+        .decide_with_reason(request.id(), Decision::Deny, Some("not now"))
+        .unwrap();
+    let e = error_of(&finish(second).await);
+    assert_eq!(e["code"], "denied", "{e}");
+    assert_eq!(e["reason"], "not now", "{e}");
+    assert_eq!(server.count("SELECT count(*) FROM t"), 2);
+    assert_eq!(markers(&server), 0);
 }
 
 #[tokio::test]
 async fn a_deadline_while_another_call_waits_says_so_and_leaves_it_open() {
-    let server = waiting(Duration::from_millis(600)).await;
-    let first = server.start_call("execute", call(DELETE)).await;
+    // The long waiter files first; the short call joins from a second server on the same
+    // workspace, so its deadline is the only one that can pass during the test.
+    let server = waiting(Duration::from_secs(10)).await;
+    let other = beside(&server, Duration::from_millis(300)).await;
+    let long = server.start_call("execute", call(DELETE)).await;
     let request = filed(&server).await;
-    let second = server.start_call("execute", call(DELETE)).await;
-    until("both markers", || markers(&server) == 2).await;
-    let e = error_of(&finish(first).await);
+    until("the long waiter's marker", || markers(&server) == 1).await;
+    let short = start_on(&other, call(DELETE)).await;
+    let e = error_of(&finish(short).await);
     assert_eq!(e["code"], "no_response", "{e}");
     assert!(
         e["message"]
@@ -382,14 +396,60 @@ async fn a_deadline_while_another_call_waits_says_so_and_leaves_it_open() {
             .contains("another call is still waiting on it"),
         "{e}"
     );
-    assert_eq!(error_of(&finish(second).await)["code"], "no_response");
-    assert!(server.approvals().pending().is_empty());
-    assert_eq!(server.approvals().verdict(&request), Verdict::Withdrawn);
+    let store = server.approvals();
+    assert_eq!(store.pending().len(), 1, "the request stays open");
+    assert_ne!(store.verdict(&request), Verdict::Withdrawn);
+    assert_eq!(markers(&server), 1, "the long waiter's marker remains");
+    // The request left open is still answerable: approving it runs the long call once.
+    store.decide(request.id(), Decision::Approve).unwrap();
+    let out = body_of(&finish(long).await);
+    assert_eq!(out["rows_affected"], 1, "{out}");
+    assert_eq!(server.count("SELECT count(*) FROM t"), 1);
+    assert_eq!(markers(&server), 0);
+}
+
+/// A second server on `server`'s workspace and approvals folder, as a second MCP process on
+/// one workspace would be, whose `execute` waits up to `wait`; returns its connected client.
+async fn beside(server: &TestServer, wait: Duration) -> RunningService<RoleClient, ()> {
+    let options = McpOptions::new(server.root())
+        .history_file(server.history_file())
+        .approvals_dir(server.approvals_dir())
+        .env_targets(Arc::new(dbento_core::MemoryEnvTargets::new()))
+        .approval_wait(wait)
+        .approval_poll(Duration::from_millis(20))
+        .approval_progress(Duration::from_millis(100));
+    let second = DbentoServer::new(options, Arc::new(MemoryStore::new())).unwrap();
+    let (server_io, client_io) = tokio::io::duplex(1 << 20);
+    tokio::spawn(async move {
+        if let Ok(running) = second.serve(server_io).await {
+            let _ = running.waiting().await;
+        }
+    });
+    ().serve(client_io).await.expect("client connects")
+}
+
+/// Starts an `execute` call with `args` on `client` without waiting for its result.
+async fn start_on(
+    client: &RunningService<RoleClient, ()>,
+    args: Value,
+) -> RequestHandle<RoleClient> {
+    let Value::Object(args) = args else {
+        unreachable!()
+    };
+    let params = CallToolRequestParams::new("execute".to_owned()).with_arguments(args);
+    client
+        .send_request_with_option(
+            ClientRequest::CallToolRequest(CallToolRequest::new(params)),
+            PeerRequestOptions::no_options(),
+        )
+        .await
+        .expect("request sent")
 }
 
 #[tokio::test]
 async fn a_second_no_response_asks_the_ai_to_stop_and_an_answer_resets_the_count() {
-    let server = waiting(Duration::from_millis(200)).await;
+    // Long enough that `filed` sees the request before the deadline closes it on a loaded runner.
+    let server = waiting(Duration::from_secs(2)).await;
     let insert = "INSERT INTO t VALUES (9)";
     let handle = server.start_call("execute", call(insert)).await;
     let request = filed(&server).await;
