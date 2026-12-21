@@ -1,7 +1,7 @@
 use std::path::Path;
 use xtask::app_bench::{
-    AppReport, CASES, TABS_CASES, Verdict, ceiling_line, evaluate, kwin_args, parse_core_median,
-    tabs_lines,
+    AppReport, CASES, TABS_CASES, TabsRow, Verdict, ceiling_line, evaluate, kwin_args,
+    parse_core_median, tabs_lines,
 };
 
 fn report(case: &str) -> AppReport {
@@ -248,4 +248,50 @@ fn a_tabs_line_shows_what_each_open_tab_holds() {
             "tabs_wide_pg_2 fill open 2 rss_anon 1.0 MiB ledger 1.0 MiB tabs [100000 rows Complete, 42 rows paused]"
         ]
     );
+}
+
+fn sample(phase: &str, open: usize, rss_mib: u64, ledger_mib: u64) -> TabsRow {
+    TabsRow {
+        phase: phase.into(),
+        open,
+        rss_anon_kib: rss_mib * 1024,
+        ledger_bytes: ledger_mib << 20,
+        tabs: Vec::new(),
+    }
+}
+/// A tabs run from a 100 MiB empty baseline whose closed samples sit at `closed` MiB RssAnon
+/// over a 100 MiB ledger.
+fn tabs_run(case: &str, closed: [u64; 2]) -> AppReport {
+    let mut r = report(case);
+    r.samples = vec![
+        sample("fill", 0, 100, 0),
+        sample("fill", 1, 300, 200),
+        sample("closed", 2, closed[0], 100),
+        sample("reopen", 4, 500, 400),
+        sample("closed", 2, closed[1], 100),
+    ];
+    r
+}
+#[test]
+fn a_tabs_run_passes_when_its_worst_closed_sample_is_within_the_ratio() {
+    let v = evaluate(&[tabs_run("tabs_big_pg_4", [220, 260])], &CORE).unwrap();
+    assert_eq!(measures(&v), [("tabs_big_pg_4", "closed_ratio")]);
+    assert!(v[0].ok, "{v:?}");
+    assert!(
+        (v[0].value - 1.6).abs() < 1e-9,
+        "worst is (260 - 100) / 100: {v:?}"
+    );
+    assert!((v[0].limit - 1.6).abs() < 1e-9);
+}
+#[test]
+fn a_tabs_run_misses_when_a_closed_sample_holds_freed_memory() {
+    let v = evaluate(&[tabs_run("tabs_wide_sqlite_4", [200, 404])], &CORE).unwrap();
+    assert_eq!(measures(&v), [("tabs_wide_sqlite_4", "closed_ratio")]);
+    assert!(!v[0].ok, "{v:?}");
+    assert!((v[0].value - 3.04).abs() < 1e-9, "{v:?}");
+}
+#[test]
+fn a_tabs_case_without_close_cycles_has_no_closed_ratio() {
+    let v = evaluate(&[tabs_run("tabs_cap_wide_pg", [900, 900])], &CORE).unwrap();
+    assert!(v.is_empty(), "{v:?}");
 }

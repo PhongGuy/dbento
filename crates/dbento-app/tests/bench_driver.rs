@@ -333,6 +333,25 @@ fn the_tabs_driver_runs_eight_tabs_through_three_cycles() {
 }
 
 #[test]
+fn the_closed_sample_waits_for_a_pending_memory_trim() {
+    let mut d = TabsDriver::new(2, 1);
+    for (open, idle) in [(0, true), (0, true), (1, true), (1, true), (2, true)] {
+        d.on_frame(open, idle);
+    }
+    assert_eq!(d.on_frame(2, true), TabsStep::CloseHalf);
+    d.set_trim_pending(true);
+    for _ in 1..SETTLE_FRAMES * 3 {
+        assert_eq!(
+            d.on_frame(1, true),
+            TabsStep::Wait,
+            "a trim is still pending"
+        );
+    }
+    d.set_trim_pending(false);
+    assert_eq!(d.on_frame(1, true), TabsStep::Sample("closed"));
+}
+
+#[test]
 fn the_tabs_driver_with_no_cycles_finishes_once_full() {
     let mut d = TabsDriver::new(1, 0);
     assert_eq!(d.on_frame(0, true), TabsStep::Sample("fill"));
@@ -369,10 +388,11 @@ fn a_tabs_job_parses_and_old_jobs_still_do() {
             ledger_bytes: 1 << 20,
             tabs: vec!["100000 rows Complete".into()],
         }],
+        trim_ms: vec![12.5],
         ..BenchReport::default()
     };
     let back: BenchReport = serde_json::from_slice(&serde_json::to_vec(&r).unwrap()).unwrap();
-    assert_eq!(back.samples, r.samples);
+    assert_eq!((back.samples, back.trim_ms), (r.samples, r.trim_ms));
 }
 
 #[test]

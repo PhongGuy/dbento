@@ -45,6 +45,7 @@ pub mod keys;
 pub mod labels;
 pub mod launch;
 pub mod link;
+pub mod memory_trim;
 pub mod message_view;
 mod mongo_completion;
 pub mod nav;

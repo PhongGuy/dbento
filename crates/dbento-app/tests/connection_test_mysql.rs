@@ -48,6 +48,7 @@ fn a_new_mysql_connection_tests_saves_and_keeps_its_password_in_the_keychain(
         env: Arc::new(|_| None),
         secrets_in_memory: false,
         ssh: dbento_app::ssh::SshContext::none(),
+        release_memory: None,
     };
     let (win, shell) =
         support::start(cx, services, Some(Target::Workspace(dir.path().into()))).unwrap();

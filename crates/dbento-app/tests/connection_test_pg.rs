@@ -24,6 +24,7 @@ fn test_connection_against_postgres_with_the_typed_password(cx: &mut TestAppCont
         env: Arc::new(|_| None),
         secrets_in_memory: false,
         ssh: dbento_app::ssh::SshContext::none(),
+        release_memory: None,
     };
     let (win, shell) =
         support::start(cx, services, Some(Target::Workspace(dir.path().into()))).unwrap();
@@ -85,6 +86,7 @@ fn a_passed_test_offers_the_servers_databases_under_database(cx: &mut TestAppCon
         env: Arc::new(|_| None),
         secrets_in_memory: false,
         ssh: dbento_app::ssh::SshContext::none(),
+        release_memory: None,
     };
     let (win, shell) =
         support::start(cx, services, Some(Target::Workspace(dir.path().into()))).unwrap();
@@ -175,6 +177,7 @@ fn test_a_renamed_connection_with_the_secret_stored_under_its_old_name(cx: &mut 
         env: Arc::new(|_| None),
         secrets_in_memory: false,
         ssh: dbento_app::ssh::SshContext::none(),
+        release_memory: None,
     };
     let (win, shell) =
         support::start(cx, services, Some(Target::Workspace(dir.path().into()))).unwrap();
@@ -217,6 +220,7 @@ fn a_test_then_all_on_the_server_saves_a_parent(cx: &mut TestAppContext) {
         env: Arc::new(|_| None),
         secrets_in_memory: false,
         ssh: dbento_app::ssh::SshContext::none(),
+        release_memory: None,
     };
     let (win, shell) =
         support::start(cx, services, Some(Target::Workspace(dir.path().into()))).unwrap();
@@ -280,6 +284,7 @@ fn choose_with_nothing_ticked_still_tests_and_lists(cx: &mut TestAppContext) {
         env: Arc::new(|_| None),
         secrets_in_memory: false,
         ssh: dbento_app::ssh::SshContext::none(),
+        release_memory: None,
     };
     let (win, shell) =
         support::start(cx, services, Some(Target::Workspace(dir.path().into()))).unwrap();

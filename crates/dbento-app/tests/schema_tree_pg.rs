@@ -37,6 +37,7 @@ fn chinook_expands_and_opens_album(cx: &mut TestAppContext) {
         env: Arc::clone(&spec.env),
         secrets_in_memory: false,
         ssh: dbento_app::ssh::SshContext::none(),
+        release_memory: None,
     };
     let (win, shell) =
         support::start(cx, services, Some(Target::Workspace(dir.path().into()))).unwrap();
@@ -103,6 +104,7 @@ fn a_postgres_schema_shows_types_routines_and_table_objects(cx: &mut TestAppCont
         env: Arc::clone(&spec.env),
         secrets_in_memory: false,
         ssh: dbento_app::ssh::SshContext::none(),
+        release_memory: None,
     };
     let (win, shell) =
         support::start(cx, services, Some(Target::Workspace(dir.path().into()))).unwrap();

@@ -68,6 +68,8 @@ impl PilotApp for Dbento {
                 env: Arc::new(|v| std::env::var(v).ok()),
                 secrets_in_memory: false,
                 ssh: SshContext::new(ssh_env(&state, std::env::var_os(SSH_HOME_VAR)), Some(state)),
+                // The pilot session never trims; returning memory is the real binary's job.
+                release_memory: None,
             };
             seed_appearance(&dir, std::env::var(THEME_VAR).ok().as_deref())?;
             // A file argument opens that file on its own; anything else is a workspace folder.
