@@ -16,7 +16,7 @@ pub use browse::{
 pub use reread::{RereadError, reread};
 use sql::Dialect;
 pub(crate) use sql::Param;
-pub use sql::render_sql;
+pub use sql::{render_sql, render_sql_loaded};
 pub use target::{EditColumn, EditTarget, NotEditable};
 pub(crate) use target::{
     mysql_bytes, mysql_edit_target, mysql_inexact, pg_edit_target, sqlite_edit_target,
