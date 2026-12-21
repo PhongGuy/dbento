@@ -1,13 +1,16 @@
 //! Inserted rows, Revert row and the undo history of the staged set.
 use crate::support::{edit_target, fixture};
 use dbento_app::staged::{EditHistory, GridRow, StagedEdits, UNDO_DEPTH, discard_title, grid_row};
-use dbento_core::{Change, ChangeOutcome, EditBatch, EditValue, RowKey};
+use dbento_core::{Change, ChangeOutcome, EditBatch, EditValue, RowKey, SortValue};
 
 fn key(id: &str) -> RowKey {
     RowKey::new(vec![("id".into(), EditValue::Text(id.into()))])
 }
 fn text(s: &str) -> EditValue {
     EditValue::Text(s.into())
+}
+fn was(s: &str) -> SortValue {
+    SortValue::Text(s.into())
 }
 
 #[test]
@@ -47,7 +50,7 @@ fn an_added_row_holds_only_the_cells_given_and_counts_as_one_change() {
 fn inserts_follow_the_loaded_changes_in_the_order_added() {
     let mut s = StagedEdits::default();
     s.add_row(vec![(1, "name".into(), text("first"))]);
-    s.stage(2, key("3"), 1, "name", &text("c"), text("x"));
+    s.stage(2, key("3"), 1, "name", &was("c"), text("x"));
     s.add_row(vec![]);
     s.delete(0, key("1"), vec![]);
     let (changes, rows) = s.changes();
@@ -70,7 +73,7 @@ fn inserts_follow_the_loaded_changes_in_the_order_added() {
             Change::Update {
                 key: key("3"),
                 set: vec![("name".into(), text("x"))],
-                expected: vec![("name".into(), text("c"))],
+                expected: vec![("name".into(), was("c"))],
             },
             Change::Insert {
                 values: vec![("name".into(), text("first"))],
@@ -105,10 +108,10 @@ fn removing_an_inserted_row_moves_the_later_ones_and_their_marks_up() {
 #[test]
 fn staging_a_marked_row_back_to_its_value_drops_the_mark_with_the_row() {
     let mut s = StagedEdits::default();
-    s.stage(0, key("1"), 1, "name", &text("b"), text("y"));
+    s.stage(0, key("1"), 1, "name", &was("b"), text("y"));
     let (_, rows) = s.changes();
     s.set_outcomes(&rows, &[ChangeOutcome::Conflict]);
-    assert!(s.stage(0, key("1"), 1, "name", &text("b"), text("b")));
+    assert!(s.stage(0, key("1"), 1, "name", &was("b"), text("b")));
     assert_eq!(s.row(0), None);
     assert_eq!(s.mark(0), None, "no mark outlives its row's edit");
     // So Revert row finds nothing to change, and the model records no undo step for it.
@@ -120,7 +123,7 @@ fn staging_a_marked_row_back_to_its_value_drops_the_mark_with_the_row() {
 #[test]
 fn revert_row_drops_one_rows_edit_and_its_mark() {
     let mut s = StagedEdits::default();
-    s.stage(0, key("1"), 1, "name", &text("b"), text("y"));
+    s.stage(0, key("1"), 1, "name", &was("b"), text("y"));
     s.delete(4, key("5"), vec![]);
     let (_, rows) = s.changes();
     s.set_outcomes(
@@ -142,7 +145,7 @@ fn undo_and_redo_walk_the_snapshots() {
     let mut s = StagedEdits::default();
     assert!(!h.can_undo() && !h.can_redo());
     h.record(s.clone());
-    s.stage(0, key("1"), 1, "name", &text("b"), text("y"));
+    s.stage(0, key("1"), 1, "name", &was("b"), text("y"));
     h.record(s.clone());
     s.add_row(vec![]);
     assert!(h.undo(&mut s));

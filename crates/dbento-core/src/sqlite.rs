@@ -23,7 +23,7 @@ use crate::introspect::{
     SchemaInfo, capped, quote_ident,
 };
 use crate::ranges::statement_ranges;
-use crate::rowedit::{EditValue, Param, SortValue};
+use crate::rowedit::{EditValue, Param, SortValue, number_ok};
 use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
     Limits, OnTruncate, Outcome, Prepared, StreamItem, TruncatedBy,
@@ -1295,6 +1295,24 @@ fn bound_value(param: &Param) -> Value {
     }
 }
 
+/// Whether `text` is a number `rendered` would write exactly so: it binds through
+/// `bound_value` in the class it parses as and reads back as the same text. Rejects what the
+/// round trip alone lets through (`inf`, `NaN`), which SQLite would not store as written.
+pub(crate) fn canonical_number(text: &str) -> bool {
+    if !number_ok(text) {
+        return false;
+    }
+    let value = match text.parse::<i64>() {
+        Ok(n) => ValueRef::Integer(n),
+        Err(_) => match text.parse::<f64>() {
+            Ok(f) => ValueRef::Real(f),
+            Err(_) => return false,
+        },
+    };
+    let mut s = String::new();
+    matches!(rendered(value, &mut s), CellRef::Text(t) if t == text)
+}
+
 /// `value` as a browse cell: numbers rendered into `s`, Real in Rust's shortest round-trip
 /// form, and text that is not UTF-8 as bytes.
 fn rendered<'a>(value: ValueRef<'a>, s: &'a mut String) -> CellRef<'a> {
@@ -1404,6 +1422,34 @@ mod bound_value_tests {
         assert_eq!(bound("1e16"), Value::Real(1e16));
         assert_eq!(bound("inf"), Value::Real(f64::INFINITY));
         assert_eq!(bound("-inf"), Value::Real(f64::NEG_INFINITY));
+    }
+
+    #[test]
+    fn a_number_is_canonical_only_when_it_renders_back_to_itself() {
+        for t in ["6", "-6", "6.5", "6.0", "0", "-0.5", "9223372036854775807"] {
+            assert!(canonical_number(t), "{t:?} is canonical");
+        }
+        for t in [
+            "1e3",
+            " 6",
+            "6 ",
+            "0x10",
+            "007",
+            "+6",
+            "-0",
+            "6.10",
+            "6.",
+            ".5",
+            "",
+            "9223372036854775808",
+            "inf",
+            "-inf",
+            "NaN",
+            "nan",
+            "1_000",
+        ] {
+            assert!(!canonical_number(t), "{t:?} is not canonical");
+        }
     }
 }
 

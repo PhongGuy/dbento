@@ -3,7 +3,7 @@
 
 use super::apply::pin_session;
 use super::sql::{Dialect, read_row};
-use super::{EditTarget, EditValue, RowKey, check_key};
+use super::{EditTarget, RowKey, SortValue, check_key};
 use crate::Secret;
 use crate::session::{ConnectError, ExecuteError, Session, SessionOptions, connect};
 use crate::workspace::{ConnectionConfig, Workspace};
@@ -26,7 +26,8 @@ pub enum RereadError {
     Query(ExecuteError),
 }
 
-/// Reads the rows at `keys` under the target's pins, in the guard's text form, without a lock.
+/// Reads the rows at `keys` under the target's pins, in the guard's text form (a SQLite
+/// INTEGER or REAL as a Number), without a lock.
 /// One entry per key: None when no row holds it, else the target's columns in target order.
 /// A key that does not name the identity in order, or holds DEFAULT, is None without a
 /// query; a key matching several rows gives the first. The session is always read-only.
@@ -37,7 +38,7 @@ pub async fn reread(
     options: SessionOptions,
     target: &EditTarget,
     keys: &[RowKey],
-) -> Result<Vec<Option<Vec<(String, EditValue)>>>, RereadError> {
+) -> Result<Vec<Option<Vec<(String, SortValue)>>>, RereadError> {
     let engine = target.engine();
     let Some(dialect) = Dialect::of(engine).filter(|_| engine.capabilities().edit_rows) else {
         return Err(RereadError::UnsupportedEngine { engine });
@@ -60,7 +61,7 @@ async fn read_rows(
     dialect: Dialect,
     target: &EditTarget,
     keys: &[RowKey],
-) -> Result<Vec<Option<Vec<(String, EditValue)>>>, ExecuteError> {
+) -> Result<Vec<Option<Vec<(String, SortValue)>>>, ExecuteError> {
     pin_session(session, conn.engine(), target.pins()).await?;
     let names: Vec<String> = target
         .columns()
@@ -74,7 +75,8 @@ async fn read_rows(
             continue;
         }
         let read = read_row(target, dialect, key);
-        let found = session.query_bound(&read.sql, &read.params).await?;
+        // Classed so a SQLite number comes back as the Number the browse loaded.
+        let found = session.query_bound_classed(&read.sql, &read.params).await?;
         rows.push(
             found
                 .into_iter()

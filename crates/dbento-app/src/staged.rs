@@ -60,15 +60,15 @@ pub enum RowEdit {
         key: RowKey,
         /// The edited cells.
         cells: Cells,
-        /// The loaded value of each edited cell, keyed as `cells`.
-        originals: Cells,
+        /// The loaded value of each edited cell in its stored class, keyed as `cells`.
+        originals: BTreeMap<usize, (String, SortValue)>,
     },
     /// The row is marked deleted.
     Delete {
         /// The row's identity at staging time.
         key: RowKey,
         /// The loaded columns the delete is guarded by: (column name, loaded value).
-        expected: Vec<(String, EditValue)>,
+        expected: Vec<(String, SortValue)>,
     },
 }
 
@@ -82,7 +82,7 @@ pub struct StagedEdits {
     /// Marks of inserted rows, keyed by insert index.
     new_marks: BTreeMap<usize, String>,
     /// Values a conflict reload read per loaded row; they replace the staged guard values.
-    baseline: BTreeMap<u64, Vec<(String, EditValue)>>,
+    baseline: BTreeMap<u64, Vec<(String, SortValue)>>,
     stamp: Ignored<u64>,
     /// One id per inserted row, in `new_rows` order; it stays with its row as others go.
     new_ids: Ignored<Vec<u64>>,
@@ -230,18 +230,19 @@ impl StagedEdits {
     }
 
     /// Stages `value` for cell `col` of `row`. False (nothing changes) on a deleted row.
-    /// `value == *original` unstages the cell, and the row and its mark once its last cell goes.
+    /// A value equal to the original as shown unstages the cell, and the row and its mark once
+    /// its last cell goes.
     pub fn stage(
         &mut self,
         row: u64,
         key: RowKey,
         col: usize,
         column: &str,
-        original: &EditValue,
+        original: &SortValue,
         value: EditValue,
     ) -> bool {
         self.touch();
-        if value == *original {
+        if sort_cell(original).and_then(edit_value).as_ref() == Some(&value) {
             if let Some(RowEdit::Update {
                 cells, originals, ..
             }) = self.rows.get_mut(&row)
@@ -272,19 +273,19 @@ impl StagedEdits {
 
     /// Marks `row` deleted, replacing any cell edits; `expected` holds the loaded columns
     /// the delete is guarded by.
-    pub fn delete(&mut self, row: u64, key: RowKey, expected: Vec<(String, EditValue)>) {
+    pub fn delete(&mut self, row: u64, key: RowKey, expected: Vec<(String, SortValue)>) {
         self.touch();
         self.rows.insert(row, RowEdit::Delete { key, expected });
     }
 
     /// Replaces row `row`'s guard values with what a reload read; kept until `clear`.
-    pub fn rebaseline(&mut self, row: u64, values: Vec<(String, EditValue)>) {
+    pub fn rebaseline(&mut self, row: u64, values: Vec<(String, SortValue)>) {
         self.touch();
         self.baseline.insert(row, values);
     }
 
     /// The values a reload read for row `row`, if any.
-    pub fn baseline(&self, row: u64) -> Option<&[(String, EditValue)]> {
+    pub fn baseline(&self, row: u64) -> Option<&[(String, SortValue)]> {
         self.baseline.get(&row).map(Vec::as_slice)
     }
 
@@ -293,8 +294,8 @@ impl StagedEdits {
     fn guarded<'a>(
         &self,
         row: u64,
-        loaded: impl Iterator<Item = &'a (String, EditValue)>,
-    ) -> Vec<(String, EditValue)> {
+        loaded: impl Iterator<Item = &'a (String, SortValue)>,
+    ) -> Vec<(String, SortValue)> {
         let baseline = self.baseline(row).unwrap_or_default();
         loaded
             .map(|(name, value)| {
@@ -468,6 +469,16 @@ pub fn cell_of(value: &EditValue) -> Option<CellRef<'_>> {
         EditValue::Text(s) => Some(CellRef::Text(s)),
         EditValue::Bytes(b) => Some(CellRef::Bytes(b)),
         EditValue::Default | _ => None,
+    }
+}
+
+/// The cell a loaded value shows as, a Number as its Text; None for a kind core adds later.
+pub fn sort_cell(value: &SortValue) -> Option<CellRef<'_>> {
+    match value {
+        SortValue::Null => Some(CellRef::Null),
+        SortValue::Text(s) | SortValue::Number(s) => Some(CellRef::Text(s)),
+        SortValue::Bytes(b) => Some(CellRef::Bytes(b)),
+        _ => None,
     }
 }
 

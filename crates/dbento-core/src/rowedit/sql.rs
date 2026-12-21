@@ -67,7 +67,7 @@ pub(crate) struct BoundStatement {
     /// The read run before the write; None when `expected` is empty or the write reads itself.
     pub(crate) guard: Option<Box<BoundStatement>>,
     /// The expected values in the order the guard returns its columns.
-    pub(crate) expected: Vec<EditValue>,
+    pub(crate) expected: Vec<SortValue>,
 }
 
 /// One bound statement per change, in batch order. An Update that writes an identity
@@ -113,7 +113,7 @@ pub(crate) fn bound(batch: &EditBatch) -> Vec<BoundStatement> {
                         Dialect::Sqlite => "",
                     };
                     let guard = Gen::new(batch, true).guard(key, expected, lock);
-                    let values = expected.iter().map(|(_, v)| v.clone()).collect();
+                    let values = guarded_values(batch.dialect(), expected);
                     (Some(Box::new(guard)), values)
                 }
                 // A MySQL Delete locks the row it reads, as an Update does; SQLite already
@@ -126,7 +126,7 @@ pub(crate) fn bound(batch: &EditBatch) -> Vec<BoundStatement> {
                         Dialect::Sqlite | Dialect::Postgres => "",
                     };
                     let guard = Gen::new(batch, true).guard(key, expected, lock);
-                    let values = expected.iter().map(|(_, v)| v.clone()).collect();
+                    let values = guarded_values(batch.dialect(), expected);
                     (Some(Box::new(guard)), values)
                 }
                 // A Postgres Delete reads its guarded columns back as it deletes, so a row
@@ -135,7 +135,7 @@ pub(crate) fn bound(batch: &EditBatch) -> Vec<BoundStatement> {
                     if batch.dialect() == Dialect::Postgres && !expected.is_empty() =>
                 {
                     sql.push_str(&g.returning_read(expected));
-                    let values = expected.iter().map(|(_, v)| v.clone()).collect();
+                    let values = guarded_values(batch.dialect(), expected);
                     (None, values)
                 }
                 Change::Update { .. } | Change::Insert { .. } | Change::Delete { .. } => {
@@ -150,6 +150,21 @@ pub(crate) fn bound(batch: &EditBatch) -> Vec<BoundStatement> {
                 guard,
                 expected,
             }
+        })
+        .collect()
+}
+
+/// The values a guard compares against. Only SQLite reads numbers back in their own class, so
+/// elsewhere a number expected compares as its text.
+fn guarded_values(dialect: Dialect, expected: &[(String, SortValue)]) -> Vec<SortValue> {
+    expected
+        .iter()
+        .map(|(_, v)| match v {
+            SortValue::Number(n) if dialect != Dialect::Sqlite => SortValue::Text(n.clone()),
+            other @ (SortValue::Number(_)
+            | SortValue::Null
+            | SortValue::Text(_)
+            | SortValue::Bytes(_)) => other.clone(),
         })
         .collect()
 }
@@ -235,11 +250,17 @@ impl<'a> Gen<'a> {
     /// SET or VALUES are rendered before the key so parameters number in that order.
     fn change(&mut self, change: &Change) -> String {
         match change {
-            Change::Update { key, set, .. } => {
+            Change::Update { key, set, expected } => {
                 let rel = self.relation(true);
                 let set = set
                     .iter()
-                    .map(|(c, v)| format!("{} = {}", self.ident(c), self.value(c, v)))
+                    .map(|(c, v)| {
+                        let value = match self.number_set(c, v, expected) {
+                            Some(n) => self.param(c, Param::Number(n)),
+                            None => self.value(c, v),
+                        };
+                        format!("{} = {value}", self.ident(c))
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!("UPDATE {rel} SET {set} WHERE {}", self.key(key))
@@ -301,12 +322,12 @@ impl<'a> Gen<'a> {
     }
 
     /// ` RETURNING` the `expected` columns, in that order, in the form a guard reads them.
-    fn returning_read(&self, expected: &[(String, EditValue)]) -> String {
+    fn returning_read(&self, expected: &[(String, SortValue)]) -> String {
         format!(" RETURNING {}", self.read_list(expected))
     }
 
     /// The `expected` columns, in that order, each in its read form.
-    fn read_list(&self, expected: &[(String, EditValue)]) -> String {
+    fn read_list(&self, expected: &[(String, SortValue)]) -> String {
         expected
             .iter()
             .map(|(c, _)| self.read_form(c))
@@ -362,7 +383,7 @@ impl<'a> Gen<'a> {
     fn guard(
         mut self,
         key: &RowKey,
-        expected: &[(String, EditValue)],
+        expected: &[(String, SortValue)],
         lock: &str,
     ) -> BoundStatement {
         let cols = self.read_list(expected);
@@ -440,6 +461,24 @@ impl<'a> Gen<'a> {
             (None, "xmin") => "pg_catalog.xid",
             (None, _) => "pg_catalog.text",
         }
+    }
+
+    /// A SQLite SET value that writes back as a number: the cell loaded one and the text is
+    /// a number SQLite stores as written, so an untyped, BLOB or ANY column keeps its class.
+    fn number_set(
+        &self,
+        column: &str,
+        value: &EditValue,
+        expected: &[(String, SortValue)],
+    ) -> Option<String> {
+        let EditValue::Text(t) = value else {
+            return None;
+        };
+        let loaded_number = expected
+            .iter()
+            .any(|(c, v)| c == column && matches!(v, SortValue::Number(_)));
+        (self.dialect() == Dialect::Sqlite && loaded_number && crate::sqlite::canonical_number(t))
+            .then(|| t.clone())
     }
 
     fn value(&mut self, column: &str, value: &EditValue) -> String {

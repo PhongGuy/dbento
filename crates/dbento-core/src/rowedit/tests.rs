@@ -1108,12 +1108,12 @@ fn a_warning_fails_a_change_before_its_rows_count_and_a_note_does_not() {
 
 #[test]
 fn expected_values_are_validated_and_kept_for_every_column() {
-    let update = |expected: Vec<(String, EditValue)>| Change::Update {
+    let update = |expected: Vec<(String, SortValue)>| Change::Update {
         key: key(&[("id", t("1"))]),
         set: pairs(&[("title", t("new"))]),
         expected,
     };
-    let delete = |expected: Vec<(String, EditValue)>| Change::Delete {
+    let delete = |expected: Vec<(String, SortValue)>| Change::Delete {
         key: key(&[("id", t("1"))]),
         expected,
     };
@@ -1121,12 +1121,12 @@ fn expected_values_are_validated_and_kept_for_every_column() {
     let b = batch(
         pg(),
         vec![
-            update(pairs(&[("title", t("old")), ("g", t("2"))])),
-            delete(pairs(&[
-                ("id", t("1")),
-                ("title", EditValue::Null),
-                ("pic", EditValue::Bytes(vec![1])),
-                ("g", t("2")),
+            update(ex(&[("title", text("old")), ("g", text("2"))])),
+            delete(ex(&[
+                ("id", text("1")),
+                ("title", SortValue::Null),
+                ("pic", SortValue::Bytes(vec![1])),
+                ("g", text("2")),
             ])),
             update(vec![]),
         ],
@@ -1136,7 +1136,7 @@ fn expected_values_are_validated_and_kept_for_every_column() {
         Change::Update {
             key: key(&[("id", t("1"))]),
             set: pairs(&[("title", t("new"))]),
-            expected: pairs(&[("title", t("old")), ("g", t("2"))]),
+            expected: ex(&[("title", text("old")), ("g", text("2"))]),
         }
     );
     match &b.changes()[1] {
@@ -1144,7 +1144,7 @@ fn expected_values_are_validated_and_kept_for_every_column() {
         other @ (Change::Insert { .. } | Change::Update { .. }) => panic!("{other:?}"),
     }
     assert_eq!(
-        EditBatch::new(pg(), vec![update(pairs(&[("nope", t("x"))]))]).unwrap_err(),
+        EditBatch::new(pg(), vec![update(ex(&[("nope", text("x"))]))]).unwrap_err(),
         BatchError::UnknownColumn {
             change: 0,
             column: "nope".to_owned()
@@ -1152,7 +1152,7 @@ fn expected_values_are_validated_and_kept_for_every_column() {
     );
     let located = Change::Delete {
         key: key(&[("ctid", t("(0,1)")), ("xmin", t("750"))]),
-        expected: pairs(&[("ctid", t("(0,1)"))]),
+        expected: ex(&[("ctid", text("(0,1)"))]),
     };
     assert_eq!(
         EditBatch::new(pg_locator(), vec![located]).unwrap_err(),
@@ -1166,7 +1166,7 @@ fn expected_values_are_validated_and_kept_for_every_column() {
             pg(),
             vec![
                 update(vec![]),
-                delete(pairs(&[("title", t("a")), ("title", t("b"))]))
+                delete(ex(&[("title", text("a")), ("title", text("b"))]))
             ]
         )
         .unwrap_err(),
@@ -1175,20 +1175,12 @@ fn expected_values_are_validated_and_kept_for_every_column() {
             column: "title".to_owned()
         }
     );
-    assert_eq!(
-        EditBatch::new(pg(), vec![update(pairs(&[("title", EditValue::Default)]))]).unwrap_err(),
-        BatchError::DefaultExpected { change: 0 }
-    );
-    assert_eq!(
-        BatchError::DefaultExpected { change: 2 }.to_string(),
-        "change 2: an expected value cannot be DEFAULT"
-    );
 }
 
 #[test]
 fn a_guard_passes_only_one_row_holding_exactly_the_expected_values() {
     use super::apply::guard_outcome;
-    let exp = vec![t("a"), EditValue::Null, EditValue::Bytes(vec![0xff])];
+    let exp = vec![text("a"), SortValue::Null, SortValue::Bytes(vec![0xff])];
     assert_eq!(guard_outcome(&[], &exp), Some(ChangeOutcome::Conflict));
     assert_eq!(
         guard_outcome(&[exp.clone(), exp.clone()], &exp),
@@ -1196,9 +1188,9 @@ fn a_guard_passes_only_one_row_holding_exactly_the_expected_values() {
     );
     assert_eq!(guard_outcome(std::slice::from_ref(&exp), &exp), None);
     let as_bytes = vec![
-        EditValue::Bytes(b"a".to_vec()),
-        EditValue::Null,
-        EditValue::Bytes(vec![0xff]),
+        SortValue::Bytes(b"a".to_vec()),
+        SortValue::Null,
+        SortValue::Bytes(vec![0xff]),
     ];
     assert_eq!(
         guard_outcome(&[as_bytes], &exp),
@@ -1206,15 +1198,15 @@ fn a_guard_passes_only_one_row_holding_exactly_the_expected_values() {
         "text compares as its bytes"
     );
     for changed in [
-        vec![t("A"), EditValue::Null, EditValue::Bytes(vec![0xff])],
-        vec![t("a "), EditValue::Null, EditValue::Bytes(vec![0xff])],
-        vec![t("a"), t(""), EditValue::Bytes(vec![0xff])],
+        vec![text("A"), SortValue::Null, SortValue::Bytes(vec![0xff])],
+        vec![text("a "), SortValue::Null, SortValue::Bytes(vec![0xff])],
+        vec![text("a"), text(""), SortValue::Bytes(vec![0xff])],
         vec![
-            EditValue::Null,
-            EditValue::Null,
-            EditValue::Bytes(vec![0xff]),
+            SortValue::Null,
+            SortValue::Null,
+            SortValue::Bytes(vec![0xff]),
         ],
-        vec![t("a"), EditValue::Null, EditValue::Bytes(vec![0xfe])],
+        vec![text("a"), SortValue::Null, SortValue::Bytes(vec![0xfe])],
     ] {
         assert_eq!(
             guard_outcome(std::slice::from_ref(&changed), &exp),
@@ -1232,11 +1224,11 @@ fn a_sqlite_guard_reads_the_expected_columns_by_the_writes_key() {
             Change::Update {
                 key: key(&[("id", t("3"))]),
                 set: pairs(&[("title", t("new"))]),
-                expected: pairs(&[("title", t("old")), ("pic", EditValue::Bytes(vec![1]))]),
+                expected: ex(&[("title", text("old")), ("pic", SortValue::Bytes(vec![1]))]),
             },
             Change::Delete {
                 key: key(&[("id", t("4"))]),
-                expected: pairs(&[("n", EditValue::Null)]),
+                expected: ex(&[("n", SortValue::Null)]),
             },
             Change::Update {
                 key: key(&[("id", t("5"))]),
@@ -1263,7 +1255,7 @@ fn a_sqlite_guard_reads_the_expected_columns_by_the_writes_key() {
             vec![p("3")]
         )
     );
-    assert_eq!(s[0].expected, vec![t("old"), EditValue::Bytes(vec![1])]);
+    assert_eq!(s[0].expected, vec![text("old"), SortValue::Bytes(vec![1])]);
     assert_eq!(
         s[0].sql,
         "UPDATE main.\"order items\" SET title = ?1 WHERE id = ?2"
@@ -1275,7 +1267,7 @@ fn a_sqlite_guard_reads_the_expected_columns_by_the_writes_key() {
             vec![p("4")]
         )
     );
-    assert_eq!(s[1].expected, vec![EditValue::Null]);
+    assert_eq!(s[1].expected, vec![SortValue::Null]);
     assert_eq!(s[2].guard, None);
     assert!(s[2].expected.is_empty());
     assert!(
@@ -1297,12 +1289,12 @@ fn a_postgres_update_guard_locks_the_row_and_reads_output_text() {
             Change::Update {
                 key: key(&[("id", t("7"))]),
                 set: pairs(&[("title", t("new"))]),
-                expected: pairs(&[("title", t("old")), ("pic", t("\\x01"))]),
+                expected: ex(&[("title", text("old")), ("pic", text("\\x01"))]),
             },
             Change::Update {
                 key: key(&[("id", t("7"))]),
                 set: pairs(&[("id", t("8"))]),
-                expected: pairs(&[("id", t("7"))]),
+                expected: ex(&[("id", text("7"))]),
             },
         ],
     );
@@ -1317,7 +1309,7 @@ fn a_postgres_update_guard_locks_the_row_and_reads_output_text() {
         )
     );
     assert_eq!(g0.params, vec![p("7")]);
-    assert_eq!(s[0].expected, vec![t("old"), t("\\x01")]);
+    assert_eq!(s[0].expected, vec![text("old"), text("\\x01")]);
     assert_eq!(
         s[1].guard.as_deref().unwrap().sql,
         format!(
@@ -1330,7 +1322,7 @@ fn a_postgres_update_guard_locks_the_row_and_reads_output_text() {
         vec![Change::Update {
             key: key(&[("ctid", t("(0,1)")), ("xmin", t("750"))]),
             set: pairs(&[("a", t("5"))]),
-            expected: pairs(&[("a", t("4"))]),
+            expected: ex(&[("a", text("4"))]),
         }],
     );
     assert_eq!(
@@ -1354,7 +1346,7 @@ fn a_postgres_delete_returns_its_guarded_columns_instead_of_locking_first() {
         vec![
             Change::Delete {
                 key: key(&[("id", t("7"))]),
-                expected: pairs(&[("id", t("7")), ("g", EditValue::Null)]),
+                expected: ex(&[("id", text("7")), ("g", SortValue::Null)]),
             },
             Change::Delete {
                 key: key(&[("id", t("8"))]),
@@ -1373,7 +1365,7 @@ fn a_postgres_delete_returns_its_guarded_columns_instead_of_locking_first() {
     );
     assert_eq!(s[0].guard, None);
     assert!(!s[0].returning, "no written key is read back");
-    assert_eq!(s[0].expected, vec![t("7"), EditValue::Null]);
+    assert_eq!(s[0].expected, vec![text("7"), SortValue::Null]);
     assert_eq!(
         s[1].sql,
         "DELETE FROM app.\"My T\" WHERE id = $1::text::pg_catalog.int4"
@@ -1393,15 +1385,15 @@ fn a_mysql_guard_casts_text_columns_keeps_byte_columns_raw_and_locks() {
             Change::Update {
                 key: key(&[("id", t("7"))]),
                 set: pairs(&[("title", t("new"))]),
-                expected: pairs(&[
-                    ("title", t("old")),
-                    ("pic", EditValue::Bytes(vec![1])),
-                    ("g", EditValue::Null),
+                expected: ex(&[
+                    ("title", text("old")),
+                    ("pic", SortValue::Bytes(vec![1])),
+                    ("g", SortValue::Null),
                 ]),
             },
             Change::Delete {
                 key: key(&[("id", t("7"))]),
-                expected: pairs(&[("id", t("7"))]),
+                expected: ex(&[("id", text("7"))]),
             },
         ],
     );
@@ -1471,7 +1463,7 @@ fn mysql_byte_typed_columns_are_read_raw_and_the_rest_as_char() {
             target,
             vec![Change::Delete {
                 key: key(&[("id", t("1"))]),
-                expected: pairs(&[("c", EditValue::Null)]),
+                expected: ex(&[("c", SortValue::Null)]),
             }],
         );
         let sql = bound(&b)[0].guard.as_deref().unwrap().sql.clone();
@@ -1628,7 +1620,7 @@ fn a_flagged_sqlite_key_is_matched_by_its_bytes() {
             Change::Update {
                 key: row(),
                 set: pairs(&[("v", t("9"))]),
-                expected: pairs(&[("v", t("1"))]),
+                expected: ex(&[("v", text("1"))]),
             },
             Change::Delete {
                 key: row(),
@@ -1796,11 +1788,11 @@ fn update_like(target: EditTarget, key: RowKey) -> EditBatch {
             Change::Update {
                 key: key.clone(),
                 set,
-                expected: pairs(&[("id", t("5"))]),
+                expected: ex(&[("id", text("5"))]),
             },
             Change::Delete {
                 key,
-                expected: pairs(&[("id", t("5"))]),
+                expected: ex(&[("id", text("5"))]),
             },
         ],
     )
@@ -1831,4 +1823,161 @@ fn a_row_key_compares_by_class_as_well_as_value() {
             ("c".to_owned(), text("x")),
         ]
     );
+}
+
+fn ex(p: &[(&str, SortValue)]) -> Vec<(String, SortValue)> {
+    p.iter()
+        .map(|(c, v)| ((*c).to_owned(), v.clone()))
+        .collect()
+}
+
+#[test]
+fn an_expected_value_keeps_its_stored_class_through_validation() {
+    let b = batch(
+        untyped_lite(),
+        vec![Change::Update {
+            key: typed(&[("id", num("1")), ("tag", text("5")), ("u", text("a"))]),
+            set: pairs(&[("x", t("y"))]),
+            expected: ex(&[("tag", num("5")), ("x", SortValue::Null)]),
+        }],
+    );
+    match &b.changes()[0] {
+        Change::Update { expected, .. } => {
+            assert_eq!(expected, &ex(&[("tag", num("5")), ("x", SortValue::Null)]));
+        }
+        other @ (Change::Insert { .. } | Change::Delete { .. }) => panic!("{other:?}"),
+    }
+    assert_eq!(bound(&b)[0].expected, vec![num("5"), SortValue::Null]);
+}
+
+// An Update of `tag` (untyped ANY) and `x` (TEXT) on `untyped_lite`, guarded by `was` for tag.
+fn set_tag(to: &str, was: SortValue) -> EditBatch {
+    batch(
+        untyped_lite(),
+        vec![Change::Update {
+            key: typed(&[("id", num("1")), ("tag", text("k")), ("u", text("a"))]),
+            set: pairs(&[("tag", t(to)), ("x", t("y"))]),
+            expected: ex(&[("tag", was), ("x", text("z"))]),
+        }],
+    )
+}
+
+#[test]
+fn a_sqlite_set_binds_a_number_only_where_the_cell_loaded_one_and_the_text_is_canonical() {
+    let set_params = |b: &EditBatch| bound(b)[0].params[..2].to_vec();
+    assert_eq!(
+        set_params(&set_tag("6", num("5"))),
+        [Param::Number("6".to_owned()), p("y")]
+    );
+    assert_eq!(
+        set_params(&set_tag("6.5", num("5"))),
+        [Param::Number("6.5".to_owned()), p("y")]
+    );
+    for (to, was) in [
+        ("6", text("5")),
+        ("6", SortValue::Null),
+        ("007", num("5")),
+        ("1e3", num("5")),
+        ("NaN", num("5")),
+        ("inf", num("5")),
+    ] {
+        assert_eq!(
+            set_params(&set_tag(to, was.clone())),
+            [p(to), p("y")],
+            "{to:?} {was:?}"
+        );
+    }
+}
+
+#[test]
+fn a_sqlite_set_previews_a_number_bare_and_other_text_quoted() {
+    assert_eq!(
+        render_sql(&set_tag("6", num("5"))),
+        "UPDATE main.np SET tag = 6, x = 'y' WHERE id = 1 AND tag = 'k' AND u COLLATE BINARY = 'a';"
+    );
+    assert_eq!(
+        render_sql(&set_tag("007", num("5"))),
+        "UPDATE main.np SET tag = '007', x = 'y' WHERE id = 1 AND tag = 'k' AND u COLLATE BINARY = 'a';"
+    );
+}
+
+#[test]
+fn a_number_expected_never_changes_a_postgres_or_mysql_set() {
+    // Guards the dialect check: Postgres and MySQL panic on a Number parameter.
+    for target in [pg(), my()] {
+        let with = |expected: Vec<(String, SortValue)>| {
+            batch(
+                target.clone(),
+                vec![Change::Update {
+                    key: key(&[("id", t("5"))]),
+                    set: pairs(&[("id", t("6"))]),
+                    expected,
+                }],
+            )
+        };
+        let number = with(ex(&[("id", num("5"))]));
+        let plain = with(vec![]);
+        let engine = target.engine();
+        assert_eq!(bound(&number)[0].sql, bound(&plain)[0].sql, "{engine:?}");
+        assert_eq!(
+            bound(&number)[0].params,
+            bound(&plain)[0].params,
+            "{engine:?}"
+        );
+        assert_eq!(render_sql(&number), render_sql(&plain), "{engine:?}");
+    }
+}
+
+#[test]
+fn a_guard_matches_a_number_only_with_the_same_number() {
+    use super::apply::guard_outcome;
+    let row = |v: &SortValue| vec![vec![v.clone()]];
+    assert_eq!(guard_outcome(&row(&num("5")), &[num("5")]), None);
+    for (read, loaded) in [
+        (text("5"), num("5")),
+        (num("5"), text("5")),
+        (num("5.0"), num("5")),
+        (num("-0.0"), num("0.0")),
+        (SortValue::Bytes(b"5".to_vec()), num("5")),
+        (num("5"), SortValue::Bytes(b"5".to_vec())),
+        (SortValue::Null, num("5")),
+    ] {
+        assert_eq!(
+            guard_outcome(&row(&read), std::slice::from_ref(&loaded)),
+            Some(ChangeOutcome::Conflict),
+            "read {read:?}, loaded {loaded:?}"
+        );
+    }
+    assert_eq!(
+        guard_outcome(&row(&SortValue::Bytes(b"a".to_vec())), &[text("a")]),
+        None,
+        "text still matches its bytes"
+    );
+}
+
+#[test]
+fn a_number_expected_on_postgres_or_mysql_is_guarded_as_text() {
+    for target in [pg(), my()] {
+        let with = |was: SortValue| {
+            batch(
+                target.clone(),
+                vec![
+                    Change::Update {
+                        key: key(&[("id", t("5"))]),
+                        set: pairs(&[("id", t("6"))]),
+                        expected: ex(&[("id", was.clone())]),
+                    },
+                    Change::Delete {
+                        key: key(&[("id", t("5"))]),
+                        expected: ex(&[("id", was)]),
+                    },
+                ],
+            )
+        };
+        let as_number = with(num("5"));
+        let as_text = with(text("5"));
+        let engine = target.engine();
+        assert_eq!(bound(&as_number), bound(&as_text), "{engine:?}");
+        assert_eq!(render_sql(&as_number), render_sql(&as_text), "{engine:?}");
+    }
 }

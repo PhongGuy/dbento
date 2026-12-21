@@ -675,7 +675,7 @@ pub struct TabModel {
 /// The conflicting rows as a reload read them, by loaded row.
 struct FreshRows {
     /// Loaded row to its target columns now; None when no row has its key any more.
-    rows: HashMap<u64, Option<Vec<(String, EditValue)>>>,
+    rows: HashMap<u64, Option<Vec<(String, SortValue)>>>,
 }
 
 /// A committed updated row the post-commit re-run no longer loads, and the band's text for it.
@@ -2969,7 +2969,7 @@ impl TabModel {
         } else {
             match (&cell.shown, &cell.loaded) {
                 (EditValue::Null | EditValue::Default, _) => cell.shown.clone(),
-                (_, Some((_, EditValue::Null))) => EditValue::Null,
+                (_, Some((_, SortValue::Null))) => EditValue::Null,
                 _ => EditValue::Text(String::new()),
             }
         };
@@ -3083,10 +3083,10 @@ impl TabModel {
         deleted
     }
 
-    /// The loaded value of every result column the edit target knows, in result order, so a
-    /// staged delete can be refused when the row changed since it loaded. Every browse cell
-    /// is Text, Null or Bytes today, so none is left out as unconvertible.
-    fn loaded_target_values(&self, row: u64) -> Vec<(String, EditValue)> {
+    /// The loaded value of every result column the edit target knows, in result order and
+    /// in its stored class, so a staged delete can be refused when the row changed since it
+    /// loaded. Every browse cell is Text, Null or Bytes today, so none is left out.
+    fn loaded_target_values(&self, row: u64) -> Vec<(String, SortValue)> {
         let (Some(browse), Some(result)) = (self.browse.as_ref(), self.results.first()) else {
             return Vec::new();
         };
@@ -3098,7 +3098,8 @@ impl TabModel {
             .enumerate()
             .filter(|(_, info)| target.column(info.name()).is_some())
             .filter_map(|(col, info)| {
-                let value = staged::edit_value(result.store.cell(row, col)?)?;
+                let cell = result.store.cell(row, col)?;
+                let value = staged::key_part(cell, self.stored_number(row, col))?;
                 Some((info.name().to_owned(), value))
             })
             .collect()
@@ -3575,7 +3576,7 @@ impl TabModel {
         // The reread names its columns; a loaded column it lacks, such as a rowid, has no value.
         let name = self.results.first()?.store.columns().get(col)?.name();
         let (_, value) = values.iter().find(|(n, _)| n == name)?;
-        staged::cell_of(value).map(staged::Fresh::Value)
+        staged::sort_cell(value).map(staged::Fresh::Value)
     }
 
     /// Whether the last reload found no row with `at`'s staged key.
@@ -3586,7 +3587,7 @@ impl TabModel {
 
     // Each reread row becomes its loaded row's baseline, so the next save guards against what
     // the database holds now; a baseline is not an undo step.
-    fn reloaded(&mut self, found: Vec<Option<Vec<(String, EditValue)>>>, keys: &[(u64, RowKey)]) {
+    fn reloaded(&mut self, found: Vec<Option<Vec<(String, SortValue)>>>, keys: &[(u64, RowKey)]) {
         let rows = keys
             .iter()
             .zip(found)
@@ -3883,20 +3884,25 @@ impl TabModel {
         }));
     }
 
-    /// The row's identity read from its loaded cells; None outside an editable result. Only
-    /// SQLite keys a part by its stored class; other engines' keys stay all-text.
+    /// Whether a loaded cell is sent back as a number: only SQLite keeps a value's stored
+    /// class, so on every other engine keys and guards stay all-text.
+    fn stored_number(&self, row: u64, col: usize) -> bool {
+        let (Some(browse), Some(result)) = (self.browse.as_ref(), self.results.first()) else {
+            return false;
+        };
+        browse.target().engine() == Engine::Sqlite && result.store.is_number(row, col)
+    }
+
+    /// The row's identity read from its loaded cells, each in its stored class; None outside
+    /// an editable result.
     fn row_key(&self, row: u64) -> Option<RowKey> {
         let store = &self.results.first()?.store;
         let target = self.browse.as_ref()?.target();
-        let classed = target.engine() == Engine::Sqlite;
         let cells = store
             .columns()
             .iter()
             .enumerate()
-            .map(|(c, info)| {
-                let number = classed && store.is_number(row, c);
-                Some((info.name(), store.cell(row, c)?, number))
-            })
+            .map(|(c, info)| Some((info.name(), store.cell(row, c)?, self.stored_number(row, c))))
             .collect::<Option<Vec<_>>>()?;
         staged::row_key(target.identity(), &cells)
     }
@@ -3912,8 +3918,10 @@ impl TabModel {
         let (column, key) = self.settable_guard(at, col)?;
         let (loaded, shown) = match (at, key) {
             (GridRow::Loaded(row), Some(key)) => {
-                let original = staged::edit_value(self.results[0].store.cell(row, col)?)?;
-                let shown = self.edits.cell(row, col).unwrap_or(&original).clone();
+                let cell = self.results[0].store.cell(row, col)?;
+                let loaded = staged::edit_value(cell)?;
+                let shown = self.edits.cell(row, col).unwrap_or(&loaded).clone();
+                let original = staged::key_part(cell, self.stored_number(row, col))?;
                 (Some((key, original)), shown)
             }
             (GridRow::Inserted(ix), _) => {
@@ -5103,8 +5111,8 @@ fn failed_or_skipped(end: &StatementEnd) -> bool {
 /// A cell `TabModel::settable` allows, with what staging it needs.
 struct SettableCell {
     column: String,
-    /// A loaded row's key and loaded value; None for an inserted row.
-    loaded: Option<(RowKey, EditValue)>,
+    /// A loaded row's key and loaded value in its stored class; None for an inserted row.
+    loaded: Option<(RowKey, SortValue)>,
     shown: EditValue,
 }
 

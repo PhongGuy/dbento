@@ -8,6 +8,7 @@ mod sql;
 mod target;
 pub use apply::{Applied, ApplyError, ChangeOutcome, apply, apply_with};
 pub(crate) use apply::{begin_statement, pin_session};
+pub(crate) use browse::number_ok;
 pub use browse::{
     Browse, BrowseError, Keyset, Sort, SortValue, browse_count_sql, browse_sql, check_filter,
     key_filter, keyset_fits, keyset_refusal,
@@ -103,8 +104,9 @@ pub enum Change {
         key: RowKey,
         /// The `(column, value)` pairs written.
         set: Vec<(String, EditValue)>,
-        /// `(column, loaded value)` pairs the row must still hold; empty checks the key only.
-        expected: Vec<(String, EditValue)>,
+        /// `(column, loaded value)` pairs the row must still hold, each in the class it was
+        /// stored in; empty checks the key only.
+        expected: Vec<(String, SortValue)>,
     },
     /// A new row; columns not listed take their default.
     Insert {
@@ -115,8 +117,9 @@ pub enum Change {
     Delete {
         /// The row removed.
         key: RowKey,
-        /// `(column, loaded value)` pairs the row must still hold; empty checks the key only.
-        expected: Vec<(String, EditValue)>,
+        /// `(column, loaded value)` pairs the row must still hold, each in the class it was
+        /// stored in; empty checks the key only.
+        expected: Vec<(String, SortValue)>,
     },
 }
 
@@ -188,12 +191,6 @@ pub enum BatchError {
     /// An Update with nothing left to set.
     #[error("change {change}: the update sets no editable column")]
     EmptyUpdate {
-        /// Index of the change.
-        change: usize,
-    },
-    /// An expected value is DEFAULT, which no row holds.
-    #[error("change {change}: an expected value cannot be DEFAULT")]
-    DefaultExpected {
         /// Index of the change.
         change: usize,
     },
@@ -299,24 +296,20 @@ fn editable_values(
 }
 
 /// Expected values are kept for every column, non-editable ones included, since the
-/// row must still hold them all; a DEFAULT is refused because no row holds it.
+/// row must still hold them all.
 fn check_expected(
     target: &EditTarget,
     change: usize,
-    expected: &[(String, EditValue)],
+    expected: &[(String, SortValue)],
 ) -> Result<(), BatchError> {
-    check_columns(target, change, expected)?;
-    if expected.iter().any(|(_, v)| *v == EditValue::Default) {
-        return Err(BatchError::DefaultExpected { change });
-    }
-    Ok(())
+    check_columns(target, change, expected)
 }
 
 /// Every name must be a distinct target column, locators excluded.
-fn check_columns(
+fn check_columns<V>(
     target: &EditTarget,
     change: usize,
-    values: &[(String, EditValue)],
+    values: &[(String, V)],
 ) -> Result<(), BatchError> {
     for (i, (column, _)) in values.iter().enumerate() {
         if target.column(column).is_none() {
