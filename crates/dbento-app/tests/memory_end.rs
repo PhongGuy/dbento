@@ -538,6 +538,112 @@ async fn pg_t() -> (dbento_testkit::PgDb, tempfile::TempDir, RunnerSpec) {
     (db, dir, spec)
 }
 
+/// A continued result that already holds 2,000 rows meets its 3,000-row ceiling after 1,000
+/// more, so its first idle completion ends it.
+async fn continued_ceiling_ends(spec: RunnerSpec, exact: bool) {
+    let r = spawn_gated(&here(), spec, tuned(200, 64), ResultLedger::new());
+    let ev = r.events();
+    let limits = AppLimits {
+        base_rows: 2_000,
+        ..own(Some(10_000), 3_000, DEFAULT_MAX_RESULT_BYTES)
+    };
+    r.send(run_with(MANY, limits, false));
+    let (mut seen, _) = until_event(&ev, paused).await;
+    seen.extend(until_event(&ev, run_done).await.0);
+    // The first rows always go out, so it may pass 1,000; it must stop short of 3,000 itself.
+    let (rows, ..) = sent(&seen);
+    assert!(
+        (1_000..3_000).contains(&rows),
+        "held by the rows it holds, not its own: {rows}"
+    );
+    if exact {
+        assert_eq!(rows, 2048, "the first rows already pass it");
+    }
+    ended_held(
+        &seen,
+        rows,
+        ParkEnd::AutoLoad(OwnLimit::Rows(3_000)),
+        TruncatedBy::Rows,
+    );
+}
+
+/// A continued result whose held bytes bring it to half its whole budget ends at its first
+/// idle completion, though its own rows alone stay far below half of this run's budget.
+async fn continued_half_budget_ends(spec: RunnerSpec, exact: bool) {
+    let probe = spawn_gated(&here(), spec.clone(), tuned(200, 64), ResultLedger::new());
+    let pev = probe.events();
+    probe.send(run_cmd(1, MANY, None));
+    let (probed, _) = until_event(&pev, run_done).await;
+    let whole = sent(&probed).1;
+    // The heap of the first 2,048 rows, which SQLite sends as two batches.
+    let first: u64 = probed
+        .iter()
+        .filter_map(|e| {
+            if let Event::Batch { batch, .. } = e {
+                Some(batch.heap_bytes() as u64)
+            } else {
+                None
+            }
+        })
+        .take(2)
+        .sum();
+    // Twice the whole result for this run, so on its own it never reaches half. The base puts
+    // the whole result exactly at half once SQLite's first 2,048 rows are sent.
+    let budget = 2 * whole;
+    let base = if exact {
+        2 * (whole - first)
+    } else {
+        3 * whole / 2
+    };
+    let r = spawn_gated(&here(), spec, tuned(200, 64), ResultLedger::new());
+    let ev = r.events();
+    let limits = AppLimits {
+        base_bytes: base,
+        ..own(Some(10_000), AUTO_LOAD_ROWS, budget)
+    };
+    r.send(run_with(MANY, limits, false));
+    let (mut seen, _) = until_event(&ev, paused).await;
+    seen.extend(until_event(&ev, run_done).await.0);
+    let (rows, heap, _, _) = sent(&seen);
+    assert!(
+        (base + heap) * 2 >= base + budget && rows < 5000,
+        "held at half the whole budget: {heap} on {base} of {budget}"
+    );
+    if exact {
+        assert_eq!(rows, 2048, "at the first rows");
+    }
+    ended_held(
+        &seen,
+        rows,
+        ParkEnd::AutoLoad(OwnLimit::Memory),
+        TruncatedBy::Bytes,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continued_result_ends_at_its_ceiling_counting_rows_it_holds_lite() {
+    let (_fx, spec) = lite_t();
+    continued_ceiling_ends(spec, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continued_result_ends_at_its_ceiling_counting_rows_it_holds_pg() {
+    let (_db, _dir, spec) = pg_t().await;
+    continued_ceiling_ends(spec, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continued_result_ends_at_half_the_budget_counting_bytes_it_holds_lite() {
+    let (_fx, spec) = lite_t();
+    continued_half_budget_ends(spec, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continued_result_ends_at_half_the_budget_counting_bytes_it_holds_pg() {
+    let (_db, _dir, spec) = pg_t().await;
+    continued_half_budget_ends(spec, false).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn idle_at_the_row_ceiling_ends_the_result_lite() {
     let (_fx, spec) = lite_t();
