@@ -1849,3 +1849,81 @@ fn an_expected_value_keeps_its_stored_class_through_validation() {
     }
     assert_eq!(bound(&b)[0].expected, vec![num("5"), SortValue::Null]);
 }
+
+// An Update of `tag` (untyped ANY) and `x` (TEXT) on `untyped_lite`, guarded by `was` for tag.
+fn set_tag(to: &str, was: SortValue) -> EditBatch {
+    batch(
+        untyped_lite(),
+        vec![Change::Update {
+            key: typed(&[("id", num("1")), ("tag", text("k")), ("u", text("a"))]),
+            set: pairs(&[("tag", t(to)), ("x", t("y"))]),
+            expected: ex(&[("tag", was), ("x", text("z"))]),
+        }],
+    )
+}
+
+#[test]
+fn a_sqlite_set_binds_a_number_only_where_the_cell_loaded_one_and_the_text_is_canonical() {
+    let set_params = |b: &EditBatch| bound(b)[0].params[..2].to_vec();
+    assert_eq!(
+        set_params(&set_tag("6", num("5"))),
+        [Param::Number("6".to_owned()), p("y")]
+    );
+    assert_eq!(
+        set_params(&set_tag("6.5", num("5"))),
+        [Param::Number("6.5".to_owned()), p("y")]
+    );
+    for (to, was) in [
+        ("6", text("5")),
+        ("6", SortValue::Null),
+        ("007", num("5")),
+        ("1e3", num("5")),
+        ("NaN", num("5")),
+        ("inf", num("5")),
+    ] {
+        assert_eq!(
+            set_params(&set_tag(to, was.clone())),
+            [p(to), p("y")],
+            "{to:?} {was:?}"
+        );
+    }
+}
+
+#[test]
+fn a_sqlite_set_previews_a_number_bare_and_other_text_quoted() {
+    assert_eq!(
+        render_sql(&set_tag("6", num("5"))),
+        "UPDATE main.np SET tag = 6, x = 'y' WHERE id = 1 AND tag = 'k' AND u COLLATE BINARY = 'a';"
+    );
+    assert_eq!(
+        render_sql(&set_tag("007", num("5"))),
+        "UPDATE main.np SET tag = '007', x = 'y' WHERE id = 1 AND tag = 'k' AND u COLLATE BINARY = 'a';"
+    );
+}
+
+#[test]
+fn a_number_expected_never_changes_a_postgres_or_mysql_set() {
+    // Guards the dialect check: Postgres and MySQL panic on a Number parameter.
+    for target in [pg(), my()] {
+        let with = |expected: Vec<(String, SortValue)>| {
+            batch(
+                target.clone(),
+                vec![Change::Update {
+                    key: key(&[("id", t("5"))]),
+                    set: pairs(&[("id", t("6"))]),
+                    expected,
+                }],
+            )
+        };
+        let number = with(ex(&[("id", num("5"))]));
+        let plain = with(vec![]);
+        let engine = target.engine();
+        assert_eq!(bound(&number)[0].sql, bound(&plain)[0].sql, "{engine:?}");
+        assert_eq!(
+            bound(&number)[0].params,
+            bound(&plain)[0].params,
+            "{engine:?}"
+        );
+        assert_eq!(render_sql(&number), render_sql(&plain), "{engine:?}");
+    }
+}

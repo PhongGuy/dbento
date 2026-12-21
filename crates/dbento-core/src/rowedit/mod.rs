@@ -8,6 +8,7 @@ mod sql;
 mod target;
 pub use apply::{Applied, ApplyError, ChangeOutcome, apply, apply_with};
 pub(crate) use apply::{begin_statement, pin_session};
+pub(crate) use browse::number_ok;
 pub use browse::{
     Browse, BrowseError, Keyset, Sort, SortValue, browse_count_sql, browse_sql, check_filter,
     key_filter, keyset_fits, keyset_refusal,

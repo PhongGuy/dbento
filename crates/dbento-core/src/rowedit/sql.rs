@@ -235,11 +235,17 @@ impl<'a> Gen<'a> {
     /// SET or VALUES are rendered before the key so parameters number in that order.
     fn change(&mut self, change: &Change) -> String {
         match change {
-            Change::Update { key, set, .. } => {
+            Change::Update { key, set, expected } => {
                 let rel = self.relation(true);
                 let set = set
                     .iter()
-                    .map(|(c, v)| format!("{} = {}", self.ident(c), self.value(c, v)))
+                    .map(|(c, v)| {
+                        let value = match self.number_set(c, v, expected) {
+                            Some(n) => self.param(c, Param::Number(n)),
+                            None => self.value(c, v),
+                        };
+                        format!("{} = {value}", self.ident(c))
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!("UPDATE {rel} SET {set} WHERE {}", self.key(key))
@@ -440,6 +446,24 @@ impl<'a> Gen<'a> {
             (None, "xmin") => "pg_catalog.xid",
             (None, _) => "pg_catalog.text",
         }
+    }
+
+    /// A SQLite SET value that writes back as a number: the cell loaded one and the text is
+    /// a number SQLite stores as written, so an untyped, BLOB or ANY column keeps its class.
+    fn number_set(
+        &self,
+        column: &str,
+        value: &EditValue,
+        expected: &[(String, SortValue)],
+    ) -> Option<String> {
+        let EditValue::Text(t) = value else {
+            return None;
+        };
+        let loaded_number = expected
+            .iter()
+            .any(|(c, v)| c == column && matches!(v, SortValue::Number(_)));
+        (self.dialect() == Dialect::Sqlite && loaded_number && crate::sqlite::canonical_number(t))
+            .then(|| t.clone())
     }
 
     fn value(&mut self, column: &str, value: &EditValue) -> String {

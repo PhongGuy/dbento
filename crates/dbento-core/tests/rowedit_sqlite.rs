@@ -804,3 +804,119 @@ async fn a_written_untyped_key_comes_back_as_the_text_it_was_set_to() {
     );
     assert_eq!(written, reloaded);
 }
+
+const LOOSE: &str = "
+CREATE TABLE loose(id INTEGER PRIMARY KEY, u, b BLOB, n INTEGER);
+INSERT INTO loose VALUES (1, 5, 5, 5), (2, '5', '5', 5);
+CREATE TABLE loose_any(id INTEGER PRIMARY KEY, a ANY) STRICT;
+INSERT INTO loose_any VALUES (1, 5), (2, '5');
+";
+
+/// Columns that keep the class a value was stored in: untyped, BLOB and STRICT ANY.
+const CLASSLESS: [(&str, &str); 3] = [("loose", "u"), ("loose", "b"), ("loose_any", "a")];
+
+fn id_key(id: &str) -> RowKey {
+    RowKey::typed(vec![("id".to_owned(), SortValue::Number(id.to_owned()))])
+}
+
+fn guarded_set(id: &str, column: &str, to: &str, was: SortValue) -> Change {
+    Change::Update {
+        key: id_key(id),
+        set: vec![(column.to_owned(), val(to))],
+        expected: vec![(column.to_owned(), was)],
+    }
+}
+
+fn classes(table: &str, column: &str) -> String {
+    format!(
+        "SELECT group_concat(typeof({column}) || ':' || {column}, ',' ORDER BY id) FROM {table}"
+    )
+}
+
+#[tokio::test]
+async fn a_number_cell_edited_to_a_number_stays_a_number_and_text_stays_text() {
+    for (table, column) in CLASSLESS {
+        let fx = sqlite_fixture(LOOSE, "");
+        let target = fx.target(table).await;
+        let applied = fx
+            .apply_changes(
+                &target,
+                vec![
+                    guarded_set("1", column, "6", SortValue::Number("5".to_owned())),
+                    guarded_set("2", column, "6", SortValue::Text("5".to_owned())),
+                    Change::Insert {
+                        values: pairs(&[("id", val("3")), (column, val("6"))]),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        applied.commit().await.unwrap();
+        assert_eq!(
+            fx.text(&classes(table, column)),
+            "integer:6,text:6,text:6",
+            "{table}.{column}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_a_canonical_number_is_written_as_a_number() {
+    for (to, stored) in [
+        ("6.5", "real:6.5"),
+        ("-6", "integer:-6"),
+        ("6.0", "real:6.0"),
+        ("007", "text:007"),
+        ("1e3", "text:1e3"),
+        ("+6", "text:+6"),
+        ("-0", "text:-0"),
+        ("6.10", "text:6.10"),
+        (" 6", "text: 6"),
+        ("NaN", "text:NaN"),
+        ("99999999999999999999", "text:99999999999999999999"),
+    ] {
+        let fx = sqlite_fixture(LOOSE, "");
+        let target = fx.target("loose").await;
+        let applied = fx
+            .apply_changes(
+                &target,
+                vec![guarded_set("1", "u", to, SortValue::Number("5".to_owned()))],
+            )
+            .await
+            .unwrap();
+        applied.commit().await.unwrap();
+        assert_eq!(
+            fx.text("SELECT typeof(u) || ':' || u FROM loose WHERE id = 1"),
+            stored,
+            "{to:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_integer_column_stores_what_the_text_would_have_stored() {
+    for (to, stored) in [
+        ("6", "integer:6"),
+        ("6.0", "integer:6"),
+        ("6.5", "real:6.5"),
+        ("007", "integer:7"),
+    ] {
+        let mut got = Vec::new();
+        for expected in [
+            vec![("n".to_owned(), SortValue::Number("5".to_owned()))],
+            vec![],
+        ] {
+            let fx = sqlite_fixture(LOOSE, "");
+            let target = fx.target("loose").await;
+            let change = Change::Update {
+                key: id_key("1"),
+                set: pairs(&[("n", val(to))]),
+                expected,
+            };
+            let applied = fx.apply_changes(&target, vec![change]).await.unwrap();
+            applied.commit().await.unwrap();
+            got.push(fx.text("SELECT typeof(n) || ':' || n FROM loose WHERE id = 1"));
+        }
+        assert_eq!(got, [stored, stored], "{to:?}");
+    }
+}
