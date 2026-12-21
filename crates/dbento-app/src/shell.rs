@@ -85,6 +85,7 @@ use crate::keymap::{
 };
 use crate::launch::Target;
 use crate::link::{ConnectFailure, LinkState, pin_retarget, secret_failure};
+use crate::memory_trim::Trimmer;
 use crate::nav::{Hop, NavHistory};
 use crate::palette::{self, Mode, PaletteCommand, PaletteEvent, PaletteInit, TableRef};
 use crate::param_memory::ParamMemory;
@@ -675,6 +676,10 @@ pub struct Shell {
     // paused at the total cap.
     ledger: ResultLedger,
     ledger_seen: u64,
+    // Falls of the ledger, debounced into calls of the services' memory release, and whether a
+    // task is already driving them.
+    trimmer: Trimmer,
+    trim_driving: bool,
     active: Option<usize>,
     // The tabs in most-recently-used order for Ctrl+Tab, and the keystroke watch that ends a
     // walk when any other key is pressed.
@@ -992,6 +997,8 @@ impl Shell {
             tab_observes: Vec::new(),
             ledger: ResultLedger::new(),
             ledger_seen: 0,
+            trimmer: Trimmer::new(),
+            trim_driving: false,
             active: None,
             tab_recency: Recent::default(),
             _walk_keys: walk_keys,
@@ -1527,6 +1534,11 @@ impl Shell {
     /// The one ledger every tab's results are charged to.
     pub fn result_ledger(&self) -> &ResultLedger {
         &self.ledger
+    }
+
+    /// No memory release is pending or running.
+    pub fn memory_trim_idle(&self) -> bool {
+        self.trimmer.is_idle()
     }
 
     /// The open query tabs, left to right.
@@ -2114,7 +2126,7 @@ impl Shell {
             if total < this.ledger_seen {
                 this.wake_tabs(model.entity_id(), this.ledger_seen, cx);
             }
-            this.ledger_seen = total;
+            this.note_ledger(total, cx);
             if !model.read(cx).edits().is_empty()
                 && let Some(tab) = weak.upgrade()
                 && (tab.read(cx).is_preview() || tab.read(cx).nav().current().is_some())
@@ -2126,6 +2138,17 @@ impl Shell {
             }
             cx.notify();
         });
+        // A closed tab's model can outlive its close by a frame, and its results leave the
+        // ledger only when it is released; the fall is noted once the release has finished.
+        cx.observe_release(&model, |_, _, cx| {
+            let shell = cx.weak_entity();
+            cx.defer(move |cx| {
+                shell
+                    .update(cx, |this, cx| this.note_ledger(this.ledger.total(), cx))
+                    .ok();
+            });
+        })
+        .detach();
         let events = cx.subscribe_in(&tab, window, |this, tab, event, window, cx| match event {
             QueryTabEvent::Reconnect => this.ask_reconnect(tab, window, cx),
             QueryTabEvent::SwitchConnection(name) => {
@@ -3499,11 +3522,65 @@ impl Shell {
         let shell = cx.weak_entity();
         cx.defer(move |cx| {
             shell
-                .update(cx, |this, _| this.ledger_seen = this.ledger.total())
+                .update(cx, |this, cx| this.note_ledger(this.ledger.total(), cx))
                 .ok();
         });
         self.wake_tabs(model.entity_id(), self.ledger.total(), cx);
         cx.notify();
+    }
+
+    // Reseats the ledger total last seen at `total`. A fall counts toward giving freed memory
+    // back to the OS, which a task debounces and runs off the UI thread, one release at a time.
+    fn note_ledger(&mut self, total: u64, cx: &mut Context<Self>) {
+        if total < self.ledger_seen && self.services.release_memory.is_some() {
+            let now = cx.background_executor().now();
+            self.trimmer.on_ledger_fall(self.ledger_seen - total, now);
+            self.drive_trims(cx);
+        }
+        self.ledger_seen = total;
+    }
+
+    fn drive_trims(&mut self, cx: &mut Context<Self>) {
+        let Some(release) = self.services.release_memory.clone() else {
+            return;
+        };
+        if self.trim_driving || self.trimmer.due().is_none() {
+            return;
+        }
+        self.trim_driving = true;
+        // Sleeps until the trimmer's due time, which a later fall may push back, and stops once
+        // nothing more is due; falls during a release are picked up when it ends.
+        cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(next) = this.update(cx, |s, cx| {
+                    let now = cx.background_executor().now();
+                    if s.trimmer.poll(now) {
+                        return TrimStep::Release;
+                    }
+                    match s.trimmer.due() {
+                        Some(due) => TrimStep::Sleep(due.saturating_duration_since(now)),
+                        None => {
+                            s.trim_driving = false;
+                            TrimStep::Stop
+                        }
+                    }
+                }) else {
+                    return;
+                };
+                match next {
+                    TrimStep::Stop => return,
+                    TrimStep::Sleep(wait) => cx.background_executor().timer(wait).await,
+                    TrimStep::Release => {
+                        let release = Arc::clone(&release);
+                        cx.background_spawn(async move { release() }).await;
+                        if this.update(cx, |s, _| s.trimmer.finished()).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        })
+        .detach();
     }
 
     // Notifies the open tabs but `except` that the total cap held when the ledger stood at
@@ -9802,6 +9879,13 @@ fn paused_by_total(m: &TabModel, before: u64) -> bool {
             m.scroll_load(ix).is_some()
                 || matches!(m.auto_load_paused(ix), Some(AutoPause::Total { .. }))
         })
+}
+
+// What the memory release task does next.
+enum TrimStep {
+    Release,
+    Sleep(std::time::Duration),
+    Stop,
 }
 
 #[cfg(test)]
