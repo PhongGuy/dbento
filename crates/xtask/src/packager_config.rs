@@ -12,8 +12,14 @@ use serde_json::{Map, Value};
 
 /// The package whose `[package.metadata.packager]` section is packaged.
 pub const PACKAGE: &str = "dbento-app";
-/// The NSIS fragment inlined as `nsis.preinstallSection`, relative to the workspace root.
-pub const NSIS_FRAGMENT: &str = "crates/dbento-app/packaging/windows-file-associations.nsh";
+/// The folder holding the NSIS fragments, relative to the workspace root.
+pub const NSIS_FRAGMENT_DIR: &str = "crates/dbento-app/packaging";
+/// The NSIS fragments joined, in this order, into `nsis.preinstallSection`, relative to the
+/// workspace root.
+pub const NSIS_FRAGMENTS: [&str; 2] = [
+    "crates/dbento-app/packaging/windows-file-associations.nsh",
+    "crates/dbento-app/packaging/windows-path.nsh",
+];
 /// Environment variable holding the macOS code-signing identity.
 pub const MACOS_IDENTITY_VAR: &str = "DBENTO_MACOS_SIGNING_IDENTITY";
 /// Environment variable holding the Windows sign command.
@@ -46,7 +52,7 @@ const GENERATED_KEYS: &[(&str, &[&str], (&str, &str))] = &[
             "preinstall-section",
             "preinstall_section",
         ],
-        ("it comes from", NSIS_FRAGMENT),
+        ("it is joined from the .nsh fragments in", NSIS_FRAGMENT_DIR),
     ),
 ];
 
@@ -243,7 +249,20 @@ pub fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     options.open(path)?.write_all(contents)
 }
 
-/// Runs `cargo metadata`, reads the signing variables and the NSIS fragment, and writes the
+/// The committed NSIS fragments read and joined with a newline, in `NSIS_FRAGMENTS` order.
+/// Errors when a fragment cannot be read.
+pub fn nsis_preinstall_section() -> anyhow::Result<String> {
+    let fragments = NSIS_FRAGMENTS
+        .iter()
+        .map(|fragment| {
+            let path = crate::workspace_root().join(fragment);
+            std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(fragments.join("\n"))
+}
+
+/// Runs `cargo metadata`, reads the signing variables and the NSIS fragments, and writes the
 /// config to `output`.
 /// Errors unless `notices` is a file, so a package never ships without its notices.
 pub fn run(
@@ -262,9 +281,7 @@ pub fn run(
     let notices = std::path::absolute(notices)?;
     let metadata = crate::cargo_metadata()?;
     let signing = Signing::from_vars(|name| std::env::var(name).ok());
-    let fragment_path = crate::workspace_root().join(NSIS_FRAGMENT);
-    let fragment = std::fs::read_to_string(&fragment_path)
-        .with_context(|| format!("reading {}", fragment_path.display()))?;
+    let fragment = nsis_preinstall_section()?;
     let config = packager_config(
         &metadata,
         target,

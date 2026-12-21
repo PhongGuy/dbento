@@ -1,10 +1,11 @@
 //! Integer and decimal keys beyond 2^53 on MySQL and MariaDB: a browse continued by key, a key
 //! filter and a staged edit each reach exactly the rows of that key, never a neighbour that
-//! compares equal to it as a double.
-use crate::support::paging::{Typed, cursor, page_all, typed_rows};
+//! compares equal to it as a double. Keys that sort unlike their literal re-read instead.
+use crate::support::paging::{Typed, cursor, page_all, paged_or_reread, typed_rows};
 use crate::support::{Cell, MyFixture, my_fixtures, row_key, val};
 use dbento_core::{
-    Browse, Change, EditTarget, Engine, Keyset, SessionOptions, SortValue, browse_sql, key_filter,
+    Browse, BrowseError, Change, EditTarget, Engine, Keyset, SessionOptions, SortValue, browse_sql,
+    key_filter,
 };
 
 /// Keys clustered just above 2^53, where neighbours share one double, and at the type's ends.
@@ -395,4 +396,50 @@ async fn mysql_a_staged_edit_on_a_bigint_key_touches_only_its_row() {
             assert_eq!(left, Some((n - 1).to_string()), "{label}: rows left");
         }
     }
+}
+
+/// Keys whose order is not the order of their literal as text: an ENUM and a SET sort by
+/// position, a FLOAT widens to a double that misses its shortest text form. A FLOAT key is
+/// never an identity, so its table has no key to continue by at all.
+const UNORDERED: &str = "CREATE TABLE en (e ENUM('b','a','c') NOT NULL PRIMARY KEY, v VARCHAR(8) NOT NULL) ENGINE=InnoDB;
+INSERT INTO en VALUES ('b', 'r0'), ('a', 'r1'), ('c', 'r2');
+CREATE TABLE st (s SET('b','a') NOT NULL PRIMARY KEY, v VARCHAR(8) NOT NULL) ENGINE=InnoDB;
+INSERT INTO st VALUES ('b', 'r0'), ('a', 'r1'), ('b,a', 'r2');
+CREATE TABLE fl (f FLOAT NOT NULL PRIMARY KEY, v VARCHAR(8) NOT NULL) ENGINE=InnoDB;
+INSERT INTO fl VALUES (0.1, 'r0'), (0.2, 'r1'), (1.5, 'r2');";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mysql_unsorted_keys_unlike_their_literal_reread_instead_of_continuing() {
+    let mut failures = Vec::new();
+    for (label, fx) in my_fixtures("").await {
+        fx.exec(UNORDERED).await;
+        let mut s = fx.session(SessionOptions::default()).await;
+        let unkeyable = |column: &str| BrowseError::Unkeyable {
+            column: column.to_owned(),
+        };
+        for (table, refused) in [
+            ("en", unkeyable("e")),
+            ("st", unkeyable("s")),
+            ("fl", BrowseError::Keyset),
+        ] {
+            let t = fx.target(table).await;
+            let label = format!("{label} {table}");
+            let browse = Browse::default();
+            let full = typed_rows(&mut s, &browse_sql(&t, &browse).unwrap(), None).await;
+            assert_eq!(full.len(), 3, "{label}: the full run");
+            let paged = paged_or_reread(&mut s, &t, &browse, 1).await;
+            if keys(&t, &paged.rows) != keys(&t, &full) {
+                failures.push(format!(
+                    "{label}: paged {:?}\n  full {:?}",
+                    keys(&t, &paged.rows),
+                    keys(&t, &full)
+                ));
+            }
+            if paged.refusals.is_empty() || paged.refusals.iter().any(|e| *e != refused) {
+                failures.push(format!("{label}: refusals {:?}", paged.refusals));
+            }
+        }
+        s.close().await.unwrap();
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
