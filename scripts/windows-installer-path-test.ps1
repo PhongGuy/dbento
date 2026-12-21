@@ -138,7 +138,7 @@ try {
     Install $dir '/S', '/ADDTOPATH'
     Assert-Path (New-State "$Seed;$dir") 'after /ADDTOPATH'
     if (-not (Get-PathState).Value.Contains('%SystemRoot%\x')) { throw 'the %SystemRoot%\x entry was expanded' }
-    Assert-Marker $dir 'after /ADDTOPATH'
+    Assert-Marker ";$dir" 'after /ADDTOPATH'
   }
 
   Scenario 'a second /ADDTOPATH install changes nothing' {
@@ -147,7 +147,7 @@ try {
     Install $dir '/S', '/ADDTOPATH'
     Install $dir '/S', '/ADDTOPATH'
     Assert-Path (New-State "$Seed;$dir") 'after the second install'
-    Assert-Marker $dir 'after the second install'
+    Assert-Marker ";$dir" 'after the second install'
   }
 
   Scenario 'uninstall restores the original Path exactly and drops the marker' {
@@ -157,6 +157,34 @@ try {
     Uninstall $dir
     Assert-Path (New-State $Seed) 'after uninstall'
     Assert-Marker $null 'after uninstall'
+  }
+
+  Scenario 'a Path ending in a separator gets no new one and keeps its own on uninstall' {
+    $dir = New-InstallDir
+    Set-PathState (New-State 'C:\Seed\One;')
+    Install $dir '/S', '/ADDTOPATH'
+    Assert-Path (New-State "C:\Seed\One;$dir") 'after /ADDTOPATH'
+    Assert-Marker $dir 'after /ADDTOPATH'
+    Uninstall $dir
+    Assert-Path (New-State 'C:\Seed\One;') 'after uninstall'
+  }
+
+  Scenario 'a separator the install added goes with the entry on uninstall' {
+    $dir = New-InstallDir
+    Set-PathState (New-State 'C:\Seed\One')
+    Install $dir '/S', '/ADDTOPATH'
+    Assert-Marker ";$dir" 'after /ADDTOPATH'
+    Uninstall $dir
+    Assert-Path (New-State 'C:\Seed\One') 'after uninstall'
+  }
+
+  Scenario 'an entry added by hand after ours survives uninstall' {
+    $dir = New-InstallDir
+    Set-PathState (New-State 'C:\Seed\One')
+    Install $dir '/S', '/ADDTOPATH'
+    Set-PathState (New-State "$((Get-PathState).Value);X")
+    Uninstall $dir
+    Assert-Path (New-State 'C:\Seed\One;X') 'after uninstall'
   }
 
   Scenario 'an entry already there in another case with a trailing \ is left alone' {
@@ -170,7 +198,8 @@ try {
     Assert-Path $before 'after uninstall'
   }
 
-  foreach ($length in 1000, 1023) {
+  # 1500 is past what NSIS can read at all, so the registry probe alone keeps it safe.
+  foreach ($length in 1000, 1023, 1500) {
     Scenario "a $length-character Path is left unchanged and the install succeeds" {
       $dir = New-InstallDir
       if ($length + 1 + $dir.Length -le 1022) { throw "the folder $dir is too short to push the Path past the limit" }
@@ -187,6 +216,7 @@ try {
     Set-PathState $null
     Install $dir '/S', '/ADDTOPATH'
     Assert-Path (New-State $dir) 'after /ADDTOPATH'
+    Assert-Marker $dir 'after /ADDTOPATH'
     Uninstall $dir
     Assert-Path $null 'after uninstall'
   }
@@ -223,7 +253,7 @@ try {
     $after = Get-PathState
     Install $dir '/P', '/ADDTOPATH'
     Assert-Path $after 'after the passive install'
-    Assert-Marker $dir 'after the passive install'
+    Assert-Marker ";$dir" 'after the passive install'
   }
 
   Scenario 'installing to A and then to B leaves only B' {
@@ -233,7 +263,7 @@ try {
     Install $a '/S', '/ADDTOPATH'
     Install $b '/S', '/ADDTOPATH'
     Assert-Path (New-State "$Seed;$b") 'after the install to B'
-    Assert-Marker $b 'after the install to B'
+    Assert-Marker ";$b" 'after the install to B'
     Uninstall $b
     Assert-Path (New-State $Seed) 'after uninstalling B'
   }
