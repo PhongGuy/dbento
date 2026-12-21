@@ -3,7 +3,7 @@
 //! GPUI-free apart from reading a `TabModel`.
 
 use dbento_core::{
-    CellRef, ColumnInfo, EditValue, FkDirection, RelationRef, SortValue, key_filter,
+    CellRef, ColumnInfo, EditValue, Engine, FkDirection, RelationRef, SortValue, key_filter,
 };
 
 use crate::copy::cell_copy;
@@ -226,16 +226,20 @@ pub fn references(m: &TabModel, at: GridRow) -> Vec<RefLink> {
         return Vec::new();
     }
     let engine = state.target().engine();
-    // Values come from the row as loaded, never from staged edits. A cell kind the editor does
-    // not know keeps its debug text but cannot key a filter.
-    let loaded = |name: &str| -> (EditValue, bool) {
-        let cell = store.columns().iter().position(|c| c.name() == name);
-        match cell.and_then(|col| store.cell(row, col)) {
-            None => (EditValue::Null, true),
-            Some(cell) => staged::edit_value(cell).map_or_else(
-                || (EditValue::Text(format!("{cell:?}")), false),
-                |v| (v, true),
-            ),
+    let classed = engine == Engine::Sqlite;
+    // Values come from the row as loaded, never from staged edits, each with the filter part
+    // that keeps its SQLite storage class. A cell kind the editor does not know keeps its debug
+    // text but cannot key a filter.
+    let loaded = |name: &str| -> (EditValue, Option<SortValue>) {
+        let col = store.columns().iter().position(|c| c.name() == name);
+        match col.and_then(|col| Some((col, store.cell(row, col)?))) {
+            None => (EditValue::Null, Some(SortValue::Null)),
+            Some((col, cell)) => {
+                let part = staged::key_part(cell, classed && store.is_number(row, col));
+                let value = staged::edit_value(cell)
+                    .unwrap_or_else(|| EditValue::Text(format!("{cell:?}")));
+                (value, part)
+            }
         }
     };
     state
@@ -249,21 +253,18 @@ pub fn references(m: &TabModel, at: GridRow) -> Vec<RefLink> {
             } else {
                 (fk.referenced_columns(), fk.columns())
             };
-            let mut known = true;
-            let key: Vec<(String, EditValue)> = far
+            let (key, parts): (Vec<_>, Vec<_>) = far
                 .iter()
                 .zip(near)
                 .map(|(far, near)| {
-                    let (value, ok) = loaded(near);
-                    known &= ok;
-                    (far.clone(), value)
+                    let (value, part) = loaded(near);
+                    ((far.clone(), value), part.map(|p| (far.clone(), p)))
                 })
-                .collect();
-            let parts: Vec<(String, SortValue)> = key
-                .iter()
-                .map(|(column, value)| (column.clone(), sort_value(value)))
-                .collect();
-            let filter = known.then(|| key_filter(engine, &parts)).flatten();
+                .unzip();
+            let filter = parts
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+                .and_then(|parts| key_filter(engine, &parts));
             RefLink {
                 direction: fk.direction(),
                 relation: fk.other().clone(),
@@ -272,15 +273,6 @@ pub fn references(m: &TabModel, at: GridRow) -> Vec<RefLink> {
             }
         })
         .collect()
-}
-
-// A loaded value as a filter part; a loaded row never holds Default, so it would match nothing.
-fn sort_value(value: &EditValue) -> SortValue {
-    match value {
-        EditValue::Text(t) => SortValue::Text(t.clone()),
-        EditValue::Bytes(b) => SortValue::Bytes(b.clone()),
-        EditValue::Null | EditValue::Default | _ => SortValue::Null,
-    }
 }
 
 /// "id = 1, b = x": each value as `display_text` writes it with no type ("NULL", `\x` hex).

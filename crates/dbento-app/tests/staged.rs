@@ -6,7 +6,7 @@ use dbento_app::staged::{
 };
 use dbento_core::{
     ApplyError, CellRef, Change, ChangeOutcome, EditBatch, EditValue, ExecuteError, RelationRef,
-    RowKey,
+    RowKey, SortValue,
 };
 
 fn key(id: &str) -> RowKey {
@@ -116,11 +116,33 @@ fn outcomes_mark_their_rows_until_cleared() {
 }
 
 #[test]
+fn a_row_key_keeps_each_part_as_a_number_or_text_as_flagged() {
+    let row = [
+        ("n", CellRef::Text("5"), true),
+        ("t", CellRef::Text("5"), false),
+    ];
+    let identity = vec!["n".to_owned(), "t".to_owned()];
+    let key = row_key(&identity, &row).unwrap();
+    assert_eq!(
+        key,
+        RowKey::typed(vec![
+            ("n".into(), SortValue::Number("5".into())),
+            ("t".into(), SortValue::Text("5".into())),
+        ])
+    );
+    assert_ne!(
+        key,
+        RowKey::new(vec![("n".into(), text("5")), ("t".into(), text("5"))]),
+        "a number part differs from the same text"
+    );
+}
+
+#[test]
 fn a_row_key_reads_the_identity_cells_by_name_in_identity_order() {
     let row = [
-        ("name", CellRef::Text("b")),
-        ("b", CellRef::Null),
-        ("a", CellRef::Bytes(&[1, 2])),
+        ("name", CellRef::Text("b"), false),
+        ("b", CellRef::Null, false),
+        ("a", CellRef::Bytes(&[1, 2]), false),
     ];
     let identity = vec!["a".to_owned(), "b".to_owned()];
     assert_eq!(

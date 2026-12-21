@@ -532,21 +532,8 @@ impl SqliteDriver {
         sql: &str,
         params: &[Param],
     ) -> Result<Vec<Vec<EditValue>>, ExecuteError> {
-        let sql = sql.to_owned();
-        let values: Vec<Value> = params.iter().map(bound_value).collect();
-        self.on_worker(move |c| {
-            let mut statement = c.prepare(&sql)?;
-            let width = statement.column_count();
-            let mut rows = statement.query(params_from_iter(values))?;
-            let mut out = Vec::new();
-            let mut scratch = String::new();
-            while let Some(row) = rows.next()? {
-                let values = (0..width)
-                    .map(|i| Ok(owned(rendered(row.get_ref(i)?, &mut scratch))))
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                out.push(values);
-            }
-            Ok(out)
+        self.query_rows(sql, params, |value, scratch| {
+            owned(rendered(value, scratch))
         })
         .await
     }
@@ -558,6 +545,21 @@ impl SqliteDriver {
         sql: &str,
         params: &[Param],
     ) -> Result<Vec<Vec<SortValue>>, ExecuteError> {
+        self.query_rows(sql, params, |value, scratch| {
+            let number = matches!(value, ValueRef::Integer(_) | ValueRef::Real(_));
+            SortValue::from_cell(rendered(value, scratch), number)
+        })
+        .await
+    }
+
+    /// Runs a bound statement and maps each value of its rows with `cell`, which may render
+    /// into the shared scratch buffer.
+    async fn query_rows<T: Send + 'static>(
+        &mut self,
+        sql: &str,
+        params: &[Param],
+        cell: fn(ValueRef<'_>, &mut String) -> T,
+    ) -> Result<Vec<Vec<T>>, ExecuteError> {
         let sql = sql.to_owned();
         let values: Vec<Value> = params.iter().map(bound_value).collect();
         self.on_worker(move |c| {
@@ -568,11 +570,7 @@ impl SqliteDriver {
             let mut scratch = String::new();
             while let Some(row) = rows.next()? {
                 let values = (0..width)
-                    .map(|i| {
-                        let value = row.get_ref(i)?;
-                        let number = matches!(value, ValueRef::Integer(_) | ValueRef::Real(_));
-                        Ok(SortValue::from_cell(rendered(value, &mut scratch), number))
-                    })
+                    .map(|i| Ok(cell(row.get_ref(i)?, &mut scratch)))
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 out.push(values);
             }

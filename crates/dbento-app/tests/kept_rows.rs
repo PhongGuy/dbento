@@ -216,3 +216,29 @@ fn postgres_keys_typed_in_another_form_or_set_to_default_match(cx: &mut TestAppC
     assert_eq!(ids.len(), 3, "{ids:?}");
     assert_eq!(kept_labels(cx, &m), Vec::<String>::new());
 }
+
+// The written key keeps the class SQLite stored it in, as the reloaded row's key does.
+#[gpui_kit::test]
+fn a_rewritten_sqlite_key_is_struck_in_the_class_it_was_stored_in(cx: &mut TestAppContext) {
+    let fx = fixture(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, status TEXT); \
+         CREATE TABLE u(id PRIMARY KEY, status TEXT) WITHOUT ROWID; \
+         INSERT INTO t VALUES (1, 'pending'), (2, 'pending'); \
+         INSERT INTO u VALUES (1, 'pending'), ('2', 'pending');",
+        "",
+    );
+    let t = ready(cx, &fx, "t");
+    filtered(cx, &t, "status = 'pending'");
+    assert!(t.update(cx, |m, cx| m.stage_cell(0, 0, "10", cx)));
+    assert!(t.update(cx, |m, cx| m.stage_cell(1, 0, "20", cx)));
+    commit(cx, &t);
+    assert_eq!(fx.count("SELECT count(*) FROM t WHERE id IN (10, 20)"), 2);
+    assert_eq!(t.read_with(cx, |m, _| m.results()[0].store.rows()), 2);
+    assert_eq!(kept_labels(cx, &t), Vec::<String>::new());
+
+    let u = ready(cx, &fx, "u");
+    filtered(cx, &u, "status = 'pending'");
+    assert!(u.update(cx, |m, cx| m.stage_cell(0, 0, "7", cx)));
+    commit(cx, &u);
+    assert_eq!(kept_labels(cx, &u), Vec::<String>::new());
+}

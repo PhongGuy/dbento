@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use dbento_core::{
     ApplyError, CellRef, Change, ChangeOutcome, EditValue, ExecuteError, RelationRef, RowKey,
+    SortValue,
 };
 
 use crate::record::{ORIGINAL_CAP, display_text, key_text, original_text};
@@ -500,16 +501,28 @@ pub fn was_fresh_text(original: CellRef<'_>, fresh: Option<Fresh<'_>>) -> String
     }
 }
 
-/// The identity cells named in identity order; None when one is missing or unsupported.
-pub fn row_key(identity: &[String], row: &[(&str, CellRef<'_>)]) -> Option<RowKey> {
+/// The identity cells named in identity order, each `(name, cell, stored as a number)`, a
+/// flagged cell keyed as a number; None when one is missing or unsupported.
+pub fn row_key(identity: &[String], row: &[(&str, CellRef<'_>, bool)]) -> Option<RowKey> {
     identity
         .iter()
         .map(|name| {
-            let (_, cell) = row.iter().find(|(n, _)| n == name)?;
-            Some((name.clone(), edit_value(*cell)?))
+            let (_, cell, number) = row.iter().find(|(n, _, _)| n == name)?;
+            Some((name.clone(), key_part(*cell, *number)?))
         })
         .collect::<Option<Vec<_>>>()
-        .map(RowKey::new)
+        .map(RowKey::typed)
+}
+
+/// A loaded cell as a key part, a Number when `number`; None for a kind the editor does not know.
+pub fn key_part(cell: CellRef<'_>, number: bool) -> Option<SortValue> {
+    match cell {
+        CellRef::Null => Some(SortValue::Null),
+        CellRef::Text(t) if number => Some(SortValue::Number(t.to_owned())),
+        CellRef::Text(t) => Some(SortValue::Text(t.to_owned())),
+        CellRef::Bytes(b) => Some(SortValue::Bytes(b.to_vec())),
+        _ => None,
+    }
 }
 
 /// The row mark for an outcome; None when the change went through or was not sent.
