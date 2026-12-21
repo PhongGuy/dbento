@@ -9,11 +9,18 @@ const T: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, note TEXT, \
                  twice TEXT GENERATED ALWAYS AS (name || name) VIRTUAL); \
                  INSERT INTO t(id, name, note) VALUES (1, 'b', NULL), (2, 'a', 'y');";
 
+// `name` is untyped here: it keeps 5 a number and '5' text.
+const U: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, name, w TEXT); \
+                 INSERT INTO t VALUES (1, 5, 'a'), (2, '5', 'b');";
+
 fn text(s: &str) -> EditValue {
     EditValue::Text(s.into())
 }
 fn was(s: &str) -> SortValue {
     SortValue::Text(s.into())
+}
+fn num(s: &str) -> SortValue {
+    SortValue::Number(s.into())
 }
 // An INTEGER PRIMARY KEY loads as a number, so the staged key keeps that class.
 fn key(id: &str) -> RowKey {
@@ -47,7 +54,7 @@ fn a_deleted_row_expects_every_loaded_column_of_the_target(cx: &mut TestAppConte
         vec![Change::Delete {
             key: key("2"),
             expected: vec![
-                ("id".into(), was("2")),
+                ("id".into(), num("2")),
                 ("name".into(), was("a")),
                 ("note".into(), was("y")),
                 ("twice".into(), was("aa")),
@@ -87,4 +94,45 @@ fn a_delete_of_a_row_changed_elsewhere_conflicts_and_the_row_survives(cx: &mut T
     );
     wait_unlocked(cx, &fx);
     assert_eq!(fx.count("SELECT count(*) FROM t WHERE id = 1"), 1);
+}
+
+#[gpui_kit::test]
+fn a_staged_untyped_cell_expects_its_loaded_class(cx: &mut TestAppContext) {
+    let fx = fixture(U, "");
+    let m = ready(cx, &fx, "t");
+    assert!(m.update(cx, |m, cx| m.stage_cell(0, 1, "6", cx)));
+    assert!(m.update(cx, |m, cx| m.stage_cell(1, 1, "6", cx)));
+    assert_eq!(
+        m.read_with(cx, |m, _| m.edits().changes().0),
+        vec![
+            Change::Update {
+                key: key("1"),
+                set: vec![("name".into(), text("6"))],
+                expected: vec![("name".into(), num("5"))],
+            },
+            Change::Update {
+                key: key("2"),
+                set: vec![("name".into(), text("6"))],
+                expected: vec![("name".into(), was("5"))],
+            },
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn a_deleted_untyped_row_expects_each_column_in_its_loaded_class(cx: &mut TestAppContext) {
+    let fx = fixture(U, "");
+    let m = ready(cx, &fx, "t");
+    assert!(m.update(cx, |m, cx| m.delete_row(0, cx)));
+    assert_eq!(
+        m.read_with(cx, |m, _| m.edits().changes().0),
+        vec![Change::Delete {
+            key: key("1"),
+            expected: vec![
+                ("id".into(), num("1")),
+                ("name".into(), num("5")),
+                ("w".into(), was("a")),
+            ],
+        }]
+    );
 }
