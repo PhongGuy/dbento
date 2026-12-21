@@ -140,6 +140,36 @@ fn a_deleted_untyped_row_expects_each_column_in_its_loaded_class(cx: &mut TestAp
     );
 }
 
+#[gpui_kit::test]
+fn a_deleted_blob_cell_expects_bytes_and_text_with_the_same_bytes_expects_text(
+    cx: &mut TestAppContext,
+) {
+    let fx = fixture(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, name); \
+         INSERT INTO t VALUES (1, X'616263'), (2, 'abc');",
+        "",
+    );
+    let m = ready(cx, &fx, "t");
+    assert!(m.update(cx, |m, cx| m.delete_row(0, cx)));
+    assert!(m.update(cx, |m, cx| m.delete_row(1, cx)));
+    assert_eq!(
+        m.read_with(cx, |m, _| m.edits().changes().0),
+        vec![
+            Change::Delete {
+                key: key("1"),
+                expected: vec![
+                    ("id".into(), num("1")),
+                    ("name".into(), SortValue::Bytes(b"abc".to_vec())),
+                ],
+            },
+            Change::Delete {
+                key: key("2"),
+                expected: vec![("id".into(), num("2")), ("name".into(), was("abc"))],
+            },
+        ]
+    );
+}
+
 /// Waits until the save either settled or stopped at the commit prompt.
 fn settled(cx: &mut TestAppContext, m: &gpui_kit::Entity<TabModel>) {
     wait_real(cx, "the save to settle or prompt", |cx| {

@@ -1179,7 +1179,15 @@ fn expected_values_are_validated_and_kept_for_every_column() {
 
 #[test]
 fn a_guard_passes_only_one_row_holding_exactly_the_expected_values() {
-    use super::apply::guard_outcome;
+    for dialect in [Dialect::Postgres, Dialect::Mysql] {
+        guard_passes_only_one_row_holding_exactly_the_expected_values(dialect);
+    }
+}
+
+fn guard_passes_only_one_row_holding_exactly_the_expected_values(dialect: Dialect) {
+    let guard_outcome = |rows: &[Vec<SortValue>], expected: &[SortValue]| {
+        super::apply::guard_outcome(rows, expected, dialect)
+    };
     let exp = vec![text("a"), SortValue::Null, SortValue::Bytes(vec![0xff])];
     assert_eq!(guard_outcome(&[], &exp), Some(ChangeOutcome::Conflict));
     assert_eq!(
@@ -1930,7 +1938,15 @@ fn a_number_expected_never_changes_a_postgres_or_mysql_set() {
 
 #[test]
 fn a_guard_matches_a_number_only_with_the_same_number() {
-    use super::apply::guard_outcome;
+    for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql] {
+        guard_matches_a_number_only_with_the_same_number(dialect);
+    }
+}
+
+fn guard_matches_a_number_only_with_the_same_number(dialect: Dialect) {
+    let guard_outcome = |rows: &[Vec<SortValue>], expected: &[SortValue]| {
+        super::apply::guard_outcome(rows, expected, dialect)
+    };
     let row = |v: &SortValue| vec![vec![v.clone()]];
     assert_eq!(guard_outcome(&row(&num("5")), &[num("5")]), None);
     for (read, loaded) in [
@@ -1948,11 +1964,34 @@ fn a_guard_matches_a_number_only_with_the_same_number() {
             "read {read:?}, loaded {loaded:?}"
         );
     }
-    assert_eq!(
-        guard_outcome(&row(&SortValue::Bytes(b"a".to_vec())), &[text("a")]),
-        None,
-        "text still matches its bytes"
-    );
+    if dialect != Dialect::Sqlite {
+        assert_eq!(
+            guard_outcome(&row(&SortValue::Bytes(b"a".to_vec())), &[text("a")]),
+            None,
+            "text still matches its bytes"
+        );
+    }
+}
+
+#[test]
+fn a_sqlite_guard_tells_a_blob_from_text_with_the_same_bytes() {
+    use super::apply::guard_outcome;
+    let row = |v: &SortValue| vec![vec![v.clone()]];
+    let blob = SortValue::Bytes(b"abc".to_vec());
+    for (read, loaded) in [(blob.clone(), text("abc")), (text("abc"), blob.clone())] {
+        assert_eq!(
+            guard_outcome(&row(&read), std::slice::from_ref(&loaded), Dialect::Sqlite),
+            Some(ChangeOutcome::Conflict),
+            "read {read:?}, loaded {loaded:?}"
+        );
+    }
+    for same in [blob, text("abc"), SortValue::Null] {
+        assert_eq!(
+            guard_outcome(&row(&same), std::slice::from_ref(&same), Dialect::Sqlite),
+            None,
+            "{same:?}"
+        );
+    }
 }
 
 #[test]

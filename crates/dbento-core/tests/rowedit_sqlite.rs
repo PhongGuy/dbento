@@ -1010,6 +1010,68 @@ async fn a_value_rewritten_elsewhere_in_the_other_class_is_a_conflict() {
 }
 
 #[tokio::test]
+async fn a_blob_rewritten_as_text_with_the_same_bytes_is_a_conflict() {
+    for (table, column) in CLASSLESS {
+        let fx = sqlite_fixture(LOOSE, "");
+        outside(
+            &fx,
+            &format!(
+                "UPDATE {table} SET {column} = 'abc' WHERE id = 1; \
+                 UPDATE {table} SET {column} = X'616263' WHERE id = 2; \
+                 INSERT INTO {table}(id, {column}) VALUES (3, 'abc');"
+            ),
+        );
+        let target = fx.target(table).await;
+        // Rows 1 and 3 loaded text and row 2 a blob; another client swaps each class while
+        // keeping the bytes.
+        outside(
+            &fx,
+            &format!(
+                "UPDATE {table} SET {column} = X'616263' WHERE id IN (1, 3); \
+                 UPDATE {table} SET {column} = 'abc' WHERE id = 2;"
+            ),
+        );
+        let text = || SortValue::Text("abc".to_owned());
+        let blob = || SortValue::Bytes(b"abc".to_vec());
+        let r = fx
+            .apply_changes(
+                &target,
+                vec![
+                    guarded_set("1", column, "x", text()),
+                    guarded_set("2", column, "x", blob()),
+                    Change::Delete {
+                        key: id_key("3"),
+                        expected: vec![(column.to_owned(), text())],
+                    },
+                ],
+            )
+            .await;
+        assert_eq!(
+            rejected(r),
+            vec![ChangeOutcome::Conflict; 3],
+            "{table}.{column}"
+        );
+        assert_eq!(
+            fx.text(&classes(table, column)),
+            "blob:abc,text:abc,blob:abc",
+            "{table}.{column}"
+        );
+        // A blob that still holds what was loaded passes the guard.
+        let applied = fx
+            .apply_changes(&target, vec![guarded_set("1", column, "x", blob())])
+            .await
+            .unwrap();
+        assert_eq!(applied.affected(), 1, "{table}.{column}");
+        applied.commit().await.unwrap();
+        assert_eq!(
+            fx.text(&classes(table, column)),
+            "text:x,text:abc,blob:abc",
+            "{table}.{column}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_untouched_number_or_text_guards_a_delete_without_a_false_conflict() {
     for (table, column) in CLASSLESS {
         let fx = sqlite_fixture(LOOSE, "");
