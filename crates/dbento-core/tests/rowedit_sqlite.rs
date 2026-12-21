@@ -894,6 +894,51 @@ async fn only_a_canonical_number_is_written_as_a_number() {
 }
 
 #[tokio::test]
+async fn an_exponent_form_real_round_trips_as_a_real() {
+    // Each row holds the real its loaded text names, so the guard passes and the edit lands;
+    // only the exact form a real renders as is written as a number.
+    for (held, to, stored) in [
+        (1e20, "2e20", "real"),
+        (1e20, "5e-324", "real"),
+        (5e-324, "-1.5e-10", "real"),
+        (-1.5e-10, "1e3", "text"),
+    ] {
+        let fx = sqlite_fixture(LOOSE, "");
+        rusqlite::Connection::open(fx.db_path())
+            .unwrap()
+            .execute("UPDATE loose SET u = ?1 WHERE id = 1", [held])
+            .unwrap();
+        let target = fx.target("loose").await;
+        let applied = fx
+            .apply_changes(
+                &target,
+                vec![guarded_set(
+                    "1",
+                    "u",
+                    to,
+                    SortValue::Number(format!("{held:?}")),
+                )],
+            )
+            .await
+            .unwrap();
+        assert_eq!(applied.affected(), 1, "{to:?}");
+        applied.commit().await.unwrap();
+        let same = if stored == "real" {
+            to.to_owned()
+        } else {
+            format!("'{to}'")
+        };
+        assert_eq!(
+            fx.text(&format!(
+                "SELECT typeof(u) || ':' || (u IS {same}) FROM loose WHERE id = 1"
+            )),
+            format!("{stored}:1"),
+            "{to:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_integer_column_stores_what_the_text_would_have_stored() {
     for (to, stored) in [
         ("6", "integer:6"),
