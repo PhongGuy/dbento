@@ -2,7 +2,7 @@
 use crate::support::{MANY, Opened, opened, wait_real};
 use dbento_app::settings::{DEFAULT_RESULTS_MEMORY_GIB, Settings};
 use dbento_app::settings_store;
-use dbento_app::tab_model::{AutoPause, TabModel};
+use dbento_app::tab_model::{AutoPause, ScrollLoad, TabModel};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use std::cell::Cell;
@@ -174,7 +174,8 @@ fn a_rerun_that_frees_bytes_wakes_the_other_tabs(cx: &mut TestAppContext) {
 }
 
 /// Three tabs: the first two parked and paused by the total cap, the third with a finished
-/// result that has nothing left to load. Returns the three models and a notify counter on each of the last two.
+/// result that has nothing left to load. Returns the three models and a notify counter on each
+/// of the last two.
 fn paused_trio(cx: &mut TestAppContext, o: &Opened) -> (Vec<Entity<TabModel>>, [Rc<Cell<u32>>; 2]) {
     new_tab(cx, o);
     new_tab(cx, o);
@@ -230,6 +231,39 @@ fn a_free_wakes_only_the_tabs_the_total_paused(cx: &mut TestAppContext) {
     );
     assert!(paused.get() > 0, "the paused tab re-reads the total");
     assert_eq!(free.get(), 0, "a tab the total never paused is left alone");
+}
+
+#[gpui_kit::test]
+fn a_free_below_the_cap_leaves_a_loadable_tab_asleep(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    new_tab(cx, &o);
+    let ms = models(cx, &o);
+    park(cx, &ms[0]);
+    park(cx, &ms[1]);
+    // The cap is above the total, so neither tab was paused and the free is news to neither.
+    let cap = ledger(cx, &o) * 2;
+    cap_all(cx, &ms, cap);
+    cx.run_until_parked();
+    assert_eq!(
+        ms[1].read_with(cx, |m, _| m.scroll_load(0)),
+        Some(ScrollLoad::Fetch),
+        "the other tab can load"
+    );
+    let hits = Rc::new(Cell::new(0));
+    let _watch = cx.update(|cx| {
+        let hits = Rc::clone(&hits);
+        cx.observe(&ms[1], move |_, _| hits.set(hits.get() + 1))
+    });
+    let before = ledger(cx, &o);
+    ms[0].update(cx, |m, cx| m.run("SELECT 1".into(), cx));
+    wait_real(cx, "the re-run", |cx| {
+        ms[0].read_with(cx, |m, _| {
+            !m.running() && m.results().first().is_some_and(|r| r.store.end().is_some())
+        })
+    });
+    cx.run_until_parked();
+    assert!(ledger(cx, &o) < before, "the re-run freed bytes");
+    assert_eq!(hits.get(), 0, "a tab the total never paused is left alone");
 }
 
 #[gpui_kit::test]
