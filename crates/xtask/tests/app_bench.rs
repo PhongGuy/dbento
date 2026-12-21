@@ -264,13 +264,12 @@ fn sample(phase: &str, open: usize, rss_mib: u64, ledger_mib: u64) -> TabsRow {
 fn tabs_run(case: &str, closed: [u64; 2]) -> AppReport {
     let mut r = report(case);
     r.samples = vec![
-        sample("fill", 0, 120, 0),
+        sample("fill", 0, 100, 0),
         sample("fill", 1, 300, 200),
         sample("closed", 2, closed[0], 100),
         sample("reopen", 4, 500, 400),
         sample("closed", 2, closed[1], 100),
     ];
-    r.samples[0].rss_anon_kib = 100 * 1024;
     r
 }
 #[test]

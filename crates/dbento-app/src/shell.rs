@@ -3572,7 +3572,14 @@ impl Shell {
                     TrimStep::Sleep(wait) => cx.background_executor().timer(wait).await,
                     TrimStep::Release => {
                         let release = Arc::clone(&release);
-                        cx.background_spawn(async move { release() }).await;
+                        // A panicking release must still mark the trim finished, or trims
+                        // would stop for the rest of the session.
+                        cx.background_spawn(async move {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                release()
+                            }));
+                        })
+                        .await;
                         if this.update(cx, |s, _| s.trimmer.finished()).is_err() {
                             return;
                         }

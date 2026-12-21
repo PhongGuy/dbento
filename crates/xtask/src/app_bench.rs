@@ -246,9 +246,7 @@ pub fn evaluate(reports: &[AppReport], core: &[(&str, f64)]) -> Result<Vec<Verdi
             };
             judge("growth_mib", growth_mib(r), GROWTH_FACTOR * median, at_most);
         }
-        if r.case.starts_with("tabs_")
-            && TABS_CASES.iter().any(|c| c.name == r.case && c.cycles > 0)
-        {
+        if TABS_CASES.iter().any(|c| c.name == r.case && c.cycles > 0) {
             judge("closed_ratio", closed_ratio(r), CLOSED_RATIO, at_most);
         }
         if r.case == "cancel_pg" {
