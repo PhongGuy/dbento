@@ -6,13 +6,26 @@ use crate::rowedit_pg_torture::TORTURE;
 use crate::support::{
     as_expected, loaded, my_fixtures, pairs, pg_fixture, row_key, sqlite_fixture, val,
 };
-use dbento_core::{Change, SessionOptions, reread};
+use dbento_core::{Change, SessionOptions, SortValue, reread};
 
 #[tokio::test]
 async fn sqlite_reread_returns_the_browse_values_on_a_read_only_connection() {
     let fx = sqlite_fixture(SETUP, "read_only = true");
     let target = fx.target("odd").await;
-    let browsed = loaded(&target, &fx.row("SELECT * FROM odd WHERE id = 1").await);
+    // The row as the grid holds it: numbers in the class SQLite stored them in, the
+    // non-UTF-8 text and the blob as bytes.
+    let browsed = vec![
+        ("id".to_owned(), SortValue::Number("1".to_owned())),
+        ("r".to_owned(), SortValue::Number("0.1".to_owned())),
+        ("u".to_owned(), SortValue::Number("7".to_owned())),
+        ("b".to_owned(), SortValue::Bytes(vec![0xff, 0x00])),
+        ("bl".to_owned(), SortValue::Bytes(vec![0x00, 0xff])),
+    ];
+    let shown = loaded(&target, &fx.row("SELECT * FROM odd WHERE id = 1").await);
+    assert_eq!(
+        shown.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>(),
+        ["id", "r", "u", "b", "bl"]
+    );
     let keys = [
         row_key(&[("id", val("1"))]),
         row_key(&[("id", val("9"))]),
@@ -29,7 +42,7 @@ async fn sqlite_reread_returns_the_browse_values_on_a_read_only_connection() {
     )
     .await
     .unwrap();
-    assert_eq!(got, vec![Some(as_expected(&browsed)), None, None]);
+    assert_eq!(got, vec![Some(browsed), None, None]);
 }
 
 #[tokio::test]

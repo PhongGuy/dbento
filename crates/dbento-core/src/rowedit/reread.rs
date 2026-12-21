@@ -3,7 +3,7 @@
 
 use super::apply::pin_session;
 use super::sql::{Dialect, read_row};
-use super::{EditTarget, EditValue, RowKey, SortValue, check_key};
+use super::{EditTarget, RowKey, SortValue, check_key};
 use crate::Secret;
 use crate::session::{ConnectError, ExecuteError, Session, SessionOptions, connect};
 use crate::workspace::{ConnectionConfig, Workspace};
@@ -26,7 +26,8 @@ pub enum RereadError {
     Query(ExecuteError),
 }
 
-/// Reads the rows at `keys` under the target's pins, in the guard's text form, without a lock.
+/// Reads the rows at `keys` under the target's pins, in the guard's text form (a SQLite
+/// INTEGER or REAL as a Number), without a lock.
 /// One entry per key: None when no row holds it, else the target's columns in target order.
 /// A key that does not name the identity in order, or holds DEFAULT, is None without a
 /// query; a key matching several rows gives the first. The session is always read-only.
@@ -74,23 +75,14 @@ async fn read_rows(
             continue;
         }
         let read = read_row(target, dialect, key);
-        let found = session.query_bound(&read.sql, &read.params).await?;
-        rows.push(found.into_iter().next().map(|values| {
-            names
-                .iter()
-                .cloned()
-                .zip(values.into_iter().map(text_class))
-                .collect()
-        }));
+        // Classed so a SQLite number comes back as the Number the browse loaded.
+        let found = session.query_bound_classed(&read.sql, &read.params).await?;
+        rows.push(
+            found
+                .into_iter()
+                .next()
+                .map(|values| names.iter().cloned().zip(values).collect()),
+        );
     }
     Ok(rows)
-}
-
-/// A value read back in the text class: a re-read never yields a Number.
-fn text_class(value: EditValue) -> SortValue {
-    match value {
-        EditValue::Null | EditValue::Default => SortValue::Null,
-        EditValue::Text(t) => SortValue::Text(t),
-        EditValue::Bytes(b) => SortValue::Bytes(b),
-    }
 }
