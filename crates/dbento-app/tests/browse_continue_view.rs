@@ -378,3 +378,26 @@ fn a_scrolled_continuation_keeps_the_offset(cx: &mut TestAppContext) {
     }
     assert_ne!(grid_offset(cx, &o), 0.0, "a continuation keeps the scroll");
 }
+
+#[gpui_kit::test]
+fn a_browse_ended_for_memory_says_so_and_still_continues(cx: &mut TestAppContext) {
+    let o = expired_big_by(cx, None, ParkEnd::Memory);
+    o.model(cx).update(cx, |m, cx| {
+        m.set_total_cap(Some(1));
+        assert!(m.auto_load_paused(0).is_some(), "the total also pauses it");
+        cx.notify();
+    });
+    assert_eq!(
+        label_of(cx, o.win, "footer-note").as_deref(),
+        Some("Loading stopped: open results reached the memory limit")
+    );
+    assert!(!present(cx, o.win, "auto-load-paused"), "one reason, once");
+    assert!(present(cx, o.win, "auto-pause-raise-limit"));
+    assert!(!present(cx, o.win, "run-again"));
+    assert!(!present(cx, o.win, "raise-limit"));
+    cx.update_window(o.win, |_, w, cx| w.click("fetch-next", cx))
+        .unwrap();
+    wait_real(cx, "the second thousand", |cx| {
+        label_of(cx, o.win, "footer-rows").as_deref() == Some("2,000+ rows")
+    });
+}

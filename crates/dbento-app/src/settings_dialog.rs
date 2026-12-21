@@ -27,8 +27,8 @@ use crate::confirm;
 use crate::keymap;
 use crate::scroll::ScrollArea as _;
 use crate::settings::{
-    Density, EDITOR_SIZES, FontChoice, GRID_SIZES, Settings, UI_SIZES, stream_lifetime_choices,
-    stream_lifetime_label,
+    Density, EDITOR_SIZES, FontChoice, GRID_SIZES, Settings, UI_SIZES, results_memory_choices,
+    results_memory_label, stream_lifetime_choices, stream_lifetime_label,
 };
 use crate::settings_index::{
     self, CommandInfo, ENTRIES, Hit, PageHits, SettingEntry, SettingsPage,
@@ -535,6 +535,7 @@ impl SettingsView {
             "keymap-problems" => Self::keymap_problems_control(cx),
             "load-on-scroll" => self.load_on_scroll_control(cx),
             "stream-lifetime" => self.stream_lifetime_control(window, cx),
+            "results-memory" => self.results_memory_control(window, cx),
             "check-updates" => self.check_updates_control(cx),
             "check-now" => Self::check_now_control(cx),
             key if key.starts_with("ai-") => return self.ai_row(entry, narrow, cx),
@@ -994,6 +995,39 @@ impl SettingsView {
             move |ix, _, cx| {
                 let to = choices[*ix];
                 store.update(cx, |s, cx| s.change(cx, |v| v.stream_lifetime_minutes = to));
+            },
+            window,
+            cx,
+        )
+        .into_any_element()
+    }
+
+    // The total result memory; a hand-edited value shows as its own choice until another is picked.
+    fn results_memory_control(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let store = self.store.clone();
+        let current = self.store.read(cx).get().results_memory_gib;
+        let choices = results_memory_choices(current);
+        let options = choices
+            .iter()
+            .map(|&g| {
+                let id = match g {
+                    0 => SharedString::from("settings-results-memory-off"),
+                    n => SharedString::from(format!("settings-results-memory-{n}")),
+                };
+                (
+                    ElementId::from(id),
+                    SharedString::from(results_memory_label(g)),
+                )
+            })
+            .collect();
+        let selected = choices.iter().position(|&g| g == current).unwrap_or(0);
+        ui::segmented_owned(
+            "settings-results-memory",
+            options,
+            selected,
+            move |ix, _, cx| {
+                let to = choices[*ix];
+                store.update(cx, |s, cx| s.change(cx, |v| v.results_memory_gib = to));
             },
             window,
             cx,

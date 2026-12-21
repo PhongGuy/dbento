@@ -8,17 +8,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dbento_bench::cases::{PgUrl, Targets};
-use dbento_bench::measure::vm_hwm_kib;
+use dbento_bench::measure::{rss_anon_kib, vm_hwm_kib};
 use dbento_core::MemoryStore;
 use gpui_kit::{App, AppContext as _, Bounds, Entity, Task, Window, WindowBounds, px, size};
 
 use crate::app::{AppPaths, Services, window_options};
 use crate::bench_driver::{
     BenchConfig, BenchExit, BenchMode, BenchReport, CancelDriver, CancelStep, Driver, STDERR_LOG,
-    Step, WARM_FRAMES, Warmup, bench_connection, end_label,
+    Step, TabsDriver, TabsSample, TabsStep, WARM_FRAMES, Warmup, bench_connection, closing,
+    end_label, tab_failure, tab_state,
 };
 use crate::query_tab::QueryTab;
 use crate::results_pane::shown;
+use crate::runner::StatementEnd;
 use crate::shell::Shell;
 use crate::tab_model::TabModel;
 use crate::theme::{self, Appearance};
@@ -94,6 +96,9 @@ pub fn main(config: PathBuf) -> ! {
 // The loop's state, shared by each frame's re-armed callback.
 struct Bench {
     config: BenchConfig,
+    // The resolved workspace connection; the tabs mode opens each of its tabs on it.
+    conn: String,
+    tabs: TabsDriver,
     shell: Entity<Shell>,
     driver: Driver,
     report: BenchReport,
@@ -138,6 +143,8 @@ fn open(
         let (handle, shell) = opening.await.map_err(|e| e.to_string())?;
         cx.update(|cx| {
             let bench = Rc::new(RefCell::new(Bench {
+                conn: String::new(),
+                tabs: TabsDriver::new(config.tabs, config.cycles),
                 driver: Driver::new(),
                 report: BenchReport {
                     case: config.case.clone(),
@@ -157,11 +164,15 @@ fn open(
                         Some(ws) => bench_connection(ws, &name)?,
                         None => return Err(format!("no workspace to open {name:?} in")),
                     };
-                    shell.update(cx, |s, cx| s.open_connection_named(&conn, window, cx));
-                    let tab = tab(&shell, cx);
-                    let sql = bench.borrow().config.sql.clone();
-                    tab.update(cx, |t, cx| t.set_sql(&sql, window, cx));
-                    model(&tab, cx).update(cx, |m, _| m.set_max_rows(None));
+                    // The tabs mode opens every tab itself, so its baseline has none open.
+                    if bench.borrow().config.mode != BenchMode::Tabs {
+                        shell.update(cx, |s, cx| s.open_connection_named(&conn, window, cx));
+                        let tab = tab(&shell, cx);
+                        let sql = bench.borrow().config.sql.clone();
+                        tab.update(cx, |t, cx| t.set_sql(&sql, window, cx));
+                        model(&tab, cx).update(cx, |m, _| m.set_max_rows(None));
+                    }
+                    bench.borrow_mut().conn = conn;
                     arm(window, Rc::clone(&bench));
                     cx.activate(true);
                     Ok(())
@@ -191,6 +202,7 @@ fn arm(window: &mut Window, bench: Rc<RefCell<Bench>>) {
         let done = {
             let mut b = bench.borrow_mut();
             match b.config.mode {
+                BenchMode::Tabs => tabs_frame(&mut b, now, window, cx),
                 _ if b.warmup.run_start().is_none() => warm_frame(&mut b, now, cx),
                 BenchMode::Load => load_frame(&mut b, now, cx),
                 BenchMode::Cancel => cancel_frame(&mut b, now, cx),
@@ -290,6 +302,100 @@ fn cancel_frame(b: &mut Bench, now: Instant, cx: &mut App) -> Result<bool, Strin
             Ok(true)
         }
     }
+}
+
+// The tabs mode: open tabs one by one, load each through the auto-load gate to where it stops by
+// itself, and sample RssAnon and the ledger as the driver asks.
+fn tabs_frame(
+    b: &mut Bench,
+    now: Instant,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<bool, String> {
+    // The window draws its warm frames before the baseline sample, as other modes do before Run.
+    if b.warmup.run_start().is_none() {
+        b.warmup.on_frame(now);
+        return Ok(false);
+    }
+    let shell = b.shell.clone();
+    let tabs: Vec<Entity<QueryTab>> = shell.read(cx).tabs().to_vec();
+    let models: Vec<Entity<TabModel>> = tabs.iter().map(|t| model(t, cx)).collect();
+    // A tab that failed holds too little, so its samples would mislead; the case ends here.
+    for (t, m) in tabs.iter().zip(&models) {
+        let m = m.read(cx);
+        if let Some(why) = tab_failure(m.error(), first_end(m)) {
+            return Err(format!("tab {:?}: {why}", t.read(cx).title()));
+        }
+    }
+    let idle = models.iter().all(|m| tab_idle(m.read(cx)));
+    match b.tabs.on_frame(tabs.len(), idle) {
+        TabsStep::Wait => {}
+        TabsStep::Pump => {
+            for m in &models {
+                m.update(cx, |m, cx| m.load_on_scroll(0, cx));
+            }
+        }
+        TabsStep::Sample(phase) => {
+            let ledger_bytes = shell.read(cx).result_ledger().total();
+            let rss_anon_kib = rss_anon_kib().map_err(|e| e.to_string())?;
+            b.report.samples.push(TabsSample {
+                phase: phase.to_owned(),
+                open: tabs.len(),
+                rss_anon_kib,
+                ledger_bytes,
+                tabs: models
+                    .iter()
+                    .map(|m| {
+                        let m = m.read(cx);
+                        let rows = m.results().first().map_or(0, |r| r.store.rows());
+                        tab_state(rows, first_end(m))
+                    })
+                    .collect(),
+            });
+        }
+        TabsStep::Open => {
+            let (conn, sql, cap) = (
+                b.conn.clone(),
+                b.config.sql.clone(),
+                b.config.total_cap_bytes,
+            );
+            shell.update(cx, |s, cx| s.open_connection_named(&conn, window, cx));
+            let tab = tab(&shell, cx);
+            tab.update(cx, |t, cx| {
+                t.set_sql(&sql, window, cx);
+                // An edited untitled tab asks before closing; the bench's text counts as saved.
+                t.mark_saved(cx);
+            });
+            model(&tab, cx).update(cx, |m, _| {
+                m.set_max_rows(None);
+                if cap.is_some() {
+                    m.set_total_cap(cap);
+                }
+            });
+            tab.update(cx, |t, cx| t.run_all(cx));
+        }
+        TabsStep::CloseHalf => {
+            // Newest first, so each index still names the tab it did before the closes.
+            for ix in closing(tabs.len()).rev() {
+                shell.update(cx, |s, cx| s.close_tab_at(ix, window, cx));
+            }
+        }
+        TabsStep::Finish => {
+            b.report.end = "Complete".into();
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn first_end(m: &TabModel) -> Option<&StatementEnd> {
+    m.results().first()?.store.end()
+}
+
+// Nothing more loads by itself: the first result ended or a gate paused it. A result ends before
+// its session settles, and closing a tab still running would ask, so the run must be over too.
+fn tab_idle(m: &TabModel) -> bool {
+    !m.running() && (first_end(m).is_some() || m.auto_load_paused(0).is_some())
 }
 
 fn ms(d: Duration) -> f64 {

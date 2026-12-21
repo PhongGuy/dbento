@@ -103,18 +103,20 @@ use crate::rename_secret::{
     rename_keys, stays_line, still_renamed,
 };
 use crate::restore::plan_restore;
-use crate::results_pane::ResultView;
+use crate::results::ResultLedger;
+use crate::results_pane::{OpenResultsSettings, ResultView};
 use crate::runner::{self, Event, RunnerSpec};
 use crate::schema_tree::{NodeKey, select_text};
 use crate::settings::Settings;
 use crate::settings_dialog::{SettingsView, SettingsViewEvent};
+use crate::settings_index::SettingsPage;
 use crate::settings_store::{self, SettingsEvent, SettingsStore};
 use crate::shell_link::{self, ShellLinkAction};
 use crate::sidebar::{Sidebar, SidebarEvent, color_name, tag_color};
 use crate::ssh::{SshContext, TypedHop, apply_follow, ssh_follow, ssh_route};
 use crate::staged::discard_title;
 use crate::status_bar::{STATUS_HEIGHT, status_bar};
-use crate::tab_model::{Closing, SWITCH_WHILE_RUNNING, SwitchBlocked, TabModel};
+use crate::tab_model::{AutoPause, Closing, SWITCH_WHILE_RUNNING, SwitchBlocked, TabModel};
 use crate::target_pick::{PickGroup, Picked, TargetAsk, pick_target};
 use crate::team::{self, TeamEvent, TeamSession, TeamView};
 use crate::team_dialog::{TeamDialog, TeamDialogEvent, TeamDialogMode, TeamField};
@@ -669,6 +671,10 @@ pub struct Shell {
     // Per tab, index for index: the model observation the status bar follows, the tab's own
     // events, and the browse changes that re-save the session.
     tab_observes: Vec<[Subscription; 3]>,
+    // Every tab's results are charged here, and the total last seen, so a fall wakes the tabs
+    // paused at the total cap.
+    ledger: ResultLedger,
+    ledger_seen: u64,
     active: Option<usize>,
     // The tabs in most-recently-used order for Ctrl+Tab, and the keystroke watch that ends a
     // walk when any other key is pressed.
@@ -810,9 +816,15 @@ impl Shell {
                     cx.notify();
                 }
                 // Every open tab follows the switch; a notify makes its grid re-ask `has_more`.
-                // The lifetime only shapes the next run, so it needs no notify.
+                // The lifetime only shapes the next run, so it needs no notify; a changed total
+                // cap does, since a paused footer may now load or name a new figure.
                 let on = store.read(cx).get().load_on_scroll;
                 let life = store.read(cx).get().stream_life();
+                let cap = store.read(cx).get().results_memory_cap();
+                // Compared before it is set: the tabs share the ledger's cap, so once it is
+                // stored none of them could tell that it changed.
+                let cap_changed = this.ledger.cap() != cap;
+                this.ledger.set_cap(cap);
                 let models: Vec<_> = this
                     .tabs
                     .iter()
@@ -821,8 +833,12 @@ impl Shell {
                 for model in models {
                     model.update(cx, |m, cx| {
                         m.set_stream_lifetime(life);
+                        let mut changed = cap_changed;
                         if m.load_on_scroll_enabled() != on {
                             m.set_load_on_scroll(on);
+                            changed = true;
+                        }
+                        if changed {
                             cx.notify();
                         }
                     });
@@ -974,6 +990,8 @@ impl Shell {
             sidebar: None,
             tabs: Vec::new(),
             tab_observes: Vec::new(),
+            ledger: ResultLedger::new(),
+            ledger_seen: 0,
             active: None,
             tab_recency: Recent::default(),
             _walk_keys: walk_keys,
@@ -1504,6 +1522,11 @@ impl Shell {
     /// Whether the tab strip's context menu is open; tab tooltips are off while it is.
     pub fn tab_menu_open(&self) -> bool {
         self.tab_menu_open
+    }
+
+    /// The one ledger every tab's results are charged to.
+    pub fn result_ledger(&self) -> &ResultLedger {
+        &self.ledger
     }
 
     /// The open query tabs, left to right.
@@ -2049,15 +2072,24 @@ impl Shell {
         let log = self.history_log.clone();
         let load_on_scroll =
             settings_store::store(cx).is_none_or(|s| s.read(cx).get().load_on_scroll);
-        let stream_life = settings_store::store(cx).map_or_else(
-            || Settings::default().stream_life(),
-            |s| s.read(cx).get().stream_life(),
+        let (stream_life, total_cap) = settings_store::store(cx).map_or_else(
+            || {
+                let s = Settings::default();
+                (s.stream_life(), s.results_memory_cap())
+            },
+            |s| {
+                let s = s.read(cx).get();
+                (s.stream_life(), s.results_memory_cap())
+            },
         );
+        let ledger = self.ledger.clone();
         let model = cx.new(|_| {
             let mut model = TabModel::new(spec);
             model.set_history(log);
             model.set_load_on_scroll(load_on_scroll);
             model.set_stream_lifetime(stream_life);
+            model.set_ledger(ledger);
+            model.set_total_cap(total_cap);
             model
         });
         let sidebar = self.sidebar.as_ref().map(Entity::downgrade);
@@ -2076,6 +2108,13 @@ impl Shell {
         let weak = tab.downgrade();
         let observe = cx.observe(&model, move |this, model, cx| {
             this.sync_links(cx);
+            // Bytes freed here may let a tab paused at the total cap load again. Waking re-enters
+            // this observe with the total unchanged, so it cannot loop.
+            let total = this.ledger.total();
+            if total < this.ledger_seen {
+                this.wake_tabs(model.entity_id(), this.ledger_seen, cx);
+            }
+            this.ledger_seen = total;
             if !model.read(cx).edits().is_empty()
                 && let Some(tab) = weak.upgrade()
                 && (tab.read(cx).is_preview() || tab.read(cx).nav().current().is_some())
@@ -3454,7 +3493,28 @@ impl Shell {
         self.value_panel
             .update(cx, |p, _| p.drop_tab(tab.entity_id()));
         self.save_session(cx);
+        // Reseated once this update drops the closed model, so the woken tabs' observes see no fresh
+        // fall. The last drawn frame may hold a shown tab's model past that; the old total stored
+        // then only makes the next model event wake the paused tabs once more.
+        let shell = cx.weak_entity();
+        cx.defer(move |cx| {
+            shell
+                .update(cx, |this, _| this.ledger_seen = this.ledger.total())
+                .ok();
+        });
+        self.wake_tabs(model.entity_id(), self.ledger.total(), cx);
         cx.notify();
+    }
+
+    // Notifies the open tabs but `except` that the total cap held when the ledger stood at
+    // `before`, so their footers re-read the total; any other tab is left alone.
+    fn wake_tabs(&self, except: EntityId, before: u64, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            let model = tab.read(cx).model().clone();
+            if model.entity_id() != except && paused_by_total(model.read(cx), before) {
+                model.update(cx, |_, cx| cx.notify());
+            }
+        }
     }
 
     // Closes every tab's session without waiting, for a workspace change. Drafts and the
@@ -6325,6 +6385,19 @@ impl Shell {
         .detach();
     }
 
+    /// Opens the Settings dialog on `page`; an already open dialog only switches page.
+    pub fn open_settings_on(
+        &mut self,
+        page: SettingsPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings(window, cx);
+        if let Some(view) = self.settings_view() {
+            view.update(cx, |v, cx| v.set_page(page, cx));
+        }
+    }
+
     /// Opens the Settings dialog; does nothing while it or any other dialog is open.
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.closing || self.settings_view.is_some() || window.has_active_dialog(cx) {
@@ -8449,6 +8522,9 @@ impl Render for Shell {
             .on_action(
                 cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &OpenResultsSettings, window, cx| {
+                this.open_settings_on(SettingsPage::Results, window, cx)
+            }))
             .on_action(cx.listener(|_, _: &CheckForUpdates, _, cx| updates::check_now(cx)))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| this.new_tab(window, cx)))
             .on_action(
@@ -9716,6 +9792,16 @@ fn ai_guidance_ask(
         default: 0,
         cancel: 0,
     })
+}
+
+// Whether the total cap held `m` when the ledger stood at `before`: its cap was reached then,
+// and a result would auto-load now or is still paused by the total alone.
+fn paused_by_total(m: &TabModel, before: u64) -> bool {
+    m.total_cap().is_some_and(|cap| before >= cap)
+        && (0..m.results().len()).any(|ix| {
+            m.scroll_load(ix).is_some()
+                || matches!(m.auto_load_paused(ix), Some(AutoPause::Total { .. }))
+        })
 }
 
 #[cfg(test)]

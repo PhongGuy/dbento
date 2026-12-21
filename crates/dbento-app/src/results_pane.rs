@@ -14,6 +14,7 @@ use dbento_core::{
     named_source_columns, quote_ident,
 };
 use gpui_kit::ClipboardItem;
+use gpui_kit::actions;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -388,10 +389,11 @@ pub fn expiry_note(by: Expiry) -> String {
         Expiry::Superseded => "Stream closed for the export".into(),
         Expiry::Counted => "Stream closed for the count".into(),
         Expiry::Lifetime(d) => format!("Stream closed after {} open", lifetime_text(d)),
+        Expiry::Memory => "Loading stopped: open results reached the memory limit".into(),
     }
 }
 
-/// The `footer-note` tooltip for a close that needs explaining; only a lifetime close has one.
+/// The `footer-note` tooltip for a close that needs explaining: one by lifetime or by memory.
 pub fn expiry_tip(by: Expiry) -> Option<String> {
     match by {
         Expiry::Lifetime(d) => Some(format!(
@@ -399,6 +401,7 @@ pub fn expiry_tip(by: Expiry) -> Option<String> {
              Run again to start over.",
             lifetime_text(d)
         )),
+        Expiry::Memory => Some("Close other results or raise the limit, then run again.".into()),
         Expiry::Idle
         | Expiry::StatementTimeout
         | Expiry::Released
@@ -411,7 +414,11 @@ pub fn expiry_tip(by: Expiry) -> Option<String> {
 pub fn expiry_warns(by: Expiry) -> bool {
     match by {
         Expiry::Counted | Expiry::Superseded => false,
-        Expiry::Idle | Expiry::StatementTimeout | Expiry::Released | Expiry::Lifetime(_) => true,
+        Expiry::Idle
+        | Expiry::StatementTimeout
+        | Expiry::Released
+        | Expiry::Lifetime(_)
+        | Expiry::Memory => true,
     }
 }
 
@@ -425,12 +432,37 @@ fn lifetime_text(d: Duration) -> String {
     }
 }
 
+actions!(
+    dbento,
+    [
+        /// Opens Settings on the Results page.
+        OpenResultsSettings
+    ]
+);
+
 /// The footer's `auto-load-paused` text: why reaching the end loads nothing by itself.
 pub fn auto_pause_text(p: AutoPause) -> String {
     match p {
         AutoPause::Rows(n) => format!("Auto-load paused at {} rows", group_digits(n)),
         AutoPause::Memory => "Auto-load paused at half the memory budget".into(),
         AutoPause::LocalSort => "Auto-load paused while sorted locally".into(),
+        AutoPause::Total { held, cap } => format!(
+            "Auto-load paused: open results hold {} of the {} limit for all results. \
+             Close other results or raise the limit.",
+            crate::objects::size_words(held),
+            crate::objects::size_words(cap)
+        ),
+    }
+}
+
+/// [`auto_pause_text`] from the first footer level; the total pause still names its limit.
+pub fn auto_pause_short(p: AutoPause) -> String {
+    match p {
+        AutoPause::Total { cap, .. } => format!(
+            "Paused at the {} memory limit",
+            crate::objects::size_words(cap)
+        ),
+        AutoPause::Rows(_) | AutoPause::Memory | AutoPause::LocalSort => "auto-load paused".into(),
     }
 }
 
@@ -3680,13 +3712,23 @@ impl Render for ResultsPane {
                 Some(CapView::Ended { expired: Some(by) }) => Some(by),
                 _ => None,
             };
+            // A memory end names its cause even on a browse that continues, and its remedy is
+            // the memory limit, never more rows.
+            let memory = matches!(expired, Some(Expiry::Memory));
             // An expired browse continues in place, so its footer offers that instead of a note.
             let continuing = (ix == 0)
                 .then(|| m.continuation())
                 .flatten()
                 .and(m.run_limits().max_rows);
             let note = match r.store.end() {
-                _ if continuing.is_some() => Some((MORE_ROWS_RELEASED.to_owned(), dim, None)),
+                _ if continuing.is_some() && !memory => {
+                    Some((MORE_ROWS_RELEASED.to_owned(), dim, None))
+                }
+                _ if memory => Some((
+                    expiry_note(Expiry::Memory),
+                    warning,
+                    expiry_tip(Expiry::Memory),
+                )),
                 Some(StatementEnd::Truncated(_)) if expired.is_some() => expired.map(|by| {
                     let color = if expiry_warns(by) { warning } else { dim };
                     (expiry_note(by), color, expiry_tip(by))
@@ -3701,22 +3743,41 @@ impl Render for ResultsPane {
                 Some(StatementEnd::Stopped { .. }) => Some(("stopped".to_owned(), dim, None)),
                 _ => None,
             };
-            let auto_paused = m.auto_load_paused(ix).map(|p| {
+            // A total pause after a memory end would repeat the note's reason, so only the note shows.
+            let pause = m
+                .auto_load_paused(ix)
+                .filter(|p| !(memory && matches!(p, AutoPause::Total { .. })));
+            // Only the total cap is the user's own setting to raise; the other pauses are not.
+            let raise_total =
+                (memory || matches!(pause, Some(AutoPause::Total { .. }))).then(|| {
+                    footer_text_button(
+                        "auto-pause-raise-limit",
+                        ui::Icons::Settings,
+                        "Raise limit".to_owned(),
+                        last,
+                    )
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(OpenResultsSettings), cx)
+                    })
+                });
+            let auto_paused = pause.map(|p| {
                 let text = auto_pause_text(p);
                 if level >= 2 {
                     return footer_glyph("auto-load-paused", ui::Icons::CircleStop, text, dim);
                 }
-                let shown = match level {
-                    0 => text.clone(),
-                    _ => "auto-load paused".to_owned(),
-                };
+                // Shortened, the note keeps its whole sentence as label and tooltip.
+                let short = (level > 0).then(|| auto_pause_short(p));
+                let tip = text.clone();
                 div()
                     .id("auto-load-paused")
-                    .aria_label(text)
+                    .aria_label(text.clone())
                     .test_support()
                     .flex_none()
                     .text_color(dim)
-                    .child(shown)
+                    .when(short.is_some(), |d| {
+                        d.tooltip(move |window, cx| theme::tooltip(tip.clone(), window, cx))
+                    })
+                    .child(short.unwrap_or(text))
                     .into_any_element()
             });
             let read_only = (m.read_only() == Some(true)).then(|| {
@@ -3841,7 +3902,7 @@ impl Render for ResultsPane {
             let run_again = m.can_run_again();
             let total = m.known_total(ix);
             let raise = expired
-                .filter(|_| continuing.is_none())
+                .filter(|_| continuing.is_none() && !memory)
                 .and_then(|_| raise_target(m.max_rows()))
                 .filter(|_| matches!(r.store.end(), Some(StatementEnd::Truncated(_))))
                 .map(|t| {
@@ -4026,6 +4087,7 @@ impl Render for ResultsPane {
                                         .child(text)
                                 }))
                                 .children(auto_paused)
+                                .children(raise_total)
                                 .children(fill)
                                 .children(fetch)
                                 .children(resume),

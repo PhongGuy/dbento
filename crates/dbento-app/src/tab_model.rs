@@ -35,7 +35,7 @@ use crate::message_view::{
 };
 use crate::object_view::{ObjectView, PreviewMode};
 use crate::parks;
-use crate::results::ResultStore;
+use crate::results::{ResultLedger, ResultStore};
 use crate::runner::{
     self, AppLimits, Command, Event, ExportFailed, KeyValueAnswer, MessageAnswer, MessageCall,
     MessageReply, ParkEnd, Runner, RunnerSpec, RunnerTuning, SourceColumns, StatementEnd,
@@ -366,6 +366,8 @@ pub enum Expiry {
     Counted,
     /// The stream stayed open past its lifetime, the duration it carries.
     Lifetime(Duration),
+    /// Open results reached the total memory cap while the rest loaded by itself.
+    Memory,
 }
 
 /// Where a statement stands once it has parked at its row cap.
@@ -436,6 +438,13 @@ pub enum AutoPause {
     Memory,
     /// The loaded rows are sorted locally, so the end is not where new rows land.
     LocalSort,
+    /// All open results together are at or past the total cap.
+    Total {
+        /// The bytes every result on the ledger holds at the check.
+        held: u64,
+        /// The total cap in bytes.
+        cap: u64,
+    },
 }
 
 /// A continuation in flight: its rows append to result 0 instead of replacing it.
@@ -578,6 +587,8 @@ pub struct TabModel {
     auto_blocked: bool,
     /// Rows past which nothing loads by itself; `AUTO_LOAD_ROWS` unless set.
     auto_load_rows: u64,
+    /// The ledger every store this model builds is charged to; shared across tabs by the shell.
+    ledger: ResultLedger,
     /// The apply or the commit/rollback in flight; dropping it aborts the work.
     save_task: Option<Task<()>>,
     /// The open transaction waiting on the prompt's answer.
@@ -798,6 +809,7 @@ impl TabModel {
             last_auto_y: 0.0,
             auto_blocked: false,
             auto_load_rows: AUTO_LOAD_ROWS,
+            ledger: ResultLedger::new(),
             save_task: None,
             applied: None,
             prompt: None,
@@ -1600,6 +1612,7 @@ impl TabModel {
                         ParkEnd::Idle => Expiry::Idle,
                         ParkEnd::StatementTimeout => Expiry::StatementTimeout,
                         ParkEnd::Lifetime(d) => Expiry::Lifetime(d),
+                        ParkEnd::Memory => Expiry::Memory,
                     });
                 }
             }
@@ -1643,9 +1656,10 @@ impl TabModel {
             } if run_id == self.run_id => {
                 self.mark_started(stmt);
                 let session_gen = self.session_gen;
+                let ledger = self.ledger.clone();
                 let entry = self.entry(stmt);
                 entry.sql = sql;
-                entry.store = ResultStore::new(columns);
+                entry.store = ResultStore::with_ledger(columns, &ledger);
                 entry.writes = Some(writes);
                 entry.session_gen = session_gen;
                 // A result with other column names drops its slot's view for good.
@@ -1665,9 +1679,10 @@ impl TabModel {
                 commits_open,
             } if run_id == self.run_id => {
                 self.mark_started(stmt);
+                let ledger = self.ledger.clone();
                 let entry = self.entry(stmt);
                 entry.sql = sql.clone();
-                entry.store = ResultStore::new(Arc::new([]));
+                entry.store = ResultStore::with_ledger(Arc::new([]), &ledger);
                 self.confirm = Some(PendingConfirm {
                     run_id,
                     stmt,
@@ -2070,7 +2085,7 @@ impl TabModel {
                 sql,
                 engine: Some(Engine::Redis),
                 epoch: self.epoch,
-                store: ResultStore::new(columns.into()),
+                store: ResultStore::with_ledger(columns.into(), &self.ledger),
                 elapsed: None,
                 source: None,
                 plan: None,
@@ -2392,7 +2407,7 @@ impl TabModel {
                 sql,
                 engine: Some(Engine::Redis),
                 epoch: self.epoch,
-                store: ResultStore::new(page.columns.into()),
+                store: ResultStore::with_ledger(page.columns.into(), &self.ledger),
                 elapsed: None,
                 source: None,
                 plan: None,
@@ -4289,14 +4304,41 @@ impl TabModel {
         self.auto_load_rows = rows;
     }
 
+    /// Charges every store built from now on to `ledger`, the one the shell shares across tabs.
+    pub fn set_ledger(&mut self, ledger: ResultLedger) {
+        self.ledger = ledger;
+    }
+
+    /// Sets the bytes all results may hold before auto-load pauses, for every tab on this
+    /// tab's ledger; None turns the cap off. Lowering it drops nothing already loaded.
+    pub fn set_total_cap(&mut self, cap: Option<u64>) {
+        self.ledger.set_cap(cap);
+    }
+
+    /// The total cap on this tab's ledger; None when off.
+    pub fn total_cap(&self) -> Option<u64> {
+        self.ledger.cap()
+    }
+
+    /// The ledger this tab's stores are charged to.
+    pub fn ledger(&self) -> &ResultLedger {
+        &self.ledger
+    }
+
+    // The per-result pauses come first: they name this result, the total names every tab's.
     fn auto_pause(&self, ix: usize) -> Option<AutoPause> {
         let store = &self.results.get(ix)?.store;
+        let held = self.ledger.total();
         if store.local_sort().is_some() {
             Some(AutoPause::LocalSort)
         } else if store.rows() >= self.auto_load_rows {
             Some(AutoPause::Rows(self.auto_load_rows))
         } else if (store.heap_bytes() as u64).saturating_mul(2) >= self.limits.max_result_bytes {
             Some(AutoPause::Memory)
+        } else if let Some(cap) = self.ledger.cap()
+            && held >= cap
+        {
+            Some(AutoPause::Total { held, cap })
         } else {
             None
         }
@@ -4942,7 +4984,7 @@ impl TabModel {
                     engine,
                     // A retired runner's events never land, so a new result is this epoch's.
                     epoch: self.epoch,
-                    store: ResultStore::new(Arc::new([])),
+                    store: ResultStore::with_ledger(Arc::new([]), &self.ledger),
                     elapsed: None,
                     source,
                     plan,
@@ -4963,7 +5005,12 @@ impl TabModel {
     /// Spawns a runner and the pump that feeds its events back. Storing the pump means a
     /// replaced runner's pump is dropped with it and never touches a later run.
     fn start_runner(&mut self, cx: &mut Context<Self>) {
-        let runner = runner::spawn_tuned(&tokio_bridge::handle(cx), self.spec.clone(), self.tuning);
+        let runner = runner::spawn_gated(
+            &tokio_bridge::handle(cx),
+            self.spec.clone(),
+            self.tuning,
+            self.ledger.clone(),
+        );
         let events = runner.events();
         self.pump = Some(cx.spawn(async move |this, cx| {
             // Apply everything queued in one update so a burst of batches renders once.
