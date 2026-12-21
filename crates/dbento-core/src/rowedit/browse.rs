@@ -207,9 +207,9 @@ pub fn browse_sql(target: &EditTarget, browse: &Browse) -> Result<String, Browse
         for key in target
             .identity()
             .iter()
-            .filter(|k| Some(k.as_str()) != sorted)
+            .filter(|k| sorted.is_none_or(|s| target.breaks_ties(k, s)))
         {
-            order.push(format!("{} {dir}", ident(key)));
+            order.push(format!("{} {dir}", target.key_term(key)));
         }
     }
     if !order.is_empty() {
@@ -311,7 +311,6 @@ fn keyset_condition(
     browse: &Browse,
     keyset: &Keyset,
 ) -> Result<String, BrowseError> {
-    let engine = target.engine();
     let pairs = match (&keyset.cursor, &browse.sort) {
         (Cursor::Sorted { value, key }, Some(sort)) => {
             return sorted::sorted_condition(target, sort, value, key);
@@ -327,7 +326,7 @@ fn keyset_condition(
         .iter()
         .map(|(c, v)| key_literal(target, c, v))
         .collect::<Result<Vec<_>, _>>()?;
-    let columns: Vec<String> = pairs.iter().map(|(c, _)| quote_ident(engine, c)).collect();
+    let columns: Vec<String> = pairs.iter().map(|(c, _)| target.key_term(c)).collect();
     Ok(format!(
         "({}) > ({})",
         columns.join(", "),

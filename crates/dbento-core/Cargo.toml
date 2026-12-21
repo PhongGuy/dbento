@@ -18,6 +18,8 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "proce
 tokio-postgres.workspace = true
 bytes.workspace = true
 pg_query.workspace = true
+# Only turns on the feature that lets pg_query decode deep trees; no code names this crate.
+prost.workspace = true
 sqlparser.workspace = true
 tiberius.workspace = true
 tokio-util.workspace = true
@@ -186,6 +188,7 @@ syn = { version = "2.0.119", features = ["extra-traits", "fold", "full", "visit"
 
 [dev-dependencies]
 tempfile.workspace = true
+rusqlite = { workspace = true, features = ["collation"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "test-util", "time"] }
 aws-smithy-types.workspace = true
 aws-smithy-runtime-api = { workspace = true, features = ["test-util"] }

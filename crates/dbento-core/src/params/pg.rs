@@ -7,6 +7,7 @@ use pg_query::NodeEnum;
 use pg_query::protobuf::{KeywordKind, ScanToken, Token};
 
 use super::{ParamError, ParamName, Placeholder, gaps};
+use crate::parse_stack::{NoTree, with_pg_tree};
 
 /// The most parameters one Bind message can carry; a larger `$n` is left to the server.
 const MAX_PARAMS: u32 = u16::MAX as u32;
@@ -76,7 +77,7 @@ enum Bracket {
 }
 
 /// One trimmed piece: `Ok(None)` without placeholders, out of the allowlist, or on a lex or
-/// parse error; `Gap` when its explicit `$n` skip an index.
+/// parse error; `Gap` when its explicit `$n` skip an index, `Unchecked` when its tree was never read.
 pub(crate) fn piece(text: &str) -> Result<Option<PgPiece>, ParamError> {
     let Ok(scanned) = pg_query::scan(text) else {
         return Ok(None);
@@ -204,7 +205,7 @@ pub(crate) fn piece(text: &str) -> Result<Option<PgPiece>, ParamError> {
     }
     sent.push_str(&text[copied..]);
 
-    if !takes_params(&sent) {
+    if !takes_params(&sent)? {
         return Ok(None);
     }
     let missing = gaps(explicit, max);
@@ -233,10 +234,16 @@ fn joins_dollar(t: &ScanToken) -> bool {
 
 /// Only queries and DML take parameters: one statement that is a SELECT (VALUES, TABLE and
 /// WITH included), INSERT, UPDATE, DELETE or MERGE, or an EXPLAIN of one.
-fn takes_params(sent: &str) -> bool {
-    let Ok(parsed) = pg_query::parse(sent, pg_query::ParserOptions::DEFAULT) else {
-        return false;
-    };
+fn takes_params(sent: &str) -> Result<bool, ParamError> {
+    match with_pg_tree(sent, tree_takes_params) {
+        Ok(takes) => Ok(takes),
+        Err(NoTree::Unparsable) => Ok(false),
+        Err(NoTree::Unread) => Err(ParamError::Unchecked),
+    }
+}
+
+/// `takes_params` of a parsed script.
+fn tree_takes_params(parsed: &pg_query::ParseResult) -> bool {
     let [stmt] = parsed.protobuf.stmts.as_slice() else {
         return false;
     };

@@ -400,11 +400,14 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// The condition that names the row at `key`. Each `=` takes the target's key term, so a key
+    /// never matches a row its column's collation merely calls equal.
     fn key(&mut self, key: &RowKey) -> String {
         key.values()
             .iter()
             .map(|(c, v)| {
                 let k = self.ident(c);
+                let term = self.batch.target().key_term(c);
                 match v {
                     EditValue::Null => format!("{k} IS NULL"),
                     EditValue::Text(_) if self.untyped(c) => {
@@ -412,10 +415,10 @@ impl<'a> Gen<'a> {
                         // without converting it, so a text key also matches it numerically.
                         let v = self.value(c, v);
                         format!(
-                            "({k} = {v} OR (typeof({k}) IN ('integer','real') AND CAST({k} AS NUMERIC) = {v}))"
+                            "({term} = {v} OR (typeof({k}) IN ('integer','real') AND CAST({k} AS NUMERIC) = {v}))"
                         )
                     }
-                    EditValue::Default | EditValue::Text(_) | EditValue::Bytes(_) => format!("{k} = {}", self.value(c, v)),
+                    EditValue::Default | EditValue::Text(_) | EditValue::Bytes(_) => format!("{term} = {}", self.value(c, v)),
                 }
             })
             .collect::<Vec<_>>()

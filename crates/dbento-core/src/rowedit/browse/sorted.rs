@@ -254,19 +254,20 @@ pub(crate) fn sorted_condition(
     } else {
         TupleForm::Row
     };
-    // The key must name the identity columns in order, each with a value, the sort column aside.
-    let unsorted = |c: &&String| **c != sort.column;
+    // The key must name the identity columns in order, each with a value. The sort column is set
+    // aside, unless its collation merges keys and it is needed again to break the tie.
+    let breaks_tie = |c: &&String| target.breaks_ties(c, &sort.column);
     let named = key
         .iter()
         .map(|(c, _)| c)
-        .filter(unsorted)
-        .eq(target.identity().iter().filter(unsorted));
+        .filter(breaks_tie)
+        .eq(target.identity().iter().filter(breaks_tie));
     if !named || key.iter().any(|(_, v)| *v == SortValue::Null) {
         return Err(BrowseError::Keyset);
     }
     let (mut cols, mut vals) = (Vec::new(), Vec::new());
-    for (column, v) in key.iter().filter(|(c, _)| *c != sort.column) {
-        cols.push(quote_ident(engine, column));
+    for (column, v) in key.iter().filter(|(c, _)| breaks_tie(&c)) {
+        cols.push(target.key_term(column));
         // A NULL key part was refused above, so every key part has a literal.
         vals.extend(sort_literal(target, v, column)?);
     }

@@ -2793,6 +2793,7 @@ dependencies = [
  "pkcs8",
  "proc-macro2",
  "process-wrap",
+ "prost 0.13.5",
  "redis",
  "regex",
  "regex-automata",

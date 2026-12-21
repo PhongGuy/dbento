@@ -1606,3 +1606,55 @@ fn a_browse_count_refuses_a_filter_that_adds_a_statement_or_leaves_a_quote_open(
         }
     }
 }
+
+#[test]
+fn a_flagged_sqlite_key_is_matched_by_its_bytes() {
+    let target = EditTarget::new(
+        RelationRef::new("main", "fk"),
+        Engine::Sqlite,
+        vec![
+            col("k", "TEXT", true, None).with_key_binary(true),
+            col("u", "", true, None).with_key_binary(true),
+            col("v", "INTEGER", true, None),
+        ],
+        strings(&["k", "u"]),
+        vec![],
+        false,
+    );
+    let row = || key(&[("k", t("a")), ("u", t("b"))]);
+    let b = EditBatch::new(
+        target,
+        vec![
+            Change::Update {
+                key: row(),
+                set: pairs(&[("v", t("9"))]),
+                expected: pairs(&[("v", t("1"))]),
+            },
+            Change::Delete {
+                key: row(),
+                expected: vec![],
+            },
+            Change::Delete {
+                key: key(&[("k", EditValue::Bytes(vec![0x0a])), ("u", EditValue::Null)]),
+                expected: vec![],
+            },
+        ],
+    )
+    .unwrap();
+    let got = bound(&b);
+    assert_eq!(
+        got[0].sql,
+        "UPDATE main.fk SET v = ?1 WHERE k COLLATE BINARY = ?2 AND (u COLLATE BINARY = ?3 OR (typeof(u) IN ('integer','real') AND CAST(u AS NUMERIC) = ?3))"
+    );
+    assert_eq!(got[0].params, [p("9"), p("a"), p("b")]);
+    assert_eq!(
+        got[0].guard.as_ref().unwrap().sql,
+        "SELECT v FROM main.fk WHERE k COLLATE BINARY = ?1 AND (u COLLATE BINARY = ?2 OR (typeof(u) IN ('integer','real') AND CAST(u AS NUMERIC) = ?2))"
+    );
+    assert_eq!(
+        render_sql(&b),
+        "UPDATE main.fk SET v = 9 WHERE k COLLATE BINARY = 'a' AND (u COLLATE BINARY = 'b' OR (typeof(u) IN ('integer','real') AND CAST(u AS NUMERIC) = 'b'));\n\
+         DELETE FROM main.fk WHERE k COLLATE BINARY = 'a' AND (u COLLATE BINARY = 'b' OR (typeof(u) IN ('integer','real') AND CAST(u AS NUMERIC) = 'b'));\n\
+         DELETE FROM main.fk WHERE k COLLATE BINARY = X'0a' AND u IS NULL;"
+    );
+}
