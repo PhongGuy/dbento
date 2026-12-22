@@ -347,11 +347,14 @@ pub fn tip_pad(decorations: Decorations, inset: Option<Pixels>) -> Edges<Pixels>
     }
 }
 
-// The widest a tooltip's content may be: 344 px, or less so the box (8 px padding a side)
-// fits the window's visible frame.
-fn tip_width(window: &Window) -> Pixels {
-    let usable = crate::shell::content_size(window).width;
+/// The widest a tooltip's content may be in a frame `usable` wide: 344 px, or less so the
+/// kit box around it (8 px padding a side) still fits.
+pub fn tip_cap(usable: Pixels) -> Pixels {
     px(344.).min(usable - px(16.)).max(px(0.))
+}
+
+fn tip_width(window: &Window) -> Pixels {
+    tip_cap(crate::shell::content_size(window).width)
 }
 
 // The kit tooltip with `content`, on `radius_lg` and capped at 360 px.

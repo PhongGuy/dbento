@@ -232,6 +232,16 @@ fn the_tooltip_pad_is_the_shadow_on_each_untiled_side() {
     assert_eq!(tip_pad(floating, None), Edges::all(px(0.)));
 }
 
+// Tooltip text wraps at 344 px, or narrower in a frame too small for that box.
+#[test]
+fn the_tooltip_cap_narrows_below_a_360_px_frame() {
+    use dbento_app::theme::tip_cap;
+    assert_eq!(tip_cap(px(1000.)), px(344.));
+    assert_eq!(tip_cap(px(360.)), px(344.));
+    assert_eq!(tip_cap(px(320.)), px(304.));
+    assert_eq!(tip_cap(px(10.)), px(0.));
+}
+
 // Whether `inner` lies within `outer`'s left and right edges, allowing for rounding.
 fn within(inner: Bounds<Pixels>, outer: Bounds<Pixels>) -> bool {
     inner.left() >= outer.left() - px(0.5) && inner.right() <= outer.right() + px(0.5)

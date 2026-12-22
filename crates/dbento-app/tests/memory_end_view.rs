@@ -366,11 +366,8 @@ fn the_memory_note_tooltip_carries_the_note_and_its_remedy(cx: &mut TestAppConte
     }
 }
 
-// A floating client-decorated window draws its frame inside a shadow inset; a tooltip raised
-// near the left edge of a narrow window stays inside that frame instead of the bare viewport.
-#[gpui_kit::test]
-fn the_note_tooltip_stays_inside_the_window_frame_at_480(cx: &mut TestAppContext) {
-    use gpui_kit::{Decorations, Tiling};
+/// A parked result whose memory end has landed, so `footer-note` carries the long memory tip.
+fn memory_ended(cx: &mut TestAppContext) -> Opened {
     let o = parked(cx);
     let m = o.model(cx);
     m.update(cx, |m, cx| {
@@ -387,33 +384,52 @@ fn the_note_tooltip_stays_inside_the_window_frame_at_480(cx: &mut TestAppContext
             !m.running() && m.results()[0].store.end().is_some()
         })
     });
+    o
+}
+
+/// Turns on floating client decorations, narrows the window to `w` and returns the visible
+/// frame inside the shadow inset the kit border then sets.
+fn client_frame(cx: &mut TestAppContext, o: &Opened, w: f32) -> Bounds<Pixels> {
+    use gpui_kit::{Decorations, Tiling};
     cx.simulate_window_decorations_change(
         o.win,
         Decorations::Client {
             tiling: Tiling::default(),
         },
     );
-    resize(cx, &o, 480.);
+    resize(cx, o, w);
     let inset = cx
         .update_window(o.win, |_, w, _| w.client_inset())
         .unwrap()
         .expect("the client border sets its inset");
     assert!(inset > px(0.), "{inset:?}");
+    Bounds::new(
+        gpui_kit::point(inset, inset),
+        size(px(w) - inset * 2., px(800.) - inset * 2.),
+    )
+}
+
+// The kit draws the tooltip box 8 px of padding and a 1 px border around the content, and
+// 2 px and 1 px above and below it; the box itself is not observable, so it is derived.
+fn assert_box_inside(text: Bounds<Pixels>, frame: Bounds<Pixels>) {
+    let (side, end) = (px(9.), px(3.));
+    assert!(
+        text.left() - side >= frame.left() - px(0.5)
+            && text.right() + side <= frame.right() + px(0.5)
+            && text.top() - end >= frame.top() - px(0.5)
+            && text.bottom() + end <= frame.bottom() + px(0.5),
+        "the tooltip box around {text:?} leaves the frame {frame:?}"
+    );
+}
+
+// A tooltip raised near the left edge of a narrow window stays inside the client frame
+// instead of the bare viewport, shadow included.
+#[gpui_kit::test]
+fn the_note_tooltip_stays_inside_the_window_frame_at_480(cx: &mut TestAppContext) {
+    let o = memory_ended(cx);
+    let frame = client_frame(cx, &o, 480.);
     assert!(has_tip(cx, &o, "footer-note"));
     let text = bounds_of(cx, &o, "tooltip-text").expect("the tooltip text");
-    let frame = Bounds::new(
-        gpui_kit::point(inset, inset),
-        size(px(480.) - inset * 2., px(800.) - inset * 2.),
-    );
-    assert!(
-        text.left() >= frame.left() - px(0.5)
-            && text.right() <= frame.right() + px(0.5)
-            && text.top() >= frame.top() - px(0.5)
-            && text.bottom() <= frame.bottom() + px(0.5),
-        "{text:?} leaves the frame {frame:?}"
-    );
-    assert!(
-        text.size.width <= px(480.) - inset * 2. - px(16.) + px(0.5),
-        "{text:?} is wider than the frame allows"
-    );
+    assert_box_inside(text, frame);
+    assert!(text.size.width <= px(344.5), "{text:?}");
 }
