@@ -3384,6 +3384,40 @@ impl Shell {
         );
     }
 
+    /// Drops the results of every tab but `keep` (all with None), keeping each tab, its SQL
+    /// and session. A tab that is busy or holds work keeps its results, and one notice then
+    /// names each such tab with its reason.
+    pub fn drop_other_results(
+        &mut self,
+        keep: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut kept = Vec::new();
+        for (ix, tab) in self.tabs.iter().enumerate() {
+            if Some(ix) == keep {
+                continue;
+            }
+            let model = tab.read(cx).model().clone();
+            let reason = kept_reason(
+                txn_open(tab, cx),
+                model.read(cx).drop_refusal(),
+                tab.read(cx).apply_dialog_open(),
+                self.value_panel.read(cx).drafts_for(tab.entity_id()),
+            );
+            if let Some(reason) = reason {
+                kept.push((tab.read(cx).title(), reason));
+            } else if model.update(cx, |m, cx| m.drop_results(cx)) {
+                let pane = tab.read(cx).results_pane().clone();
+                pane.update(cx, |p, cx| p.reset_dropped(window, cx));
+            }
+        }
+        if let Some(text) = kept_results_notice(&kept) {
+            let kind = ui::NoticeKind::Info;
+            ui::notice(window, cx, ui::Notice { text, kind });
+        }
+    }
+
     // Removes the tabs `ids` still open with nothing active, so no closing tab is activated
     // (and connected) on the way, then activates `keep`, else the first tab left.
     fn remove_tabs(
@@ -9510,6 +9544,33 @@ fn running_detail(action: &str, titles: &[String]) -> Option<String> {
     ))
 }
 
+// Why Close other results keeps a tab's results, if it does: an open transaction first, then
+// the model's own refusal, then an apply dialog or value panel drafts still on screen.
+fn kept_reason(
+    txn: bool,
+    model: Option<&'static str>,
+    apply_dialog: bool,
+    drafts: usize,
+) -> Option<&'static str> {
+    if txn {
+        return Some("open transaction");
+    }
+    model
+        .or(apply_dialog.then_some("staged edits"))
+        .or((drafts > 0).then_some("unsaved value edits"))
+}
+
+// The notice naming each tab whose results were kept with its reason; None when none was.
+fn kept_results_notice(kept: &[(String, &str)]) -> Option<String> {
+    let named: Vec<String> = kept.iter().map(|(t, why)| format!("{t} ({why})")).collect();
+    let list = match named.as_slice() {
+        [] => return None,
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    };
+    Some(format!("Kept the results of {list}."))
+}
+
 // The question's sentence naming the downloads `action` cancels, each file name escaped: both
 // of two, else the first and a count of the rest.
 fn download_detail(action: &str, files: &[String]) -> Option<String> {
@@ -9897,9 +9958,54 @@ enum TrimStep {
 
 #[cfg(test)]
 mod tests {
-    use super::{ai_guidance_ask, listed_within};
+    use super::{ai_guidance_ask, kept_reason, kept_results_notice, listed_within};
     use dbento_core::Engine;
     use std::time::Duration;
+
+    #[test]
+    fn an_open_transaction_outranks_every_other_reason_to_keep_results() {
+        assert_eq!(kept_reason(false, None, false, 0), None);
+        assert_eq!(
+            kept_reason(true, Some("running"), true, 2),
+            Some("open transaction")
+        );
+        assert_eq!(
+            kept_reason(false, Some("running"), true, 2),
+            Some("running")
+        );
+        assert_eq!(kept_reason(false, None, true, 2), Some("staged edits"));
+        assert_eq!(
+            kept_reason(false, None, false, 1),
+            Some("unsaved value edits")
+        );
+    }
+
+    #[test]
+    fn the_kept_notice_names_every_kept_tab() {
+        assert_eq!(kept_results_notice(&[]), None);
+        let kept = |n: usize| {
+            [
+                ("A", "running"),
+                ("B", "staged edits"),
+                ("C", "open transaction"),
+            ][..n]
+                .iter()
+                .map(|(t, r)| ((*t).to_owned(), *r))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kept_results_notice(&kept(1)).as_deref(),
+            Some("Kept the results of A (running).")
+        );
+        assert_eq!(
+            kept_results_notice(&kept(2)).as_deref(),
+            Some("Kept the results of A (running) and B (staged edits).")
+        );
+        assert_eq!(
+            kept_results_notice(&kept(3)).as_deref(),
+            Some("Kept the results of A (running), B (staged edits) and C (open transaction).")
+        );
+    }
 
     #[test]
     fn a_mysql_unhide_note_says_what_the_grants_give_back() {

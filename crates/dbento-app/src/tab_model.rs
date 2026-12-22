@@ -1305,6 +1305,84 @@ impl TabModel {
         Ok(closing)
     }
 
+    /// Why `drop_results` would refuse, as the kept-tabs notice words it: a run, a parked
+    /// stream, an export or count, staged edits, a table still loading, or a key or object view.
+    pub fn drop_refusal(&self) -> Option<&'static str> {
+        if self.running() || self.settling {
+            Some("running")
+        } else if self.running {
+            // Parked on its first rows or at its cap: the stream is still open.
+            Some("result still open")
+        } else if self.export.is_some() {
+            Some("export running")
+        } else if self.counting().is_some() {
+            Some("count running")
+        } else if !self.edits.is_empty()
+            || self.save != SaveState::Idle
+            || self.applied.is_some()
+            || self.prompt.is_some()
+        {
+            Some("staged edits")
+        } else if self.target_pending.is_some() {
+            Some("loading its table")
+        } else if self.key_view.is_some()
+            || self.object_view.is_some()
+            || self.message_view.is_some()
+        {
+            Some("key or object view")
+        } else {
+            None
+        }
+    }
+
+    /// Drops every result of an idle tab, leaving it as if never run: the SQL, session and
+    /// history stay, and a table tab defers its target to the next run as a restored one does.
+    /// False, changing nothing, when `drop_refusal` names a reason.
+    pub fn drop_results(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.drop_refusal().is_some() {
+            return false;
+        }
+        let shown_error = self.error.is_some() && self.failure.is_none();
+        if self.results.is_empty() && self.browse.is_none() && !shown_error {
+            return true;
+        }
+        self.flush_history(cx);
+        // A new run id and fresh run make the pane drop its pick and start at the top.
+        self.run_id += 1;
+        self.fresh_runs += 1;
+        self.fresh_keeps = false;
+        self.results.clear();
+        self.started.clear();
+        self.cap = None;
+        self.notice = None;
+        self.kept.clear();
+        self.kept_check.clear();
+        self.clear_conflicts();
+        self.count_before = None;
+        self.count_carry = None;
+        self.banner = None;
+        self.append = None;
+        self.first_rows = None;
+        self.waited = None;
+        self.last_auto_y = 0.0;
+        self.auto_blocked = false;
+        self.edit_history.clear();
+        if self.failure.is_none() {
+            self.error = None;
+        }
+        if let Some(browse) = self.browse_settings()
+            && let Some(state) = self.browse.take()
+        {
+            self.deferred_target = Some((state.target().relation().clone(), browse));
+            self.not_editable = None;
+            self.filter_error = None;
+            self.stale = false;
+            self.announce_fresh = false;
+        }
+        cx.notify();
+        true
+    }
+
     /// Some when result `stmt` came from the tab's SQL in this connection epoch on the open,
     /// unfenced session, `whole_result_export` offers it, and no export or count is running.
     pub fn whole_export(&self, stmt: usize) -> Option<WholeExport> {
