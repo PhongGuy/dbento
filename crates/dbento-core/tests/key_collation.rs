@@ -169,6 +169,65 @@ async fn a_flagged_continuation_still_searches_the_key_index() {
     assert!(plan[0].starts_with("SEARCH main.t USING INDEX"), "{plan:?}");
 }
 
+/// The EXPLAIN QUERY PLAN detail lines of `sql`, read through a separate connection.
+fn plan(fx: &Fixture, sql: &str) -> Vec<String> {
+    let c = rusqlite::Connection::open(fx.db_path()).unwrap();
+    c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .unwrap()
+        .query_map([], |r| r.get(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+// A COLLATE on the column side of a row value keeps SQLite from searching the index with it.
+#[tokio::test]
+async fn a_composite_flagged_continuation_searches_the_key_index() {
+    let fx = sqlite_fixture(
+        "CREATE TABLE nc(a TEXT COLLATE NOCASE, b INTEGER, v INTEGER, \
+           PRIMARY KEY (a COLLATE BINARY, b)); \
+         WITH RECURSIVE r(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM r WHERE i < 20000) \
+           INSERT INTO nc SELECT (CASE WHEN i % 2 = 0 THEN 'A' ELSE 'a' END) \
+             || printf('%03d', i / 100), CASE WHEN i % 7 = 0 THEN NULL ELSE i END, i FROM r;",
+        "",
+    );
+    let t = fx.target("nc").await;
+    let mut s = fx.session(SessionOptions::default()).await;
+    let rows = typed_rows(
+        &mut s,
+        &browse_sql(&t, &Browse::default()).unwrap(),
+        Some(10_001),
+    )
+    .await;
+    let after = crate::support::paging::cursor(&t, rows.last().unwrap(), None).unwrap();
+    let sql = browse_sql(&t, &Browse::default().with_after(after)).unwrap();
+    for analyzed in [false, true] {
+        if analyzed {
+            rusqlite::Connection::open(fx.db_path())
+                .unwrap()
+                .execute_batch("ANALYZE")
+                .unwrap();
+        }
+        let lines = plan(&fx, &sql);
+        assert_eq!(lines.len(), 1, "analyzed {analyzed}: {lines:?}");
+        assert!(
+            lines[0].starts_with("SEARCH main.nc USING INDEX"),
+            "analyzed {analyzed}: {lines:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn numbers_in_a_flagged_composite_key_are_paged() {
+    let fx = sqlite_fixture(
+        "CREATE TABLE n(a COLLATE NOCASE, b INTEGER, v INTEGER, PRIMARY KEY (a COLLATE BINARY, b)); \
+         INSERT INTO n VALUES (-5, 1, 1), (-5, -2, 1), ('A', 1, 1), ('a', 1, 2), (-0.5, 3, 1), \
+           (X'41', 1, 1), (7, 4, 1), ('b', -9, 2), (-12, 0, 0);",
+        "",
+    );
+    page_every_way(&fx, "n", &["a", "b", "v"]).await;
+}
+
 #[tokio::test]
 async fn a_key_no_looser_than_its_index_keeps_its_sql() {
     for (column, key) in [
