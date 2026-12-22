@@ -1190,3 +1190,78 @@ fn sqlite_targets_outside_the_null_key_gate_keep_their_browse_text() {
         "SELECT rowid, *\nFROM main.t\nORDER BY a DESC, rowid DESC"
     );
 }
+
+/// A SQLite table keyed by a nullable `k` declared DESC, with `v`.
+fn lite_desc_key() -> EditTarget {
+    target(
+        Engine::Sqlite,
+        "main",
+        vec![
+            col("k", "INTEGER", true).with_key_desc(true),
+            col("v", "INTEGER", true),
+        ],
+        &["k"],
+        &[],
+    )
+}
+
+#[test]
+fn a_nullable_sqlite_key_breaks_ties_by_the_first_unshadowed_rowid_alias() {
+    assert_eq!(lite_keyed(&[("k", true)]).row_tiebreak(), Some("rowid"));
+    assert_eq!(
+        lite_keyed(&[("a", false), ("b", true)]).row_tiebreak(),
+        Some("rowid")
+    );
+    let shadow = |names: &[&str]| {
+        let mut columns = vec![col("k", "TEXT", true)];
+        columns.extend(names.iter().map(|n| col(n, "TEXT", true)));
+        target(Engine::Sqlite, "main", columns, &["k"], &[])
+    };
+    assert_eq!(shadow(&["RowId"]).row_tiebreak(), Some("_rowid_"));
+    assert_eq!(shadow(&["rowid", "_ROWID_"]).row_tiebreak(), Some("oid"));
+    assert_eq!(shadow(&["rowid", "_rowid_", "Oid"]).row_tiebreak(), None);
+    assert_eq!(lite_shadowed().row_tiebreak(), None);
+}
+
+#[test]
+fn targets_outside_the_null_key_gate_have_no_rowid_tiebreak() {
+    assert_eq!(lite_keyed(&[("k", false)]).row_tiebreak(), None);
+    assert_eq!(
+        lite_keyed(&[("a", false), ("b", false)]).row_tiebreak(),
+        None
+    );
+    assert_eq!(lite_flagged().row_tiebreak(), None);
+    let half_flagged = target(
+        Engine::Sqlite,
+        "main",
+        vec![
+            col("a", "TEXT", true),
+            col("b", "TEXT", false).with_key_binary(true),
+        ],
+        &["a", "b"],
+        &[],
+    );
+    assert_eq!(half_flagged.row_tiebreak(), None);
+    assert_eq!(lite_plain().row_tiebreak(), None);
+    assert_eq!(lite().row_tiebreak(), None);
+    for engine in [Engine::Postgres, Engine::Mysql] {
+        let t = target(
+            engine,
+            "s",
+            vec![col("k", "text", true), col("v", "int", true)],
+            &["k"],
+            &[],
+        );
+        assert_eq!(t.row_tiebreak(), None, "{engine:?}");
+    }
+}
+
+#[test]
+fn the_rowid_term_runs_the_way_the_key_index_walks() {
+    let ascending = lite_keyed(&[("k", true)]);
+    assert_eq!(ascending.row_dir(true), "DESC");
+    assert_eq!(ascending.row_dir(false), "ASC");
+    let descending = lite_desc_key();
+    assert_eq!(descending.row_dir(true), "ASC");
+    assert_eq!(descending.row_dir(false), "DESC");
+}

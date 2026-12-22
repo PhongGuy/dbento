@@ -18,6 +18,7 @@ pub struct EditColumn {
     editable: bool,
     insertable: bool,
     key_binary: bool,
+    key_desc: bool,
 }
 
 impl EditColumn {
@@ -28,6 +29,7 @@ impl EditColumn {
             editable,
             insertable: editable,
             key_binary: false,
+            key_desc: false,
         }
     }
 
@@ -68,6 +70,25 @@ impl EditColumn {
     /// comparison must name `COLLATE BINARY`. Only ever true on SQLite.
     pub(crate) fn key_binary(&self) -> bool {
         self.key_binary
+    }
+
+    /// The column with its key part declared DESC in the primary key index set to `on`.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the SQLite NULL-key browse order reads it next")
+    )]
+    pub(crate) fn with_key_desc(mut self, on: bool) -> Self {
+        self.key_desc = on;
+        self
+    }
+
+    /// Whether the column's part of the primary key index is declared DESC.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the SQLite NULL-key browse order reads it next")
+    )]
+    pub(crate) fn key_desc(&self) -> bool {
+        self.key_desc
     }
 }
 
@@ -223,6 +244,50 @@ impl EditTarget {
     /// and the sort column itself only when its collation could merge two keys.
     pub(crate) fn breaks_ties(&self, key: &str, sort: &str) -> bool {
         key != sort || self.column(key).is_some_and(EditColumn::key_binary)
+    }
+
+    /// The rowid alias that breaks ties between NULL keys: Some on a SQLite target with a stable key
+    /// where some key column is nullable, no key column has `key_binary`, and one of `rowid`,
+    /// `_rowid_`, `oid` (first wins) matches no column name, compared without regard to case.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the SQLite NULL-key browse order reads it next")
+    )]
+    pub(crate) fn row_tiebreak(&self) -> Option<&'static str> {
+        // A keyless table's identity is the rowid itself, not a column, so it never gates in.
+        let keys = || self.identity.iter().filter_map(|k| self.column(k));
+        let gated = self.engine == Engine::Sqlite
+            && self.stable_key()
+            && keys().any(|c| c.meta().nullable())
+            && !keys().any(EditColumn::key_binary);
+        if !gated {
+            return None;
+        }
+        ["rowid", "_rowid_", "oid"].into_iter().find(|a| {
+            !self
+                .columns
+                .iter()
+                .any(|c| c.name().eq_ignore_ascii_case(a))
+        })
+    }
+
+    /// The rowid term's direction in a browse running `descending`: "ASC" when `descending`
+    /// equals the leading key column's `key_desc`, else "DESC", so the key index walks it in order.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the SQLite NULL-key browse order reads it next")
+    )]
+    pub(crate) fn row_dir(&self, descending: bool) -> &'static str {
+        let leading_desc = self
+            .identity
+            .first()
+            .and_then(|k| self.column(k))
+            .is_some_and(EditColumn::key_desc);
+        if descending == leading_desc {
+            "ASC"
+        } else {
+            "DESC"
+        }
     }
 
     /// Whether rows can be identified, and so edited.
