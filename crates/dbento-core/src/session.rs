@@ -94,7 +94,7 @@ pub struct SessionOptions {
     /// A test seam: the one nameserver a MongoDB `mongodb+srv` uri is resolved against.
     #[doc(hidden)]
     pub mongo_dns: Option<std::net::SocketAddr>,
-    /// A test seam: shorter bounds for a SQLite, DuckDB, SurrealDB or libSQL session.
+    /// A test seam: shorter bounds for a SQLite, DuckDB, SurrealDB, MongoDB or libSQL session.
     #[doc(hidden)]
     pub bounds: TestBounds,
 }
@@ -116,8 +116,8 @@ impl AiLogin {
     }
 }
 
-/// Bounds that tests cannot wait out (SQLite, DuckDB's drain, SurrealDB, libSQL), and DuckDB's
-/// switch for its transaction probe; `None` keeps the real bound.
+/// Bounds that tests cannot wait out (SQLite, DuckDB's and MongoDB's drain, SurrealDB, libSQL),
+/// and DuckDB's switch for its transaction probe; `None` keeps the real bound.
 #[doc(hidden)]
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default)]
@@ -848,8 +848,8 @@ pub(crate) struct ConnectParams<'a> {
     pub(crate) trusted_sql: bool,
     /// See [`SessionOptions::untrusted_file`]. Only SQLite reads it.
     pub(crate) untrusted_file: bool,
-    /// See [`SessionOptions::bounds`]. Only SQLite, SurrealDB, libSQL and DuckDB (its drain
-    /// and probe switch) read it.
+    /// See [`SessionOptions::bounds`]. Only SQLite, SurrealDB, libSQL, MongoDB (its drain)
+    /// and DuckDB (its drain and probe switch) read it.
     pub(crate) bounds: TestBounds,
     /// The workspace folder, which relative certificate paths in a MongoDB `uri` resolve from.
     #[cfg_attr(not(feature = "mongodb"), allow(dead_code))] // only MongoDB reads it
@@ -1802,7 +1802,10 @@ impl Session {
     /// the connection, so this returns [`ExecuteError::SessionClosed`], its fate unknown.
     /// SurrealDB reports its failure, or the stop that ended it, here once: it stops a dropped
     /// read, and lets a dropped write run on under the cap.
-    /// Postgres, MongoDB and libSQL before the head do not yet report it, and SQL
+    /// MongoDB runs a dropped, cancelled or timed-out write on in a task and reports its failure
+    /// here once; past the cap it closes the session and returns
+    /// [`ExecuteError::SessionClosed`], its fate unknown.
+    /// Postgres and libSQL before the head do not yet report it, and SQL
     /// Server waits on it past the cap.
     /// A caller that runs a second script on a session settles between them, since a stop
     /// kept for a dropped SQL Server script is otherwise answered for the next one.
@@ -2806,6 +2809,7 @@ impl<'a> Pending<'a> {
     /// lets a write finish. On SQLite and DuckDB a dropped write's failure before it applied
     /// is kept for [`Session::settle`] or [`Session::close`]. SurrealDB stops a dropped read
     /// and keeps a dropped write's failure the same way, the write running on under the cap.
+    /// MongoDB lets a dropped write run on and keeps its failure the same way.
     pub async fn execute(self, limits: Limits) -> Result<ResultStream<'a>, ExecuteError> {
         let (columns, stream) = match &mut *self.script {
             ScriptInner::Sqlite(s) => {

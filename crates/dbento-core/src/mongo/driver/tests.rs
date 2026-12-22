@@ -174,13 +174,7 @@ async fn lost_server() -> MongoDriver {
             version: (8, 0, 0),
         },
         uri_database: "test".to_owned(),
-        shared: Arc::new(Shared {
-            database: Mutex::new("test".to_owned()),
-            enforcement: None,
-            timeout: None,
-            closed: AtomicBool::new(false),
-            settings_changed: AtomicBool::new(false),
-        }),
+        shared: Arc::new(Shared::new("test".to_owned(), None, None, DRAIN_CAP)),
         cancel: Arc::new(MongoCancel::new()),
     }
 }
@@ -216,6 +210,22 @@ async fn a_write_that_loses_the_server_closes_the_session() {
     ));
 }
 
+// The lost server was reported by the write itself, so close has nothing left to report.
+#[tokio::test]
+async fn closing_after_a_lost_server_was_reported_is_ok() {
+    let mut driver = lost_server().await;
+    let mut script = driver.start_script("db.t.insertOne({a: 1})");
+    MongoDriver::prepare_next(&mut script)
+        .await
+        .unwrap()
+        .unwrap();
+    let failure = MongoDriver::execute(&mut script, Limits::default())
+        .await
+        .err();
+    assert!(matches!(failure, Some(ExecuteError::SessionClosed)));
+    assert!(driver.close().await.is_ok());
+}
+
 // Cancelled before it is sent, so the dead server never answers and the session stays open.
 #[tokio::test]
 async fn an_unspent_cancel_stops_a_write_before_it_is_sent() {
@@ -231,6 +241,65 @@ async fn an_unspent_cancel_stops_a_write_before_it_is_sent() {
         .err();
     assert!(matches!(failure, Some(ExecuteError::Cancelled)));
     assert!(driver.settle().await.is_ok());
+}
+
+/// Starts `step` as a statement of `writes` and stops waiting on it after 20 ms.
+async fn dropped(
+    shared: &Shared,
+    writes: Writes,
+    step: impl Future<Output = Result<(), ExecuteError>> + Send + 'static,
+) {
+    let waited = tokio::time::timeout(Duration::from_millis(20), shared.first_step(writes, step));
+    assert!(waited.await.is_err(), "the step answered within 20 ms");
+}
+
+#[tokio::test]
+async fn a_dropped_writes_failure_is_owed_once() {
+    let shared = Shared::new("test".to_owned(), None, None, Duration::from_secs(5));
+    dropped(&shared, Writes::Yes, async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Err(ExecuteError::database("11000", "duplicate key"))
+    })
+    .await;
+    assert!(
+        shared.take_owed().is_none(),
+        "nothing is owed while it runs"
+    );
+    shared.drain().await.unwrap();
+    assert!(matches!(
+        shared.take_owed(),
+        Some(ExecuteError::Database { code, .. }) if code == "11000"
+    ));
+    assert!(shared.take_owed().is_none(), "taken once");
+    shared.drain().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_dropped_write_past_the_drain_bound_closes_the_session() {
+    let shared = Shared::new("test".to_owned(), None, None, Duration::from_millis(50));
+    dropped(&shared, Writes::Unknown, async {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        Ok(())
+    })
+    .await;
+    assert!(matches!(
+        shared.drain().await,
+        Err(ExecuteError::SessionClosed)
+    ));
+    assert!(shared.closed.load(Ordering::Relaxed));
+    assert!(shared.take_owed().is_none());
+}
+
+#[tokio::test]
+async fn a_dropped_read_is_not_kept() {
+    let shared = Shared::new("test".to_owned(), None, None, Duration::from_secs(5));
+    dropped(&shared, Writes::No, async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Err(ExecuteError::database("x", "nobody reads this"))
+    })
+    .await;
+    shared.drain().await.unwrap();
+    assert!(shared.take_owed().is_none());
 }
 
 fn method_op(src: &str) -> MongoOp {
