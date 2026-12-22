@@ -739,8 +739,8 @@ fn worker(
     requests: std_mpsc::Receiver<Request>,
 ) {
     // The handler is installed once here, since installing needs the connection mutably and
-    // a script's statements borrow it for the whole script. A bare `count(*)` over a table runs as one
-    // opcode the handler never sees, so a stop lands only after it.
+    // a script's statements borrow it for the whole script. A bare `count(*)` over a table
+    // runs as one opcode the handler never sees, so a stop lands only after it.
     let armed = Armed::default();
     let (slot, stop_cancel) = (Arc::clone(&armed), Arc::clone(cancel));
     let _ = conn.progress_handler(
