@@ -635,11 +635,8 @@ enum Leftover {
 enum Fate {
     /// It may write, so its reply is read under the cap and its error kept for the caller.
     Write,
-    /// It cannot write; `cancel` when cancelling it fails no block of the user's.
-    #[expect(
-        dead_code,
-        reason = "a dropped read keeps the truncated handling for now"
-    )]
+    /// It cannot write, so its reply is read quietly; `cancel` when cancelling it fails no
+    /// block of the user's.
     Read { cancel: bool },
 }
 
@@ -648,7 +645,8 @@ impl Leftover {
     fn abortable(self) -> bool {
         match self {
             Leftover::Truncated { abortable } => abortable,
-            Leftover::Unanswered(Fate::Write | Fate::Read { .. }) => false,
+            Leftover::Unanswered(Fate::Read { .. }) => true,
+            Leftover::Unanswered(Fate::Write) => false,
         }
     }
 }
@@ -702,7 +700,8 @@ async fn settle_owed(
         let mut o = owed.lock().unwrap_or_else(PoisonError::into_inner);
         (o.leftover.take(), o.request_running)
     };
-    let abortable = leftover.as_ref().is_some_and(|u| u.kind.abortable());
+    let kind = leftover.as_ref().map(|u| u.kind);
+    let abortable = kind.is_some_and(Leftover::abortable);
     // A dropped explain may still be running: stop it, and let the cancel land before the close.
     if running {
         cancel.cancel();
@@ -710,6 +709,12 @@ async fn settle_owed(
         owed.lock()
             .unwrap_or_else(PoisonError::into_inner)
             .request_running = false;
+    }
+    // An unanswered read is stopped before its reply is read when that fails no block of the
+    // user's; nothing else has been sent yet, so the cancel cannot reach a later statement.
+    if let Some(Leftover::Unanswered(Fate::Read { cancel: true })) = kind {
+        cancel.cancel();
+        cancel.spend().await;
     }
     let mut drain_error = None;
     if let Some(Unread { mut rows, .. }) = leftover {
@@ -740,6 +745,8 @@ async fn settle_owed(
         return Err(ExecuteError::SessionClosed);
     }
     match drain_error {
+        // A dropped read's failure is never reported.
+        Some(_) if matches!(kind, Some(Leftover::Unanswered(Fate::Read { .. }))) => Ok(()),
         Some(e) if !abortable => {
             owed.lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -998,6 +1005,9 @@ pub(crate) struct PgStream {
     abort: AbortHandle,
     /// Set once the first answer arrives; until then a drop leaves the reply owed.
     answered: bool,
+    /// Cancelling the statement fails no block of the user's: it runs in the read-only wrapper
+    /// or in autocommit.
+    cancel_safe: bool,
     close_on_truncate: bool,
     abortable: bool,
     /// The statement's text as sent, which an error's position counts into.
@@ -1356,6 +1366,13 @@ impl Driver for PgDriver {
             None => script.client.simple_query_raw(&sql).await,
         };
         let piece = bound.map(|b| b.piece);
+        let cancel_safe = script
+            .owed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .block
+            == Block::ReadOnly
+            || block_state(&script.client) == TxnState::Idle;
         let rows = match sent {
             Ok(rows) => Box::pin(rows),
             Err(e) => {
@@ -1379,6 +1396,7 @@ impl Driver for PgDriver {
             cancel: Arc::clone(&script.cancel),
             abort: script.close.clone(),
             answered: false,
+            cancel_safe,
             close_on_truncate: false,
             abortable: script.current_abortable,
             sql,
@@ -1426,7 +1444,8 @@ impl Driver for PgDriver {
                 Some(Ok(_)) => {}
                 Some(Err(e)) => {
                     stream.rows = None;
-                    return Err(stream.fail(e).await);
+                    let keep = !stream.abortable;
+                    return Err(stream.fail(e, keep).await);
                 }
                 None => {
                     stream.rows = None;
@@ -1500,7 +1519,7 @@ impl Driver for PgDriver {
                 Some(Ok(_)) => {}
                 Some(Err(e)) => {
                     stream.rows = None;
-                    return Err(stream.fail(e).await);
+                    return Err(stream.fail(e, false).await);
                 }
             }
         }
@@ -2096,14 +2115,14 @@ impl PgStream {
             self.abort.abort();
             return;
         }
-        // A read dropped before its first answer owes nothing: its reply is discarded.
-        if !self.answered && self.abortable {
-            return;
-        }
         let kind = if self.answered {
             Leftover::Truncated {
                 abortable: self.abortable,
             }
+        } else if self.abortable {
+            Leftover::Unanswered(Fate::Read {
+                cancel: self.cancel_safe,
+            })
         } else {
             Leftover::Unanswered(Fate::Write)
         };
@@ -2118,16 +2137,45 @@ impl PgStream {
     }
 
     /// The statement's error, after its wrapper has ended; a failed ending has already
-    /// closed the session, so the next request reports that.
-    async fn fail(&self, e: tokio_postgres::Error) -> ExecuteError {
+    /// closed the session, so the next request reports that. With `keep`, a drop during the
+    /// wait leaves the error unreported for `close` or `Session::settle`.
+    async fn fail(&self, e: tokio_postgres::Error, keep: bool) -> ExecuteError {
         let answered = e.as_db_error().is_some();
         let err = map_position(
             execute_error(e, &self.cancel, Some(&self.sql)),
             self.piece.as_ref(),
         );
+        let held = HeldError {
+            owed: keep.then_some(&self.owed),
+            err: Some(err),
+        };
         let _ = self.settle().await;
         await_ready(&self.client, answered).await;
-        err
+        held.release()
+    }
+}
+
+/// A statement's error held across the waits that end its wrapper. Dropped before `release`,
+/// it puts the error into the session's unreported slot when `owed` is set.
+struct HeldError<'a> {
+    owed: Option<&'a SharedOwed>,
+    err: Option<ExecuteError>,
+}
+
+impl HeldError<'_> {
+    fn release(mut self) -> ExecuteError {
+        self.err.take().unwrap_or(ExecuteError::SessionClosed)
+    }
+}
+
+impl Drop for HeldError<'_> {
+    fn drop(&mut self) {
+        if let (Some(owed), Some(e)) = (self.owed, self.err.take()) {
+            owed.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .unreported
+                .get_or_insert(e);
+        }
     }
 }
 

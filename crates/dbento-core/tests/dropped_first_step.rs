@@ -70,10 +70,39 @@ async fn first_cell(s: &mut Session, sql: &str) -> crate::support::Cell {
 mod postgres {
     use super::*;
     use crate::support::{PgFixture, collect, pg_fixture};
-    use dbento_core::{SessionOptions, TxnError, TxnState};
+    use dbento_core::{OnTruncate, SessionOptions, TxnError, TxnState};
 
     /// The holder's open insert of `(1, 'holder')`, which the session's insert of key 1 waits on.
     const HOLD_KEY: &str = "BEGIN; INSERT INTO t VALUES (1, 'holder')";
+
+    /// The holder's advisory lock, which `GATED_READ` waits on. A table lock would block the
+    /// read's prepare as well, before its execute could be dropped.
+    const HOLD_ADVISORY: &str = "SELECT pg_advisory_lock(42)";
+    const GATED_READ: &str = "SELECT pg_advisory_xact_lock_shared(42)";
+
+    fn read_only() -> SessionOptions {
+        let mut opts = SessionOptions::default();
+        opts.force_read_only = true;
+        opts
+    }
+
+    /// Waits until the backend `pid` is waiting on a lock.
+    async fn waiting_on_a_lock(fx: &PgFixture, pid: &str) -> bool {
+        let probe = format!(
+            "SELECT count(*)::text FROM pg_stat_activity WHERE pid = {pid} AND wait_event_type = 'Lock'"
+        );
+        until(|| async { fx.db.scalar(&probe).await.as_deref() == Some("1") }).await
+    }
+
+    /// Waits until the backend `pid` sits idle outside any transaction and holds no advisory lock.
+    async fn idle_and_unlocked(fx: &PgFixture, pid: &str) -> bool {
+        let probe = format!(
+            "SELECT (count(*) FILTER (WHERE a.state = 'idle'))::text || ',' || \
+             (SELECT count(*) FROM pg_locks l WHERE l.pid = {pid} AND l.locktype = 'advisory')::text \
+             FROM pg_stat_activity a WHERE a.pid = {pid}"
+        );
+        until(|| async { fx.db.scalar(&probe).await.as_deref() == Some("1,0") }).await
+    }
 
     /// A session whose statements on `t` wait on a second connection's open transaction.
     struct Held {
@@ -116,6 +145,85 @@ mod postgres {
         fx.db
             .scalar("SELECT string_agg(v, ',' ORDER BY k) FROM t")
             .await
+    }
+
+    /// A read-only session's read, dropped while it waits on the holder, which then cancels
+    /// it, so the read ends in an error nobody may report.
+    async fn dropped_read_that_fails(limits: Limits) -> (PgFixture, Session, String) {
+        let Held {
+            fx,
+            holder,
+            mut s,
+            pid,
+        } = behind_a_holder(read_only(), HOLD_ADVISORY).await;
+        abandon_with(&mut s, GATED_READ, limits).await;
+        assert!(waiting_on_a_lock(&fx, &pid).await, "the read never waited");
+        holder
+            .batch_execute(&format!(
+                "SELECT pg_cancel_backend({pid}); SELECT pg_advisory_unlock(42)"
+            ))
+            .await
+            .unwrap();
+        (fx, s, pid)
+    }
+
+    #[tokio::test]
+    async fn a_dropped_read_on_a_read_only_session_stays_quiet() {
+        let (fx, mut s, pid) = dropped_read_that_fails(Limits::default()).await;
+        settled(&mut s).await.unwrap();
+        settled(&mut s).await.unwrap();
+        assert_eq!(first_cell(&mut s, "SELECT 1::text").await, text("1"));
+        assert!(
+            idle_and_unlocked(&fx, &pid).await,
+            "the session is not idle"
+        );
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_dropped_slow_read_is_cancelled() {
+        let fx = pg_fixture("").await;
+        let mut s = fx.session(read_only()).await;
+        abandon(&mut s, "SELECT pg_sleep(30)").await;
+        let r = tokio::time::timeout(Duration::from_secs(5), s.settle()).await;
+        assert!(matches!(r, Ok(Ok(()))), "{r:?}");
+        assert_eq!(first_cell(&mut s, "SELECT 1::text").await, text("1"));
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_dropped_read_inside_a_transaction_is_not_cancelled() {
+        let Held {
+            fx,
+            holder,
+            mut s,
+            pid,
+        } = behind_a_holder(SessionOptions::default(), HOLD_ADVISORY).await;
+        s.begin().await.unwrap();
+        abandon(&mut s, GATED_READ).await;
+        assert!(waiting_on_a_lock(&fx, &pid).await, "the read never waited");
+        holder
+            .batch_execute("SELECT pg_advisory_unlock(42)")
+            .await
+            .unwrap();
+        assert!(
+            not_active(&fx, &pid).await,
+            "the session's read never ended"
+        );
+        settled(&mut s).await.unwrap();
+        assert_eq!(s.transaction_state(), TxnState::Open);
+        s.rollback().await.unwrap();
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_dropped_read_under_close_keeps_the_session() {
+        let mut limits = Limits::default();
+        limits.on_truncate = OnTruncate::Close;
+        let (_fx, mut s, _pid) = dropped_read_that_fails(limits).await;
+        settled(&mut s).await.unwrap();
+        assert_eq!(first_cell(&mut s, "SELECT 1::text").await, text("1"));
+        closed(s).await.unwrap();
     }
 
     /// A second connection holds an uncommitted `(1, 'holder')`, so the session's insert of
