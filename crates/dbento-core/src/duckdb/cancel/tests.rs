@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use super::{DuckCancel, Interrupt, Stop, WorkerGuard};
+use crate::session::ExecuteError;
 
 /// An interrupt that only counts how often it fired.
 fn counter() -> (Arc<AtomicUsize>, Interrupt) {
@@ -225,4 +226,80 @@ fn a_worker_that_panics_still_ends_its_statement_and_the_watchdog() {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[test]
+fn a_cap_cut_reads_as_stopped_at_the_drain_cap() {
+    assert!(matches!(
+        ExecuteError::from(Stop::Capped),
+        ExecuteError::StoppedAtDrainCap
+    ));
+    let c = guard();
+    let (n, interrupt) = counter();
+    let g = c.next_generation();
+    c.begin(g, None, interrupt).unwrap();
+    c.cut_at_cap();
+    assert_eq!(c.stopped(), Some(Stop::Capped));
+    assert!(count(&n) >= 1, "the cut fires as a cancel does");
+    assert_eq!(c.end(), Some(Stop::Capped));
+    c.shut();
+}
+
+#[test]
+fn an_earlier_stop_is_kept_over_a_later_cap_cut() {
+    let c = guard();
+    let (_, interrupt) = counter();
+    let g = c.next_generation();
+    c.begin(g, None, Arc::clone(&interrupt)).unwrap();
+    c.cancel();
+    c.cut_at_cap();
+    assert_eq!(c.end(), Some(Stop::Cancelled));
+
+    let g = c.next_generation();
+    let started = Instant::now();
+    c.begin(g, Some(started), Arc::clone(&interrupt)).unwrap();
+    while c.stopped().is_none() && started.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    c.cut_at_cap();
+    assert_eq!(c.end(), Some(Stop::Timeout));
+
+    // A cancel that reached a statement before it began is kept too.
+    let g = c.next_generation();
+    c.cancel();
+    c.cut_at_cap();
+    assert_eq!(c.begin(g, None, interrupt), Err(Stop::Cancelled));
+    c.shut();
+}
+
+#[test]
+fn a_cap_cut_before_begin_is_answered_by_begin() {
+    let c = guard();
+    let (n, interrupt) = counter();
+    let g = c.next_generation();
+    c.cut_at_cap();
+    assert_eq!(c.begin(g, None, interrupt), Err(Stop::Capped));
+    assert_eq!(count(&n), 0);
+    c.shut();
+}
+
+#[test]
+fn a_later_generations_cancel_stays_a_cancel_after_a_cap_cut() {
+    let c = guard();
+    let (_, interrupt) = counter();
+    let first = c.next_generation();
+    c.begin(first, None, Arc::clone(&interrupt)).unwrap();
+    c.cut_at_cap();
+    assert_eq!(c.end(), Some(Stop::Capped));
+    let second = c.next_generation();
+    c.cancel();
+    assert_eq!(
+        c.begin(second, None, Arc::clone(&interrupt)),
+        Err(Stop::Cancelled)
+    );
+    let third = c.next_generation();
+    c.begin(third, None, interrupt).unwrap();
+    c.cancel();
+    assert_eq!(c.end(), Some(Stop::Cancelled));
+    c.shut();
 }

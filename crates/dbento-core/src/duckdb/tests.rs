@@ -29,6 +29,7 @@ fn driver_whose_worker_dies_mid_job() -> DuckDriver {
         shared,
         cancel: DuckCancel::start(Duration::from_secs(3600)).unwrap(),
         timeout: None,
+        drain: crate::session::DRAIN_CAP,
         opened_on: None,
     }
 }

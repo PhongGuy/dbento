@@ -18,6 +18,9 @@ use rusqlite::{Batch, Connection, ErrorCode, OpenFlags, Row, Statement, params_f
 use tokio::sync::{mpsc, oneshot};
 
 use crate::classify::{counts_rows, sqlite_classification};
+use crate::first_step::{
+    FirstReply, FirstStep, StepFailed, Unreported, fail_first, owe, take_unreported,
+};
 use crate::introspect::{
     ColumnMeta, IntrospectError, RELATION_CAP, Relation, RelationKind, RelationList, RelationRef,
     SchemaInfo, capped, quote_ident,
@@ -87,61 +90,6 @@ impl Ctl {
     }
 }
 
-/// A first step's failure, marked when its statement may write: a dropped caller's write
-/// failure is kept for `settle`, a dropped read's never is.
-struct StepFailed {
-    error: ExecuteError,
-    writes: bool,
-}
-
-impl StepFailed {
-    fn read(error: ExecuteError) -> Self {
-        StepFailed {
-            error,
-            writes: false,
-        }
-    }
-}
-
-/// The worker's answer to `Execute`: the result's columns, or its first step's failure.
-type FirstReply = oneshot::Sender<Result<Vec<ColumnInfo>, StepFailed>>;
-
-/// Answers a first step's failure; a write's failure that nobody is left to read is kept.
-fn fail_first(reply: FirstReply, failed: StepFailed, unreported: &Unreported) {
-    if let Err(Err(StepFailed {
-        error,
-        writes: true,
-    })) = reply.send(Err(failed))
-    {
-        owe(unreported, error);
-    }
-}
-
-/// The execute side of the first step's answer. Dropped before it is read, it closes the
-/// channel first, so the worker's later send fails and keeps the error itself; a write's
-/// failure that arrived before the close is kept here.
-struct FirstStep {
-    wait: oneshot::Receiver<Result<Vec<ColumnInfo>, StepFailed>>,
-    unreported: Unreported,
-    read: bool,
-}
-
-impl Drop for FirstStep {
-    fn drop(&mut self) {
-        if self.read {
-            return;
-        }
-        self.wait.close();
-        if let Ok(Err(StepFailed {
-            error,
-            writes: true,
-        })) = self.wait.try_recv()
-        {
-            owe(&self.unreported, error);
-        }
-    }
-}
-
 pub(crate) enum Event {
     Batch(ResultBatch),
     Done(Outcome),
@@ -202,9 +150,6 @@ impl SqliteCancel {
     }
 }
 
-/// A dropped write's failed commit that no caller has reported; `settle` or `close` does.
-type Unreported = Arc<Mutex<Option<ExecuteError>>>;
-
 /// What stops the running statement, which the connection's one progress handler polls.
 /// Empty between statements, so nothing else is ever interrupted.
 type Armed = Arc<Mutex<Option<Arming>>>;
@@ -226,22 +171,6 @@ impl Arming {
                 .as_ref()
                 .is_some_and(|d| d.load(Ordering::SeqCst))
     }
-}
-
-/// Keeps a dropped write's failure for the session to report, unless an earlier one is kept.
-fn owe(unreported: &Unreported, e: ExecuteError) {
-    unreported
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get_or_insert(e);
-}
-
-/// Takes the dropped write's failed commit no caller has reported yet.
-fn take_unreported(unreported: &Unreported) -> Option<ExecuteError> {
-    unreported
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take()
 }
 
 /// `conn`'s transaction state, published before anything that tells a caller a statement
@@ -429,16 +358,7 @@ impl Driver for SqliteDriver {
             parked: false,
             dropped,
         };
-        let mut first = FirstStep {
-            wait,
-            unreported: Arc::clone(&script.unreported),
-            read: false,
-        };
-        let answer = (&mut first.wait).await;
-        first.read = true;
-        let columns = answer
-            .map_err(|_| ExecuteError::SessionClosed)?
-            .map_err(|f| f.error)?;
+        let columns = FirstStep::new(wait, &script.unreported).answer().await?;
         Ok((columns, stream))
     }
 
