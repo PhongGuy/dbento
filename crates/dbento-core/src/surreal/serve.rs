@@ -680,7 +680,7 @@ impl Served {
                         error: Some(e),
                         ..
                     } if run.orphaned
-                        && index >= run.index
+                        && (run.index..run.expected).contains(&index)
                         && run.orphan_error.is_none()
                         && !e.undone() =>
                     {
@@ -746,7 +746,8 @@ impl Served {
     }
 
     // Nobody reads the rest: a read is stopped, since nothing it does is wanted, and a unit that
-    // may write runs on, because stopping it would stop the write.
+    // may write runs on under the drain bound, because stopping it would stop the write; its own
+    // failure, its stop or the socket's close is still kept for `settle`.
     async fn abandon(&mut self, run: &mut Run) {
         if run.ended {
             return;
@@ -754,20 +755,9 @@ impl Served {
         if run.writes == Writes::No {
             self.give_up(run);
         } else {
-            self.read_past(run, None).await;
-        }
-    }
-
-    // The caller left before this result's next answer: a read stops, and a write runs on under
-    // the drain bound, so its own failure or stop is still kept for `settle`.
-    async fn orphaned(&mut self, run: &mut Run) -> After {
-        if run.writes == Writes::No {
-            self.give_up(run);
-        } else {
             run.orphaned = true;
             self.read_past(run, None).await;
         }
-        After::Stop
     }
 
     // Stops the stream and throws away its frames, so nothing unread, such as the reply to the
@@ -857,7 +847,7 @@ impl Served {
             let frame = tokio::select! {
                 biased;
                 frame = self.frame(run) => frame,
-                () = out.closed() => return self.orphaned(run).await,
+                () = out.closed() => return self.dropped(run).await,
             };
             match frame {
                 Frame::Rows {
@@ -949,7 +939,7 @@ impl Served {
             let frame = tokio::select! {
                 biased;
                 frame = self.frame(run) => frame,
-                () = out.closed() => return self.orphaned(run).await,
+                () = out.closed() => return self.dropped(run).await,
             };
             match frame {
                 Frame::Rows { index, values, .. } if index == run.index => rows.extend(values),
@@ -989,7 +979,7 @@ impl Served {
         }
     }
 
-    // The caller dropped the stream mid-result.
+    // The caller dropped the execute or the stream mid-result.
     async fn dropped(&mut self, run: &mut Run) -> After {
         self.abandon(run).await;
         After::Stop
