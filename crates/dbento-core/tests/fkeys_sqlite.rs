@@ -479,3 +479,25 @@ async fn a_referencing_filter_finds_exactly_the_rows_sqlite_says_refer_to_the_pa
     }
     assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
+
+#[tokio::test]
+async fn a_sqlite_target_reads_each_columns_declared_collation() {
+    let fx = sqlite_fixture(
+        "CREATE TABLE t(a TEXT, b TEXT COLLATE NOCASE, c COLLATE rtrim, d TEXT COLLATE BINARY, \
+         e INTEGER PRIMARY KEY, g TEXT COLLATE NOCASE GENERATED ALWAYS AS (b) VIRTUAL); \
+         CREATE VIEW v AS SELECT b FROM t; CREATE VIRTUAL TABLE f USING fts5(x);",
+        "",
+    );
+    let t = fx.target("t").await;
+    let coll = |c: &str| t.column(c).unwrap().collation().map(str::to_owned);
+    assert_eq!(coll("a"), None);
+    assert_eq!(coll("b").as_deref(), Some("NOCASE"));
+    assert_eq!(coll("c").as_deref(), Some("rtrim"));
+    assert_eq!(coll("d"), None);
+    assert_eq!(coll("e"), None);
+    assert_eq!(coll("g").as_deref(), Some("NOCASE"));
+    let v = fx.target("v").await;
+    assert_eq!(v.column("b").unwrap().collation(), None);
+    let f = fx.target("f").await;
+    assert_eq!(f.column("x").unwrap().collation(), None);
+}
