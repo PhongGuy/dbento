@@ -2,7 +2,8 @@
 //!
 //! The command runs as `<shell> -c "exec <cmd>"` leading its own process group, so a stop
 //! reaches everything it started. One reaper thread owns the child and publishes its exit; a
-//! process-wide registry of live groups lets [`stop_all`] end them all on quit.
+//! process-wide registry of live groups lets [`stop_all`] end them all on quit; a proxy is
+//! registered under the same lock hold that forks it, so no stop can miss one.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -49,6 +50,15 @@ pub(crate) static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new
 /// the drain lag the reaper on purpose. Set only under `SERIAL`.
 #[cfg(test)]
 static DRAIN_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A pause, in milliseconds, [`spawn`] takes right after the fork, so a test can land a stop
+/// inside that window. Set only under `SERIAL`.
+#[cfg(test)]
+static FORK_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Makes [`spawn`]'s pipe conversion fail, so a test can reach that failure path.
+#[cfg(test)]
+static FAIL_CONVERT: AtomicBool = AtomicBool::new(false);
 
 /// A running ProxyCommand as one byte stream: its stdout to read, its stdin to write.
 pub(crate) struct ProxyStream {
@@ -250,11 +260,6 @@ pub(crate) fn spawn(
     home: &Path,
 ) -> Result<(ProxyStream, Arc<ProxyReport>), String> {
     let fail = |e: &dyn Display| format!("ProxyCommand `{command}` could not start: {e}");
-    let closed = || format!("ProxyCommand `{command}` was not started: Dbento is shutting down");
-    // Checked before the fork, so nothing starts once a stop has begun.
-    if locked(&LIVE).closed {
-        return Err(closed());
-    }
     let mut cmd = Command::new(shell);
     cmd.arg("-c")
         .arg(format!("exec {command}"))
@@ -263,22 +268,6 @@ pub(crate) fn spawn(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    let mut child = cmd.spawn().map_err(|e| fail(&e))?;
-    let pgid = child.id();
-    let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
-    let (Some(stdin), Some(stdout), Some(stderr)) = pipes else {
-        abandon(child);
-        return Err(fail(&"its pipes did not open"));
-    };
-    let converted =
-        ChildStdin::from_std(stdin).and_then(|i| ChildStdout::from_std(stdout).map(|o| (i, o)));
-    let (stdin, stdout) = match converted {
-        Ok(pair) => pair,
-        Err(e) => {
-            abandon(child);
-            return Err(fail(&e));
-        }
-    };
     let report = Arc::new(ProxyReport {
         command: command.to_owned(),
         stderr: Mutex::default(),
@@ -286,18 +275,48 @@ pub(crate) fn spawn(
         status: OnceLock::new(),
         signalled: AtomicBool::new(false),
     });
-    // Registered before the reaper starts, so its removal always follows this insert. A stop
-    // that closed the registry since the check above has already taken its snapshot, so this
-    // child would escape it: abandon it instead.
-    {
+    // The check, the fork and the insert share one hold of the lock, so a proxy is either never
+    // forked (a stop came first) or registered before any stop can take its snapshot.
+    let mut child = {
         let mut registry = locked(&LIVE);
         if registry.closed {
-            drop(registry);
-            abandon(child);
-            return Err(closed());
+            return Err(format!(
+                "ProxyCommand `{command}` was not started: Dbento is shutting down"
+            ));
         }
-        registry.live.insert(pgid, Arc::clone(&report));
-    }
+        let child = cmd.spawn().map_err(|e| fail(&e))?;
+        #[cfg(test)]
+        thread::sleep(Duration::from_millis(FORK_DELAY_MS.load(Ordering::SeqCst)));
+        registry.live.insert(child.id(), Arc::clone(&report));
+        child
+    };
+    let pgid = child.id();
+    // A child that cannot be used is killed before it leaves the registry, so a stop never
+    // loses sight of a live group.
+    let give_up = |child: Child, why: &dyn Display| {
+        abandon(child);
+        locked(&LIVE).live.remove(&pgid);
+        fail(why)
+    };
+    let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let (Some(stdin), Some(stdout), Some(stderr)) = pipes else {
+        return Err(give_up(child, &"its pipes did not open"));
+    };
+    let converted =
+        ChildStdin::from_std(stdin).and_then(|i| ChildStdout::from_std(stdout).map(|o| (i, o)));
+    #[cfg(test)]
+    let converted = converted.and_then(|pair| {
+        if FAIL_CONVERT.load(Ordering::SeqCst) {
+            Err(std::io::Error::other("forced conversion failure"))
+        } else {
+            Ok(pair)
+        }
+    });
+    let (stdin, stdout) = match converted {
+        Ok(pair) => pair,
+        Err(e) => return Err(give_up(child, &e)),
+    };
+    // The reaper starts after the insert, so its removal always follows it.
     drain_stderr(stderr, Arc::clone(&report));
     reap(child, pgid, Arc::clone(&report));
     let stream = ProxyStream {
@@ -423,8 +442,8 @@ pub(crate) fn alive(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        DRAIN_DELAY_MS, ProxyStream, SERIAL, alive, live_groups, reopen, shell_from, spawn,
-        stop_all,
+        DRAIN_DELAY_MS, FAIL_CONVERT, FORK_DELAY_MS, ProxyStream, SERIAL, alive, live_groups,
+        reopen, shell_from, spawn, stop_all,
     };
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
@@ -844,5 +863,83 @@ mod tests {
         )
         .await;
         drop(held);
+    }
+
+    /// Clears the fork delay and the forced conversion failure on drop, and SIGKILLs the
+    /// group a test recorded, so a failed assertion leaves neither a hook set nor a proxy.
+    struct ForkHooks {
+        pgid: std::sync::Mutex<Option<u32>>,
+    }
+
+    impl ForkHooks {
+        fn new() -> Self {
+            Self {
+                pgid: std::sync::Mutex::new(None),
+            }
+        }
+
+        fn track(&self, pgid: u32) {
+            *self.pgid.lock().unwrap() = Some(pgid);
+        }
+    }
+
+    impl Drop for ForkHooks {
+        fn drop(&mut self) {
+            FORK_DELAY_MS.store(0, Ordering::SeqCst);
+            FAIL_CONVERT.store(false, Ordering::SeqCst);
+            if let Some(pgid) = self.pgid.lock().unwrap().take()
+                && alive(pgid)
+            {
+                crate::group::signal_group(pgid, "-KILL");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_lands_between_fork_and_registration_still_ends_the_proxy() {
+        let _serial = SERIAL.lock().await;
+        let _reopen = Reopen;
+        let hooks = ForkHooks::new();
+        FORK_DELAY_MS.store(3000, Ordering::SeqCst);
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("leader.pid");
+        let cmd = format!("sh -c 'echo $$ > {}; exec sleep 30'", file.display());
+        let dir = home.path().to_path_buf();
+        let spawner = tokio::task::spawn_blocking(move || spawn(Path::new(SH), &cmd, &dir));
+        let pid = pid_in(&file).await;
+        hooks.track(pid);
+        tokio::task::spawn_blocking(stop_all).await.unwrap();
+        settles(
+            "the proxy ends once stop_all returns",
+            Duration::from_millis(200),
+            || !alive(pid),
+        )
+        .await;
+        match spawner.await.unwrap() {
+            Ok((stream, _report)) => drop(stream),
+            Err(e) => assert!(e.ends_with(SHUTTING_DOWN), "{e}"),
+        }
+        assert!(!alive(pid), "no live group after the spawner returns");
+    }
+
+    #[tokio::test]
+    async fn a_failed_pipe_conversion_leaves_no_group_alive_or_registered() {
+        let _serial = SERIAL.lock().await;
+        let hooks = ForkHooks::new();
+        // The delay lets the command record its pid before the failure kills it.
+        FORK_DELAY_MS.store(300, Ordering::SeqCst);
+        FAIL_CONVERT.store(true, Ordering::SeqCst);
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("leader.pid");
+        let cmd = format!("sh -c 'echo $$ > {}; exec sleep 30'", file.display());
+        let result = spawn(Path::new(SH), &cmd, home.path());
+        let pid = pid_in(&file).await;
+        hooks.track(pid);
+        match result {
+            Err(e) => assert!(e.contains("forced conversion failure"), "{e}"),
+            Ok(_) => panic!("the forced conversion failure was ignored"),
+        }
+        assert!(!live_groups().contains(&pid), "not left registered");
+        assert!(!alive(pid), "not left running");
     }
 }
