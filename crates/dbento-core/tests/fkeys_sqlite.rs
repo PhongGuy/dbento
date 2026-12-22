@@ -1,8 +1,8 @@
 //! Foreign keys in both directions on SQLite, and the filter a reference link browses with.
 use crate::support::{Cell, Fixture, sqlite_fixture};
 use dbento_core::{
-    Browse, Engine, FkDirection, ForeignKey, RelationRef, SessionOptions, SortValue, browse_sql,
-    key_filter, referencing_filter,
+    Browse, Engine, FkDirection, ForeignKey, ReferencingPart, RelationRef, SessionOptions,
+    SortValue, browse_sql, key_filter, referencing_filter,
 };
 use std::collections::BTreeSet;
 
@@ -279,8 +279,8 @@ fn other_engines_write_a_number_exactly_as_its_text() {
     }
 }
 
-fn refs(column: &str, value: SortValue, parent_type: &str) -> (String, SortValue, String) {
-    (column.to_owned(), value, parent_type.to_owned())
+fn refs(column: &str, value: SortValue, parent_type: &str) -> ReferencingPart {
+    ReferencingPart::new(column, value, parent_type)
 }
 
 #[test]
@@ -305,11 +305,15 @@ fn a_sqlite_referencing_filter_applies_the_parent_affinity_to_the_child_column()
     );
     assert_eq!(
         one(t("05"), "TEXT").as_deref(),
-        Some("CAST(pid AS TEXT) = '05' AND typeof(pid) IN ('integer', 'real', 'text')")
+        Some(
+            "CAST(pid AS TEXT) = '05' COLLATE BINARY AND typeof(pid) IN ('integer', 'real', 'text')"
+        )
     );
     assert_eq!(
         one(t("it's"), "VARCHAR NUMBER").as_deref(),
-        Some("CAST(pid AS TEXT) = 'it''s' AND typeof(pid) IN ('integer', 'real', 'text')")
+        Some(
+            "CAST(pid AS TEXT) = 'it''s' COLLATE BINARY AND typeof(pid) IN ('integer', 'real', 'text')"
+        )
     );
     // A parent with no affinity compares stored classes, so the child's own affinity must not
     // turn a '5' into the parent's 5 or back.
@@ -321,7 +325,7 @@ fn a_sqlite_referencing_filter_applies_the_parent_affinity_to_the_child_column()
         );
         assert_eq!(
             one(t("5"), ty).as_deref(),
-            Some("pid = '5' AND typeof(pid) = 'text'"),
+            Some("pid = '5' COLLATE BINARY AND typeof(pid) = 'text'"),
             "{ty}"
         );
         assert_eq!(
@@ -329,7 +333,10 @@ fn a_sqlite_referencing_filter_applies_the_parent_affinity_to_the_child_column()
             Some("pid = X'35'")
         );
     }
-    assert_eq!(one(t("abc"), "INTEGER").as_deref(), Some("pid = 'abc'"));
+    assert_eq!(
+        one(t("abc"), "INTEGER").as_deref(),
+        Some("pid = 'abc' COLLATE BINARY")
+    );
     assert_eq!(one(n("5"), "TEXT").as_deref(), Some("pid = 5"));
     assert_eq!(
         one(SortValue::Bytes(vec![0x35]), "TEXT").as_deref(),
@@ -344,7 +351,7 @@ fn a_sqlite_referencing_filter_applies_the_parent_affinity_to_the_child_column()
     assert_eq!(
         referencing_filter(Engine::Sqlite, &pair).as_deref(),
         Some(
-            "pa = CAST(1 AS NUMERIC) AND CAST(\"p b\" AS TEXT) = 'x' AND typeof(\"p b\") IN ('integer', 'real', 'text')"
+            "pa = CAST(1 AS NUMERIC) AND CAST(\"p b\" AS TEXT) = 'x' COLLATE BINARY AND typeof(\"p b\") IN ('integer', 'real', 'text')"
         )
     );
 }
@@ -367,11 +374,14 @@ fn other_engines_refer_exactly_as_key_filter_does() {
     ] {
         for ty in ["INTEGER", "TEXT", "REAL", "NUMERIC", "", "BLOB", "ANY"] {
             for value in &values {
-                let three = [refs("Pid", value.clone(), ty), refs("b", value.clone(), ty)];
-                let two: Vec<_> = three
-                    .iter()
-                    .map(|(c, v, _)| (c.clone(), v.clone()))
-                    .collect();
+                let three = [
+                    refs("Pid", value.clone(), ty).with_collation(Some("NOCASE")),
+                    refs("b", value.clone(), ty),
+                ];
+                let two = [
+                    ("Pid".to_owned(), value.clone()),
+                    ("b".to_owned(), value.clone()),
+                ];
                 assert_eq!(
                     referencing_filter(engine, &three),
                     key_filter(engine, &two),
@@ -402,9 +412,26 @@ const PARENTS: &[(&str, &str, &str)] = &[
     ("VARCHAR NUMBER", "'05'", ""),
     ("ANY", "5", " STRICT"),
     ("ANY", "'5'", " STRICT"),
+    ("TEXT COLLATE NOCASE", "'abc'", ""),
+    ("TEXT COLLATE RTRIM", "'abc'", ""),
+    ("TEXT", "'abc'", ""),
+    ("INT COLLATE NOCASE", "'abc'", ""),
+    ("COLLATE NOCASE", "'abc'", ""),
 ];
-const CHILD_TYPES: &[&str] = &["", "INTEGER", "TEXT", "REAL", "NUMERIC", "BLOB"];
-const CANDIDATES: &[&str] = &["5", "'5'", "'05'", "'5.0'", "' 5'", "5.5", "X'35'", "'abc'"];
+const CHILD_TYPES: &[&str] = &[
+    "",
+    "INTEGER",
+    "TEXT",
+    "REAL",
+    "NUMERIC",
+    "BLOB",
+    "TEXT COLLATE NOCASE",
+    "TEXT COLLATE RTRIM",
+    "COLLATE NOCASE",
+];
+const CANDIDATES: &[&str] = &[
+    "5", "'5'", "'05'", "'5.0'", "' 5'", "5.5", "X'35'", "'abc'", "'ABC'", "'abc  '",
+];
 
 fn oracle_setup() -> String {
     let mut sql = String::from("PRAGMA foreign_keys = OFF;\n");
@@ -459,11 +486,15 @@ async fn a_referencing_filter_finds_exactly_the_rows_sqlite_says_refer_to_the_pa
     let mut misses = Vec::new();
     for (p, (ty, stored, _)) in PARENTS.iter().enumerate() {
         let value = parent_value(&fx, &format!("p{p}")).await;
+        let parent = fx.target(&format!("p{p}")).await;
+        let key = parent.column("id").expect("the parent key");
+        let part = ReferencingPart::new("pid", value.clone(), key.meta().type_name())
+            .with_collation(key.collation());
         for (c, child_ty) in CHILD_TYPES.iter().enumerate() {
             let child = format!("c{p}_{c}");
             let expected = accepted(&fx, &child);
             let target = fx.target(&child).await;
-            let filter = referencing_filter(Engine::Sqlite, &[refs("pid", value.clone(), ty)]);
+            let filter = referencing_filter(Engine::Sqlite, std::slice::from_ref(&part));
             let sql = browse_sql(&target, &Browse::new(filter, None)).unwrap();
             let id = |row: Vec<Cell>| match row.first() {
                 Some(Cell::Text(t)) => t.clone(),
@@ -478,4 +509,90 @@ async fn a_referencing_filter_finds_exactly_the_rows_sqlite_says_refer_to_the_pa
         }
     }
     assert!(misses.is_empty(), "{}", misses.join("\n"));
+}
+
+#[test]
+fn a_sqlite_referencing_filter_compares_text_under_the_parent_collation() {
+    let with = |v: SortValue, ty: &str, coll: &str| {
+        referencing_filter(
+            Engine::Sqlite,
+            &[refs("pid", v, ty).with_collation(Some(coll))],
+        )
+    };
+    let t = |s: &str| SortValue::Text(s.into());
+    assert_eq!(
+        with(t("abc"), "TEXT", "NOCASE").as_deref(),
+        Some(
+            "CAST(pid AS TEXT) = 'abc' COLLATE NOCASE AND typeof(pid) IN ('integer', 'real', 'text')"
+        )
+    );
+    assert_eq!(
+        with(t("abc"), "", "nocase").as_deref(),
+        Some("pid = 'abc' COLLATE NOCASE AND typeof(pid) = 'text'")
+    );
+    assert_eq!(
+        with(t("abc"), "INT", "Rtrim").as_deref(),
+        Some("pid = 'abc' COLLATE RTRIM")
+    );
+    assert_eq!(
+        with(t("abc"), "INT", "binary").as_deref(),
+        Some("pid = 'abc' COLLATE BINARY")
+    );
+    assert_eq!(
+        with(t("abc"), "INT", "my\"coll").as_deref(),
+        Some("pid = 'abc' COLLATE \"my\"\"coll\"")
+    );
+    // Numbers and blobs compare without a collation, so their terms stay as they were.
+    assert_eq!(
+        with(SortValue::Number("5".into()), "INTEGER", "NOCASE").as_deref(),
+        Some("pid = CAST(5 AS NUMERIC)")
+    );
+    assert_eq!(
+        with(SortValue::Bytes(vec![0x35]), "TEXT", "NOCASE").as_deref(),
+        Some("pid = X'35'")
+    );
+}
+
+#[tokio::test]
+async fn an_unregistered_parent_collation_fails_the_browse_instead_of_matching_wrongly() {
+    let fx = sqlite_fixture(
+        "CREATE TABLE c(id INTEGER PRIMARY KEY, pid TEXT); INSERT INTO c VALUES (1, 'abc');",
+        "",
+    );
+    let part = refs("pid", SortValue::Text("abc".into()), "TEXT").with_collation(Some("my_coll"));
+    let filter = referencing_filter(Engine::Sqlite, &[part]);
+    let target = fx.target("c").await;
+    let sql = browse_sql(&target, &Browse::new(filter, None)).unwrap();
+    let mut s = fx.session(SessionOptions::default()).await;
+    let ran = crate::support::run(&mut s, &sql, dbento_core::Limits::default()).await;
+    s.close().await.unwrap();
+    let Some(Err(err)) = ran.into_iter().next() else {
+        panic!("the browse ran without its collation");
+    };
+    assert!(
+        err.to_string().contains("no such collation sequence"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn a_sqlite_target_reads_each_columns_declared_collation() {
+    let fx = sqlite_fixture(
+        "CREATE TABLE t(a TEXT, b TEXT COLLATE NOCASE, c COLLATE rtrim, d TEXT COLLATE BINARY, \
+         e INTEGER PRIMARY KEY, g TEXT COLLATE NOCASE GENERATED ALWAYS AS (b) VIRTUAL); \
+         CREATE VIEW v AS SELECT b FROM t; CREATE VIRTUAL TABLE f USING fts5(x);",
+        "",
+    );
+    let t = fx.target("t").await;
+    let coll = |c: &str| t.column(c).unwrap().collation().map(str::to_owned);
+    assert_eq!(coll("a"), None);
+    assert_eq!(coll("b").as_deref(), Some("NOCASE"));
+    assert_eq!(coll("c").as_deref(), Some("rtrim"));
+    assert_eq!(coll("d"), None);
+    assert_eq!(coll("e"), None);
+    assert_eq!(coll("g").as_deref(), Some("NOCASE"));
+    let v = fx.target("v").await;
+    assert_eq!(v.column("b").unwrap().collation(), None);
+    let f = fx.target("f").await;
+    assert_eq!(f.column("x").unwrap().collation(), None);
 }
