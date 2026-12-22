@@ -1005,7 +1005,10 @@ async fn a_late_head_and_a_stalled_body_share_one_drain_cap() {
     let started = Instant::now();
     let settled = s.settle().await;
     let took = started.elapsed();
-    assert!(settled.is_err(), "the body never ended: {settled:?}");
+    assert!(
+        matches!(settled, Err(ExecuteError::StoppedAtDrainCap)),
+        "the body never ended: {settled:?}"
+    );
     assert!(
         took < Duration::from_millis(1400),
         "one cap, not two: {took:?}"

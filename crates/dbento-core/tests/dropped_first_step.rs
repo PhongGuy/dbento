@@ -327,7 +327,8 @@ mod libsql {
     }
 
     /// A loopback proxy to sqld: requests always pass. Under `HOLD_BODY` the next response
-    /// head passes and what follows it waits until the mode is back to `PASS`.
+    /// head passes and what follows it waits until the mode is back to `PASS`; any other mode
+    /// holds every answer byte.
     async fn proxy(server: &str, mode: Arc<AtomicU8>) -> u16 {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
