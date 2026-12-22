@@ -126,6 +126,8 @@ pub struct TestBounds {
     pub park: Option<Duration>,
     /// On a drain, in place of `DRAIN_CAP`.
     pub drain: Option<Duration>,
+    /// On a SQLite busy wait, in place of its default budget.
+    pub busy: Option<Duration>,
     /// On one RPC call.
     pub call: Option<Duration>,
     /// Switches DuckDB's transaction-state probe off, so its cost can be measured.
