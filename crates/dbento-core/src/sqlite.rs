@@ -106,7 +106,7 @@ impl StepFailed {
 /// The worker's answer to `Execute`: the result's columns, or its first step's failure.
 type FirstReply = oneshot::Sender<Result<Vec<ColumnInfo>, StepFailed>>;
 
-/// Answers a first step's failure; a write's failure that nobody is left to read is kept.
+/// Answers a first step's failure; a kept failure that nobody is left to read is owed.
 fn fail_first(reply: FirstReply, failed: StepFailed, unreported: &Unreported) {
     if let Err(Err(StepFailed {
         error,
@@ -118,8 +118,8 @@ fn fail_first(reply: FirstReply, failed: StepFailed, unreported: &Unreported) {
 }
 
 /// The execute side of the first step's answer. Dropped before it is read, it closes the
-/// channel first, so the worker's later send fails and keeps the error itself; a write's
-/// failure that arrived before the close is kept here.
+/// channel first, so the worker's later send fails and keeps the error itself; a kept
+/// failure that arrived before the close is owed here.
 struct FirstStep {
     wait: oneshot::Receiver<Result<Vec<ColumnInfo>, StepFailed>>,
     unreported: Unreported,
@@ -202,7 +202,8 @@ impl SqliteCancel {
     }
 }
 
-/// A dropped write's failed commit that no caller has reported; `settle` or `close` does.
+/// A dropped write's or transaction control's failure that no caller has reported;
+/// `settle` or `close` does.
 type Unreported = Arc<Mutex<Option<ExecuteError>>>;
 
 /// What stops the running statement, which the connection's one progress handler polls.
@@ -210,7 +211,7 @@ type Unreported = Arc<Mutex<Option<ExecuteError>>>;
 type Armed = Arc<Mutex<Option<Arming>>>;
 
 /// The running statement's stop conditions: a cancel of its generation, its deadline, and
-/// for a read only, its dropped stream. A write is never stopped by a drop.
+/// for a read only, its dropped stream. A write or transaction control is never stopped by a drop.
 struct Arming {
     generation: u64,
     deadline: Option<Instant>,
@@ -228,7 +229,8 @@ impl Arming {
     }
 }
 
-/// Keeps a dropped write's failure for the session to report, unless an earlier one is kept.
+/// Keeps a dropped write's or transaction control's failure for the session to report,
+/// unless an earlier one is kept.
 fn owe(unreported: &Unreported, e: ExecuteError) {
     unreported
         .lock()
@@ -236,7 +238,7 @@ fn owe(unreported: &Unreported, e: ExecuteError) {
         .get_or_insert(e);
 }
 
-/// Takes the dropped write's failed commit no caller has reported yet.
+/// Takes the dropped write's or transaction control's failure no caller has reported yet.
 fn take_unreported(unreported: &Unreported) -> Option<ExecuteError> {
     unreported
         .lock()
@@ -273,7 +275,7 @@ pub(crate) struct SqliteScript {
     /// The prepared statement's generation, which `execute` runs it under.
     generation: u64,
     status: TxnCell,
-    /// Where a dropped execute leaves its write's first-step failure.
+    /// Where a dropped execute leaves a write's or transaction control's first-step failure.
     unreported: Unreported,
 }
 
@@ -1142,7 +1144,7 @@ struct Control {
     read_only: bool,
     /// Where a row cut under `OnTruncate::Park` waits for more allowance.
     resume: Option<std_mpsc::Receiver<Option<u64>>>,
-    /// Where a dropped write leaves its failed commit for the session to report.
+    /// Where a dropped write or transaction control leaves its failure for the session to report.
     unreported: Unreported,
     /// Where the statement's end publishes the transaction state.
     status: TxnCell,
