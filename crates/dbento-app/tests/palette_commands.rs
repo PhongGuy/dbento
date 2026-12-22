@@ -177,7 +177,7 @@ fn close_other_results_is_a_listed_command_without_keys() {
     assert!(c.action().is_none());
     let all = PaletteCommand::ALL;
     let at = all.iter().position(|x| *x == c).unwrap();
-    assert_eq!(all[at - 1], PaletteCommand::CloseTab);
+    assert_eq!(all[at - 1], PaletteCommand::CountRows);
 }
 
 #[gpui_kit::test]

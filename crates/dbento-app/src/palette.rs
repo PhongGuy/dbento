@@ -209,8 +209,6 @@ pub enum PaletteCommand {
     NewTab,
     /// Closes the active tab.
     CloseTab,
-    /// Drops the results of every other query tab.
-    CloseOtherResults,
     /// Saves the active tab's query.
     SaveQuery,
     /// Runs the statement at the caret.
@@ -229,6 +227,8 @@ pub enum PaletteCommand {
     CancelQuery,
     /// Counts the shown result's rows, or cancels the running count.
     CountRows,
+    /// Drops the results of every other query tab.
+    CloseOtherResults,
     /// Opens the new connection dialog.
     NewConnection,
     /// Re-reads `dbento.toml`.
@@ -266,7 +266,6 @@ impl PaletteCommand {
     pub const ALL: [PaletteCommand; 27] = [
         Self::NewTab,
         Self::CloseTab,
-        Self::CloseOtherResults,
         Self::SaveQuery,
         Self::RunStatement,
         Self::RunAll,
@@ -276,6 +275,7 @@ impl PaletteCommand {
         Self::ToggleComment,
         Self::CancelQuery,
         Self::CountRows,
+        Self::CloseOtherResults,
         Self::NewConnection,
         Self::ReloadWorkspace,
         Self::OpenWorkspace,
@@ -303,7 +303,6 @@ impl PaletteCommand {
         match self {
             Self::NewTab => "New tab",
             Self::CloseTab => "Close tab",
-            Self::CloseOtherResults => "Close other results",
             Self::SaveQuery => "Save query",
             Self::RunStatement => "Run statement",
             Self::RunAll => "Run all",
@@ -313,6 +312,7 @@ impl PaletteCommand {
             Self::ToggleComment => "Toggle line comment",
             Self::CancelQuery => "Cancel query",
             Self::CountRows => "Count rows",
+            Self::CloseOtherResults => "Close other results",
             Self::NewConnection => "New connection",
             Self::ReloadWorkspace => "Reload dbento.toml",
             Self::OpenWorkspace => "Open workspace\u{2026}",
