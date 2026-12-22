@@ -365,8 +365,12 @@ fn footer_glyph(
     color: gpui_kit::Hsla,
 ) -> AnyElement {
     let tip = text.clone();
+    // AT-SPI names a Label by its value, so the session tree reads the note there.
     div()
         .id(id)
+        .role(Role::Label)
+        .accessibility_id(id)
+        .aria_value(text.clone())
         .aria_label(text)
         .test_support()
         .flex_none()
@@ -3812,6 +3816,9 @@ impl Render for ResultsPane {
                 let tip = text.clone();
                 div()
                     .id("auto-load-paused")
+                    .role(Role::Label)
+                    .accessibility_id("auto-load-paused")
+                    .aria_value(text.clone())
                     .aria_label(text.clone())
                     .test_support()
                     .flex_none()
@@ -4119,6 +4126,9 @@ impl Render for ResultsPane {
                                     let tip = note_tip(&text, remedy.as_deref(), last);
                                     div()
                                         .id("footer-note")
+                                        .role(Role::Label)
+                                        .accessibility_id("footer-note")
+                                        .aria_value(text.clone())
                                         .aria_label(text.clone())
                                         .test_support()
                                         .min_w_0()
