@@ -428,10 +428,21 @@ async fn a_wrapped_continuation_returns_the_columns_of_its_first_page() {
     let sql = browse_sql(&target, &next).unwrap();
     assert!(sql.contains("UNION ALL"), "{sql}");
     let page1 = columns_of(&mut s, &browse_sql(&target, &first).unwrap()).await;
-    let names: Vec<&str> = page1.iter().map(|(name, _)| name.as_str()).collect();
+    let pinned: Vec<(&str, &str)> = page1
+        .iter()
+        .map(|(name, ty)| (name.as_str(), ty.as_str()))
+        .collect();
     assert_eq!(
-        names,
-        ["a", "b", "odd \"name\" col", "untyped", "n", "gv", "gs"]
+        pinned,
+        [
+            ("a", "INT"),
+            ("b", "TEXT"),
+            ("odd \"name\" col", "VARCHAR(10)"),
+            ("untyped", ""),
+            ("n", "NUMERIC"),
+            ("gv", "INT"),
+            ("gs", "TEXT"),
+        ]
     );
     assert_eq!(columns_of(&mut s, &sql).await, page1);
     let rows = typed_rows(&mut s, &sql, None).await;
