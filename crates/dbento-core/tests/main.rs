@@ -46,6 +46,7 @@ mod datagrip_read;
 mod dbeaver_read;
 mod derived;
 mod derived_sessions;
+mod dropped_first_step;
 mod duckdb_cancel;
 mod duckdb_catalog;
 mod duckdb_crate;

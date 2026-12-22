@@ -1,5 +1,6 @@
 //! The README screenshots: the demo shop walked through a result grid, editor completion,
-//! the explorer's definition dock, a staged edit's commit prompt and an MCP approval, dark
+//! the explorer's definition dock, a staged edit's commit prompt, the Settings keyboard page
+//! and an MCP approval, dark
 //! at 1280 x 800. `make screenshots` sets DBENTO_SHOTS_DIR to keep them in assets/screenshots.
 mod common;
 
@@ -168,6 +169,31 @@ async fn the_readme_screenshots() {
     })
     .await;
 
+    // The earlier query tabs would squeeze the tab strip once the dock opens, so only the
+    // products tab stays; Query 2's typed SQL makes the close ask once.
+    let tree = pilot.ok("tree", json!({})).await;
+    let products_tab = id_named(&tree, "tab-", "main.products").unwrap();
+    pilot
+        .ok(
+            "click",
+            json!({ "target": { "id": [products_tab] }, "button": "right" }),
+        )
+        .await;
+    until(&pilot, "the tab menu", |t| {
+        find_node(t, "tab-menu-close-others").is_some()
+    })
+    .await;
+    click(&pilot, "tab-menu-close-others", 1).await;
+    until(&pilot, "the close question", |t| {
+        find_node(t, "discard-close").is_some()
+    })
+    .await;
+    click(&pilot, "discard-close", 1).await;
+    until(&pilot, "one tab left", |t| {
+        find_node(t, "tab-1").is_none() && id_named(t, "tab-", "main.products").is_some()
+    })
+    .await;
+
     // Explorer: an index of `orders` opened in the definition dock, left open, since closing
     // it after the drag hands its width to the explorer.
     let indexes = row(&pilot, "shop.main.orders/indexes").await;
@@ -179,16 +205,43 @@ async fn the_readme_screenshots() {
         name(t, "definition-editor").is_some_and(|s| s.starts_with("CREATE INDEX orders_customer"))
     })
     .await;
-    // The dock opens 320 px wide; widen it so the whole definition line shows.
+    // The dock opens 480 px wide, which squeezes the query toolbar to bare icons; narrow it to
+    // what the definition line needs so Run and All keep their labels. The pointer then rests
+    // on the dock, not on a grid row.
     let dock = bounds(&tree, "definition-panel");
     let y = dock.y + dock.h / 2.0;
     pilot
         .ok(
             "drag",
-            json!({ "from": { "x": dock.x - 3.0, "y": y }, "to": { "x": dock.x - 160.0, "y": y } }),
+            json!({ "from": { "x": dock.x - 3.0, "y": y }, "to": { "x": dock.x + 80.0, "y": y } }),
         )
         .await;
+    until(&pilot, "the narrower dock", |t| {
+        bounds(t, "definition-panel").x > dock.x + 40.0
+    })
+    .await;
+    pilot
+        .ok("hover", json!({ "target": { "id": ["definition-panel"] } }))
+        .await;
     shot(&pilot, "explorer.png").await;
+
+    // Settings: the Keyboard page, where a command's keys are recorded.
+    key(&pilot, "ctrl-,").await;
+    until(&pilot, "the settings dialog", |t| {
+        find_node(t, "settings-dialog").is_some()
+    })
+    .await;
+    click(&pilot, "settings-nav-keyboard", 1).await;
+    until(&pilot, "the keyboard page", |t| {
+        find_node(t, "settings-keymap-reload").is_some()
+    })
+    .await;
+    shot(&pilot, "settings.png").await;
+    key(&pilot, "escape").await;
+    until(&pilot, "the settings closed", |t| {
+        find_node(t, "settings-dialog").is_none()
+    })
+    .await;
 
     // MCP: a write an AI asked for, waiting on the approval dialog.
     let store = ApprovalStore::open(&AppPaths::in_dir(state.path()).approvals).unwrap();

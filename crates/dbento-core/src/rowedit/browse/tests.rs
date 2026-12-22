@@ -901,7 +901,25 @@ fn an_unsorted_browse_orders_and_continues_a_flagged_key_by_its_bytes() {
     );
     assert_eq!(
         sql(&t, &unsorted(&t, &[txt("A")])),
-        "SELECT *\nFROM main.t\nWHERE (k COLLATE BINARY) > ('A')\nORDER BY k COLLATE BINARY ASC"
+        "SELECT *\nFROM main.t\nWHERE (k) > ('A' COLLATE BINARY)\nORDER BY k COLLATE BINARY ASC"
+    );
+}
+
+#[test]
+fn an_unsorted_continuation_collates_only_the_flagged_key_literals() {
+    let t = target(
+        Engine::Sqlite,
+        "main",
+        vec![
+            col("a", "", false).with_key_binary(true),
+            col("b", "INTEGER", false),
+        ],
+        &["a", "b"],
+        &[],
+    );
+    assert_eq!(
+        sql(&t, &unsorted(&t, &[num("-5"), num("-5")])),
+        "SELECT *\nFROM main.t\nWHERE (a, b) > (-5 COLLATE BINARY, -5)\nORDER BY a COLLATE BINARY ASC, b ASC"
     );
 }
 

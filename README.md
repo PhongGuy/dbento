@@ -157,6 +157,8 @@ This hides a column's values in place, and nothing else. It does not cover:
 - `dbento update` checks for a newer release and replaces a standalone `dbento` download in place; `--yes` skips the question, and `--check` only reports (it exits 2 when a release is available). The CLI that ships with the app updates with the app.
 - Try it from a checkout without a database server: `make demo` (see [Try the demo](#try-the-demo)).
 
+![The Keyboard page of Settings, listing commands with their shortcuts](assets/screenshots/settings.png)
+
 ## How it works
 
 ### One core, thin shells
