@@ -1,6 +1,7 @@
 //! The results footer paused at the total memory cap, in a session at 1280, 900 and 480:
 //! Raise limit keeps its AT-SPI id at every width, the pause shortens to its compact text
-//! before it turns into an icon, and the icon's tooltip stays inside the window frame.
+//! before it turns into an icon, the fetch buttons stay whole beside it, and the icon's tooltip
+//! stays inside the window frame.
 mod common;
 
 use std::time::{Duration, Instant};
@@ -188,6 +189,19 @@ async fn the_total_pause_reads_at_three_widths_in_a_session() {
     assert!(
         glyph.w > 0.0 && glyph.w <= GLYPH,
         "at 480 the pause is {glyph:?}"
+    );
+    // The fetch buttons sit whole after the pause icon and clear of the Raise limit gear,
+    // outside the group whose text clips.
+    let (next, all) = (bounds(&tree, "fetch-next"), bounds(&tree, "fetch-all"));
+    let gear = bounds(&tree, "auto-pause-raise-limit");
+    eprintln!("at 480 fetch-next {next:?}, fetch-all {all:?}, raise {gear:?}");
+    assert!(
+        (all.w - next.w).abs() < 0.5 && all.w >= GLYPH,
+        "fetch-all {all:?} is not whole beside fetch-next {next:?}"
+    );
+    assert!(
+        next.x >= glyph.x + glyph.w && all.x >= next.x + next.w && all.x + all.w <= gear.x - 8.0,
+        "fetch-all {all:?} runs into the gear {gear:?}"
     );
     pilot
         .ok("hover", json!({ "target": { "id": ["auto-load-paused"] } }))

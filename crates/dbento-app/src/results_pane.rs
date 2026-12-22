@@ -4149,12 +4149,12 @@ impl Render for ResultsPane {
                                         })
                                         .child(text)
                                 }))
-                                .children(auto_paused)
-                                .children(fill)
-                                .children(fetch)
-                                .children(resume),
+                                .children(auto_paused),
                         )
-                        // The remedies sit outside the clipped group so they stay whole.
+                        // Buttons sit outside the clipped group so they stay whole; only text clips.
+                        .children(fill)
+                        .children(fetch)
+                        .children(resume)
                         .children(raise_total)
                         .children(raise)
                         .children(read_only),

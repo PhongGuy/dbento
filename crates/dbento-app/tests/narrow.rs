@@ -351,6 +351,16 @@ fn the_results_footer_stays_one_line_in_the_smallest_window(cx: &mut TestAppCont
             "{id} {b:?} leaves the footer line {footer:?}"
         );
     }
+    // The fetch buttons stay whole beside the clipped group, never inside it.
+    let items = bounds(cx, o.win, "footer-items").unwrap();
+    for id in ["fetch-next", "fetch-all"] {
+        let b = bounds(cx, o.win, id).unwrap_or_else(|| panic!("{id} at the smallest window"));
+        assert!(b.size.width > px(8.), "{id} {b:?} has no width");
+        assert!(
+            b.left() >= items.right() - px(0.5) && b.right() <= left.right() + px(0.5),
+            "{id} {b:?} is clipped: items {items:?}, left {left:?}"
+        );
+    }
     // The read-only lock shown as an icon still says so to assistive tech.
     assert_eq!(
         label_of(cx, o.win, "footer-read-only").as_deref(),
