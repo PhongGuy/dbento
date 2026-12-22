@@ -23,7 +23,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::process::{ChildStdin, ChildStdout};
 
 use super::openssh::{PIPE_GRACE, STDERR_CAP, tail};
-use crate::group::{TERM_GRACE, signal_group};
+use crate::group::{Delivery, GroupSignal, TERM_GRACE, drain_group, signal_group};
 
 /// The live proxy groups, and whether [`stop_all`] has closed this process to new ones.
 #[derive(Default)]
@@ -83,6 +83,17 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Signal `pgid` only while it is still registered, checked under the lock: the reaper removes
+/// a group only after seeing it empty, so a registered pgid still names our group.
+fn signal_if_live(pgid: u32, signal: GroupSignal) -> Delivery {
+    let registry = locked(&LIVE);
+    if registry.live.contains_key(&pgid) {
+        signal_group(pgid, signal)
+    } else {
+        Delivery::Gone
+    }
+}
+
 /// Whether `done` holds within `limit`, checked every 20 ms.
 fn within(limit: Duration, done: impl Fn() -> bool) -> bool {
     let deadline = Instant::now() + limit;
@@ -137,9 +148,10 @@ fn stop_after_grace(pgid: u32, report: Arc<ProxyReport>) {
         }
         // Marked before the signal, so the exit it causes reads as a close, not a failure.
         report.signalled.store(true, Ordering::SeqCst);
-        signal_group(pgid, "-TERM");
-        if !within(TERM_GRACE, || report.status().is_some()) {
-            signal_group(pgid, "-KILL");
+        if signal_if_live(pgid, GroupSignal::Term) == Delivery::Sent
+            && !within(TERM_GRACE, || report.status().is_some())
+        {
+            signal_if_live(pgid, GroupSignal::Kill);
         }
     });
 }
@@ -328,9 +340,12 @@ pub(crate) fn spawn(
     Ok((stream, report))
 }
 
-/// Kill a child that started but cannot be used, and reap it.
+/// Kill a child that started but cannot be used, and reap it; the child alone when its group
+/// takes no signal.
 fn abandon(mut child: Child) {
-    signal_group(child.id(), "-KILL");
+    if signal_group(child.id(), GroupSignal::Kill) != Delivery::Sent {
+        let _ = child.kill();
+    }
     let _ = child.wait();
 }
 
@@ -359,16 +374,15 @@ fn drain_stderr(mut stderr: ChildStderr, report: Arc<ProxyReport>) {
 }
 
 /// The one owner of the child: wait for the leader, publish its status, then stop whatever it
-/// left in its group (SIGTERM, SIGKILL after the grace) before leaving the registry.
+/// left in its group (SIGTERM, then SIGKILL only to members still there after the grace) before
+/// leaving the registry.
 fn reap(mut child: Child, pgid: u32, report: Arc<ProxyReport>) {
     thread::spawn(move || {
         if let Ok(status) = child.wait() {
             let _ = report.status.set(status);
         }
-        if signal_group(pgid, "-TERM") {
-            within(TERM_GRACE, || !signal_group(pgid, "-0"));
-            // An emptied group's ESRCH is harmless.
-            signal_group(pgid, "-KILL");
+        if signal_group(pgid, GroupSignal::Term) == Delivery::Sent {
+            drain_group(pgid, Instant::now() + TERM_GRACE);
         }
         locked(&LIVE).live.remove(&pgid);
     });
@@ -391,7 +405,7 @@ pub(crate) fn stop_all() {
         if report.status().is_none() {
             report.signalled.store(true, Ordering::SeqCst);
         }
-        signal_group(*pgid, "-TERM");
+        signal_if_live(*pgid, GroupSignal::Term);
     }
     let deadline = Instant::now() + STOP_ALL_GRACE;
     let remaining = || {
@@ -408,7 +422,7 @@ pub(crate) fn stop_all() {
         left = remaining();
     }
     for pgid in left {
-        signal_group(pgid, "-KILL");
+        signal_if_live(pgid, GroupSignal::Kill);
     }
 }
 
@@ -890,7 +904,7 @@ mod tests {
             if let Some(pgid) = self.pgid.lock().unwrap().take()
                 && alive(pgid)
             {
-                crate::group::signal_group(pgid, "-KILL");
+                crate::group::signal_group(pgid, crate::group::GroupSignal::Kill);
             }
         }
     }
