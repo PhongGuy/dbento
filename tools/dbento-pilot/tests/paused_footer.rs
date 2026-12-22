@@ -10,7 +10,9 @@ use common::{
 };
 use dbento_app::app::AppPaths;
 use dbento_app::persist::save_json;
+use dbento_app::results_pane::auto_pause_text;
 use dbento_app::settings::Settings;
+use dbento_app::tab_model::AutoPause;
 use serde_json::{Value, json};
 
 /// About 330 MiB held: whole under one result's own memory pause (half its budget), so four
@@ -42,14 +44,20 @@ async fn key(pilot: &Pilot, keys: &str) {
     pilot.ok("key", json!({ "keys": keys })).await;
 }
 
-/// Opens a new tab on the active connection and runs `sql` in it, with no row limit when
-/// `unlimited`.
-async fn run_in_new_tab(pilot: &Pilot, sql: &str, unlimited: bool) {
+/// The id of the first node whose id starts with `prefix` and whose name is `name`.
+fn id_named(tree: &Value, prefix: &str, name: &str) -> Option<String> {
+    tree["nodes"].as_array()?.iter().find_map(|n| {
+        let id = n["id"].as_str()?;
+        (id.starts_with(prefix) && n["name"] == json!(name)).then(|| id.to_owned())
+    })
+}
+
+/// Opens tab `Query {n}` on the active connection and runs `sql` in it, with no row limit
+/// when `unlimited`.
+async fn run_in_new_tab(pilot: &Pilot, n: usize, sql: &str, unlimited: bool) {
     key(pilot, "ctrl-t").await;
-    pilot.ok("wait", json!({ "ms": 300 })).await;
-    pilot
-        .ok("tree", json!({ "wait_for": { "id": ["editor"] } }))
-        .await;
+    let title = format!("Query {n}");
+    until(pilot, &title, |t| id_named(t, "tab-", &title).is_some()).await;
     pilot
         .ok(
             "type",
@@ -97,13 +105,26 @@ async fn cap_at_one_gib(pilot: &Pilot) {
     key(pilot, "escape").await;
 }
 
-/// Resizes the window and lets the footer settle on its level.
+/// Resizes the window and waits for the footer to settle on its level: the root at the new
+/// width and the pause's bounds the same in two trees in a row.
 async fn width(pilot: &Pilot, w: u32) -> Value {
     pilot
         .ok("resize", json!({ "width": w, "height": 800 }))
         .await;
-    pilot.ok("wait", json!({ "ms": 800 })).await;
-    let tree = pilot.ok("tree", json!({})).await;
+    let pause = |t: &Value| find_node(t, "auto-load-paused").map(|n| n["bounds"].clone());
+    let mut last = None;
+    let tree = loop {
+        pilot.ok("wait", json!({ "ms": 200 })).await;
+        let tree = until(pilot, "the resize", |t| {
+            t["nodes"][0]["bounds"]["w"] == json!(f64::from(w))
+        })
+        .await;
+        let now = pause(&tree);
+        if now.is_some() && now == last {
+            break tree;
+        }
+        last = now;
+    };
     assert!(
         find_node(&tree, "auto-pause-raise-limit").is_some(),
         "no auto-pause-raise-limit at {w}: {tree}"
@@ -121,6 +142,8 @@ async fn the_total_pause_reads_at_three_widths_in_a_session() {
     let state = ws.path().join(".state");
     let mut settings = Settings::default();
     settings.results_memory_gib = 0;
+    // No stream lifetime, so only the park's own idle close can end the fifth tab's park.
+    settings.stream_lifetime_minutes = 0;
     save_json(&AppPaths::in_dir(&state).settings, &settings).unwrap();
     let pilot = Pilot::start().await;
     let mut args = launch_args("session", ws.path());
@@ -133,14 +156,14 @@ async fn the_total_pause_reads_at_three_widths_in_a_session() {
     run_query(&pilot, BIG, true).await;
     for tab in 0..4 {
         if tab > 0 {
-            run_in_new_tab(&pilot, BIG, true).await;
+            run_in_new_tab(&pilot, tab + 1, BIG, true).await;
         }
         until(&pilot, &format!("big result {tab}"), |t| {
             name(t, "footer-rows") == Some("17,000 rows")
         })
         .await;
     }
-    run_in_new_tab(&pilot, MANY, false).await;
+    run_in_new_tab(&pilot, 5, MANY, false).await;
     until(&pilot, "the park at the row cap", |t| {
         name(t, "footer-rows") == Some("1,000+ rows") && find_node(t, "fetch-next").is_some()
     })
@@ -173,6 +196,23 @@ async fn the_total_pause_reads_at_three_widths_in_a_session() {
         find_node(t, "tooltip-text").is_some()
     })
     .await;
+    // The tooltip carries the whole sentence the pause names, held figure and all.
+    let sentence = name(&tree, "auto-load-paused").expect("the pause's sentence");
+    let sample = auto_pause_text(AutoPause::Total {
+        held: 1 << 30,
+        cap: 1 << 30,
+    });
+    let (lead, _) = sample
+        .split_once(" hold ")
+        .expect("the sentence names what is held");
+    let (_, tail) = sample
+        .split_once(" of the ")
+        .expect("the sentence names the cap");
+    assert!(
+        sentence.starts_with(lead) && sentence.ends_with(tail),
+        "the pause reads {sentence:?}"
+    );
+    assert_eq!(name(&tree, "tooltip-text"), Some(sentence), "{tree}");
     let tip = bounds(&tree, "tooltip-text");
     let frame = frame_of(&tree);
     eprintln!("tooltip {tip:?} in frame {frame:?}");
