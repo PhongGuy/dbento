@@ -1,5 +1,6 @@
 //! The README screenshots: the demo shop walked through a result grid, editor completion,
-//! the explorer's definition dock, a staged edit's commit prompt and an MCP approval, dark
+//! the explorer's definition dock, a staged edit's commit prompt, the Settings keyboard page
+//! and an MCP approval, dark
 //! at 1280 x 800. `make screenshots` sets DBENTO_SHOTS_DIR to keep them in assets/screenshots.
 mod common;
 
@@ -189,6 +190,24 @@ async fn the_readme_screenshots() {
         )
         .await;
     shot(&pilot, "explorer.png").await;
+
+    // Settings: the Keyboard page, where a command's keys are recorded.
+    key(&pilot, "ctrl-,").await;
+    until(&pilot, "the settings dialog", |t| {
+        find_node(t, "settings-dialog").is_some()
+    })
+    .await;
+    click(&pilot, "settings-nav-keyboard", 1).await;
+    until(&pilot, "the keyboard page", |t| {
+        find_node(t, "settings-keymap-reload").is_some()
+    })
+    .await;
+    shot(&pilot, "settings.png").await;
+    key(&pilot, "escape").await;
+    until(&pilot, "the settings closed", |t| {
+        find_node(t, "settings-dialog").is_none()
+    })
+    .await;
 
     // MCP: a write an AI asked for, waiting on the approval dialog.
     let store = ApprovalStore::open(&AppPaths::in_dir(state.path()).approvals).unwrap();
