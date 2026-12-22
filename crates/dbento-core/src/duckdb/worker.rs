@@ -16,6 +16,7 @@ use super::classify::{duckdb_classification, duckdb_has_returning, duckdb_sets_s
 use super::registry::Lease;
 use super::render::Renderer;
 use crate::classify::leading_keyword;
+use crate::first_step::{FirstReply, StepFailed, Unreported, fail_first};
 use crate::introspect::quote_ident;
 use crate::parse_stack::UNCHECKED;
 use crate::ranges::statement_ranges;
@@ -55,7 +56,7 @@ pub(crate) enum Ctl {
         reply: oneshot::Sender<bool>,
     },
     Execute {
-        reply: oneshot::Sender<Result<Vec<ColumnInfo>, ExecuteError>>,
+        reply: FirstReply,
         events: mpsc::Sender<Event>,
         limits: Limits,
         /// Present under `OnTruncate::Park`: the worker waits on it at a row cut.
@@ -87,6 +88,8 @@ pub(crate) struct Shared {
     pub(crate) probing: bool,
     /// The probe's SQL: always `PROBE` outside unit tests.
     pub(crate) probe: &'static str,
+    /// Where a dropped write leaves its failure before it applied, for `settle` or `close`.
+    pub(crate) unreported: Unreported,
 }
 
 impl Shared {
@@ -98,6 +101,7 @@ impl Shared {
             txn: TxnCell::new(TxnState::Idle),
             probing,
             probe: PROBE,
+            unreported: Unreported::default(),
         }
     }
 }
@@ -218,7 +222,9 @@ impl Ctl {
         match self {
             Ctl::Next { reply } => drop(reply.send(Some(Err(ExecuteError::SessionClosed)))),
             Ctl::IsLast { reply } => drop(reply.send(true)),
-            Ctl::Execute { reply, .. } => drop(reply.send(Err(ExecuteError::SessionClosed))),
+            Ctl::Execute { reply, .. } => {
+                drop(reply.send(Err(StepFailed::read(ExecuteError::SessionClosed))));
+            }
         }
     }
 }
@@ -294,7 +300,7 @@ fn serve_script(
                         return true;
                     }
                 }
-                None => drop(reply.send(Err(ExecuteError::SessionClosed))),
+                None => drop(reply.send(Err(StepFailed::read(ExecuteError::SessionClosed)))),
             },
         }
     }
@@ -318,8 +324,16 @@ struct Ending {
     event: Option<Event>,
 }
 
+/// The first step's answer while `execute` still owes it, and whether the statement has
+/// applied, which a failure after that point must not report as lost.
+struct FirstAnswer {
+    reply: Option<FirstReply>,
+    applied: bool,
+}
+
 /// Runs one statement under a panic guard. The columns reply lives outside the guarded
 /// closure, so a failure before it goes out answers `Execute` and one after is an event.
+/// A write's failure before it applied is kept for the session when its caller is gone.
 /// Returns whether the session must close.
 fn run_statement(
     conn: &Connection,
@@ -327,9 +341,17 @@ fn run_statement(
     hold: Hold,
     cancel: &DuckCancel,
     job: StatementJob<'_>,
-    reply: oneshot::Sender<Result<Vec<ColumnInfo>, ExecuteError>>,
+    reply: FirstReply,
     events: &mpsc::Sender<Event>,
 ) -> bool {
+    // Only a writable hold can lose a write; a parse that cannot tell counts as one.
+    let text = job.text;
+    let may_write =
+        || !hold.read_only && duckdb_classification(text).map_or(true, |c| c.writes != Writes::No);
+    let failed = |error: ExecuteError, applied: bool| StepFailed {
+        error,
+        keeps_failure: !applied && may_write(),
+    };
     // The statement is stoppable from here until `end`; a cancel that already reached it
     // answers before anything runs.
     let handle = conn.interrupt_handle();
@@ -339,7 +361,7 @@ fn run_statement(
         deadline,
         Arc::new(move || handle.interrupt()),
     ) {
-        drop(reply.send(Err(stop.into())));
+        fail_first(reply, failed(stop.into(), false), &shared.unreported);
         return false;
     }
     let limits = job.limits;
@@ -348,14 +370,18 @@ fn run_statement(
     if hold.wrapped
         && let Err(e) = conn.execute_batch("BEGIN TRANSACTION READ ONLY")
     {
-        drop(reply.send(Err(stopped_or(cancel, &e, hold.read_only))));
+        let error = stopped_or(cancel, &e, hold.read_only);
+        drop(reply.send(Err(StepFailed::read(error))));
         cancel.end();
         // An interrupt late in the BEGIN can fail it with its transaction still open; without
         // a rollback every later wrapped BEGIN would fail. Harmless when none is open.
         let _ = conn.execute_batch("ROLLBACK");
         return false;
     }
-    let mut reply = Some(reply);
+    let mut answer = FirstAnswer {
+        reply: Some(reply),
+        applied: false,
+    };
     let ran = catch_unwind(AssertUnwindSafe(|| {
         execute(
             conn,
@@ -363,7 +389,7 @@ fn run_statement(
             hold.read_only,
             cancel,
             job,
-            &mut reply,
+            &mut answer,
             events,
         )
     }));
@@ -391,8 +417,8 @@ fn run_statement(
         Ok(Err(e)) => e,
         Err(panic) => ExecuteError::database("panic", panic_text(panic.as_ref())),
     };
-    match reply.take() {
-        Some(r) => drop(r.send(Err(failure))),
+    match answer.reply.take() {
+        Some(r) => fail_first(r, failed(failure, answer.applied), &shared.unreported),
         None => drop(events.blocking_send(Event::Failed(failure))),
     }
     lost
@@ -406,7 +432,7 @@ fn execute(
     read_only: bool,
     cancel: &DuckCancel,
     job: StatementJob<'_>,
-    reply: &mut Option<oneshot::Sender<Result<Vec<ColumnInfo>, ExecuteError>>>,
+    answer: &mut FirstAnswer,
     events: &mpsc::Sender<Event>,
 ) -> Result<Ending, ExecuteError> {
     let StatementJob {
@@ -438,6 +464,7 @@ fn execute(
         });
     }
     started.map_err(fail)?;
+    answer.applied = true;
     if duckdb_sets_session(text) {
         shared.settings_changed.store(true, Ordering::SeqCst);
     }
@@ -456,7 +483,7 @@ fn execute(
                 affected += column.iter().flatten().map(i64::cast_unsigned).sum::<u64>();
             }
         }
-        send_columns(reply, Vec::new());
+        send_columns(answer, Vec::new());
         return Ok(Ending {
             truncated: false,
             abandoned: false,
@@ -494,7 +521,7 @@ fn execute(
         .zip(&renderers)
         .map(|(f, r)| ColumnInfo::new(f.name(), r.type_text(), None))
         .collect();
-    send_columns(reply, columns);
+    send_columns(answer, columns);
     Ok(stream_rows(
         &st,
         &renderers,
@@ -615,11 +642,8 @@ fn stream_rows(
     }
 }
 
-fn send_columns(
-    reply: &mut Option<oneshot::Sender<Result<Vec<ColumnInfo>, ExecuteError>>>,
-    columns: Vec<ColumnInfo>,
-) {
-    if let Some(r) = reply.take() {
+fn send_columns(answer: &mut FirstAnswer, columns: Vec<ColumnInfo>) {
+    if let Some(r) = answer.reply.take() {
         let _ = r.send(Ok(columns));
     }
 }

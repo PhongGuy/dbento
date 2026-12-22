@@ -26,6 +26,7 @@ use cancel::WorkerGuard;
 use registry::Mode;
 use worker::{Ctl, Event, Job, Reply, Request, Shared};
 
+use crate::first_step::{FirstStep, Unreported, take_unreported};
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
@@ -56,6 +57,8 @@ pub(crate) struct DuckDriver {
     shared: Arc<Shared>,
     cancel: Arc<DuckCancel>,
     timeout: Option<Duration>,
+    /// How long a settle or close waits before cutting the statement: `DRAIN_CAP` but in tests.
+    drain: Duration,
     /// `current_database()` right after the open; None if it could not be read.
     opened_on: Option<String>,
 }
@@ -69,6 +72,8 @@ pub(crate) struct DuckScript {
     generation: u64,
     /// The session's transaction state, as the worker last published it.
     txn: TxnCell,
+    /// Where a dropped execute leaves its write's failure before it applied.
+    unreported: Unreported,
 }
 
 impl DuckScript {
@@ -94,19 +99,35 @@ impl DuckDriver {
         self.shared.settings_changed.load(Ordering::SeqCst)
     }
 
-    /// Answered once every earlier script has let go; past `DRAIN_CAP` the running statement
-    /// is cancelled, and the session closes if it has not stopped within `INTERRUPT_WAIT`.
+    /// Answered once every earlier script has let go; past the drain cap the running statement
+    /// is cut, and the session closes if it has not stopped within `INTERRUPT_WAIT`, or if
+    /// the cut stopped a dropped write, whose kept error is left for `settle` or `close`.
     async fn settle_worker(&mut self) -> Result<(), ExecuteError> {
         let (done, wait) = oneshot::channel();
         if self.requests.send(Request::Settle { done }).is_err() {
             return Err(ExecuteError::SessionClosed);
         }
-        if self.answered(wait).await {
+        if self.answered(wait).await && !self.cut_a_write() {
             return Ok(());
         }
+        self.close_behind();
+        Err(ExecuteError::SessionClosed)
+    }
+
+    /// Whether a drain cap cut a dropped write whose error no one has reported yet.
+    fn cut_a_write(&self) -> bool {
+        let kept = self
+            .shared
+            .unreported
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        matches!(*kept, Some(ExecuteError::StoppedAtDrainCap))
+    }
+
+    /// Closes the session behind every queued request, without waiting for the worker.
+    fn close_behind(&self) {
         let (done, _) = oneshot::channel();
         let _ = self.requests.send(Request::Close { done });
-        Err(ExecuteError::SessionClosed)
     }
 
     /// Runs `read` on the worker behind every earlier script, as a statement of its own
@@ -190,6 +211,7 @@ impl DuckDriver {
             timeout: self.timeout,
             generation: 0,
             txn: self.shared.txn.clone(),
+            unreported: Arc::clone(&self.shared.unreported),
         }
     }
 
@@ -245,13 +267,13 @@ impl DuckDriver {
             .ok()
     }
 
-    /// Whether the worker answers within `DRAIN_CAP`, or within `INTERRUPT_WAIT` of the cancel
+    /// Whether the worker answers within the drain cap, or within `INTERRUPT_WAIT` of the cut
     /// that follows it.
     async fn answered(&self, mut wait: oneshot::Receiver<()>) -> bool {
-        match tokio::time::timeout(DRAIN_CAP, &mut wait).await {
+        match tokio::time::timeout(self.drain, &mut wait).await {
             Ok(r) => r.is_ok(),
             Err(_) => {
-                self.cancel.cancel();
+                self.cancel.cut_at_cap();
                 matches!(tokio::time::timeout(INTERRUPT_WAIT, wait).await, Ok(Ok(())))
             }
         }
@@ -319,6 +341,7 @@ impl Driver for DuckDriver {
             shared,
             cancel,
             timeout,
+            drain: bounds.drain.unwrap_or(DRAIN_CAP),
             opened_on: None,
         };
         driver.opened_on = driver.current().await;
@@ -379,7 +402,8 @@ impl Driver for DuckDriver {
         {
             return Err(ExecuteError::SessionClosed);
         }
-        let columns = wait.await.map_err(|_| ExecuteError::SessionClosed)??;
+        // Dropped mid-wait, the guard keeps a write's failure for `settle` or `close`.
+        let columns = FirstStep::new(wait, &script.unreported).answer().await?;
         let stream = DuckStream {
             events: rx,
             resume,
@@ -413,19 +437,22 @@ impl Driver for DuckDriver {
         CancelHandle::duckdb(Arc::clone(&self.cancel))
     }
 
-    /// Settles the worker. A dropped DuckDB stream leaves no failure behind: its write was
-    /// applied at execute.
+    /// Settles the worker, then reports once a dropped write's failure from before it
+    /// applied; a write cut at the drain cap reads `StoppedAtDrainCap` and the session closes.
+    /// A dropped stream leaves nothing behind: its write was applied at execute.
     async fn settle(&mut self) -> Result<(), ExecuteError> {
-        self.settle_worker().await
+        let settled = self.settle_worker().await;
+        take_unreported(&self.shared.unreported).map_or(settled, Err)
     }
 
-    /// Returns once the worker has dropped the lease.
+    /// Returns once the worker has dropped the lease, with a dropped write's failure from
+    /// before it applied, `StoppedAtDrainCap` for one the cap cut.
     async fn close(self) -> Result<(), ExecuteError> {
         let (done, wait) = oneshot::channel();
         if self.requests.send(Request::Close { done }).is_ok() && !self.answered(wait).await {
             return Err(ExecuteError::SessionClosed);
         }
-        Ok(())
+        take_unreported(&self.shared.unreported).map_or(Ok(()), Err)
     }
 
     async fn schemas(&mut self) -> Result<Vec<SchemaInfo>, IntrospectError> {
