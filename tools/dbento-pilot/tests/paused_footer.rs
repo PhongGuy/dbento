@@ -200,8 +200,14 @@ async fn the_total_pause_reads_at_three_widths_in_a_session() {
         "fetch-all {all:?} is not whole beside fetch-next {next:?}"
     );
     assert!(
-        next.x >= glyph.x + glyph.w && all.x >= next.x + next.w && all.x + all.w <= gear.x - 8.0,
+        all.x >= next.x + next.w && all.x + all.w <= gear.x - 4.0,
         "fetch-all {all:?} runs into the gear {gear:?}"
+    );
+    // The clipped group ends one 6 px gap before Fetch next, so a whole icon ends by then; the
+    // session rounds each edge to a whole pixel.
+    assert!(
+        glyph.x + glyph.w <= next.x - 6.0 + 1.0,
+        "the pause icon {glyph:?} is cut before fetch-next {next:?}"
     );
     pilot
         .ok("hover", json!({ "target": { "id": ["auto-load-paused"] } }))
@@ -230,9 +236,11 @@ async fn the_total_pause_reads_at_three_widths_in_a_session() {
     let tip = bounds(&tree, "tooltip-frame");
     let frame = frame_of(&tree);
     eprintln!("tooltip {tip:?} in frame {frame:?}");
+    // The kit keeps 4 px from the frame's left edge; at the right the session reports no client
+    // inset, so the 4 px is kept from the viewport and the box only has to stay inside the frame.
     assert!(
-        tip.x >= frame.x + 4.0 - 0.5 && tip.x + tip.w <= frame.x + frame.w - 4.0 + 0.5,
-        "the tooltip {tip:?} is not 4 px inside the window frame {frame:?}"
+        tip.x >= frame.x + 4.0 - 0.5 && tip.x + tip.w <= frame.x + frame.w + 0.5,
+        "the tooltip {tip:?} leaves the window frame {frame:?} or hugs its left edge"
     );
     assert_eq!(pilot.ok("close", json!({})).await["exit_code"], json!(0));
     pilot.assert_bus_untouched();

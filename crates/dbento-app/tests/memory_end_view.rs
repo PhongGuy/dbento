@@ -335,6 +335,43 @@ fn the_total_pause_reads_at_every_width_with_the_explorer_shown(cx: &mut TestApp
     );
 }
 
+// At the smallest window with the explorer shown, the pause icon, both fetch buttons and the
+// remedy all stay whole beside an uncut row count, and the icon still raises its tooltip.
+#[gpui_kit::test]
+fn the_narrowest_paused_footer_keeps_its_icons_whole(cx: &mut TestAppContext) {
+    let o = total_paused(cx);
+    resize(cx, &o, 1_280.);
+    let rows_wide = bounds_of(cx, &o, "footer-rows").unwrap().size.width;
+    resize(cx, &o, 480.);
+    let items = bounds_of(cx, &o, "footer-items").unwrap();
+    let left = bounds_of(cx, &o, "footer-left").unwrap();
+    let pause = bounds_of(cx, &o, "auto-load-paused").expect("the pause icon at 480");
+    let shown = pause.intersect(&items);
+    assert!(
+        shown.size.width >= px(12.) - px(0.01),
+        "the pause icon {pause:?} is cut by {items:?}"
+    );
+    for id in ["fetch-next", "fetch-all", "auto-pause-raise-limit"] {
+        let b = bounds_of(cx, &o, id).unwrap_or_else(|| panic!("{id} at 480"));
+        assert!(
+            b.size.width > px(8.)
+                && b.left() >= items.right() - px(0.5)
+                && b.right() <= left.right() + px(0.5),
+            "{id} {b:?} is clipped: items {items:?}, left {left:?}"
+        );
+    }
+    let rows = bounds_of(cx, &o, "footer-rows").unwrap();
+    assert_eq!(rows.size.width, rows_wide, "the row count is cut");
+    assert!(
+        rows.right() <= items.right() + px(0.5),
+        "{rows:?} in {items:?}"
+    );
+    assert!(
+        has_tip(cx, &o, "auto-load-paused"),
+        "the pause icon raises no tooltip"
+    );
+}
+
 #[gpui_kit::test]
 fn the_memory_note_tooltip_carries_the_note_and_its_remedy(cx: &mut TestAppContext) {
     let o = parked(cx);

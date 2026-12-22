@@ -4059,15 +4059,14 @@ impl Render for ResultsPane {
             // instead, while the action and the lock after them stay whole.
             let fits = Rc::new(Cell::new(None));
             let measured = Rc::clone(&fits);
+            // The last level tightens its gaps and padding so the icons beside the row count fit.
             let row = div()
                 .flex()
                 .items_center()
-                .gap_3()
                 .h_full()
-                .px_3()
                 .map(|d| match last {
-                    false => d.flex_grow(1.).flex_shrink_0(),
-                    true => d.flex_1().min_w_0(),
+                    false => d.gap_3().px_3().flex_grow(1.).flex_shrink_0(),
+                    true => d.gap_1p5().px_2().flex_1().min_w_0(),
                 })
                 .child(
                     div()
@@ -4075,10 +4074,9 @@ impl Render for ResultsPane {
                         .test_support()
                         .flex()
                         .items_center()
-                        .gap_3()
                         .map(|d| match last {
-                            false => d.flex_grow(1.).flex_shrink_0(),
-                            true => d.flex_1().min_w_0(),
+                            false => d.gap_3().flex_grow(1.).flex_shrink_0(),
+                            true => d.gap_1p5().flex_1().min_w_0(),
                         })
                         .child(
                             div()
@@ -4086,10 +4084,9 @@ impl Render for ResultsPane {
                                 .test_support()
                                 .flex()
                                 .items_center()
-                                .gap_3()
                                 .map(|d| match last {
-                                    false => d.flex_none(),
-                                    true => d.flex_initial().min_w_0().overflow_hidden(),
+                                    false => d.gap_3().flex_none(),
+                                    true => d.gap_1p5().flex_initial().min_w_0().overflow_hidden(),
                                 })
                                 // A failure, a write or a statement that never ran has no rows to count.
                                 .when(!failed && status.is_none() && plan_shown.is_none(), |d| {
