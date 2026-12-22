@@ -392,3 +392,151 @@ async fn a_dropped_read_reports_nothing() {
     let ran = run(&mut s, "SELECT 1", Limits::default()).await.remove(0);
     assert_eq!(ran.unwrap().rows, vec![vec![text("1")]]);
 }
+
+/// Holds a read transaction on `path` from another connection until dropped, so a COMMIT on
+/// the file waits out its busy timeout and fails with SQLITE_BUSY.
+struct HeldRead(
+    Option<std::sync::mpsc::Sender<()>>,
+    Option<std::thread::JoinHandle<()>>,
+);
+
+impl HeldRead {
+    fn on(path: std::path::PathBuf) -> Self {
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let reader = std::thread::spawn(move || {
+            let c = rusqlite::Connection::open(path).unwrap();
+            // Under WAL a reader never blocks COMMIT, so the fixture must use a rollback journal.
+            let mode: String = c
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode, "delete", "the fixture must not use WAL");
+            c.execute_batch("BEGIN").unwrap();
+            let _: i64 = c
+                .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+                .unwrap();
+            held_tx.send(()).unwrap();
+            let _ = wait.recv();
+        });
+        held_rx.recv().unwrap();
+        HeldRead(Some(release), Some(reader))
+    }
+}
+
+impl Drop for HeldRead {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        if let Some(reader) = self.1.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+/// Opens a transaction with `setup`, abandons `end` under a held read, and checks settle
+/// reports its SQLITE_BUSY and leaves the transaction open; `finish` then commits it.
+async fn a_dropped_end_fails_under_a_held_read(setup: &str, end: &str, finish: &str) {
+    let fx = sqlite_fixture("CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let _stop = CancelOnDrop(s.cancel_handle());
+    for r in run(&mut s, setup, Limits::default()).await {
+        r.unwrap();
+    }
+    let held = HeldRead::on(fx.db_path());
+    // The caller gives up at 300 ms while `end` waits out the 5 s busy timeout, so the drop
+    // always lands mid-step; settle's 20 s cap is far past both.
+    abandon_first_step(&mut s, end).await;
+    let settled = tokio::time::timeout(Duration::from_secs(20), s.settle())
+        .await
+        .expect("settle outlived its cap");
+    drop(held);
+    assert!(
+        matches!(settled, Err(dbento_core::ExecuteError::Database { .. })),
+        "settle gave {settled:?}"
+    );
+    assert_eq!(
+        s.transaction_state(),
+        dbento_core::TxnState::Open,
+        "the failed end left the transaction open"
+    );
+    for r in run(&mut s, finish, Limits::default()).await {
+        r.unwrap();
+    }
+    s.close().await.unwrap();
+    assert_eq!(
+        fx.count("SELECT count(*) FROM t"),
+        2,
+        "the insert committed"
+    );
+}
+
+#[tokio::test]
+async fn a_dropped_commit_that_fails_is_reported_and_leaves_the_transaction_open() {
+    a_dropped_end_fails_under_a_held_read("BEGIN; INSERT INTO t VALUES (2)", "COMMIT", "COMMIT")
+        .await;
+}
+
+#[tokio::test]
+async fn a_dropped_end_that_fails_is_reported_and_leaves_the_transaction_open() {
+    a_dropped_end_fails_under_a_held_read("BEGIN; INSERT INTO t VALUES (2)", "END", "END").await;
+}
+
+#[tokio::test]
+async fn a_dropped_release_of_the_outer_savepoint_that_fails_is_reported() {
+    // A SAVEPOINT outside a transaction opens one, and releasing it commits.
+    a_dropped_end_fails_under_a_held_read(
+        "SAVEPOINT a; INSERT INTO t VALUES (2)",
+        "RELEASE a",
+        "RELEASE a",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_dropped_commit_that_succeeds_commits_and_reports_nothing() {
+    let fx = sqlite_fixture("CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    for r in run(&mut s, "BEGIN; INSERT INTO t VALUES (2)", Limits::default()).await {
+        r.unwrap();
+    }
+    {
+        let mut script = s.script("COMMIT");
+        let pending = script.next().await.unwrap().unwrap();
+        // A zero timeout polls once, which hands the COMMIT to the worker, then drops the call.
+        let _ = tokio::time::timeout(Duration::ZERO, pending.execute(Limits::default())).await;
+    }
+    s.settle().await.unwrap();
+    assert_eq!(
+        s.transaction_state(),
+        dbento_core::TxnState::Idle,
+        "the dropped COMMIT committed"
+    );
+    s.close().await.unwrap();
+    assert_eq!(
+        fx.count("SELECT count(*) FROM t"),
+        2,
+        "the insert committed"
+    );
+}
+
+#[tokio::test]
+async fn a_dropped_read_naming_a_transaction_keyword_reports_nothing() {
+    let fx = sqlite_fixture("CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let _stop = CancelOnDrop(s.cancel_handle());
+    // The keyword sits in a leading comment, so the read must still be stopped by its drop.
+    let read = format!("/* COMMIT */ {SLOW_FIRST_STEP}");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        abandon_first_step(&mut s, &read).await;
+        s.settle().await.unwrap();
+    })
+    .await
+    .expect("the dropped read kept the worker busy");
+    let ran = run(&mut s, "SELECT count(*) FROM t", Limits::default())
+        .await
+        .remove(0);
+    assert_eq!(
+        ran.unwrap().rows,
+        vec![vec![text("1")]],
+        "the session stays usable"
+    );
+}

@@ -1133,6 +1133,34 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_statements_that_end_a_transaction_are_transaction_control() {
+        // SQLite calls these read-only, so this flag is what keeps a dropped one's failure.
+        for sql in ["COMMIT", "end", "/* c */ RELEASE x"] {
+            assert!(
+                sqlite_classification(sql, true).transaction_control,
+                "{sql}"
+            );
+        }
+        assert!(!sqlite_classification("EXPLAIN COMMIT", true).transaction_control);
+    }
+
+    #[test]
+    fn sqlite_reads_that_name_a_transaction_keyword_are_not_transaction_control() {
+        for sql in [
+            "/* COMMIT */ SELECT 1",
+            "-- END\nSELECT 1",
+            "WITH \"commit\" AS (SELECT 1) SELECT * FROM \"commit\"",
+            "\"commit\"",
+            "SELECT 'ROLLBACK'",
+        ] {
+            assert!(
+                !sqlite_classification(sql, true).transaction_control,
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
     fn sqlite_transaction_control_is_the_leading_keyword_after_comments() {
         for sql in [
             "BEGIN",
