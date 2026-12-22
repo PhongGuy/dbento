@@ -1797,11 +1797,14 @@ impl Session {
     /// is closed and this returns [`ExecuteError::StoppedAtDrainCap`] for a statement that
     /// may write, or [`ExecuteError::SessionClosed`] as on a session whose connection ended;
     /// MySQL kills any statement with `KILL QUERY` and always returns `StoppedAtDrainCap`.
-    /// For a write whose `execute` was dropped before its first answer, SQLite, DuckDB, SQL
-    /// Server and libSQL past the response head report its failure here once; MySQL has closed
-    /// the connection, so this returns [`ExecuteError::SessionClosed`], its fate unknown.
-    /// Postgres, MongoDB, SurrealDB and libSQL before the head do not yet report it, and SQL
-    /// Server waits on it past the cap.
+    /// For a write whose `execute` was dropped before its first answer, SQLite, DuckDB,
+    /// Postgres, SQL Server and libSQL past the response head report its failure here once;
+    /// MySQL has closed the connection, so this returns [`ExecuteError::SessionClosed`], its
+    /// fate unknown. Postgres first waits for the write to end, under the cap, and past it
+    /// stops the write and returns `StoppedAtDrainCap`; a dropped read's failure is never
+    /// reported. MongoDB, SurrealDB and libSQL before the head do not yet report it, and SQL
+    /// Server waits on it past the cap. On Postgres the transaction state reflects a dropped
+    /// statement only after a settle.
     /// A caller that runs a second script on a session settles between them, since a stop
     /// kept for a dropped SQL Server script is otherwise answered for the next one.
     pub async fn settle(&mut self) -> Result<(), ExecuteError> {
@@ -2801,8 +2804,9 @@ impl<'a> Pending<'a> {
 
     /// Runs the statement. An error on its first step comes back here; later errors come
     /// from [`ResultStream::next_batch`]. On SQLite, dropping this future stops a read and
-    /// lets a write finish. On SQLite and DuckDB a dropped write's failure before it applied
-    /// is kept for [`Session::settle`] or [`Session::close`].
+    /// lets a write finish. On SQLite, DuckDB and Postgres a dropped write's failure before it
+    /// applied is kept for [`Session::settle`] or [`Session::close`]; on Postgres the next
+    /// statement runs only once the dropped one has ended.
     pub async fn execute(self, limits: Limits) -> Result<ResultStream<'a>, ExecuteError> {
         let (columns, stream) = match &mut *self.script {
             ScriptInner::Sqlite(s) => {
