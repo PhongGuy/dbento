@@ -2,7 +2,9 @@
 //! page either reads every row, or ends on a NULL key and is refused so the grid skips instead.
 use crate::support::paging::{paged, paged_or_reread, typed_rows};
 use crate::support::{Fixture, sqlite_fixture};
-use dbento_core::{Browse, BrowseError, SessionOptions, Sort, browse_sql};
+use dbento_core::{
+    Browse, BrowseError, Keyset, Limits, Session, SessionOptions, Sort, SortValue, browse_sql,
+};
 
 /// Rowid tables whose keys admit NULL, with NULL runs inside ties of `v` and of the leading key.
 fn fixture() -> Fixture {
@@ -276,4 +278,179 @@ async fn the_rowid_tiebreak_follows_the_declared_key_direction() {
         "v DESC, a DESC NULLS FIRST, b DESC NULLS FIRST, rowid DESC"
     );
     assert_eq!(of(&sh, &unsorted), "k ASC, _rowid_ ASC");
+}
+
+/// The EXPLAIN QUERY PLAN detail lines of `sql`, read through a separate connection.
+fn plan(fx: &Fixture, sql: &str) -> Vec<String> {
+    let c = rusqlite::Connection::open(fx.db_path()).unwrap();
+    let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+    st.query_map([], |r| r.get::<_, String>(3))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Tables large enough that the unanalyzed planner walks the key index, as probed on SQLite 3.55.
+const PLANNED: &str = "\
+    CREATE TABLE f(a INT, b TEXT, v INTEGER, PRIMARY KEY (a, b)); \
+    WITH RECURSIVE r(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM r WHERE i < 20000) \
+      INSERT INTO f SELECT i / 100, CASE WHEN i % 7 = 0 THEN NULL ELSE printf('%06d', i) END, i FROM r; \
+    CREATE TABLE s(k TEXT PRIMARY KEY, v INTEGER); \
+    WITH RECURSIVE r(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM r WHERE i < 20000) \
+      INSERT INTO s SELECT CASE WHEN i % 5 = 0 THEN NULL ELSE printf('%06d', i) END, i FROM r; \
+    CREATE TABLE k3(a INT, b INT, c TEXT, v INTEGER, PRIMARY KEY (a, b, c)); \
+    WITH RECURSIVE r(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM r WHERE i < 20000) \
+      INSERT INTO k3 SELECT CASE WHEN i % 11 = 0 THEN NULL ELSE i / 1000 END, \
+        CASE WHEN i % 13 = 0 THEN NULL ELSE i / 10 END, \
+        CASE WHEN i % 3 = 0 THEN NULL ELSE printf('%d', i) END, i FROM r; \
+    CREATE TABLE d(k INTEGER PRIMARY KEY DESC, v INTEGER); \
+    WITH RECURSIVE r(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM r WHERE i < 5000) \
+      INSERT INTO d SELECT CASE WHEN i % 5 = 0 THEN NULL ELSE i END, i FROM r; \
+    CREATE TABLE e(a INT, b TEXT, v INTEGER, PRIMARY KEY (a DESC, b DESC)); \
+    WITH RECURSIVE r(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM r WHERE i < 5000) \
+      INSERT INTO e SELECT i / 100, CASE WHEN i % 7 = 0 THEN NULL ELSE printf('%06d', i) END, i FROM r;";
+
+fn n(s: &str) -> SortValue {
+    SortValue::Number(s.to_owned())
+}
+fn t(s: &str) -> SortValue {
+    SortValue::Text(s.to_owned())
+}
+/// A row's key: each key column beside its value.
+type Key<'a> = Vec<(&'a str, SortValue)>;
+
+/// The cursor after a row keyed `key`, sorted on its first column.
+fn after_key(key: &[(&str, SortValue)]) -> Keyset {
+    let key: Vec<(String, SortValue)> = key
+        .iter()
+        .map(|(c, v)| ((*c).to_owned(), v.clone()))
+        .collect();
+    Keyset::sorted(key[0].1.clone(), key)
+}
+
+#[tokio::test]
+async fn the_wrapped_continuation_merges_index_searches_without_a_sort() {
+    let fx = sqlite_fixture(PLANNED, "");
+    let cases: [(&str, Key, Option<&str>); 6] = [
+        ("f", vec![("a", n("50")), ("b", t("005001"))], None),
+        ("f", vec![("a", n("50")), ("b", t("005001"))], Some("v > 3")),
+        ("s", vec![("k", t("005001"))], None),
+        (
+            "k3",
+            vec![("a", n("5")), ("b", n("500")), ("c", t("5002"))],
+            None,
+        ),
+        ("d", vec![("k", n("501"))], None),
+        ("e", vec![("a", n("20")), ("b", t("002050"))], None),
+    ];
+    for (table, key, filter) in cases {
+        let target = fx.target(table).await;
+        let first = Browse::new(filter.map(str::to_owned), Some(Sort::new(key[0].0, true)));
+        let base = plan(&fx, &browse_sql(&target, &first).unwrap()).join(" | ");
+        assert!(!base.contains("TEMP B-TREE"), "{table} base: {base}");
+        let next = first.clone().with_after(after_key(&key));
+        let lines = plan(&fx, &browse_sql(&target, &next).unwrap());
+        let all = lines.join(" | ");
+        assert!(all.contains("MERGE (UNION ALL)"), "{table}: {all}");
+        assert!(!all.contains("TEMP B-TREE"), "{table}: {all}");
+        for line in &lines {
+            assert!(
+                !line.starts_with("SCAN ") || line.starts_with("SCAN (subquery"),
+                "{table}: {all}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn ascending_browses_of_a_nullable_key_add_no_sort() {
+    let fx = sqlite_fixture(PLANNED, "");
+    let cases: [(&str, Key); 3] = [
+        ("f", vec![("a", n("50")), ("b", t("005001"))]),
+        ("d", vec![("k", n("501"))]),
+        ("e", vec![("a", n("20")), ("b", t("002050"))]),
+    ];
+    for (table, key) in cases {
+        let target = fx.target(table).await;
+        let owned: Vec<(String, SortValue)> = key
+            .iter()
+            .map(|(c, v)| ((*c).to_owned(), v.clone()))
+            .collect();
+        let sorted = Browse::new(None, Some(Sort::new(key[0].0, false)));
+        let browses = [
+            Browse::default(),
+            Browse::default().with_after(Keyset::new(owned)),
+            sorted.clone(),
+            sorted.with_after(after_key(&key)),
+        ];
+        for browse in browses {
+            let all = plan(&fx, &browse_sql(&target, &browse).unwrap()).join(" | ");
+            assert!(!all.contains("TEMP B-TREE"), "{table} {browse:?}: {all}");
+            assert!(!all.contains("UNION"), "{table} {browse:?}: {all}");
+        }
+    }
+}
+
+/// The name and type of each column `sql` reports, read through the session.
+async fn columns_of(s: &mut Session, sql: &str) -> Vec<(String, String)> {
+    let mut script = s.script(sql);
+    let pending = script
+        .next()
+        .await
+        .expect("one statement")
+        .expect("it prepares");
+    let mut stream = pending.execute(Limits::default()).await.expect("it runs");
+    let columns = stream
+        .columns()
+        .iter()
+        .map(|c| (c.name().to_owned(), c.type_name().to_owned()))
+        .collect();
+    while stream.next_batch().await.expect("a batch").is_some() {}
+    columns
+}
+
+#[tokio::test]
+async fn a_wrapped_continuation_returns_the_columns_of_its_first_page() {
+    let fx = sqlite_fixture(
+        "CREATE TABLE x(a INT, b TEXT, \"odd \"\"name\"\" col\" VARCHAR(10), untyped, n NUMERIC, \
+           gv INT GENERATED ALWAYS AS (a * 2) VIRTUAL, \
+           gs TEXT GENERATED ALWAYS AS (b || 'x') STORED, PRIMARY KEY (a, b)); \
+         INSERT INTO x(a, b, \"odd \"\"name\"\" col\", untyped, n) \
+           VALUES (1, 'p', 'o', 1, 1), (1, NULL, 'o', 2, 2), (0, 'q', 'o', 3, 3);",
+        "",
+    );
+    let target = fx.target("x").await;
+    let mut s = fx.session(SessionOptions::default()).await;
+    let first = Browse::new(None, Some(Sort::new("a", true)));
+    let next = first
+        .clone()
+        .with_after(after_key(&[("a", n("1")), ("b", t("p"))]));
+    let sql = browse_sql(&target, &next).unwrap();
+    assert!(sql.contains("UNION ALL"), "{sql}");
+    let page1 = columns_of(&mut s, &browse_sql(&target, &first).unwrap()).await;
+    let names: Vec<&str> = page1.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["a", "b", "odd \"name\" col", "untyped", "n", "gv", "gs"]
+    );
+    assert_eq!(columns_of(&mut s, &sql).await, page1);
+    let rows = typed_rows(&mut s, &sql, None).await;
+    assert_eq!(
+        rows.len(),
+        2,
+        "the NULL b under a = 1, then a = 0: {rows:?}"
+    );
+}
+
+#[tokio::test]
+async fn grid_paging_reads_every_row_once_after_analyze() {
+    let fx = sqlite_fixture(&format!("{GRID} ANALYZE;"), "");
+    for (table, columns) in [
+        ("run", &["k", "v"][..]),
+        ("lead", &["a", "b", "v"][..]),
+        ("k3", &["a", "b", "c", "v"][..]),
+        ("dd", &["a", "b", "v"][..]),
+    ] {
+        grid_reads_every_row_once(&fx, table, columns, Paths::Both).await;
+    }
 }
