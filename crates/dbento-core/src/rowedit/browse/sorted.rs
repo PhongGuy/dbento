@@ -239,8 +239,9 @@ pub(crate) enum Continue {
     Union(Vec<String>),
 }
 
-/// The condition that keeps rows after `value` in the sort column and `key` among its ties,
-/// refused (`Keyset`) unless the engine's NULL placement is known, the target has a stable key,
+/// What keeps rows after `value` in the sort column and `key` among its ties: one condition
+/// (`Where`), or, on a native DESC sort, the disjoint branches of a wrapped UNION ALL (`Union`).
+/// Refused (`Keyset`) unless the engine's NULL placement is known, the target has a stable key,
 /// `key` names its identity columns in order with values, and a NULL value can be placed.
 pub(crate) fn sorted_condition(
     target: &EditTarget,
@@ -280,8 +281,17 @@ pub(crate) fn sorted_condition(
         // A NULL key part was refused above, so every key part has a literal.
         vals.extend(sort_literal(target, v, column)?);
     }
+    // A native DESC sort descends level by level, the sort column first, over the key parts
+    // just written; its cursor value is never NULL.
     if target.native_desc(sort) {
-        return native_branches(target, sort, value, key).map(Continue::Union);
+        let x = sort_literal(target, value, &sort.column)?.ok_or(BrowseError::Keyset)?;
+        let nullable = |c: &str| target.column(c).is_some_and(|c| c.meta().nullable());
+        let mut levels = vec![(target.key_term(&sort.column), x, !not_null)];
+        let names = key.iter().filter(|(c, _)| breaks_tie(&c)).map(|(c, _)| c);
+        for ((term, literal), name) in cols.into_iter().zip(vals).zip(names) {
+            levels.push((term, literal, nullable(name)));
+        }
+        return Ok(Continue::Union(native_branches(&levels)));
     }
     // A NULL cursor has no place to resume from unless key columns order the NULL run.
     let x = match sort_literal(target, value, &sort.column)? {
@@ -318,34 +328,17 @@ pub(crate) fn sorted_condition(
     }))
 }
 
-/// The disjoint branches past a cursor on a native DESC sort, deepest level first: for each
-/// level, rows equal on the levels above and below on this one, then those NULL on it when it
-/// may be NULL. Each branch walks the key index on its own; a NULL cursor part is refused.
-fn native_branches(
-    target: &EditTarget,
-    sort: &Sort,
-    value: &SortValue,
-    key: &[(String, SortValue)],
-) -> Result<Vec<String>, BrowseError> {
-    let mut levels = vec![(sort.column.as_str(), value)];
-    levels.extend(
-        key.iter()
-            .filter(|(c, _)| target.breaks_ties(c, &sort.column))
-            .map(|(c, v)| (c.as_str(), v)),
-    );
-    let mut terms = Vec::new();
-    for (column, v) in &levels {
-        let literal = sort_literal(target, v, column)?.ok_or(BrowseError::Keyset)?;
-        let nullable = target.column(column).is_some_and(|c| c.meta().nullable());
-        terms.push((target.key_term(column), literal, nullable));
-    }
+/// The disjoint branches past a cursor on a native DESC sort, deepest level first. Each level is
+/// a key term, its cursor literal and whether it may be NULL: rows equal on the levels above and
+/// below on this one, then those NULL on it when it may be. Each branch walks the key index alone.
+fn native_branches(levels: &[(String, String, bool)]) -> Vec<String> {
     let mut branches = Vec::new();
-    for depth in (0..terms.len()).rev() {
-        let mut equal: Vec<String> = terms[..depth]
+    for depth in (0..levels.len()).rev() {
+        let mut equal: Vec<String> = levels[..depth]
             .iter()
             .map(|(c, v, _)| format!("{c} = {v}"))
             .collect();
-        let (c, v, nullable) = &terms[depth];
+        let (c, v, nullable) = &levels[depth];
         equal.push(format!("{c} < {v}"));
         branches.push(equal.join(" AND "));
         if *nullable {
@@ -354,7 +347,7 @@ fn native_branches(
             branches.push(equal.join(" AND "));
         }
     }
-    Ok(branches)
+    branches
 }
 
 /// The literal a sort cursor writes for `value`, None for Null; a value with no exact literal

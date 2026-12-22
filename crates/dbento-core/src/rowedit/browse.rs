@@ -165,11 +165,12 @@ pub fn browse_sql(target: &EditTarget, browse: &Browse) -> Result<String, Browse
         .as_ref()
         .map(|k| keyset_condition(target, browse, k))
         .transpose()?;
-    let order = browse_order(target, browse, keyset.as_ref())?;
-    if let Some(Continue::Union(branches)) = &keyset {
+    let loc = matches!(keyset, Some(Continue::Union(_))).then(|| locator_name(target));
+    let order = browse_order(target, browse, loc.as_deref())?;
+    if let (Some(Continue::Union(branches)), Some(loc)) = (&keyset, &loc) {
         // Only a target with a rowid tiebreak continues through a union.
         let alias = target.row_tiebreak().ok_or(BrowseError::Keyset)?;
-        let sql = wrapped_union(target, browse, alias, branches, &order);
+        let sql = wrapped_union(target, browse, alias, loc, branches, &order);
         one_statement(engine, &sql)?;
         return Ok(sql);
     }
@@ -197,11 +198,11 @@ pub fn browse_sql(target: &EditTarget, browse: &Browse) -> Result<String, Browse
 }
 
 /// The terms of `browse`'s ORDER BY: the sort, the key tiebreak and, in the NULL-key gate, the
-/// rowid alias, spelled as the wrapped union's locator when the cursor continues through one.
+/// rowid alias, spelled as the wrapped union's locator `loc` when the cursor continues through one.
 fn browse_order(
     target: &EditTarget,
     browse: &Browse,
-    keyset: Option<&Continue>,
+    loc: Option<&str>,
 ) -> Result<Vec<String>, BrowseError> {
     let ident = |name: &str| quote_ident(target.engine(), name);
     let mut order = Vec::new();
@@ -241,10 +242,7 @@ fn browse_order(
         // a re-read of the base then agree on where every tied row falls.
         if let Some(alias) = target.row_tiebreak() {
             let descending = browse.sort.as_ref().is_some_and(|s| s.descending);
-            let term = match keyset {
-                Some(Continue::Union(_)) => locator_name(target),
-                _ => ident(alias),
-            };
+            let term = loc.map_or_else(|| ident(alias), str::to_owned);
             order.push(format!("{term} {}", target.row_dir(descending)));
         }
     }
@@ -269,17 +267,17 @@ fn locator_name(target: &EditTarget) -> String {
     name
 }
 
-/// The continuation of a native DESC sort: each branch selects rowid `alias` as the locator beside
-/// the browse's rows, and the outer select drops it again, listing the target's columns.
+/// The continuation of a native DESC sort: each branch selects rowid `alias` as locator `loc`
+/// beside the browse's rows, and the outer select drops it again, listing the target's columns.
 fn wrapped_union(
     target: &EditTarget,
     browse: &Browse,
     alias: &str,
+    loc: &str,
     branches: &[String],
     order: &[String],
 ) -> String {
     let engine = target.engine();
-    let loc = locator_name(target);
     let joiner = if filter(browse).is_some() {
         "AND"
     } else {
@@ -288,7 +286,7 @@ fn wrapped_union(
     let head = format!(
         "SELECT {} AS {}, *\n{}",
         quote_ident(engine, alias),
-        quote_ident(engine, &loc),
+        quote_ident(engine, loc),
         from_where(target, browse)
     );
     let parts: Vec<String> = branches
