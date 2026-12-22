@@ -180,7 +180,7 @@ async fn a_key_no_looser_than_its_index_keeps_its_sql() {
         let t = keyed(column, key, "").target("t").await;
         assert_eq!(
             browse_sql(&t, &Browse::default()).unwrap(),
-            "SELECT *\nFROM main.t\nORDER BY k ASC",
+            "SELECT *\nFROM main.t\nORDER BY k ASC, rowid ASC",
             "{column:?} {key:?}"
         );
     }
