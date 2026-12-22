@@ -20,6 +20,7 @@ pub struct EditColumn {
     insertable: bool,
     key_binary: bool,
     key_desc: bool,
+    collation: Option<String>,
 }
 
 impl EditColumn {
@@ -31,7 +32,20 @@ impl EditColumn {
             insertable: editable,
             key_binary: false,
             key_desc: false,
+            collation: None,
         }
+    }
+
+    /// The column with its declared collation set; BINARY in any case is stored as None.
+    pub(crate) fn with_collation(mut self, collation: Option<String>) -> Self {
+        self.collation = collation.filter(|n| !n.eq_ignore_ascii_case("BINARY"));
+        self
+    }
+
+    /// The column's declared collation as SQLite reports it, None for BINARY or when the column
+    /// is not a table column. Always None off SQLite.
+    pub fn collation(&self) -> Option<&str> {
+        self.collation.as_deref()
     }
 
     /// The column with [`Self::key_binary`] set to `on`.
@@ -467,10 +481,25 @@ pub(crate) async fn sqlite_edit_target(
             } else {
                 (Vec::new(), Vec::new())
             };
-            Ok(Some((kind, name, writable, loose, desc)))
+            // A column SQLite cannot describe (one of a virtual table) has no collation to
+            // honour, so its error leaves it None instead of failing the target.
+            let collations: Vec<Option<String>> = writable
+                .iter()
+                .map(|(column, _)| {
+                    (kind == "table")
+                        .then(|| {
+                            c.column_metadata(Some(schema.as_str()), name.as_str(), column.as_str())
+                                .ok()
+                        })
+                        .flatten()
+                        .and_then(|(_, coll, ..)| coll)
+                        .map(|coll| coll.to_string_lossy().into_owned())
+                })
+                .collect();
+            Ok(Some((kind, name, writable, loose, desc, collations)))
         })
         .await?;
-    let Some((kind, name, writable, loose, desc)) = found else {
+    let Some((kind, name, writable, loose, desc, collations)) = found else {
         return Err(missing(rel));
     };
     let rel = &RelationRef::new(rel.schema(), name);
@@ -487,10 +516,13 @@ pub(crate) async fn sqlite_edit_target(
         .collect();
     let columns: Vec<EditColumn> = zip_columns(metas, extra)?
         .into_iter()
-        .map(|c| {
+        .zip(collations)
+        .map(|(c, coll)| {
             let on = loose.iter().any(|n| n == c.name());
             let down = desc.iter().any(|n| n == c.name());
-            c.with_key_binary(on).with_key_desc(down)
+            c.with_key_binary(on)
+                .with_key_desc(down)
+                .with_collation(coll)
         })
         .collect();
 
