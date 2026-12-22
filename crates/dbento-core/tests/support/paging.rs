@@ -145,9 +145,11 @@ pub async fn page_all(
     nulls
 }
 
-/// The rows a paged browse read and every cursor refusal that sent it back to a re-read.
+/// The rows a paged browse read, how many pages continued after a cursor, and every cursor
+/// refusal that sent it back to a re-read.
 pub struct Reread {
     pub rows: Vec<Vec<Typed>>,
+    pub continued: usize,
     pub refusals: Vec<BrowseError>,
 }
 
@@ -164,12 +166,16 @@ pub async fn paged_or_reread(
     let whole = browse_sql(target, browse).expect("the browse without a cursor builds");
     let mut rows: Vec<Vec<Typed>> = typed_rows(s, &whole, Some(cap)).await;
     let mut refusals = Vec::new();
+    let mut continued = 0;
     let mut full = rows.len() as u64 == cap;
     while full {
         let last = rows.last().expect("a full page has rows");
         let after = cursor(target, last, column).expect("the last row gives a cursor");
         let page = match browse_sql(target, &browse.clone().with_after(after)) {
-            Ok(sql) => typed_rows(s, &sql, Some(cap)).await,
+            Ok(sql) => {
+                continued += 1;
+                typed_rows(s, &sql, Some(cap)).await
+            }
             Err(e) => {
                 refusals.push(e);
                 let loaded = rows.len();
@@ -181,5 +187,9 @@ pub async fn paged_or_reread(
         rows.extend(page);
         assert!(rows.len() < 10_000, "paging never ended: {browse:?}");
     }
-    Reread { rows, refusals }
+    Reread {
+        rows,
+        continued,
+        refusals,
+    }
 }

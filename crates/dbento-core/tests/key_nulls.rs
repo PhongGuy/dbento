@@ -146,11 +146,23 @@ fn grid_browses(columns: &[&str], filter: &str) -> Vec<Browse> {
         .collect()
 }
 
+/// Which paths a table's grid runs must take: keyset pages after a non-NULL cursor, Skip
+/// re-reads after a cursor with a NULL key part, or both.
+#[derive(Clone, Copy, PartialEq)]
+enum Paths {
+    Both,
+    KeysetOnly,
+    SkipOnly,
+}
+
 /// Pages every grid browse of `table` at each size in CAPS as the grid does, a refused cursor
-/// re-reading the base, and checks each run reads one full read's rows in its order.
-async fn grid_reads_every_row_once(fx: &Fixture, table: &str, columns: &[&str]) {
+/// re-reading the base, and checks each run reads one full read's rows in its order. Across all
+/// runs the table takes exactly the `paths` named, so a gate that refuses every cursor, or none,
+/// cannot pass by never paging the way the table needs.
+async fn grid_reads_every_row_once(fx: &Fixture, table: &str, columns: &[&str], paths: Paths) {
     let t = fx.target(table).await;
     let mut s = fx.session(SessionOptions::default()).await;
+    let (mut continued, mut refused) = (0, 0);
     for browse in grid_browses(columns, "v % 3 <> 1") {
         let full = typed_rows(&mut s, &browse_sql(&t, &browse).unwrap(), None).await;
         for cap in CAPS {
@@ -159,45 +171,81 @@ async fn grid_reads_every_row_once(fx: &Fixture, table: &str, columns: &[&str]) 
             for refusal in &read.refusals {
                 assert_eq!(*refusal, BrowseError::Keyset, "{table} {browse:?} by {cap}");
             }
+            continued += read.continued;
+            refused += read.refusals.len();
         }
     }
+    let keyset = paths != Paths::SkipOnly;
+    let skip = paths != Paths::KeysetOnly;
+    assert_eq!(continued > 0, keyset, "{table}: {continued} keyset pages");
+    assert_eq!(refused > 0, skip, "{table}: {refused} Skip re-reads");
 }
 
 #[tokio::test]
 async fn a_null_run_longer_than_every_page_reads_every_row_once() {
-    grid_reads_every_row_once(&sqlite_fixture(GRID, ""), "run", &["k", "v"]).await;
+    grid_reads_every_row_once(&sqlite_fixture(GRID, ""), "run", &["k", "v"], Paths::Both).await;
 }
 
 #[tokio::test]
 async fn rows_sharing_one_leading_value_read_every_row_once() {
-    grid_reads_every_row_once(&sqlite_fixture(GRID, ""), "lead", &["a", "b", "v"]).await;
+    grid_reads_every_row_once(
+        &sqlite_fixture(GRID, ""),
+        "lead",
+        &["a", "b", "v"],
+        Paths::Both,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn all_null_keys_read_every_row_once() {
-    grid_reads_every_row_once(&sqlite_fixture(GRID, ""), "alln", &["k", "v"]).await;
+    grid_reads_every_row_once(
+        &sqlite_fixture(GRID, ""),
+        "alln",
+        &["k", "v"],
+        Paths::SkipOnly,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn a_three_column_key_with_nulls_at_each_level_reads_every_row_once() {
-    grid_reads_every_row_once(&sqlite_fixture(GRID, ""), "k3", &["a", "b", "c", "v"]).await;
+    grid_reads_every_row_once(
+        &sqlite_fixture(GRID, ""),
+        "k3",
+        &["a", "b", "c", "v"],
+        Paths::Both,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn ties_on_the_sort_column_read_every_row_once() {
-    grid_reads_every_row_once(&sqlite_fixture(GRID, ""), "ties", &["a", "b", "w", "v"]).await;
+    grid_reads_every_row_once(
+        &sqlite_fixture(GRID, ""),
+        "ties",
+        &["a", "b", "w", "v"],
+        Paths::Both,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn a_without_rowid_twin_reads_every_row_once() {
-    grid_reads_every_row_once(&sqlite_fixture(GRID, ""), "twin", &["a", "b", "w", "v"]).await;
+    grid_reads_every_row_once(
+        &sqlite_fixture(GRID, ""),
+        "twin",
+        &["a", "b", "w", "v"],
+        Paths::KeysetOnly,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn descending_declared_keys_read_every_row_once() {
     let fx = sqlite_fixture(GRID, "");
-    grid_reads_every_row_once(&fx, "dk", &["k", "v"]).await;
-    grid_reads_every_row_once(&fx, "dd", &["a", "b", "v"]).await;
+    grid_reads_every_row_once(&fx, "dk", &["k", "v"], Paths::Both).await;
+    grid_reads_every_row_once(&fx, "dd", &["a", "b", "v"], Paths::Both).await;
 }
 
 #[tokio::test]
