@@ -134,6 +134,130 @@ async fn a_dropped_write_still_commits_every_row() {
     assert_eq!(fx.count("SELECT count(*) FROM t"), 5000);
 }
 
+/// Reads `t`, then counts a recursive scan for minutes before its one row, so the worker is
+/// still on the first step, with no stream yet, when its caller gives up.
+const SLOW_FIRST_STEP: &str = "SELECT (SELECT count(*) FROM t) + (SELECT count(*) FROM (WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 1000000000) SELECT x FROM r))";
+
+/// Cancels the session's statement when the test ends, so a failing run leaves no busy worker.
+struct CancelOnDrop(dbento_core::CancelHandle);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// Opens a separate writer on `path` and times one committed update of `t`.
+async fn timed_write(path: std::path::PathBuf) -> (rusqlite::Result<()>, Duration) {
+    tokio::task::spawn_blocking(move || {
+        let start = std::time::Instant::now();
+        let c = rusqlite::Connection::open(path).unwrap();
+        c.busy_timeout(Duration::from_secs(3)).unwrap();
+        let wrote = c.execute_batch("BEGIN IMMEDIATE; UPDATE t SET v = v + 1; COMMIT");
+        (wrote, start.elapsed())
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_read_abandoned_on_its_first_step_lets_go_of_its_lock() {
+    let fx = sqlite_fixture("CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let _stop = CancelOnDrop(s.cancel_handle());
+    let mut script = s.script(SLOW_FIRST_STEP);
+    let pending = script.next().await.unwrap().unwrap();
+    // The caller gives up while the first step still runs, dropping the execute future.
+    let gave_up = tokio::time::timeout(
+        Duration::from_millis(300),
+        pending.execute(Limits::default()),
+    )
+    .await;
+    assert!(gave_up.is_err(), "the first step finished within 300 ms");
+    let (wrote, took) = timed_write(fx.db_path()).await;
+    wrote.expect("the abandoned read still held its lock");
+    assert!(took < Duration::from_secs(3), "the writer waited {took:?}");
+}
+
+#[tokio::test]
+async fn a_write_abandoned_on_its_first_step_still_commits() {
+    let fx = sqlite_fixture("CREATE TABLE w(n INTEGER)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    {
+        // An aggregate of a second or two before its one inserted row, well under the drain cap.
+        let mut script = s.script(
+            "INSERT INTO w SELECT count(*) FROM (WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 3000000) SELECT x FROM r)",
+        );
+        let pending = script.next().await.unwrap().unwrap();
+        let gave_up = tokio::time::timeout(
+            Duration::from_millis(300),
+            pending.execute(Limits::default()),
+        )
+        .await;
+        assert!(gave_up.is_err(), "the first step finished within 300 ms");
+    }
+    s.settle().await.unwrap();
+    s.close().await.unwrap();
+    assert_eq!(fx.count("SELECT n FROM w"), 3_000_000);
+}
+
+/// Starts `sql` and gives up on its execute while the first step still runs.
+async fn abandon_first_step(s: &mut Session, sql: &str) {
+    let mut script = s.script(sql);
+    let pending = script.next().await.unwrap().unwrap();
+    let gave_up = tokio::time::timeout(
+        Duration::from_millis(300),
+        pending.execute(Limits::default()),
+    )
+    .await;
+    assert!(gave_up.is_err(), "the first step finished within 300 ms");
+}
+
+#[tokio::test]
+async fn a_read_abandoned_inside_a_transaction_keeps_the_earlier_write() {
+    let fx = sqlite_fixture("CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let _stop = CancelOnDrop(s.cancel_handle());
+    for r in run(&mut s, "BEGIN; INSERT INTO t VALUES (2)", Limits::default()).await {
+        r.unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        abandon_first_step(&mut s, SLOW_FIRST_STEP).await;
+        s.settle().await.unwrap();
+    })
+    .await
+    .expect("the abandoned read kept the worker busy");
+    // Stopping the read must not roll back the transaction it ran in.
+    assert_eq!(s.transaction_state(), dbento_core::TxnState::Open);
+    for r in run(&mut s, "COMMIT", Limits::default()).await {
+        r.unwrap();
+    }
+    s.close().await.unwrap();
+    assert_eq!(fx.count("SELECT count(*) FROM t"), 2);
+}
+
+#[tokio::test]
+async fn the_statement_after_an_abandoned_read_runs_to_its_end() {
+    let fx = sqlite_fixture("CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let _stop = CancelOnDrop(s.cancel_handle());
+    // Long enough to pass the progress handler many times, so a stop aimed at the wrong
+    // statement would cut it short.
+    let ran = tokio::time::timeout(Duration::from_secs(10), async {
+        abandon_first_step(&mut s, SLOW_FIRST_STEP).await;
+        run(
+            &mut s,
+            "SELECT count(*) FROM (WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 300000) SELECT x FROM r)",
+            Limits::default(),
+        )
+        .await
+        .remove(0)
+    })
+    .await
+    .expect("the abandoned read kept the worker busy");
+    assert_eq!(ran.unwrap().rows, vec![vec![text("300000")]]);
+}
+
 #[tokio::test]
 async fn session_types_and_futures_are_send() {
     fn is_send<T: Send>(_: &T) {}
