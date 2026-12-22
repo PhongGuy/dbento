@@ -90,3 +90,24 @@ async fn explain_with_a_placeholder_says_why() {
         other => panic!("{:?}", other.err()),
     }
 }
+
+#[tokio::test]
+async fn a_bind_error_comes_back_from_execute() {
+    let fx = pg_fixture("").await;
+    let mut s = fx.session(SessionOptions::default()).await;
+    let v = values(&[(named(":v"), Some("x"))]);
+    {
+        let mut script = s.script_with("SELECT :v::int", &v).unwrap();
+        let p = script.next().await.unwrap().unwrap();
+        let r = p.execute(Limits::default()).await;
+        assert!(
+            matches!(r, Err(ExecuteError::Database { .. })),
+            "{:?}",
+            r.map(|_| ())
+        );
+    }
+    let next = crate::support::run(&mut s, "SELECT 1", Limits::default())
+        .await
+        .remove(0);
+    assert!(next.is_ok(), "{:?}", next.map(|_| ()));
+}

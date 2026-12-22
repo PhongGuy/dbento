@@ -69,7 +69,7 @@ async fn first_cell(s: &mut Session, sql: &str) -> crate::support::Cell {
 
 mod postgres {
     use super::*;
-    use crate::support::{PgFixture, collect, pg_fixture};
+    use crate::support::{PgFixture, collect, named, pg_fixture, values as bind};
     use dbento_core::{OnTruncate, SessionOptions, TxnError, TxnState};
 
     /// The holder's open insert of `(1, 'holder')`, which the session's insert of key 1 waits on.
@@ -321,6 +321,47 @@ mod postgres {
             "the session's insert never ended"
         );
         (fx, s)
+    }
+
+    /// `dropped_behind_a_holder` with the session's value bound as `:v`, so it runs on the
+    /// extended protocol.
+    async fn dropped_bound_behind_a_holder(end: &str) -> (PgFixture, Session) {
+        let Held {
+            fx,
+            holder,
+            mut s,
+            pid,
+        } = behind_a_holder(SessionOptions::default(), HOLD_KEY).await;
+        {
+            let v = bind(&[(named(":v"), Some("session"))]);
+            let mut script = s.script_with("INSERT INTO t VALUES (1, :v)", &v).unwrap();
+            abandon_piece(&mut script, Limits::default()).await;
+        }
+        holder.batch_execute(end).await.unwrap();
+        assert!(
+            not_active(&fx, &pid).await,
+            "the session's insert never ended"
+        );
+        (fx, s)
+    }
+
+    #[tokio::test]
+    async fn a_dropped_bound_write_that_fails_reports_its_error_once() {
+        let (fx, mut s) = dropped_bound_behind_a_holder("COMMIT").await;
+        let r = settled(&mut s).await;
+        assert!(matches!(r, Err(ExecuteError::Database { .. })), "{r:?}");
+        settled(&mut s).await.unwrap();
+        closed(s).await.unwrap();
+        assert_eq!(values(&fx).await.as_deref(), Some("holder"));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_bound_write_that_succeeds_keeps_its_row() {
+        let (fx, mut s) = dropped_bound_behind_a_holder("ROLLBACK").await;
+        settled(&mut s).await.unwrap();
+        assert_eq!(first_cell(&mut s, "SELECT v FROM t").await, text("session"));
+        closed(s).await.unwrap();
+        assert_eq!(values(&fx).await.as_deref(), Some("session"));
     }
 
     #[tokio::test]
