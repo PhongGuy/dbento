@@ -231,15 +231,24 @@ fn expanded(columns: &[String], values: &[String], op: &str) -> String {
     format!("{c} {op} {v} OR ({c} = {v} AND {rest})")
 }
 
-/// The condition that keeps rows after `value` in the sort column and `key` among its ties,
-/// refused (`Keyset`) unless the engine's NULL placement is known, the target has a stable key,
+/// What a cursor continues with: one condition ANDed into the browse, or the disjoint
+/// branches of a wrapped UNION ALL, deepest level first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Continue {
+    Where(String),
+    Union(Vec<String>),
+}
+
+/// What keeps rows after `value` in the sort column and `key` among its ties: one condition
+/// (`Where`), or, on a native DESC sort, the disjoint branches of a wrapped UNION ALL (`Union`).
+/// Refused (`Keyset`) unless the engine's NULL placement is known, the target has a stable key,
 /// `key` names its identity columns in order with values, and a NULL value can be placed.
 pub(crate) fn sorted_condition(
     target: &EditTarget,
     sort: &Sort,
     value: &SortValue,
     key: &[(String, SortValue)],
-) -> Result<String, BrowseError> {
+) -> Result<Continue, BrowseError> {
     if let Some(refusal) = keyset_refusal(target, &sort.column) {
         return Err(refusal);
     }
@@ -272,6 +281,18 @@ pub(crate) fn sorted_condition(
         // A NULL key part was refused above, so every key part has a literal.
         vals.extend(sort_literal(target, v, column)?);
     }
+    // A native DESC sort descends level by level, the sort column first, over the key parts
+    // just written; its cursor value is never NULL.
+    if target.native_desc(sort) {
+        let x = sort_literal(target, value, &sort.column)?.ok_or(BrowseError::Keyset)?;
+        let nullable = |c: &str| target.column(c).is_some_and(|c| c.meta().nullable());
+        let mut levels = vec![(target.key_term(&sort.column), x, !not_null)];
+        let names = key.iter().filter(|(c, _)| breaks_tie(&c)).map(|(c, _)| c);
+        for ((term, literal), name) in cols.into_iter().zip(vals).zip(names) {
+            levels.push((term, literal, nullable(name)));
+        }
+        return Ok(Continue::Union(native_branches(&levels)));
+    }
     // A NULL cursor has no place to resume from unless key columns order the NULL run.
     let x = match sort_literal(target, value, &sort.column)? {
         None if cols.is_empty() || not_null => return Err(BrowseError::Keyset),
@@ -284,14 +305,14 @@ pub(crate) fn sorted_condition(
     if cols.is_empty()
         && let Some(x) = &x
     {
-        return Ok(if nulls_after && !not_null {
+        return Ok(Continue::Where(if nulls_after && !not_null {
             format!("({a} {op} {x} OR {a} IS NULL)")
         } else {
             format!("({a} {op} {x})")
-        });
+        }));
     }
     let t = |c: &[String], v: &[String]| tuple_cmp(form, c, v, op);
-    Ok(match x {
+    Ok(Continue::Where(match x {
         Some(x) => {
             let all_cols = [vec![a.clone()], cols].concat();
             let all_vals = [vec![x], vals].concat();
@@ -304,7 +325,29 @@ pub(crate) fn sorted_condition(
         }
         None if nulls_after => format!("({a} IS NULL AND {})", t(&cols, &vals)),
         None => format!("(({a} IS NULL AND {}) OR {a} IS NOT NULL)", t(&cols, &vals)),
-    })
+    }))
+}
+
+/// The disjoint branches past a cursor on a native DESC sort, deepest level first. Each level is
+/// a key term, its cursor literal and whether it may be NULL: rows equal on the levels above and
+/// below on this one, then those NULL on it when it may be. Each branch walks the key index alone.
+fn native_branches(levels: &[(String, String, bool)]) -> Vec<String> {
+    let mut branches = Vec::new();
+    for depth in (0..levels.len()).rev() {
+        let mut equal: Vec<String> = levels[..depth]
+            .iter()
+            .map(|(c, v, _)| format!("{c} = {v}"))
+            .collect();
+        let (c, v, nullable) = &levels[depth];
+        equal.push(format!("{c} < {v}"));
+        branches.push(equal.join(" AND "));
+        if *nullable {
+            equal.pop();
+            equal.push(format!("{c} IS NULL"));
+            branches.push(equal.join(" AND "));
+        }
+    }
+    branches
 }
 
 /// The literal a sort cursor writes for `value`, None for Null; a value with no exact literal

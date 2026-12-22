@@ -279,3 +279,116 @@ async fn session_types_and_futures_are_send() {
     is_send(&batch);
     assert!(batch.await.unwrap().is_some());
 }
+
+/// Inserts one row after counting a recursive scan for minutes, so a drain cap always lands
+/// while the write is still on its first step.
+const SLOW_WRITE: &str = "INSERT INTO w SELECT count(*) FROM (WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 1000000000) SELECT x FROM r)";
+
+/// A session whose drain cap is short enough for a test to cross on purpose.
+async fn capped_session(fx: &crate::support::Fixture) -> Session {
+    let mut o = SessionOptions::default();
+    o.bounds.drain = Some(Duration::from_millis(200));
+    fx.session(o).await
+}
+
+#[tokio::test]
+async fn a_write_dropped_on_its_first_step_and_cut_at_the_cap_reports_stopped_at_drain_cap() {
+    let fx = sqlite_fixture("CREATE TABLE w(n INTEGER)", "");
+    let mut s = capped_session(&fx).await;
+    let _stop = CancelOnDrop(s.cancel_handle());
+    abandon_first_step(&mut s, SLOW_WRITE).await;
+    let settled = tokio::time::timeout(Duration::from_secs(10), s.settle())
+        .await
+        .expect("settle outlived its cap");
+    assert!(
+        matches!(settled, Err(dbento_core::ExecuteError::StoppedAtDrainCap)),
+        "settle gave {settled:?}"
+    );
+    let next = run(&mut s, "SELECT 1", Limits::default())
+        .await
+        .remove(0)
+        .err();
+    assert!(
+        matches!(next, Some(dbento_core::ExecuteError::SessionClosed)),
+        "the session stayed open: {next:?}"
+    );
+    assert_eq!(fx.count("SELECT count(*) FROM w"), 0);
+}
+
+#[tokio::test]
+async fn a_dropped_write_whose_first_step_fails_reports_it_once() {
+    let fx = sqlite_fixture("CREATE TABLE w(n INTEGER NOT NULL)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let _stop = CancelOnDrop(s.cancel_handle());
+    // A second or two of counting, then a NULL the column refuses, well under the drain cap.
+    abandon_first_step(
+        &mut s,
+        "INSERT INTO w SELECT CASE WHEN count(*) > 0 THEN NULL END FROM (WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 3000000) SELECT x FROM r)",
+    )
+    .await;
+    let settled = s.settle().await;
+    assert!(
+        matches!(settled, Err(dbento_core::ExecuteError::Database { .. })),
+        "settle gave {settled:?}"
+    );
+    s.settle().await.unwrap();
+    let ran = run(&mut s, "SELECT 1", Limits::default()).await.remove(0);
+    assert_eq!(ran.unwrap().rows, vec![vec![text("1")]]);
+}
+
+#[tokio::test]
+async fn a_dropped_write_inside_begin_cut_at_the_cap_rolls_back_the_transaction() {
+    let fx = sqlite_fixture("CREATE TABLE w(n INTEGER)", "");
+    let mut s = capped_session(&fx).await;
+    let _stop = CancelOnDrop(s.cancel_handle());
+    for r in run(
+        &mut s,
+        "BEGIN; INSERT INTO w VALUES (-1)",
+        Limits::default(),
+    )
+    .await
+    {
+        r.unwrap();
+    }
+    abandon_first_step(&mut s, SLOW_WRITE).await;
+    let settled = tokio::time::timeout(Duration::from_secs(10), s.settle())
+        .await
+        .expect("settle outlived its cap");
+    assert!(
+        matches!(settled, Err(dbento_core::ExecuteError::StoppedAtDrainCap)),
+        "settle gave {settled:?}"
+    );
+    assert_eq!(fx.count("SELECT count(*) FROM w"), 0);
+}
+
+#[tokio::test]
+async fn a_dropped_write_then_cancelled_reports_cancelled() {
+    let fx = sqlite_fixture("CREATE TABLE w(n INTEGER)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let stop = CancelOnDrop(s.cancel_handle());
+    abandon_first_step(&mut s, SLOW_WRITE).await;
+    stop.0.cancel();
+    let settled = tokio::time::timeout(Duration::from_secs(10), s.settle())
+        .await
+        .expect("the cancelled write kept the worker busy");
+    assert!(
+        matches!(settled, Err(dbento_core::ExecuteError::Cancelled)),
+        "settle gave {settled:?}"
+    );
+    let ran = run(&mut s, "SELECT 1", Limits::default()).await.remove(0);
+    assert_eq!(ran.unwrap().rows, vec![vec![text("1")]]);
+}
+
+#[tokio::test]
+async fn a_dropped_read_reports_nothing() {
+    let fx = sqlite_fixture("CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1)", "");
+    let mut s = capped_session(&fx).await;
+    let _stop = CancelOnDrop(s.cancel_handle());
+    abandon_first_step(&mut s, SLOW_FIRST_STEP).await;
+    tokio::time::timeout(Duration::from_secs(10), s.settle())
+        .await
+        .expect("the dropped read kept the worker busy")
+        .unwrap();
+    let ran = run(&mut s, "SELECT 1", Limits::default()).await.remove(0);
+    assert_eq!(ran.unwrap().rows, vec![vec![text("1")]]);
+}

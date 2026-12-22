@@ -5,6 +5,7 @@ use crate::introspect::{ColumnMeta, IntrospectError, RelationRef, quote_ident};
 use crate::mysql::MysqlDriver;
 use crate::mysql::catalog::{self as my_catalog, rel_filter};
 use crate::postgres::{PgDriver, cell};
+use crate::rowedit::Sort;
 use crate::session::Driver;
 use crate::sqlite::{SqliteDriver, known_schema};
 use crate::workspace::Engine;
@@ -18,6 +19,7 @@ pub struct EditColumn {
     editable: bool,
     insertable: bool,
     key_binary: bool,
+    key_desc: bool,
 }
 
 impl EditColumn {
@@ -28,6 +30,7 @@ impl EditColumn {
             editable,
             insertable: editable,
             key_binary: false,
+            key_desc: false,
         }
     }
 
@@ -68,6 +71,17 @@ impl EditColumn {
     /// comparison must name `COLLATE BINARY`. Only ever true on SQLite.
     pub(crate) fn key_binary(&self) -> bool {
         self.key_binary
+    }
+
+    /// The column with its key part declared DESC in the primary key index set to `on`.
+    pub(crate) fn with_key_desc(mut self, on: bool) -> Self {
+        self.key_desc = on;
+        self
+    }
+
+    /// Whether the column's part of the primary key index is declared DESC.
+    pub(crate) fn key_desc(&self) -> bool {
+        self.key_desc
     }
 }
 
@@ -209,10 +223,11 @@ impl EditTarget {
 
     /// Key column `name` as a tiebreak of the browse order, in `dir` (`ASC` or `DESC`). SQLite
     /// sorts NULL smallest, so a descending tiebreak on a key that may hold NULL puts NULLs first,
-    /// as ascending does, and the continuation past a non-NULL key cannot skip them.
-    pub(crate) fn key_order(&self, name: &str, dir: &str) -> String {
+    /// as ascending does, and the continuation past a non-NULL key cannot skip them. A `native`
+    /// order keeps the plain term: its wrapped continuation reaches the NULLs on its own.
+    pub(crate) fn key_order(&self, name: &str, dir: &str, native: bool) -> String {
         let nullable = self.column(name).is_some_and(|c| c.meta().nullable());
-        if self.engine == Engine::Sqlite && dir == "DESC" && nullable {
+        if self.engine == Engine::Sqlite && dir == "DESC" && nullable && !native {
             format!("{} {dir} NULLS FIRST", self.key_term(name))
         } else {
             format!("{} {dir}", self.key_term(name))
@@ -223,6 +238,50 @@ impl EditTarget {
     /// and the sort column itself only when its collation could merge two keys.
     pub(crate) fn breaks_ties(&self, key: &str, sort: &str) -> bool {
         key != sort || self.column(key).is_some_and(EditColumn::key_binary)
+    }
+
+    /// The rowid alias that breaks ties between NULL keys: Some on a SQLite target with a stable key
+    /// where some key column is nullable, no key column has `key_binary`, and one of `rowid`,
+    /// `_rowid_`, `oid` (first wins) matches no column name, compared without regard to case.
+    pub(crate) fn row_tiebreak(&self) -> Option<&'static str> {
+        // A keyless table's identity is the rowid itself, not a column, so it never gates in.
+        let keys = || self.identity.iter().filter_map(|k| self.column(k));
+        let gated = self.engine == Engine::Sqlite
+            && self.stable_key()
+            && keys().any(|c| c.meta().nullable())
+            && !keys().any(EditColumn::key_binary);
+        if !gated {
+            return None;
+        }
+        ["rowid", "_rowid_", "oid"].into_iter().find(|a| {
+            !self
+                .columns
+                .iter()
+                .any(|c| c.name().eq_ignore_ascii_case(a))
+        })
+    }
+
+    /// Whether a browse sorted by `sort` takes the native key order and the wrapped continuation:
+    /// `row_tiebreak()` is Some, `sort.descending`, and `sort.column` is the first identity column.
+    pub(crate) fn native_desc(&self, sort: &Sort) -> bool {
+        self.row_tiebreak().is_some()
+            && sort.descending
+            && self.identity.first().is_some_and(|k| *k == sort.column)
+    }
+
+    /// The rowid term's direction in a browse running `descending`: "ASC" when `descending`
+    /// equals the leading key column's `key_desc`, else "DESC", so the key index walks it in order.
+    pub(crate) fn row_dir(&self, descending: bool) -> &'static str {
+        let leading_desc = self
+            .identity
+            .first()
+            .and_then(|k| self.column(k))
+            .is_some_and(EditColumn::key_desc);
+        if descending == leading_desc {
+            "ASC"
+        } else {
+            "DESC"
+        }
     }
 
     /// Whether rows can be identified, and so edited.
@@ -403,15 +462,15 @@ pub(crate) async fn sqlite_edit_target(
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let loose = if kind == "table" {
-                loose_key_columns(c, &schema, &name)?
+            let (loose, desc) = if kind == "table" {
+                key_parts(c, &schema, &name)?
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
-            Ok(Some((kind, name, writable, loose)))
+            Ok(Some((kind, name, writable, loose, desc)))
         })
         .await?;
-    let Some((kind, name, writable, loose)) = found else {
+    let Some((kind, name, writable, loose, desc)) = found else {
         return Err(missing(rel));
     };
     let rel = &RelationRef::new(rel.schema(), name);
@@ -430,7 +489,8 @@ pub(crate) async fn sqlite_edit_target(
         .into_iter()
         .map(|c| {
             let on = loose.iter().any(|n| n == c.name());
-            c.with_key_binary(on)
+            let down = desc.iter().any(|n| n == c.name());
+            c.with_key_binary(on).with_key_desc(down)
         })
         .collect();
 
@@ -459,26 +519,35 @@ pub(crate) async fn sqlite_edit_target(
     ))
 }
 
-/// The primary key columns of a SQLite table whose own collation may equate values the key keeps
-/// apart: not BINARY, and some key part on the column has another collation. A rowid alias has
+/// Two lists of a SQLite table's primary key columns, read from its key index: first those whose
+/// own collation may equate values the key keeps apart (not BINARY, and some key part on the
+/// column has another collation), then those whose key part is declared DESC. A rowid alias has
 /// no key index, so it is never listed.
-fn loose_key_columns(
+fn key_parts(
     c: &rusqlite::Connection,
     schema: &str,
     table: &str,
-) -> rusqlite::Result<Vec<String>> {
+) -> rusqlite::Result<(Vec<String>, Vec<String>)> {
     let parts = c
         .prepare(
-            "SELECT part.name, part.coll FROM pragma_index_list(?1, ?2) AS list \
+            "SELECT part.name, part.coll, part.desc FROM pragma_index_list(?1, ?2) AS list \
              JOIN pragma_index_xinfo(list.name, ?2) AS part \
              WHERE list.origin = 'pk' AND part.key = 1",
         )?
         .query_map([table, schema], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, bool>(2)?,
+            ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut loose = Vec::new();
-    for (column, key_collation) in parts {
+    let mut desc = Vec::new();
+    for (column, key_collation, down) in parts {
+        if down {
+            desc.push(column.clone());
+        }
         let (_, collation, ..) = c.column_metadata(Some(schema), table, &column)?;
         let collation = collation.as_deref().unwrap_or(c"BINARY").to_bytes();
         if !collation.eq_ignore_ascii_case(b"BINARY")
@@ -487,7 +556,7 @@ fn loose_key_columns(
             loose.push(column);
         }
     }
-    Ok(loose)
+    Ok((loose, desc))
 }
 
 /// Joins `Driver::columns` with the per-column `(name, cast type, editable)` read alongside
