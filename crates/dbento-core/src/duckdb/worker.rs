@@ -350,7 +350,7 @@ fn run_statement(
         || !hold.read_only && duckdb_classification(text).map_or(true, |c| c.writes != Writes::No);
     let failed = |error: ExecuteError, applied: bool| StepFailed {
         error,
-        writes: !applied && may_write(),
+        keeps_failure: !applied && may_write(),
     };
     // The statement is stoppable from here until `end`; a cancel that already reached it
     // answers before anything runs.
