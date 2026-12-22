@@ -202,15 +202,19 @@ mod postgres {
         s.begin().await.unwrap();
         abandon(&mut s, GATED_READ).await;
         assert!(waiting_on_a_lock(&fx, &pid).await, "the read never waited");
-        holder
-            .batch_execute("SELECT pg_advisory_unlock(42)")
-            .await
-            .unwrap();
-        assert!(
-            not_active(&fx, &pid).await,
-            "the session's read never ended"
-        );
-        settled(&mut s).await.unwrap();
+        // The settle starts while the read still waits, so a wrong cancel would fail the block.
+        let (r, ()) = tokio::join!(settled(&mut s), async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(
+                waiting_on_a_lock(&fx, &pid).await,
+                "the read stopped waiting before the holder let go"
+            );
+            holder
+                .batch_execute("SELECT pg_advisory_unlock(42)")
+                .await
+                .unwrap();
+        });
+        r.unwrap();
         assert_eq!(s.transaction_state(), TxnState::Open);
         s.rollback().await.unwrap();
         closed(s).await.unwrap();

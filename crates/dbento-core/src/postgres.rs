@@ -1344,6 +1344,14 @@ impl Driver for PgDriver {
         }
         // A bound statement runs over the extended protocol with text values and text results;
         // its rows arrive as the same stream a simple query yields, so the drain is unchanged.
+        // Read before the send, while the state is still the one the statement starts in.
+        let cancel_safe = script
+            .owed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .block
+            == Block::ReadOnly
+            || block_state(&script.client) == TxnState::Idle;
         let sent = match bound.as_deref() {
             // Checked here so a mismatch is a clear error, never tokio-postgres's count refusal
             // read as a lost session.
@@ -1366,13 +1374,6 @@ impl Driver for PgDriver {
             None => script.client.simple_query_raw(&sql).await,
         };
         let piece = bound.map(|b| b.piece);
-        let cancel_safe = script
-            .owed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .block
-            == Block::ReadOnly
-            || block_state(&script.client) == TxnState::Idle;
         let rows = match sent {
             Ok(rows) => Box::pin(rows),
             Err(e) => {
