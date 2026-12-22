@@ -187,3 +187,82 @@ fn a_free_query_copies_nothing(cx: &mut TestAppContext) {
         assert_eq!(m.copy_query(Loaded(0), CopyKind::Insert), None);
     });
 }
+
+const U: &str = "CREATE TABLE u(id INTEGER PRIMARY KEY, v); \
+                 INSERT INTO u VALUES (1, 6), (2, '6'), (3, 1.5);";
+
+#[gpui_kit::test]
+fn an_untyped_column_copies_each_value_in_its_stored_class(cx: &mut TestAppContext) {
+    let fx = fixture(U, "");
+    let m = ready(cx, &fx, "u");
+    m.read_with(cx, |m, _| {
+        let copy = |row, kind| m.copy_query(Loaded(row), kind).unwrap();
+        assert_eq!(
+            copy(0, CopyKind::Insert),
+            "INSERT INTO main.u (id, v) VALUES (1, 6);"
+        );
+        assert_eq!(
+            copy(0, CopyKind::Update),
+            "UPDATE main.u SET id = 1, v = 6 WHERE id = 1;"
+        );
+        assert_eq!(
+            copy(0, CopyKind::Delete),
+            "DELETE FROM main.u WHERE id = 1;"
+        );
+        assert_eq!(
+            copy(1, CopyKind::Insert),
+            "INSERT INTO main.u (id, v) VALUES (2, '6');"
+        );
+        assert_eq!(
+            copy(1, CopyKind::Update),
+            "UPDATE main.u SET id = 2, v = '6' WHERE id = 2;"
+        );
+        assert_eq!(
+            copy(1, CopyKind::Delete),
+            "DELETE FROM main.u WHERE id = 2;"
+        );
+        assert_eq!(
+            copy(2, CopyKind::Insert),
+            "INSERT INTO main.u (id, v) VALUES (3, 1.5);"
+        );
+        assert_eq!(
+            copy(2, CopyKind::Update),
+            "UPDATE main.u SET id = 3, v = 1.5 WHERE id = 3;"
+        );
+        assert_eq!(
+            copy(2, CopyKind::Delete),
+            "DELETE FROM main.u WHERE id = 3;"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn a_staged_edit_on_a_loaded_number_copies_as_the_save_writes_it(cx: &mut TestAppContext) {
+    let fx = fixture(U, "");
+    let m = ready(cx, &fx, "u");
+    for (staged, shown) in [("7", "7"), ("07", "'07'"), ("abc", "'abc'")] {
+        m.update(cx, |m, cx| assert!(m.stage_cell(0, 1, staged, cx)));
+        m.read_with(cx, |m, _| {
+            assert_eq!(
+                m.copy_query(Loaded(0), CopyKind::Update).unwrap(),
+                format!("UPDATE main.u SET id = 1, v = {shown} WHERE id = 1;")
+            );
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn an_inserted_row_copies_its_text_quoted(cx: &mut TestAppContext) {
+    let fx = fixture(U, "");
+    let m = ready(cx, &fx, "u");
+    m.update(cx, |m, cx| {
+        assert_eq!(m.add_row(cx), Some(0));
+        assert!(m.stage_text(Inserted(0), 1, "6", cx));
+    });
+    m.read_with(cx, |m, _| {
+        assert_eq!(
+            m.copy_query(Inserted(0), CopyKind::Insert).unwrap(),
+            "INSERT INTO main.u (v) VALUES ('6');"
+        );
+    });
+}
