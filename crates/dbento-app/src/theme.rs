@@ -273,7 +273,14 @@ pub fn tooltip(text: impl Into<SharedString>, window: &mut Window, cx: &mut App)
     // content (360 less the kit's 8 px side padding) for the text to wrap inside the box.
     let text: SharedString = text.into();
     framed(
-        move |_, _| div().max_w(px(344.)).child(text.clone()),
+        move |_, _| {
+            div()
+                .id("tooltip-text")
+                .aria_label(text.clone())
+                .test_support()
+                .max_w(px(344.))
+                .child(text.clone())
+        },
         window,
         cx,
     )

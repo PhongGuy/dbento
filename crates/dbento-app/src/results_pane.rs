@@ -324,7 +324,7 @@ fn fetch_button(
     level: usize,
 ) -> Button {
     let color = if disabled { link.opacity(0.5) } else { link };
-    let button = Button::new(id)
+    let button = ui::accessibility_id(Button::new(id), id)
         .link()
         .xsmall()
         .gap_1()
@@ -346,7 +346,7 @@ fn footer_text_button(
     label: String,
     icon_only: bool,
 ) -> Button {
-    let button = Button::new(id)
+    let button = ui::accessibility_id(Button::new(id), id)
         .ghost()
         .xsmall()
         .accessibility_label(label.clone());
@@ -473,6 +473,26 @@ pub fn auto_pause_short(p: AutoPause) -> String {
             crate::objects::size_words(cap)
         ),
         AutoPause::Rows(_) | AutoPause::Memory | AutoPause::LocalSort => "auto-load paused".into(),
+    }
+}
+
+/// [`auto_pause_text`] at the second footer level, where only the total pause keeps words:
+/// "Paused at 1.0 GiB". The other pauses are icons there, so they have none.
+pub fn auto_pause_compact(p: AutoPause) -> Option<String> {
+    match p {
+        AutoPause::Total { cap, .. } => {
+            Some(format!("Paused at {}", crate::objects::size_words(cap)))
+        }
+        AutoPause::Rows(_) | AutoPause::Memory | AutoPause::LocalSort => None,
+    }
+}
+
+/// The `footer-note` tooltip: the note and its `remedy` at every level, so a truncated note
+/// still reads whole; without a remedy the bare note, only at the `last` level where it clips.
+pub fn note_tip(note: &str, remedy: Option<&str>, last: bool) -> Option<String> {
+    match remedy {
+        Some(remedy) => Some(format!("{note}\n{remedy}")),
+        None => last.then(|| note.to_owned()),
     }
 }
 
@@ -3779,11 +3799,16 @@ impl Render for ResultsPane {
                 });
             let auto_paused = pause.map(|p| {
                 let text = auto_pause_text(p);
-                if level >= 2 {
+                // The total pause keeps a compact text one level longer than the others.
+                let short = match level {
+                    0 => None,
+                    1 => Some(auto_pause_short(p)),
+                    _ => auto_pause_compact(p).filter(|_| !last),
+                };
+                if level >= 2 && short.is_none() {
                     return footer_glyph("auto-load-paused", ui::Icons::CircleStop, text, dim);
                 }
                 // Shortened, the note keeps its whole sentence as label and tooltip.
-                let short = (level > 0).then(|| auto_pause_short(p));
                 let tip = text.clone();
                 div()
                     .id("auto-load-paused")
@@ -4042,6 +4067,8 @@ impl Render for ResultsPane {
                         })
                         .child(
                             div()
+                                .id("footer-items")
+                                .test_support()
                                 .flex()
                                 .items_center()
                                 .gap_3()
@@ -4088,7 +4115,8 @@ impl Render for ResultsPane {
                                         .text_color(pending_text)
                                         .child(text)
                                 }))
-                                .children(note.map(|(text, color, tip)| {
+                                .children(note.map(|(text, color, remedy)| {
+                                    let tip = note_tip(&text, remedy.as_deref(), last);
                                     div()
                                         .id("footer-note")
                                         .aria_label(text.clone())
@@ -4104,11 +4132,12 @@ impl Render for ResultsPane {
                                         .child(text)
                                 }))
                                 .children(auto_paused)
-                                .children(raise_total)
                                 .children(fill)
                                 .children(fetch)
                                 .children(resume),
                         )
+                        // The remedies sit outside the clipped group so they stay whole.
+                        .children(raise_total)
                         .children(raise)
                         .children(read_only),
                 )
