@@ -398,21 +398,63 @@ fn filter_literal(engine: Engine, value: &SortValue) -> Option<String> {
     })
 }
 
-/// The filter for the rows that refer to a parent key: each tuple is (child column, parent
-/// value, the parent column's declared type). On SQLite each term matches what the foreign
-/// key does, the parent's affinity applied to the child value; elsewhere it is [`key_filter`].
-pub fn referencing_filter(engine: Engine, pairs: &[(String, SortValue, String)]) -> Option<String> {
-    let plain: Vec<_> = pairs
-        .iter()
-        .map(|(c, v, _)| (c.clone(), v.clone()))
-        .collect();
-    if engine != Engine::Sqlite || pairs.is_empty() {
+/// One column of a foreign key as [`referencing_filter`] matches it: the child column, the
+/// parent's value, and the parent key column's declared type and collation.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReferencingPart {
+    child_column: String,
+    value: SortValue,
+    parent_type: String,
+    collation: Option<String>,
+}
+
+impl ReferencingPart {
+    /// A part with the parent's collation unknown, which SQLite treats as BINARY.
+    pub fn new(
+        child_column: impl Into<String>,
+        value: SortValue,
+        parent_type: impl Into<String>,
+    ) -> Self {
+        Self {
+            child_column: child_column.into(),
+            value,
+            parent_type: parent_type.into(),
+            collation: None,
+        }
+    }
+
+    /// The part with the parent key column's declared collation, None meaning BINARY.
+    pub fn with_collation(mut self, collation: Option<impl Into<String>>) -> Self {
+        self.collation = collation.map(Into::into);
+        self
+    }
+}
+
+/// The filter for the rows that refer to a parent key. On SQLite each term matches what the
+/// foreign key does: the parent's affinity applied to the child value, and text compared under
+/// the parent's collation. Elsewhere it is [`key_filter`]. None as [`key_filter`] answers None.
+pub fn referencing_filter(engine: Engine, parts: &[ReferencingPart]) -> Option<String> {
+    if engine != Engine::Sqlite || parts.is_empty() {
+        let plain: Vec<_> = parts
+            .iter()
+            .map(|p| (p.child_column.clone(), p.value.clone()))
+            .collect();
         return key_filter(engine, &plain);
     }
-    let mut terms = Vec::with_capacity(pairs.len());
-    for (column, value, decl) in pairs {
-        let lit = filter_literal(engine, value)?;
-        let c = quote_ident(engine, column);
+    let mut terms = Vec::with_capacity(parts.len());
+    for part in parts {
+        let (value, decl) = (&part.value, &part.parent_type);
+        let mut lit = filter_literal(engine, value)?;
+        // A bare or cast child column keeps its own collation, so the parent's is named on the
+        // literal, BINARY included, to compare text the way the foreign key does.
+        if let SortValue::Text(_) = value {
+            lit = format!(
+                "{lit} COLLATE {}",
+                collation_name(part.collation.as_deref())
+            );
+        }
+        let c = quote_ident(engine, &part.child_column);
         // A numeric CAST literal carries its affinity into the comparison, so SQLite applies it
         // to the child value. A TEXT one does not reach an untyped child, so TEXT affinity is
         // spelled out: a stored number compares as its text. With no affinity, classes must match.
@@ -431,6 +473,19 @@ pub fn referencing_filter(engine: Engine, pairs: &[(String, SortValue, String)])
         });
     }
     Some(terms.join(" AND "))
+}
+
+// A collation as SQL: the built-in ones bare in upper case, any other quoted as a name.
+fn collation_name(collation: Option<&str>) -> String {
+    let name = collation.unwrap_or("BINARY");
+    if ["BINARY", "NOCASE", "RTRIM"]
+        .iter()
+        .any(|b| b.eq_ignore_ascii_case(name))
+    {
+        name.to_ascii_uppercase()
+    } else {
+        quote_ident(Engine::Sqlite, name)
+    }
 }
 
 /// What `browse_sql` would answer about `browse`'s cursor, without building the statement or

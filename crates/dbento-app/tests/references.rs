@@ -165,7 +165,32 @@ fn a_sqlite_incoming_link_compares_as_text_under_a_text_parent(cx: &mut TestAppC
     let filter = m.read_with(cx, |m, _| references(m, Loaded(0))[0].filter.clone());
     assert_eq!(
         filter.as_deref(),
-        Some("CAST(pid AS TEXT) = '5' AND typeof(pid) IN ('integer', 'real', 'text')")
+        Some(
+            "CAST(pid AS TEXT) = '5' COLLATE BINARY AND typeof(pid) IN ('integer', 'real', 'text')"
+        )
+    );
+    assert_eq!(
+        fx.count(&format!("SELECT count(*) FROM c WHERE {}", filter.unwrap())),
+        2
+    );
+}
+
+// A NOCASE parent key accepts a child that differs only in case, so its link finds that child.
+#[gpui_kit::test]
+fn a_sqlite_incoming_link_compares_under_the_parent_collation(cx: &mut TestAppContext) {
+    let fx = fixture(
+        "PRAGMA foreign_keys = OFF; CREATE TABLE p(id TEXT COLLATE NOCASE PRIMARY KEY); \
+         CREATE TABLE c(id INTEGER PRIMARY KEY, pid TEXT REFERENCES p(id)); \
+         INSERT INTO p VALUES ('abc'); INSERT INTO c VALUES (1, 'abc'), (2, 'ABC'), (3, 'abd');",
+        "",
+    );
+    let m = ready(cx, &fx, "p");
+    let filter = m.read_with(cx, |m, _| references(m, Loaded(0))[0].filter.clone());
+    assert_eq!(
+        filter.as_deref(),
+        Some(
+            "CAST(pid AS TEXT) = 'abc' COLLATE NOCASE AND typeof(pid) IN ('integer', 'real', 'text')"
+        )
     );
     assert_eq!(
         fx.count(&format!("SELECT count(*) FROM c WHERE {}", filter.unwrap())),
