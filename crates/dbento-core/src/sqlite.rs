@@ -336,13 +336,15 @@ impl Driver for SqliteDriver {
         {
             return Err(ExecuteError::SessionClosed);
         }
-        let columns = wait.await.map_err(|_| ExecuteError::SessionClosed)??;
+        // The stream exists before the first step ends, so a caller who drops this future
+        // mid-step drops the stream too, which stops a read and lets a write go on.
         let stream = SqliteStream {
             events: rx,
             resume,
             parked: false,
             dropped,
         };
+        let columns = wait.await.map_err(|_| ExecuteError::SessionClosed)??;
         Ok((columns, stream))
     }
 
@@ -737,7 +739,8 @@ fn worker(
     requests: std_mpsc::Receiver<Request>,
 ) {
     // The handler is installed once here, since installing needs the connection mutably and
-    // a script's statements borrow it for the whole script.
+    // a script's statements borrow it for the whole script. A bare `count(*)` over a table
+    // runs as one opcode the handler never sees, so a stop lands only after it.
     let armed = Armed::default();
     let (slot, stop_cancel) = (Arc::clone(&armed), Arc::clone(cancel));
     let _ = conn.progress_handler(
