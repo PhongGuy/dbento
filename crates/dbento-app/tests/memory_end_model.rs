@@ -91,6 +91,7 @@ fn a_browse_ended_for_memory_continues_after_its_last_row(cx: &mut TestAppContex
     ended(cx, &m);
     ended_for_memory(cx, &m, 2048);
     m.update(cx, |m, cx| {
+        assert!(!m.can_rerun(), "a browse continues instead");
         assert_eq!(m.continuation(), Some(Continuation::Keyset));
         assert_eq!(m.scroll_load(0), None, "scrolling waits for room");
         assert!(m.continue_browse(cx), "asking still loads");
@@ -102,5 +103,68 @@ fn a_browse_ended_for_memory_continues_after_its_last_row(cx: &mut TestAppContex
             m.results()[0].store.end(),
             Some(StatementEnd::Complete(_))
         ));
+    });
+}
+
+#[gpui_kit::test]
+fn only_a_single_query_ended_for_memory_can_rerun_and_never_while_busy(cx: &mut TestAppContext) {
+    let fx = fixture("", "");
+    init_tokio(cx);
+    let m = cx.new(|_| TabModel::with_tuning(spec(&fx, "lite"), quick_idle()));
+    m.update(cx, |m, cx| {
+        m.set_max_rows(Some(10_000));
+        m.set_total_cap(Some(1));
+        m.run(MANY.into(), cx);
+    });
+    ended(cx, &m);
+    ended_for_memory(cx, &m, 2048);
+    m.read_with(cx, |m, _| assert!(m.can_rerun(), "one statement reruns"));
+    // An export holds the session, so nothing reruns beside it.
+    let out = fx.dir.path().join("out.csv");
+    m.update(cx, |m, cx| {
+        let opts = dbento_app::export::file_options(dbento_core::Engine::Sqlite, false);
+        assert!(m.start_export(0, dbento_core::export::ExportFormat::Csv, out, opts, cx));
+        assert!(!m.can_rerun(), "the export holds the session");
+        m.cancel_export();
+    });
+    wait_real(cx, "the export's end", |cx| {
+        m.read_with(cx, |m, _| m.exporting().is_none())
+    });
+    let (run, sql) = m.read_with(cx, |m, _| (m.run_id(), m.results()[0].sql.clone()));
+    m.update(cx, |m, cx| {
+        assert!(m.rerun(cx), "it reruns");
+        assert!(!m.can_rerun(), "not while it runs");
+        assert!(m.run_id() != run, "a new run");
+    });
+    ended(cx, &m);
+    m.read_with(cx, |m, _| {
+        assert_eq!(m.results()[0].sql, sql, "the same SQL");
+        assert_eq!(m.max_rows(), Some(10_000), "the same row limit");
+    });
+}
+
+#[gpui_kit::test]
+fn a_script_ended_for_memory_cannot_rerun(cx: &mut TestAppContext) {
+    let fx = fixture("", "");
+    init_tokio(cx);
+    let m = cx.new(|_| TabModel::with_tuning(spec(&fx, "lite"), quick_idle()));
+    m.update(cx, |m, cx| {
+        m.set_max_rows(Some(10_000));
+        m.set_total_cap(Some(1));
+        m.run(format!("SELECT 1 AS a; {MANY}"), cx);
+    });
+    wait_real(cx, "the script to end", |cx| {
+        m.read_with(cx, |m, _| {
+            !m.running() && m.results().len() == 2 && m.results()[1].store.end().is_some()
+        })
+    });
+    m.read_with(cx, |m, _| {
+        assert_eq!(
+            m.cap_view(1),
+            Some(CapView::Ended {
+                expired: Some(Expiry::Memory)
+            })
+        );
+        assert!(!m.can_rerun(), "a script never reruns from the footer");
     });
 }
