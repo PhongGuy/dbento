@@ -64,7 +64,7 @@ enum Ctl {
         reply: oneshot::Sender<bool>,
     },
     Execute {
-        reply: oneshot::Sender<Result<Vec<ColumnInfo>, ExecuteError>>,
+        reply: FirstReply,
         events: mpsc::Sender<Event>,
         limits: Limits,
         timeout: Option<Duration>,
@@ -82,7 +82,58 @@ impl Ctl {
             Ctl::Next { reply } => drop(reply.send(Some(Err(e)))),
             // A closed session runs nothing more, so nothing follows.
             Ctl::IsLast { reply } => drop(reply.send(true)),
-            Ctl::Execute { reply, .. } => drop(reply.send(Err(e))),
+            Ctl::Execute { reply, .. } => drop(reply.send(Err(StepFailed::read(e)))),
+        }
+    }
+}
+
+/// A first step's failure, marked when its statement may write: a dropped caller's write
+/// failure is kept for `settle`, a dropped read's never is.
+struct StepFailed {
+    error: ExecuteError,
+    writes: bool,
+}
+
+impl StepFailed {
+    fn read(error: ExecuteError) -> Self {
+        StepFailed {
+            error,
+            writes: false,
+        }
+    }
+}
+
+/// The worker's answer to `Execute`: the result's columns, or its first step's failure.
+type FirstReply = oneshot::Sender<Result<Vec<ColumnInfo>, StepFailed>>;
+
+/// Answers a first step's failure; a write's failure that nobody is left to read is kept.
+fn fail_first(reply: FirstReply, failed: StepFailed, unreported: &Unreported) {
+    if let Err(Err(StepFailed {
+        error,
+        writes: true,
+    })) = reply.send(Err(failed))
+    {
+        owe(unreported, error);
+    }
+}
+
+/// The execute side of the first step's answer. Dropped before it is read, it keeps a write's
+/// failure that already arrived, which the worker's own send could no longer see as lost.
+struct FirstStep {
+    wait: oneshot::Receiver<Result<Vec<ColumnInfo>, StepFailed>>,
+    unreported: Unreported,
+    read: bool,
+}
+
+impl Drop for FirstStep {
+    fn drop(&mut self) {
+        if !self.read
+            && let Ok(Err(StepFailed {
+                error,
+                writes: true,
+            })) = self.wait.try_recv()
+        {
+            owe(&self.unreported, error);
         }
     }
 }
@@ -119,6 +170,8 @@ impl Drop for SqliteStream {
 pub(crate) struct SqliteCancel {
     generation: AtomicU64,
     cancelled: AtomicU64,
+    /// The generation a drain cap cut, so its interrupt reads as that and not as a cancel.
+    capped: AtomicU64,
 }
 
 impl SqliteCancel {
@@ -130,6 +183,18 @@ impl SqliteCancel {
 
     fn hits(&self, generation: u64) -> bool {
         self.cancelled.load(Ordering::SeqCst) == generation
+    }
+
+    /// Cancels the latest statement because it ran past the drain cap; the mark goes first,
+    /// so the interrupt that follows always finds it.
+    fn cut_at_cap(&self) {
+        let generation = self.generation.load(Ordering::SeqCst);
+        self.capped.fetch_max(generation, Ordering::SeqCst);
+        self.cancelled.fetch_max(generation, Ordering::SeqCst);
+    }
+
+    fn capped(&self, generation: u64) -> bool {
+        self.capped.load(Ordering::SeqCst) == generation
     }
 }
 
@@ -159,6 +224,14 @@ impl Arming {
     }
 }
 
+/// Keeps a dropped write's failure for the session to report, unless an earlier one is kept.
+fn owe(unreported: &Unreported, e: ExecuteError) {
+    unreported
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert(e);
+}
+
 /// Takes the dropped write's failed commit no caller has reported yet.
 fn take_unreported(unreported: &Unreported) -> Option<ExecuteError> {
     unreported
@@ -181,6 +254,8 @@ fn conn_state(conn: &Connection) -> TxnState {
 pub(crate) struct SqliteDriver {
     requests: std_mpsc::Sender<Request>,
     timeout: Option<Duration>,
+    /// How long a settle or close waits before cutting the statement: `DRAIN_CAP` but in tests.
+    drain: Duration,
     cancel: Arc<SqliteCancel>,
     unreported: Unreported,
     status: TxnCell,
@@ -194,6 +269,8 @@ pub(crate) struct SqliteScript {
     /// The prepared statement's generation, which `execute` runs it under.
     generation: u64,
     status: TxnCell,
+    /// Where a dropped execute leaves its write's first-step failure.
+    unreported: Unreported,
 }
 
 impl SqliteScript {
@@ -219,6 +296,7 @@ impl SqliteDriver {
             cancel: Arc::clone(&self.cancel),
             generation: 0,
             status: self.status.clone(),
+            unreported: Arc::clone(&self.unreported),
         }
     }
 }
@@ -234,6 +312,7 @@ impl Driver for SqliteDriver {
             timeout,
             untrusted_file,
             ai,
+            bounds,
             ..
         } = params;
         let path = conn.sqlite_path().ok_or_else(|| ConnectError::Open {
@@ -256,6 +335,7 @@ impl Driver for SqliteDriver {
                         let cancel = Arc::new(SqliteCancel {
                             generation: AtomicU64::new(0),
                             cancelled: AtomicU64::new(0),
+                            capped: AtomicU64::new(0),
                         });
                         if opened_tx.send(Ok(Arc::clone(&cancel))).is_ok() {
                             worker(conn, read_only, &cancel, &owed, &published, rx);
@@ -273,6 +353,7 @@ impl Driver for SqliteDriver {
         Ok(SqliteDriver {
             requests,
             timeout,
+            drain: bounds.drain.unwrap_or(DRAIN_CAP),
             cancel,
             unreported,
             status,
@@ -344,7 +425,16 @@ impl Driver for SqliteDriver {
             parked: false,
             dropped,
         };
-        let columns = wait.await.map_err(|_| ExecuteError::SessionClosed)??;
+        let mut first = FirstStep {
+            wait,
+            unreported: Arc::clone(&script.unreported),
+            read: false,
+        };
+        let answer = (&mut first.wait).await;
+        first.read = true;
+        let columns = answer
+            .map_err(|_| ExecuteError::SessionClosed)?
+            .map_err(|f| f.error)?;
         Ok((columns, stream))
     }
 
@@ -374,9 +464,17 @@ impl Driver for SqliteDriver {
     }
 
     /// Settles the worker, then reports a dropped write's failed commit once.
+    /// A write cut at the drain cap leaves its fate to a closed session, as past the cap.
     async fn settle(&mut self) -> Result<(), ExecuteError> {
         self.settle_worker().await?;
-        take_unreported(&self.unreported).map_or(Ok(()), Err)
+        match take_unreported(&self.unreported) {
+            None => Ok(()),
+            Some(ExecuteError::StoppedAtDrainCap) => {
+                self.close_behind();
+                Err(ExecuteError::StoppedAtDrainCap)
+            }
+            Some(e) => Err(e),
+        }
     }
 
     /// Closes the connection once a dropped write has stepped to its end, returning its
@@ -494,17 +592,22 @@ impl SqliteDriver {
         if self.answered(wait).await {
             return Ok(());
         }
-        let (done, _) = oneshot::channel();
-        let _ = self.requests.send(Request::Close { done });
+        self.close_behind();
         Err(ExecuteError::SessionClosed)
     }
 
-    /// Waits for the worker to answer `wait`, cancelling its statement past `DRAIN_CAP`.
+    /// Closes the connection behind whatever the worker is still doing.
+    fn close_behind(&self) {
+        let (done, _) = oneshot::channel();
+        let _ = self.requests.send(Request::Close { done });
+    }
+
+    /// Waits for the worker to answer `wait`, cutting its statement past the drain cap.
     async fn answered(&self, mut wait: oneshot::Receiver<()>) -> bool {
-        match tokio::time::timeout(DRAIN_CAP, &mut wait).await {
+        match tokio::time::timeout(self.drain, &mut wait).await {
             Ok(r) => r.is_ok(),
             Err(_) => {
-                self.cancel.cancel();
+                self.cancel.cut_at_cap();
                 matches!(tokio::time::timeout(INTERRUPT_WAIT, wait).await, Ok(Ok(())))
             }
         }
@@ -888,7 +991,7 @@ fn serve_script(
                         return true;
                     }
                 }
-                None => drop(reply.send(Err(ExecuteError::SessionClosed))),
+                None => drop(reply.send(Err(StepFailed::read(ExecuteError::SessionClosed)))),
             },
         }
     }
@@ -1041,10 +1144,13 @@ struct Control {
 }
 
 impl Control {
-    /// Only the progress handler interrupts, so an interrupt here is a cancel of this
-    /// generation or else the deadline; one from a dropped stream is handled before this.
+    /// Only the progress handler interrupts, so an interrupt here is a drain cap's cut or a
+    /// cancel of this generation, or else the deadline; a dropped stream's is handled before this.
     fn map_error(&self, e: rusqlite::Error) -> ExecuteError {
         match e.sqlite_error_code() {
+            Some(ErrorCode::OperationInterrupted) if self.cancel.capped(self.generation) => {
+                ExecuteError::StoppedAtDrainCap
+            }
             Some(ErrorCode::OperationInterrupted) if self.cancel.hits(self.generation) => {
                 ExecuteError::Cancelled
             }
@@ -1067,12 +1173,16 @@ fn run_statement(
     stmt: &mut Statement<'_>,
     limits: Limits,
     control: Control,
-    reply: oneshot::Sender<Result<Vec<ColumnInfo>, ExecuteError>>,
+    reply: FirstReply,
     events: &mpsc::Sender<Event>,
     counts: bool,
 ) -> bool {
     if control.cancel.hits(control.generation) {
-        let _ = reply.send(Err(ExecuteError::Cancelled));
+        let failed = StepFailed {
+            error: ExecuteError::Cancelled,
+            writes: !stmt.readonly(),
+        };
+        fail_first(reply, failed, &control.unreported);
         return false;
     }
     let arm = |value| *control.armed.lock().unwrap_or_else(PoisonError::into_inner) = value;
@@ -1106,7 +1216,7 @@ fn stream_rows(
     stmt: &mut Statement<'_>,
     mut limits: Limits,
     control: &Control,
-    reply: oneshot::Sender<Result<Vec<ColumnInfo>, ExecuteError>>,
+    reply: FirstReply,
     events: &mpsc::Sender<Event>,
     counts: bool,
 ) -> Streamed {
@@ -1132,7 +1242,11 @@ fn stream_rows(
                 match step {
                     Err(e) => {
                         control.status.publish(conn_state(conn));
-                        let _ = r.send(Err(control.map_error(e)));
+                        let failed = StepFailed {
+                            error: control.map_error(e),
+                            writes,
+                        };
+                        fail_first(r, failed, &control.unreported);
                         return Streamed {
                             truncated: false,
                             abandoned: false,
@@ -1233,11 +1347,7 @@ fn stream_rows(
             && writes
             && let Err(e) = finish_write(&mut rows)
         {
-            control
-                .unreported
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get_or_insert(control.map_error(e));
+            owe(&control.unreported, control.map_error(e));
         }
     }
     if let Some(r) = reply.take() {
@@ -1268,7 +1378,7 @@ fn stream_rows(
     let rows_affected =
         (ncols == 0 && (counts || delta > 0)).then(|| if delta == 0 { 0 } else { conn.changes() });
     control.status.publish(conn_state(conn));
-    let _ = events.blocking_send(match failure {
+    let end = events.blocking_send(match failure {
         Some(e) => Event::Failed(e),
         None => Event::Done(Outcome {
             rows: rows_seen,
@@ -1280,6 +1390,10 @@ fn stream_rows(
             consumed_capacity: None,
         }),
     });
+    // A write's failure whose stream went while it stepped would be lost, so it is kept.
+    if writes && let Err(mpsc::error::SendError(Event::Failed(e))) = end {
+        owe(&control.unreported, e);
+    }
     Streamed {
         truncated,
         abandoned: false,
@@ -1456,6 +1570,7 @@ mod cancel_tests {
         let cancel = SqliteCancel {
             generation: AtomicU64::new(3),
             cancelled: AtomicU64::new(5),
+            capped: AtomicU64::new(0),
         };
         cancel.cancel();
         assert!(cancel.hits(5));
