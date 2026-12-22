@@ -7,9 +7,10 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Colorize, Theme, ThemeMode, ThemeRegistry, WindowExt as _};
 use gpui_kit::{
-    AnyView, App, AppContext as _, Context, Global, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, Window, WindowAppearance, actions, div, px, rgb,
+    AnyView, App, AppContext as _, Context, Decorations, Edges, Global, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, WindowAppearance,
+    actions, div, px, rgb,
 };
 use serde::{Deserialize, Serialize};
 
@@ -267,18 +268,19 @@ pub fn edit_deleted(cx: &App) -> Hsla {
     Theme::global(cx).danger.opacity(EDIT_TINT)
 }
 
-/// A kit tooltip on the raised surface with `radius_lg` and at most 360 px wide.
+/// A kit tooltip on the raised surface with `radius_lg`, at most 360 px wide and kept inside
+/// the window frame.
 pub fn tooltip(text: impl Into<SharedString>, window: &mut Window, cx: &mut App) -> AnyView {
     // The kit puts text in a flex child sized to its content, so the cap goes on our own
     // content (360 less the kit's 8 px side padding) for the text to wrap inside the box.
     let text: SharedString = text.into();
     framed(
-        move |_, _| {
+        move |window, _| {
             div()
                 .id("tooltip-text")
                 .aria_label(text.clone())
                 .test_support()
-                .max_w(px(344.))
+                .max_w(tip_width(window))
                 .child(text.clone())
         },
         window,
@@ -299,7 +301,7 @@ pub fn tooltip_keys(
     };
     let (text, chip) = (text.into(), SharedString::from(chip_keys(&keys)));
     framed(
-        move |_, cx| {
+        move |window, cx| {
             // The cap holds text and chip together, so long text wraps beside the chip
             // instead of pushing it past the frame.
             div()
@@ -308,7 +310,7 @@ pub fn tooltip_keys(
                 .flex()
                 .items_center()
                 .gap_3()
-                .max_w(px(344.))
+                .max_w(tip_width(window))
                 .child(
                     div()
                         .id("tooltip-keys-text")
@@ -325,6 +327,28 @@ pub fn tooltip_keys(
         window,
         cx,
     )
+}
+
+/// The transparent pad around a tooltip: the client-decoration shadow `inset` on each side
+/// the window is not tiled against, and none for server decorations or an unknown inset.
+pub fn tip_pad(decorations: Decorations, inset: Option<Pixels>) -> Edges<Pixels> {
+    let (Decorations::Client { tiling }, Some(inset)) = (decorations, inset) else {
+        return Edges::all(px(0.));
+    };
+    let side = |tiled: bool| if tiled { px(0.) } else { inset };
+    Edges {
+        top: side(tiling.top),
+        right: side(tiling.right),
+        bottom: side(tiling.bottom),
+        left: side(tiling.left),
+    }
+}
+
+// The widest a tooltip's content may be: 344 px, or less so the box (8 px padding a side)
+// fits the window's visible frame.
+fn tip_width(window: &Window) -> Pixels {
+    let usable = crate::shell::content_size(window).width;
+    px(344.).min(usable - px(16.)).max(px(0.))
 }
 
 // The kit tooltip with `content`, on `radius_lg` and capped at 360 px.
@@ -350,10 +374,17 @@ impl Render for UnderDialogs {
         if window.has_active_dialog(cx) {
             return div().into_any_element();
         }
+        // gpui keeps a tooltip inside the whole viewport, shadow included, so a transparent pad
+        // as wide as the shadow keeps the visible box inside the window frame.
+        let pad = tip_pad(window.window_decorations(), window.client_inset());
         div()
             .id("tooltip")
             .role(Role::Tooltip)
             .test_support()
+            .pt(pad.top)
+            .pr(pad.right)
+            .pb(pad.bottom)
+            .pl(pad.left)
             .child(self.0.clone())
             .into_any_element()
     }
