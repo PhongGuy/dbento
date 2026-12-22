@@ -3,8 +3,8 @@
 //! they happen whether or not the caller is polling, and the driver only talks to it by channel.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
@@ -53,7 +53,16 @@ pub(crate) enum Request {
 }
 
 type NextReply = oneshot::Sender<Option<Result<Prepared, ExecuteError>>>;
-type ColumnsReply = oneshot::Sender<Result<Vec<ColumnInfo>, ExecuteError>>;
+type ColumnsReply = oneshot::Sender<Result<Vec<ColumnInfo>, Failure>>;
+/// The execute side of a result's columns or its failure.
+pub(crate) type ColumnsWait = oneshot::Receiver<Result<Vec<ColumnInfo>, Failure>>;
+
+/// A result's failure, marked `owe` when its statement may write: such a failure that nobody is
+/// left to read is kept for `settle` or `close`, and a read's never is.
+pub(crate) struct Failure {
+    pub(crate) error: ExecuteError,
+    pub(crate) owe: bool,
+}
 
 pub(crate) enum Ctl {
     Next {
@@ -74,7 +83,7 @@ pub(crate) enum Event {
     Batch(ResultBatch),
     Done(Outcome),
     Parked(Outcome),
-    Failed(ExecuteError),
+    Failed(Failure),
 }
 
 /// The session's rules the task enforces on every unit.
@@ -107,7 +116,7 @@ struct Served {
     /// Where RPC `use` has put the session, for the next `USE` unit's pre-check.
     place: Place,
     /// Errors no caller has heard, for the next settles or close.
-    owed: Owed,
+    owed: Debts,
     /// Dbento closed the socket itself, so later calls read as a plain closed session.
     quiet: bool,
     /// The caller has heard why the session ended.
@@ -124,6 +133,7 @@ pub(crate) async fn serve(
     cancel: Arc<SurrealCancel>,
     place: Place,
     settings_changed: Arc<AtomicBool>,
+    owed: Debts,
     mut requests: mpsc::UnboundedReceiver<Request>,
 ) {
     let mut s = Served {
@@ -131,7 +141,7 @@ pub(crate) async fn serve(
         rules,
         cancel,
         place,
-        owed: Owed::default(),
+        owed,
         quiet: false,
         told: AtomicBool::new(false),
         settings_changed,
@@ -141,14 +151,14 @@ pub(crate) async fn serve(
             Request::Script { text, mut ctl } => s.script(&text, &mut ctl).await,
             Request::Settle { done } => {
                 s.cancel.end();
-                let _ = done.send(s.owed.take().map_or(Ok(()), Err));
+                let _ = done.send(take_owed(&s.owed).map_or(Ok(()), Err));
             }
             Request::Catalog { ask, reply } => {
                 let _ = reply.send(s.catalog(ask).await);
             }
             Request::Close { done } => {
                 s.rpc.close("the session was closed".to_owned());
-                let _ = done.send(s.owed.take().map_or(Ok(()), Err));
+                let _ = done.send(take_owed(&s.owed).map_or(Ok(()), Err));
                 return;
             }
         }
@@ -159,7 +169,7 @@ pub(crate) async fn serve(
 /// What no caller has heard yet: a statement's error, then the one that closed the session.
 /// Each settle or close takes one, and each slot keeps its first.
 #[derive(Default)]
-struct Owed {
+pub(crate) struct Owed {
     statement: Option<ExecuteError>,
     closing: Option<ExecuteError>,
 }
@@ -177,6 +187,17 @@ impl Owed {
     fn take(&mut self) -> Option<ExecuteError> {
         self.statement.take().or_else(|| self.closing.take())
     }
+}
+
+/// The session's owed errors, shared with the driver's guards on a dropped execute or stream.
+pub(crate) type Debts = Arc<Mutex<Owed>>;
+
+pub(crate) fn owe(debts: &Debts, e: ExecuteError) {
+    debts.lock().unwrap_or_else(PoisonError::into_inner).keep(e);
+}
+
+pub(crate) fn take_owed(debts: &Debts) -> Option<ExecuteError> {
+    debts.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
 /// One unit on the wire.
@@ -198,6 +219,10 @@ struct Run {
     /// The first error of a statement only the server counted, which no result reports.
     extra_error: Option<WireError>,
     extra: u32,
+    /// Nobody waits for this unit's result any more, so its own error is kept for `settle`.
+    orphaned: bool,
+    /// The first error, at or past `index`, of a unit read on after its caller left.
+    orphan_error: Option<(u64, WireError)>,
 }
 
 impl Run {
@@ -232,6 +257,9 @@ struct Out {
     events: mpsc::Sender<Event>,
     limits: Limits,
     resume: Option<mpsc::UnboundedReceiver<Option<u64>>>,
+    /// What the statement may do, which decides whether an unread failure is owed.
+    writes: Writes,
+    owed: Debts,
 }
 
 impl Out {
@@ -241,16 +269,35 @@ impl Out {
         }
     }
 
-    // An error goes to `execute` until the columns have gone, and to the stream after.
-    async fn fail(&mut self, e: ExecuteError) {
-        match self.reply.take() {
-            Some(reply) => drop(reply.send(Err(e))),
-            None => drop(self.events.send(Event::Failed(e)).await),
+    // An error goes to `execute` until the columns have gone, and to the stream after. When
+    // that caller is gone, a failure of a statement that may write is owed instead.
+    async fn fail(&mut self, error: ExecuteError) {
+        let failure = Failure {
+            error,
+            owe: self.writes != Writes::No,
+        };
+        let unread = match self.reply.take() {
+            Some(reply) => reply.send(Err(failure)).err().and_then(Result::err),
+            None => match self.events.send(Event::Failed(failure)).await {
+                Err(mpsc::error::SendError(Event::Failed(failure))) => Some(failure),
+                Ok(()) | Err(_) => None,
+            },
+        };
+        if let Some(Failure { error, owe: true }) = unread {
+            owe(&self.owed, error);
         }
     }
 
     async fn send(&self, event: Event) -> bool {
         self.events.send(event).await.is_ok()
+    }
+
+    // Ends once the caller who would read the next answer is gone.
+    async fn closed(&mut self) {
+        match self.reply.as_mut() {
+            Some(reply) => reply.closed().await,
+            None => self.events.closed().await,
+        }
     }
 }
 
@@ -348,11 +395,20 @@ impl Served {
                     limits,
                     resume,
                 } => {
+                    let writes = if later {
+                        run.as_ref().map_or(Writes::No, |r| r.writes)
+                    } else {
+                        handed
+                            .as_ref()
+                            .map_or(Writes::No, |(.., class)| class.writes)
+                    };
                     let mut out = Out {
                         reply: Some(reply),
                         events,
                         limits,
                         resume,
+                        writes,
+                        owed: Arc::clone(&self.owed),
                     };
                     let after = if later {
                         later = false;
@@ -514,6 +570,8 @@ impl Served {
             end_error: None,
             extra_error: None,
             extra: 0,
+            orphaned: false,
+            orphan_error: None,
         });
         self.result(current, out).await
     }
@@ -580,12 +638,16 @@ impl Served {
         }
         self.close_fence(run.fence.take()).await;
         if self.cancel.stopped(run.id) != Some(Stop::Quiet) {
-            if let Some(e) = run.end_error.take().filter(|e| !e.undone()) {
+            if let Some((index, e)) = run.orphan_error.take() {
+                run.index = index;
                 let e = self.end_error(&run, &e);
-                self.owed.keep(e);
+                owe(&self.owed, e);
+            } else if let Some(e) = run.end_error.take().filter(|e| !e.undone()) {
+                let e = self.end_error(&run, &e);
+                owe(&self.owed, e);
             } else if let Some(e) = run.extra_error.take() {
                 let e = self.unseen(&run, &e);
-                self.owed.keep(e);
+                owe(&self.owed, e);
             }
         }
         self.cancel.end();
@@ -617,6 +679,17 @@ impl Served {
                         index,
                         error: Some(e),
                         ..
+                    } if run.orphaned
+                        && index >= run.index
+                        && run.orphan_error.is_none()
+                        && !e.undone() =>
+                    {
+                        run.orphan_error = Some((index, e));
+                    }
+                    Frame::Finished {
+                        index,
+                        error: Some(e),
+                        ..
                     } if index >= run.expected
                         && run.extra_error.is_none()
                         && !e.undone()
@@ -634,7 +707,14 @@ impl Served {
                         run.end_error = error;
                         break;
                     }
-                    Frame::Refused(_) | Frame::Closed(_) => {
+                    Frame::Refused(_) => {
+                        run.ended = true;
+                        break;
+                    }
+                    Frame::Closed(why) => {
+                        if run.orphaned {
+                            owe(&self.owed, self.closed(why));
+                        }
                         run.ended = true;
                         break;
                     }
@@ -652,7 +732,7 @@ impl Served {
             Ok(extras) => run.extra += u32::try_from(extras).unwrap_or(u32::MAX),
             Err(_) => {
                 self.close_quietly("the statement was stopped at the drain bound");
-                self.owed.keep(ExecuteError::StoppedAtDrainCap);
+                owe(&self.owed, ExecuteError::StoppedAtDrainCap);
                 run.ended = true;
             }
         }
@@ -676,6 +756,18 @@ impl Served {
         } else {
             self.read_past(run, None).await;
         }
+    }
+
+    // The caller left before this result's next answer: a read stops, and a write runs on under
+    // the drain bound, so its own failure or stop is still kept for `settle`.
+    async fn orphaned(&mut self, run: &mut Run) -> After {
+        if run.writes == Writes::No {
+            self.give_up(run);
+        } else {
+            run.orphaned = true;
+            self.read_past(run, None).await;
+        }
+        After::Stop
     }
 
     // Stops the stream and throws away its frames, so nothing unread, such as the reply to the
@@ -762,7 +854,12 @@ impl Served {
             && rows.len() < cap
             && out.limits.max_bytes.is_none_or(|max| sampled < max)
         {
-            match self.frame(run).await {
+            let frame = tokio::select! {
+                biased;
+                frame = self.frame(run) => frame,
+                () = out.closed() => return self.orphaned(run).await,
+            };
+            match frame {
                 Frame::Rows {
                     index,
                     values,
@@ -849,7 +946,12 @@ impl Served {
             if let Some(end) = finished.take() {
                 return self.ended(run, out, builder, delivered, end).await;
             }
-            match self.frame(run).await {
+            let frame = tokio::select! {
+                biased;
+                frame = self.frame(run) => frame,
+                () = out.closed() => return self.orphaned(run).await,
+            };
+            match frame {
                 Frame::Rows { index, values, .. } if index == run.index => rows.extend(values),
                 Frame::Value { index, value } if index == run.index => rows.push_back(value),
                 Frame::Finished { index, error, .. } if index == run.index => {
@@ -1229,5 +1331,77 @@ async fn sleep_or_never(bound: Option<Duration>) {
     match bound {
         Some(bound) => tokio::time::sleep(bound).await,
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn out(writes: Writes, owed: &Debts) -> (Out, ColumnsWait, mpsc::Receiver<Event>) {
+        let (reply, wait) = oneshot::channel();
+        let (events, rx) = mpsc::channel(1);
+        let out = Out {
+            reply: Some(reply),
+            events,
+            limits: Limits::default(),
+            resume: None,
+            writes,
+            owed: Arc::clone(owed),
+        };
+        (out, wait, rx)
+    }
+
+    #[tokio::test]
+    async fn a_writes_failure_to_a_dead_reply_is_owed() {
+        let owed = Debts::default();
+        let (mut out, wait, _rx) = out(Writes::Unknown, &owed);
+        drop(wait);
+        out.fail(ExecuteError::Cancelled).await;
+        assert!(matches!(take_owed(&owed), Some(ExecuteError::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn a_writes_failure_to_a_dead_stream_is_owed() {
+        let owed = Debts::default();
+        let (mut out, _wait, rx) = out(Writes::Yes, &owed);
+        out.columns(Vec::new());
+        drop(rx);
+        out.fail(ExecuteError::Timeout).await;
+        assert!(matches!(take_owed(&owed), Some(ExecuteError::Timeout)));
+    }
+
+    #[tokio::test]
+    async fn a_reads_failure_nobody_hears_is_not_owed() {
+        let owed = Debts::default();
+        let (mut out, wait, _rx) = out(Writes::No, &owed);
+        drop(wait);
+        out.fail(ExecuteError::Cancelled).await;
+        assert!(take_owed(&owed).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failure_the_caller_hears_is_not_owed() {
+        let owed = Debts::default();
+        let (mut out, wait, _rx) = out(Writes::Yes, &owed);
+        out.fail(ExecuteError::Cancelled).await;
+        assert!(matches!(
+            wait.await,
+            Ok(Err(Failure {
+                error: ExecuteError::Cancelled,
+                owe: true
+            }))
+        ));
+        assert!(take_owed(&owed).is_none());
+    }
+
+    #[test]
+    fn the_dropped_reads_of_the_integration_tests_classify_as_reads() {
+        for text in [
+            "{ SLEEP 3s; THROW 'nobody reads this'; }",
+            "{ SLEEP 3s; SELECT * FROM t; }",
+        ] {
+            assert_eq!(surreal_classification(text).writes, Writes::No, "{text}");
+        }
     }
 }
