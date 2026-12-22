@@ -4,13 +4,14 @@
 use std::borrow::Cow;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::{Align, Placement, Positioner};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Colorize, Theme, ThemeMode, ThemeRegistry, WindowExt as _};
 use gpui_kit::{
-    AnyView, App, AppContext as _, Context, Decorations, Edges, Global, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, WindowAppearance,
-    actions, div, px, rgb,
+    AnyView, App, AppContext as _, Bounds, Context, Element as _, Global, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render, Role,
+    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
+    WindowAppearance, actions, div, px, rgb, size,
 };
 use serde::{Deserialize, Serialize};
 
@@ -332,21 +333,6 @@ pub fn tooltip_keys(
     )
 }
 
-/// The transparent pad around a tooltip: the client-decoration shadow `inset` on each side
-/// the window is not tiled against, and none for server decorations or an unknown inset.
-pub fn tip_pad(decorations: Decorations, inset: Option<Pixels>) -> Edges<Pixels> {
-    let (Decorations::Client { tiling }, Some(inset)) = (decorations, inset) else {
-        return Edges::all(px(0.));
-    };
-    let side = |tiled: bool| if tiled { px(0.) } else { inset };
-    Edges {
-        top: side(tiling.top),
-        right: side(tiling.right),
-        bottom: side(tiling.bottom),
-        left: side(tiling.left),
-    }
-}
-
 /// The widest a tooltip's content may be in a frame `usable` wide: 344 px, or less so the
 /// kit box around it (8 px padding a side) still fits.
 pub fn tip_cap(usable: Pixels) -> Pixels {
@@ -357,41 +343,54 @@ fn tip_width(window: &Window) -> Pixels {
     tip_cap(crate::shell::content_size(window).width)
 }
 
-// The kit tooltip with `content`, on `radius_lg` and capped at 360 px.
+// The kit tooltip with `content`, on `radius_lg` and capped at 360 px, opened at the pointer.
 fn framed<E: IntoElement>(
     content: impl Fn(&mut Window, &mut App) -> E + 'static,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyView {
     let radius = Theme::global(cx).radius_lg;
+    // The kit's own margin would push the box away from the pointer the positioner places it at.
     let tip = Tooltip::element(content)
+        .m_0()
         .rounded(radius)
         .max_w(px(360.))
         .build(window, cx);
-    cx.new(|_| UnderDialogs(tip)).into()
+    let at = window.mouse_position();
+    cx.new(|_| UnderDialogs { tip, at }).into()
 }
 
 // A tooltip that draws nothing while a dialog is open. GPUI keeps a shown tooltip until the
 // pointer moves, so one raised before a dialog opened would otherwise sit on top of it.
-struct UnderDialogs(AnyView);
+struct UnderDialogs {
+    tip: AnyView,
+    at: Point<Pixels>,
+}
 
 impl Render for UnderDialogs {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if window.has_active_dialog(cx) {
             return div().into_any_element();
         }
-        // gpui keeps a tooltip inside the whole viewport, shadow included, so a transparent pad
-        // as wide as the shadow keeps the visible box inside the window frame.
-        let pad = tip_pad(window.window_decorations(), window.client_inset());
+        // gpui keeps a tooltip inside the whole viewport, shadow included. The kit positioner is
+        // absolute, so gpui places an empty root, and the box flips and clamps into the frame.
+        let place = Positioner::side(Bounds::new(self.at, size(px(1.), px(1.))))
+            .placement(Placement::Bottom)
+            .align(Align::Start)
+            .margin(px(4.))
+            .child(
+                div()
+                    .id("tooltip-frame")
+                    .role(Role::Group)
+                    .accessibility_id("tooltip-frame")
+                    .test_support()
+                    .child(self.tip.clone()),
+            );
         div()
             .id("tooltip")
             .role(Role::Tooltip)
             .test_support()
-            .pt(pad.top)
-            .pr(pad.right)
-            .pb(pad.bottom)
-            .pl(pad.left)
-            .child(self.0.clone())
+            .child(place.into_any())
             .into_any_element()
     }
 }

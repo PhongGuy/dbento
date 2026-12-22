@@ -194,44 +194,6 @@ fn the_usable_size_leaves_out_the_shadow_on_each_untiled_side() {
     assert_eq!(usable_size(viewport, floating, None), viewport);
 }
 
-// A tooltip pads itself by the shadow on each untiled side, so gpui's placement against the
-// whole viewport still leaves the visible box inside the frame.
-#[test]
-fn the_tooltip_pad_is_the_shadow_on_each_untiled_side() {
-    use dbento_app::theme::tip_pad;
-    use gpui_kit::{Decorations, Edges, Tiling};
-    let floating = Decorations::Client {
-        tiling: Tiling::default(),
-    };
-    assert_eq!(tip_pad(floating, Some(px(20.))), Edges::all(px(20.)));
-    let left_half = Decorations::Client {
-        tiling: Tiling {
-            top: true,
-            left: true,
-            right: false,
-            bottom: true,
-        },
-    };
-    assert_eq!(
-        tip_pad(left_half, Some(px(20.))),
-        Edges {
-            top: px(0.),
-            right: px(20.),
-            bottom: px(0.),
-            left: px(0.),
-        }
-    );
-    let maximised = Decorations::Client {
-        tiling: Tiling::tiled(),
-    };
-    assert_eq!(tip_pad(maximised, Some(px(20.))), Edges::all(px(0.)));
-    assert_eq!(
-        tip_pad(Decorations::Server, Some(px(20.))),
-        Edges::all(px(0.))
-    );
-    assert_eq!(tip_pad(floating, None), Edges::all(px(0.)));
-}
-
 // Tooltip text wraps at 344 px, or narrower in a frame too small for that box.
 #[test]
 fn the_tooltip_cap_narrows_below_a_360_px_frame() {

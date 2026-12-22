@@ -213,12 +213,12 @@ async fn the_total_pause_reads_at_three_widths_in_a_session() {
         "the pause reads {sentence:?}"
     );
     assert_eq!(name(&tree, "tooltip-text"), Some(sentence), "{tree}");
-    let tip = bounds(&tree, "tooltip-text");
+    let tip = bounds(&tree, "tooltip-frame");
     let frame = frame_of(&tree);
     eprintln!("tooltip {tip:?} in frame {frame:?}");
     assert!(
-        tip.x >= frame.x - 0.5 && tip.x + tip.w <= frame.x + frame.w + 0.5,
-        "the tooltip {tip:?} leaves the window frame {frame:?}"
+        tip.x >= frame.x + 4.0 - 0.5 && tip.x + tip.w <= frame.x + frame.w - 4.0 + 0.5,
+        "the tooltip {tip:?} is not 4 px inside the window frame {frame:?}"
     );
     assert_eq!(pilot.ok("close", json!({})).await["exit_code"], json!(0));
     pilot.assert_bus_untouched();

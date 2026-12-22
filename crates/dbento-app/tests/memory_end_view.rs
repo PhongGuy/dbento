@@ -409,27 +409,98 @@ fn client_frame(cx: &mut TestAppContext, o: &Opened, w: f32) -> Bounds<Pixels> {
     )
 }
 
-// The kit's tooltip box is not observable, so its edges are derived from the text: 8 px of
-// padding and a 1 px border at each side, 2 px of padding and the border above and below.
-fn assert_box_inside(text: Bounds<Pixels>, frame: Bounds<Pixels>) {
-    let (side, end) = (px(9.), px(3.));
+/// Moves the pointer to `at` and waits out the tooltip delay.
+fn hover_at(cx: &mut TestAppContext, o: &Opened, at: gpui_kit::Point<Pixels>) {
+    use gpui_kit::{InputEvent as _, Modifiers, MouseMoveEvent};
+    cx.update_window(o.win, |_, w, cx| {
+        w.dispatch_event(
+            MouseMoveEvent {
+                position: at,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            }
+            .to_platform_input(),
+            cx,
+        );
+        w.render_frame(cx);
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+}
+
+/// The pointer's position in the window.
+fn pointer(cx: &mut TestAppContext, o: &Opened) -> gpui_kit::Point<Pixels> {
+    cx.update_window(o.win, |_, w, _| w.mouse_position())
+        .unwrap()
+}
+
+fn assert_frame_inside(tip: Bounds<Pixels>, frame: Bounds<Pixels>, at: &str) {
+    let m = px(4.) - px(0.5);
     assert!(
-        text.left() - side >= frame.left() - px(0.5)
-            && text.right() + side <= frame.right() + px(0.5)
-            && text.top() - end >= frame.top() - px(0.5)
-            && text.bottom() + end <= frame.bottom() + px(0.5),
-        "the tooltip box around {text:?} leaves the frame {frame:?}"
+        tip.left() >= frame.left() + m
+            && tip.right() <= frame.right() - m
+            && tip.top() >= frame.top() + m
+            && tip.bottom() <= frame.bottom() - m,
+        "{at}: the tooltip {tip:?} is not 4 px inside the frame {frame:?}"
     );
 }
 
-// A tooltip raised near the left edge of a narrow window stays inside the client frame
-// instead of the bare viewport, shadow included.
+// A tooltip opens beside the pointer, not a shadow's width away from it.
 #[gpui_kit::test]
-fn the_note_tooltip_stays_inside_the_window_frame_at_480(cx: &mut TestAppContext) {
+fn the_note_tooltip_sits_by_the_pointer_at_1280(cx: &mut TestAppContext) {
+    let o = memory_ended(cx);
+    resize(cx, &o, 1_280.);
+    assert!(has_tip(cx, &o, "footer-note"));
+    let at = pointer(cx, &o);
+    let tip = bounds_of(cx, &o, "tooltip-frame").expect("the tooltip frame");
+    assert!(
+        (tip.left() - at.x).abs() <= px(2.),
+        "the tooltip {tip:?} is not by the pointer {at:?}"
+    );
+    // The footer sits at the window's bottom, so the box may flip above the pointer.
+    let below = tip.top() >= at.y - px(0.5) && tip.top() <= at.y + px(6.);
+    let above = tip.bottom() <= at.y + px(0.5) && tip.bottom() >= at.y - px(6.);
+    assert!(
+        below || above,
+        "the tooltip {tip:?} is not beside the pointer {at:?}"
+    );
+}
+
+// A tooltip raised at either edge of a narrow window stays inside the client frame, not the
+// bare viewport with its shadow, and its text wraps at the cap instead of overflowing.
+#[gpui_kit::test]
+fn the_tooltips_stay_inside_the_window_frame_at_480(cx: &mut TestAppContext) {
     let o = memory_ended(cx);
     let frame = client_frame(cx, &o, 480.);
-    assert!(has_tip(cx, &o, "footer-note"));
+    let note = bounds_of(cx, &o, "footer-note").expect("the note");
+    hover_at(
+        cx,
+        &o,
+        gpui_kit::point(note.left() + px(1.), note.center().y),
+    );
+    let tip = bounds_of(cx, &o, "tooltip-frame").expect("the note tooltip by the left edge");
+    assert_frame_inside(tip, frame, "by the left edge");
     let text = bounds_of(cx, &o, "tooltip-text").expect("the tooltip text");
-    assert_box_inside(text, frame);
-    assert!(text.size.width <= px(344.5), "{text:?}");
+    assert!(
+        text.size.width <= px(344.5) && text.size.width > px(200.),
+        "the text does not wrap at the cap: {text:?}"
+    );
+    assert!(
+        text.size.height > px(40.),
+        "the note and its remedy fit no more than two lines: {text:?}"
+    );
+    assert!(
+        text.left() >= tip.left() && text.right() <= tip.right(),
+        "{text:?} overflows {tip:?}"
+    );
+    hover(cx, o.win, "result-grid");
+    let end = bounds_of(cx, &o, "inspector-toggle").expect("the inspector toggle");
+    hover_at(
+        cx,
+        &o,
+        gpui_kit::point(end.right() - px(1.), end.center().y),
+    );
+    let tip = bounds_of(cx, &o, "tooltip-frame").expect("the toggle tooltip by the right edge");
+    assert_frame_inside(tip, frame, "by the right edge");
 }
