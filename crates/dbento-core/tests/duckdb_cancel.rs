@@ -434,3 +434,30 @@ async fn a_dropped_read_cut_at_the_cap_reports_nothing() {
     select_one_works(&mut s).await;
     s.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn introspection_behind_a_cap_cut_write_reads_closed_and_settle_reports_the_cut_once() {
+    let fx = duckdb_fixture("", "");
+    let mut s = capped_session(&fx).await;
+    let _stop = CancelOnDrop(s.cancel_handle());
+    abandon_execute(&mut s, SPIN_WRITE).await;
+    let listed = tokio::time::timeout(Duration::from_secs(10), s.schemas())
+        .await
+        .expect("schemas returns");
+    assert!(
+        matches!(
+            listed,
+            Err(dbento_core::IntrospectError::Execute(
+                ExecuteError::SessionClosed
+            ))
+        ),
+        "{listed:?}"
+    );
+    let r = settled(&mut s).await;
+    assert!(matches!(r, Err(ExecuteError::StoppedAtDrainCap)), "{r:?}");
+    let again = settled(&mut s).await;
+    assert!(
+        !matches!(again, Err(ExecuteError::StoppedAtDrainCap)),
+        "the cut was reported twice"
+    );
+}

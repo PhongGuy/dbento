@@ -68,6 +68,7 @@ impl std::fmt::Debug for DuckCancel {
         f.debug_struct("DuckCancel")
             .field("generation", &st.generation)
             .field("cancelled", &st.cancelled)
+            .field("capped", &st.capped)
             .field(
                 "running",
                 &st.running.as_ref().map(|r| (r.generation, r.stop)),

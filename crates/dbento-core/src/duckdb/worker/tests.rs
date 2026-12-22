@@ -468,7 +468,7 @@ fn a_dropped_write_refused_on_a_read_only_hold_is_not_kept() {
 }
 
 #[test]
-fn a_dropped_write_refused_for_display_is_kept_only_if_its_row_did_not_land() {
+fn a_dropped_write_refused_for_display_lands_and_is_not_kept() {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch("CREATE TABLE t(a BIGINT)").unwrap();
     let cancel = DuckCancel::start(Duration::from_secs(3600)).unwrap();
