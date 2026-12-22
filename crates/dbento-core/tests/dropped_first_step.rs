@@ -7,13 +7,20 @@ use dbento_core::{ExecuteError, Limits, Session};
 
 /// Starts `sql` and drops its execute while the server is still on it.
 async fn abandon(s: &mut Session, sql: &str) {
+    abandon_with(s, sql, Limits::default()).await;
+}
+
+/// `abandon` under `limits`.
+async fn abandon_with(s: &mut Session, sql: &str, limits: Limits) {
     let mut script = s.script(sql);
+    abandon_piece(&mut script, limits).await;
+}
+
+/// Takes the script's next statement and drops its execute while the server is still on it;
+/// the script stays usable for the pieces after it.
+async fn abandon_piece(script: &mut dbento_core::Script<'_>, limits: Limits) {
     let pending = script.next().await.unwrap().unwrap();
-    let gave_up = tokio::time::timeout(
-        Duration::from_millis(300),
-        pending.execute(Limits::default()),
-    )
-    .await;
+    let gave_up = tokio::time::timeout(Duration::from_millis(300), pending.execute(limits)).await;
     if let Ok(answer) = gave_up {
         panic!("the write answered within 300 ms: {:?}", answer.map(|_| ()));
     }
@@ -62,39 +69,146 @@ async fn first_cell(s: &mut Session, sql: &str) -> crate::support::Cell {
 
 mod postgres {
     use super::*;
-    use crate::support::pg_fixture;
-    use dbento_core::SessionOptions;
+    use crate::support::{PgFixture, collect, pg_fixture};
+    use dbento_core::{SessionOptions, TxnError, TxnState};
 
-    /// A second connection holds an uncommitted `(1, 'holder')`, so the session's insert of
-    /// the same key waits on it until the holder ends with `end`.
-    async fn dropped_behind_a_holder(end: &str) -> (crate::support::PgFixture, Session) {
+    /// The holder's open insert of `(1, 'holder')`, which the session's insert of key 1 waits on.
+    const HOLD_KEY: &str = "BEGIN; INSERT INTO t VALUES (1, 'holder')";
+
+    /// A session whose statements on `t` wait on a second connection's open transaction.
+    struct Held {
+        fx: PgFixture,
+        holder: tokio_postgres::Client,
+        s: Session,
+        pid: String,
+    }
+
+    /// Creates `t(k, v)`, runs `lock` on a holder connection and opens a session with `opts`.
+    /// Nothing is abandoned and the holder stays open.
+    async fn behind_a_holder(opts: SessionOptions, lock: &str) -> Held {
         let fx = pg_fixture("").await;
         let holder = fx.db.admin().await;
         holder
             .batch_execute("CREATE TABLE t(k int PRIMARY KEY, v text)")
             .await
             .unwrap();
-        holder
-            .batch_execute("BEGIN; INSERT INTO t VALUES (1, 'holder')")
-            .await
-            .unwrap();
-        let mut s = fx.session(SessionOptions::default()).await;
+        holder.batch_execute(lock).await.unwrap();
+        let mut s = fx.session(opts).await;
         let pid = match first_cell(&mut s, "SELECT pg_backend_pid()::text").await {
             crate::support::Cell::Text(t) => t,
             other @ (crate::support::Cell::Null | crate::support::Cell::Bytes(_)) => {
                 panic!("{other:?}")
             }
         };
-        abandon(&mut s, "INSERT INTO t VALUES (1, 'session')").await;
-        holder.batch_execute(end).await.unwrap();
+        Held { fx, holder, s, pid }
+    }
+
+    /// Waits until the backend `pid` is no longer running a statement.
+    async fn not_active(fx: &PgFixture, pid: &str) -> bool {
         let busy = format!(
             "SELECT count(*)::text FROM pg_stat_activity WHERE pid = {pid} AND state = 'active'"
         );
+        until(|| async { fx.db.scalar(&busy).await.as_deref() == Some("0") }).await
+    }
+
+    /// Every `v` in `t` in key order, comma separated, through a separate connection.
+    async fn values(fx: &PgFixture) -> Option<String> {
+        fx.db
+            .scalar("SELECT string_agg(v, ',' ORDER BY k) FROM t")
+            .await
+    }
+
+    /// A second connection holds an uncommitted `(1, 'holder')`, so the session's insert of
+    /// the same key waits on it until the holder ends with `end`.
+    async fn dropped_behind_a_holder(end: &str) -> (PgFixture, Session) {
+        let Held {
+            fx,
+            holder,
+            mut s,
+            pid,
+        } = behind_a_holder(SessionOptions::default(), HOLD_KEY).await;
+        abandon(&mut s, "INSERT INTO t VALUES (1, 'session')").await;
+        holder.batch_execute(end).await.unwrap();
         assert!(
-            until(|| async { fx.db.scalar(&busy).await.as_deref() == Some("0") }).await,
+            not_active(&fx, &pid).await,
             "the session's insert never ended"
         );
         (fx, s)
+    }
+
+    #[tokio::test]
+    async fn closing_after_a_dropped_write_that_fails_reports_its_error() {
+        let (fx, s) = dropped_behind_a_holder("COMMIT").await;
+        let c = closed(s).await;
+        assert!(matches!(c, Err(ExecuteError::Database { .. })), "{c:?}");
+        assert_eq!(values(&fx).await.as_deref(), Some("holder"));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_write_inside_a_transaction_leaves_it_failed_and_reports_once() {
+        let Held {
+            fx,
+            holder,
+            mut s,
+            pid,
+        } = behind_a_holder(SessionOptions::default(), HOLD_KEY).await;
+        s.begin().await.unwrap();
+        abandon(&mut s, "INSERT INTO t VALUES (1, 'session')").await;
+        holder.batch_execute("COMMIT").await.unwrap();
+        assert!(
+            not_active(&fx, &pid).await,
+            "the session's insert never ended"
+        );
+        let r = settled(&mut s).await;
+        assert!(matches!(r, Err(ExecuteError::Database { .. })), "{r:?}");
+        assert_eq!(s.transaction_state(), TxnState::Failed);
+        settled(&mut s).await.unwrap();
+        let c = s.commit().await;
+        assert!(matches!(c, Err(TxnError::Failed)), "{c:?}");
+        s.rollback().await.unwrap();
+        closed(s).await.unwrap();
+        assert_eq!(values(&fx).await.as_deref(), Some("holder"));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_first_piece_lets_the_next_run_and_reports_once() {
+        let Held {
+            fx,
+            holder,
+            mut s,
+            pid,
+        } = behind_a_holder(SessionOptions::default(), HOLD_KEY).await;
+        {
+            let mut script =
+                s.script("INSERT INTO t VALUES (1, 'session'); INSERT INTO t VALUES (2, 'next')");
+            abandon_piece(&mut script, Limits::default()).await;
+            holder.batch_execute("COMMIT").await.unwrap();
+            assert!(
+                not_active(&fx, &pid).await,
+                "the session's insert never ended"
+            );
+            let next = script.next().await.expect("a second piece").unwrap();
+            collect(next, Limits::default()).await.unwrap();
+        }
+        let r = settled(&mut s).await;
+        assert!(matches!(r, Err(ExecuteError::Database { .. })), "{r:?}");
+        settled(&mut s).await.unwrap();
+        closed(s).await.unwrap();
+        assert_eq!(values(&fx).await.as_deref(), Some("holder,next"));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_write_that_fails_reports_its_error_once() {
+        let (fx, mut s) = dropped_behind_a_holder("COMMIT").await;
+        let r = settled(&mut s).await;
+        assert!(matches!(r, Err(ExecuteError::Database { .. })), "{r:?}");
+        settled(&mut s).await.unwrap();
+        assert_eq!(first_cell(&mut s, "SELECT v FROM t").await, text("holder"));
+        closed(s).await.unwrap();
+        assert_eq!(
+            fx.db.scalar("SELECT v FROM t").await.as_deref(),
+            Some("holder")
+        );
     }
 
     #[tokio::test]
