@@ -409,8 +409,8 @@ fn client_frame(cx: &mut TestAppContext, o: &Opened, w: f32) -> Bounds<Pixels> {
     )
 }
 
-// The kit draws the tooltip box 8 px of padding and a 1 px border around the content, and
-// 2 px and 1 px above and below it; the box itself is not observable, so it is derived.
+// The kit's tooltip box is not observable, so its edges are derived from the text: 8 px of
+// padding and a 1 px border at each side, 2 px of padding and the border above and below.
 fn assert_box_inside(text: Bounds<Pixels>, frame: Bounds<Pixels>) {
     let (side, end) = (px(9.), px(3.));
     assert!(
