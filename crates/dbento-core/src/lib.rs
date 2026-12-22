@@ -235,6 +235,7 @@ pub use s3::{
     MAX_READ_BYTES, ObjectBrowseError, ObjectChunk, ObjectCursor, ObjectKey, ObjectList,
     ObjectMeta, ObjectPage, ObjectRead,
 };
+mod first_step;
 mod sqlite;
 
 mod rowedit;

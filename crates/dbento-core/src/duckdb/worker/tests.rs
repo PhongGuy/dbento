@@ -4,11 +4,13 @@ use std::time::Duration;
 use ::duckdb::Connection;
 use tokio::sync::{mpsc, oneshot};
 
+use super::txn_probe;
 use super::{Ctl, Job, Reply, Request, serve, serve_script};
-use super::{Event, Hold, PROBE, Shared, StatementJob, execute, run_statement, txn_probe};
+use super::{Event, FirstAnswer, Hold, PROBE, Shared, StatementJob, execute, run_statement};
 use crate::TxnState;
 use crate::duckdb::cancel::DuckCancel;
 use crate::duckdb::registry::{self, Mode};
+use crate::first_step::take_unreported;
 use crate::parse_stack::{UNCHECKED, fail_next_reads};
 use crate::session::{ExecuteError, Limits, OnTruncate};
 
@@ -30,21 +32,27 @@ fn execute_after_a_swallowed_cancel(sql: &str) -> Option<Result<usize, ExecuteEr
         limits: Limits::default(),
         resume: None,
     };
-    let mut reply = Some(tx);
+    let mut answer = FirstAnswer {
+        reply: Some(tx),
+        applied: false,
+    };
     let ran = execute(
         &conn,
         &shared,
         shared.read_only,
         &cancel,
         job,
-        &mut reply,
+        &mut answer,
         &events,
     );
     cancel.end();
     cancel.shut();
-    match (ran, reply) {
+    match (ran, answer.reply) {
         (Err(e), Some(_)) => Some(Err(e)),
-        _ => rx.try_recv().ok().map(|r| r.map(|c| c.len())),
+        _ => rx
+            .try_recv()
+            .ok()
+            .map(|r| r.map(|c| c.len()).map_err(|f| f.error)),
     }
 }
 
@@ -357,4 +365,122 @@ fn a_statement_that_could_not_be_checked_never_runs_and_ends_the_script() {
         .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
         .unwrap();
     assert_eq!(rows, 0);
+}
+
+/// Runs `sql` under `generation` with its execute caller already gone, as a dropped execute
+/// leaves it, on a hold of `read_only`; returns the failure kept for the session to report.
+fn dropped_on(
+    conn: &Connection,
+    cancel: &DuckCancel,
+    generation: u64,
+    read_only: bool,
+    sql: &str,
+) -> Option<ExecuteError> {
+    let shared = Shared::new(read_only, true, false);
+    let (reply, columns) = oneshot::channel();
+    drop(columns);
+    let (events, stream) = mpsc::channel(16);
+    drop(stream);
+    let job = StatementJob {
+        text: sql,
+        generation,
+        timeout: None,
+        limits: Limits::default(),
+        resume: None,
+    };
+    let hold = Hold::of(&shared, false);
+    run_statement(conn, &shared, hold, cancel, job, reply, &events);
+    take_unreported(&shared.unreported)
+}
+
+fn count(conn: &Connection, table: &str) -> i64 {
+    conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn a_dropped_write_that_fails_before_it_applies_is_kept() {
+    let conn = Connection::open_in_memory().unwrap();
+    let cancel = DuckCancel::start(Duration::from_secs(3600)).unwrap();
+    let owed = dropped_on(
+        &conn,
+        &cancel,
+        cancel.next_generation(),
+        false,
+        "INSERT INTO missing VALUES (1)",
+    );
+    cancel.shut();
+    assert!(
+        matches!(owed, Some(ExecuteError::Database { .. })),
+        "{owed:?}"
+    );
+}
+
+#[test]
+fn a_dropped_read_that_fails_is_not_kept() {
+    let conn = Connection::open_in_memory().unwrap();
+    let cancel = DuckCancel::start(Duration::from_secs(3600)).unwrap();
+    let owed = dropped_on(
+        &conn,
+        &cancel,
+        cancel.next_generation(),
+        false,
+        "SELECT * FROM missing",
+    );
+    cancel.shut();
+    assert!(owed.is_none(), "{owed:?}");
+}
+
+#[test]
+fn a_dropped_write_cancelled_before_it_began_is_kept_as_cancelled() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE t(a INTEGER)").unwrap();
+    let cancel = DuckCancel::start(Duration::from_secs(3600)).unwrap();
+    let generation = cancel.next_generation();
+    cancel.cancel();
+    let owed = dropped_on(
+        &conn,
+        &cancel,
+        generation,
+        false,
+        "INSERT INTO t VALUES (1)",
+    );
+    cancel.shut();
+    assert!(matches!(owed, Some(ExecuteError::Cancelled)), "{owed:?}");
+    assert_eq!(count(&conn, "t"), 0);
+}
+
+#[test]
+fn a_dropped_write_refused_on_a_read_only_hold_is_not_kept() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE t(a INTEGER)").unwrap();
+    let cancel = DuckCancel::start(Duration::from_secs(3600)).unwrap();
+    let owed = dropped_on(
+        &conn,
+        &cancel,
+        cancel.next_generation(),
+        true,
+        "INSERT INTO t VALUES (1)",
+    );
+    cancel.shut();
+    assert!(owed.is_none(), "{owed:?}");
+    assert_eq!(count(&conn, "t"), 0);
+}
+
+#[test]
+fn a_dropped_write_refused_for_display_lands_and_is_not_kept() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE t(a BIGINT)").unwrap();
+    let cancel = DuckCancel::start(Duration::from_secs(3600)).unwrap();
+    let owed = dropped_on(
+        &conn,
+        &cancel,
+        cancel.next_generation(),
+        false,
+        "INSERT INTO t VALUES (1) RETURNING a, TIMETZ '12:00:00+02' AS l",
+    );
+    cancel.shut();
+    // DuckDB applies a RETURNING write at execute, before the renderer refuses the column.
+    assert_eq!(count(&conn, "t"), 1);
+    assert!(owed.is_none(), "{owed:?}");
 }
