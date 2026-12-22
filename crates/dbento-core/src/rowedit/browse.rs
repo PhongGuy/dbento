@@ -1,7 +1,7 @@
 //! The SELECT a grid browses an edit target with: locators first, an optional user filter,
 //! one sort column and, past a parked page, a keyset continuation.
 
-use super::sql::pg_hex;
+use super::sql::{Affinity, pg_hex, sqlite_affinity};
 use super::{EditTarget, EditValue};
 use crate::Engine;
 use crate::introspect::{quote_ident, quote_literal};
@@ -289,17 +289,57 @@ pub fn key_filter(engine: Engine, pairs: &[(String, SortValue)]) -> Option<Strin
     }
     let mut terms = Vec::with_capacity(pairs.len());
     for (column, value) in pairs {
-        let literal = match (value, engine) {
-            (SortValue::Number(n), Engine::Sqlite) => {
-                (sorted::number_ok(n) && n.len() <= sorted::MAX_LITERAL).then(|| n.clone())?
-            }
-            // SQLite stops reading SQL text at a NUL, so no literal can hold one.
-            (SortValue::Text(t), Engine::Sqlite) if t.contains('\0') => return None,
-            (SortValue::Number(t) | SortValue::Text(t), _) => quote_literal(engine, t),
-            (SortValue::Bytes(b), _) => literal(engine, &EditValue::Bytes(b.clone()))?,
-            (SortValue::Null, _) => return None,
-        };
+        let literal = filter_literal(engine, value)?;
         terms.push(format!("{} = {literal}", quote_ident(engine, column)));
+    }
+    Some(terms.join(" AND "))
+}
+
+// The literal `key_filter` writes for `value`, None for a Null or one SQLite cannot write.
+fn filter_literal(engine: Engine, value: &SortValue) -> Option<String> {
+    Some(match (value, engine) {
+        (SortValue::Number(n), Engine::Sqlite) => {
+            (sorted::number_ok(n) && n.len() <= sorted::MAX_LITERAL).then(|| n.clone())?
+        }
+        // SQLite stops reading SQL text at a NUL, so no literal can hold one.
+        (SortValue::Text(t), Engine::Sqlite) if t.contains('\0') => return None,
+        (SortValue::Number(t) | SortValue::Text(t), _) => quote_literal(engine, t),
+        (SortValue::Bytes(b), _) => literal(engine, &EditValue::Bytes(b.clone()))?,
+        (SortValue::Null, _) => return None,
+    })
+}
+
+/// The filter for the rows that refer to a parent key: each tuple is (child column, parent
+/// value, the parent column's declared type). On SQLite each term matches what the foreign
+/// key does, the parent's affinity applied to the child value; elsewhere it is [`key_filter`].
+pub fn referencing_filter(engine: Engine, pairs: &[(String, SortValue, String)]) -> Option<String> {
+    let plain: Vec<_> = pairs
+        .iter()
+        .map(|(c, v, _)| (c.clone(), v.clone()))
+        .collect();
+    if engine != Engine::Sqlite || pairs.is_empty() {
+        return key_filter(engine, &plain);
+    }
+    let mut terms = Vec::with_capacity(pairs.len());
+    for (column, value, decl) in pairs {
+        let lit = filter_literal(engine, value)?;
+        let c = quote_ident(engine, column);
+        // A numeric CAST literal carries its affinity into the comparison, so SQLite applies it
+        // to the child value. A TEXT one does not reach an untyped child, so TEXT affinity is
+        // spelled out: a stored number compares as its text. With no affinity, classes must match.
+        terms.push(match (sqlite_affinity(decl), value) {
+            (Affinity::Integer | Affinity::Real | Affinity::Numeric, SortValue::Number(_)) => {
+                format!("{c} = CAST({lit} AS NUMERIC)")
+            }
+            (Affinity::Text, SortValue::Text(_)) => {
+                format!("CAST({c} AS TEXT) = {lit} AND typeof({c}) IN ('integer', 'real', 'text')")
+            }
+            (Affinity::None, SortValue::Number(_)) => {
+                format!("{c} = {lit} AND typeof({c}) IN ('integer', 'real')")
+            }
+            (Affinity::None, SortValue::Text(_)) => format!("{c} = {lit} AND typeof({c}) = 'text'"),
+            _ => format!("{c} = {lit}"),
+        });
     }
     Some(terms.join(" AND "))
 }

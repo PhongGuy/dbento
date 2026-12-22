@@ -39,7 +39,7 @@ pub enum InspectorEvent {
         connection: String,
         /// The far table of the link.
         relation: RelationRef,
-        /// The `key_filter` WHERE text for the far table.
+        /// The link's WHERE text for the far table (`RefLink::filter`).
         filter: String,
     },
 }
