@@ -227,6 +227,8 @@ pub enum PaletteCommand {
     CancelQuery,
     /// Counts the shown result's rows, or cancels the running count.
     CountRows,
+    /// Drops the results of every other query tab.
+    CloseOtherResults,
     /// Opens the new connection dialog.
     NewConnection,
     /// Re-reads `dbento.toml`.
@@ -261,7 +263,7 @@ pub enum PaletteCommand {
 
 impl PaletteCommand {
     /// Every command, in the order the Commands group lists them.
-    pub const ALL: [PaletteCommand; 26] = [
+    pub const ALL: [PaletteCommand; 27] = [
         Self::NewTab,
         Self::CloseTab,
         Self::SaveQuery,
@@ -273,6 +275,7 @@ impl PaletteCommand {
         Self::ToggleComment,
         Self::CancelQuery,
         Self::CountRows,
+        Self::CloseOtherResults,
         Self::NewConnection,
         Self::ReloadWorkspace,
         Self::OpenWorkspace,
@@ -309,6 +312,7 @@ impl PaletteCommand {
             Self::ToggleComment => "Toggle line comment",
             Self::CancelQuery => "Cancel query",
             Self::CountRows => "Count rows",
+            Self::CloseOtherResults => "Close other results",
             Self::NewConnection => "New connection",
             Self::ReloadWorkspace => "Reload dbento.toml",
             Self::OpenWorkspace => "Open workspace\u{2026}",
@@ -327,8 +331,8 @@ impl PaletteCommand {
         }
     }
 
-    /// The keymap action it stands for; None for `KeyboardShortcuts`, the team commands
-    /// and the two shell command ones.
+    /// The keymap action it stands for; None for `KeyboardShortcuts`, `CloseOtherResults`,
+    /// the team commands and the two shell command ones.
     pub fn action(self) -> Option<Box<dyn Action>> {
         Some(match self {
             Self::NewTab => Box::new(keymap::NewTab),
@@ -353,6 +357,7 @@ impl PaletteCommand {
             Self::OpenSettings => Box::new(keymap::OpenSettings),
             Self::CheckForUpdates => Box::new(keymap::CheckForUpdates),
             Self::KeyboardShortcuts
+            | Self::CloseOtherResults
             | Self::JoinTeamWorkspace
             | Self::TeamSignOut
             | Self::InstallShellCommand

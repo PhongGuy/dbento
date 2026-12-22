@@ -1,4 +1,5 @@
-//! The tab menu: close, close others, close all, rename, duplicate and save as query.
+//! The tab menu: close, close others, close other results, close all, rename, duplicate and save
+//! as query.
 use std::path::PathBuf;
 
 use crate::support::{Opened, click_id, label_of, launched, opened, present, wait_real};
@@ -42,6 +43,7 @@ fn the_tab_menu_lists_its_items(cx: &mut TestAppContext) {
     for id in [
         "tab-menu-close",
         "tab-menu-close-others",
+        "tab-menu-close-other-results",
         "tab-menu-close-all",
         "tab-menu-rename",
         "tab-menu-duplicate",
@@ -67,6 +69,31 @@ fn close_others_keeps_the_clicked_tab(cx: &mut TestAppContext) {
     );
     assert_eq!(count(cx, &o), 1);
     assert_eq!(sql_of(cx, &o, 0), "SELECT 1");
+}
+
+// Runs `sql` in the active tab and waits for it to end.
+fn ran(cx: &mut TestAppContext, o: &Opened, sql: &str) {
+    o.run(cx, sql);
+    o.idle(cx);
+}
+fn results_of(cx: &mut TestAppContext, o: &Opened, ix: usize) -> usize {
+    o.shell.read_with(cx, |s, cx| {
+        s.tabs()[ix].read(cx).model().read(cx).results().len()
+    })
+}
+
+#[gpui_kit::test]
+fn close_other_results_keeps_the_clicked_tab(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    ran(cx, &o, "SELECT 1");
+    click_id(cx, o.win, "tab-new");
+    ran(cx, &o, "SELECT 2");
+    tab_menu(cx, &o, 0);
+    click_id(cx, o.win, "tab-menu-close-other-results");
+    assert_eq!(count(cx, &o), 2, "no tab closes");
+    assert_eq!(results_of(cx, &o, 0), 1, "the clicked tab keeps its result");
+    assert_eq!(results_of(cx, &o, 1), 0, "the other tab drops its result");
+    assert_eq!(sql_of(cx, &o, 1), "SELECT 2");
 }
 
 #[gpui_kit::test]

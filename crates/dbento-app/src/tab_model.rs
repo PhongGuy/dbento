@@ -1305,6 +1305,101 @@ impl TabModel {
         Ok(closing)
     }
 
+    /// Why `drop_results` would refuse, as the kept-tabs notice words it: a run, an export or
+    /// count, staged edits, a table still loading, a key or object view, or a parked stream
+    /// that may not simply be ended. A parked read on an unchanged session is no reason: the
+    /// caller ends it with `disconnect` first.
+    pub fn drop_refusal(&self) -> Option<&'static str> {
+        if self.running() || self.settling {
+            Some("running")
+        } else if self.export.is_some() {
+            Some("export running")
+        } else if self.counting().is_some() {
+            Some("count running")
+        } else if !self.edits.is_empty()
+            || self.save != SaveState::Idle
+            || self.applied.is_some()
+            || self.prompt.is_some()
+        {
+            Some("staged edits")
+        } else if self.target_pending.is_some() {
+            Some("loading its table")
+        } else if self.key_view.is_some()
+            || self.object_view.is_some()
+            || self.message_view.is_some()
+        {
+            Some("key or object view")
+        } else if !self.running {
+            None
+        } else if self.settings_changed {
+            // Ending this session would make the next run refuse with the settings lost.
+            Some("session settings changed")
+        } else if self.parked_read_ends() {
+            None
+        } else {
+            Some("result still open")
+        }
+    }
+
+    // Whether the parked statement's stream can be cut, as `parked_stream_ends` decides.
+    fn parked_read_ends(&self) -> bool {
+        let writes = self
+            .paused
+            .or(self.parked_at_cap())
+            .and_then(|stmt| self.results.iter().find(|r| r.stmt == stmt))
+            .and_then(|r| r.writes);
+        parked_stream_ends(self.read_only, writes)
+    }
+
+    /// Drops every result of an idle tab, leaving it as if never run: the SQL, session and
+    /// history stay, and a table tab defers its target to the next run as a restored one does.
+    /// False, changing nothing, when `drop_refusal` names a reason or a parked stream is still
+    /// open.
+    pub fn drop_results(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.running || self.drop_refusal().is_some() {
+            return false;
+        }
+        let shown_error = self.error.is_some() && self.failure.is_none();
+        if self.results.is_empty() && self.browse.is_none() && !shown_error {
+            return true;
+        }
+        self.flush_history(cx);
+        // A new run id and fresh run make the pane drop its pick and start at the top.
+        self.run_id += 1;
+        self.fresh_runs += 1;
+        self.fresh_keeps = false;
+        self.results.clear();
+        self.started.clear();
+        self.cap = None;
+        self.notice = None;
+        self.kept.clear();
+        self.kept_check.clear();
+        self.clear_conflicts();
+        self.count_before = None;
+        self.count_carry = None;
+        self.banner = None;
+        self.append = None;
+        self.first_rows = None;
+        self.waited = None;
+        self.last_auto_y = 0.0;
+        self.auto_blocked = false;
+        self.edit_history.clear();
+        if self.failure.is_none() {
+            self.error = None;
+        }
+        if let Some(browse) = self.browse_settings()
+            && let Some(state) = self.browse.take()
+        {
+            self.deferred_target = Some((state.target().relation().clone(), browse));
+            self.not_editable = None;
+            self.filter_error = None;
+            self.stale = false;
+            self.announce_fresh = false;
+        }
+        cx.notify();
+        true
+    }
+
     /// Some when result `stmt` came from the tab's SQL in this connection epoch on the open,
     /// unfenced session, `whole_result_export` offers it, and no export or count is running.
     pub fn whole_export(&self, stmt: usize) -> Option<WholeExport> {
@@ -5128,5 +5223,39 @@ fn editor_text(shown: &EditValue) -> Option<String> {
         EditValue::Text(text) if !text.contains(['\n', '\r']) => Some(text.clone()),
         EditValue::Text(_) | EditValue::Bytes(_) => None,
         _ => None,
+    }
+}
+
+// Whether a parked stream can be cut without losing a write: the session is read-only, or the
+// parked statement is known to only read. Only a script's last statement parks, so nothing
+// after it is left to run.
+fn parked_stream_ends(read_only: Option<bool>, writes: Option<Writes>) -> bool {
+    read_only == Some(true) || writes == Some(Writes::No)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parked_stream_ends;
+    use dbento_core::Writes;
+
+    #[test]
+    fn only_a_read_or_a_read_only_session_ends_its_parked_stream() {
+        for writes in [
+            None,
+            Some(Writes::No),
+            Some(Writes::Yes),
+            Some(Writes::Unknown),
+        ] {
+            assert!(parked_stream_ends(Some(true), writes), "{writes:?}");
+        }
+        for read_only in [Some(false), None] {
+            assert!(parked_stream_ends(read_only, Some(Writes::No)));
+            for writes in [None, Some(Writes::Yes), Some(Writes::Unknown)] {
+                assert!(
+                    !parked_stream_ends(read_only, writes),
+                    "{read_only:?} {writes:?}"
+                );
+            }
+        }
     }
 }
