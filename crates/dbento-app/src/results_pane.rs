@@ -1619,6 +1619,14 @@ impl ResultsPane {
         &self.filter
     }
 
+    /// Returns the pane to how it stood before any run once the model dropped its results:
+    /// the grid view, with the deferred filter back in its input. Focus is left where it is.
+    pub fn reset_dropped(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.view = ResultView::Grid;
+        self.reset_filter(window, cx);
+        cx.notify();
+    }
+
     /// Puts the applied (or deferred) filter back into the filter input, dropping text typed
     /// over it.
     pub fn reset_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
