@@ -2796,7 +2796,8 @@ impl<'a> Pending<'a> {
     }
 
     /// Runs the statement. An error on its first step comes back here; later errors come
-    /// from [`ResultStream::next_batch`].
+    /// from [`ResultStream::next_batch`]. On SQLite, dropping this future stops a read and
+    /// lets a write finish.
     pub async fn execute(self, limits: Limits) -> Result<ResultStream<'a>, ExecuteError> {
         let (columns, stream) = match &mut *self.script {
             ScriptInner::Sqlite(s) => {
