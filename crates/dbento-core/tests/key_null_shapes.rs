@@ -35,7 +35,7 @@ fn shape_sql(keys: usize, text: bool, desc: bool, rows: &[Vec<Option<i64>>]) -> 
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 48, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: 500, ..ProptestConfig::default() })]
     #[test]
     fn any_nullable_key_shape_pages_every_row_once(
         keys in 1usize..=3,
