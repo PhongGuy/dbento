@@ -372,6 +372,47 @@ mod postgres {
         assert_eq!(values(&fx).await.as_deref(), Some("holder"));
     }
 
+    /// A deferred trigger on `t` that waits on the holder's advisory lock at COMMIT, then fails.
+    const DEFERRED_FAILURE: &str = "CREATE FUNCTION gate() RETURNS trigger LANGUAGE plpgsql AS \
+        $$ BEGIN PERFORM pg_advisory_xact_lock_shared(42); RAISE EXCEPTION 'deferred'; END $$; \
+        CREATE CONSTRAINT TRIGGER gated AFTER INSERT ON t DEFERRABLE INITIALLY DEFERRED \
+        FOR EACH ROW EXECUTE FUNCTION gate(); SELECT pg_advisory_lock(42)";
+
+    #[tokio::test]
+    async fn a_dropped_commit_that_fails_reports_its_error_once() {
+        let Held {
+            fx,
+            holder,
+            mut s,
+            pid,
+        } = behind_a_holder(SessionOptions::default(), DEFERRED_FAILURE).await;
+        s.begin().await.unwrap();
+        run(
+            &mut s,
+            "INSERT INTO t VALUES (1, 'session')",
+            Limits::default(),
+        )
+        .await
+        .remove(0)
+        .unwrap();
+        abandon(&mut s, "COMMIT").await;
+        assert!(
+            waiting_on_a_lock(&fx, &pid).await,
+            "the commit never waited"
+        );
+        holder
+            .batch_execute("SELECT pg_advisory_unlock(42)")
+            .await
+            .unwrap();
+        assert!(not_active(&fx, &pid).await, "the commit never ended");
+        let r = settled(&mut s).await;
+        assert!(matches!(r, Err(ExecuteError::Database { .. })), "{r:?}");
+        settled(&mut s).await.unwrap();
+        assert_eq!(s.transaction_state(), TxnState::Idle);
+        closed(s).await.unwrap();
+        assert_eq!(values(&fx).await, None, "the failed commit kept a row");
+    }
+
     #[tokio::test]
     async fn a_dropped_write_inside_a_transaction_leaves_it_failed_and_reports_once() {
         let Held {

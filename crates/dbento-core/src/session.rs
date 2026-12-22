@@ -1803,8 +1803,8 @@ impl Session {
     /// fate unknown. Postgres first waits for the write to end, under the cap, and past it
     /// stops the write and returns `StoppedAtDrainCap`; a dropped read's failure is never
     /// reported. MongoDB, SurrealDB and libSQL before the head do not yet report it, and SQL
-    /// Server waits on it past the cap. On Postgres the transaction state reflects a dropped
-    /// statement only after a settle.
+    /// Server waits on it past the cap. On Postgres the transaction state may not reflect a
+    /// dropped statement until a settle.
     /// A caller that runs a second script on a session settles between them, since a stop
     /// kept for a dropped SQL Server script is otherwise answered for the next one.
     pub async fn settle(&mut self) -> Result<(), ExecuteError> {
