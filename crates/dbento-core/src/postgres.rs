@@ -408,6 +408,8 @@ pub(crate) struct PgCancel {
     target: Option<CancelTarget>,
     /// Cancel requests not yet known to have reached the server.
     inflight: Mutex<Vec<JoinHandle<()>>>,
+    /// How long a drain of what the session owes may run: `DRAIN_CAP` unless a test shortens it.
+    drain_cap: Duration,
 }
 
 impl PgCancel {
@@ -654,9 +656,9 @@ impl Leftover {
 /// One per `PgDriver`, shared with its scripts and streams.
 type SharedOwed = Arc<Mutex<Owed>>;
 
-/// Reads the rest of an unfinished result for at most `DRAIN_CAP`, closing the session past
-/// it, then sends the open block's close. ROLLBACK discards the statement's transactional
-/// effects, and the read-only wrapper's unlock drops session-level advisory locks.
+/// Reads the rest of an unfinished result for at most the session's drain cap, closing the
+/// session past it, then sends the open block's close. ROLLBACK discards the statement's
+/// transactional effects, and the read-only wrapper's unlock drops session-level advisory locks.
 /// The drain's first error is returned once the block has ended; a closed session wins.
 /// A read-write statement's drain error is kept as unreported instead, so a quiet settle cannot lose it.
 ///
@@ -726,7 +728,7 @@ async fn settle_owed(
                 }
             }
         };
-        if tokio::time::timeout(DRAIN_CAP, drain).await.is_err() {
+        if tokio::time::timeout(cancel.drain_cap, drain).await.is_err() {
             if abortable {
                 abort.abort();
                 return Err(ExecuteError::SessionClosed);
@@ -761,9 +763,10 @@ async fn settle_owed(
 /// Stops a statement that may write and outlasted the drain cap. The cancel lands before the
 /// connection drops, so the statement fails and rolls back instead of running on to commit
 /// unseen by a server that has not yet noticed the client is gone.
+/// A cancel that cannot land is waited on for at most `CANCEL_WAIT`, so this never hangs.
 async fn stop_at_cap(cancel: &PgCancel, abort: &AbortHandle) {
     cancel.cancel();
-    cancel.spend().await;
+    let _ = tokio::time::timeout(CANCEL_WAIT, cancel.spend()).await;
     abort.abort();
 }
 
@@ -917,7 +920,7 @@ pub(crate) struct PgDriver {
 
 /// What a session dropped without `close` still owes, which tokio-postgres would otherwise
 /// read to its end with no cap. A read that cannot write is aborted at once; anything else
-/// drains under `DRAIN_CAP` on the session's runtime and is stopped past it.
+/// drains under the session's drain cap on its runtime and is stopped past it.
 struct OrphanGuard {
     owed: SharedOwed,
     cancel: Arc<PgCancel>,
@@ -942,7 +945,7 @@ impl Drop for OrphanGuard {
         let (cancel, abort) = (Arc::clone(&self.cancel), self.abort.clone());
         self.cancel.runtime.spawn(async move {
             let drain = async { while rows.next().await.is_some() {} };
-            if tokio::time::timeout(DRAIN_CAP, drain).await.is_err() {
+            if tokio::time::timeout(cancel.drain_cap, drain).await.is_err() {
                 stop_at_cap(&cancel, &abort).await;
             }
         });
@@ -1134,6 +1137,7 @@ impl Driver for PgDriver {
             requested: AtomicBool::new(false),
             target,
             inflight: Mutex::default(),
+            drain_cap: params.bounds.drain.unwrap_or(DRAIN_CAP),
         });
         let owed = SharedOwed::default();
         let orphans = OrphanGuard {
@@ -1342,8 +1346,6 @@ impl Driver for PgDriver {
         if script.current_sets {
             script.settings_changed.store(true, Ordering::SeqCst);
         }
-        // A bound statement runs over the extended protocol with text values and text results;
-        // its rows arrive as the same stream a simple query yields, so the drain is unchanged.
         // Read before the send, while the state is still the one the statement starts in.
         let cancel_safe = script
             .owed
@@ -1352,6 +1354,8 @@ impl Driver for PgDriver {
             .block
             == Block::ReadOnly
             || block_state(&script.client) == TxnState::Idle;
+        // A bound statement runs over the extended protocol with text values and text results;
+        // its rows arrive as the same stream a simple query yields, so the drain is unchanged.
         let sent = match bound.as_deref() {
             // Checked here so a mismatch is a clear error, never tokio-postgres's count refusal
             // read as a lost session.
@@ -1572,7 +1576,7 @@ impl Driver for PgDriver {
             let drained = if abortable {
                 None
             } else {
-                tokio::time::timeout(DRAIN_CAP, async {
+                tokio::time::timeout(cancel.drain_cap, async {
                     loop {
                         match rows.next().await {
                             Some(Ok(_)) => {}

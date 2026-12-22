@@ -230,6 +230,81 @@ mod postgres {
         closed(s).await.unwrap();
     }
 
+    /// A session with a 300 ms drain cap whose insert is dropped while it waits on a holder
+    /// that keeps its lock, so only the cap can end the wait.
+    async fn dropped_past_a_short_cap() -> Held {
+        let mut opts = SessionOptions::default();
+        opts.bounds.drain = Some(Duration::from_millis(300));
+        let mut held = behind_a_holder(opts, HOLD_KEY).await;
+        abandon(&mut held.s, "INSERT INTO t VALUES (1, 'session')").await;
+        assert!(
+            waiting_on_a_lock(&held.fx, &held.pid).await,
+            "the insert never waited"
+        );
+        held
+    }
+
+    /// Rolls the holder back and waits until the session's backend is gone, then checks that
+    /// the stopped insert left nothing behind.
+    async fn gone_and_empty(fx: &PgFixture, holder: &tokio_postgres::Client, pid: &str) {
+        holder.batch_execute("ROLLBACK").await.unwrap();
+        let alive = format!("SELECT count(*)::text FROM pg_stat_activity WHERE pid = {pid}");
+        assert!(
+            until(|| async { fx.db.scalar(&alive).await.as_deref() == Some("0") }).await,
+            "the session's backend never went away"
+        );
+        assert_eq!(values(fx).await, None, "the stopped insert left a row");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_write_past_the_cap_is_stopped() {
+        let Held {
+            fx,
+            holder,
+            mut s,
+            pid,
+        } = dropped_past_a_short_cap().await;
+        let r = tokio::time::timeout(Duration::from_secs(5), s.settle()).await;
+        assert!(
+            matches!(r, Ok(Err(ExecuteError::StoppedAtDrainCap))),
+            "{r:?}"
+        );
+        let next = run(&mut s, "SELECT 1", Limits::default()).await.remove(0);
+        assert!(
+            matches!(next, Err(ExecuteError::SessionClosed)),
+            "{:?}",
+            next.map(|_| ())
+        );
+        gone_and_empty(&fx, &holder, &pid).await;
+    }
+
+    #[tokio::test]
+    async fn closing_after_a_dropped_write_past_the_cap_reports_it_stopped() {
+        let Held { fx, holder, s, pid } = dropped_past_a_short_cap().await;
+        let c = tokio::time::timeout(Duration::from_secs(5), s.close()).await;
+        assert!(
+            matches!(c, Ok(Err(ExecuteError::StoppedAtDrainCap))),
+            "{c:?}"
+        );
+        gone_and_empty(&fx, &holder, &pid).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_the_session_after_a_dropped_write_past_the_cap_stops_it() {
+        let Held { fx, holder, s, pid } = dropped_past_a_short_cap().await;
+        drop(s);
+        // The holder keeps its lock, so only the cap can end the backend within 5 s.
+        let alive = format!("SELECT count(*)::text FROM pg_stat_activity WHERE pid = {pid}");
+        let gone = tokio::time::timeout(Duration::from_secs(5), async {
+            while fx.db.scalar(&alive).await.as_deref() != Some("0") {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        assert!(gone.is_ok(), "the session's backend outlived the cap");
+        gone_and_empty(&fx, &holder, &pid).await;
+    }
+
     /// A second connection holds an uncommitted `(1, 'holder')`, so the session's insert of
     /// the same key waits on it until the holder ends with `end`.
     async fn dropped_behind_a_holder(end: &str) -> (PgFixture, Session) {
