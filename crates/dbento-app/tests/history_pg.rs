@@ -52,6 +52,7 @@ fn no_secret_reaches_the_app_files(cx: &mut TestAppContext) {
         env: Arc::new(move |v| (v == dbento_testkit::SECRET_VAR).then(|| pw.clone())),
         secrets_in_memory: false,
         ssh: dbento_app::ssh::SshContext::none(),
+        release_memory: None,
     };
     let (win, shell) =
         support::start(cx, services, Some(Target::Workspace(ws.path().into()))).unwrap();

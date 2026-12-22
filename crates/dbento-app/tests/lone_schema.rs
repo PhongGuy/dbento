@@ -113,6 +113,7 @@ fn a_mysql_connection_opens_and_marks_its_configured_database(cx: &mut TestAppCo
         env: std::sync::Arc::clone(&spec.env),
         secrets_in_memory: false,
         ssh: dbento_app::ssh::SshContext::none(),
+        release_memory: None,
     };
     let (win, _shell) =
         crate::support::start(cx, services, Some(Target::Workspace(dir.path().into()))).unwrap();

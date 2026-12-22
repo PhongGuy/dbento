@@ -141,6 +141,8 @@ pub struct AppReport {
     pub end: String,
     #[serde(default)]
     pub samples: Vec<TabsRow>,
+    #[serde(default)]
+    pub trim_ms: Vec<f64>,
 }
 
 /// One tabs-mode memory sample as the app reports it.
@@ -167,6 +169,8 @@ pub struct Verdict {
 const FIRST_PAINT_MS: f64 = 100.0;
 const CANCEL_MS: f64 = 1000.0;
 const GROWTH_FACTOR: f64 = 1.10;
+// Closed tabs' freed memory must go back: RssAnon over the empty-app baseline, per ledger byte.
+const CLOSED_RATIO: f64 = 1.6;
 // A harness safeguard against a hung case, not a target.
 const CASE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
@@ -202,8 +206,9 @@ pub fn parse_core_median(stdout: &str, case: &str) -> Option<f64> {
 }
 
 /// Judges each report: every load must complete, big loads paint first within 100 ms,
-/// wide loads grow at most 1.10 x the core median, and cancel lands within 1 s. A ceiling
-/// case is judged on completion only. Err when a wide case lacks its core figure.
+/// wide loads grow at most 1.10 x the core median, cancel lands within 1 s, and a tabs case
+/// that closes tabs holds at most 1.6 x its ledger once they close. A ceiling case is judged
+/// on completion only. Err when a wide case lacks its core figure.
 pub fn evaluate(reports: &[AppReport], core: &[(&str, f64)]) -> Result<Vec<Verdict>> {
     let mut verdicts = Vec::new();
     for r in reports {
@@ -240,6 +245,9 @@ pub fn evaluate(reports: &[AppReport], core: &[(&str, f64)]) -> Result<Vec<Verdi
                 bail!("{}: no core figure for {core_case}", r.case);
             };
             judge("growth_mib", growth_mib(r), GROWTH_FACTOR * median, at_most);
+        }
+        if TABS_CASES.iter().any(|c| c.name == r.case && c.cycles > 0) {
+            judge("closed_ratio", closed_ratio(r), CLOSED_RATIO, at_most);
         }
         if r.case == "cancel_pg" {
             judge(
@@ -282,6 +290,25 @@ pub fn tabs_lines(r: &AppReport) -> Vec<String> {
             )
         })
         .collect()
+}
+
+// The worst closed sample's RssAnon above the run's lowest sample with no tab open, per ledger
+// byte; NaN when either is missing.
+fn closed_ratio(r: &AppReport) -> f64 {
+    let Some(base) = r
+        .samples
+        .iter()
+        .filter(|s| s.open == 0)
+        .map(|s| s.rss_anon_kib)
+        .min()
+    else {
+        return f64::NAN;
+    };
+    r.samples
+        .iter()
+        .filter(|s| s.phase == "closed" && s.ledger_bytes > 0)
+        .map(|s| s.rss_anon_kib.saturating_sub(base) as f64 * 1024.0 / s.ledger_bytes as f64)
+        .fold(f64::NAN, f64::max)
 }
 
 // VmHWM growth over the run in MiB, scaled to a million rows like the core figure.
@@ -350,6 +377,10 @@ pub fn run(cases: &[String]) -> Result<i32> {
     }
     for line in reports.iter().flat_map(tabs_lines) {
         println!("{line}");
+    }
+    for r in reports.iter().filter(|r| !r.trim_ms.is_empty()) {
+        let each: Vec<String> = r.trim_ms.iter().map(|t| format!("{t:.1}")).collect();
+        println!("{} memory releases ms [{}]", r.case, each.join(", "));
     }
     let met = verdicts.iter().filter(|v| v.ok).count();
     println!("{met} of {} targets met", verdicts.len());
