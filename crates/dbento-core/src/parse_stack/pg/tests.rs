@@ -224,3 +224,17 @@ fn text_the_parser_rejects_is_unknown_but_not_refused() {
     assert_eq!(class.classification.writes, Writes::Unknown);
     assert_eq!(class.refusal, None);
 }
+
+// The decoded tree dominates the parse peak on wide statements, so a pg_query bump that
+// widens its node type is caught here rather than in the field.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn the_parse_tree_node_stays_within_its_size() {
+    const BOUND: usize = 608;
+    let size = std::mem::size_of::<pg_query::protobuf::Node>();
+    assert!(
+        size <= BOUND,
+        "a parse-tree node is {size} bytes on 64-bit, over {BOUND}: a pg_query bump made every \
+         parse-tree node larger, so the parse peak on wide statements grows with it"
+    );
+}
