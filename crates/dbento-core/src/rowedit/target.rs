@@ -5,6 +5,7 @@ use crate::introspect::{ColumnMeta, IntrospectError, RelationRef, quote_ident};
 use crate::mysql::MysqlDriver;
 use crate::mysql::catalog::{self as my_catalog, rel_filter};
 use crate::postgres::{PgDriver, cell};
+use crate::rowedit::Sort;
 use crate::session::Driver;
 use crate::sqlite::{SqliteDriver, known_schema};
 use crate::workspace::Engine;
@@ -222,10 +223,11 @@ impl EditTarget {
 
     /// Key column `name` as a tiebreak of the browse order, in `dir` (`ASC` or `DESC`). SQLite
     /// sorts NULL smallest, so a descending tiebreak on a key that may hold NULL puts NULLs first,
-    /// as ascending does, and the continuation past a non-NULL key cannot skip them.
-    pub(crate) fn key_order(&self, name: &str, dir: &str) -> String {
+    /// as ascending does, and the continuation past a non-NULL key cannot skip them. A `native`
+    /// order keeps the plain term: its wrapped continuation reaches the NULLs on its own.
+    pub(crate) fn key_order(&self, name: &str, dir: &str, native: bool) -> String {
         let nullable = self.column(name).is_some_and(|c| c.meta().nullable());
-        if self.engine == Engine::Sqlite && dir == "DESC" && nullable {
+        if self.engine == Engine::Sqlite && dir == "DESC" && nullable && !native {
             format!("{} {dir} NULLS FIRST", self.key_term(name))
         } else {
             format!("{} {dir}", self.key_term(name))
@@ -257,6 +259,14 @@ impl EditTarget {
                 .iter()
                 .any(|c| c.name().eq_ignore_ascii_case(a))
         })
+    }
+
+    /// Whether a browse sorted by `sort` takes the native key order and the wrapped continuation:
+    /// `row_tiebreak()` is Some, `sort.descending`, and `sort.column` is the first identity column.
+    pub(crate) fn native_desc(&self, sort: &Sort) -> bool {
+        self.row_tiebreak().is_some()
+            && sort.descending
+            && self.identity.first().is_some_and(|k| *k == sort.column)
     }
 
     /// The rowid term's direction in a browse running `descending`: "ASC" when `descending`

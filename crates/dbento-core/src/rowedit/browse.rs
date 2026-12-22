@@ -11,6 +11,7 @@ mod sorted;
 #[cfg(test)]
 mod tests;
 
+use sorted::Continue;
 pub(crate) use sorted::number_ok;
 pub use sorted::{SortValue, keyset_refusal};
 
@@ -164,6 +165,14 @@ pub fn browse_sql(target: &EditTarget, browse: &Browse) -> Result<String, Browse
         .as_ref()
         .map(|k| keyset_condition(target, browse, k))
         .transpose()?;
+    let order = browse_order(target, browse, keyset.as_ref())?;
+    if let Some(Continue::Union(branches)) = &keyset {
+        // Only a target with a rowid tiebreak continues through a union.
+        let alias = target.row_tiebreak().ok_or(BrowseError::Keyset)?;
+        let sql = wrapped_union(target, browse, alias, branches, &order);
+        one_statement(engine, &sql)?;
+        return Ok(sql);
+    }
     let mut sql = String::from("SELECT ");
     for locator in target.locators() {
         sql.push_str(&ident(locator));
@@ -176,10 +185,25 @@ pub fn browse_sql(target: &EditTarget, browse: &Browse) -> Result<String, Browse
     sql.push_str("*\n");
     sql.push_str(&from_where(target, browse));
     let filter = filter(browse);
-    if let Some(keyset) = keyset {
+    if let Some(Continue::Where(keyset)) = keyset {
         let joiner = if filter.is_some() { "AND" } else { "WHERE" };
         sql.push_str(&format!("\n{joiner} {keyset}"));
     }
+    if !order.is_empty() {
+        sql.push_str(&format!("\nORDER BY {}", order.join(", ")));
+    }
+    one_statement(engine, &sql)?;
+    Ok(sql)
+}
+
+/// The terms of `browse`'s ORDER BY: the sort, the key tiebreak and, in the NULL-key gate, the
+/// rowid alias, spelled as the wrapped union's locator when the cursor continues through one.
+fn browse_order(
+    target: &EditTarget,
+    browse: &Browse,
+    keyset: Option<&Continue>,
+) -> Result<Vec<String>, BrowseError> {
+    let ident = |name: &str| quote_ident(target.engine(), name);
     let mut order = Vec::new();
     if let Some(sort) = &browse.sort {
         let known =
@@ -205,25 +229,86 @@ pub fn browse_sql(target: &EditTarget, browse: &Browse) -> Result<String, Browse
             Some(sort) if sort.descending => "DESC",
             _ => "ASC",
         };
+        let native = browse.sort.as_ref().is_some_and(|s| target.native_desc(s));
         for key in target
             .identity()
             .iter()
             .filter(|k| sorted.is_none_or(|s| target.breaks_ties(k, s)))
         {
-            order.push(target.key_order(key, dir));
+            order.push(target.key_order(key, dir, native));
         }
         // Keys that may hold NULL tie, so the rowid makes the order total: a continuation and
         // a re-read of the base then agree on where every tied row falls.
         if let Some(alias) = target.row_tiebreak() {
             let descending = browse.sort.as_ref().is_some_and(|s| s.descending);
-            order.push(format!("{} {}", ident(alias), target.row_dir(descending)));
+            let term = match keyset {
+                Some(Continue::Union(_)) => locator_name(target),
+                _ => ident(alias),
+            };
+            order.push(format!("{term} {}", target.row_dir(descending)));
         }
     }
-    if !order.is_empty() {
-        sql.push_str(&format!("\nORDER BY {}", order.join(", ")));
+    Ok(order)
+}
+
+/// `__dbento_loc`, or the first `__dbento_loc_N` that no column name matches without regard to
+/// case: the name the wrapped union gives the rowid it orders by.
+fn locator_name(target: &EditTarget) -> String {
+    let taken = |n: &str| {
+        target
+            .columns()
+            .iter()
+            .any(|c| c.name().eq_ignore_ascii_case(n))
+    };
+    let mut name = "__dbento_loc".to_owned();
+    let mut suffix = 0;
+    while taken(&name) {
+        suffix += 1;
+        name = format!("__dbento_loc_{suffix}");
     }
-    one_statement(engine, &sql)?;
-    Ok(sql)
+    name
+}
+
+/// The continuation of a native DESC sort: each branch selects rowid `alias` as the locator beside
+/// the browse's rows, and the outer select drops it again, listing the target's columns.
+fn wrapped_union(
+    target: &EditTarget,
+    browse: &Browse,
+    alias: &str,
+    branches: &[String],
+    order: &[String],
+) -> String {
+    let engine = target.engine();
+    let loc = locator_name(target);
+    let joiner = if filter(browse).is_some() {
+        "AND"
+    } else {
+        "WHERE"
+    };
+    let head = format!(
+        "SELECT {} AS {}, *\n{}",
+        quote_ident(engine, alias),
+        quote_ident(engine, &loc),
+        from_where(target, browse)
+    );
+    let parts: Vec<String> = branches
+        .iter()
+        .map(|b| format!("{head}\n{joiner} {b}"))
+        .collect();
+    let columns: Vec<String> = target
+        .columns()
+        .iter()
+        .map(|c| quote_ident(engine, c.name()))
+        .collect();
+    // The row order holds because SQLite keeps a subquery's ORDER BY when the outer query has no
+    // ORDER BY, join or aggregate; the test guarding it is
+    // the_wrapped_continuation_merges_index_searches_without_a_sort.
+    format!(
+        "SELECT {}\nFROM (\n{}\nORDER BY {}\n)",
+        columns.join(", "),
+        parts.join("\nUNION ALL\n"),
+        order.join(", ")
+    )
 }
 
 /// `SELECT count(*)` over the rows [`browse_sql`] would show, with its filter checked the same
@@ -368,7 +453,7 @@ fn keyset_condition(
     target: &EditTarget,
     browse: &Browse,
     keyset: &Keyset,
-) -> Result<String, BrowseError> {
+) -> Result<Continue, BrowseError> {
     let pairs = match (&keyset.cursor, &browse.sort) {
         (Cursor::Sorted { value, key }, Some(sort)) => {
             return sorted::sorted_condition(target, sort, value, key);
@@ -398,11 +483,11 @@ fn keyset_condition(
         .map(|(c, v)| key_literal(target, c, v))
         .collect::<Result<Vec<_>, _>>()?;
     let columns: Vec<String> = pairs.iter().map(|(c, _)| target.key_term(c)).collect();
-    Ok(format!(
+    Ok(Continue::Where(format!(
         "({}) > ({})",
         columns.join(", "),
         literals.join(", ")
-    ))
+    )))
 }
 
 /// The literal an unsorted cursor writes for key part `column`. SQLite takes the sorted

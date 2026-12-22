@@ -986,7 +986,7 @@ fn only_the_nullable_part_of_a_composite_key_puts_nulls_first() {
     );
     assert_eq!(
         order_of(&t, &sorted_on("a", true)),
-        "a DESC, b DESC NULLS FIRST, rowid DESC"
+        "a DESC, b DESC, rowid DESC"
     );
     assert_eq!(
         order_of(&t, &sorted_on("v", false)),
@@ -1034,13 +1034,29 @@ fn other_engines_never_write_nulls_first() {
     }
 }
 
+/// The wrapped continuation over `main.t` selecting `cols`, one branch per entry.
+fn wrapped(cols: &str, branches: &[&str], order: &str) -> String {
+    let parts: Vec<String> = branches
+        .iter()
+        .map(|b| format!("SELECT rowid AS __dbento_loc, *\nFROM main.t\nWHERE {b}"))
+        .collect();
+    format!(
+        "SELECT {cols}\nFROM (\n{}\nORDER BY {order}\n)",
+        parts.join("\nUNION ALL\n")
+    )
+}
+
 #[test]
 fn a_descending_sort_on_a_nullable_only_key_continues_into_its_nulls() {
     let t = lite_keyed(&[("k", true)]);
     let key = [("k", txt("a"))];
     assert_eq!(
         sql(&t, &after("k", true, txt("a"), &key)),
-        "SELECT *\nFROM main.t\nWHERE (k < 'a' OR k IS NULL)\nORDER BY k DESC, rowid DESC"
+        wrapped(
+            "k, v",
+            &["k < 'a'", "k IS NULL"],
+            "k DESC, __dbento_loc DESC"
+        )
     );
     assert_eq!(
         sql(&t, &after("k", false, txt("a"), &key)),
@@ -1301,4 +1317,121 @@ fn every_browse_of_a_nullable_sqlite_key_ends_with_the_rowid() {
         order_of(&d, &sorted_on("v", true)),
         "v DESC, k DESC NULLS FIRST, rowid ASC"
     );
+}
+
+#[test]
+fn a_descending_sort_on_a_nullable_only_key_continues_through_a_wrapped_union() {
+    let t = lite_keyed(&[("k", true)]);
+    assert_eq!(order_of(&t, &sorted_on("k", true)), "k DESC, rowid DESC");
+    assert_eq!(
+        sql(&t, &after("k", true, txt("a"), &[("k", txt("a"))])),
+        wrapped(
+            "k, v",
+            &["k < 'a'", "k IS NULL"],
+            "k DESC, __dbento_loc DESC"
+        )
+    );
+    let d = lite_desc_key();
+    assert_eq!(
+        sql(&d, &after("k", true, num("5"), &[("k", num("5"))])),
+        wrapped("k, v", &["k < 5", "k IS NULL"], "k DESC, __dbento_loc ASC")
+    );
+}
+
+#[test]
+fn a_descending_sort_on_the_leading_key_descends_level_by_level() {
+    let t = lite_keyed(&[("a", true), ("b", true)]);
+    let key = [("a", txt("x")), ("b", txt("y"))];
+    assert_eq!(
+        order_of(&t, &sorted_on("a", true)),
+        "a DESC, b DESC, rowid DESC"
+    );
+    assert_eq!(
+        sql(&t, &after("a", true, txt("x"), &key)),
+        wrapped(
+            "a, b, v",
+            &[
+                "a = 'x' AND b < 'y'",
+                "a = 'x' AND b IS NULL",
+                "a < 'x'",
+                "a IS NULL"
+            ],
+            "a DESC, b DESC, __dbento_loc DESC"
+        )
+    );
+    let t = lite_keyed(&[("a", false), ("b", true)]);
+    assert_eq!(
+        order_of(&t, &sorted_on("a", true)),
+        "a DESC, b DESC, rowid DESC"
+    );
+    assert_eq!(
+        sql(&t, &after("a", true, txt("x"), &key)),
+        wrapped(
+            "a, b, v",
+            &["a = 'x' AND b < 'y'", "a = 'x' AND b IS NULL", "a < 'x'"],
+            "a DESC, b DESC, __dbento_loc DESC"
+        )
+    );
+    let t = lite_keyed(&[("a", true), ("b", true), ("c", true)]);
+    let key = [("a", txt("x")), ("b", txt("y")), ("c", txt("z"))];
+    assert_eq!(
+        sql(&t, &after("a", true, txt("x"), &key)),
+        wrapped(
+            "a, b, c, v",
+            &[
+                "a = 'x' AND b = 'y' AND c < 'z'",
+                "a = 'x' AND b = 'y' AND c IS NULL",
+                "a = 'x' AND b < 'y'",
+                "a = 'x' AND b IS NULL",
+                "a < 'x'",
+                "a IS NULL",
+            ],
+            "a DESC, b DESC, c DESC, __dbento_loc DESC"
+        )
+    );
+}
+
+#[test]
+fn every_wrapped_branch_repeats_the_filter() {
+    let t = lite_keyed(&[("k", true)]);
+    let b = Browse::new(Some("v > 0".into()), Some(Sort::new("k", true)))
+        .with_after(Keyset::sorted(txt("a"), vec![("k".into(), txt("a"))]));
+    assert_eq!(
+        sql(&t, &b),
+        "SELECT k, v\nFROM (\nSELECT rowid AS __dbento_loc, *\nFROM main.t\nWHERE (\nv > 0\n)\nAND k < 'a'\nUNION ALL\nSELECT rowid AS __dbento_loc, *\nFROM main.t\nWHERE (\nv > 0\n)\nAND k IS NULL\nORDER BY k DESC, __dbento_loc DESC\n)"
+    );
+    assert_eq!(keyset_fits(&t, &b), Ok(()));
+}
+
+#[test]
+fn the_wrapped_union_picks_names_no_column_uses() {
+    let t = target(
+        Engine::Sqlite,
+        "main",
+        vec![
+            col("k", "TEXT", true),
+            col("rowid", "TEXT", true),
+            col("__DBENTO_LOC", "TEXT", true),
+        ],
+        &["k"],
+        &[],
+    );
+    assert_eq!(
+        sql(&t, &after("k", true, txt("a"), &[("k", txt("a"))])),
+        "SELECT k, rowid, __DBENTO_LOC\nFROM (\nSELECT _rowid_ AS __dbento_loc_1, *\nFROM main.t\nWHERE k < 'a'\nUNION ALL\nSELECT _rowid_ AS __dbento_loc_1, *\nFROM main.t\nWHERE k IS NULL\nORDER BY k DESC, __dbento_loc_1 DESC\n)"
+    );
+}
+
+#[test]
+fn a_null_key_part_still_refuses_the_wrapped_continuation() {
+    let t = lite_keyed(&[("a", true), ("b", true)]);
+    let cursors = [
+        (SortValue::Null, [("a", SortValue::Null), ("b", txt("y"))]),
+        (txt("x"), [("a", txt("x")), ("b", SortValue::Null)]),
+    ];
+    for (value, key) in cursors {
+        let b = after("a", true, value, &key);
+        assert_eq!(browse_sql(&t, &b), Err(BrowseError::Keyset), "{key:?}");
+        assert_eq!(keyset_fits(&t, &b), Err(BrowseError::Keyset), "{key:?}");
+    }
 }
