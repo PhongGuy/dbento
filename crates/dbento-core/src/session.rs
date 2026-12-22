@@ -94,7 +94,7 @@ pub struct SessionOptions {
     /// A test seam: the one nameserver a MongoDB `mongodb+srv` uri is resolved against.
     #[doc(hidden)]
     pub mongo_dns: Option<std::net::SocketAddr>,
-    /// A test seam: shorter bounds for a SQLite, SurrealDB or libSQL session.
+    /// A test seam: shorter bounds for a SQLite, DuckDB, SurrealDB or libSQL session.
     #[doc(hidden)]
     pub bounds: TestBounds,
 }
@@ -116,8 +116,8 @@ impl AiLogin {
     }
 }
 
-/// Bounds that tests cannot wait out (SQLite, SurrealDB, libSQL), and DuckDB's switch for its transaction
-/// probe; `None` keeps the real bound.
+/// Bounds that tests cannot wait out (SQLite, DuckDB's drain, SurrealDB, libSQL), and DuckDB's
+/// switch for its transaction probe; `None` keeps the real bound.
 #[doc(hidden)]
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default)]
@@ -848,7 +848,8 @@ pub(crate) struct ConnectParams<'a> {
     pub(crate) trusted_sql: bool,
     /// See [`SessionOptions::untrusted_file`]. Only SQLite reads it.
     pub(crate) untrusted_file: bool,
-    /// See [`SessionOptions::bounds`]. Only SQLite, SurrealDB, libSQL and DuckDB read it.
+    /// See [`SessionOptions::bounds`]. Only SQLite, SurrealDB, libSQL and DuckDB (its drain
+    /// and probe switch) read it.
     pub(crate) bounds: TestBounds,
     /// The workspace folder, which relative certificate paths in a MongoDB `uri` resolve from.
     #[cfg_attr(not(feature = "mongodb"), allow(dead_code))] // only MongoDB reads it

@@ -56,6 +56,8 @@ pub(crate) struct DuckDriver {
     shared: Arc<Shared>,
     cancel: Arc<DuckCancel>,
     timeout: Option<Duration>,
+    /// How long a settle or close waits before cutting the statement: `DRAIN_CAP` but in tests.
+    drain: Duration,
     /// `current_database()` right after the open; None if it could not be read.
     opened_on: Option<String>,
 }
@@ -245,13 +247,13 @@ impl DuckDriver {
             .ok()
     }
 
-    /// Whether the worker answers within `DRAIN_CAP`, or within `INTERRUPT_WAIT` of the cancel
+    /// Whether the worker answers within the drain cap, or within `INTERRUPT_WAIT` of the cut
     /// that follows it.
     async fn answered(&self, mut wait: oneshot::Receiver<()>) -> bool {
-        match tokio::time::timeout(DRAIN_CAP, &mut wait).await {
+        match tokio::time::timeout(self.drain, &mut wait).await {
             Ok(r) => r.is_ok(),
             Err(_) => {
-                self.cancel.cancel();
+                self.cancel.cut_at_cap();
                 matches!(tokio::time::timeout(INTERRUPT_WAIT, wait).await, Ok(Ok(())))
             }
         }
@@ -319,6 +321,7 @@ impl Driver for DuckDriver {
             shared,
             cancel,
             timeout,
+            drain: bounds.drain.unwrap_or(DRAIN_CAP),
             opened_on: None,
         };
         driver.opened_on = driver.current().await;
