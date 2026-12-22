@@ -40,13 +40,13 @@ const PG_CALLER_STACK: usize = 256 << 10;
 const LEAST_TERMS: usize = if cfg!(debug_assertions) { 200 } else { 4900 };
 
 /// Levels for the parsers with a depth limit, and for sqlite3-parser, which has none.
-const DEPTH: usize = 2000;
+pub(crate) const DEPTH: usize = 2000;
 const UNLIMITED_DEPTH: usize = 100_000;
 
 /// The nesting shapes over a table `t(a, b, c)`. sqlite3-parser accepts them all; parens is the
 /// one shape that both Postgres and SQLite itself accept at `DEPTH`.
 const PARENS: Shape = ("SELECT ", "(", "1", ")");
-const SHAPES: [Shape; 7] = [
+pub(crate) const SHAPES: [Shape; 7] = [
     ("SELECT ", "CASE WHEN 1 THEN ", "1", " END"),
     ("SELECT ", "(SELECT ", "1", ")"),
     ("SELECT * FROM ", "(SELECT * FROM ", "t", ") AS x"),
@@ -170,7 +170,7 @@ fn postgres_child() {
 }
 
 /// The most levels of `shape` that libpg_query hands over, by bisection.
-fn deepest_accepted(shape: Shape) -> usize {
+pub(crate) fn deepest_accepted(shape: Shape) -> usize {
     let (mut accepted, mut refused) = (1, 20_000);
     assert!(!refused_by_c(&nest(shape, accepted)), "{}", shape.1);
     assert!(refused_by_c(&nest(shape, refused)), "{}", shape.1);
