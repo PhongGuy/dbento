@@ -2818,6 +2818,7 @@ impl Shell {
                     self.close_tab_at(ix, window, cx);
                 }
             }
+            C::CloseOtherResults => self.drop_other_results(self.active, window, cx),
             C::SaveQuery => self.save_active(window, cx),
             C::NewConnection => self.new_connection(window, cx),
             C::ReloadWorkspace => self.reload_workspace(window, cx),
@@ -3382,6 +3383,52 @@ impl Shell {
             cx,
             move |shell, window, cx| shell.remove_tabs(&ids, keep, window, cx),
         );
+    }
+
+    /// Drops the results of every tab but `keep` (all with None), keeping each tab, its SQL
+    /// and history. A parked read is ended with its session; a tab that is busy or holds work
+    /// keeps its results, and one notice then names each such tab with its reason.
+    pub fn drop_other_results(
+        &mut self,
+        keep: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (mut kept, mut ended, mut closings) = (Vec::new(), Vec::new(), Vec::new());
+        for (ix, tab) in self.tabs.iter().enumerate() {
+            if Some(ix) == keep {
+                continue;
+            }
+            let model = tab.read(cx).model().clone();
+            let reason = kept_reason(
+                txn_open(tab, cx),
+                model.read(cx).drop_refusal(),
+                tab.read(cx).apply_dialog_open(),
+                self.value_panel.read(cx).drafts_for(tab.entity_id()),
+            );
+            if let Some(reason) = reason {
+                kept.push((tab.read(cx).title(), reason));
+                continue;
+            }
+            // A parked read is ended first, as closing the tab would, its closing kept to drain.
+            let m = model.read(cx);
+            if m.paused().is_some() || m.parked_at_cap().is_some() {
+                let closing = model.update(cx, |m, cx| m.disconnect(cx));
+                closings.push(closing);
+                ended.push(tab.read(cx).title());
+            }
+            if model.update(cx, |m, cx| m.drop_results(cx)) {
+                let pane = tab.read(cx).results_pane().clone();
+                pane.update(cx, |p, cx| p.reset_dropped(window, cx));
+            }
+        }
+        for closing in closings {
+            self.keep_closing(closing.wait(), cx);
+        }
+        if let Some(text) = kept_results_notice(&kept, &ended) {
+            let kind = ui::NoticeKind::Info;
+            ui::notice(window, cx, ui::Notice { text, kind });
+        }
     }
 
     // Removes the tabs `ids` still open with nothing active, so no closing tab is activated
@@ -9353,6 +9400,15 @@ fn tab_menu(menu: PopupMenu, weak: &WeakEntity<Shell>, cx: &mut App) -> PopupMen
                 .on_click(act(|s, ix, w, cx| s.close_tabs_except(Some(ix), w, cx))),
         )
         .item(
+            row(
+                "tab-menu-close-other-results",
+                None,
+                "Close other results",
+                None,
+            )
+            .on_click(act(|s, ix, w, cx| s.drop_other_results(Some(ix), w, cx))),
+        )
+        .item(
             row("tab-menu-close-all", None, "Close all", None)
                 .on_click(act(|s, _, w, cx| s.close_tabs_except(None, w, cx))),
         )
@@ -9508,6 +9564,42 @@ fn running_detail(action: &str, titles: &[String]) -> Option<String> {
     Some(format!(
         "{action} cancels the statements running in {names}."
     ))
+}
+
+// Why Close other results keeps a tab's results, if it does: an open transaction first, then
+// the model's own refusal, then an apply dialog or value panel drafts still on screen.
+fn kept_reason(
+    txn: bool,
+    model: Option<&'static str>,
+    apply_dialog: bool,
+    drafts: usize,
+) -> Option<&'static str> {
+    if txn {
+        return Some("open transaction");
+    }
+    model
+        .or(apply_dialog.then_some("staged edits"))
+        .or((drafts > 0).then_some("unsaved value edits"))
+}
+
+// The notice naming each tab whose results were kept with its reason, then each tab whose
+// open result was ended, since its session reconnects; None when there is neither.
+fn kept_results_notice(kept: &[(String, &str)], ended: &[String]) -> Option<String> {
+    let list = |names: &[String]| match names {
+        [] => None,
+        [one] => Some(one.clone()),
+        [rest @ .., last] => Some(format!("{} and {last}", rest.join(", "))),
+    };
+    let named: Vec<String> = kept.iter().map(|(t, why)| format!("{t} ({why})")).collect();
+    let kept = list(&named).map(|l| format!("Kept the results of {l}."));
+    let ended = list(ended).map(|l| match ended.len() {
+        1 => format!("Ended the open result of {l}; it reconnects on its next run."),
+        _ => format!("Ended the open results of {l}; they reconnect on their next run."),
+    });
+    match (kept, ended) {
+        (Some(k), Some(e)) => Some(format!("{k} {e}")),
+        (k, e) => k.or(e),
+    }
 }
 
 // The question's sentence naming the downloads `action` cancels, each file name escaped: both
@@ -9897,9 +9989,75 @@ enum TrimStep {
 
 #[cfg(test)]
 mod tests {
-    use super::{ai_guidance_ask, listed_within};
+    use super::{ai_guidance_ask, kept_reason, kept_results_notice, listed_within};
     use dbento_core::Engine;
     use std::time::Duration;
+
+    #[test]
+    fn an_open_transaction_outranks_every_other_reason_to_keep_results() {
+        assert_eq!(kept_reason(false, None, false, 0), None);
+        assert_eq!(
+            kept_reason(true, Some("running"), true, 2),
+            Some("open transaction")
+        );
+        assert_eq!(
+            kept_reason(false, Some("running"), true, 2),
+            Some("running")
+        );
+        assert_eq!(kept_reason(false, None, true, 2), Some("staged edits"));
+        assert_eq!(
+            kept_reason(false, None, false, 1),
+            Some("unsaved value edits")
+        );
+    }
+
+    #[test]
+    fn the_kept_notice_names_every_kept_tab() {
+        assert_eq!(kept_results_notice(&[], &[]), None);
+        let kept = |n: usize| {
+            [
+                ("A", "running"),
+                ("B", "staged edits"),
+                ("C", "open transaction"),
+            ][..n]
+                .iter()
+                .map(|(t, r)| ((*t).to_owned(), *r))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kept_results_notice(&kept(1), &[]).as_deref(),
+            Some("Kept the results of A (running).")
+        );
+        assert_eq!(
+            kept_results_notice(&kept(2), &[]).as_deref(),
+            Some("Kept the results of A (running) and B (staged edits).")
+        );
+        assert_eq!(
+            kept_results_notice(&kept(3), &[]).as_deref(),
+            Some("Kept the results of A (running), B (staged edits) and C (open transaction).")
+        );
+    }
+
+    #[test]
+    fn the_notice_names_the_tabs_whose_open_result_was_ended() {
+        let names = |n: &[&str]| n.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            kept_results_notice(&[], &names(&["D"])).as_deref(),
+            Some("Ended the open result of D; it reconnects on its next run.")
+        );
+        assert_eq!(
+            kept_results_notice(&[], &names(&["D", "E", "F"])).as_deref(),
+            Some("Ended the open results of D, E and F; they reconnect on their next run.")
+        );
+        let kept = [("A".to_owned(), "running")];
+        assert_eq!(
+            kept_results_notice(&kept, &names(&["D", "E"])).as_deref(),
+            Some(
+                "Kept the results of A (running). \
+                 Ended the open results of D and E; they reconnect on their next run."
+            )
+        );
+    }
 
     #[test]
     fn a_mysql_unhide_note_says_what_the_grants_give_back() {
