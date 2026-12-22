@@ -170,6 +170,38 @@ fn a_shortcut_with_several_chords_is_one_row_with_every_chip(cx: &mut TestAppCon
     );
 }
 
+#[test]
+fn close_other_results_is_a_listed_command_without_keys() {
+    let c = PaletteCommand::CloseOtherResults;
+    assert_eq!(c.label(), "Close other results");
+    assert!(c.action().is_none());
+    let all = PaletteCommand::ALL;
+    let at = all.iter().position(|x| *x == c).unwrap();
+    assert_eq!(all[at - 1], PaletteCommand::CountRows);
+}
+
+#[gpui_kit::test]
+fn close_other_results_from_the_palette_keeps_the_active_tab(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    let results = |cx: &mut TestAppContext, ix: usize| {
+        o.shell.read_with(cx, |s, cx| {
+            s.tabs()[ix].read(cx).model().read(cx).results().len()
+        })
+    };
+    o.run(cx, "SELECT 1");
+    o.idle(cx);
+    support::click_id(cx, o.win, "tab-new");
+    o.run(cx, "SELECT 2");
+    o.idle(cx);
+    open(cx, &o, Mode::Commands);
+    type_text(cx, &o, "close other results");
+    enter_on(cx, &o, "Close other results");
+    assert!(!present(cx, o.win, "palette"));
+    assert_eq!(o.shell.read_with(cx, |s, _| s.tabs().len()), 2);
+    assert_eq!(results(cx, 1), 1, "the active tab keeps its result");
+    assert_eq!(results(cx, 0), 0, "the other tab drops its result");
+}
+
 #[gpui_kit::test]
 fn close_tab_from_the_palette_asks_on_edited_sql(cx: &mut TestAppContext) {
     let o = opened(cx, "", "", 0);
