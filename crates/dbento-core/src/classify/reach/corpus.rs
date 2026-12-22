@@ -128,6 +128,7 @@ const CLASSIFY: &[&str] = &[
          WHERE a IN (SELECT b FROM u) ORDER BY a USING <",
     "(WITH d AS (DELETE FROM t RETURNING a) SELECT a FROM d)",
     "SELECT * FROM t",
+    "SELECT $1",
 ];
 
 #[test]
