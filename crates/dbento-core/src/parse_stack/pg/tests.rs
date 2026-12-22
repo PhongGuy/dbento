@@ -17,7 +17,7 @@ use crate::{
 };
 
 /// Reads over a table `t(a, b, c)`; each nests the parse tree as well as the text.
-pub(in crate::parse_stack) const SHAPES: [Shape; 12] = [
+pub(crate) const SHAPES: [Shape; 12] = [
     ("SELECT ", "CASE WHEN 1 THEN ", "1", " END"),
     ("SELECT ", "(SELECT ", "1", ")"),
     ("SELECT * FROM ", "(SELECT * FROM ", "t", ") AS x"),
@@ -33,7 +33,7 @@ pub(in crate::parse_stack) const SHAPES: [Shape; 12] = [
 ];
 
 /// The chain an ordinary long sum makes: one term, and one tree level, per repeat.
-pub(in crate::parse_stack) const PLUS: Shape = ("SELECT ", "a+", "a FROM t", "");
+pub(crate) const PLUS: Shape = ("SELECT ", "a+", "a FROM t", "");
 
 thread_local! {
     static READS_TO_FAIL: Cell<u32> = const { Cell::new(0) };
@@ -51,7 +51,7 @@ pub(super) fn read_must_fail() -> bool {
 }
 
 /// Whether libpg_query itself rejects `sql`, as opposed to our side failing to read its tree.
-pub(in crate::parse_stack) fn refused_by_c(sql: &str) -> bool {
+pub(crate) fn refused_by_c(sql: &str) -> bool {
     let sql = sql.to_owned();
     super::POOL
         .run(move || {

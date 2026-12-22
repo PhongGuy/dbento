@@ -8,11 +8,7 @@ use sqlite3_parser::{
 
 use std::collections::VecDeque;
 
-use pg_query::{
-    NodeEnum, NodeRef,
-    protobuf::{SubLinkType, VariableSetKind},
-};
-use serde_json::Value;
+use pg_query::{NodeEnum, NodeRef, protobuf::VariableSetKind};
 use sqlparser::{
     ast::{ContextModifier, Expr, Set, SetExpr, Statement},
     dialect::MySqlDialect,
@@ -24,6 +20,9 @@ use crate::{
 };
 
 pub(crate) mod mssql;
+mod reach;
+
+pub(crate) use reach::{PgReach, pg_reach};
 
 /// Writes from SQLite's own `sqlite3_stmt_readonly`; unguarded statements from sqlite3-parser.
 pub(crate) fn sqlite_classification(sql: &str, readonly: bool) -> Classification {
@@ -1091,175 +1090,9 @@ fn pg_session_only(node: Option<&NodeEnum>) -> bool {
     }
 }
 
-/// The catalog objects a read can reach by name, for the volatility check; see
-/// `postgres::READ_CHECK_SQL`. Each name is a (schema, name) pair, the schema empty when
-/// unqualified. `attrs` are qualified column names past the first part, which Postgres may
-/// resolve as a function call on the row (`t.f` as `f(t)`).
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct PgReach {
-    pub(crate) funcs: Vec<(String, String)>,
-    pub(crate) ops: Vec<(String, String)>,
-    pub(crate) rels: Vec<(String, String)>,
-    pub(crate) types: Vec<(String, String)>,
-    pub(crate) attrs: Vec<String>,
-}
-
-/// Collects every function, operator, relation, type and attribute name `sql` reaches, or
-/// `None` when it does not parse or names one in a form the check cannot look up.
-pub(crate) fn pg_reach(sql: &str) -> Option<PgReach> {
-    with_pg_tree(sql, pg_tree_reach).ok().flatten()
-}
-
-/// `pg_reach` of a parsed script.
-fn pg_tree_reach(parsed: &pg_query::ParseResult) -> Option<PgReach> {
-    // pg_query's own walker skips some expression nodes, such as ARRAY[...], so the whole
-    // tree is walked in its serialized form instead.
-    let tree = serde_json::to_value(&parsed.protobuf).ok()?;
-    let mut reach = PgReach::default();
-    let mut ctes = Vec::new();
-    reach_walk(&tree, &mut reach, &mut ctes)?;
-    // A CTE's name in FROM is no catalog relation.
-    reach
-        .rels
-        .retain(|(schema, name)| !(schema.is_empty() && ctes.contains(name)));
-    Some(reach)
-}
-
-/// Adds what one serialized node names to `reach`, then walks every child.
-fn reach_walk(value: &Value, reach: &mut PgReach, ctes: &mut Vec<String>) -> Option<()> {
-    let map = match value {
-        Value::Array(items) => {
-            return items.iter().try_for_each(|v| reach_walk(v, reach, ctes));
-        }
-        Value::Object(map) => map,
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => return Some(()),
-    };
-    let eq = || (String::new(), "=".to_owned());
-    for (key, node) in map {
-        match key.as_str() {
-            "FuncCall" => reach.funcs.push(json_qualified(&node["funcname"])?),
-            "AExpr" => {
-                let (schema, name) = json_qualified(&node["name"])?;
-                // BETWEEN is named by its keyword and compares with >= and <=.
-                if name.starts_with(|c: char| c.is_ascii_alphabetic()) {
-                    reach.ops.push((schema.clone(), ">=".to_owned()));
-                    reach.ops.push((schema, "<=".to_owned()));
-                } else {
-                    reach.ops.push((schema, name));
-                }
-            }
-            // `x IN (SELECT ...)` carries no operator name but compares with =.
-            "SubLink" if json_strings(&node["oper_name"]).is_empty() => {
-                if node["sub_link_type"] == SubLinkType::AnySublink as i32 {
-                    reach.ops.push(eq());
-                }
-            }
-            "SubLink" => reach.ops.push(json_qualified(&node["oper_name"])?),
-            "SortBy" if !json_strings(&node["use_op"]).is_empty() => {
-                reach.ops.push(json_qualified(&node["use_op"])?);
-            }
-            // USING, NATURAL and `CASE x WHEN` compare with an = they do not name.
-            "JoinExpr"
-                if node["is_natural"] == true
-                    || node["using_clause"]
-                        .as_array()
-                        .is_some_and(|u| !u.is_empty()) =>
-            {
-                reach.ops.push(eq());
-            }
-            "CaseExpr" if !node["arg"].is_null() => reach.ops.push(eq()),
-            "RangeVar" => reach.rels.push((
-                node["schemaname"].as_str()?.to_owned(),
-                node["relname"].as_str()?.to_owned(),
-            )),
-            "TypeName" | "type_name" if node.is_object() => {
-                reach.types.push(json_qualified(&node["names"])?);
-            }
-            "ColumnRef" => {
-                let fields = json_strings(&node["fields"]);
-                reach.attrs.extend(fields.into_iter().skip(1));
-            }
-            "AIndirection" => reach.attrs.extend(json_strings(&node["indirection"])),
-            "CommonTableExpr" => ctes.push(node["ctename"].as_str()?.to_owned()),
-            _ => {}
-        }
-        reach_walk(node, reach, ctes)?;
-    }
-    Some(())
-}
-
-/// The String nodes of a serialized node list, skipping any other kind.
-fn json_strings(list: &Value) -> Vec<String> {
-    list.as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|n| n["node"]["String"]["sval"].as_str().map(str::to_owned))
-        .collect()
-}
-
-/// A serialized dotted name as (schema, name); a catalog prefix is dropped. `None` past
-/// three parts or for a part that is not a plain name.
-fn json_qualified(list: &Value) -> Option<(String, String)> {
-    let items = list.as_array()?;
-    let parts = json_strings(list);
-    if parts.len() != items.len() {
-        return None;
-    }
-    match parts.as_slice() {
-        [name] => Some((String::new(), name.clone())),
-        [schema, name] | [_, schema, name] => Some((schema.clone(), name.clone())),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn pair(s: &str, n: &str) -> (String, String) {
-        (s.to_owned(), n.to_owned())
-    }
-
-    #[test]
-    fn a_read_reaches_its_functions_operators_relations_and_cast_types() {
-        let r = pg_reach(
-            "WITH w AS (SELECT 1) SELECT s.f(a)::my_t, count(*) FROM w, public.t \
-             WHERE a BETWEEN 1 AND 2 AND b = ANY (SELECT c FROM u)",
-        )
-        .unwrap();
-        // The walk's order is the parser's, so each list is compared sorted.
-        let sorted = |mut v: Vec<(String, String)>| {
-            v.sort();
-            v
-        };
-        assert_eq!(sorted(r.funcs), [pair("", "count"), pair("s", "f")]);
-        assert_eq!(
-            sorted(r.ops),
-            [pair("", "<="), pair("", "="), pair("", ">=")]
-        );
-        assert_eq!(sorted(r.rels), [pair("", "u"), pair("public", "t")]);
-        assert_eq!(r.types, [pair("", "my_t")]);
-        assert_eq!(pg_reach("SELEC x"), None);
-    }
-
-    #[test]
-    fn a_read_reaches_names_in_arrays_attributes_and_implied_equality() {
-        let r = pg_reach(
-            "SELECT ARRAY[g(1)], t.a, (t).h, CASE t.a WHEN 1 THEN 2 END FROM t JOIN u USING (a) \
-             WHERE a IN (SELECT b FROM u) ORDER BY a USING <",
-        )
-        .unwrap();
-        assert_eq!(r.funcs, [pair("", "g")]);
-        let mut ops = r.ops;
-        ops.sort();
-        assert_eq!(
-            ops,
-            [pair("", "<"), pair("", "="), pair("", "="), pair("", "=")]
-        );
-        let mut attrs = r.attrs;
-        attrs.sort();
-        assert_eq!(attrs, ["a", "a", "h"]);
-    }
 
     #[test]
     fn only_dml_shaped_text_counts_rows() {
