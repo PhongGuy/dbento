@@ -1,6 +1,6 @@
-//! A statement's first-step answer when its `execute` caller may be gone: a write's failure
-//! that nobody is left to read is kept in the session's slot for `settle` or `close`, and a
-//! read's never is. The SQLite and DuckDB workers share it.
+//! A statement's first-step answer when its `execute` caller may be gone: a kept failure
+//! (a write's, or on SQLite also transaction control's) that nobody is left to read waits in
+//! the session's slot for `settle` or `close`, and a read's never does. SQLite and DuckDB share it.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -9,21 +9,22 @@ use tokio::sync::oneshot;
 use crate::session::ExecuteError;
 use crate::value::ColumnInfo;
 
-/// A dropped write's failure that no caller has reported; `settle` or `close` does.
+/// A dropped statement's kept failure that no caller has reported; `settle` or `close` does.
 pub(crate) type Unreported = Arc<Mutex<Option<ExecuteError>>>;
 
-/// A first step's failure, marked when its statement may write: a dropped caller's write
-/// failure is kept for `settle`, a dropped read's never is.
+/// A first step's failure, marked `keeps_failure` when its statement may write or controls
+/// the transaction: such a failure is kept for `settle` once its caller is gone, a read's
+/// never is.
 pub(crate) struct StepFailed {
     pub(crate) error: ExecuteError,
-    pub(crate) writes: bool,
+    pub(crate) keeps_failure: bool,
 }
 
 impl StepFailed {
     pub(crate) fn read(error: ExecuteError) -> Self {
         StepFailed {
             error,
-            writes: false,
+            keeps_failure: false,
         }
     }
 }
@@ -31,11 +32,11 @@ impl StepFailed {
 /// The worker's answer to `Execute`: the result's columns, or its first step's failure.
 pub(crate) type FirstReply = oneshot::Sender<Result<Vec<ColumnInfo>, StepFailed>>;
 
-/// Answers a first step's failure; a write's failure that nobody is left to read is kept.
+/// Answers a first step's failure; a kept failure that nobody is left to read is owed.
 pub(crate) fn fail_first(reply: FirstReply, failed: StepFailed, unreported: &Unreported) {
     if let Err(Err(StepFailed {
         error,
-        writes: true,
+        keeps_failure: true,
     })) = reply.send(Err(failed))
     {
         owe(unreported, error);
@@ -43,8 +44,8 @@ pub(crate) fn fail_first(reply: FirstReply, failed: StepFailed, unreported: &Unr
 }
 
 /// The execute side of the first step's answer. Dropped before it is read, it closes the
-/// channel first, so the worker's later send fails and keeps the error itself; a write's
-/// failure that arrived before the close is kept here.
+/// channel first, so the worker's later send fails and keeps the error itself; a kept
+/// failure that arrived before the close is owed here.
 pub(crate) struct FirstStep {
     wait: oneshot::Receiver<Result<Vec<ColumnInfo>, StepFailed>>,
     unreported: Unreported,
@@ -81,7 +82,7 @@ impl Drop for FirstStep {
         self.wait.close();
         if let Ok(Err(StepFailed {
             error,
-            writes: true,
+            keeps_failure: true,
         })) = self.wait.try_recv()
         {
             owe(&self.unreported, error);
@@ -89,7 +90,7 @@ impl Drop for FirstStep {
     }
 }
 
-/// Keeps a dropped write's failure for the session to report, unless an earlier one is kept.
+/// Keeps a dropped statement's failure for the session to report, unless an earlier one is kept.
 pub(crate) fn owe(unreported: &Unreported, e: ExecuteError) {
     unreported
         .lock()
@@ -97,7 +98,7 @@ pub(crate) fn owe(unreported: &Unreported, e: ExecuteError) {
         .get_or_insert(e);
 }
 
-/// Takes the dropped write's failure no caller has reported yet.
+/// Takes the dropped statement's kept failure no caller has reported yet.
 pub(crate) fn take_unreported(unreported: &Unreported) -> Option<ExecuteError> {
     unreported
         .lock()
@@ -112,7 +113,7 @@ mod tests {
     fn write(error: ExecuteError) -> StepFailed {
         StepFailed {
             error,
-            writes: true,
+            keeps_failure: true,
         }
     }
 
