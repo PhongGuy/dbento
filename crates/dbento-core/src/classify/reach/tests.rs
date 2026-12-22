@@ -11,17 +11,9 @@ fn a_read_reaches_its_functions_operators_relations_and_cast_types() {
          WHERE a BETWEEN 1 AND 2 AND b = ANY (SELECT c FROM u)",
     )
     .unwrap();
-    // The walk's order is the parser's, so each list is compared sorted.
-    let sorted = |mut v: Vec<(String, String)>| {
-        v.sort();
-        v
-    };
-    assert_eq!(sorted(r.funcs), [pair("", "count"), pair("s", "f")]);
-    assert_eq!(
-        sorted(r.ops),
-        [pair("", "<="), pair("", "="), pair("", ">=")]
-    );
-    assert_eq!(sorted(r.rels), [pair("", "u"), pair("public", "t")]);
+    assert_eq!(r.funcs, [pair("", "count"), pair("s", "f")]);
+    assert_eq!(r.ops, [pair("", "<="), pair("", "="), pair("", ">=")]);
+    assert_eq!(r.rels, [pair("", "u"), pair("public", "t")]);
     assert_eq!(r.types, [pair("", "my_t")]);
     assert_eq!(pg_reach("SELEC x"), None);
 }
@@ -34,15 +26,22 @@ fn a_read_reaches_names_in_arrays_attributes_and_implied_equality() {
     )
     .unwrap();
     assert_eq!(r.funcs, [pair("", "g")]);
-    let mut ops = r.ops;
-    ops.sort();
-    assert_eq!(
-        ops,
-        [pair("", "<"), pair("", "="), pair("", "="), pair("", "=")]
+    assert_eq!(r.ops, [pair("", "<"), pair("", "=")]);
+    assert_eq!(r.attrs, ["a", "h"]);
+}
+
+#[test]
+fn a_wide_read_reaches_each_name_once() {
+    let sql = format!(
+        "SELECT 1 FROM t WHERE a = 1{}",
+        " AND t.b = f(1)::my_t".repeat(49_999)
     );
-    let mut attrs = r.attrs;
-    attrs.sort();
-    assert_eq!(attrs, ["a", "a", "h"]);
+    let r = pg_reach(&sql).unwrap();
+    assert_eq!(r.funcs, [pair("", "f")]);
+    assert_eq!(r.ops, [pair("", "=")]);
+    assert_eq!(r.rels, [pair("", "t")]);
+    assert_eq!(r.types, [pair("", "my_t")]);
+    assert_eq!(r.attrs, ["b"]);
 }
 
 use std::collections::BTreeMap;

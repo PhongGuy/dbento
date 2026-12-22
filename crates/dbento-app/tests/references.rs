@@ -66,7 +66,7 @@ fn an_incoming_link_keys_the_referencing_table_by_this_rows_key(cx: &mut TestApp
                 direction: FkDirection::Incoming,
                 relation: RelationRef::new("main", "b"),
                 key: vec![("a_id".to_owned(), text("1"))],
-                filter: Some("a_id = 1".to_owned()),
+                filter: Some("a_id = CAST(1 AS NUMERIC)".to_owned()),
             }]
         );
     });
@@ -105,7 +105,10 @@ fn a_composite_key_pairs_columns_in_key_order(cx: &mut TestAppContext) {
     p.read_with(cx, |m, _| {
         let inc = &references(m, Loaded(0))[0];
         assert_eq!(inc.relation, RelationRef::new("main", "c"));
-        assert_eq!(inc.filter.as_deref(), Some("a = 2 AND b = 1"));
+        assert_eq!(
+            inc.filter.as_deref(),
+            Some("a = CAST(2 AS NUMERIC) AND b = CAST(1 AS NUMERIC)")
+        );
     });
 }
 
@@ -130,6 +133,46 @@ fn a_sqlite_link_writes_a_stored_number_bare_and_a_stored_text_quoted(cx: &mut T
     });
 }
 
+// The parent's INTEGER affinity applies to an untyped child, so a child storing '5' is found.
+// Rows that refer to no parent are written with foreign keys off.
+#[gpui_kit::test]
+fn a_sqlite_incoming_link_casts_to_the_numeric_parent_affinity(cx: &mut TestAppContext) {
+    let fx = fixture(
+        "PRAGMA foreign_keys = OFF; CREATE TABLE p(id INTEGER PRIMARY KEY); \
+         CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id)); \
+         INSERT INTO p VALUES (5); INSERT INTO c VALUES (1, '5'), (2, 5), (3, 'x');",
+        "",
+    );
+    let m = ready(cx, &fx, "p");
+    let filter = m.read_with(cx, |m, _| references(m, Loaded(0))[0].filter.clone());
+    assert_eq!(filter.as_deref(), Some("pid = CAST(5 AS NUMERIC)"));
+    assert_eq!(
+        fx.count(&format!("SELECT count(*) FROM c WHERE {}", filter.unwrap())),
+        2
+    );
+}
+
+// A TEXT parent compares a child's stored number as its text.
+#[gpui_kit::test]
+fn a_sqlite_incoming_link_compares_as_text_under_a_text_parent(cx: &mut TestAppContext) {
+    let fx = fixture(
+        "PRAGMA foreign_keys = OFF; CREATE TABLE p(id TEXT PRIMARY KEY); \
+         CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id)); \
+         INSERT INTO p VALUES ('5'); INSERT INTO c VALUES (1, '5'), (2, 5), (3, '05');",
+        "",
+    );
+    let m = ready(cx, &fx, "p");
+    let filter = m.read_with(cx, |m, _| references(m, Loaded(0))[0].filter.clone());
+    assert_eq!(
+        filter.as_deref(),
+        Some("CAST(pid AS TEXT) = '5' AND typeof(pid) IN ('integer', 'real', 'text')")
+    );
+    assert_eq!(
+        fx.count(&format!("SELECT count(*) FROM c WHERE {}", filter.unwrap())),
+        2
+    );
+}
+
 #[gpui_kit::test]
 fn a_postgres_link_quotes_a_number_as_before(cx: &mut TestAppContext) {
     init_tokio(cx);
@@ -147,6 +190,20 @@ fn a_postgres_link_quotes_a_number_as_before(cx: &mut TestAppContext) {
         assert_eq!(
             references(m, Loaded(0))[0].filter.as_deref(),
             Some("id = '5'")
+        );
+    });
+    let (_db, _dir, a) = pg_ready(
+        cx,
+        &rt,
+        "CREATE TABLE a(id int PRIMARY KEY); \
+         CREATE TABLE b(id int PRIMARY KEY, a_id int REFERENCES a(id)); \
+         INSERT INTO a VALUES (5);",
+        "a",
+    );
+    a.read_with(cx, |m, _| {
+        assert_eq!(
+            references(m, Loaded(0))[0].filter.as_deref(),
+            Some("a_id = '5'")
         );
     });
 }

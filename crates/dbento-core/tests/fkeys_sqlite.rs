@@ -2,8 +2,9 @@
 use crate::support::{Cell, Fixture, sqlite_fixture};
 use dbento_core::{
     Browse, Engine, FkDirection, ForeignKey, RelationRef, SessionOptions, SortValue, browse_sql,
-    key_filter,
+    key_filter, referencing_filter,
 };
+use std::collections::BTreeSet;
 
 const SETUP: &str = "
 CREATE TABLE artist(id INTEGER PRIMARY KEY, name TEXT);
@@ -276,4 +277,205 @@ fn other_engines_write_a_number_exactly_as_its_text() {
             assert_eq!(number, with(SortValue::Text(digits.into())), "{engine:?}");
         }
     }
+}
+
+fn refs(column: &str, value: SortValue, parent_type: &str) -> (String, SortValue, String) {
+    (column.to_owned(), value, parent_type.to_owned())
+}
+
+#[test]
+fn a_sqlite_referencing_filter_applies_the_parent_affinity_to_the_child_column() {
+    let one = |v: SortValue, ty: &str| referencing_filter(Engine::Sqlite, &[refs("pid", v, ty)]);
+    let n = |s: &str| SortValue::Number(s.into());
+    let t = |s: &str| SortValue::Text(s.into());
+    for ty in ["INTEGER", "int", "BIGINT"] {
+        assert_eq!(
+            one(n("5"), ty).as_deref(),
+            Some("pid = CAST(5 AS NUMERIC)"),
+            "{ty}"
+        );
+    }
+    assert_eq!(
+        one(n("0.5"), "REAL").as_deref(),
+        Some("pid = CAST(0.5 AS NUMERIC)")
+    );
+    assert_eq!(
+        one(n("5.5"), "NUMERIC").as_deref(),
+        Some("pid = CAST(5.5 AS NUMERIC)")
+    );
+    assert_eq!(
+        one(t("05"), "TEXT").as_deref(),
+        Some("CAST(pid AS TEXT) = '05' AND typeof(pid) IN ('integer', 'real', 'text')")
+    );
+    assert_eq!(
+        one(t("it's"), "VARCHAR NUMBER").as_deref(),
+        Some("CAST(pid AS TEXT) = 'it''s' AND typeof(pid) IN ('integer', 'real', 'text')")
+    );
+    // A parent with no affinity compares stored classes, so the child's own affinity must not
+    // turn a '5' into the parent's 5 or back.
+    for ty in ["", "BLOB", "ANY", "any"] {
+        assert_eq!(
+            one(n("5"), ty).as_deref(),
+            Some("pid = 5 AND typeof(pid) IN ('integer', 'real')"),
+            "{ty}"
+        );
+        assert_eq!(
+            one(t("5"), ty).as_deref(),
+            Some("pid = '5' AND typeof(pid) = 'text'"),
+            "{ty}"
+        );
+        assert_eq!(
+            one(SortValue::Bytes(vec![0x35]), ty).as_deref(),
+            Some("pid = X'35'")
+        );
+    }
+    assert_eq!(one(t("abc"), "INTEGER").as_deref(), Some("pid = 'abc'"));
+    assert_eq!(one(n("5"), "TEXT").as_deref(), Some("pid = 5"));
+    assert_eq!(
+        one(SortValue::Bytes(vec![0x35]), "TEXT").as_deref(),
+        Some("pid = X'35'")
+    );
+    assert_eq!(one(SortValue::Null, "INTEGER"), None);
+    assert_eq!(one(n("inf"), "INTEGER"), None);
+    assert_eq!(one(n("1 OR 1"), "INTEGER"), None);
+    assert_eq!(one(t("a\0b"), "TEXT"), None);
+    assert_eq!(referencing_filter(Engine::Sqlite, &[]), None);
+    let pair = [refs("pa", n("1"), "INTEGER"), refs("p b", t("x"), "TEXT")];
+    assert_eq!(
+        referencing_filter(Engine::Sqlite, &pair).as_deref(),
+        Some(
+            "pa = CAST(1 AS NUMERIC) AND CAST(\"p b\" AS TEXT) = 'x' AND typeof(\"p b\") IN ('integer', 'real', 'text')"
+        )
+    );
+}
+
+#[test]
+fn other_engines_refer_exactly_as_key_filter_does() {
+    let values = [
+        SortValue::Number("5".into()),
+        SortValue::Number("0.5".into()),
+        SortValue::Text("05".into()),
+        SortValue::Text("it's".into()),
+        SortValue::Bytes(vec![1, 0xab]),
+        SortValue::Null,
+    ];
+    for engine in [
+        Engine::Postgres,
+        Engine::Mysql,
+        Engine::Mssql,
+        Engine::Duckdb,
+    ] {
+        for ty in ["INTEGER", "TEXT", "REAL", "NUMERIC", "", "BLOB", "ANY"] {
+            for value in &values {
+                let three = [refs("Pid", value.clone(), ty), refs("b", value.clone(), ty)];
+                let two: Vec<_> = three
+                    .iter()
+                    .map(|(c, v, _)| (c.clone(), v.clone()))
+                    .collect();
+                assert_eq!(
+                    referencing_filter(engine, &three),
+                    key_filter(engine, &two),
+                    "{engine:?} {ty} {value:?}"
+                );
+            }
+        }
+    }
+}
+
+// Each parent holds one key; each child of it holds every candidate, written with foreign keys
+// off, so SQLite's own `foreign_key_check` names the rows that do not refer to the parent.
+const PARENTS: &[(&str, &str, &str)] = &[
+    ("INTEGER", "5", ""),
+    ("INT", "'abc'", ""),
+    ("REAL", "5.5", ""),
+    ("REAL", "5", ""),
+    ("NUMERIC", "5", ""),
+    ("NUMERIC", "5.5", ""),
+    ("TEXT", "'5'", ""),
+    ("TEXT", "'05'", ""),
+    ("", "5", ""),
+    ("", "'5'", ""),
+    ("", "X'35'", ""),
+    ("BLOB", "5", ""),
+    ("BLOB", "'5'", ""),
+    ("VARCHAR NUMBER", "'5'", ""),
+    ("VARCHAR NUMBER", "'05'", ""),
+    ("ANY", "5", " STRICT"),
+    ("ANY", "'5'", " STRICT"),
+];
+const CHILD_TYPES: &[&str] = &["", "INTEGER", "TEXT", "REAL", "NUMERIC", "BLOB"];
+const CANDIDATES: &[&str] = &["5", "'5'", "'05'", "'5.0'", "' 5'", "5.5", "X'35'", "'abc'"];
+
+fn oracle_setup() -> String {
+    let mut sql = String::from("PRAGMA foreign_keys = OFF;\n");
+    for (p, (ty, value, strict)) in PARENTS.iter().enumerate() {
+        sql += &format!("CREATE TABLE p{p}(id {ty} PRIMARY KEY){strict};\n");
+        sql += &format!("INSERT INTO p{p} VALUES ({value});\n");
+        for (c, child) in CHILD_TYPES.iter().enumerate() {
+            sql += &format!(
+                "CREATE TABLE c{p}_{c}(id INTEGER PRIMARY KEY, pid {child} REFERENCES p{p}(id));\n"
+            );
+            for (i, candidate) in CANDIDATES.iter().enumerate() {
+                sql += &format!("INSERT INTO c{p}_{c} VALUES ({i}, {candidate});\n");
+            }
+        }
+    }
+    sql
+}
+
+/// The ids of `child` rows SQLite's foreign key check accepts.
+fn accepted(fx: &Fixture, child: &str) -> BTreeSet<String> {
+    let c = rusqlite::Connection::open(fx.db_path()).unwrap();
+    let all = (0..CANDIDATES.len()).map(|i| i.to_string());
+    let mut check = c
+        .prepare(&format!("PRAGMA foreign_key_check({child})"))
+        .unwrap();
+    let bad: BTreeSet<String> = check
+        .query_map([], |r| r.get::<_, i64>(1))
+        .unwrap()
+        .map(|r| r.unwrap().to_string())
+        .collect();
+    all.filter(|i| !bad.contains(i)).collect()
+}
+
+/// The parent's one key as the grid reads it: a Number when stored as an integer or real.
+async fn parent_value(fx: &Fixture, parent: &str) -> SortValue {
+    let row = fx
+        .row(&format!("SELECT id, typeof(id) FROM {parent}"))
+        .await;
+    match (&row[0], &row[1]) {
+        (Cell::Text(v), Cell::Text(class)) if class == "integer" || class == "real" => {
+            SortValue::Number(v.clone())
+        }
+        (Cell::Text(v), Cell::Text(_)) => SortValue::Text(v.clone()),
+        (Cell::Bytes(b), _) => SortValue::Bytes(b.clone()),
+        other => panic!("{parent}: a key, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_referencing_filter_finds_exactly_the_rows_sqlite_says_refer_to_the_parent() {
+    let fx = sqlite_fixture(&oracle_setup(), "");
+    let mut misses = Vec::new();
+    for (p, (ty, stored, _)) in PARENTS.iter().enumerate() {
+        let value = parent_value(&fx, &format!("p{p}")).await;
+        for (c, child_ty) in CHILD_TYPES.iter().enumerate() {
+            let child = format!("c{p}_{c}");
+            let expected = accepted(&fx, &child);
+            let target = fx.target(&child).await;
+            let filter = referencing_filter(Engine::Sqlite, &[refs("pid", value.clone(), ty)]);
+            let sql = browse_sql(&target, &Browse::new(filter, None)).unwrap();
+            let id = |row: Vec<Cell>| match row.first() {
+                Some(Cell::Text(t)) => t.clone(),
+                other => panic!("{child}: an id, got {other:?}"),
+            };
+            let found: BTreeSet<String> = fx.rows(&sql).await.into_iter().map(id).collect();
+            if found != expected {
+                misses.push(format!(
+                    "parent {ty:?} = {stored}, child {child_ty:?}: found {found:?}, SQLite accepts {expected:?}"
+                ));
+            }
+        }
+    }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
