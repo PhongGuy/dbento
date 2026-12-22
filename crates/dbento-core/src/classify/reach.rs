@@ -16,7 +16,8 @@ mod memory;
 /// The catalog objects a read can reach by name, for the volatility check; see
 /// `postgres::READ_CHECK_SQL`. Each name is a (schema, name) pair, the schema empty when
 /// unqualified. `attrs` are qualified column names past the first part, which Postgres may
-/// resolve as a function call on the row (`t.f` as `f(t)`).
+/// resolve as a function call on the row (`t.f` as `f(t)`). `pg_reach` returns each list
+/// sorted with each name once.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct PgReach {
     pub(crate) funcs: Vec<(String, String)>,
@@ -26,20 +27,43 @@ pub(crate) struct PgReach {
     pub(crate) attrs: Vec<String>,
 }
 
-/// Collects every function, operator, relation, type and attribute name `sql` reaches, or
-/// `None` when it does not parse or names one in a form the check cannot look up.
+impl PgReach {
+    /// The same names with each list sorted and each name once; pairs stay whole.
+    fn deduped(mut self) -> PgReach {
+        for list in [
+            &mut self.funcs,
+            &mut self.ops,
+            &mut self.rels,
+            &mut self.types,
+        ] {
+            list.sort_unstable();
+            list.dedup();
+        }
+        self.attrs.sort_unstable();
+        self.attrs.dedup();
+        self
+    }
+}
+
+/// Collects every function, operator, relation, type and attribute name `sql` reaches, each
+/// list sorted with each name once, or `None` when it does not parse or names one in a form
+/// the check cannot look up.
 #[cfg(not(test))]
 pub(crate) fn pg_reach(sql: &str) -> Option<PgReach> {
-    with_pg_tree(sql, pg_tree_reach).ok().flatten()
+    with_pg_tree(sql, pg_tree_reach)
+        .ok()
+        .flatten()
+        .map(PgReach::deduped)
 }
 
 /// Under test, every read also runs the JSON walk and must reach exactly what the streaming
-/// walk does. An unread tree stays `None`, since tests inject that failure on purpose.
+/// walk does, before dedup. An unread tree stays `None`, since tests inject that failure on
+/// purpose.
 #[cfg(test)]
 pub(crate) fn pg_reach(sql: &str) -> Option<PgReach> {
     let (new, old) = with_pg_tree(sql, both_reaches).ok()?;
     assert_eq!(new, old, "{}", start_of(sql));
-    new
+    new.map(PgReach::deduped)
 }
 
 /// `pg_reach` for the differential tests, except that a tree read that panicked fails the

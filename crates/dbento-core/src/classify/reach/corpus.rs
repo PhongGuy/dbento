@@ -1,6 +1,8 @@
 //! Every statement here must reach the same names, in the same order, under both walks.
 
-use super::assert_same_reach;
+use std::collections::BTreeSet;
+
+use super::{assert_same_reach, pg_reach};
 use crate::parse_stack::{NEST_DEPTH, NEST_SHAPES, PG_SHAPES, deepest_accepted, nesting::nest};
 
 /// The Postgres statements of the classify tests, gathered from their sources in order.
@@ -164,36 +166,79 @@ fn nested_shapes_reach_the_same_at_small_and_deepest_depths() {
     }
 }
 
-#[test]
-fn wide_statements_reach_the_same_under_both_walks() {
+/// Three reads that repeat one name two thousand times.
+fn wide_statements() -> [String; 3] {
     let wide = |head: &str, tail: &str| format!("{head}{}", tail.repeat(1999));
-    for sql in [
+    [
         wide("SELECT 1 FROM t WHERE a = 1", " AND a = 1"),
         wide("SELECT a", ", a"),
         wide("SELECT 1 FROM t", ", t"),
-    ] {
+    ]
+}
+
+/// The torture fixture script and the ranges of its non-blank statements.
+fn torture_script() -> (String, Vec<std::ops::Range<usize>>) {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../dbento-cli/tests/fixtures/pg_torture.sql"
+    );
+    let script = std::fs::read_to_string(path).expect("read the torture fixture");
+    let pieces = crate::split::split(&script)
+        .into_iter()
+        .filter(|p| !p.blank)
+        .map(|p| p.range)
+        .collect();
+    (script, pieces)
+}
+
+#[test]
+fn wide_statements_reach_the_same_under_both_walks() {
+    for sql in wide_statements() {
         assert!(assert_same_reach(&sql).is_some());
     }
 }
 
 #[test]
 fn torture_fixture_statements_reach_the_same_under_both_walks() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../dbento-cli/tests/fixtures/pg_torture.sql"
-    );
-    let script = std::fs::read_to_string(path).expect("read the torture fixture");
+    let (script, pieces) = torture_script();
     assert!(assert_same_reach(&script).is_some(), "the whole script");
-    let pieces: Vec<_> = crate::split::split(&script)
-        .into_iter()
-        .filter(|p| !p.blank)
-        .collect();
     assert!(pieces.len() >= 20, "only {} statements", pieces.len());
-    for piece in pieces {
+    for range in pieces {
         assert!(
-            assert_same_reach(&script[piece.range.clone()]).is_some(),
-            "{:?}",
-            piece.range
+            assert_same_reach(&script[range.clone()]).is_some(),
+            "{range:?}"
         );
+    }
+}
+
+#[test]
+fn pg_reach_keeps_every_distinct_name_once() {
+    // The volatility check's verdict depends only on which names appear, so the returned
+    // lists must hold the raw walk's distinct names, each exactly once.
+    fn once<T: Ord + Clone + std::fmt::Debug>(got: &[T], raw: &[T], what: &str, sql: &str) {
+        let distinct: BTreeSet<T> = raw.iter().cloned().collect();
+        let got_set: BTreeSet<T> = got.iter().cloned().collect();
+        assert_eq!(got_set, distinct, "{what}: {}", super::start_of(sql));
+        assert_eq!(
+            got.len(),
+            distinct.len(),
+            "{what} repeats: {}",
+            super::start_of(sql)
+        );
+    }
+    let (script, pieces) = torture_script();
+    let mut sqls: Vec<String> = CLASSIFY.iter().map(|s| (*s).to_owned()).collect();
+    sqls.extend(wide_statements());
+    sqls.extend(pieces.into_iter().map(|r| script[r].to_owned()));
+    for sql in &sqls {
+        let Some(raw) = assert_same_reach(sql) else {
+            continue;
+        };
+        let d = pg_reach(sql).expect("a read the raw walk reaches");
+        once(&d.funcs, &raw.funcs, "funcs", sql);
+        once(&d.ops, &raw.ops, "ops", sql);
+        once(&d.rels, &raw.rels, "rels", sql);
+        once(&d.types, &raw.types, "types", sql);
+        once(&d.attrs, &raw.attrs, "attrs", sql);
     }
 }
