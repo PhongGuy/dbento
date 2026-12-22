@@ -1204,6 +1204,9 @@ const CUT_READ_ONLY: &str = "the read-only session closed to end a cut-short res
 const LOST: &str = "the session closed; any open transaction is lost";
 /// Why a Commit or Rollback that raised no error still failed: the state after it is unknown.
 const END_UNCONFIRMED: &str = "the session cannot tell whether the transaction ended";
+/// Added to a SQLite commit that failed while another tab's read still held the file.
+const READ_HOLDS: &str = "a query in another tab still reads this file, so the transaction is \
+                          still open: commit again once that query ends";
 /// Why the first run after a reopen that lost the session's settings was refused.
 pub const SETTINGS_LOST: &str = "The connection was reopened and this session's USE/SET changes were lost. Run again to continue on the configured database.";
 
@@ -1284,6 +1287,8 @@ async fn end_transaction(
     commit: bool,
     events: &Sender<Event>,
 ) {
+    // Reads in other tabs that still held the file when the wait for them ran out.
+    let mut held = 0;
     let result = match session.as_mut() {
         None if commit => Err(TxnError::NotOpen),
         None => Ok(()),
@@ -1292,7 +1297,7 @@ async fn end_transaction(
             if s.engine() == Engine::Sqlite
                 && let Some(file) = sqlite_file(spec)
             {
-                parks::release(&file, crate::tab_model::RELEASE_WAIT).await;
+                held = parks::release(&file, crate::tab_model::RELEASE_WAIT).await;
             }
             s.commit().await
         }
@@ -1303,6 +1308,15 @@ async fn end_transaction(
         Err(TxnError::NotOpen) if !commit => None,
         Err(TxnError::NotOpen) => Some((NOTHING_OPEN.to_owned(), false)),
         Err(TxnError::CommitUnknown(e)) => Some((format!("{COMMIT_UNKNOWN} ({e})"), true)),
+        // Only a block that is truly still open gets the hint, so it never claims otherwise.
+        Err(e)
+            if held > 0
+                && session
+                    .as_mut()
+                    .is_some_and(|s| s.transaction_state() == TxnState::Open) =>
+        {
+            Some((format!("{e}; {READ_HOLDS}"), false))
+        }
         Err(e) => Some((e.to_string(), false)),
     };
     // An end the engine cannot confirm is not an end: the tab's waiter is failed rather than
@@ -2786,6 +2800,79 @@ mod tests {
         };
         assert_eq!(o.rows, 5000);
         assert_eq!(parks::holding(&file), 0);
+    }
+
+    /// The next `TransactionFailed` message and the `Transaction` state reported after it.
+    async fn commit_outcome(
+        ev: &async_channel::Receiver<Event>,
+    ) -> (Option<String>, dbento_core::TxnState) {
+        let mut failed = None;
+        loop {
+            let e = tokio::time::timeout(Duration::from_secs(20), ev.recv())
+                .await
+                .expect("an event within 20 s")
+                .expect("the runner is alive");
+            if let Event::TransactionFailed { message, .. } = e {
+                failed = Some(message);
+            } else if let Event::Transaction { state, .. } = e {
+                return (failed, state);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_commit_blocked_by_another_tabs_read_says_so_and_commits_once_it_ends() {
+        let (dir, spec) = lite();
+        let db = dir.path().join("data/app.db");
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(&format!("CREATE TABLE t(x); CREATE TABLE big AS {MANY};"))
+            .unwrap();
+        let file = sqlite_file(&spec).unwrap();
+        let r = spawn_tuned(
+            &tokio::runtime::Handle::current(),
+            spec,
+            RunnerTuning::default(),
+        );
+        let ev = r.events();
+        r.send(Command::Run {
+            run_id: 1,
+            sql: "INSERT INTO t VALUES (1)".into(),
+            limits: AppLimits::default(),
+            confirm_writes: false,
+            params: dbento_core::ParamValues::default(),
+            manual: true,
+        });
+        until(&ev, |e| matches!(e, Event::RunDone { run_id: 1 })).await;
+        // Another tab's read that does not let go: registered, its statement mid-result.
+        let park = parks::Parked::hold(file.clone());
+        let reader = rusqlite::Connection::open(&db).unwrap();
+        let mut statement = reader.prepare("SELECT x FROM big").unwrap();
+        let mut rows = statement.query([]).unwrap();
+        assert!(rows.next().unwrap().is_some());
+        r.send(Command::Commit);
+        let (message, state) = commit_outcome(&ev).await;
+        let message = message.expect("the commit fails while the read holds the file");
+        assert!(
+            message.ends_with(
+                "; a query in another tab still reads this file, so the transaction is still \
+                 open: commit again once that query ends"
+            ),
+            "{message}"
+        );
+        assert_eq!(state, dbento_core::TxnState::Open, "nothing was ended");
+        drop(rows);
+        drop(statement);
+        drop(park);
+        r.send(Command::Commit);
+        assert_eq!(
+            commit_outcome(&ev).await,
+            (None, dbento_core::TxnState::Idle)
+        );
+        let n: i64 = reader
+            .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "the retry committed");
     }
 
     #[test]
