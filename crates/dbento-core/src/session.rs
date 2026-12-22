@@ -2641,8 +2641,8 @@ impl Session {
     /// unread rows are drained first, so its commit is kept; an error from that drain, or one
     /// an earlier drain left unreported, is returned. Past the drain cap Postgres stops the
     /// write and returns [`ExecuteError::StoppedAtDrainCap`]; MySQL kills any statement with
-    /// `KILL QUERY` and returns the same; SQLite returns [`ExecuteError::SessionClosed`] when
-    /// its write does not stop, since its fate is unknown.
+    /// `KILL QUERY` and returns the same; SQLite returns the same for a write the cap stopped,
+    /// and [`ExecuteError::SessionClosed`] when its write does not stop, since its fate is unknown.
     pub async fn close(self) -> Result<(), ExecuteError> {
         match self.inner {
             SessionInner::Sqlite(d) => d.close().await,

@@ -117,8 +117,9 @@ fn fail_first(reply: FirstReply, failed: StepFailed, unreported: &Unreported) {
     }
 }
 
-/// The execute side of the first step's answer. Dropped before it is read, it keeps a write's
-/// failure that already arrived, which the worker's own send could no longer see as lost.
+/// The execute side of the first step's answer. Dropped before it is read, it closes the
+/// channel first, so the worker's later send fails and keeps the error itself; a write's
+/// failure that arrived before the close is kept here.
 struct FirstStep {
     wait: oneshot::Receiver<Result<Vec<ColumnInfo>, StepFailed>>,
     unreported: Unreported,
@@ -127,11 +128,14 @@ struct FirstStep {
 
 impl Drop for FirstStep {
     fn drop(&mut self) {
-        if !self.read
-            && let Ok(Err(StepFailed {
-                error,
-                writes: true,
-            })) = self.wait.try_recv()
+        if self.read {
+            return;
+        }
+        self.wait.close();
+        if let Ok(Err(StepFailed {
+            error,
+            writes: true,
+        })) = self.wait.try_recv()
         {
             owe(&self.unreported, error);
         }
@@ -1574,6 +1578,51 @@ mod cancel_tests {
         };
         cancel.cancel();
         assert!(cancel.hits(5));
+    }
+
+    /// A statement's `Control` under `cancel`, with nothing else that could stop it.
+    fn control(cancel: &Arc<SqliteCancel>, generation: u64) -> Control {
+        Control {
+            cancel: Arc::clone(cancel),
+            generation,
+            deadline: None,
+            read_only: false,
+            resume: None,
+            unreported: Unreported::default(),
+            status: TxnCell::new(TxnState::Idle),
+            armed: Armed::default(),
+            dropped: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn interrupted() -> rusqlite::Error {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+            None,
+        )
+    }
+
+    #[test]
+    fn a_cap_cut_marks_only_the_current_generation_and_reads_as_stopped_at_the_cap() {
+        let cancel = Arc::new(SqliteCancel {
+            generation: AtomicU64::new(3),
+            cancelled: AtomicU64::new(0),
+            capped: AtomicU64::new(0),
+        });
+        cancel.cut_at_cap();
+        assert!(cancel.capped(3) && cancel.hits(3));
+        assert!(matches!(
+            control(&cancel, 3).map_error(interrupted()),
+            ExecuteError::StoppedAtDrainCap
+        ));
+        // The next statement's plain cancel stays a cancel; the cap mark never reaches it.
+        cancel.generation.store(4, Ordering::SeqCst);
+        assert!(!cancel.capped(4));
+        cancel.cancel();
+        assert!(matches!(
+            control(&cancel, 4).map_error(interrupted()),
+            ExecuteError::Cancelled
+        ));
     }
 }
 
