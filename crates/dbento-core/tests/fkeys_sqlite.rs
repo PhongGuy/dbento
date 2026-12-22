@@ -386,6 +386,7 @@ fn other_engines_refer_exactly_as_key_filter_does() {
 // off, so SQLite's own `foreign_key_check` names the rows that do not refer to the parent.
 const PARENTS: &[(&str, &str, &str)] = &[
     ("INTEGER", "5", ""),
+    ("INT", "'abc'", ""),
     ("REAL", "5.5", ""),
     ("REAL", "5", ""),
     ("NUMERIC", "5", ""),
@@ -403,7 +404,7 @@ const PARENTS: &[(&str, &str, &str)] = &[
     ("ANY", "'5'", " STRICT"),
 ];
 const CHILD_TYPES: &[&str] = &["", "INTEGER", "TEXT", "REAL", "NUMERIC", "BLOB"];
-const CANDIDATES: &[&str] = &["5", "'5'", "'05'", "'5.0'", "' 5'", "5.5", "X'35'"];
+const CANDIDATES: &[&str] = &["5", "'5'", "'05'", "'5.0'", "' 5'", "5.5", "X'35'", "'abc'"];
 
 fn oracle_setup() -> String {
     let mut sql = String::from("PRAGMA foreign_keys = OFF;\n");
