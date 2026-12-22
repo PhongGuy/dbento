@@ -1388,10 +1388,11 @@ impl Driver for PgDriver {
         // The first message tells a row statement from one without rows, and carries a
         // failure that comes before any row.
         loop {
-            let Some(rows) = stream.rows.as_mut() else {
-                return Err(ExecuteError::SessionClosed);
+            let next = match stream.rows.as_mut() {
+                Some(rows) => rows.next().await,
+                None => None,
             };
-            match rows.next().await {
+            match next {
                 Some(Ok(SimpleQueryMessage::RowDescription(described))) => {
                     let names: Vec<&str> = described.iter().map(|d| d.name()).collect();
                     let types: Vec<Type> = statement
@@ -2095,9 +2096,11 @@ impl PgStream {
             self.abort.abort();
             return;
         }
-        // A statement that may write and never answered is owed as unanswered; anything else
-        // keeps the truncated handling.
-        let kind = if self.answered || self.abortable {
+        // A read dropped before its first answer owes nothing: its reply is discarded.
+        if !self.answered && self.abortable {
+            return;
+        }
+        let kind = if self.answered {
             Leftover::Truncated {
                 abortable: self.abortable,
             }
