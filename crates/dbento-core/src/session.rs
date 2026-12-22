@@ -1797,6 +1797,8 @@ impl Session {
     /// is closed and this returns [`ExecuteError::StoppedAtDrainCap`] for a statement that
     /// may write, or [`ExecuteError::SessionClosed`] as on a session whose connection ended;
     /// MySQL kills any statement with `KILL QUERY` and always returns `StoppedAtDrainCap`.
+    /// On SQLite and DuckDB a write whose `execute` was dropped and that failed before it
+    /// applied reports its error here once.
     /// A caller that runs a second script on a session settles between them, since a stop
     /// kept for a dropped SQL Server script is otherwise answered for the next one.
     pub async fn settle(&mut self) -> Result<(), ExecuteError> {
@@ -2642,8 +2644,8 @@ impl Session {
     /// unread rows are drained first, so its commit is kept; an error from that drain, or one
     /// an earlier drain left unreported, is returned. Past the drain cap Postgres stops the
     /// write and returns [`ExecuteError::StoppedAtDrainCap`]; MySQL kills any statement with
-    /// `KILL QUERY` and returns the same; SQLite returns the same for a write the cap stopped,
-    /// and [`ExecuteError::SessionClosed`] when its write does not stop, since its fate is unknown.
+    /// `KILL QUERY` and returns the same; SQLite and DuckDB return the same for a write the cap
+    /// stopped, and [`ExecuteError::SessionClosed`] when it does not stop, its fate unknown.
     pub async fn close(self) -> Result<(), ExecuteError> {
         match self.inner {
             SessionInner::Sqlite(d) => d.close().await,
@@ -2795,7 +2797,8 @@ impl<'a> Pending<'a> {
 
     /// Runs the statement. An error on its first step comes back here; later errors come
     /// from [`ResultStream::next_batch`]. On SQLite, dropping this future stops a read and
-    /// lets a write finish.
+    /// lets a write finish. On SQLite and DuckDB a dropped write's failure before it applied
+    /// is kept for [`Session::settle`] or [`Session::close`].
     pub async fn execute(self, limits: Limits) -> Result<ResultStream<'a>, ExecuteError> {
         let (columns, stream) = match &mut *self.script {
             ScriptInner::Sqlite(s) => {
