@@ -94,7 +94,7 @@ pub struct SessionOptions {
     /// A test seam: the one nameserver a MongoDB `mongodb+srv` uri is resolved against.
     #[doc(hidden)]
     pub mongo_dns: Option<std::net::SocketAddr>,
-    /// A test seam: shorter bounds for a SurrealDB or libSQL session.
+    /// A test seam: shorter bounds for a SQLite, SurrealDB or libSQL session.
     #[doc(hidden)]
     pub bounds: TestBounds,
 }
@@ -116,7 +116,7 @@ impl AiLogin {
     }
 }
 
-/// Bounds that tests cannot wait out (SurrealDB, libSQL), and DuckDB's switch for its transaction
+/// Bounds that tests cannot wait out (SQLite, SurrealDB, libSQL), and DuckDB's switch for its transaction
 /// probe; `None` keeps the real bound.
 #[doc(hidden)]
 #[non_exhaustive]
@@ -848,8 +848,7 @@ pub(crate) struct ConnectParams<'a> {
     pub(crate) trusted_sql: bool,
     /// See [`SessionOptions::untrusted_file`]. Only SQLite reads it.
     pub(crate) untrusted_file: bool,
-    /// See [`SessionOptions::bounds`]. Only SurrealDB, libSQL and DuckDB read it.
-    #[cfg(any(feature = "surrealdb", feature = "libsql", feature = "duckdb"))]
+    /// See [`SessionOptions::bounds`]. Only SQLite, SurrealDB, libSQL and DuckDB read it.
     pub(crate) bounds: TestBounds,
     /// The workspace folder, which relative certificate paths in a MongoDB `uri` resolve from.
     #[cfg_attr(not(feature = "mongodb"), allow(dead_code))] // only MongoDB reads it
@@ -883,7 +882,6 @@ impl<'a> ConnectParams<'a> {
             #[cfg(feature = "duckdb")]
             trusted_sql: false,
             untrusted_file: false,
-            #[cfg(any(feature = "surrealdb", feature = "libsql", feature = "duckdb"))]
             bounds: TestBounds::default(),
             ws_dir,
             #[cfg(feature = "mongodb")]
@@ -1096,7 +1094,6 @@ pub async fn connect(
         #[cfg(feature = "duckdb")]
         trusted_sql: opts.trusted_sql,
         untrusted_file: opts.untrusted_file,
-        #[cfg(any(feature = "surrealdb", feature = "libsql", feature = "duckdb"))]
         bounds: opts.bounds,
         ws_dir: ws.dir(),
         #[cfg(feature = "mongodb")]
@@ -2644,8 +2641,8 @@ impl Session {
     /// unread rows are drained first, so its commit is kept; an error from that drain, or one
     /// an earlier drain left unreported, is returned. Past the drain cap Postgres stops the
     /// write and returns [`ExecuteError::StoppedAtDrainCap`]; MySQL kills any statement with
-    /// `KILL QUERY` and returns the same; SQLite returns [`ExecuteError::SessionClosed`] when
-    /// its write does not stop, since its fate is unknown.
+    /// `KILL QUERY` and returns the same; SQLite returns the same for a write the cap stopped,
+    /// and [`ExecuteError::SessionClosed`] when its write does not stop, since its fate is unknown.
     pub async fn close(self) -> Result<(), ExecuteError> {
         match self.inner {
             SessionInner::Sqlite(d) => d.close().await,
