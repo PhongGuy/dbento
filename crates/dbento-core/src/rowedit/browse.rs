@@ -533,9 +533,12 @@ fn keyset_condition(
     }
     let literals = pairs
         .iter()
-        .map(|(c, v)| key_literal(target, c, v))
-        .collect::<Result<Vec<_>, _>>()?;
-    let columns: Vec<String> = pairs.iter().map(|(c, _)| target.key_term(c)).collect();
+        .map(|(c, v)| Ok(target.key_value(c, key_literal(target, c, v)?)))
+        .collect::<Result<Vec<_>, BrowseError>>()?;
+    let columns: Vec<String> = pairs
+        .iter()
+        .map(|(c, _)| quote_ident(target.engine(), c))
+        .collect();
     Ok(Continue::Where(format!(
         "({}) > ({})",
         columns.join(", "),
