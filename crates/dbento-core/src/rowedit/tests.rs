@@ -1,4 +1,4 @@
-use super::sql::{BoundStatement, Dialect, Param, bound};
+use super::sql::{Affinity, BoundStatement, Dialect, Param, bound, sqlite_affinity};
 use super::target::mysql_identity;
 use super::*;
 use crate::{ColumnMeta, Engine, RelationRef};
@@ -2018,5 +2018,33 @@ fn a_number_expected_on_postgres_or_mysql_is_guarded_as_text() {
         let engine = target.engine();
         assert_eq!(bound(&as_number), bound(&as_text), "{engine:?}");
         assert_eq!(render_sql(&as_number), render_sql(&as_text), "{engine:?}");
+    }
+}
+
+#[test]
+fn sqlite_affinity_follows_the_rules_in_sqlite_order() {
+    use Affinity::*;
+    for (decl, want) in [
+        ("INTEGER", Integer),
+        ("bigint", Integer),
+        ("FLOATING POINT", Integer),
+        ("CHARINT", Integer),
+        ("VARCHAR(5)", Text),
+        ("VARCHAR NUMBER", Text),
+        ("clob", Text),
+        ("TEXT", Text),
+        ("BLOB", None),
+        ("", None),
+        ("  ", None),
+        ("any", None),
+        ("REAL", Real),
+        ("DOUBLE PRECISION", Real),
+        ("float", Real),
+        ("NUMERIC", Numeric),
+        ("DECIMAL(10,2)", Numeric),
+        ("BOOLEAN", Numeric),
+        ("DATE", Numeric),
+    ] {
+        assert_eq!(sqlite_affinity(decl), want, "{decl:?}");
     }
 }

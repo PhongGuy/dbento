@@ -574,20 +574,11 @@ impl<'a> Gen<'a> {
             return None;
         }
         if self.dialect() == Dialect::Sqlite {
-            // Affinity rules in SQLite's order; a STRICT `ANY` column stores text as text.
             let t = self.batch.target().column(column)?.meta().type_name();
-            let t = t.trim().to_ascii_uppercase();
-            let numeric = if t.contains("INT") {
-                is_integer(text)
-            } else if ["CHAR", "CLOB", "TEXT", "BLOB"]
-                .iter()
-                .any(|s| t.contains(s))
-                || t.is_empty()
-                || t == "ANY"
-            {
-                false
-            } else {
-                is_decimal(text)
+            let numeric = match sqlite_affinity(t) {
+                Affinity::Integer => is_integer(text),
+                Affinity::Text | Affinity::None => false,
+                Affinity::Real | Affinity::Numeric => is_decimal(text),
             };
             return numeric.then(|| text.to_owned());
         }
@@ -610,6 +601,34 @@ impl<'a> Gen<'a> {
             _ => false,
         };
         fits.then(|| text.to_owned())
+    }
+}
+
+/// A SQLite column affinity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Affinity {
+    Integer,
+    Text,
+    None,
+    Real,
+    Numeric,
+}
+
+/// The affinity SQLite gives a column declared `decl`, by its rules in their order. `ANY`
+/// reads as none, as a STRICT table stores each value in its own class.
+pub(crate) fn sqlite_affinity(decl: &str) -> Affinity {
+    let t = decl.trim().to_ascii_uppercase();
+    let has = |words: &[&str]| words.iter().any(|w| t.contains(w));
+    if t.contains("INT") {
+        Affinity::Integer
+    } else if has(&["CHAR", "CLOB", "TEXT"]) {
+        Affinity::Text
+    } else if t.contains("BLOB") || t.is_empty() || t == "ANY" {
+        Affinity::None
+    } else if has(&["REAL", "FLOA", "DOUB"]) {
+        Affinity::Real
+    } else {
+        Affinity::Numeric
     }
 }
 
