@@ -64,7 +64,7 @@ fn links_follow_both_directions(cx: &mut TestAppContext) {
     assert_eq!(o.shell.read_with(cx, |s, _| s.tabs().len()), 2);
     o.wait_browse(
         cx,
-        "SELECT *\nFROM main.b\nWHERE (\na_id = 1\n)\nORDER BY id ASC",
+        "SELECT *\nFROM main.b\nWHERE (\na_id = CAST(1 AS NUMERIC)\n)\nORDER BY id ASC",
     );
     rows(cx, &o, 2);
 }
