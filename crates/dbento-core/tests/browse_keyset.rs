@@ -62,11 +62,11 @@ async fn sqlite_browses_end_their_order_with_the_key() {
     );
     assert_eq!(
         browse_sql(&pair, &Browse::default()).unwrap(),
-        "SELECT *\nFROM main.pair\nORDER BY a ASC, b ASC"
+        "SELECT *\nFROM main.pair\nORDER BY a ASC, b ASC, rowid ASC"
     );
     assert_eq!(
         browse_sql(&pair, &sorted("b", true)).unwrap(),
-        "SELECT *\nFROM main.pair\nORDER BY b DESC, a DESC NULLS FIRST"
+        "SELECT *\nFROM main.pair\nORDER BY b DESC, a DESC NULLS FIRST, rowid DESC"
     );
     assert_eq!(
         browse_sql(&plain, &Browse::default()).unwrap(),
@@ -101,7 +101,7 @@ async fn a_keyset_continues_an_unsorted_browse_after_its_last_key() {
             &Browse::default().with_after(after(&[("a", val("x")), ("b", val("1"))]))
         )
         .unwrap(),
-        "SELECT *\nFROM main.pair\nWHERE (a, b) > ('x', '1')\nORDER BY a ASC, b ASC"
+        "SELECT *\nFROM main.pair\nWHERE (a, b) > ('x', '1')\nORDER BY a ASC, b ASC, rowid ASC"
     );
     assert_eq!(
         browse_sql(

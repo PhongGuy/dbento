@@ -963,15 +963,18 @@ fn a_descending_sqlite_tiebreak_puts_null_keys_first() {
     let t = lite_keyed(&[("k", true)]);
     assert_eq!(
         order_of(&t, &sorted_on("v", true)),
-        "v DESC, k DESC NULLS FIRST"
+        "v DESC, k DESC NULLS FIRST, rowid DESC"
     );
     assert_eq!(
         sql(&t, &after("v", true, num("1"), &[("k", txt("a"))])),
-        "SELECT *\nFROM main.t\nWHERE ((v, k) < (1, 'a') OR v IS NULL)\nORDER BY v DESC, k DESC NULLS FIRST"
+        "SELECT *\nFROM main.t\nWHERE ((v, k) < (1, 'a') OR v IS NULL)\nORDER BY v DESC, k DESC NULLS FIRST, rowid DESC"
     );
-    assert_eq!(order_of(&t, &sorted_on("v", false)), "v ASC, k ASC");
-    assert_eq!(order_of(&t, &Browse::default()), "k ASC");
-    assert_eq!(order_of(&t, &sorted_on("k", true)), "k DESC");
+    assert_eq!(
+        order_of(&t, &sorted_on("v", false)),
+        "v ASC, k ASC, rowid ASC"
+    );
+    assert_eq!(order_of(&t, &Browse::default()), "k ASC, rowid ASC");
+    assert_eq!(order_of(&t, &sorted_on("k", true)), "k DESC, rowid DESC");
 }
 
 #[test]
@@ -979,13 +982,16 @@ fn only_the_nullable_part_of_a_composite_key_puts_nulls_first() {
     let t = lite_keyed(&[("a", false), ("b", true)]);
     assert_eq!(
         order_of(&t, &sorted_on("v", true)),
-        "v DESC, a DESC, b DESC NULLS FIRST"
+        "v DESC, a DESC, b DESC NULLS FIRST, rowid DESC"
     );
     assert_eq!(
         order_of(&t, &sorted_on("a", true)),
-        "a DESC, b DESC NULLS FIRST"
+        "a DESC, b DESC, rowid DESC"
     );
-    assert_eq!(order_of(&t, &sorted_on("v", false)), "v ASC, a ASC, b ASC");
+    assert_eq!(
+        order_of(&t, &sorted_on("v", false)),
+        "v ASC, a ASC, b ASC, rowid ASC"
+    );
 }
 
 #[test]
@@ -1028,17 +1034,33 @@ fn other_engines_never_write_nulls_first() {
     }
 }
 
+/// The wrapped continuation over `main.t` selecting `cols`, one branch per entry.
+fn wrapped(cols: &str, branches: &[&str], order: &str) -> String {
+    let parts: Vec<String> = branches
+        .iter()
+        .map(|b| format!("SELECT rowid AS __dbento_loc, *\nFROM main.t\nWHERE {b}"))
+        .collect();
+    format!(
+        "SELECT {cols}\nFROM (\n{}\nORDER BY {order}\n)",
+        parts.join("\nUNION ALL\n")
+    )
+}
+
 #[test]
 fn a_descending_sort_on_a_nullable_only_key_continues_into_its_nulls() {
     let t = lite_keyed(&[("k", true)]);
     let key = [("k", txt("a"))];
     assert_eq!(
         sql(&t, &after("k", true, txt("a"), &key)),
-        "SELECT *\nFROM main.t\nWHERE (k < 'a' OR k IS NULL)\nORDER BY k DESC"
+        wrapped(
+            "k, v",
+            &["k < 'a'", "k IS NULL"],
+            "k DESC, __dbento_loc DESC"
+        )
     );
     assert_eq!(
         sql(&t, &after("k", false, txt("a"), &key)),
-        "SELECT *\nFROM main.t\nWHERE (k > 'a')\nORDER BY k ASC"
+        "SELECT *\nFROM main.t\nWHERE (k > 'a')\nORDER BY k ASC, rowid ASC"
     );
 }
 
@@ -1086,4 +1108,330 @@ fn unsorted_duckdb_and_sqlite_blob_keys_still_continue() {
             .contains("WHERE (k) > (X'0102')\n")
     );
     assert_eq!(keyset_fits(&lite, &b), Ok(()));
+}
+
+/// A SQLite table keyed by a nullable `k` whose columns shadow every rowid alias.
+fn lite_shadowed() -> EditTarget {
+    target(
+        Engine::Sqlite,
+        "main",
+        vec![
+            col("k", "TEXT", true),
+            col("rowid", "TEXT", true),
+            col("_rowid_", "TEXT", true),
+            col("oid", "TEXT", true),
+            col("v", "INTEGER", true),
+        ],
+        &["k"],
+        &[],
+    )
+}
+
+#[test]
+fn postgres_and_mysql_keep_their_browse_text() {
+    let key = [("k", txt("a"))];
+    let pg = target(
+        Engine::Postgres,
+        "s",
+        vec![col("k", "text", true), col("v", "int", true)],
+        &["k"],
+        &[],
+    );
+    assert_eq!(
+        sql(&pg, &Browse::default()),
+        "SELECT *\nFROM s.t\nORDER BY k ASC"
+    );
+    assert_eq!(
+        sql(&pg, &sorted_on("k", true)),
+        "SELECT *\nFROM s.t\nORDER BY k DESC"
+    );
+    assert_eq!(
+        sql(&pg, &after("k", true, txt("a"), &key)),
+        "SELECT *\nFROM s.t\nWHERE (k < 'a')\nORDER BY k DESC"
+    );
+    assert_eq!(
+        sql(&pg, &after("v", true, num("1"), &key)),
+        "SELECT *\nFROM s.t\nWHERE ((v, k) < (1, 'a'))\nORDER BY v DESC, k DESC"
+    );
+    let my = target(
+        Engine::Mysql,
+        "s",
+        vec![col("k", "varchar(20)", true), col("v", "int", true)],
+        &["k"],
+        &[],
+    );
+    assert_eq!(
+        sql(&my, &Browse::default()),
+        "SELECT *\nFROM `s`.`t`\nORDER BY `k` ASC"
+    );
+    assert_eq!(
+        sql(&my, &after("k", true, txt("a"), &key)),
+        "SELECT *\nFROM `s`.`t`\nWHERE (`k` < 'a' OR `k` IS NULL)\nORDER BY `k` DESC"
+    );
+    assert_eq!(
+        sql(&my, &after("v", true, num("1"), &key)),
+        "SELECT *\nFROM `s`.`t`\nWHERE ((`v`, `k`) < (1, 'a') OR `v` IS NULL)\nORDER BY `v` DESC, `k` DESC"
+    );
+}
+
+#[test]
+fn sqlite_targets_outside_the_null_key_gate_keep_their_browse_text() {
+    let key = [("k", txt("a"))];
+    let shadowed = lite_shadowed();
+    assert_eq!(
+        sql(&shadowed, &Browse::default()),
+        "SELECT *\nFROM main.t\nORDER BY k ASC"
+    );
+    assert_eq!(
+        sql(&shadowed, &sorted_on("v", true)),
+        "SELECT *\nFROM main.t\nORDER BY v DESC, k DESC NULLS FIRST"
+    );
+    assert_eq!(
+        sql(&shadowed, &after("k", true, txt("a"), &key)),
+        "SELECT *\nFROM main.t\nWHERE (k < 'a' OR k IS NULL)\nORDER BY k DESC"
+    );
+    let not_null = lite_keyed(&[("k", false)]);
+    assert_eq!(
+        sql(&not_null, &Browse::default()),
+        "SELECT *\nFROM main.t\nORDER BY k ASC"
+    );
+    assert_eq!(
+        sql(&not_null, &after("k", true, txt("a"), &key)),
+        "SELECT *\nFROM main.t\nWHERE (k < 'a')\nORDER BY k DESC"
+    );
+    assert_eq!(
+        sql(&not_null, &after("v", true, num("1"), &key)),
+        "SELECT *\nFROM main.t\nWHERE ((v, k) < (1, 'a') OR v IS NULL)\nORDER BY v DESC, k DESC"
+    );
+    assert_eq!(
+        sql(&lite_flagged(), &sorted_on("k", true)),
+        "SELECT *\nFROM main.t\nORDER BY k DESC, k COLLATE BINARY DESC NULLS FIRST"
+    );
+    assert_eq!(
+        sql(&lite_plain(), &sorted_on("a", true)),
+        "SELECT rowid, *\nFROM main.t\nORDER BY a DESC, rowid DESC"
+    );
+}
+
+/// A SQLite table keyed by a nullable `k` declared DESC, with `v`.
+fn lite_desc_key() -> EditTarget {
+    target(
+        Engine::Sqlite,
+        "main",
+        vec![
+            col("k", "INTEGER", true).with_key_desc(true),
+            col("v", "INTEGER", true),
+        ],
+        &["k"],
+        &[],
+    )
+}
+
+#[test]
+fn a_nullable_sqlite_key_breaks_ties_by_the_first_unshadowed_rowid_alias() {
+    assert_eq!(lite_keyed(&[("k", true)]).row_tiebreak(), Some("rowid"));
+    assert_eq!(
+        lite_keyed(&[("a", false), ("b", true)]).row_tiebreak(),
+        Some("rowid")
+    );
+    let shadow = |names: &[&str]| {
+        let mut columns = vec![col("k", "TEXT", true)];
+        columns.extend(names.iter().map(|n| col(n, "TEXT", true)));
+        target(Engine::Sqlite, "main", columns, &["k"], &[])
+    };
+    assert_eq!(shadow(&["RowId"]).row_tiebreak(), Some("_rowid_"));
+    assert_eq!(shadow(&["rowid", "_ROWID_"]).row_tiebreak(), Some("oid"));
+    assert_eq!(shadow(&["rowid", "_rowid_", "Oid"]).row_tiebreak(), None);
+    assert_eq!(lite_shadowed().row_tiebreak(), None);
+}
+
+#[test]
+fn targets_outside_the_null_key_gate_have_no_rowid_tiebreak() {
+    assert_eq!(lite_keyed(&[("k", false)]).row_tiebreak(), None);
+    assert_eq!(
+        lite_keyed(&[("a", false), ("b", false)]).row_tiebreak(),
+        None
+    );
+    assert_eq!(lite_flagged().row_tiebreak(), None);
+    let half_flagged = target(
+        Engine::Sqlite,
+        "main",
+        vec![
+            col("a", "TEXT", true),
+            col("b", "TEXT", false).with_key_binary(true),
+        ],
+        &["a", "b"],
+        &[],
+    );
+    assert_eq!(half_flagged.row_tiebreak(), None);
+    assert_eq!(lite_plain().row_tiebreak(), None);
+    assert_eq!(lite().row_tiebreak(), None);
+    for engine in [Engine::Postgres, Engine::Mysql] {
+        let t = target(
+            engine,
+            "s",
+            vec![col("k", "text", true), col("v", "int", true)],
+            &["k"],
+            &[],
+        );
+        assert_eq!(t.row_tiebreak(), None, "{engine:?}");
+    }
+}
+
+#[test]
+fn the_rowid_term_runs_the_way_the_key_index_walks() {
+    let ascending = lite_keyed(&[("k", true)]);
+    assert_eq!(ascending.row_dir(true), "DESC");
+    assert_eq!(ascending.row_dir(false), "ASC");
+    let descending = lite_desc_key();
+    assert_eq!(descending.row_dir(true), "ASC");
+    assert_eq!(descending.row_dir(false), "DESC");
+}
+
+#[test]
+fn every_browse_of_a_nullable_sqlite_key_ends_with_the_rowid() {
+    let t = lite_keyed(&[("a", true), ("b", true)]);
+    assert_eq!(order_of(&t, &Browse::default()), "a ASC, b ASC, rowid ASC");
+    assert_eq!(
+        order_of(&t, &sorted_on("v", true)),
+        "v DESC, a DESC NULLS FIRST, b DESC NULLS FIRST, rowid DESC"
+    );
+    assert_eq!(
+        order_of(&t, &sorted_on("b", false)),
+        "b ASC, a ASC, rowid ASC"
+    );
+    assert_eq!(
+        sql(&t, &unsorted(&t, &[txt("x"), txt("y")])),
+        "SELECT *\nFROM main.t\nWHERE (a, b) > ('x', 'y')\nORDER BY a ASC, b ASC, rowid ASC"
+    );
+    assert_eq!(
+        sql(
+            &t,
+            &after("a", false, txt("x"), &[("a", txt("x")), ("b", txt("y"))])
+        ),
+        "SELECT *\nFROM main.t\nWHERE ((a, b) > ('x', 'y'))\nORDER BY a ASC, b ASC, rowid ASC"
+    );
+    let d = lite_desc_key();
+    assert_eq!(order_of(&d, &Browse::default()), "k ASC, rowid DESC");
+    assert_eq!(
+        order_of(&d, &sorted_on("v", true)),
+        "v DESC, k DESC NULLS FIRST, rowid ASC"
+    );
+}
+
+#[test]
+fn a_descending_sort_on_a_nullable_only_key_continues_through_a_wrapped_union() {
+    let t = lite_keyed(&[("k", true)]);
+    assert_eq!(order_of(&t, &sorted_on("k", true)), "k DESC, rowid DESC");
+    assert_eq!(
+        sql(&t, &after("k", true, txt("a"), &[("k", txt("a"))])),
+        wrapped(
+            "k, v",
+            &["k < 'a'", "k IS NULL"],
+            "k DESC, __dbento_loc DESC"
+        )
+    );
+    let d = lite_desc_key();
+    assert_eq!(
+        sql(&d, &after("k", true, num("5"), &[("k", num("5"))])),
+        wrapped("k, v", &["k < 5", "k IS NULL"], "k DESC, __dbento_loc ASC")
+    );
+}
+
+#[test]
+fn a_descending_sort_on_the_leading_key_descends_level_by_level() {
+    let t = lite_keyed(&[("a", true), ("b", true)]);
+    let key = [("a", txt("x")), ("b", txt("y"))];
+    assert_eq!(
+        order_of(&t, &sorted_on("a", true)),
+        "a DESC, b DESC, rowid DESC"
+    );
+    assert_eq!(
+        sql(&t, &after("a", true, txt("x"), &key)),
+        wrapped(
+            "a, b, v",
+            &[
+                "a = 'x' AND b < 'y'",
+                "a = 'x' AND b IS NULL",
+                "a < 'x'",
+                "a IS NULL"
+            ],
+            "a DESC, b DESC, __dbento_loc DESC"
+        )
+    );
+    let t = lite_keyed(&[("a", false), ("b", true)]);
+    assert_eq!(
+        order_of(&t, &sorted_on("a", true)),
+        "a DESC, b DESC, rowid DESC"
+    );
+    assert_eq!(
+        sql(&t, &after("a", true, txt("x"), &key)),
+        wrapped(
+            "a, b, v",
+            &["a = 'x' AND b < 'y'", "a = 'x' AND b IS NULL", "a < 'x'"],
+            "a DESC, b DESC, __dbento_loc DESC"
+        )
+    );
+    let t = lite_keyed(&[("a", true), ("b", true), ("c", true)]);
+    let key = [("a", txt("x")), ("b", txt("y")), ("c", txt("z"))];
+    assert_eq!(
+        sql(&t, &after("a", true, txt("x"), &key)),
+        wrapped(
+            "a, b, c, v",
+            &[
+                "a = 'x' AND b = 'y' AND c < 'z'",
+                "a = 'x' AND b = 'y' AND c IS NULL",
+                "a = 'x' AND b < 'y'",
+                "a = 'x' AND b IS NULL",
+                "a < 'x'",
+                "a IS NULL",
+            ],
+            "a DESC, b DESC, c DESC, __dbento_loc DESC"
+        )
+    );
+}
+
+#[test]
+fn every_wrapped_branch_repeats_the_filter() {
+    let t = lite_keyed(&[("k", true)]);
+    let b = Browse::new(Some("v > 0".into()), Some(Sort::new("k", true)))
+        .with_after(Keyset::sorted(txt("a"), vec![("k".into(), txt("a"))]));
+    assert_eq!(
+        sql(&t, &b),
+        "SELECT k, v\nFROM (\nSELECT rowid AS __dbento_loc, *\nFROM main.t\nWHERE (\nv > 0\n)\nAND k < 'a'\nUNION ALL\nSELECT rowid AS __dbento_loc, *\nFROM main.t\nWHERE (\nv > 0\n)\nAND k IS NULL\nORDER BY k DESC, __dbento_loc DESC\n)"
+    );
+    assert_eq!(keyset_fits(&t, &b), Ok(()));
+}
+
+#[test]
+fn the_wrapped_union_picks_names_no_column_uses() {
+    let t = target(
+        Engine::Sqlite,
+        "main",
+        vec![
+            col("k", "TEXT", true),
+            col("rowid", "TEXT", true),
+            col("__DBENTO_LOC", "TEXT", true),
+        ],
+        &["k"],
+        &[],
+    );
+    assert_eq!(
+        sql(&t, &after("k", true, txt("a"), &[("k", txt("a"))])),
+        "SELECT k, rowid, __DBENTO_LOC\nFROM (\nSELECT _rowid_ AS __dbento_loc_1, *\nFROM main.t\nWHERE k < 'a'\nUNION ALL\nSELECT _rowid_ AS __dbento_loc_1, *\nFROM main.t\nWHERE k IS NULL\nORDER BY k DESC, __dbento_loc_1 DESC\n)"
+    );
+}
+
+#[test]
+fn a_null_key_part_still_refuses_the_wrapped_continuation() {
+    let t = lite_keyed(&[("a", true), ("b", true)]);
+    let cursors = [
+        (SortValue::Null, [("a", SortValue::Null), ("b", txt("y"))]),
+        (txt("x"), [("a", txt("x")), ("b", SortValue::Null)]),
+    ];
+    for (value, key) in cursors {
+        let b = after("a", true, value, &key);
+        assert_eq!(browse_sql(&t, &b), Err(BrowseError::Keyset), "{key:?}");
+        assert_eq!(keyset_fits(&t, &b), Err(BrowseError::Keyset), "{key:?}");
+    }
 }
