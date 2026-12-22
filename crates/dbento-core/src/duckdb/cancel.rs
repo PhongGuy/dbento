@@ -20,6 +20,8 @@ pub(crate) type Interrupt = Arc<dyn Fn() + Send + Sync>;
 pub(crate) enum Stop {
     Cancelled,
     Timeout,
+    /// Cut by a settle or close that waited out the drain cap.
+    Capped,
 }
 
 impl From<Stop> for ExecuteError {
@@ -27,6 +29,7 @@ impl From<Stop> for ExecuteError {
         match stop {
             Stop::Cancelled => ExecuteError::Cancelled,
             Stop::Timeout => ExecuteError::Timeout,
+            Stop::Capped => ExecuteError::StoppedAtDrainCap,
         }
     }
 }
@@ -45,6 +48,8 @@ struct State {
     generation: u64,
     /// The latest generation a cancel aimed at; 0 for none.
     cancelled: u64,
+    /// The latest generation a drain cap cut; 0 for none.
+    capped: u64,
     running: Option<Running>,
     shut: bool,
 }
@@ -63,6 +68,7 @@ impl std::fmt::Debug for DuckCancel {
         f.debug_struct("DuckCancel")
             .field("generation", &st.generation)
             .field("cancelled", &st.cancelled)
+            .field("capped", &st.capped)
             .field(
                 "running",
                 &st.running.as_ref().map(|r| (r.generation, r.stop)),
@@ -78,6 +84,7 @@ impl DuckCancel {
             state: Mutex::new(State {
                 generation: 0,
                 cancelled: 0,
+                capped: 0,
                 running: None,
                 shut: false,
             }),
@@ -113,7 +120,27 @@ impl DuckCancel {
         }
     }
 
-    /// Marks `generation` running until `end`; a cancel that already reached it answers here.
+    /// Cuts the latest statement because a settle or close waited out the drain cap. A stop
+    /// that already reached it is kept, so the cut never renames a cancel or a timeout.
+    pub(crate) fn cut_at_cap(&self) {
+        let mut st = self.lock();
+        let latest = st.generation;
+        if st.cancelled == latest {
+            return;
+        }
+        st.capped = st.capped.max(latest);
+        if let Some(r) = st.running.as_mut()
+            && r.generation == latest
+            && r.stop.is_none()
+        {
+            r.stop = Some(Stop::Capped);
+            (r.interrupt)();
+            self.wake.notify_all();
+        }
+    }
+
+    /// Marks `generation` running until `end`; a cancel or cap cut that already reached it
+    /// answers here.
     pub(crate) fn begin(
         &self,
         generation: u64,
@@ -121,6 +148,9 @@ impl DuckCancel {
         interrupt: Interrupt,
     ) -> Result<(), Stop> {
         let mut st = self.lock();
+        if st.capped == generation {
+            return Err(Stop::Capped);
+        }
         if st.cancelled == generation {
             return Err(Stop::Cancelled);
         }

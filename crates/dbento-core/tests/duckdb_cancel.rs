@@ -325,10 +325,13 @@ async fn close_interrupts_a_statement_whose_execute_was_dropped() {
     }
     // close waits out DRAIN_CAP (10 s), then cancels; the worker lets go within a second.
     let started = Instant::now();
-    tokio::time::timeout(Duration::from_secs(15), s.close())
+    let closed = tokio::time::timeout(Duration::from_secs(15), s.close())
         .await
-        .expect("close returns")
-        .unwrap();
+        .expect("close returns");
+    assert!(
+        matches!(closed, Err(ExecuteError::StoppedAtDrainCap)),
+        "{closed:?}"
+    );
     assert!(
         started.elapsed() < Duration::from_secs(12),
         "{:?}",
@@ -338,4 +341,123 @@ async fn close_interrupts_a_statement_whose_execute_was_dropped() {
     let mut o = SessionOptions::default();
     o.force_read_only = true;
     fx.session(o).await.close().await.unwrap();
+}
+
+/// Cancels the session's statement however the test ends, so no spin outlives it.
+struct CancelOnDrop(dbento_core::CancelHandle);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// A session whose drain cap is short enough for a test to cross on purpose.
+async fn capped_session(fx: &crate::support::DuckFixture) -> Session {
+    let mut o = SessionOptions::default();
+    o.bounds.drain = Some(Duration::from_millis(200));
+    fx.session(o).await
+}
+
+/// Starts `sql` and drops its execute while the worker is still on it.
+async fn abandon_execute(s: &mut Session, sql: &str) {
+    let mut script = s.script(sql);
+    let pending = script.next().await.unwrap().unwrap();
+    let gave_up = tokio::time::timeout(
+        Duration::from_millis(200),
+        pending.execute(Limits::default()),
+    )
+    .await;
+    assert!(gave_up.is_err(), "the statement cannot finish in 200 ms");
+}
+
+/// Settles `s`, failing the test if the worker never lets go.
+async fn settled(s: &mut Session) -> Result<(), ExecuteError> {
+    tokio::time::timeout(Duration::from_secs(10), s.settle())
+        .await
+        .expect("settle returns")
+}
+
+#[tokio::test]
+async fn a_dropped_write_cut_at_the_cap_reports_stopped_at_drain_cap_and_closes() {
+    let fx = duckdb_fixture("", "");
+    let mut s = capped_session(&fx).await;
+    let _stop = CancelOnDrop(s.cancel_handle());
+    abandon_execute(&mut s, SPIN_WRITE).await;
+    let r = settled(&mut s).await;
+    assert!(matches!(r, Err(ExecuteError::StoppedAtDrainCap)), "{r:?}");
+    let next = bounded(run(&mut s, "SELECT 1", Limits::default()))
+        .await
+        .remove(0)
+        .err();
+    assert!(
+        matches!(next, Some(ExecuteError::SessionClosed)),
+        "the session stayed open: {next:?}"
+    );
+    drop(s);
+    let spun = fx
+        .scalar("SELECT count(*) FROM duckdb_tables() WHERE table_name = 'spun'")
+        .await;
+    assert_eq!(spun, text("0"));
+}
+
+#[tokio::test]
+async fn a_dropped_write_then_cancelled_reports_cancelled_once() {
+    let fx = duckdb_fixture("", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let stop = CancelOnDrop(s.cancel_handle());
+    abandon_execute(&mut s, SPIN_WRITE).await;
+    stop.0.cancel();
+    let r = settled(&mut s).await;
+    assert!(matches!(r, Err(ExecuteError::Cancelled)), "{r:?}");
+    settled(&mut s).await.unwrap();
+    select_one_works(&mut s).await;
+    s.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_dropped_read_cut_at_the_cap_reports_nothing() {
+    let fx = duckdb_fixture("", "");
+    let mut s = capped_session(&fx).await;
+    let _stop = CancelOnDrop(s.cancel_handle());
+    {
+        // A SELECT does its work in its steps, so its columns may come back first.
+        let mut script = s.script(SPIN);
+        let pending = script.next().await.unwrap().unwrap();
+        let _ = tokio::time::timeout(
+            Duration::from_millis(200),
+            pending.execute(Limits::default()),
+        )
+        .await;
+    }
+    settled(&mut s).await.unwrap();
+    select_one_works(&mut s).await;
+    s.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn introspection_behind_a_cap_cut_write_reads_closed_and_settle_reports_the_cut_once() {
+    let fx = duckdb_fixture("", "");
+    let mut s = capped_session(&fx).await;
+    let _stop = CancelOnDrop(s.cancel_handle());
+    abandon_execute(&mut s, SPIN_WRITE).await;
+    let listed = tokio::time::timeout(Duration::from_secs(10), s.schemas())
+        .await
+        .expect("schemas returns");
+    assert!(
+        matches!(
+            listed,
+            Err(dbento_core::IntrospectError::Execute(
+                ExecuteError::SessionClosed
+            ))
+        ),
+        "{listed:?}"
+    );
+    let r = settled(&mut s).await;
+    assert!(matches!(r, Err(ExecuteError::StoppedAtDrainCap)), "{r:?}");
+    let again = settled(&mut s).await;
+    assert!(
+        !matches!(again, Err(ExecuteError::StoppedAtDrainCap)),
+        "the cut was reported twice"
+    );
 }

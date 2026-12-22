@@ -18,6 +18,9 @@ use rusqlite::{Batch, Connection, ErrorCode, OpenFlags, Row, Statement, params_f
 use tokio::sync::{mpsc, oneshot};
 
 use crate::classify::{counts_rows, sqlite_classification};
+use crate::first_step::{
+    FirstReply, FirstStep, StepFailed, Unreported, fail_first, owe, take_unreported,
+};
 use crate::introspect::{
     ColumnMeta, IntrospectError, RELATION_CAP, Relation, RelationKind, RelationList, RelationRef,
     SchemaInfo, capped, quote_ident,
@@ -87,61 +90,6 @@ impl Ctl {
     }
 }
 
-/// A first step's failure, marked when its statement may write: a dropped caller's write
-/// failure is kept for `settle`, a dropped read's never is.
-struct StepFailed {
-    error: ExecuteError,
-    writes: bool,
-}
-
-impl StepFailed {
-    fn read(error: ExecuteError) -> Self {
-        StepFailed {
-            error,
-            writes: false,
-        }
-    }
-}
-
-/// The worker's answer to `Execute`: the result's columns, or its first step's failure.
-type FirstReply = oneshot::Sender<Result<Vec<ColumnInfo>, StepFailed>>;
-
-/// Answers a first step's failure; a write's failure that nobody is left to read is kept.
-fn fail_first(reply: FirstReply, failed: StepFailed, unreported: &Unreported) {
-    if let Err(Err(StepFailed {
-        error,
-        writes: true,
-    })) = reply.send(Err(failed))
-    {
-        owe(unreported, error);
-    }
-}
-
-/// The execute side of the first step's answer. Dropped before it is read, it closes the
-/// channel first, so the worker's later send fails and keeps the error itself; a write's
-/// failure that arrived before the close is kept here.
-struct FirstStep {
-    wait: oneshot::Receiver<Result<Vec<ColumnInfo>, StepFailed>>,
-    unreported: Unreported,
-    read: bool,
-}
-
-impl Drop for FirstStep {
-    fn drop(&mut self) {
-        if self.read {
-            return;
-        }
-        self.wait.close();
-        if let Ok(Err(StepFailed {
-            error,
-            writes: true,
-        })) = self.wait.try_recv()
-        {
-            owe(&self.unreported, error);
-        }
-    }
-}
-
 pub(crate) enum Event {
     Batch(ResultBatch),
     Done(Outcome),
@@ -202,15 +150,12 @@ impl SqliteCancel {
     }
 }
 
-/// A dropped write's failed commit that no caller has reported; `settle` or `close` does.
-type Unreported = Arc<Mutex<Option<ExecuteError>>>;
-
 /// What stops the running statement, which the connection's one progress handler polls.
 /// Empty between statements, so nothing else is ever interrupted.
 type Armed = Arc<Mutex<Option<Arming>>>;
 
 /// The running statement's stop conditions: a cancel of its generation, its deadline, and
-/// for a read only, its dropped stream. A write is never stopped by a drop.
+/// for a read only, its dropped stream. A write or transaction control is never stopped by a drop.
 struct Arming {
     generation: u64,
     deadline: Option<Instant>,
@@ -226,22 +171,6 @@ impl Arming {
                 .as_ref()
                 .is_some_and(|d| d.load(Ordering::SeqCst))
     }
-}
-
-/// Keeps a dropped write's failure for the session to report, unless an earlier one is kept.
-fn owe(unreported: &Unreported, e: ExecuteError) {
-    unreported
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get_or_insert(e);
-}
-
-/// Takes the dropped write's failed commit no caller has reported yet.
-fn take_unreported(unreported: &Unreported) -> Option<ExecuteError> {
-    unreported
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take()
 }
 
 /// `conn`'s transaction state, published before anything that tells a caller a statement
@@ -273,7 +202,7 @@ pub(crate) struct SqliteScript {
     /// The prepared statement's generation, which `execute` runs it under.
     generation: u64,
     status: TxnCell,
-    /// Where a dropped execute leaves its write's first-step failure.
+    /// Where a dropped execute leaves a write's or transaction control's first-step failure.
     unreported: Unreported,
 }
 
@@ -429,16 +358,7 @@ impl Driver for SqliteDriver {
             parked: false,
             dropped,
         };
-        let mut first = FirstStep {
-            wait,
-            unreported: Arc::clone(&script.unreported),
-            read: false,
-        };
-        let answer = (&mut first.wait).await;
-        first.read = true;
-        let columns = answer
-            .map_err(|_| ExecuteError::SessionClosed)?
-            .map_err(|f| f.error)?;
+        let columns = FirstStep::new(wait, &script.unreported).answer().await?;
         Ok((columns, stream))
     }
 
@@ -904,8 +824,9 @@ fn serve_script(
     (sql, values, ctl): (&str, &ParamValues, &std_mpsc::Receiver<Ctl>),
 ) -> bool {
     let mut batch = Batch::new(conn, sql);
-    // The prepared statement, with whether it reports a row count (see `counts_rows`).
-    let mut current: Option<(Statement<'_>, bool)> = None;
+    // The prepared statement, with whether it reports a row count (see `counts_rows`) and
+    // whether its failure is kept once its caller is gone (see `Control::keeps_failure`).
+    let mut current: Option<(Statement<'_>, bool, bool)> = None;
     // A second batch over the same text prepares ahead, never runs, to find the last
     // statement; `prepared` counts the statements `batch` has handed out.
     let mut scout = Batch::new(conn, sql);
@@ -938,7 +859,11 @@ fn serve_script(
                             prepared += 1;
                             match bind(&mut stmt, body, values) {
                                 Ok(()) => {
-                                    current = Some((stmt, counts_rows(body)));
+                                    // SQLite calls COMMIT, END and RELEASE read-only, yet they
+                                    // can fail.
+                                    let keeps_failure =
+                                        !stmt.readonly() || classification.transaction_control;
+                                    current = Some((stmt, counts_rows(body), keeps_failure));
                                     Some(Ok(Prepared {
                                         sql,
                                         classification,
@@ -979,7 +904,7 @@ fn serve_script(
                 resume,
                 dropped,
             } => match current.take() {
-                Some((mut stmt, counts)) => {
+                Some((mut stmt, counts, keeps_failure)) => {
                     let control = Control {
                         cancel: Arc::clone(cancel),
                         generation,
@@ -990,6 +915,7 @@ fn serve_script(
                         status: status.clone(),
                         armed: Arc::clone(armed),
                         dropped,
+                        keeps_failure,
                     };
                     if run_statement(conn, &mut stmt, limits, control, reply, &events, counts) {
                         return true;
@@ -1137,7 +1063,7 @@ struct Control {
     read_only: bool,
     /// Where a row cut under `OnTruncate::Park` waits for more allowance.
     resume: Option<std_mpsc::Receiver<Option<u64>>>,
-    /// Where a dropped write leaves its failed commit for the session to report.
+    /// Where a dropped write or transaction control leaves its failure for the session to report.
     unreported: Unreported,
     /// Where the statement's end publishes the transaction state.
     status: TxnCell,
@@ -1145,6 +1071,9 @@ struct Control {
     armed: Armed,
     /// Raised when the statement's stream is dropped.
     dropped: Arc<AtomicBool>,
+    /// Whether the statement may write or controls the transaction: its failure is then kept
+    /// for settle or close when its caller is gone, and a drop never stops it.
+    keeps_failure: bool,
 }
 
 impl Control {
@@ -1184,17 +1113,17 @@ fn run_statement(
     if control.cancel.hits(control.generation) {
         let failed = StepFailed {
             error: ExecuteError::Cancelled,
-            writes: !stmt.readonly(),
+            keeps_failure: control.keeps_failure,
         };
         fail_first(reply, failed, &control.unreported);
         return false;
     }
     let arm = |value| *control.armed.lock().unwrap_or_else(PoisonError::into_inner) = value;
-    // Only a read may be stopped by its dropped stream; a write steps on to its commit.
+    // Only a read may be stopped by its dropped stream; a write or transaction control steps on.
     arm(Some(Arming {
         generation: control.generation,
         deadline: control.deadline,
-        dropped: stmt.readonly().then(|| Arc::clone(&control.dropped)),
+        dropped: (!control.keeps_failure).then(|| Arc::clone(&control.dropped)),
     }));
     let Streamed {
         truncated,
@@ -1225,7 +1154,7 @@ fn stream_rows(
     counts: bool,
 ) -> Streamed {
     let mut ncols = stmt.column_count();
-    let writes = !stmt.readonly();
+    let keeps_failure = control.keeps_failure;
     let changes_before = conn.total_changes();
     let mut reply = Some(reply);
     let mut builder = BatchBuilder::new(ncols);
@@ -1248,7 +1177,7 @@ fn stream_rows(
                         control.status.publish(conn_state(conn));
                         let failed = StepFailed {
                             error: control.map_error(e),
-                            writes,
+                            keeps_failure,
                         };
                         fail_first(r, failed, &control.unreported);
                         return Streamed {
@@ -1269,7 +1198,7 @@ fn stream_rows(
             match step {
                 // A read interrupted because its stream is gone was abandoned, not failed.
                 Err(e)
-                    if !writes
+                    if !keeps_failure
                         && control.dropped.load(Ordering::SeqCst)
                         && e.sqlite_error_code() == Some(ErrorCode::OperationInterrupted) =>
                 {
@@ -1319,7 +1248,7 @@ fn stream_rows(
                     if truncated_by.is_some() {
                         // A reset would swallow a write's failed commit, such as a deferred
                         // key check, so the write steps to its end and reports it.
-                        if writes {
+                        if keeps_failure {
                             failure = finish_write(&mut rows).err().map(|e| control.map_error(e));
                         }
                         break;
@@ -1348,7 +1277,7 @@ fn stream_rows(
         // A dropped stream's reset would swallow a write's failed commit too, so the write
         // steps to its end and leaves the failure for the session's next settle or close.
         if abandoned
-            && writes
+            && keeps_failure
             && let Err(e) = finish_write(&mut rows)
         {
             owe(&control.unreported, control.map_error(e));
@@ -1394,8 +1323,8 @@ fn stream_rows(
             consumed_capacity: None,
         }),
     });
-    // A write's failure whose stream went while it stepped would be lost, so it is kept.
-    if writes && let Err(mpsc::error::SendError(Event::Failed(e))) = end {
+    // A kept failure whose stream went while it stepped would be lost, so it is owed.
+    if keeps_failure && let Err(mpsc::error::SendError(Event::Failed(e))) = end {
         owe(&control.unreported, e);
     }
     Streamed {
@@ -1592,6 +1521,7 @@ mod cancel_tests {
             status: TxnCell::new(TxnState::Idle),
             armed: Armed::default(),
             dropped: Arc::new(AtomicBool::new(false)),
+            keeps_failure: false,
         }
     }
 
