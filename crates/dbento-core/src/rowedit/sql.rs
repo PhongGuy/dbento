@@ -171,10 +171,22 @@ fn guarded_values(dialect: Dialect, expected: &[(String, SortValue)]) -> Vec<Sor
 
 /// The batch as literal SQL, one `;`-terminated statement per line, for preview and copy.
 pub fn render_sql(batch: &EditBatch) -> String {
+    render_sql_loaded(batch, &[])
+}
+
+/// The batch as `render_sql` writes it, except that on SQLite an Insert value or Update SET
+/// value whose column `loaded` holds a `SortValue::Number` and whose text is a canonical
+/// SQLite number is written bare, so the copied statement stores the class the cell was
+/// loaded in.
+pub fn render_sql_loaded(batch: &EditBatch, loaded: &[(String, SortValue)]) -> String {
     batch
         .changes()
         .iter()
-        .map(|c| Gen::new(batch, false).change(c) + ";")
+        .map(|c| {
+            let mut g = Gen::new(batch, false);
+            g.loaded = loaded;
+            g.change(c) + ";"
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -218,6 +230,8 @@ struct Gen<'a> {
     batch: &'a EditBatch,
     bind: bool,
     params: Vec<Param>,
+    /// The values a copied row was loaded with; empty for every write and plain preview.
+    loaded: &'a [(String, SortValue)],
 }
 
 impl<'a> Gen<'a> {
@@ -226,6 +240,7 @@ impl<'a> Gen<'a> {
             batch,
             bind,
             params: Vec::new(),
+            loaded: &[],
         }
     }
 
@@ -255,7 +270,10 @@ impl<'a> Gen<'a> {
                 let set = set
                     .iter()
                     .map(|(c, v)| {
-                        let value = match self.number_set(c, v, expected) {
+                        let number = self
+                            .number_set(c, v, self.loaded)
+                            .or_else(|| self.number_set(c, v, expected));
+                        let value = match number {
                             Some(n) => self.param(c, Param::Number(n)),
                             None => self.value(c, v),
                         };
@@ -286,7 +304,10 @@ impl<'a> Gen<'a> {
                     .join(", ");
                 let vals = given
                     .iter()
-                    .map(|(c, v)| self.value(c, v))
+                    .map(|(c, v)| match self.number_set(c, v, self.loaded) {
+                        Some(n) => self.param(c, Param::Number(n)),
+                        None => self.value(c, v),
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!("INSERT INTO {rel} ({cols}) VALUES ({vals})")
@@ -463,18 +484,19 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// A SQLite SET value that writes back as a number: the cell loaded one and the text is
-    /// a number SQLite stores as written, so an untyped, BLOB or ANY column keeps its class.
+    /// A SQLite value that writes back as a number: `loaded` holds a number for the column and
+    /// the text is a number SQLite stores as written, so an untyped, BLOB or ANY column keeps
+    /// its class.
     fn number_set(
         &self,
         column: &str,
         value: &EditValue,
-        expected: &[(String, SortValue)],
+        loaded: &[(String, SortValue)],
     ) -> Option<String> {
         let EditValue::Text(t) = value else {
             return None;
         };
-        let loaded_number = expected
+        let loaded_number = loaded
             .iter()
             .any(|(c, v)| c == column && matches!(v, SortValue::Number(_)));
         (self.dialect() == Dialect::Sqlite && loaded_number && crate::sqlite::canonical_number(t))

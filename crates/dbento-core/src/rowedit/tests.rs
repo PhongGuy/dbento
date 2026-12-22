@@ -2048,3 +2048,173 @@ fn sqlite_affinity_follows_the_rules_in_sqlite_order() {
         assert_eq!(sqlite_affinity(decl), want, "{decl:?}");
     }
 }
+
+// A SQLite table whose `a` is untyped, `b` BLOB-declared and `c` ANY, so none converts text.
+fn copy_lite() -> EditTarget {
+    EditTarget::new(
+        RelationRef::new("main", "cp"),
+        Engine::Sqlite,
+        vec![
+            col("a", "", true, None),
+            col("b", "BLOB", true, None),
+            col("c", "ANY", true, None),
+            col("x", "TEXT", true, None),
+        ],
+        strings(&["a"]),
+        vec![],
+        false,
+    )
+}
+
+fn insert(target: EditTarget, values: &[(&str, EditValue)]) -> EditBatch {
+    batch(
+        target,
+        vec![Change::Insert {
+            values: pairs(values),
+        }],
+    )
+}
+
+#[test]
+fn a_copied_sqlite_insert_writes_a_loaded_number_bare() {
+    for column in ["a", "b", "c"] {
+        let b = insert(copy_lite(), &[(column, t("6"))]);
+        assert_eq!(
+            render_sql_loaded(&b, &ex(&[(column, num("6"))])),
+            format!("INSERT INTO main.cp ({column}) VALUES (6);"),
+            "{column}"
+        );
+        assert_eq!(
+            render_sql_loaded(&b, &ex(&[(column, text("6"))])),
+            format!("INSERT INTO main.cp ({column}) VALUES ('6');"),
+            "{column}"
+        );
+    }
+}
+
+#[test]
+fn a_copied_sqlite_update_sets_a_loaded_number_bare() {
+    for column in ["a", "b", "c"] {
+        let b = batch(
+            copy_lite(),
+            vec![Change::Update {
+                key: typed(&[("a", num("1"))]),
+                set: pairs(&[(column, t("6")), ("x", t("y"))]),
+                expected: vec![],
+            }],
+        );
+        assert_eq!(
+            render_sql_loaded(&b, &ex(&[(column, num("5")), ("x", text("z"))])),
+            format!("UPDATE main.cp SET {column} = 6, x = 'y' WHERE a = 1;"),
+            "{column}"
+        );
+        assert_eq!(
+            render_sql_loaded(&b, &ex(&[(column, text("5"))])),
+            format!("UPDATE main.cp SET {column} = '6', x = 'y' WHERE a = 1;"),
+            "{column}"
+        );
+    }
+}
+
+#[test]
+fn a_copied_sqlite_value_that_is_not_a_canonical_number_stays_quoted() {
+    for shown in ["06", "1.50", " 6", "1e3", "abc"] {
+        let b = insert(copy_lite(), &[("a", t(shown))]);
+        assert_eq!(
+            render_sql_loaded(&b, &ex(&[("a", num("6"))])),
+            format!("INSERT INTO main.cp (a) VALUES ('{shown}');"),
+            "{shown:?}"
+        );
+    }
+}
+
+#[test]
+fn a_copied_null_or_bytes_ignores_the_loaded_class() {
+    let b = insert(
+        copy_lite(),
+        &[("a", EditValue::Null), ("b", EditValue::Bytes(vec![0x0a]))],
+    );
+    assert_eq!(
+        render_sql_loaded(&b, &ex(&[("a", num("6")), ("b", num("6"))])),
+        "INSERT INTO main.cp (a, b) VALUES (NULL, X'0a');"
+    );
+}
+
+#[test]
+fn copying_with_nothing_loaded_renders_as_render_sql() {
+    let cases = [
+        (
+            untyped_lite(),
+            "tag",
+            typed(&[("id", num("1")), ("tag", text("k")), ("u", text("a"))]),
+        ),
+        (pg(), "id", key(&[("id", t("5"))])),
+        (my(), "id", key(&[("id", t("5"))])),
+    ];
+    for (target, column, row) in cases {
+        let changes = [
+            Change::Insert {
+                values: pairs(&[(column, t("6"))]),
+            },
+            Change::Update {
+                key: row.clone(),
+                set: pairs(&[(column, t("6"))]),
+                expected: vec![],
+            },
+            Change::Delete {
+                key: row,
+                expected: vec![],
+            },
+        ];
+        for change in changes {
+            let b = batch(target.clone(), vec![change]);
+            assert_eq!(
+                render_sql_loaded(&b, &[]),
+                render_sql(&b),
+                "{:?}",
+                target.engine()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_loaded_number_never_changes_copied_postgres_or_mysql_sql() {
+    for target in [pg(), my()] {
+        let b = batch(
+            target.clone(),
+            vec![
+                Change::Insert {
+                    values: pairs(&[("id", t("6"))]),
+                },
+                Change::Update {
+                    key: key(&[("id", t("5"))]),
+                    set: pairs(&[("id", t("6"))]),
+                    expected: vec![],
+                },
+            ],
+        );
+        assert_eq!(
+            render_sql_loaded(&b, &ex(&[("id", num("5"))])),
+            render_sql(&b),
+            "{:?}",
+            target.engine()
+        );
+    }
+}
+
+#[test]
+fn a_copied_sqlite_insert_stores_the_loaded_class() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE cp (a, b BLOB, c ANY, x TEXT)")
+        .unwrap();
+    let b = insert(copy_lite(), &[("a", t("6")), ("b", t("1.5"))]);
+    let sql = render_sql_loaded(&b, &ex(&[("a", num("6")), ("b", num("1.5"))]));
+    db.execute_batch(&sql).unwrap();
+    let classes: (String, String) = db
+        .query_row("SELECT typeof(a), typeof(b) FROM cp", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(classes, ("integer".to_owned(), "real".to_owned()));
+}

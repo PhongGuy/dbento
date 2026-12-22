@@ -242,7 +242,7 @@ pub use rowedit::{
     Applied, ApplyError, BatchError, Browse, BrowseError, Change, ChangeOutcome, EditBatch,
     EditColumn, EditTarget, EditValue, Keyset, NotEditable, RereadError, RowKey, Sort, SortValue,
     apply, apply_with, browse_count_sql, browse_sql, check_filter, key_filter, keyset_fits,
-    keyset_refusal, referencing_filter, render_sql, reread,
+    keyset_refusal, referencing_filter, render_sql, render_sql_loaded, reread,
 };
 
 pub mod import;
