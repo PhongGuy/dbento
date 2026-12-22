@@ -78,3 +78,20 @@ async fn keys_that_cannot_be_null_order_without_nulls_first() {
         assert!(!sql.contains("NULLS"), "{table}: {sql}");
     }
 }
+
+#[tokio::test]
+async fn a_without_rowid_key_keeps_its_browse_text() {
+    let fx = sqlite_fixture(
+        "CREATE TABLE wr(a INT, b TEXT, v INTEGER, PRIMARY KEY (a, b)) WITHOUT ROWID;",
+        "",
+    );
+    let t = fx.target("wr").await;
+    assert_eq!(
+        browse_sql(&t, &Browse::default()).unwrap(),
+        "SELECT *\nFROM main.wr\nORDER BY a ASC, b ASC"
+    );
+    assert_eq!(
+        browse_sql(&t, &Browse::new(None, Some(Sort::new("a", true)))).unwrap(),
+        "SELECT *\nFROM main.wr\nORDER BY a DESC, b DESC"
+    );
+}
