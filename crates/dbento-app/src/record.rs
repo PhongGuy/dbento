@@ -4,6 +4,7 @@
 
 use dbento_core::{
     CellRef, ColumnInfo, EditValue, Engine, FkDirection, RelationRef, SortValue, key_filter,
+    referencing_filter,
 };
 
 use crate::copy::cell_copy;
@@ -210,7 +211,8 @@ pub struct RefLink {
     pub relation: RelationRef,
     /// The far table's key columns with this row's loaded values.
     pub key: Vec<(String, EditValue)>,
-    /// `key_filter` on the target's engine; None with a NULL or unsupported value.
+    /// `key_filter` on the target's engine for an outgoing link, `referencing_filter` with this
+    /// row's column types for an incoming one; None with a NULL or unsupported value.
     pub filter: Option<String>,
 }
 
@@ -258,13 +260,36 @@ pub fn references(m: &TabModel, at: GridRow) -> Vec<RefLink> {
                 .zip(near)
                 .map(|(far, near)| {
                     let (value, part) = loaded(near);
-                    ((far.clone(), value), part.map(|p| (far.clone(), p)))
+                    (
+                        (far.clone(), value),
+                        part.map(|p| (far.clone(), p, near.as_str())),
+                    )
                 })
                 .unzip();
-            let filter = parts
-                .into_iter()
-                .collect::<Option<Vec<_>>>()
-                .and_then(|parts| key_filter(engine, &parts));
+            let parts = parts.into_iter().collect::<Option<Vec<_>>>();
+            // An incoming link browses the children of this row, so this row's column type is
+            // the parent's, whose affinity SQLite applies to each child value; unknown is none.
+            let filter = parts.and_then(|parts| {
+                if fk.direction() == FkDirection::Incoming {
+                    let typed: Vec<_> = parts
+                        .into_iter()
+                        .map(|(far, part, near)| {
+                            let decl = state
+                                .target()
+                                .column(near)
+                                .map_or("", |c| c.meta().type_name());
+                            (far, part, decl.to_owned())
+                        })
+                        .collect();
+                    referencing_filter(engine, &typed)
+                } else {
+                    let plain: Vec<_> = parts
+                        .into_iter()
+                        .map(|(far, part, _)| (far, part))
+                        .collect();
+                    key_filter(engine, &plain)
+                }
+            });
             RefLink {
                 direction: fk.direction(),
                 relation: fk.other().clone(),
