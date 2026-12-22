@@ -174,6 +174,23 @@ mod mysql {
     }
 
     #[tokio::test]
+    async fn closing_after_a_dropped_write_without_a_settle_reports_session_closed() {
+        for (label, fx) in my_fixtures("").await {
+            let s = dropped_behind_a_holder(&label, &fx, "ROLLBACK").await;
+            let c = closed(s).await;
+            assert!(
+                matches!(c, Err(ExecuteError::SessionClosed)),
+                "{label}: {c:?}"
+            );
+            assert_eq!(
+                fx.db.scalar("SELECT v FROM t").await.as_deref(),
+                Some("session"),
+                "{label}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_dropped_write_that_succeeds_reports_session_closed_and_keeps_its_row() {
         for (label, fx) in my_fixtures("").await {
             let s = dropped_behind_a_holder(&label, &fx, "ROLLBACK").await;
@@ -276,7 +293,7 @@ mod surrealdb {
     async fn a_dropped_write_that_succeeds_settles_ok_and_its_record_is_kept() {
         let db = surreal_db().await;
         let mut s = sr_root(&db, "", SessionOptions::default()).await;
-        abandon(&mut s, "{ SLEEP 1s; CREATE t:1 SET v = 'session'; }").await;
+        abandon(&mut s, "{ SLEEP 3s; CREATE t:1 SET v = 'session'; }").await;
         settled(&mut s).await.unwrap();
         // The next statement queues behind the dropped one, so it sees that write's end.
         assert_eq!(
@@ -412,6 +429,17 @@ mod libsql {
             text("0")
         );
         closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_after_a_write_dropped_after_its_head_that_fails_reports_its_error() {
+        let fx = lq("").await;
+        fx.exec("DROP TABLE IF EXISTS dropped_closes; CREATE TABLE dropped_closes(n INTEGER CHECK (n < 0))")
+            .await;
+        let s = dropped_after_the_head(&fx, "dropped_closes").await;
+        let c = closed(s).await;
+        assert!(matches!(c, Err(ExecuteError::Database { .. })), "{c:?}");
+        assert_eq!(fx.text("SELECT count(*) FROM dropped_closes").await, "0");
     }
 
     #[tokio::test]
