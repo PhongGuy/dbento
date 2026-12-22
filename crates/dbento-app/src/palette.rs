@@ -209,6 +209,8 @@ pub enum PaletteCommand {
     NewTab,
     /// Closes the active tab.
     CloseTab,
+    /// Drops the results of every other query tab.
+    CloseOtherResults,
     /// Saves the active tab's query.
     SaveQuery,
     /// Runs the statement at the caret.
@@ -261,9 +263,10 @@ pub enum PaletteCommand {
 
 impl PaletteCommand {
     /// Every command, in the order the Commands group lists them.
-    pub const ALL: [PaletteCommand; 26] = [
+    pub const ALL: [PaletteCommand; 27] = [
         Self::NewTab,
         Self::CloseTab,
+        Self::CloseOtherResults,
         Self::SaveQuery,
         Self::RunStatement,
         Self::RunAll,
@@ -300,6 +303,7 @@ impl PaletteCommand {
         match self {
             Self::NewTab => "New tab",
             Self::CloseTab => "Close tab",
+            Self::CloseOtherResults => "Close other results",
             Self::SaveQuery => "Save query",
             Self::RunStatement => "Run statement",
             Self::RunAll => "Run all",
@@ -327,8 +331,8 @@ impl PaletteCommand {
         }
     }
 
-    /// The keymap action it stands for; None for `KeyboardShortcuts`, the team commands
-    /// and the two shell command ones.
+    /// The keymap action it stands for; None for `KeyboardShortcuts`, `CloseOtherResults`,
+    /// the team commands and the two shell command ones.
     pub fn action(self) -> Option<Box<dyn Action>> {
         Some(match self {
             Self::NewTab => Box::new(keymap::NewTab),
@@ -353,6 +357,7 @@ impl PaletteCommand {
             Self::OpenSettings => Box::new(keymap::OpenSettings),
             Self::CheckForUpdates => Box::new(keymap::CheckForUpdates),
             Self::KeyboardShortcuts
+            | Self::CloseOtherResults
             | Self::JoinTeamWorkspace
             | Self::TeamSignOut
             | Self::InstallShellCommand

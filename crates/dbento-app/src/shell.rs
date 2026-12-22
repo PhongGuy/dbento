@@ -2818,6 +2818,7 @@ impl Shell {
                     self.close_tab_at(ix, window, cx);
                 }
             }
+            C::CloseOtherResults => self.drop_other_results(self.active, window, cx),
             C::SaveQuery => self.save_active(window, cx),
             C::NewConnection => self.new_connection(window, cx),
             C::ReloadWorkspace => self.reload_workspace(window, cx),
@@ -9397,6 +9398,15 @@ fn tab_menu(menu: PopupMenu, weak: &WeakEntity<Shell>, cx: &mut App) -> PopupMen
         .item(
             row("tab-menu-close-others", None, "Close others", None)
                 .on_click(act(|s, ix, w, cx| s.close_tabs_except(Some(ix), w, cx))),
+        )
+        .item(
+            row(
+                "tab-menu-close-other-results",
+                None,
+                "Close other results",
+                None,
+            )
+            .on_click(act(|s, ix, w, cx| s.drop_other_results(Some(ix), w, cx))),
         )
         .item(
             row("tab-menu-close-all", None, "Close all", None)
