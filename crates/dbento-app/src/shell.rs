@@ -3385,15 +3385,15 @@ impl Shell {
     }
 
     /// Drops the results of every tab but `keep` (all with None), keeping each tab, its SQL
-    /// and session. A tab that is busy or holds work keeps its results, and one notice then
-    /// names each such tab with its reason.
+    /// and history. A parked read is ended with its session; a tab that is busy or holds work
+    /// keeps its results, and one notice then names each such tab with its reason.
     pub fn drop_other_results(
         &mut self,
         keep: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut kept = Vec::new();
+        let (mut kept, mut closings) = (Vec::new(), Vec::new());
         for (ix, tab) in self.tabs.iter().enumerate() {
             if Some(ix) == keep {
                 continue;
@@ -3407,10 +3407,21 @@ impl Shell {
             );
             if let Some(reason) = reason {
                 kept.push((tab.read(cx).title(), reason));
-            } else if model.update(cx, |m, cx| m.drop_results(cx)) {
+                continue;
+            }
+            // A parked read is ended first, as closing the tab would, its closing kept to drain.
+            let m = model.read(cx);
+            if m.paused().is_some() || m.parked_at_cap().is_some() {
+                let closing = model.update(cx, |m, cx| m.disconnect(cx));
+                closings.push(closing);
+            }
+            if model.update(cx, |m, cx| m.drop_results(cx)) {
                 let pane = tab.read(cx).results_pane().clone();
                 pane.update(cx, |p, cx| p.reset_dropped(window, cx));
             }
+        }
+        for closing in closings {
+            self.keep_closing(closing.wait(), cx);
         }
         if let Some(text) = kept_results_notice(&kept) {
             let kind = ui::NoticeKind::Info;

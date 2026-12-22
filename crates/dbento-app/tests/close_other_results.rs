@@ -4,7 +4,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::support::{
-    LONG, MANY, Opened, click_id, label_of, launched, opened, present, wait_real,
+    LONG, MANY, Opened, click_id, init_tokio, label_of, launched, opened, pg_spec, present,
+    wait_real,
 };
 use dbento_app::query_tab::QueryTab;
 use dbento_app::results_pane::ResultView;
@@ -263,4 +264,65 @@ fn a_dropped_plan_or_record_view_shows_the_empty_grid(cx: &mut TestAppContext) {
         "the grid, as before any run"
     );
     assert!(!present(cx, o.win, "statement-list"), "no result tabs");
+}
+
+/// 100,000 rows: more than one read-ahead batch, so the stream parks.
+const HUGE: &str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 100000) SELECT x FROM r";
+fn parked(cx: &mut TestAppContext, m: &Entity<TabModel>) {
+    wait_real(cx, "a parked stream", |cx| {
+        m.read_with(cx, |m, _| holds_stream(m))
+    });
+}
+fn holds_stream(m: &TabModel) -> bool {
+    !m.running() && (m.paused().is_some() || m.parked_at_cap().is_some())
+}
+
+#[gpui_kit::test]
+fn a_parked_read_is_ended_and_dropped(cx: &mut TestAppContext) {
+    for extra in ["read_only = true", ""] {
+        let o = opened(cx, "", extra, 0);
+        o.run(cx, HUGE);
+        let m = o.model(cx);
+        parked(cx, &m);
+        let before = total(cx, &o);
+        assert!(before > 0);
+        click_id(cx, o.win, "tab-new");
+        drop_others(cx, &o, 1);
+        m.read_with(cx, |m, _| {
+            assert!(m.results().is_empty(), "{extra:?}");
+            assert!(
+                !holds_stream(m) && !m.running(),
+                "{extra:?} the stream ended"
+            );
+        });
+        assert_eq!(total(cx, &o), 0, "{extra:?}");
+        assert_eq!(sql(cx, &o, 0), HUGE, "{extra:?}");
+        assert!(!present(cx, o.win, "notice"), "{extra:?} nothing was kept");
+    }
+}
+
+#[gpui_kit::test]
+fn a_parked_read_on_a_session_whose_settings_changed_is_kept(cx: &mut TestAppContext) {
+    init_tokio(cx);
+    let rt = cx.update(|cx| dbento_app::tokio_bridge::handle(cx));
+    let _enter = rt.enter();
+    let (_db, _dir, spec) = rt.block_on(pg_spec(""));
+    let m = cx.new(|_| TabModel::new(spec));
+    m.update(cx, |m, cx| {
+        m.run("SET TIME ZONE 'Pacific/Chatham'".into(), cx)
+    });
+    wait_real(cx, "the SET", |cx| {
+        m.read_with(cx, |m, _| {
+            !m.running() && m.results().first().is_some_and(|r| r.store.end().is_some())
+        })
+    });
+    m.update(cx, |m, cx| {
+        m.run("SELECT x FROM generate_series(1, 100000) AS x".into(), cx)
+    });
+    parked(cx, &m);
+    m.update(cx, |m, cx| {
+        assert_eq!(m.drop_refusal(), Some("session settings changed"));
+        assert!(!m.drop_results(cx));
+        assert!(!m.results().is_empty() && holds_stream(m));
+    });
 }
