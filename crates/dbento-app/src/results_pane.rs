@@ -1596,7 +1596,7 @@ impl ResultsPane {
     }
 
     /// Returns the pane to how it stood before any run once the model dropped its results:
-    /// the grid view, unfocused, with the deferred filter back in its input.
+    /// the grid view, with the deferred filter back in its input. Focus is left where it is.
     pub fn reset_dropped(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.view = ResultView::Grid;
         self.reset_filter(window, cx);

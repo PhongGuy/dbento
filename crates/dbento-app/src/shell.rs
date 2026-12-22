@@ -3393,7 +3393,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (mut kept, mut closings) = (Vec::new(), Vec::new());
+        let (mut kept, mut ended, mut closings) = (Vec::new(), Vec::new(), Vec::new());
         for (ix, tab) in self.tabs.iter().enumerate() {
             if Some(ix) == keep {
                 continue;
@@ -3414,6 +3414,7 @@ impl Shell {
             if m.paused().is_some() || m.parked_at_cap().is_some() {
                 let closing = model.update(cx, |m, cx| m.disconnect(cx));
                 closings.push(closing);
+                ended.push(tab.read(cx).title());
             }
             if model.update(cx, |m, cx| m.drop_results(cx)) {
                 let pane = tab.read(cx).results_pane().clone();
@@ -3423,7 +3424,7 @@ impl Shell {
         for closing in closings {
             self.keep_closing(closing.wait(), cx);
         }
-        if let Some(text) = kept_results_notice(&kept) {
+        if let Some(text) = kept_results_notice(&kept, &ended) {
             let kind = ui::NoticeKind::Info;
             ui::notice(window, cx, ui::Notice { text, kind });
         }
@@ -9571,15 +9572,24 @@ fn kept_reason(
         .or((drafts > 0).then_some("unsaved value edits"))
 }
 
-// The notice naming each tab whose results were kept with its reason; None when none was.
-fn kept_results_notice(kept: &[(String, &str)]) -> Option<String> {
-    let named: Vec<String> = kept.iter().map(|(t, why)| format!("{t} ({why})")).collect();
-    let list = match named.as_slice() {
-        [] => return None,
-        [one] => one.clone(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+// The notice naming each tab whose results were kept with its reason, then each tab whose
+// open result was ended, since its session reconnects; None when there is neither.
+fn kept_results_notice(kept: &[(String, &str)], ended: &[String]) -> Option<String> {
+    let list = |names: &[String]| match names {
+        [] => None,
+        [one] => Some(one.clone()),
+        [rest @ .., last] => Some(format!("{} and {last}", rest.join(", "))),
     };
-    Some(format!("Kept the results of {list}."))
+    let named: Vec<String> = kept.iter().map(|(t, why)| format!("{t} ({why})")).collect();
+    let kept = list(&named).map(|l| format!("Kept the results of {l}."));
+    let ended = list(ended).map(|l| match ended.len() {
+        1 => format!("Ended the open result of {l}; it reconnects on its next run."),
+        _ => format!("Ended the open results of {l}; they reconnect on their next run."),
+    });
+    match (kept, ended) {
+        (Some(k), Some(e)) => Some(format!("{k} {e}")),
+        (k, e) => k.or(e),
+    }
 }
 
 // The question's sentence naming the downloads `action` cancels, each file name escaped: both
@@ -9993,7 +10003,7 @@ mod tests {
 
     #[test]
     fn the_kept_notice_names_every_kept_tab() {
-        assert_eq!(kept_results_notice(&[]), None);
+        assert_eq!(kept_results_notice(&[], &[]), None);
         let kept = |n: usize| {
             [
                 ("A", "running"),
@@ -10005,16 +10015,37 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            kept_results_notice(&kept(1)).as_deref(),
+            kept_results_notice(&kept(1), &[]).as_deref(),
             Some("Kept the results of A (running).")
         );
         assert_eq!(
-            kept_results_notice(&kept(2)).as_deref(),
+            kept_results_notice(&kept(2), &[]).as_deref(),
             Some("Kept the results of A (running) and B (staged edits).")
         );
         assert_eq!(
-            kept_results_notice(&kept(3)).as_deref(),
+            kept_results_notice(&kept(3), &[]).as_deref(),
             Some("Kept the results of A (running), B (staged edits) and C (open transaction).")
+        );
+    }
+
+    #[test]
+    fn the_notice_names_the_tabs_whose_open_result_was_ended() {
+        let names = |n: &[&str]| n.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            kept_results_notice(&[], &names(&["D"])).as_deref(),
+            Some("Ended the open result of D; it reconnects on its next run.")
+        );
+        assert_eq!(
+            kept_results_notice(&[], &names(&["D", "E", "F"])).as_deref(),
+            Some("Ended the open results of D, E and F; they reconnect on their next run.")
+        );
+        let kept = [("A".to_owned(), "running")];
+        assert_eq!(
+            kept_results_notice(&kept, &names(&["D", "E"])).as_deref(),
+            Some(
+                "Kept the results of A (running). \
+                 Ended the open results of D and E; they reconnect on their next run."
+            )
         );
     }
 

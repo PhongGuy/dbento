@@ -297,7 +297,11 @@ fn a_parked_read_is_ended_and_dropped(cx: &mut TestAppContext) {
         });
         assert_eq!(total(cx, &o), 0, "{extra:?}");
         assert_eq!(sql(cx, &o, 0), HUGE, "{extra:?}");
-        assert!(!present(cx, o.win, "notice"), "{extra:?} nothing was kept");
+        let want = format!(
+            "Ended the open result of {}; it reconnects on its next run.",
+            title(cx, &o, 0)
+        );
+        assert_eq!(label_of(cx, o.win, "notice"), Some(want), "{extra:?}");
     }
 }
 
