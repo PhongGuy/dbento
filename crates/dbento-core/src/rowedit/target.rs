@@ -73,20 +73,12 @@ impl EditColumn {
     }
 
     /// The column with its key part declared DESC in the primary key index set to `on`.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the SQLite NULL-key browse order reads it next")
-    )]
     pub(crate) fn with_key_desc(mut self, on: bool) -> Self {
         self.key_desc = on;
         self
     }
 
     /// Whether the column's part of the primary key index is declared DESC.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the SQLite NULL-key browse order reads it next")
-    )]
     pub(crate) fn key_desc(&self) -> bool {
         self.key_desc
     }
@@ -249,10 +241,6 @@ impl EditTarget {
     /// The rowid alias that breaks ties between NULL keys: Some on a SQLite target with a stable key
     /// where some key column is nullable, no key column has `key_binary`, and one of `rowid`,
     /// `_rowid_`, `oid` (first wins) matches no column name, compared without regard to case.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the SQLite NULL-key browse order reads it next")
-    )]
     pub(crate) fn row_tiebreak(&self) -> Option<&'static str> {
         // A keyless table's identity is the rowid itself, not a column, so it never gates in.
         let keys = || self.identity.iter().filter_map(|k| self.column(k));
@@ -273,10 +261,6 @@ impl EditTarget {
 
     /// The rowid term's direction in a browse running `descending`: "ASC" when `descending`
     /// equals the leading key column's `key_desc`, else "DESC", so the key index walks it in order.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the SQLite NULL-key browse order reads it next")
-    )]
     pub(crate) fn row_dir(&self, descending: bool) -> &'static str {
         let leading_desc = self
             .identity
@@ -468,15 +452,15 @@ pub(crate) async fn sqlite_edit_target(
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let loose = if kind == "table" {
-                loose_key_columns(c, &schema, &name)?
+            let (loose, desc) = if kind == "table" {
+                key_parts(c, &schema, &name)?
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
-            Ok(Some((kind, name, writable, loose)))
+            Ok(Some((kind, name, writable, loose, desc)))
         })
         .await?;
-    let Some((kind, name, writable, loose)) = found else {
+    let Some((kind, name, writable, loose, desc)) = found else {
         return Err(missing(rel));
     };
     let rel = &RelationRef::new(rel.schema(), name);
@@ -495,7 +479,8 @@ pub(crate) async fn sqlite_edit_target(
         .into_iter()
         .map(|c| {
             let on = loose.iter().any(|n| n == c.name());
-            c.with_key_binary(on)
+            let down = desc.iter().any(|n| n == c.name());
+            c.with_key_binary(on).with_key_desc(down)
         })
         .collect();
 
@@ -524,26 +509,35 @@ pub(crate) async fn sqlite_edit_target(
     ))
 }
 
-/// The primary key columns of a SQLite table whose own collation may equate values the key keeps
-/// apart: not BINARY, and some key part on the column has another collation. A rowid alias has
+/// Two lists of a SQLite table's primary key columns, read from its key index: first those whose
+/// own collation may equate values the key keeps apart (not BINARY, and some key part on the
+/// column has another collation), then those whose key part is declared DESC. A rowid alias has
 /// no key index, so it is never listed.
-fn loose_key_columns(
+fn key_parts(
     c: &rusqlite::Connection,
     schema: &str,
     table: &str,
-) -> rusqlite::Result<Vec<String>> {
+) -> rusqlite::Result<(Vec<String>, Vec<String>)> {
     let parts = c
         .prepare(
-            "SELECT part.name, part.coll FROM pragma_index_list(?1, ?2) AS list \
+            "SELECT part.name, part.coll, part.desc FROM pragma_index_list(?1, ?2) AS list \
              JOIN pragma_index_xinfo(list.name, ?2) AS part \
              WHERE list.origin = 'pk' AND part.key = 1",
         )?
         .query_map([table, schema], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, bool>(2)?,
+            ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut loose = Vec::new();
-    for (column, key_collation) in parts {
+    let mut desc = Vec::new();
+    for (column, key_collation, down) in parts {
+        if down {
+            desc.push(column.clone());
+        }
         let (_, collation, ..) = c.column_metadata(Some(schema), table, &column)?;
         let collation = collation.as_deref().unwrap_or(c"BINARY").to_bytes();
         if !collation.eq_ignore_ascii_case(b"BINARY")
@@ -552,7 +546,7 @@ fn loose_key_columns(
             loose.push(column);
         }
     }
-    Ok(loose)
+    Ok((loose, desc))
 }
 
 /// Joins `Driver::columns` with the per-column `(name, cast type, editable)` read alongside

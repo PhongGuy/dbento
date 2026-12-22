@@ -963,15 +963,18 @@ fn a_descending_sqlite_tiebreak_puts_null_keys_first() {
     let t = lite_keyed(&[("k", true)]);
     assert_eq!(
         order_of(&t, &sorted_on("v", true)),
-        "v DESC, k DESC NULLS FIRST"
+        "v DESC, k DESC NULLS FIRST, rowid DESC"
     );
     assert_eq!(
         sql(&t, &after("v", true, num("1"), &[("k", txt("a"))])),
-        "SELECT *\nFROM main.t\nWHERE ((v, k) < (1, 'a') OR v IS NULL)\nORDER BY v DESC, k DESC NULLS FIRST"
+        "SELECT *\nFROM main.t\nWHERE ((v, k) < (1, 'a') OR v IS NULL)\nORDER BY v DESC, k DESC NULLS FIRST, rowid DESC"
     );
-    assert_eq!(order_of(&t, &sorted_on("v", false)), "v ASC, k ASC");
-    assert_eq!(order_of(&t, &Browse::default()), "k ASC");
-    assert_eq!(order_of(&t, &sorted_on("k", true)), "k DESC");
+    assert_eq!(
+        order_of(&t, &sorted_on("v", false)),
+        "v ASC, k ASC, rowid ASC"
+    );
+    assert_eq!(order_of(&t, &Browse::default()), "k ASC, rowid ASC");
+    assert_eq!(order_of(&t, &sorted_on("k", true)), "k DESC, rowid DESC");
 }
 
 #[test]
@@ -979,13 +982,16 @@ fn only_the_nullable_part_of_a_composite_key_puts_nulls_first() {
     let t = lite_keyed(&[("a", false), ("b", true)]);
     assert_eq!(
         order_of(&t, &sorted_on("v", true)),
-        "v DESC, a DESC, b DESC NULLS FIRST"
+        "v DESC, a DESC, b DESC NULLS FIRST, rowid DESC"
     );
     assert_eq!(
         order_of(&t, &sorted_on("a", true)),
-        "a DESC, b DESC NULLS FIRST"
+        "a DESC, b DESC NULLS FIRST, rowid DESC"
     );
-    assert_eq!(order_of(&t, &sorted_on("v", false)), "v ASC, a ASC, b ASC");
+    assert_eq!(
+        order_of(&t, &sorted_on("v", false)),
+        "v ASC, a ASC, b ASC, rowid ASC"
+    );
 }
 
 #[test]
@@ -1034,11 +1040,11 @@ fn a_descending_sort_on_a_nullable_only_key_continues_into_its_nulls() {
     let key = [("k", txt("a"))];
     assert_eq!(
         sql(&t, &after("k", true, txt("a"), &key)),
-        "SELECT *\nFROM main.t\nWHERE (k < 'a' OR k IS NULL)\nORDER BY k DESC"
+        "SELECT *\nFROM main.t\nWHERE (k < 'a' OR k IS NULL)\nORDER BY k DESC, rowid DESC"
     );
     assert_eq!(
         sql(&t, &after("k", false, txt("a"), &key)),
-        "SELECT *\nFROM main.t\nWHERE (k > 'a')\nORDER BY k ASC"
+        "SELECT *\nFROM main.t\nWHERE (k > 'a')\nORDER BY k ASC, rowid ASC"
     );
 }
 
@@ -1264,4 +1270,35 @@ fn the_rowid_term_runs_the_way_the_key_index_walks() {
     let descending = lite_desc_key();
     assert_eq!(descending.row_dir(true), "ASC");
     assert_eq!(descending.row_dir(false), "DESC");
+}
+
+#[test]
+fn every_browse_of_a_nullable_sqlite_key_ends_with_the_rowid() {
+    let t = lite_keyed(&[("a", true), ("b", true)]);
+    assert_eq!(order_of(&t, &Browse::default()), "a ASC, b ASC, rowid ASC");
+    assert_eq!(
+        order_of(&t, &sorted_on("v", true)),
+        "v DESC, a DESC NULLS FIRST, b DESC NULLS FIRST, rowid DESC"
+    );
+    assert_eq!(
+        order_of(&t, &sorted_on("b", false)),
+        "b ASC, a ASC, rowid ASC"
+    );
+    assert_eq!(
+        sql(&t, &unsorted(&t, &[txt("x"), txt("y")])),
+        "SELECT *\nFROM main.t\nWHERE (a, b) > ('x', 'y')\nORDER BY a ASC, b ASC, rowid ASC"
+    );
+    assert_eq!(
+        sql(
+            &t,
+            &after("a", false, txt("x"), &[("a", txt("x")), ("b", txt("y"))])
+        ),
+        "SELECT *\nFROM main.t\nWHERE ((a, b) > ('x', 'y'))\nORDER BY a ASC, b ASC, rowid ASC"
+    );
+    let d = lite_desc_key();
+    assert_eq!(order_of(&d, &Browse::default()), "k ASC, rowid DESC");
+    assert_eq!(
+        order_of(&d, &sorted_on("v", true)),
+        "v DESC, k DESC NULLS FIRST, rowid ASC"
+    );
 }

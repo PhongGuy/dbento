@@ -1,6 +1,6 @@
 //! A SQLite primary key that may hold NULL: paging never silently drops a NULL-key row. A
 //! page either reads every row, or ends on a NULL key and is refused so the grid skips instead.
-use crate::support::paging::{paged, typed_rows};
+use crate::support::paging::{paged, paged_or_reread, typed_rows};
 use crate::support::{Fixture, sqlite_fixture};
 use dbento_core::{Browse, BrowseError, SessionOptions, Sort, browse_sql};
 
@@ -94,4 +94,138 @@ async fn a_without_rowid_key_keeps_its_browse_text() {
         browse_sql(&t, &Browse::new(None, Some(Sort::new("a", true)))).unwrap(),
         "SELECT *\nFROM main.wr\nORDER BY a DESC, b DESC"
     );
+}
+
+/// Page sizes for every grid run: each size up to ten, then sizes that cross several runs.
+const CAPS: [u64; 13] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 32, 100];
+
+/// Keys holding NULL wherever the order can put them; `v` is distinct in every table.
+const GRID: &str = "\
+    CREATE TABLE run(k TEXT PRIMARY KEY, v INTEGER); \
+    WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 130) \
+      INSERT INTO run SELECT CASE WHEN x > 25 THEN NULL ELSE printf('k%03d', x) END, x FROM r; \
+    CREATE TABLE lead(a INT, b TEXT, v INTEGER, PRIMARY KEY (a, b)); \
+    WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 60) \
+      INSERT INTO lead SELECT 1, CASE WHEN x % 3 = 0 THEN NULL ELSE printf('b%03d', x) END, x FROM r; \
+    CREATE TABLE alln(k INT PRIMARY KEY, v INTEGER); \
+    WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 40) \
+      INSERT INTO alln SELECT NULL, x FROM r; \
+    CREATE TABLE k3(a INT, b INT, c TEXT, v INTEGER, PRIMARY KEY (a, b, c)); \
+    WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 120) \
+      INSERT INTO k3 SELECT CASE WHEN x % 7 = 0 THEN NULL ELSE x % 3 END, \
+        CASE WHEN x % 5 = 0 THEN NULL ELSE x % 4 END, \
+        CASE WHEN x % 2 = 0 THEN NULL ELSE 'c' || x END, x FROM r; \
+    CREATE TABLE ties(a INT, b TEXT, w INTEGER, v INTEGER, PRIMARY KEY (a, b)); \
+    WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 80) \
+      INSERT INTO ties SELECT CASE WHEN x % 6 = 0 THEN NULL ELSE x % 5 END, \
+        CASE WHEN x % 3 = 0 THEN NULL ELSE 'b' || x END, x % 4, x FROM r; \
+    CREATE TABLE twin(a INT, b TEXT, w INTEGER, v INTEGER, PRIMARY KEY (a, b)) WITHOUT ROWID; \
+    INSERT INTO twin SELECT coalesce(a, -1), coalesce(b, 'n' || v), w, v FROM ties; \
+    CREATE TABLE dk(k INTEGER PRIMARY KEY DESC, v INTEGER); \
+    WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 90) \
+      INSERT INTO dk SELECT CASE WHEN x % 3 = 0 THEN NULL ELSE x END, x FROM r; \
+    CREATE TABLE dd(a INT, b TEXT, v INTEGER, PRIMARY KEY (a DESC, b DESC)); \
+    INSERT INTO dd SELECT a, b, v FROM lead;";
+
+/// Unsorted, then sorted both ways on each of `columns`; each bare and filtered by `filter`.
+fn grid_browses(columns: &[&str], filter: &str) -> Vec<Browse> {
+    let mut sorts = vec![None];
+    for column in columns {
+        for descending in [false, true] {
+            sorts.push(Some(Sort::new(*column, descending)));
+        }
+    }
+    sorts
+        .into_iter()
+        .flat_map(|sort| {
+            [
+                Browse::new(None, sort.clone()),
+                Browse::new(Some(filter.to_owned()), sort),
+            ]
+        })
+        .collect()
+}
+
+/// Pages every grid browse of `table` at each size in CAPS as the grid does, a refused cursor
+/// re-reading the base, and checks each run reads one full read's rows in its order.
+async fn grid_reads_every_row_once(fx: &Fixture, table: &str, columns: &[&str]) {
+    let t = fx.target(table).await;
+    let mut s = fx.session(SessionOptions::default()).await;
+    for browse in grid_browses(columns, "v % 3 <> 1") {
+        let full = typed_rows(&mut s, &browse_sql(&t, &browse).unwrap(), None).await;
+        for cap in CAPS {
+            let read = paged_or_reread(&mut s, &t, &browse, cap).await;
+            assert_eq!(read.rows, full, "{table} {browse:?} by {cap}");
+            for refusal in &read.refusals {
+                assert_eq!(*refusal, BrowseError::Keyset, "{table} {browse:?} by {cap}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_null_run_longer_than_every_page_reads_every_row_once() {
+    grid_reads_every_row_once(&sqlite_fixture(GRID, ""), "run", &["k", "v"]).await;
+}
+
+#[tokio::test]
+async fn rows_sharing_one_leading_value_read_every_row_once() {
+    grid_reads_every_row_once(&sqlite_fixture(GRID, ""), "lead", &["a", "b", "v"]).await;
+}
+
+#[tokio::test]
+async fn all_null_keys_read_every_row_once() {
+    grid_reads_every_row_once(&sqlite_fixture(GRID, ""), "alln", &["k", "v"]).await;
+}
+
+#[tokio::test]
+async fn a_three_column_key_with_nulls_at_each_level_reads_every_row_once() {
+    grid_reads_every_row_once(&sqlite_fixture(GRID, ""), "k3", &["a", "b", "c", "v"]).await;
+}
+
+#[tokio::test]
+async fn ties_on_the_sort_column_read_every_row_once() {
+    grid_reads_every_row_once(&sqlite_fixture(GRID, ""), "ties", &["a", "b", "w", "v"]).await;
+}
+
+#[tokio::test]
+async fn a_without_rowid_twin_reads_every_row_once() {
+    grid_reads_every_row_once(&sqlite_fixture(GRID, ""), "twin", &["a", "b", "w", "v"]).await;
+}
+
+#[tokio::test]
+async fn descending_declared_keys_read_every_row_once() {
+    let fx = sqlite_fixture(GRID, "");
+    grid_reads_every_row_once(&fx, "dk", &["k", "v"]).await;
+    grid_reads_every_row_once(&fx, "dd", &["a", "b", "v"]).await;
+}
+
+#[tokio::test]
+async fn the_rowid_tiebreak_follows_the_declared_key_direction() {
+    let fx = sqlite_fixture(
+        "CREATE TABLE d(k INTEGER PRIMARY KEY DESC, v INTEGER); \
+         CREATE TABLE e(a INT, b TEXT, v INTEGER, PRIMARY KEY (a DESC, b DESC)); \
+         CREATE TABLE f(a INT, b TEXT, v INTEGER, PRIMARY KEY (a, b)); \
+         CREATE TABLE sh(k TEXT PRIMARY KEY, rowid TEXT, v INTEGER);",
+        "",
+    );
+    let order = |sql: String| sql.rsplit_once("ORDER BY ").unwrap().1.to_owned();
+    let of = |t: &dbento_core::EditTarget, b: &Browse| order(browse_sql(t, b).unwrap());
+    let unsorted = Browse::default();
+    let v_desc = Browse::new(None, Some(Sort::new("v", true)));
+    let (d, e, f, sh) = (
+        fx.target("d").await,
+        fx.target("e").await,
+        fx.target("f").await,
+        fx.target("sh").await,
+    );
+    assert_eq!(of(&d, &unsorted), "k ASC, rowid DESC");
+    assert_eq!(of(&d, &v_desc), "v DESC, k DESC NULLS FIRST, rowid ASC");
+    assert_eq!(of(&e, &unsorted), "a ASC, b ASC, rowid DESC");
+    assert_eq!(of(&f, &unsorted), "a ASC, b ASC, rowid ASC");
+    assert_eq!(
+        of(&f, &v_desc),
+        "v DESC, a DESC NULLS FIRST, b DESC NULLS FIRST, rowid DESC"
+    );
+    assert_eq!(of(&sh, &unsorted), "k ASC, _rowid_ ASC");
 }

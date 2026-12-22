@@ -212,6 +212,12 @@ pub fn browse_sql(target: &EditTarget, browse: &Browse) -> Result<String, Browse
         {
             order.push(target.key_order(key, dir));
         }
+        // Keys that may hold NULL tie, so the rowid makes the order total: a continuation and
+        // a re-read of the base then agree on where every tied row falls.
+        if let Some(alias) = target.row_tiebreak() {
+            let descending = browse.sort.as_ref().is_some_and(|s| s.descending);
+            order.push(format!("{} {}", ident(alias), target.row_dir(descending)));
+        }
     }
     if !order.is_empty() {
         sql.push_str(&format!("\nORDER BY {}", order.join(", ")));
