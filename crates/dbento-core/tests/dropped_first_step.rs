@@ -305,6 +305,97 @@ mod postgres {
         gone_and_empty(&fx, &holder, &pid).await;
     }
 
+    /// `stubborn(deadline, fail)` sleeps in short steps until `deadline`, swallowing every
+    /// cancel, then returns `'session'`; with `fail` a caught cancel raises a unique violation.
+    const STUBBORN: &str = "CREATE TABLE t(k int PRIMARY KEY, v text); \
+        CREATE FUNCTION stubborn(deadline timestamptz, fail bool) RETURNS text \
+        LANGUAGE plpgsql VOLATILE AS $$ BEGIN \
+          WHILE clock_timestamp() < deadline LOOP \
+            BEGIN PERFORM pg_sleep(0.05); \
+            EXCEPTION WHEN query_canceled THEN \
+              IF fail THEN RAISE EXCEPTION 'gave up' USING ERRCODE = '23505'; END IF; \
+            END; \
+          END LOOP; \
+          RETURN 'session'; END $$";
+
+    /// A session with a 300 ms drain cap whose insert through `stubborn` is dropped; the
+    /// insert ends `after` its start unless `fail` makes the cap's cancel fail it.
+    async fn dropped_stubborn(after: Duration, fail: bool) -> (PgFixture, Session) {
+        let fx = pg_fixture("").await;
+        fx.db.admin().await.batch_execute(STUBBORN).await.unwrap();
+        let mut opts = SessionOptions::default();
+        opts.bounds.drain = Some(Duration::from_millis(300));
+        let mut s = fx.session(opts).await;
+        let sql = format!(
+            "INSERT INTO t VALUES (1, stubborn(statement_timestamp() + interval '{} ms', {fail}))",
+            after.as_millis()
+        );
+        abandon(&mut s, &sql).await;
+        (fx, s)
+    }
+
+    /// Waits until the insert that outlived its session has committed its row.
+    async fn row_appears(fx: &PgFixture) -> bool {
+        until(|| async { values(fx).await.as_deref() == Some("session") }).await
+    }
+
+    #[tokio::test]
+    async fn a_dropped_write_that_ignores_the_cap_cancel_reports_session_closed() {
+        let (fx, mut s) = dropped_stubborn(Duration::from_secs(6), false).await;
+        let r = settled(&mut s).await;
+        assert!(matches!(r, Err(ExecuteError::SessionClosed)), "{r:?}");
+        let next = run(&mut s, "SELECT 1", Limits::default()).await.remove(0);
+        assert!(
+            matches!(next, Err(ExecuteError::SessionClosed)),
+            "{:?}",
+            next.map(|_| ())
+        );
+        assert!(row_appears(&fx).await, "the write never committed");
+    }
+
+    #[tokio::test]
+    async fn closing_after_a_dropped_write_that_ignores_the_cap_cancel_reports_session_closed() {
+        let (fx, s) = dropped_stubborn(Duration::from_secs(6), false).await;
+        let c = closed(s).await;
+        assert!(matches!(c, Err(ExecuteError::SessionClosed)), "{c:?}");
+        assert!(row_appears(&fx).await, "the write never committed");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_write_that_ignores_the_cap_cancel_but_ends_in_time_settles_ok() {
+        let (fx, mut s) = dropped_stubborn(Duration::from_millis(1100), false).await;
+        settled(&mut s).await.unwrap();
+        assert_eq!(first_cell(&mut s, "SELECT 1::text").await, text("1"));
+        assert_eq!(first_cell(&mut s, "SELECT v FROM t").await, text("session"));
+        closed(s).await.unwrap();
+        assert_eq!(values(&fx).await.as_deref(), Some("session"));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_write_that_fails_on_the_cap_cancel_reports_its_error_once() {
+        let (fx, mut s) = dropped_stubborn(Duration::from_secs(6), true).await;
+        let r = settled(&mut s).await;
+        assert!(
+            matches!(&r, Err(ExecuteError::Database { code, .. }) if code == "23505"),
+            "{r:?}"
+        );
+        settled(&mut s).await.unwrap();
+        assert_eq!(first_cell(&mut s, "SELECT 1::text").await, text("1"));
+        closed(s).await.unwrap();
+        assert_eq!(values(&fx).await, None, "the failed write kept a row");
+    }
+
+    #[tokio::test]
+    async fn closing_after_a_dropped_write_that_fails_on_the_cap_cancel_reports_its_error() {
+        let (fx, s) = dropped_stubborn(Duration::from_secs(6), true).await;
+        let c = closed(s).await;
+        assert!(
+            matches!(&c, Err(ExecuteError::Database { code, .. }) if code == "23505"),
+            "{c:?}"
+        );
+        assert_eq!(values(&fx).await, None, "the failed write kept a row");
+    }
+
     /// A second connection holds an uncommitted `(1, 'holder')`, so the session's insert of
     /// the same key waits on it until the holder ends with `end`.
     async fn dropped_behind_a_holder(end: &str) -> (PgFixture, Session) {
@@ -490,6 +581,102 @@ mod postgres {
             fx.db.scalar("SELECT v FROM t").await.as_deref(),
             Some("session")
         );
+    }
+
+    /// `put(g)` inserts `g` into `t` and fails for `g = 2`. An `INSERT ... RETURNING` would
+    /// hold every row until it ends, so the write goes through a select that streams.
+    const PUT: &str = "CREATE FUNCTION put(g int) RETURNS text LANGUAGE plpgsql VOLATILE AS \
+        $$ BEGIN INSERT INTO t VALUES (g, g::text); RETURN (1 / (2 - g))::text; END $$";
+
+    /// A write returning rows whose second row fails, so its first row and its error arrive
+    /// in one chunk after the first answer.
+    const FAILS_AFTER_A_ROW: &str = "SELECT put(g) FROM generate_series(1, 2) g";
+
+    /// Starts `FAILS_AFTER_A_ROW` on a read-write session (inside a transaction with `begin`),
+    /// polls its first batch read exactly once after the server's whole answer is in, and
+    /// drops it while it still waits.
+    async fn dropped_batch_read_of_a_failing_write(begin: bool) -> (PgFixture, Session) {
+        let Held { fx, mut s, pid, .. } = behind_a_holder(SessionOptions::default(), PUT).await;
+        let done = if begin {
+            s.begin().await.unwrap();
+            "idle in transaction (aborted)"
+        } else {
+            "idle"
+        };
+        {
+            let mut script = s.script(FAILS_AFTER_A_ROW);
+            let pending = script.next().await.unwrap().unwrap();
+            let mut stream = pending.execute(Limits::default()).await.unwrap();
+            // The backend has sent its whole answer once it is idle; the short sleep lets the
+            // connection task hand those messages on before the single poll.
+            let probe = format!("SELECT state FROM pg_stat_activity WHERE pid = {pid}");
+            assert!(
+                until(|| async { fx.db.scalar(&probe).await.as_deref() == Some(done) }).await,
+                "the write never ended"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut read = std::pin::pin!(stream.next_batch());
+            let polled = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(std::future::Future::poll(read.as_mut(), cx))
+            })
+            .await;
+            assert!(
+                polled.is_pending(),
+                "the batch read answered on its first poll: {:?}",
+                polled.map(|r| r.map(|b| b.map(|b| b.len())))
+            );
+        }
+        (fx, s)
+    }
+
+    #[tokio::test]
+    async fn a_dropped_batch_read_of_a_write_that_fails_reports_its_error_once() {
+        let (fx, mut s) = dropped_batch_read_of_a_failing_write(false).await;
+        let r = settled(&mut s).await;
+        assert!(matches!(r, Err(ExecuteError::Database { .. })), "{r:?}");
+        settled(&mut s).await.unwrap();
+        assert_eq!(first_cell(&mut s, "SELECT 1::text").await, text("1"));
+        closed(s).await.unwrap();
+        assert_eq!(values(&fx).await, None, "the failed write kept a row");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_batch_read_that_fails_in_a_transaction_leaves_it_failed() {
+        // Inside an open block the statement counts as a read; the failed block reports it.
+        let (fx, mut s) = dropped_batch_read_of_a_failing_write(true).await;
+        settled(&mut s).await.unwrap();
+        assert_eq!(s.transaction_state(), TxnState::Failed);
+        let c = s.commit().await;
+        assert!(matches!(c, Err(TxnError::Failed)), "{c:?}");
+        s.rollback().await.unwrap();
+        assert_eq!(first_cell(&mut s, "SELECT 1::text").await, text("1"));
+        closed(s).await.unwrap();
+        assert_eq!(values(&fx).await, None, "the failed write kept a row");
+    }
+
+    #[tokio::test]
+    async fn closing_after_a_dropped_batch_read_of_a_write_that_fails_reports_its_error() {
+        let (fx, s) = dropped_batch_read_of_a_failing_write(false).await;
+        let c = closed(s).await;
+        assert!(matches!(c, Err(ExecuteError::Database { .. })), "{c:?}");
+        assert_eq!(values(&fx).await, None, "the failed write kept a row");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_autocommit_read_is_cancelled() {
+        let fx = pg_fixture("").await;
+        let mut s = fx.session(SessionOptions::default()).await;
+        // Immutable work only, so the session can prove the read cannot write; drained
+        // instead of cancelled, it would run for minutes.
+        abandon(
+            &mut s,
+            "SELECT count(*) FROM generate_series(1, 100000) a, generate_series(1, 100000) b",
+        )
+        .await;
+        let r = tokio::time::timeout(Duration::from_secs(5), s.settle()).await;
+        assert!(matches!(r, Ok(Ok(()))), "{r:?}");
+        assert_eq!(first_cell(&mut s, "SELECT 1::text").await, text("1"));
+        closed(s).await.unwrap();
     }
 }
 
@@ -918,6 +1105,73 @@ mod mongodb {
             r.map(|ran| ran.outcome)
         );
         stop.await.unwrap();
+        duplicate_key(settled(&mut s).await);
+        settled(&mut s).await.unwrap();
+        closed(s).await.unwrap();
+    }
+
+    /// Runs `sql` on `s` while a spawned task cancels after 300 ms; the answer and how long
+    /// the statement took.
+    async fn cancelled_after_300ms(
+        s: &mut Session,
+        sql: &str,
+    ) -> (Result<(), ExecuteError>, Duration) {
+        let handle = s.cancel_handle();
+        let stop = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            handle.cancel();
+        });
+        let started = Instant::now();
+        let r = run(s, sql, Limits::default()).await.remove(0).map(|_| ());
+        let took = started.elapsed();
+        stop.await.unwrap();
+        (r, took)
+    }
+
+    #[tokio::test]
+    async fn cancelling_while_a_dropped_write_drains_answers_cancelled_promptly() {
+        let fx = two_docs(false).await;
+        let mut s = fx.session(Writer, SessionOptions::default()).await;
+        abandon(&mut s, &slow_update(2000)).await;
+        let (r, took) = cancelled_after_300ms(&mut s, "db.w.countDocuments({})").await;
+        assert!(matches!(r, Err(ExecuteError::Cancelled)), "{r:?}");
+        assert!(took < Duration::from_secs(1), "the statement took {took:?}");
+        // The write stayed parked, so the next statement waits for it and then sees its effect.
+        assert_eq!(
+            first_cell(&mut s, "db.w.countDocuments({k: 9})").await,
+            text("2")
+        );
+        settled(&mut s).await.unwrap();
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_write_still_draining_when_cancelled_reports_its_failure_once() {
+        let fx = two_docs(true).await;
+        let mut s = fx.session(Writer, SessionOptions::default()).await;
+        abandon(&mut s, &slow_update(2000)).await;
+        let (r, took) = cancelled_after_300ms(&mut s, "db.w.countDocuments({})").await;
+        assert!(matches!(r, Err(ExecuteError::Cancelled)), "{r:?}");
+        assert!(took < Duration::from_secs(1), "the statement took {took:?}");
+        duplicate_key(settled(&mut s).await);
+        settled(&mut s).await.unwrap();
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_cancel_sent_before_the_next_statement_answers_without_waiting_on_the_drain() {
+        let fx = two_docs(true).await;
+        let mut s = fx.session(Writer, SessionOptions::default()).await;
+        abandon(&mut s, &slow_update(2000)).await;
+        s.cancel_handle().cancel();
+        let started = Instant::now();
+        let r = run(&mut s, "db.w.countDocuments({})", Limits::default())
+            .await
+            .remove(0)
+            .map(|_| ());
+        let took = started.elapsed();
+        assert!(matches!(r, Err(ExecuteError::Cancelled)), "{r:?}");
+        assert!(took < Duration::from_secs(1), "the statement took {took:?}");
         duplicate_key(settled(&mut s).await);
         settled(&mut s).await.unwrap();
         closed(s).await.unwrap();
