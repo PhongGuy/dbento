@@ -4,7 +4,7 @@ use crate::{
     ExecuteError, TxnError, TxnState,
     classify::{leading_keyword, mssql::mssql_executes, mysql_may_commit},
     session::{Classification, Writes},
-    sqlite::skip_filler,
+    sqlite::past_filler,
 };
 use dbento_workspace::Engine;
 
@@ -215,7 +215,7 @@ fn leads_with_sqlite_end(sql: &str) -> bool {
 
 /// The leading keyword past any empty `;` pieces the splitter left before it.
 fn first_word(sql: &str) -> &str {
-    leading_keyword(&sql[skip_filler(sql.as_bytes())..])
+    leading_keyword(past_filler(sql))
 }
 
 fn is_any(word: &str, words: &[&str]) -> bool {
