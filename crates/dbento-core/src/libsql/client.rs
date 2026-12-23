@@ -1,6 +1,8 @@
 //! The Hrana 3 HTTP/1.1 transport: one origin, a bearer token, and a single idle connection that
 //! pipelines reuse. Requests never follow a redirect, and no error ever carries a request header.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -175,6 +177,28 @@ pub(crate) enum StreamResult {
     Error { code: String, message: String },
 }
 
+/// A cursor request handed to a connection, resolving at its response head. It owns the
+/// connection, whose task goes on writing the request and reading the head with no one polling.
+pub(crate) type Head = Pin<Box<dyn Future<Output = Result<Cursor, HeadError>> + Send>>;
+
+/// Why a `Head` gave no cursor.
+pub(crate) enum HeadError {
+    /// The idle connection was closed before it took the request: nothing reached the server.
+    Unsent(UnsentRequest),
+    Http(HttpError),
+}
+
+/// A request that never left; it holds the auth header, so it has no `Debug`.
+pub(crate) struct UnsentRequest(Box<Request<Full<Bytes>>>);
+
+/// The error for a request that a fresh connection also refused to take.
+pub(crate) fn unsent() -> HttpError {
+    HttpError::Io {
+        refused: false,
+        message: "the connection closed before it took the request".to_owned(),
+    }
+}
+
 /// A live HTTP/1.1 connection; dropping it aborts the task that drives its socket, which closes it.
 pub(crate) struct Conn {
     sender: SendRequest<Full<Bytes>>,
@@ -246,34 +270,99 @@ impl Client {
     }
 
     /// POST `{"baton", "batch": {"steps": [{"stmt": {"sql", "want_rows": true}}]}}` to
-    /// `<prefix>/v3/cursor`; a non-200 head is `HttpError::Status`. Unbounded: callers bound it.
+    /// `<prefix>/v3/cursor` and wait for its head, redialling once if an idle connection was
+    /// closed before it took the request. Unbounded: callers bound it.
+    #[cfg(test)]
     pub(crate) async fn cursor(&self, baton: Option<&str>, sql: &str) -> Result<Cursor, HttpError> {
+        let mut head = self.send_cursor(baton, sql).await?;
+        let mut redialled = false;
+        loop {
+            match head.await {
+                Ok(cursor) => return Ok(cursor),
+                Err(HeadError::Http(e)) => return Err(e),
+                Err(HeadError::Unsent(request)) if !redialled => {
+                    redialled = true;
+                    head = self.resend_cursor(request).await?;
+                }
+                Err(HeadError::Unsent(_)) => return Err(unsent()),
+            }
+        }
+    }
+
+    /// Hands the cursor request to a connection and returns its `Head` at once: from here the
+    /// request may reach the server, and whoever holds the `Head` owns its answer.
+    pub(crate) async fn send_cursor(
+        &self,
+        baton: Option<&str>,
+        sql: &str,
+    ) -> Result<Head, HttpError> {
         let body = serde_json::json!({
             "baton": baton,
             "batch": {"steps": [{"stmt": {"sql": sql, "want_rows": true}}]},
         });
-        let (conn, response) = self
-            .post("v3/cursor", body.to_string().into_bytes())
-            .await?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            let location = response
-                .headers()
-                .get(header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
-            let bytes = read_all(response.into_body()).await?;
-            self.keep(conn);
-            return Err(HttpError::status(status, &bytes, location, self.token()));
+        let request = self.request("v3/cursor", body.to_string().into_bytes())?;
+        if let Some(mut conn) = self.idle() {
+            let sent = conn.sender.try_send_request(request);
+            let answer = async move {
+                sent.await.map_err(|mut e| match e.take_message() {
+                    Some(request) => HeadError::Unsent(UnsentRequest(Box::new(request))),
+                    None => HeadError::Http(hyper_error(&e.into_error())),
+                })
+            };
+            return Ok(Box::pin(self.head(conn, answer)));
         }
-        Ok(Cursor::new(
-            response.into_body(),
-            conn,
-            Arc::clone(&self.idle),
-            self.origin.clone(),
-            self.max_line,
-            self.token.clone(),
-        ))
+        self.resend_cursor(UnsentRequest(Box::new(request))).await
+    }
+
+    /// Sends a cursor request that never left on a newly dialled connection.
+    pub(crate) async fn resend_cursor(&self, request: UnsentRequest) -> Result<Head, HttpError> {
+        let mut conn = self.dial().await?;
+        let sent = conn.sender.send_request(*request.0);
+        let answer = async move { sent.await.map_err(|e| HeadError::Http(hyper_error(&e))) };
+        Ok(Box::pin(self.head(conn, answer)))
+    }
+
+    /// The cursor behind `answer`'s response head; a non-200 head is read whole and becomes
+    /// `HttpError::Status`. It owns everything it needs, so it can outlive the call that sent it.
+    fn head<A>(
+        &self,
+        conn: Conn,
+        answer: A,
+    ) -> impl Future<Output = Result<Cursor, HeadError>> + Send + use<A>
+    where
+        A: Future<Output = Result<Response<Incoming>, HeadError>> + Send + 'static,
+    {
+        let idle = Arc::clone(&self.idle);
+        let origin = self.origin.clone();
+        let max_line = self.max_line;
+        let token = self.token.clone();
+        async move {
+            let response = answer.await?;
+            let status = response.status().as_u16();
+            if status != 200 {
+                let location = response
+                    .headers()
+                    .get(header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let bytes = read_all(response.into_body())
+                    .await
+                    .map_err(HeadError::Http)?;
+                park(&idle, conn);
+                let token = token.as_ref().map(Secret::expose);
+                return Err(HeadError::Http(HttpError::status(
+                    status, &bytes, location, token,
+                )));
+            }
+            Ok(Cursor::new(
+                response.into_body(),
+                conn,
+                idle,
+                origin,
+                max_line,
+                token,
+            ))
+        }
     }
 
     /// POST `{baton, requests}` to `<prefix>/v3/pipeline`, within CALL_BOUND.

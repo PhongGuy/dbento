@@ -408,6 +408,8 @@ pub(crate) struct PgCancel {
     target: Option<CancelTarget>,
     /// Cancel requests not yet known to have reached the server.
     inflight: Mutex<Vec<JoinHandle<()>>>,
+    /// How long a drain of what the session owes may run: `DRAIN_CAP` unless a test shortens it.
+    drain_cap: Duration,
 }
 
 impl PgCancel {
@@ -610,19 +612,53 @@ struct Owed {
     request_running: bool,
     /// The unread rest of a truncated or dropped result. Kept rather than dropped, since
     /// tokio-postgres would drain a dropped stream where no cap reaches it.
-    leftover: Option<Pin<Box<SimpleQueryStream>>>,
-    /// The leftover's statement cannot write, so aborting it loses nothing.
-    abortable: bool,
+    leftover: Option<Unread>,
     /// A possible write's drain error that no caller has reported; `close` or `Session::settle` does.
     unreported: Option<ExecuteError>,
+}
+
+/// An unfinished result the session owes, and what it is.
+struct Unread {
+    rows: Pin<Box<SimpleQueryStream>>,
+    kind: Leftover,
+}
+
+/// What an owed result is, which decides how the session finishes it.
+#[derive(Clone, Copy)]
+enum Leftover {
+    /// A result cut short after its first answer; `abortable` when it cannot write.
+    Truncated { abortable: bool },
+    /// A statement dropped before its first answer.
+    Unanswered(Fate),
+}
+
+/// What an unanswered statement may do, which decides how its reply is awaited.
+#[derive(Clone, Copy)]
+enum Fate {
+    /// It may write, so its reply is read under the cap and its error kept for the caller.
+    Write,
+    /// It cannot write, so its reply is read quietly; `cancel` when cancelling it fails no
+    /// block of the user's.
+    Read { cancel: bool },
+}
+
+impl Leftover {
+    /// Aborting the statement loses nothing, since it cannot write.
+    fn abortable(self) -> bool {
+        match self {
+            Leftover::Truncated { abortable } => abortable,
+            Leftover::Unanswered(Fate::Read { .. }) => true,
+            Leftover::Unanswered(Fate::Write) => false,
+        }
+    }
 }
 
 /// One per `PgDriver`, shared with its scripts and streams.
 type SharedOwed = Arc<Mutex<Owed>>;
 
-/// Reads the rest of an unfinished result for at most `DRAIN_CAP`, closing the session past
-/// it, then sends the open block's close. ROLLBACK discards the statement's transactional
-/// effects, and the read-only wrapper's unlock drops session-level advisory locks.
+/// Reads the rest of an unfinished result for at most the session's drain cap, closing the
+/// session past it, then sends the open block's close. ROLLBACK discards the statement's
+/// transactional effects, and the read-only wrapper's unlock drops session-level advisory locks.
 /// The drain's first error is returned once the block has ended; a closed session wins.
 /// A read-write statement's drain error is kept as unreported instead, so a quiet settle cannot lose it.
 ///
@@ -662,10 +698,12 @@ async fn settle_owed(
 ) -> Result<(), ExecuteError> {
     // The block and the running flag stay owed through every await, so a settle dropped
     // midway leaves them for the next one; each is cleared only once its work is done.
-    let (leftover, abortable, running) = {
+    let (leftover, running) = {
         let mut o = owed.lock().unwrap_or_else(PoisonError::into_inner);
-        (o.leftover.take(), o.abortable, o.request_running)
+        (o.leftover.take(), o.request_running)
     };
+    let kind = leftover.as_ref().map(|u| u.kind);
+    let abortable = kind.is_some_and(Leftover::abortable);
     // A dropped explain may still be running: stop it, and let the cancel land before the close.
     if running {
         cancel.cancel();
@@ -674,8 +712,14 @@ async fn settle_owed(
             .unwrap_or_else(PoisonError::into_inner)
             .request_running = false;
     }
+    // An unanswered read is stopped before its reply is read when that fails no block of the
+    // user's; nothing else has been sent yet, so the cancel cannot reach a later statement.
+    if let Some(Leftover::Unanswered(Fate::Read { cancel: true })) = kind {
+        cancel.cancel();
+        cancel.spend().await;
+    }
     let mut drain_error = None;
-    if let Some(mut rows) = leftover {
+    if let Some(Unread { mut rows, .. }) = leftover {
         // Read to the end even past an error, so the connection is ready for the next request.
         let drain = async {
             while let Some(item) = rows.next().await {
@@ -684,7 +728,7 @@ async fn settle_owed(
                 }
             }
         };
-        if tokio::time::timeout(DRAIN_CAP, drain).await.is_err() {
+        if tokio::time::timeout(cancel.drain_cap, drain).await.is_err() {
             if abortable {
                 abort.abort();
                 return Err(ExecuteError::SessionClosed);
@@ -703,6 +747,8 @@ async fn settle_owed(
         return Err(ExecuteError::SessionClosed);
     }
     match drain_error {
+        // A dropped read's failure is never reported.
+        Some(_) if matches!(kind, Some(Leftover::Unanswered(Fate::Read { .. }))) => Ok(()),
         Some(e) if !abortable => {
             owed.lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -717,9 +763,10 @@ async fn settle_owed(
 /// Stops a statement that may write and outlasted the drain cap. The cancel lands before the
 /// connection drops, so the statement fails and rolls back instead of running on to commit
 /// unseen by a server that has not yet noticed the client is gone.
+/// A cancel that cannot land is waited on for at most `CANCEL_WAIT`, so this never hangs.
 async fn stop_at_cap(cancel: &PgCancel, abort: &AbortHandle) {
     cancel.cancel();
-    cancel.spend().await;
+    let _ = tokio::time::timeout(CANCEL_WAIT, cancel.spend()).await;
     abort.abort();
 }
 
@@ -873,7 +920,7 @@ pub(crate) struct PgDriver {
 
 /// What a session dropped without `close` still owes, which tokio-postgres would otherwise
 /// read to its end with no cap. A read that cannot write is aborted at once; anything else
-/// drains under `DRAIN_CAP` on the session's runtime and is stopped past it.
+/// drains under the session's drain cap on its runtime and is stopped past it.
 struct OrphanGuard {
     owed: SharedOwed,
     cancel: Arc<PgCancel>,
@@ -882,19 +929,23 @@ struct OrphanGuard {
 
 impl Drop for OrphanGuard {
     fn drop(&mut self) {
-        let (leftover, abortable) = {
-            let mut o = self.owed.lock().unwrap_or_else(PoisonError::into_inner);
-            (o.leftover.take(), o.abortable)
+        let leftover = self
+            .owed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .leftover
+            .take();
+        let Some(Unread { mut rows, kind }) = leftover else {
+            return;
         };
-        let Some(mut rows) = leftover else { return };
-        if abortable {
+        if kind.abortable() {
             self.abort.abort();
             return;
         }
         let (cancel, abort) = (Arc::clone(&self.cancel), self.abort.clone());
         self.cancel.runtime.spawn(async move {
             let drain = async { while rows.next().await.is_some() {} };
-            if tokio::time::timeout(DRAIN_CAP, drain).await.is_err() {
+            if tokio::time::timeout(cancel.drain_cap, drain).await.is_err() {
                 stop_at_cap(&cancel, &abort).await;
             }
         });
@@ -939,7 +990,7 @@ pub(crate) struct PgScript {
 }
 
 /// A running statement. Truncating or dropping it leaves the unread rows owed, for the next
-/// request to drain under the cap; under `OnTruncate::Close` it closes the session instead.
+/// request to drain under the cap; once answered, `OnTruncate::Close` closes the session instead.
 /// A row cut under `OnTruncate::Park` keeps the statement open until `extend` or drop.
 pub(crate) struct PgStream {
     /// `None` once the result has ended or been truncated.
@@ -955,6 +1006,11 @@ pub(crate) struct PgStream {
     cancel: Arc<PgCancel>,
     /// Closes the session: under `OnTruncate::Close`, or when the wrapper cannot be ended.
     abort: AbortHandle,
+    /// Set once the first answer arrives; until then a drop leaves the reply owed.
+    answered: bool,
+    /// Cancelling the statement fails no block of the user's: it runs in the read-only wrapper
+    /// or in autocommit.
+    cancel_safe: bool,
     close_on_truncate: bool,
     abortable: bool,
     /// The statement's text as sent, which an error's position counts into.
@@ -1081,6 +1137,7 @@ impl Driver for PgDriver {
             requested: AtomicBool::new(false),
             target,
             inflight: Mutex::default(),
+            drain_cap: params.bounds.drain.unwrap_or(DRAIN_CAP),
         });
         let owed = SharedOwed::default();
         let orphans = OrphanGuard {
@@ -1137,7 +1194,7 @@ impl Driver for PgDriver {
         let (abortable_leftover, wrapper) = {
             let o = script.owed.lock().unwrap_or_else(PoisonError::into_inner);
             (
-                o.leftover.is_some() && o.abortable,
+                o.leftover.as_ref().is_some_and(|u| u.kind.abortable()),
                 o.block == Block::ReadOnly,
             )
         };
@@ -1289,6 +1346,14 @@ impl Driver for PgDriver {
         if script.current_sets {
             script.settings_changed.store(true, Ordering::SeqCst);
         }
+        // Read before the send, while the state is still the one the statement starts in.
+        let cancel_safe = script
+            .owed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .block
+            == Block::ReadOnly
+            || block_state(&script.client) == TxnState::Idle;
         // A bound statement runs over the extended protocol with text values and text results;
         // its rows arrive as the same stream a simple query yields, so the drain is unchanged.
         let sent = match bound.as_deref() {
@@ -1313,7 +1378,7 @@ impl Driver for PgDriver {
             None => script.client.simple_query_raw(&sql).await,
         };
         let piece = bound.map(|b| b.piece);
-        let mut rows = match sent {
+        let rows = match sent {
             Ok(rows) => Box::pin(rows),
             Err(e) => {
                 let err =
@@ -1322,8 +1387,10 @@ impl Driver for PgDriver {
                 return Err(err);
             }
         };
+        // The query stream lives in the PgStream from the start, so a drop before the first
+        // answer leaves the reply owed; every exit but RowDescription clears it first.
         let mut stream = PgStream {
-            rows: None,
+            rows: Some(rows),
             peeked: None,
             builder: BatchBuilder::new(0),
             delivered: 0,
@@ -1333,7 +1400,9 @@ impl Driver for PgDriver {
             owed: Arc::clone(&script.owed),
             cancel: Arc::clone(&script.cancel),
             abort: script.close.clone(),
-            close_on_truncate: limits.on_truncate == OnTruncate::Close,
+            answered: false,
+            cancel_safe,
+            close_on_truncate: false,
             abortable: script.current_abortable,
             sql,
             _statement: statement.clone(),
@@ -1342,7 +1411,11 @@ impl Driver for PgDriver {
         // The first message tells a row statement from one without rows, and carries a
         // failure that comes before any row.
         loop {
-            match rows.next().await {
+            let next = match stream.rows.as_mut() {
+                Some(rows) => rows.next().await,
+                None => None,
+            };
+            match next {
                 Some(Ok(SimpleQueryMessage::RowDescription(described))) => {
                     let names: Vec<&str> = described.iter().map(|d| d.name()).collect();
                     let types: Vec<Type> = statement
@@ -1359,13 +1432,14 @@ impl Driver for PgDriver {
                             .collect();
                     }
                     stream.builder = BatchBuilder::new(described.len());
-                    stream.rows = Some(rows);
+                    stream.answered = true;
+                    stream.close_on_truncate = limits.on_truncate == OnTruncate::Close;
                     return Ok((columns, stream));
                 }
                 // A result without rows ends here, so its wrapper ends before it is reported.
                 // The query stream drops first: tokio-postgres discards its last message.
                 Some(Ok(SimpleQueryMessage::CommandComplete(n))) => {
-                    drop(rows);
+                    stream.rows = None;
                     stream.settle().await?;
                     // A tag without a count reads as 0, so only DML-shaped text keeps a 0.
                     let counted = n > 0 || crate::classify::counts_rows(&stream.sql);
@@ -1374,10 +1448,12 @@ impl Driver for PgDriver {
                 }
                 Some(Ok(_)) => {}
                 Some(Err(e)) => {
-                    drop(rows);
-                    return Err(stream.fail(e).await);
+                    stream.rows = None;
+                    let keep = !stream.abortable;
+                    return Err(stream.fail(e, keep).await);
                 }
                 None => {
+                    stream.rows = None;
                     stream.settle().await?;
                     stream.done = Some(outcome(0, None, None, 0));
                     return Ok((Vec::new(), stream));
@@ -1448,7 +1524,7 @@ impl Driver for PgDriver {
                 Some(Ok(_)) => {}
                 Some(Err(e)) => {
                     stream.rows = None;
-                    return Err(stream.fail(e).await);
+                    return Err(stream.fail(e, false).await);
                 }
             }
         }
@@ -1491,15 +1567,16 @@ impl Driver for PgDriver {
         // Unread rows that cannot write would keep the connection busy until the whole result
         // arrived, so they are aborted. Any other statement may write, so it is drained under
         // the cap and its failed commit is reported; past the cap it is reported stopped.
-        let (leftover, abortable, mut failure) = {
+        let (leftover, mut failure) = {
             let mut o = owed.lock().unwrap_or_else(PoisonError::into_inner);
-            (o.leftover.take(), o.abortable, o.unreported.take())
+            (o.leftover.take(), o.unreported.take())
         };
-        if let Some(mut rows) = leftover {
+        if let Some(Unread { mut rows, kind }) = leftover {
+            let abortable = kind.abortable();
             let drained = if abortable {
                 None
             } else {
-                tokio::time::timeout(DRAIN_CAP, async {
+                tokio::time::timeout(cancel.drain_cap, async {
                     loop {
                         match rows.next().await {
                             Some(Ok(_)) => {}
@@ -2041,11 +2118,23 @@ impl PgStream {
         };
         if self.close_on_truncate {
             self.abort.abort();
-        } else {
-            let mut o = self.owed.lock().unwrap_or_else(PoisonError::into_inner);
-            o.leftover = Some(rows);
-            o.abortable = self.abortable;
+            return;
         }
+        let kind = if self.answered {
+            Leftover::Truncated {
+                abortable: self.abortable,
+            }
+        } else if self.abortable {
+            Leftover::Unanswered(Fate::Read {
+                cancel: self.cancel_safe,
+            })
+        } else {
+            Leftover::Unanswered(Fate::Write)
+        };
+        self.owed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .leftover = Some(Unread { rows, kind });
     }
 
     async fn settle(&self) -> Result<(), ExecuteError> {
@@ -2053,16 +2142,45 @@ impl PgStream {
     }
 
     /// The statement's error, after its wrapper has ended; a failed ending has already
-    /// closed the session, so the next request reports that.
-    async fn fail(&self, e: tokio_postgres::Error) -> ExecuteError {
+    /// closed the session, so the next request reports that. With `keep`, a drop during the
+    /// wait leaves the error unreported for `close` or `Session::settle`.
+    async fn fail(&self, e: tokio_postgres::Error, keep: bool) -> ExecuteError {
         let answered = e.as_db_error().is_some();
         let err = map_position(
             execute_error(e, &self.cancel, Some(&self.sql)),
             self.piece.as_ref(),
         );
+        let held = HeldError {
+            owed: keep.then_some(&self.owed),
+            err: Some(err),
+        };
         let _ = self.settle().await;
         await_ready(&self.client, answered).await;
-        err
+        held.release()
+    }
+}
+
+/// A statement's error held across the waits that end its wrapper. Dropped before `release`,
+/// it puts the error into the session's unreported slot when `owed` is set.
+struct HeldError<'a> {
+    owed: Option<&'a SharedOwed>,
+    err: Option<ExecuteError>,
+}
+
+impl HeldError<'_> {
+    fn release(mut self) -> ExecuteError {
+        self.err.take().unwrap_or(ExecuteError::SessionClosed)
+    }
+}
+
+impl Drop for HeldError<'_> {
+    fn drop(&mut self) {
+        if let (Some(owed), Some(e)) = (self.owed, self.err.take()) {
+            owed.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .unreported
+                .get_or_insert(e);
+        }
     }
 }
 
