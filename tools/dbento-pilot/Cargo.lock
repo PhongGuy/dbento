@@ -2801,6 +2801,7 @@ dependencies = [
  "rusqlite",
  "russh",
  "rust_xlsxwriter",
+ "rustix 1.1.6",
  "rustls",
  "rustls-native-certs",
  "rustls-platform-verifier",
