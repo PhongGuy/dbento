@@ -21,7 +21,7 @@ use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
     Limits, OnTruncate, Outcome, Prepared, ReadOnlyEnforcement, StreamItem, TruncatedBy, Writes,
 };
-use crate::sqlite::skip_filler;
+use crate::sqlite::past_filler;
 use crate::value::{BatchBuilder, CellRef, ColumnInfo, ResultBatch};
 use crate::{Engine, statement_ranges};
 
@@ -57,7 +57,7 @@ pub(crate) fn abandons_at_once(writes: Writes, baton_held: bool) -> bool {
 /// past any whitespace, comments and empty `;` pieces the splitter left at its head.
 /// A false positive only costs the more cautious answer at the drain cap.
 pub(crate) fn ends_transaction(sql: &str) -> bool {
-    let keyword = leading_keyword(&sql[skip_filler(sql.as_bytes())..]);
+    let keyword = leading_keyword(past_filler(sql));
     ["COMMIT", "END", "RELEASE"]
         .iter()
         .any(|k| keyword.eq_ignore_ascii_case(k))
@@ -74,9 +74,11 @@ fn capped(rolls_back_at_cap: bool) -> ExecuteError {
 }
 
 /// In a read-only session, before anything is sent: a leading ATTACH, DETACH or PRAGMA is a
-/// `ReadOnlyViolation`. PRAGMA's message points at the `pragma_<name>()` table function, named
-/// from the identifier after PRAGMA (and an optional `schema.`) when one follows.
+/// `ReadOnlyViolation`, past any whitespace, comments and empty `;` pieces before it.
+/// PRAGMA's message points at the `pragma_<name>()` table function, named from the identifier
+/// after PRAGMA (and an optional `schema.`) when one follows.
 pub(crate) fn keyword_refusal(sql: &str) -> Option<ExecuteError> {
+    let sql = past_filler(sql);
     let keyword = leading_keyword(sql);
     let message = if keyword.eq_ignore_ascii_case("ATTACH")
         || keyword.eq_ignore_ascii_case("DETACH")
@@ -1125,7 +1127,8 @@ impl LibsqlStream {
     async fn ended(&mut self, affected: u64) -> Result<StreamItem, ExecuteError> {
         let checked = self.terminal().await;
         let batch = self.flush();
-        let counts = self.columns.is_empty() && (counts_rows(&self.sql) || affected > 0);
+        let counts =
+            self.columns.is_empty() && (counts_rows(past_filler(&self.sql)) || affected > 0);
         let end = checked.map(|()| Outcome {
             rows: self.rows,
             truncated: false,
@@ -1397,7 +1400,8 @@ impl Driver for LibsqlDriver {
                 message: why.to_owned(),
             }));
         }
-        let mut classification = sqlite_classification(&sql, readonly.unwrap_or(false));
+        let mut classification =
+            sqlite_classification(past_filler(&sql), readonly.unwrap_or(false));
         classification.writes = match readonly {
             Some(true) => Writes::No,
             Some(false) => Writes::Yes,
