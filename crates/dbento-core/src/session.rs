@@ -2797,6 +2797,15 @@ impl ScriptInner {
             ScriptInner::Libsql(s) => LibsqlDriver::continues(s),
         }
     }
+
+    /// Whether the session ended under this script. Only libSQL, whose cut replies need it, tells.
+    fn ended(&self) -> bool {
+        #[cfg(feature = "libsql")]
+        if let ScriptInner::Libsql(s) = self {
+            return s.ended();
+        }
+        false
+    }
 }
 
 impl Script<'_> {
@@ -2964,9 +2973,10 @@ impl<'a> Pending<'a> {
                 ran.map(|(columns, stream)| (columns, StreamInner::Libsql(Box::new(stream))))
             }
         };
+        let ran = self.unconfirmed.broke_off(ran, self.script.ended());
         let (columns, stream) = self.unconfirmed.ran(ran, persists)?;
         Ok(ResultStream {
-            _script: self.script,
+            script: self.script,
             unconfirmed: self.unconfirmed,
             stream,
             columns,
@@ -2981,7 +2991,7 @@ impl<'a> Pending<'a> {
 
 /// The rows of a running statement, delivered in batches.
 pub struct ResultStream<'a> {
-    _script: &'a mut ScriptInner,
+    script: &'a mut ScriptInner,
     unconfirmed: &'a mut Unconfirmed,
     stream: StreamInner,
     columns: Vec<ColumnInfo>,
@@ -3023,6 +3033,7 @@ impl ResultStream<'_> {
             #[cfg(feature = "libsql")]
             StreamInner::Libsql(s) => Box::pin(LibsqlDriver::next_event(s)).await,
         };
+        let item = self.unconfirmed.broke_off(item, self.script.ended());
         let item = match self.unconfirmed.seen(item) {
             Ok(i) => i,
             Err(e) => {

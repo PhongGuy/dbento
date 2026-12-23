@@ -213,13 +213,7 @@ async fn a_write_cut_before_it_began_ends_the_session() {
     let mut s = session(&server).await;
     let (_, end) = read(&mut s, "INSERT INTO t VALUES (1)").await;
     assert!(
-        matches!(
-            end,
-            Err(ExecuteError::IncompleteResult {
-                rows_delivered: 0,
-                began: false
-            })
-        ),
+        matches!(end, Err(ExecuteError::WriteUnconfirmed)),
         "{end:?}"
     );
     assert!(
@@ -231,6 +225,24 @@ async fn a_write_cut_before_it_began_ends_the_session() {
         .expect("closed() resolves");
     let (_, next) = read(&mut s, "SELECT 1").await;
     assert!(ended_with(&next, UNCONFIRMED), "{next:?}");
+}
+
+#[tokio::test]
+async fn a_cut_commit_with_no_transaction_open_keeps_the_session() {
+    for began in [false, true] {
+        let c1 = head("c1");
+        let lines = [c1.as_str(), BEGIN_NONE];
+        let cut = chunked(if began { &lines } else { &lines[..1] }, false);
+        let server = routed(hrana(vec![cut], Vec::new())).await;
+        let mut s = session(&server).await;
+        let (_, end) = read(&mut s, "COMMIT").await;
+        assert!(
+            matches!(end, Err(ExecuteError::IncompleteResult { .. })),
+            "began {began}: {end:?}"
+        );
+        let (rows, next) = read(&mut s, "SELECT 1").await;
+        assert_eq!((rows, next.is_ok()), (1, true), "began {began}: {next:?}");
+    }
 }
 
 #[tokio::test]
@@ -2255,19 +2267,55 @@ async fn a_body_broken_in_the_grace_says_whether_the_write_was_rolled_back() {
         let (_server, mut s) = answering(parts, held).await;
         let seen = cancelled_after_columns(&mut s, sql, Limits::default()).await;
         assert!(
-            matches!(
-                seen.answer,
-                Err(ExecuteError::IncompleteResult {
-                    rows_delivered: 2,
-                    began: true
-                })
-            ),
+            matches!(seen.answer, Err(ExecuteError::WriteUnconfirmed)),
             "{sql}, held {held}: {seen:?}"
         );
         assert_eq!(seen.rows, 2, "{sql}: the rows go first");
         let (_, next) = read(&mut s, "SELECT 1").await;
         assert!(ended_with(&next, why), "{sql}, held {held}: {next:?}");
     }
+}
+
+#[tokio::test]
+async fn a_cut_write_or_commit_is_unconfirmed_before_and_after_its_columns() {
+    let insert = "INSERT INTO t VALUES (1)";
+    for (sql, held) in [(insert, false), ("COMMIT", true)] {
+        for began in [false, true] {
+            let c9 = head("c9");
+            let lines = [c9.as_str(), BEGIN_NONE];
+            let cut = chunked(if began { &lines } else { &lines[..1] }, false);
+            let (_server, mut s) = answering(at_once(cut), held).await;
+            let (_, end) = read(&mut s, sql).await;
+            assert!(
+                matches!(end, Err(ExecuteError::WriteUnconfirmed)),
+                "{sql}, began {began}: {end:?}"
+            );
+            let (_, next) = read(&mut s, "SELECT 1").await;
+            assert!(
+                ended_with(&next, UNCONFIRMED),
+                "{sql}, began {began}: {next:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_write_cut_while_its_unread_rows_drain_is_unconfirmed() {
+    let cut = chunked(&[head("c9").as_str(), BEGIN, ROW, ROW], false);
+    let (_server, mut s) = answering(at_once(cut), false).await;
+    let mut script = s.script(RETURNING);
+    let p = script.next().await.unwrap().unwrap();
+    let mut stream = p.execute(limited(1, OnTruncate::Drain)).await.unwrap();
+    let end = loop {
+        match stream.next_batch().await {
+            Ok(Some(_)) => {}
+            other => break other.map(|_| ()),
+        }
+    };
+    assert!(
+        matches!(end, Err(ExecuteError::WriteUnconfirmed)),
+        "{end:?}"
+    );
 }
 
 #[tokio::test]

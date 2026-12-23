@@ -71,6 +71,24 @@ impl Unconfirmed {
         })
     }
 
+    /// Passes a driver's answer on, before `seen`: a reply that broke off under an unconfirmed
+    /// statement becomes `WriteUnconfirmed` if the session `ended` with it.
+    pub(crate) fn broke_off<T>(
+        &mut self,
+        r: Result<T, ExecuteError>,
+        ended: bool,
+    ) -> Result<T, ExecuteError> {
+        r.map_err(|e| {
+            // One that kept the session saved nothing, such as a COMMIT with no transaction open.
+            let lost = ended && matches!(e, ExecuteError::IncompleteResult { .. });
+            if lost && std::mem::take(&mut self.open) {
+                ExecuteError::WriteUnconfirmed
+            } else {
+                e
+            }
+        })
+    }
+
     /// A result was read to its end. Where one batch gives several results, that proves nothing
     /// about the statements after it.
     pub(crate) fn done(&mut self) {
@@ -639,6 +657,30 @@ mod tests {
             assert_eq!(passed.to_string(), label);
             let r = flag.seen(CLOSED);
             assert!(plain(&r), "{label}: {r:?}");
+        }
+    }
+
+    /// What a session with `sent` running says when its reply breaks off, and then once closed.
+    fn broken(sent: &[&str], ended: bool) -> [Result<(), ExecuteError>; 2] {
+        let mut flag = after(sent);
+        let cut = Err(ExecuteError::IncompleteResult {
+            rows_delivered: 0,
+            began: false,
+        });
+        let cut = flag.broke_off(cut, ended);
+        [flag.seen(cut), flag.seen(CLOSED)]
+    }
+
+    #[test]
+    fn a_reply_that_breaks_off_is_unconfirmed_only_for_a_write_that_ended_the_session() {
+        let [cut, later] = broken(&[WRITE], true);
+        assert!(unconfirmed(&cut) && plain(&later), "{cut:?}, {later:?}");
+        for (sent, ended) in [(WRITE, false), ("SELECT 1", true), ("SELECT 1", false)] {
+            let [cut, later] = broken(&[sent], ended);
+            assert!(
+                matches!(cut, Err(ExecuteError::IncompleteResult { .. })) && plain(&later),
+                "{sent}, ended {ended}: {cut:?}, {later:?}"
+            );
         }
     }
 
