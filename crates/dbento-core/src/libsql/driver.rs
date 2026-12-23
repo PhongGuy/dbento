@@ -21,6 +21,7 @@ use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
     Limits, OnTruncate, Outcome, Prepared, ReadOnlyEnforcement, StreamItem, TruncatedBy, Writes,
 };
+use crate::sqlite::skip_filler;
 use crate::value::{BatchBuilder, CellRef, ColumnInfo, ResultBatch};
 use crate::{Engine, statement_ranges};
 
@@ -52,10 +53,11 @@ pub(crate) fn abandons_at_once(writes: Writes, baton_held: bool) -> bool {
     matches!(writes, Writes::No) && !baton_held
 }
 
-/// Whether `sql` leads with COMMIT, END or RELEASE, which may commit the open transaction.
+/// Whether `sql` leads with COMMIT, END or RELEASE, which may commit the open transaction,
+/// past any whitespace, comments and empty `;` pieces the splitter left at its head.
 /// A false positive only costs the more cautious answer at the drain cap.
 pub(crate) fn ends_transaction(sql: &str) -> bool {
-    let keyword = leading_keyword(sql);
+    let keyword = leading_keyword(&sql[skip_filler(sql.as_bytes())..]);
     ["COMMIT", "END", "RELEASE"]
         .iter()
         .any(|k| keyword.eq_ignore_ascii_case(k))

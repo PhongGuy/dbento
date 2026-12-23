@@ -985,7 +985,7 @@ fn source_span(src: &str, expanded: &str, names: &[&str]) -> Option<usize> {
 
 /// How many bytes of whitespace, empty `;` pieces and comments open `b`; SQLite passes over
 /// them, and may or may not record them as part of the statement.
-fn skip_filler(b: &[u8]) -> usize {
+pub(crate) fn skip_filler(b: &[u8]) -> usize {
     let mut at = 0;
     loop {
         match &b[at..] {

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{BROKE, DROPPED, INTERRUPTED, STATE_UNREAD, abandons_at_once};
+use super::{BROKE, DROPPED, INTERRUPTED, STATE_UNREAD, abandons_at_once, ends_transaction};
 use crate::libsql::fake::{Parts, Routed, at_once, chunked, reply, routed, workspace};
 use crate::session::Writes;
 use crate::{
@@ -1093,7 +1093,7 @@ async fn an_owed_write_inside_a_transaction_past_the_cap_is_rolled_back() {
 
 #[tokio::test]
 async fn a_statement_that_ends_the_transaction_past_the_cap_closes_the_session() {
-    for sql in ["/* c */ COMMIT", "end", "RELEASE sp"] {
+    for sql in ["/* c */ COMMIT", "end", "RELEASE sp", "; COMMIT"] {
         let settled = owed_past_the_cap(sql, true).await;
         assert!(
             matches!(settled, Err(ExecuteError::SessionClosed)),
@@ -1147,8 +1147,6 @@ async fn a_truncated_write_inside_a_transaction_past_the_cap_is_rolled_back() {
     );
 }
 
-use super::ends_transaction;
-
 #[test]
 fn only_commit_end_and_release_end_the_transaction() {
     for sql in [
@@ -1159,6 +1157,11 @@ fn only_commit_end_and_release_end_the_transaction() {
         "RELEASE",
         "RELEASE SAVEPOINT x",
         "-- note\n/* c */ commit",
+        "; COMMIT",
+        ";;/* c */ END",
+        "; RELEASE sp",
+        "-- c\n; COMMIT",
+        "/* c */;;-- d\n commit",
     ] {
         assert!(ends_transaction(sql), "{sql}");
     }
@@ -1168,6 +1171,10 @@ fn only_commit_end_and_release_end_the_transaction() {
         "SELECT 1",
         "SAVEPOINT x",
         "INSERT INTO t VALUES (1)",
+        "; ROLLBACK",
+        ";",
+        "",
+        "; SELECT 1",
     ] {
         assert!(!ends_transaction(sql), "{sql}");
     }
