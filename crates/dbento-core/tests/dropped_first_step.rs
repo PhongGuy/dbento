@@ -305,6 +305,86 @@ mod postgres {
         gone_and_empty(&fx, &holder, &pid).await;
     }
 
+    /// `stubborn(deadline, fail)` sleeps in short steps until `deadline`, swallowing every
+    /// cancel, then returns `'session'`; with `fail` a caught cancel raises a unique violation.
+    const STUBBORN: &str = "CREATE TABLE t(k int PRIMARY KEY, v text); \
+        CREATE FUNCTION stubborn(deadline timestamptz, fail bool) RETURNS text \
+        LANGUAGE plpgsql VOLATILE AS $$ BEGIN \
+          WHILE clock_timestamp() < deadline LOOP \
+            BEGIN PERFORM pg_sleep(0.05); \
+            EXCEPTION WHEN query_canceled THEN \
+              IF fail THEN RAISE EXCEPTION 'gave up' USING ERRCODE = '23505'; END IF; \
+            END; \
+          END LOOP; \
+          RETURN 'session'; END $$";
+
+    /// A session with a 300 ms drain cap whose insert through `stubborn` is dropped; the
+    /// insert ends `after` its start unless `fail` makes the cap's cancel fail it.
+    async fn dropped_stubborn(after: Duration, fail: bool) -> (PgFixture, Session) {
+        let fx = pg_fixture("").await;
+        fx.db.admin().await.batch_execute(STUBBORN).await.unwrap();
+        let mut opts = SessionOptions::default();
+        opts.bounds.drain = Some(Duration::from_millis(300));
+        let mut s = fx.session(opts).await;
+        let sql = format!(
+            "INSERT INTO t VALUES (1, stubborn(statement_timestamp() + interval '{} ms', {fail}))",
+            after.as_millis()
+        );
+        abandon(&mut s, &sql).await;
+        (fx, s)
+    }
+
+    /// Waits until the insert that outlived its session has committed its row.
+    async fn row_appears(fx: &PgFixture) -> bool {
+        until(|| async { values(fx).await.as_deref() == Some("session") }).await
+    }
+
+    #[tokio::test]
+    async fn a_dropped_write_that_ignores_the_cap_cancel_reports_session_closed() {
+        let (fx, mut s) = dropped_stubborn(Duration::from_secs(6), false).await;
+        let r = settled(&mut s).await;
+        assert!(matches!(r, Err(ExecuteError::SessionClosed)), "{r:?}");
+        let next = run(&mut s, "SELECT 1", Limits::default()).await.remove(0);
+        assert!(
+            matches!(next, Err(ExecuteError::SessionClosed)),
+            "{:?}",
+            next.map(|_| ())
+        );
+        assert!(row_appears(&fx).await, "the write never committed");
+    }
+
+    #[tokio::test]
+    async fn closing_after_a_dropped_write_that_ignores_the_cap_cancel_reports_session_closed() {
+        let (fx, s) = dropped_stubborn(Duration::from_secs(6), false).await;
+        let c = closed(s).await;
+        assert!(matches!(c, Err(ExecuteError::SessionClosed)), "{c:?}");
+        assert!(row_appears(&fx).await, "the write never committed");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_write_that_ignores_the_cap_cancel_but_ends_in_time_settles_ok() {
+        let (fx, mut s) = dropped_stubborn(Duration::from_millis(1100), false).await;
+        settled(&mut s).await.unwrap();
+        assert_eq!(first_cell(&mut s, "SELECT 1::text").await, text("1"));
+        assert_eq!(first_cell(&mut s, "SELECT v FROM t").await, text("session"));
+        closed(s).await.unwrap();
+        assert_eq!(values(&fx).await.as_deref(), Some("session"));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_write_that_fails_on_the_cap_cancel_reports_its_error_once() {
+        let (fx, mut s) = dropped_stubborn(Duration::from_secs(6), true).await;
+        let r = settled(&mut s).await;
+        assert!(
+            matches!(&r, Err(ExecuteError::Database { code, .. }) if code == "23505"),
+            "{r:?}"
+        );
+        settled(&mut s).await.unwrap();
+        assert_eq!(first_cell(&mut s, "SELECT 1::text").await, text("1"));
+        closed(s).await.unwrap();
+        assert_eq!(values(&fx).await, None, "the failed write kept a row");
+    }
+
     /// A second connection holds an uncommitted `(1, 'holder')`, so the session's insert of
     /// the same key waits on it until the holder ends with `end`.
     async fn dropped_behind_a_holder(end: &str) -> (PgFixture, Session) {
