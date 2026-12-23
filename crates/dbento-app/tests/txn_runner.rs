@@ -480,7 +480,7 @@ async fn a_connection_cut_during_a_read_says_only_that_the_session_closed() {
     let seen = run_done(&ev, 1).await;
     assert_eq!(
         disconnects(&seen),
-        ["the session closed; any open transaction is lost"],
+        ["the session closed; a transaction not yet committed is lost"],
         "{seen:?}"
     );
     assert!(

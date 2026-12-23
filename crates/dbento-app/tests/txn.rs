@@ -133,13 +133,13 @@ fn the_unconfirmed_notices_say_what_to_do_and_a_refusal_says_the_run_did_not_sta
     );
     assert_eq!(
         COMMIT_UNCONFIRMED,
-        "The connection closed during COMMIT, so its changes may or may not have been saved. \
+        "The connection closed while committing, so the changes may or may not have been saved. \
          Check the data before running it again."
     );
     assert_eq!(refused_text(false), COMMIT_UNCONFIRMED_REFUSED);
     assert_eq!(
         COMMIT_UNCONFIRMED_REFUSED,
-        "This run did not start, because the last COMMIT may or may not have been saved. \
+        "This run did not start, because the last transaction may or may not have been saved. \
          Check the data, then run again."
     );
     let both = refused_text(true);

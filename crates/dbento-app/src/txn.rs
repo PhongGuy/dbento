@@ -26,9 +26,9 @@ pub const COMMIT_UNKNOWN: &str = "The connection broke during COMMIT, so whether
 /// Shown when the session closed before the database confirmed a write outside a transaction.
 pub const WRITE_UNCONFIRMED: &str = "The connection closed, so the last write may or may not have been saved. Check the data before running it again.";
 /// Shown when the session closed under a statement that may have committed its transaction.
-pub const COMMIT_UNCONFIRMED: &str = "The connection closed during COMMIT, so its changes may or may not have been saved. Check the data before running it again.";
-/// Shown when the run after an unconfirmed COMMIT is refused, once.
-pub const COMMIT_UNCONFIRMED_REFUSED: &str = "This run did not start, because the last COMMIT may or may not have been saved. Check the data, then run again.";
+pub const COMMIT_UNCONFIRMED: &str = "The connection closed while committing, so the changes may or may not have been saved. Check the data before running it again.";
+/// Shown when the run after an unconfirmed commit is refused, once.
+pub const COMMIT_UNCONFIRMED_REFUSED: &str = "This run did not start, because the last transaction may or may not have been saved. Check the data, then run again.";
 /// Shown when Commit finds no open transaction.
 pub const NOTHING_OPEN: &str = "No transaction is open, so there is nothing to commit.";
 /// Why the mode cannot change while a transaction is open.
@@ -479,7 +479,7 @@ pub fn lost_text(statements: u64) -> String {
     )
 }
 
-/// What the tab says when the run after an unconfirmed COMMIT is refused; `settings_lost` adds
+/// What the tab says when the run after an unconfirmed commit is refused; `settings_lost` adds
 /// that the session's own settings went with it, since this is then the only notice left.
 pub fn refused_text(settings_lost: bool) -> String {
     if settings_lost {

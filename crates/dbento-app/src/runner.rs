@@ -1211,7 +1211,7 @@ pub fn database_label(engine: Engine, name: &str) -> String {
 
 /// Why a session ends: a cut-short read-only result, or a lost connection.
 const CUT_READ_ONLY: &str = "the read-only session closed to end a cut-short result";
-const LOST: &str = "the session closed; any open transaction is lost";
+const LOST: &str = "the session closed; a transaction not yet committed is lost";
 /// Why a Commit or Rollback that raised no error still failed: the state after it is unknown.
 const END_UNCONFIRMED: &str = "the session cannot tell whether the transaction ended";
 /// Added to a SQLite commit that failed while another tab's read still held the file.
