@@ -4639,7 +4639,12 @@ impl TabModel {
     /// one statement (`statement_count`, so a SurrealDB unit of several never re-runs), the
     /// row limit has a next step, and no Count or Export holds the session.
     pub fn can_run_again(&self) -> bool {
-        // Only read-only statements park, so an expired result needs no write check here.
+        self.rerun_ready() && self.run_again_target().is_some()
+    }
+
+    // The gates `can_run_again` and `can_rerun` share. Only read-only statements park, so an
+    // expired result needs no write check here.
+    fn rerun_ready(&self) -> bool {
         let Some(last) = self.results.last() else {
             return false;
         };
@@ -4656,8 +4661,31 @@ impl TabModel {
                 self.cap_view(last.stmt),
                 Some(CapView::Ended { expired: Some(_) })
             )
-            && self.run_again_target().is_some()
             && !self.session_held()
+    }
+
+    /// `can_run_again` without its next row limit: the run reruns as it was. Also false while
+    /// fenced or while a commit holds staged edits.
+    pub fn can_rerun(&self) -> bool {
+        self.rerun_ready() && self.fence.is_none() && !self.commit_holds_edits()
+    }
+
+    /// Re-runs the run text as it was, same row limit, from the editor offset it started at.
+    /// False unless `can_rerun`.
+    pub fn rerun(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((_, text)) = self.run_text.clone().filter(|_| self.can_rerun()) else {
+            return false;
+        };
+        let (start, params) = (self.run_start, self.run_params.clone());
+        self.run_at(text, start, params, cx);
+        true
+    }
+
+    /// Whether the last run text holds more than one statement.
+    pub fn ran_script(&self) -> bool {
+        self.run_text
+            .as_ref()
+            .is_some_and(|(engine, text)| statement_count(*engine, text) > 1)
     }
 
     /// The limit `run_again` re-runs with: the step holding the last result's counted total
