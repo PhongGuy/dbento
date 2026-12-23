@@ -343,10 +343,9 @@ async fn a_cancelled_drain_before_a_clean_end_still_reports() {
     );
 }
 
-/// Runs `setup` as run 0, then `sql` as run 1 on a runner whose event channel holds one event,
-/// so the runner waits after executing statement 0 until its `Executing` is read. `cut` is sent in that wait, and
-/// with `cancel` the engine cancel fires after it, as the tab's Stop does. Returns run 1's
-/// events and the runner.
+/// Runs `setup`, then sends `cut` (and with `cancel` the engine cancel) once run 1's `sql`
+/// has executed statement 0 but not yet read it: a one-event channel holds the runner there.
+/// Returns run 1's events and the runner.
 async fn cut_after_execute(
     spec: RunnerSpec,
     setup: &str,
