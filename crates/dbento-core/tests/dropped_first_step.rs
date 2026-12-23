@@ -385,6 +385,17 @@ mod postgres {
         assert_eq!(values(&fx).await, None, "the failed write kept a row");
     }
 
+    #[tokio::test]
+    async fn closing_after_a_dropped_write_that_fails_on_the_cap_cancel_reports_its_error() {
+        let (fx, s) = dropped_stubborn(Duration::from_secs(6), true).await;
+        let c = closed(s).await;
+        assert!(
+            matches!(&c, Err(ExecuteError::Database { code, .. }) if code == "23505"),
+            "{c:?}"
+        );
+        assert_eq!(values(&fx).await, None, "the failed write kept a row");
+    }
+
     /// A second connection holds an uncommitted `(1, 'holder')`, so the session's insert of
     /// the same key waits on it until the holder ends with `end`.
     async fn dropped_behind_a_holder(end: &str) -> (PgFixture, Session) {

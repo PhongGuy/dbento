@@ -1796,6 +1796,8 @@ impl Session {
     /// cap; reports a drain error. Idempotent; a no-op when idle. Past the cap the session
     /// is closed and this returns [`ExecuteError::StoppedAtDrainCap`] for a statement that
     /// may write, or [`ExecuteError::SessionClosed`] as on a session whose connection ended;
+    /// on Postgres a write that ends within 2 s of the cap's cancel instead keeps the session
+    /// and returns its own error, or `Ok`.
     /// MySQL kills any statement with `KILL QUERY` and always returns `StoppedAtDrainCap`.
     /// For a write whose `execute` was dropped before its first answer, SQLite, DuckDB,
     /// Postgres, SQL Server and libSQL past the response head report its failure here once;
@@ -2651,8 +2653,9 @@ impl Session {
     /// unread rows are drained first, so its commit is kept; an error from that drain, or one
     /// an earlier drain left unreported, is returned. Past the drain cap Postgres cancels the
     /// write and returns [`ExecuteError::StoppedAtDrainCap`] once the server confirms the stop
-    /// within 2 s, otherwise [`ExecuteError::SessionClosed`]; MySQL kills any statement with
-    /// `KILL QUERY` and returns the same; SQLite and DuckDB return the same for a write the cap
+    /// within 2 s, the write's own error or `Ok` when it ends in that time, and otherwise
+    /// [`ExecuteError::SessionClosed`]. MySQL kills any statement with `KILL QUERY` and returns
+    /// `StoppedAtDrainCap`; SQLite and DuckDB return the same for a write the cap
     /// stopped, and [`ExecuteError::SessionClosed`] when it does not stop, its fate unknown.
     /// A write whose `execute` was dropped is reported as [`Session::settle`] reports it.
     pub async fn close(self) -> Result<(), ExecuteError> {
