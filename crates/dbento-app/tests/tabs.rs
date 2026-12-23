@@ -364,3 +364,49 @@ fn the_wheel_scrolls_the_strip_sideways(cx: &mut TestAppContext) {
         "the tabs moved right: {before:?} -> {after:?}"
     );
 }
+
+#[gpui_kit::test]
+fn narrowing_the_strip_keeps_the_active_tab_in_view(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    cx.simulate_window_resize(o.win, size(px(1280.), px(800.)));
+    for _ in 0..4 {
+        click(cx, &o, "tab-new");
+    }
+    assert_eq!((count(cx, &o), active(cx, &o)), (5, Some(4)));
+    assert!(in_view(cx, &o, 0) && in_view(cx, &o, 4), "all five fit");
+    cx.simulate_window_resize(o.win, size(px(700.), px(800.)));
+    cx.run_until_parked();
+    let strip = bounds(cx, &o, "tab-scroll");
+    let total: Pixels = (0..5usize)
+        .map(|ix| bounds(cx, &o, ("tab", ix)).size.width)
+        .fold(px(0.), |a, w| a + w);
+    assert!(total > strip.size.width, "the strip overflows: {total:?}");
+    assert!(in_view(cx, &o, 4), "the active tab stays in view");
+    let close = bounds(cx, &o, ("tab-close", 4usize));
+    assert!(
+        close.left() >= strip.left() && close.right() <= strip.right(),
+        "the active tab's close button stays reachable: {close:?} in {strip:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn a_wheel_scroll_survives_a_repaint_at_the_same_width(cx: &mut TestAppContext) {
+    let o = ten_tabs_at_900(cx);
+    cx.update_window(o.win, |_, w, cx| {
+        w.scroll(
+            "tab-scroll",
+            ScrollDelta::Pixels(point(px(0.), px(200.))),
+            cx,
+        )
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let scrolled = bounds(cx, &o, ("tab", 9usize)).left();
+    o.shell.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let after = bounds(cx, &o, ("tab", 9usize)).left();
+    assert_eq!(
+        scrolled, after,
+        "a same-width frame keeps the wheel's offset"
+    );
+}
