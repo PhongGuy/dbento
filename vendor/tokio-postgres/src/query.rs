@@ -263,7 +263,9 @@ where
         frontend::sync(buf);
         Ok(buf.split().freeze())
     })?;
-    let responses = start(client, buf).await?;
+    // BindComplete may come only when the statement ends, so the stream reads it: a caller
+    // that drops the wait then still holds the reply.
+    let responses = client.send(RequestMessages::Single(FrontendMessage::Raw(buf)))?;
     Ok(SimpleQueryStream::extended(responses))
 }
 

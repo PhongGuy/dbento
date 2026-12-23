@@ -1,9 +1,11 @@
 //! The results footer at the total memory cap: its words at every width, and after a memory end.
-use crate::support::{MANY, Opened, hover, label_of, launched, opened, present, wait_real};
+use crate::support::{
+    MANY, Opened, click_id, hover, label_of, launched, opened, present, wait_real,
+};
 use dbento_app::results::{OwnLimit, own_pause};
 use dbento_app::results_pane::{
-    auto_pause_compact, auto_pause_short, auto_pause_text, expiry_note, expiry_tip, expiry_warns,
-    note_tip,
+    MORE_ROWS_RELEASED, MemoryStop, auto_pause_compact, auto_pause_short, auto_pause_text,
+    expiry_note, expiry_tip, expiry_warns, memory_tip, note_tip,
 };
 use dbento_app::runner::{Event, ParkEnd};
 use dbento_app::tab_model::{AutoPause, Expiry};
@@ -15,6 +17,9 @@ use std::time::Duration;
 const NOTE: &str = "Loading stopped: open results reached the memory limit";
 const ROWS_NOTE: &str = "Loading stopped at the auto-load limit of 500,000 rows";
 const HALF_NOTE: &str = "Loading stopped at half the memory budget";
+const FULL_TIP: &str = "Loading does not resume by itself. Close other results or raise the limit, \
+    then run the query again.";
+const ROOM_TIP: &str = "There is room again. Run the query again to load more.";
 const OWN_TIP: &str = "Past this limit, rows load only when asked for before the result goes idle.";
 
 fn parked(cx: &mut TestAppContext) -> Opened {
@@ -69,10 +74,34 @@ fn to_the_middle_level(cx: &mut TestAppContext, o: &Opened) {
 #[test]
 fn the_memory_texts_read_as_the_spec_says() {
     assert_eq!(expiry_note(Expiry::Memory), NOTE);
+    assert_eq!(expiry_tip(Expiry::Memory).as_deref(), Some(FULL_TIP));
     assert_eq!(
-        expiry_tip(Expiry::Memory).as_deref(),
-        Some("Close other results or raise the limit, then run again.")
+        memory_tip(MemoryStop::Query, false).as_deref(),
+        Some(FULL_TIP)
     );
+    assert_eq!(
+        memory_tip(MemoryStop::Query, true).as_deref(),
+        Some(ROOM_TIP)
+    );
+    assert_eq!(
+        memory_tip(MemoryStop::Script, false).as_deref(),
+        Some(
+            "Loading does not resume by itself. Close other results or raise the limit, \
+             then run the script again."
+        )
+    );
+    assert_eq!(
+        memory_tip(MemoryStop::Script, true).as_deref(),
+        Some("There is room again. Run the script again to load more.")
+    );
+    assert_eq!(
+        memory_tip(MemoryStop::Browse, false).as_deref(),
+        Some(
+            "Fetch next loads more now; scrolling loads on once other results are closed \
+             or the limit is raised."
+        )
+    );
+    assert_eq!(memory_tip(MemoryStop::Browse, true), None);
     assert!(expiry_warns(Expiry::Memory));
     let total = AutoPause::Total {
         held: 3 << 29,
@@ -87,10 +116,148 @@ fn the_memory_texts_read_as_the_spec_says() {
     }
 }
 
+/// The `footer-note` tooltip text after hovering it, then the pointer moved off.
+fn note_tooltip(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
+    assert!(has_tip(cx, o, "footer-note"), "the note raises a tooltip");
+    let text = label_of(cx, o.win, "tooltip-text");
+    hover(cx, o.win, "result-grid");
+    text
+}
+/// Sets the shared total cap and lets the footer re-read it.
+fn cap_at(cx: &mut TestAppContext, o: &Opened, cap: Option<u64>) {
+    o.model(cx).update(cx, |m, cx| {
+        m.set_total_cap(cap);
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
 #[gpui_kit::test]
 fn a_query_ended_for_memory_offers_the_memory_limit_not_more_rows(cx: &mut TestAppContext) {
-    let o = parked(cx);
+    let o = memory_ended(cx);
+    cap_at(cx, &o, Some(1));
+    assert_eq!(label_of(cx, o.win, "footer-note").as_deref(), Some(NOTE));
+    assert_eq!(
+        label_of(cx, o.win, "auto-pause-raise-limit").as_deref(),
+        Some("Raise limit")
+    );
+    for id in [
+        "memory-run-again",
+        "run-again",
+        "raise-limit",
+        "auto-load-paused",
+        "fetch-next",
+    ] {
+        assert!(!present(cx, o.win, id), "{id} is the wrong remedy");
+    }
+    let want = format!("{NOTE}\n{FULL_TIP}");
+    assert_eq!(note_tooltip(cx, &o).as_deref(), Some(want.as_str()));
+}
+
+#[gpui_kit::test]
+fn a_query_ended_for_memory_offers_a_rerun_once_there_is_room(cx: &mut TestAppContext) {
+    let o = memory_ended(cx);
+    cap_at(cx, &o, Some(1));
+    cap_at(cx, &o, None);
+    assert_eq!(label_of(cx, o.win, "footer-note").as_deref(), Some(NOTE));
+    assert_eq!(
+        label_of(cx, o.win, "memory-run-again").as_deref(),
+        Some("Run again")
+    );
+    for id in [
+        "auto-pause-raise-limit",
+        "run-again",
+        "raise-limit",
+        "fetch-next",
+    ] {
+        assert!(!present(cx, o.win, id), "{id} is the wrong remedy");
+    }
+    let want = format!("{NOTE}\n{ROOM_TIP}");
+    assert_eq!(note_tooltip(cx, &o).as_deref(), Some(want.as_str()));
+}
+
+#[gpui_kit::test]
+fn the_memory_rerun_runs_the_same_query_with_the_same_limit(cx: &mut TestAppContext) {
+    let o = memory_ended(cx);
+    cap_at(cx, &o, None);
     let m = o.model(cx);
+    let (run, sql) = m.read_with(cx, |m, _| (m.run_id(), m.results()[0].sql.clone()));
+    click_id(cx, o.win, "memory-run-again");
+    wait_real(cx, "the rerun to park", |cx| {
+        m.read_with(cx, |m, _| m.run_id() != run && m.parked_at_cap().is_some())
+    });
+    m.read_with(cx, |m, _| {
+        assert_eq!(m.results()[0].sql, sql, "the same SQL");
+        assert_eq!(m.max_rows(), Some(1_000), "the same row limit");
+    });
+    assert!(
+        !present(cx, o.win, "memory-run-again"),
+        "the new run is no memory end"
+    );
+}
+
+/// A browse of a 5,000-row table parked at its cap, then ended for memory.
+fn browse_memory_ended(cx: &mut TestAppContext) -> Opened {
+    let big = "CREATE TABLE big(id INTEGER PRIMARY KEY, v TEXT); \
+        WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 5000) \
+        INSERT INTO big SELECT x, 'v' FROM r;";
+    let o = launched(cx, big, "");
+    o.open_relation(cx, "big", RelationKind::Table);
+    let m = o.model(cx);
+    wait_real(cx, "the park at the cap", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    m.update(cx, |m, cx| {
+        let run_id = m.run_id();
+        m.apply(Event::ParkExpired {
+            run_id,
+            by: ParkEnd::Memory,
+        });
+        m.cancel();
+        cx.notify();
+    });
+    wait_real(cx, "the end", |cx| {
+        m.read_with(cx, |m, _| m.continuation().is_some())
+    });
+    o
+}
+
+#[gpui_kit::test]
+fn a_browse_ended_for_memory_says_fetch_next_works_and_with_room_shows_the_usual_note(
+    cx: &mut TestAppContext,
+) {
+    let o = browse_memory_ended(cx);
+    cap_at(cx, &o, Some(1));
+    assert_eq!(label_of(cx, o.win, "footer-note").as_deref(), Some(NOTE));
+    let want = format!("{NOTE}\n{}", memory_tip(MemoryStop::Browse, false).unwrap());
+    assert_eq!(note_tooltip(cx, &o).as_deref(), Some(want.as_str()));
+    assert!(present(cx, o.win, "fetch-next"));
+    assert!(
+        !present(cx, o.win, "memory-run-again"),
+        "a browse continues instead"
+    );
+    cap_at(cx, &o, None);
+    assert_eq!(
+        label_of(cx, o.win, "footer-note").as_deref(),
+        Some(MORE_ROWS_RELEASED)
+    );
+    assert!(present(cx, o.win, "fetch-next"));
+    for id in ["memory-run-again", "auto-pause-raise-limit"] {
+        assert!(!present(cx, o.win, id), "{id} with room");
+    }
+}
+
+#[gpui_kit::test]
+fn a_script_ended_for_memory_says_run_the_script_again_and_offers_no_rerun(
+    cx: &mut TestAppContext,
+) {
+    let o = opened(cx, "", "", 0);
+    let m = o.model(cx);
+    m.update(cx, |m, _| m.set_max_rows(Some(1_000)));
+    o.run(cx, &format!("SELECT 1 AS a; {MANY}"));
+    wait_real(cx, "the park at the cap", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
     m.update(cx, |m, cx| {
         let run_id = m.run_id();
         m.apply(Event::ParkExpired {
@@ -102,18 +269,106 @@ fn a_query_ended_for_memory_offers_the_memory_limit_not_more_rows(cx: &mut TestA
     });
     wait_real(cx, "the end", |cx| {
         m.read_with(cx, |m, _| {
+            !m.running() && m.results().last().is_some_and(|r| r.store.end().is_some())
+        })
+    });
+    for (cap, room) in [(Some(1), false), (None, true)] {
+        cap_at(cx, &o, cap);
+        assert_eq!(label_of(cx, o.win, "footer-note").as_deref(), Some(NOTE));
+        let want = format!("{NOTE}\n{}", memory_tip(MemoryStop::Script, room).unwrap());
+        assert_eq!(note_tooltip(cx, &o).as_deref(), Some(want.as_str()));
+        assert!(!present(cx, o.win, "memory-run-again"), "room {room}");
+    }
+}
+
+// At every width the rerun stays whole inside the footer, and the note's tooltip reads whole.
+#[gpui_kit::test]
+fn the_memory_rerun_and_its_tooltip_read_at_every_width(cx: &mut TestAppContext) {
+    let o = memory_ended(cx);
+    cap_at(cx, &o, None);
+    let want = format!("{NOTE}\n{ROOM_TIP}");
+    for w in [1_280., 900., 480.] {
+        resize(cx, &o, w);
+        assert_eq!(
+            note_tooltip(cx, &o).as_deref(),
+            Some(want.as_str()),
+            "at {w}"
+        );
+        let footer = bounds_of(cx, &o, "result-footer").unwrap();
+        let items = bounds_of(cx, &o, "footer-items").unwrap();
+        let left = bounds_of(cx, &o, "footer-left").unwrap();
+        let b = bounds_of(cx, &o, "memory-run-again").unwrap_or_else(|| panic!("at {w}"));
+        assert!(
+            b.size.width > px(8.)
+                && b.left() >= items.right() - px(0.5)
+                && b.right() <= left.right() + px(0.5),
+            "at {w}: {b:?} is clipped: items {items:?}, left {left:?}"
+        );
+        assert!(
+            b.top() >= footer.top() - px(0.5) && b.bottom() <= footer.bottom() + px(0.5),
+            "at {w}: {b:?} leaves the footer {footer:?}"
+        );
+    }
+}
+
+// Closing the other results frees room, so the stopped tab's footer re-reads the ledger.
+#[gpui_kit::test]
+fn a_memory_end_wakes_once_the_other_results_drop(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "", 0);
+    o.run(
+        cx,
+        "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 100) \
+         SELECT x, randomblob(10000) AS b FROM r",
+    );
+    let first = o.model(cx);
+    wait_real(cx, "the first run", |cx| {
+        first.read_with(cx, |m, _| {
+            !m.running() && m.results().first().is_some_and(|r| r.store.end().is_some())
+        })
+    });
+    let big = o.shell.read_with(cx, |s, _| s.result_ledger().total());
+    click_id(cx, o.win, "tab-new");
+    let b = o.model(cx);
+    b.update(cx, |m, _| {
+        m.set_max_rows(Some(1_000));
+        m.set_total_cap(Some(big));
+    });
+    o.run(cx, MANY);
+    wait_real(cx, "the park at the cap", |cx| {
+        b.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    b.update(cx, |m, cx| {
+        let run_id = m.run_id();
+        m.apply(Event::ParkExpired {
+            run_id,
+            by: ParkEnd::Memory,
+        });
+        m.cancel();
+        cx.notify();
+    });
+    wait_real(cx, "the end", |cx| {
+        b.read_with(cx, |m, _| {
             !m.running() && m.results()[0].store.end().is_some()
         })
     });
-    assert_eq!(label_of(cx, o.win, "footer-note").as_deref(), Some(NOTE));
-    assert_eq!(
-        label_of(cx, o.win, "auto-pause-raise-limit").as_deref(),
-        Some("Raise limit")
+    assert!(
+        present(cx, o.win, "auto-pause-raise-limit"),
+        "the ledger is full"
     );
-    for id in ["run-again", "raise-limit", "auto-load-paused", "fetch-next"] {
-        assert!(!present(cx, o.win, id), "{id} is the wrong remedy");
-    }
-    assert!(has_tip(cx, &o, "footer-note"));
+    let woke = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = std::rc::Rc::clone(&woke);
+    cx.update(|cx| {
+        cx.observe(&b, move |_, _| count.set(count.get() + 1))
+            .detach()
+    });
+    let shell = o.shell.clone();
+    cx.update_window(o.win, |_, w, cx| {
+        shell.update(cx, |s, cx| s.drop_other_results(Some(1), w, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(woke.get() > 0, "the stopped tab was woken");
+    assert!(present(cx, o.win, "memory-run-again"), "room again");
 }
 
 #[gpui_kit::test]
@@ -390,7 +645,8 @@ fn the_memory_note_tooltip_carries_the_note_and_its_remedy(cx: &mut TestAppConte
             !m.running() && m.results()[0].store.end().is_some()
         })
     });
-    let want = format!("{NOTE}\n{}", expiry_tip(Expiry::Memory).unwrap());
+    cap_at(cx, &o, Some(1));
+    let want = format!("{NOTE}\n{FULL_TIP}");
     for w in [1_280., 480.] {
         resize(cx, &o, w);
         assert!(has_tip(cx, &o, "footer-note"), "at {w}");
