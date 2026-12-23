@@ -3,7 +3,6 @@
 //! Public types are thin wrappers that dispatch over a crate-internal enum with one variant
 //! per engine; each engine implements [`Driver`].
 
-use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,6 +50,7 @@ use crate::ssh::{Dialer, HostKey, HostKeyProblem, SshEnv, SshLink, resolved, tun
 #[cfg(feature = "surrealdb")]
 use crate::surreal::{cancel::SurrealCancel, driver::SurrealDriver};
 use crate::txn::{TxnError, TxnState};
+use crate::unconfirmed::Unconfirmed;
 use crate::value::{ColumnInfo, ResultBatch};
 use crate::workspace::{AiConfig, ConnectionConfig, Engine, ProxyConfig, Workspace};
 use crate::{CaPem, Secret, SshLinks, SshPrompter, SshSecrets};
@@ -677,9 +677,15 @@ pub enum ExecuteError {
         /// Why it is refused.
         reason: String,
     },
-    /// The session's connection is gone.
+    /// The session's connection is gone, and no write is left whose fate is unknown.
     #[error("the session is closed")]
     SessionClosed,
+    /// The session closed before the database confirmed a statement that may have saved changes.
+    #[error(
+        "the connection closed before the database confirmed the last write, so it may or \
+         may not have been saved; check the data before running it again"
+    )]
+    WriteUnconfirmed,
     /// A cut-short statement was still running past the drain cap, so it was stopped and its
     /// connection dropped; the session is closed. A transactional write is rolled back; a
     /// non-transactional one (such as MySQL MyISAM) may keep what it wrote before the stop.
@@ -788,6 +794,7 @@ impl ExecuteError {
         matches!(
             self,
             ExecuteError::SessionClosed
+                | ExecuteError::WriteUnconfirmed
                 | ExecuteError::SessionEnded { .. }
                 | ExecuteError::StoppedAtDrainCap
         )
@@ -826,6 +833,13 @@ pub(crate) struct Prepared {
     /// The result columns the prepared statement will return, where the driver knows before
     /// it runs (SQLite, Postgres); `None` elsewhere.
     pub(crate) column_count: Option<usize>,
+}
+
+/// What a driver's worker hands over for one `Next`.
+pub(crate) struct Handed {
+    pub(crate) prepared: Prepared,
+    /// A later result of the batch already running, not a new batch.
+    pub(crate) continues: bool,
 }
 
 /// One event of a running statement.
@@ -905,6 +919,10 @@ pub(crate) trait Driver: Sized + Send {
     async fn connect(params: ConnectParams<'_>) -> Result<Self, ConnectError>;
     fn start_script(&mut self, sql: &str) -> Self::Script;
     async fn prepare_next(script: &mut Self::Script) -> Option<Result<Prepared, ExecuteError>>;
+    /// Whether what `prepare_next` last gave is a later result of the batch already running.
+    fn continues(_script: &Self::Script) -> bool {
+        false
+    }
     async fn is_last(script: &mut Self::Script) -> bool;
     async fn execute(
         script: &mut Self::Script,
@@ -1149,13 +1167,16 @@ pub async fn connect(
         }
     };
     params.dialer = dialer(ssh.as_ref(), conn.proxy(), proxy_secret);
+    let engine = conn.engine();
+    let flag = |level| Unconfirmed::new(engine, level == Some(ReadOnlyEnforcement::Database));
     // Every engine's session holds the link, so dropping the session closes the tunnel.
-    let mut session = match conn.engine() {
+    let mut session = match engine {
         Engine::Postgres => {
             let d = PgDriver::connect(params).await?;
             let level = d.read_only_level(read_only);
             Ok(Session {
                 inner: SessionInner::Postgres(d),
+                unconfirmed: flag(level),
                 read_only: level,
                 ssh: None,
                 ai_session: false,
@@ -1166,6 +1187,7 @@ pub async fn connect(
             let level = d.read_only_level(read_only);
             Ok(Session {
                 inner: SessionInner::Mysql(d),
+                unconfirmed: flag(level),
                 read_only: level,
                 ssh: None,
                 ai_session: false,
@@ -1176,6 +1198,7 @@ pub async fn connect(
             let level = d.read_only_level(read_only);
             Ok(Session {
                 inner: SessionInner::Sqlite(d),
+                unconfirmed: flag(level),
                 read_only: level,
                 ssh: None,
                 ai_session: false,
@@ -1186,6 +1209,7 @@ pub async fn connect(
             let level = d.read_only_level(read_only);
             Ok(Session {
                 inner: SessionInner::Mssql(d),
+                unconfirmed: flag(level),
                 read_only: level,
                 ssh: None,
                 ai_session: false,
@@ -1197,6 +1221,7 @@ pub async fn connect(
             let level = d.read_only_level(read_only);
             Ok(Session {
                 inner: SessionInner::Duckdb(d),
+                unconfirmed: flag(level),
                 read_only: level,
                 ssh: None,
                 ai_session: false,
@@ -1212,6 +1237,7 @@ pub async fn connect(
             let level = d.read_only_level(read_only);
             Ok(Session {
                 inner: SessionInner::Mongodb(d),
+                unconfirmed: flag(level),
                 read_only: level,
                 ssh: None,
                 ai_session: false,
@@ -1227,6 +1253,7 @@ pub async fn connect(
             let level = d.read_only_level(read_only);
             Ok(Session {
                 inner: SessionInner::Surreal(d),
+                unconfirmed: flag(level),
                 read_only: level,
                 ssh: None,
                 ai_session: false,
@@ -1242,6 +1269,7 @@ pub async fn connect(
             let level = d.read_only_level(read_only);
             Ok(Session {
                 inner: SessionInner::Redis(d),
+                unconfirmed: flag(level),
                 read_only: level,
                 ssh: None,
                 ai_session: false,
@@ -1257,6 +1285,7 @@ pub async fn connect(
             let level = d.read_only_level(read_only);
             Ok(Session {
                 inner: SessionInner::Dynamodb(d),
+                unconfirmed: flag(level),
                 read_only: level,
                 ssh: None,
                 ai_session: false,
@@ -1272,6 +1301,7 @@ pub async fn connect(
             let level = d.read_only_level(read_only);
             Ok(Session {
                 inner: SessionInner::S3(d),
+                unconfirmed: flag(level),
                 read_only: level,
                 ssh: None,
                 ai_session: false,
@@ -1287,6 +1317,7 @@ pub async fn connect(
             let level = d.read_only_level(read_only);
             Ok(Session {
                 inner: SessionInner::Libsql(d),
+                unconfirmed: flag(level),
                 read_only: level,
                 ssh: None,
                 ai_session: false,
@@ -1368,6 +1399,7 @@ pub(crate) enum ReadOnlyMode {
 /// An open connection to one database.
 pub struct Session {
     inner: SessionInner,
+    unconfirmed: Unconfirmed,
     read_only: Option<ReadOnlyEnforcement>,
     /// The SSH link the driver's connection runs through; declared after `inner` so the
     /// driver closes before the link, and dropping the session ends SSH.
@@ -1598,7 +1630,7 @@ impl Session {
         };
         Ok(Script {
             inner,
-            _session: PhantomData,
+            unconfirmed: &mut self.unconfirmed,
         })
     }
 
@@ -1626,7 +1658,7 @@ impl Session {
         };
         Script {
             inner,
-            _session: PhantomData,
+            unconfirmed: &mut self.unconfirmed,
         }
     }
 
@@ -1716,41 +1748,41 @@ impl Session {
             };
             return Script {
                 inner: ScriptInner::Postgres(script),
-                _session: PhantomData,
+                unconfirmed: &mut self.unconfirmed,
             };
         }
         if let SessionInner::Sqlite(d) = &mut self.inner {
             return Script {
                 inner: ScriptInner::Sqlite(d.start_script_with(sql, values.clone())),
-                _session: PhantomData,
+                unconfirmed: &mut self.unconfirmed,
             };
         }
         if let (SessionInner::Mysql(d), ReadOnlyMode::MysqlWrapper { .. }) = (&mut self.inner, mode)
         {
             return Script {
                 inner: ScriptInner::Mysql(d.start_read_only_script(sql)),
-                _session: PhantomData,
+                unconfirmed: &mut self.unconfirmed,
             };
         }
         #[cfg(feature = "duckdb")]
         if let (SessionInner::Duckdb(d), ReadOnlyMode::DuckWrapper) = (&mut self.inner, mode) {
             return Script {
                 inner: ScriptInner::Duckdb(d.start_read_only_script(sql)),
-                _session: PhantomData,
+                unconfirmed: &mut self.unconfirmed,
             };
         }
         #[cfg(feature = "redis")]
         if let (SessionInner::Redis(d), ReadOnlyMode::Gated) = (&mut self.inner, mode) {
             return Script {
                 inner: ScriptInner::Redis(Box::new(d.start_gated_script(sql))),
-                _session: PhantomData,
+                unconfirmed: &mut self.unconfirmed,
             };
         }
         #[cfg(feature = "dynamodb")]
         if let (SessionInner::Dynamodb(d), ReadOnlyMode::Gated) = (&mut self.inner, mode) {
             return Script {
                 inner: ScriptInner::Dynamodb(Box::new(d.start_gated_script(sql))),
-                _session: PhantomData,
+                unconfirmed: &mut self.unconfirmed,
             };
         }
         // S3's client has no call that writes, so its own script is already read-only.
@@ -1825,8 +1857,10 @@ impl Session {
     /// SQL Server waits on it past the cap.
     /// A caller that runs a second script on a session settles between them, since a stop
     /// kept for a dropped SQL Server script is otherwise answered for the next one.
+    /// Where this says `SessionClosed` for a write whose fate is unknown, the answer is
+    /// [`ExecuteError::WriteUnconfirmed`].
     pub async fn settle(&mut self) -> Result<(), ExecuteError> {
-        match &mut self.inner {
+        let settled = match &mut self.inner {
             SessionInner::Sqlite(d) => d.settle().await,
             SessionInner::Postgres(d) => d.settle().await,
             SessionInner::Mysql(d) => d.settle().await,
@@ -1847,7 +1881,8 @@ impl Session {
             // settle, and inline it would set the size of every engine's.
             #[cfg(feature = "libsql")]
             SessionInner::Libsql(d) => Box::pin(d.settle()).await,
-        }
+        };
+        self.unconfirmed.settled(settled)
     }
 
     /// Resolves once the session's connection has ended (the server closed it or the network
@@ -2606,38 +2641,41 @@ impl Session {
         if read_only {
             return Err(TxnError::ReadOnly);
         }
-        match driver {
+        let begun = match driver {
             TxnDriver::Postgres(d) => d.begin().await,
             TxnDriver::Sqlite(d) => d.begin().await,
             TxnDriver::Mysql(d) => d.begin().await,
             TxnDriver::Mssql(d) => d.begin().await,
             #[cfg(feature = "duckdb")]
             TxnDriver::Duckdb(d) => d.begin().await,
-        }
+        };
+        self.unconfirmed.settled_txn(begun)
     }
 
     /// Commits the open transaction block; a failed block is refused without sending anything.
     pub async fn commit(&mut self) -> Result<(), TxnError> {
-        match self.txn_driver().ok_or(TxnError::Unsupported)? {
+        let committed = match self.txn_driver().ok_or(TxnError::Unsupported)? {
             TxnDriver::Postgres(d) => d.commit().await,
             TxnDriver::Sqlite(d) => d.commit().await,
             TxnDriver::Mysql(d) => d.commit().await,
             TxnDriver::Mssql(d) => d.commit().await,
             #[cfg(feature = "duckdb")]
             TxnDriver::Duckdb(d) => d.commit().await,
-        }
+        };
+        self.unconfirmed.settled_txn(committed)
     }
 
     /// Rolls the open transaction block back, failed or not.
     pub async fn rollback(&mut self) -> Result<(), TxnError> {
-        match self.txn_driver().ok_or(TxnError::Unsupported)? {
+        let rolled_back = match self.txn_driver().ok_or(TxnError::Unsupported)? {
             TxnDriver::Postgres(d) => d.rollback().await,
             TxnDriver::Sqlite(d) => d.rollback().await,
             TxnDriver::Mysql(d) => d.rollback().await,
             TxnDriver::Mssql(d) => d.rollback().await,
             #[cfg(feature = "duckdb")]
             TxnDriver::Duckdb(d) => d.rollback().await,
-        }
+        };
+        self.unconfirmed.settled_txn(rolled_back)
     }
 
     /// The driver behind manual transaction control; `None` for an engine without it.
@@ -2676,8 +2714,11 @@ impl Session {
     /// write the cap stopped, and [`ExecuteError::SessionClosed`] when it does not stop, its
     /// fate unknown.
     /// A write whose `execute` was dropped is reported as [`Session::settle`] reports it.
+    /// Where this says `SessionClosed` for a write whose fate is unknown, the answer is
+    /// [`ExecuteError::WriteUnconfirmed`].
     pub async fn close(self) -> Result<(), ExecuteError> {
-        match self.inner {
+        let mut unconfirmed = self.unconfirmed;
+        let closed = match self.inner {
             SessionInner::Sqlite(d) => d.close().await,
             SessionInner::Postgres(d) => d.close().await,
             SessionInner::Mysql(d) => d.close().await,
@@ -2696,14 +2737,15 @@ impl Session {
             SessionInner::S3(d) => d.close().await,
             #[cfg(feature = "libsql")]
             SessionInner::Libsql(d) => Box::pin(d.close()).await,
-        }
+        };
+        unconfirmed.seen(closed)
     }
 }
 
 /// The statements of one script, in order, each prepared only when asked for.
 pub struct Script<'s> {
     inner: ScriptInner,
-    _session: PhantomData<&'s mut Session>,
+    unconfirmed: &'s mut Unconfirmed,
 }
 
 impl ScriptInner {
@@ -2731,6 +2773,39 @@ impl ScriptInner {
             ScriptInner::Libsql(_) => TxnState::Unknown,
         }
     }
+
+    /// See [`Driver::continues`].
+    fn continues(&self) -> bool {
+        match self {
+            ScriptInner::Sqlite(s) => SqliteDriver::continues(s),
+            ScriptInner::Postgres(s) => PgDriver::continues(s),
+            ScriptInner::Mysql(s) => MysqlDriver::continues(s),
+            ScriptInner::Mssql(s) => MssqlDriver::continues(s),
+            #[cfg(feature = "duckdb")]
+            ScriptInner::Duckdb(s) => DuckDriver::continues(s),
+            #[cfg(feature = "surrealdb")]
+            ScriptInner::Surreal(s) => SurrealDriver::continues(s),
+            #[cfg(feature = "mongodb")]
+            ScriptInner::Mongodb(s) => MongoDriver::continues(s),
+            #[cfg(feature = "redis")]
+            ScriptInner::Redis(s) => RedisSession::continues(s),
+            #[cfg(feature = "dynamodb")]
+            ScriptInner::Dynamodb(s) => DynamoSession::continues(s),
+            #[cfg(feature = "s3")]
+            ScriptInner::S3(s) => S3Session::continues(s),
+            #[cfg(feature = "libsql")]
+            ScriptInner::Libsql(s) => LibsqlDriver::continues(s),
+        }
+    }
+
+    /// Whether the session ended under this script. Only libSQL, whose cut replies need it, tells.
+    fn ended(&self) -> bool {
+        #[cfg(feature = "libsql")]
+        if let ScriptInner::Libsql(s) = self {
+            return s.ended();
+        }
+        false
+    }
 }
 
 impl Script<'_> {
@@ -2744,29 +2819,31 @@ impl Script<'_> {
     /// to prepare ends the script.
     pub async fn next(&mut self) -> Option<Result<Pending<'_>, ExecuteError>> {
         let prepared = match &mut self.inner {
-            ScriptInner::Sqlite(s) => SqliteDriver::prepare_next(s).await?,
-            ScriptInner::Postgres(s) => PgDriver::prepare_next(s).await?,
-            ScriptInner::Mysql(s) => MysqlDriver::prepare_next(s).await?,
-            ScriptInner::Mssql(s) => MssqlDriver::prepare_next(s).await?,
+            ScriptInner::Sqlite(s) => SqliteDriver::prepare_next(s).await,
+            ScriptInner::Postgres(s) => PgDriver::prepare_next(s).await,
+            ScriptInner::Mysql(s) => MysqlDriver::prepare_next(s).await,
+            ScriptInner::Mssql(s) => MssqlDriver::prepare_next(s).await,
             #[cfg(feature = "duckdb")]
-            ScriptInner::Duckdb(s) => DuckDriver::prepare_next(s).await?,
+            ScriptInner::Duckdb(s) => DuckDriver::prepare_next(s).await,
             #[cfg(feature = "surrealdb")]
-            ScriptInner::Surreal(s) => SurrealDriver::prepare_next(s).await?,
+            ScriptInner::Surreal(s) => SurrealDriver::prepare_next(s).await,
             #[cfg(feature = "mongodb")]
-            ScriptInner::Mongodb(s) => MongoDriver::prepare_next(s).await?,
+            ScriptInner::Mongodb(s) => MongoDriver::prepare_next(s).await,
             #[cfg(feature = "redis")]
-            ScriptInner::Redis(s) => RedisSession::prepare_next(s).await?,
+            ScriptInner::Redis(s) => RedisSession::prepare_next(s).await,
             #[cfg(feature = "dynamodb")]
-            ScriptInner::Dynamodb(s) => DynamoSession::prepare_next(s).await?,
+            ScriptInner::Dynamodb(s) => DynamoSession::prepare_next(s).await,
             #[cfg(feature = "s3")]
-            ScriptInner::S3(s) => S3Session::prepare_next(s).await?,
+            ScriptInner::S3(s) => S3Session::prepare_next(s).await,
             // Pinned on the heap, like its execute: the describe request would otherwise set the
             // size of every engine's `next`.
             #[cfg(feature = "libsql")]
-            ScriptInner::Libsql(s) => Box::pin(LibsqlDriver::prepare_next(s)).await?,
+            ScriptInner::Libsql(s) => Box::pin(LibsqlDriver::prepare_next(s)).await,
         };
+        let prepared = self.unconfirmed.next(prepared, self.inner.continues())?;
         Some(prepared.map(|prepared| Pending {
             script: &mut self.inner,
+            unconfirmed: &mut *self.unconfirmed,
             prepared,
         }))
     }
@@ -2775,6 +2852,7 @@ impl Script<'_> {
 /// A prepared statement, waiting to be executed or skipped.
 pub struct Pending<'a> {
     script: &'a mut ScriptInner,
+    unconfirmed: &'a mut Unconfirmed,
     prepared: Prepared,
 }
 
@@ -2833,63 +2911,73 @@ impl<'a> Pending<'a> {
     /// and keeps a dropped write's failure the same way, the write running on under the cap.
     /// MongoDB lets a dropped write run on and keeps its failure the same way.
     pub async fn execute(self, limits: Limits) -> Result<ResultStream<'a>, ExecuteError> {
-        let (columns, stream) = match &mut *self.script {
+        let state = self.script.transaction_state();
+        let Prepared {
+            sql,
+            classification,
+            ..
+        } = &self.prepared;
+        let persists = self.unconfirmed.sending(sql, classification, state);
+        let ran = match &mut *self.script {
             ScriptInner::Sqlite(s) => {
-                let (columns, stream) = SqliteDriver::execute(s, limits).await?;
-                (columns, StreamInner::Sqlite(stream))
+                let ran = SqliteDriver::execute(s, limits).await;
+                ran.map(|(columns, stream)| (columns, StreamInner::Sqlite(stream)))
             }
             ScriptInner::Postgres(s) => {
-                let (columns, stream) = PgDriver::execute(s, limits).await?;
-                (columns, StreamInner::Postgres(stream))
+                let ran = PgDriver::execute(s, limits).await;
+                ran.map(|(columns, stream)| (columns, StreamInner::Postgres(stream)))
             }
             ScriptInner::Mysql(s) => {
-                let (columns, stream) = MysqlDriver::execute(s, limits).await?;
-                (columns, StreamInner::Mysql(stream))
+                let ran = MysqlDriver::execute(s, limits).await;
+                ran.map(|(columns, stream)| (columns, StreamInner::Mysql(stream)))
             }
             ScriptInner::Mssql(s) => {
-                let (columns, stream) = MssqlDriver::execute(s, limits).await?;
-                (columns, StreamInner::Mssql(stream))
+                let ran = MssqlDriver::execute(s, limits).await;
+                ran.map(|(columns, stream)| (columns, StreamInner::Mssql(stream)))
             }
             #[cfg(feature = "duckdb")]
             ScriptInner::Duckdb(s) => {
-                let (columns, stream) = DuckDriver::execute(s, limits).await?;
-                (columns, StreamInner::Duckdb(stream))
+                let ran = DuckDriver::execute(s, limits).await;
+                ran.map(|(columns, stream)| (columns, StreamInner::Duckdb(stream)))
             }
             #[cfg(feature = "surrealdb")]
             ScriptInner::Surreal(s) => {
-                let (columns, stream) = SurrealDriver::execute(s, limits).await?;
-                (columns, StreamInner::Surreal(stream))
+                let ran = SurrealDriver::execute(s, limits).await;
+                ran.map(|(columns, stream)| (columns, StreamInner::Surreal(stream)))
             }
             #[cfg(feature = "mongodb")]
             // Pinned on the heap: its future is several times the size of any SQL engine's, and
             // inline it would set the size of every engine's `execute`.
             ScriptInner::Mongodb(s) => {
-                let (columns, stream) = Box::pin(MongoDriver::execute(s, limits)).await?;
-                (columns, StreamInner::Mongodb(Box::new(stream)))
+                let ran = Box::pin(MongoDriver::execute(s, limits)).await;
+                ran.map(|(columns, stream)| (columns, StreamInner::Mongodb(Box::new(stream))))
             }
             #[cfg(feature = "redis")]
             ScriptInner::Redis(s) => {
-                let (columns, stream) = Box::pin(RedisSession::execute(s, limits)).await?;
-                (columns, StreamInner::Redis(Box::new(stream)))
+                let ran = Box::pin(RedisSession::execute(s, limits)).await;
+                ran.map(|(columns, stream)| (columns, StreamInner::Redis(Box::new(stream))))
             }
             #[cfg(feature = "dynamodb")]
             ScriptInner::Dynamodb(s) => {
-                let (columns, stream) = Box::pin(DynamoSession::execute(s, limits)).await?;
-                (columns, StreamInner::Dynamodb(Box::new(stream)))
+                let ran = Box::pin(DynamoSession::execute(s, limits)).await;
+                ran.map(|(columns, stream)| (columns, StreamInner::Dynamodb(Box::new(stream))))
             }
             #[cfg(feature = "s3")]
             ScriptInner::S3(s) => {
-                let (columns, stream) = Box::pin(S3Session::execute(s, limits)).await?;
-                (columns, StreamInner::S3(Box::new(stream)))
+                let ran = Box::pin(S3Session::execute(s, limits)).await;
+                ran.map(|(columns, stream)| (columns, StreamInner::S3(Box::new(stream))))
             }
             #[cfg(feature = "libsql")]
             ScriptInner::Libsql(s) => {
-                let (columns, stream) = Box::pin(LibsqlDriver::execute(s, limits)).await?;
-                (columns, StreamInner::Libsql(Box::new(stream)))
+                let ran = Box::pin(LibsqlDriver::execute(s, limits)).await;
+                ran.map(|(columns, stream)| (columns, StreamInner::Libsql(Box::new(stream))))
             }
         };
+        let ran = self.unconfirmed.broke_off(ran, self.script.ended());
+        let (columns, stream) = self.unconfirmed.ran(ran, persists)?;
         Ok(ResultStream {
-            _script: self.script,
+            script: self.script,
+            unconfirmed: self.unconfirmed,
             stream,
             columns,
             outcome: None,
@@ -2903,7 +2991,8 @@ impl<'a> Pending<'a> {
 
 /// The rows of a running statement, delivered in batches.
 pub struct ResultStream<'a> {
-    _script: &'a mut ScriptInner,
+    script: &'a mut ScriptInner,
+    unconfirmed: &'a mut Unconfirmed,
     stream: StreamInner,
     columns: Vec<ColumnInfo>,
     outcome: Option<Outcome>,
@@ -2944,7 +3033,8 @@ impl ResultStream<'_> {
             #[cfg(feature = "libsql")]
             StreamInner::Libsql(s) => Box::pin(LibsqlDriver::next_event(s)).await,
         };
-        let item = match item {
+        let item = self.unconfirmed.broke_off(item, self.script.ended());
+        let item = match self.unconfirmed.seen(item) {
             Ok(i) => i,
             Err(e) => {
                 self.failed = true;
@@ -2954,6 +3044,10 @@ impl ResultStream<'_> {
         match item {
             StreamItem::Batch(b) => Ok(Some(b)),
             StreamItem::Done(o) => {
+                // A cut statement's own end is only known once the session settles.
+                if !o.truncated {
+                    self.unconfirmed.done();
+                }
                 self.outcome = Some(o);
                 Ok(None)
             }
@@ -3259,6 +3353,9 @@ fn explain_param_refusal(engine: Engine, statement: &str) -> Option<String> {
         }
     }
 }
+
+#[cfg(test)]
+mod batch_end_tests;
 
 #[cfg(test)]
 mod tests {

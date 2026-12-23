@@ -208,6 +208,7 @@ mod proxy_route;
 mod session;
 mod split;
 mod surreal;
+mod unconfirmed;
 pub use session::{
     AiLogin, CancelHandle, Capabilities, Classification, ConnectError, ExecuteError, ExtendError,
     Flavor, Limits, OnTruncate, Outcome, Pending, PendingExplain, QueryLanguage,

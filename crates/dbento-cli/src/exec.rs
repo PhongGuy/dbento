@@ -456,8 +456,7 @@ async fn run_and_close(mut session: Session, run: &Run<'_>, sink: &mut impl Sink
     if let Some(e) = &closed {
         eprintln!("error: after the last statement: {}", described(e, engine));
     }
-    // The run has one error slot; the settle's stop is the one that ended the script.
-    let closing = settled.as_ref().map(|s| &s.error).or(closed.as_ref());
+    let closing = run_error(settled.as_ref().map(|s| &s.error), closed.as_ref());
     let failed = closing.is_some();
     // An output failure already broke the stream, so the sink is not ended after one.
     let ended = result.and_then(|exit| sink.end(closing).map(|()| exit));
@@ -466,6 +465,16 @@ async fn run_and_close(mut session: Session, run: &Run<'_>, sink: &mut impl Sink
         Exit::Failed
     });
     if failed { exit.max(Exit::Failed) } else { exit }
+}
+
+/// The one error the run reports, from what settling and closing answered: an unconfirmed write
+/// if either is one, else the settle's, since that one ended the script.
+fn run_error<'e>(
+    settled: Option<&'e ExecuteError>,
+    closed: Option<&'e ExecuteError>,
+) -> Option<&'e ExecuteError> {
+    let unconfirmed = |e: &&ExecuteError| matches!(e, ExecuteError::WriteUnconfirmed);
+    closed.filter(unconfirmed).or(settled).or(closed)
 }
 
 /// A failure settling what a finished statement left owed, such as its drain past the cap,
@@ -529,12 +538,8 @@ async fn run_script(
             Ok(p) => p,
             Err(e) => {
                 exit = Exit::Failed;
-                // Past the script's end, inside the previous result's unit, or stopped at the
-                // drain cap (only a drain raises it), the error settled what came before.
                 let (text, continues) = prepare_failure(sql, &ranges, index);
-                let settling =
-                    text.is_none() || continues || matches!(e, ExecuteError::StoppedAtDrainCap);
-                if settling && index > 0 {
+                if index > 0 && settles_earlier(&e, text, continues) {
                     settled = Some(Settled {
                         after: index,
                         error: e,
@@ -602,6 +607,17 @@ async fn run_script(
         exit = exit.max(Exit::Failed);
     }
     Ok((exit, settled))
+}
+
+/// Whether an error from preparing statement `text` settled what ran before it: past the script's
+/// end, inside the previous result's unit, or an error only what already ran can raise.
+fn settles_earlier(e: &ExecuteError, text: Option<&str>, continues: bool) -> bool {
+    text.is_none()
+        || continues
+        || matches!(
+            e,
+            ExecuteError::StoppedAtDrainCap | ExecuteError::WriteUnconfirmed
+        )
 }
 
 /// The one question to ask before `sql` runs, or None when it needs no yes: its first unguarded
@@ -699,6 +715,31 @@ fn best_effort_note(engine: Engine, connection: &str) -> String {
 mod tests {
     use super::*;
     use dbento_core::result_ranges;
+
+    #[test]
+    fn an_unconfirmed_write_belongs_to_the_statement_that_ran() {
+        let next = Some("SELECT 2");
+        let settles = |e: &ExecuteError| settles_earlier(e, next, false);
+        assert!(settles(&ExecuteError::WriteUnconfirmed));
+        assert!(settles(&ExecuteError::StoppedAtDrainCap));
+        assert!(!settles(&ExecuteError::SessionClosed));
+        assert!(settles_earlier(&ExecuteError::SessionClosed, None, false));
+        assert!(settles_earlier(&ExecuteError::SessionClosed, next, true));
+    }
+
+    #[test]
+    fn the_run_error_is_the_unconfirmed_write_whichever_step_met_it() {
+        let lost = &ExecuteError::WriteUnconfirmed;
+        let stop = &ExecuteError::StoppedAtDrainCap;
+        let closed = &ExecuteError::SessionClosed;
+        let is = |got: Option<&ExecuteError>, want| got.is_some_and(|e| std::ptr::eq(e, want));
+        assert!(is(run_error(Some(stop), Some(closed)), stop));
+        assert!(is(run_error(None, Some(closed)), closed));
+        assert!(is(run_error(Some(stop), None), stop));
+        assert!(run_error(None, None).is_none());
+        assert!(is(run_error(Some(lost), Some(closed)), lost));
+        assert!(is(run_error(Some(stop), Some(lost)), lost));
+    }
 
     #[test]
     fn the_format_comes_from_the_flag_or_the_output_s_extension() {

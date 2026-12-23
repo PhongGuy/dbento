@@ -263,6 +263,16 @@ mod tests {
     }
 
     #[test]
+    fn an_unconfirmed_write_note_says_to_check_before_running_it_again() {
+        assert_eq!(
+            error_note(0, &ExecuteError::WriteUnconfirmed, Engine::Postgres),
+            "error: statement 1: the connection closed before the database confirmed the last \
+             write, so it may or may not have been saved; check the data before running it again \
+             (session_closed)"
+        );
+    }
+
+    #[test]
     fn an_error_without_a_sqlstate_ends_with_its_code_alone() {
         assert_eq!(
             error_note(

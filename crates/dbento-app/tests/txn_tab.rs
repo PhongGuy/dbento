@@ -3,7 +3,9 @@
 use crate::support::{Fx, fixture, init_tokio, ready, spec, wait_prompt, wait_real};
 use dbento_app::runner::Event;
 use dbento_app::tab_model::{Fence, SaveState, TabModel};
-use dbento_app::txn::{self, IDLE_ROLLED_BACK, SAVE_IN_TXN, TXN_TICK, TxnOutcome, lost_text};
+use dbento_app::txn::{
+    self, COMMIT_UNCONFIRMED, IDLE_ROLLED_BACK, SAVE_IN_TXN, TXN_TICK, TxnOutcome, lost_text,
+};
 use dbento_core::{Engine, TransactionMode, TxnState};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use std::sync::Arc;
@@ -157,6 +159,39 @@ fn a_lost_transaction_says_so_and_fails_a_waiting_commit(cx: &mut TestAppContext
     assert_eq!(
         m.read_with(cx, |m, _| m.notice().map(str::to_owned)),
         Some(lost_text(1))
+    );
+}
+
+#[gpui_kit::test]
+fn an_unconfirmed_commit_says_so_fails_a_waiting_commit_and_leaves_none_open(
+    cx: &mut TestAppContext,
+) {
+    let fx = fixture(T, MANUAL);
+    let m = model(cx, &fx);
+    open_with(cx, &m, "INSERT INTO t VALUES (2, 'b')");
+    let done = m.update(cx, |m, cx| {
+        let done = m.end_txn(true, cx).unwrap();
+        m.apply(Event::Disconnected {
+            reason: COMMIT_UNCONFIRMED.into(),
+        });
+        m.apply(Event::TransactionFailed {
+            message: COMMIT_UNCONFIRMED.into(),
+            unknown: true,
+        });
+        assert_eq!(m.notice(), Some(COMMIT_UNCONFIRMED));
+        assert!(m.txn().open(), "the report that follows closes it");
+        m.apply(Event::Transaction {
+            state: TxnState::Idle,
+            statements: 0,
+            since: None,
+        });
+        assert!(!m.txn().open());
+        assert_eq!(m.txn().report(), txn::TxnReport::IDLE);
+        done
+    });
+    assert_eq!(
+        done.try_recv(),
+        Ok(TxnOutcome::Failed(COMMIT_UNCONFIRMED.into()))
     );
 }
 

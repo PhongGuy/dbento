@@ -186,9 +186,32 @@ async fn a_client_lost_after_the_script_is_dropped_is_reported_on_closing() {
     let mut fx = timed("").await;
     let cut = proxied(&mut fx, false).await;
     let closed = dropped_then_paused(&fx, &cut).await;
+    // The batch reads, but it does not parse, so it may have written.
     assert!(
-        matches!(closed, Err(ExecuteError::SessionClosed)),
+        matches!(closed, Err(ExecuteError::WriteUnconfirmed)),
         "{closed:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_client_lost_between_the_results_of_a_writing_batch_warns_of_the_write() {
+    dbento_testkit::skip_without_mssql!();
+    let mut fx = timed("").await;
+    fx.db.scalar("CREATE TABLE dbo.t (v int)").await;
+    let cut = proxied(&mut fx, false).await;
+    let mut s = fx.session(SessionOptions::default()).await;
+    // The server holds a small result back until the batch ends, unless RAISERROR flushes it.
+    let mut script = s.script(
+        "SELECT 1 AS one RAISERROR('f', 0, 1) WITH NOWAIT \
+         WAITFOR DELAY '00:00:05' INSERT dbo.t VALUES (1)",
+    );
+    let first = script.next().await.unwrap().unwrap();
+    collect(first, Limits::default()).await.unwrap();
+    cut.notify_one();
+    let next = script.next().await.unwrap().err();
+    assert!(
+        matches!(next, Some(ExecuteError::WriteUnconfirmed)),
+        "{next:?}"
     );
 }
 

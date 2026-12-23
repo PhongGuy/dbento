@@ -531,6 +531,69 @@ pub async fn pg_spec(extra: &str) -> (dbento_testkit::PgDb, tempfile::TempDir, R
     (db, dir, spec)
 }
 
+/// A TCP relay on a free local port whose live connections a test can cut without the server
+/// answering anything. Connections made after a cut pass as before.
+pub struct Relay {
+    port: u16,
+    live: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    accepting: tokio::task::JoinHandle<()>,
+}
+impl Relay {
+    /// Relays to `host:port`.
+    pub async fn to(host: String, port: u16) -> Relay {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = listener.local_addr().unwrap().port();
+        let live = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let pipes = Arc::clone(&live);
+        let accepting = tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                let host = host.clone();
+                let pipe = tokio::spawn(async move {
+                    let server = tokio::net::TcpStream::connect((host.as_str(), port)).await;
+                    if let Ok(mut server) = server {
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                    }
+                });
+                pipes.lock().unwrap().push(pipe);
+            }
+        });
+        Relay {
+            port: local,
+            live,
+            accepting,
+        }
+    }
+
+    /// Drops both ends of every live connection.
+    pub fn cut(&self) {
+        for pipe in self.live.lock().unwrap().drain(..) {
+            pipe.abort();
+        }
+    }
+}
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.accepting.abort();
+        self.cut();
+    }
+}
+/// `pg_spec` with the connection routed through a `Relay`; `PgDb::admin` stays direct.
+pub async fn relayed_pg_spec() -> (dbento_testkit::PgDb, tempfile::TempDir, RunnerSpec, Relay) {
+    let (db, dir, mut spec) = pg_spec("").await;
+    let relay = Relay::to(db.host().to_owned(), db.port()).await;
+    let direct = format!("host = \"{}\"\nport = {}\n", db.host(), db.port());
+    let toml = db.connection_toml("pg", "");
+    assert!(toml.contains(&direct), "{toml}");
+    let routed = format!("host = \"127.0.0.1\"\nport = {}\n", relay.port);
+    std::fs::write(
+        dir.path().join("dbento.toml"),
+        format!("dbento = 1\n{}", toml.replace(&direct, &routed)),
+    )
+    .unwrap();
+    spec.workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+    (db, dir, spec, relay)
+}
+
 /// A runner spec on `db` as connection `my` with `extra` TOML lines; the env closure answers
 /// the fixture's secret variable, as the app's environment would.
 pub fn my_spec(db: &dbento_testkit::MyDb, extra: &str) -> (tempfile::TempDir, RunnerSpec) {

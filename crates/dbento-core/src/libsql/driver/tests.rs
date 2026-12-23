@@ -213,13 +213,7 @@ async fn a_write_cut_before_it_began_ends_the_session() {
     let mut s = session(&server).await;
     let (_, end) = read(&mut s, "INSERT INTO t VALUES (1)").await;
     assert!(
-        matches!(
-            end,
-            Err(ExecuteError::IncompleteResult {
-                rows_delivered: 0,
-                began: false
-            })
-        ),
+        matches!(end, Err(ExecuteError::WriteUnconfirmed)),
         "{end:?}"
     );
     assert!(
@@ -231,6 +225,24 @@ async fn a_write_cut_before_it_began_ends_the_session() {
         .expect("closed() resolves");
     let (_, next) = read(&mut s, "SELECT 1").await;
     assert!(ended_with(&next, UNCONFIRMED), "{next:?}");
+}
+
+#[tokio::test]
+async fn a_cut_commit_with_no_transaction_open_keeps_the_session() {
+    for began in [false, true] {
+        let c1 = head("c1");
+        let lines = [c1.as_str(), BEGIN_NONE];
+        let cut = chunked(if began { &lines } else { &lines[..1] }, false);
+        let server = routed(hrana(vec![cut], Vec::new())).await;
+        let mut s = session(&server).await;
+        let (_, end) = read(&mut s, "COMMIT").await;
+        assert!(
+            matches!(end, Err(ExecuteError::IncompleteResult { .. })),
+            "began {began}: {end:?}"
+        );
+        let (rows, next) = read(&mut s, "SELECT 1").await;
+        assert_eq!((rows, next.is_ok()), (1, true), "began {began}: {next:?}");
+    }
 }
 
 #[tokio::test]
@@ -1043,7 +1055,7 @@ async fn a_head_that_never_comes_closes_the_session_at_the_drain_cap() {
     let started = Instant::now();
     let settled = s.settle().await;
     assert!(
-        matches!(settled, Err(ExecuteError::SessionClosed)),
+        matches!(settled, Err(ExecuteError::WriteUnconfirmed)),
         "{settled:?}"
     );
     assert!(
@@ -1072,13 +1084,29 @@ async fn a_late_head_and_a_stalled_body_share_one_drain_cap() {
     let settled = s.settle().await;
     let took = started.elapsed();
     assert!(
-        matches!(settled, Err(ExecuteError::SessionClosed)),
+        matches!(settled, Err(ExecuteError::WriteUnconfirmed)),
         "an autocommit write may have committed, so its fate is unknown: {settled:?}"
     );
     assert!(
         took < Duration::from_millis(1400),
         "one cap, not two: {took:?}"
     );
+    let (_, next) = read(&mut s, "SELECT 1").await;
+    assert!(matches!(next, Err(ExecuteError::SessionClosed)), "{next:?}");
+}
+
+#[tokio::test]
+async fn a_read_whose_cut_closes_the_session_is_never_an_unconfirmed_write() {
+    let rows = chunked(&[head("c1").as_str(), BEGIN, ROW, ROW], true);
+    let server = routed(hrana(vec![rows], Vec::new())).await;
+    let mut s = session(&server).await;
+    {
+        let mut script = s.script("SELECT x FROM t");
+        let p = script.next().await.unwrap().unwrap();
+        let mut stream = p.execute(limited(1, OnTruncate::Close)).await.unwrap();
+        while stream.next_batch().await.unwrap().is_some() {}
+        assert!(stream.outcome().unwrap().truncated);
+    }
     let (_, next) = read(&mut s, "SELECT 1").await;
     assert!(matches!(next, Err(ExecuteError::SessionClosed)), "{next:?}");
 }
@@ -1143,7 +1171,7 @@ async fn owed_past_the_cap(sql: &str, held: bool) -> Result<(), ExecuteError> {
 async fn an_owed_autocommit_write_past_the_cap_closes_the_session_its_fate_unknown() {
     let settled = owed_past_the_cap(FAILED_WRITE, false).await;
     assert!(
-        matches!(settled, Err(ExecuteError::SessionClosed)),
+        matches!(settled, Err(ExecuteError::WriteUnconfirmed)),
         "{settled:?}"
     );
 }
@@ -1162,7 +1190,7 @@ async fn a_statement_that_ends_the_transaction_past_the_cap_closes_the_session()
     for sql in ["/* c */ COMMIT", "end", "RELEASE sp", "; COMMIT"] {
         let settled = owed_past_the_cap(sql, true).await;
         assert!(
-            matches!(settled, Err(ExecuteError::SessionClosed)),
+            matches!(settled, Err(ExecuteError::WriteUnconfirmed)),
             "{sql}: {settled:?}"
         );
     }
@@ -1201,7 +1229,10 @@ async fn truncated_past_the_cap(held: bool) -> Result<(), ExecuteError> {
 #[tokio::test]
 async fn a_truncated_autocommit_write_past_the_cap_closes_the_session_its_fate_unknown() {
     let end = truncated_past_the_cap(false).await;
-    assert!(matches!(end, Err(ExecuteError::SessionClosed)), "{end:?}");
+    assert!(
+        matches!(end, Err(ExecuteError::WriteUnconfirmed)),
+        "{end:?}"
+    );
 }
 
 #[tokio::test]
@@ -2146,8 +2177,17 @@ async fn a_row_limit_under_close_still_closes_the_session_in_the_grace() {
         seen.answer.as_ref().is_ok_and(|o| o.truncated) && seen.rows == 1,
         "{seen:?}"
     );
+    // The write was cut before its end, so the next call says it may have been saved, once.
     let (_, next) = read(&mut s, "SELECT 1").await;
-    assert!(matches!(next, Err(ExecuteError::SessionClosed)), "{next:?}");
+    assert!(
+        matches!(next, Err(ExecuteError::WriteUnconfirmed)),
+        "{next:?}"
+    );
+    let (_, later) = read(&mut s, "SELECT 1").await;
+    assert!(
+        matches!(later, Err(ExecuteError::SessionClosed)),
+        "{later:?}"
+    );
 }
 
 #[tokio::test]
@@ -2227,19 +2267,55 @@ async fn a_body_broken_in_the_grace_says_whether_the_write_was_rolled_back() {
         let (_server, mut s) = answering(parts, held).await;
         let seen = cancelled_after_columns(&mut s, sql, Limits::default()).await;
         assert!(
-            matches!(
-                seen.answer,
-                Err(ExecuteError::IncompleteResult {
-                    rows_delivered: 2,
-                    began: true
-                })
-            ),
+            matches!(seen.answer, Err(ExecuteError::WriteUnconfirmed)),
             "{sql}, held {held}: {seen:?}"
         );
         assert_eq!(seen.rows, 2, "{sql}: the rows go first");
         let (_, next) = read(&mut s, "SELECT 1").await;
         assert!(ended_with(&next, why), "{sql}, held {held}: {next:?}");
     }
+}
+
+#[tokio::test]
+async fn a_cut_write_or_commit_is_unconfirmed_before_and_after_its_columns() {
+    let insert = "INSERT INTO t VALUES (1)";
+    for (sql, held) in [(insert, false), ("COMMIT", true)] {
+        for began in [false, true] {
+            let c9 = head("c9");
+            let lines = [c9.as_str(), BEGIN_NONE];
+            let cut = chunked(if began { &lines } else { &lines[..1] }, false);
+            let (_server, mut s) = answering(at_once(cut), held).await;
+            let (_, end) = read(&mut s, sql).await;
+            assert!(
+                matches!(end, Err(ExecuteError::WriteUnconfirmed)),
+                "{sql}, began {began}: {end:?}"
+            );
+            let (_, next) = read(&mut s, "SELECT 1").await;
+            assert!(
+                ended_with(&next, UNCONFIRMED),
+                "{sql}, began {began}: {next:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_write_cut_while_its_unread_rows_drain_is_unconfirmed() {
+    let cut = chunked(&[head("c9").as_str(), BEGIN, ROW, ROW], false);
+    let (_server, mut s) = answering(at_once(cut), false).await;
+    let mut script = s.script(RETURNING);
+    let p = script.next().await.unwrap().unwrap();
+    let mut stream = p.execute(limited(1, OnTruncate::Drain)).await.unwrap();
+    let end = loop {
+        match stream.next_batch().await {
+            Ok(Some(_)) => {}
+            other => break other.map(|_| ()),
+        }
+    };
+    assert!(
+        matches!(end, Err(ExecuteError::WriteUnconfirmed)),
+        "{end:?}"
+    );
 }
 
 #[tokio::test]
@@ -2602,7 +2678,7 @@ async fn sqld_an_autocommit_write_that_committed_with_its_end_held_closes_the_se
     let settled =
         sqld_settled_with_its_end_held(&server, &armed, &mut s, (&sql, "cap_committed", 1)).await;
     assert!(
-        matches!(settled, Err(ExecuteError::SessionClosed)),
+        matches!(settled, Err(ExecuteError::WriteUnconfirmed)),
         "the write committed, so it was not stopped: {settled:?}"
     );
     let (_, next) = read(&mut s, "SELECT 1").await;
@@ -2647,7 +2723,7 @@ async fn sqld_a_commit_whose_answer_is_held_past_the_cap_closes_the_session() {
     let settled =
         sqld_settled_with_its_end_held(&server, &armed, &mut s, ("COMMIT", "cap_commit", 1)).await;
     assert!(
-        matches!(settled, Err(ExecuteError::SessionClosed)),
+        matches!(settled, Err(ExecuteError::WriteUnconfirmed)),
         "the commit went through, so nothing was rolled back: {settled:?}"
     );
     assert_eq!(sqld_rows(&server, "cap_commit").await, 1);
