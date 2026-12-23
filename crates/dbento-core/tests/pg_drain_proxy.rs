@@ -250,6 +250,35 @@ async fn an_error_a_dropped_settle_had_read_is_reported_by_the_next() {
 }
 
 #[tokio::test]
+async fn closing_reports_an_error_a_dropped_settle_had_read_in_a_transaction() {
+    let (fx, proxy) = through_a_proxy().await;
+    let holder = fx.db.admin().await;
+    holder
+        .batch_execute("SELECT pg_advisory_lock(42)")
+        .await
+        .unwrap();
+    let mut s = fx.session(SessionOptions::default()).await;
+    s.begin().await.unwrap();
+    // Void's text is empty, so this divides by zero once it has the lock.
+    abandon(
+        &mut s,
+        "SELECT 1 / length(pg_advisory_xact_lock_shared(42)::text)",
+    )
+    .await;
+    proxy.flow.send_replace(Flow::UpToError { end: false });
+    holder
+        .batch_execute("SELECT pg_advisory_unlock(42)")
+        .await
+        .unwrap();
+    dropped_settle(&mut s, Duration::from_millis(500)).await;
+    let c = closed(s).await;
+    assert!(
+        matches!(&c, Err(ExecuteError::Database { code, .. }) if code == "22012"),
+        "{c:?}"
+    );
+}
+
+#[tokio::test]
 async fn an_error_read_before_the_connection_is_lost_stays_for_close() {
     let (_fx, proxy, holder, mut s) = dropped_insert_behind_a_proxy().await;
     proxy.flow.send_replace(Flow::UpToError { end: true });

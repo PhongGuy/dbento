@@ -88,10 +88,17 @@ mod postgres {
     const HOLD_ADVISORY: &str = "SELECT pg_advisory_lock(42)";
     const GATED_READ: &str = "SELECT pg_advisory_xact_lock_shared(42)";
 
+    /// `GATED_READ` that fails once it has the lock: void's text is empty, so it divides by zero.
+    const GATED_FAILURE: &str = "SELECT 1 / length(pg_advisory_xact_lock_shared(42)::text)";
+
     fn read_only() -> SessionOptions {
         let mut opts = SessionOptions::default();
         opts.force_read_only = true;
         opts
+    }
+
+    fn division_by_zero(r: &Result<(), ExecuteError>) -> bool {
+        matches!(r, Err(ExecuteError::Database { code, .. }) if code == "22012")
     }
 
     /// Waits until the backend `pid` is waiting on a lock.
@@ -860,8 +867,10 @@ mod postgres {
 
     #[tokio::test]
     async fn a_dropped_batch_read_that_fails_in_a_transaction_leaves_it_failed() {
-        // Inside an open block the statement counts as a read; the failed block reports it.
+        // An abort would lose nothing here, but the error is the only word on why the block failed.
         let (fx, mut s) = dropped_batch_read_of_a_failing_write(true).await;
+        let r = settled(&mut s).await;
+        assert!(division_by_zero(&r), "{r:?}");
         settled(&mut s).await.unwrap();
         assert_eq!(s.transaction_state(), TxnState::Failed);
         let c = s.commit().await;
@@ -870,6 +879,67 @@ mod postgres {
         assert_eq!(first_cell(&mut s, "SELECT 1::text").await, text("1"));
         closed(s).await.unwrap();
         assert_eq!(values(&fx).await, None, "the failed write kept a row");
+    }
+
+    #[tokio::test]
+    async fn closing_after_a_dropped_batch_read_that_fails_in_a_transaction_reports_its_error() {
+        let (fx, s) = dropped_batch_read_of_a_failing_write(true).await;
+        let c = closed(s).await;
+        assert!(division_by_zero(&c), "{c:?}");
+        assert_eq!(values(&fx).await, None, "the failed write kept a row");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_select_that_fails_in_a_transaction_reports_its_error_once() {
+        let Held {
+            fx,
+            holder,
+            mut s,
+            pid,
+        } = behind_a_holder(SessionOptions::default(), HOLD_ADVISORY).await;
+        s.begin().await.unwrap();
+        abandon(&mut s, GATED_FAILURE).await;
+        assert!(waiting_on_a_lock(&fx, &pid).await, "the read never waited");
+        holder
+            .batch_execute("SELECT pg_advisory_unlock(42)")
+            .await
+            .unwrap();
+        let r = settled(&mut s).await;
+        assert!(division_by_zero(&r), "{r:?}");
+        settled(&mut s).await.unwrap();
+        assert_eq!(s.transaction_state(), TxnState::Failed);
+        s.rollback().await.unwrap();
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failure_in_a_transaction_does_not_hide_behind_the_next_piece() {
+        let Held {
+            fx,
+            holder,
+            mut s,
+            pid,
+        } = behind_a_holder(SessionOptions::default(), HOLD_ADVISORY).await;
+        s.begin().await.unwrap();
+        {
+            let mut script = s.script(&format!("{GATED_FAILURE}; SELECT 1"));
+            abandon_piece(&mut script, Limits::default()).await;
+            assert!(waiting_on_a_lock(&fx, &pid).await, "the read never waited");
+            holder
+                .batch_execute("SELECT pg_advisory_unlock(42)")
+                .await
+                .unwrap();
+            let next = script.next().await.expect("a second piece").map(|_| ());
+            assert!(
+                matches!(&next, Err(ExecuteError::Database { code, .. }) if code == "25P02"),
+                "{next:?}"
+            );
+        }
+        let r = settled(&mut s).await;
+        assert!(division_by_zero(&r), "{r:?}");
+        settled(&mut s).await.unwrap();
+        s.rollback().await.unwrap();
+        closed(s).await.unwrap();
     }
 
     #[tokio::test]
