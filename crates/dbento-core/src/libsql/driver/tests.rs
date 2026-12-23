@@ -637,6 +637,70 @@ fn attach_detach_and_pragma_are_refused_by_their_leading_keyword() {
     );
 }
 
+#[test]
+fn attach_detach_and_pragma_are_refused_behind_empty_pieces() {
+    assert!(refused("; PRAGMA main.table_info(t)").contains("pragma_table_info"));
+    assert!(refused(";;/* c */ ATTACH 'x' AS y").contains("ATTACH"));
+    assert!(refused("/* c */;;-- d\n ATTACH 'x' AS y").contains("ATTACH"));
+    assert!(refused("; DETACH y").contains("DETACH"));
+    assert!(keyword_refusal("; SELECT 'PRAGMA'").is_none());
+    assert!(keyword_refusal(";").is_none());
+}
+
+#[tokio::test]
+async fn a_read_only_session_sends_nothing_for_a_pragma_behind_an_empty_piece() {
+    let server = routed(hrana(Vec::new(), Vec::new())).await;
+    let ws = workspace(&server.url);
+    let o = SessionOptions {
+        force_read_only: true,
+        ..SessionOptions::default()
+    };
+    let mut s = connect(&ws, ws.declared("t").unwrap(), Some(Secret::new("tok")), o)
+        .await
+        .unwrap();
+    let (_, end) = read(&mut s, "; PRAGMA foreign_keys = 0").await;
+    assert!(
+        matches!(&end, Err(ExecuteError::ReadOnlyViolation { .. })),
+        "{end:?}"
+    );
+    let seen = server.seen.lock().unwrap();
+    assert!(
+        !seen
+            .iter()
+            .any(|(_, body)| body.to_string().contains("PRAGMA foreign_keys")),
+        "neither described nor run: {seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn transaction_control_behind_an_empty_piece_is_classified_and_sent_as_written() {
+    let server = routed(hrana(Vec::new(), Vec::new())).await;
+    let mut s = session(&server).await;
+    for sql in ["; BEGIN", "; COMMIT"] {
+        let mut script = s.script(sql);
+        let p = script.next().await.unwrap().unwrap();
+        assert!(p.classification().transaction_control, "{sql}");
+        assert_eq!(p.sql(), sql);
+        let described = sent(&server, "describe");
+        assert_eq!(described.last().unwrap()["requests"][0]["sql"], sql);
+    }
+}
+
+#[tokio::test]
+async fn an_update_behind_an_empty_piece_that_changes_nothing_reports_zero_rows() {
+    let none = chunked(&[head("c1").as_str(), BEGIN_NONE, END], true);
+    let server = routed(hrana(vec![none], Vec::new())).await;
+    let mut s = session(&server).await;
+    let sql = "; UPDATE t SET x = 1 WHERE x = 2";
+    let mut script = s.script(sql);
+    let p = script.next().await.unwrap().unwrap();
+    let mut stream = p.execute(Limits::default()).await.unwrap();
+    while stream.next_batch().await.unwrap().is_some() {}
+    assert_eq!(stream.outcome().unwrap().rows_affected, Some(0));
+    let cursors = sent(&server, "cursor");
+    assert_eq!(cursors[0]["batch"]["steps"][0]["stmt"]["sql"], sql);
+}
+
 /// Executes the write `sql` and drops its stream after the columns, leaving its cursor owed.
 async fn owe_write(s: &mut Session, sql: &str) {
     let mut script = s.script(sql);
