@@ -123,6 +123,58 @@ fn the_query_toolbar_keeps_its_items_apart_in_a_narrow_window(cx: &mut TestAppCo
     assert!(present(cx, o.win, "run-keys"));
 }
 
+// Resizes the window and draws enough frames for the toolbar to settle one level per frame.
+fn resize_settled(cx: &mut TestAppContext, win: AnyWindowHandle, w: f32, h: f32) {
+    cx.simulate_window_resize(win, size(px(w), px(h)));
+    for _ in 0..(TOOLBAR_LEVELS + 2) {
+        cx.update_window(win, |_, w, cx| w.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+}
+
+#[gpui_kit::test]
+fn run_keeps_its_label_after_all_and_read_only_have_dropped_theirs(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "read_only = true", 0);
+    assert!(present(cx, o.win, "read-only-badge"));
+    let (min_w, min_h) = dbento_app::app::MIN_WINDOW;
+    resize_settled(cx, o.win, 1400., min_h.max(600.));
+    // Wide, everything is labelled; All and the badge are measured here.
+    let all_labelled = width(cx, o.win, "run-all");
+    let badge_labelled = width(cx, o.win, "read-only-badge");
+    // Run labelled without its key hint is the narrowest it may get, measured on the first
+    // frame that has dropped the hint while All still shows its label.
+    let mut run_labelled = None;
+    let mut all_bare_badge_labelled = false;
+    let mut w = 1400.;
+    while w >= min_w {
+        resize_settled(cx, o.win, w, min_h.max(600.));
+        let run = width(cx, o.win, "run");
+        let (all, badge) = (
+            width(cx, o.win, "run-all"),
+            width(cx, o.win, "read-only-badge"),
+        );
+        if run_labelled.is_none() && !present(cx, o.win, "run-keys") && all >= all_labelled - 0.5 {
+            run_labelled = Some(run);
+        }
+        if let Some(least) = run_labelled {
+            assert!(
+                run >= least - 0.5,
+                "at {w} Run is {run} wide, under its labelled {least}"
+            );
+        }
+        if all < all_labelled - 0.5 && badge >= badge_labelled - 0.5 {
+            all_bare_badge_labelled = true;
+        }
+        w -= 20.;
+    }
+    assert!(run_labelled.is_some(), "the Run key hint never dropped");
+    assert!(
+        all_bare_badge_labelled,
+        "no width showed All bare while the read-only badge kept its text"
+    );
+}
+
 #[test]
 fn the_toolbar_collapses_on_overflow_and_comes_back_once_the_width_returns() {
     let mut needed = [None; TOOLBAR_LEVELS];
@@ -133,7 +185,9 @@ fn the_toolbar_collapses_on_overflow_and_comes_back_once_the_width_returns() {
     assert_eq!(toolbar_level(1, &mut needed, px(650.), px(650.)), 1);
     assert_eq!(toolbar_level(1, &mut needed, px(700.), px(700.)), 0);
     // A wide toolbar returns past every level it has room for at once.
-    needed = [Some(px(700.)), Some(px(650.)), None, None];
+    needed = [None; TOOLBAR_LEVELS];
+    needed[0] = Some(px(700.));
+    needed[1] = Some(px(650.));
     assert_eq!(toolbar_level(2, &mut needed, px(800.), px(800.)), 0);
     // The last level never collapses further: its row fits the toolbar by truncating.
     let last = TOOLBAR_LEVELS;
