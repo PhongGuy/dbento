@@ -117,7 +117,9 @@ use crate::sidebar::{Sidebar, SidebarEvent, color_name, tag_color};
 use crate::ssh::{SshContext, TypedHop, apply_follow, ssh_follow, ssh_route};
 use crate::staged::discard_title;
 use crate::status_bar::{STATUS_HEIGHT, status_bar};
-use crate::tab_model::{AutoPause, Closing, SWITCH_WHILE_RUNNING, SwitchBlocked, TabModel};
+use crate::tab_model::{
+    AutoPause, CapView, Closing, Expiry, SWITCH_WHILE_RUNNING, SwitchBlocked, TabModel,
+};
 use crate::target_pick::{PickGroup, Picked, TargetAsk, pick_target};
 use crate::team::{self, TeamEvent, TeamSession, TeamView};
 use crate::team_dialog::{TeamDialog, TeamDialogEvent, TeamDialogMode, TeamField};
@@ -9971,12 +9973,18 @@ fn ai_guidance_ask(
 }
 
 // Whether the total cap held `m` when the ledger stood at `before`: its cap was reached then,
-// and a result would auto-load now or is still paused by the total alone.
+// and a result would auto-load now, is still paused by the total alone, or stopped at it.
 fn paused_by_total(m: &TabModel, before: u64) -> bool {
     m.total_cap().is_some_and(|cap| before >= cap)
         && (0..m.results().len()).any(|ix| {
             m.scroll_load(ix).is_some()
                 || matches!(m.auto_load_paused(ix), Some(AutoPause::Total { .. }))
+                || matches!(
+                    m.cap_view(m.results()[ix].stmt),
+                    Some(CapView::Ended {
+                        expired: Some(Expiry::Memory)
+                    })
+                )
         })
 }
 

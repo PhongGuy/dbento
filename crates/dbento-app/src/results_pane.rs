@@ -411,7 +411,7 @@ pub fn expiry_tip(by: Expiry) -> Option<String> {
              Run again to start over.",
             lifetime_text(d)
         )),
-        Expiry::Memory => Some("Close other results or raise the limit, then run again.".into()),
+        Expiry::Memory => memory_tip(MemoryStop::Query, false),
         Expiry::AutoLoad(_) => Some(
             "Past this limit, rows load only when asked for before the result goes idle.".into(),
         ),
@@ -421,6 +421,42 @@ pub fn expiry_tip(by: Expiry) -> Option<String> {
         | Expiry::Superseded
         | Expiry::Counted => None,
     }
+}
+
+/// What a result stopped at the total memory limit is, which decides how it loads more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MemoryStop {
+    /// One statement from the editor.
+    Query,
+    /// One of several statements from the editor.
+    Script,
+    /// A browse that continues after its last row.
+    Browse,
+}
+
+/// The `footer-note` remedy for a memory end of `stop`, as the shared ledger is full or has
+/// `room` again; None for a browse with room, which loads on in place without a note.
+pub fn memory_tip(stop: MemoryStop, room: bool) -> Option<String> {
+    let what = match stop {
+        MemoryStop::Query => "query",
+        MemoryStop::Script => "script",
+        MemoryStop::Browse if room => return None,
+        MemoryStop::Browse => {
+            return Some(
+                "Fetch next loads more now; scrolling loads on once other results are closed \
+                 or the limit is raised."
+                    .into(),
+            );
+        }
+    };
+    Some(match room {
+        true => format!("There is room again. Run the {what} again to load more."),
+        false => format!(
+            "Loading does not resume by itself. Close other results or raise the limit, \
+             then run the {what} again."
+        ),
+    })
 }
 
 /// Whether a close is shown as a warning; one the user caused with a count or export is not.
@@ -3736,6 +3772,7 @@ impl Render for ResultsPane {
             )
                 .hash(&mut h);
             format!("{:?}{:?}", m.auto_load_paused(ix), m.cap_view(r.stmt)).hash(&mut h);
+            m.ledger().is_full().hash(&mut h);
             (self.view == ResultView::Record, plan_shown.is_some()).hash(&mut h);
             h.finish()
         });
@@ -3754,21 +3791,34 @@ impl Render for ResultsPane {
                 Some(CapView::Ended { expired: Some(by) }) => Some(by),
                 _ => None,
             };
-            // A memory end names its cause even on a browse that continues, and its remedy is
-            // the memory limit, never more rows. An auto-load end names its limit the same way,
-            // but keeps the usual remedies, as there is no setting of its own to raise.
-            let memory = matches!(expired, Some(Expiry::Memory));
-            let named = expired.filter(|by| matches!(by, Expiry::Memory | Expiry::AutoLoad(_)));
             // An expired browse continues in place, so its footer offers that instead of a note.
             let continuing = (ix == 0)
                 .then(|| m.continuation())
                 .flatten()
                 .and(m.run_limits().max_rows);
+            // A memory end names its cause and says how it loads more, which turns on whether
+            // the shared ledger has room again; a browse with room simply loads on, unnamed. An
+            // auto-load end names its limit too, but keeps the usual remedies.
+            let memory = matches!(expired, Some(Expiry::Memory));
+            let room = !m.ledger().is_full();
+            let stop = match () {
+                _ if continuing.is_some() => MemoryStop::Browse,
+                _ if m.ran_script() => MemoryStop::Script,
+                _ => MemoryStop::Query,
+            };
+            let named = expired.filter(|by| {
+                matches!(by, Expiry::AutoLoad(_))
+                    || (matches!(by, Expiry::Memory) && !(room && stop == MemoryStop::Browse))
+            });
+            let named_tip = |by: Expiry| match matches!(by, Expiry::Memory) {
+                true => memory_tip(stop, room),
+                false => expiry_tip(by),
+            };
             let note = match r.store.end() {
                 _ if continuing.is_some() && named.is_none() => {
                     Some((MORE_ROWS_RELEASED.to_owned(), dim, None))
                 }
-                _ if named.is_some() => named.map(|by| (expiry_note(by), warning, expiry_tip(by))),
+                _ if named.is_some() => named.map(|by| (expiry_note(by), warning, named_tip(by))),
                 Some(StatementEnd::Truncated(_)) if expired.is_some() => expired.map(|by| {
                     let color = if expiry_warns(by) { warning } else { dim };
                     (expiry_note(by), color, expiry_tip(by))
@@ -3797,8 +3847,8 @@ impl Render for ResultsPane {
                 )
             });
             // Only the total cap is the user's own setting to raise; the other pauses are not.
-            let raise_total =
-                (memory || matches!(pause, Some(AutoPause::Total { .. }))).then(|| {
+            let raise_total = ((memory && !room) || matches!(pause, Some(AutoPause::Total { .. })))
+                .then(|| {
                     footer_text_button(
                         "auto-pause-raise-limit",
                         ui::Icons::Settings,
@@ -3951,6 +4001,21 @@ impl Render for ResultsPane {
                 .on_click(move |_, _, cx| {
                     model.update(cx, |m, cx| {
                         m.continue_browse(cx);
+                    })
+                })
+            });
+            // With room again a stopped query reruns as it was, only when the user clicks.
+            let rerun = (memory && room && m.can_rerun()).then(|| {
+                let model = model.clone();
+                footer_text_button(
+                    "memory-run-again",
+                    ui::Icons::RotateCw,
+                    "Run again".to_owned(),
+                    last,
+                )
+                .on_click(move |_, _, cx| {
+                    model.update(cx, |m, cx| {
+                        m.rerun(cx);
                     })
                 })
             });
@@ -4153,6 +4218,7 @@ impl Render for ResultsPane {
                         .children(fetch)
                         .children(resume)
                         .children(raise_total)
+                        .children(rerun)
                         .children(raise)
                         .children(read_only),
                 )
