@@ -35,12 +35,30 @@ pub(crate) struct Stalled {
 impl Stalled {
     /// `timeout` is the host's ConnectTimeout in seconds. `None` without ssh outside CI.
     pub(crate) fn new(timeout: u32) -> Option<Stalled> {
+        // exec keeps the pid the one Dbento started.
+        Stalled::with_script(timeout, "echo $$ > \"$1\"\nexec sleep 600\n")
+    }
+
+    /// Like [`Stalled::new`], but the command first starts a grandchild in its group and writes
+    /// that pid to `grandchild_pid()`. Every program is named by absolute path, so it runs
+    /// whatever PATH dbento has.
+    pub(crate) fn with_grandchild(timeout: u32) -> Option<Stalled> {
+        let sleep = ["/bin/sleep", "/usr/bin/sleep"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())
+            .expect("an absolute sleep");
+        let script = format!(
+            "{sleep} 600 &\necho $! > \"$1.grandchild\"\necho $$ > \"$1\"\nexec {sleep} 600\n"
+        );
+        Stalled::with_script(timeout, &script)
+    }
+
+    fn with_script(timeout: u32, script: &str) -> Option<Stalled> {
         let ssh = system_ssh()?;
         let home = tempfile::tempdir().unwrap();
         let h = home.path();
         std::fs::create_dir_all(h.join(".ssh")).unwrap();
-        // exec keeps the pid the one Dbento started.
-        std::fs::write(h.join("proxy.sh"), "echo $$ > \"$1\"\nexec sleep 600\n").unwrap();
+        std::fs::write(h.join("proxy.sh"), script).unwrap();
         // Bound then dropped: nothing answers a direct dial.
         let dead = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -67,6 +85,11 @@ impl Stalled {
 
     pub(crate) fn proxy_pid(&self) -> PathBuf {
         self.home.path().join("proxy.pid")
+    }
+
+    /// Written by [`Stalled::with_grandchild`]'s command before `proxy_pid()`.
+    pub(crate) fn grandchild_pid(&self) -> PathBuf {
+        self.home.path().join("proxy.pid.grandchild")
     }
 
     /// `dbento <args>` in the workspace with the test home and its ssh, no keychain, no agent.
@@ -299,4 +322,42 @@ fn ssh_trust_stops_its_proxycommand_on_term_and_hup() {
     for (signal, code) in [("TERM", 143), ("HUP", 129)] {
         a_signal_stops_the_proxy(&["ssh", "trust", "pg"], |_| {}, signal, code);
     }
+}
+
+#[test]
+fn term_stops_the_whole_proxy_group_when_path_finds_no_programs() {
+    let Some(st) = Stalled::with_grandchild(60) else {
+        return;
+    };
+    let _kill_leader = KillOnDrop(st.proxy_pid());
+    let _kill_grandchild = KillOnDrop(st.grandchild_pid());
+    let mut dbento = Reaped(
+        st.command(&["query", "pg", "SELECT 1"])
+            .env("PATH", "/nonexistent")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let leader =
+        pid_within(&st.proxy_pid(), Duration::from_secs(10)).expect("the ProxyCommand never ran");
+    let grandchild = pid_within(&st.grandchild_pid(), Duration::ZERO)
+        .expect("the grandchild pid is written before the leader's");
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &dbento.0.id().to_string()])
+            .status()
+            .unwrap()
+            .success(),
+        "kill delivers SIGTERM"
+    );
+    let status = wait_at_most(&mut dbento.0, Duration::from_secs(5));
+    assert_eq!(status.code(), Some(143), "dbento on SIGTERM");
+    gone_within(leader, Duration::from_secs(10), "the proxy outlived dbento");
+    gone_within(
+        grandchild,
+        Duration::from_secs(10),
+        "the proxy's grandchild outlived dbento",
+    );
 }

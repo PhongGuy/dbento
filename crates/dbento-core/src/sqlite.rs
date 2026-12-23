@@ -59,6 +59,20 @@ type Job = Box<dyn FnOnce(Option<&Connection>) + Send>;
 /// How long `settle` waits, past `DRAIN_CAP`, for a cancelled statement to stop.
 const INTERRUPT_WAIT: Duration = Duration::from_secs(1);
 
+/// How long one step waits on another connection's lock before "database is locked";
+/// SQLite starts the busy count afresh on each step.
+pub(crate) const BUSY_WAIT: Duration = Duration::from_secs(5);
+
+/// How long one busy-wait sleep lasts, so a stop is seen within it.
+const BUSY_SLICE: Duration = Duration::from_millis(10);
+
+// A wait while nothing is armed (a prepare reading the schema, a worker job) cannot be cut,
+// so it must end before the drain cap gives up on the worker.
+const _: () = assert!(
+    BUSY_WAIT.as_millis() < DRAIN_CAP.as_millis(),
+    "the busy budget must end before the drain cap"
+);
+
 enum Ctl {
     Next {
         reply: oneshot::Sender<Option<Result<Prepared, ExecuteError>>>,
@@ -116,8 +130,8 @@ impl Drop for SqliteStream {
 
 /// Cancellation shared by the session's handles and its worker. Each prepared statement takes
 /// a new generation; a cancel marks the latest one, so it can only ever hit that statement.
-/// Only the statement's progress handler acts on the mark: `sqlite3_interrupt` would also
-/// hit whatever the worker prepares or runs next.
+/// Only the statement's progress and busy handlers act on the mark: `sqlite3_interrupt` would
+/// also hit whatever the worker prepares or runs next.
 #[derive(Debug)]
 pub(crate) struct SqliteCancel {
     generation: AtomicU64,
@@ -150,7 +164,7 @@ impl SqliteCancel {
     }
 }
 
-/// What stops the running statement, which the connection's one progress handler polls.
+/// What stops the running statement, which the connection's progress and busy handlers poll.
 /// Empty between statements, so nothing else is ever interrupted.
 type Armed = Arc<Mutex<Option<Arming>>>;
 
@@ -160,6 +174,8 @@ struct Arming {
     generation: u64,
     deadline: Option<Instant>,
     dropped: Option<Arc<AtomicBool>>,
+    /// Set when a stop ended a busy wait, so the `SQLITE_BUSY` it yields reads as that stop.
+    busy_cut: bool,
 }
 
 impl Arming {
@@ -262,21 +278,29 @@ impl Driver for SqliteDriver {
         let (opened_tx, opened_rx) = oneshot::channel();
         std::thread::Builder::new()
             .name("dbento-sqlite".into())
-            .spawn(
-                move || match open(&path, read_only, untrusted_file, hidden.as_deref()) {
+            .spawn(move || {
+                let cancel = Arc::new(SqliteCancel {
+                    generation: AtomicU64::new(0),
+                    cancelled: AtomicU64::new(0),
+                    capped: AtomicU64::new(0),
+                });
+                let armed = Armed::default();
+                let busy = bounds.busy.unwrap_or(BUSY_WAIT);
+                let opened = open(&path, read_only, untrusted_file, hidden.as_deref()).and_then(
+                    |mut conn| {
+                        install_stops(&mut conn, &armed, &cancel, busy)?;
+                        Ok(conn)
+                    },
+                );
+                match opened {
                     Ok(conn) => {
-                        let cancel = Arc::new(SqliteCancel {
-                            generation: AtomicU64::new(0),
-                            cancelled: AtomicU64::new(0),
-                            capped: AtomicU64::new(0),
-                        });
                         if opened_tx.send(Ok(Arc::clone(&cancel))).is_ok() {
-                            worker(conn, read_only, &cancel, &owed, &published, rx);
+                            worker(conn, read_only, &armed, &cancel, &owed, &published, rx);
                         }
                     }
                     Err(e) => drop(opened_tx.send(Err(e))),
-                },
-            )
+                }
+            })
             .map_err(|e| ConnectError::Open {
                 message: e.to_string(),
             })?;
@@ -755,22 +779,22 @@ fn open(
     Ok(conn)
 }
 
-/// Serves requests until the session drops its sender. After `Close` the connection is
-/// gone, and every later script call is answered with `SessionClosed`.
-fn worker(
-    mut conn: Connection,
-    read_only: bool,
+/// Installs the connection's progress and busy handlers over `armed`, the running statement's
+/// stop conditions. Installed once at open, since installing needs the connection mutably and
+/// a script's statements borrow it for the whole script.
+fn install_stops(
+    conn: &mut Connection,
+    armed: &Armed,
     cancel: &Arc<SqliteCancel>,
-    unreported: &Unreported,
-    status: &TxnCell,
-    requests: std_mpsc::Receiver<Request>,
-) {
-    // The handler is installed once here, since installing needs the connection mutably and
-    // a script's statements borrow it for the whole script. A bare `count(*)` over a table
-    // runs as one opcode the handler never sees, so a stop lands only after it.
-    let armed = Armed::default();
-    let (slot, stop_cancel) = (Arc::clone(&armed), Arc::clone(cancel));
-    let _ = conn.progress_handler(
+    busy: Duration,
+) -> Result<(), ConnectError> {
+    let open_error = |e: rusqlite::Error| ConnectError::Open {
+        message: e.to_string(),
+    };
+    // A bare `count(*)` over a table runs as one opcode the handler never sees, so a stop
+    // lands only after it.
+    let (slot, stop_cancel) = (Arc::clone(armed), Arc::clone(cancel));
+    conn.progress_handler(
         1000,
         Some(move || {
             slot.lock()
@@ -778,14 +802,51 @@ fn worker(
                 .as_ref()
                 .is_some_and(|arming| arming.stops(&stop_cancel))
         }),
-    );
+    )
+    .map_err(open_error)?;
+    // A lock wait never reaches the progress handler, so the busy handler polls the same stop
+    // in short sleeps. The lock is dropped before each sleep, since arming shares it.
+    let (slot, stop_cancel) = (Arc::clone(armed), Arc::clone(cancel));
+    let mut started = Instant::now();
+    conn.busy_handler(Some(move |count: i32| {
+        if count == 0 {
+            started = Instant::now();
+        }
+        let stopped = match slot.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+            Some(arming) if arming.stops(&stop_cancel) => {
+                arming.busy_cut = true;
+                true
+            }
+            _ => false,
+        };
+        let left = busy.saturating_sub(started.elapsed());
+        if stopped || left.is_zero() {
+            return false;
+        }
+        std::thread::sleep(left.min(BUSY_SLICE));
+        true
+    }))
+    .map_err(open_error)
+}
+
+/// Serves requests until the session drops its sender. After `Close` the connection is
+/// gone, and every later script call is answered with `SessionClosed`.
+fn worker(
+    conn: Connection,
+    read_only: bool,
+    armed: &Armed,
+    cancel: &Arc<SqliteCancel>,
+    unreported: &Unreported,
+    status: &TxnCell,
+    requests: std_mpsc::Receiver<Request>,
+) {
     let mut conn = Some(conn);
     for request in requests {
         match request {
             Request::Script { sql, ctl, values } => {
                 if conn.as_ref().is_some_and(|c| {
                     let script = (sql.as_str(), &values, &ctl);
-                    serve_script(c, read_only, cancel, unreported, status, &armed, script)
+                    serve_script(c, read_only, cancel, unreported, status, armed, script)
                 }) {
                     conn = None;
                     status.close();
@@ -1077,17 +1138,13 @@ struct Control {
 }
 
 impl Control {
-    /// Only the progress handler interrupts, so an interrupt here is a drain cap's cut or a
-    /// cancel of this generation, or else the deadline; a dropped stream's is handled before this.
+    /// Only the progress and busy handlers stop a statement, so a stop here is a drain cap's cut
+    /// or a cancel of this generation, or else the deadline; a dropped stream's is handled before this.
     fn map_error(&self, e: rusqlite::Error) -> ExecuteError {
-        match e.sqlite_error_code() {
-            Some(ErrorCode::OperationInterrupted) if self.cancel.capped(self.generation) => {
-                ExecuteError::StoppedAtDrainCap
-            }
-            Some(ErrorCode::OperationInterrupted) if self.cancel.hits(self.generation) => {
-                ExecuteError::Cancelled
-            }
-            Some(ErrorCode::OperationInterrupted) => ExecuteError::Timeout,
+        match self.stopped(&e) {
+            true if self.cancel.capped(self.generation) => ExecuteError::StoppedAtDrainCap,
+            true if self.cancel.hits(self.generation) => ExecuteError::Cancelled,
+            true => ExecuteError::Timeout,
             // `open` sets the ATTACH limit to 0 on a read-only session; report that as a refusal.
             _ if self.read_only && e.to_string().contains("too many attached databases") => {
                 ExecuteError::ReadOnlyViolation {
@@ -1097,10 +1154,26 @@ impl Control {
             _ => map_error(e),
         }
     }
+
+    /// Whether `e` is a stop: the progress handler's interrupt, or the busy error of a lock
+    /// wait the busy handler ended on a stop. Only the recorded cut decides, never a late cancel.
+    fn stopped(&self, e: &rusqlite::Error) -> bool {
+        match e.sqlite_error_code() {
+            Some(ErrorCode::OperationInterrupted) => true,
+            Some(ErrorCode::DatabaseBusy) => self
+                .armed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(|arming| arming.busy_cut),
+            _ => false,
+        }
+    }
 }
 
 /// Runs one statement under a progress handler that stops it at its deadline or on its
-/// cancel within 1000 VM steps. Returns whether the session must close under `OnTruncate::Close`.
+/// cancel within 1000 VM steps, and a busy handler that does so within a lock-wait slice.
+/// Returns whether the session must close under `OnTruncate::Close`.
 fn run_statement(
     conn: &Connection,
     stmt: &mut Statement<'_>,
@@ -1124,6 +1197,7 @@ fn run_statement(
         generation: control.generation,
         deadline: control.deadline,
         dropped: (!control.keeps_failure).then(|| Arc::clone(&control.dropped)),
+        busy_cut: false,
     }));
     let Streamed {
         truncated,
@@ -1200,7 +1274,7 @@ fn stream_rows(
                 Err(e)
                     if !keeps_failure
                         && control.dropped.load(Ordering::SeqCst)
-                        && e.sqlite_error_code() == Some(ErrorCode::OperationInterrupted) =>
+                        && control.stopped(&e) =>
                 {
                     abandoned = true;
                     break;
