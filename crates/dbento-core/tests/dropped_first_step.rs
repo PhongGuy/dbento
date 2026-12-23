@@ -303,6 +303,92 @@ mod surrealdb {
         closed(s).await.unwrap();
         assert_eq!(db.count("t").await, 1);
     }
+
+    #[tokio::test]
+    async fn a_dropped_write_that_fails_reports_its_error_once() {
+        let db = surreal_db().await;
+        db.admin("CREATE t:1 SET v = 'holder'").await;
+        let mut s = sr_root(&db, "", SessionOptions::default()).await;
+        abandon(&mut s, "{ SLEEP 3s; CREATE t:1 SET v = 'session'; }").await;
+        let r = settled(&mut s).await;
+        let next = first_cell(&mut s, "SELECT VALUE v FROM t:1").await;
+        let again = settled(&mut s).await;
+        eprintln!("settle {r:?}, next {next:?}, settle again {again:?}");
+        assert!(matches!(r, Err(ExecuteError::Database { .. })), "{r:?}");
+        assert!(again.is_ok(), "{again:?}");
+        assert_eq!(next, text("holder"));
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_after_a_dropped_write_that_fails_reports_its_error() {
+        let db = surreal_db().await;
+        db.admin("CREATE t:1 SET v = 'holder'").await;
+        let mut s = sr_root(&db, "", SessionOptions::default()).await;
+        abandon(&mut s, "{ SLEEP 3s; CREATE t:1 SET v = 'session'; }").await;
+        let r = closed(s).await;
+        assert!(matches!(r, Err(ExecuteError::Database { .. })), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_read_that_fails_settles_ok() {
+        let db = surreal_db().await;
+        let mut s = sr_root(&db, "", SessionOptions::default()).await;
+        abandon(&mut s, "{ SLEEP 3s; THROW 'nobody reads this'; }").await;
+        settled(&mut s).await.unwrap();
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_dropped_read_is_stopped_at_once() {
+        let db = surreal_db().await;
+        let mut s = sr_root(&db, "", SessionOptions::default()).await;
+        abandon(&mut s, "{ SLEEP 3s; SELECT * FROM t; }").await;
+        let dropped = Instant::now();
+        settled(&mut s).await.unwrap();
+        let took = dropped.elapsed();
+        assert!(took < Duration::from_secs(1), "settle took {took:?}");
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_dropped_write_past_the_drain_cap_ends_the_session_and_its_write() {
+        let db = surreal_db().await;
+        let mut opts = SessionOptions::default();
+        opts.bounds.drain = Some(Duration::from_secs(1));
+        let mut s = sr_root(&db, "", opts).await;
+        abandon(&mut s, "{ SLEEP 3s; CREATE t:2 SET v = 1; }").await;
+        let dropped = Instant::now();
+        let r = settled(&mut s).await;
+        let took = dropped.elapsed();
+        assert!(matches!(r, Err(ExecuteError::StoppedAtDrainCap)), "{r:?}");
+        assert!(took < Duration::from_secs(2), "settle took {took:?}");
+        let next: Vec<_> = run(&mut s, "RETURN 1", Limits::default())
+            .await
+            .into_iter()
+            .map(|r| r.err())
+            .collect();
+        assert!(
+            matches!(next.as_slice(), [Some(ExecuteError::SessionClosed)]),
+            "{next:?}"
+        );
+        // Past the block's sleep, the record shows whether closing the socket stopped the write.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert_eq!(db.count("t").await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_write_that_is_cancelled_reports_cancelled_once() {
+        let db = surreal_db().await;
+        let mut s = sr_root(&db, "", SessionOptions::default()).await;
+        abandon(&mut s, "{ SLEEP 3s; CREATE t:3 SET v = 1; }").await;
+        s.cancel_handle().cancel();
+        let r = settled(&mut s).await;
+        assert!(matches!(r, Err(ExecuteError::Cancelled)), "{r:?}");
+        let again = settled(&mut s).await;
+        assert!(again.is_ok(), "{again:?}");
+        closed(s).await.unwrap();
+    }
 }
 
 #[cfg(feature = "libsql")]
