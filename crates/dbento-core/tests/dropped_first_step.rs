@@ -391,6 +391,156 @@ mod surrealdb {
     }
 }
 
+#[cfg(feature = "mongodb")]
+mod mongodb {
+    use super::*;
+    use crate::support::{MgFixture, code_of, mg};
+    use bson::doc;
+    use dbento_core::{SessionOptions, Writes};
+    use dbento_testkit::MgUser::Writer;
+
+    /// Updates both documents of `w`, sleeping `ms` on each before it matches.
+    fn slow_update(ms: u32) -> String {
+        format!("db.w.updateMany({{$where: 'sleep({ms}) || true'}}, {{$set: {{k: 9}}}})")
+    }
+
+    /// `w` holds `{_id: 1, k: 1}` and `{_id: 2, k: 2}`; with `unique` its index on `k` makes a
+    /// second `k: 9` fail E11000 after the first document is updated.
+    async fn two_docs(unique: bool) -> MgFixture {
+        let fx = mg("").await;
+        fx.db
+            .run(doc! { "insert": "w", "documents": [{ "_id": 1, "k": 1 }, { "_id": 2, "k": 2 }] })
+            .await;
+        if unique {
+            fx.db
+                .run(doc! {
+                    "createIndexes": "w",
+                    "indexes": [{ "key": { "k": 1 }, "name": "k_1", "unique": true }],
+                })
+                .await;
+        }
+        fx
+    }
+
+    fn duplicate_key(r: Result<(), ExecuteError>) {
+        match r {
+            Err(e @ ExecuteError::Database { .. }) => {
+                assert_eq!(code_of(e), "11000", "the duplicate key on k");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_write_that_fails_reports_its_error_once() {
+        let fx = two_docs(true).await;
+        let mut s = fx.session(Writer, SessionOptions::default()).await;
+        abandon(&mut s, &slow_update(500)).await;
+        duplicate_key(settled(&mut s).await);
+        settled(&mut s).await.unwrap();
+        assert_eq!(
+            first_cell(&mut s, "db.w.countDocuments({k: 9})").await,
+            text("1")
+        );
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_after_a_dropped_write_that_fails_reports_its_error() {
+        let fx = two_docs(true).await;
+        let mut s = fx.session(Writer, SessionOptions::default()).await;
+        abandon(&mut s, &slow_update(500)).await;
+        let c = closed(s).await;
+        assert!(matches!(c, Err(ExecuteError::Database { .. })), "{c:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_read_settles_ok() {
+        let fx = two_docs(false).await;
+        let mut s = fx.session(Writer, SessionOptions::default()).await;
+        let find = "db.w.find({$where: 'sleep(1000) || true'})";
+        {
+            let mut script = s.script(find);
+            let pending = script.next().await.unwrap().unwrap();
+            assert_eq!(pending.classification().writes, Writes::No);
+        }
+        abandon(&mut s, find).await;
+        settled(&mut s).await.unwrap();
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_dropped_write_that_succeeds_settles_ok_and_its_documents_are_kept() {
+        let fx = two_docs(false).await;
+        let mut s = fx.session(Writer, SessionOptions::default()).await;
+        abandon(&mut s, &slow_update(500)).await;
+        settled(&mut s).await.unwrap();
+        assert_eq!(
+            first_cell(&mut s, "db.w.countDocuments({k: 9})").await,
+            text("2")
+        );
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_dropped_write_past_the_drain_cap_closes_the_session() {
+        let fx = two_docs(false).await;
+        let mut opts = SessionOptions::default();
+        opts.bounds.drain = Some(Duration::from_millis(200));
+        let mut s = fx.session(Writer, opts).await;
+        abandon(&mut s, &slow_update(2000)).await;
+        let dropped = Instant::now();
+        let r = settled(&mut s).await;
+        let took = dropped.elapsed();
+        assert!(matches!(r, Err(ExecuteError::SessionClosed)), "{r:?}");
+        assert!(took < Duration::from_secs(2), "settle took {took:?}");
+        let next = run(&mut s, "db.w.find()", Limits::default())
+            .await
+            .remove(0);
+        assert!(
+            matches!(next, Err(ExecuteError::SessionClosed)),
+            "{:?}",
+            next.err()
+        );
+        // Settle already reported the unknown fate, so close has nothing left to report.
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_after_a_dropped_write_past_the_drain_cap_reports_session_closed() {
+        let fx = two_docs(false).await;
+        let mut opts = SessionOptions::default();
+        opts.bounds.drain = Some(Duration::from_millis(200));
+        let mut s = fx.session(Writer, opts).await;
+        abandon(&mut s, &slow_update(2000)).await;
+        let c = closed(s).await;
+        assert!(matches!(c, Err(ExecuteError::SessionClosed)), "{c:?}");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_write_that_fails_reports_its_error_at_settle() {
+        let fx = two_docs(true).await;
+        let mut s = fx.session(Writer, SessionOptions::default()).await;
+        let handle = s.cancel_handle();
+        let stop = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            handle.cancel();
+        });
+        let r = run(&mut s, &slow_update(500), Limits::default())
+            .await
+            .remove(0);
+        assert!(
+            matches!(r, Err(ExecuteError::Cancelled)),
+            "{:?}",
+            r.map(|ran| ran.outcome)
+        );
+        stop.await.unwrap();
+        duplicate_key(settled(&mut s).await);
+        settled(&mut s).await.unwrap();
+        closed(s).await.unwrap();
+    }
+}
+
 #[cfg(feature = "libsql")]
 mod libsql {
     use super::*;
