@@ -582,6 +582,102 @@ mod postgres {
             Some("session")
         );
     }
+
+    /// `put(g)` inserts `g` into `t` and fails for `g = 2`. An `INSERT ... RETURNING` would
+    /// hold every row until it ends, so the write goes through a select that streams.
+    const PUT: &str = "CREATE FUNCTION put(g int) RETURNS text LANGUAGE plpgsql VOLATILE AS \
+        $$ BEGIN INSERT INTO t VALUES (g, g::text); RETURN (1 / (2 - g))::text; END $$";
+
+    /// A write returning rows whose second row fails, so its first row and its error arrive
+    /// in one chunk after the first answer.
+    const FAILS_AFTER_A_ROW: &str = "SELECT put(g) FROM generate_series(1, 2) g";
+
+    /// Starts `FAILS_AFTER_A_ROW` on a read-write session (inside a transaction with `begin`),
+    /// polls its first batch read exactly once after the server's whole answer is in, and
+    /// drops it while it still waits.
+    async fn dropped_batch_read_of_a_failing_write(begin: bool) -> (PgFixture, Session) {
+        let Held { fx, mut s, pid, .. } = behind_a_holder(SessionOptions::default(), PUT).await;
+        let done = if begin {
+            s.begin().await.unwrap();
+            "idle in transaction (aborted)"
+        } else {
+            "idle"
+        };
+        {
+            let mut script = s.script(FAILS_AFTER_A_ROW);
+            let pending = script.next().await.unwrap().unwrap();
+            let mut stream = pending.execute(Limits::default()).await.unwrap();
+            // The backend has sent its whole answer once it is idle; the short sleep lets the
+            // connection task hand those messages on before the single poll.
+            let probe = format!("SELECT state FROM pg_stat_activity WHERE pid = {pid}");
+            assert!(
+                until(|| async { fx.db.scalar(&probe).await.as_deref() == Some(done) }).await,
+                "the write never ended"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut read = std::pin::pin!(stream.next_batch());
+            let polled = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(std::future::Future::poll(read.as_mut(), cx))
+            })
+            .await;
+            assert!(
+                polled.is_pending(),
+                "the batch read answered on its first poll: {:?}",
+                polled.map(|r| r.map(|b| b.map(|b| b.len())))
+            );
+        }
+        (fx, s)
+    }
+
+    #[tokio::test]
+    async fn a_dropped_batch_read_of_a_write_that_fails_reports_its_error_once() {
+        let (fx, mut s) = dropped_batch_read_of_a_failing_write(false).await;
+        let r = settled(&mut s).await;
+        assert!(matches!(r, Err(ExecuteError::Database { .. })), "{r:?}");
+        settled(&mut s).await.unwrap();
+        assert_eq!(first_cell(&mut s, "SELECT 1::text").await, text("1"));
+        closed(s).await.unwrap();
+        assert_eq!(values(&fx).await, None, "the failed write kept a row");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_batch_read_that_fails_in_a_transaction_leaves_it_failed() {
+        // Inside an open block the statement counts as a read; the failed block reports it.
+        let (fx, mut s) = dropped_batch_read_of_a_failing_write(true).await;
+        settled(&mut s).await.unwrap();
+        assert_eq!(s.transaction_state(), TxnState::Failed);
+        let c = s.commit().await;
+        assert!(matches!(c, Err(TxnError::Failed)), "{c:?}");
+        s.rollback().await.unwrap();
+        assert_eq!(first_cell(&mut s, "SELECT 1::text").await, text("1"));
+        closed(s).await.unwrap();
+        assert_eq!(values(&fx).await, None, "the failed write kept a row");
+    }
+
+    #[tokio::test]
+    async fn closing_after_a_dropped_batch_read_of_a_write_that_fails_reports_its_error() {
+        let (fx, s) = dropped_batch_read_of_a_failing_write(false).await;
+        let c = closed(s).await;
+        assert!(matches!(c, Err(ExecuteError::Database { .. })), "{c:?}");
+        assert_eq!(values(&fx).await, None, "the failed write kept a row");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_autocommit_read_is_cancelled() {
+        let fx = pg_fixture("").await;
+        let mut s = fx.session(SessionOptions::default()).await;
+        // Immutable work only, so the session can prove the read cannot write; drained
+        // instead of cancelled, it would run for minutes.
+        abandon(
+            &mut s,
+            "SELECT count(*) FROM generate_series(1, 100000) a, generate_series(1, 100000) b",
+        )
+        .await;
+        let r = tokio::time::timeout(Duration::from_secs(5), s.settle()).await;
+        assert!(matches!(r, Ok(Ok(()))), "{r:?}");
+        assert_eq!(first_cell(&mut s, "SELECT 1::text").await, text("1"));
+        closed(s).await.unwrap();
+    }
 }
 
 mod mysql {
