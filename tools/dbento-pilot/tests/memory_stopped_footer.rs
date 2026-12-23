@@ -97,6 +97,7 @@ async fn width(pilot: &Pilot, w: u32) -> Value {
         .ok("resize", json!({ "width": w, "height": 800 }))
         .await;
     let button = |t: &Value| find_node(t, "memory-run-again").map(|n| n["bounds"].clone());
+    let deadline = Instant::now() + Duration::from_secs(60);
     let mut last = None;
     loop {
         pilot.ok("wait", json!({ "ms": 200 })).await;
@@ -108,6 +109,10 @@ async fn width(pilot: &Pilot, w: u32) -> Value {
         if now.is_some() && now == last {
             return tree;
         }
+        assert!(
+            Instant::now() < deadline,
+            "memory-run-again never settled at {w}: {tree}"
+        );
         last = now;
     }
 }
