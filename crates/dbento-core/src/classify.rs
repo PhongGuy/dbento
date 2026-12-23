@@ -94,6 +94,16 @@ pub(crate) fn mysql_sets_next_transaction(sql: &str) -> bool {
     .is_some()
 }
 
+/// Whether `sql` leads with COMMIT, or with a CALL whose procedure may commit, read as written
+/// or with every versioned comment's body as code.
+pub(crate) fn mysql_may_commit(sql: &str) -> bool {
+    mysql_read_words(sql, |words| {
+        let first = words.first()?;
+        (first == "COMMIT" || first == "CALL").then_some(())
+    })
+    .is_some()
+}
+
 /// `read`'s answer on `sql`'s upper-cased code words, quotes and comments left out, or else on
 /// the reading with every versioned comment's body as code.
 fn mysql_read_words<T>(sql: &str, read: impl Fn(&[String]) -> Option<T>) -> Option<T> {
@@ -565,7 +575,7 @@ fn mysql_statement_commits(sql: &str) -> bool {
 }
 
 /// The rest of `sql` after `word`, a slice of it.
-fn after_word<'a>(sql: &'a str, word: &str) -> &'a str {
+pub(crate) fn after_word<'a>(sql: &'a str, word: &str) -> &'a str {
     &sql[word.as_ptr() as usize - sql.as_ptr() as usize + word.len()..]
 }
 

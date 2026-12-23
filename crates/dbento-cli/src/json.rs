@@ -118,9 +118,9 @@ pub(crate) fn error_code(e: &ExecuteError, engine: Engine) -> (String, String) {
         ExecuteError::UnboundParameters { .. } => {
             ("unbound_parameters".to_owned(), e.message_for(engine))
         }
-        ExecuteError::SessionClosed | ExecuteError::SessionEnded { .. } => {
-            ("session_closed".to_owned(), e.message_for(engine))
-        }
+        ExecuteError::SessionClosed
+        | ExecuteError::WriteUnconfirmed
+        | ExecuteError::SessionEnded { .. } => ("session_closed".to_owned(), e.message_for(engine)),
         // The session is gone either way, so the code stays; the message says why.
         ExecuteError::StoppedAtDrainCap => ("session_closed".to_owned(), described(e, engine)),
         _ => ("error".to_owned(), e.message_for(engine)),
@@ -296,6 +296,13 @@ mod tests {
         let (code, message) = error_code(&e, Engine::Surrealdb);
         assert_eq!(code, "session_closed");
         assert!(message.contains("the server went away"), "{message}");
+    }
+
+    #[test]
+    fn an_unconfirmed_write_keeps_the_session_closed_code_and_says_to_check() {
+        let (code, message) = error_code(&ExecuteError::WriteUnconfirmed, Engine::Postgres);
+        assert_eq!(code, "session_closed");
+        assert!(message.contains("check the data"), "{message}");
     }
 
     #[test]

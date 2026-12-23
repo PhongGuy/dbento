@@ -529,11 +529,15 @@ async fn run_script(
             Ok(p) => p,
             Err(e) => {
                 exit = Exit::Failed;
-                // Past the script's end, inside the previous result's unit, or stopped at the
-                // drain cap (only a drain raises it), the error settled what came before.
+                // Past the script's end, inside the previous result's unit, stopped at the drain
+                // cap or unconfirmed (only what already ran raises either), the error settled
+                // what came before.
                 let (text, continues) = prepare_failure(sql, &ranges, index);
-                let settling =
-                    text.is_none() || continues || matches!(e, ExecuteError::StoppedAtDrainCap);
+                let owed = matches!(
+                    e,
+                    ExecuteError::StoppedAtDrainCap | ExecuteError::WriteUnconfirmed
+                );
+                let settling = text.is_none() || continues || owed;
                 if settling && index > 0 {
                     settled = Some(Settled {
                         after: index,

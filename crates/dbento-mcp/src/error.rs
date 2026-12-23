@@ -284,6 +284,7 @@ impl ToolError {
                 );
             }
             ExecuteError::SessionClosed
+            | ExecuteError::WriteUnconfirmed
             | ExecuteError::SessionEnded { .. }
             | ExecuteError::StoppedAtDrainCap => "session_closed",
             _ => "internal",
@@ -590,6 +591,10 @@ mod tests {
             ),
             (
                 ToolError::from_execute(&ExecuteError::StoppedAtDrainCap),
+                "session_closed",
+            ),
+            (
+                ToolError::from_execute(&ExecuteError::WriteUnconfirmed),
                 "session_closed",
             ),
             (

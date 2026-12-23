@@ -1241,10 +1241,9 @@ async fn finish(
                 // landing late, not a failure.
                 Err(ExecuteError::Cancelled) if matches!(tail, Tail::Cut) => return,
                 Err(ExecuteError::SessionClosed) => LOST.to_owned(),
-                // A write stopped at the drain cap, or a session that ended: its own words say why.
-                Err(e @ (ExecuteError::StoppedAtDrainCap | ExecuteError::SessionEnded { .. })) => {
-                    e.to_string()
-                }
+                // A write stopped at the drain cap or never confirmed, or a session that ended:
+                // its own words say why.
+                Err(e) if e.closes_session() => e.to_string(),
                 Err(e) => {
                     let message = e.to_string();
                     let _ = events.send(Event::SettleFailed { message }).await;
@@ -2553,6 +2552,7 @@ fn after_park(e: &ExecuteError) -> AfterPark {
         ExecuteError::ResultExpired => AfterPark::Idle,
         ExecuteError::Cancelled => AfterPark::Truncated,
         ExecuteError::SessionClosed
+        | ExecuteError::WriteUnconfirmed
         | ExecuteError::SessionEnded { .. }
         | ExecuteError::StoppedAtDrainCap => AfterPark::Lost,
         ExecuteError::Database { code, sqlstate, .. }
@@ -2924,6 +2924,7 @@ mod tests {
         assert_eq!(after_park(&ExecuteError::Timeout), AfterPark::Expired);
         assert_eq!(after_park(&ExecuteError::Cancelled), AfterPark::Truncated);
         assert_eq!(after_park(&ExecuteError::SessionClosed), AfterPark::Lost);
+        assert_eq!(after_park(&ExecuteError::WriteUnconfirmed), AfterPark::Lost);
         assert_eq!(
             after_park(&ExecuteError::StoppedAtDrainCap),
             AfterPark::Lost

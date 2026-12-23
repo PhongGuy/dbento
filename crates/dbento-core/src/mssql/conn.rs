@@ -865,6 +865,7 @@ impl Owed {
             | ExecuteError::Unsupported { .. }
             | ExecuteError::UnboundParameters { .. }
             | ExecuteError::TransactionControl { .. }
+            | ExecuteError::WriteUnconfirmed
             | ExecuteError::StoppedAtDrainCap
             | ExecuteError::Syntax { .. }
             | ExecuteError::ResultExpired

@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
 use dbento_core::{
-    CellRef, ColumnMeta, CommandDoc, Definition, DefinitionError, Engine, ExecuteError,
-    IntrospectError, KeyBrowseError, KeyCursor, KeyPage, KeyScan, KeyTtl, ObjectBrowseError,
-    ObjectCursor, ObjectList, ObjectPage, ObjectRef, RelationList, RelationObjects, RelationRef,
-    SchemaInfo, SchemaObjects, Session, SessionOptions, quote_ident,
+    CellRef, ColumnMeta, CommandDoc, Definition, DefinitionError, Engine, IntrospectError,
+    KeyBrowseError, KeyCursor, KeyPage, KeyScan, KeyTtl, ObjectBrowseError, ObjectCursor,
+    ObjectList, ObjectPage, ObjectRef, RelationList, RelationObjects, RelationRef, SchemaInfo,
+    SchemaObjects, Session, SessionOptions, quote_ident,
 };
 use futures_util::FutureExt as _;
 use futures_util::future::{Either, select};
@@ -340,15 +340,17 @@ async fn load(
             deadline.as_secs()
         ));
     };
-    let lost = matches!(
-        answer,
-        Err(_)
-            | Ok(Asked::Listing(Err(IntrospectError::Execute(
-                ExecuteError::SessionClosed | ExecuteError::SessionEnded { .. }
-            ))))
-            | Ok(Asked::Definition(Err(DefinitionError::Execute(
-                ExecuteError::SessionClosed | ExecuteError::SessionEnded { .. }
-            ))))
+    let closed = match &answer {
+        Ok(
+            Asked::Listing(Err(IntrospectError::Execute(e)))
+            | Asked::Definition(Err(DefinitionError::Execute(e))),
+        ) => e.closes_session(),
+        _ => false,
+    };
+    let lost = closed
+        || matches!(
+            answer,
+            Err(_)
             // A Redis browse that timed out has already ended its session.
             | Ok(Asked::Keys(Err(
                 KeyBrowseError::SessionEnded { .. } | KeyBrowseError::Timeout
@@ -359,7 +361,7 @@ async fn load(
             | Ok(Asked::Objects(Err(
                 ObjectBrowseError::SessionEnded { .. } | ObjectBrowseError::Timeout
             )))
-    );
+        );
     // S3 listing errors carry the store's own text, which is shown escaped.
     let listing_message = if s3 {
         object_listing_message

@@ -553,7 +553,8 @@ async fn a_streamed_call_that_outlives_the_cap_kill_ends_done() {
 }
 
 // The kill spends itself on the first SLEEP and the second runs on past the kill's wait, so
-// the statement's end is never seen: the session closes rather than guess.
+// the statement's end is never seen: the session closes, and the CALL, which may have written,
+// is reported as unconfirmed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_statement_that_outlasts_the_kill_wait_closes_the_session() {
     for (label, fx) in fixtures().await {
@@ -577,7 +578,7 @@ async fn a_statement_that_outlasts_the_kill_wait_closes_the_session() {
             let settled = s.settle().await;
             let took = started.elapsed();
             assert!(
-                matches!(settled, Err(ExecuteError::SessionClosed)),
+                matches!(settled, Err(ExecuteError::WriteUnconfirmed)),
                 "{label}: {settled:?}"
             );
             assert!(took < Duration::from_secs(16), "{label}: {took:?}");
