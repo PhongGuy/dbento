@@ -7,7 +7,7 @@
 /// What a statement does when it is run again, told from its first word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Lead {
-    /// A query, or an EXPLAIN that runs nothing but a query.
+    /// A query without a COPY in it, or an EXPLAIN that runs nothing else.
     Reads,
     /// SET, RESET, USE, PRAGMA or CALL, whose effect outlives a rolled-back transaction.
     Session,
@@ -48,8 +48,37 @@ fn lead(mut tokens: Tokens<'_>) -> Lead {
     if first.is_some_and(|t| t.is_word(&["EXPLAIN"])) {
         explained(tokens)
     } else {
-        first_word(first)
+        would_run(first, tokens)
     }
+}
+
+/// The lead of a statement that runs, from its first token and the `rest`. A CTE's body may be a
+/// COPY, whose file a read-only transaction does not stop, so a query holding one is no query.
+fn would_run(first: Option<Token<'_>>, rest: Tokens<'_>) -> Lead {
+    let lead = first_word(first);
+    if lead == Lead::Reads && copies_in_cte(rest) {
+        Lead::Other
+    } else {
+        lead
+    }
+}
+
+/// Whether `AS [[NOT] MATERIALIZED] ( COPY` stands anywhere, which only a CTE's body does.
+fn copies_in_cte(mut tokens: Tokens<'_>) -> bool {
+    while let Some(token) = tokens.next() {
+        if !token.is_word(&["AS"]) {
+            continue;
+        }
+        let mut body = tokens
+            .clone()
+            .skip_while(|t| t.is_word(&["NOT", "MATERIALIZED"]));
+        if body.next() == Some(Token::Symbol(b'('))
+            && body.next().is_some_and(|t| t.is_word(&["COPY"]))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn first_word(token: Option<Token<'_>>) -> Lead {
@@ -102,7 +131,7 @@ fn explained(mut tokens: Tokens<'_>) -> Lead {
         next = tokens.next();
     }
     if analyze {
-        first_word(next)
+        would_run(next, tokens)
     } else {
         Lead::Reads
     }
@@ -551,6 +580,44 @@ mod tests {
             ("EXPLAIN ANALYZE COPY t TO 'f'", 1, Other),
             ("EXPLAIN ANALYZE INSERT INTO t VALUES (1)", 1, Other),
             ("EXPLAIN ANALYZE", 1, Other),
+        ];
+        let wrong = wrong(&table);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn a_copy_that_is_a_cte_body_is_no_query() {
+        use Lead::{Other, Reads};
+        let table = [
+            ("WITH c AS (COPY t TO 'f') FROM c", 1, Other),
+            (
+                "WITH c(a) as/**/materialized ( copy t TO 'f') FROM c",
+                1,
+                Other,
+            ),
+            (
+                "WITH c AS NOT MATERIALIZED (COPY t TO 'f') FROM c",
+                1,
+                Other,
+            ),
+            (
+                "WITH b AS (SELECT 1), c AS (COPY t TO 'f') FROM c",
+                1,
+                Other,
+            ),
+            ("(WITH c AS (COPY t TO 'f') FROM c)", 1, Other),
+            ("FROM (WITH c AS (COPY t TO 'f') FROM c)", 1, Other),
+            ("EXPLAIN ANALYZE WITH c AS (COPY t TO 'f') FROM c", 1, Other),
+            (
+                "EXPLAIN (ANALYZE) (WITH c AS (COPY t TO 'f') FROM c)",
+                1,
+                Other,
+            ),
+            ("EXPLAIN WITH c AS (COPY t TO 'f') FROM c", 1, Reads),
+            ("SELECT copy, f(copy), (copy + 1) AS x FROM t", 1, Reads),
+            ("SELECT 1 AS copy, 'AS (COPY' FROM copy", 1, Reads),
+            ("WITH copy AS (SELECT copy FROM t) FROM copy", 1, Reads),
+            ("WITH c AS (SELECT 1 -- AS (COPY\n) FROM c", 1, Reads),
         ];
         let wrong = wrong(&table);
         assert!(wrong.is_empty(), "{wrong:#?}");

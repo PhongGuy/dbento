@@ -560,6 +560,11 @@ async fn a_duckdb_copy_the_parser_cannot_read_writes_no_file() {
         "COPY (SELECT 1a) TO 'LEAK'",
         "\u{feff}COPY t TO 'LEAK'",
         "EXPLAIN ANALYZE COPY t TO 'LEAK'",
+        "WITH c AS (COPY (SELECT 1a) TO 'LEAK') SELECT * FROM c",
+        "WITH c AS NOT MATERIALIZED (COPY (SELECT 1a) TO 'LEAK') SELECT * FROM c",
+        "WITH b AS (SELECT 1), c AS MATERIALIZED (COPY (SELECT 1a) TO 'LEAK') SELECT * FROM c",
+        "EXPLAIN ANALYZE WITH c AS (COPY t TO 'LEAK') SELECT * FROM c",
+        "SELECT * FROM (WITH c AS (COPY (SELECT 1a) TO 'LEAK') SELECT * FROM c)",
     ];
     let wrong = duck_unrefused(ExportRefusal::NoColumns, &texts).await;
     assert!(wrong.is_empty(), "{wrong:#?}");
@@ -606,6 +611,9 @@ async fn a_duckdb_query_still_exports_however_it_is_written() {
         "EXPLAIN (FORMAT json) SELECT 1",
         "EXPLAIN ANALYZE WITH c AS (SELECT 1) SELECT * FROM c",
         "EXPLAIN SET threads=2",
+        "SELECT copy, (copy + 1) AS x FROM (SELECT 1 AS copy)",
+        "WITH c AS (SELECT a AS copy FROM t) SELECT copy FROM c",
+        "EXPLAIN WITH c AS (COPY t TO 'never.csv') SELECT * FROM c",
     ];
     let fx = duck();
     let mut s = fx.session(SessionOptions::default()).await;
