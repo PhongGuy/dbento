@@ -424,6 +424,43 @@ fn the_footer_and_toolbar_settle_after_a_resize_without_further_input(cx: &mut T
     );
 }
 
+#[gpui_kit::test]
+fn a_memory_footer_settles_after_a_resize_each_way_without_further_input(cx: &mut TestAppContext) {
+    const WATCHED: [&str; 6] = [
+        "footer-left",
+        "footer-note",
+        "memory-run-again",
+        "footer-read-only",
+        "footer-elapsed",
+        "inspector-toggle",
+    ];
+    let o = opened(cx, "", "read_only = true", 0);
+    ended(cx, &o, FIVE_K, dbento_app::runner::ParkEnd::Memory);
+    resize(cx, o.win, 1440., 800.);
+    let wide = as_drawn(cx, o.win, &WATCHED);
+    let mut drawn = Vec::new();
+    // Only each resize itself, then whatever frames the window asks for on its own.
+    for w in [480., 1440.] {
+        cx.simulate_window_resize(o.win, size(px(w), px(800.)));
+        cx.run_until_parked();
+        let settled = as_drawn(cx, o.win, &WATCHED);
+        for _ in 0..4 {
+            cx.update_window(o.win, |_, w, cx| w.render_frame(cx))
+                .unwrap();
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            settled,
+            as_drawn(cx, o.win, &WATCHED),
+            "the footer kept changing after the resize to {w} had settled"
+        );
+        drawn.push(settled);
+    }
+    let button = |f: &[Option<Bounds<Pixels>>]| f[2].expect("run again").size.width;
+    assert!(button(&drawn[0]) <= px(28.), "at 480: {:?}", drawn[0]);
+    assert_eq!(drawn[1], wide, "1440 does not come back as it was");
+}
+
 // Whether each Start row's chip is in the frame the window last drew by itself.
 fn start_chips_as_drawn(cx: &mut TestAppContext, win: AnyWindowHandle) -> Vec<bool> {
     cx.update_window(win, |_, w, _| {
@@ -467,6 +504,10 @@ fn the_start_panel_chips_settle_when_the_dock_opens_or_closes_without_further_in
 
 // Parks `sql` at a 1,000-row cap, then ends the park as its idle expiry would.
 fn expired(cx: &mut TestAppContext, o: &support::Opened, sql: &str) {
+    ended(cx, o, sql, dbento_app::runner::ParkEnd::Idle);
+}
+// Parks `sql` at a 1,000-row cap, then ends the park as `by` would.
+fn ended(cx: &mut TestAppContext, o: &support::Opened, sql: &str, by: dbento_app::runner::ParkEnd) {
     let m = o.model(cx);
     m.update(cx, |m, _| m.set_max_rows(Some(1_000)));
     o.run(cx, sql);
@@ -475,10 +516,7 @@ fn expired(cx: &mut TestAppContext, o: &support::Opened, sql: &str) {
     });
     m.update(cx, |m, cx| {
         let run_id = m.run_id();
-        m.apply(dbento_app::runner::Event::ParkExpired {
-            run_id,
-            by: dbento_app::runner::ParkEnd::Idle,
-        });
+        m.apply(dbento_app::runner::Event::ParkExpired { run_id, by });
         m.cancel();
         cx.notify();
     });

@@ -5,7 +5,7 @@ use crate::support::{
 use dbento_app::results::{OwnLimit, own_pause};
 use dbento_app::results_pane::{
     MORE_ROWS_RELEASED, MemoryStop, auto_pause_compact, auto_pause_short, auto_pause_text,
-    expiry_note, expiry_tip, expiry_warns, memory_tip, note_tip,
+    expiry_note, expiry_note_short, expiry_tip, expiry_warns, memory_tip, note_tip,
 };
 use dbento_app::runner::{Event, ParkEnd};
 use dbento_app::tab_model::{AutoPause, Expiry};
@@ -23,7 +23,11 @@ const ROOM_TIP: &str = "There is room again. Run the query again to load more.";
 const OWN_TIP: &str = "Past this limit, rows load only when asked for before the result goes idle.";
 
 fn parked(cx: &mut TestAppContext) -> Opened {
-    let o = opened(cx, "", "", 0);
+    parked_on(cx, "")
+}
+/// [`parked`] on a connection with the extra settings `extra`.
+fn parked_on(cx: &mut TestAppContext, extra: &str) -> Opened {
+    let o = opened(cx, "", extra, 0);
     let m = o.model(cx);
     m.update(cx, |m, _| m.set_max_rows(Some(1_000)));
     o.run(cx, MANY);
@@ -440,6 +444,31 @@ fn the_auto_load_texts_name_the_limit() {
     }
 }
 
+#[test]
+fn every_end_has_a_short_note() {
+    for (by, want) in [
+        (Expiry::Memory, "Stopped at the memory limit"),
+        (
+            Expiry::AutoLoad(OwnLimit::Rows(100_000)),
+            "Stopped at 100,000 rows",
+        ),
+        (
+            Expiry::AutoLoad(OwnLimit::Memory),
+            "Stopped at half the budget",
+        ),
+        (Expiry::Idle, "Stream closed"),
+        (Expiry::StatementTimeout, "Stream closed"),
+        (Expiry::Released, "Stream closed"),
+        (Expiry::Superseded, "Stream closed"),
+        (Expiry::Counted, "Stream closed"),
+        (Expiry::Lifetime(Duration::from_secs(300)), "Stream closed"),
+    ] {
+        let short = expiry_note_short(by);
+        assert_eq!(short, want, "{by:?}");
+        assert!(short.len() < expiry_note(by).len(), "{by:?}");
+    }
+}
+
 #[gpui_kit::test]
 fn a_query_ended_at_its_auto_load_limit_names_it_and_offers_more_rows(cx: &mut TestAppContext) {
     let o = parked(cx);
@@ -678,14 +707,15 @@ fn the_memory_note_tooltip_carries_the_note_and_its_remedy(cx: &mut TestAppConte
 
 /// A parked result whose memory end has landed, so `footer-note` carries the long memory tip.
 fn memory_ended(cx: &mut TestAppContext) -> Opened {
-    let o = parked(cx);
+    ended(cx, "", ParkEnd::Memory)
+}
+/// A result parked on a connection with the settings `extra`, then ended by `by`.
+fn ended(cx: &mut TestAppContext, extra: &str, by: ParkEnd) -> Opened {
+    let o = parked_on(cx, extra);
     let m = o.model(cx);
     m.update(cx, |m, cx| {
         let run_id = m.run_id();
-        m.apply(Event::ParkExpired {
-            run_id,
-            by: ParkEnd::Memory,
-        });
+        m.apply(Event::ParkExpired { run_id, by });
         m.cancel();
         cx.notify();
     });
@@ -813,4 +843,333 @@ fn the_tooltips_stay_inside_the_window_frame_at_480(cx: &mut TestAppContext) {
     );
     let tip = bounds_of(cx, &o, "tooltip-frame").expect("the toggle tooltip by the right edge");
     assert_frame_inside(tip, frame, "by the right edge");
+}
+
+/// Wider than any icon-only footer button, narrower than any that shows words.
+const WORDS: f32 = 40.;
+
+/// The bounds of `ids` in one drawn frame, `None` for an item the footer does not show.
+fn frame_of<const N: usize>(
+    cx: &mut TestAppContext,
+    o: &Opened,
+    ids: [&'static str; N],
+) -> [Option<Bounds<Pixels>>; N] {
+    cx.update_window(o.win, |_, w, cx| {
+        w.render_frame(cx);
+        ids.map(|id| w.try_find(id).map(|e| e.bounds()))
+    })
+    .unwrap()
+}
+
+/// The width of `id` as drawn, 0 when it is not shown.
+fn width_of(cx: &mut TestAppContext, o: &Opened, id: &'static str) -> f32 {
+    bounds_of(cx, o, id).map_or(0., |b| f32::from(b.size.width))
+}
+
+/// Prints every footer item's width and the room the row leaves empty, for reading thresholds.
+fn print_footer(cx: &mut TestAppContext, o: &Opened, at: &str) {
+    let ids = [
+        "footer-rows",
+        "footer-note",
+        "auto-load-paused",
+        "result-count-progress",
+        "fetch-next",
+        "fetch-all",
+        "auto-pause-raise-limit",
+        "memory-run-again",
+        "run-again",
+        "footer-read-only",
+        "footer-elapsed",
+    ];
+    let shown = frame_of(cx, o, ids);
+    let [footer, left] = frame_of(cx, o, ["result-footer", "footer-left"]).map(Option::unwrap);
+    // The left-hand group takes the spare room, so it starts where its last item ends.
+    let end = ids
+        .iter()
+        .zip(&shown)
+        .filter(|(id, _)| **id != "footer-elapsed")
+        .filter_map(|(_, b)| b.map(|b| b.right()))
+        .fold(left.left(), Pixels::max);
+    let spare = left.right() - end;
+    let widths: Vec<_> = ids
+        .iter()
+        .zip(shown)
+        .filter_map(|(id, b)| b.map(|b| format!("{id} {:.0}", f32::from(b.size.width))))
+        .collect();
+    println!(
+        "{at}: footer {:.0}, row {:.0}, spare {:.0}: {}",
+        f32::from(footer.size.width),
+        f32::from(footer.size.width - spare),
+        f32::from(spare),
+        widths.join(", ")
+    );
+}
+
+/// Asserts the footer button `id` is whole inside the left-hand group, past the clipped items.
+#[track_caller]
+fn button_whole(cx: &mut TestAppContext, o: &Opened, id: &'static str, at: &str) -> Bounds<Pixels> {
+    let [b, items, left] = frame_of(cx, o, [id, "footer-items", "footer-left"])
+        .map(|b| b.unwrap_or_else(|| panic!("{at}: {id} or its group is gone")));
+    assert!(
+        b.size.width > px(8.)
+            && b.left() >= items.right() - px(0.5)
+            && b.right() <= left.right() + px(0.5),
+        "{at}: {id} {b:?} is clipped: items {items:?}, left {left:?}"
+    );
+    b
+}
+
+// At 900 px the note gives up words before the button beside it does, full or with room.
+#[gpui_kit::test]
+fn a_memory_end_shortens_its_note_before_its_button_at_900(cx: &mut TestAppContext) {
+    let o = ended(cx, "read_only = true", ParkEnd::Memory);
+    for (cap, id, remedy) in [
+        (Some(1), "auto-pause-raise-limit", FULL_TIP),
+        (None, "memory-run-again", ROOM_TIP),
+    ] {
+        cap_at(cx, &o, cap);
+        resize(cx, &o, 2_400.);
+        let whole = width_of(cx, &o, "footer-note");
+        print_footer(cx, &o, &format!("{id} at 2400"));
+        resize(cx, &o, 900.);
+        print_footer(cx, &o, &format!("{id} at 900"));
+        let b = button_whole(cx, &o, id, "at 900");
+        assert!(b.size.width > px(WORDS), "{id} lost its label: {b:?}");
+        let note = width_of(cx, &o, "footer-note");
+        assert!(
+            note > WORDS && note < whole - 1.,
+            "{id}: the note is {note} wide at 900 and {whole} at 2400"
+        );
+        assert_eq!(label_of(cx, o.win, "footer-note").as_deref(), Some(NOTE));
+        let want = format!("{NOTE}\n{remedy}");
+        assert_eq!(note_tooltip(cx, &o).as_deref(), Some(want.as_str()));
+    }
+}
+
+// Narrowing gives up the note's words, then the time, then the button's label, in that order
+// and for good, with every item whole and apart on one line at each step.
+#[gpui_kit::test]
+fn a_narrowing_memory_footer_gives_up_the_note_then_the_time_then_the_label(
+    cx: &mut TestAppContext,
+) {
+    let o = ended(cx, "read_only = true", ParkEnd::Memory);
+    for (cap, id) in [
+        (Some(1), "auto-pause-raise-limit"),
+        (None, "memory-run-again"),
+    ] {
+        cap_at(cx, &o, cap);
+        resize(cx, &o, 2_400.);
+        let whole = width_of(cx, &o, "footer-note");
+        let mut given_up = Vec::new();
+        for step in 0..=48u16 {
+            let w = 1_440. - 20. * f32::from(step);
+            let at = format!("{id} at {w}");
+            resize(cx, &o, w);
+            let b = button_whole(cx, &o, id, &at);
+            let [rows, note, lock, end, time, items, footer] = frame_of(
+                cx,
+                &o,
+                [
+                    "footer-rows",
+                    "footer-note",
+                    "footer-read-only",
+                    "inspector-toggle",
+                    "footer-elapsed",
+                    "footer-items",
+                    "result-footer",
+                ],
+            );
+            let (footer, items) = (footer.unwrap(), items.unwrap());
+            assert_eq!(footer.size.height, px(28.), "{at}");
+            // The clipped group cuts the note at the narrowest level, so only what shows counts.
+            let line = [
+                rows,
+                note.map(|n| n.intersect(&items)),
+                Some(b),
+                lock,
+                end,
+                time,
+            ];
+            let line: Vec<_> = line.into_iter().flatten().collect();
+            for b in &line {
+                assert!(
+                    b.top() >= footer.top() - px(0.5) && b.bottom() <= footer.bottom() + px(0.5),
+                    "{at}: {b:?} leaves the line {footer:?}"
+                );
+            }
+            for pair in line.windows(2) {
+                assert!(
+                    pair[1].left() >= pair[0].right() - px(0.5),
+                    "{at}: {:?} overlaps {:?}",
+                    pair[1],
+                    pair[0]
+                );
+            }
+            let now = [
+                f32::from(note.expect("the note").size.width) < whole - 1.,
+                time.is_none(),
+                b.size.width <= px(WORDS),
+            ];
+            if given_up.last() != Some(&now) {
+                print_footer(cx, &o, &at);
+                given_up.push(now);
+            }
+        }
+        assert_eq!(
+            given_up,
+            [
+                [false, false, false],
+                [true, false, false],
+                [true, true, false],
+                [true, true, true]
+            ],
+            "{id}: [note shortened, time gone, label gone] from 1440 down to 480"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn a_total_pause_keeps_fetch_next_in_words_at_900(cx: &mut TestAppContext) {
+    let o = total_paused(cx);
+    resize(cx, &o, 2_400.);
+    let time = label_of(cx, o.win, "footer-elapsed");
+    assert!(time.is_some(), "a wide footer shows the time");
+    for w in [2_400., 1_280., 900.] {
+        resize(cx, &o, w);
+        print_footer(cx, &o, &format!("total pause at {w}"));
+    }
+    shows_whole(cx, &o);
+    let b = button_whole(cx, &o, "fetch-next", "at 900");
+    assert!(b.size.width > px(WORDS), "fetch-next is an icon: {b:?}");
+    // The short words keep the full label for assistive tech.
+    assert_eq!(
+        label_of(cx, o.win, "fetch-next").as_deref(),
+        Some("Fetch next 1,000")
+    );
+    // The time that made room for them reads in the row count's tooltip.
+    assert!(
+        !present(cx, o.win, "footer-elapsed"),
+        "the time is still on"
+    );
+    assert!(has_tip(cx, &o, "footer-rows"));
+    assert_eq!(label_of(cx, o.win, "tooltip-text"), time);
+}
+
+#[gpui_kit::test]
+fn a_browse_ended_for_memory_keeps_both_buttons_in_words_at_900(cx: &mut TestAppContext) {
+    let o = browse_memory_ended(cx);
+    cap_at(cx, &o, Some(1));
+    for w in [2_400., 900.] {
+        resize(cx, &o, w);
+        print_footer(cx, &o, &format!("browse at {w}"));
+    }
+    for id in ["fetch-next", "auto-pause-raise-limit"] {
+        let b = button_whole(cx, &o, id, "at 900");
+        assert!(b.size.width > px(WORDS), "{id} is an icon: {b:?}");
+    }
+}
+
+// A note with no remedy has nothing to add while it shows whole; shortened, its tooltip is the
+// only place its full text can be read.
+#[gpui_kit::test]
+fn a_shortened_note_without_a_remedy_has_its_full_text_as_tooltip(cx: &mut TestAppContext) {
+    let o = ended(cx, "read_only = true", ParkEnd::Idle);
+    let full = expiry_note(Expiry::Idle);
+    resize(cx, &o, 2_400.);
+    let whole = width_of(cx, &o, "footer-note");
+    assert!(
+        !has_tip(cx, &o, "footer-note"),
+        "the whole note says it all"
+    );
+    hover(cx, o.win, "result-grid");
+    for step in 0..=96u16 {
+        let w = 2_400. - 20. * f32::from(step);
+        resize(cx, &o, w);
+        if width_of(cx, &o, "footer-note") < whole - 1. {
+            print_footer(cx, &o, &format!("idle close at {w}"));
+            let b = button_whole(cx, &o, "run-again", "shortened");
+            assert!(b.size.width > px(WORDS), "the label went first: {b:?}");
+            assert_eq!(
+                label_of(cx, o.win, "footer-note").as_deref(),
+                Some(full.as_str())
+            );
+            assert_eq!(note_tooltip(cx, &o).as_deref(), Some(full.as_str()));
+            return;
+        }
+    }
+    panic!("the note never shortened");
+}
+
+#[gpui_kit::test]
+fn a_running_count_becomes_a_glyph_before_cancel_loses_its_label(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "read_only = true", 0);
+    let m = o.model(cx);
+    m.update(cx, |m, _| m.set_max_rows(Some(1_000)));
+    // Far more rows than are counted while the window narrows; the cancel below ends it.
+    o.run(cx, &MANY.replace("5000", "2000000000"));
+    wait_real(cx, "the park at the cap", |cx| {
+        m.read_with(cx, |m, _| m.parked_at_cap().is_some())
+    });
+    resize(cx, &o, 2_400.);
+    click_id(cx, o.win, "count");
+    wait_real(cx, "the running count", |cx| {
+        present(cx, o.win, "result-count-progress")
+    });
+    let ids = ["result-count-progress", "result-count-cancel"];
+    let labelled = width_of(cx, &o, "result-count-cancel");
+    let mut glyph = None;
+    for step in 0..=96u16 {
+        let w = 2_400. - 20. * f32::from(step);
+        resize(cx, &o, w);
+        let [progress, cancel] =
+            frame_of(cx, &o, ids).map(|b| f32::from(b.expect("the running count").size.width));
+        if progress <= 14. {
+            print_footer(
+                cx,
+                &o,
+                &format!("count at {w}, cancel {cancel} of {labelled}"),
+            );
+            glyph = Some(cancel);
+            break;
+        }
+    }
+    let label = label_of(cx, o.win, "result-count-progress");
+    click_id(cx, o.win, "result-count-cancel");
+    wait_real(cx, "the cancel", |cx| {
+        !present(cx, o.win, "result-count-progress")
+    });
+    assert_eq!(glyph, Some(labelled), "Cancel beside the progress glyph");
+    assert!(
+        label.as_deref().is_some_and(|l| l.starts_with("counting ")),
+        "{label:?}"
+    );
+}
+
+// A failure shows no row count whose tooltip could carry the time, so the time stays on the
+// line when the lock gives up its word.
+#[gpui_kit::test]
+fn a_failed_statement_keeps_its_time_while_its_note_is_whole(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "read_only = true", 0);
+    o.run(cx, "SELECT * FROM nope");
+    o.idle(cx);
+    resize(cx, &o, 2_400.);
+    let ids = ["footer-read-only", "footer-note", "footer-elapsed"];
+    let [_, note, time] = frame_of(cx, &o, ids);
+    let whole = note.expect("the error").size.width;
+    assert!(time.is_some(), "a failure shows its time");
+    for step in 0..=192u16 {
+        let w = 2_400. - 10. * f32::from(step);
+        resize(cx, &o, w);
+        let [lock, note, time] = frame_of(cx, &o, ids);
+        if lock.expect("the lock").size.width <= px(14.) {
+            print_footer(cx, &o, &format!("failure at {w}"));
+            assert!(
+                note.expect("the error").size.width >= whole - px(0.5),
+                "the lock kept its word until the note was cut"
+            );
+            assert!(time.is_some(), "the time left with nothing to carry it");
+            return;
+        }
+    }
+    panic!("the lock never became an icon");
 }
