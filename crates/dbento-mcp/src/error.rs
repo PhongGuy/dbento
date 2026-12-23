@@ -810,6 +810,21 @@ mod tests {
         );
     }
 
+    /// Without a run class the granted call's outcome is unknown, so its answer ends with the
+    /// note to check before retrying.
+    #[test]
+    fn an_unconfirmed_write_is_a_closed_session_that_proves_no_failure() {
+        let e = &ExecuteError::WriteUnconfirmed;
+        for t in [
+            ToolError::from_execute(e),
+            ToolError::from_execute_on(e, Engine::Postgres),
+        ] {
+            assert_eq!(t.code(), "session_closed");
+            assert_eq!(t.message(), e.to_string());
+            assert_eq!(t.run_class(), None);
+        }
+    }
+
     #[test]
     fn a_session_that_never_opened_answers_not_run_and_keeps_its_hint() {
         let v = ToolError::new("connect", "refused".to_owned())

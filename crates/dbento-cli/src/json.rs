@@ -67,6 +67,7 @@ fn quote(s: &str) -> String {
 
 /// Writes the `"error"` object; an error with its own SQLSTATE (MySQL) also carries it, with
 /// the native code repeated as `error_number`, so Postgres and SQLite output stays unchanged.
+/// A write that may or may not have been saved carries `write_unconfirmed`, absent otherwise.
 fn write_error(out: &mut impl Write, e: &ExecuteError, engine: Engine) -> io::Result<()> {
     let (code, message) = error_code(e, engine);
     write!(
@@ -82,6 +83,10 @@ fn write_error(out: &mut impl Write, e: &ExecuteError, engine: Engine) -> io::Re
             quote(sqlstate),
             quote(&code)
         )?;
+    }
+    // The code is every closed session's, so the mark is how a script tells this one apart.
+    if matches!(e, ExecuteError::WriteUnconfirmed) {
+        out.write_all(b",\"write_unconfirmed\":true")?;
     }
     out.write_all(b"}")
 }
@@ -358,6 +363,46 @@ mod tests {
              a transactional write was rolled back, but a non-transactional one may have kept \
              part of its changes; use --read-only for plain reads"
         );
+    }
+
+    /// The JSON document of a run whose only error is `e`, met at the close or by a statement.
+    fn failed_json(e: &ExecuteError, at_close: bool) -> serde_json::Value {
+        let mut out = Vec::new();
+        let mut sink = JsonSink::new(&mut out, Engine::Postgres);
+        sink.begin("pg").unwrap();
+        if at_close {
+            sink.end(Some(e)).unwrap();
+        } else {
+            sink.failed(0, Some("insert into t values (1)"), e, Duration::ZERO)
+                .unwrap();
+            sink.end(None).unwrap();
+        }
+        serde_json::from_slice(&out).unwrap()
+    }
+
+    #[test]
+    fn an_unconfirmed_write_is_marked_at_the_close_and_on_a_statement() {
+        let want = serde_json::json!({
+            "code": "session_closed",
+            "message": ExecuteError::WriteUnconfirmed.to_string(),
+            "write_unconfirmed": true,
+        });
+        let e = &ExecuteError::WriteUnconfirmed;
+        assert_eq!(failed_json(e, true)["error"], want);
+        assert_eq!(failed_json(e, false)["statements"][0]["error"], want);
+    }
+
+    #[test]
+    fn other_closed_sessions_carry_no_unconfirmed_mark() {
+        for e in [ExecuteError::SessionClosed, ExecuteError::StoppedAtDrainCap] {
+            let doc = failed_json(&e, true);
+            assert_eq!(doc["error"]["code"], "session_closed", "{doc}");
+            assert!(doc["error"].get("write_unconfirmed").is_none(), "{doc}");
+            let doc = failed_json(&e, false);
+            let error = &doc["statements"][0]["error"];
+            assert_eq!(error["code"], "session_closed", "{doc}");
+            assert!(error.get("write_unconfirmed").is_none(), "{doc}");
+        }
     }
 
     #[test]

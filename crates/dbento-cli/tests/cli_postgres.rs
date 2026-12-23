@@ -587,3 +587,142 @@ async fn a_clean_json_run_has_no_run_error() {
     assert_eq!(out.status.code(), Some(0));
     assert!(json(&out).get("error").is_none());
 }
+
+const UNCONFIRMED: &str = "the connection closed before the database confirmed the last write, \
+                           so it may or may not have been saved; check the data before running \
+                           it again";
+
+/// Runs an insert whose rows are cut by the row limit while its commit still runs: the deferred
+/// trigger swallows the drain cap's cancel, so the session closes before the write is confirmed.
+async fn cut_insert(then: &str, format: &str) -> std::process::Output {
+    let db = pg_db().await;
+    db.admin()
+        .await
+        .batch_execute(
+            "CREATE TABLE t(v text); \
+             CREATE FUNCTION linger() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             DECLARE until timestamptz := clock_timestamp() + interval '16 s'; BEGIN \
+               WHILE clock_timestamp() < until LOOP \
+                 BEGIN PERFORM pg_sleep(0.05); EXCEPTION WHEN query_canceled THEN NULL; END; \
+               END LOOP; \
+               RETURN NULL; END $$; \
+             CREATE CONSTRAINT TRIGGER lingers AFTER INSERT ON t DEFERRABLE INITIALLY DEFERRED \
+             FOR EACH ROW WHEN (NEW.v LIKE 'last%') EXECUTE FUNCTION linger()",
+        )
+        .await
+        .unwrap();
+    let ws = workspace(&db, &[]);
+    // The rows are wide, so they never all fit in the buffers and the cut meets a live commit.
+    let sql = format!(
+        "INSERT INTO t SELECT CASE WHEN i = 5 THEN 'last' ELSE '' END || repeat('x', 10000) \
+         FROM generate_series(1, 5) i RETURNING v{then}"
+    );
+    let args = ["query", "pg", &sql, "--max-rows", "1", "--format", format];
+    dbento_pg(&db, &ws, &args)
+}
+
+#[tokio::test]
+async fn a_cut_write_that_outlives_the_drain_cap_is_marked_unconfirmed_in_json() {
+    let out = cut_insert("", "json").await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    let doc = json(&out);
+    assert_eq!(
+        doc["error"],
+        serde_json::json!({
+            "code": "session_closed",
+            "message": UNCONFIRMED,
+            "write_unconfirmed": true,
+        })
+    );
+    let statements = doc["statements"].as_array().unwrap();
+    assert_eq!(statements.len(), 1, "no statement past the end is blamed");
+    assert_eq!(statements[0]["status"], "ok");
+    assert!(stderr.contains(UNCONFIRMED), "{stderr}");
+}
+
+#[tokio::test]
+async fn a_cut_write_is_blamed_on_its_own_statement_when_another_follows() {
+    let out = cut_insert("; SELECT 2", "table").await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    let want = format!("error: after statement 1: {UNCONFIRMED}\n");
+    assert!(stderr.ends_with(&want), "{stderr}");
+    assert!(!stderr.contains("statement 2"), "{stderr}");
+}
+
+/// A TCP relay on a free local port whose live connections a test can cut without the server
+/// answering anything. It runs on plain threads, which end with their sockets.
+struct Relay {
+    port: u16,
+    live: std::sync::Arc<std::sync::Mutex<Vec<std::net::TcpStream>>>,
+}
+
+impl Relay {
+    fn to(host: &str, port: u16) -> Relay {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = listener.local_addr().unwrap().port();
+        let live = std::sync::Arc::<std::sync::Mutex<Vec<_>>>::default();
+        let (host, sockets) = (host.to_owned(), std::sync::Arc::clone(&live));
+        std::thread::spawn(move || {
+            while let Ok((client, _)) = listener.accept() {
+                let server = std::net::TcpStream::connect((host.as_str(), port)).unwrap();
+                for (from, to) in [(&client, &server), (&server, &client)] {
+                    let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut from, &mut to);
+                        let _ = to.shutdown(std::net::Shutdown::Write);
+                    });
+                }
+                sockets.lock().unwrap().extend([client, server]);
+            }
+        });
+        Relay { port: local, live }
+    }
+
+    /// Closes both ends of every live connection.
+    fn cut(&self) {
+        for socket in self.live.lock().unwrap().drain(..) {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_read_whose_connection_is_cut_is_not_called_an_unconfirmed_write() {
+    let db = pg_db().await;
+    let relay = Relay::to(db.host(), db.port());
+    let direct = format!("host = \"{}\"\nport = {}\n", db.host(), db.port());
+    let toml = db.connection_toml("pg", "");
+    assert!(toml.contains(&direct), "{toml}");
+    let routed = format!("host = \"127.0.0.1\"\nport = {}\n", relay.port);
+    let toml = format!("dbento = 1\n{}", toml.replace(&direct, &routed));
+    let ws = write_tree(&[("dbento.toml", toml.as_str())]);
+    let mut cmd = dbento();
+    cmd.current_dir(ws.path())
+        .env(SECRET_VAR, db.password())
+        .args(["query", "pg", "SELECT pg_sleep(30)", "--format", "json"]);
+    let run = tokio::task::spawn_blocking(move || cmd.output().unwrap());
+    // Cut only once the server is running the read, so the loss is met mid-statement.
+    let running = "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' \
+                   AND datname = current_database() AND query LIKE 'SELECT pg_sleep(30)%'";
+    let started = std::time::Instant::now();
+    while db.scalar(running).await.as_deref() != Some("1") {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "the read never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    relay.cut();
+    let out = run.await.unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    let doc = json(&out);
+    let error = &doc["statements"][0]["error"];
+    assert_eq!(error["code"], "session_closed", "{doc}");
+    assert!(error.get("write_unconfirmed").is_none(), "{doc}");
+    for text in [doc.to_string(), stderr.into_owned()] {
+        assert!(!text.contains("may not have been saved"), "{text}");
+    }
+}
