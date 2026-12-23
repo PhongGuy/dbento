@@ -2774,3 +2774,428 @@ async fn sqld_a_committed_write_whose_end_misses_the_grace_is_unconfirmed() {
     assert!(ended_with(&seen.next, UNCONFIRMED), "{seen:?}");
     assert_eq!(seen.after, 1, "the row is there: {seen:?}");
 }
+
+// A statement that ends the transaction, sent on its baton, whose own answer never comes: the
+// server may have committed it, so no reason may promise a rollback.
+
+/// Every statement that may commit the open transaction.
+const ENDS: [&str; 3] = ["COMMIT", "END", "RELEASE s"];
+
+/// What a proxy answers when it gives up on its upstream.
+fn gateway_error(status: &str) -> Vec<u8> {
+    let page =
+        format!("<html><head><title>{status}</title></head><body><h1>{status}</h1></body></html>");
+    reply(status, "content-type: text/html\r\n", &page)
+}
+
+/// A session inside a transaction whose next statement gets `answer` for its cursor request once
+/// the gate, open at first, lets it through; an empty `answer` closes the socket unanswered.
+async fn ending_on(answer: Vec<u8>) -> (watch::Sender<bool>, Routed, Session) {
+    let (open, gate) = watch::channel(true);
+    let inner = hrana(vec![ending_reply("c1")], vec![false]);
+    let server = gated(gate, move |path: &str, body: &Value| {
+        if path.ends_with("/v3/cursor") && body["baton"] == "p1" {
+            return at_once(answer.clone());
+        }
+        inner(path, body)
+    })
+    .await;
+    let mut s = drained_session(&server, ROOMY_DRAIN).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    (open, server, s)
+}
+
+/// How a call that sent a transaction's end stopped waiting for its answer.
+#[derive(Debug, Clone, Copy)]
+enum Caller {
+    Waits,
+    Cancels,
+    Drops,
+}
+
+/// Sends each of `statements` under `caller` and answers it with `answer`; the call's error (or
+/// its settle's, once dropped) and the next call's must both end the session with `why`.
+async fn assert_ends_with(caller: Caller, statements: &[&str], answer: Vec<u8>, why: &str) {
+    let mut wrong = Vec::new();
+    for sql in statements {
+        let (open, server, mut s) = ending_on(answer.clone()).await;
+        let end = match caller {
+            Caller::Waits => read(&mut s, sql).await.1,
+            Caller::Cancels => {
+                open.send_replace(false);
+                let cancel = s.cancel_handle();
+                let stop = async { cancel.cancel() };
+                let opened = open_after(&open, Duration::from_millis(50));
+                let (answer, _) = stopped_in_flight(&mut s, &server, sql, stop, opened).await;
+                answer.map(|_| ())
+            }
+            Caller::Drops => {
+                open.send_replace(false);
+                drop_in_flight(&mut s, &server, sql).await;
+                open.send_replace(true);
+                s.settle().await
+            }
+        };
+        let (_, next) = read(&mut s, "SELECT 1").await;
+        if !ended_with(&end, why) || !ended_with(&next, why) {
+            wrong.push(format!("{sql}: {end:?}, then {next:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{caller:?}:\n{}", wrong.join("\n"));
+}
+
+/// `UNCONFIRMED` with the HTTP status that came instead of the server's own answer.
+fn unconfirmed(status: u16) -> String {
+    format!("{UNCONFIRMED} (HTTP {status})")
+}
+
+/// What a refusal inside a transaction says.
+fn refused_in_transaction(status: u16) -> String {
+    format!(
+        "the server refused the request inside an open transaction (HTTP {status}); \
+         the transaction was rolled back"
+    )
+}
+
+#[tokio::test]
+async fn a_transaction_end_whose_socket_closes_unanswered_is_unconfirmed() {
+    assert_ends_with(Caller::Waits, &ENDS, Vec::new(), UNCONFIRMED).await;
+}
+
+#[tokio::test]
+async fn a_transaction_end_cancelled_whose_socket_closes_in_the_grace_is_unconfirmed() {
+    assert_ends_with(Caller::Cancels, &ENDS, Vec::new(), UNCONFIRMED).await;
+}
+
+#[tokio::test]
+async fn a_transaction_end_dropped_before_its_head_whose_socket_closes_is_unconfirmed() {
+    assert_ends_with(Caller::Drops, &ENDS, Vec::new(), UNCONFIRMED).await;
+}
+
+#[tokio::test]
+async fn a_transaction_end_answered_with_a_502_page_is_unconfirmed() {
+    assert_ends_with(
+        Caller::Waits,
+        &ENDS,
+        gateway_error("502 Bad Gateway"),
+        &unconfirmed(502),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_transaction_end_answered_with_a_504_page_is_unconfirmed() {
+    assert_ends_with(
+        Caller::Waits,
+        &ENDS,
+        gateway_error("504 Gateway Timeout"),
+        &unconfirmed(504),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_transaction_end_cancelled_and_answered_with_a_502_page_is_unconfirmed() {
+    assert_ends_with(
+        Caller::Cancels,
+        &ENDS,
+        gateway_error("502 Bad Gateway"),
+        &unconfirmed(502),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_transaction_end_cancelled_and_answered_with_a_504_page_is_unconfirmed() {
+    assert_ends_with(
+        Caller::Cancels,
+        &ENDS,
+        gateway_error("504 Gateway Timeout"),
+        &unconfirmed(504),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_transaction_end_dropped_and_answered_with_a_502_page_is_unconfirmed() {
+    assert_ends_with(
+        Caller::Drops,
+        &ENDS,
+        gateway_error("502 Bad Gateway"),
+        &unconfirmed(502),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_transaction_end_dropped_and_answered_with_a_504_page_is_unconfirmed() {
+    assert_ends_with(
+        Caller::Drops,
+        &ENDS,
+        gateway_error("504 Gateway Timeout"),
+        &unconfirmed(504),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_statement_that_keeps_the_transaction_open_is_rolled_back_when_its_answer_is_lost() {
+    let keeps = ["INSERT INTO t VALUES (1)", "ROLLBACK"];
+    for caller in [Caller::Waits, Caller::Cancels, Caller::Drops] {
+        assert_ends_with(caller, &keeps, Vec::new(), BROKE).await;
+        let page = gateway_error("502 Bad Gateway");
+        assert_ends_with(caller, &keeps, page, &refused_in_transaction(502)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_transaction_end_answered_with_a_garbage_head_is_unconfirmed() {
+    let garbage = b"garbage\r\n\r\n".to_vec();
+    assert_ends_with(Caller::Waits, &ENDS, garbage, UNCONFIRMED).await;
+}
+
+#[tokio::test]
+async fn a_commit_that_no_connection_took_is_rolled_back() {
+    let script = hrana(vec![ending_reply("c1")], vec![false]);
+    let pipeline = |requests: Value| script("/v3/pipeline", &json!({"requests": requests}));
+    let close = json!({"type": "close"});
+    let replies = [
+        pipeline(json!([{"type": "execute"}, close])),
+        pipeline(json!([{"type": "describe", "sql": "BEGIN"}, close])),
+        script("/v3/cursor", &Value::Null),
+        pipeline(json!([{"type": "get_autocommit"}])),
+        pipeline(json!([{"type": "describe", "sql": "COMMIT"}])),
+    ];
+    // The listener closes after the last reply, so the COMMIT's own request finds nobody.
+    let replies = replies.into_iter().flatten().map(|(_, bytes)| bytes);
+    let server = crate::libsql::fake::serve(replies.collect()).await;
+    let ws = workspace(&server.url);
+    let conn = ws.declared("t").unwrap();
+    let mut s = connect(
+        &ws,
+        conn,
+        Some(Secret::new("tok")),
+        SessionOptions::default(),
+    )
+    .await
+    .unwrap();
+    read(&mut s, "BEGIN").await.1.unwrap();
+    let end = {
+        let mut commit = s.script("COMMIT");
+        let p = commit.next().await.unwrap().unwrap();
+        server.seen.await.unwrap();
+        p.execute(Limits::default()).await.map(|_| ())
+    };
+    assert!(ended_with(&end, BROKE), "{end:?}");
+    let (_, next) = read(&mut s, "SELECT 1").await;
+    assert!(ended_with(&next, BROKE), "{next:?}");
+}
+
+#[tokio::test]
+async fn a_statement_whose_head_misses_the_grace_says_whether_it_may_have_committed() {
+    let fates = ENDS.map(|sql| (sql, UNCONFIRMED));
+    for (sql, why) in fates.into_iter().chain([(FAILED_WRITE, UNANSWERED)]) {
+        let (open, server, mut s) = ending_on(Vec::new()).await;
+        open.send_replace(false);
+        let cancel = s.cancel_handle();
+        let stop = async { cancel.cancel() };
+        let (answer, _) = stopped_in_flight(&mut s, &server, sql, stop, async {}).await;
+        assert!(
+            matches!(answer, Err(ExecuteError::Cancelled)),
+            "{sql}: {answer:?}"
+        );
+        let (_, next) = read(&mut s, "SELECT 1").await;
+        assert!(ended_with(&next, why), "{sql}: {next:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_commit_whose_describe_a_proxy_refuses_is_rolled_back() {
+    let inner = hrana(vec![ending_reply("c1")], vec![false]);
+    let server = routed(move |path: &str, body: &Value| {
+        if body["requests"][0]["type"] == "describe" && body["baton"] == "p0" {
+            return at_once(gateway_error("502 Bad Gateway"));
+        }
+        inner(path, body)
+    })
+    .await;
+    let mut s = session(&server).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    let (_, end) = read(&mut s, "COMMIT").await;
+    assert!(ended_with(&end, &refused_in_transaction(502)), "{end:?}");
+    assert_eq!(
+        sent(&server, "cursor").len(),
+        1,
+        "the COMMIT never went out"
+    );
+}
+
+#[test]
+fn a_failure_on_a_held_baton_promises_the_rollback_only_where_it_is_sure() {
+    use super::End::{Ended, Refused, Unconfirmed};
+    use super::lost;
+    use crate::libsql::client::HttpError;
+
+    let io = |refused: bool, message: &str| HttpError::Io {
+        refused,
+        message: message.to_owned(),
+    };
+    let status = |status: u16, body: &str| HttpError::status(status, body.as_bytes(), None, None);
+    // Each failure, its end when the statement may have committed, and its end when it cannot
+    // have: another statement, or a request no connection took.
+    let mut rows = vec![
+        (io(true, "refused"), Ended(UNCONFIRMED), Ended(BROKE)),
+        (io(false, "no such host"), Ended(UNCONFIRMED), Ended(BROKE)),
+        (io(false, "closed"), Ended(UNCONFIRMED), Ended(BROKE)),
+        (
+            HttpError::Tls("bad certificate".to_owned()),
+            Ended(UNCONFIRMED),
+            Ended(BROKE),
+        ),
+        (
+            HttpError::Protocol("the answer is too long".to_owned()),
+            Ended(UNCONFIRMED),
+            Ended(BROKE),
+        ),
+        (
+            status(400, r#"{"message":"expired","code":"STREAM_EXPIRED"}"#),
+            Ended(EXPIRED),
+            Ended(EXPIRED),
+        ),
+        (
+            status(400, "Received an invalid baton"),
+            Ended(EXPIRED),
+            Ended(EXPIRED),
+        ),
+        (
+            status(400, "Received a baton that has already been used"),
+            Unconfirmed(400),
+            Ended(EXPIRED),
+        ),
+    ];
+    for code in [400, 401, 403, 404, 405, 413, 429] {
+        rows.push((status(code, "no"), Refused(code), Refused(code)));
+    }
+    for code in [302, 408, 418, 499, 500, 502, 503, 504, 520] {
+        rows.push((status(code, "no"), Unconfirmed(code), Refused(code)));
+    }
+    for (e, may_commit, cannot) in rows {
+        assert_eq!(lost(&e, true), may_commit, "{e:?}, may commit");
+        assert_eq!(lost(&e, false), cannot, "{e:?}, cannot commit");
+    }
+}
+
+/// One whole HTTP answer, by its content length or its last chunk.
+async fn read_answer(server: &mut tokio::net::TcpStream) -> Vec<u8> {
+    use tokio::io::AsyncReadExt as _;
+    let mut bytes = Vec::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    while let Ok(read @ 1..) = server.read(&mut buffer).await {
+        bytes.extend_from_slice(&buffer[..read]);
+        let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+            continue;
+        };
+        let head = String::from_utf8_lossy(&bytes[..end]).to_ascii_lowercase();
+        let length = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        let whole = match length {
+            Some(length) => bytes.len() >= end + 4 + length,
+            None => bytes.ends_with(b"0\r\n\r\n"),
+        };
+        if whole {
+            break;
+        }
+    }
+    bytes
+}
+
+/// A loopback proxy to sqld for `upstream`. Once `armed`, the next cursor request reaches sqld
+/// and its whole answer goes to `swallowed`; the client gets `instead` and a closed socket. The
+/// proxy disarms itself.
+async fn swallowing_proxy(
+    upstream: &str,
+    armed: Arc<AtomicBool>,
+    swallowed: Arc<Mutex<String>>,
+    instead: Vec<u8>,
+) -> String {
+    use tokio::io::AsyncWriteExt as _;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = upstream.trim_start_matches("http://").to_owned();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let mut server = tokio::net::TcpStream::connect(&upstream).await.unwrap();
+            let (armed, swallowed) = (Arc::clone(&armed), Arc::clone(&swallowed));
+            let instead = instead.clone();
+            tokio::spawn(async move {
+                loop {
+                    let request = crate::libsql::fake::read_request(&mut client).await;
+                    if request.is_empty() || server.write_all(request.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let cut = request.starts_with("POST /v3/cursor")
+                        && armed.swap(false, Ordering::SeqCst);
+                    let answer = read_answer(&mut server).await;
+                    if cut {
+                        *swallowed.lock().unwrap() = String::from_utf8_lossy(&answer).into_owned();
+                        let _ = client.write_all(&instead).await;
+                        let _ = client.shutdown().await;
+                        return;
+                    }
+                    if client.write_all(&answer).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    url
+}
+
+/// BEGIN, INSERT and COMMIT against sqld, which answers the COMMIT; the client gets `instead`.
+/// The row is there, so the COMMIT's error and the next call's must both say `why`: its fate is
+/// unknown.
+async fn assert_sqld_commit_unknown(table: &str, instead: Vec<u8>, why: &str) {
+    let server = sqld_turn(table).await;
+    let armed = Arc::new(AtomicBool::new(false));
+    let swallowed = Arc::new(Mutex::new(String::new()));
+    let url = swallowing_proxy(
+        server.url(),
+        Arc::clone(&armed),
+        Arc::clone(&swallowed),
+        instead,
+    )
+    .await;
+    let mut s = sqld_session(&server, &url, None, None).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    let insert = format!("INSERT INTO {table} VALUES (1)");
+    read(&mut s, &insert).await.1.unwrap();
+    armed.store(true, Ordering::SeqCst);
+    let (_, end) = read(&mut s, "COMMIT").await;
+    let (_, next) = read(&mut s, "SELECT 1").await;
+    let answer = swallowed.lock().unwrap().clone();
+    assert!(answer.contains("step_end"), "sqld ran the COMMIT: {answer}");
+    let rows = sqld_rows(&server, table).await;
+    assert_eq!(rows, 1, "the COMMIT went through: {end:?}");
+    assert!(
+        ended_with(&end, why) && ended_with(&next, why),
+        "{rows} row committed, yet: {end:?}, then {next:?}"
+    );
+}
+
+#[tokio::test]
+async fn sqld_a_commit_whose_answer_is_lost_with_its_socket_is_unconfirmed() {
+    assert_sqld_commit_unknown("lost_socket", Vec::new(), UNCONFIRMED).await;
+}
+
+#[tokio::test]
+async fn sqld_a_commit_whose_answer_a_proxy_replaces_with_a_504_is_unconfirmed() {
+    assert_sqld_commit_unknown(
+        "lost_gateway",
+        gateway_error("504 Gateway Timeout"),
+        &unconfirmed(504),
+    )
+    .await;
+}

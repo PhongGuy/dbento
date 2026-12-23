@@ -139,6 +139,9 @@ pub(crate) enum End {
     Ended(&'static str),
     /// The server answered a request on a held baton with this HTTP status and no baton.
     Refused(u16),
+    /// A statement that may commit the open transaction got this HTTP status, which does not
+    /// show whether the server ran it.
+    Unconfirmed(u16),
 }
 
 impl End {
@@ -153,6 +156,9 @@ impl End {
                     "the server refused the request inside an open transaction (HTTP {status}); \
                      the transaction was rolled back"
                 ),
+            },
+            End::Unconfirmed(status) => ExecuteError::SessionEnded {
+                reason: format!("{UNCONFIRMED} (HTTP {status})"),
             },
         }
     }
@@ -365,13 +371,9 @@ impl Shared {
         end.error()
     }
 
-    /// A request that failed at the HTTP level: inside a transaction the session ends (an expired
-    /// or refused baton is the idle expiry, anything else a broken connection); outside one it
-    /// is the statement's error and the session goes on.
-    fn failed_request(&self, e: HttpError, held: bool, writes: Writes) -> ExecuteError {
-        if held {
-            return self.end_with(lost(&e));
-        }
+    /// A request that failed at the HTTP level outside a transaction: it is the statement's
+    /// error and the session goes on. Inside one the session ends with `lost` instead.
+    fn failed_request(&self, e: HttpError, writes: Writes) -> ExecuteError {
         self.put_idle(None);
         // Past the dial the request may have reached the server, so a write may have committed.
         let unsure = !matches!(writes, Writes::No)
@@ -572,9 +574,9 @@ impl Shared {
                 self.put_idle(baton);
                 Ok(())
             }
-            Ok(Err(HeadError::Http(e))) if held => Err(self.end_with(lost(&e))),
+            Ok(Err(HeadError::Http(e))) if held => Err(self.end_with(lost(&e, !rolls_back_at_cap))),
             Ok(Err(HeadError::Http(e))) => {
-                let failed = self.failed_request(e, false, writes);
+                let failed = self.failed_request(e, writes);
                 self.keep_unreported(failed);
                 Ok(())
             }
@@ -607,9 +609,10 @@ impl Shared {
     }
 }
 
-/// Whether a failed request on a held baton met the server's idle expiry, another refusal by
-/// status, or a broken connection.
-fn lost(e: &HttpError) -> End {
+/// Why a failed request on a held baton ended the session. `may_commit` says a connection took
+/// the request and its statement may commit the transaction: then only a refusal sqld gives
+/// before it runs a statement still promises the rollback.
+fn lost(e: &HttpError, may_commit: bool) -> End {
     match e {
         HttpError::Status {
             status: 400,
@@ -619,11 +622,35 @@ fn lost(e: &HttpError) -> End {
         } if code.as_deref() == Some("STREAM_EXPIRED")
             || excerpt.to_ascii_lowercase().contains("baton") =>
         {
-            End::Ended(EXPIRED)
+            // A used baton may mean a proxy sent the request twice and the first one committed.
+            if may_commit && excerpt.to_ascii_lowercase().contains("already been used") {
+                End::Unconfirmed(400)
+            } else {
+                End::Ended(EXPIRED)
+            }
+        }
+        HttpError::Status { status, .. } if may_commit && !refuses_unrun(*status) => {
+            End::Unconfirmed(*status)
         }
         HttpError::Status { status, .. } => End::Refused(*status),
-        HttpError::Io { .. } | HttpError::Tls(_) | HttpError::Protocol(_) => End::Ended(BROKE),
+        HttpError::Io { .. } | HttpError::Tls(_) | HttpError::Protocol(_) => {
+            End::Ended(if may_commit { UNCONFIRMED } else { BROKE })
+        }
     }
+}
+
+/// Whether `status` refuses a request before its statement runs. Any other may come from a proxy
+/// that had already passed the request on.
+fn refuses_unrun(status: u16) -> bool {
+    matches!(status, 400 | 401 | 403 | 404 | 405 | 413 | 429)
+}
+
+/// Why a cursor request gave no cursor, and whether a connection had taken it.
+enum CursorError {
+    /// Nothing reached the server.
+    Unsent(HttpError),
+    /// The server may have run the statement.
+    Sent(HttpError),
 }
 
 /// A sent head being waited on by `settle_sent`; dropped mid-wait, it parks the head again.
@@ -673,22 +700,28 @@ impl<'a> Taken<'a> {
 
     /// Sends `sql` as a cursor on the taken baton and waits for its head. The head is kept in
     /// `self` from the moment a connection takes the request, so a dropped call leaves it behind.
-    async fn cursor(&mut self, sql: &str) -> Result<Cursor, HttpError> {
+    async fn cursor(&mut self, sql: &str) -> Result<Cursor, CursorError> {
         let client = &self.shared.client;
-        let mut next = client.send_cursor(self.baton(), sql).await?;
+        let mut next = client
+            .send_cursor(self.baton(), sql)
+            .await
+            .map_err(CursorError::Unsent)?;
         let mut redialled = false;
         loop {
             let answer = self.head.insert(next).await;
             self.head = None;
             match answer {
                 Ok(cursor) => return Ok(cursor),
-                Err(HeadError::Http(e)) => return Err(e),
+                Err(HeadError::Http(e)) => return Err(CursorError::Sent(e)),
                 // Nothing reached the server, so only this live call may send it again.
                 Err(HeadError::Unsent(request)) if !redialled => {
                     redialled = true;
-                    next = client.resend_cursor(request).await?;
+                    next = client
+                        .resend_cursor(request)
+                        .await
+                        .map_err(CursorError::Unsent)?;
                 }
-                Err(HeadError::Unsent(_)) => return Err(unsent()),
+                Err(HeadError::Unsent(_)) => return Err(CursorError::Unsent(unsent())),
             }
         }
     }
@@ -722,8 +755,8 @@ impl<'a> Taken<'a> {
     /// A stop (`Cancelled` or `Timeout`) won before the head. A read with no baton is forgotten
     /// and a request that never left keeps the session; anything else waits up to the stop
     /// grace for its head, cut short by a second cancel, and gives back the cursor with the
-    /// grace it is still in. With no head by then, the socket is closed and the session ends
-    /// `UNANSWERED`.
+    /// grace it is still in. With no head by then, the socket is closed and the session ends:
+    /// `UNCONFIRMED` for a statement that may commit the held transaction, else `UNANSWERED`.
     async fn stopped(
         mut self,
         stop: ExecuteError,
@@ -735,6 +768,8 @@ impl<'a> Taken<'a> {
             shared.put_idle(None);
             return Err(stop);
         }
+        let (held, writes) = (self.held(), self.writes);
+        let may_commit = held && !self.rolls_back_at_cap;
         let grace = Grace::start(&stop, shared.drain);
         let Some(head) = self.head.as_mut() else {
             self.restore();
@@ -746,7 +781,11 @@ impl<'a> Taken<'a> {
         let waited = shared.cancel.guard(bounded).await;
         let Ok(Ok(answer)) = waited else {
             self.release();
-            shared.end(End::Ended(UNANSWERED));
+            shared.end(End::Ended(if may_commit {
+                UNCONFIRMED
+            } else {
+                UNANSWERED
+            }));
             return Err(stop);
         };
         self.head = None;
@@ -760,9 +799,12 @@ impl<'a> Taken<'a> {
                 Err(stop)
             }
             Err(HeadError::Http(e)) => {
-                let (held, writes) = (self.held(), self.writes);
                 self.release();
-                Err(shared.failed_request(e, held, writes))
+                Err(if held {
+                    shared.end_with(lost(&e, may_commit))
+                } else {
+                    shared.failed_request(e, writes)
+                })
             }
         }
     }
@@ -1344,7 +1386,11 @@ impl LibsqlDriver {
             }
             Err(e) => {
                 taken.release();
-                return Err(shared.failed_request(e, held, Writes::No));
+                return Err(if held {
+                    shared.end_with(lost(&e, false))
+                } else {
+                    shared.failed_request(e, Writes::No)
+                });
             }
         };
         let plan = |row: Vec<Cell>| -> Result<(i64, i64, i64, String), IntrospectError> {
@@ -1460,11 +1506,11 @@ impl Driver for LibsqlDriver {
             }
             Err(e) if held => {
                 taken.release();
-                return Some(Err(script.shared.end_with(lost(&e))));
+                return Some(Err(script.shared.end_with(lost(&e, false))));
             }
             Err(e) if read_only => {
                 taken.release();
-                return Some(Err(script.shared.failed_request(e, false, Writes::No)));
+                return Some(Err(script.shared.failed_request(e, Writes::No)));
             }
             Err(_) => {
                 taken.put(None);
@@ -1536,7 +1582,15 @@ impl Driver for LibsqlDriver {
             }
             Ok(Err(e)) => {
                 taken.release();
-                return Err(shared.failed_request(e, held, writes));
+                let (e, went_out) = match e {
+                    CursorError::Unsent(e) => (e, false),
+                    CursorError::Sent(e) => (e, true),
+                };
+                return Err(if held {
+                    shared.end_with(lost(&e, went_out && ends))
+                } else {
+                    shared.failed_request(e, writes)
+                });
             }
             // A statement stopped in its grace still gives the server's answer if it ends in
             // the grace left; past it, the stop is returned as it was.
