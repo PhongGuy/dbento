@@ -7,7 +7,7 @@
 /// What a statement does when it is run again, told from its first word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Lead {
-    /// A query without a COPY in it, or an EXPLAIN that runs nothing else.
+    /// A query without a COPY in it, or an EXPLAIN that runs at most such a query.
     Reads,
     /// SET, RESET, USE, PRAGMA or CALL, whose effect outlives a rolled-back transaction.
     Session,
@@ -63,7 +63,8 @@ fn would_run(first: Option<Token<'_>>, rest: Tokens<'_>) -> Lead {
     }
 }
 
-/// Whether `AS [[NOT] MATERIALIZED] ( COPY` stands anywhere, which only a CTE's body does.
+/// Whether `AS [[NOT] MATERIALIZED] ( COPY` stands anywhere, as a CTE's body does. A window over
+/// a window named copy reads the same and is taken for one, which only refuses a re-run.
 fn copies_in_cte(mut tokens: Tokens<'_>) -> bool {
     while let Some(token) = tokens.next() {
         if !token.is_word(&["AS"]) {
@@ -113,6 +114,7 @@ const ANALYZE: &[&str] = &["ANALYZE", "ANALYSE"];
 
 /// The lead of an EXPLAIN whose keyword is already taken from `tokens`: only ANALYZE, as a word
 /// or as an option of any value, runs the statement, so only then does that statement decide.
+/// A PIVOT runs a query for its columns even when only explained, and its CTEs with it.
 fn explained(mut tokens: Tokens<'_>) -> Lead {
     let mut analyze = false;
     let mut next = tokens.next();
@@ -132,6 +134,13 @@ fn explained(mut tokens: Tokens<'_>) -> Lead {
     }
     if analyze {
         would_run(next, tokens)
+    } else if copies_in_cte(tokens.clone())
+        && next
+            .into_iter()
+            .chain(tokens)
+            .any(|t| t.is_word(&["PIVOT", "PIVOT_WIDER"]))
+    {
+        Lead::Other
     } else {
         Lead::Reads
     }
@@ -614,6 +623,20 @@ mod tests {
                 Other,
             ),
             ("EXPLAIN WITH c AS (COPY t TO 'f') FROM c", 1, Reads),
+            ("EXPLAIN WITH c AS (COPY t TO 'f') PIVOT t ON a", 1, Other),
+            (
+                "EXPLAIN WITH c AS (COPY t TO 'f') pivot_wider t ON a",
+                1,
+                Other,
+            ),
+            (
+                "EXPLAIN PIVOT (WITH c AS (COPY t TO 'f') FROM c) ON a",
+                1,
+                Other,
+            ),
+            ("EXPLAIN FROM t PIVOT (count(*) FOR a IN e)", 1, Reads),
+            ("EXPLAIN WITH c AS (COPY t TO 'f') UNPIVOT t ON a", 1, Reads),
+            ("EXPLAIN WITH c AS (SELECT 1) PIVOT t ON a", 1, Reads),
             ("SELECT copy, f(copy), (copy + 1) AS x FROM t", 1, Reads),
             ("SELECT 1 AS copy, 'AS (COPY' FROM copy", 1, Reads),
             ("WITH copy AS (SELECT copy FROM t) FROM copy", 1, Reads),

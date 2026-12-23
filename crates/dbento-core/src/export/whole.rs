@@ -487,21 +487,9 @@ async fn pump(
     {
         return Err(ExportError::Refused(ExportRefusal::ObjectRead));
     }
-    // DuckDB settings outlive the re-run's rolled-back transaction, so no statement that
-    // changes the session runs at all; and preparing a text runs all but its last statement,
-    // so they are counted as DuckDB counts them.
-    #[cfg(feature = "duckdb")]
-    let duck = (session.engine() == Engine::Duckdb).then(|| crate::duckdb::rerun(sql));
-    #[cfg(feature = "duckdb")]
-    if let Some(duck) = duck {
-        if duck.statements > 1 {
-            return Err(ExportError::Refused(ExportRefusal::NotOneStatement));
-        }
-        if duck.lead == crate::duckdb::Lead::Session {
-            return Err(ExportError::Refused(ExportRefusal::NoColumns));
-        }
-    }
     let binds = matches!(session.engine(), Engine::Postgres | Engine::Sqlite);
+    #[cfg(feature = "duckdb")]
+    let on_duckdb = session.engine() == Engine::Duckdb;
     let mut script = session.read_only_script(sql, mode, params);
     let mut pending = match script.next().await {
         None => return Err(ExportError::Refused(ExportRefusal::NotOneStatement)),
@@ -510,6 +498,20 @@ async fn pump(
     };
     if !pending.is_last().await {
         return Err(ExportError::Refused(ExportRefusal::NotOneStatement));
+    }
+    // DuckDB settings outlive the re-run's rolled-back transaction, and preparing a text runs
+    // all but its last statement. The text judged is the one that is prepared: the script may
+    // have cut blank pieces off the user's, which can change how DuckDB reads the rest.
+    #[cfg(feature = "duckdb")]
+    let duck = on_duckdb.then(|| crate::duckdb::rerun(pending.sql()));
+    #[cfg(feature = "duckdb")]
+    if let Some(duck) = duck {
+        if duck.statements > 1 {
+            return Err(ExportError::Refused(ExportRefusal::NotOneStatement));
+        }
+        if duck.lead == crate::duckdb::Lead::Session {
+            return Err(ExportError::Refused(ExportRefusal::NoColumns));
+        }
     }
     let class = pending.classification();
     if let Want::File(job) = &want

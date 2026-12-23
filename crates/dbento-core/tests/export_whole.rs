@@ -505,8 +505,11 @@ async fn duck_unrefused(want: ExportRefusal, texts: &[&str]) -> Vec<String> {
         if before != after {
             wrong.push(format!("{text:?}: session went from {before} to {after}"));
         }
-        if out.exists() || leak.exists() || !temps(fx.dir.path()).is_empty() {
-            wrong.push(format!("{text:?}: a file was written"));
+        if leak.exists() {
+            wrong.push(format!("{text:?}: the statement wrote its file"));
+        }
+        if out.exists() || !temps(fx.dir.path()).is_empty() {
+            wrong.push(format!("{text:?}: the export wrote a file"));
         }
     }
     wrong
@@ -548,6 +551,10 @@ async fn a_duckdb_text_the_splitter_cannot_read_never_runs_its_first_statements(
     let texts = [
         "SELECT 1a; PRAGMA threads=2; SELECT 1",
         "SELECT 1 AS `'`; PRAGMA threads=2; SELECT 2 AS `'`",
+        // The script drops the blank first piece, and with it the quote that kept the Unicode
+        // spaces: only the text left over holds three statements.
+        "/* ' */; SELECT 1 AS `'`, 2 AS a\u{a0}$$; PRAGMA threads=2; SELECT 2 AS b\u{a0}$$, 3 AS `'`",
+        "/* ' */; SELECT 1 AS `'`, 2 AS a\u{a0}$$; COPY t TO 'LEAK'; SELECT 2 AS b\u{a0}$$, 3 AS `'`",
     ];
     let wrong = duck_unrefused(ExportRefusal::NotOneStatement, &texts).await;
     assert!(wrong.is_empty(), "{wrong:#?}");
@@ -564,6 +571,9 @@ async fn a_duckdb_copy_the_parser_cannot_read_writes_no_file() {
         "WITH c AS NOT MATERIALIZED (COPY (SELECT 1a) TO 'LEAK') SELECT * FROM c",
         "WITH b AS (SELECT 1), c AS MATERIALIZED (COPY (SELECT 1a) TO 'LEAK') SELECT * FROM c",
         "EXPLAIN ANALYZE WITH c AS (COPY t TO 'LEAK') SELECT * FROM c",
+        "EXPLAIN WITH c AS (COPY t TO 'LEAK') PIVOT t ON a USING count(*)",
+        "EXPLAIN WITH c AS (COPY t TO 'LEAK') PIVOT_WIDER t ON a USING count(*)",
+        "EXPLAIN WITH c AS (COPY t TO 'LEAK') FROM t PIVOT (count(*) FOR a IN (1))",
         "SELECT * FROM (WITH c AS (COPY (SELECT 1a) TO 'LEAK') SELECT * FROM c)",
     ];
     let wrong = duck_unrefused(ExportRefusal::NoColumns, &texts).await;
@@ -613,19 +623,23 @@ async fn a_duckdb_query_still_exports_however_it_is_written() {
         "EXPLAIN SET threads=2",
         "SELECT copy, (copy + 1) AS x FROM (SELECT 1 AS copy)",
         "WITH c AS (SELECT a AS copy FROM t) SELECT copy FROM c",
-        "EXPLAIN WITH c AS (COPY t TO 'never.csv') SELECT * FROM c",
+        "EXPLAIN WITH c AS (COPY t TO 'LEAK') SELECT * FROM c",
+        "EXPLAIN PIVOT t ON a USING count(*)",
     ];
     let fx = duck();
     let mut s = fx.session(SessionOptions::default()).await;
     let before = duck_settings(&mut s).await;
+    let leak = fx.dir.path().join("leak.csv");
     let mut wrong = Vec::new();
     for (i, text) in texts.iter().enumerate() {
         let out = fx.dir.path().join(format!("{i}.csv"));
-        let r = export_statement(&mut s, csv(text, &out), &ExportCancel::new(), &quiet).await;
+        let sql = text.replace("LEAK", leak.to_str().unwrap());
+        let r = export_statement(&mut s, csv(&sql, &out), &ExportCancel::new(), &quiet).await;
         if !matches!(&r, Ok(done) if done.rows == 1) || !out.exists() {
             wrong.push(format!("{text:?}: {r:?}"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
     assert_eq!(duck_settings(&mut s).await, before);
+    assert!(!leak.exists(), "an explained COPY wrote its file");
 }
