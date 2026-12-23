@@ -2165,8 +2165,17 @@ async fn a_row_limit_under_close_still_closes_the_session_in_the_grace() {
         seen.answer.as_ref().is_ok_and(|o| o.truncated) && seen.rows == 1,
         "{seen:?}"
     );
+    // The write was cut before its end, so the next call says it may have been saved, once.
     let (_, next) = read(&mut s, "SELECT 1").await;
-    assert!(matches!(next, Err(ExecuteError::SessionClosed)), "{next:?}");
+    assert!(
+        matches!(next, Err(ExecuteError::WriteUnconfirmed)),
+        "{next:?}"
+    );
+    let (_, later) = read(&mut s, "SELECT 1").await;
+    assert!(
+        matches!(later, Err(ExecuteError::SessionClosed)),
+        "{later:?}"
+    );
 }
 
 #[tokio::test]
