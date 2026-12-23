@@ -38,6 +38,7 @@ use crate::results::{AUTO_LOAD_ROWS, OwnLimit, ResultLedger, own_pause};
 use crate::ssh::{self, not_trusted, ssh_hint, unknown_key};
 use crate::txn::{
     COMMIT_UNCONFIRMED, COMMIT_UNKNOWN, NOTHING_OPEN, Refusal, TxnTrack, WRITE_UNCONFIRMED,
+    refused_text,
 };
 
 /// The answer to `Command::SourceColumns`: per column, the relation's column it reads.
@@ -326,8 +327,8 @@ pub enum Event {
         stmt: usize,
     },
     /// A Commit, Rollback or Dbento's own BEGIN failed. `unknown` marks a COMMIT, typed ones
-    /// included, whose connection broke before its answer, which also closes the session; the
-    /// next run is refused once with it when the COMMIT was typed.
+    /// included, whose connection broke before its answer, which also closes the session. The
+    /// run after a typed one is refused once with it.
     TransactionFailed {
         message: String,
         unknown: bool,
@@ -812,7 +813,7 @@ async fn run(
             if let Some(refusal) = txn_lost {
                 let refused = match refusal {
                     Refusal::RolledBack(statements) => Event::TransactionLost { statements },
-                    Refusal::Unconfirmed => commit_unconfirmed(),
+                    Refusal::Unconfirmed => commit_unconfirmed(refused_text(settings)),
                 };
                 let _ = events.send(refused).await;
             }
@@ -1287,10 +1288,10 @@ fn settle_unconfirmed() -> Event {
     }
 }
 
-/// The tab's word for a transaction that may or may not have been committed.
-fn commit_unconfirmed() -> Event {
+/// `message` about a transaction that may or may not have been committed.
+fn commit_unconfirmed(message: String) -> Event {
     Event::TransactionFailed {
-        message: COMMIT_UNCONFIRMED.to_owned(),
+        message,
         unknown: true,
     }
 }
@@ -1308,7 +1309,9 @@ async fn report_unconfirmed(txn: &Mutex<TxnTrack>, events: &Sender<Event>) {
     let reason = reason.to_owned();
     let _ = events.send(Event::Disconnected { reason }).await;
     if open {
-        let _ = events.send(commit_unconfirmed()).await;
+        let _ = events
+            .send(commit_unconfirmed(COMMIT_UNCONFIRMED.to_owned()))
+            .await;
         let _ = events.send(IDLE).await;
     }
 }
@@ -1806,8 +1809,8 @@ async fn run_script(
         // The clock starts after preparing, as in `dbento run`, so a prepare error takes none.
         let mut pending = match script.next().await {
             None => return (After::Idle, tail),
-            // Preparing sends no write, so the unconfirmed one is the statement before, whose
-            // leftover was drained here; the next statement never started and is not blamed.
+            // Asking for the next statement sends no write, so the unconfirmed one was already
+            // running: the statement before, or a later part of its batch. No new one is blamed.
             Some(Err(ExecuteError::WriteUnconfirmed)) => {
                 cx.send(settle_unconfirmed()).await;
                 return (After::Idle, Tail::Unconfirmed);

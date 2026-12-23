@@ -180,7 +180,8 @@ async fn a_cut_write_that_outlives_the_drain_cap_says_it_may_have_been_saved() {
     r.send(run_cmd(
         1,
         "INSERT INTO t SELECT CASE WHEN i = 5 THEN 'last' ELSE '' END || repeat('x', 10000) \
-         FROM generate_series(1, 5) i RETURNING v",
+         FROM generate_series(1, 5) i RETURNING v; \
+         INSERT INTO t VALUES ('second')",
         Some(1),
     ));
     let seen = run_done(&ev, 1).await;
@@ -195,8 +196,13 @@ async fn a_cut_write_that_outlives_the_drain_cap_says_it_may_have_been_saved() {
         "{seen:?}"
     );
     assert!(
-        !has(&seen, |e| matches!(e, Event::StatementDone { stmt: 1, .. })),
-        "no statement past the script's end is blamed: {seen:?}"
+        !has(&seen, |e| matches!(
+            e,
+            Event::Executing { stmt: 1, .. }
+                | Event::StatementStarted { stmt: 1, .. }
+                | Event::StatementDone { stmt: 1, .. }
+        )),
+        "the second statement neither runs nor takes the blame: {seen:?}"
     );
     assert!(
         !has(&seen, |e| matches!(

@@ -4,8 +4,8 @@ use crate::support::{
     MANY, fixture, here, manual_cmd, ms_spec, my_spec, next_event, pg_spec, relayed_pg_spec,
     run_cmd, spec, until_event,
 };
-use dbento_app::runner::{AppLimits, Command, Event, StatementEnd, spawn_on};
-use dbento_app::txn::COMMIT_UNCONFIRMED;
+use dbento_app::runner::{AppLimits, Command, Event, Runner, StatementEnd, spawn_on};
+use dbento_app::txn::{COMMIT_UNCONFIRMED, COMMIT_UNCONFIRMED_REFUSED, refused_text};
 use dbento_core::TxnState;
 
 const T: &str = "CREATE TABLE t(x);";
@@ -379,14 +379,21 @@ fn disconnects(seen: &[Event]) -> Vec<&str> {
         })
         .collect()
 }
-fn says_commit_unconfirmed(e: &Event) -> bool {
-    matches!(e, Event::TransactionFailed { message, unknown: true } if message == COMMIT_UNCONFIRMED)
+fn says(e: &Event, text: &str) -> bool {
+    matches!(e, Event::TransactionFailed { message, unknown: true } if message == text)
 }
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_connection_cut_during_a_typed_commit_never_claims_a_rollback() {
-    let (db, _dir, spec, relay) = relayed_pg_spec().await;
-    // The server does not notice the cut while the trigger sleeps, so the commit goes through.
+/// Runs `sql`, which ends in a COMMIT of one row of `t`, with the connection cut while that
+/// COMMIT runs. The server does not notice the cut while the trigger sleeps, so it commits.
+async fn cut_commit(
+    sql: &str,
+) -> (
+    dbento_testkit::PgDb,
+    tempfile::TempDir,
+    Runner,
+    crate::support::Relay,
+    Vec<Event>,
+) {
+    let (db, dir, spec, relay) = relayed_pg_spec().await;
     db.admin()
         .await
         .batch_execute(
@@ -399,11 +406,17 @@ async fn a_connection_cut_during_a_typed_commit_never_claims_a_rollback() {
         .await
         .unwrap();
     let r = spawn_on(&here(), spec);
-    let ev = r.events();
-    r.send(run_cmd(1, "BEGIN; INSERT INTO t VALUES (1); COMMIT", None));
+    r.send(run_cmd(1, sql, None));
     sleeping_in(&db, "%COMMIT%").await;
     relay.cut();
-    let seen = run_done(&ev, 1).await;
+    let seen = run_done(&r.events(), 1).await;
+    (db, dir, r, relay, seen)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_cut_during_a_typed_commit_never_claims_a_rollback() {
+    let (db, _dir, r, _relay, seen) = cut_commit("BEGIN; INSERT INTO t VALUES (1); COMMIT").await;
+    let ev = r.events();
     assert!(
         !seen
             .iter()
@@ -414,7 +427,7 @@ async fn a_connection_cut_during_a_typed_commit_never_claims_a_rollback() {
     let n = seen.len();
     assert!(
         matches!(seen[n - 4], Event::Disconnected { .. })
-            && says_commit_unconfirmed(&seen[n - 3])
+            && says(&seen[n - 3], COMMIT_UNCONFIRMED)
             && matches!(
                 seen[n - 2],
                 Event::Transaction {
@@ -428,10 +441,30 @@ async fn a_connection_cut_during_a_typed_commit_never_claims_a_rollback() {
     r.send(run_cmd(2, "INSERT INTO t VALUES (2)", None));
     let refused = run_done(&ev, 2).await;
     assert!(
-        matches!(&refused[..], [failed, Event::RunDone { .. }] if says_commit_unconfirmed(failed)),
+        matches!(&refused[..], [failed, Event::RunDone { .. }] if says(failed, COMMIT_UNCONFIRMED_REFUSED)),
         "{refused:?}"
     );
     wait_scalar(&db, "SELECT string_agg(x::text, ',') FROM t", "1").await;
+    r.send(run_cmd(3, "SELECT 1", None));
+    assert_eq!(executed(&run_done(&ev, 3).await), [0], "refused only once");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_after_an_unconfirmed_commit_also_names_lost_settings() {
+    let (_db, _dir, r, _relay, _seen) =
+        cut_commit("SET search_path = public; BEGIN; INSERT INTO t VALUES (1); COMMIT").await;
+    let ev = r.events();
+    r.send(run_cmd(2, "SELECT 1", None));
+    let refused = run_done(&ev, 2).await;
+    // The tab keeps only the last notice, so the refusal itself names the settings.
+    assert!(
+        matches!(
+            &refused[..],
+            [Event::SettingsLost { run_id: 2 }, failed, Event::RunDone { .. }]
+                if says(failed, &refused_text(true))
+        ),
+        "{refused:?}"
+    );
     r.send(run_cmd(3, "SELECT 1", None));
     assert_eq!(executed(&run_done(&ev, 3).await), [0], "refused only once");
 }

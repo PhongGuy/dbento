@@ -1,9 +1,10 @@
 //! The transaction bookkeeping shared by runner and tab: what is reported, what a lost
 //! session refuses, the idle clock, and the words the tab shows.
 use dbento_app::txn::{
-    IDLE_ROLLBACK, IDLE_WARNING, IdleClock, IdleStep, MODE_BROWSE, MODE_READ_ONLY, MYSQL_DDL_HINT,
-    MYSQL_LOCK_TABLES, Refusal, TabTxn, TxnOutcome, TxnReport, TxnTrack, commits_text,
-    elapsed_text, ended_text, indicator_text, lost_text, mode_blocked, mode_tip,
+    COMMIT_UNCONFIRMED, COMMIT_UNCONFIRMED_REFUSED, IDLE_ROLLBACK, IDLE_WARNING, IdleClock,
+    IdleStep, MODE_BROWSE, MODE_READ_ONLY, MYSQL_DDL_HINT, MYSQL_LOCK_TABLES, Refusal, TabTxn,
+    TxnOutcome, TxnReport, TxnTrack, WRITE_UNCONFIRMED, commits_text, elapsed_text, ended_text,
+    indicator_text, lost_text, mode_blocked, mode_tip, refused_text,
 };
 use dbento_core::{Engine, TransactionMode, TxnState};
 use std::time::{Duration, SystemTime};
@@ -121,6 +122,31 @@ fn an_unconfirmed_commit_refuses_one_run_without_claiming_a_rollback() {
     t.observe(TxnState::Open, 2, at(5));
     assert_eq!(t.lost(), Some(2));
     assert_eq!(t.take_refusal(), Some(Refusal::RolledBack(2)));
+}
+
+#[test]
+fn the_unconfirmed_notices_say_what_to_do_and_a_refusal_says_the_run_did_not_start() {
+    assert_eq!(
+        WRITE_UNCONFIRMED,
+        "The connection closed, so the last write may or may not have been saved. \
+         Check the data before running it again."
+    );
+    assert_eq!(
+        COMMIT_UNCONFIRMED,
+        "The connection closed during COMMIT, so its changes may or may not have been saved. \
+         Check the data before running it again."
+    );
+    assert_eq!(refused_text(false), COMMIT_UNCONFIRMED_REFUSED);
+    assert_eq!(
+        COMMIT_UNCONFIRMED_REFUSED,
+        "This run did not start, because the last COMMIT may or may not have been saved. \
+         Check the data, then run again."
+    );
+    let both = refused_text(true);
+    assert!(
+        both.starts_with(COMMIT_UNCONFIRMED_REFUSED) && both.contains("USE/SET"),
+        "{both}"
+    );
 }
 
 #[test]
