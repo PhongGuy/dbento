@@ -808,11 +808,13 @@ impl ExecuteError {
     }
 }
 
-/// What a stopped libSQL statement did to the session: true of both the drop exception and the rest.
+/// What a stopped libSQL statement did to the session: true of the drop exception, of a statement
+/// that was rolled back, and of a COMMIT or autocommit write whose fate is unknown.
 const LIBSQL_DROP_TAIL: &str = "closing the request stops a statement still running on the \
      server; a read outside a transaction, or a statement stopped before it was sent, keeps the \
-     session; anything else ended it: an open transaction is rolled back, while statements that \
-     already finished outside a transaction keep their changes";
+     session; anything else ended it: an open transaction is rolled back, but a COMMIT, or a \
+     write outside a transaction, may already have finished and then keeps its changes; check \
+     before running it again";
 
 /// How long settling may spend on a truncated, dropped or abandoned result.
 pub(crate) const DRAIN_CAP: Duration = Duration::from_secs(10);
@@ -3369,7 +3371,14 @@ mod tests {
                 ),
                 "{m}"
             );
-            assert!(m.contains("an open transaction is rolled back"), "{m}");
+            assert!(
+                m.contains(
+                    "an open transaction is rolled back, but a COMMIT, or a write outside a \
+                     transaction, may already have finished and then keeps its changes; check \
+                     before running it again"
+                ),
+                "{m}"
+            );
         }
     }
 

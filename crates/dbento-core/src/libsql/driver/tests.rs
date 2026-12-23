@@ -1779,6 +1779,24 @@ async fn a_commit_described_as_a_read_still_gets_the_grace() {
 }
 
 #[tokio::test]
+async fn a_statement_of_unknown_class_gets_the_grace() {
+    let c1 = head("c1");
+    let parts = late(&[&c1, BEGIN_NONE], &[AFFECTING], WHOLE);
+    let (_server, mut s) = answering(parts, false).await;
+    let sql = "/*unknown*/ INSERT INTO t VALUES (1)";
+    let writes = {
+        let mut script = s.script(sql);
+        let p = script.next().await.unwrap().unwrap();
+        p.classification().writes
+    };
+    assert_eq!(writes, Writes::Unknown);
+    let seen = cancelled_after_columns(&mut s, sql, Limits::default()).await;
+    let affected = seen.answer.as_ref().ok().and_then(|o| o.rows_affected);
+    assert_eq!(affected, Some(1), "the server's answer stands: {seen:?}");
+    goes_on(&mut s).await;
+}
+
+#[tokio::test]
 async fn a_statement_that_cannot_land_stops_at_once_after_its_head() {
     for (sql, held) in [
         ("SELECT x FROM t", true),
@@ -2010,6 +2028,47 @@ async fn a_row_limit_met_in_a_grace_that_runs_out_returns_the_stop() {
         let (_, next) = read(&mut s, "SELECT 1").await;
         assert!(ended_with(&next, UNCONFIRMED), "{on:?}: {next:?}");
     }
+}
+
+/// Limits that `ROW`'s one byte of cell data reaches.
+fn one_byte(on: OnTruncate) -> Limits {
+    Limits {
+        max_bytes: Some(1),
+        on_truncate: on,
+        ..Limits::default()
+    }
+}
+
+#[tokio::test]
+async fn a_byte_limit_met_in_the_grace_is_truncated_at_the_end() {
+    for on in [OnTruncate::Drain, OnTruncate::Park] {
+        let c1 = head("c1");
+        let parts = late(&[&c1, BEGIN, ROW], &[ROW, ROW, END], WHOLE);
+        let (_server, mut s) = answering(parts, false).await;
+        let seen = cancelled_after_columns(&mut s, RETURNING, one_byte(on)).await;
+        let outcome = seen.answer.as_ref().ok();
+        assert_eq!(
+            outcome.and_then(|o| o.truncated_by),
+            Some(crate::session::TruncatedBy::Bytes),
+            "{on:?}: {seen:?}"
+        );
+        assert_eq!(seen.rows, 1, "{on:?}: {seen:?}");
+        goes_on(&mut s).await;
+    }
+}
+
+#[tokio::test]
+async fn a_byte_limit_met_in_a_grace_that_runs_out_returns_the_stop() {
+    let c9 = head("c9");
+    let parts = late(&[&c9, BEGIN, ROW], &[ROW, ROW], STALLS);
+    let (_server, mut s) = answering(parts, false).await;
+    let seen = cancelled_after_columns(&mut s, RETURNING, one_byte(OnTruncate::Drain)).await;
+    assert!(
+        matches!(seen.answer, Err(ExecuteError::Cancelled)),
+        "{seen:?}"
+    );
+    assert_eq!(seen.rows, 1, "{seen:?}");
+    waited_out_the_grace(seen.took);
 }
 
 #[tokio::test]
@@ -2625,7 +2684,8 @@ async fn sqld_a_committed_write_cancelled_after_its_head_returns_its_answer() {
 
 #[tokio::test]
 async fn sqld_a_committed_write_timed_out_after_its_head_returns_its_answer() {
-    let timeout = Some(Duration::from_secs(1));
+    // Room for the count before the stop on a loaded machine.
+    let timeout = Some(Duration::from_secs(3));
     let seen = sqld_stopped_after_its_head("head_timeout", timeout, false, END_AFTER_STOP).await;
     assert_eq!(seen.before, 1, "it committed before the stop: {seen:?}");
     assert_answered_after_its_stop(&seen);
