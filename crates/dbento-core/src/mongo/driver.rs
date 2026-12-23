@@ -492,8 +492,9 @@ impl Driver for MongoDriver {
     ) -> Result<(Vec<ColumnInfo>, MongoStream), ExecuteError> {
         let (statement, classification) =
             script.current.take().ok_or(ExecuteError::SessionClosed)?;
-        // A write left running ends first, so this statement sees what it did.
-        script.shared.drain().await?;
+        // A write left running ends first, so this statement sees what it did. A Stop during that
+        // wait answers for this statement, never sent, and leaves the write parked.
+        script.cancel.guard(script.shared.drain()).await??;
         // The gate sits here, not in `prepare_next`, so a shell can read a refused statement's
         // classification.
         if let Some(refusal) = refused(&classification, script.shared.enforcement) {
