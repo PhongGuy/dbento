@@ -3,8 +3,9 @@
 //! The session's one `Conn` lives in a shared slot. The driver, its script and its stream
 //! lend it to each other: a stream holds it while its rows are read and gives it back on drop,
 //! with a row read still in flight if it has one, leaving any unread rest for the next request
-//! to settle under `DRAIN_CAP`. A `Close` cut and the cap stop the statement with `KILL QUERY`
-//! from a side connection; every connection the driver lets go of is severed within the cap.
+//! to settle under `DRAIN_CAP`. A `Close` cut stops the statement with `KILL QUERY` from a side
+//! connection; past the cap the driver kills it the same way, then reads on for its own end.
+//! Every connection the driver lets go of is severed within the cap.
 
 #[cfg(test)]
 mod bound_tests;
@@ -129,6 +130,11 @@ pub(crate) struct MysqlStream {
     finished: bool,
     /// The result was cut or dropped before its end; drained by the next request.
     unread: bool,
+    /// When the drain of the result sets after the first meets the cap, from its first poll.
+    drain_by: Option<tokio::time::Instant>,
+    /// How the statement ended, kept while its ROLLBACK and probe run, so a caller dropped
+    /// mid-await still gets it once they finish.
+    ending: Option<Result<u32, ExecuteError>>,
 }
 
 /// Why Dbento stopped a statement.
@@ -181,7 +187,7 @@ pub(crate) struct MysqlCancel {
     door: Arc<KillDoor>,
     target: Arc<Mutex<Target>>,
     /// One per KILL sent and not yet known to be finished.
-    inflight: Mutex<Vec<tokio::sync::oneshot::Receiver<()>>>,
+    inflight: Mutex<Vec<KillDone>>,
     /// The last generation whose KILL could not reach the server.
     abandoned: tokio::sync::watch::Sender<u64>,
     /// The thread that sends KILLs, started by the first stop; the cause when it could not start.
@@ -190,6 +196,9 @@ pub(crate) struct MysqlCancel {
 
 /// One KILL for the killer thread: the statement's generation, and where to say it finished.
 type KillJob = (u64, tokio::sync::oneshot::Sender<()>);
+
+/// Resolves once a KILL finished, or could not be sent.
+type KillDone = futures_util::future::Shared<tokio::sync::oneshot::Receiver<()>>;
 
 impl std::fmt::Debug for MysqlCancel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -229,10 +238,18 @@ impl MysqlCancel {
             }
             t.stop = Some((g, why));
         }
+        // Whoever runs next waits for this KILL through `spend()`, not through this handle.
+        drop(self.send_kill(g));
+    }
+
+    /// Hands statement `g`'s KILL QUERY to the killer thread; the side connection rechecks that
+    /// `g` still runs right before it sends. The result resolves once the KILL finished.
+    fn send_kill(&self, g: u64) -> KillDone {
         // In flight before it is sent, so a `spend()` that runs meanwhile still waits for it;
         // a send that fails drops `done`, and the receiver resolves at once.
         let (done, finished) = tokio::sync::oneshot::channel();
-        lock(&self.inflight).push(finished);
+        let finished = finished.shared();
+        lock(&self.inflight).push(finished.clone());
         let queued = match self.killer.get_or_init(|| self.start_killer()) {
             Ok(killer) => killer
                 .send((g, done))
@@ -242,6 +259,7 @@ impl MysqlCancel {
         if let Err(cause) = queued {
             abandon(&self.door, &self.abandoned, g, &cause);
         }
+        finished
     }
 
     /// Starts the thread that sends KILLs on a runtime of its own, so a session runtime busy
@@ -497,9 +515,15 @@ fn sever(conn: Conn) {
 /// A row read that owns the connection while it runs.
 type ReadFut = BoxFuture<'static, (Guarded, mysql_async::Result<Option<Row>>)>;
 
-/// The drain of the result sets after the current one, capped at DRAIN_CAP from its first
-/// poll; its result is `None` once the cap cut it, and the connection then needs a kill.
-type DrainFut = BoxFuture<'static, (Guarded, Option<mysql_async::Result<u32>>)>;
+/// The drain of the result sets after the current one. It has no cap of its own: mysql_async
+/// cannot resume a drain dropped between result sets, so every caller polls it in place under
+/// a deadline and, past it, keeps polling while the statement is killed.
+type DrainFut = BoxFuture<'static, (Guarded, mysql_async::Result<u32>)>;
+
+/// A statement of Dbento's own under DRAIN_CAP, shaped as a drain that read no result sets;
+/// its result is `None` once that cap cut it, and the connection then needs a kill. Never
+/// polled again after the cut.
+type ChoreFut = BoxFuture<'static, (Guarded, Option<mysql_async::Result<u32>>)>;
 
 /// The connection at rest, or inside a row read or a drain still in flight. Every await
 /// polls the future where it is stored, so a caller dropped mid-await loses nothing.
@@ -507,15 +531,26 @@ enum Held {
     Idle(Guarded),
     Reading(ReadFut),
     Draining(DrainFut),
-    /// A statement Dbento sends between the user's (an owed ROLLBACK, the `DO 0` probe, a SET
-    /// restore), so a cap that cuts it stopped nothing of the user's.
-    Housekeeping(DrainFut),
+    /// A statement Dbento sends between the user's, so a cap that cuts it stopped nothing of
+    /// the user's.
+    Housekeeping(Chore, ChoreFut),
+}
+
+/// Which of Dbento's own statements a `Held::Housekeeping` runs.
+#[derive(Clone, Copy)]
+enum Chore {
+    /// Ends a read-only statement's transaction.
+    Rollback,
+    /// `DO 0`, whose OK packet carries the transaction state.
+    Probe,
+    /// Sets a pinned EXPLAIN's `explain_json_format_version` back.
+    Restore,
 }
 
 /// What a finished read or drain produced.
 enum Step {
     Read((Guarded, mysql_async::Result<Option<Row>>)),
-    Drained((Guarded, Option<mysql_async::Result<u32>>)),
+    Drained((Guarded, mysql_async::Result<u32>)),
 }
 
 /// The session's connection while no stream holds it, and what the last drain left behind.
@@ -710,7 +745,7 @@ impl Drop for Asked<'_> {
                 Err(e) if e.is_fatal() => Err(e),
                 _ => Ok(0),
             };
-            (held, Some(ended))
+            (held, ended)
         }));
         lock(self.shared).held = Some(Held::Draining(drain));
         self.cancel.stop(self.g, Stop::Cancelled);
@@ -731,6 +766,10 @@ impl MysqlScript {
 impl Drop for MysqlStream {
     fn drop(&mut self) {
         let mut slot = lock(&self.shared);
+        // A drain left in flight keeps what is left of its cap for the settle that finishes it.
+        if let (Some(Held::Draining(_)), Some(by)) = (&self.held, self.drain_by) {
+            slot.settle_budget = Some(by.saturating_duration_since(tokio::time::Instant::now()));
+        }
         if let Some(held) = self.held.take() {
             slot.held = Some(held);
         }
@@ -1375,13 +1414,31 @@ impl Driver for MysqlDriver {
             // Read before the drain, which moves the count on to the sets after this one.
             let affected = conn.affected_rows();
             let affected = (affected > 0 || mysql_counts_rows(&sql)).then_some(affected);
-            let drained = tokio::time::timeout(DRAIN_CAP, drain_rest(conn));
+            // The drain is polled in place, so past the cap the same future reads on while the
+            // statement is killed; dropped with this call, it severs the connection.
+            let deadline = tokio::time::Instant::now() + DRAIN_CAP;
+            let mut draining = drain(held);
+            let drained = tokio::time::timeout_at(deadline, &mut draining);
             let Some(drained) = unless_abandoned(&cancel, g, drained).await else {
-                drop(held);
+                drop(draining);
                 return Err(abandoned_error(&script.shared, &cancel, g));
             };
-            match drained {
-                Ok(Ok(extra)) => {
+            let (back, ended) = match drained {
+                Ok(out) => out,
+                Err(_) => match stop_at_cap(&cancel, &mut draining).await {
+                    Some((conn, CapEnd::Finished(extra))) => (conn, Ok(extra)),
+                    Some((conn, CapEnd::Failed(e))) => (conn, Err(e)),
+                    Some((_, CapEnd::Stopped)) => {
+                        return Err(closing(&script.shared, ExecuteError::StoppedAtDrainCap));
+                    }
+                    Some((_, CapEnd::Unknown)) | None => {
+                        return Err(closing(&script.shared, ExecuteError::SessionClosed));
+                    }
+                },
+            };
+            held = back;
+            match ended {
+                Ok(extra) => {
                     let finished = cancel.finish(g);
                     match (
                         finished,
@@ -1409,12 +1466,8 @@ impl Driver for MysqlDriver {
                     }
                     Some(outcome(0, None, affected, extra))
                 }
-                Ok(Err(e)) => {
+                Err(e) => {
                     return Err(failed(&script.shared, &script.door, &cancel, g, held, &e).await);
-                }
-                Err(_) => {
-                    kill_then_sever(&script.door, Held::Idle(held)).await;
-                    return Err(closing(&script.shared, ExecuteError::StoppedAtDrainCap));
                 }
             }
         } else {
@@ -1443,6 +1496,8 @@ impl Driver for MysqlDriver {
             g,
             done,
             unread: false,
+            drain_by: None,
+            ending: None,
         };
         Ok((infos, stream))
     }
@@ -1536,7 +1591,7 @@ impl Driver for MysqlDriver {
         // `settle` leaves the connection at rest whenever it leaves one at all.
         if let Some(conn) = conn.and_then(|h| match h {
             Held::Idle(g) => g.release(),
-            Held::Reading(_) | Held::Draining(_) | Held::Housekeeping(_) => None,
+            Held::Reading(_) | Held::Draining(_) | Held::Housekeeping(..) => None,
         }) {
             let _ = conn.disconnect().await;
         }
@@ -1573,10 +1628,43 @@ impl MysqlStream {
             Some(Held::Reading(read)) => ready(read, wait, cancel, g)
                 .await
                 .map(|s| s.map(Step::Read)),
-            Some(Held::Draining(drain) | Held::Housekeeping(drain)) => {
-                ready(drain, wait, cancel, g)
-                    .await
-                    .map(|s| s.map(Step::Drained))
+            Some(Held::Draining(drain)) => {
+                let by = *self
+                    .drain_by
+                    .get_or_insert_with(|| tokio::time::Instant::now() + DRAIN_CAP);
+                let polled = {
+                    let mut timed = std::pin::pin!(tokio::time::timeout_at(by, &mut *drain));
+                    ready(&mut timed, wait, cancel, g).await
+                };
+                match polled {
+                    Err(Abandoned) => Err(Abandoned),
+                    Ok(None) => Ok(None),
+                    Ok(Some(Ok(out))) => Ok(Some(Step::Drained(out))),
+                    // Past the cap the statement is killed, and its own end says what became
+                    // of it.
+                    Ok(Some(Err(_))) => match stop_at_cap(cancel, drain).await {
+                        Some((conn, CapEnd::Finished(extra))) => {
+                            Ok(Some(Step::Drained((conn, Ok(extra)))))
+                        }
+                        Some((conn, CapEnd::Failed(e))) => Ok(Some(Step::Drained((conn, Err(e))))),
+                        Some((_, CapEnd::Stopped)) => {
+                            self.held = None;
+                            return Err(closing(&self.shared, ExecuteError::StoppedAtDrainCap));
+                        }
+                        Some((_, CapEnd::Unknown)) | None => {
+                            self.held = None;
+                            return Err(closing(&self.shared, ExecuteError::SessionClosed));
+                        }
+                    },
+                }
+            }
+            // A ROLLBACK or probe a caller dropped mid-await finishes under its own cap, then
+            // the stream ends as it had reached.
+            Some(Held::Housekeeping(chore, running)) => {
+                let chore = *chore;
+                let (conn, ended) = running.await;
+                self.held = None;
+                return self.resume_chore(chore, conn, ended).await;
             }
             // An idle connection became a read above, so only a dropped one lands here.
             Some(Held::Idle(_)) | None => {
@@ -1596,49 +1684,92 @@ impl MysqlStream {
         match step {
             Step::Read((conn, Ok(Some(row)))) => {
                 self.held = Some(Held::Idle(conn));
-                return Ok(Some(Ok(row)));
+                Ok(Some(Ok(row)))
             }
             Step::Read((conn, Ok(None))) => {
                 self.finished = true;
                 self.held = Some(Held::Draining(drain(conn)));
+                Ok(None)
             }
             // A server error ends the response, so nothing is left to drain.
-            Step::Read((conn, Err(e))) | Step::Drained((conn, Some(Err(e)))) if !e.is_fatal() => {
+            Step::Read((conn, Err(e))) | Step::Drained((conn, Err(e))) if !e.is_fatal() => {
                 self.held = Some(Held::Idle(conn));
                 self.finished = true;
                 self.cancel.end();
-                let err = execute_error(&e, self.cancel.stopped(self.g));
-                match self.end_read_only().await {
-                    Ok(()) => self.publish_at_rest().await,
-                    Err(_) => lock(&self.shared).txn.close(),
-                }
-                return Err(err);
+                self.ending = Some(Err(execute_error(&e, self.cancel.stopped(self.g))));
+                self.end_at_rest().await
             }
-            Step::Drained((conn, Some(Ok(extra)))) => {
+            Step::Drained((conn, Ok(extra))) => {
                 self.held = Some(Held::Idle(conn));
-                let finished = self.cancel.finish(self.g);
-                if let Err(e) = self.end_read_only().await {
-                    lock(&self.shared).txn.close();
-                    return Err(stop_or(finished, e));
-                }
-                self.publish_at_rest().await;
-                finished?;
-                self.done = Some(outcome(self.delivered, None, None, extra));
-            }
-            Step::Drained((conn, None)) => {
-                kill_then_sever(&self.door, Held::Idle(conn)).await;
-                return Err(closing(&self.shared, ExecuteError::StoppedAtDrainCap));
+                self.ending = Some(self.cancel.finish(self.g).map(|()| extra));
+                self.end_at_rest().await
             }
             // A fatal error leaves the connection unusable.
-            Step::Read((_, Err(_))) | Step::Drained((_, Some(Err(_)))) => {
-                return Err(closing(&self.shared, ExecuteError::SessionClosed));
+            Step::Read((_, Err(_))) | Step::Drained((_, Err(_))) => {
+                Err(closing(&self.shared, ExecuteError::SessionClosed))
             }
         }
-        Ok(None)
+    }
+
+    /// Ends the read-only transaction and publishes the state at rest, then ends the stream as
+    /// `ending` says. A ROLLBACK that fails closes the transaction state; the statement's own
+    /// error outranks the ROLLBACK's.
+    async fn end_at_rest(&mut self) -> Result<Option<Result<Row, ResultBatch>>, ExecuteError> {
+        if let Err(e) = self.end_read_only().await {
+            return Err(self.rollback_failed(e));
+        }
+        self.publish_at_rest().await;
+        self.reached()
+    }
+
+    /// Finishes `chore`, whose answer is `ended`, the way `end_at_rest` would have.
+    async fn resume_chore(
+        &mut self,
+        chore: Chore,
+        conn: Guarded,
+        ended: Option<mysql_async::Result<u32>>,
+    ) -> Result<Option<Result<Row, ResultBatch>>, ExecuteError> {
+        match chore {
+            Chore::Rollback => match rollback_ended(&self.shared, &self.door, conn, ended).await {
+                Ok(conn) => {
+                    self.held = Some(Held::Idle(conn));
+                    self.publish_at_rest().await;
+                }
+                Err(e) => return Err(self.rollback_failed(e)),
+            },
+            Chore::Probe | Chore::Restore => {
+                self.held = probe_ended(&self.shared, &self.door, conn, ended)
+                    .await
+                    .map(Held::Idle);
+            }
+        }
+        self.reached()
+    }
+
+    /// The error a failed ROLLBACK leaves the stream with: the statement's own, else `e`.
+    fn rollback_failed(&mut self, e: ExecuteError) -> ExecuteError {
+        lock(&self.shared).txn.close();
+        match self.ending.take() {
+            Some(Err(own)) => own,
+            Some(Ok(_)) | None => e,
+        }
+    }
+
+    /// Ends the stream as `ending` says; with no ending kept, the session is closed rather
+    /// than guessed at.
+    fn reached(&mut self) -> Result<Option<Result<Row, ResultBatch>>, ExecuteError> {
+        match self.ending.take() {
+            Some(Ok(extra)) => {
+                self.done = Some(outcome(self.delivered, None, None, extra));
+                Ok(None)
+            }
+            Some(Err(e)) => Err(e),
+            None => Err(closing(&self.shared, ExecuteError::SessionClosed)),
+        }
     }
 
     /// Publishes the state of the stream's connection, which has nothing left unread. A probe
-    /// is stored as a drain while it runs, so a caller dropped mid-await leaves it to settle.
+    /// is stored as housekeeping while it runs, so a caller dropped mid-await leaves it behind.
     async fn publish_at_rest(&mut self) {
         let Some(Held::Idle(conn)) = self.held.as_mut() else {
             return;
@@ -1647,9 +1778,9 @@ impl MysqlStream {
             return;
         }
         if let Some(Held::Idle(conn)) = self.held.take() {
-            self.held = Some(Held::Housekeeping(probe(conn)));
+            self.held = Some(Held::Housekeeping(Chore::Probe, probe(conn)));
         }
-        let Some(Held::Housekeeping(probing)) = self.held.as_mut() else {
+        let Some(Held::Housekeeping(_, probing)) = self.held.as_mut() else {
             return;
         };
         let (conn, probed) = probing.await;
@@ -1660,18 +1791,18 @@ impl MysqlStream {
     }
 
     /// Ends the read-only transaction now the result is complete. The ROLLBACK is stored as
-    /// a drain while it runs, so a caller dropped mid-await leaves it for the next settle.
+    /// housekeeping while it runs, so a caller dropped mid-await leaves it behind.
     async fn end_read_only(&mut self) -> Result<(), ExecuteError> {
         if !std::mem::take(&mut lock(&self.shared).owed_rollback) {
             return Ok(());
         }
         if let Some(Held::Idle(conn)) = self.held.take_if(|h| matches!(h, Held::Idle(_))) {
-            self.held = Some(Held::Housekeeping(rollback(conn)));
+            self.held = Some(Held::Housekeeping(Chore::Rollback, rollback(conn)));
         }
-        let Some(Held::Housekeeping(ending)) = self.held.as_mut() else {
+        let Some(Held::Housekeeping(_, rolling)) = self.held.as_mut() else {
             return Err(ExecuteError::SessionClosed);
         };
-        let (conn, ended) = ending.await;
+        let (conn, ended) = rolling.await;
         self.held = None;
         let conn = rollback_ended(&self.shared, &self.door, conn, ended).await?;
         self.held = Some(Held::Idle(conn));
@@ -1735,7 +1866,8 @@ impl Drop for Lent<'_> {
 
 /// Finishes a row read a dropped stream left in flight, then reads any unread rest of the
 /// pending result, all under DRAIN_CAP. A server error is kept for the caller; a fatal one
-/// closes the session, and the cap kills the statement and closes it. Every request calls
+/// closes the session. Past the cap the statement is killed and its own end decides: the
+/// session is kept when it finished or failed, and closed otherwise. Every request calls
 /// this first, since mysql_async would otherwise drain a pending result with no cap.
 async fn settle(
     shared: &Shared,
@@ -1769,20 +1901,14 @@ async fn settle_lent(
 ) -> Result<(), ExecuteError> {
     let shared = lent.shared;
     let budget = lent.budget.map_or(DRAIN_CAP, |(b, _)| b);
-    let deadline = tokio::time::Instant::now() + budget;
+    let mut deadline = tokio::time::Instant::now() + budget;
     loop {
-        // A cap that cuts Dbento's own statement stopped nothing of the user's.
-        let cut = if matches!(lent.held, Some(Held::Housekeeping(_))) {
-            ExecuteError::SessionClosed
-        } else {
-            ExecuteError::StoppedAtDrainCap
-        };
-        let step = match lent.held.as_mut() {
+        let (conn, ended) = match lent.held.as_mut() {
             None => return Err(ExecuteError::SessionClosed),
             Some(Held::Idle(_)) if !lent.unread => {
                 // The read-only transaction ends, then a pinned EXPLAIN's version is restored,
-                // once nothing is unread, each as a drain the cap bounds, so a settle cut short
-                // leaves it in flight for the next one.
+                // once nothing is unread, each as housekeeping the cap bounds, so a settle cut
+                // short leaves it in flight for the next one.
                 let owed = {
                     let mut slot = lock(shared);
                     if std::mem::take(&mut slot.owed_rollback) {
@@ -1797,10 +1923,12 @@ async fn settle_lent(
                 // Nothing runs now, so a deadline passing cannot KILL the ROLLBACK or the SET.
                 cancel.end();
                 if let Some(Held::Idle(conn)) = lent.held.take() {
-                    lent.held = Some(Held::Housekeeping(match version {
-                        None => rollback(conn),
-                        Some(v) => restore_json_version(conn, v),
-                    }));
+                    lent.held = Some(match version {
+                        None => Held::Housekeeping(Chore::Rollback, rollback(conn)),
+                        Some(v) => {
+                            Held::Housekeeping(Chore::Restore, restore_json_version(conn, v))
+                        }
+                    });
                 }
                 continue;
             }
@@ -1811,53 +1939,61 @@ async fn settle_lent(
                 lent.unread = false;
                 continue;
             }
-            Some(Held::Reading(read)) => capped(cancel, deadline, read)
-                .await
-                .map(|r| r.map(Step::Read)),
-            Some(Held::Draining(drain) | Held::Housekeeping(drain)) => {
-                capped(cancel, deadline, drain)
-                    .await
-                    .map(|r| r.map(Step::Drained))
-            }
-        };
-        // The stop's KILL cannot reach the server, so nothing ends the statement: dropping the
-        // connection severs it, and the session is closed at once.
-        let Ok(step) = step else {
-            lent.held = None;
-            lock(shared).txn.close();
-            let reported = std::mem::take(&mut lock(shared).stop_reported);
-            return Err(match cancel.running_stop() {
-                Some(stop) if !reported => stop.error(),
-                _ => ExecuteError::SessionClosed,
-            });
-        };
-        // The finished future, or the one the cap cut, which still holds the connection.
-        let spent = lent.held.take();
-        let (conn, failure) = match step {
-            Ok(Step::Read((conn, Ok(_)))) => {
-                lent.held = Some(Held::Draining(drain(conn)));
+            // A row read a dropped stream left in flight finishes inside the drain of the rest,
+            // so the cap meets one drain it can stop.
+            Some(Held::Reading(_)) => {
+                if let Some(Held::Reading(read)) = lent.held.take() {
+                    lent.held = Some(Held::Draining(read_then_drain(read)));
+                }
                 continue;
             }
-            Ok(Step::Read((conn, Err(e)))) | Ok(Step::Drained((conn, Some(Err(e))))) => {
-                (conn, Some(e))
-            }
-            Ok(Step::Drained((conn, Some(Ok(_))))) => (conn, None),
-            // Past the cap the statement is killed before its connection drops; the session
-            // is closed.
-            Ok(Step::Drained((conn, None))) => {
-                kill_then_sever(door, Held::Idle(conn)).await;
-                return Err(cut);
-            }
-            Err(_) => {
-                if let Some(held) = spent {
-                    kill_then_sever(door, held).await;
+            Some(Held::Draining(drain)) => match capped(cancel, deadline, drain).await {
+                Ok(Ok(out)) => out,
+                // Past the cap the statement is killed, and its own end says what became of it.
+                Ok(Err(_)) => match stop_at_cap(cancel, drain).await {
+                    // The kept connection's own statements get the kill's wait, since the cap
+                    // that bounded the drain is spent.
+                    Some((conn, CapEnd::Finished(extra))) => {
+                        deadline = tokio::time::Instant::now() + KILL_WAIT;
+                        (conn, Ok(extra))
+                    }
+                    Some((conn, CapEnd::Failed(e))) => {
+                        deadline = tokio::time::Instant::now() + KILL_WAIT;
+                        (conn, Err(e))
+                    }
+                    Some((_, CapEnd::Stopped)) => {
+                        lent.held = None;
+                        return Err(ExecuteError::StoppedAtDrainCap);
+                    }
+                    Some((_, CapEnd::Unknown)) | None => {
+                        lent.held = None;
+                        return Err(ExecuteError::SessionClosed);
+                    }
+                },
+                Err(Abandoned) => return Err(settle_abandoned(lent, cancel)),
+            },
+            // A cap that cuts Dbento's own statement stopped nothing of the user's, so it
+            // kills and severs, and the session is simply closed.
+            Some(Held::Housekeeping(_, chore)) => match capped(cancel, deadline, chore).await {
+                Ok(Ok((conn, Some(ended)))) => (conn, ended),
+                Ok(Ok((conn, None))) => {
+                    lent.held = None;
+                    kill_then_sever(door, Held::Idle(conn)).await;
+                    return Err(ExecuteError::SessionClosed);
                 }
-                return Err(cut);
-            }
+                Ok(Err(_)) => {
+                    if let Some(held) = lent.held.take() {
+                        kill_then_sever(door, held).await;
+                    }
+                    return Err(ExecuteError::SessionClosed);
+                }
+                Err(Abandoned) => return Err(settle_abandoned(lent, cancel)),
+            },
         };
-        match failure {
-            Some(e) if e.is_fatal() => return Err(ExecuteError::SessionClosed),
-            Some(e) => {
+        lent.held = None;
+        match ended {
+            Err(e) if e.is_fatal() => return Err(ExecuteError::SessionClosed),
+            Err(e) => {
                 let mut slot = lock(shared);
                 if let Some(err) = drain_report(&e, slot.stop_reported, cancel.running_stop()) {
                     slot.unreported.get_or_insert(err);
@@ -1867,17 +2003,26 @@ async fn settle_lent(
                 lent.held = Some(Held::Draining(drain(conn)));
             }
             // At rest again; the loop's first arm ends a read-only transaction still owed.
-            None => {
-                lent.held = Some(Held::Idle(conn));
-                continue;
-            }
+            Ok(_) => lent.held = Some(Held::Idle(conn)),
         }
     }
 }
 
+/// The stop's KILL cannot reach the server, so nothing ends the statement: dropping the
+/// connection severs it, and the session is closed at once with the stop not yet reported.
+fn settle_abandoned(lent: &mut Lent<'_>, cancel: &MysqlCancel) -> ExecuteError {
+    lent.held = None;
+    lock(lent.shared).txn.close();
+    let reported = std::mem::take(&mut lock(lent.shared).stop_reported);
+    match cancel.running_stop() {
+        Some(stop) if !reported => stop.error(),
+        _ => ExecuteError::SessionClosed,
+    }
+}
+
 /// Publishes the state of `lent`'s connection at rest, probing it when a transaction may be
-/// open. The probe is stored as a drain while it runs, so a settle dropped mid-await leaves it
-/// for the next one, which drains it and publishes from its answer.
+/// open. The probe is stored as housekeeping while it runs, so a settle dropped mid-await
+/// leaves it for the next one, which finishes it and publishes from its answer.
 async fn probe_lent(
     lent: &mut Lent<'_>,
     door: &Arc<KillDoor>,
@@ -1893,9 +2038,9 @@ async fn probe_lent(
     // Nothing runs now, so a deadline passing cannot KILL the probe.
     cancel.end();
     if let Some(Held::Idle(conn)) = lent.held.take() {
-        lent.held = Some(Held::Housekeeping(probe(conn)));
+        lent.held = Some(Held::Housekeeping(Chore::Probe, probe(conn)));
     }
-    let Some(Held::Housekeeping(probing)) = lent.held.as_mut() else {
+    let Some(Held::Housekeeping(_, probing)) = lent.held.as_mut() else {
         return Ok(());
     };
     let (conn, probed) = probing.await;
@@ -1968,30 +2113,78 @@ fn abandoned_error(shared: &Shared, cancel: &MysqlCancel, g: u64) -> ExecuteErro
     cancel.stopped(g).unwrap_or(Stop::Cancelled).error()
 }
 
-/// Drains the result sets after the current one under DRAIN_CAP, counting those with columns.
+/// Drains the result sets after the current one, counting those with columns. It has no cap
+/// of its own; callers bound it by polling it in place.
 fn drain(mut held: Guarded) -> DrainFut {
     Box::pin(async move {
         let extra = match held.conn() {
-            Ok(conn) => tokio::time::timeout(DRAIN_CAP, drain_rest(conn)).await.ok(),
-            Err(e) => Some(Err(e)),
+            Ok(conn) => drain_rest(conn).await,
+            Err(e) => Err(e),
         };
         (held, extra)
     })
 }
 
+/// Finishes a row read a dropped stream left in flight, then drains the rest of the result.
+fn read_then_drain(read: ReadFut) -> DrainFut {
+    Box::pin(async move {
+        let (mut held, row) = read.await;
+        let extra = match (row, held.conn()) {
+            (Err(e), _) | (Ok(_), Err(e)) => Err(e),
+            (Ok(_), Ok(conn)) => drain_rest(conn).await,
+        };
+        (held, extra)
+    })
+}
+
+/// Past the cap: kills the statement `fut` drains, without recording a stop, then reads on
+/// for its end until KILL_WAIT after the kill finished. Returns the connection and how the
+/// statement ended, or `None` when its end was not seen and `fut` still holds the connection.
+/// A kept connection comes back only once the kill finished, so it never lands on the next
+/// statement.
+async fn stop_at_cap(cancel: &MysqlCancel, fut: &mut DrainFut) -> Option<(Guarded, CapEnd)> {
+    // With nothing marked running there is no generation to aim the kill at, so none is sent
+    // and only the wait decides.
+    let running = lock(&cancel.target).running;
+    let killed = running.map(|g| cancel.send_kill(g));
+    let waited = async {
+        if let Some(killed) = killed {
+            let _ = killed.await;
+        }
+        tokio::time::sleep(KILL_WAIT).await;
+    };
+    let gone = async {
+        match running {
+            Some(g) => cancel.abandoned(g).await,
+            None => std::future::pending().await,
+        }
+    };
+    let (waited, gone) = (std::pin::pin!(waited), std::pin::pin!(gone));
+    let given_up = futures_util::future::select(waited, gone);
+    // The give-up side is polled first: a drain reading a hot result spends the task's whole
+    // cooperative budget, and a wait polled after it would never run out.
+    match futures_util::future::select(given_up, fut).await {
+        Either::Left(_) => None,
+        Either::Right(((conn, ended), _)) => {
+            cancel.spend().await;
+            Some((conn, cap_end(Some(ended))))
+        }
+    }
+}
+
 /// Ends the read-only transaction under DRAIN_CAP, shaped as a drain that read no result sets.
-fn rollback(held: Guarded) -> DrainFut {
+fn rollback(held: Guarded) -> ChoreFut {
     capped_drop(held, "ROLLBACK")
 }
 
 /// Asks the server for the transaction state with a statement that changes nothing; its OK
 /// packet carries the status flags. Shaped as a drain under DRAIN_CAP.
-fn probe(held: Guarded) -> DrainFut {
+fn probe(held: Guarded) -> ChoreFut {
     capped_drop(held, "DO 0")
 }
 
 /// Runs `sql`, which returns no rows, under DRAIN_CAP, shaped as a drain that read no result sets.
-fn capped_drop(mut held: Guarded, sql: &'static str) -> DrainFut {
+fn capped_drop(mut held: Guarded, sql: &'static str) -> ChoreFut {
     Box::pin(async move {
         let ended = match held.conn() {
             Ok(conn) => tokio::time::timeout(DRAIN_CAP, conn.query_drop(sql))
@@ -2006,7 +2199,7 @@ fn capped_drop(mut held: Guarded, sql: &'static str) -> DrainFut {
 
 /// Sets the session's `explain_json_format_version` back to `value` under DRAIN_CAP, shaped as
 /// a drain that read no result sets; a server error's message names the variable and value.
-fn restore_json_version(mut held: Guarded, value: u32) -> DrainFut {
+fn restore_json_version(mut held: Guarded, value: u32) -> ChoreFut {
     Box::pin(async move {
         let sql = format!("SET SESSION explain_json_format_version = {value}");
         let ended = match held.conn() {
@@ -2098,7 +2291,7 @@ fn take_idle(shared: &Shared) -> Result<Guarded, ExecuteError> {
     match lock(shared).held.take() {
         Some(Held::Idle(conn)) => Ok(conn),
         // Unreachable after `settle`; dropping the future closes the session rather than guess.
-        Some(Held::Reading(_) | Held::Draining(_) | Held::Housekeeping(_)) | None => {
+        Some(Held::Reading(_) | Held::Draining(_) | Held::Housekeeping(..)) | None => {
             Err(ExecuteError::SessionClosed)
         }
     }
@@ -2473,7 +2666,6 @@ fn connect_error(conn: &ConnectionConfig, e: &mysql_async::Error) -> ConnectErro
 /// How a statement the drain cap killed ended, as its own result shows; nothing is inferred
 /// from timing or from the kill having been sent.
 #[derive(Debug)]
-#[cfg_attr(not(test), allow(dead_code))] // Wired into the cap paths by the next change.
 enum CapEnd {
     /// The server reports the statement interrupted by the kill.
     Stopped,
@@ -2486,11 +2678,9 @@ enum CapEnd {
 }
 
 /// How long the cap reads on after its kill finished, for the statement's own end.
-#[allow(dead_code)] // Wired into the cap paths by the next change.
 const KILL_WAIT: Duration = Duration::from_secs(2);
 
 /// What a killed statement's result, `None` when it was not seen, says of its end.
-#[cfg_attr(not(test), allow(dead_code))] // Wired into the cap paths by the next change.
 fn cap_end(ended: Option<mysql_async::Result<u32>>) -> CapEnd {
     match ended {
         None => CapEnd::Unknown,
@@ -2503,7 +2693,6 @@ fn cap_end(ended: Option<mysql_async::Result<u32>>) -> CapEnd {
 
 /// Server errors only a KILL causes: the interruption (1317) or a sort it aborted (1028).
 /// Unlike `interrupted`, a server's own statement timeout does not count.
-#[cfg_attr(not(test), allow(dead_code))] // Wired into the cap paths by the next change.
 fn killed(e: &mysql_async::Error) -> bool {
     matches!(e, mysql_async::Error::Server(s) if matches!(s.code, 1317 | 1028))
 }
@@ -2808,11 +2997,11 @@ mod tests {
     #[tokio::test]
     async fn a_housekeeping_statement_past_the_cap_answers_session_closed() {
         let door = closed_door();
-        let stalled: DrainFut = Box::pin(std::future::pending());
-        let cut: DrainFut = Box::pin(async { (Guarded(None), None) });
+        let stalled: ChoreFut = Box::pin(std::future::pending());
+        let cut: ChoreFut = Box::pin(async { (Guarded(None), None) });
         for (label, fut) in [("settle cap", stalled), ("inner cap", cut)] {
             let cancel = MysqlCancel::new(Arc::clone(&door));
-            let shared = slot(Held::Housekeeping(fut));
+            let shared = slot(Held::Housekeeping(Chore::Rollback, fut));
             lock(&shared).settle_budget = Some(Duration::ZERO);
             let settled = settle(&shared, &door, &cancel).await;
             assert!(
@@ -2821,6 +3010,53 @@ mod tests {
             );
             assert!(lock(&shared).held.is_none(), "{label}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_drain_that_ends_after_the_cap_kill_keeps_its_answer() {
+        let cancel = MysqlCancel::new(closed_door());
+        let mut fut: DrainFut = Box::pin(async { (Guarded(None), Ok(3)) });
+        let end = stop_at_cap(&cancel, &mut fut).await.map(|(_, end)| end);
+        assert!(matches!(end, Some(CapEnd::Finished(3))), "{end:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_whose_end_is_not_seen_gives_up_after_the_kill_wait() {
+        let cancel = MysqlCancel::new(closed_door());
+        let mut fut: DrainFut = Box::pin(std::future::pending());
+        let started = tokio::time::Instant::now();
+        assert!(stop_at_cap(&cancel, &mut fut).await.is_none());
+        let took = started.elapsed();
+        assert!(took >= KILL_WAIT && took < KILL_WAIT * 2, "{took:?}");
+    }
+
+    // A drain reading a hot result spends the task's whole cooperative budget on every poll;
+    // the wait for its end must still run out.
+    #[tokio::test]
+    async fn a_busy_drain_cannot_starve_the_kill_wait() {
+        let cancel = MysqlCancel::new(closed_door());
+        let mut fut: DrainFut = Box::pin(async {
+            loop {
+                tokio::task::coop::consume_budget().await;
+            }
+        });
+        let ended = tokio::time::timeout(KILL_WAIT * 3, stop_at_cap(&cancel, &mut fut)).await;
+        assert!(matches!(ended, Ok(None)), "the kill wait never ran out");
+    }
+
+    // A kill that cannot reach the server ends nothing, so waiting out KILL_WAIT is pointless.
+    #[tokio::test]
+    async fn a_cap_kill_that_cannot_be_sent_gives_up_without_the_wait() {
+        let cancel = MysqlCancel::new(closed_door());
+        lock(&cancel.target).running = Some(1);
+        let mut fut: DrainFut = Box::pin(std::future::pending());
+        let started = std::time::Instant::now();
+        assert!(stop_at_cap(&cancel, &mut fut).await.is_none());
+        assert!(started.elapsed() < KILL_WAIT, "{:?}", started.elapsed());
+        assert!(
+            cancel.stopped(1).is_none(),
+            "the cap's kill recorded a stop"
+        );
     }
 
     // While the test holds `inflight`, a stop must not yet have handed its KILL to the killer:
