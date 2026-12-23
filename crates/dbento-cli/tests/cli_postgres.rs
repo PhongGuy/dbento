@@ -593,7 +593,8 @@ const UNCONFIRMED: &str = "the connection closed before the database confirmed t
                            it again";
 
 /// Runs an insert whose rows are cut by the row limit while its commit still runs: the deferred
-/// trigger swallows the drain cap's cancel, so the session closes before the write is confirmed.
+/// trigger swallows the drain cap's cancel, so the session closes before the write is confirmed. It
+/// sleeps in one go, since a cancel between two sleeps would stop the write.
 async fn cut_insert(then: &str, format: &str) -> std::process::Output {
     let db = pg_db().await;
     db.admin()
@@ -603,7 +604,9 @@ async fn cut_insert(then: &str, format: &str) -> std::process::Output {
              CREATE FUNCTION linger() RETURNS trigger LANGUAGE plpgsql AS $$ \
              DECLARE until timestamptz := clock_timestamp() + interval '16 s'; BEGIN \
                WHILE clock_timestamp() < until LOOP \
-                 BEGIN PERFORM pg_sleep(0.05); EXCEPTION WHEN query_canceled THEN NULL; END; \
+                 BEGIN PERFORM pg_sleep(greatest(0, \
+                   extract(epoch FROM until - clock_timestamp())::float8)); \
+                 EXCEPTION WHEN query_canceled THEN NULL; END; \
                END LOOP; \
                RETURN NULL; END $$; \
              CREATE CONSTRAINT TRIGGER lingers AFTER INSERT ON t DEFERRABLE INITIALLY DEFERRED \

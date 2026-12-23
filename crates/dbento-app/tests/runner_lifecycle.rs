@@ -156,7 +156,8 @@ async fn a_drain_past_the_cap_disconnects() {
 }
 
 /// Rows cut by the row limit while their commit still runs: the deferred trigger swallows the
-/// drain cap's cancel, so the session closes before the write is confirmed.
+/// drain cap's cancel, so the session closes before the write is confirmed. It sleeps in
+/// one go, since a cancel between two sleeps would stop the write.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cut_write_that_outlives_the_drain_cap_says_it_may_have_been_saved() {
     let (db, _dir, spec) = pg_spec("").await;
@@ -167,7 +168,9 @@ async fn a_cut_write_that_outlives_the_drain_cap_says_it_may_have_been_saved() {
              CREATE FUNCTION linger() RETURNS trigger LANGUAGE plpgsql AS $$ \
              DECLARE until timestamptz := clock_timestamp() + interval '16 s'; BEGIN \
                WHILE clock_timestamp() < until LOOP \
-                 BEGIN PERFORM pg_sleep(0.05); EXCEPTION WHEN query_canceled THEN NULL; END; \
+                 BEGIN PERFORM pg_sleep(greatest(0, \
+                   extract(epoch FROM until - clock_timestamp())::float8)); \
+                 EXCEPTION WHEN query_canceled THEN NULL; END; \
                END LOOP; \
                RETURN NULL; END $$; \
              CREATE CONSTRAINT TRIGGER lingers AFTER INSERT ON t DEFERRABLE INITIALLY DEFERRED \
