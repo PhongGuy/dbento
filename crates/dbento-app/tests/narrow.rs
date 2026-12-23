@@ -194,6 +194,16 @@ fn the_usable_size_leaves_out_the_shadow_on_each_untiled_side() {
     assert_eq!(usable_size(viewport, floating, None), viewport);
 }
 
+// Tooltip text wraps at 344 px, or narrower in a frame too small for that box.
+#[test]
+fn the_tooltip_cap_narrows_below_a_360_px_frame() {
+    use dbento_app::theme::tip_cap;
+    assert_eq!(tip_cap(px(1000.)), px(344.));
+    assert_eq!(tip_cap(px(360.)), px(344.));
+    assert_eq!(tip_cap(px(320.)), px(304.));
+    assert_eq!(tip_cap(px(10.)), px(0.));
+}
+
 // Whether `inner` lies within `outer`'s left and right edges, allowing for rounding.
 fn within(inner: Bounds<Pixels>, outer: Bounds<Pixels>) -> bool {
     inner.left() >= outer.left() - px(0.5) && inner.right() <= outer.right() + px(0.5)
@@ -339,6 +349,16 @@ fn the_results_footer_stays_one_line_in_the_smallest_window(cx: &mut TestAppCont
         assert!(
             b.top() >= footer.top() - px(0.5) && b.bottom() <= footer.bottom() + px(0.5),
             "{id} {b:?} leaves the footer line {footer:?}"
+        );
+    }
+    // The fetch buttons stay whole beside the clipped group, never inside it.
+    let items = bounds(cx, o.win, "footer-items").unwrap();
+    for id in ["fetch-next", "fetch-all"] {
+        let b = bounds(cx, o.win, id).unwrap_or_else(|| panic!("{id} at the smallest window"));
+        assert!(b.size.width > px(8.), "{id} {b:?} has no width");
+        assert!(
+            b.left() >= items.right() - px(0.5) && b.right() <= left.right() + px(0.5),
+            "{id} {b:?} is clipped: items {items:?}, left {left:?}"
         );
     }
     // The read-only lock shown as an icon still says so to assistive tech.
