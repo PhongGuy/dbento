@@ -652,7 +652,8 @@ async fn a_cut_write_is_blamed_on_its_own_statement_when_another_follows() {
 }
 
 /// A TCP relay on a free local port whose live connections a test can cut without the server
-/// answering anything. It runs on plain threads, which end with their sockets.
+/// answering anything. The copying threads end with their sockets, the accepting one with the
+/// test process.
 struct Relay {
     port: u16,
     live: std::sync::Arc<std::sync::Mutex<Vec<std::net::TcpStream>>>,

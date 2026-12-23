@@ -456,8 +456,7 @@ async fn run_and_close(mut session: Session, run: &Run<'_>, sink: &mut impl Sink
     if let Some(e) = &closed {
         eprintln!("error: after the last statement: {}", described(e, engine));
     }
-    // The run has one error slot; the settle's stop is the one that ended the script.
-    let closing = settled.as_ref().map(|s| &s.error).or(closed.as_ref());
+    let closing = run_error(settled.as_ref().map(|s| &s.error), closed.as_ref());
     let failed = closing.is_some();
     // An output failure already broke the stream, so the sink is not ended after one.
     let ended = result.and_then(|exit| sink.end(closing).map(|()| exit));
@@ -466,6 +465,16 @@ async fn run_and_close(mut session: Session, run: &Run<'_>, sink: &mut impl Sink
         Exit::Failed
     });
     if failed { exit.max(Exit::Failed) } else { exit }
+}
+
+/// The one error the run reports, from what settling and closing answered: an unconfirmed write
+/// if either is one, else the settle's, since that one ended the script.
+fn run_error<'e>(
+    settled: Option<&'e ExecuteError>,
+    closed: Option<&'e ExecuteError>,
+) -> Option<&'e ExecuteError> {
+    let unconfirmed = |e: &&ExecuteError| matches!(e, ExecuteError::WriteUnconfirmed);
+    closed.filter(unconfirmed).or(settled).or(closed)
 }
 
 /// A failure settling what a finished statement left owed, such as its drain past the cap,
@@ -716,6 +725,20 @@ mod tests {
         assert!(!settles(&ExecuteError::SessionClosed));
         assert!(settles_earlier(&ExecuteError::SessionClosed, None, false));
         assert!(settles_earlier(&ExecuteError::SessionClosed, next, true));
+    }
+
+    #[test]
+    fn the_run_error_is_the_unconfirmed_write_whichever_step_met_it() {
+        let lost = &ExecuteError::WriteUnconfirmed;
+        let stop = &ExecuteError::StoppedAtDrainCap;
+        let closed = &ExecuteError::SessionClosed;
+        let is = |got: Option<&ExecuteError>, want| got.is_some_and(|e| std::ptr::eq(e, want));
+        assert!(is(run_error(Some(stop), Some(closed)), stop));
+        assert!(is(run_error(None, Some(closed)), closed));
+        assert!(is(run_error(Some(stop), None), stop));
+        assert!(run_error(None, None).is_none());
+        assert!(is(run_error(Some(lost), Some(closed)), lost));
+        assert!(is(run_error(Some(stop), Some(lost)), lost));
     }
 
     #[test]
