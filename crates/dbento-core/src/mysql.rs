@@ -1453,13 +1453,13 @@ impl Driver for MysqlDriver {
             // statement is killed; dropped with this call, it severs the connection.
             let deadline = tokio::time::Instant::now() + DRAIN_CAP;
             let mut draining = drain(held);
-            let drained = tokio::time::timeout_at(deadline, &mut draining);
-            let Some(drained) = unless_abandoned(&cancel, g, drained).await else {
-                drop(draining);
-                return Err(abandoned_error(&script.shared, &cancel, g));
-            };
-            let (back, ended) = match drained {
-                Ok(out) => out,
+            let drained = unless_abandoned(&cancel, g, &mut draining);
+            let (back, ended) = match tokio::time::timeout_at(deadline, drained).await {
+                Ok(Some(out)) => out,
+                Ok(None) => {
+                    drop(draining);
+                    return Err(abandoned_error(&script.shared, &cancel, g));
+                }
                 Err(_) => match stop_at_cap(&script.shared, &cancel, &mut draining).await {
                     Some((conn, CapEnd::Finished(extra))) => (conn, Ok(extra)),
                     Some((conn, CapEnd::Failed(e))) => (conn, Err(e)),
@@ -1667,17 +1667,11 @@ impl MysqlStream {
                 let by = *self
                     .drain_by
                     .get_or_insert_with(|| tokio::time::Instant::now() + DRAIN_CAP);
-                let polled = {
-                    let mut timed = std::pin::pin!(tokio::time::timeout_at(by, &mut *drain));
-                    ready(&mut timed, wait, cancel, g).await
-                };
-                match polled {
-                    Err(Abandoned) => Err(Abandoned),
-                    Ok(None) => Ok(None),
-                    Ok(Some(Ok(out))) => Ok(Some(Step::Drained(out))),
+                match tokio::time::timeout_at(by, ready(&mut *drain, wait, cancel, g)).await {
+                    Ok(polled) => polled.map(|out| out.map(Step::Drained)),
                     // Past the cap the statement is killed, and its own end says what became
                     // of it.
-                    Ok(Some(Err(_))) => match stop_at_cap(&self.shared, cancel, drain).await {
+                    Err(_) => match stop_at_cap(&self.shared, cancel, drain).await {
                         Some((conn, CapEnd::Finished(extra))) => {
                             Ok(Some(Step::Drained((conn, Ok(extra)))))
                         }
@@ -2109,11 +2103,12 @@ async fn capped<F: Future + Unpin>(
     deadline: tokio::time::Instant,
     fut: &mut F,
 ) -> Result<Result<F::Output, tokio::time::error::Elapsed>, Abandoned> {
-    let work = tokio::time::timeout_at(deadline, fut);
+    // The cap goes around the signal, so a stop that never arrived is told even past the cap.
     let gone = std::pin::pin!(cancel.running_abandoned());
-    match futures_util::future::select(std::pin::pin!(work), gone).await {
-        Either::Left((out, _)) => Ok(out),
-        Either::Right(_) => Err(Abandoned),
+    let work = unless_gone(std::pin::Pin::new(fut), gone);
+    match tokio::time::timeout_at(deadline, work).await {
+        Ok(out) => out.map(Ok).ok_or(Abandoned),
+        Err(elapsed) => Ok(Err(elapsed)),
     }
 }
 
@@ -2138,10 +2133,26 @@ async fn ready<F: Future + Unpin>(
 async fn unless_abandoned<F: Future>(cancel: &MysqlCancel, g: u64, work: F) -> Option<F::Output> {
     let work = std::pin::pin!(work);
     let gone = std::pin::pin!(cancel.abandoned(g));
-    match futures_util::future::select(work, gone).await {
-        Either::Left((out, _)) => Some(out),
-        Either::Right(_) => None,
-    }
+    unless_gone(work, gone).await
+}
+
+/// Runs `work` to its end, or `None` once `gone` resolves and `work` has no answer ready.
+/// Callers put any timeout around it, since one inside `work` would count as its answer.
+/// Borrows both, so the futures every engine awaits do not hold them twice.
+fn unless_gone<F: Future>(
+    mut work: std::pin::Pin<&mut F>,
+    mut gone: std::pin::Pin<&mut impl Future<Output = ()>>,
+) -> impl Future<Output = Option<F::Output>> {
+    // The signal is polled first: work reading a hot result spends the task's whole cooperative
+    // budget, and a signal polled after it would never be seen.
+    std::future::poll_fn(move |cx| {
+        let gone = gone.as_mut().poll(cx).is_ready();
+        match work.as_mut().poll(cx) {
+            std::task::Poll::Ready(out) => std::task::Poll::Ready(Some(out)),
+            std::task::Poll::Pending if gone => std::task::Poll::Ready(None),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    })
 }
 
 /// The error of statement `g`, whose KILL could not reach the server; the caller dropped its
@@ -3268,14 +3279,116 @@ mod tests {
     #[tokio::test]
     async fn a_busy_drain_cannot_starve_the_kill_wait() {
         let cancel = MysqlCancel::new(closed_door());
-        let mut fut = Drain::uncounted(Box::pin(async {
-            loop {
-                tokio::task::coop::consume_budget().await;
-            }
-        }));
+        let mut fut = busy();
         let ended =
             tokio::time::timeout(KILL_QUIET * 3, stop_at_cap(&at_rest(), &cancel, &mut fut)).await;
         assert!(matches!(ended, Ok(None)), "the kill wait never ran out");
+    }
+
+    /// A drain that reads a hot result: it spends the whole cooperative budget on every poll
+    /// and never ends.
+    fn busy() -> Drain {
+        Drain::uncounted(Box::pin(async {
+            loop {
+                tokio::task::coop::consume_budget().await;
+            }
+        }))
+    }
+
+    fn stalled() -> Drain {
+        Drain::uncounted(Box::pin(std::future::pending()))
+    }
+
+    /// Statement 1 runs, was stopped by its deadline, and its KILL could not reach the server.
+    fn unreachable_stop() -> MysqlCancel {
+        let cancel = MysqlCancel::new(closed_door());
+        {
+            let mut t = lock(&cancel.target);
+            t.running = Some(1);
+            t.stop = Some((1, Stop::Timeout));
+        }
+        cancel.abandoned.send_replace(1);
+        cancel
+    }
+
+    /// A deadline the timer has already moved past, so its first poll finds it elapsed.
+    async fn passed() -> tokio::time::Instant {
+        let by = tokio::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        by
+    }
+
+    fn from_now(after: Duration) -> tokio::time::Instant {
+        tokio::time::Instant::now() + after
+    }
+
+    #[tokio::test]
+    async fn a_busy_drain_cannot_hide_that_the_stop_never_arrived() {
+        let cancel = unreachable_stop();
+        let started = Instant::now();
+        let cut = capped(&cancel, from_now(KILL_QUIET), &mut busy()).await;
+        assert!(matches!(cut, Err(Abandoned)), "capped read on to its cap");
+        let cut = tokio::time::timeout(KILL_QUIET, unless_abandoned(&cancel, 1, &mut busy())).await;
+        assert!(matches!(cut, Ok(None)), "unless_abandoned read on");
+        assert!(started.elapsed() < KILL_QUIET, "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn an_answer_already_there_wins_over_a_stop_that_never_arrived() {
+        let cancel = unreachable_stop();
+        let answer = || std::future::ready(7);
+        let kept = capped(&cancel, from_now(KILL_QUIET), &mut answer()).await;
+        assert!(matches!(kept, Ok(Ok(7))), "capped lost the answer");
+        assert_eq!(unless_abandoned(&cancel, 1, answer()).await, Some(7));
+    }
+
+    // The stop's own error is the answer even when the cap has passed too.
+    #[tokio::test]
+    async fn a_stop_that_never_arrived_wins_over_a_passed_cap() {
+        let cancel = unreachable_stop();
+        let passed = passed().await;
+        let cut = capped(&cancel, passed, &mut stalled()).await;
+        assert!(matches!(cut, Err(Abandoned)), "capped answered its cap");
+        let cut =
+            tokio::time::timeout_at(passed, unless_abandoned(&cancel, 1, &mut stalled())).await;
+        assert!(matches!(cut, Ok(None)), "unless_abandoned let the cap in");
+    }
+
+    /// What a stream in its drain answers once its stop could not reach the server.
+    async fn drained_after_the_stop(drain: Drain, by: tokio::time::Instant) -> ExecuteError {
+        let mut stream = MysqlStream {
+            shared: at_rest(),
+            held: Some(Held::Draining(drain)),
+            columns: Arc::from(Vec::new()),
+            kinds: Vec::new(),
+            builder: BatchBuilder::new(0),
+            delivered: 0,
+            limits: Limits::default(),
+            peeked: None,
+            door: closed_door(),
+            cancel: Arc::new(unreachable_stop()),
+            g: 1,
+            done: None,
+            finished: true,
+            unread: false,
+            drain_by: Some(by),
+            ending: None,
+        };
+        let ended = stream.next_row().await.err();
+        assert!(stream.held.is_none(), "the connection was kept");
+        ended.expect("the drain never ends")
+    }
+
+    #[tokio::test]
+    async fn a_stream_in_a_busy_drain_answers_the_stop_that_never_arrived() {
+        let ended = drained_after_the_stop(busy(), from_now(KILL_QUIET)).await;
+        assert!(matches!(ended, ExecuteError::Timeout), "{ended:?}");
+    }
+
+    #[tokio::test]
+    async fn a_stream_past_its_cap_answers_the_stop_that_never_arrived() {
+        let ended = drained_after_the_stop(stalled(), passed().await).await;
+        assert!(matches!(ended, ExecuteError::Timeout), "{ended:?}");
     }
 
     // A caller dropped while the cap waits out its kill leaves the drain's answer in place and
