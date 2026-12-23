@@ -99,15 +99,21 @@ impl Unconfirmed {
     }
 
     /// `seen` for `Session::settle`. Its drain is over whenever the session stays open, so an
-    /// error then tells the end of everything sent as well as `Ok` does.
+    /// error then tells the end of everything sent as well as `Ok` does. Not on SQL Server, where
+    /// a statement's owed error is answered first even when the client is already lost.
     pub(crate) fn settled(&mut self, r: Result<(), ExecuteError>) -> Result<(), ExecuteError> {
-        if r.as_ref().err().is_none_or(|e| !e.closes_session()) {
+        let ended = match &r {
+            Ok(()) => true,
+            Err(e) => self.engine != Engine::Mssql && !e.closes_session(),
+        };
+        if ended {
             self.ended();
         }
         self.seen(r)
     }
 
-    /// `seen` for a transaction command, whose `Ok` means everything sent has ended; `CommitUnknown` already tells its own story.
+    /// `seen` for a transaction command, whose `Ok` means everything sent has ended;
+    /// `CommitUnknown` already tells its own story.
     pub(crate) fn settled_txn(&mut self, r: Result<(), TxnError>) -> Result<(), TxnError> {
         match r {
             Ok(()) => {
@@ -504,7 +510,6 @@ mod tests {
         }
     }
 
-    // The drain is over once settle answers and the session is still there.
     #[test]
     fn a_settle_that_keeps_the_session_confirms_everything_sent() {
         for engine in IN_PARTS.into_iter().chain(SETTLING).chain(QUEUED) {
@@ -516,7 +521,10 @@ mod tests {
             ];
             for answer in answers {
                 let label = format!("{engine:?}: {answer:?}");
-                assert!(!warns_after(engine, |f| drop(f.settled(answer))), "{label}");
+                // SQL Server may answer an owed error once its client is gone.
+                let keeps = engine == Engine::Mssql && answer.is_err();
+                let warns = warns_after(engine, |f| drop(f.settled(answer)));
+                assert_eq!(warns, keeps, "{label}");
             }
             assert!(!warns_after(engine, |f| drop(f.settled_txn(Ok(())))));
         }
