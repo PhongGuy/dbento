@@ -1801,10 +1801,10 @@ impl Session {
     /// may write, or [`ExecuteError::SessionClosed`] as on a session whose connection ended;
     /// on Postgres a write that ends within 2 s of the cap's cancel instead keeps the session
     /// and returns its own error, or `Ok`.
-    /// MySQL kills the statement with `KILL QUERY` and reads on for 2 s: `StoppedAtDrainCap`
-    /// once the server reports it interrupted, its own error or `Ok` with the session kept
-    /// when it ends otherwise, and `SessionClosed` with the session closed when its end is not
-    /// seen.
+    /// MySQL kills the statement with `KILL QUERY` and reads on while its result still arrives,
+    /// giving up after 2 s with nothing arriving or 15 s in all: `StoppedAtDrainCap` once the
+    /// server reports it interrupted, its own error or `Ok` with the session kept when it ends
+    /// otherwise, and `SessionClosed` with the session closed when its end is not seen.
     /// For a write whose `execute` was dropped before its first answer, SQLite, DuckDB, SQL
     /// Server, Postgres and libSQL (before or after its response head) report its failure here
     /// once; MySQL has closed the connection, and libSQL past the cap before the head closes the
@@ -2667,7 +2667,8 @@ impl Session {
     /// write and returns [`ExecuteError::StoppedAtDrainCap`] once the server confirms the stop
     /// within 2 s, the write's own error or `Ok` when it ends in that time, and otherwise
     /// [`ExecuteError::SessionClosed`]. MySQL kills the statement with `KILL QUERY` and returns
-    /// as Postgres does, reading on for 2 s; SQLite and DuckDB return `StoppedAtDrainCap` for a
+    /// as Postgres does, reading on while its result still arrives, until 2 s with nothing
+    /// arriving or 15 s in all; SQLite and DuckDB return `StoppedAtDrainCap` for a
     /// write the cap stopped, and [`ExecuteError::SessionClosed`] when it does not stop, its
     /// fate unknown.
     /// A write whose `execute` was dropped is reported as [`Session::settle`] reports it.

@@ -12,7 +12,7 @@ mod bound_tests;
 pub(crate) mod catalog;
 pub(crate) mod dial;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -523,6 +523,34 @@ type ReadFut = BoxFuture<'static, (Guarded, mysql_async::Result<Option<Row>>)>;
 /// a deadline and, past it, keeps polling while the statement is killed.
 type DrainFut = BoxFuture<'static, (Guarded, mysql_async::Result<u32>)>;
 
+/// A drain in flight, polled in place, and the count of the rows and sets it has read. The
+/// count moves with the drain, so a wait resumed after a dropped caller still sees it.
+struct Drain {
+    fut: DrainFut,
+    read: Arc<AtomicU64>,
+}
+
+impl Drain {
+    /// A drain that reports no progress: its count never moves.
+    fn uncounted(fut: DrainFut) -> Drain {
+        Drain {
+            fut,
+            read: Arc::default(),
+        }
+    }
+}
+
+impl Future for Drain {
+    type Output = (Guarded, mysql_async::Result<u32>);
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        self.fut.as_mut().poll(cx)
+    }
+}
+
 /// A statement of Dbento's own under DRAIN_CAP, shaped as a drain that read no result sets;
 /// its result is `None` once that cap cut it, and the connection then needs a kill. Never
 /// polled again after the cut.
@@ -533,7 +561,7 @@ type ChoreFut = BoxFuture<'static, (Guarded, Option<mysql_async::Result<u32>>)>;
 enum Held {
     Idle(Guarded),
     Reading(ReadFut),
-    Draining(DrainFut),
+    Draining(Drain),
     /// A statement Dbento sends between the user's, so a cap that cuts it stopped nothing of
     /// the user's.
     Housekeeping(Chore, ChoreFut),
@@ -573,6 +601,9 @@ struct Slot {
     unreported: Option<ExecuteError>,
     /// What is left of the drain cap after settles cut short; `None` is the full `DRAIN_CAP`.
     settle_budget: Option<Duration>,
+    /// What is left of the wait for a killed statement's end after settles cut short; `None`
+    /// until a cap begins one, and again once a settle finishes.
+    cap_left: Option<Duration>,
     /// The pending result's stream already returned its stop, so the drain's error is not
     /// reported again.
     stop_reported: bool,
@@ -594,6 +625,7 @@ impl Slot {
             unread: false,
             unreported: None,
             settle_budget: None,
+            cap_left: None,
             stop_reported: false,
             owed_rollback: false,
             owed_json_version: None,
@@ -743,13 +775,13 @@ impl Drop for Asked<'_> {
             return;
         };
         // Nobody waits for this answer, so only a fatal error, which closes the session, is kept.
-        let drain: DrainFut = Box::pin(fut.map(|(held, rows)| {
+        let drain = Drain::uncounted(Box::pin(fut.map(|(held, rows)| {
             let ended = match rows {
                 Err(e) if e.is_fatal() => Err(e),
                 _ => Ok(0),
             };
             (held, ended)
-        }));
+        })));
         lock(self.shared).held = Some(Held::Draining(drain));
         self.cancel.stop(self.g, Stop::Cancelled);
     }
@@ -1428,7 +1460,7 @@ impl Driver for MysqlDriver {
             };
             let (back, ended) = match drained {
                 Ok(out) => out,
-                Err(_) => match stop_at_cap(&cancel, &mut draining).await {
+                Err(_) => match stop_at_cap(&script.shared, &cancel, &mut draining).await {
                     Some((conn, CapEnd::Finished(extra))) => (conn, Ok(extra)),
                     Some((conn, CapEnd::Failed(e))) => (conn, Err(e)),
                     Some((_, CapEnd::Stopped)) => {
@@ -1645,7 +1677,7 @@ impl MysqlStream {
                     Ok(Some(Ok(out))) => Ok(Some(Step::Drained(out))),
                     // Past the cap the statement is killed, and its own end says what became
                     // of it.
-                    Ok(Some(Err(_))) => match stop_at_cap(cancel, drain).await {
+                    Ok(Some(Err(_))) => match stop_at_cap(&self.shared, cancel, drain).await {
                         Some((conn, CapEnd::Finished(extra))) => {
                             Ok(Some(Step::Drained((conn, Ok(extra)))))
                         }
@@ -1891,7 +1923,11 @@ async fn settle(
     };
     let settled = settle_lent(&mut lent, door, cancel).await;
     lent.budget = None;
-    lock(shared).stop_reported = false;
+    {
+        let mut slot = lock(shared);
+        slot.stop_reported = false;
+        slot.cap_left = None;
+    }
     cancel.settled();
     settled.map_err(|e| closing(shared, e))
 }
@@ -1953,15 +1989,15 @@ async fn settle_lent(
             Some(Held::Draining(drain)) => match capped(cancel, deadline, drain).await {
                 Ok(Ok(out)) => out,
                 // Past the cap the statement is killed, and its own end says what became of it.
-                Ok(Err(_)) => match stop_at_cap(cancel, drain).await {
+                Ok(Err(_)) => match stop_at_cap(shared, cancel, drain).await {
                     // The kept connection's own statements get the kill's wait, since the cap
                     // that bounded the drain is spent.
                     Some((conn, CapEnd::Finished(extra))) => {
-                        deadline = tokio::time::Instant::now() + KILL_WAIT;
+                        deadline = tokio::time::Instant::now() + KILL_QUIET;
                         (conn, Ok(extra))
                     }
                     Some((conn, CapEnd::Failed(e))) => {
-                        deadline = tokio::time::Instant::now() + KILL_WAIT;
+                        deadline = tokio::time::Instant::now() + KILL_QUIET;
                         (conn, Err(e))
                     }
                     Some((_, CapEnd::Stopped)) => {
@@ -2118,44 +2154,52 @@ fn abandoned_error(shared: &Shared, cancel: &MysqlCancel, g: u64) -> ExecuteErro
 
 /// Drains the result sets after the current one, counting those with columns. It has no cap
 /// of its own; callers bound it by polling it in place.
-fn drain(mut held: Guarded) -> DrainFut {
-    Box::pin(async move {
+fn drain(mut held: Guarded) -> Drain {
+    let read = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&read);
+    let fut = Box::pin(async move {
         let extra = match held.conn() {
-            Ok(conn) => drain_rest(conn).await,
+            Ok(conn) => drain_rest(conn, &seen).await,
             Err(e) => Err(e),
         };
         (held, extra)
-    })
+    });
+    Drain { fut, read }
 }
 
-/// Finishes a row read a dropped stream left in flight, then drains the rest of the result.
-fn read_then_drain(read: ReadFut) -> DrainFut {
-    Box::pin(async move {
-        let (mut held, row) = read.await;
+/// Finishes a row read a dropped stream left in flight, then drains the rest of the result,
+/// as one drain with one count.
+fn read_then_drain(row: ReadFut) -> Drain {
+    let read = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&read);
+    let fut = Box::pin(async move {
+        let (mut held, row) = row.await;
+        seen.fetch_add(1, Ordering::Relaxed);
         let extra = match (row, held.conn()) {
             (Err(e), _) | (Ok(_), Err(e)) => Err(e),
-            (Ok(_), Ok(conn)) => drain_rest(conn).await,
+            (Ok(_), Ok(conn)) => drain_rest(conn, &seen).await,
         };
         (held, extra)
-    })
+    });
+    Drain { fut, read }
 }
 
-/// Past the cap: kills the statement `fut` drains, without recording a stop, then reads on
-/// for its end until KILL_WAIT after the kill finished. Returns the connection and how the
-/// statement ended, or `None` when its end was not seen and `fut` still holds the connection.
-/// A kept connection comes back only once the kill finished, so it never lands on the next
-/// statement.
-async fn stop_at_cap(cancel: &MysqlCancel, fut: &mut DrainFut) -> Option<(Guarded, CapEnd)> {
+/// Past the cap: kills the statement `drain` reads, without recording a stop, then reads on
+/// for its end while rows still arrive, as `CapWait` bounds it. Returns the connection and how
+/// the statement ended, or `None` when its end was not seen and `drain` still holds the
+/// connection. A kept connection comes back only once the kill finished, so it never lands on
+/// the next statement.
+async fn stop_at_cap(
+    shared: &Shared,
+    cancel: &MysqlCancel,
+    drain: &mut Drain,
+) -> Option<(Guarded, CapEnd)> {
     // With nothing marked running there is no generation to aim the kill at, so none is sent
     // and only the wait decides.
     let running = lock(&cancel.target).running;
     let killed = running.map(|g| cancel.send_kill(g));
-    let waited = async {
-        if let Some(killed) = killed {
-            let _ = killed.await;
-        }
-        tokio::time::sleep(KILL_WAIT).await;
-    };
+    let read = Arc::clone(&drain.read);
+    let waited = CapWait::resume(shared).run(killed, &read);
     let gone = async {
         match running {
             Some(g) => cancel.abandoned(g).await,
@@ -2166,15 +2210,15 @@ async fn stop_at_cap(cancel: &MysqlCancel, fut: &mut DrainFut) -> Option<(Guarde
     let given_up = futures_util::future::select(waited, gone);
     // The give-up side is polled first: a drain reading a hot result spends the task's whole
     // cooperative budget, and a wait polled after it would never run out.
-    let out = match futures_util::future::select(given_up, &mut *fut).await {
+    let out = match futures_util::future::select(given_up, &mut *drain).await {
         Either::Left(_) => return None,
         Either::Right((out, _)) => out,
     };
     // The answer goes back into the drain's place while the kill is waited out, so a caller
     // dropped meanwhile leaves it, connection and all, for the next request to read.
-    *fut = Box::pin(std::future::ready(out));
+    drain.fut = Box::pin(std::future::ready(out));
     cancel.spend().await;
-    let (conn, ended) = (&mut *fut).await;
+    let (conn, ended) = (&mut *drain).await;
     Some((conn, cap_end(Some(ended))))
 }
 
@@ -2315,8 +2359,9 @@ fn read_row(mut held: Guarded) -> ReadFut {
     })
 }
 
-/// Counts the result sets after the first that have columns, reading each to its end.
-async fn drain_rest(conn: &mut Conn) -> mysql_async::Result<u32> {
+/// Counts the result sets after the first that have columns, reading each to its end. `read`
+/// moves on with every row and set that arrives.
+async fn drain_rest(conn: &mut Conn, read: &AtomicU64) -> mysql_async::Result<u32> {
     let mut extra = 0;
     loop {
         let mut set = QueryResult::<'_, '_, TextProtocol>::new(&mut *conn);
@@ -2329,7 +2374,10 @@ async fn drain_rest(conn: &mut Conn) -> mysql_async::Result<u32> {
         if !set.columns_ref().is_empty() {
             extra += 1;
         }
-        while set.next().await?.is_some() {}
+        read.fetch_add(1, Ordering::Relaxed);
+        while set.next().await?.is_some() {
+            read.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -2683,8 +2731,71 @@ enum CapEnd {
     Unknown,
 }
 
-/// How long the cap reads on after its kill finished, for the statement's own end.
-const KILL_WAIT: Duration = Duration::from_secs(2);
+/// The cap reads on after its kill finished until nothing has arrived for this long.
+const KILL_QUIET: Duration = Duration::from_secs(2);
+
+/// However much still arrives, the cap reads on no longer than this after its kill finished.
+const KILL_WAIT_MAX: Duration = Duration::from_secs(15);
+
+/// How often the cap's wait looks for progress.
+const KILL_TICK: Duration = Duration::from_millis(250);
+
+/// The overall bound of a cap's wait. Dropped, it leaves the rest in the slot, so callers that
+/// keep cutting a settle short share one bound; time between them, when nothing reads, is free.
+struct CapWait<'a> {
+    shared: &'a Shared,
+    until: tokio::time::Instant,
+}
+
+impl CapWait<'_> {
+    /// Resumes the slot's wait, or starts one that also covers the kill's own reach.
+    fn resume(shared: &Shared) -> CapWait<'_> {
+        let left = lock(shared)
+            .cap_left
+            .unwrap_or(KILL_TIMEOUT + KILL_WAIT_MAX);
+        CapWait {
+            shared,
+            until: tokio::time::Instant::now() + left,
+        }
+    }
+
+    /// Waits for `killed`, then until `read` has not moved for KILL_QUIET, or to the bound.
+    async fn run(mut self, killed: Option<KillDone>, read: &AtomicU64) {
+        if let Some(killed) = killed
+            && tokio::time::timeout_at(self.until, killed).await.is_err()
+        {
+            return;
+        }
+        self.until = self.until.min(tokio::time::Instant::now() + KILL_WAIT_MAX);
+        let mut seen = read.load(Ordering::Relaxed);
+        // Quiet is counted in ticks, not read off the clock, so a stall of the whole task,
+        // when nothing could be read, does not pass for a silent server.
+        let mut quiet = Duration::ZERO;
+        while quiet < KILL_QUIET {
+            let tick = tokio::time::Instant::now() + KILL_TICK;
+            tokio::time::sleep_until(tick.min(self.until)).await;
+            if tokio::time::Instant::now() >= self.until {
+                return;
+            }
+            let now = read.load(Ordering::Relaxed);
+            quiet = if now == seen {
+                quiet + KILL_TICK
+            } else {
+                Duration::ZERO
+            };
+            seen = now;
+        }
+    }
+}
+
+impl Drop for CapWait<'_> {
+    fn drop(&mut self) {
+        let left = self
+            .until
+            .saturating_duration_since(tokio::time::Instant::now());
+        lock(self.shared).cap_left = Some(left);
+    }
+}
 
 /// What a killed statement's result, `None` when it was not seen, says of its end.
 fn cap_end(ended: Option<mysql_async::Result<u32>>) -> CapEnd {
@@ -2980,10 +3091,29 @@ mod tests {
             unread: false,
             unreported: None,
             settle_budget: None,
+            cap_left: None,
             stop_reported: false,
             owed_rollback: false,
             owed_json_version: None,
         }))
+    }
+
+    fn at_rest() -> Shared {
+        slot(Held::Idle(Guarded(None)))
+    }
+
+    /// A drain that reads a row every 100 ms, `rows` in all, then ends as `ended`.
+    fn trickle(rows: u64, ended: mysql_async::Result<u32>) -> Drain {
+        let read = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&read);
+        let fut = Box::pin(async move {
+            for _ in 0..rows {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                seen.fetch_add(1, Ordering::Relaxed);
+            }
+            (Guarded(None), ended)
+        });
+        Drain { fut, read }
     }
 
     #[tokio::test]
@@ -3021,19 +3151,81 @@ mod tests {
     #[tokio::test]
     async fn a_drain_that_ends_after_the_cap_kill_keeps_its_answer() {
         let cancel = MysqlCancel::new(closed_door());
-        let mut fut: DrainFut = Box::pin(async { (Guarded(None), Ok(3)) });
-        let end = stop_at_cap(&cancel, &mut fut).await.map(|(_, end)| end);
+        let mut fut = Drain::uncounted(Box::pin(async { (Guarded(None), Ok(3)) }));
+        let end = stop_at_cap(&at_rest(), &cancel, &mut fut)
+            .await
+            .map(|(_, end)| end);
         assert!(matches!(end, Some(CapEnd::Finished(3))), "{end:?}");
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_drain_whose_end_is_not_seen_gives_up_after_the_kill_wait() {
         let cancel = MysqlCancel::new(closed_door());
-        let mut fut: DrainFut = Box::pin(std::future::pending());
+        let mut fut = Drain::uncounted(Box::pin(std::future::pending()));
         let started = tokio::time::Instant::now();
-        assert!(stop_at_cap(&cancel, &mut fut).await.is_none());
+        assert!(stop_at_cap(&at_rest(), &cancel, &mut fut).await.is_none());
         let took = started.elapsed();
-        assert!(took >= KILL_WAIT && took < KILL_WAIT * 2, "{took:?}");
+        assert!(took >= KILL_QUIET && took < KILL_QUIET * 2, "{took:?}");
+    }
+
+    // A killed read ends with 1317 only once the rows already sent are read, however long that
+    // takes, so rows still arriving keep the wait going.
+    #[tokio::test(start_paused = true)]
+    async fn a_killed_drain_whose_rows_still_arrive_is_read_to_its_end() {
+        let cancel = MysqlCancel::new(closed_door());
+        let mut fut = trickle(40, Err(server_error(1317)));
+        let end = stop_at_cap(&at_rest(), &cancel, &mut fut)
+            .await
+            .map(|(_, end)| end);
+        assert!(matches!(end, Some(CapEnd::Stopped)), "{end:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_whose_rows_never_stop_gives_up_at_the_overall_bound() {
+        let cancel = MysqlCancel::new(closed_door());
+        let mut fut = trickle(u64::MAX, Ok(0));
+        let started = tokio::time::Instant::now();
+        assert!(stop_at_cap(&at_rest(), &cancel, &mut fut).await.is_none());
+        let took = started.elapsed();
+        assert!(
+            took >= KILL_WAIT_MAX && took <= KILL_WAIT_MAX + KILL_TICK,
+            "{took:?}"
+        );
+    }
+
+    // Callers that keep cutting settle short share one overall bound. Only time spent waiting
+    // counts, since nothing is read between two settles.
+    #[tokio::test(start_paused = true)]
+    async fn settles_cut_during_the_kill_wait_share_its_overall_bound() {
+        let door = closed_door();
+        let cancel = MysqlCancel::new(Arc::clone(&door));
+        let shared = slot(Held::Draining(trickle(u64::MAX, Ok(0))));
+        lock(&shared).settle_budget = Some(Duration::ZERO);
+        let mut waited = Duration::ZERO;
+        let mut settled = None;
+        for _ in 0..20 {
+            let started = tokio::time::Instant::now();
+            let cut = Duration::from_millis(3100);
+            let out = tokio::time::timeout(cut, settle(&shared, &door, &cancel)).await;
+            waited += started.elapsed();
+            if let Ok(out) = out {
+                settled = Some(out);
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        assert!(
+            matches!(settled, Some(Err(ExecuteError::SessionClosed))),
+            "{settled:?} after {waited:?}"
+        );
+        assert!(
+            waited >= KILL_WAIT_MAX && waited <= KILL_WAIT_MAX + KILL_TICK,
+            "{waited:?}"
+        );
+        assert!(
+            lock(&shared).cap_left.is_none(),
+            "the bound outlived its statement"
+        );
     }
 
     // A drain reading a hot result spends the task's whole cooperative budget on every poll;
@@ -3041,12 +3233,13 @@ mod tests {
     #[tokio::test]
     async fn a_busy_drain_cannot_starve_the_kill_wait() {
         let cancel = MysqlCancel::new(closed_door());
-        let mut fut: DrainFut = Box::pin(async {
+        let mut fut = Drain::uncounted(Box::pin(async {
             loop {
                 tokio::task::coop::consume_budget().await;
             }
-        });
-        let ended = tokio::time::timeout(KILL_WAIT * 3, stop_at_cap(&cancel, &mut fut)).await;
+        }));
+        let ended =
+            tokio::time::timeout(KILL_QUIET * 3, stop_at_cap(&at_rest(), &cancel, &mut fut)).await;
         assert!(matches!(ended, Ok(None)), "the kill wait never ran out");
     }
 
@@ -3059,9 +3252,12 @@ mod tests {
         let (jobs, mut rx) = tokio::sync::mpsc::unbounded_channel::<KillJob>();
         assert!(cancel.killer.set(Ok(jobs)).is_ok());
         lock(&cancel.target).running = Some(1);
-        let mut fut: DrainFut = Box::pin(async { (Guarded(None), Ok(3)) });
-        let cut =
-            tokio::time::timeout(Duration::from_millis(200), stop_at_cap(&cancel, &mut fut)).await;
+        let mut fut = Drain::uncounted(Box::pin(async { (Guarded(None), Ok(3)) }));
+        let cut = tokio::time::timeout(
+            Duration::from_millis(200),
+            stop_at_cap(&at_rest(), &cancel, &mut fut),
+        )
+        .await;
         assert!(cut.is_err(), "the cap did not wait for its kill");
         assert_eq!(
             lock(&cancel.inflight).len(),
@@ -3079,15 +3275,15 @@ mod tests {
         assert!(lock(&cancel.inflight).is_empty());
     }
 
-    // A kill that cannot reach the server ends nothing, so waiting out KILL_WAIT is pointless.
+    // A kill that cannot reach the server ends nothing, so waiting out KILL_QUIET is pointless.
     #[tokio::test]
     async fn a_cap_kill_that_cannot_be_sent_gives_up_without_the_wait() {
         let cancel = MysqlCancel::new(closed_door());
         lock(&cancel.target).running = Some(1);
-        let mut fut: DrainFut = Box::pin(std::future::pending());
+        let mut fut = Drain::uncounted(Box::pin(std::future::pending()));
         let started = std::time::Instant::now();
-        assert!(stop_at_cap(&cancel, &mut fut).await.is_none());
-        assert!(started.elapsed() < KILL_WAIT, "{:?}", started.elapsed());
+        assert!(stop_at_cap(&at_rest(), &cancel, &mut fut).await.is_none());
+        assert!(started.elapsed() < KILL_QUIET, "{:?}", started.elapsed());
         assert!(
             cancel.stopped(1).is_none(),
             "the cap's kill recorded a stop"
