@@ -1,12 +1,12 @@
 //! Schema objects under gpui-pilot: Enter on a table's index opens its definition in the
-//! dock in both themes, and a 1 MiB definition opens and scrolls. Set DBENTO_SHOTS_DIR to
-//! keep the shots.
+//! dock in both themes, a 1 MiB definition opens and scrolls, and the dock narrowing the tab
+//! strip keeps the active tab whole. Set DBENTO_SHOTS_DIR to keep the shots.
 mod common;
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use common::{Pilot, bounds, find_node, launch_args, sqlite_workspace};
+use common::{Pilot, bounds, find_node, launch_args, node, sqlite_workspace};
 use serde_json::{Value, json};
 
 /// Runs every statement of `sql` on the workspace's `lite` connection through core.
@@ -172,6 +172,65 @@ async fn a_one_mib_view_definition_opens_and_scrolls() {
     shot(&pilot, "schema-objects-scrolled.png").await;
     eprintln!("one-MiB definition: menu click to editor {open_ms} ms\nframes stop: {report}");
     assert!(report["frames"].as_u64().unwrap() >= 50, "{report}");
+    assert_eq!(pilot.ok("close", json!({})).await["exit_code"], json!(0));
+    pilot.assert_bus_untouched();
+}
+
+// Whether `inner` lies wholly inside `outer`, give or take a rounding pixel.
+fn inside(inner: common::Rect, outer: common::Rect) -> bool {
+    inner.x >= outer.x - 0.5 && inner.x + inner.w <= outer.x + outer.w + 0.5
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_active_tab_stays_whole_when_the_definition_dock_opens() {
+    let ws = sqlite_workspace();
+    exec(ws.path(), "CREATE VIEW v AS SELECT 1 AS c;").await;
+    let pilot = Pilot::start().await;
+    pilot.ok("launch", launch_args("headless", ws.path())).await;
+    common::open_connection(&pilot, "connection-lite").await;
+    until(&pilot, "the first tab", |t| find_node(t, "tab-0").is_some()).await;
+    for _ in 0..3 {
+        click(&pilot, "tab-new", json!({})).await;
+    }
+    let tree = until(&pilot, "four tabs", |t| {
+        find_node(t, "tab-3").is_some_and(|n| n["selected"] == json!(true))
+    })
+    .await;
+    assert!(
+        inside(bounds(&tree, "tab-3"), bounds(&tree, "tab-scroll")),
+        "the fourth tab starts in view"
+    );
+    click(&pilot, "connection-toggle-lite", json!({})).await;
+    until(&pilot, "the view row", |t| {
+        name(t, "tree-row-2") == Some("lite.main.v")
+    })
+    .await;
+    click(&pilot, "tree-row-2", json!({ "button": "right" })).await;
+    until(&pilot, "the menu", |t| {
+        find_node(t, "tree-menu-view-definition").is_some()
+    })
+    .await;
+    click(&pilot, "tree-menu-view-definition", json!({})).await;
+    let tree = until(&pilot, "the definition dock", |t| {
+        find_node(t, "definition-panel").is_some()
+    })
+    .await;
+    shot(&pilot, "tab-strip-definition-dock.png").await;
+    let strip = bounds(&tree, "tab-scroll");
+    let total: f64 = (0..4).map(|ix| bounds(&tree, &format!("tab-{ix}")).w).sum();
+    assert!(
+        total > strip.w,
+        "the dock makes the strip overflow: {total} in {strip:?}"
+    );
+    assert_eq!(
+        node(&tree, "tab-3")["selected"],
+        json!(true),
+        "tab 3 stays active"
+    );
+    for id in ["tab-3", "tab-close-3"] {
+        let b = bounds(&tree, id);
+        assert!(inside(b, strip), "{id} is clipped: {b:?} in {strip:?}");
+    }
     assert_eq!(pilot.ok("close", json!({})).await["exit_code"], json!(0));
     pilot.assert_bus_untouched();
 }
