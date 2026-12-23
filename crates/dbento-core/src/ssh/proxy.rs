@@ -84,7 +84,8 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Signal `pgid` only while it is still registered, checked under the lock: the reaper removes
-/// a group only after seeing it empty, so a registered pgid still names our group.
+/// a group only after seeing it empty, so a registered pgid is never another process's group.
+/// It may have just emptied, and then the signal returns `Gone` harmlessly.
 fn signal_if_live(pgid: u32, signal: GroupSignal) -> Delivery {
     let registry = locked(&LIVE);
     if registry.live.contains_key(&pgid) {

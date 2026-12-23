@@ -84,16 +84,47 @@ mod tests {
     use std::os::unix::process::CommandExt as _;
     use std::process::{Child, Command, Stdio};
 
+    /// A test's own process group: KILLed on drop and its leader reaped, so a failed assert
+    /// leaves nothing running. Once reaped, the group is signalled only while members answer.
+    struct OwnGroup {
+        child: Child,
+        pgid: u32,
+        reaped: bool,
+    }
+
+    impl OwnGroup {
+        fn reap(&mut self) {
+            self.child.wait().unwrap();
+            self.reaped = true;
+        }
+    }
+
+    impl Drop for OwnGroup {
+        fn drop(&mut self) {
+            if !self.reaped || group_has_members(self.pgid) == Delivery::Sent {
+                signal_group(self.pgid, GroupSignal::Kill);
+            }
+            if !self.reaped {
+                let _ = self.child.wait();
+            }
+        }
+    }
+
     /// `script` under `/bin/sh`, leading a group of its own.
-    fn group_leader(script: &str) -> Child {
-        Command::new("/bin/sh")
+    fn group_leader(script: &str) -> OwnGroup {
+        let child = Command::new("/bin/sh")
             .args(["-c", script])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .process_group(0)
             .spawn()
-            .unwrap()
+            .unwrap();
+        OwnGroup {
+            pgid: child.id(),
+            child,
+            reaped: false,
+        }
     }
 
     /// Whether `done` holds within 10 s, polled every 20 ms.
@@ -110,8 +141,8 @@ mod tests {
 
     #[test]
     fn a_live_group_takes_the_signal_and_a_reaped_one_is_gone() {
-        let mut child = group_leader("exec sleep 600");
-        let pgid = child.id();
+        let mut group = group_leader("exec sleep 600");
+        let pgid = group.pgid;
         assert_eq!(
             group_has_members(pgid),
             Delivery::Sent,
@@ -122,7 +153,7 @@ mod tests {
             Delivery::Sent,
             "KILL reaches it"
         );
-        child.wait().unwrap();
+        group.reap();
         assert!(
             within_10s(|| group_has_members(pgid) == Delivery::Gone),
             "the reaped group still answers"
@@ -160,9 +191,9 @@ mod tests {
             "(trap '' TERM; touch '{}'; exec sleep 600) & exit 0",
             ready.display()
         );
-        let mut child = group_leader(&script);
-        let pgid = child.id();
-        child.wait().unwrap();
+        let mut group = group_leader(&script);
+        let pgid = group.pgid;
+        group.reap();
         assert!(within_10s(|| ready.exists()), "the member never started");
         assert_eq!(
             signal_group(pgid, GroupSignal::Term),
