@@ -211,6 +211,7 @@ mod seen_text;
 mod settle;
 mod single_source;
 mod smoke;
+mod sqlite_busy;
 mod sqlite_classify;
 mod sqlite_exec;
 mod sqlite_explain;
