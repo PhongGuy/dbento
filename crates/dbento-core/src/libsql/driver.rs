@@ -33,6 +33,10 @@ pub(crate) const BROKE: &str =
     "the connection to the server failed inside an open transaction, which is rolled back";
 pub(crate) const DROPPED: &str = "a statement that may write, or ran inside a transaction, was \
      stopped before its end, so the session ended; an open transaction is rolled back";
+pub(crate) const UNANSWERED: &str = "a statement that may write, or ran inside a transaction, \
+     was stopped before the server answered, so the session ended; whether a statement outside \
+     a transaction committed is unknown, and an open transaction is rolled back when the server \
+     expires it, within 10 s";
 pub(crate) const INTERRUPTED: &str = "a call was dropped while the server held an open \
      transaction, so the session ended; the transaction is rolled back";
 
@@ -40,6 +44,8 @@ pub(crate) const INTERRUPTED: &str = "a call was dropped while the server held a
 const CLOSE_BOUND: Duration = Duration::from_secs(2);
 /// How long the body may stay open after its terminal entry; past it the connection is dropped.
 const TAIL_BOUND: Duration = Duration::from_secs(2);
+/// How long a statement stopped after its request went out waits for the server's answer.
+const STOP_GRACE: Duration = Duration::from_secs(1);
 
 /// The drop exception: a statement that described as a read and started with no baton held.
 pub(crate) fn abandons_at_once(writes: Writes, baton_held: bool) -> bool {
@@ -174,7 +180,8 @@ pub(crate) struct Shared {
     pub(crate) scope: Scope,
     /// Requested (config or caller) or forced by a ReadOnly token scope.
     pub(crate) read_only: bool,
-    /// The statement timeout: a budget of server waits per statement.
+    /// The statement timeout: a budget of server waits per statement. A statement that may
+    /// write, or runs inside a transaction, may overrun it by up to the stop grace.
     pub(crate) timeout: Option<Duration>,
     /// How long a cut-short or owed statement may take to drain.
     pub(crate) drain: Duration,
@@ -622,6 +629,53 @@ impl<'a> Taken<'a> {
             self.shared.put_idle(baton);
         }
     }
+
+    /// A stop (`Cancelled` or `Timeout`) won before the head. A read with no baton is forgotten
+    /// and a request that never left keeps the session; anything else waits up to the stop
+    /// grace for its head, cut short by a second cancel, and gives back the cursor with the
+    /// grace left. With no head by then, the socket is closed and the session ends `UNANSWERED`.
+    async fn stopped(
+        mut self,
+        stop: ExecuteError,
+        abandon: bool,
+    ) -> Result<(Cursor, Duration), ExecuteError> {
+        let shared = self.shared;
+        if abandon {
+            self.release();
+            shared.put_idle(None);
+            return Err(stop);
+        }
+        let grace = STOP_GRACE.min(shared.drain);
+        let started = Instant::now();
+        let Some(head) = self.head.as_mut() else {
+            self.restore();
+            return Err(stop);
+        };
+        // Any cancel so far is spent, so only a new one cuts the grace short.
+        // The head stays in `self`, so a call dropped mid-grace parks it.
+        let waited = shared.cancel.guard(tokio::time::timeout(grace, head)).await;
+        let Ok(Ok(answer)) = waited else {
+            self.release();
+            shared.end(End::Ended(UNANSWERED));
+            return Err(stop);
+        };
+        self.head = None;
+        match answer {
+            Ok(cursor) => {
+                self.release();
+                Ok((cursor, grace.saturating_sub(started.elapsed())))
+            }
+            Err(HeadError::Unsent(_)) => {
+                self.restore();
+                Err(stop)
+            }
+            Err(HeadError::Http(e)) => {
+                let (held, writes) = (self.held(), self.writes);
+                self.release();
+                Err(shared.failed_request(e, held, writes))
+            }
+        }
+    }
 }
 
 impl Drop for Taken<'_> {
@@ -687,6 +741,31 @@ impl Drop for Settling<'_> {
     }
 }
 
+/// How a statement stopped before its head was stopped, so its grace's end says the same.
+#[derive(Debug, Clone, Copy)]
+enum Stop {
+    Cancelled,
+    Timeout,
+}
+
+impl Stop {
+    /// The kind of a stop `guarded` returned.
+    fn of(e: &ExecuteError) -> Stop {
+        if matches!(e, ExecuteError::Timeout) {
+            Stop::Timeout
+        } else {
+            Stop::Cancelled
+        }
+    }
+
+    fn error(self) -> ExecuteError {
+        match self {
+            Stop::Cancelled => ExecuteError::Cancelled,
+            Stop::Timeout => ExecuteError::Timeout,
+        }
+    }
+}
+
 /// `f` under the cancel and what is left of the statement timeout.
 async fn guarded<F: Future>(
     cancel: &LibsqlCancel,
@@ -743,6 +822,8 @@ pub(crate) struct LibsqlStream {
     parked: bool,
     /// What is left of the statement timeout: only waits on the server draw from it.
     budget: Option<Duration>,
+    /// Set when the statement was stopped before its head: the stop its budget's end returns.
+    stop_as: Option<Stop>,
     /// Returned by the call after the flushed batch.
     failed: Option<ExecuteError>,
     /// `Done`'s outcome, returned by the call after the flushed batch.
@@ -796,7 +877,10 @@ impl LibsqlStream {
         let since = Instant::now();
         let next = guarded(&self.shared.cancel, self.budget, cursor.next()).await;
         draw(&mut self.budget, since);
-        next
+        match (next, self.stop_as) {
+            (Err(ExecuteError::Timeout), Some(stop)) => Err(stop.error()),
+            (next, _) => next,
+        }
     }
 
     /// After a terminal entry: reads the body's end, so the connection can be reused, then runs
@@ -1283,18 +1367,22 @@ impl Driver for LibsqlDriver {
         let since = Instant::now();
         let sent = guarded(&shared.cancel, budget, taken.cursor(&sql)).await;
         draw(&mut budget, since);
-        taken.release();
-        let cursor = match sent {
-            Ok(sent) => sent.map_err(|e| shared.failed_request(e, held, writes))?,
-            // Stopped before the head, the request is dropped, yet sqld runs a statement it has
-            // to its end: only a read with no baton held leaves nothing unknown behind.
+        let (cursor, stop_as) = match sent {
+            Ok(Ok(cursor)) => {
+                taken.release();
+                (cursor, None)
+            }
+            Ok(Err(e)) => {
+                taken.release();
+                return Err(shared.failed_request(e, held, writes));
+            }
+            // A statement stopped in its grace still gives the server's answer if it ends in
+            // the grace left; past it, the stop is returned as it was.
             Err(stop) => {
-                if abandon {
-                    shared.put_idle(None);
-                } else {
-                    shared.end(End::Ended(DROPPED));
-                }
-                return Err(stop);
+                let stop_as = Stop::of(&stop);
+                let (cursor, left) = taken.stopped(stop, abandon).await?;
+                budget = Some(left);
+                (cursor, Some(stop_as))
             }
         };
         let mut stream = LibsqlStream {
@@ -1310,6 +1398,7 @@ impl Driver for LibsqlDriver {
             held_row: None,
             parked: false,
             budget,
+            stop_as,
             failed: None,
             outcome: None,
         };

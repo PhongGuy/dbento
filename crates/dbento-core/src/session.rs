@@ -809,11 +809,10 @@ impl ExecuteError {
 }
 
 /// What a stopped libSQL statement did to the session: true of both the drop exception and the rest.
-const LIBSQL_DROP_TAIL: &str = "the request was dropped, which stops the statement on the server; \
-     a read outside a transaction, or a statement stopped before it was sent, keeps the session; \
-     anything else ended it: an open transaction \
-     is rolled back, while statements that already finished outside a transaction keep their \
-     changes";
+const LIBSQL_DROP_TAIL: &str = "closing the request stops a statement still running on the \
+     server; a read outside a transaction, or a statement stopped before it was sent, keeps the \
+     session; anything else ended it: an open transaction is rolled back, while statements that \
+     already finished outside a transaction keep their changes";
 
 /// How long settling may spend on a truncated, dropped or abandoned result.
 pub(crate) const DRAIN_CAP: Duration = Duration::from_secs(10);
@@ -3353,7 +3352,10 @@ mod tests {
         ] {
             let m = e.message_for(Engine::Libsql);
             assert!(m.starts_with(&e.to_string()), "{m}");
-            assert!(m.contains("stops the statement on the server"), "{m}");
+            assert!(
+                m.contains("closing the request stops a statement still running on the server"),
+                "{m}"
+            );
             assert!(
                 m.contains(
                     "a read outside a transaction, or a statement stopped before it was sent, keeps the session"
