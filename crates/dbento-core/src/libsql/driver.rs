@@ -367,13 +367,18 @@ impl Shared {
 
     /// A request that failed at the HTTP level: inside a transaction the session ends (an expired
     /// or refused baton is the idle expiry, anything else a broken connection); outside one it
-    /// is the statement's error and the session goes on. `ends`: see `lost`.
-    fn failed_request(&self, e: HttpError, held: bool, ends: bool, writes: Writes) -> ExecuteError {
+    /// is the statement's error and the session goes on.
+    fn failed_request(&self, e: HttpError, held: bool, writes: Writes) -> ExecuteError {
         if held {
-            return self.end_with(lost(&e, ends));
+            return self.end_with(lost(&e));
         }
         self.put_idle(None);
-        let unsure = !matches!(writes, Writes::No) && may_have_arrived(&e);
+        // Past the dial the request may have reached the server, so a write may have committed.
+        let unsure = !matches!(writes, Writes::No)
+            && matches!(
+                e,
+                HttpError::Io { refused: false, .. } | HttpError::Protocol(_)
+            );
         let note = if unsure {
             "; the statement may write, and it may or may not have committed"
         } else {
@@ -567,9 +572,9 @@ impl Shared {
                 self.put_idle(baton);
                 Ok(())
             }
-            Ok(Err(HeadError::Http(e))) if held => Err(self.end_with(lost(&e, !rolls_back_at_cap))),
+            Ok(Err(HeadError::Http(e))) if held => Err(self.end_with(lost(&e))),
             Ok(Err(HeadError::Http(e))) => {
-                let failed = self.failed_request(e, false, false, writes);
+                let failed = self.failed_request(e, false, writes);
                 self.keep_unreported(failed);
                 Ok(())
             }
@@ -602,18 +607,9 @@ impl Shared {
     }
 }
 
-/// Whether the server may have run a request that failed with `e`: past the dial, it may have.
-fn may_have_arrived(e: &HttpError) -> bool {
-    matches!(
-        e,
-        HttpError::Io { refused: false, .. } | HttpError::Protocol(_)
-    )
-}
-
 /// Whether a failed request on a held baton met the server's idle expiry, another refusal by
-/// status, or a broken connection. One that `ends` the transaction may have committed it before
-/// the connection broke.
-fn lost(e: &HttpError, ends: bool) -> End {
+/// status, or a broken connection.
+fn lost(e: &HttpError) -> End {
     match e {
         HttpError::Status {
             status: 400,
@@ -626,7 +622,6 @@ fn lost(e: &HttpError, ends: bool) -> End {
             End::Ended(EXPIRED)
         }
         HttpError::Status { status, .. } => End::Refused(*status),
-        _ if ends && may_have_arrived(e) => End::Ended(UNCONFIRMED),
         HttpError::Io { .. } | HttpError::Tls(_) | HttpError::Protocol(_) => End::Ended(BROKE),
     }
 }
@@ -766,9 +761,8 @@ impl<'a> Taken<'a> {
             }
             Err(HeadError::Http(e)) => {
                 let (held, writes) = (self.held(), self.writes);
-                let ends = !self.rolls_back_at_cap;
                 self.release();
-                Err(shared.failed_request(e, held, ends, writes))
+                Err(shared.failed_request(e, held, writes))
             }
         }
     }
@@ -1357,7 +1351,7 @@ impl LibsqlDriver {
             }
             Err(e) => {
                 taken.release();
-                return Err(shared.failed_request(e, held, false, Writes::No));
+                return Err(shared.failed_request(e, held, Writes::No));
             }
         };
         let plan = |row: Vec<Cell>| -> Result<(i64, i64, i64, String), IntrospectError> {
@@ -1473,16 +1467,11 @@ impl Driver for LibsqlDriver {
             }
             Err(e) if held => {
                 taken.release();
-                return Some(Err(script.shared.end_with(lost(&e, false))));
+                return Some(Err(script.shared.end_with(lost(&e))));
             }
             Err(e) if read_only => {
                 taken.release();
-                return Some(Err(script.shared.failed_request(
-                    e,
-                    false,
-                    false,
-                    Writes::No,
-                )));
+                return Some(Err(script.shared.failed_request(e, false, Writes::No)));
             }
             Err(_) => {
                 taken.put(None);
@@ -1554,7 +1543,7 @@ impl Driver for LibsqlDriver {
             }
             Ok(Err(e)) => {
                 taken.release();
-                return Err(shared.failed_request(e, held, ends, writes));
+                return Err(shared.failed_request(e, held, writes));
             }
             // A statement stopped in its grace still gives the server's answer if it ends in
             // the grace left; past it, the stop is returned as it was.
