@@ -381,7 +381,23 @@ fn the_total_pause_keeps_its_sentence_at_the_middle_level(cx: &mut TestAppContex
     to_the_middle_level(cx, &o);
     let label = label_of(cx, o.win, "auto-load-paused").unwrap_or_default();
     assert!(label.contains("of the 1 byte limit"), "{label}");
+    shows_whole(cx, &o);
     assert!(has_tip(cx, &o, "auto-load-paused"));
+}
+
+/// Asserts the pause note is laid out uncut inside the footer's items and the footer.
+#[track_caller]
+fn shows_whole(cx: &mut TestAppContext, o: &Opened) {
+    let footer = bounds_of(cx, o, "result-footer").unwrap();
+    let items = bounds_of(cx, o, "footer-items").unwrap();
+    let note = bounds_of(cx, o, "auto-load-paused").expect("the pause note");
+    let shown = note.intersect(&items).intersect(&footer);
+    assert!(
+        note.size.width > px(20.)
+            && shown.size.width >= note.size.width - px(0.5)
+            && shown.size.height >= note.size.height - px(0.5),
+        "the note {note:?} is cut: items {items:?}, footer {footer:?}"
+    );
 }
 
 #[gpui_kit::test]
@@ -392,6 +408,7 @@ fn a_per_result_pause_has_a_tooltip_at_the_middle_level(cx: &mut TestAppContext)
         cx.notify();
     });
     to_the_middle_level(cx, &o);
+    shows_whole(cx, &o);
     assert!(has_tip(cx, &o, "auto-load-paused"));
 }
 

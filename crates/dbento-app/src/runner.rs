@@ -1677,6 +1677,12 @@ impl Ctx<'_> {
     }
 }
 
+/// Whether a statement starting in `state` runs inside a transaction block: a failed block is
+/// still one, while an engine that tracks no state is not.
+fn in_block(state: TxnState) -> bool {
+    matches!(state, TxnState::Open | TxnState::Failed)
+}
+
 /// Runs the statements of `sql` in order, as `dbento run` does: any error ends the script.
 /// On a writable session an unguarded write waits for `Confirm` or `Skip`. Earlier
 /// statements stream to their end; the last one parks and is pulled on demand. Also reports
@@ -1775,10 +1781,7 @@ async fn run_script(
         };
         // A statement that commits the open block implicitly asks whatever Run all said, since
         // the block's earlier statements would commit with it.
-        let open = matches!(
-            pending.transaction_state(),
-            TxnState::Open | TxnState::Failed
-        );
+        let open = in_block(pending.transaction_state());
         let commits_open = (pending.classification().implicit_commit && open)
             .then(|| lock(cx.txn).open_statements())
             .filter(|n| *n > 0);
@@ -2659,6 +2662,21 @@ mod tests {
             untrusted_file: false,
         };
         (dir, spec)
+    }
+
+    // A failed block arises only where a read cannot stream in it (Postgres and DuckDB refuse
+    // every statement there), save SQL Server's doomed transaction, which no local test opens.
+    #[test]
+    fn a_failed_block_counts_as_open_and_an_untracked_state_does_not() {
+        use dbento_core::TxnState;
+        for (state, open) in [
+            (TxnState::Open, true),
+            (TxnState::Failed, true),
+            (TxnState::Idle, false),
+            (TxnState::Unknown, false),
+        ] {
+            assert_eq!(super::in_block(state), open, "{state:?}");
+        }
     }
 
     /// One event slot, so the runner blocks on every send the test has not read yet.
