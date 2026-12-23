@@ -5,6 +5,7 @@ use crate::support::{
 use dbento_app::runner::{
     Command, Event, RunnerTuning, SessionSlot, StatementEnd, guarded, spawn_tuned,
 };
+use dbento_app::txn::WRITE_UNCONFIRMED;
 use dbento_core::{Unguarded, WriteQuestion};
 use std::sync::Arc;
 use std::time::Duration;
@@ -152,6 +153,58 @@ async fn a_drain_past_the_cap_disconnects() {
     );
     r.send(run_cmd(2, "SELECT 1", Some(10)));
     assert!(matches!(next_event(&ev).await, Event::Connected { .. }));
+}
+
+/// Rows cut by the row limit while their commit still runs: the deferred trigger swallows the
+/// drain cap's cancel, so the session closes before the write is confirmed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_write_that_outlives_the_drain_cap_says_it_may_have_been_saved() {
+    let (db, _dir, spec) = pg_spec("").await;
+    db.admin()
+        .await
+        .batch_execute(
+            "CREATE TABLE t(v text); \
+             CREATE FUNCTION linger() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             DECLARE until timestamptz := clock_timestamp() + interval '16 s'; BEGIN \
+               WHILE clock_timestamp() < until LOOP \
+                 BEGIN PERFORM pg_sleep(0.05); EXCEPTION WHEN query_canceled THEN NULL; END; \
+               END LOOP; \
+               RETURN NULL; END $$; \
+             CREATE CONSTRAINT TRIGGER lingers AFTER INSERT ON t DEFERRABLE INITIALLY DEFERRED \
+             FOR EACH ROW WHEN (NEW.v LIKE 'last%') EXECUTE FUNCTION linger()",
+        )
+        .await
+        .unwrap();
+    let r = spawn_tuned(&here(), spec, tuning());
+    let ev = r.events();
+    r.send(run_cmd(
+        1,
+        "INSERT INTO t SELECT CASE WHEN i = 5 THEN 'last' ELSE '' END || repeat('x', 10000) \
+         FROM generate_series(1, 5) i RETURNING v",
+        Some(1),
+    ));
+    let seen = run_done(&ev, 1).await;
+    let failed = seen
+        .iter()
+        .position(|e| matches!(e, Event::SettleFailed { message } if message == WRITE_UNCONFIRMED));
+    let closed = seen
+        .iter()
+        .position(|e| matches!(e, Event::Disconnected { reason } if reason == WRITE_UNCONFIRMED));
+    assert!(
+        matches!((failed, closed), (Some(f), Some(c)) if f < c),
+        "{seen:?}"
+    );
+    assert!(
+        !has(&seen, |e| matches!(e, Event::StatementDone { stmt: 1, .. })),
+        "no statement past the script's end is blamed: {seen:?}"
+    );
+    assert!(
+        !has(&seen, |e| matches!(
+            e,
+            Event::TransactionLost { .. } | Event::TransactionFailed { .. }
+        )),
+        "{seen:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

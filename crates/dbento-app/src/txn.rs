@@ -23,6 +23,10 @@ pub const SAVE_IN_TXN: &str = "Commit or roll back the transaction before saving
 pub const IDLE_ROLLED_BACK: &str = "The transaction was rolled back after 15 minutes idle.";
 /// Shown when the connection broke during COMMIT.
 pub const COMMIT_UNKNOWN: &str = "The connection broke during COMMIT, so whether it committed is unknown. Check the data before going on.";
+/// Shown when the session closed before the database confirmed a write outside a transaction.
+pub const WRITE_UNCONFIRMED: &str = "The connection closed before the database confirmed the last write, so it may or may not have been saved. Check the data before running it again.";
+/// Shown when the session closed under a statement that may have committed its transaction.
+pub const COMMIT_UNCONFIRMED: &str = "The connection closed while the transaction was being committed, so its changes may or may not have been saved, and the session's settings were reset. Check the data before running them again.";
 /// Shown when Commit finds no open transaction.
 pub const NOTHING_OPEN: &str = "No transaction is open, so there is nothing to commit.";
 /// Why the mode cannot change while a transaction is open.
@@ -73,12 +77,21 @@ fn is_open(state: TxnState) -> bool {
     matches!(state, TxnState::Open | TxnState::Failed)
 }
 
+/// Why the run after a lost transaction is refused once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// This many statements were rolled back with the session.
+    RolledBack(u64),
+    /// The session closed during the commit, so the changes may or may not have been saved.
+    Unconfirmed,
+}
+
 /// The runner's memory of the last report sent, of a block Dbento began that no report shows
 /// yet, of the statements since, and of a lost transaction still owed a refusal.
 #[derive(Debug)]
 pub struct TxnTrack {
     last: TxnReport,
-    refusal: Option<u64>,
+    refusal: Option<Refusal>,
     began: bool,
     unreported: u64,
 }
@@ -142,13 +155,23 @@ impl TxnTrack {
             (was.open() || std::mem::take(&mut self.began)).then_some(was.statements + unreported);
         self.began = false;
         if lost.is_some() {
-            self.refusal = lost;
+            self.refusal = lost.map(Refusal::RolledBack);
         }
         lost
     }
 
+    /// The session died under a statement that may have committed: returns whether a block was
+    /// open, and if so arms one refusal that never claims a rollback.
+    pub fn unconfirmed(&mut self) -> bool {
+        let open = self.lost().is_some();
+        if open {
+            self.refusal = Some(Refusal::Unconfirmed);
+        }
+        open
+    }
+
     /// Takes the armed refusal, once.
-    pub fn take_refusal(&mut self) -> Option<u64> {
+    pub fn take_refusal(&mut self) -> Option<Refusal> {
         self.refusal.take()
     }
 

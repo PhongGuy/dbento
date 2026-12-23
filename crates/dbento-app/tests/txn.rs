@@ -2,8 +2,8 @@
 //! session refuses, the idle clock, and the words the tab shows.
 use dbento_app::txn::{
     IDLE_ROLLBACK, IDLE_WARNING, IdleClock, IdleStep, MODE_BROWSE, MODE_READ_ONLY, MYSQL_DDL_HINT,
-    MYSQL_LOCK_TABLES, TabTxn, TxnOutcome, TxnReport, TxnTrack, commits_text, elapsed_text,
-    ended_text, indicator_text, lost_text, mode_blocked, mode_tip,
+    MYSQL_LOCK_TABLES, Refusal, TabTxn, TxnOutcome, TxnReport, TxnTrack, commits_text,
+    elapsed_text, ended_text, indicator_text, lost_text, mode_blocked, mode_tip,
 };
 use dbento_core::{Engine, TransactionMode, TxnState};
 use std::time::{Duration, SystemTime};
@@ -61,7 +61,7 @@ fn a_lost_session_with_dbentos_unreported_begin_refuses_one_run() {
     t.began();
     t.executing();
     assert_eq!(t.lost(), Some(1), "the cut statement went with the session");
-    assert_eq!(t.take_refusal(), Some(1));
+    assert_eq!(t.take_refusal(), Some(Refusal::RolledBack(1)));
     assert_eq!(t.lost(), None, "a loss clears what Dbento began");
     t.began();
     t.observe(TxnState::Idle, 0, at(0));
@@ -98,10 +98,29 @@ fn a_lost_open_or_failed_session_refuses_exactly_one_run() {
     t.observe(TxnState::Open, 3, at(0));
     assert_eq!(t.lost(), Some(3));
     assert_eq!(t.last(), TxnReport::IDLE);
-    assert_eq!(t.take_refusal(), Some(3));
+    assert_eq!(t.take_refusal(), Some(Refusal::RolledBack(3)));
     assert_eq!(t.take_refusal(), None);
     t.observe(TxnState::Failed, 1, at(5));
     assert_eq!(t.lost(), Some(1));
+}
+
+#[test]
+fn an_unconfirmed_commit_refuses_one_run_without_claiming_a_rollback() {
+    let mut t = TxnTrack::default();
+    assert!(!t.unconfirmed(), "nothing was open");
+    assert_eq!(t.take_refusal(), None);
+    t.observe(TxnState::Open, 3, at(0));
+    assert!(t.unconfirmed());
+    assert_eq!(t.last(), TxnReport::IDLE);
+    assert_eq!(t.take_refusal(), Some(Refusal::Unconfirmed));
+    assert_eq!(t.take_refusal(), None);
+    t.began();
+    t.executing();
+    assert!(t.unconfirmed(), "Dbento's own unreported begin counts");
+    assert_eq!(t.take_refusal(), Some(Refusal::Unconfirmed));
+    t.observe(TxnState::Open, 2, at(5));
+    assert_eq!(t.lost(), Some(2));
+    assert_eq!(t.take_refusal(), Some(Refusal::RolledBack(2)));
 }
 
 #[test]
