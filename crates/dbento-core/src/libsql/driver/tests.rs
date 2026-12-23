@@ -1006,13 +1006,171 @@ async fn a_late_head_and_a_stalled_body_share_one_drain_cap() {
     let settled = s.settle().await;
     let took = started.elapsed();
     assert!(
-        matches!(settled, Err(ExecuteError::StoppedAtDrainCap)),
-        "the body never ended: {settled:?}"
+        matches!(settled, Err(ExecuteError::SessionClosed)),
+        "an autocommit write may have committed, so its fate is unknown: {settled:?}"
     );
     assert!(
         took < Duration::from_millis(1400),
         "one cap, not two: {took:?}"
     );
+    let (_, next) = read(&mut s, "SELECT 1").await;
+    assert!(matches!(next, Err(ExecuteError::SessionClosed)), "{next:?}");
+}
+
+/// A cursor reply that sends `lines` and then stalls past any drain cap.
+fn stalled(lines: &[&str]) -> Parts {
+    let mut parts = at_once(chunked(lines, false));
+    parts.push((Duration::from_secs(10), b"0\r\n\r\n".to_vec()));
+    parts
+}
+
+/// `hrana` with `before` as its first cursor replies and `stall` for the one after them.
+fn hrana_then(
+    before: Vec<Vec<u8>>,
+    autocommit: Vec<bool>,
+    stall: Parts,
+) -> impl Fn(&str, &Value) -> Parts + Send + Sync + 'static {
+    let at = before.len();
+    let stall = Mutex::new(Some(stall));
+    let cursors = AtomicUsize::new(0);
+    let inner = hrana(before, autocommit);
+    move |path, body| {
+        if path.ends_with("/v3/cursor")
+            && cursors.fetch_add(1, Ordering::SeqCst) == at
+            && let Some(parts) = stall.lock().unwrap().take()
+        {
+            return parts;
+        }
+        inner(path, body)
+    }
+}
+
+/// A session at a 200 ms drain cap whose next cursor stalls after `lines`; inside a
+/// transaction when `held`.
+async fn stalling_session(lines: &[&str], held: bool) -> (Routed, Session) {
+    let (before, autocommit) = if held {
+        (vec![ending_reply("c1")], vec![false])
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let server = routed(hrana_then(before, autocommit, stalled(lines))).await;
+    let mut s = drained_session(&server, Duration::from_millis(200)).await;
+    if held {
+        read(&mut s, "BEGIN").await.1.unwrap();
+    }
+    (server, s)
+}
+
+/// Owes `sql`, whose body stalls after its columns, and settles it past the cap; later calls
+/// then answer `SessionClosed` whatever the cap said.
+async fn owed_past_the_cap(sql: &str, held: bool) -> Result<(), ExecuteError> {
+    let head = head("c9");
+    let (_server, mut s) = stalling_session(&[head.as_str(), BEGIN_NONE], held).await;
+    owe_write(&mut s, sql).await;
+    let settled = s.settle().await;
+    let (_, next) = read(&mut s, "SELECT 1").await;
+    assert!(matches!(next, Err(ExecuteError::SessionClosed)), "{next:?}");
+    settled
+}
+
+#[tokio::test]
+async fn an_owed_autocommit_write_past_the_cap_closes_the_session_its_fate_unknown() {
+    let settled = owed_past_the_cap(FAILED_WRITE, false).await;
+    assert!(
+        matches!(settled, Err(ExecuteError::SessionClosed)),
+        "{settled:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_owed_write_inside_a_transaction_past_the_cap_is_rolled_back() {
+    let settled = owed_past_the_cap(FAILED_WRITE, true).await;
+    assert!(
+        matches!(settled, Err(ExecuteError::StoppedAtDrainCap)),
+        "{settled:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_statement_that_ends_the_transaction_past_the_cap_closes_the_session() {
+    for sql in ["/* c */ COMMIT", "end", "RELEASE sp"] {
+        let settled = owed_past_the_cap(sql, true).await;
+        assert!(
+            matches!(settled, Err(ExecuteError::SessionClosed)),
+            "{sql}: {settled:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_rollback_past_the_cap_is_rolled_back() {
+    let settled = owed_past_the_cap("ROLLBACK", true).await;
+    assert!(
+        matches!(settled, Err(ExecuteError::StoppedAtDrainCap)),
+        "{settled:?}"
+    );
+}
+
+/// Runs a write with RETURNING under a one-row `Drain` limit, its body stalling after two rows.
+async fn truncated_past_the_cap(held: bool) -> Result<(), ExecuteError> {
+    let head = head("c9");
+    let (_server, mut s) = stalling_session(&[head.as_str(), BEGIN, ROW, ROW], held).await;
+    let end = {
+        let mut script = s.script("INSERT INTO t VALUES (1) RETURNING x");
+        let p = script.next().await.unwrap().unwrap();
+        let mut stream = p.execute(limited(1, OnTruncate::Drain)).await.unwrap();
+        loop {
+            match stream.next_batch().await {
+                Ok(Some(_)) => {}
+                Ok(None) => break Ok(()),
+                Err(e) => break Err(e),
+            }
+        }
+    };
+    let (_, next) = read(&mut s, "SELECT 1").await;
+    assert!(matches!(next, Err(ExecuteError::SessionClosed)), "{next:?}");
+    end
+}
+
+#[tokio::test]
+async fn a_truncated_autocommit_write_past_the_cap_closes_the_session_its_fate_unknown() {
+    let end = truncated_past_the_cap(false).await;
+    assert!(matches!(end, Err(ExecuteError::SessionClosed)), "{end:?}");
+}
+
+#[tokio::test]
+async fn a_truncated_write_inside_a_transaction_past_the_cap_is_rolled_back() {
+    let end = truncated_past_the_cap(true).await;
+    assert!(
+        matches!(end, Err(ExecuteError::StoppedAtDrainCap)),
+        "{end:?}"
+    );
+}
+
+use super::ends_transaction;
+
+#[test]
+fn only_commit_end_and_release_end_the_transaction() {
+    for sql in [
+        "COMMIT",
+        "commit transaction",
+        "END",
+        "End Transaction",
+        "RELEASE",
+        "RELEASE SAVEPOINT x",
+        "-- note\n/* c */ commit",
+    ] {
+        assert!(ends_transaction(sql), "{sql}");
+    }
+    for sql in [
+        "ROLLBACK",
+        "BEGIN",
+        "SELECT 1",
+        "SAVEPOINT x",
+        "INSERT INTO t VALUES (1)",
+    ] {
+        assert!(!ends_transaction(sql), "{sql}");
+    }
 }
 
 #[tokio::test]
@@ -1606,4 +1764,164 @@ async fn sqld_a_slow_write_unanswered_past_the_grace_is_stopped_on_the_server() 
     // Lets a statement that sqld ran on past the socket close reach its end before the count.
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(sqld_rows(&server, "grace_slow").await, 0);
+}
+
+/// A loopback proxy to sqld for `upstream`. Once `armed`, the next answer carrying a
+/// `step_begin` is let through up to that entry and then held for good, so the statement's end
+/// never reaches the client; the proxy disarms itself.
+async fn step_holding_proxy(upstream: &str, armed: Arc<AtomicBool>) -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = upstream.trim_start_matches("http://").to_owned();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let upstream = upstream.clone();
+            let armed = Arc::clone(&armed);
+            tokio::spawn(async move {
+                let server = tokio::net::TcpStream::connect(upstream).await.unwrap();
+                let (mut client_read, mut client_write) = client.into_split();
+                let (mut server_read, mut server_write) = server.into_split();
+                let up = tokio::io::copy(&mut client_read, &mut server_write);
+                let down = async {
+                    let mut buffer = vec![0u8; 64 * 1024];
+                    while let Ok(read @ 1..) = server_read.read(&mut buffer).await {
+                        let chunk = &buffer[..read];
+                        // The entry's chunk ends in its line feed and the chunk's own CRLF.
+                        let cut = armed.load(Ordering::SeqCst).then(|| {
+                            let text = String::from_utf8_lossy(chunk);
+                            let at = text.find("\"step_begin\"")?;
+                            text[at..].find("\n\r\n").map(|end| at + end + 3)
+                        });
+                        if let Some(Some(cut)) = cut {
+                            armed.store(false, Ordering::SeqCst);
+                            let _ = client_write.write_all(&chunk[..cut]).await;
+                            std::future::pending::<()>().await;
+                        }
+                        if client_write.write_all(chunk).await.is_err() {
+                            return;
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = up => {}
+                    () = down => {}
+                }
+            });
+        }
+    });
+    url
+}
+
+/// A fresh table `table` on a shared sqld, and a session to it at a 300 ms drain cap through a
+/// step-holding proxy.
+async fn sqld_behind_step_hold(
+    table: &str,
+) -> (dbento_testkit::LibsqlServer, Arc<AtomicBool>, Session) {
+    let server = dbento_testkit::libsql_server().await;
+    let create = format!("CREATE TABLE {table}(x)");
+    server
+        .run(&[&format!("DROP TABLE IF EXISTS {table}"), &create])
+        .await;
+    let armed = Arc::new(AtomicBool::new(false));
+    let url = step_holding_proxy(server.url(), Arc::clone(&armed)).await;
+    let s = sqld_session(&server, &url, None, Some(Duration::from_millis(300))).await;
+    (server, armed, s)
+}
+
+/// Executes `sql` with the proxy armed, so its end is held, waits until `table` shows `rows`
+/// rows to a fresh session (the statement finished on the server), then drops the stream and
+/// settles it past the cap.
+async fn sqld_settled_with_its_end_held(
+    server: &dbento_testkit::LibsqlServer,
+    armed: &AtomicBool,
+    s: &mut Session,
+    (sql, table, rows): (&str, &str, usize),
+) -> Result<(), ExecuteError> {
+    {
+        let mut script = s.script(sql);
+        let p = script.next().await.unwrap().unwrap();
+        armed.store(true, Ordering::SeqCst);
+        let stream = p
+            .execute(Limits::default())
+            .await
+            .expect("the head arrives");
+        let finished = tokio::time::timeout(Duration::from_secs(30), async {
+            while sqld_rows(server, table).await != rows {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        assert!(finished.is_ok(), "the statement finishes on the server");
+        drop(stream);
+    }
+    s.settle().await
+}
+
+/// The rows of `table` other than the lock probe's own 99.
+async fn sqld_rows_but_the_probe(server: &dbento_testkit::LibsqlServer, table: &str) -> usize {
+    let mut s = sqld_session(server, server.url(), None, None).await;
+    let sql = format!("SELECT x FROM {table} WHERE x <> 99");
+    let (rows, end) = read(&mut s, &sql).await;
+    end.unwrap();
+    let _ = s.close().await;
+    rows
+}
+
+#[tokio::test]
+async fn sqld_an_autocommit_write_that_committed_with_its_end_held_closes_the_session() {
+    let (server, armed, mut s) = sqld_behind_step_hold("cap_committed").await;
+    let sql = slow_insert("cap_committed");
+    let settled =
+        sqld_settled_with_its_end_held(&server, &armed, &mut s, (&sql, "cap_committed", 1)).await;
+    assert!(
+        matches!(settled, Err(ExecuteError::SessionClosed)),
+        "the write committed, so it was not stopped: {settled:?}"
+    );
+    let (_, next) = read(&mut s, "SELECT 1").await;
+    assert!(matches!(next, Err(ExecuteError::SessionClosed)), "{next:?}");
+    assert_eq!(sqld_rows(&server, "cap_committed").await, 1);
+}
+
+#[tokio::test]
+async fn sqld_a_write_inside_a_transaction_past_the_cap_is_rolled_back() {
+    let (server, hold, mut s) = sqld_behind_proxy("cap_held", None).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    let sql = slow_insert("cap_held");
+    let settled = {
+        let mut script = s.script(&sql);
+        let p = script.next().await.unwrap().unwrap();
+        let stream = p
+            .execute(Limits::default())
+            .await
+            .expect("the head arrives");
+        hold.store(true, Ordering::SeqCst);
+        drop(stream);
+        s.settle().await
+    };
+    hold.store(false, Ordering::SeqCst);
+    assert!(
+        matches!(settled, Err(ExecuteError::StoppedAtDrainCap)),
+        "{settled:?}"
+    );
+    let lock = sqld_write_lock_free(&server, "cap_held").await;
+    assert!(lock.starts_with("Ok(Ok"), "the write lock is free: {lock}");
+    assert_eq!(sqld_rows_but_the_probe(&server, "cap_held").await, 0);
+}
+
+#[tokio::test]
+async fn sqld_a_commit_whose_answer_is_held_past_the_cap_closes_the_session() {
+    let (server, armed, mut s) = sqld_behind_step_hold("cap_commit").await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    read(&mut s, "INSERT INTO cap_commit VALUES (1)")
+        .await
+        .1
+        .unwrap();
+    let settled =
+        sqld_settled_with_its_end_held(&server, &armed, &mut s, ("COMMIT", "cap_commit", 1)).await;
+    assert!(
+        matches!(settled, Err(ExecuteError::SessionClosed)),
+        "the commit went through, so nothing was rolled back: {settled:?}"
+    );
+    assert_eq!(sqld_rows(&server, "cap_commit").await, 1);
 }

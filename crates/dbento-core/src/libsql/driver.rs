@@ -52,6 +52,25 @@ pub(crate) fn abandons_at_once(writes: Writes, baton_held: bool) -> bool {
     matches!(writes, Writes::No) && !baton_held
 }
 
+/// Whether `sql` leads with COMMIT, END or RELEASE, which may commit the open transaction.
+/// A false positive only costs the more cautious answer at the drain cap.
+pub(crate) fn ends_transaction(sql: &str) -> bool {
+    let keyword = leading_keyword(sql);
+    ["COMMIT", "END", "RELEASE"]
+        .iter()
+        .any(|k| keyword.eq_ignore_ascii_case(k))
+}
+
+/// What a drain stopped at its cap says. Only a statement inside a transaction it does not end
+/// is surely rolled back; any other may have committed, so the session closes, its fate unknown.
+fn capped(rolls_back_at_cap: bool) -> ExecuteError {
+    if rolls_back_at_cap {
+        ExecuteError::StoppedAtDrainCap
+    } else {
+        ExecuteError::SessionClosed
+    }
+}
+
 /// In a read-only session, before anything is sent: a leading ATTACH, DETACH or PRAGMA is a
 /// `ReadOnlyViolation`. PRAGMA's message points at the `pragma_<name>()` table function, named
 /// from the identifier after PRAGMA (and an optional `schema.`) when one follows.
@@ -135,6 +154,8 @@ pub(crate) enum State {
     Owed {
         cursor: Box<Cursor>,
         held: bool,
+        /// `held` and its statement does not end the transaction: see `capped`.
+        rolls_back_at_cap: bool,
     },
     /// A call that may write was dropped after its request went out and before its response
     /// head: the head waits here for the next call or `settle`.
@@ -148,13 +169,18 @@ pub(crate) struct Sent {
     /// The baton it was sent on, put back only if the request never left.
     baton: Option<String>,
     writes: Writes,
+    rolls_back_at_cap: bool,
 }
 
 /// What a call found when it took the session: the idle baton, or a cursor or sent head it must
 /// settle first.
 pub(crate) enum Took {
     Baton(Option<String>),
-    Owed { cursor: Box<Cursor>, held: bool },
+    Owed {
+        cursor: Box<Cursor>,
+        held: bool,
+        rolls_back_at_cap: bool,
+    },
     Sent(Sent),
 }
 
@@ -228,7 +254,15 @@ impl Shared {
         let mut state = self.state();
         match std::mem::replace(&mut *state, State::Streaming) {
             State::Idle { baton } => Ok(Took::Baton(baton)),
-            State::Owed { cursor, held } => Ok(Took::Owed { cursor, held }),
+            State::Owed {
+                cursor,
+                held,
+                rolls_back_at_cap,
+            } => Ok(Took::Owed {
+                cursor,
+                held,
+                rolls_back_at_cap,
+            }),
             State::Sent(sent) => Ok(Took::Sent(sent)),
             State::Ended(end) => {
                 *state = State::Ended(end);
@@ -256,10 +290,16 @@ impl Shared {
     }
 
     /// Leaves `Streaming` for `Owed`; once ended the cursor is dropped, closing its socket.
-    fn owe(&self, cursor: Box<Cursor>, held: bool) {
+    fn owe(&self, cursor: Box<Cursor>, held: bool, rolls_back_at_cap: bool) {
         let mut state = self.state();
         match *state {
-            State::Streaming => *state = State::Owed { cursor, held },
+            State::Streaming => {
+                *state = State::Owed {
+                    cursor,
+                    held,
+                    rolls_back_at_cap,
+                };
+            }
             State::Idle { .. } | State::Owed { .. } | State::Sent(_) | State::Ended(_) => {}
         }
     }
@@ -277,7 +317,15 @@ impl Shared {
     fn take_owed(&self) -> Option<Took> {
         let mut state = self.state();
         match std::mem::replace(&mut *state, State::Streaming) {
-            State::Owed { cursor, held } => Some(Took::Owed { cursor, held }),
+            State::Owed {
+                cursor,
+                held,
+                rolls_back_at_cap,
+            } => Some(Took::Owed {
+                cursor,
+                held,
+                rolls_back_at_cap,
+            }),
             State::Sent(sent) => Some(Took::Sent(sent)),
             other @ (State::Idle { .. } | State::Streaming | State::Ended(_)) => {
                 *state = other;
@@ -433,6 +481,7 @@ impl Shared {
         self: &Arc<Self>,
         cursor: Cursor,
         held: bool,
+        rolls_back_at_cap: bool,
         bound: Duration,
     ) -> Result<(), ExecuteError> {
         match self.drain(cursor, held, bound).await {
@@ -443,7 +492,7 @@ impl Shared {
                 checked
             }
             Drained::Cut => Err(End::Ended(DROPPED).error()),
-            Drained::Capped => Err(ExecuteError::StoppedAtDrainCap),
+            Drained::Capped => Err(capped(rolls_back_at_cap)),
         }
     }
 
@@ -454,7 +503,14 @@ impl Shared {
                 self.put_idle(baton);
                 Ok(())
             }
-            Took::Owed { cursor, held } => self.settle_owed(*cursor, held, self.drain).await,
+            Took::Owed {
+                cursor,
+                held,
+                rolls_back_at_cap,
+            } => {
+                self.settle_owed(*cursor, held, rolls_back_at_cap, self.drain)
+                    .await
+            }
             Took::Sent(sent) => self.settle_sent(sent).await,
         }
     }
@@ -472,7 +528,13 @@ impl Shared {
             return Ok(());
         };
         let answer = tokio::time::timeout(self.drain, head).await;
-        let Some(Sent { baton, writes, .. }) = waiting.sent.take() else {
+        let Some(Sent {
+            baton,
+            writes,
+            rolls_back_at_cap,
+            ..
+        }) = waiting.sent.take()
+        else {
             return Ok(());
         };
         let held = baton.is_some();
@@ -480,7 +542,8 @@ impl Shared {
             Err(_) => Err(self.end_with(End::Closed)),
             Ok(Ok(cursor)) => {
                 let left = self.drain.saturating_sub(started.elapsed());
-                self.settle_owed(cursor, held, left).await
+                self.settle_owed(cursor, held, rolls_back_at_cap, left)
+                    .await
             }
             Ok(Err(HeadError::Unsent(_))) => {
                 self.put_idle(baton);
@@ -562,6 +625,8 @@ struct Taken<'a> {
     /// The cursor request in flight, from the moment a connection took it to its head.
     head: Option<Head>,
     writes: Writes,
+    /// Set before the cursor is sent: see `capped`.
+    rolls_back_at_cap: bool,
 }
 
 impl<'a> Taken<'a> {
@@ -575,6 +640,7 @@ impl<'a> Taken<'a> {
                         baton: Some(baton),
                         head: None,
                         writes: Writes::Unknown,
+                        rolls_back_at_cap: false,
                     });
                 }
                 took @ (Took::Owed { .. } | Took::Sent(_)) => shared.settle_took(took).await?,
@@ -689,11 +755,11 @@ impl Drop for Taken<'_> {
                 drop(head);
                 self.shared.put_idle(None);
             } else {
-                let writes = self.writes;
                 self.shared.park_sent(Sent {
                     head,
                     baton,
-                    writes,
+                    writes: self.writes,
+                    rolls_back_at_cap: self.rolls_back_at_cap,
                 });
             }
             return;
@@ -810,6 +876,8 @@ pub(crate) struct LibsqlStream {
     sql: String,
     /// A baton was held when the cursor was sent.
     held: bool,
+    /// See `capped`.
+    rolls_back_at_cap: bool,
     /// `abandons_at_once(writes, held)`.
     abandon: bool,
     columns: Vec<ColumnInfo>,
@@ -1034,7 +1102,7 @@ impl LibsqlStream {
                 rows_delivered: self.rows,
                 began: true,
             }),
-            Drained::Capped => Err(ExecuteError::StoppedAtDrainCap),
+            Drained::Capped => Err(capped(self.rolls_back_at_cap)),
         }
     }
 
@@ -1080,7 +1148,8 @@ impl Drop for LibsqlStream {
             drop(cursor);
             self.shared.put_idle(None);
         } else {
-            self.shared.owe(Box::new(cursor), self.held);
+            self.shared
+                .owe(Box::new(cursor), self.held, self.rolls_back_at_cap);
         }
     }
 }
@@ -1363,6 +1432,8 @@ impl Driver for LibsqlDriver {
         taken.writes = writes;
         let held = taken.held();
         let abandon = abandons_at_once(writes, held);
+        let rolls_back_at_cap = held && !ends_transaction(&sql);
+        taken.rolls_back_at_cap = rolls_back_at_cap;
         let mut budget = shared.timeout;
         let since = Instant::now();
         let sent = guarded(&shared.cancel, budget, taken.cursor(&sql)).await;
@@ -1390,6 +1461,7 @@ impl Driver for LibsqlDriver {
             cursor: Some(cursor),
             sql,
             held,
+            rolls_back_at_cap,
             abandon,
             columns: Vec::new(),
             builder: BatchBuilder::new(0),

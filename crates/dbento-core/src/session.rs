@@ -1798,8 +1798,9 @@ impl Session {
     /// MySQL kills any statement with `KILL QUERY` and always returns `StoppedAtDrainCap`.
     /// For a write whose `execute` was dropped before its first answer, SQLite, DuckDB, SQL
     /// Server and libSQL (before or after its response head) report its failure here once;
-    /// MySQL has closed the connection, and libSQL past the cap before the head closes the
-    /// session, so this returns [`ExecuteError::SessionClosed`], its fate unknown.
+    /// MySQL has closed the connection, and libSQL past the cap, before or after the head,
+    /// closes the session unless inside a transaction the statement does not end, so this
+    /// returns [`ExecuteError::SessionClosed`], its fate unknown.
     /// SurrealDB reports its failure, or the stop that ended it, here once: it stops a dropped
     /// read, and lets a dropped write run on under the cap.
     /// MongoDB runs a dropped, cancelled or timed-out write on in a task and reports its failure
