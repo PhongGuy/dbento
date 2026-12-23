@@ -315,7 +315,7 @@ pub(crate) async fn pin_session(
 ) -> Result<(), ExecuteError> {
     // On Postgres a row locked elsewhere fails the change after five seconds instead of
     // hanging; the session is private to this apply, so a session-level SET is enough.
-    // SQLite waits on the 5000 ms busy timeout its connection already has.
+    // SQLite waits on the driver's busy budget, `sqlite::BUSY_WAIT`.
     if engine == Engine::Postgres {
         session.run_bound("SET lock_timeout = '5s'", &[]).await?;
     }

@@ -212,11 +212,12 @@ fn within_cap(read: io::Result<Vec<u8>>, cap: usize) -> Result<Vec<u8>, OutsideE
 }
 
 /// Stop the program's whole group: TERM, then up to [`TERM_GRACE`] for the program to exit and
-/// the group to empty, then KILL, then reap.
+/// the group to empty, then KILL, then reap. A group that takes no signal falls back to
+/// killing the program alone.
 #[cfg(unix)]
 fn stop(child: &mut Running) {
-    use crate::group::{TERM_GRACE, signal_group};
-    if signal_group(child.id(), "-TERM") {
+    use crate::group::{Delivery, GroupSignal, TERM_GRACE, drain_group, signal_group};
+    if signal_group(child.id(), GroupSignal::Term) == Delivery::Sent {
         let deadline = Instant::now() + TERM_GRACE;
         while Instant::now() < deadline {
             match child.try_wait() {
@@ -231,13 +232,12 @@ fn stop(child: &mut Running) {
             }
         }
         // The program is still unreaped here, so its pid still names the group it leads.
-        if !signal_group(child.id(), "-KILL") {
+        if signal_group(child.id(), GroupSignal::Kill) != Delivery::Sent {
             let _ = child.kill();
         }
         let _ = child.wait();
         return;
     }
-    // Without the `kill` helper only the program itself is killed.
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -264,23 +264,9 @@ fn stop_exited(job: &mut Running) {
 /// for it to empty, then KILL.
 #[cfg(unix)]
 fn stop_exited_group(pgid: u32) {
-    use crate::group::{TERM_GRACE, signal_group};
-    if signal_group(pgid, "-TERM") {
+    use crate::group::{Delivery, GroupSignal, TERM_GRACE, drain_group, signal_group};
+    if signal_group(pgid, GroupSignal::Term) == Delivery::Sent {
         drain_group(pgid, Instant::now() + TERM_GRACE);
-    }
-}
-
-/// Wait until `deadline` for the reaped leader's group to empty, and KILL it only when members
-/// still answer then: once the group is seen empty its id may be reused.
-#[cfg(unix)]
-fn drain_group(pgid: u32, deadline: Instant) {
-    use crate::group::signal_group;
-    while signal_group(pgid, "-0") {
-        if Instant::now() >= deadline {
-            signal_group(pgid, "-KILL");
-            return;
-        }
-        thread::sleep(Duration::from_millis(20));
     }
 }
 

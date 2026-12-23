@@ -733,8 +733,16 @@ async fn settle_owed(
                 abort.abort();
                 return Err(ExecuteError::SessionClosed);
             }
-            stop_at_cap(cancel, abort).await;
-            return Err(ExecuteError::StoppedAtDrainCap);
+            match stop_at_cap(&mut rows, cancel, abort).await {
+                CapEnd::Stopped => return Err(ExecuteError::StoppedAtDrainCap),
+                CapEnd::Unknown => return Err(ExecuteError::SessionClosed),
+                CapEnd::Failed(e) => {
+                    drain_error.get_or_insert_with(|| execute_error(e, cancel, None));
+                }
+                CapEnd::Finished => {}
+            }
+            // The statement ended on its own, so the cap's cancel must land before the close.
+            cancel.spend().await;
         }
     }
     // Taken in the same poll that sends the close, since `batch_execute` sends on first poll.
@@ -760,14 +768,53 @@ async fn settle_owed(
     }
 }
 
-/// Stops a statement that may write and outlasted the drain cap. The cancel lands before the
-/// connection drops, so the statement fails and rolls back instead of running on to commit
-/// unseen by a server that has not yet noticed the client is gone.
-/// A cancel that cannot land is waited on for at most `CANCEL_WAIT`, so this never hangs.
-async fn stop_at_cap(cancel: &PgCancel, abort: &AbortHandle) {
+/// How a statement that outlasted the drain cap ended once the cap's cancel was sent.
+enum CapEnd {
+    /// The server answered the cancel with 57014; the connection is aborted.
+    Stopped,
+    /// The statement failed with another error, so nothing of it was kept.
+    Failed(tokio_postgres::Error),
+    /// The statement ran to its end.
+    Finished,
+    /// No end within `CANCEL_WAIT`, or the connection closed: its fate is unknown and the
+    /// connection is aborted.
+    Unknown,
+}
+
+/// Cancels a statement that may write and outlasted the drain cap, then reads `rows` to its
+/// end for at most `CANCEL_WAIT`, so a stop is reported only once the server confirms it. A
+/// statement that survives the cancel may still commit, so it is never reported stopped.
+async fn stop_at_cap(
+    rows: &mut Pin<Box<SimpleQueryStream>>,
+    cancel: &PgCancel,
+    abort: &AbortHandle,
+) -> CapEnd {
     cancel.cancel();
-    let _ = tokio::time::timeout(CANCEL_WAIT, cancel.spend()).await;
-    abort.abort();
+    // A failure still reads on to ReadyForQuery, so the connection is ready for the next
+    // request; an error with no server behind it repeats forever, so it ends the read.
+    let read = async {
+        let mut failed = None;
+        loop {
+            match rows.next().await {
+                Some(Ok(_)) => {}
+                Some(Err(e)) => match e.as_db_error() {
+                    Some(db) if db.code().code() == "57014" => break CapEnd::Stopped,
+                    Some(_) => {
+                        failed.get_or_insert(e);
+                    }
+                    None => break CapEnd::Unknown,
+                },
+                None => break failed.map_or(CapEnd::Finished, CapEnd::Failed),
+            }
+        }
+    };
+    let end = tokio::time::timeout(CANCEL_WAIT, read)
+        .await
+        .unwrap_or(CapEnd::Unknown);
+    if matches!(end, CapEnd::Stopped | CapEnd::Unknown) {
+        abort.abort();
+    }
+    end
 }
 
 /// True when nothing in a read's reach is volatile. Postgres refuses a write inside a STABLE
@@ -946,7 +993,7 @@ impl Drop for OrphanGuard {
         self.cancel.runtime.spawn(async move {
             let drain = async { while rows.next().await.is_some() {} };
             if tokio::time::timeout(cancel.drain_cap, drain).await.is_err() {
-                stop_at_cap(&cancel, &abort).await;
+                stop_at_cap(&mut rows, &cancel, &abort).await;
             }
         });
     }
@@ -1524,7 +1571,9 @@ impl Driver for PgDriver {
                 Some(Ok(_)) => {}
                 Some(Err(e)) => {
                     stream.rows = None;
-                    return Err(stream.fail(e, false).await);
+                    // A possible write's failure stays owed if this read is dropped mid-wait.
+                    let keep = !stream.abortable;
+                    return Err(stream.fail(e, keep).await);
                 }
             }
         }
@@ -1566,7 +1615,8 @@ impl Driver for PgDriver {
         } = self;
         // Unread rows that cannot write would keep the connection busy until the whole result
         // arrived, so they are aborted. Any other statement may write, so it is drained under
-        // the cap and its failed commit is reported; past the cap it is reported stopped.
+        // the cap and its failed commit is reported; past the cap it is cancelled, and reported
+        // stopped only once the server confirms it.
         let (leftover, mut failure) = {
             let mut o = owed.lock().unwrap_or_else(PoisonError::into_inner);
             (o.leftover.take(), o.unreported.take())
@@ -1595,10 +1645,18 @@ impl Driver for PgDriver {
                     }
                 }
                 None if abortable => connection.abort(),
-                None => {
-                    stop_at_cap(&cancel, &connection.abort_handle()).await;
-                    failure.get_or_insert(ExecuteError::StoppedAtDrainCap);
-                }
+                None => match stop_at_cap(&mut rows, &cancel, &connection.abort_handle()).await {
+                    CapEnd::Stopped => {
+                        failure.get_or_insert(ExecuteError::StoppedAtDrainCap);
+                    }
+                    CapEnd::Unknown => {
+                        failure.get_or_insert(ExecuteError::SessionClosed);
+                    }
+                    CapEnd::Failed(e) => {
+                        failure.get_or_insert(execute_error(e, &cancel, None));
+                    }
+                    CapEnd::Finished => {}
+                },
             }
         }
         drop(client);
