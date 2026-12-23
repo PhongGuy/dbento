@@ -2,7 +2,7 @@
 use crate::support::{MANY, browsing, fixture, init_tokio, spec, wait_real};
 use dbento_app::history::HistoryLog;
 use dbento_app::runner::{RunnerTuning, StatementEnd};
-use dbento_app::tab_model::{CapView, Continuation, Expiry, TabModel};
+use dbento_app::tab_model::{CapView, Continuation, Expiry, Fence, TabModel};
 use dbento_core::{History, HistoryFilter, HistoryOutcome};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use std::time::Duration;
@@ -166,5 +166,29 @@ fn a_script_ended_for_memory_cannot_rerun(cx: &mut TestAppContext) {
             })
         );
         assert!(!m.can_rerun(), "a script never reruns from the footer");
+    });
+}
+
+#[gpui_kit::test]
+fn a_fenced_tab_ended_for_memory_cannot_rerun_until_the_fence_lifts(cx: &mut TestAppContext) {
+    let fx = fixture("", "");
+    init_tokio(cx);
+    let m = cx.new(|_| TabModel::with_tuning(spec(&fx, "lite"), quick_idle()));
+    m.update(cx, |m, cx| {
+        m.set_max_rows(Some(10_000));
+        m.set_total_cap(Some(1));
+        m.run(MANY.into(), cx);
+    });
+    ended(cx, &m);
+    ended_for_memory(cx, &m, 2048);
+    m.update(cx, |m, cx| {
+        assert!(m.can_rerun(), "unfenced, it reruns");
+        m.set_fence(Some(Fence::Gone), cx);
+        assert!(!m.can_rerun(), "the fence keeps it off its old session");
+        let run = m.run_id();
+        assert!(!m.rerun(cx), "the click is refused");
+        assert_eq!(m.run_id(), run, "no new run");
+        m.set_fence(None, cx);
+        assert!(m.can_rerun(), "the lifted fence lets it rerun");
     });
 }
