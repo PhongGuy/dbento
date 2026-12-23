@@ -4,12 +4,14 @@
 use std::borrow::Cow;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::{Align, Placement, Positioner};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Colorize, Theme, ThemeMode, ThemeRegistry, WindowExt as _};
 use gpui_kit::{
-    AnyView, App, AppContext as _, Context, Global, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, Window, WindowAppearance, actions, div, px, rgb,
+    AnyView, App, AppContext as _, Bounds, Context, Element as _, Global, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render, Role,
+    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
+    WindowAppearance, actions, div, px, rgb, size,
 };
 use serde::{Deserialize, Serialize};
 
@@ -267,13 +269,24 @@ pub fn edit_deleted(cx: &App) -> Hsla {
     Theme::global(cx).danger.opacity(EDIT_TINT)
 }
 
-/// A kit tooltip on the raised surface with `radius_lg` and at most 360 px wide.
+/// A kit tooltip on the raised surface with `radius_lg`, at most 360 px wide and kept inside
+/// the window frame.
 pub fn tooltip(text: impl Into<SharedString>, window: &mut Window, cx: &mut App) -> AnyView {
     // The kit puts text in a flex child sized to its content, so the cap goes on our own
     // content (360 less the kit's 8 px side padding) for the text to wrap inside the box.
     let text: SharedString = text.into();
     framed(
-        move |_, _| div().max_w(px(344.)).child(text.clone()),
+        move |window, _| {
+            div()
+                .id("tooltip-text")
+                .role(Role::Label)
+                .accessibility_id("tooltip-text")
+                .aria_value(text.clone())
+                .aria_label(text.clone())
+                .test_support()
+                .max_w(tip_width(window))
+                .child(text.clone())
+        },
         window,
         cx,
     )
@@ -292,7 +305,7 @@ pub fn tooltip_keys(
     };
     let (text, chip) = (text.into(), SharedString::from(chip_keys(&keys)));
     framed(
-        move |_, cx| {
+        move |window, cx| {
             // The cap holds text and chip together, so long text wraps beside the chip
             // instead of pushing it past the frame.
             div()
@@ -301,7 +314,7 @@ pub fn tooltip_keys(
                 .flex()
                 .items_center()
                 .gap_3()
-                .max_w(px(344.))
+                .max_w(tip_width(window))
                 .child(
                     div()
                         .id("tooltip-keys-text")
@@ -320,34 +333,64 @@ pub fn tooltip_keys(
     )
 }
 
-// The kit tooltip with `content`, on `radius_lg` and capped at 360 px.
+/// The widest a tooltip's content may be in a frame `usable` wide: 344 px, or less so the
+/// kit box around it (8 px padding a side) still fits.
+pub fn tip_cap(usable: Pixels) -> Pixels {
+    px(344.).min(usable - px(16.)).max(px(0.))
+}
+
+fn tip_width(window: &Window) -> Pixels {
+    tip_cap(crate::shell::content_size(window).width)
+}
+
+// The kit tooltip with `content`, on `radius_lg` and capped at 360 px, opened at the pointer.
 fn framed<E: IntoElement>(
     content: impl Fn(&mut Window, &mut App) -> E + 'static,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyView {
     let radius = Theme::global(cx).radius_lg;
+    // The kit's own margin would push the box away from the pointer the positioner places it at.
     let tip = Tooltip::element(content)
+        .m_0()
         .rounded(radius)
         .max_w(px(360.))
         .build(window, cx);
-    cx.new(|_| UnderDialogs(tip)).into()
+    let at = window.mouse_position();
+    cx.new(|_| UnderDialogs { tip, at }).into()
 }
 
 // A tooltip that draws nothing while a dialog is open. GPUI keeps a shown tooltip until the
 // pointer moves, so one raised before a dialog opened would otherwise sit on top of it.
-struct UnderDialogs(AnyView);
+struct UnderDialogs {
+    tip: AnyView,
+    at: Point<Pixels>,
+}
 
 impl Render for UnderDialogs {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if window.has_active_dialog(cx) {
             return div().into_any_element();
         }
+        // gpui keeps a tooltip inside the whole viewport, shadow included. The kit positioner is
+        // absolute, so gpui places an empty root, and the box flips and clamps into the frame.
+        let place = Positioner::side(Bounds::new(self.at, size(px(1.), px(1.))))
+            .placement(Placement::Bottom)
+            .align(Align::Start)
+            .margin(px(4.))
+            .child(
+                div()
+                    .id("tooltip-frame")
+                    .role(Role::Group)
+                    .accessibility_id("tooltip-frame")
+                    .test_support()
+                    .child(self.tip.clone()),
+            );
         div()
             .id("tooltip")
             .role(Role::Tooltip)
             .test_support()
-            .child(self.0.clone())
+            .child(place.into_any())
             .into_any_element()
     }
 }

@@ -777,3 +777,301 @@ async fn an_http_status_inside_a_transaction_is_a_refusal_not_a_broken_connectio
         "{end:?}"
     );
 }
+
+use super::EXPIRED;
+use crate::libsql::fake::gated;
+use crate::session::TestBounds;
+use tokio::sync::watch;
+
+const FAILED_WRITE: &str = "INSERT INTO t VALUES (1)";
+
+/// A cursor reply whose statement fails, and one whose statement ends cleanly.
+fn failing_reply(baton: &str) -> Vec<u8> {
+    chunked(&[head(baton).as_str(), BEGIN_NONE, FAILED], true)
+}
+
+fn ending_reply(baton: &str) -> Vec<u8> {
+    chunked(&[head(baton).as_str(), BEGIN_NONE, END], true)
+}
+
+/// A server whose cursor replies wait on the returned gate, closed at first.
+async fn gated_hrana(
+    cursors: Vec<Vec<u8>>,
+    autocommit: Vec<bool>,
+) -> (watch::Sender<bool>, Routed) {
+    let (open, gate) = watch::channel(false);
+    (open, gated(gate, hrana(cursors, autocommit)).await)
+}
+
+async fn drained_session(server: &Routed, drain: Duration) -> Session {
+    let ws = workspace(&server.url);
+    let o = SessionOptions {
+        bounds: TestBounds {
+            drain: Some(drain),
+            ..TestBounds::default()
+        },
+        ..SessionOptions::default()
+    };
+    connect(&ws, ws.declared("t").unwrap(), Some(Secret::new("tok")), o)
+        .await
+        .unwrap()
+}
+
+/// Resolves once the server has seen `n` cursor requests.
+async fn cursors_seen(server: &Routed, n: usize) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while sent(server, "cursor").len() < n {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the cursor request reaches the server");
+}
+
+/// Executes `sql` and drops the call once its cursor request has reached the server, which has
+/// not answered it.
+async fn drop_in_flight(s: &mut Session, server: &Routed, sql: &str) {
+    let before = sent(server, "cursor").len();
+    let mut script = s.script(sql);
+    let p = script.next().await.unwrap().unwrap();
+    let execute = p.execute(Limits::default());
+    tokio::select! {
+        answer = execute => panic!("answered before its head: {:?}", answer.map(|_| ())),
+        () = cursors_seen(server, before + 1) => {}
+    }
+}
+
+#[tokio::test]
+async fn a_write_dropped_before_its_head_that_fails_is_reported_once() {
+    let (open, server) = gated_hrana(vec![failing_reply("c1")], Vec::new()).await;
+    let mut s = session(&server).await;
+    drop_in_flight(&mut s, &server, FAILED_WRITE).await;
+    open.send_replace(true);
+    let settled = s.settle().await;
+    assert!(constraint(&settled), "{settled:?}");
+    s.settle().await.expect("reported once");
+    let (rows, end) = read(&mut s, "SELECT 1").await;
+    assert_eq!(
+        (rows, end.is_ok()),
+        (1, true),
+        "the session goes on: {end:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_write_dropped_before_its_head_that_succeeds_settles_ok_without_a_resend() {
+    let (open, server) = gated_hrana(vec![ending_reply("c1")], Vec::new()).await;
+    let mut s = session(&server).await;
+    drop_in_flight(&mut s, &server, FAILED_WRITE).await;
+    open.send_replace(true);
+    s.settle().await.expect("the write ended cleanly");
+    assert_eq!(
+        sent(&server, "cursor").len(),
+        1,
+        "the request is never sent again"
+    );
+    assert!(
+        sent(&server, "get_autocommit")
+            .iter()
+            .any(|b| b["baton"] == "c1"),
+        "its answer was drained and checked"
+    );
+}
+
+#[tokio::test]
+async fn close_reports_a_write_dropped_before_its_head_that_failed() {
+    let (open, server) = gated_hrana(vec![failing_reply("c1")], Vec::new()).await;
+    let mut s = session(&server).await;
+    drop_in_flight(&mut s, &server, FAILED_WRITE).await;
+    open.send_replace(true);
+    let closed = s.close().await;
+    assert!(constraint(&closed), "{closed:?}");
+}
+
+#[tokio::test]
+async fn the_next_statement_waits_for_a_write_dropped_before_its_head() {
+    let (open, server) = gated_hrana(vec![failing_reply("c1")], Vec::new()).await;
+    let mut s = session(&server).await;
+    drop_in_flight(&mut s, &server, FAILED_WRITE).await;
+    let opener = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let early = sent(&server, "cursor").len();
+        open.send_replace(true);
+        early
+    };
+    let ((rows, end), early) = tokio::join!(read(&mut s, "SELECT 1"), opener);
+    assert_eq!(
+        early, 1,
+        "no cursor goes out while the dropped one is unanswered"
+    );
+    assert_eq!(
+        (rows, end.is_ok()),
+        (1, true),
+        "the next statement runs: {end:?}"
+    );
+    let settled = s.settle().await;
+    assert!(constraint(&settled), "{settled:?}");
+}
+
+#[tokio::test]
+async fn a_held_write_dropped_before_its_head_keeps_the_transaction() {
+    let cursors = vec![ending_reply("c1"), ending_reply("c2")];
+    let (open, server) = gated_hrana(cursors, vec![false, false]).await;
+    open.send_replace(true);
+    let mut s = session(&server).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    open.send_replace(false);
+    drop_in_flight(&mut s, &server, FAILED_WRITE).await;
+    open.send_replace(true);
+    s.settle().await.expect("the transaction goes on");
+    let (rows, end) = read(&mut s, "SELECT 1").await;
+    assert_eq!((rows, end.is_ok()), (1, true), "{end:?}");
+    assert_eq!(
+        sent(&server, "cursor")[2]["baton"],
+        "p3",
+        "the next statement rides the dropped answer's baton"
+    );
+}
+
+#[tokio::test]
+async fn a_held_write_whose_late_head_is_stream_expired_ends_the_session() {
+    let (open, gate) = watch::channel(true);
+    let inner = hrana(vec![ending_reply("c1")], vec![false]);
+    let server = gated(gate, move |path: &str, body: &Value| {
+        if path.ends_with("/v3/cursor") && body["baton"] == "p1" {
+            let expired = r#"{"error":"stream expired","code":"STREAM_EXPIRED"}"#;
+            return at_once(reply(
+                "400 Bad Request",
+                "content-type: application/json\r\n",
+                expired,
+            ));
+        }
+        inner(path, body)
+    })
+    .await;
+    let mut s = session(&server).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    open.send_replace(false);
+    drop_in_flight(&mut s, &server, FAILED_WRITE).await;
+    open.send_replace(true);
+    let settled = s.settle().await;
+    assert!(ended_with(&settled, EXPIRED), "{settled:?}");
+}
+
+#[tokio::test]
+async fn a_read_dropped_before_its_head_settles_at_once() {
+    let (_open, server) = gated_hrana(Vec::new(), Vec::new()).await;
+    let mut s = session(&server).await;
+    drop_in_flight(&mut s, &server, "SELECT x FROM t").await;
+    tokio::time::timeout(Duration::from_secs(1), s.settle())
+        .await
+        .expect("settle does not wait on an abandoned read")
+        .expect("a read writes nothing");
+}
+
+#[tokio::test]
+async fn a_head_that_never_comes_closes_the_session_at_the_drain_cap() {
+    let (_open, server) = gated_hrana(Vec::new(), Vec::new()).await;
+    let mut s = drained_session(&server, Duration::from_millis(200)).await;
+    drop_in_flight(&mut s, &server, FAILED_WRITE).await;
+    let started = Instant::now();
+    let settled = s.settle().await;
+    assert!(
+        matches!(settled, Err(ExecuteError::SessionClosed)),
+        "{settled:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    tokio::time::timeout(Duration::from_secs(1), s.closed())
+        .await
+        .expect("closed() resolves");
+    let (_, next) = read(&mut s, "SELECT 1").await;
+    assert!(matches!(next, Err(ExecuteError::SessionClosed)), "{next:?}");
+}
+
+#[tokio::test]
+async fn a_late_head_and_a_stalled_body_share_one_drain_cap() {
+    let mut late = vec![(
+        Duration::from_millis(600),
+        chunked(&[head("c1").as_str()], false),
+    )];
+    late.push((Duration::from_secs(10), b"0\r\n\r\n".to_vec()));
+    let server = routed(hrana_paced(late)).await;
+    let mut s = drained_session(&server, Duration::from_secs(1)).await;
+    drop_in_flight(&mut s, &server, FAILED_WRITE).await;
+    let started = Instant::now();
+    let settled = s.settle().await;
+    let took = started.elapsed();
+    assert!(
+        matches!(settled, Err(ExecuteError::StoppedAtDrainCap)),
+        "the body never ended: {settled:?}"
+    );
+    assert!(
+        took < Duration::from_millis(1400),
+        "one cap, not two: {took:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_settle_dropped_while_waiting_on_the_head_leaves_it_for_the_next() {
+    let (open, server) = gated_hrana(vec![failing_reply("c1")], Vec::new()).await;
+    let mut s = session(&server).await;
+    drop_in_flight(&mut s, &server, FAILED_WRITE).await;
+    let early = tokio::time::timeout(Duration::from_millis(100), s.settle()).await;
+    assert!(early.is_err(), "the head is still unanswered");
+    open.send_replace(true);
+    let settled = s.settle().await;
+    assert!(constraint(&settled), "{settled:?}");
+}
+
+#[test]
+fn a_write_dropped_outside_the_runtime_is_settled_later() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (open, server) = rt.block_on(gated_hrana(vec![failing_reply("c1")], Vec::new()));
+    let mut s = rt.block_on(session(&server));
+    {
+        let mut script = s.script(FAILED_WRITE);
+        let p = rt.block_on(script.next()).unwrap().unwrap();
+        let mut execute = Box::pin(p.execute(Limits::default()));
+        rt.block_on(async {
+            tokio::select! {
+                answer = &mut execute => panic!("answered: {:?}", answer.map(|_| ())),
+                () = cursors_seen(&server, 1) => {}
+            }
+        });
+        drop(execute);
+    }
+    open.send_replace(true);
+    let settled = rt.block_on(s.settle());
+    assert!(constraint(&settled), "{settled:?}");
+}
+
+#[tokio::test]
+async fn a_write_cancelled_before_its_head_still_ends_the_session() {
+    let (_open, server) = gated_hrana(Vec::new(), Vec::new()).await;
+    let mut s = session(&server).await;
+    let cancel = s.cancel_handle();
+    {
+        let mut script = s.script(FAILED_WRITE);
+        let p = script.next().await.unwrap().unwrap();
+        let mut execute = Box::pin(p.execute(Limits::default()));
+        tokio::select! {
+            answer = &mut execute => panic!("answered: {:?}", answer.map(|_| ())),
+            () = cursors_seen(&server, 1) => {}
+        }
+        cancel.cancel();
+        let stopped = execute.await.err();
+        assert!(
+            matches!(stopped, Some(ExecuteError::Cancelled)),
+            "{stopped:?}"
+        );
+    }
+    let (_, next) = read(&mut s, "SELECT 1").await;
+    assert!(ended_with(&next, DROPPED), "{next:?}");
+}
