@@ -922,6 +922,73 @@ mod mongodb {
         settled(&mut s).await.unwrap();
         closed(s).await.unwrap();
     }
+
+    /// Runs `sql` on `s` while a spawned task cancels after 300 ms; the answer and how long
+    /// the statement took.
+    async fn cancelled_after_300ms(
+        s: &mut Session,
+        sql: &str,
+    ) -> (Result<(), ExecuteError>, Duration) {
+        let handle = s.cancel_handle();
+        let stop = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            handle.cancel();
+        });
+        let started = Instant::now();
+        let r = run(s, sql, Limits::default()).await.remove(0).map(|_| ());
+        let took = started.elapsed();
+        stop.await.unwrap();
+        (r, took)
+    }
+
+    #[tokio::test]
+    async fn cancelling_while_a_dropped_write_drains_answers_cancelled_promptly() {
+        let fx = two_docs(false).await;
+        let mut s = fx.session(Writer, SessionOptions::default()).await;
+        abandon(&mut s, &slow_update(2000)).await;
+        let (r, took) = cancelled_after_300ms(&mut s, "db.w.countDocuments({})").await;
+        assert!(matches!(r, Err(ExecuteError::Cancelled)), "{r:?}");
+        assert!(took < Duration::from_secs(1), "the statement took {took:?}");
+        // The write stayed parked, so the next statement waits for it and then sees its effect.
+        assert_eq!(
+            first_cell(&mut s, "db.w.countDocuments({k: 9})").await,
+            text("2")
+        );
+        settled(&mut s).await.unwrap();
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_write_still_draining_when_cancelled_reports_its_failure_once() {
+        let fx = two_docs(true).await;
+        let mut s = fx.session(Writer, SessionOptions::default()).await;
+        abandon(&mut s, &slow_update(2000)).await;
+        let (r, took) = cancelled_after_300ms(&mut s, "db.w.countDocuments({})").await;
+        assert!(matches!(r, Err(ExecuteError::Cancelled)), "{r:?}");
+        assert!(took < Duration::from_secs(1), "the statement took {took:?}");
+        duplicate_key(settled(&mut s).await);
+        settled(&mut s).await.unwrap();
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_cancel_sent_before_the_next_statement_answers_without_waiting_on_the_drain() {
+        let fx = two_docs(true).await;
+        let mut s = fx.session(Writer, SessionOptions::default()).await;
+        abandon(&mut s, &slow_update(2000)).await;
+        s.cancel_handle().cancel();
+        let started = Instant::now();
+        let r = run(&mut s, "db.w.countDocuments({})", Limits::default())
+            .await
+            .remove(0)
+            .map(|_| ());
+        let took = started.elapsed();
+        assert!(matches!(r, Err(ExecuteError::Cancelled)), "{r:?}");
+        assert!(took < Duration::from_secs(1), "the statement took {took:?}");
+        duplicate_key(settled(&mut s).await);
+        settled(&mut s).await.unwrap();
+        closed(s).await.unwrap();
+    }
 }
 
 #[cfg(feature = "libsql")]
