@@ -392,6 +392,7 @@ fn narrowing_the_strip_keeps_the_active_tab_in_view(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_wheel_scroll_survives_a_repaint_at_the_same_width(cx: &mut TestAppContext) {
     let o = ten_tabs_at_900(cx);
+    let before = bounds(cx, &o, ("tab", 9usize)).left();
     cx.update_window(o.win, |_, w, cx| {
         w.scroll(
             "tab-scroll",
@@ -402,6 +403,10 @@ fn a_wheel_scroll_survives_a_repaint_at_the_same_width(cx: &mut TestAppContext) 
     .unwrap();
     cx.run_until_parked();
     let scrolled = bounds(cx, &o, ("tab", 9usize)).left();
+    assert!(
+        scrolled > before,
+        "the wheel moved the strip: {before:?} -> {scrolled:?}"
+    );
     o.shell.update(cx, |_, cx| cx.notify());
     cx.run_until_parked();
     let after = bounds(cx, &o, ("tab", 9usize)).left();
