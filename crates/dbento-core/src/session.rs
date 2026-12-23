@@ -1797,8 +1797,13 @@ impl Session {
     /// is closed and this returns [`ExecuteError::StoppedAtDrainCap`] for a statement that
     /// may write, or [`ExecuteError::SessionClosed`] as on a session whose connection ended;
     /// MySQL kills any statement with `KILL QUERY` and always returns `StoppedAtDrainCap`.
-    /// On SQLite and DuckDB a write whose `execute` was dropped and that failed before it
-    /// applied reports its error here once.
+    /// For a write whose `execute` was dropped before its first answer, SQLite, DuckDB, SQL
+    /// Server and libSQL past the response head report its failure here once; MySQL has closed
+    /// the connection, so this returns [`ExecuteError::SessionClosed`], its fate unknown.
+    /// SurrealDB reports its failure, or the stop that ended it, here once: it stops a dropped
+    /// read, and lets a dropped write run on under the cap.
+    /// Postgres, MongoDB and libSQL before the head do not yet report it, and SQL
+    /// Server waits on it past the cap.
     /// A caller that runs a second script on a session settles between them, since a stop
     /// kept for a dropped SQL Server script is otherwise answered for the next one.
     pub async fn settle(&mut self) -> Result<(), ExecuteError> {
@@ -2646,6 +2651,7 @@ impl Session {
     /// write and returns [`ExecuteError::StoppedAtDrainCap`]; MySQL kills any statement with
     /// `KILL QUERY` and returns the same; SQLite and DuckDB return the same for a write the cap
     /// stopped, and [`ExecuteError::SessionClosed`] when it does not stop, its fate unknown.
+    /// A write whose `execute` was dropped is reported as [`Session::settle`] reports it.
     pub async fn close(self) -> Result<(), ExecuteError> {
         match self.inner {
             SessionInner::Sqlite(d) => d.close().await,
@@ -2798,7 +2804,8 @@ impl<'a> Pending<'a> {
     /// Runs the statement. An error on its first step comes back here; later errors come
     /// from [`ResultStream::next_batch`]. On SQLite, dropping this future stops a read and
     /// lets a write finish. On SQLite and DuckDB a dropped write's failure before it applied
-    /// is kept for [`Session::settle`] or [`Session::close`].
+    /// is kept for [`Session::settle`] or [`Session::close`]. SurrealDB stops a dropped read
+    /// and keeps a dropped write's failure the same way, the write running on under the cap.
     pub async fn execute(self, limits: Limits) -> Result<ResultStream<'a>, ExecuteError> {
         let (columns, stream) = match &mut *self.script {
             ScriptInner::Sqlite(s) => {

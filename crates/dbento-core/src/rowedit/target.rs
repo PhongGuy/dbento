@@ -235,6 +235,17 @@ impl EditTarget {
         }
     }
 
+    /// A cursor `literal` for key column `name`, collated by its bytes when [`Self::key_term`]
+    /// would be. The collation goes on the literal so a row value of bare columns can still
+    /// search the key index.
+    pub(crate) fn key_value(&self, name: &str, literal: String) -> String {
+        if self.column(name).is_some_and(EditColumn::key_binary) {
+            format!("{literal} COLLATE BINARY")
+        } else {
+            literal
+        }
+    }
+
     /// Key column `name` as a tiebreak of the browse order, in `dir` (`ASC` or `DESC`). SQLite
     /// sorts NULL smallest, so a descending tiebreak on a key that may hold NULL puts NULLs first,
     /// as ascending does, and the continuation past a non-NULL key cannot skip them. A `native`
