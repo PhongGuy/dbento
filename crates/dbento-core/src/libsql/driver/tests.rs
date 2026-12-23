@@ -3030,6 +3030,36 @@ async fn a_commit_whose_describe_a_proxy_refuses_is_rolled_back() {
     );
 }
 
+#[tokio::test]
+async fn an_explain_a_proxy_refuses_inside_a_transaction_is_rolled_back() {
+    for explained in ["SELECT 1", "COMMIT"] {
+        let inner = hrana(vec![ending_reply("c1")], vec![false]);
+        let server = routed(move |path: &str, body: &Value| {
+            if body["requests"][0]["type"] == "execute" && body["baton"] == "p0" {
+                return at_once(gateway_error("502 Bad Gateway"));
+            }
+            inner(path, body)
+        })
+        .await;
+        let mut s = session(&server).await;
+        read(&mut s, "BEGIN").await.1.unwrap();
+        // The builder refuses to explain a COMMIT, but an edited request still reaches the server.
+        let mut request =
+            crate::explain_request(Engine::Libsql, "SELECT 1", crate::ExplainMode::Plan).unwrap();
+        request.statement = explained.to_owned();
+        request.sql = format!("EXPLAIN QUERY PLAN {explained}");
+        let end = s.explain(&request).await.map(|_| ());
+        let why = refused_in_transaction(502);
+        assert!(ended_with(&end, &why), "{explained}: {end:?}");
+        let (_, next) = read(&mut s, "SELECT 1").await;
+        assert!(ended_with(&next, &why), "{explained}: {next:?}");
+        let asked = sent(&server, "execute")
+            .into_iter()
+            .any(|b| b["baton"] == "p0" && b["requests"][0]["stmt"]["sql"] == request.sql.as_str());
+        assert!(asked, "{explained}: the explain went out on the held baton");
+    }
+}
+
 #[test]
 fn a_failure_on_a_held_baton_promises_the_rollback_only_where_it_is_sure() {
     use super::End::{Ended, Refused, Unconfirmed};
@@ -3073,10 +3103,12 @@ fn a_failure_on_a_held_baton_promises_the_rollback_only_where_it_is_sure() {
             Ended(EXPIRED),
         ),
     ];
-    for code in [400, 401, 403, 404, 405, 413, 429] {
+    for code in [400, 401] {
         rows.push((status(code, "no"), Refused(code), Refused(code)));
     }
-    for code in [302, 408, 418, 499, 500, 502, 503, 504, 520] {
+    for code in [
+        302, 403, 404, 405, 408, 413, 418, 429, 499, 500, 502, 503, 504, 520,
+    ] {
         rows.push((status(code, "no"), Unconfirmed(code), Refused(code)));
     }
     for (e, may_commit, cannot) in rows {

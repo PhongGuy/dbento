@@ -639,10 +639,10 @@ fn lost(e: &HttpError, may_commit: bool) -> End {
     }
 }
 
-/// Whether `status` refuses a request before its statement runs. Any other may come from a proxy
-/// that had already passed the request on.
+/// Whether `status` is one sqld refuses a cursor request with before it runs anything. Any other
+/// may come from a proxy that had already passed the request on.
 fn refuses_unrun(status: u16) -> bool {
-    matches!(status, 400 | 401 | 403 | 404 | 405 | 413 | 429)
+    matches!(status, 400 | 401)
 }
 
 /// Why a cursor request gave no cursor, and whether a connection had taken it.
