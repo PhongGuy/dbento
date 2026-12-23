@@ -1857,7 +1857,7 @@ impl Session {
     /// SQL Server waits on it past the cap.
     /// A caller that runs a second script on a session settles between them, since a stop
     /// kept for a dropped SQL Server script is otherwise answered for the next one.
-    /// A `SessionClosed` whose write may have been saved is answered as
+    /// Where this says `SessionClosed` for a write whose fate is unknown, the answer is
     /// [`ExecuteError::WriteUnconfirmed`].
     pub async fn settle(&mut self) -> Result<(), ExecuteError> {
         let settled = match &mut self.inner {
@@ -2714,7 +2714,7 @@ impl Session {
     /// write the cap stopped, and [`ExecuteError::SessionClosed`] when it does not stop, its
     /// fate unknown.
     /// A write whose `execute` was dropped is reported as [`Session::settle`] reports it.
-    /// A `SessionClosed` whose write may have been saved is answered as
+    /// Where this says `SessionClosed` for a write whose fate is unknown, the answer is
     /// [`ExecuteError::WriteUnconfirmed`].
     pub async fn close(self) -> Result<(), ExecuteError> {
         let mut unconfirmed = self.unconfirmed;
