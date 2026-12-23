@@ -80,8 +80,9 @@ const CHIP_MIN: Pixels = px(64.);
 pub(crate) const TOOLBAR_HEIGHT: Pixels = px(40.);
 
 /// How far the toolbar has collapsed to fit: the run summary goes first, then the Run key
-/// hint, then the Run, All and read-only labels; at the last level the chips truncate.
-pub const TOOLBAR_LEVELS: usize = 4;
+/// hint, then the All label, then the read-only label; at the last level the chips truncate.
+/// Run, the tab's main action, keeps its label at every level.
+pub const TOOLBAR_LEVELS: usize = 5;
 
 /// A staged collapse's level after a frame at `level` whose row measured `row` wide in a
 /// container `width` wide, out of `N` levels. `needed[l]` is the width level `l` overflowed
@@ -2380,7 +2381,8 @@ impl Render for QueryTab {
         }
         let level = self.toolbar_level;
         let summary = summary.filter(|_| level < 1);
-        let labelled = level < 3;
+        let all_label = level < 3;
+        let read_only_label = level < 4;
         // Production is a loud chip in the toolbar; its id keeps the old band's name.
         let prod_chip = production.then(|| {
             ui::production_chip(cx)
@@ -2399,7 +2401,7 @@ impl Render for QueryTab {
                 .test_support()
                 .text_color(dim)
                 .child(ui::icon(ui::Icons::Lock, px(12.), dim))
-                .when(labelled, |d| d.child("read-only"))
+                .when(read_only_label, |d| d.child("read-only"))
                 .tooltip(move |window, cx| theme::tooltip(tooltip.clone(), window, cx))
         });
         let run_summary = summary.map(|text| {
@@ -2472,7 +2474,7 @@ impl Render for QueryTab {
                                 .rounded_tr(px(0.))
                                 .rounded_br(px(0.))
                                 .icon(ui::Icons::Play)
-                                .when(labelled, |b| b.label("Run"))
+                                .label("Run")
                                 .accessibility_label("Run")
                                 .children(run_keys)
                                 .disabled(no_run)
@@ -2497,7 +2499,7 @@ impl Render for QueryTab {
                                 .rounded_tl(px(0.))
                                 .rounded_bl(px(0.))
                                 .icon(ui::Icons::FastForward)
-                                .when(labelled, |b| b.label("All"))
+                                .when(all_label, |b| b.label("All"))
                                 .accessibility_label("Run all")
                                 .tooltip_with_action("Run all", &RunAll, Some("QueryTab"))
                                 .disabled(no_run)

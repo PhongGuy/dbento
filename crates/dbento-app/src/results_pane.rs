@@ -252,8 +252,8 @@ pub fn more_label(rows: u64) -> String {
     format!("{} \u{b7} {MORE_ROWS}", row_count(rows, true))
 }
 
-/// How far the results footer has collapsed to fit: shorter words, then icons with their
-/// text in tooltips, then the time leaves the line and the left-hand group clips.
+/// How far the results footer has collapsed to fit: shorter words, then the time and lesser
+/// notes move to tooltips and icons, then the buttons lose their words and the group clips.
 pub const FOOTER_LEVELS: usize = 3;
 
 /// The `fetch-next` button's shorter text from the first footer level: "Next 1,000".
@@ -313,7 +313,7 @@ pub fn skip_notice(rows: u64) -> String {
 /// A footer fetch button in the kit's link style, so it reads as clickable, with a leading
 /// 14 px icon in the link colour `link`. The kit sizes a button's own icon to the button, so
 /// icon and text go in as children; a disabled button keeps the kit's dimmed text. From the
-/// first footer level it shows `short`, from the second only its icon with `label` as tooltip.
+/// first footer level it shows `short`, at the last only its icon, both with `label` as tooltip.
 fn fetch_button(
     id: &'static str,
     icon: gpui_kit::assets::IconName,
@@ -333,13 +333,13 @@ fn fetch_button(
         .child(ui::icon(icon, px(14.), color));
     match level {
         0 => button.child(label),
-        1 => button.child(short),
+        l if l < FOOTER_LEVELS => button.child(short).tooltip(label),
         _ => button.tooltip(label),
     }
 }
 
-/// A ghost footer button reading `label`; at the last footer level (`icon_only`) only `icon`
-/// shows, with `label` as its tooltip and accessible name.
+/// A ghost footer button that reads `label` until the last footer level (`icon_only`), where
+/// only `icon` shows, with `label` as its tooltip and accessible name.
 fn footer_text_button(
     id: &'static str,
     icon: gpui_kit::assets::IconName,
@@ -356,7 +356,7 @@ fn footer_text_button(
     }
 }
 
-/// A footer note shrunk to a 12 px icon from the second footer level, keeping its id and
+/// A footer note shrunk to a 12 px icon once the footer is compact, keeping its id and
 /// carrying `text` as label and tooltip.
 fn footer_glyph(
     id: &'static str,
@@ -399,6 +399,21 @@ pub fn expiry_note(by: Expiry) -> String {
             group_digits(n)
         ),
         Expiry::AutoLoad(OwnLimit::Memory) => "Loading stopped at half the memory budget".into(),
+    }
+}
+
+/// [`expiry_note`] from the first footer level: the cause alone, or that the stream closed.
+pub fn expiry_note_short(by: Expiry) -> String {
+    match by {
+        Expiry::Memory => "Stopped at the memory limit".into(),
+        Expiry::AutoLoad(OwnLimit::Rows(n)) => format!("Stopped at {} rows", group_digits(n)),
+        Expiry::AutoLoad(OwnLimit::Memory) => "Stopped at half the budget".into(),
+        Expiry::Idle
+        | Expiry::StatementTimeout
+        | Expiry::Released
+        | Expiry::Superseded
+        | Expiry::Counted
+        | Expiry::Lifetime(_) => "Stream closed".into(),
     }
 }
 
@@ -516,8 +531,8 @@ pub fn auto_pause_short(p: AutoPause) -> String {
     }
 }
 
-/// [`auto_pause_text`] at the second footer level, where only the total pause keeps words:
-/// "Paused at 1.0 GiB". The other pauses are icons there, so they have none.
+/// [`auto_pause_text`] once the footer is compact, where only the total pause keeps words,
+/// until the last level: "Paused at 1.0 GiB". The other pauses are icons there, so they have none.
 pub fn auto_pause_compact(p: AutoPause) -> Option<String> {
     match p {
         AutoPause::Total { cap, .. } => {
@@ -527,12 +542,12 @@ pub fn auto_pause_compact(p: AutoPause) -> Option<String> {
     }
 }
 
-/// The `footer-note` tooltip: the note and its `remedy` at every level, so a truncated note
-/// still reads whole; without a remedy the bare note, only at the `last` level where it clips.
-pub fn note_tip(note: &str, remedy: Option<&str>, last: bool) -> Option<String> {
+/// The `footer-note` tooltip: the note and its `remedy` at every level, so a cut note still
+/// reads whole; without a remedy the bare note, only when its text is `cut` or shortened.
+pub fn note_tip(note: &str, remedy: Option<&str>, cut: bool) -> Option<String> {
     match remedy {
         Some(remedy) => Some(format!("{note}\n{remedy}")),
-        None => last.then(|| note.to_owned()),
+        None => cut.then(|| note.to_owned()),
     }
 }
 
@@ -3231,8 +3246,8 @@ impl ResultsPane {
     }
 
     /// The footer's row text and count piece for result `ix`: the running count with Cancel,
-    /// or the total once one ends. None when the result is gone. At the last footer `level`
-    /// the piece is an icon whose tooltip carries its words.
+    /// or the total once one ends. None when the result is gone. From the second footer
+    /// `level` the words are an icon with them as tooltip; Cancel keeps its label until the last.
     fn count_strip(
         &self,
         ix: usize,
@@ -3258,10 +3273,10 @@ impl ResultsPane {
             staged: m.browses() && !m.edits().is_empty(),
         });
         let dim = theme::dim(cx);
-        let last = level >= FOOTER_LEVELS;
+        let (compact, last) = (level >= 2, level >= FOOTER_LEVELS);
         let piece = if let Some(text) = words.progress {
             let model = self.model.clone();
-            let progress = match last {
+            let progress = match compact {
                 true => footer_glyph("result-count-progress", ui::Icons::Hash, text, dim),
                 false => div()
                     .id("result-count-progress")
@@ -3294,7 +3309,7 @@ impl ResultsPane {
         } else {
             words.total.map(|t| {
                 let color = if words.failed { cx.theme().danger } else { dim };
-                if last {
+                if compact {
                     return footer_glyph("result-count-total", ui::Icons::Hash, t, color);
                 }
                 div()
@@ -3302,10 +3317,7 @@ impl ResultsPane {
                     .aria_label(t.clone())
                     .test_support()
                     .text_color(color)
-                    .map(|d| match level {
-                        0 | 1 => d.flex_none(),
-                        _ => d.min_w_0().truncate(),
-                    })
+                    .flex_none()
                     .child(t)
                     .into_any_element()
             })
@@ -3782,7 +3794,7 @@ impl Render for ResultsPane {
             self.footer_needed = [None; FOOTER_LEVELS];
         }
         let level = self.footer_level;
-        let last = level >= FOOTER_LEVELS;
+        let (compact, last) = (level >= 2, level >= FOOTER_LEVELS);
         let pane = cx.entity().downgrade();
         let footer = body_subject(results, self.selected).map(|ix| {
             let r = &results[ix];
@@ -3814,23 +3826,42 @@ impl Render for ResultsPane {
                 true => memory_tip(stop, room),
                 false => expiry_tip(by),
             };
+            // Each note is its full text, colour, remedy and the shorter words it collapses to.
             let note = match r.store.end() {
-                _ if continuing.is_some() && named.is_none() => {
-                    Some((MORE_ROWS_RELEASED.to_owned(), dim, None))
-                }
-                _ if named.is_some() => named.map(|by| (expiry_note(by), warning, named_tip(by))),
+                _ if continuing.is_some() && named.is_none() => Some((
+                    MORE_ROWS_RELEASED.to_owned(),
+                    dim,
+                    None,
+                    Some(MORE_ROWS.to_owned()),
+                )),
+                _ if named.is_some() => named.map(|by| {
+                    (
+                        expiry_note(by),
+                        warning,
+                        named_tip(by),
+                        Some(expiry_note_short(by)),
+                    )
+                }),
                 Some(StatementEnd::Truncated(_)) if expired.is_some() => expired.map(|by| {
                     let color = if expiry_warns(by) { warning } else { dim };
-                    (expiry_note(by), color, expiry_tip(by))
+                    (
+                        expiry_note(by),
+                        color,
+                        expiry_tip(by),
+                        Some(expiry_note_short(by)),
+                    )
                 }),
                 Some(StatementEnd::Truncated(o)) => Some((
                     format!("truncated at {}", format_rows(o.rows)),
                     warning,
                     None,
+                    None,
                 )),
-                Some(StatementEnd::Complete(o)) => outcome_note(&r.sql, o).map(|n| (n, dim, None)),
-                Some(StatementEnd::Failed(e)) => Some((e.to_string(), danger, None)),
-                Some(StatementEnd::Stopped { .. }) => Some(("stopped".to_owned(), dim, None)),
+                Some(StatementEnd::Complete(o)) => {
+                    outcome_note(&r.sql, o).map(|n| (n, dim, None, None))
+                }
+                Some(StatementEnd::Failed(e)) => Some((e.to_string(), danger, None, None)),
+                Some(StatementEnd::Stopped { .. }) => Some(("stopped".to_owned(), dim, None, None)),
                 _ => None,
             };
             // A pause for the reason the end already names would repeat the note, so only the
@@ -3867,7 +3898,7 @@ impl Render for ResultsPane {
                     1 => Some(auto_pause_short(p)),
                     _ => auto_pause_compact(p).filter(|_| !last),
                 };
-                if level >= 2 && short.is_none() {
+                if compact && short.is_none() {
                     return footer_glyph("auto-load-paused", ui::Icons::CircleStop, text, dim);
                 }
                 // Shortened, the note keeps its whole sentence as label and tooltip.
@@ -3899,7 +3930,7 @@ impl Render for ResultsPane {
                     .gap_1()
                     .text_color(dim)
                     .child(ui::icon(ui::Icons::Lock, px(12.), dim));
-                match last {
+                match compact {
                     true => lock.tooltip(|window, cx| theme::tooltip("read-only", window, cx)),
                     false => lock.child("read-only"),
                 }
@@ -4063,7 +4094,7 @@ impl Render for ResultsPane {
                     true => ("\u{2193}", ui::Icons::ArrowDown),
                     false => ("\u{2191}", ui::Icons::ArrowUp),
                 };
-                if level >= 2 {
+                if compact {
                     return Some(footer_glyph("local-sort", icon, text, dim));
                 }
                 let shown = match level {
@@ -4082,11 +4113,15 @@ impl Render for ResultsPane {
                         .into_any_element(),
                 )
             });
-            // At the last level the time and capacity leave the line for the row count's tooltip.
+            // A failure, a write or a statement that never ran has no rows to count.
+            let counts_rows = !failed && status.is_none() && plan_shown.is_none();
+            // A compact footer moves the time and capacity to the row count's tooltip; without a
+            // row count to carry them they stay until the last level.
+            let off_line = last || (compact && counts_rows);
             let capacity_words = capacity_text(r.store.end());
             let elapsed_words =
                 elapsed_text(m, r.stmt, Instant::now()).filter(|_| running.is_none());
-            let rows_tip = last
+            let rows_tip = compact
                 .then(|| {
                     let words: Vec<_> = elapsed_words
                         .iter()
@@ -4096,7 +4131,7 @@ impl Render for ResultsPane {
                     (!words.is_empty()).then(|| SharedString::from(words.join("\n")))
                 })
                 .flatten();
-            let capacity = capacity_words.filter(|_| !last).map(|t| {
+            let capacity = capacity_words.filter(|_| !off_line).map(|t| {
                 div()
                     .id("footer-capacity")
                     .aria_label(t.clone())
@@ -4108,7 +4143,7 @@ impl Render for ResultsPane {
                     .child(t)
             });
             // The running text already carries the time.
-            let elapsed = elapsed_words.filter(|_| !last).map(|t| {
+            let elapsed = elapsed_words.filter(|_| !off_line).map(|t| {
                 div()
                     .id("footer-elapsed")
                     .aria_label(t.clone())
@@ -4153,8 +4188,7 @@ impl Render for ResultsPane {
                                     false => d.gap_3().flex_none(),
                                     true => d.gap_1p5().flex_initial().min_w_0().overflow_hidden(),
                                 })
-                                // A failure, a write or a statement that never ran has no rows to count.
-                                .when(!failed && status.is_none() && plan_shown.is_none(), |d| {
+                                .when(counts_rows, |d| {
                                     d.child(
                                         div()
                                             .flex()
@@ -4192,8 +4226,10 @@ impl Render for ResultsPane {
                                         .text_color(pending_text)
                                         .child(text)
                                 }))
-                                .children(note.map(|(text, color, remedy)| {
-                                    let tip = note_tip(&text, remedy.as_deref(), last);
+                                .children(note.map(|(text, color, remedy, short)| {
+                                    let short = short.filter(|_| level >= 1);
+                                    let cut = last || short.is_some();
+                                    let tip = note_tip(&text, remedy.as_deref(), cut);
                                     div()
                                         .id("footer-note")
                                         .role(Role::Label)
@@ -4209,7 +4245,7 @@ impl Render for ResultsPane {
                                                 theme::tooltip(tip.clone(), window, cx)
                                             })
                                         })
-                                        .child(text)
+                                        .child(short.unwrap_or(text))
                                 }))
                                 .children(auto_paused),
                         )
