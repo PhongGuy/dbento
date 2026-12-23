@@ -356,7 +356,7 @@ mod postgres {
     }
 
     #[test]
-    fn a_connection_that_ends_while_a_dropped_write_drains_reports_session_closed() {
+    fn a_connection_that_ends_while_a_dropped_write_drains_reports_it_unconfirmed() {
         on_its_own_thread(async {
             let Held {
                 fx: _fx,
@@ -368,7 +368,7 @@ mod postgres {
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 terminate(&holder, &pid).await;
             });
-            assert!(matches!(r, Err(ExecuteError::SessionClosed)), "{r:?}");
+            assert!(matches!(r, Err(ExecuteError::WriteUnconfirmed)), "{r:?}");
         });
     }
 
@@ -472,7 +472,7 @@ mod postgres {
     }
 
     #[test]
-    fn closing_while_the_connection_ends_mid_drain_reports_session_closed() {
+    fn closing_while_the_connection_ends_mid_drain_reports_the_write_unconfirmed() {
         on_its_own_thread(async {
             let Held {
                 fx: _fx,
@@ -484,7 +484,7 @@ mod postgres {
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 terminate(&holder, &pid).await;
             });
-            assert!(matches!(c, Err(ExecuteError::SessionClosed)), "{c:?}");
+            assert!(matches!(c, Err(ExecuteError::WriteUnconfirmed)), "{c:?}");
         });
     }
 

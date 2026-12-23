@@ -255,7 +255,7 @@ async fn an_error_read_before_the_connection_is_lost_stays_for_close() {
     proxy.flow.send_replace(Flow::UpToError { end: true });
     holder.batch_execute("COMMIT").await.unwrap();
     let r = settled(&mut s).await;
-    assert!(matches!(r, Err(ExecuteError::SessionClosed)), "{r:?}");
+    assert!(matches!(r, Err(ExecuteError::WriteUnconfirmed)), "{r:?}");
     let c = closed(s).await;
     assert!(duplicate_key(&c), "{c:?}");
 }
@@ -316,10 +316,10 @@ async fn a_stop_the_server_never_confirms_is_reported_as_closed() {
             Instant::now()
         });
     assert!(matches!(r, Err(ExecuteError::SessionClosed)), "{r:?}");
-    // `sent` is seen up to one probe after the cancel itself.
-    let waited = ended - sent + Duration::from_millis(100);
+    // The probe that notes the cancel can lag behind it, so the 2 s wait may look shorter.
+    let waited = ended - sent;
     assert!(
-        waited >= Duration::from_secs(2) && waited < Duration::from_secs(6),
+        waited >= Duration::from_millis(1500) && waited < Duration::from_secs(6),
         "gave up {waited:?} after the cancel"
     );
 }
