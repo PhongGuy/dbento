@@ -200,7 +200,11 @@ async fn a_client_lost_between_the_results_of_a_writing_batch_warns_of_the_write
     fx.db.scalar("CREATE TABLE dbo.t (v int)").await;
     let cut = proxied(&mut fx, false).await;
     let mut s = fx.session(SessionOptions::default()).await;
-    let mut script = s.script("SELECT 1; WAITFOR DELAY '00:00:05'; INSERT dbo.t VALUES (1)");
+    // The server holds a small result back until the batch ends, unless RAISERROR flushes it.
+    let mut script = s.script(
+        "SELECT 1 AS one RAISERROR('f', 0, 1) WITH NOWAIT \
+         WAITFOR DELAY '00:00:05' INSERT dbo.t VALUES (1)",
+    );
     let first = script.next().await.unwrap().unwrap();
     collect(first, Limits::default()).await.unwrap();
     cut.notify_one();

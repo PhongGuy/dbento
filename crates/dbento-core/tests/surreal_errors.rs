@@ -215,6 +215,24 @@ async fn a_socket_lost_between_the_results_of_a_batch_keeps_its_reason() {
     }
 }
 
+// Dbento closed the socket itself, so the reason is the stop and not a lost write.
+#[tokio::test]
+async fn a_skipped_result_past_the_drain_bound_names_the_stop() {
+    let db = surreal_db().await;
+    let mut opts = SessionOptions::default();
+    opts.bounds.drain = Some(Duration::from_secs(1));
+    let mut s = sr_root(&db, "", opts).await;
+    let mut script = s.script("LET $a = 1; SLEEP 30s; CREATE late:1");
+    let first = script.next().await.unwrap().unwrap();
+    collect(first, Limits::default()).await.unwrap();
+    script.next().await.unwrap().unwrap().skip();
+    let next = script.next().await.and_then(Result::err);
+    assert!(
+        matches!(next, Some(ExecuteError::StoppedAtDrainCap)),
+        "{next:?}"
+    );
+}
+
 fn call_bound() -> SessionOptions {
     let mut opts = SessionOptions::default();
     opts.bounds.call = Some(Duration::from_secs(1));

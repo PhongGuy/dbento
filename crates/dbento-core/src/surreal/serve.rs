@@ -200,6 +200,12 @@ pub(crate) fn take_owed(debts: &Debts) -> Option<ExecuteError> {
     debts.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
+/// The owed error that closed the session, ahead of a statement's own.
+fn take_closing(debts: &Debts) -> Option<ExecuteError> {
+    let mut owed = debts.lock().unwrap_or_else(PoisonError::into_inner);
+    owed.closing.take()
+}
+
 /// One unit on the wire.
 struct Run {
     frames: Frames,
@@ -338,6 +344,12 @@ impl Served {
         self.rpc.ended().map(|why| self.closed(why))
     }
 
+    // Why nothing more can run. The stop that made Dbento close the socket comes first: the close
+    // may not have landed yet, and a plain loss would hide it.
+    fn end_for_next(&self) -> Option<ExecuteError> {
+        take_closing(&self.owed).or_else(|| self.gone())
+    }
+
     fn close_quietly(&mut self, why: &str) {
         self.quiet = true;
         self.rpc.close(why.to_owned());
@@ -371,7 +383,7 @@ impl Served {
                     let _ = reply.send(last);
                 }
                 Ctl::Next { reply } => {
-                    if let Some(e) = self.gone() {
+                    if let Some(e) = self.end_for_next() {
                         let _ = reply.send(Some(Err(e)));
                         handed = None;
                         queue = [].iter().enumerate();
@@ -390,7 +402,7 @@ impl Served {
                         if let Some(done) = run.take() {
                             self.finish(done).await;
                             // A socket lost under what was read past must not read as its end.
-                            if let Some(e) = self.gone() {
+                            if let Some(e) = self.end_for_next() {
                                 let _ = reply.send(Some(Err(e)));
                                 queue = [].iter().enumerate();
                                 continue;
