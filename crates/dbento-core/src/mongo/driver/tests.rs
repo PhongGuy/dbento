@@ -578,3 +578,26 @@ fn the_drivers_tls_file_refusals_name_the_setting_and_keep_the_path_apart() {
         "{kept:?}"
     );
 }
+
+// The driver would dial again, so without the check a later read could still answer.
+#[tokio::test]
+async fn nothing_runs_after_a_parked_write_that_lost_the_server() {
+    let shared = Arc::new(Shared::new(
+        "app".to_owned(),
+        None,
+        None,
+        Duration::from_secs(5),
+    ));
+    let owner = Arc::clone(&shared);
+    let step = async move {
+        tokio::task::yield_now().await;
+        owner.closed.store(true, Ordering::Relaxed);
+        Err::<(), _>(ExecuteError::SessionClosed)
+    };
+    // Dropped after its first poll, which parks the write.
+    drop(futures_util::poll!(std::pin::pin!(
+        shared.first_step(Writes::Yes, step)
+    )));
+    let next = shared.drain_first().await;
+    assert!(matches!(next, Err(ExecuteError::SessionClosed)), "{next:?}");
+}

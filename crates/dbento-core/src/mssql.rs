@@ -4,7 +4,7 @@
 //! channel per statement, as the SQLite driver does.
 
 pub(crate) mod catalog;
-mod conn;
+pub(crate) mod conn;
 #[cfg(test)]
 mod ssh_thread_tests;
 mod types;
@@ -54,9 +54,21 @@ pub(crate) struct MssqlDriver {
 pub(crate) struct MssqlScript {
     ctl: mpsc::UnboundedSender<Ctl>,
     txn: TxnCell,
+    /// The result last handed over belongs to the batch already running.
+    continues: bool,
 }
 
 impl MssqlScript {
+    /// An idle session's script whose worker the test plays, at the other end of `ctl`.
+    #[cfg(test)]
+    pub(crate) fn hand_fed(ctl: mpsc::UnboundedSender<Ctl>) -> Self {
+        MssqlScript {
+            ctl,
+            txn: TxnCell::new(TxnState::Idle),
+            continues: false,
+        }
+    }
+
     /// The state as of the last response the thread read out.
     pub(crate) fn transaction_state(&self) -> TxnState {
         self.txn.get()
@@ -401,15 +413,27 @@ impl Driver for MssqlDriver {
         MssqlScript {
             ctl,
             txn: self.txn.clone(),
+            continues: false,
         }
     }
 
+    fn continues(script: &MssqlScript) -> bool {
+        script.continues
+    }
+
     async fn prepare_next(script: &mut MssqlScript) -> Option<Result<Prepared, ExecuteError>> {
+        script.continues = false;
         let (reply, wait) = oneshot::channel();
         if script.ctl.send(Ctl::Next { reply }).is_err() {
             return Some(Err(ExecuteError::SessionClosed));
         }
-        wait.await.unwrap_or(Some(Err(ExecuteError::SessionClosed)))
+        let handed = wait
+            .await
+            .unwrap_or(Some(Err(ExecuteError::SessionClosed)))?;
+        Some(handed.map(|handed| {
+            script.continues = handed.continues;
+            handed.prepared
+        }))
     }
 
     async fn is_last(script: &mut MssqlScript) -> bool {

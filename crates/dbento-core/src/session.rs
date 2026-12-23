@@ -833,6 +833,13 @@ pub(crate) struct Prepared {
     pub(crate) column_count: Option<usize>,
 }
 
+/// What a driver's worker hands over for one `Next`.
+pub(crate) struct Handed {
+    pub(crate) prepared: Prepared,
+    /// A later result of the batch already running, not a new batch.
+    pub(crate) continues: bool,
+}
+
 /// One event of a running statement.
 pub(crate) enum StreamItem {
     Batch(ResultBatch),
@@ -910,6 +917,10 @@ pub(crate) trait Driver: Sized + Send {
     async fn connect(params: ConnectParams<'_>) -> Result<Self, ConnectError>;
     fn start_script(&mut self, sql: &str) -> Self::Script;
     async fn prepare_next(script: &mut Self::Script) -> Option<Result<Prepared, ExecuteError>>;
+    /// Whether what `prepare_next` last gave is a later result of the batch already running.
+    fn continues(_script: &Self::Script) -> bool {
+        false
+    }
     async fn is_last(script: &mut Self::Script) -> bool;
     async fn execute(
         script: &mut Self::Script,
@@ -2760,6 +2771,30 @@ impl ScriptInner {
             ScriptInner::Libsql(_) => TxnState::Unknown,
         }
     }
+
+    /// See [`Driver::continues`].
+    fn continues(&self) -> bool {
+        match self {
+            ScriptInner::Sqlite(s) => SqliteDriver::continues(s),
+            ScriptInner::Postgres(s) => PgDriver::continues(s),
+            ScriptInner::Mysql(s) => MysqlDriver::continues(s),
+            ScriptInner::Mssql(s) => MssqlDriver::continues(s),
+            #[cfg(feature = "duckdb")]
+            ScriptInner::Duckdb(s) => DuckDriver::continues(s),
+            #[cfg(feature = "surrealdb")]
+            ScriptInner::Surreal(s) => SurrealDriver::continues(s),
+            #[cfg(feature = "mongodb")]
+            ScriptInner::Mongodb(s) => MongoDriver::continues(s),
+            #[cfg(feature = "redis")]
+            ScriptInner::Redis(s) => RedisSession::continues(s),
+            #[cfg(feature = "dynamodb")]
+            ScriptInner::Dynamodb(s) => DynamoSession::continues(s),
+            #[cfg(feature = "s3")]
+            ScriptInner::S3(s) => S3Session::continues(s),
+            #[cfg(feature = "libsql")]
+            ScriptInner::Libsql(s) => LibsqlDriver::continues(s),
+        }
+    }
 }
 
 impl Script<'_> {
@@ -2773,29 +2808,28 @@ impl Script<'_> {
     /// to prepare ends the script.
     pub async fn next(&mut self) -> Option<Result<Pending<'_>, ExecuteError>> {
         let prepared = match &mut self.inner {
-            ScriptInner::Sqlite(s) => SqliteDriver::prepare_next(s).await?,
-            ScriptInner::Postgres(s) => PgDriver::prepare_next(s).await?,
-            ScriptInner::Mysql(s) => MysqlDriver::prepare_next(s).await?,
-            ScriptInner::Mssql(s) => MssqlDriver::prepare_next(s).await?,
+            ScriptInner::Sqlite(s) => SqliteDriver::prepare_next(s).await,
+            ScriptInner::Postgres(s) => PgDriver::prepare_next(s).await,
+            ScriptInner::Mysql(s) => MysqlDriver::prepare_next(s).await,
+            ScriptInner::Mssql(s) => MssqlDriver::prepare_next(s).await,
             #[cfg(feature = "duckdb")]
-            ScriptInner::Duckdb(s) => DuckDriver::prepare_next(s).await?,
+            ScriptInner::Duckdb(s) => DuckDriver::prepare_next(s).await,
             #[cfg(feature = "surrealdb")]
-            ScriptInner::Surreal(s) => SurrealDriver::prepare_next(s).await?,
+            ScriptInner::Surreal(s) => SurrealDriver::prepare_next(s).await,
             #[cfg(feature = "mongodb")]
-            ScriptInner::Mongodb(s) => MongoDriver::prepare_next(s).await?,
+            ScriptInner::Mongodb(s) => MongoDriver::prepare_next(s).await,
             #[cfg(feature = "redis")]
-            ScriptInner::Redis(s) => RedisSession::prepare_next(s).await?,
+            ScriptInner::Redis(s) => RedisSession::prepare_next(s).await,
             #[cfg(feature = "dynamodb")]
-            ScriptInner::Dynamodb(s) => DynamoSession::prepare_next(s).await?,
+            ScriptInner::Dynamodb(s) => DynamoSession::prepare_next(s).await,
             #[cfg(feature = "s3")]
-            ScriptInner::S3(s) => S3Session::prepare_next(s).await?,
+            ScriptInner::S3(s) => S3Session::prepare_next(s).await,
             // Pinned on the heap, like its execute: the describe request would otherwise set the
             // size of every engine's `next`.
             #[cfg(feature = "libsql")]
-            ScriptInner::Libsql(s) => Box::pin(LibsqlDriver::prepare_next(s)).await?,
+            ScriptInner::Libsql(s) => Box::pin(LibsqlDriver::prepare_next(s)).await,
         };
-        // Every driver has settled the previous statement by the time it prepares the next.
-        let prepared = self.unconfirmed.settled(prepared);
+        let prepared = self.unconfirmed.next(prepared, self.inner.continues())?;
         Some(prepared.map(|prepared| Pending {
             script: &mut self.inner,
             unconfirmed: &mut *self.unconfirmed,
@@ -2872,7 +2906,7 @@ impl<'a> Pending<'a> {
             classification,
             ..
         } = &self.prepared;
-        self.unconfirmed.sending(sql, classification, state);
+        let persists = self.unconfirmed.sending(sql, classification, state);
         let ran = match &mut *self.script {
             ScriptInner::Sqlite(s) => {
                 let ran = SqliteDriver::execute(s, limits).await;
@@ -2928,7 +2962,7 @@ impl<'a> Pending<'a> {
                 ran.map(|(columns, stream)| (columns, StreamInner::Libsql(Box::new(stream))))
             }
         };
-        let (columns, stream) = self.unconfirmed.seen(ran)?;
+        let (columns, stream) = self.unconfirmed.ran(ran, persists)?;
         Ok(ResultStream {
             _script: self.script,
             unconfirmed: self.unconfirmed,
@@ -2999,7 +3033,7 @@ impl ResultStream<'_> {
             StreamItem::Done(o) => {
                 // A cut statement's own end is only known once the session settles.
                 if !o.truncated {
-                    self.unconfirmed.ended();
+                    self.unconfirmed.done();
                 }
                 self.outcome = Some(o);
                 Ok(None)
@@ -3306,6 +3340,9 @@ fn explain_param_refusal(engine: Engine, statement: &str) -> Option<String> {
         }
     }
 }
+
+#[cfg(test)]
+mod batch_end_tests;
 
 #[cfg(test)]
 mod tests {

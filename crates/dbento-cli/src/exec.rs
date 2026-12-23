@@ -529,16 +529,8 @@ async fn run_script(
             Ok(p) => p,
             Err(e) => {
                 exit = Exit::Failed;
-                // Past the script's end, inside the previous result's unit, stopped at the drain
-                // cap or unconfirmed (only what already ran raises either), the error settled
-                // what came before.
                 let (text, continues) = prepare_failure(sql, &ranges, index);
-                let owed = matches!(
-                    e,
-                    ExecuteError::StoppedAtDrainCap | ExecuteError::WriteUnconfirmed
-                );
-                let settling = text.is_none() || continues || owed;
-                if settling && index > 0 {
+                if index > 0 && settles_earlier(&e, text, continues) {
                     settled = Some(Settled {
                         after: index,
                         error: e,
@@ -606,6 +598,17 @@ async fn run_script(
         exit = exit.max(Exit::Failed);
     }
     Ok((exit, settled))
+}
+
+/// Whether an error from preparing statement `text` settled what ran before it: past the script's
+/// end, inside the previous result's unit, or an error only what already ran can raise.
+fn settles_earlier(e: &ExecuteError, text: Option<&str>, continues: bool) -> bool {
+    text.is_none()
+        || continues
+        || matches!(
+            e,
+            ExecuteError::StoppedAtDrainCap | ExecuteError::WriteUnconfirmed
+        )
 }
 
 /// The one question to ask before `sql` runs, or None when it needs no yes: its first unguarded
@@ -703,6 +706,17 @@ fn best_effort_note(engine: Engine, connection: &str) -> String {
 mod tests {
     use super::*;
     use dbento_core::result_ranges;
+
+    #[test]
+    fn an_unconfirmed_write_belongs_to_the_statement_that_ran() {
+        let next = Some("SELECT 2");
+        let settles = |e: &ExecuteError| settles_earlier(e, next, false);
+        assert!(settles(&ExecuteError::WriteUnconfirmed));
+        assert!(settles(&ExecuteError::StoppedAtDrainCap));
+        assert!(!settles(&ExecuteError::SessionClosed));
+        assert!(settles_earlier(&ExecuteError::SessionClosed, None, false));
+        assert!(settles_earlier(&ExecuteError::SessionClosed, next, true));
+    }
 
     #[test]
     fn the_format_comes_from_the_flag_or_the_output_s_extension() {

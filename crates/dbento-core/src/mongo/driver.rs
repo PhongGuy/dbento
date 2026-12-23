@@ -257,6 +257,16 @@ impl Shared {
         }
     }
 
+    /// `drain` before the next statement runs. A parked write that lost the server closed the
+    /// session, so nothing may run after it and read as proof that it ended.
+    async fn drain_first(&self) -> Result<(), ExecuteError> {
+        self.drain().await?;
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(ExecuteError::SessionClosed);
+        }
+        Ok(())
+    }
+
     /// The failure a parked write left, once.
     pub(super) fn take_owed(&self) -> Option<ExecuteError> {
         lock(&self.owed).take()
@@ -494,7 +504,7 @@ impl Driver for MongoDriver {
             script.current.take().ok_or(ExecuteError::SessionClosed)?;
         // A write left running ends first, so this statement sees what it did. A Stop during that
         // wait answers for this statement, never sent, and leaves the write parked.
-        script.cancel.guard(script.shared.drain()).await??;
+        script.cancel.guard(script.shared.drain_first()).await??;
         // The gate sits here, not in `prepare_next`, so a shell can read a refused statement's
         // classification.
         if let Some(refusal) = refused(&classification, script.shared.enforcement) {

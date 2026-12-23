@@ -2,7 +2,7 @@
 
 use crate::{
     ExecuteError, TxnError, TxnState,
-    classify::{after_word, leading_keyword, mssql::mssql_executes, mysql_may_commit},
+    classify::{leading_keyword, mssql::mssql_executes, mysql_may_commit},
     session::{Classification, Writes},
     sqlite::skip_filler,
 };
@@ -30,16 +30,36 @@ impl Unconfirmed {
 
     /// Notes `sql`, about to run in transaction `state`. Called before `execute` awaits, so a
     /// dropped future leaves the flag set; one that cannot persist leaves an earlier flag alone.
-    pub(crate) fn sending(&mut self, sql: &str, c: &Classification, state: TxnState) {
-        self.open |= may_persist(self.engine, self.enforced, sql, c, state);
+    /// Returns whether `sql` could persist.
+    pub(crate) fn sending(&mut self, sql: &str, c: &Classification, state: TxnState) -> bool {
+        let persists = may_persist(self.engine, self.enforced, sql, c, state);
+        self.open |= persists;
+        persists
+    }
+
+    /// `seen` for the `execute` of a statement that `sending` called `persists`.
+    pub(crate) fn ran<T>(
+        &mut self,
+        r: Result<T, ExecuteError>,
+        persists: bool,
+    ) -> Result<T, ExecuteError> {
+        // MongoDB waits for an earlier write before it runs the next statement. A loss here may be
+        // of either, so one that hits only the later read still warns.
+        if r.is_ok() && !persists && self.engine == Engine::Mongodb {
+            self.ended();
+        }
+        self.seen(r)
     }
 
     /// Passes a driver's answer on, turning the first `SessionClosed` after an unconfirmed
-    /// statement into `WriteUnconfirmed`. An `Ok` changes nothing; see `ended`.
+    /// statement into `WriteUnconfirmed`. An `Ok` changes nothing; see `done` and `next`.
     pub(crate) fn seen<T>(&mut self, r: Result<T, ExecuteError>) -> Result<T, ExecuteError> {
         r.map_err(|e| {
-            // A stopped statement may run on, so only its end or a closed session settles it.
-            if matches!(e, ExecuteError::Timeout | ExecuteError::Cancelled) {
+            // A stopped statement may run on, and so may the rest of a batch past an error, so
+            // only their end or a closed session settles them.
+            let runs_on = matches!(e, ExecuteError::Timeout | ExecuteError::Cancelled)
+                || (self.answers_in_parts() && !e.closes_session());
+            if runs_on {
                 return e;
             }
             let open = std::mem::take(&mut self.open);
@@ -51,15 +71,43 @@ impl Unconfirmed {
         })
     }
 
-    /// `seen` for a call whose `Ok` means everything sent before it has ended.
-    pub(crate) fn settled<T>(&mut self, r: Result<T, ExecuteError>) -> Result<T, ExecuteError> {
-        if r.is_ok() {
+    /// A result was read to its end. Where one batch gives several results, that proves nothing
+    /// about the statements after it.
+    pub(crate) fn done(&mut self) {
+        if !self.answers_in_parts() {
+            self.ended();
+        }
+    }
+
+    /// `seen` for a script's next statement, which may prove the end of the one before.
+    /// `continues` is whether it is a later result of the batch already running.
+    pub(crate) fn next<T>(
+        &mut self,
+        r: Option<Result<T, ExecuteError>>,
+        continues: bool,
+    ) -> Option<Result<T, ExecuteError>> {
+        let ended = match &r {
+            Some(Err(_)) => false,
+            Some(Ok(_)) => !continues && self.next_settles(),
+            // libSQL finds its script empty before it looks at what is still running.
+            None => self.next_settles() && self.engine != Engine::Libsql,
+        };
+        if ended {
+            self.ended();
+        }
+        r.map(|r| self.seen(r))
+    }
+
+    /// `seen` for `Session::settle`. Its drain is over whenever the session stays open, so an
+    /// error then tells the end of everything sent as well as `Ok` does.
+    pub(crate) fn settled(&mut self, r: Result<(), ExecuteError>) -> Result<(), ExecuteError> {
+        if r.as_ref().err().is_none_or(|e| !e.closes_session()) {
             self.ended();
         }
         self.seen(r)
     }
 
-    /// `settled` for a transaction command; `CommitUnknown` already tells its own story.
+    /// `seen` for a transaction command, whose `Ok` means everything sent has ended; `CommitUnknown` already tells its own story.
     pub(crate) fn settled_txn(&mut self, r: Result<(), TxnError>) -> Result<(), TxnError> {
         match r {
             Ok(()) => {
@@ -72,8 +120,22 @@ impl Unconfirmed {
     }
 
     /// The database confirmed the end of everything sent.
-    pub(crate) fn ended(&mut self) {
+    fn ended(&mut self) {
         self.open = false;
+    }
+
+    /// Whether one batch of this engine answers with several results.
+    fn answers_in_parts(&self) -> bool {
+        matches!(self.engine, Engine::Mssql | Engine::Surrealdb)
+    }
+
+    /// Whether the driver settles the previous statement before it prepares the next. The others
+    /// only take the next statement off their queue.
+    fn next_settles(&self) -> bool {
+        !matches!(
+            self.engine,
+            Engine::Mongodb | Engine::Redis | Engine::Dynamodb | Engine::S3
+        )
     }
 }
 
@@ -94,7 +156,11 @@ fn may_persist(
         // A tracked state reads unknown only once the session is gone, so nothing is sent.
         TxnState::Unknown if tracked => false,
         TxnState::Unknown => c.writes != Writes::No || leads_with_sqlite_end(sql),
-        TxnState::Idle => c.writes != Writes::No,
+        // With no transaction open, steering one or setting a session option saves nothing.
+        // COMMIT stays in, since a form such as COMMIT PREPARED saves without one.
+        TxnState::Idle => {
+            c.writes != Writes::No && (!c.session_only || is_any(first_word(sql), &["COMMIT"]))
+        }
         // A failed block can only roll back, except on SQL Server, where it may be half open.
         TxnState::Failed if engine != Engine::Mssql => false,
         // The open transaction undoes an ordinary write, so only what may end it counts.
@@ -107,13 +173,11 @@ fn may_persist(
 /// Whether `sql` may commit the transaction it runs in, by the engine's own commands.
 fn may_commit(engine: Engine, sql: &str, c: &Classification) -> bool {
     match engine {
-        Engine::Postgres => {
-            let first = first_word(sql);
-            is_any(first, &["COMMIT", "END"])
-                || (is_any(first, &["PREPARE"])
-                    && is_any(leading_keyword(after_word(sql, first)), &["TRANSACTION"]))
+        // The parser says it steers the transaction and the first word rules the harmless forms
+        // out, so a word hidden by a nested comment counts.
+        Engine::Postgres | Engine::Duckdb => {
+            c.transaction_control && !is_any(first_word(sql), &KEEPS_OPEN)
         }
-        Engine::Duckdb => is_any(first_word(sql), &["COMMIT", "END"]),
         Engine::Sqlite => leads_with_sqlite_end(sql),
         Engine::Mysql => mysql_may_commit(sql),
         Engine::Mssql => c.transaction_control || mssql_executes(sql),
@@ -126,6 +190,17 @@ fn may_commit(engine: Engine, sql: &str, c: &Classification) -> bool {
         | Engine::Libsql => false,
     }
 }
+
+/// Transaction control that cannot commit the open transaction.
+const KEEPS_OPEN: [&str; 7] = [
+    "BEGIN",
+    "START",
+    "ROLLBACK",
+    "ABORT",
+    "SAVEPOINT",
+    "RELEASE",
+    "SET",
+];
 
 /// COMMIT, END, or the RELEASE of an outermost savepoint, which commits as well.
 fn leads_with_sqlite_end(sql: &str) -> bool {
@@ -149,12 +224,13 @@ mod tests {
         sqlite_classification,
     };
 
+    const NESTED_COMMIT: &str = "/* a /* b */ c */ COMMIT";
     const CLOSED: Result<(), ExecuteError> = Err(ExecuteError::SessionClosed);
 
     /// The classification the engine's own classifier gives `sql`; engines that ask their
     /// database whether a statement reads are answered from its first word.
     fn classified(engine: Engine, sql: &str) -> Classification {
-        if engine == Engine::Postgres {
+        if matches!(engine, Engine::Postgres | Engine::Duckdb) {
             pg_classification(sql).classification
         } else if engine == Engine::Mysql {
             mysql_classification(sql)
@@ -242,6 +318,17 @@ mod tests {
             ),
             ("open call", Mysql, Open, "CALL p()", true),
             ("open call", Postgres, Open, "CALL p()", false),
+            ("nested comment", Postgres, Open, NESTED_COMMIT, true),
+            ("nested comment", Duckdb, Open, NESTED_COMMIT, true),
+            ("open begin", Postgres, Open, "BEGIN", false),
+            ("open rollback", Duckdb, Open, "ROLLBACK", false),
+            (
+                "open set",
+                Postgres,
+                Open,
+                "SET TRANSACTION READ ONLY",
+                false,
+            ),
             ("open rollback", Postgres, Open, "ROLLBACK", false),
             ("open exec", Mssql, Open, "EXEC p", true),
             (
@@ -251,7 +338,24 @@ mod tests {
                 "SELECT 1; execute p",
                 true,
             ),
+            ("open bare call", Mssql, Open, "dbo.p 1", true),
             ("open exec in text", Mssql, Open, "SELECT 'EXEC p'", false),
+            ("idle set", Postgres, Idle, "SET a.b = 'c'", false),
+            ("idle begin", Postgres, Idle, "BEGIN", false),
+            ("idle rollback", Postgres, Idle, "ROLLBACK", false),
+            ("idle commit", Postgres, Idle, "COMMIT", true),
+            ("prepared", Postgres, Idle, "COMMIT PREPARED 'x'", true),
+            ("server", Postgres, Idle, "ALTER SYSTEM SET a = 1", true),
+            ("idle set", Mysql, Idle, "SET autocommit = 0", false),
+            ("idle begin", Mysql, Idle, "BEGIN", false),
+            ("idle commit", Mysql, Idle, "COMMIT", true),
+            ("server", Mysql, Idle, "SET GLOBAL a = 1", true),
+            ("server", Mysql, Idle, "SET @@persist.a = 1", true),
+            ("server", Mysql, Idle, "SET PASSWORD = 'x'", true),
+            ("server", Mysql, Idle, "SET DEFAULT ROLE ALL TO u", true),
+            ("idle set", Mssql, Idle, "SET NOCOUNT ON", false),
+            ("idle rollback", Mssql, Idle, "ROLLBACK", false),
+            ("idle commit", Mssql, Idle, "COMMIT", true),
             ("failed commit", Postgres, Failed, "COMMIT", false),
             ("failed commit", Mssql, Failed, "COMMIT", true),
             ("failed write", Mssql, Failed, INSERT, false),
@@ -315,6 +419,147 @@ mod tests {
     }
 
     const WRITE: &str = "INSERT INTO t VALUES (1)";
+
+    /// The engines whose one batch gives several results.
+    const IN_PARTS: [Engine; 2] = [Engine::Mssql, Engine::Surrealdb];
+    /// The engines whose driver settles the last statement before it prepares the next.
+    const SETTLING: [Engine; 4] = [
+        Engine::Postgres,
+        Engine::Sqlite,
+        Engine::Mysql,
+        Engine::Duckdb,
+    ];
+    /// The engines whose driver only takes the next statement off its queue.
+    const QUEUED: [Engine; 4] = [Engine::Mongodb, Engine::Redis, Engine::Dynamodb, Engine::S3];
+
+    /// A flag on `engine` with a write still open.
+    fn open(engine: Engine) -> Unconfirmed {
+        let mut flag = Unconfirmed::new(engine, false);
+        flag.open = true;
+        flag
+    }
+
+    /// Whether an open write on `engine` still warns after `step`.
+    fn warns_after(engine: Engine, step: impl FnOnce(&mut Unconfirmed)) -> bool {
+        let mut flag = open(engine);
+        step(&mut flag);
+        unconfirmed(&flag.seen(CLOSED))
+    }
+
+    const NEXT: Option<Result<(), ExecuteError>> = Some(Ok(()));
+
+    #[test]
+    fn a_result_that_ends_confirms_its_write_only_where_it_ends_the_batch() {
+        for engine in IN_PARTS {
+            assert!(warns_after(engine, Unconfirmed::done), "{engine:?}");
+        }
+        for engine in SETTLING.into_iter().chain(QUEUED).chain([Engine::Libsql]) {
+            assert!(!warns_after(engine, Unconfirmed::done), "{engine:?}");
+        }
+    }
+
+    #[test]
+    fn a_later_result_of_the_same_batch_confirms_nothing() {
+        for engine in IN_PARTS {
+            let warns = |continues| warns_after(engine, |f| drop(f.next(NEXT, continues)));
+            assert!(warns(true), "{engine:?}");
+            assert!(!warns(false), "{engine:?}");
+        }
+    }
+
+    #[test]
+    fn the_next_statement_confirms_the_last_where_the_driver_settles_first() {
+        let more = |engine| warns_after(engine, |f| drop(f.next(NEXT, false)));
+        let none = |engine| warns_after(engine, |f| drop(f.next::<()>(None, false)));
+        for engine in SETTLING.into_iter().chain(IN_PARTS) {
+            assert!(!more(engine) && !none(engine), "{engine:?}");
+        }
+        for engine in QUEUED {
+            assert!(more(engine) && none(engine), "{engine:?}");
+        }
+        assert!(!more(Engine::Libsql) && none(Engine::Libsql));
+    }
+
+    #[test]
+    fn a_session_closed_at_the_next_statement_is_upgraded_once() {
+        for engine in IN_PARTS.into_iter().chain(SETTLING).chain(QUEUED) {
+            let mut flag = open(engine);
+            let first = flag.next(Some(CLOSED), false).unwrap();
+            assert!(unconfirmed(&first), "{engine:?}: {first:?}");
+            let second = flag.next(Some(CLOSED), false).unwrap();
+            assert!(plain(&second), "{engine:?}: {second:?}");
+        }
+    }
+
+    #[test]
+    fn a_statement_error_ends_the_write_only_where_the_batch_cannot_run_on() {
+        let fail = |f: &mut Unconfirmed| {
+            drop(f.seen::<()>(Err(ExecuteError::database("547", "refused"))));
+        };
+        for engine in IN_PARTS {
+            assert!(warns_after(engine, fail), "{engine:?}");
+        }
+        for engine in SETTLING {
+            assert!(!warns_after(engine, fail), "{engine:?}");
+        }
+    }
+
+    // The drain is over once settle answers and the session is still there.
+    #[test]
+    fn a_settle_that_keeps_the_session_confirms_everything_sent() {
+        for engine in IN_PARTS.into_iter().chain(SETTLING).chain(QUEUED) {
+            let answers = [
+                Ok(()),
+                Err(ExecuteError::Cancelled),
+                Err(ExecuteError::Timeout),
+                Err(ExecuteError::database("547", "refused")),
+            ];
+            for answer in answers {
+                let label = format!("{engine:?}: {answer:?}");
+                assert!(!warns_after(engine, |f| drop(f.settled(answer))), "{label}");
+            }
+            assert!(!warns_after(engine, |f| drop(f.settled_txn(Ok(())))));
+        }
+    }
+
+    /// A MongoDB write that was cancelled, then a read prepared after it.
+    fn cancelled_write_then_a_read() -> (Unconfirmed, bool) {
+        let mut flag = open(Engine::Mongodb);
+        drop(flag.seen::<()>(Err(ExecuteError::Cancelled)));
+        drop(flag.next(NEXT, false));
+        let read = classified(Engine::Postgres, "SELECT 1");
+        let persists = flag.sending("db.t.find()", &read, TxnState::Unknown);
+        (flag, persists)
+    }
+
+    #[test]
+    fn a_mongodb_read_that_ran_confirms_the_write_before_it() {
+        let (mut flag, persists) = cancelled_write_then_a_read();
+        flag.ran(Ok(()), persists).unwrap();
+        let r = flag.seen(CLOSED);
+        assert!(plain(&r), "{r:?}");
+        assert!(warns_after(Engine::Mongodb, |f| drop(f.ran(Ok(()), true))));
+        assert!(warns_after(Engine::Postgres, |f| drop(
+            f.ran(Ok(()), false)
+        )));
+    }
+
+    #[test]
+    fn a_mongodb_read_that_met_the_loss_still_warns_of_the_write_before_it() {
+        let (mut flag, persists) = cancelled_write_then_a_read();
+        let r = flag.ran(CLOSED, persists);
+        assert!(unconfirmed(&r), "{r:?}");
+    }
+
+    // DuckDB nests block comments as Postgres does, so both can hide the first word.
+    #[cfg(feature = "duckdb")]
+    #[test]
+    fn duckdb_nests_block_comments() {
+        let db = ::duckdb::Connection::open_in_memory().unwrap();
+        db.execute_batch("BEGIN").unwrap();
+        db.execute_batch(NESTED_COMMIT).unwrap();
+        assert!(db.is_autocommit());
+    }
 
     #[test]
     fn a_write_cut_by_a_closed_session_is_reported_once() {

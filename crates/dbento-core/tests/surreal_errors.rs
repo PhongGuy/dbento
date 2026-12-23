@@ -176,6 +176,45 @@ async fn a_lost_socket_ends_a_running_statement_with_the_reason() {
     assert!(next.closes_session(), "{next:?}");
 }
 
+/// Reads the first result of a batch that writes later on, then cuts the socket: before the next
+/// result is asked for, or while it is being skipped. The LET keeps the statements in one batch.
+async fn cut_after_the_first_result(skipping: bool) -> ExecuteError {
+    let db = surreal_db().await;
+    let (mut s, mut pipe) = sr_proxied(&db, "", SessionOptions::default()).await;
+    let mut script = s.script("LET $a = 1; SLEEP 5s; CREATE x");
+    let first = script.next().await.unwrap().unwrap();
+    collect(first, Limits::default()).await.unwrap();
+    if skipping {
+        script.next().await.unwrap().unwrap().skip();
+        let cut = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            pipe.cut();
+        };
+        let (next, ()) = tokio::join!(script.next(), cut);
+        return next
+            .expect("the lost socket ends the script")
+            .err()
+            .unwrap();
+    }
+    pipe.cut();
+    match script.next().await.unwrap() {
+        Err(e) => e,
+        Ok(later) => collect(later, Limits::default()).await.err().unwrap(),
+    }
+}
+
+// The named reason outranks the general warning of an unconfirmed write.
+#[tokio::test]
+async fn a_socket_lost_between_the_results_of_a_batch_keeps_its_reason() {
+    for skipping in [false, true] {
+        let e = cut_after_the_first_result(skipping).await;
+        assert!(
+            matches!(&e, ExecuteError::SessionEnded { reason } if reason.contains("lost")),
+            "skipping {skipping}: {e:?}"
+        );
+    }
+}
+
 fn call_bound() -> SessionOptions {
     let mut opts = SessionOptions::default();
     opts.bounds.call = Some(Duration::from_secs(1));

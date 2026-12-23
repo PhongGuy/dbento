@@ -575,7 +575,7 @@ fn mysql_statement_commits(sql: &str) -> bool {
 }
 
 /// The rest of `sql` after `word`, a slice of it.
-pub(crate) fn after_word<'a>(sql: &'a str, word: &str) -> &'a str {
+fn after_word<'a>(sql: &'a str, word: &str) -> &'a str {
     &sql[word.as_ptr() as usize - sql.as_ptr() as usize + word.len()..]
 }
 

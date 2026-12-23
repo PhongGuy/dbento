@@ -340,28 +340,7 @@ async fn load(
             deadline.as_secs()
         ));
     };
-    let closed = match &answer {
-        Ok(
-            Asked::Listing(Err(IntrospectError::Execute(e)))
-            | Asked::Definition(Err(DefinitionError::Execute(e))),
-        ) => e.closes_session(),
-        _ => false,
-    };
-    let lost = closed
-        || matches!(
-            answer,
-            Err(_)
-            // A Redis browse that timed out has already ended its session.
-            | Ok(Asked::Keys(Err(
-                KeyBrowseError::SessionEnded { .. } | KeyBrowseError::Timeout
-            )))
-            | Ok(Asked::Docs(Err(
-                KeyBrowseError::SessionEnded { .. } | KeyBrowseError::Timeout
-            )))
-            | Ok(Asked::Objects(Err(
-                ObjectBrowseError::SessionEnded { .. } | ObjectBrowseError::Timeout
-            )))
-        );
+    let lost = answer.as_ref().map_or(true, session_ended);
     // S3 listing errors carry the store's own text, which is shown escaped.
     let listing_message = if s3 {
         object_listing_message
@@ -380,6 +359,25 @@ async fn load(
             .map_err(|e| e.to_string()),
         Ok(Asked::Objects(r)) => r.map(object_batch).map_err(|e| object_error_text(&e)),
         Err(_) => Err("the catalog session stopped".into()),
+    }
+}
+
+// Whether the session behind `answer` is gone, so the next load must connect again.
+fn session_ended(answer: &Asked) -> bool {
+    match answer {
+        Asked::Listing(Err(IntrospectError::Execute(e)))
+        | Asked::Definition(Err(DefinitionError::Execute(e))) => e.closes_session(),
+        // A Redis browse that timed out has already ended its session.
+        Asked::Keys(Err(KeyBrowseError::SessionEnded { .. } | KeyBrowseError::Timeout))
+        | Asked::Docs(Err(KeyBrowseError::SessionEnded { .. } | KeyBrowseError::Timeout))
+        | Asked::Objects(Err(
+            ObjectBrowseError::SessionEnded { .. } | ObjectBrowseError::Timeout,
+        )) => true,
+        Asked::Listing(_)
+        | Asked::Definition(_)
+        | Asked::Keys(_)
+        | Asked::Docs(_)
+        | Asked::Objects(_) => false,
     }
 }
 
@@ -504,4 +502,25 @@ async fn count(s: &mut Session, rel: &RelationRef) -> Result<u64, IntrospectErro
         }
     }
     n.ok_or_else(|| unexpected("count(*) gave no number"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dbento_core::ExecuteError;
+
+    #[test]
+    fn a_listing_or_definition_that_lost_the_session_drops_it() {
+        for (e, ended) in [
+            (ExecuteError::WriteUnconfirmed, true),
+            (ExecuteError::SessionClosed, true),
+            (ExecuteError::Timeout, false),
+        ] {
+            let label = e.to_string();
+            let listing = Asked::Listing(Err(IntrospectError::Execute(e)));
+            assert_eq!(session_ended(&listing), ended, "{label}");
+        }
+        let lost = DefinitionError::Execute(ExecuteError::WriteUnconfirmed);
+        assert!(session_ended(&Asked::Definition(Err(lost))));
+    }
 }
