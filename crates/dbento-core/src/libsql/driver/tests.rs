@@ -1608,9 +1608,40 @@ async fn holding_proxy(upstream: &str, hold: Arc<AtomicBool>) -> String {
     url
 }
 
+/// The shared sqld, held by one test at a time. Its database has a single write lock, so a test
+/// that holds it stalls any other's write past its grace. Every `sqld_` helper here takes this.
+struct SqldTurn {
+    server: dbento_testkit::LibsqlServer,
+    _turn: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl std::ops::Deref for SqldTurn {
+    type Target = dbento_testkit::LibsqlServer;
+
+    fn deref(&self) -> &Self::Target {
+        &self.server
+    }
+}
+
+/// Waits for this test's turn on the shared sqld, then makes a fresh table `table` there.
+async fn sqld_turn(table: &str) -> SqldTurn {
+    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    // The handle comes first, so waiting tests keep the one container alive between turns.
+    let server = dbento_testkit::libsql_server().await;
+    let turn = TURN.lock().await;
+    let create = format!("CREATE TABLE {table}(x)");
+    server
+        .run(&[&format!("DROP TABLE IF EXISTS {table}"), &create])
+        .await;
+    SqldTurn {
+        server,
+        _turn: turn,
+    }
+}
+
 /// A read-write session on `url`, which reaches `server`'s sqld.
 async fn sqld_session(
-    server: &dbento_testkit::LibsqlServer,
+    server: &SqldTurn,
     url: &str,
     timeout: Option<Duration>,
     drain: Option<Duration>,
@@ -1631,7 +1662,7 @@ async fn sqld_session(
 }
 
 /// The rows of `table`, read on a fresh session straight to sqld.
-async fn sqld_rows(server: &dbento_testkit::LibsqlServer, table: &str) -> usize {
+async fn sqld_rows(server: &SqldTurn, table: &str) -> usize {
     let mut s = sqld_session(server, server.url(), None, None).await;
     let (rows, end) = read(&mut s, &format!("SELECT x FROM {table}")).await;
     end.unwrap();
@@ -1640,7 +1671,7 @@ async fn sqld_rows(server: &dbento_testkit::LibsqlServer, table: &str) -> usize 
 }
 
 /// Whether a fresh autocommit write to `table` gets through within 3 s.
-async fn sqld_write_lock_free(server: &dbento_testkit::LibsqlServer, table: &str) -> String {
+async fn sqld_write_lock_free(server: &SqldTurn, table: &str) -> String {
     let mut s = sqld_session(server, server.url(), None, None).await;
     let sql = format!("INSERT INTO {table} VALUES (99)");
     let answer = tokio::time::timeout(Duration::from_secs(3), read(&mut s, &sql)).await;
@@ -1652,12 +1683,8 @@ async fn sqld_write_lock_free(server: &dbento_testkit::LibsqlServer, table: &str
 async fn sqld_behind_proxy(
     table: &str,
     timeout: Option<Duration>,
-) -> (dbento_testkit::LibsqlServer, Arc<AtomicBool>, Session) {
-    let server = dbento_testkit::libsql_server().await;
-    let create = format!("CREATE TABLE {table}(x)");
-    server
-        .run(&[&format!("DROP TABLE IF EXISTS {table}"), &create])
-        .await;
+) -> (SqldTurn, Arc<AtomicBool>, Session) {
+    let server = sqld_turn(table).await;
     let hold = Arc::new(AtomicBool::new(false));
     let url = holding_proxy(server.url(), Arc::clone(&hold)).await;
     let drain = Some(Duration::from_millis(500));
@@ -1822,14 +1849,8 @@ async fn step_holding_proxy(upstream: &str, armed: Arc<AtomicBool>) -> String {
 
 /// A fresh table `table` on a shared sqld, and a session to it at a 300 ms drain cap through a
 /// step-holding proxy.
-async fn sqld_behind_step_hold(
-    table: &str,
-) -> (dbento_testkit::LibsqlServer, Arc<AtomicBool>, Session) {
-    let server = dbento_testkit::libsql_server().await;
-    let create = format!("CREATE TABLE {table}(x)");
-    server
-        .run(&[&format!("DROP TABLE IF EXISTS {table}"), &create])
-        .await;
+async fn sqld_behind_step_hold(table: &str) -> (SqldTurn, Arc<AtomicBool>, Session) {
+    let server = sqld_turn(table).await;
     let armed = Arc::new(AtomicBool::new(false));
     let url = step_holding_proxy(server.url(), Arc::clone(&armed)).await;
     let s = sqld_session(&server, &url, None, Some(Duration::from_millis(300))).await;
@@ -1840,7 +1861,7 @@ async fn sqld_behind_step_hold(
 /// rows to a fresh session (the statement finished on the server), then drops the stream and
 /// settles it past the cap.
 async fn sqld_settled_with_its_end_held(
-    server: &dbento_testkit::LibsqlServer,
+    server: &SqldTurn,
     armed: &AtomicBool,
     s: &mut Session,
     (sql, table, rows): (&str, &str, usize),
@@ -1866,7 +1887,7 @@ async fn sqld_settled_with_its_end_held(
 }
 
 /// The rows of `table` other than the lock probe's own 99.
-async fn sqld_rows_but_the_probe(server: &dbento_testkit::LibsqlServer, table: &str) -> usize {
+async fn sqld_rows_but_the_probe(server: &SqldTurn, table: &str) -> usize {
     let mut s = sqld_session(server, server.url(), None, None).await;
     let sql = format!("SELECT x FROM {table} WHERE x <> 99");
     let (rows, end) = read(&mut s, &sql).await;
