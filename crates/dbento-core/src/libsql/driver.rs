@@ -956,6 +956,13 @@ pub(crate) struct LibsqlScript {
     current: Option<(String, Writes)>,
 }
 
+impl LibsqlScript {
+    /// Whether the session has ended.
+    pub(crate) fn ended(&self) -> bool {
+        self.shared.ended.borrow().is_some()
+    }
+}
+
 pub(crate) struct LibsqlStream {
     shared: Arc<Shared>,
     /// `None` once a terminal transition has run.

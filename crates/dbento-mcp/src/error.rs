@@ -284,6 +284,7 @@ impl ToolError {
                 );
             }
             ExecuteError::SessionClosed
+            | ExecuteError::WriteUnconfirmed
             | ExecuteError::SessionEnded { .. }
             | ExecuteError::StoppedAtDrainCap => "session_closed",
             _ => "internal",
@@ -593,6 +594,10 @@ mod tests {
                 "session_closed",
             ),
             (
+                ToolError::from_execute(&ExecuteError::WriteUnconfirmed),
+                "session_closed",
+            ),
+            (
                 ToolError::from_execute(&ExecuteError::SessionEnded {
                     reason: "the connection to the server was lost".into(),
                 }),
@@ -803,6 +808,21 @@ mod tests {
             ToolError::from_execute_on(&unbound, Engine::Mongodb).run_class(),
             Some(RunClass::Failed)
         );
+    }
+
+    /// Without a run class the granted call's outcome is unknown, so its answer ends with the
+    /// note to check before retrying.
+    #[test]
+    fn an_unconfirmed_write_is_a_closed_session_that_proves_no_failure() {
+        let e = &ExecuteError::WriteUnconfirmed;
+        for t in [
+            ToolError::from_execute(e),
+            ToolError::from_execute_on(e, Engine::Postgres),
+        ] {
+            assert_eq!(t.code(), "session_closed");
+            assert_eq!(t.message(), e.to_string());
+            assert_eq!(t.run_class(), None);
+        }
     }
 
     #[test]

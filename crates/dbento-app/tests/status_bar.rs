@@ -3,6 +3,7 @@ use crate::support::{MANY, click_id, label_of, opened, present, wait_real};
 use dbento_app::results_pane::format_rows;
 use dbento_app::runner::Event;
 use dbento_app::status_bar::format_elapsed;
+use dbento_app::txn::COMMIT_UNCONFIRMED;
 use dbento_core::{ColumnInfo, Writes};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext, px};
@@ -115,6 +116,93 @@ fn a_narrow_window_keeps_every_figure_inside_the_bar(cx: &mut TestAppContext) {
         }
     })
     .unwrap();
+}
+/// A production tab after a truncated read, with `notice` as its session note.
+fn noticed(cx: &mut TestAppContext, notice: &str) -> support::Opened {
+    let o = opened(cx, "", "color = \"red\"", 0);
+    o.model(cx).update(cx, |m, _| m.set_max_rows(Some(1_000)));
+    o.run(cx, MANY);
+    o.idle(cx);
+    let m = o.model(cx);
+    m.update(cx, |m, _| m.cancel());
+    wait_real(cx, "the stop", |cx| {
+        m.read_with(cx, |m, _| m.results()[0].store.end().is_some())
+    });
+    let reason = notice.to_owned();
+    m.update(cx, |m, cx| {
+        m.apply(Event::Disconnected { reason });
+        cx.notify();
+    });
+    o
+}
+/// The bounds of the bar, the connection chip, the notice and the PRODUCTION chip at `width`.
+fn chips_at(
+    cx: &mut TestAppContext,
+    o: &support::Opened,
+    width: f32,
+) -> [gpui_kit::Bounds<gpui_kit::Pixels>; 4] {
+    cx.simulate_window_resize(o.win, gpui_kit::size(px(width), px(600.)));
+    cx.run_until_parked();
+    cx.update_window(o.win, |_, w, cx| {
+        w.render_frame(cx);
+        [
+            "status-bar",
+            "status-connection",
+            "status-session",
+            "status-production",
+        ]
+        .map(|id| w.find(id).bounds())
+    })
+    .unwrap()
+}
+#[gpui_kit::test]
+fn a_long_notice_leaves_the_connection_and_production_chips_visible(cx: &mut TestAppContext) {
+    let o = noticed(cx, COMMIT_UNCONFIRMED);
+    let whole = chips_at(cx, &o, 1600.)[3].size.width;
+    for width in [900., 480.] {
+        let [bar, connection, notice, production] = chips_at(cx, &o, width);
+        assert!(
+            production.left() >= bar.left() && production.right() <= bar.right(),
+            "at {width} production {production:?} leaves {bar:?}"
+        );
+        assert_eq!(production.size.width, whole, "at {width} production shrank");
+        assert!(
+            notice.right() <= production.left() && notice.size.width >= px(100.),
+            "at {width} the notice {notice:?} meets {production:?}"
+        );
+        assert!(
+            connection.left() >= bar.left()
+                && connection.right() <= notice.left()
+                && connection.size.width >= px(60.),
+            "at {width} the connection {connection:?} meets {notice:?}"
+        );
+    }
+    assert_eq!(
+        label_of(cx, o.win, "status-session").as_deref(),
+        Some(COMMIT_UNCONFIRMED),
+        "assistive tech still hears it whole"
+    );
+}
+#[gpui_kit::test]
+fn a_notices_tooltip_holds_its_whole_text(cx: &mut TestAppContext) {
+    let o = noticed(cx, COMMIT_UNCONFIRMED);
+    chips_at(cx, &o, 480.);
+    support::hover(cx, o.win, "status-session");
+    // Tooltips show after a hover delay.
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(
+        label_of(cx, o.win, "tooltip-text").as_deref(),
+        Some(COMMIT_UNCONFIRMED)
+    );
+}
+#[gpui_kit::test]
+fn a_short_notice_keeps_its_full_width_beside_the_rest(cx: &mut TestAppContext) {
+    let o = noticed(cx, "cancelled");
+    let wide = chips_at(cx, &o, 1600.);
+    let narrow = chips_at(cx, &o, 700.);
+    assert_eq!(narrow[2].size.width, wide[2].size.width, "the notice");
+    assert_eq!(narrow[3].size.width, wide[3].size.width, "PRODUCTION");
 }
 #[gpui_kit::test]
 fn the_dot_shows_a_colour_inherited_from_the_folder(cx: &mut TestAppContext) {

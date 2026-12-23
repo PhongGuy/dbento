@@ -116,6 +116,7 @@ fn an_iam_refusal_is_a_violation_only_in_a_read_only_session() {
         | ExecuteError::UnboundParameters { .. }
         | ExecuteError::TransactionControl { .. }
         | ExecuteError::SessionClosed
+        | ExecuteError::WriteUnconfirmed
         | ExecuteError::StoppedAtDrainCap
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired
@@ -167,6 +168,7 @@ fn the_error_table_maps_each_wire_error() {
         | ExecuteError::UnboundParameters { .. }
         | ExecuteError::TransactionControl { .. }
         | ExecuteError::SessionClosed
+        | ExecuteError::WriteUnconfirmed
         | ExecuteError::StoppedAtDrainCap
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired
@@ -196,6 +198,7 @@ fn an_encode_failure_says_to_cast_and_that_the_statement_may_have_run() {
         | ExecuteError::UnboundParameters { .. }
         | ExecuteError::TransactionControl { .. }
         | ExecuteError::SessionClosed
+        | ExecuteError::WriteUnconfirmed
         | ExecuteError::StoppedAtDrainCap
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired
@@ -234,6 +237,7 @@ fn a_call_level_error_carries_its_position_and_others_none() {
         | ExecuteError::UnboundParameters { .. }
         | ExecuteError::TransactionControl { .. }
         | ExecuteError::SessionClosed
+        | ExecuteError::WriteUnconfirmed
         | ExecuteError::StoppedAtDrainCap
         | ExecuteError::Syntax { .. }
         | ExecuteError::ResultExpired

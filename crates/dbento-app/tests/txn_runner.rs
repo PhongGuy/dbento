@@ -1,10 +1,11 @@
 //! Manual transactions through the runner: Dbento's own BEGIN, the report after each
 //! statement, Commit and Roll back, and a declined prompt that opens nothing.
 use crate::support::{
-    MANY, fixture, here, manual_cmd, ms_spec, my_spec, next_event, pg_spec, run_cmd, spec,
-    until_event,
+    MANY, fixture, here, manual_cmd, ms_spec, my_spec, next_event, pg_spec, relayed_pg_spec,
+    run_cmd, spec, until_event,
 };
-use dbento_app::runner::{AppLimits, Command, Event, StatementEnd, spawn_on};
+use dbento_app::runner::{AppLimits, Command, Event, Runner, StatementEnd, spawn_on};
+use dbento_app::txn::{COMMIT_UNCONFIRMED, COMMIT_UNCONFIRMED_REFUSED, refused_text};
 use dbento_core::TxnState;
 
 const T: &str = "CREATE TABLE t(x);";
@@ -345,6 +346,177 @@ async fn a_session_lost_during_the_first_statement_still_refuses_one_run() {
     assert!(
         !refused.iter().any(|e| matches!(e, Event::Executing { .. })),
         "{refused:?}"
+    );
+}
+
+/// Waits until the app's session has slept inside `sql` (a LIKE pattern) on the server.
+async fn sleeping_in(db: &dbento_testkit::PgDb, sql: &str) {
+    let probe = format!(
+        "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'dbento' \
+         AND datname = current_database() AND wait_event = 'PgSleep' AND query LIKE '{sql}'"
+    );
+    wait_scalar(db, &probe, "1").await;
+}
+/// Polls `sql` for up to 20 s until it answers `want`.
+async fn wait_scalar(db: &dbento_testkit::PgDb, sql: &str, want: &str) {
+    let reached = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while db.scalar(sql).await.as_deref() != Some(want) {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(reached.is_ok(), "{sql} never answered {want}");
+}
+/// The reasons of every `Disconnected` in `seen`.
+fn disconnects(seen: &[Event]) -> Vec<&str> {
+    seen.iter()
+        .filter_map(|e| {
+            if let Event::Disconnected { reason } = e {
+                Some(reason.as_str())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+fn says(e: &Event, text: &str) -> bool {
+    matches!(e, Event::TransactionFailed { message, unknown: true } if message == text)
+}
+/// Runs `sql`, which ends in a COMMIT of one row of `t`, with the connection cut while that
+/// COMMIT runs. The server does not notice the cut while the trigger sleeps, so it commits.
+async fn cut_commit(
+    sql: &str,
+) -> (
+    dbento_testkit::PgDb,
+    tempfile::TempDir,
+    Runner,
+    crate::support::Relay,
+    Vec<Event>,
+) {
+    let (db, dir, spec, relay) = relayed_pg_spec().await;
+    db.admin()
+        .await
+        .batch_execute(
+            "CREATE TABLE t(x int); \
+             CREATE FUNCTION hold() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN PERFORM pg_sleep(4); RETURN NULL; END $$; \
+             CREATE CONSTRAINT TRIGGER holds AFTER INSERT ON t DEFERRABLE INITIALLY DEFERRED \
+             FOR EACH ROW EXECUTE FUNCTION hold()",
+        )
+        .await
+        .unwrap();
+    let r = spawn_on(&here(), spec);
+    r.send(run_cmd(1, sql, None));
+    sleeping_in(&db, "%COMMIT%").await;
+    relay.cut();
+    let seen = run_done(&r.events(), 1).await;
+    (db, dir, r, relay, seen)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_cut_during_a_typed_commit_never_claims_a_rollback() {
+    let (db, _dir, r, _relay, seen) = cut_commit("BEGIN; INSERT INTO t VALUES (1); COMMIT").await;
+    let ev = r.events();
+    assert!(
+        !seen
+            .iter()
+            .any(|e| matches!(e, Event::TransactionLost { .. })),
+        "a commit that may have gone through is not a rollback: {seen:?}"
+    );
+    assert_eq!(disconnects(&seen), [COMMIT_UNCONFIRMED], "{seen:?}");
+    let n = seen.len();
+    assert!(
+        matches!(seen[n - 4], Event::Disconnected { .. })
+            && says(&seen[n - 3], COMMIT_UNCONFIRMED)
+            && matches!(
+                seen[n - 2],
+                Event::Transaction {
+                    state: TxnState::Idle,
+                    statements: 0,
+                    since: None
+                }
+            ),
+        "{seen:?}"
+    );
+    r.send(run_cmd(2, "INSERT INTO t VALUES (2)", None));
+    let refused = run_done(&ev, 2).await;
+    assert!(
+        matches!(&refused[..], [failed, Event::RunDone { .. }] if says(failed, COMMIT_UNCONFIRMED_REFUSED)),
+        "{refused:?}"
+    );
+    wait_scalar(&db, "SELECT string_agg(x::text, ',') FROM t", "1").await;
+    r.send(run_cmd(3, "SELECT 1", None));
+    assert_eq!(executed(&run_done(&ev, 3).await), [0], "refused only once");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_after_an_unconfirmed_commit_also_names_lost_settings() {
+    let (_db, _dir, r, _relay, _seen) =
+        cut_commit("SET search_path = public; BEGIN; INSERT INTO t VALUES (1); COMMIT").await;
+    let ev = r.events();
+    r.send(run_cmd(2, "SELECT 1", None));
+    let refused = run_done(&ev, 2).await;
+    // The tab keeps only the last notice, so the refusal itself names the settings.
+    assert!(
+        matches!(
+            &refused[..],
+            [Event::SettingsLost { run_id: 2 }, failed, Event::RunDone { .. }]
+                if says(failed, &refused_text(true))
+        ),
+        "{refused:?}"
+    );
+    r.send(run_cmd(3, "SELECT 1", None));
+    assert_eq!(executed(&run_done(&ev, 3).await), [0], "refused only once");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_cut_during_a_read_says_only_that_the_session_closed() {
+    let (db, _dir, spec, relay) = relayed_pg_spec().await;
+    let r = spawn_on(&here(), spec);
+    let ev = r.events();
+    r.send(run_cmd(1, "SELECT pg_sleep(30)", None));
+    sleeping_in(&db, "%pg_sleep(30)%").await;
+    relay.cut();
+    let seen = run_done(&ev, 1).await;
+    assert_eq!(
+        disconnects(&seen),
+        ["the session closed; a transaction not yet committed is lost"],
+        "{seen:?}"
+    );
+    assert!(
+        !seen.iter().any(|e| matches!(
+            e,
+            Event::SettleFailed { .. }
+                | Event::TransactionFailed { .. }
+                | Event::TransactionLost { .. }
+        )),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_cut_during_a_write_in_an_open_transaction_loses_the_transaction() {
+    let (db, _dir, spec, relay) = relayed_pg_spec().await;
+    let r = spawn_on(&here(), spec);
+    let ev = r.events();
+    r.send(run_cmd(
+        1,
+        "CREATE TABLE t(x int); BEGIN; INSERT INTO t SELECT 1 FROM pg_sleep(30)",
+        None,
+    ));
+    sleeping_in(&db, "%INSERT%").await;
+    relay.cut();
+    let seen = run_done(&ev, 1).await;
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, Event::TransactionLost { statements: 2 })),
+        "{seen:?}"
+    );
+    assert!(
+        !seen
+            .iter()
+            .any(|e| matches!(e, Event::TransactionFailed { .. })),
+        "{seen:?}"
     );
 }
 

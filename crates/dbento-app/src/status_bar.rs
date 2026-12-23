@@ -21,6 +21,10 @@ use crate::{theme, ui};
 
 /// The status bar's height at the window's foot.
 pub(crate) const STATUS_HEIGHT: Pixels = px(28.);
+// The width the left side keeps beside a long note.
+const LEFT_MIN: Pixels = px(120.);
+// The width the connection chip keeps: its colour and the start of its name.
+const CONNECTION_MIN: Pixels = px(80.);
 
 /// A duration as people read it: "12 ms" under a second, else "1.25 s".
 pub fn format_elapsed(d: Duration) -> String {
@@ -173,12 +177,18 @@ pub fn status_bar(
             .text_size(mono_size)
             .child(text)
     };
-    // The left side shrinks, statement first and connection only once that is gone;
-    // the figures and the right side never do.
-    let mut left = div().flex().items_center().gap_1p5().flex_1().min_w_0();
+    // The left side gives way first, down to `LEFT_MIN`: its statement, then its connection, and
+    // past that its figures are clipped. Only then does the right side shrink, by its note alone.
+    let mut left = div()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .flex_1()
+        .min_w(LEFT_MIN)
+        .overflow_hidden();
     let mut right = div()
         .flex()
-        .flex_none()
+        .min_w_0()
         .items_center()
         .gap_1p5()
         .children(team);
@@ -197,7 +207,7 @@ pub fn status_bar(
         .id("status-connection")
         .aria_label(label.clone())
         .test_support()
-        .min_w_0();
+        .min_w(CONNECTION_MIN);
     connection.style().flex_shrink = Some(0.01);
     if let Some(color) = conn.effective_color() {
         connection = connection.child(
@@ -300,10 +310,24 @@ pub fn status_bar(
         model.notice()
     };
     if let Some(text) = note {
-        right = right.child(ui::chip("status-session", text.to_owned(), cx));
+        let tip = text.to_owned();
+        right = right.child(
+            ui::chip_base(cx)
+                .id("status-session")
+                .aria_label(text.to_owned())
+                .test_support()
+                .flex_shrink(1.)
+                .min_w_0()
+                .tooltip(move |window, cx| theme::tooltip(tip.clone(), window, cx))
+                .child(div().min_w_0().truncate().child(text.to_owned())),
+        );
     }
     if conn.is_production() {
-        right = right.child(ui::production_chip(cx));
+        right = right.child(
+            ui::production_chip(cx)
+                .id("status-production")
+                .test_support(),
+        );
     }
     bar(frame).child(left).child(right)
 }

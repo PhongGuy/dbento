@@ -36,7 +36,10 @@ use crate::objects::{ObjectItem, object_error_text};
 use crate::parks::{self, Parked};
 use crate::results::{AUTO_LOAD_ROWS, OwnLimit, ResultLedger, own_pause};
 use crate::ssh::{self, not_trusted, ssh_hint, unknown_key};
-use crate::txn::{COMMIT_UNKNOWN, NOTHING_OPEN, TxnTrack};
+use crate::txn::{
+    COMMIT_UNCONFIRMED, COMMIT_UNKNOWN, NOTHING_OPEN, Refusal, TxnTrack, WRITE_UNCONFIRMED,
+    refused_text,
+};
 
 /// The answer to `Command::SourceColumns`: per column, the relation's column it reads.
 pub type SourceColumns = Result<Vec<Option<String>>, String>;
@@ -298,7 +301,8 @@ pub enum Event {
     Settling {
         run_id: u64,
     },
-    /// Settling after a run reported an error; the session is kept.
+    /// Settling after a run reported an error. The session is kept, unless the error is a write
+    /// that was never confirmed: then `Disconnected` follows.
     SettleFailed {
         message: String,
     },
@@ -311,7 +315,8 @@ pub enum Event {
         /// When the block opened; None when idle.
         since: Option<SystemTime>,
     },
-    /// The session died with a transaction open; its `statements` were rolled back.
+    /// The session died with a transaction open; its `statements` were rolled back. Never sent
+    /// when the transaction may have committed: that is a `TransactionFailed` marked `unknown`.
     TransactionLost {
         statements: u64,
     },
@@ -321,8 +326,9 @@ pub enum Event {
         run_id: u64,
         stmt: usize,
     },
-    /// A Commit, Rollback or Dbento's own BEGIN failed. `unknown` marks a COMMIT whose
-    /// connection broke before its answer, which also closes the session.
+    /// A Commit, Rollback or Dbento's own BEGIN failed. `unknown` marks a COMMIT, typed ones
+    /// included, whose connection broke before its answer, which also closes the session. The
+    /// run after a typed one is refused once with it.
     TransactionFailed {
         message: String,
         unknown: bool,
@@ -804,8 +810,12 @@ async fn run(
             if settings {
                 let _ = events.send(Event::SettingsLost { run_id }).await;
             }
-            if let Some(statements) = txn_lost {
-                let _ = events.send(Event::TransactionLost { statements }).await;
+            if let Some(refusal) = txn_lost {
+                let refused = match refusal {
+                    Refusal::RolledBack(statements) => Event::TransactionLost { statements },
+                    Refusal::Unconfirmed => commit_unconfirmed(refused_text(settings)),
+                };
+                let _ = events.send(refused).await;
             }
             let _ = events.send(Event::RunDone { run_id }).await;
             next = idle(&inbox, &mut session, &mut lost_settings, &txn, &events).await;
@@ -961,7 +971,7 @@ async fn whole_export(
         |c: &Command| matches!(c, Command::CancelExport { export_id: id } if *id == export_id);
     let (result, after) = watch_inbox(export, &cancel, own, inbox, events).await;
     let tail = match &result {
-        Err(ExportError::SessionLost(_)) => Tail::Lost,
+        Err(ExportError::SessionLost(e)) => Tail::lost(e),
         Ok(_) | Err(_) => Tail::Clean,
     };
     // Only a Cut tail sends `Settling`, so the run id it would carry is never read.
@@ -995,7 +1005,7 @@ async fn whole_count(
     let own = |c: &Command| matches!(c, Command::CancelCount { count_id: id } if *id == count_id);
     let (result, after) = watch_inbox(count, &cancel, own, inbox, events).await;
     let tail = match &result {
-        Err(CountError::SessionLost(_)) => Tail::Lost,
+        Err(CountError::SessionLost(e)) => Tail::lost(e),
         Ok(_) | Err(_) => Tail::Clean,
     };
     finish(session, lost, txn, tail, false, 0, events).await;
@@ -1201,7 +1211,7 @@ pub fn database_label(engine: Engine, name: &str) -> String {
 
 /// Why a session ends: a cut-short read-only result, or a lost connection.
 const CUT_READ_ONLY: &str = "the read-only session closed to end a cut-short result";
-const LOST: &str = "the session closed; any open transaction is lost";
+const LOST: &str = "the session closed; a transaction not yet committed is lost";
 /// Why a Commit or Rollback that raised no error still failed: the state after it is unknown.
 const END_UNCONFIRMED: &str = "the session cannot tell whether the transaction ended";
 /// Added to a SQLite commit that failed while another tab's read still held the file.
@@ -1212,7 +1222,8 @@ pub const SETTINGS_LOST: &str = "The connection was reopened and this session's 
 
 /// Ends a run's use of the session. A cut-short read-only result closes it outright, unless
 /// `keep_state` asks to keep the session, when the cut is cancelled and settled; any other
-/// run settles, reporting a drain error or closing the session past the drain cap.
+/// run settles, reporting a drain error or closing the session past the drain cap. A session
+/// that closed on an unconfirmed write says so and never claims a rollback.
 async fn finish(
     session: &mut Option<Session>,
     lost: &mut bool,
@@ -1223,10 +1234,12 @@ async fn finish(
     events: &Sender<Event>,
 ) {
     let Some(s) = session.as_mut() else { return };
+    // None when the session closed on a write the database never confirmed.
     let reason = match tail {
-        Tail::Lost => LOST.to_owned(),
-        Tail::StoppedAtCap => ExecuteError::StoppedAtDrainCap.to_string(),
-        Tail::Cut if s.is_read_only() && !keep_state => CUT_READ_ONLY.to_owned(),
+        Tail::Lost => Some(LOST.to_owned()),
+        Tail::Unconfirmed => None,
+        Tail::StoppedAtCap => Some(ExecuteError::StoppedAtDrainCap.to_string()),
+        Tail::Cut if s.is_read_only() && !keep_state => Some(CUT_READ_ONLY.to_owned()),
         Tail::Clean | Tail::Cut => {
             if matches!(tail, Tail::Cut) {
                 // A read-only cut has nothing to commit, so its rows are cancelled, not drained.
@@ -1240,11 +1253,13 @@ async fn finish(
                 // A user's Stop comes with a cancel; one that ends the cut's drain is that Stop
                 // landing late, not a failure.
                 Err(ExecuteError::Cancelled) if matches!(tail, Tail::Cut) => return,
-                Err(ExecuteError::SessionClosed) => LOST.to_owned(),
-                // A write stopped at the drain cap, or a session that ended: its own words say why.
-                Err(e @ (ExecuteError::StoppedAtDrainCap | ExecuteError::SessionEnded { .. })) => {
-                    e.to_string()
+                Err(ExecuteError::SessionClosed) => Some(LOST.to_owned()),
+                Err(ExecuteError::WriteUnconfirmed) => {
+                    let _ = events.send(settle_unconfirmed()).await;
+                    None
                 }
+                // A write stopped at the drain cap or a session that ended: its own words say why.
+                Err(e) if e.closes_session() => Some(e.to_string()),
                 Err(e) => {
                     let message = e.to_string();
                     let _ = events.send(Event::SettleFailed { message }).await;
@@ -1257,9 +1272,56 @@ async fn finish(
     if let Some(s) = drop_session(session, lost) {
         let _ = s.close().await;
     }
+    let Some(reason) = reason else {
+        report_unconfirmed(txn, events).await;
+        return;
+    };
     let _ = events.send(Event::Disconnected { reason }).await;
     report_loss(txn, events).await;
 }
+
+/// The tab's word for a write whose loss came up while its unread rows were discarded; the
+/// tab's history then no longer shows that statement as fine.
+fn settle_unconfirmed() -> Event {
+    Event::SettleFailed {
+        message: WRITE_UNCONFIRMED.to_owned(),
+    }
+}
+
+/// `message` about a transaction that may or may not have been committed.
+fn commit_unconfirmed(message: String) -> Event {
+    Event::TransactionFailed {
+        message,
+        unknown: true,
+    }
+}
+
+/// After a session closed on an unconfirmed write. With a block open only a statement that may
+/// have committed it goes unconfirmed, so the block is never reported rolled back; the tab is
+/// told the session is idle again and one run is refused.
+async fn report_unconfirmed(txn: &Mutex<TxnTrack>, events: &Sender<Event>) {
+    let open = lock(txn).unconfirmed();
+    let reason = if open {
+        COMMIT_UNCONFIRMED
+    } else {
+        WRITE_UNCONFIRMED
+    };
+    let reason = reason.to_owned();
+    let _ = events.send(Event::Disconnected { reason }).await;
+    if open {
+        let _ = events
+            .send(commit_unconfirmed(COMMIT_UNCONFIRMED.to_owned()))
+            .await;
+        let _ = events.send(IDLE).await;
+    }
+}
+
+/// The report that no transaction is open.
+const IDLE: Event = Event::Transaction {
+    state: TxnState::Idle,
+    statements: 0,
+    since: None,
+};
 
 /// After a session died: a block it held open is reported lost, with the statements it
 /// took along, and the tab is told the session is idle again. Arms one refused run.
@@ -1267,12 +1329,7 @@ async fn report_loss(txn: &Mutex<TxnTrack>, events: &Sender<Event>) {
     let lost = lock(txn).lost();
     if let Some(statements) = lost {
         let _ = events.send(Event::TransactionLost { statements }).await;
-        let idle = Event::Transaction {
-            state: TxnState::Idle,
-            statements: 0,
-            since: None,
-        };
-        let _ = events.send(idle).await;
+        let _ = events.send(IDLE).await;
     }
 }
 
@@ -1530,13 +1587,15 @@ enum After {
 }
 
 /// How the last statement a script executed left the session.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tail {
     Clean,
     /// It ended truncated or stopped, so rows may be left unread.
     Cut,
     /// The connection is gone.
     Lost,
+    /// The connection is gone, and a statement that may have saved changes went unconfirmed.
+    Unconfirmed,
     /// The connection was dropped to stop a write that outlasted the drain cap.
     StoppedAtCap,
 }
@@ -1547,11 +1606,20 @@ impl Tail {
         match end {
             StatementEnd::Truncated(_) | StatementEnd::Stopped { .. } => Some(Tail::Cut),
             StatementEnd::Failed(ExecuteError::StoppedAtDrainCap) => Some(Tail::StoppedAtCap),
-            StatementEnd::Failed(e) if e.closes_session() => Some(Tail::Lost),
+            StatementEnd::Failed(e) if e.closes_session() => Some(Tail::lost(e)),
             StatementEnd::Complete(_) | StatementEnd::Failed(_) | StatementEnd::Planned => {
                 Some(Tail::Clean)
             }
             StatementEnd::Skipped => None,
+        }
+    }
+
+    /// The tail of a session that `e` ended.
+    fn lost(e: &ExecuteError) -> Tail {
+        if matches!(e, ExecuteError::WriteUnconfirmed) {
+            Tail::Unconfirmed
+        } else {
+            Tail::Lost
         }
     }
 }
@@ -1747,6 +1815,12 @@ async fn run_script(
         // The clock starts after preparing, as in `dbento run`, so a prepare error takes none.
         let mut pending = match script.next().await {
             None => return (After::Idle, tail),
+            // Asking for the next statement sends no write, so the unconfirmed one was already
+            // running: the statement before, or a later part of its batch. No new one is blamed.
+            Some(Err(ExecuteError::WriteUnconfirmed)) => {
+                cx.send(settle_unconfirmed()).await;
+                return (After::Idle, Tail::Unconfirmed);
+            }
             Some(Err(e)) => {
                 let end = StatementEnd::Failed(e);
                 tail = Tail::of(&end).unwrap_or(tail);
@@ -1927,7 +2001,7 @@ async fn run_script(
                             rows: tally.rows,
                             reason: StopReason::Lost,
                         },
-                        Some(Tail::Lost),
+                        Some(Tail::lost(&e)),
                     ),
                     AfterPark::Failed => (StatementEnd::Failed(e), None),
                 }
@@ -2556,6 +2630,7 @@ fn after_park(e: &ExecuteError) -> AfterPark {
         ExecuteError::ResultExpired => AfterPark::Idle,
         ExecuteError::Cancelled => AfterPark::Truncated,
         ExecuteError::SessionClosed
+        | ExecuteError::WriteUnconfirmed
         | ExecuteError::SessionEnded { .. }
         | ExecuteError::StoppedAtDrainCap => AfterPark::Lost,
         ExecuteError::Database { code, sqlstate, .. }
@@ -2645,8 +2720,8 @@ async fn answer(
 #[cfg(test)]
 mod tests {
     use super::{
-        AfterPark, AppLimits, Command, Event, RunnerSpec, RunnerTuning, StatementEnd, after_park,
-        lost_connection, spawn_gated, spawn_tuned, sqlite_file,
+        AfterPark, AppLimits, Command, Event, RunnerSpec, RunnerTuning, StatementEnd, Tail,
+        after_park, lost_connection, spawn_gated, spawn_tuned, sqlite_file,
     };
     use crate::parks;
     use crate::results::ResultLedger;
@@ -2938,10 +3013,30 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_session_is_unconfirmed_only_when_the_core_says_so() {
+        let failed = |e| Tail::of(&StatementEnd::Failed(e));
+        assert_eq!(
+            failed(ExecuteError::WriteUnconfirmed),
+            Some(Tail::Unconfirmed)
+        );
+        assert_eq!(failed(ExecuteError::SessionClosed), Some(Tail::Lost));
+        assert_eq!(
+            failed(ExecuteError::StoppedAtDrainCap),
+            Some(Tail::StoppedAtCap)
+        );
+        assert_eq!(
+            Tail::lost(&ExecuteError::WriteUnconfirmed),
+            Tail::Unconfirmed
+        );
+        assert_eq!(Tail::lost(&ExecuteError::SessionClosed), Tail::Lost);
+    }
+
+    #[test]
     fn a_failed_read_after_the_park_ends_by_its_kind() {
         assert_eq!(after_park(&ExecuteError::Timeout), AfterPark::Expired);
         assert_eq!(after_park(&ExecuteError::Cancelled), AfterPark::Truncated);
         assert_eq!(after_park(&ExecuteError::SessionClosed), AfterPark::Lost);
+        assert_eq!(after_park(&ExecuteError::WriteUnconfirmed), AfterPark::Lost);
         assert_eq!(
             after_park(&ExecuteError::StoppedAtDrainCap),
             AfterPark::Lost
