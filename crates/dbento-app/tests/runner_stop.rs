@@ -342,3 +342,163 @@ async fn a_cancelled_drain_before_a_clean_end_still_reports() {
         "{seen:?}"
     );
 }
+
+/// Runs `setup` as run 0, then `sql` as run 1 on a runner whose event channel holds one event,
+/// so the runner waits after executing statement 0 until its `Executing` is read. `cut` is sent in that wait, and
+/// with `cancel` the engine cancel fires after it, as the tab's Stop does. Returns run 1's
+/// events and the runner.
+async fn cut_after_execute(
+    spec: RunnerSpec,
+    setup: &str,
+    sql: &str,
+    cut: Command,
+    cancel: bool,
+) -> (Vec<Event>, dbento_app::runner::Runner) {
+    let tuning = RunnerTuning {
+        events_capacity: 1,
+        ..RunnerTuning::default()
+    };
+    let r = spawn_tuned(&here(), spec, tuning);
+    let ev = r.events();
+    r.send(run_cmd(0, setup, None));
+    let Event::Connected { cancel: handle, .. } = next_event(&ev).await else {
+        panic!("the runner did not connect first");
+    };
+    until_event(&ev, |e| matches!(e, Event::RunDone { run_id: 0 })).await;
+    while tokio::time::timeout(Duration::from_millis(200), ev.recv())
+        .await
+        .is_ok()
+    {}
+    r.send(run_cmd(1, sql, None));
+    while ev.is_empty() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    r.send(cut);
+    if cancel {
+        handle.cancel();
+    }
+    let (seen, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        until_event(&ev, |e| matches!(e, Event::RunDone { run_id: 1 })),
+    )
+    .await
+    .expect("run 1 never ended");
+    assert!(
+        matches!(
+            seen.first(),
+            Some(Event::Executing {
+                run_id: 1,
+                stmt: 0,
+                ..
+            })
+        ),
+        "the cut was not sent while statement 0 executed: {seen:?}"
+    );
+    (seen, r)
+}
+
+/// Statement 0's end in `seen`.
+fn first_end(seen: &[Event]) -> &StatementEnd {
+    seen.iter()
+        .find_map(|e| {
+            if let Event::StatementDone { stmt: 0, end, .. } = e {
+                Some(end)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| panic!("statement 0 never ended: {seen:?}"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_after_a_sqlite_write_ran_shows_its_row_count_and_ends_the_script() {
+    let fx = fixture("CREATE TABLE t(x);", "");
+    let (seen, _r) = cut_after_execute(
+        spec(&fx, "lite"),
+        "SELECT 1",
+        "INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)",
+        Command::Stop { run_id: 1 },
+        false,
+    )
+    .await;
+    assert!(
+        matches!(first_end(&seen), StatementEnd::Complete(o) if o.rows_affected == Some(1)),
+        "{seen:?}"
+    );
+    assert!(
+        !seen
+            .iter()
+            .any(|e| matches!(e, Event::Executing { stmt: 1, .. })),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_after_a_sqlite_read_executed_still_stops_it() {
+    let fx = fixture("CREATE TABLE t(x);", "");
+    let (seen, _r) = cut_after_execute(
+        spec(&fx, "lite"),
+        "SELECT 1",
+        "SELECT 1",
+        Command::Stop { run_id: 1 },
+        false,
+    )
+    .await;
+    assert!(
+        matches!(
+            first_end(&seen),
+            StatementEnd::Stopped {
+                reason: StopReason::User,
+                ..
+            }
+        ),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_run_after_a_sqlite_write_ran_still_cuts_it() {
+    let fx = fixture("CREATE TABLE t(x);", "");
+    let (seen, _r) = cut_after_execute(
+        spec(&fx, "lite"),
+        "SELECT 1",
+        "INSERT INTO t VALUES (1)",
+        run_cmd(2, "SELECT 1", None),
+        false,
+    )
+    .await;
+    assert!(
+        matches!(
+            first_end(&seen),
+            StatementEnd::Stopped {
+                reason: StopReason::NewRun,
+                ..
+            }
+        ),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_and_cancel_after_a_postgres_write_ran_never_reads_as_stopped() {
+    let (_db, _dir, spec) = pg_spec("").await;
+    let (seen, r) = cut_after_execute(
+        spec,
+        "CREATE TEMP TABLE t(x int)",
+        "INSERT INTO t VALUES (1)",
+        Command::Stop { run_id: 1 },
+        true,
+    )
+    .await;
+    let end = first_end(&seen);
+    eprintln!("postgres write after Stop and cancel ended {end:?}");
+    assert!(
+        matches!(end, StatementEnd::Complete(o) if o.rows_affected == Some(1))
+            || matches!(
+                end,
+                StatementEnd::Failed(dbento_core::ExecuteError::Cancelled)
+            ),
+        "{seen:?}"
+    );
+    drop(r);
+}

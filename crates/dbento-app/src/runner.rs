@@ -1947,6 +1947,10 @@ async fn run_script(
         if failed {
             return (After::Idle, tail);
         }
+        // The Stop still ends the script, and its cancel may be left for the settle to spend.
+        if tally.stop_seen {
+            return (After::Idle, Tail::Cut);
+        }
         stmt += 1;
     }
 }
@@ -2151,6 +2155,9 @@ struct Tally {
     capped: Option<Outcome>,
     /// When the stream must close; set at its first pause.
     deadline: Option<tokio::time::Instant>,
+    /// This run's Stop reached a statement without columns, which reads on to its real end
+    /// and then ends the script.
+    stop_seen: bool,
 }
 
 impl Tally {
@@ -2209,8 +2216,8 @@ async fn pump(
     let mut paused_sent = false;
     let mut held: Option<ResultBatch> = None;
     loop {
-        // Between batches a new Run, a Close or this run's Stop cuts the stream; a Count or
-        // Export is refused and any other command is dropped.
+        // Between batches a new Run, a Close or this run's Stop cuts the stream (a Stop spares
+        // a statement without columns); a Count or Export is refused and the rest is dropped.
         loop {
             match cx.inbox.try_recv() {
                 // On a held stream a Pull turns an automatic completion back into a park, so
@@ -2233,6 +2240,13 @@ async fn pump(
                 }
                 Ok(c @ (Command::Export { .. } | Command::Count { .. })) => {
                     refuse_busy(c, cx.events).await;
+                }
+                // A write may have finished inside execute, so its Stop reads on to the
+                // engine's answer; the cancel fired with the Stop bounds that read.
+                Ok(Command::Stop { run_id })
+                    if run_id == cx.run_id && stream.columns().is_empty() && tally.rows == 0 =>
+                {
+                    tally.stop_seen = true;
                 }
                 Ok(c) => {
                     if let Some(flow) = cut_by(c, cx.run_id) {
