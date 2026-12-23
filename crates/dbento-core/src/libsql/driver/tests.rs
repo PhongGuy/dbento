@@ -3867,3 +3867,194 @@ async fn sqld_a_savepoint_or_transaction_that_ends_as_it_should_lets_the_session
         assert_eq!(sqld_rows(&server, table).await, saved, "{script:?}");
     }
 }
+
+// A write outside a transaction that gets an error status instead of the server's answer.
+
+fn says_may_have_committed(end: &Result<(), ExecuteError>) -> bool {
+    matches!(end, Err(e) if e.to_string().contains("may or may not have committed"))
+}
+
+/// An autocommit write whose cursor request gets `answer`, under `caller`: its error, or its
+/// settle's once dropped. The session must go on after it.
+async fn autocommit_write_answered(caller: Caller, answer: Vec<u8>) -> Result<(), ExecuteError> {
+    let (open, server) = gated_hrana(vec![answer], Vec::new()).await;
+    let mut s = drained_session(&server, ROOMY_DRAIN).await;
+    let end = match caller {
+        Caller::Waits => {
+            open.send_replace(true);
+            read(&mut s, FAILED_WRITE).await.1
+        }
+        Caller::Cancels => {
+            let cancel = s.cancel_handle();
+            let stop = async { cancel.cancel() };
+            let opened = open_after(&open, Duration::from_millis(50));
+            let (answer, _) = stopped_in_flight(&mut s, &server, FAILED_WRITE, stop, opened).await;
+            answer.map(|_| ())
+        }
+        Caller::Drops => {
+            drop_in_flight(&mut s, &server, FAILED_WRITE).await;
+            open.send_replace(true);
+            s.settle().await
+        }
+    };
+    goes_on(&mut s).await;
+    end
+}
+
+/// Whether the error of a write answered with `status` says it may have committed.
+async fn assert_gateway_status_is_unsure(caller: Caller) {
+    for status in ["502 Bad Gateway", "504 Gateway Timeout"] {
+        let end = autocommit_write_answered(caller, gateway_error(status)).await;
+        assert!(says_may_have_committed(&end), "{status}: {end:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_autocommit_write_a_gateway_answers_says_it_may_have_committed() {
+    assert_gateway_status_is_unsure(Caller::Waits).await;
+}
+
+#[tokio::test]
+async fn an_autocommit_write_cancelled_and_answered_by_a_gateway_says_it_may_have_committed() {
+    assert_gateway_status_is_unsure(Caller::Cancels).await;
+}
+
+#[tokio::test]
+async fn an_autocommit_write_dropped_and_answered_by_a_gateway_says_it_may_have_committed() {
+    assert_gateway_status_is_unsure(Caller::Drops).await;
+}
+
+#[tokio::test]
+async fn an_autocommit_write_refused_before_it_ran_does_not_say_it_may_have_committed() {
+    for caller in [Caller::Waits, Caller::Cancels, Caller::Drops] {
+        for status in ["400 Bad Request", "401 Unauthorized"] {
+            let refusal = reply(status, "", r#"{"error":"no"}"#);
+            let end = autocommit_write_answered(caller, refusal).await;
+            assert!(
+                end.is_err() && !says_may_have_committed(&end),
+                "{caller:?}, {status}: {end:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn sqld_a_saved_autocommit_write_a_gateway_answers_says_it_may_have_committed() {
+    let table = "gateway_insert";
+    for status in ["502 Bad Gateway", "504 Gateway Timeout"] {
+        let server = sqld_turn(table).await;
+        let url = swallowing_proxy(
+            server.url(),
+            Arc::new(AtomicBool::new(true)),
+            Arc::default(),
+            gateway_error(status),
+            CURSOR,
+        )
+        .await;
+        let mut s = sqld_session(&server, &url, None, None).await;
+        let (_, end) = read(&mut s, &format!("INSERT INTO {table} VALUES (1)")).await;
+        assert_eq!(sqld_rows(&server, table).await, 1, "{end:?}");
+        assert!(says_may_have_committed(&end), "{status}: {end:?}");
+    }
+}
+
+#[tokio::test]
+async fn sqld_a_write_that_cannot_be_parsed_does_not_say_it_may_have_committed() {
+    // sqld answers with its own 500, before it runs anything.
+    let table = "unparsed_insert";
+    let server = sqld_turn(table).await;
+    let mut s = sqld_session(&server, server.url(), None, None).await;
+    let (_, end) = read(&mut s, &format!("INSERT INTO {table} VALUES (")).await;
+    assert_eq!(sqld_rows(&server, table).await, 0);
+    assert!(
+        matches!(&end, Err(ExecuteError::Database { code, .. }) if code == "HTTP 500"),
+        "{end:?}"
+    );
+    assert!(!says_may_have_committed(&end), "{end:?}");
+}
+
+/// sqld's own 500 answers to a text it cannot parse, as measured.
+const UNPARSED: [&str; 2] = [
+    "Internal Error: `SQL string could not be parsed: unexpected end of input at (1, 12)`",
+    "Internal Error: `SQL string contains more than one statement`",
+];
+
+fn json_error(status: &str, error: &str) -> Vec<u8> {
+    let body = json!({"error": error}).to_string();
+    reply(status, "content-type: application/json\r\n", &body)
+}
+
+#[tokio::test]
+async fn an_autocommit_write_answered_by_any_status_a_proxy_may_give_says_it_may_have_committed() {
+    let mut answers = vec![
+        json_error("500 Internal Server Error", "upstream failed"),
+        json_error(
+            "500 Internal Server Error",
+            "Internal Error: `disk is gone`",
+        ),
+        // The text alone is not enough: sqld gives its parse refusal as a 500.
+        json_error("502 Bad Gateway", UNPARSED[0]),
+    ];
+    let pages = [
+        "403 Forbidden",
+        "404 Not Found",
+        "405 Method Not Allowed",
+        "500 Internal Server Error",
+        "503 Service Unavailable",
+    ];
+    answers.extend(pages.map(gateway_error));
+    for caller in [Caller::Waits, Caller::Cancels, Caller::Drops] {
+        for answer in &answers {
+            let end = autocommit_write_answered(caller, answer.clone()).await;
+            assert!(
+                says_may_have_committed(&end),
+                "{caller:?}, {}: {end:?}",
+                String::from_utf8_lossy(answer)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_autocommit_write_sqld_cannot_parse_keeps_its_plain_message() {
+    for caller in [Caller::Waits, Caller::Cancels, Caller::Drops] {
+        for error in UNPARSED {
+            let refusal = json_error("500 Internal Server Error", error);
+            let end = autocommit_write_answered(caller, refusal).await;
+            assert!(
+                matches!(&end, Err(ExecuteError::Database { code, message, .. })
+                    if code == "HTTP 500" && message == error),
+                "{caller:?}: {end:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_autocommit_write_answered_by_an_empty_error_says_only_that_it_may_have_committed() {
+    let end = autocommit_write_answered(Caller::Waits, reply("404 Not Found", "", "")).await;
+    assert!(
+        matches!(&end, Err(ExecuteError::Database { message, .. })
+            if message == "the statement may write, and it may or may not have committed"),
+        "{end:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_autocommit_read_answered_by_a_proxy_does_not_say_it_may_have_committed() {
+    for status in [
+        "404 Not Found",
+        "500 Internal Server Error",
+        "502 Bad Gateway",
+    ] {
+        let (open, server) = gated_hrana(vec![gateway_error(status)], Vec::new()).await;
+        open.send_replace(true);
+        let mut s = drained_session(&server, ROOMY_DRAIN).await;
+        let (_, end) = read(&mut s, "SELECT x FROM t").await;
+        assert!(
+            end.is_err() && !says_may_have_committed(&end),
+            "{status}: {end:?}"
+        );
+        goes_on(&mut s).await;
+    }
+}

@@ -30,6 +30,8 @@ pub(crate) const EXPIRED: &str =
 /// Why a session whose transaction state cannot be known has ended.
 pub(crate) const STATE_UNREAD: &str =
     "the transaction state could not be read; any open transaction is rolled back";
+/// What the error of a write outside a transaction adds when its outcome is unknown.
+const MAY_HAVE_COMMITTED: &str = "the statement may write, and it may or may not have committed";
 pub(crate) const BROKE: &str =
     "the connection to the server failed inside an open transaction, which is rolled back";
 pub(crate) const DROPPED: &str = "a statement that may write, or ran inside a transaction, was \
@@ -417,14 +419,18 @@ impl Shared {
         self.put_idle(None);
         // Past the dial the request may have reached the server, so a write may have committed.
         let unsure = !matches!(writes, Writes::No)
-            && matches!(
-                e,
-                HttpError::Io { refused: false, .. } | HttpError::Protocol(_)
-            );
-        let note = if unsure {
-            "; the statement may write, and it may or may not have committed"
-        } else {
-            ""
+            && match &e {
+                HttpError::Status { status, error, .. } => {
+                    !refuses_unrun(*status) && !refuses_unparsed(*status, error.as_deref())
+                }
+                HttpError::Io { refused, .. } => !refused,
+                HttpError::Protocol(_) => true,
+                HttpError::Tls(_) => false,
+            };
+        let noted = |message: String| match (unsure, message.is_empty()) {
+            (false, _) => message,
+            (true, true) => MAY_HAVE_COMMITTED.to_owned(),
+            (true, false) => format!("{message}; {MAY_HAVE_COMMITTED}"),
         };
         match e {
             HttpError::Status {
@@ -432,12 +438,10 @@ impl Shared {
                 excerpt,
                 error,
                 ..
-            } => ExecuteError::database(format!("HTTP {status}"), error.unwrap_or(excerpt)),
+            } => ExecuteError::database(format!("HTTP {status}"), noted(error.unwrap_or(excerpt))),
             HttpError::Io { message, .. }
             | HttpError::Tls(message)
-            | HttpError::Protocol(message) => {
-                ExecuteError::database("", format!("{message}{note}"))
-            }
+            | HttpError::Protocol(message) => ExecuteError::database("", noted(message)),
         }
     }
 
@@ -696,6 +700,12 @@ fn lost(e: &HttpError, may_commit: bool) -> End {
 /// may come from a proxy that had already passed the request on.
 fn refuses_unrun(status: u16) -> bool {
     matches!(status, 400 | 401)
+}
+
+/// Whether an answer is sqld's own refusal of a text it cannot parse, or that holds two
+/// statements: a 500, like a proxy's, but given before it runs anything.
+fn refuses_unparsed(status: u16, error: Option<&str>) -> bool {
+    status == 500 && error.is_some_and(|e| e.starts_with("Internal Error: `SQL string "))
 }
 
 /// Whether a `get_autocommit` result says a transaction is open; `None` when it does not say.
