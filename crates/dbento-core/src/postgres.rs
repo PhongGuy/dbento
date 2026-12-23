@@ -1571,7 +1571,9 @@ impl Driver for PgDriver {
                 Some(Ok(_)) => {}
                 Some(Err(e)) => {
                     stream.rows = None;
-                    return Err(stream.fail(e, false).await);
+                    // A possible write's failure stays owed if this read is dropped mid-wait.
+                    let keep = !stream.abortable;
+                    return Err(stream.fail(e, keep).await);
                 }
             }
         }
