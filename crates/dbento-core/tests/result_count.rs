@@ -284,6 +284,22 @@ async fn a_writable_duckdb_count_matches_the_rows_and_the_session_writes_again()
     writes_again(&mut s).await;
 }
 
+#[cfg(feature = "duckdb")]
+#[tokio::test]
+async fn a_duckdb_count_never_runs_a_pragma_behind_an_empty_statement() {
+    let fx = crate::support::duckdb_fixture("CREATE TABLE t(a INTEGER)", "");
+    let mut s = fx.session(SessionOptions::default()).await;
+    let r = count(&mut s, CountJob::new("; PRAGMA threads=2")).await;
+    assert_eq!(refusal(&r), Some(CountRefusal::NoColumns), "{r:?}");
+    let kept = "SELECT 1 WHERE current_setting('threads')::INTEGER = 2";
+    let r = count(&mut s, CountJob::new(kept)).await;
+    assert_eq!(
+        r.unwrap().rows,
+        0,
+        "the count changed the session's threads"
+    );
+}
+
 #[cfg(feature = "redis")]
 #[tokio::test]
 async fn a_redis_session_is_refused_before_its_read_only_setup() {
