@@ -21,6 +21,7 @@ use crate::session::{
     CancelHandle, ConnectError, ConnectParams, DRAIN_CAP, Driver, ExecuteError, ExtendError,
     Limits, OnTruncate, Outcome, Prepared, ReadOnlyEnforcement, StreamItem, TruncatedBy, Writes,
 };
+use crate::sqlite::past_filler;
 use crate::value::{BatchBuilder, CellRef, ColumnInfo, ResultBatch};
 use crate::{Engine, statement_ranges};
 
@@ -33,6 +34,9 @@ pub(crate) const BROKE: &str =
     "the connection to the server failed inside an open transaction, which is rolled back";
 pub(crate) const DROPPED: &str = "a statement that may write, or ran inside a transaction, was \
      stopped before its end, so the session ended; an open transaction is rolled back";
+pub(crate) const UNCONFIRMED: &str = "a statement that may write ended without the server \
+     reporting its end, so the session ended; whether it, or the transaction it was ending, \
+     committed is unknown: check before running it again";
 pub(crate) const UNANSWERED: &str = "a statement that may write, or ran inside a transaction, \
      was stopped before the server answered, so the session ended; whether a statement outside \
      a transaction committed is unknown, and an open transaction is rolled back when the server \
@@ -52,10 +56,42 @@ pub(crate) fn abandons_at_once(writes: Writes, baton_held: bool) -> bool {
     matches!(writes, Writes::No) && !baton_held
 }
 
+/// Whether `sql` leads with COMMIT, END or RELEASE, which may commit the open transaction,
+/// past any whitespace, comments and empty `;` pieces the splitter left at its head.
+/// A false positive only costs the more cautious answer at the drain cap.
+pub(crate) fn ends_transaction(sql: &str) -> bool {
+    let keyword = leading_keyword(past_filler(sql));
+    ["COMMIT", "END", "RELEASE"]
+        .iter()
+        .any(|k| keyword.eq_ignore_ascii_case(k))
+}
+
+/// Why the session ended when a statement was cut before its terminal entry: `DROPPED` promises
+/// the rollback only `rolls_back_at_cap` makes sure of, anything else may have committed.
+fn cut_end(rolls_back_at_cap: bool) -> End {
+    End::Ended(if rolls_back_at_cap {
+        DROPPED
+    } else {
+        UNCONFIRMED
+    })
+}
+
+/// What a drain stopped at its cap says. Only a statement inside a transaction it does not end
+/// is surely rolled back; any other may have committed, so the session closes, its fate unknown.
+fn capped(rolls_back_at_cap: bool) -> ExecuteError {
+    if rolls_back_at_cap {
+        ExecuteError::StoppedAtDrainCap
+    } else {
+        ExecuteError::SessionClosed
+    }
+}
+
 /// In a read-only session, before anything is sent: a leading ATTACH, DETACH or PRAGMA is a
-/// `ReadOnlyViolation`. PRAGMA's message points at the `pragma_<name>()` table function, named
-/// from the identifier after PRAGMA (and an optional `schema.`) when one follows.
+/// `ReadOnlyViolation`, past any whitespace, comments and empty `;` pieces before it.
+/// PRAGMA's message points at the `pragma_<name>()` table function, named from the identifier
+/// after PRAGMA (and an optional `schema.`) when one follows.
 pub(crate) fn keyword_refusal(sql: &str) -> Option<ExecuteError> {
+    let sql = past_filler(sql);
     let keyword = leading_keyword(sql);
     let message = if keyword.eq_ignore_ascii_case("ATTACH")
         || keyword.eq_ignore_ascii_case("DETACH")
@@ -135,6 +171,8 @@ pub(crate) enum State {
     Owed {
         cursor: Box<Cursor>,
         held: bool,
+        /// `held` and its statement does not end the transaction: see `capped`.
+        rolls_back_at_cap: bool,
     },
     /// A call that may write was dropped after its request went out and before its response
     /// head: the head waits here for the next call or `settle`.
@@ -148,13 +186,18 @@ pub(crate) struct Sent {
     /// The baton it was sent on, put back only if the request never left.
     baton: Option<String>,
     writes: Writes,
+    rolls_back_at_cap: bool,
 }
 
 /// What a call found when it took the session: the idle baton, or a cursor or sent head it must
 /// settle first.
 pub(crate) enum Took {
     Baton(Option<String>),
-    Owed { cursor: Box<Cursor>, held: bool },
+    Owed {
+        cursor: Box<Cursor>,
+        held: bool,
+        rolls_back_at_cap: bool,
+    },
     Sent(Sent),
 }
 
@@ -228,7 +271,15 @@ impl Shared {
         let mut state = self.state();
         match std::mem::replace(&mut *state, State::Streaming) {
             State::Idle { baton } => Ok(Took::Baton(baton)),
-            State::Owed { cursor, held } => Ok(Took::Owed { cursor, held }),
+            State::Owed {
+                cursor,
+                held,
+                rolls_back_at_cap,
+            } => Ok(Took::Owed {
+                cursor,
+                held,
+                rolls_back_at_cap,
+            }),
             State::Sent(sent) => Ok(Took::Sent(sent)),
             State::Ended(end) => {
                 *state = State::Ended(end);
@@ -256,10 +307,16 @@ impl Shared {
     }
 
     /// Leaves `Streaming` for `Owed`; once ended the cursor is dropped, closing its socket.
-    fn owe(&self, cursor: Box<Cursor>, held: bool) {
+    fn owe(&self, cursor: Box<Cursor>, held: bool, rolls_back_at_cap: bool) {
         let mut state = self.state();
         match *state {
-            State::Streaming => *state = State::Owed { cursor, held },
+            State::Streaming => {
+                *state = State::Owed {
+                    cursor,
+                    held,
+                    rolls_back_at_cap,
+                };
+            }
             State::Idle { .. } | State::Owed { .. } | State::Sent(_) | State::Ended(_) => {}
         }
     }
@@ -277,7 +334,15 @@ impl Shared {
     fn take_owed(&self) -> Option<Took> {
         let mut state = self.state();
         match std::mem::replace(&mut *state, State::Streaming) {
-            State::Owed { cursor, held } => Some(Took::Owed { cursor, held }),
+            State::Owed {
+                cursor,
+                held,
+                rolls_back_at_cap,
+            } => Some(Took::Owed {
+                cursor,
+                held,
+                rolls_back_at_cap,
+            }),
             State::Sent(sent) => Some(Took::Sent(sent)),
             other @ (State::Idle { .. } | State::Streaming | State::Ended(_)) => {
                 *state = other;
@@ -394,7 +459,13 @@ impl Shared {
     /// Reads `cursor` to its terminal entry within `bound`, discarding rows, then checks it. A
     /// body that breaks first ends the session; one past the bound is stopped by dropping it,
     /// with a best-effort `close`, and the session is closed.
-    async fn drain(self: &Arc<Self>, mut cursor: Cursor, held: bool, bound: Duration) -> Drained {
+    async fn drain(
+        self: &Arc<Self>,
+        mut cursor: Cursor,
+        held: bool,
+        rolls_back_at_cap: bool,
+        bound: Duration,
+    ) -> Drained {
         let settling = Settling::arm(self, cursor.baton());
         // `Some` holds the statement's own failure, if it ended in one; `None` is a cut.
         let to_end = async {
@@ -417,7 +488,7 @@ impl Shared {
                 checked: self.conclude(cursor, held).await,
             },
             Ok(None) => {
-                self.stop_cursor(cursor, End::Ended(DROPPED));
+                self.stop_cursor(cursor, cut_end(rolls_back_at_cap));
                 Drained::Cut
             }
             Err(_) => {
@@ -433,17 +504,18 @@ impl Shared {
         self: &Arc<Self>,
         cursor: Cursor,
         held: bool,
+        rolls_back_at_cap: bool,
         bound: Duration,
     ) -> Result<(), ExecuteError> {
-        match self.drain(cursor, held, bound).await {
+        match self.drain(cursor, held, rolls_back_at_cap, bound).await {
             Drained::Ended { failed, checked } => {
                 if let Some(e) = failed {
                     self.keep_unreported(e);
                 }
                 checked
             }
-            Drained::Cut => Err(End::Ended(DROPPED).error()),
-            Drained::Capped => Err(ExecuteError::StoppedAtDrainCap),
+            Drained::Cut => Err(cut_end(rolls_back_at_cap).error()),
+            Drained::Capped => Err(capped(rolls_back_at_cap)),
         }
     }
 
@@ -454,7 +526,14 @@ impl Shared {
                 self.put_idle(baton);
                 Ok(())
             }
-            Took::Owed { cursor, held } => self.settle_owed(*cursor, held, self.drain).await,
+            Took::Owed {
+                cursor,
+                held,
+                rolls_back_at_cap,
+            } => {
+                self.settle_owed(*cursor, held, rolls_back_at_cap, self.drain)
+                    .await
+            }
             Took::Sent(sent) => self.settle_sent(sent).await,
         }
     }
@@ -472,7 +551,13 @@ impl Shared {
             return Ok(());
         };
         let answer = tokio::time::timeout(self.drain, head).await;
-        let Some(Sent { baton, writes, .. }) = waiting.sent.take() else {
+        let Some(Sent {
+            baton,
+            writes,
+            rolls_back_at_cap,
+            ..
+        }) = waiting.sent.take()
+        else {
             return Ok(());
         };
         let held = baton.is_some();
@@ -480,7 +565,8 @@ impl Shared {
             Err(_) => Err(self.end_with(End::Closed)),
             Ok(Ok(cursor)) => {
                 let left = self.drain.saturating_sub(started.elapsed());
-                self.settle_owed(cursor, held, left).await
+                self.settle_owed(cursor, held, rolls_back_at_cap, left)
+                    .await
             }
             Ok(Err(HeadError::Unsent(_))) => {
                 self.put_idle(baton);
@@ -562,6 +648,8 @@ struct Taken<'a> {
     /// The cursor request in flight, from the moment a connection took it to its head.
     head: Option<Head>,
     writes: Writes,
+    /// Set before the cursor is sent: see `capped`.
+    rolls_back_at_cap: bool,
 }
 
 impl<'a> Taken<'a> {
@@ -575,6 +663,7 @@ impl<'a> Taken<'a> {
                         baton: Some(baton),
                         head: None,
                         writes: Writes::Unknown,
+                        rolls_back_at_cap: false,
                     });
                 }
                 took @ (Took::Owed { .. } | Took::Sent(_)) => shared.settle_took(took).await?,
@@ -633,27 +722,28 @@ impl<'a> Taken<'a> {
     /// A stop (`Cancelled` or `Timeout`) won before the head. A read with no baton is forgotten
     /// and a request that never left keeps the session; anything else waits up to the stop
     /// grace for its head, cut short by a second cancel, and gives back the cursor with the
-    /// grace left. With no head by then, the socket is closed and the session ends `UNANSWERED`.
+    /// grace it is still in. With no head by then, the socket is closed and the session ends
+    /// `UNANSWERED`.
     async fn stopped(
         mut self,
         stop: ExecuteError,
         abandon: bool,
-    ) -> Result<(Cursor, Duration), ExecuteError> {
+    ) -> Result<(Cursor, Grace), ExecuteError> {
         let shared = self.shared;
         if abandon {
             self.release();
             shared.put_idle(None);
             return Err(stop);
         }
-        let grace = STOP_GRACE.min(shared.drain);
-        let started = Instant::now();
+        let grace = Grace::start(&stop, shared.drain);
         let Some(head) = self.head.as_mut() else {
             self.restore();
             return Err(stop);
         };
         // Any cancel so far is spent, so only a new one cuts the grace short.
         // The head stays in `self`, so a call dropped mid-grace parks it.
-        let waited = shared.cancel.guard(tokio::time::timeout(grace, head)).await;
+        let bounded = tokio::time::timeout(grace.left(), head);
+        let waited = shared.cancel.guard(bounded).await;
         let Ok(Ok(answer)) = waited else {
             self.release();
             shared.end(End::Ended(UNANSWERED));
@@ -663,7 +753,7 @@ impl<'a> Taken<'a> {
         match answer {
             Ok(cursor) => {
                 self.release();
-                Ok((cursor, grace.saturating_sub(started.elapsed())))
+                Ok((cursor, grace))
             }
             Err(HeadError::Unsent(_)) => {
                 self.restore();
@@ -689,11 +779,11 @@ impl Drop for Taken<'_> {
                 drop(head);
                 self.shared.put_idle(None);
             } else {
-                let writes = self.writes;
                 self.shared.park_sent(Sent {
                     head,
                     baton,
-                    writes,
+                    writes: self.writes,
+                    rolls_back_at_cap: self.rolls_back_at_cap,
                 });
             }
             return;
@@ -741,7 +831,7 @@ impl Drop for Settling<'_> {
     }
 }
 
-/// How a statement stopped before its head was stopped, so its grace's end says the same.
+/// How a statement was stopped, so its grace's end says the same.
 #[derive(Debug, Clone, Copy)]
 enum Stop {
     Cancelled,
@@ -763,6 +853,27 @@ impl Stop {
             Stop::Cancelled => ExecuteError::Cancelled,
             Stop::Timeout => ExecuteError::Timeout,
         }
+    }
+}
+
+/// A stopped statement's wait for the server's own answer: past `until` the stop stands.
+#[derive(Debug, Clone, Copy)]
+struct Grace {
+    stop: Stop,
+    until: Instant,
+}
+
+impl Grace {
+    /// The grace of `stop`, from now, never longer than the `drain` bound.
+    fn start(stop: &ExecuteError, drain: Duration) -> Grace {
+        Grace {
+            stop: Stop::of(stop),
+            until: Instant::now() + STOP_GRACE.min(drain),
+        }
+    }
+
+    fn left(&self) -> Duration {
+        self.until.saturating_duration_since(Instant::now())
     }
 }
 
@@ -810,8 +921,12 @@ pub(crate) struct LibsqlStream {
     sql: String,
     /// A baton was held when the cursor was sent.
     held: bool,
+    /// See `capped`.
+    rolls_back_at_cap: bool,
     /// `abandons_at_once(writes, held)`.
     abandon: bool,
+    /// Stopping it may leave a commit behind, so a stop waits a grace for the server's answer.
+    may_land: bool,
     columns: Vec<ColumnInfo>,
     builder: BatchBuilder,
     /// Rows pushed into batches so far; every one is flushed before an outcome or error counts it.
@@ -822,8 +937,11 @@ pub(crate) struct LibsqlStream {
     parked: bool,
     /// What is left of the statement timeout: only waits on the server draw from it.
     budget: Option<Duration>,
-    /// Set when the statement was stopped before its head: the stop its budget's end returns.
-    stop_as: Option<Stop>,
+    /// Set once the statement was stopped. It lives here, so a call dropped and repeated keeps
+    /// the deadline.
+    grace: Option<Grace>,
+    /// The bound a row met in the grace: later rows are discarded up to the end.
+    skipping: Option<TruncatedBy>,
     /// Returned by the call after the flushed batch.
     failed: Option<ExecuteError>,
     /// `Done`'s outcome, returned by the call after the flushed batch.
@@ -869,17 +987,35 @@ impl LibsqlStream {
         }
     }
 
-    /// The cursor's next entry, under the cancel and the statement timeout's budget.
+    /// The cursor's next entry, under the cancel and the statement timeout's budget. The first
+    /// stop of a statement that `may_land` starts its grace; a stop in the grace, or its end,
+    /// returns the first stop.
     async fn next_entry(&mut self) -> Result<Result<Option<Entry>, Cut>, ExecuteError> {
-        let Some(cursor) = self.cursor.as_mut() else {
-            return Err(ExecuteError::SessionClosed);
-        };
-        let since = Instant::now();
-        let next = guarded(&self.shared.cancel, self.budget, cursor.next()).await;
-        draw(&mut self.budget, since);
-        match (next, self.stop_as) {
-            (Err(ExecuteError::Timeout), Some(stop)) => Err(stop.error()),
-            (next, _) => next,
+        loop {
+            let Some(cursor) = self.cursor.as_mut() else {
+                return Err(ExecuteError::SessionClosed);
+            };
+            let left = match self.grace {
+                Some(grace) => {
+                    // Checked before the poll: a timeout polls the cursor first, so rows that
+                    // are always ready would outrun it.
+                    let left = grace.left();
+                    if left.is_zero() {
+                        return Err(grace.stop.error());
+                    }
+                    Some(left)
+                }
+                None => self.budget,
+            };
+            let since = Instant::now();
+            let next = guarded(&self.shared.cancel, left, cursor.next()).await;
+            draw(&mut self.budget, since);
+            match (next, self.grace) {
+                (Ok(next), _) => return Ok(next),
+                (Err(_), Some(grace)) => return Err(grace.stop.error()),
+                (Err(stop), None) if !self.may_land => return Err(stop),
+                (Err(stop), None) => self.grace = Some(Grace::start(&stop, self.shared.drain)),
+            }
         }
     }
 
@@ -908,7 +1044,7 @@ impl LibsqlStream {
         if let Some(baton) = baton {
             self.shared.close_later(baton);
         }
-        self.shared.end(End::Ended(DROPPED));
+        self.shared.end(cut_end(self.rolls_back_at_cap));
     }
 
     /// Adds one row; returns a batch when one closes.
@@ -970,8 +1106,22 @@ impl LibsqlStream {
 
     /// One row from the server: pushed, or met by a cut first. `Some` is what the call returns.
     async fn row(&mut self, values: Vec<HValue>) -> Option<Result<StreamItem, ExecuteError>> {
+        if self.skipping.is_some() {
+            return None;
+        }
         // A row beyond a reached bound exists, so the result is truncated.
         if let Some(by) = self.limits.cut(self.rows, self.builder.total_bytes()) {
+            // A stopped statement is never parked nor given the longer drain: the rest is read
+            // and discarded here, under what is left of its grace.
+            if self.grace.is_some()
+                && matches!(
+                    self.limits.on_truncate,
+                    OnTruncate::Drain | OnTruncate::Park
+                )
+            {
+                self.skipping = Some(by);
+                return None;
+            }
             return Some(self.truncate(by, values).await);
         }
         match self.push(&values) {
@@ -1020,7 +1170,7 @@ impl LibsqlStream {
         };
         match self
             .shared
-            .drain(cursor, self.held, self.shared.drain)
+            .drain(cursor, self.held, self.rolls_back_at_cap, self.shared.drain)
             .await
         {
             Drained::Ended {
@@ -1034,7 +1184,7 @@ impl LibsqlStream {
                 rows_delivered: self.rows,
                 began: true,
             }),
-            Drained::Capped => Err(ExecuteError::StoppedAtDrainCap),
+            Drained::Capped => Err(capped(self.rolls_back_at_cap)),
         }
     }
 
@@ -1051,19 +1201,24 @@ impl LibsqlStream {
         }
     }
 
-    /// The statement reached `step_end`: the check, then its outcome.
+    /// The statement reached `step_end`: the check, then its outcome, cut short if its grace
+    /// discarded rows.
     async fn ended(&mut self, affected: u64) -> Result<StreamItem, ExecuteError> {
         let checked = self.terminal().await;
         let batch = self.flush();
-        let counts = self.columns.is_empty() && (counts_rows(&self.sql) || affected > 0);
-        let end = checked.map(|()| Outcome {
-            rows: self.rows,
-            truncated: false,
-            rows_affected: counts.then_some(affected),
-            truncated_by: None,
-            extra_results: 0,
-            rolled_back: false,
-            consumed_capacity: None,
+        let counts =
+            self.columns.is_empty() && (counts_rows(past_filler(&self.sql)) || affected > 0);
+        let end = checked.map(|()| match self.skipping {
+            Some(by) => self.truncated(by),
+            None => Outcome {
+                rows: self.rows,
+                truncated: false,
+                rows_affected: counts.then_some(affected),
+                truncated_by: None,
+                extra_results: 0,
+                rolled_back: false,
+                consumed_capacity: None,
+            },
         });
         self.deliver(batch, end)
     }
@@ -1080,7 +1235,8 @@ impl Drop for LibsqlStream {
             drop(cursor);
             self.shared.put_idle(None);
         } else {
-            self.shared.owe(Box::new(cursor), self.held);
+            self.shared
+                .owe(Box::new(cursor), self.held, self.rolls_back_at_cap);
         }
     }
 }
@@ -1326,7 +1482,8 @@ impl Driver for LibsqlDriver {
                 message: why.to_owned(),
             }));
         }
-        let mut classification = sqlite_classification(&sql, readonly.unwrap_or(false));
+        let mut classification =
+            sqlite_classification(past_filler(&sql), readonly.unwrap_or(false));
         classification.writes = match readonly {
             Some(true) => Writes::No,
             Some(false) => Writes::Yes,
@@ -1363,11 +1520,16 @@ impl Driver for LibsqlDriver {
         taken.writes = writes;
         let held = taken.held();
         let abandon = abandons_at_once(writes, held);
+        let ends = ends_transaction(&sql);
+        let rolls_back_at_cap = held && !ends;
+        // The server describes COMMIT as a read, so the class alone would miss it.
+        let may_land = !abandon && (!matches!(writes, Writes::No) || ends);
+        taken.rolls_back_at_cap = rolls_back_at_cap;
         let mut budget = shared.timeout;
         let since = Instant::now();
         let sent = guarded(&shared.cancel, budget, taken.cursor(&sql)).await;
         draw(&mut budget, since);
-        let (cursor, stop_as) = match sent {
+        let (cursor, grace) = match sent {
             Ok(Ok(cursor)) => {
                 taken.release();
                 (cursor, None)
@@ -1379,10 +1541,8 @@ impl Driver for LibsqlDriver {
             // A statement stopped in its grace still gives the server's answer if it ends in
             // the grace left; past it, the stop is returned as it was.
             Err(stop) => {
-                let stop_as = Stop::of(&stop);
-                let (cursor, left) = taken.stopped(stop, abandon).await?;
-                budget = Some(left);
-                (cursor, Some(stop_as))
+                let (cursor, grace) = taken.stopped(stop, abandon).await?;
+                (cursor, Some(grace))
             }
         };
         let mut stream = LibsqlStream {
@@ -1390,7 +1550,9 @@ impl Driver for LibsqlDriver {
             cursor: Some(cursor),
             sql,
             held,
+            rolls_back_at_cap,
             abandon,
+            may_land,
             columns: Vec::new(),
             builder: BatchBuilder::new(0),
             rows: 0,
@@ -1398,7 +1560,8 @@ impl Driver for LibsqlDriver {
             held_row: None,
             parked: false,
             budget,
-            stop_as,
+            grace,
+            skipping: None,
             failed: None,
             outcome: None,
         };
