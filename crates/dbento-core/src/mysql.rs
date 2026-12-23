@@ -2189,7 +2189,18 @@ fn read_then_drain(row: ReadFut) -> Drain {
 /// the statement ended, or `None` when its end was not seen and `drain` still holds the
 /// connection. A kept connection comes back only once the kill finished, so it never lands on
 /// the next statement.
-async fn stop_at_cap(
+/// Boxed, so a wait that runs only past the cap does not grow the futures every engine awaits;
+/// it borrows `drain` where it is kept, so dropping it loses nothing.
+fn stop_at_cap<'a>(
+    shared: &'a Shared,
+    cancel: &'a MysqlCancel,
+    drain: &'a mut Drain,
+) -> BoxFuture<'a, Option<(Guarded, CapEnd)>> {
+    Box::pin(read_killed(shared, cancel, drain))
+}
+
+/// The body of `stop_at_cap`.
+async fn read_killed(
     shared: &Shared,
     cancel: &MysqlCancel,
     drain: &mut Drain,
@@ -2741,7 +2752,8 @@ const KILL_WAIT_MAX: Duration = Duration::from_secs(15);
 const KILL_TICK: Duration = Duration::from_millis(250);
 
 /// The overall bound of a cap's wait. Dropped, it leaves the rest in the slot, so callers that
-/// keep cutting a settle short share one bound; time between them, when nothing reads, is free.
+/// keep cutting a settle short share one bound. Only this wait counts against it: the time
+/// between two settles does not, nor does a settle's own wait for the kills already sent.
 struct CapWait<'a> {
     shared: &'a Shared,
     until: tokio::time::Instant,
@@ -2776,6 +2788,11 @@ impl CapWait<'_> {
             tokio::time::sleep_until(tick.min(self.until)).await;
             if tokio::time::Instant::now() >= self.until {
                 return;
+            }
+            // This wait is polled before the drain, so the last tick lets the drain read once
+            // more before it calls the server silent.
+            if quiet + KILL_TICK >= KILL_QUIET {
+                tokio::task::yield_now().await;
             }
             let now = read.load(Ordering::Relaxed);
             quiet = if now == seen {
@@ -3226,6 +3243,24 @@ mod tests {
             lock(&shared).cap_left.is_none(),
             "the bound outlived its statement"
         );
+    }
+
+    // The drain here is polled only when a tick wakes the task, as after a stall, so its end is
+    // first there to read on the very tick that would give up.
+    #[tokio::test(start_paused = true)]
+    async fn an_end_waiting_at_the_last_quiet_tick_is_read_before_giving_up() {
+        let cancel = MysqlCancel::new(closed_door());
+        let ready_at = tokio::time::Instant::now() + KILL_QUIET;
+        let mut fut = Drain::uncounted(Box::pin(std::future::poll_fn(move |_| {
+            if tokio::time::Instant::now() < ready_at {
+                return std::task::Poll::Pending;
+            }
+            std::task::Poll::Ready((Guarded(None), Err(server_error(1317))))
+        })));
+        let end = stop_at_cap(&at_rest(), &cancel, &mut fut)
+            .await
+            .map(|(_, end)| end);
+        assert!(matches!(end, Some(CapEnd::Stopped)), "{end:?}");
     }
 
     // A drain reading a hot result spends the task's whole cooperative budget on every poll;
