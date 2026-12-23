@@ -301,10 +301,13 @@ impl MysqlCancel {
 
     /// Waits out every KILL sent so far, so none of them races what the caller does next.
     async fn spend(&self) {
-        let finished = std::mem::take(&mut *lock(&self.inflight));
-        for kill in finished {
+        // Each KILL leaves the list only once it is known to be finished, so a caller dropped
+        // mid-wait leaves the rest for the next one to wait out.
+        let sent = lock(&self.inflight).clone();
+        for kill in sent {
             let _ = kill.await;
         }
+        lock(&self.inflight).retain(|kill| kill.peek().is_none());
     }
 
     /// Waits out every KILL sent so far, then starts the next statement; `None` when a
@@ -2163,13 +2166,16 @@ async fn stop_at_cap(cancel: &MysqlCancel, fut: &mut DrainFut) -> Option<(Guarde
     let given_up = futures_util::future::select(waited, gone);
     // The give-up side is polled first: a drain reading a hot result spends the task's whole
     // cooperative budget, and a wait polled after it would never run out.
-    match futures_util::future::select(given_up, fut).await {
-        Either::Left(_) => None,
-        Either::Right(((conn, ended), _)) => {
-            cancel.spend().await;
-            Some((conn, cap_end(Some(ended))))
-        }
-    }
+    let out = match futures_util::future::select(given_up, &mut *fut).await {
+        Either::Left(_) => return None,
+        Either::Right((out, _)) => out,
+    };
+    // The answer goes back into the drain's place while the kill is waited out, so a caller
+    // dropped meanwhile leaves it, connection and all, for the next request to read.
+    *fut = Box::pin(std::future::ready(out));
+    cancel.spend().await;
+    let (conn, ended) = (&mut *fut).await;
+    Some((conn, cap_end(Some(ended))))
 }
 
 /// Ends the read-only transaction under DRAIN_CAP, shaped as a drain that read no result sets.
@@ -3042,6 +3048,35 @@ mod tests {
         });
         let ended = tokio::time::timeout(KILL_WAIT * 3, stop_at_cap(&cancel, &mut fut)).await;
         assert!(matches!(ended, Ok(None)), "the kill wait never ran out");
+    }
+
+    // A caller dropped while the cap waits out its kill leaves the drain's answer in place and
+    // the kill still tracked, so the next settle waits for the kill, then reads the answer.
+    #[tokio::test]
+    async fn a_cap_dropped_during_its_kill_wait_keeps_the_answer_for_the_next_settle() {
+        let door = closed_door();
+        let cancel = MysqlCancel::new(Arc::clone(&door));
+        let (jobs, mut rx) = tokio::sync::mpsc::unbounded_channel::<KillJob>();
+        assert!(cancel.killer.set(Ok(jobs)).is_ok());
+        lock(&cancel.target).running = Some(1);
+        let mut fut: DrainFut = Box::pin(async { (Guarded(None), Ok(3)) });
+        let cut =
+            tokio::time::timeout(Duration::from_millis(200), stop_at_cap(&cancel, &mut fut)).await;
+        assert!(cut.is_err(), "the cap did not wait for its kill");
+        assert_eq!(
+            lock(&cancel.inflight).len(),
+            1,
+            "the kill fell out of tracking"
+        );
+
+        let shared = slot(Held::Draining(fut));
+        lock(&shared).read_only = true;
+        let (_, done) = rx.try_recv().unwrap();
+        done.send(()).unwrap();
+        let settled = settle(&shared, &door, &cancel).await;
+        assert!(settled.is_ok(), "{settled:?}");
+        assert!(matches!(lock(&shared).held, Some(Held::Idle(_))));
+        assert!(lock(&cancel.inflight).is_empty());
     }
 
     // A kill that cannot reach the server ends nothing, so waiting out KILL_WAIT is pointless.

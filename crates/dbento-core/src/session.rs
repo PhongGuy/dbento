@@ -2665,8 +2665,9 @@ impl Session {
     /// write and returns [`ExecuteError::StoppedAtDrainCap`] once the server confirms the stop
     /// within 2 s, the write's own error or `Ok` when it ends in that time, and otherwise
     /// [`ExecuteError::SessionClosed`]. MySQL kills the statement with `KILL QUERY` and returns
-    /// as Postgres does, reading on for 2 s; SQLite and DuckDB return the same for a write the cap
-    /// stopped, and [`ExecuteError::SessionClosed`] when it does not stop, its fate unknown.
+    /// as Postgres does, reading on for 2 s; SQLite and DuckDB return `StoppedAtDrainCap` for a
+    /// write the cap stopped, and [`ExecuteError::SessionClosed`] when it does not stop, its
+    /// fate unknown.
     /// A write whose `execute` was dropped is reported as [`Session::settle`] reports it.
     pub async fn close(self) -> Result<(), ExecuteError> {
         match self.inner {
