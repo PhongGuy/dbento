@@ -6,7 +6,7 @@ use crate::support::{run, text};
 use dbento_core::{ExecuteError, Limits, Session};
 
 /// Starts `sql` and drops its execute while the server is still on it.
-async fn abandon(s: &mut Session, sql: &str) {
+pub(crate) async fn abandon(s: &mut Session, sql: &str) {
     abandon_with(s, sql, Limits::default()).await;
 }
 
@@ -27,14 +27,14 @@ async fn abandon_piece(script: &mut dbento_core::Script<'_>, limits: Limits) {
 }
 
 /// Settles `s`, failing the test if it never returns.
-async fn settled(s: &mut Session) -> Result<(), ExecuteError> {
+pub(crate) async fn settled(s: &mut Session) -> Result<(), ExecuteError> {
     tokio::time::timeout(Duration::from_secs(15), s.settle())
         .await
         .expect("settle returns")
 }
 
 /// Closes `s`, failing the test if it never returns.
-async fn closed(s: Session) -> Result<(), ExecuteError> {
+pub(crate) async fn closed(s: Session) -> Result<(), ExecuteError> {
     tokio::time::timeout(Duration::from_secs(15), s.close())
         .await
         .expect("close returns")
@@ -376,6 +376,115 @@ mod postgres {
             assert!(not_active(&fx, &pid).await, "the backend never ended");
             tokio::time::sleep(Duration::from_millis(300)).await;
             holder.batch_execute("ROLLBACK").await.unwrap();
+        });
+    }
+
+    /// Starts a settle and drops it after `after`, while it is still draining.
+    async fn dropped_settle(s: &mut Session, after: Duration) {
+        let r = tokio::time::timeout(after, s.settle()).await;
+        assert!(r.is_err(), "the settle ended early: {r:?}");
+    }
+
+    #[tokio::test]
+    async fn a_settle_dropped_while_a_write_drains_leaves_its_error_for_the_next() {
+        let Held {
+            fx, holder, mut s, ..
+        } = dropped_insert_that_waits().await;
+        dropped_settle(&mut s, Duration::from_millis(200)).await;
+        holder.batch_execute("COMMIT").await.unwrap();
+        let r = settled(&mut s).await;
+        assert!(
+            matches!(&r, Err(ExecuteError::Database { code, .. }) if code == "23505"),
+            "{r:?}"
+        );
+        settled(&mut s).await.unwrap();
+        assert_eq!(first_cell(&mut s, "SELECT 1::text").await, text("1"));
+        closed(s).await.unwrap();
+        assert_eq!(values(&fx).await.as_deref(), Some("holder"));
+    }
+
+    #[tokio::test]
+    async fn settles_dropped_again_and_again_share_one_drain_cap() {
+        let mut opts = SessionOptions::default();
+        opts.bounds.drain = Some(Duration::from_secs(1));
+        let Held {
+            fx,
+            holder,
+            mut s,
+            pid,
+        } = behind_a_holder(opts, HOLD_KEY).await;
+        abandon(&mut s, "INSERT INTO t VALUES (1, 'session')").await;
+        assert!(
+            waiting_on_a_lock(&fx, &pid).await,
+            "the insert never waited"
+        );
+        let mut last = None;
+        for _ in 0..50 {
+            if let Ok(r) = tokio::time::timeout(Duration::from_millis(100), s.settle()).await {
+                last = Some(r);
+                break;
+            }
+        }
+        assert!(
+            matches!(last, Some(Err(ExecuteError::StoppedAtDrainCap))),
+            "{last:?}"
+        );
+        gone_and_empty(&fx, &holder, &pid).await;
+    }
+
+    /// Waits until the backend `pid` is gone while the holder keeps its lock, so only the cap
+    /// can have ended it.
+    async fn stopped_at_the_cap(fx: &PgFixture, pid: &str) -> bool {
+        let alive = format!("SELECT count(*)::text FROM pg_stat_activity WHERE pid = {pid}");
+        until(|| async { fx.db.scalar(&alive).await.as_deref() == Some("0") }).await
+    }
+
+    #[tokio::test]
+    async fn a_close_dropped_while_a_write_drains_still_stops_it_at_the_cap() {
+        let Held { fx, holder, s, pid } = dropped_past_a_short_cap().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), s.close())
+                .await
+                .is_err()
+        );
+        assert!(
+            stopped_at_the_cap(&fx, &pid).await,
+            "the backend outlived the cap"
+        );
+        gone_and_empty(&fx, &holder, &pid).await;
+    }
+
+    #[tokio::test]
+    async fn a_session_dropped_after_a_dropped_settle_still_stops_its_write_at_the_cap() {
+        let Held {
+            fx,
+            holder,
+            mut s,
+            pid,
+        } = dropped_past_a_short_cap().await;
+        dropped_settle(&mut s, Duration::from_millis(100)).await;
+        drop(s);
+        assert!(
+            stopped_at_the_cap(&fx, &pid).await,
+            "the backend outlived the cap"
+        );
+        gone_and_empty(&fx, &holder, &pid).await;
+    }
+
+    #[test]
+    fn closing_while_the_connection_ends_mid_drain_reports_session_closed() {
+        on_its_own_thread(async {
+            let Held {
+                fx: _fx,
+                holder,
+                s,
+                pid,
+            } = dropped_insert_that_waits().await;
+            let (c, ()) = tokio::join!(s.close(), async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                terminate(&holder, &pid).await;
+            });
+            assert!(matches!(c, Err(ExecuteError::SessionClosed)), "{c:?}");
         });
     }
 

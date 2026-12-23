@@ -151,6 +151,7 @@ mod paths;
 mod pg_cancel_fence;
 mod pg_client_cert;
 mod pg_connect;
+mod pg_drain_proxy;
 mod pg_escapes;
 mod pg_exec;
 mod pg_explain;

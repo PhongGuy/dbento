@@ -434,13 +434,19 @@ impl PgCancel {
     }
 
     /// Waits until every earlier cancel request has reached the server, so none of them can
-    /// land on the request that follows.
+    /// land on the request that follows. A request leaves `inflight` only once it is done, so
+    /// a wait dropped midway leaves the rest for the next one.
     async fn spend(&self) {
-        let tasks =
-            std::mem::take(&mut *self.inflight.lock().unwrap_or_else(PoisonError::into_inner));
-        for task in tasks {
-            let _ = task.await;
-        }
+        std::future::poll_fn(|cx| {
+            let mut tasks = self.inflight.lock().unwrap_or_else(PoisonError::into_inner);
+            tasks.retain_mut(|task| task.poll_unpin(cx).is_pending());
+            if tasks.is_empty() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
     }
 }
 
@@ -613,7 +619,7 @@ struct Owed {
     request_running: bool,
     /// The unread rest of a truncated or dropped result. Kept rather than dropped, since
     /// tokio-postgres would drain a dropped stream where no cap reaches it.
-    leftover: Option<Unread>,
+    leftover: Option<Box<Unread>>,
     /// A possible write's drain error that no caller has reported; `close` or `Session::settle` does.
     unreported: Option<ExecuteError>,
 }
@@ -624,6 +630,72 @@ struct Unread {
     kind: Leftover,
     /// The first error read from `rows` while it was drained.
     error: Option<ExecuteError>,
+    phase: Phase,
+    /// How long `phase` may still take, over every settle that reads this result.
+    left: Duration,
+}
+
+/// How far the drain of an owed result has come.
+#[derive(Clone, Copy)]
+enum Phase {
+    /// Read under the session's drain cap.
+    Draining,
+    /// The cap's cancel was sent and must not be sent again.
+    Stopping,
+}
+
+/// An owed result taken out to be read. Dropped before `ended`, it goes back into `owed`, so
+/// whoever settles next reads on from there.
+struct Lent<'a> {
+    owed: &'a SharedOwed,
+    unread: Option<Box<Unread>>,
+}
+
+impl<'a> Lent<'a> {
+    fn take(owed: &'a SharedOwed) -> Self {
+        let unread = owed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .leftover
+            .take();
+        Lent { owed, unread }
+    }
+
+    /// Takes the result for good once it has been read out or its connection aborted: a stream
+    /// that has ended answers "closed" when it is polled again.
+    fn ended(&mut self) -> Option<Box<Unread>> {
+        self.unread.take()
+    }
+}
+
+impl Drop for Lent<'_> {
+    fn drop(&mut self) {
+        if let Some(unread) = self.unread.take() {
+            self.owed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .leftover = Some(unread);
+        }
+    }
+}
+
+/// The time a phase may still take; dropped, it writes the rest back into `left`.
+struct Clock<'a> {
+    left: &'a mut Duration,
+    until: Instant,
+}
+
+impl<'a> Clock<'a> {
+    fn start(left: &'a mut Duration) -> Self {
+        let until = Instant::now() + *left;
+        Clock { left, until }
+    }
+}
+
+impl Drop for Clock<'_> {
+    fn drop(&mut self) {
+        *self.left = self.until.saturating_duration_since(Instant::now());
+    }
 }
 
 /// What an owed result is, which decides how the session finishes it.
@@ -699,13 +771,13 @@ async fn settle_owed(
     abort: &AbortHandle,
     cancel: &PgCancel,
 ) -> Result<(), ExecuteError> {
-    // The block and the running flag stay owed through every await, so a settle dropped
-    // midway leaves them for the next one; each is cleared only once its work is done.
-    let (leftover, running) = {
-        let mut o = owed.lock().unwrap_or_else(PoisonError::into_inner);
-        (o.leftover.take(), o.request_running)
-    };
-    let kind = leftover.as_ref().map(|u| u.kind);
+    // Everything stays owed through every await, so a settle dropped midway leaves it for the
+    // next one; each part is cleared only once its work is done.
+    let running = owed
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .request_running;
+    let mut lent = Lent::take(owed);
     // A dropped explain may still be running: stop it, and let the cancel land before the close.
     if running {
         cancel.cancel();
@@ -714,29 +786,36 @@ async fn settle_owed(
             .unwrap_or_else(PoisonError::into_inner)
             .request_running = false;
     }
-    // An unanswered read is stopped before its reply is read when that fails no block of the
-    // user's; nothing else has been sent yet, so the cancel cannot reach a later statement.
-    if let Some(Leftover::Unanswered(Fate::Read { cancel: true })) = kind {
-        cancel.cancel();
-        cancel.spend().await;
-    }
     let mut drain_error = None;
-    if let Some(mut unread) = leftover {
+    if let Some(unread) = lent.unread.as_deref_mut() {
+        // An unanswered read is stopped before its reply is read when that fails no block of
+        // the user's; nothing else has been sent yet, so the cancel cannot reach a later statement.
+        if let Leftover::Unanswered(Fate::Read { cancel: true }) = unread.kind {
+            cancel.cancel();
+            cancel.spend().await;
+            unread.kind = Leftover::Unanswered(Fate::Read { cancel: false });
+        }
         // Boxed, since every engine's settle future is as large as the largest arm.
-        let end = Box::pin(finish(&mut unread, cancel, abort)).await;
-        // A possible write's error is kept before anything else can fail, so `close` still has
-        // it when the session is lost. A stopped statement has its own answer instead.
-        if matches!(unread.kind, Leftover::Unanswered(Fate::Read { .. })) {
-            // A dropped read's failure is never reported.
-        } else if unread.kind.abortable() {
-            drain_error = unread.error;
-        } else if !matches!(end, End::Stopped)
-            && let Some(e) = unread.error
-        {
-            owed.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .unreported
-                .get_or_insert(e);
+        let end = Box::pin(finish(unread, cancel, abort)).await;
+        // No await until the error is kept: a drop from here on finds the result gone.
+        if let Some(unread) = lent.ended() {
+            drain_error = match unread.kind {
+                Leftover::Unanswered(Fate::Read { .. }) => None,
+                Leftover::Truncated { abortable: true } => unread.error,
+                // A possible write's error is kept before anything else can fail, so `close`
+                // still has it when the session is lost. A stopped one has its own answer.
+                Leftover::Truncated { abortable: false } | Leftover::Unanswered(Fate::Write) => {
+                    if !matches!(end, End::Stopped)
+                        && let Some(e) = unread.error
+                    {
+                        owed.lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .unreported
+                            .get_or_insert(e);
+                    }
+                    None
+                }
+            };
         }
         match end {
             End::Ended => {}
@@ -771,33 +850,52 @@ enum End {
 /// Reads `u` to its end under the drain cap. Past it, aborts what cannot write and cancels the
 /// rest, which then has `CANCEL_WAIT` to end: a statement that survives the cancel may still
 /// commit, so it is never reported stopped. On `Stopped` and `Lost` the connection has been
-/// aborted.
+/// aborted. Dropped midway, `u` keeps its error, its phase and the time left, and reads on
+/// from there.
 async fn finish(u: &mut Unread, cancel: &PgCancel, abort: &AbortHandle) -> End {
-    let Unread { rows, kind, error } = u;
-    // An error reads on to ReadyForQuery, so the connection is ready for the next request.
-    let until = Instant::now() + cancel.drain_cap;
-    let mut read = read_out(rows, until, |e| {
-        if server_ended(&e) {
-            return ControlFlow::Break(());
-        }
-        error.get_or_insert_with(|| execute_error(e, cancel, None));
-        ControlFlow::Continue(())
-    })
-    .await;
-    let mut stopped = false;
-    if matches!(read, Read::TimedOut) && !kind.abortable() {
-        cancel.cancel();
-        let until = Instant::now() + CANCEL_WAIT;
-        read = read_out(rows, until, |e| {
-            stopped = e.code().is_some_and(|c| c.code() == "57014");
-            if stopped || server_ended(&e) {
+    let Unread {
+        rows,
+        kind,
+        error,
+        phase,
+        left,
+    } = u;
+    if let Phase::Draining = phase {
+        // An error reads on to ReadyForQuery, so the connection is ready for the next request.
+        let clock = Clock::start(left);
+        let read = read_out(rows, clock.until, |e| {
+            if server_ended(&e) {
                 return ControlFlow::Break(());
             }
             error.get_or_insert_with(|| execute_error(e, cancel, None));
             ControlFlow::Continue(())
         })
         .await;
+        drop(clock);
+        match read {
+            Read::Ended => return End::Ended,
+            Read::TimedOut if !kind.abortable() => {
+                cancel.cancel();
+                *phase = Phase::Stopping;
+                *left = CANCEL_WAIT;
+            }
+            Read::TimedOut | Read::Broke => {
+                abort.abort();
+                return End::Lost;
+            }
+        }
     }
+    let mut stopped = false;
+    let clock = Clock::start(left);
+    let read = read_out(rows, clock.until, |e| {
+        stopped = e.code().is_some_and(|c| c.code() == "57014");
+        if stopped || server_ended(&e) {
+            return ControlFlow::Break(());
+        }
+        error.get_or_insert_with(|| execute_error(e, cancel, None));
+        ControlFlow::Continue(())
+    })
+    .await;
     if matches!(read, Read::Ended) {
         return End::Ended;
     }
@@ -1645,7 +1743,7 @@ impl Driver for PgDriver {
             connection,
             owed,
             cancel,
-            // Held to the end, so it finds nothing owed once the leftover is taken below.
+            // Held to the end, so it stops a leftover this close is dropped before finishing.
             orphans: _orphans,
             ..
         } = self;
@@ -1653,19 +1751,21 @@ impl Driver for PgDriver {
         // arrived, so they are aborted. Any other statement may write, so it is drained under
         // the cap and its failed commit is reported; past the cap it is cancelled, and reported
         // stopped only once the server confirms it.
-        let (leftover, mut failure) = {
-            let mut o = owed.lock().unwrap_or_else(PoisonError::into_inner);
-            (o.leftover.take(), o.unreported.take())
-        };
-        if let Some(mut unread) = leftover {
+        let mut failure = take_unreported(&owed);
+        // Declared after `_orphans`, so it drops first: a close dropped midway puts the result
+        // back before the guard looks for it and stops it under the cap.
+        let mut lent = Lent::take(&owed);
+        if let Some(unread) = lent.unread.as_deref_mut() {
             if unread.kind.abortable() {
                 connection.abort();
+                lent.ended();
             } else {
-                let end = finish(&mut unread, &cancel, &connection.abort_handle()).await;
+                let end = finish(unread, &cancel, &connection.abort_handle()).await;
+                let read = lent.ended().and_then(|u| u.error);
                 let error = match end {
-                    End::Ended => unread.error,
+                    End::Ended => read,
                     End::Stopped => Some(ExecuteError::StoppedAtDrainCap),
-                    End::Lost => unread.error.or(Some(ExecuteError::SessionClosed)),
+                    End::Lost => read.or(Some(ExecuteError::SessionClosed)),
                 };
                 failure = failure.or(error);
             }
@@ -2200,11 +2300,13 @@ impl PgStream {
         self.owed
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .leftover = Some(Unread {
+            .leftover = Some(Box::new(Unread {
             rows,
             kind,
             error: None,
-        });
+            phase: Phase::Draining,
+            left: self.cancel.drain_cap,
+        }));
     }
 
     async fn settle(&self) -> Result<(), ExecuteError> {
