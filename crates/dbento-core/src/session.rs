@@ -1801,10 +1801,11 @@ impl Session {
     /// Postgres, SQL Server and libSQL past the response head report its failure here once;
     /// MySQL has closed the connection, so this returns [`ExecuteError::SessionClosed`], its
     /// fate unknown. Postgres first waits for the write to end, under the cap, and past it
-    /// stops the write and returns `StoppedAtDrainCap`; a dropped read's failure is never
-    /// reported. MongoDB, SurrealDB and libSQL before the head do not yet report it, and SQL
-    /// Server waits on it past the cap. On Postgres the transaction state may not reflect a
-    /// dropped statement until a settle.
+    /// cancels the write: `StoppedAtDrainCap` once the server confirms the stop within 2 s,
+    /// otherwise `SessionClosed` with the session closed, its fate unknown; a dropped read's
+    /// failure is never reported. MongoDB, SurrealDB and libSQL before the head do not yet
+    /// report it, and SQL Server waits on it past the cap. On Postgres the transaction state
+    /// may not reflect a dropped statement until a settle.
     /// A caller that runs a second script on a session settles between them, since a stop
     /// kept for a dropped SQL Server script is otherwise answered for the next one.
     pub async fn settle(&mut self) -> Result<(), ExecuteError> {
@@ -2648,8 +2649,9 @@ impl Session {
 
     /// Closes the connection and waits for the engine to let go of it. A truncated write's
     /// unread rows are drained first, so its commit is kept; an error from that drain, or one
-    /// an earlier drain left unreported, is returned. Past the drain cap Postgres stops the
-    /// write and returns [`ExecuteError::StoppedAtDrainCap`]; MySQL kills any statement with
+    /// an earlier drain left unreported, is returned. Past the drain cap Postgres cancels the
+    /// write and returns [`ExecuteError::StoppedAtDrainCap`] once the server confirms the stop
+    /// within 2 s, otherwise [`ExecuteError::SessionClosed`]; MySQL kills any statement with
     /// `KILL QUERY` and returns the same; SQLite and DuckDB return the same for a write the cap
     /// stopped, and [`ExecuteError::SessionClosed`] when it does not stop, its fate unknown.
     /// A write whose `execute` was dropped is reported as [`Session::settle`] reports it.
