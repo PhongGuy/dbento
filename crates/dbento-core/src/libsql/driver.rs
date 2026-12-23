@@ -62,10 +62,11 @@ pub(crate) fn abandons_at_once(writes: Writes, baton_held: bool) -> bool {
 
 /// Whether `sql` leads with COMMIT, END or RELEASE, which may commit the open transaction,
 /// past any whitespace, comments and empty `;` pieces the splitter left at its head.
+/// Text with no keyword to read, such as a statement behind a byte order mark, counts as one.
 /// A false positive only costs the more cautious answer at the drain cap.
 pub(crate) fn ends_transaction(sql: &str) -> bool {
     let keyword = leading_keyword(past_filler(sql));
-    ["COMMIT", "END", "RELEASE"]
+    ["", "COMMIT", "END", "RELEASE"]
         .iter()
         .any(|k| keyword.eq_ignore_ascii_case(k))
 }
@@ -441,7 +442,9 @@ impl Shared {
     }
 
     /// After a statement's terminal entry, asks its stream (`baton`, from the cursor's header)
-    /// whether a transaction is open, and settles the session by the answer and `leaves`.
+    /// whether a transaction is open, and settles the session by the answer and `leaves`. For
+    /// `Unsure`, "none is open" may also mean the server took the transaction back; that fails the
+    /// stream's next statement, so one is run, and its failure counts as an unread state.
     async fn check(
         self: &Arc<Self>,
         baton: Option<String>,
@@ -450,9 +453,18 @@ impl Shared {
         let Some(baton) = baton else {
             return self.judge(None, None, leaves);
         };
-        let request = [json!({"type": "get_autocommit"})];
-        match self.client.pipeline(Some(&baton), &request).await {
-            Ok(p) => self.judge(open_in(p.results.first()), p.baton, leaves),
+        let mut requests = vec![json!({"type": "get_autocommit"})];
+        let probed = matches!(leaves, Leaves::Unsure(_));
+        if probed {
+            // Last, so that it also meets a transaction taken back right after the state was read.
+            requests.push(catalog::execute("SELECT 1", &[]));
+        }
+        match self.client.pipeline(Some(&baton), &requests).await {
+            Ok(p) => {
+                let goes_on = !probed || matches!(p.results.get(1), Some(StreamResult::Ok(_)));
+                let open = open_in(p.results.first()).filter(|_| goes_on);
+                self.judge(open, p.baton, leaves)
+            }
             Err(_) => self.judge(None, Some(baton), leaves),
         }
     }
@@ -1109,7 +1121,7 @@ impl LibsqlStream {
     }
 
     /// After a terminal entry: reads the body's end, so the connection can be reused, then runs
-    /// the check on the cursor header's baton. `failed` says the entry was the statement's own error.
+    /// the check on the cursor header's baton. `failed`: the entry was the statement's own error.
     async fn terminal(&mut self, failed: bool) -> Result<(), ExecuteError> {
         let Some(cursor) = self.cursor.take() else {
             return Ok(());
@@ -1397,10 +1409,9 @@ impl LibsqlDriver {
     }
 
     /// EXPLAIN QUERY PLAN rows as (id, parent, notused, detail). On a held baton the same request
-    /// asks whether the transaction is still open: if not, or if that cannot be read, the plan or
-    /// its own error is returned and the session has ended for the next call. A failed request
-    /// ends it as a describe's does. With none held it is `[execute, close]`. A cancel issued
-    /// since `prepare_explain` stops it before it is sent.
+    /// asks whether the transaction is still open; unless it is, the plan or its own error still
+    /// returns and the session has ended for the next call. A failed request ends it as a
+    /// describe's does. A cancel issued since `prepare_explain` stops it before it is sent.
     pub(crate) async fn explain(
         &mut self,
         sql: &str,

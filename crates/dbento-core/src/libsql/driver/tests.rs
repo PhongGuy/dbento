@@ -26,8 +26,15 @@ fn head(baton: &str) -> String {
     format!(r#"{{"baton":"{baton}","base_url":null}}"#)
 }
 
+/// An execute that ran.
+fn ran() -> Value {
+    json!({"type": "ok", "response": {"type": "execute",
+        "result": {"cols": [], "rows": [], "affected_row_count": 0}}})
+}
+
 /// A scripted sqld. Cursor replies and autocommit answers are used in order, then a one-row read
 /// and `true`; a describe of `INSERT ...` is a write; a pipeline without `close` gets baton `p<n>`.
+/// An execute of `SELECT 1` runs, and any other is refused.
 fn hrana(
     cursors: Vec<Vec<u8>>,
     autocommit: Vec<bool>,
@@ -46,6 +53,7 @@ fn hrana(
         let results: Vec<Value> = requests
             .iter()
             .map(|r| match r["type"].as_str() {
+                Some("execute") if r["stmt"]["sql"] == "SELECT 1" => ran(),
                 Some("execute") => json!({"type": "error", "error":
                     {"message": "table sqlite_master may not be modified", "code": "SQLITE_UNKNOWN"}}),
                 Some("describe") if r["sql"].as_str().unwrap_or("").contains("/*unknown*/") => {
@@ -1229,6 +1237,10 @@ fn only_commit_end_and_release_end_the_transaction() {
         "; RELEASE sp",
         "-- c\n; COMMIT",
         "/* c */;;-- d\n commit",
+        // No keyword can be read, so it may be any of them.
+        "\u{feff}COMMIT",
+        ";",
+        "",
     ] {
         assert!(ends_transaction(sql), "{sql}");
     }
@@ -1239,8 +1251,6 @@ fn only_commit_end_and_release_end_the_transaction() {
         "SAVEPOINT x",
         "INSERT INTO t VALUES (1)",
         "; ROLLBACK",
-        ";",
-        "",
         "; SELECT 1",
     ] {
         assert!(!ends_transaction(sql), "{sql}");
@@ -3148,8 +3158,8 @@ async fn read_answer(server: &mut tokio::net::TcpStream) -> Vec<u8> {
 }
 
 /// A loopback proxy to sqld for `upstream`. Once `armed`, the next request holding `cut` reaches
-/// sqld and its whole answer goes to `swallowed`; the client gets `instead` and a closed socket. The
-/// proxy disarms itself.
+/// sqld and its whole answer goes to `swallowed`; the client gets `instead` and a closed socket.
+/// The proxy disarms itself.
 async fn swallowing_proxy(
     upstream: &str,
     armed: Arc<AtomicBool>,
@@ -3655,5 +3665,205 @@ async fn an_explain_inside_a_transaction_returns_its_answer_whatever_the_state_s
                 assert!(eventually(&server, "close", baton).await, "{state:?}");
             }
         }
+    }
+}
+
+// "Not open" after a ROLLBACK TO or a RELEASE may be its own doing or the server taking the
+// transaction back. Only the next statement on the stream tells: a take-back fails it.
+
+/// Statements that may leave the transaction open or not, and why the session ends when that
+/// cannot be told.
+const UNSURE: [(&str, &str); 4] = [
+    ("ROLLBACK TO s", STATE_UNREAD),
+    ("ROLLBACK TRANSACTION TO SAVEPOINT s", STATE_UNREAD),
+    ("RELEASE s", UNCONFIRMED),
+    ("\u{feff}RELEASE s", STATE_UNREAD),
+];
+
+/// A check's answer: whether a transaction is `open`, then `probe` for the statement after it.
+fn probed_check(open: bool, probe: Option<Value>) -> Vec<u8> {
+    let state =
+        json!({"type": "ok", "response": {"type": "get_autocommit", "is_autocommit": !open}});
+    let results: Vec<Value> = std::iter::once(state).chain(probe).collect();
+    let body = json!({"baton": "after", "base_url": null, "results": results});
+    reply(
+        "200 OK",
+        "content-type: application/json\r\n",
+        &body.to_string(),
+    )
+}
+
+#[tokio::test]
+async fn a_savepoint_end_whose_stream_cannot_go_on_ends_the_session() {
+    let failed = json!({"type": "error", "error": {"message": "no", "code": "ANY"}});
+    for (sql, why) in UNSURE {
+        for open in [true, false] {
+            for probe in [Some(failed.clone()), None] {
+                let check = probed_check(open, probe);
+                let (server, mut s) = checked_with(true, ending_reply("c2"), check).await;
+                let (_, end) = read(&mut s, sql).await;
+                let (_, next) = read(&mut s, FAILED_WRITE).await;
+                assert!(
+                    ended_with(&end, why) && ended_with(&next, why),
+                    "{sql}, open {open}: {end:?}, then {next:?}"
+                );
+                let cursors = sent(&server, "cursor").len();
+                assert_eq!(cursors, 2, "{sql}, open {open}: the write stays home");
+                assert!(eventually(&server, "close", "after").await, "{sql}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_savepoint_end_whose_stream_goes_on_leaves_what_the_server_says() {
+    for (sql, _) in UNSURE {
+        for open in [true, false] {
+            let check = probed_check(open, Some(ran()));
+            let (server, mut s) = checked_with(true, ending_reply("c2"), check).await;
+            let (_, end) = read(&mut s, sql).await;
+            assert!(end.is_ok(), "{sql}, open {open}: {end:?}");
+            let next = s.script("SELECT 1").next().await.unwrap().map(|_| ());
+            assert!(next.is_ok(), "{sql}, open {open}: {next:?}");
+            let baton = &sent(&server, "describe").pop().unwrap()["baton"];
+            let kept = open.then_some("after");
+            assert_eq!(baton.as_str(), kept, "{sql}, open {open}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_an_unsure_end_runs_a_statement_after_its_check() {
+    let state = json!({"type": "get_autocommit"});
+    let probe = crate::libsql::catalog::execute("SELECT 1", &[]);
+    let alone = json!([state]);
+    // In this order: a take-back between the two still fails the statement.
+    let probed = json!([state, probe]);
+    let rows = [("COMMIT", &alone), (FAILED_WRITE, &alone)]
+        .into_iter()
+        .chain(UNSURE.map(|(sql, _)| (sql, &probed)));
+    for (sql, want) in rows {
+        let replies = vec![ending_reply("c1"), ending_reply("c2")];
+        let server = routed(hrana(replies, vec![false, false])).await;
+        let mut s = session(&server).await;
+        read(&mut s, "BEGIN").await.1.unwrap();
+        read(&mut s, sql).await.1.unwrap();
+        let checks = sent(&server, "get_autocommit");
+        assert_eq!(checks[0]["requests"], alone, "BEGIN");
+        assert_eq!(&checks[1]["requests"], want, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn a_commit_behind_a_byte_order_mark_whose_answer_is_lost_is_unconfirmed() {
+    for caller in [Caller::Waits, Caller::Cancels, Caller::Drops] {
+        assert_ends_with(caller, &["\u{feff}COMMIT"], Vec::new(), UNCONFIRMED).await;
+    }
+}
+
+/// A loopback proxy to sqld for `upstream` that holds every check back while `gate` is false.
+async fn check_holding_proxy(upstream: &str, gate: watch::Receiver<bool>) -> String {
+    use tokio::io::AsyncWriteExt as _;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = upstream.trim_start_matches("http://").to_owned();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let mut server = tokio::net::TcpStream::connect(&upstream).await.unwrap();
+            let mut gate = gate.clone();
+            tokio::spawn(async move {
+                loop {
+                    let request = crate::libsql::fake::read_request(&mut client).await;
+                    if request.is_empty() {
+                        return;
+                    }
+                    if request.contains("get_autocommit") {
+                        let _ = gate.wait_for(|open| *open).await;
+                    }
+                    if server.write_all(request.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let answer = read_answer(&mut server).await;
+                    if client.write_all(&answer).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    url
+}
+
+#[tokio::test]
+async fn sqld_a_transaction_taken_back_behind_a_savepoint_end_ends_the_session() {
+    let table = "taken_savepoint";
+    for (sql, why) in [("ROLLBACK TO s", STATE_UNREAD), ("RELEASE s", UNCONFIRMED)] {
+        let server = sqld_turn(table).await;
+        let (open, gate) = watch::channel(true);
+        let url = check_holding_proxy(server.url(), gate).await;
+        let mut s = sqld_session(&server, &url, None, None).await;
+        let insert = format!("INSERT INTO {table} VALUES (1)");
+        for before in ["BEGIN", "SAVEPOINT s", &insert] {
+            read(&mut s, before).await.1.unwrap();
+        }
+        // The other writer gets the lock, and so ends the transaction, before the check goes on.
+        let mut other = sqld_session(&server, server.url(), None, None).await;
+        open.send_replace(false);
+        let taking = async {
+            let waiting = format!("INSERT INTO {table} VALUES (99)");
+            read(&mut other, &waiting).await.1.unwrap();
+            open.send_replace(true);
+        };
+        let ((_, end), ()) = tokio::join!(read(&mut s, sql), taking);
+        let (_, next) = read(&mut s, &format!("INSERT INTO {table} VALUES (3)")).await;
+        let saved = sqld_rows_but_the_probe(&server, table).await;
+        assert_eq!(saved, 0, "{sql}: saved on its own: {end:?}, then {next:?}");
+        assert!(
+            ended_with(&end, why) && ended_with(&next, why),
+            "{sql}: {end:?}, then {next:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sqld_a_savepoint_or_transaction_that_ends_as_it_should_lets_the_session_go_on() {
+    let table = "savepoint_ends";
+    let insert = format!("INSERT INTO {table} VALUES (1)");
+    let insert = insert.as_str();
+    // Each script, and the rows it saves.
+    let scripts: [(&[&str], usize); 4] = [
+        (&["SAVEPOINT s", insert, "RELEASE s", insert], 2),
+        (&["BEGIN", insert, "ROLLBACK", insert], 1),
+        (
+            &[
+                "BEGIN",
+                "SAVEPOINT s",
+                insert,
+                "RELEASE s",
+                insert,
+                "COMMIT",
+            ],
+            2,
+        ),
+        (
+            &[
+                "BEGIN",
+                "SAVEPOINT s",
+                insert,
+                "ROLLBACK TO s",
+                insert,
+                "COMMIT",
+            ],
+            1,
+        ),
+    ];
+    for (script, saved) in scripts {
+        let server = sqld_turn(table).await;
+        let mut s = sqld_session(&server, server.url(), None, None).await;
+        for sql in script {
+            let (_, end) = read(&mut s, sql).await;
+            assert!(end.is_ok(), "{script:?}, {sql}: {end:?}");
+        }
+        assert_eq!(sqld_rows(&server, table).await, saved, "{script:?}");
     }
 }
