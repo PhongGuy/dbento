@@ -398,3 +398,25 @@ async fn a_parked_result_the_server_drops_ends_the_session() {
         );
     }
 }
+
+// The cap's kill may arrive after the statement already ended; sent to an idle session, it
+// must not carry over and interrupt the next statement.
+#[tokio::test]
+async fn a_kill_query_to_an_idle_session_spares_the_next_statement() {
+    for (label, fx) in fixtures().await {
+        let mut s = fx.session(SessionOptions::default()).await;
+        let id = connection_id(&mut s).await;
+        fx.db
+            .admin()
+            .await
+            .query_drop(format!("KILL QUERY {id}"))
+            .await
+            .unwrap();
+        let after = run(&mut s, "SELECT 1", Limits::default()).await.remove(0);
+        assert_eq!(
+            after.map(|r| r.rows).map_err(|e| format!("{e:?}")),
+            Ok(vec![vec![text("1")]]),
+            "{label}"
+        );
+    }
+}

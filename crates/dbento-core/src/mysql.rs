@@ -507,6 +507,9 @@ enum Held {
     Idle(Guarded),
     Reading(ReadFut),
     Draining(DrainFut),
+    /// A statement Dbento sends between the user's (an owed ROLLBACK, the `DO 0` probe, a SET
+    /// restore), so a cap that cuts it stopped nothing of the user's.
+    Housekeeping(DrainFut),
 }
 
 /// What a finished read or drain produced.
@@ -1533,7 +1536,7 @@ impl Driver for MysqlDriver {
         // `settle` leaves the connection at rest whenever it leaves one at all.
         if let Some(conn) = conn.and_then(|h| match h {
             Held::Idle(g) => g.release(),
-            Held::Reading(_) | Held::Draining(_) => None,
+            Held::Reading(_) | Held::Draining(_) | Held::Housekeeping(_) => None,
         }) {
             let _ = conn.disconnect().await;
         }
@@ -1570,9 +1573,11 @@ impl MysqlStream {
             Some(Held::Reading(read)) => ready(read, wait, cancel, g)
                 .await
                 .map(|s| s.map(Step::Read)),
-            Some(Held::Draining(drain)) => ready(drain, wait, cancel, g)
-                .await
-                .map(|s| s.map(Step::Drained)),
+            Some(Held::Draining(drain) | Held::Housekeeping(drain)) => {
+                ready(drain, wait, cancel, g)
+                    .await
+                    .map(|s| s.map(Step::Drained))
+            }
             // An idle connection became a read above, so only a dropped one lands here.
             Some(Held::Idle(_)) | None => {
                 return Err(closing(&self.shared, ExecuteError::SessionClosed));
@@ -1642,9 +1647,9 @@ impl MysqlStream {
             return;
         }
         if let Some(Held::Idle(conn)) = self.held.take() {
-            self.held = Some(Held::Draining(probe(conn)));
+            self.held = Some(Held::Housekeeping(probe(conn)));
         }
-        let Some(Held::Draining(probing)) = self.held.as_mut() else {
+        let Some(Held::Housekeeping(probing)) = self.held.as_mut() else {
             return;
         };
         let (conn, probed) = probing.await;
@@ -1661,9 +1666,9 @@ impl MysqlStream {
             return Ok(());
         }
         if let Some(Held::Idle(conn)) = self.held.take_if(|h| matches!(h, Held::Idle(_))) {
-            self.held = Some(Held::Draining(rollback(conn)));
+            self.held = Some(Held::Housekeeping(rollback(conn)));
         }
-        let Some(Held::Draining(ending)) = self.held.as_mut() else {
+        let Some(Held::Housekeeping(ending)) = self.held.as_mut() else {
             return Err(ExecuteError::SessionClosed);
         };
         let (conn, ended) = ending.await;
@@ -1766,6 +1771,12 @@ async fn settle_lent(
     let budget = lent.budget.map_or(DRAIN_CAP, |(b, _)| b);
     let deadline = tokio::time::Instant::now() + budget;
     loop {
+        // A cap that cuts Dbento's own statement stopped nothing of the user's.
+        let cut = if matches!(lent.held, Some(Held::Housekeeping(_))) {
+            ExecuteError::SessionClosed
+        } else {
+            ExecuteError::StoppedAtDrainCap
+        };
         let step = match lent.held.as_mut() {
             None => return Err(ExecuteError::SessionClosed),
             Some(Held::Idle(_)) if !lent.unread => {
@@ -1786,7 +1797,7 @@ async fn settle_lent(
                 // Nothing runs now, so a deadline passing cannot KILL the ROLLBACK or the SET.
                 cancel.end();
                 if let Some(Held::Idle(conn)) = lent.held.take() {
-                    lent.held = Some(Held::Draining(match version {
+                    lent.held = Some(Held::Housekeeping(match version {
                         None => rollback(conn),
                         Some(v) => restore_json_version(conn, v),
                     }));
@@ -1803,9 +1814,11 @@ async fn settle_lent(
             Some(Held::Reading(read)) => capped(cancel, deadline, read)
                 .await
                 .map(|r| r.map(Step::Read)),
-            Some(Held::Draining(drain)) => capped(cancel, deadline, drain)
-                .await
-                .map(|r| r.map(Step::Drained)),
+            Some(Held::Draining(drain) | Held::Housekeeping(drain)) => {
+                capped(cancel, deadline, drain)
+                    .await
+                    .map(|r| r.map(Step::Drained))
+            }
         };
         // The stop's KILL cannot reach the server, so nothing ends the statement: dropping the
         // connection severs it, and the session is closed at once.
@@ -1833,13 +1846,13 @@ async fn settle_lent(
             // is closed.
             Ok(Step::Drained((conn, None))) => {
                 kill_then_sever(door, Held::Idle(conn)).await;
-                return Err(ExecuteError::StoppedAtDrainCap);
+                return Err(cut);
             }
             Err(_) => {
                 if let Some(held) = spent {
                     kill_then_sever(door, held).await;
                 }
-                return Err(ExecuteError::StoppedAtDrainCap);
+                return Err(cut);
             }
         };
         match failure {
@@ -1880,9 +1893,9 @@ async fn probe_lent(
     // Nothing runs now, so a deadline passing cannot KILL the probe.
     cancel.end();
     if let Some(Held::Idle(conn)) = lent.held.take() {
-        lent.held = Some(Held::Draining(probe(conn)));
+        lent.held = Some(Held::Housekeeping(probe(conn)));
     }
-    let Some(Held::Draining(probing)) = lent.held.as_mut() else {
+    let Some(Held::Housekeeping(probing)) = lent.held.as_mut() else {
         return Ok(());
     };
     let (conn, probed) = probing.await;
@@ -2085,7 +2098,9 @@ fn take_idle(shared: &Shared) -> Result<Guarded, ExecuteError> {
     match lock(shared).held.take() {
         Some(Held::Idle(conn)) => Ok(conn),
         // Unreachable after `settle`; dropping the future closes the session rather than guess.
-        Some(Held::Reading(_) | Held::Draining(_)) | None => Err(ExecuteError::SessionClosed),
+        Some(Held::Reading(_) | Held::Draining(_) | Held::Housekeeping(_)) | None => {
+            Err(ExecuteError::SessionClosed)
+        }
     }
 }
 
@@ -2162,7 +2177,8 @@ async fn end_read_only(
 }
 
 /// What an owed ROLLBACK's result leaves: the connection at rest, with a non-fatal error
-/// kept as unreported; a fatal error, or the cap, closes the session.
+/// kept as unreported; a fatal error, or the cap, closes the session. No user statement runs
+/// under the ROLLBACK, so the cap answers `SessionClosed`, not a stop.
 async fn rollback_ended(
     shared: &Shared,
     door: &Arc<KillDoor>,
@@ -2180,7 +2196,7 @@ async fn rollback_ended(
         Some(Err(_)) => Err(ExecuteError::SessionClosed),
         None => {
             kill_then_sever(door, Held::Idle(conn)).await;
-            Err(ExecuteError::StoppedAtDrainCap)
+            Err(ExecuteError::SessionClosed)
         }
     }
 }
@@ -2454,6 +2470,44 @@ fn connect_error(conn: &ConnectionConfig, e: &mysql_async::Error) -> ConnectErro
     ConnectError::Open { message }
 }
 
+/// How a statement the drain cap killed ended, as its own result shows; nothing is inferred
+/// from timing or from the kill having been sent.
+#[derive(Debug)]
+#[cfg_attr(not(test), allow(dead_code))] // Wired into the cap paths by the next change.
+enum CapEnd {
+    /// The server reports the statement interrupted by the kill.
+    Stopped,
+    /// It failed for a reason of its own, with the session kept.
+    Failed(mysql_async::Error),
+    /// It finished, with this many result sets with columns after the first.
+    Finished(u32),
+    /// Its end was not seen, or the connection is gone.
+    Unknown,
+}
+
+/// How long the cap reads on after its kill finished, for the statement's own end.
+#[allow(dead_code)] // Wired into the cap paths by the next change.
+const KILL_WAIT: Duration = Duration::from_secs(2);
+
+/// What a killed statement's result, `None` when it was not seen, says of its end.
+#[cfg_attr(not(test), allow(dead_code))] // Wired into the cap paths by the next change.
+fn cap_end(ended: Option<mysql_async::Result<u32>>) -> CapEnd {
+    match ended {
+        None => CapEnd::Unknown,
+        Some(Ok(extra)) => CapEnd::Finished(extra),
+        Some(Err(e)) if killed(&e) => CapEnd::Stopped,
+        Some(Err(e)) if e.is_fatal() => CapEnd::Unknown,
+        Some(Err(e)) => CapEnd::Failed(e),
+    }
+}
+
+/// Server errors only a KILL causes: the interruption (1317) or a sort it aborted (1028).
+/// Unlike `interrupted`, a server's own statement timeout does not count.
+#[cfg_attr(not(test), allow(dead_code))] // Wired into the cap paths by the next change.
+fn killed(e: &mysql_async::Error) -> bool {
+    matches!(e, mysql_async::Error::Server(s) if matches!(s.code, 1317 | 1028))
+}
+
 /// Server errors that mean the statement was interrupted: a KILL (1317), a sort the kill
 /// aborted (1028), or MariaDB's max_statement_time (1969).
 fn interrupted(e: &mysql_async::Error) -> bool {
@@ -2688,6 +2742,85 @@ mod tests {
         assert!(prepare_refused(1295, "USE shop; DELETE FROM t"));
         assert!(prepare_refused(1064, "SELECT 1; DELETE FROM t"));
         assert!(prepare_refused(1146, "SELECT * FROM missing"));
+    }
+
+    #[test]
+    fn the_cap_counts_only_a_kill_interruption_as_a_stop() {
+        assert!(matches!(cap_end(None), CapEnd::Unknown));
+        assert!(matches!(cap_end(Some(Ok(3))), CapEnd::Finished(3)));
+        for code in [1317, 1028] {
+            let end = cap_end(Some(Err(server_error(code))));
+            assert!(matches!(end, CapEnd::Stopped), "{code}: {end:?}");
+        }
+        // MariaDB's max_statement_time and MySQL's MAX_EXECUTION_TIME are the server's own.
+        for code in [1969, 3024, 1213] {
+            let end = cap_end(Some(Err(server_error(code))));
+            assert!(
+                matches!(end, CapEnd::Failed(mysql_async::Error::Server(ref s)) if s.code == code),
+                "{code}: {end:?}"
+            );
+        }
+        let fatal = mysql_async::Error::Driver(DriverError::ConnectionClosed);
+        assert!(matches!(cap_end(Some(Err(fatal))), CapEnd::Unknown));
+    }
+
+    /// A door whose side connection can never open, so its kill gives up at once.
+    fn closed_door() -> Arc<KillDoor> {
+        let opts = OptsBuilder::default()
+            .ip_or_hostname("127.0.0.1")
+            .tcp_port(1);
+        Arc::new(KillDoor {
+            dial: MyDial::direct(Opts::from(opts)),
+            thread: 1,
+            target: "test".to_owned(),
+        })
+    }
+
+    fn slot(held: Held) -> Shared {
+        Arc::new(Mutex::new(Slot {
+            held: Some(held),
+            txn: TxnCell::new(TxnState::Idle),
+            read_only: false,
+            last_flags: None,
+            unread: false,
+            unreported: None,
+            settle_budget: None,
+            stop_reported: false,
+            owed_rollback: false,
+            owed_json_version: None,
+        }))
+    }
+
+    #[tokio::test]
+    async fn a_rollback_cut_by_the_cap_closes_the_session_without_a_stop() {
+        let shared = slot(Held::Idle(Guarded(None)));
+        let ended = rollback_ended(&shared, &closed_door(), Guarded(None), None)
+            .await
+            .err();
+        assert!(
+            matches!(ended, Some(ExecuteError::SessionClosed)),
+            "{ended:?}"
+        );
+    }
+
+    // An owed ROLLBACK, SET restore or probe that outlasts the settle's cap, or its own inner
+    // cap, stopped nothing of the user's, so the settle reports the closed session.
+    #[tokio::test]
+    async fn a_housekeeping_statement_past_the_cap_answers_session_closed() {
+        let door = closed_door();
+        let stalled: DrainFut = Box::pin(std::future::pending());
+        let cut: DrainFut = Box::pin(async { (Guarded(None), None) });
+        for (label, fut) in [("settle cap", stalled), ("inner cap", cut)] {
+            let cancel = MysqlCancel::new(Arc::clone(&door));
+            let shared = slot(Held::Housekeeping(fut));
+            lock(&shared).settle_budget = Some(Duration::ZERO);
+            let settled = settle(&shared, &door, &cancel).await;
+            assert!(
+                matches!(settled, Err(ExecuteError::SessionClosed)),
+                "{label}: {settled:?}"
+            );
+            assert!(lock(&shared).held.is_none(), "{label}");
+        }
     }
 
     // While the test holds `inflight`, a stop must not yet have handed its KILL to the killer:
