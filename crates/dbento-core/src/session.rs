@@ -808,11 +808,13 @@ impl ExecuteError {
     }
 }
 
-/// What a stopped libSQL statement did to the session: true of both the drop exception and the rest.
+/// What a stopped libSQL statement did to the session: true of the drop exception, of a statement
+/// that was rolled back, and of a COMMIT or autocommit write whose fate is unknown.
 const LIBSQL_DROP_TAIL: &str = "closing the request stops a statement still running on the \
      server; a read outside a transaction, or a statement stopped before it was sent, keeps the \
-     session; anything else ended it: an open transaction is rolled back, while statements that \
-     already finished outside a transaction keep their changes";
+     session; anything else ended it: an open transaction is rolled back, but a COMMIT, or a \
+     write outside a transaction, may already have finished and then keeps its changes; check \
+     before running it again";
 
 /// How long settling may spend on a truncated, dropped or abandoned result.
 pub(crate) const DRAIN_CAP: Duration = Duration::from_secs(10);
@@ -1800,11 +1802,16 @@ impl Session {
     /// may write, or [`ExecuteError::SessionClosed`] as on a session whose connection ended;
     /// on Postgres a write that ends while that stop is awaited instead keeps the session and
     /// returns its own error, or `Ok`.
-    /// MySQL kills any statement with `KILL QUERY` and always returns `StoppedAtDrainCap`.
+    /// MySQL kills the statement with `KILL QUERY` and reads on while its result still arrives,
+    /// giving up after 2 s with nothing arriving or 15 s in all once the kill has landed, which
+    /// may itself take up to 10 s: `StoppedAtDrainCap` once the server reports it interrupted,
+    /// its own error or `Ok` with the session kept when it ends otherwise, and `SessionClosed`
+    /// with the session closed when its end is not seen.
     /// For a write whose `execute` was dropped before its first answer, SQLite, DuckDB, SQL
     /// Server, Postgres and libSQL (before or after its response head) report its failure here
-    /// once; MySQL has closed the connection, and libSQL past the cap before the head closes the
-    /// session, so this returns [`ExecuteError::SessionClosed`], its fate unknown.
+    /// once; MySQL has closed the connection, and libSQL past the cap closes the session, so
+    /// this returns [`ExecuteError::SessionClosed`], its fate unknown, except after the head of
+    /// a libSQL statement inside a transaction it does not end: `StoppedAtDrainCap`.
     /// Postgres first waits for the write to end, under the cap, and past it cancels the write:
     /// `StoppedAtDrainCap` once the server confirms the stop, awaited until nothing has arrived
     /// for 2 s and for 15 s at most once the cancel is done, otherwise `SessionClosed` with the
@@ -2662,9 +2669,12 @@ impl Session {
     /// an earlier drain left unreported, is returned. Past the drain cap Postgres cancels the
     /// write and returns [`ExecuteError::StoppedAtDrainCap`] once the server confirms the stop,
     /// awaited as `settle` does, the write's own error or `Ok` when it ends first, and otherwise
-    /// [`ExecuteError::SessionClosed`]. MySQL kills any statement with `KILL QUERY` and returns
-    /// `StoppedAtDrainCap`; SQLite and DuckDB return the same for a write the cap
-    /// stopped, and [`ExecuteError::SessionClosed`] when it does not stop, its fate unknown.
+    /// [`ExecuteError::SessionClosed`]. MySQL kills the statement with `KILL QUERY` and returns
+    /// as Postgres does, reading on while its result still arrives, until 2 s with nothing
+    /// arriving or 15 s in all once the kill has landed, which may itself take up to 10 s;
+    /// SQLite and DuckDB return `StoppedAtDrainCap` for a
+    /// write the cap stopped, and [`ExecuteError::SessionClosed`] when it does not stop, its
+    /// fate unknown.
     /// A write whose `execute` was dropped is reported as [`Session::settle`] reports it.
     pub async fn close(self) -> Result<(), ExecuteError> {
         match self.inner {
@@ -3368,7 +3378,14 @@ mod tests {
                 ),
                 "{m}"
             );
-            assert!(m.contains("an open transaction is rolled back"), "{m}");
+            assert!(
+                m.contains(
+                    "an open transaction is rolled back, but a COMMIT, or a write outside a \
+                     transaction, may already have finished and then keeps its changes; check \
+                     before running it again"
+                ),
+                "{m}"
+            );
         }
     }
 

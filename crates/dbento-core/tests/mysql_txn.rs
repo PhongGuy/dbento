@@ -1,9 +1,11 @@
 //! MySQL and MariaDB manual transactions: the state the driver publishes, then
 //! `Session::begin`, `commit` and `rollback`.
-use crate::support::{Cell, Later, my_fixtures, my_thread_id, pending_states, run, states};
+use crate::support::{
+    Cell, Later, my_fixture, my_fixtures, my_thread_id, pending_states, run, states,
+};
 use TxnState::{Idle, Open};
 use dbento_core::{AiLogin, Limits, OnTruncate, Session, SessionOptions, TxnError, TxnState};
-use dbento_testkit::{MyFlavor, NUMS_SQL};
+use dbento_testkit::{MyFlavor, NUMS_SQL, my_throwaway};
 use mysql_async::consts::StatusFlags;
 use mysql_async::prelude::Queryable;
 use std::time::{Duration, Instant};
@@ -410,7 +412,9 @@ async fn a_connection_killed_before_commit_is_commit_unknown() {
 /// so its outcome is unknown rather than a plain cancel.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancel_that_severs_a_blocked_commit_is_commit_unknown() {
-    for (label, fx) in my_fixtures("").await {
+    // The global read lock stops every write on its server, so each flavor gets its own.
+    for (label, flavor) in [("mysql", MyFlavor::Mysql), ("mariadb", MyFlavor::Mariadb)] {
+        let fx = my_fixture(my_throwaway(flavor).await, "");
         fx.db.admin().await.query_drop(SETUP).await.unwrap();
         let fx = fx.proxied(Later::Refuse).await;
         let mut s = fx.session(SessionOptions::default()).await;

@@ -398,3 +398,200 @@ async fn a_parked_result_the_server_drops_ends_the_session() {
         );
     }
 }
+
+// The cap's kill may arrive after the statement already ended; sent to an idle session, it
+// must not carry over and interrupt the next statement.
+#[tokio::test]
+async fn a_kill_query_to_an_idle_session_spares_the_next_statement() {
+    for (label, fx) in fixtures().await {
+        let mut s = fx.session(SessionOptions::default()).await;
+        let id = connection_id(&mut s).await;
+        fx.db
+            .admin()
+            .await
+            .query_drop(format!("KILL QUERY {id}"))
+            .await
+            .unwrap();
+        let after = run(&mut s, "SELECT 1", Limits::default()).await.remove(0);
+        assert_eq!(
+            after.map(|r| r.rows).map_err(|e| format!("{e:?}")),
+            Ok(vec![vec![text("1")]]),
+            "{label}"
+        );
+    }
+}
+
+/// The first result set of the sleeping procedures.
+const TWO_ROWS: &str = "SELECT n FROM nums ORDER BY n LIMIT 2";
+
+/// Fails the test, rather than wedging the suite, when a cap path hangs.
+async fn within<F: std::future::Future>(label: &str, f: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(90), f)
+        .await
+        .unwrap_or_else(|_| panic!("{label}: hung"))
+}
+
+/// Creates `table` and a procedure `name` that runs `sets`, sleeps 14 s, then runs `then`.
+async fn sleeping_call(fx: &MyFixture, name: &str, sets: &str, table: &str, then: &str) {
+    let mut admin = fx.db.admin().await;
+    admin
+        .query_drop(format!("CREATE TABLE {table} (id INT) ENGINE=InnoDB"))
+        .await
+        .unwrap();
+    admin
+        .query_drop(format!(
+            "CREATE PROCEDURE {name}() BEGIN {sets}; DO SLEEP(14); {then}; END"
+        ))
+        .await
+        .unwrap();
+}
+
+/// The session's connection still serves a statement.
+async fn answers(s: &mut Session, label: &str) {
+    let after = run(s, "SELECT 1", Limits::default()).await.remove(0);
+    assert_eq!(
+        after.map(|r| r.rows).map_err(|e| format!("{e:?}")),
+        Ok(vec![vec![text("1")]]),
+        "{label}"
+    );
+}
+
+// The cap's kill only cuts the SLEEP short, and the INSERT after it commits: the settle
+// reports what the server reports, success, and keeps the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_that_outlives_the_cap_kill_answers_ok() {
+    for (label, fx) in fixtures().await {
+        within(&label, async {
+            let then = "INSERT INTO t_outlive VALUES (1)";
+            sleeping_call(&fx, "outlive", TWO_ROWS, "t_outlive", then).await;
+            let mut s = fx.session(SessionOptions::default()).await;
+            let mut script = s.script("CALL outlive()");
+            let mut stream = script
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .execute(limits(Some(1), None, OnTruncate::Drain))
+                .await
+                .unwrap();
+            assert_eq!(values(&mut stream).await.len(), 1, "{label}");
+            drop(stream);
+            drop(script);
+            let started = Instant::now();
+            let settled = s.settle().await;
+            let took = started.elapsed();
+            assert!(settled.is_ok(), "{label}: {settled:?}");
+            assert!(
+                took >= Duration::from_secs(10) && took < Duration::from_secs(14),
+                "{label}: {took:?}"
+            );
+            assert_eq!(
+                fx.db
+                    .scalar("SELECT COUNT(*) FROM t_outlive")
+                    .await
+                    .as_deref(),
+                Some("1"),
+                "{label}"
+            );
+            answers(&mut s, &label).await;
+        })
+        .await;
+    }
+}
+
+// The same call read to its end: the stream's own drain hits the cap and ends done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_streamed_call_that_outlives_the_cap_kill_ends_done() {
+    for (label, fx) in fixtures().await {
+        within(&label, async {
+            // Reading the first set's end waits for the next set's header, so a quick second set
+            // puts the sleep in the stream's drain rather than in its last row read.
+            let sets = format!("{TWO_ROWS}; SELECT 2 AS b");
+            let then = "INSERT INTO t_outstream VALUES (1)";
+            sleeping_call(&fx, "outstream", &sets, "t_outstream", then).await;
+            let mut s = fx.session(SessionOptions::default()).await;
+            let mut script = s.script("CALL outstream()");
+            let mut stream = script
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .execute(Limits::default())
+                .await
+                .unwrap();
+            let started = Instant::now();
+            let mut rows = 0;
+            let ended = loop {
+                match stream.next_batch().await {
+                    Ok(Some(b)) => rows += b.len(),
+                    Ok(None) => break Ok(()),
+                    Err(e) => break Err(e),
+                }
+            };
+            let took = started.elapsed();
+            assert!(ended.is_ok(), "{label}: {ended:?}");
+            assert_eq!(rows, 2, "{label}");
+            assert!(stream.outcome().is_some(), "{label}");
+            assert!(
+                took >= Duration::from_secs(10) && took < Duration::from_secs(14),
+                "{label}: {took:?}"
+            );
+            drop(stream);
+            drop(script);
+            assert_eq!(
+                fx.db
+                    .scalar("SELECT COUNT(*) FROM t_outstream")
+                    .await
+                    .as_deref(),
+                Some("1"),
+                "{label}"
+            );
+            answers(&mut s, &label).await;
+        })
+        .await;
+    }
+}
+
+// The kill spends itself on the first SLEEP and the second runs on past the kill's wait, so
+// the statement's end is never seen: the session closes rather than guess.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_that_outlasts_the_kill_wait_closes_the_session() {
+    for (label, fx) in fixtures().await {
+        within(&label, async {
+            sleeping_call(&fx, "outlast", TWO_ROWS, "t_outlast", "DO SLEEP(30)").await;
+            let mut s = fx.session(SessionOptions::default()).await;
+            let id = connection_id(&mut s).await;
+            let mut script = s.script("CALL outlast()");
+            let mut stream = script
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .execute(limits(Some(1), None, OnTruncate::Drain))
+                .await
+                .unwrap();
+            assert_eq!(values(&mut stream).await.len(), 1, "{label}");
+            drop(stream);
+            drop(script);
+            let started = Instant::now();
+            let settled = s.settle().await;
+            let took = started.elapsed();
+            assert!(
+                matches!(settled, Err(ExecuteError::SessionClosed)),
+                "{label}: {settled:?}"
+            );
+            assert!(took < Duration::from_secs(16), "{label}: {took:?}");
+            let next = run(&mut s, "SELECT 1", Limits::default())
+                .await
+                .remove(0)
+                .err();
+            assert!(
+                matches!(next, Some(ExecuteError::SessionClosed)),
+                "{label}: {next:?}"
+            );
+            // The severed connection's procedure may still sleep on the server.
+            let _ = fx.db.admin().await.query_drop(format!("KILL {id}")).await;
+        })
+        .await;
+    }
+}

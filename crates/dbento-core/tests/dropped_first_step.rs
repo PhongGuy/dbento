@@ -488,13 +488,15 @@ mod postgres {
         });
     }
 
-    /// `stubborn(deadline, fail)` sleeps in short steps until `deadline`, swallowing every
-    /// cancel, then returns `'session'`; with `fail` a caught cancel raises a unique violation.
+    /// `stubborn(deadline, fail)` sleeps until `deadline`, swallowing every cancel, then returns
+    /// `'session'`; with `fail` a caught cancel raises a unique violation. It sleeps in one go,
+    /// since a cancel that lands between two sleeps is not caught and stops the statement.
     const STUBBORN: &str = "CREATE TABLE t(k int PRIMARY KEY, v text); \
         CREATE FUNCTION stubborn(deadline timestamptz, fail bool) RETURNS text \
         LANGUAGE plpgsql VOLATILE AS $$ BEGIN \
           WHILE clock_timestamp() < deadline LOOP \
-            BEGIN PERFORM pg_sleep(0.05); \
+            BEGIN PERFORM pg_sleep(greatest(0, \
+              extract(epoch FROM deadline - clock_timestamp())::float8)); \
             EXCEPTION WHEN query_canceled THEN \
               IF fail THEN RAISE EXCEPTION 'gave up' USING ERRCODE = '23505'; END IF; \
             END; \

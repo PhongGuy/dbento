@@ -250,27 +250,66 @@ const INSERT: &str = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FR
 #[tokio::test(flavor = "multi_thread")]
 async fn a_write_and_a_read_in_an_open_transaction_complete_at_a_full_ledger() {
     let typed = format!("BEGIN; {MANY}");
-    for (sql, manual) in [(INSERT, false), (typed.as_str(), false), (MANY, true)] {
-        let fx = fixture("CREATE TABLE t(x);", "");
-        let r = spawn_gated(&here(), spec(&fx, "lite"), tuned(100, 64), full());
-        let ev = r.events();
-        r.send(Command::Run {
-            run_id: 1,
-            sql: sql.into(),
-            limits: AppLimits {
-                max_rows: Some(10_000),
-                ..AppLimits::default()
-            },
-            confirm_writes: false,
-            params: dbento_core::ParamValues::default(),
-            manual,
-        });
-        let (seen, rows) = until_event(&ev, run_done).await;
-        assert!(seen.iter().any(paused), "{sql} paused first");
-        assert_eq!(rows, 5000, "{sql}");
-        assert!(completed(&seen, 5000), "{sql}: {seen:?}");
-        assert_eq!(expired(&seen), None, "{sql}");
+    for sql in [INSERT, typed.as_str()] {
+        completes_at_a_full_ledger(sql, false).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_in_manual_mode_completes_at_a_full_ledger() {
+    completes_at_a_full_ledger(MANY, true).await;
+}
+
+/// Runs `sql` on a fresh `lite` at a full ledger and asserts it pauses, then completes.
+async fn completes_at_a_full_ledger(sql: &str, manual: bool) {
+    let fx = fixture("CREATE TABLE t(x);", "");
+    let r = spawn_gated(&here(), spec(&fx, "lite"), tuned(100, 64), full());
+    let ev = r.events();
+    r.send(run_with(
+        sql,
+        AppLimits {
+            max_rows: Some(10_000),
+            ..AppLimits::default()
+        },
+        manual,
+    ));
+    let (seen, rows) = until_event(&ev, run_done).await;
+    assert!(seen.iter().any(paused), "{sql} paused first: {seen:?}");
+    assert_eq!(rows, 5000, "{sql}");
+    assert!(completed(&seen, 5000), "{sql}: {seen:?}");
+    assert_eq!(expired(&seen), None, "{sql}");
+}
+
+// A store that tracks no transaction state reads as outside one, so its read stays gated.
+#[cfg(feature = "mongodb")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_with_no_tracked_transaction_ends_for_memory() {
+    use dbento_testkit::{MG_SECRET_VAR, MgUser, mongo_db};
+    use std::sync::Arc;
+    let db = mongo_db().await;
+    let dir = tempfile::tempdir().unwrap();
+    let toml = db.connection_toml("mg", MgUser::Writer, "");
+    std::fs::write(
+        dir.path().join("dbento.toml"),
+        format!("dbento = 1\n{toml}"),
+    )
+    .unwrap();
+    let password = db.password(MgUser::Writer).unwrap().to_owned();
+    let spec = RunnerSpec {
+        workspace: Arc::new(dbento_core::Workspace::open(dir.path()).unwrap()),
+        connection: "mg".into(),
+        store: Arc::new(dbento_core::MemoryStore::new()),
+        env: Arc::new(move |v| (v == MG_SECRET_VAR).then(|| password.clone())),
+        ssh: dbento_app::ssh::SshContext::none(),
+        untrusted_file: false,
+    };
+    let r = spawn_gated(&here(), spec, tuned(200, 64), full());
+    let ev = r.events();
+    r.send(run_cmd(1, "db.many.find()", Some(20_000)));
+    let (_, first) = until_event(&ev, paused).await;
+    let (seen, rest) = until_event(&ev, run_done).await;
+    assert!(!completed(&seen, 10_000), "{seen:?}");
+    ended_for_memory(&seen, (first + rest) as u64);
 }
 
 /// Reads one batch of 1,024 rows.
@@ -363,6 +402,28 @@ async fn an_early_release_still_delivers_the_first_rows() {
     let (seen, rows) = until_event(&ev, run_done).await;
     assert_eq!(rows, 2048);
     ended_for_memory(&seen, 2048);
+    committed(&w).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_after_a_release_does_not_park_a_full_result_again() {
+    let fx = fixture("CREATE TABLE t(x);", "");
+    let ledger = ResultLedger::new();
+    let r = spawn_gated(&here(), spec(&fx, "lite"), tuned(60_000, 1), ledger.clone());
+    let ev = r.events();
+    r.send(run_cmd(1, ENDLESS, None));
+    until_event(&ev, paused).await;
+    // Released, the stream reads on by itself and blocks on a send.
+    let w = committing(&fx).await;
+    blocked(&ev).await;
+    ledger.set_cap(Some(0));
+    r.send(Command::Pull { run_id: 1 });
+    let (seen, rows) = until_event(&ev, run_done).await;
+    assert_eq!(
+        rows, 2048,
+        "the batch in the channel and the one being sent"
+    );
+    ended_for_memory(&seen, 4096);
     committed(&w).await;
 }
 

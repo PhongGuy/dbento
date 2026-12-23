@@ -218,6 +218,11 @@ async fn a_memory_stopped_result_offers_run_again_once_other_results_close() {
         for w in [1280, 900, 480] {
             let tree = width(&pilot, w).await;
             wrong.extend(not_whole(&tree, w));
+            // A mid-sized window shortens the note and keeps the button's words.
+            let b = bounds(&tree, "memory-run-again");
+            if w == 900 && b.w <= 40.0 {
+                wrong.push(format!("at {w} memory-run-again {b:?} lost its label"));
+            }
         }
         wrong
     };
