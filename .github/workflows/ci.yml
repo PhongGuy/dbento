@@ -130,6 +130,7 @@ jobs:
         --skip the_production_question_is_answered_by_id_in_a_session
         --skip open_hands_the_keymap_file_to_xdg_open
         --skip a_stepped_and_clicked_size_field_is_the_one_focused_node
+        --skip the_total_pause_reads_at_three_widths_in_a_session
     steps:
       - name: Free disk space
         # The hosted runner leaves about 14 GB free; these preinstalled toolchains are unused.

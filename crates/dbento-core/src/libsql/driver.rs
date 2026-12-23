@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::catalog;
-use super::client::{Client, HttpError, StreamResult};
+use super::client::{Client, Head, HeadError, HttpError, StreamResult, unsent};
 use super::cursor::{Cursor, Cut, Entry};
 use super::probe::{Scope, probe};
 use super::value::{Cell, HValue, ValueError, cell};
@@ -130,13 +130,26 @@ pub(crate) enum State {
         cursor: Box<Cursor>,
         held: bool,
     },
+    /// A call that may write was dropped after its request went out and before its response
+    /// head: the head waits here for the next call or `settle`.
+    Sent(Sent),
     Ended(End),
 }
 
-/// What a call found when it took the session: the idle baton, or a cursor it must drain first.
+/// A cursor request whose call was dropped before its response head.
+pub(crate) struct Sent {
+    head: Head,
+    /// The baton it was sent on, put back only if the request never left.
+    baton: Option<String>,
+    writes: Writes,
+}
+
+/// What a call found when it took the session: the idle baton, or a cursor or sent head it must
+/// settle first.
 pub(crate) enum Took {
     Baton(Option<String>),
     Owed { cursor: Box<Cursor>, held: bool },
+    Sent(Sent),
 }
 
 /// How draining a cursor to its end went.
@@ -186,8 +199,8 @@ impl Shared {
             let mut state = self.state();
             match *state {
                 State::Ended(first) => first,
-                // An owed cursor is dropped with the state, which closes its socket.
-                State::Idle { .. } | State::Streaming | State::Owed { .. } => {
+                // An owed cursor or a sent head is dropped with the state, closing its socket.
+                State::Idle { .. } | State::Streaming | State::Owed { .. } | State::Sent(_) => {
                     *state = State::Ended(end);
                     end
                 }
@@ -209,6 +222,7 @@ impl Shared {
         match std::mem::replace(&mut *state, State::Streaming) {
             State::Idle { baton } => Ok(Took::Baton(baton)),
             State::Owed { cursor, held } => Ok(Took::Owed { cursor, held }),
+            State::Sent(sent) => Ok(Took::Sent(sent)),
             State::Ended(end) => {
                 *state = State::Ended(end);
                 Err(end.error())
@@ -227,7 +241,7 @@ impl Shared {
     pub(crate) fn put_idle(&self, baton: Option<String>) {
         let mut state = self.state();
         match *state {
-            State::Idle { .. } | State::Streaming | State::Owed { .. } => {
+            State::Idle { .. } | State::Streaming | State::Owed { .. } | State::Sent(_) => {
                 *state = State::Idle { baton };
             }
             State::Ended(_) => {}
@@ -239,20 +253,38 @@ impl Shared {
         let mut state = self.state();
         match *state {
             State::Streaming => *state = State::Owed { cursor, held },
-            State::Idle { .. } | State::Owed { .. } | State::Ended(_) => {}
+            State::Idle { .. } | State::Owed { .. } | State::Sent(_) | State::Ended(_) => {}
         }
     }
 
-    /// Takes an owed cursor, leaving `Streaming`; any other state stays as it is.
-    fn take_owed(&self) -> Option<(Box<Cursor>, bool)> {
+    /// Leaves `Streaming` for `Sent`; once ended the head is dropped, closing its socket.
+    fn park_sent(&self, sent: Sent) {
+        let mut state = self.state();
+        match *state {
+            State::Streaming => *state = State::Sent(sent),
+            State::Idle { .. } | State::Owed { .. } | State::Sent(_) | State::Ended(_) => {}
+        }
+    }
+
+    /// Takes an owed cursor or a sent head, leaving `Streaming`; any other state stays as it is.
+    fn take_owed(&self) -> Option<Took> {
         let mut state = self.state();
         match std::mem::replace(&mut *state, State::Streaming) {
-            State::Owed { cursor, held } => Some((cursor, held)),
+            State::Owed { cursor, held } => Some(Took::Owed { cursor, held }),
+            State::Sent(sent) => Some(Took::Sent(sent)),
             other @ (State::Idle { .. } | State::Streaming | State::Ended(_)) => {
                 *state = other;
                 None
             }
         }
+    }
+
+    /// Keeps a dropped statement's own failure for `settle` or `close`; the first one stands.
+    fn keep_unreported(&self, e: ExecuteError) {
+        self.unreported
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(e);
     }
 
     /// Ends the session for good, giving the error later calls see too.
@@ -352,10 +384,10 @@ impl Shared {
         checked
     }
 
-    /// Reads `cursor` to its terminal entry within the drain bound, discarding rows, then checks
-    /// it. A body that breaks first ends the session; one past the bound is stopped by dropping
-    /// it, with a best-effort `close`, and the session is closed.
-    async fn drain(self: &Arc<Self>, mut cursor: Cursor, held: bool) -> Drained {
+    /// Reads `cursor` to its terminal entry within `bound`, discarding rows, then checks it. A
+    /// body that breaks first ends the session; one past the bound is stopped by dropping it,
+    /// with a best-effort `close`, and the session is closed.
+    async fn drain(self: &Arc<Self>, mut cursor: Cursor, held: bool, bound: Duration) -> Drained {
         let settling = Settling::arm(self, cursor.baton());
         // `Some` holds the statement's own failure, if it ended in one; `None` is a cut.
         let to_end = async {
@@ -370,7 +402,7 @@ impl Shared {
                 }
             }
         };
-        let read = tokio::time::timeout(self.drain, to_end).await;
+        let read = tokio::time::timeout(bound, to_end).await;
         settling.disarm();
         match read {
             Ok(Some(failed)) => Drained::Ended {
@@ -392,21 +424,67 @@ impl Shared {
     /// kept unreported for `settle` or `close`; only what the drain did to the session is returned.
     async fn settle_owed(
         self: &Arc<Self>,
-        cursor: Box<Cursor>,
+        cursor: Cursor,
         held: bool,
+        bound: Duration,
     ) -> Result<(), ExecuteError> {
-        match self.drain(*cursor, held).await {
+        match self.drain(cursor, held, bound).await {
             Drained::Ended { failed, checked } => {
                 if let Some(e) = failed {
-                    self.unreported
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get_or_insert(e);
+                    self.keep_unreported(e);
                 }
                 checked
             }
             Drained::Cut => Err(End::Ended(DROPPED).error()),
             Drained::Capped => Err(ExecuteError::StoppedAtDrainCap),
+        }
+    }
+
+    /// Settles whatever a dropped call left: an owed cursor, or a sent head.
+    async fn settle_took(self: &Arc<Self>, took: Took) -> Result<(), ExecuteError> {
+        match took {
+            Took::Baton(baton) => {
+                self.put_idle(baton);
+                Ok(())
+            }
+            Took::Owed { cursor, held } => self.settle_owed(*cursor, held, self.drain).await,
+            Took::Sent(sent) => self.settle_sent(sent).await,
+        }
+    }
+
+    /// Waits for a sent request's head, then drains its cursor, both within one drain bound.
+    /// The answer goes the way a live call's would; past the bound before the head the server
+    /// runs the statement on, its fate unknown, so the socket is dropped and the session closed.
+    async fn settle_sent(self: &Arc<Self>, sent: Sent) -> Result<(), ExecuteError> {
+        let started = Instant::now();
+        let mut waiting = Waiting {
+            shared: self,
+            sent: Some(sent),
+        };
+        let Some(Sent { head, .. }) = waiting.sent.as_mut() else {
+            return Ok(());
+        };
+        let answer = tokio::time::timeout(self.drain, head).await;
+        let Some(Sent { baton, writes, .. }) = waiting.sent.take() else {
+            return Ok(());
+        };
+        let held = baton.is_some();
+        match answer {
+            Err(_) => Err(self.end_with(End::Closed)),
+            Ok(Ok(cursor)) => {
+                let left = self.drain.saturating_sub(started.elapsed());
+                self.settle_owed(cursor, held, left).await
+            }
+            Ok(Err(HeadError::Unsent(_))) => {
+                self.put_idle(baton);
+                Ok(())
+            }
+            Ok(Err(HeadError::Http(e))) if held => Err(self.end_with(lost(&e))),
+            Ok(Err(HeadError::Http(e))) => {
+                let failed = self.failed_request(e, false, writes);
+                self.keep_unreported(failed);
+                Ok(())
+            }
         }
     }
 
@@ -455,11 +533,28 @@ fn lost(e: &HttpError) -> End {
     }
 }
 
+/// A sent head being waited on by `settle_sent`; dropped mid-wait, it parks the head again.
+struct Waiting<'a> {
+    shared: &'a Arc<Shared>,
+    sent: Option<Sent>,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if let Some(sent) = self.sent.take() {
+            self.shared.park_sent(sent);
+        }
+    }
+}
+
 /// The baton a call took out of `Idle`. Until the call puts it back, ends the session or hands
 /// it to a stream, dropping the guard means the call itself was dropped mid-request.
 struct Taken<'a> {
     shared: &'a Arc<Shared>,
     baton: Option<Option<String>>,
+    /// The cursor request in flight, from the moment a connection took it to its head.
+    head: Option<Head>,
+    writes: Writes,
 }
 
 impl<'a> Taken<'a> {
@@ -471,9 +566,33 @@ impl<'a> Taken<'a> {
                     return Ok(Taken {
                         shared,
                         baton: Some(baton),
+                        head: None,
+                        writes: Writes::Unknown,
                     });
                 }
-                Took::Owed { cursor, held } => shared.settle_owed(cursor, held).await?,
+                took @ (Took::Owed { .. } | Took::Sent(_)) => shared.settle_took(took).await?,
+            }
+        }
+    }
+
+    /// Sends `sql` as a cursor on the taken baton and waits for its head. The head is kept in
+    /// `self` from the moment a connection takes the request, so a dropped call leaves it behind.
+    async fn cursor(&mut self, sql: &str) -> Result<Cursor, HttpError> {
+        let client = &self.shared.client;
+        let mut next = client.send_cursor(self.baton(), sql).await?;
+        let mut redialled = false;
+        loop {
+            let answer = self.head.insert(next).await;
+            self.head = None;
+            match answer {
+                Ok(cursor) => return Ok(cursor),
+                Err(HeadError::Http(e)) => return Err(e),
+                // Nothing reached the server, so only this live call may send it again.
+                Err(HeadError::Unsent(request)) if !redialled => {
+                    redialled = true;
+                    next = client.resend_cursor(request).await?;
+                }
+                Err(HeadError::Unsent(_)) => return Err(unsent()),
             }
         }
     }
@@ -489,6 +608,7 @@ impl<'a> Taken<'a> {
     /// The call is settled: whoever runs next sets the state.
     fn release(mut self) {
         self.baton = None;
+        self.head = None;
     }
 
     fn put(self, baton: Option<String>) {
@@ -506,6 +626,24 @@ impl<'a> Taken<'a> {
 
 impl Drop for Taken<'_> {
     fn drop(&mut self) {
+        // A request a connection took may be running: only a read with no baton held is
+        // forgotten, anything else parks its head so its answer is still read and reported.
+        if let Some(head) = self.head.take()
+            && let Some(baton) = self.baton.take()
+        {
+            if abandons_at_once(self.writes, baton.is_some()) {
+                drop(head);
+                self.shared.put_idle(None);
+            } else {
+                let writes = self.writes;
+                self.shared.park_sent(Sent {
+                    head,
+                    baton,
+                    writes,
+                });
+            }
+            return;
+        }
         // A request on a held baton spent it, and its answer's baton is lost with the call.
         match self.baton.take() {
             Some(Some(_)) => self.shared.end(End::Ended(INTERRUPTED)),
@@ -796,7 +934,11 @@ impl LibsqlStream {
         let Some(cursor) = self.cursor.take() else {
             return Err(ExecuteError::SessionClosed);
         };
-        match self.shared.drain(cursor, self.held).await {
+        match self
+            .shared
+            .drain(cursor, self.held, self.shared.drain)
+            .await
+        {
             Drained::Ended {
                 failed: Some(e), ..
             } => Err(e),
@@ -1128,27 +1270,24 @@ impl Driver for LibsqlDriver {
             return Err(ExecuteError::SessionClosed);
         };
         let shared = Arc::clone(&script.shared);
-        let taken = Taken::take(&shared).await?;
+        let mut taken = Taken::take(&shared).await?;
         // An unspent cancel stops the statement before anything is sent.
         if let Err(e) = shared.cancel.guard(std::future::ready(())).await {
             taken.restore();
             return Err(e);
         }
+        taken.writes = writes;
         let held = taken.held();
         let abandon = abandons_at_once(writes, held);
         let mut budget = shared.timeout;
         let since = Instant::now();
-        let sent = guarded(
-            &shared.cancel,
-            budget,
-            shared.client.cursor(taken.baton(), &sql),
-        )
-        .await;
+        let sent = guarded(&shared.cancel, budget, taken.cursor(&sql)).await;
         draw(&mut budget, since);
         taken.release();
         let cursor = match sent {
             Ok(sent) => sent.map_err(|e| shared.failed_request(e, held, writes))?,
-            // The request was dropped before its answer, which stops the statement on the server.
+            // Stopped before the head, the request is dropped, yet sqld runs a statement it has
+            // to its end: only a read with no baton held leaves nothing unknown behind.
             Err(stop) => {
                 if abandon {
                     shared.put_idle(None);
@@ -1241,7 +1380,7 @@ impl Driver for LibsqlDriver {
     /// session the drain ended wins; otherwise an owed statement's unreported failure is returned once.
     async fn settle(&mut self) -> Result<(), ExecuteError> {
         let settled = match self.shared.take_owed() {
-            Some((cursor, held)) => self.shared.settle_owed(cursor, held).await,
+            Some(took) => self.shared.settle_took(took).await,
             None => Ok(()),
         };
         self.shared.cancel.spend();
@@ -1261,7 +1400,7 @@ impl Driver for LibsqlDriver {
         // A held baton names an open transaction: closing its stream rolls it back at once.
         let baton = match &mut *self.shared.state() {
             State::Idle { baton } => baton.take(),
-            State::Streaming | State::Owed { .. } | State::Ended(_) => None,
+            State::Streaming | State::Owed { .. } | State::Sent(_) | State::Ended(_) => None,
         };
         if let Some(baton) = baton {
             let close = [json!({"type": "close"})];
