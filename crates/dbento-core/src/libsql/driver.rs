@@ -651,7 +651,7 @@ impl<'a> Taken<'a> {
             self.restore();
             return Err(stop);
         };
-        // The stop's own cancel was spent by the guard it won, so only a second one fires here.
+        // Any cancel so far is spent, so only a new one cuts the grace short.
         // The head stays in `self`, so a call dropped mid-grace parks it.
         let waited = shared.cancel.guard(tokio::time::timeout(grace, head)).await;
         let Ok(Ok(answer)) = waited else {

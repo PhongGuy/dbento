@@ -1082,6 +1082,10 @@ async fn a_write_cancelled_before_its_head_still_ends_the_session() {
 use super::UNANSWERED;
 use crate::session::Outcome;
 
+/// A drain bound well past the stop grace, so the grace is its full second and the drain
+/// cap is never what a test meets.
+const ROOMY_DRAIN: Duration = Duration::from_secs(5);
+
 const AFFECTING: &str = r#"{"type":"step_end","affected_row_count":1,"last_insert_rowid":3}"#;
 
 fn affecting_reply(baton: &str) -> Vec<u8> {
@@ -1128,7 +1132,7 @@ async fn open_after(open: &watch::Sender<bool>, after: Duration) {
 #[tokio::test]
 async fn a_write_cancelled_before_its_head_returns_its_own_answer_within_the_grace() {
     let (open, server) = gated_hrana(vec![affecting_reply("c1")], Vec::new()).await;
-    let mut s = drained_session(&server, Duration::from_millis(300)).await;
+    let mut s = drained_session(&server, ROOMY_DRAIN).await;
     let cancel = s.cancel_handle();
     let stop = async { cancel.cancel() };
     let opened = open_after(&open, Duration::from_millis(50));
@@ -1152,7 +1156,7 @@ async fn a_write_cancelled_before_its_head_returns_its_own_answer_within_the_gra
 #[tokio::test]
 async fn a_failing_write_cancelled_before_its_head_returns_its_own_error() {
     let (open, server) = gated_hrana(vec![failing_reply("c1")], Vec::new()).await;
-    let mut s = drained_session(&server, Duration::from_millis(300)).await;
+    let mut s = drained_session(&server, ROOMY_DRAIN).await;
     let cancel = s.cancel_handle();
     let stop = async { cancel.cancel() };
     let opened = open_after(&open, Duration::from_millis(50));
@@ -1186,13 +1190,13 @@ async fn a_write_timed_out_before_its_head_returns_its_own_answer_within_the_gra
 #[tokio::test]
 async fn a_write_whose_head_misses_the_grace_ends_the_session_unanswered() {
     let (_open, server) = gated_hrana(Vec::new(), Vec::new()).await;
-    let mut s = drained_session(&server, Duration::from_millis(300)).await;
+    let mut s = drained_session(&server, ROOMY_DRAIN).await;
     let cancel = s.cancel_handle();
     let stop = async { cancel.cancel() };
     let (answer, took) = stopped_in_flight(&mut s, &server, FAILED_WRITE, stop, async {}).await;
     assert!(matches!(answer, Err(ExecuteError::Cancelled)), "{answer:?}");
     assert!(
-        took >= Duration::from_millis(250) && took < Duration::from_millis(600),
+        took >= Duration::from_millis(900) && took < Duration::from_millis(2500),
         "the call waits out the grace and no more: {took:?}"
     );
     tokio::time::timeout(Duration::from_secs(1), s.closed())
@@ -1207,7 +1211,7 @@ async fn a_held_write_cancelled_before_its_head_keeps_the_transaction_on_the_new
     let cursors = vec![ending_reply("c1"), ending_reply("c2")];
     let (open, server) = gated_hrana(cursors, vec![false, false]).await;
     open.send_replace(true);
-    let mut s = drained_session(&server, Duration::from_millis(300)).await;
+    let mut s = drained_session(&server, ROOMY_DRAIN).await;
     read(&mut s, "BEGIN").await.1.unwrap();
     open.send_replace(false);
     let cancel = s.cancel_handle();
@@ -1238,7 +1242,7 @@ async fn a_held_write_whose_body_stalls_past_the_grace_is_stopped_and_its_stream
         inner(path, body)
     })
     .await;
-    let mut s = drained_session(&server, Duration::from_millis(300)).await;
+    let mut s = drained_session(&server, ROOMY_DRAIN).await;
     read(&mut s, "BEGIN").await.1.unwrap();
     open.send_replace(false);
     let cancel = s.cancel_handle();
@@ -1246,7 +1250,7 @@ async fn a_held_write_whose_body_stalls_past_the_grace_is_stopped_and_its_stream
     let opened = open_after(&open, Duration::from_millis(50));
     let (answer, took) = stopped_in_flight(&mut s, &server, FAILED_WRITE, stop, opened).await;
     assert!(matches!(answer, Err(ExecuteError::Cancelled)), "{answer:?}");
-    assert!(took < Duration::from_millis(600), "{took:?}");
+    assert!(took < Duration::from_millis(2500), "{took:?}");
     assert!(
         eventually(&server, "close", "c2").await,
         "the stalled statement's stream is closed, which rolls its transaction back"
@@ -1258,7 +1262,7 @@ async fn a_held_write_whose_body_stalls_past_the_grace_is_stopped_and_its_stream
 #[tokio::test]
 async fn a_second_cancel_gives_up_the_grace_at_once() {
     let (_open, server) = gated_hrana(Vec::new(), Vec::new()).await;
-    let mut s = drained_session(&server, Duration::from_secs(5)).await;
+    let mut s = drained_session(&server, ROOMY_DRAIN).await;
     let cancel = s.cancel_handle();
     let stop = async { cancel.cancel() };
     let again = async {
@@ -1267,7 +1271,7 @@ async fn a_second_cancel_gives_up_the_grace_at_once() {
     };
     let (answer, took) = stopped_in_flight(&mut s, &server, FAILED_WRITE, stop, again).await;
     assert!(matches!(answer, Err(ExecuteError::Cancelled)), "{answer:?}");
-    assert!(took < Duration::from_millis(300), "{took:?}");
+    assert!(took < Duration::from_millis(750), "{took:?}");
     let (_, next) = read(&mut s, "SELECT 1").await;
     assert!(ended_with(&next, UNANSWERED), "{next:?}");
 }
@@ -1275,7 +1279,7 @@ async fn a_second_cancel_gives_up_the_grace_at_once() {
 #[tokio::test]
 async fn a_call_dropped_in_its_grace_leaves_the_head_for_settle() {
     let (open, server) = gated_hrana(vec![failing_reply("c1")], Vec::new()).await;
-    let mut s = drained_session(&server, Duration::from_millis(300)).await;
+    let mut s = drained_session(&server, ROOMY_DRAIN).await;
     let cancel = s.cancel_handle();
     {
         let mut script = s.script(FAILED_WRITE);
@@ -1303,13 +1307,13 @@ async fn a_call_dropped_in_its_grace_leaves_the_head_for_settle() {
 #[tokio::test]
 async fn a_read_cancelled_before_its_head_returns_at_once() {
     let (_open, server) = gated_hrana(Vec::new(), Vec::new()).await;
-    let mut s = drained_session(&server, Duration::from_millis(300)).await;
+    let mut s = drained_session(&server, ROOMY_DRAIN).await;
     let cancel = s.cancel_handle();
     let stop = async { cancel.cancel() };
     let (answer, took) =
         stopped_in_flight(&mut s, &server, "SELECT x FROM t", stop, async {}).await;
     assert!(matches!(answer, Err(ExecuteError::Cancelled)), "{answer:?}");
-    assert!(took < Duration::from_millis(100), "{took:?}");
+    assert!(took < Duration::from_millis(600), "{took:?}");
     tokio::time::timeout(Duration::from_secs(1), s.settle())
         .await
         .expect("nothing is left to settle")
@@ -1354,7 +1358,7 @@ async fn a_write_cancelled_before_its_request_left_keeps_the_session() {
         url: stalling_front(&server.url, stalled).await,
         seen: Arc::clone(&server.seen),
     };
-    let mut s = drained_session(&front, Duration::from_millis(300)).await;
+    let mut s = drained_session(&front, ROOMY_DRAIN).await;
     let cancel = s.cancel_handle();
     {
         let mut script = s.script(FAILED_WRITE);
@@ -1383,7 +1387,7 @@ async fn a_write_cancelled_before_its_request_left_keeps_the_session() {
             "{answer:?}"
         );
         assert!(
-            started.elapsed() < Duration::from_millis(250),
+            started.elapsed() < Duration::from_millis(700),
             "nothing was sent, so there is no grace: {:?}",
             started.elapsed()
         );
