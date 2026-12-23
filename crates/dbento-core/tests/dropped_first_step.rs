@@ -69,6 +69,8 @@ async fn first_cell(s: &mut Session, sql: &str) -> crate::support::Cell {
 
 mod postgres {
     use super::*;
+    use std::future::Future;
+
     use crate::support::{PgFixture, collect, named, pg_fixture, values as bind};
     use dbento_core::{OnTruncate, SessionOptions, TxnError, TxnState};
 
@@ -303,6 +305,78 @@ mod postgres {
         .await;
         assert!(gone.is_ok(), "the session's backend outlived the cap");
         gone_and_empty(&fx, &holder, &pid).await;
+    }
+
+    /// Runs `scenario` on a runtime and thread of its own, since a drain that spins blocks its
+    /// thread and no timer inside that runtime could fire.
+    fn on_its_own_thread<F>(scenario: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(scenario);
+            let _ = tx.send(());
+        });
+        match rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(()) => worker.join().unwrap(),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                std::panic::resume_unwind(worker.join().unwrap_err())
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("the drain never returned"),
+        }
+    }
+
+    /// Ends exactly the backend `pid`, which this test opened.
+    async fn terminate(holder: &tokio_postgres::Client, pid: &str) {
+        holder
+            .batch_execute(&format!("SELECT pg_terminate_backend({pid})"))
+            .await
+            .unwrap();
+    }
+
+    async fn dropped_insert_that_waits() -> Held {
+        let mut held = behind_a_holder(SessionOptions::default(), HOLD_KEY).await;
+        abandon(&mut held.s, "INSERT INTO t VALUES (1, 'session')").await;
+        assert!(
+            waiting_on_a_lock(&held.fx, &held.pid).await,
+            "the insert never waited"
+        );
+        held
+    }
+
+    #[test]
+    fn a_connection_that_ends_while_a_dropped_write_drains_reports_session_closed() {
+        on_its_own_thread(async {
+            let Held {
+                fx: _fx,
+                holder,
+                mut s,
+                pid,
+            } = dropped_insert_that_waits().await;
+            let (r, ()) = tokio::join!(s.settle(), async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                terminate(&holder, &pid).await;
+            });
+            assert!(matches!(r, Err(ExecuteError::SessionClosed)), "{r:?}");
+        });
+    }
+
+    #[test]
+    fn a_connection_that_ends_after_its_session_was_dropped_leaves_the_runtime_running() {
+        on_its_own_thread(async {
+            let Held { fx, holder, s, pid } = dropped_insert_that_waits().await;
+            drop(s);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            terminate(&holder, &pid).await;
+            assert!(not_active(&fx, &pid).await, "the backend never ended");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            holder.batch_execute("ROLLBACK").await.unwrap();
+        });
     }
 
     /// `stubborn(deadline, fail)` sleeps in short steps until `deadline`, swallowing every
