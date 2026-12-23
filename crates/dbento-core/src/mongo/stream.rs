@@ -187,14 +187,18 @@ impl MongoStream {
         shared: Arc<Shared>,
         cancel: Arc<MongoCancel>,
     ) -> Result<(Vec<ColumnInfo>, Self), ExecuteError> {
-        let first = async {
-            let cursor = cursor_of(database, command, writes).await?;
-            fill(cursor.with_type(), limits).await
+        // A `$out` or `$merge` aggregate writes in this first batch, so it is the step to keep.
+        let (database, owner) = (database.clone(), Arc::clone(&shared));
+        let first = async move {
+            let opened = async {
+                let cursor = cursor_of(&database, command, writes).await?;
+                fill(cursor.with_type(), limits).await
+            };
+            opened.await.map_err(|e| owner.failure(e, writes))
         };
         let (buffer, cursor) = cancel
-            .guard(shared.deadline(first))
-            .await??
-            .map_err(|e| shared.failure(e, writes))?;
+            .guard(shared.deadline(shared.first_step(writes, first)))
+            .await???;
         Self::buffered(buffer, cursor, limits, writes, shared, cancel)
     }
 

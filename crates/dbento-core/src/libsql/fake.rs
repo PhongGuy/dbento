@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 
 use crate::workspace::{ConnectionConfig, Workspace};
 
@@ -52,6 +53,22 @@ pub(crate) async fn routed<F>(answer: F) -> Routed
 where
     F: Fn(&str, &serde_json::Value) -> Parts + Send + Sync + 'static,
 {
+    serve_routed(answer, None).await
+}
+
+/// `routed`, except that every `/v3/cursor` reply waits until `gate` holds `true`, so a test can
+/// act while a cursor request is in flight and no response head can have come.
+pub(crate) async fn gated<F>(gate: watch::Receiver<bool>, answer: F) -> Routed
+where
+    F: Fn(&str, &serde_json::Value) -> Parts + Send + Sync + 'static,
+{
+    serve_routed(answer, Some(gate)).await
+}
+
+async fn serve_routed<F>(answer: F, gate: Option<watch::Receiver<bool>>) -> Routed
+where
+    F: Fn(&str, &serde_json::Value) -> Parts + Send + Sync + 'static,
+{
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let seen: Seen = Arc::default();
@@ -63,6 +80,7 @@ where
                 return;
             };
             let (answer, log) = (Arc::clone(&answer), Arc::clone(&log));
+            let mut gate = gate.clone();
             tokio::spawn(async move {
                 let request = read_request(&mut s).await;
                 let path = request.split(' ').nth(1).unwrap_or("").to_owned();
@@ -71,6 +89,12 @@ where
                     .and_then(|i| serde_json::from_str(&request[i + 4..]).ok())
                     .unwrap_or(serde_json::Value::Null);
                 log.lock().unwrap().push((path.clone(), body.clone()));
+                if let Some(gate) = gate.as_mut()
+                    && path.ends_with("/v3/cursor")
+                    && gate.wait_for(|open| *open).await.is_err()
+                {
+                    return;
+                }
                 for (delay, bytes) in answer(&path, &body) {
                     tokio::time::sleep(delay).await;
                     if s.write_all(&bytes).await.is_err() {

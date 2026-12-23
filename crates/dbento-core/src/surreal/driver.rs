@@ -11,7 +11,9 @@ use super::cancel::SurrealCancel;
 use super::catalog::{Answer, Ask};
 use super::login::login;
 use super::rpc::{CALL_BOUND, Rpc};
-use super::serve::{Ctl, Event, PARK_BOUND, Request, Rules, serve};
+use super::serve::{
+    ColumnsWait, Ctl, Debts, Event, Failure, PARK_BOUND, Request, Rules, owe, serve,
+};
 use crate::introspect::{ColumnMeta, IntrospectError, RelationList, RelationRef, SchemaInfo};
 use crate::objects::{
     DEFINITION_CAP, Definition, DefinitionError, ObjectRef, RelationObjects, definition_error,
@@ -36,16 +38,63 @@ pub(crate) struct SurrealDriver {
     settings_changed: Arc<AtomicBool>,
     /// The namespace and database the login put the session in.
     opened_on: (String, String),
+    /// The serving task's owed errors, which a dropped execute or stream may add to.
+    owed: Debts,
 }
 
 pub(crate) struct SurrealScript {
     ctl: mpsc::UnboundedSender<Ctl>,
+    owed: Debts,
 }
 
 pub(crate) struct SurrealStream {
     events: mpsc::Receiver<Event>,
     resume: Option<mpsc::UnboundedSender<Option<u64>>>,
     parked: bool,
+    owed: Debts,
+}
+
+// A dropped stream closes its channel first, so the task's later sends fail and it keeps an owed
+// failure itself; one already waiting in the channel is kept here.
+impl Drop for SurrealStream {
+    fn drop(&mut self) {
+        self.events.close();
+        while let Ok(event) = self.events.try_recv() {
+            if let Event::Failed(Failure { error, owe: true }) = event {
+                owe(&self.owed, error);
+            }
+        }
+    }
+}
+
+/// The execute side of a result's columns. Dropped unread, it closes the channel the same way,
+/// and keeps an owed failure that arrived before the close.
+struct Columns {
+    wait: ColumnsWait,
+    owed: Debts,
+    read: bool,
+}
+
+impl Columns {
+    async fn answer(mut self) -> Result<Vec<ColumnInfo>, ExecuteError> {
+        let answer = (&mut self.wait).await;
+        self.read = true;
+        answer
+            .map_err(|_| ExecuteError::SessionClosed)?
+            .map_err(|f| f.error)
+    }
+}
+
+impl Drop for Columns {
+    fn drop(&mut self) {
+        if self.read {
+            return;
+        }
+        self.wait.close();
+        if let Ok(Err(Failure { error, owe: true })) = self.wait.try_recv() {
+            owe(&self.owed, error);
+        }
+    }
 }
 
 impl SurrealDriver {
@@ -172,6 +221,7 @@ impl Driver for SurrealDriver {
         };
         let (requests, rx) = mpsc::unbounded_channel();
         let settings_changed = Arc::new(AtomicBool::new(false));
+        let owed = Debts::default();
         let opened_on = (
             logged.place.namespace.clone(),
             logged.place.database.clone(),
@@ -182,6 +232,7 @@ impl Driver for SurrealDriver {
             Arc::clone(&cancel),
             logged.place,
             Arc::clone(&settings_changed),
+            Arc::clone(&owed),
             rx,
         ));
         Ok(SurrealDriver {
@@ -195,6 +246,7 @@ impl Driver for SurrealDriver {
             warning: logged.warning,
             settings_changed,
             opened_on,
+            owed,
         })
     }
 
@@ -204,7 +256,10 @@ impl Driver for SurrealDriver {
             text: sql.to_owned(),
             ctl: rx,
         });
-        SurrealScript { ctl }
+        SurrealScript {
+            ctl,
+            owed: Arc::clone(&self.owed),
+        }
     }
 
     async fn prepare_next(script: &mut SurrealScript) -> Option<Result<Prepared, ExecuteError>> {
@@ -245,15 +300,19 @@ impl Driver for SurrealDriver {
         if sent.is_err() {
             return Err(ExecuteError::SessionClosed);
         }
-        let columns = wait.await.map_err(|_| ExecuteError::SessionClosed)??;
-        Ok((
-            columns,
-            SurrealStream {
-                events: rx,
-                resume,
-                parked: false,
-            },
-        ))
+        // Both guards exist before the wait, so a caller that drops it loses no owed failure.
+        let stream = SurrealStream {
+            events: rx,
+            resume,
+            parked: false,
+            owed: Arc::clone(&script.owed),
+        };
+        let columns = Columns {
+            wait,
+            owed: Arc::clone(&script.owed),
+            read: false,
+        };
+        Ok((columns.answer().await?, stream))
     }
 
     async fn next_event(stream: &mut SurrealStream) -> Result<StreamItem, ExecuteError> {
@@ -264,7 +323,7 @@ impl Driver for SurrealDriver {
                 stream.parked = true;
                 Ok(StreamItem::Done(o))
             }
-            Some(Event::Failed(e)) => Err(e),
+            Some(Event::Failed(f)) => Err(f.error),
             None => Err(ExecuteError::SessionClosed),
         }
     }
@@ -335,5 +394,80 @@ impl Driver for SurrealDriver {
     // The level is the login's, fixed at connect, whatever this call asks.
     fn read_only_level(&self, _requested: bool) -> Option<ReadOnlyEnforcement> {
         self.read_only
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::serve::take_owed;
+    use super::*;
+
+    fn columns(owed: &Debts) -> (oneshot::Sender<Result<Vec<ColumnInfo>, Failure>>, Columns) {
+        let (reply, wait) = oneshot::channel();
+        let guard = Columns {
+            wait,
+            owed: Arc::clone(owed),
+            read: false,
+        };
+        (reply, guard)
+    }
+
+    fn failure(owe: bool) -> Result<Vec<ColumnInfo>, Failure> {
+        Err(Failure {
+            error: ExecuteError::Cancelled,
+            owe,
+        })
+    }
+
+    #[test]
+    fn a_writes_failure_sent_before_the_guard_drops_is_owed_once() {
+        let owed = Debts::default();
+        let (reply, guard) = columns(&owed);
+        assert!(reply.send(failure(true)).is_ok());
+        assert!(
+            take_owed(&owed).is_none(),
+            "nothing is owed while a caller waits"
+        );
+        drop(guard);
+        assert!(matches!(take_owed(&owed), Some(ExecuteError::Cancelled)));
+        assert!(take_owed(&owed).is_none(), "taken once");
+    }
+
+    #[test]
+    fn a_reads_failure_the_guard_drops_is_not_owed() {
+        let owed = Debts::default();
+        let (reply, guard) = columns(&owed);
+        assert!(reply.send(failure(false)).is_ok());
+        drop(guard);
+        assert!(take_owed(&owed).is_none());
+    }
+
+    #[test]
+    fn a_dropped_stream_keeps_a_waiting_writes_failure() {
+        let owed = Debts::default();
+        let (events, rx) = mpsc::channel(1);
+        let stream = SurrealStream {
+            events: rx,
+            resume: None,
+            parked: false,
+            owed: Arc::clone(&owed),
+        };
+        let sent = events.try_send(Event::Failed(Failure {
+            error: ExecuteError::Timeout,
+            owe: true,
+        }));
+        assert!(sent.is_ok());
+        drop(stream);
+        assert!(matches!(take_owed(&owed), Some(ExecuteError::Timeout)));
+        assert!(events.is_closed());
+    }
+
+    #[tokio::test]
+    async fn a_failure_the_caller_read_is_not_owed() {
+        let owed = Debts::default();
+        let (reply, guard) = columns(&owed);
+        assert!(reply.send(failure(true)).is_ok());
+        assert!(matches!(guard.answer().await, Err(ExecuteError::Cancelled)));
+        assert!(take_owed(&owed).is_none());
     }
 }

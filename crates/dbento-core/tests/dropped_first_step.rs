@@ -686,6 +686,242 @@ mod surrealdb {
         closed(s).await.unwrap();
         assert_eq!(db.count("t").await, 1);
     }
+
+    #[tokio::test]
+    async fn a_dropped_write_that_fails_reports_its_error_once() {
+        let db = surreal_db().await;
+        db.admin("CREATE t:1 SET v = 'holder'").await;
+        let mut s = sr_root(&db, "", SessionOptions::default()).await;
+        abandon(&mut s, "{ SLEEP 3s; CREATE t:1 SET v = 'session'; }").await;
+        let r = settled(&mut s).await;
+        let next = first_cell(&mut s, "SELECT VALUE v FROM t:1").await;
+        let again = settled(&mut s).await;
+        eprintln!("settle {r:?}, next {next:?}, settle again {again:?}");
+        assert!(matches!(r, Err(ExecuteError::Database { .. })), "{r:?}");
+        assert!(again.is_ok(), "{again:?}");
+        assert_eq!(next, text("holder"));
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_after_a_dropped_write_that_fails_reports_its_error() {
+        let db = surreal_db().await;
+        db.admin("CREATE t:1 SET v = 'holder'").await;
+        let mut s = sr_root(&db, "", SessionOptions::default()).await;
+        abandon(&mut s, "{ SLEEP 3s; CREATE t:1 SET v = 'session'; }").await;
+        let r = closed(s).await;
+        assert!(matches!(r, Err(ExecuteError::Database { .. })), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_read_that_fails_settles_ok() {
+        let db = surreal_db().await;
+        let mut s = sr_root(&db, "", SessionOptions::default()).await;
+        abandon(&mut s, "{ SLEEP 3s; THROW 'nobody reads this'; }").await;
+        settled(&mut s).await.unwrap();
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_dropped_read_is_stopped_at_once() {
+        let db = surreal_db().await;
+        let mut s = sr_root(&db, "", SessionOptions::default()).await;
+        abandon(&mut s, "{ SLEEP 3s; SELECT * FROM t; }").await;
+        let dropped = Instant::now();
+        settled(&mut s).await.unwrap();
+        let took = dropped.elapsed();
+        assert!(took < Duration::from_secs(1), "settle took {took:?}");
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_dropped_write_past_the_drain_cap_ends_the_session_and_its_write() {
+        let db = surreal_db().await;
+        let mut opts = SessionOptions::default();
+        opts.bounds.drain = Some(Duration::from_secs(1));
+        let mut s = sr_root(&db, "", opts).await;
+        abandon(&mut s, "{ SLEEP 3s; CREATE t:2 SET v = 1; }").await;
+        let dropped = Instant::now();
+        let r = settled(&mut s).await;
+        let took = dropped.elapsed();
+        assert!(matches!(r, Err(ExecuteError::StoppedAtDrainCap)), "{r:?}");
+        assert!(took < Duration::from_secs(2), "settle took {took:?}");
+        let next: Vec<_> = run(&mut s, "RETURN 1", Limits::default())
+            .await
+            .into_iter()
+            .map(|r| r.err())
+            .collect();
+        assert!(
+            matches!(next.as_slice(), [Some(ExecuteError::SessionClosed)]),
+            "{next:?}"
+        );
+        // Past the block's sleep, the record shows whether closing the socket stopped the write.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert_eq!(db.count("t").await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_write_that_is_cancelled_reports_cancelled_once() {
+        let db = surreal_db().await;
+        let mut s = sr_root(&db, "", SessionOptions::default()).await;
+        abandon(&mut s, "{ SLEEP 3s; CREATE t:3 SET v = 1; }").await;
+        s.cancel_handle().cancel();
+        let r = settled(&mut s).await;
+        assert!(matches!(r, Err(ExecuteError::Cancelled)), "{r:?}");
+        let again = settled(&mut s).await;
+        assert!(again.is_ok(), "{again:?}");
+        closed(s).await.unwrap();
+    }
+}
+
+#[cfg(feature = "mongodb")]
+mod mongodb {
+    use super::*;
+    use crate::support::{MgFixture, code_of, mg};
+    use bson::doc;
+    use dbento_core::{SessionOptions, Writes};
+    use dbento_testkit::MgUser::Writer;
+
+    /// Updates both documents of `w`, sleeping `ms` on each before it matches.
+    fn slow_update(ms: u32) -> String {
+        format!("db.w.updateMany({{$where: 'sleep({ms}) || true'}}, {{$set: {{k: 9}}}})")
+    }
+
+    /// `w` holds `{_id: 1, k: 1}` and `{_id: 2, k: 2}`; with `unique` its index on `k` makes a
+    /// second `k: 9` fail E11000 after the first document is updated.
+    async fn two_docs(unique: bool) -> MgFixture {
+        let fx = mg("").await;
+        fx.db
+            .run(doc! { "insert": "w", "documents": [{ "_id": 1, "k": 1 }, { "_id": 2, "k": 2 }] })
+            .await;
+        if unique {
+            fx.db
+                .run(doc! {
+                    "createIndexes": "w",
+                    "indexes": [{ "key": { "k": 1 }, "name": "k_1", "unique": true }],
+                })
+                .await;
+        }
+        fx
+    }
+
+    fn duplicate_key(r: Result<(), ExecuteError>) {
+        match r {
+            Err(e @ ExecuteError::Database { .. }) => {
+                assert_eq!(code_of(e), "11000", "the duplicate key on k");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_write_that_fails_reports_its_error_once() {
+        let fx = two_docs(true).await;
+        let mut s = fx.session(Writer, SessionOptions::default()).await;
+        abandon(&mut s, &slow_update(500)).await;
+        duplicate_key(settled(&mut s).await);
+        settled(&mut s).await.unwrap();
+        assert_eq!(
+            first_cell(&mut s, "db.w.countDocuments({k: 9})").await,
+            text("1")
+        );
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_after_a_dropped_write_that_fails_reports_its_error() {
+        let fx = two_docs(true).await;
+        let mut s = fx.session(Writer, SessionOptions::default()).await;
+        abandon(&mut s, &slow_update(500)).await;
+        let c = closed(s).await;
+        assert!(matches!(c, Err(ExecuteError::Database { .. })), "{c:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_read_settles_ok() {
+        let fx = two_docs(false).await;
+        let mut s = fx.session(Writer, SessionOptions::default()).await;
+        let find = "db.w.find({$where: 'sleep(1000) || true'})";
+        {
+            let mut script = s.script(find);
+            let pending = script.next().await.unwrap().unwrap();
+            assert_eq!(pending.classification().writes, Writes::No);
+        }
+        abandon(&mut s, find).await;
+        settled(&mut s).await.unwrap();
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_dropped_write_that_succeeds_settles_ok_and_its_documents_are_kept() {
+        let fx = two_docs(false).await;
+        let mut s = fx.session(Writer, SessionOptions::default()).await;
+        abandon(&mut s, &slow_update(500)).await;
+        settled(&mut s).await.unwrap();
+        assert_eq!(
+            first_cell(&mut s, "db.w.countDocuments({k: 9})").await,
+            text("2")
+        );
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_dropped_write_past_the_drain_cap_closes_the_session() {
+        let fx = two_docs(false).await;
+        let mut opts = SessionOptions::default();
+        opts.bounds.drain = Some(Duration::from_millis(200));
+        let mut s = fx.session(Writer, opts).await;
+        abandon(&mut s, &slow_update(2000)).await;
+        let dropped = Instant::now();
+        let r = settled(&mut s).await;
+        let took = dropped.elapsed();
+        assert!(matches!(r, Err(ExecuteError::SessionClosed)), "{r:?}");
+        assert!(took < Duration::from_secs(2), "settle took {took:?}");
+        let next = run(&mut s, "db.w.find()", Limits::default())
+            .await
+            .remove(0);
+        assert!(
+            matches!(next, Err(ExecuteError::SessionClosed)),
+            "{:?}",
+            next.err()
+        );
+        // Settle already reported the unknown fate, so close has nothing left to report.
+        closed(s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_after_a_dropped_write_past_the_drain_cap_reports_session_closed() {
+        let fx = two_docs(false).await;
+        let mut opts = SessionOptions::default();
+        opts.bounds.drain = Some(Duration::from_millis(200));
+        let mut s = fx.session(Writer, opts).await;
+        abandon(&mut s, &slow_update(2000)).await;
+        let c = closed(s).await;
+        assert!(matches!(c, Err(ExecuteError::SessionClosed)), "{c:?}");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_write_that_fails_reports_its_error_at_settle() {
+        let fx = two_docs(true).await;
+        let mut s = fx.session(Writer, SessionOptions::default()).await;
+        let handle = s.cancel_handle();
+        let stop = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            handle.cancel();
+        });
+        let r = run(&mut s, &slow_update(500), Limits::default())
+            .await
+            .remove(0);
+        assert!(
+            matches!(r, Err(ExecuteError::Cancelled)),
+            "{:?}",
+            r.map(|ran| ran.outcome)
+        );
+        stop.await.unwrap();
+        duplicate_key(settled(&mut s).await);
+        settled(&mut s).await.unwrap();
+        closed(s).await.unwrap();
+    }
 }
 
 #[cfg(feature = "libsql")]
@@ -699,6 +935,7 @@ mod libsql {
     /// What the proxy lets through from sqld to the session.
     const PASS: u8 = 0;
     const HOLD_BODY: u8 = 1;
+    const HOLD_ALL: u8 = 2;
 
     /// One inserted row holding a count of three million.
     fn slow_insert(table: &str) -> String {
@@ -709,7 +946,8 @@ mod libsql {
     }
 
     /// A loopback proxy to sqld: requests always pass. Under `HOLD_BODY` the next response
-    /// head passes and what follows it waits until the mode is back to `PASS`.
+    /// head passes and what follows it waits until the mode is back to `PASS`; any other mode
+    /// holds every answer byte.
     async fn proxy(server: &str, mode: Arc<AtomicU8>) -> u16 {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -838,5 +1076,57 @@ mod libsql {
         );
         closed(s).await.unwrap();
         assert_eq!(fx.text("SELECT n FROM dropped_succeeds").await, "3000000");
+    }
+
+    #[tokio::test]
+    async fn a_write_dropped_before_its_response_head_that_fails_reports_its_error() {
+        let fx = lq("").await;
+        fx.exec("DROP TABLE IF EXISTS dropped_headless_fails; CREATE TABLE dropped_headless_fails(n INTEGER CHECK (n < 0))")
+            .await;
+        let (_dir, mut s) = dropped_before_the_head(&fx, "dropped_headless_fails").await;
+        let r = settled(&mut s).await;
+        assert!(matches!(r, Err(ExecuteError::Database { .. })), "{r:?}");
+        settled(&mut s).await.unwrap();
+        closed(s).await.unwrap();
+        assert_eq!(
+            fx.text("SELECT count(*) FROM dropped_headless_fails").await,
+            "0"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_write_dropped_before_its_response_head_that_succeeds_settles_ok_and_its_row_is_kept()
+    {
+        let fx = lq("").await;
+        fx.exec("DROP TABLE IF EXISTS dropped_headless; CREATE TABLE dropped_headless(n INTEGER)")
+            .await;
+        let (_dir, mut s) = dropped_before_the_head(&fx, "dropped_headless").await;
+        settled(&mut s).await.unwrap();
+        assert_eq!(
+            first_cell(&mut s, "SELECT n FROM dropped_headless").await,
+            text("3000000")
+        );
+        closed(s).await.unwrap();
+        assert_eq!(fx.text("SELECT n FROM dropped_headless").await, "3000000");
+    }
+
+    /// Describes `table`'s slow insert, then drops its execute while the proxy holds every byte
+    /// of the answer, then lets the answer through.
+    async fn dropped_before_the_head(fx: &LqFixture, table: &str) -> (tempfile::TempDir, Session) {
+        let mode = Arc::new(AtomicU8::new(PASS));
+        let (dir, mut s) = proxied(fx, &mode).await;
+        {
+            let mut script = s.script(&slow_insert(table));
+            let pending = script.next().await.unwrap().unwrap();
+            mode.store(HOLD_ALL, Relaxed);
+            let gave_up = tokio::time::timeout(
+                Duration::from_millis(300),
+                pending.execute(Limits::default()),
+            )
+            .await;
+            assert!(gave_up.is_err(), "the write answered through a held proxy");
+        }
+        mode.store(PASS, Relaxed);
+        (dir, s)
     }
 }
