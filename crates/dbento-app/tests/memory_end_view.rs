@@ -981,9 +981,14 @@ fn a_narrowing_memory_footer_gives_up_the_note_then_the_time_then_the_label(
             );
             let (footer, items) = (footer.unwrap(), items.unwrap());
             assert_eq!(footer.size.height, px(28.), "{at}");
+            let rows = rows.expect("the row count");
+            assert!(
+                rows.left() >= items.left() - px(0.5) && rows.right() <= items.right() + px(0.5),
+                "{at}: footer-rows {rows:?} leaves its group {items:?}"
+            );
             // The clipped group cuts the note at the narrowest level, so only what shows counts.
             let line = [
-                rows,
+                Some(rows),
                 note.map(|n| n.intersect(&items)),
                 Some(b),
                 lock,
@@ -1005,6 +1010,27 @@ fn a_narrowing_memory_footer_gives_up_the_note_then_the_time_then_the_label(
                     pair[0]
                 );
             }
+            // The footer clips what runs past its edge, so an item beyond it would be cut unseen.
+            let trailing = [
+                id,
+                "footer-read-only",
+                "inspector-toggle",
+                "row-view-expand",
+                "footer-capacity",
+                "footer-elapsed",
+            ];
+            for (item, b) in trailing.iter().zip(frame_of(cx, &o, trailing)) {
+                let Some(b) = b else { continue };
+                assert!(
+                    b.right() <= footer.right() + px(0.5),
+                    "{at}: {item} {b:?} runs past the footer {footer:?}"
+                );
+            }
+            let row_view = present(cx, o.win, "row-view-expand");
+            assert!(
+                row_view && lock.is_some() && end.is_some(),
+                "{at}: an item is gone"
+            );
             let now = [
                 f32::from(note.expect("the note").size.width) < whole - 1.,
                 time.is_none(),
