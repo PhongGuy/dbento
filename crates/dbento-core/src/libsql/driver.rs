@@ -35,8 +35,12 @@ pub(crate) const BROKE: &str =
 pub(crate) const DROPPED: &str = "a statement that may write, or ran inside a transaction, was \
      stopped before its end, so the session ended; an open transaction is rolled back";
 pub(crate) const UNCONFIRMED: &str = "a statement that may write ended without the server \
-     reporting its end, so the session ended; whether it, or the transaction it was ending, \
+     confirming its outcome, so the session ended; whether it, or the transaction it was ending, \
      committed is unknown: check before running it again";
+/// Why a session ended whose transaction the server no longer has: going on would save the next
+/// write on its own, outside the transaction the caller believes in.
+pub(crate) const TAKEN_BACK: &str = "the server ended the open transaction and rolled it back, \
+     so the session ended; a later statement would have been saved outside it";
 pub(crate) const UNANSWERED: &str = "a statement that may write, or ran inside a transaction, \
      was stopped before the server answered, so the session ended; whether a statement outside \
      a transaction committed is unknown, and an open transaction is rolled back when the server \
@@ -64,6 +68,69 @@ pub(crate) fn ends_transaction(sql: &str) -> bool {
     ["COMMIT", "END", "RELEASE"]
         .iter()
         .any(|k| keyword.eq_ignore_ascii_case(k))
+}
+
+/// What a finished statement leaves open, used to judge the answer of the check after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Leaves {
+    /// No transaction, so nothing is lost with an unreadable answer.
+    Nothing,
+    /// The transaction, so an answer that none is open means the server took it back.
+    Open,
+    /// Either; an unreadable answer ends the session with this.
+    Unsure(End),
+}
+
+/// What `sql` leaves open once the server reported its end: `held` says it was sent inside a
+/// transaction, `failed` that it ended in its own error. The keyword only decides what an answer
+/// that cannot be read means; one that can be read stands over it.
+pub(crate) fn leaves(sql: &str, held: bool, failed: bool) -> Leaves {
+    let before = if held { Leaves::Open } else { Leaves::Nothing };
+    if failed {
+        return before;
+    }
+    let keyword = leading_keyword(past_filler(sql)).to_ascii_uppercase();
+    match keyword.as_str() {
+        "COMMIT" | "END" => Leaves::Nothing,
+        "BEGIN" | "SAVEPOINT" => Leaves::Open,
+        // The outermost RELEASE commits; an inner one leaves the transaction open.
+        "RELEASE" if held => Leaves::Unsure(End::Ended(UNCONFIRMED)),
+        // It may be a ROLLBACK TO, which leaves the transaction open.
+        "ROLLBACK" if held => Leaves::Unsure(End::Ended(STATE_UNREAD)),
+        // SQLite runs text this scan finds no keyword in, such as one behind a byte order mark.
+        "" => Leaves::Unsure(End::Ended(STATE_UNREAD)),
+        _ => before,
+    }
+}
+
+/// What is known of a statement before it is sent, for judging its end however it comes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Fate {
+    /// It is sent on a held baton, so inside a transaction.
+    held: bool,
+    /// `held` and it does not end the transaction: see `capped`.
+    rolls_back_at_cap: bool,
+    /// What it leaves open if it succeeds.
+    done: Leaves,
+}
+
+impl Fate {
+    fn of(sql: &str, held: bool) -> Fate {
+        Fate {
+            held,
+            rolls_back_at_cap: held && !ends_transaction(sql),
+            done: leaves(sql, held, false),
+        }
+    }
+
+    /// What it leaves open, now that the server reported its end.
+    fn leaves(self, failed: bool) -> Leaves {
+        if failed {
+            leaves("", self.held, true)
+        } else {
+            self.done
+        }
+    }
 }
 
 /// Why the session ended when a statement was cut before its terminal entry: `DROPPED` promises
@@ -176,9 +243,7 @@ pub(crate) enum State {
     /// its cursor waits here for the next call to drain it.
     Owed {
         cursor: Box<Cursor>,
-        held: bool,
-        /// `held` and its statement does not end the transaction: see `capped`.
-        rolls_back_at_cap: bool,
+        fate: Fate,
     },
     /// A call that may write was dropped after its request went out and before its response
     /// head: the head waits here for the next call or `settle`.
@@ -192,18 +257,14 @@ pub(crate) struct Sent {
     /// The baton it was sent on, put back only if the request never left.
     baton: Option<String>,
     writes: Writes,
-    rolls_back_at_cap: bool,
+    fate: Fate,
 }
 
 /// What a call found when it took the session: the idle baton, or a cursor or sent head it must
 /// settle first.
 pub(crate) enum Took {
     Baton(Option<String>),
-    Owed {
-        cursor: Box<Cursor>,
-        held: bool,
-        rolls_back_at_cap: bool,
-    },
+    Owed { cursor: Box<Cursor>, fate: Fate },
     Sent(Sent),
 }
 
@@ -277,15 +338,7 @@ impl Shared {
         let mut state = self.state();
         match std::mem::replace(&mut *state, State::Streaming) {
             State::Idle { baton } => Ok(Took::Baton(baton)),
-            State::Owed {
-                cursor,
-                held,
-                rolls_back_at_cap,
-            } => Ok(Took::Owed {
-                cursor,
-                held,
-                rolls_back_at_cap,
-            }),
+            State::Owed { cursor, fate } => Ok(Took::Owed { cursor, fate }),
             State::Sent(sent) => Ok(Took::Sent(sent)),
             State::Ended(end) => {
                 *state = State::Ended(end);
@@ -313,16 +366,10 @@ impl Shared {
     }
 
     /// Leaves `Streaming` for `Owed`; once ended the cursor is dropped, closing its socket.
-    fn owe(&self, cursor: Box<Cursor>, held: bool, rolls_back_at_cap: bool) {
+    fn owe(&self, cursor: Box<Cursor>, fate: Fate) {
         let mut state = self.state();
         match *state {
-            State::Streaming => {
-                *state = State::Owed {
-                    cursor,
-                    held,
-                    rolls_back_at_cap,
-                };
-            }
+            State::Streaming => *state = State::Owed { cursor, fate },
             State::Idle { .. } | State::Owed { .. } | State::Sent(_) | State::Ended(_) => {}
         }
     }
@@ -340,15 +387,7 @@ impl Shared {
     fn take_owed(&self) -> Option<Took> {
         let mut state = self.state();
         match std::mem::replace(&mut *state, State::Streaming) {
-            State::Owed {
-                cursor,
-                held,
-                rolls_back_at_cap,
-            } => Some(Took::Owed {
-                cursor,
-                held,
-                rolls_back_at_cap,
-            }),
+            State::Owed { cursor, fate } => Some(Took::Owed { cursor, fate }),
             State::Sent(sent) => Some(Took::Sent(sent)),
             other @ (State::Idle { .. } | State::Streaming | State::Ended(_)) => {
                 *state = other;
@@ -401,45 +440,58 @@ impl Shared {
         }
     }
 
-    /// After a statement's terminal entry, asks its stream whether a transaction is open: none
-    /// leaves no baton held (closing the answer's in the background), one keeps the answer's.
-    /// A stream the server closed holds nothing, unless it was sent on a held baton (`held`): then
-    /// its transaction is lost. An unreadable answer ends the session.
+    /// After a statement's terminal entry, asks its stream (`baton`, from the cursor's header)
+    /// whether a transaction is open, and settles the session by the answer and `leaves`.
     async fn check(
         self: &Arc<Self>,
         baton: Option<String>,
-        held: bool,
+        leaves: Leaves,
     ) -> Result<(), ExecuteError> {
         let Some(baton) = baton else {
-            if held {
-                return Err(self.end_with(End::Ended(STATE_UNREAD)));
-            }
-            self.put_idle(None);
-            return Ok(());
+            return self.judge(None, None, leaves);
         };
         let request = [json!({"type": "get_autocommit"})];
-        let answer = self.client.pipeline(Some(&baton), &request).await;
-        let open = answer.ok().and_then(|p| {
-            let autocommit = match p.results.first() {
-                Some(StreamResult::Ok(r)) => r.get("is_autocommit").and_then(Value::as_bool),
-                Some(StreamResult::Error { .. }) | None => None,
-            };
-            autocommit.map(|a| (!a, p.baton))
-        });
-        match open {
-            Some((false, next)) => {
-                self.put_idle(None);
-                if let Some(next) = next {
-                    self.close_later(next);
-                }
-                Ok(())
-            }
-            Some((true, Some(next))) => {
-                self.put_idle(Some(next));
-                Ok(())
-            }
-            Some((true, None)) | None => Err(self.end_with(End::Ended(STATE_UNREAD))),
+        match self.client.pipeline(Some(&baton), &request).await {
+            Ok(p) => self.judge(open_in(p.results.first()), p.baton, leaves),
+            Err(_) => self.judge(None, Some(baton), leaves),
         }
+    }
+
+    /// Settles the session by the server's answer: `open` says whether a transaction is open,
+    /// `None` when that could not be read, and `next` is the stream's newest baton. The session
+    /// goes on holding the open transaction or none; it ends when the one the statement should
+    /// have left is gone, or may be. A stream not kept is closed in the background.
+    fn judge(
+        self: &Arc<Self>,
+        open: Option<bool>,
+        next: Option<String>,
+        leaves: Leaves,
+    ) -> Result<(), ExecuteError> {
+        let next = match next {
+            Some(next) if open == Some(true) => {
+                self.put_idle(Some(next));
+                return Ok(());
+            }
+            next => next,
+        };
+        let end = match (open, leaves) {
+            // Open with no baton: the stream is closed, and its transaction gone with it.
+            (Some(true), _) | (None, Leaves::Open) => Some(End::Ended(STATE_UNREAD)),
+            (Some(false), Leaves::Open) => Some(End::Ended(TAKEN_BACK)),
+            (None, Leaves::Unsure(end)) => Some(end),
+            (Some(false), Leaves::Nothing | Leaves::Unsure(_)) | (None, Leaves::Nothing) => None,
+        };
+        let settled = match end {
+            Some(end) => Err(self.end_with(end)),
+            None => {
+                self.put_idle(None);
+                Ok(())
+            }
+        };
+        if let Some(next) = next {
+            self.close_later(next);
+        }
+        settled
     }
 
     /// After a terminal entry: reads the body's end, bounded so a server that holds it open does
@@ -447,13 +499,13 @@ impl Shared {
     async fn conclude(
         self: &Arc<Self>,
         mut cursor: Cursor,
-        held: bool,
+        leaves: Leaves,
     ) -> Result<(), ExecuteError> {
         let settling = Settling::arm(self, cursor.baton());
         let _ = tokio::time::timeout(TAIL_BOUND, cursor.next()).await;
         let baton = cursor.baton().map(str::to_owned);
         drop(cursor);
-        let checked = self.check(baton, held).await;
+        let checked = self.check(baton, leaves).await;
         settling.disarm();
         checked
     }
@@ -461,13 +513,7 @@ impl Shared {
     /// Reads `cursor` to its terminal entry within `bound`, discarding rows, then checks it. A
     /// body that breaks first ends the session; one past the bound is stopped by dropping it,
     /// with a best-effort `close`, and the session is closed.
-    async fn drain(
-        self: &Arc<Self>,
-        mut cursor: Cursor,
-        held: bool,
-        rolls_back_at_cap: bool,
-        bound: Duration,
-    ) -> Drained {
+    async fn drain(self: &Arc<Self>, mut cursor: Cursor, fate: Fate, bound: Duration) -> Drained {
         let settling = Settling::arm(self, cursor.baton());
         // `Some` holds the statement's own failure, if it ended in one; `None` is a cut.
         let to_end = async {
@@ -485,12 +531,15 @@ impl Shared {
         let read = tokio::time::timeout(bound, to_end).await;
         settling.disarm();
         match read {
-            Ok(Some(failed)) => Drained::Ended {
-                failed,
-                checked: self.conclude(cursor, held).await,
-            },
+            Ok(Some(failed)) => {
+                let leaves = fate.leaves(failed.is_some());
+                Drained::Ended {
+                    failed,
+                    checked: self.conclude(cursor, leaves).await,
+                }
+            }
             Ok(None) => {
-                self.stop_cursor(cursor, cut_end(rolls_back_at_cap));
+                self.stop_cursor(cursor, cut_end(fate.rolls_back_at_cap));
                 Drained::Cut
             }
             Err(_) => {
@@ -505,19 +554,18 @@ impl Shared {
     async fn settle_owed(
         self: &Arc<Self>,
         cursor: Cursor,
-        held: bool,
-        rolls_back_at_cap: bool,
+        fate: Fate,
         bound: Duration,
     ) -> Result<(), ExecuteError> {
-        match self.drain(cursor, held, rolls_back_at_cap, bound).await {
+        match self.drain(cursor, fate, bound).await {
             Drained::Ended { failed, checked } => {
                 if let Some(e) = failed {
                     self.keep_unreported(e);
                 }
                 checked
             }
-            Drained::Cut => Err(cut_end(rolls_back_at_cap).error()),
-            Drained::Capped => Err(capped(rolls_back_at_cap)),
+            Drained::Cut => Err(cut_end(fate.rolls_back_at_cap).error()),
+            Drained::Capped => Err(capped(fate.rolls_back_at_cap)),
         }
     }
 
@@ -528,14 +576,7 @@ impl Shared {
                 self.put_idle(baton);
                 Ok(())
             }
-            Took::Owed {
-                cursor,
-                held,
-                rolls_back_at_cap,
-            } => {
-                self.settle_owed(*cursor, held, rolls_back_at_cap, self.drain)
-                    .await
-            }
+            Took::Owed { cursor, fate } => self.settle_owed(*cursor, fate, self.drain).await,
             Took::Sent(sent) => self.settle_sent(sent).await,
         }
     }
@@ -556,25 +597,25 @@ impl Shared {
         let Some(Sent {
             baton,
             writes,
-            rolls_back_at_cap,
+            fate,
             ..
         }) = waiting.sent.take()
         else {
             return Ok(());
         };
-        let held = baton.is_some();
         match answer {
             Err(_) => Err(self.end_with(End::Closed)),
             Ok(Ok(cursor)) => {
                 let left = self.drain.saturating_sub(started.elapsed());
-                self.settle_owed(cursor, held, rolls_back_at_cap, left)
-                    .await
+                self.settle_owed(cursor, fate, left).await
             }
             Ok(Err(HeadError::Unsent(_))) => {
                 self.put_idle(baton);
                 Ok(())
             }
-            Ok(Err(HeadError::Http(e))) if held => Err(self.end_with(lost(&e, !rolls_back_at_cap))),
+            Ok(Err(HeadError::Http(e))) if fate.held => {
+                Err(self.end_with(lost(&e, !fate.rolls_back_at_cap)))
+            }
             Ok(Err(HeadError::Http(e))) => {
                 let failed = self.failed_request(e, writes);
                 self.keep_unreported(failed);
@@ -645,6 +686,15 @@ fn refuses_unrun(status: u16) -> bool {
     matches!(status, 400 | 401)
 }
 
+/// Whether a `get_autocommit` result says a transaction is open; `None` when it does not say.
+fn open_in(result: Option<&StreamResult>) -> Option<bool> {
+    let Some(StreamResult::Ok(response)) = result else {
+        return None;
+    };
+    let autocommit = response.get("is_autocommit").and_then(Value::as_bool);
+    autocommit.map(|autocommit| !autocommit)
+}
+
 /// Why a cursor request gave no cursor, and whether a connection had taken it.
 enum CursorError {
     /// Nothing reached the server.
@@ -675,8 +725,8 @@ struct Taken<'a> {
     /// The cursor request in flight, from the moment a connection took it to its head.
     head: Option<Head>,
     writes: Writes,
-    /// Set before the cursor is sent: see `capped`.
-    rolls_back_at_cap: bool,
+    /// Set before the cursor is sent.
+    fate: Fate,
 }
 
 impl<'a> Taken<'a> {
@@ -687,10 +737,10 @@ impl<'a> Taken<'a> {
                 Took::Baton(baton) => {
                     return Ok(Taken {
                         shared,
+                        fate: Fate::of("", baton.is_some()),
                         baton: Some(baton),
                         head: None,
                         writes: Writes::Unknown,
-                        rolls_back_at_cap: false,
                     });
                 }
                 took @ (Took::Owed { .. } | Took::Sent(_)) => shared.settle_took(took).await?,
@@ -769,7 +819,7 @@ impl<'a> Taken<'a> {
             return Err(stop);
         }
         let (held, writes) = (self.held(), self.writes);
-        let may_commit = held && !self.rolls_back_at_cap;
+        let may_commit = held && !self.fate.rolls_back_at_cap;
         let grace = Grace::start(&stop, shared.drain);
         let Some(head) = self.head.as_mut() else {
             self.restore();
@@ -825,7 +875,7 @@ impl Drop for Taken<'_> {
                     head,
                     baton,
                     writes: self.writes,
-                    rolls_back_at_cap: self.rolls_back_at_cap,
+                    fate: self.fate,
                 });
             }
             return;
@@ -961,10 +1011,7 @@ pub(crate) struct LibsqlStream {
     /// `None` once a terminal transition has run.
     cursor: Option<Cursor>,
     sql: String,
-    /// A baton was held when the cursor was sent.
-    held: bool,
-    /// See `capped`.
-    rolls_back_at_cap: bool,
+    fate: Fate,
     /// `abandons_at_once(writes, held)`.
     abandon: bool,
     /// Stopping it may leave a commit behind, so a stop waits a grace for the server's answer.
@@ -1015,7 +1062,7 @@ impl LibsqlStream {
             }
             Ok(Some(Entry::Failed { code, message })) => {
                 // The statement's own error stands whatever the check finds.
-                let _ = self.terminal().await;
+                let _ = self.terminal(true).await;
                 Err(ExecuteError::database(code, message))
             }
             // A row or an end before the columns is not the Hrana this reader expects.
@@ -1062,12 +1109,12 @@ impl LibsqlStream {
     }
 
     /// After a terminal entry: reads the body's end, so the connection can be reused, then runs
-    /// the check on the cursor header's baton.
-    async fn terminal(&mut self) -> Result<(), ExecuteError> {
+    /// the check on the cursor header's baton. `failed` says the entry was the statement's own error.
+    async fn terminal(&mut self, failed: bool) -> Result<(), ExecuteError> {
         let Some(cursor) = self.cursor.take() else {
             return Ok(());
         };
-        self.shared.conclude(cursor, self.held).await
+        self.shared.conclude(cursor, self.fate.leaves(failed)).await
     }
 
     /// The statement stopped before its terminal entry. A read with no baton held is abandoned
@@ -1086,7 +1133,7 @@ impl LibsqlStream {
         if let Some(baton) = baton {
             self.shared.close_later(baton);
         }
-        self.shared.end(cut_end(self.rolls_back_at_cap));
+        self.shared.end(cut_end(self.fate.rolls_back_at_cap));
     }
 
     /// Adds one row; returns a batch when one closes.
@@ -1212,7 +1259,7 @@ impl LibsqlStream {
         };
         match self
             .shared
-            .drain(cursor, self.held, self.rolls_back_at_cap, self.shared.drain)
+            .drain(cursor, self.fate, self.shared.drain)
             .await
         {
             Drained::Ended {
@@ -1226,7 +1273,7 @@ impl LibsqlStream {
                 rows_delivered: self.rows,
                 began: true,
             }),
-            Drained::Capped => Err(capped(self.rolls_back_at_cap)),
+            Drained::Capped => Err(capped(self.fate.rolls_back_at_cap)),
         }
     }
 
@@ -1246,7 +1293,7 @@ impl LibsqlStream {
     /// The statement reached `step_end`: the check, then its outcome, cut short if its grace
     /// discarded rows.
     async fn ended(&mut self, affected: u64) -> Result<StreamItem, ExecuteError> {
-        let checked = self.terminal().await;
+        let checked = self.terminal(false).await;
         let batch = self.flush();
         let counts =
             self.columns.is_empty() && (counts_rows(past_filler(&self.sql)) || affected > 0);
@@ -1277,8 +1324,7 @@ impl Drop for LibsqlStream {
             drop(cursor);
             self.shared.put_idle(None);
         } else {
-            self.shared
-                .owe(Box::new(cursor), self.held, self.rolls_back_at_cap);
+            self.shared.owe(Box::new(cursor), self.fate);
         }
     }
 }
@@ -1350,9 +1396,11 @@ impl LibsqlDriver {
         Ok(())
     }
 
-    /// EXPLAIN QUERY PLAN rows as (id, parent, notused, detail): on the held baton when one is
-    /// held (its failure ends the session as a describe's does), else `[execute, close]`. A
-    /// cancel issued since `prepare_explain` stops it before it is sent.
+    /// EXPLAIN QUERY PLAN rows as (id, parent, notused, detail). On a held baton the same request
+    /// asks whether the transaction is still open: if not, or if that cannot be read, the plan or
+    /// its own error is returned and the session has ended for the next call. A failed request
+    /// ends it as a describe's does. With none held it is `[execute, close]`. A cancel issued
+    /// since `prepare_explain` stops it before it is sent.
     pub(crate) async fn explain(
         &mut self,
         sql: &str,
@@ -1366,7 +1414,7 @@ impl LibsqlDriver {
         let held = taken.held();
         let execute = catalog::execute(sql, &[]);
         let requests = if held {
-            vec![execute]
+            vec![execute, json!({"type": "get_autocommit"})]
         } else {
             vec![execute, json!({"type": "close"})]
         };
@@ -1376,12 +1424,15 @@ impl LibsqlDriver {
             .guard(shared.client.pipeline(taken.baton(), &requests))
             .await?;
         let results = match answer {
-            Ok(pipeline) if held && pipeline.baton.is_none() => {
+            Ok(pipeline) if held => {
                 taken.release();
-                return Err(shared.end_with(End::Ended(STATE_UNREAD)));
+                // What the answer did to the session is for the next call to tell.
+                let open = open_in(pipeline.results.get(1));
+                let _ = shared.judge(open, pipeline.baton, Leaves::Open);
+                pipeline.results
             }
             Ok(pipeline) => {
-                taken.put(if held { pipeline.baton } else { None });
+                taken.put(None);
                 pipeline.results
             }
             Err(e) => {
@@ -1567,10 +1618,10 @@ impl Driver for LibsqlDriver {
         let held = taken.held();
         let abandon = abandons_at_once(writes, held);
         let ends = ends_transaction(&sql);
-        let rolls_back_at_cap = held && !ends;
         // The server describes COMMIT as a read, so the class alone would miss it.
         let may_land = !abandon && (!matches!(writes, Writes::No) || ends);
-        taken.rolls_back_at_cap = rolls_back_at_cap;
+        let fate = Fate::of(&sql, held);
+        taken.fate = fate;
         let mut budget = shared.timeout;
         let since = Instant::now();
         let sent = guarded(&shared.cancel, budget, taken.cursor(&sql)).await;
@@ -1603,8 +1654,7 @@ impl Driver for LibsqlDriver {
             shared,
             cursor: Some(cursor),
             sql,
-            held,
-            rolls_back_at_cap,
+            fate,
             abandon,
             may_land,
             columns: Vec::new(),
@@ -1653,7 +1703,7 @@ impl Driver for LibsqlDriver {
                 Ok(Some(Entry::End { affected })) => return stream.ended(affected).await,
                 Ok(Some(Entry::Failed { code, message })) => {
                     // The statement's own error stands whatever the check finds.
-                    let _ = stream.terminal().await;
+                    let _ = stream.terminal(true).await;
                     let batch = stream.flush();
                     return stream.deliver(batch, Err(ExecuteError::database(code, message)));
                 }
