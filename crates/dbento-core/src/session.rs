@@ -1798,15 +1798,15 @@ impl Session {
     /// may write, or [`ExecuteError::SessionClosed`] as on a session whose connection ended;
     /// MySQL kills any statement with `KILL QUERY` and always returns `StoppedAtDrainCap`.
     /// For a write whose `execute` was dropped before its first answer, SQLite, DuckDB, SQL
-    /// Server and libSQL past the response head report its failure here once; MySQL has closed
-    /// the connection, so this returns [`ExecuteError::SessionClosed`], its fate unknown.
+    /// Server and libSQL (before or after its response head) report its failure here once;
+    /// MySQL has closed the connection, and libSQL past the cap before the head closes the
+    /// session, so this returns [`ExecuteError::SessionClosed`], its fate unknown.
     /// SurrealDB reports its failure, or the stop that ended it, here once: it stops a dropped
     /// read, and lets a dropped write run on under the cap.
     /// MongoDB runs a dropped, cancelled or timed-out write on in a task and reports its failure
     /// here once; past the cap it closes the session and returns
     /// [`ExecuteError::SessionClosed`], its fate unknown.
-    /// Postgres and libSQL before the head do not yet report it, and SQL
-    /// Server waits on it past the cap.
+    /// Postgres does not yet report it, and SQL Server waits on it past the cap.
     /// A caller that runs a second script on a session settles between them, since a stop
     /// kept for a dropped SQL Server script is otherwise answered for the next one.
     pub async fn settle(&mut self) -> Result<(), ExecuteError> {

@@ -552,6 +552,7 @@ mod libsql {
     /// What the proxy lets through from sqld to the session.
     const PASS: u8 = 0;
     const HOLD_BODY: u8 = 1;
+    const HOLD_ALL: u8 = 2;
 
     /// One inserted row holding a count of three million.
     fn slow_insert(table: &str) -> String {
@@ -562,7 +563,8 @@ mod libsql {
     }
 
     /// A loopback proxy to sqld: requests always pass. Under `HOLD_BODY` the next response
-    /// head passes and what follows it waits until the mode is back to `PASS`.
+    /// head passes and what follows it waits until the mode is back to `PASS`; any other mode
+    /// holds every answer byte.
     async fn proxy(server: &str, mode: Arc<AtomicU8>) -> u16 {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -691,5 +693,57 @@ mod libsql {
         );
         closed(s).await.unwrap();
         assert_eq!(fx.text("SELECT n FROM dropped_succeeds").await, "3000000");
+    }
+
+    #[tokio::test]
+    async fn a_write_dropped_before_its_response_head_that_fails_reports_its_error() {
+        let fx = lq("").await;
+        fx.exec("DROP TABLE IF EXISTS dropped_headless_fails; CREATE TABLE dropped_headless_fails(n INTEGER CHECK (n < 0))")
+            .await;
+        let (_dir, mut s) = dropped_before_the_head(&fx, "dropped_headless_fails").await;
+        let r = settled(&mut s).await;
+        assert!(matches!(r, Err(ExecuteError::Database { .. })), "{r:?}");
+        settled(&mut s).await.unwrap();
+        closed(s).await.unwrap();
+        assert_eq!(
+            fx.text("SELECT count(*) FROM dropped_headless_fails").await,
+            "0"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_write_dropped_before_its_response_head_that_succeeds_settles_ok_and_its_row_is_kept()
+    {
+        let fx = lq("").await;
+        fx.exec("DROP TABLE IF EXISTS dropped_headless; CREATE TABLE dropped_headless(n INTEGER)")
+            .await;
+        let (_dir, mut s) = dropped_before_the_head(&fx, "dropped_headless").await;
+        settled(&mut s).await.unwrap();
+        assert_eq!(
+            first_cell(&mut s, "SELECT n FROM dropped_headless").await,
+            text("3000000")
+        );
+        closed(s).await.unwrap();
+        assert_eq!(fx.text("SELECT n FROM dropped_headless").await, "3000000");
+    }
+
+    /// Describes `table`'s slow insert, then drops its execute while the proxy holds every byte
+    /// of the answer, then lets the answer through.
+    async fn dropped_before_the_head(fx: &LqFixture, table: &str) -> (tempfile::TempDir, Session) {
+        let mode = Arc::new(AtomicU8::new(PASS));
+        let (dir, mut s) = proxied(fx, &mode).await;
+        {
+            let mut script = s.script(&slow_insert(table));
+            let pending = script.next().await.unwrap().unwrap();
+            mode.store(HOLD_ALL, Relaxed);
+            let gave_up = tokio::time::timeout(
+                Duration::from_millis(300),
+                pending.execute(Limits::default()),
+            )
+            .await;
+            assert!(gave_up.is_err(), "the write answered through a held proxy");
+        }
+        mode.store(PASS, Relaxed);
+        (dir, s)
     }
 }
