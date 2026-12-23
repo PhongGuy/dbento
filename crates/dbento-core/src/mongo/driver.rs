@@ -1,9 +1,11 @@
 //! The MongoDB session: a `Driver` on tokio with no connection thread, since the client,
-//! the script's statements and the stream's cursor all live on the caller's runtime.
+//! the script's statements and the stream's cursor all live on the caller's runtime. A write's
+//! first reply is awaited on a task of that runtime, so a dropped write still ends and reports.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::future::IntoFuture;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -14,6 +16,7 @@ use mongodb::action::Action;
 use mongodb::error::{Error, ErrorKind};
 use mongodb::options::{ClientOptions, ResolverConfig, Socks5Proxy, Tls};
 use tokio::sync::watch;
+use tokio::task::{AbortHandle, JoinError, JoinHandle};
 
 use super::catalog;
 use super::classify::mongo_classification;
@@ -63,6 +66,57 @@ pub(crate) struct Shared {
     pub(super) timeout: Option<Duration>,
     pub(super) closed: AtomicBool,
     pub(super) settings_changed: AtomicBool,
+    /// How long a settle or the next statement waits on a write left running.
+    drain: Duration,
+    /// A write's first step that runs on after its execute stopped waiting for it.
+    pending: Mutex<Option<Pending>>,
+    /// That write's failure, which the next settle or close reports once.
+    owed: Mutex<Option<ExecuteError>>,
+}
+
+/// A parked write: its outcome, and the handle that stops its task past the drain bound.
+struct Pending {
+    outcome: Pin<Box<dyn Future<Output = Result<(), ExecuteError>> + Send>>,
+    abort: AbortHandle,
+}
+
+/// Parks a spawned step's task when its execute is dropped, cancelled or timed out.
+struct Waiting<'a, T: Send + 'static> {
+    shared: &'a Shared,
+    handle: Option<JoinHandle<Result<T, ExecuteError>>>,
+}
+
+impl<T: Send + 'static> Drop for Waiting<'_, T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let abort = handle.abort_handle();
+            let outcome = Box::pin(async move { joined(handle.await).map(drop) });
+            *lock(&self.shared.pending) = Some(Pending { outcome, abort });
+        }
+    }
+}
+
+/// Puts a parked write back when the wait on it is itself dropped.
+struct Held<'a> {
+    shared: &'a Shared,
+    pending: Option<Pending>,
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            *lock(&self.shared.pending) = Some(pending);
+        }
+    }
+}
+
+fn lock<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
+    slot.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A task's own answer; a task that panicked or was stopped answers as a driver failure.
+fn joined<T>(answer: Result<Result<T, ExecuteError>, JoinError>) -> Result<T, ExecuteError> {
+    answer.unwrap_or_else(|e| Err(ExecuteError::database("driver", e.to_string())))
 }
 
 pub(crate) struct MongoDriver {
@@ -133,8 +187,79 @@ impl MongoCancel {
 }
 
 impl Shared {
+    pub(super) fn new(
+        database: String,
+        enforcement: Option<ReadOnlyEnforcement>,
+        timeout: Option<Duration>,
+        drain: Duration,
+    ) -> Self {
+        Shared {
+            database: Mutex::new(database),
+            enforcement,
+            timeout,
+            closed: AtomicBool::new(false),
+            settings_changed: AtomicBool::new(false),
+            drain,
+            pending: Mutex::new(None),
+            owed: Mutex::new(None),
+        }
+    }
+
     fn current_database(&self) -> MutexGuard<'_, String> {
-        self.database.lock().unwrap_or_else(|e| e.into_inner())
+        lock(&self.database)
+    }
+
+    /// Runs a read's first step inline. A write's runs on its own task, since dropping the
+    /// driver's future mid-write would lose its outcome; a caller that stops waiting parks it.
+    pub(super) async fn first_step<T: Send + 'static>(
+        &self,
+        writes: Writes,
+        step: impl Future<Output = Result<T, ExecuteError>> + Send + 'static,
+    ) -> Result<T, ExecuteError> {
+        if matches!(writes, Writes::No) {
+            return step.await;
+        }
+        let mut waiting = Waiting {
+            shared: self,
+            handle: None,
+        };
+        let answer = waiting.handle.insert(tokio::spawn(step)).await;
+        waiting.handle = None;
+        joined(answer)
+    }
+
+    /// Waits up to the drain bound for a parked write and owes its failure. Past the bound its
+    /// fate is unknown: the task is stopped, though not the server's op, and the session closes.
+    pub(super) async fn drain(&self) -> Result<(), ExecuteError> {
+        let mut held = Held {
+            shared: self,
+            pending: lock(&self.pending).take(),
+        };
+        let Some(pending) = held.pending.as_mut() else {
+            return Ok(());
+        };
+        let ended = tokio::time::timeout(self.drain, &mut pending.outcome).await;
+        let Some(pending) = held.pending.take() else {
+            return Ok(());
+        };
+        match ended {
+            Ok(outcome) => {
+                if let Err(failure) = outcome {
+                    lock(&self.owed).get_or_insert(failure);
+                }
+                Ok(())
+            }
+            Err(_) => {
+                pending.abort.abort();
+                self.closed.store(true, Ordering::Relaxed);
+                Err(ExecuteError::SessionClosed)
+            }
+        }
+    }
+
+    /// The failure a parked write left, once.
+    pub(super) fn take_owed(&self) -> Option<ExecuteError> {
+        lock(&self.owed).take()
     }
 
     /// The database `statement` runs on: its own `getSiblingDB`, else the current one.
@@ -307,13 +432,12 @@ impl Driver for MongoDriver {
                 version,
             },
             uri_database: database.clone(),
-            shared: Arc::new(Shared {
-                database: Mutex::new(database),
+            shared: Arc::new(Shared::new(
+                database,
                 enforcement,
-                timeout: params.timeout,
-                closed: AtomicBool::new(false),
-                settings_changed: AtomicBool::new(false),
-            }),
+                params.timeout,
+                params.bounds.drain.unwrap_or(DRAIN_CAP),
+            )),
             cancel: Arc::new(MongoCancel::new()),
         })
     }
@@ -368,6 +492,8 @@ impl Driver for MongoDriver {
     ) -> Result<(Vec<ColumnInfo>, MongoStream), ExecuteError> {
         let (statement, classification) =
             script.current.take().ok_or(ExecuteError::SessionClosed)?;
+        // A write left running ends first, so this statement sees what it did.
+        script.shared.drain().await?;
         // The gate sits here, not in `prepare_next`, so a shell can read a refused statement's
         // classification.
         if let Some(refusal) = refused(&classification, script.shared.enforcement) {
@@ -428,15 +554,19 @@ impl Driver for MongoDriver {
         if self.shared.closed.load(Ordering::Relaxed) {
             return Err(ExecuteError::SessionClosed);
         }
+        self.shared.drain().await?;
         self.cancel.spend();
-        Ok(())
+        self.shared.take_owed().map_or(Ok(()), Err)
     }
 
     async fn close(self) -> Result<(), ExecuteError> {
+        // Only what no earlier call reported: a parked write's failure, or the cap this wait hits.
+        let settled = self.shared.drain().await;
+        let settled = settled.and_then(|()| self.shared.take_owed().map_or(Ok(()), Err));
         // A graceful shutdown lets a just-dropped cursor's `killCursors` finish; past the cap
         // the session ends anyway and the server reaps what is left.
         let _ = tokio::time::timeout(DRAIN_CAP, self.client.shutdown()).await;
-        Ok(())
+        settled
     }
 
     async fn schemas(&mut self) -> Result<Vec<SchemaInfo>, IntrospectError> {
@@ -463,31 +593,40 @@ async fn write(
     statement: &MongoStatement,
     writes: Writes,
 ) -> Result<u64, ExecuteError> {
-    let reply = send(script, statement, writes).await?;
-    match write_failure(&statement.op, &reply) {
-        Some(failure) => Err(failure),
-        None => Ok(rows_affected(&reply)),
-    }
+    let call = command_call(script, statement, writes)?;
+    let op = statement.op.clone();
+    let step = async move {
+        let reply = call.await?;
+        match write_failure(&op, &reply) {
+            Some(failure) => Err(failure),
+            None => Ok(rows_affected(&reply)),
+        }
+    };
+    script
+        .cancel
+        .guard(script.shared.first_step(writes, step))
+        .await?
 }
 
-async fn send(
+/// The statement's command as a call that owns what it needs, so it can run on its own task.
+fn command_call(
     script: &MongoScript,
     statement: &MongoStatement,
     writes: Writes,
-) -> Result<Document, ExecuteError> {
-    let shared = &script.shared;
+) -> Result<impl Future<Output = Result<Document, ExecuteError>> + Send + 'static, ExecuteError> {
+    let shared = Arc::clone(&script.shared);
     let command = sendable(&statement.op, shared.timeout)?;
     let database = script.client.database(&shared.database_of(statement));
-    let call = database
-        .run_command(command)
-        .optional(read_preference(&database, writes), |call, criteria| {
-            call.selection_criteria(criteria)
-        });
-    script
-        .cancel
-        .guard(call.into_future())
-        .await?
-        .map_err(|e| shared.failure(e, writes))
+    Ok(async move {
+        database
+            .run_command(command)
+            .optional(read_preference(&database, writes), |call, criteria| {
+                call.selection_criteria(criteria)
+            })
+            .into_future()
+            .await
+            .map_err(|e| shared.failure(e, writes))
+    })
 }
 
 /// Runs a statement whose reply is its result, and streams that reply as a row.
@@ -505,16 +644,27 @@ async fn reply_rows(
     {
         let command = sendable(&statement.op, shared.timeout)?;
         let database = script.client.database(&shared.database_of(statement));
+        let owner = Arc::clone(shared);
+        let step = async move {
+            counted(&database, command, writes)
+                .await
+                .map_err(|e| owner.failure(e, writes))
+        };
         let group = script
             .cancel
-            .guard(shared.deadline(counted(&database, command, writes)))
-            .await??
-            .map_err(|e| shared.failure(e, writes))?;
+            .guard(shared.deadline(shared.first_step(writes, step)))
+            .await???;
         let n = group.as_deref().map(decode).transpose()?;
         let n = n.and_then(|mut g| g.remove("n")).unwrap_or(Bson::Int32(0));
         Some(doc! { "n": n })
     } else {
-        shown(&statement.op, send(script, statement, writes).await?)?
+        let call = command_call(script, statement, writes)?;
+        let op = statement.op.clone();
+        let step = async move { shown(&op, call.await?) };
+        script
+            .cancel
+            .guard(shared.first_step(writes, step))
+            .await??
     };
     let document = document
         .map(|d| RawDocumentBuf::try_from(&d))

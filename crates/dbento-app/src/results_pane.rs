@@ -324,7 +324,7 @@ fn fetch_button(
     level: usize,
 ) -> Button {
     let color = if disabled { link.opacity(0.5) } else { link };
-    let button = Button::new(id)
+    let button = ui::accessibility_id(Button::new(id), id)
         .link()
         .xsmall()
         .gap_1()
@@ -346,7 +346,7 @@ fn footer_text_button(
     label: String,
     icon_only: bool,
 ) -> Button {
-    let button = Button::new(id)
+    let button = ui::accessibility_id(Button::new(id), id)
         .ghost()
         .xsmall()
         .accessibility_label(label.clone());
@@ -365,8 +365,12 @@ fn footer_glyph(
     color: gpui_kit::Hsla,
 ) -> AnyElement {
     let tip = text.clone();
+    // AT-SPI names a Label by its value, so the session tree reads the note there.
     div()
         .id(id)
+        .role(Role::Label)
+        .accessibility_id(id)
+        .aria_value(text.clone())
         .aria_label(text)
         .test_support()
         .flex_none()
@@ -473,6 +477,26 @@ pub fn auto_pause_short(p: AutoPause) -> String {
             crate::objects::size_words(cap)
         ),
         AutoPause::Rows(_) | AutoPause::Memory | AutoPause::LocalSort => "auto-load paused".into(),
+    }
+}
+
+/// [`auto_pause_text`] at the second footer level, where only the total pause keeps words:
+/// "Paused at 1.0 GiB". The other pauses are icons there, so they have none.
+pub fn auto_pause_compact(p: AutoPause) -> Option<String> {
+    match p {
+        AutoPause::Total { cap, .. } => {
+            Some(format!("Paused at {}", crate::objects::size_words(cap)))
+        }
+        AutoPause::Rows(_) | AutoPause::Memory | AutoPause::LocalSort => None,
+    }
+}
+
+/// The `footer-note` tooltip: the note and its `remedy` at every level, so a truncated note
+/// still reads whole; without a remedy the bare note, only at the `last` level where it clips.
+pub fn note_tip(note: &str, remedy: Option<&str>, last: bool) -> Option<String> {
+    match remedy {
+        Some(remedy) => Some(format!("{note}\n{remedy}")),
+        None => last.then(|| note.to_owned()),
     }
 }
 
@@ -3787,14 +3811,22 @@ impl Render for ResultsPane {
                 });
             let auto_paused = pause.map(|p| {
                 let text = auto_pause_text(p);
-                if level >= 2 {
+                // The total pause keeps a compact text one level longer than the others.
+                let short = match level {
+                    0 => None,
+                    1 => Some(auto_pause_short(p)),
+                    _ => auto_pause_compact(p).filter(|_| !last),
+                };
+                if level >= 2 && short.is_none() {
                     return footer_glyph("auto-load-paused", ui::Icons::CircleStop, text, dim);
                 }
                 // Shortened, the note keeps its whole sentence as label and tooltip.
-                let short = (level > 0).then(|| auto_pause_short(p));
                 let tip = text.clone();
                 div()
                     .id("auto-load-paused")
+                    .role(Role::Label)
+                    .accessibility_id("auto-load-paused")
+                    .aria_value(text.clone())
                     .aria_label(text.clone())
                     .test_support()
                     .flex_none()
@@ -4027,15 +4059,14 @@ impl Render for ResultsPane {
             // instead, while the action and the lock after them stay whole.
             let fits = Rc::new(Cell::new(None));
             let measured = Rc::clone(&fits);
+            // The last level tightens its gaps and padding so the icons beside the row count fit.
             let row = div()
                 .flex()
                 .items_center()
-                .gap_3()
                 .h_full()
-                .px_3()
                 .map(|d| match last {
-                    false => d.flex_grow(1.).flex_shrink_0(),
-                    true => d.flex_1().min_w_0(),
+                    false => d.gap_3().px_3().flex_grow(1.).flex_shrink_0(),
+                    true => d.gap_1p5().px_2().flex_1().min_w_0(),
                 })
                 .child(
                     div()
@@ -4043,19 +4074,19 @@ impl Render for ResultsPane {
                         .test_support()
                         .flex()
                         .items_center()
-                        .gap_3()
                         .map(|d| match last {
-                            false => d.flex_grow(1.).flex_shrink_0(),
-                            true => d.flex_1().min_w_0(),
+                            false => d.gap_3().flex_grow(1.).flex_shrink_0(),
+                            true => d.gap_1p5().flex_1().min_w_0(),
                         })
                         .child(
                             div()
+                                .id("footer-items")
+                                .test_support()
                                 .flex()
                                 .items_center()
-                                .gap_3()
                                 .map(|d| match last {
-                                    false => d.flex_none(),
-                                    true => d.flex_initial().min_w_0().overflow_hidden(),
+                                    false => d.gap_3().flex_none(),
+                                    true => d.gap_1p5().flex_initial().min_w_0().overflow_hidden(),
                                 })
                                 // A failure, a write or a statement that never ran has no rows to count.
                                 .when(!failed && status.is_none() && plan_shown.is_none(), |d| {
@@ -4096,9 +4127,13 @@ impl Render for ResultsPane {
                                         .text_color(pending_text)
                                         .child(text)
                                 }))
-                                .children(note.map(|(text, color, tip)| {
+                                .children(note.map(|(text, color, remedy)| {
+                                    let tip = note_tip(&text, remedy.as_deref(), last);
                                     div()
                                         .id("footer-note")
+                                        .role(Role::Label)
+                                        .accessibility_id("footer-note")
+                                        .aria_value(text.clone())
                                         .aria_label(text.clone())
                                         .test_support()
                                         .min_w_0()
@@ -4111,12 +4146,13 @@ impl Render for ResultsPane {
                                         })
                                         .child(text)
                                 }))
-                                .children(auto_paused)
-                                .children(raise_total)
-                                .children(fill)
-                                .children(fetch)
-                                .children(resume),
+                                .children(auto_paused),
                         )
+                        // Buttons sit outside the clipped group so they stay whole; only text clips.
+                        .children(fill)
+                        .children(fetch)
+                        .children(resume)
+                        .children(raise_total)
                         .children(raise)
                         .children(read_only),
                 )

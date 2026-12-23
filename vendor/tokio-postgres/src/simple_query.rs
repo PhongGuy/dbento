@@ -79,7 +79,8 @@ pin_project! {
 
 impl SimpleQueryStream {
     /// The stream over an extended-protocol request whose portal was described: the same
-    /// messages as a simple query, plus a NoData for a statement without rows.
+    /// messages as a simple query, plus a leading BindComplete and a NoData for a statement
+    /// without rows.
     pub(crate) fn extended(responses: Responses) -> SimpleQueryStream {
         SimpleQueryStream {
             responses,
@@ -94,7 +95,7 @@ impl Stream for SimpleQueryStream {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.project();
         let mut message = ready!(this.responses.poll_next(cx)?);
-        while let Message::NoData = message {
+        while let Message::BindComplete | Message::NoData = message {
             message = ready!(this.responses.poll_next(cx)?);
         }
         match message {
