@@ -914,7 +914,7 @@ fn serve_script(
                             let expanded = stmt.expanded_sql();
                             let sql = statement_text(&stmt, sql, &mut cursor, expanded.as_deref());
                             // The checks read the statement itself, past any `;` or comment before it.
-                            let body = &sql[skip_filler(sql.as_bytes())..];
+                            let body = past_filler(&sql);
                             let classification = sqlite_classification(body, stmt.readonly());
                             let column_count = Some(stmt.column_count());
                             prepared += 1;
@@ -1066,6 +1066,12 @@ fn skip_filler(b: &[u8]) -> usize {
             _ => return at,
         }
     }
+}
+
+/// `sql` from its first byte past the filler `skip_filler` counts. For reading what a statement
+/// is; the text sent and shown keeps its filler.
+pub(crate) fn past_filler(sql: &str) -> &str {
+    &sql[skip_filler(sql.as_bytes())..]
 }
 
 /// Binds `values` by SQLite's own parameter names, so a name the detector read differently

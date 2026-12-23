@@ -123,6 +123,58 @@ fn the_query_toolbar_keeps_its_items_apart_in_a_narrow_window(cx: &mut TestAppCo
     assert!(present(cx, o.win, "run-keys"));
 }
 
+// Resizes the window and draws enough frames for the toolbar to settle one level per frame.
+fn resize_settled(cx: &mut TestAppContext, win: AnyWindowHandle, w: f32, h: f32) {
+    cx.simulate_window_resize(win, size(px(w), px(h)));
+    for _ in 0..(TOOLBAR_LEVELS + 2) {
+        cx.update_window(win, |_, w, cx| w.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+}
+
+#[gpui_kit::test]
+fn run_keeps_its_label_after_all_and_read_only_have_dropped_theirs(cx: &mut TestAppContext) {
+    let o = opened(cx, "", "read_only = true", 0);
+    assert!(present(cx, o.win, "read-only-badge"));
+    let (min_w, min_h) = dbento_app::app::MIN_WINDOW;
+    resize_settled(cx, o.win, 1400., min_h.max(600.));
+    // Wide, everything is labelled; All and the badge are measured here.
+    let all_labelled = width(cx, o.win, "run-all");
+    let badge_labelled = width(cx, o.win, "read-only-badge");
+    // Run labelled without its key hint is the narrowest it may get, measured on the first
+    // frame that has dropped the hint while All still shows its label.
+    let mut run_labelled = None;
+    let mut all_bare_badge_labelled = false;
+    let mut w = 1400.;
+    while w >= min_w {
+        resize_settled(cx, o.win, w, min_h.max(600.));
+        let run = width(cx, o.win, "run");
+        let (all, badge) = (
+            width(cx, o.win, "run-all"),
+            width(cx, o.win, "read-only-badge"),
+        );
+        if run_labelled.is_none() && !present(cx, o.win, "run-keys") && all >= all_labelled - 0.5 {
+            run_labelled = Some(run);
+        }
+        if let Some(least) = run_labelled {
+            assert!(
+                run >= least - 0.5,
+                "at {w} Run is {run} wide, under its labelled {least}"
+            );
+        }
+        if all < all_labelled - 0.5 && badge >= badge_labelled - 0.5 {
+            all_bare_badge_labelled = true;
+        }
+        w -= 20.;
+    }
+    assert!(run_labelled.is_some(), "the Run key hint never dropped");
+    assert!(
+        all_bare_badge_labelled,
+        "no width showed All bare while the read-only badge kept its text"
+    );
+}
+
 #[test]
 fn the_toolbar_collapses_on_overflow_and_comes_back_once_the_width_returns() {
     let mut needed = [None; TOOLBAR_LEVELS];
@@ -133,7 +185,9 @@ fn the_toolbar_collapses_on_overflow_and_comes_back_once_the_width_returns() {
     assert_eq!(toolbar_level(1, &mut needed, px(650.), px(650.)), 1);
     assert_eq!(toolbar_level(1, &mut needed, px(700.), px(700.)), 0);
     // A wide toolbar returns past every level it has room for at once.
-    needed = [Some(px(700.)), Some(px(650.)), None, None];
+    needed = [None; TOOLBAR_LEVELS];
+    needed[0] = Some(px(700.));
+    needed[1] = Some(px(650.));
     assert_eq!(toolbar_level(2, &mut needed, px(800.), px(800.)), 0);
     // The last level never collapses further: its row fits the toolbar by truncating.
     let last = TOOLBAR_LEVELS;
@@ -424,6 +478,43 @@ fn the_footer_and_toolbar_settle_after_a_resize_without_further_input(cx: &mut T
     );
 }
 
+#[gpui_kit::test]
+fn a_memory_footer_settles_after_a_resize_each_way_without_further_input(cx: &mut TestAppContext) {
+    const WATCHED: [&str; 6] = [
+        "footer-left",
+        "footer-note",
+        "memory-run-again",
+        "footer-read-only",
+        "footer-elapsed",
+        "inspector-toggle",
+    ];
+    let o = opened(cx, "", "read_only = true", 0);
+    ended(cx, &o, FIVE_K, dbento_app::runner::ParkEnd::Memory);
+    resize(cx, o.win, 1440., 800.);
+    let wide = as_drawn(cx, o.win, &WATCHED);
+    let mut drawn = Vec::new();
+    // Only each resize itself, then whatever frames the window asks for on its own.
+    for w in [480., 1440.] {
+        cx.simulate_window_resize(o.win, size(px(w), px(800.)));
+        cx.run_until_parked();
+        let settled = as_drawn(cx, o.win, &WATCHED);
+        for _ in 0..4 {
+            cx.update_window(o.win, |_, w, cx| w.render_frame(cx))
+                .unwrap();
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            settled,
+            as_drawn(cx, o.win, &WATCHED),
+            "the footer kept changing after the resize to {w} had settled"
+        );
+        drawn.push(settled);
+    }
+    let button = |f: &[Option<Bounds<Pixels>>]| f[2].expect("run again").size.width;
+    assert!(button(&drawn[0]) <= px(28.), "at 480: {:?}", drawn[0]);
+    assert_eq!(drawn[1], wide, "1440 does not come back as it was");
+}
+
 // Whether each Start row's chip is in the frame the window last drew by itself.
 fn start_chips_as_drawn(cx: &mut TestAppContext, win: AnyWindowHandle) -> Vec<bool> {
     cx.update_window(win, |_, w, _| {
@@ -467,6 +558,10 @@ fn the_start_panel_chips_settle_when_the_dock_opens_or_closes_without_further_in
 
 // Parks `sql` at a 1,000-row cap, then ends the park as its idle expiry would.
 fn expired(cx: &mut TestAppContext, o: &support::Opened, sql: &str) {
+    ended(cx, o, sql, dbento_app::runner::ParkEnd::Idle);
+}
+// Parks `sql` at a 1,000-row cap, then ends the park as `by` would.
+fn ended(cx: &mut TestAppContext, o: &support::Opened, sql: &str, by: dbento_app::runner::ParkEnd) {
     let m = o.model(cx);
     m.update(cx, |m, _| m.set_max_rows(Some(1_000)));
     o.run(cx, sql);
@@ -475,10 +570,7 @@ fn expired(cx: &mut TestAppContext, o: &support::Opened, sql: &str) {
     });
     m.update(cx, |m, cx| {
         let run_id = m.run_id();
-        m.apply(dbento_app::runner::Event::ParkExpired {
-            run_id,
-            by: dbento_app::runner::ParkEnd::Idle,
-        });
+        m.apply(dbento_app::runner::Event::ParkExpired { run_id, by });
         m.cancel();
         cx.notify();
     });
