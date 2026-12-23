@@ -222,6 +222,37 @@ fn a_network_failure_ends_the_session() {
 }
 
 #[test]
+fn a_write_cut_by_the_network_may_have_been_sent() {
+    let e = mongodb::error::Error::from(std::io::ErrorKind::ConnectionReset);
+    assert!(matches!(
+        command_error(e, Writes::Yes, false),
+        ExecuteError::SessionClosed
+    ));
+}
+
+/// The driver's own error for a command that found no server.
+async fn no_server() -> mongodb::error::Error {
+    let uri = "mongodb://127.0.0.1:1/?directConnection=true&serverSelectionTimeoutMS=50";
+    let client = mongodb::Client::with_uri_str(uri).await.unwrap();
+    let db = client.database("test");
+    db.run_command(doc! { "ping": 1 }).await.unwrap_err()
+}
+
+#[tokio::test]
+async fn only_a_statement_that_may_write_says_it_was_not_sent() {
+    for writes in [Writes::Yes, Writes::Unknown] {
+        let e = command_error(no_server().await, writes, false);
+        assert!(
+            matches!(&e, ExecuteError::SessionEnded { reason } if reason
+                == "no MongoDB server could be reached, so the statement was not sent"),
+            "{writes:?}: {e:?}"
+        );
+    }
+    let read = command_error(no_server().await, Writes::No, false);
+    assert!(matches!(read, ExecuteError::SessionClosed), "{read:?}");
+}
+
+#[test]
 fn a_timeout_is_a_timeout_on_any_statement() {
     let e = server_error(50, "MaxTimeMSExpired");
     assert!(matches!(

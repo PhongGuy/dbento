@@ -262,7 +262,9 @@ impl Shared {
     async fn drain_first(&self) -> Result<(), ExecuteError> {
         self.drain().await?;
         if self.closed.load(Ordering::Relaxed) {
-            return Err(ExecuteError::SessionClosed);
+            // The write may know that it was never sent; an older failure stays owed.
+            let own = lock(&self.owed).take_if(|e| e.closes_session());
+            return Err(own.unwrap_or(ExecuteError::SessionClosed));
         }
         Ok(())
     }
@@ -283,7 +285,7 @@ impl Shared {
     /// What a failed command means; a failure that lost the server closes the session.
     pub(super) fn failure(&self, e: Error, writes: Writes) -> ExecuteError {
         let failure = command_error(e, writes, self.enforcement.is_some());
-        if matches!(failure, ExecuteError::SessionClosed) {
+        if failure.closes_session() {
             self.closed.store(true, Ordering::Relaxed);
         }
         failure

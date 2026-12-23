@@ -160,7 +160,8 @@ fn with_detail(mut failure: ExecuteError, text: &str) -> ExecuteError {
 }
 
 /// Code 50 is `Timeout`; 13 on `writes != No` in a read-only session is `ReadOnlyViolation`;
-/// a network or selection failure is `SessionClosed`; other commands are `Database`.
+/// a network or selection failure is `SessionClosed`, or `SessionEnded` when a statement that may
+/// write found no server and so was never sent; other commands are `Database`.
 pub(crate) fn command_error(e: Error, writes: Writes, read_only: bool) -> ExecuteError {
     // Reads `e.kind`, not `e`, because `Error`'s `Display` dumps the server's reply as hex.
     #[allow(
@@ -177,6 +178,11 @@ pub(crate) fn command_error(e: Error, writes: Writes, read_only: bool) -> Execut
         ErrorKind::Command(c) => {
             ExecuteError::database(code_text(&c.code_name, c.code), c.message.clone())
         }
+        // The driver gives this only when nothing went out: after a failed send, its retry reports
+        // that first failure instead.
+        ErrorKind::ServerSelection { .. } if writes != Writes::No => ExecuteError::SessionEnded {
+            reason: "no MongoDB server could be reached, so the statement was not sent".to_owned(),
+        },
         ErrorKind::Io(_)
         | ErrorKind::ServerSelection { .. }
         | ErrorKind::ConnectionPoolCleared { .. }

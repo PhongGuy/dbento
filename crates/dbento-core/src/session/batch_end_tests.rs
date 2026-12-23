@@ -141,3 +141,27 @@ async fn a_loss_in_a_reading_batch_after_a_writing_one_is_plain() {
 async fn a_loss_after_a_later_result_was_skipped_warns() {
     check(&[First(WRITES), Later(WRITES), Closed], true, true).await;
 }
+
+// The parked write has no known end past the bound, and the read behind it is what hears so.
+#[cfg(feature = "mongodb")]
+#[tokio::test]
+async fn a_mongodb_write_parked_past_the_drain_bound_warns_at_the_next_read() {
+    use std::time::Duration;
+    let drain = Duration::from_millis(50);
+    let mut driver = MongoDriver::unreachable(Duration::from_secs(60), drain).await;
+    let mut unconfirmed = Unconfirmed::new(Engine::Mongodb, false);
+    let statements = driver.start_script("db.t.insertOne({a: 1})\ndb.t.find()");
+    let mut script = Script {
+        inner: ScriptInner::Mongodb(Box::new(statements)),
+        unconfirmed: &mut unconfirmed,
+    };
+    let write = script.next().await.unwrap().unwrap();
+    let waited = tokio::time::timeout(drain, write.execute(Limits::default())).await;
+    assert!(waited.is_err(), "the write answered without a server");
+    let read = script.next().await.unwrap().unwrap();
+    let failure = read.execute(Limits::default()).await.err();
+    assert!(
+        matches!(failure, Some(ExecuteError::WriteUnconfirmed)),
+        "{failure:?}"
+    );
+}
