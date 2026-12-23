@@ -33,6 +33,12 @@ pub(crate) async fn settled(s: &mut Session) -> Result<(), ExecuteError> {
         .expect("settle returns")
 }
 
+/// Starts a settle and drops it after `after`, while it still waits.
+pub(crate) async fn dropped_settle(s: &mut Session, after: Duration) {
+    let r = tokio::time::timeout(after, s.settle()).await;
+    assert!(r.is_err(), "the settle ended early: {r:?}");
+}
+
 /// Closes `s`, failing the test if it never returns.
 pub(crate) async fn closed(s: Session) -> Result<(), ExecuteError> {
     tokio::time::timeout(Duration::from_secs(15), s.close())
@@ -41,7 +47,7 @@ pub(crate) async fn closed(s: Session) -> Result<(), ExecuteError> {
 }
 
 /// Polls `probe` every 100 ms until it holds, for up to 10 s.
-async fn until<F, Fut>(mut probe: F) -> bool
+pub(crate) async fn until<F, Fut>(mut probe: F) -> bool
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
@@ -377,12 +383,6 @@ mod postgres {
             tokio::time::sleep(Duration::from_millis(300)).await;
             holder.batch_execute("ROLLBACK").await.unwrap();
         });
-    }
-
-    /// Starts a settle and drops it after `after`, while it is still draining.
-    async fn dropped_settle(s: &mut Session, after: Duration) {
-        let r = tokio::time::timeout(after, s.settle()).await;
-        assert!(r.is_err(), "the settle ended early: {r:?}");
     }
 
     #[tokio::test]

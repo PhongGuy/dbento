@@ -398,6 +398,16 @@ where
 /// How long a cancel request may take before the next request stops waiting for it.
 const CANCEL_WAIT: Duration = Duration::from_secs(2);
 
+/// Past the drain cap a stopped result is read on until nothing has arrived for this long.
+const CAP_QUIET: Duration = Duration::from_secs(2);
+
+/// However much still arrives, a stopped result is read no longer than this once its cancel
+/// is done.
+const CAP_WAIT_MAX: Duration = Duration::from_secs(15);
+
+/// The steps in which the wait counts silence.
+const CAP_TICK: Duration = Duration::from_millis(250);
+
 /// Cancels whatever the session's connection is running; usable from any thread.
 pub(crate) struct PgCancel {
     token: CancelToken,
@@ -848,7 +858,7 @@ enum End {
 }
 
 /// Reads `u` to its end under the drain cap. Past it, aborts what cannot write and cancels the
-/// rest, which then has `CANCEL_WAIT` to end: a statement that survives the cancel may still
+/// rest, which `read_stopped` then reads on: a statement that survives the cancel may still
 /// commit, so it is never reported stopped. On `Stopped` and `Lost` the connection has been
 /// aborted. Dropped midway, `u` keeps its error, its phase and the time left, and reads on
 /// from there.
@@ -877,7 +887,7 @@ async fn finish(u: &mut Unread, cancel: &PgCancel, abort: &AbortHandle) -> End {
             Read::TimedOut if !kind.abortable() => {
                 cancel.cancel();
                 *phase = Phase::Stopping;
-                *left = CANCEL_WAIT;
+                *left = CANCEL_WAIT + CAP_WAIT_MAX;
             }
             Read::TimedOut | Read::Broke => {
                 abort.abort();
@@ -886,8 +896,8 @@ async fn finish(u: &mut Unread, cancel: &PgCancel, abort: &AbortHandle) -> End {
         }
     }
     let mut stopped = false;
-    let clock = Clock::start(left);
-    let read = read_out(rows, clock.until, |e| {
+    let mut clock = Clock::start(left);
+    let read = read_stopped(rows, &mut clock, cancel.spend(), |e| {
         stopped = e.code().is_some_and(|c| c.code() == "57014");
         if stopped || server_ended(&e) {
             return ControlFlow::Break(());
@@ -913,8 +923,9 @@ enum Read {
     TimedOut,
 }
 
-/// Reads `rows` to its end or until `until`, handing each error to `on_error`. A closed
-/// connection answers the same error forever, so it ends the read without being handed over.
+/// Reads `rows` to its end or until `until`, handing each error to `on_error`. A bound already
+/// passed still takes one item that is ready. A closed connection answers the same error
+/// forever, so it ends the read without being handed over.
 async fn read_out<S, T>(
     rows: &mut S,
     until: Instant,
@@ -925,12 +936,6 @@ where
 {
     let read = async {
         loop {
-            // An always ready stream never waits, so the timer would get no turn: yield when
-            // tokio's budget is spent, and look at the clock here.
-            tokio::task::consume_budget().await;
-            if Instant::now() >= until {
-                return Read::TimedOut;
-            }
             match rows.next().await {
                 Some(Ok(_)) => {}
                 Some(Err(e)) => {
@@ -940,11 +945,64 @@ where
                 }
                 None => return Read::Ended,
             }
+            // An always ready stream never waits, so the timer would get no turn: look at the
+            // clock here, and yield when tokio's budget is spent.
+            if Instant::now() >= until {
+                return Read::TimedOut;
+            }
+            tokio::task::consume_budget().await;
         }
     };
     tokio::time::timeout_at(until, read)
         .await
         .unwrap_or(Read::TimedOut)
+}
+
+/// `read_out` for a result whose cancel was sent. Reads on while `spent`, the wait for that
+/// cancel, runs, and after it until nothing has arrived for `CAP_QUIET` or `clock` runs out,
+/// which it then does within `CAP_WAIT_MAX`.
+async fn read_stopped<S, T>(
+    rows: &mut S,
+    clock: &mut Clock<'_>,
+    spent: impl Future<Output = ()>,
+    mut on_error: impl FnMut(tokio_postgres::Error) -> ControlFlow<()>,
+) -> Read
+where
+    S: Stream<Item = Result<T, tokio_postgres::Error>> + Unpin,
+{
+    // The cancel is looked at first: a result that is always ready spends the task's whole
+    // budget, and a wait polled after it would never finish.
+    tokio::select! {
+        biased;
+        () = spent => {}
+        read = read_out(rows, clock.until, &mut on_error) => return read,
+    }
+    clock.until = clock.until.min(Instant::now() + CAP_WAIT_MAX);
+    // Silence is counted in ticks, not read off the clock, so a stall of the whole task, when
+    // nothing could be read, does not pass for a silent server.
+    let mut quiet = Duration::ZERO;
+    loop {
+        // Before the server counts as silent, the connection gets a turn to hand on what has
+        // arrived, and the stream one more look.
+        let last_look = quiet >= CAP_QUIET;
+        let tick = if last_look {
+            tokio::task::yield_now().await;
+            Instant::now()
+        } else {
+            clock.until.min(Instant::now() + CAP_TICK)
+        };
+        let mut heard = false;
+        let mut watched = rows.by_ref().inspect(|_| heard = true);
+        let read = read_out(&mut watched, tick, &mut on_error).await;
+        if !matches!(read, Read::TimedOut) || Instant::now() >= clock.until {
+            return read;
+        }
+        quiet = match (heard, last_look) {
+            (true, _) => Duration::ZERO,
+            (false, true) => return Read::TimedOut,
+            (false, false) => quiet + CAP_TICK,
+        };
+    }
 }
 
 /// Whether the server ended the session with this error (57P01 to 57P03). It arrives as a
@@ -2613,6 +2671,106 @@ mod tests {
             .recv_timeout(Duration::from_secs(10))
             .expect("the read never returned");
         assert!(matches!(read, Read::TimedOut));
+    }
+
+    #[tokio::test]
+    async fn a_read_whose_bound_has_passed_still_takes_a_reply_that_is_ready() {
+        let reply = Err::<(), _>(tokio_postgres::Error::__private_api_timeout());
+        let mut rows = futures_util::stream::iter([reply]);
+        let read = read_out(&mut rows, Instant::now(), |_| ControlFlow::Break(())).await;
+        assert!(matches!(read, Read::Broke));
+    }
+
+    /// Reads `rows` as a stopped result whose cancel takes `reach`; answers how the read ended
+    /// and after how long. Run it with the clock paused.
+    async fn stopped_read<S>(mut rows: S, left: Duration, reach: Duration) -> (Read, Duration)
+    where
+        S: Stream<Item = Result<(), tokio_postgres::Error>> + Unpin,
+    {
+        let (started, mut left) = (Instant::now(), left);
+        let mut clock = Clock::start(&mut left);
+        let spent = tokio::time::sleep(reach);
+        let read = read_stopped(&mut rows, &mut clock, spent, |_| ControlFlow::Break(())).await;
+        (read, started.elapsed())
+    }
+
+    const WHOLE_WAIT: Duration = Duration::from_secs(17);
+
+    /// `count` items, one a second.
+    fn an_item_a_second(count: usize) -> impl Stream<Item = Result<(), tokio_postgres::Error>> {
+        futures_util::stream::repeat_with(|| Ok(()))
+            .take(count)
+            .then(|item| async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                item
+            })
+    }
+
+    /// Whether `took` is `secs` seconds, give or take the timer's rounding of each tick.
+    fn about(took: Duration, secs: f64) -> bool {
+        (took.as_secs_f64() - secs).abs() < 0.1
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_result_that_never_goes_quiet_is_given_up_at_the_bound() {
+        let rows = std::pin::pin!(an_item_a_second(100));
+        let (read, took) = stopped_read(rows, WHOLE_WAIT, Duration::ZERO).await;
+        assert!(matches!(read, Read::TimedOut));
+        assert!(about(took, 15.0), "{took:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_result_that_stays_silent_is_given_up_after_the_quiet_time() {
+        let rows = futures_util::stream::pending();
+        let (read, took) = stopped_read(rows, WHOLE_WAIT, Duration::ZERO).await;
+        assert!(matches!(read, Read::TimedOut));
+        assert!(about(took, 2.0), "{took:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silence_counts_only_once_the_cancel_is_done() {
+        let rows = futures_util::stream::pending();
+        let (read, took) = stopped_read(rows, WHOLE_WAIT, Duration::from_millis(1500)).await;
+        assert!(matches!(read, Read::TimedOut));
+        assert!(about(took, 3.5), "{took:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_result_that_ends_while_items_arrive_is_read_to_its_end() {
+        let rows = std::pin::pin!(an_item_a_second(5));
+        let (read, took) = stopped_read(rows, WHOLE_WAIT, Duration::ZERO).await;
+        assert!(matches!(read, Read::Ended));
+        assert!(about(took, 5.0), "{took:?}");
+    }
+
+    /// An item that turns up only on the second look after the silence is over, as it does when
+    /// the whole runtime stalled and the connection has yet to hand it on.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_item_is_looked_for_once_more_before_the_server_counts_as_silent() {
+        let (started, mut looks) = (Instant::now(), 0);
+        let rows = futures_util::stream::poll_fn(|_| {
+            if started.elapsed() < Duration::from_millis(1900) {
+                return Poll::Pending;
+            }
+            looks += 1;
+            match looks {
+                2 => Poll::Ready(Some(Ok(()))),
+                _ => Poll::Pending,
+            }
+        });
+        let (read, took) = stopped_read(rows, WHOLE_WAIT, Duration::ZERO).await;
+        assert!(matches!(read, Read::TimedOut));
+        assert!(about(took, 4.0), "{took:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_read_with_no_time_left_still_takes_a_reply_that_is_ready() {
+        for reach in [Duration::ZERO, Duration::from_secs(1)] {
+            let reply = Err(tokio_postgres::Error::__private_api_timeout());
+            let rows = futures_util::stream::iter([reply]);
+            let (read, _) = stopped_read(rows, Duration::ZERO, reach).await;
+            assert!(matches!(read, Read::Broke), "{reach:?}");
+        }
     }
 
     fn pg_with_ca(dir: &std::path::Path) -> crate::Workspace {

@@ -2,7 +2,7 @@
 //! next one still reads, and what a cancel in flight may reach.
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dbento_core::{ExecuteError, Limits, Session, SessionOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy, copy_bidirectional};
@@ -10,7 +10,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
-use crate::dropped_first_step::{abandon, closed, settled};
+use crate::dropped_first_step::{abandon, closed, dropped_settle, settled, until};
 use crate::support::pg_proxy::{proxied_fixture, route_through};
 use crate::support::{PgFixture, pg_fixture, run};
 
@@ -23,6 +23,11 @@ enum Flow {
     /// with `end` closes the session's connection. Set it only while the server is silent.
     UpToError {
         end: bool,
+    },
+    /// Passes what is held in `count` parts, one each `every`, then acts as `Open`.
+    Slices {
+        every: Duration,
+        count: usize,
     },
 }
 
@@ -84,12 +89,21 @@ async fn relay(mut server: OwnedReadHalf, mut client: OwnedWriteHalf, flow: watc
     let mut changes = flow.subscribe();
     let (mut held, mut chunk, mut over) = (Vec::new(), [0; 8192], false);
     loop {
+        let slice_every = if let Flow::Slices { every, .. } = *changes.borrow() {
+            Some(every)
+        } else {
+            None
+        };
+        let mut slice_due = false;
         tokio::select! {
             read = server.read(&mut chunk), if !over => match read {
                 Ok(n) if n > 0 => held.extend_from_slice(&chunk[..n]),
                 _ => over = true,
             },
             _ = changes.changed() => {}
+            () = tokio::time::sleep(slice_every.unwrap_or_default()), if slice_every.is_some() => {
+                slice_due = true;
+            }
         }
         let now = *changes.borrow_and_update();
         let (pass, end) = match now {
@@ -102,6 +116,17 @@ async fn relay(mut server: OwnedReadHalf, mut client: OwnedWriteHalf, flow: watc
                 }
                 None => (0, false),
             },
+            Flow::Slices { every, count } if slice_due => {
+                flow.send_replace(match count {
+                    0 | 1 => Flow::Open,
+                    _ => Flow::Slices {
+                        every,
+                        count: count - 1,
+                    },
+                });
+                (held.len() / count.max(1), false)
+            }
+            Flow::Slices { .. } => (0, false),
         };
         let ready: Vec<u8> = held.drain(..pass).collect();
         if client.write_all(&ready).await.is_err() || end {
@@ -134,12 +159,6 @@ async fn through_a_proxy() -> (PgFixture, Proxy) {
     let proxy = Proxy::start(fx.db.host().to_owned(), fx.db.port()).await;
     route_through(&mut fx, proxy.port);
     (fx, proxy)
-}
-
-/// Drops a settle after `after`, while it still waits.
-async fn dropped_settle(s: &mut Session, after: Duration) {
-    let r = tokio::time::timeout(after, s.settle()).await;
-    assert!(r.is_err(), "the settle ended early: {r:?}");
 }
 
 fn duplicate_key(r: &Result<(), ExecuteError>) -> bool {
@@ -239,4 +258,68 @@ async fn an_error_read_before_the_connection_is_lost_stays_for_close() {
     assert!(matches!(r, Err(ExecuteError::SessionClosed)), "{r:?}");
     let c = closed(s).await;
     assert!(duplicate_key(&c), "{c:?}");
+}
+
+/// A session with a 300 ms drain cap whose dropped statement has sent 400 rows, all held by the
+/// proxy, and now sleeps.
+async fn dropped_behind_held_rows() -> (PgFixture, Proxy, Session) {
+    let (fx, proxy) = through_a_proxy().await;
+    fx.db
+        .admin()
+        .await
+        .batch_execute(
+            "CREATE FUNCTION slow(g int) RETURNS text LANGUAGE plpgsql VOLATILE AS $$ BEGIN \
+             IF g > 400 THEN PERFORM pg_sleep(60); END IF; RETURN repeat('x', 1000); END $$",
+        )
+        .await
+        .unwrap();
+    let mut opts = SessionOptions::default();
+    opts.bounds.drain = Some(Duration::from_millis(300));
+    let mut s = fx.session(opts).await;
+    let mut script = s.script("SELECT slow(g) FROM generate_series(1, 401) g");
+    let pending = script.next().await.unwrap().unwrap();
+    // Held only from here on, since the prepare needs its answer.
+    proxy.flow.send_replace(Flow::Hold);
+    let execute = pending.execute(Limits::default());
+    let r = tokio::time::timeout(Duration::from_millis(300), execute).await;
+    assert!(r.is_err(), "the statement answered through the hold");
+    drop(script);
+    (fx, proxy, s)
+}
+
+/// Waits until the cap's cancel has reached the proxy.
+async fn cancel_sent(proxy: &Proxy) {
+    let sent = until(|| async { proxy.cancels.load(Ordering::SeqCst) == 1 }).await;
+    assert!(sent, "the cap sent no cancel");
+}
+
+#[tokio::test]
+async fn a_stop_behind_rows_that_still_arrive_is_reported() {
+    let (_fx, proxy, mut s) = dropped_behind_held_rows().await;
+    let (r, ()) = tokio::join!(settled(&mut s), async {
+        cancel_sent(&proxy).await;
+        proxy.flow.send_replace(Flow::Slices {
+            every: Duration::from_millis(200),
+            count: 15,
+        });
+    });
+    assert!(matches!(r, Err(ExecuteError::StoppedAtDrainCap)), "{r:?}");
+    assert_eq!(proxy.cancels.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_stop_the_server_never_confirms_is_reported_as_closed() {
+    let (_fx, proxy, mut s) = dropped_behind_held_rows().await;
+    let ((r, ended), sent) =
+        tokio::join!(async { (settled(&mut s).await, Instant::now()) }, async {
+            cancel_sent(&proxy).await;
+            Instant::now()
+        });
+    assert!(matches!(r, Err(ExecuteError::SessionClosed)), "{r:?}");
+    // `sent` is seen up to one probe after the cancel itself.
+    let waited = ended - sent + Duration::from_millis(100);
+    assert!(
+        waited >= Duration::from_secs(2) && waited < Duration::from_secs(6),
+        "gave up {waited:?} after the cancel"
+    );
 }

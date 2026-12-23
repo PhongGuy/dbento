@@ -1798,18 +1798,18 @@ impl Session {
     /// cap; reports a drain error. Idempotent; a no-op when idle. Past the cap the session
     /// is closed and this returns [`ExecuteError::StoppedAtDrainCap`] for a statement that
     /// may write, or [`ExecuteError::SessionClosed`] as on a session whose connection ended;
-    /// on Postgres a write that ends within 2 s of the cap's cancel instead keeps the session
-    /// and returns its own error, or `Ok`.
+    /// on Postgres a write that ends while that stop is awaited instead keeps the session and
+    /// returns its own error, or `Ok`.
     /// MySQL kills any statement with `KILL QUERY` and always returns `StoppedAtDrainCap`.
     /// For a write whose `execute` was dropped before its first answer, SQLite, DuckDB, SQL
     /// Server, Postgres and libSQL (before or after its response head) report its failure here
     /// once; MySQL has closed the connection, and libSQL past the cap before the head closes the
     /// session, so this returns [`ExecuteError::SessionClosed`], its fate unknown.
     /// Postgres first waits for the write to end, under the cap, and past it cancels the write:
-    /// `StoppedAtDrainCap` once the server confirms the stop within 2 s, otherwise
-    /// `SessionClosed` with the session closed, its fate unknown; a dropped read's failure is
-    /// never reported, and the transaction state may not reflect a dropped statement until a
-    /// settle.
+    /// `StoppedAtDrainCap` once the server confirms the stop, awaited until nothing has arrived
+    /// for 2 s and for 15 s at most once the cancel is done, otherwise `SessionClosed` with the
+    /// session closed, its fate unknown; a dropped read's failure is never reported, and the
+    /// transaction state may not reflect a dropped statement until a settle.
     /// SurrealDB reports its failure, or the stop that ended it, here once: it stops a dropped
     /// read, and lets a dropped write run on under the cap.
     /// MongoDB runs a dropped, cancelled or timed-out write on in a task and reports its failure
@@ -2660,8 +2660,8 @@ impl Session {
     /// Closes the connection and waits for the engine to let go of it. A truncated write's
     /// unread rows are drained first, so its commit is kept; an error from that drain, or one
     /// an earlier drain left unreported, is returned. Past the drain cap Postgres cancels the
-    /// write and returns [`ExecuteError::StoppedAtDrainCap`] once the server confirms the stop
-    /// within 2 s, the write's own error or `Ok` when it ends in that time, and otherwise
+    /// write and returns [`ExecuteError::StoppedAtDrainCap`] once the server confirms the stop,
+    /// awaited as `settle` does, the write's own error or `Ok` when it ends first, and otherwise
     /// [`ExecuteError::SessionClosed`]. MySQL kills any statement with `KILL QUERY` and returns
     /// `StoppedAtDrainCap`; SQLite and DuckDB return the same for a write the cap
     /// stopped, and [`ExecuteError::SessionClosed`] when it does not stop, its fate unknown.
