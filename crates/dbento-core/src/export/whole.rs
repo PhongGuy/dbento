@@ -488,10 +488,18 @@ async fn pump(
         return Err(ExportError::Refused(ExportRefusal::ObjectRead));
     }
     // DuckDB settings outlive the re-run's rolled-back transaction, so no statement that
-    // changes the session runs at all.
+    // changes the session runs at all; and preparing a text runs all but its last statement,
+    // so they are counted as DuckDB counts them.
     #[cfg(feature = "duckdb")]
-    if session.engine() == Engine::Duckdb && crate::duckdb::changes_session(sql) {
-        return Err(ExportError::Refused(ExportRefusal::NoColumns));
+    let duck = (session.engine() == Engine::Duckdb).then(|| crate::duckdb::rerun(sql));
+    #[cfg(feature = "duckdb")]
+    if let Some(duck) = duck {
+        if duck.statements > 1 {
+            return Err(ExportError::Refused(ExportRefusal::NotOneStatement));
+        }
+        if duck.lead == crate::duckdb::Lead::Session {
+            return Err(ExportError::Refused(ExportRefusal::NoColumns));
+        }
     }
     let binds = matches!(session.engine(), Engine::Postgres | Engine::Sqlite);
     let mut script = session.read_only_script(sql, mode, params);
@@ -511,6 +519,12 @@ async fn pump(
     }
     if class.writes == Writes::Yes {
         return Err(ExportError::Refused(ExportRefusal::Writes));
+    }
+    // A read-only transaction still lets DuckDB write files and change settings, so a statement
+    // that is not a query by its first word is never tried.
+    #[cfg(feature = "duckdb")]
+    if duck.is_some_and(|d| d.lead == crate::duckdb::Lead::Other) {
+        return Err(ExportError::Refused(ExportRefusal::NoColumns));
     }
     // A gated store's ACL may admit a command Dbento cannot classify; the export never runs one.
     if class.writes == Writes::Unknown && matches!(mode, ReadOnlyMode::Gated) {
