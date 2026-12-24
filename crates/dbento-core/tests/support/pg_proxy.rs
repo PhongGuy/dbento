@@ -58,3 +58,34 @@ pub async fn proxied_fixture() -> PgFixture {
     route_through(&mut fx, local);
     fx
 }
+
+/// What a proxy does with the cancel connections that follow the session's.
+#[derive(Debug, Clone, Copy)]
+pub enum Cancels {
+    /// Accepts them and never answers, nor passes them on.
+    Swallowed,
+    /// Refuses them, since nothing listens any more.
+    Refused,
+}
+
+/// A Postgres fixture whose connection `pg` goes through a proxy that treats every later
+/// connection as `cancels` says. It serves one session.
+pub async fn uncancellable_fixture(cancels: Cancels) -> PgFixture {
+    let mut fx = pg_fixture("").await;
+    let (host, port) = (fx.db.host().to_owned(), fx.db.port());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut client, _) = listener.accept().await.unwrap();
+        let mut server = TcpStream::connect((host, port)).await.unwrap();
+        tokio::spawn(async move {
+            let _ = copy_bidirectional(&mut client, &mut server).await;
+        });
+        let mut held = Vec::new();
+        while let Cancels::Swallowed = cancels {
+            held.push(listener.accept().await);
+        }
+    });
+    route_through(&mut fx, local);
+    fx
+}

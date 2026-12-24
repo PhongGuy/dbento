@@ -428,6 +428,29 @@ impl PgCancel {
     /// A no-op once that runtime has shut down: the spawned task is dropped unrun.
     pub(crate) fn cancel(&self) {
         self.requested.store(true, Ordering::SeqCst);
+        self.send(None);
+    }
+
+    /// Cancels a dropped bare lookup, and tells where the cancel ended up. No statement of the
+    /// user's is meant, so none reads its 57014 as a cancel of its own.
+    fn cancel_bare(&self) -> watch::Receiver<Option<Landing>> {
+        let (tell, landing) = watch::channel(None);
+        self.send(Some(tell));
+        landing
+    }
+
+    /// Whether a cancel's `Landing` can be known: tokio-postgres's own request, which a Unix
+    /// socket under Rustls and a missing target fall back to, returns after the write.
+    fn sees_landing(&self) -> bool {
+        match (&self.connector, &self.target) {
+            (_, None) => false,
+            #[cfg(unix)]
+            (Connector::Rustls(_), Some(CancelTarget::Unix(_))) => false,
+            (Connector::Plain | Connector::Rustls(_), Some(_)) => true,
+        }
+    }
+
+    fn send(&self, tell: Option<watch::Sender<Option<Landing>>>) {
         // The cancel request opens its own connection, so it runs on the session's runtime.
         let (token, connector, target) = (
             self.token.clone(),
@@ -435,7 +458,16 @@ impl PgCancel {
             self.target.clone(),
         );
         let task = self.runtime.spawn(async move {
-            let _ = tokio::time::timeout(CANCEL_WAIT, send_cancel(token, connector, target)).await;
+            let sent = AtomicBool::new(false);
+            let send = send_cancel(token, connector, target, &sent);
+            let landing = match tokio::time::timeout(CANCEL_WAIT, send).await {
+                Ok(landing) => landing,
+                Err(_) if sent.load(Ordering::SeqCst) => Landing::Unknown,
+                Err(_) => Landing::NotSent,
+            };
+            if let Some(tell) = tell {
+                tell.send_replace(Some(landing));
+            }
         });
         self.inflight
             .lock()
@@ -460,67 +492,91 @@ impl PgCancel {
     }
 }
 
+/// Where a cancel request ended up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Landing {
+    /// It never left, so it can hit nothing.
+    NotSent,
+    /// The server has signalled the backend.
+    Landed,
+    /// It was sent and may still arrive.
+    Unknown,
+}
+
 /// Sends one cancel request and, where the stream can be wrapped, returns only once the
 /// server has hung up. A Unix socket under Rustls, or no target, falls back to tokio-postgres's
 /// own request, which returns after the write. An SSH or proxy target only ever goes through
-/// its route, and an SSH one does nothing once the link is gone. Errors are ignored: the
-/// statement runs on.
-async fn send_cancel(token: CancelToken, connector: Connector, target: Option<CancelTarget>) {
-    let _ = match (connector, target) {
+/// its route, and an SSH one does nothing once the link is gone. A failure leaves the statement
+/// running. `sent` is set once the request may have left.
+async fn send_cancel(
+    token: CancelToken,
+    connector: Connector,
+    target: Option<CancelTarget>,
+    sent: &AtomicBool,
+) -> Landing {
+    match (connector, target) {
         (connector, Some(CancelTarget::Ssh { link, host, port })) => {
-            let Some(link) = link.upgrade() else { return };
-            let Ok(s) = link.channel(&host, port).await else {
-                return;
+            let Some(link) = link.upgrade() else {
+                return Landing::NotSent;
             };
-            cancel_over(&token, connector, s, &host).await
+            let Ok(s) = link.channel(&host, port).await else {
+                return Landing::NotSent;
+            };
+            cancel_over(&token, connector, s, &host, sent).await
         }
         (connector, Some(CancelTarget::Proxy { route, host, port })) => {
             let Ok(s) = route.connect(&host, port).await else {
-                return;
+                return Landing::NotSent;
             };
-            cancel_over(&token, connector, s, &host).await
+            cancel_over(&token, connector, s, &host, sent).await
         }
-        (Connector::Plain, Some(CancelTarget::Tcp { host, port })) => {
-            match TcpStream::connect((host.as_str(), port)).await {
-                Ok(s) => token.cancel_query_raw(UntilEof::new(s), NoTls).await,
-                Err(_) => return,
-            }
+        (connector, Some(CancelTarget::Tcp { host, port })) => {
+            let Ok(s) = TcpStream::connect((host.as_str(), port)).await else {
+                return Landing::NotSent;
+            };
+            cancel_over(&token, connector, s, &host, sent).await
         }
         #[cfg(unix)]
-        (Connector::Plain, Some(CancelTarget::Unix(path))) => match UnixStream::connect(path).await
-        {
-            Ok(s) => token.cancel_query_raw(UntilEof::new(s), NoTls).await,
-            Err(_) => return,
-        },
-        (Connector::Rustls(mut tls), Some(CancelTarget::Tcp { host, port })) => {
-            let Ok(s) = TcpStream::connect((host.as_str(), port)).await else {
-                return;
+        (Connector::Plain, Some(CancelTarget::Unix(path))) => {
+            let Ok(s) = UnixStream::connect(path).await else {
+                return Landing::NotSent;
             };
-            let Ok(connect) =
-                MakeTlsConnect::<UntilEof<TcpStream>>::make_tls_connect(&mut tls, &host);
-            token.cancel_query_raw(UntilEof::new(s), connect).await
+            cancel_over(&token, Connector::Plain, s, "", sent).await
         }
-        (Connector::Plain, None) => token.cancel_query(NoTls).await,
-        (Connector::Rustls(tls), _) => token.cancel_query(tls).await,
-    };
+        (connector, _) => {
+            sent.store(true, Ordering::SeqCst);
+            let _ = match connector {
+                Connector::Plain => token.cancel_query(NoTls).await,
+                Connector::Rustls(tls) => token.cancel_query(tls).await,
+            };
+            Landing::Unknown
+        }
+    }
 }
 
-/// Sends the cancel over a stream a route opened, under TLS naming the database host.
+/// Sends the cancel over a stream that is already open, under TLS naming the database host.
 async fn cancel_over<S>(
     token: &CancelToken,
     connector: Connector,
     s: S,
     host: &str,
-) -> Result<(), tokio_postgres::Error>
+    sent: &AtomicBool,
+) -> Landing
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    match connector {
+    sent.store(true, Ordering::SeqCst);
+    let sent = match connector {
         Connector::Plain => token.cancel_query_raw(UntilEof::new(s), NoTls).await,
         Connector::Rustls(mut tls) => {
             let Ok(connect) = MakeTlsConnect::<UntilEof<S>>::make_tls_connect(&mut tls, host);
             token.cancel_query_raw(UntilEof::new(s), connect).await
         }
+    };
+    if sent.is_ok() {
+        Landing::Landed
+    } else {
+        Landing::Unknown
     }
 }
 
@@ -628,9 +684,10 @@ struct Owed {
     /// The block whose close was sent and is not answered yet, so the client may still report the
     /// block as open.
     closing: Block,
-    /// An explain's or a lookup's request was sent and may still run: it is cancelled before
-    /// the close.
-    request_running: bool,
+    /// An explain's or a lookup's request was sent and may still run.
+    request: Request,
+    /// Where the cancel of a dropped bare lookup ended up, kept until the session has acted on it.
+    bare_cancel: Option<watch::Receiver<Option<Landing>>>,
     /// The unread rest of a truncated or dropped result. Kept rather than dropped, since
     /// tokio-postgres would drain a dropped stream where no cap reaches it.
     leftover: Option<Box<Unread>>,
@@ -639,6 +696,17 @@ struct Owed {
     unreported: Option<Kept>,
     /// Set once a cut under `OnTruncate::Close` has ended the session.
     cut: Cut,
+}
+
+/// A request of the session's own that may still run, and what stopping it takes.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Request {
+    #[default]
+    None,
+    /// In a block of the session's own, whose close absorbs a cancel that comes late.
+    Wrapped,
+    /// A lookup outside any block, so a late cancel would hit whatever runs next.
+    Bare,
 }
 
 /// A cut under `OnTruncate::Close`, and whether the statement it ended may have written.
@@ -915,14 +983,58 @@ async fn settle_quietly(
 }
 
 /// Stops the request of a dropped explain or lookup, if one may still run, and lets the cancel
-/// land. Dropped midway, the request still counts as running.
+/// land. Dropped midway, a wrapped request still counts as running; a bare one's cancel is
+/// remembered in `Owed::bare_cancel` and never sent again.
 async fn stop_request(owed: &SharedOwed, cancel: &PgCancel) {
-    let running = lock(owed).request_running;
-    if running {
+    let request = {
+        let mut o = lock(owed);
+        if o.request == Request::Bare {
+            o.request = Request::None;
+            o.bare_cancel = Some(cancel.cancel_bare());
+        }
+        o.request
+    };
+    if request == Request::Wrapped {
         cancel.cancel();
         cancel.spend().await;
-        lock(owed).request_running = false;
+        lock(owed).request = Request::None;
     }
+}
+
+/// Makes sure a dropped bare lookup's cancel can reach nothing that follows, or closes the
+/// session. Dropped midway, the next settle starts over.
+async fn fence_bare_cancel(
+    client: &Client,
+    owed: &SharedOwed,
+    abort: &AbortHandle,
+    cancel: &PgCancel,
+) -> Result<(), ExecuteError> {
+    let Some(mut told) = lock(owed).bare_cancel.clone() else {
+        return Ok(());
+    };
+    // A sender that is gone without an answer took its runtime with it.
+    let landing = told.wait_for(Option::is_some).await;
+    let landing = landing.map_or(Landing::Unknown, |l| l.unwrap_or(Landing::Unknown));
+    let harmless = match landing {
+        Landing::NotSent => true,
+        // The signal is with the backend, which drops it by the time it has answered this. It
+        // may answer with the cancel itself.
+        Landing::Landed => {
+            let fence = client.batch_execute("");
+            match tokio::time::timeout(cancel.drain_cap, fence).await {
+                Ok(Ok(())) => true,
+                Ok(Err(e)) => e.code().is_some_and(|c| c.code() == "57014"),
+                Err(_) => false,
+            }
+        }
+        Landing::Unknown => false,
+    };
+    if !harmless {
+        abort.abort();
+        return Err(ExecuteError::SessionClosed);
+    }
+    lock(owed).bare_cancel = None;
+    Ok(())
 }
 
 async fn settle_owed(
@@ -949,6 +1061,7 @@ async fn settle_owed(
     // next one; each part is cleared only once its work is done.
     let mut lent = Lent::take(owed);
     stop_request(owed, cancel).await;
+    fence_bare_cancel(client, owed, abort, cancel).await?;
     let mut drain_error = None;
     if let Some(unread) = lent.unread.as_deref_mut() {
         // An unanswered read is stopped before its reply is read when that fails no block of
@@ -1356,7 +1469,7 @@ impl Drop for OrphanGuard {
     fn drop(&mut self) {
         let (running, leftover) = {
             let mut o = lock(&self.owed);
-            (o.request_running, o.leftover.take())
+            (o.request != Request::None, o.leftover.take())
         };
         // A dropped lookup or explain may wait on a lock, and its backend would wait with it.
         if running {
@@ -2035,6 +2148,7 @@ impl Driver for PgDriver {
         // stopped only once the server confirms it.
         let mut own = None;
         // A dropped lookup may wait on a lock, and the connection only ends after its answer.
+        // Nothing of the user's follows, so it does not matter where a bare lookup's cancel lands.
         stop_request(&owed, &cancel).await;
         // Declared after `_orphans`, so it drops first: a close dropped midway puts the result
         // back before the guard looks for it and stops it under the cap.
@@ -2205,7 +2319,9 @@ impl PgDriver {
             TxnState::Open | TxnState::Failed => return Err(TxnError::AlreadyOpen),
             TxnState::Unknown => return Err(ExecuteError::SessionClosed.into()),
         }
-        let sent = self.client.batch_execute("BEGIN").await;
+        // Dropped, it is waited out by the next settle: a lookup that still took the session for
+        // idle would send its cancel into the user's transaction.
+        let sent = self.answered("BEGIN", Effect::None).await;
         Ok(self.txn_result(sent).await?)
     }
 
@@ -2357,12 +2473,13 @@ impl PgDriver {
             if self.read_only {
                 lock(&self.owed).block = Block::ReadOnly;
                 self.client.batch_execute("BEGIN READ ONLY").await?;
-                // Only in the wrapper: a cancel of a bare query could fail the user's block, so
-                // a dropped one is waited out.
-                lock(&self.owed).request_running = true;
+                lock(&self.owed).request = Request::Wrapped;
+            } else if block_state(&self.client) == TxnState::Idle && self.cancel.sees_landing() {
+                lock(&self.owed).request = Request::Bare;
             }
+            // In the user's block a cancel would fail it, so a dropped lookup is waited out there.
             let rows = self.client.query(sql, params).await;
-            lock(&self.owed).request_running = false;
+            lock(&self.owed).request = Request::None;
             rows
         }
         .await
@@ -2410,9 +2527,9 @@ impl PgDriver {
         let result = async {
             self.client.batch_execute(open).await?;
             // Only from here on: a cancel that hit the SAVEPOINT would fail the user's block.
-            lock(&self.owed).request_running = true;
+            lock(&self.owed).request = Request::Wrapped;
             let rows = self.client.query(sql, params).await;
-            lock(&self.owed).request_running = false;
+            lock(&self.owed).request = Request::None;
             rows
         }
         .await
@@ -2478,9 +2595,9 @@ impl PgDriver {
             // A cancel that came during the open was aimed at this explain: the request never runs.
             Ok(()) if self.cancel.requested.load(Ordering::SeqCst) => Err(ExecuteError::Cancelled),
             Ok(()) => {
-                lock(&self.owed).request_running = true;
+                lock(&self.owed).request = Request::Wrapped;
                 let sent = self.client.simple_query(sql).await;
-                lock(&self.owed).request_running = false;
+                lock(&self.owed).request = Request::None;
                 sent.map_err(|e| execute_error(e, &self.cancel, Some(sql)))
                     .and_then(|messages| first_cell(&messages))
             }

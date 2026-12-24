@@ -93,6 +93,7 @@ mod postgres {
     use super::*;
     use std::future::Future;
 
+    use crate::support::pg_proxy::{Cancels, proxied_fixture, uncancellable_fixture};
     use crate::support::{PgFixture, collect, named, pg_fixture, values as bind};
     use dbento_core::{
         Engine, ExplainMode, OnTruncate, SessionOptions, TxnError, TxnState, explain_request,
@@ -144,7 +145,11 @@ mod postgres {
     /// Creates `t(k, v)`, runs `lock` on a holder connection and opens a session with `opts`.
     /// Nothing is abandoned and the holder stays open.
     async fn behind_a_holder(opts: SessionOptions, lock: &str) -> Held {
-        let fx = pg_fixture("").await;
+        behind_a_holder_on(pg_fixture("").await, opts, lock).await
+    }
+
+    /// `behind_a_holder` with the session on `fx`.
+    async fn behind_a_holder_on(fx: PgFixture, opts: SessionOptions, lock: &str) -> Held {
         let holder = fx.db.admin().await;
         holder
             .batch_execute("CREATE TABLE t(k int PRIMARY KEY, v text)")
@@ -1503,6 +1508,11 @@ mod postgres {
     const HOLD_CONSTRAINTS: &str =
         "BEGIN; LOCK TABLE pg_catalog.pg_constraint IN ACCESS EXCLUSIVE MODE";
 
+    /// The holder's lock on the catalogs of column defaults and dependencies. `columns` reads the
+    /// first; a backend that starts reads neither, even when it has to rebuild its catalog cache.
+    const HOLD_CATALOGS: &str =
+        "BEGIN; LOCK TABLE pg_catalog.pg_depend, pg_catalog.pg_attrdef IN ACCESS EXCLUSIVE MODE";
+
     /// How far a lookup of `t`'s objects gets before its future is dropped.
     #[derive(Debug, Clone, Copy)]
     enum LookupDrop {
@@ -1726,11 +1736,11 @@ mod postgres {
         .await;
     }
 
-    /// Drops a lookup of `t`'s foreign keys while it waits on the holder, who keeps its lock.
+    /// Drops a lookup of `t`'s columns while it waits on the holder, who keeps its lock.
     async fn drop_a_bare_lookup(held: &mut Held) {
-        held.holder.batch_execute(HOLD_CONSTRAINTS).await.unwrap();
+        held.holder.batch_execute(HOLD_CATALOGS).await.unwrap();
         let t = dbento_core::RelationRef::new("public", "t");
-        let r = tokio::time::timeout(Duration::from_millis(500), held.s.foreign_keys(&t)).await;
+        let r = tokio::time::timeout(Duration::from_millis(500), held.s.columns(&t)).await;
         assert!(r.is_err(), "the lookup answered: {r:?}");
         assert!(
             waiting_on_a_lock(&held.fx, &held.pid).await,
@@ -1787,6 +1797,130 @@ mod postgres {
                 .expect("commit returns")
                 .unwrap();
             assert_eq!(values(&held.fx).await.as_deref(), Some("before,after"));
+            closed(held.s).await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_dropped_bare_lookup_does_not_hold_up_the_next_write() {
+        bounded(async {
+            let mut held = behind_a_holder(SessionOptions::default(), "SELECT 1").await;
+            drop_a_bare_lookup(&mut held).await;
+            run_all(&mut held.s, "INSERT INTO t VALUES (1, 'after')", "outside").await;
+            assert_eq!(values(&held.fx).await.as_deref(), Some("after"));
+            assert_eq!(held.s.transaction_state(), TxnState::Idle);
+            closed(held.s).await.unwrap();
+        })
+        .await;
+    }
+
+    // Under the drain cap, so it is the cancel and not the cap that ends the wait.
+    #[tokio::test]
+    async fn closing_a_writable_session_does_not_wait_for_a_dropped_bare_lookup() {
+        bounded(async {
+            let mut held = behind_a_holder(SessionOptions::default(), "SELECT 1").await;
+            drop_a_bare_lookup(&mut held).await;
+            let r = tokio::time::timeout(Duration::from_secs(5), held.s.close()).await;
+            assert!(matches!(r, Ok(Ok(()))), "{r:?}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_settle_dropped_while_it_cancels_a_bare_lookup_leaves_the_session_usable() {
+        bounded(async {
+            let fx = proxied_fixture().await;
+            let mut held = behind_a_holder_on(fx, SessionOptions::default(), "SELECT 1").await;
+            drop_a_bare_lookup(&mut held).await;
+            dropped_settle(&mut held.s, Duration::from_millis(20)).await;
+            settled(&mut held.s).await.unwrap();
+            let sql = "BEGIN; INSERT INTO t VALUES (1, 'after'); SELECT pg_sleep(0.5); COMMIT";
+            run_all(&mut held.s, sql, "later").await;
+            assert_eq!(values(&held.fx).await.as_deref(), Some("after"));
+            closed(held.s).await.unwrap();
+        })
+        .await;
+    }
+
+    // Where the cancel went is unknown, so it could still land on whatever ran next.
+    #[tokio::test]
+    async fn a_bare_lookups_cancel_that_is_never_answered_ends_the_session() {
+        bounded(async {
+            let fx = uncancellable_fixture(Cancels::Swallowed).await;
+            let mut held = behind_a_holder_on(fx, SessionOptions::default(), "SELECT 1").await;
+            drop_a_bare_lookup(&mut held).await;
+            // Dropped midway first, so the outcome has to outlive the settle that asked for it.
+            dropped_settle(&mut held.s, Duration::from_millis(100)).await;
+            let r = tokio::time::timeout(Duration::from_secs(5), held.s.settle()).await;
+            assert!(matches!(r, Ok(Err(ExecuteError::SessionClosed))), "{r:?}");
+            let again = settled(&mut held.s).await;
+            assert!(
+                matches!(again, Err(ExecuteError::SessionClosed)),
+                "{again:?}"
+            );
+            closed(held.s).await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_bare_lookups_cancel_that_was_never_sent_keeps_the_session() {
+        bounded(async {
+            let fx = uncancellable_fixture(Cancels::Refused).await;
+            let mut held = behind_a_holder_on(fx, SessionOptions::default(), "SELECT 1").await;
+            run_all(&mut held.s, "CREATE TEMP TABLE mine(k int)", "before").await;
+            drop_a_bare_lookup(&mut held).await;
+            let r = tokio::time::timeout(Duration::from_secs(5), held.s.settle()).await;
+            assert!(matches!(r, Ok(Ok(()))), "{r:?}");
+            held.holder.batch_execute("ROLLBACK").await.unwrap();
+            run_all(&mut held.s, "INSERT INTO mine VALUES (1)", "after").await;
+            closed(held.s).await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_bare_lookups_late_cancel_never_reaches_the_users_transaction() {
+        bounded(async {
+            let fx = proxied_fixture().await;
+            let mut held = behind_a_holder_on(fx, SessionOptions::default(), "SELECT 1").await;
+            for round in 0..10 {
+                drop_a_bare_lookup(&mut held).await;
+                held.holder.batch_execute("ROLLBACK").await.unwrap();
+                let sql = format!(
+                    "BEGIN; INSERT INTO t VALUES ({round}, 'x'); SELECT pg_sleep(0.5); COMMIT"
+                );
+                run_all(&mut held.s, &sql, &format!("round {round}")).await;
+            }
+            let saved = held.fx.db.scalar("SELECT count(*)::text FROM t").await;
+            assert_eq!(saved.as_deref(), Some("10"));
+            closed(held.s).await.unwrap();
+        })
+        .await;
+    }
+
+    // The dropped BEGIN opens the user's block after the client last heard that none was open.
+    #[tokio::test]
+    async fn a_bare_lookup_behind_a_dropped_begin_does_not_fail_the_transaction() {
+        bounded(async {
+            let mut held = behind_a_holder(SessionOptions::default(), "SELECT 1").await;
+            held.holder.batch_execute(HOLD_CATALOGS).await.unwrap();
+            let t = dbento_core::RelationRef::new("public", "t");
+            let begun = polled_once(held.s.begin()).await;
+            assert!(begun.is_pending(), "the BEGIN answered on its first poll");
+            // Nothing is awaited in between, so the lookup is sent before the BEGIN is answered.
+            let r = tokio::time::timeout(Duration::from_millis(500), held.s.columns(&t)).await;
+            assert!(r.is_err(), "the lookup answered: {r:?}");
+            let (r, ()) = tokio::join!(settled(&mut held.s), async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                held.holder.batch_execute("ROLLBACK").await.unwrap();
+            });
+            r.unwrap();
+            run_all(&mut held.s, "INSERT INTO t VALUES (1, 'mine')", "inside").await;
+            assert_eq!(held.s.transaction_state(), TxnState::Open);
+            held.s.commit().await.unwrap();
+            assert_eq!(values(&held.fx).await.as_deref(), Some("mine"));
             closed(held.s).await.unwrap();
         })
         .await;
@@ -1913,12 +2047,11 @@ mod postgres {
     #[tokio::test]
     async fn dropping_the_session_after_a_dropped_lookup_stops_it() {
         bounded(async {
-            for bare in [false, true] {
-                let opts = if bare {
-                    read_only()
-                } else {
-                    SessionOptions::default()
-                };
+            for (bare, opts) in [
+                (false, SessionOptions::default()),
+                (true, read_only()),
+                (true, SessionOptions::default()),
+            ] {
                 let mut held = behind_a_holder(opts, "SELECT 1").await;
                 if bare {
                     drop_a_bare_lookup(&mut held).await;
