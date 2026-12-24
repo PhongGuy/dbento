@@ -1,14 +1,36 @@
-//! Write detection for DuckDB: the Postgres parser first, DuckDB's own keywords after.
+//! Write detection for DuckDB: the text read as Postgres, made stricter by DuckDB's own tokens.
 
 use pg_query::protobuf::Token;
 
+use super::lex::{self, Lead, rerun};
 use crate::classify::{leading_keyword, pg_class_or_unread};
 use crate::parse_stack::NoTree;
 use crate::session::{Classification, Unguarded, Writes};
 
-/// pg_query when it parses the text; else the leading-keyword rules. Err only when the tree of
-/// the text was never read, so that nothing can be said about it.
+/// What running `sql` does. Err only when the tree of the text was never read, so that nothing
+/// can be said about it.
 pub(crate) fn duckdb_classification(sql: &str) -> Result<Classification, NoTree> {
+    let mut class = postgres_reading(sql)?;
+    let duck = lex::reading(sql);
+    // DuckDB's reading only ever adds, so nothing asked about today stops being asked about.
+    class.session_only = class.session_only
+        && (duck.writes == Writes::No
+            || duck.transaction_control
+            || rerun(sql).lead == Lead::Session);
+    // `Unknown` is kept: it says that the text could not be read, which stays true.
+    if class.writes == Writes::No {
+        class.writes = duck.writes;
+    }
+    for kind in duck.unguarded {
+        lex::add(&mut class.unguarded, kind);
+    }
+    class.transaction_control |= duck.transaction_control;
+    Ok(class)
+}
+
+/// pg_query when it parses the text; else the leading-keyword rules. Both miss what DuckDB
+/// alone reads as code, so this is never the whole answer.
+fn postgres_reading(sql: &str) -> Result<Classification, NoTree> {
     let keyword = leading_keyword(sql);
     let is = |words: &[&str]| words.iter().any(|w| w.eq_ignore_ascii_case(keyword));
     // Unknown means the parser rejects the text; DuckDB's own syntax lands there.
@@ -131,13 +153,17 @@ pub(crate) fn duckdb_has_returning(sql: &str) -> bool {
     })
 }
 
-/// SET, RESET or USE as the leading keyword.
+/// SET, RESET or USE as the leading keyword, or as DuckDB's first word.
 pub(crate) fn duckdb_sets_session(sql: &str) -> bool {
     let keyword = leading_keyword(sql);
     ["SET", "RESET", "USE"]
         .iter()
         .any(|w| w.eq_ignore_ascii_case(keyword))
+        || lex::sets_session(sql)
 }
+
+#[cfg(test)]
+mod widening;
 
 #[cfg(test)]
 mod tests {
