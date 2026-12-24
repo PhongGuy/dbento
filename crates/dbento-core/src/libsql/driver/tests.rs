@@ -217,6 +217,45 @@ async fn a_cut_read_outside_a_transaction_reports_its_rows_and_keeps_the_session
 }
 
 #[tokio::test]
+async fn a_cut_read_says_whether_its_columns_came() {
+    for held in [false, true] {
+        let whole = [&head("c9"), BEGIN];
+        let cut = chunked(&whole[..1], false);
+        let (_server, mut s) = answering(at_once(cut), held).await;
+        let mut script = s.script("SELECT x FROM t");
+        let p = script.next().await.unwrap().unwrap();
+        let end = p.execute(Limits::default()).await.map(|_| ());
+        assert!(
+            matches!(
+                end,
+                Err(ExecuteError::IncompleteResult {
+                    rows_delivered: 0,
+                    began: false
+                })
+            ),
+            "held {held}, before its columns: {end:?}"
+        );
+
+        let cut = chunked(&whole, false);
+        let (_server, mut s) = answering(at_once(cut), held).await;
+        let mut script = s.script("SELECT x FROM t");
+        let p = script.next().await.unwrap().unwrap();
+        let mut stream = p.execute(Limits::default()).await.unwrap();
+        let end = stream.next_batch().await.map(|_| ());
+        assert!(
+            matches!(
+                end,
+                Err(ExecuteError::IncompleteResult {
+                    rows_delivered: 0,
+                    began: true
+                })
+            ),
+            "held {held}, after its columns: {end:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_write_cut_before_it_began_ends_the_session() {
     let cut = chunked(&[head("c1").as_str()], false);
     let server = routed(hrana(vec![cut], Vec::new())).await;
