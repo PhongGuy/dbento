@@ -1,8 +1,11 @@
-//! DuckDB's own reading of a text: how many statements it holds and what the first one is.
+//! DuckDB's own reading of a text: how many statements it holds, what they do, and what the
+//! first one is.
 //!
-//! The tokens come from `duck_lex`; this half judges what running them again would do.
+//! The tokens come from `duck_lex`; this half judges what running them, or running them again,
+//! would do.
 
 use crate::duck_lex::{Token, Tokens, strip_unicode_spaces};
+use crate::session::{Unguarded, Writes};
 
 /// What a statement does when it is run again, told from its first word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,12 +129,285 @@ fn explained(mut tokens: Tokens<'_>) -> Lead {
 }
 
 fn has_pivot(mut tokens: Tokens<'_>) -> bool {
-    tokens.any(|t| t.is_word(&["PIVOT", "PIVOT_WIDER"]))
+    tokens.any(is_pivot)
+}
+
+fn is_pivot(token: Token<'_>) -> bool {
+    token.is_word(&["PIVOT", "PIVOT_WIDER"])
 }
 
 /// Whether `sql` holds a PIVOT, whose source runs while the statement is only prepared.
 pub(crate) fn pivots(sql: &str) -> bool {
     has_pivot(Tokens::new(&strip_unicode_spaces(sql)))
+}
+
+/// What DuckDB's own tokens say a text does.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Reading {
+    /// `Yes` when a verb that writes data runs, `Unknown` when the text is not known to read.
+    pub writes: Writes,
+    /// Each kind of unguarded change that runs, once.
+    pub unguarded: Vec<Unguarded>,
+    /// The statement itself begins or ends a transaction.
+    pub transaction_control: bool,
+}
+
+/// Reads what `sql` does as DuckDB would run it. A verb counts only where a statement starts;
+/// anywhere else it is a name.
+pub(crate) fn reading(sql: &str) -> Reading {
+    let text = strip_unicode_spaces(sql);
+    let mut scan = Scan::default();
+    let mut tokens = Tokens::new(&text);
+    while let Some(token) = tokens.next() {
+        scan.take(token, &mut tokens);
+    }
+    scan.end_statement();
+    let first = Tokens::new(&text).find(|t| *t != Token::Symbol(b';'));
+    let writes = if scan.writes {
+        Writes::Yes
+    } else if first.is_some() && lead(Tokens::new(&text)) != Lead::Reads {
+        Writes::Unknown
+    } else {
+        Writes::No
+    };
+    Reading {
+        writes,
+        unguarded: scan.unguarded,
+        transaction_control: scan.transaction_control,
+    }
+}
+
+/// Where a bracket's content, or the text outside all of them, stands.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum At {
+    /// The next token starts a statement.
+    #[default]
+    Start,
+    /// Just inside a bracket that is no CTE's body, where only a WITH leads to a statement.
+    Bracket,
+    /// In a PREPARE, before the AS its statement follows.
+    Prepare,
+    /// Among the CTEs of a WITH.
+    With,
+    /// After a closing parenthesis among them: the statement starts here unless they go on.
+    AfterCte,
+    /// Inside a statement, where a verb is a name.
+    Within,
+}
+
+/// What one bracket holds so far.
+#[derive(Clone, Copy, Default)]
+struct Frame {
+    at: At,
+    /// Under a plain EXPLAIN, so what runs here does so only for a PIVOT.
+    explained: bool,
+    /// The plain EXPLAIN is of this very statement, which even a PIVOT leaves unrun.
+    idle: bool,
+    /// Under a PREPARE of this frame, so its verb is not the one that runs now.
+    prepared: bool,
+    /// The UPDATE or DELETE whose WHERE has not been seen.
+    open: Option<Unguarded>,
+}
+
+/// What the token before says about the one after it.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Before {
+    #[default]
+    Other,
+    /// `.` or `$`, which make any word a name.
+    Name,
+    /// The keyword AS, which makes a WHERE a name and may open a CTE's body.
+    As,
+    /// NOT or MATERIALIZED on the way from AS to a CTE's body.
+    Materialized,
+}
+
+/// The findings of a statement that count only once a PIVOT is seen in it.
+#[derive(Default)]
+struct Explained {
+    pivot: bool,
+    writes: bool,
+    unguarded: Vec<Unguarded>,
+}
+
+/// One pass over the tokens, with the open brackets on an explicit stack.
+#[derive(Default)]
+struct Scan {
+    base: Frame,
+    nested: Vec<Frame>,
+    before: Before,
+    explained: Explained,
+    writes: bool,
+    unguarded: Vec<Unguarded>,
+    transaction_control: bool,
+}
+
+impl Scan {
+    fn take(&mut self, token: Token<'_>, rest: &mut Tokens<'_>) {
+        if token == Token::Symbol(b';') {
+            self.end_statement();
+            return;
+        }
+        let before = std::mem::take(&mut self.before);
+        // A word after a dot or a dollar is a name, whatever it spells.
+        let is = |words: &[&str]| before != Before::Name && token.is_word(words);
+        self.explained.pivot |= is_pivot(token);
+        let at = self.top().at;
+        match at {
+            At::AfterCte if token == Token::Symbol(b',') || is(&["AS", "USING"]) => {
+                self.top().at = At::With;
+            }
+            At::Start | At::AfterCte => self.start(token, rest),
+            At::Bracket if is(&["WITH"]) => self.top().at = At::With,
+            At::Bracket => self.top().at = At::Within,
+            At::Prepare if is(&["AS"]) => self.top().at = At::Start,
+            At::Within if before != Before::As && is(&["WHERE"]) => self.top().open = None,
+            At::Within if before != Before::As && is(&["RETURNING"]) => self.close_verb(),
+            At::Prepare | At::With | At::Within => {}
+        }
+        self.before = match token {
+            Token::Symbol(b'(' | b'[' | b'{') => {
+                let body = token == Token::Symbol(b'(')
+                    && matches!(before, Before::As | Before::Materialized);
+                self.push(body);
+                Before::Other
+            }
+            Token::Symbol(b')' | b']' | b'}') => {
+                self.pop(token == Token::Symbol(b')'));
+                Before::Other
+            }
+            Token::Symbol(b'.' | b'$') => Before::Name,
+            Token::Word(_) if is(&["AS"]) => Before::As,
+            Token::Word(_)
+                if matches!(before, Before::As | Before::Materialized)
+                    && is(&["NOT", "MATERIALIZED"]) =>
+            {
+                Before::Materialized
+            }
+            Token::Symbol(_) | Token::Word(_) | Token::Quoted(_) | Token::Literal => Before::Other,
+        };
+    }
+
+    fn top(&mut self) -> &mut Frame {
+        self.nested.last_mut().unwrap_or(&mut self.base)
+    }
+
+    /// Reads the token a statement starts with; an EXPLAIN takes its options from `rest`.
+    fn start(&mut self, token: Token<'_>, rest: &mut Tokens<'_>) {
+        let outer = self.nested.is_empty();
+        let frame = self.top();
+        frame.at = At::Within;
+        if token.is_word(&["EXPLAIN"]) {
+            let plain = !analyzes(rest);
+            frame.explained |= plain;
+            frame.idle |= plain;
+            frame.at = At::Start;
+        } else if token.is_word(&["PREPARE"]) {
+            frame.prepared = true;
+            frame.at = At::Prepare;
+        } else if token.is_word(&["WITH"]) {
+            frame.at = At::With;
+        } else if frame.idle {
+            // Only explained, so whatever its verb is does not run.
+        } else if token.is_word(&["UPDATE"]) {
+            frame.open = Some(Unguarded::UpdateWithoutWhere);
+            self.wrote();
+        } else if token.is_word(&["DELETE"]) {
+            frame.open = Some(Unguarded::DeleteWithoutWhere);
+            self.wrote();
+        } else if token.is_word(&["TRUNCATE"]) {
+            self.wrote();
+            self.found(Unguarded::Truncate);
+        } else if token.is_word(&["DROP"]) {
+            self.wrote();
+            self.found(Unguarded::Drop);
+        } else if token.is_word(&["INSERT", "MERGE", "COPY"]) {
+            self.wrote();
+        } else if outer && !frame.prepared {
+            self.transaction_control |=
+                token.is_word(&["BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT"]);
+        }
+    }
+
+    /// Enters a bracket; a CTE's `body` starts a statement of its own.
+    fn push(&mut self, body: bool) {
+        let above = *self.top();
+        self.nested.push(Frame {
+            at: if body { At::Start } else { At::Bracket },
+            explained: above.explained,
+            idle: above.idle && !body,
+            prepared: false,
+            open: None,
+        });
+    }
+
+    /// Leaves a bracket, a `parenthesis` or not; a closer that nothing opened means nothing.
+    fn pop(&mut self, parenthesis: bool) {
+        if self.nested.is_empty() {
+            return;
+        }
+        self.close_verb();
+        self.nested.pop();
+        let frame = self.top();
+        if parenthesis && frame.at == At::With {
+            frame.at = At::AfterCte;
+        }
+    }
+
+    /// Nothing further can guard the verb of the innermost bracket.
+    fn close_verb(&mut self) {
+        if let Some(kind) = self.top().open.take() {
+            self.found(kind);
+        }
+    }
+
+    fn wrote(&mut self) {
+        if self.top().explained {
+            self.explained.writes = true;
+        } else {
+            self.writes = true;
+        }
+    }
+
+    fn found(&mut self, kind: Unguarded) {
+        if self.top().explained {
+            add(&mut self.explained.unguarded, kind);
+        } else {
+            add(&mut self.unguarded, kind);
+        }
+    }
+
+    /// Ends the statement whatever brackets it left open, and starts the next.
+    fn end_statement(&mut self) {
+        while !self.nested.is_empty() {
+            self.close_verb();
+            self.nested.pop();
+        }
+        self.close_verb();
+        let explained = std::mem::take(&mut self.explained);
+        if explained.pivot {
+            self.writes |= explained.writes;
+            for kind in explained.unguarded {
+                add(&mut self.unguarded, kind);
+            }
+        }
+        self.base = Frame::default();
+        self.before = Before::Other;
+    }
+}
+
+/// Adds `kind` unless it is there already.
+pub(super) fn add(kinds: &mut Vec<Unguarded>, kind: Unguarded) {
+    if !kinds.contains(&kind) {
+        kinds.push(kind);
+    }
+}
+
+/// Whether DuckDB's first word of `sql` is SET, RESET or USE.
+pub(crate) fn sets_session(sql: &str) -> bool {
+    Tokens::new(&strip_unicode_spaces(sql))
+        .find(|t| *t != Token::Symbol(b';'))
+        .is_some_and(|t| t.is_word(&["SET", "RESET", "USE"]))
 }
 
 /// What to explain to see what running a statement would do.
@@ -223,6 +499,9 @@ fn any_is(words: &[&str], text: &[u8]) -> bool {
         .iter()
         .any(|w| w.as_bytes().eq_ignore_ascii_case(text))
 }
+
+#[cfg(test)]
+mod reading_tests;
 
 #[cfg(test)]
 mod tests {

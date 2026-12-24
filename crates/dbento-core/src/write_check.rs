@@ -2,6 +2,7 @@
 
 use crate::Engine;
 use crate::classify::{leading_keyword, mysql_leading_keyword};
+use crate::duck_lex::{Token, Tokens, strip_unicode_spaces};
 use crate::session::{Classification, Writes};
 
 /// What to ask before a statement that may write runs on a connection that confirms writes.
@@ -44,11 +45,12 @@ pub fn write_question(
         | Engine::Sqlite
         | Engine::Mysql
         | Engine::Mssql
-        | Engine::Duckdb
         | Engine::Surrealdb
         | Engine::Libsql
         | Engine::Dynamodb
         | Engine::S3 => sql_label(engine, sql),
+        Engine::Duckdb if !duckdb_reads_keyword(sql) => STATEMENT.to_owned(),
+        Engine::Duckdb => sql_label(engine, sql),
         Engine::Redis => sql
             .split_whitespace()
             .next()
@@ -56,6 +58,13 @@ pub fn write_question(
         Engine::Mongodb => mongo_label(sql).to_owned(),
     };
     Some(WriteQuestion::new(label, unreadable))
+}
+
+/// Whether DuckDB reads the leading keyword of `sql` as the first word too. Its comments and
+/// spaces differ, so the keyword may be text that DuckDB skips.
+fn duckdb_reads_keyword(sql: &str) -> bool {
+    let text = strip_unicode_spaces(sql);
+    matches!(Tokens::new(&text).next(), Some(Token::Word(word)) if word == leading_keyword(sql).as_bytes())
 }
 
 /// The label when nothing names what runs.
