@@ -314,6 +314,93 @@ async fn a_failed_write_nobody_asked_for_after_the_loss_is_told_by_the_settle() 
     .await;
 }
 
+/// Cuts the SELECT of LET, SELECT, CREATE at its row limit, with the socket already lost and the
+/// CREATE's answer, `create`, unread behind it.
+async fn cut_at_the_loss(create: Vec<u8>) -> (Requests, mpsc::UnboundedSender<Ctl>) {
+    let frames = vec![begin(3), finished(0), value(1), finished(1), create];
+    let requests = session(frames, Then::HangUp).await;
+    let ctl = script(&requests, "LET $x = 1; SELECT * FROM big; CREATE a");
+    assert!(matches!(next(&ctl).await, Some(Ok(()))));
+    assert!(execute(&ctl, Limits::default()).await.is_ok());
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(matches!(next(&ctl).await, Some(Ok(()))), "the SELECT");
+    let limits = Limits {
+        max_rows: Some(0),
+        ..Limits::default()
+    };
+    let cut = execute(&ctl, limits).await;
+    assert!(cut.as_ref().is_ok_and(|o| o.truncated), "{cut:?}");
+    (requests, ctl)
+}
+
+#[tokio::test]
+async fn a_saved_write_behind_a_row_limit_is_told_before_the_end() {
+    within(async {
+        let (requests, ctl) = cut_at_the_loss(finished(2)).await;
+        let created = next(&ctl).await;
+        assert!(matches!(created, Some(Ok(()))), "the CREATE: {created:?}");
+        let created = execute(&ctl, Limits::default()).await;
+        assert!(created.is_ok(), "{created:?}");
+        let end = next(&ctl).await.expect("the end of the session");
+        assert!(quiet_end(&end), "{end:?}");
+        drop(ctl);
+        assert!(settle(&requests).await.is_ok(), "told twice");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_failed_write_behind_a_row_limit_is_told_before_the_end() {
+    within(async {
+        let (requests, ctl) = cut_at_the_loss(failed(2)).await;
+        let created = next(&ctl).await;
+        assert!(matches!(created, Some(Ok(()))), "the CREATE: {created:?}");
+        let created = execute(&ctl, Limits::default()).await;
+        assert!(early(&created), "{created:?}");
+        let end = next(&ctl).await.expect("the end of the session");
+        assert!(quiet_end(&end), "{end:?}");
+        drop(ctl);
+        assert!(settle(&requests).await.is_ok(), "told twice");
+    })
+    .await;
+}
+
+/// A caller content with the cut rows never asks for the CREATE, so its settle or close tells
+/// how that ended: its own error, or a plain end, since nothing is in doubt.
+#[tokio::test]
+async fn a_caller_who_stops_at_a_row_limit_hears_one_answer() {
+    within(async {
+        for closes in [false, true] {
+            let (requests, ctl) = cut_at_the_loss(failed(2)).await;
+            drop(ctl);
+            let told = settle_or_close(&requests, closes).await;
+            assert!(early(&told), "closes {closes}: {told:?}");
+            let (requests, ctl) = cut_at_the_loss(finished(2)).await;
+            drop(ctl);
+            let told = settle_or_close(&requests, closes).await;
+            assert!(quiet_end(&told), "closes {closes}: {told:?}");
+            if !closes {
+                assert!(settle(&requests).await.is_ok(), "told twice");
+            }
+        }
+    })
+    .await;
+}
+
+async fn settle_or_close(requests: &Requests, closes: bool) -> Result<(), ExecuteError> {
+    if !closes {
+        return settle(requests).await;
+    }
+    let (done, wait) = oneshot::channel();
+    assert!(requests.send(Request::Close { done }).is_ok());
+    wait.await.unwrap()
+}
+
+/// `r` is the error that [`failed`] scripts.
+fn early<T>(r: &Result<T, ExecuteError>) -> bool {
+    matches!(r, Err(ExecuteError::Database { message, .. }) if message.starts_with("early"))
+}
+
 /// The caller skips the CREATE and gives up its `next`, and the socket goes while it drains.
 #[tokio::test]
 async fn a_warning_whose_next_was_dropped_is_told_by_the_settle() {

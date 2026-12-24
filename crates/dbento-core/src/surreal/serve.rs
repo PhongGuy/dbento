@@ -1198,9 +1198,7 @@ impl Served {
                     self.read_past(run, Some(index)).await;
                 }
                 run.index += 1;
-                if self.rpc.ended().is_some() {
-                    return Cut::Over(After::Stop);
-                }
+                // Also on a lost socket: later answers may have arrived, and `Next` tells the end.
                 Cut::Over(After::Next)
             }
         }
