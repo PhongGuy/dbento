@@ -4,17 +4,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use dbento_core::{ExecuteError, Limits, Session, SessionOptions};
+use dbento_core::{ExecuteError, Limits, Script, Session, SessionOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy, copy_bidirectional};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 use crate::dropped_first_step::{
-    abandon, closed, division_by_zero, dropped_settle, duplicate_key, settled, until,
+    abandon, bounded, closed, division_by_zero, dropped_settle, duplicate_key, settled, until,
 };
 use crate::support::pg_proxy::{proxied_fixture, route_through};
-use crate::support::{PgFixture, pg_fixture, run};
+use crate::support::{PgFixture, named, pg_fixture, run, values};
 
 /// What the proxy does with the session's server bytes; it always keeps reading them.
 #[derive(Clone, Copy)]
@@ -27,6 +27,12 @@ enum Flow {
     /// with `end` closes the session's connection. Set it only while the server is silent.
     UpToError {
         end: bool,
+    },
+    /// Passes whole messages up to the next error and `ready` ReadyForQuery messages past it,
+    /// then acts as `Hold`.
+    PastError {
+        seen: bool,
+        ready: usize,
     },
     /// Passes what is held in `count` parts, one each `every`, then acts as `Open`.
     Slices {
@@ -121,6 +127,11 @@ async fn relay(mut server: OwnedReadHalf, mut client: OwnedWriteHalf, flow: watc
                 }
                 None => (0, false),
             },
+            Flow::PastError { seen, ready } => {
+                let (pass, next) = past_error(&held, seen, ready);
+                flow.send_replace(next);
+                (pass, false)
+            }
             Flow::Slices { every, count } if slice_due => {
                 flow.send_replace(match count {
                     0 | 1 => Flow::Open,
@@ -140,22 +151,41 @@ async fn relay(mut server: OwnedReadHalf, mut client: OwnedWriteHalf, flow: watc
     }
 }
 
+/// The tag of the message at `at` in `bytes` and where it ends, once it is there in full.
+fn message_at(bytes: &[u8], at: usize) -> Option<(u8, usize)> {
+    // A tag byte, then a length that counts itself but not the tag.
+    let head = bytes.get(at..at + 5)?;
+    let len = u32::from_be_bytes(head[1..].try_into().unwrap());
+    let next = at + 1 + usize::try_from(len).unwrap();
+    (next <= bytes.len()).then_some((head[0], next))
+}
+
 /// Where the first ErrorResponse in `bytes`, whole messages from the first byte on, ends.
 fn end_of_error(bytes: &[u8]) -> Option<usize> {
     let mut at = 0;
     loop {
-        // A tag byte, then a length that counts itself but not the tag.
-        let head = bytes.get(at..at + 5)?;
-        let len = u32::from_be_bytes(head[1..].try_into().unwrap());
-        let next = at + 1 + usize::try_from(len).unwrap();
-        if next > bytes.len() {
-            return None;
-        }
-        if head[0] == b'E' {
+        let (tag, next) = message_at(bytes, at)?;
+        if tag == b'E' {
             return Some(next);
         }
         at = next;
     }
+}
+
+/// How much of `bytes` `Flow::PastError` passes, and the flow that follows it.
+fn past_error(bytes: &[u8], mut seen: bool, mut ready: usize) -> (usize, Flow) {
+    let mut at = 0;
+    while let Some((tag, next)) = message_at(bytes, at) {
+        at = next;
+        if seen && tag == b'Z' {
+            ready -= 1;
+        }
+        seen |= tag == b'E';
+        if seen && ready == 0 {
+            return (at, Flow::Hold);
+        }
+    }
+    (at, Flow::PastError { seen, ready })
 }
 
 /// A Postgres fixture whose connection `pg` goes through a `Proxy`.
@@ -383,4 +413,162 @@ async fn a_stop_the_server_never_confirms_is_reported_as_closed() {
         waited >= Duration::from_millis(1500) && waited < Duration::from_secs(6),
         "gave up {waited:?} after the cancel"
     );
+}
+
+/// Whether `r` is Postgres's undefined column.
+fn undefined_column(r: &Result<(), ExecuteError>) -> bool {
+    matches!(r, Err(ExecuteError::Database { code, .. }) if code == "42703")
+}
+
+/// A read that fails to prepare on the table `t`.
+const BAD_READ: &str = "SELECT nope FROM t";
+
+/// `drop_a_failed_next` for a script of `sql`.
+async fn drop_a_failed_prepare(proxy: &Proxy, s: &mut Session, sql: &str, ready: usize) {
+    drop_a_failed_next(proxy, s.script(sql), ready).await;
+}
+
+/// Drops `Script::next` once it has read why its statement failed to prepare and waits for what
+/// the proxy holds from `ready` ReadyForQuery messages past that error on.
+async fn drop_a_failed_next(proxy: &Proxy, mut script: Script<'_>, ready: usize) {
+    proxy
+        .flow
+        .send_replace(Flow::PastError { seen: false, ready });
+    let next = tokio::time::timeout(Duration::from_millis(500), script.next()).await;
+    assert!(next.is_err(), "the prepare answered through the hold");
+    drop(next);
+    drop(script);
+    assert!(
+        matches!(*proxy.flow.borrow(), Flow::Hold),
+        "the error never reached the proxy"
+    );
+    proxy.flow.send_replace(Flow::Open);
+}
+
+/// A session through a proxy on a database with an empty table `t`.
+async fn beside_a_table(opts: SessionOptions) -> (PgFixture, Proxy, Session) {
+    let (fx, proxy) = through_a_proxy().await;
+    let admin = fx.db.admin().await;
+    admin.batch_execute("CREATE TABLE t(k int)").await.unwrap();
+    let s = fx.session(opts).await;
+    (fx, proxy, s)
+}
+
+/// A session whose open transaction the dropped prepare of `sql` has failed.
+async fn failed_by_a_dropped_prepare(sql: &str) -> (PgFixture, Session) {
+    let (fx, proxy, mut s) = beside_a_table(SessionOptions::default()).await;
+    s.begin().await.unwrap();
+    drop_a_failed_prepare(&proxy, &mut s, sql, 0).await;
+    (fx, s)
+}
+
+#[tokio::test]
+async fn a_dropped_prepare_that_fails_in_a_transaction_reports_its_error_once() {
+    bounded(async {
+        let (_fx, mut s) = failed_by_a_dropped_prepare(BAD_READ).await;
+        let r = settled(&mut s).await;
+        assert!(undefined_column(&r), "{r:?}");
+        settled(&mut s).await.unwrap();
+        s.rollback().await.unwrap();
+        closed(s).await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn closing_after_a_dropped_prepare_that_fails_in_a_transaction_reports_its_error() {
+    bounded(async {
+        let (_fx, s) = failed_by_a_dropped_prepare(BAD_READ).await;
+        let c = closed(s).await;
+        assert!(undefined_column(&c), "{c:?}");
+    })
+    .await;
+}
+
+/// An INSERT that fails to prepare, so it wrote nothing.
+const BAD_WRITE: &str = "INSERT INTO t(nope) VALUES (1)";
+
+#[tokio::test]
+async fn a_dropped_write_that_fails_to_prepare_in_a_transaction_reports_its_error_once() {
+    bounded(async {
+        let (_fx, mut s) = failed_by_a_dropped_prepare(BAD_WRITE).await;
+        let r = settled(&mut s).await;
+        assert!(undefined_column(&r), "{r:?}");
+        settled(&mut s).await.unwrap();
+        closed(s).await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_rollback_discards_the_error_of_a_dropped_prepare() {
+    bounded(async {
+        for sql in [BAD_READ, BAD_WRITE] {
+            let (_fx, mut s) = failed_by_a_dropped_prepare(sql).await;
+            s.rollback().await.unwrap();
+            let r = settled(&mut s).await;
+            assert!(r.is_ok(), "{sql}: {r:?}");
+            closed(s).await.unwrap();
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_dropped_bound_prepare_reports_its_position_in_the_users_text() {
+    bounded(async {
+        let (_fx, proxy, mut s) = beside_a_table(SessionOptions::default()).await;
+        s.begin().await.unwrap();
+        // The name is longer than the `$1` sent for it, so the server counts another position.
+        let sql = "SELECT :a_long_name::text, nope FROM t";
+        let v = values(&[(named(":a_long_name"), Some("x"))]);
+        drop_a_failed_next(&proxy, s.script_with(sql, &v).unwrap(), 0).await;
+        let r = settled(&mut s).await;
+        assert!(undefined_column(&r), "{r:?}");
+        let Err(ExecuteError::Database { position, .. }) = r else {
+            panic!("{r:?}");
+        };
+        assert_eq!(position, sql.find("nope"));
+        closed(s).await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_earlier_dropped_writes_error_comes_before_a_dropped_prepares() {
+    bounded(async {
+        let (_fx, proxy, holder, mut s) = dropped_insert_behind_a_proxy().await;
+        holder.batch_execute("COMMIT").await.unwrap();
+        s.begin().await.unwrap();
+        drop_a_failed_prepare(&proxy, &mut s, BAD_READ, 0).await;
+        let r = settled(&mut s).await;
+        assert!(duplicate_key(&r), "{r:?}");
+        settled(&mut s).await.unwrap();
+        closed(s).await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_dropped_prepare_that_fails_outside_a_transaction_stays_quiet() {
+    bounded(async {
+        let mut read_only = SessionOptions::default();
+        read_only.force_read_only = true;
+        // Outside a transaction a read's prepare waits for the volatility check's two answers as well,
+        // so its own and those pass before the hold.
+        for (label, opts, sql, ready) in [
+            ("read-only", read_only, BAD_READ, 0),
+            ("read-write", SessionOptions::default(), BAD_READ, 3),
+            ("a write", SessionOptions::default(), BAD_WRITE, 0),
+        ] {
+            let (_fx, proxy, mut s) = beside_a_table(opts).await;
+            drop_a_failed_prepare(&proxy, &mut s, sql, ready).await;
+            let r = settled(&mut s).await;
+            assert!(r.is_ok(), "{label}: {r:?}");
+            let next = run(&mut s, "SELECT 1", Limits::default()).await.remove(0);
+            assert!(next.is_ok(), "{label}: {:?}", next.err());
+            closed(s).await.unwrap();
+        }
+    })
+    .await;
 }

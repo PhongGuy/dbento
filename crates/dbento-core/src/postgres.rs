@@ -1638,9 +1638,16 @@ impl Driver for PgDriver {
                 .batch_execute("BEGIN READ ONLY; SELECT 1")
                 .await
             {
-                return Some(Err(fail_script(script, e, None).await));
+                return Some(Err(fail_script(script, e, None, None, Effect::None).await));
             }
         }
+        // What a failed prepare means, whatever the statement is: in the user's open block it
+        // fails the block, elsewhere nothing happened. Read before the send, which moves the state.
+        let failed_effect = if !script.read_only && block_state(&script.client) == TxnState::Open {
+            Effect::InBlock
+        } else {
+            Effect::None
+        };
         // Prepare runs nothing and rejects multi-statement text, so a failure ends the script
         // before any of the statement's effects.
         let (prepared, effect) = match reach {
@@ -1673,10 +1680,17 @@ impl Driver for PgDriver {
                     column_count,
                 }))
             }
-            Err(e) => Some(Err(map_position(
-                fail_script(script, e, Some(&sent)).await,
-                bound.as_ref().map(|b| &b.piece),
-            ))),
+            Err(e) => {
+                let piece = bound.as_ref().map(|b| &b.piece);
+                Some(Err(fail_script(
+                    script,
+                    e,
+                    Some(&sent),
+                    piece,
+                    failed_effect,
+                )
+                .await))
+            }
         }
     }
 
@@ -2597,19 +2611,27 @@ fn map_position(mut err: ExecuteError, piece: Option<&PgPiece>) -> ExecuteError 
 }
 
 /// Ends the script on a failed wrapper or prepare: the wrapper ends, and the statement's
-/// own error is what the caller sees.
+/// own error is what the caller sees. A drop during the waits hands it to `Owed::keep` with
+/// `effect`, which is the failure's and not the statement's.
 async fn fail_script(
     script: &mut PgScript,
     e: tokio_postgres::Error,
     sql: Option<&str>,
+    piece: Option<&PgPiece>,
+    effect: Effect,
 ) -> ExecuteError {
     script.ended = true;
     let answered = e.as_db_error().is_some();
-    let err = execute_error(e, &script.cancel, sql);
+    let err = map_position(execute_error(e, &script.cancel, sql), piece);
     pin_if_block_failed(&script.owed, &err);
+    let held = HeldError {
+        owed: &script.owed,
+        effect,
+        err: Some(err),
+    };
     let _ = settle(&script.client, &script.owed, &script.close, &script.cancel).await;
     await_ready(&script.client, answered).await;
-    err
+    held.release()
 }
 
 /// After the server answered a request with an error, waits until that request's
