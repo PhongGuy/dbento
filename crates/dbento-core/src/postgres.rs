@@ -634,6 +634,21 @@ struct Owed {
     /// An error that no caller has reported, written by `keep`; `close` or `Session::settle`
     /// reports it.
     unreported: Option<Kept>,
+    /// Set once a cut under `OnTruncate::Close` has ended the session.
+    cut: Cut,
+}
+
+/// A cut under `OnTruncate::Close`, and whether the statement it ended may have written.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Cut {
+    #[default]
+    None,
+    /// It ended a read, which is no news to anyone.
+    Read,
+    /// It ended a possible write, and no answer has said so yet.
+    Untold,
+    /// It ended a possible write, and a settle, a next statement or a transaction command said so.
+    Told,
 }
 
 /// An error waiting to be reported.
@@ -685,6 +700,30 @@ impl Owed {
             && kept.standing == Standing::Read
         {
             kept.standing = Standing::ReadTold;
+        }
+    }
+
+    /// A cut ends the session under its statement. A write's fate matters more than why an
+    /// earlier read failed.
+    fn ended_by_cut(&mut self, may_have_written: bool) {
+        if may_have_written {
+            self.drop_read();
+            self.cut = Cut::Untold;
+        } else {
+            self.cut = Cut::Read;
+        }
+    }
+
+    /// Whether a cut ended the session under a possible write.
+    fn lost_a_write(&self) -> bool {
+        matches!(self.cut, Cut::Untold | Cut::Told)
+    }
+
+    /// The caller is about to hear that the session closed, so `close` need not repeat it. Only
+    /// for an answer that passes through `Unconfirmed`, which turns it into the warning.
+    fn told(&mut self) {
+        if self.cut == Cut::Untold {
+            self.cut = Cut::Told;
         }
     }
 
@@ -884,6 +923,10 @@ async fn settle_owed(
     abort: &AbortHandle,
     cancel: &PgCancel,
 ) -> Result<(), ExecuteError> {
+    // Answered from here, since the client reads as closed only once the aborted task has ended.
+    if lock(owed).lost_a_write() {
+        return Err(ExecuteError::SessionClosed);
+    }
     // Everything stays owed through every await, so a settle dropped midway leaves it for the
     // next one; each part is cleared only once its work is done.
     let mut lent = Lent::take(owed);
@@ -1326,6 +1369,8 @@ pub(crate) struct PgScript {
     current_bound: Option<Box<Bound>>,
     /// What the prepared statement may do.
     current_effect: Effect,
+    /// The prepared statement was not proven a read by its text.
+    current_may_write: bool,
     /// The prepared statement is a top-level SET or RESET, which marks the session once sent.
     current_sets: bool,
     settings_changed: Arc<AtomicBool>,
@@ -1363,6 +1408,8 @@ pub(crate) struct PgStream {
     cancel_safe: bool,
     close_on_truncate: bool,
     effect: Effect,
+    /// The statement was not proven a read by its text; see `PgScript::current_may_write`.
+    may_write: bool,
     /// The statement's text as sent, which an error's position counts into.
     sql: String,
     /// Held until the stream ends, so the server's prepared statement outlives its portal.
@@ -1522,6 +1569,7 @@ impl Driver for PgDriver {
             current: None,
             current_bound: None,
             current_effect: Effect::MayWrite,
+            current_may_write: true,
             current_sets: false,
             settings_changed: Arc::clone(&self.settings_changed),
             ended: false,
@@ -1541,15 +1589,21 @@ impl Driver for PgDriver {
         // the script they stay owed for `close` to abort or a later script to settle, unless a
         // wrapper is open. Anything else may write, so it drains here, since an abort could roll it back.
         let last = script.ended || script.pieces.as_slice().is_empty();
-        let (abortable_leftover, wrapper) = {
+        let (abortable_leftover, wrapper, read_cut) = {
             let o = lock(&script.owed);
             (
                 o.leftover
                     .as_ref()
                     .is_some_and(|u| u.kind.effect().abortable()),
                 o.block == Block::ReadOnly,
+                o.cut == Cut::Read,
             )
         };
+        // A read's cut closed the session on purpose, and its wrapper with it.
+        if last && read_cut {
+            script.ended = true;
+            return None;
+        }
         if last && abortable_leftover {
             script.ended = true;
             // An open wrapper would hold its snapshot and locks until the next request, so its
@@ -1569,7 +1623,11 @@ impl Driver for PgDriver {
         if let Err(e) =
             settle_quietly(&script.client, &script.owed, &script.close, &script.cancel).await
         {
-            script.ended = true;
+            lock(&script.owed).told();
+            // Answered once, so a caller that goes on past errors comes to an end.
+            if std::mem::replace(&mut script.ended, true) {
+                return None;
+            }
             return Some(Err(e));
         }
         if script.ended {
@@ -1624,6 +1682,7 @@ impl Driver for PgDriver {
         }
         let classification = class.classification;
         script.current_sets = class.sets_session;
+        script.current_may_write = classification.writes != Writes::No;
         // A read in a read-write session can still write through a volatile function, so its
         // reach is checked against the catalog alongside the prepare, pipelined.
         let reach =
@@ -1775,6 +1834,7 @@ impl Driver for PgDriver {
             cancel_safe,
             close_on_truncate: false,
             effect: script.current_effect,
+            may_write: script.current_may_write,
             sql,
             _statement: statement.clone(),
             piece,
@@ -1923,7 +1983,9 @@ impl Driver for PgDriver {
     }
 
     async fn settle(&mut self) -> Result<(), ExecuteError> {
-        self.settle_session().await?;
+        let settled = self.settle_session().await;
+        lock(&self.owed).told();
+        settled?;
         take_unreported(&self.owed).map_or(Ok(()), Err)
     }
 
@@ -1965,8 +2027,13 @@ impl Driver for PgDriver {
                 };
             }
         }
-        // Taken last, since the end of a dropped ROLLBACK may discard it.
-        let failure = take_unreported(&owed).or(own);
+        // Taken last, since the end of a dropped ROLLBACK may discard it. A write cut short that
+        // nobody has heard of goes before an earlier statement's error.
+        let failure = if lock(&owed).cut == Cut::Untold {
+            Some(ExecuteError::SessionClosed)
+        } else {
+            take_unreported(&owed).or(own)
+        };
         drop(client);
         let _ = connection.await;
         failure.map_or(Ok(()), Err)
@@ -2156,7 +2223,9 @@ impl PgDriver {
 
     /// Settles before a transaction command, so the status byte is the last statement's.
     async fn settle_for_txn(&self) -> Result<(), TxnError> {
-        crate::txn::settled_for_txn(self.settle_session().await)
+        let settled = self.settle_session().await;
+        lock(&self.owed).told();
+        crate::txn::settled_for_txn(settled)
     }
 
     /// Whether a transaction block is open, read from the last ReadyForQuery status; `None`
@@ -2408,7 +2477,7 @@ impl PgDriver {
 /// one is `Idle`, since its only block is Dbento's own read-only wrapper, and so is one whose
 /// open block is an explain's or a lookup's own.
 fn txn_state(client: &Client, owed: &SharedOwed, read_only: bool) -> TxnState {
-    if client.is_closed() {
+    if client.is_closed() || lock(owed).lost_a_write() {
         TxnState::Unknown
     } else if read_only || lock(owed).block == Block::Begin {
         TxnState::Idle
@@ -2452,6 +2521,9 @@ impl PgStream {
             return;
         };
         if self.close_on_truncate {
+            // Noted before the abort, so no caller can find the session closed without it.
+            let may_have_written = self.may_write && !self.effect.abortable();
+            lock(&self.owed).ended_by_cut(may_have_written);
             self.abort.abort();
             return;
         }
