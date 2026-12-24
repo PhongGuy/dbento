@@ -622,9 +622,39 @@ async fn a_call_dropped_during_the_check_ends_the_session_and_closed_resolves() 
     assert!(ended_with(&next, STATE_UNREAD), "{next:?}");
 }
 
+/// Described as reads and sent with no baton held, yet each may leave a transaction open or end one.
+const READS_THAT_END_THE_SESSION: [(&str, &str); 3] = [
+    ("BEGIN", STATE_UNREAD),
+    ("SAVEPOINT a", STATE_UNREAD),
+    ("\u{feff}COMMIT", UNCONFIRMED),
+];
+
+#[tokio::test]
+async fn a_described_read_that_ends_the_session_in_its_dropped_check_tells_settle_why() {
+    for (sql, why) in READS_THAT_END_THE_SESSION {
+        let mut s = dropped_in_the_check(sql).await;
+        let settled = s.settle().await;
+        assert!(ended_with(&settled, why), "{sql:?}, settle: {settled:?}");
+        let again = s.settle().await;
+        assert!(again.is_ok(), "{sql:?}, told once: {again:?}");
+        let (_, next) = read(&mut s, "SELECT 1").await;
+        assert!(ended_with(&next, why), "{sql:?}, next: {next:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_described_read_that_ends_the_session_in_its_dropped_check_tells_close_why() {
+    for (sql, why) in READS_THAT_END_THE_SESSION {
+        let closed = dropped_in_the_check(sql).await.close().await;
+        assert!(ended_with(&closed, why), "{sql:?}: {closed:?}");
+    }
+}
+
 #[tokio::test]
 async fn an_autocommit_read_dropped_during_the_check_lets_the_session_go_on() {
     let mut s = dropped_in_the_check("SELECT x FROM t").await;
+    let settled = s.settle().await;
+    assert!(settled.is_ok(), "nothing to tell: {settled:?}");
     let next = s.script("SELECT 1").next().await.unwrap().map(|_| ());
     assert!(next.is_ok(), "{next:?}");
 }

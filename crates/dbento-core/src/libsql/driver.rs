@@ -608,8 +608,8 @@ impl Shared {
         checked
     }
 
-    /// Reads `slot`'s cursor to its terminal entry within `bound`, discarding rows, then checks it in
-    /// what is left. A body that breaks first or outlasts the bound ends the session. The cursor
+    /// Reads `slot`'s cursor to its terminal entry within `bound`, discarding rows, then checks it
+    /// in what is left. A body that breaks first or outlasts the bound ends the session. The cursor
     /// stays in its owner's `slot` up to the terminal entry, so a dropped call can be repeated.
     async fn drain(
         self: &Arc<Self>,
@@ -1515,7 +1515,15 @@ impl Drop for LibsqlStream {
             }
             (Some(cursor), _) => self.shared.owe(Box::new(cursor), self.fate),
             (None, Some(e)) if !self.abandon => self.shared.keep_untold(e),
-            (None, _) => {}
+            // A BEGIN describes as a read too, and its check may have ended the session: only that
+            // is told, never the read's own failure.
+            (None, Some(_)) => {
+                let end = *self.shared.ended.borrow();
+                if let Some(end) = end {
+                    self.shared.keep_unreported(end.error());
+                }
+            }
+            (None, None) => {}
         }
     }
 }
