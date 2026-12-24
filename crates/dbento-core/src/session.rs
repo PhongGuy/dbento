@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::ai_access::AiAccessError;
@@ -142,7 +143,11 @@ pub enum OnTruncate {
     /// Discard the remaining rows and keep the session.
     #[default]
     Drain,
-    /// Close the session at once; later calls return [`ExecuteError::SessionClosed`].
+    /// Close the session at once, stopping the statement where the engine can; later statements
+    /// return [`ExecuteError::SessionClosed`], or [`ExecuteError::SessionEnded`] on Redis. A cut
+    /// statement that may have saved changes can still finish on the server: on MySQL the next
+    /// statement, settle or close returns [`ExecuteError::WriteUnconfirmed`] instead, and other
+    /// engines may not warn. SurrealDB closes only for a read and drains a write.
     Close,
     /// Keep the statement open at a row cut; see [`ResultStream::extend`]. A byte cut drains.
     Park,
@@ -1866,7 +1871,11 @@ impl Session {
         let settled = match &mut self.inner {
             SessionInner::Sqlite(d) => d.settle().await,
             SessionInner::Postgres(d) => d.settle().await,
-            SessionInner::Mysql(d) => d.settle().await,
+            SessionInner::Mysql(d) => {
+                let settled = d.settle().await;
+                let unseen = d.end_unseen().load(Ordering::SeqCst);
+                self.unconfirmed.unheard(settled, unseen)
+            }
             SessionInner::Mssql(d) => d.settle().await,
             #[cfg(feature = "duckdb")]
             SessionInner::Duckdb(d) => d.settle().await,
@@ -2726,7 +2735,11 @@ impl Session {
         let closed = match self.inner {
             SessionInner::Sqlite(d) => d.close().await,
             SessionInner::Postgres(d) => d.close().await,
-            SessionInner::Mysql(d) => d.close().await,
+            SessionInner::Mysql(d) => {
+                let unseen = d.end_unseen();
+                let closed = d.close().await;
+                unconfirmed.unheard(closed, unseen.load(Ordering::SeqCst))
+            }
             SessionInner::Mssql(d) => d.close().await,
             #[cfg(feature = "duckdb")]
             SessionInner::Duckdb(d) => d.close().await,

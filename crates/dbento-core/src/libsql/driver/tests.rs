@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::{
-    BROKE, DROPPED, INTERRUPTED, STATE_UNREAD, UNCONFIRMED, abandons_at_once, ends_transaction,
+    BROKE, DROPPED, INTERRUPTED, STATE_UNREAD, TAKEN_BACK, UNCONFIRMED, abandons_at_once,
+    ends_transaction,
 };
 use crate::libsql::fake::{Parts, Routed, at_once, chunked, reply, routed, workspace};
 use crate::session::Writes;
@@ -25,8 +26,15 @@ fn head(baton: &str) -> String {
     format!(r#"{{"baton":"{baton}","base_url":null}}"#)
 }
 
+/// An execute that ran.
+fn ran() -> Value {
+    json!({"type": "ok", "response": {"type": "execute",
+        "result": {"cols": [], "rows": [], "affected_row_count": 0}}})
+}
+
 /// A scripted sqld. Cursor replies and autocommit answers are used in order, then a one-row read
 /// and `true`; a describe of `INSERT ...` is a write; a pipeline without `close` gets baton `p<n>`.
+/// An execute of `SELECT 1` runs, and any other is refused.
 fn hrana(
     cursors: Vec<Vec<u8>>,
     autocommit: Vec<bool>,
@@ -45,6 +53,7 @@ fn hrana(
         let results: Vec<Value> = requests
             .iter()
             .map(|r| match r["type"].as_str() {
+                Some("execute") if r["stmt"]["sql"] == "SELECT 1" => ran(),
                 Some("execute") => json!({"type": "error", "error":
                     {"message": "table sqlite_master may not be modified", "code": "SQLITE_UNKNOWN"}}),
                 Some("describe") if r["sql"].as_str().unwrap_or("").contains("/*unknown*/") => {
@@ -576,10 +585,10 @@ async fn an_unknown_class_drains_to_its_end_under_drain() {
     );
 }
 
-#[tokio::test]
-async fn a_call_dropped_during_the_check_ends_the_session_and_closed_resolves() {
+/// A session whose checks answer too late for their caller, after `sql` was run to its check and
+/// that call dropped.
+async fn dropped_in_the_check(sql: &str) -> Session {
     let inner = hrana(Vec::new(), Vec::new());
-    // The check answers too late for its caller.
     let server = routed(move |path: &str, body: &Value| {
         let mut parts = inner(path, body);
         if body["requests"][0]["type"] == "get_autocommit" {
@@ -590,7 +599,7 @@ async fn a_call_dropped_during_the_check_ends_the_session_and_closed_resolves() 
     .await;
     let mut s = session(&server).await;
     {
-        let mut script = s.script("SELECT x FROM t");
+        let mut script = s.script(sql);
         let p = script.next().await.unwrap().unwrap();
         let mut stream = p.execute(Limits::default()).await.unwrap();
         let drained = tokio::time::timeout(Duration::from_millis(300), async {
@@ -599,11 +608,24 @@ async fn a_call_dropped_during_the_check_ends_the_session_and_closed_resolves() 
         .await;
         assert!(drained.is_err(), "the check is still waiting");
     }
+    s
+}
+
+#[tokio::test]
+async fn a_call_dropped_during_the_check_ends_the_session_and_closed_resolves() {
+    let mut s = dropped_in_the_check("BEGIN").await;
     tokio::time::timeout(Duration::from_secs(1), s.closed())
         .await
         .expect("closed() resolves");
     let (_, next) = read(&mut s, "SELECT 1").await;
     assert!(ended_with(&next, STATE_UNREAD), "{next:?}");
+}
+
+#[tokio::test]
+async fn an_autocommit_read_dropped_during_the_check_lets_the_session_go_on() {
+    let mut s = dropped_in_the_check("SELECT x FROM t").await;
+    let next = s.script("SELECT 1").next().await.unwrap().map(|_| ());
+    assert!(next.is_ok(), "{next:?}");
 }
 
 #[tokio::test]
@@ -764,7 +786,7 @@ async fn close_reports_an_owed_write_that_failed_at_its_end() {
 #[tokio::test]
 async fn a_cancel_before_execute_sends_nothing_and_keeps_the_held_baton() {
     let begin = chunked(&[head("c1").as_str(), BEGIN_NONE, END], true);
-    let server = routed(hrana(vec![begin], vec![false])).await;
+    let server = routed(hrana(vec![begin], vec![false, false])).await;
     let mut s = session(&server).await;
     read(&mut s, "BEGIN").await.1.unwrap();
     let cancel = s.cancel_handle();
@@ -799,7 +821,7 @@ async fn a_cancel_before_execute_sends_nothing_and_keeps_the_held_baton() {
 #[tokio::test]
 async fn a_describe_error_inside_a_transaction_is_the_statement_error_and_keeps_the_baton() {
     let begin = chunked(&[head("c1").as_str(), BEGIN_NONE, END], true);
-    let server = routed(hrana(vec![begin], vec![false])).await;
+    let server = routed(hrana(vec![begin], vec![false, false])).await;
     let mut s = session(&server).await;
     read(&mut s, "BEGIN").await.1.unwrap();
     let (_, failed) = read(&mut s, "/*unknown*/ SELEC 1").await;
@@ -994,7 +1016,7 @@ async fn the_next_statement_waits_for_a_write_dropped_before_its_head() {
 #[tokio::test]
 async fn a_held_write_dropped_before_its_head_keeps_the_transaction() {
     let cursors = vec![ending_reply("c1"), ending_reply("c2")];
-    let (open, server) = gated_hrana(cursors, vec![false, false]).await;
+    let (open, server) = gated_hrana(cursors, vec![false; 3]).await;
     open.send_replace(true);
     let mut s = session(&server).await;
     read(&mut s, "BEGIN").await.1.unwrap();
@@ -1259,6 +1281,10 @@ fn only_commit_end_and_release_end_the_transaction() {
         "; RELEASE sp",
         "-- c\n; COMMIT",
         "/* c */;;-- d\n commit",
+        // No keyword can be read, so it may be any of them.
+        "\u{feff}COMMIT",
+        ";",
+        "",
     ] {
         assert!(ends_transaction(sql), "{sql}");
     }
@@ -1269,8 +1295,6 @@ fn only_commit_end_and_release_end_the_transaction() {
         "SAVEPOINT x",
         "INSERT INTO t VALUES (1)",
         "; ROLLBACK",
-        ";",
-        "",
         "; SELECT 1",
     ] {
         assert!(!ends_transaction(sql), "{sql}");
@@ -1471,7 +1495,7 @@ async fn a_write_whose_head_misses_the_grace_ends_the_session_unanswered() {
 #[tokio::test]
 async fn a_held_write_cancelled_before_its_head_keeps_the_transaction_on_the_new_baton() {
     let cursors = vec![ending_reply("c1"), ending_reply("c2")];
-    let (open, server) = gated_hrana(cursors, vec![false, false]).await;
+    let (open, server) = gated_hrana(cursors, vec![false; 3]).await;
     open.send_replace(true);
     let mut s = drained_session(&server, ROOMY_DRAIN).await;
     read(&mut s, "BEGIN").await.1.unwrap();
@@ -1867,7 +1891,10 @@ async fn a_write_whose_end_misses_the_grace_says_whether_it_was_rolled_back() {
 async fn a_commit_described_as_a_read_still_gets_the_grace() {
     let c9 = head("c9");
     let parts = late(&[&c9, BEGIN_NONE], &[END], WHOLE);
-    let (_server, mut s) = answering(parts, true).await;
+    // Open after the BEGIN, and no longer after the COMMIT.
+    let server = routed(hrana_then(vec![ending_reply("c1")], vec![false], parts)).await;
+    let mut s = drained_session(&server, ROOMY_DRAIN).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
     let seen = cancelled_after_columns(&mut s, "COMMIT", Limits::default()).await;
     assert!(seen.answer.is_ok(), "{seen:?}");
     goes_on(&mut s).await;
@@ -3219,14 +3246,15 @@ async fn read_answer(server: &mut tokio::net::TcpStream) -> Vec<u8> {
     bytes
 }
 
-/// A loopback proxy to sqld for `upstream`. Once `armed`, the next cursor request reaches sqld
-/// and its whole answer goes to `swallowed`; the client gets `instead` and a closed socket. The
-/// proxy disarms itself.
+/// A loopback proxy to sqld for `upstream`. Once `armed`, the next request holding `cut` reaches
+/// sqld and its whole answer goes to `swallowed`; the client gets `instead` and a closed socket.
+/// The proxy disarms itself.
 async fn swallowing_proxy(
     upstream: &str,
     armed: Arc<AtomicBool>,
     swallowed: Arc<Mutex<String>>,
     instead: Vec<u8>,
+    cut: &'static str,
 ) -> String {
     use tokio::io::AsyncWriteExt as _;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3243,8 +3271,7 @@ async fn swallowing_proxy(
                     if request.is_empty() || server.write_all(request.as_bytes()).await.is_err() {
                         return;
                     }
-                    let cut = request.starts_with("POST /v3/cursor")
-                        && armed.swap(false, Ordering::SeqCst);
+                    let cut = request.contains(cut) && armed.swap(false, Ordering::SeqCst);
                     let answer = read_answer(&mut server).await;
                     if cut {
                         *swallowed.lock().unwrap() = String::from_utf8_lossy(&answer).into_owned();
@@ -3262,6 +3289,9 @@ async fn swallowing_proxy(
     url
 }
 
+/// What `swallowing_proxy` finds in a statement's own request.
+const CURSOR: &str = "POST /v3/cursor";
+
 /// BEGIN, INSERT and COMMIT against sqld, which answers the COMMIT; the client gets `instead`.
 /// The row is there, so the COMMIT's error and the next call's must both say `why`: its fate is
 /// unknown.
@@ -3274,6 +3304,7 @@ async fn assert_sqld_commit_unknown(table: &str, instead: Vec<u8>, why: &str) {
         Arc::clone(&armed),
         Arc::clone(&swallowed),
         instead,
+        CURSOR,
     )
     .await;
     let mut s = sqld_session(&server, &url, None, None).await;
@@ -3306,4 +3337,1488 @@ async fn sqld_a_commit_whose_answer_a_proxy_replaces_with_a_504_is_unconfirmed()
         &unconfirmed(504),
     )
     .await;
+}
+
+// A transaction the server took back while it sat idle: it reports that once, to the next
+// statement it runs on the stream, and an explain is such a statement.
+
+/// Explains `sql` in the session.
+async fn explained(s: &mut Session, sql: &str) -> Result<(), ExecuteError> {
+    let request = crate::explain_request(Engine::Libsql, sql, crate::ExplainMode::Plan).unwrap();
+    s.explain(&request).await.map(|_| ())
+}
+
+fn says_rolled_back(end: &Result<(), ExecuteError>) -> bool {
+    matches!(end, Err(e) if e.to_string().contains("rolled back"))
+}
+
+fn timed_out_transaction(end: &Result<(), ExecuteError>) -> bool {
+    matches!(end, Err(ExecuteError::Database { code, .. }) if code == "TRANSACTION_TIMEOUT")
+}
+
+#[tokio::test]
+async fn a_write_after_an_explain_that_lost_the_transaction_is_not_sent_as_held() {
+    // The explain fails, and every check after the BEGIN's says no transaction is open.
+    let server = routed(hrana(vec![ending_reply("c1")], vec![false])).await;
+    let mut s = session(&server).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    let plan = explained(&mut s, "SELECT x FROM t").await;
+    assert!(plan.is_err(), "{plan:?}");
+    let _ = read(&mut s, FAILED_WRITE).await;
+    let cursors = sent(&server, "cursor");
+    let held: Vec<_> = cursors[1..]
+        .iter()
+        .filter(|b| !b["baton"].is_null())
+        .collect();
+    assert!(held.is_empty(), "sent as part of a transaction: {held:?}");
+}
+
+#[tokio::test]
+async fn an_explain_that_fails_inside_an_open_transaction_keeps_it() {
+    let server = routed(hrana(vec![ending_reply("c1")], vec![false; 4])).await;
+    let mut s = session(&server).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    let plan = explained(&mut s, "SELECT x FROM nope").await;
+    assert!(
+        matches!(plan, Err(ExecuteError::Database { .. })),
+        "{plan:?}"
+    );
+    read(&mut s, FAILED_WRITE).await.1.unwrap();
+    let write = sent(&server, "cursor").pop().unwrap();
+    assert!(write["baton"].is_string(), "{write}");
+}
+
+/// A session whose open transaction another writer's lock has just made sqld roll back.
+async fn sqld_transaction_taken_back(table: &str) -> (SqldTurn, Session) {
+    let server = sqld_turn(table).await;
+    let mut s = sqld_session(&server, server.url(), None, None).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    let held = format!("INSERT INTO {table} VALUES (1)");
+    read(&mut s, &held).await.1.unwrap();
+    let mut other = sqld_session(&server, server.url(), None, None).await;
+    let waiting = format!("INSERT INTO {table} VALUES (99)");
+    read(&mut other, &waiting).await.1.unwrap();
+    assert_eq!(
+        sqld_rows(&server, table).await,
+        1,
+        "only the other writer's"
+    );
+    (server, s)
+}
+
+/// The next INSERT after the session learned its transaction is gone: refused, and not saved.
+async fn assert_sqld_write_refused(server: &SqldTurn, s: &mut Session, table: &str) {
+    let (_, end) = read(s, &format!("INSERT INTO {table} VALUES (3)")).await;
+    let saved = sqld_rows_but_the_probe(server, table).await;
+    assert_eq!(saved, 0, "saved outside the transaction: {end:?}");
+    assert!(ended_with(&end, TAKEN_BACK), "{end:?}");
+}
+
+#[tokio::test]
+async fn sqld_a_write_after_an_explain_that_lost_the_transaction_is_refused() {
+    let table = "taken_explain";
+    let (server, mut s) = sqld_transaction_taken_back(table).await;
+    let plan = explained(&mut s, &format!("SELECT x FROM {table}")).await;
+    assert!(timed_out_transaction(&plan), "{plan:?}");
+    assert_sqld_write_refused(&server, &mut s, table).await;
+}
+
+#[tokio::test]
+async fn sqld_a_statement_that_learns_the_transaction_was_taken_back_ends_the_session() {
+    let table = "taken_statement";
+    for sql in [
+        &format!("INSERT INTO {table} VALUES (2)"),
+        "ROLLBACK TO s",
+        "COMMIT",
+    ] {
+        let (server, mut s) = sqld_transaction_taken_back(table).await;
+        // The describe before the statement answers as if nothing had happened; it is refused.
+        let prepared = s.script("SELECT 1").next().await.unwrap().map(|_| ());
+        assert!(prepared.is_ok(), "{prepared:?}");
+        let (_, first) = read(&mut s, sql).await;
+        assert!(timed_out_transaction(&first), "{sql}: {first:?}");
+        assert_sqld_write_refused(&server, &mut s, table).await;
+    }
+}
+
+#[tokio::test]
+async fn sqld_an_insert_or_rollback_that_conflicts_ends_the_session() {
+    let table = "or_rollback";
+    let server = sqld_turn(table).await;
+    server
+        .run(&[&format!("CREATE UNIQUE INDEX {table}_x ON {table}(x)")])
+        .await;
+    let mut s = sqld_session(&server, server.url(), None, None).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    let insert = format!("INSERT INTO {table} VALUES (1)");
+    read(&mut s, &insert).await.1.unwrap();
+    let conflict = format!("INSERT OR ROLLBACK INTO {table} VALUES (1)");
+    let (_, own) = read(&mut s, &conflict).await;
+    assert!(
+        matches!(&own, Err(ExecuteError::Database { message, .. }) if message.contains("UNIQUE")),
+        "{own:?}"
+    );
+    assert_sqld_write_refused(&server, &mut s, table).await;
+}
+
+#[tokio::test]
+async fn sqld_an_explain_of_an_unknown_table_keeps_the_transaction() {
+    let table = "explain_unknown";
+    let server = sqld_turn(table).await;
+    let mut s = sqld_session(&server, server.url(), None, None).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    let plan = explained(&mut s, "SELECT x FROM nope").await;
+    assert!(
+        matches!(plan, Err(ExecuteError::Database { .. })),
+        "{plan:?}"
+    );
+    let insert = format!("INSERT INTO {table} VALUES (1)");
+    read(&mut s, &insert).await.1.unwrap();
+    assert_eq!(sqld_rows(&server, table).await, 0, "not saved yet");
+    read(&mut s, "COMMIT").await.1.unwrap();
+    assert_eq!(sqld_rows(&server, table).await, 1);
+}
+
+// A COMMIT the server confirmed, whose check afterwards fails: it is saved.
+
+#[tokio::test]
+async fn sqld_a_confirmed_commit_whose_check_fails_is_not_called_rolled_back() {
+    let table = "unchecked_commit";
+    for instead in [Vec::new(), gateway_error("502 Bad Gateway")] {
+        let server = sqld_turn(table).await;
+        let armed = Arc::new(AtomicBool::new(false));
+        let url = swallowing_proxy(
+            server.url(),
+            Arc::clone(&armed),
+            Arc::default(),
+            instead,
+            "get_autocommit",
+        )
+        .await;
+        let mut s = sqld_session(&server, &url, None, None).await;
+        read(&mut s, "BEGIN").await.1.unwrap();
+        let insert = format!("INSERT INTO {table} VALUES (1)");
+        read(&mut s, &insert).await.1.unwrap();
+        armed.store(true, Ordering::SeqCst);
+        let (_, end) = read(&mut s, "COMMIT").await;
+        assert_eq!(sqld_rows(&server, table).await, 1, "{end:?}");
+        assert!(!says_rolled_back(&end), "the row is saved, yet: {end:?}");
+    }
+}
+
+// What a finished statement leaves open decides what the check's answer means.
+
+#[test]
+fn what_a_statement_leaves_open_follows_its_end_and_its_keyword() {
+    use super::End::Ended;
+    use super::Leaves::{Nothing, Open, Unsure};
+    use super::leaves;
+
+    let unread = Unsure(Ended(STATE_UNREAD));
+    let unconfirmed = Unsure(Ended(UNCONFIRMED));
+    // Each statement that succeeded, what it leaves inside a transaction and outside one.
+    let rows = [
+        ("COMMIT", Nothing, Nothing),
+        ("end transaction", Nothing, Nothing),
+        ("; COMMIT", Nothing, Nothing),
+        ("-- a\n/* b */ commit", Nothing, Nothing),
+        ("RELEASE s", unconfirmed, Nothing),
+        ("/* a */ release s", unconfirmed, Nothing),
+        ("ROLLBACK", unread, Nothing),
+        ("rollback to s", unread, Nothing),
+        ("BEGIN", Open, Open),
+        ("; BEGIN", Open, Open),
+        ("-- a\nbegin immediate", Open, Open),
+        ("SAVEPOINT s", Open, Open),
+        ("\u{feff}COMMIT", unconfirmed, unconfirmed),
+        ("\u{feff}BEGIN", unconfirmed, unconfirmed),
+        ("INSERT INTO t VALUES (1)", Open, Nothing),
+        ("SELECT 'COMMIT'", Open, Nothing),
+        ("EXPLAIN COMMIT", Open, Nothing),
+    ];
+    for (sql, held, alone) in rows {
+        assert_eq!(leaves(sql, true, false), held, "{sql}, held");
+        assert_eq!(leaves(sql, false, false), alone, "{sql}, not held");
+        assert_eq!(leaves(sql, true, true), Open, "{sql}, failed, held");
+        assert_eq!(leaves(sql, false, true), Nothing, "{sql}, failed, not held");
+    }
+}
+
+/// What a check answers that says nothing of the transaction: a closed socket, a proxy's page,
+/// and the server's own error.
+fn unreadable_checks() -> [Vec<u8>; 3] {
+    let refused = json!({"baton": "after", "base_url": null, "results": [{"type": "error",
+        "error": {"message": "no", "code": "INTERNAL"}}]});
+    [
+        Vec::new(),
+        gateway_error("502 Bad Gateway"),
+        reply(
+            "200 OK",
+            "content-type: application/json\r\n",
+            &refused.to_string(),
+        ),
+    ]
+}
+
+/// A session, inside a transaction when `held`, whose next statement gets `statement` and whose
+/// check after it, on the baton c2, gets `check`.
+async fn checked_with(held: bool, statement: Vec<u8>, check: Vec<u8>) -> (Routed, Session) {
+    let (mut cursors, open) = if held {
+        (vec![ending_reply("c1")], vec![false])
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    cursors.push(statement);
+    let inner = hrana(cursors, open);
+    let server = routed(move |path: &str, body: &Value| {
+        if body["requests"][0]["type"] == "get_autocommit" && body["baton"] == "c2" {
+            return at_once(check.clone());
+        }
+        inner(path, body)
+    })
+    .await;
+    let mut s = session(&server).await;
+    if held {
+        read(&mut s, "BEGIN").await.1.unwrap();
+    }
+    (server, s)
+}
+
+#[tokio::test]
+async fn an_unreadable_check_ends_the_session_only_where_a_transaction_may_be_open() {
+    // Each statement that succeeds, whether it is sent inside a transaction, and why the session
+    // ends; `None` is a statement that stands, in a session that goes on.
+    let rows = [
+        ("COMMIT", true, None),
+        ("END", true, None),
+        ("SELECT 1", false, None),
+        (FAILED_WRITE, false, None),
+        ("RELEASE s", true, Some(UNCONFIRMED)),
+        ("\u{feff}COMMIT", true, Some(UNCONFIRMED)),
+        ("\u{feff}INSERT INTO t VALUES (1)", false, Some(UNCONFIRMED)),
+        ("ROLLBACK", true, Some(STATE_UNREAD)),
+        (FAILED_WRITE, true, Some(STATE_UNREAD)),
+        ("SELECT 1", true, Some(STATE_UNREAD)),
+        ("BEGIN", false, Some(STATE_UNREAD)),
+        ("SAVEPOINT s", false, Some(STATE_UNREAD)),
+    ];
+    for (sql, held, why) in rows {
+        for check in unreadable_checks() {
+            let closes = if check.starts_with(b"HTTP/1.1 200") {
+                "after"
+            } else {
+                "c2"
+            };
+            let (server, mut s) = checked_with(held, ending_reply("c2"), check).await;
+            let (_, end) = read(&mut s, sql).await;
+            let (_, next) = read(&mut s, "SELECT 1").await;
+            match why {
+                None => assert!(
+                    end.is_ok() && next.is_ok(),
+                    "{sql}, held {held}: {end:?}, then {next:?}"
+                ),
+                Some(why) => assert!(
+                    ended_with(&end, why) && ended_with(&next, why),
+                    "{sql}, held {held}: {end:?}, then {next:?}"
+                ),
+            }
+            assert!(
+                eventually(&server, "close", closes).await,
+                "{sql}, held {held}: its stream is closed"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_statement_whose_check_is_unreadable_returns_its_own_error() {
+    for held in [false, true] {
+        for check in unreadable_checks() {
+            let (_server, mut s) = checked_with(held, failing_reply("c2"), check).await;
+            let (_, end) = read(&mut s, FAILED_WRITE).await;
+            assert!(constraint(&end), "held {held}: {end:?}");
+            let (_, next) = read(&mut s, "SELECT 1").await;
+            if held {
+                assert!(ended_with(&next, STATE_UNREAD), "{next:?}");
+            } else {
+                assert!(next.is_ok(), "the session goes on: {next:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_statement_that_succeeded_in_a_transaction_the_server_no_longer_has_is_not_ok() {
+    let replies = vec![ending_reply("c1"), ending_reply("c2")];
+    let server = routed(hrana(replies, vec![false, true])).await;
+    let mut s = session(&server).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    let (_, end) = read(&mut s, FAILED_WRITE).await;
+    assert!(ended_with(&end, TAKEN_BACK), "{end:?}");
+    let (_, next) = read(&mut s, FAILED_WRITE).await;
+    assert!(ended_with(&next, TAKEN_BACK), "{next:?}");
+    assert_eq!(
+        sent(&server, "cursor").len(),
+        2,
+        "the next write stays home"
+    );
+}
+
+/// A session inside a transaction whose explain gets `plan` and `state` as its two results, and
+/// `baton` for the next request.
+async fn explaining(plan: &Value, state: Option<&Value>, baton: Option<&str>) -> (Routed, Session) {
+    let results: Vec<&Value> = std::iter::once(plan).chain(state).collect();
+    let answer = json!({"baton": baton, "base_url": null, "results": results}).to_string();
+    let inner = hrana(vec![ending_reply("c1")], vec![false; 4]);
+    let server = routed(move |path: &str, body: &Value| {
+        if body["requests"][0]["type"] == "execute" && body["baton"] == "p0" {
+            return at_once(reply(
+                "200 OK",
+                "content-type: application/json\r\n",
+                &answer,
+            ));
+        }
+        inner(path, body)
+    })
+    .await;
+    let mut s = session(&server).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    (server, s)
+}
+
+#[tokio::test]
+async fn an_explain_inside_a_transaction_returns_its_answer_whatever_the_state_says() {
+    let integer = |n: &str| json!({"type": "integer", "value": n});
+    let row = [
+        integer("2"),
+        integer("0"),
+        integer("0"),
+        json!({"type": "text", "value": "SCAN t"}),
+    ];
+    let plan = json!({"type": "ok", "response": {"type": "execute",
+        "result": {"cols": [], "rows": [row], "affected_row_count": 0}}});
+    let error = json!({"type": "error", "error": {"message": "no such table", "code": "OWN"}});
+    let state = |autocommit: bool| json!({"type": "ok", "response": {"type": "get_autocommit", "is_autocommit": autocommit}});
+    let (open, gone) = (state(false), state(true));
+    // Each state the explain's request may come back with, and why the session ends.
+    let rows = [
+        (Some(&open), Some("e1"), None),
+        (Some(&gone), Some("e1"), Some(TAKEN_BACK)),
+        (Some(&gone), None, Some(TAKEN_BACK)),
+        (Some(&error), Some("e1"), Some(STATE_UNREAD)),
+        (None, Some("e1"), Some(STATE_UNREAD)),
+        (Some(&open), None, Some(STATE_UNREAD)),
+    ];
+    for (state, baton, why) in rows {
+        for result in [&plan, &error] {
+            let (server, mut s) = explaining(result, state, baton).await;
+            let answer = explained(&mut s, "SELECT x FROM t").await;
+            if result == &plan {
+                assert!(answer.is_ok(), "{state:?}: {answer:?}");
+            } else {
+                let own =
+                    matches!(&answer, Err(ExecuteError::Database { code, .. }) if code == "OWN");
+                assert!(own, "{state:?}: {answer:?}");
+            }
+            let (_, next) = read(&mut s, "SELECT 1").await;
+            let Some(why) = why else {
+                assert!(next.is_ok(), "the transaction goes on: {next:?}");
+                let describe = sent(&server, "describe").pop().unwrap();
+                assert_eq!(describe["baton"], "e1", "on the explain's own baton");
+                continue;
+            };
+            assert!(ended_with(&next, why), "{state:?}: {next:?}");
+            if let Some(baton) = baton {
+                assert!(eventually(&server, "close", baton).await, "{state:?}");
+            }
+        }
+    }
+}
+
+// "Not open" after a ROLLBACK TO or a RELEASE may be its own doing or the server taking the
+// transaction back. Only the next statement on the stream tells: a take-back fails it.
+
+/// Statements that may leave the transaction open or not, and why the session ends when that
+/// cannot be told.
+const UNSURE: [(&str, &str); 4] = [
+    ("ROLLBACK TO s", STATE_UNREAD),
+    ("ROLLBACK TRANSACTION TO SAVEPOINT s", STATE_UNREAD),
+    ("RELEASE s", UNCONFIRMED),
+    ("\u{feff}RELEASE s", UNCONFIRMED),
+];
+
+/// A check's answer: whether a transaction is `open`, then `probe` for the statement after it.
+fn probed_check(open: bool, probe: Option<Value>) -> Vec<u8> {
+    let state =
+        json!({"type": "ok", "response": {"type": "get_autocommit", "is_autocommit": !open}});
+    let results: Vec<Value> = std::iter::once(state).chain(probe).collect();
+    let body = json!({"baton": "after", "base_url": null, "results": results});
+    reply(
+        "200 OK",
+        "content-type: application/json\r\n",
+        &body.to_string(),
+    )
+}
+
+#[tokio::test]
+async fn a_savepoint_end_whose_stream_cannot_go_on_ends_the_session() {
+    let failed = json!({"type": "error", "error": {"message": "no", "code": "ANY"}});
+    for (sql, why) in UNSURE {
+        for open in [true, false] {
+            for probe in [Some(failed.clone()), None] {
+                let check = probed_check(open, probe);
+                let (server, mut s) = checked_with(true, ending_reply("c2"), check).await;
+                let (_, end) = read(&mut s, sql).await;
+                let (_, next) = read(&mut s, FAILED_WRITE).await;
+                assert!(
+                    ended_with(&end, why) && ended_with(&next, why),
+                    "{sql}, open {open}: {end:?}, then {next:?}"
+                );
+                let cursors = sent(&server, "cursor").len();
+                assert_eq!(cursors, 2, "{sql}, open {open}: the write stays home");
+                assert!(eventually(&server, "close", "after").await, "{sql}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_savepoint_end_whose_stream_goes_on_leaves_what_the_server_says() {
+    for (sql, _) in UNSURE {
+        for open in [true, false] {
+            let check = probed_check(open, Some(ran()));
+            let (server, mut s) = checked_with(true, ending_reply("c2"), check).await;
+            let (_, end) = read(&mut s, sql).await;
+            assert!(end.is_ok(), "{sql}, open {open}: {end:?}");
+            let next = s.script("SELECT 1").next().await.unwrap().map(|_| ());
+            assert!(next.is_ok(), "{sql}, open {open}: {next:?}");
+            let baton = &sent(&server, "describe").pop().unwrap()["baton"];
+            let kept = open.then_some("after");
+            assert_eq!(baton.as_str(), kept, "{sql}, open {open}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_an_unsure_end_runs_a_statement_after_its_check() {
+    let state = json!({"type": "get_autocommit"});
+    let probe = crate::libsql::catalog::execute("SELECT 1", &[]);
+    let alone = json!([state]);
+    // In this order: a take-back between the two still fails the statement.
+    let probed = json!([state, probe]);
+    let rows = [("COMMIT", &alone), (FAILED_WRITE, &alone)]
+        .into_iter()
+        .chain(UNSURE.map(|(sql, _)| (sql, &probed)));
+    for (sql, want) in rows {
+        let replies = vec![ending_reply("c1"), ending_reply("c2")];
+        let server = routed(hrana(replies, vec![false, false])).await;
+        let mut s = session(&server).await;
+        read(&mut s, "BEGIN").await.1.unwrap();
+        read(&mut s, sql).await.1.unwrap();
+        let checks = sent(&server, "get_autocommit");
+        assert_eq!(checks[0]["requests"], alone, "BEGIN");
+        assert_eq!(&checks[1]["requests"], want, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn a_commit_behind_a_byte_order_mark_whose_answer_is_lost_is_unconfirmed() {
+    for caller in [Caller::Waits, Caller::Cancels, Caller::Drops] {
+        assert_ends_with(caller, &["\u{feff}COMMIT"], Vec::new(), UNCONFIRMED).await;
+    }
+}
+
+/// A loopback proxy to sqld for `upstream` that holds every check back while `gate` is false.
+async fn check_holding_proxy(upstream: &str, gate: watch::Receiver<bool>) -> String {
+    use tokio::io::AsyncWriteExt as _;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = upstream.trim_start_matches("http://").to_owned();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let mut server = tokio::net::TcpStream::connect(&upstream).await.unwrap();
+            let mut gate = gate.clone();
+            tokio::spawn(async move {
+                loop {
+                    let request = crate::libsql::fake::read_request(&mut client).await;
+                    if request.is_empty() {
+                        return;
+                    }
+                    if request.contains("get_autocommit") {
+                        let _ = gate.wait_for(|open| *open).await;
+                    }
+                    if server.write_all(request.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let answer = read_answer(&mut server).await;
+                    if client.write_all(&answer).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    url
+}
+
+#[tokio::test]
+async fn sqld_a_transaction_taken_back_behind_a_savepoint_end_ends_the_session() {
+    let table = "taken_savepoint";
+    for (sql, why) in [("ROLLBACK TO s", STATE_UNREAD), ("RELEASE s", UNCONFIRMED)] {
+        let server = sqld_turn(table).await;
+        let (open, gate) = watch::channel(true);
+        let url = check_holding_proxy(server.url(), gate).await;
+        let mut s = sqld_session(&server, &url, None, None).await;
+        let insert = format!("INSERT INTO {table} VALUES (1)");
+        for before in ["BEGIN", "SAVEPOINT s", &insert] {
+            read(&mut s, before).await.1.unwrap();
+        }
+        // The other writer gets the lock, and so ends the transaction, before the check goes on.
+        let mut other = sqld_session(&server, server.url(), None, None).await;
+        open.send_replace(false);
+        let taking = async {
+            let waiting = format!("INSERT INTO {table} VALUES (99)");
+            read(&mut other, &waiting).await.1.unwrap();
+            open.send_replace(true);
+        };
+        let ((_, end), ()) = tokio::join!(read(&mut s, sql), taking);
+        let (_, next) = read(&mut s, &format!("INSERT INTO {table} VALUES (3)")).await;
+        let saved = sqld_rows_but_the_probe(&server, table).await;
+        assert_eq!(saved, 0, "{sql}: saved on its own: {end:?}, then {next:?}");
+        assert!(
+            ended_with(&end, why) && ended_with(&next, why),
+            "{sql}: {end:?}, then {next:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sqld_a_savepoint_or_transaction_that_ends_as_it_should_lets_the_session_go_on() {
+    let table = "savepoint_ends";
+    let insert = format!("INSERT INTO {table} VALUES (1)");
+    let insert = insert.as_str();
+    // Each script, and the rows it saves.
+    let scripts: [(&[&str], usize); 4] = [
+        (&["SAVEPOINT s", insert, "RELEASE s", insert], 2),
+        (&["BEGIN", insert, "ROLLBACK", insert], 1),
+        (
+            &[
+                "BEGIN",
+                "SAVEPOINT s",
+                insert,
+                "RELEASE s",
+                insert,
+                "COMMIT",
+            ],
+            2,
+        ),
+        (
+            &[
+                "BEGIN",
+                "SAVEPOINT s",
+                insert,
+                "ROLLBACK TO s",
+                insert,
+                "COMMIT",
+            ],
+            1,
+        ),
+    ];
+    for (script, saved) in scripts {
+        let server = sqld_turn(table).await;
+        let mut s = sqld_session(&server, server.url(), None, None).await;
+        for sql in script {
+            let (_, end) = read(&mut s, sql).await;
+            assert!(end.is_ok(), "{script:?}, {sql}: {end:?}");
+        }
+        assert_eq!(sqld_rows(&server, table).await, saved, "{script:?}");
+    }
+}
+
+// A write outside a transaction that gets an error status instead of the server's answer.
+
+fn says_may_have_committed(end: &Result<(), ExecuteError>) -> bool {
+    matches!(end, Err(e) if e.to_string().contains("may or may not have committed"))
+}
+
+/// An autocommit write whose cursor request gets `answer`, under `caller`: its error, or its
+/// settle's once dropped. The session must go on after it.
+async fn autocommit_write_answered(caller: Caller, answer: Vec<u8>) -> Result<(), ExecuteError> {
+    let (open, server) = gated_hrana(vec![answer], Vec::new()).await;
+    let mut s = drained_session(&server, ROOMY_DRAIN).await;
+    let end = match caller {
+        Caller::Waits => {
+            open.send_replace(true);
+            read(&mut s, FAILED_WRITE).await.1
+        }
+        Caller::Cancels => {
+            let cancel = s.cancel_handle();
+            let stop = async { cancel.cancel() };
+            let opened = open_after(&open, Duration::from_millis(50));
+            let (answer, _) = stopped_in_flight(&mut s, &server, FAILED_WRITE, stop, opened).await;
+            answer.map(|_| ())
+        }
+        Caller::Drops => {
+            drop_in_flight(&mut s, &server, FAILED_WRITE).await;
+            open.send_replace(true);
+            s.settle().await
+        }
+    };
+    goes_on(&mut s).await;
+    end
+}
+
+/// A write that gets a gateway's 502 or 504, under `caller`, says that it may have committed.
+async fn assert_gateway_status_is_unsure(caller: Caller) {
+    for status in ["502 Bad Gateway", "504 Gateway Timeout"] {
+        let end = autocommit_write_answered(caller, gateway_error(status)).await;
+        assert!(says_may_have_committed(&end), "{status}: {end:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_autocommit_write_a_gateway_answers_says_it_may_have_committed() {
+    assert_gateway_status_is_unsure(Caller::Waits).await;
+}
+
+#[tokio::test]
+async fn an_autocommit_write_cancelled_and_answered_by_a_gateway_says_it_may_have_committed() {
+    assert_gateway_status_is_unsure(Caller::Cancels).await;
+}
+
+#[tokio::test]
+async fn an_autocommit_write_dropped_and_answered_by_a_gateway_says_it_may_have_committed() {
+    assert_gateway_status_is_unsure(Caller::Drops).await;
+}
+
+#[tokio::test]
+async fn an_autocommit_write_refused_before_it_ran_does_not_say_it_may_have_committed() {
+    for caller in [Caller::Waits, Caller::Cancels, Caller::Drops] {
+        for status in ["400 Bad Request", "401 Unauthorized"] {
+            let refusal = reply(status, "", r#"{"error":"no"}"#);
+            let end = autocommit_write_answered(caller, refusal).await;
+            assert!(
+                end.is_err() && !says_may_have_committed(&end),
+                "{caller:?}, {status}: {end:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn sqld_a_saved_autocommit_write_a_gateway_answers_says_it_may_have_committed() {
+    let table = "gateway_insert";
+    for status in ["502 Bad Gateway", "504 Gateway Timeout"] {
+        let server = sqld_turn(table).await;
+        let url = swallowing_proxy(
+            server.url(),
+            Arc::new(AtomicBool::new(true)),
+            Arc::default(),
+            gateway_error(status),
+            CURSOR,
+        )
+        .await;
+        let mut s = sqld_session(&server, &url, None, None).await;
+        let (_, end) = read(&mut s, &format!("INSERT INTO {table} VALUES (1)")).await;
+        assert_eq!(sqld_rows(&server, table).await, 1, "{end:?}");
+        assert!(says_may_have_committed(&end), "{status}: {end:?}");
+    }
+}
+
+#[tokio::test]
+async fn sqld_a_write_that_cannot_be_parsed_does_not_say_it_may_have_committed() {
+    // sqld answers with its own 500, before it runs anything.
+    let table = "unparsed_insert";
+    let server = sqld_turn(table).await;
+    let mut s = sqld_session(&server, server.url(), None, None).await;
+    let (_, end) = read(&mut s, &format!("INSERT INTO {table} VALUES (")).await;
+    assert_eq!(sqld_rows(&server, table).await, 0);
+    assert!(
+        matches!(&end, Err(ExecuteError::Database { code, .. }) if code == "HTTP 500"),
+        "{end:?}"
+    );
+    assert!(!says_may_have_committed(&end), "{end:?}");
+}
+
+/// sqld's own 500 answers to a text it cannot parse, as measured.
+const UNPARSED: [&str; 2] = [
+    "Internal Error: `SQL string could not be parsed: unexpected end of input at (1, 12)`",
+    "Internal Error: `SQL string contains more than one statement`",
+];
+
+fn json_error(status: &str, error: &str) -> Vec<u8> {
+    let body = json!({"error": error}).to_string();
+    reply(status, "content-type: application/json\r\n", &body)
+}
+
+#[tokio::test]
+async fn an_autocommit_write_answered_by_any_status_a_proxy_may_give_says_it_may_have_committed() {
+    let mut answers = vec![
+        json_error("500 Internal Server Error", "upstream failed"),
+        json_error(
+            "500 Internal Server Error",
+            "Internal Error: `disk is gone`",
+        ),
+        // The text alone is not enough: sqld gives its parse refusal as a 500.
+        json_error("502 Bad Gateway", UNPARSED[0]),
+    ];
+    let pages = [
+        "403 Forbidden",
+        "404 Not Found",
+        "405 Method Not Allowed",
+        "500 Internal Server Error",
+        "503 Service Unavailable",
+    ];
+    answers.extend(pages.map(gateway_error));
+    for caller in [Caller::Waits, Caller::Cancels, Caller::Drops] {
+        for answer in &answers {
+            let end = autocommit_write_answered(caller, answer.clone()).await;
+            assert!(
+                says_may_have_committed(&end),
+                "{caller:?}, {}: {end:?}",
+                String::from_utf8_lossy(answer)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_autocommit_write_sqld_cannot_parse_keeps_its_plain_message() {
+    for caller in [Caller::Waits, Caller::Cancels, Caller::Drops] {
+        for error in UNPARSED {
+            let refusal = json_error("500 Internal Server Error", error);
+            let end = autocommit_write_answered(caller, refusal).await;
+            assert!(
+                matches!(&end, Err(ExecuteError::Database { code, message, .. })
+                    if code == "HTTP 500" && message == error),
+                "{caller:?}: {end:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_autocommit_write_answered_by_an_empty_error_says_only_that_it_may_have_committed() {
+    let end = autocommit_write_answered(Caller::Waits, reply("404 Not Found", "", "")).await;
+    assert!(
+        matches!(&end, Err(ExecuteError::Database { message, .. })
+            if message == "the statement may write, and it may or may not have committed"),
+        "{end:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_autocommit_read_answered_by_a_proxy_does_not_say_it_may_have_committed() {
+    for status in [
+        "404 Not Found",
+        "500 Internal Server Error",
+        "502 Bad Gateway",
+    ] {
+        let (open, server) = gated_hrana(vec![gateway_error(status)], Vec::new()).await;
+        open.send_replace(true);
+        let mut s = drained_session(&server, ROOMY_DRAIN).await;
+        let (_, end) = read(&mut s, "SELECT x FROM t").await;
+        assert!(
+            end.is_err() && !says_may_have_committed(&end),
+            "{status}: {end:?}"
+        );
+        goes_on(&mut s).await;
+    }
+}
+
+// The drain cap bounds the check after a drain too, and what a dropped drain had not read or
+// not told stays owed to a later call.
+
+use super::{Client, Driver, LibsqlCancel, LibsqlDriver, Shared, State, probe};
+use crate::libsql::fake::conn;
+use crate::session::StreamItem;
+
+/// `hrana_then`, except that the check on the baton c9 is never answered.
+fn hrana_unchecked(
+    held: bool,
+    cursor: Parts,
+) -> impl Fn(&str, &Value) -> Parts + Send + Sync + 'static {
+    hrana_checked_after(Duration::from_secs(60), held, cursor)
+}
+
+/// `hrana_then`, except that the check on the baton c9 is answered `delay` late. Inside a
+/// transaction when `held`, which that answer says is still open.
+fn hrana_checked_after(
+    delay: Duration,
+    held: bool,
+    cursor: Parts,
+) -> impl Fn(&str, &Value) -> Parts + Send + Sync + 'static {
+    let (before, autocommit) = if held {
+        (vec![ending_reply("c1")], vec![false, false])
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let inner = hrana_then(before, autocommit, cursor);
+    move |path, body| {
+        let mut parts = inner(path, body);
+        if body["requests"][0]["type"] == "get_autocommit" && body["baton"] == "c9" {
+            parts.insert(0, (delay, Vec::new()));
+        }
+        parts
+    }
+}
+
+/// Well past a 300 ms drain cap, and well short of the 30 s a request may take.
+const PAST_THE_CAP: Duration = Duration::from_secs(3);
+
+/// A session at a 300 ms drain cap whose next statement returns two rows and ends at once, and
+/// whose check is then never answered.
+async fn unchecked_session(held: bool) -> (Routed, Session) {
+    let lines = [head("c9"), BEGIN.into(), ROW.into(), ROW.into(), END.into()];
+    let whole = chunked(&lines.each_ref().map(String::as_str), true);
+    let server = routed(hrana_unchecked(held, at_once(whole))).await;
+    let mut s = drained_session(&server, Duration::from_millis(300)).await;
+    if held {
+        read(&mut s, "BEGIN").await.1.unwrap();
+    }
+    (server, s)
+}
+
+#[tokio::test]
+async fn a_settle_whose_check_is_never_answered_keeps_the_drain_cap() {
+    for held in [false, true] {
+        let (_server, mut s) = unchecked_session(held).await;
+        owe_write(&mut s, RETURNING).await;
+        let settled = tokio::time::timeout(PAST_THE_CAP, s.settle()).await;
+        assert!(settled.is_ok(), "held {held}: settle outlasts its cap");
+    }
+}
+
+#[tokio::test]
+async fn a_truncated_write_whose_check_is_never_answered_keeps_the_drain_cap() {
+    for held in [false, true] {
+        let (_server, mut s) = unchecked_session(held).await;
+        let mut script = s.script(RETURNING);
+        let p = script.next().await.unwrap().unwrap();
+        let mut stream = p.execute(limited(1, OnTruncate::Drain)).await.unwrap();
+        let end = tokio::time::timeout(PAST_THE_CAP, async {
+            while let Ok(Some(_)) = stream.next_batch().await {}
+        })
+        .await;
+        assert!(end.is_ok(), "held {held}: the drain outlasts its cap");
+    }
+}
+
+/// How many checks went out on the baton c9.
+fn checks_on_c9(server: &Routed) -> usize {
+    let checks = sent(server, "get_autocommit");
+    checks.iter().filter(|b| b["baton"] == "c9").count()
+}
+
+/// Statements that end cleanly, whether they run in a transaction, and why the session has ended
+/// when the check after them is not answered; `None` is a statement that stands.
+const UNCHECKED: [(&str, bool, Option<&str>); 3] = [
+    ("COMMIT", true, None),
+    (FAILED_WRITE, false, None),
+    (FAILED_WRITE, true, Some(STATE_UNREAD)),
+];
+
+/// The confirmed statement stands or its session ended, as `UNCHECKED` says; its check was sent
+/// once and its stream closed.
+async fn assert_unchecked(
+    server: &Routed,
+    s: &mut Session,
+    end: Result<(), ExecuteError>,
+    (sql, held, why): (&str, bool, Option<&str>),
+) {
+    match why {
+        None => {
+            assert!(end.is_ok(), "{sql}, held {held}: {end:?}");
+            goes_on(s).await;
+        }
+        Some(why) => {
+            let (_, next) = read(s, "SELECT 1").await;
+            assert!(
+                ended_with(&end, why) && ended_with(&next, why),
+                "{sql}, held {held}: {end:?}, then {next:?}"
+            );
+        }
+    }
+    assert_eq!(checks_on_c9(server), 1, "{sql}, held {held}: sent once");
+    assert!(
+        eventually(server, "close", "c9").await,
+        "{sql}, held {held}: its stream is closed"
+    );
+}
+
+/// How long a statement whose check is never answered may take: a 500 ms bound, the second the
+/// check always gets, and some room.
+const BOUND_AND_FLOOR: Duration = Duration::from_millis(2300);
+
+#[tokio::test]
+async fn a_check_never_answered_keeps_the_statement_timeout() {
+    for case in UNCHECKED {
+        let (sql, held, _) = case;
+        let server = routed(hrana_unchecked(held, at_once(ending_reply("c9")))).await;
+        let mut s = timed_session(&server, Duration::from_millis(500)).await;
+        if held {
+            read(&mut s, "BEGIN").await.1.unwrap();
+        }
+        let ran = tokio::time::timeout(BOUND_AND_FLOOR, read(&mut s, sql)).await;
+        let (_, end) = ran.unwrap_or_else(|_| panic!("{sql}, held {held}: outlasts its timeout"));
+        assert_unchecked(&server, &mut s, end, case).await;
+    }
+}
+
+#[tokio::test]
+async fn a_cancel_during_a_check_never_answered_leaves_it_one_second() {
+    for case in UNCHECKED {
+        let (sql, held, _) = case;
+        let server = routed(hrana_unchecked(held, at_once(ending_reply("c9")))).await;
+        let mut s = drained_session(&server, ROOMY_DRAIN).await;
+        if held {
+            read(&mut s, "BEGIN").await.1.unwrap();
+        }
+        let handle = s.cancel_handle();
+        let cancel = async {
+            while checks_on_c9(&server) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            handle.cancel();
+        };
+        let run = async { tokio::join!(read(&mut s, sql), cancel).0 };
+        let ran = tokio::time::timeout(BOUND_AND_FLOOR, run).await;
+        let (_, end) = ran.unwrap_or_else(|_| panic!("{sql}, held {held}: outlasts its cancel"));
+        assert_unchecked(&server, &mut s, end, case).await;
+    }
+}
+
+#[tokio::test]
+async fn a_cancel_during_the_wait_for_the_body_to_close_leaves_the_check_one_second() {
+    for case in UNCHECKED {
+        let (sql, held, _) = case;
+        let c9 = head("c9");
+        let server = routed(hrana_unchecked(held, stalled(&[&c9, BEGIN_NONE, END]))).await;
+        let mut s = drained_session(&server, ROOMY_DRAIN).await;
+        if held {
+            read(&mut s, "BEGIN").await.1.unwrap();
+        }
+        let seen = cancelled_after_columns(&mut s, sql, Limits::default()).await;
+        assert!(
+            seen.took < Duration::from_millis(1900),
+            "{sql}, held {held}: the body and the check are not waited for in turn: {seen:?}"
+        );
+        assert_unchecked(&server, &mut s, seen.answer.map(|_| ()), case).await;
+    }
+}
+
+#[tokio::test]
+async fn a_check_never_answered_in_a_grace_keeps_the_grace() {
+    for case in UNCHECKED {
+        let (sql, held, _) = case;
+        let c9 = head("c9");
+        let parts = late(&[&c9, BEGIN_NONE], &[END], WHOLE);
+        let server = routed(hrana_unchecked(held, parts)).await;
+        let mut s = drained_session(&server, ROOMY_DRAIN).await;
+        if held {
+            read(&mut s, "BEGIN").await.1.unwrap();
+        }
+        let seen = cancelled_after_columns(&mut s, sql, Limits::default()).await;
+        assert!(
+            seen.took < SOON + Duration::from_millis(2800),
+            "{sql}, held {held}: a second of grace, then one for the check: {seen:?}"
+        );
+        assert_unchecked(&server, &mut s, seen.answer.map(|_| ()), case).await;
+    }
+}
+
+#[tokio::test]
+async fn a_body_left_open_after_its_end_counts_against_the_drain_cap() {
+    for (delay, most) in [
+        (Duration::ZERO, Duration::from_millis(1200)),
+        (Duration::from_secs(60), Duration::from_millis(1900)),
+    ] {
+        let c9 = head("c9");
+        let open = stalled(&[&c9, BEGIN, ROW, END]);
+        let server = routed(hrana_checked_after(delay, false, open)).await;
+        let mut s = drained_session(&server, Duration::from_millis(300)).await;
+        owe_write(&mut s, RETURNING).await;
+        let started = Instant::now();
+        s.settle().await.expect("the write is saved");
+        let took = started.elapsed();
+        assert!(took < most, "check {delay:?} late: {took:?}");
+        goes_on(&mut s).await;
+    }
+}
+
+#[tokio::test]
+async fn the_drain_and_the_body_left_open_count_against_the_bound_of_the_check() {
+    let c9 = head("c9");
+    let begun = [c9.as_str(), BEGIN, ROW];
+    let end = format!("{:x}\r\n{END}\n\r\n", END.len() + 1).into_bytes();
+    let late_end = vec![
+        (Duration::ZERO, chunked(&begun, false)),
+        (Duration::from_millis(1500), end),
+        (Duration::ZERO, b"0\r\n\r\n".to_vec()),
+    ];
+    let open = stalled(&[&c9, BEGIN, ROW, END]);
+    // Each case spends half its cap or more before the check, which gets the rest and its second.
+    let cap = 3;
+    for (case, parts) in [("a late end", late_end), ("an open body", open)] {
+        let server = routed(hrana_unchecked(false, parts)).await;
+        let mut s = drained_session(&server, Duration::from_secs(cap)).await;
+        owe_write(&mut s, RETURNING).await;
+        let started = Instant::now();
+        s.settle().await.expect("the write is saved");
+        let took = started.elapsed();
+        let most = Duration::from_secs(cap + 1) + Duration::from_millis(900);
+        assert!(took < most, "{case}: {took:?}");
+    }
+}
+
+/// After the 300 ms bound of the tests below, and inside the second the check always gets.
+const PAST_THE_BOUND: Duration = Duration::from_millis(800);
+
+/// The write in a transaction whose check came late is `end`, and the transaction goes on.
+async fn assert_late_check_read(server: &Routed, s: &mut Session, end: Result<(), ExecuteError>) {
+    assert!(end.is_ok(), "the late answer is read: {end:?}");
+    assert_eq!(checks_on_c9(server), 1, "the check is not sent again");
+    s.script("SELECT 1").next().await.unwrap().unwrap();
+    let baton = sent(server, "describe").pop().unwrap()["baton"].clone();
+    assert!(baton.is_string(), "the transaction goes on: {baton}");
+}
+
+#[tokio::test]
+async fn a_check_answered_past_the_drain_cap_but_within_its_second_is_read() {
+    let ends = at_once(chunked(&[&head("c9"), BEGIN, ROW, END], true));
+    let server = routed(hrana_checked_after(PAST_THE_BOUND, true, ends)).await;
+    let mut s = drained_session(&server, Duration::from_millis(300)).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    owe_write(&mut s, RETURNING).await;
+    let settled = s.settle().await;
+    assert_late_check_read(&server, &mut s, settled).await;
+}
+
+#[tokio::test]
+async fn a_check_answered_past_the_statement_timeout_but_within_its_second_is_read() {
+    let ends = at_once(ending_reply("c9"));
+    let server = routed(hrana_checked_after(PAST_THE_BOUND, true, ends)).await;
+    let mut s = timed_session(&server, Duration::from_millis(300)).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    let (_, end) = read(&mut s, FAILED_WRITE).await;
+    assert_late_check_read(&server, &mut s, end).await;
+}
+
+#[tokio::test]
+async fn a_check_answered_within_a_second_of_a_cancel_is_read() {
+    let ends = at_once(ending_reply("c9"));
+    let server = routed(hrana_checked_after(Duration::from_millis(300), true, ends)).await;
+    let mut s = drained_session(&server, ROOMY_DRAIN).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    // Every wait of the write but its check is over by the time of the cancel.
+    let handle = s.cancel_handle();
+    let cancel = async {
+        while checks_on_c9(&server) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        handle.cancel();
+    };
+    let ((_, end), ()) = tokio::join!(read(&mut s, FAILED_WRITE), cancel);
+    assert_late_check_read(&server, &mut s, end).await;
+}
+
+/// A driver with no session around it, so a test can execute a statement that was prepared
+/// before the one ahead of it ended: preparing spends the cancels so far, executing does not.
+async fn bare_driver(server: &Routed, drain: Duration) -> LibsqlDriver {
+    let client = Client::new(&conn(&server.url), None, None).unwrap();
+    let scope = probe(&client).await.unwrap();
+    LibsqlDriver {
+        shared: Arc::new(Shared {
+            client,
+            scope,
+            read_only: false,
+            timeout: None,
+            drain,
+            cancel: Arc::new(LibsqlCancel::new()),
+            state: Mutex::new(State::Idle { baton: None }),
+            ended: watch::Sender::new(None),
+            unreported: Mutex::new(None),
+        }),
+    }
+}
+
+/// Prepares a write and a read, executes the write, and cancels while its check is unanswered:
+/// at its live end, or when `owed` while the read drains it. Gives what the read's execute says
+/// and how many statements were sent.
+async fn cancelled_in_the_check_before_a_read(owed: bool) -> (Result<(), ExecuteError>, usize) {
+    let ends = at_once(chunked(&[&head("c9"), BEGIN, ROW, END], true));
+    let server = routed(hrana_unchecked(false, ends)).await;
+    let mut driver = bare_driver(&server, ROOMY_DRAIN).await;
+    let mut write = driver.start_script(RETURNING);
+    let mut next = driver.start_script("SELECT 1");
+    LibsqlDriver::prepare_next(&mut write)
+        .await
+        .unwrap()
+        .unwrap();
+    LibsqlDriver::prepare_next(&mut next)
+        .await
+        .unwrap()
+        .unwrap();
+    let cancel = async {
+        while checks_on_c9(&server) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        driver.shared.cancel.cancel();
+    };
+    let run = async {
+        let (_, mut stream) = LibsqlDriver::execute(&mut write, Limits::default()).await?;
+        if !owed {
+            while let StreamItem::Batch(_) = LibsqlDriver::next_event(&mut stream).await? {}
+        }
+        drop(stream);
+        LibsqlDriver::execute(&mut next, Limits::default())
+            .await
+            .map(|_| ())
+    };
+    let (end, ()) = tokio::join!(run, cancel);
+    (end, sent(&server, "cursor").len())
+}
+
+#[tokio::test]
+async fn a_cancel_spent_on_a_live_check_does_not_stop_the_next_statement() {
+    let (end, sent) = cancelled_in_the_check_before_a_read(false).await;
+    assert!(end.is_ok() && sent == 2, "{end:?}, {sent} sent");
+}
+
+#[tokio::test]
+async fn a_cancel_while_an_owed_statement_is_checked_stops_the_next_one() {
+    let (end, sent) = cancelled_in_the_check_before_a_read(true).await;
+    assert!(
+        matches!(end, Err(ExecuteError::Cancelled)) && sent == 1,
+        "{end:?}, {sent} sent"
+    );
+}
+
+/// How long a test lets a drain run before it drops the call.
+const DROPPED_AT: Duration = Duration::from_millis(100);
+
+/// Drops `call` while it still waits.
+async fn dropped_waiting<F: Future>(call: F) {
+    let early = tokio::time::timeout(DROPPED_AT, call).await;
+    assert!(early.is_err(), "the call is still waiting");
+}
+
+#[tokio::test]
+async fn a_settle_dropped_mid_drain_does_not_make_the_next_settle_ok() {
+    for (sql, held) in [
+        (FAILED_WRITE, false),
+        (FAILED_WRITE, true),
+        ("COMMIT", true),
+    ] {
+        let head = head("c9");
+        let (_server, mut s) = stalling_session(&[head.as_str(), BEGIN_NONE], held).await;
+        owe_write(&mut s, sql).await;
+        dropped_waiting(s.settle()).await;
+        let settled = s.settle().await;
+        assert!(
+            settled.is_err(),
+            "{sql}, held {held}: its end was never read"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_settle_dropped_mid_drain_does_not_make_close_ok() {
+    let head = head("c9");
+    let (_server, mut s) = stalling_session(&[head.as_str(), BEGIN_NONE], false).await;
+    owe_write(&mut s, FAILED_WRITE).await;
+    dropped_waiting(s.settle()).await;
+    let closed = s.close().await;
+    assert!(closed.is_err(), "its end was never read");
+}
+
+#[tokio::test]
+async fn a_next_statement_dropped_mid_drain_does_not_make_settle_ok() {
+    let head = head("c9");
+    let (_server, mut s) = stalling_session(&[head.as_str(), BEGIN_NONE], false).await;
+    owe_write(&mut s, FAILED_WRITE).await;
+    dropped_waiting(s.script("SELECT 1").next()).await;
+    let settled = s.settle().await;
+    assert!(settled.is_err(), "its end was never read");
+}
+
+#[tokio::test]
+async fn a_truncating_drain_dropped_does_not_make_settle_ok() {
+    let head = head("c9");
+    let lines = [head.as_str(), BEGIN, ROW, ROW];
+    let (_server, mut s) = stalling_session(&lines, false).await;
+    {
+        let mut script = s.script(RETURNING);
+        let p = script.next().await.unwrap().unwrap();
+        let mut stream = p.execute(limited(1, OnTruncate::Drain)).await.unwrap();
+        dropped_waiting(stream.next_batch()).await;
+    }
+    let settled = s.settle().await;
+    assert!(settled.is_err(), "its end was never read");
+}
+
+#[tokio::test]
+async fn a_settle_dropped_in_the_check_keeps_the_statements_own_failure() {
+    let whole = chunked(&[head("c9").as_str(), BEGIN, ROW, FAILED], true);
+    let server = routed(hrana_unchecked(false, at_once(whole))).await;
+    let mut s = drained_session(&server, ROOMY_DRAIN).await;
+    owe_write(&mut s, RETURNING).await;
+    dropped_waiting(s.settle()).await;
+    let settled = tokio::time::timeout(ROOMY_DRAIN * 2, s.settle()).await;
+    assert!(
+        settled.as_ref().is_ok_and(constraint),
+        "the failure was read, then lost: {settled:?}"
+    );
+}
+
+/// Well past `DROPPED_AT`, when the statement of a resumed drain ends.
+const AFTER_THE_DROP: Duration = Duration::from_millis(500);
+
+/// A call dropped while it drains what an earlier one left.
+#[derive(Debug, Clone, Copy)]
+enum Dropper {
+    Settle,
+    NextStatement,
+    Truncating,
+}
+
+#[tokio::test]
+async fn a_dropped_drain_is_resumed_and_the_statement_told_once() {
+    for by in [Dropper::Settle, Dropper::NextStatement, Dropper::Truncating] {
+        for fails in [false, true] {
+            let c9 = head("c9");
+            let end = if fails { FAILED } else { END };
+            let mut parts = at_once(chunked(&[&c9, BEGIN, ROW, ROW], false));
+            let line = format!("{:x}\r\n{end}\n\r\n0\r\n\r\n", end.len() + 1);
+            parts.push((AFTER_THE_DROP, line.into_bytes()));
+            let (server, mut s) = answering(parts, false).await;
+            match by {
+                Dropper::Settle => {
+                    owe_write(&mut s, RETURNING).await;
+                    dropped_waiting(s.settle()).await;
+                }
+                Dropper::NextStatement => {
+                    owe_write(&mut s, RETURNING).await;
+                    dropped_waiting(s.script("SELECT 1").next()).await;
+                }
+                Dropper::Truncating => {
+                    let mut script = s.script(RETURNING);
+                    let p = script.next().await.unwrap().unwrap();
+                    let mut stream = p.execute(limited(1, OnTruncate::Drain)).await.unwrap();
+                    dropped_waiting(stream.next_batch()).await;
+                }
+            }
+            let settled = s.settle().await;
+            if fails {
+                assert!(constraint(&settled), "{by:?}: {settled:?}");
+            } else {
+                assert!(settled.is_ok(), "{by:?}: {settled:?}");
+            }
+            s.settle().await.expect("told once");
+            assert_eq!(sent(&server, "cursor").len(), 1, "{by:?}: sent once");
+            goes_on(&mut s).await;
+        }
+    }
+}
+
+/// Statements whose end was read, whether they run in a transaction and fail, and why the
+/// session has ended when the check after them was dropped; `None` is a session that goes on.
+const READ_ENDS: [(&str, bool, bool, Option<&str>); 6] = [
+    (RETURNING, false, false, None),
+    (RETURNING, false, true, None),
+    (RETURNING, true, false, Some(STATE_UNREAD)),
+    (RETURNING, true, true, Some(STATE_UNREAD)),
+    ("COMMIT", true, false, None),
+    ("RELEASE s", true, false, Some(UNCONFIRMED)),
+];
+
+/// A session whose next statement ends as `fails` says, and is then held up for longer than any
+/// test waits: in its body's end when `tail`, else in its check.
+async fn held_up_after_its_end(tail: bool, held: bool, fails: bool) -> (Routed, Session) {
+    let c9 = head("c9");
+    let lines = [c9.as_str(), BEGIN, ROW, if fails { FAILED } else { END }];
+    let parts = if tail {
+        stalled(&lines)
+    } else {
+        at_once(chunked(&lines, true))
+    };
+    let server = routed(hrana_unchecked(held, parts)).await;
+    let mut s = drained_session(&server, ROOMY_DRAIN).await;
+    if held {
+        read(&mut s, "BEGIN").await.1.unwrap();
+    }
+    (server, s)
+}
+
+/// After a call dropped past a statement's end, for each of `READ_ENDS` and each place to wait:
+/// settle, close and a next statement each tell what was read. `drop_call` runs the statement
+/// and drops the call.
+async fn assert_read_ends_are_kept(drop_call: impl AsyncFn(&mut Session, &str)) {
+    for tail in [true, false] {
+        for (sql, held, fails, why) in READ_ENDS {
+            let case = format!("{sql}, tail {tail}, held {held}, fails {fails}");
+            // What a settle or close says of it: its own failure first, then the session's end.
+            let told = |end: &Result<(), ExecuteError>| match (fails, why) {
+                (true, _) => constraint(end),
+                (false, Some(why)) => ended_with(end, why),
+                (false, None) => end.is_ok(),
+            };
+            let next_says = |next: &Result<(), ExecuteError>| match why {
+                Some(why) => ended_with(next, why),
+                None => next.is_ok(),
+            };
+
+            let (server, mut s) = held_up_after_its_end(tail, held, fails).await;
+            drop_call(&mut s, sql).await;
+            let settled = s.settle().await;
+            assert!(told(&settled), "{case}, settle: {settled:?}");
+            s.settle().await.expect("told once");
+            let (_, next) = read(&mut s, "SELECT 1").await;
+            assert!(next_says(&next), "{case}, after settle: {next:?}");
+            assert!(eventually(&server, "close", "c9").await, "{case}: closed");
+
+            let (_server, mut s) = held_up_after_its_end(tail, held, fails).await;
+            drop_call(&mut s, sql).await;
+            let closed = s.close().await;
+            assert!(told(&closed), "{case}, close: {closed:?}");
+
+            let (_server, mut s) = held_up_after_its_end(tail, held, fails).await;
+            drop_call(&mut s, sql).await;
+            let (_, next) = read(&mut s, "SELECT 1").await;
+            assert!(next_says(&next), "{case}, next: {next:?}");
+            let settled = s.settle().await;
+            assert!(told(&settled), "{case}, settle after next: {settled:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_settle_dropped_after_the_statements_end_keeps_what_it_read() {
+    assert_read_ends_are_kept(async |s: &mut Session, sql: &str| {
+        owe_write(s, sql).await;
+        dropped_waiting(s.settle()).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_next_statement_dropped_after_the_owed_ones_end_keeps_what_it_read() {
+    assert_read_ends_are_kept(async |s: &mut Session, sql: &str| {
+        owe_write(s, sql).await;
+        dropped_waiting(s.script("SELECT 1").next()).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_live_call_dropped_after_the_statements_end_keeps_what_it_read() {
+    assert_read_ends_are_kept(async |s: &mut Session, sql: &str| {
+        let mut script = s.script(sql);
+        let p = script.next().await.unwrap().unwrap();
+        let mut stream = p.execute(Limits::default()).await.unwrap();
+        dropped_waiting(async { while let Ok(Some(_)) = stream.next_batch().await {} }).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_execute_dropped_in_the_check_after_a_failure_before_its_columns_keeps_it() {
+    let whole = chunked(&[&head("c9"), FAILED], true);
+    let server = routed(hrana_unchecked(false, at_once(whole))).await;
+    let mut s = drained_session(&server, ROOMY_DRAIN).await;
+    {
+        let mut script = s.script(FAILED_WRITE);
+        let p = script.next().await.unwrap().unwrap();
+        dropped_waiting(p.execute(Limits::default())).await;
+    }
+    let settled = s.settle().await;
+    assert!(constraint(&settled), "{settled:?}");
+    goes_on(&mut s).await;
+}
+
+#[tokio::test]
+async fn an_error_returned_to_its_live_caller_is_not_reported_again() {
+    // Before the columns, after them, and at the end of a truncating drain.
+    let c9 = head("c9");
+    let early = [c9.as_str(), FAILED];
+    let late = [c9.as_str(), BEGIN, ROW, ROW, FAILED];
+    let all = Limits::default;
+    let cases = [
+        (&early[..], all()),
+        (&late[..], all()),
+        (&late[..], limited(1, OnTruncate::Drain)),
+    ];
+    for (lines, limits) in cases {
+        let (_server, mut s) = answering(at_once(chunked(lines, true)), true).await;
+        let end = {
+            let mut script = s.script(RETURNING);
+            let p = script.next().await.unwrap().unwrap();
+            match p.execute(limits).await {
+                Err(e) => Err(e),
+                Ok(mut stream) => loop {
+                    match stream.next_batch().await {
+                        Ok(Some(_)) => {}
+                        Ok(None) => break Ok(()),
+                        Err(e) => break Err(e),
+                    }
+                },
+            }
+        };
+        assert!(constraint(&end), "{end:?}");
+        s.settle().await.expect("told to its caller already");
+        s.close().await.expect("told to its caller already");
+    }
+}
+
+/// A session owing a write that fails in a transaction the server then no longer has.
+async fn owed_failure_taken_back() -> Session {
+    let failing = chunked(&[&head("c2"), BEGIN, ROW, FAILED], true);
+    let replies = vec![ending_reply("c1"), failing];
+    let server = routed(hrana(replies, vec![false, true])).await;
+    let mut s = session(&server).await;
+    read(&mut s, "BEGIN").await.1.unwrap();
+    owe_write(&mut s, RETURNING).await;
+    s
+}
+
+#[tokio::test]
+async fn settle_tells_an_owed_failure_before_the_end_of_its_transaction() {
+    let mut s = owed_failure_taken_back().await;
+    let settled = s.settle().await;
+    assert!(constraint(&settled), "{settled:?}");
+    let (_, next) = read(&mut s, "SELECT 1").await;
+    assert!(ended_with(&next, TAKEN_BACK), "{next:?}");
+}
+
+#[tokio::test]
+async fn close_tells_an_owed_failure_before_the_end_of_its_transaction() {
+    let closed = owed_failure_taken_back().await.close().await;
+    assert!(constraint(&closed), "{closed:?}");
+}
+
+#[tokio::test]
+async fn a_next_statement_tells_the_end_of_the_transaction_and_leaves_the_failure_to_settle() {
+    let mut s = owed_failure_taken_back().await;
+    let (_, next) = read(&mut s, "SELECT 1").await;
+    assert!(ended_with(&next, TAKEN_BACK), "{next:?}");
+    let settled = s.settle().await;
+    assert!(constraint(&settled), "{settled:?}");
+}
+
+#[tokio::test]
+async fn an_earlier_failure_does_not_hide_the_unknown_fate_of_the_owed_write() {
+    let c9 = head("c9");
+    let stall = stalled(&[&c9, BEGIN_NONE]);
+    let server = routed(hrana_then(vec![failing_reply("c1")], Vec::new(), stall)).await;
+    let mut s = drained_session(&server, Duration::from_millis(200)).await;
+    // The second write's prepare drains the first, whose failure stays unreported.
+    owe_write(&mut s, "/*unknown*/ UPDATE t SET x = 1").await;
+    owe_write(&mut s, FAILED_WRITE).await;
+    let settled = s.settle().await;
+    assert!(
+        matches!(settled, Err(ExecuteError::WriteUnconfirmed)),
+        "{settled:?}"
+    );
+    let settled = s.settle().await;
+    assert!(constraint(&settled), "{settled:?}");
 }
