@@ -1850,7 +1850,8 @@ impl Session {
     /// with the session closed, its fate unknown; a dropped read's failure is reported, once,
     /// only when it failed the caller's open transaction, and the transaction state may not
     /// reflect a dropped statement until a settle. A rollback of the transaction discards such a
-    /// read's failure, unless a refused statement or a commit already met the failed block.
+    /// read's failure, unless a refused statement or a commit already met the failed block, and
+    /// a later write's failure or unknown fate is reported in its place.
     /// SurrealDB reports its failure, or the stop that ended it, here once: it stops a dropped
     /// read, and lets a dropped write run on under the cap.
     /// MongoDB runs a dropped, cancelled or timed-out write on in a task and reports its failure
@@ -2717,7 +2718,7 @@ impl Session {
     /// fate unknown.
     /// A write whose `execute` was dropped is reported as [`Session::settle`] reports it; on
     /// Postgres a read that failed the open transaction is too, if its error was already read
-    /// and no rollback discarded it.
+    /// and no rollback or later write took its place.
     /// Where this says `SessionClosed` for a write whose fate is unknown, the answer is
     /// [`ExecuteError::WriteUnconfirmed`].
     pub async fn close(self) -> Result<(), ExecuteError> {

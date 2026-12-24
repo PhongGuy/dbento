@@ -21,6 +21,8 @@ use crate::support::{PgFixture, pg_fixture, run};
 enum Flow {
     Open,
     Hold,
+    /// Closes the session's connection with what is held.
+    Cut,
     /// Passes everything up to and including the next error message, then acts as `Hold`, or
     /// with `end` closes the session's connection. Set it only while the server is silent.
     UpToError {
@@ -111,6 +113,7 @@ async fn relay(mut server: OwnedReadHalf, mut client: OwnedWriteHalf, flow: watc
         let (pass, end) = match now {
             Flow::Open => (held.len(), over),
             Flow::Hold => (0, false),
+            Flow::Cut => (0, true),
             Flow::UpToError { end } => match end_of_error(&held) {
                 Some(pass) => {
                     flow.send_replace(Flow::Hold);
@@ -278,6 +281,31 @@ async fn closing_reports_an_error_a_dropped_settle_had_read_in_a_transaction() {
     .expect("the error never reached the proxy")
     .unwrap();
     dropped_settle(&mut s, Duration::from_millis(500)).await;
+    let c = closed(s).await;
+    assert!(division_by_zero(&c), "{c:?}");
+}
+
+#[tokio::test]
+async fn a_rollback_lost_with_the_connection_leaves_the_read_error_for_close() {
+    let (fx, proxy) = through_a_proxy().await;
+    let mut s = fx.session(SessionOptions::default()).await;
+    s.begin().await.unwrap();
+    let mut one_row = Limits::default();
+    one_row.max_rows = Some(1);
+    let cut = "SELECT repeat('x', 20000), 1 / (4 - g) FROM generate_series(1, 4) g";
+    run(&mut s, cut, one_row).await.remove(0).unwrap();
+    {
+        let mut script = s.script("ROLLBACK");
+        let pending = script.next().await.unwrap().unwrap();
+        // Held from here on, so the ROLLBACK's answer never arrives.
+        proxy.flow.send_replace(Flow::Hold);
+        let execute = pending.execute(Limits::default());
+        let r = tokio::time::timeout(Duration::from_millis(300), execute).await;
+        assert!(r.is_err(), "the ROLLBACK answered through the hold");
+    }
+    proxy.flow.send_replace(Flow::Cut);
+    let r = settled(&mut s).await;
+    assert!(matches!(r, Err(ExecuteError::SessionClosed)), "{r:?}");
     let c = closed(s).await;
     assert!(division_by_zero(&c), "{c:?}");
 }

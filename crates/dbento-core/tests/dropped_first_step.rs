@@ -1304,7 +1304,7 @@ mod postgres {
     }
 
     #[tokio::test]
-    async fn a_writes_error_after_a_reads_keeps_the_first_past_the_rollback() {
+    async fn a_writes_error_replaces_an_earlier_reads_and_outlives_the_rollback() {
         let Held {
             fx: _fx,
             holder,
@@ -1320,8 +1320,104 @@ mod postgres {
         abandon(&mut s, "INSERT INTO t VALUES (1, 'session')").await;
         holder.batch_execute("COMMIT").await.unwrap();
         s.rollback().await.unwrap();
-        reported_once("read then write", &mut s).await;
+        let r = settled(&mut s).await;
+        assert!(duplicate_key(&r), "{r:?}");
+        settled(&mut s).await.unwrap();
         closed(s).await.unwrap();
+    }
+
+    /// A session that owes the report of a read's failure from a committed transaction, and
+    /// whose dropped insert now waits on the holder's open insert of its key.
+    async fn read_error_then_waiting_insert(opts: SessionOptions) -> Held {
+        let mut held = behind_a_holder(opts, HOLD_KEY).await;
+        run_cut(&mut held.s, &format!("BEGIN; {FAILS_ONCE_CUT}; COMMIT")).await;
+        abandon(&mut held.s, "INSERT INTO t VALUES (1, 'session')").await;
+        assert!(
+            waiting_on_a_lock(&held.fx, &held.pid).await,
+            "the insert never waited"
+        );
+        held
+    }
+
+    fn short_drain_cap() -> SessionOptions {
+        let mut opts = SessionOptions::default();
+        opts.bounds.drain = Some(Duration::from_secs(1));
+        opts
+    }
+
+    #[tokio::test]
+    async fn a_write_stopped_at_the_cap_outranks_an_earlier_read_error() {
+        let mut held = read_error_then_waiting_insert(short_drain_cap()).await;
+        let r = settled(&mut held.s).await;
+        assert!(matches!(r, Err(ExecuteError::StoppedAtDrainCap)), "{r:?}");
+        let c = closed(held.s).await;
+        assert!(!division_by_zero(&c), "{c:?}");
+    }
+
+    #[tokio::test]
+    async fn closing_reports_a_write_stopped_at_the_cap_over_an_earlier_read_error() {
+        let held = read_error_then_waiting_insert(short_drain_cap()).await;
+        let c = closed(held.s).await;
+        assert!(matches!(c, Err(ExecuteError::StoppedAtDrainCap)), "{c:?}");
+    }
+
+    #[test]
+    fn a_write_whose_connection_ends_outranks_an_earlier_read_error() {
+        on_its_own_thread(async {
+            let mut held = read_error_then_waiting_insert(SessionOptions::default()).await;
+            let (r, ()) = tokio::join!(held.s.settle(), async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                terminate(&held.holder, &held.pid).await;
+            });
+            assert!(matches!(r, Err(ExecuteError::WriteUnconfirmed)), "{r:?}");
+            let c = closed(held.s).await;
+            assert!(!division_by_zero(&c), "{c:?}");
+        });
+    }
+
+    #[test]
+    fn closing_reports_a_write_whose_connection_ends_over_an_earlier_read_error() {
+        on_its_own_thread(async {
+            let held = read_error_then_waiting_insert(SessionOptions::default()).await;
+            let (c, ()) = tokio::join!(held.s.close(), async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                terminate(&held.holder, &held.pid).await;
+            });
+            assert!(matches!(c, Err(ExecuteError::WriteUnconfirmed)), "{c:?}");
+        });
+    }
+
+    #[tokio::test]
+    async fn a_writes_own_error_outranks_an_earlier_read_error() {
+        let mut held = read_error_then_waiting_insert(SessionOptions::default()).await;
+        held.holder.batch_execute("COMMIT").await.unwrap();
+        let r = settled(&mut held.s).await;
+        assert!(duplicate_key(&r), "{r:?}");
+        settled(&mut held.s).await.unwrap();
+        closed(held.s).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_reports_a_writes_own_error_over_an_earlier_read_error() {
+        let held = read_error_then_waiting_insert(SessionOptions::default()).await;
+        held.holder.batch_execute("COMMIT").await.unwrap();
+        let c = closed(held.s).await;
+        assert!(duplicate_key(&c), "{c:?}");
+    }
+
+    #[tokio::test]
+    async fn a_later_write_that_succeeds_leaves_the_read_error_to_report() {
+        let mut held = read_error_then_waiting_insert(SessionOptions::default()).await;
+        held.holder.batch_execute("ROLLBACK").await.unwrap();
+        reported_once("settle", &mut held.s).await;
+        closed(held.s).await.unwrap();
+        assert_eq!(values(&held.fx).await.as_deref(), Some("session"));
+
+        let held = read_error_then_waiting_insert(SessionOptions::default()).await;
+        held.holder.batch_execute("ROLLBACK").await.unwrap();
+        let c = closed(held.s).await;
+        assert!(division_by_zero(&c), "{c:?}");
+        assert_eq!(values(&held.fx).await.as_deref(), Some("session"));
     }
 
     #[tokio::test]

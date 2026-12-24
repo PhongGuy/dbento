@@ -638,37 +638,65 @@ struct Owed {
 /// An error waiting to be reported.
 struct Kept {
     error: ExecuteError,
-    /// A rollback of the transaction makes it moot: it is a read's, and nothing has told the
-    /// user yet that the block failed.
-    undoable: bool,
+    standing: Standing,
+}
+
+/// Whose error is kept, which decides what may still take its place.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// A read's, untold: a rollback discards it, a later write's fate replaces it.
+    Read,
+    /// A read's, after the user was told that the block failed or committed it: a rollback
+    /// keeps it, a later write's fate replaces it.
+    ReadTold,
+    /// A write's: it always stays, so the first one wins.
+    Write,
 }
 
 impl Owed {
-    /// Keeps `e` for the next settle or close unless one is kept already. Ignores what a
-    /// statement of this effect need not tell; see `Effect::keeps`.
+    /// Keeps `e` for the next settle or close. A write's error takes the place of a read's; any
+    /// other error yields to one kept already. Ignores what a statement of this effect need not
+    /// tell; see `Effect::keeps`.
     fn keep(&mut self, effect: Effect, e: ExecuteError) {
         if !effect.keeps(&e) {
             return;
         }
-        let undoable = effect == Effect::InBlock;
-        match &mut self.unreported {
-            // The first error stands for the later one too, so a write's keeps it from vanishing.
-            Some(kept) => kept.undoable &= undoable,
-            None => self.unreported = Some(Kept { error: e, undoable }),
+        // Being refused by a failed block is no fate of its own: it only tells of that block.
+        if self.unreported.is_some() && block_failed(&e) {
+            self.pin();
+            return;
         }
+        if effect.outranks_reads() {
+            self.drop_read();
+        }
+        let standing = if effect == Effect::InBlock {
+            Standing::Read
+        } else {
+            Standing::Write
+        };
+        self.unreported.get_or_insert(Kept { error: e, standing });
     }
 
-    /// The user learns that the block failed, or commits it, so the kept error is due whatever
+    /// The user learns that the block failed, or commits it, so a read's error is due whatever
     /// a rollback undoes.
     fn pin(&mut self) {
-        if let Some(kept) = &mut self.unreported {
-            kept.undoable = false;
+        if let Some(kept) = &mut self.unreported
+            && kept.standing == Standing::Read
+        {
+            kept.standing = Standing::ReadTold;
         }
     }
 
     /// The server rolled the user's whole transaction back.
     fn rolled_back(&mut self) {
-        self.unreported.take_if(|kept| kept.undoable);
+        self.unreported
+            .take_if(|kept| kept.standing == Standing::Read);
+    }
+
+    /// Makes way for the fate of a later write, which matters more than why a read failed.
+    fn drop_read(&mut self) {
+        self.unreported
+            .take_if(|kept| kept.standing != Standing::Write);
     }
 }
 
@@ -760,6 +788,11 @@ impl Effect {
             Effect::None | Effect::InBlock => true,
             Effect::MayWrite | Effect::EndsBlock | Effect::RollsBack => false,
         }
+    }
+
+    /// Its fate matters more than an earlier read's error. A ROLLBACK's does not: it saves nothing.
+    fn outranks_reads(self) -> bool {
+        matches!(self, Effect::MayWrite | Effect::EndsBlock)
     }
 
     /// Whether `e` is kept for the caller, even once the statement was dropped. The user's own
@@ -899,13 +932,15 @@ async fn settle_owed(
     drain_error.map_or(Ok(()), Err)
 }
 
-/// Notes what a dropped statement's end means for the kept error: its own error is kept, and a
-/// ROLLBACK that succeeded discards one. A stopped statement has its own answer.
+/// Notes what a dropped statement's end means for the kept error: its own error is kept, a
+/// ROLLBACK that succeeded discards a read's, and so does a write that was stopped or lost, whose
+/// fate the caller answers.
 fn finished(owed: &SharedOwed, effect: Effect, end: &End, error: Option<ExecuteError>) {
     let mut owed = lock(owed);
     match (end, error) {
         (End::Ended | End::Lost, Some(e)) => owed.keep(effect, e),
         (End::Ended, None) if effect == Effect::RollsBack => owed.rolled_back(),
+        (End::Stopped | End::Lost, _) if effect.outranks_reads() => owed.drop_read(),
         (End::Ended | End::Stopped | End::Lost, _) => {}
     }
 }
@@ -1205,9 +1240,14 @@ fn take_unreported(owed: &SharedOwed) -> Option<ExecuteError> {
 
 /// Pins the kept error once the user was told, by `e`, that the block had already failed.
 fn pin_if_block_failed(owed: &SharedOwed, e: &ExecuteError) {
-    if matches!(e, ExecuteError::Database { code, .. } if code == "25P02") {
+    if block_failed(e) {
         lock(owed).pin();
     }
+}
+
+/// Whether the server refused the statement because its transaction had already failed.
+fn block_failed(e: &ExecuteError) -> bool {
+    matches!(e, ExecuteError::Database { code, .. } if code == "25P02")
 }
 
 pub(crate) struct PgDriver {
@@ -2706,6 +2746,141 @@ mod unread_tests;
 mod tests {
     use super::*;
     use tokio_postgres::types::Kind;
+
+    fn failure(code: &str) -> ExecuteError {
+        ExecuteError::Database {
+            code: code.to_owned(),
+            sqlstate: None,
+            class: None,
+            state: None,
+            message: String::new(),
+            detail: None,
+            hint: None,
+            position: None,
+        }
+    }
+
+    #[test]
+    fn a_kept_error_is_replaced_or_discarded_by_what_follows_it() {
+        use Effect::{EndsBlock, InBlock, MayWrite, None as Reads, RollsBack};
+        enum Op {
+            Keep(Effect, &'static str),
+            Pin,
+            RolledBack,
+            End(Effect, End),
+        }
+        use Op::{End as Ends, Keep, Pin, RolledBack};
+        const READ: &str = "22012";
+        const WRITE: &str = "23505";
+        const LATER: &str = "23503";
+        const REFUSED: &str = "25P02";
+        let cases: Vec<(Vec<Op>, Option<&str>)> = vec![
+            (vec![Keep(Reads, READ)], None),
+            (vec![Keep(InBlock, READ)], Some(READ)),
+            (vec![Keep(InBlock, READ), RolledBack], None),
+            (vec![Keep(InBlock, READ), Pin, RolledBack], Some(READ)),
+            (
+                vec![Keep(InBlock, READ), Keep(MayWrite, WRITE)],
+                Some(WRITE),
+            ),
+            (
+                vec![Keep(InBlock, READ), Keep(EndsBlock, WRITE)],
+                Some(WRITE),
+            ),
+            (
+                vec![Keep(InBlock, READ), Pin, Keep(MayWrite, WRITE)],
+                Some(WRITE),
+            ),
+            (
+                vec![Keep(InBlock, READ), Keep(MayWrite, WRITE), RolledBack],
+                Some(WRITE),
+            ),
+            (vec![Keep(InBlock, READ), Keep(InBlock, LATER)], Some(READ)),
+            (
+                vec![Keep(InBlock, READ), Keep(InBlock, LATER), RolledBack],
+                None,
+            ),
+            (
+                vec![Keep(InBlock, READ), Keep(RollsBack, LATER)],
+                Some(READ),
+            ),
+            (
+                vec![Keep(InBlock, READ), Keep(RollsBack, LATER), RolledBack],
+                None,
+            ),
+            (
+                vec![Keep(InBlock, READ), Keep(MayWrite, REFUSED)],
+                Some(READ),
+            ),
+            (
+                vec![Keep(InBlock, READ), Keep(MayWrite, REFUSED), RolledBack],
+                Some(READ),
+            ),
+            (vec![Keep(MayWrite, REFUSED)], Some(REFUSED)),
+            (
+                vec![Keep(MayWrite, WRITE), Keep(EndsBlock, LATER)],
+                Some(WRITE),
+            ),
+            (
+                vec![Keep(MayWrite, WRITE), Keep(InBlock, READ), RolledBack],
+                Some(WRITE),
+            ),
+            (vec![Keep(EndsBlock, WRITE), RolledBack], Some(WRITE)),
+            (
+                vec![Keep(RollsBack, WRITE), Keep(MayWrite, LATER)],
+                Some(WRITE),
+            ),
+            (
+                vec![Keep(InBlock, READ), Ends(MayWrite, End::Stopped)],
+                None,
+            ),
+            (vec![Keep(InBlock, READ), Ends(MayWrite, End::Lost)], None),
+            (
+                vec![Keep(InBlock, READ), Pin, Ends(EndsBlock, End::Lost)],
+                None,
+            ),
+            (
+                vec![Keep(InBlock, READ), Ends(MayWrite, End::Ended)],
+                Some(READ),
+            ),
+            (
+                vec![Keep(InBlock, READ), Ends(InBlock, End::Lost)],
+                Some(READ),
+            ),
+            (
+                vec![Keep(InBlock, READ), Ends(RollsBack, End::Stopped)],
+                Some(READ),
+            ),
+            (
+                vec![Keep(InBlock, READ), Ends(RollsBack, End::Lost)],
+                Some(READ),
+            ),
+            (vec![Keep(InBlock, READ), Ends(RollsBack, End::Ended)], None),
+            (
+                vec![Keep(MayWrite, WRITE), Ends(MayWrite, End::Lost)],
+                Some(WRITE),
+            ),
+        ];
+        for (i, (ops, want)) in cases.into_iter().enumerate() {
+            let owed = SharedOwed::default();
+            for op in ops {
+                match op {
+                    Keep(effect, code) => lock(&owed).keep(effect, failure(code)),
+                    Pin => lock(&owed).pin(),
+                    RolledBack => lock(&owed).rolled_back(),
+                    Ends(effect, end) => finished(&owed, effect, &end, None),
+                }
+            }
+            let kept = take_unreported(&owed);
+            let code = kept.as_ref().map(|e| {
+                let ExecuteError::Database { code, .. } = e else {
+                    panic!("case {i}: {e:?}");
+                };
+                code.as_str()
+            });
+            assert_eq!(code, want, "case {i}");
+        }
+    }
 
     /// A stream that never waits gives the runtime's timer no turn, so the read runs on a thread
     /// of its own and has to notice its bound itself.
