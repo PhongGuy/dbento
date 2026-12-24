@@ -2,11 +2,13 @@
 //! client over a duplex pipe, so tests see exactly what an AI client sees.
 #![allow(dead_code)] // not every feature set uses every helper
 
+pub mod proxy;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use dbento_core::MemoryStore;
+use dbento_core::{History, HistoryFilter, HistoryOutcome, MemoryStore};
 use dbento_mcp::{DbentoServer, McpOptions};
 pub use dbento_testkit::unfence;
 #[cfg(feature = "dynamodb")]
@@ -113,11 +115,31 @@ impl TestServer {
         .await
     }
 
+    /// As `postgres`, reached through a proxy on local port `port`.
+    pub async fn postgres_through(db: &PgDb, port: u16) -> TestServer {
+        let toml = through(&db.connection_toml("pg", ""), db.host(), db.port(), port);
+        let password = db.password().to_owned();
+        TestServer::start_with(&format!("dbento = 1\n{toml}"), move |o| {
+            o.env_lookup(move |v| (v == SECRET_VAR).then(|| password.clone()))
+        })
+        .await
+    }
+
     /// Serve a workspace whose connection `my` is `db`, its secret answered by the env lookup.
     pub async fn mysql(db: &MyDb, extra_toml: &str) -> TestServer {
         let toml = format!("dbento = 1\n{}", db.connection_toml("my", extra_toml));
         let password = db.password().to_owned();
         TestServer::start_with(&toml, move |o| {
+            o.env_lookup(move |v| (v == MY_SECRET_VAR).then(|| password.clone()))
+        })
+        .await
+    }
+
+    /// As `mysql`, reached through a proxy on local port `port`.
+    pub async fn mysql_through(db: &MyDb, port: u16) -> TestServer {
+        let toml = through(&db.connection_toml("my", ""), db.host(), db.port(), port);
+        let password = db.password().to_owned();
+        TestServer::start_with(&format!("dbento = 1\n{toml}"), move |o| {
             o.env_lookup(move |v| (v == MY_SECRET_VAR).then(|| password.clone()))
         })
         .await
@@ -248,6 +270,20 @@ impl TestServer {
         self.state.path().join("history.jsonl")
     }
 
+    /// How the history says `sql` ended, waiting up to 40 s for its entry.
+    pub async fn recorded(&self, sql: &str) -> HistoryOutcome {
+        for _ in 0..400 {
+            let entries = History::open(&self.history_file())
+                .expect("history opens")
+                .recent(&HistoryFilter::default(), 10);
+            if let Some(entry) = entries.iter().find(|e| e.sql() == sql) {
+                return entry.outcome().clone();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("no history entry for {sql}");
+    }
+
     /// The approvals folder the server files requests in.
     pub fn approvals_dir(&self) -> PathBuf {
         self.state.path().join("approvals")
@@ -372,4 +408,11 @@ pub fn text(result: &CallToolResult) -> String {
         .filter_map(|c| c.as_text().map(|t| t.text.clone()))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// `toml`, a connection to `host:port`, pointed at local port `local` instead.
+fn through(toml: &str, host: &str, port: u16, local: u16) -> String {
+    let direct = format!("host = \"{host}\"\nport = {port}\n");
+    assert!(toml.contains(&direct), "the connection's address moved");
+    toml.replace(&direct, &format!("host = \"127.0.0.1\"\nport = {local}\n"))
 }

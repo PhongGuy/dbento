@@ -2,6 +2,7 @@
 use std::time::Duration;
 
 use crate::common::TestServer;
+use crate::common::proxy::HoldProxy;
 use dbento_core::{Decision, GrantState, History, HistoryFilter, HistoryOutcome};
 use dbento_testkit::{PgDb, pg_db};
 use serde_json::json;
@@ -133,4 +134,56 @@ async fn a_client_cancel_stops_an_approved_statement_in_the_database() {
     assert!(recorded, "no Cancelled history entry");
     // A cancelled write may or may not have committed, so its outcome stays unrecorded.
     assert_eq!(server.approvals().grant_state(&id), GrantState::Started);
+}
+
+/// The commit is in the database and its answer on the way when the client cancels, so the
+/// records must say the write ran, and running it again takes a new approval.
+#[tokio::test]
+async fn a_cancel_after_the_commit_records_the_write_as_ran() {
+    let db = pg_db().await;
+    let locker = db.admin().await;
+    locker
+        .batch_execute("CREATE TABLE t(a int); INSERT INTO t VALUES (1)")
+        .await
+        .unwrap();
+    locker
+        .batch_execute("BEGIN; SELECT a FROM t FOR UPDATE")
+        .await
+        .unwrap();
+    let proxy = HoldProxy::start(db.host(), db.port()).await;
+    let server = TestServer::postgres_through(&db, proxy.port).await;
+    let sql = "UPDATE t SET a = 2 WHERE a = 1";
+    let id = server.decided("pg", sql, Decision::Approve).await;
+    let handle = server
+        .start_call("execute", json!({"connection": "pg", "sql": sql}))
+        .await;
+    // The row lock stops only the run, so its answer is the first thing the hold can catch.
+    let blocked = format!(
+        "SELECT count(*) FROM pg_stat_activity WHERE query = '{sql}' AND datname = '{}' \
+         AND wait_event_type = 'Lock'",
+        db.database()
+    );
+    assert!(until(&db, &blocked, "1").await, "the update never started");
+    proxy.hold();
+    locker.batch_execute("COMMIT").await.unwrap();
+    assert!(
+        until(&db, "SELECT a FROM t", "2").await,
+        "the update never committed"
+    );
+    handle.cancel(None).await.expect("cancel sent");
+    proxy.cancel_passed().await;
+    proxy.release();
+    assert_eq!(
+        server.recorded(sql).await,
+        HistoryOutcome::Ok {
+            rows: 0,
+            truncated: false,
+            rows_affected: Some(1)
+        }
+    );
+    assert_eq!(server.approvals().grant_state(&id), GrantState::Ran);
+    let e = server
+        .err("execute", json!({"connection": "pg", "sql": sql}))
+        .await;
+    assert_eq!(e["code"], "approval_required", "the grant was used up: {e}");
 }

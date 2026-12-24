@@ -4,8 +4,9 @@
 use std::time::Duration;
 
 use crate::common::TestServer;
-use dbento_core::Unguarded;
-use dbento_testkit::{MyDb, my_matrix};
+use crate::common::proxy::HoldProxy;
+use dbento_core::{Decision, GrantState, HistoryOutcome, Unguarded};
+use dbento_testkit::{MyDb, my_matrix, mysql_db};
 use serde_json::{Value, json};
 
 fn q(sql: &str) -> Value {
@@ -256,4 +257,36 @@ async fn a_call_reports_its_later_result_sets_in_extra_results() {
         let r = server.ok("query", q("SELECT 1 AS a")).await;
         assert_eq!(r["extra_results"], 0, "{label}: {r}");
     }
+}
+
+/// The write lands but its answer never arrives, so the records must not say it was stopped.
+#[tokio::test]
+async fn a_cancelled_write_with_no_answer_is_recorded_as_unsure() {
+    let db = mysql_db().await;
+    db.scalar("CREATE TABLE t (a INT)").await;
+    db.scalar("INSERT INTO t VALUES (1)").await;
+    let proxy = HoldProxy::start(db.host(), db.port()).await;
+    let server = TestServer::mysql_through(&db, proxy.port).await;
+    // The sleep leaves time to start the hold between the statement's start and its commit.
+    let sql = "UPDATE t SET a = 2 + SLEEP(3)";
+    let id = server.decided("my", sql, Decision::Approve).await;
+    let handle = server.start_call("execute", q(sql)).await;
+    let running = format!(
+        "SELECT COUNT(*) FROM information_schema.processlist WHERE db = '{}' \
+         AND info = '{sql}' AND state = 'User sleep'",
+        db.database()
+    );
+    assert!(until(&db, &running, "1").await, "the update never started");
+    proxy.hold();
+    assert!(
+        until(&db, "SELECT a FROM t", "2").await,
+        "the update never committed"
+    );
+    handle.cancel(None).await.expect("cancel sent");
+    let outcome = server.recorded(sql).await;
+    let HistoryOutcome::Failed { message } = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(message.contains("may or may not have"), "{message}");
+    assert_eq!(server.approvals().grant_state(&id), GrantState::Started);
 }

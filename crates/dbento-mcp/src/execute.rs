@@ -4,9 +4,9 @@ use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
 
 use dbento_core::{
-    ApprovalRequest, ApprovalStore, ApprovalTarget, Claim, Classification, ExecuteError,
-    HistoryEntry, HistorySource, Limits, Outcome, RunOutcome, RunTicket, Session, Writes,
-    statement_count,
+    ApprovalRequest, ApprovalStore, ApprovalTarget, Claim, Classification, Engine, ExecuteError,
+    HistoryEntry, HistoryOutcome, HistorySource, Limits, Outcome, RunOutcome, RunTicket, Session,
+    Writes, statement_count,
 };
 use rmcp::RoleServer;
 use rmcp::service::RequestContext;
@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{RunClass, ToolError};
 use crate::query::{history_outcome, one_statement};
 use crate::server::{DbentoServer, Found};
-use crate::session::{record, until_cancelled};
+use crate::session::{record, until_answered, until_cancelled};
 use crate::wait::wait_for_answer;
 
 /// `execute` input.
@@ -168,6 +168,90 @@ pub(crate) fn denied(id: &str, reason: Option<String>) -> ToolError {
     .with_reason(reason)
 }
 
+/// How a granted run ended: its answer, its history entry, and what its approval records, which
+/// is nothing while the fate of the write is unknown.
+struct Ended {
+    ran: Result<Outcome, ToolError>,
+    history: HistoryOutcome,
+    recorded: Option<RunOutcome>,
+}
+
+/// Settles a run on `engine` from what the work answered (`None` when it never did) and what
+/// closing the session said.
+fn ended(
+    engine: Engine,
+    answered: Option<Result<Outcome, ToolError>>,
+    closed: Result<(), ExecuteError>,
+) -> Ended {
+    let on = |e: &ExecuteError| ToolError::from_execute_on(e, engine);
+    // Only a stop the work itself reported can mean that nothing was saved.
+    let mut nothing_saved = false;
+    let ran = match (answered, closed) {
+        (Some(Ok(o)), Ok(())) => Ok(o),
+        // A write's failed commit can surface only as close drains it, and then the call failed.
+        (Some(Ok(_)) | None, Err(e)) => Err(on(&e)),
+        (None, Ok(())) => Err(on(&ExecuteError::WriteUnconfirmed)),
+        (Some(Err(stop)), closed) if stop.code() == "cancelled" => {
+            // Close knows better when it saw the write fail or cannot tell what became of it.
+            let better = closed.err().filter(|e| {
+                matches!(e, ExecuteError::WriteUnconfirmed)
+                    || on(e).run_class() == Some(RunClass::Failed)
+            });
+            Err(match better {
+                Some(e) if stop.run_class() != Some(RunClass::NotSent) => on(&e),
+                _ => {
+                    nothing_saved =
+                        stop.run_class() == Some(RunClass::NotSent) || stop_saves_nothing(engine);
+                    stop
+                }
+            })
+        }
+        (Some(Err(e)), _) => Err(e),
+    };
+    let history = match &ran {
+        Err(e) if e.code() == "cancelled" && !nothing_saved => HistoryOutcome::Failed {
+            message: if stop_saves_nothing(engine) {
+                e.message().to_owned()
+            } else {
+                format!("{}{UNSURE}", e.message())
+            },
+        },
+        ran => history_outcome(ran.as_ref()),
+    };
+    let recorded = match &ran {
+        Ok(_) => Some(RunOutcome::Ran),
+        Err(e) => e.run_class().map(|class| match class {
+            RunClass::Failed => RunOutcome::Failed,
+            RunClass::NotSent => RunOutcome::NotRun,
+        }),
+    };
+    Ended {
+        ran,
+        history,
+        recorded,
+    }
+}
+
+/// What the history adds to a stop that may have come after the write was saved.
+const UNSURE: &str = "; the write may or may not have committed, so check before running it again";
+
+/// Whether a statement `engine` reports as cancelled is sure to have saved nothing.
+fn stop_saves_nothing(engine: Engine) -> bool {
+    match engine {
+        Engine::Postgres | Engine::Sqlite => true,
+        // DuckDB applies a write as it starts, so a cancel while its rows are read comes too late.
+        Engine::Duckdb
+        | Engine::Mysql
+        | Engine::Mssql
+        | Engine::Mongodb
+        | Engine::Surrealdb
+        | Engine::Redis
+        | Engine::Dynamodb
+        | Engine::S3
+        | Engine::Libsql => false,
+    }
+}
+
 /// Runs the approved statement in a read-write session, records how the run ended on the
 /// grant, and records it as MCP history. A failure says whether the grant is spent.
 pub(crate) async fn run_granted(
@@ -189,22 +273,16 @@ pub(crate) async fn run_granted(
     let started = Instant::now();
     let engine = opened.session.engine();
     let cancel = opened.session.cancel_handle();
-    let work = run_once(&mut opened.session, &args.sql);
-    let ran = until_cancelled(context, &cancel, engine, work).await;
+    let work = run_once(&mut opened.session, &args.sql, || context.ct.is_cancelled());
+    // The work borrows the session, so it is over or dropped by the time close runs.
+    let answered = until_answered(context, &cancel, work).await;
     let elapsed = started.elapsed();
-    // A write's failed commit can surface only as close drains it, and then the call failed.
-    let closed = opened.session.close().await;
-    let ran = match (ran, closed) {
-        (Ok(_), Err(e)) => Err(ToolError::from_execute_on(&e, engine)),
-        (ran, _) => ran,
-    };
-    // A stop or a lost session may have committed, so only a definite end is recorded.
-    let outcome = match &ran {
-        Ok(_) => Some(RunOutcome::Ran),
-        Err(e) if e.run_class() == Some(RunClass::Failed) => Some(RunOutcome::Failed),
-        Err(_) => None,
-    };
-    if let Some(outcome) = outcome {
+    let Ended {
+        ran,
+        history,
+        recorded,
+    } = ended(engine, answered, opened.session.close().await);
+    if let Some(outcome) = recorded {
         record_run(server, ticket, outcome).await;
     }
     if let Some(path) = server.history_file() {
@@ -214,13 +292,13 @@ pub(crate) async fn run_granted(
             opened.conn.name(),
             &args.sql,
             elapsed,
-            history_outcome(ran.as_ref()),
+            history,
         )
         .with_source(HistorySource::Mcp);
         record(path, entry).await;
     }
     let ran = ran.map_err(|e| {
-        e.with_note(&spent_note(&id, outcome.is_some()))
+        e.with_note(&spent_note(&id, recorded.is_some()))
             .with_request_id(&id)
     })?;
     Ok(ExecuteResult {
@@ -257,8 +335,13 @@ async fn record_run(server: &DbentoServer, ticket: Option<RunTicket>, outcome: R
     }
 }
 
-/// Executes the script's only statement, dropping any rows it returns.
-async fn run_once(session: &mut Session, sql: &str) -> Result<Outcome, ToolError> {
+/// Executes the script's only statement, dropping any rows it returns; `not_sent` when the
+/// request was already `cancelled` once the statement was prepared.
+async fn run_once(
+    session: &mut Session,
+    sql: &str,
+    cancelled: impl Fn() -> bool,
+) -> Result<Outcome, ToolError> {
     let engine = session.engine();
     let failed = |e: ExecuteError| ToolError::from_execute_on(&e, engine);
     let mut script = session.script(sql);
@@ -266,6 +349,12 @@ async fn run_once(session: &mut Session, sql: &str) -> Result<Outcome, ToolError
         None => return Err(one_statement("execute")),
         Some(p) => p.map_err(failed)?,
     };
+    // SQLite aims a cancel at the latest prepared statement, so one fired during the prepare has
+    // missed this one. Nothing may be awaited between this check and the send.
+    if cancelled() {
+        pending.skip();
+        return Err(ToolError::not_sent());
+    }
     let mut stream = pending.execute(Limits::default()).await.map_err(failed)?;
     while stream.next_batch().await.map_err(failed)?.is_some() {}
     stream
@@ -314,7 +403,277 @@ pub(crate) fn unavailable(detail: &str) -> ToolError {
 
 #[cfg(test)]
 mod tests {
-    use super::spent_note;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use dbento_core::{MemoryEnvTargets, MemoryStore};
+
+    use super::*;
+    use crate::McpOptions;
+    use crate::session::answered_within;
+
+    /// One run's end, and what must be answered and recorded for it.
+    struct Case {
+        name: &'static str,
+        engine: Engine,
+        answered: Option<Result<Outcome, ToolError>>,
+        closed: Result<(), ExecuteError>,
+        /// The answer's code; `ok` for a success.
+        code: &'static str,
+        history: History,
+        recorded: Option<RunOutcome>,
+    }
+
+    enum History {
+        Ok,
+        Cancelled,
+        /// A failure whose message contains the text, and says it is unsure or does not.
+        Failed(&'static str, bool),
+    }
+
+    fn check(case: Case) {
+        let name = format!("{} on {:?}", case.name, case.engine);
+        let end = ended(case.engine, case.answered, case.closed);
+        let code = end.ran.as_ref().map_or_else(ToolError::code, |_| "ok");
+        assert_eq!(code, case.code, "{name}");
+        assert_eq!(end.recorded, case.recorded, "{name}");
+        match (case.history, end.history) {
+            (
+                History::Ok,
+                HistoryOutcome::Ok {
+                    rows_affected: Some(3),
+                    ..
+                },
+            )
+            | (History::Cancelled, HistoryOutcome::Cancelled) => {}
+            (History::Failed(text, unsure), HistoryOutcome::Failed { message }) => {
+                assert!(message.contains(text), "{name}: {message}");
+                assert_eq!(
+                    message.contains("may or may not"),
+                    unsure,
+                    "{name}: {message}"
+                );
+            }
+            (_, got) => panic!("{name}: {got:?}"),
+        }
+    }
+
+    fn three_rows() -> Outcome {
+        let mut o = Outcome::complete(0);
+        o.rows_affected = Some(3);
+        o
+    }
+
+    fn duplicate() -> ExecuteError {
+        ExecuteError::database("23505", "duplicate key")
+    }
+
+    #[test]
+    fn a_run_that_answered_is_recorded_as_it_answered() {
+        for engine in [Engine::Postgres, Engine::Mysql] {
+            let refused = (engine == Engine::Postgres).then_some(RunOutcome::Failed);
+            let case = |name, answered, closed, code, history, recorded| Case {
+                name,
+                engine,
+                answered: Some(answered),
+                closed,
+                code,
+                history,
+                recorded,
+            };
+            let on = |e: &ExecuteError| ToolError::from_execute_on(e, engine);
+            check(case(
+                "not sent",
+                Err(ToolError::not_sent()),
+                Ok(()),
+                "cancelled",
+                History::Cancelled,
+                Some(RunOutcome::NotRun),
+            ));
+            check(case(
+                "ran",
+                Ok(three_rows()),
+                Ok(()),
+                "ok",
+                History::Ok,
+                Some(RunOutcome::Ran),
+            ));
+            check(case(
+                "ran, then its commit failed",
+                Ok(three_rows()),
+                Err(duplicate()),
+                "database",
+                History::Failed("duplicate key", false),
+                refused,
+            ));
+            check(case(
+                "refused",
+                Err(on(&duplicate())),
+                Ok(()),
+                "database",
+                History::Failed("duplicate key", false),
+                refused,
+            ));
+            check(case(
+                "refused, then a lost close",
+                Err(on(&duplicate())),
+                Err(ExecuteError::SessionClosed),
+                "database",
+                History::Failed("duplicate key", false),
+                refused,
+            ));
+            check(case(
+                "timed out",
+                Err(on(&ExecuteError::Timeout)),
+                Ok(()),
+                "timeout",
+                History::Failed("timed out", false),
+                None,
+            ));
+        }
+    }
+
+    #[test]
+    fn a_stop_reads_as_cancelled_only_where_it_saves_nothing() {
+        for (engine, sure) in [
+            (Engine::Postgres, true),
+            (Engine::Sqlite, true),
+            (Engine::Duckdb, false),
+            (Engine::Mysql, false),
+            (Engine::Mssql, false),
+            (Engine::Mongodb, false),
+            (Engine::Surrealdb, false),
+            (Engine::Redis, false),
+            (Engine::Dynamodb, false),
+            (Engine::S3, false),
+            (Engine::Libsql, false),
+        ] {
+            let stopped = || ToolError::from_execute_on(&ExecuteError::Cancelled, engine);
+            // A close that adds nothing about the write leaves the stop's own words.
+            for closed in [Ok(()), Err(ExecuteError::SessionClosed)] {
+                check(Case {
+                    name: "stopped",
+                    engine,
+                    answered: Some(Err(stopped())),
+                    closed,
+                    code: "cancelled",
+                    history: if sure {
+                        History::Cancelled
+                    } else {
+                        History::Failed("cancelled", true)
+                    },
+                    recorded: None,
+                });
+            }
+            check(Case {
+                name: "stopped, and close cannot confirm",
+                engine,
+                answered: Some(Err(stopped())),
+                closed: Err(ExecuteError::WriteUnconfirmed),
+                code: "session_closed",
+                history: History::Failed("check the data", true),
+                recorded: None,
+            });
+        }
+    }
+
+    #[test]
+    fn a_definite_failure_at_close_beats_the_stop() {
+        check(Case {
+            name: "stopped, and close was refused",
+            engine: Engine::Postgres,
+            answered: Some(Err(ToolError::from_execute_on(
+                &ExecuteError::Cancelled,
+                Engine::Postgres,
+            ))),
+            closed: Err(duplicate()),
+            code: "database",
+            history: History::Failed("duplicate key", false),
+            recorded: Some(RunOutcome::Failed),
+        });
+    }
+
+    #[test]
+    fn a_run_that_never_answered_is_recorded_as_its_close_says() {
+        for engine in [Engine::Postgres, Engine::Mysql] {
+            let case = |closed, code, history, recorded| Case {
+                name: "no answer",
+                engine,
+                answered: None,
+                closed,
+                code,
+                history,
+                recorded,
+            };
+            check(case(
+                Ok(()),
+                "session_closed",
+                History::Failed("check the data", true),
+                None,
+            ));
+            check(case(
+                Err(ExecuteError::WriteUnconfirmed),
+                "session_closed",
+                History::Failed("check the data", true),
+                None,
+            ));
+            check(case(
+                Err(duplicate()),
+                "database",
+                History::Failed("duplicate key", false),
+                (engine == Engine::Postgres).then_some(RunOutcome::Failed),
+            ));
+            check(case(
+                Err(ExecuteError::Cancelled),
+                "cancelled",
+                History::Failed("cancelled", engine == Engine::Mysql),
+                None,
+            ));
+        }
+    }
+
+    /// SQLite aims a cancel at the latest prepared statement, so one fired while this one is
+    /// still being prepared misses it, and only the check before the send stops the write.
+    #[tokio::test]
+    async fn a_cancel_during_prepare_sends_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("app.db");
+        let direct = rusqlite::Connection::open(&file).unwrap();
+        direct
+            .execute_batch("CREATE TABLE t(a INTEGER); INSERT INTO t VALUES (1)")
+            .unwrap();
+        std::fs::write(
+            dir.path().join("dbento.toml"),
+            "dbento = 1\n[connections.lite]\nengine = \"sqlite\"\npath = \"app.db\"\n",
+        )
+        .unwrap();
+        let options = McpOptions::new(dir.path()).env_targets(Arc::new(MemoryEnvTargets::new()));
+        let server = DbentoServer::new(options, Arc::new(MemoryStore::new())).unwrap();
+        let found = server.find("lite").await.unwrap();
+        let mut opened = server.open_writable(&found).await.unwrap();
+        let cancel = opened.session.cancel_handle();
+        // The request is cancelled as the work starts, and heard of only at the next poll.
+        let flag = AtomicBool::new(false);
+        let cancelled = async {
+            flag.store(true, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+        };
+        let work = run_once(&mut opened.session, "DELETE FROM t", || {
+            flag.load(Ordering::SeqCst)
+        });
+        let answer =
+            answered_within(cancelled, || cancel.cancel(), Duration::from_secs(5), work).await;
+        opened.session.close().await.unwrap();
+        let left: i64 = direct
+            .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 1, "the write ran after the cancel: {answer:?}");
+        let Some(Err(e)) = answer else {
+            panic!("{answer:?}");
+        };
+        assert_eq!(e.run_class(), Some(RunClass::NotSent));
+    }
 
     #[test]
     fn every_failed_granted_run_says_the_approval_is_spent() {
