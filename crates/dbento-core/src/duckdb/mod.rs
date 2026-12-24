@@ -6,6 +6,7 @@
 mod cancel;
 pub(crate) mod catalog;
 mod classify;
+mod lex;
 mod registry;
 mod render;
 mod worker;
@@ -23,6 +24,7 @@ use tokio::sync::{mpsc, oneshot};
 
 pub(crate) use cancel::DuckCancel;
 use cancel::WorkerGuard;
+pub(crate) use lex::{Lead, rerun};
 use registry::Mode;
 use worker::{Ctl, Event, Job, Reply, Request, Shared};
 
@@ -39,16 +41,6 @@ use crate::value::ColumnInfo;
 /// session could open it now, with the registry's conflict and lock messages when not.
 pub(crate) fn probe_read_write(path: &Path) -> Result<(), ConnectError> {
     registry::open(path, Mode::ReadWrite).map(drop)
-}
-
-/// Whether `sql` opens with a statement that changes the session's settings: SET, RESET, USE,
-/// PRAGMA, or CALL, which also runs pragmas.
-pub(crate) fn changes_session(sql: &str) -> bool {
-    let keyword = crate::classify::leading_keyword(sql);
-    classify::duckdb_sets_session(sql)
-        || ["PRAGMA", "CALL"]
-            .iter()
-            .any(|w| w.eq_ignore_ascii_case(keyword))
 }
 
 /// The async handle to the worker thread that owns one session's lease.
