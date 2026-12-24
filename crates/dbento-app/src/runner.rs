@@ -20,9 +20,9 @@ use dbento_core::{
     CaPem, CancelHandle, ColumnInfo, ConnectError, ConnectionConfig, EditTarget, Engine, EnvUse,
     ExecuteError, ExplainMode, ExplainOutput, ExplainRequest, ForeignKey, HintAudience,
     KeyBrowseError, KeyRead, KeyValuePage, Limits, ObjectKey, ObjectRead, OnTruncate, Outcome,
-    ParamValues, ReadOnlyEnforcement, RelationRef, Released, ResultBatch, ResultStream, Secret,
-    SecretError, SecretStore, Session, SessionOptions, SshSecrets, TruncatedBy, TxnError, TxnState,
-    Unguarded, ValueCursor, Workspace, WriteQuestion, Writes, connect, proxy_secret_for,
+    ParamValues, ReadOnlyEnforcement, RelationRef, Released, ResultBatch, ResultStream, RunTrail,
+    Secret, SecretError, SecretStore, Session, SessionOptions, SshSecrets, TruncatedBy, TxnError,
+    TxnState, Unguarded, ValueCursor, Workspace, WriteQuestion, Writes, connect, proxy_secret_for,
     release_secret, resolve_key_passphrase, secret_hint_for, write_question,
 };
 use futures_util::FutureExt as _;
@@ -301,9 +301,12 @@ pub enum Event {
     Settling {
         run_id: u64,
     },
-    /// Settling after a run reported an error. The session is kept, unless the error is a write
-    /// that was never confirmed: then `Disconnected` follows.
+    /// Settling what a finished statement left owed reported an error: `stmt` of run `run_id`,
+    /// or no one statement (None). `run_id` is None for an export or a count. The session is
+    /// kept unless the error closed it: then `Disconnected` follows.
     SettleFailed {
+        run_id: Option<u64>,
+        stmt: Option<usize>,
         message: String,
     },
     /// The session's transaction changed: sent after a statement or a run only when it
@@ -866,6 +869,7 @@ async fn run(
                 .filter(|s| s.engine() == Engine::Sqlite)
                 .and_then(|_| sqlite_file(&spec)),
             txn: &txn,
+            trail: Mutex::default(),
             executed: AtomicU64::new(0),
             unreported: AtomicU64::new(0),
         };
@@ -891,13 +895,14 @@ async fn run(
                         after,
                         After::Next(Command::Export { .. } | Command::Count { .. })
                     );
+                    let trail = lock(&cx.trail).clone();
                     finish(
                         &mut session,
                         &mut lost_settings,
                         &txn,
                         tail,
                         keep,
-                        run_id,
+                        Some((run_id, trail)),
                         &events,
                     )
                     .await;
@@ -974,8 +979,8 @@ async fn whole_export(
         Err(ExportError::SessionLost(e)) => Tail::lost(e),
         Ok(_) | Err(_) => Tail::Clean,
     };
-    // Only a Cut tail sends `Settling`, so the run id it would carry is never read.
-    finish(session, lost, txn, tail, false, 0, events).await;
+    // An export is no run, so a late error names none and the tab records none.
+    finish(session, lost, txn, tail, false, None, events).await;
     let result = result.map_err(ExportFailed::Export);
     let _ = events.send(Event::ExportDone { export_id, result }).await;
     after
@@ -1008,7 +1013,7 @@ async fn whole_count(
         Err(CountError::SessionLost(e)) => Tail::lost(e),
         Ok(_) | Err(_) => Tail::Clean,
     };
-    finish(session, lost, txn, tail, false, 0, events).await;
+    finish(session, lost, txn, tail, false, None, events).await;
     let result = result.map_err(CountFailed::Count);
     let _ = events.send(Event::CountDone { count_id, result }).await;
     after
@@ -1222,47 +1227,61 @@ pub const SETTINGS_LOST: &str = "The connection was reopened and this session's 
 
 /// Ends a run's use of the session. A cut-short read-only result closes it outright, unless
 /// `keep_state` asks to keep the session, when the cut is cancelled and settled; any other
-/// run settles, reporting a drain error or closing the session past the drain cap. A session
-/// that closed on an unconfirmed write says so and never claims a rollback.
+/// run settles, reporting a drain error the `tail` does not [explain](Tail::expects_cancel) or
+/// closing the session past the drain cap. A session that closed on an unconfirmed write says
+/// so and never claims a rollback. `run` is the run's id and trail, which name the statement a
+/// late error belongs to; None for an export or a count.
 async fn finish(
     session: &mut Option<Session>,
     lost: &mut bool,
     txn: &Mutex<TxnTrack>,
     tail: Tail,
     keep_state: bool,
-    run_id: u64,
+    run: Option<(u64, RunTrail)>,
     events: &Sender<Event>,
 ) {
     let Some(s) = session.as_mut() else { return };
+    let engine = s.engine();
+    let failed = |e: &ExecuteError| {
+        let (run_id, stmt) = match &run {
+            Some((id, trail)) => (Some(*id), trail.blamed(e)),
+            None => (None, None),
+        };
+        settle_failed(run_id, stmt, engine, e)
+    };
     // None when the session closed on a write the database never confirmed.
     let reason = match tail {
         Tail::Lost => Some(LOST.to_owned()),
         Tail::Unconfirmed => None,
-        Tail::StoppedAtCap => Some(ExecuteError::StoppedAtDrainCap.to_string()),
-        Tail::Cut if s.is_read_only() && !keep_state => Some(CUT_READ_ONLY.to_owned()),
-        Tail::Clean | Tail::Cut => {
-            if matches!(tail, Tail::Cut) {
+        Tail::StoppedAtCap => Some(ExecuteError::StoppedAtDrainCap.message_for(engine)),
+        Tail::Cut { .. } if s.is_read_only() && !keep_state => Some(CUT_READ_ONLY.to_owned()),
+        Tail::Clean | Tail::Answered | Tail::Cut { .. } => {
+            if matches!(tail, Tail::Cut { .. }) {
                 // A read-only cut has nothing to commit, so its rows are cancelled, not drained.
                 if s.is_read_only() {
                     s.cancel_handle().cancel();
                 }
-                let _ = events.send(Event::Settling { run_id }).await;
+                if let Some((run_id, _)) = run {
+                    let _ = events.send(Event::Settling { run_id }).await;
+                }
             }
             match s.settle().await {
                 Ok(()) => return,
-                // A user's Stop comes with a cancel; one that ends the cut's drain is that Stop
-                // landing late, not a failure.
-                Err(ExecuteError::Cancelled) if matches!(tail, Tail::Cut) => return,
+                Err(ExecuteError::Cancelled) if tail.expects_cancel(engine) => return,
                 Err(ExecuteError::SessionClosed) => Some(LOST.to_owned()),
-                Err(ExecuteError::WriteUnconfirmed) => {
-                    let _ = events.send(settle_unconfirmed()).await;
+                Err(e @ ExecuteError::WriteUnconfirmed) => {
+                    let _ = events.send(failed(&e)).await;
                     None
                 }
-                // A write stopped at the drain cap or a session that ended: its own words say why.
-                Err(e) if e.closes_session() => Some(e.to_string()),
+                // The statement was reported before its drain, so its stop is reported here.
+                Err(e @ ExecuteError::StoppedAtDrainCap) => {
+                    let _ = events.send(failed(&e)).await;
+                    Some(e.message_for(engine))
+                }
+                // A session that ended: its own words say why.
+                Err(e) if e.closes_session() => Some(e.message_for(engine)),
                 Err(e) => {
-                    let message = e.to_string();
-                    let _ = events.send(Event::SettleFailed { message }).await;
+                    let _ = events.send(failed(&e)).await;
                     return;
                 }
             }
@@ -1280,11 +1299,23 @@ async fn finish(
     report_loss(txn, events).await;
 }
 
-/// The tab's word for a write whose loss came up while its unread rows were discarded; the
+/// The report of `e`, met while settling what statement `stmt` of run `run_id` left owed; the
 /// tab's history then no longer shows that statement as fine.
-fn settle_unconfirmed() -> Event {
+fn settle_failed(
+    run_id: Option<u64>,
+    stmt: Option<usize>,
+    engine: Engine,
+    e: &ExecuteError,
+) -> Event {
+    let message = if matches!(e, ExecuteError::WriteUnconfirmed) {
+        WRITE_UNCONFIRMED.to_owned()
+    } else {
+        e.message_for(engine)
+    };
     Event::SettleFailed {
-        message: WRITE_UNCONFIRMED.to_owned(),
+        run_id,
+        stmt,
+        message,
     }
 }
 
@@ -1413,10 +1444,10 @@ async fn end_transaction(
         .await;
 }
 
-/// The runner's transaction memory; a panic while it was held cannot leave it half-written,
-/// so a poisoned lock is taken as is.
-fn lock(txn: &Mutex<TxnTrack>) -> std::sync::MutexGuard<'_, TxnTrack> {
-    txn.lock().unwrap_or_else(PoisonError::into_inner)
+/// The runner's own memory, of its transaction or a run's trail; a panic while it was held
+/// cannot leave it half-written, so a poisoned lock is taken as is.
+fn lock<T>(memory: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    memory.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Takes a session the runner will reopen later, marking `lost` if it carried USE/SET changes.
@@ -1590,8 +1621,14 @@ enum After {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tail {
     Clean,
-    /// It ended truncated or stopped, so rows may be left unread.
-    Cut,
+    /// It ran to its end though this run's Stop came: nothing was cut, and the cancel fired
+    /// with the Stop may still wait for the settle.
+    Answered,
+    /// It ended truncated or stopped, so rows may be left unread. `quiet` when a cancel that
+    /// ends its drain is no news: it only read, or it is already shown as stopped.
+    Cut {
+        quiet: bool,
+    },
     /// The connection is gone.
     Lost,
     /// The connection is gone, and a statement that may have saved changes went unconfirmed.
@@ -1601,16 +1638,37 @@ enum Tail {
 }
 
 impl Tail {
-    /// The tail `end` leaves, or None when it leaves the previous one standing.
-    fn of(end: &StatementEnd) -> Option<Tail> {
+    /// The tail `end` leaves after a statement that `writes`, or None when it leaves the
+    /// previous one standing.
+    fn of(end: &StatementEnd, writes: Writes) -> Option<Tail> {
         match end {
-            StatementEnd::Truncated(_) | StatementEnd::Stopped { .. } => Some(Tail::Cut),
+            StatementEnd::Stopped {
+                reason: StopReason::User | StopReason::NewRun | StopReason::Closed,
+                ..
+            } => Some(Tail::Cut { quiet: true }),
+            // Shown as fine up to its cap, so a cancel that undoes the write must be told.
+            StatementEnd::Truncated(_) | StatementEnd::Stopped { .. } => Some(Tail::Cut {
+                quiet: writes == Writes::No,
+            }),
             StatementEnd::Failed(ExecuteError::StoppedAtDrainCap) => Some(Tail::StoppedAtCap),
             StatementEnd::Failed(e) if e.closes_session() => Some(Tail::lost(e)),
             StatementEnd::Complete(_) | StatementEnd::Failed(_) | StatementEnd::Planned => {
                 Some(Tail::Clean)
             }
             StatementEnd::Skipped => None,
+        }
+    }
+
+    /// Whether a settle that answers `Cancelled` on `engine` is only the user's Stop landing
+    /// late, and so no failure to report.
+    fn expects_cancel(self, engine: Engine) -> bool {
+        match self {
+            // A SQL Server batch goes on past its first result, so a later part was stopped.
+            Tail::Answered => engine != Engine::Mssql,
+            // SurrealDB sends several statements as one unit, so the cancel may have stopped a
+            // later one while the capped write was saved.
+            Tail::Cut { quiet } => quiet || engine == Engine::Surrealdb,
+            Tail::Clean | Tail::Lost | Tail::Unconfirmed | Tail::StoppedAtCap => false,
         }
     }
 
@@ -1636,6 +1694,8 @@ struct Ctx<'a> {
     file: Option<PathBuf>,
     /// The last transaction state reported, shared with the runner's loop.
     txn: &'a Mutex<TxnTrack>,
+    /// Which statements this run executed and cut, to name the one a late error belongs to.
+    trail: Mutex<RunTrail>,
     /// Statements of this run that reached `Executing`.
     executed: AtomicU64,
     /// Statements executed since the last report was weighed.
@@ -1648,8 +1708,9 @@ impl Ctx<'_> {
         self.events.send(event).await.is_ok()
     }
 
-    /// Counts a statement that began executing.
-    fn executing(&self) {
+    /// Counts statement `stmt`, which began executing.
+    fn executing(&self, stmt: usize) {
+        lock(&self.trail).executed(stmt);
         self.executed.fetch_add(1, Ordering::Relaxed);
         self.unreported.fetch_add(1, Ordering::Relaxed);
         lock(self.txn).executing();
@@ -1769,7 +1830,14 @@ async fn run_script(
     let ask = !read_only;
     let run_id = cx.run_id;
     let engine = session.engine();
+    // A cut statement still owes its drain, so the trail remembers it before the tab hears.
     let done = |stmt, end, elapsed| {
+        if matches!(
+            end,
+            StatementEnd::Truncated(_) | StatementEnd::Stopped { .. }
+        ) {
+            lock(&cx.trail).cut(stmt);
+        }
         cx.send(Event::StatementDone {
             run_id,
             stmt,
@@ -1808,23 +1876,26 @@ async fn run_script(
         }
         // Core drains a cut leftover in its next prepare, so the drain is announced first and,
         // once over, leaves only its error for `finish` to settle and report.
-        if matches!(tail, Tail::Cut) && !(read_only && was_last) {
+        if matches!(tail, Tail::Cut { .. }) && !(read_only && was_last) {
             cx.send(Event::Settling { run_id }).await;
             tail = Tail::Clean;
         }
         // The clock starts after preparing, as in `dbento run`, so a prepare error takes none.
         let mut pending = match script.next().await {
             None => return (After::Idle, tail),
-            // Asking for the next statement sends no write, so the unconfirmed one was already
-            // running: the statement before, or a later part of its batch. No new one is blamed.
-            Some(Err(ExecuteError::WriteUnconfirmed)) => {
-                cx.send(settle_unconfirmed()).await;
-                return (After::Idle, Tail::Unconfirmed);
-            }
+            // Preparing settles what ran before, so the error may be an earlier statement's; the
+            // next one never ran then and is not blamed.
             Some(Err(e)) => {
+                let owner = lock(&cx.trail).owns(engine, &e);
+                if let Some(earlier) = owner {
+                    cx.send(settle_failed(Some(run_id), earlier, engine, &e))
+                        .await;
+                }
                 let end = StatementEnd::Failed(e);
-                tail = Tail::of(&end).unwrap_or(tail);
-                done(stmt, end, Duration::ZERO).await;
+                tail = Tail::of(&end, Writes::No).unwrap_or(tail);
+                if owner.is_none() {
+                    done(stmt, end, Duration::ZERO).await;
+                }
                 return (After::Idle, tail);
             }
             // Core settles any earlier leftover before it prepares, so nothing is left to drain.
@@ -1915,14 +1986,14 @@ async fn run_script(
             sql: text.clone(),
         })
         .await;
-        cx.executing();
+        cx.executing(stmt);
         // Declared before the stream so it drops after it on every exit.
         let parked = cx.file.clone().filter(|_| registers).map(Parked::hold);
         let mut stream = match pending.execute(core_limits).await {
             Ok(s) => s,
             Err(e) => {
                 let end = StatementEnd::Failed(e);
-                tail = Tail::of(&end).unwrap_or(tail);
+                tail = Tail::of(&end, writes).unwrap_or(tail);
                 done(stmt, end, started.elapsed()).await;
                 cx.report(script.transaction_state()).await;
                 return (After::Idle, tail);
@@ -1946,6 +2017,7 @@ async fn run_script(
             base_bytes: limits.base_bytes,
             life: limits.stream_life,
             gated,
+            writes,
             started,
         };
         let mut tally = Tally::default();
@@ -1965,16 +2037,18 @@ async fn run_script(
                         reason,
                     },
                 };
+                let tail = Tail::of(&end, writes).unwrap_or(tail);
                 done(stmt, end, plan.ran(&tally)).await;
-                return (command.map_or(After::Idle, After::Next), Tail::Cut);
+                return (command.map_or(After::Idle, After::Next), tail);
             }
-            // Returned at once like a cut: the script is not asked for another statement.
+            // Returned at once like a cut: the script is not asked for another statement. Only a
+            // read is ever held.
             Flow::Held(outcome) => {
                 let end = StatementEnd::Truncated(outcome);
                 done(stmt, end, plan.ran(&tally)).await;
-                return (After::Idle, Tail::Cut);
+                return (After::Idle, Tail::Cut { quiet: true });
             }
-            Flow::Hangup => return (After::Hangup, Tail::Cut),
+            Flow::Hangup => return (After::Hangup, Tail::Cut { quiet: true }),
         };
         // Once parked at its cap, a failed read keeps its rows: a timeout or cancel ends it
         // truncated and a lost connection stops it, so only another error fails it.
@@ -1991,11 +2065,13 @@ async fn run_script(
                         };
                         let expired = Event::ParkExpired { run_id, by };
                         if !cx.send(expired).await {
-                            return (After::Hangup, Tail::Cut);
+                            return (After::Hangup, Tail::Cut { quiet: true });
                         }
-                        (StatementEnd::Truncated(t), Some(Tail::Cut))
+                        (StatementEnd::Truncated(t), Some(Tail::Cut { quiet: true }))
                     }
-                    AfterPark::Truncated => (StatementEnd::Truncated(t), Some(Tail::Cut)),
+                    AfterPark::Truncated => {
+                        (StatementEnd::Truncated(t), Some(Tail::Cut { quiet: true }))
+                    }
                     AfterPark::Lost => (
                         StatementEnd::Stopped {
                             rows: tally.rows,
@@ -2008,7 +2084,7 @@ async fn run_script(
             }
             (end, _) => (end, None),
         };
-        tail = after.or_else(|| Tail::of(&end)).unwrap_or(tail);
+        tail = after.or_else(|| Tail::of(&end, writes)).unwrap_or(tail);
         let failed = matches!(end, StatementEnd::Failed(_));
         // A statement that ran to its end reports at once; a cut one owes a settle first,
         // so the run's end reports it.
@@ -2026,7 +2102,7 @@ async fn run_script(
         }
         // The Stop still ends the script, and its cancel may be left for the settle to spend.
         if tally.stop_seen {
-            return (After::Idle, Tail::Cut);
+            return (After::Idle, if ended { Tail::Answered } else { tail });
         }
         stmt += 1;
     }
@@ -2211,6 +2287,8 @@ struct Plan {
     /// A hold (own auto-load limit or a full ledger) may end the stream. False for a write or
     /// inside an open transaction, whose rows complete whatever is held.
     gated: bool,
+    /// Whether the statement may write, as the engine classified it.
+    writes: Writes,
     started: Instant,
 }
 
@@ -2232,8 +2310,8 @@ struct Tally {
     capped: Option<Outcome>,
     /// When the stream must close; set at its first pause.
     deadline: Option<tokio::time::Instant>,
-    /// This run's Stop reached a statement without columns, which reads on to its real end
-    /// and then ends the script.
+    /// This run's Stop reached a write or a statement without columns, which reads on to its
+    /// real end and then ends the script.
     stop_seen: bool,
 }
 
@@ -2294,7 +2372,8 @@ async fn pump(
     let mut held: Option<ResultBatch> = None;
     loop {
         // Between batches a new Run, a Close or this run's Stop cuts the stream (a Stop spares
-        // a statement without columns); a Count or Export is refused and the rest is dropped.
+        // a write and a statement without columns); a Count or Export is refused and the rest
+        // is dropped.
         loop {
             match cx.inbox.try_recv() {
                 // On a held stream a Pull turns an automatic completion back into a park, so
@@ -2319,11 +2398,16 @@ async fn pump(
                     refuse_busy(c, cx.events).await;
                 }
                 // A write may have finished inside execute, so its Stop reads on to the
-                // engine's answer; the cancel fired with the Stop bounds that read.
+                // engine's answer; the cancel fired with the Stop bounds that read. Once a
+                // pause was announced a Stop may come without a cancel, so it cuts.
                 Ok(Command::Stop { run_id })
-                    if run_id == cx.run_id && stream.columns().is_empty() && tally.rows == 0 =>
+                    if run_id == cx.run_id
+                        && (stream.columns().is_empty()
+                            || (plan.writes != Writes::No && !paused_sent)) =>
                 {
                     tally.stop_seen = true;
+                    // The Stop is spent, so the stream must not park to wait for another.
+                    (parks, automatic) = (false, false);
                 }
                 Ok(c) => {
                     if let Some(flow) = cut_by(c, cx.run_id) {
@@ -2720,12 +2804,13 @@ async fn answer(
 #[cfg(test)]
 mod tests {
     use super::{
-        AfterPark, AppLimits, Command, Event, RunnerSpec, RunnerTuning, StatementEnd, Tail,
-        after_park, lost_connection, spawn_gated, spawn_tuned, sqlite_file,
+        AfterPark, AppLimits, Command, Event, RunnerSpec, RunnerTuning, StatementEnd, StopReason,
+        Tail, after_park, lost_connection, settle_failed, spawn_gated, spawn_tuned, sqlite_file,
     };
     use crate::parks;
     use crate::results::ResultLedger;
-    use dbento_core::ExecuteError;
+    use crate::txn::WRITE_UNCONFIRMED;
+    use dbento_core::{Engine, ExecuteError, Outcome, Writes};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -3013,8 +3098,25 @@ mod tests {
     }
 
     #[test]
+    fn a_late_stop_on_sql_server_says_the_batch_may_have_kept_its_changes() {
+        let message = |engine, e| {
+            let event = settle_failed(Some(1), Some(0), engine, &e);
+            let Event::SettleFailed { message, .. } = event else {
+                panic!("{event:?}");
+            };
+            message
+        };
+        for e in [ExecuteError::Cancelled, ExecuteError::Timeout] {
+            let text = message(Engine::Mssql, e);
+            assert!(text.contains("may have kept what they wrote"), "{text}");
+        }
+        let lost = message(Engine::Postgres, ExecuteError::WriteUnconfirmed);
+        assert_eq!(lost, WRITE_UNCONFIRMED);
+    }
+
+    #[test]
     fn a_lost_session_is_unconfirmed_only_when_the_core_says_so() {
-        let failed = |e| Tail::of(&StatementEnd::Failed(e));
+        let failed = |e| Tail::of(&StatementEnd::Failed(e), Writes::Yes);
         assert_eq!(
             failed(ExecuteError::WriteUnconfirmed),
             Some(Tail::Unconfirmed)
@@ -3029,6 +3131,29 @@ mod tests {
             Tail::Unconfirmed
         );
         assert_eq!(Tail::lost(&ExecuteError::SessionClosed), Tail::Lost);
+    }
+
+    #[test]
+    fn a_cancel_in_the_settle_is_told_unless_the_stop_explains_it() {
+        let capped = StatementEnd::Truncated(Outcome::complete(1));
+        let stopped = |reason| StatementEnd::Stopped { rows: 1, reason };
+        let told = |end: &StatementEnd, writes, engine| {
+            let tail = Tail::of(end, writes).expect("a cut leaves a tail");
+            !tail.expects_cancel(engine)
+        };
+        let pg = Engine::Postgres;
+        assert!(!told(&capped, Writes::No, pg));
+        for writes in [Writes::Yes, Writes::Unknown] {
+            assert!(told(&capped, writes, pg));
+            assert!(told(&stopped(StopReason::MemoryBudget), writes, pg));
+            for reason in [StopReason::User, StopReason::NewRun, StopReason::Closed] {
+                assert!(!told(&stopped(reason), writes, pg));
+            }
+            assert!(!told(&capped, writes, Engine::Surrealdb));
+        }
+        assert!(Tail::Answered.expects_cancel(pg));
+        assert!(!Tail::Answered.expects_cancel(Engine::Mssql));
+        assert!(!Tail::Clean.expects_cancel(pg));
     }
 
     #[test]

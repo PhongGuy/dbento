@@ -639,6 +639,12 @@ async fn the_tool_and_the_instructions_say_execute_waits() {
             assert!(text.contains(word), "{word}: {text}");
         }
     }
-    assert!(about.contains("still answers `cancelled`"), "{about}");
+    assert!(
+        about.contains(
+            "A cancelled call gets no answer, and its write may have taken effect: check the \
+             data before asking to run it again."
+        ),
+        "{about}"
+    );
     assert!(about.contains("`not_a_write`"), "{about}");
 }

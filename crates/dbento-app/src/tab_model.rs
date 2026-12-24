@@ -1639,24 +1639,11 @@ impl TabModel {
                 self.txn_ended(stmt);
             }
             Event::TransactionFailed { message, .. } => self.txn_failed(message),
-            Event::SettleFailed { message } => {
-                // A failed commit after the run must not leave its last statement shown as Ok.
-                if self.append.is_none()
-                    && let Some(last) = self.results.iter().max_by_key(|r| r.stmt)
-                    && last.plan.is_none()
-                {
-                    let entry = self.history_entry(
-                        last.stmt,
-                        &last.sql,
-                        Duration::ZERO,
-                        HistoryOutcome::Failed {
-                            message: format!("after the statement: {message}"),
-                        },
-                    );
-                    self.record(entry);
-                }
-                self.notice = Some(message);
-            }
+            Event::SettleFailed {
+                run_id,
+                stmt,
+                message,
+            } => self.settle_failed(run_id, stmt, message),
             // A continuation fills to its cap like Fetch next, so its first-rows park is pulled.
             Event::Paused { run_id, stmt } if run_id == self.run_id => {
                 self.paused = Some(stmt);
@@ -5031,6 +5018,48 @@ impl TabModel {
         let sql = sql.strip_suffix(';').unwrap_or(sql).trim_end();
         let ws = &self.spec.workspace;
         HistoryEntry::new(at, ws.dir(), &self.spec.connection, sql, elapsed, outcome)
+    }
+
+    /// Shows a late error and records it against what it belongs to: this run's `stmt`, or its
+    /// whole text when None. One of a replaced run, or of no run (an export or a count), is
+    /// only shown.
+    fn settle_failed(&mut self, run_id: Option<u64>, stmt: Option<usize>, message: String) {
+        let notice = match run_id {
+            None => message,
+            Some(id) if id != self.run_id => format!("previous run: {message}"),
+            Some(_) => {
+                self.record_settle_failure(stmt, &message);
+                // Naming the only statement would tell the user nothing.
+                match stmt {
+                    _ if !self.ran_script() => message,
+                    Some(n) => format!("after statement {}: {message}", n + 1),
+                    None => format!("after the run: {message}"),
+                }
+            }
+        };
+        self.notice = Some(notice);
+    }
+
+    // The statement was already recorded as it ended, so its late error is one more entry. A
+    // continuation and an explain record nothing.
+    fn record_settle_failure(&mut self, stmt: Option<usize>, message: &str) {
+        if self.append.is_some() || self.explain.is_some() {
+            return;
+        }
+        let (at, sql, what) = match stmt {
+            Some(n) => match self.results.iter().find(|r| r.stmt == n) {
+                Some(r) => (n, &r.sql, "statement"),
+                None => return,
+            },
+            None => match &self.run_text {
+                Some((_, text)) => (0, text, "run"),
+                None => return,
+            },
+        };
+        let message = format!("after the {what}: {message}");
+        let outcome = HistoryOutcome::Failed { message };
+        let entry = self.history_entry(at, sql, Duration::ZERO, outcome);
+        self.record(entry);
     }
 
     fn record(&mut self, entry: HistoryEntry) {
