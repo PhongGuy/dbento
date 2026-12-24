@@ -564,6 +564,11 @@ impl Relay {
         }
     }
 
+    /// The local port it listens on.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
     /// Drops both ends of every live connection.
     pub fn cut(&self) {
         for pipe in self.live.lock().unwrap().drain(..) {

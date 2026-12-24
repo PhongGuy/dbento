@@ -513,6 +513,8 @@ mod tests {
     fn a_listing_or_definition_that_lost_the_session_drops_it() {
         for (e, ended) in [
             (ExecuteError::WriteUnconfirmed, true),
+            (ExecuteError::answer_lost("lost", false), true),
+            (ExecuteError::answer_lost("lost", true), false),
             (ExecuteError::SessionClosed, true),
             (ExecuteError::Timeout, false),
         ] {

@@ -1,7 +1,7 @@
 //! Redis through `dbento query` and `dbento run`: a value prints, a flush is refused by its
 //! reason, a best-effort session names the reader ACL, and saved files keep their language.
 #![cfg(feature = "redis")]
-use crate::common::{dbento, write_tree};
+use crate::common::{cut_at, dbento, write_tree};
 use dbento_testkit::{RD_SECRET_VAR, RdUser, RedisDb, redis_db};
 use serde_json::{Value, json};
 
@@ -101,4 +101,21 @@ async fn a_saved_redis_file_runs_and_a_sql_file_is_refused() {
         err.contains("Redis commands") && err.contains(".redis"),
         "{err}"
     );
+}
+
+#[tokio::test]
+async fn a_write_cut_before_its_answer_is_marked_unconfirmed() {
+    let db = redis_db().await;
+    let here = cut_at(db.host(), db.port(), "INCR");
+    let toml = db.connection_toml("wr", RdUser::Writer, "");
+    let direct = format!("host = \"{}\"\nport = {}\n", db.host(), db.port());
+    assert!(toml.contains(&direct), "{toml}");
+    let toml = toml.replace(&direct, &format!("host = \"127.0.0.1\"\nport = {here}\n"));
+    let ws = write_tree(&[("dbento.toml", &format!("dbento = 1\n{toml}"))]);
+    let args = ["query", "wr", "INCR clirt:cut", "--format", "json"];
+    let (code, out, err) = dbento_in(&db, &ws, &args);
+    assert_eq!(code, 1, "{err}");
+    let error = &statements(&out)[0]["error"];
+    assert_eq!(error["code"], "session_closed", "{out}");
+    assert_eq!(error["write_unconfirmed"], true, "{out}");
 }

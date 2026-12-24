@@ -1269,7 +1269,7 @@ async fn finish(
                 Ok(()) => return,
                 Err(ExecuteError::Cancelled) if tail.expects_cancel(engine) => return,
                 Err(ExecuteError::SessionClosed) => Some(LOST.to_owned()),
-                Err(e @ ExecuteError::WriteUnconfirmed) => {
+                Err(e) if e.write_unconfirmed() && e.closes_session() => {
                     let _ = events.send(failed(&e)).await;
                     None
                 }
@@ -1674,7 +1674,7 @@ impl Tail {
 
     /// The tail of a session that `e` ended.
     fn lost(e: &ExecuteError) -> Tail {
-        if matches!(e, ExecuteError::WriteUnconfirmed) {
+        if e.write_unconfirmed() {
             Tail::Unconfirmed
         } else {
             Tail::Lost
@@ -2716,6 +2716,10 @@ fn after_park(e: &ExecuteError) -> AfterPark {
         ExecuteError::SessionClosed
         | ExecuteError::WriteUnconfirmed
         | ExecuteError::SessionEnded { .. }
+        | ExecuteError::AnswerLost {
+            session_open: false,
+            ..
+        }
         | ExecuteError::StoppedAtDrainCap => AfterPark::Lost,
         ExecuteError::Database { code, sqlstate, .. }
             if lost_connection(code, sqlstate.as_deref()) =>
@@ -3112,6 +3116,12 @@ mod tests {
         }
         let lost = message(Engine::Postgres, ExecuteError::WriteUnconfirmed);
         assert_eq!(lost, WRITE_UNCONFIRMED);
+        let unanswered = message(
+            Engine::Redis,
+            ExecuteError::answer_lost("broken pipe", false),
+        );
+        assert!(unanswered.contains("broken pipe"), "{unanswered}");
+        assert!(unanswered.contains("check the data"), "{unanswered}");
     }
 
     #[test]
@@ -3131,6 +3141,15 @@ mod tests {
             Tail::Unconfirmed
         );
         assert_eq!(Tail::lost(&ExecuteError::SessionClosed), Tail::Lost);
+        assert_eq!(
+            failed(ExecuteError::answer_lost("lost", false)),
+            Some(Tail::Unconfirmed)
+        );
+        // The session still runs statements, so the tab stays connected.
+        assert_eq!(
+            failed(ExecuteError::answer_lost("lost", true)),
+            Some(Tail::Clean)
+        );
     }
 
     #[test]
@@ -3162,6 +3181,10 @@ mod tests {
         assert_eq!(after_park(&ExecuteError::Cancelled), AfterPark::Truncated);
         assert_eq!(after_park(&ExecuteError::SessionClosed), AfterPark::Lost);
         assert_eq!(after_park(&ExecuteError::WriteUnconfirmed), AfterPark::Lost);
+        for (open, want) in [(false, AfterPark::Lost), (true, AfterPark::Failed)] {
+            let e = ExecuteError::answer_lost("lost", open);
+            assert_eq!(after_park(&e), want);
+        }
         assert_eq!(
             after_park(&ExecuteError::StoppedAtDrainCap),
             AfterPark::Lost

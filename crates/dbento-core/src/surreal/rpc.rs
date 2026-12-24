@@ -128,6 +128,14 @@ fn write_param(param: &Param<'_>, w: &mut Vec<u8>) {
     }
 }
 
+/// `param` alone, for a test that plays the server.
+#[cfg(test)]
+pub(crate) fn encoded(param: &Param<'_>) -> Vec<u8> {
+    let mut w = Vec::new();
+    write_param(param, &mut w);
+    w
+}
+
 /// A failed call: the server's error, or the session's end and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RpcError {
@@ -319,7 +327,11 @@ impl Rpc {
         Ok(Rpc::start(socket, call_bound))
     }
 
-    fn start(socket: WebSocketStream<MaybeTlsStream<DbStream>>, call_bound: Duration) -> Rpc {
+    /// Starts the socket task on an open WebSocket.
+    pub(crate) fn start(
+        socket: WebSocketStream<MaybeTlsStream<DbStream>>,
+        call_bound: Duration,
+    ) -> Rpc {
         let (commands, rx) = mpsc::unbounded_channel();
         let gauge = Arc::new(Gauge::default());
         let closed = Arc::new(Mutex::new(None));

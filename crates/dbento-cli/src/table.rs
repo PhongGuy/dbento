@@ -273,6 +273,26 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_answer_note_gives_the_reason_and_the_warning_once() {
+        let warning = "the database never confirmed the last write, so it may or may not have \
+                       been saved; check the data before running it again";
+        let note = |open| {
+            let e = ExecuteError::answer_lost("broken pipe", open);
+            error_note(0, &e, Engine::Redis)
+        };
+        assert_eq!(
+            note(false),
+            format!(
+                "error: statement 1: the session is closed: broken pipe; {warning} (session_closed)"
+            )
+        );
+        assert_eq!(
+            note(true),
+            format!("error: statement 1: broken pipe; {warning} (transport)")
+        );
+    }
+
+    #[test]
     fn an_error_without_a_sqlstate_ends_with_its_code_alone() {
         assert_eq!(
             error_note(
