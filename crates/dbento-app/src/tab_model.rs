@@ -213,14 +213,16 @@ impl StatementResult {
         }
     }
 
-    // Whether `message` tells that doubt itself; some engines word a stopped write their own way.
+    // Whether `message` tells that doubt itself; libSQL words a stopped write its own way. It is
+    // asked while drawing, so it reads the message alone and never parses the statement.
     fn says_unsure(&self, message: &str) -> bool {
-        let core = |engine| ExecuteError::cancelled_write(engine, &self.sql);
         message.contains("may or may not have")
-            || self.engine.and_then(core).as_deref() == Some(message)
+            || (self.engine == Some(Engine::Libsql)
+                && ExecuteError::Cancelled.message_for(Engine::Libsql) == message)
     }
 
-    // Keeps a late failure beside its rows and its own end, and any doubt already told.
+    // Keeps a late failure beside its rows and its own end. Its doubt is decided here, once, and
+    // kept in the message.
     fn fail_late(&mut self, message: &str) {
         let doubt = self.unsure() && !self.says_unsure(message);
         self.after = Aftermath::Failed(match doubt {
