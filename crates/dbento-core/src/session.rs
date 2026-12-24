@@ -2729,7 +2729,8 @@ impl Session {
     /// Postgres a read that failed the open transaction is too, if its error was already read
     /// and no rollback or later write took its place.
     /// Where this says `SessionClosed` for a write whose fate is unknown, the answer is
-    /// [`ExecuteError::WriteUnconfirmed`].
+    /// [`ExecuteError::WriteUnconfirmed`]. An earlier write's own error goes before it on
+    /// Postgres, so a caller that wants both answers settles first.
     pub async fn close(self) -> Result<(), ExecuteError> {
         let mut unconfirmed = self.unconfirmed;
         let closed = match self.inner {

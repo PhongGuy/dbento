@@ -2057,13 +2057,11 @@ impl Driver for PgDriver {
                 };
             }
         }
-        // Taken last, since the end of a dropped ROLLBACK may discard it. A write cut short that
-        // nobody has heard of goes before an earlier statement's error.
-        let failure = if lock(&owed).cut == Cut::Untold {
-            Some(ExecuteError::SessionClosed)
-        } else {
-            take_unreported(&owed).or(own)
-        };
+        let untold = lock(&owed).cut == Cut::Untold;
+        let own = own.or_else(|| untold.then_some(ExecuteError::SessionClosed));
+        // Taken last, since the end of a dropped ROLLBACK may discard it. It goes before a cut
+        // write's closed session, so a caller that wants both answers settles first.
+        let failure = take_unreported(&owed).or(own);
         drop(client);
         let _ = connection.await;
         failure.map_or(Ok(()), Err)

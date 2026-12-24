@@ -1140,22 +1140,29 @@ async fn a_catalog_call_after_a_cut_write_leaves_the_warning_for_close() {
 #[tokio::test]
 async fn a_transaction_command_after_a_cut_write_warns_once() {
     bounded(async {
-        let (_fx, mut s) = after_a_cut_write().await;
-        assert_eq!(s.transaction_state(), TxnState::Unknown);
-        let first = s.begin().await;
-        assert!(
-            matches!(
-                first,
-                Err(TxnError::Session(ExecuteError::WriteUnconfirmed))
-            ),
-            "{first:?}"
-        );
-        let again = s.begin().await;
-        assert!(
-            matches!(again, Err(TxnError::Session(ExecuteError::SessionClosed))),
-            "{again:?}"
-        );
-        s.close().await.unwrap();
+        for command in ["begin", "commit", "rollback"] {
+            let (_fx, mut s) = after_a_cut_write().await;
+            assert_eq!(s.transaction_state(), TxnState::Unknown, "{command}");
+            let mut answers = Vec::new();
+            for _ in 0..2 {
+                answers.push(match command {
+                    "begin" => s.begin().await,
+                    "commit" => s.commit().await,
+                    _ => s.rollback().await,
+                });
+            }
+            assert!(
+                matches!(
+                    answers[..],
+                    [
+                        Err(TxnError::Session(ExecuteError::WriteUnconfirmed)),
+                        Err(TxnError::Session(ExecuteError::SessionClosed))
+                    ]
+                ),
+                "{command}: {answers:?}"
+            );
+            s.close().await.unwrap();
+        }
     })
     .await;
 }
@@ -1171,12 +1178,13 @@ async fn after_a_failed_and_a_cut_write() -> (PgFixture, Session) {
 }
 
 #[tokio::test]
-async fn a_cut_write_is_told_before_an_earlier_writes_error() {
+async fn a_close_after_a_cut_write_reports_an_earlier_writes_error_first() {
     bounded(async {
         let (_fx, s) = after_a_failed_and_a_cut_write().await;
         let c = s.close().await;
-        assert!(unconfirmed(&c), "{c:?}");
+        assert!(division_by_zero(&c), "{c:?}");
 
+        // Settling first tells both.
         let (_fx, mut s) = after_a_failed_and_a_cut_write().await;
         let first = s.settle().await;
         assert!(unconfirmed(&first), "{first:?}");
