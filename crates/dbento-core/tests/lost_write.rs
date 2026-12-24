@@ -1,10 +1,12 @@
 //! A connection cut while a write waits for its answer: the error keeps the reason the
 //! connection ended and says the write may or may not have been saved. A read, an idle loss and
 //! a write that cannot have been saved never say so.
-#![cfg(feature = "redis")]
+#![cfg(any(feature = "redis", feature = "surrealdb"))]
 
 #[cfg(feature = "redis")]
 mod redis;
+#[cfg(feature = "surrealdb")]
+mod surreal;
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};

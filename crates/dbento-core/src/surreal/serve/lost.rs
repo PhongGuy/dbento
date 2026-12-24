@@ -1,0 +1,318 @@
+//! A socket lost at an exact frame, which a real server cannot be made to do: a scripted server
+//! answers the first unit frame by frame and hangs up.
+
+use futures_util::{SinkExt as _, StreamExt as _};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, accept_async, client_async};
+
+use super::*;
+use crate::ssh::stream::DbStream;
+use crate::surreal::rpc::encoded;
+
+type Requests = mpsc::UnboundedSender<Request>;
+type Ran = Vec<Result<Outcome, ExecuteError>>;
+
+const LET_THEN_WRITE: &str = "LET $x = 1; CREATE a; RETURN 1";
+
+/// One frame of the first unit, whose stream id is 1 on a fresh socket.
+fn frame(kind: &'static str, mut fields: Vec<(&'static str, Param<'static>)>) -> Vec<u8> {
+    fields.push(("stream", Param::Text(kind)));
+    let reply = vec![("id", Param::Int(1)), ("result", Param::Object(fields))];
+    encoded(&Param::Object(reply))
+}
+
+fn begin(statements: i64) -> Vec<u8> {
+    frame("begin", vec![("statements", Param::Int(statements))])
+}
+
+fn value(index: i64) -> Vec<u8> {
+    let fields = vec![("index", Param::Int(index)), ("value", Param::Int(7))];
+    frame("value", fields)
+}
+
+fn finished(index: i64) -> Vec<u8> {
+    frame("finished", vec![("index", Param::Int(index))])
+}
+
+fn failed(index: i64) -> Vec<u8> {
+    let error = vec![
+        ("code", Param::Int(-32000)),
+        ("message", Param::Text("early")),
+    ];
+    let fields = vec![
+        ("index", Param::Int(index)),
+        ("error", Param::Object(error)),
+    ];
+    frame("finished", fields)
+}
+
+fn end() -> Vec<u8> {
+    frame("end", Vec::new())
+}
+
+async fn within<F: Future>(f: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(10), f)
+        .await
+        .expect("the test did not end within 10 s")
+}
+
+/// What the server does once its frames are sent.
+#[derive(Clone, Copy, PartialEq)]
+enum Then {
+    HangUp,
+    /// Hangs up once the client has had time to read every frame.
+    HangUpLater,
+    Silent,
+}
+
+/// A session whose server answers the first request with `frames`, and `then` ends or stalls.
+async fn session(frames: Vec<Vec<u8>>, then: Then) -> Requests {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(tcp).await.unwrap();
+        socket.next().await.unwrap().unwrap();
+        for frame in frames {
+            socket.send(Message::binary(frame)).await.unwrap();
+        }
+        match then {
+            Then::HangUp => {}
+            Then::HangUpLater => tokio::time::sleep(Duration::from_millis(250)).await,
+            // Reads on without a word until the client closes.
+            Then::Silent => while let Some(Ok(_)) = socket.next().await {},
+        }
+    });
+    let tcp = TcpStream::connect(address).await.unwrap();
+    let stream = MaybeTlsStream::Plain(DbStream::Tcp(tcp));
+    let (socket, _) = client_async("ws://localhost/rpc", stream).await.unwrap();
+    let rpc = Rpc::start(socket, Duration::from_millis(300));
+    let bound = Duration::from_secs(5);
+    let rules = Rules {
+        drain_bound: bound,
+        timeout: None,
+        read_only: None,
+        viewer: false,
+        park_bound: PARK_BOUND,
+    };
+    let place = Place {
+        level: None,
+        namespace: "n".to_owned(),
+        database: "d".to_owned(),
+    };
+    let cancel = Arc::new(SurrealCancel::new(rpc.clone(), bound));
+    let (requests, rx) = mpsc::unbounded_channel();
+    tokio::spawn(serve(
+        rpc,
+        rules,
+        cancel,
+        place,
+        Arc::default(),
+        Debts::default(),
+        rx,
+    ));
+    requests
+}
+
+/// Runs `sql` as the driver does, up to its first failure.
+async fn run(requests: &Requests, sql: &str, limits: Limits) -> Ran {
+    let (ctl, rx) = mpsc::unbounded_channel();
+    let text = sql.to_owned();
+    assert!(requests.send(Request::Script { text, ctl: rx }).is_ok());
+    let mut ran = Vec::new();
+    loop {
+        let (reply, wait) = oneshot::channel();
+        assert!(ctl.send(Ctl::Next { reply }).is_ok());
+        match wait.await.unwrap() {
+            None => return ran,
+            Some(Err(e)) => {
+                ran.push(Err(e));
+                return ran;
+            }
+            Some(Ok(_)) => {}
+        }
+        let r = execute(&ctl, limits).await;
+        let failed = r.is_err();
+        ran.push(r);
+        if failed {
+            return ran;
+        }
+    }
+}
+
+async fn execute(
+    ctl: &mpsc::UnboundedSender<Ctl>,
+    limits: Limits,
+) -> Result<Outcome, ExecuteError> {
+    let (reply, wait) = oneshot::channel();
+    let (events, mut rx) = mpsc::channel(1);
+    let asked = ctl.send(Ctl::Execute {
+        reply,
+        events,
+        limits,
+        resume: None,
+    });
+    assert!(asked.is_ok());
+    wait.await.unwrap().map_err(|f| f.error)?;
+    loop {
+        match rx.recv().await.expect("the result has an end") {
+            Event::Batch(_) => {}
+            Event::Done(outcome) | Event::Parked(outcome) => return Ok(outcome),
+            Event::Failed(f) => return Err(f.error),
+        }
+    }
+}
+
+async fn settle(requests: &Requests) -> Result<(), ExecuteError> {
+    let (done, wait) = oneshot::channel();
+    assert!(requests.send(Request::Settle { done }).is_ok());
+    wait.await.unwrap()
+}
+
+/// Runs `sql` against `frames` and a lost socket; what it gave, and what two settles say after.
+async fn lost(sql: &str, frames: Vec<Vec<u8>>) -> (Ran, [Result<(), ExecuteError>; 2]) {
+    within(async {
+        let requests = session(frames, Then::HangUpLater).await;
+        let ran = run(&requests, sql, Limits::default()).await;
+        let settled = [settle(&requests).await, settle(&requests).await];
+        (ran, settled)
+    })
+    .await
+}
+
+fn warns<T>(r: &Result<T, ExecuteError>, reason: &str) -> bool {
+    matches!(r, Err(ExecuteError::AnswerLost { reason: why, session_open: false, .. })
+        if why.contains(reason))
+}
+
+fn quiet_end<T>(r: &Result<T, ExecuteError>) -> bool {
+    matches!(r, Err(ExecuteError::SessionEnded { reason }) if reason.contains("lost"))
+}
+
+#[tokio::test]
+async fn a_transaction_whose_end_is_lost_is_not_a_success() {
+    let frames = vec![begin(3), finished(0), finished(1), finished(2)];
+    let (ran, after) = lost("BEGIN; CREATE a; COMMIT", frames).await;
+    assert_eq!(ran.len(), 3, "{ran:?}");
+    assert!(warns(&ran[2], "lost"), "{ran:?}");
+    assert!(matches!(after, [Ok(()), Ok(())]), "told twice: {after:?}");
+}
+
+#[tokio::test]
+async fn a_write_answered_before_the_loss_stays_a_success() {
+    let (ran, after) = lost("CREATE a", vec![begin(1), finished(0)]).await;
+    assert!(ran[0].is_ok(), "{ran:?}");
+    assert!(ran.get(1).is_none_or(quiet_end), "{ran:?}");
+    assert!(matches!(after, [Ok(()), Ok(())]), "{after:?}");
+}
+
+#[tokio::test]
+async fn a_loss_after_the_last_write_of_a_unit_does_not_warn() {
+    let frames = vec![begin(3), finished(0), finished(1)];
+    let (ran, _) = lost(LET_THEN_WRITE, frames).await;
+    assert!(ran.last().is_some_and(quiet_end), "{ran:?}");
+}
+
+/// The answer came but no caller had read it when the socket was lost.
+#[tokio::test]
+async fn a_write_answered_but_unread_at_the_loss_does_not_warn() {
+    within(async {
+        let frames = vec![begin(3), finished(0), finished(1)];
+        let requests = session(frames, Then::HangUp).await;
+        let (ctl, rx) = mpsc::unbounded_channel();
+        let text = LET_THEN_WRITE.to_owned();
+        assert!(requests.send(Request::Script { text, ctl: rx }).is_ok());
+        let (reply, wait) = oneshot::channel();
+        assert!(ctl.send(Ctl::Next { reply }).is_ok());
+        assert!(matches!(wait.await, Ok(Some(Ok(_)))));
+        assert!(execute(&ctl, Limits::default()).await.is_ok());
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let (reply, wait) = oneshot::channel();
+        assert!(ctl.send(Ctl::Next { reply }).is_ok());
+        let next = wait.await.unwrap().unwrap().map(|_| ());
+        assert!(quiet_end(&next), "{next:?}");
+        drop(ctl);
+        assert!(settle(&requests).await.is_ok());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_unit_the_server_counts_otherwise_warns_until_its_end() {
+    let frames = vec![begin(4), finished(0), finished(1)];
+    let (ran, _) = lost(LET_THEN_WRITE, frames).await;
+    assert!(ran.last().is_some_and(|r| warns(r, "lost")), "{ran:?}");
+}
+
+#[tokio::test]
+async fn a_transaction_that_cannot_commit_does_not_warn() {
+    for sql in ["BEGIN; CREATE a", "BEGIN; CREATE a; CANCEL"] {
+        let (ran, after) = lost(sql, Vec::new()).await;
+        assert!(quiet_end(&ran[0]), "{sql}: {ran:?}");
+        assert!(matches!(after, [Ok(()), Ok(())]), "{sql}: {after:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_write_lost_behind_its_row_limit_is_told_by_the_settle() {
+    within(async {
+        let requests = session(vec![begin(1), value(0)], Then::HangUpLater).await;
+        let limits = Limits {
+            max_rows: Some(0),
+            ..Limits::default()
+        };
+        let (ctl, rx) = mpsc::unbounded_channel();
+        let text = "CREATE a".to_owned();
+        assert!(requests.send(Request::Script { text, ctl: rx }).is_ok());
+        let (reply, wait) = oneshot::channel();
+        assert!(ctl.send(Ctl::Next { reply }).is_ok());
+        assert!(matches!(wait.await, Ok(Some(Ok(_)))));
+        let ran = execute(&ctl, limits).await;
+        assert!(ran.as_ref().is_ok_and(|o| o.truncated), "{ran:?}");
+        drop(ctl);
+        let settled = settle(&requests).await;
+        assert!(warns(&settled, "lost"), "{settled:?}");
+        assert!(settle(&requests).await.is_ok(), "told twice");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_write_lost_behind_a_failed_statement_is_told_by_the_settle() {
+    let sql = "LET $x = 1; RETURN 1; CREATE a";
+    let frames = vec![begin(3), finished(0), failed(1)];
+    let (ran, after) = lost(sql, frames).await;
+    assert!(
+        matches!(ran.last(), Some(Err(ExecuteError::Database { message, .. }))
+            if message.starts_with("early")),
+        "{ran:?}"
+    );
+    assert!(warns(&after[0], "lost"), "{after:?}");
+    assert!(after[1].is_ok(), "told twice: {after:?}");
+}
+
+#[tokio::test]
+async fn a_write_the_server_never_answers_warns_and_names_the_call() {
+    within(async {
+        let requests = session(Vec::new(), Then::Silent).await;
+        let ran = run(&requests, "CREATE a", Limits::default()).await;
+        assert!(warns(&ran[0], "query_stream"), "{ran:?}");
+        let requests = session(Vec::new(), Then::Silent).await;
+        let ran = run(&requests, "RETURN 1", Limits::default()).await;
+        assert!(
+            matches!(&ran[0], Err(ExecuteError::SessionEnded { .. })),
+            "{ran:?}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_unit_read_to_its_end_leaves_nothing_to_warn_about() {
+    let frames = vec![begin(3), finished(0), finished(1), finished(2), end()];
+    let (ran, after) = lost("BEGIN; CREATE a; COMMIT", frames).await;
+    assert!(ran[..3].iter().all(Result::is_ok), "{ran:?}");
+    assert!(ran.get(3).is_none_or(quiet_end), "{ran:?}");
+    assert!(matches!(after, [Ok(()), Ok(())]), "{after:?}");
+}

@@ -19,6 +19,7 @@ use super::lex::quote_ident;
 use super::login::{Missing, Place, pre_check};
 use super::rpc::{Frame, Frames, Param, Rpc, RpcError};
 use super::shape::Shape;
+use super::units::saves::{Saves, saves};
 use super::units::{Unit, UnitKind, UseTarget, units};
 use super::wire::{Reading, STRING_CAST, WireError, call_error, field, statement_error};
 use crate::introspect::{ColumnMeta, IntrospectError, RelationRef, SchemaInfo, capped};
@@ -121,6 +122,8 @@ struct Served {
     quiet: bool,
     /// The caller has heard why the session ended.
     told: AtomicBool,
+    /// The unit in flight may have saved a write whose result has not been read yet.
+    unsettled: AtomicBool,
     /// The driver's flag, set before a user's `USE` is sent as RPC `use`.
     settings_changed: Arc<AtomicBool>,
 }
@@ -144,6 +147,7 @@ pub(crate) async fn serve(
         owed,
         quiet: false,
         told: AtomicBool::new(false),
+        unsettled: AtomicBool::new(false),
         settings_changed,
     };
     while let Some(request) = requests.recv().await {
@@ -158,7 +162,7 @@ pub(crate) async fn serve(
             }
             Request::Close { done } => {
                 s.rpc.close("the session was closed".to_owned());
-                let _ = done.send(take_owed(&s.owed).map_or(Ok(()), Err));
+                let _ = done.send(take_last(&s.owed).map_or(Ok(()), Err));
                 return;
             }
         }
@@ -200,6 +204,17 @@ pub(crate) fn take_owed(debts: &Debts) -> Option<ExecuteError> {
     debts.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
+/// The owed error a close tells, the last there will be: a lost write comes before the rest.
+fn take_last(debts: &Debts) -> Option<ExecuteError> {
+    take_lost(debts).or_else(|| take_owed(debts))
+}
+
+/// The owed warning of a write lost with the connection.
+fn take_lost(debts: &Debts) -> Option<ExecuteError> {
+    let mut owed = debts.lock().unwrap_or_else(PoisonError::into_inner);
+    owed.closing.take_if(|e| e.write_unconfirmed())
+}
+
 /// The owed error that closed the session, ahead of a statement's own.
 fn take_closing(debts: &Debts) -> Option<ExecuteError> {
     let mut owed = debts.lock().unwrap_or_else(PoisonError::into_inner);
@@ -220,6 +235,8 @@ struct Run {
     writes: Writes,
     fence: Option<[u8; 16]>,
     transaction: bool,
+    /// The statement whose end settles the unit's last write; None when only the unit's end does.
+    settles_at: Option<u64>,
     ended: bool,
     end_error: Option<WireError>,
     /// The first error of a statement only the server counted, which no result reports.
@@ -355,10 +372,14 @@ impl Served {
         self.rpc.close(why.to_owned());
     }
 
-    // The first caller hears why the session ended, and any later one that it did.
+    // The first caller hears why the session ended, with a warning if a write was unsettled, and
+    // any later one that it did.
     fn closed(&self, why: String) -> ExecuteError {
+        let unsettled = self.unsettled.swap(false, Ordering::Relaxed);
         if self.quiet || self.told.swap(true, Ordering::Relaxed) {
             ExecuteError::SessionClosed
+        } else if unsettled {
+            ExecuteError::answer_lost(why, false)
         } else {
             ExecuteError::SessionEnded { reason: why }
         }
@@ -383,6 +404,13 @@ impl Served {
                     let _ = reply.send(last);
                 }
                 Ctl::Next { reply } => {
+                    // Answers that came before the loss are still unread and may settle a write.
+                    if let Some(current) = run.as_mut()
+                        && !current.ended
+                        && self.rpc.ended().is_some()
+                    {
+                        self.read_past(current, None).await;
+                    }
                     if let Some(e) = self.end_for_next() {
                         let _ = reply.send(Some(Err(e)));
                         handed = None;
@@ -562,6 +590,14 @@ impl Served {
         if let Some(after) = self.rules.timeout {
             self.cancel.arm(id, after);
         }
+        // A fenced unit is always rolled back, and on a lost socket nothing is sent.
+        let saves = if fence.is_some() {
+            Saves::Never
+        } else {
+            saves(sql)
+        };
+        let may_save = saves != Saves::Never && self.rpc.ended().is_none();
+        self.unsettled.store(may_save, Ordering::Relaxed);
         let mut frames = self.rpc.stream(id, sql, fence);
         let opened = loop {
             let frame = tokio::time::timeout(self.rpc.call_bound(), frames.next()).await;
@@ -583,11 +619,21 @@ impl Served {
         let statements = match opened {
             Ok(statements) => statements,
             Err(e) => {
+                self.unsettled.store(false, Ordering::Relaxed);
                 self.cancel.end();
                 self.close_fence(fence).await;
                 out.fail(e).await;
                 return After::Stop;
             }
+        };
+        // Where the server counts other statements than the lexer, no index names a write.
+        let counted = statements == unit.statements as u64;
+        if !counted && fence.is_none() && class.writes != Writes::No {
+            self.unsettled.store(true, Ordering::Relaxed);
+        }
+        let settles_at = match saves {
+            Saves::Through(at) if counted => Some(at),
+            Saves::Through(_) | Saves::Never | Saves::AtEnd => None,
         };
         let current = run.insert(Run {
             frames,
@@ -599,6 +645,7 @@ impl Served {
             writes: class.writes,
             fence,
             transaction: unit.transaction,
+            settles_at,
             ended: false,
             end_error: None,
             extra_error: None,
@@ -683,13 +730,14 @@ impl Served {
                 owe(&self.owed, e);
             }
         }
+        self.unsettled.store(false, Ordering::Relaxed);
         self.cancel.end();
     }
 
     // The next frame, unless a stop went unanswered past the drain bound: then the socket
     // closes, since only that ends a statement the server will not stop.
     async fn frame(&self, run: &mut Run) -> Frame {
-        tokio::select! {
+        let frame = tokio::select! {
             biased;
             frame = run.frames.next() => frame,
             () = self.cancel.past_bound(run.id) => {
@@ -697,7 +745,20 @@ impl Served {
                 self.rpc.close(why.to_owned());
                 Frame::Closed(why.to_owned())
             }
+        };
+        let settled = match &frame {
+            Frame::Finished { index, .. } => run.settles_at.is_some_and(|at| *index >= at),
+            Frame::End { .. } | Frame::Refused(_) => true,
+            Frame::Begin { .. }
+            | Frame::Rows { .. }
+            | Frame::Value { .. }
+            | Frame::Unreadable { .. }
+            | Frame::Closed(_) => false,
+        };
+        if settled {
+            self.unsettled.store(false, Ordering::Relaxed);
         }
+        frame
     }
 
     // Reads frames until statement `upto` finishes, or the unit ends when `None`, within the
@@ -745,8 +806,12 @@ impl Served {
                         break;
                     }
                     Frame::Closed(why) => {
-                        if run.orphaned {
-                            owe(&self.owed, self.closed(why));
+                        // A caller who has gone, or who was told of a result, not of this loss.
+                        if run.orphaned || self.unsettled.load(Ordering::Relaxed) {
+                            let e = self.closed(why);
+                            if run.orphaned || e.write_unconfirmed() {
+                                owe(&self.owed, e);
+                            }
                         }
                         run.ended = true;
                         break;
@@ -1042,6 +1107,11 @@ impl Served {
         if run.index + 1 >= run.expected {
             if !run.ended {
                 self.read_past(run, None).await;
+            }
+            // Lost before its end, a transaction's results prove no commit.
+            if let Some(e) = take_lost(&self.owed) {
+                out.fail(e).await;
+                return After::Stop;
             }
             if let Some(e) = run.end_error.take() {
                 let e = self.end_error(run, &e);
@@ -1358,6 +1428,9 @@ async fn sleep_or_never(bound: Option<Duration>) {
 }
 
 #[cfg(test)]
+mod lost;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1386,6 +1459,22 @@ mod tests {
             owed: Arc::clone(owed),
         };
         (out, wait, rx)
+    }
+
+    #[test]
+    fn a_close_tells_of_a_lost_write_before_a_statements_own_error() {
+        let owed = Debts::default();
+        owe(&owed, ExecuteError::Timeout);
+        owe(&owed, ExecuteError::answer_lost("lost", false));
+        let last = take_last(&owed);
+        assert!(
+            matches!(last, Some(ExecuteError::AnswerLost { .. })),
+            "{last:?}"
+        );
+        let owed = Debts::default();
+        owe(&owed, ExecuteError::Timeout);
+        owe(&owed, ExecuteError::StoppedAtDrainCap);
+        assert!(matches!(take_last(&owed), Some(ExecuteError::Timeout)));
     }
 
     #[tokio::test]
