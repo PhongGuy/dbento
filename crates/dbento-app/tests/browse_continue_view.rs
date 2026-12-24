@@ -417,3 +417,30 @@ fn a_browse_ended_for_memory_says_so_and_still_continues(cx: &mut TestAppContext
         label_of(cx, o.win, "footer-rows").as_deref() == Some("2,000+ rows")
     });
 }
+
+/// A late failure outranks the offer to continue, which stays; continuing clears the failure.
+#[gpui_kit::test]
+fn a_late_failure_outranks_the_continuing_note(cx: &mut TestAppContext) {
+    let o = expired_big(cx, None);
+    o.model(cx).update(cx, |m, cx| {
+        m.apply(Event::SettleFailed {
+            run_id: Some(m.run_id()),
+            stmt: Some(0),
+            message: "boom".into(),
+        });
+        cx.notify();
+    });
+    assert_eq!(
+        label_of(cx, o.win, "footer-note").as_deref(),
+        Some("failed afterwards: boom")
+    );
+    cx.update_window(o.win, |_, w, cx| w.click("fetch-next", cx))
+        .unwrap();
+    wait_real(cx, "the second thousand", |cx| {
+        label_of(cx, o.win, "footer-rows").as_deref() == Some("2,000+ rows")
+    });
+    assert_ne!(
+        label_of(cx, o.win, "footer-note").as_deref(),
+        Some("failed afterwards: boom")
+    );
+}

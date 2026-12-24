@@ -1,14 +1,17 @@
 //! How skipped, user-stopped and failed statements read in the results pane and status bar.
-use crate::support::{LONG, Opened, click_id, init, label_of, opened, present, wait_real};
+use crate::support::{
+    self, LONG, Opened, click_id, hover, init, label_of, opened, present, wait_real,
+};
 use dbento_app::plan_view::PlanView;
 use dbento_app::results::ResultStore;
 use dbento_app::results_pane::{ResultMark, displayed, result_mark, summary};
-use dbento_app::runner::{StatementEnd, StopReason};
-use dbento_app::status_bar::{StatusMark, status_mark};
-use dbento_app::tab_model::{CountState, PlanResult, StatementResult};
-use dbento_core::{ColumnInfo, Engine, ExecuteError, ExplainMode};
+use dbento_app::runner::{Event, StatementEnd, StopReason};
+use dbento_app::status_bar::{StatusMark, statement_mark, status_mark};
+use dbento_app::tab_model::{Aftermath, CUT_WRITE, CountState, PlanResult, StatementResult};
+use dbento_core::{ColumnInfo, Engine, ExecuteError, ExplainMode, Outcome, Writes};
 use gpui_kit::TestAppContext;
 use std::sync::Arc;
+use std::time::Duration;
 
 const T: &str = "CREATE TABLE t(x); INSERT INTO t VALUES (1),(2),(3);";
 
@@ -35,6 +38,7 @@ fn ended(stmt: usize, sql: &str, end: Option<StatementEnd>) -> StatementResult {
         writes: None,
         session_gen: 0,
         count: CountState::Idle,
+        after: Default::default(),
     };
     if let Some(end) = end {
         r.store.finish(end);
@@ -207,5 +211,156 @@ fn an_explain_waiting_on_its_question_does_not_say_explaining(cx: &mut TestAppCo
     assert_eq!(
         label_of(cx, win.into(), "plan-pending").as_deref(),
         Some("Explaining…")
+    );
+}
+
+#[test]
+fn a_statement_cut_by_a_command_or_a_loss_never_reads_as_done() {
+    let stopped = |reason| StatementEnd::Stopped { rows: 1, reason };
+    for (reason, want) in [
+        (StopReason::User, StatusMark::Neutral),
+        (StopReason::NewRun, StatusMark::Neutral),
+        (StopReason::Closed, StatusMark::Neutral),
+        (StopReason::Lost, StatusMark::Failed),
+    ] {
+        assert_eq!(status_mark(Some(&stopped(reason)), false), want);
+    }
+}
+
+#[test]
+fn a_late_failure_outranks_every_end_in_the_status_bar() {
+    let mut r = ended(
+        0,
+        "INSERT INTO t VALUES (1)",
+        Some(StatementEnd::Complete(Outcome::complete(0))),
+    );
+    assert_eq!(statement_mark(&r, false), StatusMark::Done);
+    r.after = Aftermath::Failed("boom".into());
+    assert_eq!(statement_mark(&r, false), StatusMark::Failed);
+    assert_eq!(statement_mark(&r, true), StatusMark::Failed);
+}
+
+/// A tab showing one statement, a write or a read, that ended as `end`; with `columns` it had
+/// reported some and no rows.
+fn cut(cx: &mut TestAppContext, writes: Writes, columns: bool, end: StatementEnd) -> Opened {
+    let o = opened(cx, T, "", 0);
+    let sql = "INSERT INTO t VALUES (9)";
+    o.model(cx).update(cx, |m, cx| {
+        let run_id = m.run_id();
+        m.apply(Event::Executing {
+            run_id,
+            stmt: 0,
+            sql: sql.into(),
+            writes,
+        });
+        if columns {
+            m.apply(Event::StatementStarted {
+                run_id,
+                stmt: 0,
+                sql: sql.into(),
+                columns: support::batches("SELECT 1 AS a").0,
+                writes,
+            });
+        }
+        m.apply(Event::StatementDone {
+            run_id,
+            stmt: 0,
+            end,
+            elapsed: Duration::from_millis(5),
+        });
+        m.apply(Event::RunDone { run_id });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    o
+}
+
+fn stop(reason: StopReason) -> StatementEnd {
+    StatementEnd::Stopped { rows: 0, reason }
+}
+
+#[gpui_kit::test]
+fn a_stopped_statement_says_what_it_kept(cx: &mut TestAppContext) {
+    let unsure = (
+        "0 rows (stopped, may or may not have been saved)",
+        "stopped, may or may not have been saved",
+        "Stopped. The write may or may not have been saved.",
+    );
+    let read = ("0 rows (stopped)", "stopped", "Stopped");
+    for (writes, end, (tab, footer, body)) in [
+        (Writes::Yes, stop(StopReason::User), unsure),
+        (Writes::Unknown, stop(StopReason::NewRun), unsure),
+        (Writes::No, stop(StopReason::User), read),
+        (Writes::No, stop(StopReason::NewRun), read),
+    ] {
+        let o = cut(cx, writes, false, end);
+        let label = |cx: &mut TestAppContext, id: &'static str| label_of(cx, o.win, id);
+        assert_eq!(
+            label_of(cx, o.win, ("statement-result", 0usize)).as_deref(),
+            Some(tab)
+        );
+        assert_eq!(label(cx, "footer-note").as_deref(), Some(footer));
+        assert_eq!(label(cx, "result-stopped").as_deref(), Some(body));
+        assert_eq!(label(cx, "status-mark").as_deref(), Some("not finished"));
+    }
+}
+
+#[gpui_kit::test]
+fn an_unsure_stop_keeps_its_whole_warning_in_the_tooltip(cx: &mut TestAppContext) {
+    let o = cut(cx, Writes::Yes, false, stop(StopReason::User));
+    hover(cx, o.win, "footer-note");
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(
+        label_of(cx, o.win, "tooltip-text"),
+        Some(format!(
+            "stopped, may or may not have been saved\n{CUT_WRITE}"
+        ))
+    );
+}
+
+#[gpui_kit::test]
+fn a_stopped_read_without_rows_does_not_say_no_rows(cx: &mut TestAppContext) {
+    for reason in [StopReason::User, StopReason::NewRun, StopReason::Closed] {
+        let o = cut(cx, Writes::No, true, stop(reason));
+        assert_eq!(
+            label_of(cx, o.win, "result-empty").as_deref(),
+            Some("Stopped before any rows arrived")
+        );
+    }
+    let done = StatementEnd::Complete(Outcome::complete(0));
+    let o = cut(cx, Writes::No, true, done);
+    assert_eq!(
+        label_of(cx, o.win, "result-empty").as_deref(),
+        Some("No rows")
+    );
+}
+
+#[gpui_kit::test]
+fn a_stopped_sqlite_write_says_nothing_was_saved(cx: &mut TestAppContext) {
+    let o = opened(cx, T, "", 0);
+    let m = o.model(cx);
+    o.run(
+        cx,
+        "INSERT INTO t WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r) \
+         SELECT count(*) FROM r",
+    );
+    wait_real(cx, "the running row", |cx| {
+        m.read_with(cx, |m, _| !m.results().is_empty())
+    });
+    m.update(cx, |m, _| m.cancel());
+    o.idle(cx);
+    assert_eq!(o.fx.count("SELECT count(*) FROM t"), 3);
+    assert_eq!(
+        label_of(cx, o.win, ("statement-result", 0usize)).as_deref(),
+        Some("0 rows (stopped, nothing saved)")
+    );
+    assert_eq!(
+        label_of(cx, o.win, "footer-note").as_deref(),
+        Some("stopped, nothing saved")
+    );
+    assert_eq!(
+        label_of(cx, o.win, "result-stopped").as_deref(),
+        Some("Stopped. Nothing was saved.")
     );
 }

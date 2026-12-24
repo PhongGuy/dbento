@@ -7,7 +7,7 @@ use dbento_core::{Engine, ExecuteError, leading_keyword};
 use crate::keymap::plus_keys;
 use crate::results_pane::{displayed, format_rows};
 use crate::runner::{StatementEnd, StopReason};
-use crate::tab_model::StatementResult;
+use crate::tab_model::{Aftermath, StatementResult};
 
 /// What fills the area under the statement tabs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,8 +20,8 @@ pub enum ResultBody {
     Dml(String),
     /// The subject never ran: its run stopped at its confirmation.
     Skipped,
-    /// The user stopped the subject before it reported any columns.
-    Stopped,
+    /// The subject was stopped before it reported any columns: what that left, in words.
+    Stopped(String),
 }
 
 /// The statement the body and footer describe: the selected one when valid, else the last
@@ -38,15 +38,37 @@ pub fn result_body(results: &[StatementResult], selected: Option<usize>) -> Resu
     match r.store.end() {
         Some(StatementEnd::Failed(_)) => ResultBody::Failed,
         Some(StatementEnd::Skipped) => ResultBody::Skipped,
-        Some(StatementEnd::Stopped {
-            reason: StopReason::User,
-            ..
-        }) if r.store.columns().is_empty() => ResultBody::Stopped,
+        Some(StatementEnd::Stopped { reason, .. })
+            if r.store.columns().is_empty()
+                && (cut_on_purpose(*reason) || r.after != Aftermath::Plain) =>
+        {
+            ResultBody::Stopped(
+                match r.after {
+                    Aftermath::Plain => "Stopped",
+                    Aftermath::NotSaved => "Stopped. Nothing was saved.",
+                    Aftermath::Unsure(_) => "Stopped. The write may or may not have been saved.",
+                    Aftermath::Failed(_) => "Stopped, then failed",
+                }
+                .to_owned(),
+            )
+        }
         Some(StatementEnd::Complete(o)) if r.store.columns().is_empty() => {
-            ResultBody::Dml(dml_text(&r.sql, o.rows_affected))
+            let mut text = dml_text(&r.sql, o.rows_affected);
+            if matches!(r.after, Aftermath::Failed(_)) {
+                text.push_str(", then failed");
+            }
+            ResultBody::Dml(text)
         }
         _ => ResultBody::Grid,
     }
+}
+
+/// Whether `reason` is a stop someone asked for, by Stop, a new run or a close.
+fn cut_on_purpose(reason: StopReason) -> bool {
+    matches!(
+        reason,
+        StopReason::User | StopReason::NewRun | StopReason::Closed
+    )
 }
 
 /// "N row(s) updated|inserted|deleted" by `leading_keyword`; another statement:
@@ -78,8 +100,8 @@ fn dml_verb(sql: &str) -> Option<&'static str> {
 
 /// No results and not `busy` (a running or loading table tab stays quiet): "Run a statement
 /// with <run_keys>", or "Run to load rows with <run_keys>" for a `deferred` browse (without
-/// " with ..." when unbound); an ended result with columns and no rows "No rows", or "No rows
-/// match <filter>" with a filter; else None.
+/// " with ..." when unbound); an ended result with columns and no rows "No rows", "No rows
+/// match <filter>" with a filter, or that it was stopped before any arrived; else None.
 pub fn empty_text(
     results: &[StatementResult],
     selected: Option<usize>,
@@ -101,7 +123,10 @@ pub fn empty_text(
     }
     let r = &results[body_subject(results, selected)?];
     let empty = r.store.end().is_some() && !r.store.columns().is_empty() && r.store.rows() == 0;
+    let stopped = matches!(r.store.end(), Some(StatementEnd::Stopped { reason, .. })
+        if cut_on_purpose(*reason));
     empty.then(|| match filter.filter(|f| !f.is_empty()) {
+        _ if stopped => "Stopped before any rows arrived".to_owned(),
         Some(f) => format!("No rows match {f}"),
         None => "No rows".to_owned(),
     })

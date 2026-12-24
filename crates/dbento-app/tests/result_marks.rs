@@ -1,11 +1,11 @@
 //! What a result tab shows beside its number, and the toolbar's button size.
 use crate::support::{self, MANY, Opened, label_of, opened, present, wait_real};
 use dbento_app::results::ResultStore;
-use dbento_app::results_pane::{ResultMark, result_mark};
+use dbento_app::results_pane::{ResultMark, result_mark, row_count};
 use dbento_app::runner::{Event, StatementEnd, StopReason};
 use dbento_app::tab_model::{CountState, StatementResult};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, TestAppContext, px};
+use gpui_kit::{AppContext as _, ElementId, TestAppContext, px};
 use std::time::Duration;
 
 const T: &str = "CREATE TABLE t(x); INSERT INTO t VALUES (1),(2),(3);";
@@ -113,6 +113,7 @@ fn stopped_by_new_run(rows: u32) -> StatementResult {
         writes: None,
         session_gen: 0,
         count: CountState::Idle,
+        after: Default::default(),
     }
 }
 
@@ -171,4 +172,137 @@ fn a_result_a_new_command_stopped_reads_as_stopped_with_a_plus(cx: &mut TestAppC
         label_of(cx, o.win, "status-rows").as_deref(),
         Some("1,000+ rows")
     );
+}
+
+/// Reports a late failure of `stmt` of the tab's own run.
+fn fails_late(cx: &mut TestAppContext, o: &Opened, stmt: usize, message: &str) {
+    o.model(cx).update(cx, |m, cx| {
+        m.apply(Event::SettleFailed {
+            run_id: Some(m.run_id()),
+            stmt: Some(stmt),
+            message: message.into(),
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+fn label(cx: &mut TestAppContext, o: &Opened, id: impl Into<ElementId>) -> Option<String> {
+    label_of(cx, o.win, id)
+}
+
+/// SQLite checks the deferred key only as the write commits, after its first rows were shown and
+/// the memory budget cut it.
+#[gpui_kit::test]
+fn a_write_that_fails_after_its_rows_were_shown_reads_as_failed_everywhere(
+    cx: &mut TestAppContext,
+) {
+    let setup = "CREATE TABLE p(id INTEGER PRIMARY KEY); \
+                 CREATE TABLE c(a INTEGER REFERENCES p DEFERRABLE INITIALLY DEFERRED);";
+    let o = opened(cx, setup, "", 0);
+    let m = o.model(cx);
+    // Room for the write's first batch and no second one.
+    let returned = support::batches(
+        "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 5000) \
+         SELECT x FROM r",
+    )
+    .1;
+    let budget = returned[0].heap_bytes() as u64 * 3 / 2;
+    m.update(cx, |m, _| {
+        m.set_max_rows(None);
+        m.set_max_result_bytes(budget);
+    });
+    o.run(
+        cx,
+        "INSERT INTO p VALUES (9999); INSERT INTO c WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL \
+         SELECT x + 1 FROM r WHERE x < 5000) SELECT x FROM r RETURNING a",
+    );
+    let said = "FOREIGN KEY constraint failed (787)";
+    wait_real(cx, "the late error", |cx| {
+        m.read_with(cx, |m, _| {
+            !m.running() && m.notice().is_some_and(|n| n.contains(said))
+        })
+    });
+    assert_eq!(o.fx.count("SELECT count(*) FROM c"), 0, "nothing was saved");
+    let rows = m.read_with(cx, |m, _| m.results()[1].store.rows());
+    assert!(rows > 0, "the rows it returned stay");
+    let shown = row_count(rows, true);
+    assert_eq!(marks(cx, &o)[1], ResultMark::FailedLate(shown.clone()));
+    assert_eq!(
+        label(cx, &o, ("statement-result", 1usize)),
+        Some(format!("{shown}, then failed: {said}"))
+    );
+    assert_eq!(
+        label(cx, &o, "footer-note"),
+        Some(format!("failed afterwards: {said}"))
+    );
+    assert_eq!(label(cx, &o, "footer-rows"), Some(shown.clone()));
+    assert_eq!(label(cx, &o, "status-mark").as_deref(), Some("failed"));
+    assert_eq!(label(cx, &o, "status-rows"), Some(shown));
+    assert_eq!(
+        label(cx, &o, "status-session"),
+        Some(format!("after statement 2: {said}"))
+    );
+    // The next run starts clean.
+    o.run(cx, "SELECT 1");
+    o.idle(cx);
+    assert_eq!(marks(cx, &o), [ResultMark::Rows(1)]);
+    assert_eq!(label(cx, &o, "footer-note"), None);
+    assert_eq!(label(cx, &o, "status-mark").as_deref(), Some("done"));
+}
+
+#[gpui_kit::test]
+fn a_late_failure_marks_its_own_tab_and_leaves_the_shown_result(cx: &mut TestAppContext) {
+    let o = opened(cx, T, "", 0);
+    o.run(cx, "INSERT INTO t VALUES (4); SELECT x FROM t");
+    o.idle(cx);
+    fails_late(cx, &o, 0, "boom");
+    assert_eq!(
+        marks(cx, &o),
+        [
+            ResultMark::FailedLate("1 row inserted".into()),
+            ResultMark::Rows(4)
+        ]
+    );
+    assert_eq!(
+        label(cx, &o, ("statement-result", 0usize)).as_deref(),
+        Some("1 row inserted, then failed: boom")
+    );
+    assert_eq!(label(cx, &o, "footer-rows").as_deref(), Some("4 rows"));
+    assert_eq!(label(cx, &o, "status-mark").as_deref(), Some("done"));
+    support::click_id(cx, o.win, ("statement-result", 0usize));
+    assert_eq!(
+        label(cx, &o, "result-dml").as_deref(),
+        Some("1 row inserted, then failed")
+    );
+    assert_eq!(
+        label(cx, &o, "footer-note").as_deref(),
+        Some("failed afterwards: boom")
+    );
+    assert_eq!(label(cx, &o, "status-mark").as_deref(), Some("failed"));
+}
+
+/// The drawn width of the footer's note.
+fn note_width(cx: &mut TestAppContext, o: &Opened) -> f32 {
+    cx.update_window(o.win, |_, w, cx| {
+        w.render_frame(cx);
+        f32::from(w.find("footer-note").bounds().size.width)
+    })
+    .unwrap()
+}
+
+/// The footer measures anew for each note: one too long to show whole shortens to its first
+/// words, and must not leave the next one, which fits, shortened too.
+#[gpui_kit::test]
+fn a_shorter_late_failure_lets_the_footer_open_again(cx: &mut TestAppContext) {
+    let o = opened(cx, T, "", 0);
+    o.run(cx, "SELECT x FROM t");
+    o.idle(cx);
+    fails_late(cx, &o, 0, "boom");
+    wait_real(cx, "the note", |cx| present(cx, o.win, "footer-note"));
+    let whole = note_width(cx, &o);
+    fails_late(cx, &o, 0, &"far too long ".repeat(60));
+    wait_real(cx, "the short words", |cx| note_width(cx, &o) < whole);
+    fails_late(cx, &o, 0, "boom");
+    wait_real(cx, "the whole note", |cx| note_width(cx, &o) == whole);
 }

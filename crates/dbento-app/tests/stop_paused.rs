@@ -1,11 +1,14 @@
 //! Cancel on a paused write in the tab: it ends with what the database did, and inside a block
 //! it leaves the block's earlier work alone.
 use crate::support::{self, Fx, fixture, init_tokio, spec, wait_real};
-use dbento_app::runner::{StatementEnd, StopReason};
-use dbento_app::tab_model::TabModel;
+use dbento_app::runner::{Event, StatementEnd, StopReason};
+use dbento_app::tab_model::{Aftermath, CUT_WRITE, TabModel};
 use dbento_app::txn::TxnOutcome;
-use dbento_core::{TransactionMode, TxnState};
+use dbento_core::{
+    Engine, ExecuteError, ExplainMode, Outcome, TransactionMode, TxnState, explain_request,
+};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
+use std::time::Duration;
 
 const T: &str = "CREATE TABLE t(x);";
 
@@ -198,4 +201,95 @@ fn cancel_on_a_paused_read_still_fires_nothing(cx: &mut TestAppContext) {
     m.read_with(cx, |m, _| assert_eq!(m.cancels_fired(), 0));
     ended(cx, &m);
     assert!(!shown_done(cx, &m));
+}
+
+#[gpui_kit::test]
+fn a_paused_write_cut_by_a_disconnect_may_have_been_saved(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    let m = paused(cx, &fx, write(5_000));
+    m.update(cx, |m, cx| {
+        drop(m.disconnect(cx));
+        assert_eq!(
+            m.results()[0].after,
+            Aftermath::Unsure(CUT_WRITE.to_owned())
+        );
+    });
+}
+
+/// How the injected run below goes: whether the user stops it, and how its first statement ends.
+fn first_ends(m: &mut TabModel, stop: bool, end: StatementEnd) -> Option<String> {
+    let run_id = m.run_id();
+    if stop {
+        m.cancel();
+    }
+    m.apply(Event::StatementDone {
+        run_id,
+        stmt: 0,
+        end,
+        elapsed: Duration::ZERO,
+    });
+    m.apply(Event::RunDone { run_id });
+    m.notice().map(str::to_owned)
+}
+
+fn complete() -> StatementEnd {
+    StatementEnd::Complete(Outcome::complete(0))
+}
+
+const SKIPPED: &str = "stopped after statement 1; later statements did not run";
+
+/// A Stop that lands as a statement finishes ends the script there. The events are applied in the
+/// update that starts the run, so the real runner's own never interleave.
+#[gpui_kit::test]
+fn a_stop_that_let_its_statement_finish_says_the_rest_did_not_run(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    init_tokio(cx);
+    let m = cx.new(|_| TabModel::new(spec(&fx, "lite")));
+    let two = "INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)";
+    let failed = StatementEnd::Failed(ExecuteError::Timeout);
+    let truncated = StatementEnd::Truncated(Outcome::complete(3));
+    for (sql, stop, end, want) in [
+        (two, true, complete(), Some(SKIPPED)),
+        (two, true, truncated, Some(SKIPPED)),
+        ("SELECT 1; -- the end", true, complete(), None),
+        (two, false, complete(), None),
+        (two, true, failed, None),
+        (two, true, StatementEnd::Skipped, None),
+    ] {
+        let label = format!("{sql} {stop} {end:?}");
+        let notice = m.update(cx, |m, cx| {
+            m.run(sql.into(), cx);
+            assert_eq!(m.notice(), None, "{label}: a new run starts without one");
+            first_ends(m, stop, end)
+        });
+        assert_eq!(notice.as_deref(), want, "{label}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_stopped_explain_says_nothing_of_later_statements(cx: &mut TestAppContext) {
+    let fx = fixture(T, "");
+    init_tokio(cx);
+    let m = cx.new(|_| TabModel::new(spec(&fx, "lite")));
+    let request = explain_request(Engine::Sqlite, "SELECT x FROM t", ExplainMode::Plan).unwrap();
+    let notice = m.update(cx, |m, cx| {
+        assert!(m.request_explain(request, 0, cx));
+        first_ends(m, true, complete())
+    });
+    assert_eq!(notice, None);
+}
+
+/// SurrealDB sends a unit whole, so its later statements may have run.
+#[gpui_kit::test]
+fn a_stopped_surreal_script_claims_nothing_of_later_statements(cx: &mut TestAppContext) {
+    let more = "[connections.sr]\nengine = \"surrealdb\"\nhost = \"127.0.0.1\"\nport = 9\n\
+                namespace = \"app\"\ndatabase = \"main\"\n";
+    let fx = fixture(T, more);
+    init_tokio(cx);
+    let m = cx.new(|_| TabModel::new(spec(&fx, "sr")));
+    let notice = m.update(cx, |m, cx| {
+        m.run("CREATE a:1; CREATE a:2;".into(), cx);
+        first_ends(m, true, complete())
+    });
+    assert_eq!(notice, None);
 }
